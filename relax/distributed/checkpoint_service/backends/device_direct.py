@@ -290,6 +290,7 @@ class DeviceDirectBackend(CommBackend):
         self._shard_p2p_bound_signature: Optional[frozenset] = None
         self._shard_p2p_active_topology_signature: Optional[frozenset] = None
         self._shard_p2p_direct_megatron_params: frozenset[str] = frozenset()
+        self._shard_p2p_quant_recipes: dict[str, Any] = {}
         self._shard_p2p_has_fallback_non_experts: bool = False
         self._shard_p2p_has_fallback_experts: bool = False
         self._shard_p2p_sync_seq: int = 0
@@ -421,6 +422,7 @@ class DeviceDirectBackend(CommBackend):
         self._shard_p2p_bound_signature = None
         self._shard_p2p_active_topology_signature = None
         self._shard_p2p_direct_megatron_params = frozenset()
+        self._shard_p2p_quant_recipes = {}
         self._shard_p2p_has_fallback_non_experts = False
         self._shard_p2p_has_fallback_experts = False
 
@@ -1210,11 +1212,7 @@ class DeviceDirectBackend(CommBackend):
         # non expert params
         pbar = tqdm(desc=f"[{self._group_name}] Update weights") if self._is_pp_src_rank else None
         use_shard_p2p_step = (
-            getattr(self, "_use_shard_p2p", False)
-            and not actor_fwd_only
-            and not self._lora_enabled
-            and not self.quantization_config
-            and not managed
+            getattr(self, "_use_shard_p2p", False) and not actor_fwd_only and not self._lora_enabled and not managed
         )
         if use_shard_p2p_step:
             self._rollout_version_updated_by_bucket = False
@@ -1566,6 +1564,12 @@ class DeviceDirectBackend(CommBackend):
             self._shard_p2p_driver is None
             or self._shard_p2p_bound_signature != self._shard_p2p_active_topology_signature
         )
+        if not need_bind and self._shard_p2p_driver is not None:
+            need_bind = self._shard_p2p_driver.check_eplb_layout_changed(
+                rollout_engines=ordered_engines,
+                async_rpc_launcher=_launch_shard_p2p_rpc,
+                rpc_waiter=ray.get,
+            )
         if need_bind:
             slot_bytes = max(1, int(getattr(self.args, "shard_p2p_staging_buffer_size", 128))) * 1024 * 1024
             try:
@@ -1575,6 +1579,7 @@ class DeviceDirectBackend(CommBackend):
                 m2l: dict[str, set[str]] = {}
                 candidate_specs: dict[str, dict[str, Any]] = {}
                 source_tensors: dict[str, torch.Tensor] = {}
+                quant_recipes: dict[str, Any] = {}
                 try:
                     if self._shard_p2p_driver is None or self._shard_p2p_driver.slot_bytes != slot_bytes:
                         if self._shard_p2p_driver is not None:
@@ -1594,6 +1599,8 @@ class DeviceDirectBackend(CommBackend):
                         bridge_converter=self._bridge_converter,
                         args=self.args,
                         parallel_coords=self._shard_p2p_parallel_coords,
+                        quantization_config=self.quantization_config,
+                        out_quant_recipes=quant_recipes,
                     )
                 except Exception as exc:
                     prep_err = str(exc) or type(exc).__name__
@@ -1620,7 +1627,9 @@ class DeviceDirectBackend(CommBackend):
                     rpc_waiter=ray.get,
                     engine_gpu_counts=ordered_gpu_counts,
                     source_is_live_gpu=source_is_live_gpu,
-                    replica_total_bytes=logical_total_bytes if logical_total_bytes > 0 else None,
+                    replica_total_bytes=None
+                    if (self.quantization_config or quant_recipes)
+                    else (logical_total_bytes if logical_total_bytes > 0 else None),
                 )
             except Exception:
                 self._shard_p2p_bound_signature = None
@@ -1642,6 +1651,7 @@ class DeviceDirectBackend(CommBackend):
             dist.all_reduce(fb_flags, op=dist.ReduceOp.MAX, group=gloo_group)
 
             self._shard_p2p_direct_megatron_params = direct_megatron
+            self._shard_p2p_quant_recipes = quant_recipes
             self._shard_p2p_has_fallback_non_experts = bool(fb_flags[0].item())
             self._shard_p2p_has_fallback_experts = bool(fb_flags[1].item())
             self._shard_p2p_bound_signature = self._shard_p2p_active_topology_signature
@@ -1671,7 +1681,12 @@ class DeviceDirectBackend(CommBackend):
         else:
             assert self._shard_p2p_driver is not None and self._shard_p2p_driver.schedule is not None
             my_slots = self._shard_p2p_driver.schedule.slots_by_src.get(rank, ())
-            needed_params = {pname for slot in my_slots for pname, _, _, _ in slot.source_chunk.param_slices}
+            q_recipes = self._shard_p2p_quant_recipes
+            needed_params = {
+                (q_recipes[pname].base_param if pname in q_recipes else pname)
+                for slot in my_slots
+                for pname, _, _, _ in slot.source_chunk.param_slices
+            }
             source_tensors = {
                 name: tensor.detach() for name, tensor in self._iter_shard_p2p_local_weights() if name in needed_params
             }
@@ -1687,6 +1702,7 @@ class DeviceDirectBackend(CommBackend):
             timeout_s=max(360.0, 120.0 * num_waves + 120.0),
         )
 
+        active_quant_recipes = self._shard_p2p_quant_recipes or None
         if audit is not None:
             self._shard_p2p_sync_seq += 1
             audit.run_pre_sync_verify(
@@ -1695,6 +1711,7 @@ class DeviceDirectBackend(CommBackend):
                 source_tensors=source_tensors,
                 sync_rpc_launcher=_launch_sync_rpc,
                 on_error=_reset_bound_signature,
+                quant_recipes=active_quant_recipes,
             )
 
         t_direct0 = time.monotonic()
@@ -1706,6 +1723,7 @@ class DeviceDirectBackend(CommBackend):
                 rollout_engines=ordered_engines,
                 async_rpc_launcher=_launch_sync_rpc,
                 rpc_waiter=ray.get,
+                quant_recipes=active_quant_recipes,
             )
         except Exception:
             # Force clean rebind on the next recovery step after any mid-sync failure.

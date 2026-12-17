@@ -12,8 +12,8 @@ BLOCK_SIZE = 8192
 def _copy(
     metadata,
     checks,
-    N: tl.constexpr,
-    COLUMNS: tl.constexpr,
+    N: tl.int64,
+    COLUMNS: tl.int64,
     BLOCK: tl.constexpr,
     VERIFY: tl.constexpr,
     ELEMENT: tl.constexpr,
@@ -34,7 +34,8 @@ def _copy(
     if VERIFY:
         # Every tile must replace its failure sentinel, including matching
         # tiles. A skipped launch must never appear to have passed validation.
-        tl.store(checks + tl.program_id(1) * tl.cdiv(N, BLOCK) + tl.program_id(0), mismatch.to(tl.int32))
+        tiles_per_rect = (N + BLOCK - 1) // BLOCK
+        tl.store(checks + tl.program_id(1).to(tl.int64) * tiles_per_rect + tl.program_id(0), mismatch.to(tl.int32))
 
 
 def launch(metadata, elements: int, columns: int, checks=None, *, itemsize: int) -> None:

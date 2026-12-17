@@ -922,8 +922,18 @@ class UpdateWeightFromTensor:
         self._hf_weight_iterator.param_filter.begin(("rollout",), gloo_group)
 
         all_engines = list(self.rollout_engines)
+        is_compressed_tensors = bool(
+            self.quantization_config and self.quantization_config.get("quant_method") == "compressed-tensors"
+        )
         self._call_engines_and_wait(all_engines, "pause_generation")
         self._call_engines_and_wait(all_engines, "flush_cache")
+        if is_compressed_tensors:
+            self._call_engines_and_wait(
+                all_engines,
+                "post_process_weights",
+                restore_weights_before_load=True,
+                post_process_quantization=False,
+            )
         self._call_engines_and_wait(all_engines, "begin_weight_update")
         dist.barrier(group=gloo_group)
 
@@ -975,7 +985,14 @@ class UpdateWeightFromTensor:
                 baseline_log_suffix="; released non-fallback NCCL PGs",
             )
 
-        if self._shard_p2p_driver is None or self._shard_p2p_bound_engines != tuple(all_engines):
+        need_bind = self._shard_p2p_driver is None or self._shard_p2p_bound_engines != tuple(all_engines)
+        if not need_bind and self._shard_p2p_driver is not None:
+            need_bind = self._shard_p2p_driver.check_eplb_layout_changed(
+                rollout_engines=all_engines,
+                async_rpc_launcher=_launch_shard_p2p_rpc,
+                rpc_waiter=ray.get,
+            )
+        if need_bind:
             slot_bytes = max(1, int(self.args.shard_p2p_staging_buffer_size)) * 1024 * 1024
             try:
                 prep_err: str | None = None
@@ -1017,7 +1034,9 @@ class UpdateWeightFromTensor:
                     async_rpc_launcher=_launch_shard_p2p_rpc,
                     rpc_waiter=ray.get,
                     engine_gpu_counts=gpu_counts,
-                    replica_total_bytes=logical_total_bytes if logical_total_bytes > 0 else None,
+                    replica_total_bytes=None
+                    if self.quantization_config
+                    else (logical_total_bytes if logical_total_bytes > 0 else None),
                 )
             except Exception:
                 self._shard_p2p_bound_engines = ()
@@ -1071,6 +1090,7 @@ class UpdateWeightFromTensor:
             self._shard_p2p_bound_engines = ()
             self._shard_p2p_bound_gpu_counts = ()
 
+        quant_recipes = getattr(self._shard_p2p_source, "quant_recipes", None) or None
         if audit is not None:
             # 3) Run Direct P2P in Triton VERIFY=True mode bit-for-bit against live native weights,
             # 4) then zero all SGLang parameters on GPU (~0.02s) so any unwritten param is caught loudly.
@@ -1081,6 +1101,7 @@ class UpdateWeightFromTensor:
                 source_tensors=source_tensors,
                 sync_rpc_launcher=_launch_shard_p2p_rpc,
                 on_error=_reset_bound_engines,
+                quant_recipes=quant_recipes,
             )
 
         t_direct0 = monotonic()
@@ -1092,6 +1113,7 @@ class UpdateWeightFromTensor:
                 rollout_engines=all_engines,
                 async_rpc_launcher=_launch_shard_p2p_rpc,
                 rpc_waiter=ray.get,
+                quant_recipes=quant_recipes,
             )
         except Exception:
             self._shard_p2p_bound_engines = ()
@@ -1136,6 +1158,13 @@ class UpdateWeightFromTensor:
         defer_generation = (
             getattr(self.args, "inference_recovery", False) and self.args.colocate and not self.args.hybrid
         )
+        if is_compressed_tensors:
+            self._call_engines_and_wait(
+                all_engines,
+                "post_process_weights",
+                restore_weights_before_load=False,
+                post_process_quantization=True,
+            )
         self._call_engines_and_wait(all_engines, "end_weight_update")
         self._call_engines_and_wait(all_engines, "update_weight_version", weight_version=str(self.weight_version))
         if not defer_generation:
