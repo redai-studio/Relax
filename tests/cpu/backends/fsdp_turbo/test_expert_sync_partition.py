@@ -65,22 +65,29 @@ def _engine_layout(ep: int, tp: int = 2, **overrides) -> dict:
 
 
 def _capture_engine_stream(monkeypatch=None) -> list[list[tuple[str, torch.Tensor]]]:
-    """Route the engine submission boundary of the expert stream into a list.
+    """Record the expert stream's chunks at the engine submission boundary.
 
-    The fake replaces serialization and IPC submission only; the chunk
-    sequence, gathers and partition logic under test still run for real.
+    The recorder delegates to the real ``_prepare_chunk_for_engine`` instead of
+    replacing it: every test rank runs unmounted (``_ipc_engine`` is None), so
+    the real implementation must take its no-engine early exit — deleting that
+    guard would run these ranks into the IPC gather/pin machinery, not into the
+    recorder — and the delegation asserts the real result stays empty instead
+    of papering over it.
     """
     captured: list[list[tuple[str, torch.Tensor]]] = []
+    real_prepare = wu.FSDPTurboUpdateWeight._prepare_chunk_for_engine
 
-    def fake_prepare(self, chunk, device, **kwargs):
+    def recording_prepare(self, chunk, device, **kwargs):
         captured.append(list(chunk))
-        return [], []
+        result = real_prepare(self, chunk, device, **kwargs)
+        assert result == ([], [])
+        return result
 
     if monkeypatch is not None:
-        monkeypatch.setattr(wu.FSDPTurboUpdateWeight, "_prepare_chunk_for_engine", fake_prepare)
+        monkeypatch.setattr(wu.FSDPTurboUpdateWeight, "_prepare_chunk_for_engine", recording_prepare)
     else:
         # mp.spawn workers run outside the monkeypatch fixture's lifetime.
-        wu.FSDPTurboUpdateWeight._prepare_chunk_for_engine = fake_prepare
+        wu.FSDPTurboUpdateWeight._prepare_chunk_for_engine = recording_prepare
     return captured
 
 

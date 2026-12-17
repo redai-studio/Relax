@@ -279,16 +279,20 @@ def _query_engine_layouts(engines: Sequence[ActorHandle], group) -> list[dict]:
     The expert stream's coverage depends on the engines' effective expert
     parallelism and placement, which ``--sglang-config`` YAML can rewrite after
     the CLI mirror; ``args.sglang_ep_size`` alone cannot confirm them. One rank
-    queries every engine through the same ``server_info``-backed RPC the
-    megatron expert-routing path uses, and the verdict (layouts or the failure)
-    is broadcast so every rank decides identically.
+    queries every engine's resolved server-info layout — the same
+    ``/server_info`` merge the megatron expert-routing path reads, without its
+    regular-only guard so P/D disaggregated groups answer too — and the verdict
+    (layouts or the failure) is broadcast so every rank decides identically.
     """
     if not engines:
         return []
     status: list[Any] = [None]
     if dist.get_rank(group=group) == 0:
         try:
-            status[0] = (ray.get([engine.get_expert_weight_sync_layout.remote() for engine in engines]), None)
+            results = ray.get([engine.get_server_info_layout.remote() for engine in engines])
+            # P/D disaggregated groups answer the layout fields the same way;
+            # the server-info merge carries no worker-type restriction.
+            status[0] = ([layout for layout, _info in results], None)
         except Exception as error:
             status[0] = ([], f"{type(error).__name__}: {error}")
     dist.broadcast_object_list(status, src=0, group=group)
@@ -795,11 +799,13 @@ class FSDPTurboUpdateWeight:
             partition_ok = 1
             static_ok = 1
             if not uncovered:
-                config: dict = (
-                    layouts[self._ipc_engine_index]
-                    if self._ipc_engine_index is not None and self._ipc_engine_index < len(layouts)
-                    else {}
-                )
+                # connect_rollout_engines builds the gather group and assigns
+                # the engine index from the same group table, and the layout
+                # query returns one entry per connected engine; a covered
+                # rank always has a valid index. A silent {} fallback would
+                # misread the engine as TP-only and mask a broken invariant.
+                assert self._ipc_engine_index is not None
+                config: dict = layouts[self._ipc_engine_index]
                 group_size = dist.get_world_size(group=self._ipc_gather_group)
                 engine_ep = int(config.get("ep_size") or 1)
                 tp_size = int(config.get("tp_size") or 1)
@@ -991,9 +997,14 @@ class FSDPTurboUpdateWeight:
 
     @torch.no_grad()
     def update_weights(self) -> None:
-        """version++, pause engines, then stream full-tensor chunks over
-        IPC."""
+        """version++, resolve the expert coverage, pause engines, then stream
+        full-tensor chunks over IPC."""
         self.weight_version += 1
+        # Resolve the expert coverage before any engine enters its weight
+        # update session: the layout query and the negotiated verdict raise
+        # on every rank, and the engines below stay paused-free — failing
+        # after pause/begin would strand them inside an open session.
+        expert_stream = self._resolve_expert_sync_mode()
         self.param_filter.begin(("rollout",), get_gloo_group())
         rank = dist.get_rank()
         timings: dict[str, float] | None = {} if _WSYNC_TIMING else None
@@ -1040,7 +1051,6 @@ class FSDPTurboUpdateWeight:
             logger.info(
                 "[fsdp_turbo] rollout offload without a weights CPU backup: re-sending frozen weights every round"
             )
-        expert_stream = self._resolve_expert_sync_mode()
         num_chunks = 0
         pending: tuple[list[ObjectRef], list[dict]] | None = None
         pending_error = None

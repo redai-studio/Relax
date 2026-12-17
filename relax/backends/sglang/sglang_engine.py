@@ -996,13 +996,20 @@ class SGLangEngine(RayActor):
             "update_weight_version", {"new_version": weight_version, "abort_all_requests": False}
         )
 
-    def get_expert_weight_sync_layout(self) -> dict:
-        """Return resolved layout settings for opt-in colocated expert routing
-        and direct BF16 loading."""
-        from relax.utils.misc import get_hf_config
+    def get_server_info_layout(self) -> tuple[dict, dict]:
+        """Merge ``/server_info`` with scheduler-side overrides into the
+        resolved parallelism and placement fields.
 
-        if self.node_rank != 0 or self.worker_type != "regular":
-            raise ValueError("Expert routing requires a regular node-0 rollout engine")
+        The first return value is the merged layout; the second is the raw
+        server info for callers that need its extra fields. Only the engine
+        group's node-0 worker serves HTTP, so other nodes cannot answer.
+        Unlike ``get_expert_weight_sync_layout`` this carries no worker-type
+        restriction: P/D disaggregated groups report the same layout fields,
+        and colocated trainers need them for coverage negotiation regardless
+        of their prefill/decode role.
+        """
+        if self.node_rank != 0:
+            raise ValueError("Engine layout reporting requires a node-0 rollout engine")
         for _ in range(2):
             info = self._get_engine_info("server_info", timeout=30)
             # /server_info can time out fetching scheduler state while still
@@ -1045,6 +1052,17 @@ class SGLangEngine(RayActor):
             if any(candidate != layouts[0] for candidate in layouts[1:]):
                 raise ValueError("Rollout schedulers disagree on the expert weight layout")
             layout = layouts[0]
+        return layout, info
+
+    def get_expert_weight_sync_layout(self) -> dict:
+        """Return resolved layout settings for opt-in colocated expert routing
+        and direct BF16 loading."""
+        from relax.utils.misc import get_hf_config
+
+        if self.worker_type != "regular":
+            raise ValueError("Expert routing requires a regular rollout engine")
+        layout, info = self.get_server_info_layout()
+        states = info.get("internal_states") or []
         # ROCm also reports device="cuda". The local platform probe only describes
         # receivers spawned here, not an externally managed HTTP engine.
         layout["is_cuda"] = (
