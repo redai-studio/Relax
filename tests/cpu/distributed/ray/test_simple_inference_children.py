@@ -368,6 +368,37 @@ def test_start_kv_onload_reraises_failed_prior_registration(monkeypatch):
     assert manager.status == "offload"
 
 
+def test_kv_onload_inline_failure_clears_task_for_retry(monkeypatch):
+    # SFT predict swallows single-step onload failures and retries next
+    # round; a failed task parked in _kv_onload_task after the inline
+    # onload_kv raised would make every later onload_kv (and offload) join
+    # and re-raise that stale exception instead of retrying the restore.
+    manager, engine = _kv_manager()
+    calls = []
+
+    def wait_all(refs, timeout):
+        calls.append(refs)
+        if len(calls) == 1:
+            raise RuntimeError("transient KV failure")
+
+    _install_wait_all(monkeypatch, wait_all)
+
+    async def scenario():
+        with pytest.raises(RuntimeError, match="transient KV failure"):
+            await _method("rollout.py", "RolloutManager", "onload_kv")(manager)
+        # The failed task was dropped, so the next predict round retries.
+        await _method("rollout.py", "RolloutManager", "onload_kv")(manager)
+        assert manager.status == "onload"
+        # And the successful inline onload dropped its task too: a later
+        # generation must not join a stale completed task and skip the
+        # real KV restore after an offload in between.
+        assert manager._kv_onload_task is None
+
+    asyncio.run(scenario())
+    # First attempt: the KV load failed; retry: KV load + continue.
+    assert calls == [["kv-ref"], ["kv-ref"], ["continue-ref"]]
+
+
 @pytest.mark.parametrize("mode", ["complete", "pending", "cancelled-generation", "cancelled-write", "failed-write"])
 def test_reset_data_window_drops_carryover_after_prefetch_is_terminal(monkeypatch, mode):
     class GenerateState:

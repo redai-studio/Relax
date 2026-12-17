@@ -1970,8 +1970,19 @@ class RolloutManager(ReloadableMixin):
             return
         if self.status == "onload":
             return
-        self._kv_onload_task = asyncio.create_task(self._onload_kv_impl())
-        await self._kv_onload_task
+        task = asyncio.create_task(self._onload_kv_impl())
+        self._kv_onload_task = task
+        try:
+            await task
+        finally:
+            # Both outcomes must drop the reference: a failed task left
+            # parked here would re-raise its stale exception on every later
+            # onload_kv/offload instead of retrying, and a completed one
+            # would make the next onload_kv join it and skip the real KV
+            # restore after an offload in between. The identity guard keeps
+            # a concurrent replacement of the field from being cleared.
+            if self._kv_onload_task is task:
+                self._kv_onload_task = None
 
     async def start_kv_onload(self):
         """Fire-and-forget KV onload for the training actor's weight

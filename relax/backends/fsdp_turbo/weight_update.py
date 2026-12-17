@@ -568,8 +568,11 @@ def _iter_ple_weight_chunks(
         # The engine group ranks every TP*PP*DP slot; the shard mapping only
         # depends on the TP position, so fold PP stages into it - stage >= 1
         # ranks would otherwise fall outside [0, tp_size) and never ship
-        # their shards.
-        first_shard, end_shard = _ple_shard_range(rows, shard_rows, group_rank % tp_size, tp_size, dp_attention)
+        # their shards. The uncovered-rank sentinel must stay negative:
+        # Python's modulo would fold -1 back into a valid TP rank and route
+        # a whole-table range onto a rank with no engine.
+        tp_rank = group_rank % tp_size if group_rank >= 0 else group_rank
+        first_shard, end_shard = _ple_shard_range(rows, shard_rows, tp_rank, tp_size, dp_attention)
         # Keep the global error check aligned across engines and ranks with no payload.
         rounds = torch.tensor(end_shard - first_shard, device="cpu")
         dist.all_reduce(rounds, op=dist.ReduceOp.MAX, group=get_gloo_group())
@@ -722,11 +725,11 @@ class FSDPTurboUpdateWeight:
         if failures:
             raise RuntimeError("FSDPTurbo weight sync failed: " + " | ".join(failures))
 
-    def _call_engines(self, method: str) -> None:
+    def _call_engines(self, method: str, *args, **kwargs) -> None:
         error = None
         if dist.get_rank() == 0:
             try:
-                results = ray.get([getattr(engine, method).remote() for engine in self.rollout_engines])
+                results = ray.get([getattr(engine, method).remote(*args, **kwargs) for engine in self.rollout_engines])
                 for result in results:
                     if isinstance(result, dict) and result.get("success") is False:
                         raise RuntimeError(str(result))
@@ -1178,24 +1181,17 @@ class FSDPTurboUpdateWeight:
 
         with _wsync_stage(timings, "final_barrier_s"):
             dist.barrier(group=get_gloo_group())
-        # Chunks already carry this round's version inline, but a round that
-        # streams zero chunks (every parameter filtered or frozen) would leave
-        # the engine's published version at the previous round - downstream
-        # staleness tracking (#669) then treats the engine as unsynced. Publish
-        # once more while generation is still paused: a mid-flight chunk
-        # failure raises before reaching here, so a failed partial load never
-        # publishes, and re-publishing the same value the chunks carried is a
-        # no-op for rounds that did stream.
-        version_error = None
-        if dist.get_rank() == 0:
-            try:
-                ray.get(
-                    [engine.update_weight_version.remote(str(self.weight_version)) for engine in self.rollout_engines]
-                )
-            except Exception as exc:
-                version_error = f"update_weight_version: {exc}; {getattr(exc, '__notes__', [])}"
-        self._check_errors(version_error)
+        # The engine publishes its weight version only here: chunks carry no
+        # inline version (the engine would publish the first successfully
+        # applied chunk's version immediately, so a mid-stream failure would
+        # publish a partial load), and publishing only after
+        # end_weight_update keeps a failed repack from leaving a new version
+        # behind. Rounds that stream zero chunks (every parameter filtered
+        # or frozen) still advance the published version here - downstream
+        # staleness tracking (#669) treats an engine left at the previous
+        # round as unsynced.
         self._call_engines("end_weight_update")
+        self._call_engines("update_weight_version", str(self.weight_version))
         self._call_engines("continue_generation")
         self._ple_tables_initialized = True
         self._frozen_params_synced = True
@@ -1400,11 +1396,15 @@ class FSDPTurboUpdateWeight:
         refs: list[ObjectRef] = []
         try:
             for packet in packets:
+                # No inline weight_version: the engine publishes the first
+                # successfully applied chunk's version immediately, so a
+                # mid-stream chunk failure would leave a new version
+                # published from a partial load. The round-end
+                # update_weight_version call is the single publish point.
                 refs.append(
                     self._ipc_engine.update_weights_from_tensor.remote(
                         serialized_named_tensors=packet,
                         load_format="flattened_bucket",
-                        weight_version=str(self.weight_version),
                     )
                 )
         except Exception:

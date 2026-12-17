@@ -210,6 +210,41 @@ def test_ple_stream_folds_pp_stage_into_tp_rank(monkeypatch):
     torch.testing.assert_close(tensor, table[32:64])
 
 
+def test_ple_stream_uncovered_rank_sentinel_stays_empty(monkeypatch):
+    # GenRM split ranks run the PLE stream with the sentinel group_rank=-1
+    # and the initial tp size of 1. Python's modulo would fold -1 back to
+    # rank 0 of a 1-way group, routing the whole-table range onto a rank with
+    # no engine: it would stream every shard (pinned to device memory just
+    # to discard it) and inflate the all-reduced round count for the whole
+    # cluster.
+    vocab = ModuleType("sglang.srt.layers.vocab_parallel_embedding")
+    vocab.DEFAULT_VOCAB_PADDING_SIZE = 64
+    vocab.pad_vocab_size = lambda size, padding=64: -(-size // padding) * padding
+    monkeypatch.setitem(sys.modules, "sglang.srt.layers.vocab_parallel_embedding", vocab)
+    monkeypatch.setattr(wu.dist, "all_reduce", lambda tensor, op=None, group=None: None)
+    monkeypatch.setattr(wu, "get_gloo_group", lambda: None)
+
+    chunks = list(
+        wu._iter_ple_weight_chunks(
+            lambda: [
+                (
+                    "model.layers.0.ple.ple_embedding.ngram_embedding.weight",
+                    torch.nn.Parameter(torch.zeros(128, 4)),
+                )
+            ],
+            buffer_size_bytes=1 << 20,
+            device=torch.device("cpu"),
+            num_shards=4,
+            group_rank=-1,
+            tp_size=1,
+            initialized=True,
+            dp_attention=False,
+        )
+    )
+
+    assert chunks == []
+
+
 def test_wsync_stage_accumulates_repeated_enters(monkeypatch):
     # Per-stream timing sums repeated enters under one key; a broken
     # accumulator would overwrite instead of add and under-report every
