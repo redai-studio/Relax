@@ -803,3 +803,66 @@ diff --git a/megatron/core/transformer/module.py b/megatron/core/transformer/mod
  
              def float16_convertor(val):
                  return val.bfloat16()
+diff --git a/megatron/core/transformer/multi_token_prediction.py b/megatron/core/transformer/multi_token_prediction.py
+index d9d2258..17a7e5a 100755
+--- a/megatron/core/transformer/multi_token_prediction.py
++++ b/megatron/core/transformer/multi_token_prediction.py
+@@ -619,4 +619,15 @@ class MTPLossAutoScaler(torch.autograd.Function):
+
+
++def get_mtp_normalization_counts(num_tokens, original_num_tokens, cp_group=None):
++    """Count targets across the entire sequence, including empty CP shards."""
++    cp_size = cp_group.size() if cp_group is not None else 1
++    if cp_size == 1:
++        return num_tokens, original_num_tokens, cp_size
++    original = torch.zeros_like(num_tokens) if original_num_tokens is None else original_num_tokens
++    counts = torch.stack((num_tokens, original))
++    torch.distributed.all_reduce(counts, group=cp_group)
++    return counts[0], counts[1], cp_size
++
++
+ def process_mtp_loss(
+     hidden_states: Tensor,
+@@ -687,9 +698,11 @@ def process_mtp_loss(
+         mtp_loss = compute_language_model_loss(mtp_labels, mtp_logits)
+         mtp_loss = loss_mask * mtp_loss
++        global_tokens, global_original, cp_size = get_mtp_normalization_counts(
++            num_tokens, original_num_tokens, cp_group
++        )
++        safe_tokens = global_tokens.clamp(min=1)
+         if is_training:
+-            # Safe divide without sync: mask numerator when num_tokens==0, divide by clamp(min=1)
+-            mtp_loss_for_log = (
+-                torch.sum(mtp_loss) * (num_tokens > 0).to(mtp_loss.dtype)
+-            ) / num_tokens.clamp(min=1)
++            # The tracker averages the contributions over DP and CP.
++            mtp_loss_for_log = mtp_loss.detach().sum() * cp_size / safe_tokens
+             MTPLossLoggingHelper.save_loss_to_tracker(
+                 mtp_loss_for_log,
+@@ -699,21 +712,11 @@ def process_mtp_loss(
+             )
+         mtp_loss_scale = config.mtp_loss_scaling_factor / config.mtp_num_layers
++        # finalize_model_grads divides by the original token count in per-token
++        # mode. Otherwise, compensate for the CP average of the gradients.
+         if config.calculate_per_token_loss:
+-            # When calculate_per_token_loss is enabled, finalize_model_grads will
+-            # divide all gradients by total_num_tokens (from main loss).
+-            # However, MTP has fewer valid tokens due to rolling. To ensure correct
+-            # per-token gradient weighting, we normalize by the rolled token count
+-            # and re-scale by the original token count.
+-            # Avoid division by zero
+-            num_tokens_safe = torch.clamp(num_tokens, min=1)
+-            mtp_loss_normalized = (
+-                mtp_loss_scale * mtp_loss * (original_num_tokens / num_tokens_safe)
+-            )
+-            hidden_states = MTPLossAutoScaler.apply(hidden_states, mtp_loss_normalized)
++            mtp_loss_normalized = mtp_loss_scale * mtp_loss * (global_original / safe_tokens)
+         else:
+-            safe_num_tokens = num_tokens.clamp(min=1)
+-            hidden_states = MTPLossAutoScaler.apply(
+-                hidden_states, mtp_loss_scale * mtp_loss / safe_num_tokens
+-            )
++            mtp_loss_normalized = mtp_loss_scale * mtp_loss * cp_size / safe_tokens
++        hidden_states = MTPLossAutoScaler.apply(hidden_states, mtp_loss_normalized)
+
+     return hidden_states
