@@ -75,15 +75,14 @@ def check_transfer_queue_version() -> None:
     except PackageNotFoundError as e:
         raise ImportError(
             "transferqueue is not installed. Fully async training requires a training image built with "
-            "Relax's TransferQueue patch. Use an image built from this Relax checkout; "
-            "see docker/patch/transferqueue/README.md."
+            "the pinned TransferQueue revision. Use an image built from this Relax checkout."
         ) from e
 
     if parse_version(installed) < parse_version(_MIN_TQ_VERSION):
         raise RuntimeError(
             f"transferqueue {installed} is out of date (requires >= {_MIN_TQ_VERSION}). "
-            "Fully async training requires a training image built with Relax's TransferQueue patch. "
-            "Use an image built from this Relax checkout; see docker/patch/transferqueue/README.md."
+            "Fully async training requires a training image built with the pinned TransferQueue revision. "
+            "Use an image built from this Relax checkout."
         )
 
 
@@ -758,6 +757,15 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 "--qwen38-sft-mok-packing",
                 action="store_true",
                 help="Use the patched Qwen3.8 Megatron Bridge layout with 32-row MoK MXFP8 tiles per CP shard.",
+            )
+            parser.add_argument(
+                "--sft-dp-balance-strategy",
+                choices=["kk", "lpt"],
+                default="kk",
+                help="Assign SFT samples before local packing. kk keeps equal sample counts. lpt assigns the "
+                "longest samples first to the least loaded rank and allows unequal counts. Requires the "
+                "TransferQueue partition_fn callback. With sharded prepacking, LPT runs per shard. "
+                "LPT MoE padding requires the matching Relax Megatron router patch.",
             )
             parser.add_argument(
                 "--sft-packing-strategy",
@@ -4870,7 +4878,6 @@ def relax_validate_args(args):
 
     _validate_cpt_args(args)
     _validate_sft_mask_reasoning_args(args)
-
     if is_offline:
         if not args.custom_dataset_class_path and not args.prompt_data:
             raise ValueError(f"--loss-type {args.loss_type} requires --prompt-data.")
@@ -5190,6 +5197,26 @@ def relax_validate_args(args):
         args.use_routing_replay = True
 
     apply_custom_config_overrides(args)
+    if args.sft_dp_balance_strategy not in ("kk", "lpt"):
+        raise ValueError("--sft-dp-balance-strategy must be kk or lpt")
+    if args.sft_dp_balance_strategy == "lpt" and (
+        not is_sft_mode(args)
+        or is_i2i_sft(args)
+        or args.task_type != "causal_lm"
+        or args.sft_training_mode != "sft"
+        or args.train_backend != "megatron"
+        or not args.use_dynamic_batch_size
+        or args.n_samples_per_prompt != 1
+        or args.sft_wholepack
+        or args.debug_train_only
+        or args.fully_async
+        or args.hybrid
+    ):
+        raise ValueError(
+            "--sft-dp-balance-strategy lpt requires dynamic Megatron causal-LM SFT with "
+            "--n-samples-per-prompt 1 and no wholepack, debug-only, fully async or hybrid mode."
+        )
+
     if getattr(args, "async_eval_reward_num_workers", None) is not None and args.disable_eval_async_judge:
         logger.warning(
             "Ignoring --async-eval-reward-num-workers=%s because "
