@@ -46,6 +46,12 @@ def test_grpo_without_chunk_loss_uses_dense_logits():
 
     result = _forward_token_log_probs(model, ids, mask, temperature=0.5)
 
-    model.assert_called_once_with(input_ids=ids, attention_mask=mask, use_cache=False)
+    model.assert_called_once()
+    assert model.call_args.args == ()
+    kwargs = model.call_args.kwargs
+    assert set(kwargs) == {"input_ids", "attention_mask", "use_cache"}
+    torch.testing.assert_close(kwargs["input_ids"], ids, rtol=0, atol=0)
+    torch.testing.assert_close(kwargs["attention_mask"], mask, rtol=0, atol=0)
+    assert kwargs["use_cache"] is False
     expected = (logits[:, :-1] / 0.5).log_softmax(-1).gather(-1, ids[:, 1:, None]).squeeze(-1)
     torch.testing.assert_close(result, expected)
