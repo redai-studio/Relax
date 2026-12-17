@@ -27,6 +27,8 @@ def attention_for_selection(
 
     batch, length, heads, width = query.shape
     long_backend = Envs.RELAX_QWEN38_QSA_MIXED_LONG_BACKEND
+    if long_backend == "grouped_cp":
+        raise ValueError("Grouped CP QSA backend requires context_parallel_size > 1")
     validate_geometry(long_backend, heads, key.shape[2], width, key.shape[-1])
     if selection.compress_ratio != 4 or selection.selected_ids is None:
         raise ValueError("Mixed QSA requires native selected four-token block IDs")
@@ -69,8 +71,9 @@ def forward(
     if Envs.RELAX_QWEN38_QSA_FUSED_ATTENTION:
         raise ValueError("Mixed QSA must not be combined with fused attention")
     if self.config.context_parallel_size != 1:
-        if not Envs.RELAX_QWEN38_QSA_CP or Envs.RELAX_QWEN38_QSA_MIXED_LONG_BACKEND != "cute":
-            raise NotImplementedError("Mixed QSA CP requires the opt-in CuTe CP path")
+        cp_backend = Envs.RELAX_QWEN38_QSA_MIXED_LONG_BACKEND
+        if not Envs.RELAX_QWEN38_QSA_CP or cp_backend not in ("cute", "grouped_cp"):
+            raise NotImplementedError("Mixed QSA CP requires the opt-in CuTe or Grouped CP path")
         return selector_forward(self, hidden_states, rotary_pos_emb, packed_seq_params, output_format)
     if self.config.qsa_indexer_loss_coeff != 0:
         raise NotImplementedError("Mixed QSA supports CP1 frozen Stage-1 indexers")

@@ -690,6 +690,23 @@ def _calculate_log_probs_and_entropy_chunk(
     with_entropy_grad: bool = True,
     log_prob_keep_mask: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    from relax.utils.env import Envs
+
+    if Envs.RELAX_FUSED_LOGPROB_ENTROPY and log_prob_keep_mask is None:
+        from relax.utils.training.fused_logprob_entropy import (
+            fused_vocab_parallel_logprob_entropy,
+            is_fused_logprob_entropy_supported,
+        )
+
+        if is_fused_logprob_entropy_supported(logits, log_prob_keep_mask):
+            return fused_vocab_parallel_logprob_entropy(
+                logits,
+                tokens,
+                tp_group,
+                with_entropy=with_entropy,
+                with_entropy_grad=with_entropy_grad,
+            )
+
     log_prob, entropy = _VocabParallelLogProbEntropy.apply(
         logits,
         tokens,

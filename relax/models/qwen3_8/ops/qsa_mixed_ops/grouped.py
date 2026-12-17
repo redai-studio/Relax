@@ -167,12 +167,32 @@ class _Grouped(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         q, k, v, indices, out, lse = ctx.saved_tensors
-        dq = torch.empty_like(q, dtype=torch.float32)
-        dk = torch.zeros_like(k, dtype=torch.float32)
-        dv = torch.zeros_like(v, dtype=torch.float32)
-        _backward[(q.shape[0], k.shape[1])](
-            q, k, v, indices, out, lse, grad.contiguous(), dq, dk, dv, **ctx.params, **ctx.backward_launch
-        )
+        if Envs.RELAX_QWEN38_QSA_GROUPED_CSR_BACKWARD:
+            from relax.models.qwen3_8.ops.qsa_mixed_ops.grouped_csr_bwd import csr_grouped_backward
+
+            dq, dk, dv = csr_grouped_backward(
+                q,
+                k,
+                v,
+                indices,
+                out,
+                lse,
+                grad,
+                scale=ctx.params["SCALE"],
+                bf16_products=ctx.params["BF16_PRODUCTS"],
+                dq_block_k=ctx.params["BK"],
+                dq_num_warps=ctx.backward_launch["num_warps"],
+                dq_num_stages=ctx.backward_launch["num_stages"],
+                split_threshold=Envs.RELAX_QWEN38_QSA_GROUPED_CSR_SPLIT_THRESHOLD,
+                num_splits=Envs.RELAX_QWEN38_QSA_GROUPED_CSR_NUM_SPLITS,
+            )
+        else:
+            dq = torch.empty_like(q, dtype=torch.float32)
+            dk = torch.zeros_like(k, dtype=torch.float32)
+            dv = torch.zeros_like(v, dtype=torch.float32)
+            _backward[(q.shape[0], k.shape[1])](
+                q, k, v, indices, out, lse, grad.contiguous(), dq, dk, dv, **ctx.params, **ctx.backward_launch
+            )
         if ctx.gradient_group is not None:
             import torch.distributed as dist
 
