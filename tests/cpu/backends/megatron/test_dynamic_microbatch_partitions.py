@@ -170,8 +170,7 @@ def test_lpt_shards_share_one_step_despite_unequal_counts(data_module, monkeypat
     real = [part for i, part in enumerate(iterators[0].micro_batch_indices) if i not in expected_dummy]
     assert sorted(idx for part in real for idx in part) == list(range(len(lengths)))
 
-    # Even a rank with five rows must reject the step if its peer would
-    # repeat a real sample through the MoE router.
+    # Real peers must also use reduced global token counts when a rank pads.
     args.num_experts = 8
 
     def reduce_with_min_rows(bounds, *, op, group):
@@ -180,5 +179,10 @@ def test_lpt_shards_share_one_step_despite_unequal_counts(data_module, monkeypat
         bounds.copy_(torch.tensor([2, -1]))
 
     monkeypatch.setattr(data_module.dist, "all_reduce", reduce_with_min_rows)
-    with pytest.raises(ValueError, match="LPT MoE"):
-        data_module.get_data_iterator(args, [], rollout)
+    iterators, counts = data_module.get_data_iterator(args, [], rollout)
+    assert counts == [2]
+    assert iterators[0].dummy_micro_batch_offsets == expected_dummy
+    first, last = (iterators[0].get_next(["total_lengths"]) for _ in range(2))
+    assert "__lpt_dummy_peer__" not in first
+    assert last.get("__is_dummy__", False) == bool(expected_dummy)
+    assert last.get("__lpt_dummy_peer__", False) == (not expected_dummy)

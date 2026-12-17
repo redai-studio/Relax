@@ -765,7 +765,7 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help="Assign SFT samples before local packing. kk keeps equal sample counts. lpt assigns the "
                 "longest samples first to the least loaded rank and allows unequal counts. Requires the "
                 "TransferQueue partition_fn callback. With sharded prepacking, LPT runs per shard. "
-                "LPT MoE training rejects steps that would require dummy microbatches.",
+                "LPT MoE padding requires the matching Relax Megatron router patch.",
             )
             parser.add_argument(
                 "--sft-packing-strategy",

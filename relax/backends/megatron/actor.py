@@ -343,6 +343,7 @@ class _SFTPrepackedDeviceIterator:
         device: torch.device,
     ) -> None:
         self._packed_cpu = packed_cpu
+        self.first_lpt_dummy: int | None = None
         self._next_device_micro_batch: tuple[PrepackedBatch, Any] | None = first_device_micro_batch
         self._next_ready_event = first_ready_event
         self._copy_stream = copy_stream
@@ -358,6 +359,8 @@ class _SFTPrepackedDeviceIterator:
 
         assert self._next_device_micro_batch is not None
         current_batch, current_meta = self._next_device_micro_batch
+        if self.first_lpt_dummy is not None and self._offset >= self.first_lpt_dummy:
+            current_batch["packed_seq_params"].relax_moe_dummy = current_batch.get("__is_dummy__", False)
         train_stream = device_module.current_stream(self._device)
         train_stream.wait_event(self._next_ready_event)
         record_tensors_on_stream(current_batch, train_stream)
@@ -1701,14 +1704,18 @@ class MegatronTrainRayActor(TrainRayActor):
         # TP=1 has no intra-TP agreement to perform. Fold shape and readiness
         # checks into one unconditional DP collective in the common ready case.
         same_microbatch_count = False
+        lpt_moe = self.args.sft_dp_balance_strategy == "lpt" and getattr(self.args, "num_experts", None)
         fast_ready = False
         if mpu.get_tensor_model_parallel_world_size() == 1:
             ready = window is not None and local_error is None
             k = len(window.packed_micro_batches) if ready else 0
-            bounds = torch.tensor([k, -k, int(not ready)], dtype=torch.int, device="cpu")
+            values = [k, -k, int(not ready)]
+            if lpt_moe:
+                values.append(-len(window.rollout_data["total_lengths"]) if ready else 0)
+            bounds = torch.tensor(values, dtype=torch.int, device="cpu")
             dp_host_group = mpu.get_data_parallel_group_gloo(with_context_parallel=False)
             dist.all_reduce(bounds, op=dist.ReduceOp.MAX, group=dp_host_group)
-            max_k, neg_min_k, missing = bounds.tolist()
+            max_k, neg_min_k, missing, *row_bound = bounds.tolist()
             fast_ready = not missing
             same_microbatch_count = max_k == -neg_min_k
         if fast_ready:
@@ -1733,9 +1740,10 @@ class MegatronTrainRayActor(TrainRayActor):
             tp_max_k = int(tp_bounds[0].item())
             tp_max_samples, tp_min_samples = int(tp_bounds[2].item()), -int(tp_bounds[3].item())
 
-            dp_k_bounds = torch.tensor([tp_max_k], dtype=torch.int, device=device)
+            values = [tp_max_k, -tp_min_samples] if lpt_moe else [tp_max_k]
+            dp_k_bounds = torch.tensor(values, dtype=torch.int, device=device)
             dist.all_reduce(dp_k_bounds, op=dist.ReduceOp.MAX, group=dp_group)
-            max_k = int(dp_k_bounds[0].item())
+            max_k, *row_bound = dp_k_bounds.tolist()
 
             global_samples = torch.tensor([local_samples], dtype=torch.int, device=device)
             dist.all_reduce(global_samples, op=dist.ReduceOp.SUM, group=dp_group)
@@ -1767,8 +1775,7 @@ class MegatronTrainRayActor(TrainRayActor):
         first_device_micro_batch = window.first_device_micro_batch
         first_ready_event = window.first_ready_event
 
-        # Repartition to the DP maximum. Propagate an unsafe LPT MoE
-        # schedule through the same peer error check as other repack failures.
+        # Repartition to the DP maximum, padding only after exhausting real rows.
         repack_error: BaseException | None = None
         if local_k < max_k:
             try:
@@ -1815,6 +1822,8 @@ class MegatronTrainRayActor(TrainRayActor):
             self._sft_copy_stream,
             self._sft_device,
         )
+        if lpt_moe and -row_bound[0] < max_k:
+            iterator.first_lpt_dummy = -row_bound[0]
         return window.rollout_data, iterator, local_k
 
     def _sft_prepack_local_batch_size(self) -> int:

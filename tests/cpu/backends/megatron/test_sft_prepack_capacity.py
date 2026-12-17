@@ -5,6 +5,7 @@
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from tests.cpu.backends.megatron.test_data_vpp import _load_data_module
 
@@ -57,7 +58,7 @@ def test_allgather_capacity_rejects_budget_smaller_than_padding(partitioning):
 
 
 @pytest.mark.parametrize("strategy", ["balanced", "binpack"])
-def test_lpt_moe_splits_real_rows_and_rejects_replay(partitioning, strategy):
+def test_lpt_moe_splits_real_rows_before_padding(partitioning, strategy):
     args = SimpleNamespace(
         max_tokens_per_gpu=16,
         allgather_cp=False,
@@ -68,5 +69,46 @@ def test_lpt_moe_splits_real_rows_and_rejects_replay(partitioning, strategy):
     groups, dummy = partitioning.plan_sft_prepack(args, [10, 3, 2], 2)
     assert not dummy and len(groups) == 2 and all(groups)
     assert sorted(i for group in groups for i in group) == [0, 1, 2]
-    with pytest.raises(ValueError, match="LPT MoE"):
-        partitioning.plan_sft_prepack(args, [15], 2)
+    groups, dummy = partitioning.plan_sft_prepack(args, [15], 2)
+    assert len(groups) == 2 and dummy == {1}
+
+
+@pytest.mark.parametrize("cp", [1, 2])
+def test_lpt_dummy_replaces_long_multimodal_payload_before_packing(partitioning, monkeypatch, cp):
+    d = partitioning
+    args = SimpleNamespace(
+        sft_dp_balance_strategy="lpt",
+        loss_type="sft",
+        qwen38_sft_mok_packing=False,
+        enable_mtp_training=True,
+        sft_chunked_logits=False,
+        is_vl_model=cp > 1,
+    )
+    monkeypatch.setattr(d, "get_args", lambda: args)
+    monkeypatch.setattr(d, "PackedSeqParams", SimpleNamespace)
+    d.mpu.get_context_parallel_world_size = lambda: cp
+    d.mpu.get_context_parallel_rank = lambda: 0
+    original = torch.arange(254 * 1024)
+    raw = dict(
+        tokens=[original],
+        total_lengths=[len(original)],
+        response_lengths=[len(original)],
+        loss_masks=[torch.ones_like(original)],
+        dataset_ids=[7],
+        multimodal_train_inputs=[{"pixel_values": torch.ones(2, 3)}],
+    )
+    if cp == 1:
+        iterator = iter([({**raw, "__is_dummy__": True}, None)])
+    else:
+        iterator = d.DataIterator(raw, micro_batch_indices=[[0]], dummy_micro_batch_offsets={0})
+    packed = d.get_batch(iterator, list(raw), pad_multiplier=4, is_vl_model=cp > 1, pack_device=torch.device("cpu"))
+    assert packed["total_lengths"] == packed["response_lengths"] == [2]
+    assert packed["dataset_ids"] == [7]
+    assert packed["tokens"].shape == (1, 8)
+    assert not packed["tokens"].any() and not packed["full_loss_masks"].any()
+    assert not packed.get("multimodal_train_inputs")
+    assert packed["packed_seq_params"].relax_moe_dummy
+    if cp > 1:
+        assert packed["vlm_packed_seq_params"].relax_moe_dummy
+        assert not packed["unsplit_mtp_loss_mask"].any()
+    assert raw["total_lengths"] == [254 * 1024] and original[-1] == 254 * 1024 - 1
