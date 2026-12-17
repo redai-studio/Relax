@@ -12,20 +12,22 @@ import torch.nn.functional as F
 from safetensors.torch import save_file
 from torch import nn
 
-from relax.backends.fsdp_turbo import glm5_next
-from relax.backends.fsdp_turbo.glm5_next import (
-    _is_glm5_expert_param,
+from relax.backends.fsdp_turbo.model_utils import sft_microbatch_loss, sft_microbatch_nll_stats
+from relax.backends.fsdp_turbo.models.glm5_next import (
+    adapter as glm5_next_adapter,
+)
+from relax.backends.fsdp_turbo.models.glm5_next import (
     build_glm5_next_optimizer_param_groups,
     format_sft_producer_audit_digest,
     glm5_next_grad_norm_breakdown,
     is_glm5_next,
     is_glm5_next_audit_enabled,
     is_glm5_next_no_decay_param,
+    load_glm5_next_shards,
     normalize_glm5_next_layer_types,
     resolve_fsdp_turbo_optimizer_params,
 )
-from relax.backends.fsdp_turbo.glm5_next_weights import load_glm5_next_shards
-from relax.backends.fsdp_turbo.model_utils import sft_microbatch_loss, sft_microbatch_nll_stats
+from relax.backends.fsdp_turbo.models.glm5_next.adapter import _is_glm5_expert_param
 
 
 def test_is_glm5_next_and_layer_type_normalization() -> None:
@@ -109,7 +111,7 @@ def test_glm5_next_sft_projects_only_supervised_tokens_and_casts_pixels() -> Non
 
 
 def test_glm5_next_sft_supports_multibatch_right_padding_and_chunked_ce(monkeypatch) -> None:
-    monkeypatch.setattr(glm5_next, "_CE_CHUNK_ROWS", 2)
+    monkeypatch.setattr(glm5_next_adapter, "_CE_CHUNK_ROWS", 2)
     model = _Glm5NextStub()
     batch = {
         "tokens": [torch.tensor([0, 1, 0, 1]), torch.tensor([1, 0, 1])],

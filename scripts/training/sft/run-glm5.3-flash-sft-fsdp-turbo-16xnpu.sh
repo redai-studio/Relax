@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 # GLM-5.3-Flash multimodal SFT on native FSDPTurbo, one 910C host with 16 logical devices.
-# See configs/turbo_config/glm5_3_flash.md for setup and alignment details.
+# See configs/turbo_config/glm5_3_flash/README.md for setup and alignment details.
 set -eo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -12,9 +12,9 @@ NUM_GPUS_PER_NODE="${NUM_GPUS_PER_NODE:-16}"
 TOTAL_DEVICES=$((NNODES * NUM_GPUS_PER_NODE))
 if [[ -z "${TURBO_CONFIG:-}" ]]; then
     if [[ "$TOTAL_DEVICES" == 32 ]]; then
-        TURBO_CONFIG="$RELAX_ROOT/configs/turbo_config/glm5_3_flash_32die.yaml"
+        TURBO_CONFIG="$RELAX_ROOT/configs/turbo_config/glm5_3_flash/32die.yaml"
     else
-        TURBO_CONFIG="$RELAX_ROOT/configs/turbo_config/glm5_3_flash.yaml"
+        TURBO_CONFIG="$RELAX_ROOT/configs/turbo_config/glm5_3_flash/16die.yaml"
     fi
 fi
 FSDPTURBO_ROOT="${FSDPTURBO_ROOT:-/root/FSDPTurbo}"

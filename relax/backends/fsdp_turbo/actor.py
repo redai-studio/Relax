@@ -245,7 +245,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         from fsdp_turbo.training.factories import OptimizerFactory, SchedulerFactory
 
         optimizer_config = turbo_config.optimizer
-        from .glm5_next import resolve_fsdp_turbo_optimizer_params
+        from .models.glm5_next import resolve_fsdp_turbo_optimizer_params
         from .performance_config import optimizer_options
 
         optimizer_params, group_stats = resolve_fsdp_turbo_optimizer_params(
@@ -536,7 +536,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             from fsdp_turbo.training.clip_grads import clip_grad_norm
 
             if self._glm5_next_sft:
-                from .glm5_next import glm5_next_grad_norm_breakdown, is_glm5_next_audit_enabled
+                from .models.glm5_next import glm5_next_grad_norm_breakdown, is_glm5_next_audit_enabled
 
                 if is_glm5_next_audit_enabled():
                     grad_breakdown = glm5_next_grad_norm_breakdown(self.turbo)
@@ -621,7 +621,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         per_token_loss = bool(self.args.calculate_per_token_loss)
         step_token_count = sft_step_supervised_tokens(rollout_data) if per_token_loss else None
         if self._glm5_next_sft:
-            from .glm5_next import is_glm5_next_audit_enabled
+            from .models.glm5_next import is_glm5_next_audit_enabled
 
             if is_glm5_next_audit_enabled():
                 from relax.utils.sft_utils import align_loss_mask_for_sft

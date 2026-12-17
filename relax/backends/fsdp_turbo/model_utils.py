@@ -20,7 +20,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional
 
-from relax.backends.fsdp_turbo.glm5_next import build_glm5_next_turbo, glm5_next_token_nll, is_glm5_next
+from relax.backends.fsdp_turbo.models.glm5_next import build_glm5_next_turbo, glm5_next_token_nll, is_glm5_next
 from relax.backends.fsdp_turbo.router_precision import enable_qwen4_router_fp32
 from relax.engine.sft.runtime import is_sft_mode
 from relax.utils.device import make_current_torch_device

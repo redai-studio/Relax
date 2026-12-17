@@ -1,6 +1,6 @@
 # GLM-5.3-Flash SFT on 910C
 
-Default single-host mode uses one 910C host (8 physical cards x 2 dies = 16 logical devices) with sufficient host RAM for CPU offload. An opt-in dual-host mode uses two 910C hosts (16 physical cards / 32 logical devices) via `configs/turbo_config/glm5_3_flash_32die.yaml`. The full GLM-5.3-Flash text model has 45 layers (`hidden_size=4096`, `intermediate_size=12288`, `moe_intermediate_size=2048`, 288 routed experts). A 16-layer reduced BF16 checkpoint has ~99.01B parameters (3 dense layers, 13 sparse MoE layers with 288 routed experts, and a ~0.37B frozen vision tower). With CPU offload, FP32 master weights, gradients and two Adam moments for the ~98.6B trainable language-model parameters take about 1.44 TiB across the host. Full 45-layer training needs a multi-node parallelism plan.
+Default single-host mode uses one 910C host (8 physical cards x 2 dies = 16 logical devices) with sufficient host RAM for CPU offload. An opt-in dual-host mode uses two 910C hosts (16 physical cards / 32 logical devices) via `configs/turbo_config/glm5_3_flash/32die.yaml`. The full GLM-5.3-Flash text model has 45 layers (`hidden_size=4096`, `intermediate_size=12288`, `moe_intermediate_size=2048`, 288 routed experts). A 16-layer reduced BF16 checkpoint has ~99.01B parameters (3 dense layers, 13 sparse MoE layers with 288 routed experts, and a ~0.37B frozen vision tower). With CPU offload, FP32 master weights, gradients and two Adam moments for the ~98.6B trainable language-model parameters take about 1.44 TiB across the host. Full 45-layer training needs a multi-node parallelism plan.
 
 ## Environment
 
@@ -32,7 +32,7 @@ Defaults match the 16-layer H800 SFT alignment recipe:
 
 ## Expert FSDP
 
-To test Expert FSDP on 16 logical devices, copy `configs/turbo_config/glm5_3_flash.yaml`, update `distributed` as below, and point `TURBO_CONFIG` to the copy:
+To test Expert FSDP on 16 logical devices, copy `configs/turbo_config/glm5_3_flash/16die.yaml`, update `distributed` as below, and point `TURBO_CONFIG` to the copy:
 
 ```yaml
 expert_parallel_size: 8
@@ -57,7 +57,7 @@ export HCCL_SOCKET_IFNAME="$NIC" GLOO_SOCKET_IFNAME="$NIC" TP_SOCKET_IFNAME="$NI
 NNODES=2 NUM_STEPS=14 bash scripts/training/sft/run-glm5.3-flash-sft-fsdp-turbo-16xnpu.sh
 ```
 
-- When `NNODES=2` and `TURBO_CONFIG` is unset, the launcher selects `configs/turbo_config/glm5_3_flash_32die.yaml` (`fully_shard_parallel_size=32`, `expert_parallel_size=32`, `expert_fully_shard_parallel_size=1`, `288 / 32 = 9` routed experts per logical die, ~0.72 TiB/host CPU offload footprint for the 16-layer checkpoint).
+- When `NNODES=2` and `TURBO_CONFIG` is unset, the launcher selects `configs/turbo_config/glm5_3_flash/32die.yaml` (`fully_shard_parallel_size=32`, `expert_parallel_size=32`, `expert_fully_shard_parallel_size=1`, `288 / 32 = 9` routed experts per logical die, ~0.72 TiB/host CPU offload footprint for the 16-layer checkpoint).
 - Compared to the 16-GPU H800 Megatron alignment baseline (`EP=16`, `TP=4`, `CP=4`), dual-host 910C runs `EP=32` (`data_size=32`, 4 samples per logical die at `GBS=128`) while keeping `--calculate-per-token-loss`, global batch size `128`, seed `42`, and Megatron-aligned AdamW grouping identical.
 - As a safety guard, setting `NNODES > 1` without both `RELAX_ENTRYPOINT_MODE` and `MASTER_ADDR` fails fast before `local-npu.sh` so multi-node runs never trigger local process cleanup.
 - Set `RELAX_GLM5_SFT_AUDIT=1` only when collecting per-step producer index digests and pre-clip dense/expert gradient norm breakdowns; keep it unset for standard throughput benchmarking.

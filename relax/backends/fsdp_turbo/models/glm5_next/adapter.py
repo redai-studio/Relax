@@ -488,9 +488,10 @@ def build_glm5_next_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> t
     )
     from fsdp_turbo.utils.dtype import get_dtype
 
-    from relax.backends.fsdp_turbo.glm5_next_weights import load_glm5_next_shards
     from relax.backends.fsdp_turbo.model_utils import _apply_param_freeze, _exclude_frozen_visual_from_fsdp
     from relax.utils.device import make_current_torch_device
+
+    from .weights import load_glm5_next_shards
 
     register_glm5_next()
     architecture = Glm5NextConfig.from_pretrained(args.hf_checkpoint)

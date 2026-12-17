@@ -1112,7 +1112,7 @@ class SFT(Base):
             f"pool={_PRODUCER_POOL_SIZE}), put {time.monotonic() - put_started:.1f}s"
         )
         if Envs.RELAX_GLM5_SFT_AUDIT:
-            from relax.backends.fsdp_turbo.glm5_next import format_sft_producer_audit_digest
+            from relax.backends.fsdp_turbo.models.glm5_next import format_sft_producer_audit_digest
 
             audit_digest = format_sft_producer_audit_digest(self.step, samples)
             if audit_digest is not None:
