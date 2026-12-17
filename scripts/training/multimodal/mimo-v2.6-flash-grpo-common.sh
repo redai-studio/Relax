@@ -47,7 +47,8 @@ TRAIN_CMD=(
     --sglang-router-policy consistent_hashing --sglang-router-request-timeout-secs 1800
     --sglang-watchdog-timeout 3600 --sglang-context-length "$CONTEXT_LENGTH" --sglang-chunked-prefill-size 2048
     --sglang-json-model-override-args '{"moe_router_dtype":"float32"}'
-    --sglang-dtype bfloat16 --sglang-disable-cuda-graph --sglang-mem-fraction-static 0.85
+    --sglang-dtype bfloat16 --sglang-mem-fraction-static 0.85
+    --sglang-disable-decode-cuda-graph --sglang-disable-prefill-cuda-graph
     "${TASK_ARGS[@]}"
     "$@"
 )

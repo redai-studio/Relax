@@ -1,30 +1,25 @@
 ---
 name: sglang-upgrade
-description: Upgrade the sglang version used by Relax's training Docker image. Use when bumping/upgrading sglang (changing the base image tag), rebasing docker/patch/latest/sglang.patch onto a new sglang release, or porting Relax's sglang customizations forward to a new version. Covers the version-determination mechanism, using THUDM/slime as the patch-rebase reference, classifying private patches into upstreamed-vs-still-needed, and validating the rebased patch against the exact target source.
+description: Upgrade SGLang in Relax training images. Use when changing the SGLang base image, rebasing the SGLang patch, or porting Relax customizations. Start with upstream release notes and breaking changes, then check affected Relax entrypoints and validate the patch against the target source.
 ---
 
-# 升级 Relax 的 sglang 版本
+# 升级 Relax 的 SGLang 版本
 
-把 Relax 训练镜像依赖的 sglang 升级到新版本。最大的工作量永远是 **rebase `docker/patch/latest/sglang.patch`**;核心方法是 **以 THUDM/slime 已 rebase 好的同版本 patch 为骨架,只 port Relax 真正私有且未被上游吸收的改动**。
+## 0. 先读官方 Release Notes，优先检查 Breaking changes
 
-升级时建议维护一份 `docs/draft/sglang-<ver>-upgrade-plan.md` 决策日志(见第 8 节),记录本次保留/丢弃的私有改动与验证清单,可作为下次升级的模板。
+先读本次升级跨过的每个版本（含目标版本）的 [SGLang 官方 Release Notes](https://github.com/sgl-project/sglang/releases)。优先读 **Breaking changes** 和关联的迁移指南，再看默认行为、依赖和硬件支持的变化。列出对 Relax 的影响和验证方法后，再改镜像或参考 THUDM/slime 的补丁。
 
-## 0. 先搞清楚版本是怎么定的(关键前提)
+1. 用上游发布标签读取正文，例如用 `gh release view v1.0.0 --repo sgl-project/sglang --json body --jq .body` 查看 1.0.0 的说明。镜像的 CUDA 后缀不属于发布标签。如果发布说明只列了示例或某版没有说明，查目标源码中的参数解析、环境变量注册和启动校验，补全移除和改名清单。
+2. 按变更逐项查找 Relax 的实际调用点。检查 Rollout、GenRM 和 OPD Teacher 各自注入的环境变量，追踪训练脚本、示例和配置中带前缀的 CLI 参数及取值，并核对 Python API、HTTP 接口和鉴权。区分不同平台实际使用的版本。
+3. 在目标版本上验证受影响的入口。把各角色生成的环境变量交给上游启动校验，把脚本展开后的参数交给实际解析器。例如 [v1.0.0](https://github.com/sgl-project/sglang/releases/tag/v1.0.0) 会拒绝已有 `SGLANG_` 对应项的旧 `SGL_` 变量，即使值是 `false` 或同时设置了新名。
 
-sglang 版本 **不在 `requirements.txt` / `pyproject.toml` 固定**,完全由 Docker 构建决定:
+## 1. 核对镜像和源码版本
 
-- `docker/Dockerfile:4` 的 `ARG BASE_IMAGE=lmsysorg/sglang:<tag>` —— **版本由此唯一确定**。
-- 历史上可能有 `git clone -b <branch> ... && rsync` 的**源码 overlay**(例如曾用 `update-transformers-v5` 给老镜像 backport transformers 5.x)。新镜像原生支持后应**删除 overlay**。
-- `docker/patch/latest/sglang.patch`(真实文件,非软链)通过 `git apply --3way` 打入。
-- 运行时 `--sglang-*` 参数(`relax/utils/arguments.py`)。
-
-注意:`rsync` overlay 只替换源码,不动镜像里 setuptools_scm 固化的 `.dist-info`,所以 `pip show sglang` 可能与实际源码版本不符。
-
-## 1. 前置确认
+分别核对 `docker/Dockerfile`、`docker/Dockerfile.cu13` 等目标镜像的 `BASE_IMAGE`、源码提交和实际应用的版本补丁。源码 overlay 可能让 `pip show sglang` 与运行时代码不一致。
 
 ```bash
 # 目标镜像是否存在(注意 -cuXXX 后缀 = CUDA 版本,如 -cu129 = CUDA 12.9)
-docker pull lmsysorg/sglang:<NEW_TAG>            # 或查 hub.docker.com
+docker pull <TARGET_IMAGE>
 # 目标版本对 transformers 等的要求(决定 overlay 能否删、requirements 怎么改)
 git show <NEW_TAG>:python/pyproject.toml | grep -iE "transformers==|huggingface_hub"
 ```
@@ -115,21 +110,23 @@ cp /tmp/relax_new.patch /root/data/Relax/docker/patch/latest/sglang.patch
 - 删除过时的源码 overlay(如 `update-transformers-v5` rsync 段)。
 - CUDA 耦合项:若 `-cuXXX` 变了,复核 tilelang wheel 源、flash-attn/apex/TE 重编、cudnn 版本(注:slime 在 cu129 base 上 tilelang 仍用 cu128)。
 - `torch_memory_saver`:跟进 slime 的 `TMS_CUDA_MAJOR` **自动探测**写法 `$(python -c 'import torch; print(torch.version.cuda.split(".")[0])')`;commit 取 redai-studio fork 的 HEAD(先确认比 slime 用的新,别降级)。
-- `docker/Dockerfile.npu` 的 `git clone -b <tag>` 同步。
+- 只有在 NPU 镜像也升级时才同步修改 `docker/Dockerfile.npu`，按其目标版本单独核对兼容性。
 
 `requirements.txt`(属 AGENTS.md "Ask First",改前确认):
 - `transformers`:**不固定版本**(与 slime 一致),由基线镜像提供;否则 `pip install -r` 会把镜像自带的版本降级造成冲突。
 - 复核 `sglang-router`、`huggingface_hub` 与新版兼容。
 - `pip install --ignore-installed PyJWT`:slime 加的防御行(规避 distutils 装的 PyJWT 无法卸载报错)。**先不加,构建真撞到再补**。
 
-## 8. 记录决策 + 验证清单
+## 8. 记录决策和验证结果
 
-把以下写入 `docs/draft/sglang-<ver>-upgrade-plan.md`:
+在升级记录（如 `docs/draft/sglang-<ver>-upgrade-plan.md`）中列出以下内容。
+
+- 官方 Release Notes 链接及相关的 **Breaking changes**。逐项记录受影响的入口、处理方式和验证结果，标明未验证项。
 - **保留的 Relax 私有改动**(及适配说明)
 - **丢弃的项 + 依据**(标注"已上游/已覆盖,待实跑验证")
 - **必须实跑验证的项**(优先级):BF16 MoE 走上游路径、权重同步/colocate 切换、各私有功能模型、transformers 新版兼容。
 
-完成标准:`git apply --check` exit 0 + 改动文件语法通过。镜像构建与实跑需 GPU 环境,属后续验证。
+补丁须通过 `git apply --check` 和语法检查。按第 0 节逐项核对运行时兼容性，分别记录参数校验、镜像构建和 GPU 实跑的结果。
 
 ## 常见坑
 
