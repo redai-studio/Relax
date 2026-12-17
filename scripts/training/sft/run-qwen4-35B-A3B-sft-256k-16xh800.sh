@@ -94,6 +94,9 @@ MOE_ARGS=(
     --moe-flex-dispatcher-backend deepep
     --moe-flex-dispatcher-num-sms 48
     --moe-shared-expert-overlap
+    # UltraEP reserves two slots per EP rank for replicas of hot experts.
+    --moe-enable-ultraep
+    --moe-num-redundant-experts-per-rank 2
 )
 
 PERF_ARGS=(
