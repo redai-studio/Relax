@@ -1256,7 +1256,7 @@ class RuntimeDomain:
         # This per-agent release contract is independent of SessionCapacity.
         # Read only explicit command settings, never ambient process environment.
         release_intent = "0"
-        for setting in getattr(args, "agent_env", ()):
+        for setting in args.agent_env:
             key, separator, value = setting.partition("=")
             if key.strip() == "AGENT_REQUIRE_RESOURCE_RELEASE":
                 if not separator or value not in ("0", "1"):
@@ -1282,7 +1282,7 @@ class RuntimeDomain:
         if standalone_eager_session_generation:
             if (
                 rollout_mode != "train"
-                or getattr(args, "n_samples_per_prompt", None) != 16
+                or args.n_samples_per_prompt != 16
                 or per_node not in (64, 68, 72)
                 or incremental is not True
                 or concurrency != 32

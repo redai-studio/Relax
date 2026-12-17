@@ -465,6 +465,7 @@ def test_genrm_launch_respects_instance_config(
         warm_hf_checkpoint_page_cache=False,
         optimize_routing_replay=False,
         num_gpus_per_node=8,
+        train_backend="megatron",
         hf_checkpoint=str(policy),
         genrm_model_path=str(judge),
         genrm_engine_config=config if isolated else {},
@@ -656,6 +657,7 @@ def test_engine_rejects_mm_replay_without_local_capture(
         use_rollout_mm_embedding_replay=True,
         sglang_router_ip=None,
         sglang_router_port=None,
+        train_backend="megatron",
     )
     engine = module.SGLangEngine(args, rank=0)
     monkeypatch.setattr(module.Envs, "RELAX_REPLAY_REFERENCES", True)
@@ -890,6 +892,7 @@ def test_distributed_update_selects_same_checkpoint_nextn_runners(
         fully_async=True,
         rollout_num_gpus_per_engine=1,
         coordinator_url="http://dcs",
+        train_backend="megatron",
     )
     create_client = Mock()
     monkeypatch.setattr(module, "create_client", create_client)
@@ -1060,6 +1063,7 @@ def test_genrm_prefill_cuda_graph_respects_memory_saver_and_overrides(
         num_gpus_per_node=8,
         genrm_model_path="/test/genrm",
         genrm_engine_config=overrides,
+        hf_checkpoint=None,
         seed=42,
         offload_rollout=offload,
         use_rollout_routing_replay=False,
@@ -1439,7 +1443,7 @@ def _check_native_transport_validation(monkeypatch, actual, expected):
 def test_external_engine_diagnostics_do_not_disclose_credentials(monkeypatch, sglang_engine_module, caplog, mismatch):
     module = sglang_engine_module
     secret, actual_secret = "expected-private-admin-key", "actual-private-api-key"
-    engine = module.SGLangEngine(SimpleNamespace(), 0)
+    engine = module.SGLangEngine(SimpleNamespace(train_backend="megatron"), 0)
     engine.server_host, engine.server_port = "worker", 8000
     engine._skip_router_registration = True
     expected = {"admin_api_key": secret, "api_key": actual_secret, "model_path": "expected"}
@@ -1479,7 +1483,13 @@ def test_rollout_and_engine_share_the_launch_key_for_admin_requests(monkeypatch,
     monkeypatch.delenv("SGLANG_ADMIN_API_KEY", raising=False)
     server_args = {"node_rank": 0, "host": "worker", "port": 8000}
     monkeypatch.setattr(module, "_compute_server_args", lambda *_args, **_kwargs: (server_args, []))
-    args = SimpleNamespace(colocate=colocate, rollout_external=False, sglang_router_ip=None, sglang_router_port=None)
+    args = SimpleNamespace(
+        colocate=colocate,
+        rollout_external=False,
+        sglang_router_ip=None,
+        sglang_router_port=None,
+        train_backend="megatron",
+    )
     prepare_rollout_admin_key(args)
     engine = module.SGLangEngine(copy.copy(args), 0)
     engine._init_normal = Mock()
@@ -1527,7 +1537,11 @@ def test_file_hicache_config_enables_versioned_weight_control(
     }
     monkeypatch.setattr(module, "_compute_server_args", lambda *_args, **_kwargs: (server_args, []))
     args = SimpleNamespace(
-        fully_async=True, rollout_external=True, sglang_router_ip="router", sglang_router_port=30000
+        fully_async=True,
+        rollout_external=True,
+        sglang_router_ip="router",
+        sglang_router_port=30000,
+        train_backend="megatron",
     )
     engine = module.SGLangEngine(args, 0, worker_type="prefill")
     engine._init_external = Mock()

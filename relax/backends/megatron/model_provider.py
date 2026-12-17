@@ -507,7 +507,7 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
         if (
             not _is_qwen38_provider(provider)
             or getattr(args, "qkv_format", "thd") != "thd"
-            or getattr(args, "allgather_cp", False)
+            or args.allgather_cp
             or getattr(args, "dynamic_context_parallel", False)
         ):
             raise ValueError("Quad zigzag requires a Qwen packed THD provider with static per-document CP")

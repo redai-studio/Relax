@@ -2339,7 +2339,7 @@ def _compute_genrm_server_args(
 
     # A judge with a different architecture cannot consume the policy's model-specific options.
     if inherit_rollout_config:
-        policy_adapters = model_launch_adapters(getattr(args, "hf_checkpoint", None))
+        policy_adapters = model_launch_adapters(args.hf_checkpoint)
         judge_adapters = model_launch_adapters(hf_model_path)
         for adapter in set(policy_adapters).difference(judge_adapters):
             for name in adapter.MODEL_CONFIG_FIELDS:
@@ -2538,7 +2538,7 @@ def _compute_server_args(
             loaders.append(EXPERT_SLICE_LOADER)
         if args.colocate and NATIVE_SYNC_FENCE_LOADER not in loaders:
             loaders.append(NATIVE_SYNC_FENCE_LOADER)
-        if getattr(args, "use_shard_p2p_weight_sync", False):
+        if args.use_shard_p2p_weight_sync:
             from relax.distributed.checkpoint_service.backends.shard_p2p.common import (
                 SHARD_P2P_LOADER,
                 shard_p2p_admission_reason,
