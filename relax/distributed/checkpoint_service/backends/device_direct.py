@@ -770,6 +770,11 @@ class DeviceDirectBackend(CommBackend):
             if outcome[0] is not None:
                 raise RuntimeError(f"Rollout weight group PP{source['pp_rank']} rebuild failed: {outcome[0]}")
 
+        sp2p_flags = [None] * dist.get_world_size(group)
+        dist.all_gather_object(sp2p_flags, bool(getattr(self, "_use_shard_p2p", False)), group=group)
+        if not all(sp2p_flags):
+            self._use_shard_p2p = False
+            self._close_shard_p2p()
         if getattr(self, "_use_shard_p2p", False):
             self._validate_shard_p2p_receivers(group, health_source)
 
@@ -1571,6 +1576,10 @@ class DeviceDirectBackend(CommBackend):
                 rpc_waiter=ray.get,
             )
         if need_bind:
+            # Invalidate prior bound state up-front so any failure during rebind
+            # leaves bound signature cleared and forces clean rebind on retry.
+            self._shard_p2p_bound_signature = None
+            self._shard_p2p_quant_recipes = {}
             slot_bytes = max(1, int(getattr(self.args, "shard_p2p_staging_buffer_size", 128))) * 1024 * 1024
             try:
                 prep_err: str | None = None
@@ -1631,24 +1640,25 @@ class DeviceDirectBackend(CommBackend):
                     if (self.quantization_config or quant_recipes)
                     else (logical_total_bytes if logical_total_bytes > 0 else None),
                 )
+                direct_megatron = resolve_direct_megatron_params(
+                    rank=rank,
+                    world_size=world_size,
+                    gloo_group=gloo_group,
+                    local_megatron_to_logical=m2l,
+                    direct_logical_params=schedule.direct_logical_params,
+                    local_weights=local_weights,
+                    parallel_coords=self._shard_p2p_parallel_coords,
+                )
+                local_fb_non_exp = any(
+                    ".experts." not in name and name not in direct_megatron for name, _ in local_weights
+                )
+                local_fb_exp = any(".experts." in name and name not in direct_megatron for name, _ in local_weights)
+                fb_flags = torch.tensor([int(local_fb_non_exp), int(local_fb_exp)], dtype=torch.int32, device="cpu")
+                dist.all_reduce(fb_flags, op=dist.ReduceOp.MAX, group=gloo_group)
             except Exception:
                 self._shard_p2p_bound_signature = None
+                self._shard_p2p_quant_recipes = {}
                 raise
-            direct_megatron = resolve_direct_megatron_params(
-                rank=rank,
-                world_size=world_size,
-                gloo_group=gloo_group,
-                local_megatron_to_logical=m2l,
-                direct_logical_params=schedule.direct_logical_params,
-                local_weights=local_weights,
-                parallel_coords=self._shard_p2p_parallel_coords,
-            )
-            local_fb_non_exp = any(
-                ".experts." not in name and name not in direct_megatron for name, _ in local_weights
-            )
-            local_fb_exp = any(".experts." in name and name not in direct_megatron for name, _ in local_weights)
-            fb_flags = torch.tensor([int(local_fb_non_exp), int(local_fb_exp)], dtype=torch.int32, device="cpu")
-            dist.all_reduce(fb_flags, op=dist.ReduceOp.MAX, group=gloo_group)
 
             self._shard_p2p_direct_megatron_params = direct_megatron
             self._shard_p2p_quant_recipes = quant_recipes

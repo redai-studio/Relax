@@ -319,24 +319,35 @@ _NCCL_TO_UCX_IB_ENV: tuple[tuple[str, str, str], ...] = (
 )
 
 
-def _matches_nccl_ib_hca(hca_name: str, nccl_ib_hca: str) -> bool:
-    """Evaluate standard `NCCL_IB_HCA` include/exclude filter expressions."""
+def _matches_nccl_ib_hca(hca_name: str, nccl_ib_hca: str, port: str | None = None) -> bool:
+    """Evaluate standard `NCCL_IB_HCA` include/exclude filter expressions,
+    honoring leading `^` negation, list-wide/per-entry `=` exact match, and
+    optional `:port` suffixes."""
     spec = nccl_ib_hca.strip()
     if not spec:
         return True
     exclude = spec.startswith("^")
     if exclude:
         spec = spec[1:]
+    list_exact = spec.startswith("=")
+    if list_exact:
+        spec = spec[1:]
     items = [tok.strip() for tok in spec.split(",") if tok.strip()]
     if not items:
         return True
 
     def _hit(tok: str) -> bool:
-        exact = tok.startswith("=")
-        if exact:
+        exact = list_exact or tok.startswith("=")
+        if tok.startswith("="):
             tok = tok[1:]
-        base = tok.split(":", 1)[0]
-        return hca_name == base if exact else hca_name.startswith(base)
+        if ":" in tok:
+            base, req_port = tok.split(":", 1)
+        else:
+            base, req_port = tok, None
+        name_ok = (hca_name == base) if exact else hca_name.startswith(base)
+        if not name_ok:
+            return False
+        return req_port is None or port is None or port == req_port
 
     matched = any(_hit(tok) for tok in items)
     return (not matched) if exclude else matched
@@ -385,8 +396,6 @@ def _select_gpu_affine_rdma_devices(
     except OSError:
         return None
     for hca in entries:
-        if not _matches_nccl_ib_hca(hca, nccl_hca):
-            continue
         hca_dev = os.path.join(ib_root, hca, "device")
         ports_dir = os.path.join(ib_root, hca, "ports")
         if not os.path.exists(hca_dev) or not os.path.isdir(ports_dir):
@@ -394,6 +403,8 @@ def _select_gpu_affine_rdma_devices(
         active_port: str | None = None
         try:
             for port in sorted(os.listdir(ports_dir), key=lambda p: (len(p), p)):
+                if not _matches_nccl_ib_hca(hca, nccl_hca, port=port):
+                    continue
                 state_path = os.path.join(ports_dir, port, "state")
                 try:
                     with open(state_path, encoding="utf-8") as fh:
@@ -959,16 +970,19 @@ class StagingPool:
     def ensure_quant_scratch(self, min_bytes: int) -> torch.Tensor:
         if self._quant_scratch_u8 is None or int(self._quant_scratch_u8.numel()) < min_bytes:
             alloc_bytes = max(32 * 1024 * 1024, ((min_bytes + 4095) // 4096) * 4096)
-            with _tms_disable_ctx():
-                torch.cuda.set_device(self.device)
-                self._quant_scratch_u8 = torch.empty(alloc_bytes, dtype=torch.uint8, device=self.device)
+            torch.cuda.set_device(self.device)
+            self._quant_scratch_u8 = torch.empty(alloc_bytes, dtype=torch.uint8, device=self.device)
         return self._quant_scratch_u8
+
+    def release_quant_scratch(self) -> None:
+        self._quant_scratch_u8 = None
 
     def clear_live_pack_cache(self) -> None:
         self._live_pack_cache.clear()
 
     def close(self) -> None:
         self._live_pack_cache.clear()
+        self._quant_scratch_u8 = None
         self.imported_ipc_bufs.clear()
         self.imported_relay_ipc_bufs.clear()
         for peer_rank in list(self._peer_names):
@@ -985,6 +999,47 @@ class StagingPool:
         self._registrations.clear()
 
 
+class _BoundedQuantCache:
+    """Per-stream LRU cache of online-quantized `(weight, scale)` pairs bounded
+    by a byte budget so split matrices / separated w+s slots quantize once
+    without accumulating unbounded VRAM across layers or waves."""
+
+    def __init__(self, max_bytes: int) -> None:
+        self.max_bytes = max(0, int(max_bytes))
+        self._items: collections.OrderedDict[
+            tuple[int, str, str, str], tuple[tuple[torch.Tensor, torch.Tensor], int]
+        ] = collections.OrderedDict()
+        self._cur_bytes = 0
+
+    def __contains__(self, key: tuple[int, str, str, str]) -> bool:
+        return key in self._items
+
+    def get(self, key: tuple[int, str, str, str]) -> tuple[torch.Tensor, torch.Tensor] | None:
+        entry = self._items.get(key)
+        if entry is None:
+            return None
+        self._items.move_to_end(key)
+        return entry[0]
+
+    def put(self, key: tuple[int, str, str, str], pair: tuple[torch.Tensor, torch.Tensor]) -> None:
+        self.pop(key)
+        nbytes = int(pair[0].numel() * pair[0].element_size() + pair[1].numel() * pair[1].element_size())
+        while self._items and self._cur_bytes + nbytes > self.max_bytes:
+            _, (_, evicted_nb) = self._items.popitem(last=False)
+            self._cur_bytes -= evicted_nb
+        self._items[key] = (pair, nbytes)
+        self._cur_bytes += nbytes
+
+    def pop(self, key: tuple[int, str, str, str]) -> None:
+        entry = self._items.pop(key, None)
+        if entry is not None:
+            self._cur_bytes -= entry[1]
+
+    def clear(self) -> None:
+        self._items.clear()
+        self._cur_bytes = 0
+
+
 def load_source_chunk_into_buffer(
     slot: TransferSlot,
     source_tensors: Mapping[str, torch.Tensor],
@@ -994,55 +1049,70 @@ def load_source_chunk_into_buffer(
     flat_u8_cache: dict[str, torch.Tensor] | None = None,
     quant_recipes: Mapping[str, Any] | None = None,
     pool: StagingPool | None = None,
+    quant_cache: _BoundedQuantCache | None = None,
+    quant_uses: dict[tuple[int, str, str, str], int] | None = None,
 ) -> None:
     """Copy a slot's contiguous source slices from CPU (pinned or unpinned) or
     GPU into `h2d_view`, performing online FP8/MXFP4 quantization inside the
     slot when ``param_name`` maps to a ``QuantizedSourceRecipe``."""
     from .quant_kernels import materialize_quantized_pair
 
-    pair_refcount: dict[tuple[str, str, str], int] = {}
-    pair_full_slices: dict[tuple[str, str, str], dict[str, tuple[int, int, int]]] = {}
+    wave_id = int(slot.wave_id)
+    pair_refcount: dict[tuple[int, str, str, str], int] = quant_uses if quant_uses is not None else {}
+    pair_full_slices: dict[tuple[int, str, str, str], dict[str, tuple[int, int, int]]] = {}
+    slot_pair_counts: dict[tuple[int, str, str, str], int] = {}
     if quant_recipes:
         for param_name, param_off, buf_off, nbytes in slot.source_chunk.param_slices:
             recipe = quant_recipes.get(param_name)
             if recipe is not None:
-                pkey = (recipe.base_param, recipe.sub_id, recipe.quant_mode)
-                pair_refcount[pkey] = pair_refcount.get(pkey, 0) + 1
+                pkey = (wave_id, recipe.base_param, recipe.sub_id, recipe.quant_mode)
+                slot_pair_counts[pkey] = slot_pair_counts.get(pkey, 0) + 1
+                if quant_uses is None:
+                    pair_refcount[pkey] = pair_refcount.get(pkey, 0) + 1
                 if recipe.quant_mode == "mxfp4_g32" and param_off == 0:
                     entry = pair_full_slices.setdefault(pkey, {})
                     if recipe.part not in entry:
                         entry[recipe.part] = (buf_off, nbytes, recipe.src_rows * recipe.src_cols)
 
     is_cuda_dst = h2d_view.is_cuda
-    pinned_ring = pool.ensure_pinned_h2d_ring() if (is_cuda_dst and pool is not None) else None
     cur_stream = (
         (stream if stream is not None else torch.cuda.current_stream(h2d_view.device)) if is_cuda_dst else None
     )
 
     h2d_copy_fn = None
-    if is_cuda_dst and pool is not None and pinned_ring is not None and cur_stream is not None:
+    if is_cuda_dst and pool is not None and cur_stream is not None:
 
         def _stage_cpu_sub(cpu_sub: torch.Tensor) -> torch.Tensor:
             nb = int(cpu_sub.numel()) * int(cpu_sub.element_size())
             scratch = pool.ensure_quant_scratch(nb)
-            pinned_ring.copy_cpu_u8_to_gpu(cpu_sub.reshape(-1).view(torch.uint8), scratch, cur_stream)
+            flat_cpu = cpu_sub.reshape(-1).view(torch.uint8)
+            if flat_cpu.is_pinned():
+                scratch[:nb].copy_(flat_cpu, non_blocking=True)
+            else:
+                pool.ensure_pinned_h2d_ring().copy_cpu_u8_to_gpu(flat_cpu, scratch, cur_stream)
             return scratch[:nb].view(cpu_sub.dtype).reshape(cpu_sub.shape)
 
         h2d_copy_fn = _stage_cpu_sub
 
-    quant_cache: dict[tuple[str, str, str], tuple[torch.Tensor, torch.Tensor]] = {}
-    direct_done: set[tuple[str, str, str]] = set()
+    active_quant_cache = quant_cache if quant_cache is not None else _BoundedQuantCache(1 << 60)
+    direct_done: set[tuple[int, str, str, str]] = set()
     ctx = torch.cuda.stream(stream) if stream is not None else nullcontext()
     with ctx:
         for param_name, param_off, buf_off, nbytes in slot.source_chunk.param_slices:
             recipe = quant_recipes.get(param_name) if quant_recipes else None
             if recipe is not None:
-                pkey = (recipe.base_param, recipe.sub_id, recipe.quant_mode)
+                pkey = (wave_id, recipe.base_param, recipe.sub_id, recipe.quant_mode)
                 if pkey in direct_done:
                     continue
-                if recipe.quant_mode == "mxfp4_g32":
+                if recipe.quant_mode == "mxfp4_g32" and pkey not in active_quant_cache:
                     fs = pair_full_slices.get(pkey)
-                    if fs is not None and "w" in fs and "s" in fs and pair_refcount.get(pkey, 0) == 2:
+                    if (
+                        fs is not None
+                        and "w" in fs
+                        and "s" in fs
+                        and slot_pair_counts.get(pkey, 0) == 2
+                        and pair_refcount.get(pkey, 0) == 2
+                    ):
                         w_off, w_nb, w_elems = fs["w"]
                         s_off, s_nb, _ = fs["s"]
                         if w_nb == w_elems // 2 and s_nb == w_elems // 32:
@@ -1056,9 +1126,11 @@ def load_source_chunk_into_buffer(
                                 packed_out=packed_out,
                                 scale_out=scale_out,
                             )
+                            pair_refcount[pkey] = 0
                             direct_done.add(pkey)
                             continue
-                pair = quant_cache.get(pkey)
+                pair = active_quant_cache.get(pkey)
+                newly_created = pair is None
                 if pair is None:
                     pair = materialize_quantized_pair(
                         source_tensors[recipe.base_param],
@@ -1066,7 +1138,6 @@ def load_source_chunk_into_buffer(
                         device=h2d_view.device,
                         h2d_copy_fn=h2d_copy_fn,
                     )
-                    quant_cache[pkey] = pair
                 part_tensor = pair[0] if recipe.part == "w" else pair[1]
                 src_u8 = part_tensor.contiguous().reshape(-1).view(torch.uint8)
                 h2d_view[buf_off : buf_off + nbytes].copy_(
@@ -1075,7 +1146,9 @@ def load_source_chunk_into_buffer(
                 rem = pair_refcount[pkey] - 1
                 pair_refcount[pkey] = rem
                 if rem <= 0:
-                    quant_cache.pop(pkey, None)
+                    active_quant_cache.pop(pkey)
+                elif newly_created:
+                    active_quant_cache.put(pkey, pair)
                 continue
             src_u8 = flat_u8_cache.get(param_name) if flat_u8_cache is not None else None
             if src_u8 is None:
@@ -1090,10 +1163,12 @@ def load_source_chunk_into_buffer(
                 is_cuda_dst
                 and src_slice.device.type == "cpu"
                 and not src_slice.is_pinned()
-                and pinned_ring is not None
+                and pool is not None
                 and cur_stream is not None
             ):
-                pinned_ring.copy_cpu_u8_to_gpu(src_slice, h2d_view[buf_off : buf_off + nbytes], cur_stream)
+                pool.ensure_pinned_h2d_ring().copy_cpu_u8_to_gpu(
+                    src_slice, h2d_view[buf_off : buf_off + nbytes], cur_stream
+                )
             else:
                 h2d_view[buf_off : buf_off + nbytes].copy_(
                     src_slice,
@@ -1189,6 +1264,37 @@ def run_sender_slots_gpu(
             if hdl is not None:
                 inflight_xfers[p].append((hdl, owned))
         prof_post_s += time.monotonic() - t0
+
+    # Track per-stream, per-wave quantized pair reuse across adjacent multi-slot
+    # matrices under a bounded byte budget so split matrices / separated w+s
+    # slots quantize once without accumulating VRAM across waves.
+    quant_cache_budget = max(int(pool.slot_bytes) * 2, 64 * 1024 * 1024)
+    h2d_quant_cache = _BoundedQuantCache(quant_cache_budget)
+    h2d_quant_uses: dict[tuple[int, str, str, str], int] = {}
+    live_quant_cache = _BoundedQuantCache(quant_cache_budget)
+    live_quant_uses: dict[tuple[int, str, str, str], int] = {}
+    if quant_recipes:
+        for sl in slots:
+            sl_wave = int(sl.wave_id)
+            sl_has_cpu = any(
+                source_tensors[quant_recipes[n].base_param if n in quant_recipes else n].device.type != "cuda"
+                for n, _, _, _ in sl.source_chunk.param_slices
+            )
+            sl_uses_h2d = pool.h2d_buf is not None and (bool(sl.local_ipc_scatters) or sl_has_cpu)
+            if sl_uses_h2d:
+                for n, _, _, _ in sl.source_chunk.param_slices:
+                    rec = quant_recipes.get(n)
+                    if rec is not None:
+                        pk = (sl_wave, rec.base_param, rec.sub_id, rec.quant_mode)
+                        h2d_quant_uses[pk] = h2d_quant_uses.get(pk, 0) + 1
+            else:
+                seen_sl_pks: set[tuple[int, str, str, str]] = set()
+                for n, _, _, _ in sl.source_chunk.param_slices:
+                    rec = quant_recipes.get(n)
+                    if rec is not None:
+                        seen_sl_pks.add((sl_wave, rec.base_param, rec.sub_id, rec.quant_mode))
+                for pk in seen_sl_pks:
+                    live_quant_uses[pk] = live_quant_uses.get(pk, 0) + 1
 
     try:
         while (
@@ -1294,6 +1400,8 @@ def run_sender_slots_gpu(
                             flat_u8_cache=flat_u8_cache,
                             quant_recipes=quant_recipes,
                             pool=pool,
+                            quant_cache=h2d_quant_cache,
+                            quant_uses=h2d_quant_uses,
                         )
                         h2d_done[p].record(h2d_stream)
                         prof_h2d_s += time.monotonic() - t_h0
@@ -1319,7 +1427,8 @@ def run_sender_slots_gpu(
                         from .quant_kernels import materialize_quantized_pair
 
                         t_p0 = time.monotonic()
-                        live_quant_cache: dict[tuple[str, str, str], tuple[torch.Tensor, torch.Tensor]] = {}
+                        slot_wave = int(slot.wave_id)
+                        slot_live_pairs: dict[tuple[int, str, str, str], tuple[torch.Tensor, torch.Tensor]] = {}
                         with torch.cuda.stream(pack_stream):
                             if slot.remote_packs:
                                 remapped = pool.get_live_remote_packs(slot)
@@ -1330,13 +1439,15 @@ def run_sender_slots_gpu(
                                         continue
                                     recipe = quant_recipes.get(pname) if quant_recipes else None
                                     if recipe is not None:
-                                        pkey = (recipe.base_param, recipe.sub_id, recipe.quant_mode)
-                                        pair = live_quant_cache.get(pkey)
+                                        pkey = (slot_wave, recipe.base_param, recipe.sub_id, recipe.quant_mode)
+                                        pair = slot_live_pairs.get(pkey)
                                         if pair is None:
-                                            pair = materialize_quantized_pair(
-                                                source_tensors[recipe.base_param], recipe, device=device
-                                            )
-                                            live_quant_cache[pkey] = pair
+                                            pair = live_quant_cache.get(pkey)
+                                            if pair is None:
+                                                pair = materialize_quantized_pair(
+                                                    source_tensors[recipe.base_param], recipe, device=device
+                                                )
+                                            slot_live_pairs[pkey] = pair
                                             keepalive.extend(pair)
                                         part_t = pair[0] if recipe.part == "w" else pair[1]
                                         src_ptrs[pname] = part_t.data_ptr()
@@ -1357,6 +1468,13 @@ def run_sender_slots_gpu(
                                 )
                             ev = torch.cuda.Event()
                             ev.record(pack_stream)
+                        for pkey, pair in slot_live_pairs.items():
+                            rem = live_quant_uses.get(pkey, 1) - 1
+                            live_quant_uses[pkey] = rem
+                            if rem <= 0:
+                                live_quant_cache.pop(pkey)
+                            elif pkey not in live_quant_cache:
+                                live_quant_cache.put(pkey, pair)
                         prof_pack_s += time.monotonic() - t_p0
                     packing[p] = (slot, ev, tuple(keepalive))
     finally:
@@ -1365,6 +1483,9 @@ def run_sender_slots_gpu(
                 st.synchronize()
             except Exception:
                 pass
+        h2d_quant_cache.clear()
+        live_quant_cache.clear()
+        pool.release_quant_scratch()
         if pool.agent is not None:
             for p in (0, 1):
                 for hdl, owned in inflight_xfers[p]:

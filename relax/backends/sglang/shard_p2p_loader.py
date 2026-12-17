@@ -101,6 +101,7 @@ class _ShardP2PReceiverState:
     identity: dict[str, Any]
     needs_native_refresh: bool = False
     topology_fingerprint: str = ""
+    eplb_dynamic: bool = False
     bound_eplb_fingerprint: str = ""
     slots: tuple[TransferSlot, ...] = ()
     allgather_group: Any = None
@@ -513,6 +514,19 @@ def describe_target_regions_with_rejections(
         param = params.get(name)
         module = modules.get(name.rpartition(".")[0])
         if param is None or module is None:
+            # Under PP>1 with tie_word_embeddings=True, PP0 owns embed_tokens while the
+            # last PP stage owns a separate ParallelLMHead fed by the same logical HF
+            # embed_tokens key. Reject that logical key on the last stage so native sync
+            # writes both PP stages instead of silently leaving lm_head zeroed.
+            if (name.endswith("embed_tokens.weight") or name.endswith("word_embeddings.weight")) and not any(
+                c.endswith("lm_head.weight") for c in candidate_specs
+            ):
+                if any(p_name.endswith("lm_head.weight") for p_name in params):
+                    cfg = getattr(model, "config", None) or getattr(
+                        getattr(model, "language_model", None), "config", None
+                    )
+                    if cfg is None or getattr(cfg, "tie_word_embeddings", True):
+                        rejected.add(hf)
             continue
         if name in aliased:
             rejected.add(hf)
@@ -682,6 +696,10 @@ def _handle_init_endpoint(
         if allocate_rx:
             state.pool.ensure_rx_allocated(agent_prefix=f"rollout-sp2p-p{pp_rank}-t{tp_rank}")
 
+    eplb_dyn = is_eplb_dynamic()
+    eplb_fp = expert_location_fingerprint()
+    if eplb_dyn and not eplb_fp:
+        raise RuntimeError("Dynamic EPLB is enabled on Rollout, but expert_location_fingerprint is empty")
     target_regions, rejected_logical_params = (
         describe_target_regions_with_rejections(model, tp_rank, candidate_specs) if candidate_specs else ([], [])
     )
@@ -695,8 +713,8 @@ def _handle_init_endpoint(
         "params": _describe_model_params(model),
         "rejected_logical_params": rejected_logical_params,
         "needs_native_refresh": state.needs_native_refresh,
-        "eplb_dynamic": is_eplb_dynamic(),
-        "eplb_fingerprint": expert_location_fingerprint(),
+        "eplb_dynamic": eplb_dyn,
+        "eplb_fingerprint": eplb_fp,
     }
     if len(target_regions) >= 256:
         reply["target_regions_blob"] = _encode_target_regions_blob(target_regions)
@@ -799,11 +817,14 @@ def _handle_bind_schedule(model: torch.nn.Module, cmd: Mapping[str, Any], tp_ran
     param_table = cmd.get("param_table") or ()
     state.slots = decode_dst_scatters_binary(slots_bin_by_dst.get(my_key, ""), state.rollout_rank, param_table)
     state.topology_fingerprint = str(cmd.get("topology_fingerprint", ""))
+    state.eplb_dynamic = bool(cmd.get("eplb_dynamic", False)) or is_eplb_dynamic()
     eplb_fps_map = cmd.get("eplb_fingerprints_by_dst")
     if isinstance(eplb_fps_map, Mapping) and my_key in eplb_fps_map:
         state.bound_eplb_fingerprint = str(eplb_fps_map[my_key])
     else:
         state.bound_eplb_fingerprint = expert_location_fingerprint()
+    if state.eplb_dynamic and not state.bound_eplb_fingerprint:
+        raise RuntimeError("Dynamic EPLB bind_schedule requires a non-empty expert_location_fingerprint")
     state.allgather_leader_rank = int(cmd.get("rank_to_leader", {}).get(my_key, state.rollout_rank))
     state.allgather_params = tuple(cmd.get("allgather_params", ()))
     return {
@@ -823,17 +844,17 @@ def _handle_check_eplb_layout(model: torch.nn.Module) -> dict[str, Any]:
     return {
         "rollout_rank": state.rollout_rank if state is not None else -1,
         "eplb_fingerprint": cur_fp,
-        "changed": bool(state is not None and cur_fp != bound_fp),
+        "changed": bool(state is not None and (not cur_fp or not bound_fp or cur_fp != bound_fp)),
     }
 
 
 def _handle_execute_sync(model: torch.nn.Module, cmd: Mapping[str, Any]) -> dict[str, Any]:
     state: _ShardP2PReceiverState = model._relax_shard_p2p_state
-    if state.bound_eplb_fingerprint:
+    if state.eplb_dynamic or state.bound_eplb_fingerprint:
         live_eplb_fp = expert_location_fingerprint()
-        if live_eplb_fp != state.bound_eplb_fingerprint:
+        if not state.bound_eplb_fingerprint or not live_eplb_fp or live_eplb_fp != state.bound_eplb_fingerprint:
             raise RuntimeError(
-                f"EPLB expert layout changed after bind_schedule "
+                f"EPLB expert layout changed or unavailable after bind_schedule "
                 f"(bound={state.bound_eplb_fingerprint[:12]}, live={live_eplb_fp[:12]}); rebind required"
             )
     version = int(cmd["version"])

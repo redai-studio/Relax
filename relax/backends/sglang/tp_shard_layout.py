@@ -91,9 +91,10 @@ def _linear_module(
         )
     ):
         return None
-    if is_plain_param and full_copy_module(module, param):
-        return "ReplicatedCopy"
     cls = type(module)
+    is_replicated_linear = cls.__module__ == "sglang.srt.layers.linear" and cls.__name__ == "ReplicatedLinear"
+    if is_plain_param and not is_replicated_linear and full_copy_module(module, param):
+        return "ReplicatedCopy"
     embedding = cls.__module__ == "sglang.srt.layers.vocab_parallel_embedding" and cls.__name__ in (
         "VocabParallelEmbedding",
         "ParallelLMHead",
@@ -107,7 +108,6 @@ def _linear_module(
     )
     if not (embedding or linear) or getattr(module, "use_presharded_weights", False):
         return None
-    is_replicated_linear = cls.__name__ == "ReplicatedLinear"
     mod_tp_rank, mod_tp_size = (0, 1) if is_replicated_linear else _tp_pair(module)
     if valid_tp_pairs is not None:
         valid_tp_sizes = {sz for _, sz in valid_tp_pairs}

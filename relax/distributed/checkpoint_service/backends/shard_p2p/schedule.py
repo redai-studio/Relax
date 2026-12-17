@@ -80,15 +80,24 @@ def _align_up(offset: int, align: int) -> int:
     return ((offset + align - 1) // align) * align if align > 1 else offset
 
 
-def _aligned_tx_total(
-    peer_rx: Mapping[int, int],
-    peer_align: Mapping[int, int],
+def _dedup_aligned_tx_bytes(
+    cur_sigs: Mapping[int, int],
+    trial_rx: Mapping[int, int],
+    trial_align: Mapping[int, int],
+    added_by_relay: Mapping[int, Sequence[tuple[int, int, int, int, int, int, int]]],
     peer_rank_pos: Mapping[int, int],
 ) -> int:
+    """Compute exact aligned TX bytes after multicast deduplication across
+    relays, matching `flush_slot()` ordering."""
     n_pos = len(peer_rank_pos)
     cursor = 0
-    for rr in sorted(peer_rx, key=lambda r: (peer_rank_pos.get(r, n_pos), r)):
-        cursor = _align_up(cursor, peer_align[rr]) + peer_rx[rr]
+    seen_sigs: set[tuple[int, tuple[tuple[int, int, int, int, int, int, int], ...]]] = set()
+    for rr in sorted(trial_rx.keys(), key=lambda r: (peer_rank_pos.get(r, n_pos), r)):
+        added = added_by_relay.get(rr)
+        nsig = (cur_sigs.get(rr, 0), tuple(added) if added else ())
+        if nsig not in seen_sigs:
+            seen_sigs.add(nsig)
+            cursor = _align_up(cursor, trial_align.get(rr, 1)) + trial_rx[rr]
     return cursor
 
 
@@ -454,25 +463,6 @@ def _group_source_blocks(
 
     eff_peer_pos = peer_rank_pos or {}
 
-    def _exact_tx_bytes(
-        cur_sigs: Mapping[int, int],
-        trial_rx: Mapping[int, int],
-        trial_align: Mapping[int, int],
-        added_by_relay: Mapping[int, tuple[tuple[int, int, int, int, int, int, int], ...]],
-    ) -> int:
-        ordered = sorted(
-            trial_rx.keys(),
-            key=lambda rr: (eff_peer_pos.get(rr, len(eff_peer_pos)), rr),
-        )
-        total_tx = 0
-        seen_sigs: set[tuple[int, tuple[tuple[int, int, int, int, int, int, int], ...]]] = set()
-        for rr in ordered:
-            nsig = (cur_sigs.get(rr, 0), added_by_relay.get(rr, ()))
-            if nsig not in seen_sigs:
-                seen_sigs.add(nsig)
-                total_tx = _align_up(total_tx, trial_align.get(rr, 1)) + trial_rx[rr]
-        return total_tx
-
     # Group adjacent identical source-rect writes so multicast writes across
     # remote relays transition their TX dedup signature atomically.
     batches: list[tuple[int, int, list[_WriteRec]]] = []
@@ -531,7 +521,10 @@ def _group_source_blocks(
             if added_rx and fits_h2d and fits_lane:
                 trial_rx = {**cur_peer_rx, **added_rx}
                 trial_align = {**cur_peer_align, **added_align}
-                fits_tx = _exact_tx_bytes(cur_relay_sig, trial_rx, trial_align, added_by_relay) <= max_bytes
+                fits_tx = (
+                    _dedup_aligned_tx_bytes(cur_relay_sig, trial_rx, trial_align, added_by_relay, eff_peer_pos)
+                    <= max_bytes
+                )
             if fits_h2d and fits_tx and fits_lane:
                 if hi > cur_hi:
                     cur_hi = hi
@@ -1021,14 +1014,11 @@ def plan_global_writes(
     remote_min_unit_keyed: dict[tuple[int, Any], int] = defaultdict(int)
 
     host_groups_cache: dict[tuple[int, ...], tuple[tuple[str, str, HostKey, tuple[int, ...]], ...]] = {}
-    dst_scope_hosts = sorted(
-        {
-            (rollout_host_scope_by_rank[r], rollout_boot_by_rank[r], rollout_host_key_by_rank[r])
-            for r in rollout_by_rank
-        }
-    )
-    dst_scope_idx_map = {(sc, hk): idx for idx, (sc, _bt, hk) in enumerate(dst_scope_hosts)}
-    pool_affinity_cache: dict[tuple[int, ...], tuple[int, int]] = {}
+    remote_scope_cache: dict[
+        tuple[tuple[int, ...], tuple[HostKey, ...]],
+        tuple[tuple[tuple[str, HostKey], ...], dict[tuple[str, HostKey], int]],
+    ] = {}
+    pool_affinity_cache: dict[tuple[tuple[int, ...], tuple[tuple[str, HostKey], ...]], tuple[int, int]] = {}
     blake2b = hashlib.blake2b
     for gid in accepted_geoms:
         target_param = geom_target_param[gid]
@@ -1068,19 +1058,27 @@ def plan_global_writes(
                     if pool_len == 1:
                         chosen0, src_p_idx0 = pool[0]
                     else:
+                        sg_hosts_key = tuple(sorted(sg.by_host_key))
+                        rc_key = (dsts_key, sg_hosts_key)
+                        rc_entry = remote_scope_cache.get(rc_key)
+                        if rc_entry is None:
+                            rem_scopes = tuple(
+                                sorted((sc, hk) for bt, sc, hk, _ in host_groups if not (bt and hk in sg.by_host_key))
+                            )
+                            rc_entry = (rem_scopes, {k: idx for idx, k in enumerate(rem_scopes)})
+                            remote_scope_cache[rc_key] = rc_entry
+                        rem_scopes, rem_idx_map = rc_entry
                         pool_ranks = tuple(s.source_rank for s, _ in pool)
-                        aff = pool_affinity_cache.get(pool_ranks)
+                        aff_key = (pool_ranks, rem_scopes)
+                        aff = pool_affinity_cache.get(aff_key)
                         if aff is None:
                             pool_offset = len(pool_affinity_cache) % pool_len
-                            n_remote_scopes = max(
-                                1,
-                                sum(1 for _sc, bt, hk in dst_scope_hosts if not bt or hk not in sg.by_host_key),
-                            )
+                            n_remote_scopes = max(1, len(rem_scopes))
                             k = max(1, math.ceil(pool_len / n_remote_scopes))
                             aff = (pool_offset, k)
-                            pool_affinity_cache[pool_ranks] = aff
+                            pool_affinity_cache[aff_key] = aff
                         pool_offset, k = aff
-                        s_idx = dst_scope_idx_map[(dst_scope, dst_hkey)]
+                        s_idx = rem_idx_map[(dst_scope, dst_hkey)]
                         if k == 1:
                             chosen0, src_p_idx0 = pool[(s_idx + pool_offset) % pool_len]
                         else:
@@ -1687,19 +1685,12 @@ def pack_source_slots(
                 if sim_peer_rx and not lane_overflow:
                     trial_rx = {**cur_peer_rx_used, **sim_peer_rx}
                     trial_align = {**cur_peer_align, **sim_peer_align}
-                    ordered_trial = sorted(
-                        trial_rx.keys(),
-                        key=lambda rr: (peer_rank_pos.get(rr, len(peer_rank_pos)), rr),
+                    tx_overflow = (
+                        _dedup_aligned_tx_bytes(
+                            cur_relay_sig, trial_rx, trial_align, block_items_by_relay, peer_rank_pos
+                        )
+                        > slot_bytes
                     )
-                    next_tx_used = 0
-                    seen_next_sigs: set[tuple[int, tuple[tuple[int, int, int, int, int, int, int], ...]]] = set()
-                    for rr in ordered_trial:
-                        added = tuple(block_items_by_relay[rr]) if rr in block_items_by_relay else ()
-                        nsig = (cur_relay_sig.get(rr, 0), added)
-                        if nsig not in seen_next_sigs:
-                            seen_next_sigs.add(nsig)
-                            next_tx_used = _align_up(next_tx_used, trial_align.get(rr, 1)) + trial_rx[rr]
-                    tx_overflow = next_tx_used > slot_bytes
                 if (cur_local or cur_remote_packs_by_relay) and (
                     cur_quant != quant_mode or aligned_h2d + block_bytes > slot_bytes or tx_overflow or lane_overflow
                 ):

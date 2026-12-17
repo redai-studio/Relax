@@ -325,6 +325,10 @@ def test_quantization_admission_and_fp8_policy(monkeypatch: pytest.MonkeyPatch) 
     assert should_fp8_quantize_param("any", "model.layers.0.self_attn.o_proj.weight", ignore_cfg)
     assert not should_fp8_quantize_param("any", "lm_head.weight", ignore_cfg)
 
+    # UE8M0 amax clamp matches SGLang's 1e-4 floor (2**ceil(log2(1e-4 / 448)) == 2**-22)
+    _, s_ue = quantize_fp8_blockwise(torch.full((128, 128), 1e-6, dtype=torch.bfloat16), 128, 128, use_ue8m0=True)
+    assert torch.equal(s_ue, torch.full((1, 1), 2.0**-22, dtype=torch.float32))
+
 
 def test_fp8_blockwise_linear_dsv4_and_moe_e2e(monkeypatch: pytest.MonkeyPatch) -> None:
     """Bit-exact FP8 CPU sim across vLLM param subclasses (`weight_loader_v2`),
@@ -538,6 +542,58 @@ def test_fp8_blockwise_linear_dsv4_and_moe_e2e(monkeypatch: pytest.MonkeyPatch) 
         "layers.0.ffn.shared_experts.w1.weight",
         "layers.0.attn.wq_a.weight_scale_inv",
     }.issubset(bad_rej)
+
+    # BF16 DSV4 fused wqkv_a on ReplicatedLinear must retain slice support (not misclassified as ReplicatedCopy)
+    bf16_dsv4 = DeepseekV4ForCausalLM(tp_r=0, tp_sz=1)
+    bf16_dsv4.model.layers[0].self_attn.wqkv_a = stubs.ReplicatedLinear(256, 256, fp8_bs=None)
+    bf16_specs = {
+        "layers.0.attn.wq_a.weight": {"shape": [128, 256], "dtype": str(torch.bfloat16)},
+        "layers.0.attn.wkv.weight": {"shape": [128, 256], "dtype": str(torch.bfloat16)},
+    }
+    bf16_regs, bf16_rej = describe_target_regions_with_rejections(bf16_dsv4, 0, bf16_specs, valid_tp_pairs={(0, 1)})
+    assert bf16_rej == [] and {r["hf"] for r in bf16_regs} == set(bf16_specs)
+
+    # Bounded cross-slot quant cache reuses 1x quantization across slots and respects byte cap
+    from relax.distributed.checkpoint_service.backends.shard_p2p import quant_kernels as qk
+    from relax.distributed.checkpoint_service.backends.shard_p2p.staging import (
+        _BoundedQuantCache,
+        load_source_chunk_into_buffer,
+    )
+
+    q_calls = 0
+    real_mat = qk.materialize_quantized_pair
+
+    def _counting_mat(*a, **kw):
+        nonlocal q_calls
+        q_calls += 1
+        return real_mat(*a, **kw)
+
+    monkeypatch.setattr(qk, "materialize_quantized_pair", _counting_mat)
+    wq_slots = build_slot_schedule(
+        [actors[0]],
+        rollouts,
+        [s for s in src_regions if s.logical_param.startswith("layers.0.attn.wq_b.")],
+        [t for t in deserialize_target_regions(replies) if t.logical_param.startswith("layers.0.attn.wq_b.")],
+        slot_bytes=16384,
+    ).slots_by_src[0]
+    assert len(wq_slots) >= 2
+    qcache = _BoundedQuantCache(max_bytes=65536)
+    quses: dict[tuple[int, str, str, str], int] = {}
+    for sl in wq_slots:
+        for pn, _, _, _ in sl.source_chunk.param_slices:
+            rec = quant_recipes_by_src[0][pn]
+            pk = (int(sl.wave_id), rec.base_param, rec.sub_id, rec.quant_mode)
+            quses[pk] = quses.get(pk, 0) + 1
+    buf = torch.empty(16384, dtype=torch.uint8)
+    for sl in wq_slots:
+        load_source_chunk_into_buffer(
+            sl, actor_weights[0], buf, quant_recipes=quant_recipes_by_src[0], quant_cache=qcache, quant_uses=quses
+        )
+    assert q_calls == 1 and len(qcache._items) == 0
+    tiny_cache = _BoundedQuantCache(max_bytes=32)
+    tiny_cache.put((0, "a", "", "fp8"), (torch.zeros(24, dtype=torch.uint8), torch.zeros(4, dtype=torch.uint8)))
+    tiny_cache.put((0, "b", "", "fp8"), (torch.zeros(24, dtype=torch.uint8), torch.zeros(4, dtype=torch.uint8)))
+    assert (0, "a", "", "fp8") not in tiny_cache and (0, "b", "", "fp8") in tiny_cache
 
 
 def test_mxfp4_moe_e2e_and_pristine_zero(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -769,6 +825,17 @@ def test_eplb_redundant_experts_and_dynamic_rebind(monkeypatch: pytest.MonkeyPat
     )
     assert torch.equal(models[0].model.layers[0].mlp.experts.w13_weight[0], exp1)
     assert torch.equal(models[1].model.layers[0].mlp.experts.w13_weight[0], exp1)
+
+    # Missing rank reply or empty live fingerprint forces fail-closed rebind detection
+    assert (
+        driver.check_eplb_layout_changed(rollout_engines=[models[:1]], async_rpc_launcher=_run_rpc, rpc_waiter=list)
+        is True
+    )
+    monkeypatch.setattr("relax.backends.sglang.shard_p2p_loader.expert_location_fingerprint", lambda loc=None: "")
+    with pytest.raises(RuntimeError, match="expert_location_fingerprint is empty"):
+        control(models[0], encode_command("init_endpoint", {"slot_bytes": 64 * 1024, "allocate_rx": False}))
+    with pytest.raises(RuntimeError, match="EPLB expert layout changed or unavailable"):
+        control(models[0], encode_command("execute_sync", {"version": 2}))
     driver.close()
 
 
@@ -797,6 +864,17 @@ def test_zero_fallback_tied_embeddings_and_lazy_imports(monkeypatch: pytest.Monk
         model, 0, {**specs, "lm_head.weight": specs["model.embed_tokens.weight"]}, valid_tp_pairs={(0, 1)}
     )
     assert "model.embed_tokens.weight" in dual_rejs or "lm_head.weight" in dual_rejs
+
+    # PP>1 tied embeddings: PP1 owns standalone ParallelLMHead without embed_tokens -> must reject so native writes both
+    pp0, pp1 = torch.nn.Module(), torch.nn.Module()
+    pp0.model = torch.nn.Module()
+    pp0.model.embed_tokens = stubs.VocabParallelEmbedding(64, 16, 0, 1)
+    pp1.lm_head = stubs.ParallelLMHead(64, 16, 0, 1)
+    pp1.config = SimpleNamespace(tie_word_embeddings=True)
+    tied_spec = {"model.embed_tokens.weight": specs["model.embed_tokens.weight"]}
+    _, pp0_rej = describe_target_regions_with_rejections(pp0, 0, tied_spec, valid_tp_pairs={(0, 1)})
+    _, pp1_rej = describe_target_regions_with_rejections(pp1, 0, tied_spec, valid_tp_pairs={(0, 1)})
+    assert pp0_rej == [] and pp1_rej == ["model.embed_tokens.weight"]
 
     # SGLang loader import must never pull training-side Megatron / flash_mla modules
     env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[4])}

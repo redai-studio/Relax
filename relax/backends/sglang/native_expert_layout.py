@@ -34,7 +34,10 @@ def static_expert_layout():
         return None
     if parallel.elastic_ep_initial_size is not None or parallel.ep_join_rank_offset != 0:
         return None
-    return FusedMoE, get_global_expert_location_metadata()
+    locations = get_global_expert_location_metadata()
+    if bool(getattr(moe, "enable_eplb", False)) and locations is None:
+        return None
+    return FusedMoE, locations
 
 
 def is_eplb_dynamic() -> bool:
@@ -42,10 +45,9 @@ def is_eplb_dynamic() -> bool:
     steps."""
     try:
         from sglang.srt.runtime_context import get_exec
-
-        return bool(getattr(get_exec().moe, "enable_eplb", False))
-    except Exception:
+    except ImportError:
         return False
+    return bool(getattr(get_exec().moe, "enable_eplb", False))
 
 
 def expert_location_fingerprint(locations: Any = None) -> str:

@@ -2593,10 +2593,11 @@ def test_ucx_roce_qos_gpu_nic_affinity_and_host_affine_routing(monkeypatch, tmp_
     pci_bus, ib_root = tmp_path / "pci_bus", tmp_path / "ib"
     pci_bus.mkdir()
     (pci_bus / "0000:0c:00.0").symlink_to(gpu0_dir)
-    for name, target in (("mlx5_bond_0", nic0_dir), ("mlx5_bond_1", nic1_dir)):
-        (ib_root / name / "ports" / "1").mkdir(parents=True)
+    for name, target in (("mlx5_bond_0", nic0_dir), ("mlx5_bond_1", nic1_dir), ("mlx5_bond_10", nic1_dir)):
+        for port in ("1", "2"):
+            (ib_root / name / "ports" / port).mkdir(parents=True)
+            (ib_root / name / "ports" / port / "state").write_text("4: ACTIVE\n")
         (ib_root / name / "device").symlink_to(target)
-        (ib_root / name / "ports" / "1" / "state").write_text("4: ACTIVE\n")
     monkeypatch.setattr(
         torch.cuda,
         "get_device_properties",
@@ -2606,6 +2607,9 @@ def test_ucx_roce_qos_gpu_nic_affinity_and_host_affine_routing(monkeypatch, tmp_
         torch.device("cuda", 0), env=e, ib_root=str(ib_root), pci_root=str(pci_bus)
     )
     assert sel({"NCCL_IB_HCA": "mlx5_bond"}) == "mlx5_bond_0:1"
+    assert sel({"NCCL_IB_HCA": "=mlx5_bond_0:2,mlx5_bond_1:2"}) == "mlx5_bond_0:2"
+    assert not st._matches_nccl_ib_hca("mlx5_bond_10", "=mlx5_bond_0:2,mlx5_bond_1:2", port="2")
+    assert not st._matches_nccl_ib_hca("mlx5_bond_0", "=mlx5_bond_0:2,mlx5_bond_1:2", port="1")
     assert sel({"NCCL_IB_HCA": "^mlx5_bond_0"}) is None
     assert sel({"UCX_NET_DEVICES": "mlx5_bond_1:1"}) is None
 
@@ -2641,6 +2645,15 @@ def test_ucx_roce_qos_gpu_nic_affinity_and_host_affine_routing(monkeypatch, tmp_
         2,
         3,
     }
+
+    # DP2xPP2 host-affine routing balances BOTH actors per PP stage (no idle replicas)
+    pp_rollouts = [
+        EndpointIdentity(r, f"r{r}", f"br{r}", 0, replica_id=r // 2, tp_rank=0, pp_rank=r % 2) for r in range(4)
+    ]
+    pp_srcs = [_src_spec(a, f"p{a // 2}.l{l}", f"p{a // 2}.l{l}", (8, 8)) for a in range(4) for l in range(8)]
+    pp_tgts = [_tgt_spec(r, f"p{r % 2}.l{l}", f"p{r % 2}.l{l}", (8, 8)) for r in range(4) for l in range(8)]
+    gp_pp = sc.plan_global_writes(actors, pp_rollouts, pp_srcs, pp_tgts, slot_bytes=4096)
+    assert all(len(gp_pp.src_write_arrays[a]) > 0 for a in range(4))
 
 
 def test_multicast_tx_dedup_quant_grouping_and_demand_relay() -> None:
@@ -2719,6 +2732,68 @@ def test_multicast_tx_dedup_quant_grouping_and_demand_relay() -> None:
     }
     execute_schedule_cpu_sim(sched.slots_by_src, aw, rw, 32768)
     assert all(torch.equal(rw[r][k], aw[0][k]) for r in range(4) for k in aw[0])
+
+    # Asymmetric cross-stream mixed-dtype TX padding:
+    # ex3 (3B u8) -> r0,r1,r2; sh16 (16B f32) -> r1,r2.
+    # h2d_buf=20B, max rx_lane=20B, unaligned TX sum=23B, exact aligned TX=3+1(pad)+20=24B.
+    a_r = [_ep(r, f"r{r}", 0, 0) for r in range(3)]
+    a_s = [
+        SourceRegionSpec(
+            0,
+            "ex3",
+            "layers.0.mlp.experts.0.ex3",
+            TensorRegion.from_descriptor(
+                {"global_shape": [1, 3], "offset": [0, 0], "shape": [1, 3], "storage_offset": 0, "stride": 3},
+                itemsize=1,
+            ),
+            "torch.uint8",
+        ),
+        SourceRegionSpec(
+            0,
+            "sh16",
+            "layers.0.mlp.experts.1.sh16",
+            TensorRegion.from_descriptor(
+                {"global_shape": [1, 4], "offset": [0, 0], "shape": [1, 4], "storage_offset": 0, "stride": 4},
+                itemsize=4,
+            ),
+            "torch.float32",
+        ),
+    ]
+    a_t = [
+        *[
+            TargetRegionSpec(
+                r,
+                "ex3",
+                "layers.0.mlp.experts.0.ex3",
+                TensorRegion.from_descriptor(
+                    {"global_shape": [1, 3], "offset": [0, 0], "shape": [1, 3], "storage_offset": 0, "stride": 3},
+                    itemsize=1,
+                ),
+                "torch.uint8",
+                3,
+            )
+            for r in range(3)
+        ],
+        *[
+            TargetRegionSpec(
+                r,
+                "sh16",
+                "layers.0.mlp.experts.1.sh16",
+                TensorRegion.from_descriptor(
+                    {"global_shape": [1, 4], "offset": [0, 0], "shape": [1, 4], "storage_offset": 0, "stride": 4},
+                    itemsize=4,
+                ),
+                "torch.float32",
+                16,
+            )
+            for r in (1, 2)
+        ],
+    ]
+    s24 = build_slot_schedule(actor, a_r, a_s, a_t, slot_bytes=24, min_lane_bytes=24).slots_by_src[0]
+    assert len(s24) == 1 and tuple(pw.tx_offset for pw in s24[0].remote_writes) == (0, 4, 4)
+    assert all(op.dst_offset % op.itemsize == 0 for op in s24[0].remote_packs)
+    s23 = build_slot_schedule(actor, a_r, a_s, a_t, slot_bytes=23, min_lane_bytes=23).slots_by_src[0]
+    assert len(s23) == 2
 
     # 2. Quant-mode grouping coalesces interleaved quant/non-quant params into 2 slots
     q_srcs = [

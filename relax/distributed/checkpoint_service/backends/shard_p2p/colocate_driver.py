@@ -668,6 +668,10 @@ class ShardP2PDriver:
                 eplb_fps_by_rank = {
                     int(r["rollout_rank"]): str(r.get("eplb_fingerprint", "")) for r in rollout_replies
                 }
+                if eplb_dynamic_flag and any(not fp_val for fp_val in eplb_fps_by_rank.values()):
+                    raise RuntimeError(
+                        "Dynamic EPLB is active on Rollout, but one or more ranks reported an empty eplb_fingerprint"
+                    )
                 rollout_eps = [
                     EndpointIdentity(
                         rank=int(r["rollout_rank"]),
@@ -837,9 +841,6 @@ class ShardP2PDriver:
             total_replica_bytes,
             eplb_dynamic_flag,
         ) = common_meta[0]
-        self.eplb_dynamic = bool(eplb_dynamic_flag)
-        if self.rank == 0:
-            self._bound_eplb_fingerprints = dict(eplb_fps_by_rank)
 
         # 3. Phase 2 + Local setup (parallel across ALL Actor ranks):
         #    lane-aware + host-dedup bin-pack my_slots, setup NIXL/IPC, and binary-encode receiver slices.
@@ -1011,6 +1012,7 @@ class ShardP2PDriver:
                             "param_table": param_table_list,
                             "slots_bin_by_dst": eng_slots_bin,
                             "rank_to_leader": eng_leaders,
+                            "eplb_dynamic": bool(eplb_dynamic_flag),
                             "eplb_fingerprints_by_dst": eng_eplb_fps,
                         },
                         compress=False,
@@ -1050,6 +1052,9 @@ class ShardP2PDriver:
             total_replica_bytes=total_replica_bytes,
         )
         self.schedule = schedule
+        self.eplb_dynamic = bool(eplb_dynamic_flag)
+        if self.rank == 0:
+            self._bound_eplb_fingerprints = dict(eplb_fps_by_rank)
         if self.rank == 0:
             direct_pct = (100.0 * direct_replica_bytes / total_replica_bytes) if total_replica_bytes > 0 else 0.0
             logger.info(
@@ -1098,12 +1103,17 @@ class ShardP2PDriver:
                 timeout_s=60.0,
             )
             if check_err is None:
+                seen_ranks: set[int] = set()
                 for eng_replies in replies:
                     for rep in eng_replies:
                         rk = int(rep.get("rollout_rank", -1))
+                        seen_ranks.add(rk)
                         cur_fp = str(rep.get("eplb_fingerprint", ""))
-                        if bool(rep.get("changed", False)) or cur_fp != self._bound_eplb_fingerprints.get(rk, ""):
+                        expected_fp = self._bound_eplb_fingerprints.get(rk, "")
+                        if bool(rep.get("changed", False)) or not cur_fp or not expected_fp or cur_fp != expected_fp:
                             changed = True
+                if seen_ranks != set(self._bound_eplb_fingerprints.keys()):
+                    changed = True
         _raise_if_any_rank_failed(check_err, self.gloo_group, "Shard P2P check_eplb_layout failed")
         if self.gloo_group is not None and dist.is_initialized():
             box = [changed]

@@ -51,10 +51,6 @@ def make_qsrc_key(quant_mode: str, part: str, base_param: str, sub_id: str) -> s
     return f"{QSRC_PREFIX}{base_param}::{sub_id}::{quant_mode}::{part}"
 
 
-def is_qsrc_key(name: str) -> bool:
-    return name.startswith(QSRC_PREFIX)
-
-
 def parse_fp8_quant_mode(quant_mode: str) -> tuple[int, int, bool] | None:
     """Parse ``fp8_b<M>x<N>[_ue8m0]`` into ``(block_m, block_n,
     use_ue8m0)``."""
@@ -94,7 +90,7 @@ def _quantize_fp8_blockwise_cpu(
     blocks = x.reshape(bm_cnt, block_m, bn_cnt, block_n).permute(0, 2, 1, 3)
     amax = blocks.abs().amax(dim=(-2, -1))
     if use_ue8m0:
-        unrounded = torch.where(amax > 0, amax / FP8_E4M3_MAX, torch.ones_like(amax))
+        unrounded = amax.clamp(min=1e-4) / FP8_E4M3_MAX
         exp = torch.ceil(torch.log2(unrounded)).clamp(min=-127.0, max=127.0)
         scales = torch.exp2(exp).to(torch.float32)
     else:
@@ -113,7 +109,7 @@ def quantize_fp8_blockwise(
     if not weight.is_cuda:
         return _quantize_fp8_blockwise_cpu(weight, block_m, block_n, use_ue8m0=use_ue8m0)
     if use_ue8m0:
-        from relax.backends.sglang import quant_weight_ue8m0
+        from relax.backends.megatron.sglang import quant_weight_ue8m0
 
         if quant_weight_ue8m0 is None:
             raise RuntimeError("SGLang's UE8M0 FP8 quantizer is unavailable")

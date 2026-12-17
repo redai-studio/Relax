@@ -341,6 +341,21 @@ class UpdateWeightFromTensor:
             self._shard_p2p_driver = None
             self._shard_p2p_bound_engines = ()
             self._shard_p2p_bound_gpu_counts = ()
+        if not self.use_distribute and self.rollout_engines:
+            # Synchronize local Shard P2P admission across all Actor ranks before
+            # any conditional collective (e.g. _query_receiver_layouts broadcast)
+            # so per-rank probe differences can never diverge collectives.
+            sp2p_flags = [None] * dist.get_world_size(group)
+            dist.all_gather_object(sp2p_flags, bool(getattr(self, "_use_shard_p2p", False)), group=group)
+            if not all(sp2p_flags):
+                if getattr(self, "_shard_p2p_driver", None) is not None:
+                    self._shard_p2p_driver.close()
+                    self._shard_p2p_driver = None
+                    self._shard_p2p_bound_engines = ()
+                    self._shard_p2p_bound_gpu_counts = ()
+                if getattr(self, "_use_shard_p2p", False):
+                    self._use_shard_p2p = False
+                    shard_p2p_disabled = True
         if getattr(self, "_use_shard_p2p", False) and not self.use_distribute and self.rollout_engines:
             from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import (
                 retire_rollout_engines,
@@ -993,6 +1008,10 @@ class UpdateWeightFromTensor:
                 rpc_waiter=ray.get,
             )
         if need_bind:
+            # Invalidate prior bound state up-front so any failure during planning,
+            # fallback finalization, or PG retention never leaves stale bound markers.
+            self._shard_p2p_bound_engines = ()
+            self._shard_p2p_bound_gpu_counts = ()
             slot_bytes = max(1, int(self.args.shard_p2p_staging_buffer_size)) * 1024 * 1024
             try:
                 prep_err: str | None = None
@@ -1038,23 +1057,23 @@ class UpdateWeightFromTensor:
                     if self.quantization_config
                     else (logical_total_bytes if logical_total_bytes > 0 else None),
                 )
+                direct_megatron, fallback_bytes = self._shard_p2p_source.finalize_fallback_plan(
+                    rank=rank,
+                    world_size=world_size,
+                    gloo_group=gloo_group,
+                    local_megatron_to_logical=m2l,
+                    direct_logical_params=schedule.direct_logical_params,
+                    parallel_coords=self._shard_p2p_parallel_coords,
+                )
+                required_pg_kinds = self._shard_p2p_source.required_fallback_group_kinds
+                if required_pg_kinds != self._shard_p2p_fallback_group_kinds:
+                    self._retain_shard_p2p_fallback_groups(required_group_kinds=required_pg_kinds)
             except Exception:
                 self._shard_p2p_bound_engines = ()
                 self._shard_p2p_bound_gpu_counts = ()
                 raise
-            direct_megatron, fallback_bytes = self._shard_p2p_source.finalize_fallback_plan(
-                rank=rank,
-                world_size=world_size,
-                gloo_group=gloo_group,
-                local_megatron_to_logical=m2l,
-                direct_logical_params=schedule.direct_logical_params,
-                parallel_coords=self._shard_p2p_parallel_coords,
-            )
             self._shard_p2p_bound_engines = tuple(all_engines)
             self._shard_p2p_bound_gpu_counts = tuple(gpu_counts)
-            required_pg_kinds = self._shard_p2p_source.required_fallback_group_kinds
-            if required_pg_kinds != self._shard_p2p_fallback_group_kinds:
-                self._retain_shard_p2p_fallback_groups(required_group_kinds=required_pg_kinds)
             if rank == 0:
                 total_model_bytes = self._shard_p2p_source.last_total_model_bytes
                 if total_model_bytes > 0:
