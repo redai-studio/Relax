@@ -719,10 +719,10 @@ def setup_model_and_optimizer(
         # otherwise be attached to the module attribute after this local binding.
         try:
             from mindspeed_bridge.features.megatron.common.megamoe import maybe_install_megamoe
-
-            maybe_install_megamoe(model)
         except ImportError:
             pass
+        else:
+            maybe_install_megamoe(model)
     synchronize_unsplit_forward(args)
     finalize_lora_models([_unwrap_module(chunk) for chunk in model], args)
     if args.enable_mtp_training and args.sft_chunked_logits:

@@ -239,7 +239,11 @@ def _create_torch_profiler(args, name):
             "with_flops": args.profile_with_flops,
         },
     }
-    profiler.preset_metadata_json("relax", json.dumps(metadata))
+    metadata_json = json.dumps(metadata)
+    if hasattr(profiler, "preset_metadata_json"):
+        profiler.preset_metadata_json("relax", metadata_json)
+    else:
+        profiler.add_metadata_json("relax", metadata_json)
     return profiler
 
 

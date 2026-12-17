@@ -92,6 +92,27 @@ def test_train_output_dir_does_not_redirect_other_profilers(monkeypatch, tmp_pat
     assert profile_utils._get_sglang_trace_dir(args) == "traces/run/sglang_trace"
 
 
+def test_train_profiler_falls_back_to_add_metadata_json(monkeypatch, tmp_path):
+    profiler = Mock(spec_set=["add_metadata_json"])
+    monkeypatch.setattr(profile_utils.torch.profiler, "profile", lambda **kwargs: profiler)
+    args = Namespace(
+        profile_output_dir=str(tmp_path),
+        profile_step_start=1,
+        profile_step_end=3,
+        profile_with_stack=False,
+        profile_with_memory=False,
+        profile_with_flops=False,
+    )
+
+    assert profile_utils._create_torch_profiler(args, "train_overall") is profiler
+    profiler.add_metadata_json.assert_called_once()
+    key, payload = profiler.add_metadata_json.call_args.args
+    assert key == "relax"
+    metadata = json.loads(payload)
+    assert metadata["target"] == "train_overall"
+    assert metadata["window"] == {"start": 1, "end": 3}
+
+
 def _python_stack_probe_leaf(tensor):
     return tensor.sin().square()
 
