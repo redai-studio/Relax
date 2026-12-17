@@ -1,0 +1,92 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+from safetensors.torch import save_file
+
+from relax.backends.fsdp_turbo.deepseek_v41_weights import Checkpoint
+from relax.backends.fsdp_turbo.model_utils import sft_microbatch_loss, sft_microbatch_nll_stats
+from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_dp_size, validate_turbo_config
+
+
+def test_turbo_kv_partners_share_one_sampler_slot() -> None:
+    layout = {"fully_shard_parallel_size": 4, "kv_allgather_parallel_size": 2}
+    args = SimpleNamespace(turbo_config=json.dumps({"distributed": layout}), resource={"actor": [1, 8]})
+    assert get_turbo_dp_size(args) == 4
+
+    config = SimpleNamespace(
+        distributed=SimpleNamespace(**layout), memory=SimpleNamespace(chunk_loss=True), model=SimpleNamespace()
+    )
+    validate_turbo_config(config, allow_cp=True, deepseek_v41=True)
+    with pytest.raises(ValueError, match="SFT"):
+        validate_turbo_config(config, deepseek_v41=True)
+    with pytest.raises(ValueError, match="Ulysses"):
+        validate_turbo_config(config, allow_cp=True, native_cp=True)
+
+
+class _NativeHead(torch.nn.Module):
+    """Stand in for the external scalar-loss head at the unshifted-label
+    boundary."""
+
+    _relax_v41_sft = True
+    model = SimpleNamespace(model_args=SimpleNamespace(engram_pad_id=2))
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.mean = torch.nn.Parameter(torch.tensor(3.0))
+
+    def forward(self, *, input_ids, labels, attention_mask, images, token_types) -> SimpleNamespace:
+        assert input_ids[0, :4].tolist() == [7, 8, 9, 10]
+        assert labels[0, :4].tolist() == [7, -100, 9, 10]
+        assert (labels[0, 4:] == -100).all()
+        assert attention_mask.sum() == 4
+        assert images == [[]]
+        assert (token_types == -1).all()
+        return SimpleNamespace(loss=self.mean)
+
+
+def test_deepseek_v41_token_mean_excludes_first_label_and_preserves_gradient() -> None:
+    data = {"tokens": [torch.tensor([7, 8, 9, 10])], "total_lengths": [4], "loss_masks": [torch.tensor([1, 0, 1, 1])]}
+    model = _NativeHead()
+    device = torch.device("cpu")
+    loss, metrics = sft_microbatch_loss(model, data, [0], device, 1, per_token_loss=True, step_token_count=5)
+    loss.backward()
+    # Two next-token targets in a five-token step, already reduced by the native CP head.
+    assert loss.detach().item() == pytest.approx(6 / 5)
+    assert model.mean.grad.item() == pytest.approx(2 / 5)
+    assert metrics["token_count"] == 2
+    assert sft_microbatch_nll_stats(model, data, [0], device) == (6, 2)
+
+
+def test_deepseek_v41_expert_projections_preserve_expert_and_gate_order(tmp_path: Path) -> None:
+    weights = {
+        f"ffn.experts.{index}.{proj}.weight": torch.full((1, 2), value, dtype=torch.bfloat16)
+        for index, gate, up in [(0, 1, 2), (1, 3, 4)]
+        for proj, value in [("w1", gate), ("w3", up)]
+    }
+    save_file(weights, tmp_path / "weights.safetensors")
+    index = {"weight_map": dict.fromkeys(weights, "weights.safetensors")}
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps(index))
+    dest = torch.empty(2, 2, 2)
+    with Checkpoint(tmp_path) as checkpoint:
+        checkpoint.copy_parameter("ffn.experts.gate_up_proj", dest)
+    torch.testing.assert_close(dest, torch.tensor([[[1.0, 1.0], [2.0, 2.0]], [[3.0, 3.0], [4.0, 4.0]]]))
+
+
+def test_deepseek_v41_shard_crossing_fp8_scale_boundary(tmp_path: Path) -> None:
+    # E8M0 exponents 127 and 128 scale the two 32-row blocks by 1 and 2 respectively.
+    weights = {
+        "q.weight": torch.ones(64, 32).to(torch.float8_e4m3fn),
+        "q.scale": torch.tensor([[127], [128]], dtype=torch.uint8),
+    }
+    save_file(weights, tmp_path / "weights.safetensors")
+    index = {"weight_map": dict.fromkeys(weights, "weights.safetensors")}
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps(index))
+    dest = torch.empty(2, 32)
+    with Checkpoint(tmp_path) as checkpoint:
+        checkpoint.copy_rows("q.weight", dest, rows=64, start=31)
+    torch.testing.assert_close(dest, torch.tensor([[1.0], [2.0]]).expand(2, 32))

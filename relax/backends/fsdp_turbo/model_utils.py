@@ -883,6 +883,14 @@ def sft_microbatch_loss(
     Positive ``mtp_loss_scaling`` adds the CP-aware MTP loss stashed by the
     patched forward.
     """
+    if getattr(model, "_relax_v41_sft", False):
+        from .deepseek_v41 import forward_nll
+
+        nll_sums, token_counts = forward_nll(model, rollout_data, microbatch, device)
+        return _normalize_sft_loss(
+            model, nll_sums, token_counts, num_local_samples, per_token_loss, step_token_count, None
+        )
+
     tokens = rollout_data["tokens"]
     total_lengths = rollout_data["total_lengths"]
     mm_kwargs = _collate_multimodal_inputs(
@@ -949,6 +957,20 @@ def sft_microbatch_loss(
         token_counts = token_counts.detach()
         dist.all_reduce(token_counts, op=dist.ReduceOp.SUM, group=ulysses_group)
 
+    return _normalize_sft_loss(
+        model, nll_sums, token_counts, num_local_samples, per_token_loss, step_token_count, mtp_loss_scaling
+    )
+
+
+def _normalize_sft_loss(
+    model: torch.nn.Module,
+    nll_sums: torch.Tensor,
+    token_counts: torch.Tensor,
+    num_local_samples: int,
+    per_token_loss: bool,
+    step_token_count: float | None,
+    mtp_loss_scaling: float | None,
+) -> tuple[torch.Tensor, dict[str, float]]:
     if per_token_loss:
         # Normalize the raw token sum by the grad-free whole-step constant.
         if step_token_count is None or float(step_token_count) <= 0:
@@ -969,7 +991,7 @@ def sft_microbatch_loss(
     else:
         sample_losses = nll_sums / token_counts.clamp(min=1.0)
         mean_loss = sample_losses.mean()
-        loss = mean_loss * (len(microbatch) / num_local_samples)
+        loss = mean_loss * (len(nll_sums) / num_local_samples)
         metrics = {"loss": float(mean_loss.detach().item())}
 
     mtp_loss = _take_mtp_loss(model) if mtp_loss_scaling else None
@@ -979,10 +1001,10 @@ def sft_microbatch_loss(
             # by its token share in per-token mode.
             micro_share = float(mb_token_count.item()) / float(step_token_count)
         else:
-            micro_share = len(microbatch) / num_local_samples
+            micro_share = len(nll_sums) / num_local_samples
         loss = loss + mtp_loss_scaling * mtp_loss * micro_share
         metrics["mtp_loss"] = float(mtp_loss.detach().item())
-        metric_weight = float(mb_token_count.item()) if per_token_loss else float(len(microbatch))
+        metric_weight = float(mb_token_count.item()) if per_token_loss else float(len(nll_sums))
         metrics["mtp_numerator"] = metrics["mtp_loss"] * metric_weight
         metrics["mtp_denominator"] = metric_weight
     return loss, metrics
@@ -1000,6 +1022,12 @@ def sft_microbatch_nll_stats(
     PPL is ``exp(sum / count)`` after the DP-wide sum. Ulysses CP statistics
     are already CP-reduced; the actor's later deduplication counts tokens once.
     """
+    if getattr(model, "_relax_v41_sft", False):
+        from .deepseek_v41 import forward_nll
+
+        nll_sums, token_counts = forward_nll(model, rollout_data, microbatch, device)
+        return float(nll_sums.sum().item()), int(token_counts.sum().item())
+
     tokens = rollout_data["tokens"]
     total_lengths = rollout_data["total_lengths"]
     mm_kwargs = _collate_multimodal_inputs(
@@ -2423,7 +2451,7 @@ def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
     return turbo
 
 
-def build_turbo_model(args: Namespace, turbo_config, hf_config) -> torch.nn.Module:
+def build_turbo_model(args: Namespace, turbo_config, hf_config, *, tokenizer: Any = None) -> torch.nn.Module:
     """Build the configured model and wrap it with FSDPTurbo."""
     # MoonEP's NPU backend still uses this legacy accelerator API.
     if not hasattr(torch.accelerator, "current_device"):
@@ -2443,7 +2471,16 @@ def build_turbo_model(args: Namespace, turbo_config, hf_config) -> torch.nn.Modu
         }
         torch_dtype = dtype_map.get(str(raw_dtype).lower(), torch.bfloat16)
     logger.info(f"[fsdp_turbo] model.torch_dtype={raw_dtype!r} -> master dtype {torch_dtype}")
-    if _is_qwen4_exp(hf_config):
+    if getattr(hf_config, "model_type", None) == "deepseek_v41":
+        from .deepseek_v41 import build_model
+        from .deepseek_v41_weights import load_weights
+
+        model = build_model(args.hf_checkpoint, tokenizer, turbo_config, torch_dtype)
+        _apply_param_freeze(model, args)
+        turbo = FSDPTurbo(config=turbo_config, model=model)
+        load_weights(turbo.model, args.hf_checkpoint)
+        turbo._relax_v41_sft = True
+    elif _is_qwen4_exp(hf_config):
         turbo = _build_qwen4_exp_turbo(args, turbo_config, torch_dtype)
     elif _is_deepseek_v4(hf_config):
         # 5L/256E ≈ 67 GiB BF16 — larger than one 61 GiB NPU — so the full
