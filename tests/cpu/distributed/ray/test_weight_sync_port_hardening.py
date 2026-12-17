@@ -150,11 +150,71 @@ def test_adjacent_engine_ranks_allocate_ports_on_their_own_nodes(patch_ray_get, 
         assert ports[rank]["port"] == first_port
         assert ports[rank]["nccl_port"] == first_port + 1
         assert ports[rank]["disaggregation_bootstrap_port"] == first_port + 2
-    assert ports[3]["dist_init_addr"] == f"{host_a}:18003"
-    assert ports[4]["dist_init_addr"] == (f"{host_b}:19003" if gpus_per_engine == 4 else ports[3]["dist_init_addr"])
-    # The next engine on each host must skip the first engine's reserved ports.
-    assert ports[5]["port"] == 18003 + 31
-    assert ports[6]["port"] == (19003 + 31 if gpus_per_engine == 4 else 19003)
+    if gpus_per_engine == 4:
+        assert ports[3]["dist_init_addr"] == f"{host_a}:18003"
+        assert ports[4]["dist_init_addr"] == f"{host_b}:19003"
+        # The next engine on each host must skip the first engine's reserved ports.
+        assert ports[5]["port"] == 18003 + 31
+        assert ports[6]["port"] == 19003 + 31
+    else:
+        # Multi-node engines derive local ports from dist_init_addr on every rank,
+        # so the shared block starts only where both hosts are free (19003 here).
+        assert ports[3]["dist_init_addr"] == f"{host_a}:19003"
+        assert ports[4]["dist_init_addr"] == ports[3]["dist_init_addr"]
+        assert ports[5]["port"] == 19003 + 31
+        assert ports[6]["port"] == 19003 + 31
+
+
+def test_multinode_dist_ports_require_common_free_block_across_ranks(patch_ray_get):
+    """A busy port on a non-head rank must push the shared dist_init_addr block
+    forward until every rank in the engine has the full window free, skipping
+    reserved GenRM ports and failing cleanly if no valid port block remains."""
+    from relax.distributed.ray.rollout import _allocate_rollout_engine_addr_and_ports_normal
+
+    def engine_with_busy(host: str, busy: set[int], first_free: int = 15000):
+        def probe(start_port=10000, consecutive=1):
+            port = max(first_free, start_port)
+            while any((port + offset) in busy for offset in range(consecutive)):
+                port += 1
+            return AwaitableValue((host, port))
+
+        engine = make_mock_engine()
+        engine._get_current_node_ip_and_free_port.remote.side_effect = probe
+        return engine
+
+    host_a, host_b = "192.0.2.1", "192.0.2.2"
+    args = SimpleNamespace(
+        num_gpus_per_node=8,
+        rollout_num_gpus_per_engine=16,
+        sglang_dp_size=1,
+        genrm_instances=None,
+        genrm_model_path="judge",
+    )
+    # Per-rank port/nccl take 15950-15951 on both hosts. Round 1 (15952) fits on
+    # host_a but hits 15960 on host_b (advancing to 15961); round 2 (15961) hits
+    # 15985 on host_a (advancing to 15986), where 15986..16016 overlaps the GenRM
+    # [16000, 17000) window and must jump to 17000.
+    ports, cursors = _allocate_rollout_engine_addr_and_ports_normal(
+        args=args,
+        rollout_engines=[
+            (0, engine_with_busy(host_a, {15985})),
+            (1, engine_with_busy(host_b, {15960})),
+        ],
+        base_port=15950,
+    )
+    assert ports[0]["dist_init_addr"] == f"{host_a}:17000"
+    assert ports[1]["dist_init_addr"] == f"{host_a}:17000"
+    assert cursors == {host_a: 17031, host_b: 17031}
+
+    with pytest.raises(RuntimeError, match="No common free block"):
+        _allocate_rollout_engine_addr_and_ports_normal(
+            args=args,
+            rollout_engines=[
+                (0, engine_with_busy(host_a, set(), first_free=15000)),
+                (1, engine_with_busy(host_b, set(), first_free=65520)),
+            ],
+            base_port=15000,
+        )
 
 
 @pytest.mark.parametrize(
