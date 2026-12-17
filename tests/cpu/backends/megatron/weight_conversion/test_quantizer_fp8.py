@@ -83,7 +83,7 @@ class TestResolveOnlineWeightScaleFormat:
         monkeypatch.delenv("RELAX_FP8_BF16_SENDER_PRESERVE_UE8M0_GRID", raising=False)
 
         resolved = qf._resolve_online_weight_scale_fmt(
-            SimpleNamespace(fp8=None, fp8_recipe="delayed"), "ue8m0", self._BLOCK
+            SimpleNamespace(fp8=None, fp8_recipe="delayed"), "ue8m0", self._BLOCK, pack_ue8m0=False
         )
 
         assert resolved is None
@@ -92,7 +92,7 @@ class TestResolveOnlineWeightScaleFormat:
         monkeypatch.setenv("RELAX_FP8_BF16_SENDER_PRESERVE_UE8M0_GRID", "1")
 
         resolved = qf._resolve_online_weight_scale_fmt(
-            SimpleNamespace(fp8=None, fp8_recipe="delayed"), "ue8m0", self._BLOCK
+            SimpleNamespace(fp8=None, fp8_recipe="delayed"), "ue8m0", self._BLOCK, pack_ue8m0=False
         )
 
         assert resolved == "ue8m0"
@@ -101,7 +101,9 @@ class TestResolveOnlineWeightScaleFormat:
         monkeypatch.setenv("RELAX_FP8_BF16_SENDER_PRESERVE_UE8M0_GRID", "yes")
 
         with pytest.raises(ValueError, match="must be 0 or 1"):
-            qf._resolve_online_weight_scale_fmt(SimpleNamespace(fp8=None, fp8_recipe="delayed"), "ue8m0", self._BLOCK)
+            qf._resolve_online_weight_scale_fmt(
+                SimpleNamespace(fp8=None, fp8_recipe="delayed"), "ue8m0", self._BLOCK, pack_ue8m0=False
+            )
 
     def test_blockwise_fp32_scales_override_checkpoint_ue8m0(self, monkeypatch):
         monkeypatch.setenv("NVTE_FP8_BLOCK_SCALING_FP32_SCALES", "1")
@@ -109,7 +111,7 @@ class TestResolveOnlineWeightScaleFormat:
         monkeypatch.setattr(qf, "should_deepgemm_weight_requant_ue8m0", lambda **_: False)
 
         resolved = qf._resolve_online_weight_scale_fmt(
-            SimpleNamespace(fp8="e4m3", fp8_recipe="blockwise"), "ue8m0", self._BLOCK
+            SimpleNamespace(fp8="e4m3", fp8_recipe="blockwise"), "ue8m0", self._BLOCK, pack_ue8m0=False
         )
 
         assert resolved is None
@@ -118,7 +120,7 @@ class TestResolveOnlineWeightScaleFormat:
         monkeypatch.setenv("NVTE_FP8_BLOCK_SCALING_FP32_SCALES", "0")
 
         resolved = qf._resolve_online_weight_scale_fmt(
-            SimpleNamespace(fp8="e4m3", fp8_recipe="blockwise"), "ue8m0", self._BLOCK
+            SimpleNamespace(fp8="e4m3", fp8_recipe="blockwise"), "ue8m0", self._BLOCK, pack_ue8m0=False
         )
 
         assert resolved == "ue8m0"
@@ -129,7 +131,7 @@ class TestResolveOnlineWeightScaleFormat:
         monkeypatch.setenv("RELAX_FP8_BF16_SENDER_PRESERVE_UE8M0_GRID", bf16_switch)
 
         resolved = qf._resolve_online_weight_scale_fmt(
-            SimpleNamespace(fp8="e4m3", fp8_recipe="custom"), "ue8m0", self._BLOCK
+            SimpleNamespace(fp8="e4m3", fp8_recipe="custom"), "ue8m0", self._BLOCK, pack_ue8m0=False
         )
 
         assert resolved == "ue8m0"
@@ -143,7 +145,7 @@ class TestResolveOnlineWeightScaleFormat:
         )
 
         resolved = qf._resolve_online_weight_scale_fmt(
-            SimpleNamespace(fp8="e4m3", fp8_recipe="blockwise"), None, self._BLOCK
+            SimpleNamespace(fp8="e4m3", fp8_recipe="blockwise"), None, self._BLOCK, pack_ue8m0=False
         )
 
         assert resolved is None
@@ -153,7 +155,7 @@ class TestResolveOnlineWeightScaleFormat:
 
         with pytest.raises(RuntimeError, match="requires a 128x128 online weight block"):
             qf._resolve_online_weight_scale_fmt(
-                SimpleNamespace(fp8="e4m3", fp8_recipe="blockwise"), "ue8m0", [64, 128]
+                SimpleNamespace(fp8="e4m3", fp8_recipe="blockwise"), "ue8m0", [64, 128], pack_ue8m0=False
             )
 
     def test_blockwise_fp32_scales_reject_packed_ue8m0_runtime(self, monkeypatch):
@@ -169,7 +171,7 @@ class TestResolveOnlineWeightScaleFormat:
 
         with pytest.raises(RuntimeError, match="runtime capability check is unavailable"):
             qf._resolve_online_weight_scale_fmt(
-                SimpleNamespace(fp8="e4m3", fp8_recipe="blockwise"), "ue8m0", self._BLOCK
+                SimpleNamespace(fp8="e4m3", fp8_recipe="blockwise"), "ue8m0", self._BLOCK, pack_ue8m0=False
             )
 
 
@@ -546,7 +548,7 @@ class TestReceiverScaleLayout:
         checkpoint = {"text_config": {"dtype": "float16", "quantization_config": self._CONFIG}}
         (tmp_path / "config.json").write_text(json.dumps(checkpoint))
         args = SimpleNamespace(
-            hf_checkpoint=str(tmp_path), sglang_dtype="auto", sglang_fp8_gemm_runner_backend="deep_gemm"
+            hf_checkpoint=str(tmp_path), fp16=False, sglang_dtype="auto", sglang_fp8_gemm_runner_backend="deep_gemm"
         )
         groups = [(name, str(tmp_path), None, None) for name in ("prefill", "decode")]
         overrides = {"decode": {"dtype": "bfloat16", "fp8_gemm_runner_backend": "triton"}}

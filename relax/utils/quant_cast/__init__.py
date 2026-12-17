@@ -101,8 +101,17 @@ def _fp8_receiver_options(args, config, group):
 
     keys = ("fp8_gemm_runner_backend", "moe_runner_backend", "moe_a2a_backend")
     options = {key: group[key] for key in keys if key in group}
-    dtype = group.get("dtype", args.sglang_dtype)
-    text = config.get("text_config") or config
+    dtype = group.get("dtype", "float16" if args.fp16 else args.sglang_dtype)
+    # Inherit the parent dtype without mutating the checkpoint dictionaries.
+    text = config
+    for key in ("thinker_config", "text_config"):
+        child = text.get(key)
+        if child is None:
+            continue
+        parent_dtype = text.get("dtype") or text.get("torch_dtype")
+        if parent_dtype and not (child.get("dtype") or child.get("torch_dtype")):
+            child = {**child, "dtype": parent_dtype}
+        text = child
     options["dtype"] = str(_get_and_verify_dtype(text, dtype)).removeprefix("torch.")
     return options
 

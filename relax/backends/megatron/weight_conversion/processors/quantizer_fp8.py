@@ -19,7 +19,7 @@ def _resolve_online_weight_scale_fmt(
     configured_scale_fmt: Optional[str],
     weight_block_size: Optional[Sequence[int]],
     *,
-    pack_ue8m0: bool = False,
+    pack_ue8m0: bool,
 ) -> Optional[str]:
     """Resolve the online sender's weight scale grid from the trainer
     policy."""
@@ -233,7 +233,7 @@ def _quantize_params_fp8_by_ignore_list(converted_named_params, modules_to_not_c
     return quantize_named_params
 
 
-def _quantize_param(name, weight, weight_block_size, scale_fmt=None, *, pack_ue8m0=False):
+def _quantize_param(name, weight, weight_block_size, scale_fmt=None, *, pack_ue8m0: bool):
     assert name.endswith(".weight"), f"Expected weight parameter, got {name}"
     FP8_MIN = torch.finfo(torch.float8_e4m3fn).min
     FP8_MAX = torch.finfo(torch.float8_e4m3fn).max
