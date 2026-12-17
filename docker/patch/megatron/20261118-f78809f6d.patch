@@ -4089,7 +4089,7 @@ index 6680aab..48e65e5 100644
          # Pass input_ids to decoder for hash-based MoE routing
          decoder_extra_block_kwargs = dict(extra_block_kwargs or {})
          if self.config.moe_n_hash_layers > 0 and input_ids is not None:
-@@ -770,8 +791,80 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
+@@ -770,8 +791,78 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
              mhc_multistream=mhc_multistream,
              output_processor=output_processor,
              output_processor_context=output_processor_context,
@@ -4144,7 +4144,6 @@ index 6680aab..48e65e5 100644
 +        if Envs.RELAX_QWEN38_PLE_SHARDED:
 +            from relax.backends.megatron.qsa_layout_metadata import valid_physical_layout
 +
-+            tp_size = parallel_state.get_tensor_model_parallel_world_size()
 +            if (
 +                use_input_halo
 +                or Envs.RELAX_QWEN38_PLE_STREAMED
@@ -4152,9 +4151,8 @@ index 6680aab..48e65e5 100644
 +                or getattr(packed_seq_params, "local_cp_size", None) is not None
 +                or getattr(packed_seq_params, "cp_partition_mode", "zigzag") != "zigzag"
 +                or cu_seqlens is None
-+                or (tp_size, self.config.sequence_parallel) not in ((1, False), (4, True))
 +            ):
-+                raise ValueError("Sharded PLE requires static zigzag THD and either TP1 without SP or TP4 with SP")
++                raise ValueError("Sharded PLE requires static zigzag THD")
 +            layout = valid_physical_layout(packed_seq_params)
 +            if layout is None:
 +                raise ValueError("Sharded PLE requires producer-bound physical THD boundaries")
@@ -4170,7 +4168,7 @@ index 6680aab..48e65e5 100644
      def _postprocess(
          self,
          hidden_states,
-@@ -796,6 +865,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
+@@ -796,6 +863,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
          mhc_multistream=None,
          output_processor=None,
          output_processor_context=None,
@@ -4178,7 +4176,7 @@ index 6680aab..48e65e5 100644
      ):
          """Postprocesses decoder hidden states to generate logits or compute loss.
  
-@@ -815,11 +885,33 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
+@@ -815,11 +883,33 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
              and inference_context.is_dynamic_batching()
              and inference_context.num_speculative_tokens > 0
          )
@@ -4212,7 +4210,7 @@ index 6680aab..48e65e5 100644
              and not (in_inference_mode or is_spec_decode)
          ):
              mtp_cp_group = resolve_cp_group(self.pg_collection.cp, packed_seq_params)
-@@ -849,13 +941,9 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
+@@ -849,13 +939,9 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                      ).transpose(0, 1)
                  sequence_roll_context = sequence_roll_context.prefetch_halos(
                      width=self.config.mtp_num_layers + 1,
@@ -4228,7 +4226,7 @@ index 6680aab..48e65e5 100644
                      loss_mask=loss_mask if self.post_process else None,
                      padding_mask=roll_padding_mask,
                      mtp_input_mask=mtp_input_mask if mtp_in_postprocess else None,
-@@ -866,7 +954,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
+@@ -866,7 +952,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
          if self.share_embeddings_and_output_weights:
              output_weight = self.shared_embedding_or_output_weight()
  
@@ -4237,7 +4235,7 @@ index 6680aab..48e65e5 100644
              hidden_states = self.mtp(
                  input_ids=input_ids,
                  position_ids=position_ids,
-@@ -902,11 +990,11 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
+@@ -902,11 +988,11 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                      )
                  else:
                      inference_context.mtp_decoder_hidden_states = hidden_states
