@@ -60,6 +60,12 @@ def test_v41_counts_concrete_gemm_shapes_and_frozen_router(forward_only, expecte
     assert flops(cfg, forward_only=forward_only) == pytest.approx(expected)
 
 
+def test_v41_selective_logits_only_discount_head_gemms():
+    cfg = config()
+    # Of eight backbone tokens only three run [4, 7] forward, dX and dW GEMMs.
+    assert flops(cfg, lm_head_tokens=3.0) == pytest.approx(15456 - 5 * 6 * 4 * 7)
+
+
 @pytest.mark.parametrize("forward_only, expected_extra", [(True, 1748), (False, 3348)])
 def test_v41_reuses_compression_and_indexing_across_layers(forward_only, expected_extra):
     baseline = config()

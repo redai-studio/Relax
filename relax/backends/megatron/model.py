@@ -98,6 +98,7 @@ from .model_provider import (
     wrap_model_provider_with_freeze,
 )
 from .selective_logits import supports_selective_head_rows
+from .train_trace_ranges import microbatch_trace_ranges, train_range
 
 
 logger = get_logger(__name__)
@@ -692,10 +693,25 @@ def setup_model_and_optimizer(
             for chunk in model:
                 configure_mfsdp_persistent_head(_find_lm_output_layer(chunk))
     else:
+        wrap_with_ddp = role in ("actor", "critic")
+        model_kwargs = {}
+        if wrap_with_ddp and getattr(args, "overlap_dispatch_backward_with_experts_wgrad", False):
+            from megatron.training.training import get_megatron_ddp_config
+
+            if getattr(args, "use_torch_fsdp2", False):
+                raise ValueError(
+                    "--overlap-dispatch-backward-with-experts-wgrad is incompatible with --use-torch-fsdp2."
+                )
+            # TE defers only the marked expert weights to backward_dw. DDP must
+            # wait for those module hooks, while model-level delay stays off.
+            ddp_config = get_megatron_ddp_config(args)
+            ddp_config.delay_wgrad_compute = True
+            model_kwargs["ddp_config"] = ddp_config
         model = get_model(
             wrap_model_provider_with_freeze(get_model_provider_func(args, role), args),
             ModelType.encoder_or_decoder,
-            wrap_with_ddp=role in ["actor", "critic"],
+            wrap_with_ddp=wrap_with_ddp,
+            **model_kwargs,
         )
         # MegaMoE is an opt-in MSB feature.  Apply its model hook here as well as
         # through the feature manager: the target Relax imports get_model before
@@ -1626,7 +1642,15 @@ def train_one_step(
         is_vl_model = getattr(args, "is_vl_model", False)
         mtp_only = args.mtp_only_training
         # Get the batch.
-        with timer(f"get_data_batch_{uuid.uuid4().hex[:8]}", keep=False):
+        with (
+            train_range(args, "relax/data/get_batch"),
+            # Formatting a traceback can stat source files on the shared filesystem on every microbatch.
+            timer(
+                f"get_data_batch_{uuid.uuid4().hex[:8]}",
+                keep=False,
+                capture_stack=getattr(args, "timeline_dump_dir", None) is not None,
+            ),
+        ):
             _opd_keys: list[str] = []
             if args.use_opd:
                 consume_opd_train_data(_opd_keys, args)
@@ -1863,6 +1887,7 @@ def train_one_step(
     # Restore the optional ATen settings before optimizer work, including on schedule failure.
     with (
         packing_metrics.collect_head_rows(),
+        microbatch_trace_ranges(args, model, forward_backward_func),
         span("forward_backward", "relax.train.forward_backward"),
         scoped_aten_no_fill(),
     ):
@@ -1944,7 +1969,8 @@ def train_one_step(
     else:
         try:
             with span("optimizer", "relax.optimizer.step") as optimizer_span:
-                update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
+                with train_range(args, "relax/optimizer/step"):
+                    update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
                 if optimizer_span is not None:
                     optimizer_span.set_attribute("relax.optimizer.update_successful", bool(update_successful))
         except NonFiniteGradientNormError as exc:
@@ -2078,6 +2104,8 @@ def train(
     opt_param_scheduler: OptimizerParamScheduler,
     data_iterator: Sequence[DataIterator],
     num_microbatches: Sequence[int],
+    *,
+    consumed_weight_version: str | None = None,
 ) -> None:
     """Run training over a rollout consisting of multiple steps.
 
@@ -2091,6 +2119,7 @@ def train(
         opt_param_scheduler (OptimizerParamScheduler): LR/WD scheduler.
         data_iterator (Sequence[DataIterator]): Iterable(s) yielding training batches.
         num_microbatches (Sequence[int]): Microbatches per step in the rollout.
+        consumed_weight_version (str | None): Weight version the actor consumed for this rollout.
     """
     args = get_args()
     Timer().head_projection_tokens = {}
@@ -2253,8 +2282,19 @@ def train(
         # Cover all micro-batches, the optimizer, and post-step parameter gather.
         with log_step_peak_memory(rollout_id, rollout_id * num_steps_per_rollout + step_id, memory_ranks, memory_role):
             with (
-                timer(f"train_micro_batch_{step_id}", keep=False),
-                observe_train_step(args, rollout_id, step_id, role=getattr(model[0], "role", "actor")),
+                train_range(args, "relax/update/rollout={}/step={}", rollout_id, step_id),
+                timer(
+                    f"train_micro_batch_{step_id}",
+                    keep=False,
+                    capture_stack=getattr(args, "timeline_dump_dir", None) is not None,
+                ),
+                observe_train_step(
+                    args,
+                    rollout_id,
+                    step_id,
+                    role=getattr(model[0], "role", "actor"),
+                    consumed_weight_version=consumed_weight_version,
+                ),
                 record_rl_update(args, rollout_id, step_id, role=getattr(model[0], "role", "actor")),
                 observe_step(rollout_id, step_id, role=getattr(model[0], "role", "actor")),
             ):

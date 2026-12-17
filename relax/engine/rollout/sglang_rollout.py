@@ -381,6 +381,9 @@ def _decode_rollout_indexer_topk(meta_info: dict[str, Any], num_rows: int) -> np
 async def _post_generation(
     args: Namespace, state: "GenerateState", url: str, payload: dict, headers: dict | None, evaluation: bool
 ) -> Any:
+    # The router matches native 499 aborts against the request ID. Replay owns its own attempt IDs.
+    if "rid" not in payload:
+        payload = {**payload, "rid": uuid.uuid4().hex}
     headers = tracing.inject_context(headers)
     router_recovery_enabled = not evaluation and args.fully_async
     for attempt in range(2):

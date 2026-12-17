@@ -16,7 +16,7 @@ import torch
 
 from relax.agentic.profile import TRACE_KEY, merge_agentic_trace
 from relax.distributed.replay_manager.ref_data import MoERouteSpan, merge_route_spans, moe_route_manifest
-from relax.utils.types import Sample
+from relax.utils.types import Sample, WeightVersionSpan
 
 
 MsgKind = Literal["obs", "resp"]
@@ -453,6 +453,7 @@ class MsgNode:
     backend_audio_data_delta: list[str] = field(default_factory=list)
     backend_video_data_delta: list[str] = field(default_factory=list)
     weight_version_delta: list[str] = field(default_factory=list)
+    weight_version_spans: list[WeightVersionSpan] = field(default_factory=list)
     spec_generations: dict[str, Sample.SpecInfo] = field(default_factory=dict)
     prefix_cache_delta: dict[str, int] = field(default_factory=lambda: dict(_EMPTY_PREFIX_CACHE_DELTA))
     tools: list[dict[str, Any]] | None = None
@@ -492,6 +493,8 @@ class InflightRequest:
     pending_topk_logprob_delta: list[np.ndarray] = field(default_factory=list)
     pending_topk_support_complete_delta: list[np.ndarray] = field(default_factory=list)
     pending_weight_version_delta: list[str] = field(default_factory=list)
+    pending_weight_version_spans: list[WeightVersionSpan] = field(default_factory=list)
+    weight_version_attempt_count: int = 0
     pending_spec_info: Sample.SpecInfo = field(default_factory=Sample.SpecInfo)
     pending_prefix_cache_delta: dict[str, int] = field(default_factory=lambda: dict(_EMPTY_PREFIX_CACHE_DELTA))
     pending_generation_elapsed_s: float = 0.0
@@ -748,6 +751,7 @@ class SessionForest:
         topk_logprob_delta: np.ndarray | None = None,
         topk_support_complete_delta: np.ndarray | None = None,
         weight_version_delta: list[str] | None = None,
+        weight_version_spans: list[WeightVersionSpan] | None = None,
         request_id: str | None = None,
         spec_info: Sample.SpecInfo | None = None,
         prefix_cache_delta: dict[str, int] | None = None,
@@ -789,6 +793,7 @@ class SessionForest:
                 topk_logprob_delta=topk_logprob_delta,
                 topk_support_complete_delta=topk_support_complete_delta,
                 weight_version_delta=weight_version_delta if weight_version_delta is not None else [],
+                weight_version_spans=list(weight_version_spans) if weight_version_spans else [],
                 prefix_cache_delta=prefix_cache_delta
                 if prefix_cache_delta is not None
                 else dict(_EMPTY_PREFIX_CACHE_DELTA),
@@ -855,6 +860,7 @@ class SessionForest:
         response_node_spans: list[list[int]] = []
         multimodal_train_inputs_buffer: list[dict[str, Any]] = []
         weight_versions: list[str] = []
+        weight_version_spans: list[WeightVersionSpan] = []
         spec_info = Sample.SpecInfo()
         spec_generations = []
         prefix_cache_info = dict(_EMPTY_PREFIX_CACHE_DELTA)
@@ -889,6 +895,19 @@ class SessionForest:
                         coverage if coverage is not None else np.zeros(len(node.train_token_delta), dtype=bool)
                     )
                 weight_versions.extend(node.weight_version_delta)
+                # Node spans are relative to this resp node's own tokens; the
+                # Sample coordinates below cover the whole continuation (response
+                # + interleaved observations), so shift by where this node's
+                # tokens start there.
+                weight_version_spans.extend(
+                    WeightVersionSpan(
+                        version=span.version,
+                        token_start=response_start + span.token_start,
+                        token_end=response_start + span.token_end,
+                        attempt_seq=span.attempt_seq,
+                    )
+                    for span in node.weight_version_spans
+                )
                 for request_id, counts in node.spec_generations.items():
                     spec_info.merge(counts)
                     spec_generations.append(
@@ -955,6 +974,7 @@ class SessionForest:
             custom_advantage=response_node_spans,
             loss_mask=loss_mask,
             weight_versions=weight_versions,
+            weight_version_spans=weight_version_spans,
             rollout_log_probs=rollout_log_probs,
             rollout_topk_token_ids=np.concatenate(topk_token_ids) if topk_token_ids else None,
             rollout_topk_log_probs=np.concatenate(topk_log_probs) if topk_log_probs else None,

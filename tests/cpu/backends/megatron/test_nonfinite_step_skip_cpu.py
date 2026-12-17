@@ -18,6 +18,7 @@ import torch
 
 from relax.backends.megatron.async_checkpoint import wait_for_checkpoint_copy
 from relax.backends.megatron.telemetry import span
+from relax.backends.megatron.train_trace_ranges import train_range
 from relax.utils.agentic_obs.train_hooks import record_optimizer_result
 from relax.utils.tracing.train import record_optimizer_result as record_rl_optimizer_result
 from relax.utils.training.nonfinite_grad import configure_nonfinite_guard, install_nonfinite_guard
@@ -54,6 +55,7 @@ def update_block(guard):
         errors = []
         context = dict(
             span=span,
+            train_range=train_range,
             optimizer=optimizer,
             opt_param_scheduler=scheduler,
             model=chunks,

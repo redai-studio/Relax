@@ -16,23 +16,32 @@ from relax.utils import profile_utils
 def test_rank_tag_supports_fsdp_and_megatron(monkeypatch, initialized):
     core = ModuleType("megatron.core")
     core.mpu = Mock()
-    core.mpu.is_initialized.return_value = initialized
+    core.mpu.model_parallel_is_initialized.return_value = initialized
     core.mpu.get_data_parallel_rank.return_value = 2
     core.mpu.get_tensor_model_parallel_rank.return_value = 1
     core.mpu.get_pipeline_model_parallel_rank.return_value = 0
+    core.mpu.get_context_parallel_group.return_value = None
+    core.mpu.get_expert_model_parallel_group.return_value = None
     monkeypatch.setitem(sys.modules, "megatron.core", core)
+    monkeypatch.setattr(profile_utils.torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(profile_utils.torch.distributed, "get_rank", lambda group: 5)
-    assert profile_utils._get_rank_tag() == ("rank5_dp2_tp1_pp0" if initialized else "rank5")
+    ranks = profile_utils._get_trace_ranks()
+    assert profile_utils._get_rank_tag(ranks) == ("rank5_dp2_tp1_pp0" if initialized else "rank5")
     if not initialized:
         core.mpu.get_data_parallel_rank.assert_not_called()
         core.mpu.get_tensor_model_parallel_rank.assert_not_called()
         core.mpu.get_pipeline_model_parallel_rank.assert_not_called()
 
 
-@pytest.mark.parametrize("rank,selected", [(0, True), (48, True), (1, False)])
-def test_train_profiler_honors_rank_selection(monkeypatch, rank, selected):
+@pytest.mark.parametrize(
+    "cli_ranks,env_ranks,rank,selected",
+    [([0, 48], "", 48, True), ([0, 48], "", 1, False), ([], "0,48", 0, True), ([0, 48], "48", 0, False)],
+)
+def test_train_profiler_honors_rank_selection(monkeypatch, cli_ranks, env_ranks, rank, selected):
+    monkeypatch.setenv("RELAX_PROFILE_RANKS", env_ranks)
+    monkeypatch.setattr(profile_utils.torch.distributed, "is_initialized", lambda: True)
     args = Namespace(
-        profile_ranks=[0, 48],
+        profile_ranks=cli_ranks,
         use_pytorch_profiler=True,
         record_memory_history=True,
         profile_target=["train_overall", "train_actor", "train_log_probs"],
@@ -60,11 +69,27 @@ def test_train_profiler_honors_rank_selection(monkeypatch, rank, selected):
         create_memory.return_value.stop.assert_called_once()
 
 
-def test_train_profiler_without_rank_filter_preserves_legacy_behavior(monkeypatch):
+@pytest.mark.parametrize("args", [Namespace(), Namespace(profile_ranks=[])])
+def test_train_profiler_without_rank_filter_preserves_legacy_behavior(monkeypatch, args):
     get_rank = Mock(side_effect=AssertionError("No distributed state is needed without a rank filter"))
     monkeypatch.setattr(profile_utils.torch.distributed, "get_rank", get_rank)
-    assert profile_utils._should_profile_train_rank(Namespace())
+    assert profile_utils._should_profile_train_rank(args)
     get_rank.assert_not_called()
+
+
+def test_train_output_dir_does_not_redirect_other_profilers(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    args = Namespace(
+        tb_experiment_name="run",
+        profile_output_dir="train-only",
+        memory_snapshot_dir=None,
+        memory_snapshot_path="memory.pickle",
+        sglang_profile_output_dir=None,
+    )
+    assert profile_utils._get_train_trace_dir(args) == "train-only"
+    snapshot = profile_utils._BaseMemoryProfiler(args)
+    assert snapshot._path_dump.parent.as_posix() == "traces/run/memory_snapshot"
+    assert profile_utils._get_sglang_trace_dir(args) == "traces/run/sglang_trace"
 
 
 def _python_stack_probe_leaf(tensor):
@@ -87,9 +112,14 @@ def test_train_profiler_exports_python_operator_call_stacks(monkeypatch, tmp_pat
         return original_profile(activities=[torch.profiler.ProfilerActivity.CPU], **kwargs)
 
     monkeypatch.setattr(torch.profiler, "profile", cpu_profile)
-    monkeypatch.setattr(profile_utils, "_get_rank_tag", lambda: "rank0_dp0_tp0_pp0")
-    monkeypatch.setattr(profile_utils, "_get_train_trace_dir", lambda args: str(tmp_path))
+    monkeypatch.setattr(profile_utils, "_get_trace_ranks", lambda: {"global": 3, "dp": 1, "tp": 0, "pp": 1})
+    monkeypatch.chdir(tmp_path)
+    # Explicit "traces" is a final directory even though the default also starts there.
+    output_dir = "traces" if compression is None else None
+    expected_dir = tmp_path / "traces" if output_dir else tmp_path / "traces" / "test-run" / "train_trace"
     args = Namespace(
+        tb_experiment_name="test-run",
+        profile_output_dir=output_dir,
         profile_step_start=0,
         profile_step_end=0,
         profile_with_stack=True,
@@ -105,10 +135,17 @@ def test_train_profiler_exports_python_operator_call_stacks(monkeypatch, tmp_pat
     with profile_utils._create_torch_profiler(args, "stack-test") as profiler:
         _python_stack_probe_leaf(tensor)
         profiler.step()
-    files = list(tmp_path.glob("*.pt.trace.json.gz"))
+    files = list(expected_dir.glob("*.pt.trace.json.gz"))
     assert len(files) == 1
     with gzip.open(files[0], "rt") as stream:
-        events = json.load(stream)["traceEvents"]
+        trace = json.load(stream)
+    metadata = trace["relax"]
+    assert metadata["schema_version"] == 1
+    assert metadata["target"] == "stack-test"
+    assert metadata["ranks"] == {"global": 3, "dp": 1, "tp": 0, "pp": 1}
+    assert metadata["window"] == {"start": 0, "end": 0}
+    assert metadata["options"]["with_stack"] is True
+    events = trace["traceEvents"]
     assert any(
         event.get("cat") == "python_function" and "_python_stack_probe_leaf" in event["name"] for event in events
     )

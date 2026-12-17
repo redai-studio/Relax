@@ -302,3 +302,68 @@ def test_ordinary_pp_iterator_preserves_selection_plans(monkeypatch, allgather_c
         else:
             assert all(rows.numel() == 0 for _, rows in planned_batch["selective_logit_rows"])
             assert all(rows.numel() == 0 for rows in metadata.relax_sft_selective_mtp_rows)
+
+
+def test_contiguous_selection_tracks_predictors_across_cp_and_document_boundaries(monkeypatch):
+    from relax.backends.megatron import data
+    from relax.backends.megatron.loss import get_responses
+    from relax.backends.megatron.selective_logits import prepare_selective_logits_contiguous
+
+    args = Namespace(
+        loss_type="sft",
+        qkv_format="thd",
+        sft_chunked_logits=True,
+        enable_mtp_training=False,
+        allgather_cp=True,
+        cp_partition_mode="contiguous",
+        advantage_estimator=None,
+        multimodal_input_packer_path="relax.models.deepseekv41.thd.images.pack_image_inputs",
+    )
+    monkeypatch.setenv("RELAX_SFT_SELECTIVE_LOGITS", "1")
+    monkeypatch.setenv("RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS", "1")
+    monkeypatch.setattr(data, "get_args", lambda: args)
+    monkeypatch.setattr(data.mpu, "get_context_parallel_world_size", lambda: 4)
+    monkeypatch.setattr(data.mpu, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(data.mpu, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(data.mpu, "is_pipeline_first_stage", lambda: False)
+    monkeypatch.setattr(data.mpu, "is_pipeline_last_stage", lambda: True)
+    image = {"image_grid_hws": torch.tensor([[1, 1]]), "image_spans": torch.tensor([[0, 4]])}
+    rollout = {
+        "tokens": [torch.arange(10, 16), torch.arange(20, 24), torch.arange(30, 34)],
+        "total_lengths": [6, 4, 4],
+        "response_lengths": [6, 4, 2],
+        "loss_masks": [torch.tensor([0, 0, 0, 0, 0.5, 0]), torch.tensor([1, 1, 0, 1]), torch.tensor([1, 0])],
+        "multimodal_train_inputs": [image, None, None],
+    }
+    # Hand-counted (global predictor, target) pairs. Row 3 predicts across
+    # a CP cut, row 5 must not predict the next document's BOS even with
+    # mask[0]=1, and rank 3 owns only a masked target and tail padding.
+    expected = [[(3, 14)], [(6, 21)], [(8, 23), (11, 32)], []]
+    for rank, pairs in enumerate(expected):
+        monkeypatch.setattr(data.mpu, "get_context_parallel_rank", lambda rank=rank: rank)
+        batch = data.get_batch(
+            data.DataIterator(rollout, micro_batch_size=3), tuple(rollout), pad_multiplier=4, allgather_cp=True
+        )
+        # Ordinary PP retains unshifted CPU masks while the prepacked path
+        # above already aligns them. Both must match the actual loss slices.
+        rebuilt = dict(batch, selective_loss_masks_cpu=rollout["loss_masks"])
+        rebuilt.pop("selective_logit_rows")
+        prepare_selective_logits_contiguous(rebuilt, 4, rank, masks_aligned=False)
+        hidden = torch.arange(16, dtype=torch.float32).chunk(4)[rank][None, :, None]
+        responses = list(
+            get_responses(
+                hidden,
+                args=args,
+                unconcat_tokens=rollout["tokens"],
+                total_lengths=rollout["total_lengths"],
+                response_lengths=rollout["response_lengths"],
+                apply_temperature=False,
+            )
+        )
+        for plan in (batch, rebuilt):
+            assert plan["selective_logit_rows_cp_size"] == 4
+            selected = []
+            for (rows, targets), (size, indices) in zip(responses, plan["selective_logit_rows"], strict=True):
+                assert size == targets.numel()
+                selected.extend(zip(rows[indices, 0].long().tolist(), targets[indices].tolist(), strict=True))
+            assert selected == pairs
