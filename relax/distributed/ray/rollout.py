@@ -5256,33 +5256,77 @@ def _allocate_rollout_engine_addr_and_ports_normal(
 
     node_port_cursor: dict[str, int] = {}
 
-    def allocate_port(engine, host: str, consecutive: int = 1) -> int:
-        start = node_port_cursor.get(host, base_port)
+    def skip_genrm_window(port: int, consecutive: int) -> int:
+        # GenRM can reserve a window before it binds any of its ports.
+        if genrm_ports and port < genrm_ports[1] and port + consecutive > genrm_ports[0]:
+            return genrm_ports[1]
+        return port
+
+    def allocate_port(engine: Any, host: str, consecutive: int = 1) -> int:
+        start = skip_genrm_window(node_port_cursor.get(host, base_port), consecutive)
         while True:
             _, port = ray.get(
                 engine._get_current_node_ip_and_free_port.remote(start_port=start, consecutive=consecutive)
             )
-            # GenRM can reserve a window before it binds any of its ports.
-            if genrm_ports and port < genrm_ports[1] and port + consecutive > genrm_ports[0]:
-                start = genrm_ports[1]
+            next_start = skip_genrm_window(port, consecutive)
+            if next_start != port:
+                start = next_start
                 continue
             node_port_cursor[host] = port + consecutive
             return port
 
-    for rank, engine in sorted(rollout_engines, key=lambda item: item[0]):
-        host, _ = ray.get(engine._get_current_node_ip_and_free_port.remote())
-        ports = dict(host=host, port=allocate_port(engine, host, server_ports), nccl_port=allocate_port(engine, host))
-        if worker_type == "prefill":
-            ports["disaggregation_bootstrap_port"] = allocate_port(engine, host)
+    def allocate_shared_port(group: list[tuple[int, Any, str]], consecutive: int) -> int:
+        # Every node in a multi-node SGLang engine derives local ports from dist_init_addr,
+        # so the consecutive block must be simultaneously free on all participating nodes.
+        candidate = skip_genrm_window(max(node_port_cursor.get(host, base_port) for _, _, host in group), consecutive)
+        while True:
+            if candidate + consecutive - 1 > 65535:
+                ranks = [rank for rank, _, _ in group]
+                raise RuntimeError(
+                    f"No common free block of {consecutive} consecutive port(s) starting at {base_port} "
+                    f"across multi-node rollout ranks {ranks}"
+                )
+            proposed = [
+                ray.get(
+                    engine._get_current_node_ip_and_free_port.remote(start_port=candidate, consecutive=consecutive)
+                )[1]
+                for _, engine, _ in group
+            ]
+            highest = max(proposed)
+            next_candidate = skip_genrm_window(highest, consecutive)
+            if next_candidate == candidate and all(port == candidate for port in proposed):
+                for _, _, host in group:
+                    node_port_cursor[host] = max(node_port_cursor.get(host, base_port), candidate + consecutive)
+                return candidate
+            candidate = skip_genrm_window(max(next_candidate, candidate + 1), consecutive)
 
-        # Only the distributed rendezvous belongs to the TP group's head.
+    groups: dict[int, list[tuple[int, Any]]] = {}
+    for rank, engine in sorted(rollout_engines, key=lambda item: item[0]):
         head_rank = rank - (rank - rank_offset) % nodes_per_engine
-        if rank == head_rank:
-            ports["dist_init_addr"] = f"{host}:{allocate_port(engine, host, dist_ports)}"
-        else:
-            ports["dist_init_addr"] = addr_and_ports[head_rank]["dist_init_addr"]
-        addr_and_ports[rank] = ports
-        logger.info(f"Ports for engine {rank}: {ports}")
+        groups.setdefault(head_rank, []).append((rank, engine))
+
+    for head_rank, members in groups.items():
+        resolved: list[tuple[int, Any, str]] = []
+        for rank, engine in members:
+            host, _ = ray.get(engine._get_current_node_ip_and_free_port.remote())
+            ports = dict(
+                host=host, port=allocate_port(engine, host, server_ports), nccl_port=allocate_port(engine, host)
+            )
+            if worker_type == "prefill":
+                ports["disaggregation_bootstrap_port"] = allocate_port(engine, host)
+            addr_and_ports[rank] = ports
+            resolved.append((rank, engine, host))
+
+        head_host = addr_and_ports[head_rank]["host"]
+        dist_port = (
+            allocate_port(resolved[0][1], head_host, dist_ports)
+            if len(resolved) == 1
+            else allocate_shared_port(resolved, dist_ports)
+        )
+        dist_init_addr = f"{head_host}:{dist_port}"
+        for rank, _, _ in resolved:
+            addr_and_ports[rank]["dist_init_addr"] = dist_init_addr
+            logger.info(f"Ports for engine {rank}: {addr_and_ports[rank]}")
 
     return addr_and_ports, node_port_cursor
 
