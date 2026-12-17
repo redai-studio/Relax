@@ -75,15 +75,14 @@ def check_transfer_queue_version() -> None:
     except PackageNotFoundError as e:
         raise ImportError(
             "transferqueue is not installed. Fully async training requires a training image built with "
-            "the pinned TransferQueue revision. Use an image built from this Relax checkout; "
-            "see docker/transferqueue.md."
+            "the pinned TransferQueue revision. Use an image built from this Relax checkout."
         ) from e
 
     if parse_version(installed) < parse_version(_MIN_TQ_VERSION):
         raise RuntimeError(
             f"transferqueue {installed} is out of date (requires >= {_MIN_TQ_VERSION}). "
             "Fully async training requires a training image built with the pinned TransferQueue revision. "
-            "Use an image built from this Relax checkout; see docker/transferqueue.md."
+            "Use an image built from this Relax checkout."
         )
 
 
