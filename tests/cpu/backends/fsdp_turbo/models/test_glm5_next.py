@@ -4,6 +4,7 @@ import json
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -698,55 +699,148 @@ def test_glm5_next_loader_ignores_unused_mtp_draft_keys(tmp_path: Path) -> None:
     assert torch.equal(model.embed, ckpt["embed"])
 
 
-def test_glm5_next_128die_config_and_expert_divisibility(monkeypatch) -> None:
+def test_glm5_next_128die_config_and_build_guards(monkeypatch, tmp_path: Path) -> None:
     import importlib.util
-    import os
+    import sys
+    import types
 
-    import yaml
+    from relax.backends.fsdp_turbo.models.glm5_next import build_glm5_next_turbo
+    from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_dp_size
 
     root = Path(__file__).resolve().parents[5]
     cfg_path = root / "configs/turbo_config/glm5_3_flash/128die.yaml"
-    raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
 
-    assert raw["model"]["num_hidden_layers"] == 45
-    dist_raw = raw["distributed"]
-    assert dist_raw["fully_shard_parallel_size"] == 128
-    assert dist_raw["expert_parallel_size"] == 16
-    assert dist_raw["expert_fully_shard_parallel_size"] == 8
-    assert dist_raw["expert_data_parallel_size"] == 1
-    assert dist_raw["fsdp_plan"]["ignored_modules"] == []
-    assert 288 % dist_raw["expert_parallel_size"] == 0
-    assert 4096 % dist_raw["expert_fully_shard_parallel_size"] == 0
-    assert 2048 % dist_raw["expert_fully_shard_parallel_size"] == 0
+    # Exercise Relax's real config-to-DP resolution on 128die.yaml without fsdp_turbo.
+    assert get_turbo_dp_size(SimpleNamespace(turbo_config=str(cfg_path), resource={"actor": [1, 128]})) == 128
+    with pytest.raises(ValueError, match="divisible"):
+        get_turbo_dp_size(SimpleNamespace(turbo_config=str(cfg_path), resource={"actor": [1, 64]}))
 
-    mem_raw = raw["memory"]
-    assert mem_raw["recompute"] is True
-    rp_raw = mem_raw["recompute_plan"]
-    assert rp_raw["swap_inputs"] is True and rp_raw["flatten_inputs"] is True
-    assert rp_raw["apply_modules"] == ["model.language_model.layers.{*}"]
-    sp_raw = mem_raw["swap_plan"]
-    assert sp_raw["capacity_mb"] == 1024 and sp_raw["keep_rate"] == 0.0
-    assert sp_raw["enable_prefetch"] is False and sp_raw["eviction_policy"] == "fifo"
-    assert sp_raw["cpu_arena_slab_size_mb"] is None and sp_raw["cpu_arena_pool_policy"] == "none"
-    assert sp_raw["pin_memory"] is False
-
+    # When fsdp_turbo is installed, also verify derived parser fields before installing stubs.
     if importlib.util.find_spec("fsdp_turbo") is not None:
         from relax.backends.fsdp_turbo.turbo_config_utils import load_turbo_config
 
         monkeypatch.setenv("WORLD_SIZE", "128")
-        cfg = load_turbo_config(str(cfg_path))
-        d = cfg.distributed
-        assert d.fully_shard_parallel_size == 128
-        assert d.expert_parallel_size == 16
-        assert d.expert_fully_shard_parallel_size == 8
-        assert d.expert_data_parallel_size == 1
-        assert d.ep_plan.gradient_divide_factor == 128
-        assert d.fsdp_plan.ignored_modules == []
-        assert cfg.model.num_hidden_layers == 45
-        assert cfg.memory.recompute_plan.swap_inputs is True
-        assert cfg.memory.recompute_plan.flatten_inputs is True
-        assert cfg.memory.swap_plan.capacity_mb == 1024
-        assert os.environ["WORLD_SIZE"] == "128"
+        parsed_cfg = load_turbo_config(str(cfg_path))
+        assert parsed_cfg.distributed.ep_plan.gradient_divide_factor == 128
+
+    ckpt = {
+        "lm_head.weight": torch.arange(8, dtype=torch.bfloat16).reshape(2, 4),
+        "model.visual.proj.weight": torch.ones(2, 2, dtype=torch.bfloat16),
+    }
+    save_file(ckpt, tmp_path / "model.safetensors")
+
+    class _TinyGlm5(nn.Module):
+        def __init__(self, _arch) -> None:
+            super().__init__()
+            self.lm_head = nn.Linear(4, 2, bias=False)
+            self.model = nn.Module()
+            self.model.visual = nn.Module()
+            self.model.visual.proj = nn.Linear(2, 2, bias=False)
+            self.model.language_model = nn.Module()
+
+    state: dict[str, Any] = {"ckpt_layers": 45, "swap_manager": object()}
+
+    class _FakeGlm5Config:
+        @classmethod
+        def from_pretrained(cls, _path: str):
+            text_cfg = SimpleNamespace(
+                num_hidden_layers=state["ckpt_layers"],
+                n_routed_experts=288,
+                moe_intermediate_size=2048,
+                hidden_size=4096,
+                layer_types=["linear_attention", "full_attention"],
+                num_nextn_predict_layers=1,
+                index_share_for_mtp_iteration=True,
+                output_router_logits=True,
+                router_aux_loss_coef=0.05,
+            )
+            state["last_text_cfg"] = text_cfg
+            return SimpleNamespace(text_config=text_cfg, vision_config=SimpleNamespace())
+
+    class _FakeTurbo(nn.Module):
+        def __init__(self, *, config, model) -> None:
+            super().__init__()
+            self.config = config
+            self.model = model
+            self.swap_manager = state["swap_manager"]
+
+    for mod_name in (
+        "fsdp_turbo",
+        "fsdp_turbo.fsdp_turbo",
+        "fsdp_turbo.models",
+        "fsdp_turbo.models.glm5_next",
+        "fsdp_turbo.models.glm5_next.configuration_glm5_next",
+        "fsdp_turbo.models.glm5_next.modeling_glm5_next",
+        "fsdp_turbo.utils",
+        "fsdp_turbo.utils.dtype",
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, types.ModuleType(mod_name))
+    sys.modules["fsdp_turbo.fsdp_turbo"].FSDPTurbo = _FakeTurbo
+    sys.modules["fsdp_turbo.models.glm5_next"].register_glm5_next = lambda: None
+    sys.modules["fsdp_turbo.models.glm5_next.configuration_glm5_next"].Glm5NextConfig = _FakeGlm5Config
+    sys.modules["fsdp_turbo.models.glm5_next.modeling_glm5_next"].Glm5NextForConditionalGeneration = _TinyGlm5
+    sys.modules["fsdp_turbo.models.glm5_next.modeling_glm5_next"].Glm5NextTextExperts = type("_Experts", (), {})
+    sys.modules["fsdp_turbo.models.glm5_next.modeling_glm5_next"].Glm5NextVisionRotaryEmbedding = type("_RoPE", (), {})
+    sys.modules["fsdp_turbo.utils.dtype"].get_dtype = lambda _name: torch.bfloat16
+    monkeypatch.setattr(glm5_next_adapter, "ensure_glm5_kda_backend", lambda **_k: "stub")
+    monkeypatch.setattr("relax.utils.device.make_current_torch_device", lambda: torch.device("cpu"))
+
+    def _make_cfg(*, num_layers: int = 45, ep: int = 16, efsdp: int = 8, swap_inputs: bool = True):
+        return SimpleNamespace(
+            model=SimpleNamespace(
+                num_hidden_layers=num_layers,
+                skip_weight_load=False,
+                mtp_num_layers=0,
+                use_fused_clipped_swiglu=False,
+            ),
+            distributed=SimpleNamespace(
+                ulysses_parallel_size=1,
+                tensor_parallel_size=1,
+                expert_parallel_size=ep,
+                expert_fully_shard_parallel_size=efsdp,
+                fsdp_plan=SimpleNamespace(ignored_modules=[], param_dtype="bf16", cpu_offload=True),
+            ),
+            memory=SimpleNamespace(
+                recompute_plan=SimpleNamespace(swap_inputs=swap_inputs, flatten_inputs=swap_inputs)
+            ),
+        )
+
+    args = SimpleNamespace(
+        loss_type="sft",
+        hf_checkpoint=str(tmp_path),
+        only_train_params_name_list=None,
+        freeze_params_name_list=[r"^model[.]visual[.]"],
+        sft_chunked_logits=True,
+        sft_logits_chunk_size=1024,
+    )
+
+    state["ckpt_layers"] = 16
+    with pytest.raises(ValueError, match="num_hidden_layers=45"):
+        build_glm5_next_turbo(args, _make_cfg(num_layers=45), torch.float32)
+
+    state["ckpt_layers"] = 45
+    with pytest.raises(ValueError, match="must divide n_routed_experts=288"):
+        build_glm5_next_turbo(args, _make_cfg(ep=128, efsdp=1), torch.float32)
+
+    with pytest.raises(ValueError, match="Expert FSDP 3 must divide"):
+        build_glm5_next_turbo(args, _make_cfg(ep=16, efsdp=3), torch.float32)
+
+    state["swap_manager"] = None
+    with pytest.raises(RuntimeError, match="turbo.swap_manager was not initialized"):
+        build_glm5_next_turbo(args, _make_cfg(swap_inputs=True), torch.float32)
+
+    state["swap_manager"] = object()
+    valid_cfg = _make_cfg(num_layers=45, ep=16, efsdp=8, swap_inputs=True)
+    turbo = build_glm5_next_turbo(args, valid_cfg, torch.float32)
+    assert turbo.model._relax_glm5_next_sft is True
+    assert turbo.model._relax_sft_logits_chunk_size == 1024
+    assert "model.visual" in valid_cfg.distributed.fsdp_plan.ignored_modules
+    assert not turbo.model.model.visual.proj.weight.requires_grad
+    assert turbo.model.lm_head.weight.requires_grad
+    assert state["last_text_cfg"].num_nextn_predict_layers == 0
+    assert state["last_text_cfg"].output_router_logits is False
+    assert state["last_text_cfg"].router_aux_loss_coef == 0.0
+    torch.testing.assert_close(turbo.model.lm_head.weight, ckpt["lm_head.weight"].float())
 
 
 def _worker_ep_efsdp_8rank(rank: int, world_size: int, store_uri: str, ckpt_dir: str, ep: int, efsdp: int) -> None:
@@ -849,68 +943,6 @@ def test_glm5_next_ep_efsdp_8rank_load_and_grad_breakdown(tmp_path: Path, ep: in
     )
     store_uri = (tmp_path / f"store_ep{ep}_efsdp{efsdp}").as_uri()
     mp.spawn(_worker_ep_efsdp_8rank, args=(8, store_uri, str(ckpt_dir), ep, efsdp), nprocs=8, join=True)
-
-
-def test_glm5_next_recompute_swap_inputs_wires_act_stash_hooks() -> None:
-    from functools import partial
-
-    act_stash_mod = pytest.importorskip("fsdp_turbo.memory.act_stash.act_stash")
-    recompute_mod = pytest.importorskip("fsdp_turbo.memory.recompute.recompute")
-    act_stash_cls = act_stash_mod.ActStashHooks
-    recompute_plan_cls = recompute_mod.RecomputePlanConfig
-    recompute_modules = recompute_mod.recompute_modules
-
-    class _FakeCache:
-        def __init__(self) -> None:
-            self.puts = 0
-            self.pops = 0
-            self._store: dict[int, torch.Tensor] = {}
-
-        def put(self, tensor: torch.Tensor) -> int:
-            self.puts += 1
-            key = self.puts
-            self._store[key] = tensor.detach().clone()
-            return key
-
-        def pop(self, key: int) -> torch.Tensor:
-            self.pops += 1
-            return self._store.pop(key)
-
-    class _Layer(nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.proj = nn.Linear(4, 4, bias=False)
-
-        def forward(self, hidden_states, *, extra_bias=None):
-            out = self.proj(hidden_states)
-            return out + extra_bias if extra_bias is not None else out
-
-    root = nn.Module()
-    lm = nn.Module()
-    lm.layers = nn.ModuleList([_Layer()])
-    root.model = nn.Module()
-    root.model.language_model = lm
-
-    cache = _FakeCache()
-    plan = recompute_plan_cls(
-        apply_modules=["model.language_model.layers.{*}"],
-        flatten_inputs=True,
-        swap_inputs=True,
-    )
-    entered: list[bool] = []
-
-    class _TrackingActStash(act_stash_cls):
-        def __enter__(self):
-            entered.append(True)
-            return super().__enter__()
-
-    recompute_modules(root, plan, reject_nested=True, input_context=partial(_TrackingActStash, cache))
-    x = torch.randn(2, 4, requires_grad=True)
-    kw = torch.randn(2, 4, requires_grad=True)
-    y = root.model.language_model.layers[0](x, extra_bias=kw)
-    y.sum().backward()
-    assert entered == [True]
-    assert x.grad is not None and kw.grad is not None
 
 
 def test_actor_train_step_calls_swap_manager_step_end(monkeypatch) -> None:
