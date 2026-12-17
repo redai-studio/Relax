@@ -157,7 +157,11 @@ def _is_fused_expert_param(name: str) -> bool:
     expert stream."""
     if "mtp" in name:
         return False
-    return any(marker in name for marker in _FUSED_EXPERT_MARKERS)
+    # The consumer (_iter_local_expert_chunks) accepts these names by
+    # endswith; a substring match would also capture suffixed names
+    # (gate_up_proj.weight, LoRA adapters, quant scales) and route them
+    # into a stream that rejects them outright.
+    return any(name.endswith(marker) for marker in _FUSED_EXPERT_MARKERS)
 
 
 def _engine_retains_weights_across_offload(args: Namespace) -> bool:
@@ -224,13 +228,13 @@ def _expert_shard_info(tensor: DTensor) -> _ExpertShardInfo | None:
 
 def _mesh_ep_group_ranks(mesh, ep_dim: int) -> list[int]:
     """Ranks sharing this rank's EP group: the mesh axis slicing the expert
-    dim."""
+    dim, in mesh order."""
     coord = mesh.get_coordinate()
     index = [slice(None)] * mesh.ndim
     for dim, value in enumerate(coord):
         index[dim] = value
     index[ep_dim] = slice(None)
-    return sorted(mesh.mesh[tuple(index)].tolist())
+    return mesh.mesh[tuple(index)].tolist()
 
 
 def _expert_local_geometry(tensor: DTensor, ipc_group) -> tuple[bool, str]:
@@ -253,7 +257,10 @@ def _expert_local_geometry(tensor: DTensor, ipc_group) -> tuple[bool, str]:
     if ipc_group is None:
         return False, "rollout engines are not colocated for IPC weight sync"
     ep_ranks = _mesh_ep_group_ranks(mesh, info.ep_dim)
-    ipc_ranks = sorted(dist.get_process_group_ranks(ipc_group))
+    ipc_ranks = dist.get_process_group_ranks(ipc_group)
+    # Ordered comparison: the EFS gather delivers the EP axis in mesh order,
+    # and engine slot i only applies the contiguous expert block worker i
+    # owns, so a rank-order mismatch would silently misroute the blocks.
     if ep_ranks != ipc_ranks:
         return False, f"EP group ranks {ep_ranks} do not match the engine IPC gather group {ipc_ranks}"
     return True, ""
@@ -308,6 +315,7 @@ def _engine_layout_is_static(config: dict) -> bool:
     return not (
         config.get("pp_size") not in (None, 1)
         or int(config.get("moe_dp_size") or 1) != 1
+        or int(config.get("dwdp_size") or 1) != 1
         or config.get("enable_eplb")
         or config.get("ep_num_redundant_experts")
         or config.get("init_expert_location") not in (None, "trivial")
@@ -557,7 +565,11 @@ def _iter_ple_weight_chunks(
             raise ValueError(
                 f"PLE HF shard requires {shard_bytes} bytes, exceeding update_weight_buffer_size={buffer_size_bytes}"
             )
-        first_shard, end_shard = _ple_shard_range(rows, shard_rows, group_rank, tp_size, dp_attention)
+        # The engine group ranks every TP*PP*DP slot; the shard mapping only
+        # depends on the TP position, so fold PP stages into it - stage >= 1
+        # ranks would otherwise fall outside [0, tp_size) and never ship
+        # their shards.
+        first_shard, end_shard = _ple_shard_range(rows, shard_rows, group_rank % tp_size, tp_size, dp_attention)
         # Keep the global error check aligned across engines and ranks with no payload.
         rounds = torch.tensor(end_shard - first_shard, device="cpu")
         dist.all_reduce(rounds, op=dist.ReduceOp.MAX, group=get_gloo_group())
@@ -606,6 +618,7 @@ class FSDPTurboUpdateWeight:
         self._ipc_gather_group = None
         self._ipc_group_ranks: tuple[tuple[int, ...], ...] | None = None
         self._ipc_gather_src: int | None = None
+        self._ipc_same_node = True
         self._ipc_engine: ActorHandle | None = None
         self._ipc_engine_index: int | None = None
         self.rollout_engines: list[ActorHandle] = []
@@ -669,7 +682,24 @@ class FSDPTurboUpdateWeight:
                     self._ipc_gather_group = new_group
                     self._ipc_gather_src = ranks[0]
             self._ipc_group_ranks = group_ranks
+        if self._ipc_gather_group is not None:
+            # The replicated dense stream serializes its buckets into this
+            # node's /dev/shm on the gather source alone; a worker of a
+            # multi-node engine cannot open another node's shm objects.
+            # Per-rank payloads (file /dev/shm or device IPC) always stay on
+            # their producer's node, so a cross-node gather group falls back
+            # to per-rank preparation.
+            ipc_node_ids = {
+                gathered_actor_node_ids[rank] for rank in dist.get_process_group_ranks(self._ipc_gather_group)
+            }
+            self._ipc_same_node = len(ipc_node_ids) == 1
+        else:
+            self._ipc_same_node = True
 
+        # A reconnect can leave this rank uncovered (empty engine list on a
+        # failed recovery); stale handles would route chunks to dead engines.
+        self._ipc_engine = None
+        self._ipc_engine_index = None
         for index, engine in enumerate(self.rollout_engines):
             start = engine_gpu_offsets[index]
             end = start + engine_gpu_counts[index]
@@ -814,9 +844,10 @@ class FSDPTurboUpdateWeight:
                     reason = f"the engine's TP size {tp_size} does not match its {group_size}-rank gather group"
                 elif not _engine_layout_is_static(config):
                     static_ok = 0
-                    reason = "the engine's expert layout is not static (EPLB, redundant experts, a non-trivial init_expert_location, elastic EP, pipeline or MoE data parallel > 1)"
+                    reason = "the engine's expert layout is not static (EPLB, redundant experts, a non-trivial init_expert_location, elastic EP, pipeline, MoE data parallel or dwdp > 1)"
                 moe_tp = group_size // engine_ep if engine_ep and group_size % engine_ep == 0 else 0
-                if not moe_tp or expert_param.shape[0] % engine_ep:
+                expert_count = expert_param.shape[0] if expert_param is not None else 0
+                if not moe_tp or expert_count % engine_ep:
                     partition_ok = 0
             if feasible and not uncovered and moe_tp != 1:
                 # The EFS gather delivers each rank's EP-group experts to one
@@ -840,6 +871,11 @@ class FSDPTurboUpdateWeight:
             feasible = bool(flags[0].item())
             if not flags[1].item():
                 if partition_ok == 0:
+                    if not moe_tp:
+                        raise ValueError(
+                            f"per-expert full coverage needs the {group_size}-rank gather group to divide "
+                            f"evenly across the engine's expert parallel size {engine_ep}: {reason}"
+                        )
                     raise ValueError(
                         f"per-expert full coverage needs the expert count {expert_param.shape[0]} to divide "
                         f"evenly across the {engine_ep} expert shards of each engine: {reason}"
@@ -1070,19 +1106,31 @@ class FSDPTurboUpdateWeight:
                     preparation_error = None
                     with _wsync_stage(timings, "dense_serialize_gather_s"):
                         try:
-                            # Dense full-tensor chunks are identical on every rank;
-                            # only the gather source serializes one copy.
+                            # Dense full-tensor chunks are identical on every
+                            # rank; only the gather source serializes one copy
+                            # — but only when the gather group shares one
+                            # node: the replicated path's /dev/shm handles are
+                            # local to the source node, so a multi-node
+                            # engine's other workers could never open them.
                             packets, payloads = self._prepare_chunk_for_engine(
-                                chunk, device, replicated=True, timings=timings, stage="dense"
+                                chunk, device, replicated=self._ipc_same_node, timings=timings, stage="dense"
                             )
                         except Exception as exc:
                             packets, payloads = [], []
                             preparation_error = f"chunk {num_chunks}: {exc}; {getattr(exc, '__notes__', [])}"
-                    if num_chunks == 0 and self._ipc_gather_group is not None and rank == self._ipc_gather_src:
+                    if (
+                        num_chunks == 0
+                        and self.args.offload_rollout
+                        and self._ipc_gather_group is not None
+                        and rank == self._ipc_gather_src
+                    ):
                         # The gather source posts the chunks; give the engine's
                         # background weight swap-in (TMS DMA) a last bounded
                         # chance to drain before the draft expert load's
-                        # param-sized temporaries hit the device floor.
+                        # param-sized temporaries hit the device floor. Only
+                        # the offload_rollout mode swaps weights through TMS,
+                        # so without it this poll always burns its full
+                        # timeout for an event that never lands.
                         with _wsync_stage(timings, "engine_memory_settle_s"):
                             settled = _wait_engine_memory_settle(_SETTLE_TIMEOUT_S)
                         if settled > 1.0:
@@ -1130,6 +1178,23 @@ class FSDPTurboUpdateWeight:
 
         with _wsync_stage(timings, "final_barrier_s"):
             dist.barrier(group=get_gloo_group())
+        # Chunks already carry this round's version inline, but a round that
+        # streams zero chunks (every parameter filtered or frozen) would leave
+        # the engine's published version at the previous round - downstream
+        # staleness tracking (#669) then treats the engine as unsynced. Publish
+        # once more while generation is still paused: a mid-flight chunk
+        # failure raises before reaching here, so a failed partial load never
+        # publishes, and re-publishing the same value the chunks carried is a
+        # no-op for rounds that did stream.
+        version_error = None
+        if dist.get_rank() == 0:
+            try:
+                ray.get(
+                    [engine.update_weight_version.remote(str(self.weight_version)) for engine in self.rollout_engines]
+                )
+            except Exception as exc:
+                version_error = f"update_weight_version: {exc}; {getattr(exc, '__notes__', [])}"
+        self._check_errors(version_error)
         self._call_engines("end_weight_update")
         self._call_engines("continue_generation")
         self._ple_tables_initialized = True
@@ -1195,9 +1260,10 @@ class FSDPTurboUpdateWeight:
         per serialize, and every slot's rebuild consumes one.
 
         Preparation failures - pinned allocation on a replicated source,
-        serialization on any rank - are shared across the IPC group before
-        the gather (``raise_if_any_rank_failed``) so no rank strands its
-        peers inside a collective with the original error unreported.
+        serialization on any rank, per-slot serialization ENOSPC on the
+        source - are shared across the IPC group before the gather
+        (``raise_if_any_rank_failed``) so no rank strands its peers inside a
+        collective with the original error unreported.
         """
         if self._ipc_engine is None or self._ipc_gather_group is None:
             return [], []
@@ -1212,6 +1278,7 @@ class FSDPTurboUpdateWeight:
         # Replicated streams serialize per slot at packet assembly; collect the
         # per-bucket payloads until then.
         payload_datas: list[dict] = []
+        packets: list[list[str]] = []
         preparation_error = None
         try:
             if not replicated or is_src:
@@ -1256,8 +1323,36 @@ class FSDPTurboUpdateWeight:
                         timings[f"{stage}_serialized_mb"] = (
                             timings.get(f"{stage}_serialized_mb", 0.0) + len(serialized_tensors[-1]) / 1e6
                         )
+            if replicated and is_src:
+                # Every rank holds the same full-tensor chunk, but each packet
+                # slot still needs its own serialization. A file_system
+                # shared-memory segment carries one torch_shm_manager refcount
+                # for the producer plus one per serialize() call, while every
+                # engine slot rebuild (decrement) consumes one; reusing a
+                # single serialization across slots drives the count to zero
+                # after the second rebuild, letting the manager unlink the
+                # segment while slower schedulers still need to open it -
+                # they crash with "unable to open shared memory object ...
+                # No such file or directory" (16-machine run, chunk 4 of
+                # weight-sync v14). Serializing per slot balances the count
+                # even though the serialized bytes are identical.
+                group_size = dist.get_world_size(self._ipc_gather_group)
+                for tensor_data in payload_datas:
+                    with _wsync_stage(timings, f"{stage}_serialize_s"):
+                        packets.append([_serialize_payload(tensor_data) for _ in range(group_size)])
+                    if timings is not None:
+                        timings[f"{stage}_serialized_mb"] = (
+                            timings.get(f"{stage}_serialized_mb", 0.0)
+                            + sum(len(payload) for payload in packets[-1]) / 1e6
+                        )
         except Exception as exc:
             preparation_error = f"{type(exc).__name__}: {exc}"
+        # The per-slot serialization above runs inside the try on purpose: it
+        # writes this node's /dev/shm with no collective between slots, and a
+        # mid-sequence failure (e.g. ENOSPC) must reach the whole gather group
+        # here — at the end-of-round error check the peers would already have
+        # submitted their chunks, and the earlier slots' shm refcounts leak
+        # with nothing left to consume them.
         raise_if_any_rank_failed(preparation_error, self._ipc_gather_group, "Weight payload preparation failed")
 
         if replicated:
@@ -1267,27 +1362,6 @@ class FSDPTurboUpdateWeight:
             # group instead.
             if not is_src:
                 return [], []
-            # Every rank holds the same full-tensor chunk, but each packet
-            # slot still needs its own serialization. A file_system
-            # shared-memory segment carries one torch_shm_manager refcount
-            # for the producer plus one per serialize() call, while every
-            # engine slot rebuild (decrement) consumes one; reusing a
-            # single serialization across slots drives the count to zero
-            # after the second rebuild, letting the manager unlink the
-            # segment while slower schedulers still need to open it -
-            # they crash with "unable to open shared memory object ...
-            # No such file or directory" (16-machine run, chunk 4 of
-            # weight-sync v14). Serializing per slot balances the count
-            # even though the serialized bytes are identical.
-            group_size = dist.get_world_size(self._ipc_gather_group)
-            packets: list[list[str]] = []
-            for tensor_data in payload_datas:
-                with _wsync_stage(timings, f"{stage}_serialize_s"):
-                    packets.append([_serialize_payload(tensor_data) for _ in range(group_size)])
-                if timings is not None:
-                    timings[f"{stage}_serialized_mb"] = (
-                        timings.get(f"{stage}_serialized_mb", 0.0) + sum(len(payload) for payload in packets[-1]) / 1e6
-                    )
             return packets, long_live_tensors
 
         serialized_named_tensors = [None] * dist.get_world_size(self._ipc_gather_group) if is_src else None
@@ -1299,7 +1373,7 @@ class FSDPTurboUpdateWeight:
                 group=self._ipc_gather_group,
             )
 
-        packets: list[list[str]] = []
+        packets = []
         if is_src:
             num_buckets = max((len(tensors) for tensors in serialized_named_tensors), default=0)
             empty_serialized_tensor = None

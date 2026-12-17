@@ -1247,15 +1247,26 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             self.sleep()
             dist.barrier(group=get_gloo_group())
         # Warm KV and graph regions for the next generate round.
-        if self.args.offload_rollout and dist.get_rank() == 0:
+        if self.args.offload_rollout:
             # The KV onload itself stays fire-and-forget: it drains in the
             # rollout actor while this rank moves on, and generate/eval join it
             # via _begin_generation (SFT predict joins via onload_kv). Only
             # the registration RPC is awaited: Ray does not order calls across
             # senders, so a generate/eval entering _begin_generation before
             # this call is delivered would see no task and run against
-            # un-restored engines.
-            ray.get(self.rollout_manager.start_kv_onload.remote())
+            # un-restored engines. A registration failure must still reach
+            # every rank before the next Gloo collective, or they would hang
+            # waiting for the rank that already died - rank 0 broadcasts the
+            # outcome, and any rank raises the same error.
+            kv_error = [None]
+            if dist.get_rank() == 0:
+                try:
+                    ray.get(self.rollout_manager.start_kv_onload.remote())
+                except Exception as error:
+                    kv_error[0] = f"{type(error).__name__}: {error}"
+            dist.broadcast_object_list(kv_error, src=0, group=get_gloo_group())
+            if kv_error[0] is not None:
+                raise RuntimeError(f"Rollout KV onload registration failed: {kv_error[0]}")
         if os.getenv("RELAX_FSDPTURBO_WEIGHT_SWITCH_MEMORY") == "1":
             # Steady-state residency after the switch: what each train rank keeps
             # on the device during the engine generate phase. The peak log only

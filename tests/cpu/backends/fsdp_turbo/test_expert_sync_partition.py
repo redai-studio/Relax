@@ -182,6 +182,29 @@ def _expert_model(dtype=torch.float32):
     return _expert_model_on_mesh(DeviceMesh("cpu", [0]), 8, dtype=dtype)
 
 
+def test_ep_group_rank_order_mismatch_is_rejected(monkeypatch):
+    # The EFS gather delivers the EP axis in mesh order, and engine slot i
+    # applies the contiguous expert block of the worker at mesh slot i. When
+    # the gather group's slot order does not follow the mesh axis, slot i
+    # would apply rank j's expert block - a set-equality check would accept
+    # the crossed group and silently misroute every block.
+    from torch.distributed.tensor.placement_types import Replicate
+
+    mesh = SimpleNamespace(
+        ndim=2,
+        mesh=torch.tensor([[2, 3], [0, 1]]),
+        size=lambda dim: 2,
+        get_coordinate=lambda: (0, 0),
+    )
+    tensor = SimpleNamespace(device_mesh=mesh, placements=(Shard(0), Replicate()), shape=(4,))
+    monkeypatch.setattr(wu.dist, "get_process_group_ranks", lambda group: [0, 2])
+
+    feasible, reason = wu._expert_local_geometry(tensor, object())
+
+    assert feasible is False
+    assert "do not match" in reason
+
+
 def test_full_coverage_partition_streams_the_engine_slot_block(gloo_world, expert_stream_iter):
     """Partition (1, 4) over 8 experts streams the contiguous block {2, 3}.
 
@@ -465,17 +488,21 @@ def test_ep_group_aligned_tp_only_engine_falls_back_to_full_coverage(tmp_path):
     )
 
 
-def test_non_static_engine_layout_is_rejected(gloo_world, monkeypatch):
-    """A non-static resolved layout (e.g. EPLB) is rejected before streaming.
+@pytest.mark.parametrize(
+    "override",
+    [pytest.param({"enable_eplb": True}, id="eplb"), pytest.param({"dwdp_size": 2}, id="dwdp")],
+)
+def test_non_static_engine_layout_is_rejected(gloo_world, monkeypatch, override):
+    """A non-static resolved layout (e.g. EPLB, dwdp > 1) is rejected before
+    streaming.
 
-    EPLB remaps physical experts at runtime, so the static slot-to-block
-    mapping the partition relies on no longer holds; the failure must raise on
-    every rank instead of silently streaming experts to the wrong workers.
+    EPLB remaps physical experts at runtime and dwdp shards weights across
+    data-parallel workers, so the static slot-to-block mapping the partition
+    relies on no longer holds; the failure must raise on every rank instead of
+    silently streaming experts to the wrong workers.
     """
     monkeypatch.setattr(wu, "get_gloo_group", lambda: dist.group.WORLD)
-    monkeypatch.setattr(
-        wu, "_query_engine_layouts", lambda engines, group: [_engine_layout(1, tp=1, enable_eplb=True)]
-    )
+    monkeypatch.setattr(wu, "_query_engine_layouts", lambda engines, group: [_engine_layout(1, tp=1, **override)])
     updater = wu.FSDPTurboUpdateWeight(_updater_args(), _expert_model())
     updater._ipc_gather_group = dist.group.WORLD
     updater._ipc_engine_index = 0

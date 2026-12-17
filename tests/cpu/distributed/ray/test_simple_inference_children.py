@@ -304,6 +304,70 @@ def test_kv_onload_failure_does_not_resume_generation(monkeypatch):
     assert manager.status == "offload"
 
 
+def test_offload_waits_for_inflight_kv_onload(monkeypatch):
+    # Race fixed here: the background onload flips status to "onload" only
+    # after _offload_local's early-return check has looked at it, so an
+    # offload racing the weight-sync onload used to be skipped and the
+    # engines ended up loaded during training. The offload entry now drains
+    # the in-flight task first and then offloads for real.
+    manager, engine = _kv_manager()
+    server = manager.servers["default"]
+    server.offload = Mock()
+    manager.health_monitoring_pause = Mock()
+    manager._offload_local = MethodType(_method("rollout.py", "RolloutManager", "_offload_local"), manager)
+    onloads = []
+    _install_wait_all(monkeypatch, lambda refs, timeout: onloads.append(refs))
+
+    async def scenario():
+        await _method("rollout.py", "RolloutManager", "start_kv_onload")(manager)
+        await _method("rollout.py", "RolloutManager", "offload")(manager)
+
+    asyncio.run(scenario())
+    # The in-flight onload was drained to completion before the offload.
+    assert len(onloads) == 2
+    engine.continue_generation.remote.assert_called_once()
+    # And the engines were really offloaded afterwards, not skipped by the
+    # stale status check.
+    server.offload.assert_called_once()
+    assert manager.status == "offload"
+    assert manager._kv_onload_task is None
+
+
+def test_kv_onload_joins_and_clears_completed_task(monkeypatch):
+    # A successfully joined onload must drop its task reference: keeping it
+    # parked a done task that later wrappers would have to re-examine, and a
+    # failed one replaced silently would lose its exception.
+    manager, engine = _kv_manager()
+    _install_wait_all(monkeypatch, lambda refs, timeout: None)
+
+    async def scenario():
+        await _method("rollout.py", "RolloutManager", "start_kv_onload")(manager)
+        await asyncio.sleep(0)  # the background onload finished
+        await _method("rollout.py", "RolloutManager", "onload_kv")(manager)
+
+    asyncio.run(scenario())
+    assert manager.status == "onload"
+    assert manager._kv_onload_task is None
+
+
+def test_start_kv_onload_reraises_failed_prior_registration(monkeypatch):
+    # Re-registering after a failed onload must surface the earlier error:
+    # the old done-task guard silently skipped it and spawned a fresh task,
+    # losing the exception (and logging "Task exception was never
+    # retrieved") while the caller believed registration succeeded.
+    _install_wait_all(monkeypatch, Mock(side_effect=RuntimeError("KV failed")))
+    manager, engine = _kv_manager()
+
+    async def scenario():
+        await _method("rollout.py", "RolloutManager", "start_kv_onload")(manager)
+        await asyncio.sleep(0)  # let the background onload fail
+        await _method("rollout.py", "RolloutManager", "start_kv_onload")(manager)
+
+    with pytest.raises(RuntimeError, match="KV failed"):
+        asyncio.run(scenario())
+    assert manager.status == "offload"
+
+
 @pytest.mark.parametrize("mode", ["complete", "pending", "cancelled-generation", "cancelled-write", "failed-write"])
 def test_reset_data_window_drops_carryover_after_prefetch_is_terminal(monkeypatch, mode):
     class GenerateState:

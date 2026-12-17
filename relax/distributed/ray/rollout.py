@@ -1915,6 +1915,16 @@ class RolloutManager(ReloadableMixin):
         parent_headers="trace_headers",
     )
     async def offload(self, *, trace_headers: dict[str, str] | None = None):
+        task = self._kv_onload_task
+        if task is not None:
+            # A KV onload from the weight-sync round may still be draining in
+            # the background: its completion flips status to "onload" only
+            # after _offload_local's early-return check has run, which would
+            # leave the engines loaded while the training side records them
+            # offloaded. Let it finish first, then offload for real; a failed
+            # task re-raises here instead of silently losing its exception.
+            await task
+            self._kv_onload_task = None
         self._offload_local()
 
     def _offload_local(self):
@@ -1949,10 +1959,14 @@ class RolloutManager(ReloadableMixin):
 
         The training actor triggers KV onload fire-and-forget during weight
         sync; SFT predict calls this to wait for it (or start one) before
-        generation.
+        generation. An existing task is always awaited - done or not - so a
+        failed one re-raises instead of being silently replaced, and the
+        reference is cleared once drained.
         """
-        if self._kv_onload_task is not None and not self._kv_onload_task.done():
-            await self._kv_onload_task
+        task = self._kv_onload_task
+        if task is not None:
+            await task
+            self._kv_onload_task = None
             return
         if self.status == "onload":
             return
@@ -1962,8 +1976,13 @@ class RolloutManager(ReloadableMixin):
     async def start_kv_onload(self):
         """Fire-and-forget KV onload for the training actor's weight
         sync: start draining KV cache back in the background; the next
-        generate or eval joins it via _begin_generation."""
-        if self._kv_onload_task is not None and not self._kv_onload_task.done():
+        generate or eval joins it via _begin_generation. An existing task is
+        awaited and cleared first: a failed one re-raises to the registrant
+        instead of being silently replaced."""
+        task = self._kv_onload_task
+        if task is not None:
+            await task
+            self._kv_onload_task = None
             return
         if self.status == "onload":
             return

@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import importlib
 import sys
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -146,20 +146,68 @@ def test_dense_stream_never_yields_ple_tables():
 @pytest.mark.parametrize(
     ("name", "expected"),
     [
-        ("layers.0.mlp.experts.gate_up_proj.weight", True),
-        ("layers.0.mlp.experts.down_proj.weight", True),
-        ("layers.0.mtp.0.mlp.experts.gate_up_proj.weight", False),
+        ("layers.0.mlp.experts.gate_up_proj", True),
+        ("layers.0.mlp.experts.down_proj", True),
+        ("layers.0.mlp.experts.gate_up_proj.weight", False),
+        ("layers.0.mlp.experts.down_proj.weight", False),
+        ("layers.0.mlp.experts.gate_up_proj.lora_A", False),
+        ("layers.0.mtp.0.mlp.experts.gate_up_proj", False),
         ("layers.0.mlp.experts.7.gate_proj.weight", False),
         ("layers.0.mlp.experts.7.up_proj.weight", False),
         ("layers.0.mlp.gate_proj.weight", False),
     ],
-    ids=["fused-gate-up", "fused-down", "mtp-draft-layer", "per-expert-gate", "per-expert-up", "dense-gate"],
+    ids=[
+        "fused-gate-up",
+        "fused-down",
+        "fused-gate-up-suffixed",
+        "fused-down-suffixed",
+        "fused-gate-up-lora",
+        "mtp-draft-layer",
+        "per-expert-gate",
+        "per-expert-up",
+        "dense-gate",
+    ],
 )
 def test_is_fused_expert_param_matches_fused_markers_and_excludes_mtp(name, expected):
-    # MTP draft weights load through SGLang's NEXTN path and per-expert
-    # names only exist on the engine side; neither may take the fused
-    # expert stream.
+    # The consumer (_iter_local_expert_chunks) accepts expert-stream names by
+    # endswith, so the marker check must not be a substring: suffixed names
+    # (gate_up_proj.weight, LoRA adapters) would be skipped by the dense
+    # stream only to be rejected by the expert stream. MTP draft weights load
+    # through SGLang's NEXTN path and per-expert names only exist on the
+    # engine side; neither may take the fused expert stream.
     assert wu._is_fused_expert_param(name) is expected
+
+
+def test_ple_stream_folds_pp_stage_into_tp_rank(monkeypatch):
+    # A multi-stage engine group numbers its slots TP*PP, but the shard
+    # mapping only depends on the TP position: without folding, every PP
+    # stage >= 1 rank falls outside [0, tp_size) and never ships its shards.
+    vocab = ModuleType("sglang.srt.layers.vocab_parallel_embedding")
+    vocab.DEFAULT_VOCAB_PADDING_SIZE = 64
+    vocab.pad_vocab_size = lambda size, padding=64: -(-size // padding) * padding
+    monkeypatch.setitem(sys.modules, "sglang.srt.layers.vocab_parallel_embedding", vocab)
+    monkeypatch.setattr(wu.dist, "all_reduce", lambda tensor, op=None, group=None: None)
+    monkeypatch.setattr(wu, "get_gloo_group", lambda: None)
+    table = torch.arange(128 * 4, dtype=torch.float32).reshape(128, 4)
+
+    chunks = list(
+        wu._iter_ple_weight_chunks(
+            lambda: [("model.layers.0.ple.ple_embedding.ngram_embedding.weight", torch.nn.Parameter(table))],
+            buffer_size_bytes=1 << 20,
+            device=torch.device("cpu"),
+            num_shards=4,
+            group_rank=5,
+            tp_size=4,
+            initialized=True,
+            dp_attention=False,
+        )
+    )
+
+    # Rank 5 of a TP=4, PP=2 group is tp rank 1: shard 1 (rows 32..64).
+    assert len(chunks) == 1
+    name, tensor = chunks[0][0]
+    assert name == "layers.0.ple.ple_embedding.ngram_embedding.shard_1.weight"
+    torch.testing.assert_close(tensor, table[32:64])
 
 
 def test_wsync_stage_accumulates_repeated_enters(monkeypatch):
