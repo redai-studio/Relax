@@ -257,19 +257,24 @@ def test_nonfinite_skip_uses_selected_backend_before_submission(tmp_path, backen
         assert not (tmp_path / "save").exists()
 
 
-@pytest.mark.parametrize("entry", ["multinode", "external", "default"])
+@pytest.mark.parametrize("entry", ["multinode", "external", "default", "ray-job"])
 def test_npu_submission_keeps_admin_key_out_of_trace(tmp_path, entry):
-    """Trace the real SFT recipe without starting Ray or touching host
-    processes."""
+    """Keep admin keys out of traces for both sourced and exec launchers."""
+    import shlex
     import shutil
+    import sys
 
     # Use an allowlist so the entrypoint cannot reach the host's process cleanup tools.
     tools = tmp_path / "bin"
     tools.mkdir()
-    for command in ("date", "dirname", "head", "awk", "grep", "seq", "mkdir", "tee", "python3"):
+    for command in ("date", "dirname", "head", "awk", "grep", "seq", "mkdir", "tee", "bash", "basename", "readlink"):
         (tools / command).symlink_to(shutil.which(command))
-    for command in ("pkill", "sleep", "ping"):
+    # Stub remote cleanup (python) but run the Ray wrapper (python3) with pytest's interpreter.
+    for command in ("pkill", "sleep", "ping", "python"):
         (tools / command).symlink_to("/bin/true")
+    python3 = tools / "python3"
+    python3.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
+    python3.chmod(0o755)
     ray = tools / "ray"
     ray.write_text(
         "#!/bin/bash\n"
@@ -292,7 +297,17 @@ def test_npu_submission_keeps_admin_key_out_of_trace(tmp_path, entry):
         EXP_DIR=str(tmp_path),
         DATA_DIR=str(tmp_path),
     )
-    if entry == "multinode":
+    args = [SCRIPTS / "run-qwen38-flash-next-48L-pokemon-mtp-64xnpu.sh"]
+    if entry == "ray-job":
+        jq = tools / "jq"
+        jq.write_text("#!/bin/sh\necho 127.0.0.1\n")
+        jq.chmod(0o755)
+        args = [
+            ROOT / "scripts/entrypoint/ray-job-npu.sh",
+            ROOT / "scripts/training/text/run-qwen35-9B-8xgpu-async.sh",
+        ]
+        env.update(SGLANG_ADMIN_API_KEY=key, RAY_NO_WAIT="1")
+    elif entry == "multinode":
         env["SGLANG_ADMIN_API_KEY"] = key
     elif entry == "external":
         env.update(
@@ -301,7 +316,7 @@ def test_npu_submission_keeps_admin_key_out_of_trace(tmp_path, entry):
             RUNTIME_ENV_JSON=json.dumps({"env_vars": {"SGLANG_ADMIN_API_KEY": key}}),
         )
     result = subprocess.run(
-        ["/bin/bash", str(SCRIPTS / "run-qwen38-flash-next-48L-pokemon-mtp-64xnpu.sh")],
+        ["/bin/bash", *args],
         env=env,
         cwd=tmp_path,
         capture_output=True,
