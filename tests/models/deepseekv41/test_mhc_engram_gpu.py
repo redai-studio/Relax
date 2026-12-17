@@ -180,7 +180,14 @@ def test_four_stream_post_mix_matches_fp32_equation_and_gradients() -> None:
         lower, upper = (target - error).bfloat16(), (target + error).bfloat16()
         assert value.dtype == torch.bfloat16 and value.shape == target.shape, name
         outside = ~((value >= lower) & (value <= upper))
-        assert not outside.any(), f"{name}: {outside.sum().item()} values outside the BF16 rounding interval"
+        if outside.any():
+            indices = outside.nonzero()
+            index = tuple(indices[0].tolist())
+            raise AssertionError(
+                f"{name}: {indices.size(0)} values outside the BF16 rounding interval. "
+                f"First at {index}: actual={value[index].item()}, "
+                f"interval=[{lower[index].item()}, {upper[index].item()}], fp32_target={target[index].item()}"
+            )
 
 
 def _gate_reference(x: torch.Tensor, kv: torch.Tensor, q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
