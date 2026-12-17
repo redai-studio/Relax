@@ -19,16 +19,12 @@ from relax.backends.fsdp_turbo.models.glm5_next import (
 )
 from relax.backends.fsdp_turbo.models.glm5_next import (
     build_glm5_next_optimizer_param_groups,
-    glm5_next_grad_norm_breakdown,
     is_glm5_next,
-    is_glm5_next_audit_enabled,
     is_glm5_next_no_decay_param,
     load_glm5_next_shards,
     normalize_glm5_next_layer_types,
     resolve_fsdp_turbo_optimizer_params,
 )
-from relax.backends.fsdp_turbo.models.glm5_next.adapter import _is_glm5_expert_param
-from relax.utils.sft_utils import format_sft_producer_audit_digest
 
 
 def test_is_glm5_next_and_layer_type_normalization() -> None:
@@ -381,113 +377,6 @@ def test_glm5_next_optimizer_param_groups_matches_megatron_semantics() -> None:
     assert id(inner.visual.bias) not in decay_ids | no_decay_ids
 
 
-def _grad_norm_breakdown_worker(rank: int, root: Path) -> None:
-    from torch.distributed.device_mesh import init_device_mesh
-    from torch.distributed.tensor import DTensor, Shard
-
-    dist.init_process_group(
-        "gloo", init_method=(root / "grad_store").as_uri(), rank=rank, world_size=4, timeout=timedelta(seconds=60)
-    )
-    try:
-        mesh_fsdp = init_device_mesh("cpu", (4,), mesh_dim_names=("fsdp",))
-        mesh_ep = init_device_mesh("cpu", (2, 2), mesh_dim_names=("efsdp", "ep"))
-
-        model = nn.Module()
-        model.ln = nn.Module()
-        ln_p = nn.Parameter(DTensor.from_local(torch.zeros(2), mesh_fsdp, [Shard(0)]))
-        ln_p.grad = DTensor.from_local(torch.full((2,), float(rank + 1)), mesh_fsdp, [Shard(0)])
-        model.ln.register_parameter("weight", ln_p)
-
-        dense_p = nn.Parameter(DTensor.from_local(torch.zeros(1, 4), mesh_fsdp, [Shard(0)]))
-        dense_p.grad = DTensor.from_local(torch.full((1, 4), 2.0), mesh_fsdp, [Shard(0)])
-        model.register_parameter("proj", dense_p)
-
-        model.mlp = nn.Module()
-        model.mlp.experts = nn.Module()
-        exp_p = nn.Parameter(DTensor.from_local(torch.zeros(1, 2, 2), mesh_ep, [Shard(1), Shard(0)]))
-        # Exercise mismatched grad presence across ranks (rank 0 has grad=None) AND root mlp.experts.* name.
-        if rank != 0:
-            exp_p.grad = DTensor.from_local(torch.full((1, 2, 2), 3.0), mesh_ep, [Shard(1), Shard(0)])
-        model.mlp.experts.register_parameter("gate_up_proj", exp_p)
-
-        frozen_p = nn.Parameter(torch.zeros(2, 2), requires_grad=False)
-        model.register_parameter("visual", frozen_p)
-
-        stats = glm5_next_grad_norm_breakdown(model)
-        # ln global grad: [1,1, 2,2, 3,3, 4,4] -> sum_sq = 2*(1+4+9+16) = 60
-        # dense global grad: 4 ranks * 4 elems * 4 = 64
-        # expert global grad: 3 non-None ranks * 4 elems * 9 = 108
-        assert stats["dense"] == pytest.approx((60.0 + 64.0) ** 0.5)
-        assert stats["expert"] == pytest.approx(108.0**0.5)
-        assert stats["no_decay"] == pytest.approx(60.0**0.5)
-        assert stats["decay"] == pytest.approx((64.0 + 108.0) ** 0.5)
-        assert stats["combined"] == pytest.approx((60.0 + 64.0 + 108.0) ** 0.5)
-        assert stats["missing_grads"] == (1 if rank == 0 else 0)
-        assert stats["groups"] == {"dense": {"fsdp": 2}, "expert": {"efsdp+ep": 1}}
-    finally:
-        dist.destroy_process_group()
-
-
-def test_glm5_next_grad_norm_breakdown_separates_dense_and_expert_dtensors(tmp_path: Path) -> None:
-    assert _is_glm5_expert_param("mlp.experts.gate_up_proj")
-    assert _is_glm5_expert_param("model.language_model.layers.3.mlp.experts.down_proj")
-    assert not _is_glm5_expert_param("model.language_model.layers.0.mlp.gate_up_proj.weight")
-    torch.multiprocessing.spawn(_grad_norm_breakdown_worker, args=(tmp_path,), nprocs=4)
-
-
-def test_glm5_next_audit_flag_defaults_off_and_gates_producer_digest(monkeypatch) -> None:
-    import hashlib
-    import os
-
-    from relax.utils.env import OWNED_ENV_PREFIXES, Envs, known_env_names, validate_env
-
-    for name in list(os.environ):
-        if name.startswith(OWNED_ENV_PREFIXES):
-            monkeypatch.delenv(name, raising=False)
-
-    assert "RELAX_GLM5_SFT_AUDIT" in known_env_names()
-    assert Envs.RELAX_GLM5_SFT_AUDIT is False
-    assert not is_glm5_next_audit_enabled()
-
-    # Registered property must pass strict env validation for both off and on values without allowlist.
-    validate_env(extra_env={"RELAX_STRICT_ENV": "1", "RELAX_GLM5_SFT_AUDIT": "0"})
-    validate_env(extra_env={"RELAX_STRICT_ENV": "1", "RELAX_GLM5_SFT_AUDIT": "1"})
-    with pytest.raises(ValueError, match="RELAX_GLM5_SFT_AUDIT"):
-        validate_env(extra_env={"RELAX_GLM5_SFT_AUDIT": "maybe"})
-
-    monkeypatch.setenv("RELAX_GLM5_SFT_AUDIT", "0")
-    assert Envs.RELAX_GLM5_SFT_AUDIT is False
-    assert not is_glm5_next_audit_enabled()
-
-    samples = [
-        SimpleNamespace(source_idx=33363, total_length=5, loss_mask=torch.tensor([1, 0, 1, 1, 0])),
-        SimpleNamespace(source_idx=17455, total_length=4, loss_mask=[0, 0, 0, 0]),
-    ]
-    assert format_sft_producer_audit_digest(0, samples) is None
-
-    monkeypatch.setenv("RELAX_GLM5_SFT_AUDIT", "1")
-    assert Envs.RELAX_GLM5_SFT_AUDIT is True
-    assert is_glm5_next_audit_enabled()
-    digest = format_sft_producer_audit_digest(0, samples)
-    assert digest is not None
-    expected_sha = hashlib.sha256(json.dumps([33363, 17455]).encode()).hexdigest()
-    # Sample 0: raw_mask_ones=3, post-shift [0, 1, 1, 0] -> 2 supervised tokens (pos 0 masked out by shift).
-    # Sample 1: raw_mask_ones=0, post-shift -> 0 supervised tokens (zero_sup=1).
-    assert f"source_ids_sha256={expected_sha}" in digest
-    assert "total_tokens=9" in digest
-    assert "shift_sup_tokens=2" in digest
-    assert "raw_mask_ones=3" in digest
-    assert "zero_sup=1" in digest
-    assert "mask_len_mismatch=0" in digest
-
-    # Missing source_idx degrades cleanly without inventing fake IDs.
-    missing_id_samples = [SimpleNamespace(source_idx=None, total_length=3, loss_mask=[0, 1, 1])]
-    missing_digest = format_sft_producer_audit_digest(1, missing_id_samples)
-    assert missing_digest is not None
-    assert "source_ids_sha256=unavailable" in missing_digest
-    assert "shift_sup_tokens=2" in missing_digest
-
-
 def test_glm5_next_optimizer_dispatch_and_adamw_weight_decay_step() -> None:
     """Verify GLM-5.3-Flash AdamW grouping and decoupled decay without optional
     runtime deps."""
@@ -636,11 +525,7 @@ def test_actor_init_optimizer_only_groups_glm5_next(monkeypatch) -> None:
 
 def test_glm5_next_ce_chunk_size_matches_full_ce(monkeypatch) -> None:
     from relax.backends.fsdp_turbo import model_utils
-    from relax.backends.fsdp_turbo.models.glm5_next import (
-        glm5_next_measure_update_probe,
-        glm5_next_snapshot_update_probe,
-        resolve_glm5_ce_chunk_rows,
-    )
+    from relax.backends.fsdp_turbo.models.glm5_next import resolve_glm5_ce_chunk_rows
 
     # Parser defaults sft_logits_chunk_size=1024 even when omitted; keep 4096 unless opted in.
     assert resolve_glm5_ce_chunk_rows(SimpleNamespace(sft_chunked_logits=False, sft_logits_chunk_size=1024)) == 4096
@@ -672,14 +557,8 @@ def test_glm5_next_ce_chunk_size_matches_full_ce(monkeypatch) -> None:
     loss_chunk, _ = sft_microbatch_loss(stub_chunk, rollout_data, [0], torch.device("cpu"), num_local_samples=1)
     assert seen_chunks == [3, 3, 3]
     assert torch.allclose(loss_full, loss_chunk, atol=1e-6, rtol=1e-6)
-
     loss_chunk.backward()
-    probe = glm5_next_snapshot_update_probe(stub_chunk)
-    assert probe is not None
-    with torch.no_grad():
-        stub_chunk.lm_head.weight.add_(0.01)
-    measured = glm5_next_measure_update_probe(probe)
-    assert measured is not None and measured["update_l2"] > 0.0
+    assert stub_chunk.lm_head.weight.grad is not None
 
 
 def test_glm5_next_loader_ignores_unused_mtp_draft_keys(tmp_path: Path) -> None:
@@ -899,27 +778,12 @@ def _worker_ep_efsdp_8rank(rank: int, world_size: int, store_uri: str, ckpt_dir:
         groups, stats = build_glm5_next_optimizer_param_groups(layer, weight_decay=0.01)
         assert stats == {"decay": 3, "no_decay": 1, "excluded_frozen": 0}
         assert len(groups) == 2
-
-        layer.dense_proj.grad = distribute_tensor(torch.ones_like(full_dense) * 0.5, mesh_1d, [Shard(0)])
-        layer.dense_bias.grad = distribute_tensor(torch.ones_like(full_bias) * 0.25, mesh_1d, [Shard(0)])
-        layer.mlp.experts.gate_up_proj.grad = distribute_tensor(
-            torch.ones_like(full_gate) * 0.125, mesh_2d, [Shard(1), Shard(0)]
-        )
-        layer.mlp.experts.down_proj.grad = distribute_tensor(
-            torch.ones_like(full_down) * 0.25, mesh_2d, [Shard(1), Shard(0)]
-        )
-        bd = glm5_next_grad_norm_breakdown(layer)
-        exp_dense = float(((16 * 8) * 0.25 + 16 * 0.0625) ** 0.5)
-        exp_expert = float(((8 * 8 * 4) * (0.125**2 + 0.25**2)) ** 0.5)
-        assert abs(bd["dense"] - exp_dense) < 1e-5
-        assert abs(bd["expert"] - exp_expert) < 1e-5
-        assert bd["groups"] == {"dense": {"dp_fsdp": 2}, "expert": {"efsdp+ep": 2}}
     finally:
         dist.destroy_process_group()
 
 
 @pytest.mark.parametrize(("ep", "efsdp"), [(2, 4), (4, 2)])
-def test_glm5_next_ep_efsdp_8rank_load_and_grad_breakdown(tmp_path: Path, ep: int, efsdp: int) -> None:
+def test_glm5_next_ep_efsdp_8rank_load_and_optimizer_groups(tmp_path: Path, ep: int, efsdp: int) -> None:
     import torch.multiprocessing as mp
 
     full_dense = torch.arange(16 * 8, dtype=torch.float32).reshape(16, 8)

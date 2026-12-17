@@ -526,7 +526,6 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 else self._train_rl(rollout_id, rollout_data, microbatches, device, mean_step_samples)
             )
 
-        grad_breakdown = None
         if skip_optimizer_step:
             # Clear stale gradients and leave optimizer and LR state untouched.
             self.optimizer.zero_grad()
@@ -534,20 +533,6 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             metrics["optimizer_step_skipped"] = 1.0
         else:
             from fsdp_turbo.training.clip_grads import clip_grad_norm
-
-            update_probe = None
-            if self._glm5_next_sft:
-                from .models.glm5_next import (
-                    glm5_next_grad_norm_breakdown,
-                    glm5_next_measure_update_probe,
-                    glm5_next_snapshot_update_probe,
-                    is_glm5_next_audit_enabled,
-                )
-
-                if is_glm5_next_audit_enabled():
-                    grad_breakdown = glm5_next_grad_norm_breakdown(self.turbo)
-                    if (not dist.is_initialized()) or dist.get_rank() == 0:
-                        update_probe = glm5_next_snapshot_update_probe(self.turbo)
 
             grad_norm = clip_grad_norm(
                 self.turbo,
@@ -560,8 +545,6 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             dist.all_reduce(finite, op=dist.ReduceOp.MIN, group=get_gloo_group())
             if bool(finite.item()):
                 self.optimizer.step()
-                if update_probe is not None and grad_breakdown is not None:
-                    grad_breakdown["update_probe"] = glm5_next_measure_update_probe(update_probe)
                 if self.lr_scheduler is not None:
                     self.lr_scheduler.step()
             else:
@@ -592,12 +575,6 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 log_dict["train/cur_epoch"] = (rollout_id + 1) / num_per_epoch
             tracking_utils.log(self.args, log_dict, step_key="train/step")
             logger.info(f"step {rollout_id}: {log_dict}")
-            if self._glm5_next_sft and grad_breakdown is not None:
-                data_diag = getattr(self, "_last_sft_data_diag", None)
-                logger.info(
-                    f"[glm5_next] step {rollout_id} diagnostics: data={data_diag} | "
-                    f"grad_clip={metrics.get('grad_norm', 0.0):.6f} | grad_breakdown={grad_breakdown}"
-                )
 
         is_train_done = (rollout_id + 1) == self.args.num_rollout
         if should_save_checkpoint(self.args, rollout_id + 1):
@@ -633,41 +610,6 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         # Optionally match Megatron's token-mean NLL instead of the sample-mean default.
         per_token_loss = bool(self.args.calculate_per_token_loss)
         step_token_count = sft_step_supervised_tokens(rollout_data) if per_token_loss else None
-        if self._glm5_next_sft:
-            from .models.glm5_next import is_glm5_next_audit_enabled
-
-            if is_glm5_next_audit_enabled():
-                from relax.utils.sft_utils import summarize_sft_loss_masks
-
-                (
-                    local_total_tokens,
-                    local_shift_sup,
-                    local_raw_mask_ones,
-                    local_zero_sup,
-                    local_mask_len_mismatch,
-                    _,
-                ) = summarize_sft_loss_masks(rollout_data["total_lengths"], rollout_data["loss_masks"])
-                diag_stats = torch.tensor(
-                    [
-                        local_total_tokens,
-                        local_shift_sup,
-                        local_raw_mask_ones,
-                        local_zero_sup,
-                        len(rollout_data["total_lengths"]),
-                        local_mask_len_mismatch,
-                    ],
-                    dtype=torch.int32,
-                    device=device,
-                )
-                dist.all_reduce(diag_stats, op=dist.ReduceOp.SUM, group=self.parallel_state.get_group("data"))
-                self._last_sft_data_diag = {
-                    "samples": int(diag_stats[4].item()),
-                    "total_tokens": int(diag_stats[0].item()),
-                    "shift_supervised_tokens": int(diag_stats[1].item()),
-                    "raw_mask_ones": int(diag_stats[2].item()),
-                    "zero_sup_samples": int(diag_stats[3].item()),
-                    "mask_len_mismatch": int(diag_stats[5].item()),
-                }
         if per_token_loss:
             # Average complete step counts over the actual data group. Its size already
             # excludes CP replicas; dp * fsdp includes them and would shrink the denominator

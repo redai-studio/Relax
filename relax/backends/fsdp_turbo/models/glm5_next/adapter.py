@@ -2,16 +2,13 @@
 """GLM-5.3-Flash multimodal SFT on native FSDPTurbo."""
 
 import importlib.util
-import math
 import sys
 import types
 from argparse import Namespace
-from collections import defaultdict
 from collections.abc import Sequence
 from typing import Any
 
 import torch
-import torch.distributed as dist
 
 from relax.utils.logging_utils import get_logger
 
@@ -34,44 +31,6 @@ def resolve_glm5_ce_chunk_rows(args: Any) -> int:
         if raw is not None and int(raw) > 0:
             return int(raw)
     return _CE_CHUNK_ROWS
-
-
-@torch.no_grad()
-def glm5_next_snapshot_update_probe(model: torch.nn.Module) -> tuple[str, torch.nn.Parameter, torch.Tensor] | None:
-    """Snapshot one local trainable parameter shard before optimizer.step()."""
-    from torch.distributed.tensor import DTensor
-
-    for name, param in model.named_parameters():
-        if not param.requires_grad or param.grad is None:
-            continue
-        local = param.to_local() if isinstance(param, DTensor) else param
-        if local.numel() == 0:
-            continue
-        return name, param, local.detach().float().clone()
-    return None
-
-
-@torch.no_grad()
-def glm5_next_measure_update_probe(
-    probe: tuple[str, torch.nn.Parameter, torch.Tensor] | None,
-) -> dict[str, Any] | None:
-    """Return L2 delta of the probed parameter shard after optimizer.step()."""
-    if probe is None:
-        return None
-    from torch.distributed.tensor import DTensor
-
-    name, param, before = probe
-    local = param.to_local() if isinstance(param, DTensor) else param
-    delta = (local.detach().float() - before).norm().item()
-    return {"param": name.removeprefix("model."), "update_l2": float(delta)}
-
-
-def is_glm5_next_audit_enabled() -> bool:
-    """Return True only when the opt-in GLM-5.3-Flash SFT audit flag is
-    enabled."""
-    from relax.utils.env import Envs
-
-    return bool(Envs.RELAX_GLM5_SFT_AUDIT)
 
 
 def is_glm5_next(config: Any) -> bool:
@@ -308,158 +267,6 @@ def resolve_fsdp_turbo_optimizer_params(
     if not is_glm5_next_sft:
         return turbo.parameters(), None
     return build_glm5_next_optimizer_param_groups(turbo, weight_decay)
-
-
-def _is_glm5_expert_param(name: str) -> bool:
-    return ".mlp.experts." in name or name.startswith("mlp.experts.")
-
-
-@torch.no_grad()
-def glm5_next_grad_norm_breakdown(model: torch.nn.Module) -> dict[str, Any]:
-    """Compute pre-clip dense/expert/decay/no-decay L2 gradient norms across
-    DTensor shard groups without mutating gradients.
-
-    Handles mismatched ``grad is None`` presence across ranks by placing every
-    trainable parameter into its deterministic sharded bucket (contributing 0.0
-    when ``grad is None``) and avoids per-parameter device-host ``.item()``
-    synchronizations by batching device norms via ``torch._foreach_norm``.
-    """
-    from torch.distributed.tensor import DTensor
-    from torch.distributed.tensor.placement_types import Shard
-
-    try:
-        from torch.distributed.tensor.placement_types import _StridedShard
-    except ImportError:
-        _StridedShard = None
-
-    inner = getattr(model, "model", model)
-    unsharded_shapes: dict[str, tuple[int, ...]] = getattr(inner, "_relax_unsharded_param_shapes", {})
-
-    def _extract_shard_dims(tensor: torch.Tensor) -> list[tuple[str, dist.ProcessGroup]]:
-        if not isinstance(tensor, DTensor):
-            return []
-        mesh = tensor.device_mesh
-        dim_names = getattr(mesh, "mesh_dim_names", None) or tuple(f"dim{i}" for i in range(mesh.ndim))
-        dims: list[tuple[str, dist.ProcessGroup]] = []
-        for dim_idx, placement in enumerate(tensor.placements):
-            is_shard = isinstance(placement, Shard) or (
-                _StridedShard is not None and isinstance(placement, _StridedShard)
-            )
-            if is_shard:
-                dims.append((str(dim_names[dim_idx]), mesh.get_group(dim_idx)))
-        return dims
-
-    # Metadata for every trainable parameter in deterministic order across all ranks.
-    param_meta: list[tuple[str, bool, bool, tuple[int, ...]]] = []
-    bucket_groups: dict[tuple[int, ...], list[tuple[str, dist.ProcessGroup]]] = {}
-    group_counts: dict[str, dict[str, int]] = {"dense": defaultdict(int), "expert": defaultdict(int)}
-    device_grads_by_key: dict[tuple[torch.device, torch.dtype], list[tuple[int, torch.Tensor]]] = defaultdict(list)
-    cpu_grads: list[tuple[int, torch.Tensor]] = []
-    missing_grads = 0
-
-    for name, param in model.named_parameters():
-        if not param.requires_grad:
-            continue
-        is_expert = _is_glm5_expert_param(name)
-        shape = _lookup_unsharded_shape(name, param, unsharded_shapes)
-        is_no_decay = is_glm5_next_no_decay_param(name, shape)
-        grad = param.grad
-        # Derive shard dims from grad when present, falling back to param so ranks
-        # with grad=None still align on identical collective buckets.
-        shard_dims = _extract_shard_dims(grad) if grad is not None else _extract_shard_dims(param)
-        sig = tuple(id(grp) for _, grp in shard_dims)
-        dim_label = "+".join(dim_name for dim_name, _ in shard_dims) if shard_dims else "replicated"
-        group_counts["expert" if is_expert else "dense"][dim_label] += 1
-        bucket_groups[sig] = shard_dims
-
-        idx = len(param_meta)
-        param_meta.append((name, is_expert, is_no_decay, sig))
-        if grad is None:
-            missing_grads += 1
-            continue
-        local_g = (grad.to_local() if isinstance(grad, DTensor) else grad).detach()
-        if local_g.numel() == 0:
-            continue
-        if local_g.device.type == "cpu":
-            cpu_grads.append((idx, local_g))
-        else:
-            device_grads_by_key[(local_g.device, local_g.dtype)].append((idx, local_g))
-
-    local_sq_values = [0.0] * len(param_meta)
-    # One batched norm reduction + single host copy per (device, dtype) instead of per-param .item().
-    for (_dev, dtype), items in device_grads_by_key.items():
-        tensors = [tensor for _, tensor in items]
-        if dtype == torch.float32:
-            norms = torch.stack(torch._foreach_norm(tensors))
-        else:
-            norms = torch.stack([torch.linalg.vector_norm(t, dtype=torch.float32) for t in tensors])
-        sq_vec = norms.float().square().cpu().tolist()
-        for (idx, _), sq_val in zip(items, sq_vec, strict=True):
-            local_sq_values[idx] = float(sq_val)
-    if cpu_grads:
-        sq_tensors = [torch.linalg.vector_norm(tensor, dtype=torch.float32).square() for _, tensor in cpu_grads]
-        sq_vec = torch.stack(sq_tensors).tolist()
-        for (idx, _), sq_val in zip(cpu_grads, sq_vec, strict=True):
-            local_sq_values[idx] = float(sq_val)
-
-    buckets: dict[tuple[int, ...], list[tuple[str, bool, bool, float]]] = defaultdict(list)
-    for (name, is_expert, is_no_decay, sig), local_sq in zip(param_meta, local_sq_values, strict=True):
-        buckets[sig].append((name, is_expert, is_no_decay, local_sq))
-
-    reduce_device: torch.device | None = None
-    if dist.is_available() and dist.is_initialized():
-        try:
-            from relax.utils.device import make_current_torch_device
-
-            reduce_device = make_current_torch_device()
-        except Exception:  # noqa: BLE001 - fall back to CPU for Gloo tests
-            reduce_device = torch.device("cpu")
-
-    dense_sq = 0.0
-    expert_sq = 0.0
-    decay_sq = 0.0
-    no_decay_sq = 0.0
-    per_param_sq: list[tuple[str, float]] = []
-
-    for sig, entries in buckets.items():
-        shard_dims = bucket_groups[sig]
-        values = [item[3] for item in entries]
-        if shard_dims and dist.is_available() and dist.is_initialized():
-            backend = str(dist.get_backend(shard_dims[0][1])).lower()
-            if backend == "gloo":
-                vec = torch.tensor(values, dtype=torch.float64, device="cpu")
-            else:
-                vec = torch.tensor(values, dtype=torch.float32, device=reduce_device or torch.device("cpu"))
-            for _, grp in shard_dims:
-                dist.all_reduce(vec, op=dist.ReduceOp.SUM, group=grp)
-            reduced_values = vec.tolist()
-        else:
-            reduced_values = values
-
-        for (name, is_expert, is_no_decay, _), sq in zip(entries, reduced_values, strict=True):
-            sq_val = float(sq)
-            if is_expert:
-                expert_sq += sq_val
-            else:
-                dense_sq += sq_val
-            if is_no_decay:
-                no_decay_sq += sq_val
-            else:
-                decay_sq += sq_val
-            per_param_sq.append((name, sq_val))
-
-    per_param_sq.sort(key=lambda item: item[1], reverse=True)
-    top5 = [(name.removeprefix("model."), round(math.sqrt(max(sq, 0.0)), 6)) for name, sq in per_param_sq[:5]]
-    return {
-        "combined": math.sqrt(max(dense_sq + expert_sq, 0.0)),
-        "dense": math.sqrt(max(dense_sq, 0.0)),
-        "expert": math.sqrt(max(expert_sq, 0.0)),
-        "decay": math.sqrt(max(decay_sq, 0.0)),
-        "no_decay": math.sqrt(max(no_decay_sq, 0.0)),
-        "missing_grads": missing_grads,
-        "groups": {k: dict(v) for k, v in group_counts.items()},
-        "top5": top5,
-    }
 
 
 def build_glm5_next_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> torch.nn.Module:

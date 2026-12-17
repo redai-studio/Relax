@@ -196,7 +196,6 @@ for key in (
 ):
     env[key] = os.environ[key]
 for opt_key in (
-    "RELAX_GLM5_SFT_AUDIT",
     "HCCL_SOCKET_IFNAME",
     "GLOO_SOCKET_IFNAME",
     "TP_SOCKET_IFNAME",
