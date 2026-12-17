@@ -32,6 +32,9 @@ def test_checkpoint_sender_uses_effective_rollout_quantization(monkeypatch, tmp_
     actor.args = SimpleNamespace(
         sglang_json_model_override_args=None if overrides is None else json.dumps(overrides),
         sglang_hf_checkpoint=None,
+        sglang_dtype="bfloat16",
+        debug_train_only=False,
+        fp16=False,
         hf_checkpoint=str(tmp_path),
         coordinator_url="http://coordinator.test",
         model_name="test-model",
@@ -53,9 +56,16 @@ def test_checkpoint_sender_uses_effective_rollout_quantization(monkeypatch, tmp_
 
     actual = actor._create_checkpoint_engine_client("actor")
 
-    expected = checkpoint_quantization if overrides is None else overrides["quantization_config"]
     assert actual is client.return_value
-    assert client.call_args.kwargs["quantization_config"] == expected
+    config = client.call_args.kwargs["quantization_config"]
+    if config is not None:
+        config = {k: v for k, v in config.items() if not k.startswith("_")}
+    assert config == (checkpoint_quantization if overrides is None else overrides["quantization_config"])
+
+
+def test_debug_training_has_no_rollout_receiver(resolve_rollout_quantization_config):
+    args = SimpleNamespace(debug_train_only=True)
+    assert resolve_rollout_quantization_config(args, None) is None
 
 
 @pytest.mark.parametrize("failure", ["none", "acquire", "publish", "release"])

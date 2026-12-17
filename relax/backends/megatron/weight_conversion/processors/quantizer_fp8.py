@@ -15,7 +15,11 @@ _BF16_SENDER_PRESERVE_UE8M0_GRID_ENV = "RELAX_FP8_BF16_SENDER_PRESERVE_UE8M0_GRI
 
 
 def _resolve_online_weight_scale_fmt(
-    args: Any, configured_scale_fmt: Optional[str], weight_block_size: Optional[Sequence[int]]
+    args: Any,
+    configured_scale_fmt: Optional[str],
+    weight_block_size: Optional[Sequence[int]],
+    *,
+    pack_ue8m0: bool,
 ) -> Optional[str]:
     """Resolve the online sender's weight scale grid from the trainer
     policy."""
@@ -24,7 +28,7 @@ def _resolve_online_weight_scale_fmt(
 
     # BF16 training has no trainer-side FP8 weight grid. Preserve the public
     # pre-5392 behavior by default: ordinary FP32 scales on Hopper, while
-    # _quantize_param can still select packed UE8M0 when the runtime requires it.
+    # the receiver can still require packed UE8M0 for eligible layers.
     # Reproducing the checkpoint's UE8M0 grid is an explicit DSV4-style opt-in.
     if getattr(args, "fp8", None) is None:
         preserve_ue8m0_grid = os.environ.get(_BF16_SENDER_PRESERVE_UE8M0_GRID_ENV, "0")
@@ -48,7 +52,6 @@ def _resolve_online_weight_scale_fmt(
             "cannot validate ordinary FP32 online weight scales because SGLang's "
             "UE8M0 runtime capability check is unavailable"
         )
-    pack_ue8m0 = should_deepgemm_weight_requant_ue8m0(weight_block_size=weight_block_size)
     if pack_ue8m0:
         raise RuntimeError(
             "stock FP8 blockwise training uses ordinary FP32 weight scales, but the rollout runtime "
@@ -60,6 +63,30 @@ def _resolve_online_weight_scale_fmt(
     return None
 
 
+def _requires_packed_ue8m0(name, weight, block, args, receiver) -> bool:
+    """Match SGLang's per-layer scale layout on reload."""
+    if block != [128, 128] or should_deepgemm_weight_requant_ue8m0 is None:
+        return False
+
+    if ".experts." in name:
+        # Match SGLang fp8.py: expert scales follow the MoE runner, independent of dense GEMM.
+        runner = receiver.get("moe_runner_backend", args.sglang_moe_runner_backend)
+        a2a = receiver.get("moe_a2a_backend", args.sglang_moe_a2a_backend)
+        if runner != "deep_gemm" and not (runner == "auto" and a2a in {"deepep", "mooncake", "nixl"}):
+            return False
+        output_dtype = torch.bfloat16
+    else:
+        runner = receiver.get("fp8_gemm_runner_backend", args.sglang_fp8_gemm_runner_backend)
+        if runner not in {"auto", "deep_gemm"}:
+            return False
+        dtype = receiver.get("dtype", args.sglang_dtype)
+        output_dtype = weight.dtype if dtype == "auto" else getattr(torch, dtype)
+
+    return should_deepgemm_weight_requant_ue8m0(
+        weight_block_size=block, output_dtype=output_dtype, weight_shape=weight.shape[-2:]
+    )
+
+
 def quantize_params_fp8(args, megatron_name, converted_named_params, quantization_config):
     assert quantization_config["quant_method"] == "fp8"
     fmt = quantization_config.get("fmt", "e4m3")
@@ -68,13 +95,21 @@ def quantize_params_fp8(args, megatron_name, converted_named_params, quantizatio
     weight_block_size = quantization_config.get("weight_block_size", None)
     scale_fmt = quantization_config.get("scale_fmt", None)
     assert scale_fmt in (None, "ue8m0"), f"Unsupported FP8 scale format: {scale_fmt}"
-    scale_fmt = _resolve_online_weight_scale_fmt(args, scale_fmt, weight_block_size)
+    receivers = quantization_config.get("_sglang_receivers", ({},))
+
+    def quantize(name, weight):
+        # One payload serves all engine groups. Different runners can still
+        # agree on ordinary FP32 scales (e.g. on Hopper).
+        layouts = {_requires_packed_ue8m0(name, weight, weight_block_size, args, r) for r in receivers}
+        if len(layouts) != 1:
+            raise ValueError(f"Rollout receivers require different FP8 scale layouts for {name}")
+        pack = layouts.pop()
+        grid = _resolve_online_weight_scale_fmt(args, scale_fmt, weight_block_size, pack_ue8m0=pack)
+        return _quantize_param(name, weight, weight_block_size, grid, pack_ue8m0=pack)
 
     modules_to_not_convert = quantization_config.get("modules_to_not_convert", None)
     if modules_to_not_convert:
-        return _quantize_params_fp8_by_ignore_list(
-            converted_named_params, set(modules_to_not_convert), weight_block_size, scale_fmt
-        )
+        return _quantize_params_fp8_by_ignore_list(converted_named_params, set(modules_to_not_convert), quantize)
 
     decoder_layers_pattern = r"module\.module\.decoder\.layers\.(\d+)\.(.+)"
     match = re.match(decoder_layers_pattern, megatron_name)
@@ -105,7 +140,7 @@ def quantize_params_fp8(args, megatron_name, converted_named_params, quantizatio
                 # TODO: find a clearer way.
                 if converted_name.endswith("_scale"):
                     continue
-                quantize_named_params.extend(_quantize_param(converted_name, param, weight_block_size, scale_fmt))
+                quantize_named_params.extend(quantize(converted_name, param))
 
             return quantize_named_params
 
@@ -120,7 +155,7 @@ def quantize_params_fp8(args, megatron_name, converted_named_params, quantizatio
         ]:
             quantize_named_params = []
             for converted_name, param in converted_named_params:
-                quantize_named_params.extend(_quantize_param(converted_name, param, weight_block_size, scale_fmt))
+                quantize_named_params.extend(quantize(converted_name, param))
 
             return quantize_named_params
 
@@ -157,7 +192,7 @@ def quantize_params_fp8(args, megatron_name, converted_named_params, quantizatio
     ]:
         quantize_named_params = []
         for converted_name, param in converted_named_params:
-            quantize_named_params.extend(_quantize_param(converted_name, param, weight_block_size, scale_fmt))
+            quantize_named_params.extend(quantize(converted_name, param))
 
         return quantize_named_params
 
@@ -175,7 +210,7 @@ def _checkpoint_module_name(hf_name):
     return module
 
 
-def _quantize_params_fp8_by_ignore_list(converted_named_params, modules_to_not_convert, weight_block_size, scale_fmt):
+def _quantize_params_fp8_by_ignore_list(converted_named_params, modules_to_not_convert, quantize):
     quantize_named_params = []
     for name, param in converted_named_params:
         module_name = _checkpoint_module_name(name)
@@ -192,26 +227,24 @@ def _quantize_params_fp8_by_ignore_list(converted_named_params, modules_to_not_c
             and not ignored
         )
         if is_quantizable:
-            quantize_named_params.extend(_quantize_param(name, param, weight_block_size, scale_fmt))
+            quantize_named_params.extend(quantize(name, param))
         else:
             quantize_named_params.append((name, param))
     return quantize_named_params
 
 
-def _quantize_param(name, weight, weight_block_size, scale_fmt=None):
+def _quantize_param(name, weight, weight_block_size, scale_fmt=None, *, pack_ue8m0: bool):
     assert name.endswith(".weight"), f"Expected weight parameter, got {name}"
     FP8_MIN = torch.finfo(torch.float8_e4m3fn).min
     FP8_MAX = torch.finfo(torch.float8_e4m3fn).max
     if weight_block_size is not None:
-        pack_ue8m0 = should_deepgemm_weight_requant_ue8m0 and should_deepgemm_weight_requant_ue8m0(
-            weight_block_size=weight_block_size
-        )
         if scale_fmt == "ue8m0" or pack_ue8m0:
             if quant_weight_ue8m0 is None:
                 raise RuntimeError("SGLang's UE8M0 FP8 quantizer is unavailable")
             qweight, scale = quant_weight_ue8m0(weight, weight_block_size=weight_block_size)
             if pack_ue8m0:
-                scale = transform_scale_ue8m0(scale, mn=qweight.shape[-2])
+                # DCS broadcasts contiguous tensors. DeepGEMM packs scales in MN-major order.
+                scale = transform_scale_ue8m0(scale, mn=qweight.shape[-2]).contiguous()
         else:
             qweight, scale = blockwise_cast_to_fp8_triton(weight, weight_block_size)
         scale_name = name.replace(".weight", ".weight_scale_inv")

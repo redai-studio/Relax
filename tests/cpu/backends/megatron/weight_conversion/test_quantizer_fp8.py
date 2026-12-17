@@ -11,7 +11,7 @@ list. HF checkpoints store routed experts fused (``...experts.<i>.gate_proj``), 
 (``...experts.gate_up_proj`` / ``.down_proj``) used inside the ignore list.
 
 We stub the triton FP8 kernel and the sglang deps so the module imports without a
-GPU, and patch ``_quantize_param`` so the filtering logic is tested in isolation.
+GPU, and test filtering independently of the quantization kernels.
 """
 
 from __future__ import annotations
@@ -83,7 +83,7 @@ class TestResolveOnlineWeightScaleFormat:
         monkeypatch.delenv("RELAX_FP8_BF16_SENDER_PRESERVE_UE8M0_GRID", raising=False)
 
         resolved = qf._resolve_online_weight_scale_fmt(
-            SimpleNamespace(fp8=None, fp8_recipe="delayed"), "ue8m0", self._BLOCK
+            SimpleNamespace(fp8=None, fp8_recipe="delayed"), "ue8m0", self._BLOCK, pack_ue8m0=False
         )
 
         assert resolved is None
@@ -92,7 +92,7 @@ class TestResolveOnlineWeightScaleFormat:
         monkeypatch.setenv("RELAX_FP8_BF16_SENDER_PRESERVE_UE8M0_GRID", "1")
 
         resolved = qf._resolve_online_weight_scale_fmt(
-            SimpleNamespace(fp8=None, fp8_recipe="delayed"), "ue8m0", self._BLOCK
+            SimpleNamespace(fp8=None, fp8_recipe="delayed"), "ue8m0", self._BLOCK, pack_ue8m0=False
         )
 
         assert resolved == "ue8m0"
@@ -101,7 +101,9 @@ class TestResolveOnlineWeightScaleFormat:
         monkeypatch.setenv("RELAX_FP8_BF16_SENDER_PRESERVE_UE8M0_GRID", "yes")
 
         with pytest.raises(ValueError, match="must be 0 or 1"):
-            qf._resolve_online_weight_scale_fmt(SimpleNamespace(fp8=None, fp8_recipe="delayed"), "ue8m0", self._BLOCK)
+            qf._resolve_online_weight_scale_fmt(
+                SimpleNamespace(fp8=None, fp8_recipe="delayed"), "ue8m0", self._BLOCK, pack_ue8m0=False
+            )
 
     def test_blockwise_fp32_scales_override_checkpoint_ue8m0(self, monkeypatch):
         monkeypatch.setenv("NVTE_FP8_BLOCK_SCALING_FP32_SCALES", "1")
@@ -109,7 +111,7 @@ class TestResolveOnlineWeightScaleFormat:
         monkeypatch.setattr(qf, "should_deepgemm_weight_requant_ue8m0", lambda **_: False)
 
         resolved = qf._resolve_online_weight_scale_fmt(
-            SimpleNamespace(fp8="e4m3", fp8_recipe="blockwise"), "ue8m0", self._BLOCK
+            SimpleNamespace(fp8="e4m3", fp8_recipe="blockwise"), "ue8m0", self._BLOCK, pack_ue8m0=False
         )
 
         assert resolved is None
@@ -118,7 +120,7 @@ class TestResolveOnlineWeightScaleFormat:
         monkeypatch.setenv("NVTE_FP8_BLOCK_SCALING_FP32_SCALES", "0")
 
         resolved = qf._resolve_online_weight_scale_fmt(
-            SimpleNamespace(fp8="e4m3", fp8_recipe="blockwise"), "ue8m0", self._BLOCK
+            SimpleNamespace(fp8="e4m3", fp8_recipe="blockwise"), "ue8m0", self._BLOCK, pack_ue8m0=False
         )
 
         assert resolved == "ue8m0"
@@ -129,7 +131,7 @@ class TestResolveOnlineWeightScaleFormat:
         monkeypatch.setenv("RELAX_FP8_BF16_SENDER_PRESERVE_UE8M0_GRID", bf16_switch)
 
         resolved = qf._resolve_online_weight_scale_fmt(
-            SimpleNamespace(fp8="e4m3", fp8_recipe="custom"), "ue8m0", self._BLOCK
+            SimpleNamespace(fp8="e4m3", fp8_recipe="custom"), "ue8m0", self._BLOCK, pack_ue8m0=False
         )
 
         assert resolved == "ue8m0"
@@ -143,7 +145,7 @@ class TestResolveOnlineWeightScaleFormat:
         )
 
         resolved = qf._resolve_online_weight_scale_fmt(
-            SimpleNamespace(fp8="e4m3", fp8_recipe="blockwise"), None, self._BLOCK
+            SimpleNamespace(fp8="e4m3", fp8_recipe="blockwise"), None, self._BLOCK, pack_ue8m0=False
         )
 
         assert resolved is None
@@ -153,16 +155,14 @@ class TestResolveOnlineWeightScaleFormat:
 
         with pytest.raises(RuntimeError, match="requires a 128x128 online weight block"):
             qf._resolve_online_weight_scale_fmt(
-                SimpleNamespace(fp8="e4m3", fp8_recipe="blockwise"), "ue8m0", [64, 128]
+                SimpleNamespace(fp8="e4m3", fp8_recipe="blockwise"), "ue8m0", [64, 128], pack_ue8m0=False
             )
 
     def test_blockwise_fp32_scales_reject_packed_ue8m0_runtime(self, monkeypatch):
         monkeypatch.setenv("NVTE_FP8_BLOCK_SCALING_FP32_SCALES", "1")
-        monkeypatch.setattr(qf, "should_deepgemm_weight_requant_ue8m0", lambda **_: True)
-
         with pytest.raises(RuntimeError, match="requires packed UE8M0 scales"):
             qf._resolve_online_weight_scale_fmt(
-                SimpleNamespace(fp8="e4m3", fp8_recipe="blockwise"), "ue8m0", self._BLOCK
+                SimpleNamespace(fp8="e4m3", fp8_recipe="blockwise"), "ue8m0", self._BLOCK, pack_ue8m0=True
             )
 
     def test_blockwise_fp32_scales_require_runtime_capability_check(self, monkeypatch):
@@ -171,7 +171,7 @@ class TestResolveOnlineWeightScaleFormat:
 
         with pytest.raises(RuntimeError, match="runtime capability check is unavailable"):
             qf._resolve_online_weight_scale_fmt(
-                SimpleNamespace(fp8="e4m3", fp8_recipe="blockwise"), "ue8m0", self._BLOCK
+                SimpleNamespace(fp8="e4m3", fp8_recipe="blockwise"), "ue8m0", self._BLOCK, pack_ue8m0=False
             )
 
 
@@ -216,16 +216,15 @@ class TestCheckpointModuleName:
 
 class TestQuantizeByIgnoreList:
     @staticmethod
-    def _stub_quantize_param(name, param, weight_block_size, scale_fmt=None):
+    def _stub_quantize_param(name, param):
         """Deterministic marker so we can assert *which* params were
         quantized."""
         return [(name, "Q"), (name.replace(".weight", ".weight_scale"), "S")]
 
-    def _run(self, monkeypatch, params, ignore):
-        monkeypatch.setattr(qf, "_quantize_param", self._stub_quantize_param)
-        return qf._quantize_params_fp8_by_ignore_list(params, set(ignore), weight_block_size=None, scale_fmt=None)
+    def _run(self, params, ignore):
+        return qf._quantize_params_fp8_by_ignore_list(params, set(ignore), self._stub_quantize_param)
 
-    def test_quantizes_eligible_and_passes_through_rest(self, monkeypatch):
+    def test_quantizes_eligible_and_passes_through_rest(self):
         w2d = torch.zeros(4, 4, dtype=torch.float32)
         bf16 = torch.zeros(4, 4, dtype=torch.bfloat16)
         params = [
@@ -237,7 +236,7 @@ class TestQuantizeByIgnoreList:
             ("m.int.weight", torch.zeros(4, 4, dtype=torch.int8)),  # non-float -> passthrough
         ]
         # ignore the fused gate_up module -> up_proj (and gate_proj) map into it.
-        out = self._run(monkeypatch, params, ignore={"m.experts.gate_up_proj"})
+        out = self._run(params, ignore={"m.experts.gate_up_proj"})
         out_map = dict(out)
 
         # gate_proj is quantized only if NOT ignored; here gate_up_proj IS ignored,
@@ -252,32 +251,32 @@ class TestQuantizeByIgnoreList:
         assert ("m.self_attn.q_proj.bias", w2d) in out
         assert ("m.int.weight", params[5][1]) in out
 
-    def test_ignore_list_targets_fused_expert_name(self, monkeypatch):
+    def test_ignore_list_targets_fused_expert_name(self):
         w2d = torch.zeros(2, 2, dtype=torch.float32)
         params = [
             ("m.experts.0.gate_proj.weight", w2d),
             ("m.experts.0.down_proj.weight", w2d),
         ]
         # Only down_proj is protected; gate_proj should still be quantized.
-        out = dict(self._run(monkeypatch, params, ignore={"m.experts.down_proj"}))
+        out = dict(self._run(params, ignore={"m.experts.down_proj"}))
         assert out["m.experts.0.gate_proj.weight"] == "Q"
         assert out["m.experts.0.down_proj.weight"] is w2d  # passthrough
 
-    def test_empty_ignore_quantizes_all_eligible(self, monkeypatch):
+    def test_empty_ignore_quantizes_all_eligible(self):
         w2d = torch.zeros(2, 2, dtype=torch.float32)
         params = [("m.experts.0.gate_proj.weight", w2d), ("m.experts.0.down_proj.weight", w2d)]
-        out = dict(self._run(monkeypatch, params, ignore=set()))
+        out = dict(self._run(params, ignore=set()))
         assert out["m.experts.0.gate_proj.weight"] == "Q"
         assert out["m.experts.0.down_proj.weight"] == "Q"
 
-    def test_parent_ignore_preserves_children_without_matching_sibling_prefix(self, monkeypatch):
+    def test_parent_ignore_preserves_children_without_matching_sibling_prefix(self):
         weight = torch.zeros(2, 2, dtype=torch.bfloat16)
         params = [
             ("model.vision.encoder.proj.weight", weight),
             ("model.vision_adapter.proj.weight", weight),
             ("model.layers.0.mlp.experts.3.up_proj.weight", weight),
         ]
-        out = dict(self._run(monkeypatch, params, ignore={"model.vision", "model.layers.0.mlp"}))
+        out = dict(self._run(params, ignore={"model.vision", "model.layers.0.mlp"}))
 
         assert out["model.vision.encoder.proj.weight"] is weight
         assert out["model.layers.0.mlp.experts.3.up_proj.weight"] is weight
@@ -295,8 +294,8 @@ class TestDispatch:
     def test_routes_to_ignore_list_when_present(self, monkeypatch):
         recorded = {}
 
-        def _recorder(converted, ignore_set, weight_block_size, scale_fmt):
-            recorded["args"] = (converted, ignore_set, weight_block_size, scale_fmt)
+        def _recorder(converted, ignore_set, quantize):
+            recorded["args"] = (converted, ignore_set)
             return "SENTINEL"
 
         monkeypatch.setattr(qf, "_quantize_params_fp8_by_ignore_list", _recorder)
@@ -309,48 +308,21 @@ class TestDispatch:
         )
 
         assert result == "SENTINEL"
-        got_converted, got_ignore, got_block, got_scale_fmt = recorded["args"]
+        got_converted, got_ignore = recorded["args"]
         assert got_converted is converted
         assert got_ignore == {"a.b", "c.d"}  # list -> set
-        assert got_block == [128, 128]
-        assert got_scale_fmt is None
 
-    def test_blockwise_fp32_scale_policy_reaches_quantizer(self, monkeypatch):
+    @pytest.mark.parametrize("ignore", [[], ["model.embed_tokens"]])
+    def test_blockwise_fp32_scale_policy_reaches_quantizer(self, monkeypatch, ignore):
         recorded = {}
 
-        def _recorder(converted, ignore_set, weight_block_size, scale_fmt):
-            recorded["scale_fmt"] = scale_fmt
-            return "SENTINEL"
-
-        monkeypatch.setenv("NVTE_FP8_BLOCK_SCALING_FP32_SCALES", "1")
-        monkeypatch.setattr(qf, "should_deepgemm_weight_requant_ue8m0", lambda **_: False)
-        monkeypatch.setattr(qf, "_quantize_params_fp8_by_ignore_list", _recorder)
-        config = {
-            **self._BASE_CONFIG,
-            "modules_to_not_convert": ["model.embed_tokens"],
-            "weight_block_size": [128, 128],
-            "scale_fmt": "ue8m0",
-        }
-
-        result = qf.quantize_params_fp8(
-            args=SimpleNamespace(fp8="e4m3", fp8_recipe="blockwise"),
-            megatron_name="whatever",
-            converted_named_params=[],
-            quantization_config=config,
-        )
-
-        assert result == "SENTINEL"
-        assert recorded["scale_fmt"] is None
-
-    def test_blockwise_fp32_scale_policy_reaches_legacy_quantizer(self, monkeypatch):
-        recorded = {}
-
-        def _recorder(name, param, weight_block_size, scale_fmt):
+        def _recorder(name, param, weight_block_size, scale_fmt, *, pack_ue8m0):
+            assert not pack_ue8m0
             recorded["args"] = (name, param, weight_block_size, scale_fmt)
             return [(name, "Q")]
 
         monkeypatch.setenv("NVTE_FP8_BLOCK_SCALING_FP32_SCALES", "1")
-        monkeypatch.setattr(qf, "should_deepgemm_weight_requant_ue8m0", lambda **_: False)
+        monkeypatch.setattr(qf, "should_deepgemm_weight_requant_ue8m0", lambda **_: True)
         monkeypatch.setattr(qf, "_quantize_param", _recorder)
         weight = torch.zeros(128, 128, dtype=torch.bfloat16)
         name = "model.layers.0.self_attn.o_proj.weight"
@@ -358,10 +330,11 @@ class TestDispatch:
             **self._BASE_CONFIG,
             "weight_block_size": [128, 128],
             "scale_fmt": "ue8m0",
+            "modules_to_not_convert": ignore,
         }
 
         result = qf.quantize_params_fp8(
-            args=SimpleNamespace(fp8="e4m3", fp8_recipe="blockwise"),
+            args=SimpleNamespace(fp8="e4m3", fp8_recipe="blockwise", sglang_fp8_gemm_runner_backend="triton"),
             megatron_name="module.module.decoder.layers.0.self_attention.linear_proj.weight",
             converted_named_params=[(name, weight)],
             quantization_config=config,
@@ -419,9 +392,23 @@ class TestQuantizeParamScaleFormat:
     _NAME = "model.layers.0.self_attn.q_proj.weight"
     _BLOCK = [128, 128]
 
-    @staticmethod
-    def _weight():
-        return torch.ones(128, 128, dtype=torch.bfloat16)
+    def _convert(self, scale_fmt=None):
+        weight = torch.ones(128, 128, dtype=torch.bfloat16)
+        config = {
+            "quant_method": "fp8",
+            "activation_scheme": "dynamic",
+            "weight_block_size": self._BLOCK,
+            "scale_fmt": scale_fmt,
+            "modules_to_not_convert": ["lm_head"],
+        }
+        return dict(
+            qf.quantize_params_fp8(
+                SimpleNamespace(fp8="e4m3", sglang_dtype="auto", sglang_fp8_gemm_runner_backend="auto"),
+                "unused",
+                [(self._NAME, weight)],
+                config,
+            )
+        )
 
     def test_ue8m0_grid_is_used_on_hopper_without_packing(self, monkeypatch):
         qweight = torch.ones(128, 128, dtype=torch.float8_e4m3fn)
@@ -439,7 +426,7 @@ class TestQuantizeParamScaleFormat:
             lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("Hopper stores FP32 scales")),
         )
 
-        out = dict(qf._quantize_param(self._NAME, self._weight(), self._BLOCK, scale_fmt="ue8m0"))
+        out = self._convert(scale_fmt="ue8m0")
 
         assert out[self._NAME] is qweight
         assert out[self._NAME.replace(".weight", ".weight_scale_inv")] is scale
@@ -452,10 +439,25 @@ class TestQuantizeParamScaleFormat:
         monkeypatch.setattr(qf, "quant_weight_ue8m0", lambda *_a, **_k: (qweight, scale))
         monkeypatch.setattr(qf, "transform_scale_ue8m0", lambda value, mn: packed)
 
-        out = dict(qf._quantize_param(self._NAME, self._weight(), self._BLOCK))
+        out = self._convert()
 
         assert out[self._NAME] is qweight
         assert out[self._NAME.replace(".weight", ".weight_scale_inv")] is packed
+
+    def test_qwen3_4b_packed_scale_is_contiguous_for_broadcast(self, monkeypatch):
+        # DeepGEMM returns an MN-major view for the 9728 x 2560 gate projection.
+        weight = torch.zeros(9728, 2560, dtype=torch.bfloat16)
+        qweight = weight.to(torch.float8_e4m3fn)
+        packed = torch.arange(5 * 9728, dtype=torch.int32).view(5, 9728).mT
+        monkeypatch.setattr(qf, "quant_weight_ue8m0", lambda *a, **kw: (qweight, torch.ones(76, 20)))
+        monkeypatch.setattr(qf, "transform_scale_ue8m0", lambda scale, mn: packed)
+
+        out = dict(qf._quantize_param(self._NAME, weight, self._BLOCK, pack_ue8m0=True))
+        scale = out[self._NAME + "_scale_inv"]
+        assert out[self._NAME] is qweight
+        assert qweight.is_contiguous()
+        assert scale.is_contiguous()
+        torch.testing.assert_close(scale, packed)
 
     def test_plain_scale_config_keeps_legacy_quantizer(self, monkeypatch):
         qweight = torch.ones(128, 128, dtype=torch.float8_e4m3fn)
@@ -468,7 +470,99 @@ class TestQuantizeParamScaleFormat:
             lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("plain scales use the legacy path")),
         )
 
-        out = dict(qf._quantize_param(self._NAME, self._weight(), self._BLOCK))
+        out = self._convert()
 
         assert out[self._NAME] is qweight
         assert out[self._NAME.replace(".weight", ".weight_scale_inv")] is scale
+
+
+class TestReceiverScaleLayout:
+    _CONFIG = {"quant_method": "fp8", "activation_scheme": "dynamic", "weight_block_size": [128, 128]}
+
+    @pytest.mark.parametrize(
+        "module,dense,moe,a2a,packed",
+        [
+            ("mlp", "deep_gemm", "triton", "none", True),
+            ("mlp", "triton", "deep_gemm", "none", False),
+            ("mlp.shared_experts", "triton", "deep_gemm", "none", False),
+            ("mlp.experts.0", "triton", "deep_gemm", "none", True),
+            ("mlp.experts.0", "deep_gemm", "triton", "deepep", False),
+            ("mlp.experts.0", "auto", "auto", "none", False),
+            ("mlp.experts.0", "triton", "auto", "deepep", True),
+        ],
+    )
+    def test_runner_selects_scale_storage(self, monkeypatch, module, dense, moe, a2a, packed):
+        args = SimpleNamespace(
+            sglang_fp8_gemm_runner_backend=dense,
+            sglang_moe_runner_backend=moe,
+            sglang_moe_a2a_backend=a2a,
+            sglang_dtype="bfloat16",
+        )
+        config = dict(self._CONFIG, modules_to_not_convert=["lm_head"]) if ".experts." in module else self._CONFIG
+        weight = torch.zeros(3072, 1024, dtype=torch.bfloat16)
+        plain = torch.ones(24, 8)
+        transformed = torch.ones(3072, 2, dtype=torch.int32)
+        monkeypatch.setattr(qf, "should_deepgemm_weight_requant_ue8m0", lambda **kw: True)
+        monkeypatch.setattr(qf, "blockwise_cast_to_fp8_triton", lambda *_: (weight, plain))
+        monkeypatch.setattr(qf, "quant_weight_ue8m0", lambda *a, **kw: (weight, plain))
+        monkeypatch.setattr(qf, "transform_scale_ue8m0", lambda scale, mn: transformed)
+        name = f"model.layers.0.{module}.gate_proj.weight"
+        key = f"module.module.decoder.layers.0.{module}.linear_fc1.weight"
+        result = dict(qf.quantize_params_fp8(args, key, [(name, weight)], config))
+        assert result[name + "_scale_inv"] is (transformed if packed else plain)
+
+    @pytest.mark.parametrize(
+        "module,dtype,shape,block,expected_dtype",
+        [
+            ("mlp", "float16", (128, 128), 128, torch.float16),
+            ("mlp", "auto", (96, 128), 128, torch.bfloat16),
+            ("mlp.experts.0", "float16", (128, 192), 128, torch.bfloat16),
+            ("mlp", "auto", (128, 128), 64, None),
+        ],
+    )
+    def test_receiver_eligibility_inputs(self, monkeypatch, module, dtype, shape, block, expected_dtype):
+        # SGLang owns the alignment and dtype checks. Exercise its fallback decision.
+        args = SimpleNamespace(
+            sglang_fp8_gemm_runner_backend="auto",
+            sglang_dtype=dtype,
+            sglang_moe_runner_backend="deep_gemm",
+            sglang_moe_a2a_backend="none",
+        )
+        check = MagicMock(return_value=False)
+        monkeypatch.setattr(qf, "should_deepgemm_weight_requant_ue8m0", check)
+        weight = torch.zeros(shape, dtype=torch.bfloat16)
+        assert not qf._requires_packed_ue8m0(f"m.{module}.up_proj.weight", weight, [block, 128], args, {})
+        if expected_dtype is None:
+            check.assert_not_called()
+        else:
+            check.assert_called_once_with(
+                weight_block_size=[128, 128], output_dtype=expected_dtype, weight_shape=shape
+            )
+
+    def test_receiver_groups_must_agree_on_storage_not_runner(self, monkeypatch, tmp_path):
+        import json
+
+        pytest.importorskip("sglang.srt.configs.model_config")
+        from relax.utils.quant_cast import resolve_receiver_quantization_config
+
+        checkpoint = {"text_config": {"dtype": "float16", "quantization_config": self._CONFIG}}
+        (tmp_path / "config.json").write_text(json.dumps(checkpoint))
+        args = SimpleNamespace(
+            hf_checkpoint=str(tmp_path), fp16=False, sglang_dtype="auto", sglang_fp8_gemm_runner_backend="deep_gemm"
+        )
+        groups = [(name, str(tmp_path), None, None) for name in ("prefill", "decode")]
+        overrides = {"decode": {"dtype": "bfloat16", "fp8_gemm_runner_backend": "triton"}}
+        param = torch.ones(128, 128, dtype=torch.bfloat16)
+        name = "module.module.decoder.layers.0.self_attention.linear_proj.weight"
+        converted = [("model.layers.0.self_attn.o_proj.weight", param)]
+        monkeypatch.setattr(
+            qf, "should_deepgemm_weight_requant_ue8m0", lambda **kw: kw["output_dtype"] == torch.bfloat16
+        )
+        monkeypatch.setattr(qf, "blockwise_cast_to_fp8_triton", lambda *_: (param, torch.ones(1, 1)))
+        # FP16 DeepGEMM fallback and BF16 Triton both consume plain scales.
+        resolved = resolve_receiver_quantization_config(args, None, groups, engine_overrides=overrides)
+        assert qf.quantize_params_fp8(args, name, converted, resolved)[1][1].dtype == torch.float32
+        overrides["decode"]["fp8_gemm_runner_backend"] = "deep_gemm"
+        resolved = resolve_receiver_quantization_config(args, None, groups, engine_overrides=overrides)
+        with pytest.raises(ValueError, match="different FP8 scale layouts"):
+            qf.quantize_params_fp8(args, name, converted, resolved)

@@ -1166,10 +1166,14 @@ class MegatronTrainRayActor(TrainRayActor):
         from relax.utils.quant_cast import resolve_receiver_quantization_config
 
         args = self.args
+        if args.debug_train_only:
+            return None
+
         default_path = args.sglang_hf_checkpoint or args.hf_checkpoint
         global_overrides = getattr(args, "sglang_json_model_override_args", None)
         global_quantization = getattr(args, "sglang_quantization", None)
         recipients = [("default", default_path, global_overrides, global_quantization)]
+        engine_overrides = {}
         if getattr(args, "sglang_config", None) is not None:
             from relax.distributed.ray.rollout import _resolve_sglang_config
 
@@ -1183,16 +1187,20 @@ class MegatronTrainRayActor(TrainRayActor):
                 for index, group in enumerate(model.engine_groups):
                     if group.worker_type == "placeholder":
                         continue
+                    name = f"{model.name}/{index}:{group.worker_type}"
+                    engine_overrides[name] = group.overrides
                     recipients.append(
                         (
-                            f"{model.name}/{index}:{group.worker_type}",
+                            name,
                             group.overrides["model_path"],
                             group.overrides.get("json_model_override_args", global_overrides),
                             group.overrides.get("quantization", global_quantization),
                         )
                     )
 
-        return resolve_receiver_quantization_config(args, self.hf_config, recipients)
+        return resolve_receiver_quantization_config(
+            args, self.hf_config, recipients, engine_overrides=engine_overrides
+        )
 
     def _create_checkpoint_engine_client(self, role, weights_getter=None):
         is_pp_src_rank = (
