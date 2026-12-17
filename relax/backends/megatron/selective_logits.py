@@ -139,8 +139,7 @@ def prepare_selective_logits_zigzag(
 
 
 def main_head_rows(batch: dict, lm_head_forward: Callable) -> list[tuple[int, torch.Tensor]] | None:
-    """Use the batch plan only with the head and CP group it was prepared
-    for."""
+    """Return compatible row indices or fall back to the full projection."""
     from megatron.core import mpu
 
     plans = batch.get("selective_logit_rows")
@@ -149,14 +148,17 @@ def main_head_rows(batch: dict, lm_head_forward: Callable) -> list[tuple[int, to
         return None
     if not getattr(lm_head_forward, "_relax_supports_selective_rows", True):
         return None
-    if plans and cp_size == 1 and Envs.RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS:
-        # Multimodal expansion can change which rows the final mask supervises.
-        coverage = []
-        for mask, (full_rows, indices) in zip(batch["loss_masks"], plans, strict=True):
-            flat = mask.reshape(-1)
-            if flat.numel() != full_rows or flat.device != indices.device:
-                raise ValueError("Selective SFT logits metadata does not match the loss mask")
-            kept = torch.zeros_like(flat, dtype=torch.bool).index_fill_(0, indices, True)
-            coverage.append(((flat == 0) | kept).all())
-        torch._assert_async(torch.stack(coverage).all(), "Selective SFT logits omit supervised rows")
+
+    if not plans or cp_size != 1 or not Envs.RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS:
+        return plans
+
+    # Check coverage against the final mask after multimodal expansion.
+    coverage = []
+    for mask, (full_rows, indices) in zip(batch["loss_masks"], plans, strict=True):
+        flat = mask.reshape(-1)
+        if flat.numel() != full_rows or flat.device != indices.device:
+            raise ValueError("Selective SFT logits metadata does not match the loss mask")
+        selected = torch.zeros_like(flat, dtype=torch.bool).index_fill_(0, indices, True)
+        coverage.append(((flat == 0) | selected).all())
+    torch._assert_async(torch.stack(coverage).all(), "Selective SFT logits omit supervised rows")
     return plans
