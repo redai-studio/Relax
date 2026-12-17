@@ -57,6 +57,7 @@ ROLLOUT_ARGS=(
    --sglang-mem-fraction-static 0.8
    --sglang-device npu
    --sglang-attention-backend ascend
+   --sglang-mamba-ssm-dtype bfloat16
    --sglang-disable-radix-cache
    --sglang-chunked-prefill-size 8192
    --sglang-max-prefill-tokens 8192
