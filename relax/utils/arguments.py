@@ -2694,8 +2694,9 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             parser.add_argument(
                 "--profile-output-dir",
                 type=str,
-                default="traces",
-                help="Root directory for profiler outputs. Experiment name and trace type are appended.",
+                default=None,
+                help="Write training trace files directly to this directory. "
+                "Defaults to traces/<experiment name or timestamp>/train_trace.",
             )
             parser.add_argument(
                 "--profile-target",

@@ -1077,6 +1077,7 @@ def get_batch(
     ):
         from .selective_logits import (
             prepare_selective_logits,
+            prepare_selective_logits_contiguous,
             prepare_selective_logits_from_cpu_masks,
             prepare_selective_logits_zigzag,
         )
@@ -1093,6 +1094,18 @@ def get_batch(
                     prepare_selective_logits(batch, get_args())
                 elif cpu_masks:
                     prepare_selective_logits_from_cpu_masks(batch, get_args())
+        elif (
+            (cpu_batch or cpu_masks)
+            and allgather_cp
+            and getattr(packed_seq_params, "cp_partition_mode", None) == "contiguous"
+            and not batch.get("cp_output_is_zigzag", False)
+            and not use_dynamic_context_parallel
+            and not getattr(get_args(), "enable_mtp_training", False)
+            and pre_shifted_labels is None
+            and not replay_mm
+            and (not any(multimodal_train_inputs or ()) or Envs.RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS)
+        ):
+            prepare_selective_logits_contiguous(batch, cp_size, cp_rank, masks_aligned=cpu_batch)
         elif (cpu_batch or cpu_masks) and (
             global_packed_thd_cp
             or (

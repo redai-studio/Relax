@@ -43,7 +43,7 @@ def _key_pairs(length: int, ratio: int, cap: int | None = None) -> int:
     return pairs + (length - end) * cap if cap is not None else pairs
 
 
-def _text_forward_flops(config: Any, lengths: Sequence[int]) -> tuple[float, float, float]:
+def _text_forward_flops(config: Any, lengths: Sequence[int], head_tokens: int) -> tuple[float, float, float]:
     """Return (trainable fwd+dX+dW, fwd+one backward, no_grad) forward work."""
     text = _get(config, "text_config") or config
     fields = (
@@ -114,8 +114,9 @@ def _text_forward_flops(config: Any, lengths: Sequence[int]) -> tuple[float, flo
     expert_weights = 3 * hidden * intermediate * (topk + shared)
     # Two mHC sites per layer, each mapping nD -> n^2+2n.
     hc_weights = 2 * streams * hidden * (streams * streams + 2 * streams)
-    weights = layers * (attention_weights + expert_weights + hc_weights) + hidden * vocab
-    trainable = 2 * tokens * weights
+    weights = layers * (attention_weights + expert_weights + hc_weights)
+    # Selective SFT projects only the observed head rows; the backbone still processes every token.
+    trainable = 2 * (tokens * weights + head_tokens * hidden * vocab)
     # Two residual-mixing matrix contractions per layer. Norms, Sinkhorn
     # and elementwise pre/post gates follow the exclusions above.
     trainable += 4 * tokens * layers * streams * streams * hidden
@@ -211,8 +212,16 @@ def estimate_flops(
         or tokens_sum != sum(batch_seqlens)
     ):
         return float("nan")
+    head_tokens = kwargs.get("lm_head_tokens", tokens_sum)
+    if (
+        not isinstance(head_tokens, Real)
+        or not math.isfinite(head_tokens)
+        or head_tokens < 0
+        or int(head_tokens) != head_tokens
+    ):
+        return float("nan")
     try:
-        trainable, partial, frozen = _text_forward_flops(config, batch_seqlens)
+        trainable, partial, frozen = _text_forward_flops(config, batch_seqlens, int(head_tokens))
         if image_grid_thw is not None and len(image_grid_thw) > 0:
             frozen += _vision_forward_flops(config, image_grid_thw, images_seqlens)
         elif kwargs.get("has_image_inputs") or (images_seqlens is not None and len(images_seqlens) > 0):

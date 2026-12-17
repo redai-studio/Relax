@@ -2,6 +2,7 @@
 
 import asyncio
 import gzip
+import json
 import os
 import shutil
 import tempfile
@@ -38,24 +39,43 @@ def _profile_this_rank() -> bool:
     return torch.distributed.get_rank(group=torch.distributed.group.WORLD) in ranks
 
 
-def _get_rank_tag() -> str:
-    """Use the global rank, adding MPU coordinates when initialized."""
-    global_rank = torch.distributed.get_rank(group=torch.distributed.group.WORLD)
-    from megatron.core import mpu
+def _get_trace_ranks() -> dict[str, int]:
+    """Read process-group coordinates locally, once when creating the
+    capture."""
+    dist = torch.distributed
+    if not dist.is_initialized():
+        return {}
+    ranks = {"global": dist.get_rank(group=dist.group.WORLD)}
+    try:
+        from megatron.core import mpu
+    except ImportError:
+        return ranks
+    if mpu.model_parallel_is_initialized():
+        ranks.update(
+            dp=mpu.get_data_parallel_rank(with_context_parallel=True),
+            tp=mpu.get_tensor_model_parallel_rank(),
+            pp=mpu.get_pipeline_model_parallel_rank(),
+        )
+        if mpu.get_context_parallel_group(check_initialized=False) is not None:
+            ranks["cp"] = mpu.get_context_parallel_rank()
+        if mpu.get_expert_model_parallel_group(check_initialized=False) is not None:
+            ranks["ep"] = mpu.get_expert_model_parallel_rank()
+    return ranks
 
-    if not mpu.is_initialized():
-        return f"rank{global_rank}"
-    dp = mpu.get_data_parallel_rank(with_context_parallel=True)
-    tp = mpu.get_tensor_model_parallel_rank()
-    pp = mpu.get_pipeline_model_parallel_rank()
 
-    return f"rank{global_rank}_dp{dp}_tp{tp}_pp{pp}"
+def _get_rank_tag(ranks: dict[str, int]) -> str:
+    if "global" not in ranks:
+        return f"pid{os.getpid()}"
+    tag = f"rank{ranks['global']}"
+    if "dp" in ranks:
+        tag += f"_dp{ranks['dp']}_tp{ranks['tp']}_pp{ranks['pp']}"
+    return tag
 
 
 def _should_profile_train_rank(args) -> bool:
     ranks = getattr(args, "profile_ranks", None)
     return _profile_this_rank() and (
-        ranks is None or torch.distributed.get_rank(group=torch.distributed.group.WORLD) in ranks
+        not ranks or torch.distributed.get_rank(group=torch.distributed.group.WORLD) in ranks
     )
 
 
@@ -113,7 +133,7 @@ def _profile_simple_loop(iterator, args, name):
 
 
 def _get_trace_base_dir(args):
-    """Return the base directory for all profiler outputs.
+    """Return the default base directory shared by the profilers.
 
     Uses ``./traces/<tb_experiment_name>`` as the default location. Falls back
     to ``./traces/<timestamp>`` when ``--tb-experiment-name`` is not set.
@@ -123,14 +143,17 @@ def _get_trace_base_dir(args):
         from datetime import datetime
 
         task_name = datetime.now().strftime("%Y%m%d_%H%M%S")
-    return os.path.join(args.profile_output_dir or "traces", task_name)
+    return os.path.join("traces", task_name)
 
 
 def _get_train_trace_dir(args):
     """Return the output directory for training profiler traces.
 
     Uses ``./traces/<tb_experiment_name>/train_trace`` as the default location.
+    An explicit --profile-output-dir is the final directory for the gzip files.
     """
+    if args.profile_output_dir:
+        return args.profile_output_dir
     return os.path.join(_get_trace_base_dir(args), "train_trace")
 
 
@@ -166,13 +189,14 @@ def _create_train_trace_handler(trace_dir: str, worker_name: str) -> Callable[[t
 
 def _create_torch_profiler(args, name):
     trace_dir = _get_train_trace_dir(args)
-    worker_name = f"{name}_{_get_rank_tag()}"
+    ranks = _get_trace_ranks()
+    worker_name = f"{name}_{_get_rank_tag(ranks)}"
     if args.profile_with_stack:
         # Preload the CUPTI monitor to avoid corrupt call stacks (redai-studio/Relax#697).
         # TODO: Remove after upgrading to PyTorch 2.14.0 or newer (pytorch/pytorch#186359).
         with torch.profiler.record_function("relax_profiler_warmup"):
             pass
-    return torch.profiler.profile(
+    profiler = torch.profiler.profile(
         schedule=torch.profiler.schedule(
             # TODO the train_actor and train_log_probs ones may need to have different args to control step
             wait=max(args.profile_step_start - 1, 0),
@@ -188,6 +212,24 @@ def _create_torch_profiler(args, name):
         profile_memory=args.profile_with_memory,
         with_flops=args.profile_with_flops,
     )
+    metadata = {
+        "schema_version": 1,
+        "target": name,
+        "ranks": ranks,
+        "world_size": torch.distributed.get_world_size(group=torch.distributed.group.WORLD)
+        if torch.distributed.is_initialized()
+        else None,
+        "dp_with_context_parallel": True,
+        "window": {"start": args.profile_step_start, "end": args.profile_step_end},
+        "options": {
+            "record_shapes": True,
+            "with_stack": args.profile_with_stack,
+            "profile_memory": args.profile_with_memory,
+            "with_flops": args.profile_with_flops,
+        },
+    }
+    profiler.preset_metadata_json("relax", json.dumps(metadata))
+    return profiler
 
 
 class _BaseMemoryProfiler:
@@ -204,7 +246,7 @@ class _BaseMemoryProfiler:
         if snapshot_dir is None:
             snapshot_dir = os.path.join(_get_trace_base_dir(args), "memory_snapshot")
         os.makedirs(snapshot_dir, exist_ok=True)
-        rank_tag = _get_rank_tag()
+        rank_tag = _get_rank_tag(_get_trace_ranks())
         self._path_dump = (
             Path(snapshot_dir) / f"memory_snapshot_time{time.time()}_{rank_tag}_{args.memory_snapshot_path}"
         )

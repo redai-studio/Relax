@@ -94,15 +94,27 @@ python3 relax/entrypoints/train.py \
 ```
 
 ::: tip
-`--profile-step-start` 和 `--profile-step-end` 均为 **inclusive**，是从本次训练启动后的 **步数偏移**，不是绝对 rollout ID。断点续训时计数从 0 重新开始。例如 start=2, end=4 采集 step 2, 3, 4（共 3 步）。
+`--profile-step-start` 和 `--profile-step-end` 都包含在窗口内。当前 worker 从 0 开始计算 profiler 步数。断点续训重新计数。一个窗口可能包含多个 optimizer update，具体取决于 Actor 的训练路径。
 
-语义与 `--sglang-profile-step-start/end` 相同（两端均 inclusive）。
+用 `--profile-ranks 0` 只采 global rank 0。省略该参数时允许所有 rank。如设置了 `RELAX_PROFILE_RANKS`，只采两个筛选条件的交集。新 trace 顶层的 `relax` 元数据包含采集窗口、采集选项、进程组大小及可用的并行坐标，`dp` 包含 CP。
 :::
+
+Megatron 在新 trace 中用 `relax/update/rollout=<r>/step=<s>` 标出一次训练更新，`s` 从当前 rollout 的 0 开始。受支持的非交错调度会在更新内记录 `relax/microbatch/fwd/id=<i>`、`relax/microbatch/bwd/id=<i>`，实际优化器调用标为 `relax/optimizer/step`。开启 Qwen 专项标注的任务可沿用已有的 `[RCD]mb…`。VPP 或融合调度若无法可靠对应 microbatch，应只读取可用的上层区间。
+
+统计前后向时，在同一个 update、rank 和方向内计算主机标注区间的并集。GPU 执行时间应通过 CPU 发射事件关联到设备 kernel，再对同一设备上的执行区间取并集。裁剪过的 trace 只能统计保留窗口内的前后向。
+
+需要更小的分享文件时，可在采集完成后选取以连续前向调用为边界的一个窗口。下面选择该 rank 上从 0 起数的前两个 forward。PP 调度可能把对应的 backward 排到窗口外。
+
+```bash
+python scripts/profile/fix_trace_stacks.py rank0.pt.trace.json.gz --trim-merged \
+    --microbatch-start 0 --microbatch-count 2 --output first-two.trace.json.gz
+```
 
 **详细信息标志**：
 
 | 标志 | 作用 |
 |---|---|
+| `--profile-output-dir` | 训练 trace 的最终目录，`.pt.trace.json.gz` 直接写入其中。省略时使用 `traces/<实验名或时间戳>/train_trace/`。 |
 | `--profile-with-stack` | 在每个 trace 事件中记录 Python 调用栈。用于定位触发高开销操作的代码路径 |
 | `--profile-with-memory` | 在 trace 中跟踪 CUDA 显存分配/释放。用于发现显存尖峰 |
 | `--profile-with-flops` | 估算每个算子的 FLOPs。用于计算硬件利用率 (MFU) |

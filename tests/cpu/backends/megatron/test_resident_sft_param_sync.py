@@ -14,6 +14,7 @@ from unittest.mock import Mock
 import pytest
 
 from relax.backends.megatron.telemetry import observe_step
+from relax.backends.megatron.train_trace_ranges import train_range
 from relax.distributed.replay_manager import ReplayManager, rollout_kinds
 from relax.distributed.replay_manager.backend.megatron import reference_execution
 from relax.engine.sft.runtime import (
@@ -124,6 +125,7 @@ def test_resident_sft_preserves_hooks_across_single_step_calls(monkeypatch, enab
     monkeypatch.setitem(sys.modules, "megatron.training", SimpleNamespace(get_args=lambda: args))
     namespace = dict(
         trace_model_train=trace_model_train,
+        train_range=train_range,
         observe_step=observe_step,
         Envs=Envs,
         Timer=Timer,
