@@ -279,6 +279,13 @@ def test_separate_gpu_pools_on_one_node_use_distributed_broadcast(monkeypatch):
     assert updater.distributed_rollout_engines == [engine]
     assert not updater.rollout_engines and updater._ipc_engine is None
 
+    # Fault recovery replaces the dead Ray actor before reconnecting the group.
+    replacement, disconnect = Mock(), Mock()
+    monkeypatch.setattr(sync, "disconnect_rollout_engines_from_distributed", disconnect)
+    updater.connect_rollout_engines([replacement], None, [4], [0])
+    assert disconnect.call_args.args[3] == [replacement]
+    connect.assert_called_with(updater.args, "slime", [replacement], engine_gpu_counts=[4])
+
 
 @pytest.mark.parametrize("rank", [0, 3])
 def test_reconnect_creates_groups_once_including_placeholder_ranks(monkeypatch, rank):

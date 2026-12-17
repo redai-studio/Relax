@@ -312,6 +312,8 @@ class UpdateWeightFromTensor:
                     and mpu.get_tensor_model_parallel_rank() == 0
                     and mpu.get_pipeline_model_parallel_rank() == 0
                 )
+                # Recovery may have replaced dead actors. Clean up through the live receivers.
+                self.distributed_rollout_engines = distributed_engines
                 self.disconnect_distributed_group()
                 self._group_name = "slime"
             else:
