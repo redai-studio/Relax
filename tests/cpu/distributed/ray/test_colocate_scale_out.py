@@ -20,7 +20,10 @@ from relax.distributed.ray.rollout_scale_types import ScaleInRequest, ScaleInSta
 
 
 @pytest.fixture
-def pool():
+def pool(monkeypatch):
+    from relax.distributed.ray import rollout
+
+    monkeypatch.setattr(rollout.sglang_router, "__version__", "0.3.0")
     args = make_mock_args(colocate=True, fully_async=False, scale_in_drain_timeout=0, scale_weight_sync_precheck=False)
     baseline = make_engine_group(args=args)
     server = make_rollout_server(engine_groups=[baseline])
@@ -604,7 +607,6 @@ async def test_failed_full_still_releases_unready_pg_in_same_request(pool, monke
     claimed_pg = SimpleNamespace(id="claimed", ready=lambda: ready)
     waiting_pg = SimpleNamespace(id="waiting", ready=lambda: pending)
     monkeypatch.setattr(rollout.ray.util, "placement_group", Mock(side_effect=[claimed_pg, waiting_pg]))
-    monkeypatch.setattr(rollout.asyncio, "wait", AsyncMock(return_value=({ready}, {pending})))
     remove_pg = Mock()
     monkeypatch.setattr(rollout.ray.util, "remove_placement_group", remove_pg)
     monkeypatch.setattr(rollout.ray.util, "placement_group_table", Mock(return_value={"state": "REMOVED"}))
@@ -618,7 +620,7 @@ async def test_failed_full_still_releases_unready_pg_in_same_request(pool, monke
 
     monkeypatch.setattr(manager, "_bring_up_single_replica", finish_failed_candidate)
     try:
-        await manager.execute_scale_out(request_id)
+        await asyncio.wait_for(manager.execute_scale_out(request_id), timeout=2)
         remove_pg.assert_called_once_with(waiting_pg)
         assert manager.get_scale_out_status(request_id)["status"] == "FAILED"
     finally:
@@ -657,6 +659,17 @@ def test_incompatible_colocate_scale_out_is_rejected_before_creating_request(
     assert manager.list_all_scale_out_requests() == []
 
 
+def test_colocate_scale_out_rejects_queued_only_router(pool, monkeypatch):
+    from relax.distributed.ray import rollout
+
+    manager, _, _ = pool
+    monkeypatch.setattr(rollout.sglang_router, "__version__", "0.2.3")
+    result = manager.create_scale_out_request(num_replicas=2)
+    assert result["status"] == "CONFLICT"
+    assert "0.3.0" in result["message"]
+    assert manager.list_all_scale_out_requests() == []
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("delete_failures", [0, 2])
 async def test_cancelled_colocate_scale_out_keeps_conflict_until_pg_removal_is_confirmed(
@@ -666,11 +679,11 @@ async def test_cancelled_colocate_scale_out_keeps_conflict_until_pg_removal_is_c
 
     manager, _, _ = pool
     request_id = manager.create_scale_out_request(num_replicas=2)["request_id"]
-    pg = SimpleNamespace(id="colocate-pg")
 
-    def cancel_after_allocating_pg(*args, **kwargs):
+    async def cancel_during_pg_wait():
         assert manager.cancel_scale_out(request_id)["status"] == "CANCELLED"
-        return pg
+
+    pg = SimpleNamespace(id="colocate-pg", ready=cancel_during_pg_wait)
 
     def query_pg(group):
         assert group is pg
@@ -686,13 +699,16 @@ async def test_cancelled_colocate_scale_out_keeps_conflict_until_pg_removal_is_c
 
     query_pg_mock = Mock(side_effect=query_pg)
     delete_pg = Mock(side_effect=remove_pg)
-    monkeypatch.setattr(rollout.ray.util, "placement_group", cancel_after_allocating_pg)
+    bring_up = AsyncMock()
+    monkeypatch.setattr(manager, "_bring_up_single_replica", bring_up)
+    monkeypatch.setattr(rollout.ray.util, "placement_group", Mock(return_value=pg))
     monkeypatch.setattr(rollout.ray.util, "remove_placement_group", delete_pg)
     monkeypatch.setattr(rollout.ray.util, "placement_group_table", query_pg_mock)
     monkeypatch.setattr(rollout.asyncio, "sleep", AsyncMock())
 
     await manager.execute_scale_out(request_id)
 
+    bring_up.assert_not_awaited()
     assert delete_pg.call_count == delete_failures + 1
     assert query_pg_mock.call_count == 3
     assert manager.get_scale_out_status(request_id)["status"] == "CANCELLED"
@@ -730,37 +746,52 @@ async def test_colocate_scale_out_launches_configured_replica(
         use_rollout_indexer_replay=False,
     )
 
-    pg = SimpleNamespace(id="elastic-pg", ready=lambda: AwaitableValue(None))
-    allocate = Mock(return_value=pg)
+    second_ready = asyncio.get_running_loop().create_future()
+    allocate = Mock(
+        side_effect=[
+            SimpleNamespace(id="first", ready=lambda: AwaitableValue(None)),
+            SimpleNamespace(id="second", ready=lambda: second_ready),
+        ]
+    )
     monkeypatch.setattr(rollout.ray.util, "placement_group", allocate)
     probe = Mock()
-    probe.get_ip_and_gpu_id.remote.side_effect = [AwaitableValue(("10.0.0.1", i)) for i in range(width)]
+    probe.get_ip_and_gpu_id.remote.side_effect = [AwaitableValue(("10.0.0.1", i)) for i in range(width)] * 2
     info_actor = Mock()
     info_actor.options.return_value.remote.return_value = probe
     monkeypatch.setattr(placement_group, "InfoActor", info_actor)
     monkeypatch.setattr(rollout.ray, "kill", Mock())
 
-    engine = make_mock_engine(weight_version="4")
-    engine.init.remote.return_value = AwaitableValue(None)
+    engines = [make_mock_engine(weight_version="4") for _ in range(2)]
+    for index, engine in enumerate(engines):
+        engine._actor_id.hex.return_value = f"candidate-{index}"
+        engine.init.remote.return_value = AwaitableValue(None)
     actor = Mock()
-    actor.options.return_value.remote.return_value = engine
+    actor.options.return_value.remote.side_effect = engines
     monkeypatch.setattr(rollout.ray, "remote", lambda **kwargs: lambda cls: actor)
     waiting = asyncio.Event()
     wait_for_full = manager._colocate.wait_for_full
 
-    async def notify_waiting(*params):
-        waiting.set()
-        return await wait_for_full(*params)
+    async def notify_waiting(request, group, rollback):
+        # The second PG becomes ready while the first replica awaits the next Actor FULL.
+        if group.pg[0].id == "first":
+            second_ready.set_result(None)
+        else:
+            waiting.set()
+        return await wait_for_full(request, group, rollback)
 
     monkeypatch.setattr(manager._colocate, "wait_for_full", notify_waiting)
-    request_id = manager.create_scale_out_request(num_replicas=2)["request_id"]
+    request_id = manager.create_scale_out_request(num_replicas=3)["request_id"]
     scale_out = asyncio.create_task(manager.execute_scale_out(request_id))
     try:
         await asyncio.wait_for(waiting.wait(), 3)
         snapshot, _ = manager.acquire_colocate_full(object())
-        assert [(e, width) for e, width, _ in snapshot["receivers"]] == [(baseline.engines[0], 8), (engine, width)]
+        assert [(e, n) for e, n, _ in snapshot["receivers"]] == [
+            (baseline.engines[0], 8),
+            (engines[0], width),
+            (engines[1], width),
+        ]
         assert snapshot["shared_count"] == 1
-        assert await manager.publish_colocate_full(4, [engine._actor_id.hex()]) is None
+        assert await manager.publish_colocate_full(4, ["candidate-0", "candidate-1"]) is None
         manager.release_colocate_full()
         await asyncio.wait_for(scale_out, 3)
     finally:
@@ -784,8 +815,9 @@ async def test_colocate_scale_out_launches_configured_replica(
     assert (server_args["tp_size"], server_args["nnodes"], server_args["mem_fraction_static"]) == (width, 1, fraction)
     assert server_args["model_path"] == "/models/policy" and server_args["max_running_requests"] == 32
     assert baseline.sglang_overrides["mem_fraction_static"] == 0.6
-    assert server.engine_groups[1].engines == [engine]
-    assert manager.create_scale_out_request(num_replicas=3)["status"] == "PENDING"
+    assert server.engines == [baseline.engines[0], *engines]
+    assert manager.get_scale_out_status(request_id)["status"] == "ACTIVE"
+    assert manager.create_scale_out_request(num_replicas=4)["status"] == "PENDING"
 
 
 @pytest.mark.asyncio

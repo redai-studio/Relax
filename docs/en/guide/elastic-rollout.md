@@ -23,7 +23,7 @@
 Fully Async and Hybrid use dedicated Rollout GPUs. See [Fully Async Training Pipeline](./fully-async-training.md) and [Hybrid Training](./hybrid-training.md) for their training and weight-sync setup.
 :::
 
-Synchronous colocate scale-out requires a training Actor, `ray_native` mode, and a Relax-managed Router. Use one pool of regular SGLang engines serving the same model with PP, DP, and attention DP set to 1, DP-aware routing disabled, GPU placement derived from Ray placement groups, and automatically assigned endpoints. Use full model weights and disable fault tolerance, LoRA adapter mode, explicit expert routing, and `--use-direct-gpu-weight-sync` for scale-out.
+Synchronous colocate scale-out requires a training Actor, `ray_native` mode, and a Relax-managed Router (`sglang-router >= 0.3.0`). Use one pool of regular SGLang engines serving the same model with PP, DP, and attention DP set to 1, DP-aware routing disabled, GPU placement derived from Ray placement groups, and automatically assigned endpoints. Use full model weights and disable fault tolerance, LoRA adapter mode, explicit expert routing, and `--use-direct-gpu-weight-sync` for scale-out.
 
 For a runnable Qwen3-4B setup with Autoscaler-based scaling and external
 graceful-eviction requirements, see the
@@ -49,7 +49,7 @@ Elastic scaling is exposed via HTTP REST APIs, fully decoupled from the training
 - **Async & non-blocking**: Scaling operations execute asynchronously without blocking the training loop
 - **Idempotency**: Repeated requests with the same parameters produce consistent results, safe to retry
 - **Mutual exclusion**: Only one scale-out or scale-in operation can execute at a time, preventing resource contention
-- **Cancellation support**: In-progress scale-out requests can be cancelled at any time with automatic rollback
+- **Cancellation support**: You can cancel a scale-out request in `PENDING` or `CREATING`. In synchronous colocate mode, wait for unused placement groups to be released before submitting another scaling request.
 - **Graceful scale-in**: Traffic is drained before removing engines — in-flight requests are allowed to complete
 - **Initial engine protection**: Engines defined by startup parameters cannot be scaled in; only dynamically added engines can be removed
 
