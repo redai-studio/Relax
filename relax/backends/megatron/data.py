@@ -996,12 +996,8 @@ def get_batch(
         has_media = any(multimodal_train_inputs or ())
         media_allowed = not has_media or Envs.RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS
         # Bridge can return document-wise zigzag rows even with allgather attention.
-        use_zigzag = cp_output_is_zigzag if has_media else not allgather_cp
-        contiguous_output = (
-            allgather_cp
-            and not cp_output_is_zigzag
-            and getattr(packed_seq_params, "cp_partition_mode", None) == "contiguous"
-        )
+        use_zigzag = cp_output_is_zigzag or not allgather_cp
+        contiguous_output = not use_zigzag and getattr(packed_seq_params, "cp_partition_mode", None) == "contiguous"
 
         if cp_size == 1:
             if media_allowed:

@@ -133,7 +133,7 @@ def test_zigzag_selection_keeps_supervision_across_rank_boundaries(rank, bridge,
 
 @pytest.mark.parametrize(
     "has_image,select_mm,allgather_cp",
-    [(False, False, False), (True, False, False), (True, True, False), (True, True, True)],
+    [(False, False, False), (False, False, True), (True, False, False), (True, True, False), (True, True, True)],
 )
 def test_zigzag_batch_with_multimodal_slots(monkeypatch, has_image, select_mm, allgather_cp):
     from relax.backends.megatron import data
