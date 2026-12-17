@@ -23,7 +23,7 @@
 全异步和 Hybrid 模式的 Rollout 使用独立 GPU。训练和权重同步配置见 [全异步训练流水线](./fully-async-training.md) 和 [Hybrid 训练](./hybrid-training.md)。
 :::
 
-同步 colocate 扩容需要训练 Actor、`ray_native` 模式和由 Relax 管理的 Router。Rollout 池中的 regular SGLang engine 须服务同一个模型，PP、DP 和 Attention DP 均为 1，关闭 Router 的 DP-aware 模式，GPU 放置由 Ray placement group 决定，端点自动分配。扩容使用全量权重，需关闭容错、LoRA adapter 模式、显式 expert routing 和 `--use-direct-gpu-weight-sync`。
+同步 colocate 扩容需要训练 Actor、`ray_native` 模式和由 Relax 管理的 Router（`sglang-router >= 0.3.0`）。Rollout 池中的 regular SGLang engine 须服务同一个模型，PP、DP 和 Attention DP 均为 1，关闭 Router 的 DP-aware 模式，GPU 放置由 Ray placement group 决定，端点自动分配。扩容使用全量权重，需关闭容错、LoRA adapter 模式、显式 expert routing 和 `--use-direct-gpu-weight-sync`。
 
 如需可直接运行的 Qwen3-4B 配置，以及基于 Autoscaler 的扩缩容和外部优雅抢占
 要求，请参阅[弹性 Rollout recipe](../examples/elastic-rollout.md)。
@@ -48,7 +48,7 @@ ______________________________________________________________________
 - **异步非阻塞**：扩缩容操作异步执行，不阻塞训练主循环
 - **幂等性**：相同参数的重复请求结果一致，安全重试无副作用
 - **互斥保护**：同一时刻只允许一个扩/缩容操作执行，避免资源竞争
-- **取消支持**：进行中的扩容请求可随时取消，自动回滚已分配的资源
+- **取消支持**：可取消 `PENDING` 或 `CREATING` 状态的扩容请求。同步 colocate 模式下，需等未使用的 placement group 回收完成后再发起扩缩容
 - **优雅缩容**：缩容时先停止流量分配，等待在途请求处理完成，再释放资源
 - **初始引擎保护**：由启动参数定义的初始引擎不可被缩容，只能缩容动态扩容的引擎
 

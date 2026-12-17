@@ -1620,7 +1620,8 @@ class RolloutManager(ReloadableMixin):
 
         elastic_config = getattr(self.args, "rollout_elastic_config", None) or {}
         return (
-            elastic_config.get("engine_config", {}).get("attn_dp_size", 1) == 1
+            parse(sglang_router.__version__) >= parse("0.3.0")
+            and elastic_config.get("engine_config", {}).get("attn_dp_size", 1) == 1
             and getattr(self.args, "train_backend", "megatron") == "megatron"
             and not is_offline_mode(self.args)
             and not getattr(self.args, "debug_rollout_only", False)
@@ -2362,8 +2363,9 @@ class RolloutManager(ReloadableMixin):
                 "message": (
                     "Colocate scale-out requires a training Actor and Ray-native Megatron/SGLang with "
                     "regular engines serving one model with SGLang PP=DP=1 and attention DP=1, PG-derived placement, "
-                    "automatically assigned endpoints, a Relax-managed Router without DP-aware routing, and FULL weights "
-                    "(without adapter mode, explicit expert routing, --use-fault-tolerance, or --use-direct-gpu-weight-sync)"
+                    "automatically assigned endpoints, a Relax-managed Router >= 0.3.0 without DP-aware routing, "
+                    "and FULL weights (without adapter mode, explicit expert routing, --use-fault-tolerance, "
+                    "or --use-direct-gpu-weight-sync)"
                 ),
             }
 
@@ -2580,7 +2582,9 @@ class RolloutManager(ReloadableMixin):
             return
 
         per_replica_pgs = []
-        removal_submitted: set[ray.PlacementGroupID] | None = set() if is_sync_colocate(self.args) else None
+        colocate = is_sync_colocate(self.args)
+        launches: dict[asyncio.Task, tuple[int, int]] = {}
+        removal_submitted: set[ray.PlacementGroupID] | None = set() if colocate else None
 
         def try_remove_replica_pg(idx: int) -> None:
             pg = per_replica_pgs[idx]
@@ -2638,8 +2642,6 @@ class RolloutManager(ReloadableMixin):
 
             start_time = time.monotonic()
             poll_interval = 5.0
-            # Track which replicas are still pending PG readiness
-            pending_indices = set(range(request.num_replicas))
             succeeded_engine_ids: list[str] = []
             failed_replica_ids: list[str] = []
             # Aggregated per-replica root-cause reasons for failed replicas so the
@@ -2650,125 +2652,92 @@ class RolloutManager(ReloadableMixin):
 
             logger.info(f"[ScaleOut] Next monotonic engine rank: {self._next_engine_rank}")
 
-            # Phase A: Wait for PGs to become ready, with incremental processing
-            while pending_indices:
-                if removal_submitted is not None and self._colocate.disposing:
-                    break
-                elapsed = time.monotonic() - start_time
-                remaining = request.timeout_secs - elapsed
+            async def _wait_for_pg(pg: Any) -> None:
+                await pg.ready()
 
-                if remaining <= 0:
-                    break
-
-                # Check for cancellation
-                if request.status == ScaleOutStatus.CANCELLED:
-                    logger.info(f"[ScaleOut] Request {request.request_id} cancelled during PG wait")
-                    for idx in pending_indices:
+            # A colocate replica can wait for Actor FULL long after its PG is ready.
+            # Keep accepting other PGs so they can join the same FULL snapshot.
+            pending = {idx: asyncio.create_task(_wait_for_pg(pg)) for idx, pg in enumerate(per_replica_pgs)}
+            while pending or launches:
+                remaining = request.timeout_secs - (time.monotonic() - start_time)
+                if pending and (remaining <= 0 or request.is_terminal() or (colocate and self._colocate.disposing)):
+                    for idx, waiter in pending.items():
+                        waiter.cancel()
+                        if not request.is_terminal():
+                            logger.warning(f"[ScaleOut] Replica {idx} timed out waiting for resources")
+                            failed_replica_ids.append(f"replica_{idx}")
+                            failure_reasons.append(ScaleOutFailure(ScaleOutFailureCategory.PROVISION_TIMEOUT))
                         try_remove_replica_pg(idx)
-                    # Keep already-succeeded replicas (don't roll back)
-                    break
+                    pending.clear()
 
-                # Check readiness of all pending PGs concurrently
-                newly_ready = []
-                check_futures = {}
-                for idx in list(pending_indices):
-                    fut = asyncio.ensure_future(per_replica_pgs[idx].ready())
-                    check_futures[idx] = fut
-
-                done_set, _ = await asyncio.wait(
-                    check_futures.values(),
-                    timeout=min(poll_interval, remaining),
-                )
-
-                for idx, fut in check_futures.items():
-                    if fut in done_set and not fut.cancelled():
+                if pending and (colocate or not launches):
+                    done, _ = await asyncio.wait(
+                        [*pending.values(), *launches],
+                        timeout=min(poll_interval, remaining),
+                        return_when=asyncio.FIRST_COMPLETED if colocate else asyncio.ALL_COMPLETED,
+                    )
+                    if request.is_terminal() or (colocate and self._colocate.disposing):
+                        continue
+                    if not done:
+                        logger.info(f"[ScaleOut] Waiting for {len(pending)} PGs")
+                    for idx, waiter in list(pending.items()):
+                        if waiter not in done:
+                            continue
+                        del pending[idx]
                         try:
-                            fut.result()  # Raise if PG creation itself failed
-                            newly_ready.append(idx)
-                        except Exception as e:
+                            waiter.result()
+                        except (Exception, asyncio.CancelledError) as e:
                             logger.warning(f"[ScaleOut] PG for replica {idx} failed: {e}")
-                            pending_indices.discard(idx)
                             failed_replica_ids.append(f"replica_{idx}")
                             failure_reasons.append(ScaleOutFailure(ScaleOutFailureCategory.PROVISION_FAILED))
                             try_remove_replica_pg(idx)
-
-                if newly_ready:
-                    logger.info(f"[ScaleOut] {len(newly_ready)} PGs became ready: indices={newly_ready}")
-
-                # Process all newly-ready replicas concurrently through the full pipeline.
-                # Pre-allocate engine offsets so each coroutine gets a unique rank_offset
-                # without racing on srv.engine_groups mutations.
-                if newly_ready:
-                    replica_offsets = {
-                        idx: self._reserve_engine_ranks(
-                            actors_per_replica,
-                            alignment=actors_per_replica,
-                        )
-                        for idx in newly_ready
-                    }
-
-                    async def _bring_up_one(idx: int) -> tuple[int, bool, "ScaleOutFailure | None", int]:
-                        if removal_submitted is not None and not self._colocate.begin_replica(per_replica_pgs[idx].id):
-                            return (idx, False, None, replica_offsets[idx])
-                        r = await self._bring_up_single_replica(
-                            request=request,
-                            srv=srv,
-                            pg=per_replica_pgs[idx],
-                            replica_idx=idx,
-                            num_gpus=gpus_per_engine,
-                            gpus_per_engine=gpus_per_engine,
-                            engine_offset=replica_offsets[idx],
-                            sort_key=sort_key,
-                            InfoActor=InfoActor,
-                            engine_config=elastic_config.get("engine_config", {}),
-                        )
-                        return (idx, r.success, r.reason, replica_offsets[idx])
-
-                    results = await asyncio.gather(
-                        *[_bring_up_one(idx) for idx in newly_ready],
-                        return_exceptions=True,
-                    )
-
-                    for i, result in enumerate(results):
-                        replica_idx_for_result = newly_ready[i]
-                        pending_indices.discard(replica_idx_for_result)
-                        if isinstance(result, BaseException):
-                            # Should not normally happen since _bring_up_single_replica
-                            # catches exceptions internally, but handle defensively.
-                            logger.exception(f"[ScaleOut] Unexpected exception during parallel bring-up: {result}")
-                            failed_replica_ids.append(f"replica_{replica_idx_for_result}")
-                            failure_reasons.append(ScaleOutFailure(ScaleOutFailureCategory.ENGINE_INIT_FAILED))
-                            try_remove_replica_pg(replica_idx_for_result)
                             continue
-                        idx, success, reason, engine_offset = result
-                        if success:
-                            engine_id = f"engine_{engine_offset}"
-                            succeeded_engine_ids.append(engine_id)
-                            logger.info(f"[ScaleOut] ✅ Replica {idx} successfully brought up as {engine_id}")
-                        else:
-                            failed_replica_ids.append(f"replica_{idx}")
-                            if reason:
-                                failure_reasons.append(reason)
-                            logger.warning(f"[ScaleOut] ❌ Replica {idx} failed during bring-up: {reason}")
+
+                        pg = per_replica_pgs[idx]
+                        if colocate and not self._colocate.begin_replica(pg.id):
                             try_remove_replica_pg(idx)
-
-                if not newly_ready and pending_indices:
-                    elapsed_now = time.monotonic() - start_time
-                    remaining_now = request.timeout_secs - elapsed_now
-                    if remaining_now > 0:
-                        logger.info(
-                            f"[ScaleOut] Waiting for {len(pending_indices)} PGs "
-                            f"(elapsed={elapsed_now:.0f}s, remaining={remaining_now:.0f}s)"
+                            continue
+                        engine_offset = self._reserve_engine_ranks(actors_per_replica, alignment=actors_per_replica)
+                        task = asyncio.create_task(
+                            self._bring_up_single_replica(
+                                request=request,
+                                srv=srv,
+                                pg=pg,
+                                replica_idx=idx,
+                                num_gpus=gpus_per_engine,
+                                gpus_per_engine=gpus_per_engine,
+                                engine_offset=engine_offset,
+                                sort_key=sort_key,
+                                InfoActor=InfoActor,
+                                engine_config=elastic_config.get("engine_config", {}),
+                            )
                         )
+                        launches[task] = (idx, engine_offset)
+                elif launches:
+                    # Preserve fully async batching. Never interrupt a claimed FULL on PG timeout.
+                    await asyncio.gather(*launches, return_exceptions=True)
 
-            # Phase B: Handle remaining pending PGs (timed out)
-            for idx in list(pending_indices):
-                logger.warning(f"[ScaleOut] Replica {idx} timed out waiting for resources")
-                failed_replica_ids.append(f"replica_{idx}")
-                failure_reasons.append(ScaleOutFailure(ScaleOutFailureCategory.PROVISION_TIMEOUT))
-                try_remove_replica_pg(idx)
+                for task in list(launches):
+                    if not task.done():
+                        continue
+                    idx, engine_offset = launches.pop(task)
+                    try:
+                        result = task.result()
+                    except (Exception, asyncio.CancelledError):
+                        logger.exception(f"[ScaleOut] Unexpected exception during bring-up of replica {idx}")
+                        result = ScaleResult(False, ScaleOutFailure(ScaleOutFailureCategory.ENGINE_INIT_FAILED))
+                    if result.success:
+                        engine_id = f"engine_{engine_offset}"
+                        succeeded_engine_ids.append(engine_id)
+                        logger.info(f"[ScaleOut] ✅ Replica {idx} successfully brought up as {engine_id}")
+                    else:
+                        failed_replica_ids.append(f"replica_{idx}")
+                        if result.reason:
+                            failure_reasons.append(result.reason)
+                        logger.warning(f"[ScaleOut] ❌ Replica {idx} failed during bring-up: {result.reason}")
+                        try_remove_replica_pg(idx)
 
-            # Phase C: Determine final status
+            # Step 4: Determine final status
             if removal_submitted is not None:
                 await self._colocate.confirm_unused_pgs(srv, per_replica_pgs, removal_submitted)
             with self._engine_lifecycle_lock:
@@ -2778,6 +2747,8 @@ class RolloutManager(ReloadableMixin):
                     )
 
         except Exception as e:
+            if launches:
+                await asyncio.gather(*launches, return_exceptions=True)
             if removal_submitted is not None:
                 await self._colocate.confirm_unused_pgs(srv, per_replica_pgs, removal_submitted)
             # Surface only the exception type, never its args (may leak); full exc logged below.
@@ -2905,8 +2876,8 @@ class RolloutManager(ReloadableMixin):
                 skip_router_registration=True,  # Will be done in _finalize_engine_group_registration
             )
 
-            # Step 3: Start engines
-            if is_sync_colocate(self.args) and self._colocate.disposing:
+            # Cancellation can arrive while the topology probes are running.
+            if is_sync_colocate(self.args) and (request.is_terminal() or self._colocate.disposing):
                 return ScaleResult(False, ScaleOutFailure(ScaleOutFailureCategory.PROVISION_TIMEOUT))
             init_handles, self._port_cursors = new_group.start_engines(self._port_cursors)
             if not init_handles:
