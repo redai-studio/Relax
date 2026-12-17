@@ -61,6 +61,7 @@ class ColocateScaleOut:
         self.failure: str | None = None
         self.shutdown_pgs: set[ray.PlacementGroupID] = set()
         self.retained_pgs: set[ray.PlacementGroupID] = set()
+        self.rollbacks: dict[ray.PlacementGroupID, tuple["EngineGroup", asyncio.Task]] = {}
         self.pending_pgs: dict[ray.PlacementGroupID, Any] = {}
         self.initializing_pgs: set[ray.PlacementGroupID] = set()
 
@@ -187,7 +188,9 @@ class ColocateScaleOut:
         # may already contain engines, so it cannot be removed as a raw PG.
         while True:
             with self.lock:
-                if not self.initializing_pgs:
+                # A request can hand off rollback after the first shutdown snapshot.
+                retry = [g for pg_id, (g, _) in self.rollbacks.items() if pg_id in self.retained_pgs]
+                if not retry and not self.initializing_pgs:
                     if self.retained_pgs:
                         raise RuntimeError(
                             "Could not confirm cleanup of all colocate engines; their PGs were retained"
@@ -195,7 +198,24 @@ class ColocateScaleOut:
                     return
                 if time.monotonic() >= dispose_deadline:
                     raise RuntimeError("Could not confirm cleanup of initializing colocate PGs")
-            time.sleep(0.2)
+            if not retry:
+                time.sleep(0.2)
+                continue
+            unconfirmed = shutdown_all_engines(
+                timeout=max(0.0, dispose_deadline - time.monotonic()),
+                extra_groups=retry,
+                only_extra=True,
+                confirm_dynamic=True,
+            )
+            with self.lock:
+                for group in retry:
+                    pg = group.pg[0]
+                    if pg.id not in unconfirmed:
+                        self.retained_pgs.discard(pg.id)
+                        self.submit_pg_removal(pg, self.shutdown_pgs)
+                        self.rollbacks.pop(pg.id, None)
+                if unconfirmed & self.retained_pgs:
+                    raise RuntimeError("Could not confirm shutdown of rolled-back colocate engines")
 
     def acquire_full(
         self,
@@ -534,6 +554,37 @@ class ColocateScaleOut:
             with self.lock:
                 self.candidates.pop(group.rank_offset, None)
 
+    async def rollback_group(self, group: "EngineGroup") -> None:
+        # init() may own the default actor thread. Independent receivers skip DCS.
+        async def stop(engine):
+            await engine.shutdown.options(concurrency_group="colocate_shutdown").remote(wait_for_exit=5.0)
+
+        replies = asyncio.gather(*(stop(e) for e in group.all_engines if e is not None), return_exceptions=True)
+        done, _ = await asyncio.wait({replies}, timeout=_COLOCATE_SHUTDOWN_RESERVE)
+        if done and not any(isinstance(reply, BaseException) for reply in replies.result()):
+            return
+
+        # Keep both the in-flight RPCs and the group for a final retry in dispose().
+        pg = group.pg[0]
+        with self.lock:
+            self.retained_pgs.add(pg.id)
+            self.initializing_pgs.discard(pg.id)
+            self.rollbacks[pg.id] = (group, asyncio.create_task(self._finish_rollback(pg, replies)))
+        logger.warning("[ScaleOut] Retaining PG %s until server exit is confirmed", pg.id)
+
+    async def _finish_rollback(self, pg: Any, replies: asyncio.Future) -> None:
+        if any(isinstance(reply, BaseException) for reply in await replies):
+            logger.error("[ScaleOut] Shutdown failed for PG %s; will retry at disposal", pg.id)
+            return
+        with self.lock:
+            if pg.id not in self.rollbacks:
+                return  # dispose already confirmed exit and removed this PG.
+            self.retained_pgs.discard(pg.id)
+            self.initializing_pgs.add(pg.id)
+        await self._confirm_removals({pg.id: pg}, self.shutdown_pgs)
+        with self.lock:
+            self.rollbacks.pop(pg.id, None)
+
     async def disconnect_group_for_removal(self, engine_ids: set[str], timeout: float) -> None:
         with self.lock:
             current = self.remote_group
@@ -559,6 +610,7 @@ class ColocateScaleOut:
         with self.lock:
             return (
                 pg_id in self.retained_pgs
+                or pg_id in self.rollbacks
                 or pg_id in self.shutdown_pgs
                 or any(
                     candidate.prechecking
@@ -608,8 +660,12 @@ class ColocateScaleOut:
                 for pg in pgs
                 if pg.id not in published
                 and pg.id not in self.retained_pgs
+                and pg.id not in self.rollbacks
                 and (pg.id in self.initializing_pgs or not self.owns_pg_cleanup(pg.id))
             }
+        await self._confirm_removals(remaining, removal_submitted)
+
+    async def _confirm_removals(self, remaining: dict, removal_submitted: set[ray.PlacementGroupID]) -> None:
         # Keep the scale-out request in charge until Ray confirms release.
         while remaining:
             retry_delay = 0.2

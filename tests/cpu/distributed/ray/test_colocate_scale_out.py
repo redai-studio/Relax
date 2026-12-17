@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import asyncio
+import threading
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call
@@ -851,14 +852,23 @@ async def test_colocate_scale_out_launches_configured_replica(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stage", ["topology", "init", "health"])
-async def test_cancel_colocate_replica_during_startup(pool, monkeypatch, stage):
-    from relax.distributed.ray import placement_group, rollout
+@pytest.mark.parametrize("stage", ["topology", "timeout", "ports", "init", "health", "late_exit"])
+async def test_cancel_colocate_replica_during_startup(pool, patch_ray_get, monkeypatch, stage):
+    from relax.distributed.ray import colocate_scale_out, placement_group, rollout
 
     manager, server, baseline = pool
     pg = SimpleNamespace(id="starting", ready=lambda: AwaitableValue(None))
     monkeypatch.setattr(rollout.ray.util, "placement_group", Mock(return_value=pg))
-    monkeypatch.setattr(rollout.ray.util, "placement_group_table", Mock(return_value={"state": "REMOVED"}))
+    removed = asyncio.Event()
+
+    def confirm_release(_pg):
+        if stage == "late_exit" and table.call_count == 1:
+            raise RaySystemError("GCS query failed")
+        removed.set()
+        return {"state": "REMOVED"}
+
+    table = Mock(side_effect=confirm_release)
+    monkeypatch.setattr(rollout.ray.util, "placement_group_table", table)
     remove = Mock()
     monkeypatch.setattr(rollout.ray.util, "remove_placement_group", remove)
     monkeypatch.setattr(rollout.ray, "kill", Mock())
@@ -871,7 +881,7 @@ async def test_cancel_colocate_replica_during_startup(pool, monkeypatch, stage):
 
     probe = Mock()
     probe.get_ip_and_gpu_id.remote.side_effect = [
-        stall() if stage == "topology" else AwaitableValue(("worker", 0)),
+        stall() if stage in ("topology", "timeout") else AwaitableValue(("worker", 0)),
         AwaitableValue(("worker", 1)),
     ]
     info_actor = Mock()
@@ -884,30 +894,86 @@ async def test_cancel_colocate_replica_during_startup(pool, monkeypatch, stage):
         await stopped.wait()
 
     engine.shutdown.options.return_value.remote.side_effect = shutdown
+    actor = Mock()
+    actor.options.return_value.remote.return_value = engine
+    monkeypatch.setattr(rollout.ray, "remote", lambda **kwargs: lambda cls: actor)
+    engine.init.remote.return_value = AwaitableValue(None)
+    loop = asyncio.get_running_loop()
+    release_port = threading.Event()
+
+    def blocked_port():
+        loop.call_soon_threadsafe(started.set)
+        assert release_port.wait(3)
+        return AwaitableValue(("worker", 15000))
+
+    if stage == "ports":
+        engine._get_current_node_ip_and_free_port.remote.side_effect = blocked_port
     if stage == "health":
         engine.health_generate.remote.side_effect = stall
+    if stage in ("init", "late_exit"):
+        engine.init.remote.side_effect = stall
+    if stage == "late_exit":
+        monkeypatch.setattr(colocate_scale_out, "_COLOCATE_SHUTDOWN_RESERVE", 0.01)
 
-    def start(group, cursors):
-        group.all_engines = [engine]
-        return [stall() if stage == "init" else AwaitableValue(None)], cursors
-
-    monkeypatch.setattr(rollout.EngineGroup, "start_engines", start)
     request_id = manager.create_scale_out_request(num_replicas=2)["request_id"]
     task = asyncio.create_task(manager.execute_scale_out(request_id))
     try:
         await asyncio.wait_for(started.wait(), 2)
-        assert manager.cancel_scale_out(request_id)["status"] == "CANCELLED"
-        if stage != "topology":
+        if stage == "timeout":
+            manager._scale_out_requests[request_id].created_at -= manager.args.scale_out_timeout + 1
+        else:
+            assert manager.cancel_scale_out(request_id)["status"] == "CANCELLED"
+        if stage in ("init", "health", "late_exit"):
             await asyncio.wait_for(stopping.wait(), 2)
+            if stage == "late_exit":
+                await asyncio.wait_for(task, 2)
+                assert manager.create_scale_out_request(num_replicas=2)["status"] == "CONFLICT"
             remove.assert_not_called()
             stopped.set()
         await asyncio.wait_for(task, 2)
+        await asyncio.wait_for(removed.wait(), 2)
+        if stage == "timeout":
+            assert manager.get_scale_out_status(request_id)["status"] == "FAILED"
+        if stage == "ports":
+            rollout.ray.kill.assert_any_call(engine)
+            engine.init.remote.assert_not_called()
         remove.assert_called_once_with(pg)
         assert server.engine_groups == [baseline]
         assert manager.create_scale_out_request(num_replicas=2)["status"] == "PENDING"
     finally:
+        release_port.set()
+        stopped.set()
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+def test_scale_in_retries_unconfirmed_colocate_shutdown_before_freeing_pg(pool, monkeypatch):
+    from relax.distributed.ray import rollout
+
+    manager, server, baseline = pool
+    group = make_engine_group(args=manager.args, is_scaled_out=True, rank_offset=1)
+    pg = SimpleNamespace(id="scaled")
+    group.pg = (pg, [0, 1], [4, 5])
+    server.engine_groups.append(group)
+    engine = group.engines[0]
+    engine.shutdown.options.return_value.remote.side_effect = [TimeoutError(), AwaitableValue(None)]
+    remove = Mock()
+    monkeypatch.setattr(rollout.ray.util, "remove_placement_group", remove)
+    monkeypatch.setattr(rollout.ray, "kill", Mock())
+    request = ScaleInRequest("scale-in", ScaleInStatus.PENDING, num_replicas=1)
+    asyncio.run(manager._scale_in(request))
+
+    assert request.status is ScaleInStatus.FAILED
+    assert request.failed_engines == ["group_1_engine_0"]
+    assert group.engines == [engine]
+    rollout.ray.kill.assert_not_called()
+    remove.assert_not_called()
+    assert manager.create_scale_out_request(num_replicas=3)["status"] == "CONFLICT"
+    manager._check_and_handle_evictions()
+    engine.shutdown.options.assert_called_with(concurrency_group="colocate_shutdown")
+    engine.shutdown.options.return_value.remote.assert_called_with(wait_for_exit=5.0)
+    remove.assert_called_once_with(pg)
+    assert server.engine_groups == [baseline]
 
 
 @pytest.mark.asyncio
@@ -941,6 +1007,7 @@ async def test_scale_in_waits_for_actor_admission_within_request_budget(pool, mo
     manager.args.rollout_num_gpus_per_engine = baseline.num_gpus_per_engine = 8
     dynamic = make_engine_group(args=manager.args, num_gpus_per_engine=4, is_scaled_out=True, rank_offset=2)
     server.engine_groups.append(dynamic)
+    dynamic.engines[0].shutdown.options.return_value.remote.return_value = AwaitableValue(None)
     manager._colocate.remote_group = ("old-group", (dynamic.engines[0]._actor_id.hex(),))
     manager._colocate.source = Mock()
     manager._training_weight_updating = True
