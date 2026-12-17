@@ -104,8 +104,6 @@ SGLANG_ARGS=(
     --sglang-json-model-override-args '{"moe_router_dtype":"float32"}'
     --sglang-dtype bfloat16
     --sglang-mem-fraction-static 0.85
-    --sglang-disable-decode-cuda-graph
-    --sglang-disable-prefill-cuda-graph
 )
 
 TRAIN_CMD=(
