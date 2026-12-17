@@ -261,12 +261,20 @@ def test_colocate_shutdown_owns_server_during_health_wait(monkeypatch, sglang_en
     monkeypatch.setattr(module, "kill_process_tree", kill)
     monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", False, raising=False)
     monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
-    monkeypatch.setattr(module, "_wait_server_healthy", lambda **kwargs: engine.shutdown(wait_for_exit=2))
+
+    def stop_during_wait(*, is_process_alive, **kwargs):
+        process.is_alive.return_value = True
+        assert is_process_alive()
+        engine.shutdown(wait_for_exit=2)
+        assert not is_process_alive()
+
+    monkeypatch.setattr(module, "_wait_server_healthy", stop_during_wait)
 
     module.launch_server_process(Mock(node_rank=0), start_process=engine._start_colocate_process)
 
     process.start.assert_called_once()
     kill.assert_called_once_with(123, wait_timeout=2)
+    assert engine.process is None
 
 
 @pytest.mark.parametrize("node_rank", [0, 1])

@@ -456,7 +456,10 @@ def _resolve_external_model_arch(package_name):
 
 
 def launch_server_process(
-    server_args: ServerArgs, *, reference_publication: bool = False, start_process: Callable | None = None
+    server_args: ServerArgs,
+    *,
+    reference_publication: bool = False,
+    start_process: Callable[[multiprocessing.Process], Callable[[], bool]] | None = None,
 ) -> multiprocessing.Process:
     multiprocessing.set_start_method("spawn", force=True)
 
@@ -477,8 +480,9 @@ def launch_server_process(
     )
     if start_process is None:
         p.start()
+        is_alive = p.is_alive
     else:
-        start_process(p)
+        is_alive = start_process(p)
 
     if server_args.node_rank != 0:
         return p
@@ -486,7 +490,7 @@ def launch_server_process(
     _wait_server_healthy(
         base_url=server_args.url(),
         api_key=getattr(server_args, "admin_api_key", None) or server_args.api_key,
-        is_process_alive=lambda: p.is_alive(),
+        is_process_alive=is_alive,
     )
 
     return p
@@ -913,7 +917,7 @@ class SGLangEngine(RayActor):
                 if getattr(utils, "is_mnnvl_fabric_device", lambda: False)():
                     cumem = "1"
             self._colocate_probe_cumem = "0" if cumem is None else cumem
-            self.process = launch_server_process(
+            launch_server_process(
                 server_args, reference_publication=reference_publication, start_process=self._start_colocate_process
             )
         else:
@@ -926,13 +930,15 @@ class SGLangEngine(RayActor):
             if getattr(self, "_require_router_registration", False) and self.node_rank == 0 and not registered:
                 raise RuntimeError("Required PD router registration failed")
 
-    def _start_colocate_process(self, process: multiprocessing.Process) -> None:
+    def _start_colocate_process(self, process: multiprocessing.Process) -> Callable[[], bool]:
         # The shutdown concurrency group must see the PID before the health wait.
         with self._launch_lock:
             if self._shutdown_started:
                 raise RuntimeError("Colocate replica shut down before server launch")
             process.start()
             self.process = process
+        # psutil can reap the child before multiprocessing observes its exit.
+        return lambda: not self._shutdown_started and process.is_alive()
 
     def _make_request(self, endpoint: str, payload: dict | None = None, timeout: float | None = None):
         """Make a POST request to the specified endpoint with the given
@@ -1328,6 +1334,7 @@ class SGLangEngine(RayActor):
                     kill_process_tree(process.pid)
                 else:
                     kill_process_tree(process.pid, wait_timeout=wait_for_exit)
+                    self.process = None
 
     def shutdown_for_recovery(self, timeout: float = 15.0) -> None:
         """Confirm the still-observable local server tree exits after
