@@ -986,7 +986,7 @@ def get_batch(
                 and not (use_dynamic_context_parallel or mtp_enabled or replay_mm)
                 and (not has_media or Envs.RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS)
             ):
-                prepare_selective_logits_contiguous(batch, cp_size, cp_rank, masks_aligned=packed_on_cpu)
+                prepare_selective_logits_contiguous(batch, cp_rank, masks_aligned=packed_on_cpu)
         elif global_packed_thd_cp or not (has_media or replay_mm or allgather_cp):
             prepare_selective_logits_zigzag(batch, args, cp_size, cp_rank, masks_aligned=packed_on_cpu)
 

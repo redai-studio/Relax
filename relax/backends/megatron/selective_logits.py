@@ -93,7 +93,7 @@ def prepare_selective_logits_from_cpu_masks(batch: dict, args: Namespace) -> Non
     packed.relax_sft_selective_full_rows = full_mask.shape[1]
 
 
-def prepare_selective_logits_contiguous(batch: dict, cp_size: int, cp_rank: int, *, masks_aligned: bool) -> None:
+def prepare_selective_logits_contiguous(batch: dict, cp_rank: int, *, masks_aligned: bool) -> None:
     """Select local predictor rows before allgather CP redistributes the
     loss."""
     masks = batch["loss_masks"] if masks_aligned else batch.get("selective_loss_masks_cpu")
@@ -126,7 +126,6 @@ def prepare_selective_logits_contiguous(batch: dict, cp_size: int, cp_rank: int,
         main_rows.append((stop - start, indices + skip if skip else indices))
 
     batch["selective_logit_rows"] = main_rows
-    batch["selective_logit_rows_cp_size"] = cp_size
 
 
 def prepare_selective_logits_zigzag(

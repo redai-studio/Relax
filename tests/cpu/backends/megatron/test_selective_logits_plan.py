@@ -348,7 +348,7 @@ def test_contiguous_selection_tracks_predictors_across_cp_and_document_boundarie
         # above already aligns them. Both must match the actual loss slices.
         rebuilt = dict(batch, selective_loss_masks_cpu=rollout["loss_masks"])
         rebuilt.pop("selective_logit_rows")
-        prepare_selective_logits_contiguous(rebuilt, 4, rank, masks_aligned=False)
+        prepare_selective_logits_contiguous(rebuilt, rank, masks_aligned=False)
         hidden = torch.arange(16, dtype=torch.float32).chunk(4)[rank][None, :, None]
         responses = list(
             get_responses(
@@ -361,7 +361,6 @@ def test_contiguous_selection_tracks_predictors_across_cp_and_document_boundarie
             )
         )
         for plan in (batch, rebuilt):
-            assert plan["selective_logit_rows_cp_size"] == 4
             selected = []
             for (rows, targets), (size, indices) in zip(responses, plan["selective_logit_rows"], strict=True):
                 assert size == targets.numel()
