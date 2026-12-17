@@ -3915,7 +3915,7 @@ def _validate_reinforce_plus_plus_args(args, is_offline: bool) -> None:
         raise ValueError(f"--advantage-estimator {estimator} currently requires --colocate.")
     if getattr(args, "context_parallel_size", 1) != 1:
         raise ValueError(f"--advantage-estimator {estimator} currently requires --context-parallel-size 1.")
-    if getattr(args, "calculate_per_token_loss", False):
+    if args.calculate_per_token_loss:
         raise ValueError(
             f"--advantage-estimator {estimator} uses response-mean loss reduction; "
             "--calculate-per-token-loss is not supported."

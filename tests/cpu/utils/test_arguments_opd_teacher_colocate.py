@@ -88,6 +88,7 @@ def _opd_args() -> SimpleNamespace:
         custom_rm_path=None,
         ref_update_interval=None,
         loss_type="grpo",
+        calculate_per_token_loss=False,
         lora_rank=0,
         lora_target_modules=None,
         lora_scope="all",

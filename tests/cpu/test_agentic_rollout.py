@@ -666,6 +666,8 @@ async def test_prepare_gate_defers_unstarted_groups_and_adhoc_refills_current_ga
     runtime = RuntimeDomain(
         Namespace(
             use_opd=False,
+            agent_env=[],
+            train_backend="megatron",
             rollout_global_dataset=False,
             agentic_runtime_groups=None,
             agentic_prepare_groups=16,
@@ -722,6 +724,8 @@ async def test_cancelled_group_export_releases_shard_ownership(monkeypatch):
     runtime = RuntimeDomain(
         Namespace(
             use_opd=False,
+            agent_env=[],
+            train_backend="megatron",
             rollout_global_dataset=False,
             agentic_runtime_groups=None,
             agentic_prepare_groups=16,
@@ -1108,6 +1112,7 @@ def _backend_adapter() -> SGLangBackendAdapter:
     adapter = object.__new__(SGLangBackendAdapter)
     adapter._args = SimpleNamespace(
         advantage_estimator="grpo",
+        train_backend="megatron",
         sglang_router_ip="10.0.0.1",
         sglang_router_port=8000,
         use_rollout_routing_replay=False,
@@ -1922,7 +1927,7 @@ async def test_runtime_router_publication_waits_for_every_owner(fails) -> None:
         for i in range(3)
     ]
     runtime = RuntimeDomain(
-        Namespace(use_opd=False, rollout_engine_init_timeout=1.0),
+        Namespace(use_opd=False, agent_env=[], train_backend="megatron", rollout_engine_init_timeout=1.0),
         "train",
         [SimpleNamespace(handle=handle) for handle in handles[:2]],
         concurrency=1,
@@ -1966,7 +1971,7 @@ def test_agentic_ingress_keeps_requested_port_while_deferring_router(monkeypatch
     monkeypatch.setattr(service.serve, "run", MagicMock())
     monkeypatch.setattr(service, "_DEPLOYED_ADMISSION_COORDINATOR", None)
     monkeypatch.setattr(service, "_DEPLOYED_SESSION_SHARDS", None)
-    args = Namespace(sglang_router_ip=None, sglang_router_port=3131)
+    args = Namespace(sglang_router_ip=None, sglang_router_port=3131, train_backend="megatron")
 
     service.deploy_agentic_chat_api_services(config=args, runtime_env={})
 
@@ -4060,7 +4065,9 @@ async def test_managed_prepare_gate_does_not_bind_and_failed_fleet_injection_clo
     handles = [SimpleNamespace(set_lora_runtime=remote(AsyncMock()), shutdown=remote(AsyncMock())) for _ in range(2)]
     handles[1].set_lora_runtime.remote.side_effect = RuntimeError("failed injection")
     bindings = [SimpleNamespace(actor_name=f"shard-{i}", handle=handle) for i, handle in enumerate(handles)]
-    domain = RuntimeDomain(Namespace(use_opd=False), "train", bindings, concurrency=1)
+    domain = RuntimeDomain(
+        Namespace(use_opd=False, agent_env=[], train_backend="megatron"), "train", bindings, concurrency=1
+    )
     with pytest.raises(RuntimeError, match="failed to configure"):
         await domain.bind_lora_runtime(object())
     for handle in handles:

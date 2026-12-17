@@ -50,7 +50,12 @@ def test_session_export_compacts_incrementally_before_publishing(observe, failur
         logprob_delta=[-0.1, -0.2],
     )
     shard = object.__new__(AgenticSessionShard.__ray_metadata__.modified_class)
-    shard.args = NS(use_rollout_routing_replay=failure == "routing", num_layers=1, moe_router_topk=1)
+    shard.args = NS(
+        use_rollout_routing_replay=failure == "routing",
+        num_layers=1,
+        moe_router_topk=1,
+        train_backend="megatron",
+    )
     tokenizer = NS(decode=lambda ids, **kwargs: bytes(ids).decode())
     shard._generation_backend = NS(tokenizer=tokenizer, compiler=NS(apply_chat_template_kwargs={}))
     live_samples, payloads, recorded = [], [], []
@@ -182,6 +187,8 @@ def args(tmp_path):
         dump_agentic_obs_media=False,
         agentic_obs_train_generation_id="generation",
         reward_key=None,
+        n_samples_per_prompt=1,
+        advantage_estimator="grpo",
         rollout_temperature=1.0,
         rollout_top_p=1.0,
         rollout_top_k=-1,

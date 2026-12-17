@@ -120,11 +120,10 @@ def shard_p2p_admission_reason(
 ) -> str | None:
     """Return None when Shard P2P weight sync is admitted, else a short
     rejection reason."""
-    if not getattr(args, "use_shard_p2p_weight_sync", False):
+    if not args.use_shard_p2p_weight_sync:
         return "disabled"
-    train_backend = getattr(args, "train_backend", None)
-    if train_backend is not None and train_backend != "megatron":
-        return f"unsupported train_backend={train_backend!r}"
+    if args.train_backend != "megatron":
+        return f"unsupported train_backend={args.train_backend!r}"
     if accelerator_type is None:
         from relax.utils import device as device_utils
 

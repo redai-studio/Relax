@@ -36,6 +36,7 @@ async def test_routing_replay_abort_does_not_cache_logprob_placeholder(monkeypat
         sglang_router_policy="round_robin",
         sglang_speculative_algorithm="NEXTN",
         advantage_estimator="grpo",
+        train_backend="megatron",
         custom_generate_function_path=None,
         num_layers=46,
         moe_router_topk=8,

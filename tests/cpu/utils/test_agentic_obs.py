@@ -243,6 +243,8 @@ def test_startup_preserves_unknown_epochs_and_configured_resume(tmp_path, steps_
         api_key="must-not-be-recorded",
         reward_key=None,
         dump_agentic_obs_media=False,
+        n_samples_per_prompt=1,
+        advantage_estimator="grpo",
     )
     record_run_startup(args)
     record_run_startup(args)  # Service reinitialization creates a new interval.
@@ -279,6 +281,8 @@ def test_startup_disabled_and_write_failure_do_not_affect_training(tmp_path):
             reward_key=None,
             start_rollout_id=None,
             dump_agentic_obs_media=False,
+            n_samples_per_prompt=1,
+            advantage_estimator="grpo",
         )
     )
 
