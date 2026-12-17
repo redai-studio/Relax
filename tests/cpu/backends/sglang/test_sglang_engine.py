@@ -318,14 +318,18 @@ def test_colocate_shutdown_owns_server_during_health_wait(monkeypatch, sglang_en
     monkeypatch.setattr(module.multiprocessing, "Process", Mock(return_value=process))
     monkeypatch.setattr(module, "stop_server_process", stop)
 
-    def stop_during_wait(**kwargs):
+    monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", False, raising=False)
+    monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
+
+    def stop_during_wait(*args, **kwargs):
         engine.shutdown(wait_for_exit=2)
         stop.assert_called_once_with(process, timeout=2)
+        return SimpleNamespace(status_code=200)
 
-    monkeypatch.setattr(module, "_wait_server_healthy", stop_during_wait)
+    monkeypatch.setattr(module.requests.Session, "get", stop_during_wait)
     with pytest.raises(RuntimeError, match="cancelled"):
         module.launch_server_process(
-            Mock(node_rank=0),
+            SimpleNamespace(node_rank=0, api_key=None, url=lambda: "http://test"),
             on_started=engine._set_server_process,
             process_lock=engine._process_lock,
             cancel_event=engine._startup_cancel,

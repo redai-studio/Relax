@@ -16,7 +16,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, urlsplit
 
@@ -717,7 +717,7 @@ def launch_server_process(
     genrm_queue_metrics: bool = False,
     running_limit: int | None = None,
     hot_tune: HotTuneConfig | None = None,
-    process_lock: threading.Lock | None = None,
+    process_lock: AbstractContextManager | None = None,
 ) -> multiprocessing.Process:
     multiprocessing.set_start_method("spawn", force=True)
 
@@ -1342,6 +1342,7 @@ class SGLangEngine(RayActor):
             cancel_event=self._startup_cancel,
             on_started=self._set_server_process,
             process_lock=self._process_lock,
+            # A retry must find workers even after the original server process exited.
             isolate_process_group=self.isolate_process_group or colocate_replica,
             scheduler_entrypoint=self.scheduler_entrypoint,
             **options,
