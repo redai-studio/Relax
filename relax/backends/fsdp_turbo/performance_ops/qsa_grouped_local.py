@@ -9,7 +9,7 @@ def qsa_grouped_local_forward(
 ):
     from transformers.models.qwen4_exp.modeling_qwen4_exp import apply_rotary_pos_emb
 
-    from .qsa_grouped_ascendc import grouped_attention
+    from .qsa_grouped_ascendc import grouped_attention, validate_grouped_qsa
 
     batch, length, _ = hidden_states.shape
     if batch != 1:
@@ -18,6 +18,8 @@ def qsa_grouped_local_forward(
         raise ValueError("Grouped QSA CP1 supports full-sequence training without KV cache")
     if attention_mask is None or attention_mask.shape[-2:] != (length, length):
         raise ValueError("Grouped QSA CP1 requires the full causal mask")
+    budget, block = self.indexer.token_budget, self.indexer.compress_ratio
+    validate_grouped_qsa(length, budget, block, self.head_dim)
     heads, kv_heads = self.config.num_attention_heads, self.config.num_key_value_heads
     if heads % kv_heads:
         raise ValueError("Grouped QSA requires divisible Q/KV head geometry")
@@ -30,11 +32,8 @@ def qsa_grouped_local_forward(
     with torch.no_grad():
         full_hidden = hidden_states.detach()
         full_positions = tuple(x.detach() for x in position_embeddings)
-        mask = attention_mask if attention_mask.dtype == torch.bool else attention_mask >= 0
+        mask = attention_mask if self.indexer.qsa_triton_validate_prefix_mask else None
         selected = self.indexer(full_hidden, full_positions, mask, return_block_ids=True)
-        budget, block = self.indexer.token_budget, self.indexer.compress_ratio
-        if block != 4 or self.head_dim != 256:
-            raise ValueError("Grouped QSA requires block_size=4 and head_dim=256")
         prefix = min(length, budget + block - 1)
         slots = torch.arange(budget // block + 1, dtype=torch.int32, device=hidden_states.device)
         rows = torch.arange(prefix, dtype=torch.int32, device=hidden_states.device)

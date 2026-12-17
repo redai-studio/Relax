@@ -68,6 +68,8 @@ The following `relax_performance` selectors control Qwen4 Exp attention and gate
 | `qsa_id2mask_implementation` | `eager` | `triton` requires the AscendC indexer. Grouped QSA consumes block IDs directly. |
 | `attention_implementation` | `native` | `npu` or `ascendc_grouped`. Grouped QSA requires TP=1, one sequence per forward, the AscendC indexer and `skip_flash_attn_recompute: false`. Only Ulysses CP is supported. Training with gradients requires BF16 Q/K/V because the forward kernel saves FP32 output for backward. |
 
+For sequences longer than 16,384 tokens, grouped QSA requires `token_budget` to be a multiple of 4 no greater than 4,092.
+
 Qwen4 Exp SFT supports MTP with chunked loss (`memory.chunk_loss: true`). Chunked loss requires TP=1 and `memory.chunk_batch: false`. Use CP=1 or Ulysses CP (SFT only). Set `memory.chunk_loss_size` to a positive integer to specify the number of rows per chunk.
 
 The full-layer 128-NPU SFT recipe is `scripts/training/sft/run-qwen3.8-flash-next-sft-fsdp-turbo-128xnpu.sh`, using `configs/turbo_config/qwen3_8_flash_next.yaml`. Set `HF_CHECKPOINT` to the model directory and `DATA_DIR` to the directory containing training parquet files. Use `LOAD_PATH` to resume and `SAVE_INTERVAL` to override the default checkpoint interval of 5000. Per-token loss is always enabled.

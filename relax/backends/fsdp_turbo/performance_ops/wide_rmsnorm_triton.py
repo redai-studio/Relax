@@ -23,7 +23,7 @@ def _forward(
 ):
     cols = tl.arange(0, BLOCK)
     for item in range(tl.program_id(0), rows * groups, tl.num_programs(0)):
-        row = item % rows
+        row = (item % rows).to(tl.int64)
         group = item // rows
         squared = tl.full((), 0, tl.float32)
         for start in range(tl.cdiv(size, BLOCK)):
@@ -46,7 +46,7 @@ def _backward_input(
 ):
     cols = tl.arange(0, BLOCK)
     for item in range(tl.program_id(0), rows * groups, tl.num_programs(0)):
-        row = item % rows
+        row = (item % rows).to(tl.int64)
         group = item // rows
         dot = tl.full((), 0, tl.float32)
         for start in range(tl.cdiv(size, BLOCK)):
@@ -84,7 +84,7 @@ def _backward_weight(
     split = tl.program_id(1)
     accum = tl.full((BC,), 0, tl.float32)
     for start in range(split * BR, rows, SPLITS * BR):
-        row = start + tl.arange(0, BR)
+        row = (start + tl.arange(0, BR)).to(tl.int64)
         mask = (row[:, None] < rows) & (cols[None, :] < width)
         offset = row[:, None] * width + cols[None, :]
         x = tl.load(X + offset, mask, 0).to(tl.float32)
@@ -98,6 +98,7 @@ class WideRMSNorm(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, group_size, eps):
         x = x.contiguous()
+        weight = weight.contiguous()
         width = x.shape[-1]
         rows = x.numel() // width
         groups = width // group_size

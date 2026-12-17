@@ -31,7 +31,8 @@ def test_grouped_indexer_only_receives_causal_mask_for_validation(validate):
         assert mask is None
 
 
-def test_local_grouped_qsa_shares_plan_and_preserves_head_order_and_gradients(monkeypatch):
+@pytest.fixture
+def grouped_ops(monkeypatch):
     # Emulate a differentiable per-head native operation. The actual Relax
     # planner, KV slicing and autograd adapter run unchanged.
     def forward(q, k, v, *args):
@@ -49,6 +50,22 @@ def test_local_grouped_qsa_shares_plan_and_preserves_head_order_and_gradients(mo
     ops = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(ops)
     monkeypatch.setitem(sys.modules, name, ops)
+    return ops
+
+
+def test_grouped_capacity_boundary(grouped_ops):
+    grouped_ops.validate_grouped_qsa(16384, 4096, 4, 256)
+    grouped_ops.validate_grouped_qsa(16385, 4092, 4, 256)
+    with pytest.raises(ValueError, match="token_budget"):
+        grouped_ops.validate_grouped_qsa(16385, 4096, 4, 256)
+    for length, topk in ((16384, 1024), (16385, 1023)):
+        offsets = (0, length)
+        cfg = grouped_ops.layout(offsets, offsets, topk, 4, "cpu")
+        assert cfg.capacity == 4096 and not cfg.needs_capacity_check
+
+
+@pytest.mark.parametrize("validate", [False, True])
+def test_local_grouped_qsa_shares_plan_and_preserves_head_order_and_gradients(monkeypatch, grouped_ops, validate):
     monkeypatch.setitem(
         sys.modules,
         "transformers.models.qwen4_exp.modeling_qwen4_exp",
@@ -59,10 +76,17 @@ def test_local_grouped_qsa_shares_plan_and_preserves_head_order_and_gradients(mo
     layer.head_dim, layer.scaling, layer.attention_dropout = 256, 1 / 16, 0
     layer.q_proj, layer.k_proj, layer.v_proj = nn.Linear(3, 2048), nn.Linear(3, 512), nn.Linear(3, 512)
     layer.q_norm, layer.k_norm, layer.o_proj = nn.Identity(), nn.Identity(), nn.Identity()
-    layer.indexer = Mock(token_budget=8, compress_ratio=4, return_value=torch.empty(1, 0, 3, dtype=torch.int32))
+    layer.indexer = Mock(
+        qsa_triton_validate_prefix_mask=validate,
+        token_budget=8,
+        compress_ratio=4,
+        return_value=torch.empty(1, 0, 3, dtype=torch.int32),
+    )
     x = torch.arange(12, dtype=torch.float32).reshape(1, 4, 3).requires_grad_()
-    out, _ = qsa_grouped_local_forward(layer, x, (), torch.ones(1, 1, 4, 4, dtype=torch.bool).tril())
-    assert plan.call_count == 1
+    mask = torch.full((1, 1, 4, 4), -torch.inf).triu(1)
+    out, _ = qsa_grouped_local_forward(layer, x, (), mask)
+    assert layer.indexer.call_args.args[2] is (mask if validate else None)
+    assert grouped_ops.binding().plan.call_count == 1
     q, gate = layer.q_proj(x).reshape(1, 4, 4, 512).chunk(2, -1)
     k, v = (proj(x).reshape(1, 4, 2, 256).repeat_interleave(2, dim=2) for proj in (layer.k_proj, layer.v_proj))
     expected = ((q + 2 * k + 3 * v) * gate.sigmoid()).flatten(2)

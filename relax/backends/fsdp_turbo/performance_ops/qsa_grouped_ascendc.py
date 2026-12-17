@@ -10,12 +10,20 @@ from qwen38_fused_train_ops.grouped_qsa import binding
 from torch.autograd.function import once_differentiable
 
 
+def validate_grouped_qsa(length, budget, block, head_dim):
+    if block != 4 or head_dim != 256:
+        raise ValueError("Grouped QSA requires block_size=4 and head_dim=256")
+    # Even the smallest group (4 rows) needs (budget / 4 + 1) * 4
+    # blocks in the worst case, capped by the sequence's KV block count.
+    if length > 16384 and budget > 4092:
+        raise ValueError("Grouped QSA requires token_budget <= 4092 for sequences longer than 16384 tokens")
+
+
 @dataclass(frozen=True)
 class Layout:
     descriptors: torch.Tensor
     cu_q: torch.Tensor
     used_q: torch.Tensor
-    probe: torch.Tensor | None
     group_size: int
     max_q: int
     max_kv: int
@@ -29,7 +37,7 @@ class Layout:
 def layout(q_offsets, kv_offsets, topk, group_size, device):
     if len(q_offsets) != len(kv_offsets):
         raise ValueError("Q and KV must have the same number of continuous intervals")
-    used, desc, probes = [], [], []
+    used, desc = [], []
     max_kv = max(b - a for a, b in zip(kv_offsets, kv_offsets[1:]))
     max_blocks = (max_kv + 3) // 4
     max_possible = min(max_blocks, (topk + 1) * group_size)
@@ -38,26 +46,18 @@ def layout(q_offsets, kv_offsets, topk, group_size, device):
         q_len, kv_len = qb - qa, kb - ka
         if not 0 < q_len <= kv_len:
             raise ValueError("Grouped QSA requires a right-aligned Q interval in its KV prefix")
-        first_group = len(desc)
         for first in range(qa, qb, group_size):
             n = min(group_size, qb - first)
             desc.append((first, n, kv_len - q_len + first - qa, (kv_len + 3) // 4))
-        group_count = len(desc) - first_group
-        if (kv_len + 3) // 4 > 4096:
-            # A partial last group exaggerates overlap. Probe the last
-            # full group and two interior groups before allocating a full plan.
-            last = first_group + max(0, q_len // group_size - 1)
-            probes.extend((last, max(first_group, last - group_count // 8), max(first_group, last - group_count // 2)))
         used.append(q_len)
 
     def npu(values, dtype):
-        return torch.tensor(values, dtype=dtype).to(device, non_blocking=True)
+        return torch.tensor(values, dtype=dtype, device=device)
 
     return Layout(
         npu(desc, torch.int32),
         npu(q_offsets, torch.int64),
         npu(used, torch.int32),
-        npu([desc[i] for i in sorted(set(probes))], torch.int32) if probes and max_possible > capacity else None,
         group_size,
         max(used),
         max_kv,

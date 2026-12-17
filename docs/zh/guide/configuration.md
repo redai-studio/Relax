@@ -68,6 +68,8 @@ SFT 使用可训练视觉塔时，各 rank 每个 microbatch 必须进入相同�
 | `qsa_id2mask_implementation` | `eager` | `triton` 要求使用 AscendC 索引器。分组 QSA 直接使用块编号。 |
 | `attention_implementation` | `native` | `npu`、`ascendc_grouped`。分组 QSA 要求 TP=1、每次前向一条序列、使用 AscendC 索引器并设置 `skip_flash_attn_recompute: false`。上下文并行仅支持 Ulysses。训练需要梯度时，前向算子会为反向保存 FP32 输出，因此 Q/K/V 必须为 BF16。 |
 
+序列长度超过 16384 个 token 时，分组 QSA 的 `token_budget` 必须是 4 的倍数且不超过 4092。
+
 Qwen4 Exp SFT 支持同时启用 MTP 和分块损失（`memory.chunk_loss: true`）。分块损失要求 TP=1、`memory.chunk_batch: false`，并使用 CP=1 或 Ulysses CP（仅支持 SFT）。`memory.chunk_loss_size` 指定每块的行数，取正整数。
 
 全层 128-NPU SFT 脚本为 `scripts/training/sft/run-qwen3.8-flash-next-sft-fsdp-turbo-128xnpu.sh`，使用 `configs/turbo_config/qwen3_8_flash_next.yaml`。通过 `HF_CHECKPOINT` 指定模型目录、`DATA_DIR` 指定训练 parquet 所在目录；`LOAD_PATH` 用于续训，`SAVE_INTERVAL` 可覆盖默认的 5000 步保存间隔。始终开启 per-token loss。

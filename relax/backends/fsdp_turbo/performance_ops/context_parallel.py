@@ -97,7 +97,7 @@ def qsa_grouped_forward(self, hidden_states, position_embeddings, attention_mask
     from fsdp_turbo.distributed.context_parallel.ulysses.utils import ulysses_all_to_all
     from transformers.models.qwen4_exp.modeling_qwen4_exp import apply_rotary_pos_emb
 
-    from .qsa_grouped_ascendc import grouped_attention
+    from .qsa_grouped_ascendc import grouped_attention, validate_grouped_qsa
 
     batch, local_length, _ = hidden_states.shape
     if batch != 1:
@@ -107,6 +107,8 @@ def qsa_grouped_forward(self, hidden_states, position_embeddings, attention_mask
     length = kwargs["cp_sequence_length"]
     if not 0 < length <= padded_length or attention_mask.shape != (batch, padded_length):
         raise ValueError("Ulysses QSA requires original sequence length and full padded validity")
+    budget, block = self.indexer.token_budget, self.indexer.compress_ratio
+    validate_grouped_qsa(length, budget, block, self.head_dim)
     heads, kv_heads = self.config.num_attention_heads, self.config.num_key_value_heads
     padded_heads = ((heads + size - 1) // size) * size
     local_heads = padded_heads // size
@@ -125,9 +127,6 @@ def qsa_grouped_forward(self, hidden_states, position_embeddings, attention_mask
         full_hidden = _gather_sequence(hidden_states.detach(), ulysses_group)[:, :length]
         full_positions = tuple(_gather_sequence(x.detach(), ulysses_group)[:, :length] for x in position_embeddings)
         selected = _grouped_block_ids(self.indexer, full_hidden, full_positions, attention_mask)
-        budget, block = self.indexer.token_budget, self.indexer.compress_ratio
-        if block != 4 or self.head_dim != 256:
-            raise ValueError("Grouped QSA requires block_size=4 and head_dim=256")
         prefix = min(length, budget + block - 1)
         slots = torch.arange(budget // block + 1, dtype=torch.int32, device=hidden_states.device)
         rows = torch.arange(prefix, dtype=torch.int32, device=hidden_states.device)
