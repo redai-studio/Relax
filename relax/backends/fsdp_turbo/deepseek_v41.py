@@ -107,23 +107,21 @@ def build_model(checkpoint: str, tokenizer: Any, config: Any, dtype: torch.dtype
     )
 
 
-def _images(
-    mm: Mapping[str, torch.Tensor], ids: torch.Tensor, types: torch.Tensor, args: Any, device: torch.device
-) -> list[Any]:
+def _images(mm: Mapping[str, torch.Tensor], length: int, types: torch.Tensor, ratio: int) -> list[Any]:
     from fsdp_turbo.models.deepseek.deepseek_v41.image_processor import ImageInput, image_token_types
 
     pixels = mm["pixel_values"]
-    ratio = args.vision_downsample_ratio
     images = []
     offset = 0
-    # Spans and grid sizes are CPU metadata from Relax's V4.1 processor.
+    # The processor validates placeholder IDs on CPU. Check the grid against that span without reading device IDs.
     for (start, count), (h, w) in zip(mm["image_spans"].tolist(), mm["image_grid_hws"].tolist(), strict=True):
         layout = image_token_types(math.ceil(h / ratio), math.ceil(w / ratio))
-        if len(layout) != count or not ids[0, start : start + count].eq(args.image_token_id).all():
+        if len(layout) != count or start < 0 or start + count > length:
             raise ValueError("DeepSeek V4.1 image grid and token span disagree")
+        layout = layout.to(types.device)
         types[0, start : start + count] = layout
-        patches = pixels[offset : offset + h * w].to(device)
-        images.append(ImageInput(start, patches, h, w, layout.to(device)))
+        patches = pixels[offset : offset + h * w].to(types.device)
+        images.append(ImageInput(start, patches, h, w, layout))
         offset += h * w
     if offset != len(pixels):
         raise ValueError("DeepSeek V4.1 image grids do not cover all patches")
@@ -142,24 +140,24 @@ def forward_nll(
     index = microbatch[0]
     args = model.model.model_args
     length = int(data["total_lengths"][index])
-    tokens = torch.as_tensor(data["tokens"][index], dtype=torch.long)[:length]
-    mask = torch.as_tensor(data["loss_masks"][index], dtype=torch.bool)[:length]
+    tokens = data["tokens"][index][:length]
+    mask = data["loss_masks"][index][:length].bool()
     width = math.ceil(length / 128) * 128
-    ids = torch.full((1, width), args.engram_pad_id, dtype=torch.long)
+    ids = tokens.new_full((1, width), args.engram_pad_id)
     ids[0, :length] = tokens
     labels = torch.full_like(ids, -100)
     labels[0, :length] = tokens.masked_fill(~mask, -100)
     types = torch.full_like(ids, -1)
     inputs = data.get("multimodal_train_inputs")
     mm = inputs[index] if inputs else None
-    images = _images(mm, ids, types, args, device) if mm else []
+    images = _images(mm, length, types, args.vision_downsample_ratio) if mm else []
     result = model(
-        input_ids=ids.to(device),
-        labels=labels.to(device),
-        attention_mask=(torch.arange(width)[None, :] < length).long().to(device),
-        token_types=types.to(device),
+        input_ids=ids,
+        labels=labels,
+        attention_mask=(torch.arange(width, device=device)[None, :] < length).long(),
+        token_types=types,
         # Even text-only ranks must enter the adapter's dummy vision forward.
         images=[images],
     )
-    count = mask[1:].sum(dtype=torch.float32).reshape(1).to(device)
+    count = mask[1:].sum(dtype=torch.float32).reshape(1)
     return result.loss.float().reshape(1) * count, count

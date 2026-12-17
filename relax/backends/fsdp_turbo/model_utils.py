@@ -23,6 +23,7 @@ import torch.distributed as dist
 import torch.nn.functional
 
 from relax.backends.fsdp_turbo.router_precision import enable_qwen4_router_fp32
+from relax.backends.fsdp_turbo.turbo_config_utils import validate_turbo_config
 from relax.engine.sft.runtime import is_sft_mode
 from relax.utils.device import make_current_torch_device
 from relax.utils.env import Envs
@@ -883,10 +884,9 @@ def sft_microbatch_loss(
     Positive ``mtp_loss_scaling`` adds the CP-aware MTP loss stashed by the
     patched forward.
     """
-    if getattr(model, "_relax_v41_sft", False):
-        from .deepseek_v41 import forward_nll
-
-        nll_sums, token_counts = forward_nll(model, rollout_data, microbatch, device)
+    forward_nll = getattr(model, "forward_sft_nll", None)
+    if forward_nll is not None:
+        nll_sums, token_counts = forward_nll(rollout_data, microbatch, device)
         return _normalize_sft_loss(
             model, nll_sums, token_counts, num_local_samples, per_token_loss, step_token_count, None
         )
@@ -1022,10 +1022,9 @@ def sft_microbatch_nll_stats(
     PPL is ``exp(sum / count)`` after the DP-wide sum. Ulysses CP statistics
     are already CP-reduced; the actor's later deduplication counts tokens once.
     """
-    if getattr(model, "_relax_v41_sft", False):
-        from .deepseek_v41 import forward_nll
-
-        nll_sums, token_counts = forward_nll(model, rollout_data, microbatch, device)
+    forward_nll = getattr(model, "forward_sft_nll", None)
+    if forward_nll is not None:
+        nll_sums, token_counts = forward_nll(rollout_data, microbatch, device)
         return float(nll_sums.sum().item()), int(token_counts.sum().item())
 
     tokens = rollout_data["tokens"]
@@ -1828,6 +1827,11 @@ def _is_deepseek_v4(hf_config) -> bool:
     return False
 
 
+def _is_deepseek_v41(hf_config: Any) -> bool:
+    """V4.1 SFT requires the composite text and vision config."""
+    return getattr(hf_config, "model_type", None) == "deepseek_v41"
+
+
 def _apply_param_freeze(model: torch.nn.Module, args: Namespace) -> None:
     """Apply parameter freeze regexes to HF names before FSDP2 sharding.
 
@@ -2453,6 +2457,12 @@ def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
 
 def build_turbo_model(args: Namespace, turbo_config, hf_config, *, tokenizer: Any = None) -> torch.nn.Module:
     """Build the configured model and wrap it with FSDPTurbo."""
+    is_qwen4_exp = _is_qwen4_exp(hf_config)
+    is_deepseek_v41 = _is_deepseek_v41(hf_config)
+    validate_turbo_config(
+        turbo_config, allow_cp=is_sft_mode(args), native_cp=is_qwen4_exp, native_kv_cp=is_deepseek_v41
+    )
+
     # MoonEP's NPU backend still uses this legacy accelerator API.
     if not hasattr(torch.accelerator, "current_device"):
         torch.accelerator.current_device = torch.accelerator.current_device_index
@@ -2471,16 +2481,16 @@ def build_turbo_model(args: Namespace, turbo_config, hf_config, *, tokenizer: An
         }
         torch_dtype = dtype_map.get(str(raw_dtype).lower(), torch.bfloat16)
     logger.info(f"[fsdp_turbo] model.torch_dtype={raw_dtype!r} -> master dtype {torch_dtype}")
-    if getattr(hf_config, "model_type", None) == "deepseek_v41":
-        from .deepseek_v41 import build_model
+    if is_deepseek_v41:
+        from .deepseek_v41 import build_model, forward_nll
         from .deepseek_v41_weights import load_weights
 
         model = build_model(args.hf_checkpoint, tokenizer, turbo_config, torch_dtype)
         _apply_param_freeze(model, args)
         turbo = FSDPTurbo(config=turbo_config, model=model)
         load_weights(turbo.model, args.hf_checkpoint)
-        turbo._relax_v41_sft = True
-    elif _is_qwen4_exp(hf_config):
+        turbo.forward_sft_nll = types.MethodType(forward_nll, turbo)
+    elif is_qwen4_exp:
         turbo = _build_qwen4_exp_turbo(args, turbo_config, torch_dtype)
     elif _is_deepseek_v4(hf_config):
         # 5L/256E ≈ 67 GiB BF16 — larger than one 61 GiB NPU — so the full

@@ -3,11 +3,13 @@
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 from safetensors.torch import save_file
 
+from relax.backends.fsdp_turbo.deepseek_v41 import forward_nll
 from relax.backends.fsdp_turbo.deepseek_v41_weights import Checkpoint
 from relax.backends.fsdp_turbo.model_utils import sft_microbatch_loss, sft_microbatch_nll_stats
 from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_dp_size, validate_turbo_config
@@ -21,9 +23,9 @@ def test_turbo_kv_partners_share_one_sampler_slot() -> None:
     config = SimpleNamespace(
         distributed=SimpleNamespace(**layout), memory=SimpleNamespace(chunk_loss=True), model=SimpleNamespace()
     )
-    validate_turbo_config(config, allow_cp=True, deepseek_v41=True)
+    validate_turbo_config(config, allow_cp=True, native_kv_cp=True)
     with pytest.raises(ValueError, match="SFT"):
-        validate_turbo_config(config, deepseek_v41=True)
+        validate_turbo_config(config, native_kv_cp=True)
     with pytest.raises(ValueError, match="Ulysses"):
         validate_turbo_config(config, allow_cp=True, native_cp=True)
 
@@ -32,7 +34,7 @@ class _NativeHead(torch.nn.Module):
     """Stand in for the external scalar-loss head at the unshifted-label
     boundary."""
 
-    _relax_v41_sft = True
+    forward_sft_nll = forward_nll
     model = SimpleNamespace(model_args=SimpleNamespace(engram_pad_id=2))
 
     def __init__(self) -> None:
@@ -60,6 +62,22 @@ def test_deepseek_v41_token_mean_excludes_first_label_and_preserves_gradient() -
     assert model.mean.grad.item() == pytest.approx(2 / 5)
     assert metrics["token_count"] == 2
     assert sft_microbatch_nll_stats(model, data, [0], device) == (6, 2)
+
+
+def test_deepseek_v41_sft_keeps_preprocessed_tokens_on_device() -> None:
+    # A CPU-only run would silently accept a device-to-host copy during padding.
+    device = torch.device("meta")
+    data = {
+        "tokens": [torch.empty(4, dtype=torch.long, device=device)],
+        "loss_masks": [torch.empty(4, dtype=torch.int, device=device)],
+        "total_lengths": [4],
+    }
+    head = Mock(return_value=SimpleNamespace(loss=torch.empty((), device=device)))
+    head.model.model_args = SimpleNamespace(engram_pad_id=2)
+    nll, count = forward_nll(head, data, [0], device)
+    assert nll.device == count.device == device
+    for name in ("input_ids", "labels", "attention_mask", "token_types"):
+        assert head.call_args.kwargs[name].device == device
 
 
 def test_deepseek_v41_expert_projections_preserve_expert_and_gate_order(tmp_path: Path) -> None:

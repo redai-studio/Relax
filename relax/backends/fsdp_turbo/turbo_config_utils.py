@@ -179,7 +179,7 @@ def get_turbo_sglang_model_override(source: str, model_path: str, existing: str 
 
 
 def validate_turbo_config(
-    config: "FSDPTurboConfig", allow_cp: bool = False, native_cp: bool = False, *, deepseek_v41: bool = False
+    config: "FSDPTurboConfig", allow_cp: bool = False, native_cp: bool = False, *, native_kv_cp: bool = False
 ) -> None:
     """Reject unsupported FSDPTurbo plans.
 
@@ -193,7 +193,7 @@ def validate_turbo_config(
     distributed = config.distributed
     if int(getattr(distributed, "kda_p2p_parallel_size", 1) or 1) > 1:
         raise ValueError("fsdp_turbo does not support KDA P2P; keep distributed.kda_p2p_parallel_size=1.")
-    if deepseek_v41:
+    if native_kv_cp:
         if not allow_cp or any(
             getattr(distributed, field, 1) != 1
             for field in ("tensor_parallel_size", "ulysses_parallel_size", "kcp_parallel_size")
