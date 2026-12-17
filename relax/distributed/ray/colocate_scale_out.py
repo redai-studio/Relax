@@ -60,6 +60,7 @@ class ColocateScaleOut:
         self.dispose_deadline: float | None = None
         self.failure: str | None = None
         self.shutdown_pgs: set[ray.PlacementGroupID] = set()
+        self.retained_pgs: set[ray.PlacementGroupID] = set()
         self.pending_pgs: dict[ray.PlacementGroupID, Any] = {}
         self.initializing_pgs: set[ray.PlacementGroupID] = set()
 
@@ -96,11 +97,17 @@ class ColocateScaleOut:
                     logger.exception("[Colocate FULL] Could not remove pending PG %s", pg.id)
         while True:
             with self.lock:
-                failed = self.failure
                 busy = self.weight_updating() or any(
                     candidate.prechecking and candidate.pending_probe_refs is None
                     for candidate in self.candidates.values()
                 )
+                # Leave time to stop receivers even if the sender never reports back.
+                if busy and not self.failure and time.monotonic() >= dispose_deadline - _COLOCATE_SHUTDOWN_RESERVE:
+                    if self.weight_updating():
+                        self.fail_full(self.remote_group[0] if self.remote_group else None)
+                    else:
+                        self.failure = "sender probe"
+                failed = self.failure
                 if failed or not busy:
                     elastic_groups = [
                         group for srv in servers.values() for group in srv.engine_groups if group.is_scaled_out
@@ -110,11 +117,12 @@ class ColocateScaleOut:
                         for candidate in self.candidates.values()
                         if candidate.result is None or candidate.prechecking
                     ]
+                    # The request may wake while the shutdown RPCs are still running.
+                    # Take ownership before dropping the lifecycle lock.
+                    self.retained_pgs.update(group.pg[0].id for group in pending_groups)
                     current = self.remote_group
                     source = self.source
                     break
-            if time.monotonic() >= dispose_deadline:
-                raise RuntimeError("Colocate FULL still holds the shutdown fence")
             time.sleep(0.2)
         if not failed and current is not None:
             try:
@@ -132,7 +140,7 @@ class ColocateScaleOut:
             # A failed or partially created group cannot be retired by a
             # normal group-destroy RPC to a receiver waiting in NCCL.
             try:
-                shutdown_all_engines(
+                unconfirmed = shutdown_all_engines(
                     timeout=max(0.0, dispose_deadline - time.monotonic() - 3),
                     extra_groups=pending_groups,
                     confirm_exit=True,
@@ -145,8 +153,14 @@ class ColocateScaleOut:
                         sender_error = error
                         logger.exception("[Colocate FULL] Failed to abort the sender's group during shutdown")
         else:
-            shutdown_all_engines(extra_groups=pending_groups)
+            unconfirmed = shutdown_all_engines(
+                timeout=min(15.0, max(0.0, dispose_deadline - time.monotonic())),
+                extra_groups=pending_groups,
+                confirm_dynamic=bool(elastic_groups or pending_groups),
+            )
         with self.lock:
+            self.retained_pgs.difference_update(group.pg[0].id for group in pending_groups)
+            self.retained_pgs.update(unconfirmed - {None})
             unconfirmed_probes = {
                 id(candidate.group)
                 for candidate in self.candidates.values()
@@ -160,6 +174,8 @@ class ColocateScaleOut:
                 self.set_weight_updating(False)
         if sender_error is not None:
             raise RuntimeError("Could not confirm abort of the colocate FULL sender") from sender_error
+        if unconfirmed:
+            raise RuntimeError("Could not confirm exit of all colocate engines; affected PGs were retained")
         if self.failure == "sender probe":
             raise RuntimeError("Could not confirm exit of the colocate NCCL sender probe")
         if unconfirmed_probes:
@@ -172,6 +188,10 @@ class ColocateScaleOut:
         while True:
             with self.lock:
                 if not self.initializing_pgs:
+                    if self.retained_pgs:
+                        raise RuntimeError(
+                            "Could not confirm cleanup of all colocate engines; their PGs were retained"
+                        )
                     return
                 if time.monotonic() >= dispose_deadline:
                     raise RuntimeError("Could not confirm cleanup of initializing colocate PGs")
@@ -273,7 +293,7 @@ class ColocateScaleOut:
                 self.retiring = None
                 logger.info("[Colocate FULL] Removed group %s", group_name)
 
-    def fail_full(self, group_name: str) -> None:
+    def fail_full(self, group_name: str | None) -> None:
         with self.lock:
             current = self.remote_group
             if (current is not None and current[0] == group_name) or (current is None and self.weight_updating()):
@@ -468,7 +488,12 @@ class ColocateScaleOut:
                     if not owned:
                         result = EngineFinalizeResult(False, reason=candidate.failure)
                 if result is not None and not owned:
-                    if not result.success and group.pg is not None and request.request_id in self.active_requests:
+                    if (
+                        not result.success
+                        and group.pg is not None
+                        and request.request_id in self.active_requests
+                        and not self.owns_pg_cleanup(group.pg[0].id)
+                    ):
                         self.initializing_pgs.add(group.pg[0].id)
                     self.candidates.pop(key, None)
                     return result
@@ -532,12 +557,16 @@ class ColocateScaleOut:
 
     def owns_pg_cleanup(self, pg_id: ray.PlacementGroupID) -> bool:
         with self.lock:
-            return pg_id in self.shutdown_pgs or any(
-                candidate.prechecking
-                and candidate.result is not None
-                and candidate.group.pg is not None
-                and candidate.group.pg[0].id == pg_id
-                for candidate in self.candidates.values()
+            return (
+                pg_id in self.retained_pgs
+                or pg_id in self.shutdown_pgs
+                or any(
+                    candidate.prechecking
+                    and candidate.result is not None
+                    and candidate.group.pg is not None
+                    and candidate.group.pg[0].id == pg_id
+                    for candidate in self.candidates.values()
+                )
             )
 
     def pending_groups(self, model_name: str) -> list["EngineGroup"]:
@@ -560,6 +589,8 @@ class ColocateScaleOut:
 
     def submit_pg_removal(self, pg: Any, submitted: set[ray.PlacementGroupID]) -> None:
         with self.lock:
+            if pg.id in self.retained_pgs:
+                return
             if pg.id not in submitted and pg.id not in self.shutdown_pgs:
                 ray.util.remove_placement_group(pg)
             submitted.add(pg.id)
@@ -575,7 +606,9 @@ class ColocateScaleOut:
             remaining = {
                 pg.id: pg
                 for pg in pgs
-                if pg.id not in published and (pg.id in self.initializing_pgs or not self.owns_pg_cleanup(pg.id))
+                if pg.id not in published
+                and pg.id not in self.retained_pgs
+                and (pg.id in self.initializing_pgs or not self.owns_pg_cleanup(pg.id))
             }
         # Keep the scale-out request in charge until Ray confirms release.
         while remaining:
@@ -584,6 +617,9 @@ class ColocateScaleOut:
                 try:
                     self.submit_pg_removal(pg, removal_submitted)
                     with self.lock:
+                        if pg_id in self.retained_pgs:
+                            del remaining[pg_id]
+                            continue
                         confirm = not self.disposing or pg_id in self.initializing_pgs
                     if not confirm or ray.util.placement_group_table(pg).get("state") in (
                         None,

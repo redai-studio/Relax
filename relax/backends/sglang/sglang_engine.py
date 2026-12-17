@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, urlsplit
 
@@ -716,6 +717,7 @@ def launch_server_process(
     genrm_queue_metrics: bool = False,
     running_limit: int | None = None,
     hot_tune: HotTuneConfig | None = None,
+    process_lock: threading.Lock | None = None,
 ) -> multiprocessing.Process:
     multiprocessing.set_start_method("spawn", force=True)
 
@@ -755,9 +757,13 @@ def launch_server_process(
     p = multiprocessing.Process(target=target, args=target_args)
     p._relax_session_ready = session_ready
     try:
-        p.start()
-        if on_started is not None:
-            on_started(p)
+        # Shutdown must see the child as soon as it starts, before the health wait.
+        with process_lock or nullcontext():
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("SGLang startup cancelled")
+            p.start()
+            if on_started is not None:
+                on_started(p)
         if launch_gate is None:
             _wait_local_server_healthy(server_args, p, timeout=startup_timeout, cancel_event=cancel_event)
         if cancel_event is not None and cancel_event.is_set():
@@ -1309,7 +1315,8 @@ class SGLangEngine(RayActor):
             server_args.disaggregation_bootstrap_port if self.worker_type == "prefill" else None
         )
         self._router_dp_size = server_args.dp_size
-        if getattr(self, "_is_scaled_out", False) and is_sync_colocate(self.args):
+        colocate_replica = apply_policy_load_plan and self._is_scaled_out and is_sync_colocate(self.args)
+        if colocate_replica:
             # SGLang sets this inside the server process. The colocate probe
             # runs from this wrapper and must use the same cuMem mode.
             cumem = os.getenv("NCCL_CUMEM_ENABLE")
@@ -1334,7 +1341,8 @@ class SGLangEngine(RayActor):
             shutdown_timeout=self.shutdown_timeout,
             cancel_event=self._startup_cancel,
             on_started=self._set_server_process,
-            isolate_process_group=self.isolate_process_group,
+            process_lock=self._process_lock,
+            isolate_process_group=self.isolate_process_group or colocate_replica,
             scheduler_entrypoint=self.scheduler_entrypoint,
             **options,
         )
@@ -1751,10 +1759,9 @@ class SGLangEngine(RayActor):
         raise TimeoutError("Timeout while flushing cache.")
 
     def _set_server_process(self, process: multiprocessing.Process) -> None:
-        with self._process_lock:
-            self.process = process
-            if self._startup_cancel.is_set():
-                raise RuntimeError("SGLang startup cancelled")
+        self.process = process
+        if self._startup_cancel.is_set():
+            raise RuntimeError("SGLang startup cancelled")
 
     def is_server_alive(self) -> bool:
         """Check local process liveness on both head and follower actors."""

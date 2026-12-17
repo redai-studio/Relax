@@ -309,6 +309,31 @@ def test_sglang_engine_shutdown_for_recovery_counts_only_running_processes(sglan
         process.close()
 
 
+def test_colocate_shutdown_owns_server_during_health_wait(monkeypatch, sglang_engine_module):
+    module = sglang_engine_module
+    engine = module.SGLangEngine(SimpleNamespace(colocate=True, rollout_external=False), rank=1)
+    process = Mock(pid=123)
+    stop = Mock()
+    monkeypatch.setattr(module.multiprocessing, "set_start_method", Mock())
+    monkeypatch.setattr(module.multiprocessing, "Process", Mock(return_value=process))
+    monkeypatch.setattr(module, "stop_server_process", stop)
+
+    def stop_during_wait(**kwargs):
+        engine.shutdown(wait_for_exit=2)
+        stop.assert_called_once_with(process, timeout=2)
+
+    monkeypatch.setattr(module, "_wait_server_healthy", stop_during_wait)
+    with pytest.raises(RuntimeError, match="cancelled"):
+        module.launch_server_process(
+            Mock(node_rank=0),
+            on_started=engine._set_server_process,
+            process_lock=engine._process_lock,
+            cancel_event=engine._startup_cancel,
+        )
+    process.start.assert_called_once()
+    assert engine.process is None
+
+
 @pytest.mark.parametrize("node_rank,gated", [(0, False), (1, False), (0, True)])
 def test_launch_server_process_only_waits_for_ungated_head(monkeypatch, sglang_engine_module, node_rank, gated):
     module = sglang_engine_module
