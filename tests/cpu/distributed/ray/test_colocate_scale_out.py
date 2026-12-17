@@ -890,6 +890,8 @@ async def test_cancel_colocate_replica_during_startup(pool, patch_ray_get, monke
     engine = make_mock_engine()
 
     async def shutdown(**kwargs):
+        if stage == "init" and engine.shutdown.options.return_value.remote.call_count == 1:
+            raise RuntimeError("process exit timed out")
         stopping.set()
         await stopped.wait()
 
@@ -947,10 +949,42 @@ async def test_cancel_colocate_replica_during_startup(pool, patch_ray_get, monke
         await asyncio.gather(task, return_exceptions=True)
 
 
+def test_dispose_retries_failed_rollbacks_independently(pool, patch_ray_get, monkeypatch):
+    from relax.distributed.ray import rollout
+
+    manager, server, _ = pool
+    manager._eval_judge = None
+    published = make_engine_group(args=manager.args, is_scaled_out=True, rank_offset=1)
+    published.pg = (SimpleNamespace(id="published"), [0, 1], [2, 3])
+    published.engines[0].shutdown.options.return_value.remote.side_effect = RuntimeError("still running")
+    server.engine_groups.append(published)
+    remove = Mock(side_effect=[RaySystemError("GCS unavailable"), None, None])
+    monkeypatch.setattr(rollout.ray.util, "remove_placement_group", remove)
+
+    for rank in (2, 3):
+        group = make_engine_group(args=manager.args, is_scaled_out=True, rank_offset=rank)
+        group.pg = (SimpleNamespace(id=rank), [0, 1], [2 * rank, 2 * rank + 1])
+        group.engines[0].shutdown.options.return_value.remote.side_effect = [
+            rollout.ray.exceptions.RayActorError(),
+            AwaitableValue(None),
+        ]
+        asyncio.run(manager._rollback_engines(group))
+    remove.assert_not_called()
+    assert manager.create_scale_out_request(num_replicas=3)["status"] == "PENDING"
+    with pytest.raises(RuntimeError, match="Could not confirm exit"):
+        manager.dispose()
+    assert [c.args[0].id for c in remove.call_args_list] == [2, 3, 2]
+
+
 def test_scale_in_retries_unconfirmed_colocate_shutdown_before_freeing_pg(pool, monkeypatch):
     from relax.distributed.ray import rollout
 
-    manager, server, baseline = pool
+    manager, server, _ = pool
+
+    def active_ranks():
+        groups = manager.get_engines_info()["models"]["default"]["engine_groups"]
+        return [e["rank"] for g in groups for e in g["engines"] if e["status"] == "active"]
+
     group = make_engine_group(args=manager.args, is_scaled_out=True, rank_offset=1)
     pg = SimpleNamespace(id="scaled")
     group.pg = (pg, [0, 1], [4, 5])
@@ -965,7 +999,7 @@ def test_scale_in_retries_unconfirmed_colocate_shutdown_before_freeing_pg(pool, 
 
     assert request.status is ScaleInStatus.FAILED
     assert request.failed_engines == ["group_1_engine_0"]
-    assert group.engines == [engine]
+    assert active_ranks() == [0, 1]
     rollout.ray.kill.assert_not_called()
     remove.assert_not_called()
     assert manager.create_scale_out_request(num_replicas=3)["status"] == "CONFLICT"
@@ -973,7 +1007,7 @@ def test_scale_in_retries_unconfirmed_colocate_shutdown_before_freeing_pg(pool, 
     engine.shutdown.options.assert_called_with(concurrency_group="colocate_shutdown")
     engine.shutdown.options.return_value.remote.assert_called_with(wait_for_exit=5.0)
     remove.assert_called_once_with(pg)
-    assert server.engine_groups == [baseline]
+    assert active_ranks() == [0]
 
 
 @pytest.mark.asyncio

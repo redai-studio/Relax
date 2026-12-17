@@ -2307,9 +2307,9 @@ class RolloutManager(ReloadableMixin):
             for r in self._scale_in_requests.values():
                 if not r.is_terminal():
                     return {"type": "scale_in", "request_id": r.request_id, "status": r.status.value}
-            if self._colocate.rollbacks:
-                group, _ = next(iter(self._colocate.rollbacks.values()))
-                return {"type": "scale_out", "request_id": f"replica-{group.rank_offset}", "status": "ROLLBACK"}
+            for group, cleanup in self._colocate.rollbacks.values():
+                if not cleanup.done():
+                    return {"type": "scale_out", "request_id": f"replica-{group.rank_offset}", "status": "ROLLBACK"}
             for model_name, srv in self.servers.items():
                 for group in srv.engine_groups:
                     if (

@@ -455,6 +455,23 @@ def _resolve_external_model_arch(package_name):
     return None
 
 
+def _wait_for_server_exit(processes: list, timeout: float) -> None:
+    import psutil
+
+    def still_running(child: psutil.Process) -> bool:
+        try:
+            return child.is_running() and child.status() != psutil.STATUS_ZOMBIE
+        except psutil.NoSuchProcess:
+            return False
+
+    # Orphaned zombies cannot execute or retain GPU resources, but only
+    # their new parent can reap them. Do not wait for that unrelated parent.
+    _, alive = psutil.wait_procs([child for child in processes if still_running(child)], timeout=timeout)
+    alive = [child for child in alive if still_running(child)]
+    if alive:
+        raise RuntimeError(f"SGLang server processes did not exit: {[child.pid for child in alive]}")
+
+
 def launch_server_process(
     server_args: ServerArgs,
     *,
@@ -1333,8 +1350,29 @@ class SGLangEngine(RayActor):
                 if wait_for_exit is None:
                     kill_process_tree(process.pid)
                 else:
-                    kill_process_tree(process.pid, wait_timeout=wait_for_exit)
+                    self._stop_server_tree(process.pid, wait_for_exit)
                     self.process = None
+
+    def _stop_server_tree(self, pid: int, timeout: float) -> None:
+        import psutil
+
+        # After a timed-out kill, the root may already be gone. Retrying by PID
+        # alone would miss live descendants that have since been reparented.
+        pending = getattr(self, "_pending_server_exit", None)
+        if pending:
+            _wait_for_server_exit(pending, timeout)
+            self._pending_server_exit = None
+            return
+        try:
+            root = psutil.Process(pid)
+            processes = [root, *root.children(recursive=True)]
+        except psutil.NoSuchProcess:
+            processes = []
+        try:
+            kill_process_tree(pid, wait_timeout=timeout)
+        except RuntimeError:
+            self._pending_server_exit = processes
+            raise
 
     def shutdown_for_recovery(self, timeout: float = 15.0) -> None:
         """Confirm the still-observable local server tree exits after
@@ -1347,19 +1385,7 @@ class SGLangEngine(RayActor):
         root = psutil.Process(process.pid)
         processes = [root, *root.children(recursive=True)]
         self.shutdown()
-
-        def still_running(child: psutil.Process) -> bool:
-            try:
-                return child.is_running() and child.status() != psutil.STATUS_ZOMBIE
-            except psutil.NoSuchProcess:
-                return False
-
-        # Orphaned zombies cannot execute or retain GPU resources, but only
-        # their new parent can reap them. Do not wait for that unrelated parent.
-        _, alive = psutil.wait_procs([child for child in processes if still_running(child)], timeout=timeout)
-        alive = [child for child in alive if still_running(child)]
-        if alive:
-            raise RuntimeError(f"SGLang server processes did not exit: {[child.pid for child in alive]}")
+        _wait_for_server_exit(processes, timeout)
 
     def __del__(self):
         """Safety net: kill SGLang child processes when the actor is garbage-

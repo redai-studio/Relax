@@ -140,9 +140,10 @@ def test_deepseek_v41_disables_cached_projections_for_local_weight_updates(
     assert os.environ["SGLANG_OPT_DEEPGEMM_HC_PRENORM"] == expected
 
 
-def _shutdown_process_case(module, zombie):
+def _shutdown_process_case(module, case):
     import psutil
 
+    zombie = case == "exited-zombie"
     # A separate subreaper owns adopted descendants; pytest and PID 1 never
     # acquire the deliberately unreaped zombie used by this regression.
     assert ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) == 0  # PR_SET_CHILD_SUBREAPER
@@ -171,8 +172,11 @@ def _shutdown_process_case(module, zombie):
         assert receiver.poll(2), "Server did not publish its child"
         child = psutil.Process(receiver.recv())
 
-        def terminate_owned_tree(pid):
+        def terminate_owned_tree(pid, wait_timeout=None):
             assert pid == process.pid
+            if not process.is_alive():
+                return
+
             if zombie:
                 child.kill()
             process.kill()
@@ -184,6 +188,8 @@ def _shutdown_process_case(module, zombie):
                 assert time.monotonic() < deadline, "Descendant was not adopted in the expected state"
                 time.sleep(0.01)
             assert child.is_running()  # psutil also reports this for real zombies.
+            if wait_timeout is not None:
+                raise RuntimeError("tree exit timed out")
 
         engine = module.SGLangEngine.__new__(module.SGLangEngine)
         engine.args = SimpleNamespace(rollout_external=False)
@@ -194,7 +200,14 @@ def _shutdown_process_case(module, zombie):
         # process discovery, status, wait_procs and the product method are real.
         module.kill_process_tree = terminate_owned_tree
         try:
-            if zombie:
+            if case == "retry-after-timeout":
+                with pytest.raises(RuntimeError, match="tree exit timed out"):
+                    engine.shutdown(wait_for_exit=0.1)
+                with pytest.raises(RuntimeError, match="SGLang server processes did not exit"):
+                    engine.shutdown(wait_for_exit=0.1)
+                child.kill()
+                engine.shutdown(wait_for_exit=1.0)
+            elif zombie:
                 engine.shutdown_for_recovery(timeout=0.1)
             else:
                 with pytest.raises(RuntimeError, match="SGLang server processes did not exit"):
@@ -231,10 +244,10 @@ def _shutdown_process_case(module, zombie):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux child subreaper and fork")
-@pytest.mark.parametrize("zombie", [True, False], ids=["exited-zombie", "live-orphan"])
-def test_sglang_engine_shutdown_for_recovery_counts_only_running_processes(sglang_engine_module, zombie):
+@pytest.mark.parametrize("case", ["exited-zombie", "live-orphan", "retry-after-timeout"])
+def test_sglang_engine_shutdown_counts_only_running_processes(sglang_engine_module, case):
     process = multiprocessing.get_context("fork").Process(
-        target=_shutdown_process_case, args=(sglang_engine_module, zombie)
+        target=_shutdown_process_case, args=(sglang_engine_module, case)
     )
     process.start()
     try:
