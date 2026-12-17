@@ -59,7 +59,7 @@ SFT 使用可训练视觉塔时，各 rank 每个 microbatch 必须进入相同�
 
 优化器和学习率以 Turbo YAML/JSON 的 `optimizer` 为准，Megatron CLI 优化器参数不会覆盖它。显式 `warmup_steps`（包括 `0`）优先于 `warmup_ratio`。batch size 和数据路径仍通过 CLI 设置。
 
-Ulysses CP 目前仅支持 SFT。Qwen4 Exp SFT 可以组合 CP 与 `memory.chunk_loss: true`，通过 `memory.chunk_loss_size` 指定分块行数；要求 TP=1、MTP 关闭，且保持 `memory.chunk_batch: false`。`chunk_batch` 与 `chunk_loss` 是不同配置，不能用前者替代后者。
+Qwen4 Exp SFT 支持同时启用 MTP 和分块损失（`memory.chunk_loss: true`）。分块损失要求 TP=1、`memory.chunk_batch: false`，并使用 CP=1 或 Ulysses CP（仅支持 SFT）。`memory.chunk_loss_size` 指定每块的行数，取正整数。
 
 全层 128-NPU SFT 脚本为 `scripts/training/sft/run-qwen3.8-flash-next-sft-fsdp-turbo-128xnpu.sh`，使用 `configs/turbo_config/qwen3_8_flash_next.yaml`。通过 `HF_CHECKPOINT` 指定模型目录、`DATA_DIR` 指定训练 parquet 所在目录；`LOAD_PATH` 用于续训，`SAVE_INTERVAL` 可覆盖默认的 5000 步保存间隔。始终开启 per-token loss。
 
@@ -578,7 +578,10 @@ SFT 还会用到通用的[数据配置](#数据配置)参数，特别是 `--inpu
 | `--rm-type-infer` | flag | False | 无显式类型时按注册的 label matcher 推断 Reward 类型；与显式类型冲突时告警并以显式类型优先 |
 | `--custom-rm-path` | str | None | 自定义 Reward 函数路径。单样本函数接收一个样本；batch/group 函数接收完整样本列表，并为每个样本返回一个结果。会绕过格式感知路由 |
 | `--reward-max-concurrency` | int | 64 | 每个调用方进程内同时执行的 Reward 调用数上限。一次自定义 batch/group 调用计为一个调用 |
-| `--reward-num-workers` | int | 16 | 用于执行同步 Reward 的 Ray Actor 数量。异步自定义 Reward 不使用这些 worker |
+| `--reward-num-workers` | int | 16 | 每个同步判分池的 Ray Actor 数量。Ray 会尽量将它们分散到符合资源条件的节点。异步自定义 Reward 在调用进程内执行 |
+| `--async-eval-reward-num-workers` | int | 沿用 `--reward-num-workers` | 后台评测执行同步 Reward 函数时使用的 worker 数量，最小为 1。前台执行同步判分时复用训练池。与 `--disable-eval-async-judge` 同时显式设置时，Relax 会在启动时提示该数量不生效 |
+| `--reward-worker-max-concurrency` | int | 1 | 每个 worker 进程内可同时执行的同步自定义 Reward 调用数。线程安全的函数可设为大于 1 的值以启用多线程。函数若需独占进程内状态或必须在主线程执行，请使用 1 |
+| `--reward-worker-startup-concurrency` | int | 16 | 每个同步判分池每批最多启动的 Actor 数量。上一批全部就绪后才提交下一批，设为 0 会一次性提交整个池 |
 | `--reward-key` | str | None | Reward 函数返回 dict 时提取 reward 值的 key |
 | `--eval-reward-key` | str | None | 评估时的 reward key。None 时等于 `--reward-key` |
 | `--group-rm` | flag | False | 是否对整个 group 做 Reward 计算 |
@@ -586,11 +589,11 @@ SFT 还会用到通用的[数据配置](#数据配置)参数，特别是 `--inpu
 | `--custom-reward-post-process-path` | str | None | 自定义 reward 后处理函数路径。默认是 GRPO 的归一化处理 |
 | `--custom-convert-samples-to-train-data-path` | str | None | 自定义样本到训练数据的转换函数。签名：`def convert_samples_to_train_data(args, samples) -> dict` |
 
-Agent Judge 可通过 `--group-rm --custom-rm-path package.module.score_group` 接入训练。
-异步回调按收到的样本顺序构建 `GroupRequest`，为每条记录分配唯一的候选 ID，并返回 `relax.engine.judges.BridgeRuntime`
-的 `await runtime.evaluate(request)`。回调负责配置 provider、聚合策略并在结束时关闭 runtime。
-有效结果的每条候选 payload 须提供数值 `reward`；配置 `--reward-key` 时，使用指定字段并保留整个
-payload 字典。回调未显式处理被拒绝的组时，训练奖励入口会抛出 `RewardExecutionError`。
+如果同步自定义 Reward 主要在等待外部 Judge，并且支持多线程并发，可设置 `--reward-num-workers 96 --reward-worker-max-concurrency 2`。这样每个进程可用两个线程同时判分。要让一个调用方用满这 192 个位置，需将 `--reward-max-concurrency` 设为至少 192。
+
+如果启用多线程的作业还调用了内置同步 Reward，Relax 会按需为内置函数创建独立的进程池。池中每个 worker 一次执行一个调用。
+
+Agent Judge 可通过 `--group-rm --custom-rm-path package.module.score_group` 接入训练。异步回调按收到的样本顺序构建 `GroupRequest`，为每条记录分配唯一的候选 ID，并返回 `relax.engine.judges.BridgeRuntime` 的 `await runtime.evaluate(request)`。回调负责配置 provider、聚合策略并在结束时关闭 runtime。每条有效候选的 payload 须提供数值 `reward`。配置 `--reward-key` 时，使用指定字段并保留整个 payload 字典。回调未显式处理被拒绝的组时，训练奖励入口会抛出 `RewardExecutionError`。
 
 ---
 

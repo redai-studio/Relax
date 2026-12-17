@@ -159,6 +159,9 @@ def _allocate_genrm_engine_addr_and_ports(*, args, new_engines, port_window_inde
     see a given port as free (probe-then-bind race) and then collide when
     their SGLang servers actually bind it.
     """
+    # The judge has its own topology, independent of the rollout policy.
+    config = getattr(args, "genrm_engine_config", None) or {}
+    dist_ports = 30 + config.get("dp_size", 1) * config.get("attn_dp_size", 1)
     window_start = _GENRM_PORT_BASE + port_window_index * _GENRM_PORT_WINDOW_SIZE
     window_end = window_start + _GENRM_PORT_WINDOW_SIZE - 1
     if port_window_index < 0 or window_end > _MAX_PORT:
@@ -168,8 +171,6 @@ def _allocate_genrm_engine_addr_and_ports(*, args, new_engines, port_window_inde
         )
 
     num_engines_per_node = max(1, min(args.num_gpus_per_node, args.genrm_num_gpus) // args.genrm_num_gpus_per_engine)
-    engine_config = args.genrm_engine_config or {}
-    dp_size = args.sglang_dp_size if genrm_inherits_rollout_config(engine_config) else engine_config.get("dp_size", 1)
     addr_and_ports = {}
 
     visited_nodes = set()
@@ -214,14 +215,14 @@ def _allocate_genrm_engine_addr_and_ports(*, args, new_engines, port_window_inde
             num_node_per_engine = args.genrm_num_gpus_per_engine // args.num_gpus_per_node
             if rank % num_node_per_engine == 0:
                 # First node in the engine, allocate dist_init_addr port
-                dist_init_addr = f"{get_addr()}:{get_port(30 + dp_size)}"
+                dist_init_addr = f"{get_addr()}:{get_port(dist_ports)}"
                 for i in range(num_node_per_engine):
                     addr_and_ports.setdefault(rank + i, {})
                     addr_and_ports[rank + i]["dist_init_addr"] = dist_init_addr
         else:
             for i in range(num_engines_on_this_node):
                 addr_and_ports.setdefault(rank + i, {})
-                addr_and_ports[rank + i]["dist_init_addr"] = f"{get_addr()}:{get_port(30 + dp_size)}"
+                addr_and_ports[rank + i]["dist_init_addr"] = f"{get_addr()}:{get_port(dist_ports)}"
 
     for rank, _ in new_engines:
         for key in ["port", "nccl_port", "dist_init_addr"]:

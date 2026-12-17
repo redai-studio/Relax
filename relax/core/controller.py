@@ -2308,6 +2308,11 @@ class Controller:
 
                 fence_checkpoint_publishers(config.save)
             recovery_load_path(config)
+
+            # Serve serializes config during initialization. The old Ray job no longer owns any references.
+            from relax.backends.sglang.admin_auth import refresh_rollout_admin_key
+
+            refresh_rollout_admin_key(config)
             self.__init__(config, runtime_env, fault_events=self._fault_events, fault_recovery=self._fault_recovery)
             self._fault_rebuild_ready = self._fault_recovery
             if self._fault_events is not None:

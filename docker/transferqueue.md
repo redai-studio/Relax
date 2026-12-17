@@ -1,6 +1,6 @@
 # TransferQueue source pin
 
-The [pinned TransferQueue revision](https://github.com/redai-studio/TransferQueue/commit/450bd6e3e564b6cb9fc2a224957d1b8bade4f310) includes the sampler, lifecycle, replay and readiness changes used by Relax. CUDA, ROCm and NPU images install this Git commit directly with pip. Rebuild the training image when upgrading from an older wheel.
+The [pinned TransferQueue revision](https://github.com/redai-studio/TransferQueue/commit/806f2167578cc4572df631bcc77a1c3b50bfc9d9) includes the sampler, lifecycle, replay and readiness changes used by Relax. CUDA, ROCm and NPU images install this Git commit directly with pip. Rebuild the training image when upgrading from an older wheel.
 
 ## Required behavior
 
@@ -27,7 +27,7 @@ Consumers must back off between empty polls. TransferQueue preserves the product
 Use the same Git requirement as the training images in an environment with the runtime dependencies installed.
 
 ```bash
-python -m pip install --no-cache-dir --no-deps --force-reinstall "transferqueue @ git+https://github.com/redai-studio/TransferQueue.git@450bd6e3e564b6cb9fc2a224957d1b8bade4f310"
+python -m pip install --no-cache-dir --no-deps --force-reinstall "transferqueue @ git+https://github.com/redai-studio/TransferQueue.git@806f2167578cc4572df631bcc77a1c3b50bfc9d9"
 ```
 
 Update the full commit in the CUDA, ROCm and NPU Dockerfiles and the Harbor overlay together. The package version alone can refer to multiple commits. Harbor checks the resolved Git commit in pip's `direct_url.json` before installation.

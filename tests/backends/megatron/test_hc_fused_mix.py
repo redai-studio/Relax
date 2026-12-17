@@ -182,7 +182,7 @@ def test_hc_fusion_fp32_fallback_and_output_mixer(runtime):
 
 @gpu
 @pytest.mark.parametrize(("hidden_size", "rank"), [(2560, 320), (2048, 256), (1536, 192), (4096, 384), (4100, 192)])
-@pytest.mark.parametrize(("combine", "triton"), [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize(("combine", "triton"), [(False, False), (False, True), (True, False), (True, True)])
 def test_hc_fusion_production_width_dynamic_tokens(runtime, monkeypatch, combine, triton, hidden_size, rank):
     make, original = runtime
     monkeypatch.setenv("RELAX_QWEN38_HC_TRITON_MIX", "true" if triton else "0")

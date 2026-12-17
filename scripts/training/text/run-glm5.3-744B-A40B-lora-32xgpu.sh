@@ -148,9 +148,8 @@ esac
 SGLANG_ARGS=(
     --rollout-num-gpus-per-engine 32
     --sglang-mem-fraction-static "${SGLANG_MEM_FRACTION_STATIC:-0.88}"
-    --sglang-enable-dp-attention
     --sglang-ep-size 32
-    --sglang-dp-size 4
+    --sglang-attn-dp-size 4
     --sglang-moe-dense-tp-size 1
     --sglang-moe-a2a-backend deepep
     --sglang-moe-runner-backend deep_gemm
@@ -175,7 +174,7 @@ SGLANG_ARGS=(
 )
 # Validate memory headroom before opting into decode graphs on a new layout.
 if [[ "${SGLANG_ENABLE_CUDA_GRAPH:-0}" != "1" ]]; then
-    SGLANG_ARGS+=(--sglang-disable-cuda-graph)
+    SGLANG_ARGS+=(--sglang-disable-decode-cuda-graph)
 fi
 
 # Interval >=2 preserves initial eval/0.jsonl (the first update also has id 0).
