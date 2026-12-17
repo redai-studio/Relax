@@ -643,6 +643,7 @@ async def test_total_first_ir_deadline_also_bounds_a_pending_stage_waiter(monkey
         await h.runtime.lease_group(stream, 0)
         assert await asyncio.wait_for(h.runtime.collect_group(stream), 2) is None
         assert not h.runtime.resident_group_count
+        await eventually(lambda: not h.shard._session_records)
         metrics = await h.runtime.collect_first_request_metrics()
         assert metrics["agentic/startup/first_ir_timeout_count"] >= 1
         assert metrics["agentic/startup/first_ir_waiting_count"] == 0
