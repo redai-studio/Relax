@@ -186,7 +186,7 @@ def remove_dead_router_worker(
 # TimeoutError instead of blocking rank-0 in ray.get() (and every other rank at
 # the downstream offload barrier) indefinitely.
 _GENRM_OFFLOAD_DRAIN_TIMEOUT_S = 120.0
-_GENRM_OFFLOAD_RELEASE_TIMEOUT_S = 120.0
+_GENRM_OFFLOAD_RELEASE_TIMEOUT_S = Envs.GENRM_OFFLOAD_RELEASE_TIMEOUT_S
 _SGLANG_HTTP_ATTEMPT_TIMEOUT_S = 30.0
 _MIN_HTTP_TIMEOUT_S = 1.0
 
