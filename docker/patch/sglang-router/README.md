@@ -54,19 +54,9 @@ R3 storage/ownership with CPU capture and worker boundaries.
 
 ## Image build
 
-The CUDA `router_builder` stage uses the final image's `TRAIN_IMAGE`,
-including external training images. The NPU builder and runtime share the
-same CANN base. The builder installs Rust 1.97.1
-and maturin 1.9.6, verifies the pinned source archive, applies the router patch,
-and builds a wheel with the checked-in Cargo lockfile and `--locked`. Rust and
-build-only dependencies remain in the builder stage. `ROUTER_BUILD_JOBS`
-(default: 16) controls build parallelism.
+The CUDA `router_builder` stage uses the final image's `TRAIN_IMAGE`, including external training images. The NPU builder and runtime share the same CANN base. The builder installs Rust 1.97.1 and maturin 1.9.6, verifies the pinned source archive, applies the router patch, and builds a wheel with the checked-in Cargo lockfile and `--locked`. Rust and build-only dependencies remain in the builder stage. `ROUTER_BUILD_JOBS` (default: 16) controls build parallelism.
 
-The NPU image installs the wheel before Python requirements and pins its version
-for dependency resolution. The CUDA images install it after Python requirements. Its version is `0.3.2+slime.dpaware`. The packaged
-`sglang_router/_relax_build.json` records the source commit, archive checksum,
-patch checksum, lockfile checksum and Rust version. The image build verifies
-that the native extension imports and the expected patched version is loaded.
+The NPU image installs the wheel before Python requirements and pins its version for dependency resolution. The CUDA images install it after Python requirements. Its version is `0.3.2+slime.dpaware`. The packaged `sglang_router/_relax_build.json` records the source commit, archive checksum, patch checksum, lockfile checksum and Rust version. The image build verifies that the native extension imports and the expected patched version is loaded.
 
 ## Build an isolated wheel
 

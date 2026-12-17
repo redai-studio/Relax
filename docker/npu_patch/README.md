@@ -13,36 +13,16 @@ Target versions and commit pins are the `ARG *_COMMIT` values in `Dockerfile.npu
 | `sgl-kernel-npu.patch`             | sgl-kernel-npu 2026.11.0.post4            | unchanged from the 920 image                                                                                                                                                                                                                                                                                                                                                                                     |
 | `hyper-multicore-ready-init.patch` | hyper-multicore `1065f23`                 | ready-state initialization race fix                                                                                                                                                                                                                                                                                                                                                                              |
 
-The NPU image installs `megatron-energon==7.2.2` and
-`multi-storage-client==0.25.0` with MindSpeed-Bridge. These releases support
-`psutil==6.0.0` and `filelock==3.32.7` without changes to package metadata.
+The NPU image installs `megatron-energon==7.2.2` and `multi-storage-client==0.25.0` with MindSpeed-Bridge. These releases support `psutil==6.0.0` and `filelock==3.32.7` without changes to package metadata.
 
-The NPU image applies `sglang-npu-kv-offload.patch` after `sglang-npu.patch`.
-It clears and synchronizes KV caches before offload, skips redundant flushes
-while offloaded, and allows 1800 seconds for unbalanced model loading.
-The kernel build applies `sgl-kernel-npu-deepep-9392.patch` after
-`sgl-kernel-npu.patch` to build DeepEP for Ascend910_9392.
+The NPU image applies `sglang-npu-kv-offload.patch` after `sglang-npu.patch`. It clears and synchronizes KV caches before offload, skips redundant flushes while offloaded, and allows 1800 seconds for unbalanced model loading. The kernel build applies `sgl-kernel-npu-deepep-9392.patch` after `sgl-kernel-npu.patch` to build DeepEP for Ascend910_9392.
 
-The Qwen3.5 9B/35B SGLang optimization series from the v0.5.15 image is not
-carried to SGLang `eef42710c4507a506b`: that release includes native
-Qwen3.8-Flash-Next NPU support, while the old Qwen3.5 model code was
-refactored upstream. `sglang-npu.patch` keeps only model-independent Relax
-runtime compatibility changes.
+The Qwen3.5 9B/35B SGLang optimization series from the v0.5.15 image is not carried to SGLang `eef42710c4507a506b`: that release includes native Qwen3.8-Flash-Next NPU support, while the old Qwen3.5 model code was refactored upstream. `sglang-npu.patch` keeps only model-independent Relax runtime compatibility changes.
 
-MindSpeed-Bridge's Qwen4Exp feature series lives on the `qwen4_exp_lazy` branch
-of https://gitcode.com/hw-pbclouds/MindSpeed-Bridge (push the local branch
-before building the image) and `Dockerfile.npu` pins the branch head through
-`MINDSPEED_BRIDGE_COMMIT`. That branch provides MTP forwarding. After checkout,
-`mindspeed-bridge-qwen3-vl-gdn-backend.patch` selects the Qwen3-VL GDN backend from
-`MINDSPEED_BRIDGE_GDN_BACKEND` when set, and otherwise uses the Bridge configuration.
-The same patch updates the checkout's `requirements.txt` to the image's
-`transformers==5.16.1` pin before the editable install.
+MindSpeed-Bridge's Qwen4Exp feature series lives on the `qwen4_exp_lazy` branch of https://gitcode.com/hw-pbclouds/MindSpeed-Bridge (push the local branch before building the image) and `Dockerfile.npu` pins the branch head through `MINDSPEED_BRIDGE_COMMIT`. That branch provides MTP forwarding. After checkout, `mindspeed-bridge-qwen3-vl-gdn-backend.patch` selects the Qwen3-VL GDN backend from `MINDSPEED_BRIDGE_GDN_BACKEND` when set, and otherwise uses the Bridge configuration. The same patch updates the checkout's `requirements.txt` to the image's `transformers==5.16.1` pin before the editable install.
 
 The `fsdp_turbo/` subdirectory contains the patches for `docker/Dockerfile.npu_turbo` (Megatron Core v0.16.1, Megatron-Bridge v0.3.1, MindSpeed-Ops `7ccec744`). Keep these patches separate from those used by the 26.2 image. The 26.2 NPU stack omits `mindspeed-bridge.patch`, `mindspeed-bridge-qwen4-exp.patch` and `torch-memory-saver.patch`.
 
-Qwen4 custom operators are built from `ops-transformer feature/qwen4_exp`
-(`9024c37`). The image installs QSA (`qwen38_qsa`) and mHC (`mhc_tgr`) together
-from `qwen38-qsa-hc.run`.
+Qwen4 custom operators are built from `ops-transformer feature/qwen4_exp` (`9024c37`). The image installs QSA (`qwen38_qsa`) and mHC (`mhc_tgr`) together from `qwen38-qsa-hc.run`.
 
-The final image pins `transformers==5.16.1` and `tokenizers==0.23.3`
-(transformers 5.16.1 requires `tokenizers>=0.23.1,<0.24.0`).
+The final image pins `transformers==5.16.1` and `tokenizers==0.23.3` (transformers 5.16.1 requires `tokenizers>=0.23.1,<0.24.0`).
