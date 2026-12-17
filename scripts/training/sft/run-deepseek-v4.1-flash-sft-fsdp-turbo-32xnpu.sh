@@ -9,26 +9,73 @@ TURBO_CONFIG="${TURBO_CONFIG:-$RELAX_ROOT/configs/turbo_config/deepseek_v41_flas
 : "${HF_CHECKPOINT:?Set HF_CHECKPOINT to the composite DeepSeek V4.1 Flash checkpoint}"
 : "${DATA_PATH:?Set DATA_PATH to a multimodal SFT JSONL or Parquet file}"
 
-args=(
+RESOURCE_ARGS=(
     --resource '{"sft":[1,0],"actor":[1,32]}'
-    --nnodes 2 --num-gpus-per-node 16 --colocate
-    --train-backend fsdp_turbo --turbo-config "$TURBO_CONFIG"
+    --nnodes 2
+    --num-gpus-per-node 16
+    --colocate
+)
+
+BACKEND_ARGS=(
+    --train-backend fsdp_turbo
+    --turbo-config "$TURBO_CONFIG"
+)
+
+CKPT_ARGS=(
     --hf-checkpoint "$HF_CHECKPOINT"
-    --loss-type sft --num-rollout "${NUM_STEPS:-14}" --num-epoch 1
-    --global-batch-size 16 --micro-batch-size 1
-    --max-tokens-per-gpu 8192 --seq-length 8192 --rollout-max-context-len 8192
-    --calculate-per-token-loss --use-dynamic-batch-size --balance-data
-    --sft-max-in-flight-steps 1 --num-data-storage-units 4
-    --prompt-data "$DATA_PATH" --input-key messages --tool-key tools
+)
+
+SFT_ARGS=(
+    --loss-type sft
+    --num-rollout "${NUM_STEPS:-14}"
+    --num-epoch 1
+    --global-batch-size 16
+    --micro-batch-size 1
+    --max-tokens-per-gpu 8192
+    --seq-length 8192
+    --rollout-max-context-len 8192
+    --calculate-per-token-loss
+    --use-dynamic-batch-size
+    --balance-data
+    --sft-max-in-flight-steps 1
+    --num-data-storage-units 4
+)
+
+DATA_ARGS=(
+    --prompt-data "$DATA_PATH"
+    --input-key messages
+    --tool-key tools
     --apply-chat-template-kwargs '{"thinking_mode":"thinking","preserve_thinking":true}'
     --multimodal-keys '{"image":"images"}'
-    --sft-invalid-multimodal-strategy error --sft-oversize-strategy skip
-    --seed 1234 --sft-prefetch-num-workers 4 --sft-prefetch-buffer-size 32 --sft-tq-timeout-minutes 60
-    --freeze-params-name-list '^model[.]vision[.]' '^model[.]aligner[.]' '^model[.]image_'
-    '[.]ffn[.]gate[.]' '[.]attn[.]indexer[.]' '[.]engram[.]embed[.]'
+    --sft-invalid-multimodal-strategy error
+    --sft-oversize-strategy skip
+    --seed 1234
+    --sft-prefetch-num-workers 4
+    --sft-prefetch-buffer-size 32
+    --sft-tq-timeout-minutes 60
 )
+
+FREEZE_ARGS=(
+    --freeze-params-name-list
+    '^model[.]vision[.]'
+    '^model[.]aligner[.]'
+    '^model[.]image_'
+    '[.]ffn[.]gate[.]'
+    '[.]attn[.]indexer[.]'
+    '[.]engram[.]embed[.]'
+)
+
+TRAIN_ARGS=(
+    "${RESOURCE_ARGS[@]}"
+    "${BACKEND_ARGS[@]}"
+    "${CKPT_ARGS[@]}"
+    "${SFT_ARGS[@]}"
+    "${DATA_ARGS[@]}"
+    "${FREEZE_ARGS[@]}"
+)
+
 if [[ "${DRY_RUN:-0}" == 1 ]]; then
-    printf '%q ' python3 -m relax.entrypoints.train "${args[@]}"
+    printf '%q ' python3 -m relax.entrypoints.train "${TRAIN_ARGS[@]}"
     printf '\n'
     exit 0
 fi
@@ -62,4 +109,4 @@ PY
 )
 ray job submit ${RAY_NO_WAIT:+--no-wait} --address="$RAY_JOB_ADDRESS" \
     --runtime-env-json="$RUNTIME_ENV_JSON" \
-    -- python3 -m relax.entrypoints.train "${args[@]}"
+    -- python3 -m relax.entrypoints.train "${TRAIN_ARGS[@]}"
