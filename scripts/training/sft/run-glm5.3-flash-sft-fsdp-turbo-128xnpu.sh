@@ -1,33 +1,35 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-# GLM-5.3-Flash multimodal SFT on native FSDPTurbo, one 910C host with 16 logical devices.
-# See configs/turbo_config/glm5_3_flash/README.md for setup and alignment details.
+# Full 45-layer GLM-5.3-Flash multimodal SFT on native FSDPTurbo (8x 910C hosts / 128 logical dies).
+# See configs/turbo_config/glm5_3_flash/README.md for setup and parallelism details.
 set -eo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 RELAX_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 export RELAX_ROOT
-NNODES="${NNODES:-1}"
+NNODES="${NNODES:-8}"
 NUM_GPUS_PER_NODE="${NUM_GPUS_PER_NODE:-16}"
 TOTAL_DEVICES=$((NNODES * NUM_GPUS_PER_NODE))
-if [[ -z "${TURBO_CONFIG:-}" ]]; then
-    if [[ "$TOTAL_DEVICES" == 32 ]]; then
-        TURBO_CONFIG="$RELAX_ROOT/configs/turbo_config/glm5_3_flash/32die.yaml"
-    else
-        TURBO_CONFIG="$RELAX_ROOT/configs/turbo_config/glm5_3_flash/16die.yaml"
-    fi
-fi
+TURBO_CONFIG="${TURBO_CONFIG:-$RELAX_ROOT/configs/turbo_config/glm5_3_flash/128die.yaml}"
 FSDPTURBO_ROOT="${FSDPTURBO_ROOT:-/root/FSDPTurbo}"
 MEGATRON="${MEGATRON:-/root/Megatron-LM}"
 MEGATRON_BRIDGE_SRC="${MEGATRON_BRIDGE_SRC:-/root/Megatron-Bridge/src}"
 MINDSPEED="${MINDSPEED:-/root/MindSpeed}"
-: "${HF_CHECKPOINT:?Set HF_CHECKPOINT to the GLM-5.3-Flash BF16 checkpoint directory}"
+: "${HF_CHECKPOINT:?Set HF_CHECKPOINT to the full 45-layer GLM-5.3-Flash BF16 checkpoint directory}"
 : "${DATA_PATH:?Set DATA_PATH to an OpenSearch-VL JSONL or Parquet file}"
 
 GLOBAL_BATCH_SIZE="${GLOBAL_BATCH_SIZE:-128}"
 OPENSEARCH_TOOL_TEMPLATE="${OPENSEARCH_TOOL_TEMPLATE:-1}"
+SFT_LOGITS_CHUNK_SIZE="${SFT_LOGITS_CHUNK_SIZE-1024}"
+DATA_PAD_SIZE_MULTIPLIER="${DATA_PAD_SIZE_MULTIPLIER-2048}"
 
-if [[ -n "${APPLY_CHAT_TEMPLATE_KWARGS:-}" ]]; then
+if [[ -n "${CHAT_KWARGS_FILE:-}" ]]; then
+    if [[ ! -r "$CHAT_KWARGS_FILE" ]]; then
+        echo "Missing CHAT_KWARGS_FILE: $CHAT_KWARGS_FILE" >&2
+        exit 1
+    fi
+    CHAT_TEMPLATE_KWARGS="$(cat "$CHAT_KWARGS_FILE")"
+elif [[ -n "${APPLY_CHAT_TEMPLATE_KWARGS:-}" ]]; then
     CHAT_TEMPLATE_KWARGS="$APPLY_CHAT_TEMPLATE_KWARGS"
 elif [[ "$OPENSEARCH_TOOL_TEMPLATE" == 1 && -r "$HF_CHECKPOINT/chat_template.jinja" ]]; then
     CHAT_TEMPLATE_KWARGS=$(python3 - "$HF_CHECKPOINT" <<'PY'
@@ -58,7 +60,7 @@ args=(
     --nnodes "$NNODES" --num-gpus-per-node "$NUM_GPUS_PER_NODE" --colocate
     --train-backend fsdp_turbo --turbo-config "$TURBO_CONFIG"
     --hf-checkpoint "$HF_CHECKPOINT"
-    --loss-type sft --num-rollout "${NUM_STEPS:-14}" --num-epoch "${NUM_EPOCH:-1}"
+    --loss-type sft --num-epoch "${NUM_EPOCH:-1}"
     --rollout-batch-size "$GLOBAL_BATCH_SIZE" --global-batch-size "$GLOBAL_BATCH_SIZE" --micro-batch-size 1
     --max-tokens-per-gpu 32768 --seq-length 32768 --rollout-max-context-len 32768
     --calculate-per-token-loss --use-dynamic-batch-size
@@ -67,12 +69,21 @@ args=(
     --apply-chat-template-kwargs "$CHAT_TEMPLATE_KWARGS"
     --multimodal-keys '{"image":"images"}' --image-max-token-num 1024
     --sft-ignore-empty-think --sft-invalid-multimodal-strategy skip --sft-oversize-strategy skip
-    --seed 42 --balance-data
+    --seed "${SEED:-42}" --balance-data
     --sft-prefetch-num-workers 16 --sft-prefetch-buffer-size 256 --sft-tq-timeout-minutes 120
     --distributed-timeout-minutes 120
     --freeze-params-name-list '^model[.]visual[.]'
-    "$@"
 )
+if [[ -n "${NUM_STEPS:-}" ]]; then
+    args+=(--num-rollout "$NUM_STEPS")
+fi
+if [[ -n "${SFT_LOGITS_CHUNK_SIZE:-}" ]]; then
+    args+=(--sft-chunked-logits --sft-logits-chunk-size "$SFT_LOGITS_CHUNK_SIZE")
+fi
+if [[ -n "${DATA_PAD_SIZE_MULTIPLIER:-}" ]]; then
+    args+=(--data-pad-size-multiplier "$DATA_PAD_SIZE_MULTIPLIER")
+fi
+args+=("$@")
 if [[ "${DRY_RUN:-0}" == 1 ]]; then
     printf '%q ' python3 -m relax.entrypoints.train "${args[@]}"
     printf '\n'
@@ -97,7 +108,6 @@ if [[ ! -r "$HF_CHECKPOINT/model.safetensors.index.json" && ! -r "$HF_CHECKPOINT
     exit 1
 fi
 
-CANN_SITE="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages"
 export PYTORCH_NPU_ALLOC_CONF="${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:True}"
 export HCCL_NPU_SOCKET_PORT_RANGE="${HCCL_NPU_SOCKET_PORT_RANGE:-auto}"
 export HCCL_CONNECT_TIMEOUT="${HCCL_CONNECT_TIMEOUT:-600}"
@@ -142,13 +152,9 @@ export no_proxy="${no_proxy:+$no_proxy,}127.0.0.1,localhost"
 export NO_PROXY="${NO_PROXY:+$NO_PROXY,}127.0.0.1,localhost"
 # Avoid spawning hundreds of idle Ray workers on high-core-count 910C hosts during driver connect.
 export RAY_prestart_worker_first_driver="${RAY_prestart_worker_first_driver:-0}"
-if (( NNODES > 1 )); then
-    if [[ -z "${RELAX_ENTRYPOINT_MODE:-}" || -z "${MASTER_ADDR:-}" ]]; then
-        echo "ERROR: Multi-node (NNODES=$NNODES) requires an externally managed Ray cluster with RELAX_ENTRYPOINT_MODE and MASTER_ADDR set; refusing to fall through to local-npu.sh cleanup." >&2
-        exit 1
-    fi
-elif [[ -z "${RELAX_ENTRYPOINT_MODE:-}" ]]; then
-    source "$SCRIPT_DIR/../../entrypoint/local-npu.sh"
+if [[ -z "${RELAX_ENTRYPOINT_MODE:-}" || ( -z "${MASTER_ADDR:-}" && -z "${RAY_ADDRESS:-}" ) ]]; then
+    echo "ERROR: Full 45-layer 128-die training (NNODES=$NNODES) requires an externally managed Ray cluster with RELAX_ENTRYPOINT_MODE and MASTER_ADDR (or RAY_ADDRESS) set." >&2
+    exit 1
 fi
 if [[ -n "${MASTER_ADDR:-}" && ",$no_proxy," != *",$MASTER_ADDR,"* ]]; then
     export no_proxy="$no_proxy,$MASTER_ADDR"
@@ -202,7 +208,8 @@ for opt_key in (
 print(json.dumps(runtime))
 PY
 )
-ray job submit ${RAY_NO_WAIT:+--no-wait} --address="${RAY_ADDRESS:-http://${MASTER_ADDR}:8265}" \
+ray job submit ${RAY_NO_WAIT:+--no-wait} ${SUBMISSION_ID:+--submission-id "${SUBMISSION_ID}"} \
+    --address="${RAY_ADDRESS:-http://${MASTER_ADDR}:8265}" \
     ${WORKING_DIR:+--working-dir "${WORKING_DIR}"} \
     --runtime-env-json="$RUNTIME_ENV_JSON" \
     -- python3 -m relax.entrypoints.train "${args[@]}"

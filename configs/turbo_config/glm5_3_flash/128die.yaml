@@ -1,9 +1,11 @@
-# GLM-5.3-Flash (16L reduced or custom depth), 16 logical 910C devices.
+# GLM-5.3-Flash (full 45L), 8x 910C hosts = 64 physical cards / 128 logical dies.
+# EP=16 stays 100% intra-node (16 dies/host over HCCS) while E-FSDP=8 shards experts across 8 hosts.
 # Paths and step count come from Relax CLI flags.
 # FP32 offloaded optimizer parameters and BF16 FSDP compute.
 relax_performance:
   adamw_fused: true
 model:
+  num_hidden_layers: 45
   torch_dtype: fp32
   attn_implementation: eager
   dsa_implementation: sfa
@@ -24,7 +26,7 @@ optimizer:
   clip_grad_norm_type: 2.0
 run:
   seed: 42
-  max_steps: -1  # Relax drives the step count (T_max = --num-rollout for SFT).
+  max_steps: -1  # Relax drives the step count (T_max = --num-rollout or epoch steps for SFT).
   logging_steps: 1
 data:
   batch_size: 1
@@ -32,13 +34,13 @@ data:
   max_seq_length: 32768
 distributed:
   data_parallel_size: 1
-  fully_shard_parallel_size: 16
+  fully_shard_parallel_size: 128
   tensor_parallel_size: 1
   ulysses_parallel_size: 1
   kcp_parallel_size: 1
   kv_allgather_parallel_size: 1
   expert_parallel_size: 16
-  expert_fully_shard_parallel_size: 1
+  expert_fully_shard_parallel_size: 8
   expert_data_parallel_size: 1
   fsdp_plan:
     # Populated dynamically by _exclude_frozen_visual_from_fsdp when model.visual is fully frozen.
@@ -73,6 +75,18 @@ memory:
   chunk_loss: false
   recompute: true
   recompute_plan:
-    - model.language_model.layers.{*}
+    use_reentrant: false
+    flatten_inputs: true
+    swap_inputs: true
+    apply_modules:
+      - model.language_model.layers.{*}
+  swap_plan:
+    capacity_mb: 1024
+    keep_rate: 0.0
+    enable_prefetch: false
+    eviction_policy: fifo
+    cpu_arena_slab_size_mb: null
+    cpu_arena_pool_policy: none
+    pin_memory: false
 quantization:
   quantization_plan: null

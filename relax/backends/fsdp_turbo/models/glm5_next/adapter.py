@@ -21,6 +21,51 @@ logger = get_logger(__name__)
 _CE_CHUNK_ROWS = 4096
 
 
+def resolve_glm5_ce_chunk_rows(args: Any) -> int:
+    """Return supervised-token FP32 CE chunk size, keeping 4096 unless opted
+    in.
+
+    Note: ``--sft-logits-chunk-size`` defaults to 1024 in the argument parser even
+    when omitted, so we honor it only when ``--sft-chunked-logits`` is explicitly
+    enabled.
+    """
+    if bool(getattr(args, "sft_chunked_logits", False)):
+        raw = getattr(args, "sft_logits_chunk_size", None)
+        if raw is not None and int(raw) > 0:
+            return int(raw)
+    return _CE_CHUNK_ROWS
+
+
+@torch.no_grad()
+def glm5_next_snapshot_update_probe(model: torch.nn.Module) -> tuple[str, torch.nn.Parameter, torch.Tensor] | None:
+    """Snapshot one local trainable parameter shard before optimizer.step()."""
+    from torch.distributed.tensor import DTensor
+
+    for name, param in model.named_parameters():
+        if not param.requires_grad or param.grad is None:
+            continue
+        local = param.to_local() if isinstance(param, DTensor) else param
+        if local.numel() == 0:
+            continue
+        return name, param, local.detach().float().clone()
+    return None
+
+
+@torch.no_grad()
+def glm5_next_measure_update_probe(
+    probe: tuple[str, torch.nn.Parameter, torch.Tensor] | None,
+) -> dict[str, Any] | None:
+    """Return L2 delta of the probed parameter shard after optimizer.step()."""
+    if probe is None:
+        return None
+    from torch.distributed.tensor import DTensor
+
+    name, param, before = probe
+    local = param.to_local() if isinstance(param, DTensor) else param
+    delta = (local.detach().float() - before).norm().item()
+    return {"param": name.removeprefix("model."), "update_l2": float(delta)}
+
+
 def is_glm5_next_audit_enabled() -> bool:
     """Return True only when the opt-in GLM-5.3-Flash SFT audit flag is
     enabled."""
@@ -177,16 +222,19 @@ def glm5_next_token_nll(
 
     from relax.backends.fsdp_turbo.model_utils import _fp32_token_cross_entropy
 
+    chunk_rows = int(getattr(inner, "_relax_sft_logits_chunk_size", _CE_CHUNK_ROWS) or _CE_CHUNK_ROWS)
+    if chunk_rows <= 0:
+        chunk_rows = _CE_CHUNK_ROWS
     selected_logits = logits[0]
-    if selected_logits.shape[0] <= _CE_CHUNK_ROWS:
+    if selected_logits.shape[0] <= chunk_rows:
         losses = _fp32_token_cross_entropy(selected_logits, labels)
     else:
         chunks = [
             _fp32_token_cross_entropy(
-                selected_logits[start : start + _CE_CHUNK_ROWS],
-                labels[start : start + _CE_CHUNK_ROWS],
+                selected_logits[start : start + chunk_rows],
+                labels[start : start + chunk_rows],
             )
-            for start in range(0, selected_logits.shape[0], _CE_CHUNK_ROWS)
+            for start in range(0, selected_logits.shape[0], chunk_rows)
         ]
         losses = torch.cat(chunks, dim=0)
     flat_nll = losses.new_zeros(flat_targets.shape).index_copy(0, select_positions, losses)
@@ -457,12 +505,22 @@ def build_glm5_next_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> t
             f"GLM-5.3-Flash checkpoint has {text.num_hidden_layers} layers, "
             f"but turbo config requested num_hidden_layers={options.num_hidden_layers}"
         )
+    if parallel.expert_parallel_size > 1 and text.n_routed_experts % parallel.expert_parallel_size:
+        raise ValueError(
+            f"GLM-5.3-Flash expert_parallel_size {parallel.expert_parallel_size} "
+            f"must divide n_routed_experts={text.n_routed_experts}"
+        )
     if efsdp > 1 and ((2 * text.moe_intermediate_size) % efsdp or text.hidden_size % efsdp):
         raise ValueError(
             f"Expert FSDP {efsdp} must divide both {2 * text.moe_intermediate_size} and {text.hidden_size}"
         )
 
     text.layer_types = normalize_glm5_next_layer_types(text.layer_types)
+    # Disable MTP draft layers and auxiliary router loss for SFT (no draft, aux_loss=0).
+    text.num_nextn_predict_layers = 0
+    text.index_share_for_mtp_iteration = False
+    text.output_router_logits = False
+    text.router_aux_loss_coef = 0.0
     for component in (architecture, text):
         component.use_cache = False
     architecture._attn_implementation = "eager"
@@ -561,10 +619,41 @@ def build_glm5_next_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> t
     if leftover_meta:
         raise RuntimeError(f"Unmaterialized GLM-5.3-Flash meta tensors: {leftover_meta[:10]}")
 
+    mtp_draft_names = [
+        name
+        for name, _ in turbo.model.named_parameters()
+        if f".layers.{text.num_hidden_layers}." in name or "mtp" in name.lower()
+    ]
+    if mtp_draft_names:
+        raise RuntimeError(f"Unexpected MTP draft parameters in GLM-5.3-Flash model: {mtp_draft_names[:5]}")
+    trainable_text_tensors = 0
+    trainable_visual_tensors = 0
+    frozen_visual_tensors = 0
+    for name, param in turbo.model.named_parameters():
+        is_vis = name.startswith("model.visual.") or ".visual." in name
+        if is_vis:
+            if param.requires_grad:
+                trainable_visual_tensors += 1
+            else:
+                frozen_visual_tensors += 1
+        elif param.requires_grad:
+            trainable_text_tensors += 1
+    ce_chunk_rows = resolve_glm5_ce_chunk_rows(args)
+    turbo.model._relax_sft_logits_chunk_size = ce_chunk_rows
     turbo.model._relax_glm5_next_sft = True
+    recompute_plan = getattr(getattr(config, "memory", None), "recompute_plan", None)
+    swap_inputs_enabled = bool(getattr(recompute_plan, "swap_inputs", False))
+    flatten_inputs_enabled = bool(getattr(recompute_plan, "flatten_inputs", False))
+    swap_manager_active = getattr(turbo, "swap_manager", None) is not None
+    if swap_inputs_enabled and not swap_manager_active:
+        raise RuntimeError("recompute_plan.swap_inputs=True was configured but turbo.swap_manager was not initialized")
     logger.info(
-        f"[glm5_next] ready: layers={text.num_hidden_layers} kda_backend={kda_backend} "
-        f"fused_clipped_swiglu={patched_experts} visual_excluded={visual_excluded} "
-        f"cpu_offload={fsdp_plan.cpu_offload} master_dtype={dtype} compute_dtype={compute_dtype}"
+        f"[glm5_next] ready: layers={text.num_hidden_layers} ep={parallel.expert_parallel_size} "
+        f"efsdp={efsdp} kda_backend={kda_backend} fused_clipped_swiglu={patched_experts} "
+        f"visual_excluded={visual_excluded} trainable_text={trainable_text_tensors} "
+        f"trainable_visual={trainable_visual_tensors} frozen_visual={frozen_visual_tensors} "
+        f"mtp_draft=0 cpu_offload={fsdp_plan.cpu_offload} swap_inputs={swap_inputs_enabled} "
+        f"flatten_inputs={flatten_inputs_enabled} swap_manager={swap_manager_active} "
+        f"master_dtype={dtype} compute_dtype={compute_dtype} aux_loss=0.0 ce_chunk={ce_chunk_rows}"
     )
     return turbo

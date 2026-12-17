@@ -535,11 +535,19 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         else:
             from fsdp_turbo.training.clip_grads import clip_grad_norm
 
+            update_probe = None
             if self._glm5_next_sft:
-                from .models.glm5_next import glm5_next_grad_norm_breakdown, is_glm5_next_audit_enabled
+                from .models.glm5_next import (
+                    glm5_next_grad_norm_breakdown,
+                    glm5_next_measure_update_probe,
+                    glm5_next_snapshot_update_probe,
+                    is_glm5_next_audit_enabled,
+                )
 
                 if is_glm5_next_audit_enabled():
                     grad_breakdown = glm5_next_grad_norm_breakdown(self.turbo)
+                    if (not dist.is_initialized()) or dist.get_rank() == 0:
+                        update_probe = glm5_next_snapshot_update_probe(self.turbo)
 
             grad_norm = clip_grad_norm(
                 self.turbo,
@@ -552,6 +560,8 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             dist.all_reduce(finite, op=dist.ReduceOp.MIN, group=get_gloo_group())
             if bool(finite.item()):
                 self.optimizer.step()
+                if update_probe is not None and grad_breakdown is not None:
+                    grad_breakdown["update_probe"] = glm5_next_measure_update_probe(update_probe)
                 if self.lr_scheduler is not None:
                     self.lr_scheduler.step()
             else:
@@ -559,6 +569,9 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             self.optimizer.zero_grad()
             metrics["grad_norm"] = grad_norm_value
             metrics["optimizer_step_skipped"] = float(not bool(finite.item()))
+        swap_manager = getattr(self.turbo, "swap_manager", None)
+        if swap_manager is not None:
+            swap_manager.step_end()
         metrics["lr"] = float(self.optimizer.param_groups[0]["lr"])
 
         # Exclude checkpoint, weight sync, and eval from actor_train.

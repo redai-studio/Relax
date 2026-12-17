@@ -631,3 +631,370 @@ def test_actor_init_optimizer_only_groups_glm5_next(monkeypatch) -> None:
     all_opt_ids = {id(p) for g in glm_actor.optimizer.param_groups for p in g["params"]}
     assert all_opt_ids == {id(glm_inner.weight), id(glm_inner.ln)}
     assert id(glm_inner.frozen) not in all_opt_ids
+
+
+def test_glm5_next_ce_chunk_size_matches_full_ce(monkeypatch) -> None:
+    from relax.backends.fsdp_turbo import model_utils
+    from relax.backends.fsdp_turbo.models.glm5_next import (
+        glm5_next_measure_update_probe,
+        glm5_next_snapshot_update_probe,
+        resolve_glm5_ce_chunk_rows,
+    )
+
+    # Parser defaults sft_logits_chunk_size=1024 even when omitted; keep 4096 unless opted in.
+    assert resolve_glm5_ce_chunk_rows(SimpleNamespace(sft_chunked_logits=False, sft_logits_chunk_size=1024)) == 4096
+    assert resolve_glm5_ce_chunk_rows(SimpleNamespace(sft_chunked_logits=True, sft_logits_chunk_size=1024)) == 1024
+
+    torch.manual_seed(7)
+    stub_full = _Glm5NextStub(hidden_dim=4, vocab_size=11)
+    stub_chunk = _Glm5NextStub(hidden_dim=4, vocab_size=11)
+    stub_chunk.lm_head.weight.data.copy_(stub_full.lm_head.weight.data)
+    stub_full.model._relax_sft_logits_chunk_size = 4096
+    stub_chunk.model._relax_sft_logits_chunk_size = 3
+
+    real_ce = model_utils._fp32_token_cross_entropy
+    seen_chunks: list[int] = []
+
+    def _spy_ce(logits_t, targets_t):
+        seen_chunks.append(int(logits_t.shape[0]))
+        return real_ce(logits_t, targets_t)
+
+    monkeypatch.setattr(model_utils, "_fp32_token_cross_entropy", _spy_ce)
+    rollout_data = {
+        "tokens": [torch.tensor([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], dtype=torch.long)],
+        "total_lengths": [10],
+        "loss_masks": [torch.tensor([0, 1, 1, 1, 1, 1, 1, 1, 1, 1], dtype=torch.float32)],
+    }
+    loss_full, _ = sft_microbatch_loss(stub_full, rollout_data, [0], torch.device("cpu"), num_local_samples=1)
+    assert seen_chunks == [9]
+    seen_chunks.clear()
+    loss_chunk, _ = sft_microbatch_loss(stub_chunk, rollout_data, [0], torch.device("cpu"), num_local_samples=1)
+    assert seen_chunks == [3, 3, 3]
+    assert torch.allclose(loss_full, loss_chunk, atol=1e-6, rtol=1e-6)
+
+    loss_chunk.backward()
+    probe = glm5_next_snapshot_update_probe(stub_chunk)
+    assert probe is not None
+    with torch.no_grad():
+        stub_chunk.lm_head.weight.add_(0.01)
+    measured = glm5_next_measure_update_probe(probe)
+    assert measured is not None and measured["update_l2"] > 0.0
+
+
+def test_glm5_next_loader_ignores_unused_mtp_draft_keys(tmp_path: Path) -> None:
+    model = nn.Module()
+    model.embed = nn.Parameter(torch.empty(4, 3))
+    ckpt = {
+        "embed": torch.arange(12, dtype=torch.float32).reshape(4, 3),
+        "model.language_model.layers.45.eh_proj.weight": torch.ones(2, 2),
+        "model.language_model.layers.45.mlp.experts.0.down_proj.weight": torch.ones(2, 2),
+    }
+    shard = tmp_path / "model-00001-of-00001.safetensors"
+    save_file(ckpt, str(shard))
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(ckpt.keys(), shard.name)})
+    )
+    load_glm5_next_shards(model, str(tmp_path))
+    assert torch.equal(model.embed, ckpt["embed"])
+
+
+def test_glm5_next_128die_config_and_expert_divisibility(monkeypatch) -> None:
+    import importlib.util
+    import os
+
+    import yaml
+
+    root = Path(__file__).resolve().parents[5]
+    cfg_path = root / "configs/turbo_config/glm5_3_flash/128die.yaml"
+    raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+
+    assert raw["model"]["num_hidden_layers"] == 45
+    dist_raw = raw["distributed"]
+    assert dist_raw["fully_shard_parallel_size"] == 128
+    assert dist_raw["expert_parallel_size"] == 16
+    assert dist_raw["expert_fully_shard_parallel_size"] == 8
+    assert dist_raw["expert_data_parallel_size"] == 1
+    assert dist_raw["fsdp_plan"]["ignored_modules"] == []
+    assert 288 % dist_raw["expert_parallel_size"] == 0
+    assert 4096 % dist_raw["expert_fully_shard_parallel_size"] == 0
+    assert 2048 % dist_raw["expert_fully_shard_parallel_size"] == 0
+
+    mem_raw = raw["memory"]
+    assert mem_raw["recompute"] is True
+    rp_raw = mem_raw["recompute_plan"]
+    assert rp_raw["swap_inputs"] is True and rp_raw["flatten_inputs"] is True
+    assert rp_raw["apply_modules"] == ["model.language_model.layers.{*}"]
+    sp_raw = mem_raw["swap_plan"]
+    assert sp_raw["capacity_mb"] == 1024 and sp_raw["keep_rate"] == 0.0
+    assert sp_raw["enable_prefetch"] is False and sp_raw["eviction_policy"] == "fifo"
+    assert sp_raw["cpu_arena_slab_size_mb"] is None and sp_raw["cpu_arena_pool_policy"] == "none"
+    assert sp_raw["pin_memory"] is False
+
+    if importlib.util.find_spec("fsdp_turbo") is not None:
+        from relax.backends.fsdp_turbo.turbo_config_utils import load_turbo_config
+
+        monkeypatch.setenv("WORLD_SIZE", "128")
+        cfg = load_turbo_config(str(cfg_path))
+        d = cfg.distributed
+        assert d.fully_shard_parallel_size == 128
+        assert d.expert_parallel_size == 16
+        assert d.expert_fully_shard_parallel_size == 8
+        assert d.expert_data_parallel_size == 1
+        assert d.ep_plan.gradient_divide_factor == 128
+        assert d.fsdp_plan.ignored_modules == []
+        assert cfg.model.num_hidden_layers == 45
+        assert cfg.memory.recompute_plan.swap_inputs is True
+        assert cfg.memory.recompute_plan.flatten_inputs is True
+        assert cfg.memory.swap_plan.capacity_mb == 1024
+        assert os.environ["WORLD_SIZE"] == "128"
+
+
+def _worker_ep_efsdp_8rank(rank: int, world_size: int, store_uri: str, ckpt_dir: str, ep: int, efsdp: int) -> None:
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import Shard, distribute_tensor
+
+    dist.init_process_group(
+        backend="gloo",
+        init_method=store_uri,
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        mesh_2d = init_device_mesh("cpu", (efsdp, ep), mesh_dim_names=("efsdp", "ep"))
+        mesh_1d = init_device_mesh("cpu", (world_size,), mesh_dim_names=("dp_fsdp",))
+
+        full_dense = torch.arange(16 * 8, dtype=torch.float32).reshape(16, 8)
+        full_gate = torch.arange(8 * 8 * 4, dtype=torch.float32).reshape(8, 8, 4)
+        full_down = torch.arange(8 * 8 * 4, dtype=torch.float32).reshape(8, 8, 4) * 0.5
+        full_bias = torch.arange(16, dtype=torch.float32) * 0.25
+
+        dense_dt = distribute_tensor(torch.empty_like(full_dense), mesh_1d, [Shard(0)])
+        bias_dt = distribute_tensor(torch.empty_like(full_bias), mesh_1d, [Shard(0)])
+        gate_dt = distribute_tensor(torch.empty_like(full_gate), mesh_2d, [Shard(1), Shard(0)])
+        down_dt = distribute_tensor(torch.empty_like(full_down), mesh_2d, [Shard(1), Shard(0)])
+
+        experts = nn.Module()
+        experts.register_parameter("gate_up_proj", nn.Parameter(gate_dt))
+        experts.register_parameter("down_proj", nn.Parameter(down_dt))
+        mlp = nn.Module()
+        mlp.experts = experts
+        layer = nn.Module()
+        layer.mlp = mlp
+        layer.register_parameter("dense_proj", nn.Parameter(dense_dt))
+        layer.register_parameter("dense_bias", nn.Parameter(bias_dt))
+        layer._relax_unsharded_param_shapes = {
+            "dense_proj": tuple(full_dense.shape),
+            "dense_bias": tuple(full_bias.shape),
+            "mlp.experts.gate_up_proj": tuple(full_gate.shape),
+            "mlp.experts.down_proj": tuple(full_down.shape),
+        }
+
+        load_glm5_next_shards(layer, ckpt_dir)
+        ep_rank = rank % ep
+        efsdp_rank = rank // ep
+        e_chunk = 8 // ep
+        r_chunk = 8 // efsdp
+        exp_gate = full_gate[
+            ep_rank * e_chunk : (ep_rank + 1) * e_chunk,
+            efsdp_rank * r_chunk : (efsdp_rank + 1) * r_chunk,
+            :,
+        ]
+        assert torch.equal(layer.mlp.experts.gate_up_proj.to_local(), exp_gate)
+
+        groups, stats = build_glm5_next_optimizer_param_groups(layer, weight_decay=0.01)
+        assert stats == {"decay": 3, "no_decay": 1, "excluded_frozen": 0}
+        assert len(groups) == 2
+
+        layer.dense_proj.grad = distribute_tensor(torch.ones_like(full_dense) * 0.5, mesh_1d, [Shard(0)])
+        layer.dense_bias.grad = distribute_tensor(torch.ones_like(full_bias) * 0.25, mesh_1d, [Shard(0)])
+        layer.mlp.experts.gate_up_proj.grad = distribute_tensor(
+            torch.ones_like(full_gate) * 0.125, mesh_2d, [Shard(1), Shard(0)]
+        )
+        layer.mlp.experts.down_proj.grad = distribute_tensor(
+            torch.ones_like(full_down) * 0.25, mesh_2d, [Shard(1), Shard(0)]
+        )
+        bd = glm5_next_grad_norm_breakdown(layer)
+        exp_dense = float(((16 * 8) * 0.25 + 16 * 0.0625) ** 0.5)
+        exp_expert = float(((8 * 8 * 4) * (0.125**2 + 0.25**2)) ** 0.5)
+        assert abs(bd["dense"] - exp_dense) < 1e-5
+        assert abs(bd["expert"] - exp_expert) < 1e-5
+        assert bd["groups"] == {"dense": {"dp_fsdp": 2}, "expert": {"efsdp+ep": 2}}
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize(("ep", "efsdp"), [(2, 4), (4, 2)])
+def test_glm5_next_ep_efsdp_8rank_load_and_grad_breakdown(tmp_path: Path, ep: int, efsdp: int) -> None:
+    import torch.multiprocessing as mp
+
+    full_dense = torch.arange(16 * 8, dtype=torch.float32).reshape(16, 8)
+    full_gate = torch.arange(8 * 8 * 4, dtype=torch.float32).reshape(8, 8, 4)
+    full_down = torch.arange(8 * 8 * 4, dtype=torch.float32).reshape(8, 8, 4) * 0.5
+    full_bias = torch.arange(16, dtype=torch.float32) * 0.25
+    ckpt = {
+        "dense_proj": full_dense,
+        "dense_bias": full_bias,
+        "mlp.experts.gate_up_proj": full_gate,
+        "mlp.experts.down_proj": full_down,
+        "model.language_model.layers.45.eh_proj.weight": torch.zeros(2, 2),
+    }
+    shard = tmp_path / f"ep{ep}_efsdp{efsdp}.safetensors"
+    save_file(ckpt, str(shard))
+    ckpt_dir = tmp_path / f"ckpt_ep{ep}_efsdp{efsdp}"
+    ckpt_dir.mkdir()
+    (ckpt_dir / shard.name).write_bytes(shard.read_bytes())
+    (ckpt_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(ckpt.keys(), shard.name)})
+    )
+    store_uri = (tmp_path / f"store_ep{ep}_efsdp{efsdp}").as_uri()
+    mp.spawn(_worker_ep_efsdp_8rank, args=(8, store_uri, str(ckpt_dir), ep, efsdp), nprocs=8, join=True)
+
+
+def test_glm5_next_recompute_swap_inputs_wires_act_stash_hooks() -> None:
+    from functools import partial
+
+    act_stash_mod = pytest.importorskip("fsdp_turbo.memory.act_stash.act_stash")
+    recompute_mod = pytest.importorskip("fsdp_turbo.memory.recompute.recompute")
+    act_stash_cls = act_stash_mod.ActStashHooks
+    recompute_plan_cls = recompute_mod.RecomputePlanConfig
+    recompute_modules = recompute_mod.recompute_modules
+
+    class _FakeCache:
+        def __init__(self) -> None:
+            self.puts = 0
+            self.pops = 0
+            self._store: dict[int, torch.Tensor] = {}
+
+        def put(self, tensor: torch.Tensor) -> int:
+            self.puts += 1
+            key = self.puts
+            self._store[key] = tensor.detach().clone()
+            return key
+
+        def pop(self, key: int) -> torch.Tensor:
+            self.pops += 1
+            return self._store.pop(key)
+
+    class _Layer(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = nn.Linear(4, 4, bias=False)
+
+        def forward(self, hidden_states, *, extra_bias=None):
+            out = self.proj(hidden_states)
+            return out + extra_bias if extra_bias is not None else out
+
+    root = nn.Module()
+    lm = nn.Module()
+    lm.layers = nn.ModuleList([_Layer()])
+    root.model = nn.Module()
+    root.model.language_model = lm
+
+    cache = _FakeCache()
+    plan = recompute_plan_cls(
+        apply_modules=["model.language_model.layers.{*}"],
+        flatten_inputs=True,
+        swap_inputs=True,
+    )
+    entered: list[bool] = []
+
+    class _TrackingActStash(act_stash_cls):
+        def __enter__(self):
+            entered.append(True)
+            return super().__enter__()
+
+    recompute_modules(root, plan, reject_nested=True, input_context=partial(_TrackingActStash, cache))
+    x = torch.randn(2, 4, requires_grad=True)
+    kw = torch.randn(2, 4, requires_grad=True)
+    y = root.model.language_model.layers[0](x, extra_bias=kw)
+    y.sum().backward()
+    assert entered == [True]
+    assert x.grad is not None and kw.grad is not None
+
+
+def test_actor_train_step_calls_swap_manager_step_end(monkeypatch) -> None:
+    import sys
+    import types
+
+    try:
+        from relax.backends.fsdp_turbo.actor import FSDPTurboTrainRayActor
+    except ModuleNotFoundError as exc:
+        top_pkg = (exc.name or "").split(".", 1)[0]
+        if top_pkg in _OPTIONAL_ACTOR_RUNTIME_PKGS:
+            pytest.skip(f"Real actor import requires optional external runtime dependency: {exc.name}")
+        raise
+
+    import relax.backends.fsdp_turbo.actor as actor_mod
+
+    class _FakeSwapManager:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def step_end(self) -> None:
+            self.calls += 1
+
+    class _FakeOpt:
+        def __init__(self) -> None:
+            self.param_groups = [{"lr": 1e-5}]
+            self.steps = 0
+            self.zeros = 0
+
+        def step(self) -> None:
+            self.steps += 1
+
+        def zero_grad(self) -> None:
+            self.zeros += 1
+
+    clip_mod = types.ModuleType("fsdp_turbo.training.clip_grads")
+    clip_mod.clip_grad_norm = lambda *a, **k: torch.tensor(1.0)
+    for mod_name in ("fsdp_turbo", "fsdp_turbo.training"):
+        monkeypatch.setitem(sys.modules, mod_name, types.ModuleType(mod_name))
+    monkeypatch.setitem(sys.modules, "fsdp_turbo.training.clip_grads", clip_mod)
+    monkeypatch.setattr(actor_mod, "make_current_torch_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(actor_mod, "get_gloo_group", lambda: None)
+    monkeypatch.setattr(actor_mod.dist, "all_reduce", lambda *a, **k: None)
+    monkeypatch.setattr(actor_mod.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(actor_mod.dist, "get_rank", lambda *a, **k: 1)
+    monkeypatch.setattr(actor_mod, "should_save_checkpoint", lambda *a, **k: False)
+    monkeypatch.setattr(actor_mod, "should_run_sft_eval", lambda *a, **k: False)
+    monkeypatch.setattr(actor_mod, "evaluation_step_for_rollout", lambda *a, **k: None)
+    monkeypatch.setattr(actor_mod, "is_sft_mode", lambda *a, **k: True)
+
+    for skip_step, clip_val, with_sm in (
+        (False, 1.0, True),
+        (False, float("inf"), True),
+        (True, 1.0, True),
+        (False, 1.0, False),
+    ):
+        clip_mod.clip_grad_norm = lambda *a, _v=clip_val, **k: torch.tensor(_v)
+        actor = object.__new__(FSDPTurboTrainRayActor)
+        actor.args = SimpleNamespace(
+            max_tokens_per_gpu=32,
+            num_rollout=5,
+            num_epoch=1,
+            rollout_batch_size=1,
+            sft_eval_interval=0,
+            sft_predict_interval=0,
+            sft_eval_on_epoch_end=False,
+        )
+        actor._dp_size = 1
+        actor.rollout_manager = None
+        actor._log_rollout_and_perf = lambda *a, **k: None
+        actor._glm5_next_sft = False
+        actor._aligned_microbatches = lambda lengths, max_t: [[0]]
+        actor._mean_data_count = lambda count, dev: float(count)
+        actor._train_sft = lambda *a, _s=skip_step, **k: ({"loss": 1.0}, _s)
+        actor.optimizer = _FakeOpt()
+        actor.lr_scheduler = None
+        sm = _FakeSwapManager() if with_sm else None
+        actor.turbo = SimpleNamespace(
+            swap_manager=sm,
+            config=SimpleNamespace(optimizer=SimpleNamespace(clip_grad=1.0, clip_grad_norm_type=2.0)),
+        )
+        actor._train_actor(0, {"total_lengths": [8]})
+        if sm is not None:
+            assert sm.calls == 1
+        expect_step = (not skip_step) and (clip_val == 1.0)
+        assert actor.optimizer.steps == (1 if expect_step else 0)
+        assert actor.optimizer.zeros == 1
