@@ -21,10 +21,10 @@ def static_expert_layout():
         from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
         from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
         from sglang.srt.runtime_context import get_exec, get_parallel
-    except ImportError:
-        return None
 
-    moe, parallel = get_exec().moe, get_parallel()
+        moe, parallel = get_exec().moe, get_parallel()
+    except (ImportError, ValueError, RuntimeError):
+        return None
     required = dict(
         elastic_ep_backend=None,
         ep_join_mode=None,
@@ -45,9 +45,10 @@ def is_eplb_dynamic() -> bool:
     steps."""
     try:
         from sglang.srt.runtime_context import get_exec
-    except ImportError:
+
+        return bool(getattr(get_exec().moe, "enable_eplb", False))
+    except (ImportError, ValueError, RuntimeError):
         return False
-    return bool(getattr(get_exec().moe, "enable_eplb", False))
 
 
 def expert_location_fingerprint(locations: Any = None) -> str:

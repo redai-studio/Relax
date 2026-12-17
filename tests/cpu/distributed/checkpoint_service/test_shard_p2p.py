@@ -1279,6 +1279,17 @@ def test_create_nixl_agent_uses_scoped_ucx_engine_config(monkeypatch: pytest.Mon
     fake_pkg._api = fake_api
     monkeypatch.setitem(sys.modules, "nixl", fake_pkg)
     monkeypatch.setitem(sys.modules, "nixl._api", fake_api)
+    for k in (
+        "NCCL_IB_GID_INDEX",
+        "NCCL_IB_TC",
+        "NCCL_IB_TIMEOUT",
+        "NCCL_IB_HCA",
+        "UCX_IB_GID_INDEX",
+        "UCX_IB_TRAFFIC_CLASS",
+        "UCX_IB_TIMEOUT",
+        "UCX_NET_DEVICES",
+    ):
+        monkeypatch.delenv(k, raising=False)
 
     agent = create_nixl_agent("actor-sp2p-r0")
     assert len(created) == 1

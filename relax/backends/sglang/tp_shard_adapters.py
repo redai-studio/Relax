@@ -325,7 +325,10 @@ def target_parameter(
     model_mod = type(model).__module__
     if model_name.startswith("DeepseekV4") and "deepseek_v4" in model_mod:
         return _deepseek_v4_target(model, name)
-    if model_name in ("KimiK3ForConditionalGeneration", "KimiK3LinearForCausalLM") and "kimi_k3" in model_mod:
+    if (
+        model_name in ("KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration", "KimiK3LinearForCausalLM")
+        and "kimi_k3" in model_mod
+    ):
         return _kimi_k3_target(model, name)
 
     qwen = (
@@ -432,6 +435,7 @@ def needs_native_refresh(model) -> bool:
         return True
     if mod.startswith("sglang.srt.models.kimi_k3") and name in (
         "KimiK3ForConditionalGeneration",
+        "KimiK31ForConditionalGeneration",
         "KimiK3LinearForCausalLM",
     ):
         return True
