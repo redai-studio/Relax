@@ -4,6 +4,7 @@
 references."""
 
 import os
+from collections.abc import Iterator
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,8 +20,13 @@ requires_e4m3 = pytest.mark.skipif(cuda_capability < (8, 9), reason="Triton E4M3
 
 
 @pytest.fixture(autouse=True)
-def disable_tf32(monkeypatch):
-    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+def disable_tf32() -> Iterator[None]:
+    previous = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    try:
+        yield
+    finally:
+        torch.set_float32_matmul_precision(previous)
 
 
 def _compare(actual: Tensor, expected: Tensor, name: str, tolerance: float) -> None:

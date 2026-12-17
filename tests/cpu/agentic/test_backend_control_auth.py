@@ -10,7 +10,7 @@ import httpx
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
-from sglang.srt.utils.auth import AuthLevel, add_api_key_middleware, auth_level
+from sglang.srt.utils import auth
 
 from relax.agentic.pipeline import runtime as runtime_mod
 
@@ -24,7 +24,7 @@ class RouterAndWorkers(httpx.AsyncBaseTransport):
     """Network boundary only; real SGLang auth middleware handles worker
     requests."""
 
-    def __init__(self, p_key, *, registry_mode="roles", block_prefill=False):
+    def __init__(self, p_key, *, d_key=None, registry_mode="roles", block_prefill=False):
         self.key = p_key
         self.mode = registry_mode
         self.block_prefill = block_prefill
@@ -57,7 +57,7 @@ class RouterAndWorkers(httpx.AsyncBaseTransport):
             return {"urls": [P_URL + "@0", P_URL + "@1", D_URL + "@0"]}
 
         self.transports["router.test"] = httpx.ASGITransport(app=router)
-        for host, key in [("prefill.test", p_key), ("decode.test", None)]:
+        for host, key in [("prefill.test", p_key), ("decode.test", d_key)]:
             app = FastAPI()
 
             async def abort(request: Request, worker_host=host):
@@ -72,8 +72,12 @@ class RouterAndWorkers(httpx.AsyncBaseTransport):
                         raise
                 return {}
 
-            app.post("/abort_request")(auth_level(AuthLevel.ADMIN_OPTIONAL)(abort))
-            add_api_key_middleware(app, api_key=None, admin_api_key=key)
+            if hasattr(auth, "AUTH_LEVELS"):
+                app.post("/abort_request")(abort)
+                auth.add_api_key_middleware(app, get_keys=lambda key=key: (None, key))
+            else:
+                app.post("/abort_request")(auth.auth_level(auth.AuthLevel.ADMIN_OPTIONAL)(abort))
+                auth.add_api_key_middleware(app, api_key=None, admin_api_key=key)
             self.transports[host] = httpx.ASGITransport(app=app)
 
     async def handle_async_request(self, request):
@@ -129,6 +133,18 @@ async def test_l3_abort_authenticates_only_confirmed_prefill_and_keeps_wire_id(m
     ]
     assert all(not x["has_auth"] for x in transport.calls if x["path"] != "/abort_request")
     assert key not in caplog.text
+
+
+async def test_l3_abort_uses_separate_decode_control_key(monkeypatch, tmp_path, caplog):
+    prefill_key = configure_key(monkeypatch, tmp_path)
+    decode_key = secrets.token_hex(20)
+    transport = RouterAndWorkers(prefill_key, d_key=decode_key)
+    async with backend(transport) as (adapter, _):
+        adapter._args._rollout_admin_key = decode_key
+        await adapter.abort_request("logical-ir")
+    assert sorted(transport.accepted) == [("decode.test", WIRE_RID), ("prefill.test", WIRE_RID)]
+    assert all(not x["has_auth"] for x in transport.calls if x["path"] != "/abort_request")
+    assert prefill_key not in caplog.text and decode_key not in caplog.text
 
 
 async def test_non_l3_abort_keeps_legacy_url_discovery_without_admin_headers(monkeypatch):

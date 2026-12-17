@@ -181,6 +181,20 @@ async def test_standard_post_maps_strict_499_to_generation_abort(monkeypatch, fu
 
 
 @pytest.mark.asyncio
+async def test_standard_generation_assigns_unique_rids_and_keeps_explicit_ids(monkeypatch):
+    post = AsyncMock(return_value={"meta_info": {}})
+    monkeypatch.setattr(sglang_rollout, "post", post)
+    state = SimpleNamespace(abort_event=asyncio.Event())
+    for payload in ({}, {}, {"rid": "caller-supplied"}):
+        await _post_generation(_router_args(), state, "http://test/generate", payload, None, evaluation=False)
+
+    first, second, explicit = (call.args[1]["rid"] for call in post.await_args_list)
+    assert isinstance(first, str) and first
+    assert isinstance(second, str) and second != first
+    assert explicit == "caller-supplied"
+
+
+@pytest.mark.asyncio
 async def test_eval_delegate_skips_reference_capture_and_keeps_sglang_499_visible(monkeypatch):
     from relax.distributed.replay_manager.config import ReplayConfig
     from relax.distributed.replay_manager.core import ReplayManager
@@ -219,7 +233,7 @@ async def test_eval_delegate_skips_reference_capture_and_keeps_sglang_499_visibl
             state, args, Sample(prompt="x"), {"max_new_tokens": 1}, evaluation=True
         )
     payload = post.await_args.args[1]
-    assert "rid" not in payload and "return_routed_experts" not in payload
+    assert payload["rid"] and "return_routed_experts" not in payload
     assert exc_info.value is error
 
 
@@ -298,10 +312,11 @@ async def test_router_no_workers_waits_once_then_retries(monkeypatch, lost_repla
     )
 
     assert result == {"meta_info": {}}
+    assert len(calls) == 2
     if lost_replay_close:
-        assert len(calls) == 2 and calls[0]["rid"] != calls[1]["rid"]
+        assert calls[0]["rid"] == payload["rid"] != calls[1]["rid"]
     else:
-        assert calls == [payload, payload]
+        assert calls[0]["rid"] == calls[1]["rid"]
 
 
 @pytest.mark.asyncio

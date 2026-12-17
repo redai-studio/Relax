@@ -34,7 +34,6 @@ import torch.distributed as dist
 from tqdm import tqdm
 from urllib3.exceptions import NewConnectionError
 
-from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
 from relax.core.node_group_affinity import with_control_plane_affinity
 from relax.distributed.checkpoint_service.backends.base import CommBackend, TensorFusion
 from relax.distributed.checkpoint_service.config import BackendType, RoleInfo
@@ -75,6 +74,7 @@ def _load_megatron_dependencies() -> SimpleNamespace:
             _base_param_prefix,
         )
         from relax.backends.megatron.weight_update.lora_adapter_sync import LoraAdapterSync
+        from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
         from relax.distributed.checkpoint_service.utils import load_weight
         from relax.models.deepseek_v4.weight_sync import get_dcs_bucket_splitter
     except ModuleNotFoundError as exc:
@@ -95,6 +95,7 @@ def _load_megatron_dependencies() -> SimpleNamespace:
         base_param_prefix=_base_param_prefix,
         get_dcs_bucket_splitter=get_dcs_bucket_splitter,
         LoraAdapterSync=LoraAdapterSync,
+        WeightSyncFilter=WeightSyncFilter,
         load_weight=load_weight,
     )
 
@@ -188,8 +189,12 @@ class DeviceDirectBackend(CommBackend):
         self.model = model
         self.model_name = model_name
         self.quantization_config = quantization_config
+        # Published rollout ordinal carried in every weight payload and echoed
+        # back by generation. Only a sync that actually reaches the rollout
+        # engines advances it, so generation labels and training consumption
+        # stamps stay on one sequence.
         self.weight_version = 0
-        self.param_filter = WeightSyncFilter(args, model)
+        self.param_filter = self._megatron.WeightSyncFilter(args, model)
         self._raw_sync_world_size = 1
         self.http_client = httpx.Client(timeout=30.0)
         self.coordinator_url = coordinator_url
@@ -212,6 +217,7 @@ class DeviceDirectBackend(CommBackend):
         self.world_size: Optional[int] = None
 
         # Ray actors for rollout communication
+        self.rollout_admin_headers: dict[str, str] | None = None
         self.rollout_engines: Dict[int, Any] = {}  # rank -> Ray actor handle
         # Signature of the rollout topology the current engines + NCCL weight-update
         # group were built for. When unchanged (and engines healthy), the group and
@@ -319,6 +325,21 @@ class DeviceDirectBackend(CommBackend):
     @property
     def managed_lora_publication_enabled(self) -> bool:
         return getattr(self, "_managed_lora_publisher", None) is not None
+
+    @property
+    def published_weight_version(self) -> int | None:
+        """Ordinal the rollout engines currently serve.
+
+        Managed LoRA publication labels generation from its own confirmed
+        version sequence, so that sequence is what a consumed-samples audit
+        must join. A capacity-skipped publication keeps the previous default,
+        which this reports rather than the attempt count. The traditional path
+        has no such sequence and uses ``weight_version``.
+        """
+        publisher = self._managed_lora_publisher
+        if publisher is None:
+            return self.weight_version
+        return publisher.published_version
 
     def configure_lora_publication(self, config: Any, rollout_manager: Any) -> None:
         """Install the same immutable publication configuration on every
@@ -481,9 +502,16 @@ class DeviceDirectBackend(CommBackend):
         Args:
             rollout_topology: Mapping of rank -> node_info (contains 'ip' and 'port').
         """
+        from relax.backends.sglang.admin_auth import get_engine_admin_headers
+
         logger.info(f"Creating {len(rollout_topology)} RolloutEngine actors...")
+        # Hybrid DCS clients receive the job reference directly from the driver.
+        headers = getattr(self, "rollout_admin_headers", None) or get_engine_admin_headers(self.args)
+        api_key = getattr(self.args, "sglang_api_key", None)
         for rank, node_info in rollout_topology.items():
-            actor = RolloutEngine.options(**with_control_plane_affinity(self.args)).remote(int(rank), node_info)
+            actor = RolloutEngine.options(**with_control_plane_affinity(self.args)).remote(
+                int(rank), node_info, headers, api_key=api_key
+            )
             self.rollout_engines[int(rank)] = actor
             logger.info(f"Created RolloutEngine actor for rank {rank}")
 
@@ -1027,6 +1055,24 @@ class DeviceDirectBackend(CommBackend):
 
         Sequence: pause rollout generation, flush caches, gather and broadcast
         model parameters (non-expert then expert), then resume generation.
+
+        ``weight_version`` is the published ordinal generation reports back in
+        ``meta_info``, so it advances only when this call pushes weights to the
+        rollout engines. An ``actor_fwd_only`` call still moves tensors, but
+        only to the reference model — generation keeps serving the previous
+        ordinal, and counting the call would label the next generation one
+        version newer than the weights it used and inflate every later
+        consumption age by one. The flag is rank-uniform (it comes from the
+        service-health check), so the counter stays in step on every rank. In
+        adapter mode after the base sync the adapter push is the only rollout
+        transport (a call that also serves actor_fwd skips the rollout base
+        broadcast), so the adapter-mode publish advances the counter after its
+        own confirmed push — once per publish, whether the call reaches the
+        dual receivers or rollout only.
+
+        Managed LoRA publication labels generation from its own version
+        sequence (``session.lora_binding.version_id``), so this counter is only
+        the ordinal of the traditional weight-sync paths.
         """
         if self._skip_empty_actor_fwd_ref_sync:
             # All TP ranks know the receiver topology. Avoid gathering full
@@ -1038,7 +1084,14 @@ class DeviceDirectBackend(CommBackend):
             role for role, selected in (("rollout", not actor_fwd_only), ("raw", not rollout_only)) if selected
         )
         self.param_filter.begin(consumers, get_gloo_group())
-        self.weight_version += 1
+        # The ordinal advances with the base-weight push below. In adapter mode
+        # after the base sync the adapter push is the only rollout transport
+        # (the base is no longer broadcast to rollout, even when this call also
+        # serves actor_fwd), so the publish site below advances after its own
+        # confirmed push instead. The managed path uses the publisher's own
+        # confirmed sequence.
+        if not actor_fwd_only and not (self._lora_adapter_mode and self._lora_sync.base_sync_done):
+            self.weight_version += 1
         managed = self.managed_lora_publication_enabled
         if managed:
             from relax.engine.lora_versions.training import run_on_training_rank_zero
@@ -1097,6 +1150,29 @@ class DeviceDirectBackend(CommBackend):
         )
 
         pause_rollout = not actor_fwd_only and (not managed or not self._lora_sync.base_sync_done)
+        # An adapter delta publish (base already synced) advances the ordinal
+        # only after its confirmed push, but the pause/flush below runs first.
+        # Prepare the versioned HiCache namespace for the ordinal this call
+        # will actually publish; otherwise the namespace is set up one version
+        # behind the weights the engines are stamped with, and generation
+        # resumes against a namespace that does not match. The peek repeats
+        # the same collective delta decision the push makes; a skipped
+        # publish keeps the current version on both sides.
+        flush_version = self.weight_version
+        if (
+            pause_rollout
+            and not managed
+            and self._lora_adapter_mode
+            and self._lora_sync.base_sync_done
+            and self._lora_sync.adapter_loaded
+            and hasattr(self, "_megatron")
+        ):
+            peek_params = dict(
+                self._megatron.named_params_and_buffers(self.args, self.model, convert_to_global_name=False)
+            )
+            unchanged, _peek_state = self._lora_sync.should_skip(peek_params)
+            if not unchanged:
+                flush_version = self.weight_version + 1
         if pause_rollout:
 
             def pause_and_flush() -> None:
@@ -1112,7 +1188,7 @@ class DeviceDirectBackend(CommBackend):
                     info = topology.get(rank, topology.get(str(rank), {}))
                     kwargs = {}
                     if (info.get("metadata") or {}).get("weight_versioned_hicache"):
-                        kwargs["weight_version"] = str(self.weight_version)
+                        kwargs["weight_version"] = str(flush_version)
                     flush_refs.append(engine.flush_cache.remote(**kwargs))
                 if flush_refs:
                     ray.get(flush_refs)
@@ -1202,7 +1278,13 @@ class DeviceDirectBackend(CommBackend):
             self._publish_managed_lora()
         elif self._lora_adapter_mode and not actor_fwd_only:
             try:
-                self._push_lora_adapter_distributed(first_sync=not self._lora_sync.adapter_loaded)
+                # Advance the ordinal only after a confirmed publish: the
+                # collective delta-skip returns False on every rank (the skip
+                # decision is collective), and a push failure raises into the
+                # shared push_error path before generation resumes, so the
+                # advance below never runs on a failed or skipped call.
+                if self._push_lora_adapter_distributed(first_sync=not self._lora_sync.adapter_loaded):
+                    self.weight_version += 1
             except Exception as e:  # noqa: BLE001 - shared with the other ranks below
                 logger.exception("LoRA adapter push failed; keeping generation paused for shutdown")
                 push_error = e
@@ -1226,7 +1308,10 @@ class DeviceDirectBackend(CommBackend):
                     "/post_process_weights",
                     {"restore_weights_before_load": False, "post_process_quantization": True},
                 )
-            needs_explicit_version = self.param_filter.active
+            # Adapter mode stamps the served ordinal inside _broadcast_adapter
+            # (one confirmed stamp per publish, and none on a delta-skip), so
+            # the generic explicit stamp below must not re-send it here.
+            needs_explicit_version = self.param_filter.active and not self._lora_adapter_mode
             if use_shard_p2p_step and not needs_explicit_version:
                 updated_local = int(getattr(self, "_rollout_version_updated_by_bucket", False))
                 if dist.is_initialized():
@@ -2218,9 +2303,19 @@ class DeviceDirectBackend(CommBackend):
             .to(param.dtype)
         )
 
-    def _push_lora_adapter_distributed(self, *, first_sync: bool) -> None:
+    def _push_lora_adapter_distributed(self, *, first_sync: bool) -> bool:
         """Export the HF adapter and broadcast it to every rollout SGLang
         engine over the existing NCCL weight-update group — no disk IO.
+
+        Returns whether this call published a NEW ordinal (``True`` only after
+        the first base sync: the caller advances ``weight_version`` to it). The
+        first-sync adapter push rides the base publication the entry site
+        already counted, and the collective delta-skip publishes nothing — in
+        both cases ``False``, so the caller must not advance again.
+
+        Every push broadcasts the same exported HF-format adapter (bridge TP-
+        gathers each tensor, then a PP gather to rank 0); the first-sync push
+        differs only in which ordinal it stamps.
 
         Mirrors the base-weight NCCL path (``_update_bucket_weights_from_distributed``):
         rank 0 fans out metadata via ``_batch_request("/update_lora_from_distributed")``
@@ -2228,6 +2323,12 @@ class DeviceDirectBackend(CommBackend):
         which each engine receives and hands to its ``LoRAManager``. This removes the
         network-FS write (rank 0) + per-engine read (``/load_lora_adapter``) round-trip
         of the previous disk path. Same-name replacement is handled server-side.
+
+        After the engines confirm the load, rank 0 stamps the ordinal generation will
+        serve on them via ``/update_weight_version``: unlike the base-weight payload,
+        the adapter payload carries no version, so on a post-first-sync publish this
+        call is what lets generation labels follow each adapter publish instead of
+        staying at the first base sync forever.
 
         The broadcast is bucketed by ``--update-weight-buffer-size`` so peak device memory
         is one bucket rather than the whole (multi-GB, per-expert) adapter, on this rank and
@@ -2243,13 +2344,42 @@ class DeviceDirectBackend(CommBackend):
         if not first_sync and unchanged:
             logger.debug("LoRA adapter unchanged on all ranks, skipping adapter push")
             self._lora_sync.prev_state = new_state
-            return
-
-        # Export full HF-format adapter tensors (bridge TP-gathers internally), then gather across
-        # PP to rank 0 (== PP-rank 0, the group src) for a single broadcast; other ranks get None.
+            # Nothing reaches the rollout engines, so they keep serving the
+            # adapter — and the ordinal — from the previous sync. Returning
+            # False is what keeps the caller from advancing ``weight_version``:
+            # advancing would label generation's tokens one version newer than
+            # the adapter it actually sampled from and read every consumption
+            # age one too high.
+            return False
+        # Every push — first or later — sends the exported HF-format adapter: the
+        # bridge TP-gathers each tensor, so broadcasting raw ``all_params`` instead
+        # would ship only this rank's TP shard under Megatron names the engine's
+        # adapter loader cannot match (vp_stages.*.self_attention.linear_qkv.*),
+        # and the first generation batch would fail to fill the LoRA buffers.
         local_adapter = self._lora_sync.export_local_adapter(all_params)
         merged = self._lora_sync.gather_full_adapter(local_adapter, all_gather=False)
+        # A first-sync push rides the base publication: the entry site already
+        # advanced ``weight_version`` for it and the base payload carried that
+        # ordinal, so this stamps the current value and returns False — the caller
+        # advances only for a post-first-sync adapter publication below.
+        if first_sync:
+            self._broadcast_adapter(merged, new_state, stamp_ordinal=self.weight_version)
+            return False
+        self._broadcast_adapter(merged, new_state, stamp_ordinal=self.weight_version + 1)
+        return True
 
+    def _broadcast_adapter(
+        self, merged: dict[str, torch.Tensor], new_state: dict[str, torch.Tensor], *, stamp_ordinal: int
+    ) -> None:
+        """Broadcast one gathered adapter to every rollout engine and stamp the
+        served ordinal.
+
+        Shared by the first-sync push (rides the base publication's already-
+        advanced ordinal) and the post-first-sync publication (stamps the
+        caller's next advance). ``new_state`` is stored as ``prev_state`` only
+        after the engines confirm the load, so a failed push leaves the delta
+        comparison intact.
+        """
         # Only rank 0 holds the full adapter and is src (rank 0) of self._model_update_groups
         # (== "slime-pp_0"); it drives the NCCL broadcast. Other ranks do not participate.
         if dist.get_rank() == 0:
@@ -2298,6 +2428,23 @@ class DeviceDirectBackend(CommBackend):
                     bucket.clear()
                     offset += count
                 ray.get(futures)
+                # The adapter payload carries no version, so without this the engines keep
+                # labeling generation with the first base ordinal — every consumption age
+                # would read one too high. The stamp is the ordinal generation will serve
+                # after this push: on a first-sync push the entry site already advanced
+                # ``weight_version`` and the base payload carried it, so the stamp restates
+                # the current value; a later publication stamps the caller's next advance
+                # (the caller moves ``weight_version`` to it only after this returns True).
+                # The stamp lands before generation resumes; failure flows into the
+                # caller's push_error path (fail on every rank, stay paused).
+                # ``abort_all_requests=False`` mirrors the ``sglang_engine`` wrapper:
+                # generation is already paused here, so no in-flight request needs aborting.
+                ray.get(
+                    self._batch_request(
+                        "/update_weight_version",
+                        {"new_version": str(stamp_ordinal), "abort_all_requests": False},
+                    )
+                )
                 logger.info(
                     "[lora-adapter] broadcast %d tensors in %d bucket(s) over %s",
                     len(names),
@@ -2316,18 +2463,28 @@ class RolloutEngine:
     Encapsulates HTTP communication with a specific rollout endpoint.
     """
 
-    def __init__(self, rank: int, node_info: Dict[str, Any]):
+    def __init__(
+        self,
+        rank: int,
+        node_info: Dict[str, Any],
+        admin_headers: dict[str, str] | None = None,
+        *,
+        api_key: str | None = None,
+    ):
         """Initialize RolloutEngine actor.
 
         Args:
             rank: Rank/index of this rollout node
             node_info: Dict with 'ip' and 'port' keys
+            admin_headers: Headers for direct engine control, kept out of public node metadata.
+            api_key: Client credential for non-admin server information.
         """
         self.rank = rank
         self.node_info = node_info
         self.base_url = f"http://{node_info['ip']}:{node_info['port']}"
         self._hicache_weight_namespace = None
-        self._admin_request_kwargs = {}
+        self._api_request_kwargs = {"headers": {"Authorization": f"Bearer {api_key}"}} if api_key else {}
+        self._admin_request_kwargs = {"headers": admin_headers} if admin_headers else {}
         if node_info.get("metadata", {}).get("weight_versioned_hicache"):
             from relax.backends.sglang.hicache_weight_namespace import HiCacheWeightNamespace, load_hicache_admin_key
 
@@ -2338,7 +2495,9 @@ class RolloutEngine:
 
     def health(self, timeout: float = 5.0, generate: bool = True) -> bool:
         endpoint = "health_generate" if generate else "get_server_info"
-        response = requests.get(f"{self.base_url}/{endpoint}", timeout=timeout)
+        response = requests.get(
+            f"{self.base_url}/{endpoint}", timeout=timeout, **getattr(self, "_api_request_kwargs", {})
+        )
         response.raise_for_status()
         return True
 
@@ -2347,7 +2506,7 @@ class RolloutEngine:
         response = requests.get(
             f"{self.base_url}/get_server_info",
             timeout=timeout,
-            **getattr(self, "_admin_request_kwargs", {}),
+            **getattr(self, "_api_request_kwargs", {}),
         )
         response.raise_for_status()
         return response.json()

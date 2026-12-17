@@ -300,6 +300,7 @@ def test_resident_sft_live_initialization_reaches_train_without_snapshots(monkey
     )
     from relax.backends.megatron.actor import MegatronTrainRayActor
 
+    actor._consumed_weight_version = MethodType(MegatronTrainRayActor._consumed_weight_version, actor)
     MegatronTrainRayActor._init_weight_management(
         actor,
         with_ref=False,
@@ -326,7 +327,13 @@ def test_resident_sft_live_initialization_reaches_train_without_snapshots(monkey
     with pytest.raises(ReachedAfterTrain):
         namespace["train_actor"](actor, rollout_id, rollout_data, **kwargs)
     train.assert_called_once_with(
-        rollout_id, actor.model, actor.optimizer, actor.opt_param_scheduler, data_iterator, num_microbatches
+        rollout_id,
+        actor.model,
+        actor.optimizer,
+        actor.opt_param_scheduler,
+        data_iterator,
+        num_microbatches,
+        consumed_weight_version=None,
     )
     assert args._relax_resident_sft_actor_verified
     assert actor._resident_sft_params_pending is (not final_rollout)

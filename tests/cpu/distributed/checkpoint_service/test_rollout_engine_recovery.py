@@ -32,9 +32,10 @@ from typing import Any, Callable, Set
 import pytest
 
 
-# DeviceDirectBackend's module imports megatron.core at module level.
+# The recovery fixture uses the Megatron weight filter.
 pytest.importorskip("megatron.core")
 
+from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
 from relax.distributed.checkpoint_service.backends import device_direct
 from relax.distributed.checkpoint_service.backends.device_direct import DeviceDirectBackend
 
@@ -215,8 +216,10 @@ def _gloo_recovery_worker(rank: int, world_size: int, rendezvous: str, topology:
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=8)
 
     class Proxy:
-        def __init__(self, engine_rank: int, info: dict) -> None:
-            self.actor = actor_cls(engine_rank, info)
+        def __init__(
+            self, engine_rank: int, info: dict, admin_headers: dict | None, *, api_key: str | None = None
+        ) -> None:
+            self.actor = actor_cls(engine_rank, info, admin_headers, api_key=api_key)
             # Route real production HTTP methods through rank-labelled fake
             # service endpoints so the test can impose one PP's slow health.
             self.actor.base_url += f"/{rank}"
@@ -229,8 +232,10 @@ def _gloo_recovery_worker(rank: int, world_size: int, rendezvous: str, topology:
         def options(self, **_kwargs) -> "RemoteFactory":
             return self
 
-        def remote(self, engine_rank: int, info: dict) -> Proxy:
-            return Proxy(engine_rank, info)
+        def remote(
+            self, engine_rank: int, info: dict, admin_headers: dict | None, *, api_key: str | None = None
+        ) -> Proxy:
+            return Proxy(engine_rank, info, admin_headers, api_key=api_key)
 
     def ray_get(value: Any, timeout: float | None = None) -> Any:
         if isinstance(value, list):
@@ -277,6 +282,7 @@ def _gloo_recovery_worker(rank: int, world_size: int, rendezvous: str, topology:
         init_gloo_group(distributed_timeout_minutes=1)
         initialized = True
         backend = object.__new__(module.DeviceDirectBackend)
+        backend.rollout_admin_headers = None
         backend.role_info = object()
         backend.args = SimpleNamespace(
             rollout_num_gpus_per_engine=1,
@@ -285,7 +291,7 @@ def _gloo_recovery_worker(rank: int, world_size: int, rendezvous: str, topology:
             train_backend="megatron",
             qwen_ple_skip_frozen_sync=False,
         )
-        backend.param_filter = module.WeightSyncFilter(backend.args, [])
+        backend.param_filter = WeightSyncFilter(backend.args, [])
         backend.param_filter.patterns.append(re.compile(r"^sentinel$"))
         backend.param_filter.complete(("rollout", "raw"))
         backend.backend_type = "nccl"

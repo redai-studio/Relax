@@ -4496,10 +4496,12 @@ def relax_validate_args(args):
             raise ValueError(
                 "--lora-merge-mode and --lora-adapter-mode are mutually exclusive; pick one LoRA rollout path."
             )
-        if args.lora_adapter_mode and getattr(args, "sglang_dp_size", 1) != 1:
+        if args.lora_adapter_mode and (
+            getattr(args, "sglang_dp_size", 1) != 1 or getattr(args, "sglang_attn_dp_size", 1) != 1
+        ):
             raise ValueError(
-                "--lora-adapter-mode requires --sglang-dp-size 1 (SGLang dynamic LoRA loading does not "
-                "support dp_size > 1)."
+                "--lora-adapter-mode requires --sglang-dp-size 1 and --sglang-attn-dp-size 1 "
+                "because Relax loads an unpinned adapter."
             )
         _validate_lora_vision_scope(args)
         if "router" in args.lora_target_modules and not args.lora_adapter_mode:

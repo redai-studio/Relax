@@ -155,8 +155,13 @@ def shard_p2p_admission_reason(
         int(getattr(args, "sglang_dp_size", 1) or 1),
         int(getattr(args, "sglang_data_parallel_size", 1) or 1),
     )
-    enable_dp_attn = bool(getattr(args, "sglang_enable_dp_attention", False))
-    if sglang_dp > 1 and not enable_dp_attn:
+    # v1 counts replicas and attention groups separately. Legacy DP attention
+    # uses the same dp_size for both, so only consult its flag on older engines.
+    attn_dp = getattr(args, "sglang_attn_dp_size", None)
+    enable_dp_attn = (
+        int(attn_dp) > 1 if attn_dp is not None else bool(getattr(args, "sglang_enable_dp_attention", False))
+    )
+    if sglang_dp > 1 and (attn_dp is not None or not enable_dp_attn):
         return f"data parallelism without DP attention enabled (dp_size={sglang_dp})"
     sglang_pp = max(
         int(getattr(args, "sglang_pp_size", 1) or 1),

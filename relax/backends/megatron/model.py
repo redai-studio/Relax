@@ -2009,6 +2009,8 @@ def train(
     opt_param_scheduler: OptimizerParamScheduler,
     data_iterator: Sequence[DataIterator],
     num_microbatches: Sequence[int],
+    *,
+    consumed_weight_version: str | None = None,
 ) -> None:
     """Run training over a rollout consisting of multiple steps.
 
@@ -2022,6 +2024,7 @@ def train(
         opt_param_scheduler (OptimizerParamScheduler): LR/WD scheduler.
         data_iterator (Sequence[DataIterator]): Iterable(s) yielding training batches.
         num_microbatches (Sequence[int]): Microbatches per step in the rollout.
+        consumed_weight_version (str | None): Weight version the actor consumed for this rollout.
     """
     args = get_args()
     Timer().head_projection_tokens = {}
@@ -2190,7 +2193,13 @@ def train(
                     keep=False,
                     capture_stack=getattr(args, "timeline_dump_dir", None) is not None,
                 ),
-                observe_train_step(args, rollout_id, step_id, role=getattr(model[0], "role", "actor")),
+                observe_train_step(
+                    args,
+                    rollout_id,
+                    step_id,
+                    role=getattr(model[0], "role", "actor"),
+                    consumed_weight_version=consumed_weight_version,
+                ),
                 record_rl_update(args, rollout_id, step_id, role=getattr(model[0], "role", "actor")),
                 observe_step(rollout_id, step_id, role=getattr(model[0], "role", "actor")),
             ):
