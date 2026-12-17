@@ -110,7 +110,7 @@ ENV CUDA_DEVICE_MAX_CONNECTIONS=1
 
 # Install torch & torch_npu by pip (no local torch_npu build).
 WORKDIR /root
-RUN pip_install() { pip install "$@" || pip install --index-url https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple "$@"; }; \
+RUN pip_install() { pip install "$@" || pip install --index-url https://pypi.org/simple "$@"; }; \
     pip_install --upgrade pip packaging setuptools==80.10.2 wheel ninja && \
     pip_install torch==2.10.0 && \
     pip_install torch_npu==2.10.0.post6
@@ -230,7 +230,7 @@ ARG RUSTUP_DIST_SERVER=https://static.rust-lang.org
 ARG RUSTUP_UPDATE_ROOT=https://static.rust-lang.org/rustup
 ARG ROUTER_RUSTUP_INIT_URL=https://sh.rustup.rs
 ARG ROUTER_BUILD_JOBS=16
-ENV PATH=/root/.cargo/bin:/usr/local/python3.12.15/bin:${PATH} \
+ENV PATH=/root/.cargo/bin:${PATH} \
     CARGO_BUILD_JOBS=${ROUTER_BUILD_JOBS} \
     CARGO_PROFILE_RELEASE_LTO=false \
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
@@ -289,13 +289,11 @@ RUN git clone https://github.com/sgl-project/sgl-kernel-npu /root/sgl-kernel-npu
     pip install --no-deps --force-reinstall output/*.whl && \
     cd /root && rm -rf /root/sgl-kernel-npu
 
-# Install AscendC FLA. The runtime image carries
-# flash-linear-attention-npu-a3 26.10.0+unknown.dev67dc99d, built from commit
-# 67dc99d; v26.6.0 is the last tagged release and is the fallback.
-ARG FLA_NPU_COMMIT=67dc99d
+# Build the validated AscendC FLA revision or fail if it is unavailable.
+ARG FLA_NPU_COMMIT=67dc99d77381ba5940783626a5a1839ea74ea424
 RUN git clone https://github.com/flashserve/flash-linear-attention-npu.git /root/flash-linear-attention-npu && \
     cd /root/flash-linear-attention-npu && \
-    (git checkout ${FLA_NPU_COMMIT} || git checkout v26.6.0) && \
+    git checkout --detach "${FLA_NPU_COMMIT}" && \
     source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     source /usr/local/Ascend/nnal/atb/set_env.sh && \
     source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh && \
