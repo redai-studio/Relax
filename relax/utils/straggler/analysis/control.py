@@ -133,8 +133,8 @@ button.current { font-weight: bold; }
 <button data-level="3">Modules (detail + per-layer blocks)</button>
 </p>
 <p>A change takes effect at the next window boundary, at most RELAX_STRAGGLER_REPORT_INTERVAL rollouts
-later. Detail and modules need a trace directory (RELAX_STRAGGLER_TRACE_DIR or --timeline-dump-dir);
-without one they stay coarse. Modules times the blocks of every layer during the sampled step only.</p>
+later. Detail and modules require a trace directory or a custom trace sink (RELAX_STRAGGLER_TRACE_SINK_PATH).
+Without either they stay coarse. Modules times the blocks of every layer during the sampled step only.</p>
 <script>
 const LEVELS = __LEVELS__;
 const api = location.pathname.replace(/\\/straggler\\/?$/, "") + "/straggler/control";

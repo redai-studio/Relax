@@ -33,9 +33,10 @@ Every training rank must see the same values (and the same `--timeline-dump-dir`
 | `RELAX_STRAGGLER_PERSIST_WINDOWS` | int | 3 | Consecutive abnormal windows before a rank is flagged; filters one-off spikes. Must be at least 1. |
 | `RELAX_STRAGGLER_RECOVER_WINDOWS` | int | 2 | Consecutive clean windows before an alert clears; uncertain windows are not clean. Must be at least 1. |
 | `RELAX_STRAGGLER_GATHER_TIMEOUT_S` | float | 60.0 | Timeout in seconds of the profiler's dedicated Gloo group; it only bounds how long the other ranks wait once a rank process has disappeared. |
-| `RELAX_STRAGGLER_TRACE_DIR` | str | empty | Output directory of the sampled-step trace; defaults to `straggler/` under `--timeline-dump-dir`. Without either, no trace is written. |
+| `RELAX_STRAGGLER_TRACE_DIR` | str | empty | Trace file directory. Defaults to `straggler/` under `--timeline-dump-dir`. Without either, no files are written. |
+| `RELAX_STRAGGLER_TRACE_SINK_PATH` | str | empty | Dotted path to a `TraceSink` function, e.g. `my_plugin.export`. Works with or without file output. |
 | `RELAX_STRAGGLER_TRACE_KEEP` | int | 50 | Number of newest trace files to keep. |
-| `RELAX_STRAGGLER_LEVEL` | int | −1 | Start level (see *Levels*); −1 means 2 with a trace directory and at most 256 ranks, 1 otherwise. |
+| `RELAX_STRAGGLER_LEVEL` | int | −1 | Start level (see *Levels*). At −1, a trace directory or custom sink enables level 2 for up to 256 ranks. Otherwise the default is 1. |
 | `RELAX_STRAGGLER_CONTROL_POLL_S` | float | 5.0 | How often, in seconds, the primary rank asks the metrics service for a level. |
 
 `REPORT_INTERVAL` trades alert lag against overhead. An alert needs `PERSIST_WINDOWS` windows in a row: about 21–30 rollouts at the default 10, 3–4 at 1 (two Qwen3-0.6B DP8 runs; a 40-rollout clean run raised no alert). Each window has a fixed cost: one statistics gather (about 1 ms on 8 GPUs, 1.3–6.5 ms on two 8-GPU nodes), plus with the trace on a device synchronize (about 1 ms), the sampled-step gather and a trace file, about 3 ms in all, so 3 ms / `REPORT_INTERVAL` per rollout.
@@ -45,7 +46,7 @@ Every training rank must see the same values (and the same `--timeline-dump-dir`
 
 The default does not follow the rollout length and the value cannot change while training runs: every rank must join the gather at the same rollout, and the lengths the ranks measure may differ.
 
-Each actor process logs `Straggler profiler enabled: report_interval=… primary=… level=… control=… trace_dir=… meta=RankMeta(…)` at start-up; `trace_dir=-` means no trace is written. Critic, reference and `actor_fwd` actors run no training steps and are not profiled.
+Each actor process logs `Straggler profiler enabled: report_interval=… primary=… level=… control=… trace_dir=… meta=RankMeta(…)` at start-up; `trace_dir=-` means no trace files are written. Critic, reference and `actor_fwd` actors run no training steps and are not profiled.
 
 ## Levels
 
@@ -53,10 +54,10 @@ Each actor process logs `Straggler profiler enabled: report_interval=… primary
 | --- | --- |
 | 0 `paused` | Nothing is timed or analyzed, alert counts are frozen; the only scalar is `straggler/control/level` |
 | 1 `coarse` | Window statistics and verdicts |
-| 2 `detail` | Plus the sampled-step trace; needs a trace directory and runs as `coarse` without one |
-| 3 `modules` | Plus module timing: only during the sampled step, trace only, never in the window statistics or the verdicts; needs a trace directory and must be set explicitly |
+| 2 `detail` | Plus the sampled-step trace |
+| 3 `modules` | Adds module timing to sampled traces only. Window statistics and verdicts stay unchanged. Select this level explicitly. |
 
-With a trace directory the start level is `detail`, which can stay on (see Overhead); `modules` costs more, so turn it on only while investigating.
+Both `detail` and `modules` require a trace directory or a custom sink and fall back to `coarse` without either. You can leave `detail` on (see Overhead). Enable the more expensive `modules` level only while investigating.
 
 `RELAX_STRAGGLER_LEVEL` sets the start level. With `--use-metrics-service`, set `HEAD_NODE` to the reachable address of the head node. While training runs, open `http://${HEAD_NODE}:8000/metrics/straggler` in a browser and press a button, or send the request directly:
 
@@ -160,6 +161,8 @@ The timings reuse the 22 timer call sites Megatron already has, grouped into the
 | `trace/{ranks,module_brackets,align_spread_ms,clock_offset_ms_max,unaligned_hosts,bubble_excess_ms_max,bubble_excess_rank}` | Sampled-step trace numbers, see the next section |
 
 ### Sampled-step trace (Perfetto)
+
+The primary loads the custom sink function once at initialization. Its analysis thread calls `sink(traces, meta, first_rollout)` when a sampled window closes. Both lists follow global rank order. Missing samples are `None`, including every sample in the warm-up window. Treat the inputs as read-only, return a scalar dictionary (possibly empty) promptly and offload slow I/O to a worker. File metrics take precedence on duplicate keys.
 
 With a trace directory, the first rollout of every window after the first (the sampled step) is written as `straggler_trace_rollout{N}.json`; open it in [ui.perfetto.dev](https://ui.perfetto.dev). The metrics service is not needed.
 

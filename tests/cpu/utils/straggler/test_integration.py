@@ -322,10 +322,7 @@ def test_a_window_superseded_at_the_last_step_is_not_an_error(monkeypatch):
     assert profiler.collector.health.errors_total == 0
 
 
-@pytest.mark.parametrize(("primary", "vpp"), [(True, None), (False, 2)])
-def test_install_uses_the_metrics_primary_rank_and_names_brackets_by_schedule_only_under_vpp(
-    monkeypatch, primary, vpp
-):
+def _mock_install_boundaries(monkeypatch, primary):
     monkeypatch.setenv("RELAX_STRAGGLER_PROFILER", "1")
     monkeypatch.setattr(megatron_adapter, "is_metrics_primary_rank", lambda: primary)
     monkeypatch.setattr(integration, "local_rank_meta", lambda: meta(1)[0])
@@ -335,6 +332,13 @@ def test_install_uses_the_metrics_primary_rank_and_names_brackets_by_schedule_on
     # The gather group is a collective; its creation is covered separately.
     monkeypatch.setattr(integration, "init_straggler_gather_group", lambda timeout_s: None)
     monkeypatch.setattr(integration, "_PROFILER", None)
+
+
+@pytest.mark.parametrize(("primary", "vpp"), [(True, None), (False, 2)])
+def test_install_uses_the_metrics_primary_rank_and_names_brackets_by_schedule_only_under_vpp(
+    monkeypatch, primary, vpp
+):
+    _mock_install_boundaries(monkeypatch, primary)
     args = _args()
     args.virtual_pipeline_model_parallel_size = vpp
     profiler = install_straggler_profiler("actor", args)
@@ -344,6 +348,40 @@ def test_install_uses_the_metrics_primary_rank_and_names_brackets_by_schedule_on
         assert profiler.collector.recorder._interleaved is (vpp is not None)
     finally:
         profiler.collector.close()
+
+
+@pytest.mark.parametrize("write_files", [False, True])
+def test_custom_trace_sink_receives_gathered_samples_and_cannot_suppress_files(monkeypatch, tmp_path, write_files):
+    received = []
+
+    def sink(traces, ranks, first_rollout):
+        received.append((first_rollout, ranks[0].rank, traces[0]))
+        if write_files:
+            raise RuntimeError("external sink unavailable")
+        return {"custom/received": float(len(received))}
+
+    _mock_install_boundaries(monkeypatch, primary=True)
+    monkeypatch.setitem(sys.modules, "trace_plugin", SimpleNamespace(export=sink))
+    monkeypatch.setenv("RELAX_STRAGGLER_TRACE_SINK_PATH", "trace_plugin.export")
+    monkeypatch.setenv("RELAX_STRAGGLER_REPORT_INTERVAL", "2")
+    monkeypatch.setenv("RELAX_STRAGGLER_TRACE_DIR", str(tmp_path) if write_files else "")
+    monkeypatch.delenv("RELAX_STRAGGLER_LEVEL", raising=False)
+    monkeypatch.setattr(integration, "device_synchronize", lambda: lambda: None)
+    monkeypatch.setattr(integration, "gloo_primary_rank", lambda primary: 0)
+    monkeypatch.setattr(integration, "gloo_all_gather_objects", lambda rank: [rank])
+    monkeypatch.setattr(integration, "gloo_all_gather", lambda row: [list(row)])
+    monkeypatch.setattr(integration, "gloo_gather_objects_to", lambda sample, dst: [sample])
+    profiler = install_straggler_profiler("actor", _args(num_rollout=4))
+    try:
+        for step in range(4):
+            _step(profiler, step)
+        assert profiler.collector.health.errors_total == 0
+    finally:
+        profiler.collector.close()
+    warmup, sampled = received
+    assert warmup == (0, 0, None)
+    assert sampled[:2] == (2, 0) and sampled[2].records
+    assert list(tmp_path.iterdir()) == ([tmp_path / "straggler_trace_rollout000002.json"] if write_files else [])
 
 
 # Megatron's schedule table for 4 micro-batches over 2 model chunks, in groups of 2.
