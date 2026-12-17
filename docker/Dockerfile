@@ -5,6 +5,7 @@ ARG NO_PROXY
 ARG BASE_IMAGE=ghcr.io/redai-studio/relaxrl:sglang-v1.0.0-cu129
 ARG TRAIN_IMAGE=train
 ARG HYBRID_EP_COMMIT=eb9cee7de5a24193bf09500668d3a619d3d3f3fb
+ARG MOONCAKE_COMMIT=df4fa10146799029ee4bbc30a12eb7dac7e82afb
 FROM ${BASE_IMAGE} as base
 
 ENV NVIDIA_PYTORCH_VERSION=25.06 \
@@ -187,6 +188,23 @@ COPY docker/patch/sglang-router /tmp/router-patch
 COPY docker/scripts/build_sglang_router.sh /tmp/build_sglang_router.sh
 RUN bash /tmp/build_sglang_router.sh /tmp/router-patch /opt/router-wheels
 
+# Build top-level Mooncake-TENT (USE_TENT=ON) from pinned community source.
+FROM ${TRAIN_IMAGE} as mooncake_tent_builder
+ARG MOONCAKE_COMMIT
+RUN DEBIAN_FRONTEND=noninteractive apt-get update && apt-get install -y --no-install-recommends \
+        build-essential ca-certificates cmake curl git patchelf pkg-config \
+        libasio-dev libcli11-dev libcurl4-openssl-dev libgflags-dev \
+        libgoogle-glog-dev libhiredis-dev libibverbs-dev libjsoncpp-dev \
+        libnuma-dev liburing-dev libxxhash-dev libyaml-cpp-dev libzstd-dev && \
+    rm -rf /var/lib/apt/lists/*
+RUN --mount=type=bind,source=docker/scripts/build_mooncake_tent.py,target=/tmp/build_mooncake_tent.py \
+    git clone https://github.com/kvcache-ai/Mooncake.git /tmp/Mooncake && \
+    cd /tmp/Mooncake && git checkout --detach "$MOONCAKE_COMMIT" && \
+    test "$(git rev-parse HEAD)" = "$MOONCAKE_COMMIT" && \
+    git submodule update --init --recursive && \
+    env -u LD_PRELOAD CUDA_VISIBLE_DEVICES="" python /tmp/build_mooncake_tent.py /opt/tent-wheels --source-dir /tmp/Mooncake && \
+    cd / && rm -rf /tmp/Mooncake
+
 FROM ${TRAIN_IMAGE} as relax
 
 WORKDIR /root
@@ -215,19 +233,26 @@ RUN for sources in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt
     done \
     && wget -q https://github.com/apptainer/apptainer/releases/download/v1.4.1/apptainer_1.4.1_amd64.deb \
     && apt-get update \
-    && apt-get install -y --no-install-recommends ./apptainer_1.4.1_amd64.deb \
+    && apt-get install -y --no-install-recommends \
+        libcurl4t64 libgflags2.2 libgoogle-glog0v6t64 libhiredis1.1.0 \
+        libibverbs1 libjsoncpp25 libnuma1 liburing2 libyaml-cpp0.8 \
+        ./apptainer_1.4.1_amd64.deb \
     && rm apptainer_1.4.1_amd64.deb \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt /tmp/requirements.txt
 
-RUN pip install --no-cache-dir "ray[default,serve]==2.56.1" && \
+RUN --mount=type=bind,from=mooncake_tent_builder,source=/opt/tent-wheels,target=/tmp/tent-wheels \
+    pip install --no-cache-dir "ray[default,serve]==2.56.1" && \
     pip install --ignore-installed PyJWT && \
     sed -i 's/^huggingface_hub==1\.7\.2$/huggingface_hub==1.33.0/' /tmp/requirements.txt && \
     pip install -r /tmp/requirements.txt --no-cache-dir && \
     pip install --no-cache-dir "compressed_tensors>=0.13.0" tensordict==0.10.0 pyvers==0.1.0 'nvidia-modelopt[hf]==0.44.0' --no-deps && \
     python -m pip install --no-cache-dir --no-deps --force-reinstall \
-        "transferqueue @ git+https://github.com/redai-studio/TransferQueue.git@806f2167578cc4572df631bcc77a1c3b50bfc9d9"
+        "transferqueue @ git+https://github.com/redai-studio/TransferQueue.git@806f2167578cc4572df631bcc77a1c3b50bfc9d9" && \
+    python -m pip install --no-index --no-deps --force-reinstall \
+        /tmp/tent-wheels/mooncake_tent-0.3.12.post1+df4fa101-*.whl && \
+    python -c "import importlib.metadata as m, importlib.util as u, pathlib; assert m.version('mooncake-tent') == '0.3.12.post1+df4fa101'; spec = u.find_spec('tent'); assert spec and spec.origin and pathlib.Path(spec.origin).is_file()"
 
 # MCore's pinned revision requires the NVRx 0.6 async checkpoint API.
 # Build the fixed v0.6.0 source for bases older than the wheel's glibc 2.39.

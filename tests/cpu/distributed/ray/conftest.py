@@ -95,7 +95,7 @@ def make_mock_engine(
     engine.get_weight_version.remote.return_value = AwaitableValue(weight_version)
     engine.health_generate.remote.return_value = AwaitableValue(healthy)
     engine.register_dcs.remote.return_value = AwaitableValue(None)
-    engine.unregister_dcs.remote.return_value = AwaitableValue(None)
+    engine.unregister_dcs.remote.return_value = AwaitableValue(True)
     engine.register_to_router.remote.return_value = AwaitableValue(True)
     engine.unregister_from_router.remote.return_value = AwaitableValue(True)
     engine.shutdown.remote.return_value = AwaitableValue(None)
@@ -262,7 +262,9 @@ def create_test_manager(args=None, servers=None):
     manager._scale_in_requests = {}
     manager._engine_lifecycle_lock = threading.RLock()
     manager._training_weight_updating = False
-    manager._scale_out_weight_updating = False
+    manager._active_scale_out_weight_syncs = 0
+    manager._pending_failed_dcs_revocations = {}
+    manager._pending_failed_router_removals = {}
     manager._next_engine_rank = max(
         (
             group.rank_offset + len(group.all_engines)
@@ -327,6 +329,7 @@ def patch_async_helpers():
                 "relax.distributed.ray.rollout.find_available_port",
                 return_value=30000,
             ),
+            patch("relax.distributed.ray.rollout.ray.kill", return_value=None),
         ):
             yield
     finally:

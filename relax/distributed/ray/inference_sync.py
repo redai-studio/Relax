@@ -162,12 +162,22 @@ def complete_inference_step(
         settle(train_group.async_inference_call("finish_training_metrics", step))
         return
     asynchronous = config.fully_async or config.hybrid
+    offload_without_cpu_backup = bool(getattr(config, "offload_rollout", False)) and not bool(
+        getattr(config, "sglang_enable_weights_cpu_backup", False)
+    )
+    rollout_only = False
+    actor_fwd_only = False
     if asynchronous:
         wait_for_previous_eval()
         started = time.monotonic()
         rollout_only, actor_fwd_only = check_services_health(config, managed=managed)
         settle(train_group.async_inference_call("record_inference_wait", time.monotonic() - started))
         if config.hybrid and actor_fwd_only:
+            if offload_without_cpu_backup:
+                raise RuntimeError(
+                    "Cannot skip hybrid rollout weight sync under --offload-rollout without "
+                    "--sglang-enable-weights-cpu-backup because offloaded rollout engines remain asleep/unpopulated"
+                )
             _end_rollout_update(config, step, managed=managed)
             settle(train_group.async_inference_call("finish_training_metrics", step))
             return
@@ -181,7 +191,26 @@ def complete_inference_step(
             trace_options["trace_step"] = step
         refs = train_group.async_update_weights(**trace_options)
     settle_weights = wait_all if getattr(config, "inference_recovery", False) else settle
-    settle_weights(refs)
+    weight_results = settle_weights(refs)
+    if asynchronous and (actor_fwd_only or any(res is False for res in (weight_results or ()))):
+        if offload_without_cpu_backup:
+            raise RuntimeError(
+                "Cannot resume offloaded rollout engines after skipped/deferred weight publication without "
+                "--sglang-enable-weights-cpu-backup"
+            )
+        if actor_fwd_only:
+            logger.warning(
+                f"Skipped rollout weight publication at step {step} (actor_fwd_only=True); "
+                "ending rollout pause and skipping post-train evaluation for this step."
+            )
+        else:
+            logger.warning(
+                f"Deferred rollout weight publication at step {step} while quarantined scale-out DCS entries remain; "
+                "skipping post-train evaluation for this step."
+            )
+        _end_rollout_update(config, step, managed=managed)
+        settle(train_group.async_inference_call("finish_training_metrics", step))
+        return
     if not asynchronous:
         settle(train_group.async_inference_call("finish_training_metrics", step))
     _evaluate_rollout(config, step, asynchronous=asynchronous, managed=managed)

@@ -197,9 +197,13 @@ class Actor(Base):
         if expected_rollout_actor_ids is not None:
             sync_options["expected_rollout_actor_ids"] = expected_rollout_actor_ids
         try:
-            self._recovery.wait_for_maintenance(
+            results = self._recovery.wait_for_maintenance(
                 self.actor_model.async_inference_call("update_weights_fully_async", sync_step, **sync_options)
             )
+            if any(res is False for res in (results or ())):
+                raise RuntimeError(
+                    "Rollout DCS weight synchronization deferred because quarantined scale-out entries remain"
+                )
         except Exception:
             emit_receipt(self, recovery_token, "actor_send", "failed")
             raise
