@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import asyncio
+import secrets
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -57,6 +58,54 @@ async def test_runtime_publication_and_periodic_reclamation(receiver_runtime, tm
     finally:
         await host.close()
         await engine.client.http.aclose()
+
+
+async def test_runtime_credentials_follow_engine_and_request_scope(receiver_runtime, tmp_path, monkeypatch):
+    from relax.backends.sglang.admin_auth import get_engine_admin_key, prepare_rollout_admin_key
+
+    monkeypatch.delenv("SGLANG_ADMIN_API_KEY", raising=False)
+    args = SimpleNamespace()
+    prepare_rollout_admin_key(args)
+    admin = get_engine_admin_key(args)
+    api = secrets.token_urlsafe()
+    engines = [Engine(receiver_runtime) for _ in range(3)]
+    endpoint, replacement = "http://engine", "http://new"
+    active = engines[0]
+    paths = set()
+
+    async def receive(request):
+        paths.add(request.url.path)
+        expected = api if request.url.path == "/generate" else admin
+        if request.headers.get("Authorization") != f"Bearer {expected}":
+            return httpx.Response(401)
+        return await active.http(request)
+
+    install_transport(monkeypatch, {url: SimpleNamespace(http=receive) for url in (endpoint, replacement)})
+    host = LoRAVersionRuntime.__ray_metadata__.modified_class()
+    try:
+        await host.start({"e": endpoint}, [1], admin_api_key=admin, api_key=api)
+        await host.publish(str(write_adapter_artifact(snapshot(1), tmp_path).path))
+        previous = active.relax_lora.instance_id
+        active = engines[1]
+        with pytest.raises(ValueError, match="credentials"):
+            await host.replace_engine("e", previous, "http://untrusted", old_process_exited=True)
+        await host.replace_engine("e", previous, endpoint, old_process_exited=True)
+        assert active.loads == 1
+        await host.publish(str(write_adapter_artifact(snapshot(2), tmp_path).path))
+        assert not await host._publisher.reconcile()
+        assert active.unloads == 1
+        previous = active.relax_lora.instance_id
+        active = engines[2]
+        admin, api = secrets.token_urlsafe(), secrets.token_urlsafe()
+        await host.replace_engine(
+            "e", previous, replacement, old_process_exited=True, admin_api_key=admin, api_key=api
+        )
+        assert active.loads == 1
+    finally:
+        await host.close()
+        for engine in engines:
+            await engine.client.http.aclose()
+    assert paths == {"/relax/lora/inventory", "/relax/lora/load", "/relax/lora/control", "/generate"}
 
 
 async def test_runtime_replacement_excludes_endpoint_until_verified_retry(receiver_runtime, tmp_path, monkeypatch):

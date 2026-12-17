@@ -58,6 +58,7 @@ from .cp_utils import (
 from .qsa_layout_metadata import bind_physical_layout, rebind_mapped_layout, valid_physical_layout
 from .selective_logits import (
     prepare_selective_logits,
+    prepare_selective_logits_contiguous,
     prepare_selective_logits_from_cpu_masks,
     prepare_selective_logits_zigzag,
 )
@@ -939,7 +940,8 @@ def get_batch(
     # must mirror the bridge layout: per-sample pad to seqlens_padded[i],
     # then CP-slice with the standard 2-chunk pattern, then concat.
     cp_output_is_zigzag = batch.get("cp_output_is_zigzag", False)
-    if cp_output_is_zigzag and getattr(args, "enable_mtp_training", False):
+    mtp_enabled = getattr(args, "enable_mtp_training", False)
+    if cp_output_is_zigzag and mtp_enabled:
         orig_tokens = batch["unconcat_tokens"]
         seqlens_padded_list = batch["padded_total_lengths"]
         mtp_label_chunks: list[torch.Tensor] = []
@@ -978,6 +980,13 @@ def get_batch(
             if not has_media or Envs.RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS:
                 prepare = prepare_selective_logits if packed_on_cpu else prepare_selective_logits_from_cpu_masks
                 prepare(batch, args)
+        elif allgather_cp and not cp_output_is_zigzag:
+            if (
+                getattr(packed_seq_params, "cp_partition_mode", None) == "contiguous"
+                and not (use_dynamic_context_parallel or mtp_enabled or replay_mm)
+                and (not has_media or Envs.RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS)
+            ):
+                prepare_selective_logits_contiguous(batch, cp_size, cp_rank, masks_aligned=packed_on_cpu)
         elif global_packed_thd_cp or not (has_media or replay_mm or allgather_cp):
             prepare_selective_logits_zigzag(batch, args, cp_size, cp_rank, masks_aligned=packed_on_cpu)
 

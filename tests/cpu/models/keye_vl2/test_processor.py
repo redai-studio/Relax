@@ -41,7 +41,7 @@ def processor(hf_processor, monkeypatch):
         device="cpu",
         context_length=4096,
         enable_multimodal=True,
-        disable_fast_image_processor=True,
+        image_processor_backend="pil",
         mm_feature_transport="cpu",
         mm_processor_worker_num=1,
     )
@@ -76,7 +76,8 @@ def test_keye_image_token_counts_match_real_hf_grid(processor, monkeypatch, imag
         "torch": lambda: torch.from_numpy(pixels).permute(2, 0, 1),
     }[image_type]()
 
-    reference = image_processor(images=[image], return_tensors="pt")
+    # Transformers 5.23 accepts only PIL or NumPy for RGB conversion. Use the same source pixels for CHW tensors.
+    reference = image_processor(images=[pixels if image_type == "torch" else image], return_tensors="pt")
     grid = reference["image_grid_thw"]
     expected = (grid.prod(dim=-1) // image_processor.merge_size**2).tolist()
 

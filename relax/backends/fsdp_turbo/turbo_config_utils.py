@@ -71,6 +71,11 @@ def load_turbo_config(source: str | None) -> "FSDPTurboConfig":
         # FSDPTurbo's ModelConfig drops unknown keys; preserve this Relax-side
         # qwen4_exp override so the actor can apply it before model construction.
         config.model.ple_layer_ids = model_payload["ple_layer_ids"]
+    for _flag in ("mtp_detach_embedding", "mtp_detach_backbone", "mtp_detach_lm_head"):
+        # The inline-JSON path drops unknown ModelConfig keys, unlike the YAML
+        # loader; keep the MTP detach switches settable on both paths.
+        if _flag in model_payload:
+            setattr(config.model, _flag, bool(model_payload[_flag]))
     return config
 
 
@@ -175,18 +180,19 @@ def get_turbo_sglang_model_override(source: str, model_path: str, existing: str 
 def validate_turbo_config(config: "FSDPTurboConfig", allow_cp: bool = False, native_cp: bool = False) -> None:
     """Reject unsupported FSDPTurbo plans.
 
+    Qwen4 GRPO supports chunked projection with TP=1 and CP=1.
+
     Ulysses CP is SFT-only: Relax feeds whole batches and the model forward
     must shard internally, either natively (``native_cp``) or via
     ``module_patches``. Qwen4 SFT chunked projection also supports Ulysses,
-    with TP=1 and MTP disabled. GRPO, KCP and KV-allgather CP remain
-    unsupported.
+    with TP=1. GRPO, KCP and KV-allgather CP remain unsupported.
     """
     distributed = config.distributed
     if int(getattr(distributed, "kda_p2p_parallel_size", 1) or 1) > 1:
         raise ValueError("fsdp_turbo does not support KDA P2P; keep distributed.kda_p2p_parallel_size=1.")
     if getattr(config.memory, "chunk_loss", False):
-        if not allow_cp or not native_cp:
-            raise ValueError("Relax chunk loss currently requires Qwen4 Exp SFT.")
+        if not native_cp:
+            raise ValueError("Relax chunk loss currently requires Qwen4 Exp.")
         if any(
             int(getattr(distributed, field, 1) or 1) != 1
             for field in (
@@ -196,8 +202,8 @@ def validate_turbo_config(config: "FSDPTurboConfig", allow_cp: bool = False, nat
             )
         ):
             raise ValueError("Relax chunk loss requires TP=1 and supports only Ulysses CP.")
-        if int(getattr(config.model, "mtp_num_layers", 0) or 0):
-            raise ValueError("Relax chunk loss requires MTP disabled.")
+        if not allow_cp and int(getattr(config.model, "mtp_num_layers", 0) or 0):
+            raise ValueError("GRPO chunk loss does not support MTP.")
     if not allow_cp:
         for field in ("data_parallel_size", "tensor_parallel_size"):
             if int(getattr(distributed, field, 1) or 1) != 1:
@@ -228,9 +234,8 @@ def validate_turbo_config(config: "FSDPTurboConfig", allow_cp: bool = False, nat
 def validate_fsdp_turbo_args(args) -> None:
     """Validate Relax args without importing ``fsdp_turbo`` during parsing.
 
-    Only colocated, critic-free/KL-free GRPO and SFT are supported. Actor
-    offload is a no-op because sharded weights stay resident; static memory
-    must be budgeted with ``--sglang-mem-fraction-static``.
+    Only colocated, critic-free/KL-free GRPO and SFT are supported. GRPO can
+    offload training shards between phases when FSDP CPU offload is disabled.
     """
     from relax.algorithms import algorithm_needs_critic
 

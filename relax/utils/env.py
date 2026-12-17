@@ -142,6 +142,20 @@ class EnvProperty:
         return self.resolve()
 
 
+def validate_engram_table_mode(mode: str) -> str:
+    if mode not in ("mmap", "preload", "mlock"):
+        raise ValueError(
+            f"Invalid v41_engram_table_mode={mode!r} (RELAX_DSV41_ENGRAM_TABLE_MODE), expected mmap, preload or mlock."
+        )
+    return mode
+
+
+class _EngramTableModeProperty(EnvProperty):
+    def parse(self, raw: Optional[str]) -> str:
+        # An explicit empty value must not silently opt a host into locking the tables.
+        return validate_engram_table_mode(self._default if raw is None else raw)
+
+
 class _QSAFusedAttentionProperty(EnvProperty):
     """Keep the boolean switch compatible while allowing explicit versioned
     backends."""
@@ -218,6 +232,7 @@ class Envs(metaclass=_EnvsMeta):
 
     # Qwen model compatibility and optional training kernels.
     RELAX_LOGPROB_FAST_PATH = EnvProperty("RELAX_LOGPROB_FAST_PATH", bool, False)
+    RELAX_FUSED_LOGPROB_ENTROPY = EnvProperty("RELAX_FUSED_LOGPROB_ENTROPY", bool, False)
     RELAX_SFT_RESIDENT_PARAM_OVERLAP = EnvProperty("RELAX_SFT_RESIDENT_PARAM_OVERLAP", bool, False)
     RELAX_AUTOTUNE_LOG_DIR = EnvProperty("RELAX_AUTOTUNE_LOG_DIR", str, None)
     RELAX_PROFILE_RANKS = EnvProperty("RELAX_PROFILE_RANKS", str, None)
@@ -275,6 +290,12 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_QWEN38_QSA_GROUPED_BACKWARD_WARPS = EnvProperty("RELAX_QWEN38_QSA_GROUPED_BACKWARD_WARPS", int, 4)
     RELAX_QWEN38_QSA_GROUPED_BACKWARD_STAGES = EnvProperty("RELAX_QWEN38_QSA_GROUPED_BACKWARD_STAGES", int, 1)
     RELAX_QWEN38_QSA_GROUPED_BACKWARD_BLOCK_K = EnvProperty("RELAX_QWEN38_QSA_GROUPED_BACKWARD_BLOCK_K", int, 64)
+    RELAX_QWEN38_QSA_GROUPED_CP_BF16 = EnvProperty("RELAX_QWEN38_QSA_GROUPED_CP_BF16", bool, True)
+    RELAX_QWEN38_QSA_GROUPED_CSR_BACKWARD = EnvProperty("RELAX_QWEN38_QSA_GROUPED_CSR_BACKWARD", bool, False)
+    RELAX_QWEN38_QSA_GROUPED_CSR_SPLIT_THRESHOLD = EnvProperty(
+        "RELAX_QWEN38_QSA_GROUPED_CSR_SPLIT_THRESHOLD", int, 1024
+    )
+    RELAX_QWEN38_QSA_GROUPED_CSR_NUM_SPLITS = EnvProperty("RELAX_QWEN38_QSA_GROUPED_CSR_NUM_SPLITS", int, 8)
     RELAX_QWEN38_QSA_SELECTOR_COMPILE = EnvProperty("RELAX_QWEN38_QSA_SELECTOR_COMPILE", bool, False)
     RELAX_QSA_EXACT_FRESH_MODE = EnvProperty("RELAX_QSA_EXACT_FRESH_MODE", str, "")
     RELAX_QWEN38_QSA_SELECTOR_BACKEND = EnvProperty("RELAX_QWEN38_QSA_SELECTOR_BACKEND", str, "torch")
@@ -343,6 +364,11 @@ class Envs(metaclass=_EnvsMeta):
     # coarse), and how often the primary rank polls the metrics service for a level change.
     RELAX_STRAGGLER_LEVEL = EnvProperty("RELAX_STRAGGLER_LEVEL", int, -1)
     RELAX_STRAGGLER_CONTROL_POLL_S = EnvProperty("RELAX_STRAGGLER_CONTROL_POLL_S", float, 5.0)
+
+    # V4.1 Engram file mappings. Locking requires enough host RAM and memlock allowance.
+    RELAX_DSV41_ENGRAM_TABLE_MODE = _EngramTableModeProperty(
+        "RELAX_DSV41_ENGRAM_TABLE_MODE", str, "mmap", propagate=True
+    )
 
     # ------------- DeepSeek-V4 MXFP4 QAT -------------
     # Used only by relax.models.deepseek_v4.provider.model_provider;
@@ -420,6 +446,17 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_HC_MCORE_PRECISION_SCOPE = EnvProperty("RELAX_HC_MCORE_PRECISION_SCOPE", str, "both")
     RELAX_GDN_MATCH_TRAINING_CONV = EnvProperty("RELAX_GDN_MATCH_TRAINING_CONV", bool, False)
     RELAX_HC_MATCH_TRAINING = EnvProperty("RELAX_HC_MATCH_TRAINING", bool, False)
+    RELAX_GDN_MATCH_TRAINING_SOLVE = EnvProperty("RELAX_GDN_MATCH_TRAINING_SOLVE", bool, False)
+    RELAX_GDN_MATCH_TRAINING_QK_NORM = EnvProperty("RELAX_GDN_MATCH_TRAINING_QK_NORM", bool, False)
+    RELAX_GDN_STABLE_SOFTPLUS = EnvProperty("RELAX_GDN_STABLE_SOFTPLUS", bool, False)
+    RELAX_GDN_PREFILL_BETA_BF16 = EnvProperty("RELAX_GDN_PREFILL_BETA_BF16", bool, False)
+    RELAX_GDN_PREFILL_FULLCORE = EnvProperty("RELAX_GDN_PREFILL_FULLCORE", bool, False)
+    RELAX_QWEN38_HC_FIXED_DOWN = EnvProperty("RELAX_QWEN38_HC_FIXED_DOWN", bool, False)
+    RELAX_QWEN38_PLE_MCORE_GATE = EnvProperty("RELAX_QWEN38_PLE_MCORE_GATE", bool, False)
+    RELAX_QSA_FIXED_KERNEL_CONFIG = EnvProperty("RELAX_QSA_FIXED_KERNEL_CONFIG", bool, False)
+    RELAX_QSA_MATCH_TRAINING_SCALE = EnvProperty("RELAX_QSA_MATCH_TRAINING_SCALE", bool, False)
+    RELAX_QSA_MATCH_TRAINING_OUTPUT_GATE = EnvProperty("RELAX_QSA_MATCH_TRAINING_OUTPUT_GATE", bool, False)
+    RELAX_MOE_MCORE_WEIGHTED_ACTIVATION = EnvProperty("RELAX_MOE_MCORE_WEIGHTED_ACTIVATION", bool, False)
     RELAX_MOE_MATCH_TRAINING_ROUTED_EXPERT = EnvProperty("RELAX_MOE_MATCH_TRAINING_ROUTED_EXPERT", bool, False)
     RELAX_MOE_MATCH_TRAINING_SHARED_EXPERT = EnvProperty("RELAX_MOE_MATCH_TRAINING_SHARED_EXPERT", bool, False)
 

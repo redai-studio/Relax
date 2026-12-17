@@ -212,11 +212,16 @@ def validate_shard_p2p_server_infos(
     non_cuda = sorted({str(cfg.get("device")) for cfg in infos if cfg.get("device") not in (None, "cuda")})
     if non_cuda:
         return f"non-CUDA receiver device ({', '.join(non_cuda)})"
+
+    def has_attention_dp(cfg: Mapping[str, Any]) -> bool:
+        size = cfg.get("attn_dp_size")
+        return int(size) > 1 if size is not None else bool(cfg.get("enable_dp_attention", False))
+
     plain_dp = sorted(
         {
             max(int(cfg.get("dp_size") or 1), int(cfg.get("data_parallel_size") or 1))
             for cfg in infos
-            if not bool(cfg.get("enable_dp_attention", False))
+            if (cfg.get("attn_dp_size") is not None or not has_attention_dp(cfg))
             and max(int(cfg.get("dp_size") or 1), int(cfg.get("data_parallel_size") or 1)) > 1
         }
     )
@@ -226,7 +231,7 @@ def validate_shard_p2p_server_infos(
         {
             max(int(cfg.get("pp_size") or 1), int(cfg.get("pipeline_parallel_size") or 1))
             for cfg in infos
-            if bool(cfg.get("enable_dp_attention", False))
+            if has_attention_dp(cfg)
             and max(int(cfg.get("pp_size") or 1), int(cfg.get("pipeline_parallel_size") or 1)) > 1
         }
     )

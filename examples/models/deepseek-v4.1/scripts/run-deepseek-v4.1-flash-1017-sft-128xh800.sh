@@ -53,6 +53,7 @@ SFT_ARGS=(
     --num-rollout 200
     --global-batch-size 128
     --sft-oversize-strategy skip
+    --sft-chunked-logits
     --calculate-per-token-loss
 )
 
@@ -68,6 +69,7 @@ PERF_ARGS=(
     --expert-model-parallel-size 64
     --expert-tensor-parallel-size 1
     --sequence-parallel
+    --vision-dp-when-tp
     --allgather-cp
     --cp-partition-mode contiguous
     --recompute-granularity full
@@ -75,7 +77,10 @@ PERF_ARGS=(
     --recompute-num-layers 1
     --recompute-loss-function
     --log-probs-chunk-size 4096
-    --moe-token-dispatcher-type alltoall
+    --moe-token-dispatcher-type flex
+    --moe-flex-dispatcher-backend deepep
+    --moe-shared-expert-overlap
+    --overlap-dispatch-backward-with-experts-wgrad
     --moe-permute-fusion
     --overlap-grad-reduce
     --overlap-param-gather
@@ -112,7 +117,7 @@ TRACKING_ARGS=(
 )
 
 MISC_ARGS=(
-    --train-env-vars '{"PYTORCH_ALLOC_CONF":"expandable_segments:True"}'
+    --train-env-vars '{"PYTORCH_ALLOC_CONF":"expandable_segments:True","OMP_NUM_THREADS":"8","MKL_NUM_THREADS":"8"}'
     --seed 1234
     --sft-tq-timeout-minutes 90
 )
@@ -143,9 +148,17 @@ import os
 runtime = json.loads(os.environ.get("RUNTIME_ENV_JSON", "{}"))
 env = runtime.setdefault("env_vars", {})
 env.update(OMP_NUM_THREADS="4", MKL_NUM_THREADS="4", OPENBLAS_NUM_THREADS="2")
-for key, default in (("NCCL_NVLS_ENABLE", "0"), ("RELAX_PROCESSOR_POOL_SIZE", "8"),
+# Engram supports mmap (framework default), preload and mlock (script default).
+for key, default in (("RELAX_DSV41_ENGRAM_TABLE_MODE", "mlock"),
+                     ("NCCL_NVLS_ENABLE", "0"), ("RELAX_PROCESSOR_POOL_SIZE", "8"),
                      ("MEGATRON_SYNC_SAVE_BOUNDED_STAGING", "1"), ("MEGATRON_SYNC_SAVE_STAGE_BYTES", "0")):
     env[key] = os.environ.get(key, env.get(key, default))
+# Forward both switches to detached Serve actors as well as the training workers.
+selective = ("RELAX_SFT_SELECTIVE_LOGITS", "RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS")
+for key in selective:
+    env[key] = os.environ.get(key, env.get(key, "1"))
+forward = os.environ.get("RELAX_PROPAGATE_ENV_VARS", "").split(",") + env.get("RELAX_PROPAGATE_ENV_VARS", "").split(",")
+env["RELAX_PROPAGATE_ENV_VARS"] = ",".join(dict.fromkeys(name for name in [*forward, *selective] if name))
 print(json.dumps(runtime))
 PY
 )

@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 #
 # Qwen4-35B-A3B LoRA GRPO on multimodal-open-r1-8k (1 node x 8 H800 80GB, colocate, merge mode).
-# Requires the repository's SGLang v0.5.21 patch for native Qwen4 support.
+# Requires the repository's SGLang v1.0.0 patch for native Qwen4 support.
 # Colocate layout on 8x80GB H800:
 #   - Rollout: 2 x (TP4/EP4) SGLang engines, full decode CUDA Graph (max bs 64),
 #              mem_fraction_static=0.65, max_mamba_cache_size=64, PLE CPU offload

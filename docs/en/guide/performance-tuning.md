@@ -94,15 +94,27 @@ python3 relax/entrypoints/train.py \
 ```
 
 ::: tip
-`--profile-step-start` and `--profile-step-end` are both **inclusive** and represent **step offsets** from the current training launch, not absolute rollout IDs. The counter resets on checkpoint resumption. E.g. start=2, end=4 profiles steps 2, 3, 4 (3 steps).
+Both ends of the window are inclusive. Each worker counts profiler steps from zero at process startup, including resumed runs. A window may contain several optimizer updates depending on the Actor path.
 
-Same inclusive semantics as `--sglang-profile-step-start/end`.
+Use `--profile-ranks 0` to capture only global rank 0. Omitting the flag allows all ranks. Setting `RELAX_PROFILE_RANKS` further restricts that selection. New traces include a top-level `relax` object with the configured window, capture options, world size and available parallel coordinates. The DP coordinate includes CP.
 :::
+
+Megatron marks each training update as `relax/update/rollout=<r>/step=<s>`, where `s` starts at zero in each rollout. Supported non-interleaved schedules emit `relax/microbatch/fwd/id=<i>` and `relax/microbatch/bwd/id=<i>` inside that update. Optimizer calls appear as `relax/optimizer/step`. Runs with Qwen-specific instrumentation may carry existing `[RCD]mb…` labels. Use the available outer ranges for interleaved or fused schedules without reliable microbatch labels.
+
+For forward and backward host time, take the union of the matching annotation intervals for one update, rank and direction. For GPU execution time, associate CPU launches with device kernels and take the union of their intervals on each device. A cropped trace covers only the retained window.
+
+To share a smaller file, trim the recorded trace to a window anchored at consecutive forward calls. This example selects the first two forwards on this rank. With pipeline parallelism, their corresponding backwards may occur outside the window.
+
+```bash
+python scripts/profile/fix_trace_stacks.py rank0.pt.trace.json.gz --trim-merged \
+    --microbatch-start 0 --microbatch-count 2 --output first-two.trace.json.gz
+```
 
 **Detail flags**:
 
 | Flag | Effect |
 |---|---|
+| `--profile-output-dir` | Final directory for training `.pt.trace.json.gz` files. Defaults to `traces/<experiment name or timestamp>/train_trace/`. |
 | `--profile-with-stack` | Record Python call stack in each trace event. Useful for identifying which code path triggers an expensive operation |
 | `--profile-with-memory` | Track CUDA memory allocations/deallocations in the trace. Helps find memory spikes |
 | `--profile-with-flops` | Estimate FLOPs for each operator. Useful for calculating hardware utilization (MFU) |

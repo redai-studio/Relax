@@ -377,12 +377,12 @@ def qsa_select_topk_keys(
 #   * supersets: M[b * n_tiles, num_blocks] (uint8, or int32 when BQ > 8), bit q set iff
 #     query q of the tile selected the block -> entries = nonzero blocks of each tile row
 #     in ascending id;
-#   * KV-tile CSR: P[b * NT, s] int32, bit r set iff query t selected block r of the KV
+#   * KV-tile CSR: P packs four 8-bit query masks per int32 for 8-block tiles (one mask
+#     per word otherwise). Bit r in a mask indicates that the query selected block r of the KV
 #     tile -> entries = nonzero queries of each tile row in ascending row.
 # One scatter kernel fills the masks (per query each block appears once, so the uint8
-# read-modify-write is conflict free; P is an integer sum of distinct powers of two,
-# exact in any order), a count + cumsum gives the offsets, and a compaction kernel writes
-# the entries. The outputs are bit-identical to the sort-based builders in triton_qsa.py.
+# read-modify-write is conflict free; P uses atomic bitwise OR). A count + cumsum gives the offsets,
+# and a compaction kernel writes the entries, matching the sort-based builders in triton_qsa.py.
 # ---------------------------------------------------------------------------
 
 _META_CH = 1024  # columns per compaction step
@@ -394,7 +394,7 @@ def _qsa_meta_scatter_kernel(
     block_counts,  # [b, s]
     M,  # [b * n_tiles, ldm] uint8 (DO_SS)
     ss_counts,  # [b * n_tiles] int64 (DO_SS)
-    P,  # [b * NT, s] int32 (DO_KV)
+    P,  # [b * NT, ceil(s / KV_PACK)] int32 (DO_KV)
     s,
     S,
     n_tiles,
@@ -407,6 +407,7 @@ def _qsa_meta_scatter_kernel(
     CH: tl.constexpr,
     DO_SS: tl.constexpr,
     DO_KV: tl.constexpr,
+    KV_PACK: tl.constexpr = 1,
 ):
     pid = tl.program_id(0)
     bi = pid // n_tiles
@@ -426,7 +427,9 @@ def _qsa_meta_scatter_kernel(
             tl.debug_barrier()
         if DO_KV:
             kt = (bi * NT + ids // KB).to(tl.int64)
-            tl.atomic_add(P + kt * s + t, (1 << (ids % KB)).to(tl.int32), mask=m, sem="relaxed")
+            stride = tl.cdiv(s, KV_PACK)
+            bit = ids % KB + (t % KV_PACK) * KB
+            tl.atomic_or(P + kt * stride + t // KV_PACK, (1 << bit).to(tl.int32), mask=m, sem="relaxed")
     if DO_SS:
         acc = tl.zeros([CH], dtype=tl.int32)
         for c0 in range(0, ncols, CH):
@@ -437,14 +440,18 @@ def _qsa_meta_scatter_kernel(
 
 
 @triton.jit
-def _qsa_row_count_kernel(X, counts, ncols, ld, CH: tl.constexpr):
+def _qsa_row_count_kernel(X, counts, ld, CH: tl.constexpr, PACK: tl.constexpr):
     r = tl.program_id(0)
     base = X + r.to(tl.int64) * ld
     acc = tl.zeros([CH], dtype=tl.int32)
-    for c0 in range(0, ncols, CH):
+    for c0 in range(0, ld, CH):
         c = c0 + tl.arange(0, CH)
-        v = tl.load(base + c, mask=c < ncols, other=0)
-        acc += (v != 0).to(tl.int32)
+        v = tl.load(base + c, mask=c < ld, other=0).to(tl.uint32, bitcast=True)
+        if PACK == 1:
+            acc += (v != 0).to(tl.int32)
+        else:
+            for slot in tl.static_range(PACK):
+                acc += (((v >> (8 * slot)) & 0xFF) != 0).to(tl.int32)
     tl.store(counts + r, tl.sum(acc, axis=0).to(tl.int64))
 
 
@@ -480,15 +487,21 @@ def _qsa_ss_compact_kernel(
 
 
 @triton.jit
-def _qsa_kv_compact_kernel(P, tile_offsets, entry_query, entry_bits, s, CH: tl.constexpr):
+def _qsa_kv_compact_kernel(P, tile_offsets, entry_query, entry_bits, s, ld, CH: tl.constexpr, PACK: tl.constexpr):
     r = tl.program_id(0)
-    base = P + r.to(tl.int64) * s
+    base = P + r.to(tl.int64) * ld
     off = tl.load(tile_offsets + r)
     run = off * 0
     for c0 in range(0, s, CH):
         c = c0 + tl.arange(0, CH)
-        v = tl.load(base + c, mask=c < s, other=0)
-        nz = v != 0
+        if PACK == 1:
+            v = tl.load(base + c, mask=c < s, other=0)
+        else:
+            words = c0 // PACK + tl.arange(0, CH // PACK)
+            packed = tl.load(base + words, words < ld, 0).to(tl.uint32, bitcast=True)
+            shifts = 8 * tl.arange(0, PACK)
+            v = tl.reshape((packed[:, None] >> shifts[None, :]) & 0xFF, (CH,)).to(tl.int32)
+        nz = (v != 0) & (c < s)
         nz_i = nz.to(tl.int32)
         pos = off + run + (tl.cumsum(nz_i, 0) - nz_i).to(tl.int64)
         tl.store(entry_query + pos, c, mask=nz)
@@ -577,7 +590,9 @@ def qsa_build_kv_tile_csr_fused(block_indices, block_counts, num_blocks, tile_bl
     device = block_indices.device
     NT = max(1, (num_blocks + tile_blocks - 1) // tile_blocks)
     n = b * s * S
-    P = torch.zeros(b * NT, max(s, 1), dtype=torch.int32, device=device)
+    pack = 4 if tile_blocks == 8 else 1
+    stride = max(1, triton.cdiv(s, pack))
+    P = torch.zeros(b * NT, stride, dtype=torch.int32, device=device)
     BQ = 4
     n_qt = (s + BQ - 1) // BQ
     if b * n_qt > 0:
@@ -599,12 +614,15 @@ def qsa_build_kv_tile_csr_fused(block_indices, block_counts, num_blocks, tile_bl
             CH=_META_CH,
             DO_SS=False,
             DO_KV=True,
+            KV_PACK=pack,
             num_warps=4,
         )
     counts = torch.empty(b * NT, dtype=torch.long, device=device)
-    _qsa_row_count_kernel[(b * NT,)](P, counts, s, max(s, 1), CH=_META_CH, num_warps=4)
+    _qsa_row_count_kernel[(b * NT,)](P, counts, stride, CH=_META_CH, PACK=pack, num_warps=4)
     tile_offsets = _offsets(counts)
     entry_query = torch.zeros(n, dtype=torch.int32, device=device)
     entry_bits = torch.zeros(n, dtype=torch.int32, device=device)
-    _qsa_kv_compact_kernel[(b * NT,)](P, tile_offsets, entry_query, entry_bits, s, CH=_META_CH, num_warps=4)
+    _qsa_kv_compact_kernel[(b * NT,)](
+        P, tile_offsets, entry_query, entry_bits, s, stride, CH=_META_CH, PACK=pack, num_warps=4
+    )
     return tile_offsets, entry_query, entry_bits, NT

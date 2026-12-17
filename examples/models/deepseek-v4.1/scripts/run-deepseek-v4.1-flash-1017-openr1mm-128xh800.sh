@@ -71,8 +71,12 @@ PERF_ARGS=(
     --expert-model-parallel-size 32
     --expert-tensor-parallel-size 1
     --sequence-parallel
+    --vision-dp-when-tp
     --allgather-cp
-    --moe-token-dispatcher-type alltoall
+    --moe-token-dispatcher-type flex
+    --moe-flex-dispatcher-backend deepep
+    --moe-shared-expert-overlap
+    --overlap-dispatch-backward-with-experts-wgrad
     --moe-permute-fusion
     --overlap-grad-reduce
     --overlap-param-gather
@@ -126,9 +130,8 @@ OPTIMIZER_ARGS=(
 SGL_ARGS=(
     --rollout-num-gpus-per-engine 32
     --sglang-ep-size 32
-    --sglang-dp-size 4
+    --sglang-attn-dp-size 4
     --sglang-router-policy cache_aware
-    --sglang-enable-dp-attention
     --sglang-server-concurrency 64
     --sglang-chunked-prefill-size 16384
     --sglang-engram-config '{"placement":"cpu"}'
@@ -168,7 +171,7 @@ TRACKING_ARGS=(
 )
 
 MISC_ARGS=(
-    --train-env-vars '{"PYTORCH_ALLOC_CONF":"expandable_segments:True"}'
+    --train-env-vars '{"PYTORCH_ALLOC_CONF":"expandable_segments:True","OMP_NUM_THREADS":"8","MKL_NUM_THREADS":"8"}'
     --disable-weights-backuper
     --seed 1234
 )
@@ -205,6 +208,10 @@ runtime = json.loads(os.environ.get("RUNTIME_ENV_JSON") or "{}")
 env = runtime.setdefault("env_vars", {})
 env.update({
     "TENSORBOARD_DIR": sys.argv[1],
+    # Engram supports mmap (framework default), preload and mlock (script default).
+    "RELAX_DSV41_ENGRAM_TABLE_MODE": os.environ.get(
+        "RELAX_DSV41_ENGRAM_TABLE_MODE", env.get("RELAX_DSV41_ENGRAM_TABLE_MODE", "mlock")
+    ),
     "NCCL_CUMEM_ENABLE": "1", "NCCL_NVLS_ENABLE": "0",
     # Online updates can deliver the Q and KV projections in separate weight buckets.
     "SGLANG_OPT_FUSE_WQA_WKV": "0",

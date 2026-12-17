@@ -14,6 +14,23 @@ def _matrix(shape: tuple[int, ...]) -> tuple[int, int]:
     return shape[0], prod(shape[1:])
 
 
+def _tp_pair(module: torch.nn.Module, *, kv: bool = False) -> tuple[int | None, int | None]:
+    # v1 linear layers retain their layout owner. An explicit None means replicated,
+    # even when the worker belongs to a larger TP or attention TP group.
+    if hasattr(module, "tp_group"):
+        if kv and not hasattr(module, "kv_tp_group"):
+            return None, None
+        group = module.kv_tp_group if kv else module.tp_group
+        if group is None:
+            return 0, 1
+        return getattr(group, "rank_in_group", None), getattr(group, "world_size", None)
+
+    rank, size = getattr(module, "tp_rank", None), getattr(module, "tp_size", None)
+    if kv:
+        return getattr(module, "kv_tp_rank", rank), getattr(module, "kv_tp_size", size)
+    return rank, size
+
+
 def _linear_module(
     module,
     param: torch.nn.Parameter,
@@ -40,8 +57,7 @@ def _linear_module(
         "VocabParallelEmbedding",
         "ParallelLMHead",
     )
-    mod_tp_rank = getattr(module, "tp_rank", None)
-    mod_tp_size = getattr(module, "tp_size", None)
+    mod_tp_rank, mod_tp_size = _tp_pair(module)
     if valid_tp_pairs is not None:
         valid_tp_sizes = {sz for _, sz in valid_tp_pairs}
         tp_mismatch = (
@@ -93,7 +109,7 @@ def _target_region(
     source_rows, source_width = _matrix(source_shape)
     if kind != "RowParallelLinear" and width != source_width:
         return None
-    tp_rank, tp_size = getattr(module, "tp_rank", 0), getattr(module, "tp_size", 1)
+    tp_rank, tp_size = _tp_pair(module)
     start, rows, source_start = 0, target_rows, 0
     if kind == "ReplicatedCopy":
         if shard is not None or len(shape) != 2 or shape != source_shape:
@@ -116,8 +132,7 @@ def _target_region(
         ):
             return None
         derived_rank = begin // target_rows
-        mod_rank = getattr(module, "tp_rank", None)
-        if mod_rank is not None and mod_rank != derived_rank:
+        if tp_rank is not None and tp_rank != derived_rank:
             return None
         if valid_tp_pairs is not None and (derived_rank, tp_size) not in valid_tp_pairs:
             return None
@@ -160,8 +175,7 @@ def _target_region(
                 or type(replicas) is not int
                 or replicas <= 0
                 or tp_size % replicas
-                or getattr(module, "kv_tp_rank", tp_rank) != tp_rank
-                or getattr(module, "kv_tp_size", tp_size) != tp_size
+                or _tp_pair(module, kv=True) != (tp_rank, tp_size)
                 or target_rows != sum(sizes)
                 or metadata[0] * metadata[2] != sizes[0] * tp_size
                 or metadata[1] * metadata[2] != sizes[1] * (tp_size // replicas)
