@@ -17,11 +17,16 @@ def attention_runtime(monkeypatch):
     monkeypatch.setenv("NVTE_FLASH_ATTN", "1")
     monkeypatch.setenv("NVTE_FUSED_ATTN", "0")
     monkeypatch.setenv("NVTE_UNFUSED_ATTN", "0")
-    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
     backend_module = importlib.import_module(
         "transformer_engine.pytorch.attention.dot_product_attention.dot_product_attention"
     )
-    return torch, attention.DotProductAttention, backend_module
+    # The cuBLAS flag is dynamic. Restoring it with delattr fails on newer pytest.
+    previous = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision("highest")
+        yield torch, attention.DotProductAttention, backend_module
+    finally:
+        torch.set_float32_matmul_precision(previous)
 
 
 @pytest.mark.parametrize(

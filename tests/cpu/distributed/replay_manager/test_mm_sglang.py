@@ -55,7 +55,7 @@ def capture():
 
 def item(media_hash=12, start=0):
     return SimpleNamespace(
-        hash=media_hash,
+        cache_key=media_hash.to_bytes(32, "big"),
         modality=SimpleNamespace(name="IMAGE"),
         image_grid_thw=torch.tensor([[1, 4, 4]]),
         offsets=[(start, start + 3)],
@@ -411,10 +411,9 @@ def test_mm_sglang_hooks_wait_for_all_references_and_emit_once(monkeypatch, capt
     capturer_module.RoutedExpertsCapturer = type("Capturer", (), {"on_forward_end": lambda self: None})
     schedule = modules["sglang.srt.managers.mm_schedule"]
     for name in (
-        "_batch_encode_per_image_misses",
+        "_slice_item_chunk",
         "_get_precomputed_embedding",
         "_get_chunked_embedding_full",
-        "_get_chunked_embedding_by_item",
         "get_embedding_chunk",
     ):
         setattr(schedule, name, lambda *args, **kwargs: None)
@@ -600,7 +599,7 @@ def test_mm_video_frame_spans_and_repeated_images_keep_media_occurrences(capture
     image = item()
     image.offsets = [(0, 3), (20, 23)]
     video = SimpleNamespace(
-        hash=25,
+        cache_key=(25).to_bytes(32, "big"),
         modality=SimpleNamespace(name="VIDEO"),
         video_grid_thw=torch.tensor([[2, 4, 4]]),
         offsets=[(8, 11), (14, 17)],

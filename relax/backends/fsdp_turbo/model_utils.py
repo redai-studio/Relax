@@ -14,7 +14,9 @@ import os
 import re
 import types
 from argparse import Namespace
-from typing import Any, Callable, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import replace
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 import torch
 import torch.distributed as dist
@@ -159,7 +161,12 @@ def _forward_token_nll(
     labels = model_kwargs.pop("labels", None)
     mtp_loss_mask = model_kwargs.pop("mtp_loss_mask", None)
     forward_kwargs = {"use_cache": False, **model_kwargs}
+    if sft_targets is not None and temperature != 1.0:
+        forward_kwargs["sft_temperature"] = temperature
     if sft_targets is not None:
+        if labels is not None:
+            forward_kwargs["labels"] = labels
+            forward_kwargs["mtp_loss_mask"] = mtp_loss_mask
         return model(input_ids=input_ids, attention_mask=attention_mask, sft_targets=sft_targets, **forward_kwargs)
     # MTP-patched models (Qwen3.8/qwen4_exp) consume the final hidden states
     # in their forward hook; without this the MTP loss silently never runs.
@@ -237,7 +244,8 @@ def _forward_token_log_probs(
     **model_kwargs,
 ) -> torch.Tensor:
     """Per-position log-probs of the NEXT token: ``[B, T-1]`` (fp32)."""
-    return -_forward_token_nll(model, input_ids, attention_mask, **model_kwargs)
+    targets = input_ids[:, 1:] if getattr(model.model, "sft_chunk_rows", 0) else None
+    return -_forward_token_nll(model, input_ids, attention_mask, sft_targets=targets, **model_kwargs)
 
 
 def _ensure_mm_token_type_ids(model: torch.nn.Module, input_ids: torch.Tensor, mm_kwargs: dict) -> None:
@@ -1839,6 +1847,110 @@ def _exclude_frozen_visual_from_fsdp(model: torch.nn.Module, fsdp_plan: Any) -> 
     return True
 
 
+def _bucket_freeze_state(seen: int, frozen_count: int) -> bool | None:
+    """Map a counted parameter bucket to fully frozen / trainable / partial.
+
+    Returns True when every parameter is frozen, False when none is (or the
+    bucket is empty), and None when the bucket mixes both — whole-bucket
+    scoring cannot price that mix.
+    """
+    if seen == 0 or frozen_count == 0:
+        return False
+    return True if frozen_count == seen else None
+
+
+def _resolved_vision_freeze_state(model: torch.nn.Module) -> tuple[bool | None, bool | None] | None:
+    """Aggregate the visual subtree's actual freeze scopes after the policy.
+
+    Each scope is True (fully frozen), False (fully trainable), or None
+    (partially frozen). The tower scope covers the patch embedding, position
+    embedding and ViT blocks; the projection scope covers the merger and the
+    deepstack mergers — the same boundary the estimator's independent
+    tower/merger accounting scores, and the one Megatron splits on. The Qwen3.8
+    MFU estimator scores whole scopes only, so partial scopes must refuse the
+    estimate instead of over- or under-counting. Freeze regex semantics —
+    including negative lookaheads that keep single weights trainable — cannot
+    be reconstructed from name probes, so the post-freeze ``requires_grad``
+    state is the authoritative certification. Returns None when the model has
+    no visual parameters.
+    """
+    visual = getattr(getattr(model, "model", None), "visual", None)
+    if visual is None:
+        return None
+    tower_seen = tower_frozen = 0
+    projection_seen = projection_frozen = 0
+    for name, param in visual.named_parameters():
+        frozen = not param.requires_grad
+        if name.startswith(("merger.", "deepstack_merger_list.")):
+            projection_seen += 1
+            projection_frozen += frozen
+        else:
+            tower_seen += 1
+            tower_frozen += frozen
+    if not tower_seen and not projection_seen:
+        return None
+    return (_bucket_freeze_state(tower_seen, tower_frozen), _bucket_freeze_state(projection_seen, projection_frozen))
+
+
+def _resolved_ple_freeze_state(model: torch.nn.Module) -> tuple[bool | None, bool | None] | None:
+    """Aggregate the PLE parameters' actual freeze state after the build.
+
+    Each bucket is True (fully frozen), False (fully trainable), or None
+    (partially frozen — e.g. the force-frozen lookup plus a regex that freezes
+    only ``key_proj``). The Qwen3.8 MFU estimator scores whole buckets only, so
+    a partial bucket must refuse the estimate instead of collapsing it to the
+    trainable side and over-counting the frozen weights' backward work. The
+    non-VP build materializes the CPU n-gram lookup table with a forced freeze,
+    so the freeze regexes do not describe it; the built parameters are the
+    authoritative state. Returns None when the model has no PLE parameters.
+    """
+    lookup_seen = lookup_frozen = 0
+    projection_seen = projection_frozen = 0
+    for name, param in model.named_parameters():
+        if ".ple." not in name:
+            continue
+        frozen = not param.requires_grad
+        if name.endswith("ple_embedding.ngram_embedding.weight"):
+            lookup_seen += 1
+            lookup_frozen += frozen
+        else:
+            projection_seen += 1
+            projection_frozen += frozen
+    if not lookup_seen and not projection_seen:
+        return None
+    return (_bucket_freeze_state(lookup_seen, lookup_frozen), _bucket_freeze_state(projection_seen, projection_frozen))
+
+
+def _resolved_mtp_estimation_state(model: torch.nn.Module, sft_mode: bool, mtp_loss_scaling: float | None) -> dict:
+    """Build the MFU estimator's MTP recipe from the actual training mode.
+
+    The MTP loss — and with it the MTP head's forward — only runs when the SFT
+    forward receives labels; the patched qwen4_exp forward returns before the
+    MTP head when labels is None, so an RL actor reusing an MTP-enabled YAML
+    must not count the MTP layer. Detach switches are read from the built text
+    config (fsdp_turbo forwards ``turbo_config.model.mtp_detach_*`` there),
+    matching the detach behavior the built model actually applies.
+    """
+    config = getattr(model, "config", None)
+    text_cfg = getattr(config, "text_config", None) or config
+    depth = int(getattr(text_cfg, "mtp_num_layers", 0) or 0)
+    detach_paths = tuple(
+        path
+        for path, flag in (
+            ("embedding", "mtp_detach_embedding"),
+            ("backbone", "mtp_detach_backbone"),
+            ("lm-head", "mtp_detach_lm_head"),
+        )
+        if getattr(text_cfg, flag, False)
+    )
+    enable = depth > 0 and bool(mtp_loss_scaling) and sft_mode
+    return {
+        "enable_mtp_training": enable,
+        "mtp_num_layers": depth if enable else 0,
+        "mtp_detach_paths": detach_paths,
+    }
+
+
 def _materialize_frozen_visual(model: torch.nn.Module, fsdp_plan: Any, master_dtype: torch.dtype) -> None:
     """Place ignored vision weights on the compute device after checkpoint
     load."""
@@ -2070,6 +2182,66 @@ def _restore_qwen4_exp_nonpersistent_buffers(model: torch.nn.Module, device: str
     logger.info(f"[qwen4_exp] restored non-persistent rotary buffers on {len(restored)} modules")
 
 
+@contextmanager
+def _qwen4_exp_fsdp_order(model: torch.nn.Module, distributed: Any) -> Iterator[None]:
+    """Shard children first and resolve expert ownership in parent-first
+    order."""
+    from fsdp_turbo.distributed.fully_shard_parallel import fully_shard_parallel as fsp
+
+    get_modules = fsp.get_fsdp_modules
+    dense: dict[torch.nn.Module, dict] = {}
+
+    def _post_order(root: torch.nn.Module, fsdp_plan: Any, ignored_modules: set[str]) -> dict:
+        modules = get_modules(root, fsdp_plan, ignored_modules)
+        if root is not model:
+            return modules
+        # Turbo needs the original parent-first order to find each expert's nearest enclosing layer.
+        dense.update(modules)
+        return {unit: modules[unit] for _, unit in fsp._post_order_traverse(root) if unit in modules}
+
+    set_prefetch = fsp.set_modules_to_prefetch
+
+    def _configure(root, modules, plan, experts, moe_blocks):
+        if root is not model:
+            return set_prefetch(root, modules, plan, experts, moe_blocks)
+
+        # Turbo reuses these mappings for backward hooks and forward A2A waits.
+        if distributed.ep_plan is not None and distributed.ep_plan.apply_efsdp_modules:
+            owners, blocks = fsp.get_layer_expert_units(root, distributed.ep_plan, dense)
+            experts.clear()
+            experts.update(owners)
+            moe_blocks.clear()
+            moe_blocks.update(blocks)
+
+        if not plan.num_to_forward_prefetch:
+            return set_prefetch(root, modules, plan, experts, moe_blocks)
+        if plan.num_to_backward_prefetch:
+            set_prefetch(root, modules, replace(plan, num_to_forward_prefetch=0), experts, moe_blocks)
+
+        forward = replace(plan, num_to_backward_prefetch=0)
+        modules.clear()
+        if plan.prefetch_modules is None:
+            # Vision is optional. Only prefetch its blocks once the tower actually runs.
+            visual = getattr(model.model, "visual", None)
+            if visual is not None:
+                vision = {unit: dense.pop(unit) for unit in visual.modules() if unit in dense}
+                if vision:
+                    set_prefetch(root, vision, forward, experts, moe_blocks)
+            for unit in (model.model, model.model.get_input_embeddings()):
+                if unit in dense:
+                    modules[unit] = dense[unit]
+        modules.update(dense)
+        set_prefetch(root, modules, forward, experts, moe_blocks)
+
+    fsp.get_fsdp_modules = _post_order
+    fsp.set_modules_to_prefetch = _configure
+    try:
+        yield
+    finally:
+        fsp.get_fsdp_modules = get_modules
+        fsp.set_modules_to_prefetch = set_prefetch
+
+
 def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
     """Build and wrap Qwen3.8-Flash-Next with fsdp_turbo's consolidated
     modeling.
@@ -2141,6 +2313,9 @@ def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
     text_cfg.enable_ep_balance = False
     text_cfg.max_dup_experts_num = 2
     text_cfg.mtp_num_layers = int(getattr(turbo_config.model, "mtp_num_layers", 0) or 0)
+    for _flag in ("mtp_detach_embedding", "mtp_detach_backbone", "mtp_detach_lm_head"):
+        if hasattr(turbo_config.model, _flag):
+            setattr(text_cfg, _flag, bool(getattr(turbo_config.model, _flag)))
 
     from .performance import attention_recompute_policy, configure_model, install_model_optimizations
 
@@ -2174,37 +2349,23 @@ def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
     _pin_fp_state_to_compute_dtype(model, turbo_config, torch_dtype)
     _apply_param_freeze(model, args)
     frozen_visual_replica = _exclude_frozen_visual_from_fsdp(model, turbo_config.distributed.fsdp_plan)
+    vision_freeze_state = _resolved_vision_freeze_state(model)
 
     # Clear the default ParallelState created by from_pretrained so FSDPTurbo uses the real plan.
     from fsdp_turbo.distributed.parallel_state import ParallelState, Singleton
 
     Singleton._instances.pop(ParallelState, None)
 
-    from fsdp_turbo.distributed.fully_shard_parallel import fully_shard_parallel as _fsp
+    if vp_enabled:
+        # Materialize the trainable table before VP shards its local slice onto the accelerator.
+        from fsdp_turbo.models.qwen.modeling_qwen4_exp import materialize_ngram_embedding_on_cpu
 
-    _orig_get_fsdp_modules = _fsp.get_fsdp_modules
-
-    def _get_fsdp_modules_post_order(model, fsdp_plan, ignored_modules):
-        fsdp_modules = {}
-        for name, module in _fsp._post_order_traverse(model):
-            for pattern, plan in fsdp_plan.apply_modules.items():
-                if _fsp.module_name_match(pattern, name) and name not in ignored_modules:
-                    fsdp_modules.setdefault(module, {}).update(plan)
-        if not fsdp_modules:
-            raise RuntimeError(f"[FSDP2] No module named {list(fsdp_plan.apply_modules.keys())}.")
-        return fsdp_modules
-
-    _fsp.get_fsdp_modules = _get_fsdp_modules_post_order
-    try:
-        if vp_enabled:
-            # Materialize the trainable table before VP shards its local slice onto the accelerator.
-            from fsdp_turbo.models.qwen.modeling_qwen4_exp import materialize_ngram_embedding_on_cpu
-
-            materialize_ngram_embedding_on_cpu(model, dtype=torch.bfloat16, hf_dir=model_path, freeze=False)
-        with attention_recompute_policy(turbo_config, performance_options):
-            turbo = FSDPTurbo(config=turbo_config, model=model)
-    finally:
-        _fsp.get_fsdp_modules = _orig_get_fsdp_modules
+        materialize_ngram_embedding_on_cpu(model, dtype=torch.bfloat16, hf_dir=model_path, freeze=False)
+    with (
+        attention_recompute_policy(turbo_config, performance_options),
+        _qwen4_exp_fsdp_order(model, turbo_config.distributed),
+    ):
+        turbo = FSDPTurbo(config=turbo_config, model=model)
 
     if performance_options.token_chunk_size:
         from .performance_ops.token_chunks import initialize_token_distribution
@@ -2214,6 +2375,12 @@ def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
         from .performance_ops.vision import initialize_vision_distribution
 
         initialize_vision_distribution(turbo)
+
+    if vision_freeze_state is not None:
+        # Post-freeze vision scopes for the MFU estimator: freeze regex
+        # semantics (e.g. negative lookaheads) cannot be reconstructed from
+        # name probes, so the estimator certifies from this actual state.
+        model.vision_freeze_state = vision_freeze_state
 
     # Materialize meta shards without replacing the already loaded VP table.
     # Restore non-persistent buffers separately because checkpoints omit them.
@@ -2244,6 +2411,13 @@ def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
 
         materialize_ngram_embedding_on_cpu(turbo, dtype=torch.bfloat16, hf_dir=model_path, freeze=True)
         _pin_ngram_tables_to_bf16(turbo)
+
+    ple_freeze_state = _resolved_ple_freeze_state(turbo.model)
+    if ple_freeze_state is not None:
+        # Post-build PLE state for the MFU estimator: without VP the build
+        # force-freezes the n-gram lookup table regardless of the freeze
+        # regexes, so the estimator certifies from this actual state.
+        turbo.model.ple_freeze_state = ple_freeze_state
 
     logger.info("[qwen4_exp] meta model materialized with local shards and wrapped by FSDPTurbo")
     return turbo

@@ -278,8 +278,13 @@ class TransferPlan:
             validate_worker_identity(receiver)
             routes: dict[str, list[str]] = {"cuda_ipc": [], "nixl": []}
             for identity, rank in owners:
-                # Same-host IPC can read a different physical GPU.
-                local = endpoints[rank]["boot_id"] == receiver["boot_id"]
+                # Same-host IPC requires matching boot_id, hostname, and IPC namespace.
+                local = (
+                    bool(receiver["boot_id"])
+                    and endpoints[rank]["boot_id"] == receiver["boot_id"]
+                    and endpoints[rank]["hostname"] == receiver["hostname"]
+                    and endpoints[rank].get("ipc_ns", "") == receiver.get("ipc_ns", "")
+                )
                 routes["cuda_ipc" if local else "nixl"].append(identity)
             result = copy.deepcopy(
                 dict(logical_hash=logical_hash, receiver=receiver, sources=source_records, routes=routes)

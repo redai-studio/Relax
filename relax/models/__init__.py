@@ -60,7 +60,7 @@ except Exception as _e:
 # Register the gemma-4 bridge, overriding upstream's entry so gemma-4 builds
 # with Relax's packed-safe core attention.
 try:
-    from relax.models import gemma4  # noqa: F401
+    from relax.models.gemma4 import Gemma4DenseBridge as _Gemma4DenseBridge  # noqa: F401
 except Exception as _e:
     import logging as _logging
 

@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
 # Modified for Relax integration; see NOTICE.
 
 import torch
@@ -27,21 +28,25 @@ def _fp8_ste(x: torch.Tensor) -> torch.Tensor:
 def _cache_roundtrip(
     values: torch.Tensor, weight: torch.Tensor | None = None, eps: float = 0.0, freqs: torch.Tensor | None = None
 ) -> torch.Tensor:
-    from sglang.kernels.ops.attention.dsv4.dequant_k_cache import dequantize_k_cache_paged
+    from sglang.kernels.ops.attention.dsv4.dequant_k_cache import dequantize_k_cache_paged_dsv4
+    from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 
     batch, seqlen, dim = values.shape
     page_size = 64
-    page_bytes = ((584 * page_size + 575) // 576) * 576
+    # Match the straight-through path below: FP8 on the non-RoPE channels only.
+    layout = KVLayout.V4
     pages = (batch * seqlen + page_size) // page_size + 1
-    cache = torch.zeros(pages, page_bytes, dtype=torch.uint8, device=values.device)
+    cache = torch.zeros(pages, layout.page_bytes(page_size), dtype=torch.uint8, device=values.device)
     flat = values.reshape(batch * seqlen, dim).contiguous()
     if weight is None:
         from sglang.kernels.ops.attention.dsv4.attn import fused_store_cache
 
         locations = torch.arange(batch * seqlen, dtype=torch.int64, device=values.device)
-        fused_store_cache(input=flat, cache=cache, indices=locations, page_size=page_size, type="flashmla")
+        fused_store_cache(
+            input=flat, cache=cache, indices=locations, page_size=page_size, type="flashmla", layout=layout
+        )
     else:
-        from sglang.kernels.ops.attention.dsv4.elementwise import fused_k_norm_rope_flashmla
+        from sglang.kernels.ops.attention.dsv4 import fused_k_norm_rope_flashmla
 
         locations = torch.arange(batch * seqlen, dtype=torch.int32, device=values.device)
         positions = torch.arange(seqlen, dtype=torch.int32, device=values.device).repeat(batch)
@@ -54,8 +59,10 @@ def _cache_roundtrip(
             out_loc=locations,
             kvcache=cache,
             page_size=page_size,
+            layout=layout,
         )
-    return dequantize_k_cache_paged(cache, locations, page_size).reshape(batch, seqlen, dim).to(values.dtype)
+    restored = dequantize_k_cache_paged_dsv4(cache, locations, page_size, layout=layout)
+    return restored.reshape(batch, seqlen, dim).to(values.dtype)
 
 
 def kv_norm_rope_fp8(

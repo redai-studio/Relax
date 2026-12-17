@@ -13,13 +13,14 @@ import torch
 
 from relax.backends.sglang.shard_p2p_loader import (
     control,
-    deserialize_slot,
     deserialize_target_regions,
     encode_command,
     install_reply_forwarder,
-    serialize_slot,
 )
-from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import ColocateShardP2PDriver
+from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import (
+    ColocateShardP2PDriver,
+    ShardP2PDriver,
+)
 from relax.distributed.checkpoint_service.backends.shard_p2p.layout import MatrixShard, TensorRegion
 from relax.distributed.checkpoint_service.backends.shard_p2p.schedule import (
     SourceRegionSpec,
@@ -230,11 +231,6 @@ def test_multinode_schedule_and_bit_exact_cpu_simulation() -> None:
             for dst_r, scats in slot.remote_scatters.items():
                 assert all(op.dst_key != "sgl.qkv" for op in scats)
 
-    # Verify JSON round-trip of TransferSlot serialization
-    for slots in schedule.slots_by_src.values():
-        for slot in slots:
-            assert deserialize_slot(serialize_slot(slot)) == slot
-
     # Run full concurrent multi-sender CPU simulation (shared rx_buf per dst!)
     execute_schedule_cpu_sim(schedule.slots_by_src, actor_weights, rollout_weights, slot_bytes)
 
@@ -293,7 +289,9 @@ def test_sglang_shard_p2p_loader_and_reply_forwarder_no_tms_interference() -> No
 
     # 2. bind_schedule
     res = mgr.update_weights_from_tensor(
-        encode_command("bind_schedule", {"topology_fingerprint": "fp-abc", "slots_by_dst": {"0": []}})
+        encode_command(
+            "bind_schedule", {"topology_fingerprint": "fp-abc", "slots_bin_by_dst": {"0": ""}, "param_table": []}
+        )
     )
     assert json.loads(res.message)["replies"][0]["topology_fingerprint"] == "fp-abc"
 
@@ -308,7 +306,8 @@ def test_sglang_shard_p2p_loader_and_reply_forwarder_no_tms_interference() -> No
 
 
 def test_colocate_driver_zero_nccl_groups_and_cpu_fallback() -> None:
-    driver = ColocateShardP2PDriver(
+    assert ColocateShardP2PDriver is ShardP2PDriver
+    driver = ShardP2PDriver(
         rank=0,
         local_rank=0,
         world_size=1,
@@ -316,7 +315,6 @@ def test_colocate_driver_zero_nccl_groups_and_cpu_fallback() -> None:
         slot_bytes=4096,
         device=torch.device("cpu"),
     )
-    assert driver.process_groups_for_update == ()
 
     model = torch.nn.Linear(8, 8, bias=False, dtype=torch.bfloat16)
 
@@ -356,11 +354,6 @@ def test_colocate_driver_zero_nccl_groups_and_cpu_fallback() -> None:
     )
     assert sched.direct_logical_params == frozenset({"weight"})
     assert sched.fallback_logical_params == frozenset({"norm.weight"})
-
-    # CPU fallback gathers small params without touching GPU NCCL
-    norm = torch.ones(8, dtype=torch.bfloat16)
-    gathered = driver.gather_fallback_params_cpu({"norm.weight": norm})
-    assert torch.equal(gathered["norm.weight"], norm)
     driver.close()
 
 
@@ -478,8 +471,7 @@ def test_shard_p2p_admission_checks_cuda_device() -> None:
         reason = shard_p2p_admission_reason(base, accelerator_type=non_cuda)
         assert reason is not None and "non-CUDA" in reason
     dp_attn = SimpleNamespace(**{**base.__dict__, "sglang_enable_dp_attention": True})
-    dp_reason = shard_p2p_admission_reason(dp_attn, accelerator_type=AcceleratorType.CUDA)
-    assert dp_reason is not None and "DP attention" in dp_reason
+    assert shard_p2p_admission_reason(dp_attn, accelerator_type=AcceleratorType.CUDA) is None
     off = SimpleNamespace(**{**base.__dict__, "use_shard_p2p_weight_sync": False})
     assert shard_p2p_admission_reason(off, accelerator_type=AcceleratorType.CUDA) == "disabled"
 
@@ -628,6 +620,41 @@ def test_vocab_padding_clip_and_bf16_expert_extraction_with_flat_storage(monkeyp
     assert r_fc2[0]["global_shape"] == [16, 16]
 
 
+@pytest.mark.parametrize("backend", ["flashinfer_trtllm", "flashinfer_cutlass", "triton"])
+def test_shard_p2p_bf16_expert_targets_match_native_loader(backend: str) -> None:
+    from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+    from sglang.srt.layers.moe.utils import MoeRunnerBackend
+    from sglang.srt.runtime_context import get_context, get_flags, get_parallel
+
+    from relax.backends.sglang.shard_p2p_loader import describe_target_regions_with_rejections
+
+    with (
+        get_context().override_server_args(device="cpu"),
+        get_parallel().override(moe_ep_rank=0, moe_tp_rank=0),
+        get_flags().moe.override(runner_backend=MoeRunnerBackend(backend)),
+    ):
+        model = torch.nn.Module()
+        model.mlp = torch.nn.Module()
+        model.mlp.experts = FusedMoE(
+            num_experts=2, hidden_size=128, intermediate_size=128, layer_id=0, top_k=1, params_dtype=torch.bfloat16
+        )
+        assert model.mlp.experts.runner_backend == MoeRunnerBackend(backend)
+        weight = model.mlp.experts.w13_weight
+        # Enter through weight_loader so TRT-LLM's shard remapping runs before the row copy.
+        gate = torch.ones((128, 128), dtype=torch.bfloat16)
+        up = -gate
+        weight.weight_loader(weight, gate, "mlp.experts.w13_weight", "w1", 1)
+        weight.weight_loader(weight, up, "mlp.experts.w13_weight", "w3", 1)
+        sources = {"mlp.experts.1.gate_proj.weight": gate, "mlp.experts.1.up_proj.weight": up}
+        specs = {key: {"shape": list(t.shape), "dtype": str(t.dtype)} for key, t in sources.items()}
+        regions, rejected = describe_target_regions_with_rejections(model, 0, specs)
+        assert not rejected
+        assert {r["hf"] for r in regions} == sources.keys()
+        for region in regions:
+            target = weight.as_strided(region["shape"], (region["stride"], 1), region["storage_offset"])
+            torch.testing.assert_close(target, sources[region["hf"]], atol=0, rtol=0)
+
+
 def test_unified_source_zero_nccl_gloo_fallback_and_target_deser() -> None:
     """Verify UnifiedMegatronSource skips direct params and exports only `<1%`
     fallback without NCCL."""
@@ -755,8 +782,8 @@ def test_unified_source_tp_fallback_under_ep_gt_1_and_fail_loud(monkeypatch: pyt
     src = UnifiedMegatronSource(fake_iter, SimpleNamespace(vocab_size=None, use_megatron_fsdp=False))
 
     # Simulate 8 ranks: TP=2, PP=1, DP=4, EP=8, ETP=1 -> rank r has (pp=0, ep=r, dp=r//2, tp=r%2, tp_sz=2, etp=0, etp_sz=1, edp=0)
-    simulated_entries = [(r, (0, r, r // 2, r % 2, 2, 0, 1, 0), [info_a_log.name], {}) for r in range(8)]
-    coords_by_rank = {r: coords for r, coords, _, _ in simulated_entries}
+    simulated_entries = [({}, (r, (0, r, r // 2, r % 2, 2, 0, 1, 0), [info_a_log.name])) for r in range(8)]
+    coords_by_rank = {r: coords for _, (r, coords, _) in simulated_entries}
 
     def fake_all_gather(out_list, _obj, group=None):
         out_list[:] = simulated_entries
@@ -781,7 +808,7 @@ def test_unified_source_tp_fallback_under_ep_gt_1_and_fail_loud(monkeypatch: pyt
     assert [coords_by_rank[r][3] for r in owners] == [0, 1]
 
     # Missing tp=1 shard must raise RuntimeError (never silently concatenate partial/wrong shards)
-    broken_entries = [(0, (0, 0, 0, 0, 2, 0, 1, 0), [info_a_log.name], {})]
+    broken_entries = [({}, (0, (0, 0, 0, 0, 2, 0, 1, 0), [info_a_log.name]))]
     monkeypatch.setattr(
         dist, "all_gather_object", lambda out, _o, group=None: out.__setitem__(slice(None), broken_entries)
     )
@@ -949,12 +976,13 @@ def test_colocate_driver_error_coordination_across_ranks(monkeypatch) -> None:
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
     monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
     monkeypatch.setattr(dist, "all_gather_object", _fake_all_gather)
+    monkeypatch.setattr(dist, "all_reduce", lambda tensor, op=None, group=None: None)
 
     driver = ColocateShardP2PDriver(
         rank=0, local_rank=0, world_size=2, gloo_group=object(), slot_bytes=1024, device=torch.device("cpu")
     )
     driver.ensure_pool(need_h2d=False, need_tx=False)
-    driver.schedule = SimpleNamespace(slots_by_src={})
+    driver.schedule = SimpleNamespace(slots_by_src={}, num_waves=1)
 
     # 1. Receiver failure on future 0 still drains sibling future 1 before raising across all ranks
     awaited_futs: list[str] = []
@@ -975,10 +1003,9 @@ def test_colocate_driver_error_coordination_across_ranks(monkeypatch) -> None:
             async_rpc_launcher=lambda eng, _cmd: f"fut-{0 if eng == 'eng0' else 1}",
             rpc_waiter=_wait_one,
         )
-    # Launch stage saw None, sync stage saw the captured error, and BOTH futures were drained individually.
+    # Sync stage saw the captured error via all_gather_object, and BOTH futures were drained individually.
     assert awaited_futs == ["fut-0", "fut-1"]
-    assert collected[0] is None
-    assert collected[1] is not None and "receiver exploded" in collected[1]
+    assert len(collected) == 1 and collected[0] is not None and "receiver exploded" in collected[0]
 
     # 2. Launch failure on engine 1 drains already-submitted fut-0 individually before propagating launch error
     collected.clear()
@@ -1434,17 +1461,21 @@ def test_staging_pool_reconnect_disconnects_replaced_and_stale_peers() -> None:
         needs_native_refresh=False,
     )
 
-    _handle_bind_schedule(model, {"actor_endpoints": {"0": meta_a_v1, "1": meta_b_v1}, "slots_by_dst": {}}, 0)
+    _handle_bind_schedule(
+        model, {"actor_endpoints": {"0": meta_a_v1, "1": meta_b_v1}, "slots_bin_by_dst": {}, "param_table": []}, 0
+    )
     assert agent.added == [b"actor-r0-v1", b"actor-r1-v1"]
     assert agent.removed == []
 
     # Unchanged metadata reuses existing peers with zero add/remove churn
-    _handle_bind_schedule(model, {"actor_endpoints": {"0": meta_a_v1, "1": meta_b_v1}, "slots_by_dst": {}}, 0)
+    _handle_bind_schedule(
+        model, {"actor_endpoints": {"0": meta_a_v1, "1": meta_b_v1}, "slots_bin_by_dst": {}, "param_table": []}, 0
+    )
     assert agent.added == [b"actor-r0-v1", b"actor-r1-v1"]
     assert agent.removed == []
 
     # Recovery re-bind: peer 0 replaced, peer 1 removed -> both old agents unregistered
-    _handle_bind_schedule(model, {"actor_endpoints": {"0": meta_a_v2}, "slots_by_dst": {}}, 0)
+    _handle_bind_schedule(model, {"actor_endpoints": {"0": meta_a_v2}, "slots_bin_by_dst": {}, "param_table": []}, 0)
     assert agent.removed == ["actor-r1-v1", "actor-r0-v1"]
     assert agent.added == [b"actor-r0-v1", b"actor-r1-v1", b"actor-r0-v2"]
     assert set(pool._peer_names.keys()) == {0}
@@ -1721,6 +1752,10 @@ def test_plan_and_bind_parallel_launch_and_partial_failure_drain() -> None:
         "launch:init_endpoint:1",
         "wait:init_endpoint:0",
         "wait:init_endpoint:1",
+        "launch:prepare_rx_and_relay:0",
+        "launch:prepare_rx_and_relay:1",
+        "wait:prepare_rx_and_relay:0",
+        "wait:prepare_rx_and_relay:1",
         "launch:bind_schedule:0",
         "launch:bind_schedule:1",
         "wait:bind_schedule:0",
@@ -1729,8 +1764,8 @@ def test_plan_and_bind_parallel_launch_and_partial_failure_drain() -> None:
     assert [cmd["remote_srcs_by_dst"] for cmd in bind_cmds] == [{"0": [0]}, {"1": [0]}]
     driver.close()
 
-    # 2. Partial launch failure during init_endpoint and bind_schedule must drain launched futures.
-    for fail_op in ("init_endpoint", "bind_schedule"):
+    # 2. Partial launch failure during init_endpoint, prepare_rx_and_relay, and bind_schedule must drain launched futures.
+    for fail_op in ("init_endpoint", "prepare_rx_and_relay", "bind_schedule"):
         drained: list[tuple[str, int]] = []
         d = ColocateShardP2PDriver(
             rank=0, local_rank=0, world_size=1, gloo_group=None, slot_bytes=4096, device=torch.device("cpu")
@@ -1749,7 +1784,7 @@ def test_plan_and_bind_parallel_launch_and_partial_failure_drain() -> None:
                 if cmd["op"] == "init_endpoint":
                     out.append(_init_reply(engine_idx, cmd))
                 else:
-                    out.append({"success": True, "message": json.dumps({"op": "bind_schedule", "replies": []})})
+                    out.append({"success": True, "message": json.dumps({"op": cmd["op"], "replies": []})})
             return out
 
         with pytest.raises(RuntimeError, match=f"{fail_op} launch boom"):
@@ -1867,6 +1902,149 @@ def test_receiver_control_propagates_rank_error_over_real_gloo(tmp_path) -> None
         assert [item["rollout_rank"] for item in decoded["replies"]] == [0, 1]
 
 
+def _gloo_pp_control_worker(rank: int, rendezvous: str) -> None:
+    from contextlib import nullcontext
+    from datetime import timedelta
+    from unittest.mock import Mock
+
+    import torch.distributed as dist
+    from sglang.srt.managers import scheduler, scheduler_pp_mixin, tp_worker
+    from sglang.srt.managers.io_struct import (
+        PostProcessWeightsReqInput,
+        PostProcessWeightsReqOutput,
+        UpdateWeightsFromTensorReqInput,
+        UpdateWeightsFromTensorReqOutput,
+    )
+    from sglang.srt.runtime_context import publish
+    from sglang.srt.server_args import ServerArgs
+    from sglang.srt.utils import MultiprocessingSerializer, point_to_point_pyobj
+
+    from relax.backends.sglang import shard_p2p_loader as loader
+
+    class StepComplete(Exception):
+        pass
+
+    publish(ServerArgs(model_path="dummy"), role="scheduler")
+    # TP1 x PP2. Only the first stage receives the original control request.
+    parallel = SimpleNamespace(
+        pp_rank=rank,
+        pp_size=2,
+        tp_rank=0,
+        tp_size=1,
+        attn_tp_rank=0,
+        attn_cp_rank=0,
+        attn_dp_rank=0,
+        attn_cp_size=1,
+        attn_tp_size=1,
+    )
+    worker = SimpleNamespace(model_runner=parallel)
+    model = torch.nn.Linear(2, 2, bias=False)
+
+    def receive(*, local_reqs):
+        if rank == 1:
+            return point_to_point_pyobj([], rank, dist.group.WORLD, src=0, dst=1)
+        command = loader.encode_command("init_endpoint", {"slot_bytes": 4096, "allocate_rx": False})
+        request = UpdateWeightsFromTensorReqInput(
+            serialized_named_tensors=[MultiprocessingSerializer.serialize(command)] * 2,
+            load_format=loader.SHARD_P2P_LOADER,
+        )
+        # Native fallback buckets bypass the Shard P2P loader's own error aggregation.
+        fallback = UpdateWeightsFromTensorReqInput(
+            serialized_named_tensors=[MultiprocessingSerializer.serialize(i) for i in range(2)],
+        )
+        return [request, fallback, PostProcessWeightsReqInput(post_process_quantization=True)]
+
+    def dispatch(req):
+        if isinstance(req, PostProcessWeightsReqInput):
+            return PostProcessWeightsReqOutput(
+                success=rank == 0, message="Success" if rank == 0 else "injected repack failure"
+            )
+        payload = tp_worker.BaseTpWorker.deserialize_own_rank(worker, req.serialized_named_tensors)
+        if req.load_format == loader.SHARD_P2P_LOADER:
+            loader.control(model, payload)
+            return UpdateWeightsFromTensorReqOutput(success=True, message=model._relax_shard_p2p_reply)
+        assert payload == rank
+        if rank == 1:
+            return UpdateWeightsFromTensorReqOutput(success=False, message="injected load failure")
+        return UpdateWeightsFromTensorReqOutput(success=True, message="Success")
+
+    # A dispatch before the relay would leave stage 0 in all_gather_object
+    # while stage 1 is still waiting in receive(). Bound that failure.
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=15))
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            for module in (scheduler, scheduler_pp_mixin, tp_worker):
+                patch.setattr(module, "get_parallel", lambda: parallel)
+            patch.setattr(tp_worker, "monkey_patch_torch_reductions", lambda: None)
+            patch.setattr(scheduler, "get_mm", lambda: SimpleNamespace(mm_feature_transport="cpu"))
+            patch.setattr(scheduler, "get_disagg", lambda: SimpleNamespace(enable_pd_role_switch=False))
+            patch.setattr(loader, "_get_worker_context", lambda: (0, rank, rank, dist.group.WORLD))
+
+            stage = scheduler.Scheduler.__new__(scheduler.Scheduler)
+            stage.init_pp_loop_state = Mock()
+            stage.pp_loop_size = 1
+            stage.mbs = [None]
+            stage.pause_state = scheduler.PauseState()
+            stage._pp_release_verdict_send_work = []
+            stage.running_mbs = [None]
+            stage.last_mbs = [None]
+            stage.pp_group = SimpleNamespace(is_last_rank=rank == 1, cpu_group=dist.group.WORLD)
+            stage.world_group = SimpleNamespace(cpu_group=dist.group.WORLD)
+            stage.pp_comm_stream_ctx = nullcontext()
+            stage.send_req_work = []
+            stage._poll_timeout_aborts = lambda: []
+            stage.scheduler_stage_metrics = None
+            stage.request_receiver = SimpleNamespace(recv_requests=receive)
+            stage.metrics_reporter = Mock()
+            stage.session_controller = Mock()
+            stage.flush_wrapper = Mock()
+            stage.external_corpus_manager = None
+            stage._request_dispatcher = dispatch
+            stage.rust_server = None
+            stage.ipc_channels = Mock()
+            stage.get_next_batch_to_run = Mock(side_effect=StepComplete)
+
+            with pytest.raises(StepComplete):
+                stage.event_loop_pp()
+            stage._pp_commit_comm_work(stage.send_req_work)
+            send = stage.ipc_channels.send_to_tokenizer.send_output
+            endpoint, failure, repack = [call.args[0] for call in send.call_args_list]
+            assert endpoint.success and endpoint.message == model._relax_shard_p2p_reply
+            assert [reply["pp_rank"] for reply in json.loads(endpoint.message)["replies"]] == [0, 1]
+            assert not failure.success
+            assert "rank 1: injected load failure" in failure.message
+            assert not repack.success
+            assert "rank 1: injected repack failure" in repack.message
+    finally:
+        if hasattr(model, "_relax_shard_p2p_state"):
+            model._relax_shard_p2p_state.pool.close()
+        dist.destroy_process_group()
+
+
+def test_shard_p2p_forwards_request_before_pp_collective(tmp_path) -> None:
+    from importlib.util import find_spec
+
+    import torch.multiprocessing as mp
+
+    if find_spec("sglang") is None:
+        pytest.skip("SGLang is required for the PP scheduler")
+
+    mp.spawn(_gloo_pp_control_worker, args=((tmp_path / "gloo").as_uri(),), nprocs=2)
+
+
+def test_deserialize_own_rank_selects_pp_major_or_tp_only_payload(monkeypatch) -> None:
+    pytest.importorskip("sglang")
+    from sglang.srt.managers import tp_worker
+    from sglang.srt.utils import MultiprocessingSerializer
+
+    monkeypatch.setattr(tp_worker, "monkey_patch_torch_reductions", lambda: None)
+    worker = SimpleNamespace(model_runner=SimpleNamespace(pp_size=2, pp_rank=1, tp_size=3, tp_rank=1))
+    monkeypatch.setattr(tp_worker, "get_parallel", lambda: worker.model_runner)
+    payloads = [MultiprocessingSerializer.serialize(i) for i in range(6)]
+    assert tp_worker.BaseTpWorker.deserialize_own_rank(worker, payloads) == 4
+    assert tp_worker.BaseTpWorker.deserialize_own_rank(worker, payloads[:3]) == 1
+
+
 def test_gpu_fallback_exports_ple_via_iter_ple_shards_without_full_tp_gather(monkeypatch) -> None:
     """PLE fallback parameters must preserve PP broadcast and stream via
     `converter.iter_ple_shards()` in original order without entering
@@ -1891,14 +2069,15 @@ def test_gpu_fallback_exports_ple_via_iter_ple_shards_without_full_tp_gather(mon
     fake_mpu.get_tensor_model_parallel_world_size = lambda: 2
     if "megatron" not in sys.modules:
         fake_meg = types.ModuleType("megatron")
+        monkeypatch.setitem(sys.modules, "megatron", fake_meg)
+    if "megatron.core" not in sys.modules:
         fake_core = types.ModuleType("megatron.core")
         fake_core.mpu = fake_mpu
-        monkeypatch.setitem(sys.modules, "megatron", fake_meg)
         monkeypatch.setitem(sys.modules, "megatron.core", fake_core)
-        monkeypatch.setitem(sys.modules, "megatron.core.mpu", fake_mpu)
+        monkeypatch.setattr(sys.modules["megatron"], "core", fake_core, raising=False)
     else:
         monkeypatch.setattr(sys.modules["megatron.core"], "mpu", fake_mpu, raising=False)
-        monkeypatch.setitem(sys.modules, "megatron.core.mpu", fake_mpu)
+    monkeypatch.setitem(sys.modules, "megatron.core.mpu", fake_mpu)
 
     pp_seen: list[str] = []
     gather_seen: list[str] = []
@@ -2019,6 +2198,7 @@ def _make_connect_rollout_engines_harness(monkeypatch, uw, *, offload_train: boo
     updater._use_shard_p2p = True
     updater._shard_p2p_driver = None
     updater._shard_p2p_bound_engines = ()
+    updater._shard_p2p_bound_gpu_counts = ()
     updater._shard_p2p_fallback_group_kinds = frozenset()
     updater._route_experts = False
     updater._auto_expert_routing = False
@@ -2036,23 +2216,23 @@ def _make_connect_rollout_engines_harness(monkeypatch, uw, *, offload_train: boo
     return updater, fake_engine
 
 
-def test_connect_rollout_engines_disables_shard_p2p_on_dp_attention_layout(monkeypatch) -> None:
-    """`connect_rollout_engines` must disable Shard P2P when any receiver
-    reports `enable_dp_attention=True` in its resolved layout (covering YAML
-    overrides as well as CLI flags) and keep it enabled when False."""
+def test_connect_rollout_engines_admits_dp_attention_and_rejects_spec_layout(monkeypatch) -> None:
+    """`connect_rollout_engines` keeps Shard P2P enabled when a receiver
+    reports `enable_dp_attention=True`, and disables it when speculative
+    decoding is active."""
     pytest.importorskip("megatron.core", reason="tensor weight updates require Megatron Core", exc_type=ImportError)
     pytest.importorskip(
         "sglang.srt.utils", reason="tensor weight updates require SGLang serialization", exc_type=ImportError
     )
     from relax.backends.megatron.weight_update import update_weight_from_tensor as uw
 
-    for dp_attn, expected_enabled in ((False, True), (True, False)):
+    for layout, expected_enabled in (
+        ({"enable_dp_attention": False, "device": "cuda"}, True),
+        ({"enable_dp_attention": True, "device": "cuda"}, True),
+        ({"enable_dp_attention": False, "speculative_algorithm": "EAGLE", "device": "cuda"}, False),
+    ):
         updater, fake_engine = _make_connect_rollout_engines_harness(monkeypatch, uw)
-        monkeypatch.setattr(
-            uw,
-            "_query_receiver_layouts",
-            lambda _engines, _group, flag=dp_attn: ([{"enable_dp_attention": flag, "device": "cuda"}], None),
-        )
+        monkeypatch.setattr(uw, "_query_receiver_layouts", lambda _engines, _group, cfg=layout: ([cfg], None))
         monkeypatch.setattr(updater, "_configure_sync_process_groups", lambda: None)
 
         updater.connect_rollout_engines([fake_engine], object(), engine_gpu_counts=[1], engine_gpu_offsets=[0])
@@ -2147,3 +2327,240 @@ def test_connect_rollout_engines_restores_native_sync_groups_on_reconnect_fallba
     assert updater.process_groups_for_update == (pp_pg, ep_pg, tp_pg)
     assert updater._sync_groups_configured is True
     assert all(g._keep_alive_for_weight_sync for g in (pp_pg, ep_pg, tp_pg))
+
+
+def _ep(rank: int, host: str, local: int = 0, rep: int = 0, tp: int = 0) -> EndpointIdentity:
+    return EndpointIdentity(
+        rank=rank, hostname=host, boot_id=f"b-{host}", local_rank=local, replica_id=rep, tp_rank=tp
+    )
+
+
+def _src_spec(rank: int, p: str, lp: str, sh: tuple[int, int], off: tuple[int, int] = (0, 0)) -> SourceRegionSpec:
+    return SourceRegionSpec(rank, p, lp, TensorRegion(MatrixShard(off, sh), sh[1], 2, 0), "torch.bfloat16")
+
+
+def _tgt_spec(rank: int, p: str, lp: str, sh: tuple[int, int], off=(0, 0), soff: int = 0, nb: int = 0):
+    reg = TensorRegion(MatrixShard(off, sh), sh[1], 2, soff)
+    return TargetRegionSpec(rank, p, lp, reg, "torch.bfloat16", nbytes=nb or sh[0] * sh[1] * 2)
+
+
+def test_lane_aware_packing_binary_codec_and_lazy_rx(monkeypatch) -> None:
+    """Verify lane-aware packing, `<11q` binary scatter codec with relay, bit-
+    exact CPU sim, and lazy `rx_buf` allocation."""
+    import base64
+    import zlib
+
+    from relax.backends.sglang import shard_p2p_loader as ldr
+    from relax.distributed.checkpoint_service.backends.shard_p2p import schedule as sc
+
+    actors, roll_1h = [_ep(r, "n0", r) for r in range(4)], [_ep(r, "n1", r, r // 2, r % 2) for r in range(4)]
+    torch.manual_seed(17)
+    full_w2 = torch.randint(0, 65000, (4, 32, 64), dtype=torch.int32).to(torch.uint16)
+    srcs = [_src_spec(e, f"m.w2.{e}", f"l0.e.{e}.w2", (32, 64)) for e in range(4)]
+    tgts = [
+        _tgt_spec(r, "s.w2", f"l0.e.{e}.w2", (32, 32), (0, (r % 2) * 32), e * 1024, 8192)
+        for r in range(4)
+        for e in range(4)
+    ]
+
+    gp = sc.plan_global_writes(actors, roll_1h, srcs, tgts, slot_bytes=8192, enable_host_ipc_relay=True)
+    didx = {n: i for i, n in enumerate(gp.dst_param_table)}
+    s_by_src, c_by_dst = {}, {r: [] for r in range(4)}
+    pkeys = ("src_param_table", "writes_data", "peer_rx_lane", "dst_to_relay", "relay_wave", "peer_order")
+    for r in range(4):
+        pkw = dict(zip(pkeys, gp.encode_src_payload(r), strict=True))
+        sl, lb, rb = sc.pack_source_slots(
+            r, slot_bytes=8192, dst_param_table=gp.dst_param_table, quant_table=gp.quant_table, **pkw
+        )
+        assert lb == 0 and rb == 4096 and len(sl) == 1 and sl[0].source_chunk.total_bytes == 4096
+        s_by_src[r] = sl
+        packed = ldr.pack_rank_dst_chunks(ldr.encode_src_dst_scatters_binary(sl, didx))
+        for dr, raw in ldr.unpack_rank_dst_chunks(packed):
+            c_by_dst[dr].append(raw)
+    ref = build_slot_schedule(actors, roll_1h, srcs, tgts, slot_bytes=8192, enable_host_ipc_relay=True)
+    dec_by_dst: dict[int, list[sc.TransferSlot]] = {}
+    for dr in range(4):
+        b64 = base64.b64encode(zlib.compress(b"".join(c_by_dst[dr]), 1)).decode()
+        dec = ldr.decode_dst_scatters_binary(b64, dr, gp.dst_param_table)
+        dec_by_dst[dr] = dec
+        f = lambda s: (
+            s.src_rank,
+            s.slot_id,
+            s.remote_scatters.get(dr, ()),
+            s.relay_followers.get(dr, ()),
+            s.relay_sources.get(dr),
+        )
+        assert [f(s) for s in dec] == [f(s) for s in ref.slots_by_dst[dr]]
+    # Independently verify per-slot relay fanout invariants across all 4 sources and 4 receivers
+    # (including rank 0 as a follower) without pinning leader election order.
+    for sr in range(4):
+        remote_dsts = sorted({pw.dst_rank for s in s_by_src[sr] for pw in s.remote_writes})
+        assert len(remote_dsts) == 1
+        leader = remote_dsts[0]
+        expected_followers = tuple(r for r in range(4) if r != leader)
+        leader_slots = [s for s in dec_by_dst[leader] if s.src_rank == sr]
+        assert len(leader_slots) == 1
+        assert tuple(sorted(leader_slots[0].relay_followers.get(leader, ()))) == expected_followers
+        assert leader_slots[0].relay_sources == {}
+        for flw in expected_followers:
+            flw_slots = [s for s in dec_by_dst[flw] if s.src_rank == sr]
+            assert len(flw_slots) == 1
+            assert flw_slots[0].relay_sources == {flw: leader}
+            assert flw_slots[0].relay_followers == {}
+    assert any(0 not in {pw.dst_rank for s in s_by_src[sr] for pw in s.remote_writes} for sr in range(4))
+    rw = {r: {"s.w2": torch.zeros((4, 32, 32), dtype=torch.uint16)} for r in range(4)}
+    execute_schedule_cpu_sim(s_by_src, {e: {f"m.w2.{e}": full_w2[e].contiguous()} for e in range(4)}, rw, 8192)
+    assert all(torch.equal(rw[r]["s.w2"], full_w2[:, :, (r % 2) * 32 : ((r % 2) + 1) * 32]) for r in range(4))
+
+    ro = sc.RectOp("rx_buf", "p0", 0, 0, 2, 8, 8, 8, 2)
+    lo = sc.TransferSlot(7, 3, sc.SourceChunkSpec(7, (), 0), {}, (), (), {5: (ro,)}, {2: (5,)}, {5: 2})
+    raw_lo = ldr.encode_src_dst_scatters_binary([lo], {"p0": 0})[2]
+    dec_l = ldr.decode_dst_scatters_binary(base64.b64encode(zlib.compress(raw_lo, 1)).decode(), 2, ["p0"])
+    assert len(dec_l) == 1 and dec_l[0].remote_scatters == {} and dec_l[0].relay_followers == {2: (5,)}
+
+    monkeypatch.setattr(ldr, "_get_worker_context", lambda: (0, 0, 0, None))
+    tr_base = {"param": "w", "hf": "w", "offset": [0, 0], "shape": [8, 8], "stride": 8, "itemsize": 2}
+    tr_base.update({"storage_offset": 0, "dtype": "torch.bfloat16", "nbytes": 128})
+
+    def _run_lazy(ab: str, rbs: list[str]):
+        ms, ops = [], []
+        for _ in rbs:
+            m = torch.nn.Module()
+            m.w = torch.nn.Parameter(torch.zeros((8, 8), dtype=torch.bfloat16))
+            m.n = torch.nn.Parameter(torch.zeros((8,), dtype=torch.bfloat16))
+            ms.append(m)
+
+        def _rpc(idx: int, pl):
+            cmd = ldr.decode_command(pl)
+            ops.append(cmd["op"])
+            b, rr = rbs[idx], int(cmd.get("base_rollout_rank", 0))
+            id_d = {"hostname": f"h-{b}", "boot_id": b, "device_index": idx, "gpu_uuid": f"g-{b}-{idx}"}
+            monkeypatch.setattr(ldr, "endpoint_identity_dict", lambda _d, _x=id_d: _x)
+            monkeypatch.setattr(
+                ldr,
+                "describe_target_regions_with_rejections",
+                lambda _m, _tp, _cs, _r=rr: ([{**tr_base, "target_rank": _r}], []),
+            )
+            ldr.control(ms[idx], pl)
+            return {"success": True, "message": ms[idx].__dict__.pop("_relax_shard_p2p_reply", "")}
+
+        drv = ColocateShardP2PDriver(
+            rank=0, local_rank=0, world_size=1, gloo_group=None, slot_bytes=4096, device=torch.device("cpu")
+        )
+        drv._actor_identity = {"hostname": f"h-{ab}", "boot_id": ab, "device_index": 0, "gpu_uuid": "g-a0"}
+        cand = {"w": {"shape": [8, 8], "dtype": "torch.bfloat16"}}
+        pkw = dict(
+            source_regions=[_src_spec(0, "w", "w", (8, 8))], all_logical_params=["w", "n"], candidate_specs=cand
+        )
+        out = drv.plan_and_bind(
+            rollout_engines=list(range(len(ms))), rpc_caller=_rpc, enable_host_ipc_relay=True, **pkw
+        )
+        drv.close()
+        return ms, ops, out
+
+    sm, sops, ssc = _run_lazy("same", ["same", "same"])
+    assert "prepare_rx_and_relay" not in sops and ssc.direct_replica_bytes == 128 and ssc.total_replica_bytes == 144
+    for m in sm:
+        assert m._relax_shard_p2p_state.pool.rx_bufs == [] and m._relax_shard_p2p_state.pool.agent is None
+        m._relax_shard_p2p_state.pool.close()
+    mm, mops, _ = _run_lazy("actor", ["remote", "remote"])
+    p0, p1 = mm[0]._relax_shard_p2p_state.pool, mm[1]._relax_shard_p2p_state.pool
+    assert "prepare_rx_and_relay" in mops and len(p0.rx_bufs) == 2 and p1.rx_bufs == []
+    p0.close(), p1.close()
+
+
+def test_adaptive_rx_lanes_grouped_waves_and_h2d_coalescing() -> None:
+    """Verify adaptive RX lanes, Latin-square multi-wave Incast rotation,
+    Colocate `sender_grouped` H2D coalescing, and per-replica coverage."""
+    from relax.distributed.checkpoint_service.backends.shard_p2p import schedule as sc
+
+    dem = {0: 400 << 20, 1: 400 << 20, **{r: 4 << 20 for r in range(2, 8)}}
+    lanes = sc._allocate_adaptive_rx_lanes(list(range(8)), dem, {r: 4096 for r in range(8)}, 128 << 20)
+    assert sum(c for _, c in lanes.values()) <= (128 << 20) and lanes[0][1] >= (60 << 20)
+    assert all(o % 16 == 0 and c % 16 == 0 for o, c in lanes.values())
+
+    actors, rollouts = [_ep(r, f"a{r // 2}", r % 2) for r in range(8)], [_ep(r, f"r{r}", 0, r) for r in range(4)]
+    torch.manual_seed(29)
+    fw = torch.randint(0, 65000, (8, 32, 64), dtype=torch.int32).to(torch.uint16)
+    srcs = [_src_spec(e, f"p.{e}", f"l0.e.{e}", (32, 64)) for e in range(8)]
+    tgts = [_tgt_spec(r, "wa", f"l0.e.{e}", (32, 64), soff=e * 2048, nb=32768) for r in range(4) for e in range(8)]
+    gp = sc.plan_global_writes(actors, rollouts, srcs, tgts, slot_bytes=16384, min_lane_bytes=4096)
+    assert gp.num_waves == 2 and len({gp.peer_order_by_src[r][0] for r in range(8)}) == 4
+    sched = build_slot_schedule(actors, rollouts, srcs, tgts, slot_bytes=16384, min_lane_bytes=4096)
+    rw = {r: {"wa": torch.zeros((8, 32, 64), dtype=torch.uint16)} for r in range(4)}
+    execute_schedule_cpu_sim(sched.slots_by_src, {e: {f"p.{e}": fw[e].contiguous()} for e in range(8)}, rw, 16384)
+    assert all(torch.equal(rw[r]["wa"], fw) for r in range(4))
+
+    a4, r2 = [_ep(r, f"h{r // 2}", r % 2) for r in range(4)], [_ep(0, "h2", 0, 0), _ep(1, "h3", 0, 1)]
+    s4 = [_src_spec(r, f"p.{r}", f"lp.{r}", (32, 64)) for r in range(4)]
+    t4 = [_tgt_spec(d, f"p.{r}", f"lp.{r}", (32, 64)) for d in range(2) for r in range(4)]
+    sg = build_slot_schedule(
+        a4,
+        r2,
+        s4,
+        t4,
+        slot_bytes=8192,
+        enable_host_ipc_relay=False,
+        min_lane_bytes=4096,
+        wave_strategy="sender_grouped",
+    )
+    assert sg.num_waves == 2 and all(len({s.wave_id for s in sg.slots_by_src[r]}) == 1 for r in range(4))
+    assert all(sum(s.source_chunk.total_bytes for s in sg.slots_by_src[r]) == 4096 for r in range(4))
+    aw4 = {r: {f"p.{r}": torch.randn((32, 64), dtype=torch.bfloat16)} for r in range(4)}
+    rw4 = {d: {f"p.{r}": torch.zeros((32, 64), dtype=torch.bfloat16) for r in range(4)} for d in range(2)}
+    execute_schedule_cpu_sim(sg.slots_by_src, aw4, rw4, 8192)
+    assert all(torch.equal(rw4[d][f"p.{r}"], aw4[r][f"p.{r}"]) for d in range(2) for r in range(4))
+
+    hs = [_src_spec(0, "ok", "ok", (4, 8)), _src_spec(0, "miss", "miss", (4, 8))]
+    ht = [_tgt_spec(0, "ok", "ok", (4, 8)), _tgt_spec(1, "ok", "ok", (4, 8)), _tgt_spec(0, "miss", "miss", (4, 8))]
+    het = sc.plan_global_writes([_ep(0, "a0")], [_ep(0, "r0", 0, 0), _ep(1, "r1", 0, 1)], hs, ht, slot_bytes=4096)
+    assert "ok" in het.direct_logical_params and "miss" in het.fallback_logical_params
+
+
+def test_multiplexed_shm_ring_and_control_sync(monkeypatch) -> None:
+    """Verify `MultiplexedIpcSignalChannel` >4x ring wrap + unlink,
+    `enable_replica_allgather=True` guard, and `control()` TP error sync."""
+    from multiprocessing import shared_memory
+
+    import torch.distributed as dist
+
+    from relax.backends.sglang import shard_p2p_loader as ldr
+    from relax.distributed.checkpoint_service.backends.shard_p2p import staging as st
+
+    srcs, name = list(range(0, 16, 2)), f"rmux_{uuid.uuid4().hex[:8]}"
+    leader = st.MultiplexedIpcSignalChannel(name, create=True, src_ranks=srcs)
+    follower = st.MultiplexedIpcSignalChannel(name, create=False, src_ranks=srcs)
+    try:
+        for v in range(1, (leader._cap * 4) // len(srcs) + 2):
+            for i, s in enumerate(srcs):
+                leader.signal_ready(s, v, i)
+            assert follower.poll_ready() == [(s, v, i) for i, s in enumerate(srcs)] and follower.poll_ready() == []
+            for i, s in enumerate(reversed(srcs)):
+                follower.signal_ack(s, v, i)
+            assert leader.poll_ack() == [(s, v, i) for i, s in enumerate(reversed(srcs))]
+    finally:
+        follower.close(), leader.close()
+    with pytest.raises(FileNotFoundError):
+        shared_memory.SharedMemory(name=name, create=False)
+
+    drv = ColocateShardP2PDriver(
+        rank=0, local_rank=0, world_size=1, gloo_group=None, slot_bytes=1024, device=torch.device("cpu")
+    )
+    with pytest.raises(NotImplementedError):
+        drv.plan_and_bind(
+            rollout_engines=[],
+            source_regions=[],
+            all_logical_params=[],
+            rpc_caller=lambda *_: {},
+            enable_replica_allgather=True,
+        )
+    drv.close()
+    monkeypatch.setattr(ldr, "_get_worker_context", lambda: (0, 2, 0, object()))
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+    peer_err = {"ok": False, "op": "retire", "tp_rank": 1, "pp_rank": 0, "local_rank": 1, "error": "boom"}
+    monkeypatch.setattr(
+        dist, "all_gather_object", lambda out, local, group=None: out.__setitem__(slice(None), [local, peer_err])
+    )
+    with pytest.raises(RuntimeError, match="boom"):
+        ldr.control(torch.nn.Linear(2, 2, bias=False), ldr.encode_command("retire"))

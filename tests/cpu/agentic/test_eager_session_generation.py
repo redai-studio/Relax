@@ -80,6 +80,7 @@ async def harness(*, mode="train", **overrides):
     shard._agent_cleanup_tasks, shard._permit_cleanup_tasks = set(), set()
     shard._pending_backend_cleanups = {}
     shard._admission_client = None
+    shard._lora_runtime = None
     shard._trajectory_recorder = ShardTrajectoryRecorder(args, shard_ordinal=0)
     processes, generated, held_permits = {}, [], set()
     generation_gate = asyncio.Event()
@@ -200,6 +201,9 @@ async def harness(*, mode="train", **overrides):
 @pytest.mark.parametrize(
     ("model_type", "tokenizer_ids", "tokens", "expected"),
     [
+        ("mimo_v2", {"eos_token_id": 1}, [97, 1], "a"),
+        ("mimo_v2", {"eos_token_id": 1}, [1], "<eos>"),
+        ("mimo_v2", {"eos_token_id": 1}, [97, 3], "a</tool_call>"),
         ("minimax_m3_vl", {"eos_token": "[e~[", "eos_token_id": 200020}, [97, 200020], "a"),
         ("qwen3", {"eos_token_id": 1, "eos_token_ids": [1, 2]}, [1, 97, 2], "<eos>a<end>"),
         ("qwen3", {"eos_token_id": 1}, [1], "<eos>"),

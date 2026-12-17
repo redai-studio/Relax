@@ -44,7 +44,7 @@ from relax.agentic.stage_recorder import (
 from relax.utils.agentic_obs import merge_train_updates, resolve_agentic_obs_config
 from relax.utils.agentic_obs.writers import close_observation_writers
 from relax.utils.training.data_fields import build_data_fields
-from relax.utils.types import Sample
+from relax.utils.types import Sample, WeightVersionSpan
 
 
 class _FakeTokenizer:
@@ -1094,7 +1094,10 @@ def test_shard_export_preserves_rollout_identity(tmp_path, rollout_module, rollo
     from relax.utils.tracing.agentic import SessionTrace
 
     args = _obs_args(tmp_path)
-    forest, _ = _two_turn_forest()
+    forest, leaf_hash = _two_turn_forest()
+    first_response = next(node for node in forest.lineage(leaf_hash) if node.kind == "resp")
+    diagnostics = {"tool_parse_error": "Incomplete tool call", "tool_calls_executed": False}
+    first_response.export_metadata_patch["response_parser"] = diagnostics
     shard_type = AgenticSessionShard.__ray_metadata__.modified_class
     shard = object.__new__(shard_type)
     shard.args = args
@@ -1124,6 +1127,10 @@ def test_shard_export_preserves_rollout_identity(tmp_path, rollout_module, rollo
     assert record["rollout_mode"] == rollout_mode
     assert transport.exports[0]["sample_payload"]["session_id"] == "original-session"
     assert record["sample_export_id"] == str(transport.exports[0]["sample_payload"]["sample_export_id"])
+    first_turn, last_turn = record["agentic_trace"]["turns"]
+    assert first_turn["response_parser"] == diagnostics
+    assert "response_parser" not in last_turn
+    assert "response_parser" not in transport.exports[0]["sample_payload"]["metadata"]
 
 
 def _read_session_pair(args, session_id):
@@ -2715,6 +2722,15 @@ def test_all_six_streams_join_from_prompt_to_committed_update(tmp_path, rollout_
         shard._trajectory_recorder.next_sample_export_id()  # Exercise a nonzero low bit across the artifact boundary.
         forest, leaf_hash = _two_turn_forest()
         forest.lineage(leaf_hash)[2].weight_version_delta.append("v1")
+        # forest.lineage includes the synthetic root at index 0, so the two resp
+        # nodes sit at forest-side indices 2 and 4. The second span exercises
+        # the unknown-version (None) path through the JSONL boundary.
+        forest.lineage(leaf_hash)[2].weight_version_spans.append(
+            WeightVersionSpan(version="v1", token_start=0, token_end=1, attempt_seq=0)
+        )
+        forest.lineage(leaf_hash)[4].weight_version_spans.append(
+            WeightVersionSpan(version=None, token_start=0, token_end=2, attempt_seq=0)
+        )
         forest.session_id = session.session_id
         session.forest = forest
         inventory.record_group("g", [Sample(prompt="hi", group_index=2, index=5)], ["s"])
@@ -2787,7 +2803,7 @@ def test_all_six_streams_join_from_prompt_to_committed_update(tmp_path, rollout_
     export_id = trajectory["sample_export_id"]
     assert export_id == str(sample.sample_export_id)
     assert int(export_id) >> 56 == 15 and int(export_id) & 1
-    assert trajectory["schema_version"] == "3.0.0" and trajectory["run_id"] == "run_test"
+    assert trajectory["schema_version"] == "3.2.0" and trajectory["run_id"] == "run_test"
     assert trajectory["sample_index"] == 5 and "index" not in trajectory
     assert trajectory["group_index"] == 2 and trajectory["label"] == "gold"
     assert trajectory["export_name"] is None and trajectory["exported_at"].endswith("Z")
@@ -2815,6 +2831,15 @@ def test_all_six_streams_join_from_prompt_to_committed_update(tmp_path, rollout_
     assert committed[0]["status"] == "committed" and committed[0]["group_ids"] == ["g"]
     session_terminal = [event for event in rows["stages"] if event["scope"] == "session" and event["is_terminal"]]
     assert len(session_terminal) == 1 and session_terminal[0]["export_ids"] == [export_id]
+
+    # The resp nodes carry their captured spans (the None version round-trips as
+    # JSON null); obs nodes carry the empty default.
+    assert [node["weight_version_spans"] for node in lineage if node["kind"] == "resp"] == [
+        [{"version": "v1", "token_start": 0, "token_end": 1, "attempt_seq": 0}],
+        [{"version": None, "token_start": 0, "token_end": 2, "attempt_seq": 0}],
+    ]
+    obs_nodes = [node for node in lineage if node["kind"] == "obs"]
+    assert all(node["weight_version_spans"] == [] for node in obs_nodes)
 
 
 def test_inventory_drains_even_when_runtime_cleanup_fails(tmp_path):

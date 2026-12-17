@@ -1125,10 +1125,7 @@ def _render_per_message_fallback(
                     mask_start = _reasoning_region_end(rendered_text, content_start, span_end, reasoning)
             elif dialect.think_open is not None and rendered_text.startswith(dialect.think_open, content_start):
                 if dialect.think_close is None:
-                    # ms-swift's Qwen3.8 ignore_empty_think policy learns the
-                    # opener on nonempty thinking; other ChatML skips it.
-                    if not (qwen38_template and ignore_empty_think):
-                        mask_start += len(dialect.think_open)
+                    mask_start += len(dialect.think_open)
                 else:
                     # Delimited block (gemma-4): the whole reasoning span stays out of
                     # the loss, so training targets only the visible reply.

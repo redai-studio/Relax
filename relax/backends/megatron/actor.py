@@ -90,6 +90,7 @@ from relax.utils.megatron_peft_utils import (
 )
 from relax.utils.memory_utils import clear_memory, manual_gc_eval, manual_gc_training, print_memory
 from relax.utils.metrics.metric_utils import compute_rollout_step
+from relax.utils.model_assets import get_model_assets
 from relax.utils.model_source import is_model_source_alias
 from relax.utils.opd.opd_utils import (
     append_managed_opd_teacher_offload_handle,
@@ -373,6 +374,17 @@ class _SFTPrepackedDeviceIterator:
 class MegatronTrainRayActor(TrainRayActor):
     def set_rollout_manager(self, rollout_manager: Any) -> None:
         super().set_rollout_manager(rollout_manager)
+        # DCS resolves the driver's key on the ranks that actually contact engines.
+        # Only standalone managers can own a key missing from the training args.
+        if (
+            self.args.fully_async
+            and not self.args.hybrid
+            and getattr(self.args, "_sglang_admin_key_ref", None) is None
+            and not getattr(self.args, "sglang_admin_api_key", None)
+        ):
+            self.checkpoint_engine_client.backend.rollout_admin_headers = ray.get(
+                rollout_manager.get_rollout_admin_headers.remote()
+            )
         config = ray.get(rollout_manager.get_lora_training_config.remote())
         self._managed_lora_publication = config is not None
         if config is not None:
@@ -689,6 +701,18 @@ class MegatronTrainRayActor(TrainRayActor):
                 for module in chunk.modules()
                 if isinstance(module, PinnedVocabParallelEmbedding)
             )
+        pack_host_tags: tuple[str, ...] = ()
+        push_quant_config: dict | None = None
+        push_quant_resolved = False
+        if args.use_shard_p2p_weight_sync and (
+            args.colocate or (args.hybrid and not args.hybrid_weights_backuper_on_gpu)
+        ):
+            from relax.distributed.checkpoint_service.backends.shard_p2p.common import shard_p2p_admission_reason
+
+            push_quant_config = self._resolve_push_quantization_config()
+            push_quant_resolved = True
+            if shard_p2p_admission_reason(args, quantization_config=push_quant_config) is None:
+                pack_host_tags = ("actor",)
         self.weights_backuper = TensorBackuper.create(
             source_getter=lambda: named_params_and_buffers(
                 self.args,
@@ -702,14 +726,7 @@ class MegatronTrainRayActor(TrainRayActor):
             ),
             single_tag=None if args.enable_weights_backuper else "actor",
             shared_cpu_buffers=shared_cpu_buffers,
-            pack_host_tags=(
-                ("actor",)
-                if args.use_shard_p2p_weight_sync
-                and args.colocate
-                and not getattr(args, "sglang_enable_dp_attention", False)
-                and device_utils.get_accelerator_type() == device_utils.AcceleratorType.CUDA
-                else ()
-            ),
+            pack_host_tags=pack_host_tags,
         )
         self._active_model_tag: str | None = "actor"
         # Only the DCS actor snapshot may stay on device; other roles stay on host.
@@ -744,7 +761,13 @@ class MegatronTrainRayActor(TrainRayActor):
             )
             return
 
-        update_weight_cls = UpdateWeightFromTensor if self.args.colocate else UpdateWeightFromDistributed
+        hf_config = getattr(self, "hf_config", None)
+        use_tensor_update = args.colocate or (
+            args.megatron_to_hf_mode == "bridge"
+            and hf_config is not None
+            and getattr(get_model_assets(hf_config.model_type), "REQUIRES_BRIDGE_WEIGHT_SYNC", False)
+        )
+        update_weight_cls = UpdateWeightFromTensor if use_tensor_update else UpdateWeightFromDistributed
         # Push-side repack uses the effective rollout config: FP8 auto-routes
         # through quantize_params_fp8, a compressed-tensors release through
         # quantize_params_compressed_tensors, an unquantized BF16 dir is passed
@@ -755,7 +778,8 @@ class MegatronTrainRayActor(TrainRayActor):
         # mm_projector — without augment_compressed_tensors_ignore the bridge
         # would try to INT4-pack those BF16 tensors and SGLang would reject
         # them with "weight_packed not found in params_dict".
-        push_quant_config = self._resolve_push_quantization_config()
+        if not push_quant_resolved:
+            push_quant_config = self._resolve_push_quantization_config()
         self.weight_updater = update_weight_cls(
             self.args,
             self.model,
@@ -925,6 +949,30 @@ class MegatronTrainRayActor(TrainRayActor):
         ):
             return
         self.weights_backuper.backup("actor", on_device=getattr(self, "_weights_backup_on_device", False))
+
+    def _consumed_weight_version(self) -> str | None:
+        """Weight version the actor consumed, per weight-management mode.
+
+        Colocate/hybrid track it on weight_updater. Pure fully-async reads the
+        backend, but which counter matters: managed LoRA publication labels
+        generation from its own version sequence (``session.lora_binding
+        .version_id``) and only advances the engine default on the publications
+        it confirms, so consumption must read the same publisher — a
+        ``capacity_skipped`` step keeps serving the previous version. The
+        traditional NCCL path uses the backend's published ordinal, which the
+        rollout engine echoes back in ``meta_info``. Offline SFT publishes no
+        weights.
+        """
+        updater = getattr(self, "weight_updater", None)
+        if updater is not None:
+            return str(updater.weight_version)
+        engine_client = getattr(self, "checkpoint_engine_client", None)
+        if engine_client is not None:
+            # create_client() constructs the backend at startup, so it always
+            # exists here; a ``None`` version means no publication is confirmed yet.
+            version = engine_client.backend.published_weight_version
+            return str(version) if version is not None else None
+        return None
 
     @timer
     @tracing.traced("relax.actor.offload")
@@ -2313,6 +2361,7 @@ class MegatronTrainRayActor(TrainRayActor):
                         self.opt_param_scheduler,
                         data_iterator,
                         num_microbatches,
+                        consumed_weight_version=self._consumed_weight_version(),
                     )
                     self._resident_sft_params_pending = resident_overlap and rollout_id + 1 < self.args.num_rollout
                 finally:
@@ -2752,6 +2801,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     self.opt_param_scheduler,
                     data_iterator,
                     num_microbatches,
+                    consumed_weight_version=self._consumed_weight_version(),
                 )
 
             self.prof.step(rollout_id=rollout_id)
@@ -2825,6 +2875,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     self.opt_param_scheduler,
                     self.data_iterator,
                     self.num_microbatches,
+                    consumed_weight_version=self._consumed_weight_version(),
                 )
             self.prof.step(rollout_id=rollout_id)
             # [perf] Time actor spent waiting for TQ data (starvation).

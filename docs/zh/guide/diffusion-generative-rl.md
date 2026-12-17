@@ -278,7 +278,7 @@ bash scripts/training/diffusion/run-qwen-image-t2i-lora-8xgpu.sh
 | `sde_type` | `"sde"` | adapter、actor | `"sde"` 是 FlowGRPO 的系数 `sqrt(sigma / (1 - sigma)) * eta`；`"dance"` 是 DanceGRPO 的常数 `eta`。 |
 | `driver_sigmas` | `true` | adapter | 随请求发送 driver 自己的 FlowMatch sigma 调度，而不是让 server 重新计算。 |
 | `driver_xt` | `true` | adapter、driver | 由 driver 提供初始 latent `x_T` 的配方（`initial_noise_group_ids` / `initial_noise_latent_shape` / `initial_noise_seed` / `denoise_seeds`）。开启时每个请求的 engine seed 保持不变，候选多样性来自每个候选的 `sample_id`；设为 `false` 时 driver 退回用 `generation_seed + group_index * group_size + slot` 作为 engine seed。 |
-| `init_noise_latent_shape` | 自动推导 | adapter | 覆盖 `x_T` 的 latent 形状；默认为 `[16, *latent_grid(height, width)]`。 |
+| `init_noise_latent_shape` | 自动推导 | adapter | 覆盖 `x_T` 的 latent 形状；默认为 `[16, *latent_grid(height, width)]`。 发送给 SGLang 时，adapter 会为三维形状补上单帧维度。 |
 | `sample_id_mode` | `"metadata"` | driver | 候选稳定 id 的构造方式。`metadata` 用 `prompt:<prompt_id-or-sample_id>:sample:<slot>`（取不到就退回 group index）；`positional` / `group_index` 用 `prompt:<group_index>:sample:<slot>`。也可用环境变量 `RELAX_NATIVE_GENERATION_SAMPLE_ID_MODE` 设置。 |
 
 ::: warning `eta` 有两个不同的默认值

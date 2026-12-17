@@ -16,18 +16,36 @@ import pytest
 
 
 @pytest.fixture
-def lifecycle(monkeypatch):
+def _manager_module(monkeypatch):
     source = os.environ.get("SGLANG_SOURCE_DIR")
     if not source:
         pytest.skip("Set SGLANG_SOURCE_DIR to the patched SGLang checkout")
-    sys.path.insert(0, str(Path(source) / "python"))
+    monkeypatch.syspath_prepend(str(Path(source) / "python"))
     from sglang.srt.managers import scheduler as scheduler_module
-    from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.managers.scheduler_components import weight_updater as module
 
     for imported in (module, scheduler_module):
         assert (Path(source) / "python").resolve() in Path(imported.__file__).resolve().parents
+    return module
+
+
+@pytest.fixture
+def npu_comm_backend(_manager_module):
+    if not hasattr(_manager_module, "make_sleep_comm_backend"):
+        pytest.skip("Requires the SGLang FSDP Turbo NPU communication sleep backend")
+    return _manager_module
+
+
+@pytest.fixture
+def lifecycle(monkeypatch, _manager_module):
+    from sglang.srt.managers import scheduler as scheduler_module
+    from sglang.srt.managers.scheduler import Scheduler
+
+    module = _manager_module
+    npu_comm = hasattr(module, "make_sleep_comm_backend")
+    tp_consensus = not npu_comm and not module.SchedulerWeightUpdaterManager.__dataclass_fields__["tp_cpu_group"].init
     events = []
+    ranks = SimpleNamespace(local_busy=False, peer_busy=False, votes=[])
 
     class Manager(module.SchedulerWeightUpdaterManager):
         def _sleep_comm_backend(self):
@@ -37,9 +55,13 @@ def lifecycle(monkeypatch):
     updater.offload_tags = set()
     scheduler = object.__new__(Scheduler)
     updater.scheduler = None
+    updater.tp_cpu_group = object()
     updater.draft_worker = None
     scheduler.weight_updater = updater
-    scheduler.pause_state = SimpleNamespace(paused=False)
+    if tp_consensus or npu_comm:
+        scheduler.pause_state = SimpleNamespace(paused=False)
+    else:
+        scheduler._engine_paused = False
     scheduler.uocr_runtime = None
     scheduler.invariant_checker = SimpleNamespace(run=lambda *_: None)
     scheduler.gc_freezer = SimpleNamespace(on_cache_reset=lambda: None)
@@ -53,7 +75,7 @@ def lifecycle(monkeypatch):
         events.append("clear_pool")
 
     def pause(tag):
-        assert tag not in updater.offload_tags
+        assert (tag in updater.offload_tags) == (not tp_consensus and not npu_comm)
         events.append(f"pause:{tag}")
 
     scheduler.tree_cache = SimpleNamespace(reset=clear_pool)
@@ -62,21 +84,39 @@ def lifecycle(monkeypatch):
     scheduler.grammar_manager = SimpleNamespace(clear=clear_pool)
     scheduler.metrics_reporter = SimpleNamespace(reset_metrics=clear_pool, is_stats_logging_rank=False)
     monkeypatch.setattr(scheduler_module.current_platform, "empty_cache", lambda: events.append("empty_cache"))
-    monkeypatch.setattr(module, "control_request_all_gather_object", lambda value: [value])
-    monkeypatch.setattr(module, "control_request_barrier", lambda: events.append("barrier"))
     monkeypatch.setattr(module, "_export_static_state", lambda _: events.append("export_static_state"))
-    monkeypatch.setattr(
-        module, "resolve_release_tags", lambda tags: list(tags or ["kv_cache", "weights", "cuda_graph"])
-    )
+    if npu_comm:
+        monkeypatch.setattr(module, "control_request_all_gather_object", lambda value: [value])
+        monkeypatch.setattr(module, "control_request_barrier", lambda: events.append("barrier"))
+        monkeypatch.setattr(
+            module, "resolve_release_tags", lambda tags: list(tags or ["kv_cache", "weights", "cuda_graph"])
+        )
+    else:
+
+        def all_reduce(busy, *, op, group):
+            assert op == module.torch.distributed.ReduceOp.MAX and group is updater.tp_cpu_group
+            assert busy.tolist() == [int(ranks.local_busy)]
+            ranks.votes.append(busy.item())
+            if ranks.peer_busy:
+                busy.fill_(1)
+
+        def barrier(group):
+            assert group is updater.tp_cpu_group
+            events.append("barrier")
+
+        monkeypatch.setattr(module.torch.distributed, "barrier", barrier)
+        monkeypatch.setattr(module.torch.distributed, "all_reduce", all_reduce)
     monkeypatch.setattr(
         module.torch, "get_device_module", lambda: SimpleNamespace(synchronize=lambda: events.append("synchronize"))
     )
     updater.flush_cache = scheduler.flush_cache
-    updater.is_fully_idle = lambda **_: True
+    updater.is_fully_idle = lambda **_: not ranks.local_busy
     updater.memory_saver_adapter = SimpleNamespace(pause=pause)
     updater._assert_weight_cache_inactive = lambda _: None
     updater.tp_worker = SimpleNamespace(model_runner=SimpleNamespace(model=object()))
-    return SimpleNamespace(scheduler=scheduler, updater=updater, events=events)
+    return SimpleNamespace(
+        scheduler=scheduler, updater=updater, events=events, tp_consensus=tp_consensus, npu_comm=npu_comm, ranks=ranks
+    )
 
 
 def test_qwen38_flush_skips_unmapped_kv_pools(lifecycle):
@@ -97,12 +137,20 @@ def test_qwen38_live_flush_clears_pools_and_busy_flush_preserves_them(lifecycle)
 
 @pytest.mark.parametrize("tags", [["kv_cache"], None, []])
 def test_qwen38_release_flushes_before_marking_and_unmapping_kv(lifecycle, tags):
-    lifecycle.updater.release_memory_occupation(SimpleNamespace(tags=tags))
-    assert lifecycle.events[:6] == ["clear_pool"] * 6
-    assert lifecycle.events[6] == "pause:kv_cache"
-    assert lifecycle.events[-2:] == ["synchronize", "barrier"]
+    result = lifecycle.updater.release_memory_occupation(SimpleNamespace(tags=tags))
+    expected = ["clear_pool"] * 6
+    if not lifecycle.npu_comm:
+        expected.extend(["empty_cache", "synchronize"])
+    expected.append("pause:kv_cache")
     if not tags:
-        assert lifecycle.events[7:-2] == ["export_static_state", "barrier", "pause:weights", "pause:cuda_graph"]
+        expected.extend(["export_static_state", "barrier", "pause:weights", "pause:cuda_graph"])
+    expected.append("synchronize")
+    if lifecycle.tp_consensus:
+        assert result.success and lifecycle.ranks.votes == [0]
+    if lifecycle.tp_consensus or lifecycle.npu_comm:
+        expected.append("barrier")
+    assert lifecycle.events == expected
+    assert lifecycle.updater.offload_tags == set(tags or ["kv_cache", "weights", "cuda_graph"])
     before = list(lifecycle.events)
     assert lifecycle.scheduler.flush_cache()
     assert lifecycle.events == before
@@ -110,18 +158,74 @@ def test_qwen38_release_flushes_before_marking_and_unmapping_kv(lifecycle, tags)
 
 def test_qwen38_failed_flush_does_not_publish_offload_state_or_unmap(lifecycle):
     lifecycle.updater.flush_cache = lambda **_: False
-    result = lifecycle.updater.release_memory_occupation(SimpleNamespace(tags=["kv_cache"]))
-    assert not result.success
-    assert result.message == "Cache flush failed"
+    request = SimpleNamespace(tags=["kv_cache"])
+    if lifecycle.npu_comm:
+        result = lifecycle.updater.release_memory_occupation(request)
+        assert not result.success
+        assert result.message == "Cache flush failed"
+    else:
+        with pytest.raises(AssertionError, match="Cache flush failed"):
+            lifecycle.updater.release_memory_occupation(request)
     assert lifecycle.updater.offload_tags == set()
     assert lifecycle.events == []
 
 
 def test_qwen38_weights_only_release_does_not_touch_kv_pools(lifecycle):
     lifecycle.updater.release_memory_occupation(SimpleNamespace(tags=["weights"]))
-    assert lifecycle.events == ["export_static_state", "barrier", "pause:weights", "synchronize", "barrier"]
+    expected = ["export_static_state", "barrier", "pause:weights", "synchronize"]
+    if lifecycle.tp_consensus or lifecycle.npu_comm:
+        expected.append("barrier")
+    assert lifecycle.events == expected
     assert lifecycle.updater.offload_tags == {"weights"}
     assert lifecycle.scheduler.flush_cache()
+
+
+def test_qwen38_busy_rank_prevents_release(lifecycle):
+    request = SimpleNamespace(tags=None)
+    lifecycle.ranks.local_busy = True
+    if lifecycle.npu_comm:
+        assert not lifecycle.updater.release_memory_occupation(request).success
+    elif lifecycle.tp_consensus:
+        assert not lifecycle.updater.release_memory_occupation(request).success
+        lifecycle.ranks.local_busy = False
+        lifecycle.ranks.peer_busy = True
+        assert not lifecycle.updater.release_memory_occupation(request).success
+        assert lifecycle.ranks.votes == [1, 0]
+    else:
+        with pytest.raises(AssertionError, match="idle"):
+            lifecycle.updater.release_memory_occupation(request)
+    assert not lifecycle.updater.offload_tags
+    assert lifecycle.events == []
+
+
+def test_qwen38_pause_failure_stops_release_and_preserves_completed_tags(lifecycle):
+    updater = lifecycle.updater
+    pause = updater.memory_saver_adapter.pause
+
+    def fail_weights(tag):
+        if tag == "weights":
+            raise RuntimeError("weight pause failed")
+        pause(tag)
+
+    updater.memory_saver_adapter.pause = fail_weights
+    request = SimpleNamespace(tags=None)
+    with pytest.raises(RuntimeError, match="weight pause failed"):
+        updater.release_memory_occupation(request)
+    assert lifecycle.events[-3:] == ["pause:kv_cache", "export_static_state", "barrier"]
+    if lifecycle.tp_consensus or lifecycle.npu_comm:
+        assert updater.offload_tags == {"kv_cache"}
+        updater.memory_saver_adapter.pause = pause
+        lifecycle.events.clear()
+        assert updater.release_memory_occupation(request).success
+        assert lifecycle.events == [
+            "export_static_state",
+            "barrier",
+            "pause:weights",
+            "pause:cuda_graph",
+            "synchronize",
+            "barrier",
+        ]
+        assert updater.offload_tags == {"kv_cache", "weights", "cuda_graph"}
 
 
 class _FakeCommBackend:
@@ -147,23 +251,11 @@ class _FakeCommBackend:
 
 
 @pytest.fixture
-def resume_lifecycle(monkeypatch):
-    source = os.environ.get("SGLANG_SOURCE_DIR")
-    if not source:
-        pytest.skip("Set SGLANG_SOURCE_DIR to the patched SGLang checkout")
-    sys.path.insert(0, str(Path(source) / "python"))
-    try:
-        from sglang.srt.managers.io_struct import ResumeMemoryOccupationReqInput
-        from sglang.srt.managers.scheduler_components.weight_updater import SchedulerWeightUpdaterManager
-    except (ImportError, RuntimeError) as error:
-        pytest.skip(f"Cannot import the patched SGLang manager: {error}")
-    manager_file = getattr(sys.modules[SchedulerWeightUpdaterManager.__module__], "__file__", None)
-    checkout_python = (Path(source) / "python").resolve()
-    if manager_file is None or checkout_python not in Path(manager_file).resolve().parents:
-        pytest.fail(f"SGLang came from {manager_file}, not from the configured checkout {checkout_python}")
+def resume_lifecycle(monkeypatch, npu_comm_backend):
+    from sglang.srt.managers.io_struct import ResumeMemoryOccupationReqInput
 
-    from sglang.srt.managers.scheduler_components import weight_updater as updater_module
-
+    updater_module = npu_comm_backend
+    SchedulerWeightUpdaterManager = updater_module.SchedulerWeightUpdaterManager
     monkeypatch.setattr(updater_module, "control_request_all_gather_object", lambda value: [value])
     events = []
     backend = _FakeCommBackend()
@@ -226,7 +318,7 @@ def test_qwen38_restore_failure_blocks_collective_rebuild(resume_lifecycle, loca
     assert "comm" in state.updater.offload_tags
 
 
-def test_partial_comm_release_retry_runs_backend_again(lifecycle, monkeypatch):
+def test_partial_comm_release_retry_runs_backend_again(npu_comm_backend, lifecycle, monkeypatch):
     class Backend:
         tag = "comm"
         handles_cuda_graph = False
@@ -333,7 +425,7 @@ def _weights_failure_worker(rank, rendezvous, source, full):
 
 
 @pytest.mark.parametrize("full", [False, True], ids=["weights-only", "full-resume"])
-def test_weights_failure_returns_on_both_real_gloo_ranks(tmp_path, full):
+def test_weights_failure_returns_on_both_real_gloo_ranks(npu_comm_backend, tmp_path, full):
     source = os.environ.get("SGLANG_SOURCE_DIR")
     if not source:
         pytest.skip("Set SGLANG_SOURCE_DIR to the patched SGLang checkout")
@@ -412,7 +504,7 @@ def _kv_retry_worker(rank, rendezvous, source, explicit):
 
 
 @pytest.mark.parametrize("explicit", [False, True], ids=["tagless", "explicit-tags"])
-def test_production_manager_kv_retry_agrees_on_both_ranks(tmp_path, explicit):
+def test_production_manager_kv_retry_agrees_on_both_ranks(npu_comm_backend, tmp_path, explicit):
     source = os.environ.get("SGLANG_SOURCE_DIR")
     if not source:
         pytest.skip("Set SGLANG_SOURCE_DIR to the patched SGLang checkout")

@@ -637,6 +637,12 @@ def setup_model_and_optimizer(
     """
     assert not args.moe_use_upcycling
     assert args.load is not None or args.pretrained_checkpoint is not None
+    if getattr(args, "moe_enable_ultraep", False):
+        if role in ("reference", "actor_fwd"):
+            # Forward-only workers inherit the actor's settings but have no DDP main_grad.
+            args.moe_enable_ultraep = False
+        elif args.offload_train or args.use_megatron_fsdp:
+            raise ValueError("UltraEP requires resident parameters with Megatron DDP")
     skip_nonfinite = configure_nonfinite_guard(args)
 
     if getattr(args, "use_megatron_fsdp", False):
@@ -1977,6 +1983,8 @@ def train(
     opt_param_scheduler: OptimizerParamScheduler,
     data_iterator: Sequence[DataIterator],
     num_microbatches: Sequence[int],
+    *,
+    consumed_weight_version: str | None = None,
 ) -> None:
     """Run training over a rollout consisting of multiple steps.
 
@@ -1990,6 +1998,7 @@ def train(
         opt_param_scheduler (OptimizerParamScheduler): LR/WD scheduler.
         data_iterator (Sequence[DataIterator]): Iterable(s) yielding training batches.
         num_microbatches (Sequence[int]): Microbatches per step in the rollout.
+        consumed_weight_version (str | None): Weight version the actor consumed for this rollout.
     """
     args = get_args()
     Timer().head_projection_tokens = {}
@@ -2153,7 +2162,13 @@ def train(
         with log_step_peak_memory(rollout_id, rollout_id * num_steps_per_rollout + step_id, memory_ranks, memory_role):
             with (
                 timer(f"train_micro_batch_{step_id}", keep=False),
-                observe_train_step(args, rollout_id, step_id, role=getattr(model[0], "role", "actor")),
+                observe_train_step(
+                    args,
+                    rollout_id,
+                    step_id,
+                    role=getattr(model[0], "role", "actor"),
+                    consumed_weight_version=consumed_weight_version,
+                ),
                 record_rl_update(args, rollout_id, step_id, role=getattr(model[0], "role", "actor")),
                 observe_step(rollout_id, step_id, role=getattr(model[0], "role", "actor")),
             ):

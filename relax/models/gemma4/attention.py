@@ -19,6 +19,7 @@ Dispatch, CP == 1 only:
     sbhd                                -> raises
 """
 
+import re
 from functools import lru_cache
 from typing import TYPE_CHECKING, Callable, Optional
 
@@ -108,31 +109,79 @@ def _causal_block_mask(
     )
 
 
-def _is_sliding_layer(config, layer_number: int) -> bool:
-    """Is this layer a sliding-window layer?
+_GEMMA4_LAYER_INDEX_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 
-    Dense providers encode the pattern in ``window_attn_skip_freq``, MoE ones
-    in ``interleaved_attn_pattern``.
+
+def gemma4_layer_index(param_name: str) -> Optional[int]:
+    """Extract the 0-based layer index from a Gemma-4 HF parameter name."""
+    match = _GEMMA4_LAYER_INDEX_RE.search(param_name)
+    return int(match.group(1)) if match is not None else None
+
+
+def gemma4_is_sliding_layer(config, layer_index: int) -> Optional[bool]:
+    """Return whether 0-based ``layer_index`` is a sliding-window layer.
+
+    MoE providers encode the pattern in ``interleaved_attn_pattern`` (either a
+    per-layer sequence of ``"sliding_attention"`` / ``"full_attention"``
+    strings or a ``(local_count, full_count)`` pair); Dense providers encode it
+    in ``window_attn_skip_freq`` alongside ``window_size``. Returns ``None``
+    when pattern metadata is absent or ``layer_index`` is out of range.
     """
-    window_size = getattr(config, "window_size", None)
-    if not window_size:
-        return False
+    layer_number = layer_index + 1
+    pattern = getattr(config, "interleaved_attn_pattern", None)
+    if pattern:
+        if isinstance(pattern[0], str):
+            return pattern[layer_index] == "sliding_attention" if 0 <= layer_index < len(pattern) else None
+        if len(pattern) == 2 and not isinstance(pattern[0], bool) and not isinstance(pattern[1], bool):
+            local_count = int(pattern[0])
+            full_count = int(pattern[1])
+            cycle = local_count + full_count
+            if cycle > 0:
+                return (layer_index % cycle) < local_count
+            return None
+        return bool(pattern[layer_index]) if 0 <= layer_index < len(pattern) else None
+    if not getattr(config, "window_size", None):
+        return None
     skip_freq = getattr(config, "window_attn_skip_freq", None)
-    if isinstance(skip_freq, list):
-        layer_type = skip_freq[layer_number - 1]
-        if isinstance(layer_type, str):
-            return layer_type == "sliding_attention"
-        return bool(layer_type)
+    if isinstance(skip_freq, (list, tuple)):
+        if not (0 <= layer_index < len(skip_freq)):
+            return None
+        layer_type = skip_freq[layer_index]
+        return layer_type == "sliding_attention" if isinstance(layer_type, str) else bool(layer_type)
     if skip_freq is None:
-        # MoE: pattern lives in interleaved_attn_pattern. Returning True here
-        # unconditionally would put a window on the global layers.
-        pattern = getattr(config, "interleaved_attn_pattern", None)
-        if pattern:
-            return layer_number % sum(pattern) != 0
         return True
-    if isinstance(skip_freq, int):
+    if isinstance(skip_freq, int) and skip_freq > 0:
         return layer_number % skip_freq != 0
-    return False
+    return None
+
+
+def gemma4_omits_v_proj(mapping, megatron_module) -> Optional[bool]:
+    """Return whether a Gemma-4 QKV mapping omits ``v_proj``
+    (``attention_k_eq_v`` on a non-sliding layer), ``False`` when V is
+    independent or not Gemma-4 QKV, or ``None`` if Gemma-4 ``attention_k_eq_v``
+    is enabled but the layer type cannot be resolved."""
+    if type(mapping).__name__ not in ("_Gemma4QKVMapping", "_Gemma4DenseQKVMapping"):
+        return False
+    config = mapping._get_config(megatron_module)
+    if not getattr(config, "attention_k_eq_v", False):
+        return False
+    names = getattr(mapping, "hf_param", None)
+    if not isinstance(names, dict) or not isinstance(names.get("q"), str):
+        return None
+    layer_index = gemma4_layer_index(names["q"])
+    if layer_index is None:
+        return None
+    is_sliding = gemma4_is_sliding_layer(config, layer_index)
+    if is_sliding is None:
+        return None
+    return not is_sliding
+
+
+def _is_sliding_layer(config, layer_number: int) -> bool:
+    """Is this 1-based layer a sliding-window layer?"""
+    if not getattr(config, "window_size", None):
+        return False
+    return bool(gemma4_is_sliding_layer(config, layer_number - 1))
 
 
 def _vision_block_mask(

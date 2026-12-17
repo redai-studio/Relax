@@ -399,7 +399,8 @@ def _named_params_and_buffers_vanilla(
             return f"vp_stages.{vp_stage}.{strip_param_name_prefix(name)}"
 
         for name, param in model_module.named_parameters():
-            yield _compute_fqn(name), param
+            if not getattr(param, "is_eplb_replica", False):
+                yield _compute_fqn(name), param
 
         for name, buffer in _named_buffers_for_weight_update(model_module, include_persistent_buffers):
             yield _compute_fqn(name), buffer
@@ -436,6 +437,8 @@ def _named_params_and_buffers_global(
                     prefix, local_index = match.groups()
                     hybrid_layer_indices[(prefix, local_index)] = layer.layer_number - 1
         for name, param in model_module.named_parameters():
+            if getattr(param, "is_eplb_replica", False):
+                continue
             # for model without ddp wrap
             if not name.startswith("module.module."):
                 name = "module." + name
