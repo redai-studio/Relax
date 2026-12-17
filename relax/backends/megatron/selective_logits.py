@@ -22,22 +22,6 @@ def supports_selective_head_rows(output_layer: torch.nn.Module) -> bool:
     return not isinstance(output_layer, TELMHeadColumnParallelLinear)
 
 
-def plan_sft_rows(batch: dict, args: Namespace, cp_size: int, cp_rank: int, *, packed_on_cpu: bool) -> None:
-    """Use the masks available on the host.
-
-    Never read masks back from an accelerator.
-    """
-    # CPU packing already aligned the masks. Device packing retains the raw CPU copy.
-    if not packed_on_cpu and batch.get("selective_loss_masks_cpu") is None:
-        return
-    if cp_size > 1:
-        prepare_selective_logits_zigzag(batch, args, cp_size, cp_rank, masks_aligned=packed_on_cpu)
-    elif packed_on_cpu:
-        prepare_selective_logits(batch, args)
-    else:
-        prepare_selective_logits_from_cpu_masks(batch, args)
-
-
 def prepare_selective_logits(batch: dict, args: Namespace) -> None:
     """Attach per-microbatch indices before pinning/copying the CPU batch.
 

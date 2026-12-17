@@ -10,7 +10,6 @@ here keeps the dispatchers in those files to one-line calls.
 import math
 from argparse import Namespace
 from collections.abc import Mapping
-from typing import Literal
 
 import numpy as np
 
@@ -214,34 +213,9 @@ def should_use_sft_chunked(args: Namespace) -> bool:
     return is_sft_mode(args) and args.sft_chunked_logits
 
 
-BatchLayout = Literal["bshd", "thd", "bridge_thd", "global_thd"]
-
-
-def should_select_sft_rows(
-    args: Namespace,
-    layout: BatchLayout,
-    cp_size: int,
-    multimodal_inputs: list | None,
-    *,
-    allgather_cp: bool,
-    replay_mm: bool,
-) -> bool:
-    """Decide once per microbatch whether the chunked head can skip masked
-    rows."""
-    if not Envs.RELAX_SFT_SELECTIVE_LOGITS or layout == "bshd":
-        return False
-    if not should_use_sft_chunked(args):
-        return False
-    if layout == "global_thd":
-        return True
-
-    # A vision-language model can also receive text-only batches with empty media slots.
-    has_media = any(multimodal_inputs or ())
-    if cp_size == 1:
-        return not has_media or Envs.RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS
-    if replay_mm or has_media:
-        return False
-    return not allgather_cp
+def should_use_sft_selective_logits(args: Namespace, qkv_format: str) -> bool:
+    """Enable supervised-row projection for chunked THD SFT."""
+    return Envs.RELAX_SFT_SELECTIVE_LOGITS and qkv_format == "thd" and should_use_sft_chunked(args)
 
 
 def sft_partition_prefix(args: Namespace) -> str:

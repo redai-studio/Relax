@@ -18,11 +18,10 @@ from megatron.training.global_vars import get_args
 from torch.nn.utils.rnn import pad_sequence
 
 from relax.engine.sft.runtime import (
-    BatchLayout,
     is_embedding_sft_mode,
     is_preference_mode,
     is_sft_mode,
-    should_select_sft_rows,
+    should_use_sft_selective_logits,
 )
 from relax.utils import device as device_utils
 from relax.utils import tracking_utils
@@ -56,7 +55,11 @@ from .cp_utils import (
     zigzag_cp_bounds,
 )
 from .qsa_layout_metadata import bind_physical_layout, rebind_mapped_layout, valid_physical_layout
-from .selective_logits import plan_sft_rows
+from .selective_logits import (
+    prepare_selective_logits,
+    prepare_selective_logits_from_cpu_masks,
+    prepare_selective_logits_zigzag,
+)
 
 
 logger = get_logger(__name__)
@@ -607,9 +610,8 @@ def get_batch(
         batch["unconcat_pre_shifted_labels"] = pre_shifted_labels
 
     multimodal_train_inputs = batch.get("multimodal_train_inputs")
-    layout: BatchLayout
+    global_packed_thd_cp = qkv_format == "thd" and cp_size > 1 and getattr(args, "global_packed_thd_cp", False)
     if qkv_format == "bshd":
-        layout = "bshd"
         max_seqlen = batch["max_seq_lens"][0]
         assert max([t.size(0) for t in tokens]) <= max_seqlen
 
@@ -640,8 +642,7 @@ def get_batch(
         tokens = torch.stack(tokens)
         packed_seq_params = None
 
-    elif qkv_format == "thd" and cp_size > 1 and getattr(args, "global_packed_thd_cp", False):
-        layout = "global_thd"
+    elif global_packed_thd_cp:
         # GLM Bridge consumes a single global THD row. Keep one physical
         # layout for the Bridge, rank-local tokens, and the external SFT loss.
         align_size = 2 * cp_size * mpu.get_tensor_model_parallel_world_size()
@@ -698,9 +699,7 @@ def get_batch(
         # Routed by `is_vl_model` (set from hf_config) rather than presence of
         # multimodal_train_inputs, so VL models with text-only batches still
         # land here — bridge skips vision embedding when image_grid_thw is None.
-        layout = "thd"
         if cp_size > 1 and needs_unsplit_forward(args, multimodal_train_inputs is not None or is_vl_model):
-            layout = "bridge_thd"
             tp_size = mpu.get_tensor_model_parallel_world_size()
             align_size = vl_cp_document_alignment(args, tp_size, cp_size)
             device = batch_device
@@ -903,7 +902,7 @@ def get_batch(
         # Pre-CP, per-sample full-length mask used for the bridge-aligned MTP
         # labels/mask below (built after this loop closes).
         full_per_sample_loss_masks.append(loss_mask)
-        if layout == "global_thd":
+        if global_packed_thd_cp:
             loss_mask = F.pad(loss_mask, (0, padded_lengths[sample_idx] - total_length), value=0)
         if qkv_format == "bshd" and allgather_cp:
             loss_mask = slice_bshd_contiguous_cp(loss_mask, 0, max_seqlen, cp_size=cp_size, cp_rank=cp_rank)
@@ -940,7 +939,8 @@ def get_batch(
     # vlm_packed_seq_params). The two per-rank lengths diverge, so MTP labels
     # must mirror the bridge layout: per-sample pad to seqlens_padded[i],
     # then CP-slice with the standard 2-chunk pattern, then concat.
-    if layout in ("global_thd", "bridge_thd") and getattr(args, "enable_mtp_training", False):
+    cp_output_is_zigzag = batch.get("cp_output_is_zigzag", False)
+    if cp_output_is_zigzag and getattr(args, "enable_mtp_training", False):
         orig_tokens = batch["unconcat_tokens"]
         seqlens_padded_list = batch["padded_total_lengths"]
         mtp_label_chunks: list[torch.Tensor] = []
@@ -970,6 +970,18 @@ def get_batch(
             mtp_loss_chunks.extend(mtp_loss_mask_padded[a:b] for a, b in segments)
         batch["unsplit_mtp_labels"] = torch.cat(mtp_label_chunks).unsqueeze(0)
         batch["unsplit_mtp_loss_mask"] = torch.cat(mtp_loss_chunks).unsqueeze(0)
+
+    # Plan before packing media so empty image slots still count as text.
+    packed_on_cpu = batch_device.type == "cpu"
+    cpu_masks = per_sample_loss_masks if packed_on_cpu else batch.get("selective_loss_masks_cpu")
+    if cpu_masks is not None and should_use_sft_selective_logits(args, qkv_format):
+        has_media = any(multimodal_train_inputs or ())
+        if cp_size == 1:
+            if not has_media or Envs.RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS:
+                prepare = prepare_selective_logits if packed_on_cpu else prepare_selective_logits_from_cpu_masks
+                prepare(batch, args)
+        elif global_packed_thd_cp or not (has_media or replay_mm or allgather_cp):
+            prepare_selective_logits_zigzag(batch, args, cp_size, cp_rank, masks_aligned=packed_on_cpu)
 
     # Process multimodal training tensors if present
     packer_path = getattr(args, "multimodal_input_packer_path", None)
@@ -1073,11 +1085,6 @@ def get_batch(
                     )
                 ]
 
-    # Use the original per-sample inputs, before pipeline stages dropped their image tensors.
-    if should_select_sft_rows(
-        args, layout, cp_size, multimodal_train_inputs, allgather_cp=allgather_cp, replay_mm=replay_mm
-    ):
-        plan_sft_rows(batch, args, cp_size, cp_rank, packed_on_cpu=batch_device.type == "cpu")
     if (
         batch.get("selective_logit_rows") is not None
         and batch.get("micro_batch_index") == 0
