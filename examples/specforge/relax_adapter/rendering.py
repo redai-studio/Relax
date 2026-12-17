@@ -8,7 +8,7 @@ import copy
 import hashlib
 import importlib.util
 import json
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -276,9 +276,7 @@ class HFJinjaRenderer:
             "template_kwargs": self.template_kwargs,
         }
 
-    def render(self, row: dict) -> RenderedSample:
-        from relax.engine.sft.dataset.chat_template import HAS_GENERATION_MARKER, render_to_text, render_with_loss_mask
-
+    def _prepare_sample(self, row: dict) -> CanonicalSample:
         row = _prepare_capture_row(row)
         # HF passes tool schemas to Jinja as a top-level variable. Canonical
         # rows also allow them on system messages; keep both forms equivalent.
@@ -287,10 +285,34 @@ class HFJinjaRenderer:
                 if row.get("tools") is not None and row["tools"] != message["tools"]:
                     raise ValueError("Conflicting top-level and system-message tool schemas")
                 row["tools"] = message["tools"]
+            for call in message.get("tool_calls") or []:
+                function = call["function"]
+                # HF templates consume argument objects, unlike the DSv4 encoder.
+                if isinstance(function.get("arguments"), str):
+                    function["arguments"] = json.loads(function["arguments"])
+        return CanonicalSample(
+            messages=[CanonicalMessage(**message) for message in row["messages"]],
+            metadata=row["metadata"],
+            tools=row.get("tools"),
+        )
+
+    def render_prompt(self, row: dict) -> str:
+        from relax.engine.sft.dataset.chat_template import render_to_text
+
+        return render_to_text(
+            self._prepare_sample(row),
+            tokenizer=self.tokenizer,
+            apply_chat_template_kwargs={**self.template_kwargs, "add_generation_prompt": True},
+        )
+
+    def render(self, row: dict) -> RenderedSample:
+        from relax.engine.sft.dataset.chat_template import HAS_GENERATION_MARKER, render_to_text, render_with_loss_mask
+
+        sample = self._prepare_sample(row)
         # Without generation spans the SFT fallback recognizes textual role
         # delimiters. Literal delimiters in source data must not become labels.
         effective = (
-            row.get("metadata", {}).get("apply_chat_template_kwargs", {}).get("chat_template")
+            sample.metadata.get("apply_chat_template_kwargs", {}).get("chat_template")
             or self.template_kwargs.get("chat_template")
             or self.tokenizer.chat_template
         )
@@ -312,25 +334,16 @@ class HFJinjaRenderer:
                 )
                 if token in str(effective)
             )
-            source_text = json.dumps({"messages": row["messages"], "tools": row.get("tools")}, ensure_ascii=False)
+            source_text = json.dumps(
+                {"messages": [asdict(message) for message in sample.messages], "tools": sample.tools},
+                ensure_ascii=False,
+            )
             for token in controls:
                 if token and token in source_text:
                     raise ValueError(
                         f"Literal control token {token!r} is unsafe for the Jinja fallback loss mask; "
                         "use deepseek-v4-encoding for DSv4 or a template with generation spans"
                     )
-        for message in row["messages"]:
-            for call in message.get("tool_calls") or []:
-                function = call["function"]
-                # HF templates consume argument objects. In particular DSv4
-                # otherwise uses a from_json filter absent in Transformers.
-                if isinstance(function.get("arguments"), str):
-                    function["arguments"] = json.loads(function["arguments"])
-        sample = CanonicalSample(
-            messages=[CanonicalMessage(**message) for message in row["messages"]],
-            metadata=row["metadata"],
-            tools=row.get("tools"),
-        )
         text = render_to_text(sample, tokenizer=self.tokenizer, apply_chat_template_kwargs=self.template_kwargs)
         if HAS_GENERATION_MARKER(effective):
             from examples.specforge.data.jinja_supervision import generation_spans

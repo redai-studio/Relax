@@ -86,15 +86,13 @@ class NodeTraining:
         if config.mode != "offline" or "train" not in config.run.stages or training.max_steps is not None:
             return None
 
+        from specforge.runtime.data_plane.offline_reader import list_feature_files
+        from specforge.training.schedule import resolve_total_steps
+
         path = config.data.hidden_states_path
-        # Match SpecForge's list_feature_files without loading tensor payloads:
-        # one input file, or recursive .ckpt/.ckpt.gz files (no directory symlinks).
-        if os.path.isfile(path):
-            num_samples = 1
-        elif os.path.isdir(path):
-            num_samples = sum(name.endswith((".ckpt", ".ckpt.gz")) for _, _, names in os.walk(path) for name in names)
-        else:
+        if not os.path.isfile(path) and not os.path.isdir(path):
             raise FileNotFoundError(f"offline hidden states path is not accessible: {path}")
+        num_samples = len(list_feature_files(path))
 
         batch_size = training.batch_size
         num_epochs = training.num_epochs if training.num_epochs is not None else 1
@@ -107,13 +105,22 @@ class NodeTraining:
         dp_size = config.topology.nnodes * config.topology.nproc_per_node
         samples_per_rank = (num_samples + dp_size - 1) // dp_size
         micro_batches = (samples_per_rank // batch_size) * num_epochs
-        max_steps, remainder = divmod(micro_batches, accumulation_steps)
-        if max_steps < 1:
+        try:
+            max_steps = resolve_total_steps(
+                total_steps=None,
+                max_steps=None,
+                num_samples=samples_per_rank,
+                batch_size=batch_size,
+                accumulation_steps=accumulation_steps,
+                num_epochs=num_epochs,
+            )
+        except ValueError as exc:
             raise ValueError(
                 f"offline data produces no complete optimizer step: features={num_samples}, dp_size={dp_size}, "
                 f"batch_size={batch_size}, num_epochs={num_epochs}, accumulation_steps={accumulation_steps}; "
                 "reduce batch_size/accumulation_steps or increase data/num_epochs"
-            )
+            ) from exc
+        remainder = micro_batches % accumulation_steps
         if self.is_primary:
             logger.info(
                 f"Auto-resolved offline max_steps={max_steps}: features={num_samples}, dp_size={dp_size}, "

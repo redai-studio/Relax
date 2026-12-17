@@ -5,6 +5,7 @@ GPUs."""
 
 import asyncio
 import fcntl
+import gzip
 import hashlib
 import json
 import os
@@ -29,6 +30,8 @@ def _fingerprint(value: object) -> str:
 
 
 def feature_metadata(root: Path, layer_ids: list[int]) -> dict:
+    """Inspect every format consumed by the offline reader without loading
+    tensors."""
     import torch
     from torch._subclasses.fake_tensor import FakeTensorMode
 
@@ -42,10 +45,9 @@ def feature_metadata(root: Path, layer_ids: list[int]) -> dict:
     )
     with FakeTensorMode():
         for path in sorted(records):
-            # The upstream reader also discovers gzip records. Native capture only publishes .ckpt.
-            if path.name.endswith(".ckpt.gz"):
-                raise ValueError(f"unexpected compressed feature in capture output: {path}")
-            ids = torch.load(path, map_location="cpu", weights_only=True)["input_ids"]
+            opener = gzip.open if path.name.endswith(".ckpt.gz") else open
+            with opener(path, "rb") as stream:
+                ids = torch.load(stream, map_location="cpu", weights_only=True)["input_ids"]
             longest = max(longest, ids.numel())
             stat = path.stat()
             signature.append((str(path.relative_to(root)), stat.st_size, stat.st_mtime_ns))

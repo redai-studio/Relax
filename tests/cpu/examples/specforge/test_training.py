@@ -1,9 +1,12 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import json
+import os
 import pickle
+import signal
 import subprocess
 import sys
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -13,7 +16,8 @@ import yaml
 from examples.specforge.config import SpecforgeWorkflowConfig
 from examples.specforge.data.capture.client import capture_preformatted
 from examples.specforge.data.capture.patch import run_scheduler_process_with_capture
-from examples.specforge.train import parse_args, resolve_workflow
+from examples.specforge.train import parse_args, resolve_workflow, resolve_workflow_config
+from examples.specforge.training.config import OfflineConfigBuilder
 from examples.specforge.training.draft_config import resolve_draft_config
 from examples.specforge.training.stages import NodeTraining
 from examples.specforge.training.worker import train_rank
@@ -67,6 +71,9 @@ def test_shared_recipe_can_use_an_uploaded_model_preset(offline_recipe, tmp_path
     workflow = resolve_workflow(args)
     assert workflow["draft"]["config_path"] == str(draft.resolve())
     assert workflow["data"]["hidden_states_path"] == str(tmp_path / "features")
+    original = deepcopy(raw)
+    assert resolve_workflow_config(raw, path_base_dir=tmp_path) == workflow
+    assert raw == original
 
 
 def test_example_workers_load_in_a_new_interpreter():
@@ -79,11 +86,15 @@ def test_example_workers_load_in_a_new_interpreter():
     )
 
 
-@pytest.mark.parametrize(("recipe", "rank_fails"), [("deepseek-v4-dspark", False), ("qwen3.5-4b-dflash", True)])
+@pytest.mark.parametrize(
+    ("recipe", "outcome"),
+    [("deepseek-v4-dspark", "success"), ("qwen3.5-4b-dflash", "error"), ("deepseek-v4-dspark", "signal")],
+)
 def test_recipe_reaches_specforge_rank_and_releases_distributed_state(
-    offline_recipe, tmp_path, monkeypatch, recipe, rank_fails
+    offline_recipe, tmp_path, monkeypatch, recipe, outcome
 ):
     application = pytest.importorskip("specforge.application")
+    import torch.distributed as dist
     from specforge import distributed
 
     raw = offline_recipe(recipe)
@@ -91,6 +102,7 @@ def test_recipe_reaches_specforge_rank_and_releases_distributed_state(
     target.mkdir()
     target_config = {"model_type": "deepseek_v4"}
     if raw["draft"].get("algorithm", "dspark") == "dflash":
+        raw["target"].pop("embedding_key", None)
         target_config = {
             "model_type": "qwen3_5",
             "text_config": {"num_hidden_layers": 32, "hidden_size": 2560, "vocab_size": 248320},
@@ -102,33 +114,168 @@ def test_recipe_reaches_specforge_rank_and_releases_distributed_state(
     for i in range(6):
         (features / f"{i}.ckpt").touch()
     (features / "partial.ckpt.tmp").touch()
-    raw["training"].update(num_epochs=3, accumulation_steps=4, batch_size=1, max_steps=None)
+    raw["training"].update(num_epochs=2, accumulation_steps=3, batch_size=1, max_steps=None)
     config = SpecforgeWorkflowConfig.model_validate(raw, context={"ray_managed": True})
     workflow = NodeTraining(config)
     workflow.prepare()
 
-    # DistributedSampler pads 7 samples to 4 per rank. Three epochs give 3 complete updates.
+    # DistributedSampler pads 7 samples to 4 per rank. Eight micro-batches
+    # span two epochs: two complete updates, then two discarded micro-batches.
     recipe_path = tmp_path / "run/control/specforge_resolved.yaml"
-    assert yaml.safe_load(recipe_path.read_text())["training"]["max_steps"] == 3
+    assert yaml.safe_load(recipe_path.read_text())["training"]["max_steps"] == 2
     application_run = Mock()
-    if rank_fails:
+    if outcome == "error":
         application_run.run.side_effect = RuntimeError("rank failed")
     init, destroy = Mock(), Mock()
-    monkeypatch.setenv("WORLD_SIZE", "2")
+    for name, value in {
+        "WORLD_SIZE": "2",
+        "RANK": "0",
+        "LOCAL_RANK": "0",
+        "MASTER_ADDR": "127.0.0.1",
+        "MASTER_PORT": "29500",
+    }.items():
+        monkeypatch.setenv(name, value)
     monkeypatch.setenv("FSDP_SHARDING", "")
     monkeypatch.setenv("FSDP_NO_SYNC_ACCUM", "")
     monkeypatch.setattr(distributed, "init_distributed", init)
     monkeypatch.setattr(distributed, "destroy_distributed", destroy)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 2)
     monkeypatch.setattr(application, "build_application_run", lambda resolved: application_run)
     monkeypatch.setattr(workflow.runner, "train", lambda path, **kwargs: train_rank(path))
-    if rank_fails:
-        with pytest.raises(RuntimeError, match="rank failed"):
+    previous = {}
+    cleanup_finished = []
+
+    def unhandled_signal(signum, frame):
+        raise AssertionError(f"training did not handle signal {signum}")
+
+    def cleanup():
+        # Exercise real signal delivery while upstream cleanup is in progress.
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            os.kill(os.getpid(), sig)
+        cleanup_finished.append(True)
+
+    if outcome == "signal":
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            previous[sig] = signal.signal(sig, unhandled_signal)
+        application_run.run.side_effect = lambda: os.kill(os.getpid(), signal.SIGTERM)
+        destroy.side_effect = cleanup
+    try:
+        if outcome == "error":
+            with pytest.raises(RuntimeError, match="rank failed"):
+                workflow.train()
+        elif outcome == "signal":
+            with pytest.raises(SystemExit) as received:
+                workflow.train()
+            assert received.value.code == 128 + signal.SIGTERM
+            assert cleanup_finished == [True]
+            assert all(signal.getsignal(sig) is unhandled_signal for sig in previous)
+        else:
             workflow.train()
-    else:
-        workflow.train()
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
     init.assert_called_once()
     application_run.run.assert_called_once_with()
     destroy.assert_called_once_with()
+
+
+def test_dflash_schema_loads_qwen35_target_embeddings_without_cli(offline_recipe, tmp_path):
+    target_utils = pytest.importorskip("specforge.modeling.target.target_utils")
+    import torch
+    from safetensors.torch import save_file
+
+    raw = offline_recipe("qwen3.5-4b-dflash")
+    raw["target"].pop("embedding_key", None)
+    target = Path(raw["target"]["model_path"])
+    target.mkdir()
+    (target / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen3_5",
+                "tie_word_embeddings": False,
+                "text_config": {"model_type": "qwen3_5_text", "vocab_size": 3, "hidden_size": 2},
+            }
+        )
+    )
+    embeddings = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]], dtype=torch.bfloat16)
+    head = torch.tensor([[6.0, 5.0], [4.0, 3.0], [2.0, 1.0]], dtype=torch.bfloat16)
+    save_file(
+        {"model.language_model.embed_tokens.weight": embeddings, "lm_head.weight": head}, target / "model.safetensors"
+    )
+    recipe = OfflineConfigBuilder(SpecforgeWorkflowConfig.model_validate(raw)).build()
+    model = recipe["model"]
+    loaded = target_utils.TargetEmbeddingsAndHead.from_pretrained(
+        model["target_model_path"],
+        embed_key=model["embedding_key"],
+        lm_head_key=model["lm_head_key"],
+        device="cpu",
+    )
+    torch.testing.assert_close(loaded.embed_tokens(torch.tensor([2, 0])), embeddings[[2, 0]], rtol=0, atol=0)
+    torch.testing.assert_close(loaded.lm_head.weight, head, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("single_file", "batch_size", "epochs", "accumulation", "expected"),
+    [(False, 2, 3, 4, 2), (True, 1, 3, 2, 1), (True, 2, 1, 1, None)],
+)
+def test_offline_steps_respect_sampler_padding_and_complete_windows(
+    offline_recipe, tmp_path, single_file, batch_size, epochs, accumulation, expected
+):
+    pytest.importorskip("specforge.training.schedule")
+    from specforge.training.schedule import validate_fixed_accumulation_plan
+
+    raw = offline_recipe("deepseek-v4-dspark")
+    features = Path(raw["data"]["hidden_states_path"])
+    if single_file:
+        # Upstream accepts an explicitly selected file regardless of suffix.
+        features.write_bytes(b"listed without reading the payload")
+        samples_per_rank = 1
+    else:
+        nested = features / "nested"
+        nested.mkdir(parents=True)
+        for index in range(12):
+            (features / f"{index}.ckpt").touch()
+        (nested / "compressed.ckpt.gz").touch()
+        excluded = tmp_path / "outside"
+        excluded.mkdir()
+        for index in range(3):
+            (nested / f"pending-{index}.ckpt.tmp").touch()
+            (excluded / f"unselected-{index}.ckpt").touch()
+        (features / "directory_link").symlink_to(excluded, target_is_directory=True)
+        # 13 records on 2 ranks pad to 7/rank; batch size 2 drops one each
+        # epoch. Three epochs yield 9 micro-batches and 2 full windows of 4.
+        samples_per_rank = 7
+    raw["training"].update(batch_size=batch_size, num_epochs=epochs, accumulation_steps=accumulation, max_steps=None)
+    workflow = NodeTraining(SpecforgeWorkflowConfig.model_validate(raw))
+    if expected is None:
+        with pytest.raises(ValueError, match="no complete optimizer step"):
+            workflow.prepare()
+        assert not (tmp_path / "run/control/specforge_resolved.yaml").exists()
+        return
+    workflow.prepare()
+    resolved = yaml.safe_load((tmp_path / "run/control/specforge_resolved.yaml").read_text())
+    assert resolved["training"]["max_steps"] == expected
+    validate_fixed_accumulation_plan(
+        num_samples=samples_per_rank,
+        batch_size=batch_size,
+        accumulation_steps=accumulation,
+        num_epochs=epochs,
+        max_steps=resolved["training"]["max_steps"],
+    )
+
+
+def test_training_worker_rejects_wrong_topology_before_initialization(offline_recipe, tmp_path, monkeypatch):
+    distributed = pytest.importorskip("specforge.distributed")
+    raw = offline_recipe("deepseek-v4-dspark")
+    recipe = OfflineConfigBuilder(SpecforgeWorkflowConfig.model_validate(raw)).build()
+    recipe_path = tmp_path / "recipe.yaml"
+    recipe_path.write_text(yaml.safe_dump(recipe))
+    init = Mock()
+    monkeypatch.setattr(distributed, "init_distributed", init)
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    with pytest.raises(ValueError, match="configured trainer topology"):
+        train_rank(str(recipe_path))
+    init.assert_not_called()
 
 
 @pytest.mark.parametrize("role", ["producer", "consumer"])

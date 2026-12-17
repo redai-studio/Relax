@@ -3,6 +3,7 @@
 """Run an offline DFlash or DSpark workflow as one Ray Job."""
 
 import argparse
+import copy
 import json
 import os
 from collections.abc import Sequence
@@ -14,7 +15,7 @@ from .config import SpecforgeWorkflowConfig
 from .training.draft_config import load_draft_config, resolve_draft_config, validate_draft_compatibility
 
 
-# One mapping serves the model launchers, QS flags and overrides to a YAML recipe.
+# One mapping serves the model launchers and CLI overrides to a YAML recipe.
 _OPTIONS = {
     "run-id": ("run.id", str),
     "specforge-tracking-jsonl": ("tracking.jsonl_path", str),
@@ -95,7 +96,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 
 def resolve_workflow(args: argparse.Namespace) -> dict:
-    """Resolve the same recipe for QS preflight and the Ray driver."""
+    """Translate CLI overrides, then resolve the shared workflow mapping."""
     base = args.path_base_dir.expanduser().resolve()
     workflow = {}
     if hasattr(args, "config"):
@@ -124,15 +125,29 @@ def resolve_workflow(args: argparse.Namespace) -> dict:
             raise ValueError("data plan must contain data_preparation and optional capture")
         workflow["data_preparation"] = plan["data_preparation"]
         workflow.setdefault("capture", {}).update(plan.get("capture", {}))
-    if hasattr(args, "total_gpus"):
+    resolved = resolve_workflow_config(workflow, path_base_dir=base, total_gpus=getattr(args, "total_gpus", None))
+    if hasattr(args, "total_gpus") and hasattr(args, "nnodes") and args.nnodes != resolved["topology"]["nnodes"]:
+        raise ValueError("--nnodes conflicts with --total-gpus")
+    return resolved
+
+
+def resolve_workflow_config(
+    workflow: dict,
+    *,
+    path_base_dir: Path | None = None,
+    total_gpus: int | None = None,
+) -> dict:
+    """Resolve paths, topology and draft overrides for CLI and platform
+    callers."""
+    workflow = copy.deepcopy(workflow)
+    base = (path_base_dir or Path.cwd()).expanduser().resolve()
+    draft = workflow.setdefault("draft", {})
+    if total_gpus is not None:
         topology = workflow.setdefault("topology", {})
-        per_node = min(args.total_gpus, topology.get("nproc_per_node", 8))
-        if per_node <= 0 or args.total_gpus % per_node:
+        per_node = min(total_gpus, topology.get("nproc_per_node", 8))
+        if per_node <= 0 or total_gpus % per_node:
             raise ValueError("--total-gpus must be positive and divisible by the effective --nproc-per-node")
-        nodes = args.total_gpus // per_node
-        if hasattr(args, "nnodes") and args.nnodes != nodes:
-            raise ValueError("--nnodes conflicts with --total-gpus")
-        topology.update(nnodes=nodes, nproc_per_node=per_node)
+        topology.update(nnodes=total_gpus // per_node, nproc_per_node=per_node)
     for section, key in (
         ("run", "output_dir"),
         ("target", "model_path"),
@@ -170,11 +185,6 @@ def resolve_workflow(args: argparse.Namespace) -> dict:
         if draft.get("config_path") and "aux_layer_ids" not in workflow.get("capture", {}):
             model = load_draft_config(draft["config_path"])
             workflow.setdefault("capture", {})["aux_layer_ids"] = model["dflash_config"]["target_layer_ids"]
-        target = workflow.get("target", {})
-        if target.get("model_path") and "embedding_key" not in target:
-            model_type = json.loads((Path(target["model_path"]) / "config.json").read_text()).get("model_type")
-            if model_type in ("qwen3_5", "qwen3_5_moe"):
-                target["embedding_key"] = "model.language_model.embed_tokens.weight"
     config = SpecforgeWorkflowConfig.model_validate(workflow, context={"ray_managed": True})
     draft["config_path"] = resolve_draft_config(config.draft.config_path, config.run.output_dir, overrides)
     config.draft.config_path = draft["config_path"]

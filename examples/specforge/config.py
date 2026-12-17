@@ -296,7 +296,7 @@ class SpecforgeWorkflowConfig(StrictModel):
         defaults = {
             "draft": {"architecture": "dflash", "init": "random"},
             "target": {
-                "embedding_key": "model.embed_tokens.weight",
+                "embedding_key": "model.language_model.embed_tokens.weight",
                 "lm_head_key": "lm_head.weight",
                 "mask_token_id": None,
             },

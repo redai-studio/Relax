@@ -15,12 +15,65 @@ import torch
 
 from examples.specforge.data.capture import driver as capture
 from examples.specforge.data.capture.preflight import validate_preformatted
-from examples.specforge.data.feature_store import prepare_features
+from examples.specforge.data.feature_store import feature_metadata, prepare_features
 from examples.specforge.data.regen import runner
 from examples.specforge.data.regen.adapter import ModelAdapter
 from examples.specforge.data.regen.config import GenerationConfig
 from examples.specforge.data.regen.managed import GenerationServerError, ServerConfig
 from examples.specforge.prepare_data import main as prepare_cli
+
+
+def test_feature_metadata_includes_compressed_samples(tmp_path):
+    torch.save({"input_ids": torch.arange(4)}, tmp_path / "short.ckpt")
+    original = feature_metadata(tmp_path, [1])
+    with gzip.open(tmp_path / "long.ckpt.gz", "wb") as stream:
+        torch.save({"input_ids": torch.arange(12)}, stream)
+    updated = feature_metadata(tmp_path, [1])
+    assert updated["samples"] == 2
+    assert updated["max_length"] == 12
+    assert updated["signature"] != original["signature"]
+
+
+def test_regeneration_preserves_system_message_tools(tokenizer):
+    from examples.specforge.data.regen.events import generation_events
+    from examples.specforge.relax_adapter.corpus import normalize_row
+
+    tokenizer.chat_template = (
+        "{% if tools %}TOOLS={{ tools[0].function.name }}\n{% endif %}"
+        "{% for m in messages %}{{ '<|im_start|>' + m.role + '\n' }}"
+        "{% if m.role == 'assistant' %}{% generation %}{{ m.content + '<|im_end|>' }}{% endgeneration %}"
+        "{% else %}{{ m.content + '<|im_end|>' }}{% endif %}{{ '\n' }}{% endfor %}"
+        "{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}"
+    )
+    tool = {"type": "function", "function": {"name": "weather", "parameters": {"type": "object"}}}
+    raw = {
+        "messages": [
+            {"role": "system", "content": "help", "tools": [tool]},
+            {"role": "user", "content": "question"},
+            {"role": "assistant", "content": "old"},
+        ]
+    }
+    config = GenerationConfig("qwen-dflash", "target", "v1", reasoning="disable")
+    adapter = ModelAdapter(config, tokenizer)
+    row = normalize_row(raw, "openai-chat")
+    _, event, _ = next(generation_events(row, config, "audit"))
+    event = adapter.prepare_event(event)
+    original = copy.deepcopy(event)
+    prompt, ids = adapter.prompt(event)
+    assert prompt.startswith("TOOLS=weather\n")
+    suffix = "new answer<|im_end|>"
+    response = {"text": suffix, "meta_info": {"finish_reason": {"type": "stop"}, "prompt_tokens": len(ids)}}
+    _, rendered = adapter.complete(event, prompt, ids, response)
+    assert rendered["text"].rstrip("\n") == prompt + suffix
+    assert rendered["loss_spans"] == [[len(prompt), len(prompt) + len(suffix)]]
+    assert event == original
+    top_level = copy.deepcopy(event)
+    top_level["tools"] = top_level["messages"][0].pop("tools")
+    assert adapter.prompt(top_level) == (prompt, ids)
+    conflicting = copy.deepcopy(event)
+    conflicting["tools"] = [{"type": "function", "function": {"name": "different"}}]
+    with pytest.raises(ValueError, match="Conflicting.*tool schemas"):
+        adapter.prompt(conflicting)
 
 
 async def test_prepare_regenerate_and_resume_only_unfinished_events(tmp_path, tokenizer, monkeypatch):
@@ -119,7 +172,7 @@ def test_feature_publication_retry_cache_and_provenance(offline_recipe, tmp_path
     compressed = features / "extra.ckpt.gz"
     with gzip.open(compressed, "wb") as stream:
         torch.save({"input_ids": torch.arange(9)}, stream)
-    with pytest.raises(ValueError, match="compressed feature"):
+    with pytest.raises(ValueError, match="feature files changed"):
         prepare_features(copy.deepcopy(workflow))
     compressed.unlink()
     (features / "extra.ckpt").write_bytes((features / "record.ckpt").read_bytes())

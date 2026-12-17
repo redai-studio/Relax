@@ -4,6 +4,7 @@ e8b4ea7)."""
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -228,7 +229,13 @@ def bundle(draft_source: str, output_dir: str, snapshot: str) -> None:
         # the bundle stands alone (a linked relative symlink would dangle).
         if os.path.lexists(dst):
             os.remove(dst)
-        os.link(os.path.realpath(src), dst)
+        source = os.path.realpath(src)
+        try:
+            os.link(source, dst)
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
+                raise
+            shutil.copy2(source, dst)
 
     for name in target_shards:
         _link(os.path.join(snapshot, name), os.path.join(output_dir, name))

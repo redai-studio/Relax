@@ -489,7 +489,7 @@ def stop_server_process(process: multiprocessing.Process, timeout: float = 30.0)
                 members = [parent, *parent.children(recursive=True)]
             except psutil.NoSuchProcess:
                 pass
-            kill_process_tree(process.pid)
+            kill_process_tree(process.pid, wait_timeout=max(0, deadline - time.monotonic()))
         process.join(timeout=max(0, deadline - time.monotonic()))
         isolated = session_ready is not None and session_ready.value
         while True:

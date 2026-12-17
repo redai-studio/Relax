@@ -16,6 +16,7 @@ creates and tears down itself (e.g. a non-colocated OPD teacher). Subclasses
 express this via ``_resolve_placement``.
 """
 
+import time
 from typing import Any, Optional
 
 import ray
@@ -233,7 +234,14 @@ class MultiEngineManager:
         cancellation."""
         ray.get(handles, timeout=_ENGINE_REBUILD_TIMEOUT_S)
 
-    def _shutdown_slots(self, ranks: list[int]) -> None:
+    def _shutdown_slots(self, ranks: list[int]) -> list[Exception]:
+        """Stop a batch within one wait budget; return errors after cleanup.
+
+        The default lifecycle logs failures and continues. Callers that need to
+        report cleanup failures can retain the returned exceptions.
+        """
+        deadline = time.monotonic() + self._engine_shutdown_timeout
+        errors: list[Exception] = []
         # Submit every shutdown before waiting: TP peers may need to exit together.
         handles = {}
         for rank in ranks:
@@ -242,37 +250,46 @@ class MultiEngineManager:
                 try:
                     handles[rank] = engine.shutdown.remote()
                 except Exception as exc:
+                    errors.append(exc)
                     logger.warning(f"{self._log_prefix} engine rank={rank} shutdown submission failed: {exc}")
         for rank in ranks:
             engine = self.all_engines[rank]
             if engine is not None:
                 try:
                     if rank in handles:
-                        ray.get(handles[rank], timeout=self._engine_shutdown_timeout)
+                        ray.get(handles[rank], timeout=max(0, deadline - time.monotonic()))
                 except Exception as exc:
+                    errors.append(exc)
                     logger.warning(f"{self._log_prefix} engine rank={rank} shutdown failed (killing anyway): {exc}")
                 try:
                     ray.kill(engine)
                 except Exception as exc:
+                    errors.append(exc)
                     logger.warning(f"{self._log_prefix} engine rank={rank} ray.kill failed: {exc}")
                 self.all_engines[rank] = None
         # Followers can share the head placement group. Stop all actors first.
         for rank in ranks:
-            self._remove_owned_pg(rank)
+            error = self._remove_owned_pg(rank)
+            if error is not None:
+                errors.append(error)
+            self._engine_addr_and_ports.pop(rank, None)
+        return errors
 
-    def _remove_owned_pg(self, rank: int) -> None:
+    def _remove_owned_pg(self, rank: int) -> Optional[Exception]:
         placement = self._engine_placements.pop(rank, None)
         if placement is None:
-            return
+            return None
         pg_tuple, owns_pg = placement
         if not owns_pg:
-            return
+            return None
         try:
             from ray.util.placement_group import remove_placement_group
 
             remove_placement_group(pg_tuple[0])
         except Exception as exc:
             logger.warning(f"{self._log_prefix} remove placement group for rank={rank} failed: {exc}")
+            return exc
+        return None
 
     # ------------------------------------------------------------------
     # Health / lifecycle.

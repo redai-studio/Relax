@@ -273,34 +273,10 @@ class TargetEnginePool(MultiEngineManager):
         except Exception as error:
             raise GenerationServerError(f"Target engine unavailable: {error}") from error
 
-    def _shutdown_slots(self, ranks: list[int]) -> None:
-        # Submit all shutdowns first and share one deadline across the pool.
-        # In particular, cancellation must not take replicas * timeout seconds.
-        deadline = time.monotonic() + self._engine_shutdown_timeout
-        handles = {}
-        for rank in ranks:
-            engine = self.all_engines[rank]
-            if engine is not None:
-                try:
-                    handles[rank] = engine.shutdown.remote()
-                except Exception as error:
-                    self._cleanup_errors.append(error)
-        for rank in ranks:
-            engine = self.all_engines[rank]
-            if engine is not None:
-                try:
-                    if rank in handles:
-                        ray.get(handles[rank], timeout=max(0, deadline - time.monotonic()))
-                except Exception as error:
-                    self._cleanup_errors.append(error)
-                finally:
-                    try:
-                        ray.kill(engine)
-                    except Exception as error:
-                        self._cleanup_errors.append(error)
-                    self.all_engines[rank] = None
-            self._engine_placements.pop(rank, None)
-            self._engine_addr_and_ports.pop(rank, None)
+    def _shutdown_slots(self, ranks: list[int]) -> list[Exception]:
+        errors = super()._shutdown_slots(ranks)
+        self._cleanup_errors.extend(errors)
+        return errors
 
     def close(self) -> None:
         try:

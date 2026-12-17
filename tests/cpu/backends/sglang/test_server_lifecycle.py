@@ -321,6 +321,40 @@ def _sleep_forever() -> None:
         time.sleep(1)
 
 
+@pytest.mark.parametrize("discovery_time", [0.25, 1.25])
+def test_stop_server_process_passes_remaining_budget_to_tree_cleanup(monkeypatch, discovery_time):
+    import psutil
+
+    clock = [0.0]
+    process = Mock(pid=123, _relax_session_ready=None, _relax_stopped=False)
+    process.is_alive.return_value = False
+    parent = Mock()
+    parent.is_running.return_value = False
+
+    def discover(*, recursive):
+        clock[0] += discovery_time
+        return []
+
+    parent.children.side_effect = discover
+    monkeypatch.setattr(psutil, "Process", lambda pid: parent)
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    budgets = []
+
+    def kill_tree(pid, *, wait_timeout=60):
+        budgets.append(wait_timeout)
+        clock[0] += wait_timeout
+
+    monkeypatch.setattr(module, "kill_process_tree", kill_tree)
+    module.stop_server_process(process, timeout=1)
+
+    # Discovery consumes the same budget as reap/join; an exhausted deadline
+    # still kills the tree but must not grant it another blocking wait.
+    assert budgets == [max(0, 1 - discovery_time)]
+    assert clock[0] == max(1, discovery_time)
+    process.join.assert_called_once_with(timeout=0)
+    assert process._relax_stopped
+
+
 def test_stop_discovers_workers_after_killing_leader(monkeypatch):
     import psutil
 

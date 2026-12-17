@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import json
 from pathlib import Path
 from typing import Any
 
@@ -16,10 +15,8 @@ from examples.specforge.relax_adapter.rendering import (
     DeepSeekV4Encoder,
     HFJinjaRenderer,
     RenderedSample,
-    _prepare_capture_row,
     tokenize_rendered,
 )
-from relax.engine.sft.dataset.sample import CanonicalMessage, CanonicalSample
 
 
 class RejectedCompletion(ValueError):
@@ -84,24 +81,7 @@ class ModelAdapter:
                 reasoning_effort=self.config.reasoning_effort,
             )
         else:
-            from relax.engine.sft.dataset.chat_template import render_to_text
-
-            row = _prepare_capture_row(event)
-            for message in row["messages"]:
-                for call in message.get("tool_calls") or []:
-                    function = call["function"]
-                    if isinstance(function.get("arguments"), str):
-                        function["arguments"] = json.loads(function["arguments"])
-            sample = CanonicalSample(
-                messages=[CanonicalMessage(**message) for message in row["messages"]],
-                metadata=row["metadata"],
-                tools=row.get("tools"),
-            )
-            text = render_to_text(
-                sample,
-                tokenizer=self.tokenizer,
-                apply_chat_template_kwargs={**self.template_kwargs, "add_generation_prompt": True},
-            )
+            text = self.renderer.render_prompt(event)
         ids = self.tokenizer(text, add_special_tokens=False)["input_ids"]
         try:
             self.config.generation_budget(len(ids))
