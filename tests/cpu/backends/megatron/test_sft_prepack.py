@@ -162,8 +162,9 @@ def test_sft_train_prefetch_shutdown_is_idempotent():
     executor.shutdown.assert_called_once_with(wait=True, cancel_futures=True)
 
 
+@pytest.mark.parametrize("strategy", ["kk", "lpt"])
 @pytest.mark.parametrize("mixed_dtypes", [False, True])
-def test_sft_prepack_fetch_concatenates_ready_tq_shards(monkeypatch, mixed_dtypes):
+def test_sft_prepack_fetch_concatenates_ready_tq_shards(monkeypatch, mixed_dtypes, strategy):
     from tensordict import TensorDict
     from transfer_queue.metadata import BatchMeta
 
@@ -175,6 +176,7 @@ def test_sft_prepack_fetch_concatenates_ready_tq_shards(monkeypatch, mixed_dtype
     actor = object.__new__(actor_module.MegatronTrainRayActor)
     actor.args = Namespace(
         global_batch_size=8,
+        sft_dp_balance_strategy=strategy,
         loss_type="sft",
         sft_async_prepack=True,
         use_rollout_indexer_replay=False,
@@ -183,12 +185,13 @@ def test_sft_prepack_fetch_concatenates_ready_tq_shards(monkeypatch, mixed_dtype
     actor.data_system_client = MagicMock()
     client = actor.data_system_client
     client.async_get_partition_list = AsyncMock(return_value=partition_ids)
+    first, second = ([5], [6, 10, 11]) if strategy == "lpt" else ([5, 6], [10, 11])
     client.async_get_meta = AsyncMock(
         side_effect=[
-            BatchMeta([5, 6], [partition_ids[0]] * 2, field_schema={"loss_masks": {"dtype": torch.int32}}),
+            BatchMeta(first, [partition_ids[0]] * len(first), field_schema={"loss_masks": {"dtype": torch.int32}}),
             BatchMeta(
-                [10, 11],
-                [partition_ids[1]] * 2,
+                second,
+                [partition_ids[1]] * len(second),
                 field_schema={"loss_masks": {"dtype": torch.int64 if mixed_dtypes else torch.int32}},
             ),
         ]
@@ -228,7 +231,7 @@ def test_sft_prepack_fetch_concatenates_ready_tq_shards(monkeypatch, mixed_dtype
     assert [call["batch_size"] for call in calls] == [2, 2]
     assert all(call["sampling_config"]["dp_rank"] == 1 for call in calls)
     read_metas = [call.args[0] for call in client.async_get_data.await_args_list]
-    assert [meta.global_indexes for meta in read_metas] == ([[5, 6], [10, 11]] if mixed_dtypes else [[5, 6, 10, 11]])
+    assert [meta.global_indexes for meta in read_metas] == ([first, second] if mixed_dtypes else [first + second])
 
 
 def test_sft_prepack_fetch_waits_until_all_tq_shards_are_ready(monkeypatch):
