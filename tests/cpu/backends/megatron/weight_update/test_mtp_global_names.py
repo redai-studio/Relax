@@ -16,7 +16,10 @@ def common(monkeypatch):
     return module
 
 
-@pytest.mark.parametrize("inner_path", ["transformer_layer", "mtp_model_layer.layers.0"])
+@pytest.mark.parametrize(
+    "inner_path",
+    ["transformer_layer", "mtp_model_layer", "mtp_model_layer.layers.0", "mtp_model_layer.layers.1.inner_layer"],
+)
 @pytest.mark.parametrize("model_prefix", ["", "language_model."])
 @pytest.mark.parametrize("projection", ["linear_fc1", "linear_fc2"])
 def test_mtp_global_expert_names_preserve_all_ep_shards(common, monkeypatch, inner_path, model_prefix, projection):
@@ -45,7 +48,10 @@ def test_mtp_global_expert_names_preserve_all_ep_shards(common, monkeypatch, inn
         assert param is expected[name]
 
 
-@pytest.mark.parametrize("inner_path", ["transformer_layer", "mtp_model_layer.layers.0"])
+@pytest.mark.parametrize(
+    "inner_path",
+    ["transformer_layer", "mtp_model_layer", "mtp_model_layer.layers.0", "mtp_model_layer.layers.1.inner_layer"],
+)
 def test_mtp_non_expert_names_do_not_receive_ep_or_pp_offsets(common, monkeypatch, inner_path):
     monkeypatch.setattr(common.mpu, "get_expert_model_parallel_rank", lambda: 7)
     names = [

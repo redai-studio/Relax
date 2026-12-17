@@ -455,10 +455,12 @@ def _named_params_and_buffers_global(
 
                 # MTP layer indices start from 0
                 middle_path, layer_idx, rest = match.groups()
-                # GPT MTP uses transformer_layer; hybrid MTP (e.g. Qwen3.8)
-                # nests its transformer layer inside mtp_model_layer.layers.
+                # GPT MTP uses transformer_layer; GLM-5 uses mtp_model_layer;
+                # hybrid MTP (e.g. Qwen3.8 / DeepSeek-V4) nests layers inside
+                # mtp_model_layer.layers.<idx>[.inner_layer].
                 expert_pattern = (
-                    r"((?:transformer_layer|mtp_model_layer\.layers\.\d+)\.mlp\.experts\..+)\.weight(\d+)$"
+                    r"((?:transformer_layer|mtp_model_layer(?:\.layers\.\d+)?)(?:\.inner_layer)?"
+                    r"\.mlp\.experts\..+)\.weight(\d+)$"
                 )
                 match = re.match(expert_pattern, rest)
                 if not match:
