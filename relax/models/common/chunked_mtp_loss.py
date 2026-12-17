@@ -253,7 +253,9 @@ def _save_mtp_loss_to_tracker(
     cp_size=1,
     avg_group=None,
 ):
-    """Log MTP loss across the legacy and token-aware tracker APIs."""
+    """Log one zero-based MTP depth across legacy and token-aware trackers."""
+    if not 0 <= layer_number < config.mtp_num_layers:
+        raise ValueError(f"Invalid MTP layer index {layer_number} for {config.mtp_num_layers} layers")
     if avg_group is None:
         avg_group = parallel_state.get_data_parallel_group(with_context_parallel=True)
     denominator = num_tokens if global_num_tokens is None else global_num_tokens
@@ -263,11 +265,8 @@ def _save_mtp_loss_to_tracker(
     for key in ("_relax_mtp_loss_sum", "_relax_mtp_token_count"):
         if key not in tracker:
             tracker[key] = torch.zeros(config.mtp_num_layers, device=mtp_loss.device, dtype=torch.float32)
-    # ``layer_number`` is 1-based in the tracker protocol but the chunked loop
-    # below uses 0-based indices; accept either without an out-of-range write.
-    layer_index = layer_number if 0 <= layer_number < config.mtp_num_layers else layer_number - 1
-    tracker["_relax_mtp_loss_sum"][layer_index] += mtp_loss.detach().float().sum()
-    tracker["_relax_mtp_token_count"][layer_index] += num_tokens.detach().float()
+    tracker["_relax_mtp_loss_sum"][layer_number] += mtp_loss.detach().float().sum()
+    tracker["_relax_mtp_token_count"][layer_number] += num_tokens.detach().float()
     # Preserve the Qwen3.8 baseline's mean of per-microbatch raw CEs,
     # independently of the new runtime's token-weighted objective tracker.
     if (
@@ -279,7 +278,7 @@ def _save_mtp_loss_to_tracker(
         if key not in tracker:
             tracker[key] = mtp_loss.new_zeros(config.mtp_num_layers, dtype=torch.float32)
         raw_mean = mtp_loss.detach().float().sum() / num_tokens.detach().clamp(min=1)
-        tracker[key][layer_number - 1].add_(raw_mean)
+        tracker[key][layer_number].add_(raw_mean)
     if "num_tokens" in _MTP_TRACKER_PARAMETERS:
         mtp_loss_scale = config.mtp_loss_scaling_factor / config.mtp_num_layers
         kwargs = {

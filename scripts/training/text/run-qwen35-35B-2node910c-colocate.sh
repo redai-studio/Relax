@@ -271,7 +271,7 @@ if [[ ${DRY_RUN:-0} == 1 ]]; then
 fi
 LOG_DIR=${LOG_DIR:-$SAVE_DIR/logs}
 mkdir -p "$LOG_DIR"
-ray_args=(--address "${RAY_DASHBOARD_ADDRESS:-http://${HOST_IP}:8265}" --runtime-env-json "$runtime")
+ray_args=(--address "${RAY_DASHBOARD_ADDRESS:-http://${HOST_IP:-127.0.0.1}:8265}" --runtime-env-json "$runtime")
 if [[ ${RAY_NO_WAIT:-0} == 1 ]]; then ray_args+=(--no-wait); fi
 ray job submit "${ray_args[@]}" -- python3 -m relax.entrypoints.train "${TRAIN_ARGS[@]}" \
     2>&1 | tee "$LOG_DIR/$EXP_NAME-$(date +%Y%m%d-%H%M%S).log"
