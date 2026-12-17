@@ -97,6 +97,7 @@ def test_router_uses_sglang_v1_attention_dp_size(sglang_arguments_module, attn_d
 
     sglang_arguments_module.validate_args(args)
 
+    assert args.sglang_attn_dp_size == (1 if attn_dp_size is None else attn_dp_size)
     assert args.router_dp_aware is expected
 
 

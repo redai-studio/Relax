@@ -30,52 +30,6 @@ def is_glm5_next_audit_enabled() -> bool:
     return bool(Envs.RELAX_GLM5_SFT_AUDIT)
 
 
-def format_sft_producer_audit_digest(step: int, samples: Sequence[Any]) -> str | None:
-    """Build a compact per-step producer audit line when
-    RELAX_GLM5_SFT_AUDIT=1."""
-    if not is_glm5_next_audit_enabled():
-        return None
-    if not samples or not (hasattr(samples[0], "loss_mask") and hasattr(samples[0], "total_length")):
-        return None
-
-    import hashlib
-    import json
-
-    from relax.utils.sft_utils import align_loss_mask_for_sft
-
-    raw_source_ids = [getattr(s, "source_idx", None) for s in samples]
-    if all(idx is not None for idx in raw_source_ids):
-        source_ids = [int(idx) for idx in raw_source_ids]
-        source_ids_sha256 = hashlib.sha256(json.dumps(source_ids).encode()).hexdigest()
-        first_ids: list[Any] = source_ids[:4]
-        last_ids: list[Any] = source_ids[-2:]
-    else:
-        source_ids_sha256 = "unavailable"
-        first_ids = raw_source_ids[:4]
-        last_ids = raw_source_ids[-2:]
-
-    total_tokens = sum(int(s.total_length) for s in samples)
-    raw_mask_ones = 0
-    mask_len_mismatch = 0
-    per_sample_sup: list[int] = []
-    for sample in samples:
-        length_i = int(sample.total_length)
-        mask_t = torch.as_tensor(sample.loss_mask, dtype=torch.float32)
-        if mask_t.numel() != length_i:
-            mask_len_mismatch += 1
-        raw_mask_ones += int((mask_t > 0).sum().item())
-        aligned = align_loss_mask_for_sft(mask_t)
-        per_sample_sup.append(int((aligned[: max(length_i - 1, 0)] > 0).sum().item()))
-    shift_sup_tokens = sum(per_sample_sup)
-    zero_sup = sum(1 for count in per_sample_sup if count == 0)
-    return (
-        f"SFT producer step {step} digest: n={len(samples)} total_tokens={total_tokens} "
-        f"shift_sup_tokens={shift_sup_tokens} raw_mask_ones={raw_mask_ones} zero_sup={zero_sup} "
-        f"mask_len_mismatch={mask_len_mismatch} sup_min_max=({min(per_sample_sup)},{max(per_sample_sup)}) "
-        f"source_ids_sha256={source_ids_sha256} first_ids={first_ids} last_ids={last_ids}"
-    )
-
-
 def is_glm5_next(config: Any) -> bool:
     return getattr(config, "model_type", None) == "glm5_next"
 

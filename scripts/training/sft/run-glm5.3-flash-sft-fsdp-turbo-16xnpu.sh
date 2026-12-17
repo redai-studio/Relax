@@ -202,7 +202,7 @@ for opt_key in (
 print(json.dumps(runtime))
 PY
 )
-ray job submit ${RAY_NO_WAIT:+--no-wait} --address="http://${MASTER_ADDR}:8265" \
+ray job submit ${RAY_NO_WAIT:+--no-wait} --address="${RAY_ADDRESS:-http://${MASTER_ADDR}:8265}" \
     ${WORKING_DIR:+--working-dir "${WORKING_DIR}"} \
     --runtime-env-json="$RUNTIME_ENV_JSON" \
     -- python3 -m relax.entrypoints.train "${args[@]}"

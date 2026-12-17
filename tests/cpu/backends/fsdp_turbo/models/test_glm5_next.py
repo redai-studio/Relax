@@ -18,7 +18,6 @@ from relax.backends.fsdp_turbo.models.glm5_next import (
 )
 from relax.backends.fsdp_turbo.models.glm5_next import (
     build_glm5_next_optimizer_param_groups,
-    format_sft_producer_audit_digest,
     glm5_next_grad_norm_breakdown,
     is_glm5_next,
     is_glm5_next_audit_enabled,
@@ -28,6 +27,7 @@ from relax.backends.fsdp_turbo.models.glm5_next import (
     resolve_fsdp_turbo_optimizer_params,
 )
 from relax.backends.fsdp_turbo.models.glm5_next.adapter import _is_glm5_expert_param
+from relax.utils.sft_utils import format_sft_producer_audit_digest
 
 
 def test_is_glm5_next_and_layer_type_normalization() -> None:
@@ -431,11 +431,15 @@ def test_glm5_next_grad_norm_breakdown_separates_dense_and_expert_dtensors(tmp_p
 
 def test_glm5_next_audit_flag_defaults_off_and_gates_producer_digest(monkeypatch) -> None:
     import hashlib
+    import os
 
-    from relax.utils.env import Envs, known_env_names, validate_env
+    from relax.utils.env import OWNED_ENV_PREFIXES, Envs, known_env_names, validate_env
+
+    for name in list(os.environ):
+        if name.startswith(OWNED_ENV_PREFIXES):
+            monkeypatch.delenv(name, raising=False)
 
     assert "RELAX_GLM5_SFT_AUDIT" in known_env_names()
-    monkeypatch.delenv("RELAX_GLM5_SFT_AUDIT", raising=False)
     assert Envs.RELAX_GLM5_SFT_AUDIT is False
     assert not is_glm5_next_audit_enabled()
 

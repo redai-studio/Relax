@@ -41,9 +41,8 @@ distributed:
   expert_fully_shard_parallel_size: 1
   expert_data_parallel_size: 1
   fsdp_plan:
-    ignored_modules:
-      - model.visual
-      - model.visual.*
+    # Populated dynamically by _exclude_frozen_visual_from_fsdp when model.visual is fully frozen.
+    ignored_modules: []
     apply_modules:
       model.language_model.embed_tokens: {}
       model.language_model.layers.{*}: {}

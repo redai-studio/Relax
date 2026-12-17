@@ -624,24 +624,16 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             from .models.glm5_next import is_glm5_next_audit_enabled
 
             if is_glm5_next_audit_enabled():
-                from relax.utils.sft_utils import align_loss_mask_for_sft
+                from relax.utils.sft_utils import summarize_sft_loss_masks
 
-                local_total_tokens = sum(int(length) for length in rollout_data["total_lengths"])
-                local_raw_mask_ones = 0
-                local_shift_sup = 0
-                local_zero_sup = 0
-                local_mask_len_mismatch = 0
-                for total_length, mask in zip(rollout_data["total_lengths"], rollout_data["loss_masks"]):
-                    length_i = int(total_length)
-                    mask_t = torch.as_tensor(mask, dtype=torch.float32)
-                    if mask_t.numel() != length_i:
-                        local_mask_len_mismatch += 1
-                    local_raw_mask_ones += int((mask_t > 0).sum().item())
-                    aligned = align_loss_mask_for_sft(mask_t)
-                    sup = int((aligned[: max(length_i - 1, 0)] > 0).sum().item())
-                    local_shift_sup += sup
-                    if sup == 0:
-                        local_zero_sup += 1
+                (
+                    local_total_tokens,
+                    local_shift_sup,
+                    local_raw_mask_ones,
+                    local_zero_sup,
+                    local_mask_len_mismatch,
+                    _,
+                ) = summarize_sft_loss_masks(rollout_data["total_lengths"], rollout_data["loss_masks"])
                 diag_stats = torch.tensor(
                     [
                         local_total_tokens,

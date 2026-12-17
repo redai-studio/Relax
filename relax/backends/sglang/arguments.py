@@ -368,12 +368,14 @@ def validate_args(args):
         args.sglang_tp_size = args.rollout_num_gpus_per_engine
 
     if hasattr(args, "sglang_attn_dp_size"):
+        if args.sglang_attn_dp_size is None:
+            args.sglang_attn_dp_size = 1
         if args.sglang_dp_size != 1:
             raise ValueError(
                 "SGLang v1 weight updates require --sglang-dp-size 1. Use --sglang-attn-dp-size for "
                 "attention DP and let Relax launch separate engines for independent replicas."
             )
-        args.sglang_enable_dp_attention = (args.sglang_attn_dp_size or 1) > 1
+        args.sglang_enable_dp_attention = args.sglang_attn_dp_size > 1
     elif args.sglang_dp_size > 1:
         assert args.sglang_enable_dp_attention
 
@@ -426,5 +428,7 @@ def sglang_parse_args():
     args, _ = parser.parse_known_args()
     # Relax validates indexer replay before the SGLang validation pass.
     if hasattr(args, "sglang_attn_dp_size"):
-        args.sglang_enable_dp_attention = (args.sglang_attn_dp_size or 1) > 1
+        if args.sglang_attn_dp_size is None:
+            args.sglang_attn_dp_size = 1
+        args.sglang_enable_dp_attention = args.sglang_attn_dp_size > 1
     return args
