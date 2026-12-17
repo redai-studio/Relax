@@ -903,3 +903,7 @@ run:
 ```
 
 按actor完成的训练步推进采集，每步可包含多个微批。`ranks: null`采集全部全局rank，`ranks: []`不采集。`output_dir`相对于训练进程工作目录，也可以使用所有采集rank可写的绝对路径。开启`run.profile.enabled`后使用Turbo调度，旧的`RELAX_PROFILE_MB`微批调试路径停用。
+
+显存快照按从 0 开始的 `rollout_id` 计步，覆盖训练微批、优化器更新、本步同步执行的 checkpoint 保存和权重同步，在评估前结束。后台异步写入在本步返回后发生的异常不在采集范围内。
+
+AdamWSwap 的 `prefetch_states_at_backward` 建议指定唯一模块名。若匹配多个模块，actor 会告警并沿用遍历时的首个匹配项。该模块可能在反向较晚时才执行，缩短预取与计算重叠的时间。

@@ -302,11 +302,18 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             from fsdp_turbo.utils.str_match import module_name_match
 
             for name, module in self.turbo.model.named_modules():
-                if module_name_match(pattern, name):
-                    module.register_full_backward_pre_hook(self._prefetch_optimizer_states)
-                    self._prefetch_module = name
+                if not module_name_match(pattern, name):
+                    continue
+                if self._prefetch_module is not None:
+                    logger.warning(
+                        f"Optimizer prefetch pattern {pattern!r} matches multiple modules. "
+                        f"Only {self._prefetch_module!r} will trigger prefetch. "
+                        "Use a unique module name to control backward overlap."
+                    )
                     break
-            else:
+                module.register_full_backward_pre_hook(self._prefetch_optimizer_states)
+                self._prefetch_module = name
+            if self._prefetch_module is None:
                 logger.warning(f"Optimizer state prefetch trigger did not match {pattern!r}")
         hook_optimizer_step(self.turbo, self.optimizer)
         total_steps = (
@@ -622,7 +629,6 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         Timer().end("actor_train")
 
         is_train_done = (rollout_id + 1) == self.args.num_rollout
-        self._turbo_memory_snapshot.finish_step(rollout_id)
         self._turbo_profiler.finish_step(last_step=is_train_done)
 
         # Token-mean SFT loss has already been reduced across unique data ranks.
@@ -647,6 +653,8 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         if self.rollout_manager is not None and not self.args.debug_train_only:
             self.update_weights()
 
+        # Keep synchronous checkpoint and weight-sync OOMs inside the snapshot window.
+        self._turbo_memory_snapshot.finish_step(rollout_id)
         evaluation_step = evaluation_step_for_rollout(self.args, rollout_id)
         if is_sft_mode(self.args) and should_run_sft_eval(self.args, evaluation_step):
             self._run_sft_eval(rollout_id, evaluation_step)

@@ -23,9 +23,16 @@ def test_shared_storage_survives_two_rollouts():
 
 def test_empty_rollout_keeps_training_storage_offloaded(monkeypatch):
     from relax.backends.fsdp_turbo import actor
+    from relax.backends.fsdp_turbo.memory_snapshot import TurboTrainMemorySnapshot
+    from relax.backends.fsdp_turbo.profiling import TurboTrainProfiler
 
     trainer = actor.FSDPTurboTrainRayActor.__new__(actor.FSDPTurboTrainRayActor)
-    trainer.args = SimpleNamespace(debug_train_only=False, global_batch_size=1, loss_type="policy_loss")
+    trainer.args = SimpleNamespace(debug_train_only=False, num_rollout=1, global_batch_size=1, loss_type="policy_loss")
+    trainer._manual_gc = None
+    trainer._turbo_profiler = TurboTrainProfiler(SimpleNamespace(enabled=False))
+    trainer._turbo_memory_snapshot = TurboTrainMemorySnapshot(
+        SimpleNamespace(enable=False, mem_info=False, end_step=None), "."
+    )
     trainer._dp_size = 1
     trainer._phase_offload = True
     trainer._model_backup = HostBackups()

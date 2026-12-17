@@ -32,6 +32,15 @@ def _json_value(value: Any) -> Any:
     return str(value)
 
 
+def _optimizer_checkpoint_policy(args):
+    from .checkpoint_publication import checkpoint_saving_enabled
+
+    save = checkpoint_saving_enabled(args) and not args.no_save_optim
+    # Even when requested, a checkpoint may not contain optimizer state.
+    load = False if args.load is None or args.no_load_optim else None
+    return save, load
+
+
 def log_runtime_config(actor: FSDPTurboTrainRayActor, scheduler_steps: int, warmup_steps: float) -> None:
     """Log every backend field after checkpoint restore, with the source of
     each reported value."""
@@ -126,15 +135,18 @@ def log_runtime_config(actor: FSDPTurboTrainRayActor, scheduler_steps: int, warm
     record(
         "runtime.memory_snapshot_step_unit",
         "zero-based rollout_id",
-        "one step includes all microbatches and optimizer",
+        "one step includes all microbatches, optimizer, checkpoint save and weight sync",
     )
     record("checkpoint.strict", None, "Relax checkpoint loader selects its restore policy")
+    save_optim, load_optim = _optimizer_checkpoint_policy(args)
+    record("checkpoint.save_optim", save_optim, "Relax checkpoint schedule and --no-save-optim")
     record(
-        "checkpoint.save_optim",
-        args.save is not None and args.save_interval is not None,
-        "Relax scheduled checkpoint writer includes optimizer",
+        "checkpoint.load_optim",
+        load_optim,
+        "no resume or --no-load-optim"
+        if load_optim is False
+        else "depends on optimizer state in the resume checkpoint",
     )
-    record("checkpoint.load_optim", None, "depends on optimizer state in the resume checkpoint")
 
     if args.loss_type == "sft":
         for path, name in {
