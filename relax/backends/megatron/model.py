@@ -60,6 +60,7 @@ from relax.utils.straggler import note_microbatch_tokens, straggler_timers
 from relax.utils.timer import Timer, timer
 from relax.utils.tracing.train import record_optimizer_result as record_rl_optimizer_result
 from relax.utils.tracing.train import trace_model_train
+from relax.utils.train_infer_bitwise import uses_qwen4_policy_head
 from relax.utils.training.metadata_metrics import (
     METADATA_GROUP_FIELD,
     align_metadata_step_metrics,
@@ -1243,16 +1244,16 @@ def forward_only(
         }
         if batch.get("padding_mask") is not None:
             forward_kwargs["padding_mask"] = batch["padding_mask"]
-        # The Qwen4 shared scorer upcasts only its response scoring blocks.
-        if getattr(args, "_qwen4_shared_policy_scores", False) and (args.bf16 or args.fp16):
-            forward_kwargs["fp32_output"] = False
-        if getattr(args, "_qwen4_shared_policy_scores", False):
+        # Qwen4 upcasts only the response scoring blocks.
+        if uses_qwen4_policy_head(args):
             from relax.models.qwen4.policy_scores import attach_response_only_head, uses_chunked_response_head
 
+            if args.bf16 or args.fp16:
+                forward_kwargs["fp32_output"] = False
             attach_response_only_head(args, batch, forward_kwargs)
         response_head = f is get_log_probs_and_entropy and (
             _use_score_centering_response_head(args)
-            or (getattr(args, "_qwen4_shared_policy_scores", False) and uses_chunked_response_head(args))
+            or (uses_qwen4_policy_head(args) and uses_chunked_response_head(args))
         )
         score = f
         if response_head:
@@ -1499,11 +1500,11 @@ def train_one_step(
     """
     args = get_args()
     # Validate before combined-1F1B can bypass the ordinary model forward.
-    if getattr(args, "_qwen4_shared_policy_scores", False):
+    if uses_qwen4_policy_head(args):
         from relax.models.qwen4.policy_scores import uses_chunked_response_head
 
     response_head = _use_score_centering_response_head(args) or (
-        getattr(args, "_qwen4_shared_policy_scores", False) and uses_chunked_response_head(args)
+        uses_qwen4_policy_head(args) and uses_chunked_response_head(args)
     )
     from relax.distributed.replay_manager import replay_data_manager, rollout_kinds
     from relax.distributed.replay_manager.backend.megatron import RoutingReplay
@@ -1694,12 +1695,12 @@ def train_one_step(
 
             # These scorers upcast response blocks internally.
             if (
-                getattr(args, "_qwen4_shared_policy_scores", False)
+                uses_qwen4_policy_head(args)
                 or (args.loss_type == "policy_loss" and args.advantage_estimator == "score_centering")
             ) and (args.bf16 or args.fp16):
                 forward_kwargs["fp32_output"] = False
 
-            if getattr(args, "_qwen4_shared_policy_scores", False):
+            if uses_qwen4_policy_head(args):
                 from relax.models.qwen4.policy_scores import attach_response_only_head
 
                 attach_response_only_head(args, batch, forward_kwargs)

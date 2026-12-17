@@ -10,6 +10,7 @@ from typing import Any
 import torch
 from torch import Tensor
 
+from relax.utils.train_infer_bitwise import uses_qwen4_policy_head
 from relax.utils.training.ppo_utils import _get_vocab_parallel_rank_size
 
 
@@ -136,7 +137,7 @@ def uses_response_only_head(args: Namespace) -> bool:
 
 
 def uses_chunked_response_head(args: Namespace) -> bool:
-    if not getattr(args, "_qwen4_shared_policy_scores", False) or not uses_response_only_head(args):
+    if not uses_qwen4_policy_head(args) or not uses_response_only_head(args):
         return False
     for option in ("use_mup", "overlap_grad_reduce", "defer_embedding_wgrad_compute"):
         if getattr(args, option, False):

@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Resolve the Qwen4 numerical contract before worker startup."""
+"""Resolve Qwen4 packing and numerical contracts before worker startup."""
 
 from argparse import Namespace
 
@@ -18,6 +18,53 @@ QWEN4_ROLLOUT_ENV = {
     "RELAX_QWEN38_FP32_ROUTER": "1",
     "SGLANG_QSA_DETERMINISTIC_TOPK": "1",
 }
+
+
+def configure_qwen4_cp2_singleton(args: Namespace) -> bool:
+    """Qualify an over-budget document without increasing the pack target."""
+    if (
+        args.train_backend != "megatron"
+        or getattr(args, "context_parallel_size", 1) != 2
+        or args.qkv_format != "thd"
+        or args.allgather_cp
+    ):
+        return False
+    if getattr(args, "train_infer_bitwise", False):
+        # The shared provider reserves its own fixed-capacity dispatch buffers.
+        return True
+
+    # Native dispatch sizes its workspace independently of the pack budget.
+    # Bound the vocabulary projection on both forwards to fit the larger document.
+    if (
+        getattr(args, "batch_invariant_mode", False)
+        or args.megatron_to_hf_mode != "bridge"
+        or getattr(args, "custom_model_provider_path", None)
+        or args.custom_config_path
+        or args.tensor_model_parallel_size != 1
+        or args.pipeline_model_parallel_size != 1
+        or args.linear_cp_mode != "headwise"
+        or not args.bf16
+        or args.enable_mtp_training
+        or args.advantage_estimator != "grpo"
+        or args.loss_type != "policy_loss"
+        or args.use_opd
+        or getattr(args, "qsa_indexer_loss_coeff", 0) != 0
+        or args.log_probs_chunk_size <= 0
+        or args.rollout_max_context_len > args.seq_length
+        or args.rollout_max_context_len > args.log_probs_max_tokens_per_gpu * args.context_parallel_size
+    ):
+        return False
+    from relax.utils.misc import get_hf_config
+
+    if get_hf_config(args.hf_checkpoint).model_type != "qwen4_moe":
+        return False
+    args._qwen4_native_response_head = True
+    return True
+
+
+def uses_qwen4_policy_head(args: Namespace) -> bool:
+    """Head layout is independent of the provider's policy-score backend."""
+    return getattr(args, "_qwen4_native_response_head", False) or getattr(args, "_qwen4_shared_policy_scores", False)
 
 
 def configure_train_infer_bitwise(args: Namespace) -> None:

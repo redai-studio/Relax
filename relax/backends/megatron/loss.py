@@ -31,6 +31,7 @@ from relax.utils.opd.opd_utils import (
 )
 from relax.utils.replay import capture_hooks
 from relax.utils.tracing.advantage import record_deferred_advantage_results
+from relax.utils.train_infer_bitwise import uses_qwen4_policy_head
 from relax.utils.training.dataset_metrics import dataset_loss_sums, finalize_dataset_loss_metrics
 from relax.utils.training.fused_ce import ce_implementation, te_cross_entropy
 from relax.utils.training.metadata_metrics import (
@@ -145,11 +146,7 @@ def get_responses(
     raw_score_centering = (
         not apply_temperature and algorithm is not None and algorithm.policy_loss_fn == "score_centering"
     )
-    if (
-        raw_score_centering
-        or (is_sft_mode(args) and args.sft_chunked_logits)
-        or getattr(args, "_qwen4_shared_policy_scores", False)
-    ):
+    if raw_score_centering or (is_sft_mode(args) and args.sft_chunked_logits) or uses_qwen4_policy_head(args):
         assert logits.dtype in (torch.float32, torch.bfloat16, torch.float16), f"{logits.dtype}"
     else:
         assert logits.dtype == torch.float32, f"{logits.dtype}"
@@ -165,7 +162,7 @@ def get_responses(
 
     cp_size = dynamic_cp_size if dynamic_cp_size is not None else mpu.get_context_parallel_world_size()
     if response_only_logits:
-        if not getattr(args, "_qwen4_shared_policy_scores", False) or cp_size not in (1, 2) or qkv_format != "thd":
+        if not uses_qwen4_policy_head(args) or cp_size not in (1, 2) or qkv_format != "thd":
             raise ValueError("Compact response logits require Qwen4 THD CP1 or CP2")
         if cp_size > 1 and args.allgather_cp and not cp_output_is_zigzag:
             raise ValueError("Compact response logits require native zigzag CP ownership")
@@ -289,8 +286,8 @@ def get_responses(
         ):
             logits_chunk = logits_chunk.float() / args.rollout_temperature
 
-        if getattr(args, "_qwen4_shared_policy_scores", False) and logits_chunk.size(0) == 0:
-            # The empty-response path bypasses the FP32 shared scorer.
+        if uses_qwen4_policy_head(args) and logits_chunk.size(0) == 0:
+            # Empty responses bypass the FP32 scorer.
             logits_chunk = logits_chunk.float()
 
         yield logits_chunk, tokens_chunk
@@ -568,9 +565,7 @@ def get_log_probs_and_entropy(
             dynamic_cp_size=dynamic_cp_size,
             dynamic_cp_rank=dynamic_cp_rank,
         )
-    qwen4_chunked_head = (
-        lm_head_forward is not None and response_only_logits and getattr(args, "_qwen4_shared_policy_scores", False)
-    )
+    qwen4_chunked_head = lm_head_forward is not None and response_only_logits and uses_qwen4_policy_head(args)
     if lm_head_forward is not None and not is_score_centering and not qwen4_chunked_head:
         assert not with_entropy and not with_topk, (
             "lm_head_forward chunked path doesn't materialize full vocab — entropy/topk unavailable."
@@ -2019,8 +2014,7 @@ def _compute_loss_and_metrics(
         match args.loss_type:
             case "policy_loss":
                 if lm_head_forward is not None and (
-                    args.advantage_estimator == "score_centering"
-                    or getattr(args, "_qwen4_shared_policy_scores", False)
+                    args.advantage_estimator == "score_centering" or uses_qwen4_policy_head(args)
                 ):
                     # Each bounded head projection and score calculation share a checkpoint.
                     return policy_loss_function(
@@ -2047,7 +2041,7 @@ def _compute_loss_and_metrics(
                 func = sft_loss_function
             case "custom_loss":
                 func = load_function(args.custom_loss_function_path)
-                if lm_head_forward is not None and getattr(args, "_qwen4_shared_policy_scores", False):
+                if lm_head_forward is not None and uses_qwen4_policy_head(args):
                     return func(args, batch, logits, sum_of_sample_mean, lm_head_forward=lm_head_forward)
             case _:
                 raise ValueError(f"Unknown loss type: {args.loss_type}")

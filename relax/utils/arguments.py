@@ -4847,19 +4847,12 @@ def relax_validate_args(args):
         if max_ctx_len is not None:
             cp_size = getattr(args, "context_parallel_size", 1)
             token_budget = args.max_tokens_per_gpu * cp_size
-            # Qwen4 bitwise CP2 has a capacity-safe packer and reserves dispatch
-            # space for a full-context singleton independently of the pack budget.
-            allow_oversized_singleton = (
-                getattr(args, "train_infer_bitwise", False)
-                and args.train_backend == "megatron"
-                and cp_size == 2
-                and args.qkv_format == "thd"
-                and not args.allgather_cp
-            )
+            from relax.utils.train_infer_bitwise import configure_qwen4_cp2_singleton
+
             if (
                 token_budget < max_ctx_len
                 and not getattr(args, "dynamic_context_parallel", False)
-                and not allow_oversized_singleton
+                and not configure_qwen4_cp2_singleton(args)
             ):
                 raise ValueError(
                     f"max_tokens_per_gpu * context_parallel_size ({args.max_tokens_per_gpu} * {cp_size} = "
