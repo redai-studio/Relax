@@ -121,6 +121,7 @@ METRICS_ARGS=(
 
 # CI exercises rollout and weight sync without writing training checkpoints.
 mkdir -p "${SCRIPT_DIR}/log"
+{ set +x; } 2>/dev/null
 ray job submit ${RAY_NO_WAIT:+--no-wait} \
    --address="http://127.0.0.1:8265" \
    ${WORKING_DIR:+--working-dir "${WORKING_DIR}"} \

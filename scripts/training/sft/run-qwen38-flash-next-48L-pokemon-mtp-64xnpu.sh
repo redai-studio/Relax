@@ -620,7 +620,8 @@ ACTOR_DIES=$(( NPU_COUNT * NODE_COUNT ))
 # PLE whole-sequence layout were validated at CP2 on the 8L recipe (MTP loss
 # matches CP1 within 4e-4); the QSA forward switches to its 32x32 tile under CP.
 
-# Set the Qwen3.8 training defaults and apply launch overrides.
+# Runtime JSON can carry caller credentials through to Ray submission.
+{ set +x; } 2>/dev/null
 TRAIN_ENV_JSON="$(python3 - "${RUNTIME_ENV_JSON:-}" <<'PY'
 import json
 import os

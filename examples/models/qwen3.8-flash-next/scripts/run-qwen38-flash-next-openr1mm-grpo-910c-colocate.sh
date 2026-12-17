@@ -233,6 +233,7 @@ TRAIN_ARGS=(
     "${SGLANG_ARGS[@]}" "${MISC_ARGS[@]}" "${EXTRA_ARGS[@]}"
 )
 
+{ set +x; } 2>/dev/null
 if [[ ${DRY_RUN:-0} != 1 && $mode == multinode ]]; then
     : "${MASTER_ADDR:?platform head hostname required}" "${POD_NAME:?platform pod name required}" "${HOST_IP:?pod IP required}"
     user_runtime=${RUNTIME_ENV_JSON:-'{}'}
