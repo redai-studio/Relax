@@ -86,6 +86,7 @@ from .checkpoint import (
     load_checkpoint,
     save_checkpoint,
 )
+from .compat import get_post_model_hooks
 from .conditional_branch_sync import disable_frozen_conditional_branch_sync
 from .cp_utils import needs_unsplit_forward
 from .data import ROLLOUT_MINI_GLOBAL_SAMPLE_COUNTS_KEY, DataIterator, get_batch
@@ -713,16 +714,8 @@ def setup_model_and_optimizer(
             wrap_with_ddp=wrap_with_ddp,
             **model_kwargs,
         )
-        # MegaMoE is an opt-in MSB feature.  Apply its model hook here as well as
-        # through the feature manager: the target Relax imports get_model before
-        # the AutoBridge lazy feature activation runs, so the feature patch may
-        # otherwise be attached to the module attribute after this local binding.
-        try:
-            from mindspeed_bridge.features.megatron.common.megamoe import maybe_install_megamoe
-        except ImportError:
-            pass
-        else:
-            maybe_install_megamoe(model)
+        for hook in get_post_model_hooks():
+            hook(model)
     synchronize_unsplit_forward(args)
     finalize_lora_models([_unwrap_module(chunk) for chunk in model], args)
     if args.enable_mtp_training and args.sft_chunked_logits:

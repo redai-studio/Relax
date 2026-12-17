@@ -34,6 +34,23 @@ def load_megatron_adaptor() -> Callable[[Namespace], None] | None:
     return None
 
 
+def get_post_model_hooks() -> tuple[Callable[[list[Any]], None], ...]:
+    """Resolve opt-in hooks after Bridge builds the model."""
+    from relax.utils.device import is_npu_available
+    from relax.utils.env import Envs
+
+    if not is_npu_available or not Envs.QWEN38_MEGA_MOE:
+        return ()
+
+    # The feature manager can wrap get_model after Relax has bound it. The
+    # Bridge installer also handles models already patched by that wrapper.
+    try:
+        from mindspeed_bridge.features.megatron.common.megamoe import maybe_install_megamoe
+    except ImportError as exc:
+        raise RuntimeError("QWEN38_MEGA_MOE=1 requires MindSpeed-Bridge with MegaMoE support") from exc
+    return (maybe_install_megamoe,)
+
+
 def patch_te_optimizer_remainder_initialization() -> bool:
     """Keep native FP32 masters when MCore requests BF16 remainder storage."""
     import torch
