@@ -45,6 +45,17 @@ def monkey_patch_torch_dist(args: Namespace | None = None):
     dist.old_new_group = old_new_group
     use_reloadable_groups = True if args is None else args.offload_train
 
+    keep_hccl = (
+        use_reloadable_groups
+        and getattr(args, "colocate", False)
+        and getattr(args, "selective_offload", False)
+        and os.getenv("RELAX_NPU_KEEP_PROCESS_GROUPS", "1") == "1"
+        and device_utils.is_npu_available
+        and device_utils.get_dist_backend() == "hccl"
+    )
+    if keep_hccl:
+        logger.info("Resident HCCL process groups enabled in pid %d", pid)
+
     def new_group(*args, **kwargs):
         group = old_new_group(*args, **kwargs)
         # Resident training never destroys/reloads groups. Keep the registered
@@ -67,7 +78,9 @@ def monkey_patch_torch_dist(args: Namespace | None = None):
         if len(ranks) == 1:
             return group
 
+        backend = args[2] if len(args) >= 3 else kwargs.get("backend")
         group = ReloadableProcessGroup(group, ranks)
+        group._keep_hccl_resident = keep_hccl and backend in (None, "hccl")
         return group
 
     dist.new_group = new_group
@@ -160,6 +173,7 @@ class ReloadableProcessGroup(torch.distributed.ProcessGroup):
             size=dist.get_world_size(group),
         )
         self.group = group
+        self._keep_hccl_resident = False
         self.group_info = {
             "ranks": ranks,
         }
@@ -176,7 +190,9 @@ class ReloadableProcessGroup(torch.distributed.ProcessGroup):
         pid = os.getpid()
         destroyed_count = 0
         for reloadable_group in ReloadableProcessGroup.GROUPS.get(pid, []):
-            if not force and getattr(reloadable_group, "_keep_alive_for_weight_sync", False):
+            if not force and (
+                reloadable_group._keep_hccl_resident or getattr(reloadable_group, "_keep_alive_for_weight_sync", False)
+            ):
                 continue
             if force:
                 reloadable_group._keep_alive_for_weight_sync = False
