@@ -866,3 +866,21 @@ index d9d2258..17a7e5a 100755
 +        hidden_states = MTPLossAutoScaler.apply(hidden_states, mtp_loss_normalized)
 
      return hidden_states
+diff --git a/megatron/training/arguments.py b/megatron/training/arguments.py
+index 18cb5ef..0e15d79 100644
+--- a/megatron/training/arguments.py
++++ b/megatron/training/arguments.py
+@@ -1629,4 +1629,13 @@ def validate_args(args, defaults={}):
+     if not args.async_save:
+         args.async_strategy = "mcore"
++    elif args.ckpt_format == "torch_dist" and args.async_strategy == "nvrx":
++        from megatron.core.dist_checkpointing.strategies.nvrx import has_nvrx_async_support
++
++        if not has_nvrx_async_support():
++            warn_rank_0(
++                "NVRx async checkpoint support is unavailable. "
++                "Falling back to --async-strategy mcore for torch_dist."
++            )
++            args.async_strategy = "mcore"
+
+     # Inference args
