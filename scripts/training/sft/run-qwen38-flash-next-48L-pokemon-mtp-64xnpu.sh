@@ -179,9 +179,8 @@ if [ -z "${RELAX_ENTRYPOINT_MODE:-}" ]; then
     source "${SCRIPT_DIR}/../../entrypoint/local-npu-multinode.sh"
 fi
 source "${MODEL_CONFIG_DIR}/qwen38-flash-next.sh"
-# The reference selects global_aux_loss for the router. --moe-aux-loss-coeff is
-# 0 in the model config, so this only names the (disabled) auxiliary term.
-MODEL_ARGS+=(--moe-router-load-balancing-type global_aux_loss)
+# Keep global_aux_loss routing but disable the shared model's auxiliary loss for SFT.
+MODEL_ARGS+=(--moe-aux-loss-coeff 0)
 
 PROJECT_NAME="${PROJECT_NAME:=Relax/sft/pokemon}"
 EXP_NAME="${EXP_NAME:-qwen38-flash-next-48L-mtp-sft-pokemon-npu64}"
