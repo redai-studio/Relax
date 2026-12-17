@@ -9,9 +9,11 @@ FP32 master weights cast to the engine dtype before the gather (with chunk
 sizing counting the cast bytes, not the master bytes), frozen parameters
 dropped only when every rank agrees, and PLE tables never entering the dense
 stream - plus the fused-expert name contract, the offload retention gate that
-keeps the frozen-weight skip off unless the engines provably keep their weights
-across offload cycles, the per-slot expert packet routing, the pre-gather
-preparation-error exchange, and the per-stream timing accumulator.
+keeps the frozen-weight skip off unless the engines provably keep their
+weights across offload cycles, the per-slot padding of expert packets, the
+pre-gather preparation-error exchange, and the per-stream timing
+accumulator. The expert stream's coverage partition has its own suite in
+``test_expert_sync_partition.py``.
 """
 
 from __future__ import annotations
@@ -308,42 +310,6 @@ def test_dense_rounds_skip_frozen_weights_while_the_engine_retains_them():
     assert [name for chunk in round2 for name, _ in chunk] == ["layers.self_attn.q_proj.weight"]
 
 
-def test_expert_packets_fan_out_to_every_slot_when_train_ep_shards():
-    # Two-GPU layout with train EP=2 and engine TP=2/EP=1: every worker
-    # deserializes only its own slot and needs every expert, so both EP
-    # groups' per-slot buckets must reach both slots. Bucket-major routing
-    # (the old assembly) delivers rank r's bucket only to slot r and leaves
-    # the other half of each worker's experts stale.
-    rank0 = [["r0.b0.s0", "r0.b0.s1"], ["r0.b1.s0", "r0.b1.s1"]]
-    rank1 = [["r1.b0.s0", "r1.b0.s1"]]
-
-    packets, keepalive = wu._assemble_per_rank_packets([rank0, rank1], True, torch.device("cpu"))
-
-    assert packets == [
-        ["r0.b0.s0", "r0.b0.s1"],
-        ["r0.b1.s0", "r0.b1.s1"],
-        ["r1.b0.s0", "r1.b0.s1"],
-    ]
-    for slot in range(2):
-        received = [packet[slot] for packet in packets]
-        assert any(name.startswith("r0.") for name in received)
-        assert any(name.startswith("r1.") for name in received)
-    assert keepalive == []
-
-
-def test_expert_packets_keep_per_slot_routing_for_identical_replicas():
-    # Train EP=1: every rank contributes identical full-expert buckets, so
-    # each slot's stream already covers the whole expert set and bucket-major
-    # routing stays correct without the fan-out volume.
-    rank0 = ["r0.b0", "r0.b1"]
-    rank1 = ["r1.b0", "r1.b1"]
-
-    packets, keepalive = wu._assemble_per_rank_packets([rank0, rank1], False, torch.device("cpu"))
-
-    assert packets == [["r0.b0", "r1.b0"], ["r0.b1", "r1.b1"]]
-    assert keepalive == []
-
-
 def test_per_rank_packets_pad_short_slots_with_live_empty_buckets(monkeypatch):
     # A rank that contributed no bucket in this window still occupies a
     # packet slot; the padding must be an empty serialized bucket whose
@@ -351,43 +317,12 @@ def test_per_rank_packets_pad_short_slots_with_live_empty_buckets(monkeypatch):
     # per-call fake serializer keeps the reuse contract honest: a MagicMock
     # stub returns the same object on every call and would pass the reuse
     # assertions even if every slot re-serialized the empty tensor.
+    flat_tensor = torch.arange(8, dtype=torch.float32)
     serialized = []
 
     def fake_serialize(data):
         serialized.append(data)
-        return f"empty-{len(serialized)}"
-
-    monkeypatch.setattr(wu, "_serialize_payload", fake_serialize)
-    rank0 = ["r0.b0", "r0.b1"]
-    rank1 = []
-
-    packets, keepalive = wu._assemble_per_rank_packets([rank0, rank1], False, torch.device("cpu"))
-
-    assert [packet[0] for packet in packets] == ["r0.b0", "r0.b1"]
-    assert packets[0][1] == packets[1][1] == "empty-1"
-    assert len(serialized) == 1
-    assert len(keepalive) == 1 and keepalive[0]["flattened_tensor"].dtype == torch.uint8
-
-
-def test_broadcast_expert_buckets_copy_to_host_before_per_slot_serialization(monkeypatch):
-    # Broadcast hands serializations of the same flattened tensor to every
-    # engine slot; serializing the device tensor per slot instead leaks NPU
-    # IPC handles (a handle opened by multiple slots never releases the
-    # sender's storage), so the stream must flatten once, copy into a
-    # pinned host buffer, and serialize that copy for each slot.
-    flat_tensor = torch.arange(8, dtype=torch.float32)
-    host_copies = []
-    real_empty = torch.empty
-
-    def fake_empty(*args, **kwargs):
-        if kwargs.get("pin_memory"):
-            # CPU-only environments have no pinned allocator; record the
-            # request and allocate plain host storage instead.
-            kwargs["pin_memory"] = False
-            tensor = real_empty(*args, **kwargs)
-            host_copies.append(tensor)
-            return tensor
-        return real_empty(*args, **kwargs)
+        return f"payload-{len(serialized)}"
 
     class _FakeBucket:
         supports_multi_dtypes = False
@@ -401,16 +336,11 @@ def test_broadcast_expert_buckets_copy_to_host_before_per_slot_serialization(mon
         def get_metadata(self):
             return []
 
-    serialized = []
-
-    def fake_serialize(tensor_data):
-        serialized.append(tensor_data["flattened_tensor"])
-        return f"payload-{len(serialized)}"
-
     def fake_gather(payload, object_gather_list=None, dst=None, group=None):
-        object_gather_list[:] = [payload] * len(object_gather_list)
+        # Rank 0 contributed one bucket; the rank-1 slot stayed empty this
+        # window.
+        object_gather_list[:] = [list(payload), []]
 
-    monkeypatch.setattr(torch, "empty", fake_empty)
     monkeypatch.setattr(wu, "FlattenedTensorBucket", _FakeBucket)
     monkeypatch.setattr(wu, "_serialize_payload", fake_serialize)
     monkeypatch.setattr(wu, "raise_if_any_rank_failed", lambda error, group, message: None)
@@ -421,74 +351,16 @@ def test_broadcast_expert_buckets_copy_to_host_before_per_slot_serialization(mon
     updater._ipc_engine, updater._ipc_gather_group, updater._ipc_gather_src = object(), object(), 0
 
     packets, keepalive = updater._prepare_chunk_for_engine(
-        [("model.experts.0.weight", flat_tensor)], torch.device("cpu"), stage="expert", broadcast=True
+        [("model.experts.0.weight", flat_tensor)], torch.device("cpu"), stage="expert"
     )
 
-    assert len(host_copies) == 1
-    assert serialized == [host_copies[0], host_copies[0]]
-    assert all(tensor is not flat_tensor for tensor in serialized)
-    # One gathered bucket per simulated group rank, each carrying its own
-    # serialization for both engine slots.
-    assert packets == [["payload-1", "payload-2"], ["payload-1", "payload-2"]]
-    assert keepalive[0]["flattened_tensor"] is host_copies[0]
-
-
-def test_expert_ipc_coverage_rejects_groups_missing_ep_shards(monkeypatch):
-    # The IPC gather only spans this rank's engine group; with train EP=4
-    # sharded across two engines the group's ranks cover two EP coordinates,
-    # so the broadcast fan-out would replay half the expert set. The
-    # validation must fail the run instead of letting both engines keep the
-    # shards outside their group stale.
-    info = wu._ExpertShardInfo(ep_dim=3, num_local=4, gid_start=0, ep_size=4)
-    starts = [0, 4]
-
-    monkeypatch.setattr(wu.dist, "get_world_size", lambda group=None: len(starts))
-    monkeypatch.setattr(
-        wu.dist,
-        "all_gather_object",
-        lambda gather_list, obj, group=None: gather_list.__setitem__(slice(None), list(starts)),
-    )
-    updater = _updater({})
-    updater._ipc_engine, updater._ipc_gather_group = object(), object()
-
-    with pytest.raises(RuntimeError, match="span all 4 training EP shards"):
-        updater._validate_expert_ipc_coverage(info)
-
-
-def test_expert_ipc_coverage_skips_ranks_without_an_engine_group(monkeypatch):
-    # Placeholder engine slots (fsdp_turbo --sglang-config) and GenRM
-    # colocation leave some training ranks outside every engine IPC group;
-    # passing that None into the collectives would target the WORLD group
-    # and deadlock the first expert round. Those ranks must skip the check -
-    # a short group still fails them through the per-chunk error check.
-    def fail(*args, **kwargs):
-        raise AssertionError("ranks without an engine group must not enter the collectives")
-
-    monkeypatch.setattr(wu.dist, "get_world_size", fail)
-    monkeypatch.setattr(wu.dist, "all_gather_object", fail)
-    updater = _updater({})
-    assert updater._ipc_gather_group is None and updater._ipc_engine is None
-    info = wu._ExpertShardInfo(ep_dim=3, num_local=4, gid_start=0, ep_size=4)
-
-    updater._validate_expert_ipc_coverage(info)
-
-
-def test_expert_ipc_coverage_accepts_groups_spanning_the_ep_mesh(monkeypatch):
-    # Four distinct gid_starts for ep_size=4 - mesh coordinates replicated
-    # across DP ranks dedupe to one - cover the full mesh and pass.
-    info = wu._ExpertShardInfo(ep_dim=3, num_local=4, gid_start=8, ep_size=4)
-    starts = [0, 4, 8, 12]
-
-    monkeypatch.setattr(wu.dist, "get_world_size", lambda group=None: len(starts))
-    monkeypatch.setattr(
-        wu.dist,
-        "all_gather_object",
-        lambda gather_list, obj, group=None: gather_list.__setitem__(slice(None), list(starts)),
-    )
-    updater = _updater({})
-    updater._ipc_engine, updater._ipc_gather_group = object(), object()
-
-    updater._validate_expert_ipc_coverage(info)
+    assert packets == [["payload-1", "payload-2"]]
+    # One fresh serialization for the contributing rank's bucket and one for
+    # the padded empty bucket.
+    assert len(serialized) == 2
+    padded = serialized[1]["flattened_tensor"]
+    assert padded.dtype == torch.uint8 and padded.numel() == 0
+    assert any(data is serialized[1] for data in keepalive)
 
 
 def test_preparation_error_exchange_raises_when_any_rank_failed(monkeypatch):

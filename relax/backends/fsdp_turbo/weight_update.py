@@ -12,14 +12,25 @@ that single copy for every rank slot. That copy rides host /dev/shm: a NPU
 IPC handle opened by multiple engine slots never releases the sender's
 storage, so only per-rank streams keep device IPC.
 
-Fused expert tensors always take the per-expert stream: instead of
-``full_tensor()`` (which materializes every expert of a layer), only the
-EFS-dim shards are gathered, and this rank's EP group of experts is streamed
-as HF per-expert names. Engine workers deserialize only their own packet
-slot, so with train EP > 1 every EP group's buckets fan out to all slots;
-the engine-side per-expert filter drops non-owned experts idempotately
-(same as the identical EFS-replica buckets of train EP=1). No fused-name
-full-tensor expert sync path exists.
+Fused expert tensors always take the per-expert stream: experts are streamed
+as HF per-expert names — never fused-name full-tensor chunks, whose engine
+load path was never validated — and SGLang's stock MoE loaders filter them per
+engine slot. When an engine's IPC gather group coincides with one EP group,
+only the EFS-dim shards are gathered and each rank streams its EP group's
+experts, so every engine receives the union of its gather ranks' experts.
+Otherwise (e.g. EP=256 while one engine's gather group holds 16 ranks) the
+stream switches to full coverage: each rank materializes the whole expert
+tensor and streams the contiguous expert block whose index equals its gather
+rank (``gid // (num_experts // gather_group_size) == group_rank``). The
+engine's per-expert update path hands slot *i* to engine worker *i* and
+applies only that worker's own contiguous EP block, so a strided assignment
+would be silently dropped (EP16-vs-EP256 A/B, 2026-12-16: identical 70 IPC
+chunks per sync, strided layout still diverged while the contiguous EP16
+layout stayed flat). The blocks still cover every global expert exactly once
+per engine. Ranks without a colocated rollout engine (GenRM split bundles:
+rollout + genrm GPUs sum to the actor budget) join the covered ranks' expert
+branch for its mesh-wide collectives under a dummy partition and submit
+nothing.
 """
 
 from __future__ import annotations
@@ -67,6 +78,22 @@ _LOCAL_EXPERT_BUCKET_BYTES = 256 * 1024**2
 # instead sends host tensors via /dev/shm and lets the engine copy them to device.
 _SYNC_CPU_SHM = bool(int(os.environ.get("FSDPTURBO_SYNC_CPU_SHM", "0") or 0))
 
+# Bounded wait for the engine's background memory inflows (TMS weights swap-in
+# keeps DMAing device pages after resume_memory_occupation returns) to settle
+# before the first chunk submit. 0 disables the wait.
+_SETTLE_TIMEOUT_S = float(os.environ.get("FSDPTURBO_SYNC_SETTLE_TIMEOUT_S", "12") or 0)
+
+# Two consecutive device-free samples within this slack count as settled.
+_SETTLE_SLACK_BYTES = 32 * 1024**2
+
+# Cap the dense stream's chunk bucket (bytes) below update_weight_buffer_size.
+# Each in-flight window keeps roughly chunk + flatten copy + full_tensor unshard
+# buffer resident on the train side, and the engine deserialize holds its own
+# bucket-sized copy per slot; the double-window pipeline overlaps two windows.
+# Smaller buckets cut the sync-window device peak linearly at the cost of more
+# per-chunk roundtrips. 0 keeps update_weight_buffer_size unchanged.
+_DENSE_BUCKET_CAP_MB = int(os.environ.get("FSDPTURBO_SYNC_DENSE_BUCKET_MB", "0") or 0)
+
 # Per-stream weight-sync timing, sharing the actor's
 # RELAX_FSDPTURBO_WEIGHT_SWITCH_TIMING switch so one env var lights up both.
 _WSYNC_TIMING = os.environ.get("RELAX_FSDPTURBO_WEIGHT_SWITCH_TIMING") == "1"
@@ -86,6 +113,36 @@ def _wsync_stage(timings: dict[str, float] | None, name: str):
         yield
     finally:
         timings[name] = timings.get(name, 0.0) + time.perf_counter() - started
+
+
+def _wait_engine_memory_settle(timeout_s: float, poll_s: float = 0.5) -> float:
+    """Block until this rank's device free stops dropping, bounded by
+    timeout_s.
+
+    The engine resumes its offloaded weights via TMS swap-in that keeps DMAing
+    device pages in the background after resume_memory_occupation returns,
+    while the chunk stream is already loading weights: the draft (MTP) fused-
+    expert path allocates a param-sized ~200MB layout temporary per chunk and
+    dies when the device floor reaches zero mid-stream (16-machine run, weight-
+    sync v68). Waiting here lets the residual inflow drain before the first
+    chunk submit; rank 0's first-chunk serialize already overlapped most of the
+    window. Returns the seconds waited.
+    """
+    mem_get_info = getattr(device_module, "mem_get_info", None)
+    if timeout_s <= 0 or not callable(mem_get_info):
+        return 0.0
+    dev = device_module.current_device()
+    prev_free = mem_get_info(dev)[0]
+    waited = 0.0
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        time.sleep(poll_s)
+        waited += poll_s
+        free = mem_get_info(dev)[0]
+        if abs(free - prev_free) <= _SETTLE_SLACK_BYTES:
+            break
+        prev_free = free
+    return waited
 
 
 def _strip_turbo_param_prefix(name: str) -> str:
@@ -134,7 +191,6 @@ class _ExpertShardInfo(NamedTuple):
     ep_dim: int  # mesh dimension holding the Shard(dim=0) placement
     num_local: int  # experts owned per EP group
     gid_start: int  # first global expert id of this rank's EP group
-    ep_size: int  # mesh size of the EP dimension (train-side expert sharding)
 
 
 def _expert_shard_info(tensor: DTensor) -> _ExpertShardInfo | None:
@@ -160,7 +216,44 @@ def _expert_shard_info(tensor: DTensor) -> _ExpertShardInfo | None:
     if num_experts % ep_size:
         return None
     num_local = num_experts // ep_size
-    return _ExpertShardInfo(ep_dim=ep_dim, num_local=num_local, gid_start=coord[ep_dim] * num_local, ep_size=ep_size)
+    return _ExpertShardInfo(ep_dim=ep_dim, num_local=num_local, gid_start=coord[ep_dim] * num_local)
+
+
+def _mesh_ep_group_ranks(mesh, ep_dim: int) -> list[int]:
+    """Ranks sharing this rank's EP group: the mesh axis slicing the expert
+    dim."""
+    coord = mesh.get_coordinate()
+    index = [slice(None)] * mesh.ndim
+    for dim, value in enumerate(coord):
+        index[dim] = value
+    index[ep_dim] = slice(None)
+    return sorted(mesh.mesh[tuple(index)].tolist())
+
+
+def _expert_local_geometry(tensor: DTensor, ipc_group) -> tuple[bool, str]:
+    """Whether per-expert local sync covers the engine from this rank's
+    placement.
+
+    Feasible when an engine's IPC gather group coincides with one EP group: the
+    training ranks under an engine then cover each global expert exactly once,
+    and the engine's own EP filter keeps exactly its local experts. Non-expert
+    shard dims must tile evenly so the gathered experts are whole.
+    """
+    info = _expert_shard_info(tensor)
+    if info is None:
+        return False, "the expert dimension is not sharded across an EP group"
+    mesh = tensor.device_mesh
+    for mesh_dim, placement in enumerate(tensor.placements):
+        if isinstance(placement, Shard) and placement.dim != 0:
+            if tensor.shape[placement.dim] % mesh.size(mesh_dim):
+                return False, f"expert tensor dim {placement.dim} shards unevenly across its mesh axis"
+    if ipc_group is None:
+        return False, "rollout engines are not colocated for IPC weight sync"
+    ep_ranks = _mesh_ep_group_ranks(mesh, info.ep_dim)
+    ipc_ranks = sorted(dist.get_process_group_ranks(ipc_group))
+    if ep_ranks != ipc_ranks:
+        return False, f"EP group ranks {ep_ranks} do not match the engine IPC gather group {ipc_ranks}"
+    return True, ""
 
 
 def _unshard_expert_group(tensor: DTensor) -> torch.Tensor:
@@ -192,51 +285,6 @@ def _serialize_payload(tensor_data: dict) -> str:
         return MultiprocessingSerializer.serialize(tensor_data, output_str=True)
     finally:
         torch.multiprocessing.set_sharing_strategy(prev_strategy)
-
-
-def _assemble_per_rank_packets(
-    serialized_named_tensors: list[list[Any]] | None,
-    broadcast: bool,
-    device: torch.device,
-) -> tuple[list[list[Any]], list[dict]]:
-    """Assemble engine packets from the gathered per-rank serialized buckets.
-
-    SGLang workers deserialize only their own packet slot
-    (``deserialize_own_rank`` at ``tp_size * pp_rank + tp_rank``), so slot
-    coverage must match each worker's weight ownership. ``broadcast`` fans
-    every gathered bucket out to all slots - required for train EP > 1, where
-    a slot holding a single EP group leaves that worker's other experts stale
-    whenever the engine's expert partition differs from the training EP
-    layout (e.g. train EP=2 with engine TP=2/EP=1: both workers need every
-    expert; the engine-side per-expert filter drops non-owned experts
-    idempotately, exactly like the identical EFS-replica buckets of train
-    EP=1). Bucket-major routing keeps the legacy per-slot alignment for
-    identical replicas, where every slot already carries the full set.
-    """
-    if not serialized_named_tensors:
-        return [], []
-    if broadcast:
-        return [per_slot_copies for tensors in serialized_named_tensors for per_slot_copies in tensors], []
-    packets: list[list[Any]] = []
-    keepalive: list[dict] = []
-    num_buckets = max((len(tensors) for tensors in serialized_named_tensors), default=0)
-    empty_serialized_tensor = None
-    for bucket_index in range(num_buckets):
-        serialized_for_bucket = []
-        for tensors in serialized_named_tensors:
-            if bucket_index < len(tensors):
-                serialized_for_bucket.append(tensors[bucket_index])
-                continue
-            if empty_serialized_tensor is None:
-                empty_data = {
-                    "flattened_tensor": torch.empty(0, dtype=torch.uint8, device=None if _SYNC_CPU_SHM else device),
-                    "metadata": [],
-                }
-                keepalive.append(empty_data)
-                empty_serialized_tensor = _serialize_payload(empty_data)
-            serialized_for_bucket.append(empty_serialized_tensor)
-        packets.append(serialized_for_bucket)
-    return packets, keepalive
 
 
 # SGLang engine parameter dtypes accepted by --sglang-dtype.
@@ -275,14 +323,11 @@ def _iter_weight_chunks(
     ``target_dtype`` (the rollout engine's parameter dtype) at the local-shard
     level before the gather, so FP32 master weights all-gather as BF16 at half
     the volume; chunk sizing counts the cast bytes. ``skip_frozen`` drops
-    ``requires_grad`` params so steady-state rounds re-send only trainable
-    weights, and callers keep it off unless the engines provably retain frozen
-    weights across offload cycles (see
-    ``_engine_retains_weights_across_offload``). The freeze regexes are applied
-    identically on every rank, keeping the collective walk rank-consistent.
-    ``skip_experts`` routes DTensor fused expert tensors to the separate per-
-    expert stream; a fused expert that somehow never became a DTensor stays
-    here as a plain tensor.
+    ``requires_grad`` params: steady-state RL sync re-sends only trainable
+    weights because the freeze regexes are applied identically on every rank,
+    keeping the collective walk rank-consistent. ``skip_experts`` routes
+    DTensor fused expert tensors to the separate per-expert stream; a fused
+    expert that somehow never became a DTensor stays here as a plain tensor.
     """
     chunk: list[tuple[str, torch.Tensor]] = []
     chunk_bytes = 0
@@ -329,21 +374,29 @@ def _iter_local_expert_chunks(
     device: torch.device,
     target_dtype: torch.dtype | None = None,
     skip_frozen: bool = False,
+    expert_partition: tuple[int, int] | None = None,
 ):
-    """Yield per-expert chunks covering only this rank's EP group of experts.
+    """Yield per-expert chunks covering this rank's share of the experts.
 
-    Fused expert DTensors skip ``full_tensor()``: only the EFS-dim shards are
-    gathered (``_unshard_expert_group``), so each rank materializes its EP
-    group's experts instead of the whole layer. Each expert is emitted under
-    its HF per-expert name (``...experts.{gid}.gate_proj.weight`` and friends)
-    with the global id, which SGLang's stock MoE weight loaders route through
-    their own EP filter. Engines receive every global expert as the union of
-    all EP groups, with idempotent duplicates from EFS/EDP replicas. Views
-    share the gathered buffer's storage; the bucket flattening copies them out.
-    The stream's peak resident weight memory is the larger of one layer's
-    gathered contiguous copy and bucket_bytes. ``redistribute`` is collective
-    on the EFS axes, so every rank must walk parameters in the same
-    deterministic order.
+    Fused expert DTensors are emitted under HF per-expert names
+    (``...experts.{gid}.gate_proj.weight`` and friends) with the global id,
+    which SGLang's stock MoE weight loaders route through their own EP filter.
+    With ``expert_partition`` unset — an engine's IPC gather group coincides
+    with one EP group — only the EFS-dim shards are gathered
+    (``_unshard_expert_group``), each rank materializes its EP group's experts,
+    and every engine receives the union of its gather ranks' experts. With
+    ``expert_partition`` set to ``(group_rank, group_size)`` — the EP group
+    spans more ranks than one engine's gather group, e.g. EP=256 over 16 ranks
+    per engine — every rank materializes the whole expert tensor through
+    ``full_tensor()`` and streams the contiguous expert block
+    ``[group_rank * block, (group_rank + 1) * block)`` with
+    ``block = num_experts // group_size``, so slot *i* carries exactly the
+    experts engine worker *i* owns and the gather group covers every global
+    expert exactly once. Views share the gathered buffer's storage; the bucket
+    flattening copies them out. The stream's peak resident weight memory is the
+    larger of one materialized expert tensor and bucket_bytes.
+    ``redistribute``/``full_tensor`` are collective, so every rank must walk
+    parameters in the same deterministic order and take the same branch.
     """
     bucket_bytes = min(buffer_size_bytes, _LOCAL_EXPERT_BUCKET_BYTES)
     chunk: list[tuple[str, torch.Tensor]] = []
@@ -367,10 +420,33 @@ def _iter_local_expert_chunks(
                 stride=tensor.stride(),
                 run_check=False,
             )
-        info = _expert_shard_info(tensor)
-        if info is None:
-            raise RuntimeError(f"expert parameter {name} lost its EP shard layout during local sync")
-        gathered = _unshard_expert_group(tensor).contiguous()
+        if expert_partition is None:
+            info = _expert_shard_info(tensor)
+            if info is None:
+                raise RuntimeError(f"expert parameter {name} lost its EP shard layout during local sync")
+            gathered = _unshard_expert_group(tensor).contiguous()
+            expert_rows = ((info.gid_start + expert, expert) for expert in range(info.num_local))
+        else:
+            # Full-coverage mode: the EP group spans ranks beyond this
+            # engine's gather group, so this rank's local experts alone
+            # cannot cover its engine. Materialize every expert and keep
+            # the contiguous block indexed by this gather rank: the engine's
+            # per-expert update path hands slot i to engine worker i and
+            # applies only that worker's own contiguous EP block, so the
+            # blocks must tile the expert dim in engine worker order — a
+            # strided assignment would be silently dropped (EP16-vs-EP256
+            # A/B, 2026-12-16).
+            group_rank, group_size = expert_partition
+            num_experts = tensor.shape[0]
+            if num_experts % group_size:
+                raise ValueError(
+                    f"per-expert full coverage needs the expert count {num_experts} to divide "
+                    f"evenly across the {group_size} gather ranks of each engine: {name}"
+                )
+            block = num_experts // group_size
+            gathered = tensor.full_tensor().contiguous()
+            start = group_rank * block
+            expert_rows = ((gid, gid) for gid in range(start, start + block))
         # Layout contract: fused gate_up_proj is [E, 2I, H] with [gate; up]
         # concatenated along dim 1 (not interleaved); FSDPTurbo's fused
         # expert construction is the source of truth. A wrong contract would
@@ -381,15 +457,14 @@ def _iter_local_expert_chunks(
             raise RuntimeError(f"unexpected fused expert parameter name: {name}")
         intermediate = gathered.shape[1] // 2 if is_gate_up else None
         stem = name.removesuffix(".gate_up_proj" if is_gate_up else ".down_proj")
-        for expert in range(info.num_local):
-            gid = info.gid_start + expert
+        for gid, row in expert_rows:
             if is_gate_up:
                 items = (
-                    (f"{stem}.{gid}.gate_proj.weight", gathered[expert, :intermediate]),
-                    (f"{stem}.{gid}.up_proj.weight", gathered[expert, intermediate:]),
+                    (f"{stem}.{gid}.gate_proj.weight", gathered[row, :intermediate]),
+                    (f"{stem}.{gid}.up_proj.weight", gathered[row, intermediate:]),
                 )
             else:
-                items = ((f"{stem}.{gid}.down_proj.weight", gathered[expert]),)
+                items = ((f"{stem}.{gid}.down_proj.weight", gathered[row]),)
             for item_name, view in items:
                 item_bytes = view.numel() * view.element_size()
                 if chunk and chunk_bytes + item_bytes > bucket_bytes:
@@ -488,7 +563,7 @@ class FSDPTurboUpdateWeight:
         self._ipc_engine: ActorHandle | None = None
         self.rollout_engines: list[ActorHandle] = []
         self._expert_sync_mode_local: bool | None = None
-        self._expert_slot_broadcast_local: bool | None = None
+        self._expert_partition: tuple[int, int] | None = None
 
     # ------------------------------------------------------------------
     # Engine connection
@@ -548,7 +623,6 @@ class FSDPTurboUpdateWeight:
                     self._ipc_gather_src = ranks[0]
             self._ipc_group_ranks = group_ranks
 
-        self._ipc_engine = None
         for index, engine in enumerate(self.rollout_engines):
             start = engine_gpu_offsets[index]
             end = start + engine_gpu_counts[index]
@@ -556,7 +630,7 @@ class FSDPTurboUpdateWeight:
                 self._ipc_engine = engine
                 self._ple_tp_size = engine_gpu_counts[index] // self.args.sglang_pp_size
         self._expert_sync_mode_local = None
-        self._expert_slot_broadcast_local = None
+        self._expert_partition = None
 
     # ------------------------------------------------------------------
     # Weight sync
@@ -588,119 +662,6 @@ class FSDPTurboUpdateWeight:
             if not self.param_filter.should_skip(name):
                 yield name, tensor
 
-    def _resolve_expert_sync_mode(self) -> bool:
-        """Whether the model has DTensor fused experts for the per-expert
-        stream.
-
-        The per-expert stream carries each rank's EP group under HF per-expert
-        names, and engines keep their own local experts through SGLang's stock
-        per-expert filter — provided every engine IPC group covers all training
-        EP shards. ``--fsdp-turbo-expert-sync-mode`` is kept for
-        backwards compatibility: ``auto`` and ``local`` both select the
-        per-expert stream; ``full`` (fused-name full-tensor expert sync) was
-        removed because the engine-side fused-name load path was never
-        validated.
-
-        Cached until ``connect_rollout_engines`` resets it: the parameter set
-        is immutable for a fixed engine set.
-        """
-        if self._expert_sync_mode_local is not None:
-            return self._expert_sync_mode_local
-        mode = str(getattr(self.args, "fsdp_turbo_expert_sync_mode", "auto") or "auto").lower()
-        if mode == "full":
-            raise ValueError(
-                "--fsdp-turbo-expert-sync-mode full is no longer supported: "
-                "fused-name expert sync was removed; use auto or local"
-            )
-        if mode not in ("auto", "local"):
-            raise ValueError(f"invalid --fsdp-turbo-expert-sync-mode: {mode!r}")
-        has_expert_stream = any(
-            _is_fused_expert_param(_strip_turbo_param_prefix(raw_name)) and isinstance(param.detach(), DTensor)
-            for raw_name, param in self.model.named_parameters()
-        )
-        self._expert_sync_mode_local = has_expert_stream
-        if dist.get_rank() == 0:
-            detail = (
-                "per-expert stream with EFS-dim gather"
-                if has_expert_stream
-                else "no DTensor fused experts; dense stream only"
-            )
-            logger.info(f"[fsdp_turbo] expert sync mode: {mode} ({detail})")
-        return has_expert_stream
-
-    def _resolve_expert_slot_broadcast(self) -> bool:
-        """Whether the per-expert stream must fan every bucket out to all
-        packet slots.
-
-        Engine workers deserialize only their own slot
-        (``deserialize_own_rank``), so with train EP > 1 a slot carrying one
-        EP group leaves every other expert of that worker stale unless the
-        engine's expert partition happens to align with the training EP
-        layout slot by slot (e.g. train EP=2 with engine TP=2/EP=1: both
-        workers need every expert). Broadcasting reproduces the train-EP=1
-        slot state - every slot carries the full expert set - which the
-        engine-side per-expert filter already handles idempotately. The cost
-        is one serialization per slot per bucket for topologies that were
-        aligned; a future refinement can trim slots by querying the engine's
-        expert layout.
-
-        Cached until ``connect_rollout_engines`` resets it: the layout is
-        immutable for a fixed engine set.
-        """
-        if self._expert_slot_broadcast_local is not None:
-            return self._expert_slot_broadcast_local
-        broadcast = False
-        for raw_name, param in self.model.named_parameters():
-            tensor = param.detach()
-            if not (_is_fused_expert_param(_strip_turbo_param_prefix(raw_name)) and isinstance(tensor, DTensor)):
-                continue
-            info = _expert_shard_info(tensor)
-            broadcast = info is not None and info.ep_size > 1
-            break
-        if broadcast:
-            # The IPC gather only spans this rank's engine group, so the
-            # fan-out covers exactly the EP shards owned by that group: with
-            # train EP sharded across several engines (or a mesh placing one
-            # engine's ranks on a subset of the EP coordinates), the experts
-            # of the shards outside the group never reach any worker.
-            self._validate_expert_ipc_coverage(info)
-        self._expert_slot_broadcast_local = broadcast
-        if broadcast and dist.get_rank() == 0:
-            logger.info("[fsdp_turbo] expert stream: fanning every EP group's buckets out to all engine slots")
-        return broadcast
-
-    def _validate_expert_ipc_coverage(self, info: _ExpertShardInfo) -> None:
-        """Reject engine IPC groups that miss training EP shards.
-
-        ``dist.gather_object`` collects expert buckets only within this
-        rank's engine IPC group, and the broadcast fan-out replays exactly
-        the gathered set to every packet slot: unless the group's ranks own
-        every EP coordinate (``ep_size`` distinct ``gid_start`` values), this
-        engine would keep the experts of the shards outside its group stale.
-        Runs on the first expert chunk of a round, while the engines are
-        awake, and every rank of the group computes the same verdict so the
-        per-chunk error check fails the whole run in lockstep.
-
-        Ranks without an engine IPC group (placeholder engine slots, GenRM
-        colocation) skip the check: passing ``None`` to the collectives would
-        silently target the WORLD group and deadlock against the engine
-        groups. A short group still fails them through the per-chunk error
-        check, which every rank joins.
-        """
-        if self._ipc_engine is None or self._ipc_gather_group is None:
-            return
-        starts: list[int] = [0] * dist.get_world_size(self._ipc_gather_group)
-        dist.all_gather_object(starts, info.gid_start, group=self._ipc_gather_group)
-        covered = sorted(set(starts))
-        if len(covered) != info.ep_size:
-            raise RuntimeError(
-                "fsdp_turbo expert sync requires every engine IPC group to span all "
-                f"{info.ep_size} training EP shards; this rank's group covers "
-                f"{len(covered)} (gid_starts {covered}). Experts of the shards outside "
-                "the group never reach this engine. Place each engine's training ranks "
-                "across the full EP mesh, or keep the whole EP inside a single engine."
-            )
-
     def _skip_frozen_params(self) -> bool:
         """Whether the steady-state dense/expert streams may omit frozen
         tensors.
@@ -711,6 +672,116 @@ class FSDPTurboUpdateWeight:
         the rollout would generate with un-restored weights.
         """
         return self._frozen_params_synced and _engine_retains_weights_across_offload(self.args)
+
+    def _resolve_expert_sync_mode(self) -> bool:
+        """Whether fused experts take the per-expert stream, and with which
+        coverage.
+
+        The per-expert stream carries experts under HF per-expert names, and
+        engines keep their own local experts through SGLang's stock per-expert
+        filter. Coverage depends on how EP groups map onto the engine IPC
+        gather groups: when a rank's gather group coincides with its EP group
+        (``_expert_local_geometry``), each rank streams only its EFS-gathered
+        EP group and every engine receives the union of its gather ranks'
+        experts; otherwise (e.g. EP=256 while one engine's gather group holds
+        16 ranks) the stream switches to full coverage and each rank streams
+        the contiguous expert block indexed by its gather rank, so slot *i*
+        carries exactly the experts engine worker *i* owns.
+        Ranks without a colocated rollout engine (GenRM split bundles) can
+        neither stream to nor cover an engine, but the expert stream's
+        ``full_tensor``/``_unshard_expert_group`` gathers are mesh-wide
+        collectives, so they join the branch the covered ranks picked — a
+        dummy ``(0, 1)`` partition under full coverage — while submitting
+        nothing (``_prepare_chunk_for_engine`` returns empty without a
+        group). They impose no coverage constraint on the negotiation.
+        The negotiation carries a two-bit verdict over the world group ([0]
+        the coverage constraint, [1] full-coverage divisibility) — the EFS
+        gather and ``full_tensor`` are different collectives, so the expert
+        stream must stay rank-consistent or its collectives diverge — so that
+        any failing rank, an expert count not dividing an engine's gather
+        group for full coverage, raises on every rank at once: a rank raising
+        alone would leave the others waiting forever in the next mesh-wide
+        collective.
+        Fused-name full-tensor expert sync (``full``) is not supported: the
+        engine-side fused-name load path was never validated.
+
+        Cached until ``connect_rollout_engines`` resets it: the geometry and
+        negotiation are immutable for a fixed engine set.
+        """
+        if self._expert_sync_mode_local is not None:
+            return self._expert_sync_mode_local
+        expert_param = None
+        for raw_name, param in self.model.named_parameters():
+            tensor = param.detach()
+            if _is_fused_expert_param(_strip_turbo_param_prefix(raw_name)) and isinstance(tensor, DTensor):
+                expert_param = tensor
+                break
+        partition = None
+        reason = ""
+        has_expert_stream = expert_param is not None
+        uncovered = self._ipc_gather_group is None
+        if has_expert_stream:
+            feasible, reason = _expert_local_geometry(expert_param, self._ipc_gather_group)
+            if uncovered:
+                # GenRM split bundles: this rank's GPU slot hosts a reward
+                # model engine, so it can neither stream to nor cover a
+                # rollout engine. It must still join the branch the covered
+                # ranks pick — the expert gathers are mesh-wide collectives —
+                # while submitting nothing, so it imposes no constraint on the
+                # negotiated coverage.
+                feasible = True
+                reason = "no colocated rollout engine (GenRM split bundles); collectives only"
+            # Rank-local full-coverage validity. A covered rank whose expert
+            # count does not divide its engine's gather group cannot take the
+            # partitioned stream; a locally feasible rank always divides its
+            # group (the gather group then equals its EP group and the expert
+            # count divides the EP size), so the check never fires spuriously.
+            group_size = None
+            partition_ok = 1
+            if not uncovered:
+                group_size = dist.get_world_size(group=self._ipc_gather_group)
+                if expert_param.shape[0] % group_size:
+                    partition_ok = 0
+            # Negotiate both bits on every rank: a failing rank must raise
+            # everywhere at once — ranks that raised alone would leave the
+            # rest waiting forever in the next mesh-wide collective.
+            flags = torch.tensor([int(feasible), partition_ok], dtype=torch.int64)
+            dist.all_reduce(flags, op=dist.ReduceOp.MIN, group=get_gloo_group())
+            feasible = bool(flags[0].item())
+            if not flags[1].item():
+                if partition_ok == 0:
+                    raise ValueError(
+                        f"per-expert full coverage needs the expert count {expert_param.shape[0]} to divide "
+                        f"evenly across the {group_size} gather ranks of each engine: {reason}"
+                    )
+                raise ValueError(
+                    "per-expert full coverage needs the expert count to divide evenly across "
+                    "the gather ranks of some engine; failing on another covered rank"
+                )
+            if not feasible:
+                if uncovered:
+                    # Dummy partition: same full-coverage branch (full_tensor)
+                    # as the covered ranks; every streamed row is discarded.
+                    partition = (0, 1)
+                else:
+                    partition = (
+                        dist.get_rank(group=self._ipc_gather_group),
+                        group_size,
+                    )
+        self._expert_sync_mode_local = has_expert_stream
+        self._expert_partition = partition
+        if dist.get_rank() == 0:
+            if not has_expert_stream:
+                detail = "no DTensor fused experts; dense stream only"
+            elif partition is None:
+                detail = "per-expert stream with EFS-dim gather"
+            else:
+                detail = (
+                    "per-expert stream with full-coverage partition: each gather rank streams "
+                    f"the contiguous expert block matching its engine slot ({reason})"
+                )
+            logger.info(f"[fsdp_turbo] expert sync mode: {detail}")
+        return has_expert_stream
 
     def _sync_ple_chunks(
         self,
@@ -784,27 +855,29 @@ class FSDPTurboUpdateWeight:
 
         The dense stream keeps its double window; expert buckets stay small and
         wait for the engine ACK (plus the IPC group barrier that closes each
-        round) before the next EFS gather is issued. With train EP > 1 the
-        packets fan every bucket out to all engine slots
-        (``_resolve_expert_slot_broadcast``), so each worker's own-slot stream
-        covers every expert it owns.
+        round) before the next EFS gather is issued. Ranks without a colocated
+        engine (GenRM split bundles) walk the same chunk sequence only for its
+        mesh-wide collectives and submit nothing, so their chunk count differs
+        from the covered ranks': errors accumulate here and leave through one
+        world-wide ``_check_errors`` after the loop instead of one per chunk,
+        and a failed chunk never breaks out early — the per-parameter gathers
+        inside the iterator must run to completion on every rank.
         """
         num_chunks = 0
+        error = None
         for chunk in _iter_local_expert_chunks(
             self._named_weights,
             buffer_size_bytes,
             device,
             _sglang_param_dtype(self.args),
             skip_frozen=self._skip_frozen_params(),
+            expert_partition=self._expert_partition,
         ):
-            error = None
             try:
-                packets, payloads = self._prepare_chunk_for_engine(
-                    chunk, device, timings=timings, stage="expert", broadcast=self._resolve_expert_slot_broadcast()
-                )
+                packets, payloads = self._prepare_chunk_for_engine(chunk, device, timings=timings, stage="expert")
             except Exception as exc:
                 packets, payloads = [], []
-                error = f"expert chunk {num_chunks}: {exc}; {getattr(exc, '__notes__', [])}"
+                error = error or f"expert chunk {num_chunks}: {exc}; {getattr(exc, '__notes__', [])}"
             try:
                 with _wsync_stage(timings, "expert_ack_s"):
                     error = error or self._wait_chunk_refs(self._submit_chunk_to_engine(packets))
@@ -813,9 +886,9 @@ class FSDPTurboUpdateWeight:
             if self._ipc_gather_group is not None:
                 with _wsync_stage(timings, "expert_ack_s"):
                     dist.barrier(group=self._ipc_gather_group)
-            self._check_errors(error)
             num_chunks += 1
             del packets, payloads, chunk
+        self._check_errors(error)
         return num_chunks
 
     def _maybe_log_ple_intro(self, rank: int, num_ple_shards: int, load_frozen_ple_from_hf: bool) -> None:
@@ -840,13 +913,30 @@ class FSDPTurboUpdateWeight:
         self._call_engines("pause_generation")
         self._call_engines("flush_cache")
         self._call_engines("begin_weight_update")
+        # begin_weight_update's restore unpacks in-place-packed quant weights
+        # and frees the packed originals into the allocator pool; the flush
+        # above ran before the restore, so those blocks plus any pre-window
+        # fragmentation are still cached. Release them before streaming: the
+        # draft (MTP) fused-expert load allocates a param-sized ~200MB layout
+        # temporary per chunk and fails when the window floor hits zero
+        # (16-machine run, weight-sync v68: 2.62GiB sat free-in-pool while the
+        # device reported 2.23MiB free).
+        self._call_engines("flush_cache")
 
         device = make_current_torch_device()
         if _WSYNC_MEMORY:
             reset_peak = getattr(device_module, "reset_peak_memory_stats", None)
             if callable(reset_peak):
                 reset_peak(device)
-        buffer_size_bytes = int(self.args.update_weight_buffer_size or (1024**3))
+        buffer_size_bytes = int(getattr(self.args, "update_weight_buffer_size", 1024**3) or (1024**3))
+        dense_bucket_bytes = (
+            min(buffer_size_bytes, _DENSE_BUCKET_CAP_MB * 1024**2) if _DENSE_BUCKET_CAP_MB > 0 else buffer_size_bytes
+        )
+        if rank == 0 and dense_bucket_bytes < buffer_size_bytes:
+            logger.info(
+                f"[fsdp_turbo] dense sync bucket capped to {dense_bucket_bytes >> 20}MB "
+                f"(update_weight_buffer_size={buffer_size_bytes >> 20}MB)"
+            )
         hf_config = getattr(getattr(self.model, "model", self.model), "config", None)
         text_config = getattr(hf_config, "text_config", hf_config)
         num_ple_shards = int(getattr(text_config, "split_ngram_parts", getattr(hf_config, "split_ngram_parts", 512)))
@@ -870,7 +960,7 @@ class FSDPTurboUpdateWeight:
             try:
                 dense_iter = _iter_weight_chunks(
                     self._named_weights,
-                    buffer_size_bytes,
+                    dense_bucket_bytes,
                     device,
                     _sglang_param_dtype(self.args),
                     skip_frozen=self._skip_frozen_params(),
@@ -890,6 +980,15 @@ class FSDPTurboUpdateWeight:
                         except Exception as exc:
                             packets, payloads = [], []
                             preparation_error = f"chunk {num_chunks}: {exc}; {getattr(exc, '__notes__', [])}"
+                    if num_chunks == 0 and self._ipc_gather_group is not None and rank == self._ipc_gather_src:
+                        # The gather source posts the chunks; give the engine's
+                        # background weight swap-in (TMS DMA) a last bounded
+                        # chance to drain before the draft expert load's
+                        # param-sized temporaries hit the device floor.
+                        with _wsync_stage(timings, "engine_memory_settle_s"):
+                            settled = _wait_engine_memory_settle(_SETTLE_TIMEOUT_S)
+                        if settled > 1.0:
+                            logger.info(f"[fsdp_turbo] waited {settled:.1f}s for engine memory settle before chunk 0")
                     if pending is not None:
                         with _wsync_stage(timings, "dense_ack_s"):
                             error = self._finish_chunk(pending)
@@ -923,8 +1022,9 @@ class FSDPTurboUpdateWeight:
         if expert_stream:
             # Dense-stream collectives (full_tensor over the whole mesh) must
             # finish on every rank before the expert stream issues its EFS-dim
-            # gathers, or a rank still unsharding a dense tensor deadlocks
-            # against one already waiting inside an EFS all-gather.
+            # or full-tensor expert gathers, or a rank still unsharding a
+            # dense tensor deadlocks against one already waiting inside an
+            # expert collective.
             with _wsync_stage(timings, "stream_barrier_s"):
                 dist.barrier(group=get_gloo_group())
             with _wsync_stage(timings, "expert_stream_s"):
@@ -983,23 +1083,18 @@ class FSDPTurboUpdateWeight:
         replicated: bool = False,
         timings: dict[str, float] | None = None,
         stage: str = "dense",
-        broadcast: bool = False,
     ) -> tuple[list[list[str]], list[dict]]:
         """Collect per-rank IPC handles and keep their backing storage alive.
 
         ``replicated`` marks streams whose per-rank chunks are byte-identical
         (dense full-tensor sync): only the gather source serializes its
         buckets, cutting the serialize/flatten/gather volume from world-size
-        copies to one. Replicated and broadcast copies ride host /dev/shm -
-        device IPC handles shared by multiple slots leak on the sender - while
-        per-rank streams (PLE shards, train-EP=1 expert groups) keep the
-        default and send their own device payloads. Each packet slot still
-        gets its own serialization call: file_system segments carry one
-        manager refcount per serialize, and every slot's rebuild consumes one.
-
-        ``broadcast`` (train EP > 1 expert stream) serializes every bucket
-        once per slot and fans it out to all of them at assembly; see
-        ``_assemble_per_rank_packets`` and ``_resolve_expert_slot_broadcast``.
+        copies to one. The serialized copy rides host /dev/shm - device IPC
+        handles shared by multiple slots leak on the sender - while per-rank
+        streams (PLE shards, local expert groups) keep the default and send
+        their own device payloads. Each packet slot still gets its own
+        serialization call: file_system segments carry one manager refcount
+        per serialize, and every slot's rebuild consumes one.
 
         Preparation failures - pinned allocation on a replicated source,
         serialization on any rank - are shared across the IPC group before
@@ -1011,7 +1106,6 @@ class FSDPTurboUpdateWeight:
 
         gather_src = self._ipc_gather_src
         is_src = gather_src == dist.get_rank()
-        group_size = dist.get_world_size(self._ipc_gather_group)
 
         serialized_tensors = []
         # Serialized handles reference this memory; keep it alive until the
@@ -1036,18 +1130,17 @@ class FSDPTurboUpdateWeight:
                     with _wsync_stage(timings, f"{stage}_flatten_s"):
                         bucket = FlattenedTensorBucket(named_tensors=named_tensors)
                         flat = bucket.get_flattened_tensor()
-                    if replicated or broadcast or _SYNC_CPU_SHM:
-                        # Replicated and broadcast packets hand serializations
-                        # of the same flattened tensor to every engine slot,
-                        # and a NPU IPC handle opened by multiple slots never
+                    if replicated or _SYNC_CPU_SHM:
+                        # Replicated packets hand one serialization to every engine
+                        # slot, and a NPU IPC handle opened by multiple slots never
                         # releases the sender's storage (rank 0 accumulates
-                        # the flattened buckets every round). Route those
-                        # streams through host /dev/shm instead - file-backed
-                        # sharing has no IPC lifetime - and let the engine
-                        # H2D-copy it. Copy into a pinned host buffer: CANN's
-                        # pageable D2H crawl (~30MB/s measured, ~200s for a 6GB
-                        # stream) while pinned destinations ride the DMA fast
-                        # path. Per-rank streams keep NPU IPC.
+                        # the flattened buckets every round). Route replicated streams
+                        # through host /dev/shm instead - file-backed sharing has
+                        # no IPC lifetime - and let the engine H2D-copy it.
+                        # Copy into a pinned host buffer: CANN's pageable D2H
+                        # crawl (~30MB/s measured, ~200s for a 6GB stream) while
+                        # pinned destinations ride the DMA fast path. Per-rank
+                        # streams keep NPU IPC.
                         with _wsync_stage(timings, f"{stage}_cpu_s"):
                             host = torch.empty(flat.shape, dtype=flat.dtype, pin_memory=True)
                             host.copy_(flat)
@@ -1058,20 +1151,6 @@ class FSDPTurboUpdateWeight:
                         # Serialize once per slot at packet assembly instead of
                         # here; see the replicated branch below.
                         payload_datas.append(tensor_data)
-                        continue
-                    if broadcast:
-                        # One serialization per slot: workers deserialize only
-                        # their own slot, so each slot needs its own segment,
-                        # and per-slot serialization also balances the
-                        # torch_shm_manager refcount (see the replicated
-                        # branch below).
-                        with _wsync_stage(timings, f"{stage}_serialize_s"):
-                            serialized_tensors.append([_serialize_payload(tensor_data) for _ in range(group_size)])
-                        if timings is not None:
-                            timings[f"{stage}_serialized_mb"] = (
-                                timings.get(f"{stage}_serialized_mb", 0.0)
-                                + sum(len(payload) for payload in serialized_tensors[-1]) / 1e6
-                            )
                         continue
                     with _wsync_stage(timings, f"{stage}_serialize_s"):
                         serialized_tensors.append(_serialize_payload(tensor_data))
@@ -1102,6 +1181,7 @@ class FSDPTurboUpdateWeight:
             # No such file or directory" (16-machine run, chunk 4 of
             # weight-sync v14). Serializing per slot balances the count
             # even though the serialized bytes are identical.
+            group_size = dist.get_world_size(self._ipc_gather_group)
             packets: list[list[str]] = []
             for tensor_data in payload_datas:
                 with _wsync_stage(timings, f"{stage}_serialize_s"):
@@ -1112,7 +1192,7 @@ class FSDPTurboUpdateWeight:
                     )
             return packets, long_live_tensors
 
-        serialized_named_tensors = [None] * group_size if is_src else None
+        serialized_named_tensors = [None] * dist.get_world_size(self._ipc_gather_group) if is_src else None
         with _wsync_stage(timings, f"{stage}_gather_s"):
             dist.gather_object(
                 serialized_tensors,
@@ -1123,9 +1203,25 @@ class FSDPTurboUpdateWeight:
 
         packets: list[list[str]] = []
         if is_src:
-            assembled_packets, keepalive = _assemble_per_rank_packets(serialized_named_tensors, broadcast, device)
-            packets = assembled_packets
-            long_live_tensors.extend(keepalive)
+            num_buckets = max((len(tensors) for tensors in serialized_named_tensors), default=0)
+            empty_serialized_tensor = None
+            for bucket_index in range(num_buckets):
+                serialized_for_bucket = []
+                for tensors in serialized_named_tensors:
+                    if bucket_index < len(tensors):
+                        serialized_for_bucket.append(tensors[bucket_index])
+                        continue
+                    if empty_serialized_tensor is None:
+                        empty_data = {
+                            "flattened_tensor": torch.empty(
+                                0, dtype=torch.uint8, device=None if _SYNC_CPU_SHM else device
+                            ),
+                            "metadata": [],
+                        }
+                        long_live_tensors.append(empty_data)
+                        empty_serialized_tensor = _serialize_payload(empty_data)
+                    serialized_for_bucket.append(empty_serialized_tensor)
+                packets.append(serialized_for_bucket)
         return packets, long_live_tensors
 
     def _submit_chunk_to_engine(self, packets: list[list[str]]) -> list[ObjectRef]:
