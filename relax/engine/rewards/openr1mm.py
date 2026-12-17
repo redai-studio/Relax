@@ -228,7 +228,9 @@ def _benchmark_number(text: str) -> Decimal | None:
         return None
 
 
-def get_openr1mm_benchmark_accuracy(response: str, spec: dict[str, Any]) -> float:
+def get_openr1mm_benchmark_accuracy(response: str, spec: dict[str, Any] | str) -> float:
+    if isinstance(spec, str):
+        spec = json.loads(spec)
     answer = _benchmark_final_answer(response)
     if answer is None:
         return 0.0

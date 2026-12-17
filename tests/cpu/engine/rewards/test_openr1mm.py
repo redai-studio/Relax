@@ -9,6 +9,20 @@ from relax.engine.rewards import openr1mm as _module
 from relax.engine.rewards.openr1mm import get_openr1mm_benchmark_accuracy as score
 from relax.engine.rewards.openr1mm import get_openr1mm_benchmark_reward as reward
 from relax.engine.rewards.openr1mm import get_openr1mm_rule_based_reward
+from relax.engine.rewards.registry import get_reward_spec, resolve_rm_type
+
+
+def test_openr1mm_eval_overrides_train_scorer_without_adding_format_reward():
+    def scorer(override):
+        route = resolve_rm_type(metadata_rm_type=override, args_rm_type="openr1mm", label="")
+        return get_reward_spec(route.rm_type).resolve()
+
+    response = "<think>draft</think><answer>B</answer>"
+    label = json.dumps({"choices": ["Paris", "Lyon"], "correct_index": 1, "answer": "Lyon"})
+    assert scorer("openr1mm_benchmark")(response, label) == 1.0
+    assert scorer("openr1mm_benchmark")(response.replace(">B<", ">A<"), label) == 0.0
+    assert scorer(None)(response, "B") == 1.0
+    assert scorer(None)(response, "A") == 0.0
 
 
 @pytest.mark.parametrize(

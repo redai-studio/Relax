@@ -32,6 +32,31 @@ def _json(path: Path, value: dict) -> None:
     temporary.replace(path)
 
 
+def audit_eval(rollout_id: int, args, data: dict, extra_metrics: dict | None = None) -> bool:
+    """Record the original question IDs, rejecting partial evaluation
+    results."""
+    import pyarrow.parquet as pq
+
+    completed = rollout_id + 1 if rollout_id else 0
+    result = {}
+    for dataset in args.eval_datasets:
+        batch = data[dataset.name]
+        rows = pq.read_table(dataset.path, columns=["id", "label"]).to_pylist()
+        samples = batch["samples"]
+        if not (len(rows) == batch["num_valid_prompts"] == batch["num_prompts"] == len(samples)):
+            raise ValueError(f"Incomplete evaluation of {dataset.name} after {completed} updates")
+        scores = {}
+        for index, (row, sample, reward) in enumerate(zip(rows, samples, batch["rewards"], strict=True)):
+            if sample.index != index or sample.label != row["label"] or reward not in (0, 1):
+                raise ValueError(f"Invalid evaluation row {dataset.name}/{index}")
+            scores[str(row["id"])] = reward
+        if len(scores) != len(rows):
+            raise ValueError(f"Duplicate question ID in {dataset.name}")
+        result[dataset.name] = {"correct": sum(scores.values()), "count": len(scores), "scores": scores}
+    _json(Path(args.save_debug_rollout_data).parent / f"eval-{completed}.json", result)
+    return False
+
+
 def _compare_scores(
     left: torch.Tensor, right: torch.Tensor, mask: torch.Tensor, *, allow_empty_shard: bool = False
 ) -> dict:

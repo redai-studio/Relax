@@ -186,6 +186,10 @@ def complete_inference_step(
         settle(train_group.async_inference_call("finish_training_metrics", step))
     _evaluate_rollout(config, step, asynchronous=asynchronous, managed=managed)
     if step + 1 == config.num_rollout:
-        wait_for_previous_eval()
+        # The final held-out set can take longer than the default 30-minute drain.
+        if getattr(config, "eval_interval", None) and getattr(config, "custom_eval_rollout_log_function_path", None):
+            wait_for_previous_eval(max(1800, getattr(config, "sglang_router_request_timeout_secs", 0) or 0))
+        else:
+            wait_for_previous_eval()
     if asynchronous:
         settle(train_group.async_inference_call("finish_training_metrics", step))

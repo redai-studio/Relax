@@ -178,13 +178,47 @@ Use `DRY_RUN=1` to write and inspect the command without starting training.
 Set `NUM_ROLLOUT` to change the number of batches. Allow space under `RUN_DIR`
 for rollout and training dumps, per-token traces and failure evidence.
 
-Every microbatch compares the original FP32 bits of the sampled-token scores
+In bitwise mode, each microbatch compares the original FP32 bits of the sampled-token scores
 from the rollout, the old-policy forward and the gradient-enabled forward.
 All eight ranks check CP coverage and stop before the optimizer update on
 a mismatch. Look under `pre-update-gate` for the affected rank and microbatch.
 Layer and LM-head fingerprints help locate differences. Only the original
 scores decide equality. The 0–2 capture filter limits redundant engine dumps,
 while training checks remain active for every step.
+
+### Compare native, TIS and bitwise training
+
+The default command above runs the original diagnostic recipe with both
+bitwise execution and TIS. For a quality comparison, prepare one evaluation
+set from the pinned MathVista and MMMU revisions. The preparation step
+excludes exact image matches with the training set.
+
+```bash
+export EVAL_DIR=/path/to/shared/eval
+python scripts/tools/process_openr1.py --mode download-eval --output-dir "$EVAL_DIR"
+python scripts/tools/process_openr1.py --mode prepare-eval --output-dir "$EVAL_DIR" --train "$TRAIN_DATA"
+```
+
+Run each arm from the same original checkpoint in a fresh output directory.
+Pass `--effect-arm` first. Choose `native` for diagnostics only, `tis` for
+loss correction or `bitwise` for aligned arithmetic with the three-way guard.
+All three retain the independent old-policy forward, report mismatch metrics
+and use request seeds 42–49 for the eight replies to each prompt.
+
+```bash
+arm=native
+export RUN_DIR="/path/to/output/openr1mm-$arm"
+bash scripts/training/multimodal/run-qwen4-bitwise-rl.sh \
+    --effect-arm "$arm" \
+    --eval-interval 20 --eval-config "$EVAL_DIR/eval.yaml" \
+    --custom-eval-rollout-log-function-path qwen4_native_boundaries.audit_eval
+```
+
+Compare `$RUN_DIR/eval-{0,20,...,200}.json` by question ID. The scores use
+local answer matching and an 8,192-token evaluation cap. Training retains
+its 16,384-token response cap. For throughput measurements, select the same
+arm via `QWEN4_ARM` alone and leave `RELAX_GROUP_SAMPLING_SEEDS` unset to
+preserve each backend's default sampling behavior.
 
 ### What changes the arithmetic
 
@@ -210,8 +244,8 @@ training offload and restore.
 
 ### Validation boundary
 
-The first 125 batches of the eight-H800 development run covered 32,000 image
-trajectories and 64,729,179 reply tokens. All three pairs of sampled-token
+The 200 batches of the eight-H800 diagnostic run covered 51,200 image
+trajectories and 107,279,194 valid reply tokens. All three pairs of sampled-token
 scores matched bit for bit. These results cover the tested development
 snapshot. The packaged image, independent quality evaluation, natural 64K
 trajectories and paired performance measurements still require separate

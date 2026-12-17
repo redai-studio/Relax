@@ -164,6 +164,7 @@ def prepare_eval(source: Path, train: Path, output: Path) -> dict[str, Any]:
                 "top_k": -1,
                 "n_samples_per_eval_prompt": 1,
                 "max_response_len": 8192,
+                "rm_type": "openr1mm_benchmark",
                 "metadata_overrides": {"eval_benchmark": name},
             }
         )

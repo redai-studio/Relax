@@ -71,6 +71,7 @@ from relax.utils.http_utils import (
 )
 from relax.utils.logging_utils import get_logger
 from relax.utils.misc import SingletonMeta, load_function
+from relax.utils.multimodal.config import MultimodalConfig
 from relax.utils.profile_utils import (
     dump_sglang_memory_snapshots,
     start_sglang_profile,
@@ -178,9 +179,10 @@ class GenerateState(metaclass=SingletonMeta):
             spaces_between_special_tokens=False,
         )
 
-        if args.sglang_enable_deterministic_inference:
+        if args.sglang_enable_deterministic_inference or os.getenv("RELAX_GROUP_SAMPLING_SEEDS") == "1":
             sampling_seed_base = args.rollout_seed
             self.group_sampling_seeds = [sampling_seed_base + i for i in range(args.n_samples_per_prompt)]
+            logger.info("Rollout sampling seeds by request slot: %s", self.group_sampling_seeds)
 
         # dp rank balancing
         self.dp_counts = [0] * (args.sglang_dp_size or 1)
@@ -956,9 +958,11 @@ async def generate_and_rm_group(
     generate_sample = observe_eval_task(generate_and_rm) if evaluation else generate_and_rm
     for slot, sample in zip(request_slots(group), group, strict=True):
         current_sampling_params = sampling_params.copy()
-        if args.sglang_enable_deterministic_inference:
+        if args.sglang_enable_deterministic_inference or os.getenv("RELAX_GROUP_SAMPLING_SEEDS") == "1":
             seed = state.group_sampling_seeds[slot]
             current_sampling_params["sampling_seed"] = seed
+            if not evaluation and os.getenv("RELAX_GROUP_SAMPLING_SEEDS") == "1":
+                sample.metadata = {**(sample.metadata or {}), "sampling_seed": seed}
         tasks.append(
             asyncio.create_task(generate_sample(args, sample, current_sampling_params, evaluation=evaluation))
         )
@@ -1657,6 +1661,7 @@ async def eval_rollout_single_dataset(
             prompt_key=dataset_cfg.input_key,
             label_key=dataset_cfg.label_key,
             multimodal_keys=args.multimodal_keys,
+            multimodal_config=MultimodalConfig.from_args(args),
             metadata_key=dataset_cfg.metadata_key,
             tool_key=dataset_cfg.tool_key,
             apply_chat_template=args.apply_chat_template,

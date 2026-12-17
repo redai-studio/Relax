@@ -11,7 +11,21 @@ source "$RELAX/scripts/models/qwen4-35B-A3B.sh"
 
 mkdir -p "$RUN_DIR"
 RUN_DIR=$(cd "$RUN_DIR" && pwd)
-export QWEN4_STAGE_EVIDENCE_DIR="$RUN_DIR/stage-evidence"
+# Keep the original combined diagnostic recipe as the default. The three
+# comparison arms measure mismatch, but only the TIS arm changes the loss.
+ARM=${QWEN4_ARM:-diagnostic}
+# Pass the arm through the existing Ray handoff, which does not inherit the submitter's environment.
+if [[ ${1:-} == --effect-arm ]]; then
+    ARM=${2:?Expected native, tis or bitwise}
+    [[ $ARM != diagnostic ]] || exit 2
+    shift 2
+    export RELAX_GROUP_SAMPLING_SEEDS=1
+fi
+case "$ARM" in
+    diagnostic|bitwise) BITWISE=1 ;;
+    native|tis) BITWISE=0 ;;
+    *) echo "Unknown QWEN4_ARM: $ARM" >&2; exit 2 ;;
+esac
 export PATH="/opt/sglang/bin:$PATH"
 export PYTHONPATH="$RELAX:$RELAX/examples/models/qwen4/observation:${PYTHONPATH:-}"
 # CUDA 13 requires the image's forward-compatibility libcuda before the host driver.
@@ -28,10 +42,20 @@ export EP_DISABLE_GIN=1
 # Bound MM input IPC storage; a full pool falls back to CPU transport.
 # Temporary workaround: vision outputs must not survive a visual weight update.
 export RELAX_ROLLOUT_EXTRA_ENV_VARS="NCCL_CUMEM_ENABLE=1,SGLANG_MM_FEATURE_CACHE_MB=256,SGLANG_VLM_CACHE_SIZE_MB=0"
-export RELAX_QSA_FIXED_KERNEL_CONFIG=1 RELAX_QWEN38_FP32_ROUTER=1
-# QSA block-selection ties need a separate switch from deterministic attention.
-export SGLANG_QSA_DETERMINISTIC_TOPK=1
-export RELAX_QWEN38_QSA_COMMUNITY_BACKEND=mixed MCORE_QSA_SPARSE_BACKEND=id_sparse
+if [[ ${RELAX_GROUP_SAMPLING_SEEDS:-0} == 1 ]]; then
+    export RELAX_ROLLOUT_EXTRA_ENV_VARS+=",RELAX_GROUP_SAMPLING_SEEDS=1"
+fi
+if (( BITWISE )); then
+    export QWEN4_STAGE_EVIDENCE_DIR="$RUN_DIR/stage-evidence"
+    export RELAX_QSA_FIXED_KERNEL_CONFIG=1 RELAX_QWEN38_FP32_ROUTER=1
+    export SGLANG_QSA_DETERMINISTIC_TOPK=1
+    export RELAX_QWEN38_QSA_COMMUNITY_BACKEND=mixed MCORE_QSA_SPARSE_BACKEND=id_sparse
+else
+    # Native CP2 uses local queries. The mixed long-query path requires Blackwell.
+    unset QWEN4_STAGE_EVIDENCE_DIR RELAX_QSA_FIXED_KERNEL_CONFIG SGLANG_QSA_DETERMINISTIC_TOPK
+    unset RELAX_QWEN38_FP32_ROUTER RELAX_QWEN38_QSA_COMMUNITY_BACKEND
+    export MCORE_QSA_SPARSE_BACKEND=flex
+fi
 export RELAX_QWEN38_QSA_FUSED_SELECTOR=0 RELAX_QWEN38_QSA_FUSED_ATTENTION=0
 export RELAX_QWEN38_QSA_SPARSE_BLOCKMASK=1 RELAX_QWEN38_QSA_LOCAL_QUERY=1
 export RELAX_QWEN38_QSA_RECOMPUTE_REPLAY=1 RELAX_QWEN38_FLA_CONV_CACHE_REUSE=1
@@ -41,7 +65,7 @@ export RELAX_REPLAY_CAPTURE=1 RELAX_REPLAY_CAPTURE_DIR="$RUN_DIR/native-replay"
 export RELAX_REPLAY_CAPTURE_ROLLOUTS=0,1,2
 unset RELAX_REPLAY_CAPTURE_STEPS
 propagate=(LD_LIBRARY_PATH HF_HUB_OFFLINE TOKENIZERS_PARALLELISM CUDA_DEVICE_MAX_CONNECTIONS
-           RELAX_ROLLOUT_EXTRA_ENV_VARS QWEN4_STAGE_EVIDENCE_DIR
+           RELAX_ROLLOUT_EXTRA_ENV_VARS RELAX_GROUP_SAMPLING_SEEDS QWEN4_STAGE_EVIDENCE_DIR
            OMP_NUM_THREADS OPENBLAS_NUM_THREADS QWEN38_PLE_CPU_OFFLOAD EP_DISABLE_GIN
            RELAX_QSA_FIXED_KERNEL_CONFIG SGLANG_QSA_DETERMINISTIC_TOPK MCORE_QSA_SPARSE_BACKEND
            RELAX_REPLAY_CAPTURE RELAX_REPLAY_CAPTURE_DIR RELAX_REPLAY_CAPTURE_ROLLOUTS
@@ -57,7 +81,7 @@ TRAIN_ARGS=(
     --num-data-storage-units 1 --max-staleness 0 --update-weights-interval 1
     --tensor-model-parallel-size 1 --context-parallel-size 2 --linear-cp-mode headwise --pipeline-model-parallel-size 1
     --expert-model-parallel-size 8 --expert-tensor-parallel-size 1
-    --train-infer-bitwise --bf16 --seq-length 65536 --max-position-embeddings 65536
+    --bf16 --seq-length 65536 --max-position-embeddings 65536
     --moe-token-dispatcher-type flex --moe-flex-dispatcher-backend deepep --moe-grouped-gemm
     # Two layers per checkpoint balance retained HC boundaries and layer-internal peaks.
     --recompute-granularity full --recompute-method uniform --recompute-num-layers 2
@@ -74,11 +98,14 @@ TRAIN_ARGS=(
 )
 GRPO_ARGS=(
     --advantage-estimator grpo --calculate-per-token-loss --kl-coef 0 --kl-loss-coef 0
-    --eps-clip 0.2 --eps-clip-high 0.28 --use-tis --entropy-coef 0
+    --eps-clip 0.2 --eps-clip-high 0.28 --entropy-coef 0
     --optimizer adam --lr 1e-6 --lr-decay-style constant --weight-decay 0.1
     --adam-beta1 0.9 --adam-beta2 0.98 --clip-grad 1.0
     --optimizer-cpu-offload --use-precision-aware-optimizer --overlap-cpu-optimizer-d2h-h2d
 )
+if [[ $ARM == diagnostic || $ARM == tis ]]; then
+    GRPO_ARGS+=(--use-tis)
+fi
 ROLLOUT_ARGS=(
     --prompt-data "$TRAIN_DATA" --input-key prompt --label-key label
     --multimodal-keys '{"image":"image"}' --image-min-token-num 64
@@ -101,13 +128,18 @@ SGLANG_ARGS=(
     --sglang-linear-attn-prefill-backend triton
 )
 DEBUG_ARGS=(
-    --loss-type custom_loss --custom-loss-function-path qwen4_native_boundaries.policy_loss_guard
-    --custom-megatron-before-train-step-hook-path qwen4_optimizer_memory.before_train_step
-    --custom-megatron-before-log-prob-hook-path qwen4_optimizer_memory.before_log_prob
-    --get-mismatch-metrics --custom-tis-function-path relax.backends.megatron.loss.vanilla_tis_function
+    --get-mismatch-metrics
     --save-debug-rollout-data "$RUN_DIR/rollout-{rollout_id}.pt"
     --save-debug-train-data "$RUN_DIR/train-{rollout_id}-{rank}.pt"
 )
+if (( BITWISE )); then
+    TRAIN_ARGS+=(--train-infer-bitwise)
+    DEBUG_ARGS+=(
+        --loss-type custom_loss --custom-loss-function-path qwen4_native_boundaries.policy_loss_guard
+        --custom-megatron-before-train-step-hook-path qwen4_optimizer_memory.before_train_step
+        --custom-megatron-before-log-prob-hook-path qwen4_optimizer_memory.before_log_prob
+    )
+fi
 TRACKING_ARGS=(
     --use-metrics-service --use-clearml
     --tb-project-name "${PROJECT_NAME:-Relax/rl/qwen4-openr1mm-bitwise}"
