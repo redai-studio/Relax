@@ -215,6 +215,7 @@ class Envs(metaclass=_EnvsMeta):
 
     # Megatron execution settings; recipes must explicitly opt in.
     RELAX_MEGATRON_SCOPED_ATEN_NO_FILL = EnvProperty("RELAX_MEGATRON_SCOPED_ATEN_NO_FILL", bool, False)
+    RELAX_INLINE_OLD_LOG_PROBS = EnvProperty("RELAX_INLINE_OLD_LOG_PROBS", bool, False, propagate=True)
 
     # Qwen model compatibility and optional training kernels.
     RELAX_LOGPROB_FAST_PATH = EnvProperty("RELAX_LOGPROB_FAST_PATH", bool, False)
