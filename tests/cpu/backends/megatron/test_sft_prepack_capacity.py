@@ -54,3 +54,19 @@ def test_allgather_capacity_rejects_budget_smaller_than_padding(partitioning):
     args = SimpleNamespace(allgather_cp=True, data_pad_size_multiplier=8)
     with pytest.raises(ValueError, match="padding must fit"):
         partitioning._get_micro_batch_token_capacity(args, 10, 1)
+
+
+@pytest.mark.parametrize("strategy", ["balanced", "binpack"])
+def test_lpt_moe_splits_real_rows_and_rejects_replay(partitioning, strategy):
+    args = SimpleNamespace(
+        max_tokens_per_gpu=16,
+        allgather_cp=False,
+        sft_packing_strategy=strategy,
+        sft_dp_balance_strategy="lpt",
+        num_experts=8,
+    )
+    groups, dummy = partitioning.plan_sft_prepack(args, [10, 3, 2], 2)
+    assert not dummy and len(groups) == 2 and all(groups)
+    assert sorted(i for group in groups for i in group) == [0, 1, 2]
+    with pytest.raises(ValueError, match="LPT MoE"):
+        partitioning.plan_sft_prepack(args, [15], 2)

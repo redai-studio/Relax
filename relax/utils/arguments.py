@@ -765,7 +765,8 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 default="kk",
                 help="Assign SFT samples before local packing. kk keeps equal sample counts. lpt assigns the "
                 "longest samples first to the least loaded rank and allows unequal counts. Requires the "
-                "TransferQueue partition_fn callback. With sharded prepacking, LPT runs per shard.",
+                "TransferQueue partition_fn callback. With sharded prepacking, LPT runs per shard. "
+                "LPT MoE training rejects steps that would require dummy microbatches.",
             )
             parser.add_argument(
                 "--sft-packing-strategy",
@@ -4877,24 +4878,6 @@ def relax_validate_args(args):
 
     _validate_cpt_args(args)
     _validate_sft_mask_reasoning_args(args)
-    if args.sft_dp_balance_strategy == "lpt" and (
-        not is_sft_mode(args)
-        or is_i2i_sft(args)
-        or args.task_type != "causal_lm"
-        or args.sft_training_mode != "sft"
-        or args.train_backend != "megatron"
-        or not args.use_dynamic_batch_size
-        or args.n_samples_per_prompt != 1
-        or args.sft_wholepack
-        or args.debug_train_only
-        or args.fully_async
-        or args.hybrid
-    ):
-        raise ValueError(
-            "--sft-dp-balance-strategy lpt requires dynamic Megatron causal-LM SFT with "
-            "--n-samples-per-prompt 1 and no wholepack, debug-only, fully async or hybrid mode."
-        )
-
     if is_offline:
         if not args.custom_dataset_class_path and not args.prompt_data:
             raise ValueError(f"--loss-type {args.loss_type} requires --prompt-data.")
@@ -5214,6 +5197,26 @@ def relax_validate_args(args):
         args.use_routing_replay = True
 
     apply_custom_config_overrides(args)
+    if args.sft_dp_balance_strategy not in ("kk", "lpt"):
+        raise ValueError("--sft-dp-balance-strategy must be kk or lpt")
+    if args.sft_dp_balance_strategy == "lpt" and (
+        not is_sft_mode(args)
+        or is_i2i_sft(args)
+        or args.task_type != "causal_lm"
+        or args.sft_training_mode != "sft"
+        or args.train_backend != "megatron"
+        or not args.use_dynamic_batch_size
+        or args.n_samples_per_prompt != 1
+        or args.sft_wholepack
+        or args.debug_train_only
+        or args.fully_async
+        or args.hybrid
+    ):
+        raise ValueError(
+            "--sft-dp-balance-strategy lpt requires dynamic Megatron causal-LM SFT with "
+            "--n-samples-per-prompt 1 and no wholepack, debug-only, fully async or hybrid mode."
+        )
+
     if getattr(args, "async_eval_reward_num_workers", None) is not None and args.disable_eval_async_judge:
         logger.warning(
             "Ignoring --async-eval-reward-num-workers=%s because "

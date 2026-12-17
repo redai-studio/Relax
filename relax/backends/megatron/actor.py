@@ -1767,8 +1767,8 @@ class MegatronTrainRayActor(TrainRayActor):
         first_device_micro_batch = window.first_device_micro_batch
         first_ready_event = window.first_ready_event
 
-        # Repartition to the DP maximum. LPT ranks with fewer rows than K
-        # use the same zero-loss dummy slots as the regular iterator.
+        # Repartition to the DP maximum. Propagate an unsafe LPT MoE
+        # schedule through the same peer error check as other repack failures.
         repack_error: BaseException | None = None
         if local_k < max_k:
             try:

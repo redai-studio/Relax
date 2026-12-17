@@ -155,14 +155,30 @@ def test_lpt_shards_share_one_step_despite_unequal_counts(data_module, monkeypat
         sft_packing_strategy="balanced",
         qkv_format="thd",
         is_vl_model=True,
-        partial_rollout=False,
+        partial_rollout=True,
+        use_dynamic_global_batch_size=True,
+        sft_dp_balance_strategy="lpt",
         balance_data=False,
         allgather_cp=False,
         qwen38_sft_mok_packing=False,
     )
     rollout = {"total_lengths": lengths, data_module.ROLLOUT_MINI_LOCAL_SAMPLE_COUNTS_KEY: [len(lengths)]}
     iterators, counts = data_module.get_data_iterator(args, [], rollout)
+    assert rollout[data_module.ROLLOUT_MINI_GLOBAL_SAMPLE_COUNTS_KEY] == [6]
     assert counts == [2]
     assert iterators[0].dummy_micro_batch_offsets == expected_dummy
     real = [part for i, part in enumerate(iterators[0].micro_batch_indices) if i not in expected_dummy]
     assert sorted(idx for part in real for idx in part) == list(range(len(lengths)))
+
+    # Even a rank with five rows must reject the step if its peer would
+    # repeat a real sample through the MoE router.
+    args.num_experts = 8
+
+    def reduce_with_min_rows(bounds, *, op, group):
+        assert op == torch.distributed.ReduceOp.MAX
+        assert bounds.tolist() == [1 if len(lengths) == 1 else 2, -len(lengths)]
+        bounds.copy_(torch.tensor([2, -1]))
+
+    monkeypatch.setattr(data_module.dist, "all_reduce", reduce_with_min_rows)
+    with pytest.raises(ValueError, match="LPT MoE"):
+        data_module.get_data_iterator(args, [], rollout)

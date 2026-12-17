@@ -16,6 +16,7 @@ except ModuleNotFoundError as exc:
     mpu = None
 
 from relax.utils.data import zigzag
+from relax.utils.data.packing import needs_unsplit_forward as needs_unsplit_forward
 from relax.utils.data.packing import padded_document_length, vl_cp_document_alignment
 from relax.utils.logging_utils import get_logger
 from relax.utils.reloadable_process_group import ReloadableProcessGroup
@@ -120,16 +121,6 @@ def warmup_static_cp_forward_neighbor_p2p() -> None:
         pp_rank,
         cp_rank,
         cp_size,
-    )
-
-
-def needs_unsplit_forward(args: Namespace, has_mm_inputs: bool = False) -> bool:
-    """Whether the model packs its own VL inputs and splits them across CP
-    ranks."""
-    if getattr(args, "mimo_local_image_cp", False):
-        return False
-    return not getattr(args, "multimodal_input_packer_path", None) and (
-        has_mm_inputs or getattr(args, "is_vl_model", False) or getattr(args, "uses_unsplit_forward", False)
     )
 
 

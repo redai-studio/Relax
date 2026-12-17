@@ -17,7 +17,6 @@ from omegaconf import OmegaConf
 from ray import serve
 from ray.util.placement_group import remove_placement_group
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy, PlacementGroupSchedulingStrategy
-from transfer_queue import SeqlenBalancedSampler
 
 from relax import utils as relax_utils
 from relax.agentic.session.service import (
@@ -453,18 +452,10 @@ class Controller:
                     tp_size=self.config.tensor_model_parallel_size,
                     global_batch_size=self.config.global_batch_size,
                 )
-            elif self.config.sft_dp_balance_strategy == "lpt":
-                from relax.utils.data.sft_dp_balance import LptSampler
-
-                # TransferQueue still selects a full batch using the nominal per-rank request.
-                if self.config.global_batch_size % dp_size:
-                    raise ValueError("lpt requires global_batch_size divisible by DP size")
-                sampler = LptSampler(dp_size=dp_size)
             else:
-                sampler = SeqlenBalancedSampler(
-                    n_samples_per_prompt=self.config.n_samples_per_prompt,
-                    dp_size=dp_size,
-                )
+                from relax.utils.data.sft_dp_balance import build_sft_sampler
+
+                sampler = build_sft_sampler(self.config, dp_size)
             logger.info(f"Using {type(sampler).__name__} with dp_size={dp_size}")
         elif getattr(self.config, "balance_data", False):
             sampler = IdentityWindowSampler(dp_size=dp_size, placement="balanced")
