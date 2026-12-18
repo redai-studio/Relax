@@ -164,7 +164,6 @@ PY
 )
 mkdir -p "${SAVE_DIR}/${EXP_NAME}/logs"
 ray job submit \
-    ${RAY_NO_WAIT:+--no-wait} \
     --address="${RAY_JOB_ADDRESS:-${RAY_DASHBOARD_ADDRESS:-http://127.0.0.1:8265}}" \
     ${WORKING_DIR:+--working-dir "${WORKING_DIR}"} \
     --runtime-env-json="${RUNTIME_ENV_JSON}" \

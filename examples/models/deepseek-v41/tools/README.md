@@ -15,7 +15,7 @@ SFT 的 `PROMPT_DATA` 和可选的 `VAL_DATA` 指向多模态 JSONL，使用 `me
 ```bash
 export MODEL_DIR=/path/to/models
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
-TOOLS="$PWD/examples/models/deepseek-v4.1/tools"
+TOOLS="$PWD/examples/models/deepseek-v41/tools"
 SOURCE_1017="$MODEL_DIR/DeepSeek-V4.1-Flash-1017"
 BASE_1017="$MODEL_DIR/DeepSeek-V4.1-Flash-1017-bf16-vision"
 convert=(python "$TOOLS/convert_to_bf16.py" --model-dir "$SOURCE_1017" --save-dir "$BASE_1017")
@@ -31,8 +31,10 @@ convert=(python "$TOOLS/convert_to_bf16.py" --model-dir "$SOURCE_1017" --save-di
 
 在 head 节点的仓库根目录执行对应的命令，沿用上面的 `MODEL_DIR`。SFT 默认读取 `DATA_DIR/train.jsonl`，如存在 `val.jsonl` 则启用验证。续训已有 SFT 实验时，将 `EXP_NAME` 设为原 checkpoint 目录名。
 
+OpenR1 GRPO 默认采用 Low Thinking、2,048 个提示词 token、6,144 个回答 token 和 CP2。[判分函数](../rewards/openr1mm.py) 只比较 `</think>` 后唯一一对非空 `<answer>...</answer>` 中的答案。每次启动会在 `SAVE_DIR` 下新建带时间戳的实验目录，日志写入 `logs/submit.log`，每 50 步保存一次权重到 `checkpoint/`，只保留最近一份。续训时显式传入 `--load` 和已有的 checkpoint 目录。
+
 ```bash
-SCRIPTS=examples/models/deepseek-v4.1/scripts
+SCRIPTS=examples/models/deepseek-v41/scripts
 DATA_DIR=/path/to/sft-jsonl SAVE_DIR=/path/to/sft-runs \
   bash scripts/entrypoint/ray-job.sh "$SCRIPTS/run-deepseek-v4.1-flash-1017-sft-128xh800.sh"
 

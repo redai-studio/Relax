@@ -15,7 +15,7 @@ Run from the Relax repository root in the training environment. Set `SOURCE_1017
 ```bash
 export MODEL_DIR=/path/to/models
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
-TOOLS="$PWD/examples/models/deepseek-v4.1/tools"
+TOOLS="$PWD/examples/models/deepseek-v41/tools"
 SOURCE_1017="$MODEL_DIR/DeepSeek-V4.1-Flash-1017"
 BASE_1017="$MODEL_DIR/DeepSeek-V4.1-Flash-1017-bf16-vision"
 convert=(python "$TOOLS/convert_to_bf16.py" --model-dir "$SOURCE_1017" --save-dir "$BASE_1017")
@@ -31,8 +31,10 @@ To resume an interrupted conversion, append `--resume` to the same command. The 
 
 Run the appropriate command from the repository root on the head node with `MODEL_DIR` set as above. SFT reads `DATA_DIR/train.jsonl` by default and enables validation when `val.jsonl` is present. To resume an existing SFT run, set `EXP_NAME` to its original checkpoint directory name.
 
+OpenR1 GRPO uses low reasoning effort, a 2,048-token prompt limit, a 6,144-token response limit and CP2. The [reward function](../rewards/openr1mm.py) scores only the single nonempty `<answer>...</answer>` block after `</think>`. Each launch creates a timestamped run directory under `SAVE_DIR` with logs in `logs/submit.log`. It saves weights every 50 steps in `checkpoint/` and keeps the latest checkpoint. To resume, pass `--load` with an existing checkpoint directory.
+
 ```bash
-SCRIPTS=examples/models/deepseek-v4.1/scripts
+SCRIPTS=examples/models/deepseek-v41/scripts
 DATA_DIR=/path/to/sft-jsonl SAVE_DIR=/path/to/sft-runs \
   bash scripts/entrypoint/ray-job.sh "$SCRIPTS/run-deepseek-v4.1-flash-1017-sft-128xh800.sh"
 
