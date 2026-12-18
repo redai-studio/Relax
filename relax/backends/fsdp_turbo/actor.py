@@ -450,6 +450,8 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         if any(count == 0 for count in counts) and any(count > 0 for count in counts):
             raise RuntimeError(f"Uneven Turbo data slots cannot enter FSDP training safely: {counts}")
         if not fetched:
+            if rollout_id + 1 == self.args.num_rollout:
+                collect_manual_gc(self.args, final=True)
             logger.warning(f"[fsdp_turbo] no training data for rollout_id={rollout_id}; skipping step")
             return
         rollout_data = _concat_rollout_batches(fetched) if len(fetched) > 1 else fetched[0]
@@ -584,6 +586,11 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         if on_step_end is not None:
             on_step_end()
 
+        # Include the final collection in the last training step's throughput.
+        is_train_done = rollout_id + 1 == self.args.num_rollout
+        if is_train_done:
+            collect_manual_gc(self.args, final=True)
+
         # Exclude checkpoint, weight sync, and eval from actor_train.
         Timer().end("actor_train")
 
@@ -603,7 +610,6 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             tracking_utils.log(self.args, log_dict, step_key="train/step")
             logger.info(f"step {rollout_id}: {log_dict}")
 
-        is_train_done = (rollout_id + 1) == self.args.num_rollout
         if should_save_checkpoint(self.args, rollout_id + 1):
             self.save_model(rollout_id, force_sync=is_train_done)
 
@@ -628,8 +634,6 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         # --distributed-timeout-minutes, and the other ranks must not block
         # in the Gloo gather while it runs.
         self._await_final_evaluation(rollout_id)
-        if is_train_done:
-            collect_manual_gc(self.args, final=True)
 
     def _train_sft(
         self,
