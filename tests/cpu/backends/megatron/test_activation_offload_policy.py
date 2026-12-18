@@ -13,6 +13,197 @@ def test_activation_offload_budget_declines_new_buffer_without_allocation():
     assert pool.reserved == 0
 
 
+def test_attention_input_replays_wide_intermediate_without_losing_residual_gradients():
+    import weakref
+    from contextvars import ContextVar
+
+    class Mix(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.tensor(0.5))
+
+        def forward(self, x, *, return_residual):
+            wide = x * self.weight
+            self.intermediate = weakref.ref(wide)
+            return wide.square().sum(-1), None, x if return_residual else None
+
+    mix = Mix()
+    active = ContextVar("active", default=None)
+    offload._checkpoint_attention_input(SimpleNamespace(self_attention_hyper_connection=mix), active)
+    x = torch.arange(8.0).reshape(2, 4).requires_grad_()
+    token = active.set([])
+    try:
+        y, _, residual = mix(x, return_residual=True)
+    finally:
+        active.reset(token)
+    assert mix.intermediate() is None  # backward must regenerate the wide square input
+    (y.sum() + residual.sum()).backward()
+    torch.testing.assert_close(x.grad, 1 + 0.5 * x.detach())
+    torch.testing.assert_close(mix.weight.grad, x.detach().square().sum())
+
+
+@pytest.fixture
+def host_copy_queue(monkeypatch):
+    from contextlib import nullcontext
+
+    from relax.utils.activation_transfer import TransferQueue
+
+    # Exercise the actual queue and tensor copies. CUDA stream/fence calls are
+    # the only device boundary. Hardware ordering is covered in the CUDA suite.
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+
+    def create(record_event, direction="d2h"):
+        return TransferQueue(SimpleNamespace(device=torch.device("cpu"), record_event=record_event), direction)
+
+    return create
+
+
+def test_activation_prefetch_budget_counts_ready_saves_until_release(host_copy_queue, monkeypatch):
+    import weakref
+
+    stream = SimpleNamespace(record_event=lambda: SimpleNamespace(query=lambda: True))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: stream)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 0)
+    src = torch.arange(8)
+    monkeypatch.setattr(offload, "_PREFETCH_BYTES", src.nbytes)
+    # Real save/restore and queue, substituting pageable CPU storage for pinned memory.
+    rt = SimpleNamespace(
+        device=src.device,
+        pool=offload._Pool(2 * src.nbytes),
+        downloads=host_copy_queue(stream.record_event),
+        uploads=host_copy_queue(stream.record_event, "h2d"),
+        limit=1024,
+    )
+    layer = offload._LayerSaves(rt, torch.nn.Module(), 1)
+
+    def save(value):
+        buf = rt.pool.take(value.nbytes)
+        buf.buffer = torch.empty(value.nbytes, dtype=torch.uint8)
+        item = offload._Save(value, buf, rt, "test/D2H")
+        layer.handles.append(weakref.ref(item))
+        item.done.result(timeout=5)
+        return item
+
+    first, second = save(src), save(src + 1)
+    layer.prefetch(None)
+    second.ready.result(timeout=5)
+    rt.uploads.submit(torch.zeros(1), torch.ones(1), 4, (), "marker").result(timeout=5)
+    torch.testing.assert_close(second.value, src + 1)
+    layer.prefetch(None)
+    assert first.ready is None
+    del second
+    layer.prefetch(None)
+    first.ready.result(timeout=5)
+    torch.testing.assert_close(first.value, src)
+
+
+def test_activation_queue_holds_storage_until_last_chunk_completes(host_copy_queue):
+    import weakref
+    from threading import Event
+
+    polling, complete = Event(), Event()
+
+    def query():
+        polling.set()
+        return complete.is_set()
+
+    queue = host_copy_queue(lambda: SimpleNamespace(query=query))
+    src, dst = torch.arange(8), torch.empty(8, dtype=torch.int64)
+    source, target = weakref.ref(src), weakref.ref(dst)
+    ticket = queue.submit(dst, src, src.nbytes, (), "test/lifetime")
+    del src, dst
+    try:
+        assert polling.wait(timeout=5)
+        assert ticket.done() and not ticket.host_reusable()
+        assert source() is not None and target() is not None
+        torch.testing.assert_close(target(), source())
+    finally:
+        complete.set()
+    queue.submit(torch.zeros(1), torch.ones(1), 4, (), "test/marker").result(timeout=5)
+    assert source() is None and target() is None
+
+
+def test_activation_reclaim_stops_at_the_chunk_being_issued(host_copy_queue):
+    from threading import Event, current_thread
+
+    # Stop it between submitting the first chunk and publishing its fence.
+    entered, release, dma_complete = Event(), Event(), Event()
+    producer_thread = current_thread()
+
+    def query():
+        assert current_thread() is not producer_thread
+        return dma_complete.is_set()
+
+    fence = SimpleNamespace(query=query)
+
+    def record_event():
+        entered.set()
+        if not release.wait(timeout=5):
+            raise TimeoutError("first chunk was never released")
+        return fence
+
+    queue = host_copy_queue(record_event)
+    source = torch.arange(8, dtype=torch.int32)
+    pool = offload._Pool(source.nbytes)
+    block = pool.take(source.nbytes)
+    assert block is not None
+    block.buffer = torch.full_like(source, -1).view(torch.uint8)
+    dest = block.allocate(source.nbytes, source.dtype)
+    producer = SimpleNamespace(query=lambda: True)
+    ticket = queue.submit(dest, source, 8, (producer,), "test/withdraw")
+    try:
+        assert entered.wait(timeout=5)
+        assert queue.reclaim_source(ticket) is source
+        assert not ticket.done()
+        pool.put(block, ticket)
+        release.set()
+        assert ticket.result(timeout=5) is fence
+        # The event has been recorded, but the DMA still owns the host pages.
+        assert pool.take(source.nbytes) is None
+    finally:
+        release.set()
+        dma_complete.set()
+    # A following copy can only start after the previous one has finished.
+    queue.submit(torch.empty_like(source), source, source.nbytes, (), "test/marker").result(timeout=5)
+    assert pool.take(source.nbytes) is block
+    assert queue.reclaim_source(ticket) is None
+    torch.testing.assert_close(dest, torch.tensor([0, 1, -1, -1, -1, -1, -1, -1], dtype=torch.int32))
+
+
+def test_priority_enters_during_driver_poll_and_invalidates_previous_admission(host_copy_queue):
+    from threading import Event
+
+    polling, resume, checked_fence, completed = (Event() for _ in range(4))
+
+    def producer_ready():
+        polling.set()
+        if not resume.wait(timeout=5):
+            raise TimeoutError("dependency query held the submission lock")
+        return True
+
+    def native_ready():
+        checked_fence.set()
+        return completed.is_set()
+
+    queue = host_copy_queue(lambda: SimpleNamespace(query=completed.is_set))
+    src = torch.ones(2)
+    dst = torch.zeros_like(src)
+    ticket = queue.submit(dst, src, 8, (SimpleNamespace(query=producer_ready),), "test/native")
+    try:
+        assert polling.wait(timeout=5)
+        with queue.priority(lambda: SimpleNamespace(query=native_ready)):
+            pass
+        resume.set()
+        assert checked_fence.wait(timeout=5)
+        torch.testing.assert_close(dst, torch.zeros_like(src))
+    finally:
+        resume.set()
+        completed.set()
+    ticket.result(timeout=5)
+    torch.testing.assert_close(dst, src)
+
+
 def test_activation_offload_version_witness_detects_write_after_original_view_dies():
     import torch
 
@@ -109,10 +300,11 @@ def test_selective_offload_splits_mixed_checkpoints_and_leaves_mtp_native(monkey
             else:
                 self.self_attention = QwenSparseSelfAttention() if i % 4 == 0 else GatedDeltaNet()
             self.mlp = Attention()
+            self.self_attention_hyper_connection = Attention()
             self.config = SimpleNamespace(distribute_saved_activations=False)
 
         def forward(self, hidden_states, **kwargs):
-            h = hidden_states + self.self_attention(hidden_states)
+            h = hidden_states + self.self_attention(self.self_attention_hyper_connection(hidden_states))
             return self._forward_mlp(h), None
 
     class Decoder(TransformerBlock if native else Qwen3VLTransformerBlock):
@@ -184,6 +376,9 @@ def test_selective_offload_splits_mixed_checkpoints_and_leaves_mtp_native(monkey
     if native:
         selected = list(range(1, 9)) if modules == ("layer",) else [3]
     assert [layer.self_attention.calls for layer in dec.layers] == [1 if i in selected else 2 for i in range(1, 9)]
+    assert all(
+        layer.self_attention_hyper_connection.calls == (1 if modules == ("layer",) else 2) for layer in dec.layers
+    )
     assert all(layer.mlp.calls == (1 if modules == ("layer",) else 2) for layer in dec.layers)
     assert mtp.calls == 2
     assert calls == list(reversed(selected))

@@ -6,7 +6,42 @@ from relax.backends.megatron import activation_offload as offload
 from relax.utils.activation_transfer import priority_transfers
 
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA GPU for async pinned DMA")
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA GPU for pinned transfers")
+
+
+@pytest.mark.skipif(not torch.version.cuda, reason="requires the NVIDIA Triton backend")
+def test_activation_offload_sm_copies_unaligned_chunks_in_both_directions(monkeypatch):
+    pytest.importorskip("triton")
+    from relax.utils import activation_copy
+
+    # A DMA fallback could also produce the correct values. Observe real SM
+    # launches and compare each direction independently, including guard bytes.
+    launch = activation_copy.copy_on_sm
+    streams = set()
+
+    def observe(dst, src):
+        launch(dst, src)
+        streams.add((dst.is_cuda, torch.cuda.current_stream().cuda_stream))
+
+    monkeypatch.setattr(activation_copy, "copy_on_sm", observe)
+    device = torch.device("cuda", torch.cuda.current_device())
+    rt = offload._Runtime(device, 1)
+    expected = torch.arange(32789, dtype=torch.int32).to(torch.uint8)
+    host = torch.full((expected.numel() + 2,), 77, dtype=torch.uint8, pin_memory=True)
+    data = expected.to(device)
+    target = torch.full_like(host, 88, device=device)
+    gate = torch.cuda.current_stream().record_event()
+    down = rt.downloads.submit(host[1:-1], data, 16387, (gate,), "test/D2H")
+    down.result(timeout=30).synchronize()
+    torch.testing.assert_close(host[1:-1], expected)
+    assert host[0] == host[-1] == 77
+    host[1:-1].bitwise_not_()
+    up = rt.uploads.submit(target[1:-1], host[1:-1], 16387, (gate,), "test/H2D")
+    up.result(timeout=30).synchronize()
+    result = target.cpu()
+    torch.testing.assert_close(result[1:-1], expected.bitwise_not())
+    assert result[0] == result[-1] == 88
+    assert streams == {(False, rt.downloads.stream.cuda_stream), (True, rt.uploads.stream.cuda_stream)}
 
 
 @pytest.mark.parametrize("prefetch", [False, True])
@@ -27,6 +62,12 @@ def test_activation_offload_restores_saved_values_and_gradients_on_consumer_stre
         # Both saves outlive their original Python views while the worker is
         # paused. Exercise reuse of same-sized blocks on the producer stream.
         torch.empty_like(x).fill_(123)
+    # Ensure this exercises the real round trip even if backward catches the worker.
+    assert forward.handles
+    for ref in forward.handles:
+        saved = ref()
+        assert saved is not None
+        saved.done.result(timeout=15).synchronize()
     if prefetch:
         rt.limit = 1 << 50
         forward.prefetch(x.detach())
@@ -36,6 +77,26 @@ def test_activation_offload_restores_saved_values_and_gradients_on_consumer_stre
         actual = torch.autograd.grad(out.sum(), x)[0]
     torch.cuda.current_stream(device).wait_stream(consumer)
     torch.testing.assert_close(actual, 26 * x + 4)
+
+
+def test_activation_restore_during_priority_reuses_queued_source_without_upload():
+    device = torch.device("cuda", torch.cuda.current_device())
+    rt = offload._Runtime(device, 1)
+    layer = offload._LayerSaves(rt, torch.nn.Module(), 1)
+    producer = torch.cuda.Stream(device=device)
+    with rt.downloads.priority(), rt.uploads.priority():
+        with torch.cuda.stream(producer):
+            value = torch.arange(4096, device=device).reshape(64, 64).T
+            ptr = value.data_ptr()
+            saved = layer.pack(value)
+            del value
+        # Neither worker can run until this scope exits. No H2D or CPU wait is needed.
+        ready = saved.restore(rt, "test/H2D")
+        assert ready.done()
+        restored = layer.unpack(saved)
+        assert restored.data_ptr() == ptr
+        assert restored.stride() == (1, 64)
+    torch.testing.assert_close(restored.cpu(), torch.arange(4096).reshape(64, 64).T)
 
 
 def test_offload_priority_allows_metadata_before_bulk_and_promotes_waiting_consumer():
