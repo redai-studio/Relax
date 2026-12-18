@@ -242,7 +242,7 @@ class SGLangProducer(Producer):
             sample.rollout_replay_refs = refs
         else:
             if "routed_experts" in meta:
-                allow_mismatch = getattr(args, "train_backend", None) == "fsdp_turbo" and bool(
+                allow_mismatch = args.train_backend == "fsdp_turbo" and bool(
                     getattr(args, "routing_replay_allow_mismatch", False)
                 )
                 sample.rollout_routed_experts = decode_routed_experts(

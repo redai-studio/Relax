@@ -120,7 +120,6 @@ class GenRMManager(MultiEngineManager):
 
     def _build_engine_env_vars(self) -> dict[str, str]:
         env_vars = {name: "1" for name in NOSET_VISIBLE_DEVICES_ENV_VARS_LIST} | {
-            "SGL_JIT_DEEPGEMM_PRECOMPILE": "false",
             "SGLANG_JIT_DEEPGEMM_PRECOMPILE": "false",
             # See rollout.py: recent SGLang reads SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK
             # (default True) and the deprecation shim value-copies SGL_DISABLE_* into it,

@@ -566,3 +566,96 @@ class TestReceiverScaleLayout:
         resolved = resolve_receiver_quantization_config(args, None, groups, engine_overrides=overrides)
         with pytest.raises(ValueError, match="different FP8 scale layouts"):
             qf.quantize_params_fp8(args, name, converted, resolved)
+
+
+class TestHybridInnerLayerAllowlist:
+    _FP8_CONFIG = {
+        "quant_method": "fp8",
+        "fmt": "e4m3",
+        "activation_scheme": "dynamic",
+        "weight_block_size": [128, 128],
+    }
+    _ARGS = SimpleNamespace(
+        sglang_fp8_gemm_runner_backend="auto",
+        sglang_moe_runner_backend="auto",
+        sglang_moe_a2a_backend="none",
+        sglang_dtype="bfloat16",
+    )
+
+    @pytest.mark.parametrize(
+        ("megatron_name", "hf_name", "expected_quantized"),
+        [
+            (
+                "module.module.decoder.layers.0.inner_layer.self_attention.linear_kv_proj.weight",
+                "layers.0.attn.wkv.weight",
+                True,
+            ),
+            (
+                "module.module.decoder.layers.4.inner_layer.self_attention.core_attention.indexer.linear_wq_b.weight",
+                "layers.2.attn.indexer.wq_b.weight",
+                True,
+            ),
+            (
+                "module.module.decoder.layers.1.inner_layer.mlp.experts.linear_fc1.weight0",
+                "layers.0.ffn.experts.0.w1.weight",
+                True,
+            ),
+            (
+                "module.module.decoder.layers.1.inner_layer.mlp.shared_experts.linear_fc1.weight",
+                "layers.0.ffn.shared_experts.w1.weight",
+                True,
+            ),
+            (
+                "module.module.mtp.layers.0.mtp_model_layer.layers.0.inner_layer.self_attention.linear_proj.weight",
+                "mtp.0.attn.wo_b.weight",
+                True,
+            ),
+            (
+                "module.module.mtp.layers.0.mtp_model_layer.self_attention.wq_b.weight",
+                "model.layers.61.self_attn.indexer.wq_b.weight",
+                True,
+            ),
+            (
+                "module.module.mtp.layers.0.transformer_layer.self_attention.linear_proj.weight",
+                "model.layers.61.self_attn.o_proj.weight",
+                True,
+            ),
+            (
+                "module.module.language_model.decoder.layers.0.inner_layer.self_attention.linear_q_up_proj.weight",
+                "language_model.layers.0.self_attn.q_b_proj.weight",
+                True,
+            ),
+            (
+                "module.module.language_model.mtp.layers.0.mtp_model_layer.layers.0.inner_layer.mlp.experts.linear_fc2.weight3",
+                "language_model.mtp.0.mlp.experts.3.down_proj.weight",
+                True,
+            ),
+            ("module.module.decoder.layers.0.hyper_connection.mapping_proj.weight", "layers.0.hc_attn_fn", False),
+            (
+                "module.module.decoder.layers.0.inner_layer.self_attention.linear_o_group_proj",
+                "layers.0.attn.wo_a.weight",
+                False,
+            ),
+            (
+                "module.module.decoder.layers.4.inner_layer.self_attention.core_attention.compressor.linear_wkv.weight",
+                "layers.2.attn.compressor.wkv.weight",
+                False,
+            ),
+            (
+                "module.module.vision_model.decoder.layers.0.self_attention.linear_qkv.weight",
+                "visual.blocks.0.attn.qkv.weight",
+                False,
+            ),
+            (
+                "module.module.decoder.layers.1.inner_layer.mlp.experts.linear_fc1.weight0.extra",
+                "layers.0.ffn.experts.0.w1.extra",
+                False,
+            ),
+        ],
+    )
+    def test_hybrid_and_mtp_allowlist(self, monkeypatch, megatron_name, hf_name, expected_quantized):
+        weight = torch.zeros(128, 128, dtype=torch.bfloat16)
+        monkeypatch.setattr(qf, "should_deepgemm_weight_requant_ue8m0", lambda **_: False)
+        monkeypatch.setattr(qf, "_quantize_param", lambda name, *_a, **_k: [(name, "Q")])
+        out = qf.quantize_params_fp8(self._ARGS, megatron_name, [(hf_name, weight)], self._FP8_CONFIG)
+        assert out == ([(hf_name, "Q")] if expected_quantized else [(hf_name, weight)])

@@ -15,10 +15,9 @@ RUN --mount=type=bind,from=harbor_assets,source=harbor-wheelhouse-0.24.0,target=
     --mount=type=bind,source=examples/claude_code_harbor/docker/image.py,target=/tmp/harbor-image.py \
     --mount=type=bind,source=examples/claude_code_harbor/docker/assets.lock.json,target=/tmp/harbor-assets.lock.json \
     --mount=type=bind,source=examples/claude_code_harbor/sandbox-runtime-0.0.77-apptainer.patch,target=/tmp/harbor-srt.patch \
-    --mount=type=bind,source=docker/patch/transferqueue/9784ad0-assignment-transform.patch,target=/tmp/harbor-tq.patch \
     python3 /tmp/harbor-image.py install --assets /tmp/harbor-assets \
         --lock /tmp/harbor-assets.lock.json --patch /tmp/harbor-srt.patch \
-        --tq-patch /tmp/harbor-tq.patch
+        --tq-commit 806f2167578cc4572df631bcc77a1c3b50bfc9d9
 
 ENV RELAX=/root/Relax \
     MEGATRON=/root/Megatron-LM \

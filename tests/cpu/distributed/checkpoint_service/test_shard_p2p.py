@@ -459,6 +459,7 @@ def test_shard_p2p_admission_checks_cuda_device() -> None:
 
     base = SimpleNamespace(
         use_shard_p2p_weight_sync=True,
+        train_backend="megatron",
         colocate=True,
         rollout_external=False,
         megatron_to_hf_mode="bridge",

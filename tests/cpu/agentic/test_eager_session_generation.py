@@ -44,6 +44,8 @@ async def harness(*, mode="train", **overrides):
         opd_teacher_prompt_key=None,
         opd_teacher_image_key=None,
         use_opd=False,
+        agent_env=[],
+        train_backend="megatron",
         fully_async=False,
         partial_rollout=False,
         partial_rollout_max_aborted_count=None,
@@ -632,17 +634,26 @@ async def test_eval_runtimes_share_shards_without_sharing_late_startup_observati
 async def test_total_first_ir_deadline_also_bounds_a_pending_stage_waiter(monkeypatch):
     monkeypatch.setattr(service_module, "_FIRST_IR_TIMEOUT_S", 0.03)
     async with harness() as h:
-        stream = await h.prepare()
-        sessions = tuple(h.shard._groups[stream.group_id].sessions)
+        launcher = h.shard._agent_launcher
+        start_agent = launcher.start_agent
 
-        async def wait_for_first_ir(first_ir_ready, **_kwargs):
+        async def wait_for_first_ir(first_ir_ready, *, queue_timeout_s, startup_timeout_s):
             await first_ir_ready.wait()
 
-        for session in sessions:
-            h.processes[session.session_id].wait_for_first_ir = wait_for_first_ir
+        waiter = AsyncMock(side_effect=wait_for_first_ir)
+
+        def start_with_waiter(*args, **kwargs):
+            process = start_agent(*args, **kwargs)
+            process.wait_for_first_ir = waiter
+            return process
+
+        launcher.start_agent = start_with_waiter
+        stream = await h.prepare()
         await h.runtime.lease_group(stream, 0)
         assert await asyncio.wait_for(h.runtime.collect_group(stream), 2) is None
+        waiter.assert_awaited()
         assert not h.runtime.resident_group_count
+        await eventually(lambda: not h.shard._session_records)
         metrics = await h.runtime.collect_first_request_metrics()
         assert metrics["agentic/startup/first_ir_timeout_count"] >= 1
         assert metrics["agentic/startup/first_ir_waiting_count"] == 0

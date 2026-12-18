@@ -13,44 +13,114 @@ if [[ "$layers" != 48 ]]; then
     exit 1
 fi
 
+RESOURCE_ARGS=(
+    --resource '{"actor":[1,64],"rollout":[1,64]}'
+    --num-gpus-per-node 8
+    --num-data-storage-units 16
+    --max-staleness 0
+)
+
 CKPT_ARGS=(
-    --hf-checkpoint "$HF_CHECKPOINT" --ref-load "$HF_CHECKPOINT" --trust-remote-code
+    --hf-checkpoint "$HF_CHECKPOINT"
+    --ref-load "$HF_CHECKPOINT"
+    --trust-remote-code
     --sglang-hf-checkpoint "${ROLLOUT_MODEL_DIR:-$HF_CHECKPOINT}"
     --megatron-to-hf-mode bridge
 )
 if (( SAVE_INTERVAL > 0 )); then
-    CKPT_ARGS+=(--load "$SAVE_DIR" --save "$SAVE_DIR" --save-interval "$SAVE_INTERVAL" --max-actor-ckpt-to-keep 2)
+    CKPT_ARGS+=(
+        --load "$SAVE_DIR"
+        --save "$SAVE_DIR"
+        --save-interval "$SAVE_INTERVAL"
+        --max-actor-ckpt-to-keep 2
+    )
 fi
+
+ACTOR_ARGS=(
+    --tensor-model-parallel-size 2
+    --pipeline-model-parallel-size 4
+    --pipeline-model-parallel-layout 'Et*11|t*13|t*14|t*10L'
+    --expert-model-parallel-size 16
+    --expert-tensor-parallel-size 1
+    --sequence-parallel
+    --qkv-format thd
+    --freeze-vision-model
+    --freeze-vision-projection
+    --bf16
+)
+
+PERF_ARGS=(
+    --seq-length "$CONTEXT_LENGTH"
+    --use-dynamic-batch-size
+    --max-tokens-per-gpu "$TOKENS_PER_GPU"
+    --log-probs-max-tokens-per-gpu "$TOKENS_PER_GPU"
+    --log-probs-chunk-size 4096
+    --attention-backend fused
+    --attention-softmax-in-fp32
+    --moe-permute-fusion
+    --recompute-granularity full
+    --recompute-method uniform
+    --recompute-num-layers 1
+    --recompute-loss-function
+)
+
+OPTIMIZER_ARGS=(
+    --optimizer adam
+    --lr "${LEARNING_RATE:-1e-6}"
+    --lr-decay-style constant
+    --weight-decay 0.1
+    --adam-beta1 0.9
+    --adam-beta2 0.98
+    --clip-grad 1
+    --accumulate-allreduce-grads-in-fp32
+    --optimizer-cpu-offload
+    --optimizer-offload-fraction 1.0
+    --overlap-cpu-optimizer-d2h-h2d
+    --use-precision-aware-optimizer
+    --calculate-per-token-loss
+)
+
+ROLLOUT_ARGS=(
+    --prompt-data "$PROMPT_DATA"
+    --num-steps-per-rollout 1
+    --rollout-shuffle
+    --balance-data
+)
+
+GRPO_ARGS=(
+    --advantage-estimator grpo
+    --eps-clip 0.2
+    --eps-clip-high 0.28
+)
+
+SGLANG_ARGS=(
+    --rollout-num-gpus-per-engine 16
+    --sglang-pp-size 1
+    --sglang-router-policy consistent_hashing
+    --sglang-router-request-timeout-secs 1800
+    --sglang-watchdog-timeout 3600
+    --sglang-context-length "$CONTEXT_LENGTH"
+    --sglang-chunked-prefill-size 2048
+    --sglang-json-model-override-args '{"moe_router_dtype":"float32"}'
+    --sglang-dtype bfloat16
+    --sglang-mem-fraction-static 0.85
+)
 
 TRAIN_CMD=(
     "${PYTHON:-python3}" -m relax.entrypoints.train
-    --resource '{"actor":[1,64],"rollout":[1,64]}' --num-gpus-per-node 8
-    --num-data-storage-units 16 --max-staleness 0
+    "${RESOURCE_ARGS[@]}"
     "${CKPT_ARGS[@]}"
     "${MODEL_ARGS[@]}"
-    --tensor-model-parallel-size 2 --pipeline-model-parallel-size 4
-    --pipeline-model-parallel-layout 'Et*11|t*13|t*14|t*10L'
-    --expert-model-parallel-size 16 --expert-tensor-parallel-size 1
-    --sequence-parallel --qkv-format thd
-    --freeze-vision-model --freeze-vision-projection --bf16
-    --seq-length "$CONTEXT_LENGTH" --use-dynamic-batch-size --max-tokens-per-gpu "$TOKENS_PER_GPU"
-    --log-probs-max-tokens-per-gpu "$TOKENS_PER_GPU" --log-probs-chunk-size 4096
-    --attention-backend fused --attention-softmax-in-fp32 --moe-permute-fusion
-    --recompute-granularity full --recompute-method uniform --recompute-num-layers 1 --recompute-loss-function
-    --optimizer adam --lr "${LEARNING_RATE:-1e-6}" --lr-decay-style constant --weight-decay 0.1
-    --adam-beta1 0.9 --adam-beta2 0.98 --clip-grad 1 --accumulate-allreduce-grads-in-fp32
-    --optimizer-cpu-offload --optimizer-offload-fraction 1.0 --overlap-cpu-optimizer-d2h-h2d
-    --use-precision-aware-optimizer --calculate-per-token-loss
-    --prompt-data "$PROMPT_DATA" --num-steps-per-rollout 1 --rollout-shuffle --balance-data
-    --advantage-estimator grpo --eps-clip 0.2 --eps-clip-high 0.28
-    --rollout-num-gpus-per-engine 16 --sglang-pp-size 1
-    --sglang-router-policy consistent_hashing --sglang-router-request-timeout-secs 1800
-    --sglang-watchdog-timeout 3600 --sglang-context-length "$CONTEXT_LENGTH" --sglang-chunked-prefill-size 2048
-    --sglang-json-model-override-args '{"moe_router_dtype":"float32"}'
-    --sglang-dtype bfloat16 --sglang-disable-cuda-graph --sglang-mem-fraction-static 0.85
+    "${ACTOR_ARGS[@]}"
+    "${PERF_ARGS[@]}"
+    "${OPTIMIZER_ARGS[@]}"
+    "${ROLLOUT_ARGS[@]}"
+    "${GRPO_ARGS[@]}"
+    "${SGLANG_ARGS[@]}"
     "${TASK_ARGS[@]}"
     "$@"
 )
+
 if [[ "${DRY_RUN:-0}" == 1 ]]; then
     printf '%q ' "${TRAIN_CMD[@]}"
     printf '\n'
@@ -76,7 +146,9 @@ elif [[ -z "${RELAX_ENTRYPOINT_MODE:-}" ]]; then
     export RELAX_SKIP_CLUSTER_CLEANUP=${RELAX_SKIP_CLUSTER_CLEANUP:-1}
     exec bash "$SCRIPTS_DIR/entrypoint/ray-job.sh" "${BASH_SOURCE[1]}" "$HF_CHECKPOINT" "$PROMPT_DATA" "$SAVE_DIR" "$@"
 fi
-ray job submit ${RAY_NO_WAIT:+--no-wait} \
+ray job submit \
+    ${RAY_NO_WAIT:+--no-wait} \
     --address="${RAY_API_SERVER_ADDRESS:?set RAY_DASHBOARD_ADDRESS}" \
     ${WORKING_DIR:+--working-dir "$WORKING_DIR"} \
-    --runtime-env-json="${RUNTIME_ENV_JSON:?missing Ray entrypoint runtime environment}" -- "${TRAIN_CMD[@]}"
+    --runtime-env-json="${RUNTIME_ENV_JSON:?missing Ray entrypoint runtime environment}" \
+    -- "${TRAIN_CMD[@]}"

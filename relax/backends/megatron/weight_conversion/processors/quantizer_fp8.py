@@ -111,59 +111,41 @@ def quantize_params_fp8(args, megatron_name, converted_named_params, quantizatio
     if modules_to_not_convert:
         return _quantize_params_fp8_by_ignore_list(converted_named_params, set(modules_to_not_convert), quantize)
 
-    decoder_layers_pattern = r"module\.module\.decoder\.layers\.(\d+)\.(.+)"
+    decoder_layers_pattern = r"module\.module\.(?:language_model\.)?decoder\.layers\.(\d+)\.(.+)"
     match = re.match(decoder_layers_pattern, megatron_name)
 
     if not match:
         # check mtp layers
-        mtp_layer_pattern = r"module\.module\.mtp\.layers\.(\d+)\.(.+)"
+        mtp_layer_pattern = r"module\.module\.(?:language_model\.)?mtp\.layers\.(\d+)\.(.+)"
         match = re.match(mtp_layer_pattern, megatron_name)
         if not match:
             return converted_named_params
         layer_idx, rest = match.groups()
-        rest = rest.replace("transformer_layer.", "")
+        rest = re.sub(r"^(?:transformer_layer|mtp_model_layer(?:\.layers\.\d+)?)\.", "", rest)
     else:
         layer_idx, rest = match.groups()
+    if rest.startswith("inner_layer."):
+        rest = rest[len("inner_layer.") :]
 
     # experts
-    expert_pattern = r"mlp.experts\.(.+)\.weight(\d+)"
-    match = re.match(expert_pattern, rest)
-    if match:
-        rest, expert_idx = match.groups()
-        if rest in [
-            "linear_fc1",
-            "linear_fc2",
-        ]:
-            quantize_named_params = []
-            for converted_name, param in converted_named_params:
-                # skip bf16 weight_scale and input_scale
-                # TODO: find a clearer way.
-                if converted_name.endswith("_scale"):
-                    continue
-                quantize_named_params.extend(quantize(converted_name, param))
+    if re.fullmatch(r"mlp\.experts\.linear_fc[12]\.weight\d+", rest):
+        quantize_named_params = []
+        for converted_name, param in converted_named_params:
+            # skip bf16 weight_scale and input_scale
+            # TODO: find a clearer way.
+            if converted_name.endswith("_scale"):
+                continue
+            quantize_named_params.extend(quantize(converted_name, param))
 
-            return quantize_named_params
-
-    # shared expert
-    shared_expert_pattern = r"mlp.shared_experts\.(.+)"
-    match = re.match(shared_expert_pattern, rest)
-    if match:
-        rest = match.groups()[0]
-        if rest in [
-            "linear_fc1.weight",
-            "linear_fc2.weight",
-        ]:
-            quantize_named_params = []
-            for converted_name, param in converted_named_params:
-                quantize_named_params.extend(quantize(converted_name, param))
-
-            return quantize_named_params
+        return quantize_named_params
 
     if rest in [
         "self_attention.linear_proj.weight",
         "self_attention.linear_qkv.weight",
         "mlp.linear_fc1.weight",
         "mlp.linear_fc2.weight",
+        "mlp.shared_experts.linear_fc1.weight",
+        "mlp.shared_experts.linear_fc2.weight",
         # mla
         "self_attention.linear_q_proj.weight",
         "self_attention.linear_q_down_proj.weight",

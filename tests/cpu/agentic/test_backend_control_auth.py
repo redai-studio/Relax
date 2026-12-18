@@ -109,7 +109,7 @@ def configure_key(monkeypatch, tmp_path, *, value=None):
 @asynccontextmanager
 async def backend(transport, *, initial_targets=()):
     adapter = object.__new__(runtime_mod.SGLangBackendAdapter)
-    adapter._args = SimpleNamespace(sglang_router_ip="router.test", sglang_router_port=8000)
+    adapter._args = SimpleNamespace(sglang_router_ip="router.test", sglang_router_port=8000, train_backend="megatron")
     attempt = runtime_mod._BackendAttempt(WIRE_RID, set(initial_targets))
     attempt.send_done.set()
     adapter._requests = {"logical-ir": attempt}

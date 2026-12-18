@@ -946,6 +946,7 @@ def test_bridge_provider_receives_packed_sequence_limits(monkeypatch, max_tokens
 def test_bridge_sets_layerwise_muon_fp8_param_before_construction(monkeypatch, te_config):
     provider = _FakeProvider()
     provider.qsa_indexer_n_heads = 4
+    provider.mhc_variant = "gated_residual"
     provider.ple_layer_ids = [1]
     provider.fp8_param = False
     module, provider = _load_model_provider(monkeypatch, provider=provider)

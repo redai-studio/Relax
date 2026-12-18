@@ -294,12 +294,7 @@ class DeviceDirectBackend(CommBackend):
         self._shard_p2p_has_fallback_experts: bool = False
         self._shard_p2p_sync_seq: int = 0
         self._shard_p2p_parallel_coords: tuple[int, ...] | None = None
-        if (
-            role_info is not None
-            and role_info.role_name == "actor"
-            and bool(model)
-            and getattr(args, "use_shard_p2p_weight_sync", False)
-        ):
+        if role_info is not None and role_info.role_name == "actor" and bool(model) and args.use_shard_p2p_weight_sync:
             from relax.distributed.checkpoint_service.backends.shard_p2p.common import shard_p2p_admission_reason
 
             reject_reason = shard_p2p_admission_reason(

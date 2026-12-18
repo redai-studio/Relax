@@ -261,7 +261,8 @@ def _estimate_qwen38_flops(
         mtp_layers = 1
         # Detached output weights still propagate gradients into MTP hidden states.
         mtp_head_factor = 4 if "lm-head" in detach_paths else 6
-    if not (all(frozen_ple) or train_ple_branch) or not uniform_ple_policy:
+    ple_layers = 0 if kwargs.get("disable_qwen_ple") else len(text.ple_layer_ids)
+    if ple_layers and (not (all(frozen_ple) or train_ple_branch) or not uniform_ple_policy):
         logger.warning(
             "Qwen3.8/Qwen4 MFU requires PLE to be fully frozen, fully trainable, or frozen only at its lookup table."
         )
@@ -303,7 +304,6 @@ def _estimate_qwen38_flops(
     # Detachment precedes trainable enorm/hnorm, so both projections still need
     # dInput as well as dWeight. Joint training already backprops the main model.
     linear += 6 * mtp_layers * (channels + 1) * hidden**2
-    ple_layers = len(text.ple_layer_ids)
     # Frozen lookup outputs need no dInput: trainable key/value projections cost
     # forward + dWeight (4), not the usual forward + dInput + dWeight (6).
     projection_factor = 4 if train_ple_branch else 2
