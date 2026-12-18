@@ -53,11 +53,11 @@ memory_weight_sync_config:
 | `full_only` | `false` | 强制全量帧传输用于诊断排查。 |
 | `sender_pipeline` | `true` | 重叠下一帧差分打包与上一帧接收端安装及 HTTP ACK。 |
 | `coalesce_delta_frames` | `true` | 将小分片增量合并打包为 `WireBucket` 帧。 |
-| `verify_every` | `0` | 大于 `0` 时每 N 步与原生全量重载结果做逐字节校验。 |
+| `verify_every` | `0` | 大于 `0` 时每 N 步做逐字节校验：普通稀疏参数对照独立原生全量重载，可训练 PLE 对照同一 `iter_ple_shards()` 导出计划验证分片重组与安装一致性。 |
 | `auto_select` | `true` | 开启四步外层发布耗时自动校准选路（原生 SEED → PROBE_FULL → Delta PROBE_DELTA → 择快锁定；耗时相等选原生全量并在下一暂停窗口安全释放接收端通信组）。开启 `full_only`、`verify_every > 0` 或 `anchor_interval == 1` 时自动跳过。 |
 
 ## 适用范围与验收建议
 
 - **每 rank 锁页快照预算核算（`host_budget_bytes`）**：`8 GiB` 默认值面向较高并行切分场景。实际配置须满足全训练组最大值 `host_budget_bytes >= 2 * max_rank(charged) + 16 MiB`（双份 `acknowledged` + `pending` BF16 锁页池，叠加 `16 MiB` 预留；`charged` 为 `shard_bank_layout(trackable, bucket_bytes)` 返回的第二个值，即各分块按 2 的幂次向上取整后的总容量，高于原始参数字节数），并核对单机所有训练 rank 之和不超过主机可用锁页内存；例如 `TP=1` 的 4B 稠密模型或 `EP=8` 的 35B MoE 在单卡 `charged` 达到 `8 GiB` 时，需将 `host_budget_bytes` 设至严格大于 `16 GiB + 16 MiB`（如 `17–20 GiB`，否则首轮快照预算检查会自动触发 `NativeFullFallback` 安全回退至原生全量，日志输出 `Double snapshot requirement ... exceeds host budget`）。
-- **PLE 词表行为**：主机端卸载冻结 PLE（`QWEN38_PLE_CPU_OFFLOAD=1` 且启用 `--qwen-ple-skip-frozen-sync`）在首轮 `seed` 后跳过增量跟踪；GPU 常驻 PLE（`QWEN38_PLE_CPU_OFFLOAD=0`）走 PR 4 提供的专用分片流式路径。
+- **冻结与可训练 PLE 词表**：主机端卸载冻结 PLE（`QWEN38_PLE_CPU_OFFLOAD=1` 且启用 `--qwen-ple-skip-frozen-sync`）在首轮 `seed` 后跳过增量跟踪；可训练 PLE（`QWEN38_PLE_CPU_OFFLOAD=0` 未冻结）在 `seed`、稳态增量与 `verify_every` 校验阶段均按确定性 TP 顺序经 `BridgeConverter.iter_ple_shards()` 分片有界流式传输并在接收端 CPU 重组后单次 `load_weights`（其中 `verify_every` 验证同一导出计划下的分片/重组/安装一致性，分片映射正确性由单元测试独立断言覆盖），其余参数继续走稀疏增量（`summary["ple_full_elems"]` 单独统计且不计入 `change_pct` 分母）。
 - **联调与生产**：新模型联调建议设 `verify_every: 1` 核验全推理卡逐字节一致，生产切换回 `verify_every: 0`。
