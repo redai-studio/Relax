@@ -139,6 +139,9 @@ class FSDPTurboTrainRayActor(TrainRayActor):
 
         # SFT has no rollout service to install a manager.
         self.rollout_manager = None
+        # None until the controller calls set_genrm_manager (TrainRayActor);
+        # genrm offload/onload coordination is skipped when it stays None.
+        self.genrm_manager = None
 
         # Heavy optional dependency: imported inside the actor process only.
         from transformers import AutoConfig, AutoTokenizer
@@ -416,6 +419,17 @@ class FSDPTurboTrainRayActor(TrainRayActor):
     # ------------------------------------------------------------------
 
     def train(self, rollout_id: int, **_: Any) -> None:
+        if self.args.offload_rollout and dist.get_rank() == 0 and self.genrm_manager is not None:
+            # Offload is idempotent (MultiEngineManager skips when already
+            # offloaded), so this also covers the deferred-reward flow where a
+            # userland scorer may have re-onloaded GenRM mid-phase.
+            ray.get([manager.offload.remote() for manager in self.genrm_manager])
+        # Gate all ranks behind rank-0's GenRM offload: otherwise other ranks
+        # wake_up() and reclaim GPU memory while colocated GenRM still holds
+        # its static pool, causing cuMemCreate OOM (mirrors the update_weights
+        # barrier).
+        if self.args.offload_rollout and self.genrm_manager is not None:
+            dist.barrier(group=get_gloo_group())
         if self.args.debug_train_only:
             logger.info(f"[fsdp_turbo] debug train only: rollout_id={rollout_id}")
             rollout_data = get_debug_data(
@@ -1237,7 +1251,18 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             dist.barrier(group=get_gloo_group())
         # Warm KV and graph regions for the next generate round.
         if self.args.offload_rollout and dist.get_rank() == 0:
-            ray.get(self.rollout_manager.onload_kv.remote())
+            # GenRM wakes with the rollout engines (megatron's update_weights
+            # tail): managers offload engines at deployment and
+            # release_memory_occupation pauses scheduler admission for the
+            # whole offloaded window, so judge requests against an un-woken
+            # engine queue forever instead of failing. With
+            # --defer-reward-to-post-process the userland scorer owns the GenRM
+            # lifecycle and it must stay offloaded while rollout owns the GPUs
+            # during generate in shared-bundles mode.
+            handles = [self.rollout_manager.onload_kv.remote()]
+            if self.genrm_manager is not None and not self.args.defer_reward_to_post_process:
+                handles.extend(manager.onload.remote() for manager in self.genrm_manager)
+            ray.get(handles)
 
     def save_model(self, rollout_id: int, force_sync: bool = False) -> None:
         if self.args.debug_rollout_only or self.role != "actor":
