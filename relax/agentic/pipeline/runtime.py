@@ -1230,6 +1230,8 @@ class RuntimeGroupStream:
     runtime_admitted: bool = False
     recoverable_infra_failed: bool = False
     task_cpu_sessions: set[str] | None = None
+    pending_cpu_receipts: set[str] = field(default_factory=set)
+    cpu_release_task: asyncio.Future[None] | None = None
 
 
 def agentic_eval_concurrency_from_args(args: Namespace, eval_group_size: int) -> int:
@@ -1770,6 +1772,38 @@ class RuntimeDomain:
                 await self._admission_coordinator.release_task_cpus.remote(released)
             outstanding.difference_update(released)
 
+    async def _release_early_task_cpus(self, stream: RuntimeGroupStream) -> None:
+        """Retry receipts independently of shard progress and final group
+        cleanup."""
+        # A paused group may emit no further revisions until Eval gets these
+        # credits. Coalesce new receipts while one release RPC is in flight.
+        pending = stream.pending_cpu_receipts
+        while pending and not stream.closing:
+            for attempt in range(3):
+                if stream.closing:
+                    return  # Final cleanup now owns the remaining receipts.
+                receipt = tuple(pending)
+                try:
+                    await self._release_task_cpus(stream, receipt)
+                except (TimeoutError, ray.exceptions.RayError) as error:
+                    if stream.closing:
+                        return
+                    if attempt < 2:
+                        await asyncio.sleep(0.1 * (attempt + 1))
+                        continue
+                    logger.warning("Early CPU release failed for group_id=%s: %s", stream.group_id, error)
+                    self._task_cpu_failures.record(stream)
+                    self._state_changed.set()
+                    self._progress_callback()
+                    self._schedule_cleanup(
+                        self._mark_unconfirmed_task_cpus(receipt), f"unconfirmed-task-cpus:{stream.group_id}"
+                    )
+                    return
+                pending.difference_update(receipt)
+                if not pending and not stream.closing:
+                    self._task_cpu_failures.resolve(stream)
+                break
+
     def _confirm_session_resources(self, stream: RuntimeGroupStream, session_ids: Tuple[str, ...]) -> None:
         if self._session_capacity is None:
             return
@@ -1871,17 +1905,14 @@ class RuntimeDomain:
                 if self._budget_task_cpus:
                     for group in progress.groups:
                         stream = shard.group_streams.get(group.group_id)
-                        if stream is not None and group.resource_released_session_ids:
-                            try:
-                                await self._release_task_cpus(stream, group.resource_released_session_ids)
-                            except (TimeoutError, ray.exceptions.RayError) as error:
-                                # Early credit is optional. Final cleanup replays
-                                # the receipt for every unacknowledged session.
-                                logger.warning(
-                                    "Deferring task CPU release to cleanup for group_id=%s: %s",
-                                    stream.group_id,
-                                    error,
-                                )
+                        if stream is not None and stream.task_cpu_sessions and not stream.closing:
+                            released = stream.task_cpu_sessions.intersection(group.resource_released_session_ids)
+                            if released:
+                                stream.pending_cpu_receipts.update(released)
+                                if stream.cpu_release_task is None or stream.cpu_release_task.done():
+                                    stream.cpu_release_task = self._schedule_cleanup(
+                                        self._release_early_task_cpus(stream), f"early-task-cpus:{stream.group_id}"
+                                    )
                 self._progress_callback()
         except asyncio.CancelledError:
             pass

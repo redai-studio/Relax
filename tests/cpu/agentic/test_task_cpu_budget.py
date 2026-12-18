@@ -559,3 +559,78 @@ async def test_observer_failure_withdraws_unregistered_cpu_waiter(cleanup_pair):
     assert owner._task_cpu_budget.reserved == {"busy": 4}
     assert not owner._task_cpu_budget.waiting
     shard.handle.start_group.remote.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("persistent", [False, True])
+async def test_paused_group_retries_cpu_receipt_without_another_revision(cleanup_pair, monkeypatch, persistent):
+    from ray.exceptions import ActorUnavailableError
+
+    from relax.agentic.pipeline import RuntimeGroupError, runtime
+
+    monkeypatch.setattr(runtime, "_CLEANUP_GRACE_S", 0.05)
+    owner, create = cleanup_pair
+    train, stream = create("train", "done")
+    evaluation, _ = create("eval", "eval")
+    stream.task_cpu_sessions.add("paused")
+    shard = stream.shard
+    shard.group_streams[stream.group_id] = stream
+    await owner.acquire_task_cpus(stream.group_id, {"done": 2, "paused": 2})
+    progress = asyncio.Queue()
+    listening = asyncio.Event()
+    attempts = 0
+
+    async def observe(revision):
+        if revision:
+            listening.set()
+        await progress.get()
+        group = SimpleNamespace(
+            group_id=stream.group_id,
+            interrupted=True,
+            protected=False,
+            all_first_ir_arrived=True,
+            takeable_session_ids=(),
+            resource_released_session_ids=("done",),
+        )
+        return SimpleNamespace(revision=revision + 1, groups=(group,))
+
+    async def release(session_ids, **kwargs):
+        nonlocal attempts
+        if session_ids == ("done",):
+            attempts += 1
+            if attempts == 1:
+                await asyncio.Event().wait()
+            if persistent and attempts <= 3:
+                raise ActorUnavailableError("connection reset", None)
+        await owner.release_task_cpus(session_ids, **kwargs)
+
+    shard.handle.wait_for_state_change = SimpleNamespace(remote=observe)
+    train._admission_coordinator.release_task_cpus.remote = release
+    train._start_shard_observers()
+    async with asyncio.timeout(3):
+        waiting = asyncio.create_task(evaluation._acquire_task_cpus("eval", {"e": 2}, None))
+        while not owner._task_cpu_budget.waiting:
+            await asyncio.sleep(0)
+        await progress.put(None)
+        await listening.wait()
+        if persistent:
+            with pytest.raises(RuntimeGroupError, match="cleanup failed"):
+                await waiting
+            assert attempts == 3
+            assert owner._task_cpu_budget.reserved == {"done": 2, "paused": 2}
+            assert owner._task_cpu_budget.unconfirmed == {"done"}
+            # A later confirmed receipt must recover this group alone.
+            await progress.put(None)
+            while train._task_cpu_failures.event.is_set():
+                await asyncio.sleep(0)
+            assert not owner._task_cpu_budget.unconfirmed
+        else:
+            assert await waiting == "default"
+            assert attempts == 2
+            await owner.release_task_cpus(("e",))
+        assert not shard.observer_task.done()
+        assert owner._task_cpu_budget.reserved == {"paused": 2}
+        assert stream.task_cpu_sessions == {"paused"}
+        shard.handle.drop_group = SimpleNamespace(remote=AsyncMock(return_value=("done", "paused")))
+        await train.shutdown()
+    assert owner._task_cpu_budget.used == 0
