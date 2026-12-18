@@ -3,6 +3,7 @@
 import copy
 import dataclasses
 import functools
+import inspect
 import ipaddress
 import json
 import multiprocessing
@@ -322,21 +323,65 @@ def _to_local_gpu_id(physical_gpu_id: int) -> int:
     )
 
 
-def _patched_run_scheduler_process(*args, **kwargs):
-    """Scheduler-subprocess entry used for the routing-replay path.
+def _extract_tp_rank(run_scheduler_process, args, kwargs) -> int | None:
+    """Extract the scheduler's TP rank from the wrapped call.
 
-    This wrapper is only installed when ``--optimize-routing-replay`` is
-    enabled (see ``_launch_server_with_patches``), so the routing-replay async
-    D→H patch is applied **unconditionally** here, preserving the original
-    behavior.
+    Binds the call to ``run_scheduler_process``'s own signature instead of
+    guessing positional layouts (tp_rank moved across sglang versions); None
+    means unknown and the rank filter fails open (records everything).
     """
-    from relax.backends.sglang.routing_replay_patch import apply_patch
+    rank = kwargs.get("tp_rank")
+    if isinstance(rank, int):
+        return rank
+    try:
+        bound = inspect.signature(run_scheduler_process).bind(*args, **kwargs)
+        rank = bound.arguments.get("tp_rank")
+    except (TypeError, ValueError):
+        return None
+    return rank if isinstance(rank, int) else None
 
-    apply_patch()
+
+def _patched_run_scheduler_process(*args, **kwargs):
+    """Scheduler-subprocess entry composing Relax's env-gated scheduler hooks.
+
+    Installed whenever any hook is enabled (see ``_launch_server_with_patches``);
+    each hook stays independently gated so any combination is valid:
+
+    - routing-replay (``RELAX_OPTIMIZE_ROUTING_REPLAY=1``): installs the async
+      D→H routing-replay patch, then runs the scheduler;
+    - memory history (``RELAX_SGLANG_RECORD_MEMORY_HISTORY=1``): records this
+      process's allocator history (model load, KV cache, CUDA graphs) and
+      dumps on OOM / requested dump / scheduler crash — see
+      ``relax/backends/sglang/memory_snapshot.py``; ``RELAX_PROFILE_RANKS``
+      limits recording to the schedulers on the listed physical cards
+      (base gpu id + tp rank), mirroring the training side's rank filter.
+    """
+    recorder = None
+    if Envs.RELAX_SGLANG_RECORD_MEMORY_HISTORY:
+        from sglang.srt.managers.scheduler import run_scheduler_process
+
+        from relax.backends.sglang.memory_snapshot import SGLangMemoryHistory, scheduler_rank_selected
+
+        tp_rank = _extract_tp_rank(run_scheduler_process, args, kwargs)
+        if tp_rank is None or scheduler_rank_selected(tp_rank):
+            recorder = SGLangMemoryHistory.from_env()
+            recorder.start()
+
+    if Envs.RELAX_OPTIMIZE_ROUTING_REPLAY:
+        from relax.backends.sglang.routing_replay_patch import apply_patch
+
+        apply_patch()
 
     from sglang.srt.managers.scheduler import run_scheduler_process
 
-    return run_scheduler_process(*args, **kwargs)
+    try:
+        return run_scheduler_process(*args, **kwargs)
+    except BaseException:
+        if recorder is not None:
+            # NPU has no C-level OOM observer: land the dump while the
+            # exception is still unwinding and the scheduler process is alive.
+            recorder.dump_on_error()
+        raise
 
 
 def _run_scheduler_with_model_loading_timeout(
@@ -384,7 +429,16 @@ def _run_scheduler_with_shard_p2p(
 
 
 def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, reference_publication: bool = False):
-    """Launch the server with the capture hooks configured by its engine."""
+    """Launch the server with the capture hooks configured by its engine.
+
+    Each hook is gated by its own env flag so any combination is valid:
+
+    - scheduler subprocess: routing-replay (``RELAX_OPTIMIZE_ROUTING_REPLAY=1``)
+      and memory history (``RELAX_SGLANG_RECORD_MEMORY_HISTORY=1``) both hook
+      ``run_scheduler_process`` via ``_patched_run_scheduler_process``;
+    - this HTTP server process: memory history exposes a dump route
+      (``POST /relax_dump_memory_snapshot``).
+    """
     from sglang.srt.entrypoints.http_server import launch_server
     from sglang.srt.utils import kill_itself_when_parent_died
 
@@ -394,6 +448,11 @@ def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, refere
     if os.getppid() != parent_pid:
         return
 
+    if Envs.RELAX_SGLANG_RECORD_MEMORY_HISTORY:
+        from relax.backends.sglang.memory_snapshot import install_dump_memory_snapshot_route
+
+        install_dump_memory_snapshot_route()
+
     launch_kwargs = {}
     if reference_publication:
         from relax.distributed.replay_manager.backend.sglang import run_reference_detokenizer, run_reference_scheduler
@@ -402,7 +461,7 @@ def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, refere
             "run_scheduler_process_func": run_reference_scheduler,
             "run_detokenizer_process_func": run_reference_detokenizer,
         }
-    elif Envs.RELAX_OPTIMIZE_ROUTING_REPLAY:
+    elif Envs.RELAX_OPTIMIZE_ROUTING_REPLAY or Envs.RELAX_SGLANG_RECORD_MEMORY_HISTORY:
         launch_kwargs["run_scheduler_process_func"] = _patched_run_scheduler_process
     if Envs.RELAX_MODEL_LOADING_TIMEOUT_S > 0:
         launch_kwargs["run_scheduler_process_func"] = functools.partial(
@@ -461,13 +520,15 @@ def launch_server_process(server_args: ServerArgs, *, reference_publication: boo
     # Each SGLang patch is controlled by its own env flag and applied
     # independently (see ``_launch_server_with_patches`` and
     # ``_patched_run_scheduler_process``); any combination is valid:
-    #   - RELAX_OPTIMIZE_ROUTING_REPLAY : async D→H routing-replay patch (runtime)
-    #   - RELAX_OPD_PER_POS_TOKEN_IDS   : OPD per-position token_ids logprob;
+    #   - RELAX_OPTIMIZE_ROUTING_REPLAY        : async D→H routing-replay patch (runtime)
+    #   - RELAX_OPD_PER_POS_TOKEN_IDS          : OPD per-position token_ids logprob;
+    #   - RELAX_SGLANG_RECORD_MEMORY_HISTORY   : inference-side allocator history recording;
     optimize = Envs.RELAX_OPTIMIZE_ROUTING_REPLAY
     per_pos = Envs.RELAX_OPD_PER_POS_TOKEN_IDS
+    memory_history = Envs.RELAX_SGLANG_RECORD_MEMORY_HISTORY
     logger.info(
         "Launching SGLang server with independently-gated patches: "
-        f"routing_replay={optimize}, per_pos_token_ids={per_pos}"
+        f"routing_replay={optimize}, per_pos_token_ids={per_pos}, memory_history={memory_history}"
     )
 
     p = multiprocessing.Process(
@@ -836,6 +897,43 @@ class SGLangEngine(RayActor):
         if not self._skip_router_registration:
             self.register_to_router()
 
+    def _set_memory_history_env(self):
+        """Propagate ``--record-memory-history`` to the spawned SGLang
+        subprocesses.
+
+        Must be set before launch_server_process() spawns the child process
+        (multiprocessing start_method='spawn'), because the child inherits the
+        parent's os.environ at spawn time. The scheduler subprocesses — where
+        the model and KV cache live — start the allocator history recording
+        themselves (``_patched_run_scheduler_process``), and the tag scopes the
+        dump-request trigger file so co-located teacher/GenRM engines never
+        cross-trigger.
+        """
+        if not getattr(self.args, "record_memory_history", False):
+            return
+        # Imported lazily (and only when enabled): profile_utils pulls in
+        # http_utils/torch, which the sglang_engine_module test fixture
+        # replaces with lightweight fakes.
+        from relax.utils.profile_utils import resolve_memory_snapshot_dir
+
+        host = (self.server_host or "").strip("[]").replace(":", "-").replace(".", "-")
+        # The schedulers' card ids (RELAX_PROFILE_RANKS filters by them) are
+        # base + tp_rank; pass the engine's first physical card so the filter
+        # matches physical card ids on every engine topology.
+        base_gpu_id = self.base_gpu_id if self.base_gpu_id is not None else get_base_gpu_id(self.args, self.rank)
+        os.environ["RELAX_SGLANG_RECORD_MEMORY_HISTORY"] = "1"
+        os.environ["RELAX_SGLANG_MEMORY_SNAPSHOT_DIR"] = resolve_memory_snapshot_dir(self.args)
+        os.environ["RELAX_SGLANG_MEMORY_SNAPSHOT_TAG"] = (
+            f"{type(self).__name__}_engine{self.rank}_{host}_{self.server_port}"
+        )
+        os.environ["RELAX_SGLANG_BASE_GPU_ID"] = str(base_gpu_id)
+        logger.info(
+            "Enable SGLang memory history recording: dir=%s, tag=%s, base_gpu_id=%s",
+            os.environ["RELAX_SGLANG_MEMORY_SNAPSHOT_DIR"],
+            os.environ["RELAX_SGLANG_MEMORY_SNAPSHOT_TAG"],
+            base_gpu_id,
+        )
+
     def _init_normal(
         self, server_args_dict, *, apply_policy_load_plan: bool = True, reference_publication: bool = False
     ):
@@ -856,6 +954,8 @@ class SGLangEngine(RayActor):
         logger.info(f"Launch HttpServerEngineAdapter at: {self.server_host}:{self.server_port}")
         if self.args.optimize_routing_replay:
             os.environ["RELAX_OPTIMIZE_ROUTING_REPLAY"] = "1"
+
+        self._set_memory_history_env()
 
         if Envs.RELAX_OPD_PER_POS_TOKEN_IDS:
             os.environ["RELAX_FORCE_LOGPROBS_BASE64"] = "1"

@@ -163,6 +163,13 @@ python3 relax/entrypoints/train.py \
 
 查看快照：访问 [PyTorch Memory Viz](https://pytorch.org/memory_viz)，拖入生成的 `.pickle` 文件。
 
+::: tip
+`--record-memory-history` 同时会开启 **SGLang 推理引擎侧** 的内存历史录制：每个引擎的 scheduler 子进程（模型、KV cache 所在进程）各自记录分配历史，引擎 HTTP 进程暴露 `POST /relax_dump_memory_snapshot`。`--memory-snapshot-num-steps N` 同样生效——第 N-1 个 rollout 生成结束后，通过 router 向所有引擎请求一次性 dump，之后停止录制；推理引擎 OOM 或调度进程崩溃时也会自动 dump（NPU 无 C 级 OOM observer，依赖崩溃路径兜底）。注意：`_record_memory_history` 是进程级 API 且带调用栈录制开销，会轻微增加 rollout 延迟，建议仅诊断时开启。
+:::
+
+::: tip
+dump 文件名带 rollout step 编号（如 `memory_snapshot_step2_...`），同一 step 的训练侧与推理侧（含 `sglang_<引擎标签>_pid<调度进程 pid>`、每 TP rank 一个）快照在磁盘上自然归组，便于对照分析。引擎侧同样遵循 `RELAX_PROFILE_RANKS`，按**物理卡号**（引擎起始卡 + TP rank）过滤 scheduler（空 = 全部录制；如 `0` = 只录落在卡 0 上的 scheduler，多引擎共节点时也精确）。训练侧另有 MindSpeed `--profile-ranks` 参数（默认 `[-1]` = 全部 rank）参与过滤，两层为交集。
+:::
 ### 三种 Profiling 联合使用
 
 实际诊断中，可同时开启三种 profiling 以获得全面视图。以下是一个完整的联合使用示例：
@@ -204,9 +211,9 @@ traces/my-profiling-run/
 │   ├── train_overall_rank0_dp0_tp0_pp0.....pt.trace.json.gz
 │   ├── train_overall_rank1_dp0_tp1_pp0.....pt.trace.json.gz
 │   └── ...
-└── memory_snapshot/                       # 内存快照
-    ├── memory_snapshot_time..._rank0_dp0_tp0_pp0_snapshot.pickle
-    ├── memory_snapshot_time..._rank1_dp0_tp1_pp0_snapshot.pickle
+└── memory_snapshot/                       # 内存快照（文件名带 step 编号，同一步的训练/推理 dump 归为一组）
+    ├── memory_snapshot_step2_time..._rank0_dp0_tp0_pp0_snapshot.pickle
+    ├── memory_snapshot_step2_time..._sglang_<引擎标签>_pid<调度进程 pid>_requested.pickle
     └── ...
 ```
 

@@ -163,6 +163,13 @@ python3 relax/entrypoints/train.py \
 
 View snapshots: visit [PyTorch Memory Viz](https://pytorch.org/memory_viz) and drag in the generated `.pickle` file.
 
+::: tip
+`--record-memory-history` also enables memory history recording on the **SGLang inference engines**: every engine's scheduler subprocess (where the model and KV cache live) records its own allocation history, and each engine's HTTP process exposes `POST /relax_dump_memory_snapshot`. `--memory-snapshot-num-steps N` applies there too — once rollout `N-1` finishes generating, a one-shot dump is requested on all engines through the router, after which recording stops; inference-engine OOMs and scheduler crashes also dump automatically (NPU has no C-level OOM observer, so the crash path is the backstop). Note `_record_memory_history` is a process-local API with stack recording overhead; expect a small rollout latency impact, so prefer diagnostics-only usage.
+:::
+
+::: tip
+Dump filenames carry the rollout step id (e.g. `memory_snapshot_step2_...`), so the training-side and inference-side snapshots of one step (including `sglang_<engine tag>_pid<scheduler pid>`, one per TP rank) group together on disk for side-by-side analysis. The engines also honor `RELAX_PROFILE_RANKS`, filtering schedulers by **physical card id** (the engine's base card plus TP rank): unset/empty records everything; `0` records only the scheduler on card 0, precise even when several engines share the node. On the training side MindSpeed's `--profile-ranks` (default `[-1]` = all ranks) is intersected with it.
+:::
 ### Combined Usage
 
 In practice, all three profiling tools can be enabled simultaneously for a comprehensive view. Here is a complete combined example:
@@ -204,9 +211,9 @@ traces/my-profiling-run/
 │   ├── train_overall_rank0_dp0_tp0_pp0.....pt.trace.json.gz
 │   ├── train_overall_rank1_dp0_tp1_pp0.....pt.trace.json.gz
 │   └── ...
-└── memory_snapshot/                       # Memory snapshots
-    ├── memory_snapshot_time..._rank0_dp0_tp0_pp0_snapshot.pickle
-    ├── memory_snapshot_time..._rank1_dp0_tp1_pp0_snapshot.pickle
+└── memory_snapshot/                       # Memory snapshots (step id in filenames; training/inference dumps of one step group together)
+    ├── memory_snapshot_step2_time..._rank0_dp0_tp0_pp0_snapshot.pickle
+    ├── memory_snapshot_step2_time..._sglang_<engine tag>_pid<scheduler pid>_requested.pickle
     └── ...
 ```
 

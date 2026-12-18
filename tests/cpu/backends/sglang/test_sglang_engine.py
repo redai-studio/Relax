@@ -286,21 +286,37 @@ def test_launch_server_process_returns_owned_process_and_only_head_waits(monkeyp
 
 
 @pytest.mark.parametrize(
-    ("routing_replay", "parent_alive", "references", "reference_publication", "disaggregation_mode"),
+    ("routing_replay", "memory_history", "parent_alive", "references", "reference_publication", "disaggregation_mode"),
     [
-        (False, True, False, False, "null"),
-        (True, True, False, False, "null"),
-        (False, False, False, False, "null"),
-        (False, True, True, True, "null"),
-        (True, True, True, True, "null"),
-        (False, True, True, False, "prefill"),
+        (False, False, True, False, False, "null"),
+        (True, False, True, False, False, "null"),
+        (False, True, True, False, False, "null"),
+        (True, True, True, False, False, "null"),
+        (False, False, False, False, False, "null"),
+        (False, True, False, False, False, "null"),
+        (False, False, True, True, True, "null"),
+        (True, False, True, True, True, "null"),
+        (False, True, True, True, True, "null"),
+        (False, False, True, True, False, "prefill"),
     ],
-    ids=["plain-launch", "patched-launch", "parent-exited", "references", "references-optimized", "pd-native"],
+    ids=[
+        "plain-launch",
+        "routing-replay",
+        "memory-history",
+        "routing-replay-and-memory-history",
+        "parent-exited",
+        "memory-history-parent-exited",
+        "references",
+        "references-optimized",
+        "memory-history-references",
+        "pd-native",
+    ],
 )
 def test_server_child_installs_parent_guard_before_check_and_preserves_patches(
     monkeypatch,
     sglang_engine_module,
     routing_replay,
+    memory_history,
     parent_alive,
     references,
     reference_publication,
@@ -318,28 +334,130 @@ def test_server_child_installs_parent_guard_before_check_and_preserves_patches(
         raising=False,
     )
 
+    route_install = Mock(side_effect=lambda: events.append("route"))
+    memory_snapshot = ModuleType("relax.backends.sglang.memory_snapshot")
+    memory_snapshot.install_dump_memory_snapshot_route = route_install
+    monkeypatch.setitem(sys.modules, memory_snapshot.__name__, memory_snapshot)
+
     def getppid():
         events.append("parent_check")
         return 123 if parent_alive else 1
 
     monkeypatch.setattr(module.os, "getppid", getppid)
     monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", routing_replay, raising=False)
+    monkeypatch.setattr(module.Envs, "RELAX_SGLANG_RECORD_MEMORY_HISTORY", memory_history, raising=False)
     monkeypatch.setattr(module.Envs, "RELAX_REPLAY_REFERENCES", references)
     server_args = SimpleNamespace(disaggregation_mode=disaggregation_mode)
     module._launch_server_with_patches(server_args, 123, reference_publication)
 
     if parent_alive:
-        assert events == ["guard", "parent_check", "launch"]
-        kwargs = {"run_scheduler_process_func": module._patched_run_scheduler_process} if routing_replay else {}
+        expected = ["guard", "parent_check"]
+        if memory_history:
+            expected.append("route")
+        expected.append("launch")
+        assert events == expected
+        kwargs = (
+            {"run_scheduler_process_func": module._patched_run_scheduler_process}
+            if routing_replay or memory_history
+            else {}
+        )
         if reference_publication:
             kwargs = {
                 "run_scheduler_process_func": run_reference_scheduler,
                 "run_detokenizer_process_func": run_reference_detokenizer,
             }
         http_server.launch_server.assert_called_once_with(server_args, **kwargs)
+        if memory_history:
+            route_install.assert_called_once_with()
+        else:
+            route_install.assert_not_called()
     else:
         assert events == ["guard", "parent_check"]
         http_server.launch_server.assert_not_called()
+        route_install.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("routing_replay", "memory_history", "fails"),
+    [
+        (False, False, False),
+        (True, False, False),
+        (False, True, False),
+        (True, True, False),
+        (False, True, True),
+    ],
+    ids=["plain", "routing-replay", "memory-history", "both", "memory-history-scheduler-crash"],
+)
+def test_patched_run_scheduler_process_composes_env_gated_hooks(
+    monkeypatch, sglang_engine_module, routing_replay, memory_history, fails
+):
+    module = sglang_engine_module
+    monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", routing_replay, raising=False)
+    monkeypatch.setattr(module.Envs, "RELAX_SGLANG_RECORD_MEMORY_HISTORY", memory_history, raising=False)
+
+    routing_events = []
+    routing_patch = ModuleType("relax.backends.sglang.routing_replay_patch")
+    routing_patch.apply_patch = lambda: routing_events.append("apply")
+    monkeypatch.setitem(sys.modules, routing_patch.__name__, routing_patch)
+
+    recorder = Mock()
+    recorder.start.return_value = True
+    memory_snapshot = ModuleType("relax.backends.sglang.memory_snapshot")
+    memory_snapshot.scheduler_rank_selected = Mock(return_value=True)
+    memory_snapshot.SGLangMemoryHistory = Mock()
+    memory_snapshot.SGLangMemoryHistory.from_env.return_value = recorder
+    monkeypatch.setitem(sys.modules, memory_snapshot.__name__, memory_snapshot)
+
+    scheduler = ModuleType("sglang.srt.managers.scheduler")
+
+    def run_scheduler_process(tp_rank, *args, **kwargs):
+        routing_events.append("run")
+        if fails:
+            raise RuntimeError("scheduler crashed")
+
+    scheduler.run_scheduler_process = run_scheduler_process
+    monkeypatch.setitem(sys.modules, scheduler.__name__, scheduler)
+
+    if fails:
+        with pytest.raises(RuntimeError, match="scheduler crashed"):
+            module._patched_run_scheduler_process(1, config="x")
+        recorder.dump_on_error.assert_called_once_with()
+    else:
+        assert module._patched_run_scheduler_process(1, config="x") is None
+        recorder.dump_on_error.assert_not_called()
+
+    if memory_history:
+        memory_snapshot.SGLangMemoryHistory.from_env.assert_called_once_with()
+        recorder.start.assert_called_once_with()
+        # The scheduler's TP rank (first positional arg) drives the rank filter.
+        memory_snapshot.scheduler_rank_selected.assert_called_once_with(1)
+    else:
+        memory_snapshot.SGLangMemoryHistory.from_env.assert_not_called()
+        recorder.start.assert_not_called()
+        memory_snapshot.scheduler_rank_selected.assert_not_called()
+
+    assert routing_events == (["apply", "run"] if routing_replay else ["run"])
+
+
+def test_patched_run_scheduler_process_skips_unselected_ranks(monkeypatch, sglang_engine_module):
+    module = sglang_engine_module
+    monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", False, raising=False)
+    monkeypatch.setattr(module.Envs, "RELAX_SGLANG_RECORD_MEMORY_HISTORY", True, raising=False)
+
+    routing_events = []
+    scheduler = ModuleType("sglang.srt.managers.scheduler")
+    scheduler.run_scheduler_process = lambda tp_rank, *args, **kwargs: routing_events.append("run")
+    monkeypatch.setitem(sys.modules, scheduler.__name__, scheduler)
+
+    memory_snapshot = ModuleType("relax.backends.sglang.memory_snapshot")
+    memory_snapshot.scheduler_rank_selected = Mock(return_value=False)
+    memory_snapshot.SGLangMemoryHistory = Mock()
+    monkeypatch.setitem(sys.modules, memory_snapshot.__name__, memory_snapshot)
+
+    module._patched_run_scheduler_process(3, config="x")
+    memory_snapshot.scheduler_rank_selected.assert_called_once_with(3)
+    memory_snapshot.SGLangMemoryHistory.from_env.assert_not_called()
+    assert routing_events == ["run"]
 
 
 @pytest.mark.parametrize(
