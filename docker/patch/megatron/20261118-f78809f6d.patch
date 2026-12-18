@@ -13993,4 +13993,55 @@ index ca6a720..7b697cf 100644
              if self.recompute_granularity == "full" and (
                  self.recompute_method != "uniform" or self.recompute_num_layers not in (1, 2)
              ):
+diff --git a/megatron/core/ssm/gated_delta_net/gdn.py b/megatron/core/ssm/gated_delta_net/gdn.py
+--- a/megatron/core/ssm/gated_delta_net/gdn.py
++++ b/megatron/core/ssm/gated_delta_net/gdn.py
+@@ -79,6 +79,8 @@
+ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
+     """Gated DeltaNet with a head-wise scalar memory-decay gate."""
+
++    _q38_projection_split = None
++
+     def _setup_variant_attrs(self):
+         """Set the GDN in_proj sizing, split tables, gate parameter dims, and kernel."""
+         from relax.utils.env import Envs
+@@ -999,6 +1001,8 @@
+                        cp_group_headwise, cu_seqlens_q, chunkwise_cp_context, packed_seq_params)
+         if isinstance(qkvzba, tuple):
+             qkv, gate, beta, alpha = qkvzba
++        elif (split := getattr(self, "_q38_projection_split", None)) is not None:
++            qkv, gate, beta, alpha = split(qkvzba, self._get_feat_dim_split(cp_size_headwise))
+         else:
+             qkvzba = qkvzba.transpose(0, 1)
+             qkv, gate, beta, alpha = torch.split(
+diff --git a/megatron/core/transformer/attention.py b/megatron/core/transformer/attention.py
+--- a/megatron/core/transformer/attention.py
++++ b/megatron/core/transformer/attention.py
+@@ -2019,6 +2019,8 @@
+     and returns output of the same size.
+     """
+
++    _q38_projection_split = None
++
+     def __init__(
+         self,
+         config: TransformerConfig,
+@@ -2260,12 +2262,16 @@
+                 size = mixed_qkv.size()[-1] // self.config.num_query_groups
+                 mixed_qkv = mixed_qkv[:, :, idx * size:(idx + 1) * size]
+         new_tensor_shape = mixed_qkv.size()[:-1] + (self.num_query_groups_per_partition, num_qkv_heads_per_group * self.hidden_size_per_attention_head)
++        before_view = mixed_qkv
+         mixed_qkv = mixed_qkv.view(*new_tensor_shape)
+         if output_gate:
+             if not split_qkv:
+                 raise ValueError('split_qkv not supported for gated attention yet.')
+             split_arg_list = [num_query_heads_per_group * self.hidden_size_per_attention_head, num_query_heads_per_group * self.hidden_size_per_attention_head, self.hidden_size_per_attention_head, self.hidden_size_per_attention_head]
+-            if SplitAlongDim is not None:
++            split = getattr(self, "_q38_projection_split", None)
++            if split is not None:
++                query, gate, key, value = split(before_view, split_arg_list)
++            elif SplitAlongDim is not None:
+                 query, gate, key, value = SplitAlongDim(mixed_qkv, 3, split_arg_list)
+             else:
+                 query, gate, key, value = torch.split(mixed_qkv, split_arg_list, dim=3)
 # END blackwell
