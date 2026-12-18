@@ -90,6 +90,8 @@ def _encode_generation_prompt(
 
     from relax.engine.sft.dataset.deepseek_chat_template_patch import resolve_v41_thinking_mode
 
+    # GenRM passes template options directly, without rollout's per-sample merge.
+    options = merge_chat_template_kwargs({}, options, tokenizer=tokenizer, tools=tools)
     mode = resolve_v41_thinking_mode(options)
     if mode not in ("chat", "thinking"):
         raise ValueError(f"Invalid DeepSeek-V4.1 thinking_mode: {mode!r}")
@@ -106,8 +108,8 @@ def _encode_generation_prompt(
             msg["tools"] = [
                 tool if "function" in tool else {"type": "function", "function": tool} for tool in msg["tools"]
             ]
-        if msg["role"] == "assistant" and msg.get("reasoning_content") is None:
-            msg["reasoning_content"] = msg.get("thinking")
+        if msg["role"] == "assistant" and msg.get("reasoning_content") is None and msg.get("thinking") is not None:
+            msg["reasoning_content"] = msg["thinking"]
         content = msg.get("content")
         if isinstance(content, list):
             # Keep PIL images and encoded bytes out of the checkpoint's message copies.
@@ -123,7 +125,7 @@ def _encode_generation_prompt(
     prompt, media = enc.encode_messages(
         normalized,
         thinking_mode=mode,
-        drop_thinking=options.get("drop_thinking", True),
+        drop_thinking=options.get("drop_thinking", not options.get("preserve_thinking", False)),
         reasoning_effort=_reasoning_effort(options),
         return_multi_modal_data=True,
     )
