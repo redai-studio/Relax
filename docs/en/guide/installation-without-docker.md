@@ -22,7 +22,7 @@ These are the points the Dockerfile assumes inside the image but you have to adj
 
 - **Install the SGLang HTTP server's pure-Python runtime deps.** The pinned SGLang commit is installed with `--no-deps` because its own `python/pyproject.toml` targets torch 2.13 / CUDA 13; removing `--no-deps` would replace this cu129 stack with an incompatible one. The HTTP server imports `uvloop` at startup, and neither Relax's requirements nor the `--no-deps` install pulls it, so install `uvloop` explicitly. If another pure-Python import fails at engine startup, take the matching entry from the SGLang commit's `dependencies`; skip entries tied to CUDA 13 or torch 2.13.
 
-- **HybridEP is optional.** Build its wheel only if you run hybrid expert parallelism. The final runtime validator skips the HybridEP check when the wheel is absent; if you do install it, export `RELAX_HYBRID_EP_COMMIT` to the pinned commit before running any check.
+- **HybridEP is optional.** Build its wheel only if you run hybrid expert parallelism. If you do install it, export `RELAX_HYBRID_EP_COMMIT` to the pinned commit before running any check.
 
 ## Before a real run
 

@@ -22,7 +22,7 @@ Dockerfile 的各个阶段（`base`、`sglang`、`train`、`hybridep_builder`、
 
 - **补齐 SGLang HTTP 服务的纯 Python 运行依赖。** 钉死的 SGLang commit 用 `--no-deps` 安装，是因为它自带的 `python/pyproject.toml` 面向 torch 2.13 / CUDA 13；去掉 `--no-deps` 会把这套 cu129 栈替换成不兼容的组合。HTTP 服务启动时会直接 import `uvloop`，而 Relax requirements 和 `--no-deps` 安装都不会把它拉进来，需要显式安装 `uvloop`。如果引擎启动时还有别的纯 Python 模块 import 失败，从该 SGLang commit 的 `dependencies` 里取对应条目；与 CUDA 13 或 torch 2.13 绑定的条目跳过不要装。
 
-- **HybridEP 是可选项。** 只有跑混合专家并行时才需要构建它的 wheel。最终运行期校验在缺这个 wheel 时会跳过 HybridEP 检查；如果确实安装了，跑任何校验前先把 `RELAX_HYBRID_EP_COMMIT` 导出为钉死的 commit。
+- **HybridEP 是可选项。** 只有跑混合专家并行时才需要构建它的 wheel。如果确实安装了，跑任何校验前先把 `RELAX_HYBRID_EP_COMMIT` 导出为钉死的 commit。
 
 ## 提交正式任务前
 
