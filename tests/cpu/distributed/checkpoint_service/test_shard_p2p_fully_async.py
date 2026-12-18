@@ -144,7 +144,12 @@ def test_admission_fused_rejection_and_live_gpu_h2d_skip() -> None:
     f_keys = (
         "colocate hybrid rollout_external use_megatron_fsdp sglang_enable_dp_attention enable_mtp_training".split()
     )
-    base = {**dict.fromkeys(f_keys, False), "use_shard_p2p_weight_sync": True, "fully_async": True}
+    base = {
+        **dict.fromkeys(f_keys, False),
+        "use_shard_p2p_weight_sync": True,
+        "fully_async": True,
+        "train_backend": "megatron",
+    }
     base.update({"megatron_to_hf_mode": "bridge", "sglang_speculative_algorithm": None})
     adm = lambda **ov: shard_p2p_admission_reason(NS(**{**base, **ov}), accelerator_type=AcceleratorType.CUDA)
     assert (
@@ -412,6 +417,7 @@ def test_device_direct_fully_async_e2e_fallback_and_reset(monkeypatch) -> None:
 
     base_args = NS(
         use_shard_p2p_weight_sync=True,
+        train_backend="megatron",
         colocate=True,
         fully_async=False,
         hybrid=False,

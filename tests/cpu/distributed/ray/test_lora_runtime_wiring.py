@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -70,7 +71,7 @@ def test_lora_partial_configuration_retains_owner_and_blocks_pool_changes(wiring
     assert not manager._lora_configuring
     assert manager._lora_configuration_failed
     with pytest.raises(RuntimeError, match="incomplete"):
-        manager._begin_generation()
+        asyncio.run(manager._begin_generation())
     with pytest.raises(RuntimeError, match="already configured"):
         manager.configure_lora_versions("artifact", [1])
     manager.dispose()
@@ -101,7 +102,7 @@ def test_scale_out_rechecks_lora_mode_after_slow_endpoint_validation(wiring):
 
 def test_lora_configuration_rejects_generation_that_already_started(wiring):
     manager, _host, events, _agentic, _factory = wiring
-    manager._begin_generation()
+    asyncio.run(manager._begin_generation())
     with pytest.raises(RuntimeError, match="before generation"):
         manager.configure_lora_versions("artifact", [1])
     assert not events
@@ -131,7 +132,7 @@ def test_training_configuration_blocks_generation_until_initial_publication(wiri
     assert manager.get_lora_training_config() == config
     assert not events
     with pytest.raises(RuntimeError, match="has not completed"):
-        manager._begin_generation()
+        asyncio.run(manager._begin_generation())
     with pytest.raises(RuntimeError, match="fixed engine pool"):
         manager.create_scale_out_request(num_replicas=2)
     with pytest.raises(RuntimeError, match="owns the initial"):
@@ -144,7 +145,7 @@ def test_training_configuration_blocks_generation_until_initial_publication(wiri
     host.publish.remote = publish
     assert manager.publish_training_lora("artifact") == {"status": "published", "version_id": 0}
     assert events == ["start", "publish", "sessions-bind"]
-    manager._begin_generation()
+    asyncio.run(manager._begin_generation())
     host.publish_for_training = SimpleNamespace(remote=Mock(return_value={"status": "capacity_skipped"}))
     assert manager.publish_training_lora("next") == {"status": "capacity_skipped"}
     host.publish_for_training.remote.assert_called_once_with("next")
@@ -159,7 +160,7 @@ def test_failed_training_bootstrap_cannot_resume_unmanaged_generation(wiring, tm
     assert manager.publish_training_lora("artifact")["status"] == "failed"
     host.publish.remote.assert_called_once()
     with pytest.raises(RuntimeError, match="incomplete"):
-        manager._begin_generation()
+        asyncio.run(manager._begin_generation())
 
 
 @pytest.mark.parametrize(

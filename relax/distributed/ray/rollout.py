@@ -1124,6 +1124,10 @@ class RolloutManager(ReloadableMixin):
                     self._health_monitors.append(monitor)
             self._ci_fault_injection_pending = self.args.ci_test  # Flag for CI fault injection
         self.status = None
+        # Fire-and-forget KV onload started by the training actor's weight
+        # sync; generate/eval join it via _begin_generation before touching
+        # engines.
+        self._kv_onload_task = None
 
         # In-process singleton so user code running inside this actor (notably
         # custom_reward_post_process_func loaded and invoked on the rollout
@@ -1416,7 +1420,19 @@ class RolloutManager(ReloadableMixin):
         ):
             raise RuntimeError("managed LoRA currently requires a fixed engine pool")
 
-    def _begin_generation(self) -> None:
+    async def _begin_generation(self) -> None:
+        task = getattr(self, "_kv_onload_task", None)
+        if task is not None:
+            # A fire-and-forget KV onload from weight sync may still be
+            # draining - or may have already finished with an exception.
+            # Generation must not touch engines before it lands, so always
+            # await the task: a done() check would skip straight past a
+            # failed onload and send requests to an un-restored engine. The
+            # reference is only cleared after a successful await; a failed
+            # task stays so every later generate/eval re-raises its original
+            # error instead of silently resuming.
+            await task
+            self._kv_onload_task = None
         with self._engine_lifecycle_lock:
             if getattr(self, "_lora_configuring", False) or getattr(self, "_lora_configuration_failed", False):
                 raise RuntimeError("LoRA configuration is incomplete")
@@ -1648,7 +1664,7 @@ class RolloutManager(ReloadableMixin):
         parent_headers="trace_headers",
     )
     async def generate(self, rollout_id: int, *, trace_headers: dict[str, str] | None = None) -> bool | None:
-        self._begin_generation()
+        await self._begin_generation()
         self.rollout_id = rollout_id
         self.health_monitoring_resume()
         if (
@@ -1668,7 +1684,7 @@ class RolloutManager(ReloadableMixin):
         return output.partition_complete
 
     async def eval(self, rollout_id):
-        self._begin_generation()
+        await self._begin_generation()
         self.health_monitoring_resume()
 
         try:
@@ -1899,6 +1915,16 @@ class RolloutManager(ReloadableMixin):
         parent_headers="trace_headers",
     )
     async def offload(self, *, trace_headers: dict[str, str] | None = None):
+        task = self._kv_onload_task
+        if task is not None:
+            # A KV onload from the weight-sync round may still be draining in
+            # the background: its completion flips status to "onload" only
+            # after _offload_local's early-return check has run, which would
+            # leave the engines loaded while the training side records them
+            # offloaded. Let it finish first, then offload for real; a failed
+            # task re-raises here instead of silently losing its exception.
+            await task
+            self._kv_onload_task = None
         self._offload_local()
 
     def _offload_local(self):
@@ -1929,6 +1955,51 @@ class RolloutManager(ReloadableMixin):
         await self.onload(tags=[GPU_MEMORY_TYPE_WEIGHTS])
 
     async def onload_kv(self):
+        """Join an in-flight KV onload or run one inline, then flip status.
+
+        The training actor triggers KV onload fire-and-forget during weight
+        sync; SFT predict calls this to wait for it (or start one) before
+        generation. An existing task is always awaited - done or not - so a
+        failed one re-raises instead of being silently replaced, and the
+        reference is cleared once drained.
+        """
+        task = self._kv_onload_task
+        if task is not None:
+            await task
+            self._kv_onload_task = None
+            return
+        if self.status == "onload":
+            return
+        task = asyncio.create_task(self._onload_kv_impl())
+        self._kv_onload_task = task
+        try:
+            await task
+        finally:
+            # Both outcomes must drop the reference: a failed task left
+            # parked here would re-raise its stale exception on every later
+            # onload_kv/offload instead of retrying, and a completed one
+            # would make the next onload_kv join it and skip the real KV
+            # restore after an offload in between. The identity guard keeps
+            # a concurrent replacement of the field from being cleared.
+            if self._kv_onload_task is task:
+                self._kv_onload_task = None
+
+    async def start_kv_onload(self):
+        """Fire-and-forget KV onload for the training actor's weight
+        sync: start draining KV cache back in the background; the next
+        generate or eval joins it via _begin_generation. An existing task is
+        awaited and cleared first: a failed one re-raises to the registrant
+        instead of being silently replaced."""
+        task = self._kv_onload_task
+        if task is not None:
+            await task
+            self._kv_onload_task = None
+            return
+        if self.status == "onload":
+            return
+        self._kv_onload_task = asyncio.create_task(self._onload_kv_impl())
+
+    async def _onload_kv_impl(self):
         if getattr(self.args, "inference_recovery", False):
             from relax.distributed.settlement import wait_all
 
