@@ -435,8 +435,11 @@ class Envs(metaclass=_EnvsMeta):
     # Rollout-only NAME=VALUE pairs; NPU/CANN performance knobs can hang FSDP backward in training actors.
     RELAX_ROLLOUT_EXTRA_ENV_VARS = EnvProperty("RELAX_ROLLOUT_EXTRA_ENV_VARS", str, "")
     # GenRM-only NAME=VALUE pairs; engine-only memory/CANN knobs (e.g. SGLANG_NPU_SLEEP_COMM=1) must
-    # stay scoped to the GenRM engines and never reach rollout engines or training actors.
-    RELAX_GENRM_EXTRA_ENV_VARS = EnvProperty("RELAX_GENRM_EXTRA_ENV_VARS", str, "")
+    # stay scoped to the GenRM engines and never reach rollout engines or training actors. GenRMManager
+    # runs inside the detached GenRM Serve replica, so the value must propagate from the driver to
+    # survive reused Ray clusters (a setdefault passthrough only; the pairs still expand inside
+    # GenRMManager and stay scoped to the GenRM engines).
+    RELAX_GENRM_EXTRA_ENV_VARS = EnvProperty("RELAX_GENRM_EXTRA_ENV_VARS", str, "", propagate=True)
 
     # Model numerical alignment; enabled only by an explicit recipe.
     RELAX_QWEN38_GDN_BF16_EXP = EnvProperty("RELAX_QWEN38_GDN_BF16_EXP", bool, False)

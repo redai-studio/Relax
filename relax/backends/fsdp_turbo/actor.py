@@ -419,17 +419,24 @@ class FSDPTurboTrainRayActor(TrainRayActor):
     # ------------------------------------------------------------------
 
     def train(self, rollout_id: int, **_: Any) -> None:
-        if self.args.offload_rollout and dist.get_rank() == 0 and self.genrm_manager is not None:
+        if self.args.offload_rollout and self.genrm_manager is not None:
             # Offload is idempotent (MultiEngineManager skips when already
             # offloaded), so this also covers the deferred-reward flow where a
-            # userland scorer may have re-onloaded GenRM mid-phase.
-            ray.get([manager.offload.remote() for manager in self.genrm_manager])
-        # Gate all ranks behind rank-0's GenRM offload: otherwise other ranks
-        # wake_up() and reclaim GPU memory while colocated GenRM still holds
-        # its static pool, causing cuMemCreate OOM (mirrors the update_weights
-        # barrier).
-        if self.args.offload_rollout and self.genrm_manager is not None:
-            dist.barrier(group=get_gloo_group())
+            # userland scorer may have re-onloaded GenRM mid-phase. Broadcast
+            # rank 0's outcome instead of a bare barrier: if the RPC raises,
+            # the other ranks would otherwise sit in the collective — or march
+            # into the training phase — without rank 0; they raise the same
+            # error instead (mirrors the update_weights recovery gate, and the
+            # collective count is unchanged: one broadcast for one barrier).
+            offload_error: list[str | None] = [None]
+            if dist.get_rank() == 0:
+                try:
+                    ray.get([manager.offload.remote() for manager in self.genrm_manager])
+                except Exception as error:
+                    offload_error[0] = f"GenRM offload failed before training: {type(error).__name__}: {error}"
+            dist.broadcast_object_list(offload_error, src=0, group=get_gloo_group())
+            if offload_error[0] is not None:
+                raise RuntimeError(offload_error[0])
         if self.args.debug_train_only:
             logger.info(f"[fsdp_turbo] debug train only: rollout_id={rollout_id}")
             rollout_data = get_debug_data(
@@ -1249,20 +1256,32 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         if self._phase_offload:
             self.sleep()
             dist.barrier(group=get_gloo_group())
-        # Warm KV and graph regions for the next generate round.
-        if self.args.offload_rollout and dist.get_rank() == 0:
-            # GenRM wakes with the rollout engines (megatron's update_weights
-            # tail): managers offload engines at deployment and
-            # release_memory_occupation pauses scheduler admission for the
-            # whole offloaded window, so judge requests against an un-woken
-            # engine queue forever instead of failing. With
-            # --defer-reward-to-post-process the userland scorer owns the GenRM
-            # lifecycle and it must stay offloaded while rollout owns the GPUs
-            # during generate in shared-bundles mode.
-            handles = [self.rollout_manager.onload_kv.remote()]
-            if self.genrm_manager is not None and not self.args.defer_reward_to_post_process:
-                handles.extend(manager.onload.remote() for manager in self.genrm_manager)
-            ray.get(handles)
+        # Warm KV and graph regions for the next generate round. Broadcast
+        # rank 0's outcome instead of letting the other ranks return silently:
+        # with rank 0 dead in the RPC they would rush into
+        # _log_rollout_and_perf's all-gather and sit there without it
+        # (mirrors the recovery gate above).
+        if self.args.offload_rollout:
+            onload_error: list[str | None] = [None]
+            if dist.get_rank() == 0:
+                try:
+                    # GenRM wakes with the rollout engines (megatron's update_weights
+                    # tail): managers offload engines at deployment and
+                    # release_memory_occupation pauses scheduler admission for the
+                    # whole offloaded window, so judge requests against an un-woken
+                    # engine queue forever instead of failing. With
+                    # --defer-reward-to-post-process the userland scorer owns the
+                    # GenRM lifecycle and it must stay offloaded while rollout owns
+                    # the GPUs during generate in shared-bundles mode.
+                    handles = [self.rollout_manager.onload_kv.remote()]
+                    if self.genrm_manager is not None and not self.args.defer_reward_to_post_process:
+                        handles.extend(manager.onload.remote() for manager in self.genrm_manager)
+                    ray.get(handles)
+                except Exception as error:
+                    onload_error[0] = f"Rollout KV/GenRM onload failed: {type(error).__name__}: {error}"
+            dist.broadcast_object_list(onload_error, src=0, group=get_gloo_group())
+            if onload_error[0] is not None:
+                raise RuntimeError(onload_error[0])
 
     def save_model(self, rollout_id: int, force_sync: bool = False) -> None:
         if self.args.debug_rollout_only or self.role != "actor":

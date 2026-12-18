@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from relax.backends.fsdp_turbo.train_offload import HostBackups
@@ -21,23 +22,36 @@ def test_shared_storage_survives_two_rollouts():
         view.add_(1)
 
 
+class _RpcHandle:
+    """A stand-in for Ray's ObjectRef: ``remote()`` records the call and the
+    patched ``ray.get`` records the completion — two distinct events the
+    ordering assertions hang on (rank 0 must *finish* the RPC before the
+    collective releases the other ranks)."""
+
+    def __init__(self, name, result=None, error=None):
+        self.name = name
+        self.result = result
+        self.error = error
+
+
 class _FakeRemoteMethod:
     """A Ray actor method stand-in: ``remote()`` records the call and returns a
-    handle the patched ``ray.get`` passes through unchanged."""
+    handle the patched ``ray.get`` unwraps."""
 
-    def __init__(self, calls, name, result=None):
+    def __init__(self, calls, name, result=None, error=None):
         self._calls = calls
         self._name = name
         self._result = result
+        self._error = error
 
     def remote(self):
         self._calls.append(self._name)
-        return self._result
+        return _RpcHandle(self._name, self._result, self._error)
 
 
 class _FakeGenrmManager:
-    def __init__(self, calls):
-        self.offload = _FakeRemoteMethod(calls, "genrm_offload")
+    def __init__(self, calls, offload_error=None):
+        self.offload = _FakeRemoteMethod(calls, "genrm_offload", error=offload_error)
         self.onload = _FakeRemoteMethod(calls, "genrm_onload")
 
 
@@ -49,16 +63,35 @@ class _FakeRolloutManager:
         self.get_rollout_engines_and_lock = _FakeRemoteMethod(calls, "engines", ([], None, 0, [], []))
 
 
-def _patch_actor_rpc_and_dist(monkeypatch, actor, calls):
-    """Isolate the actor's rank-0 RPC and collective calls: ``ray.get`` passes
-    handles through, every rank is rank 0, and the collectives record or no-
-    op."""
-    monkeypatch.setattr(actor, "ray", SimpleNamespace(get=lambda handles: handles))
+def _patch_actor_rpc_and_dist(monkeypatch, actor, calls, rank=0):
+    """Isolate the actor's rank-0 RPC and collective calls: ``ray.get`` unwraps
+    handle tokens while recording the completion, the tested rank is
+    configurable, and the collectives record or no-op."""
+
+    def fake_ray_get(refs):
+        single = not isinstance(refs, list)
+        handles = [refs] if single else refs
+        for handle in handles:
+            calls.append(f"get:{handle.name}")
+        for handle in handles:
+            if handle.error is not None:
+                raise handle.error
+        return refs.result if single else [handle.result for handle in handles]
+
+    def record_broadcast(obj, src, group=None):
+        calls.append("broadcast")
+        # Rank 0 is the broadcast source: production code already wrote its
+        # outcome into obj; the stand-in only simulates non-zero ranks
+        # receiving it.
+        if rank != 0:
+            obj.__setitem__(0, None)
+
+    monkeypatch.setattr(actor, "ray", SimpleNamespace(get=fake_ray_get))
     monkeypatch.setattr(actor, "get_gloo_group", lambda: None)
-    monkeypatch.setattr(actor.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(actor.dist, "get_rank", lambda: rank)
     monkeypatch.setattr(actor.dist, "get_world_size", lambda: 1)
     monkeypatch.setattr(actor.dist, "all_gather_object", lambda counts, count, group: counts.__setitem__(0, count))
-    monkeypatch.setattr(actor.dist, "broadcast_object_list", lambda obj, src, group: obj.__setitem__(0, None))
+    monkeypatch.setattr(actor.dist, "broadcast_object_list", record_broadcast)
     monkeypatch.setattr(actor.dist, "barrier", lambda group=None: calls.append("barrier"))
 
 
@@ -104,9 +137,54 @@ def test_train_offloads_genrm_before_the_all_rank_gate(monkeypatch):
     _patch_actor_rpc_and_dist(monkeypatch, actor, calls)
 
     trainer.train(0)
-    # Rank 0 must finish offloading GenRM before any rank passes the gate; a
-    # barrier-first order recreates the wake-up race the gate exists for.
-    assert calls == ["genrm_offload", "barrier"]
+    # Rank 0 must finish offloading GenRM before the gate releases any rank;
+    # a barrier/broadcast-first order recreates the wake-up race the gate
+    # exists for, and a broadcast that outruns the RPC completion would
+    # release the ranks while the engines still hold their memory.
+    assert calls == ["genrm_offload", "get:genrm_offload", "broadcast"]
+
+
+def test_train_rank_one_skips_the_rpc_but_joins_the_gate(monkeypatch):
+    from relax.backends.fsdp_turbo import actor
+
+    calls = []
+    trainer = actor.FSDPTurboTrainRayActor.__new__(actor.FSDPTurboTrainRayActor)
+    trainer.args = SimpleNamespace(
+        debug_train_only=False, global_batch_size=1, loss_type="policy_loss", offload_rollout=True
+    )
+    trainer._dp_size = 1
+    trainer.genrm_manager = [_FakeGenrmManager(calls)]
+    monkeypatch.setattr(trainer, "all_consumed", lambda *args: True)
+    monkeypatch.setattr(actor, "build_data_fields", lambda *args, **kwargs: [])
+    _patch_actor_rpc_and_dist(monkeypatch, actor, calls, rank=1)
+
+    trainer.train(0)
+    # Non-zero ranks never touch the RPC — the GenRM manager is rank 0's job —
+    # but they still join the gate, so a rank-0 offload outcome (including a
+    # failure) reaches this rank too instead of letting it march into the
+    # training phase without rank 0.
+    assert calls == ["broadcast"]
+
+
+def test_train_broadcasts_rank_zero_genrm_offload_failure(monkeypatch):
+    from relax.backends.fsdp_turbo import actor
+
+    calls = []
+    trainer = actor.FSDPTurboTrainRayActor.__new__(actor.FSDPTurboTrainRayActor)
+    trainer.args = SimpleNamespace(
+        debug_train_only=False, global_batch_size=1, loss_type="policy_loss", offload_rollout=True
+    )
+    trainer._dp_size = 1
+    trainer.genrm_manager = [_FakeGenrmManager(calls, offload_error=RuntimeError("engine died mid-offload"))]
+    monkeypatch.setattr(trainer, "all_consumed", lambda *args: True)
+    monkeypatch.setattr(actor, "build_data_fields", lambda *args, **kwargs: [])
+    _patch_actor_rpc_and_dist(monkeypatch, actor, calls)
+
+    with pytest.raises(RuntimeError, match="engine died mid-offload"):
+        trainer.train(0)
+    # The gate observed the failed RPC: a bare collective (barrier) would
+    # leave rank 0 raising alone while the others wait in it forever.
+    assert calls == ["genrm_offload", "get:genrm_offload", "broadcast"]
 
 
 def test_train_without_genrm_manager_skips_offload_and_gate(monkeypatch):
@@ -148,8 +226,22 @@ def test_update_weights_onloads_genrm_with_rollout_kv(monkeypatch):
     _patch_actor_rpc_and_dist(monkeypatch, actor, calls)
 
     trainer.update_weights()
-    # GenRM joins the rank-0 warm-up after the rollout KV, never before it.
-    assert calls == ["onload_weights", "barrier", "engines", "weight_update", "onload_kv", "genrm_onload"]
+    # Fixed prefix: wake the engines, broadcast the recovery outcome, sync on
+    # the barrier, discover the engines, then the weight update — the tail is
+    # rank 0's onload batch. Its internal order is unconstrained (one ray.get
+    # awaits both RPCs), but the broadcast that releases the ranks must come
+    # after both RPCs completed.
+    assert calls[:7] == [
+        "onload_weights",
+        "get:onload_weights",
+        "broadcast",
+        "barrier",
+        "engines",
+        "get:engines",
+        "weight_update",
+    ]
+    assert set(calls[7:-1]) == {"onload_kv", "genrm_onload", "get:onload_kv", "get:genrm_onload"}
+    assert calls[-1] == "broadcast"
 
 
 def test_update_weights_deferred_reward_keeps_genrm_offloaded(monkeypatch):
@@ -171,6 +263,8 @@ def test_update_weights_deferred_reward_keeps_genrm_offloaded(monkeypatch):
     _patch_actor_rpc_and_dist(monkeypatch, actor, calls)
 
     trainer.update_weights()
-    # The userland scorer owns the GenRM lifecycle when the reward is deferred.
-    assert calls[-1] == "onload_kv"
+    # The userland scorer owns the GenRM lifecycle when the reward is
+    # deferred: the onload batch carries the rollout KV only, and the
+    # broadcast still releases the ranks after it completed.
+    assert calls[-3:] == ["onload_kv", "get:onload_kv", "broadcast"]
     assert "genrm_onload" not in calls
