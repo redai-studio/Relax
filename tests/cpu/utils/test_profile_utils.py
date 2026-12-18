@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import asyncio
 import gzip
 import json
 import os
@@ -212,13 +213,56 @@ async def test_dump_sglang_memory_snapshots_fans_out_to_all_engines(monkeypatch)
 
     posted = []
 
-    async def fake_post(url, payload):
-        posted.append((url, payload))
+    async def fake_post(url, payload, headers=None):
+        posted.append((url, payload, headers))
 
     monkeypatch.setattr(profile_utils, "_get_sglang_worker_urls", fake_worker_urls)
     monkeypatch.setattr("relax.utils.http_utils.post", fake_post)
     await profile_utils.dump_sglang_memory_snapshots(args, rollout_id=2)
-    assert posted == [(f"{url}/relax_dump_memory_snapshot?rollout_id=2", {}) for url in urls]
+    assert posted == [(f"{url}/relax_dump_memory_snapshot?rollout_id=2", {}, None) for url in urls]
+
+
+@pytest.mark.asyncio
+async def test_dump_sglang_memory_snapshots_presents_engine_admin_key(monkeypatch):
+    """The dump route sits at sglang's ADMIN_OPTIONAL level (like.
+
+    /start_profile); the driver must authenticate or every dump 401s.
+    """
+    args = _sglang_dump_args()
+    args.sglang_admin_api_key = "secret-admin-key"
+
+    async def fake_worker_urls(_args):
+        return ["http://engine0:8000"]
+
+    posted = []
+
+    async def fake_post(url, payload, headers=None):
+        posted.append((url, headers))
+
+    monkeypatch.setattr(profile_utils, "_get_sglang_worker_urls", fake_worker_urls)
+    monkeypatch.setattr("relax.utils.http_utils.post", fake_post)
+    await profile_utils.dump_sglang_memory_snapshots(args, rollout_id=2)
+    assert posted == [
+        ("http://engine0:8000/relax_dump_memory_snapshot?rollout_id=2", {"Authorization": "Bearer secret-admin-key"})
+    ]
+
+
+@pytest.mark.asyncio
+async def test_dump_sglang_memory_snapshots_times_out_instead_of_hanging(monkeypatch):
+    """The dump runs in the rollout's finally block on a shared HTTP client
+    without timeout: a wedged engine must not hang teardown past the budget."""
+    args = _sglang_dump_args()
+
+    async def fake_worker_urls(_args):
+        return ["http://engine0:8000", "http://engine1:8000"]
+
+    async def wedged_post(url, payload, headers=None):
+        await asyncio.Event().wait()  # never returns; only the wait_for cancels it
+
+    monkeypatch.setattr(profile_utils, "_get_sglang_worker_urls", fake_worker_urls)
+    monkeypatch.setattr("relax.utils.http_utils.post", wedged_post)
+    monkeypatch.setattr(profile_utils, "_SGLANG_DUMP_TIMEOUT_S", 0.05)
+    await profile_utils.dump_sglang_memory_snapshots(args, rollout_id=2)  # must return, not hang
 
 
 @pytest.mark.asyncio

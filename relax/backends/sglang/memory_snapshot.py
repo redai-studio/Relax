@@ -16,8 +16,13 @@ runs inside the engine process tree instead:
   channel guaranteed to reach engines on every node;
 - dumps land: on request (one-shot, then recording stops, matching the
   training side's ``--memory-snapshot-num-steps`` dump), on OOM (backend
-  observer where available, e.g. CUDA), and on scheduler crash (the entry
-  wrapper dumps while the exception unwinds; NPU has no C-level OOM observer).
+  observer where available, e.g. CUDA), and on scheduler crash
+  (``install_crash_dump_on_scheduler_class`` dumps while the exception
+  unwinds inside sglang's own handler; NPU has no C-level OOM observer);
+- the dump handshake survives restarts and races with teardown: a scheduler
+  adopts a leftover trigger file's counter as its baseline (no false dump
+  after an in-place restart) and publishes live/done markers so the route can
+  hold its response until the pickles actually land.
 
 All configuration arrives through env vars set per engine by
 ``SGLangEngine._init_normal`` (``RELAX_SGLANG_RECORD_MEMORY_HISTORY``,
@@ -27,6 +32,8 @@ and is inherited by the spawned subprocesses.
 
 from __future__ import annotations
 
+import asyncio
+import importlib
 import os
 import threading
 import time
@@ -44,24 +51,30 @@ _DUMP_ROUTE_PATH = "/relax_dump_memory_snapshot"
 _MAX_HISTORY_ENTRIES = 1000000
 _POLL_INTERVAL_S = 1.0
 _DEFAULT_SNAPSHOT_DIR = os.path.join("traces", "memory_snapshot")
+# The dump route holds the response until the recording schedulers confirmed
+# their pickle landed (or this budget runs out), so a colocate offload or the
+# teardown of a short diagnostic run cannot race the dumps off the disk.
+_DUMP_CONFIRM_TIMEOUT_S = 90.0
+_DUMP_CONFIRM_POLL_S = 0.5
 
 
 def _default_snapshot_dir() -> str:
     return Envs.RELAX_SGLANG_MEMORY_SNAPSHOT_DIR or _DEFAULT_SNAPSHOT_DIR
 
 
-def scheduler_rank_selected(tp_rank: int) -> bool:
+def scheduler_card_selected(card_id: int) -> bool:
     """Mirror the training-side ``RELAX_PROFILE_RANKS`` filter for engine
     scheduler subprocesses, selecting by **physical card id**.
 
-    A scheduler runs on card ``RELAX_SGLANG_BASE_GPU_ID + tp_rank`` (set per
-    engine by ``SGLangEngine._set_memory_history_env``), so the filter means
-    the same thing on every configuration: unset/empty records every scheduler;
-    ``0`` records only the scheduler on card 0 — unlike a TP-rank match, which
-    would select one scheduler *per engine* whenever several engines share the
-    node. Malformed values fail open (record everything) with a warning so a
-    typo'd knob never silently drops the diagnostic data; the training side
-    raises on the same value and stops the run first.
+    The card id comes straight from ``run_scheduler_process``'s ``gpu_id``
+    parameter — already ``base_gpu_id + pp/tp offsets`` on every sglang release
+    Relax pins (v0.5.15, v0.5.21, v1.0.0) — so the filter means the same thing
+    on every topology: unset/empty records every scheduler; ``0`` records only
+    the scheduler on card 0 — unlike a TP-rank match, which would select one
+    scheduler *per engine* whenever several engines share the node. Malformed
+    values fail open (record everything) with a warning so a typo'd knob never
+    silently drops the diagnostic data; the training side raises on the same
+    value and stops the run first.
     """
     selected = Envs.RELAX_PROFILE_RANKS
     if not selected:
@@ -73,9 +86,7 @@ def scheduler_rank_selected(tp_rank: int) -> bool:
         return True
     if not ranks:
         return True
-    base = Envs.RELAX_SGLANG_BASE_GPU_ID
-    gpu_id = (base if base is not None else 0) + tp_rank
-    return gpu_id in ranks
+    return card_id in ranks
 
 
 class SGLangMemoryHistory:
@@ -125,6 +136,12 @@ class SGLangMemoryHistory:
         os.makedirs(self._dump_dir, exist_ok=True)
         device_memory._record_memory_history(max_entries=_MAX_HISTORY_ENTRIES, stacks="all")
         self._recording = True
+        # A trigger file left by a previous run (e.g. an engine restarted on the
+        # same host:port) must not read as a fresh request: adopt whatever
+        # counter it holds as the baseline so only strictly newer requests fire.
+        stale = self._read_dump_request()
+        self._last_counter = max(stale[0], 0) if stale is not None else 0
+        self._write_recording_marker()
         self._attach_oom_observer()
         self._poller = threading.Thread(
             target=self._poll_dump_requests, name="relax-sglang-memory-snapshot", daemon=True
@@ -134,15 +151,23 @@ class SGLangMemoryHistory:
         return True
 
     def stop_recording(self) -> None:
-        """Disable the history recording; safe to call twice."""
+        """Disable the history recording; safe to call twice.
+
+        The backend is asked to stop first and ``_recording`` only drops once
+        it accepted: on failure the flag stays set so the state stays honest, a
+        later ``stop_recording`` can retry, and ``dump`` keeps working while
+        the allocator is in fact still recording.
+        """
         if not self._recording:
             return
-        self._recording = False
         self._stop_event.set()
         try:
             self._device_memory._record_memory_history(enabled=None)
         except Exception:
             logger.warning("[sglang memory_snapshot] disabling recording failed", exc_info=True)
+            return
+        self._recording = False
+        self._remove_recording_marker()
 
     def dump(self, reason: str, step: int | None = None) -> str:
         """Dump the accumulated history to the snapshot dir; no-op when idle.
@@ -210,6 +235,7 @@ class SGLangMemoryHistory:
                 self._last_counter = counter
                 logger.info("[sglang memory_snapshot] dump requested (counter=%s step=%s)", counter, step)
                 self.dump("requested", step=step)
+                self._write_dump_done_marker(counter)
                 self.stop_recording()
                 return
             self._stop_event.wait(self._poll_interval_s)
@@ -226,6 +252,103 @@ class SGLangMemoryHistory:
 
     def _dump_request_path(self) -> str:
         return os.path.join(self._dump_dir, f"dump_request_{self._tag}")
+
+    def _recording_marker_path(self) -> str:
+        return os.path.join(self._dump_dir, f"dump_live_{self._tag}_{os.getpid()}")
+
+    def _write_recording_marker(self) -> None:
+        """Announce this scheduler so dump requests can wait for its pickle.
+
+        The dump route (a different process) holds the response until one
+        ``dump_done_<tag>_<pid>_<counter>`` file exists per live scheduler;
+        this marker is the live half of that handshake. A scheduler that
+        crashes before dumping leaves its marker behind — the waiter ignores
+        markers whose pid is gone (see ``_live_recording_markers``).
+        """
+        try:
+            with open(self._recording_marker_path(), "w"):
+                pass
+        except OSError:
+            logger.warning("[sglang memory_snapshot] cannot publish recording marker", exc_info=True)
+
+    def _remove_recording_marker(self) -> None:
+        try:
+            os.remove(self._recording_marker_path())
+        except OSError:
+            pass
+
+    def _write_dump_done_marker(self, counter: int) -> None:
+        """Confirm this scheduler consumed ``counter`` so the route can
+        return."""
+        try:
+            with open(os.path.join(self._dump_dir, f"dump_done_{self._tag}_{os.getpid()}_{counter}"), "w"):
+                pass
+        except OSError:
+            logger.warning("[sglang memory_snapshot] cannot publish dump confirmation", exc_info=True)
+
+
+def install_crash_dump_on_scheduler_class(recorder: SGLangMemoryHistory) -> bool:
+    """Patch ``Scheduler`` so crash-path dumps run inside sglang's own handler.
+
+    sglang's ``run_scheduler_process`` (v0.5.15, v0.5.21 and v1.0.0 alike) wraps
+    ``Scheduler(...)`` and ``scheduler.run_event_loop()`` in ``try ... except
+    Exception:``, logs the traceback, and signals the parent with SIGQUIT
+    *without re-raising*, so the ``except BaseException`` around
+    ``run_scheduler_process`` never sees scheduler crashes — model load, KV
+    cache allocation, weight sync, inference-time OOM. Replacing the class
+    here puts the dump at the point the exception is still propagating and
+    the process is still alive, which on NPU (no C-level OOM observer) is the
+    only crash-path snapshot. Returns False (and leaves sglang untouched)
+    when the class cannot be found — some other layout — in which case the
+    outer handler remains the backstop.
+    """
+    # import_module (unlike `import x.y.z as m`) resolves through
+    # sys.modules, so the entry stays loadable under sglang's own lazy import
+    # ordering and test-time fakes alike.
+    scheduler_module = importlib.import_module("sglang.srt.managers.scheduler")
+
+    scheduler_cls = getattr(scheduler_module, "Scheduler", None)
+    if scheduler_cls is None:
+        logger.warning(
+            "[sglang memory_snapshot] sglang Scheduler class not found; crash-path dumps stay on the outer handler"
+        )
+        return False
+    if getattr(scheduler_cls, "_relax_crash_dump", False):
+        return True  # already installed (idempotent per process)
+
+    def _dump_on_crash() -> None:
+        try:
+            recorder.dump_on_error()
+        except Exception:
+            logger.warning("[sglang memory_snapshot] crash-path dump failed", exc_info=True)
+
+    class SchedulerWithCrashDump:
+        _relax_crash_dump = True
+
+        def __init__(self, *args, **kwargs):
+            try:
+                self._inner = scheduler_cls(*args, **kwargs)
+            except BaseException:
+                _dump_on_crash()
+                raise
+
+        def run_event_loop(self, *args, **kwargs):
+            try:
+                return self._inner.run_event_loop(*args, **kwargs)
+            except BaseException:
+                _dump_on_crash()
+                raise
+
+        def __getattr__(self, name):
+            inner = self.__dict__.get("_inner")
+            if inner is None:
+                raise AttributeError(name)
+            return getattr(inner, name)
+
+    SchedulerWithCrashDump.__name__ = f"SchedulerWithCrashDump({scheduler_cls.__name__})"
+    scheduler_module.Scheduler = SchedulerWithCrashDump
+    logger.info("[sglang memory_snapshot] crash-path dumps installed on %s", scheduler_cls.__name__)
+    return True
 
 
 # Last counter handed out by write_dump_request; guards against coarse clocks
@@ -262,12 +385,106 @@ def write_dump_request(rollout_id: int | None = None) -> int | None:
     return counter
 
 
+def _live_recording_markers(dump_dir: str, tag: str) -> int:
+    """Count ``dump_live`` markers whose scheduler process still exists.
+
+    A crashed-and-restarted engine leaves stale markers behind; waiting for
+    those would only burn the budget. Pids are dead-checked through /proc
+    (Linux); where /proc is unreadable every marker counts as alive.
+    """
+    prefix = f"dump_live_{tag}_"
+    has_proc = os.path.isdir("/proc")
+    try:
+        names = os.listdir(dump_dir)
+    except OSError:
+        return 0
+    alive = 0
+    for name in names:
+        if not name.startswith(prefix):
+            continue
+        try:
+            pid = int(name[len(prefix) :])
+        except ValueError:
+            alive += 1  # unparsable marker: conservatively wait for it
+            continue
+        if not has_proc or os.path.exists(f"/proc/{pid}"):
+            alive += 1
+    return alive
+
+
+def _dump_confirmations(dump_dir: str, tag: str, counter: int) -> int:
+    done_prefix = f"dump_done_{tag}_"
+    done_suffix = f"_{counter}"
+    try:
+        names = os.listdir(dump_dir)
+    except OSError:
+        return 0
+    return sum(1 for name in names if name.startswith(done_prefix) and name.endswith(done_suffix))
+
+
+async def _await_scheduler_dumps(counter: int) -> None:
+    """Wait, bounded by ``_DUMP_CONFIRM_TIMEOUT_S``, for the dumps to land.
+
+    The rollout driver offloads or tears the engines down as soon as this
+    response returns (colocate offload, ``--debug-rollout-only``), which races
+    the scheduler poll interval and the pickle write itself. Hold the response
+    until every still-recording scheduler confirmed the dump — or the budget
+    runs out; a diagnostic must never hang the control plane.
+    """
+    tag = Envs.RELAX_SGLANG_MEMORY_SNAPSHOT_TAG
+    if not tag:
+        return
+    dump_dir = _default_snapshot_dir()
+    deadline = time.monotonic() + _DUMP_CONFIRM_TIMEOUT_S
+    while True:
+        waiting = _live_recording_markers(dump_dir, tag)
+        if not waiting or _dump_confirmations(dump_dir, tag, counter) >= waiting:
+            return
+        if time.monotonic() >= deadline:
+            logger.warning(
+                "[sglang memory_snapshot] %s scheduler dump(s) not confirmed within %ss (counter=%s); returning anyway",
+                waiting - _dump_confirmations(dump_dir, tag, counter),
+                _DUMP_CONFIRM_TIMEOUT_S,
+                counter,
+            )
+            return
+        await asyncio.sleep(_DUMP_CONFIRM_POLL_S)
+
+
+def _require_admin_optional_auth(handler):
+    """Carry sglang's ADMIN_OPTIONAL marker on the dump route.
+
+    sglang attaches the same level to ``/start_profile`` in every release Relax
+    pins (NPU v0.5.15, ROCm v0.5.21, CUDA v1.0.0), and leaving the route at
+    NORMAL lets any reachable client trigger a large snapshot dump and stop
+    recording, while ``--sglang-api-key`` setups would 401 the driver's
+    unauthenticated POST. Two generations of the middleware: <=0.5.x reads a
+    ``@auth_level(AuthLevel.ADMIN_OPTIONAL)`` decorator off the endpoint,
+    v1.0.0 resolves levels from the static ``AUTH_LEVELS`` registry instead, so
+    inject there. Releases without either hook keep the route open, as sglang
+    itself was then.
+    """
+    try:
+        from sglang.srt.utils.auth import AuthLevel, auth_level  # sglang <= 0.5.x
+    except ImportError:
+        try:
+            from sglang.srt.utils.auth import AUTH_LEVELS, AuthLevel  # sglang v1.x
+        except ImportError:
+            return handler
+        AUTH_LEVELS[_DUMP_ROUTE_PATH] = AuthLevel.ADMIN_OPTIONAL
+        return handler
+    return auth_level(AuthLevel.ADMIN_OPTIONAL)(handler)
+
+
 def install_dump_memory_snapshot_route() -> bool:
     """Expose ``POST /relax_dump_memory_snapshot`` on SGLang's FastAPI app.
 
     Runs in the spawned SGLang HTTP server process before ``launch_server``
     starts uvicorn. FastAPI accepts routes added after app creation, so no
-    SGLang patch is needed.
+    SGLang patch is needed. Note the route lives in this process only: with
+    ``--sglang-tokenizer-worker-num > 1`` SGLang re-imports the app in worker
+    subprocesses and the dynamic route is not among them — recording is limited
+    to ``tokenizer_worker_num == 1`` until sglang offers a hook there.
     """
     try:
         from sglang.srt.entrypoints.http_server import app as sglang_app
@@ -282,8 +499,11 @@ def install_dump_memory_snapshot_route() -> bool:
     if any(getattr(route, "path", None) == _DUMP_ROUTE_PATH for route in getattr(sglang_app, "routes", [])):
         return True
 
+    @_require_admin_optional_auth
     async def relax_dump_memory_snapshot(rollout_id: int = -1):
         counter = write_dump_request(rollout_id if rollout_id >= 0 else None)
+        if counter is not None:
+            await _await_scheduler_dumps(counter)
         return {"success": counter is not None, "dump_request": counter}
 
     add_api_route(_DUMP_ROUTE_PATH, relax_dump_memory_snapshot, methods=["POST"])

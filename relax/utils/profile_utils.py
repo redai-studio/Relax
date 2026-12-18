@@ -416,6 +416,13 @@ def _should_profile_sglang(args, rollout_id: int) -> bool:
     return True
 
 
+# Worker discovery and the dump fan-out run in the rollout's `finally` block;
+# the shared HTTP client has no timeout, so this budget is the only thing
+# keeping a wedged engine or router from hanging teardown. Generous on
+# purpose: the route itself waits (bounded) for the schedulers' pickles.
+_SGLANG_DUMP_TIMEOUT_S = 180.0
+
+
 async def _get_sglang_worker_urls(args) -> list[str]:
     """Discover SGLang worker URLs from the router."""
     return await get_router_worker_urls(f"http://{args.sglang_router_ip}:{args.sglang_router_port}")
@@ -518,23 +525,44 @@ async def dump_sglang_memory_snapshots(args, rollout_id: int) -> None:
     route; each engine's scheduler pollers then dump their accumulated
     allocator history once and stop recording — matching the training side's
     ``--memory-snapshot-num-steps`` semantics. Never raises: a failed
-    diagnostic dump must not fail the rollout step.
+    diagnostic dump must not fail the rollout step, and never hangs either: the
+    shared HTTP client has no timeout, this runs in the rollout's ``finally``
+    block, and a wedged engine or router must not block teardown beyond the
+    budget below.
     """
     if not should_dump_sglang_memory_snapshot(args, rollout_id):
         return
 
+    from relax.backends.sglang.admin_auth import get_engine_admin_headers
     from relax.utils.http_utils import post
 
+    # The route carries sglang's ADMIN_OPTIONAL level (like /start_profile), so
+    # the driver must present the admin key the engines were launched with.
+    headers = get_engine_admin_headers(args)
     try:
-        urls = await _get_sglang_worker_urls(args)
+        urls = await asyncio.wait_for(_get_sglang_worker_urls(args), timeout=_SGLANG_DUMP_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        logger.warning(
+            f"Timed out after {_SGLANG_DUMP_TIMEOUT_S}s discovering SGLang workers for memory snapshot dump"
+        )
+        return
     except Exception:
         logger.warning("Failed to discover SGLang workers for memory snapshot dump", exc_info=True)
         return
     logger.info(f"Requesting SGLang memory snapshots on {len(urls)} engines for rollout step {rollout_id}")
     # The engines tag their dump files with the rollout id so the training and
-    # inference dumps of one step group together on disk.
-    tasks = [post(f"{url}/relax_dump_memory_snapshot?rollout_id={rollout_id}", {}) for url in urls]
-    results = await asyncio.gather(*tasks, return_exceptions=True)
+    # inference dumps of one step group together on disk. The route itself
+    # waits (bounded) for the schedulers' pickles to land before responding.
+    tasks = [post(f"{url}/relax_dump_memory_snapshot?rollout_id={rollout_id}", {}, headers=headers) for url in urls]
+    try:
+        results = await asyncio.wait_for(
+            asyncio.gather(*tasks, return_exceptions=True), timeout=_SGLANG_DUMP_TIMEOUT_S
+        )
+    except asyncio.TimeoutError:
+        logger.warning(
+            f"Timed out after {_SGLANG_DUMP_TIMEOUT_S}s requesting SGLang memory snapshots; some may be missing"
+        )
+        return
     for url, result in zip(urls, results, strict=False):
         if isinstance(result, BaseException):
             logger.warning(f"Failed to request memory snapshot on {url}: {result}")

@@ -8,6 +8,7 @@ dump on a request counter, crash-path dump, and the FastAPI dump route.
 """
 
 import asyncio
+import os
 import sys
 import time
 from types import ModuleType, SimpleNamespace
@@ -110,6 +111,30 @@ def test_dump_survives_backend_failure_and_stays_noop_after_stop(monkeypatch, tm
     assert recorder.stop_recording() is None  # idempotent
 
 
+def test_failed_stop_keeps_recording_state_honest_until_accepted(monkeypatch, tmp_path):
+    """A failed disable must not report stopped: the allocator is likely still
+    recording, so a retry stays possible and dumps keep landing."""
+    device_memory = _FakeDeviceMemory()
+    _install_fake_device(monkeypatch, device_memory)
+    recorder = memory_snapshot.SGLangMemoryHistory(dump_dir=str(tmp_path), tag="t")
+    assert recorder.start() is True
+
+    original = device_memory._record_memory_history
+
+    def fail_disable(**_kwargs):
+        raise RuntimeError("cannot disable")
+
+    monkeypatch.setattr(device_memory, "_record_memory_history", fail_disable)
+    recorder.stop_recording()
+    assert recorder.recording is True  # the state stays honest...
+    assert recorder.dump("oom") != ""  # ...so the OOM path still dumps
+    # Once the backend accepts, the retry drops the flag and clears the marker.
+    monkeypatch.setattr(device_memory, "_record_memory_history", original)
+    recorder.stop_recording()
+    assert recorder.recording is False
+    assert {"enabled": None} in device_memory.record_calls
+
+
 def test_dump_on_error_lands_history_and_disables_recording(monkeypatch, tmp_path):
     device_memory = _FakeDeviceMemory()
     _install_fake_device(monkeypatch, device_memory)
@@ -159,61 +184,125 @@ def test_poller_forwards_requested_step_to_dump_filename(monkeypatch, tmp_path):
     assert "requested" in device_memory.dump_paths[0]
 
 
-def test_stale_or_malformed_trigger_content_is_ignored(monkeypatch, tmp_path):
+def test_poller_publishes_live_and_done_markers(monkeypatch, tmp_path):
+    """The dump route holds its response on the live/done handshake, so the
+    markers must exist exactly while recording: one live marker per recording
+    scheduler, one done marker per consumed request, live removed on stop."""
     device_memory = _FakeDeviceMemory()
     _install_fake_device(monkeypatch, device_memory)
     recorder = memory_snapshot.SGLangMemoryHistory(dump_dir=str(tmp_path), tag="t", poll_interval_s=0.01)
     assert recorder.start() is True
-    # Malformed content and a *decreasing* counter must not trigger a dump.
+    live_marker = tmp_path / f"dump_live_t_{os.getpid()}"
+    assert live_marker.exists()
+
+    (tmp_path / "dump_request_t").write_text("7:2")
+    done_marker = tmp_path / f"dump_done_t_{os.getpid()}_7"
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and not done_marker.exists():
+        time.sleep(0.01)
+    assert done_marker.exists()
+
+    recorder._poller.join(timeout=5.0)
+    assert not recorder._poller.is_alive()
+    assert not live_marker.exists()  # removed once recording stopped
+
+
+def test_live_markers_of_dead_schedulers_are_not_waited_for(monkeypatch, tmp_path):
+    """A crashed-and-restarted engine leaves stale live markers behind; the
+    dump route must not burn its whole budget waiting for them."""
+    (tmp_path / f"dump_live_t_{os.getpid()}").touch()
+    (tmp_path / "dump_live_t_999999999").touch()  # pid of a scheduler that died
+    (tmp_path / "dump_live_t_not-a-pid").touch()  # unparsable: waited for
+    # No /proc (e.g. Windows): every marker conservatively counts as alive.
+    expected = 3 if not os.path.isdir("/proc") else 2
+    assert memory_snapshot._live_recording_markers(str(tmp_path), "t") == expected
+
+
+def test_stale_or_malformed_trigger_content_is_ignored(monkeypatch, tmp_path):
+    """A trigger file left by a previous run (e.g. an engine restarted on the
+    same host:port) must not read as a fresh request, and neither must
+    malformed content nor a counter below the adopted baseline."""
+    device_memory = _FakeDeviceMemory()
+    _install_fake_device(monkeypatch, device_memory)
+    # The poller must actually observe each written value before the next
+    # overwrite, otherwise the assertions below prove nothing.
+    observed = []
+    recorder = memory_snapshot.SGLangMemoryHistory(dump_dir=str(tmp_path), tag="t", poll_interval_s=0.01)
+    original_read = recorder._read_dump_request
+
+    def spy_read():
+        try:
+            observed.append((tmp_path / "dump_request_t").read_text())
+        except OSError:
+            observed.append(None)
+        return original_read()
+
+    monkeypatch.setattr(recorder, "_read_dump_request", spy_read)
+    (tmp_path / "dump_request_t").write_text("5")  # stale file from the previous run
+    assert recorder.start() is True
+    _await_observed(observed, "5", count=3)  # baseline adopted, not consumed
+
     (tmp_path / "dump_request_t").write_text("not-a-counter")
-    recorder._last_counter = 10
-    (tmp_path / "dump_request_t").write_text("5")
-    time.sleep(0.1)
+    _await_observed(observed, "not-a-counter", count=3)
+    (tmp_path / "dump_request_t").write_text("3")  # decreasing counter
+    _await_observed(observed, "3", count=3)
+
     assert device_memory.dump_paths == []
     assert recorder.recording
     recorder.stop_recording()
+    recorder._poller.join(timeout=5.0)
+    assert not recorder._poller.is_alive()
+
+
+def _await_observed(observed, target, count=1, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if observed.count(target) >= count:
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"poller observed {target!r} only {observed.count(target)}/{count} times: {observed!r}")
 
 
 def test_from_env_reads_relax_env_vars(monkeypatch, tmp_path):
     monkeypatch.setenv("RELAX_SGLANG_MEMORY_SNAPSHOT_DIR", str(tmp_path))
     monkeypatch.setenv("RELAX_SGLANG_MEMORY_SNAPSHOT_TAG", "env-tag")
+    device_memory = _FakeDeviceMemory()
+    _install_fake_device(monkeypatch, device_memory)
     recorder = memory_snapshot.SGLangMemoryHistory.from_env()
-    assert recorder._dump_dir == str(tmp_path)
-    assert recorder._tag == "env-tag"
+    assert recorder.start() is True
+    # The env-configured dir and tag reach the dumped path, not just the fields.
+    path = recorder.dump("oom")
+    assert path.startswith(str(tmp_path))
+    assert "env-tag" in path
+    recorder.stop_recording()
+    recorder._poller.join(timeout=5.0)
+    assert not recorder._poller.is_alive()
 
 
 @pytest.mark.parametrize(
-    ("rank_env", "base_env", "tp_rank", "expected"),
+    ("rank_env", "card_id", "expected"),
     [
-        # Unset/empty records every scheduler, regardless of base.
-        ("", None, 0, True),
-        ("", "8", 7, True),
-        # Single engine spanning the node (base=0): card id == tp_rank.
-        ("0", "0", 0, True),
-        ("0", "0", 7, False),
-        ("0,3", "0", 3, True),
-        ("0,3", "0", 1, False),
-        # Two engines sharing the node (second engine starts at card 8):
-        # RELAX_PROFILE_RANKS selects by physical card, not per-engine TP rank.
-        ("0", "8", 0, False),  # engine 1's TP0 is on card 8, not card 0
-        ("8", "8", 0, True),
-        ("15", "8", 7, True),
-        ("8", "8", 7, False),  # engine 1's TP7 is on card 15, not card 8
-        # Missing base falls back to 0 (card == tp_rank).
-        ("0", None, 0, True),
-        ("0", None, 3, False),
+        # Unset/empty records every scheduler.
+        ("", 0, True),
+        ("", 7, True),
+        # The card id comes straight from run_scheduler_process's gpu_id
+        # parameter (base_gpu_id + pp/tp offsets), so one engine spanning the
+        # node and several engines sharing it filter identically.
+        ("0", 0, True),
+        ("0", 7, False),
+        ("0,3", 3, True),
+        ("0,3", 1, False),
+        ("8", 8, True),
+        ("8", 0, False),
         # Malformed or empty rank sets fail open.
-        ("not-ranks", "8", 0, True),
-        (",", "8", 3, True),
+        ("not-ranks", 0, True),
+        (",", 3, True),
     ],
 )
-def test_scheduler_rank_selected_filters_by_physical_card(monkeypatch, rank_env, base_env, tp_rank, expected):
+def test_scheduler_card_selected_filters_by_physical_card(monkeypatch, rank_env, card_id, expected):
     monkeypatch.setenv("RELAX_PROFILE_RANKS", rank_env)
-    if base_env is None:
-        monkeypatch.delenv("RELAX_SGLANG_BASE_GPU_ID", raising=False)
-    else:
-        monkeypatch.setenv("RELAX_SGLANG_BASE_GPU_ID", base_env)
-    assert memory_snapshot.scheduler_rank_selected(tp_rank) is expected
+    monkeypatch.delenv("RELAX_SGLANG_BASE_GPU_ID", raising=False)
+    assert memory_snapshot.scheduler_card_selected(card_id) is expected
 
 
 def test_write_dump_request_writes_increasing_counters(monkeypatch, tmp_path):
@@ -285,3 +374,142 @@ def test_route_endpoint_writes_dump_request(monkeypatch, tmp_path):
     payload = asyncio.run(endpoint())
     assert payload["success"] is True
     assert ":" not in (tmp_path / "dump_request_t").read_text()
+
+
+def _install_fake_auth(monkeypatch, *, decorator=False, registry=False):
+    auth = ModuleType("sglang.srt.utils.auth")
+    auth.AuthLevel = SimpleNamespace(ADMIN_OPTIONAL="admin_optional")
+
+    def auth_level(level):
+        def decorator_(func):
+            func._auth_level = level
+            return func
+
+        return decorator_
+
+    if decorator:
+        auth.auth_level = auth_level
+    if registry:
+        auth.AUTH_LEVELS = {}
+    monkeypatch.setitem(sys.modules, "sglang.srt.utils.auth", auth)
+    return auth
+
+
+def test_route_carries_admin_optional_auth_level(monkeypatch):
+    """sglang <=0.5.x reads the auth level off the endpoint: without the
+    ADMIN_OPTIONAL marker (the level /start_profile carries), any reachable
+    client can trigger large dumps, while --sglang-api-key setups would 401 the
+    driver's unauthenticated POST."""
+    _app, add_api_route = _install_fake_http_server(monkeypatch)
+    auth = _install_fake_auth(monkeypatch, decorator=True)
+    assert memory_snapshot.install_dump_memory_snapshot_route() is True
+    endpoint = add_api_route.call_args.args[1]
+    assert getattr(endpoint, "_auth_level") is auth.AuthLevel.ADMIN_OPTIONAL
+
+
+def test_route_registers_admin_optional_on_v1_auth_registry(monkeypatch):
+    """sglang v1.0.0 resolves auth levels from the static AUTH_LEVELS registry
+    instead of endpoint decorators; the route must inject itself there."""
+    _app, add_api_route = _install_fake_http_server(monkeypatch)
+    auth = _install_fake_auth(monkeypatch, registry=True)
+    assert memory_snapshot.install_dump_memory_snapshot_route() is True
+    assert auth.AUTH_LEVELS[memory_snapshot._DUMP_ROUTE_PATH] == auth.AuthLevel.ADMIN_OPTIONAL
+    endpoint = add_api_route.call_args.args[1]
+    assert not hasattr(endpoint, "_auth_level")  # the decorator never wrapped it
+
+
+def test_await_scheduler_dumps_holds_until_live_schedulers_confirm(monkeypatch, tmp_path):
+    """The driver offloads/tears engines down right after the response returns,
+    so the route must hold it until the still-recording schedulers landed their
+    pickles (bounded by the confirm timeout)."""
+    monkeypatch.setenv("RELAX_SGLANG_MEMORY_SNAPSHOT_DIR", str(tmp_path))
+    monkeypatch.setenv("RELAX_SGLANG_MEMORY_SNAPSHOT_TAG", "t")
+    monkeypatch.setattr(memory_snapshot, "_DUMP_CONFIRM_POLL_S", 0.02)
+    pid = os.getpid()  # alive on /proc systems, and conservatively alive elsewhere
+    (tmp_path / f"dump_live_t_{pid}").touch()
+    (tmp_path / f"dump_live_t_{pid + 1}").touch()  # a second, slower scheduler
+    (tmp_path / f"dump_done_t_{pid}_9").touch()  # the fast one already confirmed
+    late_done = tmp_path / f"dump_done_t_{pid + 1}_9"
+
+    async def scenario():
+        async def confirm_late():
+            await asyncio.sleep(0.06)  # several poll cycles
+            late_done.touch()
+
+        confirm = asyncio.create_task(confirm_late())
+        await memory_snapshot._await_scheduler_dumps(9)
+        confirmations = memory_snapshot._dump_confirmations(str(tmp_path), "t", 9)
+        await confirm
+        return confirmations
+
+    assert asyncio.run(asyncio.wait_for(scenario(), timeout=5.0)) == 2
+
+
+def test_await_scheduler_dumps_returns_without_live_schedulers(monkeypatch, tmp_path):
+    monkeypatch.setenv("RELAX_SGLANG_MEMORY_SNAPSHOT_DIR", str(tmp_path))
+    monkeypatch.setenv("RELAX_SGLANG_MEMORY_SNAPSHOT_TAG", "t")
+    # Nothing records (e.g. every scheduler filtered out by RELAX_PROFILE_RANKS).
+    asyncio.run(memory_snapshot._await_scheduler_dumps(9))
+
+
+def test_crash_dump_patch_dumps_inside_sglangs_own_exception_handler(monkeypatch):
+    """sglang's run_scheduler_process wraps Scheduler(...) and run_event_loop()
+    in `except Exception` (log + SIGQUIT, no re-raise), so an outer handler
+    never sees scheduler crashes.
+
+    The class patch must dump while the exception is still propagating.
+    """
+    scheduler_module = ModuleType("sglang.srt.managers.scheduler")
+    monkeypatch.setitem(sys.modules, "sglang.srt.managers.scheduler", scheduler_module)
+
+    # Construction failure (model load, KV cache allocation): the dump fires
+    # on the wrapper and the error still propagates to sglang's own handler.
+    class FailingInit:
+        def __init__(self):
+            raise RuntimeError("model load failed")
+
+    scheduler_module.Scheduler = FailingInit
+    recorder = Mock()
+    assert memory_snapshot.install_crash_dump_on_scheduler_class(recorder) is True
+    with pytest.raises(RuntimeError, match="model load failed"):
+        scheduler_module.Scheduler()
+    recorder.dump_on_error.assert_called_once_with()
+
+    # Event-loop failure (inference-time OOM, weight sync): same contract.
+    class FailingLoop:
+        def run_event_loop(self):
+            raise RuntimeError("event loop crashed")
+
+    scheduler_module.Scheduler = FailingLoop
+    recorder = Mock()
+    assert memory_snapshot.install_crash_dump_on_scheduler_class(recorder) is True
+    wrapped = scheduler_module.Scheduler()
+    with pytest.raises(RuntimeError, match="event loop crashed"):
+        wrapped.run_event_loop()
+    recorder.dump_on_error.assert_called_once_with()
+
+    # A live scheduler passes through untouched, attribute access included.
+    class Live:
+        def __init__(self):
+            self.attribute = "value"
+
+        def run_event_loop(self):
+            return "ran"
+
+    scheduler_module.Scheduler = Live
+    recorder = Mock()
+    assert memory_snapshot.install_crash_dump_on_scheduler_class(recorder) is True
+    wrapped = scheduler_module.Scheduler()
+    assert wrapped.attribute == "value"
+    assert wrapped.run_event_loop() == "ran"
+    recorder.dump_on_error.assert_not_called()
+    # Idempotent: a second install never double-wraps the class.
+    first = scheduler_module.Scheduler
+    assert memory_snapshot.install_crash_dump_on_scheduler_class(recorder) is True
+    assert scheduler_module.Scheduler is first
+
+
+def test_crash_dump_patch_skips_missing_scheduler_class(monkeypatch):
+    scheduler_module = ModuleType("sglang.srt.managers.scheduler")
+    monkeypatch.setitem(sys.modules, "sglang.srt.managers.scheduler", scheduler_module)
+    assert memory_snapshot.install_crash_dump_on_scheduler_class(Mock()) is False
