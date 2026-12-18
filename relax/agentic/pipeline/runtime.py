@@ -1495,7 +1495,7 @@ class RuntimeDomain:
                 raise RuntimeGroupError(f"group token is already resident: {group_id}")
             if self._budget_task_cpus:
                 costs = {spec.session_id: (spec.metadata or {}).get("task_cpus") for spec in session_specs}
-                pool = await self._acquire_task_cpus(group_id, costs, launch_decision)
+                pool = await self._acquire_task_cpus(group_id, costs, launch_decision, shard.observer_task)
                 if pool is not None:
                     stream.task_cpu_sessions = set(costs)
                     for spec in session_specs:
@@ -1694,7 +1694,11 @@ class RuntimeDomain:
             self._state_changed.set()
 
     async def _acquire_task_cpus(
-        self, group_id: str, costs: dict[str, int], launch_decision: asyncio.Future[bool] | None
+        self,
+        group_id: str,
+        costs: dict[str, int],
+        launch_decision: asyncio.Future[bool] | None,
+        observer: asyncio.Task[None] | None = None,
     ) -> str | None:
         """Withdraw an unstarted group if Prepare closes the step during
         admission."""
@@ -1704,9 +1708,11 @@ class RuntimeDomain:
         acquire = asyncio.ensure_future(self._admission_coordinator.acquire_task_cpus.remote(group_id, costs))
         granted = False
         try:
-            while not acquire.done():
+            while not acquire.done() and (observer is None or not observer.done()):
                 failed = asyncio.create_task(self._task_cpu_failures.event.wait())
                 waiters = [acquire, failed]
+                if observer is not None:
+                    waiters.append(observer)
                 if launch_decision is not None and not launch_decision.done():
                     waiters.append(launch_decision)
                 try:
@@ -1716,8 +1722,14 @@ class RuntimeDomain:
                 self._raise_capacity_cleanup_error()
                 if launch_decision is not None and launch_decision.done() and not launch_decision.result():
                     return None
+
                 # Replay can resolve a failure before this waiter runs. In
                 # that case keep watching for later failures and step close.
+            # Groups waiting for CPUs are not registered yet, so the observer
+            # cannot fail their result refs if its transport breaks.
+            if observer is not None and observer.done():
+                observer.result()
+                raise RuntimeGroupError("SessionShard observer stopped during CPU admission")
             pool = await acquire
             granted = True
             return pool
@@ -1860,7 +1872,16 @@ class RuntimeDomain:
                     for group in progress.groups:
                         stream = shard.group_streams.get(group.group_id)
                         if stream is not None and group.resource_released_session_ids:
-                            await self._release_task_cpus(stream, group.resource_released_session_ids)
+                            try:
+                                await self._release_task_cpus(stream, group.resource_released_session_ids)
+                            except (TimeoutError, ray.exceptions.RayError) as error:
+                                # Early credit is optional. Final cleanup replays
+                                # the receipt for every unacknowledged session.
+                                logger.warning(
+                                    "Deferring task CPU release to cleanup for group_id=%s: %s",
+                                    stream.group_id,
+                                    error,
+                                )
                 self._progress_callback()
         except asyncio.CancelledError:
             pass

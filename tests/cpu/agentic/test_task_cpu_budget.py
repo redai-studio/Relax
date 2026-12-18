@@ -334,7 +334,7 @@ def cleanup_pair():
     failure = TaskCpuCleanupFailures()
     args = SimpleNamespace(agentic_task_cpu_budget=4, agent_env=[], use_opd=False)
 
-    def create(mode, sid):
+    def create(mode, sid, concurrency=1):
         handle = SimpleNamespace(
             release_group=SimpleNamespace(remote=AsyncMock(return_value=())),
             forget_resource_receipt=SimpleNamespace(remote=AsyncMock()),
@@ -342,7 +342,7 @@ def cleanup_pair():
             retire_first_request_metrics=SimpleNamespace(remote=AsyncMock()),
         )
         shard = _SessionShardBinding("shard", handle)
-        runtime = RuntimeDomain(args, mode, [shard], 1, coordinator, task_cpu_failure=failure)
+        runtime = RuntimeDomain(args, mode, [shard], concurrency, coordinator, task_cpu_failure=failure)
         stream = RuntimeGroupStream(
             mode, shard, asyncio.get_running_loop().create_future(), (), task_cpu_sessions={sid}
         )
@@ -460,3 +460,102 @@ async def test_stalled_withdrawal_blocks_admission_until_shutdown_replay(cleanup
         await train.shutdown()
         assert not owner._task_cpu_budget.reserved
         assert await peer._acquire_task_cpus("eval", {"e": 4}, None) == "default"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["timeout", "unavailable"])
+async def test_early_release_failure_keeps_observing_the_next_group(cleanup_pair, monkeypatch, failure):
+    from ray.exceptions import ActorUnavailableError
+
+    from relax.agentic.pipeline import GroupInput, SessionExportTransport, runtime
+    from relax.utils.types import Sample
+
+    monkeypatch.setattr(runtime, "_CLEANUP_GRACE_S", 0.05)
+    owner, create = cleanup_pair
+    domain, stream = create("eval", "unused", concurrency=2)
+    domain.args.rollout_global_dataset = True
+    shard = stream.shard
+    progress = asyncio.Queue()
+    receipts = {}
+    resumed = asyncio.Event()
+
+    async def start(mode, group_id, specs, **kwargs):
+        receipts[group_id] = tuple(spec.session_id for spec in specs)
+
+    async def observe(revision):
+        if revision == 1:
+            resumed.set()
+        group_id = await progress.get()
+        group = SimpleNamespace(
+            group_id=group_id,
+            interrupted=False,
+            protected=False,
+            all_first_ir_arrived=True,
+            takeable_session_ids=receipts[group_id],
+            resource_released_session_ids=receipts[group_id],
+        )
+        return SimpleNamespace(revision=revision + 1, groups=(group,))
+
+    async def release(session_ids, **kwargs):
+        if release_rpc.await_count == 1:
+            if failure == "unavailable":
+                raise ActorUnavailableError("connection reset", None)
+            await asyncio.Event().wait()
+        await owner.release_task_cpus(session_ids, **kwargs)
+
+    async def cleanup(group_id):
+        # Require the observer to survive the failed early release before
+        # the final receipt can admit the next group.
+        await resumed.wait()
+        return receipts[group_id]
+
+    release_rpc = AsyncMock(side_effect=release)
+    domain._admission_coordinator.release_task_cpus.remote = release_rpc
+    shard.handle.wait_for_state_change = SimpleNamespace(remote=observe)
+    shard.handle.start_group = SimpleNamespace(remote=start)
+    shard.handle.take_session_results = SimpleNamespace(remote=AsyncMock(return_value=(SessionExportTransport(()),)))
+    shard.handle.release_group.remote.side_effect = cleanup
+
+    def group(group_id):
+        return GroupInput(group_id, [Sample(prompt="example", metadata={"task_cpus": 4})])
+
+    async with asyncio.timeout(3):
+        first = await domain.prepare_group(group("a"))
+        second = asyncio.create_task(domain.prepare_group(group("b")))
+        while "b" not in owner._task_cpu_budget.waiting:
+            await asyncio.sleep(0)
+        await progress.put("a")
+        assert (await domain.collect_group(first)).group_id == "a"
+        next_stream = await second
+        assert not shard.observer_task.done()
+        await progress.put("b")
+        assert (await domain.collect_group(next_stream)).group_id == "b"
+        await domain.shutdown()
+    assert release_rpc.await_args_list[0].args == release_rpc.await_args_list[1].args == (receipts["a"],)
+    assert owner._task_cpu_budget.used == 0
+
+
+@pytest.mark.asyncio
+async def test_observer_failure_withdraws_unregistered_cpu_waiter(cleanup_pair):
+    from relax.agentic.pipeline import GroupInput
+    from relax.utils.types import Sample
+
+    owner, create = cleanup_pair
+    domain, stream = create("eval", "unused")
+    domain.args.rollout_global_dataset = True
+    shard = stream.shard
+    await owner.acquire_task_cpus("running", {"busy": 4})
+
+    async def fail_observer(revision):
+        while "queued" not in owner._task_cpu_budget.waiting:
+            await asyncio.sleep(0)
+        raise RuntimeError("observer transport failed")
+
+    shard.handle.wait_for_state_change = SimpleNamespace(remote=fail_observer)
+    shard.handle.start_group = SimpleNamespace(remote=AsyncMock())
+    group = GroupInput("queued", [Sample(prompt="example", metadata={"task_cpus": 4})])
+    with pytest.raises(RuntimeError, match="observer transport failed"):
+        await asyncio.wait_for(domain.prepare_group(group), 2)
+    assert owner._task_cpu_budget.reserved == {"busy": 4}
+    assert not owner._task_cpu_budget.waiting
+    shard.handle.start_group.remote.assert_not_called()
