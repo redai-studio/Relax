@@ -605,6 +605,7 @@ def test_genrm_engine_configures_admin_requests(monkeypatch, sglang_engine_modul
     monkeypatch.setattr(module, "_compute_genrm_server_args", lambda *_args, **_kwargs: (server_args, []))
     engine = module.GenRMEngine(
         SimpleNamespace(
+            train_backend="megatron",
             rollout_external=False,
             genrm_engine_config={},
             optimize_routing_replay=False,
@@ -1644,7 +1645,11 @@ def test_normal_engine_reuses_server_admin_key_for_control_requests(
         monkeypatch.delenv("SGLANG_ADMIN_API_KEY", raising=False)
     monkeypatch.setattr(module, "_compute_server_args", lambda *_args, **_kwargs: (server_args, []))
     args = SimpleNamespace(
-        fully_async=True, rollout_external=True, sglang_router_ip="router", sglang_router_port=30000
+        train_backend="megatron",
+        fully_async=True,
+        rollout_external=True,
+        sglang_router_ip="router",
+        sglang_router_port=30000,
     )
     engine = module.SGLangEngine(args, 0)
     engine._init_external = Mock()

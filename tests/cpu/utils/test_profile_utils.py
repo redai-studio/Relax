@@ -215,6 +215,7 @@ def test_sglang_profile_control_requests_use_admin_headers(monkeypatch, tmp_path
     monkeypatch.setattr(profile_utils, "_get_sglang_trace_dir", lambda _args: str(tmp_path))
     monkeypatch.setattr("relax.utils.http_utils.post", fake_post)
     args = Namespace(
+        train_backend="megatron",
         sglang_profile_num_steps=-1,
         sglang_profile_activities=["CPU"],
         sglang_profile_by_stage=False,

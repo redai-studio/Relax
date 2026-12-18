@@ -223,7 +223,7 @@ def test_dcs_proxy_uses_sglang_admin_env_for_non_hicache(endpoint, monkeypatch):
     local_actor = SimpleNamespace(options=lambda **kwargs: SimpleNamespace(remote=cls))
     monkeypatch.setattr(device_direct, "RolloutEngine", local_actor)
     backend = object.__new__(device_direct.DeviceDirectBackend)
-    backend.args = SimpleNamespace(enable_affinity=False)
+    backend.args = SimpleNamespace(train_backend="megatron", enable_affinity=False)
     backend.rollout_engines = {}
     backend._create_rollout_engines({0: {"ip": host, "port": int(port), "metadata": {}}})
     engine = backend.rollout_engines[0]
