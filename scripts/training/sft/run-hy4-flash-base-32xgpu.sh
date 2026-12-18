@@ -54,7 +54,17 @@ SFT_ARGS=(
 )
 if [[ "${HY4_OPENSEARCH_VL:-0}" == 1 ]]; then
     test -s "${DATA_DIR}/val.jsonl" || { echo "Missing OpenSearch-VL validation split" >&2; exit 1; }
+    RUNTIME_ENV_JSON="$(python3 - <<'PYENV'
+import json, os
+env = json.loads(os.environ["RUNTIME_ENV_JSON"])
+env["env_vars"].setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+print(json.dumps(env))
+PYENV
+)"
     SFT_ARGS+=(
+        --sft-chunked-logits
+        --sft-logits-chunk-size 1024
+        --recompute-loss-function
         --tool-key tools
         --multimodal-keys '{"image":"images"}'
         --image-max-token-num 256

@@ -10,6 +10,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
+from torch.utils.checkpoint import checkpoint
 
 
 class Norm(nn.Module):
@@ -105,6 +106,13 @@ class Attention(nn.Module):
         self.learnable_sink_param = nn.Parameter(torch.zeros(self.heads, dtype=torch.float32))
         self.compressed_indexer = None if windowed else Indexer(cfg)
 
+    def attend(self, q: Tensor, k: Tensor, v: Tensor, keep: Tensor) -> Tensor:
+        logits = (q.transpose(0, 1) @ k.permute(1, 2, 0)).float() * q.size(-1) ** -0.5
+        logits.masked_fill_(~keep, -torch.inf)
+        sink = self.learnable_sink_param[:, None, None].expand(-1, len(q), 1)
+        probs = torch.cat((logits, sink), -1).softmax(-1)[..., :-1].to(v.dtype)
+        return (probs @ v.transpose(0, 1)).transpose(0, 1)
+
     def document(self, x: Tensor, coordinates: Tensor | None = None) -> Tensor:
         length = len(x)
         pos = torch.arange(length, device=x.device)
@@ -134,11 +142,13 @@ class Attention(nn.Module):
                 keep &= diff < self.window
             if mask is not None:
                 keep &= mask[i:end, pos[start:end] // self.compressed_indexer.group]
-            logits = (q[i:end].transpose(0, 1) @ k[start:end].permute(1, 2, 0)).float() * q.size(-1) ** -0.5
-            logits.masked_fill_(~keep, -torch.inf)
-            sink = self.learnable_sink_param[:, None, None].expand(-1, end - i, 1)
-            probs = torch.cat((logits, sink), -1).softmax(-1)[..., :-1].to(v.dtype)
-            chunks.append((probs @ v[start:end].transpose(0, 1)).transpose(0, 1))
+            args = (q[i:end], k[start:end], v[start:end], keep)
+            if not self.window and length > 2048 and torch.is_grad_enabled():
+                # During outer layer recomputation, bound the saved probability matrices
+                # to one query tile. Pass views instead of closing over mutable indices.
+                chunks.append(checkpoint(self.attend, *args, use_reentrant=False, preserve_rng_state=False))
+            else:
+                chunks.append(self.attend(*args))
         out = torch.cat(chunks).flatten(1) * self.linear_gate(x).sigmoid()
         return self.post_proj_norm(self.o_proj(out))
 

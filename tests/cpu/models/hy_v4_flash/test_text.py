@@ -322,3 +322,40 @@ def test_frozen_vision_projector_and_processor():
     assert y.shape == (3, 8) and not y.requires_grad
     assert all(not p.requires_grad for p in tower.parameters())
     torch.testing.assert_close(y[-1], tower.perceive.image_newline)
+
+
+def test_tiled_attention_recompute_matches_eager_gradients(monkeypatch):
+    from torch.utils.checkpoint import checkpoint
+
+    from relax.models.hy_v4_flash import attention
+
+    torch.manual_seed(37)
+    cfg = config()
+    cfg.compressed_indexer_group_topk = 512
+    cfg.compressed_indexer_compress_ratio = 4
+    layer = attention.Attention(cfg, 1)
+    x = torch.randn(2049, 8, requires_grad=True)
+    grad = torch.randn_like(x)
+    params = (x, layer.q_a_proj.weight, layer.kv_b_proj.weight, layer.learnable_sink_param)
+    tiled = checkpoint(layer, x, (2049,), use_reentrant=False)
+    actual = torch.autograd.grad(tiled, params, grad)
+    monkeypatch.setattr(attention, "checkpoint", lambda fn, *args, **kwargs: fn(*args))
+    eager = layer(x, (2049,))
+    torch.testing.assert_close(tiled, eager)
+    for a, b in zip(actual, torch.autograd.grad(eager, params, grad), strict=True):
+        torch.testing.assert_close(a, b)
+
+
+def test_chunked_hy4_projection_and_gradient():
+    from relax.models.hy_v4_flash.model import OutputHead
+
+    head = OutputHead(8, 21, bias=False)
+    x = torch.randn(9, 1, 8, requires_grad=True)
+    logits = torch.cat([head(c, weight=None, runtime_gather_output=False)[0] for c in x.split(4)])
+    expected = torch.nn.functional.linear(x, head.weight)
+    torch.testing.assert_close(logits, expected)
+    incoming = torch.randn_like(logits)
+    a = torch.autograd.grad(logits, (x, head.weight), incoming)
+    b = torch.autograd.grad(expected, (x, head.weight), incoming)
+    for u, v in zip(a, b, strict=True):
+        torch.testing.assert_close(u, v)

@@ -67,6 +67,10 @@ class Hy4Model(MegatronModule):
             weights.load_vision(tower)
             self.frozen_vision = (tower,)
 
+    @property
+    def output_layer(self):
+        return getattr(self.stage, "lm_head", None)
+
     def set_input_tensor(self, input_tensor: list[Tensor] | Tensor) -> None:
         self.input_tensor = input_tensor[0] if isinstance(input_tensor, list) else input_tensor
 

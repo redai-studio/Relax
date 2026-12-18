@@ -108,6 +108,20 @@ class Block(nn.Module):
         return (x.float() + b[:, None].float() * post[..., None]).to(x.dtype)
 
 
+class OutputHead(nn.Linear):
+    """Expose the FP32 projection through Relax's chunked SFT head
+    interface."""
+
+    sequence_parallel = False
+    gradient_accumulation_fusion = False
+
+    def forward(
+        self, input_: Tensor, weight: Tensor | None = None, runtime_gather_output: bool | None = None
+    ) -> tuple[Tensor, None]:
+        w = self.weight if weight is None else weight
+        return F.linear(input_.float(), w.float()), None
+
+
 class Stage(nn.Module):
     def __init__(
         self, cfg: Any, start: int, stop: int, ep: dist.ProcessGroup | None = None, dp: dist.ProcessGroup | None = None
@@ -121,7 +135,7 @@ class Stage(nn.Module):
         if stop == cfg.num_hidden_layers:
             self.model.hc_head = HyperConnection(cfg, head=True)
             self.model.norm = Norm(cfg.hidden_size, cfg.rms_norm_eps)
-            self.lm_head = nn.Linear(cfg.hidden_size, cfg.vocab_size, bias=False)
+            self.lm_head = OutputHead(cfg.hidden_size, cfg.vocab_size, bias=False)
 
     def forward(
         self,
@@ -159,4 +173,5 @@ class Stage(nn.Module):
             return x.reshape(len(ids), 1, -1).clone()
         collapsed, _ = self.model.hc_head(x)
         hidden = self.model.norm(collapsed)
-        return F.linear(hidden.float(), self.lm_head.weight.float()).unsqueeze(0)
+        logits, _ = self.lm_head(hidden.unsqueeze(1))
+        return logits.transpose(0, 1).contiguous()
