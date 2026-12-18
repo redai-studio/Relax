@@ -25,6 +25,7 @@ from relax.algorithms.advantages import compute_advantages_and_returns
 from relax.backends.fsdp_turbo.checkpoint import load_checkpoint, save_checkpoint, validate_checkpoint_publisher
 from relax.backends.fsdp_turbo.checkpoint_publication import checkpoint_saving_enabled
 from relax.backends.fsdp_turbo.data_parallel import build_microbatches
+from relax.backends.fsdp_turbo.kimi_k31 import is_kimi_k31
 from relax.backends.fsdp_turbo.lr_scheduler import MegatronParityWarmupCosineScheduler
 from relax.backends.fsdp_turbo.model_utils import (
     _is_qwen4_exp,
@@ -147,9 +148,12 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         prepare_model_maybe_update_args(args)
         turbo_config = load_turbo_config(args.turbo_config)
         self.hf_config = AutoConfig.from_pretrained(args.hf_checkpoint, trust_remote_code=True)
-        # CP is SFT-only because GRPO logprob/advantage handling is not CP-aware;
-        # qwen4_exp shards fused sequences natively in its consolidated modeling.
-        validate_turbo_config(turbo_config, allow_cp=is_sft_mode(args), native_cp=_is_qwen4_exp(self.hf_config))
+        # Qwen4 Exp and Kimi shard fused multimodal sequences inside the model.
+        validate_turbo_config(
+            turbo_config,
+            allow_cp=is_sft_mode(args),
+            native_cp=_is_qwen4_exp(self.hf_config) or is_kimi_k31(self.hf_config),
+        )
 
         tq.init(args.tq_config)
         self.data_system_client = tq.get_client()
@@ -267,20 +271,35 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         optimizer_config = turbo_config.optimizer
         from .performance_config import optimizer_options
 
-        params = self.turbo.parameters()
-        if optimizer_config.optimizer_type == "AdamWSwap":
-            # AdamWSwap allocates state eagerly, including for frozen CPU embeddings.
-            params = [param for param in params if param.requires_grad]
+        if self._kimi_sft and optimizer_config.optimizer_type == "AdamWSwap":
+            from fsdp_turbo.training.factories.optimizer_factory import create_optimizer
 
-        self.optimizer = OptimizerFactory.create(
-            optimizer_config.optimizer_type,
-            params,
-            lr=optimizer_config.lr,
-            weight_decay=optimizer_config.weight_decay,
-            betas=(optimizer_config.adam_beta1, optimizer_config.adam_beta2),
-            eps=optimizer_config.adam_epsilon,
-            **optimizer_options(turbo_config),
-        )
+            # The config-aware factory owns swap budgets, state placement and the fused kernel.
+            if turbo_config.relax_performance.adamw_foreach:
+                raise ValueError("AdamWSwap does not support adamw_foreach")
+            if optimizer_config.prefetch_states_at_backward:
+                raise ValueError("Kimi SFT requires prefetch_states_at_backward: null")
+            self.optimizer = create_optimizer(
+                self.turbo,
+                config=optimizer_config,
+                ep_size=turbo_config.distributed.expert_parallel_size,
+                dram_pool=turbo_config.dram_pool,
+            )
+        else:
+            params = self.turbo.parameters()
+            if optimizer_config.optimizer_type == "AdamWSwap":
+                # AdamWSwap allocates state eagerly, including for frozen CPU embeddings.
+                params = [param for param in params if param.requires_grad]
+
+            self.optimizer = OptimizerFactory.create(
+                optimizer_config.optimizer_type,
+                params,
+                lr=optimizer_config.lr,
+                weight_decay=optimizer_config.weight_decay,
+                betas=(optimizer_config.adam_beta1, optimizer_config.adam_beta2),
+                eps=optimizer_config.adam_epsilon,
+                **optimizer_options(turbo_config),
+            )
         hook_optimizer_step(self.turbo, self.optimizer)
         total_steps = (
             int(turbo_config.run.max_steps) if int(turbo_config.run.max_steps) > 0 else max(int(args.num_rollout), 1)
@@ -548,11 +567,15 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         else:
             from fsdp_turbo.training.clip_grads import clip_grad_norm
 
+            clip_options = {}
+            if self._kimi_sft and self.turbo.config.optimizer.optimizer_type == "AdamWSwap":
+                clip_options["keep_on_device"] = self.turbo.config.optimizer.clip_grad_keep_on_device
             grad_norm = clip_grad_norm(
                 self.turbo,
                 max_norm=self.turbo.config.optimizer.clip_grad or None,
                 norm_type=self.turbo.config.optimizer.clip_grad_norm_type,
                 group=None,
+                **clip_options,
             )
             grad_norm_value = float(grad_norm) if grad_norm is not None else 0.0
             finite = torch.tensor([int(math.isfinite(grad_norm_value))], dtype=torch.int32)
@@ -566,6 +589,9 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             self.optimizer.zero_grad()
             metrics["grad_norm"] = grad_norm_value
             metrics["optimizer_step_skipped"] = float(not bool(finite.item()))
+        if self._kimi_sft:
+            # The replay and activation swap cache spans every microbatch in this step.
+            self.turbo.on_step_end()
         metrics["lr"] = float(self.optimizer.param_groups[0]["lr"])
 
         # Exclude checkpoint, weight sync, and eval from actor_train.

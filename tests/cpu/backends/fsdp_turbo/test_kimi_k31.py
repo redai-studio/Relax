@@ -11,9 +11,22 @@ import torch.distributed as dist
 from safetensors.torch import save_file
 from torch import nn
 
-from relax.backends.fsdp_turbo.kimi_k31 import compact_image_tokens
+from relax.backends.fsdp_turbo.kimi_k31 import _select_offloaded_experts, compact_image_tokens
 from relax.backends.fsdp_turbo.kimi_k31_weights import load_kimi_shards, unpack_mxfp4
 from relax.backends.fsdp_turbo.model_utils import sft_microbatch_loss, sft_microbatch_nll_stats
+
+
+def test_partial_offload_selects_last_moe_layers_only() -> None:
+    experts = [nn.Linear(2, 2) for _ in range(3)]
+    layers = [SimpleNamespace(block_sparse_moe=SimpleNamespace(experts=module)) for module in experts]
+    layers.insert(2, SimpleNamespace(mlp=nn.Linear(2, 2)))
+    model = SimpleNamespace(language_model=SimpleNamespace(model=SimpleNamespace(layers=layers)))
+    assert _select_offloaded_experts(model, 0) == []
+    with pytest.raises(ValueError, match="at most 3"):
+        _select_offloaded_experts(model, 4)
+    assert _select_offloaded_experts(model, 2) == experts[1:]
+    assert not getattr(experts[0], "_relax_offload_expert", False)
+    assert experts[1]._relax_offload_expert and experts[2]._relax_offload_expert
 
 
 def test_adjacent_images_keep_one_marker_each() -> None:

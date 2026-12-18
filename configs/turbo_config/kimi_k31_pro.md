@@ -1,6 +1,6 @@
 # Kimi K3.1 Pro SFT on 910C
 
-Use one 910C host with 16 logical devices and sufficient host RAM for CPU offload. The four-layer model has about 94.45B parameters. FP32 parameters, gradients and two Adam moments alone can take about 1.4 TiB across the host. The reference machine has a 1,900 GiB container limit. Full-depth training needs a separate memory and parallelism plan.
+Choose the four-layer example on one 910C host or the [full-depth recipe](#full-depth-sft-on-64-hosts) on 64 hosts. The four-layer example uses 16 logical devices and CPU offload. The four-layer model has about 94.45B parameters. FP32 parameters, gradients and two Adam moments alone can take about 1.4 TiB across the host. The reference machine has a 1,900 GiB container limit.
 
 ## Prepare the backend
 
@@ -15,7 +15,7 @@ git -C "$KIMI_TURBO_ROOT" apply "$PWD/docker/npu_patch/fsdp_turbo/kimi_k31_pro.p
 
 The patch uses the image's FLA package, defers private FSDP imports and runs 96-head DSA as three 32-head groups with shared KV and indices. The recipe uses [PR #991](https://github.com/redai-studio/Relax/pull/991) for fused AdamW and simultaneous token and sample limits. Keep Qwen-specific performance switches disabled.
 
-## Run from the Relax root
+## Four-layer SFT on one host
 
 Use an indexed four-layer HF checkpoint with its tokenizer and image processor. The loader accepts BF16 weights and routed experts in MXFP4. To create a reduced checkpoint from the original release, run the optional preparation command once with a new output directory. Keep the source shards mounted because the preparation tool creates symlinks.
 
@@ -47,3 +47,31 @@ expert_data_parallel_size: 1
 ```
 
 EP partitions the 896 experts. Expert FSDP partitions each local projection along its input dimension. Use EP greater than one with Expert FSDP, and choose an Expert FSDP size that divides both 3,584 and 3,072. The loader reads local BF16 columns or the intersecting MXFP4 blocks and scales. EP 8 × Expert FSDP 2 keeps the same number of persistent expert weights per rank as EP 16 × Expert FSDP 1. The all-gather can increase peak device memory.
+
+## Full-depth SFT on 64 hosts
+
+The [full-depth configuration](kimi_k31_pro_1024xnpu.yaml) uses 64 hosts with eight physical 910C devices per host. Each device exposes two logical NPUs. Launch the [1024-rank script](../../scripts/training/sft/run-kimi-k3.1-pro-sft-fsdp-turbo-1024xnpu.sh) once on the head of an idle Ray cluster. Use a Torch 2.13 NPU environment with CANN 9.2 and the patched FSDPTurbo source above. Mount both source trees, the original indexed 93-layer checkpoint and the dataset under identical absolute paths on every node. Configure the HCCL and Gloo network interfaces for the cluster.
+
+Set `MASTER_ADDR` to the Ray head IP, `HF_CHECKPOINT` to the full checkpoint directory and `DATA_PATH` to the multimodal training file. Retain the image alignment and dataset requirements of the four-layer recipe. Set `KIMI_TURBO_ROOT` to the patched checkout. The script uses an existing Ray cluster and leaves other jobs untouched.
+
+```bash
+script=scripts/training/sft/run-kimi-k3.1-pro-sft-fsdp-turbo-1024xnpu.sh
+DRY_RUN=1 bash "$script"
+NUM_STEPS=8 bash "$script"
+```
+
+The eight-step smoke test uses pretrained weights and learned routing. It freezes the vision tower and DSA indexer, preserves the thinking template and computes a global mean over supervised tokens. `NUM_STEPS` sets the number of updates to attempt. The 1,000-step cosine schedule is independent of the test length. This recipe does not request checkpoint export.
+
+| Setting           | Full-depth recipe                                                                |
+| ----------------- | -------------------------------------------------------------------------------- |
+| Batch             | Global 256, microbatch 1, dynamic sequences up to 32,768 tokens                  |
+| Dense parallelism | FSDP 1,024, Ulysses CP 4, TP 1, effective DP 256                                 |
+| Experts           | EP 64, Expert FSDP 16, expert input shards placed on adjacent ranks              |
+| Precision         | FP32 master parameters and reductions, BF16 compute                              |
+| Memory            | AdamWSwap, activation swap and KDA recomputation, zero expert layers on the host |
+
+The language model shards the expanded multimodal sequence after image encoding. Targets shift before sharding, so a boundary prediction can supervise the following rank's first token. Router replay keeps detached top-k and gather outputs on the device until recomputation consumes them. Keep `memory.chunk_loss` disabled.
+
+`relax_performance.kimi_pairwise_fsdp` splits dense world collectives into two stages on a 512 × 2 mesh. It requires adjacent ranks on the same physical device and native FSDP with an even, full-world shard group. Smaller expert groups retain their native collectives. `distributed.expert_fsdp_local` controls the independent expert mesh layout. Both options default to false.
+
+For lower device memory use, set `relax_performance.kimi_offload_expert_layers` to the number of trailing MoE layers to place on the host. This requires native Expert FSDP, AdamWSwap and `cpu_offload: false`. An optional [AdamWSwap writeback patch](https://github.com/redai-studio/Relax/pull/1096) bounds pending device-to-host transfers. After applying it to the same checkout, set `FSDP_TURBO_D2H_WINDOW=2` when launching to reproduce the bounded schedule. Without the patch leave the variable unset. Monitor allocation retries because peak reserved memory depends on this setting.

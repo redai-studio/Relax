@@ -905,7 +905,11 @@ def _sft_token_nll(
             mtp_loss_mask[row, : total_length - 1] = supervised[1:total_length]
     targets = _sft_projection_targets(model, input_ids, rollout_data, microbatch)
     if kimi:
-        return kimi_token_nll(model, input_ids, targets, mm_kwargs, device)
+        group, _, size = _ulysses_cp_context()
+        if size > 1:
+            # Shift before sharding so a boundary token predicts the next rank's first token.
+            targets = _cp_shard_targets(targets, group, (input_ids.size(1) + size - 1) // size)
+        return kimi_token_nll(model, input_ids, targets, mm_kwargs, device, cp_group=group)
     return _forward_token_nll(
         model,
         input_ids,
