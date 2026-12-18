@@ -16,7 +16,7 @@ These stages do not build the native SGLang kernels (`sglang-kernel`, flashinfer
 
 These are the points the Dockerfile assumes inside the image but you have to adjust outside it:
 
-- **Use a user-writable prefix.** The image stages write to `/root`, `/opt`, `/etc` and `/sgl-workspace` as root. On a shared node, keep sources, wheels, the legacy FLA tree and state records under a directory you own (`RELAX_HOME`, default `$HOME/relax`). Only the apt system packages need admin; ask an administrator to preinstall them. The `/etc` provenance copies in the Dockerfile are image bookkeeping, not required to run training — keep their equivalents under `$RELAX_HOME/state`.
+- **Use a user-writable prefix.** The image stages write to `/root`, `/opt`, `/etc` and `/sgl-workspace` as root. On a shared node, keep sources, wheels, the legacy FLA tree and state records under a directory you own, such as `$HOME/relax`. Only the apt system packages need admin; ask an administrator to preinstall them. The `/etc` provenance copies in the Dockerfile are image bookkeeping, not required to run training — keep their equivalents under the `state` subdirectory of that prefix.
 
 - **Let the torch wheel resolve cuDNN.** The Dockerfile's `nvidia-cudnn-cu12==9.20.0.48` override sits on top of the NGC base torch build. If you start from the official cu129 torch 2.9.0 wheel, let pip resolve cuDNN from that wheel's own metadata (`9.10.2.21`); do not force the 9.20.0.48 override there, or `pip check` reports two disagreeing cuDNN records.
 

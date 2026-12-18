@@ -16,7 +16,7 @@ Dockerfile 的各个阶段（`base`、`sglang`、`train`、`hybridep_builder`、
 
 以下几点是 Dockerfile 在镜像内部默认成立、搬到主机上需要自行调整的地方：
 
-- **使用用户可写的前缀目录。** 镜像各阶段以 root 身份写入 `/root`、`/opt`、`/etc`、`/sgl-workspace`。在共享节点上，源码、wheel、兼容版 FLA 树和状态记录都放在自己拥有的目录下（`RELAX_HOME`，默认 `$HOME/relax`）。只有 apt 系统包需要管理员权限，请管理员预装。Dockerfile 里的 `/etc` 留痕副本只是镜像记账，跑训练并不必需；等价物放在 `$RELAX_HOME/state` 即可。
+- **使用用户可写的前缀目录。** 镜像各阶段以 root 身份写入 `/root`、`/opt`、`/etc`、`/sgl-workspace`。在共享节点上，源码、wheel、兼容版 FLA 树和状态记录都放在自己拥有的目录下，例如 `$HOME/relax`。只有 apt 系统包需要管理员权限，请管理员预装。Dockerfile 里的 `/etc` 留痕副本只是镜像记账，跑训练并不必需；等价物放在该前缀目录下的 `state` 子目录即可。
 
 - **让 torch wheel 自己解析 cuDNN。** Dockerfile 的 `nvidia-cudnn-cu12==9.20.0.48` 覆盖是叠在 NGC base torch 构建之上的。如果从官方 cu129 的 torch 2.9.0 wheel 起步，让 pip 按该 wheel 自身元数据解析 cuDNN（`9.10.2.21`）；不要在这条路线上强行覆盖到 9.20.0.48，否则 `pip check` 会报两份 cuDNN 记录冲突。
 
