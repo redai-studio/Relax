@@ -75,30 +75,30 @@ def test_activation_prefetch_budget_counts_ready_saves_until_release(host_copy_q
         uploads=host_copy_queue(stream.record_event, "h2d"),
         limit=1024,
     )
-    layer = offload._LayerSaves(rt, torch.nn.Module(), 1)
+    first_layer, second_layer = (offload._LayerSaves(rt, torch.nn.Module(), i, set()) for i in (1, 2))
 
-    def save(value):
+    def save(layer, value):
         buf = rt.pool.take(value.nbytes)
         buf.buffer = torch.empty(value.nbytes, dtype=torch.uint8)
-        item = offload._Save(value, buf, rt, "test/D2H")
-        layer.handles.append(weakref.ref(item))
+        item = offload._Save(value, buf, rt, "test/D2H", producer=stream.record_event(), window_open=lambda: True)
+        layer.saved = weakref.ref(item)
         item.done.result(timeout=5)
         return item
 
-    first, second = save(src), save(src + 1)
-    layer.prefetch(None)
+    first, second = save(first_layer, src), save(second_layer, src + 1)
+    second_layer.prefetch()
     second.ready.result(timeout=5)
-    rt.uploads.submit(torch.zeros(1), torch.ones(1), 4, (), "marker").result(timeout=5)
+    rt.uploads.submit(torch.zeros(1), torch.ones(1), None, "marker").result(timeout=5)
     torch.testing.assert_close(second.value, src + 1)
-    layer.prefetch(None)
+    first_layer.prefetch()
     assert first.ready is None
     del second
-    layer.prefetch(None)
+    first_layer.prefetch()
     first.ready.result(timeout=5)
     torch.testing.assert_close(first.value, src)
 
 
-def test_activation_queue_holds_storage_until_last_chunk_completes(host_copy_queue):
+def test_activation_queue_holds_storage_until_copy_completes(host_copy_queue):
     import weakref
     from threading import Event
 
@@ -111,7 +111,7 @@ def test_activation_queue_holds_storage_until_last_chunk_completes(host_copy_que
     queue = host_copy_queue(lambda: SimpleNamespace(query=query))
     src, dst = torch.arange(8), torch.empty(8, dtype=torch.int64)
     source, target = weakref.ref(src), weakref.ref(dst)
-    ticket = queue.submit(dst, src, src.nbytes, (), "test/lifetime")
+    ticket = queue.submit(dst, src, None, "test/lifetime")
     del src, dst
     try:
         assert polling.wait(timeout=5)
@@ -120,14 +120,14 @@ def test_activation_queue_holds_storage_until_last_chunk_completes(host_copy_que
         torch.testing.assert_close(target(), source())
     finally:
         complete.set()
-    queue.submit(torch.zeros(1), torch.ones(1), 4, (), "test/marker").result(timeout=5)
+    queue.submit(torch.zeros(1), torch.ones(1), None, "test/marker").result(timeout=5)
     assert source() is None and target() is None
 
 
-def test_activation_reclaim_stops_at_the_chunk_being_issued(host_copy_queue):
+def test_activation_reclaim_preserves_an_inflight_copy_fence(host_copy_queue):
     from threading import Event, current_thread
 
-    # Stop it between submitting the first chunk and publishing its fence.
+    # Stop it between submitting the copy and publishing its fence.
     entered, release, dma_complete = Event(), Event(), Event()
     producer_thread = current_thread()
 
@@ -140,7 +140,7 @@ def test_activation_reclaim_stops_at_the_chunk_being_issued(host_copy_queue):
     def record_event():
         entered.set()
         if not release.wait(timeout=5):
-            raise TimeoutError("first chunk was never released")
+            raise TimeoutError("copy was never released")
         return fence
 
     queue = host_copy_queue(record_event)
@@ -151,7 +151,7 @@ def test_activation_reclaim_stops_at_the_chunk_being_issued(host_copy_queue):
     block.buffer = torch.full_like(source, -1).view(torch.uint8)
     dest = block.allocate(source.nbytes, source.dtype)
     producer = SimpleNamespace(query=lambda: True)
-    ticket = queue.submit(dest, source, 8, (producer,), "test/withdraw")
+    ticket = queue.submit(dest, source, producer, "test/withdraw")
     try:
         assert entered.wait(timeout=5)
         assert queue.reclaim_source(ticket) is source
@@ -165,18 +165,19 @@ def test_activation_reclaim_stops_at_the_chunk_being_issued(host_copy_queue):
         release.set()
         dma_complete.set()
     # A following copy can only start after the previous one has finished.
-    queue.submit(torch.empty_like(source), source, source.nbytes, (), "test/marker").result(timeout=5)
+    queue.submit(torch.empty_like(source), source, None, "test/marker").result(timeout=5)
     assert pool.take(source.nbytes) is block
     assert queue.reclaim_source(ticket) is None
-    torch.testing.assert_close(dest, torch.tensor([0, 1, -1, -1, -1, -1, -1, -1], dtype=torch.int32))
+    torch.testing.assert_close(dest, source)
 
 
-def test_priority_enters_during_driver_poll_and_invalidates_previous_admission(host_copy_queue):
+@pytest.mark.parametrize("gate", ["producer", "window"])
+def test_priority_enters_during_driver_poll_and_invalidates_previous_admission(host_copy_queue, gate):
     from threading import Event
 
     polling, resume, checked_fence, completed = (Event() for _ in range(4))
 
-    def producer_ready():
+    def poll():
         polling.set()
         if not resume.wait(timeout=5):
             raise TimeoutError("dependency query held the submission lock")
@@ -189,7 +190,8 @@ def test_priority_enters_during_driver_poll_and_invalidates_previous_admission(h
     queue = host_copy_queue(lambda: SimpleNamespace(query=completed.is_set))
     src = torch.ones(2)
     dst = torch.zeros_like(src)
-    ticket = queue.submit(dst, src, 8, (SimpleNamespace(query=producer_ready),), "test/native")
+    producer = SimpleNamespace(query=poll if gate == "producer" else lambda: True)
+    ticket = queue.submit(dst, src, producer, "test/native", admit=poll if gate == "window" else None)
     try:
         assert polling.wait(timeout=5)
         with queue.priority(lambda: SimpleNamespace(query=native_ready)):
@@ -220,7 +222,7 @@ def test_activation_offload_version_witness_detects_write_after_original_view_di
 
 
 def test_activation_offload_saves_dynamic_shapes_under_dynamo():
-    saves = offload._LayerSaves(SimpleNamespace(device=torch.device("cpu")), torch.nn.Module(), 4)
+    saves = offload._LayerSaves(SimpleNamespace(device=torch.device("cpu")), torch.nn.Module(), 4, set())
 
     @torch.compile(backend="eager", dynamic=True)
     def pack(value):
@@ -349,15 +351,6 @@ def test_selective_offload_splits_mixed_checkpoints_and_leaves_mtp_native(monkey
     dec = backbone.decoder = Decoder()
     mtp = backbone.mtp = Attention()
     reference = deepcopy(model)
-    # Observe the autograd trigger without replacing the offload policy or hooks.
-    calls = []
-    prefetch = offload._LayerSaves.prefetch
-
-    def observe_prefetch(saves, grad):
-        calls.append(saves.number)
-        return prefetch(saves, grad)
-
-    monkeypatch.setattr(offload._LayerSaves, "prefetch", observe_prefetch)
     offload.install(model, 1, modules=modules)
     x = torch.tensor([0.2, -0.6], requires_grad=True)
     z = x.detach().clone().requires_grad_()
@@ -381,4 +374,3 @@ def test_selective_offload_splits_mixed_checkpoints_and_leaves_mtp_native(monkey
     )
     assert all(layer.mlp.calls == (1 if modules == ("layer",) else 2) for layer in dec.layers)
     assert mtp.calls == 2
-    assert calls == list(reversed(selected))

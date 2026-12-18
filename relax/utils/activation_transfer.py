@@ -3,67 +3,35 @@
 
 from __future__ import annotations
 
-from collections import deque
+from collections import OrderedDict
 from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from threading import Condition, Lock, Thread
-from time import perf_counter_ns, sleep
+from time import sleep
 from typing import Callable, ContextManager, Iterator, Literal
 from weakref import WeakKeyDictionary, WeakValueDictionary
 
 import torch
 
 
-def _sm_copy_for(dst: torch.Tensor, src: torch.Tensor) -> Callable[[torch.Tensor, torch.Tensor], None] | None:
-    """Only flat, byte-preserving CPU/CUDA transfers can bypass the copy
-    engine."""
-    if not torch.version.cuda or src.is_cuda == dst.is_cuda:
-        return None
-    host = dst if src.is_cuda else src
-    if host.device.type != "cpu" or not host.is_pinned() or src.dtype != dst.dtype:
-        return None
-    if src.is_conj() or dst.is_conj() or src.is_neg() or dst.is_neg():
-        return None
-    if src.ndim != 1 or src.shape != dst.shape or src.stride() != (1,) or dst.stride() != (1,):
-        return None
-    try:
-        from relax.utils.activation_copy import copy_on_sm
-    except ModuleNotFoundError as exc:
-        if exc.name != "triton":
-            raise
-        return None
-    return copy_on_sm
-
-
 class Transfer(Future[torch.cuda.Event]):
-    """The future resolves only after the completion event has been
-    recorded."""
+    """Publish the CUDA event before its storage is safe to reuse."""
 
-    # Publishing the last event permits stream waits, not host buffer reuse.
-    # Only the worker polls CUDA. A withdrawn copy may never launch.
     _in_flight = False
 
     def host_reusable(self) -> bool:
         return self.done() and not self._in_flight and self.exception() is None
-
-    def query(self) -> bool:
-        return self.done() and self.result().query()
 
 
 @dataclass(eq=False)
 class TransferRequest:
     dst: torch.Tensor | Callable[[], torch.Tensor]
     src: torch.Tensor
-    chunk_bytes: int
-    dependencies: tuple[torch.cuda.Event | Transfer, ...]
+    after: torch.cuda.Event | None
     label: str
+    admit: Callable[[], bool] | None
     ticket: Transfer = field(default_factory=Transfer)
-    offset: int = 0
-    last_event: torch.cuda.Event | None = None
-    issuing: bool = False
-    reclaimed: bool = False
-    sm_copy: Callable[[torch.Tensor, torch.Tensor], None] | None = None
 
 
 Direction = Literal["d2h", "h2d"]
@@ -76,12 +44,7 @@ def priority_transfers(
     direction: Direction,
     completion: Callable[[], torch.cuda.Event | None] | None = None,
 ) -> ContextManager[None]:
-    """Pause new activation chunks while a native critical copy issues.
-
-    Synchronous callers can leave on return. Async callers supply an event
-    recorded after the native copy on its actual stream. Queues are discovered
-    by device so autograd and input-prefetch threads see the same scheduler.
-    """
+    """Pause admission through a native copy or its async completion fence."""
     if not _queues or device.type != "cuda":
         return nullcontext()
     index = torch.cuda.current_device() if device.index is None else device.index
@@ -91,13 +54,10 @@ def priority_transfers(
 
 
 class TransferQueue:
-    """One background stream and one in-flight chunk per CUDA device and
-    direction in this process."""
+    """One in-flight DMA per device and direction within a process."""
 
     @classmethod
     def for_device(cls, device: torch.device, direction: Direction) -> TransferQueue:
-        """Share admission across decoder instances, including concurrent first
-        use."""
         if device.type != "cuda":
             raise ValueError("Activation transfers require a CUDA device")
         index = torch.cuda.current_device() if device.index is None else device.index
@@ -112,7 +72,7 @@ class TransferQueue:
     def __init__(self, stream: torch.cuda.Stream, direction: Direction):
         self.stream = stream
         self.cv = Condition()
-        self.pending: deque[TransferRequest] = deque()
+        self.pending: OrderedDict[Transfer, TransferRequest] = OrderedDict()
         self.priority_depth = 0
         self.fences: list[torch.cuda.Event] = []
         self._priority_epoch = 0
@@ -123,27 +83,28 @@ class TransferQueue:
         self.running = False
         self.error: Exception | None = None
         self.direction = direction
-        # Feedback is local to one device and direction, owned by its single worker.
-        self._slice_bytes = 16 << 20
 
     def deferred_bytes(self) -> int:
         """Count queued destinations that the CUDA allocator cannot see yet."""
         with self.cv:
-            return sum(job.src.nbytes for job in self.pending if not isinstance(job.dst, torch.Tensor))
+            return sum(job.src.nbytes for job in self.pending.values() if callable(job.dst))
 
     def submit(
         self,
         dst: torch.Tensor | Callable[[], torch.Tensor],
         src: torch.Tensor,
-        chunk_bytes: int,
-        dependencies: tuple[torch.cuda.Event | Transfer, ...],
+        after: torch.cuda.Event | None,
         label: str,
+        *,
+        admit: Callable[[], bool] | None = None,
     ) -> Transfer:
-        request = TransferRequest(dst, src, chunk_bytes, dependencies, label)
+        if admit is not None and (self.direction != "d2h" or after is None):
+            raise ValueError("Only a D2H save with a producer event can decline a transfer")
+        request = TransferRequest(dst, src, after, label, admit)
         with self.cv:
             if self.error is not None:
                 raise RuntimeError("Activation copy worker failed") from self.error
-            self.pending.append(request)
+            self.pending[request.ticket] = request
             if not self.running:
                 self.running = True
                 try:
@@ -157,49 +118,32 @@ class TransferQueue:
 
     def _fail(self, exc: Exception) -> None:
         self.error = exc
-        for job in self.pending:
-            job.ticket.set_exception(exc)
+        for ticket in self.pending:
+            ticket.set_exception(exc)
         self.pending.clear()
         self.running = False
         self.cv.notify_all()
 
     def promote(self, ticket: Transfer) -> None:
         with self.cv:
-            for copy in self.pending:
-                if copy.ticket is ticket:
-                    self.pending.remove(copy)
-                    self.pending.appendleft(copy)
-                    self._priority_epoch += 1
-                    self.cv.notify_all()
-                    break
+            if ticket in self.pending:
+                self.pending.move_to_end(ticket, last=False)
+                self._priority_epoch += 1
+                self.cv.notify_all()
 
     def reclaim_source(self, ticket: Transfer) -> torch.Tensor | None:
-        """Withdraw an unfinished private D2H save before scheduling its
-        restore.
-
-        The sole consumer must discard the host copy. The ticket now fences the
-        producer or the last issued chunk, including a concurrent launch. The
-        worker never waits for a native priority scope to finish a withdrawal.
-        """
-        if self.direction != "d2h" or ticket.done():
-            return None
+        """Recover the device source with its producer or DMA fence."""
         with self.cv:
-            for job in self.pending:
-                if job.ticket is not ticket or job.reclaimed:
-                    continue
-                if len(job.dependencies) != 1 or isinstance(job.dependencies[0], Transfer):
-                    return None
-                job.reclaimed = True
-                if not job.issuing:
-                    self.pending.remove(job)
-                    ticket.set_result(job.last_event if job.last_event is not None else job.dependencies[0])
-                return job.src
-        return None
+            job = self.pending.get(ticket)
+            if job is None or self.direction != "d2h" or job.after is None:
+                return None
+            if not ticket._in_flight:
+                del self.pending[ticket]
+                ticket.set_result(job.after)
+            return job.src
 
     @contextmanager
     def priority(self, completion: Callable[[], torch.cuda.Event | None] | None = None) -> Iterator[None]:
-        """Let native metadata issue on its original stream before admitting
-        more bulk copies."""
         with self.cv:
             self.priority_depth += 1
             self._priority_epoch += 1
@@ -228,76 +172,53 @@ class TransferQueue:
                 self.cv.wait_for(lambda: not self.priority_depth)
                 epoch = self._priority_epoch
                 fences, self.fences = self.fences, []
-                candidates = tuple(self.pending)
+                candidates = tuple(self.pending.values())
             fences = [e for e in fences if not e.query()]
             selected = None
             if not fences:
-                selected = next((job for job in candidates if all(d.query() for d in job.dependencies)), None)
+                selected = next((job for job in candidates if job.after is None or job.after.query()), None)
             del candidates
+            # Allocation and the window query can both yield to a native request.
+            # Check its epoch after both operations, outside any CUDA driver call.
+            if selected is not None and callable(selected.dst):
+                selected.dst = selected.dst()
+            declined = selected is not None and selected.admit is not None and not selected.admit()
             with self.cv:
                 self.fences.extend(fences)
                 if selected is None:
                     self.cv.wait(timeout=0.0002)
-                elif epoch == self._priority_epoch and not selected.reclaimed:
-                    # Re-check priority after allocating a CPU or GPU destination.
-                    selected.issuing = isinstance(selected.dst, torch.Tensor)
-                    selected.ticket._in_flight = selected.issuing
-                    return selected
+                elif selected.ticket in self.pending:
+                    if declined:
+                        # The original source and producer fence remain valid.
+                        assert selected.after is not None
+                        del self.pending[selected.ticket]
+                        selected.ticket.set_result(selected.after)
+                    elif epoch == self._priority_epoch:
+                        selected.ticket._in_flight = True
+                        return selected
             del selected
 
+    def _issue(self, job: TransferRequest) -> None:
+        assert isinstance(job.dst, torch.Tensor)
+        with torch.profiler.record_function(job.label):
+            if job.src.is_cuda:
+                job.src.record_stream(self.stream)
+            job.dst.copy_(job.src, non_blocking=True)
+            event = self.stream.record_event()
+        with self.cv:
+            del self.pending[job.ticket]
+            job.ticket.set_result(event)
+        # The consumer can enqueue a wait now. Hold both endpoints through DMA.
+        while not event.query():
+            sleep(0)
+        job.ticket._in_flight = False
+
     def _run(self) -> None:
-        # A worker retires on idle. No model reference or CUDA context lives in a permanent service thread.
         try:
             with torch.cuda.device(self.stream.device), torch.cuda.stream(self.stream), torch.no_grad():
-                while True:
-                    job = self._next_request()
-                    if job is None:
-                        return
-                    if not job.issuing:
-                        job.dst = job.dst()
-                        del job
-                        continue
-                    start = job.offset
-                    if start == 0:
-                        job.sm_copy = _sm_copy_for(job.dst, job.src)
-                    size = job.src.element_size()
-                    cap = job.chunk_bytes
-                    limit = min(cap, self._slice_bytes)
-                    end = min(start + max(1, limit // size), job.src.numel())
-                    full = (end - start) * size >= self._slice_bytes
-                    with torch.profiler.record_function(job.label):
-                        if start == 0 and job.src.is_cuda:
-                            # The pending request owns the source until this stream
-                            # is registered, including time spent waiting for a gate.
-                            job.src.record_stream(self.stream)
-                        started = perf_counter_ns()
-                        if job.sm_copy is None:
-                            job.dst[start:end].copy_(job.src[start:end], non_blocking=True)
-                        else:
-                            job.sm_copy(job.dst[start:end], job.src[start:end])
-                        event = self.stream.record_event()
-                    with self.cv:
-                        job.issuing = False
-                        job.offset = end
-                        job.last_event = event
-                        if job.reclaimed or end == job.src.numel():
-                            self.pending.remove(job)
-                            job.ticket.set_result(event)
-                    # A custom kernel bypasses PyTorch's pinned allocator event
-                    # tracking. Keep both endpoints alive until the GPU is done.
-                    while not event.query():
-                        sleep(0)
-                    job.ticket._in_flight = False
+                while (job := self._next_request()) is not None:
+                    self._issue(job)
                     del job
-                    # Use observed service time, including host scheduling. Short tails
-                    # and smaller caller limits do not measure a full scheduling slice.
-                    if full:
-                        elapsed = perf_counter_ns() - started
-                        if elapsed > 1_000_000:
-                            self._slice_bytes = max(4 << 20, self._slice_bytes // 2)
-                        elif elapsed < 400_000:
-                            self._slice_bytes = min(cap, self._slice_bytes * 2)
-                    sleep(0)
         except Exception as exc:
             with self.cv:
                 self._fail(exc)

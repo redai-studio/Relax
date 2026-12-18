@@ -4,24 +4,28 @@
 from __future__ import annotations
 
 import weakref
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from functools import partial, wraps
 from pathlib import Path
 from threading import RLock
-from typing import Any, Iterator
+from time import perf_counter_ns, sleep
+from typing import Any, Callable, Iterator
 
 import torch
 
 from relax.utils.activation_transfer import Transfer, TransferQueue
 
 
-_COPY_BYTES = 16 << 20
+_MIN_BYTES = 1 << 20
+_MAX_BYTES = 32 << 20
+_PROBE_NS = 2_500_000
 _PREFETCH_BYTES = 4 << 30
 
 
 def _host_budget(local_ranks: int) -> int:
-    """Share at most half the currently available node/container RAM between
-    local ranks."""
+    """Split half the available host or container RAM across local ranks."""
     with Path("/proc/meminfo").open() as info:
         available = next(int(line.split()[1]) * 1024 for line in info if line.startswith("MemAvailable:"))
     for maximum, used in (
@@ -35,13 +39,12 @@ def _host_budget(local_ranks: int) -> int:
     return max(0, available) // (2 * max(1, local_ranks))
 
 
+@dataclass
 class _PinnedBlock:
-    """Reserve capacity on the producer, allocate pages only on the D2H
-    worker."""
+    """Reserve capacity now and pin pages on the worker."""
 
-    def __init__(self, capacity: int):
-        self.capacity = capacity
-        self.buffer: torch.Tensor | None = None
+    capacity: int
+    buffer: torch.Tensor | None = None
 
     def allocate(self, size: int, dtype: torch.dtype) -> torch.Tensor:
         if self.buffer is None:
@@ -50,10 +53,7 @@ class _PinnedBlock:
 
 
 class _Pool:
-    """A bounded set of pinned buffers.
-
-    Reuse is gated by the last transfer on each buffer.
-    """
+    """Gate pinned buffer reuse on the last DMA in either direction."""
 
     def __init__(self, limit: int):
         self.limit = limit
@@ -63,7 +63,6 @@ class _Pool:
 
     def take(self, size: int) -> _PinnedBlock | None:
         with self.lock:
-            # Match pinned allocator size classes. Small saves must not strand a GiB slab.
             capacity = 1 << (size - 1).bit_length()
             slots = self.free.get(capacity, [])
             for i in range(len(slots) - 1, -1, -1):
@@ -97,60 +96,90 @@ class _Runtime:
         self.downloads = TransferQueue.for_device(device, "d2h")
         self.uploads = TransferQueue.for_device(device, "h2d")
         self.pool = _Pool(_host_budget(local_ranks))
-        # Sample the CUDA driver once. Layer decisions only read CPU-side allocator counters.
+        self.probes = ThreadPoolExecutor(max_workers=1, thread_name_prefix="activation-probe")
         free, total = torch.cuda.mem_get_info(device)
         self.limit = max(0, free + torch.cuda.memory_reserved(device) - total // 5)
 
 
+class _Window:
+    """Sample whether the main stream was still busy after the copy budget."""
+
+    def __init__(self) -> None:
+        self.sample: Future[bool] | None = None
+        self.available = False
+
+    @staticmethod
+    def _probe(tail: torch.cuda.Event, deadline: int) -> bool:
+        # Only the probe thread sleeps. A late wakeup may reject a usable window.
+        sleep(max(0, deadline - perf_counter_ns()) / 1e9)
+        return not tail.query()
+
+    def observe(self, rt: _Runtime) -> torch.cuda.Event:
+        tail = torch.cuda.current_stream(rt.device).record_event()
+        self.available = False
+        if self.sample is None or self.sample.done():
+            if self.sample is not None:
+                self.available = self.sample.result()
+            self.sample = rt.probes.submit(self._probe, tail, perf_counter_ns() + _PROBE_NS)
+        return tail
+
+
 class _Save:
-    """One saved tensor.
+    """One whole tensor selected for a round trip."""
 
-    The download queue owns the source until its last chunk.
-    """
-
-    def __init__(self, value: torch.Tensor, buf: _PinnedBlock, rt: _Runtime, label: str):
-        self.origin = weakref.ref(value)
+    def __init__(
+        self,
+        value: torch.Tensor,
+        buf: _PinnedBlock,
+        rt: _Runtime,
+        label: str,
+        *,
+        producer: torch.cuda.Event,
+        window_open: Callable[[], bool],
+    ):
         self.version = value._version
         self.witness = _version_witness(value)
         self.shape, self.stride = value.shape, value.stride()
-        self.device, self.dtype, self.size = value.device, value.dtype, value.nbytes
+        self.device, self.dtype, self.nbytes = value.device, value.dtype, value.nbytes
         self.value: torch.Tensor | None = None
         self.host: _PinnedBlock | None = buf
         self.ready: Transfer | None = None
         self.lock = RLock()
-        producer = torch.cuda.current_stream(value.device).record_event()
         source = value.detach().as_strided((value.numel(),), (1,))
-        allocate = partial(buf.allocate, self.size, self.dtype)
-        self.done = rt.downloads.submit(allocate, source, _COPY_BYTES, (producer,), label)
+        allocate = partial(buf.allocate, self.nbytes, self.dtype)
+
+        def admit() -> bool:
+            if window_open():
+                return True
+            self.value = source.as_strided(self.shape, self.stride)
+            return False
+
+        self.done = rt.downloads.submit(allocate, source, producer, label, admit=admit)
         # Autograd may discard a save without ever requesting it back.
         self.lease = weakref.finalize(self, rt.pool.put, buf, self.done)
 
     def _destination(self) -> torch.Tensor:
-        # The worker allocates only when the first H2D chunk can actually issue.
         self.value = torch.empty_strided(self.shape, self.stride, dtype=self.dtype, device=self.device)
         return self.value.as_strided((self.value.numel(),), (1,))
 
     def restore(self, rt: _Runtime, label: str) -> Transfer:
         with self.lock:
-            if self.ready is None:
-                assert self.host is not None
-                # Once a restore is requested, writing a still-live source
-                # out and immediately back cannot release any useful memory.
-                source = rt.downloads.reclaim_source(self.done)
-                if source is not None:
-                    self.value = source.as_strided(self.shape, self.stride)
-                    self.ready = self.done
-                else:
-                    # The worker has published the final D2H event and the
-                    # pinned buffer. Completion is checked by the H2D worker.
-                    self.done.result(timeout=0)
-                    assert self.host.buffer is not None
-                    host = self.host.buffer[: self.size].view(self.dtype)
-                    self.ready = rt.uploads.submit(self._destination, host, _COPY_BYTES, (self.done,), label)
-                # Reuse only after the last transfer in either direction.
-                _, put, (buf, _), _ = self.lease.detach()
-                put(buf, self.ready)
-                self.host = None
+            if self.ready is not None:
+                return self.ready
+            assert self.host is not None
+            source = rt.downloads.reclaim_source(self.done)
+            if source is not None:
+                self.value = source.as_strided(self.shape, self.stride)
+            if self.value is not None:
+                self.ready = self.done  # Withdrawn or expired before D2H.
+            else:
+                after = self.done.result(timeout=0)
+                assert self.host.buffer is not None
+                host = self.host.buffer[: self.nbytes].view(self.dtype)
+                self.ready = rt.uploads.submit(self._destination, host, after, label)
+            self.lease.detach()
+            rt.pool.put(self.host, self.ready)
+            self.host = None
             return self.ready
 
     def unpack(self, rt: _Runtime, label: str) -> torch.Tensor:
@@ -166,29 +195,36 @@ class _Save:
         return self.value
 
 
+@dataclass(eq=False)
+class _Candidate:
+    slot: int
+    origin: weakref.ReferenceType[torch.Tensor]
+    version: int
+    value: torch.Tensor | _Save
+
+
+@dataclass(eq=False)
 class _LayerSaves:
-    """Autograd owns the save handles.
+    """Track live autograd saves without extending their lifetime."""
 
-    Prefetch never keeps a released graph alive.
-    """
-
-    def __init__(self, rt: _Runtime, module: torch.nn.Module, number: int, kind: str = "activation"):
-        self.rt = rt
-        self.module = module
-        self.number = number
-        self.kind = kind
-        self.label = f"{kind}/D2H/L{number}"
-        self.saves: weakref.WeakValueDictionary[int, _Save] = weakref.WeakValueDictionary()
-        self.handles: list[weakref.ReferenceType[_Save]] = []
+    rt: _Runtime
+    module: torch.nn.Module
+    number: int
+    used: set[int]
+    kind: str = "activation"
+    producer: torch.cuda.Event | None = None
+    saved: weakref.ReferenceType[_Save] | None = None
+    candidates: weakref.WeakValueDictionary[int, _Candidate] = field(default_factory=weakref.WeakValueDictionary)
+    next_slot: int = 0
 
     @torch.compiler.disable
-    def pack(self, t: torch.Tensor) -> tuple[torch.Tensor, int | None] | _Save:
+    def pack(self, t: torch.Tensor) -> tuple[torch.Tensor, int | None] | _Candidate:
         if (
             type(t) is not torch.Tensor
             or t.device.type != "cuda"
             or t.device != self.rt.device
             or t.layout != torch.strided
-            or not t.nbytes
+            or not _MIN_BYTES <= t.nbytes <= _MAX_BYTES
             or t.is_inference()
             or t.is_neg()
             or t.is_conj()
@@ -197,64 +233,88 @@ class _LayerSaves:
             or not torch.ops.aten.is_non_overlapping_and_dense.default(t)
         ):
             return _resident(t)
+        previous = self.candidates.get(id(t))
+        if previous is not None and previous.origin() is t and previous.version == t._version:
+            return previous
         # FSDP can publish a new weight view inside a submodule pre-hook.
         ptr = t.untyped_storage().data_ptr()
         for tensors in (self.module.parameters(), self.module.buffers()):
             if any(p.device == t.device and p.untyped_storage().data_ptr() == ptr for p in tensors):
                 return _resident(t)
-        key = id(t)
-        saved = self.saves.get(key)
-        if saved is not None and saved.origin() is t and saved.version == t._version:
-            return saved
-        buf = self.rt.pool.take(t.nbytes)
-        if buf is None:
-            return _resident(t)
-        saved = _Save(t, buf, self.rt, self.label)
-        self.saves[key] = saved
-        self.handles.append(weakref.ref(saved))
-        return saved
+        candidate = _Candidate(self.next_slot, weakref.ref(t), t._version, t.detach())
+        self.next_slot += 1
+        self.candidates[id(t)] = candidate
+        return candidate
 
-    def prefetch(self, _grad: torch.Tensor | None) -> None:
-        # A competing decoder must not spend the same device headroom. A
-        # missed speculative window always has the ordinary unpack path.
-        if not self.handles or not self.rt.uploads.prefetch_lock.acquire(blocking=False):
+    def schedule(self, hidden: torch.Tensor, forward: _Window, backward: _Window) -> None:
+        # Both windows belong to the next selected module. Its input gradient
+        # is published after the backward kernels have been submitted.
+        def restore(_grad: torch.Tensor) -> None:
+            backward.observe(self.rt)
+            self.prefetch()
+
+        hidden.register_hook(restore)
+        issued = perf_counter_ns()
+        tail = forward.observe(self.rt)
+        if forward.available and backward.available:
+            deadline = issued + _PROBE_NS // 2
+            self.offload(lambda: perf_counter_ns() < deadline and not tail.query())
+
+    def offload(self, window_open: Callable[[], bool]) -> None:
+        if not self.used or self.producer is None or not self.producer.query():
+            return
+        candidates = (entry for entry in self.candidates.values() if entry.slot in self.used)
+        candidate = max(candidates, key=lambda entry: entry.value.nbytes, default=None)
+        if candidate is None or isinstance(candidate.value, _Save):
+            return
+        value = candidate.value
+        if value._version != candidate.version or not window_open():
+            return
+        buf = self.rt.pool.take(value.nbytes)
+        if buf is None:
+            return
+        saved = _Save(
+            value,
+            buf,
+            self.rt,
+            f"{self.kind}/D2H/L{self.number}",
+            producer=self.producer,
+            window_open=window_open,
+        )
+        candidate.value = saved
+        self.saved = weakref.ref(saved)
+
+    def prefetch(self) -> None:
+        saved = self.saved() if self.saved is not None else None
+        uploads = self.rt.uploads
+        if saved is None or saved.ready is not None or not uploads.prefetch_lock.acquire(blocking=False):
             return
         try:
-            # Count queued returns first, so a concurrent allocation can only
-            # make the estimate more conservative.
-            deferred = self.rt.uploads.deferred_bytes()
-            room = self.rt.limit - deferred - torch.cuda.memory_allocated(self.rt.device)
-            prefetched = self.rt.uploads.prefetched
-            room = min(room, _PREFETCH_BYTES - sum(prefetched.values()))
-            label = f"{self.kind}/H2D-prefetch/L{self.number}"
-            for ref in reversed(self.handles):
-                saved = ref()
-                if saved is not None and saved.ready is None and saved.size <= room:
-                    if saved.restore(self.rt, label) is not saved.done:
-                        prefetched[saved] = saved.size
-                        room -= saved.size
+            # Queued uploads do not have a CUDA allocation yet. Charge their bytes
+            # before looking at live allocations across decoders on this device.
+            room = self.rt.limit - uploads.deferred_bytes() - torch.cuda.memory_allocated(self.rt.device)
+            if saved.nbytes <= min(room, _PREFETCH_BYTES - sum(uploads.prefetched.values())):
+                if saved.restore(self.rt, f"{self.kind}/H2D-prefetch/L{self.number}") is not saved.done:
+                    uploads.prefetched[saved] = saved.nbytes
         finally:
-            self.rt.uploads.prefetch_lock.release()
+            uploads.prefetch_lock.release()
 
     @torch.compiler.disable
-    def unpack(self, packed: tuple[torch.Tensor, int | None] | _Save) -> torch.Tensor:
-        if isinstance(packed, _Save):
-            return packed.unpack(self.rt, f"{self.kind}/H2D-on-demand/L{self.number}")
-        value, version = packed
+    def unpack(self, packed: tuple[torch.Tensor, int | None] | _Candidate) -> torch.Tensor:
+        if isinstance(packed, _Candidate):
+            self.used.add(packed.slot)
+            value, version = packed.value, packed.version
+            if isinstance(value, _Save):
+                return value.unpack(self.rt, f"{self.kind}/H2D-on-demand/L{self.number}")
+        else:
+            value, version = packed
         if version is not None and value._version != version:
             raise RuntimeError("A saved activation was modified in-place")
         return value
 
 
-def _on_gradient(output: Any, saves: _LayerSaves) -> None:
-    hidden = output[0] if isinstance(output, tuple) else output
-    if isinstance(hidden, torch.Tensor) and hidden.requires_grad:
-        hidden.register_hook(saves.prefetch)
-
-
 def checkpoint_ranges(layers: torch.nn.ModuleList, start: int, end: int) -> Iterator[tuple[int, int, bool]]:
-    """Keep contiguous unselected stretches inside their original checkpoint
-    group."""
+    """Preserve the original groups between retained layers."""
     pending = start
     for index in range(start, end):
         if getattr(layers[index], "_relax_qsa_attention_retained", False):
@@ -267,13 +327,7 @@ def checkpoint_ranges(layers: torch.nn.ModuleList, start: int, end: int) -> Iter
 
 
 def _checkpoint_attention_input(layer: torch.nn.Module, batches: ContextVar[list[_LayerSaves] | None]) -> None:
-    """Keep the pre-attention residual mix out of the retained attention graph.
-
-    Splitting a uniform checkpoint also exposes its wide residual
-    intermediates. The mix returns a tuple including the residual and optional
-    None entries. Use non-reentrant checkpointing so these keep their original
-    gradient edges.
-    """
+    """Replay wide residuals while preserving tuple and optional outputs."""
     mix = getattr(layer, "self_attention_hyper_connection", None)
     if mix is None:
         return
@@ -296,10 +350,7 @@ def install(
     *,
     modules: tuple[str, ...] | list[str],
 ) -> None:
-    """Retain selected layers or their attention on this pipeline stage.
-
-    MTP keeps its own checkpoint policy.
-    """
+    """Retain selected decoder modules without changing MTP checkpoints."""
     decoder = getattr(getattr(model, "language_model", model), "decoder", None)
     if decoder is None or not hasattr(decoder, "layers"):
         raise ValueError("Activation offload requires a Megatron decoder with an ordered layer stack")
@@ -363,6 +414,9 @@ def install(
 
     def wrap_module(target: torch.nn.Module, number: int, kind: str) -> None:
         original = target.forward
+        fwd_window, bwd_window = _Window(), _Window()
+        used: set[int] = set()
+        last = target is targets[-1][1]
 
         @wraps(original)
         def forward(*args: Any, **kwargs: Any) -> Any:
@@ -372,14 +426,22 @@ def install(
                 return original(*args, **kwargs)
             if not torch.is_grad_enabled():
                 raise RuntimeError(f"{kind} L{number} is still enclosed by a reentrant checkpoint")
-            if runtime is None:
-                runtime = _Runtime(torch.device("cuda", torch.cuda.current_device()), local_ranks)
-            saves = _LayerSaves(runtime, target, number, kind)
-            with torch.autograd.graph.saved_tensors_hooks(saves.pack, saves.unpack):
+            previous = batch.pop() if batch else None
+            if last:
                 result = original(*args, **kwargs)
-            if batch:
-                _on_gradient(result, batch[-1])
-            batch.append(saves)
+            else:
+                if runtime is None:
+                    runtime = _Runtime(torch.device("cuda", torch.cuda.current_device()), local_ranks)
+                saves = _LayerSaves(runtime, target, number, used, kind)
+                with torch.autograd.graph.saved_tensors_hooks(saves.pack, saves.unpack):
+                    result = original(*args, **kwargs)
+                if saves.candidates:
+                    saves.producer = torch.cuda.current_stream(runtime.device).record_event()
+                    batch.append(saves)
+            if previous is not None:
+                hidden = args[0] if args else kwargs.get("hidden_states")
+                if isinstance(hidden, torch.Tensor) and hidden.requires_grad:
+                    previous.schedule(hidden, fwd_window, bwd_window)
             return result
 
         target.forward = forward
@@ -398,14 +460,9 @@ def install(
     def forward(*args: Any, **kwargs: Any) -> Any:
         if not decoder.training or not torch.is_grad_enabled():
             return original(*args, **kwargs)
-        batch: list[_LayerSaves] = []
-        token = batches.set(batch)
+        token = batches.set([])
         try:
-            result = original(*args, **kwargs)
-            if batch:
-                # The final selected module has no later gradient hook to start its return.
-                batch[-1].prefetch(None)
-            return result
+            return original(*args, **kwargs)
         finally:
             batches.reset(token)
 
