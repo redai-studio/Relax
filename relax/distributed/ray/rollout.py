@@ -2047,13 +2047,15 @@ class RolloutManager(ReloadableMixin):
         )
 
     @ray.method(concurrency_group="recover_rollout_engines")
-    def register_recovered_engines(self, synced_actor_ids: list[str]) -> None:
+    def register_recovered_engines(self, synced_actor_ids: list[str]) -> bool:
         """Publish only current recovered generations that completed weight
-        sync."""
+        sync.
+
+        Returns True when no synced engine remains pending registration.
+        """
         synced = set(synced_actor_ids)
         with self._engine_lifecycle_lock:
-            if not self._training_weight_updating:
-                return
+            pending_targets = []
             for srv in self.servers.values():
                 for group in srv.engine_groups:
                     if (
@@ -2071,30 +2073,39 @@ class RolloutManager(ReloadableMixin):
                             or not record.pending_router_registration
                         ):
                             continue
-                        metadata, _, issue = _read_engine_metadata(
-                            group, slot, engine, record, self._engine_actor_states
-                        )
-                        if issue is not None or metadata is None or metadata["url"] is None:
-                            continue
-                        try:
-                            if ray.get(engine.is_evicted.remote(), timeout=5):
-                                continue
-                            if ray.get(engine.register_to_router.remote(), timeout=35) is not True:
-                                raise RuntimeError("Router rejected recovered engine")
-                        except Exception:
-                            logger.warning(
-                                "[Recovery] Router publication failed for actor=%s; retry after next weight sync",
-                                engine._actor_id.hex(),
-                                exc_info=True,
-                            )
-                            continue
-                        record.pending_router_registration = False
-                        logger.info(
-                            "[Recovery] Registered weight-synced engine rank=%s actor=%s url=%s to Router",
-                            group.rank_offset + slot,
-                            engine._actor_id.hex(),
-                            metadata["url"],
-                        )
+                        pending_targets.append((group, slot, engine, record))
+            if not pending_targets:
+                return True
+            if not self._training_weight_updating:
+                return False
+            all_registered = True
+            for group, slot, engine, record in pending_targets:
+                metadata, _, issue = _read_engine_metadata(group, slot, engine, record, self._engine_actor_states)
+                if issue is not None or metadata is None or metadata["url"] is None:
+                    all_registered = False
+                    continue
+                try:
+                    if ray.get(engine.is_evicted.remote(), timeout=5):
+                        all_registered = False
+                        continue
+                    if ray.get(engine.register_to_router.remote(), timeout=35) is not True:
+                        raise RuntimeError("Router rejected recovered engine")
+                except Exception:
+                    all_registered = False
+                    logger.warning(
+                        "[Recovery] Router publication failed for actor=%s; retry after next weight sync",
+                        engine._actor_id.hex(),
+                        exc_info=True,
+                    )
+                    continue
+                record.pending_router_registration = False
+                logger.info(
+                    "[Recovery] Registered weight-synced engine rank=%s actor=%s url=%s to Router",
+                    group.rank_offset + slot,
+                    engine._actor_id.hex(),
+                    metadata["url"],
+                )
+        return all_registered
 
     def clear_num_new_engines(self, model_name: str | None = None):
         # when fault tolerance is not enabled, we need to manually clear num_new_engines after update_weights

@@ -52,10 +52,13 @@ def make_recovery():
 
 def test_recovered_engine_registers_once_after_successful_sync(patch_ray_get):
     manager, _, engine, record = make_recovery()
-    manager.register_recovered_engines(["actor-b"])
-    manager.register_recovered_engines(["actor-b"])
+    assert manager.register_recovered_engines(["actor-b"]) is True
+    assert manager.register_recovered_engines(["actor-b"]) is True
     engine.register_to_router.remote.assert_called_once()
     assert not record.pending_router_registration
+    # Startup/steady sync with no pending recovered engines returns True even when lease is False.
+    manager._training_weight_updating = False
+    assert manager.register_recovered_engines(["actor-b"]) is True
 
 
 @pytest.mark.parametrize("reason", ["not_synced", "replacement", "draining", "evicted", "no_lease", "pending"])
@@ -76,7 +79,9 @@ def test_recovery_registration_rejects_unsafe_candidates(reason, patch_ray_get):
         manager._training_weight_updating = False
     else:
         record.value = object()  # No successful init metadata is available.
-    manager.register_recovered_engines(ids)
+    result = manager.register_recovered_engines(ids)
+    expected_ok = reason in ("not_synced", "replacement", "draining")
+    assert result is expected_ok
     engine.register_to_router.remote.assert_not_called()
     assert record.pending_router_registration
 
@@ -88,11 +93,11 @@ def test_recovery_router_failure_remains_retryable(failure, patch_ray_get):
         engine.register_to_router.remote.side_effect = failure
     else:
         engine.register_to_router.remote.return_value = AwaitableValue(failure)
-    manager.register_recovered_engines(["actor-b"])
+    assert manager.register_recovered_engines(["actor-b"]) is False
     assert record.pending_router_registration
     engine.register_to_router.remote.side_effect = None
     engine.register_to_router.remote.return_value = AwaitableValue(True)
-    manager.register_recovered_engines(["actor-b"])
+    assert manager.register_recovered_engines(["actor-b"]) is True
     assert not record.pending_router_registration
 
 
