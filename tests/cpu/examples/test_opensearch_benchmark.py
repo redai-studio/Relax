@@ -274,3 +274,23 @@ def test_unsupported_reasoning_templates_still_fail(benchmark, processor_type, t
     assert benchmark.inference_chat_kwargs(processor)["enable_thinking"] is True
     with pytest.raises(ValueError, match="supported Qwen history template"):
         benchmark.preserve_history_template(processor)
+
+
+def test_hy4_shared_template_and_image_budget(benchmark, monkeypatch):
+    from PIL import Image
+
+    processor = type("HYV4FlashProcessor", (), {})()
+    processor.tokenizer = SimpleNamespace()
+    processor.chat_template = "{% set no_user_assistant_token = true %}"
+    assert not benchmark.inference_chat_kwargs(processor)
+    patched = benchmark.preserve_history_template(processor)
+    assert patched == processor.tokenizer.chat_template == benchmark.preserve_history_template(processor)
+    assert "no_user_assistant_token = false" in patched
+    monkeypatch.syspath_prepend(str(TOOLS))
+    from vstar_benchmark import display_image
+
+    raw = Image.new("RGB", (1024, 1024))
+    with Image.open(io.BytesIO(display_image(raw, 32, 1024, newline=True))) as shown:
+        assert shown.height // 32 * (shown.width // 32 + 1) <= 1024
+    with Image.open(io.BytesIO(display_image(raw, 32, 1024))) as shown:
+        assert shown.size == (1024, 1024)

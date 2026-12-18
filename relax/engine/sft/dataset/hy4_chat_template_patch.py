@@ -31,8 +31,8 @@ def try_patch_hy4_chat_template(
     reply, close, rest = tail.partition(end)
     if not marker or not close or "{{- content + eos_token }}" not in reply:
         raise ValueError("Unrecognized Hy4 base response boundary")
-    if any(m.role not in ("user", "system", "assistant") for m in sample.messages):
-        raise ValueError("Hy4 base SFT currently supports system, user and assistant text turns")
+    if any(m.role not in ("user", "system", "assistant", "tool") for m in sample.messages):
+        raise ValueError("Unsupported HY4 conversation role")
     patched = (
         "{%- set hy4_turn = namespace(i=0) -%}" + before + marker + "{%- set hy4_reply -%}" + reply + "{%- endset -%}"
         "{%- if _relax_hy4_learn[hy4_turn.i] -%}{%- generation -%}{{ hy4_reply }}{%- endgeneration -%}"

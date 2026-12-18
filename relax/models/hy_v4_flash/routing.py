@@ -131,7 +131,10 @@ class Engram(nn.Module):
         gate = (dot.sign() * dot.abs().clamp_min(1e-6).sqrt()).sigmoid().unsqueeze(-1)
         value = F.rms_norm(self.value_proj(x), (streams.size(-1),)) * self.unified_pre_gamma
         update = (gate + torch.stack(list(self.unified_per_hc_scales)).float()) * value[:, None].float()
-        return update.masked_fill((ids == self.cfg.engram_pad_id)[:, None, None], 0).to(streams.dtype)
+        masked = ids == self.cfg.engram_pad_id
+        if hasattr(self.cfg, "image_token_id"):
+            masked = masked | (ids == self.cfg.image_token_id)
+        return update.masked_fill(masked[:, None, None], 0).to(streams.dtype)
 
 
 class Experts(nn.Module):

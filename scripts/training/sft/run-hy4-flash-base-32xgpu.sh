@@ -1,7 +1,7 @@
 #!/bin/bash
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-# Hy4-flash-base, text-only SFT. EP8 within a node and PP2 across nodes.
+# Hy4-flash-base, text and image SFT. EP8 within a node and PP2 across nodes.
 set -eo pipefail
 export RAY_NO_WAIT="${RAY_NO_WAIT-}"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -35,7 +35,7 @@ CKPT_ARGS=(
     --load "${SAVE_DIR}/${EXP_NAME}"
     --save "${SAVE_DIR}/${EXP_NAME}"
     --save-interval "${SAVE_INTERVAL:-50}"
-    --max-actor-ckpt-to-keep 2
+    --max-actor-ckpt-to-keep "${KEEP_CHECKPOINTS:-2}"
 )
 SFT_ARGS=(
     --loss-type sft
@@ -52,6 +52,21 @@ SFT_ARGS=(
     --balance-data
     --per-rank-fetch
 )
+if [[ "${HY4_OPENSEARCH_VL:-0}" == 1 ]]; then
+    test -s "${DATA_DIR}/val.jsonl" || { echo "Missing OpenSearch-VL validation split" >&2; exit 1; }
+    SFT_ARGS+=(
+        --tool-key tools
+        --multimodal-keys '{"image":"images"}'
+        --image-max-token-num 256
+        --image-min-token-num 1
+        --sft-prefetch-num-workers "${SFT_PREFETCH_WORKERS:-8}"
+        --sft-prefetch-buffer-size 128
+        --sft-max-in-flight-steps 4
+        --sft-train-data-prefetch
+        --eval-prompt-data opensearch_val "${DATA_DIR}/val.jsonl"
+        --eval-interval "${EVAL_INTERVAL:-100}"
+    )
+fi
 PERF_ARGS=(
     --tensor-model-parallel-size 1
     --pipeline-model-parallel-size 2

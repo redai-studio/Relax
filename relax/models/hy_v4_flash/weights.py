@@ -42,6 +42,17 @@ class Weights:
             layer.bind(lookup.to(device), table.to(device))
 
     @torch.no_grad()
+    def load_vision(self, tower: torch.nn.Module) -> None:
+        tensors = tower.state_dict()
+        if {"vit." + name for name in tensors} != {k for k in self.index if k.startswith("vit.")}:
+            raise ValueError("HY4 vision checkpoint keys do not match tower")
+        for name, dest in tensors.items():
+            src = self.read("vit." + name)
+            if src.shape != dest.shape:
+                raise ValueError(f"HY4 vision tensor mismatch: {name}")
+            dest.copy_(src)
+
+    @torch.no_grad()
     def load(self, stage: Stage, ep_rank: int = 0, ep_size: int = 1) -> None:
         for name, dest in stage.state_dict(keep_vars=True).items():
             if ".mlp.experts." in name:

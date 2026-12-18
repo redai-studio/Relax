@@ -122,7 +122,7 @@ def prepare(data: Path) -> dict:
         return result
 
 
-def display_image(raw, factor: int, image_tokens: int) -> bytes:
+def display_image(raw, factor: int, image_tokens: int, *, newline: bool = False) -> bytes:
     from PIL import Image
 
     width, height = raw.size
@@ -131,6 +131,17 @@ def display_image(raw, factor: int, image_tokens: int) -> bytes:
     area = min(max(width * height, 256 * 256), image_tokens * factor * factor)
     scale = math.sqrt(area / (width * height))
     size = tuple(max(factor, int(value * scale / factor) * factor) for value in (width, height))
+    if newline:
+        # HY4 adds a visual row separator after every merged patch row.
+        cols, rows = (v // factor for v in size)
+        while rows * (cols + 1) > image_tokens:
+            if cols >= rows and cols > 1:
+                cols -= 1
+            elif rows > 1:
+                rows -= 1
+            else:
+                raise ValueError("Image budget cannot fit a single HY4 row")
+        size = cols * factor, rows * factor
     output = io.BytesIO()
     raw.resize(size, Image.Resampling.BICUBIC).save(output, format="PNG")
     return output.getvalue()
@@ -176,6 +187,7 @@ def main() -> None:
     )
     runner = HTTPRunner(args.processor, client, os.environ["AGENT_MODEL"])
     factor = int(runner.processor.image_processor.patch_size) * int(runner.processor.image_processor.merge_size)
+    image_newline = type(runner.processor).__name__ == "HYV4FlashProcessor"
     overlap = json.loads(args.overlap_index.read_text())
     known_questions, known_images = set(overlap["questions"]), set(overlap["images"])
     cases = [json.loads(line) for line in (args.data / "test_questions.jsonl").read_text().splitlines()]
@@ -204,6 +216,8 @@ def main() -> None:
         "evaluator_sha256": file_hash(Path(__file__)),
         "http_runner_sha256": file_hash(Path(__file__).with_name("benchmark.py")),
     }
+    if image_newline:
+        protocol["visual_row_separators"] = True
     write_json(args.output / "protocol.json", protocol)
     write_json(args.output / "model-provenance.json", provenance)
     write_json(
@@ -236,7 +250,7 @@ def main() -> None:
 
         def add_image(raw) -> list[dict]:
             name = f"img_{len(images) + 1}"
-            payload = display_image(raw, factor, args.image_tokens)
+            payload = display_image(raw, factor, args.image_tokens, newline=image_newline)
             with Image.open(io.BytesIO(payload)) as shown:
                 width, height = shown.size
             path = case_dir / f"{name}.png"

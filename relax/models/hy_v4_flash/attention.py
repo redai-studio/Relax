@@ -84,6 +84,9 @@ class Attention(nn.Module):
         kind = cfg.layer_types[layer]
         windowed = kind == "sliding_attention"
         self.window = cfg.sliding_window if windowed else None
+        # Transformers may normalize layer_types without renaming the checkpoint's RoPE keys.
+        if kind == "indexed_attention" and kind not in cfg.rope_parameters:
+            kind = "deepseek_sparse_attention"
         self.theta = cfg.rope_parameters[kind]["rope_theta"]
         self.heads = cfg.swa_num_attention_heads if windowed else cfg.num_attention_heads
         self.nope = cfg.swa_qk_nope_head_dim if windowed else cfg.qk_nope_head_dim
@@ -102,11 +105,17 @@ class Attention(nn.Module):
         self.learnable_sink_param = nn.Parameter(torch.zeros(self.heads, dtype=torch.float32))
         self.compressed_indexer = None if windowed else Indexer(cfg)
 
-    def document(self, x: Tensor) -> Tensor:
+    def document(self, x: Tensor, coordinates: Tensor | None = None) -> Tensor:
         length = len(x)
         pos = torch.arange(length, device=x.device)
         freq = self.theta ** (-torch.arange(0, self.rope, 2, device=x.device, dtype=torch.float32) / self.rope)
-        angles = pos[:, None] * freq
+        if coordinates is None:
+            angles = pos[:, None] * freq
+        else:
+            # HY4 interleaves height and width pairs into the temporal frequencies.
+            columns = torch.arange(len(freq), device=x.device)
+            axes = torch.where(columns < 30, columns % 3, 0)
+            angles = coordinates[:, axes] * freq
         latent_q = self.q_a_layernorm(self.q_a_proj(x))
         q = rotate(self.q_b_proj(latent_q).view(length, self.heads, -1), angles[:, None])
         kv = self.kv_a_proj_with_mqa(x)
@@ -133,5 +142,8 @@ class Attention(nn.Module):
         out = torch.cat(chunks).flatten(1) * self.linear_gate(x).sigmoid()
         return self.post_proj_norm(self.o_proj(out))
 
-    def forward(self, x: Tensor, lengths: tuple[int, ...]) -> Tensor:
-        return torch.cat([self.document(doc) for doc in x.split(lengths) if len(doc)])
+    def forward(self, x: Tensor, lengths: tuple[int, ...], coordinates: Tensor | None = None) -> Tensor:
+        positions = coordinates.split(lengths) if coordinates is not None else (None,) * len(lengths)
+        return torch.cat(
+            [self.document(doc, pos) for doc, pos in zip(x.split(lengths), positions, strict=True) if len(doc)]
+        )

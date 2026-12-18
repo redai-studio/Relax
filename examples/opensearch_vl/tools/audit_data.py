@@ -43,7 +43,9 @@ def main() -> None:
                 tool_key="tools",
                 multimodal_keys={"image": "images"},
                 prefetch_max_cached=0,
-                pad_token_ids=[tokenizer.convert_tokens_to_ids("<|image_pad|>")],
+                pad_token_ids=[
+                    getattr(processor, "image_token_id", None) or tokenizer.convert_tokens_to_ids("<|image_pad|>")
+                ],
                 apply_chat_template_kwargs={"preserve_thinking": True},
             )
             indices = list(range(len(dataset)))

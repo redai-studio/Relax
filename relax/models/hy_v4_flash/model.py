@@ -12,6 +12,7 @@ from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint
 
 from .attention import Attention, Norm
+from .images import image_positions
 from .routing import Engram, Experts
 
 
@@ -94,11 +95,13 @@ class Block(nn.Module):
         self.self_attn = Attention(cfg, index)
         self.mlp = Dense(cfg) if cfg.mlp_layer_types[index] == "dense" else LatentMoE(cfg, ep)
 
-    def forward(self, x: Tensor, ids: Tensor, pos: Tensor, lengths: tuple[int, ...]) -> Tensor:
+    def forward(
+        self, x: Tensor, ids: Tensor, pos: Tensor, lengths: tuple[int, ...], coordinates: Tensor | None = None
+    ) -> Tensor:
         if hasattr(self, "engram_layer"):
             x = x + self.engram_layer(x, ids, pos)
         a, post = self.hc_attn_layer(x)
-        a = self.self_attn(self.input_layernorm(a), lengths)
+        a = self.self_attn(self.input_layernorm(a), lengths, coordinates)
         x = (x.float() + a[:, None].float() * post[..., None]).to(x.dtype)
         b, post = self.hc_mlp_layer(x)
         b = self.mlp(self.post_attention_layernorm(b))
@@ -121,23 +124,37 @@ class Stage(nn.Module):
             self.lm_head = nn.Linear(cfg.hidden_size, cfg.vocab_size, bias=False)
 
     def forward(
-        self, ids: Tensor, lengths: tuple[int, ...], incoming: Tensor | None = None, recompute: bool = False
+        self,
+        ids: Tensor,
+        lengths: tuple[int, ...],
+        incoming: Tensor | None = None,
+        recompute: bool = False,
+        image_layout: tuple = (),
+        image_features: Tensor | None = None,
     ) -> Tensor:
         if ids.ndim != 2 or ids.size(0) != 1 or sum(lengths) != ids.numel() or any(n <= 0 for n in lengths):
             raise ValueError("Hy4 requires one packed row with complete, positive document lengths")
         ids = ids[0]
         pos = torch.cat([torch.arange(n, device=ids.device) for n in lengths])
+        coordinates = indices = None
+        if image_layout:
+            coordinates, indices = image_positions(lengths, image_layout, ids.device)
         if hasattr(self.model, "embed_tokens"):
-            x = self.model.embed_tokens(ids)[:, None].expand(-1, self.cfg.hc_mult, -1)
+            embedded = self.model.embed_tokens(ids)
+            if indices is not None:
+                if image_features is None or image_features.shape != (len(indices), embedded.shape[1]):
+                    raise ValueError("Missing or misaligned HY4 image features")
+                embedded = embedded.index_copy(0, indices, image_features.to(embedded))
+            x = embedded[:, None].expand(-1, self.cfg.hc_mult, -1)
         else:
             if incoming is None or incoming.shape != (len(ids), 1, self.cfg.hidden_size * self.cfg.hc_mult):
                 raise ValueError("Missing or malformed four-stream pipeline activation")
             x = incoming.view(len(ids), self.cfg.hc_mult, -1)
         for layer in self.model.layers.values():
             if recompute and self.training:
-                x = checkpoint(layer, x, ids, pos, lengths, use_reentrant=False)
+                x = checkpoint(layer, x, ids, pos, lengths, coordinates, use_reentrant=False)
             else:
-                x = layer(x, ids, pos, lengths)
+                x = layer(x, ids, pos, lengths, coordinates)
         if not hasattr(self, "lm_head"):
             return x.reshape(len(ids), 1, -1).clone()
         collapsed, _ = self.model.hc_head(x)

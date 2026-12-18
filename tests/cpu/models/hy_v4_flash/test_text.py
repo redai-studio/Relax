@@ -220,3 +220,105 @@ def test_hy4_base_assistant_mask() -> None:
     )
     ids, mask = render_with_loss_mask(sample, tokenizer=tok)
     assert ids[mask.bool()].tolist() == [2, 4]
+
+
+def test_legacy_indexed_rope():
+    from relax.models.hy_v4_flash.attention import Attention
+
+    cfg = config()
+    cfg.layer_types[1] = "indexed_attention"
+    assert Attention(cfg, 1).theta == cfg.rope_parameters["deepseek_sparse_attention"]["rope_theta"]
+
+
+def test_image_pack_pipeline_and_document_positions():
+    from relax.models.hy_v4_flash.images import image_positions, pack_images
+
+    pixels = torch.randn(8, 768)
+    item = dict(image_grid_hws=torch.tensor([[2, 4]]), image_spans=torch.tensor([[1, 3]]), pixel_values=pixels)
+    packed = pack_images([None, item], [3, 5], qkv_format="thd", is_pipeline_first_stage=True)
+    tail = pack_images(
+        [None, {k: v for k, v in item.items() if k != "pixel_values"}],
+        [3, 5],
+        qkv_format="thd",
+        is_pipeline_first_stage=False,
+    )
+    assert tail == {"image_layout": packed["image_layout"]}
+    assert torch.equal(packed["pixel_values"], pixels)
+    layout = packed["image_layout"]
+    positions, indices = image_positions((3, 5, 1), layout, "cpu")
+    assert indices.tolist() == [4, 5, 6]
+    assert positions.tolist() == [
+        [0, 0, 0],
+        [1, 1, 1],
+        [2, 2, 2],
+        [0, 0, 0],
+        [1, 1, 1],
+        [1, 1, 2],
+        [1, 1, 3],
+        [4, 4, 4],
+        [0, 0, 0],
+    ]
+    with pytest.raises(ValueError, match="boundary"):
+        pack_images([item], [3], qkv_format="thd", is_pipeline_first_stage=True)
+    with pytest.raises(ValueError, match="patch count"):
+        pack_images([{**item, "pixel_values": pixels[:-1]}], [5], qkv_format="thd", is_pipeline_first_stage=True)
+    m = make_model()
+    m.cfg.image_token_id = 10
+    ids = torch.tensor([[1, 2, 3, 4, 10, 10, 10, 5]])
+    feat = torch.randn(3, 8)
+    together = m(ids, (3, 5), image_layout=layout, image_features=feat)
+    single = m(ids[:, 3:], (5,), image_layout=layout[1:], image_features=feat)
+    torch.testing.assert_close(together[:, 3:], single, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(together[:, :3], m(ids[:, :3], (3,)), atol=2e-5, rtol=2e-5)
+    assert not torch.allclose(together, m(ids, (3, 5), image_layout=layout, image_features=feat.neg()))
+    with pytest.raises(ValueError, match="misaligned"):
+        m(ids, (3, 5), image_layout=layout, image_features=feat[:-1])
+    together.sum().backward()
+    assert torch.count_nonzero(m.model.embed_tokens.weight.grad[10]) == 0
+
+
+def test_frozen_vision_projector_and_processor():
+    from PIL import Image
+
+    from relax.models.hy_v4_flash.images import ImageProcessor
+    from relax.models.hy_v4_flash.vision import VisionTower
+
+    tok = SimpleNamespace(encode=lambda text, **kwargs: [1, 10, 2])
+    processor = ImageProcessor(
+        tok,
+        dict(
+            patch_size=16,
+            merge_size=2,
+            temporal_patch_size=1,
+            max_pixels=4096,
+            min_pixels=1024,
+            resample=3,
+            image_mean=[0.5] * 3,
+            image_std=[0.5] * 3,
+        ),
+        10,
+    )
+    with pytest.raises(ValueError, match="counts"):
+        processor("test", images=[])
+    data = processor("test", images=[Image.new("RGB", (64, 32), (255, 0, 0))])
+    assert data["input_ids"] == [[1, 10, 10, 10, 2]]
+    assert data["image_grid_hws"].tolist() == [[2, 4]]
+    assert data["pixel_values"].shape == (8, 768)
+    assert data["pixel_values"][0].view(3, 16, 16)[:, 0, 0].tolist() == [1, -1, -1]
+    cfg = SimpleNamespace(
+        patch_size=16,
+        hidden_size=8,
+        num_attention_heads=2,
+        intermediate_size=16,
+        num_hidden_layers=1,
+        out_hidden_size=8,
+        max_image_size=64,
+        rms_norm_eps=1e-5,
+        interpolate_mode="bilinear",
+    )
+    tower = VisionTower(cfg)
+    tower.perceive.image_newline.fill_(1)
+    y = tower(data["pixel_values"], (((1, 2, 4),),))
+    assert y.shape == (3, 8) and not y.requires_grad
+    assert all(not p.requires_grad for p in tower.parameters())
+    torch.testing.assert_close(y[-1], tower.perceive.image_newline)

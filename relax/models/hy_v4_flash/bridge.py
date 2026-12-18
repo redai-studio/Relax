@@ -19,6 +19,7 @@ from torch import Tensor
 
 from .assets import check_base
 from .model import Stage
+from .vision import VisionTower
 from .weights import Weights
 
 
@@ -55,7 +56,16 @@ class Hy4Model(MegatronModule):
                 if name == "e_score_correction_bias":
                     setattr(module, name, mark_keep_in_fp32(torch.zeros_like(buf, device=device)))
         self.stage = stage
-        Weights(Path(config.hy4_path)).bind_tables(stage)
+        weights = Weights(Path(config.hy4_path))
+        weights.bind_tables(stage)
+        # Immutable vision assets are restored from the verified base, outside optimizer/DCP.
+        self.frozen_vision = ()
+        if self.pre_process and config.relax_is_multimodal:
+            with torch.device("meta"):
+                tower = VisionTower(config.hy4_vision)
+            tower.to_empty(device=device).to(dtype=config.params_dtype).eval()
+            weights.load_vision(tower)
+            self.frozen_vision = (tower,)
 
     def set_input_tensor(self, input_tensor: list[Tensor] | Tensor) -> None:
         self.input_tensor = input_tensor[0] if isinstance(input_tensor, list) else input_tensor
@@ -66,7 +76,15 @@ class Hy4Model(MegatronModule):
         else:
             cu = packed_seq_params.cu_seqlens_q_padded_cpu
             lengths = tuple(b - a for a, b in zip(cu, cu[1:], strict=False))
-        return self.stage(input_ids, lengths, self.input_tensor, self.config.recompute_granularity == "full")
+        layout = kwargs.get("image_layout", ())
+        features = None
+        if self.pre_process and layout:
+            if not self.frozen_vision or kwargs.get("pixel_values") is None:
+                raise ValueError("HY4 vision tower and pixels are required for image prompts")
+            features = self.frozen_vision[0](kwargs["pixel_values"], layout)
+        return self.stage(
+            input_ids, lengths, self.input_tensor, self.config.recompute_granularity == "full", layout, features
+        )
 
     def sharded_state_dict(self, prefix: str = "", sharded_offsets: tuple = (), metadata: dict | None = None) -> dict:
         result = {}
@@ -84,7 +102,19 @@ class Hy4Model(MegatronModule):
 class Hy4Provider(GPTModelProvider):
     hy4_path: str = ""
     hy4_text: Any = None
+    hy4_vision: Any = None
     relax_is_multimodal: bool = False
+
+    @property
+    def relax_multimodal_input_packer_path(self) -> str | None:
+        return "relax.models.hy_v4_flash.images.pack_images" if self.relax_is_multimodal else None
+
+    @property
+    def relax_first_stage_only_mm_fields(self) -> tuple[str, ...]:
+        return ("pixel_values",) if self.relax_is_multimodal else ()
+
+    def configure_runtime(self, args: Any) -> None:
+        self.relax_is_multimodal = bool(getattr(args, "multimodal_keys", None))
 
     @property
     def relax_checkpoint_base_check(self) -> partial:
@@ -119,8 +149,10 @@ class Hy4Bridge(MegatronModelBridge):
 
     def provider_bridge(self, hf_pretrained: Any) -> Hy4Provider:
         cfg = hf_pretrained.config.text_config
+        cfg.image_token_id = hf_pretrained.config.image_token_id
         return Hy4Provider(
             hy4_text=cfg,
+            hy4_vision=hf_pretrained.config.vision_config,
             hy4_path=str(hf_pretrained.model_name_or_path),
             num_layers=cfg.num_hidden_layers,
             hidden_size=cfg.hidden_size,

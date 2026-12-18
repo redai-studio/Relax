@@ -1,6 +1,6 @@
-# Hy4-flash-base 纯文本 SFT
+# Hy4-flash-base 文本与图文 SFT
 
-该实验配方使用 [腾讯 Hy4-flash-base](https://huggingface.co/tencent/Hy4-flash-base) 的原始 BF16 分片。以 `03e6bd9b999947851848f0b6ee9657919c7f88d3` 为核对版本。使用系统、用户和助手的纯文本对话。暂不支持视觉输入、工具轨迹、长上下文并行、FP8 训练和在线 HF 导出。
+该实验配方使用 [腾讯 Hy4-flash-base](https://huggingface.co/tencent/Hy4-flash-base) 的原始 BF16 分片。以 `03e6bd9b999947851848f0b6ee9657919c7f88d3` 为核对版本。支持纯文本对话，以及带图片、工具调用和工具观察的多轮轨迹。暂不支持视频、音频、上下文并行、FP8 训练和在线 HF 导出。
 
 ## 在已有 Ray 集群上启动
 
@@ -25,6 +25,28 @@ NUM_ROLLOUT=10 SAVE_INTERVAL=5 bash scripts/entrypoint/ray-job.sh \
 默认 TP1、CP1、PP2、EP8、ETP1，GBS 64，BF16 参数、FP32 梯度累加，分布式 Adam，逐层重算。首段持有第 0 到 20 层，末段持有第 21 到 41 层。四路残差以三维张量跨段传递。每段都需要同一微批的 token 和物理文档边界。原始基座的角色分隔符在 SFT 和离线导出时均启用，监督助手内容与轮次结束符。
 
 `SEQ_LENGTH` 默认为 4096，超长样本默认跳过。验证前统计实际分词长度与跳过率。长尾数据集应单独报告各长度区间的覆盖率。压缩索引和滑窗独立处理每篇文档。当前 PyTorch 实现分块计算注意力分数，长文档的稀疏层仍有二次计算开销。动态 all-to-all 需要将分片计数传回 CPU。多机吞吐与峰值显存尚待实测。
+
+## OpenSearch-VL 图文训练
+
+按 [OpenSearch-VL 数据准备](../../opensearch_vl/data-preparation.md) 生成 `$DATA_DIR/opensearch_vl/32k/{train,val,test}.jsonl` 和图片。使用 `Hy4-flash-base` 的初始权重，保留图像和工具观察。视觉塔、视觉投影和 Engram 大表从基座加载并冻结，语言模型参与训练，压缩索引保持冻结。首个流水段按每张图独立编码，后续段仅接收图像范围和网格。图像行末标记参与三维旋转位置计算，不参与语言监督。
+
+```bash
+export MODEL_DIR=/path/to/models
+export DATA_DIR=/path/to/data
+export SAVE_DIR=/path/to/checkpoints
+export EXP_NAME=hy4-flash-base-opensearch-vl-32k
+export RELAX_SKIP_CLUSTER_CLEANUP=1
+unset NUM_ROLLOUT
+SCRIPT=examples/opensearch_vl/scripts/run-hy4-flash-base-32xgpu.sh
+PYTHONPATH=. python examples/opensearch_vl/tools/audit_data.py \
+    --model "$MODEL_DIR/Hy4-flash-base" --data-dir "$DATA_DIR/opensearch_vl/32k" \
+    --max-samples-per-split 8 --output "$SAVE_DIR/$EXP_NAME/audit.json"
+bash scripts/entrypoint/ray-job.sh "$SCRIPT" relax
+```
+
+默认 1 个 epoch、全局批量 32、上下文 32768、每 100 步做验证、每 200 步及最后一步保存分布式断点。超长轨迹整条跳过，不截断图片。务必记录最终的样本覆盖率和训练步数。此路径会产生较大的含优化器断点，启动前检查存储空间。训练内 loss 和 PPL 不能替代生成评测。
+
+按下节导出最后一步后，使用支持 HY4 的处理器和推理服务，参照 [V\*Bench 评测说明](../../opensearch_vl/evaluation.md) 设置数据目录、去重索引、模型来源、服务和客户端共用模板。官方处理器参考 [Transformers PR 50903](https://github.com/huggingface/transformers/pull/50903)，在隔离的评测环境中安装。服务和评测端都使用 `preserve_history_template` 启用角色分隔符，保持原生工具输出。先将 `HF_CHECKPOINT` 指向原始基座并运行 `bash "$SCRIPT" benchmark vstar base`，再切换到本次导出权重及其来源记录并运行 `bash "$SCRIPT" benchmark vstar relax`。最后执行 `bash "$SCRIPT" compare`，只接收同协议两组各 191 题的完整结果。每图预算包含合并网格的行末标记。
 
 ## 断点与导出
 
