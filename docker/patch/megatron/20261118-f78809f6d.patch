@@ -12492,7 +12492,7 @@ diff --git a/megatron/core/recompute.py b/megatron/core/recompute.py
 index b0f8e13..94956f7 100644
 --- a/megatron/core/recompute.py
 +++ b/megatron/core/recompute.py
-@@ -225,6 +225,10 @@ def checkpointed_forward(
+@@ -225,6 +225,13 @@ def checkpointed_forward(
              input_ids,
          )
          if use_checkpoint:
@@ -12500,6 +12500,9 @@ index b0f8e13..94956f7 100644
 +                from megatron.core.transformer.moe.ultra_ep import with_checkpoint_placements
 +
 +                cf = with_checkpoint_placements(cf)
++            wrapper = getattr(self, "_relax_checkpoint_wrapper", None)
++            if self.training and wrapper is not None:
++                cf = wrapper(cf)
              with checkpoint_offload_context(self, hidden_states, prefetch_state):
                  hidden_states, context = precision_aware_checkpoint(
                      cf,
@@ -14155,4 +14158,225 @@ diff --git a/megatron/core/extensions/transformer_engine.py b/megatron/core/exte
              if self.num_virtual_experts:
                  # Virtual slot contents may change between microbatches; TE must not cache their
                  # quantized weights based on the owned experts' first-microbatch marker.
+diff --git a/megatron/training/arguments.py b/megatron/training/arguments.py
+--- a/megatron/training/arguments.py
++++ b/megatron/training/arguments.py
+@@ -1190,7 +1190,10 @@
+         raise ValueError("MXFP8 with inference optimized layers requires FlashInfer >= 0.6.4")
+
+     mok_settings = args.moe_megakernel_backend_config or {}
+-    mok_fsdp_bf16 = mok_settings.get("fsdp_bf16") is True
++    mok_fsdp_nvfp4 = mok_settings.get("fsdp_nvfp4_compute") is True
++    mok_fsdp_bf16 = mok_settings.get("fsdp_bf16") is True or mok_fsdp_nvfp4
++    if mok_fsdp_nvfp4 and (args.fp4 != "e2m1" or args.fp4_recipe != "nvfp4"):
++        raise ValueError("FSDP NVFP4 compute requires the E2M1 NVFP4 recipe")
+     if mok_fsdp_bf16:
+         if not (
+             args.moe_megakernel_backend == "mok"
+@@ -1200,7 +1203,7 @@
+             and args.data_parallel_sharding_strategy == "optim_grads_params"
+             and args.bf16
+             and not args.fp8
+-            and not args.fp4
++            and (not args.fp4 or mok_fsdp_nvfp4)
+             and not args.fp8_param_gather
+             and not args.fp4_param_gather
+             and not args.moe_single_grouped_weight
+diff --git a/megatron/core/transformer/transformer_config.py b/megatron/core/transformer/transformer_config.py
+--- a/megatron/core/transformer/transformer_config.py
++++ b/megatron/core/transformer/transformer_config.py
+@@ -3666,7 +3666,22 @@
+
+             fuse_shared = megakernel_fuses_shared_expert(self)
+             mok_options = self.moe_megakernel_backend_config or {}
+-            mok_fsdp_bf16 = mok_options.get("fsdp_bf16") is True
++            mok_fsdp_nvfp4 = mok_options.get("fsdp_nvfp4_compute") is True
++            mok_fsdp_bf16 = mok_options.get("fsdp_bf16") is True or mok_fsdp_nvfp4
++            mok_nvfp4 = (
++                mok_fsdp_nvfp4
++                and self.bf16
++                and not self.fp16
++                and not self.fp8
++                and not self.fp8_param
++                and self.fp4 == "e2m1"
++                and self.fp4_recipe == "nvfp4"
++                and not self.fp4_param
++                and self.activation_func == F.silu
++                and self.activation_func_clamp_value is None
++            )
++            if mok_fsdp_nvfp4 and not mok_nvfp4:
++                raise ValueError("FSDP NVFP4 compute requires BF16 storage, NVFP4 E2M1 and unclamped SwiGLU")
+             if not self.gradient_accumulation_fusion and not mok_fsdp_bf16:
+                 raise ValueError("MOK currently requires gradient_accumulation_fusion=True")
+             if not self.moe_grouped_gemm:
+@@ -3688,7 +3703,7 @@
+                 and not self.fp4_param
+             )
+             if mok_fsdp_bf16 and (
+-                not mok_bf16
++                not (mok_bf16 or mok_nvfp4)
+                 or self.moe_single_grouped_weight
+                 or mok_options.get("shared_expert_mode") != "native"
+             ):
+@@ -3696,10 +3711,10 @@
+             mok_mxfp8 = (
+                 self.fp8 is not None and self.fp8_recipe == Fp8Recipe.mxfp8 and self.fp8_param
+             )
+-            if not (mok_bf16 or mok_mxfp8):
+-                raise ValueError(
+-                    "MOK routed experts require either bf16=True with no FP8/FP4 mode, "
+-                    "or MXFP8 with fp8_param=True; FP32, FP16, and FP4 are not supported"
++            if not (mok_bf16 or mok_mxfp8 or mok_nvfp4):
++                raise ValueError(
++                    "MOK routed experts require BF16, MXFP8 with fp8_param=True, "
++                    "or NVFP4 compute with BF16 FSDP parameters"
+                 )
+             if self.overlap_moe_expert_parallel_comm:
+                 raise ValueError(
+diff --git a/megatron/core/distributed/fsdp/mcore_fsdp_adapter.py b/megatron/core/distributed/fsdp/mcore_fsdp_adapter.py
+--- a/megatron/core/distributed/fsdp/mcore_fsdp_adapter.py
++++ b/megatron/core/distributed/fsdp/mcore_fsdp_adapter.py
+@@ -218,7 +218,8 @@
+
+         if (
+             config.moe_megakernel_backend == "mok"
+-            and (config.moe_megakernel_backend_config or {}).get("fsdp_bf16") is True
++            and any((config.moe_megakernel_backend_config or {}).get(key) is True
++                    for key in ("fsdp_bf16", "fsdp_nvfp4_compute"))
+             and any(
+                 ".experts." in name and not parameter.requires_grad
+                 for name, parameter in module.named_parameters()
+diff --git a/megatron/core/transformer/moe/megakernel/mok/backend.py b/megatron/core/transformer/moe/megakernel/mok/backend.py
+--- a/megatron/core/transformer/moe/megakernel/mok/backend.py
++++ b/megatron/core/transformer/moe/megakernel/mok/backend.py
+@@ -61,11 +61,14 @@
+             ) from exc
+
+         _, backend_options = split_megakernel_backend_config(config)
+-        self.fsdp_bf16 = backend_options.pop("fsdp_bf16", False) is True
++        self.fsdp_nvfp4_compute = backend_options.pop("fsdp_nvfp4_compute", False) is True
++        self.fsdp_bf16 = backend_options.pop("fsdp_bf16", False) is True or self.fsdp_nvfp4_compute
++        if self.fsdp_nvfp4_compute and (config.fp4 != "e2m1" or config.fp4_recipe != "nvfp4"):
++            raise ValueError("FSDP NVFP4 compute requires the E2M1 NVFP4 recipe")
+         if self.fsdp_bf16 and (
+             not config.bf16
+             or config.fp8
+-            or config.fp4
++            or (config.fp4 and not self.fsdp_nvfp4_compute)
+             or config.fp8_param
+             or config.fp4_param
+             or config.moe_single_grouped_weight
+@@ -483,6 +486,12 @@
+             router_weights = torch.nn.functional.pad(router_weights, padding, value=0)
+             top_experts = torch.nn.functional.pad(top_experts, padding, value=-1)
+
++        if self.fsdp_nvfp4_compute:
++            compute = self._nvfp4_routed_forward
++
++            output = compute(self, x, router_weights, top_experts, *self.autograd_routed_parameters)
++            return output[:num_local_tokens].view(original_shape)
++
+         output = _MoKAutograd.apply(
+             self,
+             x,
+diff --git a/megatron/core/ssm/gated_delta_net/gdn.py b/megatron/core/ssm/gated_delta_net/gdn.py
+--- a/megatron/core/ssm/gated_delta_net/gdn.py
++++ b/megatron/core/ssm/gated_delta_net/gdn.py
+@@ -999,6 +999,8 @@
+                        cp_group_headwise, cu_seqlens_q, chunkwise_cp_context, packed_seq_params)
+         if isinstance(qkvzba, tuple):
+             qkv, gate, beta, alpha = qkvzba
++        elif (split := getattr(self, "_q38_projection_split", None)) is not None:
++            qkv, gate, beta, alpha = split(qkvzba, self._get_feat_dim_split(cp_size_headwise))
+         else:
+             qkvzba = qkvzba.transpose(0, 1)
+             qkv, gate, beta, alpha = torch.split(
+diff --git a/megatron/core/transformer/attention.py b/megatron/core/transformer/attention.py
+--- a/megatron/core/transformer/attention.py
++++ b/megatron/core/transformer/attention.py
+@@ -2260,12 +2260,16 @@
+                 size = mixed_qkv.size()[-1] // self.config.num_query_groups
+                 mixed_qkv = mixed_qkv[:, :, idx * size:(idx + 1) * size]
+         new_tensor_shape = mixed_qkv.size()[:-1] + (self.num_query_groups_per_partition, num_qkv_heads_per_group * self.hidden_size_per_attention_head)
++        before_view = mixed_qkv
+         mixed_qkv = mixed_qkv.view(*new_tensor_shape)
+         if output_gate:
+             if not split_qkv:
+                 raise ValueError('split_qkv not supported for gated attention yet.')
+             split_arg_list = [num_query_heads_per_group * self.hidden_size_per_attention_head, num_query_heads_per_group * self.hidden_size_per_attention_head, self.hidden_size_per_attention_head, self.hidden_size_per_attention_head]
+-            if SplitAlongDim is not None:
++            split = getattr(self, "_q38_projection_split", None)
++            if split is not None:
++                query, gate, key, value = split(before_view, split_arg_list)
++            elif SplitAlongDim is not None:
+                 query, gate, key, value = SplitAlongDim(mixed_qkv, 3, split_arg_list)
+             else:
+                 query, gate, key, value = torch.split(mixed_qkv, split_arg_list, dim=3)
+diff --git a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
+--- a/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
++++ b/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/transformer_block.py
+@@ -618,6 +618,9 @@
+         def native_checkpoint_handler(forward_func):
+             """Determines whether to use the `te_checkpoint` or `tensor_parallel.checkpoint`"""
+             if self.config.fp8 or self.config.fp4:
++                wrapper = getattr(self, "_relax_checkpoint_wrapper", None)
++                if self.training and wrapper is not None:
++                    forward_func = wrapper(forward_func)
+                 return te_checkpoint(
+                     forward_func,
+                     self.config.distribute_saved_activations,
+diff --git a/megatron/core/distributed/fsdp/src/megatron_fsdp/megatron_fsdp.py b/megatron/core/distributed/fsdp/src/megatron_fsdp/megatron_fsdp.py
+--- a/megatron/core/distributed/fsdp/src/megatron_fsdp/megatron_fsdp.py
++++ b/megatron/core/distributed/fsdp/src/megatron_fsdp/megatron_fsdp.py
+@@ -501,6 +501,10 @@
+         cls = getattr(module, class_name)
+         return cls
+
++    def _unshard_for_compute(self, *args, **kwargs):
++        """Separate layer hooks from explicit full-parameter readers."""
++        return self.all_gather_and_wait_parameters_ready(*args, **kwargs)
++
+     def all_gather_and_wait_parameters_ready(
+         self,
+         params,
+@@ -867,7 +871,7 @@
+             param_list = _param_list_for_submodule_unshard(module, "forward")
+
+             # All-gather the parameters before the forward pass.
+-            self.all_gather_and_wait_parameters_ready(
++            self._unshard_for_compute(
+                 params=param_list,
+                 prefetch=fsdp_forward_prefetch,
+                 prefetch_order=PrefetchOrder.FORWARD_PASS_ORDER,
+@@ -995,26 +999,26 @@
+
+             # All-gather / unshard the module parameters before the backward pass.
+             if self.prefetch_recompute_forward_weights:
+-                self.all_gather_and_wait_parameters_ready(
++                self._unshard_for_compute(
+                     param_list,
+                     prefetch=False,
+                     prefetch_order=PrefetchOrder.BACKWARD_PASS_ORDER,
+                     bwd=True,
+                 )
+-                self.all_gather_and_wait_parameters_ready(
++                self._unshard_for_compute(
+                     param_list,
+                     prefetch=True,
+                     prefetch_order=PrefetchOrder.BACKWARD_PASS_ORDER,
+                     bwd=False,
+                 )
+-                self.all_gather_and_wait_parameters_ready(
++                self._unshard_for_compute(
+                     param_list,
+                     prefetch=True,
+                     prefetch_order=PrefetchOrder.BACKWARD_PASS_ORDER,
+                     bwd=True,
+                 )
+             else:
+-                self.all_gather_and_wait_parameters_ready(
++                self._unshard_for_compute(
+                     param_list, prefetch_order=PrefetchOrder.BACKWARD_PASS_ORDER, bwd=True
+                 )
+
 # END blackwell

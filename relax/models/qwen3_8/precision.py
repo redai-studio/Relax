@@ -203,6 +203,11 @@ def configure_precision(model: torch.nn.Module, args: Namespace) -> dict[str, st
     enclosing decoder layer selects the execution precision during forward and
     recomputation.
     """
+    if (getattr(args, "moe_megakernel_backend_config", None) or {}).get("fsdp_nvfp4_compute") is True:
+        from .mok.precision import configure
+
+        return configure(model, args)
+
     fp4 = getattr(args, "fp4", None)
     if not fp4 and not getattr(args, "fp8", None):
         return {}

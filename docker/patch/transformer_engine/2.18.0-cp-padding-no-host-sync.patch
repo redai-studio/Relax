@@ -145,3 +145,176 @@
 
      # Use GPU kernel to compute global encode scales from global amaxes
      # This replaces multiple Python tensor operations with a single kernel
+--- a/transformer_engine/pytorch/module/linear.py
++++ b/transformer_engine/pytorch/module/linear.py
+@@ -157,6 +157,7 @@
+     # --- Misc ---
+     cpu_offloading: bool
+     is_grad_enabled: bool
++    q38_head2: Optional[Tuple[int, bool]] = None
+
+
+ @dataclass(slots=True)
+@@ -253,6 +254,37 @@
+     return result
+
+
++def _q38_prefix_gemm(args, weight, local, gathered, work, split_acc):
++    """Physical BF16 layout [all prefix rows][all tail rows], consumed by _ProjectionSplit."""
++    prefix, _ = args.q38_head2
++    rank = torch.distributed.get_rank(group=args.tp_group)
++    width = args.weight.shape[0]
++    result = torch.empty((131072, width), device=args.inp.device, dtype=torch.bfloat16)
++    front, rest = result.view(-1).split((131072 * prefix, 131072 * (width - prefix)))
++    front = front.view(131072, prefix)
++    rest = rest.view(131072, width - prefix)
++
++    def view(q, parent, data):
++        # Slicing the raw byte matrix must not change the parent tensor's current scale.
++        operand = q.create_tensor_from_data(data, fake_dtype=torch.bfloat16, internal=True)
++        operand._scale_inv = parent._scale_inv
++        return operand
++
++    def matmul(w, x, y):
++        general_gemm(w, x, out_dtype=torch.bfloat16, out=y, use_split_accumulator=split_acc)
++
++    w_main = view(args.weight_quantizer, weight, weight._data[:prefix])
++    w_rest = view(args.weight_quantizer, weight, weight._data[prefix:])
++    x = view(args.input_quantizer, local, local._data.view(65536, 2560))
++    matmul(w_main, x, front.chunk(2)[rank])
++    work.wait()
++    total = gathered._data.view(131072, 2560)
++    remote = view(args.input_quantizer, gathered, total.chunk(2)[1 - rank])
++    matmul(w_main, remote, front.chunk(2)[1 - rank])
++    matmul(w_rest, view(args.input_quantizer, gathered, total), rest)
++    return result
++
++
+ def _linear_forward_impl(
+     args: LinearFwdArgs,
+ ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple], None, Optional[Dict]]:
+@@ -308,6 +340,23 @@
+         parallel_mode == "column" and sequence_parallel and not ub_overlap_ag_fprop
+     )
+
++    if args.q38_head2 is not None:
++        prefix, keep_x = args.q38_head2
++        if (
++            (out_features, prefix) not in ((8240, 5120), (6656, 3072))
++            or not with_input_all_gather_nccl or tp_group is None or tp_world_size != 2
++            or not fp8 or activation_dtype != torch.bfloat16 or bias is not None
++            or args.custom or debug or output_quantizer is not None or backward_override is not None
++            or ub_overlap_rs_fprop or cpu_offloading or args.ub_bulk_dgrad or args.ub_bulk_wgrad
++            or not all(isinstance(q, Float8CurrentScalingQuantizer) and q.dtype.name == "kFloat8E4M3"
++                       for q in (input_quantizer, weight_quantizer))
++        ):
++            raise RuntimeError("Unexpected Q38 TP2 E4M3 projection configuration")
++        if keep_x and backward_needs_input and (
++            save_original_input or fsdp_group is not None or is_fsdp2 or args.wgrad_store is not None
++        ):
++            raise RuntimeError("Incompatible input ownership for Q38 gathered X reuse")
++
+     # Amax reduction group for the input quantizer (column-parallel sequence parallel)
+     set_quantizer_amax_reduction_group(
+         input_quantizer,
+@@ -369,10 +418,11 @@
+             quantizer = input_quantizer
+             quantizer.set_usage(rowwise=True, columnwise=False)
+         if with_input_all_gather_nccl:  # Perform NCCL all-gather
+-            inputmat_total, _ = gather_along_first_dim(
++            inputmat_total, q38_work = gather_along_first_dim(
+                 inputmat,
+                 tp_group,
+                 quantizer=quantizer,
++                async_op=args.q38_head2 is not None,
+             )
+         elif ub_overlap_ag_fprop:  # Initialize Userbuffers all-gather
+             inputmat_total, _ = fill_userbuffers_buffer_for_all_gather(
+@@ -489,17 +539,22 @@
+     # Note: y = x * w^T
+     # ------------------------------------------------------
+     nvtx_range_push(f"{nvtx_label}.gemm")
+-    gemm_out, *_, reduce_scatter_out = general_gemm(
+-        weightmat,
+-        inputmat_total,
+-        quantization_params=output_quantizer,
+-        out_dtype=activation_dtype,
+-        bias=bias,
+-        use_split_accumulator=use_split_accumulator,
+-        ub=ub_obj,
+-        ub_type=ub_type,
+-        extra_output=reduce_scatter_out,
+-    )
++    if args.q38_head2 is not None:
++        gemm_out = _q38_prefix_gemm(
++            args, weightmat, inputmat, inputmat_total, q38_work, use_split_accumulator
++        )
++    else:
++        gemm_out, *_, reduce_scatter_out = general_gemm(
++            weightmat,
++            inputmat_total,
++            quantization_params=output_quantizer,
++            out_dtype=activation_dtype,
++            bias=bias,
++            use_split_accumulator=use_split_accumulator,
++            ub=ub_obj,
++            ub_type=ub_type,
++            extra_output=reduce_scatter_out,
++        )
+     nvtx_range_pop(f"{nvtx_label}.gemm")
+     # ------------------------------------------------------
+     # Finished forward GEMM...
+@@ -509,7 +564,13 @@
+     # TODO(yuzhongw, tmoon): Figure out why inputmat_total is not automatically
+     # deallocated by GC. Manually deallocating is a temporary hack.
+     if with_input_all_gather_nccl:
+-        clear_tensor_data(inputmat_total)
++        if args.q38_head2 is not None and args.q38_head2[1] and backward_needs_input:
++            # Recompute only. Save the full E4M3 tensor until dW, not the local shard.
++            # dX reduce-scatter still follows the normal column-SP path.
++            inputmat = inputmat_total
++            args.backward_input_needs_gather = False
++        else:
++            clear_tensor_data(inputmat_total)
+         inputmat_total = None
+
+     # ------------------------------------------------------
+@@ -1484,6 +1545,9 @@
+                        Cannot work with FP8 DelayedScaling recipe.
+     """
+
++    # Opt-in layout contract with the Q38 projection split. Never enabled by shape alone.
++    _q38_head2 = None
++
+     def __init__(
+         self,
+         in_features: int,
+@@ -1981,6 +2045,7 @@
+                 # misc
+                 cpu_offloading=is_cpu_offload_enabled(),
+                 is_grad_enabled=is_grad_enabled,
++                q38_head2=self._q38_head2 if self.training and inp.shape == (65536, 1, 2560) else None,
+             )
+             out, new_weight_workspace = linear_fn(
+                 *autograd_ctx,
+--- a/transformer_engine/pytorch/cpp_extensions/gemm.py
++++ b/transformer_engine/pytorch/cpp_extensions/gemm.py
+@@ -473,6 +473,7 @@
+     grad: bool = False,
+     alpha: Optional[torch.Tensor] = None,
+     beta: Optional[torch.Tensor] = None,
++    sm_margin: Optional[int] = None,
+ ) -> Union[torch.Tensor, List[torch.Tensor]]:
+     """
+     Grouped GEMM using GroupedTensor inputs.
+@@ -560,7 +561,9 @@
+     workspace_cublas = _get_grouped_cublas_workspace(device.index, layout)
+
+     sm_count = get_sm_count()
+-    sm_count = sm_count - int(os.getenv("NVTE_EXT_MARGIN_SM", str(sm_count)))
++    if sm_margin is None:
++        sm_margin = int(os.getenv("NVTE_EXT_MARGIN_SM", str(sm_count)))
++    sm_count -= sm_margin
+
+     return grouped_gemm_impl(
+         A,

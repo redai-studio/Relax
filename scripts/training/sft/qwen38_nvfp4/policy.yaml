@@ -1,0 +1,9 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+custom_megatron_init_path: relax.models.qwen3_8.mok.precision.initialize
+custom_megatron_before_train_step_hook_path: relax.models.qwen3_8.mok.training.before_step
+custom_megatron_before_log_prob_hook_path: relax.backends.megatron.mok_nvfp4.fsdp.bootstrap.before_eval
+qwen38_mixed_precision:
+  attention_linear: fp8
+  shared_expert_linear: bf16
+  attention_qkv: bf16
+  indexer_qk: bf16
