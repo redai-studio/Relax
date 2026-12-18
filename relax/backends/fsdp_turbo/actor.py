@@ -58,7 +58,7 @@ from relax.utils.device import get_torch_device_module, make_current_torch_devic
 from relax.utils.distributed_utils import get_gloo_group
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
-from relax.utils.memory_utils import print_memory
+from relax.utils.memory_utils import collect_manual_gc, manual_gc_eval, manual_gc_training, print_memory
 from relax.utils.s3_model_loader import prepare_model_maybe_update_args
 from relax.utils.timer import Timer, timer
 from relax.utils.training.data_fields import build_data_fields
@@ -414,6 +414,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
     # Training
     # ------------------------------------------------------------------
 
+    @manual_gc_training
     def train(self, rollout_id: int, **_: Any) -> None:
         if self.args.debug_train_only:
             logger.info(f"[fsdp_turbo] debug train only: rollout_id={rollout_id}")
@@ -518,6 +519,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         if "actor_train" in Timer().start_time:
             Timer().end("actor_train")
         Timer().start("actor_train")
+        collect_manual_gc(self.args)
 
         device = make_current_torch_device()
         max_tokens = self.args.max_tokens_per_gpu
@@ -611,7 +613,8 @@ class FSDPTurboTrainRayActor(TrainRayActor):
 
         evaluation_step = evaluation_step_for_rollout(self.args, rollout_id)
         if is_sft_mode(self.args) and should_run_sft_eval(self.args, evaluation_step):
-            self._run_sft_eval(rollout_id, evaluation_step)
+            with manual_gc_eval(self.args):
+                self._run_sft_eval(rollout_id, evaluation_step)
         if not is_sft_mode(self.args):
             self._run_step_evaluation(rollout_id)
 
@@ -625,6 +628,8 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         # --distributed-timeout-minutes, and the other ranks must not block
         # in the Gloo gather while it runs.
         self._await_final_evaluation(rollout_id)
+        if is_train_done:
+            collect_manual_gc(self.args, final=True)
 
     def _train_sft(
         self,

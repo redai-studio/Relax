@@ -67,10 +67,10 @@ def load_turbo_config(source: str | None) -> "FSDPTurboConfig":
     from .performance_config import PerformanceConfig
 
     config.relax_performance = PerformanceConfig.from_dict(payload.get("relax_performance"))
-    if "ple_layer_ids" in model_payload:
-        # FSDPTurbo's ModelConfig drops unknown keys; preserve this Relax-side
-        # qwen4_exp override so the actor can apply it before model construction.
-        config.model.ple_layer_ids = model_payload["ple_layer_ids"]
+    # The inline JSON loader drops model-specific fields outside ModelConfig.
+    for key in ("ple_layer_ids", "long_sequence_chunking_plan"):
+        if key in model_payload:
+            setattr(config.model, key, model_payload[key])
     for _flag in ("mtp_detach_embedding", "mtp_detach_backbone", "mtp_detach_lm_head"):
         # The inline-JSON path drops unknown ModelConfig keys, unlike the YAML
         # loader; keep the MTP detach switches settable on both paths.

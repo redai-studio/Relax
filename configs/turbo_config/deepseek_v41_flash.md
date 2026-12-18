@@ -40,6 +40,16 @@ The script enables `RELAX_SFT_SELECTIVE_LOGITS=1`. With KV context parallelism a
 
 Set `MICRO_BATCH_SIZE` to cap the number of examples per microbatch. The default plan has one example per data rank, so a larger cap requires more examples per rank to have an effect. With `--calculate-per-token-loss`, KV partners batch similar lengths under the per-rank padded token budget. For sample-mean training, Relax uses one example per microbatch because the native head returns a single token mean for the batch. Evaluation can still batch examples.
 
+To change the number of query rows processed together, add the following entry to the existing `model` section of the YAML plan. Inline JSON accepts the same fields. The default is 256 rows. A larger tile reduces the number of attention calls, but it can use more device memory and change floating-point results. Compare both throughput and gradients on the same batches.
+
+```yaml
+model:
+  long_sequence_chunking_plan:
+    attention_query_tile: 1024
+```
+
+If Python garbage collection stalls workers during a training step, add `--manual-gc --manual-gc-interval 1` to `SFT_ARGS` in the script. The actor then runs a full collection at the start of each training step. A positive interval counts steps starting with the first. An interval of zero skips periodic collections. The final collection and the default collections around SFT evaluation still run. The example keeps automatic collection.
+
 For longer sequences, FSDPTurbo can offload recomputation inputs with `memory.recompute_plan.swap_inputs`. Relax releases the swap buffers at the end of each optimizer step. The example leaves this off.
 
 ## Checkpointing and evaluation

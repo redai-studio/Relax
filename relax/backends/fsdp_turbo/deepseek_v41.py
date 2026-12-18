@@ -98,7 +98,12 @@ def build_model(checkpoint: str, tokenizer: Any, config: Any, dtype: torch.dtype
     raw = json.loads((Path(checkpoint) / "config.json").read_text())
     options = model_options(raw, config.model.num_hidden_layers)
     model = build_deepseek_v41_model(
-        model_args=ModelArgs(**options, max_seq_len=config.data.max_seq_length, enable_long_sequence_chunking=True),
+        model_args=ModelArgs(
+            **options,
+            max_seq_len=config.data.max_seq_length,
+            enable_long_sequence_chunking=True,
+            long_sequence_chunking_plan=getattr(config.model, "long_sequence_chunking_plan", {}),
+        ),
         tokenizer=tokenizer,
         engram_storage_backend=config.model.engram_storage_backend,
         ops={k: v for k, v in asdict(config.ops).items() if v is not None},
