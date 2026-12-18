@@ -17,12 +17,34 @@ logger = get_logger(__name__)
 
 
 class TurboTrainMemorySnapshot:
-    def __init__(self, config: MemorySnapshotConfig, output_dir: str) -> None:
+    def __init__(self, config: MemorySnapshotConfig, output_dir: str, *, args=None) -> None:
         self._config = config
         self._output_dir = output_dir
         self._tracker = None
         self._active = False
         self._closed = False
+        self._recorder = None
+        if args is not None and args.record_memory_history:
+            from relax.utils.profile_utils import start_train_memory_profiler
+
+            self._recorder = start_train_memory_profiler(args)
+            self._dump_steps = args.memory_snapshot_num_steps
+            if self._recorder is not None and args.memory_recorder == "torch":
+                # Both recorders control the same process-wide allocator history.
+                self._closed = True
+                if config.enable or config.mem_info or os.environ.get("OOM_SNAPSHOT_ENABLE"):
+                    logger.warning(
+                        "Disabling Turbo snapshot window on this rank: --record-memory-history takes priority"
+                    )
+
+    def finish_rollout(self, step: int) -> None:
+        """Include work outside the Turbo window, including offload."""
+        if self._recorder is not None and self._dump_steps == step + 1:
+            self._stop_recorder()
+
+    def _stop_recorder(self) -> None:
+        recorder, self._recorder = self._recorder, None
+        recorder.stop()
 
     def start_step(self, step: int) -> None:
         """Use the absolute, zero-based rollout ID, including after resume."""
@@ -52,6 +74,12 @@ class TurboTrainMemorySnapshot:
             self._active = False
 
     def on_error(self, step: int, error: BaseException) -> None:
+        # NPU has no CUDA OOM callback. Dump even if the window never opened.
+        if self._recorder is not None:
+            try:
+                self._stop_recorder()
+            except Exception:
+                logger.warning("Failed to dump process memory history", exc_info=True)
         if self._active:
             try:
                 self._tracker.on_error(step, error)

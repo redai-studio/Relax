@@ -1,19 +1,28 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 """CPU regression tests for Turbo actor instrumentation."""
 
+import json
 import sys
-from contextlib import nullcontext
+from dataclasses import dataclass
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
+from relax.backends.fsdp_turbo import runtime_config
 from relax.backends.fsdp_turbo.memory_snapshot import TurboTrainMemorySnapshot
 from relax.backends.fsdp_turbo.profiling import TurboTrainProfiler
-from relax.backends.fsdp_turbo.runtime_config import _optimizer_checkpoint_policy
 
 
-def test_optimizer_checkpoint_policy():
+def test_runtime_config_logs_checkpoint_policy(monkeypatch):
+    monkeypatch.setitem(sys.modules, "fsdp_turbo.training.clip_grads", SimpleNamespace(clip_grad_norm=lambda: None))
+
+    @dataclass
+    class Config:
+        run = SimpleNamespace(memory_snapshot=None)
+        memory = SimpleNamespace(chunk_batch=False, recompute=False, swap_activation=False)
+        optimizer = SimpleNamespace(lr=0.01)
+
     args = SimpleNamespace(
         train_backend="fsdp_turbo",
         resource={"actor": [1, 1]},
@@ -24,28 +33,57 @@ def test_optimizer_checkpoint_policy():
         load="in",
         no_save_optim=False,
         no_load_optim=False,
+        global_batch_size=1,
+        hf_checkpoint="model",
+        num_rollout=2,
+        num_epoch=1,
+        loss_type="policy_loss",
     )
-    assert _optimizer_checkpoint_policy(args) == (True, None)
+    actor = SimpleNamespace(
+        args=args,
+        turbo=SimpleNamespace(config=Config(), model=SimpleNamespace(config=SimpleNamespace())),
+        tokenizer=SimpleNamespace(name_or_path="model"),
+        optimizer=SimpleNamespace(param_groups=[{}]),
+        lr_scheduler=None,
+        _prefetch_module=None,
+        parallel_state=SimpleNamespace(world_size=1, get_group_size=lambda _: 1),
+    )
+    messages = []
+    monkeypatch.setattr(runtime_config.logger, "info", messages.append)
+
+    def check(save, load):
+        messages.clear()
+        runtime_config.log_runtime_config(actor, 2, 0)
+        for field, expected in (("save_optim", save), ("load_optim", load)):
+            prefix = f"[fsdp_turbo] config.checkpoint.{field}="
+            [payload] = [line.removeprefix(prefix) for line in messages if line.startswith(prefix)]
+            assert json.loads(payload)["value"] is expected
+
+    check(True, True)
     args.no_load_optim = True
-    assert _optimizer_checkpoint_policy(args) == (True, False)
+    check(True, False)
     args.no_save_optim, args.no_load_optim = True, False
-    assert _optimizer_checkpoint_policy(args) == (False, None)
+    check(False, True)
     args.load, args.save_interval, args.no_save_optim = None, None, False
-    assert _optimizer_checkpoint_policy(args) == (False, False)
+    check(False, False)
     args.rotate_ckpt = True
-    assert _optimizer_checkpoint_policy(args) == (True, False)
+    check(True, False)
 
 
 def test_profiler_advances_once_per_step_and_flushes_last(monkeypatch):
     native = Mock()
-    create = Mock(return_value=nullcontext(native))
+    context = MagicMock()
+    context.__enter__.return_value = native
+    create = Mock(return_value=context)
     monkeypatch.setitem(sys.modules, "fsdp_turbo.training.profiler", SimpleNamespace(create_profiler=create))
     config = SimpleNamespace(enabled=True, ranks=None, repeat=0, output_dir="out")
     profiler = TurboTrainProfiler(config)
     profiler.start_step()
     profiler.finish_step(last_step=False)
+    context.__exit__.assert_not_called()
     profiler.start_step()
     profiler.finish_step(last_step=True)
+    context.__exit__.assert_called_once()
     profiler.start_step()
     create.assert_called_once_with(config)
     native.step.assert_called_once_with()
@@ -66,6 +104,51 @@ def test_snapshot_uses_absolute_rollout_id_and_stops_after_end(monkeypatch):
     tracker.on_step_start.assert_called_once_with()
     tracker.on_step_end.assert_called_once_with(8)
     tracker._stop_memory_history.assert_called_once_with()
+
+
+@pytest.mark.parametrize("mode", ["complete", "error", "filtered", "other_target", "dump_failure"])
+def test_snapshot_process_history_owns_selected_ranks(monkeypatch, tmp_path, mode):
+    from relax.utils import profile_utils
+
+    args = SimpleNamespace(
+        record_memory_history=True,
+        profile_target=["train_actor"] if mode == "other_target" else ["train_overall"],
+        profile_ranks=[0],
+        memory_recorder="torch",
+        memory_snapshot_dir=str(tmp_path),
+        memory_snapshot_path="snapshot.pickle",
+        memory_snapshot_num_steps=2,
+    )
+    monkeypatch.delenv("RELAX_PROFILE_RANKS", raising=False)
+    monkeypatch.delattr(profile_utils.torch._C, "_cuda_attach_out_of_memory_observer", raising=False)
+    monkeypatch.setattr(profile_utils.torch.distributed, "get_rank", lambda group: int(mode == "filtered"))
+    memory = Mock()
+    monkeypatch.setattr(profile_utils.device_utils, "get_torch_device_module", lambda: SimpleNamespace(memory=memory))
+    build = Mock()
+    monkeypatch.setitem(
+        sys.modules, "fsdp_turbo.training.memory_snapshot", SimpleNamespace(build_memory_snapshot_tracker=build)
+    )
+    snapshot = TurboTrainMemorySnapshot(SimpleNamespace(enable=True, end_step=2), "out", args=args)
+    if mode in ("error", "dump_failure"):
+        if mode == "dump_failure":
+            memory._dump_snapshot.side_effect = OSError("disk full")
+        snapshot.on_error(0, RuntimeError("before window"))
+    else:
+        snapshot.start_step(0)
+        snapshot.finish_step(0)
+        snapshot.finish_rollout(0)
+        memory._dump_snapshot.assert_not_called()
+        if mode in ("filtered", "other_target"):
+            build.return_value.on_step_end.assert_called_once_with(0)
+            memory._record_memory_history.assert_not_called()
+            return
+        snapshot.finish_rollout(1)
+    snapshot.on_error(1, RuntimeError("late error"))
+    snapshot.close()
+    build.assert_not_called()
+    memory._dump_snapshot.assert_called_once()
+    assert memory._record_memory_history.call_count == 2
+    memory._record_memory_history.assert_called_with(enabled=None)
 
 
 @pytest.mark.parametrize("stage", ["save_model", "update_weights"])

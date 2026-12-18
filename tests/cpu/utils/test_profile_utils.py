@@ -4,6 +4,7 @@ import gzip
 import json
 import sys
 from argparse import Namespace
+from pathlib import Path
 from types import ModuleType
 from unittest.mock import Mock
 
@@ -89,7 +90,7 @@ def test_train_output_dir_does_not_redirect_other_profilers(monkeypatch, tmp_pat
     assert profile_utils._get_train_trace_dir(args) == "train-only"
     snapshot = profile_utils._BaseMemoryProfiler(args)
     assert snapshot._path_dump.parent.as_posix() == "traces/run/memory_snapshot"
-    assert profile_utils._get_sglang_trace_dir(args) == "traces/run/sglang_trace"
+    assert Path(profile_utils._get_sglang_trace_dir(args)).as_posix() == "traces/run/sglang_trace"
 
 
 def _python_stack_probe_leaf(tensor):

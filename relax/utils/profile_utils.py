@@ -79,24 +79,28 @@ def _should_profile_train_rank(args) -> bool:
     )
 
 
+def start_train_memory_profiler(args):
+    """Start process-wide recording only for selected training ranks."""
+    if not (
+        args.record_memory_history and "train_overall" in args.profile_target and _should_profile_train_rank(args)
+    ):
+        return None
+    recorder = _BaseMemoryProfiler.create(args)
+    recorder.start()
+    logger.info(f"Memory profiler for overall training is enabled, dump dir: {args.memory_snapshot_dir}")
+    return recorder
+
+
 class TrainProfiler:
     def __init__(self, args):
         self.args = args
         self._torch_profiler_overall = None
-        self._memory_profiler_overall = None
 
         if args.use_pytorch_profiler and ("train_overall" in args.profile_target) and _should_profile_train_rank(args):
             self._torch_profiler_overall = _create_torch_profiler(args, name="train_overall")
             logger.info(f"PyTorch profiler for overall training is enabled, dump dir: {_get_train_trace_dir(args)}")
 
-        if (
-            args.record_memory_history
-            and ("train_overall" in args.profile_target)
-            and _should_profile_train_rank(args)
-        ):
-            self._memory_profiler_overall = _BaseMemoryProfiler.create(args)
-            self._memory_profiler_overall.start()
-            logger.info(f"Memory profiler for overall training is enabled, dump dir: {args.memory_snapshot_dir}")
+        self._memory_profiler_overall = start_train_memory_profiler(args)
 
     def on_init_end(self):
         if self._torch_profiler_overall is not None:
@@ -297,8 +301,10 @@ class _TorchMemoryProfiler(_BaseMemoryProfiler):
                 f"Memory snapshot profiling is not supported on {device_utils.get_device_name()} backend, skipping."
             )
             return
-        device_mod.memory._dump_snapshot(self._path_dump)
-        device_mod.memory._record_memory_history(enabled=None)
+        try:
+            device_mod.memory._dump_snapshot(self._path_dump)
+        finally:
+            device_mod.memory._record_memory_history(enabled=None)
 
 
 class _MemrayMemoryProfiler(_BaseMemoryProfiler):

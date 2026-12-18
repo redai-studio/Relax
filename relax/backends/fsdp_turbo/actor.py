@@ -193,7 +193,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
 
         self._turbo_profiler = TurboTrainProfiler(turbo_config.run.profile)
         self._turbo_memory_snapshot = TurboTrainMemorySnapshot(
-            turbo_config.run.memory_snapshot, turbo_config.checkpoint.output_dir
+            turbo_config.run.memory_snapshot, turbo_config.checkpoint.output_dir, args=args
         )
         self._manual_gc = None
         interval = getattr(turbo_config.run, "manual_gc_interval", 0)
@@ -460,6 +460,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             if self._manual_gc is not None:
                 self._manual_gc.start()
             self._train_rollout(rollout_id)
+            self._turbo_memory_snapshot.finish_rollout(rollout_id)
             completed = True
         except Exception as error:
             self._turbo_memory_snapshot.on_error(rollout_id, error)
