@@ -418,7 +418,8 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 default="thd",
                 help="The qkv layout for Megatron backend.",
             )
-            # Some Megatron versions exclude this TransformerConfig field from the CLI.
+            # Pinned Megatron-LM parsers exclude this TransformerConfig field from CLI generation;
+            # drop this registration once all supported CUDA/ROCm/NPU pins expose it natively.
             reset_arg(
                 parser,
                 "--disable-parameter-transpose-cache",
