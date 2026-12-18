@@ -86,7 +86,18 @@ diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py b/fsdp_
  """
 
  from __future__ import annotations
-@@ -234,20 +234,32 @@
+@@ -225,7 +225,9 @@
+     )
+     if indexer.is_candidate_source:
+         candidates = (block_ids, block_lengths)
+-    return canonical_index_order(indices).int(), index_k, candidates, (q, index_k, weights)
++    if indexer.native_indexer or indexer.quantized_indexer:
++        indices = canonical_index_order(indices)
++    return indices.int(), index_k, candidates, (q, index_k, weights)
+
+
+ def _bsnd_kv_slice(kv, start, end):
+@@ -234,20 +236,38 @@
      return rows.view(rows.shape)
 
 
@@ -109,25 +120,27 @@ diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py b/fsdp_
      """Right-align Q and raw KV at global prefix_end; kv starts at global kv_start."""
      ratio = attention.compress_ratio or 1
      compressed_length = prefix_end // ratio if compress_kv is not None else 0
--    window_start = 0
+     window_start = 0
 -    if not attention.compress_ratio:
--        window_start = max(0, prefix_end - query.size(1) - attention.window_size + 1)
--        if window_start:
++    if not attention.compress_ratio or global_length is not None:
+         window_start = max(0, prefix_end - query.size(1) - attention.window_size + 1)
+         if window_start:
 -            # The eager backend uses explicit indices into this tile's KV.
--            window_indices = (window_indices - window_start).clamp_min_(-1)
-+    window_start = max(0, prefix_end - query.size(1) - attention.window_size + 1)
-+    if window_start:
-+        window_indices = (window_indices - window_start).clamp_min_(-1)
+             window_indices = (window_indices - window_start).clamp_min_(-1)
      relative_indices = None
      if compressed_length:
          # CP top-k addresses [original KV | compressed KV]; the kernel indexes compressed KV alone.
 -        relative_indices = canonical_index_order(torch.where(topk_idxs >= 0, topk_idxs - kv.size(1), -1))
-+        # _indexer_forward has already sorted these rows. The constant offset preserves order and padding.
-+        relative_indices = torch.where(topk_idxs >= 0, topk_idxs - (global_length or kv.size(1)), -1)
++        if global_length is None:
++            # Full-KV callers may pass top-k with leading padding.
++            relative_indices = canonical_index_order(torch.where(topk_idxs >= 0, topk_idxs - kv.size(1), -1))
++        else:
++            # The CP indexer already sorted these rows before slicing the raw KV.
++            relative_indices = torch.where(topk_idxs >= 0, topk_idxs - global_length, -1)
      return indexed_sparse_attention(
          query.contiguous(),
          _bsnd_kv_slice(kv, window_start - kv_start, prefix_end - kv_start),
-@@ -262,16 +274,16 @@
+@@ -262,16 +282,18 @@
 
 
  def _tiled_indexed_attention(
@@ -143,14 +156,16 @@ diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py b/fsdp_
 -        # Share one slice of the gathered KV so only its backward expands to global length.
 -        kv_start = max(0, shard_start - attention.window_size + 1)
 -        kv = kv.narrow(1, kv_start, shard_start + length - kv_start)
-+    global_length = global_length or kv.size(1)
-+    window_start = max(0, shard_start - attention.window_size + 1)
-+    kv = kv.narrow(1, window_start - kv_start, shard_start + length - window_start)
-+    kv_start = window_start
++    # Only sharded CP supplies global_length separately from the local raw KV.
++    # Full-KV compressed attention keeps its global prefix and indices.
++    if not attention.compress_ratio or global_length is not None:
++        window_start = max(0, shard_start - attention.window_size + 1)
++        kv = kv.narrow(1, window_start - kv_start, shard_start + length - window_start)
++        kv_start = window_start
 
      def forward_tile(local_latent, local_indices, local_freqs, raw_kv, compressed_kv, compressed_indices, prefix_end):
          local_q = attention.wq_b(local_latent).unflatten(-1, (attention.n_local_heads, attention.head_dim))
-@@ -285,6 +297,7 @@
+@@ -285,6 +307,7 @@
              compressed_indices,
              prefix_end,
              kv_start=kv_start,
@@ -158,7 +173,15 @@ diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py b/fsdp_
          )
          tile = tile.clone()
          tile = apply_rotary_emb(tile, local_freqs, True)
-@@ -337,7 +350,7 @@
+@@ -330,14 +353,14 @@
+     batch, length, _ = hidden_states.shape
+     size, rank = dist.get_world_size(group), dist.get_rank(group)
+     start, total = rank * length, size * length
+-    compress_kv, index_k, topk_idxs, candidates, indexer_inputs, _ = (
++    compress_kv, index_k, topk_idxs, candidates, indexer_inputs, _, selection = (
+         state if state is not None else ContextParallelAttentionState()
+     )
+     rotary_freqs = attention.freqs_cis[start : start + length]
      query_latent = attention.q_norm(attention.wq_a(hidden_states))
      kv = attention.kv_norm(attention.wkv(hidden_states))
      kv = apply_rotary_emb(kv, rotary_freqs)
@@ -167,7 +190,49 @@ diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py b/fsdp_
      # Build only local rows, in the same order as the non-CP prefill implementation.
      end = torch.arange(start, start + length, device=hidden_states.device).unsqueeze(1)
      indices = (end - attention.window_size + 1).clamp_min(0) + torch.arange(
-@@ -395,6 +408,8 @@
+@@ -347,19 +370,28 @@
+     if attention.compress_ratio:
+         latent = attention.compressor(hidden_states, 0) if attention.is_kv_source else None
+         if attention.is_index_source:
+-            topk_idxs, index_k, candidates, indexer_inputs = _indexer_forward(
+-                attention.indexer,
+-                hidden_states,
+-                query_latent,
+-                latent,
+-                attention.freqs_cis,
+-                start,
+-                total,
+-                group,
+-                index_k,
+-                candidates,
+-                attention_mask=attention_mask,
+-            )
++            if selection is not None and selection.selected is not None:
++                topk_idxs, index_k, candidates = selection.selected
++                indexer_inputs = None
++            else:
++                # Only integer indices reach attention without an auxiliary
++                # loss. Do not save a graph that replay will never rebuild.
++                with torch.set_grad_enabled(selection is None and torch.is_grad_enabled()):
++                    topk_idxs, index_k, candidates, indexer_inputs = _indexer_forward(
++                        attention.indexer,
++                        hidden_states,
++                        query_latent,
++                        latent,
++                        attention.freqs_cis,
++                        start,
++                        total,
++                        group,
++                        index_k,
++                        candidates,
++                        attention_mask=attention_mask,
++                    )
++                if selection is not None:
++                    selection.selected = (topk_idxs, index_k, candidates)
+         if latent is not None:
+             # Index K was computed from the unrotated latent above. Clone before
+             # RoPE so autograd's saved indexer input is never modified in place.
+@@ -395,6 +427,8 @@
          indices,
          rotary_freqs,
          shard_start=start,
@@ -176,11 +241,121 @@ diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py b/fsdp_
          compress_kv=compress_kv if attention.compress_ratio else None,
          topk_idxs=topk_idxs if attention.compress_ratio else None,
      )
+diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/experts.py b/fsdp_turbo/models/deepseek/deepseek_v41/experts.py
+--- a/fsdp_turbo/models/deepseek/deepseek_v41/experts.py
++++ b/fsdp_turbo/models/deepseek/deepseek_v41/experts.py
+@@ -76,7 +76,9 @@
+     input_split = split_values[:ep_size]
+     output_splits = split_values[ep_size:]
+     # [EP, local_E] --> [E*select]
+-    global_indices = torch.repeat_interleave(expert_ids_per_ep_rank, num_global_tokens_per_local_expert.ravel())
++    global_indices = torch.repeat_interleave(
++        expert_ids_per_ep_rank, num_global_tokens_per_local_expert.ravel(), output_size=sum(output_splits)
++    )
+     return (num_tokens_per_local_expert, global_indices), (input_split, output_splits)
+
+
+@@ -124,7 +126,10 @@
+     unpermute_indices1, unpermute_indices2 = unpermute_indices
+     input_split, output_splits = split_sizes
+     hidden_states = unpermute(hidden_states, unpermute_indices2, use_eager=not fused)
++    # Both the inverse permutation and the exchange are one-to-one.
++    # Keep the projection dtype on the wire and accumulate routes in FP32.
+     hidden_states = all_to_all_single_autograd(hidden_states, input_split, output_splits, ep_group)
++    hidden_states = hidden_states.float()
+     if weights_applied:
+         hidden_states = _unpermute_preweighted(hidden_states, unpermute_indices1, top_k_weights.shape)
+     else:
+@@ -376,11 +381,11 @@
+
+         # Probabilities are already applied. Fused routing needs its paired
+         # inverse map and unit weights; eager routing can skip that multiply.
+-        # Keep return AllToAll and summation FP32 in both paths.
++        # Accumulate in FP32 after the exchange.
+         combine_weights = torch.ones_like(topk_weights, dtype=torch.float32) if fused_permute else topk_weights
+         output = alltoall_combine(
+             ep_group,
+-            expert_output.float(),
++            expert_output,
+             combine_weights,
+             unpermute_indices,
+             split_sizes,
+diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/model.py b/fsdp_turbo/models/deepseek/deepseek_v41/model.py
+--- a/fsdp_turbo/models/deepseek/deepseek_v41/model.py
++++ b/fsdp_turbo/models/deepseek/deepseek_v41/model.py
+@@ -71,6 +71,7 @@
+ from .model_args import ModelArgs as ModelArgs
+ from .runtime import (
+     ContextParallelAttentionState,
++    IndexerReplay,
+     SharedAttentionRuntime as SharedAttentionRuntime,
+     shared_attn as shared_attn,
+ )
+@@ -271,6 +272,15 @@
+             # not their output.
+             if layer_id in self.target_layer_ids:
+                 main_hiddens.append(h.mean(dim=2))
++            # Allocate before entering the checkpoint. A second forward must not
++            # replace the indices needed by a still-live backward pass.
++            if (
++                cp_group is not None
++                and self.training
++                and layer.attn.is_index_source
++                and not layer.attn.indexer_loss_coeff
++            ):
++                cp_state = cp_state._replace(selection=IndexerReplay())
+             layer_output = layer(
+                 h,
+                 start_pos,
+diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/runtime.py b/fsdp_turbo/models/deepseek/deepseek_v41/runtime.py
+--- a/fsdp_turbo/models/deepseek/deepseek_v41/runtime.py
++++ b/fsdp_turbo/models/deepseek/deepseek_v41/runtime.py
+@@ -29,6 +29,15 @@
+ ]
+
+
++class IndexerReplay:
++    """Share a single block's discrete selection with its activation-checkpoint replay."""
++
++    __slots__ = ("selected",)
++
++    def __init__(self) -> None:
++        self.selected: tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None] | None = None
++
++
+ class ContextParallelAttentionState(NamedTuple):
+     """Pass cross-layer CP tensors explicitly across activation-checkpoint boundaries.
+
+@@ -43,6 +52,7 @@
+     candidates: tuple[torch.Tensor, torch.Tensor] | None = None
+     indexer_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+     tnd_documents: TNDDocumentState | None = None
++    selection: IndexerReplay | None = None
+
+
+ _SLOTS = (
 diff --git a/fsdp_turbo/ops/lightning_indexer_v2/lightning_indexer_v2_eager.py b/fsdp_turbo/ops/lightning_indexer_v2/lightning_indexer_v2_eager.py
 --- a/fsdp_turbo/ops/lightning_indexer_v2/lightning_indexer_v2_eager.py
 +++ b/fsdp_turbo/ops/lightning_indexer_v2/lightning_indexer_v2_eager.py
-@@ -108,7 +108,9 @@
-     mask.scatter_(-1, flat_indices.long().masked_fill(~valid, num_blocks), True)
+@@ -90,7 +90,8 @@
+         -1, chosen, block_scores.gather(-1, chosen) > -torch.inf
+     )
+     lengths = keep.sum(dim=-1).reshape(batch_size * sequence_length, 1).int()
+-    block_ids = torch.arange(num_blocks, device=score.device).expand_as(keep)
++    dtype = torch.float32 if num_blocks <= 2**24 else torch.int64
++    block_ids = torch.arange(num_blocks, device=score.device, dtype=dtype).expand_as(keep)
+     indices = block_ids.masked_fill(~keep, num_blocks).sort(dim=-1).values
+     indices = indices.masked_fill(indices == num_blocks, -1).int()
+     return indices.reshape(batch_size * sequence_length, 1, num_blocks), lengths
+@@ -104,11 +105,14 @@
+     num_blocks = (key_length + block_size - 1) // block_size
+     valid = torch.arange(flat_indices.shape[-1], device=score.device) < lengths[:, None]
+     valid = valid & (flat_indices >= 0) & (flat_indices < num_blocks)
+-    mask = torch.zeros(batch_size * sequence_length, num_blocks + 1, dtype=torch.bool, device=score.device)
+-    mask.scatter_(-1, flat_indices.long().masked_fill(~valid, num_blocks), True)
++    mask = torch.zeros(batch_size * sequence_length, num_blocks + 1, dtype=torch.float32, device=score.device)
++    mask.scatter_(-1, flat_indices.long().masked_fill(~valid, num_blocks), 1.0)
++    mask = mask.bool()
      return (
          mask[:, :num_blocks]
 -        .repeat_interleave(block_size, dim=-1)[:, :key_length]
@@ -190,13 +365,13 @@ diff --git a/fsdp_turbo/ops/lightning_indexer_v2/lightning_indexer_v2_eager.py b
          .reshape(batch_size, sequence_length, key_length)
      )
 
-@@ -186,8 +188,53 @@
+@@ -186,8 +190,60 @@
              stable,
              sort_by_position,
          )
 -    score = torch.einsum("bshd,btd->bsht", query.float(), key.float())
 -    score = (score.relu_() * head_weights.float().unsqueeze(-1)).sum(dim=2)
-+    # Keep the full key axis, ranking stability and a global causal position for each query.
++    # Keep the global position of each query when splitting independent rows.
 +    # Bound both the score tensor and the device workspace used by stable argsort.
 +    if model_reference and stable and query_start is not None and sequence_length > 1024:
 +        blocks = lengths = None
@@ -219,7 +394,9 @@ diff --git a/fsdp_turbo/ops/lightning_indexer_v2/lightning_indexer_v2_eager.py b
 +                query_start=query_start + start,
 +                candidate_topk_blocks=candidate_topk_blocks,
 +                candidate_block_size=candidate_block_size,
-+                candidate_block_indices=None if blocks is None else blocks[:, start:stop].reshape(n, 1, blocks.size(-1)),
++                candidate_block_indices=(
++                    None if blocks is None else blocks[:, start:stop].reshape(n, 1, blocks.size(-1))
++                ),
 +                candidate_block_length=None if lengths is None else lengths[:, start:stop].reshape(n, 1),
 +            )
 +            picks.append(positions)
@@ -231,8 +408,13 @@ diff --git a/fsdp_turbo/ops/lightning_indexer_v2/lightning_indexer_v2_eager.py b
 +            torch.cat(chosen, dim=1).flatten(0, 1) if chosen else None,
 +            torch.cat(counts, dim=1).flatten(0, 1) if counts else None,
 +        )
++    pool_length = key.shape[1]
++    if model_reference and stable and query_start is not None and pool_length > topk:
++        # Clip only positions that are causally unreachable by every row in this query tile.
++        prefix = (query_start + sequence_length) // compress_ratio
++        key = key[:, : max(topk, (prefix + 127) // 128 * 128)]
 +    if model_reference and query_start is not None and sequence_length > 256:
-+        # Split only independent query rows. Keep all keys and the original stable ranking.
++        # Split independent query rows without changing the keys visible to each row.
 +        key_fp32 = key.float()
 +        parts = []
 +        for q, w in zip(query.split(256, dim=1), head_weights.split(256, dim=1)):
@@ -246,6 +428,59 @@ diff --git a/fsdp_turbo/ops/lightning_indexer_v2/lightning_indexer_v2_eager.py b
      visible = (
          ((torch.arange(1, sequence_length + 1, device=query.device) + (query_start or 0)) // compress_ratio)
          .unsqueeze(0)
+@@ -201,7 +257,8 @@
+         if attention_mask is None
+         else attention_mask.to(torch.bool)
+     )
+-    score = score.masked_fill(~valid_rows.unsqueeze(-1), -torch.inf)
++    if attention_mask is not None:
++        score = score.masked_fill(~valid_rows.unsqueeze(-1), -torch.inf)
+     candidates = candidate_lengths = None
+     if candidate_block_indices is not None:
+         block_mask = _candidate_mask(score, candidate_block_indices, candidate_block_length, candidate_block_size)
+@@ -214,14 +271,26 @@
+             candidate_block_size,
+             stable,
+         )
+-        candidates = candidates.masked_fill(~valid_rows.reshape(-1, 1, 1), -1)
+-        candidate_lengths = candidate_lengths.masked_fill(~valid_rows.reshape(-1, 1), 0)
++        if attention_mask is not None:
++            candidates = candidates.masked_fill(~valid_rows.reshape(-1, 1, 1), -1)
++            candidate_lengths = candidate_lengths.masked_fill(~valid_rows.reshape(-1, 1), 0)
++        if key.shape[1] < pool_length:
++            full_blocks = (pool_length + candidate_block_size - 1) // candidate_block_size
++            candidates = torch.nn.functional.pad(candidates, (0, full_blocks - candidates.size(-1)), value=-1)
+     width = min(topk, key.shape[1])
+     selected = (
+         score.argsort(dim=-1, descending=True, stable=True)[..., :width]
+         if stable
+         else score.topk(width, dim=-1, sorted=not sort_by_position).indices
+     )
++    if model_reference and stable and query_start is not None and 0 < key.shape[1] <= 2**24:
++        # Keep the original stable score ranking. Represent positions and one
++        # padding sentinel exactly in FP32 so the NPU can sort on vector cores.
++        limit = key.shape[1]
++        valid = score.gather(-1, selected) > -torch.inf
++        ordered = torch.where(valid, selected.float(), float(limit)).sort(dim=-1).values
++        indices = torch.where(ordered < limit, ordered.int() + index_offset, -1)
++        return indices, candidates, candidate_lengths
+     if sort_by_position:
+         selected = selected.sort(dim=-1).values
+     valid = (
+diff --git a/fsdp_turbo/ops/rope/rope_eager.py b/fsdp_turbo/ops/rope/rope_eager.py
+--- a/fsdp_turbo/ops/rope/rope_eager.py
++++ b/fsdp_turbo/ops/rope/rope_eager.py
+@@ -34,7 +34,9 @@
+     if inverse:
+         sin = -sin
+     if interleaved:
+-        left, right = value[..., ::2], value[..., 1::2]
++        # Backward stacks the two interleaved channels instead of scattering
++        # two strided slices into separate full-sized zero buffers.
++        left, right = value.unflatten(-1, (-1, 2)).unbind(-1)
+     else:
+         left, right = value.chunk(2, -1)
+     real = left * cos - right * sin
 diff --git a/fsdp_turbo/ops/sparse_flash_mla/sparse_flash_mla_eager.py b/fsdp_turbo/ops/sparse_flash_mla/sparse_flash_mla_eager.py
 --- a/fsdp_turbo/ops/sparse_flash_mla/sparse_flash_mla_eager.py
 +++ b/fsdp_turbo/ops/sparse_flash_mla/sparse_flash_mla_eager.py

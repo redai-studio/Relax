@@ -14,7 +14,9 @@ git -C "$FSDP_TURBO_ROOT" apply --check "$PWD/docker/npu_patch/fsdp_turbo/deepse
 git -C "$FSDP_TURBO_ROOT" apply "$PWD/docker/npu_patch/fsdp_turbo/deepseek_v41.patch"
 ```
 
-The patch defers the custom FSDP import for native FSDP. It gathers only the sliding-window boundary for raw KV when a shard covers the window. Compressed KV still uses the full group. The eager indexer tiles query rows while keeping all keys for stable ranking, and sparse attention uses flat row lookups. These changes apply only to this checkout. Keep Megatron-LM, Megatron-Bridge's `src` directory and MindSpeed on `PYTHONPATH` for the Relax argument parser.
+The patch applies only to this checkout and defers the custom FSDP import when using native FSDP. Keep Megatron-LM, Megatron-Bridge's `src` directory and MindSpeed on `PYTHONPATH` for the Relax argument parser.
+
+With KV context parallelism, each shard gathers only the sliding-window boundary for raw KV when it covers the window. Compressed KV still uses the full group. The eager indexer ranks keys stably in query tiles and skips keys that no query in a tile can see. When the indexer loss is disabled, each block reuses its own selection during activation recomputation. The MoE return exchange keeps the expert output dtype and accumulates routes in FP32.
 
 ## Run SFT
 
