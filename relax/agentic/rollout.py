@@ -33,6 +33,7 @@ from relax.agentic.pipeline.reward import RewardDomain
 from relax.agentic.pipeline.runtime import (
     RuntimeDomain,
     RuntimeGroupStream,
+    TaskCpuCleanupFailures,
     agentic_eval_concurrency_from_args,
     finish_before_cancellation,
     load_agentic_compiler_resources,
@@ -69,7 +70,7 @@ _EVAL_ENTRY_LOCK = threading.Lock()
 _RESIDENT_ASYNC_LOCK = threading.Lock()
 _RESIDENT_ASYNC_LOOP: asyncio.AbstractEventLoop | None = None
 _RESIDENT_ASYNC_THREAD: threading.Thread | None = None
-_RESIDENT_TASK_CPU_FAILURE: asyncio.Event | None = None
+_RESIDENT_TASK_CPU_FAILURE: TaskCpuCleanupFailures | None = None
 _METADATA_METRIC_SKIP = {TRACE_KEY, "id", "index", "sample_index", "group_index", "start_rollout_id", "rollout_turns"}
 logger = get_logger(__name__)
 _IDLE_HEARTBEAT_INTERVAL_S = 30.0
@@ -1270,7 +1271,7 @@ def _run_on_resident_async_loop(coro):
             )
             thread.start()
             _RESIDENT_ASYNC_LOOP = loop
-            _RESIDENT_TASK_CPU_FAILURE = asyncio.Event()
+            _RESIDENT_TASK_CPU_FAILURE = TaskCpuCleanupFailures()
             _RESIDENT_ASYNC_THREAD = thread
         elif threading.current_thread() is _RESIDENT_ASYNC_THREAD:
             raise RuntimeError("Agentic resident loop cannot synchronously wait on itself.")

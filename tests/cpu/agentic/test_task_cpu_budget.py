@@ -263,6 +263,7 @@ async def test_eval_withdraws_when_train_cannot_report_missing_receipt(failures)
         RuntimeDomain,
         RuntimeGroupError,
         RuntimeGroupStream,
+        TaskCpuCleanupFailures,
         _SessionShardBinding,
     )
 
@@ -286,7 +287,7 @@ async def test_eval_withdraws_when_train_cannot_report_missing_receipt(failures)
     shard = _SessionShardBinding(
         "shard", SimpleNamespace(release_group=SimpleNamespace(remote=AsyncMock(return_value=())))
     )
-    failure = asyncio.Event()
+    failure = TaskCpuCleanupFailures()
     args = SimpleNamespace(agentic_task_cpu_budget=4, agent_env=[], use_opd=False)
     train = RuntimeDomain(args, "train", [shard], 2, coordinator, task_cpu_failure=failure)
     evaluation = RuntimeDomain(args, "eval", [shard], 1, coordinator, task_cpu_failure=failure)
@@ -310,3 +311,100 @@ async def test_eval_withdraws_when_train_cannot_report_missing_receipt(failures)
     assert notify.await_count == min(failures + 1, 3)
     release.assert_awaited_once_with(("e",), cancelled=True)
     assert stream.task_cpu_sessions == {"t"}
+
+
+@pytest.fixture
+def cleanup_pair():
+    from relax.agentic.pipeline.runtime import (
+        RuntimeDomain,
+        RuntimeGroupStream,
+        TaskCpuCleanupFailures,
+        _SessionShardBinding,
+    )
+    from relax.agentic.session.admission_coordinator import AdmissionCoordinator
+
+    owner = object.__new__(AdmissionCoordinator.__ray_metadata__.modified_class)
+    owner._task_cpu_budget = TaskCpuBudget(4)
+    owner._task_cpu_changed = asyncio.Event()
+    coordinator = SimpleNamespace(
+        acquire_task_cpus=SimpleNamespace(remote=owner.acquire_task_cpus),
+        release_task_cpus=SimpleNamespace(remote=owner.release_task_cpus),
+        mark_task_cpus_unconfirmed=SimpleNamespace(remote=owner.mark_task_cpus_unconfirmed),
+    )
+    failure = TaskCpuCleanupFailures()
+    args = SimpleNamespace(agentic_task_cpu_budget=4, agent_env=[], use_opd=False)
+
+    def create(mode, sid):
+        handle = SimpleNamespace(
+            release_group=SimpleNamespace(remote=AsyncMock(return_value=())),
+            forget_resource_receipt=SimpleNamespace(remote=AsyncMock()),
+            trim_memory=SimpleNamespace(remote=AsyncMock()),
+            retire_first_request_metrics=SimpleNamespace(remote=AsyncMock()),
+        )
+        shard = _SessionShardBinding("shard", handle)
+        runtime = RuntimeDomain(args, mode, [shard], 1, coordinator, task_cpu_failure=failure)
+        stream = RuntimeGroupStream(
+            mode, shard, asyncio.get_running_loop().create_future(), (), task_cpu_sessions={sid}
+        )
+        return runtime, stream
+
+    return owner, create
+
+
+@pytest.mark.asyncio
+async def test_receipt_replay_clears_only_the_recovered_groups_failure(cleanup_pair):
+    from relax.agentic.pipeline import RuntimeGroupError
+
+    owner, create = cleanup_pair
+    train, t = create("train", "t")
+    evaluation, e = create("eval", "e")
+    for runtime, stream, sid in [(train, t, "t"), (evaluation, e, "e")]:
+        await owner.acquire_task_cpus(stream.group_id, {sid: 2})
+        runtime._schedule_group_cleanup(stream, drop=False)
+    await asyncio.gather(train._group_cleanup_tasks["train"], evaluation._group_cleanup_tasks["eval"])
+    assert owner._task_cpu_budget.unconfirmed == {"t", "e"}
+
+    t.shard.handle.release_group.remote.return_value = ("t",)
+    await train.shutdown()
+    assert owner._task_cpu_budget.unconfirmed == {"e"}
+    later, _ = create("eval", "next")
+    with pytest.raises(RuntimeGroupError, match="cleanup failed"):
+        await later._acquire_task_cpus("next", {"next": 1}, None)
+
+    e.shard.handle.release_group.remote.return_value = ("e",)
+    await evaluation.shutdown()
+    assert not owner._task_cpu_budget.reserved and not owner._task_cpu_budget.unconfirmed
+    assert await asyncio.wait_for(later._acquire_task_cpus("next", {"next": 4}, None), 1) == "default"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("coordinator_stalled", [False, True])
+async def test_shutdown_timeout_wakes_peer_and_keeps_unconfirmed_debit(cleanup_pair, monkeypatch, coordinator_stalled):
+    from relax.agentic.pipeline import RuntimeGroupError, runtime
+
+    monkeypatch.setattr(runtime, "_RESOURCE_CLEANUP_GRACE_S", 0.05)
+    monkeypatch.setattr(runtime, "_CLEANUP_GRACE_S", 0.05)
+    owner, create = cleanup_pair
+    train, _ = create("train", "t")
+    evaluation, e = create("eval", "e")
+    await owner.acquire_task_cpus("eval", {"e": 4})
+
+    async def stall(*args):
+        await asyncio.Event().wait()
+
+    e.shard.handle.release_group.remote.side_effect = stall
+    if coordinator_stalled:
+        monkeypatch.setattr(evaluation._admission_coordinator.mark_task_cpus_unconfirmed, "remote", stall)
+    evaluation._schedule_group_cleanup(e, drop=False)
+    async with asyncio.timeout(2):
+        waiting = asyncio.create_task(train._acquire_task_cpus("train", {"t": 1}, None))
+        while not owner._task_cpu_budget.waiting:
+            await asyncio.sleep(0)
+        with pytest.raises(RuntimeGroupError, match="unconfirmed task CPU"):
+            await evaluation.shutdown()
+        with pytest.raises(RuntimeGroupError, match="cleanup failed"):
+            await waiting
+    assert not owner._task_cpu_budget.waiting
+    assert owner._task_cpu_budget.reserved == {"e": 4}
+    if not coordinator_stalled:
+        assert owner._task_cpu_budget.unconfirmed == {"e"}
