@@ -398,8 +398,8 @@ async def test_dump_sglang_memory_snapshots_falls_back_on_conflicting_worker_rol
         assert url == "http://router-host:29000/workers"
         return {
             "workers": [
-                {"url": "http://engine0:8000@0", "worker_type": "prefill"},
-                {"url": "http://engine0:8000@1", "worker_type": "decode"},
+                {"url": "http://engine0:8000@0", "worker_type": "decode"},
+                {"url": "http://engine0:8000@1", "worker_type": "prefill"},
             ]
         }
 
@@ -408,11 +408,20 @@ async def test_dump_sglang_memory_snapshots_falls_back_on_conflicting_worker_rol
     async def fake_post(url, payload, headers=None):
         posted.append((url, headers))
 
+    # Stub a readable key so a last-write-wins implementation would actually
+    # load it (an unreadable key raises, and the resulting fallback would make
+    # this pass on the old code too) — with the stub, keying the engine as
+    # prefill sends hicache-key and the assertion below fails.
+    hicache_module = ModuleType("relax.backends.sglang.hicache_weight_namespace")
+    hicache_module.load_hicache_admin_key = lambda: "hicache-key"
+    monkeypatch.setitem(sys.modules, hicache_module.__name__, hicache_module)
+
     monkeypatch.setattr(profile_utils, "_get_sglang_worker_urls", fake_worker_urls)
     monkeypatch.setattr("relax.utils.http_utils.get", fake_get)
     monkeypatch.setattr("relax.utils.http_utils.post", fake_post)
     await profile_utils.dump_sglang_memory_snapshots(args, rollout_id=2)
-    # Not the prefill key: the conflict is resolved by refusing to pick one.
+    # Not hicache-key even though prefill is the last-seen role for the URL:
+    # the conflict is resolved by refusing to pick one.
     assert posted == [
         ("http://engine0:8000/relax_dump_memory_snapshot?rollout_id=2", {"Authorization": "Bearer rollout-key"})
     ]
