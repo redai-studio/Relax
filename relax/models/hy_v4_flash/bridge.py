@@ -1,0 +1,161 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
+"""Megatron provider for packed, text-only Hy4 SFT."""
+
+from dataclasses import dataclass
+from functools import partial
+from pathlib import Path
+from typing import Any
+
+import torch
+from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
+from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
+from megatron.bridge.models.gpt_provider import GPTModelProvider
+from megatron.core import parallel_state as ps
+from megatron.core.dist_checkpointing.mapping import ShardedTensor
+from megatron.core.enums import ModelType
+from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
+from torch import Tensor
+
+from .assets import check_base
+from .model import Stage
+from .weights import Weights
+
+
+class Hy4Model(MegatronModule):
+    model_type = ModelType.encoder_or_decoder
+    share_embeddings_and_output_weights = False
+
+    def __init__(self, config: "Hy4Provider", start: int, stop: int) -> None:
+        super().__init__(config)
+        self.pre_process = start == 0
+        self.post_process = stop == config.num_layers
+        self.input_tensor = None
+        self.ep = ps.get_expert_model_parallel_group()
+        self.dp = ps.get_data_parallel_group()
+        self.edp = ps.get_expert_data_parallel_group()
+        # No global FP32 initialization or full expert copies during construction.
+        with torch.device("meta"):
+            stage = Stage(config.hy4_text, start, stop, self.ep, self.dp)
+        device = torch.device("cuda", torch.cuda.current_device())
+        for path, module in stage.named_modules():
+            for name, param in list(module.named_parameters(recurse=False)):
+                fp32 = (
+                    name.startswith("hc_")
+                    or name in ("learnable_sink_param", "intra_group_ape")
+                    or path.endswith((".key_norm", ".key_gate_projection", ".key_value_projection"))
+                )
+                dtype = torch.float32 if fp32 else config.params_dtype
+                value = torch.nn.Parameter(torch.empty_like(param, device=device, dtype=dtype), param.requires_grad)
+                if dtype == torch.float32:
+                    mark_keep_in_fp32(value)
+                value.allreduce = getattr(param, "allreduce", True)
+                setattr(module, name, value)
+            for name, buf in list(module.named_buffers(recurse=False)):
+                if name == "e_score_correction_bias":
+                    setattr(module, name, mark_keep_in_fp32(torch.zeros_like(buf, device=device)))
+        self.stage = stage
+        Weights(Path(config.hy4_path)).bind_tables(stage)
+
+    def set_input_tensor(self, input_tensor: list[Tensor] | Tensor) -> None:
+        self.input_tensor = input_tensor[0] if isinstance(input_tensor, list) else input_tensor
+
+    def forward(self, input_ids: Tensor, packed_seq_params: Any = None, **kwargs: Any) -> Tensor:
+        if packed_seq_params is None:
+            lengths = (input_ids.numel(),)
+        else:
+            cu = packed_seq_params.cu_seqlens_q_padded_cpu
+            lengths = tuple(b - a for a, b in zip(cu, cu[1:], strict=False))
+        return self.stage(input_ids, lengths, self.input_tensor, self.config.recompute_granularity == "full")
+
+    def sharded_state_dict(self, prefix: str = "", sharded_offsets: tuple = (), metadata: dict | None = None) -> dict:
+        result = {}
+        for key, tensor in self.state_dict(keep_vars=True).items():
+            expert = ".mlp.experts." in key
+            offsets = ((0, self.ep.rank(), self.ep.size()),) if expert else ()
+            replica = self.edp.rank() if expert else self.dp.rank()
+            result[prefix + key] = ShardedTensor.from_rank_offsets(
+                prefix + key, tensor, *offsets, replica_id=(0, 0, replica)
+            )
+        return result
+
+
+@dataclass
+class Hy4Provider(GPTModelProvider):
+    hy4_path: str = ""
+    hy4_text: Any = None
+    relax_is_multimodal: bool = False
+
+    @property
+    def relax_checkpoint_base_check(self) -> partial:
+        return partial(check_base, base=Path(self.hy4_path))
+
+    def provide(
+        self, pre_process: bool | None = None, post_process: bool | None = None, vp_stage: int | None = None
+    ) -> Hy4Model:
+        if (
+            self.tensor_model_parallel_size != 1
+            or self.context_parallel_size != 1
+            or self.expert_tensor_parallel_size != 1
+        ):
+            raise ValueError("Hy4 SFT requires TP=CP=ETP=1")
+        if self.params_dtype != torch.bfloat16 or self.fp8 or self.fp16:
+            raise ValueError("Hy4 requires BF16 training")
+        if self.num_layers_in_first_pipeline_stage or self.num_layers_in_last_pipeline_stage:
+            raise ValueError("Hy4 requires evenly distributed decoder layers")
+        pp = self.pipeline_model_parallel_size
+        if vp_stage is not None or self.num_layers % pp or self.pipeline_model_parallel_layout is not None:
+            raise ValueError("Hy4 requires uniform pipeline stages without interleaving")
+        step = self.num_layers // pp
+        start = ps.get_pipeline_model_parallel_rank() * step
+        return Hy4Model(self, start, start + step)
+
+
+@MegatronModelBridge.register_bridge(
+    source="HYV4FlashForConditionalGeneration", target=Hy4Model, provider=Hy4Provider, model_type="hy_v4_flash"
+)
+class Hy4Bridge(MegatronModelBridge):
+    USE_MODEL_CONFIG_FOR_CONVERSION = False
+
+    def provider_bridge(self, hf_pretrained: Any) -> Hy4Provider:
+        cfg = hf_pretrained.config.text_config
+        return Hy4Provider(
+            hy4_text=cfg,
+            hy4_path=str(hf_pretrained.model_name_or_path),
+            num_layers=cfg.num_hidden_layers,
+            hidden_size=cfg.hidden_size,
+            num_attention_heads=cfg.num_attention_heads,
+            ffn_hidden_size=cfg.intermediate_size,
+            num_moe_experts=cfg.n_routed_experts,
+            moe_ffn_hidden_size=cfg.moe_intermediate_size,
+            moe_router_topk=cfg.num_experts_per_tok,
+            moe_token_dispatcher_type="alltoall",
+            moe_router_dtype="fp32",
+            moe_layer_freq=[int(t == "sparse") for t in cfg.mlp_layer_types],
+            vocab_size=cfg.vocab_size,
+            share_embeddings_and_output_weights=False,
+            normalization="RMSNorm",
+            layernorm_epsilon=cfg.rms_norm_eps,
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            pipeline_dtype=torch.bfloat16,
+            variable_seq_lengths=True,
+            enable_hyper_connections=True,
+            num_residual_streams=cfg.hc_mult,
+        )
+
+    def mapping_registry(self) -> MegatronMappingRegistry:
+        raise NotImplementedError("Use Hy4 stage-local safetensor import and offline DCP export")
+
+    def load_weights_hf_to_megatron(
+        self, hf_pretrained: Any, megatron_model: Any, allowed_mismatched_params: list[str] | None = None
+    ) -> list:
+        models = megatron_model if isinstance(megatron_model, list) else [megatron_model]
+        weights = Weights(Path(hf_pretrained.model_name_or_path))
+        for model in models:
+            while hasattr(model, "module"):
+                model = model.module
+            if weights.root != Path(model.config.hy4_path).resolve():
+                raise ValueError("Hy4 weights and frozen Engram tables must use the same checkpoint")
+            weights.load(model.stage, model.ep.rank(), model.ep.size())
+        return models

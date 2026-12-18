@@ -1,0 +1,145 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
+"""Hy4-flash-base text decoder with global HF layer numbers on each pipeline
+stage."""
+
+from typing import Any
+
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+from torch import Tensor, nn
+from torch.utils.checkpoint import checkpoint
+
+from .attention import Attention, Norm
+from .routing import Engram, Experts
+
+
+class HyperConnection(nn.Module):
+    def __init__(self, cfg: Any, head: bool = False) -> None:
+        super().__init__()
+        self.cfg = cfg
+        n = cfg.hc_mult
+        if head:
+            self.hc_head_fn = nn.Parameter(torch.empty(n, n * cfg.hidden_size, dtype=torch.float32))
+            self.hc_head_base = nn.Parameter(torch.zeros(n, dtype=torch.float32))
+            self.hc_head_scale = nn.Parameter(torch.ones(1, dtype=torch.float32))
+        else:
+            self.hc_pre = nn.Module()
+            self.hc_pre.hc_fn = nn.Parameter(torch.empty(2 * n, n * cfg.hidden_size, dtype=torch.float32))
+            self.hc_pre.hc_base = nn.Parameter(torch.zeros(2 * n, dtype=torch.float32))
+            self.hc_pre.hc_scale = nn.Parameter(torch.ones(2, dtype=torch.float32))
+
+    def forward(self, streams: Tensor) -> tuple[Tensor, Tensor | None]:
+        x = streams.float().flatten(1)
+        inv = torch.rsqrt(x.square().mean(-1, keepdim=True) + self.cfg.rms_norm_eps)
+        post = None
+        if hasattr(self, "hc_pre"):
+            p = self.hc_pre
+            a, b = (F.linear(x, p.hc_fn) * inv).chunk(2, -1)
+            pre_base, post_base = p.hc_base.chunk(2)
+            pre = torch.sigmoid(a * p.hc_scale[0] + pre_base)
+            post = torch.sigmoid(b * p.hc_scale[1] + post_base) * self.cfg.hc_magnitude + self.cfg.hc_eps
+        else:
+            pre = torch.sigmoid(F.linear(x, self.hc_head_fn) * inv * self.hc_head_scale + self.hc_head_base)
+        value = ((pre + self.cfg.hc_eps).unsqueeze(-1) * streams.float()).sum(1)
+        return value.to(streams.dtype), post
+
+
+class Dense(nn.Module):
+    def __init__(self, cfg: Any, shared: bool = False) -> None:
+        super().__init__()
+        h = cfg.hidden_size
+        m = cfg.moe_intermediate_size * cfg.n_shared_experts if shared else cfg.intermediate_size
+        self.gate_proj = nn.Linear(h, m, bias=False)
+        self.up_proj = nn.Linear(h, m, bias=False)
+        self.down_proj = nn.Linear(m, h, bias=False)
+        self.post_fc2_norm = nn.Identity() if shared else Norm(h, cfg.rms_norm_eps)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.post_fc2_norm(self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x)))
+
+
+class LatentMoE(nn.Module):
+    def __init__(self, cfg: Any, group: dist.ProcessGroup | None) -> None:
+        super().__init__()
+        self.cfg = cfg
+        h, d = cfg.hidden_size, cfg.routed_expert_hidden_size
+        self.gate = nn.Linear(h, cfg.n_routed_experts, bias=False)
+        self.gate.register_buffer("e_score_correction_bias", torch.zeros(cfg.n_routed_experts, dtype=torch.float32))
+        self.shared_experts = Dense(cfg, shared=True)
+        self.routed_expert_down_proj = nn.Linear(h, d, bias=False)
+        self.routed_expert_up_proj = nn.Linear(d, h, bias=False)
+        self.experts = Experts(cfg, group)
+        self.combine_output_norm = Norm(h, cfg.rms_norm_eps)
+
+    def forward(self, x: Tensor) -> Tensor:
+        scores = F.linear(x.float(), self.gate.weight.float()).sigmoid()
+        chosen = (scores + self.gate.e_score_correction_bias).topk(self.cfg.num_experts_per_tok, sorted=False).indices
+        weights = scores.gather(1, chosen)
+        weights = weights / (weights.sum(-1, keepdim=True) + 1e-20) * self.cfg.routed_scaling_factor
+        out = self.experts(self.routed_expert_down_proj(x), chosen, weights)
+        return self.combine_output_norm(self.routed_expert_up_proj(out) + self.shared_experts(x))
+
+
+class Block(nn.Module):
+    def __init__(self, cfg: Any, index: int, ep: dist.ProcessGroup | None, dp: dist.ProcessGroup | None) -> None:
+        super().__init__()
+        if index + 1 in cfg.engram_layer_ids:
+            self.engram_layer = Engram(cfg, index + 1, dp)
+        self.hc_attn_layer = HyperConnection(cfg)
+        self.hc_mlp_layer = HyperConnection(cfg)
+        self.input_layernorm = Norm(cfg.hidden_size, cfg.rms_norm_eps)
+        self.post_attention_layernorm = Norm(cfg.hidden_size, cfg.rms_norm_eps)
+        self.self_attn = Attention(cfg, index)
+        self.mlp = Dense(cfg) if cfg.mlp_layer_types[index] == "dense" else LatentMoE(cfg, ep)
+
+    def forward(self, x: Tensor, ids: Tensor, pos: Tensor, lengths: tuple[int, ...]) -> Tensor:
+        if hasattr(self, "engram_layer"):
+            x = x + self.engram_layer(x, ids, pos)
+        a, post = self.hc_attn_layer(x)
+        a = self.self_attn(self.input_layernorm(a), lengths)
+        x = (x.float() + a[:, None].float() * post[..., None]).to(x.dtype)
+        b, post = self.hc_mlp_layer(x)
+        b = self.mlp(self.post_attention_layernorm(b))
+        return (x.float() + b[:, None].float() * post[..., None]).to(x.dtype)
+
+
+class Stage(nn.Module):
+    def __init__(
+        self, cfg: Any, start: int, stop: int, ep: dist.ProcessGroup | None = None, dp: dist.ProcessGroup | None = None
+    ) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.model = nn.Module()
+        if start == 0:
+            self.model.embed_tokens = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
+        self.model.layers = nn.ModuleDict({str(i): Block(cfg, i, ep, dp) for i in range(start, stop)})
+        if stop == cfg.num_hidden_layers:
+            self.model.hc_head = HyperConnection(cfg, head=True)
+            self.model.norm = Norm(cfg.hidden_size, cfg.rms_norm_eps)
+            self.lm_head = nn.Linear(cfg.hidden_size, cfg.vocab_size, bias=False)
+
+    def forward(
+        self, ids: Tensor, lengths: tuple[int, ...], incoming: Tensor | None = None, recompute: bool = False
+    ) -> Tensor:
+        if ids.ndim != 2 or ids.size(0) != 1 or sum(lengths) != ids.numel() or any(n <= 0 for n in lengths):
+            raise ValueError("Hy4 requires one packed row with complete, positive document lengths")
+        ids = ids[0]
+        pos = torch.cat([torch.arange(n, device=ids.device) for n in lengths])
+        if hasattr(self.model, "embed_tokens"):
+            x = self.model.embed_tokens(ids)[:, None].expand(-1, self.cfg.hc_mult, -1)
+        else:
+            if incoming is None or incoming.shape != (len(ids), 1, self.cfg.hidden_size * self.cfg.hc_mult):
+                raise ValueError("Missing or malformed four-stream pipeline activation")
+            x = incoming.view(len(ids), self.cfg.hc_mult, -1)
+        for layer in self.model.layers.values():
+            if recompute and self.training:
+                x = checkpoint(layer, x, ids, pos, lengths, use_reentrant=False)
+            else:
+                x = layer(x, ids, pos, lengths)
+        if not hasattr(self, "lm_head"):
+            return x.reshape(len(ids), 1, -1).clone()
+        collapsed, _ = self.model.hc_head(x)
+        hidden = self.model.norm(collapsed)
+        return F.linear(hidden.float(), self.lm_head.weight.float()).unsqueeze(0)

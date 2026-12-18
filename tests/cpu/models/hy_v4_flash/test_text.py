@@ -1,0 +1,222 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+from safetensors.torch import save_file
+
+from relax.models.hy_v4_flash.model import Stage
+from relax.models.hy_v4_flash.routing import Engram, Experts
+from relax.models.hy_v4_flash.weights import Weights
+
+
+def config() -> SimpleNamespace:
+    return SimpleNamespace(
+        hidden_size=8,
+        vocab_size=21,
+        hc_mult=4,
+        hc_magnitude=2,
+        hc_eps=1e-6,
+        rms_norm_eps=1e-5,
+        num_hidden_layers=2,
+        mlp_layer_types=["dense", "sparse"],
+        layer_types=["sliding_attention", "deepseek_sparse_attention"],
+        rope_parameters={k: {"rope_theta": 10000} for k in ["sliding_attention", "deepseek_sparse_attention"]},
+        sliding_window=3,
+        num_attention_heads=2,
+        swa_num_attention_heads=2,
+        qk_nope_head_dim=4,
+        swa_qk_nope_head_dim=4,
+        qk_rope_head_dim=2,
+        swa_qk_rope_head_dim=2,
+        v_head_dim=4,
+        swa_v_head_dim=4,
+        q_lora_rank=4,
+        kv_lora_rank=4,
+        compressed_indexer_compress_ratio=2,
+        compressed_indexer_group_topk=2,
+        index_head_dim=4,
+        index_n_heads=2,
+        engram_layer_ids=[2],
+        engram_n_head_per_ngram=2,
+        engram_n_embed_per_ngram=4,
+        engram_max_ngram_size=3,
+        engram_layer_head_vocab_sizes={"2": [[5, 7], [11, 13]]},
+        engram_seed=0,
+        engram_pad_id=0,
+        engram_fp8_embedding=True,
+        intermediate_size=12,
+        moe_intermediate_size=4,
+        n_shared_experts=1,
+        n_routed_experts=4,
+        routed_expert_hidden_size=4,
+        swiglu_limit=10,
+        num_experts_per_tok=2,
+        routed_scaling_factor=3.998,
+    )
+
+
+def make_model() -> Stage:
+    torch.manual_seed(11)
+    model = Stage(config(), 0, 2)
+    with torch.no_grad():
+        for p in model.parameters():
+            p.uniform_(-0.4, 0.4)
+    model.model.layers["1"].engram_layer.bind(torch.arange(21), torch.randn(36, 2))
+    return model
+
+
+def test_packed_pipeline_matches_single_documents_and_recompute() -> None:
+    model = make_model()
+    ids = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]])
+    expected = torch.cat([model(d, (d.numel(),)) for d in ids.split((3, 7), dim=1)], 1)
+    y = model(ids, (3, 7), recompute=True)
+    torch.testing.assert_close(y, expected)
+    y.sum().backward()
+    block = model.model.layers["1"]
+    assert block.engram_layer.value_proj.weight.grad.abs().sum() > 0
+    assert block.self_attn.compressed_indexer.key_norm.weight.grad is None
+    assert block.self_attn.learnable_sink_param.grad.abs().sum() > 0
+    assert block.mlp.experts.down_proj.grad.abs().sum() > 0
+    head, tail = Stage(config(), 0, 1), Stage(config(), 1, 2)
+    for stage in (head, tail):
+        stage.load_state_dict({k: v for k, v in model.state_dict().items() if k in stage.state_dict()})
+    memory = block.engram_layer
+    tail.model.layers["1"].engram_layer.bind(memory.lookup, memory.table)
+    activation = head(ids, (3, 7))
+    assert activation.shape == (10, 1, 32)
+    torch.testing.assert_close(tail(ids, (3, 7), activation), y)
+    with pytest.raises(ValueError, match="document lengths"):
+        model(ids, (2, 7))
+
+
+def test_hf_stage_import(tmp_path: Path) -> None:
+    import json
+
+    source = make_model()
+    state = source.state_dict()
+    name = "model.layers.1.engram_layer."
+    state[name + "lookup_table"] = torch.arange(21)
+    state[name + "multi_head_embedding.embedding.weight"] = source.model.layers["1"].engram_layer.table
+    save_file(state, tmp_path / "weights.safetensors")
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(state, "weights.safetensors")})
+    )
+    weights = Weights(tmp_path)
+    model = Stage(config(), 0, 2)
+    weights.bind_tables(model)
+    weights.load(model)
+    assert name + "multi_head_embedding.embedding.weight" not in model.state_dict()
+    ids = torch.tensor([[2, 3, 4, 5, 6]])
+    torch.testing.assert_close(model(ids, (5,)), source(ids, (5,)))
+
+
+def _distributed(rank: int, init: str) -> None:
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=init, rank=rank, world_size=2)
+    try:
+        torch.manual_seed(12)
+        ref = Experts(config(), None)
+        for p in ref.parameters():
+            torch.nn.init.normal_(p)
+        shard = Experts(config(), dist.group.WORLD)
+        shard.load_state_dict({k: v.chunk(2)[rank] for k, v in ref.state_dict().items()})
+        # Deliberately route no tokens to rank 1, and unequal local token counts.
+        x = torch.randn(rank + 2, 4, requires_grad=True)
+        ids = torch.tensor([[0, 1]] * (rank + 2))
+        scores = torch.ones_like(ids, dtype=torch.float32)
+        expected = ref(x, ids, scores)
+        actual = shard(x, ids, scores)
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(torch.autograd.grad(actual.sum(), x)[0], torch.autograd.grad(expected.sum(), x)[0])
+        full, owner = Engram(config(), 2, None), Engram(config(), 2, dist.group.WORLD)
+        owner.load_state_dict(full.state_dict())
+        table = torch.randn(36, 2)
+        dist.broadcast(table, src=0)
+        full.bind(torch.arange(21), table)
+        owner.bind(torch.arange(21), table.chunk(2)[rank])
+        streams = torch.randn(rank + 3, 4, 8)
+        pos = torch.arange(len(streams))
+        torch.testing.assert_close(owner(streams, pos + 1, pos), full(streams, pos + 1, pos))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_two_rank_lookup_and_expert_gradients(tmp_path: Path) -> None:
+    mp.spawn(_distributed, args=((tmp_path / "dist").as_uri(),), nprocs=2)
+
+
+def test_export_restores_frozen_rows_and_rejects_different_base(tmp_path: Path) -> None:
+    import json
+
+    import torch.distributed.checkpoint as dcp
+    from safetensors.torch import load_file
+
+    from relax.models.hy_v4_flash.assets import check_base
+    from relax.models.hy_v4_flash.export import export
+
+    base = tmp_path / "base"
+    base.mkdir()
+    for name in ("config.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
+        (base / name).write_text("{}")
+    key = "model.layers.1.mlp.experts.down_proj"
+    table = "model.layers.1.engram_layer.multi_head_embedding.embedding.weight"
+    original = {key: torch.zeros(4, 2, 2), table: torch.randn(9, 2), "vit.weight": torch.randn(4, 4)}
+    save_file(original, base / "base.safetensors")
+    (base / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(original, "base.safetensors")})
+    )
+    trained = torch.randn_like(original[key])
+    ckpt = tmp_path / "iter"
+    dcp.save({"stage." + key: trained}, checkpoint_id=ckpt, no_dist=True)
+    check_base(ckpt, base, record=True)
+    export(ckpt, base, tmp_path / "out")
+    result = load_file(tmp_path / "out/base.safetensors")
+    torch.testing.assert_close(result, {**original, key: trained})
+    (base / "config.json").write_text('{"changed":true}')
+    with pytest.raises(ValueError, match="differs"):
+        export(ckpt, base, tmp_path / "bad")
+
+
+def test_hy4_base_assistant_mask() -> None:
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import WhitespaceSplit
+    from transformers import PreTrainedTokenizerFast
+
+    from relax.engine.sft.dataset.chat_template import render_with_loss_mask
+    from relax.engine.sft.dataset.sample import CanonicalMessage, CanonicalSample
+
+    backend = Tokenizer(
+        WordLevel({"?": 0, "user": 1, "reply": 2, "other": 3, "<eos>": 4, "<｜hy_Assistant{}｜>": 5}, unk_token="?")
+    )
+    backend.pre_tokenizer = WhitespaceSplit()
+    tok = PreTrainedTokenizerFast(
+        tokenizer_object=backend, unk_token="?", eos_token="<eos>", additional_special_tokens=["<｜hy_Assistant{}｜>"]
+    )
+    tok.chat_template = """{%- set no_user_assistant_token = true %}{%- set no_think_token = true %}
+    {%- set assistant_token = '<｜hy_Assistant{}｜>' %}
+    {%- set prev_ns = namespace(is_tool=false) %}
+    {%- for message in messages %}
+    {%- if message.role == 'assistant' %}
+    {{- assistant_token }}
+    {%- set content = message.content %}
+    {%- if is_training %}{{- content + eos_token }}{%- endif %}
+    {%- set prev_ns.is_tool = false %}
+    {%- else %}{{- message.content }}{%- endif %}
+    {%- endfor %}"""
+    sample = CanonicalSample(
+        [
+            CanonicalMessage("user", "user", False),
+            CanonicalMessage("assistant", "other", False),
+            CanonicalMessage("user", "user", False),
+            CanonicalMessage("assistant", "reply", True),
+        ],
+        {"source_dataset": "fixture", "row_index": 0},
+    )
+    ids, mask = render_with_loss_mask(sample, tokenizer=tok)
+    assert ids[mask.bool()].tolist() == [2, 4]
