@@ -14,8 +14,10 @@ if TYPE_CHECKING:
 
 
 def reward_func(args: Any, sample: Sample, **kwargs: Any) -> float:
-    """Score one tagged answer after reasoning, allowing a prompt-prefilled
-    <think>."""
+    """Score one tagged answer after reasoning, allowing a prompt-prefilled.
+
+    <think>.
+    """
     response = sample.response
     if response.count("</think>") != 1:
         return 0.0

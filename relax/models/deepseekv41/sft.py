@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Native DeepSeek-V4.1 SFT and generation inputs from a trusted local checkpoint."""
+"""Native DeepSeek-V4.1 SFT and generation inputs from a trusted local
+checkpoint."""
 
 from __future__ import annotations
 

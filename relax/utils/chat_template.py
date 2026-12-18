@@ -18,7 +18,8 @@ _ON_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
 def native_generation_prompt(
     tokenizer: Any, messages: list[dict], **options: Any
 ) -> tuple[str, list[int], list[int]] | None:
-    """Return display text, exact prompt IDs and image order when the checkpoint supports them."""
+    """Return display text, exact prompt IDs and image order when the
+    checkpoint supports them."""
     encoder = getattr(tokenizer, "__dict__", {}).get("relax_generation_encoder")
     if encoder is None or options.get("chat_template") is not None:
         return None
@@ -26,7 +27,8 @@ def native_generation_prompt(
 
 
 def encode_generation_ids(tokenizer: Any, messages: list[dict], **options: Any) -> list[int]:
-    """Encode a judge prompt for /generate, including models with native control-token boundaries."""
+    """Encode a judge prompt for /generate, including models with native
+    control-token boundaries."""
     native = native_generation_prompt(tokenizer, messages, **options)
     if native is not None:
         return native[1]
