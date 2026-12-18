@@ -34,9 +34,9 @@ The [plan](deepseek_v41_flash_4l.yaml) uses FSDP 32, EP 32, KV context paralleli
 
 ## Throughput options
 
-The script enables `RELAX_SFT_SELECTIVE_LOGITS=1`. With KV context parallelism, chunked loss and CPU supervision masks, the head projects only the hidden states that predict supervised tokens. A rank with no targets still participates in the loss reduction. Set `RELAX_SFT_SELECTIVE_LOGITS=0` to compare against full projection.
+The script enables `RELAX_SFT_SELECTIVE_LOGITS=1`. With KV context parallelism and chunked loss, Relax selects prediction rows from CPU supervision masks. A shard with no targets keeps one ignored row to participate in the loss reduction. Set `RELAX_SFT_SELECTIVE_LOGITS=0` to use FSDPTurbo's default chunked loss. It filters ignored rows on the device when a shard contains both valid and ignored targets. A fully ignored shard still projects all its rows.
 
-Set `MICRO_BATCH_SIZE` to cap the number of examples per microbatch. The default plan has one example per data rank, so a larger cap requires more examples per rank to have an effect. KV partners batch similar lengths under the per-rank padded token budget. Multi-example batches require `--calculate-per-token-loss` because the native head returns one token mean for the batch.
+Set `MICRO_BATCH_SIZE` to cap the number of examples per microbatch. The default plan has one example per data rank, so a larger cap requires more examples per rank to have an effect. With `--calculate-per-token-loss`, KV partners batch similar lengths under the per-rank padded token budget. For sample-mean training, Relax uses one example per microbatch because the native head returns a single token mean for the batch. Evaluation can still batch examples.
 
 For longer sequences, FSDPTurbo can offload recomputation inputs with `memory.recompute_plan.swap_inputs`. Relax releases the swap buffers at the end of each optimizer step. The example leaves this off.
 

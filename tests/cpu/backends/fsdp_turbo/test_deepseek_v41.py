@@ -8,10 +8,11 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+import torch.distributed as dist
 from safetensors.torch import save_file
 
 from relax.backends.fsdp_turbo import checkpoint
-from relax.backends.fsdp_turbo.deepseek_v41 import _prediction_rows, forward_nll
+from relax.backends.fsdp_turbo.deepseek_v41 import PAD_MULTIPLE, _prediction_rows, forward_nll
 from relax.backends.fsdp_turbo.deepseek_v41_weights import Checkpoint
 from relax.backends.fsdp_turbo.model_utils import build_turbo_model, sft_microbatch_loss, sft_microbatch_nll_stats
 from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_dp_size, validate_turbo_config
@@ -123,6 +124,30 @@ def test_deepseek_v41_token_mean_excludes_first_label_and_preserves_gradient() -
     assert model.mean.grad.item() == pytest.approx(2 / 5)
     assert metrics["token_count"] == 2
     assert sft_microbatch_nll_stats(model, data, [0], device) == (6, 2)
+
+
+def test_deepseek_v41_splits_only_sample_mean_training_before_forward(monkeypatch: pytest.MonkeyPatch) -> None:
+    from relax.backends.fsdp_turbo import actor
+
+    trainer = actor.FSDPTurboTrainRayActor.__new__(actor.FSDPTurboTrainRayActor)
+    trainer.args = SimpleNamespace(loss_type="sft", micro_batch_size=3, calculate_per_token_loss=False)
+    trainer.turbo = _NativeHead()
+    trainer.turbo.config = SimpleNamespace(distributed=SimpleNamespace(kv_allgather_parallel_size=2))
+    trainer.turbo.sft_pad_multiple = PAD_MULTIPLE
+    lengths = [4864, 5376, 6400]
+    dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    try:
+        monkeypatch.setattr(actor, "get_gloo_group", lambda: dist.group.WORLD)
+        # A scalar batch mean cannot recover the three independent sample means.
+        assert trainer._aligned_microbatches(lengths, 8192) == [[0], [1], [2]]
+        trainer.args.calculate_per_token_loss = True
+        assert trainer._aligned_microbatches(lengths, 8192) == [[0, 1], [2]]
+        trainer.args.calculate_per_token_loss = False
+        trainer.turbo.eval()
+        trainer.turbo.config.distributed.kv_allgather_parallel_size = 1
+        assert trainer._aligned_microbatches(lengths, 16384) == [[0, 1], [2]]
+    finally:
+        dist.destroy_process_group()
 
 
 def test_deepseek_v41_microbatch_shifts_each_row_and_ignores_right_padding() -> None:

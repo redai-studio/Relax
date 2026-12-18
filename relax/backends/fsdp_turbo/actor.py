@@ -458,6 +458,11 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         from .data_parallel import align_microbatches
 
         micro_batch_size = self.args.micro_batch_size if is_sft_mode(self.args) or not max_tokens else None
+        # A native scalar NLL cannot recover per-sample means. Split before
+        # alignment so no rank rejects a packed batch after the forward pass.
+        native_head = getattr(self.turbo, "forward_sft_nll", None)
+        if native_head is not None and self.turbo.training and not self.args.calculate_per_token_loss:
+            micro_batch_size = 1
         # KV partners share complete rows. Budget their local padded widths and
         # run similar lengths together to limit stragglers at expert collectives.
         if (multiple := getattr(self.turbo, "sft_pad_multiple", None)) is not None:
