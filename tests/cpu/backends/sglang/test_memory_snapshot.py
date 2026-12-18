@@ -500,6 +500,26 @@ def test_await_scheduler_dumps_returns_without_live_schedulers(monkeypatch, tmp_
     asyncio.run(memory_snapshot._await_scheduler_dumps(9))
 
 
+def test_await_scheduler_dumps_treats_failed_markers_as_final_answers(monkeypatch, tmp_path):
+    """A scheduler that already wrote its dump_failed marker — but whose live
+    marker survived (the failed→stop_recording window, or a stop that itself
+    failed) — gave its final answer: the wait must release immediately with the
+    failure count instead of burning the whole confirm budget on it."""
+    monkeypatch.setenv("RELAX_SGLANG_MEMORY_SNAPSHOT_DIR", str(tmp_path))
+    monkeypatch.setenv("RELAX_SGLANG_MEMORY_SNAPSHOT_TAG", "t")
+    stuck, healthy = "stuck-scheduler", "healthy-scheduler"
+    (tmp_path / f"dump_live_t_{stuck}").touch()
+    (tmp_path / f"dump_failed_t_{stuck}_9").touch()
+    (tmp_path / f"dump_done_t_{healthy}_9").touch()
+
+    async def scenario():
+        # Without subtracting the failed ids the stuck live marker would hold
+        # the response until the 90s budget runs out and this wait_for raises.
+        return await asyncio.wait_for(memory_snapshot._await_scheduler_dumps(9), timeout=5.0)
+
+    assert asyncio.run(scenario()) == 1
+
+
 def test_poller_reports_failed_dump_marker_when_pickle_cannot_land(monkeypatch, tmp_path):
     """A dump that cannot land (disk full, read-only dir) must surface as a
     dump_failed marker — not a done marker the route would answer with a silent
@@ -517,9 +537,12 @@ def test_poller_reports_failed_dump_marker_when_pickle_cannot_land(monkeypatch, 
         time.sleep(0.01)
     assert failed_marker.exists()
     assert not done_marker.exists()
-    assert not recorder.recording  # the poller still stopped recording
+    # The failed marker is written *before* the poller calls stop_recording,
+    # so the recording flag is only meaningful after the thread is joined —
+    # asserting it earlier races the marker→stop window and flakes.
     recorder._poller.join(timeout=5.0)
     assert not recorder._poller.is_alive()
+    assert not recorder.recording
 
 
 def test_route_endpoint_reports_failed_dumps(monkeypatch, tmp_path):

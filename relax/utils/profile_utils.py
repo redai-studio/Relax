@@ -588,6 +588,13 @@ async def dump_sglang_memory_snapshots(args, rollout_id: int) -> None:
     for url, result in zip(urls, results, strict=False):
         if isinstance(result, BaseException):
             logger.warning(f"Failed to request memory snapshot on {url}: {result}")
+        elif isinstance(result, dict) and result.get("success") is False:
+            # The route held its response for the scheduler pickles but some
+            # could not land (disk full, read-only dir): say so instead of
+            # logging an unqualified success the driver would silently drop.
+            logger.warning(
+                f"Memory snapshot dump on {url} reported {result.get('failed', '?')} failed scheduler dump(s)"
+            )
         else:
             logger.info(f"Requested memory snapshot dump on {url}")
 
@@ -632,8 +639,14 @@ async def _hicache_aware_dump_headers(
     for worker in workers:
         if not isinstance(worker, dict) or not isinstance(worker.get("url"), str):
             raise RuntimeError("invalid worker identity for the memory snapshot dump")
+        worker_type = worker.get("worker_type") or ""
         for base_url in router_worker_base_urls([worker["url"]]):
-            roles[base_url] = worker.get("worker_type") or ""
+            if roles.setdefault(base_url, worker_type) != worker_type:
+                # An engine identity split across roles is a router-level
+                # anomaly (the same base URL cannot be both prefill and
+                # decode): fail the confirmation rather than silently keying
+                # half the engines with the wrong admin credential.
+                raise RuntimeError("conflicting worker roles for the memory snapshot dump")
     if any(url not in roles for url in urls):
         raise RuntimeError("unknown worker for the memory snapshot dump")
     prefill_urls = {url for url in urls if roles[url] == "prefill"}
@@ -642,5 +655,6 @@ async def _hicache_aware_dump_headers(
     from relax.backends.sglang.admin_auth import admin_request_headers
     from relax.backends.sglang.hicache_weight_namespace import load_hicache_admin_key
 
-    prefill_headers = admin_request_headers(load_hicache_admin_key())
+    # The key file read stays off the event loop, like the rollout key above.
+    prefill_headers = admin_request_headers(await asyncio.to_thread(load_hicache_admin_key))
     return {url: (prefill_headers if url in prefill_urls else default_headers) for url in urls}

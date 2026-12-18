@@ -469,7 +469,11 @@ async def _await_scheduler_dumps(counter: int) -> int:
     marker as soon as it stops recording, right after confirming, so with
     N >= 2 schedulers a count comparison would see confirmations catch up
     with the shrinking live set and return once the first half is done —
-    while the slower half is still writing its pickle.
+    while the slower half is still writing its pickle. A ``dump_failed``
+    marker counts as a final answer too: it is written *before*
+    ``stop_recording()`` removes the live marker (and the marker survives
+    when stopping itself fails), so subtracting it keeps the wait from
+    burning the whole budget on a scheduler that already gave its answer.
     """
     tag = Envs.RELAX_SGLANG_MEMORY_SNAPSHOT_TAG
     if not tag:
@@ -477,7 +481,8 @@ async def _await_scheduler_dumps(counter: int) -> int:
     dump_dir = _default_snapshot_dir()
     deadline = time.monotonic() + _DUMP_CONFIRM_TIMEOUT_S
     while True:
-        unconfirmed = _live_recording_marker_ids(dump_dir, tag) - _dump_confirmation_ids(dump_dir, tag, counter)
+        answered = _dump_confirmation_ids(dump_dir, tag, counter) | _dump_failure_ids(dump_dir, tag, counter)
+        unconfirmed = _live_recording_marker_ids(dump_dir, tag) - answered
         if not unconfirmed:
             return len(_dump_failure_ids(dump_dir, tag, counter))
         if time.monotonic() >= deadline:

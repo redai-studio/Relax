@@ -3,6 +3,7 @@
 import asyncio
 import gzip
 import json
+import logging
 import os
 import sys
 from argparse import Namespace
@@ -376,6 +377,65 @@ async def test_dump_sglang_memory_snapshots_falls_back_when_worker_roles_unavail
         (f"{url}/relax_dump_memory_snapshot?rollout_id=2", rollout_headers)
         for url in ["http://engine0:8000", "http://engine1:8000"]
     ]
+
+
+@pytest.mark.asyncio
+async def test_dump_sglang_memory_snapshots_falls_back_on_conflicting_worker_roles(monkeypatch):
+    """Two workers resolving to the same base URL with different roles are a
+    router-level anomaly: silently keying the engines by the last-seen role
+    would send half of them the wrong admin credential, so the dump falls back
+    to the rollout admin key everywhere instead."""
+    args = _sglang_dump_args()
+    args.sglang_admin_api_key = "rollout-key"
+    args.sglang_router_ip = "router-host"
+    args.sglang_router_port = 29000
+    monkeypatch.setenv("RELAX_HICACHE_ADMIN_KEY_FILE", "/keys/hicache.key")
+
+    async def fake_worker_urls(_args):
+        return ["http://engine0:8000"]
+
+    async def fake_get(url, *get_args, **get_kwargs):
+        assert url == "http://router-host:29000/workers"
+        return {
+            "workers": [
+                {"url": "http://engine0:8000@0", "worker_type": "prefill"},
+                {"url": "http://engine0:8000@1", "worker_type": "decode"},
+            ]
+        }
+
+    posted = []
+
+    async def fake_post(url, payload, headers=None):
+        posted.append((url, headers))
+
+    monkeypatch.setattr(profile_utils, "_get_sglang_worker_urls", fake_worker_urls)
+    monkeypatch.setattr("relax.utils.http_utils.get", fake_get)
+    monkeypatch.setattr("relax.utils.http_utils.post", fake_post)
+    await profile_utils.dump_sglang_memory_snapshots(args, rollout_id=2)
+    # Not the prefill key: the conflict is resolved by refusing to pick one.
+    assert posted == [
+        ("http://engine0:8000/relax_dump_memory_snapshot?rollout_id=2", {"Authorization": "Bearer rollout-key"})
+    ]
+
+
+@pytest.mark.asyncio
+async def test_dump_sglang_memory_snapshots_warns_when_engines_report_failed_dumps(monkeypatch, caplog):
+    """The route answers success=false when a scheduler could not land its
+    pickle: the driver must say so instead of logging an unqualified success
+    the operator would never see."""
+    args = _sglang_dump_args()
+
+    async def fake_worker_urls(_args):
+        return ["http://engine0:8000"]
+
+    async def fake_post(url, payload, headers=None):
+        return {"success": False, "dump_request": 123, "failed": 2}
+
+    monkeypatch.setattr(profile_utils, "_get_sglang_worker_urls", fake_worker_urls)
+    monkeypatch.setattr("relax.utils.http_utils.post", fake_post)
+    with caplog.at_level(logging.WARNING, logger="relax.utils.profile_utils"):
+        await profile_utils.dump_sglang_memory_snapshots(args, rollout_id=2)
+    assert any("failed scheduler dump" in record.message for record in caplog.records)
 
 
 @pytest.mark.asyncio
