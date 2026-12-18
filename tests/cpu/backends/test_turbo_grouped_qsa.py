@@ -53,15 +53,17 @@ def grouped_ops(monkeypatch):
     return ops
 
 
-def test_grouped_capacity_boundary(grouped_ops):
-    grouped_ops.validate_grouped_qsa(16384, 4096, 4, 256)
-    grouped_ops.validate_grouped_qsa(16385, 4092, 4, 256)
-    with pytest.raises(ValueError, match="token_budget"):
-        grouped_ops.validate_grouped_qsa(16385, 4096, 4, 256)
-    for length, topk in ((16384, 1024), (16385, 1023)):
-        offsets = (0, length)
-        cfg = grouped_ops.layout(offsets, offsets, topk, 4, "cpu")
-        assert cfg.capacity == 4096 and not cfg.needs_capacity_check
+@pytest.mark.parametrize("length, capacity", [(1024, 256), (16384, 2112), (16385, 2112)])
+def test_grouped_capacity_boundary(grouped_ops, length, capacity):
+    for budget in (4, 2048):
+        grouped_ops.validate_grouped_qsa(length, budget, 4, 256)
+    for budget in (-4, 0, 2047, 2052, 4092, 4096):
+        with pytest.raises(ValueError, match=rf"token_budget.*2048.*{budget}"):
+            grouped_ops.validate_grouped_qsa(length, budget, 4, 256)
+
+    offsets = (0, length)
+    cfg = grouped_ops.layout(offsets, offsets, 512, 4, "cpu")
+    assert cfg.capacity == capacity and not cfg.needs_capacity_check
 
 
 @pytest.mark.parametrize("validate", [False, True])

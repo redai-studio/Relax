@@ -13,10 +13,9 @@ from torch.autograd.function import once_differentiable
 def validate_grouped_qsa(length, budget, block, head_dim):
     if block != 4 or head_dim != 256:
         raise ValueError("Grouped QSA requires block_size=4 and head_dim=256")
-    # Even the smallest group (4 rows) needs (budget / 4 + 1) * 4
-    # blocks in the worst case, capped by the sequence's KV block count.
-    if length > 16384 and budget > 4092:
-        raise ValueError("Grouped QSA requires token_budget <= 4092 for sequences longer than 16384 tokens")
+    # QsaGroupPlan reads topK from the carrier width even for a fully dense prefix.
+    if budget <= 0 or budget % block or budget > 2048:
+        raise ValueError(f"Grouped QSA requires token_budget to be a positive multiple of 4 <= 2048, got {budget}")
 
 
 @dataclass(frozen=True)
