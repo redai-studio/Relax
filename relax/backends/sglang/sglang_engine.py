@@ -2577,7 +2577,12 @@ def _compute_server_args(
                 shard_p2p_admission_reason,
             )
 
-            quant_cfg = kwargs.get("quantization") or getattr(args, "quantization_config", None)
+            quant_cfg = getattr(args, "quantization_config", None)
+            sglang_quant = kwargs.get("quantization")
+            if isinstance(sglang_quant, dict):
+                quant_cfg = sglang_quant
+            elif quant_cfg is None and sglang_quant not in (None, "fp8", "compressed-tensors"):
+                quant_cfg = sglang_quant
             if (
                 shard_p2p_admission_reason(args, quantization_config=quant_cfg) is None
                 and SHARD_P2P_LOADER not in loaders

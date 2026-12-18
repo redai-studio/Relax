@@ -12,6 +12,7 @@ import zlib
 from array import array
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import torch
@@ -42,6 +43,7 @@ __all__ = [
     "deserialize_target_regions",
     "encode_command",
     "encode_src_dst_scatters_binary",
+    "encode_target_regions_blob",
     "pack_rank_dst_chunks",
     "unpack_rank_dst_chunks",
 ]
@@ -239,24 +241,112 @@ def decode_dst_scatters_binary(b64_blob: str, dst_rank: int, param_table: Sequen
     return tuple(slots)
 
 
-def deserialize_target_regions(rollout_replies: Sequence[Mapping[str, Any]]) -> list[TargetRegionSpec]:
-    """Convert `target_regions` payloads returned by `init_endpoint` into
-    `TargetRegionSpec`s."""
-    specs: list[TargetRegionSpec] = []
-    for reply in rollout_replies:
-        rank = int(reply["rollout_rank"])
-        for raw in reply.get("target_regions", ()):
-            itemsize = int(raw.get("itemsize") or IPC_DTYPES[raw["dtype"]].itemsize)
+def encode_target_regions_blob(target_regions: Sequence[Mapping[str, Any]]) -> str:
+    """Pack a worker's `target_regions` list into a compact zlib-compressed
+    string-interned JSON blob for fast multi-node `init_endpoint` transfer."""
+    param_idx: dict[str, int] = {}
+    params_tbl: list[str] = []
+    dtype_idx: dict[str, int] = {}
+    dtypes_tbl: list[str] = []
+    rows: list[list[Any]] = []
+    for r in target_regions:
+        p = r["param"]
+        pi = param_idx.get(p)
+        if pi is None:
+            pi = len(params_tbl)
+            param_idx[p] = pi
+            params_tbl.append(p)
+        dt = r["dtype"]
+        di = dtype_idx.get(dt)
+        if di is None:
+            di = len(dtypes_tbl)
+            dtype_idx[dt] = di
+            dtypes_tbl.append(dt)
+        gs = r["global_shape"]
+        off = r["offset"]
+        sh = r["shape"]
+        rows.append(
+            [
+                pi,
+                r["hf"],
+                int(gs[0]),
+                int(gs[1]),
+                int(off[0]),
+                int(off[1]),
+                int(sh[0]),
+                int(sh[1]),
+                int(r["storage_offset"]),
+                int(r["stride"]),
+                di,
+                int(r.get("itemsize") or IPC_DTYPES[dt].itemsize),
+                int(r["nbytes"]),
+            ]
+        )
+    raw = json.dumps({"p": params_tbl, "d": dtypes_tbl, "r": rows}, separators=(",", ":")).encode("utf-8")
+    return base64.b64encode(zlib.compress(raw, level=1)).decode("ascii")
+
+
+def _decode_reply_target_regions(reply: Mapping[str, Any]) -> list[TargetRegionSpec]:
+    rank = int(reply["rollout_rank"])
+    blob = reply.get("target_regions_blob")
+    if blob:
+        payload = json.loads(zlib.decompress(base64.b64decode(blob)).decode("utf-8"))
+        params_tbl = payload["p"]
+        dtypes_tbl = payload["d"]
+        specs: list[TargetRegionSpec] = []
+        for row in payload["r"]:
+            pi, hf, g0, g1, o0, o1, s0, s1, soff, stride, di, itemsize, nbytes = row
+            dt = dtypes_tbl[di]
             specs.append(
                 TargetRegionSpec(
                     target_rank=rank,
-                    target_param=raw["param"],
-                    logical_param=raw["hf"],
-                    region=TensorRegion.from_descriptor(raw, itemsize=itemsize),
-                    dtype=raw["dtype"],
-                    nbytes=int(raw["nbytes"]),
+                    target_param=params_tbl[pi],
+                    logical_param=hf,
+                    region=TensorRegion.from_descriptor(
+                        {
+                            "global_shape": (g0, g1),
+                            "offset": (o0, o1),
+                            "shape": (s0, s1),
+                            "storage_offset": soff,
+                            "stride": stride,
+                        },
+                        itemsize=itemsize,
+                    ),
+                    dtype=dt,
+                    nbytes=nbytes,
                 )
             )
+        return specs
+    specs = []
+    for raw in reply.get("target_regions", ()):
+        itemsize = int(raw.get("itemsize") or IPC_DTYPES[raw["dtype"]].itemsize)
+        specs.append(
+            TargetRegionSpec(
+                target_rank=rank,
+                target_param=raw["param"],
+                logical_param=raw["hf"],
+                region=TensorRegion.from_descriptor(raw, itemsize=itemsize),
+                dtype=raw["dtype"],
+                nbytes=int(raw["nbytes"]),
+            )
+        )
+    return specs
+
+
+def deserialize_target_regions(rollout_replies: Sequence[Mapping[str, Any]]) -> list[TargetRegionSpec]:
+    """Convert `target_regions` or compressed `target_regions_blob` payloads
+    returned by `init_endpoint` into `TargetRegionSpec`s."""
+    has_blobs = sum(1 for r in rollout_replies if r.get("target_regions_blob"))
+    if has_blobs > 1:
+        with ThreadPoolExecutor(max_workers=min(8, len(rollout_replies))) as pool_exec:
+            chunks = list(pool_exec.map(_decode_reply_target_regions, rollout_replies))
+        specs: list[TargetRegionSpec] = []
+        for chunk in chunks:
+            specs.extend(chunk)
+        return specs
+    specs = []
+    for reply in rollout_replies:
+        specs.extend(_decode_reply_target_regions(reply))
     return specs
 
 
