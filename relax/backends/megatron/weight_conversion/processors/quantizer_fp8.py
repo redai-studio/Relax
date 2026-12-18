@@ -190,6 +190,22 @@ def _megatron_name_matches_fp8_allowlist(megatron_name: str) -> bool:
     return rest in _FP8_DECODER_LINEAR_REST
 
 
+def _is_quantizable_by_ignore_list(
+    hf_name: str,
+    ndim: int,
+    dtype: torch.dtype,
+    ignore_set: set[str] | frozenset[str],
+) -> bool:
+    if not hf_name.endswith(".weight") or ndim != 2 or dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        return False
+    module_name = _checkpoint_module_name(hf_name)
+    while module_name:
+        if module_name in ignore_set:
+            return False
+        module_name = module_name.rpartition(".")[0]
+    return True
+
+
 def should_fp8_quantize_param(
     megatron_name: str,
     hf_name: str,
@@ -206,13 +222,7 @@ def should_fp8_quantize_param(
         return False
     modules_to_not_convert = quantization_config.get("modules_to_not_convert", None)
     if modules_to_not_convert:
-        ignore_set = set(modules_to_not_convert)
-        module_name = _checkpoint_module_name(hf_name)
-        while module_name:
-            if module_name in ignore_set:
-                return False
-            module_name = module_name.rpartition(".")[0]
-        return ndim == 2 and dtype in (torch.bfloat16, torch.float16, torch.float32)
+        return _is_quantizable_by_ignore_list(hf_name, ndim, dtype, set(modules_to_not_convert))
     return _megatron_name_matches_fp8_allowlist(megatron_name)
 
 
@@ -265,20 +275,7 @@ def _checkpoint_module_name(hf_name):
 def _quantize_params_fp8_by_ignore_list(converted_named_params, modules_to_not_convert, quantize):
     quantize_named_params = []
     for name, param in converted_named_params:
-        module_name = _checkpoint_module_name(name)
-        ignored = False
-        while module_name:
-            if module_name in modules_to_not_convert:
-                ignored = True
-                break
-            module_name = module_name.rpartition(".")[0]
-        is_quantizable = (
-            name.endswith(".weight")
-            and param.dim() == 2
-            and param.dtype in (torch.bfloat16, torch.float16, torch.float32)
-            and not ignored
-        )
-        if is_quantizable:
+        if _is_quantizable_by_ignore_list(name, param.dim(), param.dtype, modules_to_not_convert):
             quantize_named_params.extend(quantize(name, param))
         else:
             quantize_named_params.append((name, param))

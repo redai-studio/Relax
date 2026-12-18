@@ -2251,6 +2251,47 @@ def test_connect_rollout_engines_admits_dp_attention_and_rejects_spec_layout(mon
         assert updater._use_shard_p2p is expected_enabled
 
 
+def test_init_shard_p2p_admission_consensus_aligns_derived_flags(monkeypatch) -> None:
+    """When any Actor rank rejects Shard P2P locally during `__init__`, all
+    ranks must agree before deriving retention and expert-routing flags."""
+    pytest.importorskip("megatron.core", reason="tensor weight updates require Megatron Core", exc_type=ImportError)
+    pytest.importorskip(
+        "sglang.srt.utils", reason="tensor weight updates require SGLang serialization", exc_type=ImportError
+    )
+    from relax.backends.megatron.weight_update import update_weight_from_tensor as uw
+    from relax.distributed.checkpoint_service.backends.shard_p2p import common as sp2p_common
+
+    monkeypatch.setattr(sp2p_common, "shard_p2p_admission_reason", lambda *_a, **_k: None)
+    monkeypatch.setattr(uw, "is_lora_enabled", lambda _a: False)
+    monkeypatch.setattr(uw.mpu, "model_parallel_is_initialized", lambda: False)
+    monkeypatch.setattr(uw.HfWeightIteratorBase, "create", lambda **_k: SimpleNamespace())
+    monkeypatch.setattr(uw, "get_gloo_group", lambda: "gloo")
+    monkeypatch.setattr(uw.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(uw.dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(uw.dist, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(
+        uw.dist,
+        "all_gather_object",
+        lambda out, obj, group=None: out.__setitem__(slice(None), [obj, "unsupported quantization_config"]),
+    )
+
+    args = SimpleNamespace(
+        use_shard_p2p_weight_sync=True,
+        use_direct_gpu_weight_sync=True,
+        colocate_expert_weight_routing=False,
+        colocate=True,
+        megatron_to_hf_mode="bridge",
+        rollout_external=False,
+        num_experts=8,
+    )
+    updater = uw.UpdateWeightFromTensor(
+        args, model=[], weights_getter=None, model_name="qwen35", quantization_config=None
+    )
+    assert updater._use_shard_p2p is False
+    assert updater.actor_weight_retention_requested is True
+    assert updater._auto_route_candidate is True
+
+
 def test_connect_rollout_engines_restores_native_sync_groups_on_reconnect_fallback(monkeypatch) -> None:
     """When Shard P2P succeeds on initial connect (retaining only TP/PP) and a
     later reconnect fails layout query, `connect_rollout_engines` must release
@@ -2608,12 +2649,20 @@ def test_perf_nic_affinity_routing_multicast_and_relay(monkeypatch, tmp_path) ->
     props = SimpleNamespace(pci_domain_id=0, pci_bus_id=0xC, pci_device_id=0)
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _d: props)
     ib_s, bus_s = str(ib), str(bus)
-    sel = lambda e: st._select_gpu_affine_rdma_devices(torch.device("cuda", 0), env=e, ib_root=ib_s, pci_root=bus_s)
+    sel = lambda e, dev=0: st._select_gpu_affine_rdma_devices(
+        torch.device("cuda", dev), env=e, ib_root=ib_s, pci_root=bus_s
+    )
     assert sel({"NCCL_IB_HCA": "mlx5_bond"}) == "mlx5_bond_0:1"
     assert sel({"NCCL_IB_HCA": "=mlx5_bond_0:2,mlx5_bond_1:2"}) == "mlx5_bond_0:2"
     assert not st._matches_nccl_ib_hca("mlx5_bond_10", "=mlx5_bond_0:2,mlx5_bond_1:2", port="2")
     assert not st._matches_nccl_ib_hca("mlx5_bond_0", "=mlx5_bond_0:2,mlx5_bond_1:2", port="1")
     assert sel({"NCCL_IB_HCA": "^mlx5_bond_0"}) is None and sel({"UCX_NET_DEVICES": "mlx5_bond_1:1"}) is None
+    # Equal-distance sibling HCAs must pick one single HCA per GPU index (no comma in NET_DEVICES)
+    (ib / "mlx5_bond_0b" / "ports" / "1").mkdir(parents=True)
+    (ib / "mlx5_bond_0b" / "ports" / "1" / "state").write_text("4: ACTIVE\n")
+    (ib / "mlx5_bond_0b" / "device").symlink_to(n0)
+    assert sel({"NCCL_IB_HCA": "mlx5_bond"}, dev=0) == "mlx5_bond_0:1"
+    assert sel({"NCCL_IB_HCA": "mlx5_bond"}, dev=1) == "mlx5_bond_0b:1"
 
     ks = ("hf", "param", "global_shape", "offset", "shape", "storage_offset", "stride", "dtype", "itemsize", "nbytes")
     v0 = ([16, 32], [0, 0], [16, 32], 0, 32, "torch.bfloat16", 2, 1024)

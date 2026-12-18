@@ -96,6 +96,19 @@ class UpdateWeightFromTensor:
                 lora_enabled=self.lora_enabled,
                 quantization_config=quantization_config,
             )
+            if dist.is_initialized():
+                # Synchronize local admission across Actor ranks before deriving
+                # `actor_weight_retention_requested`, `_route_experts`, and
+                # `_auto_route_candidate` so per-rank probe differences never
+                # diverge downstream collectives or retention checks.
+                try:
+                    gloo_group = get_gloo_group()
+                except RuntimeError:
+                    gloo_group = dist.group.WORLD
+                reasons: list[str | None] = [None] * dist.get_world_size(gloo_group)
+                dist.all_gather_object(reasons, shard_p2p_reject_reason, group=gloo_group)
+                if any(r is not None for r in reasons):
+                    shard_p2p_reject_reason = next(r for r in reasons if r is not None)
         self._use_shard_p2p = shard_p2p_reject_reason is None
         if args.use_shard_p2p_weight_sync and shard_p2p_reject_reason is not None:
             if not dist.is_initialized() or dist.get_rank() == 0:
@@ -342,9 +355,9 @@ class UpdateWeightFromTensor:
             self._shard_p2p_bound_engines = ()
             self._shard_p2p_bound_gpu_counts = ()
         if not self.use_distribute and self.rollout_engines:
-            # Synchronize local Shard P2P admission across all Actor ranks before
-            # any conditional collective (e.g. _query_receiver_layouts broadcast)
-            # so per-rank probe differences can never diverge collectives.
+            # Defensive cross-rank guard in case `_use_shard_p2p` diverged after
+            # __init__ before conditional collectives (e.g. _query_receiver_layouts
+            # or expert routing).
             sp2p_flags = [None] * dist.get_world_size(group)
             dist.all_gather_object(sp2p_flags, bool(getattr(self, "_use_shard_p2p", False)), group=group)
             if not all(sp2p_flags):
@@ -353,6 +366,9 @@ class UpdateWeightFromTensor:
                     self._shard_p2p_driver = None
                     self._shard_p2p_bound_engines = ()
                     self._shard_p2p_bound_gpu_counts = ()
+                if any(sp2p_flags):
+                    self._auto_route_candidate = False
+                    self._route_experts = False
                 if getattr(self, "_use_shard_p2p", False):
                     self._use_shard_p2p = False
                     shard_p2p_disabled = True

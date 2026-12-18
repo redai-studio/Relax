@@ -435,7 +435,12 @@ def _select_gpu_affine_rdma_devices(
     best = [(hca, port) for d, hca, port in active if d == max_depth]
     if not best or len(best) >= len(active):
         return None
-    return ",".join(f"{hca}:{port}" for hca, port in best)
+    # NIXL's UCX plugin splits `engine_config` on `,`, so a comma-joined
+    # `NET_DEVICES=a:1,b:1` silently drops every HCA after the first. Pick a
+    # single deterministic sibling HCA per GPU index to avoid truncation and
+    # spread same-bridge GPUs across equal-distance HCAs.
+    hca, port = best[(device.index or 0) % len(best)]
+    return f"{hca}:{port}"
 
 
 def build_ucx_engine_config(

@@ -522,10 +522,16 @@ def describe_target_regions_with_rejections(
                 c.endswith("lm_head.weight") for c in candidate_specs
             ):
                 if any(p_name.endswith("lm_head.weight") for p_name in params):
-                    cfg = getattr(model, "config", None) or getattr(
+                    cfg = getattr(model, "config", None)
+                    text_cfg = getattr(cfg, "text_config", None) or getattr(
                         getattr(model, "language_model", None), "config", None
                     )
-                    if cfg is None or getattr(cfg, "tie_word_embeddings", True):
+                    tie_flags = [
+                        bool(val)
+                        for c in (cfg, text_cfg)
+                        if c is not None and (val := getattr(c, "tie_word_embeddings", None)) is not None
+                    ]
+                    if not tie_flags or any(tie_flags):
                         rejected.add(hf)
             continue
         if name in aliased:

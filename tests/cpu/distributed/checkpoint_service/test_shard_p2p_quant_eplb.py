@@ -184,6 +184,36 @@ def test_quantization_admission_and_fp8_policy(monkeypatch: pytest.MonkeyPatch) 
     _, s_ue = quant_kernels.quantize_fp8_blockwise(t_small, 128, 128, use_ue8m0=True)
     assert _eq(s_ue, torch.full((1, 1), 2.0**-22, dtype=torch.float32))
 
+    # Independent spec-derived numerical checks for FP8 (FP32 scale & UE8M0) and MXFP4
+    fp8_in = torch.tensor(
+        [
+            [0.0, 224.0, 0.0, 0.0],
+            [-448.0, 112.0, 0.0, 0.0],
+            [672.0, -336.0, 640.0, -320.0],
+            [336.0, 0.0, 160.0, 0.0],
+        ],
+        dtype=torch.float32,
+    )
+    qf, sf = quant_kernels.quantize_fp8_blockwise(fp8_in, 2, 2, use_ue8m0=False)
+    assert torch.allclose(sf, torch.tensor([[1.0, 1e-10 / 448.0], [1.5, 640.0 / 448.0]]), rtol=0, atol=1e-7)
+    assert _u8(qf[:2, :2]).tolist() == [[0x00, 0x76], [0xFE, 0x6E]]
+    assert _u8(qf[:2, 2:]).tolist() == [[0x00, 0x00], [0x00, 0x00]]
+    assert _u8(qf[2:, :2]).tolist() == [[0x7E, 0xF6], [0x76, 0x00]]
+    qu, su = quant_kernels.quantize_fp8_blockwise(fp8_in, 2, 2, use_ue8m0=True)
+    assert _eq(su, torch.tensor([[1.0, 2.0**-22], [2.0, 2.0]], dtype=torch.float32))
+    assert _u8(qu[2:, 2:]).tolist() == [[0x7A, 0xF2], [0x6A, 0x00]]
+
+    mx_in = torch.zeros((3, 32), dtype=torch.float32)
+    mx_in[0, :16] = torch.tensor(
+        [0.0, -0.0, 0.25, 0.26, -0.5, 0.75, 0.76, -1.5, 2.0, -3.0, 4.0, -6.0, -0.26, 5.0, 5.01, -5.01]
+    )
+    mx_in[2, :2] = torch.tensor([12.0, -2.0])
+    mp, ms = quant_kernels.quantize_mxfp4_e2m1(mx_in)
+    assert ms.tolist() == [[127], [127], [128]]
+    assert mp[0, :8].tolist() == [0x00, 0x10, 0x19, 0xB2, 0xD4, 0xF6, 0x69, 0xF7]
+    assert mp[0, 8:].tolist() == [0] * 8 and mp[1].tolist() == [0] * 16
+    assert mp[2, 0].item() == 0xA7 and mp[2, 1:].tolist() == [0] * 15
+
 
 def test_fp8_blockwise_linear_dsv4_and_moe_e2e(monkeypatch: pytest.MonkeyPatch) -> None:
     sb = _stubs(monkeypatch)
@@ -403,8 +433,18 @@ def test_zero_fallback_tied_embeddings_and_lazy_imports(monkeypatch: pytest.Monk
     assert "model.embed_tokens.weight" in dr or "lm_head.weight" in dr
     pp0 = _mod(model=_mod(embed_tokens=sb.Emb(64, 16, 0, 1)))
     pp1 = _mod(lm_head=sb.Head(64, 16, 0, 1), config=SimpleNamespace(tie_word_embeddings=True))
+    pp1_vlm = _mod(
+        lm_head=sb.Head(64, 16, 0, 1),
+        config=SimpleNamespace(tie_word_embeddings=False, text_config=SimpleNamespace(tie_word_embeddings=True)),
+    )
+    pp1_untied = _mod(
+        lm_head=sb.Head(64, 16, 0, 1),
+        config=SimpleNamespace(tie_word_embeddings=False, text_config=SimpleNamespace(tie_word_embeddings=False)),
+    )
     assert _dtr(pp0, 0, sp, valid_tp_pairs={(0, 1)})[1] == []
     assert _dtr(pp1, 0, sp, valid_tp_pairs={(0, 1)})[1] == ["model.embed_tokens.weight"]
+    assert _dtr(pp1_vlm, 0, sp, valid_tp_pairs={(0, 1)})[1] == ["model.embed_tokens.weight"]
+    assert _dtr(pp1_untied, 0, sp, valid_tp_pairs={(0, 1)})[1] == []
     env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[4])}
     code = "import sys, relax.backends.sglang.shard_p2p_loader, relax.distributed.checkpoint_service.backends.device_direct; bad = [x for x in sys.modules if x.startswith(('relax.backends.megatron', 'megatron', 'flash_mla'))]; assert not bad, bad"
     proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
