@@ -9,8 +9,9 @@ Subject: [PATCH] fix(npu): keep Relax runtime compatibility on Qwen3.8 SGLang
  python/sglang/srt/arg_groups/fields/exec_.py      |  5 ++++-
  .../sglang/srt/utils/torch_memory_saver_adapter.py |  8 ++++----
  python/sglang/srt/managers/io_struct.py            | 12 ++++++++++++
+ .../scheduler_components/weight_updater.py         | 17 +++++++++++++----
  python/pyproject_npu.toml                          |  2 +-
- 6 files changed, 26 insertions(+), 8 deletions(-)
+ 7 files changed, 39 insertions(+), 12 deletions(-)
 
 diff --git a/python/sglang/srt/arg_groups/fields/exec_.py b/python/sglang/srt/arg_groups/fields/exec_.py
 --- a/python/sglang/srt/arg_groups/fields/exec_.py
@@ -134,6 +135,41 @@ diff --git a/python/sglang/srt/managers/io_struct.py b/python/sglang/srt/manager
          self._validate_inputs()
          self._determine_batch_size()
          if self.session_id is not None and self.session_params is not None:
+diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b/python/sglang/srt/managers/scheduler_components/weight_updater.py
+index 21c199d49b..ce40201c56 100644
+--- a/python/sglang/srt/managers/scheduler_components/weight_updater.py
++++ b/python/sglang/srt/managers/scheduler_components/weight_updater.py
+@@ -223,7 +223,15 @@ class SchedulerWeightUpdaterManager:
+         recv_req: UpdateWeightsFromDistributedReqInput,
+     ) -> Tuple[bool, str]:
+         """Update the online model parameter, fanning out to the selected runners."""
+-        if self._session is None:
++        # Relax Async drains generation before streaming BF16 buckets without
++        # begin/end. In abort mode only the tokenizer records the pause.
++        if self._session is None and not (
++            self.draft_worker is None
++            and recv_req.selector in ("target", "all")
++            and self.tp_worker.model_runner.model_config.dtype == torch.bfloat16
++            and self.tp_worker.model_runner.model_config.quantization is None
++            and self.is_fully_idle()
++        ):
+             return UpdateWeightsFromDistributedReqOutput(
+                 success=False,
+                 message="update_weights_from_distributed must run between "
+@@ -248,9 +256,10 @@ class SchedulerWeightUpdaterManager:
+                     weights, recv_req.selector
+                 )
+             if success:
+-                self._session = msgspec.structs.replace(
+-                    self._session, loaded_weights=True
+-                )
++                if self._session is not None:
++                    self._session = msgspec.structs.replace(
++                        self._session, loaded_weights=True
++                    )
+                 self.record_weight_version_after_update(recv_req.weight_version)
+                 success, message = self.flush_cache_after_weight_update(
+                     recv_req, success, message
 diff --git a/python/pyproject_npu.toml b/python/pyproject_npu.toml
 --- a/python/pyproject_npu.toml
 +++ b/python/pyproject_npu.toml
