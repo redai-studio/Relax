@@ -3,7 +3,7 @@
 
 import json
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
@@ -18,8 +18,12 @@ def test_runtime_config_logs_checkpoint_policy(monkeypatch):
     monkeypatch.setitem(sys.modules, "fsdp_turbo.training.clip_grads", SimpleNamespace(clip_grad_norm=lambda: None))
 
     @dataclass
+    class Run:
+        memory_snapshot: dict = field(default_factory=lambda: {"enable": True})
+
+    @dataclass
     class Config:
-        run = SimpleNamespace(memory_snapshot=None)
+        run: Run = field(default_factory=Run)
         memory = SimpleNamespace(chunk_batch=False, recompute=False, swap_activation=False)
         optimizer = SimpleNamespace(lr=0.01)
 
@@ -46,6 +50,7 @@ def test_runtime_config_logs_checkpoint_policy(monkeypatch):
         optimizer=SimpleNamespace(param_groups=[{}]),
         lr_scheduler=None,
         _prefetch_module=None,
+        _turbo_memory_snapshot=SimpleNamespace(window_suppressed=False),
         parallel_state=SimpleNamespace(world_size=1, get_group_size=lambda _: 1),
     )
     messages = []
@@ -54,8 +59,8 @@ def test_runtime_config_logs_checkpoint_policy(monkeypatch):
     def check(save, load):
         messages.clear()
         runtime_config.log_runtime_config(actor, 2, 0)
-        for field, expected in (("save_optim", save), ("load_optim", load)):
-            prefix = f"[fsdp_turbo] config.checkpoint.{field}="
+        for key, expected in (("save_optim", save), ("load_optim", load)):
+            prefix = f"[fsdp_turbo] config.checkpoint.{key}="
             [payload] = [line.removeprefix(prefix) for line in messages if line.startswith(prefix)]
             assert json.loads(payload)["value"] is expected
 
@@ -68,6 +73,16 @@ def test_runtime_config_logs_checkpoint_policy(monkeypatch):
     check(False, False)
     args.rotate_ckpt = True
     check(True, False)
+
+    for suppressed in (False, True):
+        actor._turbo_memory_snapshot.window_suppressed = suppressed
+        messages.clear()
+        runtime_config.log_runtime_config(actor, 2, 0)
+        prefix = "[fsdp_turbo] config.run.memory_snapshot="
+        [snapshot] = [json.loads(line.removeprefix(prefix)) for line in messages if line.startswith(prefix)]
+        assert snapshot["configured"] == {"enable": True}
+        assert snapshot["value"] == (None if suppressed else {"enable": True})
+        assert ("--record-memory-history" in snapshot["source"]) is suppressed
 
 
 def test_profiler_advances_once_per_step_and_flushes_last(monkeypatch):
@@ -106,7 +121,9 @@ def test_snapshot_uses_absolute_rollout_id_and_stops_after_end(monkeypatch):
     tracker._stop_memory_history.assert_called_once_with()
 
 
-@pytest.mark.parametrize("mode", ["complete", "error", "filtered", "other_target", "dump_failure"])
+@pytest.mark.parametrize(
+    "mode", ["complete", "error", "filtered", "other_target", "dump_failure", "expired", "early_close"]
+)
 def test_snapshot_process_history_owns_selected_ranks(monkeypatch, tmp_path, mode):
     from relax.utils import profile_utils
 
@@ -128,18 +145,28 @@ def test_snapshot_process_history_owns_selected_ranks(monkeypatch, tmp_path, mod
     monkeypatch.setitem(
         sys.modules, "fsdp_turbo.training.memory_snapshot", SimpleNamespace(build_memory_snapshot_tracker=build)
     )
-    snapshot = TurboTrainMemorySnapshot(SimpleNamespace(enable=True, end_step=2), "out", args=args)
+    first_step = 5 if mode == "expired" else 0
+    snapshot = TurboTrainMemorySnapshot(
+        SimpleNamespace(enable=True, end_step=8), "out", args=args, first_step=first_step
+    )
+    if mode == "early_close":
+        snapshot.close()
+        snapshot.close()
+        memory._dump_snapshot.assert_not_called()
+        assert memory._record_memory_history.call_count == 2
+        memory._record_memory_history.assert_called_with(enabled=None)
+        return
     if mode in ("error", "dump_failure"):
         if mode == "dump_failure":
             memory._dump_snapshot.side_effect = OSError("disk full")
         snapshot.on_error(0, RuntimeError("before window"))
     else:
-        snapshot.start_step(0)
-        snapshot.finish_step(0)
-        snapshot.finish_rollout(0)
+        snapshot.start_step(first_step)
+        snapshot.finish_step(first_step)
+        snapshot.finish_rollout(first_step)
         memory._dump_snapshot.assert_not_called()
-        if mode in ("filtered", "other_target"):
-            build.return_value.on_step_end.assert_called_once_with(0)
+        if mode in ("filtered", "other_target", "expired"):
+            build.return_value.on_step_end.assert_called_once_with(first_step)
             memory._record_memory_history.assert_not_called()
             return
         snapshot.finish_rollout(1)
@@ -151,7 +178,28 @@ def test_snapshot_process_history_owns_selected_ranks(monkeypatch, tmp_path, mod
     memory._record_memory_history.assert_called_with(enabled=None)
 
 
-@pytest.mark.parametrize("stage", ["save_model", "update_weights"])
+def test_memray_snapshot_closes_only_at_actor_shutdown(monkeypatch, tmp_path):
+
+    tracker = MagicMock()
+    monkeypatch.setitem(sys.modules, "memray", SimpleNamespace(Tracker=lambda **_: tracker))
+    monkeypatch.delenv("RELAX_PROFILE_RANKS", raising=False)
+    args = SimpleNamespace(
+        record_memory_history=True,
+        profile_target=["train_overall"],
+        memory_recorder="memray",
+        memory_snapshot_dir=str(tmp_path),
+        memory_snapshot_path="memory.bin",
+        memory_snapshot_num_steps=10,
+    )
+    snapshot = TurboTrainMemorySnapshot(SimpleNamespace(enable=True, end_step=2), "out", args=args, first_step=3)
+    snapshot.start_step(3)
+    tracker.__exit__.assert_not_called()
+    snapshot.close()
+    snapshot.close()
+    tracker.__exit__.assert_called_once()
+
+
+@pytest.mark.parametrize("stage", ["save_model", "update_weights", "dcp"])
 def test_actor_reports_snapshot_error_before_closing(monkeypatch, stage):
     from relax.backends.fsdp_turbo import actor
 
@@ -175,15 +223,22 @@ def test_actor_reports_snapshot_error_before_closing(monkeypatch, stage):
     trainer.rollout_manager = Mock()
     trainer.save_model = Mock()
     trainer.update_weights = Mock()
-    error = RuntimeError("out of memory")
+    if stage == "dcp":
+        from torch.distributed.checkpoint.api import CheckpointException
+
+        error = CheckpointException("save", {})
+        stage = "save_model"
+    else:
+        error = RuntimeError("out of memory")
     getattr(trainer, stage).side_effect = error
     monkeypatch.setattr(actor, "Timer", lambda: Mock(start_time={}))
     monkeypatch.setattr(actor, "make_current_torch_device", lambda: "cpu")
     monkeypatch.setattr(actor, "is_sft_mode", lambda _: True)
     monkeypatch.setattr(actor, "should_save_checkpoint", lambda *_: True)
     monkeypatch.setattr(actor, "dist", Mock(is_initialized=lambda: True, get_rank=lambda: 1))
-    with pytest.raises(RuntimeError, match="out of memory"):
+    with pytest.raises(type(error)) as caught:
         trainer.train(1)
+    assert caught.value is error
     tracker.on_error.assert_called_once_with(1, error)
     tracker.on_step_end.assert_not_called()
     tracker._stop_memory_history.assert_called_once_with()

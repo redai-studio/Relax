@@ -124,7 +124,10 @@ def log_runtime_config(actor: FSDPTurboTrainRayActor, scheduler_steps: int, warm
     record(
         "run.manual_gc_interval", getattr(config.run, "manual_gc_interval", 0), "Python GC interval in training steps"
     )
-    record("run.memory_snapshot", config.run.memory_snapshot, "Turbo tracker driven by complete Relax train steps")
+    if actor._turbo_memory_snapshot.window_suppressed:
+        record("run.memory_snapshot", None, "Turbo window suppressed by --record-memory-history on this rank")
+    else:
+        record("run.memory_snapshot", config.run.memory_snapshot, "Turbo tracker driven by complete Relax train steps")
     record(
         "runtime.memory_snapshot_step_unit",
         "zero-based rollout_id",

@@ -17,25 +17,25 @@ logger = get_logger(__name__)
 
 
 class TurboTrainMemorySnapshot:
-    def __init__(self, config: MemorySnapshotConfig, output_dir: str, *, args=None) -> None:
+    def __init__(self, config: MemorySnapshotConfig, output_dir: str, *, args=None, first_step: int = 0) -> None:
         self._config = config
         self._output_dir = output_dir
         self._tracker = None
         self._active = False
         self._closed = False
         self._recorder = None
+        self.window_suppressed = False
         if args is not None and args.record_memory_history:
             from relax.utils.profile_utils import start_train_memory_profiler
 
-            self._recorder = start_train_memory_profiler(args)
             self._dump_steps = args.memory_snapshot_num_steps
-            if self._recorder is not None and args.memory_recorder == "torch":
-                # Both recorders control the same process-wide allocator history.
-                self._closed = True
-                if config.enable or config.mem_info or os.environ.get("OOM_SNAPSHOT_ENABLE"):
-                    logger.warning(
-                        "Disabling Turbo snapshot window on this rank: --record-memory-history takes priority"
-                    )
+            if self._dump_steps is not None and first_step >= self._dump_steps:
+                return
+            self._recorder = start_train_memory_profiler(args)
+            self.window_suppressed = self._recorder is not None and args.memory_recorder == "torch"
+            # Both recorders control the same process-wide allocator history.
+            if self.window_suppressed and (config.enable or config.mem_info or os.environ.get("OOM_SNAPSHOT_ENABLE")):
+                logger.warning("Disabling Turbo snapshot window on this rank: --record-memory-history takes priority")
 
     def finish_rollout(self, step: int) -> None:
         """Include work outside the Turbo window, including offload."""
@@ -48,10 +48,10 @@ class TurboTrainMemorySnapshot:
 
     def start_step(self, step: int) -> None:
         """Use the absolute, zero-based rollout ID, including after resume."""
-        if self._closed:
+        if self._closed or self.window_suppressed:
             return
         if self._config.end_step is not None and step > self._config.end_step:
-            self.close()
+            self._close_window()
             return
         if not (self._config.enable or self._config.mem_info or os.environ.get("OOM_SNAPSHOT_ENABLE")):
             return
@@ -89,6 +89,15 @@ class TurboTrainMemorySnapshot:
     def close(self) -> None:
         """Stop unbounded/unfinished recording without inventing an end
         dump."""
+        if self._recorder is not None:
+            recorder, self._recorder = self._recorder, None
+            try:
+                recorder.close()
+            except Exception:
+                logger.warning("Failed to close process memory history", exc_info=True)
+        self._close_window()
+
+    def _close_window(self) -> None:
         self._closed = True
         self._active = False
         tracker = self._tracker

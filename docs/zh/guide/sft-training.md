@@ -906,6 +906,6 @@ run:
 
 显存快照按从 0 开始的 `rollout_id` 计步，覆盖训练微批、优化器更新、本步同步执行的 checkpoint 保存和权重同步，在评估前结束。后台异步写入在本步返回后发生的异常不在采集范围内。
 
-启用 `--record-memory-history` 且 `--profile-target` 包含 `train_overall` 时，命中 rank 过滤条件的 Torch 进程级记录器优先，同一 rank 的 Turbo 窗口采集在本次运行中停用。设置 `--memory-snapshot-num-steps N` 后，进程级记录器在 `rollout_id=N-1` 完成时保存快照。若训练期间提前抛出异常，记录器会在异常返回前尝试保存一次。
+启用 `--record-memory-history` 且 `--profile-target` 包含 `train_overall` 时，命中 rank 过滤条件的 Torch 进程级记录器优先，同一 rank 的 Turbo 窗口采集在本次运行中停用。设置 `--memory-snapshot-num-steps N` 后，进程级记录器在 `rollout_id=N-1` 完成时保存快照。续训起始步已越过该步时不启动进程级记录器，Turbo 窗口仍按自身配置采集。正常提前结束时仅关闭记录器，不补写定时快照。训练异常（包括 DCP 保存失败）会触发一次快照保存尝试，若 CUDA OOM 回调已保存现场，则保留该快照。
 
 AdamWSwap 的 `prefetch_states_at_backward` 建议指定唯一模块名。若匹配多个模块，actor 会告警并沿用遍历时的首个匹配项。该模块可能在反向较晚时才执行，缩短预取与计算重叠的时间。

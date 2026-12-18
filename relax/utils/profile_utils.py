@@ -261,9 +261,15 @@ class _BaseMemoryProfiler:
     def stop(self):
         raise NotImplementedError
 
+    def close(self):
+        """Release an unfinished recording without requesting a snapshot."""
+        self.stop()
+
 
 class _TorchMemoryProfiler(_BaseMemoryProfiler):
     def start(self):
+        self._active = False
+        self._dumped = False
         logger.info("Attach OOM dump memory history.")
 
         # Memory snapshot APIs are currently CUDA-specific.
@@ -282,29 +288,43 @@ class _TorchMemoryProfiler(_BaseMemoryProfiler):
             stacks="all",
         )
 
+        self._active = True
+
         def oom_observer(device, alloc, device_alloc, device_free):
+            # CUDA keeps observers registered after this recording ends.
+            if not self._active or self._dumped:
+                return
             logger.info(
                 f"Observe OOM, will dump snapshot to {self._path_dump}. ({device=} {alloc=} {device_alloc=} {device_free=}; stacktrace is as follows)"
             )
             traceback.print_stack()
-            device_mod.memory._dump_snapshot(self._path_dump)
+            try:
+                device_mod.memory._dump_snapshot(self._path_dump)
+            except Exception:
+                logger.warning("OOM snapshot failed; will retry on stop", exc_info=True)
+                return
+            self._dumped = True
             print_memory("when oom")
 
         if hasattr(torch._C, "_cuda_attach_out_of_memory_observer"):
             torch._C._cuda_attach_out_of_memory_observer(oom_observer)
 
     def stop(self):
-        logger.info(f"Dump memory snapshot to: {self._path_dump}")
-        device_mod = device_utils.get_torch_device_module()
-        if not hasattr(device_mod, "memory"):
-            logger.warning(
-                f"Memory snapshot profiling is not supported on {device_utils.get_device_name()} backend, skipping."
-            )
+        if not self._active:
             return
+        self._active = False
+        memory = device_utils.get_torch_device_module().memory
         try:
-            device_mod.memory._dump_snapshot(self._path_dump)
+            if not self._dumped:
+                logger.info(f"Dump memory snapshot to: {self._path_dump}")
+                memory._dump_snapshot(self._path_dump)
         finally:
-            device_mod.memory._record_memory_history(enabled=None)
+            memory._record_memory_history(enabled=None)
+
+    def close(self):
+        if self._active:
+            self._active = False
+            device_utils.get_torch_device_module().memory._record_memory_history(enabled=None)
 
 
 class _MemrayMemoryProfiler(_BaseMemoryProfiler):

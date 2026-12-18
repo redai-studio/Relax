@@ -192,9 +192,6 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         from .profiling import TurboTrainProfiler
 
         self._turbo_profiler = TurboTrainProfiler(turbo_config.run.profile)
-        self._turbo_memory_snapshot = TurboTrainMemorySnapshot(
-            turbo_config.run.memory_snapshot, turbo_config.checkpoint.output_dir, args=args
-        )
         self._manual_gc = None
         interval = getattr(turbo_config.run, "manual_gc_interval", 0)
         if interval:
@@ -260,6 +257,13 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             resumed_rollout_id = load_checkpoint(
                 args, self.turbo, self.optimizer, self.hf_config, self.tokenizer, self.lr_scheduler
             )
+        # A resumed run may have already passed the absolute snapshot boundary.
+        first_step = (
+            args.start_rollout_id if getattr(args, "_start_rollout_id_explicit", False) else resumed_rollout_id
+        )
+        self._turbo_memory_snapshot = TurboTrainMemorySnapshot(
+            turbo_config.run.memory_snapshot, turbo_config.checkpoint.output_dir, args=args, first_step=first_step
+        )
         if self._rank == 0:
             from .runtime_config import log_runtime_config
 
@@ -462,8 +466,10 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             self._train_rollout(rollout_id)
             self._turbo_memory_snapshot.finish_rollout(rollout_id)
             completed = True
-        except Exception as error:
-            self._turbo_memory_snapshot.on_error(rollout_id, error)
+        except BaseException as error:
+            # DCP's CheckpointException derives directly from BaseException.
+            if not isinstance(error, (KeyboardInterrupt, SystemExit)):
+                self._turbo_memory_snapshot.on_error(rollout_id, error)
             raise
         finally:
             if not completed or rollout_id + 1 == self.args.num_rollout:
