@@ -1281,12 +1281,12 @@ def test_create_nixl_agent_uses_scoped_ucx_engine_config(monkeypatch: pytest.Mon
     monkeypatch.setitem(sys.modules, "nixl._api", fake_api)
     for k in (
         "NCCL_IB_GID_INDEX",
+        "NCCL_IB_SL",
         "NCCL_IB_TC",
-        "NCCL_IB_TIMEOUT",
         "NCCL_IB_HCA",
         "UCX_IB_GID_INDEX",
+        "UCX_IB_SL",
         "UCX_IB_TRAFFIC_CLASS",
-        "UCX_IB_TIMEOUT",
         "UCX_NET_DEVICES",
     ):
         monkeypatch.delenv(k, raising=False)
@@ -2630,7 +2630,8 @@ def test_perf_nic_affinity_routing_multicast_and_relay(monkeypatch, tmp_path) ->
 
     env = {"NCCL_IB_GID_INDEX": "3", "NCCL_IB_SL": "5", "NCCL_IB_TC": "136", "NCCL_IB_TIMEOUT": "22"}
     cfg = st.build_ucx_engine_config(torch.device("cpu"), env=env)
-    assert all(k in cfg for k in ("IB_GID_INDEX=3", "IB_SL=5", "IB_TRAFFIC_CLASS=136", "IB_TIMEOUT=22"))
+    assert all(k in cfg for k in ("IB_GID_INDEX=3", "IB_SL=5", "IB_TRAFFIC_CLASS=136"))
+    assert "IB_TIMEOUT=" not in cfg
     ovr = st.build_ucx_engine_config(torch.device("cpu"), env={**env, "UCX_IB_SL": "2", "UCX_IB_TRAFFIC_CLASS": "64"})
     assert "IB_SL=" not in ovr and "IB_TRAFFIC_CLASS=" not in ovr and "IB_GID_INDEX=3" in ovr
 

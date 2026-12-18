@@ -315,7 +315,6 @@ _NCCL_TO_UCX_IB_ENV: tuple[tuple[str, str, str], ...] = (
     ("NCCL_IB_GID_INDEX", "UCX_IB_GID_INDEX", "IB_GID_INDEX"),
     ("NCCL_IB_SL", "UCX_IB_SL", "IB_SL"),
     ("NCCL_IB_TC", "UCX_IB_TRAFFIC_CLASS", "IB_TRAFFIC_CLASS"),
-    ("NCCL_IB_TIMEOUT", "UCX_IB_TIMEOUT", "IB_TIMEOUT"),
 )
 
 
@@ -453,8 +452,8 @@ def build_ucx_engine_config(
 
     - Always sets `RCACHE_ENABLE=n,CUDA_IPC_CACHE=n,TLS=^rc_gda`.
     - Inherits cluster RoCEv2/IB lossless QoS settings (`NCCL_IB_GID_INDEX`,
-      `NCCL_IB_SL`, `NCCL_IB_TC`, `NCCL_IB_TIMEOUT`) when the corresponding
-      `UCX_IB_*` variable is not explicitly set.
+      `NCCL_IB_SL`, `NCCL_IB_TC`) when the corresponding `UCX_IB_*` variable is
+      not explicitly set.
     - Binds each CUDA device to its PCIe-nearest active RDMA HCA (`NET_DEVICES`)
       when multi-NIC sysfs topology is available and `UCX_NET_DEVICES` is unset.
     """
