@@ -53,6 +53,33 @@ def test_start_skips_backends_without_memory_history_apis(monkeypatch):
     assert recorder.dump("oom") == ""
 
 
+def test_oom_observer_needs_active_usable_cuda_backend(monkeypatch, tmp_path):
+    """The CUDA observer attach initializes the CUDA runtime and raises on
+    driverless hosts (CPU CI), so it must stay skipped unless the active device
+    module really is torch.cuda *and* CUDA is usable."""
+    attached = []
+    monkeypatch.setattr(
+        memory_snapshot.torch._C, "_cuda_attach_out_of_memory_observer", attached.append, raising=False
+    )
+
+    # A non-CUDA backend (fake here, NPU in production) must never reach the CUDA observer.
+    device_memory = _FakeDeviceMemory()
+    _install_fake_device(monkeypatch, device_memory)
+    recorder = memory_snapshot.SGLangMemoryHistory(dump_dir=str(tmp_path), tag="t")
+    assert recorder.start() is True
+    recorder.stop_recording()
+    assert attached == []
+
+    # The real torch.cuda backend on a driverless host must skip the attach too.
+    monkeypatch.setattr(memory_snapshot, "get_torch_device_module", lambda: memory_snapshot.torch.cuda)
+    monkeypatch.setattr(memory_snapshot.torch.cuda.memory, "_record_memory_history", lambda **kwargs: None)
+    monkeypatch.setattr(memory_snapshot.torch.cuda, "is_available", lambda: False)
+    recorder = memory_snapshot.SGLangMemoryHistory(dump_dir=str(tmp_path), tag="t")
+    assert recorder.start() is True
+    recorder.stop_recording()
+    assert attached == []
+
+
 def test_start_records_history_and_dumps_to_tagged_file(monkeypatch, tmp_path):
     device_memory = _FakeDeviceMemory()
     _install_fake_device(monkeypatch, device_memory)

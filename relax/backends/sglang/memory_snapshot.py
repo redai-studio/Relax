@@ -190,7 +190,16 @@ class SGLangMemoryHistory:
             )
             self.dump("oom")
 
-        if hasattr(torch._C, "_cuda_attach_out_of_memory_observer"):
+        # The attach call initializes the CUDA runtime and raises on hosts without a usable
+        # CUDA device (CPU CI, CPU-only nodes running a CUDA-built torch), and the observer
+        # only serves the CUDA allocator in the first place: attach only when the active
+        # device backend really is torch.cuda and CUDA is usable. NPU has no C-level OOM
+        # observer either way (crash-path dumps are its only backstop).
+        if (
+            self._device_memory is getattr(torch.cuda, "memory", None)
+            and torch.cuda.is_available()
+            and hasattr(torch._C, "_cuda_attach_out_of_memory_observer")
+        ):
             torch._C._cuda_attach_out_of_memory_observer(oom_observer)
 
     def _poll_dump_requests(self) -> None:

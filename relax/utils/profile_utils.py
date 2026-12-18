@@ -315,7 +315,16 @@ class _TorchMemoryProfiler(_BaseMemoryProfiler):
             device_mod.memory._dump_snapshot(path)
             print_memory("when oom")
 
-        if hasattr(torch._C, "_cuda_attach_out_of_memory_observer"):
+        # The attach call initializes the CUDA runtime and raises on hosts without a usable
+        # CUDA device (CPU CI, CPU-only nodes running a CUDA-built torch), and it only
+        # serves the CUDA allocator: attach only when the active device backend really
+        # is torch.cuda and CUDA is usable. Other backends (NPU) have no C-level OOM
+        # observer and rely on the crash-path dump instead.
+        if (
+            device_mod is torch.cuda
+            and torch.cuda.is_available()
+            and hasattr(torch._C, "_cuda_attach_out_of_memory_observer")
+        ):
             torch._C._cuda_attach_out_of_memory_observer(oom_observer)
 
     def stop(self):

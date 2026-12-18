@@ -171,6 +171,37 @@ def test_torch_memory_profiler_dumps_filename_grouped_by_step(monkeypatch, tmp_p
     assert {"enabled": None} in device_memory.record_calls
 
 
+def test_torch_memory_profiler_oom_observer_needs_active_usable_cuda_backend(monkeypatch, tmp_path):
+    """The CUDA observer attach initializes the CUDA runtime and raises on
+    driverless hosts (CPU CI), so it must stay skipped unless the active device
+    module really is torch.cuda *and* CUDA is usable."""
+    attached = []
+    monkeypatch.setattr(profile_utils.torch._C, "_cuda_attach_out_of_memory_observer", attached.append, raising=False)
+    monkeypatch.setattr(
+        profile_utils.device_utils, "get_torch_device_module", lambda: SimpleNamespace(memory=_FakeDeviceMemory())
+    )
+    monkeypatch.setattr(profile_utils.torch.distributed, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(profile_utils.torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setitem(sys.modules, "megatron.core", None)
+    args = Namespace(
+        memory_snapshot_dir=str(tmp_path),
+        memory_snapshot_path="snapshot.pickle",
+        tb_experiment_name="observer-guard",
+    )
+
+    profiler = profile_utils._TorchMemoryProfiler(args)
+    profiler.start()
+    assert attached == []
+
+    # The real torch.cuda backend on a driverless host must skip the attach too.
+    monkeypatch.setattr(profile_utils.device_utils, "get_torch_device_module", lambda: profile_utils.torch.cuda)
+    monkeypatch.setattr(profile_utils.torch.cuda.memory, "_record_memory_history", lambda **kwargs: None)
+    monkeypatch.setattr(profile_utils.torch.cuda, "is_available", lambda: False)
+    profiler = profile_utils._TorchMemoryProfiler(args)
+    profiler.start()
+    assert attached == []
+
+
 @pytest.mark.asyncio
 async def test_dump_sglang_memory_snapshots_fans_out_to_all_engines(monkeypatch):
     args = _sglang_dump_args()
