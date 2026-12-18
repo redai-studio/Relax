@@ -1,10 +1,17 @@
-# DeepSeek V4.1 Flash SFT on two 910C hosts
+# DeepSeek V4.1 Flash SFT on 910C
 
-The [training script](../../scripts/training/sft/run-deepseek-v4.1-flash-sft-fsdp-turbo-32xnpu.sh) reads the native 1214 multimodal checkpoint. It trains decoder layers 0–3 with all 384 routed experts, keeps the full vision tower and disables MTP. Layers 0–1 use sliding windows, layer 2 produces compressed KV and index entries, and layer 3 reuses them. The vision tower, aligner, image markers, router, indexer and host Engram embedding table stay frozen.
+Choose the recipe by the number of logical devices exposed to Ray. Each host has eight physical 910C cards and exposes 16 logical devices.
+
+| Recipe                                                                                                                                | Hosts | Cards | Logical devices | Sequence limit | Global batch | Steps |
+| ------------------------------------------------------------------------------------------------------------------------------------- | ----: | ----: | --------------: | -------------: | -----------: | ----: |
+| [First four layers](../../scripts/training/sft/run-deepseek-v4.1-flash-sft-fsdp-turbo-32xnpu.sh) · [YAML](deepseek_v41_flash_4l.yaml) |     2 |    16 |              32 |          8,192 |           16 |    14 |
+| [All 40 layers](../../scripts/training/sft/run-deepseek-v4.1-flash-sft-fsdp-turbo-256xnpu.sh) · [YAML](deepseek_v41_flash_40l.yaml)   |    16 |   128 |             256 |         32,768 |          512 |    50 |
+
+Both recipes use the 1214 multimodal checkpoint, all 384 routed experts and the complete vision tower. They disable MTP and freeze the vision tower, aligner, image markers, router, indexer and host Engram embedding table. The four-layer run covers layers 0–3. Layers 0–1 use sliding windows, layer 2 produces compressed KV and index entries, and layer 3 reuses them.
 
 ## Prepare FSDPTurbo
 
-Use the Torch 2.13 and Transformers 5.19 environment from [Dockerfile.npu_turbo](../../docker/Dockerfile.npu_turbo). The image's default FSDPTurbo revision predates this adapter. From the Relax root, prepare a separate checkout on a shared filesystem mounted at the same path on both hosts.
+Use the Torch 2.13 and Transformers 5.19 environment from [Dockerfile.npu_turbo](../../docker/Dockerfile.npu_turbo). The image's default FSDPTurbo revision predates this adapter. From the Relax root, prepare a separate checkout on a shared filesystem mounted at the same path on all hosts.
 
 ```bash
 export FSDP_TURBO_ROOT="$PWD/../FSDPTurbo-v41"
@@ -20,13 +27,38 @@ With KV context parallelism, each shard gathers only the sliding-window boundary
 
 ## Run SFT
 
-Start with an existing Ray cluster exposing 16 logical NPUs per host. Both hosts need the same absolute paths for Relax, FSDPTurbo, the checkpoint and the dataset. Set `HF_CHECKPOINT` to the original directory containing the composite `config.json`, tokenizer, native encoding files and indexed safetensors. Set `DATA_PATH` to a JSONL or Parquet file with `messages` and `images`. Relax uses the native 1214 template and supervision mask. The loader reads local rows from FP8 weights, packed FP4 experts and the host Engram table without creating a converted checkpoint.
+Use a dedicated, idle Ray cluster with 16 logical NPUs per host. Run the following commands once on the Ray head from the Relax root. All workers need the same absolute paths for the two checkouts, the checkpoint and the data. Keep the composite `config.json`, tokenizer, native encoding files, vision weights, Engram tables and indexed safetensors together. The examples take a JSONL or Parquet file with `messages` and `images` and use the native 1214 supervision mask.
 
 ```bash
 export HF_CHECKPOINT="$(realpath "${MODEL_DIR:?Set MODEL_DIR to the 1214 checkpoint directory}")"
 export DATA_PATH="$(realpath "${SFT_FILE:?Set SFT_FILE to the training file}")"
-export GLOO_SOCKET_IFNAME="${TRAIN_INTERFACE:?Set TRAIN_INTERFACE to the inter-host interface on both nodes}"
+export GLOO_SOCKET_IFNAME="${TRAIN_INTERFACE:?Set TRAIN_INTERFACE to the shared inter-host interface}"
 export RAY_JOB_ADDRESS="http://${MASTER_ADDR:?Set MASTER_ADDR to the Ray head address}:8265"
+```
+
+### Full model on 256 logical devices
+
+Use a single supernode and the BF16 multimodal checkpoint for the 50-step benchmark. Keep the original frozen Engram tables and their scales. Start from the initial weights with the supplied YAML and no checkpoint I/O. The script sets up the Ray job environment and skips cluster cleanup. `DRY_RUN=1` prints the training command without contacting Ray.
+
+```bash
+unset SAVE_DIR TURBO_CONFIG RAY_NO_WAIT
+export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1
+script=scripts/training/sft/run-deepseek-v4.1-flash-sft-fsdp-turbo-256xnpu.sh
+DRY_RUN=1 bash "$script"
+bash "$script"
+```
+
+The [40-layer plan](deepseek_v41_flash_40l.yaml) uses TP 1, KV CP 4, FSDP 64, EP 32, expert FSDP 8 and vocabulary parallelism 128. Four ranks share each example. The 64 data groups process eight examples each per optimizer step with a microbatch of one. The 8,192-token budget per rank covers a 32,768-token example. The run uses AdamWSwap, a 1,000-step cosine schedule, seed 1234, shuffled data, two in-flight SFT steps, manual GC every step and 1,024-row attention tiles. It prefetches one layer of parameters in each direction and offloads recomputation inputs. The PR patch uses eager sparse attention and eager mHC premix.
+
+For a quick check, set `NUM_STEPS=3`. For a throughput comparison, keep the same input file and seed, discard the warm-up step and divide the sum of `perf/actor_train_tokens` by the sum of `perf/actor_train_time` over steps 2–50. Use the sum of `perf/train_time` and `perf/train_wait_time` for throughput including waits. Divide by 128 for per-card rates.
+
+For a separate run with checkpoints, set `SAVE_DIR` to shared storage and use a distinct `EXP_NAME`. The script saves every 25 steps by default, keeps two checkpoints and resumes from `$SAVE_DIR/$EXP_NAME` when its completion marker exists. Set `USE_CLEARML=1` to enable ClearML and the metrics service. Keep these options off to repeat the benchmark.
+
+### First four layers on 32 logical devices
+
+The four-layer run accepts the original quantized 1214 checkpoint. The loader reads local rows from FP8 weights, packed FP4 experts and the host Engram table without converting the entire checkpoint.
+
+```bash
 script=scripts/training/sft/run-deepseek-v4.1-flash-sft-fsdp-turbo-32xnpu.sh
 DRY_RUN=1 bash "$script"
 RAY_NO_WAIT=1 bash "$script"
@@ -34,7 +66,7 @@ RAY_NO_WAIT=1 bash "$script"
 
 The [plan](deepseek_v41_flash_4l.yaml) uses FSDP 32, EP 32, KV context parallelism 2 and vocabulary parallelism 16. Each pair of KV ranks consumes one sample, giving 16 distinct samples per optimizer step. The script runs 14 steps by default with a sequence limit of 8192 and a microbatch of one. Set `NUM_STEPS` to change the run length. The cosine schedule spans 1000 steps independently of the smoke run length. BF16 forward computation uses FP32 master shards and fused AdamW on device. This plan targets the four-layer SFT run only.
 
-## Throughput options
+## Throughput options for the four-layer run
 
 The script enables `RELAX_SFT_SELECTIVE_LOGITS=1`. With KV context parallelism and chunked loss, Relax selects prediction rows from CPU supervision masks. A shard with no targets keeps one ignored row to participate in the loss reduction. Set `RELAX_SFT_SELECTIVE_LOGITS=0` to use FSDPTurbo's default chunked loss. It filters ignored rows on the device when a shard contains both valid and ignored targets. A fully ignored shard still projects all its rows.
 
