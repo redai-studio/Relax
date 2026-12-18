@@ -382,42 +382,82 @@ async def test_agentic_initial_and_periodic_eval_share_generation_but_not_offloa
 
 
 @pytest.mark.asyncio
-async def test_agentic_eval_enters_while_resident_training_generation_is_active(monkeypatch):
+@pytest.mark.parametrize("hybrid", [True, False])
+async def test_agentic_eval_shares_training_reward_permits_and_preserves_deferred_judges(monkeypatch, hybrid):
     import threading
 
     from relax.agentic import rollout as agentic
+    from relax.engine import rewards
+    from relax.engine.rewards.async_eval import call_eval_with_deferred_rewards, defer_eval_reward
+    from relax.utils.types import Sample
 
     training = threading.Event()
-    finish = threading.Event()
+    release = threading.Event()
+    loops = []
+    sample = Sample(index=0)
+
+    async def reward(args, item):
+        loops.append(asyncio.get_running_loop())
+        if item is sample:
+            # The second training call queues on the single permit before
+            # evaluation is admitted, binding the semaphore to this loop.
+            asyncio.get_running_loop().call_soon(training.set)
+            assert await asyncio.to_thread(release.wait, 10)
+        return [2] if isinstance(item, list) else 1
 
     async def train(step):
-        training.set()
-        assert finish.wait(10)
-        return "train"
+        return await asyncio.gather(rewards.async_rm(args, sample), rewards.async_rm(args, Sample(index=1)))
 
     async def score(args, step):
-        return "eval"
+        # Release only after this task has tried to acquire the same permit.
+        asyncio.get_running_loop().call_soon(release.set)
+        assert await rewards.batched_async_rm(args, [sample], evaluation=True) == [2]
+        assert defer_eval_reward(sample, {})
+        return {"dataset": {"samples": [sample]}}
 
     args = SimpleNamespace(
         use_agentic_rollout=True,
-        eval_interval=6,
-        hybrid=True,
-        fully_async=True,
-        num_rollout=10,
+        eval_interval=1,
+        hybrid=hybrid,
+        colocate=not hybrid,
+        fully_async=hybrid,
+        num_rollout=1,
+        custom_rm_path="test.reward",
+        reward_max_concurrency=1,
+        reward_num_workers=1,
+        eval_function_path="relax.agentic.rollout.generate_rollout",
+        disable_eval_async_judge=False,
     )
-    monkeypatch.setattr(agentic, "get_agentic_resident_pipeline", lambda: SimpleNamespace(run_step=train))
+    pipeline = SimpleNamespace(run_step=train, transfer_domain=SimpleNamespace(total_debt=0), shutdown=AsyncMock())
+    monkeypatch.setattr(agentic, "_RESIDENT_PIPELINE", pipeline)
     monkeypatch.setattr(agentic, "eval_rollout", score)
-    monkeypatch.setattr(agentic, "_run_on_resident_async_loop", asyncio.run)
-    task = asyncio.create_task(asyncio.to_thread(agentic.generate_rollout, args, 6, None))
+    monkeypatch.setattr(rewards.RewardExecutor, "_instance", None)
+    monkeypatch.setattr(rewards, "load_function", lambda path: reward)
+    task = asyncio.create_task(asyncio.to_thread(agentic.generate_rollout, args, 0, None))
     try:
-        assert await asyncio.to_thread(training.wait, 5)
-        result = await asyncio.wait_for(
-            asyncio.to_thread(agentic.generate_rollout, args, 5, None, evaluation=True), timeout=3
-        )
-        assert result == "eval"
+        async with asyncio.timeout(15):
+            assert await asyncio.to_thread(training.wait, 5)
+            _, pending = await asyncio.to_thread(
+                call_eval_with_deferred_rewards, agentic.generate_rollout, args, 0, None
+            )
+            assert await task == [1, 1]
+            assert [call.samples for call in pending] == [sample]
+            pipeline.shutdown.assert_awaited_once()
+            # A periodic evaluation can arrive after the last training step.
+            await asyncio.to_thread(call_eval_with_deferred_rewards, agentic.generate_rollout, args, 0, None)
+            assert len(loops) == 4 and all(loop is loops[0] for loop in loops)
     finally:
-        finish.set()
-        await task
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        manager = _manager()
+        manager.args = args
+        manager._stop_eviction_monitor = Mock()
+        manager._health_monitors = []
+        manager._eval_judge = None
+        manager._shutdown_all_engines = Mock()
+        monkeypatch.setattr("relax.distributed.ray.rollout.stop_launched_routers", Mock())
+        await asyncio.to_thread(manager.dispose)
+    assert loops[0].is_closed()
 
 
 @pytest.mark.asyncio

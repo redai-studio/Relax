@@ -1314,7 +1314,8 @@ def init_agentic_resident_pipeline(args, data_source, data_system_client) -> Non
                 )
             )
         except BaseException:
-            _shutdown_resident_async_loop()
+            with _EVAL_ENTRY_LOCK:
+                _shutdown_resident_async_loop()
             raise
 
 
@@ -1510,7 +1511,11 @@ async def _eval_rollout(
     eval_metrics = {}
     reward_key = args.eval_reward_key or args.reward_key
     for dataset_index, dataset_cfg in enumerate(args.eval_datasets):
-        samples = _build_eval_samples(args, dataset_cfg)
+        samples = (
+            await asyncio.to_thread(_build_eval_samples, args, dataset_cfg)
+            if overlaps_agentic_eval(args)
+            else _build_eval_samples(args, dataset_cfg)
+        )
         progress = tqdm(total=len(samples), desc=f"Eval {dataset_cfg.name}", unit="sample")
         grouped_samples: dict[int, list[Sample]] = {}
         for sample in samples:
@@ -1570,10 +1575,15 @@ async def _eval_rollout(
 def generate_rollout(args, rollout_id, data_source, data_system_client=None, evaluation=False):
     """Run one rollout through the synchronous rollout function contract."""
 
-    # Eval owns its event loop and RuntimeDomain. Only training uses the
-    # resident pipeline. Still serialize evaluations against each other.
-    entry_lock = _EVAL_ENTRY_LOCK if evaluation and overlaps_agentic_eval(args) else _RESIDENT_ENTRY_LOCK
-    with entry_lock:
+    overlap = overlaps_agentic_eval(args)
+    if evaluation and overlap:
+        # Eval owns a separate RuntimeDomain, but shares loop-bound reward
+        # permits and HTTP clients with training. run_coroutine_threadsafe
+        # captures the caller's context, including deferred eval rewards.
+        with _EVAL_ENTRY_LOCK:
+            return _run_on_resident_async_loop(eval_rollout(args, rollout_id))
+
+    with _RESIDENT_ENTRY_LOCK:
         if evaluation:
             return asyncio.run(eval_rollout(args, rollout_id))
         pipeline = get_agentic_resident_pipeline()
@@ -1592,4 +1602,7 @@ def generate_rollout(args, rollout_id, data_source, data_system_client=None, eva
                 try:
                     _run_on_resident_async_loop(_shutdown_agentic_resident_pipeline_async())
                 finally:
-                    _shutdown_resident_async_loop()
+                    # A final evaluation can arrive after training has returned.
+                    # Keep its reward loop alive until RolloutManager disposal.
+                    if not overlap:
+                        _shutdown_resident_async_loop()
