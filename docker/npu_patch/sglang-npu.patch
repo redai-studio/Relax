@@ -8,10 +8,13 @@ Subject: [PATCH] fix(npu): keep Relax runtime compatibility on Qwen3.8 SGLang
  .../npu/quantization/moe_methods.py                |  5 ++++-
  python/sglang/srt/arg_groups/fields/exec_.py      |  5 ++++-
  .../sglang/srt/utils/torch_memory_saver_adapter.py |  8 ++++----
- python/sglang/srt/managers/io_struct.py            | 12 ++++++++++++
- .../scheduler_components/weight_updater.py         | 17 +++++++++++++----
+ python/sglang/srt/managers/io_struct.py           | 14 ++++++++++++++
+ python/sglang/srt/managers/scheduler.py           |  3 +++
+ .../scheduler_components/flush_wrapper.py         | 21 +++++++++++++++++++++
+ .../scheduler_components/weight_updater.py        | 24 ++++++++++++++++++++----
+ .../tokenizer_control_mixin.py                    | 14 +++++++++++---
  python/pyproject_npu.toml                          |  2 +-
- 7 files changed, 39 insertions(+), 12 deletions(-)
+ 10 files changed, 83 insertions(+), 15 deletions(-)
 
 diff --git a/python/sglang/srt/arg_groups/fields/exec_.py b/python/sglang/srt/arg_groups/fields/exec_.py
 --- a/python/sglang/srt/arg_groups/fields/exec_.py
@@ -135,28 +138,114 @@ diff --git a/python/sglang/srt/managers/io_struct.py b/python/sglang/srt/manager
          self._validate_inputs()
          self._determine_batch_size()
          if self.session_id is not None and self.session_params is not None:
+@@ -2030,6 +2042,8 @@ class ClearHiCacheReqOutput(BaseReq, kw_only=True):
+
+ class FlushCacheReqInput(BaseReq, kw_only=True):
+     timeout_s: Optional[float] = None
++    # Abort-mode pauses are owned by the tokenizer, not the scheduler.
++    prepare_weight_update: bool = False
+
+
+ class FlushCacheReqOutput(BaseReq, kw_only=True):
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+index 04ef6ae4dc..e63cd57c9d 100644
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -6054,6 +6054,8 @@ class Scheduler(
+         self.metrics_reporter.record_scheduler_idle()
+
+     def _record_scheduler_state_for_paused_engine(self) -> None:
++        if self.enable_hierarchical_cache:
++            self.tree_cache.check_hicache_events()
+         if self.deferred_responses.has_pending():
+             self.deferred_responses.stream_released()
+             time.sleep(0)
+@@ -6669,6 +6671,7 @@ class Scheduler(
+         self.kv_events_publisher.publish_kv_events()
+
+     def continue_generation(self, recv_req: ContinueGenerationReqInput):
++        self.flush_wrapper.weight_update_ready = False
+         if recv_req.torch_empty_cache:
+             before_mb = torch.cuda.memory_reserved() / (1024 * 1024)
+             torch.cuda.empty_cache()
+diff --git a/python/sglang/srt/managers/scheduler_components/flush_wrapper.py b/python/sglang/srt/managers/scheduler_components/flush_wrapper.py
+index 5dd7caafe2..14df36c182 100644
+--- a/python/sglang/srt/managers/scheduler_components/flush_wrapper.py
++++ b/python/sglang/srt/managers/scheduler_components/flush_wrapper.py
+@@ -2,7 +2,10 @@ import logging
+ import time
+ from typing import Callable, Optional, Tuple
+
++import torch
++
+ from sglang.srt.managers.io_struct import FlushCacheReqInput, FlushCacheReqOutput
++from sglang.srt.runtime_context import get_parallel
+
+
+ class SchedulerFlushWrapper:
+@@ -17,9 +20,27 @@ class SchedulerFlushWrapper:
+         self._is_fully_idle = is_fully_idle
+         # Answers a deferred flush through the scheduler's control-reply path.
+         self._send_output = send_output
++        self.weight_update_ready = False
+         self._pending: Optional[Tuple[FlushCacheReqInput, float]] = None
+
+     def handle(self, recv_req: FlushCacheReqInput) -> Optional[FlushCacheReqOutput]:
++        if recv_req.prepare_weight_update:
++            # Only the synchronous control request reaches all TP ranks together.
++            # Deferred flush callbacks can run on different scheduler iterations.
++            self.weight_update_ready = False
++            ready = self._pending is None and self._flush_cache()
++            parallel = get_parallel()
++            if parallel.tp_size > 1:
++                busy = torch.tensor([int(not ready)], device="cpu")
++                torch.distributed.all_reduce(
++                    busy,
++                    op=torch.distributed.ReduceOp.MAX,
++                    group=parallel.tp_group.cpu_group,
++                )
++                ready = not busy.item()
++            self.weight_update_ready = ready
++            return FlushCacheReqOutput(success=ready)
++
+         if self._pending is not None:
+             return FlushCacheReqOutput(
+                 success=False,
 diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b/python/sglang/srt/managers/scheduler_components/weight_updater.py
-index 21c199d49b..ce40201c56 100644
+index 21c199d49b..415acfb05e 100644
 --- a/python/sglang/srt/managers/scheduler_components/weight_updater.py
 +++ b/python/sglang/srt/managers/scheduler_components/weight_updater.py
-@@ -223,7 +223,15 @@ class SchedulerWeightUpdaterManager:
+@@ -223,13 +223,28 @@ class SchedulerWeightUpdaterManager:
          recv_req: UpdateWeightsFromDistributedReqInput,
      ) -> Tuple[bool, str]:
          """Update the online model parameter, fanning out to the selected runners."""
 -        if self._session is None:
-+        # Relax Async drains generation before streaming BF16 buckets without
-+        # begin/end. In abort mode only the tokenizer records the pause.
++        # Relax waits for a paused flush before sending BF16 buckets. A new
++        # idle check here could reject a broadcast the sender already started.
++        # Remove this fallback once DeviceDirectBackend and UpdateWeightFromDistributed
++        # both use begin_weight_update/end_weight_update or a supported equivalent.
 +        if self._session is None and not (
 +            self.draft_worker is None
 +            and recv_req.selector in ("target", "all")
 +            and self.tp_worker.model_runner.model_config.dtype == torch.bfloat16
 +            and self.tp_worker.model_runner.model_config.quantization is None
-+            and self.is_fully_idle()
++            and self.scheduler is not None
++            and self.scheduler.flush_wrapper.weight_update_ready
 +        ):
              return UpdateWeightsFromDistributedReqOutput(
                  success=False,
                  message="update_weights_from_distributed must run between "
-@@ -248,9 +256,10 @@ class SchedulerWeightUpdaterManager:
+                 "begin_weight_update() and end_weight_update()",
+             )
+         with self._observe_weight_load("distributed"):
++            if self._session is None and (
++                self.scheduler.enable_overlap or get_parallel().pp_size > 1
++            ):
++                self.scheduler.schedule_stream.wait_stream(self.scheduler.forward_stream)
+             # only the target runner joined the update group; drafts load its receive
+             target = self.tp_worker.model_runner.weight_updater
+             try:
+@@ -248,9 +263,10 @@ class SchedulerWeightUpdaterManager:
                      weights, recv_req.selector
                  )
              if success:
@@ -170,6 +259,31 @@ index 21c199d49b..ce40201c56 100644
                  self.record_weight_version_after_update(recv_req.weight_version)
                  success, message = self.flush_cache_after_weight_update(
                      recv_req, success, message
+diff --git a/python/sglang/srt/managers/tokenizer_control_mixin.py b/python/sglang/srt/managers/tokenizer_control_mixin.py
+index c9f1e07550..8ccec9255c 100644
+--- a/python/sglang/srt/managers/tokenizer_control_mixin.py
++++ b/python/sglang/srt/managers/tokenizer_control_mixin.py
+@@ -331,9 +331,17 @@ class TokenizerControlMixin:
+         self: TokenizerManager, timeout_s: Optional[float] = None
+     ) -> FlushCacheReqOutput:
+         self.auto_create_handle_loop()
+-        result = (
+-            await self.flush_cache_communicator(FlushCacheReqInput(timeout_s=timeout_s))
+-        )[0]
++        req = FlushCacheReqInput(timeout_s=timeout_s)
++        if not timeout_s and self.is_pause:
++            # Serialize the paused flush with resume and weight-update requests.
++            async with self.is_pause_cond:
++                req.prepare_weight_update = self.is_pause
++                results = await self.flush_cache_communicator(req)
++        else:
++            results = await self.flush_cache_communicator(req)
++        # Every Attention-DP cache must be ready before the sender broadcasts.
++        success, message = FanOutCommunicator.merge_results(results)
++        result = FlushCacheReqOutput(success=success, message=message)
+         if result.success and self.mm_processor is not None:
+             self.mm_processor.clear_preprocess_cache()
+         return result
 diff --git a/python/pyproject_npu.toml b/python/pyproject_npu.toml
 --- a/python/pyproject_npu.toml
 +++ b/python/pyproject_npu.toml
