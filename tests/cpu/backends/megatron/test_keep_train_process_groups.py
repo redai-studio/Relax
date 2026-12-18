@@ -89,6 +89,11 @@ def test_actor_preserves_groups_across_per_step_offload_and_weight_sync(monkeypa
     actor.weight_updater.update_weights.assert_called_once_with()
     destroy.assert_not_called()
 
+    # UltraEP owns symmetric memory across the initial sleep as well.
+    actor.args.moe_enable_ultraep = True
+    sleep(actor)
+    destroy.assert_not_called()
+    actor.args.moe_enable_ultraep = False
     sleep(actor)
     destroy.assert_called_once_with()
     destroy.reset_mock()
