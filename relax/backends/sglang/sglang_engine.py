@@ -323,13 +323,43 @@ def _to_local_gpu_id(physical_gpu_id: int) -> int:
     )
 
 
+def _local_gpu_id_to_physical_card(gpu_id: int) -> int:
+    """Map ``run_scheduler_process``'s ``gpu_id`` back to the host card number.
+
+    ``gpu_id`` indexes the scheduler's *visible* device list, not the host
+    cards: with ``CUDA_VISIBLE_DEVICES=4,5`` (or the Ascend equivalent) sglang
+    hands the schedulers 0/1, and with ``SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS=1``
+    every scheduler subprocess sees a single card and receives ``gpu_id=0``.
+    ``RELAX_PROFILE_RANKS`` selects host card numbers, so translate through
+    the visible list when it holds plain indices; GPU-UUID lists and unset
+    vars keep the id as-is (UUIDs are the only handle there and the filter
+    degrades to the local index).
+    """
+    try:
+        visible_env = device_utils.get_visible_devices_env_var()
+    except Exception:
+        return gpu_id
+    raw = os.environ.get(visible_env, "")
+    if not raw:
+        return gpu_id
+    try:
+        visible = [int(part) for part in raw.split(",") if part.strip()]
+    except ValueError:
+        return gpu_id  # GPU-UUID entries: the local index is the only handle
+    if 0 <= gpu_id < len(visible):
+        return visible[gpu_id]
+    return gpu_id
+
+
 def _extract_scheduler_gpu_id(run_scheduler_process, args, kwargs) -> int | None:
     """Extract the scheduler's physical card id from the wrapped call.
 
     Binds the call to ``run_scheduler_process``'s own signature instead of
     guessing positional layouts: every sglang release Relax pins (v0.5.15,
-    v0.5.21, v1.0.0) passes ``gpu_id`` — already ``base_gpu_id + pp/tp
-    offsets`` per scheduler — as a (positional) parameter. Older layouts
+    v0.5.21, v1.0.0) passes ``gpu_id`` — ``base_gpu_id + pp/tp offsets`` per
+    scheduler, as an index into the process's visible device list — as a
+    (positional) parameter; ``_local_gpu_id_to_physical_card`` translates it
+    back to the host card ``RELAX_PROFILE_RANKS`` selects by. Older layouts
     without it fall back to ``RELAX_SGLANG_BASE_GPU_ID + tp_rank``, exact for
     single-node TP. None means unknown and the card filter fails open (records
     everything).
@@ -338,7 +368,7 @@ def _extract_scheduler_gpu_id(run_scheduler_process, args, kwargs) -> int | None
         bound = inspect.signature(run_scheduler_process).bind(*args, **kwargs)
         gpu_id = bound.arguments.get("gpu_id")
         if isinstance(gpu_id, int):
-            return gpu_id
+            return _local_gpu_id_to_physical_card(gpu_id)
         tp_rank = bound.arguments.get("tp_rank")
     except (TypeError, ValueError):
         tp_rank = kwargs.get("tp_rank")

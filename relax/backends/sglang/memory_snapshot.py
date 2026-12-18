@@ -33,6 +33,7 @@ and is inherited by the spawned subprocesses.
 from __future__ import annotations
 
 import asyncio
+import functools
 import importlib
 import os
 import threading
@@ -221,7 +222,7 @@ class SGLangMemoryHistory:
         # device backend really is torch.cuda and CUDA is usable. NPU has no C-level OOM
         # observer either way (crash-path dumps are its only backstop).
         if (
-            self._device_memory is getattr(torch.cuda, "memory", None)
+            self._device_memory is torch.cuda.memory
             and torch.cuda.is_available()
             and hasattr(torch._C, "_cuda_attach_out_of_memory_observer")
         ):
@@ -234,8 +235,12 @@ class SGLangMemoryHistory:
                 counter, step = parsed
                 self._last_counter = counter
                 logger.info("[sglang memory_snapshot] dump requested (counter=%s step=%s)", counter, step)
-                self.dump("requested", step=step)
-                self._write_dump_done_marker(counter)
+                if self.dump("requested", step=step):
+                    self._write_dump_done_marker(counter)
+                else:
+                    # Disk full, read-only dir, ...: report the failure instead
+                    # of letting the route answer success with no pickle on disk.
+                    self._write_dump_failed_marker(counter)
                 self.stop_recording()
                 return
             self._stop_event.wait(self._poll_interval_s)
@@ -286,6 +291,15 @@ class SGLangMemoryHistory:
         except OSError:
             logger.warning("[sglang memory_snapshot] cannot publish dump confirmation", exc_info=True)
 
+    def _write_dump_failed_marker(self, counter: int) -> None:
+        """Report that this scheduler could not land its pickle, so the route's
+        response tells the truth instead of a silent success."""
+        try:
+            with open(os.path.join(self._dump_dir, f"dump_failed_{self._tag}_{os.getpid()}_{counter}"), "w"):
+                pass
+        except OSError:
+            logger.warning("[sglang memory_snapshot] cannot publish dump failure marker", exc_info=True)
+
 
 def install_crash_dump_on_scheduler_class(recorder: SGLangMemoryHistory) -> bool:
     """Patch ``Scheduler`` so crash-path dumps run inside sglang's own handler.
@@ -295,12 +309,15 @@ def install_crash_dump_on_scheduler_class(recorder: SGLangMemoryHistory) -> bool
     Exception:``, logs the traceback, and signals the parent with SIGQUIT
     *without re-raising*, so the ``except BaseException`` around
     ``run_scheduler_process`` never sees scheduler crashes — model load, KV
-    cache allocation, weight sync, inference-time OOM. Replacing the class
-    here puts the dump at the point the exception is still propagating and
-    the process is still alive, which on NPU (no C-level OOM observer) is the
-    only crash-path snapshot. Returns False (and leaves sglang untouched)
-    when the class cannot be found — some other layout — in which case the
-    outer handler remains the backstop.
+    cache allocation, weight sync, inference-time OOM. Wrapping
+    ``__init__``/``run_event_loop`` **in place on the class** puts the dump at
+    the point the exception is still propagating and the process is still
+    alive, which on NPU (no C-level OOM observer) is the only crash-path
+    snapshot, while class-level access (replay patches reading
+    ``Scheduler.<method>`` after this install) and isinstance checks keep
+    working. Returns False (and leaves sglang untouched) when the class cannot
+    be found — some other layout — in which case the outer handler remains the
+    backstop.
     """
     # import_module (unlike `import x.y.z as m`) resolves through
     # sys.modules, so the entry stays loadable under sglang's own lazy import
@@ -322,31 +339,34 @@ def install_crash_dump_on_scheduler_class(recorder: SGLangMemoryHistory) -> bool
         except Exception:
             logger.warning("[sglang memory_snapshot] crash-path dump failed", exc_info=True)
 
-    class SchedulerWithCrashDump:
-        _relax_crash_dump = True
+    # Wrap in place on the class instead of replacing the module's reference
+    # with a non-subclass wrapper: RELAX_REPLAY_REFERENCES' patches read
+    # ``Scheduler.<method>`` as class attributes right after this install and
+    # would AttributeError on a wrapper that only proxies instances, while
+    # reassigning ``__init__``/``run_event_loop`` on the class itself keeps
+    # every class-level access and isinstance check working.
+    orig_init = scheduler_cls.__init__
+    orig_run_event_loop = getattr(scheduler_cls, "run_event_loop", None)
 
-        def __init__(self, *args, **kwargs):
-            try:
-                self._inner = scheduler_cls(*args, **kwargs)
-            except BaseException:
-                _dump_on_crash()
-                raise
+    @functools.wraps(orig_init)
+    def crash_dump_init(self, *args, **kwargs):
+        try:
+            orig_init(self, *args, **kwargs)
+        except BaseException:
+            _dump_on_crash()
+            raise
 
-        def run_event_loop(self, *args, **kwargs):
-            try:
-                return self._inner.run_event_loop(*args, **kwargs)
-            except BaseException:
-                _dump_on_crash()
-                raise
+    def crash_dump_run_event_loop(self, *args, **kwargs):
+        try:
+            return orig_run_event_loop(self, *args, **kwargs)
+        except BaseException:
+            _dump_on_crash()
+            raise
 
-        def __getattr__(self, name):
-            inner = self.__dict__.get("_inner")
-            if inner is None:
-                raise AttributeError(name)
-            return getattr(inner, name)
-
-    SchedulerWithCrashDump.__name__ = f"SchedulerWithCrashDump({scheduler_cls.__name__})"
-    scheduler_module.Scheduler = SchedulerWithCrashDump
+    scheduler_cls.__init__ = crash_dump_init
+    if orig_run_event_loop is not None:
+        scheduler_cls.run_event_loop = crash_dump_run_event_loop
+    scheduler_cls._relax_crash_dump = True
     logger.info("[sglang memory_snapshot] crash-path dumps installed on %s", scheduler_cls.__name__)
     return True
 
@@ -385,8 +405,8 @@ def write_dump_request(rollout_id: int | None = None) -> int | None:
     return counter
 
 
-def _live_recording_markers(dump_dir: str, tag: str) -> int:
-    """Count ``dump_live`` markers whose scheduler process still exists.
+def _live_recording_marker_ids(dump_dir: str, tag: str) -> set[str]:
+    """Return the scheduler ids (marker tail) that still record.
 
     A crashed-and-restarted engine leaves stale markers behind; waiting for
     those would only burn the budget. Pids are dead-checked through /proc
@@ -397,57 +417,77 @@ def _live_recording_markers(dump_dir: str, tag: str) -> int:
     try:
         names = os.listdir(dump_dir)
     except OSError:
-        return 0
-    alive = 0
+        return set()
+    alive: set[str] = set()
     for name in names:
         if not name.startswith(prefix):
             continue
+        marker_id = name[len(prefix) :]
         try:
-            pid = int(name[len(prefix) :])
+            pid = int(marker_id)
         except ValueError:
-            alive += 1  # unparsable marker: conservatively wait for it
+            alive.add(marker_id)  # unparsable marker: conservatively wait for it
             continue
         if not has_proc or os.path.exists(f"/proc/{pid}"):
-            alive += 1
+            alive.add(marker_id)
     return alive
 
 
-def _dump_confirmations(dump_dir: str, tag: str, counter: int) -> int:
-    done_prefix = f"dump_done_{tag}_"
-    done_suffix = f"_{counter}"
+def _dump_confirmation_ids(dump_dir: str, tag: str, counter: int) -> set[str]:
+    """Scheduler ids that confirmed consuming ``counter`` with a landed
+    pickle."""
+    return _dump_marker_ids(dump_dir, f"dump_done_{tag}_", counter)
+
+
+def _dump_failure_ids(dump_dir: str, tag: str, counter: int) -> set[str]:
+    """Scheduler ids that reported a failed dump for ``counter`` (disk full,
+    read-only dir, ...): the route's response must not claim a silent
+    success."""
+    return _dump_marker_ids(dump_dir, f"dump_failed_{tag}_", counter)
+
+
+def _dump_marker_ids(dump_dir: str, prefix: str, counter: int) -> set[str]:
+    suffix = f"_{counter}"
     try:
         names = os.listdir(dump_dir)
     except OSError:
-        return 0
-    return sum(1 for name in names if name.startswith(done_prefix) and name.endswith(done_suffix))
+        return set()
+    return {name[len(prefix) : -len(suffix)] for name in names if name.startswith(prefix) and name.endswith(suffix)}
 
 
-async def _await_scheduler_dumps(counter: int) -> None:
+async def _await_scheduler_dumps(counter: int) -> int:
     """Wait, bounded by ``_DUMP_CONFIRM_TIMEOUT_S``, for the dumps to land.
 
     The rollout driver offloads or tears the engines down as soon as this
     response returns (colocate offload, ``--debug-rollout-only``), which races
     the scheduler poll interval and the pickle write itself. Hold the response
     until every still-recording scheduler confirmed the dump — or the budget
-    runs out; a diagnostic must never hang the control plane.
+    runs out; a diagnostic must never hang the control plane. Returns the
+    number of schedulers that reported a failed dump for this counter.
+
+    The wait is on **id sets**, not counts: each scheduler deletes its live
+    marker as soon as it stops recording, right after confirming, so with
+    N >= 2 schedulers a count comparison would see confirmations catch up
+    with the shrinking live set and return once the first half is done —
+    while the slower half is still writing its pickle.
     """
     tag = Envs.RELAX_SGLANG_MEMORY_SNAPSHOT_TAG
     if not tag:
-        return
+        return 0
     dump_dir = _default_snapshot_dir()
     deadline = time.monotonic() + _DUMP_CONFIRM_TIMEOUT_S
     while True:
-        waiting = _live_recording_markers(dump_dir, tag)
-        if not waiting or _dump_confirmations(dump_dir, tag, counter) >= waiting:
-            return
+        unconfirmed = _live_recording_marker_ids(dump_dir, tag) - _dump_confirmation_ids(dump_dir, tag, counter)
+        if not unconfirmed:
+            return len(_dump_failure_ids(dump_dir, tag, counter))
         if time.monotonic() >= deadline:
             logger.warning(
                 "[sglang memory_snapshot] %s scheduler dump(s) not confirmed within %ss (counter=%s); returning anyway",
-                waiting - _dump_confirmations(dump_dir, tag, counter),
+                len(unconfirmed),
                 _DUMP_CONFIRM_TIMEOUT_S,
                 counter,
             )
-            return
+            return len(_dump_failure_ids(dump_dir, tag, counter))
         await asyncio.sleep(_DUMP_CONFIRM_POLL_S)
 
 
@@ -502,9 +542,12 @@ def install_dump_memory_snapshot_route() -> bool:
     @_require_admin_optional_auth
     async def relax_dump_memory_snapshot(rollout_id: int = -1):
         counter = write_dump_request(rollout_id if rollout_id >= 0 else None)
+        failures = 0
         if counter is not None:
-            await _await_scheduler_dumps(counter)
-        return {"success": counter is not None, "dump_request": counter}
+            failures = await _await_scheduler_dumps(counter)
+        # A scheduler that cannot land its pickle (disk full, read-only dir)
+        # reports a dump_failed marker: say so instead of a silent success.
+        return {"success": counter is not None and failures == 0, "dump_request": counter, "failed": failures}
 
     add_api_route(_DUMP_ROUTE_PATH, relax_dump_memory_snapshot, methods=["POST"])
     logger.info("[sglang memory_snapshot] installed POST %s", _DUMP_ROUTE_PATH)

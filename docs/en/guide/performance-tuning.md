@@ -168,7 +168,11 @@ View snapshots: visit [PyTorch Memory Viz](https://pytorch.org/memory_viz) and d
 :::
 
 ::: tip
-Dump filenames carry the rollout step id (e.g. `memory_snapshot_step2_...`), so the training-side and inference-side snapshots of one step (including `sglang_<engine tag>_pid<scheduler pid>`, one per TP rank) group together on disk for side-by-side analysis. The engines also honor `RELAX_PROFILE_RANKS`, filtering schedulers by **physical card id** (the engine's base card plus TP rank): unset/empty records everything; `0` records only the scheduler on card 0, precise even when several engines share the node. On the training side MindSpeed's `--profile-ranks` (default `[-1]` = all ranks) is intersected with it.
+Dump filenames carry the rollout step id (e.g. `memory_snapshot_step2_...`), so the training-side and inference-side snapshots of one step (including `sglang_<engine tag>_pid<scheduler pid>`, one per TP rank) group together on disk for side-by-side analysis. The engines also honor `RELAX_PROFILE_RANKS`, filtering schedulers by **physical card id**: the scheduler's `gpu_id` (base card + pp/tp offsets, as an index into the process's visible-device list) is translated back to the host card when that list holds plain indices (`CUDA_VISIBLE_DEVICES=4,5` → schedulers run as 0/1 and are recorded as cards 4/5; with GPU-UUID lists the local index is kept). Unset/empty records everything; `0` records only the scheduler on card 0, precise even when several engines share the node. On the training side MindSpeed's `--profile-ranks` (default `[-1]` = all ranks) is intersected with it.
+:::
+
+::: warning
+Known limitations of the engine-side recording: on multi-node policy engines (`rollout_num_gpus_per_engine > num_gpus_per_node`) the dump-on-request reaches node 0's HTTP servers only — follower-node schedulers keep recording until the job ends (their OOM/crash dumps, being process-local, still land). With `--sglang-tokenizer-worker-num > 1` the dump route is unavailable (404) and recording is limited to `tokenizer_worker_num == 1`. Without `--memory-snapshot-dir` or `--tb-experiment-name` the default snapshot dir is resolved per process, so training-side and engine-side dumps of one step can land in different `traces/<timestamp>/` directories — pass either flag to group them.
 :::
 ### Combined Usage
 

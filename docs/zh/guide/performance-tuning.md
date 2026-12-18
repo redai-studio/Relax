@@ -168,7 +168,11 @@ python3 relax/entrypoints/train.py \
 :::
 
 ::: tip
-dump 文件名带 rollout step 编号（如 `memory_snapshot_step2_...`），同一 step 的训练侧与推理侧（含 `sglang_<引擎标签>_pid<调度进程 pid>`、每 TP rank 一个）快照在磁盘上自然归组，便于对照分析。引擎侧同样遵循 `RELAX_PROFILE_RANKS`，按**物理卡号**（引擎起始卡 + TP rank）过滤 scheduler（空 = 全部录制；如 `0` = 只录落在卡 0 上的 scheduler，多引擎共节点时也精确）。训练侧另有 MindSpeed `--profile-ranks` 参数（默认 `[-1]` = 全部 rank）参与过滤，两层为交集。
+dump 文件名带 rollout step 编号（如 `memory_snapshot_step2_...`），同一 step 的训练侧与推理侧（含 `sglang_<引擎标签>_pid<调度进程 pid>`、每 TP rank 一个）快照在磁盘上自然归组，便于对照分析。引擎侧同样遵循 `RELAX_PROFILE_RANKS`，按**物理卡号**过滤 scheduler：scheduler 的 `gpu_id`（起始卡 + pp/tp 偏移，是进程可见设备列表内的序号）在列表为纯数字时会被映射回宿主机卡号（如 `CUDA_VISIBLE_DEVICES=4,5` 下 scheduler 以 0/1 运行、按卡 4/5 记录；GPU-UUID 列表时保持局部序号）。空 = 全部录制；如 `0` = 只录落在卡 0 上的 scheduler，多引擎共节点时也精确。训练侧另有 MindSpeed `--profile-ranks` 参数（默认 `[-1]` = 全部 rank）参与过滤，两层为交集。
+:::
+
+::: warning
+引擎侧录制的已知限制：多节点策略引擎（`rollout_num_gpus_per_engine > num_gpus_per_node`）的按需 dump 只会到达 node 0 的 HTTP 服务，follower 节点的 scheduler 会持续录制直至任务结束（其 OOM/崩溃 dump 为进程本地，仍会落盘）；`--sglang-tokenizer-worker-num > 1` 时 dump 路由不可用（404），录制仅支持 `tokenizer_worker_num == 1`；未设置 `--memory-snapshot-dir` 或 `--tb-experiment-name` 时默认快照目录按进程各自解析，同一 step 的训练侧与推理侧快照可能落在不同的 `traces/<timestamp>/` 目录——传入任一参数即可归组。
 :::
 ### 三种 Profiling 联合使用
 

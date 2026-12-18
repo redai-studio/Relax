@@ -421,6 +421,10 @@ def _should_profile_sglang(args, rollout_id: int) -> bool:
 # keeping a wedged engine or router from hanging teardown. Generous on
 # purpose: the route itself waits (bounded) for the schedulers' pickles.
 _SGLANG_DUMP_TIMEOUT_S = 180.0
+# Credential resolution runs on a worker thread (the shared-key lookup can
+# block on `ray.get`, and the Turbo path reads a key file); it keeps its own
+# fixed budget instead of sharing the fan-out one above, which tests shrink.
+_SGLANG_KEY_RESOLVE_TIMEOUT_S = 60.0
 
 
 async def _get_sglang_worker_urls(args) -> list[str]:
@@ -528,7 +532,10 @@ async def dump_sglang_memory_snapshots(args, rollout_id: int) -> None:
     diagnostic dump must not fail the rollout step, and never hangs either: the
     shared HTTP client has no timeout, this runs in the rollout's ``finally``
     block, and a wedged engine or router must not block teardown beyond the
-    budget below.
+    budgets below. Those budgets also cover resolving the admin credentials —
+    the shared-key lookup can block on ``ray.get`` and the Turbo path reads a
+    key file — so a broken credential degrades to a logged no-op instead of
+    failing the rollout or hanging the event loop.
     """
     if not should_dump_sglang_memory_snapshot(args, rollout_id):
         return
@@ -538,7 +545,18 @@ async def dump_sglang_memory_snapshots(args, rollout_id: int) -> None:
 
     # The route carries sglang's ADMIN_OPTIONAL level (like /start_profile), so
     # the driver must present the admin key the engines were launched with.
-    headers = get_engine_admin_headers(args)
+    try:
+        headers = await asyncio.wait_for(
+            asyncio.to_thread(get_engine_admin_headers, args), timeout=_SGLANG_KEY_RESOLVE_TIMEOUT_S
+        )
+    except asyncio.TimeoutError:
+        logger.warning(
+            f"Timed out after {_SGLANG_KEY_RESOLVE_TIMEOUT_S}s resolving the engine admin key for the memory snapshot dump"
+        )
+        return
+    except Exception:
+        logger.warning("Failed to resolve the engine admin key for the memory snapshot dump", exc_info=True)
+        return
     try:
         urls = await asyncio.wait_for(_get_sglang_worker_urls(args), timeout=_SGLANG_DUMP_TIMEOUT_S)
     except asyncio.TimeoutError:
@@ -553,7 +571,11 @@ async def dump_sglang_memory_snapshots(args, rollout_id: int) -> None:
     # The engines tag their dump files with the rollout id so the training and
     # inference dumps of one step group together on disk. The route itself
     # waits (bounded) for the schedulers' pickles to land before responding.
-    tasks = [post(f"{url}/relax_dump_memory_snapshot?rollout_id={rollout_id}", {}, headers=headers) for url in urls]
+    headers_by_url = await _sglang_dump_headers_by_url(args, urls, headers)
+    tasks = [
+        post(f"{url}/relax_dump_memory_snapshot?rollout_id={rollout_id}", {}, headers=headers_by_url[url])
+        for url in urls
+    ]
     try:
         results = await asyncio.wait_for(
             asyncio.gather(*tasks, return_exceptions=True), timeout=_SGLANG_DUMP_TIMEOUT_S
@@ -568,3 +590,57 @@ async def dump_sglang_memory_snapshots(args, rollout_id: int) -> None:
             logger.warning(f"Failed to request memory snapshot on {url}: {result}")
         else:
             logger.info(f"Requested memory snapshot dump on {url}")
+
+
+async def _sglang_dump_headers_by_url(
+    args, urls: list[str], default_headers: dict[str, str] | None
+) -> dict[str, dict[str, str] | None]:
+    """Per-engine admin headers for the dump fan-out.
+
+    Without ``RELAX_HICACHE_ADMIN_KEY_FILE`` every engine takes the rollout
+    admin key. With it (versioned HiCache PD), prefill engines authenticate
+    with their own key — sending the rollout key there would 401 the dump and
+    leave their recording on — so confirm each worker's role through the router
+    first, exactly like the runtime's abort path. A failed role confirmation is
+    no reason to skip the dump: fall back to the rollout key everywhere and let
+    the per-engine results report the 401s.
+    """
+    if not os.environ.get("RELAX_HICACHE_ADMIN_KEY_FILE"):
+        return {url: default_headers for url in urls}
+    try:
+        return await asyncio.wait_for(
+            _hicache_aware_dump_headers(args, urls, default_headers), timeout=_SGLANG_DUMP_TIMEOUT_S
+        )
+    except Exception:
+        logger.warning(
+            "Failed to confirm worker roles for the HiCache-aware memory snapshot dump; using the rollout admin key everywhere",
+            exc_info=True,
+        )
+        return {url: default_headers for url in urls}
+
+
+async def _hicache_aware_dump_headers(
+    args, urls: list[str], default_headers: dict[str, str] | None
+) -> dict[str, dict[str, str] | None]:
+    from relax.utils.http_utils import get, router_worker_base_urls
+
+    response = await get(f"http://{args.sglang_router_ip}:{args.sglang_router_port}/workers")
+    workers = response.get("workers") if isinstance(response, dict) else None
+    if not isinstance(workers, list):
+        raise RuntimeError("router /workers response without worker roles")
+    roles: dict[str, str] = {}
+    for worker in workers:
+        if not isinstance(worker, dict) or not isinstance(worker.get("url"), str):
+            raise RuntimeError("invalid worker identity for the memory snapshot dump")
+        for base_url in router_worker_base_urls([worker["url"]]):
+            roles[base_url] = worker.get("worker_type") or ""
+    if any(url not in roles for url in urls):
+        raise RuntimeError("unknown worker for the memory snapshot dump")
+    prefill_urls = {url for url in urls if roles[url] == "prefill"}
+    if not prefill_urls:
+        return {url: default_headers for url in urls}
+    from relax.backends.sglang.admin_auth import admin_request_headers
+    from relax.backends.sglang.hicache_weight_namespace import load_hicache_admin_key
+
+    prefill_headers = admin_request_headers(load_hicache_admin_key())
+    return {url: (prefill_headers if url in prefill_urls else default_headers) for url in urls}

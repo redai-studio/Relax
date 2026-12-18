@@ -193,17 +193,28 @@ def test_torch_memory_profiler_oom_observer_needs_active_usable_cuda_backend(mon
         tb_experiment_name="observer-guard",
     )
 
+    # A non-CUDA backend must never reach the CUDA observer — even with CUDA
+    # usable, so dropping the backend check fails here rather than only on
+    # hosts where is_available() coincides with False (CPU CI).
+    monkeypatch.setattr(profile_utils.torch.cuda, "is_available", lambda: True)
     profiler = profile_utils._TorchMemoryProfiler(args)
     profiler.start()
     assert attached == []
 
-    # The real torch.cuda backend on a driverless host must skip the attach too.
+    # The real torch.cuda backend attaches exactly once when CUDA is usable,
+    # so deleting or breaking the attach call fails here.
     monkeypatch.setattr(profile_utils.device_utils, "get_torch_device_module", lambda: profile_utils.torch.cuda)
     monkeypatch.setattr(profile_utils.torch.cuda.memory, "_record_memory_history", lambda **kwargs: None)
+    monkeypatch.setattr(profile_utils.torch.cuda, "is_available", lambda: True)
+    profiler = profile_utils._TorchMemoryProfiler(args)
+    profiler.start()
+    assert len(attached) == 1
+
+    # A driverless host (is_available False) never attaches again.
     monkeypatch.setattr(profile_utils.torch.cuda, "is_available", lambda: False)
     profiler = profile_utils._TorchMemoryProfiler(args)
     profiler.start()
-    assert attached == []
+    assert len(attached) == 1
 
 
 @pytest.mark.asyncio
@@ -266,6 +277,105 @@ async def test_dump_sglang_memory_snapshots_times_out_instead_of_hanging(monkeyp
     monkeypatch.setattr("relax.utils.http_utils.post", wedged_post)
     monkeypatch.setattr(profile_utils, "_SGLANG_DUMP_TIMEOUT_S", 0.05)
     await profile_utils.dump_sglang_memory_snapshots(args, rollout_id=2)  # must return, not hang
+
+
+@pytest.mark.asyncio
+async def test_dump_sglang_memory_snapshots_never_raises_on_credential_failure(monkeypatch):
+    """The dump runs in the rollout's finally block: a credential resolution
+    that raises (unreadable key file, Ray object gone) must degrade to a logged
+    no-op, not fail the rollout."""
+    args = _sglang_dump_args()
+
+    def broken_admin_headers(_args):
+        raise RuntimeError("admin key file unreadable")
+
+    async def fake_worker_urls(_args):
+        return ["http://engine0:8000"]
+
+    posted = Mock()
+
+    async def fake_post(url, payload, headers=None):
+        posted(url, payload)
+
+    monkeypatch.setattr("relax.backends.sglang.admin_auth.get_engine_admin_headers", broken_admin_headers)
+    monkeypatch.setattr(profile_utils, "_get_sglang_worker_urls", fake_worker_urls)
+    monkeypatch.setattr("relax.utils.http_utils.post", fake_post)
+    await profile_utils.dump_sglang_memory_snapshots(args, rollout_id=2)  # must return, not raise
+    posted.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_dump_sglang_memory_snapshots_uses_hicache_key_for_prefill_engines(monkeypatch):
+    """Versioned HiCache PD prefill engines authenticate with their own admin
+    key; sending the rollout key there would 401 the dump and leave their
+    recording on."""
+    args = _sglang_dump_args()
+    args.sglang_router_ip = "router-host"
+    args.sglang_router_port = 29000
+    monkeypatch.setenv("RELAX_HICACHE_ADMIN_KEY_FILE", "/keys/hicache.key")
+
+    async def fake_worker_urls(_args):
+        return ["http://engine0:8000", "http://engine1:8000"]
+
+    async def fake_get(url, *get_args, **get_kwargs):
+        assert url == "http://router-host:29000/workers"
+        return {
+            "workers": [
+                {"url": "http://engine0:8000", "worker_type": "prefill"},
+                {"url": "http://engine1:8000", "worker_type": "decode"},
+            ]
+        }
+
+    posted = []
+
+    async def fake_post(url, payload, headers=None):
+        posted.append((url, headers))
+
+    hicache_module = ModuleType("relax.backends.sglang.hicache_weight_namespace")
+    hicache_module.load_hicache_admin_key = lambda: "hicache-key"
+    monkeypatch.setitem(sys.modules, hicache_module.__name__, hicache_module)
+
+    monkeypatch.setattr(profile_utils, "_get_sglang_worker_urls", fake_worker_urls)
+    monkeypatch.setattr("relax.utils.http_utils.get", fake_get)
+    monkeypatch.setattr("relax.utils.http_utils.post", fake_post)
+    await profile_utils.dump_sglang_memory_snapshots(args, rollout_id=2)
+    assert posted == [
+        ("http://engine0:8000/relax_dump_memory_snapshot?rollout_id=2", {"Authorization": "Bearer hicache-key"}),
+        ("http://engine1:8000/relax_dump_memory_snapshot?rollout_id=2", None),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_dump_sglang_memory_snapshots_falls_back_when_worker_roles_unavailable(monkeypatch):
+    """With HiCache configured but the router unable to confirm worker roles,
+    the dump still fans out with the rollout admin key (per-engine failures are
+    reported by the results) instead of being skipped."""
+    args = _sglang_dump_args()
+    args.sglang_admin_api_key = "rollout-key"
+    args.sglang_router_ip = "router-host"
+    args.sglang_router_port = 29000
+    monkeypatch.setenv("RELAX_HICACHE_ADMIN_KEY_FILE", "/keys/hicache.key")
+
+    async def fake_worker_urls(_args):
+        return ["http://engine0:8000", "http://engine1:8000"]
+
+    async def broken_get(url, *get_args, **get_kwargs):
+        raise RuntimeError("router down")
+
+    posted = []
+
+    async def fake_post(url, payload, headers=None):
+        posted.append((url, headers))
+
+    monkeypatch.setattr(profile_utils, "_get_sglang_worker_urls", fake_worker_urls)
+    monkeypatch.setattr("relax.utils.http_utils.get", broken_get)
+    monkeypatch.setattr("relax.utils.http_utils.post", fake_post)
+    await profile_utils.dump_sglang_memory_snapshots(args, rollout_id=2)
+    rollout_headers = {"Authorization": "Bearer rollout-key"}
+    assert posted == [
+        (f"{url}/relax_dump_memory_snapshot?rollout_id=2", rollout_headers)
+        for url in ["http://engine0:8000", "http://engine1:8000"]
+    ]
 
 
 @pytest.mark.asyncio

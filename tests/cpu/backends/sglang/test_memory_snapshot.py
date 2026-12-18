@@ -10,6 +10,7 @@ dump on a request counter, crash-path dump, and the FastAPI dump route.
 import asyncio
 import os
 import sys
+import threading
 import time
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
@@ -63,22 +64,35 @@ def test_oom_observer_needs_active_usable_cuda_backend(monkeypatch, tmp_path):
         memory_snapshot.torch._C, "_cuda_attach_out_of_memory_observer", attached.append, raising=False
     )
 
-    # A non-CUDA backend (fake here, NPU in production) must never reach the CUDA observer.
+    # A non-CUDA backend (fake here, NPU in production) must never reach the
+    # CUDA observer — even with CUDA usable, so dropping the backend check
+    # fails here rather than only on hosts where is_available() coincides
+    # with False (CPU CI).
     device_memory = _FakeDeviceMemory()
     _install_fake_device(monkeypatch, device_memory)
+    monkeypatch.setattr(memory_snapshot.torch.cuda, "is_available", lambda: True)
     recorder = memory_snapshot.SGLangMemoryHistory(dump_dir=str(tmp_path), tag="t")
     assert recorder.start() is True
     recorder.stop_recording()
     assert attached == []
 
-    # The real torch.cuda backend on a driverless host must skip the attach too.
+    # The real torch.cuda backend attaches exactly once when CUDA is usable,
+    # so deleting or breaking the attach call fails here.
     monkeypatch.setattr(memory_snapshot, "get_torch_device_module", lambda: memory_snapshot.torch.cuda)
     monkeypatch.setattr(memory_snapshot.torch.cuda.memory, "_record_memory_history", lambda **kwargs: None)
+    monkeypatch.setattr(memory_snapshot.torch.cuda, "is_available", lambda: True)
+    recorder = memory_snapshot.SGLangMemoryHistory(dump_dir=str(tmp_path), tag="t")
+    assert recorder.start() is True
+    recorder.stop_recording()
+    assert len(attached) == 1
+
+    # A driverless host (is_available False) never attaches, and a second
+    # recorder never double-registers.
     monkeypatch.setattr(memory_snapshot.torch.cuda, "is_available", lambda: False)
     recorder = memory_snapshot.SGLangMemoryHistory(dump_dir=str(tmp_path), tag="t")
     assert recorder.start() is True
     recorder.stop_recording()
-    assert attached == []
+    assert len(attached) == 1
 
 
 def test_start_records_history_and_dumps_to_tagged_file(monkeypatch, tmp_path):
@@ -214,8 +228,26 @@ def test_live_markers_of_dead_schedulers_are_not_waited_for(monkeypatch, tmp_pat
     (tmp_path / "dump_live_t_999999999").touch()  # pid of a scheduler that died
     (tmp_path / "dump_live_t_not-a-pid").touch()  # unparsable: waited for
     # No /proc (e.g. Windows): every marker conservatively counts as alive.
-    expected = 3 if not os.path.isdir("/proc") else 2
-    assert memory_snapshot._live_recording_markers(str(tmp_path), "t") == expected
+    if not os.path.isdir("/proc"):
+        expected = {str(os.getpid()), "999999999", "not-a-pid"}
+    else:
+        expected = {str(os.getpid()), "not-a-pid"}
+    assert memory_snapshot._live_recording_marker_ids(str(tmp_path), "t") == expected
+
+
+def test_dump_confirmation_and_failure_ids_track_this_counter(tmp_path):
+    """The dump handshake waits on id sets per counter: an older round's
+    markers must not count for the current one, and failed dumps are tracked
+    separately from confirmed ones."""
+    (tmp_path / "dump_done_t_10_9").touch()
+    (tmp_path / "dump_done_t_10_8").touch()  # the previous counter: not this round
+    (tmp_path / "dump_done_t_11_9").touch()
+    (tmp_path / "dump_failed_t_12_9").touch()
+    (tmp_path / "dump_failed_t_13_8").touch()
+    assert memory_snapshot._dump_confirmation_ids(str(tmp_path), "t", 9) == {"10", "11"}
+    assert memory_snapshot._dump_failure_ids(str(tmp_path), "t", 9) == {"12"}
+    assert memory_snapshot._dump_confirmation_ids(str(tmp_path), "t", 8) == {"10"}
+    assert memory_snapshot._dump_failure_ids(str(tmp_path), "t", 8) == {"13"}
 
 
 def test_stale_or_malformed_trigger_content_is_ignored(monkeypatch, tmp_path):
@@ -420,29 +452,45 @@ def test_route_registers_admin_optional_on_v1_auth_registry(monkeypatch):
 
 def test_await_scheduler_dumps_holds_until_live_schedulers_confirm(monkeypatch, tmp_path):
     """The driver offloads/tears engines down right after the response returns,
-    so the route must hold it until the still-recording schedulers landed their
-    pickles (bounded by the confirm timeout)."""
+    so the route must hold it until *every* still-recording scheduler landed
+    its pickle — not just the first half: each scheduler deletes its live
+    marker as it stops, right after confirming, so a count-based check returns
+    as soon as confirmations catch up with the shrinking live set (TP >= 2)."""
     monkeypatch.setenv("RELAX_SGLANG_MEMORY_SNAPSHOT_DIR", str(tmp_path))
     monkeypatch.setenv("RELAX_SGLANG_MEMORY_SNAPSHOT_TAG", "t")
     monkeypatch.setattr(memory_snapshot, "_DUMP_CONFIRM_POLL_S", 0.02)
-    pid = os.getpid()  # alive on /proc systems, and conservatively alive elsewhere
-    (tmp_path / f"dump_live_t_{pid}").touch()
-    (tmp_path / f"dump_live_t_{pid + 1}").touch()  # a second, slower scheduler
-    (tmp_path / f"dump_done_t_{pid}_9").touch()  # the fast one already confirmed
-    late_done = tmp_path / f"dump_done_t_{pid + 1}_9"
+    # Non-numeric marker ids keep the /proc liveness check out of the way (an
+    # unparsable marker is always waited for) and never depend on unrelated
+    # pids happening to be alive.
+    slow, fast = "slow-scheduler", "fast-scheduler"
+    live_slow = tmp_path / f"dump_live_t_{slow}"
+    late_done = tmp_path / f"dump_done_t_{slow}_9"
+    live_slow.touch()
+    # The fast scheduler confirmed and — as a real one does right after —
+    # removed its live marker; keeping it would hide the early-return bug.
+    (tmp_path / f"dump_done_t_{fast}_9").touch()
+
+    polled = threading.Event()
+    original_live_ids = memory_snapshot._live_recording_marker_ids
+
+    def spy_live_ids(dump_dir, tag):
+        alive = original_live_ids(dump_dir, tag)
+        polled.set()
+        return alive
+
+    monkeypatch.setattr(memory_snapshot, "_live_recording_marker_ids", spy_live_ids)
 
     async def scenario():
-        async def confirm_late():
-            await asyncio.sleep(0.06)  # several poll cycles
-            late_done.touch()
+        waiter = asyncio.create_task(memory_snapshot._await_scheduler_dumps(9))
+        # The waiter polled the live markers while the slow scheduler's
+        # confirmation is still missing: it really holds the response.
+        await asyncio.to_thread(polled.wait, 5.0)
+        assert not late_done.exists()
+        assert not waiter.done()
+        late_done.touch()
+        return await asyncio.wait_for(waiter, timeout=5.0)
 
-        confirm = asyncio.create_task(confirm_late())
-        await memory_snapshot._await_scheduler_dumps(9)
-        confirmations = memory_snapshot._dump_confirmations(str(tmp_path), "t", 9)
-        await confirm
-        return confirmations
-
-    assert asyncio.run(asyncio.wait_for(scenario(), timeout=5.0)) == 2
+    assert asyncio.run(asyncio.wait_for(scenario(), timeout=10.0)) == 0
 
 
 def test_await_scheduler_dumps_returns_without_live_schedulers(monkeypatch, tmp_path):
@@ -450,6 +498,41 @@ def test_await_scheduler_dumps_returns_without_live_schedulers(monkeypatch, tmp_
     monkeypatch.setenv("RELAX_SGLANG_MEMORY_SNAPSHOT_TAG", "t")
     # Nothing records (e.g. every scheduler filtered out by RELAX_PROFILE_RANKS).
     asyncio.run(memory_snapshot._await_scheduler_dumps(9))
+
+
+def test_poller_reports_failed_dump_marker_when_pickle_cannot_land(monkeypatch, tmp_path):
+    """A dump that cannot land (disk full, read-only dir) must surface as a
+    dump_failed marker — not a done marker the route would answer with a silent
+    success."""
+    device_memory = _FakeDeviceMemory(fail_dump=True)
+    _install_fake_device(monkeypatch, device_memory)
+    recorder = memory_snapshot.SGLangMemoryHistory(dump_dir=str(tmp_path), tag="t", poll_interval_s=0.01)
+    assert recorder.start() is True
+
+    (tmp_path / "dump_request_t").write_text("5:2")
+    failed_marker = tmp_path / f"dump_failed_t_{os.getpid()}_5"
+    done_marker = tmp_path / f"dump_done_t_{os.getpid()}_5"
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and not failed_marker.exists():
+        time.sleep(0.01)
+    assert failed_marker.exists()
+    assert not done_marker.exists()
+    assert not recorder.recording  # the poller still stopped recording
+    recorder._poller.join(timeout=5.0)
+    assert not recorder._poller.is_alive()
+
+
+def test_route_endpoint_reports_failed_dumps(monkeypatch, tmp_path):
+    monkeypatch.setenv("RELAX_SGLANG_MEMORY_SNAPSHOT_DIR", str(tmp_path))
+    monkeypatch.setenv("RELAX_SGLANG_MEMORY_SNAPSHOT_TAG", "t")
+    _app, add_api_route = _install_fake_http_server(monkeypatch)
+    assert memory_snapshot.install_dump_memory_snapshot_route() is True
+    endpoint = add_api_route.call_args.args[1]
+
+    monkeypatch.setattr(memory_snapshot, "write_dump_request", lambda rollout_id=None: 123)
+    (tmp_path / "dump_failed_t_dead-scheduler_123").touch()
+    payload = asyncio.run(endpoint(rollout_id=2))
+    assert payload == {"success": False, "dump_request": 123, "failed": 1}
 
 
 def test_crash_dump_patch_dumps_inside_sglangs_own_exception_handler(monkeypatch):
@@ -488,8 +571,14 @@ def test_crash_dump_patch_dumps_inside_sglangs_own_exception_handler(monkeypatch
         wrapped.run_event_loop()
     recorder.dump_on_error.assert_called_once_with()
 
-    # A live scheduler passes through untouched, attribute access included.
+    # A live scheduler passes through untouched, attribute access included,
+    # and — what the replay patches depend on — class-level access and
+    # isinstance keep working: RELAX_REPLAY_REFERENCES reads
+    # ``Scheduler.<method>`` as class attributes right after this install and
+    # would AttributeError on a class-replacing wrapper.
     class Live:
+        abort_request = "class-attr"
+
         def __init__(self):
             self.attribute = "value"
 
@@ -499,7 +588,9 @@ def test_crash_dump_patch_dumps_inside_sglangs_own_exception_handler(monkeypatch
     scheduler_module.Scheduler = Live
     recorder = Mock()
     assert memory_snapshot.install_crash_dump_on_scheduler_class(recorder) is True
+    assert scheduler_module.Scheduler.abort_request == "class-attr"
     wrapped = scheduler_module.Scheduler()
+    assert isinstance(wrapped, scheduler_module.Scheduler)
     assert wrapped.attribute == "value"
     assert wrapped.run_event_loop() == "ran"
     recorder.dump_on_error.assert_not_called()

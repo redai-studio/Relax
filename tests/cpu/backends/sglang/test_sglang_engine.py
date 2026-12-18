@@ -547,8 +547,14 @@ def test_run_scheduler_with_memory_history_skips_unselected_cards(monkeypatch, s
     ],
     ids=["modern-positional", "modern-keyword", "0515-positional"],
 )
-def test_extract_scheduler_gpu_id_binds_pinned_sglang_signatures(sglang_engine_module, layout, args, kwargs):
+def test_extract_scheduler_gpu_id_binds_pinned_sglang_signatures(
+    monkeypatch, sglang_engine_module, layout, args, kwargs
+):
     module = sglang_engine_module
+    # Pin the visible-device env so the index-to-card mapping is a no-op
+    # (unset var keeps the id as-is) regardless of the host running the suite.
+    monkeypatch.setattr(module.device_utils, "get_visible_devices_env_var", lambda: "CUDA_VISIBLE_DEVICES")
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
 
     def run_modern(server_args, port_args, gpu_id, tp_rank, pp_rank, dp_rank, pipe_writer):
         pass
@@ -571,9 +577,41 @@ def test_extract_scheduler_gpu_id_falls_back_to_base_plus_tp_rank(monkeypatch, s
     def run_legacy(server_args, port_args, tp_rank, pipe_writer):
         pass
 
+    monkeypatch.setattr(module.device_utils, "get_visible_devices_env_var", lambda: "CUDA_VISIBLE_DEVICES")
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setattr(module.Envs, "RELAX_SGLANG_BASE_GPU_ID", 8, raising=False)
     assert module._extract_scheduler_gpu_id(run_legacy, ("server-args", "port-args", 3, "writer"), {}) == 11
     assert module._extract_scheduler_gpu_id(run_legacy, ("server-args", "port-args", "writer"), {"tp_rank": 3}) == 11
+
+
+def test_extract_scheduler_gpu_id_maps_visible_device_index_to_physical_card(monkeypatch, sglang_engine_module):
+    """``run_scheduler_process``'s ``gpu_id`` is an index into the process's
+    visible device list (``CUDA_VISIBLE_DEVICES=4,5`` -> 0/1;
+    ``SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS`` -> always 0), while
+    ``RELAX_PROFILE_RANKS`` selects host card numbers: translate through the
+    visible list when it holds plain indices; UUID lists and unset vars keep
+    the local index."""
+    module = sglang_engine_module
+
+    def run_modern(server_args, port_args, gpu_id, tp_rank, pp_rank, dp_rank, pipe_writer):
+        pass
+
+    monkeypatch.setattr(module.device_utils, "get_visible_devices_env_var", lambda: "CUDA_VISIBLE_DEVICES")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5")
+    assert module._extract_scheduler_gpu_id(run_modern, ("s", "p", 0, 0, 0, None, "w"), {}) == 4
+    assert module._extract_scheduler_gpu_id(run_modern, ("s", "p", 1, 1, 0, None, "w"), {}) == 5
+    # A single visible card (one device per process) maps every scheduler's
+    # gpu_id=0 to that host card.
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "6")
+    assert module._extract_scheduler_gpu_id(run_modern, ("s", "p", 0, 0, 0, None, "w"), {}) == 6
+    # Unset: gpu_id already is the host card number.
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    assert module._extract_scheduler_gpu_id(run_modern, ("s", "p", 4, 0, 0, None, "w"), {}) == 4
+    # GPU-UUID entries and out-of-range ids keep the local index as-is.
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-aaaa,GPU-bbbb")
+    assert module._extract_scheduler_gpu_id(run_modern, ("s", "p", 1, 1, 0, None, "w"), {}) == 1
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5")
+    assert module._extract_scheduler_gpu_id(run_modern, ("s", "p", 9, 0, 0, None, "w"), {}) == 9
 
 
 @pytest.mark.parametrize(
