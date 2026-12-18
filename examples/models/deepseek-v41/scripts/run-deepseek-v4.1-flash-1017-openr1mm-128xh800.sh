@@ -5,6 +5,7 @@
 # Set MODEL_DIR, DATA_DIR and SAVE_DIR on the Ray head, then use:
 # bash scripts/entrypoint/ray-job.sh examples/models/deepseek-v41/scripts/run-deepseek-v4.1-flash-1017-openr1mm-128xh800.sh
 set -eo pipefail
+export RAY_NO_WAIT="${RAY_NO_WAIT-}"
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)
 : "${MODEL_DIR:?Set MODEL_DIR to the parent of the composite BF16 checkpoint}"
 : "${DATA_DIR:?Set DATA_DIR to the dataset root}"
@@ -14,7 +15,8 @@ HF_CKPT=${HF_CKPT:-${MODEL_DIR}/DeepSeek-V4.1-Flash-1017-bf16-vision}
 split_dir="${DATA_DIR}/multimodal-open-r1-8k-verified/splits/stratified-eval128-v1"
 ROLLOUT_BATCH_SIZE=${ROLLOUT_BATCH_SIZE:-64}
 N_SAMPLES_PER_PROMPT=${N_SAMPLES_PER_PROMPT:-8}
-EXP_NAME="${EXP_NAME:-deepseek-v41-1017-openr1mm-128xh800-bf16-ep32-grpo-gbs512-think-low}-$(date +%Y%m%d-%H%M%S)"
+EXP_NAME="${EXP_NAME:-deepseek-v41-1017-openr1mm-128xh800-bf16-ep32-grpo-gbs512-think-low}"
+now=$(date +%Y%m%d-%H%M%S)
 RUN_DIR="${SAVE_DIR}/${EXP_NAME}"
 MAX_TOKENS_PER_GPU=${MAX_TOKENS_PER_GPU:-4096}
 SAVE_INTERVAL=${SAVE_INTERVAL:-50}
@@ -165,7 +167,7 @@ TRACKING_ARGS=(
     --use-clearml
     --use-metrics-service
     --tb-project-name "${PROJECT_NAME:-Relax/rl/openr1mm}"
-    --tb-experiment-name "${EXP_NAME}"
+    --tb-experiment-name "${EXP_NAME}-${now}"
 )
 
 MISC_ARGS=(
@@ -230,9 +232,9 @@ PY
 )
 export RUNTIME_ENV_JSON
 mkdir -p "${RUN_DIR}/logs"
-ray job submit \
+ray job submit ${RAY_NO_WAIT:+--no-wait} \
     --address="${RAY_JOB_ADDRESS:-${RAY_DASHBOARD_ADDRESS:-http://127.0.0.1:8265}}" \
     ${WORKING_DIR:+--working-dir "${WORKING_DIR}"} \
     --runtime-env-json="${RUNTIME_ENV_JSON}" \
     -- python3 -m relax.entrypoints.train "${TRAIN_ARGS[@]}" \
-    2>&1 | tee "${RUN_DIR}/logs/submit.log"
+    2>&1 | tee "${RUN_DIR}/logs/submit-${now}.log"

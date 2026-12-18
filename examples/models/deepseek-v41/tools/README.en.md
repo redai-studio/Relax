@@ -31,7 +31,11 @@ To resume an interrupted conversion, append `--resume` to the same command. The 
 
 Run the appropriate command from the repository root on the head node with `MODEL_DIR` set as above. SFT reads `DATA_DIR/train.jsonl` by default and enables validation when `val.jsonl` is present. To resume an existing SFT run, set `EXP_NAME` to its original checkpoint directory name.
 
-OpenR1 GRPO uses low reasoning effort, a 2,048-token prompt limit, a 6,144-token response limit and CP2. The [reward function](../rewards/openr1mm.py) scores only the single nonempty `<answer>...</answer>` block after `</think>`. Each launch creates a timestamped run directory under `SAVE_DIR` with logs in `logs/submit.log`. It saves weights every 50 steps in `checkpoint/` and keeps the latest checkpoint. To resume, pass `--load` with an existing checkpoint directory.
+OpenR1 GRPO uses low reasoning effort, a 2,048-token prompt limit, a 6,144-token response limit and CP2. The [reward function](../rewards/openr1mm.py) scores only the single nonempty `<answer>...</answer>` block after `</think>`. By default, it saves a training checkpoint every 50 steps in `${SAVE_DIR}/${EXP_NAME}/checkpoints/` and keeps the two most recent checkpoints.
+
+Both scripts reuse the experiment directory. Keep `SAVE_DIR` and `EXP_NAME` unchanged to resume from an existing training checkpoint. Change either value to start a new experiment. Each launch adds a timestamp to the ClearML task name and writes logs to `${SAVE_DIR}/${EXP_NAME}/logs/submit-<timestamp>.log`.
+
+By default, both scripts follow the logs until the job finishes. Set `RAY_NO_WAIT=1` to return immediately after submission. In this mode, the log file contains only the submission output. Unset the variable or leave it empty to restore blocking mode. Any nonempty value, including `0`, enables nonblocking submission.
 
 ```bash
 SCRIPTS=examples/models/deepseek-v41/scripts

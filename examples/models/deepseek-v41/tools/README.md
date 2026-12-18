@@ -31,7 +31,11 @@ convert=(python "$TOOLS/convert_to_bf16.py" --model-dir "$SOURCE_1017" --save-di
 
 在 head 节点的仓库根目录执行对应的命令，沿用上面的 `MODEL_DIR`。SFT 默认读取 `DATA_DIR/train.jsonl`，如存在 `val.jsonl` 则启用验证。续训已有 SFT 实验时，将 `EXP_NAME` 设为原 checkpoint 目录名。
 
-OpenR1 GRPO 默认采用 Low Thinking、2,048 个提示词 token、6,144 个回答 token 和 CP2。[判分函数](../rewards/openr1mm.py) 只比较 `</think>` 后唯一一对非空 `<answer>...</answer>` 中的答案。每次启动会在 `SAVE_DIR` 下新建带时间戳的实验目录，日志写入 `logs/submit.log`，每 50 步保存一次权重到 `checkpoint/`，只保留最近一份。续训时显式传入 `--load` 和已有的 checkpoint 目录。
+OpenR1 GRPO 默认采用 Low Thinking、2,048 个提示词 token、6,144 个回答 token 和 CP2。[判分函数](../rewards/openr1mm.py) 只比较 `</think>` 后唯一一对非空 `<answer>...</answer>` 中的答案。默认每 50 步保存一次训练状态到 `${SAVE_DIR}/${EXP_NAME}/checkpoints/`，保留最近两份。
+
+两个脚本都使用固定的实验目录。保持 `SAVE_DIR` 和 `EXP_NAME` 不变即可从已有的训练 checkpoint 续训。开始新实验时，请更换其中一个值。每次启动会为 ClearML 任务名和日志文件名加上时间戳，日志保存在 `${SAVE_DIR}/${EXP_NAME}/logs/submit-<时间戳>.log`。
+
+默认提交后会跟随日志，直到任务结束。若需提交后立即返回，设置 `RAY_NO_WAIT=1`。此时日志文件只记录提交过程。恢复阻塞模式时请取消设置或将其置空，`0` 也是非空值。
 
 ```bash
 SCRIPTS=examples/models/deepseek-v41/scripts
