@@ -93,6 +93,7 @@ class SessionSpec:
     observation_started_at: str | None = None
     require_resource_release: bool = False
     trace_headers: dict[str, str] | None = None
+    task_cpu_pool: str | None = None
 
 
 @dataclass

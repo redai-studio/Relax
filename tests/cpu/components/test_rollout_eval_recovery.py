@@ -300,3 +300,154 @@ async def test_new_judge_failure_reaches_drain_while_another_generation_is_pendi
     finally:
         release.set()
         await asyncio.gather(*rollout._eval_handlers)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hybrid", [False, True])
+async def test_agentic_initial_and_periodic_eval_share_generation_but_not_offload(hybrid):
+    from unittest.mock import AsyncMock
+
+    started = [asyncio.Event(), asyncio.Event()]
+    release = [asyncio.Event(), asyncio.Event()]
+    generated = [asyncio.Event(), asyncio.Event()]
+    events = []
+
+    async def score(rollout_id):
+        started[rollout_id].set()
+        await release[rollout_id].wait()
+        events.append(("eval", rollout_id))
+
+    rollout = _component(score, Mock())
+    rollout.config = SimpleNamespace(
+        use_agentic_rollout=True,
+        colocate=not hybrid,
+        hybrid=hybrid,
+        fully_async=hybrid,
+        offload_rollout=not hybrid,
+        eval_interval=2,
+        eval_prompt_data=["eval"],
+        skip_eval_before_train=False,
+        num_rollout=3,
+        max_staleness=0,
+    )
+    rollout._last_published_step = 0
+    rollout.step = 0
+    rollout.status = "running"
+    rollout._stop_event = asyncio.Event()
+    rollout._peer_barrier = None
+    rollout._recovery_gate = Mock(state=None, admit=lambda step: step)
+    rollout.healthy = Mock()
+    rollout.data_system_client = SimpleNamespace(async_get_partition_list=AsyncMock(return_value=[]))
+
+    async def published(step):
+        # Simulate Actor publication after a finished partition, before the next one opens.
+        if step < 2:
+            await rollout.evaluate(step)
+
+    async def generate(rollout_id, *, trace_headers):
+        if rollout_id in (0, 2):
+            index = rollout_id // 2
+            await started[index].wait()
+            generated[index].set()
+        events.append(("train", rollout_id))
+        return True
+
+    async def offload(*, trace_headers):
+        events.append(("offload", rollout.step))
+
+    rollout._maybe_save_data = published
+    rollout.rollout_manager.generate = SimpleNamespace(remote=generate)
+    rollout.rollout_manager.offload = SimpleNamespace(remote=offload)
+    task = asyncio.create_task(rollout._async_run())
+    try:
+        async with asyncio.timeout(5):
+            for i in range(2):
+                await generated[i].wait()
+                assert ("eval", i) not in events
+                assert ("offload", 2 * i) not in events
+                release[i].set()
+            await task
+            await asyncio.gather(*rollout._eval_handlers)
+        assert [i for kind, i in events if kind == "train"] == [0, 1, 2]
+        if hybrid:
+            assert not any(kind == "offload" for kind, _ in events)
+        else:
+            for i in range(2):
+                assert events.index(("eval", i)) < events.index(("offload", 2 * i))
+    finally:
+        for event in release:
+            event.set()
+        task.cancel()
+        await asyncio.gather(task, *rollout._eval_handlers, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_agentic_eval_enters_while_resident_training_generation_is_active(monkeypatch):
+    import threading
+
+    from relax.agentic import rollout as agentic
+
+    training = threading.Event()
+    finish = threading.Event()
+
+    async def train(step):
+        training.set()
+        assert finish.wait(10)
+        return "train"
+
+    async def score(args, step):
+        return "eval"
+
+    args = SimpleNamespace(
+        use_agentic_rollout=True,
+        eval_interval=6,
+        hybrid=True,
+        fully_async=True,
+        num_rollout=10,
+    )
+    monkeypatch.setattr(agentic, "get_agentic_resident_pipeline", lambda: SimpleNamespace(run_step=train))
+    monkeypatch.setattr(agentic, "eval_rollout", score)
+    monkeypatch.setattr(agentic, "_run_on_resident_async_loop", asyncio.run)
+    task = asyncio.create_task(asyncio.to_thread(agentic.generate_rollout, args, 6, None))
+    try:
+        assert await asyncio.to_thread(training.wait, 5)
+        result = await asyncio.wait_for(
+            asyncio.to_thread(agentic.generate_rollout, args, 5, None, evaluation=True), timeout=3
+        )
+        assert result == "eval"
+    finally:
+        finish.set()
+        await task
+
+
+@pytest.mark.asyncio
+async def test_agentic_eval_failure_blocks_offload_and_publication():
+    from unittest.mock import AsyncMock
+
+    async def score(rollout_id):
+        raise EvalJudgeError("score failed")
+
+    rollout = _component(score, Mock())
+    rollout.config = SimpleNamespace(
+        use_agentic_rollout=True,
+        colocate=True,
+        offload_rollout=True,
+        eval_interval=2,
+        skip_eval_before_train=False,
+        num_rollout=1,
+        inference_recovery=True,
+    )
+    rollout.step = 0
+    rollout.status = "running"
+    rollout._stop_event = asyncio.Event()
+    rollout._recovery_gate = Mock(state=None, admit=lambda step: step)
+    rollout.healthy = Mock()
+    rollout.rollout_manager.generate = SimpleNamespace(remote=AsyncMock(return_value=True))
+    rollout.rollout_manager.offload = SimpleNamespace(remote=AsyncMock())
+    with pytest.raises(EvalJudgeError, match="score failed"):
+        await rollout._async_run()
+    rollout.rollout_manager.offload.remote.assert_not_awaited()
+    rollout._recovery_gate.fail.assert_not_called()
+    with pytest.raises(HTTPException) as error:
+        await rollout.is_eval_done()
+    assert error.value.status_code == 500

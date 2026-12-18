@@ -22,7 +22,7 @@ from typing import Any, Deque, List, Optional, Tuple, cast
 
 from tqdm import tqdm
 
-from relax.agentic import format_agentic_event
+from relax.agentic import format_agentic_event, overlaps_agentic_eval
 from relax.agentic.pipeline import (
     GroupExport,
     GroupInput,
@@ -65,6 +65,7 @@ from relax.utils.utils import compute_dp_size
 
 _RESIDENT_PIPELINE: Optional["AgenticResidentPipeline"] = None
 _RESIDENT_ENTRY_LOCK = threading.Lock()
+_EVAL_ENTRY_LOCK = threading.Lock()
 _RESIDENT_ASYNC_LOCK = threading.Lock()
 _RESIDENT_ASYNC_LOOP: asyncio.AbstractEventLoop | None = None
 _RESIDENT_ASYNC_THREAD: threading.Thread | None = None
@@ -1320,7 +1321,7 @@ def init_agentic_resident_pipeline(args, data_source, data_system_client) -> Non
 def shutdown_agentic_resident_pipeline() -> None:
     """Idempotently release the resident Pipeline and its event loop."""
 
-    with _RESIDENT_ENTRY_LOCK:
+    with _RESIDENT_ENTRY_LOCK, _EVAL_ENTRY_LOCK:
         try:
             _run_on_resident_async_loop(_shutdown_agentic_resident_pipeline_async())
         finally:
@@ -1528,7 +1529,9 @@ async def _eval_rollout(
                 stage_recorder=stage_recorder,
                 observed_group_ids=group_ids,
             )
-            if dataset_index + 1 == len(args.eval_datasets):
+            # Reading fleet-wide admission counters resets them. Training
+            # owns the window when both workloads share the same engines.
+            if dataset_index + 1 == len(args.eval_datasets) and not overlaps_agentic_eval(args):
                 eval_metrics.update(
                     {
                         f"eval/{key}": value
@@ -1567,7 +1570,10 @@ async def _eval_rollout(
 def generate_rollout(args, rollout_id, data_source, data_system_client=None, evaluation=False):
     """Run one rollout through the synchronous rollout function contract."""
 
-    with _RESIDENT_ENTRY_LOCK:
+    # Eval owns its event loop and RuntimeDomain. Only training uses the
+    # resident pipeline. Still serialize evaluations against each other.
+    entry_lock = _EVAL_ENTRY_LOCK if evaluation and overlaps_agentic_eval(args) else _RESIDENT_ENTRY_LOCK
+    with entry_lock:
         if evaluation:
             return asyncio.run(eval_rollout(args, rollout_id))
         pipeline = get_agentic_resident_pipeline()
