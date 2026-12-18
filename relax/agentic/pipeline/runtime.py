@@ -1246,15 +1246,16 @@ class TaskCpuCleanupFailures:
 
     def __init__(self) -> None:
         self.event = asyncio.Event()
-        # Stream identity distinguishes retries and concurrent datasets.
-        self._groups: set[RuntimeGroupStream] = set()
+        # Unstarted groups have no registered stream. Their unique session
+        # IDs identify a withdrawal even if the group is later requeued.
+        self._groups: set[RuntimeGroupStream | tuple[str, ...]] = set()
 
-    def record(self, stream: RuntimeGroupStream) -> None:
-        self._groups.add(stream)
+    def record(self, owner: RuntimeGroupStream | tuple[str, ...]) -> None:
+        self._groups.add(owner)
         self.event.set()
 
-    def resolve(self, stream: RuntimeGroupStream) -> None:
-        self._groups.discard(stream)
+    def resolve(self, owner: RuntimeGroupStream | tuple[str, ...]) -> None:
+        self._groups.discard(owner)
         if not self._groups:
             self.event.clear()
 
@@ -1334,6 +1335,7 @@ class RuntimeDomain:
         # cleanup error must wake the other side even if the coordinator
         # cannot be reached, including between training steps.
         self._task_cpu_failures = task_cpu_failure or TaskCpuCleanupFailures()
+        self._pending_cpu_withdrawals: set[tuple[str, ...]] = set()
 
     def set_progress_callback(self, callback: Callable[[], None]) -> None:
         """Connect actor-local changes to the resident control loop."""
@@ -1727,9 +1729,24 @@ class RuntimeDomain:
                 else:
                     acquire.cancel()
                 await finish_before_cancellation(
-                    self._admission_coordinator.release_task_cpus.remote(tuple(costs), cancelled=True),
+                    self._withdraw_task_cpus(tuple(costs)),
                     f"cancel-task-cpus:{group_id}",
                 )
+
+    async def _withdraw_task_cpus(self, session_ids: tuple[str, ...]) -> None:
+        # Bound the RPC inside the cancellation shield. Until the coordinator
+        # acknowledges withdrawal, a delayed acquire may still hold a grant.
+        try:
+            async with asyncio.timeout(_CLEANUP_GRACE_S):
+                await self._admission_coordinator.release_task_cpus.remote(session_ids, cancelled=True)
+        except Exception as error:
+            self._pending_cpu_withdrawals.add(session_ids)
+            self._task_cpu_failures.record(session_ids)
+            self._state_changed.set()
+            self._progress_callback()
+            raise RuntimeGroupError("Task CPU cleanup failed to confirm admission withdrawal") from error
+        self._pending_cpu_withdrawals.discard(session_ids)
+        self._task_cpu_failures.resolve(session_ids)
 
     async def _release_task_cpus(self, stream: RuntimeGroupStream, receipt: tuple[str, ...]) -> None:
         # Shards keep the original member ID across retries. Progress and
@@ -1737,7 +1754,8 @@ class RuntimeDomain:
         outstanding = stream.task_cpu_sessions
         if outstanding and outstanding.intersection(receipt):
             released = tuple(sid for sid in receipt if sid in outstanding)
-            await self._admission_coordinator.release_task_cpus.remote(released)
+            async with asyncio.timeout(_CLEANUP_GRACE_S):
+                await self._admission_coordinator.release_task_cpus.remote(released)
             outstanding.difference_update(released)
 
     def _confirm_session_resources(self, stream: RuntimeGroupStream, session_ids: Tuple[str, ...]) -> None:
@@ -2277,6 +2295,15 @@ class RuntimeDomain:
                     await self._mark_unconfirmed_task_cpus(tuple(outstanding))
                 except (TimeoutError, ray.exceptions.RayError) as error:
                     raise RuntimeGroupError("Runtime shutdown has unconfirmed task CPU reservations") from error
+        if self._budget_task_cpus and self._pending_cpu_withdrawals:
+            # Cancelled prepare tasks have no shard receipt to replay. Retry
+            # their idempotent withdrawals concurrently within one grace period.
+            outcomes = await asyncio.gather(
+                *(self._withdraw_task_cpus(ids) for ids in self._pending_cpu_withdrawals), return_exceptions=True
+            )
+            for outcome in outcomes:
+                if isinstance(outcome, BaseException):
+                    raise outcome
         capacity = self.session_capacity_snapshot()
         if capacity is not None and capacity["outstanding"]:
             raise RuntimeGroupError(f"Runtime shutdown has unconfirmed task resources: {capacity}")

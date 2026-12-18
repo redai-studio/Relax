@@ -389,12 +389,13 @@ async def test_shutdown_timeout_wakes_peer_and_keeps_unconfirmed_debit(cleanup_p
     evaluation, e = create("eval", "e")
     await owner.acquire_task_cpus("eval", {"e": 4})
 
-    async def stall(*args):
+    async def stall(*args, **kwargs):
         await asyncio.Event().wait()
 
     e.shard.handle.release_group.remote.side_effect = stall
     if coordinator_stalled:
         monkeypatch.setattr(evaluation._admission_coordinator.mark_task_cpus_unconfirmed, "remote", stall)
+        monkeypatch.setattr(train._admission_coordinator.release_task_cpus, "remote", stall)
     evaluation._schedule_group_cleanup(e, drop=False)
     async with asyncio.timeout(2):
         waiting = asyncio.create_task(train._acquire_task_cpus("train", {"t": 1}, None))
@@ -402,9 +403,60 @@ async def test_shutdown_timeout_wakes_peer_and_keeps_unconfirmed_debit(cleanup_p
             await asyncio.sleep(0)
         with pytest.raises(RuntimeGroupError, match="unconfirmed task CPU"):
             await evaluation.shutdown()
-        with pytest.raises(RuntimeGroupError, match="cleanup failed"):
+        with pytest.raises(RuntimeGroupError, match="withdrawal" if coordinator_stalled else "cleanup failed"):
             await waiting
-    assert not owner._task_cpu_budget.waiting
     assert owner._task_cpu_budget.reserved == {"e": 4}
-    if not coordinator_stalled:
+    if coordinator_stalled:
+        assert owner._task_cpu_budget.waiting == {"train": {"t": 1}}
+        with pytest.raises(RuntimeGroupError, match="withdrawal"):
+            await asyncio.wait_for(train.shutdown(), 1)
+    else:
+        assert not owner._task_cpu_budget.waiting
         assert owner._task_cpu_budget.unconfirmed == {"e"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("defer", [True, False])
+async def test_stalled_withdrawal_blocks_admission_until_shutdown_replay(cleanup_pair, monkeypatch, defer):
+    from relax.agentic.pipeline import RuntimeGroupError, runtime
+
+    monkeypatch.setattr(runtime, "_CLEANUP_GRACE_S", 0.05)
+    owner, create = cleanup_pair
+    train, _ = create("train", "t")
+    peer, _ = create("eval", "e")
+    granted = asyncio.Event()
+    withdrawing = asyncio.Event()
+
+    async def lost_reply(group, costs):
+        await owner.acquire_task_cpus(group, costs)
+        granted.set()
+        await asyncio.Event().wait()
+
+    async def stall(session_ids, *, cancelled):
+        assert cancelled
+        withdrawing.set()
+        await asyncio.Event().wait()
+
+    coordinator = train._admission_coordinator
+    coordinator.acquire_task_cpus.remote = lost_reply
+    coordinator.release_task_cpus.remote = stall
+    decision = asyncio.get_running_loop().create_future()
+    task = asyncio.create_task(train._acquire_task_cpus("train", {"t": 2}, decision))
+    async with asyncio.timeout(2):
+        await granted.wait()
+        if defer:
+            decision.set_result(False)
+        else:
+            task.cancel()
+        await withdrawing.wait()
+        task.cancel()
+        with pytest.raises(RuntimeGroupError, match="withdrawal"):
+            await task
+        assert owner._task_cpu_budget.reserved == {"t": 2}
+        with pytest.raises(RuntimeGroupError, match="cleanup failed"):
+            await peer._acquire_task_cpus("eval", {"e": 1}, None)
+        coordinator.release_task_cpus.remote = owner.release_task_cpus
+        coordinator.acquire_task_cpus.remote = owner.acquire_task_cpus
+        await train.shutdown()
+        assert not owner._task_cpu_budget.reserved
+        assert await peer._acquire_task_cpus("eval", {"e": 4}, None) == "default"
