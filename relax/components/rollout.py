@@ -14,6 +14,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from ray import serve
 
+from relax.agentic import overlaps_agentic_eval
 from relax.components.base import Base
 from relax.components.recovery import RecoveryGate
 from relax.distributed.coordination import PeerStepBarrier
@@ -455,6 +456,13 @@ class Rollout(Base):
             if self._eval_error is None or isinstance(error, EvalJudgeError):
                 self._eval_error = error
 
+    async def _wait_for_evaluations(self) -> None:
+        if self._eval_handlers:
+            await asyncio.gather(*(asyncio.shield(task) for task in self._eval_handlers))
+        # The completion callback may already have retired a failed task.
+        if self._eval_error is not None:
+            raise self._eval_error
+
     async def _async_run(self) -> None:
         from relax.engine.sft.runtime import is_offline_mode
 
@@ -464,15 +472,16 @@ class Rollout(Base):
             return
         try:
             if self.config.eval_interval is not None and self.step == 0 and not self.config.skip_eval_before_train:
-                await asyncio.shield(self._start_eval(rollout_id=0))
+                self._start_eval(rollout_id=0)
+            overlap_eval = overlaps_agentic_eval(self.config)
             partition_complete = None
             while True:
                 local_step = self.step
 
-                if self._eval_error is not None:
+                if not overlap_eval:
+                    await self._wait_for_evaluations()
+                elif self._eval_error is not None:
                     raise self._eval_error
-                if self._eval_handlers:
-                    await asyncio.gather(*(asyncio.shield(task) for task in self._eval_handlers))
 
                 if self._stop_event.is_set():
                     self._logger.info("Rollout loop stopping by request")
@@ -509,10 +518,14 @@ class Rollout(Base):
                         partition_complete = await self.rollout_manager.generate.remote(
                             rollout_id=local_step, trace_headers=tracing.current_headers()
                         )
+                        if overlap_eval and (self.config.offload_rollout or not getattr(self.config, "hybrid", False)):
+                            await self._wait_for_evaluations()
                         if self.config.offload_rollout:
                             await self.rollout_manager.offload.remote(trace_headers=tracing.current_headers())
                     except Exception as e:
                         span.mark_error(e)
+                        if isinstance(e, EvalJudgeError) and getattr(self.config, "inference_recovery", False):
+                            raise
                         error_msg = f"Rollout generation failed at step {local_step}: {type(e).__name__}: {str(e)}"
                         self._logger.exception(error_msg)
                         self._recovery_gate.fail(e)
@@ -667,6 +680,8 @@ class Rollout(Base):
             error_msg = f"Evaluation failed for train_step {train_step}: {type(e).__name__}: {str(e)}"
             self._logger.exception(error_msg)
             self.healthy.report_error.remote("rollout", error_msg)
+            if overlaps_agentic_eval(self.config):
+                raise HTTPException(status_code=500, detail="Failed to schedule Agentic evaluation") from e
             return {"status": "error", "message": error_msg}
 
     @app.get("/predict")
@@ -751,7 +766,9 @@ class Rollout(Base):
     async def is_eval_done(self):
         """Check whether the previous evaluation has finished (success or
         failure)."""
-        return {"done": all(task.done() for task in self._eval_handlers)}
+        if self._eval_error is not None and overlaps_agentic_eval(self.config):
+            raise HTTPException(status_code=500, detail="Agentic evaluation failed")
+        return {"done": not self._eval_handlers}
 
     @app.get("/end_update_weight")
     async def end_update_weight(self):

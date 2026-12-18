@@ -658,10 +658,13 @@ Logical train demand is `L = agentic_concurrency * n_samples_per_prompt`. For ea
 Eval members also generate independently after lease. Ordinary RM uses singleton Runtime Groups; Group RM keeps the
 sampled Group size. Both preserve their existing complete export and reward semantics.
 
-For a shared executor, budget at least `max(L, max(E_d))` available task slots when training resources are gone before
-Eval. When prelaunch, partial rollout, or fully async retains training resources during Eval, budget `L + max(E_d)`.
-Dedicated pools need separate train and Eval budgets. These are logical demand estimates: background cleanup and other
-jobs can keep additional external resources alive. The external service enforces its physical quotas.
+In synchronous Colocate and Hybrid runs with Megatron, initial and periodic Eval can share a policy version with training generation. Colocate waits for Eval before offloading the engines. Hybrid waits before publishing new weights. Evaluation failures block the transition. Training owns the reset-on-read fleet KV counters during overlap. Budget `L + max(E_d)` task slots on a shared executor. Use `max(L, max(E_d))` only when training resources have already been released before Eval.
+
+To limit external task CPUs, set `--agentic-task-cpu-budget 32` and give every train and Eval sample a positive integer `metadata.task_cpus`. The default of zero disables the limit. Optional `--agentic-task-cpu-pools '{"a":16,"b":16}'` partitions the total budget. Each Group must fit in a single pool. The coordinator admits the earliest queued Group that fits. If cleanup retries exhaust without a receipt, the affected CPUs remain reserved. Training and Eval share the cleanup failure signal so pending Groups fail without waiting for paused training tasks to release their CPUs. The executor reads `RELAX_TASK_CPU_POOL` and enforces physical allocation. Leave enough room for Eval while paused training tasks hold resources.
+
+With the budget enabled, the agent must write a JSON receipt to `RELAX_RESOURCE_RELEASE_PATH` after cleanup. Set `schema` to 1 and `status` to `released`. Copy `RELAX_SESSION_ID` into `session_id` and `RELAX_RESOURCE_RELEASE_NONCE` into `nonce`. The runtime returns each reservation after confirming process exit and the receipt.
+
+For manual DP-aware routing with a configured maximum number of running requests per engine, the scheduler uses the last reported `dp_engine_id` and `dp_rank` to prioritize requests with available slots. A single engine only needs to return `dp_rank`. Multiple engines without identities retain FIFO order. Routing and the global concurrency limit remain unchanged.
 
 Independent member generation allows ready members to make progress when an executor queues their siblings. It does
 not resolve application dependencies on work waiting in the same saturated pool. KV controls address another resource;

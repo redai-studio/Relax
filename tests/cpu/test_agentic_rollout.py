@@ -2110,6 +2110,32 @@ async def test_request_permit_normalizes_acquire_cancellation(outcome: str) -> N
     shard._sglang_request_limiter.release_request_permit.remote.assert_not_awaited()
 
 
+async def test_request_permit_lost_acquire_reply_cancels_before_retry() -> None:
+    from ray.exceptions import ActorUnavailableError
+
+    held = set()
+    calls = []
+
+    async def acquire(pid):
+        assert not held
+        held.add(pid)
+        calls.append(pid)
+        if len(calls) == 1:
+            raise ActorUnavailableError("connection reset", None)
+        return True
+
+    shard = _request_permit_shard(AsyncMock(side_effect=acquire))
+    limiter = shard._sglang_request_limiter
+    limiter.cancel_request_permit.remote.side_effect = held.remove
+    limiter.release_request_permit.remote.side_effect = held.remove
+    async with shard._sglang_request_permit():
+        assert len(set(calls)) == 2
+        assert held == {calls[1]}
+    assert not held
+    limiter.cancel_request_permit.remote.assert_awaited_once_with(calls[0])
+    limiter.release_request_permit.remote.assert_awaited_once_with(calls[1])
+
+
 async def test_request_permit_compensation_accepts_ray_cancellation() -> None:
     acquire = AsyncMock(side_effect=_ray_task_cancellation(wrapped=True))
     shard = _request_permit_shard(AsyncMock())
@@ -3732,7 +3758,7 @@ async def test_agentic_503_is_pre_dispatch_before_permit_cleanup_finishes():
     never = asyncio.Event()
 
     @asynccontextmanager
-    async def slow_release_permit():
+    async def slow_release_permit(hint=None):
         try:
             yield
         finally:

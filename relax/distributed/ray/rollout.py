@@ -13,6 +13,7 @@ import random
 import threading
 import time
 import uuid
+from concurrent.futures import Future
 from typing import Any, Optional
 
 import ray
@@ -24,6 +25,7 @@ from ray.actor import ActorHandle
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH, GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_WEIGHTS
 
+from relax.agentic import overlaps_agentic_eval
 from relax.backends.sglang.admin_auth import get_engine_admin_headers, get_engine_admin_key, prepare_rollout_admin_key
 from relax.backends.sglang.sglang_engine import RouterWorkerCleanup, SGLangEngine, remove_dead_router_worker
 from relax.core.node_group_affinity import (
@@ -1481,6 +1483,24 @@ class RolloutManager(ReloadableMixin):
                 # Routers are child processes of this Ray actor, so its process
                 # owns the registry; the Controller driver's registry is separate.
                 stop_launched_routers()
+                if overlaps_agentic_eval(getattr(self, "args", None)):
+                    from relax.agentic.rollout import shutdown_agentic_resident_pipeline
+
+                    # A cancelled Ray call can still own the entry lock in a
+                    # worker thread. Never spend the controller's disposal
+                    # deadline waiting for it or for remote resource receipts.
+                    result: Future[None] = Future()
+
+                    def cleanup() -> None:
+                        try:
+                            shutdown_agentic_resident_pipeline()
+                        except BaseException as error:
+                            result.set_exception(error)
+                        else:
+                            result.set_result(None)
+
+                    threading.Thread(target=cleanup, daemon=True).start()
+                    result.result(timeout=1)
 
     def get_recovery_children(self) -> list[Any]:
         """Return owned Ray children; Router subprocesses stay in this

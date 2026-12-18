@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass
 from typing import Any
 
@@ -16,6 +16,7 @@ import ray
 from prometheus_client.parser import text_string_to_metric_families
 
 from relax.agentic.session.admission import AdmissionAction, AdmissionReason, BudgetState, GrantResult, WorkerSnapshot
+from relax.agentic.session.task_budget import TaskCpuBudget
 from relax.utils.http_utils import router_worker_base_urls
 
 
@@ -82,19 +83,97 @@ def _decision(
     }
 
 
+RankHint = tuple[str, int]
+
+
+class RankAwarePermits:
+    """Prefer a sticky session whose last rank has room.
+
+    Hints never change routing.
+    """
+
+    def __init__(self, capacity: int, slots: int):
+        self.capacity = capacity
+        self.slots = slots
+        self.active: dict[str, RankHint | None] = {}
+        self.loads: Counter[RankHint] = Counter()
+        self.waiters: dict[str, tuple[RankHint | None, int, asyncio.Future]] = {}
+        self.grants = 0
+
+    async def acquire(self, permit_id: str, hint: RankHint | None) -> None:
+        ready = asyncio.get_running_loop().create_future()
+        # Allow at most one extra fleet turnover beyond the original FIFO position.
+        self.waiters[permit_id] = (hint, self.grants + len(self.waiters) + self.capacity, ready)
+        self._grant()
+        try:
+            await ready
+        except asyncio.CancelledError:
+            self.waiters.pop(permit_id, None)
+            if permit_id in self.active:
+                self.release(permit_id)
+            raise
+
+    def release(self, permit_id: str) -> None:
+        hint = self.active.pop(permit_id)
+        if hint is not None:
+            self.loads[hint] -= 1
+            if not self.loads[hint]:
+                del self.loads[hint]
+        self._grant()
+
+    def _grant(self) -> None:
+        while self.waiters and len(self.active) < self.capacity:
+            # Fall back to the oldest live request when every known rank is full.
+            chosen = None
+            for key, (hint, deadline, ready) in self.waiters.items():
+                if ready.cancelled():
+                    continue
+                if chosen is None:
+                    chosen = key
+                    if self.grants >= deadline:
+                        break
+                if hint is None or self.loads[hint] < self.slots:
+                    chosen = key
+                    break
+            if chosen is None:
+                return
+            hint, _, ready = self.waiters.pop(chosen)
+            self.active[chosen] = hint
+            if hint is not None:
+                self.loads[hint] += 1
+            self.grants += 1
+            ready.set_result(None)
+
+
 @ray.remote(max_concurrency=_MAX_CONCURRENCY)
 class AdmissionCoordinator:
     """Single-writer token ledger and FIFO waiter queue shared by all
     Shards."""
 
     def __init__(self, args: Any) -> None:
+        self._task_cpu_budget = TaskCpuBudget(
+            getattr(args, "agentic_task_cpu_budget", 0), getattr(args, "agentic_task_cpu_pools", None)
+        )
+        self._task_cpu_changed = asyncio.Event()
         self._program_admission = bool(args.agentic_program_admission)
         self._router_ip = args.sglang_router_ip
         self._router_port = args.sglang_router_port
         self._max_wait_s = float(args.agentic_admission_max_wait_s)
-        self._request_permits = asyncio.BoundedSemaphore(
-            args.sglang_server_concurrency * args.rollout_num_gpus // args.rollout_num_gpus_per_engine
-        )
+        capacity = args.sglang_server_concurrency * args.rollout_num_gpus // args.rollout_num_gpus_per_engine
+        dp = max(getattr(args, "sglang_dp_size", 1) or 1, getattr(args, "sglang_attn_dp_size", 1) or 1)
+        slots = (getattr(args, "sglang_max_running_requests", None) or 0) // dp
+        policy = getattr(args, "sglang_router_policy", None) or getattr(args, "router_policy", None)
+        if (
+            slots
+            and dp > 1
+            and policy == "manual"
+            and getattr(args, "router_dp_aware", False)
+            and not getattr(args, "_sglang_router_pd_disaggregation", False)
+            and getattr(args, "prefill_num_servers", None) is None
+        ):
+            self._request_permits = RankAwarePermits(capacity, slots)
+        else:
+            self._request_permits = asyncio.BoundedSemaphore(capacity)
         self._active_request_permits: set[str] = set()
         self._cancelled_request_permits: dict[str, bool] = {}
         self._state = BudgetState(
@@ -123,12 +202,47 @@ class AdmissionCoordinator:
         self._router_ip, self._router_port = router_ip, router_port
         await self.start()
 
-    async def acquire_request_permit(self, permit_id: str) -> bool:
+    async def acquire_task_cpus(self, group_id: str, costs: dict[str, int]) -> str:
+        """One wait per Group, woken by ledger changes."""
+        while True:
+            changed = self._task_cpu_changed
+            status = self._task_cpu_budget.reserve(group_id, costs)
+            if status.get("cancelled"):
+                raise RuntimeError(f"Task CPU admission cancelled for {group_id}")
+            if status["granted"]:
+                pool = status["pool"]
+                self._notify_task_cpu_change()
+                return pool
+            await changed.wait()
+
+    async def release_task_cpus(self, session_ids: tuple[str, ...], *, cancelled: bool = False) -> None:
+        for session_id in session_ids:
+            self._task_cpu_budget.release(session_id, cancelled=cancelled)
+        self._notify_task_cpu_change()
+
+    async def mark_task_cpus_unconfirmed(self, session_ids: tuple[str, ...]) -> None:
+        self._task_cpu_budget.mark_unconfirmed(session_ids)
+        self._notify_task_cpu_change()
+
+    def _notify_task_cpu_change(self) -> None:
+        self._task_cpu_changed.set()
+        self._task_cpu_changed = asyncio.Event()
+
+    def _free_permit(self, permit_id: str) -> None:
+        if isinstance(self._request_permits, RankAwarePermits):
+            self._request_permits.release(permit_id)
+        else:
+            self._request_permits.release()
+
+    async def acquire_request_permit(self, permit_id: str, hint: RankHint | None = None) -> bool:
         if self._cancelled_request_permits.pop(permit_id, False):
             return False
-        await self._request_permits.acquire()
+        if isinstance(self._request_permits, RankAwarePermits):
+            await self._request_permits.acquire(permit_id, hint)
+        else:
+            await self._request_permits.acquire()
         if self._cancelled_request_permits.pop(permit_id, False):
-            self._request_permits.release()
+            self._free_permit(permit_id)
             return False
         self._active_request_permits.add(permit_id)
         return True
@@ -137,7 +251,7 @@ class AdmissionCoordinator:
     async def cancel_request_permit(self, permit_id: str) -> None:
         if permit_id in self._active_request_permits:
             self._active_request_permits.remove(permit_id)
-            self._request_permits.release()
+            self._free_permit(permit_id)
             return
         self._cancelled_request_permits[permit_id] = True
 
@@ -146,7 +260,7 @@ class AdmissionCoordinator:
         if permit_id not in self._active_request_permits:
             return
         self._active_request_permits.remove(permit_id)
-        self._request_permits.release()
+        self._free_permit(permit_id)
 
     async def acquire(self, request: dict[str, Any]) -> dict[str, Any]:
         ticket_id = str(request["ticket_id"])

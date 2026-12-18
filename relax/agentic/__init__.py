@@ -28,3 +28,19 @@ def format_agentic_event(component: str, event: str, **fields: Any) -> str:
 
 def format_agentic_status(message: str) -> str:
     return f"{format_badge('AGENTIC')} {_ANSI_EVENT}{message}{_ANSI_RESET}"
+
+
+def overlaps_agentic_eval(args: Any) -> bool:
+    """Share one policy version between Agentic evaluation and rollout
+    generation."""
+    return bool(
+        getattr(args, "use_agentic_rollout", False)
+        # Only Megatron publishes through complete_inference_step's eval barrier.
+        and getattr(args, "train_backend", "megatron") == "megatron"
+        and getattr(args, "eval_interval", None) is not None
+        and getattr(args, "num_rollout", 0) > 0
+        and (
+            getattr(args, "hybrid", False)
+            or (getattr(args, "colocate", False) and not getattr(args, "fully_async", False))
+        )
+    )

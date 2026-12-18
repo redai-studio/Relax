@@ -22,7 +22,7 @@ from typing import Any, Deque, List, Optional, Tuple, cast
 
 from tqdm import tqdm
 
-from relax.agentic import format_agentic_event
+from relax.agentic import format_agentic_event, overlaps_agentic_eval
 from relax.agentic.pipeline import (
     GroupExport,
     GroupInput,
@@ -33,6 +33,7 @@ from relax.agentic.pipeline.reward import RewardDomain
 from relax.agentic.pipeline.runtime import (
     RuntimeDomain,
     RuntimeGroupStream,
+    TaskCpuCleanupFailures,
     agentic_eval_concurrency_from_args,
     finish_before_cancellation,
     load_agentic_compiler_resources,
@@ -65,9 +66,11 @@ from relax.utils.utils import compute_dp_size
 
 _RESIDENT_PIPELINE: Optional["AgenticResidentPipeline"] = None
 _RESIDENT_ENTRY_LOCK = threading.Lock()
+_EVAL_ENTRY_LOCK = threading.Lock()
 _RESIDENT_ASYNC_LOCK = threading.Lock()
 _RESIDENT_ASYNC_LOOP: asyncio.AbstractEventLoop | None = None
 _RESIDENT_ASYNC_THREAD: threading.Thread | None = None
+_RESIDENT_TASK_CPU_FAILURE: TaskCpuCleanupFailures | None = None
 _METADATA_METRIC_SKIP = {TRACE_KEY, "id", "index", "sample_index", "group_index", "start_rollout_id", "rollout_turns"}
 logger = get_logger(__name__)
 _IDLE_HEARTBEAT_INTERVAL_S = 30.0
@@ -1110,7 +1113,12 @@ async def _init_agentic_resident_pipeline_async(
         reward_domain = RewardDomain(args, "train", group_filter)
         transfer_domain = TransferDomain(args=args)
         concurrency = args.agentic_concurrency
-        runtime_domain = await RuntimeDomain.connect(args, "train", concurrency)
+        runtime_domain = await RuntimeDomain.connect(
+            args,
+            "train",
+            concurrency,
+            task_cpu_failure=_RESIDENT_TASK_CPU_FAILURE if overlaps_agentic_eval(args) else None,
+        )
         prepare_domain = PrepareDomain(
             "train",
             data_source,
@@ -1246,7 +1254,7 @@ def _run_on_resident_async_loop(coro):
     alive between calls instead of recreating it with asyncio.run().
     """
 
-    global _RESIDENT_ASYNC_LOOP, _RESIDENT_ASYNC_THREAD
+    global _RESIDENT_ASYNC_LOOP, _RESIDENT_ASYNC_THREAD, _RESIDENT_TASK_CPU_FAILURE
     with _RESIDENT_ASYNC_LOCK:
         loop = _RESIDENT_ASYNC_LOOP
         if loop is None or loop.is_closed():
@@ -1263,6 +1271,7 @@ def _run_on_resident_async_loop(coro):
             )
             thread.start()
             _RESIDENT_ASYNC_LOOP = loop
+            _RESIDENT_TASK_CPU_FAILURE = TaskCpuCleanupFailures()
             _RESIDENT_ASYNC_THREAD = thread
         elif threading.current_thread() is _RESIDENT_ASYNC_THREAD:
             raise RuntimeError("Agentic resident loop cannot synchronously wait on itself.")
@@ -1272,11 +1281,12 @@ def _run_on_resident_async_loop(coro):
 
 
 def _shutdown_resident_async_loop() -> None:
-    global _RESIDENT_ASYNC_LOOP, _RESIDENT_ASYNC_THREAD
+    global _RESIDENT_ASYNC_LOOP, _RESIDENT_ASYNC_THREAD, _RESIDENT_TASK_CPU_FAILURE
     with _RESIDENT_ASYNC_LOCK:
         loop = _RESIDENT_ASYNC_LOOP
         thread = _RESIDENT_ASYNC_THREAD
         _RESIDENT_ASYNC_LOOP = None
+        _RESIDENT_TASK_CPU_FAILURE = None
         _RESIDENT_ASYNC_THREAD = None
     if loop is None:
         return
@@ -1313,14 +1323,15 @@ def init_agentic_resident_pipeline(args, data_source, data_system_client) -> Non
                 )
             )
         except BaseException:
-            _shutdown_resident_async_loop()
+            with _EVAL_ENTRY_LOCK:
+                _shutdown_resident_async_loop()
             raise
 
 
 def shutdown_agentic_resident_pipeline() -> None:
     """Idempotently release the resident Pipeline and its event loop."""
 
-    with _RESIDENT_ENTRY_LOCK:
+    with _RESIDENT_ENTRY_LOCK, _EVAL_ENTRY_LOCK:
         try:
             _run_on_resident_async_loop(_shutdown_agentic_resident_pipeline_async())
         finally:
@@ -1509,14 +1520,23 @@ async def _eval_rollout(
     eval_metrics = {}
     reward_key = args.eval_reward_key or args.reward_key
     for dataset_index, dataset_cfg in enumerate(args.eval_datasets):
-        samples = _build_eval_samples(args, dataset_cfg)
+        samples = (
+            await asyncio.to_thread(_build_eval_samples, args, dataset_cfg)
+            if overlaps_agentic_eval(args)
+            else _build_eval_samples(args, dataset_cfg)
+        )
         progress = tqdm(total=len(samples), desc=f"Eval {dataset_cfg.name}", unit="sample")
         grouped_samples: dict[int, list[Sample]] = {}
         for sample in samples:
             grouped_samples.setdefault(cast(int, sample.group_index), []).append(sample)
         eval_group_size = dataset_cfg.n_samples_per_eval_prompt
         eval_concurrency = _agentic_eval_runtime_concurrency(args, eval_group_size)
-        runtime_domain = await RuntimeDomain.connect(args, "eval", eval_concurrency)
+        runtime_domain = await RuntimeDomain.connect(
+            args,
+            "eval",
+            eval_concurrency,
+            task_cpu_failure=_RESIDENT_TASK_CPU_FAILURE if overlaps_agentic_eval(args) else None,
+        )
         try:
             scored_groups = await _eval_groups(
                 eval_id=rollout_id,
@@ -1528,7 +1548,9 @@ async def _eval_rollout(
                 stage_recorder=stage_recorder,
                 observed_group_ids=group_ids,
             )
-            if dataset_index + 1 == len(args.eval_datasets):
+            # Reading fleet-wide admission counters resets them. Training
+            # owns the window when both workloads share the same engines.
+            if dataset_index + 1 == len(args.eval_datasets) and not overlaps_agentic_eval(args):
                 eval_metrics.update(
                     {
                         f"eval/{key}": value
@@ -1567,6 +1589,14 @@ async def _eval_rollout(
 def generate_rollout(args, rollout_id, data_source, data_system_client=None, evaluation=False):
     """Run one rollout through the synchronous rollout function contract."""
 
+    overlap = overlaps_agentic_eval(args)
+    if evaluation and overlap:
+        # Eval owns a separate RuntimeDomain, but shares loop-bound reward
+        # permits and HTTP clients with training. run_coroutine_threadsafe
+        # captures the caller's context, including deferred eval rewards.
+        with _EVAL_ENTRY_LOCK:
+            return _run_on_resident_async_loop(eval_rollout(args, rollout_id))
+
     with _RESIDENT_ENTRY_LOCK:
         if evaluation:
             return asyncio.run(eval_rollout(args, rollout_id))
@@ -1586,4 +1616,7 @@ def generate_rollout(args, rollout_id, data_source, data_system_client=None, eva
                 try:
                     _run_on_resident_async_loop(_shutdown_agentic_resident_pipeline_async())
                 finally:
-                    _shutdown_resident_async_loop()
+                    # A final evaluation can arrive after training has returned.
+                    # Keep its reward loop alive until RolloutManager disposal.
+                    if not overlap:
+                        _shutdown_resident_async_loop()

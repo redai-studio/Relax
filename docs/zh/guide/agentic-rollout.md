@@ -623,9 +623,13 @@ Train 与 Eval 分开采集，Eval 路径为 `eval/<dataset>/agentic/startup/`�
 Eval 成员在 lease 后也独立生成。Ordinary RM 内部使用 singleton Runtime Group，Group RM 保留采样组大小；
 两者都保留原有完整导出与 reward 语义。
 
-共用 executor 时，如果训练资源在 Eval 前已经退出，应至少预留 `max(L, max(E_d))` 个可用任务槽位；如果 prelaunch、
-partial rollout 或 fully async 让训练资源留存到 Eval，应按 `L + max(E_d)` 预算。独立资源池分别计算训练和 Eval
-预算。这些是逻辑需求估算，后台清理和其他作业可能继续占用额外的外部资源，物理配额由外部服务约束。
+使用 Megatron 后端时，同步 Colocate 和 Hybrid 模式下的首次和定期 Eval 可以与训练采样共用同一版本的推理引擎。Colocate 在卸载引擎前等待 Eval，Hybrid 在发布下一版权重前等待 Eval。评测失败会阻止切换。并行期间，训练侧负责读取会重置的全局 KV 指标。共用 executor 时，按 `L + max(E_d)` 估算并发任务槽位。只有训练资源在 Eval 开始前已释放时，才可按 `max(L, max(E_d))` 估算。
+
+如需限制外部任务的 CPU 总量，设置 `--agentic-task-cpu-budget 32`，并在每个训练和评测样本的 `metadata.task_cpus` 中填写正整数。默认值 0 关闭限制。可用 `--agentic-task-cpu-pools '{"a":16,"b":16}'` 划分资源池，各池总和须等于总预算。整组任务必须能放入同一个池。调度器按排队顺序选择当前能放入池中的第一组。若清理重试后仍缺少回执，对应配额继续扣留。训练和评测共享清理失败通知，等待中的组会报错退出，避免等待已暂停的训练组释放资源。执行器通过 `RELAX_TASK_CPU_POOL` 获取池名并负责实际资源分配。为并行评测留足资源，避免已暂停的训练任务占满所有池。
+
+开启预算后，外部任务须在清理资源后向 `RELAX_RESOURCE_RELEASE_PATH` 写入 JSON 回执。设置 `schema` 为 1、`status` 为 `released`，并分别从 `RELAX_SESSION_ID` 和 `RELAX_RESOURCE_RELEASE_NONCE` 读取 `session_id` 和 `nonce`。框架确认进程退出和回执后才归还对应配额。
+
+手动路由启用 DP 感知且配置了每个引擎的最大并发请求数时，调度器可根据上一次请求返回的 `dp_engine_id` 和 `dp_rank` 优先放行有空位的请求。单引擎只需返回 `dp_rank`。多引擎缺少引擎标识时，调度器沿用先到先服务的顺序。全局并发上限和实际路由仍由原有配置决定。
 
 成员独立生成能让已就绪成员在兄弟成员排队时推进，但应用层若依赖同一饱和资源池中尚未启动的工作，仍可能等待。
 KV 控制管理另一类资源，参见 [Agentic KV Scheduling](./agentic-kv-scheduling.md)。
