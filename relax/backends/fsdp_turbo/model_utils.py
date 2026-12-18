@@ -22,6 +22,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional
 
+from relax.backends.fsdp_turbo.kimi_k31 import build_kimi_turbo, is_kimi_k31, kimi_token_nll
 from relax.backends.fsdp_turbo.router_precision import enable_qwen4_router_fp32
 from relax.engine.sft.runtime import is_sft_mode
 from relax.utils.device import make_current_torch_device
@@ -829,10 +830,11 @@ def _supervised_mask(loss_mask: torch.Tensor, total_length: int, device: torch.d
     return aligned[: total_length - 1].to(device=device)
 
 
-def _chunked_sft_targets(
+def _sft_projection_targets(
     model: torch.nn.Module, input_ids: torch.Tensor, rollout_data: Mapping[str, Any], microbatch: Sequence[int]
 ) -> torch.Tensor | None:
-    if not getattr(getattr(model, "model", model), "sft_chunk_rows", 0):
+    inner = getattr(model, "model", model)
+    if not getattr(inner, "sft_chunk_rows", 0) and not getattr(inner, "_relax_kimi_sft", False):
         return None
 
     targets = torch.full_like(input_ids[:, 1:], -100)
@@ -859,6 +861,62 @@ def sft_step_supervised_tokens(rollout_data: Mapping[str, Any]) -> int:
     return total
 
 
+def _sft_token_nll(
+    model: torch.nn.Module,
+    rollout_data: Mapping[str, Any],
+    microbatch: Sequence[int],
+    device: torch.device,
+    mtp_loss_scaling: float | None = None,
+) -> torch.Tensor:
+    # Kimi compacts image spans and selects supervised positions on the original
+    # CPU batch. Only compact IDs, image inputs and projection indices move to NPU.
+    kimi = getattr(getattr(model, "model", None), "_relax_kimi_sft", False)
+    input_device = torch.device("cpu") if kimi else device
+    tokens = rollout_data["tokens"]
+    total_lengths = rollout_data["total_lengths"]
+    mm_kwargs = _collate_multimodal_inputs(
+        rollout_data.get("multimodal_train_inputs"),
+        microbatch,
+        input_device,
+        preserve_vision_metadata=getattr(getattr(model, "model", model), "_relax_vision_metadata", False),
+    )
+
+    eos_token_id = None
+    for candidate in (model, getattr(model, "model", None)):  # unwrap FSDPTurbo
+        config = getattr(candidate, "config", None)
+        for token_config in (getattr(config, "text_config", None), config):
+            eos_token_id = getattr(token_config, "eos_token_id", None)
+            if isinstance(eos_token_id, (list, tuple)):
+                eos_token_id = eos_token_id[0] if eos_token_id else None
+            if eos_token_id is not None:
+                break
+        if eos_token_id is not None:
+            break
+    input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], input_device, pad_id_token=eos_token_id)
+    mtp_labels = None
+    mtp_loss_mask = None
+    if mtp_loss_scaling:
+        mtp_labels = input_ids.masked_fill(~attention_mask.bool(), -100)
+        mtp_loss_mask = torch.zeros_like(input_ids, dtype=torch.bool)
+        for row, sample_index in enumerate(microbatch):
+            total_length = int(total_lengths[sample_index])
+            supervised = rollout_data["loss_masks"][sample_index].to(device=device, dtype=torch.bool)
+            # Position i supervises token i+1, matching Megatron's full_loss_masks.
+            mtp_loss_mask[row, : total_length - 1] = supervised[1:total_length]
+    targets = _sft_projection_targets(model, input_ids, rollout_data, microbatch)
+    if kimi:
+        return kimi_token_nll(model, input_ids, targets, mm_kwargs, device)
+    return _forward_token_nll(
+        model,
+        input_ids,
+        attention_mask,
+        labels=mtp_labels,
+        mtp_loss_mask=mtp_loss_mask,
+        sft_targets=targets,
+        **mm_kwargs,
+    )
+
+
 def sft_microbatch_loss(
     model: torch.nn.Module,
     rollout_data: Mapping[str, Any],
@@ -883,47 +941,8 @@ def sft_microbatch_loss(
     Positive ``mtp_loss_scaling`` adds the CP-aware MTP loss stashed by the
     patched forward.
     """
-    tokens = rollout_data["tokens"]
     total_lengths = rollout_data["total_lengths"]
-    mm_kwargs = _collate_multimodal_inputs(
-        rollout_data.get("multimodal_train_inputs"),
-        microbatch,
-        device,
-        preserve_vision_metadata=getattr(getattr(model, "model", model), "_relax_vision_metadata", False),
-    )
-
-    eos_token_id = None
-    for candidate in (model, getattr(model, "model", None)):  # unwrap FSDPTurbo
-        config = getattr(candidate, "config", None)
-        for token_config in (getattr(config, "text_config", None), config):
-            eos_token_id = getattr(token_config, "eos_token_id", None)
-            if isinstance(eos_token_id, (list, tuple)):
-                eos_token_id = eos_token_id[0] if eos_token_id else None
-            if eos_token_id is not None:
-                break
-        if eos_token_id is not None:
-            break
-    input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], device, pad_id_token=eos_token_id)
-    mtp_labels = None
-    mtp_loss_mask = None
-    if mtp_loss_scaling:
-        mtp_labels = input_ids.masked_fill(~attention_mask.bool(), -100)
-        mtp_loss_mask = torch.zeros_like(input_ids, dtype=torch.bool)
-        for row, sample_index in enumerate(microbatch):
-            total_length = int(total_lengths[sample_index])
-            supervised = rollout_data["loss_masks"][sample_index].to(device=device, dtype=torch.bool)
-            # Position i supervises token i+1, matching Megatron's full_loss_masks.
-            mtp_loss_mask[row, : total_length - 1] = supervised[1:total_length]
-    targets = _chunked_sft_targets(model, input_ids, rollout_data, microbatch)
-    token_nll = _forward_token_nll(
-        model,
-        input_ids,
-        attention_mask,
-        labels=mtp_labels,
-        mtp_loss_mask=mtp_loss_mask,
-        sft_targets=targets,
-        **mm_kwargs,
-    )
+    token_nll = _sft_token_nll(model, rollout_data, microbatch, device, mtp_loss_scaling)
 
     ulysses_group, _ulysses_rank, ulysses_size = _ulysses_cp_context()
     nll_sums: list[torch.Tensor] = []
@@ -1000,18 +1019,8 @@ def sft_microbatch_nll_stats(
     PPL is ``exp(sum / count)`` after the DP-wide sum. Ulysses CP statistics
     are already CP-reduced; the actor's later deduplication counts tokens once.
     """
-    tokens = rollout_data["tokens"]
     total_lengths = rollout_data["total_lengths"]
-    mm_kwargs = _collate_multimodal_inputs(
-        rollout_data.get("multimodal_train_inputs"),
-        microbatch,
-        device,
-        preserve_vision_metadata=getattr(getattr(model, "model", model), "_relax_vision_metadata", False),
-    )
-
-    input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], device)
-    targets = _chunked_sft_targets(model, input_ids, rollout_data, microbatch)
-    token_nll = _forward_token_nll(model, input_ids, attention_mask, sft_targets=targets, **mm_kwargs)
+    token_nll = _sft_token_nll(model, rollout_data, microbatch, device)
 
     ulysses_group, _ulysses_rank, ulysses_size = _ulysses_cp_context()
     nll_sums: list[torch.Tensor] = []
@@ -2443,7 +2452,9 @@ def build_turbo_model(args: Namespace, turbo_config, hf_config) -> torch.nn.Modu
         }
         torch_dtype = dtype_map.get(str(raw_dtype).lower(), torch.bfloat16)
     logger.info(f"[fsdp_turbo] model.torch_dtype={raw_dtype!r} -> master dtype {torch_dtype}")
-    if _is_qwen4_exp(hf_config):
+    if is_kimi_k31(hf_config):
+        turbo = build_kimi_turbo(args, turbo_config, torch_dtype)
+    elif _is_qwen4_exp(hf_config):
         turbo = _build_qwen4_exp_turbo(args, turbo_config, torch_dtype)
     elif _is_deepseek_v4(hf_config):
         # 5L/256E ≈ 67 GiB BF16 — larger than one 61 GiB NPU — so the full
