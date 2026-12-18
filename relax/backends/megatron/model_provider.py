@@ -163,7 +163,9 @@ def _initialize_model_provider(args: argparse.Namespace) -> Any:
 
 
 def _is_qwen38_provider(provider: Any) -> bool:
-    return bool(getattr(provider, "qsa_indexer_n_heads", None) and getattr(provider, "ple_layer_ids", None))
+    return bool(
+        getattr(provider, "qsa_indexer_n_heads", None) and getattr(provider, "mhc_variant", None) == "gated_residual"
+    )
 
 
 def _configure_dsv4_pipeline_layout(provider: Any, *, split_decoder: bool) -> None:
@@ -489,6 +491,9 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
         if Envs.RELAX_GLM53_DSA_SELECTION_REUSE and (args.loss_type != "sft" or not is_lora_enabled(args)):
             raise ValueError("GLM Flash DSA selection reuse requires LoRA SFT")
 
+    if getattr(args, "disable_qwen_ple", False) and _is_qwen38_provider(provider):
+        provider.ple_layer_ids = []
+
     provider.finalize()
     _validate_linear_cp_mode(args, provider)
     if is_glm53_flash:
@@ -502,7 +507,7 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
         _dump_provider_config(provider, save_path)
 
     if Envs.RELAX_QWEN38_CP_QUAD_ZIGZAG and provider.context_parallel_size > 1:
-        if Envs.RELAX_QWEN38_PLE_SHARDED:
+        if Envs.RELAX_QWEN38_PLE_SHARDED and getattr(provider, "ple_layer_ids", None):
             raise ValueError("RELAX_QWEN38_CP_QUAD_ZIGZAG is incompatible with RELAX_QWEN38_PLE_SHARDED for CP > 1")
         if (
             not _is_qwen38_provider(provider)
@@ -518,7 +523,7 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
         if Envs.RELAX_QWEN38_CP_QUAD_ZIGZAG:
             from relax.models.qwen3_8.quad_zigzag import install as install_quad_zigzag
 
-            install_quad_zigzag()
+            install_quad_zigzag(ple_enabled=bool(provider.ple_layer_ids))
     return provider
 
 
@@ -535,7 +540,7 @@ def _configure_bridge_model(
         from relax.models.qwen3_8.precision import configure_fp8
 
         configure_fp8(model, args)
-        if Envs.RELAX_QWEN38_PLE_COMPACT_GRAD:
+        if Envs.RELAX_QWEN38_PLE_COMPACT_GRAD and provider.ple_layer_ids:
             from relax.models.qwen3_8.ops.ple_row_grad import configure as configure_ple_row_grad
 
             configure_ple_row_grad(model, args)
