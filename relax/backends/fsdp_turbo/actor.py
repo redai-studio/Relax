@@ -458,9 +458,19 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         from .data_parallel import align_microbatches
 
         micro_batch_size = self.args.micro_batch_size if is_sft_mode(self.args) or not max_tokens else None
-        microbatches = build_microbatches(lengths, max_tokens, micro_batch_size)
-        counts = [None] * dist.get_world_size()
-        dist.all_gather_object(counts, (len(microbatches), len(lengths)), group=get_gloo_group())
+        # KV partners share complete rows. Budget their local padded widths and
+        # run similar lengths together to limit stragglers at expert collectives.
+        if (multiple := getattr(self.turbo, "sft_pad_multiple", None)) is not None:
+            kv_cp = self.turbo.config.distributed.kv_allgather_parallel_size
+            order = sorted(range(len(lengths)), key=lengths.__getitem__)
+            widths = [math.ceil(lengths[i] / multiple) * multiple for i in order]
+            groups = build_microbatches(widths, max_tokens * kv_cp if max_tokens else None, micro_batch_size)
+            microbatches = [[order[i] for i in batch] for batch in groups]
+        else:
+            microbatches = build_microbatches(lengths, max_tokens, micro_batch_size)
+        group = get_gloo_group()
+        counts = [None] * dist.get_world_size(group)
+        dist.all_gather_object(counts, (len(microbatches), len(lengths)), group=group)
         return align_microbatches(microbatches, counts)
 
     def _mean_data_count(self, local_count: float, device: torch.device) -> float:
@@ -561,6 +571,11 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             metrics["grad_norm"] = grad_norm_value
             metrics["optimizer_step_skipped"] = float(not bool(finite.item()))
         metrics["lr"] = float(self.optimizer.param_groups[0]["lr"])
+
+        # Match BaseTrainer's swap-buffer lifetime, including skipped updates.
+        on_step_end = getattr(self.turbo, "on_step_end", None)
+        if on_step_end is not None:
+            on_step_end()
 
         # Exclude checkpoint, weight sync, and eval from actor_train.
         Timer().end("actor_train")

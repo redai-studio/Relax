@@ -65,10 +65,13 @@ def _pad_batch(
     tokens: Sequence[torch.Tensor],
     device: torch.device,
     pad_id_token: int | None = None,
+    *,
+    pad_multiple: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Right-pad tokens with ``pad_id_token``, using zero when it is
     omitted."""
     max_len = max(int(t.numel()) for t in tokens)
+    max_len += -max_len % pad_multiple
     input_ids = torch.full(
         (len(tokens), max_len), 0 if pad_id_token is None else pad_id_token, dtype=torch.long, device=device
     )
@@ -853,8 +856,10 @@ def sft_step_supervised_tokens(rollout_data: Mapping[str, Any]) -> int:
     """
     from relax.utils.sft_utils import align_loss_mask_for_sft
 
+    # Reuse the pre-transfer masks when selecting logits to avoid a device sync per row.
+    masks = rollout_data.get("selective_loss_masks_cpu", rollout_data["loss_masks"])
     total = 0
-    for total_length, mask in zip(rollout_data["total_lengths"], rollout_data["loss_masks"]):
+    for total_length, mask in zip(rollout_data["total_lengths"], masks):
         aligned = align_loss_mask_for_sft(mask.to(dtype=torch.float32))
         total += int(aligned[: int(total_length) - 1].sum().item())
     return total
@@ -887,6 +892,8 @@ def sft_microbatch_loss(
     forward_nll = getattr(model, "forward_sft_nll", None)
     if forward_nll is not None:
         nll_sums, token_counts = forward_nll(rollout_data, microbatch, device)
+        if not per_token_loss and nll_sums.numel() != len(microbatch):
+            raise ValueError("A native batch-mean head needs --calculate-per-token-loss for multi-sample SFT.")
         return _normalize_sft_loss(
             model, nll_sums, token_counts, num_local_samples, per_token_loss, step_token_count, None
         )
@@ -2490,7 +2497,7 @@ def build_turbo_model(args: Namespace, turbo_config, hf_config, *, tokenizer: An
     logger.info(f"[fsdp_turbo] model.torch_dtype={raw_dtype!r} -> master dtype {torch_dtype}")
     if is_deepseek_v41:
         from .checkpoint import validate_engram_checkpoint
-        from .deepseek_v41 import build_model, forward_nll
+        from .deepseek_v41 import PAD_MULTIPLE, build_model, forward_nll
         from .deepseek_v41_weights import load_weights
 
         model = build_model(args.hf_checkpoint, tokenizer, turbo_config, torch_dtype)
@@ -2498,6 +2505,7 @@ def build_turbo_model(args: Namespace, turbo_config, hf_config, *, tokenizer: An
         turbo = FSDPTurbo(config=turbo_config, model=model)
         validate_engram_checkpoint(args, turbo.model)
         load_weights(turbo.model, args.hf_checkpoint)
+        turbo.sft_pad_multiple = PAD_MULTIPLE
         turbo.forward_sft_nll = types.MethodType(forward_nll, turbo)
     elif is_qwen4_exp:
         turbo = _build_qwen4_exp_turbo(args, turbo_config, torch_dtype)

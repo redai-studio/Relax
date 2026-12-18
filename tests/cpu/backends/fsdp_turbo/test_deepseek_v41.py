@@ -11,7 +11,7 @@ import torch
 from safetensors.torch import save_file
 
 from relax.backends.fsdp_turbo import checkpoint
-from relax.backends.fsdp_turbo.deepseek_v41 import forward_nll
+from relax.backends.fsdp_turbo.deepseek_v41 import _prediction_rows, forward_nll
 from relax.backends.fsdp_turbo.deepseek_v41_weights import Checkpoint
 from relax.backends.fsdp_turbo.model_utils import build_turbo_model, sft_microbatch_loss, sft_microbatch_nll_stats
 from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_dp_size, validate_turbo_config
@@ -83,11 +83,12 @@ def test_deepseek_v41_dcp_keeps_hf_engram_shards_and_restores_adamw(
     assert new.param_groups[0]["lr"] == 0.01
 
 
-def test_deepseek_v41_rejects_resume_with_trainable_engram() -> None:
+@pytest.mark.parametrize("load", [None, "step"])
+def test_deepseek_v41_rejects_trainable_host_engram_even_without_a_checkpoint(load: str | None) -> None:
     model = torch.nn.Embedding(2, 2)
     model.weight._engram_host_offload = True
     with pytest.raises(ValueError, match="freeze-params"):
-        checkpoint.validate_engram_checkpoint(SimpleNamespace(load="step", save=None), model)
+        checkpoint.validate_engram_checkpoint(SimpleNamespace(load=load, save=None), model)
 
 
 class _NativeHead(torch.nn.Module):
@@ -122,6 +123,35 @@ def test_deepseek_v41_token_mean_excludes_first_label_and_preserves_gradient() -
     assert model.mean.grad.item() == pytest.approx(2 / 5)
     assert metrics["token_count"] == 2
     assert sft_microbatch_nll_stats(model, data, [0], device) == (6, 2)
+
+
+def test_deepseek_v41_microbatch_shifts_each_row_and_ignores_right_padding() -> None:
+    data = {
+        "tokens": [torch.tensor([3, 4]), torch.tensor([5, 6, 7, 8])],
+        "total_lengths": [2, 4],
+        "loss_masks": [torch.tensor([1, 1]), torch.tensor([1, 0, 1, 1])],
+    }
+    mean = torch.tensor(2.0, requires_grad=True)
+    head = Mock(return_value=SimpleNamespace(loss=mean))
+    head.model.model_args = SimpleNamespace(engram_pad_id=99)
+    nll, count = forward_nll(head, data, [1, 0], torch.device("cpu"))
+    packed = head.call_args.kwargs
+    assert packed["input_ids"][:, :4].tolist() == [[5, 6, 7, 8], [3, 4, 99, 99]]
+    assert packed["labels"][:, :4].tolist() == [[5, -100, 7, 8], [3, 4, -100, -100]]
+    assert (packed["labels"][:, 4:] == -100).all()
+    assert packed["attention_mask"].sum(dim=1).tolist() == [4, 2]
+    assert count.item() == 3  # targets 7, 8 and 4
+    nll.backward()
+    assert mean.grad.item() == 3
+
+
+def test_deepseek_v41_projection_includes_next_shard_target_and_excludes_next_row() -> None:
+    # The first token on the second shard is predicted by the last local state.
+    masks = [torch.tensor([1, 0, 0, 0, 1, 0]), torch.tensor([1, 1, 0])]
+    device = torch.device("cpu")
+    rows = _prediction_rows(masks, [6, 3], 0, 4, device)
+    assert rows.tolist() == [3, 4]
+    assert _prediction_rows(masks, [6, 3], 4, 4, device).numel() == 0
 
 
 def test_deepseek_v41_sft_keeps_preprocessed_tokens_on_device() -> None:

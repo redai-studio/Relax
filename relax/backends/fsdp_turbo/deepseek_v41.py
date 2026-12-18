@@ -10,6 +10,10 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import torch
+import torch.distributed as dist
+
+
+PAD_MULTIPLE = 128
 
 
 def model_options(config: dict[str, Any], depth: int | None) -> dict[str, Any]:
@@ -19,7 +23,7 @@ def model_options(config: dict[str, Any], depth: int | None) -> dict[str, Any]:
     rope = text["rope_scaling"]
     if depth is None:
         depth = text["num_hidden_layers"]
-    if not 0 < depth <= text["num_hidden_layers"]:
+    if depth <= 0 or depth > text["num_hidden_layers"]:
         raise ValueError(f"Invalid DeepSeek V4.1 decoder depth {depth}")
     engrams = {
         layer: rows
@@ -119,7 +123,7 @@ def _images(mm: Mapping[str, torch.Tensor], length: int, types: torch.Tensor, ra
         if len(layout) != count or start < 0 or start + count > length:
             raise ValueError("DeepSeek V4.1 image grid and token span disagree")
         layout = layout.to(types.device)
-        types[0, start : start + count] = layout
+        types[start : start + count] = layout
         patches = pixels[offset : offset + h * w].to(types.device)
         images.append(ImageInput(start, patches, h, w, layout))
         offset += h * w
@@ -128,36 +132,51 @@ def _images(mm: Mapping[str, torch.Tensor], length: int, types: torch.Tensor, ra
     return images
 
 
+def _prediction_rows(
+    masks: Sequence[torch.Tensor], lengths: Sequence[int], start: int, width: int, device: torch.device
+) -> torch.Tensor:
+    """Select local predictors on CPU.
+
+    The target at a CP boundary belongs to the preceding rank.
+    """
+    rows = []
+    for row, (mask, length) in enumerate(zip(masks, lengths, strict=True)):
+        # Each sequence is shifted independently. Padding and the final predictor are ignored.
+        targets = mask.reshape(-1)[start + 1 : min(length, start + width + 1)]
+        rows.append(targets.nonzero(as_tuple=True)[0] + row * width)
+    return torch.cat(rows).to(device=device, non_blocking=True)
+
+
 def forward_nll(
     model: torch.nn.Module, data: Mapping[str, Any], microbatch: Sequence[int], device: torch.device
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return per-sample NLL sums.
+    """Recover the microbatch NLL sum from the native CP token mean."""
+    from .model_utils import _pad_batch
 
-    The native head shifts labels and reduces over KV CP once.
-    """
-    if len(microbatch) != 1:
-        raise ValueError("DeepSeek V4.1 SFT requires --micro-batch-size 1")
-    index = microbatch[0]
     args = model.model.model_args
-    length = int(data["total_lengths"][index])
-    tokens = data["tokens"][index][:length]
-    mask = data["loss_masks"][index][:length].bool()
-    width = math.ceil(length / 128) * 128
-    ids = tokens.new_full((1, width), args.engram_pad_id)
-    ids[0, :length] = tokens
+    lengths = [int(data["total_lengths"][i]) for i in microbatch]
+    tokens = [data["tokens"][i][:length] for i, length in zip(microbatch, lengths, strict=True)]
+    ids, attention_mask = _pad_batch(tokens, device, args.engram_pad_id, pad_multiple=PAD_MULTIPLE)
     labels = torch.full_like(ids, -100)
-    labels[0, :length] = tokens.masked_fill(~mask, -100)
     types = torch.full_like(ids, -1)
     inputs = data.get("multimodal_train_inputs")
-    mm = inputs[index] if inputs else None
-    images = _images(mm, length, types, args.vision_downsample_ratio) if mm else []
+    images = []
+    for row, (index, length) in enumerate(zip(microbatch, lengths, strict=True)):
+        mask = data["loss_masks"][index][:length].to(device=device, dtype=torch.bool)
+        labels[row, :length] = ids[row, :length].masked_fill(~mask, -100)
+        mm = inputs[index] if inputs else None
+        images.append(_images(mm, length, types[row], args.vision_downsample_ratio) if mm else [])
+
+    kwargs = {}
+    cpu_masks = data.get("selective_loss_masks_cpu")
+    if cpu_masks is not None and (group := model.model._kv_cp_group) is not None:
+        width = ids.size(1) // dist.get_world_size(group)
+        start = dist.get_rank(group) * width
+        kwargs["selective_rows"] = _prediction_rows([cpu_masks[i] for i in microbatch], lengths, start, width, device)
+
+    # Text-only ranks must also enter the adapter's dummy vision forward.
     result = model(
-        input_ids=ids,
-        labels=labels,
-        attention_mask=(torch.arange(width, device=device)[None, :] < length).long(),
-        token_types=types,
-        # Even text-only ranks must enter the adapter's dummy vision forward.
-        images=[images],
+        input_ids=ids, labels=labels, attention_mask=attention_mask, token_types=types, images=images, **kwargs
     )
-    count = mask[1:].sum(dtype=torch.float32).reshape(1)
+    count = labels[:, 1:].ne(-100).sum(dtype=torch.float32).reshape(1)
     return result.loss.float().reshape(1) * count, count

@@ -67,21 +67,34 @@ class Checkpoint(ExitStack):
         from torch.distributed.tensor import DTensor
         from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 
-        dest, start = param, 0
+        dest = param
+        offset = (0,) * param.ndim
         if isinstance(param, DTensor):
             shape, offset = compute_local_shape_and_global_offset(param.shape, param.device_mesh, param.placements)
             dest = param.to_local()
-            if dest.shape != shape or any(offset[1:]) or dest.shape[1:] != param.shape[1:]:
-                raise ValueError(f"Expected row sharding for {name}, got {param.placements}")
-            start = offset[0]
+            if dest.shape != shape:
+                raise ValueError(f"Incompatible local shape for {name}: {dest.shape} vs {shape}")
         if name.endswith((".experts.gate_up_proj", ".experts.down_proj")):
+            if offset[2] or dest.shape[2] != param.shape[2]:
+                raise ValueError(f"Unsupported column shard for {name}")
             prefix, projection = name.rsplit(".", 1)
             parts = ("w1", "w3") if projection == "gate_up_proj" else ("w2",)
-            for expert, matrix in enumerate(dest, start):
-                for part, view in zip(parts, matrix.chunk(len(parts)), strict=True):
-                    self.copy_rows(f"{prefix}.{expert}.{part}.weight", view, len(view))
+            if param.shape[1] % len(parts):
+                raise ValueError(f"Unexpected packed shape for {name}: {param.shape}")
+            rows = param.shape[1] // len(parts)
+            # EP splits experts, E-FSDP splits rows of the packed projection.
+            left, right = offset[1], offset[1] + dest.shape[1]
+            for expert, matrix in enumerate(dest, offset[0]):
+                for index, part in enumerate(parts):
+                    base = index * rows
+                    start, end = max(left, base), min(right, base + rows)
+                    if end > start:
+                        view = matrix[start - left : end - left]
+                        self.copy_rows(f"{prefix}.{expert}.{part}.weight", view, rows, start - base)
         else:
-            self.copy_rows(name, dest, len(param), start)
+            if any(offset[1:]) or dest.shape[1:] != param.shape[1:]:
+                raise ValueError(f"Expected row sharding for {name}")
+            self.copy_rows(name, dest, len(param), offset[0])
 
 
 @torch.no_grad()

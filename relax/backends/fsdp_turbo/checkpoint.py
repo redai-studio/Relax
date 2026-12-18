@@ -252,7 +252,7 @@ def _frozen_host_engram_params(model: torch.nn.Module) -> dict[str, torch.nn.Par
     # Frozen shards are already loaded from HF on each rank before resume.
     tables = {name: p for name, p in model.named_parameters() if getattr(p, "_engram_host_offload", False)}
     if any(p.requires_grad for p in tables.values()):
-        raise ValueError("DeepSeek V4.1 checkpointing requires '[.]engram[.]embed[.]' in --freeze-params-name-list.")
+        raise ValueError("DeepSeek V4.1 training requires '[.]engram[.]embed[.]' in --freeze-params-name-list.")
     return tables
 
 
@@ -260,8 +260,7 @@ def validate_engram_checkpoint(args: Namespace, model: torch.nn.Module) -> None:
     saving = checkpoint_saving_enabled(args)
     if saving and (not _HAS_DCP or not Envs.RELAX_FSDPTURBO_CKPT_DCP or Envs.RELAX_FSDPTURBO_CKPT_EXPORT_HF):
         raise ValueError("DeepSeek V4.1 requires DCP checkpoints with HF export disabled.")
-    if saving or args.load is not None:
-        _frozen_host_engram_params(model)
+    _frozen_host_engram_params(model)
 
 
 def _load_empty_optimizer_state(model: torch.nn.Module, optimizer: torch.optim.Optimizer, saved: dict) -> None:

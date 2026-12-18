@@ -30,7 +30,7 @@ SFT_ARGS=(
     --num-rollout "${NUM_STEPS:-14}"
     --num-epoch 1
     --global-batch-size 16
-    --micro-batch-size 1
+    --micro-batch-size "${MICRO_BATCH_SIZE:-1}"
     --max-tokens-per-gpu 8192
     --seq-length 8192
     --rollout-max-context-len 8192
@@ -101,6 +101,7 @@ paths = [os.environ["FSDP_TURBO_ROOT"], os.environ["RELAX_ROOT"], env.get("PYTHO
 env["PYTHONPATH"] = os.pathsep.join(filter(None, paths))
 env["RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES"] = "1"
 env["RAY_OVERRIDE_JOB_RUNTIME_ENV"] = "1"
+env.setdefault("RELAX_SFT_SELECTIVE_LOGITS", os.getenv("RELAX_SFT_SELECTIVE_LOGITS", "1"))
 for key in ("GLOO_SOCKET_IFNAME", "HCCL_SOCKET_IFNAME", "TP_SOCKET_IFNAME", "HCCL_NPU_SOCKET_PORT_RANGE", "HCCL_CONNECT_TIMEOUT", "HCCL_EXEC_TIMEOUT",
             "PYTORCH_NPU_ALLOC_CONF", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
     env[key] = os.environ[key]
