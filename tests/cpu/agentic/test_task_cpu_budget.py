@@ -334,7 +334,7 @@ def cleanup_pair():
     failure = TaskCpuCleanupFailures()
     args = SimpleNamespace(agentic_task_cpu_budget=4, agent_env=[], use_opd=False)
 
-    def create(mode, sid, concurrency=1):
+    def create(mode, sid, concurrency=1, *, shared=True):
         handle = SimpleNamespace(
             release_group=SimpleNamespace(remote=AsyncMock(return_value=())),
             forget_resource_receipt=SimpleNamespace(remote=AsyncMock()),
@@ -342,7 +342,9 @@ def cleanup_pair():
             retire_first_request_metrics=SimpleNamespace(remote=AsyncMock()),
         )
         shard = _SessionShardBinding("shard", handle)
-        runtime = RuntimeDomain(args, mode, [shard], concurrency, coordinator, task_cpu_failure=failure)
+        runtime = RuntimeDomain(
+            args, mode, [shard], concurrency, coordinator, task_cpu_failure=failure if shared else None
+        )
         stream = RuntimeGroupStream(
             mode, shard, asyncio.get_running_loop().create_future(), (), task_cpu_sessions={sid}
         )
@@ -633,4 +635,72 @@ async def test_paused_group_retries_cpu_receipt_without_another_revision(cleanup
         assert stream.task_cpu_sessions == {"paused"}
         shard.handle.drop_group = SimpleNamespace(remote=AsyncMock(return_value=("done", "paused")))
         await train.shutdown()
+    assert owner._task_cpu_budget.used == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recover", [True, False])
+async def test_paused_group_receipt_arriving_during_last_lost_ack(cleanup_pair, recover):
+    from ray.exceptions import ActorUnavailableError
+
+    owner, create = cleanup_pair
+    train, stream = create("train", "a")
+    # Serial evaluation relies on coordinator notification across loops.
+    evaluation, _ = create("eval", "eval", shared=False)
+    shard = stream.shard
+    shard.group_streams[stream.group_id] = stream
+    stream.task_cpu_sessions.update(("b", "paused"))
+    await owner.acquire_task_cpus(stream.group_id, {"a": 1, "b": 1, "paused": 2})
+    progress = asyncio.Queue()
+    merged = asyncio.Event()
+    calls = []
+
+    async def observe(revision):
+        if revision == 2:
+            merged.set()
+        group = SimpleNamespace(
+            group_id=stream.group_id,
+            interrupted=True,
+            protected=False,
+            all_first_ir_arrived=True,
+            takeable_session_ids=(),
+            resource_released_session_ids=await progress.get(),
+        )
+        return SimpleNamespace(revision=revision + 1, groups=(group,))
+
+    async def release(session_ids, **kwargs):
+        if kwargs.get("cancelled") or "paused" in session_ids:
+            return await owner.release_task_cpus(session_ids, **kwargs)
+        calls.append(set(session_ids))
+        if len(calls) == 3:
+            await owner.release_task_cpus(session_ids)
+            await progress.put(("a", "b"))
+            await merged.wait()
+            raise TimeoutError("lost release ACK")
+        if not recover or len(calls) < 6:
+            raise ActorUnavailableError("connection reset", None)
+        await owner.release_task_cpus(session_ids)
+
+    shard.handle.wait_for_state_change = SimpleNamespace(remote=observe)
+    train._admission_coordinator.release_task_cpus.remote = release
+    train._start_shard_observers()
+    async with asyncio.timeout(4):
+        waiting = asyncio.create_task(evaluation._acquire_task_cpus("eval", {"e": 2}, None))
+        while not owner._task_cpu_budget.waiting:
+            await asyncio.sleep(0)
+        await progress.put(("a",))
+        if recover:
+            assert await waiting == "default"
+            assert not train._task_cpu_failures.event.is_set()
+            assert not stream.pending_cpu_receipts
+            await owner.release_task_cpus(("e",))
+        else:
+            with pytest.raises(RuntimeError, match="Unconfirmed task CPU"):
+                await waiting
+            assert owner._task_cpu_budget.unconfirmed == {"b"}
+            assert train._task_cpu_failures.event.is_set()
+        assert calls == [{"a"}] * 3 + [{"a", "b"}] * 3
+        shard.handle.drop_group = SimpleNamespace(remote=AsyncMock(return_value=("a", "b", "paused")))
+        await train.shutdown()
+    assert not train._task_cpu_failures.event.is_set()
     assert owner._task_cpu_budget.used == 0

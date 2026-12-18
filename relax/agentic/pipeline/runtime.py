@@ -1779,10 +1779,12 @@ class RuntimeDomain:
         # credits. Coalesce new receipts while one release RPC is in flight.
         pending = stream.pending_cpu_receipts
         while pending and not stream.closing:
+            # Keep the batch stable so receipts arriving mid-retry get an
+            # independent retry budget, even when the last ACK was lost.
+            receipt = tuple(pending)
             for attempt in range(3):
                 if stream.closing:
                     return  # Final cleanup now owns the remaining receipts.
-                receipt = tuple(pending)
                 try:
                     await self._release_task_cpus(stream, receipt)
                 except (TimeoutError, ray.exceptions.RayError) as error:
@@ -1791,12 +1793,14 @@ class RuntimeDomain:
                     if attempt < 2:
                         await asyncio.sleep(0.1 * (attempt + 1))
                         continue
+                    if pending.difference(receipt):
+                        break
                     logger.warning("Early CPU release failed for group_id=%s: %s", stream.group_id, error)
                     self._task_cpu_failures.record(stream)
                     self._state_changed.set()
                     self._progress_callback()
                     self._schedule_cleanup(
-                        self._mark_unconfirmed_task_cpus(receipt), f"unconfirmed-task-cpus:{stream.group_id}"
+                        self._mark_unconfirmed_task_cpus(tuple(pending)), f"unconfirmed-task-cpus:{stream.group_id}"
                     )
                     return
                 pending.difference_update(receipt)
