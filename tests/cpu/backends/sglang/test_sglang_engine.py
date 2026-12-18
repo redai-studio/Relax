@@ -786,6 +786,31 @@ def test_expert_sync_layout_uses_runtime_overrides(monkeypatch, expert_sync_engi
     response.raise_for_status.assert_called_once()
 
 
+def test_server_info_layout_serves_pd_engines(monkeypatch, expert_sync_engine_module):
+    """The server-info layout carries no regular-only restriction.
+
+    fsdp_turbo's coverage negotiation queries every colocated engine group,
+    including P/D disaggregated ones, so a decode worker on its group's node 0
+    must answer the layout fields; the megatron expert-routing entry point
+    keeps its regular-only guard on top of the same helper.
+    """
+    module = expert_sync_engine_module
+    engine = object.__new__(module.SGLangEngine)
+    engine.node_rank, engine.worker_type = 0, "decode"
+    engine.server_host, engine.server_port = "localhost", 1234
+    response = Mock()
+    response.json.return_value = {"model_path": "/test/runtime-model", "tp_size": 4, "ep_size": 2}
+    monkeypatch.setattr(module.requests, "get", Mock(return_value=response))
+
+    layout, info = engine.get_server_info_layout()
+
+    assert layout["tp_size"] == 4
+    assert layout["ep_size"] == 2
+    assert info is response.json.return_value
+    with pytest.raises(ValueError, match="regular"):
+        engine.get_expert_weight_sync_layout()
+
+
 def test_expert_sync_layout_loads_revision_and_overrides_with_runtime_config(monkeypatch, expert_sync_engine_module):
     module = expert_sync_engine_module
     engine = object.__new__(module.SGLangEngine)
