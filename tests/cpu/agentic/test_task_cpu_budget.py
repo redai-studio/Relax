@@ -199,7 +199,8 @@ async def test_missing_cpu_receipt_wakes_local_and_shared_waiters(infra_failed):
     owner = object.__new__(AdmissionCoordinator.__ray_metadata__.modified_class)
     owner._task_cpu_budget = TaskCpuBudget(4)
     owner._task_cpu_changed = asyncio.Event()
-    await owner.acquire_task_cpus("first", {"running": 4})
+    await owner.acquire_task_cpus("first", {"running": 2})
+    await owner.acquire_task_cpus("tail", {"paused": 2})
     coordinator = SimpleNamespace(
         acquire_task_cpus=SimpleNamespace(remote=owner.acquire_task_cpus),
         release_task_cpus=SimpleNamespace(remote=owner.release_task_cpus),
@@ -234,19 +235,78 @@ async def test_missing_cpu_receipt_wakes_local_and_shared_waiters(infra_failed):
         with pytest.raises(RuntimeError, match="Unconfirmed task CPU"):
             await shared
     assert not owner._task_cpu_budget.waiting
-    assert owner._task_cpu_budget.reserved == {"running": 4}
-    await owner.release_task_cpus(("running",))
+    assert owner._task_cpu_budget.reserved == {"running": 2, "paused": 2}
+    await owner.release_task_cpus(("running", "paused"))
     assert await asyncio.wait_for(owner.acquire_task_cpus("next", {"n": 4}), 1) == "default"
 
 
-def test_unconfirmed_cpus_block_only_groups_that_can_no_longer_fit():
+def test_unconfirmed_cpus_fail_waiters_without_counting_paused_groups_as_free():
     budget = TaskCpuBudget(6, {"large": 4, "small": 2})
     assert budget.reserve("lost", {"lost": 3})["pool"] == "large"
     assert budget.reserve("running", {"live": 2})["pool"] == "small"
     budget.mark_unconfirmed(("lost",))
     with pytest.raises(RuntimeError, match="Unconfirmed"):
         budget.reserve("blocked", {"b": 3})
-    assert not budget.reserve("waiting", {"w": 2})["granted"]
+    with pytest.raises(RuntimeError, match="Unconfirmed"):
+        budget.reserve("waiting", {"w": 2})
     budget.release("live")
     assert budget.reserve("waiting", {"w": 2})["pool"] == "small"
     assert budget.reserved == {"lost": 3, "w": 2}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failures", [1, 3])
+async def test_eval_withdraws_when_train_cannot_report_missing_receipt(failures):
+    from ray.exceptions import ActorUnavailableError
+
+    from relax.agentic.pipeline.runtime import (
+        RuntimeDomain,
+        RuntimeGroupError,
+        RuntimeGroupStream,
+        _SessionShardBinding,
+    )
+
+    waiting = asyncio.Event()
+
+    async def acquire(group_id, costs):
+        waiting.set()
+        await asyncio.Event().wait()
+
+    async def report(session_ids):
+        if notify.await_count <= failures:
+            raise ActorUnavailableError("connection reset", None)
+
+    notify = AsyncMock(side_effect=report)
+    release = AsyncMock()
+    coordinator = SimpleNamespace(
+        acquire_task_cpus=SimpleNamespace(remote=acquire),
+        release_task_cpus=SimpleNamespace(remote=release),
+        mark_task_cpus_unconfirmed=SimpleNamespace(remote=notify),
+    )
+    shard = _SessionShardBinding(
+        "shard", SimpleNamespace(release_group=SimpleNamespace(remote=AsyncMock(return_value=())))
+    )
+    failure = asyncio.Event()
+    args = SimpleNamespace(agentic_task_cpu_budget=4, agent_env=[], use_opd=False)
+    train = RuntimeDomain(args, "train", [shard], 2, coordinator, task_cpu_failure=failure)
+    evaluation = RuntimeDomain(args, "eval", [shard], 1, coordinator, task_cpu_failure=failure)
+    stream = RuntimeGroupStream(
+        "first", shard, asyncio.get_running_loop().create_future(), (), task_cpu_sessions={"t"}
+    )
+    async with asyncio.timeout(3):
+        pending = asyncio.create_task(evaluation._acquire_task_cpus("eval", {"e": 1}, None))
+        await waiting.wait()
+        train._schedule_group_cleanup(stream, drop=False)
+        cleanup = train._group_cleanup_tasks["first"]
+        with pytest.raises(RuntimeGroupError, match="cleanup failed"):
+            await pending
+        if failures == 3:
+            with pytest.raises(ActorUnavailableError):
+                await cleanup
+        else:
+            await cleanup
+        with pytest.raises(RuntimeGroupError, match="cleanup failed"):
+            await evaluation._acquire_task_cpus("next", {"e2": 1}, None)
+    assert notify.await_count == min(failures + 1, 3)
+    release.assert_awaited_once_with(("e",), cancelled=True)
+    assert stream.task_cpu_sessions == {"t"}

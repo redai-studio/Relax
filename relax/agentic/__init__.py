@@ -35,6 +35,8 @@ def overlaps_agentic_eval(args: Any) -> bool:
     generation."""
     return bool(
         getattr(args, "use_agentic_rollout", False)
+        # Only Megatron publishes through complete_inference_step's eval barrier.
+        and getattr(args, "train_backend", "megatron") == "megatron"
         and getattr(args, "eval_interval", None) is not None
         and getattr(args, "num_rollout", 0) > 0
         and (

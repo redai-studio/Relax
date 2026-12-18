@@ -3,6 +3,7 @@
 import multiprocessing
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -73,11 +74,30 @@ def test_dispose_releases_engines_transport_and_routers_during_active_rollout(mo
         data_system_client=object(),
         _shutdown_all_engines=lambda: events.append("engines"),
     )
-    with getattr(agentic, entry):
-        dispose = threading.Thread(target=rollout.RolloutManager.dispose.__func__, args=(manager,), daemon=True)
-        dispose.start()
-        dispose.join(timeout=3)
-        assert not dispose.is_alive()
+    with ThreadPoolExecutor(max_workers=1) as pool, getattr(agentic, entry):
+        dispose = pool.submit(rollout.RolloutManager.dispose.__func__, manager)
+        assert isinstance(dispose.exception(timeout=3), TimeoutError)
         assert events == ["engines", "detach", "routers"]
         assert not finished.is_set()
     assert finished.wait(3)
+
+
+def test_dispose_propagates_resident_cleanup_failure(monkeypatch):
+    from relax.agentic import rollout as agentic
+    from relax.distributed.ray import rollout
+
+    monkeypatch.setattr(
+        agentic, "shutdown_agentic_resident_pipeline", Mock(side_effect=RuntimeError("missing receipt"))
+    )
+    monkeypatch.setattr(rollout, "stop_launched_routers", Mock())
+    manager = SimpleNamespace(
+        args=SimpleNamespace(use_agentic_rollout=True, eval_interval=1, num_rollout=2, hybrid=True),
+        _stop_eviction_monitor=Mock(),
+        _health_monitors=[],
+        _eval_judge=None,
+        _shutdown_all_engines=Mock(),
+    )
+    with pytest.raises(RuntimeError, match="missing receipt"):
+        rollout.RolloutManager.dispose.__func__(manager)
+    manager._shutdown_all_engines.assert_called_once()
+    rollout.stop_launched_routers.assert_called_once()

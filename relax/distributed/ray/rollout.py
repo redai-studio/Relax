@@ -13,6 +13,7 @@ import random
 import threading
 import time
 import uuid
+from concurrent.futures import Future
 from typing import Any, Optional
 
 import ray
@@ -1488,11 +1489,18 @@ class RolloutManager(ReloadableMixin):
                     # A cancelled Ray call can still own the entry lock in a
                     # worker thread. Never spend the controller's disposal
                     # deadline waiting for it or for remote resource receipts.
-                    cleanup = threading.Thread(target=shutdown_agentic_resident_pipeline, daemon=True)
-                    cleanup.start()
-                    cleanup.join(timeout=1)
-                    if cleanup.is_alive():
-                        logger.warning("Agentic cleanup still pending at RolloutManager teardown")
+                    result: Future[None] = Future()
+
+                    def cleanup() -> None:
+                        try:
+                            shutdown_agentic_resident_pipeline()
+                        except BaseException as error:
+                            result.set_exception(error)
+                        else:
+                            result.set_result(None)
+
+                    threading.Thread(target=cleanup, daemon=True).start()
+                    result.result(timeout=1)
 
     def get_recovery_children(self) -> list[Any]:
         """Return owned Ray children; Router subprocesses stay in this

@@ -1251,6 +1251,7 @@ class RuntimeDomain:
         concurrency: int,
         admission_coordinator: Any | None = None,
         *,
+        task_cpu_failure: asyncio.Event | None = None,
         standalone_eager_session_generation: bool = False,
     ) -> None:
         self.args = args
@@ -1310,7 +1311,12 @@ class RuntimeDomain:
         self._pending_capacity_cleanup: dict[str, tuple[RuntimeGroupStream, bool]] = {}
         self._group_cleanup_tasks: dict[str, asyncio.Future[Any]] = {}
         self._capacity_cleanup_error: RuntimeGroupError | None = None
-        self._capacity_cleanup_failed = asyncio.Event()
+        # Both runtimes live on the same resident loop. A terminal CPU
+        # cleanup error must wake the other side even if the coordinator
+        # cannot be reached, including between training steps.
+        self._capacity_cleanup_failed = (
+            task_cpu_failure if self._budget_task_cpus and task_cpu_failure is not None else asyncio.Event()
+        )
 
     def set_progress_callback(self, callback: Callable[[], None]) -> None:
         """Connect actor-local changes to the resident control loop."""
@@ -1324,6 +1330,7 @@ class RuntimeDomain:
         rollout_mode: Literal["train", "eval"],
         concurrency: int,
         *,
+        task_cpu_failure: asyncio.Event | None = None,
         standalone_eager_session_generation: bool = False,
     ) -> "RuntimeDomain":
         """Borrow Shard handles from the named Ray Serve deployment.
@@ -1351,6 +1358,7 @@ class RuntimeDomain:
             ],
             concurrency,
             admission_coordinator,
+            task_cpu_failure=task_cpu_failure,
             standalone_eager_session_generation=standalone_eager_session_generation,
         )
 
@@ -1722,6 +1730,8 @@ class RuntimeDomain:
     def _raise_capacity_cleanup_error(self) -> None:
         if self._capacity_cleanup_error is not None:
             raise self._capacity_cleanup_error
+        if self._capacity_cleanup_failed.is_set():
+            raise RuntimeGroupError("Task CPU cleanup failed in a concurrent rollout")
 
     def session_capacity_snapshot(self) -> dict[str, Any] | None:
         return self._session_capacity.snapshot() if self._session_capacity is not None else None
@@ -2069,7 +2079,8 @@ class RuntimeDomain:
                 self._pending_capacity_cleanup.pop(stream.group_id, None)
                 if not self._pending_capacity_cleanup:
                     self._capacity_cleanup_error = None
-                    self._capacity_cleanup_failed.clear()
+                    if not self._budget_task_cpus:
+                        self._capacity_cleanup_failed.clear()
                 return
             except Exception as error:
                 if (
@@ -2104,9 +2115,15 @@ class RuntimeDomain:
                     self._state_changed.set()
                     self._progress_callback()
                     if stream.task_cpu_sessions:
-                        await self._admission_coordinator.mark_task_cpus_unconfirmed.remote(
-                            tuple(stream.task_cpu_sessions)
-                        )
+                        session_ids = tuple(stream.task_cpu_sessions)
+                        for retry in range(3):
+                            try:
+                                await self._admission_coordinator.mark_task_cpus_unconfirmed.remote(session_ids)
+                                break
+                            except ray.exceptions.ActorUnavailableError:
+                                if retry == 2:
+                                    raise
+                                await asyncio.sleep(0.1 * (retry + 1))
                 logger.warning("Remote Group cleanup failed for group_id=%s: %s", stream.group_id, error)
 
     async def trim_memory(self) -> None:

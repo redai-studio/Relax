@@ -494,3 +494,31 @@ async def test_agentic_eval_failure_blocks_offload_and_publication(offload):
     with pytest.raises(HTTPException) as error:
         await rollout.is_eval_done()
     assert error.value.status_code == 500
+
+
+@pytest.mark.asyncio
+async def test_fsdp_turbo_waits_for_initial_eval_before_generation_without_offload():
+    async def score(rollout_id):
+        raise EvalJudgeError("initial eval failed")
+
+    rollout = _component(score, Mock())
+    rollout.config = SimpleNamespace(
+        use_agentic_rollout=True,
+        train_backend="fsdp_turbo",
+        colocate=True,
+        fully_async=False,
+        hybrid=False,
+        offload_rollout=False,
+        eval_interval=1,
+        skip_eval_before_train=False,
+        num_rollout=1,
+    )
+    rollout.step = 0
+    rollout.status = "running"
+    rollout._stop_event = asyncio.Event()
+    rollout._recovery_gate = Mock(state=None, admit=lambda step: step)
+    rollout.healthy = Mock()
+    rollout.rollout_manager.generate = SimpleNamespace(remote=AsyncMock(return_value=True))
+    with pytest.raises(EvalJudgeError, match="initial eval failed"):
+        await rollout._async_run()
+    rollout.rollout_manager.generate.remote.assert_not_awaited()

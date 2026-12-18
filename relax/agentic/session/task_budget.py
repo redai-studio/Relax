@@ -48,17 +48,14 @@ class TaskCpuBudget:
             raise ValueError("Session reservations cannot overlap between groups")
         if group_id in self.waiting and self.waiting[group_id] != costs:
             raise ValueError("A group cannot change its pending CPU request")
-        if self.unconfirmed:
-            # Even returning every healthy reservation cannot unblock this group.
-            recoverable = self.pools.copy()
-            for sid in self.unconfirmed:
-                recoverable[self.session_pools[sid]] -= self.reserved[sid]
-            if sum(costs.values()) > max(recoverable.values()):
-                self.waiting.pop(group_id, None)
-                raise RuntimeError(f"Unconfirmed task CPU releases prevent admission of {group_id}")
         self.waiting[group_id] = dict(costs)
         available = {name: size - self.pool_used[name] for name, size in self.pools.items()}
         pool = max(available, key=available.get)
+        # Other reservations may belong to paused training groups that
+        # cannot finish until this evaluation returns.
+        if self.unconfirmed and sum(costs.values()) > available[pool]:
+            self.waiting.pop(group_id, None)
+            raise RuntimeError(f"Unconfirmed task CPU releases prevent admission of {group_id}")
         # A paused training group may not release its CPUs until evaluation
         # finishes. Preserve arrival order among groups that actually fit.
         first_fit = next(
