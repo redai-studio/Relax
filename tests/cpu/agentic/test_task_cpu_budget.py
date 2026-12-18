@@ -78,8 +78,8 @@ async def test_coordinator_wakes_waiting_group_when_capacity_is_released():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cancel", [False, True])
-async def test_runtime_acquires_once_before_starting_group(cancel):
+@pytest.mark.parametrize("outcome", ["start", "cancel", "defer"])
+async def test_runtime_acquires_once_before_starting_group(outcome):
     from argparse import Namespace
     from unittest.mock import Mock
 
@@ -115,22 +115,29 @@ async def test_runtime_acquires_once_before_starting_group(cancel):
     )
     runtime._start_shard_observers = Mock()
     group = GroupInput("train:one", [Sample(prompt="example", metadata={"task_cpus": 2}) for _ in range(16)])
-    task = asyncio.create_task(runtime.prepare_group(group))
+    decision = asyncio.get_running_loop().create_future()
+    task = asyncio.create_task(runtime.prepare_group(group, decision))
     await asyncio.wait_for(requested.wait(), 1)
     acquire_group.assert_awaited_once()
     group_id, costs = acquire_group.await_args.args
     assert group_id == "train:one" and len(costs) == 16 and sum(costs.values()) == 32
     launch.assert_not_called()
-    if cancel:
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
+    assert not decision.done()
+    if outcome != "start":
+        if outcome == "defer":
+            decision.set_result(False)
+            assert await asyncio.wait_for(task, 1) is None
+        else:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
         release.assert_awaited_once_with(tuple(costs), cancelled=True)
         assert not binding.group_streams
         launch.assert_not_called()
     else:
         allow_grant.set()
         stream = await asyncio.wait_for(task, 1)
+        assert decision.result()
         launch.assert_awaited_once()
         release.assert_not_called()
         first, *remaining = costs
@@ -165,3 +172,81 @@ def test_pools_enforce_each_quota_and_route_whole_group():
     budget.release("w1")
     budget.release("w2")
     assert budget.used == 0 and budget.pool_used == {"a": 0, "b": 0}
+
+
+@pytest.mark.parametrize("pools", [None, {"large": 2, "small": 1}])
+def test_pending_train_group_cannot_block_eval_that_fits(pools):
+    budget = TaskCpuBudget(3, pools)
+    assert budget.reserve("paused", {"p": 2})["granted"]
+    assert not budget.reserve("train", {"t": 2})["granted"]
+    assert budget.reserve("eval", {"e": 1})["granted"]
+    budget.release("p")
+    assert not budget.reserve("later", {"l": 1})["granted"]
+    assert budget.reserve("train", {"t": 2})["granted"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("infra_failed", [False, True])
+async def test_missing_cpu_receipt_wakes_local_and_shared_waiters(infra_failed):
+    from relax.agentic.pipeline.runtime import (
+        RuntimeDomain,
+        RuntimeGroupError,
+        RuntimeGroupStream,
+        _SessionShardBinding,
+    )
+    from relax.agentic.session.admission_coordinator import AdmissionCoordinator
+
+    owner = object.__new__(AdmissionCoordinator.__ray_metadata__.modified_class)
+    owner._task_cpu_budget = TaskCpuBudget(4)
+    owner._task_cpu_changed = asyncio.Event()
+    await owner.acquire_task_cpus("first", {"running": 4})
+    coordinator = SimpleNamespace(
+        acquire_task_cpus=SimpleNamespace(remote=owner.acquire_task_cpus),
+        release_task_cpus=SimpleNamespace(remote=owner.release_task_cpus),
+        mark_task_cpus_unconfirmed=SimpleNamespace(remote=owner.mark_task_cpus_unconfirmed),
+    )
+    shard = _SessionShardBinding(
+        "shard", SimpleNamespace(release_group=SimpleNamespace(remote=AsyncMock(return_value=())))
+    )
+    runtime = RuntimeDomain(
+        SimpleNamespace(agentic_task_cpu_budget=4, agent_env=[], use_opd=False),
+        "train",
+        [shard],
+        concurrency=2,
+        admission_coordinator=coordinator,
+    )
+    stream = RuntimeGroupStream(
+        "first",
+        shard,
+        asyncio.get_running_loop().create_future(),
+        (),
+        task_cpu_sessions={"running"},
+        recoverable_infra_failed=infra_failed,
+    )
+    local = asyncio.create_task(runtime._acquire_task_cpus("train", {"t": 1}, None))
+    shared = asyncio.create_task(owner.acquire_task_cpus("eval", {"e": 1}))
+    async with asyncio.timeout(3):
+        while len(owner._task_cpu_budget.waiting) != 2:
+            await asyncio.sleep(0)
+        await runtime._cleanup_group_rpc(stream, drop=False)
+        with pytest.raises(RuntimeGroupError, match="cleanup failed"):
+            await local
+        with pytest.raises(RuntimeError, match="Unconfirmed task CPU"):
+            await shared
+    assert not owner._task_cpu_budget.waiting
+    assert owner._task_cpu_budget.reserved == {"running": 4}
+    await owner.release_task_cpus(("running",))
+    assert await asyncio.wait_for(owner.acquire_task_cpus("next", {"n": 4}), 1) == "default"
+
+
+def test_unconfirmed_cpus_block_only_groups_that_can_no_longer_fit():
+    budget = TaskCpuBudget(6, {"large": 4, "small": 2})
+    assert budget.reserve("lost", {"lost": 3})["pool"] == "large"
+    assert budget.reserve("running", {"live": 2})["pool"] == "small"
+    budget.mark_unconfirmed(("lost",))
+    with pytest.raises(RuntimeError, match="Unconfirmed"):
+        budget.reserve("blocked", {"b": 3})
+    assert not budget.reserve("waiting", {"w": 2})["granted"]
+    budget.release("live")
+    assert budget.reserve("waiting", {"w": 2})["pool"] == "small"
+    assert budget.reserved == {"lost": 3, "w": 2}

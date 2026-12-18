@@ -29,6 +29,7 @@ class TaskCpuBudget:
         self.reserved: dict[str, int] = {}
         self.waiting: dict[str, dict[str, int]] = {}
         self.closed: set[str] = set()
+        self.unconfirmed: set[str] = set()
 
     def reserve(self, group_id: str, costs: dict[str, int]) -> dict[str, Any]:
         if not self.capacity:
@@ -47,10 +48,23 @@ class TaskCpuBudget:
             raise ValueError("Session reservations cannot overlap between groups")
         if group_id in self.waiting and self.waiting[group_id] != costs:
             raise ValueError("A group cannot change its pending CPU request")
+        if self.unconfirmed:
+            # Even returning every healthy reservation cannot unblock this group.
+            recoverable = self.pools.copy()
+            for sid in self.unconfirmed:
+                recoverable[self.session_pools[sid]] -= self.reserved[sid]
+            if sum(costs.values()) > max(recoverable.values()):
+                self.waiting.pop(group_id, None)
+                raise RuntimeError(f"Unconfirmed task CPU releases prevent admission of {group_id}")
         self.waiting[group_id] = dict(costs)
         available = {name: size - self.pool_used[name] for name, size in self.pools.items()}
         pool = max(available, key=available.get)
-        granted = next(iter(self.waiting)) == group_id and sum(costs.values()) <= available[pool]
+        # A paused training group may not release its CPUs until evaluation
+        # finishes. Preserve arrival order among groups that actually fit.
+        first_fit = next(
+            (gid for gid, pending in self.waiting.items() if sum(pending.values()) <= available[pool]), None
+        )
+        granted = first_fit == group_id
         if granted:
             del self.waiting[group_id]
             self.reserved.update(costs)
@@ -60,11 +74,15 @@ class TaskCpuBudget:
             self.peak = max(self.peak, self.used)
         return self.snapshot() | {"granted": granted, "pool": pool if granted else None}
 
+    def mark_unconfirmed(self, session_ids: tuple[str, ...]) -> None:
+        self.unconfirmed.update(sid for sid in session_ids if sid in self.reserved)
+
     def release(self, session_id: str, *, cancelled: bool = False) -> dict[str, Any]:
         # Only a cancelled submit can race a delayed acquire RPC. Do not
         # retain the identities of completed sessions for the entire run.
         if cancelled:
             self.closed.add(session_id)
+        self.unconfirmed.discard(session_id)
         cpus = self.reserved.pop(session_id, 0)
         self.used -= cpus
         if pool := self.session_pools.pop(session_id, None):

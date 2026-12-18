@@ -3377,8 +3377,7 @@ class AgenticSessionShard:
                             if (
                                 rank is not None
                                 and engine is None
-                                and getattr(self.args, "rollout_num_gpus", None)
-                                == getattr(self.args, "rollout_num_gpus_per_engine", 0)
+                                and self.args.rollout_num_gpus == self.args.rollout_num_gpus_per_engine
                             ):
                                 engine = "single"
                             session.last_dp_rank = (

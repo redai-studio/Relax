@@ -518,10 +518,9 @@ class Rollout(Base):
                         partition_complete = await self.rollout_manager.generate.remote(
                             rollout_id=local_step, trace_headers=tracing.current_headers()
                         )
+                        if overlap_eval and (self.config.offload_rollout or not getattr(self.config, "hybrid", False)):
+                            await self._wait_for_evaluations()
                         if self.config.offload_rollout:
-                            # Finish evaluation before the actor can reclaim the shared engines.
-                            if overlap_eval:
-                                await self._wait_for_evaluations()
                             await self.rollout_manager.offload.remote(trace_headers=tracing.current_headers())
                     except Exception as e:
                         span.mark_error(e)

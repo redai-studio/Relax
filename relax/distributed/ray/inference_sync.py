@@ -95,7 +95,7 @@ def check_services_health(args: Namespace, *, managed: bool = False) -> tuple[bo
     return rollout_only, actor_fwd_only
 
 
-def wait_for_previous_eval(max_wait_seconds: int | None = 1800) -> None:
+def wait_for_previous_eval(max_wait_seconds: int | None) -> None:
     """Wait for the existing Rollout evaluation before swapping its weights."""
     try:
         rollout_serve_url = get_serve_url("rollout")
@@ -173,9 +173,13 @@ def complete_inference_step(
     asynchronous = config.fully_async or config.hybrid
     # An agent may run longer than the legacy 30-minute best-effort wait.
     # Never swap the model underneath an unfinished Agentic evaluation.
-    eval_timeout = None if overlaps_agentic_eval(config) else 1800
-    if asynchronous:
+    overlap_eval = overlaps_agentic_eval(config)
+    eval_timeout = None if overlap_eval else 1800
+    # Without offload the Actor can consume the partition before Rollout
+    # finishes its own evaluation barrier.
+    if asynchronous or (overlap_eval and not config.offload_rollout):
         wait_for_previous_eval(eval_timeout)
+    if asynchronous:
         started = time.monotonic()
         rollout_only, actor_fwd_only = check_services_health(config, managed=managed)
         settle(train_group.async_inference_call("record_inference_wait", time.monotonic() - started))

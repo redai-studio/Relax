@@ -49,7 +49,8 @@ async def test_cancellation_after_grant_does_not_leak():
 
 
 @pytest.mark.asyncio
-async def test_manual_coordinator_keeps_fifo_when_every_rank_busy():
+@pytest.mark.parametrize(("dp", "attn_dp"), [(2, 1), (1, 2)])
+async def test_manual_coordinator_keeps_fifo_when_every_rank_busy(dp, attn_dp):
     args = Namespace(
         agentic_program_admission=True,
         sglang_router_ip=None,
@@ -60,7 +61,8 @@ async def test_manual_coordinator_keeps_fifo_when_every_rank_busy():
         sglang_server_concurrency=2,
         rollout_num_gpus=2,
         rollout_num_gpus_per_engine=2,
-        sglang_dp_size=2,
+        sglang_dp_size=dp,
+        sglang_attn_dp_size=attn_dp,
         sglang_router_policy="manual",
         router_dp_aware=True,
         sglang_max_running_requests=2,

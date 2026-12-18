@@ -1471,13 +1471,7 @@ class RolloutManager(ReloadableMixin):
                 ray.get(host.close.remote())
                 ray.kill(host)
                 self._lora_runtime = None
-            try:
-                if overlaps_agentic_eval(getattr(self, "args", None)):
-                    from relax.agentic.rollout import shutdown_agentic_resident_pipeline
-
-                    shutdown_agentic_resident_pipeline()
-            finally:
-                self._shutdown_all_engines()
+            self._shutdown_all_engines()
         finally:
             try:
                 # Deregister the worker's Mooncake segment before a fast restart.
@@ -1488,6 +1482,17 @@ class RolloutManager(ReloadableMixin):
                 # Routers are child processes of this Ray actor, so its process
                 # owns the registry; the Controller driver's registry is separate.
                 stop_launched_routers()
+                if overlaps_agentic_eval(getattr(self, "args", None)):
+                    from relax.agentic.rollout import shutdown_agentic_resident_pipeline
+
+                    # A cancelled Ray call can still own the entry lock in a
+                    # worker thread. Never spend the controller's disposal
+                    # deadline waiting for it or for remote resource receipts.
+                    cleanup = threading.Thread(target=shutdown_agentic_resident_pipeline, daemon=True)
+                    cleanup.start()
+                    cleanup.join(timeout=1)
+                    if cleanup.is_alive():
+                        logger.warning("Agentic cleanup still pending at RolloutManager teardown")
 
     def get_recovery_children(self) -> list[Any]:
         """Return owned Ray children; Router subprocesses stay in this

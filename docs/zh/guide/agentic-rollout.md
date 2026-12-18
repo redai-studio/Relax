@@ -625,7 +625,7 @@ Eval 成员在 lease 后也独立生成。Ordinary RM 内部使用 singleton Run
 
 同步 Colocate 和 Hybrid 模式下，首次和定期 Eval 可以与训练采样共用同一版本的推理引擎。Colocate 在卸载引擎前等待 Eval，Hybrid 在发布下一版权重前等待 Eval。评测失败会阻止切换。并行期间，训练侧负责读取会重置的全局 KV 指标。共用 executor 时，按 `L + max(E_d)` 估算并发任务槽位。只有训练资源在 Eval 开始前已释放时，才可按 `max(L, max(E_d))` 估算。
 
-如需限制外部任务的 CPU 总量，设置 `--agentic-task-cpu-budget 32`，并在每个训练和评测样本的 `metadata.task_cpus` 中填写正整数。默认值 0 关闭限制。可用 `--agentic-task-cpu-pools '{"a":16,"b":16}'` 划分资源池，各池总和须等于总预算。整组任务必须能放入同一个池。执行器通过 `RELAX_TASK_CPU_POOL` 获取池名并负责实际资源分配。为并行评测留足资源，避免已暂停的训练任务占满所有池。
+如需限制外部任务的 CPU 总量，设置 `--agentic-task-cpu-budget 32`，并在每个训练和评测样本的 `metadata.task_cpus` 中填写正整数。默认值 0 关闭限制。可用 `--agentic-task-cpu-pools '{"a":16,"b":16}'` 划分资源池，各池总和须等于总预算。整组任务必须能放入同一个池。调度器按排队顺序选择当前能放入池中的第一组。若清理重试后仍缺少回执，对应配额继续扣留。即使其他任务全部释放也无法放入任何池的等待组会报错退出。执行器通过 `RELAX_TASK_CPU_POOL` 获取池名并负责实际资源分配。为并行评测留足资源，避免已暂停的训练任务占满所有池。
 
 开启预算后，外部任务须在清理资源后向 `RELAX_RESOURCE_RELEASE_PATH` 写入 JSON 回执。设置 `schema` 为 1、`status` 为 `released`，并分别从 `RELAX_SESSION_ID` 和 `RELAX_RESOURCE_RELEASE_NONCE` 读取 `session_id` 和 `nonce`。框架确认进程退出和回执后才归还对应配额。
 

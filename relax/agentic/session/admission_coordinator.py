@@ -160,7 +160,7 @@ class AdmissionCoordinator:
         self._router_port = args.sglang_router_port
         self._max_wait_s = float(args.agentic_admission_max_wait_s)
         capacity = args.sglang_server_concurrency * args.rollout_num_gpus // args.rollout_num_gpus_per_engine
-        dp = getattr(args, "sglang_dp_size", 1) or 1
+        dp = max(getattr(args, "sglang_dp_size", 1) or 1, getattr(args, "sglang_attn_dp_size", 1) or 1)
         slots = (getattr(args, "sglang_max_running_requests", None) or 0) // dp
         policy = getattr(args, "sglang_router_policy", None) or getattr(args, "router_policy", None)
         if (
@@ -218,6 +218,10 @@ class AdmissionCoordinator:
     async def release_task_cpus(self, session_ids: tuple[str, ...], *, cancelled: bool = False) -> None:
         for session_id in session_ids:
             self._task_cpu_budget.release(session_id, cancelled=cancelled)
+        self._notify_task_cpu_change()
+
+    async def mark_task_cpus_unconfirmed(self, session_ids: tuple[str, ...]) -> None:
+        self._task_cpu_budget.mark_unconfirmed(session_ids)
         self._notify_task_cpu_change()
 
     def _notify_task_cpu_change(self) -> None:

@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import multiprocessing
+import threading
 import time
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -46,3 +47,37 @@ def test_rollout_manager_dispose_stops_owned_router_even_if_engine_shutdown_fail
         if process.is_alive():
             process.terminate()
             process.join(timeout=5)
+
+
+@pytest.mark.parametrize("entry", ["_EVAL_ENTRY_LOCK", "_RESIDENT_ENTRY_LOCK"])
+def test_dispose_releases_engines_transport_and_routers_during_active_rollout(monkeypatch, entry):
+    from relax.agentic import rollout as agentic
+    from relax.distributed.ray import rollout
+
+    events = []
+    finished = threading.Event()
+    shutdown = agentic.shutdown_agentic_resident_pipeline
+
+    def cleanup():
+        shutdown()
+        finished.set()
+
+    monkeypatch.setattr(agentic, "shutdown_agentic_resident_pipeline", cleanup)
+    monkeypatch.setattr(rollout, "detach_tq_client", lambda: events.append("detach"))
+    monkeypatch.setattr(rollout, "stop_launched_routers", lambda: events.append("routers"))
+    manager = SimpleNamespace(
+        args=SimpleNamespace(use_agentic_rollout=True, eval_interval=1, num_rollout=2, hybrid=True),
+        _stop_eviction_monitor=Mock(),
+        _health_monitors=[],
+        _eval_judge=None,
+        data_system_client=object(),
+        _shutdown_all_engines=lambda: events.append("engines"),
+    )
+    with getattr(agentic, entry):
+        dispose = threading.Thread(target=rollout.RolloutManager.dispose.__func__, args=(manager,), daemon=True)
+        dispose.start()
+        dispose.join(timeout=3)
+        assert not dispose.is_alive()
+        assert events == ["engines", "detach", "routers"]
+        assert not finished.is_set()
+    assert finished.wait(3)

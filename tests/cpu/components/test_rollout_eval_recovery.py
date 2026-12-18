@@ -303,8 +303,8 @@ async def test_new_judge_failure_reaches_drain_while_another_generation_is_pendi
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("hybrid", [False, True])
-async def test_agentic_initial_and_periodic_eval_share_generation_but_not_offload(hybrid):
+@pytest.mark.parametrize(("hybrid", "offload_enabled"), [(False, True), (False, False), (True, False)])
+async def test_agentic_initial_and_periodic_eval_share_generation_but_not_offload(hybrid, offload_enabled):
     from unittest.mock import AsyncMock
 
     started = [asyncio.Event(), asyncio.Event()]
@@ -323,7 +323,7 @@ async def test_agentic_initial_and_periodic_eval_share_generation_but_not_offloa
         colocate=not hybrid,
         hybrid=hybrid,
         fully_async=hybrid,
-        offload_rollout=not hybrid,
+        offload_rollout=offload_enabled,
         eval_interval=2,
         eval_prompt_data=["eval"],
         skip_eval_before_train=False,
@@ -340,6 +340,8 @@ async def test_agentic_initial_and_periodic_eval_share_generation_but_not_offloa
     rollout.data_system_client = SimpleNamespace(async_get_partition_list=AsyncMock(return_value=[]))
 
     async def published(step):
+        if not hybrid and step in (0, 2):
+            assert ("eval", step // 2) in events
         # Simulate Actor publication after a finished partition, before the next one opens.
         if step < 2:
             await rollout.evaluate(step)
@@ -369,7 +371,7 @@ async def test_agentic_initial_and_periodic_eval_share_generation_but_not_offloa
             await task
             await asyncio.gather(*rollout._eval_handlers)
         assert [i for kind, i in events if kind == "train"] == [0, 1, 2]
-        if hybrid:
+        if not offload_enabled:
             assert not any(kind == "offload" for kind, _ in events)
         else:
             for i in range(2):
@@ -461,7 +463,8 @@ async def test_agentic_eval_shares_training_reward_permits_and_preserves_deferre
 
 
 @pytest.mark.asyncio
-async def test_agentic_eval_failure_blocks_offload_and_publication():
+@pytest.mark.parametrize("offload", [True, False])
+async def test_agentic_eval_failure_blocks_offload_and_publication(offload):
     from unittest.mock import AsyncMock
 
     async def score(rollout_id):
@@ -471,7 +474,7 @@ async def test_agentic_eval_failure_blocks_offload_and_publication():
     rollout.config = SimpleNamespace(
         use_agentic_rollout=True,
         colocate=True,
-        offload_rollout=True,
+        offload_rollout=offload,
         eval_interval=2,
         skip_eval_before_train=False,
         num_rollout=1,

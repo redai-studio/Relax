@@ -287,7 +287,8 @@ def test_offline_and_no_peer_training_never_enter_rl_sync(monkeypatch, mode):
     request.assert_not_called()
 
 
-def test_agentic_hybrid_waits_for_eval_past_legacy_deadline_before_publication(monkeypatch):
+@pytest.mark.parametrize("hybrid", [True, False])
+def test_agentic_waits_for_eval_past_legacy_deadline_before_publication(monkeypatch, hybrid):
     events = []
     ticks = iter((0, 1900, 2000, 2100, 2200))
     statuses = iter((False, True))
@@ -305,8 +306,10 @@ def test_agentic_hybrid_waits_for_eval_past_legacy_deadline_before_publication(m
     monkeypatch.setattr(inference_sync, "check_services_health", lambda *a, **kw: (True, False))
     args = SimpleNamespace(
         use_agentic_rollout=True,
-        hybrid=True,
-        fully_async=True,
+        hybrid=hybrid,
+        colocate=not hybrid,
+        offload_rollout=False,
+        fully_async=hybrid,
         eval_interval=6,
         num_rollout=20,
         debug_train_only=False,
@@ -320,12 +323,15 @@ def test_agentic_hybrid_waits_for_eval_past_legacy_deadline_before_publication(m
 
 
 @pytest.mark.parametrize("response", [_Resp({}, 500), _Resp({}), _Resp({"done": "false"})])
-def test_agentic_hybrid_invalid_eval_status_blocks_publication(monkeypatch, response):
+@pytest.mark.parametrize("hybrid", [True, False])
+def test_agentic_invalid_eval_status_blocks_publication(monkeypatch, response, hybrid):
     _patch_health_common(monkeypatch, lambda *a, **kw: response)
     args = SimpleNamespace(
         use_agentic_rollout=True,
-        hybrid=True,
-        fully_async=True,
+        hybrid=hybrid,
+        colocate=not hybrid,
+        offload_rollout=False,
+        fully_async=hybrid,
         eval_interval=6,
         num_rollout=20,
         debug_train_only=False,
@@ -357,6 +363,7 @@ def test_agentic_final_eval_drains_even_without_another_rollout(monkeypatch, hyb
         hybrid=hybrid,
         colocate=not hybrid,
         fully_async=hybrid,
+        offload_rollout=not hybrid,
         eval_interval=2,
         num_rollout=2,
         debug_train_only=False,
