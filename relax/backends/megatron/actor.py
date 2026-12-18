@@ -1021,7 +1021,9 @@ class MegatronTrainRayActor(TrainRayActor):
                 for module in model_chunk.modules():
                     if isinstance(module, MoKMegakernel):
                         module.invalidate_storage_cache()
-        if not keep_process_groups:
+        # UltraEP's symmetric replica buffers belong to the original EP group,
+        # including across the initial sleep before the first rollout.
+        if not keep_process_groups and not getattr(self.args, "moe_enable_ultraep", False):
             if getattr(getattr(self, "weight_updater", None), "_use_shard_p2p", False):
                 destroy_process_groups(defer_delay=True)
             else:
@@ -2985,7 +2987,7 @@ class MegatronTrainRayActor(TrainRayActor):
 
             save_hf_model(self.args, rollout_id, self.model, force_sync=force_sync)
 
-        if self.args.offload_train and self._per_step_rollout:
+        if self.args.offload_train and self._per_step_rollout and not getattr(self.args, "moe_enable_ultraep", False):
             destroy_process_groups()
 
     def _advance_keep_old_actor_queue(self) -> None:
@@ -3046,7 +3048,8 @@ class MegatronTrainRayActor(TrainRayActor):
                 finally:
                     clear_memory()
         finally:
-            destroy_process_groups()
+            if not getattr(self.args, "moe_enable_ultraep", False):
+                destroy_process_groups()
 
     @timer
     @tracing.traced(tracing.stages.weight_sync, step="trace_step", parent_headers="trace_headers")
