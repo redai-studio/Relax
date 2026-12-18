@@ -1,12 +1,23 @@
 diff --git a/ultra_ep/runtime.py b/ultra_ep/runtime.py
-index ab5e269..aab6375 100644
+index ab5e269..1f7fb94 100644
 --- a/ultra_ep/runtime.py
 +++ b/ultra_ep/runtime.py
-@@ -19,6 +19,7 @@ _symmetric_groups = {}
+@@ -19,8 +19,10 @@ _symmetric_groups = {}
  def _nvlink_domain_key():
      """Identify the current GPU's fabric clique or fully connected local NVLink domain."""
-     uuid = str(torch.cuda.get_device_properties(torch.cuda.current_device()).uuid)
-+    uuid = "GPU-" + uuid.removeprefix("GPU-")
+-    uuid = str(torch.cuda.get_device_properties(torch.cuda.current_device()).uuid)
++    # CUDA and NVML can report different UUIDs for the same GPU.
++    props = torch.cuda.get_device_properties(torch.cuda.current_device())
++    pci_bus_id = f"{props.pci_domain_id:04x}:{props.pci_bus_id:02x}:{props.pci_device_id:02x}.0"
      pynvml.nvmlInit()
      try:
-         device = pynvml.nvmlDeviceGetHandleByUUID(uuid)
+-        device = pynvml.nvmlDeviceGetHandleByUUID(uuid)
++        device = pynvml.nvmlDeviceGetHandleByPciBusId(pci_bus_id)
+         info = pynvml.c_nvmlGpuFabricInfoV_t()
+         try:
+@@ -38,4 +40,5 @@ def _nvlink_domain_key():
+         # NVML enumerates physical GPUs independently of CUDA_VISIBLE_DEVICES.
+         # Including our own UUID gives every GPU in a local clique the same key.
++        uuid = pynvml.nvmlDeviceGetUUID(device)
+         peers = [uuid]
+         for index in range(pynvml.nvmlDeviceGetCount()):

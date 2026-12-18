@@ -58,7 +58,7 @@ class _FakeGenrmManager:
 class _FakeRolloutManager:
     def __init__(self, calls):
         self.onload_weights = _FakeRemoteMethod(calls, "onload_weights")
-        self.onload_kv = _FakeRemoteMethod(calls, "onload_kv")
+        self.start_kv_onload = _FakeRemoteMethod(calls, "start_kv_onload")
         # num_new_engines=0 keeps update_weights from reconnecting engines.
         self.get_rollout_engines_and_lock = _FakeRemoteMethod(calls, "engines", ([], None, 0, [], []))
 
@@ -88,6 +88,9 @@ def _patch_actor_rpc_and_dist(monkeypatch, actor, calls, rank=0):
 
     monkeypatch.setattr(actor, "ray", SimpleNamespace(get=fake_ray_get))
     monkeypatch.setattr(actor, "get_gloo_group", lambda: None)
+    # The CPU-only torch build has no torch.cpu.empty_cache (update_weights
+    # flushes the caching allocator through the active device module).
+    monkeypatch.setattr(actor, "get_torch_device_module", lambda: SimpleNamespace(empty_cache=lambda: None))
     monkeypatch.setattr(actor.dist, "get_rank", lambda: rank)
     monkeypatch.setattr(actor.dist, "get_world_size", lambda: 1)
     monkeypatch.setattr(actor.dist, "all_gather_object", lambda counts, count, group: counts.__setitem__(0, count))
@@ -228,9 +231,10 @@ def test_update_weights_onloads_genrm_with_rollout_kv(monkeypatch):
     trainer.update_weights()
     # Fixed prefix: wake the engines, broadcast the recovery outcome, sync on
     # the barrier, discover the engines, then the weight update — the tail is
-    # rank 0's onload batch. Its internal order is unconstrained (one ray.get
-    # awaits both RPCs), but the broadcast that releases the ranks must come
-    # after both RPCs completed.
+    # rank 0's onload batch. The KV onload registers the background drain
+    # (fire-and-forget since #1055) and GenRM must be fully back before the
+    # response returns, so their submission order is unconstrained — but the
+    # broadcast that releases the ranks must come after both RPCs completed.
     assert calls[:7] == [
         "onload_weights",
         "get:onload_weights",
@@ -240,7 +244,7 @@ def test_update_weights_onloads_genrm_with_rollout_kv(monkeypatch):
         "get:engines",
         "weight_update",
     ]
-    assert set(calls[7:-1]) == {"onload_kv", "genrm_onload", "get:onload_kv", "get:genrm_onload"}
+    assert set(calls[7:-1]) == {"start_kv_onload", "get:start_kv_onload", "genrm_onload", "get:genrm_onload"}
     assert calls[-1] == "broadcast"
 
 
@@ -264,7 +268,7 @@ def test_update_weights_deferred_reward_keeps_genrm_offloaded(monkeypatch):
 
     trainer.update_weights()
     # The userland scorer owns the GenRM lifecycle when the reward is
-    # deferred: the onload batch carries the rollout KV only, and the
+    # deferred: the onload batch registers the KV drain only, and the
     # broadcast still releases the ranks after it completed.
-    assert calls[-3:] == ["onload_kv", "get:onload_kv", "broadcast"]
+    assert calls[-3:] == ["start_kv_onload", "get:start_kv_onload", "broadcast"]
     assert "genrm_onload" not in calls

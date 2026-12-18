@@ -2720,7 +2720,19 @@ def save_hf_model(args, rollout_id: int, model: Sequence[DDP], *, force_sync: bo
 
         # Relax only for a group that really will end up absent.
         allow_missing_vision_keys = vision_absent_from_model and not supplementing_vision
+        omit_ple = getattr(args, "disable_qwen_ple", False)
         strict = not (allow_missing_mtp_keys or allow_missing_vision_keys)
+        if omit_ple:
+            # Bridge builds output shards from the reference index. Exclude only PLE
+            # so strict validation still covers every other tensor in a mixed shard.
+            source = bridge.hf_pretrained.state.source
+            save_generator = source.save_generator
+            ple_keys = tuple(key for key in source.get_all_keys() if ".ple." in key)
+
+            def save_without_ple(*args, ignored_source_keys=None, **kwargs):
+                return save_generator(*args, ignored_source_keys=(*(ignored_source_keys or ()), *ple_keys), **kwargs)
+
+            source.save_generator = save_without_ple
 
         restore_draft_supplement = None
         try:
@@ -2739,6 +2751,8 @@ def save_hf_model(args, rollout_id: int, model: Sequence[DDP], *, force_sync: bo
                     **({"weight_dtype": torch.bfloat16} if cast_weights_to_bf16 else {}),
                 )
         finally:
+            if omit_ple:
+                source.save_generator = save_generator
             if restore_draft_supplement is not None:
                 restore_draft_supplement()
             if restore_save_generator is not None:
@@ -2755,7 +2769,7 @@ def save_hf_model(args, rollout_id: int, model: Sequence[DDP], *, force_sync: bo
             not torch.distributed.is_initialized()
             or torch.distributed.get_rank(group=torch.distributed.group.WORLD) == 0
         )
-        if (allow_missing_mtp_keys or allow_missing_vision_keys) and is_export_writer and not save_fp8:
+        if not strict and is_export_writer and not save_fp8:
             reconcile_hf_export_index(
                 str(path),
                 reference_hf_dir=export_reference,
@@ -2773,6 +2787,12 @@ def save_hf_model(args, rollout_id: int, model: Sequence[DDP], *, force_sync: bo
                 args.save_hf_fp8_block_size,
                 fp8_writer.result.modules_to_not_convert,
             )
+
+        if omit_ple and is_export_writer:
+            config_path = path / "config.json"
+            config = json.loads(config_path.read_text())
+            config.get("text_config", config).update(ple_layer_ids=[], number_of_conv_states=1)
+            config_path.write_text(json.dumps(config, indent=2, ensure_ascii=False) + "\n")
 
         if is_lora_enabled(args):
             _save_lora_to_checkpoint(model, str(path), args, bridge=bridge)
