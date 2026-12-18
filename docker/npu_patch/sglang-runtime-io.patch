@@ -105,6 +105,17 @@ diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
      for key, value in third_party_cache_defaults().items():
          os.environ.setdefault(key, value)
 
+diff --git a/python/sglang/srt/managers/mm_schedule.py b/python/sglang/srt/managers/mm_schedule.py
+--- a/python/sglang/srt/managers/mm_schedule.py
++++ b/python/sglang/srt/managers/mm_schedule.py
+@@ -251,6 +251,7 @@
+     return owner.__class__.__name__ in {
+         "Qwen3VLForConditionalGeneration",
+         "Qwen3VLMoeForConditionalGeneration",
++        "Qwen4ExpForConditionalGeneration",
+         "Qwen3_5ForConditionalGeneration",
+         "Qwen3_5MoeForConditionalGeneration",
+         "KimiK25ForConditionalGeneration",
 diff --git a/python/sglang/srt/observability/metrics_collector.py b/python/sglang/srt/observability/metrics_collector.py
 --- a/python/sglang/srt/observability/metrics_collector.py
 +++ b/python/sglang/srt/observability/metrics_collector.py
