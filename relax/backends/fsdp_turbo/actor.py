@@ -427,8 +427,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             # rank 0's outcome instead of a bare barrier: if the RPC raises,
             # the other ranks would otherwise sit in the collective — or march
             # into the training phase — without rank 0; they raise the same
-            # error instead (mirrors the update_weights recovery gate, and the
-            # collective count is unchanged: one broadcast for one barrier).
+            # error instead.
             offload_error: list[str | None] = [None]
             if dist.get_rank() == 0:
                 try:
