@@ -129,7 +129,10 @@ def test_should_dump_sglang_memory_snapshot_mirrors_training_step_condition(reco
 
 
 def _sglang_dump_args(num_steps=3):
-    return Namespace(record_memory_history=True, memory_snapshot_num_steps=num_steps)
+    # train_backend is part of the training arg tree the dump path reads the
+    # admin key through (load_turbo_admin_key); anything but "fsdp_turbo"
+    # without a key file keeps it a plain None key.
+    return Namespace(record_memory_history=True, memory_snapshot_num_steps=num_steps, train_backend="megatron")
 
 
 class _FakeDeviceMemory:
