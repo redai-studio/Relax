@@ -23,6 +23,7 @@ class KimiK31Indexer(nn.Module):
         self.num_heads = config.dsa_indexer_n_heads
         self.head_dim = config.dsa_indexer_head_dim
         self.eps = config.dsa_indexer_k_norm_epsilon
+        self._kpool_gate_score: Tensor | None = None
         device = "cpu" if config.use_cpu_initialization else torch.cuda.current_device()
         kwargs = {"device": device, "dtype": config.params_dtype}
         self.wq_b = nn.Linear(config.q_lora_rank, self.num_heads * self.head_dim, bias=False, **kwargs)

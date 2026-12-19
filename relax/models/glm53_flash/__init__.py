@@ -12,6 +12,9 @@ from relax.engine.sft.runtime import is_sft_mode
 from relax.utils.logging_utils import get_logger
 
 
+_KPOOL_SCORE_CHUNK_LIMIT_BYTES = 128 * 1024**2
+
+
 def configure_runtime(provider: Any, args: Namespace) -> None:
     """Configure the Flash Bridge input layout without changing CLI
     defaults."""
@@ -129,3 +132,23 @@ def configure_dsa_selection_reuse(model: torch.nn.Module) -> None:
 
     stack.forward = forward
     get_logger(__name__).info("Enabled GLM Flash DSA selection reuse for %s local layers.", len(attentions))
+
+
+def limit_indexer_workspace() -> None:
+    """Bound the query-axis score block used by GLM KPool top-k indexing."""
+    from megatron.core.transformer.experimental_attention_variant import dsa
+
+    # KPool scores and ranks each query independently; newer Megatron builds
+    # may pick the temporary buffer size inside a fused kernel instead.
+    budget = getattr(dsa, "_KPOOL_SCORE_CHUNK_BYTES", None)
+    if budget is not None:
+        dsa._KPOOL_SCORE_CHUNK_BYTES = min(budget, _KPOOL_SCORE_CHUNK_LIMIT_BYTES)
+
+
+def enable_vision_gradient_checkpointing(model: torch.nn.Module) -> None:
+    """Enable non-reentrant checkpointing on GLM-5.3 vision towers."""
+    from transformers.models.glm5_next.modeling_glm5_next import Glm5NextVisionModel
+
+    for module in model.modules():
+        if isinstance(module, Glm5NextVisionModel) and not module.is_gradient_checkpointing:
+            module.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
