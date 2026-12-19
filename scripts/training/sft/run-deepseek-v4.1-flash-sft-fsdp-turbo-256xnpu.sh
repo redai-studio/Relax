@@ -167,7 +167,8 @@ for key in (
     "HCCL_CONNECT_TIMEOUT", "HCCL_EXEC_TIMEOUT", "PYTORCH_NPU_ALLOC_CONF",
     "OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
 ):
-    env.setdefault(key, os.environ[key])
+    # Prefer explicit worker overrides, then the recipe, over ray-job.sh's generic thread defaults.
+    env[key] = custom_env.get(key, os.environ[key])
 print(json.dumps(runtime))
 PY
 )
