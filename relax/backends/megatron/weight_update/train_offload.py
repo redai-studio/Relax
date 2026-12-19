@@ -648,10 +648,20 @@ class MegatronTrainStateOffloader:
         )
 
         if self.enabled:
+            # Captured graphs require stable workspace addresses across replays.
+            drop_blockwise = (
+                args.fp8
+                and args.fp8_recipe == "blockwise"
+                and args.transformer_impl == "transformer_engine"
+                and not args.fp8_param_gather
+                and args.cuda_graph_impl == "none"
+            )
             # Offload can run after every rollout; discover model-owned activation caches only once.
             self._release_hooks = []
             for chunk in model or ():
                 for module in chunk.modules():
+                    if drop_blockwise and hasattr(module, "_fp8_workspaces"):
+                        self._release_hooks.append(module._fp8_workspaces.clear)
                     release = getattr(module, "_release_transient_state", None)
                     if callable(release):
                         self._release_hooks.append(release)
@@ -684,6 +694,9 @@ class MegatronTrainStateOffloader:
         if self.enabled:
             for release in self._release_hooks:
                 release()
+            if self.uses_tms and self._release_hooks:
+                # Return freed blocks before TMS backs up the allocator pool.
+                device_module.empty_cache()
             self._strategy.offload()
 
     def reload(self) -> None:
