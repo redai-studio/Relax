@@ -51,7 +51,7 @@ ______________________________________________________________________
 
 ## Quick start
 
-**Version dependency**: based on Relax [d548769b](https://github.com/redai-studio/Relax/commit/d548769b77f12e445e464f99d4332290a3e5bd3d) and its matching training image; see [relax.version](relax.version) for the pinned revision.
+**Version dependency**: the current integration baseline is pinned in [relax.version](relax.version) and requires its matching training image. The measurements above come from Relax [d548769b](https://github.com/redai-studio/Relax/commit/d548769b77f12e445e464f99d4332290a3e5bd3d).
 
 ```bash
 export MODEL_DIR=/path/to/model
@@ -69,6 +69,16 @@ bash examples/chunkflow/scripts/run-qwen3-4B-sft-8xgpu.sh
 ```bash
 KEEP_LAST_K=0 bash examples/chunkflow/scripts/run-qwen36-35B-A3B-sft-8xgpu.sh
 ```
+
+### Qwen3.8 · Experimental 1M recipe
+
+[run-qwen38-1m-chunkflow-mok-muon.sh](../models/qwen3.8-flash-next/scripts/run-qwen38-1m-chunkflow-mok-muon.sh) defaults to 32 Blackwell GPUs, TP1/PP2/CP1/EP8, chunk32768, K0, MOK, Muon and MXFP8, with 24 layers per pipeline stage. K0 retains all chunk activations and disables ChunkFlow recomputation. Set `PP_SIZE=1` or `4` to switch layouts; default experiment/checkpoint names include PP. Configure the model, data, save directories and existing Ray cluster listed in the script header. EP peers must use identical chunk schedules; start with fixed-length 1M samples.
+
+QSA retains native FP32 scoring and `torch.topk`, emits IDs directly and reuses CuTe attention from the mixed path, without DoSA coarse selection or the alternative packed/radix selector. CuTe computes only current-chunk queries while retaining full prefix K/V and history gradients. At 1M tokens, 4-token blocks and Top-K=512, the selector output changes from about 32 GiB of bits to 2 GiB of IDs; CuTe query metadata covers only the current chunk.
+
+This is an allocation estimate, not measured model peak memory or speed: selection still restores the parent pack geometry, QSA/PLE still replay complete prefixes, and native score/Top-K workspaces and synchronization remain. It does not establish that 1M fits at PP1. The IDs format can change native GEMM tiling; bitwise equivalence to the bits path is not promised.
+
+GPU numerics, 1M memory and 32-GPU throughput have not been validated for this combination. Run `pytest examples/chunkflow/test/gpu/test_qsa_ids.py` on one Blackwell GPU to check native routes, padding, recomputation and history gradients. Establish MoE speedup by comparing post-warmup step time and peak memory with the same data, GBS and parallel layout; the earlier MoE measurements do not cover this configuration.
 
 ### Integrate an existing recipe
 
