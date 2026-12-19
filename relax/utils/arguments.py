@@ -1689,6 +1689,33 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             parser.add_argument(
                 "--n-samples-per-prompt", type=int, default=1, help="Number of responses for each prompt in generation"
             )
+            parser.add_argument(
+                "--rollout-group-prefill-stagger",
+                action="store_true",
+                default=False,
+                help=(
+                    "Enable 1+(G-1) leader-follower prefill staggering for homogeneous first-turn GRPO groups "
+                    "so the leader warms the engine prefix cache before followers acquire permits."
+                ),
+            )
+            parser.add_argument(
+                "--rollout-group-prefill-stagger-timeout",
+                type=float,
+                default=0.5,
+                help="Maximum seconds followers wait after the leader dispatches its request before releasing.",
+            )
+            parser.add_argument(
+                "--rollout-group-prefill-pre-dispatch-timeout",
+                type=float,
+                default=2.0,
+                help="Pre-dispatch watchdog timeout (seconds) releasing followers if the leader stalls before sending.",
+            )
+            parser.add_argument(
+                "--rollout-group-prefill-min-prompt-tokens",
+                type=int,
+                default=0,
+                help="Minimum known prompt token count required to activate group prefill staggering.",
+            )
 
             # gbs of the training, note that the gbs is of sample, not of prompts,
             # so if you hope to train 1 step for each rollout, the global_bach_size should be set as
