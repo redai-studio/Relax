@@ -805,7 +805,7 @@ diff --git a/megatron/core/transformer/module.py b/megatron/core/transformer/mod
              def float16_convertor(val):
                  return val.bfloat16()
 diff --git a/megatron/core/transformer/multi_token_prediction.py b/megatron/core/transformer/multi_token_prediction.py
-index d9d2258..a7e0434 100755
+index d9d2258..09d7a43 100755
 --- a/megatron/core/transformer/multi_token_prediction.py
 +++ b/megatron/core/transformer/multi_token_prediction.py
 @@ -619,4 +619,15 @@ class MTPLossAutoScaler(torch.autograd.Function):
@@ -851,7 +851,17 @@ index d9d2258..a7e0434 100755
 +
      hidden_states_list = torch.chunk(hidden_states, 1 + config.mtp_num_layers, dim=0)
      hidden_states = hidden_states_list[0]
-@@ -687,9 +711,11 @@ def process_mtp_loss(
+@@ -662,4 +686,9 @@ def process_mtp_loss(
+         return hidden_states
+
++    # Only the auxiliary projection should see a detached (possibly tied) weight.
++    if getattr(config, "mtp_detach_lm_head", True):
++        head_weight = output_weight if output_weight is not None else output_layer.weight
++        output_weight = head_weight.detach()
++
+     mtp_labels = labels.clone()
+     if loss_mask is None:
+@@ -687,9 +716,11 @@ def process_mtp_loss(
          mtp_loss = compute_language_model_loss(mtp_labels, mtp_logits)
          mtp_loss = loss_mask * mtp_loss
 +        global_tokens, global_original, cp_size = get_mtp_normalization_counts(
@@ -867,7 +877,7 @@ index d9d2258..a7e0434 100755
 +            mtp_loss_for_log = mtp_loss.detach().sum() * cp_size / safe_tokens
              MTPLossLoggingHelper.save_loss_to_tracker(
                  mtp_loss_for_log,
-@@ -699,21 +725,11 @@ def process_mtp_loss(
+@@ -699,21 +730,11 @@ def process_mtp_loss(
              )
          mtp_loss_scale = config.mtp_loss_scaling_factor / config.mtp_num_layers
 +        # finalize_model_grads divides by the original token count in per-token
@@ -894,6 +904,43 @@ index d9d2258..a7e0434 100755
 +        hidden_states = MTPLossAutoScaler.apply(hidden_states, mtp_loss_normalized)
 
      return hidden_states
+@@ -911,11 +932,12 @@ class MultiTokenPredictionLayer(MegatronModule):
+             packed_seq_params=packed_seq_params,
+         )
+-        position_ids, _ = roll_tensor(
+-            position_ids,
+-            shifts=-1,
+-            dims=-1,
+-            cp_group=self.cp_group,
+-            packed_seq_params=packed_seq_params,
+-        )
++        if position_ids is not None:
++            position_ids, _ = roll_tensor(
++                position_ids,
++                shifts=-1,
++                dims=-1,
++                cp_group=self.cp_group,
++                packed_seq_params=packed_seq_params,
++            )
+         if padding_mask is not None:
+             padding_mask, _ = roll_tensor(
+@@ -928,4 +950,6 @@ class MultiTokenPredictionLayer(MegatronModule):
+         # embedding
+         decoder_input = embedding(input_ids=input_ids, position_ids=position_ids)
++        if getattr(self.config, "mtp_detach_embedding", True):
++            decoder_input = decoder_input.detach()
+
+         hidden_states = make_viewless_tensor(inp=hidden_states, requires_grad=True, keep_graph=True)
+@@ -1615,4 +1639,9 @@ class MultiTokenPredictionBlock(MegatronModule):
+         hidden_states_list = list(torch.chunk(hidden_states, 1 + offset, dim=0))
+         hidden_states = hidden_states_list[offset]
++        if offset == 0 and getattr(self.config, "mtp_detach_backbone", True):
++            # Keep the main output and gradients between MTP stages intact.
++            # Recomputed MTP layers still need a differentiable input.
++            hidden_states = hidden_states.detach().requires_grad_(True)
++
+         for iteration in range(self.config.mtp_num_layers):
+             layer_idx = 0 if self.mtp_use_repeated_layer else iteration
 diff --git a/megatron/training/arguments.py b/megatron/training/arguments.py
 index 18cb5ef..0e15d79 100644
 --- a/megatron/training/arguments.py
