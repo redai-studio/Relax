@@ -9515,10 +9515,10 @@ index 0be6203..889c5e6 100644
          self, prefix: str = '', sharded_offsets: tuple = (), metadata: Optional[dict] = None
 diff --git a/megatron/core/transformer/per_layer_embedding.py b/megatron/core/transformer/per_layer_embedding.py
 new file mode 100644
-index 0000000..361a71f
+index 0000000..acb77b9
 --- /dev/null
 +++ b/megatron/core/transformer/per_layer_embedding.py
-@@ -0,0 +1,727 @@
+@@ -0,0 +1,731 @@
 +# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +
 +"""Per-Layer (hashed n-gram) Embedding of Qwen4-Exp / Qwen3.8-Flash-Next.
@@ -9712,11 +9712,8 @@ index 0000000..361a71f
 +    dist = torch.distributed
 +    group = parallel_state._DATA_PARALLEL_GROUP_WITH_CP_GLOO
 +
-+    def private():
-+        return torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
-+
 +    if group is None or group.size() == 1:
-+        return private(), None, False
++        return None, None, False
 +
 +    # An unlinked fd also survives a leader crash without leaving a named file.
 +    node = (Path("/proc/sys/kernel/random/boot_id").read_text(), os.stat("/proc/self/ns/pid").st_ino)
@@ -9724,7 +9721,7 @@ index 0000000..361a71f
 +    dist.all_gather_object(peers, node, group=group)
 +    local = [i for i, peer in enumerate(peers) if peer == node]
 +    if len(set(peers)) == len(peers):
-+        return private(), None, False
++        return None, None, False
 +
 +    leader = local[0]
 +    rank = group.rank()
@@ -9748,8 +9745,12 @@ index 0000000..361a71f
 +            tensor = torch.frombuffer(view, dtype=dtype).view(shape)
 +            runtime = torch.cuda.cudart()
 +            torch.cuda.check_error(runtime.cudaHostRegister(tensor.data_ptr(), nbytes, 0))
-+            # frombuffer retains the view until the last tensor alias is gone.
-+            weakref.finalize(view, runtime.cudaHostUnregister, tensor.data_ptr())
++
++            def unregister(ptr, _mapping):
++                torch.cuda.check_error(runtime.cudaHostUnregister(ptr))
++
++            # frombuffer retains the view. Keep its mmap alive through CUDA unregistration.
++            weakref.finalize(view, unregister, tensor.data_ptr(), view.obj)
 +            rows = tensor
 +        except (OSError, RuntimeError) as exc:
 +            memlock = resource.getrlimit(resource.RLIMIT_MEMLOCK)
@@ -9764,7 +9765,7 @@ index 0000000..361a71f
 +    # Every local rank must agree on ownership before HF/DCP skips any reads.
 +    if not all(peers[i] for i in local):
 +        # Keep the load collective if another node in this group shares rows.
-+        return private(), group if any(peers) else None, False
++        return None, group if any(peers) else None, False
 +    return rows, group, rank != leader
 +
 +
@@ -9783,9 +9784,11 @@ index 0000000..361a71f
 +            raise ValueError("PLE padded vocabulary must divide TP size")
 +        # A persistent buffer is visible to Bridge conversion and Megatron DCP, but is
 +        # absent from optimizer groups. Native resume restores it without an HF preload.
-+        rows, self._ple_load_group, self._ple_follower = _allocate_ple_rows(
-+            (num_embeddings // tp_group.size(), embedding_dim), config.params_dtype
-+        )
++        shape = (num_embeddings // tp_group.size(), embedding_dim)
++        rows, self._ple_load_group, self._ple_follower = _allocate_ple_rows(shape, config.params_dtype)
++        self._ple_shared = rows is not None
++        if rows is None:
++            rows = torch.empty(shape, dtype=config.params_dtype, device="cpu", pin_memory=True)
 +        self.register_buffer("weight", rows)
 +        self._table_loaded = False
 +
@@ -9798,10 +9801,11 @@ index 0000000..361a71f
 +        self._table_loaded = success
 +
 +    def _detach_shared_ple(self):
-+        if self._ple_load_group is not None:
++        if self._ple_shared:
 +            self.weight = torch.empty_like(self.weight, pin_memory=True).copy_(self.weight)
-+            self._ple_load_group = None
++            self._ple_shared = False
 +            self._ple_follower = False
++        self._ple_load_group = None
 +
 +    def _apply(self, fn):
 +        # Parent model.cuda()/to() must not move the 51B-row table to GPU.
