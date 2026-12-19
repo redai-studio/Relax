@@ -125,6 +125,10 @@ def configure_projections(model: Module, args: Namespace) -> dict[str, str]:
         raise ValueError("Cannot override an existing quantization recipe")
 
     recipe = _recipe(list(targets))
+    if getattr(args, "qwen38_fp8_mok", False):
+        from .mok_binding import configure_mok
+
+        configure_mok(model, args)
     install(modules, targets)
     # Megatron resets TE's first-microbatch flag only for a quantized config. Keep the
     # recipe on the root too, so optimizer updates invalidate the FP8 weight cache.

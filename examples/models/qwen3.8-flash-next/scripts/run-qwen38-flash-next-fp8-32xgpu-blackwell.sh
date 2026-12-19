@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 # Qwen3.8 128K text SFT on 4 x 8 Blackwell GPUs (SM103). TP2, PP2, EP8, MFSDP and full layer-wise recompute.
 # Default PP layout: 26 + 22 decoder layers and one MTP layer. Profile update 11 of 11.
-# FP8 HYBRID applies to GDN and QSA projections only. MoK and shared experts keep BF16.
+# FP8 HYBRID covers GDN, QSA and MoK routed experts. Use ROUTED_PRECISION=bf16 for projection-only FP8.
 # See scripts/training/sft/qwen38_fp8/README.md for the patched image and input paths.
 # DRY_RUN=1 prints Ray and train actor settings. PRECISION=bf16 selects the matched control.
 set -euo pipefail
@@ -36,7 +36,22 @@ CLEARML="${CLEARML:-1}"
 PROFILE="${PROFILE:-$Q38_MTP}"
 PROFILE_UPDATE="${PROFILE_UPDATE:-$TRAIN_STEPS}"
 DRY_RUN="${DRY_RUN:-0}"
-export EXP_NAME="${EXP_NAME:-q38-128k-${EXPERT_BACKEND}-proj-${PRECISION}-mtp${Q38_MTP}}"
+if [[ "$PRECISION" == fp8 && "$EXPERT_BACKEND" == mok ]]; then
+    ROUTED_PRECISION="${ROUTED_PRECISION:-hybrid}"
+else
+    ROUTED_PRECISION="${ROUTED_PRECISION:-bf16}"
+fi
+case "$ROUTED_PRECISION" in
+    hybrid)
+        if [[ "$PRECISION" != fp8 || "$EXPERT_BACKEND" != mok ]]; then
+            echo "ROUTED_PRECISION=hybrid requires PRECISION=fp8 and EXPERT_BACKEND=mok." >&2
+            exit 2
+        fi
+        export EXP_NAME="${EXP_NAME:-q38-128k-mok-hybrid-mtp${Q38_MTP}}"
+        ;;
+    bf16) export EXP_NAME="${EXP_NAME:-q38-128k-${EXPERT_BACKEND}-proj-${PRECISION}-mtp${Q38_MTP}}" ;;
+    *) echo "ROUTED_PRECISION must be hybrid or bf16." >&2; exit 2 ;;
+esac
 
 if [[ "$#" != 0 || ! "$PRECISION" =~ ^(fp8|bf16)$ || ! "$EXPERT_BACKEND" =~ ^(mok|deepepv2)$ ||
       ! "$EXP_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ||
@@ -135,7 +150,9 @@ RUNTIME_ENV_JSON=${runtime_json%%$'\n'*}
 TRAIN_ENV_JSON=${runtime_json#*$'\n'}
 
 PRECISION_ARGS=()
-if [[ "$PRECISION" == fp8 ]]; then
+if [[ "$ROUTED_PRECISION" == hybrid ]]; then
+    PRECISION_ARGS+=(--custom-config-path "${RECIPE_DIR}/mok-hybrid.yaml")
+elif [[ "$PRECISION" == fp8 ]]; then
     PRECISION_ARGS+=(--custom-config-path "${RECIPE_DIR}/policy.yaml")
 fi
 

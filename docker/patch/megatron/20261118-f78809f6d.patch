@@ -13192,7 +13192,7 @@ index 7e7b58c..c999430 100644
 # END cu13
 # BEGIN blackwell
 diff --git a/megatron/core/transformer/moe/megakernel/mok/backend.py b/megatron/core/transformer/moe/megakernel/mok/backend.py
-index 7dbc30b..7fce8bd 100644
+index 7dbc30b..980c0ea 100644
 --- a/megatron/core/transformer/moe/megakernel/mok/backend.py
 +++ b/megatron/core/transformer/moe/megakernel/mok/backend.py
 @@ -10,12 +10,15 @@ from __future__ import annotations
@@ -13220,7 +13220,7 @@ index 7dbc30b..7fce8bd 100644
          num_local_experts: int,
      ) -> None:
          super().__init__()
-@@ -57,23 +60,36 @@ class MoKMegakernel(MegakernelBackend):
+@@ -57,23 +60,37 @@ class MoKMegakernel(MegakernelBackend):
                  "megatron/core/transformer/moe/README.md"
              ) from exc
 
@@ -13250,6 +13250,7 @@ index 7dbc30b..7fce8bd 100644
                  "use MOK internal expert padding instead of moe_pad_expert_input_to_capacity"
              )
 +        self.ultra_ep = None
++        self._relax_routed_forward = None
          self.ep_group = ep_group
          self.num_local_experts = num_local_experts
 -        self.hidden_size = config.hidden_size
@@ -13261,7 +13262,7 @@ index 7dbc30b..7fce8bd 100644
              raise ValueError(
                  "MOK requires routed and shared experts to use the same intermediate "
                  f"size, got routed={self.intermediate_size}, "
-@@ -81,12 +97,26 @@ class MoKMegakernel(MegakernelBackend):
+@@ -81,12 +98,26 @@ class MoKMegakernel(MegakernelBackend):
              )
          self.topk = config.moe_router_topk
          self.swiglu_limit = config.activation_func_clamp_value
@@ -13289,7 +13290,7 @@ index 7dbc30b..7fce8bd 100644
          except TypeError as exc:
              raise ValueError(f"Invalid MOK option in moe_megakernel_backend_config: {exc}") from exc
 
-@@ -105,7 +135,12 @@ class MoKMegakernel(MegakernelBackend):
+@@ -105,7 +136,12 @@ class MoKMegakernel(MegakernelBackend):
                  "MOK routed weight layout does not match config.moe_single_grouped_weight"
              )
 
@@ -13303,7 +13304,7 @@ index 7dbc30b..7fce8bd 100644
              # Register aliases of the same Parameter objects so DDP's MOK forward
              # pre-hook waits for their overlap-param-gather buckets. named_parameters
              # deduplicates them; no additional payload storage is allocated.
-@@ -131,7 +166,14 @@ class MoKMegakernel(MegakernelBackend):
+@@ -131,7 +167,14 @@ class MoKMegakernel(MegakernelBackend):
              self._routed_fc1_parameter_names = tuple(self._routed_fc1_parameter_names)
              self._routed_fc2_parameter_names = tuple(self._routed_fc2_parameter_names)
 
@@ -13319,7 +13320,7 @@ index 7dbc30b..7fce8bd 100644
 
          # MegatronModule.set_is_first_microbatch discovers this attribute and resets it
          # once per optimizer iteration, matching TE's weight-cache lifecycle.
-@@ -145,6 +187,8 @@ class MoKMegakernel(MegakernelBackend):
+@@ -145,6 +188,8 @@ class MoKMegakernel(MegakernelBackend):
      @property
      def routed_fc1_parameters(self) -> tuple[nn.Parameter, ...]:
          """Return the MCore-owned routed FC1 parameters."""
@@ -13328,7 +13329,7 @@ index 7dbc30b..7fce8bd 100644
          if self.native_single_grouped_weights:
              return (self.routed_fc1_weight,)
          return tuple(getattr(self, name) for name in self._routed_fc1_parameter_names)
-@@ -152,6 +196,8 @@ class MoKMegakernel(MegakernelBackend):
+@@ -152,6 +197,8 @@ class MoKMegakernel(MegakernelBackend):
      @property
      def routed_fc2_parameters(self) -> tuple[nn.Parameter, ...]:
          """Return the MCore-owned routed FC2 parameters."""
@@ -13337,7 +13338,7 @@ index 7dbc30b..7fce8bd 100644
          if self.native_single_grouped_weights:
              return (self.routed_fc2_weight,)
          return tuple(getattr(self, name) for name in self._routed_fc2_parameter_names)
-@@ -163,10 +209,37 @@ class MoKMegakernel(MegakernelBackend):
+@@ -163,10 +210,37 @@ class MoKMegakernel(MegakernelBackend):
 
      def main_grad_arguments(self):
          """Return MOK logical main grads and optional per-expert descriptors."""
@@ -13379,7 +13380,7 @@ index 7dbc30b..7fce8bd 100644
          main_grads = (shared_fc1_grad, fc1_main_grads[0], shared_fc2_grad, fc2_main_grads[0])
          if self.native_single_grouped_weights:
              return main_grads, None
-@@ -238,6 +311,13 @@ class MoKMegakernel(MegakernelBackend):
+@@ -238,6 +312,13 @@ class MoKMegakernel(MegakernelBackend):
          # second optimizer parameter or checkpoint entry.
          self.register_parameter("shared_output_gate_weight", output_gate)
 
@@ -13393,7 +13394,7 @@ index 7dbc30b..7fce8bd 100644
      @torch.no_grad()
      def quantized_routed_weights(self):
          """Alias native payloads and refresh the converted scales after parameter sync.
-@@ -249,6 +329,14 @@ class MoKMegakernel(MegakernelBackend):
+@@ -249,6 +330,14 @@ class MoKMegakernel(MegakernelBackend):
          Scale conversion still needs to run after each optimizer update, in place
          so descriptors keep their addresses. It does not requantize the weights.
          """
@@ -13408,7 +13409,7 @@ index 7dbc30b..7fce8bd 100644
          needs_weight_view_update = self._routed_weight_view_cache is None or (
              self.use_mxfp8_weights and self.is_first_microbatch
          )
-@@ -258,14 +346,15 @@ class MoKMegakernel(MegakernelBackend):
+@@ -258,14 +347,15 @@ class MoKMegakernel(MegakernelBackend):
                  if self._routed_weight_view_cache is None
                  else self._routed_weight_view_cache
              )
@@ -13426,7 +13427,7 @@ index 7dbc30b..7fce8bd 100644
                  rows=self.hidden_size,
                  columns=self.intermediate_size,
                  cached_view=cached_fc2,
-@@ -358,7 +447,7 @@ class MoKMegakernel(MegakernelBackend):
+@@ -358,7 +448,7 @@ class MoKMegakernel(MegakernelBackend):
      def forward(
          self, hidden_states: torch.Tensor, probs: torch.Tensor, routing_map: torch.Tensor
      ) -> torch.Tensor:
@@ -13435,7 +13436,7 @@ index 7dbc30b..7fce8bd 100644
 
          Args:
              hidden_states: Input activations of shape ``[..., hidden_size]``.
-@@ -367,15 +456,32 @@ class MoKMegakernel(MegakernelBackend):
+@@ -367,15 +457,38 @@ class MoKMegakernel(MegakernelBackend):
 
          Returns:
              MoE output with the same shape as ``hidden_states``.
@@ -13465,10 +13466,16 @@ index 7dbc30b..7fce8bd 100644
 +            x = torch.nn.functional.pad(x, padding, value=0)
 +            router_weights = torch.nn.functional.pad(router_weights, padding, value=0)
 +            top_experts = torch.nn.functional.pad(top_experts, padding, value=-1)
++
++        if self._relax_routed_forward is not None:
++            output = self._relax_routed_forward(
++                self, x, router_weights, top_experts, *self.autograd_routed_parameters
++            )
++            return output[:num_local_tokens].view(original_shape)
 
          output = _MoKAutograd.apply(
              self,
-@@ -387,4 +493,4 @@ class MoKMegakernel(MegakernelBackend):
+@@ -387,4 +500,4 @@ class MoKMegakernel(MegakernelBackend):
              self.shared_fc1_weight,
              self.shared_fc2_weight,
          )
