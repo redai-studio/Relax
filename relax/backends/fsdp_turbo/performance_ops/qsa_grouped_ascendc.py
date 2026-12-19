@@ -14,8 +14,8 @@ def validate_grouped_qsa(budget, block, head_dim, heads, kv_heads, cp_size=1):
     if heads <= 0 or kv_heads <= 0 or heads % kv_heads or heads % cp_size:
         raise ValueError("Grouped QSA requires Q heads divisible by KV heads and CP size")
     # Rank zero has the widest local overlap. Reject on all ranks before collectives.
-    if min(heads // kv_heads, heads // cp_size) > 32:
-        raise ValueError("Grouped QSA supports at most 32 local Q heads per KV head")
+    if min(heads // kv_heads, heads // cp_size) > 16:
+        raise ValueError("Grouped QSA supports at most 16 local Q heads per KV head")
     if block != 4 or head_dim != 256:
         raise ValueError("Grouped QSA requires block_size=4 and head_dim=256")
     # QsaGroupPlan reads topK from the carrier width even for a fully dense prefix.

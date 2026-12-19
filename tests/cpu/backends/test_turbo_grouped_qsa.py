@@ -102,10 +102,13 @@ def test_grouped_mask_requires_single_unpadded_sequence(boolean):
             check(invalid)
 
 
-def test_grouped_local_head_limit(grouped_ops):
-    grouped_ops.validate_grouped_qsa(8, 4, 256, 64, 1, 2)
-    with pytest.raises(ValueError, match="32 local"):
-        grouped_ops.validate_grouped_qsa(8, 4, 256, 66, 1, 2)
+@pytest.mark.parametrize("kv_heads, cp_size", [(1, 1), (1, 2), (2, 1)])
+def test_grouped_local_head_limit(grouped_ops, kv_heads, cp_size):
+    partitions = max(kv_heads, cp_size)
+    grouped_ops.validate_grouped_qsa(8, 4, 256, 16 * partitions, kv_heads, cp_size)
+    for local_heads in (17, 32):
+        with pytest.raises(ValueError, match="16 local"):
+            grouped_ops.validate_grouped_qsa(8, 4, 256, local_heads * partitions, kv_heads, cp_size)
 
 
 @pytest.mark.parametrize("rank", [0, 1])
@@ -118,11 +121,11 @@ def test_ulysses_partial_kv_groups(monkeypatch, grouped_ops, rank):
     )
     base = "fsdp_turbo.distributed.context_parallel."
 
-    def gather(x, *args, **kwargs):
-        return torch.cat([x, x], dim=2)
+    def gather(x, group=None, gather_dim=2):
+        return torch.cat([x, x], dim=gather_dim)
 
     def exchange(x, group, scatter_dim, gather_dim):
-        return gather(x.chunk(2, dim=scatter_dim)[rank])
+        return gather(x.chunk(2, dim=scatter_dim)[rank], group, gather_dim=gather_dim)
 
     monkeypatch.setitem(sys.modules, base + "ulysses.utils", SimpleNamespace(ulysses_all_to_all=exchange))
     monkeypatch.setitem(sys.modules, base + "kv_allgather.utils", SimpleNamespace(kv_allgather=gather))

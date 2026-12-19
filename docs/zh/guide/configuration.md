@@ -68,7 +68,7 @@ SFT 使用可训练视觉塔时，各 rank 每个 microbatch 必须进入相同�
 | `qsa_id2mask_implementation` | `eager` | `triton` 要求使用 AscendC 索引器。分组 QSA 直接使用块编号。 |
 | `attention_implementation` | `native` | `npu`、`ascendc_grouped`。分组 QSA 要求 TP=1、每次前向一条序列、使用 AscendC 索引器并设置 `skip_flash_attn_recompute: false`。上下文并行仅支持 Ulysses。训练需要梯度时，前向算子会为反向保存 FP32 输出，因此 Q/K/V 必须为 BF16。 |
 
-对于任意序列长度，分组 QSA 的 `token_budget` 必须是 4 的正整数倍且不超过 2048。
+对于任意序列长度，分组 QSA 的 `token_budget` 必须是 4 的正整数倍且不超过 2048。每个 rank 上，每个 KV 头最多对应 16 个 Q 头。
 
 分组 QSA 仅支持单条无填充的因果序列，即使关闭前缀校验也会检查掩码。CP1 要求形状为 [1, 1, S, S] 的完整因果掩码。Ulysses 要求 cp_sequence_length 范围内的所有 token 有效，只裁掉 CP 对齐产生的尾部填充。不支持打包多条序列。
 

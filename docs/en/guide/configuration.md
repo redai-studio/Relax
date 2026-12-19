@@ -68,7 +68,7 @@ The following `relax_performance` selectors control Qwen4 Exp attention and gate
 | `qsa_id2mask_implementation` | `eager` | `triton` requires the AscendC indexer. Grouped QSA consumes block IDs directly. |
 | `attention_implementation` | `native` | `npu` or `ascendc_grouped`. Grouped QSA requires TP=1, one sequence per forward, the AscendC indexer and `skip_flash_attn_recompute: false`. Only Ulysses CP is supported. Training with gradients requires BF16 Q/K/V because the forward kernel saves FP32 output for backward. |
 
-Grouped QSA requires `token_budget` to be a positive multiple of 4 no greater than 2,048 for all sequence lengths.
+Grouped QSA requires `token_budget` to be a positive multiple of 4 no greater than 2,048 for all sequence lengths. Each rank can process at most 16 Q heads per KV head.
 
 Grouped QSA accepts one unpadded causal sequence even when prefix validation is disabled. CP1 requires a full causal mask of shape [1, 1, S, S]. Ulysses requires all tokens before cp_sequence_length to be valid and discards only the extra CP alignment tail. Packed sequences are unsupported.
 
