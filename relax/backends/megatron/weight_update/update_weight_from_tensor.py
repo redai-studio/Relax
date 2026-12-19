@@ -718,6 +718,14 @@ class UpdateWeightFromTensor:
                     or any(item.tp_size != count for item, count in zip(layouts, gpu_counts, strict=True))
                 ):
                     raise ValueError("Direct experts require identical receiver geometry and matching TP placement")
+                # /server_info can omit scheduler state on timeout. A TP4
+                # bitwise receiver shards W2 on output, never on the default axis.
+                if (
+                    getattr(self.args, "train_infer_bitwise", False)
+                    and layouts[0].tp_size == 4
+                    and layouts[0].down_proj_sharding != "output"
+                ):
+                    raise ValueError("Bitwise TP4 requires a confirmed output-sharded expert receiver")
                 layout = layouts[0]
             except (ValueError, TypeError) as error:
                 reason = str(error)

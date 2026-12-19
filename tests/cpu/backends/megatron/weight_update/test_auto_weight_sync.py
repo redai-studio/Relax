@@ -144,6 +144,7 @@ def test_communicator_plan_is_independent_of_quantization_and_releases_on_remote
         "query",
         "peer_reject",
         "unsupported_layout",
+        "missing_bitwise_sharding",
         "mixed_layout",
         "mixed_parallelism",
     ],
@@ -170,6 +171,9 @@ def test_negotiation_agrees_before_selecting_or_falling_back(monkeypatch, failur
     receivers = [receiver(backend)]
     if failure == "unsupported_layout":
         receivers[0]["moe_runner_backend"] = "triton_kernel"
+    elif failure == "missing_bitwise_sharding":
+        updater.args.train_infer_bitwise = True
+        receivers[0].update(tp_size=4, hidden_size=12)
     elif failure == "mixed_layout":
         receivers.append(receiver("triton" if backend == "flashinfer_cutlass" else "flashinfer_cutlass"))
         updater.rollout_engines.append(Mock())
@@ -189,7 +193,7 @@ def test_negotiation_agrees_before_selecting_or_falling_back(monkeypatch, failur
             tensor.zero_()
 
     monkeypatch.setattr(sync.dist, "all_reduce", reduce)
-    updater._configure_direct_experts([2] * len(receivers))
+    updater._configure_direct_experts([r["tp_size"] for r in receivers])
     assert (updater._direct_expert_layout is not None) == (failure == "none")
     if failure in ("local_not_ready", "peer_not_ready"):
         assert len(reductions) == 1 and configured == [None]
