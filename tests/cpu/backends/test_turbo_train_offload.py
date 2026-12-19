@@ -1,3 +1,4 @@
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -98,12 +99,18 @@ def _patch_actor_rpc_and_dist(monkeypatch, actor, calls, rank=0):
     monkeypatch.setattr(actor.dist, "barrier", lambda group=None: calls.append("barrier"))
 
 
-def test_empty_rollout_keeps_training_storage_offloaded(monkeypatch):
+def test_empty_rollout_keeps_training_storage_offloaded_and_runs_final_gc(monkeypatch: pytest.MonkeyPatch) -> None:
     from relax.backends.fsdp_turbo import actor
 
     trainer = actor.FSDPTurboTrainRayActor.__new__(actor.FSDPTurboTrainRayActor)
     trainer.args = SimpleNamespace(
-        debug_train_only=False, global_batch_size=1, loss_type="policy_loss", offload_rollout=False
+        debug_train_only=False,
+        global_batch_size=1,
+        loss_type="policy_loss",
+        offload_rollout=False,
+        num_rollout=2,
+        manual_gc=True,
+        manual_gc_interval=0,
     )
     trainer._dp_size = 1
     trainer.genrm_manager = None
@@ -120,6 +127,13 @@ def test_empty_rollout_keeps_training_storage_offloaded(monkeypatch):
     monkeypatch.setattr(actor.dist, "all_gather_object", lambda counts, count, group: counts.__setitem__(0, count))
 
     trainer.train(0)
+    # With automatic GC suspended, only a final collection can release the cycle.
+    cycle: list[object] = [torch.ones(1)]
+    tensor_ref = weakref.ref(cycle[0])
+    cycle.append(cycle)
+    del cycle
+    trainer.train(1)
+    assert tensor_ref() is None
     assert model.nbytes() == optimizer.nbytes() == 0
     trainer.wake_up()
     assert model.nbytes() == 32 and optimizer.nbytes() == 16
@@ -131,7 +145,7 @@ def test_train_offloads_genrm_before_the_all_rank_gate(monkeypatch):
     calls = []
     trainer = actor.FSDPTurboTrainRayActor.__new__(actor.FSDPTurboTrainRayActor)
     trainer.args = SimpleNamespace(
-        debug_train_only=False, global_batch_size=1, loss_type="policy_loss", offload_rollout=True
+        debug_train_only=False, global_batch_size=1, loss_type="policy_loss", offload_rollout=True, num_rollout=1
     )
     trainer._dp_size = 1
     trainer.genrm_manager = [_FakeGenrmManager(calls)]
@@ -153,7 +167,7 @@ def test_train_rank_one_skips_the_rpc_but_joins_the_gate(monkeypatch):
     calls = []
     trainer = actor.FSDPTurboTrainRayActor.__new__(actor.FSDPTurboTrainRayActor)
     trainer.args = SimpleNamespace(
-        debug_train_only=False, global_batch_size=1, loss_type="policy_loss", offload_rollout=True
+        debug_train_only=False, global_batch_size=1, loss_type="policy_loss", offload_rollout=True, num_rollout=1
     )
     trainer._dp_size = 1
     trainer.genrm_manager = [_FakeGenrmManager(calls)]
@@ -175,7 +189,7 @@ def test_train_broadcasts_rank_zero_genrm_offload_failure(monkeypatch):
     calls = []
     trainer = actor.FSDPTurboTrainRayActor.__new__(actor.FSDPTurboTrainRayActor)
     trainer.args = SimpleNamespace(
-        debug_train_only=False, global_batch_size=1, loss_type="policy_loss", offload_rollout=True
+        debug_train_only=False, global_batch_size=1, loss_type="policy_loss", offload_rollout=True, num_rollout=1
     )
     trainer._dp_size = 1
     trainer.genrm_manager = [_FakeGenrmManager(calls, offload_error=RuntimeError("engine died mid-offload"))]
@@ -196,7 +210,7 @@ def test_train_without_genrm_manager_skips_offload_and_gate(monkeypatch):
     calls = []
     trainer = actor.FSDPTurboTrainRayActor.__new__(actor.FSDPTurboTrainRayActor)
     trainer.args = SimpleNamespace(
-        debug_train_only=False, global_batch_size=1, loss_type="policy_loss", offload_rollout=True
+        debug_train_only=False, global_batch_size=1, loss_type="policy_loss", offload_rollout=True, num_rollout=1
     )
     trainer._dp_size = 1
     trainer.genrm_manager = None

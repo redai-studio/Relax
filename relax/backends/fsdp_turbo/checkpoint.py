@@ -14,6 +14,8 @@ import json
 import os
 import shutil
 import uuid
+from argparse import Namespace
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -22,7 +24,7 @@ import torch
 import torch.distributed as dist
 
 from relax.backends.fsdp_turbo.checkpoint_metadata import _DCP_METADATA, _LATEST, _resolve_checkpoint_directory
-from relax.backends.fsdp_turbo.checkpoint_publication import checkpoint_publication
+from relax.backends.fsdp_turbo.checkpoint_publication import checkpoint_publication, checkpoint_saving_enabled
 from relax.utils.distributed_utils import get_gloo_group
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
@@ -207,47 +209,58 @@ def _find_frozen_ngram_param_names(model: torch.nn.Module) -> set[str]:
     return names
 
 
-def _detach_vp_tables_for_gather(
-    model: torch.nn.Module, optimizer: torch.optim.Optimizer, vp_params: dict[str, torch.nn.Parameter]
-) -> tuple:
-    """Temporarily hide VP tables from the full-gather view.
+@contextmanager
+def _without_vp_tables(
+    model: torch.nn.Module, optimizer: torch.optim.Optimizer | None, tables: dict[str, torch.nn.Parameter]
+) -> Iterator[None]:
+    """Hide separately loaded tables from checkpointing, including optimizer
+    state."""
+    if not tables:
+        yield
+        return
 
-    Remove them from both optimizer groups and state for consistency. Their
-    ~190 GiB of moments are not persisted and re-zero on resume. Return a
-    receipt for exact restoration after the gather.
-    """
-    module_stash: dict[str, tuple[torch.nn.Module, str, torch.nn.Parameter]] = {}
-    for name, param in vp_params.items():
-        module_path, _, attr = name.rpartition(".")
-        module = model.get_submodule(module_path)
-        module_stash[name] = (module, attr, param)
-        module._parameters[attr] = None
-    vp_set = set(vp_params.values())
-    state_stash = {}
-    for p in vp_set:
-        if p in optimizer.state:
-            state_stash[p] = optimizer.state.pop(p)
-    group_slots: list[tuple[int, int, torch.nn.Parameter]] = []
-    for group_idx, group in enumerate(optimizer.param_groups):
-        kept = []
-        for position, p in enumerate(group["params"]):
-            if p in vp_set:
-                group_slots.append((group_idx, position, p))
-            else:
-                kept.append(p)
-        group["params"] = kept
-    return module_stash, state_stash, group_slots
+    modules: list[tuple[torch.nn.Module, str, torch.nn.Parameter]] = []
+    groups: list[list[torch.nn.Parameter]] = []
+    state: dict[torch.nn.Parameter, Any] = {}
+    try:
+        for name, param in tables.items():
+            path, _, attr = name.rpartition(".")
+            module = model.get_submodule(path)
+            modules.append((module, attr, param))
+            module._parameters[attr] = None
+        if optimizer is not None:
+            excluded = set(tables.values())
+            for param in excluded:
+                if param in optimizer.state:
+                    state[param] = optimizer.state.pop(param)
+            for group in optimizer.param_groups:
+                groups.append(group["params"])
+                group["params"] = [p for p in group["params"] if p not in excluded]
+        yield
+    finally:
+        for module, attr, param in modules:
+            module._parameters[attr] = param
+        if optimizer is not None:
+            # Loading can replace group dictionaries. Preserve the restored hyperparameters and original order.
+            for index, params in enumerate(groups):
+                optimizer.param_groups[index]["params"] = params
+            optimizer.state.update(state)
 
 
-def _restore_vp_tables_after_gather(model: torch.nn.Module, optimizer: torch.optim.Optimizer, receipt: tuple) -> None:
-    """Put the detached VP tables back exactly where they came from."""
-    module_stash, state_stash, group_slots = receipt
-    for group_idx, position, p in reversed(group_slots):
-        optimizer.param_groups[group_idx]["params"].insert(position, p)
-    for p, state in state_stash.items():
-        optimizer.state[p] = state
-    for _name, (module, attr, param) in module_stash.items():
-        module._parameters[attr] = param
+def _frozen_host_engram_params(model: torch.nn.Module) -> dict[str, torch.nn.Parameter]:
+    # Native Engram emits weight.vp_shard_* keys that DCP cannot resolve as parameter names.
+    # Frozen shards are already loaded from HF on each rank before resume.
+    tables = {name: p for name, p in model.named_parameters() if getattr(p, "_engram_host_offload", False)}
+    if any(p.requires_grad for p in tables.values()):
+        raise ValueError("DeepSeek V4.1 training requires '[.]engram[.]embed[.]' in --freeze-params-name-list.")
+    return tables
+
+
+def validate_engram_checkpoint(args: Namespace, model: torch.nn.Module) -> None:
+    saving = checkpoint_saving_enabled(args)
+    if saving and (not _HAS_DCP or not Envs.RELAX_FSDPTURBO_CKPT_DCP or Envs.RELAX_FSDPTURBO_CKPT_EXPORT_HF):
+        raise ValueError("DeepSeek V4.1 requires DCP checkpoints with HF export disabled.")
+    _frozen_host_engram_params(model)
 
 
 def _load_empty_optimizer_state(model: torch.nn.Module, optimizer: torch.optim.Optimizer, saved: dict) -> None:
@@ -410,11 +423,12 @@ if _HAS_DCP:
         finished."""
         with _checkpoint_write_phase():
             os.makedirs(output_dir, exist_ok=True)
-        dcp.save(
-            {"app": _AppState(model, optimizer, rollout_id)},
-            checkpoint_id=output_dir,
-            process_group=get_gloo_group(),
-        )
+        with _without_vp_tables(model, optimizer, _frozen_host_engram_params(model)):
+            dcp.save(
+                {"app": _AppState(model, optimizer, rollout_id)},
+                checkpoint_id=output_dir,
+                process_group=get_gloo_group(),
+            )
 
     def _load_dcp(load_dir: str, model: torch.nn.Module, optimizer: torch.optim.Optimizer | None) -> int:
         """Resume DCP shards in place and return ``saved_rollout_id + 1``.
@@ -429,12 +443,13 @@ if _HAS_DCP:
             path[3] for path in metadata.planner_data.values() if path[:3] == ("app", "optim", "state")
         }
         app.initialize_optimizer = bool(app.saved_optimizer_keys)
-        dcp.load(
-            {"app": app},
-            checkpoint_id=load_dir,
-            planner=_OptimStateTolerantLoadPlanner(),
-            process_group=get_gloo_group(),
-        )
+        with _without_vp_tables(model, optimizer, _frozen_host_engram_params(model)):
+            dcp.load(
+                {"app": app},
+                checkpoint_id=load_dir,
+                planner=_OptimStateTolerantLoadPlanner(),
+                process_group=get_gloo_group(),
+            )
         logger.info(
             f"[fsdp_turbo] load_checkpoint: resumed DCP sharded checkpoint from {load_dir} "
             f"(next rollout_id={app.rollout_id + 1})"
@@ -561,15 +576,12 @@ def _export_hf_weights(
     it disabled for large models. Resume always reads DCP.
     """
     vp_params = _find_vp_table_params(model)
-    detach_receipt = _detach_vp_tables_for_gather(model, optimizer, vp_params)
-    try:
+    with _without_vp_tables(model, optimizer, vp_params):
         from torch.distributed.checkpoint.state_dict import StateDictOptions, get_model_state_dict
 
         model_state = _strip_turbo_prefix(
             get_model_state_dict(model, options=StateDictOptions(full_state_dict=True, cpu_offload=True))
         )
-    finally:
-        _restore_vp_tables_after_gather(model, optimizer, detach_receipt)
     if vp_params:
         _save_vp_shards(output_dir, vp_params, rollout_id)
     with _checkpoint_write_phase():
@@ -693,11 +705,8 @@ def save_checkpoint(
     # ---- legacy HF-gather path (RELAX_FSDPTURBO_CKPT_DCP=0) ----
     # Detach ~95 GiB VP tables from the single-card gather and shard them directly.
     vp_params = _find_vp_table_params(model)
-    detach_receipt = _detach_vp_tables_for_gather(model, optimizer, vp_params)
-    try:
+    with _without_vp_tables(model, optimizer, vp_params):
         model_state, optimizer_state = _get_full_state_dicts(model, saved_optimizer)
-    finally:
-        _restore_vp_tables_after_gather(model, optimizer, detach_receipt)
     if vp_params:
         _save_vp_shards(output_dir, vp_params, rollout_id)
 
@@ -865,6 +874,9 @@ def load_checkpoint(
         resumed_rollout_id = _load_dcp(load_dir, model, optimizer)
         _restore_lr_scheduler(load_dir, lr_scheduler)
         return resumed_rollout_id
+
+    if _frozen_host_engram_params(model):
+        raise ValueError("DeepSeek V4.1 host Engram requires a DCP checkpoint for --load.")
 
     # Broadcast only the path and step; every rank reads the multi-GB files
     # directly through mmap/page cache.

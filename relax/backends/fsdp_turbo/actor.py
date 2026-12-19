@@ -27,7 +27,6 @@ from relax.backends.fsdp_turbo.checkpoint_publication import checkpoint_saving_e
 from relax.backends.fsdp_turbo.data_parallel import build_microbatches
 from relax.backends.fsdp_turbo.lr_scheduler import MegatronParityWarmupCosineScheduler
 from relax.backends.fsdp_turbo.model_utils import (
-    _is_qwen4_exp,
     _resolved_mtp_estimation_state,
     build_turbo_model,
     compute_rollout_log_probs,
@@ -39,7 +38,7 @@ from relax.backends.fsdp_turbo.model_utils import (
     sft_step_supervised_tokens,
 )
 from relax.backends.fsdp_turbo.train_offload import HostBackups, model_storages, optimizer_storages
-from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_dp_size, load_turbo_config, validate_turbo_config
+from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_dp_size, load_turbo_config
 from relax.backends.fsdp_turbo.weight_update import FSDPTurboUpdateWeight
 from relax.distributed.ray.train_actor import TrainRayActor
 from relax.engine.sft.runtime import (
@@ -59,7 +58,7 @@ from relax.utils.device import get_torch_device_module, make_current_torch_devic
 from relax.utils.distributed_utils import get_gloo_group
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
-from relax.utils.memory_utils import print_memory
+from relax.utils.memory_utils import collect_manual_gc, manual_gc_eval, manual_gc_training, print_memory
 from relax.utils.s3_model_loader import prepare_model_maybe_update_args
 from relax.utils.timer import Timer, timer
 from relax.utils.training.data_fields import build_data_fields
@@ -145,21 +144,20 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         self.genrm_manager = None
 
         # Heavy optional dependency: imported inside the actor process only.
-        from transformers import AutoConfig, AutoTokenizer
+        from transformers import AutoTokenizer
+
+        from relax.models import load_training_hf_config
 
         prepare_model_maybe_update_args(args)
         turbo_config = load_turbo_config(args.turbo_config)
-        self.hf_config = AutoConfig.from_pretrained(args.hf_checkpoint, trust_remote_code=True)
-        # CP is SFT-only because GRPO logprob/advantage handling is not CP-aware;
-        # qwen4_exp shards fused sequences natively in its consolidated modeling.
-        validate_turbo_config(turbo_config, allow_cp=is_sft_mode(args), native_cp=_is_qwen4_exp(self.hf_config))
+        self.hf_config = load_training_hf_config(args.hf_checkpoint)
 
         tq.init(args.tq_config)
         self.data_system_client = tq.get_client()
 
         self.tokenizer = AutoTokenizer.from_pretrained(args.hf_checkpoint, trust_remote_code=True)
 
-        self.turbo = build_turbo_model(args, turbo_config, self.hf_config)
+        self.turbo = build_turbo_model(args, turbo_config, self.hf_config, tokenizer=self.tokenizer)
         self._has_trainable_visual = any(
             param.requires_grad and "visual" in name.split(".") for name, param in self.turbo.named_parameters()
         )
@@ -419,6 +417,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
     # Training
     # ------------------------------------------------------------------
 
+    @manual_gc_training
     def train(self, rollout_id: int, **_: Any) -> None:
         if self.args.offload_rollout and self.genrm_manager is not None:
             # Offload is idempotent (MultiEngineManager skips when already
@@ -471,6 +470,8 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         if any(count == 0 for count in counts) and any(count > 0 for count in counts):
             raise RuntimeError(f"Uneven Turbo data slots cannot enter FSDP training safely: {counts}")
         if not fetched:
+            if rollout_id + 1 == self.args.num_rollout:
+                collect_manual_gc(self.args, final=True)
             logger.warning(f"[fsdp_turbo] no training data for rollout_id={rollout_id}; skipping step")
             return
         rollout_data = _concat_rollout_batches(fetched) if len(fetched) > 1 else fetched[0]
@@ -480,9 +481,24 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         from .data_parallel import align_microbatches
 
         micro_batch_size = self.args.micro_batch_size if is_sft_mode(self.args) or not max_tokens else None
-        microbatches = build_microbatches(lengths, max_tokens, micro_batch_size)
-        counts = [None] * dist.get_world_size()
-        dist.all_gather_object(counts, (len(microbatches), len(lengths)), group=get_gloo_group())
+        # A native scalar NLL cannot recover per-sample means. Split before
+        # alignment so no rank rejects a packed batch after the forward pass.
+        native_head = getattr(self.turbo, "forward_sft_nll", None)
+        if native_head is not None and self.turbo.training and not self.args.calculate_per_token_loss:
+            micro_batch_size = 1
+        # KV partners share complete rows. Budget their local padded widths and
+        # run similar lengths together to limit stragglers at expert collectives.
+        if (multiple := getattr(self.turbo, "sft_pad_multiple", None)) is not None:
+            kv_cp = self.turbo.config.distributed.kv_allgather_parallel_size
+            order = sorted(range(len(lengths)), key=lengths.__getitem__)
+            widths = [math.ceil(lengths[i] / multiple) * multiple for i in order]
+            groups = build_microbatches(widths, max_tokens * kv_cp if max_tokens else None, micro_batch_size)
+            microbatches = [[order[i] for i in batch] for batch in groups]
+        else:
+            microbatches = build_microbatches(lengths, max_tokens, micro_batch_size)
+        group = get_gloo_group()
+        counts = [None] * dist.get_world_size(group)
+        dist.all_gather_object(counts, (len(microbatches), len(lengths)), group=group)
         return align_microbatches(microbatches, counts)
 
     def _mean_data_count(self, local_count: float, device: torch.device) -> float:
@@ -525,6 +541,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         if "actor_train" in Timer().start_time:
             Timer().end("actor_train")
         Timer().start("actor_train")
+        collect_manual_gc(self.args)
 
         device = make_current_torch_device()
         max_tokens = self.args.max_tokens_per_gpu
@@ -584,6 +601,16 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             metrics["optimizer_step_skipped"] = float(not bool(finite.item()))
         metrics["lr"] = float(self.optimizer.param_groups[0]["lr"])
 
+        # Match BaseTrainer's swap-buffer lifetime, including skipped updates.
+        on_step_end = getattr(self.turbo, "on_step_end", None)
+        if on_step_end is not None:
+            on_step_end()
+
+        # Include the final collection in the last training step's throughput.
+        is_train_done = rollout_id + 1 == self.args.num_rollout
+        if is_train_done:
+            collect_manual_gc(self.args, final=True)
+
         # Exclude checkpoint, weight sync, and eval from actor_train.
         Timer().end("actor_train")
 
@@ -603,7 +630,6 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             tracking_utils.log(self.args, log_dict, step_key="train/step")
             logger.info(f"step {rollout_id}: {log_dict}")
 
-        is_train_done = (rollout_id + 1) == self.args.num_rollout
         if should_save_checkpoint(self.args, rollout_id + 1):
             self.save_model(rollout_id, force_sync=is_train_done)
 
@@ -613,7 +639,8 @@ class FSDPTurboTrainRayActor(TrainRayActor):
 
         evaluation_step = evaluation_step_for_rollout(self.args, rollout_id)
         if is_sft_mode(self.args) and should_run_sft_eval(self.args, evaluation_step):
-            self._run_sft_eval(rollout_id, evaluation_step)
+            with manual_gc_eval(self.args):
+                self._run_sft_eval(rollout_id, evaluation_step)
         if not is_sft_mode(self.args):
             self._run_step_evaluation(rollout_id)
 
