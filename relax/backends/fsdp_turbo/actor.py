@@ -140,6 +140,9 @@ class FSDPTurboTrainRayActor(TrainRayActor):
 
         # SFT has no rollout service to install a manager.
         self.rollout_manager = None
+        # None until the controller calls set_genrm_manager (TrainRayActor);
+        # genrm offload/onload coordination is skipped when it stays None.
+        self.genrm_manager = None
 
         # Heavy optional dependency: imported inside the actor process only.
         from transformers import AutoConfig, AutoTokenizer
@@ -417,6 +420,23 @@ class FSDPTurboTrainRayActor(TrainRayActor):
     # ------------------------------------------------------------------
 
     def train(self, rollout_id: int, **_: Any) -> None:
+        if self.args.offload_rollout and self.genrm_manager is not None:
+            # Offload is idempotent (MultiEngineManager skips when already
+            # offloaded), so this also covers the deferred-reward flow where a
+            # userland scorer may have re-onloaded GenRM mid-phase. Broadcast
+            # rank 0's outcome instead of a bare barrier: if the RPC raises,
+            # the other ranks would otherwise sit in the collective — or march
+            # into the training phase — without rank 0; they raise the same
+            # error instead.
+            offload_error: list[str | None] = [None]
+            if dist.get_rank() == 0:
+                try:
+                    ray.get([manager.offload.remote() for manager in self.genrm_manager])
+                except Exception as error:
+                    offload_error[0] = f"GenRM offload failed before training: {type(error).__name__}: {error}"
+            dist.broadcast_object_list(offload_error, src=0, group=get_gloo_group())
+            if offload_error[0] is not None:
+                raise RuntimeError(offload_error[0])
         if self.args.debug_train_only:
             logger.info(f"[fsdp_turbo] debug train only: rollout_id={rollout_id}")
             rollout_data = get_debug_data(
@@ -1263,10 +1283,31 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 try:
                     ray.get(self.rollout_manager.start_kv_onload.remote())
                 except Exception as error:
-                    kv_error[0] = f"{type(error).__name__}: {error}"
+                    kv_error[0] = f"Rollout KV onload registration failed: {type(error).__name__}: {error}"
+                # GenRM wakes with the rollout engines (megatron's update_weights
+                # tail): managers offload engines at deployment and
+                # release_memory_occupation pauses scheduler admission for the
+                # whole offloaded window, so judge requests against an un-woken
+                # engine queue forever instead of failing. Unlike the KV onload
+                # (draining in the background and joined through
+                # _begin_generation) the GenRM engines must be back before this
+                # returns, and a failure must reach every rank too, so rank 0
+                # awaits the onload and folds it into the same broadcast. With
+                # --defer-reward-to-post-process the userland scorer owns the
+                # GenRM lifecycle and it must stay offloaded while rollout owns
+                # the GPUs during generate in shared-bundles mode.
+                if (
+                    kv_error[0] is None
+                    and self.genrm_manager is not None
+                    and not self.args.defer_reward_to_post_process
+                ):
+                    try:
+                        ray.get([manager.onload.remote() for manager in self.genrm_manager])
+                    except Exception as error:
+                        kv_error[0] = f"GenRM onload failed: {type(error).__name__}: {error}"
             dist.broadcast_object_list(kv_error, src=0, group=get_gloo_group())
             if kv_error[0] is not None:
-                raise RuntimeError(f"Rollout KV onload registration failed: {kv_error[0]}")
+                raise RuntimeError(kv_error[0])
         if os.getenv("RELAX_FSDPTURBO_WEIGHT_SWITCH_MEMORY") == "1":
             # Steady-state residency after the switch: what each train rank keeps
             # on the device during the engine generate phase. The peak log only
