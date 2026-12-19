@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 # Qwen3.8 128K text SFT on 4 x 8 Blackwell GPUs (SM103). TP2, PP2, EP8, MFSDP and full layer-wise recompute.
-# PP layout: 26 + 22 decoder layers and one MTP layer. FP8 HYBRID covers GDN and QSA projections.
+# PP layout: 26 + 22 decoder layers and one MTP layer. FP8 HYBRID covers GDN, QSA and MoK routed experts.
 # Use the CUDA 13 Blackwell image with MoK and matching TE 2.18 and Megatron patches on all workers.
 # Set MODEL_DIR, DATA_DIR, SAVE_DIR and MEGATRON to shared paths. Set RAY_JOBS_ADDRESS for submission.
 # DRY_RUN=1 previews the launch. Set PROFILE=1 to capture PROFILE_UPDATE (the last update by default).
@@ -17,7 +17,7 @@ export RAY_NO_WAIT="${RAY_NO_WAIT-}"
 export RELAX_SKIP_CLUSTER_CLEANUP=1
 
 PROJECT_NAME="${PROJECT_NAME:-Relax/sft/qwen38-fp8-128k}"
-export EXP_NAME="${EXP_NAME:-q38-128k-mok-proj-fp8-mtp1}"
+export EXP_NAME="${EXP_NAME:-q38-128k-mok-hybrid-mtp1}"
 TRAIN_STEPS="${TRAIN_STEPS:-11}"
 # Keep checkpoint I/O out of the short benchmark. Choose a positive interval for resumable training.
 SAVE_INTERVAL="${SAVE_INTERVAL:-0}"
@@ -187,8 +187,14 @@ PY
 RUNTIME_ENV_JSON=${runtime_json%%$'\n'*}
 TRAIN_ENV_JSON=${runtime_json#*$'\n'}
 
-# Keep MoK experts in BF16 and enable FP8 only for attention projections.
-FP8_POLICY='qwen38_fp8_projections: true'
+# Keep the shared experts in BF16 and enable FP8 only for projections and routed experts.
+FP8_POLICY='qwen38_fp8_projections: true
+qwen38_fp8_mok: true
+custom_megatron_before_train_step_hook_path: relax.models.qwen3_8.fp8.mok_hybrid.before_step
+qwen38_fp8_mok_transport: both
+qwen38_fp8_mok_direct: true
+qwen38_fp8_mok_fuse_fc1: true
+qwen38_fp8_mok_overlap_dx_dw: true'
 PRECISION_ARGS=(
     --custom-config-path /dev/fd/3
 )

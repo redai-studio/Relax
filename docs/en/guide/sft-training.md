@@ -44,7 +44,7 @@ The training log reports estimated TFLOP/s per GPU in `perf/actor_train_tflops` 
 
 ## Qwen3.8 Flash Next FP8 SFT on Blackwell
 
-This text recipe runs 128K SFT with TP2, PP2, CP1, EP8 and Megatron FSDP. The two pipeline stages hold 26 and 22 decoder layers, with one MTP layer on the second stage. The global batch size is 1,024. FP8 HYBRID covers the GDN and QSA projections. The vision encoder, vision projection, PLE embedding table and QSA indexer are frozen.
+This text recipe runs 128K SFT with TP2, PP2, CP1, EP8 and Megatron FSDP. The two pipeline stages hold 26 and 22 decoder layers, with one MTP layer on the second stage. The global batch size is 1,024. FP8 HYBRID covers GDN and QSA projections and MoK routed experts. Shared experts use BF16. The vision encoder, vision projection, PLE embedding table and QSA indexer are frozen.
 
 Use the [CUDA 13 Blackwell image](../../../docker/README.md) with MoK, Transformer Engine 2.18 and the matching Megatron patches on all four nodes. From the repository root on a node in the target Ray cluster, set the shared paths and preview the job. Use a BF16 Hugging Face checkpoint and text samples with `messages` and optional `tools`.
 

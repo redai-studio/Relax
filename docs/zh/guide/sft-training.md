@@ -44,7 +44,7 @@ bash scripts/training/sft/run-mimo-v2.6-pro-sft-128k-160xgpu.sh \
 
 ## Qwen3.8 Flash Next 在 Blackwell 上的 FP8 微调
 
-该脚本用于 128K 纯文本 SFT，采用 TP2、PP2、CP1、EP8 和 Megatron FSDP。两级流水线分别放置 26 层和 22 层解码器，第二级另含 1 层 MTP。全局批量为 1024。GDN 和 QSA 投影使用 FP8 HYBRID。视觉编码器、视觉投影、PLE 嵌入表和 QSA 索引器均冻结。
+该脚本用于 128K 纯文本 SFT，采用 TP2、PP2、CP1、EP8 和 Megatron FSDP。两级流水线分别放置 26 层和 22 层解码器，第二级另含 1 层 MTP。全局批量为 1024。GDN 和 QSA 投影以及 MoK 路由专家使用 FP8 HYBRID，共享专家使用 BF16。视觉编码器、视觉投影、PLE 嵌入表和 QSA 索引器均冻结。
 
 四个节点均需使用包含 MoK、Transformer Engine 2.18 和配套 Megatron 补丁的 [CUDA 13 Blackwell 镜像](../../../docker/README.md)。在目标 Ray 集群的一个节点上进入仓库根目录，设置共享路径后先预览启动参数。模型使用 BF16 Hugging Face 权重，文本样本包含 `messages` 和可选的 `tools` 字段。
 
