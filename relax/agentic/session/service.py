@@ -356,9 +356,7 @@ def _decode_response_payload(
 def _allows_routing_replay_mismatch(args: Namespace) -> bool:
     """Whether this run opted into router top-k fallback on capture
     mismatch."""
-    return getattr(args, "train_backend", None) == "fsdp_turbo" and bool(
-        getattr(args, "routing_replay_allow_mismatch", False)
-    )
+    return args.train_backend == "fsdp_turbo" and bool(getattr(args, "routing_replay_allow_mismatch", False))
 
 
 def _decode_routed_experts(

@@ -3,7 +3,7 @@
 import asyncio
 import logging
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi import HTTPException
@@ -89,7 +89,8 @@ async def test_recovery_preserves_completed_inline_reporting_failure(monkeypatch
 
     manager = _manager()
     manager.eval_generate_rollout = manager.data_source = manager.data_system_client = None
-    manager._begin_generation = manager.health_monitoring_resume = Mock()
+    manager._begin_generation = AsyncMock()
+    manager.health_monitoring_resume = Mock()
     manager._record_eval_result = Mock(side_effect=ValueError("metric write failed"))
     monkeypatch.setattr(rollout_module, "call_eval_with_deferred_rewards", lambda *args: (object(), []))
     last_submitted = asyncio.Event()
@@ -230,7 +231,8 @@ async def test_final_drain_sees_inline_report_error_before_submission_ref_arrive
 
     manager = _manager()
     manager.eval_generate_rollout = manager.data_source = manager.data_system_client = None
-    manager._begin_generation = manager.health_monitoring_resume = Mock()
+    manager._begin_generation = AsyncMock()
+    manager.health_monitoring_resume = Mock()
     manager._record_eval_result = Mock(side_effect=ValueError("metric write failed"))
     monkeypatch.setattr(rollout_module, "call_eval_with_deferred_rewards", lambda *args: (object(), []))
     reported, deliver = asyncio.Event(), asyncio.Event()

@@ -5,6 +5,8 @@ from math import prod
 
 import torch
 
+from relax.distributed.checkpoint_service.backends.shard_p2p.common import IPC_DTYPES
+
 from .tp_shard_adapters import full_copy_module, packed_copy_loader
 
 
@@ -31,6 +33,37 @@ def _tp_pair(module: torch.nn.Module, *, kv: bool = False) -> tuple[int | None, 
     return rank, size
 
 
+def _fp8_block_size(method) -> tuple[int, int] | None:
+    """Return ``(block_m, block_n)`` when ``method`` is a plain blockwise FP8
+    ``Fp8LinearMethod`` (no MXFP8, Marlin, or ROCm preshuffle)."""
+    if type(method).__name__ != "Fp8LinearMethod":
+        return None
+    if (
+        not getattr(method, "block_quant", False)
+        or getattr(method, "use_mxfp8", False)
+        or getattr(method, "convert_mxfp8_to_block", False)
+        or getattr(method, "block_fp8_as_mxfp8", False)
+        or getattr(method, "use_marlin", False)
+    ):
+        return None
+    wbs = getattr(method, "weight_block_size", None)
+    if wbs is None:
+        wbs = getattr(getattr(method, "quant_config", None), "weight_block_size", None)
+    if not isinstance(wbs, (list, tuple)) or len(wbs) != 2 or any(type(v) is not int or v <= 0 for v in wbs):
+        return None
+    return int(wbs[0]), int(wbs[1])
+
+
+def _is_fp8_linear_param_subclass(param: torch.nn.Parameter, expected_name: str | None = None) -> bool:
+    """Recognize SGLang's exact blockwise-FP8 linear parameter subclasses."""
+    cls = type(param)
+    if cls.__module__ != "sglang.srt.layers.parameter":
+        return False
+    if expected_name is not None:
+        return cls.__name__ == expected_name
+    return cls.__name__ in ("ModelWeightParameter", "BlockQuantScaleParameter")
+
+
 def _linear_module(
     module,
     param: torch.nn.Parameter,
@@ -39,51 +72,100 @@ def _linear_module(
     valid_tp_pairs: set[tuple[int, int]] | None = None,
     require_cuda: bool = False,
 ) -> str | None:
+    is_plain_param = type(param) is torch.nn.Parameter
     if (
-        type(param) is not torch.nn.Parameter
+        not (is_plain_param or _is_fp8_linear_param_subclass(param))
         or (require_cuda and param.device.type != "cuda")
-        or param.dtype != torch.bfloat16
+        or str(param.dtype) not in IPC_DTYPES
         or not param.is_contiguous()
         or any(
             getattr(param, flag, False)
-            for flag in ("is_gguf_weight", "is_metadata", "use_bitsandbytes_4bit", "needs_scalar_to_array")
+            for flag in (
+                "is_gguf_weight",
+                "is_metadata",
+                "use_bitsandbytes_4bit",
+                "needs_scalar_to_array",
+                "is_shuffled",
+                "format_ue8m0",
+            )
         )
     ):
         return None
-    if full_copy_module(module, param):
-        return "ReplicatedCopy"
     cls = type(module)
+    is_replicated_linear = cls.__module__ == "sglang.srt.layers.linear" and cls.__name__ == "ReplicatedLinear"
+    if is_plain_param and not is_replicated_linear and full_copy_module(module, param):
+        return "ReplicatedCopy"
     embedding = cls.__module__ == "sglang.srt.layers.vocab_parallel_embedding" and cls.__name__ in (
         "VocabParallelEmbedding",
         "ParallelLMHead",
     )
-    mod_tp_rank, mod_tp_size = _tp_pair(module)
+    linear = cls.__module__ == "sglang.srt.layers.linear" and cls.__name__ in (
+        "ReplicatedLinear",
+        "ColumnParallelLinear",
+        "RowParallelLinear",
+        "MergedColumnParallelLinear",
+        "QKVParallelLinear",
+    )
+    if not (embedding or linear) or getattr(module, "use_presharded_weights", False):
+        return None
+    mod_tp_rank, mod_tp_size = (0, 1) if is_replicated_linear else _tp_pair(module)
     if valid_tp_pairs is not None:
         valid_tp_sizes = {sz for _, sz in valid_tp_pairs}
         tp_mismatch = (
             mod_tp_size not in valid_tp_sizes if embedding else (mod_tp_rank, mod_tp_size) not in valid_tp_pairs
         )
     else:
-        tp_mismatch = not embedding and mod_tp_rank != tp_rank
-    if (
-        not (
-            embedding
-            or cls.__module__ == "sglang.srt.layers.linear"
-            and cls.__name__
-            in ("ColumnParallelLinear", "RowParallelLinear", "MergedColumnParallelLinear", "QKVParallelLinear")
-        )
-        or tp_mismatch
-        or type(mod_tp_size) is not int
-        or mod_tp_size < 1
-        or getattr(module, "use_presharded_weights", False)
-        or type(getattr(module, "quant_method", None)).__name__
-        != ("UnquantizedEmbeddingMethod" if embedding else "UnquantizedLinearMethod")
-    ):
+        tp_mismatch = not embedding and not is_replicated_linear and mod_tp_rank != tp_rank
+    if tp_mismatch or type(mod_tp_size) is not int or mod_tp_size < 1:
         return None
+
+    method = getattr(module, "quant_method", None)
+    method_name = type(method).__name__
+    fp8_bs = None
+    if embedding:
+        if (
+            not is_plain_param
+            or method_name != "UnquantizedEmbeddingMethod"
+            or param.dtype
+            not in (
+                torch.bfloat16,
+                torch.float16,
+                torch.float32,
+            )
+        ):
+            return None
+    else:
+        fp8_bs = _fp8_block_size(method)
+        if method_name == "UnquantizedLinearMethod":
+            if not is_plain_param or param.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+                return None
+        elif fp8_bs is not None:
+            if getattr(module, "aiter_bpreshuffled", False) or getattr(param, "packed_dim", None) is not None:
+                return None
+            is_w = (
+                param is getattr(module, "weight", None)
+                and param.dtype == torch.float8_e4m3fn
+                and (is_plain_param or _is_fp8_linear_param_subclass(param, "ModelWeightParameter"))
+            )
+            is_s = (
+                param is getattr(module, "weight_scale_inv", None)
+                and param.dtype == torch.float32
+                and (is_plain_param or _is_fp8_linear_param_subclass(param, "BlockQuantScaleParameter"))
+            )
+            if not (is_w or is_s):
+                return None
+        else:
+            return None
+
     loader = getattr(param, "weight_loader", None)
     if getattr(loader, "__self__", None) is not module:
         loader = packed_copy_loader(module, param)
-    if getattr(loader, "__self__", None) is not module or getattr(loader, "__func__", None) is not cls.weight_loader:
+    valid_loader_funcs = (cls.weight_loader,)
+    if fp8_bs is not None:
+        loader_v2 = getattr(cls, "weight_loader_v2", None)
+        if loader_v2 is not None:
+            valid_loader_funcs = (cls.weight_loader, loader_v2)
+    if getattr(loader, "__self__", None) is not module or getattr(loader, "__func__", None) not in valid_loader_funcs:
         return None
     if embedding and (getattr(param, "packed_dim", None) is not None or getattr(param, "output_dim", None) != 0):
         return None
@@ -95,7 +177,7 @@ def _target_region(
     param: torch.nn.Parameter,
     module,
     kind: str,
-    shard: str | int | None,
+    shard: str | int | slice | None,
     hf: str,
     spec: dict,
     *,
@@ -103,19 +185,43 @@ def _target_region(
 ) -> dict | None:
     shape = tuple(param.shape)
     source_shape = tuple(spec["shape"])
-    if spec["dtype"] != str(torch.bfloat16) or len(source_shape) != len(shape):
+    if spec["dtype"] != str(param.dtype) or len(source_shape) != len(shape):
         return None
     target_rows, width = _matrix(shape)
     source_rows, source_width = _matrix(source_shape)
     if kind != "RowParallelLinear" and width != source_width:
         return None
-    tp_rank, tp_size = _tp_pair(module)
+    tp_rank, tp_size = (0, 1) if kind in ("ReplicatedCopy", "ReplicatedLinear") else _tp_pair(module)
+    is_fp8_scale = param is getattr(module, "weight_scale_inv", None)
+    fp8_bs = _fp8_block_size(getattr(module, "quant_method", None)) if is_fp8_scale else None
+    if is_fp8_scale and fp8_bs is None:
+        return None
     start, rows, source_start = 0, target_rows, 0
-    if kind == "ReplicatedCopy":
-        if shard is not None or len(shape) != 2 or shape != source_shape:
+    if kind == "ReplicatedLinear" and isinstance(shard, slice):
+        raw_start, raw_stop, raw_step = shard.start, shard.stop, shard.step
+        row_div = fp8_bs[0] if fp8_bs is not None else 1
+        if (
+            len(shape) != 2
+            or raw_step not in (None, 1)
+            or type(raw_start) is not int
+            or type(raw_stop) is not int
+            or raw_start < 0
+            or raw_stop <= raw_start
+            or raw_start % row_div != 0
+            or raw_stop % row_div != 0
+        ):
             return None
-        global_shape = list(shape)
-        offset, region_shape = [0, 0], list(shape)
+        start = raw_start // row_div
+        rows = (raw_stop - raw_start) // row_div
+        if source_rows != rows or start + rows > target_rows:
+            return None
+        global_shape = [rows, width]
+        offset, region_shape = [0, 0], [rows, width]
+    elif kind in ("ReplicatedCopy", "ReplicatedLinear"):
+        if shard is not None or shape != source_shape:
+            return None
+        global_shape = [target_rows, width]
+        offset, region_shape = [0, 0], [target_rows, width]
     elif kind in ("VocabParallelEmbedding", "ParallelLMHead"):
         indices = module.shard_indices
         begin, end = indices.org_vocab_start_index, indices.org_vocab_end_index
@@ -141,6 +247,10 @@ def _target_region(
     elif kind == "RowParallelLinear":
         if shard is not None or len(shape) != 2 or getattr(param, "input_dim", None) != 1:
             return None
+        if fp8_bs is not None and tp_size > 1:
+            in_part = getattr(module, "input_size_per_partition", None)
+            if type(in_part) is int and in_part % fp8_bs[1] != 0:
+                return None
         if source_rows != target_rows or source_width != width * tp_size:
             return None
         source_start = tp_rank * width
@@ -149,10 +259,11 @@ def _target_region(
     else:
         if getattr(param, "output_dim", None) != 0:
             return None
+        row_div = fp8_bs[0] if fp8_bs is not None else 1
         if kind == "QKVParallelLinear":
             if shard not in ("q", "k", "v") or len(shape) != 2:
                 return None
-            sizes = tuple(
+            raw_sizes = tuple(
                 getattr(module, key, None)
                 for key in (
                     "q_proj_shard_size",
@@ -171,15 +282,20 @@ def _target_region(
                 )
             )
             if (
-                any(type(size) is not int or size <= 0 for size in (*sizes, *metadata))
+                any(type(size) is not int or size <= 0 or size % row_div != 0 for size in raw_sizes)
+                or any(type(size) is not int or size <= 0 for size in metadata)
                 or type(replicas) is not int
                 or replicas <= 0
                 or tp_size % replicas
                 or _tp_pair(module, kv=True) != (tp_rank, tp_size)
-                or target_rows != sum(sizes)
-                or metadata[0] * metadata[2] != sizes[0] * tp_size
-                or metadata[1] * metadata[2] != sizes[1] * (tp_size // replicas)
-                or metadata[1] * metadata[3] != sizes[2] * (tp_size // replicas)
+            ):
+                return None
+            sizes = tuple(s // row_div for s in raw_sizes)
+            if (
+                target_rows != sum(sizes)
+                or metadata[0] * metadata[2] != raw_sizes[0] * tp_size
+                or metadata[1] * metadata[2] != raw_sizes[1] * (tp_size // replicas)
+                or metadata[1] * metadata[3] != raw_sizes[2] * (tp_size // replicas)
             ):
                 return None
             index = ("q", "k", "v").index(shard)
@@ -191,17 +307,25 @@ def _target_region(
         elif kind == "ColumnParallelLinear":
             if shard is not None or source_rows != target_rows * tp_size:
                 return None
+            if fp8_bs is not None and tp_size > 1:
+                out_part = getattr(module, "output_size_per_partition", None)
+                if type(out_part) is int and out_part % fp8_bs[0] != 0:
+                    return None
             source_start = tp_rank * target_rows
         elif kind == "MergedColumnParallelLinear":
-            sizes = getattr(module, "output_sizes", ())
-            partitions = getattr(module, "output_partition_sizes", ())
-            if type(shard) is not int or shard < 0 or shard >= len(sizes):
+            raw_sizes = getattr(module, "output_sizes", ())
+            raw_partitions = getattr(module, "output_partition_sizes", ())
+            if type(shard) is not int or shard < 0 or shard >= len(raw_sizes):
                 return None
             if (
-                len(sizes) != len(partitions)
-                or source_rows != sizes[shard]
-                or sizes[shard] != partitions[shard] * tp_size
+                len(raw_sizes) != len(raw_partitions)
+                or any(type(s) is not int or s <= 0 or s % row_div != 0 for s in raw_sizes)
+                or any(type(p) is not int or p <= 0 or p % row_div != 0 for p in raw_partitions)
             ):
+                return None
+            sizes = tuple(s // row_div for s in raw_sizes)
+            partitions = tuple(p // row_div for p in raw_partitions)
+            if source_rows != sizes[shard] or sizes[shard] != partitions[shard] * tp_size:
                 return None
             rows = partitions[shard]
             start = sum(partitions[:shard])
@@ -235,6 +359,9 @@ def _target_regions(
     *,
     valid_tp_pairs: set[tuple[int, int]] | None = None,
 ) -> list[dict]:
+    is_fp8_scale = param is getattr(module, "weight_scale_inv", None)
+    fp8_bs = _fp8_block_size(getattr(module, "quant_method", None)) if is_fp8_scale else None
+    row_div = fp8_bs[0] if fp8_bs is not None else 1
     if kind == "QKVParallelLinear" and shard is None:
         source_shape = tuple(spec["shape"])
         metadata = tuple(
@@ -245,6 +372,9 @@ def _target_regions(
         q_rows = metadata[0] * metadata[2]
         k_rows = metadata[1] * metadata[2]
         v_rows = metadata[1] * metadata[3]
+        if any(r % row_div != 0 for r in (q_rows, k_rows, v_rows)):
+            return []
+        q_rows, k_rows, v_rows = q_rows // row_div, k_rows // row_div, v_rows // row_div
         if source_shape[0] != q_rows + k_rows + v_rows:
             return []
         result, start = [], 0
@@ -271,14 +401,17 @@ def _target_regions(
                 return []
             result.append(region)
         return result
-    sizes = getattr(module, "output_sizes", ())
+    raw_sizes = getattr(module, "output_sizes", ())
     if (
         kind != "MergedColumnParallelLinear"
         or not shard
         or len(set(shard)) != len(shard)
-        or any(type(index) is not int or not 0 <= index < len(sizes) for index in shard)
-        or sum(sizes[index] for index in shard) != spec["shape"][0]
+        or any(type(index) is not int or not 0 <= index < len(raw_sizes) for index in shard)
+        or any(type(s) is not int or s <= 0 or s % row_div != 0 for s in raw_sizes)
     ):
+        return []
+    sizes = tuple(s // row_div for s in raw_sizes)
+    if sum(sizes[index] for index in shard) != spec["shape"][0]:
         return []
     result, start = [], 0
     for index in shard:
