@@ -1,0 +1,484 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+from safetensors.torch import save_file
+
+from relax.models.hy_v4_flash.model import Stage
+from relax.models.hy_v4_flash.routing import Engram, Experts
+from relax.models.hy_v4_flash.weights import Weights
+
+
+def config() -> SimpleNamespace:
+    return SimpleNamespace(
+        hidden_size=8,
+        vocab_size=21,
+        hc_mult=4,
+        hc_magnitude=2,
+        hc_eps=1e-6,
+        rms_norm_eps=1e-5,
+        num_hidden_layers=2,
+        mlp_layer_types=["dense", "sparse"],
+        layer_types=["sliding_attention", "deepseek_sparse_attention"],
+        rope_parameters={k: {"rope_theta": 10000} for k in ["sliding_attention", "deepseek_sparse_attention"]},
+        sliding_window=3,
+        num_attention_heads=2,
+        swa_num_attention_heads=2,
+        qk_nope_head_dim=4,
+        swa_qk_nope_head_dim=4,
+        qk_rope_head_dim=2,
+        swa_qk_rope_head_dim=2,
+        v_head_dim=4,
+        swa_v_head_dim=4,
+        q_lora_rank=4,
+        kv_lora_rank=4,
+        compressed_indexer_compress_ratio=2,
+        compressed_indexer_group_topk=2,
+        index_head_dim=4,
+        index_n_heads=2,
+        engram_layer_ids=[2],
+        engram_n_head_per_ngram=2,
+        engram_n_embed_per_ngram=4,
+        engram_max_ngram_size=3,
+        engram_layer_head_vocab_sizes={"2": [[5, 7], [11, 13]]},
+        engram_seed=0,
+        engram_pad_id=0,
+        engram_fp8_embedding=True,
+        intermediate_size=12,
+        moe_intermediate_size=4,
+        n_shared_experts=1,
+        n_routed_experts=4,
+        routed_expert_hidden_size=4,
+        swiglu_limit=10,
+        num_experts_per_tok=2,
+        routed_scaling_factor=3.998,
+    )
+
+
+def make_model() -> Stage:
+    torch.manual_seed(11)
+    model = Stage(config(), 0, 2)
+    with torch.no_grad():
+        for p in model.parameters():
+            p.uniform_(-0.4, 0.4)
+    model.model.layers["1"].engram_layer.bind(torch.arange(21), torch.randn(36, 2))
+    return model
+
+
+def test_packed_pipeline_matches_single_documents_and_recompute() -> None:
+    model = make_model()
+    ids = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]])
+    expected = torch.cat([model(d, (d.numel(),)) for d in ids.split((3, 7), dim=1)], 1)
+    y = model(ids, (3, 7), recompute=True)
+    torch.testing.assert_close(y, expected)
+    y.sum().backward()
+    block = model.model.layers["1"]
+    assert block.engram_layer.value_proj.weight.grad.abs().sum() > 0
+    assert block.self_attn.compressed_indexer.key_norm.weight.grad is None
+    assert block.self_attn.learnable_sink_param.grad.abs().sum() > 0
+    assert block.mlp.experts.down_proj.grad.abs().sum() > 0
+    head, tail = Stage(config(), 0, 1), Stage(config(), 1, 2)
+    for stage in (head, tail):
+        stage.load_state_dict({k: v for k, v in model.state_dict().items() if k in stage.state_dict()})
+    memory = block.engram_layer
+    tail.model.layers["1"].engram_layer.bind(memory.lookup, memory.table)
+    activation = head(ids, (3, 7))
+    assert activation.shape == (10, 1, 32)
+    torch.testing.assert_close(tail(ids, (3, 7), activation), y)
+    with pytest.raises(ValueError, match="document lengths"):
+        model(ids, (2, 7))
+
+
+def test_hf_stage_import(tmp_path: Path) -> None:
+    import json
+
+    source = make_model()
+    state = source.state_dict()
+    name = "model.layers.1.engram_layer."
+    state[name + "lookup_table"] = torch.arange(21)
+    state[name + "multi_head_embedding.embedding.weight"] = source.model.layers["1"].engram_layer.table
+    save_file(state, tmp_path / "weights.safetensors")
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(state, "weights.safetensors")})
+    )
+    weights = Weights(tmp_path)
+    model = Stage(config(), 0, 2)
+    weights.bind_tables(model)
+    weights.load(model)
+    assert name + "multi_head_embedding.embedding.weight" not in model.state_dict()
+    ids = torch.tensor([[2, 3, 4, 5, 6]])
+    torch.testing.assert_close(model(ids, (5,)), source(ids, (5,)))
+
+
+def _distributed(rank: int, init: str) -> None:
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=init, rank=rank, world_size=2)
+    try:
+        torch.manual_seed(12)
+        ref = Experts(config(), None)
+        for p in ref.parameters():
+            torch.nn.init.normal_(p)
+        shard = Experts(config(), dist.group.WORLD)
+        shard.load_state_dict({k: v.chunk(2)[rank] for k, v in ref.state_dict().items()})
+        # Deliberately route no tokens to rank 1, and unequal local token counts.
+        x = torch.randn(rank + 2, 4, requires_grad=True)
+        ids = torch.tensor([[0, 1]] * (rank + 2))
+        scores = torch.ones_like(ids, dtype=torch.float32)
+        expected = ref(x, ids, scores)
+        actual = shard(x, ids, scores)
+        torch.testing.assert_close(actual, expected)
+        dx, gate, down = torch.autograd.grad(actual.sum(), (x, shard.gate_up_proj, shard.down_proj))
+        torch.testing.assert_close(dx, torch.autograd.grad(expected.sum(), x)[0])
+        if rank == 1:
+            assert torch.count_nonzero(gate) == torch.count_nonzero(down) == 0
+        full, owner = Engram(config(), 2, None), Engram(config(), 2, dist.group.WORLD)
+        owner.load_state_dict(full.state_dict())
+        table = torch.randn(36, 2)
+        dist.broadcast(table, src=0)
+        full.bind(torch.arange(21), table)
+        owner.bind(torch.arange(21), table.chunk(2)[rank])
+        streams = torch.randn(rank + 3, 4, 8)
+        pos = torch.arange(len(streams))
+        torch.testing.assert_close(owner(streams, pos + 1, pos), full(streams, pos + 1, pos))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_two_rank_lookup_and_expert_gradients(tmp_path: Path) -> None:
+    mp.spawn(_distributed, args=((tmp_path / "dist").as_uri(),), nprocs=2)
+
+
+@pytest.mark.parametrize("prefix", ["stage.", "model.module.module.stage."])
+def test_export_restores_frozen_rows_and_rejects_different_base(tmp_path: Path, prefix: str) -> None:
+    import json
+
+    import torch.distributed.checkpoint as dcp
+    from safetensors.torch import load_file
+
+    from relax.models.hy_v4_flash.assets import check_base
+    from relax.models.hy_v4_flash.export import export
+
+    base = tmp_path / "base"
+    base.mkdir()
+    for name in ("config.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
+        (base / name).write_text("{}")
+    key = "model.layers.1.mlp.experts.down_proj"
+    table = "model.layers.1.engram_layer.multi_head_embedding.embedding.weight"
+    original = {key: torch.zeros(4, 2, 2), table: torch.randn(9, 2), "vit.weight": torch.randn(4, 4)}
+    save_file(original, base / "base.safetensors")
+    (base / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(original, "base.safetensors")})
+    )
+    trained = torch.randn_like(original[key])
+    ckpt = tmp_path / "iter"
+    dcp.save({prefix + key: trained}, checkpoint_id=ckpt, no_dist=True)
+    check_base(ckpt, base, record=True)
+    import os
+
+    os.utime(base / "base.safetensors", (1, 1))
+    export(ckpt, base, tmp_path / "out")
+    result = load_file(tmp_path / "out/base.safetensors")
+    torch.testing.assert_close(result, {**original, key: trained})
+    (base / "config.json").write_text('{"changed":true}')
+    with pytest.raises(ValueError, match="differs"):
+        export(ckpt, base, tmp_path / "bad")
+
+
+def test_hy4_base_assistant_mask() -> None:
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import WhitespaceSplit
+    from transformers import PreTrainedTokenizerFast
+
+    from relax.engine.sft.dataset.chat_template import render_with_loss_mask
+    from relax.engine.sft.dataset.sample import CanonicalMessage, CanonicalSample
+
+    backend = Tokenizer(
+        WordLevel({"?": 0, "user": 1, "reply": 2, "other": 3, "<eos>": 4, "<｜hy_Assistant{}｜>": 5}, unk_token="?")
+    )
+    backend.pre_tokenizer = WhitespaceSplit()
+    tok = PreTrainedTokenizerFast(
+        tokenizer_object=backend, unk_token="?", eos_token="<eos>", additional_special_tokens=["<｜hy_Assistant{}｜>"]
+    )
+    tok.chat_template = """{%- set no_user_assistant_token = true %}{%- set no_think_token = true %}
+    {%- set assistant_token = '<｜hy_Assistant{}｜>' %}
+    {%- set prev_ns = namespace(is_tool=false) %}
+    {%- for message in messages %}
+    {%- if message.role == 'assistant' %}
+    {{- assistant_token }}
+    {%- set content = message.content %}
+    {%- if is_training %}{{- content + eos_token }}{%- endif %}
+    {%- set prev_ns.is_tool = false %}
+    {%- else %}{{- message.content }}{%- endif %}
+    {%- endfor %}"""
+    sample = CanonicalSample(
+        [
+            CanonicalMessage("user", "user", False),
+            CanonicalMessage("assistant", "other", False),
+            CanonicalMessage("user", "user", False),
+            CanonicalMessage("assistant", "reply", True),
+        ],
+        {"source_dataset": "fixture", "row_index": 0},
+    )
+    ids, mask = render_with_loss_mask(sample, tokenizer=tok)
+    assert ids[mask.bool()].tolist() == [2, 4]
+    with pytest.raises(ValueError, match="masking reasoning"):
+        render_with_loss_mask(sample, tokenizer=tok, mask_reasoning=True)
+
+
+def test_legacy_indexed_rope():
+    from relax.models.hy_v4_flash.attention import Attention
+
+    cfg = config()
+    cfg.layer_types[1] = "indexed_attention"
+    assert Attention(cfg, 1).theta == cfg.rope_parameters["deepseek_sparse_attention"]["rope_theta"]
+
+
+def test_image_pack_pipeline_and_document_positions():
+    from relax.models.hy_v4_flash.images import image_positions, pack_images
+
+    pixels = torch.randn(8, 768)
+    item = dict(image_grid_hws=torch.tensor([[2, 4]]), image_spans=torch.tensor([[1, 3]]), pixel_values=pixels)
+    packed = pack_images([None, item], [3, 5], qkv_format="thd", is_pipeline_first_stage=True)
+    tail = pack_images(
+        [None, {k: v for k, v in item.items() if k != "pixel_values"}],
+        [3, 5],
+        qkv_format="thd",
+        is_pipeline_first_stage=False,
+    )
+    assert tail == {"image_layout": packed["image_layout"]}
+    assert torch.equal(packed["pixel_values"], pixels)
+    layout = packed["image_layout"]
+    positions, indices = image_positions((3, 5, 1), layout, "cpu")
+    assert indices.tolist() == [4, 5, 6]
+    assert positions.tolist() == [
+        [0, 0, 0],
+        [1, 1, 1],
+        [2, 2, 2],
+        [0, 0, 0],
+        [1, 1, 1],
+        [1, 1, 2],
+        [1, 1, 3],
+        [4, 4, 4],
+        [0, 0, 0],
+    ]
+    with pytest.raises(ValueError, match="boundary"):
+        pack_images([item], [3], qkv_format="thd", is_pipeline_first_stage=True)
+    with pytest.raises(ValueError, match="patch count"):
+        pack_images([{**item, "pixel_values": pixels[:-1]}], [5], qkv_format="thd", is_pipeline_first_stage=True)
+    m = make_model()
+    m.cfg.image_token_id = 10
+    ids = torch.tensor([[1, 2, 3, 4, 10, 10, 10, 5]])
+    feat = torch.randn(3, 8)
+    together = m(ids, (3, 5), image_layout=layout, image_features=feat)
+    single = m(ids[:, 3:], (5,), image_layout=layout[1:], image_features=feat)
+    torch.testing.assert_close(together[:, 3:], single, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(together[:, :3], m(ids[:, :3], (3,)), atol=2e-5, rtol=2e-5)
+    assert not torch.allclose(together, m(ids, (3, 5), image_layout=layout, image_features=feat.neg()))
+    with pytest.raises(ValueError, match="misaligned"):
+        m(ids, (3, 5), image_layout=layout, image_features=feat[:-1])
+    together.sum().backward()
+    assert torch.count_nonzero(m.model.embed_tokens.weight.grad[10]) == 0
+
+
+def test_frozen_vision_projector_and_processor():
+    from PIL import Image
+
+    from relax.models.hy_v4_flash.images import ImageProcessor
+    from relax.models.hy_v4_flash.vision import VisionTower
+
+    tok = SimpleNamespace(encode=lambda text, **kwargs: [1, 10, 2])
+    processor = ImageProcessor(
+        tok,
+        dict(
+            patch_size=16,
+            merge_size=2,
+            temporal_patch_size=1,
+            max_pixels=4096,
+            min_pixels=1024,
+            resample=3,
+            image_mean=[0.5] * 3,
+            image_std=[0.5] * 3,
+        ),
+        10,
+    )
+    with pytest.raises(ValueError, match="counts"):
+        processor("test", images=[])
+    data = processor("test", images=[Image.new("RGB", (64, 32), (255, 0, 0))])
+    assert data["input_ids"] == [[1, 10, 10, 10, 2]]
+    assert data["image_grid_hws"].tolist() == [[2, 4]]
+    assert data["pixel_values"].shape == (8, 768)
+    assert data["pixel_values"][0].view(3, 16, 16)[:, 0, 0].tolist() == [1, -1, -1]
+    cfg = SimpleNamespace(
+        patch_size=16,
+        hidden_size=8,
+        num_attention_heads=2,
+        intermediate_size=16,
+        num_hidden_layers=1,
+        out_hidden_size=8,
+        max_image_size=64,
+        rms_norm_eps=1e-5,
+        interpolate_mode="bilinear",
+    )
+    tower = VisionTower(cfg)
+    tower.perceive.image_newline.fill_(1)
+    y = tower(data["pixel_values"], (((1, 2, 4),),))
+    assert y.shape == (3, 8) and not y.requires_grad
+    assert all(not p.requires_grad for p in tower.parameters())
+    torch.testing.assert_close(y[-1], tower.perceive.image_newline)
+
+
+def test_tiled_attention_recompute_matches_eager_gradients(monkeypatch):
+    from torch.utils.checkpoint import checkpoint
+
+    from relax.models.hy_v4_flash import attention
+
+    torch.manual_seed(37)
+    cfg = config()
+    cfg.compressed_indexer_group_topk = 512
+    cfg.compressed_indexer_compress_ratio = 4
+    layer = attention.Attention(cfg, 1)
+    x = torch.randn(2049, 8, requires_grad=True)
+    grad = torch.randn_like(x)
+    params = (x, layer.q_a_proj.weight, layer.kv_b_proj.weight, layer.learnable_sink_param)
+    tiled = checkpoint(layer, x, (2049,), use_reentrant=False)
+    actual = torch.autograd.grad(tiled, params, grad)
+    monkeypatch.setattr(attention, "checkpoint", lambda fn, *args, **kwargs: fn(*args))
+    eager = layer(x, (2049,))
+    torch.testing.assert_close(tiled, eager)
+    for a, b in zip(actual, torch.autograd.grad(eager, params, grad), strict=True):
+        torch.testing.assert_close(a, b)
+
+
+def test_chunked_hy4_projection_and_gradient():
+    from relax.models.hy_v4_flash.model import OutputHead
+
+    head = OutputHead(8, 21, bias=False)
+    x = torch.randn(9, 1, 8, requires_grad=True)
+    logits = torch.cat([head(c, weight=None, runtime_gather_output=False)[0] for c in x.split(4)])
+    expected = torch.nn.functional.linear(x, head.weight)
+    torch.testing.assert_close(logits, expected)
+    incoming = torch.randn_like(logits)
+    a = torch.autograd.grad(logits, (x, head.weight), incoming)
+    b = torch.autograd.grad(expected, (x, head.weight), incoming)
+    for u, v in zip(a, b, strict=True):
+        torch.testing.assert_close(u, v)
+
+
+@pytest.mark.parametrize("length", [4, 5, 260, 263])
+def test_indexer_keeps_first_group_and_current_group_on_ties(length):
+    """All closed groups tie.
+
+    The current group still gets its own slot.
+    """
+    indexer = make_model().model.layers["1"].self_attn.compressed_indexer
+    with torch.no_grad():
+        indexer.head_weight_projection.weight.zero_()
+    mask = indexer(torch.randn(length, 8), torch.randn(length, 4), torch.randn(length, 1))
+    if length == 4:
+        assert mask is None
+        return
+    row = torch.arange(length)
+    col = torch.arange(length // 2 + 1)
+    expected = (col == 0) | (col == row[:, None] // 2)
+    torch.testing.assert_close(mask, expected)
+
+
+def test_engram_checkpoint_replay_preserves_trainable_gradients():
+    from torch.utils.checkpoint import checkpoint
+
+    layer = make_model().model.layers["1"].engram_layer
+    ids = torch.tensor([1, 2, 3, 4, 0, 5, 6])
+    pos = torch.tensor([0, 1, 2, 3, 4, 0, 1])
+    x = torch.randn(len(ids), 4, 8, requires_grad=True)
+    dy = torch.randn_like(x)
+    expected = layer(x, ids, pos)
+    expected.backward(dy)
+    grads = [t.grad.clone() for t in (x, *layer.parameters())]
+    layer.zero_grad(set_to_none=True)
+    x.grad = None
+    actual = checkpoint(layer, x, ids, pos, {}, use_reentrant=True)
+    actual.backward(dy)
+    torch.testing.assert_close(actual, expected)
+    for p, ref in zip((x, *layer.parameters()), grads, strict=True):
+        torch.testing.assert_close(p.grad, ref)
+
+
+def test_expert_lpt_import_keeps_gate_bias_and_expert_gradients_aligned(tmp_path: Path) -> None:
+    import json
+
+    from relax.models.hy_v4_flash.weights import expert_order
+
+    source = make_model()
+    source.model.layers["1"].mlp.gate.e_score_correction_bias.copy_(torch.tensor([0.13, 0.09, 0.04, -0.03]))
+    state = source.state_dict()
+    save_file(state, tmp_path / "model.safetensors")
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(state, "model.safetensors")})
+    )
+    loads = {"1": [11, 9, 5, 3]}
+    assert expert_order(loads["1"], 2) == [0, 3, 1, 2]
+    assert sorted(expert_order([0] * 8, 4)) == list(range(8))
+    loader = Weights(tmp_path)
+    shards = [Stage(config(), 0, 2, ep=SimpleNamespace(size=lambda: 2)) for _ in range(2)]
+    for i, m in enumerate(shards):
+        loader.load(m, i, 2, loads)
+    full = make_model()
+    merged = {
+        k: torch.cat([m.state_dict()[k] for m in shards]) if ".mlp.experts." in k else v
+        for k, v in shards[0].state_dict().items()
+    }
+    full.load_state_dict(merged)
+    ids = torch.tensor([[4, 3, 2, 1, 5]])
+    y = full(ids, (5,))
+    ref = source(ids, (5,))
+    torch.testing.assert_close(y, ref)
+    y.sum().backward()
+    ref.sum().backward()
+    for name, w in full.named_parameters():
+        if ".mlp.gate." in name or ".mlp.experts." in name:
+            torch.testing.assert_close(w.grad, source.get_parameter(name).grad[[0, 3, 1, 2]])
+    for bad in ({}, {"1": [2, 1]}, {"1": [1, 0, -1, 1]}, {"1": [0.5, 3, 0, 4]}):
+        with pytest.raises(ValueError):
+            loader.load(shards[0], 0, 2, bad)
+
+
+def test_cp_lpt_keeps_document_and_image_boundaries_on_both_stages():
+    from relax.models.hy_v4_flash.doc_cp import local_inputs
+
+    params = SimpleNamespace(cu_seqlens_q_cpu=[0, 8, 12, 16], valid_seqlens_q_cpu=[7, 4, 3])
+    cp = SimpleNamespace(rank=lambda: 1, size=lambda: 2)
+    layout = (((0, 2, 2),), (), ((1, 2, 2),))
+    pixels = torch.arange(8)[:, None]
+    for first in (True, False):
+        ids, lengths, images, local, restore = local_inputs(
+            torch.arange(16)[None], params, layout, pixels if first else None, cp, first
+        )
+        torch.testing.assert_close(ids, torch.arange(8, 16)[None])
+        assert lengths == (4, 4) and images == layout[1:]
+        assert restore[1] == [[0], [1, 2]]
+        if first:
+            torch.testing.assert_close(local, pixels[4:])
+        else:
+            assert local is None
+
+
+def test_route_profile_counts_physical_assignments_and_rejects_missing_peer(tmp_path, monkeypatch):
+    from relax.models.hy_v4_flash.route_profile import aggregate, write_counts
+
+    cp = SimpleNamespace(rank=lambda: 0)
+    monkeypatch.setattr(dist, "all_reduce", lambda x, group: x.mul_(2))
+    ids = torch.arange(16)[None]
+    for first, stop in [(1, 21), (21, 42)]:
+        write_counts(str(tmp_path), {str(i): ids for i in range(first, stop)}, cp, 512)
+    result = aggregate(tmp_path)
+    assert len(result) == 41
+    assert all(row == [2] * 16 + [0] * 496 for row in result.values())
+    write_counts(str(tmp_path), {str(i): ids for i in range(1, 21)}, cp, 512)
+    with pytest.raises(ValueError, match="disagree"):
+        aggregate(tmp_path)

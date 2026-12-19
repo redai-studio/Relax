@@ -590,6 +590,24 @@ def get_log_probs_and_entropy(
         )
     elif lm_head_forward is not None:
         res = {"log_probs": []}
+        sizes = []
+        if (
+            getattr(args, "pack_sft_head", False)
+            and is_sft_mode(args)
+            and gather_topk_token_ids is None
+            and selective_logit_rows is None
+        ):
+            # Pack pointwise CE only after the label shift and CP slicing
+            # within each document. Keep the original per-document outputs.
+            pairs = list(responses)
+            sizes = [hidden.size(0) for hidden, _ in pairs]
+            if any(size != target.numel() for size, (_, target) in zip(sizes, pairs, strict=True)):
+                raise ValueError("Misaligned targets in packed SFT head")
+            if pairs:
+                hidden_rows, labels = zip(*pairs, strict=True)
+                responses = [(torch.cat(hidden_rows), torch.cat(labels))]
+            else:
+                responses = []
         if gather_topk_token_ids is not None:
             res["topk_log_probs"] = []
         for sample_idx, (hidden, tokens) in enumerate(responses):
@@ -635,6 +653,8 @@ def get_log_probs_and_entropy(
             res["log_probs"].append(log_prob)
             if gather_topk_token_ids is not None:
                 res["topk_log_probs"].append(compute_opd_topk_log_probs(hidden, gather_topk_token_ids, sample_idx))
+        if sizes:
+            res["log_probs"] = list(res["log_probs"][0].split(sizes))
     else:
         res = {"log_probs": []}
         if with_entropy:

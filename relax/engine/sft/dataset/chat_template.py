@@ -42,6 +42,7 @@ from relax.engine.sft.dataset.glm_chat_template_patch import (
     is_glm_chat_template,
     try_patch_glm53_chat_template,
 )
+from relax.engine.sft.dataset.hy4_chat_template_patch import HY4_LEARN, try_patch_hy4_chat_template
 from relax.engine.sft.dataset.minimax_chat_template_patch import _ASSISTANT_LEARN, try_patch_minimax_chat_template
 from relax.engine.sft.dataset.qwen_chat_template_patch import (
     is_qwen38_chat_template,
@@ -64,6 +65,7 @@ _CHAT_TEMPLATE_PATCHERS = (
     try_patch_gemma4_thinking,
     try_patch_glm53_chat_template,
     try_patch_minimax_chat_template,
+    try_patch_hy4_chat_template,
 )
 _FALLBACK_WARNED: set[int] = set()  # tokenizer id → warned once
 _EMPTY_THINK_UNSUPPORTED_WARNED: set[int] = set()  # tokenizer id → warned once
@@ -273,9 +275,13 @@ def _render_with_assistant_mask(
     last_user_index = max((i for i, msg in enumerate(sample.messages) if msg.role == "user"), default=-1)
     # Last-turn masking already excludes all earlier rounds. Only exclusions
     # inside the retained round need additional per-message span projection.
-    needs_message_exclusions = _ASSISTANT_LEARN not in template_kwargs and any(
-        not msg.learn and msg.role in _ASSISTANT_MASKED_ROLES and (not last_turn_only or i > last_user_index)
-        for i, msg in enumerate(sample.messages)
+    needs_message_exclusions = (
+        _ASSISTANT_LEARN not in template_kwargs
+        and HY4_LEARN not in template_kwargs
+        and any(
+            not msg.learn and msg.role in _ASSISTANT_MASKED_ROLES and (not last_turn_only or i > last_user_index)
+            for i, msg in enumerate(sample.messages)
+        )
     )
     if needs_message_exclusions or mask_reasoning:
         # Keep HF's exact generation boundaries, intersecting with message
@@ -1553,6 +1559,8 @@ def render_with_loss_mask(
         tokenizer=tokenizer,
         apply_chat_template_kwargs=apply_chat_template_kwargs,
     )
+    if mask_reasoning and patch_result.patch_name == "hy4_base":
+        raise ValueError("HY4 does not support masking reasoning separately")
     merged = patch_result.kwargs
     effective_template = patch_result.template
     # Effective template is the override if provided, else the tokenizer's

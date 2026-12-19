@@ -13,6 +13,7 @@ from common import digest, write_json
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--hy4-opensearch-vl", action="store_true")
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
@@ -43,8 +44,13 @@ def main() -> None:
                 tool_key="tools",
                 multimodal_keys={"image": "images"},
                 prefetch_max_cached=0,
-                pad_token_ids=[tokenizer.convert_tokens_to_ids("<|image_pad|>")],
-                apply_chat_template_kwargs={"preserve_thinking": True},
+                pad_token_ids=[
+                    getattr(processor, "image_token_id", None) or tokenizer.convert_tokens_to_ids("<|image_pad|>")
+                ],
+                apply_chat_template_kwargs={
+                    "preserve_thinking": True,
+                    **({"hy4_opensearch_vl": True} if args.hy4_opensearch_vl else {}),
+                },
             )
             indices = list(range(len(dataset)))
             if args.max_samples_per_split and len(indices) > args.max_samples_per_split:

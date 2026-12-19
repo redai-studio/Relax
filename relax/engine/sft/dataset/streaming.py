@@ -1207,6 +1207,10 @@ class SFTStreamingDataset:
             )
         n = int(short_ids.shape[0])
         effective_n = n + 1 if self.task_type == "seq_cls" else n
+        if (self.apply_chat_template_kwargs or {}).get("hy4_opensearch_vl"):
+            # Temporary assistant separators are removed after media expansion.
+            # The final length check in _build_processed still uses the exact IDs.
+            effective_n -= sum(m.role == "assistant" for m in sample.messages)
         if self.capacity is not None and effective_n > self.capacity and self._oversize_strategy == "skip":
             logger.warning(
                 f"SFTStreamingDataset[oversize=skip]: sample idx={idx} length {effective_n} "
@@ -1399,6 +1403,23 @@ class SFTStreamingDataset:
                 tokens, loss_mask = self._glm_completion_stop.ensure_supervised(
                     rendered.sample, tokens, loss_mask, self.tokenizer
                 )
+        if (self.apply_chat_template_kwargs or {}).get("hy4_opensearch_vl"):
+            # Remove only the temporary boundaries after media expansion.
+            # Reject ambiguous control characters instead of deleting user text.
+            marker = self.tokenizer.convert_tokens_to_ids("<｜hy_Assistant:opensource｜>")
+            separators = tokens == marker
+            expected = sum(m.role == "assistant" for m in rendered.sample.messages)
+            if int(separators.sum()) != expected or loss_mask[separators].any():
+                raise ValueError("Ambiguous HY4 assistant boundaries in OpenSearch-VL")
+            if mm_inputs is not None and "image_spans" in mm_inputs:
+                # Bounds are relative to the expanded sequence before stripping the
+                # temporary assistant markers. Do not mutate cached processor output.
+                bounds = mm_inputs["image_spans"].clone()
+                starts = bounds[:, 0]
+                starts.sub_(separators.long().cumsum(0).index_select(0, starts))
+                mm_inputs = {**mm_inputs, "image_spans": bounds}
+            tokens = tokens[~separators]
+            loss_mask = loss_mask[~separators]
         untruncated_tokens = tokens
         prompt_capacity = self.capacity
         if self.task_type == "seq_cls":
