@@ -16074,6 +16074,31 @@ index 0000000..edfbba9
 +        num_warps=_UP_WARPS, num_stages=_UP_STAGES,
 +    )
 +    return out
+diff --git a/python/sglang/kernels/ops/moe/moe_fused_gate.py b/python/sglang/kernels/ops/moe/moe_fused_gate.py
+index b6cb1f2..28d90a6 100644
+--- a/python/sglang/kernels/ops/moe/moe_fused_gate.py
++++ b/python/sglang/kernels/ops/moe/moe_fused_gate.py
+@@ -1,5 +1,6 @@
+ from __future__ import annotations
+
++import os
+ from typing import Dict, Optional, Tuple
+
+ import torch
+@@ -370,6 +371,13 @@ def moe_fused_gate(
+     # as the Triton kernel below.
+     if (
+         moe_softcapping == 0.0
++        # Warp normalizes just the winners. Bitwise replay needs the original
++        # full softmax followed by a second normalization over the winners.
++        and not (
++            scoring_func == "softmax"
++            and renormalize
++            and os.getenv("RELAX_TRAIN_INFER_BITWISE") == "1"
++        )
+         and moe_route_warp.covered(
+             scores.dtype,
+             scores.shape[1],
 diff --git a/python/sglang/srt/configs/qwen4_exp.py b/python/sglang/srt/configs/qwen4_exp.py
 index 5486275..42be1f9 100644
 --- a/python/sglang/srt/configs/qwen4_exp.py

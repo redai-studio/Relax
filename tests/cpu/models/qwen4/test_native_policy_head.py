@@ -150,6 +150,7 @@ def test_bitwise_rejects_unsupported_layout_and_indexer_precision(monkeypatch):
     args.sglang_qsa_indexer_dtype = "auto"
     configure_train_infer_bitwise(args)
     assert not args.batch_invariant_mode and args.sglang_enable_deterministic_inference
+    assert args.train_env_vars["RELAX_TRAIN_INFER_BITWISE"] == "1"
     args.batch_invariant_mode = True
     with pytest.raises(ValueError, match="--batch-invariant-mode"):
         configure_train_infer_bitwise(args)

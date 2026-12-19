@@ -443,6 +443,7 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_GENRM_EXTRA_ENV_VARS = EnvProperty("RELAX_GENRM_EXTRA_ENV_VARS", str, "", propagate=True)
 
     # Model numerical alignment; enabled only by an explicit recipe.
+    RELAX_TRAIN_INFER_BITWISE = EnvProperty("RELAX_TRAIN_INFER_BITWISE", bool, False)
     RELAX_QWEN38_GDN_BF16_EXP = EnvProperty("RELAX_QWEN38_GDN_BF16_EXP", bool, False)
     RELAX_QWEN38_FP32_ROUTER = EnvProperty("RELAX_QWEN38_FP32_ROUTER", bool, False)
     RELAX_SG_ATTN_TP_FP32_REDUCE = EnvProperty("RELAX_SG_ATTN_TP_FP32_REDUCE", bool, False)

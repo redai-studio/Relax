@@ -10,6 +10,24 @@ import torch
 
 
 @pytest.mark.usefixtures("sglang_cuda")
+def test_qwen4_router_retains_full_softmax_rounding(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sglang.kernels.ops.moe.moe_fused_gate import moe_fused_gate
+
+    from relax.utils.train_infer_bitwise import QWEN4_ROLLOUT_ENV
+
+    # Run 141 on Hopper. Normalizing the winning logits directly changes
+    # seven FP32 weights even though the same eight experts are selected.
+    for key, value in QWEN4_ROLLOUT_ENV.items():
+        monkeypatch.setenv(key, value)
+    logits = torch.randn((1, 256), generator=torch.Generator().manual_seed(42), device="cpu").cuda()
+    weights, ids = moe_fused_gate(logits, None, 8, scoring_func="softmax", renormalize=True)
+    assert ids.tolist() == [[66, 45, 201, 175, 231, 128, 0, 61]]
+    assert weights.view(torch.int32).tolist() == [
+        [1041942321, 1041020361, 1040921786, 1040160936, 1039547186, 1038637156, 1038572649, 1037374449]
+    ]
+
+
+@pytest.mark.usefixtures("sglang_cuda")
 def test_qwen4_qsa_pool_keeps_training_rounding_under_batch_invariance(monkeypatch: pytest.MonkeyPatch) -> None:
     from sglang.srt.batch_invariant_ops import (
         disable_batch_invariant_mode,
