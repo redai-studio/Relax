@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import importlib.metadata as md
+import importlib.util as iu
 import json
 import os
 import subprocess
@@ -25,6 +26,13 @@ def main() -> None:
     for package, version in expected.items():
         if md.version(package) != version:
             raise ValueError(f"{package}: expected {version}, got {md.version(package)}")
+    tent_version = md.version("mooncake-tent")
+    if not tent_version.startswith("0.3.12.post1+"):
+        raise ValueError(f"Unexpected mooncake-tent distribution: {tent_version}")
+    tent_spec = iu.find_spec("tent")
+    if tent_spec is None or not tent_spec.origin or not Path(tent_spec.origin).is_file():
+        raise ValueError("Top-level Mooncake-TENT extension binary is missing")
+    expected["mooncake-tent"] = tent_version
     import torch
     from flash_mla import flash_mla_sparse_fwd
 

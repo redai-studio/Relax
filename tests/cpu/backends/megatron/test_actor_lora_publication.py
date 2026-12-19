@@ -459,3 +459,56 @@ def test_sender_still_rejects_unsupported_serialized_layout(resolve_rollout_quan
     actual = resolve_rollout_quantization_config(quantization_args, SimpleNamespace())
     with pytest.raises(ValueError, match="Unsupported quantization method"):
         quantize_params(quantization_args, "unused", [("model.weight", torch.ones(1, 1))], actual)
+
+
+@pytest.mark.parametrize("rollout_only", [True, False])
+def test_update_weights_fully_async_defers_rollout_when_post_lock_dcs_quarantine_active(monkeypatch, rollout_only):
+    """F25: After rank 0 acquires _weight_sync_lock, confirm_dcs_topology_clean()
+    is checked on rank 0 and broadcast across all training ranks. When
+    confirm_dcs_topology_clean() returns False:
+    - If rollout_only=True, update_weights_for_rollout is never invoked and False
+      is returned across all ranks while releasing _weight_sync_lock.
+    - If rollout_only=False (co-updating actor_fwd), actor_fwd still receives its
+      weights (actor_fwd_only=True) without hanging, Rollout's dirty DCS topology
+      is skipped, and False is returned across all ranks."""
+    ranks = ThreadRanks(monkeypatch)
+    monkeypatch.setattr(actor_module, "get_gloo_group", lambda: ranks)
+    monkeypatch.setattr(actor_module, "print_memory", lambda *args, **kwargs: None)
+    monkeypatch.setattr(actor_module, "run", asyncio.run)
+    monkeypatch.setattr(actor_module.ray, "get", lambda value, **kwargs: value)
+
+    manager = SimpleNamespace(
+        confirm_dcs_topology_clean=SimpleNamespace(remote=Mock(return_value=False)),
+    )
+    lock = SimpleNamespace(
+        acquire=SimpleNamespace(remote=Mock(return_value=True)),
+        release=SimpleNamespace(remote=Mock()),
+    )
+    actors = []
+    for _rank in range(2):
+        actor = object.__new__(actor_module.MegatronTrainRayActor)
+        actor.args = SimpleNamespace(rollout_http_timeout=10)
+        actor._managed_lora_publication = False
+        actor.rollout_manager = manager
+        actor._weight_sync_lock = lock
+        actor.checkpoint_engine_client = SimpleNamespace(
+            update_weights_for_rollout=AsyncMock(return_value=[]),
+            init_process_groups_for_actor_fwd_ref=AsyncMock(),
+        )
+        actors.append(actor)
+
+    results = ranks.run(
+        lambda rank: actor_module.MegatronTrainRayActor.update_weights_fully_async.__wrapped__(
+            actors[rank], 5, rollout_only=rollout_only
+        )
+    )
+    assert results == [False, False]
+    manager.confirm_dcs_topology_clean.remote.assert_called_once()
+    lock.release.remote.assert_called_once()
+    if rollout_only:
+        for actor in actors:
+            actor.checkpoint_engine_client.update_weights_for_rollout.assert_not_called()
+    else:
+        for actor in actors:
+            actor.checkpoint_engine_client.init_process_groups_for_actor_fwd_ref.assert_awaited_once_with(5)
+            actor.checkpoint_engine_client.update_weights_for_rollout.assert_awaited_once_with(False, True)

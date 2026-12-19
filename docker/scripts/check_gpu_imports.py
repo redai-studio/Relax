@@ -35,6 +35,8 @@ def main() -> None:
     assert torch.cuda.is_available(), "GPU/driver unavailable"
     import_module("transformer_engine.pytorch")
     import_module("sgl_kernel")
+    tent = import_module("tent")
+    assert hasattr(tent, "TransferEngine")
     expected_sglang = os.environ.get("RELAX_SGLANG_VERSION")
     if expected_sglang:
         sglang = import_module("sglang")
