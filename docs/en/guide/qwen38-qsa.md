@@ -27,7 +27,6 @@ For static CP2, keep the preceding environment and add:
 ```bash
 export QWEN38_CP_SIZE=2
 export RELAX_QWEN38_QSA_CP=1
-export RELAX_QWEN38_GDN_CP_PREBUILD_ROUTE=1
 export RELAX_QWEN38_PLE_CP_FUSED_CONV=1
 export RELAX_QWEN38_QSA_CP_TP_SELECTOR=1
 export RELAX_QWEN38_QSA_SELECTOR_BACKEND=torch
@@ -42,7 +41,6 @@ Use `QWEN38_CP_SIZE=4` and a distinct experiment name for CP4. At 32 GPUs with T
 | `RELAX_QWEN38_QSA_MIXED_LONG_BACKEND` | `grouped` | Select `cute` explicitly; retain `grouped` as the CP1 control |
 | `QWEN38_CP_SIZE` | `1` in this recipe | Set the static CP degree; does not by itself enable CuTe CP |
 | `RELAX_QWEN38_QSA_CP` | `0` | Use local-query CuTe attention and its CP selector when CP>1 |
-| `RELAX_QWEN38_GDN_CP_PREBUILD_ROUTE` | `0` | Build each microbatch's GDN layout route from producer CPU boundaries and reuse it across layers; keep native FLA computation |
 | `RELAX_QWEN38_PLE_CP_FUSED_CONV` | `0` | Fuse the PLE convolution tail after native CP reconstruction; leaves gathers and output slicing unchanged |
 | `RELAX_QWEN38_QSA_CP_TP_SELECTOR` | `0` | Partition CP selector query tiles across TP ranks and gather selected IDs; requires the `torch` selector |
 | `RELAX_QWEN38_QSA_SELECTOR_BACKEND` | `torch` | Optional `radix` selection for long documents; CP1 uses the TP-selector path, and CP TP partitioning must be disabled for radix |
@@ -67,7 +65,8 @@ Model projections / TP-SP-CP layout
        -> flex -> optional fused candidate -> Triton / triton_v2 / triton_v3
                -> otherwise native Flex / optimized BlockMask Flex
        -> id_sparse -> native selected-ID Triton
-                    -> community=mixed -> Flash / Flex / Grouped
+                    -> community=mixed -> Flash / Grouped
+                                       -> Flash / CuTe (CP1)
                                        -> Flash / cuDNN PR1765
 ```
 
@@ -86,7 +85,7 @@ Defaults below refer to the framework, before model/recipe scripts export overri
 | Native selected-ID kernel | Empty community; `MCORE_QSA_SPARSE_BACKEND=id_sparse` | `_relax_native_id_sparse_forward`; opt-in |
 | Mixed composition | `RELAX_QWEN38_QSA_COMMUNITY_BACKEND=mixed`, fused attention off, native backend `id_sparse` | `qsa_community` and `qsa_mixed_ops`; nonempty community selects `id_sparse` by default and rejects a conflicting explicit backend |
 
-The [shared model script][model-script] defaults BlockMask, local-query, replay, fused selector and fused attention **on**; these differ from [environment registry][env] defaults. It disables fused selector when community is nonempty, but does not also disable fused attention. Consequently, setting only community to `mixed` while inheriting fused attention `1` triggers the mixed producer's explicit rejection. Use the complete mixed recipe, or explicitly set the combination below before model construction:
+The [shared model script][model-script] defaults BlockMask, local-query, fused selector and fused attention **on**. The [environment registry][env] enables QSA recompute replay by default. When a community backend is selected, the script disables the fused selector and leaves fused attention enabled by default. Mixed QSA rejects fused attention. Use the complete mixed recipe or set the following values before model construction.
 
 ```bash
 export RELAX_QWEN38_QSA_COMMUNITY_BACKEND=mixed
@@ -108,7 +107,7 @@ This selects the route only; model, frozen-indexer, layout and parallel prerequi
 | Native Flex / BlockMask Flex | GQA via `enable_gqa`; bitset with document IDs and positions; no Relax 12/1 specialization | PyTorch FlexAttention/Torch compilation support required. Optimized BlockMask requires CUDA, nonempty R4 bitset; otherwise native Flex. Small (`S<=4096`) Dynamo compile failures can use dense-masked fallback |
 | Native `id_sparse` Triton | Integer GQA, power-of-two `D<=256`; int32 IDs/positions; positive top-k; ratio divides 32 and is at most 32 | Contiguous CUDA Q/K/V, matching shapes. IDs must be distinct visible complete blocks, fill `min(visible,K)` slots, and use `-1` padding. No explicit dtype whitelist in this prototype; this is not arbitrary-dtype numerical validation |
 | Fused Triton v1 / v2 / v3 | Shared `supports`: CUDA, native `flex`, one selection row, nonempty R4 bitset, `D` in `{64,128,256}`, integer GQA | THD kernel input; non-THD adapter accepts batch 1, otherwise returns to Flex. Plan carries forward/reverse 128-token tiles and optional global `query_ids`. `supports` has no dtype or Blackwell-only whitelist; compilation/numerical portability is separate |
-| Mixed Flash / Flex / Grouped | R4 native IDs, expanded to tokens with document offsets and partial tail; geometry below | CUDA BF16, CP1, frozen Stage-1 indexer and zero indexer loss. Grouped uses BF16 products and FP32 K/V atomic accumulation; do not transfer fused deterministic-backward claims to it |
+| Mixed Flash / Grouped | R4 native IDs, expanded to tokens with document offsets and partial tail; geometry below | CUDA BF16, CP1, frozen Stage-1 indexer and zero indexer loss. Grouped uses BF16 products and FP32 K/V atomic accumulation; do not transfer fused deterministic-backward claims to it |
 | Mixed Flash / cuDNN | R4 int32 IDs, exactly 512 columns per token (2048-token selection budget); geometry below | CUDA BF16; same mixed producer requirements. Long branch imports the optional pinned package; short branch still obeys NV adapter geometry. See NV runtime requirements below |
 
 The [fused v2][v2]/[v3][v3] implementations reuse the base `supports()` and plan. SM103/BF16/D256 tile choices are specializations, not a universal Blackwell requirement. The v3 **shared-dS backward optimization** has narrower guards: SM103, BF16, D256, R4, no local `query_ids`, positive Q/K lengths at most 131072 and bounded int32 addressing. Its workspace policy caps shared scratch at 24 GiB; ineligible inputs or insufficient scratch retain the regular backward. These guards do not prohibit all CP use of v3. See `_can_share_ds` in [v3][v3] and its `shared_backward.py`.
@@ -172,14 +171,15 @@ The framework defaults to `RELAX_QWEN38_QSA_MIXED_LONG_BACKEND=grouped`. The NV 
 Passing the local geometry check does not establish GPU output/gradient correctness or validate a complete TP/CP/EP training topology. Megatron and HybridEP topology constraints still apply. Packed inputs require the producer's CPU document boundaries; token positions and the incomplete causal tail remain local to each document.
 
 
-The framework defaults are `MIXED_LONG_BACKEND=grouped`, `MIXED_FLASH_MAX_LEN=-1`, and `MIXED_FLEX_MAX_LEN=16384` (all with prefix `RELAX_QWEN38_QSA_`). Let `K` be ID columns and `B=4*K` the complete-token budget after expansion:
+The framework defaults are `MIXED_LONG_BACKEND=grouped` and `MIXED_FLASH_MAX_LEN=-1` (all with prefix `RELAX_QWEN38_QSA_`). There is no intermediate Flex branch. Let `K` be ID columns and `B=4*K` the complete-token budget after expansion:
 
-| Mixed route | Short / intermediate / long documents | Configurable boundary |
+| Mixed route | Short / long documents | Configurable boundary |
 | --- | --- | --- |
-| Flash/Flex/Grouped | At production `K=512`: typically Flash through 2051, Flex from 2052 through 16384, Grouped above 16384 | Automatic Flash limit is **B+3**; Flex maximum is 0..16384. Explicit Flash limit must be 0..B+3 and requires Flex maximum 0 |
-| Flash/cuDNN | At mandatory `K=512`: Flash through 2051, NV from 2052, with no Flex branch | Flash limit `-1` resolves to 2051; explicit range 0..2051. `NV_MAX_PACK_TOKENS=0` calls NV once per long document; 0..16384 permits bounded mini-packs |
+| Flash/Grouped | At production `K=512`: Flash through 2051, Grouped from 2052 | Automatic Flash limit is **B+3**; explicit Flash limit must be `0..B+3` |
+| Flash/CuTe (CP1) | At `K=512`: Flash through 2051, CuTe from 2052 | Same Flash boundary as Grouped |
+| Flash/cuDNN | At mandatory `K=512`: Flash through 2051, NV from 2052 | Flash limit `-1` resolves to 2051; explicit range 0..2051. `NV_MAX_PACK_TOKENS=0` calls NV once per long document; 0..16384 permits bounded mini-packs |
 
-These are per-document lengths, not concatenated pack sizes. The Grouped composition rebases selections and restores output order; Flex subsets can be padded to 16384 internally. NV constructs a document-local byte mask from native IDs and includes the partial tail. See [Grouped dispatcher][mixed-dispatch], `flex.attention`, [NV adapter][nv] and `routes.token_routes`. The common QSA training script sets Flex maximum to **0**, so even its Grouped recipe differs from the framework's three-way default. NV wrappers further set Flash maximum to 2051; the table later in this guide lists those recipe values.
+These are per-document lengths, not concatenated pack sizes. The Grouped composition rebases selections and restores output order. NV constructs a document-local byte mask from native IDs and includes the partial tail. See [Grouped dispatcher][mixed-dispatch], [NV adapter][nv] and `routes.token_routes`. NV wrappers explicitly set Flash maximum to 2051; the table later in this guide lists those recipe values.
 
 ## Evidence and validation boundaries
 
@@ -331,7 +331,6 @@ Each recipe sets the same routing on the driver and training actors:
 | RELAX_QWEN38_QSA_COMMUNITY_BACKEND | mixed | Keep the existing selector and packed-input path |
 | RELAX_QWEN38_QSA_MIXED_LONG_BACKEND | cudnn_pr1765 | Use NV for long documents |
 | RELAX_QWEN38_QSA_MIXED_FLASH_MAX_LEN | 2051 | Documents of at most 2051 tokens use Flash |
-| RELAX_QWEN38_QSA_MIXED_FLEX_MAX_LEN | 0 | Disable the intermediate Flex branch |
 | RELAX_QWEN38_QSA_NV_MAX_PACK_TOKENS | 0 | Call NV separately for each long document |
 | NVTE_USE_CUTLASS_GROUPED_GEMM | 0 | Keep the independent MoE GEMM option off |
 | CUDA_DEVICE_MAX_CONNECTIONS | 1 | Match the TP/sequence-parallel runtime |
