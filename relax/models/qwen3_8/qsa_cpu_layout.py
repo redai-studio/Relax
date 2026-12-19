@@ -80,9 +80,12 @@ def _pool_keys(
     doc_lens.scatter_add_(0, doc_ids.long(), torch.ones_like(doc_ids, dtype=torch.long))
     blocks_per_doc = doc_lens // R
     block_valid = torch.arange(n_blocks_max, device=raw_keys.device).unsqueeze(0) < blocks_per_doc.unsqueeze(1)
-    flat_index = (doc_ids.long() * n_blocks_max + block_of_token)[in_block]
-    pooled = torch.zeros(n_docs * n_blocks_max, D, dtype=torch.float32, device=raw_keys.device)
-    pooled.index_add_(0, flat_index, raw_keys[in_block].float())
+    # Route the incomplete tail to a discarded row without a variable-length GPU gather.
+    rows = n_docs * n_blocks_max
+    flat_index = (doc_ids.long() * n_blocks_max + block_of_token).masked_fill_(~in_block, rows)
+    pooled = torch.zeros(rows + 1, D, dtype=torch.float32, device=raw_keys.device)
+    pooled.index_add_(0, flat_index, raw_keys.float())
+    pooled = pooled[:rows]
     pooled = (pooled / R).to(raw_keys.dtype).view(n_docs, n_blocks_max, D)
     pooled = pooled * block_valid.unsqueeze(-1).to(pooled.dtype)
     block_positions = (

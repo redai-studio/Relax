@@ -25,6 +25,29 @@ SFT 通过 `--loss-type sft` 启用。该模式下，Relax 会启动一个 SFT p
 | [`run-qwen3.5-35B-A3B-classification-lora-sft-8xgpu.sh`](../../../examples/seq_cls_sft/run-qwen3.5-35B-A3B-classification-lora-sft-8xgpu.sh) | SST-2、AG News 或 GoEmotions | `Qwen3.5-35B-A3B` | 8 GPU Actor，加 SFT producer | LoRA 序列分类 SFT，默认使用 GoEmotions。 |
 | [`run-qwen38-flash-next-fp8-32xgpu.sh`](../../../examples/models/qwen3.8-flash-next/scripts/run-qwen38-flash-next-fp8-32xgpu.sh) | 用户提供的消息、工具与图像数据 | `Qwen3.8-Flash-Next` | 四节点 32 GPU Actor，加 SFT producer | 主干 MoE 使用 MXFP8，PLE、视觉和 MTP 保持可训练；使用已有 Ray 集群。 |
 
+## Megatron 激活卸载与预取（实验性）
+
+在 Megatron 后端 BF16 训练中，可对任意使用标准全重算路径的解码器块（`TransformerBlock`、`HybridStack` 与 `Qwen3VLTransformerBlock`）启用 `--checkpoint-offload-mib`，与 `--custom-megatron-before-train-step-hook-path` 兼容。该特性需要包含本分支 Megatron 补丁的 Relax 镜像。以 Qwen4-35B-A3B 为例，在已启动 Ray 的单机八卡上设置 `MODEL_DIR` 与含 `messages` 字段的 `DATA_PATH`，在仓库根目录运行：
+
+```bash
+bash scripts/training/sft/run-qwen4-35B-A3B-vl-lora-sft-8xgpu-activation-offload.sh
+```
+
+在 BF16 训练命令中保留 `--recompute-granularity full`，再加 `--checkpoint-offload-mib 65536`。默认值 `0` 保留原有重计算。正值同时启用卸载和预取，并指定每张卡的主机锁页内存预算（MiB）。八卡样例共需 512 GiB 锁页内存。
+
+| 追加到训练命令的参数 | 可卸载的解码器层 |
+| --- | --- |
+| `--recompute-method uniform --recompute-num-layers 2` | 所有层，每两层一组，末组可以只有一层。样例默认每层一组。 |
+| `--recompute-method block --recompute-num-layers 20` | 每个流水线阶段的前 20 层，其余层常驻 GPU。 |
+
+框架按各 rank 实测的锁页内存用量选择能放下的前几组，其余候选组走原有重计算。首次探测或序列变长时，已开始执行的组可能有部分激活留在 GPU。该预算只限制主机锁页内存，无法保证显存峰值。
+
+反向提前一层预取，从常驻层或回退重算层进入最后一个卸载层时也会触发。使用 `MoEAlltoAllTokenDispatcher` 时，小块路由元数据可通过映射的锁页缓冲区绕开拷贝引擎。门控残差混合仍做局部重算，与解码器共享配置的 MTP 堆叠保留常驻计算图。
+
+八卡样例默认使用固定形状的 QSA 池化，可设置 `RELAX_QWEN38_QSA_CPU_LAYOUT=0` 关闭。样例使用 8 个线程并行注册锁页内存。若已设置 `PYTORCH_ALLOC_CONF` 或 `PYTORCH_CUDA_ALLOC_CONF`，则沿用已有配置。
+
+扩大训练规模前，建议用同一批样本对比常驻、全重算和卸载。保持并行方式与优化器更新一致，逐步核对有效 token 数和补齐后的 token 数。检查梯度、参数更新和所有 rank 的峰值分配显存，分开比较首步和稳态步时。即使预取及时完成，打包和搬运仍有开销。请勿与 FP8/FP4、CUDA Graph、FSDP 或其他激活卸载方式叠加。
+
 ## MiMo-V2.6-Pro BF16 SFT
 
 该配方训练语言模型全部 70 层的参数，冻结视觉塔和投影层。请使用可信的 BF16 checkpoint，包含分开的 Q、K、V 投影权重、MiMo 模型代码和 tokenizer。训练镜像需提供 DeepEP 和支持路由融合、排列融合与交叉熵算子的 Transformer Engine。
