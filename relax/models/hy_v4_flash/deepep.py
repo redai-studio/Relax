@@ -9,7 +9,7 @@ import triton.language as tl
 
 @triton.jit
 def _scale(X, Weight, Y, DY, DW, BACK: tl.constexpr):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     offs = row * 1536 + tl.arange(0, 512)
     weight = tl.load(Weight + row)
     total = tl.full((512,), 0.0, tl.float32)

@@ -198,3 +198,24 @@ def test_replayed_router_preserves_exact_logits_and_sparse_gradients():
         torch.autograd.grad(cached, (x, w), grad), torch.autograd.grad(logits, (x, w), grad), strict=True
     ):
         _check_relative(got, ref, 0.001)
+
+
+@pytest.mark.skipif(
+    os.getenv("RELAX_RUN_BLACKWELL_GPU_TESTS") != "1",
+    reason="Large-index regression requires space for more than 2**31 BF16 elements",
+)
+def test_expert_swiglu_large_offsets():
+    from relax.models.hy_v4_flash.mix import Swi
+
+    n = (1 << 31) // 3072 + 2
+    x = torch.zeros(n, 3072, dtype=torch.bfloat16, device="cuda")
+    x[-1].fill_(1)
+    x.requires_grad_()
+    small = x[-2:].detach().clone().requires_grad_()
+    expected = Swi.apply(small, 10)
+    expected.sum().backward()
+    actual = Swi.apply(x, 10)
+    actual.sum().backward()
+    assert torch.equal(actual[-2:], expected)
+    assert torch.equal(x.grad[-2:], small.grad)
+    assert not actual[0].count_nonzero()

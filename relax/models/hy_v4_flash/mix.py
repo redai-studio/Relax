@@ -81,7 +81,9 @@ def inverse(order):
 
 @triton.jit
 def _swi(X, Y, DY, DX, C: tl.constexpr, B: tl.constexpr, W: tl.constexpr, BACK: tl.constexpr):
-    p = tl.program_id(0) * B + tl.arange(0, B)
+    # The concatenated gate/up matrix crosses 2**31 elements when an
+    # expert rank receives more than 699050 assignments.
+    p = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
     off = p + (p // W) * W
     a = tl.load(X + off).to(tl.float32)
     b = tl.load(X + off + W).to(tl.float32)
