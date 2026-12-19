@@ -9,6 +9,7 @@ one place, and lets :func:`validate_env` reject typos and unregistered
 variables at startup instead of letting them silently do nothing.
 """
 
+import math
 import os
 from typing import Any, Dict, FrozenSet, Iterator, List, Mapping, Optional, Tuple, TypeVar
 
@@ -154,6 +155,14 @@ class _EngramTableModeProperty(EnvProperty):
     def parse(self, raw: Optional[str]) -> str:
         # An explicit empty value must not silently opt a host into locking the tables.
         return validate_engram_table_mode(self._default if raw is None else raw)
+
+
+class _PositiveFloatEnvProperty(EnvProperty):
+    def parse(self, raw: Optional[str]) -> float:
+        seconds = super().parse(raw)
+        if not math.isfinite(seconds) or seconds <= 0:
+            raise ValueError(f"{self.env} must be a finite positive number")
+        return seconds
 
 
 class _QSAFusedAttentionProperty(EnvProperty):
@@ -500,6 +509,8 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_WEIGHT_SYNC_PORT_MAX = EnvProperty("RELAX_WEIGHT_SYNC_PORT_MAX", int, 32000)
     # Full group-init attempts for self-healing on bind/init failure.
     RELAX_WEIGHT_SYNC_MAX_INIT_ATTEMPTS = EnvProperty("RELAX_WEIGHT_SYNC_MAX_INIT_ATTEMPTS", int, 4)
+    # NCCL group initialization and broadcasts for independent colocate engines.
+    RELAX_COLOCATE_NCCL_TIMEOUT_SECS = _PositiveFloatEnvProperty("RELAX_COLOCATE_NCCL_TIMEOUT_SECS", float, 30.0)
     # Independent rendezvous window for the precheck subprocesses; must not
     # overlap the real direct-sync window above.
     RELAX_SCALE_WEIGHT_SYNC_PRECHECK_PORT_BASE = EnvProperty("RELAX_SCALE_WEIGHT_SYNC_PRECHECK_PORT_BASE", int, 18000)
