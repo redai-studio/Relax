@@ -65,6 +65,13 @@ DEFAULT_MM_MODEL_PROFILES: dict[str, MMReplayModelProfile] = {
         spatial_merge_size=2,
         allow_deepstack=False,
     ),
+    "qwen4_moe": MMReplayModelProfile(
+        model_type="qwen4_moe",
+        post_projector_widths=(2048,),
+        pre_projector_widths=(1152,),
+        spatial_merge_size=2,
+        allow_deepstack=False,
+    ),
     "qwen3_5_moe": MMReplayModelProfile(
         model_type="qwen3_5_moe",
         post_projector_widths=(2048,),

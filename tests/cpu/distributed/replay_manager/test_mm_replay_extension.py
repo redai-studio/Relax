@@ -86,7 +86,13 @@ class TestMMReplayExtension(unittest.TestCase):
         prof = validate_mm_model_config(q35, stage=MMReplayStage.POST_PROJECTOR, allow_extended_models=False)
         self.assertEqual(prof.post_projector_width, 2048)
 
-        # Extended Qwen3.5 dense (4B and 9B) requires allow_extended_models=True.
+        # Extended Qwen4-35B-A3B (model_type='qwen4_moe') and Qwen3.5 dense (4B and 9B).
+        q4_moe = _make_hf_config(model_type="qwen4_moe", out_hidden_size=2048, vision_hidden_size=1152)
+        prof_q4 = validate_mm_model_config(q4_moe, stage=MMReplayStage.POST_PROJECTOR, allow_extended_models=True)
+        self.assertIn(2048, prof_q4.post_projector_widths)
+        prof_q4_pre = validate_mm_model_config(q4_moe, stage=MMReplayStage.PRE_PROJECTOR, allow_extended_models=True)
+        self.assertIn(1152, prof_q4_pre.widths_for_stage(MMReplayStage.PRE_PROJECTOR))
+
         q35_4b = _make_hf_config(model_type="qwen3_5", out_hidden_size=2560, vision_hidden_size=1024)
         q35_9b = _make_hf_config(model_type="qwen3_5", out_hidden_size=4096, vision_hidden_size=1152)
         with self.assertRaises(ValueError):
