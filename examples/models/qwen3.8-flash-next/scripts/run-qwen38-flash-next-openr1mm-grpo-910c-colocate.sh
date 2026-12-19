@@ -41,39 +41,12 @@ USE_ROLLOUT_ROUTING_REPLAY=${USE_ROLLOUT_ROUTING_REPLAY:-0}
 EXP_NAME=${EXP_NAME:-qwen38-openr1mm-${NNODES}n-gbs${GLOBAL_BATCH_SIZE}-routereplay${USE_ROLLOUT_ROUTING_REPLAY}}
 SAVE_INTERVAL=${SAVE_INTERVAL:-100}
 
-# Non-interactive SSH can start with the system Python and an empty CANN environment.
-export PATH="/usr/local/python3.12.15/bin:$PATH"
-source /usr/local/Ascend/ascend-toolkit/set_env.sh >/dev/null
-source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh >/dev/null
-source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1 >/dev/null
-qsa_vendor=${QWEN38_FUSED_TRAIN_OPP_PATH:-/usr/local/Ascend/cann-9.2.0/opp/vendors/qwen38_qsa_hc_transformer}
-hm_vendor=/usr/local/hyper-multicore/lib/vendors/hyper_multicore_nn
-export ASCEND_CUSTOM_OPP_PATH="$hm_vendor:$qsa_vendor${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
-export LD_LIBRARY_PATH="$hm_vendor/op_api/lib:$qsa_vendor/op_api/lib:/usr/local/hyper-multicore/shmem/lib:/usr/local/hyper-multicore/shmem/lib/shmem:/usr/local/Ascend/driver/lib64/common:/usr/local/Ascend/driver/lib64/driver${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
-export MEGATRON=${MEGATRON:-/root/Megatron-LM}
-export MINDSPEED=${MINDSPEED:-/root/MindSpeed}
-export MEGATRON_BRIDGE_SRC=${MEGATRON_BRIDGE_SRC:-/root/Megatron-Bridge/src}
-export PYTHONPATH="$RELAX:/root/MindSpeed-Bridge:$MEGATRON_BRIDGE_SRC:$MINDSPEED:$MEGATRON${PYTHONPATH:+:$PYTHONPATH}"
-export PYTHONUNBUFFERED=1 CUDA_DEVICE_MAX_CONNECTIONS=1 RAY_OVERRIDE_JOB_RUNTIME_ENV=1
-export RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1
-export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
-export PYTORCH_NPU_ALLOC_CONF=expandable_segments:False
-export TMS_HOOK_MODE=preload SGLANG_MEMORY_SAVER_CUDA_GRAPH=false
-export MINDSPEED_BRIDGE_GDN_USE_TORCH_CONV=1
-if [[ -z ${HCCL_SOCKET_IFNAME:-} ]]; then
-    HCCL_SOCKET_IFNAME=$(python3 -c 'import os, psutil
-print(next((name for name, addrs in psutil.net_if_addrs().items()
-            if any(a.address == os.getenv("HOST_IP") for a in addrs)), ""))')
-    HCCL_SOCKET_IFNAME=${HCCL_SOCKET_IFNAME:-$(awk '$2=="00000000" {print $1; exit}' /proc/net/route)}
-fi
-export HCCL_SOCKET_IFNAME
-export GLOO_SOCKET_IFNAME=${GLOO_SOCKET_IFNAME:-$HCCL_SOCKET_IFNAME} TP_SOCKET_IFNAME=${TP_SOCKET_IFNAME:-$HCCL_SOCKET_IFNAME}
-export HCCL_CONNECT_TIMEOUT=1200 RAY_DEDUP_LOGS=0
+source "$RELAX/scripts/entrypoint/runtime-env-npu.sh"
+setup_910c_env
+
 # Colocated Megatron and SGLang communicators share each NPU.
 export HCCL_HOST_SOCKET_PORT_RANGE=${HCCL_HOST_SOCKET_PORT_RANGE:-63000-63150}
 export HCCL_NPU_SOCKET_PORT_RANGE=${HCCL_NPU_SOCKET_PORT_RANGE:-64000-64150}
-export ASCEND_COREDUMP_SIGNAL=none
 export RAY_prestart_worker_first_driver=0 RAY_enable_worker_prestart=0
 export MINDSPEED_BRIDGE_GDN_BACKEND=triton OMP_NUM_THREADS=2 HCCL_BUFFSIZE=1000
 export RELAX_QWEN38_PLE_STREAMED=0 QWEN38_PLE_CPU_OFFLOAD=0 QWEN4_EXP_PLE_TABLE_IN_DCP=0
@@ -233,70 +206,16 @@ TRAIN_ARGS=(
     "${SGLANG_ARGS[@]}" "${MISC_ARGS[@]}" "${EXTRA_ARGS[@]}"
 )
 
-{ set +x; } 2>/dev/null
-if [[ ${DRY_RUN:-0} != 1 && $mode == multinode ]]; then
-    : "${MASTER_ADDR:?platform head hostname required}" "${POD_NAME:?platform pod name required}" "${HOST_IP:?pod IP required}"
-    user_runtime=${RUNTIME_ENV_JSON:-'{}'}
-    export WORLD_SIZE=$NNODES
-    source "$RELAX/scripts/entrypoint/local-npu-multinode.sh"
-    set +x
-    [[ $POD_NAME == "$MASTER_ADDR" ]] || exit 0
-    RUNTIME_ENV_JSON=$(jq -cn --argjson base "${RUNTIME_ENV_JSON:-'{}'}" --argjson user "$user_runtime" '$base * $user')
-fi
-# Pass the image paths and model controls explicitly to an already-running Ray cluster.
-runtime=${RUNTIME_ENV_JSON:-'{}'}
-# Keep an explicit job key, otherwise share one key across the driver and workers.
-if [[ $mode == submit ]] && ! jq -e '.env_vars.SGLANG_ADMIN_API_KEY | length > 0' <<< "$runtime" >/dev/null; then
-    export SGLANG_ADMIN_API_KEY="${SGLANG_ADMIN_API_KEY:-$(python3 -c 'import secrets; print(secrets.token_hex(32))')}"
-    runtime=$(jq -c '.env_vars.SGLANG_ADMIN_API_KEY = $ENV.SGLANG_ADMIN_API_KEY' <<< "$runtime")
-fi
-forward_env=(
-    RAY_prestart_worker_first_driver RAY_enable_worker_prestart
-    MASTER_ADDR_IP ASCEND_COREDUMP_SIGNAL RAY_DEDUP_LOGS TOOLCHAIN_HOME CMAKE_PREFIX_PATH
-    ASCEND_TOOLKIT_HOME ASCEND_TOOLKIT_LATEST_HOME ASCEND_RUNTIME_OPTIONS ATB_CXX_ABI
-    ATB_OPSRUNNER_KERNEL_CACHE_LOCAL_COUNT ATB_OPSRUNNER_KERNEL_CACHE_GLOABL_COUNT
-    ATB_STREAM_SYNC_EVERY_RUNNER_ENABLE ATB_STREAM_SYNC_EVERY_KERNEL_ENABLE ATB_STREAM_SYNC_EVERY_OPERATION_ENABLE
-    ATB_COMPARE_TILING_EVERY_KERNEL ATB_MATMUL_SHUFFLE_K_ENABLE ATB_WORKSPACE_MEM_ALLOC_ALG_TYPE ATB_SHARE_MEMORY_NAME_SUFFIX
-    ASCEND_AICPU_PATH ASCEND_CUSTOM_OPP_PATH ASCEND_HOME_PATH ASCEND_OPP_PATH ATB_HOME_PATH
-    CUDA_DEVICE_MAX_CONNECTIONS GLOO_SOCKET_IFNAME HCCL_BUFFSIZE HCCL_CONNECT_TIMEOUT
-    HCCL_HOST_SOCKET_PORT_RANGE HCCL_NPU_SOCKET_PORT_RANGE
-    HCCL_SOCKET_IFNAME HF_HUB_OFFLINE LD_LIBRARY_PATH MCORE_QSA_SPARSE_BACKEND MEGATRON
-    MEGATRON_BRIDGE_SRC MINDSPEED MINDSPEED_BRIDGE_GDN_BACKEND MINDSPEED_BRIDGE_GDN_USE_TORCH_CONV
-    OMP_NUM_THREADS PATH PYTHONPATH PYTHONUNBUFFERED PYTORCH_NPU_ALLOC_CONF
-    QWEN38_FUSED_TRAIN_OPP_PATH QWEN38_PLE_CPU_OFFLOAD QWEN4_EXP_MHC_TEXT_GATED_RESIDUAL
-    QWEN4_EXP_MTP_INPUT_MASK QWEN4_EXP_PLE_TABLE_IN_DCP
-    RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES RAY_OVERRIDE_JOB_RUNTIME_ENV RELAX
-    RELAX_MEGA_MOE RELAX_QSA_INDEXER_LOSS_COEFF RELAX_QSA_MATCH_TRAINING_SCALE RELAX_QSA_UNION_G
-    RELAX_QWEN38_FLA_CONV_CACHE_REUSE RELAX_QWEN38_FP32_ROUTER RELAX_QWEN38_PLE_STREAMED
-    RELAX_QWEN38_QSA_COMMUNITY_BACKEND RELAX_QWEN38_QSA_FUSED_ATTENTION
-    RELAX_QWEN38_QSA_FUSED_SELECTOR RELAX_QWEN38_QSA_LOCAL_QUERY RELAX_QWEN38_QSA_RECOMPUTE_REPLAY
-    RELAX_QWEN38_QSA_SPARSE_BLOCKMASK
-    SGLANG_MEMORY_SAVER_CUDA_GRAPH SGLANG_USE_ATTN_TP_NGRAM SGLANG_VLM_CACHE_SIZE_MB TMS_HOOK_MODE
-    TP_SOCKET_IFNAME TRANSFORMERS_OFFLINE
+extra_env=(
+    RAY_prestart_worker_first_driver RAY_enable_worker_prestart HCCL_BUFFSIZE MCORE_QSA_SPARSE_BACKEND
+    OMP_NUM_THREADS QWEN38_PLE_CPU_OFFLOAD QWEN4_EXP_MHC_TEXT_GATED_RESIDUAL QWEN4_EXP_MTP_INPUT_MASK
+    QWEN4_EXP_PLE_TABLE_IN_DCP RELAX_MEGA_MOE RELAX_QSA_INDEXER_LOSS_COEFF RELAX_QSA_MATCH_TRAINING_SCALE
+    RELAX_QSA_UNION_G RELAX_QWEN38_FLA_CONV_CACHE_REUSE RELAX_QWEN38_FP32_ROUTER RELAX_QWEN38_PLE_STREAMED
+    RELAX_QWEN38_QSA_COMMUNITY_BACKEND RELAX_QWEN38_QSA_FUSED_ATTENTION RELAX_QWEN38_QSA_FUSED_SELECTOR
+    RELAX_QWEN38_QSA_LOCAL_QUERY RELAX_QWEN38_QSA_RECOMPUTE_REPLAY RELAX_QWEN38_QSA_SPARSE_BLOCKMASK
+    SGLANG_USE_ATTN_TP_NGRAM SGLANG_VLM_CACHE_SIZE_MB
 )
 if [[ ${USE_CLEARML:-0} == 1 ]]; then
-    for key in ${!CLEARML_@}; do forward_env+=("$key"); done
+    for key in ${!CLEARML_@}; do extra_env+=("$key"); done
 fi
-runtime=$(jq -c --args '
-    .env_vars = ((.env_vars // {}) + ($ARGS.positional | map(. as $k | select($ENV[$k] != null) | {key:$k, value:$ENV[$k]}) | from_entries))
-    | (.env_vars.MASTER_ADDR //= ($ENV.MASTER_ADDR // $ENV.MASTER_ADDR_IP // $ENV.HOST_IP))
-    | .env_vars |= with_entries(select(.value != null))
-    | .env_vars.RELAX_PROPAGATE_ENV_VARS = (((.env_vars.RELAX_PROPAGATE_ENV_VARS // "" | split(",")) + (.env_vars | keys)) | map(select(length > 0)) | unique | join(","))
-' -- "${forward_env[@]}" <<< "$runtime")
-if [[ ${DRY_RUN:-0} == 1 ]]; then
-    display_runtime=$(jq -c '
-        if .env_vars then
-            .env_vars |= with_entries(
-                if .key == "SGLANG_ADMIN_API_KEY" or (.key | startswith("CLEARML_")) then .value = "***" else . end
-            )
-        else . end
-    ' <<< "$runtime")
-    jq -n --argjson runtime_env "$display_runtime" --args '{runtime_env:$runtime_env, argv:$ARGS.positional}' -- python3 -m relax.entrypoints.train "${TRAIN_ARGS[@]}"
-    exit 0
-fi
-LOG_DIR=${LOG_DIR:-$SAVE_DIR/logs}
-mkdir -p "$LOG_DIR"
-ray_args=(--address "${RAY_DASHBOARD_ADDRESS:-http://127.0.0.1:8265}" --runtime-env-json "$runtime")
-if [[ ${RAY_NO_WAIT:-0} == 1 ]]; then ray_args+=(--no-wait); fi
-ray job submit "${ray_args[@]}" -- python3 -m relax.entrypoints.train "${TRAIN_ARGS[@]}" \
-    2>&1 | tee "$LOG_DIR/$EXP_NAME-$(date +%Y%m%d-%H%M%S).log"
+submit_910c_job "$mode" "http://127.0.0.1:8265" extra_env "${TRAIN_ARGS[@]}"
