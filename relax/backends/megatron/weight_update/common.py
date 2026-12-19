@@ -490,11 +490,15 @@ def _named_params_and_buffers_global(
             else:
                 middle_path += "."
 
-            match = re.fullmatch(r"((?:inner_layer\.)?mlp\.experts\..+)\.weight(\d+)", rest)
+            match = re.fullmatch(r"((?:inner_layer\.)?mlp\.experts\..+)\.(weight|bias)(\d+)", rest)
             if match:
-                rest, expert_idx = match.groups()
-                expert_idx = int(expert_idx) + expert_offset
-                rest = f"{rest}.weight{expert_idx}"
+                prefix, suffix, expert_idx = match.groups()
+                rest = f"{prefix}.{suffix}{int(expert_idx) + expert_offset}"
+            else:
+                local_match = re.fullmatch(r"((?:inner_layer\.)?mlp\.experts\.local_experts\.)(\d+)(\..+)", rest)
+                if local_match:
+                    prefix, expert_idx, suffix = local_match.groups()
+                    rest = f"{prefix}{int(expert_idx) + expert_offset}{suffix}"
             yield f"module.module.{middle_path}decoder.layers.{global_layer_idx}.{rest}", param
 
         # Treat selected model-state buffers needed by rollout as normal parameters.
