@@ -171,6 +171,13 @@ class FSDPTurboTrainRayActor(TrainRayActor):
 
             self._routing_replay = install_router_replay(self.turbo, args)
 
+        if getattr(args, "use_rollout_entropy", False):
+            # RL entropy metric: bind the chunked LM head to stash per-token
+            # policy entropy while the GRPO loss forwards run.
+            from .model_utils import install_entropy_head_capture
+
+            install_entropy_head_capture(self.turbo.model)
+
         # MTP (Qwen3.8/qwen4_exp multi-token prediction): scaling applied to
         # the MTP loss stashed by the patched forward; None disables it.
         mtp_depth = int(getattr(turbo_config.model, "mtp_num_layers", 0) or 0)
