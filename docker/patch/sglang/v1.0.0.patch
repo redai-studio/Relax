@@ -17112,10 +17112,18 @@ index e11eb31..6b22ea0 100644
 
          # Debug removed - was causing issues during CUDA graph capture
 diff --git a/python/sglang/srt/models/qwen3_5.py b/python/sglang/srt/models/qwen3_5.py
-index f3cf967..04b4f9f 100644
+index f3cf967..1498775 100644
 --- a/python/sglang/srt/models/qwen3_5.py
 +++ b/python/sglang/srt/models/qwen3_5.py
-@@ -501,7 +501,12 @@ class Qwen3_5GatedDeltaNet(nn.Module):
+@@ -15,6 +15,7 @@
+ """Inference-only Qwen3.5 model and Qwen3.5 MoE model compatible with HuggingFace weights."""
+
+ import logging
++import os
+ from functools import lru_cache
+ from typing import Iterable, Optional, Set, Tuple, Union
+
+@@ -501,7 +502,12 @@ class Qwen3_5GatedDeltaNet(nn.Module):
              ),
          )
 
@@ -17129,7 +17137,7 @@ index f3cf967..04b4f9f 100644
              self.value_dim,
              self.hidden_size,
              bias=False,
-@@ -1330,7 +1335,12 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
+@@ -1330,7 +1336,12 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
              prefix=add_prefix("qkv_proj", prefix),
          )
 
@@ -17143,6 +17151,17 @@ index f3cf967..04b4f9f 100644
              self.total_num_heads * self.head_dim,
              config.hidden_size,
              bias=False,
+@@ -1590,6 +1601,10 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
+         forward_batch: ForwardBatch,
+     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+         if _is_cuda and self.attn_output_gate:
++            # Training rounds the multimodal phase cache and the rotation in
++            # BF16. The fused CUDA path applies RoPE in FP32 instead.
++            if positions.ndim == 2 and os.getenv("RELAX_TRAIN_INFER_BITWISE") == "1":
++                return self.forward_prepare_fused_gate(positions, hidden_states)
+             return self.forward_prepare_cuda_fused(
+                 positions=positions,
+                 hidden_states=hidden_states,
 diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
 index d32d77e..6754941 100644
 --- a/python/sglang/srt/models/qwen4_exp.py

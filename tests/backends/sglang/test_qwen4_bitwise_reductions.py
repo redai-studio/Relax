@@ -28,6 +28,35 @@ def test_qwen4_router_retains_full_softmax_rounding(monkeypatch: pytest.MonkeyPa
 
 
 @pytest.mark.usefixtures("sglang_cuda")
+def test_qwen4_mrope_keeps_training_rounding(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sglang.srt.layers.rotary_embedding.mrope import MRotaryEmbedding
+    from sglang.srt.models.qwen3_5 import Qwen3_5AttentionDecoderLayer
+
+    # One TP4 row. At position 4, rotating (1, 1) with BF16 rather than
+    # FP32 cos/sin changes the leading element before the FP4 KV round trip.
+    layer = Qwen3_5AttentionDecoderLayer.__new__(Qwen3_5AttentionDecoderLayer)
+    torch.nn.Module.__init__(layer)
+    layer.attn_output_gate = True
+    layer.num_heads, layer.num_kv_heads, layer.head_dim = 4, 1, 256
+    layer.q_size, layer.kv_size = 1024, 256
+    layer.rotary_emb = MRotaryEmbedding(
+        256, 64, 128, 10_000_000, True, torch.float32, mrope_section=[11, 11, 10], mrope_interleaved=True
+    ).cuda()
+    layer.rotary_emb.min_kv_head_tile = 2
+    qkv = torch.ones((1, 2560), device="cuda", dtype=torch.bfloat16)
+    layer.q_norm = layer.k_norm = SimpleNamespace(weight=qkv.new_zeros(256), variance_epsilon=1e-6)
+    layer.qkv_proj = Mock(return_value=(qkv, None))
+    positions = torch.full((3, 1), 4, device="cuda", dtype=torch.long)
+    monkeypatch.delenv("RELAX_TRAIN_INFER_BITWISE", raising=False)
+    native, *_ = layer._prepare_qkv_gate(positions, qkv, None)
+    monkeypatch.setenv("RELAX_TRAIN_INFER_BITWISE", "1")
+    q, k, *_ = layer._prepare_qkv_gate(positions, qkv, None)
+    assert native[0, 0].item() == 0.10302734375
+    assert q[0, 0].item() == k[0, 0].item() == 0.10546875
+    assert layer.rotary_emb.cos_sin_cache.dtype == torch.bfloat16
+
+
+@pytest.mark.usefixtures("sglang_cuda")
 def test_qwen4_qsa_pool_keeps_training_rounding_under_batch_invariance(monkeypatch: pytest.MonkeyPatch) -> None:
     from sglang.srt.batch_invariant_ops import (
         disable_batch_invariant_mode,
