@@ -174,6 +174,8 @@ def test_snapshot_process_history_owns_selected_ranks(monkeypatch, tmp_path, mod
     snapshot.close()
     build.assert_not_called()
     memory._dump_snapshot.assert_called_once()
+    expected_step = 1 if mode == "complete" else 0
+    assert memory._dump_snapshot.call_args.args[0].name.startswith(f"memory_snapshot_step{expected_step}_time")
     assert memory._record_memory_history.call_count == 2
     memory._record_memory_history.assert_called_with(enabled=None)
 

@@ -40,10 +40,11 @@ class TurboTrainMemorySnapshot:
     def finish_rollout(self, step: int) -> None:
         """Include work outside the Turbo window, including offload."""
         if self._recorder is not None and self._dump_steps == step + 1:
-            self._stop_recorder()
+            self._stop_recorder(step)
 
-    def _stop_recorder(self) -> None:
+    def _stop_recorder(self, step: int) -> None:
         recorder, self._recorder = self._recorder, None
+        recorder.set_step(step)
         recorder.stop()
 
     def start_step(self, step: int) -> None:
@@ -77,7 +78,7 @@ class TurboTrainMemorySnapshot:
         # NPU has no CUDA OOM callback. Dump even if the window never opened.
         if self._recorder is not None:
             try:
-                self._stop_recorder()
+                self._stop_recorder(step)
             except Exception:
                 logger.warning("Failed to dump process memory history", exc_info=True)
         if self._active:
