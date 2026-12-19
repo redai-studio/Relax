@@ -34,53 +34,69 @@ class MMReplayModelProfile:
     """Validated visual geometry profile for one multimodal model family."""
 
     model_type: str
-    post_projector_width: int
-    pre_projector_width: int
+    post_projector_widths: tuple[int, ...]
+    pre_projector_widths: tuple[int, ...]
     spatial_merge_size: int = 2
     allow_deepstack: bool = False
     require_text_hidden_match: bool = True
 
-    def width_for_stage(self, stage: MMReplayStage) -> int:
+    @property
+    def post_projector_width(self) -> int:
+        return self.post_projector_widths[0]
+
+    @property
+    def pre_projector_width(self) -> int:
+        return self.pre_projector_widths[0]
+
+    def widths_for_stage(self, stage: MMReplayStage) -> tuple[int, ...]:
         if stage == MMReplayStage.PRE_PROJECTOR:
-            return self.pre_projector_width
-        return self.post_projector_width
+            return self.pre_projector_widths
+        return self.post_projector_widths
 
 
 # Default registry preserving original Relax profiles (qwen4_exp, qwen3_5_moe)
-# and extending coverage to additional frozen-ViT multimodal families.
+# and extending coverage to additional frozen-ViT multimodal families aligned
+# with real HuggingFace checkpoint configs (e.g. Qwen3.5-4B/9B dense).
 DEFAULT_MM_MODEL_PROFILES: dict[str, MMReplayModelProfile] = {
     "qwen4_exp": MMReplayModelProfile(
         model_type="qwen4_exp",
-        post_projector_width=2560,
-        pre_projector_width=1152,
+        post_projector_widths=(2560,),
+        pre_projector_widths=(1152,),
         spatial_merge_size=2,
         allow_deepstack=False,
     ),
     "qwen3_5_moe": MMReplayModelProfile(
         model_type="qwen3_5_moe",
-        post_projector_width=2048,
-        pre_projector_width=1152,
+        post_projector_widths=(2048,),
+        pre_projector_widths=(1152,),
+        spatial_merge_size=2,
+        allow_deepstack=False,
+    ),
+    "qwen3_5": MMReplayModelProfile(
+        model_type="qwen3_5",
+        post_projector_widths=(2560, 4096),
+        pre_projector_widths=(1024, 1152),
         spatial_merge_size=2,
         allow_deepstack=False,
     ),
     "qwen3_vl": MMReplayModelProfile(
         model_type="qwen3_vl",
-        post_projector_width=3584,
-        pre_projector_width=1280,
+        post_projector_widths=(2560, 3584),
+        pre_projector_widths=(1024, 1280),
         spatial_merge_size=2,
         allow_deepstack=False,
     ),
     "qwen3_omni": MMReplayModelProfile(
         model_type="qwen3_omni",
-        post_projector_width=3584,
-        pre_projector_width=1280,
+        post_projector_widths=(3584,),
+        pre_projector_widths=(1280,),
         spatial_merge_size=2,
         allow_deepstack=False,
     ),
     "keye_vl2": MMReplayModelProfile(
         model_type="keye_vl2",
-        post_projector_width=3584,
-        pre_projector_width=1152,
+        post_projector_widths=(3584,),
+        pre_projector_widths=(1152,),
         spatial_merge_size=2,
         allow_deepstack=False,
     ),
@@ -90,8 +106,13 @@ _REGISTERED_PROFILES: dict[str, MMReplayModelProfile] = dict(DEFAULT_MM_MODEL_PR
 
 
 def register_mm_model_profile(profile: MMReplayModelProfile) -> None:
-    if profile.post_projector_width <= 0 or profile.pre_projector_width <= 0:
-        raise ValueError("MM model profile widths must be positive")
+    if (
+        not profile.post_projector_widths
+        or not profile.pre_projector_widths
+        or any(w <= 0 for w in profile.post_projector_widths)
+        or any(w <= 0 for w in profile.pre_projector_widths)
+    ):
+        raise ValueError("MM model profile widths must be non-empty and positive")
     if profile.spatial_merge_size <= 0:
         raise ValueError("spatial_merge_size must be positive")
     _REGISTERED_PROFILES[profile.model_type] = profile
@@ -106,8 +127,8 @@ def get_mm_model_profile(model_type: str | None) -> MMReplayModelProfile | None:
 def supported_mm_embedding_widths() -> frozenset[int]:
     widths: set[int] = set()
     for profile in _REGISTERED_PROFILES.values():
-        widths.add(profile.post_projector_width)
-        widths.add(profile.pre_projector_width)
+        widths.update(profile.post_projector_widths)
+        widths.update(profile.pre_projector_widths)
     return frozenset(widths)
 
 
@@ -153,20 +174,21 @@ def validate_mm_model_config(
         raise ValueError("requires R4 embeddings without DeepStack")
 
     if stage == MMReplayStage.POST_PROJECTOR:
-        expected_out = profile.post_projector_width
-        if getattr(vision, "out_hidden_size", None) != expected_out or (
-            profile.require_text_hidden_match and getattr(text, "hidden_size", None) != expected_out
+        out_width = getattr(vision, "out_hidden_size", None)
+        text_width = getattr(text, "hidden_size", None)
+        if out_width not in profile.post_projector_widths or (
+            profile.require_text_hidden_match and text_width != out_width
         ):
             raise ValueError(
-                f"requires visual out_hidden_size and text hidden_size == {expected_out} for {model_type}"
+                f"requires visual out_hidden_size in {profile.post_projector_widths} "
+                f"and matching text hidden_size for {model_type}, got out={out_width}, text={text_width}"
             )
     else:
-        expected_pre = profile.pre_projector_width
         vision_hidden = getattr(vision, "hidden_size", None) or getattr(vision, "embed_dim", None)
-        if vision_hidden != expected_pre:
+        if vision_hidden not in profile.pre_projector_widths:
             raise ValueError(
-                f"pre-projector replay requires vision hidden_size == {expected_pre} for {model_type}, "
-                f"got {vision_hidden}"
+                f"pre-projector replay requires vision hidden_size in {profile.pre_projector_widths} "
+                f"for {model_type}, got {vision_hidden}"
             )
 
     return profile

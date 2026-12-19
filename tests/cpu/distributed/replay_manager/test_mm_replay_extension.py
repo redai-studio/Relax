@@ -86,23 +86,22 @@ class TestMMReplayExtension(unittest.TestCase):
         prof = validate_mm_model_config(q35, stage=MMReplayStage.POST_PROJECTOR, allow_extended_models=False)
         self.assertEqual(prof.post_projector_width, 2048)
 
-        # Extended Qwen3-VL requires allow_extended_models=True.
-        q3vl = _make_hf_config(model_type="qwen3_vl", out_hidden_size=3584, vision_hidden_size=1280)
+        # Extended Qwen3.5 dense (4B and 9B) requires allow_extended_models=True.
+        q35_4b = _make_hf_config(model_type="qwen3_5", out_hidden_size=2560, vision_hidden_size=1024)
+        q35_9b = _make_hf_config(model_type="qwen3_5", out_hidden_size=4096, vision_hidden_size=1152)
         with self.assertRaises(ValueError):
-            validate_mm_model_config(q3vl, stage=MMReplayStage.POST_PROJECTOR, allow_extended_models=False)
-        prof_vl = validate_mm_model_config(q3vl, stage=MMReplayStage.POST_PROJECTOR, allow_extended_models=True)
-        self.assertEqual(prof_vl.post_projector_width, 3584)
+            validate_mm_model_config(q35_4b, stage=MMReplayStage.POST_PROJECTOR, allow_extended_models=False)
+        prof_4b = validate_mm_model_config(q35_4b, stage=MMReplayStage.POST_PROJECTOR, allow_extended_models=True)
+        self.assertIn(2560, prof_4b.post_projector_widths)
+        prof_9b = validate_mm_model_config(q35_9b, stage=MMReplayStage.PRE_PROJECTOR, allow_extended_models=True)
+        self.assertIn(1152, prof_9b.widths_for_stage(MMReplayStage.PRE_PROJECTOR))
 
-        # Pre-projector validation checks vision_config.hidden_size.
-        prof_pre = validate_mm_model_config(q3vl, stage=MMReplayStage.PRE_PROJECTOR, allow_extended_models=True)
-        self.assertEqual(prof_pre.width_for_stage(MMReplayStage.PRE_PROJECTOR), 1280)
-
-        # DeepStack remains strictly rejected.
+        # DeepStack remains strictly rejected (e.g. Qwen3-VL-4B with deepstack_visual_indexes=[5, 11, 17]).
         q3vl_ds = _make_hf_config(
             model_type="qwen3_vl",
-            out_hidden_size=3584,
-            vision_hidden_size=1280,
-            deepstack_visual_indexes=[8, 16, 24],
+            out_hidden_size=2560,
+            vision_hidden_size=1024,
+            deepstack_visual_indexes=[5, 11, 17],
         )
         with self.assertRaises(ValueError):
             validate_mm_model_config(q3vl_ds, stage=MMReplayStage.POST_PROJECTOR, allow_extended_models=True)
@@ -111,11 +110,11 @@ class TestMMReplayExtension(unittest.TestCase):
         register_mm_model_profile(
             MMReplayModelProfile(
                 model_type="custom_vl_test",
-                post_projector_width=4096,
-                pre_projector_width=1408,
+                post_projector_widths=(3072,),
+                pre_projector_widths=(1408,),
             )
         )
-        self.assertIn(4096, supported_mm_embedding_widths())
+        self.assertIn(3072, supported_mm_embedding_widths())
         self.assertIn(1408, supported_mm_embedding_widths())
 
     def test_scoped_media_key_isolates_namespaces_and_rejects_stochastic_aug(self) -> None:
