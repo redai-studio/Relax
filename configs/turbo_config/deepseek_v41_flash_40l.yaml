@@ -1,3 +1,5 @@
+relax_performance:
+  adamw_fused: true
 model:
   num_hidden_layers: 40
   long_sequence_chunking_plan:
@@ -21,7 +23,7 @@ ops:
   mhc_post: ascendc
   engram_gate: eager
 optimizer:
-  optimizer_type: AdamWSwap
+  optimizer_type: AdamW
   weight_decay: 0.0
   adam_beta1: 0.9
   adam_beta2: 0.95

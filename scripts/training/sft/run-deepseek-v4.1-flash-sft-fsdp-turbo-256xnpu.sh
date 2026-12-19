@@ -36,16 +36,15 @@ BACKEND_ARGS=(
     --turbo-config "$TURBO_CONFIG"
 )
 
-# AdamWSwap keeps its moments outside the device tensors exposed to DCP.
 CKPT_ARGS=(
     --hf-checkpoint "$HF_CHECKPOINT"
-    --no-save-optim
-    --no-load-optim
 )
+if [[ -n "${LOAD_PATH:-}" ]]; then
+    CKPT_ARGS+=(--load "$LOAD_PATH")
+fi
 if [[ -n "${SAVE_DIR:-}" ]]; then
-    echo "Saving weights only to $SAVE_DIR/$EXP_NAME-$now (no automatic resume)" >&2
     CKPT_ARGS+=(
-        --save "$SAVE_DIR/$EXP_NAME-$now"
+        --save "$SAVE_DIR/$EXP_NAME"
         --save-interval "${SAVE_INTERVAL:-25}"
         --max-actor-ckpt-to-keep 2
     )
