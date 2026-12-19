@@ -135,6 +135,24 @@ export HCCL_EXEC_TIMEOUT="${HCCL_EXEC_TIMEOUT:-900}"
 test -r "$HF_CHECKPOINT/model.safetensors.index.json" || { echo "Missing checkpoint index" >&2; exit 1; }
 test -r "$FSDP_TURBO_ROOT/fsdp_turbo/__init__.py" || { echo "Missing FSDPTurbo checkout" >&2; exit 1; }
 test -s "$DATA_PATH" || { echo "Missing training data" >&2; exit 1; }
+
+# SFT writes its cursor before the first model save. Check the final paths, including CLI overrides.
+python3 - "${TRAIN_ARGS[@]}" <<'PY'
+import argparse
+from pathlib import Path
+
+parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+parser.add_argument("--save", type=Path)
+parser.add_argument("--load", type=Path)
+paths, _ = parser.parse_known_args()
+if paths.save and paths.save.exists() and any(paths.save.iterdir()):
+    if not paths.load or paths.load.resolve() != paths.save.resolve():
+        raise SystemExit(
+            f"Refusing to reuse non-empty checkpoint directory {paths.save}. "
+            "Choose a fresh EXP_NAME or set LOAD_PATH to this directory to resume."
+        )
+PY
+
 if [[ -z "${RELAX_ENTRYPOINT_MODE:-}" ]]; then
     export RELAX_SKIP_CLUSTER_CLEANUP=1
     # ray-job.sh builds a fresh runtime environment and can re-exec this script.
