@@ -805,7 +805,7 @@ diff --git a/megatron/core/transformer/module.py b/megatron/core/transformer/mod
              def float16_convertor(val):
                  return val.bfloat16()
 diff --git a/megatron/core/transformer/multi_token_prediction.py b/megatron/core/transformer/multi_token_prediction.py
-index d9d2258..09d7a43 100755
+index d9d2258..6a8ebda 100755
 --- a/megatron/core/transformer/multi_token_prediction.py
 +++ b/megatron/core/transformer/multi_token_prediction.py
 @@ -619,4 +619,15 @@ class MTPLossAutoScaler(torch.autograd.Function):
@@ -861,7 +861,7 @@ index d9d2258..09d7a43 100755
 +
      mtp_labels = labels.clone()
      if loss_mask is None:
-@@ -687,9 +716,11 @@ def process_mtp_loss(
+@@ -687,9 +716,12 @@ def process_mtp_loss(
          mtp_loss = compute_language_model_loss(mtp_labels, mtp_logits)
          mtp_loss = loss_mask * mtp_loss
 +        global_tokens, global_original, cp_size = get_mtp_normalization_counts(
@@ -873,11 +873,12 @@ index d9d2258..09d7a43 100755
 -            mtp_loss_for_log = (
 -                torch.sum(mtp_loss) * (num_tokens > 0).to(mtp_loss.dtype)
 -            ) / num_tokens.clamp(min=1)
-+            # The tracker averages the contributions over DP and CP.
++            # Relax applies the objective weight after reducing the raw microbatch means.
++            MTPLossLoggingHelper.tracker["_relax_mtp_unscaled_ce"] = True
 +            mtp_loss_for_log = mtp_loss.detach().sum() * cp_size / safe_tokens
              MTPLossLoggingHelper.save_loss_to_tracker(
                  mtp_loss_for_log,
-@@ -699,21 +730,11 @@ def process_mtp_loss(
+@@ -699,21 +731,11 @@ def process_mtp_loss(
              )
          mtp_loss_scale = config.mtp_loss_scaling_factor / config.mtp_num_layers
 +        # finalize_model_grads divides by the original token count in per-token

@@ -12,6 +12,8 @@ from pathlib import Path
 import pytest
 import torch
 
+from relax.models.common.mtp_metrics import mtp_metric_scales
+
 
 @pytest.mark.parametrize("total,expected", [(8.0, 0.75), (0.0, None)])
 @pytest.mark.parametrize("legacy_raw_ce", [False, True])
@@ -54,19 +56,13 @@ def test_current_tracker_is_reduced_once_and_loss_keeps_microbatch_average(
     end = source.index("        # per train step log.", start)
     scope = {
         "torch": torch,
+        "mtp_metric_scales": mtp_metric_scales,
         "step_num_microbatches": 2,
         "mpu": types.SimpleNamespace(get_data_parallel_group=lambda **kwargs: "dp"),
         "args": types.SimpleNamespace(
             enable_mtp_training=True, ci_test=False, calculate_per_token_loss=True, mtp_loss_scaling_factor=0.1
         ),
     }
-    helper = next(
-        node
-        for node in ast.parse(source).body
-        if isinstance(node, ast.FunctionDef) and node.name == "_mtp_metric_scales"
-    )
-    scope["Namespace"] = types.SimpleNamespace
-    exec(compile(ast.Module(body=[helper], type_ignores=[]), str(path), "exec"), scope)
     exec(compile(textwrap.dedent(source[start:end]), str(path), "exec"), scope)
     assert calls == (["legacy_reduce"] if legacy_raw_ce else []) + ["reduce", "clean"]
     assert scope["mtp_losses"] == pytest.approx(0.8)

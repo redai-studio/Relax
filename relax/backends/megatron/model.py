@@ -44,6 +44,7 @@ from relax.backends.megatron.checkpoint import _save_lora_to_checkpoint
 from relax.backends.megatron.telemetry import observe_step, span
 from relax.engine.sft.runtime import is_rm_mode, resident_sft_param_overlap_enabled, should_bypass_main_output_layer
 from relax.models.common.lora import finalize_lora_models
+from relax.models.common.mtp_metrics import mtp_metric_scales
 from relax.utils import tracking_utils
 from relax.utils.agentic_obs import observation_data_fields
 from relax.utils.data.stream_dataloader import MicroBatchListIterator, StreamingTQIterator
@@ -436,19 +437,6 @@ def _unwrap_single_sequence_cp_output(
     if sliced_mask.shape != batch["unsplit_mtp_loss_mask"].shape:
         raise ValueError("Bridge sliced loss mask does not match the CP-local MTP layout")
     return hidden_states
-
-
-def _mtp_metric_scales(args: Namespace, num_microbatches: int, *, token_tracker: bool) -> tuple[float, float | None]:
-    """Normalize tracker values while retaining the scaled objective metric.
-
-    Current MCore tracks loss_scale / depth times CE. Its per-token reducer
-    already averages tokens across microbatches. Legacy trackers expose sums of
-    microbatch means and do not have a uniform loss-scaling contract.
-    """
-    objective_scale = 1.0 if token_tracker and args.calculate_per_token_loss else 1 / num_microbatches
-    factor = args.mtp_loss_scaling_factor
-    raw_scale = objective_scale * args.mtp_num_layers / factor if token_tracker and factor else None
-    return objective_scale, raw_scale
 
 
 def _main_loss_has_tokens(batch: dict) -> bool:
@@ -2345,20 +2333,8 @@ def train(
             # Mirrors upstream MTPLossLoggingHelper.track_mtp_metrics.
             mtp_losses = None
             reduce_in_tracker = getattr(MTPLossLoggingHelper, "reduce_loss_in_tracker", None)
-            # core_v0.18 has reduce_loss_in_tracker but still uses the legacy
-            # per-microbatch-mean payload: its save_loss_to_tracker has no
-            # `num_tokens` parameter.  Gate the scale rule on the tracker API,
-            # not on the presence of the reduce helper, otherwise the logged
-            # MTP loss is summed over microbatches (3x too large).
-            save_loss_to_tracker = getattr(MTPLossLoggingHelper, "save_loss_to_tracker", None)
-            tracker_code = getattr(save_loss_to_tracker, "__code__", None)
-            tracker_parameters = (
-                set(tracker_code.co_varnames[: tracker_code.co_argcount + tracker_code.co_kwonlyargcount])
-                if tracker_code is not None
-                else set()
-            )
-            mtp_loss_scale, raw_ce_scale = _mtp_metric_scales(
-                args, step_num_microbatches, token_tracker="num_tokens" in tracker_parameters
+            mtp_loss_scale, raw_ce_scale = mtp_metric_scales(
+                args, step_num_microbatches, tracker_helper=MTPLossLoggingHelper
             )
             if reduce_in_tracker is not None:
                 reduce_in_tracker()
@@ -2437,8 +2413,7 @@ def train(
                 log_dict[f"train/{role_tag}mtp_loss"] = (
                     sum(mtp_legacy_per_depth) if mtp_legacy_per_depth is not None else mtp_losses
                 )
-                if mtp_legacy_per_depth is not None:
-                    log_dict[f"train/{role_tag}mtp_objective"] = mtp_losses
+                log_dict[f"train/{role_tag}mtp_objective"] = mtp_losses
                 # Per-depth losses when >1 MTP depth.
                 report_per_depth = mtp_legacy_per_depth if mtp_legacy_per_depth is not None else mtp_loss_per_depth
                 if len(report_per_depth) > 1:

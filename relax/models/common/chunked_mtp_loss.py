@@ -13,6 +13,7 @@ from megatron.core.transformer.multi_token_prediction import (
     roll_tensor,
 )
 
+from relax.models.common.mtp_metrics import mtp_tracker_parameters
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 from relax.utils.training.fused_ce import ce_implementation, te_cross_entropy
@@ -22,7 +23,7 @@ from relax.utils.training.packing_metrics import record_head_rows
 logger = get_logger(__name__)
 
 _ROLL_TENSOR_PARAMETERS = set(inspect.signature(roll_tensor).parameters)
-_MTP_TRACKER_PARAMETERS = set(inspect.signature(MTPLossLoggingHelper.save_loss_to_tracker).parameters)
+_MTP_TRACKER_PARAMETERS = mtp_tracker_parameters(MTPLossLoggingHelper.save_loss_to_tracker)
 _COMPUTE_MTP_ACCEPTANCE_COUNTS = getattr(_mtp_mod, "_compute_mtp_acceptance_counts", None)
 
 
@@ -287,9 +288,11 @@ def _save_mtp_loss_to_tracker(
         )
         return
 
-    mtp_loss_for_log = (torch.sum(mtp_loss) * cp_size * (denominator > 0).to(mtp_loss.dtype)) / denominator.clamp(
-        min=1
-    )
+    # The legacy tracker accumulates unscaled microbatch means, like the NPU native head.
+    tracker["_relax_mtp_unscaled_ce"] = True
+    mtp_loss_for_log = (
+        torch.sum(mtp_loss.detach()) * cp_size * (denominator > 0).to(mtp_loss.dtype)
+    ) / denominator.clamp(min=1)
     MTPLossLoggingHelper.save_loss_to_tracker(
         mtp_loss_for_log,
         layer_number,

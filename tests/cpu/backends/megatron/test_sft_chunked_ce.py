@@ -322,7 +322,8 @@ def test_bypass_restores_sequence_parallel_flag_after_chunked_call():
     [("mcore", True), ("fused_ce", False), ("adapter", False), ("self_reducing", False)],
 )
 def test_bypass_sp_gather_matches_tp_grad_owner(monkeypatch, head_kind, expected):
-    """Only a native head with suppressible dgrad can delegate TP reduction to the gather."""
+    """Only a native head with suppressible dgrad can delegate TP reduction to
+    the gather."""
 
     class _MCoreHead(_FakeLmHead):
         disable_grad_reduce = False
