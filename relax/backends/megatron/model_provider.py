@@ -257,6 +257,7 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
         "fp8",
         "fp8_recipe",
         "fp8_quantizer_factory",
+        "disable_parameter_transpose_cache",
         "masked_softmax_fusion",
         "bias_dropout_fusion",
         "apply_rope_fusion",
