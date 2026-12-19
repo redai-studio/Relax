@@ -309,6 +309,47 @@ def _split_to_count(
         partition_token_counts.append(sample_length)
 
 
+def plan_step_runtime_balanced_dp(
+    total_lengths: Sequence[int],
+    *,
+    dp_size: int,
+    token_capacity: int,
+    cost_model: Any,
+    bucket: Any = None,
+    vision_patches: Sequence[int] | None = None,
+    sparse_budgets: Sequence[int] | None = None,
+    vpp_group_size: int = 1,
+) -> Any:
+    """Build a capacity-safe, VPP-aligned cross-DP runtime-balanced plan.
+
+    Automatically falls back to seqlen-based LPT when ``cost_model`` has not
+    passed chronological holdout validation for ``bucket``.
+    """
+    from relax.utils.data.runtime_balancing import (
+        CostBucketKey,
+        SampleCostSpec,
+        plan_dp_runtime_balanced_partitions,
+    )
+
+    specs = [
+        SampleCostSpec(
+            sample_idx=idx,
+            seq_len=int(length),
+            vision_patches=int(vision_patches[idx]) if vision_patches is not None else 0,
+            sparse_budget=int(sparse_budgets[idx]) if sparse_budgets is not None else 0,
+        )
+        for idx, length in enumerate(total_lengths)
+    ]
+    return plan_dp_runtime_balanced_partitions(
+        specs,
+        dp_size=dp_size,
+        token_capacity=token_capacity,
+        cost_model=cost_model,
+        bucket=bucket if bucket is not None else CostBucketKey(),
+        vpp_group_size=vpp_group_size,
+    )
+
+
 def _get_seqlen_partitions_with_dummy_padding(
     seqlens: list[int],
     num_partitions: int,

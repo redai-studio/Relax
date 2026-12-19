@@ -1722,6 +1722,33 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                     "flag is accepted but has no additional effect there."
                 ),
             )
+            parser.add_argument(
+                "--use-runtime-aware-balancing",
+                action="store_true",
+                default=False,
+                help=(
+                    "Enable runtime-aware microbatch cost modeling (non-negative Huber regression with FLOPs prior) "
+                    "and cross-DP makespan balancing with automatic fallback to KK/first-fit."
+                ),
+            )
+            parser.add_argument(
+                "--runtime-balance-huber-delta",
+                type=float,
+                default=5.0,
+                help="Huber transition delta (ms) for robust microbatch runtime fitting.",
+            )
+            parser.add_argument(
+                "--runtime-balance-prior-reg",
+                type=float,
+                default=0.1,
+                help="L2 regularization weight toward analytical FLOPs prior beta_0.",
+            )
+            parser.add_argument(
+                "--runtime-balance-min-samples",
+                type=int,
+                default=16,
+                help="Minimum non-warmup microbatch observations before exiting cold-start fallback.",
+            )
 
             parser.add_argument(
                 "--use-dynamic-batch-size",
