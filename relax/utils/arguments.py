@@ -1205,6 +1205,12 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 "Requires Megatron without FSDP. Disables whole-checkpoint page-cache warmup.",
             )
             parser.add_argument(
+                "--rollout-load-frozen-ple-from-hf",
+                action="store_true",
+                help="Load frozen Qwen PLE tables from the same HF checkpoint on the actor and rollout. "
+                "A native checkpoint resume or a replacement consumer requires a full sync first.",
+            )
+            parser.add_argument(
                 "--qwen-ple-skip-frozen-sync",
                 action="store_true",
                 help="Skip frozen CPU PLE tables in Qwen3.8 and Qwen4 after the first successful full sync. "
@@ -3462,11 +3468,44 @@ def _parse_args_impl(add_custom_arguments=None, *, model_source=None):
     ):
         raise ValueError("--colocate-expert-weight-routing requires colocated Megatron Bridge training")
 
+    if getattr(args, "rollout_load_frozen_ple_from_hf", False):
+        _validate_rollout_ple_from_hf(args)
+
     # Only fully-async mode relies on the newer TransferQueue streaming sampler.
     if args.fully_async:
         check_transfer_queue_version()
 
     return args
+
+
+def _validate_rollout_ple_from_hf(args: argparse.Namespace) -> None:
+    option = "--rollout-load-frozen-ple-from-hf"
+    if args.train_backend != "megatron" or args.megatron_to_hf_mode != "bridge" or not args.colocate:
+        raise ValueError(f"{option} requires colocated Megatron Bridge weight updates")
+    if args.rollout_external or args.lora_rank or args.hybrid or args.fully_async:
+        raise ValueError(f"{option} requires native colocated policy updates without LoRA")
+    if getattr(args, "use_megatron_fsdp", False) or getattr(args, "use_torch_fsdp2", False):
+        raise ValueError(f"{option} does not support FSDP")
+    if args.disable_qwen_ple or args.qwen_ple_skip_frozen_sync:
+        raise ValueError(f"{option} conflicts with --disable-qwen-ple and --qwen-ple-skip-frozen-sync")
+
+    train_env = args.train_env_vars or {}
+    for key in ("QWEN38_PLE_CPU_OFFLOAD", "QWEN4_EXP_PLE_CPU_OFFLOAD"):
+        if str(train_env.get(key, os.getenv(key, "0"))).strip().lower() not in {"0", "false", "no", "off"}:
+            raise ValueError(f"{option} requires {key}=0")
+
+    from relax.backends.megatron.checkpoint import _is_hf_checkpoint, _select_hf_load_source, is_megatron_checkpoint
+
+    # The actor may restore PLE from DCP even when the driver environment says
+    # it is absent. Only a verified HF start can skip the initial rollout sync.
+    args._rollout_ple_matches_hf = False
+    if args.load and is_megatron_checkpoint(args.load):
+        return
+    load_path = args.load if args.load and _is_hf_checkpoint(args.load) else None
+    actor_source = _select_hf_load_source(args, load_path)
+    if os.path.realpath(actor_source) != os.path.realpath(args.hf_checkpoint):
+        raise ValueError(f"{option} requires the actor to load --hf-checkpoint")
+    args._rollout_ple_matches_hf = _is_hf_checkpoint(actor_source)
 
 
 def _resolve_eval_datasets(args) -> list[EvalDatasetConfig]:

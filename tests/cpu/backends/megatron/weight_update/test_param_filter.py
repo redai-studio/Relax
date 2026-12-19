@@ -107,3 +107,41 @@ def test_default_filter_needs_no_extra_collectives(monkeypatch):
     policy = WeightSyncFilter(Namespace(train_backend="megatron", qwen_ple_skip_frozen_sync=False), [])
     policy.begin(("rollout",), object())
     assert not policy.should_skip("anything")
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_frozen_ple_bootstraps_only_a_matching_hf_rollout(arguments_module, monkeypatch, resume):
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
+    arguments_module.RouterArgs = SimpleNamespace(add_cli_args=lambda parser, **kwargs: parser)
+    parser = ArgumentParser()
+    arguments_module.get_slime_extra_args_provider()(parser)
+    args = parser.parse_args(["--rollout-load-frozen-ple-from-hf"])
+    args.train_backend = "megatron"
+    args._rollout_ple_matches_hf = not resume
+
+    model = torch.nn.Module()
+    model.ple = torch.nn.Module()
+    model.ple.ple_embedding = torch.nn.Embedding(3, 2).requires_grad_(False)
+    policy = WeightSyncFilter(args, [model])
+    name = "language_model.decoder.layers.1.ple.ple_embedding.weight"
+    policy.begin(("rollout",), object())
+    assert policy.should_skip(name) is (not resume)
+    assert not policy.should_skip("language_model.decoder.layers.1.ple.projection.weight")
+    if resume:
+        # A failed first attempt must not authorize skipping the next transfer.
+        policy.begin(("rollout",), object())
+        assert not policy.should_skip(name)
+    policy.complete(("rollout",))
+    policy.begin(("rollout",), object())
+    assert policy.should_skip(name)
+    policy.reset("rollout")
+    policy.begin(("rollout",), object())
+    assert not policy.should_skip(name)
+
+
+def test_hf_ple_rejects_a_trainable_table(monkeypatch):
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
+    args = Namespace(train_backend="megatron", qwen_ple_skip_frozen_sync=False, rollout_load_frozen_ple_from_hf=True)
+    policy = WeightSyncFilter(args, [_table_model(buffer=False, frozen=False)])
+    with pytest.raises(ValueError, match="frozen Bridge PLE"):
+        policy.begin(("rollout",), object())
