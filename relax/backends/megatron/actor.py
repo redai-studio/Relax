@@ -2896,6 +2896,8 @@ class MegatronTrainRayActor(TrainRayActor):
     def record_inference_wait(self, elapsed_seconds: float) -> None:
         Timer().add("wait update_weights_fully_async", elapsed_seconds)
 
+    # The next step is already timing its wait. Keep checkpoint time separate.
+    @inverse_timer("train_wait")
     @timer
     @annotate_failure_stage("checkpoint")
     def save_model(self, rollout_id: int, force_sync: bool = False) -> None:
