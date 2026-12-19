@@ -37,7 +37,10 @@ def test_teacher_checkpoint_and_mem_fraction_are_projected_to_engine_args():
 
 def test_policy_replay_capture_is_excluded_from_managed_teacher():
     flags = dict(
-        use_rollout_routing_replay=True, use_rollout_indexer_replay=True, use_rollout_mm_embedding_replay=True
+        use_rollout_routing_replay=True,
+        use_rollout_indexer_replay=True,
+        use_rollout_mm_embedding_replay=True,
+        record_memory_history=True,
     )
     policy = SimpleNamespace(**flags)
     teacher = build_teacher_engine_args(policy, {})

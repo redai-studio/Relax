@@ -17,8 +17,11 @@ intercepted, leased, or poisoned.
 
 from __future__ import annotations
 
+import base64
 import json
 import re
+import time
+import zlib
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -30,6 +33,7 @@ import torch.distributed as dist
 from torch.multiprocessing.reductions import StorageWeakRef
 
 from relax.distributed.checkpoint_service.backends.shard_p2p.common import (
+    IPC_DTYPES,
     SHARD_P2P_LOADER,
     endpoint_identity_dict,
 )
@@ -40,6 +44,7 @@ from relax.distributed.checkpoint_service.backends.shard_p2p.protocol import (
     deserialize_target_regions,
     encode_command,
     encode_src_dst_scatters_binary,
+    encode_target_regions_blob,
     pack_rank_dst_chunks,
     unpack_rank_dst_chunks,
 )
@@ -56,18 +61,20 @@ from relax.distributed.checkpoint_service.backends.shard_p2p.staging import (
 )
 from relax.utils.logging_utils import get_logger
 
-from .native_expert_layout import static_expert_layout
-from .tp_shard_adapters import full_copy_module, needs_native_refresh, target_parameter
+from .native_expert_layout import expert_location_fingerprint, is_eplb_dynamic, static_expert_layout
+from .tp_shard_adapters import needs_native_refresh, target_parameter
 from .tp_shard_layout import _linear_module, _target_regions
 
 
 logger = get_logger(__name__)
 
-_BF16_EXPERT_RE = re.compile(
+_EXPERT_PARAM_RE = re.compile(
     r"(?P<module>.*\.experts)\.(?P<expert>\d+)\."
-    r"(?P<projection>w[123]|gate_proj|down_proj|up_proj)\.weight"
+    r"(?P<projection>w[123]|gate_proj|down_proj|up_proj)\."
+    r"(?P<suffix>weight|weight_scale_inv|scale|weight_packed|weight_scale)$"
 )
 _PROJ_MAP = {"gate_proj": "w1", "down_proj": "w2", "up_proj": "w3"}
+_UE8M0_ONE = 127
 
 __all__ = [
     "SHARD_P2P_LOADER",
@@ -94,6 +101,8 @@ class _ShardP2PReceiverState:
     identity: dict[str, Any]
     needs_native_refresh: bool = False
     topology_fingerprint: str = ""
+    eplb_dynamic: bool = False
+    bound_eplb_fingerprint: str = ""
     slots: tuple[TransferSlot, ...] = ()
     allgather_group: Any = None
     allgather_leader_rank: int = -1
@@ -101,6 +110,9 @@ class _ShardP2PReceiverState:
     local_channels: dict[int, LocalIpcSignalChannel] = field(default_factory=dict)
     relay_out_channels: dict[int, MultiplexedIpcSignalChannel] = field(default_factory=dict)
     relay_in_channels: dict[int, MultiplexedIpcSignalChannel] = field(default_factory=dict)
+
+
+_encode_target_regions_blob = encode_target_regions_blob
 
 
 def _describe_model_params(model: torch.nn.Module) -> dict[str, dict[str, Any]]:
@@ -176,23 +188,24 @@ def _find_aliased_params(
         if any(kind != "param" for kind, _ in owners):
             continue
         names = {name for _, name in owners}
-        aliases = [modules.get(name.rpartition(".")[0]) for name in names]
-        if any(module is not aliases[0] for module in aliases) or aliases[0] is None:
-            continue
         parameter = next(iter(names))
-        if not full_copy_module(aliases[0], params[parameter]) or any(
-            params[name] is not params[parameter] for name in names
-        ):
+        if any(params[name] is not params[parameter] for name in names):
             continue
+        # Either duplicate attribute/module aliases (e.g. Gemma3 duplicate refs or
+        # Qwen3-VL `self.lm_head = self.model.embed_tokens`) or tied nn.Parameters
+        # sharing the exact same Parameter object across modules: safe iff
+        # candidate_specs maps exactly one HF source (unsharded) into this shared
+        # storage; downstream `_linear_module`/`_target_regions` still validates the
+        # module kind.
         if native_mappings is None:
-            native_mappings = [target_parameter(model, hf) for hf in candidate_specs]
+            native_mappings = [target_parameter(model, hf) for hf in candidate_specs if ".experts." not in hf]
         selected = [mapping for mapping in native_mappings if mapping is not None and mapping[0] in names]
         if len(selected) == 1 and selected[0][1] is None:
             aliased.discard(selected[0][0])
     return aliased
 
 
-def _bf16_fused_moe_targets(
+def _fused_moe_targets(
     model: torch.nn.Module,
     candidate_specs: Mapping[str, Mapping[str, Any]],
     modules: Mapping[str, torch.nn.Module],
@@ -202,9 +215,15 @@ def _bf16_fused_moe_targets(
     *,
     require_cuda: bool = False,
 ) -> list[dict[str, Any]]:
-    """Extract address-free target regions for BF16 `FusedMoE`
-    (`UnquantizedFusedMoEMethod`)."""
-    if not any(spec.get("dtype") == str(torch.bfloat16) and ".experts." in hf for hf, spec in candidate_specs.items()):
+    """Extract address-free target regions for `FusedMoE` supporting:
+
+    - BF16 (`UnquantizedFusedMoEMethod`)
+    - Blockwise FP8 (`Fp8MoEMethod`, weights + FP32 `weight_scale_inv`)
+    - Packed MXFP4 (`Mxfp4MoEMethod`, pristine unpadded `uint8` weights + scales)
+    - EPLB / redundant experts (multiple physical slots across or within EP ranks).
+    """
+    expert_candidates = [(hf, spec) for hf, spec in sorted(candidate_specs.items()) if ".experts." in hf]
+    if not expert_candidates:
         return []
     layout = static_expert_layout()
     remap = getattr(model, "remap_weight_name_to_dpsk_hf_format", None)
@@ -215,15 +234,170 @@ def _bf16_fused_moe_targets(
             rejected.add(hf_name)
 
     if layout is None:
-        for hf, spec in sorted(candidate_specs.items()):
-            if spec.get("dtype") == str(torch.bfloat16) and ".experts." in hf:
-                _reject(hf)
+        for hf, _spec in expert_candidates:
+            _reject(hf)
         return []
     fused_moe, locations = layout
 
     results: list[dict[str, Any]] = []
-    for hf, spec in sorted(candidate_specs.items()):
-        if spec.get("dtype") != str(torch.bfloat16) or ".experts." not in hf:
+    # Cache per-module resolution, validity, owned local experts, and per-(module, prefix, suffix)
+    # parameter metadata so EP workers skip 98%+ of unowned experts in O(1) while preserving exact
+    # module/param rejection semantics.
+    _PREFIX_REMAPS = (
+        ("model.language_model.layers.", "language_model.model.layers."),
+        ("model.language_model.", "language_model.model."),
+        ("model.language_model.", "language_model."),
+        ("model.language_model.", "model."),
+        ("language_model.layers.", "language_model.model.layers."),
+        ("language_model.", ""),
+    )
+    resolved_mod_cache: dict[str, tuple[str, torch.nn.Module | None]] = {}
+    mod_info_cache: dict[str, tuple[bool, Any, str, int, dict[int, list[int]]]] = {}
+    param_info_cache: dict[tuple[str, str, str], tuple[bool, str, str, bool, torch.nn.Parameter | None]] = {}
+
+    def _resolve_mod(raw_mod_name: str) -> tuple[str, torch.nn.Module | None]:
+        cached = resolved_mod_cache.get(raw_mod_name)
+        if cached is not None:
+            return cached
+        mod = modules.get(raw_mod_name)
+        if mod is not None:
+            res = (raw_mod_name, mod)
+            resolved_mod_cache[raw_mod_name] = res
+            return res
+        for pfx, repl in _PREFIX_REMAPS:
+            if raw_mod_name.startswith(pfx):
+                cand = repl + raw_mod_name[len(pfx) :]
+                if cand in modules:
+                    res = (cand, modules[cand])
+                    resolved_mod_cache[raw_mod_name] = res
+                    return res
+        res = (raw_mod_name, None)
+        resolved_mod_cache[raw_mod_name] = res
+        return res
+
+    def _get_mod_info(mod_name: str, mod: torch.nn.Module) -> tuple[bool, Any, str, int, dict[int, list[int]]]:
+        cached = mod_info_cache.get(mod_name)
+        if cached is not None:
+            return cached
+        valid = not (
+            not isinstance(mod, fused_moe)
+            or getattr(mod, "scheme", None) is not None
+            or getattr(mod, "use_triton_kernels", False)
+            or getattr(mod, "use_presharded_weights", False)
+            or getattr(mod, "num_fused_shared_experts", 0) != 0
+            or not getattr(getattr(mod, "moe_runner_config", None), "is_gated", True)
+        )
+        method = getattr(mod, "quant_method", None)
+        method_name = type(method).__name__
+        num_logical = 0
+        owned_map: dict[int, list[int]] = {}
+        if valid:
+            num_logical = mod._num_global_routed if locations is None else locations.num_logical_experts
+            map_fn = mod._map_global_expert_id_to_local_expert_id
+            if locations is None:
+                for e in range(num_logical):
+                    loc = map_fn(e)
+                    if loc >= 0:
+                        owned_map[e] = [loc]
+            else:
+                lid = mod.layer_id
+                for e in range(num_logical):
+                    phys = locations.logical_to_all_physical(lid, e, False)
+                    owned = [loc for p in phys if (loc := map_fn(p)) >= 0]
+                    if owned:
+                        owned_map[e] = owned
+        info = (valid, method, method_name, num_logical, owned_map)
+        mod_info_cache[mod_name] = info
+        return info
+
+    def _get_param_info(
+        mod_name: str, mod: torch.nn.Module, method: Any, method_name: str, prefix: str, suffix: str
+    ) -> tuple[bool, str, str, bool, torch.nn.Parameter | None]:
+        key = (mod_name, prefix, suffix)
+        cached = param_info_cache.get(key)
+        if cached is not None:
+            return cached
+        if method_name == "UnquantizedFusedMoEMethod":
+            if suffix != "weight":
+                res = (False, "", "", False, None)
+                param_info_cache[key] = res
+                return res
+            param_name = f"{mod_name}.{prefix}_weight"
+            expected_dtype = torch.bfloat16
+            swap = bool(getattr(mod, "use_flashinfer_trtllm_moe", False)) ^ bool(
+                getattr(method, "load_up_proj_weight_first", False)
+            )
+        elif method_name == "Fp8MoEMethod":
+            if (
+                not getattr(method, "block_quant", False)
+                or getattr(method, "is_fp4_expert", False)
+                or getattr(method, "use_mxfp8", False)
+                or getattr(method, "use_marlin", False)
+                or getattr(method, "use_aiter_and_is_supported", False)
+            ):
+                res = (False, "", "", False, None)
+                param_info_cache[key] = res
+                return res
+            if suffix == "weight":
+                param_name = f"{mod_name}.{prefix}_weight"
+                expected_dtype = torch.float8_e4m3fn
+            elif suffix in ("weight_scale_inv", "scale"):
+                param_name = f"{mod_name}.{prefix}_weight_scale_inv"
+                expected_dtype = torch.float32
+            else:
+                res = (False, "", "", False, None)
+                param_info_cache[key] = res
+                return res
+            swap = bool(getattr(method, "load_up_proj_weight_first", False)) ^ bool(
+                getattr(mod, "use_flashinfer_trtllm_moe", False)
+            )
+        elif method_name == "Mxfp4MoEMethod":
+            if not getattr(mod, "_mxfp4_loading", True):
+                res = (False, "", "", False, None)
+                param_info_cache[key] = res
+                return res
+            if suffix == "weight_packed":
+                param_name = f"{mod_name}.{prefix}_weight"
+            elif suffix == "weight_scale":
+                param_name = f"{mod_name}.{prefix}_weight_scale"
+            else:
+                res = (False, "", "", False, None)
+                param_info_cache[key] = res
+                return res
+            expected_dtype = torch.uint8
+            swap = bool(getattr(method, "load_up_proj_weight_first", False))
+        else:
+            res = (False, "", "", False, None)
+            param_info_cache[key] = res
+            return res
+
+        if param_name in aliased:
+            res = (False, "", "", False, None)
+            param_info_cache[key] = res
+            return res
+        param = params.get(param_name)
+        if (
+            param is None
+            or (require_cuda and param.device.type != "cuda")
+            or param.dtype != expected_dtype
+            or param.ndim != 3
+            or not param.is_contiguous()
+            or getattr(param, "is_transposed", False)
+            or getattr(param, "is_shuffled", False)
+            or getattr(param, "format_ue8m0", False)
+            or getattr(param, "weight_padded", False)
+            or getattr(param, "_sglang_require_global_experts", False)
+        ):
+            res = (False, "", "", False, None)
+            param_info_cache[key] = res
+            return res
+        res = (True, param_name, str(expected_dtype), swap, param)
+        param_info_cache[key] = res
+        return res
+
+    for hf, spec in expert_candidates:
+        spec_dtype = spec.get("dtype")
+        if spec_dtype not in IPC_DTYPES:
             continue
         name = remap(hf) if remap is not None else hf
         if mapper is not None:
@@ -231,67 +405,37 @@ def _bf16_fused_moe_targets(
             if not mapped:
                 continue
             name = mapped[0]
-        match = _BF16_EXPERT_RE.fullmatch(name)
+        match = _EXPERT_PARAM_RE.fullmatch(name)
         if match is None:
             continue
-        module_name = match["module"]
-        module = modules.get(module_name)
-        if module is None and module_name.startswith("model.language_model."):
-            module_name = "model." + module_name[len("model.language_model.") :]
-            module = modules.get(module_name)
-        elif module is None and module_name.startswith("language_model."):
-            module_name = module_name[len("language_model.") :]
-            module = modules.get(module_name)
+        module_name, module = _resolve_mod(match["module"])
         if module is None:
             continue
-        if (
-            not isinstance(module, fused_moe)
-            or getattr(module, "scheme", None) is not None
-            or getattr(module, "use_triton_kernels", False)
-            or getattr(module, "use_presharded_weights", False)
-            or getattr(module, "num_fused_shared_experts", 0) != 0
-            or not getattr(getattr(module, "moe_runner_config", None), "is_gated", True)
-        ):
-            _reject(hf)
-            continue
-        method = getattr(module, "quant_method", None)
-        if type(method).__name__ != "UnquantizedFusedMoEMethod":
+        valid_mod, method, method_name, num_logical, owned_map = _get_mod_info(module_name, module)
+        if not valid_mod:
             _reject(hf)
             continue
 
         projection = _PROJ_MAP.get(match["projection"], match["projection"])
-        param_name = f"{module_name}.{'w2' if projection == 'w2' else 'w13'}_weight"
-        if param_name in aliased:
-            _reject(hf)
-            continue
-        param = params.get(param_name)
-        if (
-            param is None
-            or (require_cuda and param.device.type != "cuda")
-            or param.dtype != torch.bfloat16
-            or param.ndim != 3
-            or not param.is_contiguous()
-            or getattr(param, "is_transposed", False)
-            or getattr(param, "_sglang_require_global_experts", False)
-        ):
+        suffix = match["suffix"]
+        prefix = "w2" if projection == "w2" else "w13"
+        param_ok, param_name, expected_dtype_str, swap, param = _get_param_info(
+            module_name, module, method, method_name, prefix, suffix
+        )
+        if not param_ok or param is None or spec_dtype != expected_dtype_str:
             _reject(hf)
             continue
 
         expert = int(match["expert"])
-        num_logical = module._num_global_routed if locations is None else locations.num_logical_experts
         if expert >= num_logical:
             _reject(hf)
             continue
-        physical = (
-            (expert,) if locations is None else locations.logical_to_all_physical(module.layer_id, expert, False)
-        )
-        owned = [local for p in physical if (local := module._map_global_expert_id_to_local_expert_id(p)) >= 0]
+        owned = owned_map.get(expert)
         if not owned:
             continue
-        if len(owned) != 1:
+        if len(set(owned)) != len(owned):
             _reject(hf)
             continue
-        local_expert = owned[0]
 
         source_shape = list(spec["shape"])
         if len(source_shape) != 2:
@@ -299,7 +443,7 @@ def _bf16_fused_moe_targets(
             continue
         _, rows, columns = param.shape
         gate_or_up = projection != "w2"
-        if local_expert >= param.shape[0] or (gate_or_up and rows % 2):
+        if any(local_expert >= param.shape[0] for local_expert in owned) or (gate_or_up and rows % 2):
             _reject(hf)
             continue
         shape = [rows // 2 if gate_or_up else rows, columns]
@@ -311,27 +455,29 @@ def _bf16_fused_moe_targets(
             continue
         offset = [0, 0]
         offset[axis] = module.moe_tp_rank * shape[axis]
-        # FusedMoE swaps w1/w3 for TRT-LLM before _load_w13 applies the
-        # method's own ordering. The direct path bypasses both steps.
-        swap = bool(getattr(module, "use_flashinfer_trtllm_moe", False)) ^ bool(
-            getattr(method, "load_up_proj_weight_first", False)
-        )
         dest_row = (projection == ("w1" if swap else "w3")) * shape[0] if gate_or_up else 0
-        results.append(
-            {
-                "hf": hf,
-                "param": param_name,
-                "global_shape": source_shape,
-                "offset": offset,
-                "shape": shape,
-                "storage_offset": local_expert * rows * columns + dest_row * columns,
-                "stride": columns,
-                "dtype": str(param.dtype),
-                "itemsize": param.element_size(),
-                "nbytes": param.numel() * param.element_size(),
-            }
-        )
+        itemsize = param.element_size()
+        nbytes = param.numel() * itemsize
+        dtype_str = str(param.dtype)
+        for local_expert in owned:
+            results.append(
+                {
+                    "hf": hf,
+                    "param": param_name,
+                    "global_shape": source_shape,
+                    "offset": offset,
+                    "shape": shape,
+                    "storage_offset": local_expert * rows * columns + dest_row * columns,
+                    "stride": columns,
+                    "dtype": dtype_str,
+                    "itemsize": itemsize,
+                    "nbytes": nbytes,
+                }
+            )
     return results
+
+
+_bf16_fused_moe_targets = _fused_moe_targets
 
 
 @torch.no_grad()
@@ -356,8 +502,11 @@ def describe_target_regions_with_rejections(
 
     results: list[dict[str, Any]] = []
     rejected: set[str] = set()
-    # 1. Ordinary BF16 TP / GDN / QKV / Merged MLP / VocabParallelEmbedding / ParallelLMHead / Replicated
+    # 1. Ordinary BF16/FP8 TP / GDN / QKV / Merged MLP / VocabParallelEmbedding / ParallelLMHead / Replicated
+    #    (skip `.experts.` routed-expert candidates handled exclusively by `_fused_moe_targets`).
     for hf, spec in sorted(candidate_specs.items()):
+        if ".experts." in hf:
+            continue
         mapping = target_parameter(model, hf)
         if mapping is None:
             continue
@@ -365,6 +514,25 @@ def describe_target_regions_with_rejections(
         param = params.get(name)
         module = modules.get(name.rpartition(".")[0])
         if param is None or module is None:
+            # Under PP>1 with tie_word_embeddings=True, PP0 owns embed_tokens while the
+            # last PP stage owns a separate ParallelLMHead fed by the same logical HF
+            # embed_tokens key. Reject that logical key on the last stage so native sync
+            # writes both PP stages instead of silently leaving lm_head zeroed.
+            if (name.endswith("embed_tokens.weight") or name.endswith("word_embeddings.weight")) and not any(
+                c.endswith("lm_head.weight") for c in candidate_specs
+            ):
+                if any(p_name.endswith("lm_head.weight") for p_name in params):
+                    cfg = getattr(model, "config", None)
+                    text_cfg = getattr(cfg, "text_config", None) or getattr(
+                        getattr(model, "language_model", None), "config", None
+                    )
+                    tie_flags = [
+                        bool(val)
+                        for c in (cfg, text_cfg)
+                        if c is not None and (val := getattr(c, "tie_word_embeddings", None)) is not None
+                    ]
+                    if not tie_flags or any(tie_flags):
+                        rejected.add(hf)
             continue
         if name in aliased:
             rejected.add(hf)
@@ -386,11 +554,9 @@ def describe_target_regions_with_rejections(
             region["nbytes"] = nbytes
             results.append(region)
 
-    # 2. BF16 FusedMoE (`UnquantizedFusedMoEMethod`)
+    # 2. BF16 / FP8 / MXFP4 FusedMoE (with EPLB redundant-slot support)
     results.extend(
-        _bf16_fused_moe_targets(
-            model, candidate_specs, modules, params, aliased, rejected=rejected, require_cuda=has_cuda
-        )
+        _fused_moe_targets(model, candidate_specs, modules, params, aliased, rejected=rejected, require_cuda=has_cuda)
     )
 
     return results, sorted(rejected)
@@ -495,7 +661,11 @@ def _handle_init_endpoint(
 ) -> dict[str, Any]:
     slot_bytes = int(cmd.get("slot_bytes", DEFAULT_SLOT_BYTES))
     allocate_rx = bool(cmd.get("allocate_rx", True))
-    candidate_specs = cmd.get("candidate_specs") or {}
+    candidate_specs_blob = cmd.get("candidate_specs_blob")
+    if candidate_specs_blob:
+        candidate_specs = json.loads(zlib.decompress(base64.b64decode(candidate_specs_blob)).decode("utf-8"))
+    else:
+        candidate_specs = cmd.get("candidate_specs") or {}
     model_params = list(model.parameters())
     device = next((p.device for p in model_params if p.device.type == "cuda"), model_params[0].device)
     state: _ShardP2PReceiverState | None = getattr(model, "_relax_shard_p2p_state", None)
@@ -532,10 +702,14 @@ def _handle_init_endpoint(
         if allocate_rx:
             state.pool.ensure_rx_allocated(agent_prefix=f"rollout-sp2p-p{pp_rank}-t{tp_rank}")
 
+    eplb_dyn = is_eplb_dynamic()
+    eplb_fp = expert_location_fingerprint()
+    if eplb_dyn and not eplb_fp:
+        raise RuntimeError("Dynamic EPLB is enabled on Rollout, but expert_location_fingerprint is empty")
     target_regions, rejected_logical_params = (
         describe_target_regions_with_rejections(model, tp_rank, candidate_specs) if candidate_specs else ([], [])
     )
-    return {
+    reply: dict[str, Any] = {
         "rollout_rank": state.rollout_rank,
         "tp_rank": state.tp_rank,
         "pp_rank": state.pp_rank,
@@ -543,10 +717,16 @@ def _handle_init_endpoint(
         "identity": state.identity,
         "endpoint": state.pool.endpoint_metadata(),
         "params": _describe_model_params(model),
-        "target_regions": target_regions,
         "rejected_logical_params": rejected_logical_params,
         "needs_native_refresh": state.needs_native_refresh,
+        "eplb_dynamic": eplb_dyn,
+        "eplb_fingerprint": eplb_fp,
     }
+    if len(target_regions) >= 256:
+        reply["target_regions_blob"] = _encode_target_regions_blob(target_regions)
+    else:
+        reply["target_regions"] = target_regions
+    return reply
 
 
 def _handle_prepare_rx_and_relay(model: torch.nn.Module, cmd: Mapping[str, Any]) -> dict[str, Any]:
@@ -643,20 +823,50 @@ def _handle_bind_schedule(model: torch.nn.Module, cmd: Mapping[str, Any], tp_ran
     param_table = cmd.get("param_table") or ()
     state.slots = decode_dst_scatters_binary(slots_bin_by_dst.get(my_key, ""), state.rollout_rank, param_table)
     state.topology_fingerprint = str(cmd.get("topology_fingerprint", ""))
+    state.eplb_dynamic = bool(cmd.get("eplb_dynamic", False)) or is_eplb_dynamic()
+    eplb_fps_map = cmd.get("eplb_fingerprints_by_dst")
+    if isinstance(eplb_fps_map, Mapping) and my_key in eplb_fps_map:
+        state.bound_eplb_fingerprint = str(eplb_fps_map[my_key])
+    else:
+        state.bound_eplb_fingerprint = expert_location_fingerprint()
+    if state.eplb_dynamic and not state.bound_eplb_fingerprint:
+        raise RuntimeError("Dynamic EPLB bind_schedule requires a non-empty expert_location_fingerprint")
     state.allgather_leader_rank = int(cmd.get("rank_to_leader", {}).get(my_key, state.rollout_rank))
     state.allgather_params = tuple(cmd.get("allgather_params", ()))
     return {
         "rollout_rank": state.rollout_rank,
         "bound_slots": len(state.slots),
         "topology_fingerprint": state.topology_fingerprint,
+        "eplb_fingerprint": state.bound_eplb_fingerprint,
+    }
+
+
+def _handle_check_eplb_layout(model: torch.nn.Module) -> dict[str, Any]:
+    """Return this worker's live EPLB expert placement fingerprint and whether
+    it diverged from the bound schedule."""
+    state: _ShardP2PReceiverState | None = getattr(model, "_relax_shard_p2p_state", None)
+    cur_fp = expert_location_fingerprint()
+    bound_fp = state.bound_eplb_fingerprint if state is not None else ""
+    return {
+        "rollout_rank": state.rollout_rank if state is not None else -1,
+        "eplb_fingerprint": cur_fp,
+        "changed": bool(state is not None and (not cur_fp or not bound_fp or cur_fp != bound_fp)),
     }
 
 
 def _handle_execute_sync(model: torch.nn.Module, cmd: Mapping[str, Any]) -> dict[str, Any]:
     state: _ShardP2PReceiverState = model._relax_shard_p2p_state
+    if state.eplb_dynamic or state.bound_eplb_fingerprint:
+        live_eplb_fp = expert_location_fingerprint()
+        if not state.bound_eplb_fingerprint or not live_eplb_fp or live_eplb_fp != state.bound_eplb_fingerprint:
+            raise RuntimeError(
+                f"EPLB expert layout changed or unavailable after bind_schedule "
+                f"(bound={state.bound_eplb_fingerprint[:12]}, live={live_eplb_fp[:12]}); rebind required"
+            )
     version = int(cmd["version"])
     timeout_s = float(cmd.get("timeout_s", 120.0))
     verify = bool(cmd.get("verify", False))
+    t_recv0 = time.monotonic()
     # Refresh live parameter data_ptr() ONCE (~0.01 ms, 0 ibv_reg_mr, 0 dynamic GPU allocs!)
     live_params = {name: p.detach() for name, p in model.named_parameters(remove_duplicate=False)}
     if state.slots:
@@ -705,12 +915,15 @@ def _handle_execute_sync(model: torch.nn.Module, cmd: Mapping[str, Any]) -> dict
             verify=verify,
         )
     if state.needs_native_refresh and hasattr(model, "load_weights"):
-        model.load_weights([])
+        lang = getattr(model, "language_model", model)
+        if not getattr(lang, "_relax_defer_post_load", False):
+            model.load_weights([])
     return {
         "rollout_rank": state.rollout_rank,
         "version": version,
         "slots_applied": len(state.slots),
         "verified": verify,
+        "recv_s": round(time.monotonic() - t_recv0, 3),
     }
 
 
@@ -777,8 +990,9 @@ def _handle_fingerprints(model: torch.nn.Module, tp_rank: int) -> dict[str, Any]
 
 def _handle_zero_params(model: torch.nn.Module, tp_rank: int) -> dict[str, Any]:
     """Zero all CUDA model parameters in-place before Shard P2P consistency-
-    check pass (preserving CPU-offloaded host tables untouched by Shard
-    P2P)."""
+    check pass (preserving CPU-offloaded host tables untouched by Shard P2P and
+    restoring MXFP4 pristine synthetic biases / `_UE8M0_ONE` scale padding that
+    native loading does not overwrite)."""
     params = list(model.named_parameters())
     has_cuda = any(p.device.type == "cuda" for _, p in params)
     count = 0
@@ -787,6 +1001,17 @@ def _handle_zero_params(model: torch.nn.Module, tp_rank: int) -> dict[str, Any]:
             continue
         param.detach().zero_()
         count += 1
+    for mod in model.modules():
+        method = getattr(mod, "quant_method", None)
+        restore = getattr(method, "restore_weights_before_loading", None)
+        if callable(restore) and getattr(mod, "_mxfp4_pristine_params", None) is not None:
+            mod._mxfp4_loading = False
+            restore(mod)
+        elif type(method).__name__ == "Mxfp4MoEMethod":
+            for sname in ("w13_weight_scale", "w2_weight_scale"):
+                sparam = getattr(mod, sname, None)
+                if isinstance(sparam, torch.nn.Parameter) and (not has_cuda or sparam.device.type == "cuda"):
+                    sparam.detach().fill_(_UE8M0_ONE)
     if torch.cuda.is_available():
         torch.cuda.synchronize()
     return {"tp_rank": tp_rank, "zeroed": count}
@@ -806,6 +1031,8 @@ def control(model: torch.nn.Module, weights: Sequence[tuple[str, torch.Tensor]])
             reply = _handle_prepare_rx_and_relay(model, cmd)
         elif op == "bind_schedule":
             reply = _handle_bind_schedule(model, cmd, tp_rank)
+        elif op == "check_eplb_layout":
+            reply = _handle_check_eplb_layout(model)
         elif op == "execute_sync":
             reply = _handle_execute_sync(model, cmd)
         elif op == "fingerprints":
