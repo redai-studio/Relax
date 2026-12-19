@@ -152,11 +152,10 @@ docker pull ghcr.io/redai-studio/relaxrl:latest
 
 # 启动容器，挂载 GPU、共享内存与工作目录
 docker run -it --gpus all --ipc=host --network=host \
-  -v /path/to/your/workspace:/root \
+  -v /path/to/your/workspace:/workspace \
   ghcr.io/redai-studio/relaxrl:latest bash
 
-# 容器内克隆仓库并安装
-git clone https://github.com/redai-studio/Relax.git /root/Relax
+# 容器内安装（镜像已内置 /root/Relax）
 cd /root/Relax && pip install -e .
 ```
 
@@ -166,17 +165,17 @@ ______________________________________________________________________
 
 ## 🚀 快速开始
 
-三个端到端任务覆盖**文本**、**视觉-语言**、**全模态**训练。每个任务直接从 HuggingFace 下载数据集与模型，并通过单条脚本启动。只需将 `EXP_DIR` 指向模型与数据集所在的根目录（如 `/root`），脚本会自动定位。
+三个端到端任务覆盖**文本**、**视觉-语言**、**全模态**训练。每个任务直接从 HuggingFace 下载数据集与模型，并通过单条脚本启动。只需将 `EXP_DIR` 指向模型与数据集所在的根目录（如 `/workspace`），脚本会自动定位。
 
 ### 任务一 — DAPO Math（文本，8 卡）
 
 在 [`dapo-math-17k`](https://huggingface.co/datasets/zhuzilin/dapo-math-17k) 数学推理数据集上使用 GRPO 训练 Qwen3-4B，奖励采用规则抽取 + 符号数学校验。
 
 ```bash
-hf download --repo-type dataset zhuzilin/dapo-math-17k --local-dir /root/dapo-math-17k
-hf download Qwen/Qwen3-4B --local-dir /root/Qwen3-4B
+hf download --repo-type dataset zhuzilin/dapo-math-17k --local-dir /workspace/dapo-math-17k
+hf download Qwen/Qwen3-4B --local-dir /workspace/Qwen3-4B
 
-cd /root/Relax && export EXP_DIR=/root
+cd /root/Relax && export EXP_DIR=/workspace
 bash scripts/training/text/run-qwen3-4B-8xgpu.sh
 ```
 
@@ -186,10 +185,10 @@ bash scripts/training/text/run-qwen3-4B-8xgpu.sh
 
 ```bash
 hf download --repo-type dataset lmms-lab/multimodal-open-r1-8k-verified \
-  --local-dir /root/multimodal-open-r1-8k-verified
-hf download Qwen/Qwen3-VL-4B-Instruct --local-dir /root/Qwen3-VL-4B-Instruct
+  --local-dir /workspace/multimodal-open-r1-8k-verified
+hf download Qwen/Qwen3-VL-4B-Instruct --local-dir /workspace/Qwen3-VL-4B-Instruct
 
-cd /root/Relax && export EXP_DIR=/root
+cd /root/Relax && export EXP_DIR=/workspace
 bash scripts/training/multimodal/run-qwen3-vl-4B-8xgpu.sh
 ```
 
@@ -198,10 +197,10 @@ bash scripts/training/multimodal/run-qwen3-vl-4B-8xgpu.sh
 在 [`AVQA-R1-6K`](https://huggingface.co/datasets/harryhsing/AVQA-R1-6K) 上使用 GRPO 训练 Qwen3-Omni-30B-A3B，奖励采用多选题匹配。
 
 ```bash
-hf download --repo-type dataset harryhsing/AVQA-R1-6K --local-dir /root/AVQA-R1-6K
-hf download Qwen/Qwen3-Omni-30B-A3B-Instruct --local-dir /root/Qwen3-Omni-30B-A3B-Instruct
+hf download --repo-type dataset harryhsing/AVQA-R1-6K --local-dir /workspace/AVQA-R1-6K
+hf download Qwen/Qwen3-Omni-30B-A3B-Instruct --local-dir /workspace/Qwen3-Omni-30B-A3B-Instruct
 
-cd /root/Relax && export EXP_DIR=/root
+cd /root/Relax && export EXP_DIR=/workspace
 bash -x scripts/entrypoint/spmd-multinode.sh \
   scripts/training/multimodal/run-qwen3-30B-A3B-omni-16xgpu.sh
 ```
