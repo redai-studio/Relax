@@ -10,7 +10,20 @@ import torch
 import torch.distributed as dist
 
 
-QWEN_PLE_TABLE_PATTERN = r"(?:^|\.)(?:per_layer_embedding\.ple_embedding\.ngram_embedding|ple\.ple_embedding)\.weight$"
+# FSDP Turbo owns a replicated table. Only the other two layouts have a
+# Megatron Bridge mapping that can assemble HF shards from local rows.
+_TP_TABLE = r"per_layer_embedding\.ple_embedding\.ngram_embedding"
+_EP_TABLE = r"ple\.ple_embedding"
+_FSDP_TABLE = r"ple\.ple_embedding\.ngram_embedding"
+QWEN_PLE_TABLE_PATTERN = rf"(?:^|\.)(?:{_TP_TABLE}|{_EP_TABLE}|{_FSDP_TABLE})\.weight$"
+
+
+def is_mindspeed_ple_table(name: str) -> bool:
+    return re.search(rf"(?:^|\.){_EP_TABLE}\.weight$", name) is not None
+
+
+def is_bridge_ple_table(name: str) -> bool:
+    return re.search(rf"(?:^|\.)(?:{_TP_TABLE}|{_EP_TABLE})\.weight$", name) is not None
 
 
 def is_qwen_ple_table(name: str) -> bool:

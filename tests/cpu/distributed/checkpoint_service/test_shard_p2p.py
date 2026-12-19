@@ -2161,6 +2161,8 @@ def test_gpu_fallback_exports_ple_via_iter_ple_shards_without_full_tp_gather(mon
         _FallbackPlanItem(info=_mk_info(ple_name, t_ple), owner_ranks=(0,), is_tp_sharded=True),
         _FallbackPlanItem(info=_mk_info(norm1_name, t_norm1), owner_ranks=(0,), is_tp_sharded=False),
     ]
+    row_group = "tp" if "per_layer_embedding" in ple_name else "ep"
+    assert src.required_fallback_group_kinds == {"pp", row_group}
 
     chunks = list(
         src.iter_fallback_hf_chunks_gpu(

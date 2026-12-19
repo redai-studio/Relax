@@ -47,7 +47,7 @@ from .expert_gather import Bf16ExpertGather, PackedExpertGather, bucket_expert_p
 from .expert_layout import DirectExpertLayout
 from .expert_routing import ExpertLayout, ExpertRouter
 from .hf_weight_iterator_base import HfWeightIteratorBase
-from .qwen_ple_filter import is_qwen_ple_table
+from .qwen_ple_filter import is_bridge_ple_table
 
 
 logger = get_logger(__name__)
@@ -573,14 +573,14 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
                         [
                             (info, param)
                             for info, param in zip(bucket_infos, params, strict=True)
-                            if not is_qwen_ple_table(info.name)
+                            if not is_bridge_ple_table(info.name)
                         ],
                         gdn_split_sizes=self._gdn_split_sizes,
                     )
                 )
                 t_gather_total += time.monotonic() - t_g0
             for info, param in zip(bucket_infos, params, strict=True):
-                if is_qwen_ple_table(info.name):
+                if is_bridge_ple_table(info.name):
                     # Bridge's PLE mapping assembles one HF shard per TP collective.
                     # A full TP gather here would materialize the entire n-gram
                     # table (and convert() would retain all its shard views).
