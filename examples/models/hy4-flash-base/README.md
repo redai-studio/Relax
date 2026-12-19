@@ -55,6 +55,18 @@ bash scripts/entrypoint/ray-job.sh "$SCRIPT" relax
 ```bash
 export EXP_NAME=hy4-packed-run1
 export TRAIN_FILE=multimodal.jsonl
+bash scripts/entrypoint/ray-job.sh scripts/training/sft/run-hy4-multimodal-256k-peak.sh
+```
+
+高显存脚本内置 4 节点、每节点 8 卡、节点内 EP8 和 SM10x 镜像下的性能配置。默认 GBS 800，运行 7 步，取后 5 步统计。启用 FA4、DeepEP v2（96 SM）、专家 LPT、节点内 Engram、门值及分发缓存，使用 12 个预取线程、3 个在途批次、间隔 10 步的手动回收和节点本地审计。要求每组有独立的节点内 NVLink 通信域，所有节点可见相同的基座和数据。
+
+首次未提供 `RELAX_HY4_EXPERT_LOADS` 时，先用独立实验运行 1 步，不存断点。按层汇总 CP16 的路由量，写到共享目录 `$SAVE_DIR/$EXP_NAME-calibration/loads.json`。校准成功后从原始 HF 权重重新启动，校准不计入步数或 MFU。已有同一基座和领域的统计时，设置该变量即可跳过校准。选用唯一实验名，所有节点的本地审计路径默认为 `/tmp/$EXP_NAME-trace`。
+
+实际打包数量、吞吐和峰值显存取决于文档长度、图片分布及路由负载。遇到很长的单篇文档时，建议设置 `HY4_OVERLAP_GRAD_REDUCE=0`，并先检查单步显存与梯度同步。显存不足或需要手工选择优化项时使用以下脚本。
+
+```bash
+export EXP_NAME=hy4-packed-run2
+export TRAIN_FILE=multimodal.jsonl
 export GLOBAL_BATCH_SIZE=800 NUM_ROLLOUT=7
 export RELAX_HY4_FA4=1  # 仅用于带独立 FA4 的 Relax SM10x 镜像
 # 单节点内 EP8 且具备 DeepEP v2 时可额外设置

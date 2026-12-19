@@ -70,6 +70,8 @@ env["env_vars"]["RELAX_HY4_FA4"] = os.environ.get("RELAX_HY4_FA4", "0")
 for key in ("RELAX_HY4_FAST_ROUTER", "RELAX_FUSED_LOGPROB_ENTROPY", "RELAX_HY4_CACHE_GATE",
             "RELAX_HY4_CACHE_DISPATCH", "RELAX_HY4_LOCAL_ENGRAM", "RELAX_HY4_DEEPEP_SMS"):
     env["env_vars"][key] = os.environ.get(key, "0")
+if os.environ.get("RELAX_HY4_RECORD_ROUTES"):
+    env["env_vars"]["RELAX_HY4_RECORD_ROUTES"] = os.environ["RELAX_HY4_RECORD_ROUTES"]
 if os.environ.get("RELAX_HY4_EXPERT_LOADS"):
     env["env_vars"]["RELAX_HY4_EXPERT_LOADS"] = os.environ["RELAX_HY4_EXPERT_LOADS"]
 if os.environ.get("RELAX_HY4_DEEPEP") == "1":
@@ -108,7 +110,6 @@ PERF_ARGS=(
     --recompute-granularity full
     --recompute-method uniform
     --recompute-num-layers 1
-    --overlap-grad-reduce
     --use-distributed-optimizer
     --accumulate-allreduce-grads-in-fp32
     --attention-softmax-in-fp32
@@ -117,6 +118,9 @@ PERF_ARGS=(
     --colocate
     --no-offload-train
 )
+if [[ "${HY4_OVERLAP_GRAD_REDUCE:-1}" == 1 ]]; then
+    PERF_ARGS+=(--overlap-grad-reduce)
+fi
 OPTIMIZER_ARGS=(
         --optimizer adam
         --lr 5e-6

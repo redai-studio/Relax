@@ -308,7 +308,9 @@ class Stage(nn.Module):
                 ):
                     raise ValueError("Invalid HY4 DeepEP SM count")
                 buffer = get_elastic_buffer(self.ep, 17408, 1536, 16)
-        for layer in self.model.layers.values():
+        profile = Envs.RELAX_HY4_RECORD_ROUTES if self.training else ""
+        routes = {}
+        for key, layer in self.model.layers.items():
             if recompute and self.training:
                 # Reentrant checkpointing keeps the first pass free of autograd
                 # hooks. It requires a differentiable input and backward().
@@ -334,8 +336,16 @@ class Stage(nn.Module):
                         use_reentrant=replay is not None,
                         preserve_rng_state=replay is None,
                     )
+                if profile and replay is not None and "ids" in replay:
+                    routes[key] = replay["ids"]
             else:
                 x = layer(x, ids, pos, lengths, coordinates, packing)
+        if profile:
+            from .route_profile import write_counts
+
+            if not routes or restore is None:
+                raise ValueError("HY4 calibration requires packed CP and route replay")
+            write_counts(profile, routes, restore[-1], self.cfg.n_routed_experts)
         if not hasattr(self, "lm_head"):
             return x.reshape(len(ids), 1, -1).clone()
         collapsed, _ = self.model.hc_head(x)

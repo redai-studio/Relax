@@ -463,3 +463,19 @@ def test_cp_lpt_audit_creates_node_local_directory(tmp_path, monkeypatch):
     rows = [json.loads(line) for line in (root / "1-1.jsonl").read_text().splitlines()]
     assert len(rows) == 2 and rows[0] == rows[1]
     assert rows[0]["docs"] == [1, 2] and rows[0]["local_tokens"] == 7 and rows[0]["physical"] == 16
+
+
+def test_route_profile_counts_physical_assignments_and_rejects_missing_peer(tmp_path, monkeypatch):
+    from relax.models.hy_v4_flash.route_profile import aggregate, write_counts
+
+    cp = SimpleNamespace(rank=lambda: 0)
+    monkeypatch.setattr(dist, "all_reduce", lambda x, group: x.mul_(2))
+    ids = torch.arange(16)[None]
+    for first, stop in [(1, 21), (21, 42)]:
+        write_counts(str(tmp_path), {str(i): ids for i in range(first, stop)}, cp, 512)
+    result = aggregate(tmp_path)
+    assert len(result) == 41
+    assert all(row == [2] * 16 + [0] * 496 for row in result.values())
+    write_counts(str(tmp_path), {str(i): ids for i in range(1, 21)}, cp, 512)
+    with pytest.raises(ValueError, match="disagree"):
+        aggregate(tmp_path)

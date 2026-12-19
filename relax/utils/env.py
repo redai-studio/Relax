@@ -219,6 +219,7 @@ class Envs(metaclass=_EnvsMeta):
     # Hy4 SFT performance options
     RELAX_HY4_FUSED_STREAMS = EnvProperty("RELAX_HY4_FUSED_STREAMS", bool, False)
     RELAX_HY4_FAST_ROUTER = EnvProperty("RELAX_HY4_FAST_ROUTER", bool, False)
+    RELAX_HY4_RECORD_ROUTES = EnvProperty("RELAX_HY4_RECORD_ROUTES", str, "")
     RELAX_HY4_EXPERT_LOADS = EnvProperty("RELAX_HY4_EXPERT_LOADS", str, "")
     RELAX_HY4_DEEPEP = EnvProperty("RELAX_HY4_DEEPEP", bool, False)
     RELAX_HY4_FA4 = EnvProperty("RELAX_HY4_FA4", bool, False)
