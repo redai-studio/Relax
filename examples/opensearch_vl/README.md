@@ -14,6 +14,7 @@
 | Qwen3.5-35B-A3B（冻结ViT） | [run-qwen3.5-35B-A3B-freeze-vit-8xgpu.sh](scripts/run-qwen3.5-35B-A3B-freeze-vit-8xgpu.sh) |
 | Qwen3.6-27B                | [run-qwen3.6-27B-8xgpu.sh](scripts/run-qwen3.6-27B-8xgpu.sh)                               |
 | [MiniMax-M3.1-Flash][m3]   | [run-minimax-m3.1-flash-64xgpu.sh](scripts/run-minimax-m3.1-flash-64xgpu.sh)（仅 SFT）     |
+| Hy4-flash-base             | [run-hy4-flash-base-32xgpu.sh](scripts/run-hy4-flash-base-32xgpu.sh)                       |
 | MiMo-V2.6-Pro              | [run-mimo-v2.6-pro-128xgpu.sh](scripts/run-mimo-v2.6-pro-128xgpu.sh)（仅 SFT）             |
 
 Qwen3.5-35B-A3B当前验证通过的配置冻结视觉主干，继续训练merger和语言部分；原全参配置出现视觉退化，详见[实验结果与修复对照](results/qwen3.5-35b-a3b.md)。
@@ -63,6 +64,29 @@ bash scripts/entrypoint/ray-job.sh "$SCRIPT" relax
 ```
 
 模型脚本会先审计数据，再进行完整轨迹 SFT。并行度、重算和 batch 参数可通过脚本支持的环境变量设置。默认每 200 步及最后一步保存 checkpoint，保留最近一份 native 和 HF 导出；最终 HF 权重位于 `${SAVE_DIR}/${EXP_NAME}/final-hf-<step>`。
+
+### Hy4-flash-base
+
+使用 32 张 GPU 的 Ray 集群。以下命令从第 1 步的固定切分生成独立目录，仅缩短训练集的系统提示，保留原始图片、工具轨迹和验证集。100 步短测冻结视觉塔、合并层、Engram 查表和稀疏索引器，使用原生角色格式。权重断点不含优化器，导出时需要同一份基座。
+
+```bash
+export SCRIPT=examples/opensearch_vl/scripts/run-hy4-flash-base-32xgpu.sh
+export HF_CHECKPOINT="${MODEL_DIR}/Hy4-flash-base"
+export EXP_NAME=hy4-opensearch-100
+export TRAIN_STEPS=100 GLOBAL_BATCH_SIZE=32 SEQ_LENGTH=32768
+export HY4_WEIGHTS_ONLY=1 LEARNING_RATE=5e-6 EVAL_INTERVAL=100 SAVE_INTERVAL=100
+export HY4_DATA_DIR="${DATA_DIR}/hy4"
+python3 examples/opensearch_vl/tools/prepare_hy4.py \
+  "${DATA_DIR}/opensearch_vl/32k" "${HY4_DATA_DIR}/opensearch_vl/32k"
+DATA_DIR="$HY4_DATA_DIR" bash scripts/entrypoint/ray-job.sh "$SCRIPT" relax
+python3 -m relax.models.hy_v4_flash.export --native-template --workers 4 \
+  --checkpoint "${SAVE_DIR}/${EXP_NAME}/iter_0000099" --base "$HF_CHECKPOINT" \
+  --output "${SAVE_DIR}/${EXP_NAME}/hy4-hf-final"
+```
+
+评测时两组都使用 HY4 基座原生模板，按训练实际使用的数据准备去重索引。使用支持 HY4 图像处理器及生成接口的服务。该脚本默认关闭请求重试。
+
+训练日志中的 `perf/mfu/actor_train` 使用训练计时，`perf/mfu/step` 使用包括取数等待的步时。两者都是比例值。估算按文档分别计算滑窗和分组稀疏注意力，只计激活的专家及实际投影行数。冻结的视觉塔、合并层和索引器只计前向。忽略填充、重算、通信、查表和逐元素操作。跨步统计按对应的耗时加权。
 
 ### MiMo-V2.6-Pro
 

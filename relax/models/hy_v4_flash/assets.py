@@ -10,6 +10,7 @@ from uuid import uuid4
 
 
 MODEL_TYPES = ("hy_v4_flash",)
+FLOPS_ESTIMATOR = ("hy_v4_flash", "flops")
 DATA_ADAPTER_MODULE = "relax.models.hy_v4_flash.images"
 RECORD = "hy4_frozen_base.json"
 CHECKPOINT_BASE_REQUIREMENTS = {RECORD: "the original Hy4-flash-base checkpoint"}
