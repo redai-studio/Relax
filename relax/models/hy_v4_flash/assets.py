@@ -25,26 +25,44 @@ def check_base(directory: Path, base: Path, *, record: bool = False) -> None:
     index = base / "model.safetensors.index.json"
     mapping = json.loads(index.read_text())["weight_map"]
     files = sorted({value for key, value in mapping.items() if frozen(key)})
+    path_record = directory / RECORD
+    saved = json.loads(path_record.read_text()) if path_record.is_file() else None
+    legacy = saved is not None and "schema" not in saved
     stats = []
     for name in files:
         path = (base / name).resolve()
         if not path.is_relative_to(base.resolve()):
             raise ValueError("Unsafe frozen checkpoint path")
         stat = path.stat()
-        stats.append([name, stat.st_size, stat.st_mtime_ns])
+        if legacy:
+            # Existing records have no header digest. Do not silently rebind them.
+            stats.append([name, stat.st_size, stat.st_mtime_ns])
+            continue
+        # Layout identity, independent of the mtime of a staged copy. Avoid
+        # streaming hundreds of GiB on each rank at checkpoint time.
+        with path.open("rb") as source:
+            prefix = source.read(8)
+            size = int.from_bytes(prefix, "little")
+            if not 0 < size <= min(stat.st_size - 8, 100_000_000):
+                raise ValueError(f"Invalid Hy4 shard header: {name}")
+            header = source.read(size)
+            if len(header) != size:
+                raise ValueError(f"Incomplete Hy4 shard header: {name}")
+        stats.append([name, stat.st_size, hashlib.sha256(prefix + header).hexdigest()])
     identity = {
         name: hashlib.sha256((base / name).read_bytes()).hexdigest()
         for name in ("config.json", index.name, "tokenizer.json", "tokenizer_config.json", "chat_template.jinja")
     }
     identity["frozen_shards"] = hashlib.sha256(json.dumps(stats).encode()).hexdigest()
-    path = directory / RECORD
-    if path.is_file():
-        if json.loads(path.read_text()) != identity:
+    if not legacy:
+        identity["schema"] = "safetensors-header-v2"
+    if saved is not None:
+        if saved != identity:
             raise ValueError("Frozen Hy4 base differs from the training checkpoint")
     elif record:
         directory.mkdir(parents=True, exist_ok=True)
         tmp = directory / f".{RECORD}.{uuid4().hex}"
         tmp.write_text(json.dumps(identity, sort_keys=True))
-        tmp.replace(path)
+        tmp.replace(path_record)
     else:
         raise ValueError("Missing Hy4 frozen base identity")

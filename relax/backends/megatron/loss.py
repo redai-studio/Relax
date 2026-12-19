@@ -588,6 +588,33 @@ def get_log_probs_and_entropy(
             topk_k=resolved_topk_k,
             lm_head_forward=lm_head_forward,
         )
+    elif (
+        lm_head_forward is not None
+        and Envs.RELAX_HY4_PACKED_HEAD
+        and is_sft_mode(args)
+        and gather_topk_token_ids is None
+        and selective_logit_rows is None
+    ):
+        # Shift labels and resolve CP/padding within each document first.
+        # Only the pointwise head and CE may be tiled across documents.
+        pairs = list(responses)
+        sizes = [hidden.size(0) for hidden, _ in pairs]
+        if any(size != target.numel() for size, (_, target) in zip(sizes, pairs, strict=True)):
+            raise ValueError("Misaligned targets in packed HY4 head")
+        if pairs:
+            record_head_rows("lm", sum(sizes))
+            scores = _chunked_sft_log_probs(
+                torch.cat([hidden for hidden, _ in pairs]),
+                torch.cat([target for _, target in pairs]),
+                args=args,
+                lm_head_forward=lm_head_forward,
+                tp_group=tp_group,
+                chunk_size=sft_chunk_size,
+                unfused_wgrad=unfused_wgrad,
+            )
+            res = {"log_probs": list(scores.split(sizes))}
+        else:
+            res = {"log_probs": []}
     elif lm_head_forward is not None:
         res = {"log_probs": []}
         if gather_topk_token_ids is not None:

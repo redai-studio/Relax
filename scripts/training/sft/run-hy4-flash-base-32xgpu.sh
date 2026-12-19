@@ -53,6 +53,9 @@ SFT_ARGS=(
     --per-rank-fetch
 )
 if [[ "${HY4_OPENSEARCH_VL:-0}" == 1 ]]; then
+    if [[ "${HY4_WEIGHTS_ONLY:-0}" == 1 ]]; then
+        CKPT_ARGS+=(--no-save-optim)
+    fi
     test -s "${DATA_DIR}/val.jsonl" || { echo "Missing OpenSearch-VL validation split" >&2; exit 1; }
     RUNTIME_ENV_JSON="$(python3 - <<'PYENV'
 import json, os
@@ -66,6 +69,8 @@ PYENV
         --sft-logits-chunk-size 1024
         --recompute-loss-function
         --tool-key tools
+        --apply-chat-template-kwargs '{"preserve_thinking":true,"hy4_opensearch_vl":true}'
+        --seed 42
         --multimodal-keys '{"image":"images"}'
         --image-max-token-num 256
         --image-min-token-num 1
@@ -106,6 +111,20 @@ OPTIMIZER_ARGS=(
     --adam-eps 1e-8
     --clip-grad 1.0
 )
+if [[ "${HY4_OPENSEARCH_VL:-0}" == 1 ]]; then
+    OPTIMIZER_ARGS=(
+        --optimizer adam
+        --lr "${LEARNING_RATE:-5e-6}"
+        --min-lr 0
+        --lr-decay-style cosine
+        --lr-warmup-fraction 0.1
+        --weight-decay 0
+        --adam-beta1 0.9
+        --adam-beta2 0.999
+        --adam-eps 1e-8
+        --clip-grad 1.0
+    )
+fi
 METRICS_ARGS=(
     --use-clearml
     --use-metrics-service

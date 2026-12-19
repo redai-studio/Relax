@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Megatron provider for packed, text-only Hy4 SFT."""
+"""Megatron provider for packed, multimodal Hy4 SFT."""
 
 from dataclasses import dataclass
 from functools import partial
@@ -33,7 +33,8 @@ class Hy4Model(MegatronModule):
         self.post_process = stop == config.num_layers
         self.input_tensor = None
         self.ep = ps.get_expert_model_parallel_group()
-        self.dp = ps.get_data_parallel_group()
+        self.dp = ps.get_data_parallel_group(with_context_parallel=True)
+        self.cp = ps.get_context_parallel_group()
         self.edp = ps.get_expert_data_parallel_group()
         # No global FP32 initialization or full expert copies during construction.
         with torch.device("meta"):
@@ -44,7 +45,7 @@ class Hy4Model(MegatronModule):
                 fp32 = (
                     name.startswith("hc_")
                     or name in ("learnable_sink_param", "intra_group_ape")
-                    or path.endswith((".key_norm", ".key_gate_projection", ".key_value_projection"))
+                    or path.endswith((".key_gate_projection", ".key_value_projection"))
                 )
                 dtype = torch.float32 if fp32 else config.params_dtype
                 value = torch.nn.Parameter(torch.empty_like(param, device=device, dtype=dtype), param.requires_grad)
@@ -75,19 +76,33 @@ class Hy4Model(MegatronModule):
         self.input_tensor = input_tensor[0] if isinstance(input_tensor, list) else input_tensor
 
     def forward(self, input_ids: Tensor, packed_seq_params: Any = None, **kwargs: Any) -> Tensor:
-        if packed_seq_params is None:
+        from .doc_cp import local_inputs
+
+        layout = kwargs.get("image_layout", ())
+        pixels = kwargs.get("pixel_values")
+        restore = None
+        if self.cp is not None and self.cp.size() > 1:
+            input_ids, lengths, layout, pixels, restore = local_inputs(
+                input_ids, packed_seq_params, layout, pixels, self.cp, self.pre_process
+            )
+        elif packed_seq_params is None:
             lengths = (input_ids.numel(),)
         else:
             cu = packed_seq_params.cu_seqlens_q_padded_cpu
             lengths = tuple(b - a for a, b in zip(cu, cu[1:], strict=False))
-        layout = kwargs.get("image_layout", ())
         features = None
         if self.pre_process and layout:
-            if not self.frozen_vision or kwargs.get("pixel_values") is None:
+            if not self.frozen_vision or pixels is None:
                 raise ValueError("HY4 vision tower and pixels are required for image prompts")
-            features = self.frozen_vision[0](kwargs["pixel_values"], layout)
+            features = self.frozen_vision[0](pixels, layout)
         return self.stage(
-            input_ids, lengths, self.input_tensor, self.config.recompute_granularity == "full", layout, features
+            input_ids,
+            lengths,
+            self.input_tensor,
+            self.config.recompute_granularity == "full",
+            layout,
+            features,
+            restore,
         )
 
     def sharded_state_dict(self, prefix: str = "", sharded_offsets: tuple = (), metadata: dict | None = None) -> dict:
@@ -118,7 +133,20 @@ class Hy4Provider(GPTModelProvider):
         return ("pixel_values",) if self.relax_is_multimodal else ()
 
     def configure_runtime(self, args: Any) -> None:
-        self.relax_is_multimodal = bool(getattr(args, "multimodal_keys", None))
+        keys = getattr(args, "multimodal_keys", None) or {}
+        if set(keys) - {"image"}:
+            raise ValueError("HY4 SFT supports image inputs only")
+        self.relax_is_multimodal = "image" in keys
+        # _initialize_model_provider snapshots these fields before configure_runtime.
+        # Refresh all three together so train and forward_only use identical packing.
+        if getattr(args, "context_parallel_size", 1) > 1:
+            if getattr(args, "dynamic_context_parallel", False) or getattr(args, "allgather_cp", False):
+                raise ValueError("HY4 whole-document CP needs static zigzag loss")
+            args.global_packed_thd_cp = True
+            args.uses_unsplit_forward = True
+        args.is_vl_model = self.relax_is_multimodal
+        args.multimodal_input_packer_path = self.relax_multimodal_input_packer_path
+        args.first_stage_only_mm_fields = self.relax_first_stage_only_mm_fields
 
     @property
     def relax_checkpoint_base_check(self) -> partial:
@@ -127,12 +155,8 @@ class Hy4Provider(GPTModelProvider):
     def provide(
         self, pre_process: bool | None = None, post_process: bool | None = None, vp_stage: int | None = None
     ) -> Hy4Model:
-        if (
-            self.tensor_model_parallel_size != 1
-            or self.context_parallel_size != 1
-            or self.expert_tensor_parallel_size != 1
-        ):
-            raise ValueError("Hy4 SFT requires TP=CP=ETP=1")
+        if self.tensor_model_parallel_size != 1 or self.expert_tensor_parallel_size != 1:
+            raise ValueError("Hy4 SFT requires TP=ETP=1")
         if self.params_dtype != torch.bfloat16 or self.fp8 or self.fp16:
             raise ValueError("Hy4 requires BF16 training")
         if self.num_layers_in_first_pipeline_stage or self.num_layers_in_last_pipeline_stage:

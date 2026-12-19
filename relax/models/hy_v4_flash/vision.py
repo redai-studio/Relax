@@ -56,22 +56,26 @@ class VisionTower(nn.Module):
         p = self.cfg.patch_size
         conv = self.embeddings.patch_embedding
         patches = conv(pixels.to(conv.weight).reshape(-1, 3, p, p)).flatten(1)
-        grid = self.embeddings.position_embedding.weight[1:].T.reshape(1, -1, self.edge, self.edge).float()
+        positions = torch.arange(1, self.edge**2 + 1, device=patches.device)
+        grid = self.embeddings.position_embedding(positions).reshape(1, self.edge, self.edge, -1)
+        grid = grid.permute(0, 3, 1, 2).float()
         outputs = []
         offset = 0
         for spans in layout:
             for _, h, w in spans:
                 scale = ((h + 0.1) / self.edge, (w + 0.1) / self.edge)
                 pos = F.interpolate(grid, scale_factor=scale, mode=self.cfg.interpolate_mode, align_corners=False)
-                x = patches[offset : offset + h * w].unsqueeze(0) + pos.flatten(2).transpose(1, 2).to(patches.dtype)
+                x = patches[offset : offset + h * w].unsqueeze(0) + pos.permute(0, 2, 3, 1).reshape(1, h * w, -1).to(
+                    patches.dtype
+                )
                 offset += h * w
                 for block in self.layers:
                     x = block(x)
-                x = (
-                    F.rms_norm(x.float(), (x.shape[-1],), eps=self.cfg.rms_norm_eps).to(x.dtype)
-                    * self.perceive.norm.weight
-                )
-                merged = self.perceive.proj(x.transpose(1, 2).reshape(1, -1, h, w))
+                dtype = x.dtype
+                x = x.float()
+                x = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + self.cfg.rms_norm_eps)
+                x = self.perceive.norm.weight * x.to(dtype)
+                merged = self.perceive.proj(x.reshape(-1, h, w, x.shape[-1]).permute(0, 3, 1, 2))
                 newline = self.perceive.image_newline[None, :, None, None].expand(1, -1, h // 2, 1)
                 outputs.append(torch.cat((merged, newline), -1).flatten(2).squeeze(0).T)
         if offset != len(patches) or not outputs:

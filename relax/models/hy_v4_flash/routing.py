@@ -150,14 +150,48 @@ class Experts(nn.Module):
         for param in self.parameters():
             param.allreduce = False
 
-    def forward(self, x: Tensor, ids: Tensor, scores: Tensor) -> Tensor:
+    def forward(self, x: Tensor, ids: Tensor, scores: Tensor, replay: dict | None = None) -> Tensor:
         n = self.down_proj.size(0)
-        route = Dispatch(ids.flatten(), n, self.group)
-        order = route.local.argsort()
-        tokens = route.dispatch(x.repeat_interleave(ids.size(-1), 0))[order]
-        counts = torch.zeros(n, dtype=torch.int32, device=x.device)
-        counts.scatter_add_(0, route.local, torch.ones_like(route.local, dtype=torch.int32))
-        ends = counts.cumsum(0, dtype=torch.int32)
+        # The replay belongs to this layer and this microbatch only. Reuse integer
+        # routing metadata during recomputation, never activations or scores.
+        if replay is not None and "expert" in replay:
+            route, order, ends, counts = replay["expert"]
+        else:
+            route = Dispatch(ids.flatten(), n, self.group)
+            order = route.local.argsort()
+            counts = torch.zeros(n, dtype=torch.int32, device=x.device)
+            counts.scatter_add_(0, route.local, torch.ones_like(route.local, dtype=torch.int32))
+            ends = counts.cumsum(0, dtype=torch.int32)
+
+            if replay is not None:
+                replay["expert"] = route, order, ends, counts
+        from relax.utils.env import Envs
+
+        fast = (
+            Envs.RELAX_HY4_FUSED_MOE
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.size(-1) == 1536
+            and ids.size(-1) == 16
+            and scores.ndim == 2
+            and self.gate_up_proj.size(1) == 3072
+            and x.shape[0] > 0
+        )
+        if fast:
+            from .mix import Expand, Mix, Permute, Swi, inverse
+
+            if replay is not None and "permutations" in replay:
+                inv, inv2 = replay["permutations"]
+            else:
+                inv, inv2 = inverse(route.order), inverse(order)
+                if replay is not None:
+                    replay["permutations"] = inv, inv2
+            routed = Expand.apply(x, route.order, inv, ids.size(-1))
+            if hasattr(route, "send"):
+                routed = _Exchange.apply(routed, route.send, route.recv, route.group)
+            tokens = Permute.apply(routed, order, inv2)
+        else:
+            tokens = route.dispatch(x.repeat_interleave(ids.size(-1), 0))[order]
 
         def project(data: Tensor, weights: Tensor) -> Tensor:
             if data.is_cuda:
@@ -166,7 +200,19 @@ class Experts(nn.Module):
                 [F.linear(chunk, w) for chunk, w in zip(data.split(counts.tolist()), weights, strict=True)]
             )
 
-        gate, up = project(tokens, self.gate_up_proj).chunk(2, -1)
-        out = project(F.silu(gate.clamp(max=self.limit)) * up.clamp(-self.limit, self.limit), self.down_proj)
-        out = route.combine(torch.empty_like(out).index_copy_(0, order, out)).view(*ids.shape, -1)
+        if tokens.size(0) == 0:
+            # Keep both all-to-alls and both parameter gradient hooks live on an empty owner.
+            anchor = (self.gate_up_proj[0, 0, 0] + self.down_proj[0, 0, 0]) * 0.0
+            out = tokens + anchor
+        elif fast:
+            out = project(Swi.apply(project(tokens, self.gate_up_proj), self.limit), self.down_proj)
+        else:
+            gate, up = project(tokens, self.gate_up_proj).chunk(2, -1)
+            out = project(F.silu(gate.clamp(max=self.limit)) * up.clamp(-self.limit, self.limit), self.down_proj)
+        if fast:
+            values = Permute.apply(out, inv2, order)
+            if hasattr(route, "send"):
+                values = _Exchange.apply(values, route.recv, route.send, route.group)
+            return Mix.apply(values, scores.contiguous(), inv)
+        out = route.combine(torch.empty_like(out).index_copy_(0, order, out)).view(*ids.shape, x.size(-1))
         return (out.float() * scores[..., None]).sum(1).to(x.dtype)

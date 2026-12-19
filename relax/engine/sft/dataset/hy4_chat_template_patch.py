@@ -27,14 +27,75 @@ def try_patch_hy4_chat_template(
         return None
     header = "{{- assistant_token }}"
     end = "{%- set prev_ns.is_tool = false %}"
-    before, marker, tail = template.replace(roles, "set no_user_assistant_token = false").partition(header)
+    if any(m.reasoning_content for m in sample.messages if m.role == "assistant"):
+        raise ValueError("HY4 expects literal reasoning tags in content")
+    if kwargs.get("hy4_opensearch_vl"):
+        if any(m.tool_calls for m in sample.messages):
+            raise ValueError("OpenSearch-VL expects raw tool call text")
+        # The native template appends an EOS per reply. Respect a terminal
+        # delimiter already supplied in raw data and reject embedded stops.
+        terminal = "<｜hy_eos:opensource｜>"
+        for message in sample.messages:
+            if message.role != "assistant":
+                continue
+            content = message.content
+            if isinstance(content, list):
+                content = "".join(part.get("text", "") for part in content)
+            if terminal in content.removesuffix(terminal):
+                raise ValueError("Unexpected HY4 EOS inside an OpenSearch-VL reply")
+        # Retain the native base prompt. Insert an assistant boundary only
+        # during tokenization to prevent a BPE merge into the first target.
+        template = template.replace("set no_user_assistant_token = false", roles)
+        header_token = "{{- '<｜hy_Assistant{}｜>'.format(HYTK) }}"
+        start = "{{- 'For function call returns,"
+        stop = "{%- set prev_ns = namespace("
+        pre, mark, body = template.partition(start)
+        _, finish, post = body.partition(stop)
+        if not mark or not finish:
+            raise ValueError("Unexpected HY4 tool instructions")
+        # OpenSearch uses JSON in raw XML tags, not structured HF tool calls.
+        template = (
+            pre
+            + '{{- \'Call a tool as <tool_call>{"name": "function_name", "arguments": {}}</tool_call>.\' }}'
+            + "{%- endif %}"
+            + stop
+            + post
+        )
+        begin = "{%- if message['role'] == 'tool' %}"
+        end_tool = "{%- if loop.last and message['role'] == 'assistant' %}"
+        pre, mark, body = template.partition(begin)
+        _, finish, post = body.partition(end_tool)
+        if not mark or not finish:
+            raise ValueError("Unexpected HY4 tool observation template")
+        template = (
+            pre
+            + begin
+            + "{{- '<tool_response>' + render_message(message) + '</tool_response>' }}"
+            + "{%- endif %}"
+            + end_tool
+            + post
+        )
+    else:
+        template = template.replace(roles, "set no_user_assistant_token = false")
+        header_token = header
+    before, marker, tail = template.partition(header)
     reply, close, rest = tail.partition(end)
     if not marker or not close or "{{- content + eos_token }}" not in reply:
         raise ValueError("Unrecognized Hy4 base response boundary")
     if any(m.role not in ("user", "system", "assistant", "tool") for m in sample.messages):
         raise ValueError("Unsupported HY4 conversation role")
+    if kwargs.get("hy4_opensearch_vl"):
+        reply = reply.replace(
+            "{{- content + eos_token }}",
+            "{{- content if content.endswith(eos_token) else content + eos_token }}",
+        )
     patched = (
-        "{%- set hy4_turn = namespace(i=0) -%}" + before + marker + "{%- set hy4_reply -%}" + reply + "{%- endset -%}"
+        "{%- set hy4_turn = namespace(i=0) -%}"
+        + before
+        + header_token
+        + "{%- set hy4_reply -%}"
+        + reply
+        + "{%- endset -%}"
         "{%- if _relax_hy4_learn[hy4_turn.i] -%}{%- generation -%}{{ hy4_reply }}{%- endgeneration -%}"
         "{%- else -%}{{ hy4_reply }}{%- endif -%}{%- set hy4_turn.i = hy4_turn.i + 1 -%}" + close + rest
     )

@@ -39,11 +39,11 @@ def inference_chat_kwargs(processor) -> dict[str, bool]:
 
 def preserve_history_template(processor) -> str:
     if type(processor).__name__ == "HYV4FlashProcessor":
-        # Apply the same native SFT role boundaries to base and exported models.
+        # Use the identical original HY4 base template on both sides.
         template = processor.chat_template.replace(
-            "set no_user_assistant_token = true", "set no_user_assistant_token = false"
+            "set no_user_assistant_token = false", "set no_user_assistant_token = true"
         )
-        if "set no_user_assistant_token = false" not in template:
+        if "set no_user_assistant_token = true" not in template:
             raise ValueError("HY4 evaluation requires the base chat template")
         processor.chat_template = processor.tokenizer.chat_template = template
         return template

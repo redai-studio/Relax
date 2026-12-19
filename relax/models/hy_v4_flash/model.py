@@ -3,6 +3,8 @@
 """Hy4-flash-base text decoder with global HF layer numbers on each pipeline
 stage."""
 
+from contextlib import nullcontext
+from itertools import accumulate
 from typing import Any
 
 import torch
@@ -10,6 +12,8 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint
+
+from relax.utils.env import Envs
 
 from .attention import Attention, Norm
 from .images import image_positions
@@ -74,12 +78,19 @@ class LatentMoE(nn.Module):
         self.experts = Experts(cfg, group)
         self.combine_output_norm = Norm(h, cfg.rms_norm_eps)
 
-    def forward(self, x: Tensor) -> Tensor:
+    def forward(self, x: Tensor, replay: dict | None = None) -> Tensor:
         scores = F.linear(x.float(), self.gate.weight.float()).sigmoid()
-        chosen = (scores + self.gate.e_score_correction_bias).topk(self.cfg.num_experts_per_tok, sorted=False).indices
+        if replay is not None and "ids" in replay:
+            chosen = replay["ids"]
+        else:
+            chosen = (
+                (scores + self.gate.e_score_correction_bias).topk(self.cfg.num_experts_per_tok, sorted=False).indices
+            )
+            if replay is not None:
+                replay["ids"] = chosen
         weights = scores.gather(1, chosen)
         weights = weights / (weights.sum(-1, keepdim=True) + 1e-20) * self.cfg.routed_scaling_factor
-        out = self.experts(self.routed_expert_down_proj(x), chosen, weights)
+        out = self.experts(self.routed_expert_down_proj(x), chosen, weights, replay)
         return self.combine_output_norm(self.routed_expert_up_proj(out) + self.shared_experts(x))
 
 
@@ -96,15 +107,23 @@ class Block(nn.Module):
         self.mlp = Dense(cfg) if cfg.mlp_layer_types[index] == "dense" else LatentMoE(cfg, ep)
 
     def forward(
-        self, x: Tensor, ids: Tensor, pos: Tensor, lengths: tuple[int, ...], coordinates: Tensor | None = None
+        self,
+        x: Tensor,
+        ids: Tensor,
+        pos: Tensor,
+        lengths: tuple[int, ...],
+        coordinates: Tensor | None = None,
+        packing=None,
+        replay=None,
     ) -> Tensor:
         if hasattr(self, "engram_layer"):
             x = x + self.engram_layer(x, ids, pos)
         a, post = self.hc_attn_layer(x)
-        a = self.self_attn(self.input_layernorm(a), lengths, coordinates)
+        a = self.self_attn(self.input_layernorm(a), lengths, coordinates, packing, replay)
         x = (x.float() + a[:, None].float() * post[..., None]).to(x.dtype)
         b, post = self.hc_mlp_layer(x)
-        b = self.mlp(self.post_attention_layernorm(b))
+        b = self.post_attention_layernorm(b)
+        b = self.mlp(b, replay) if isinstance(self.mlp, LatentMoE) else self.mlp(b)
         return (x.float() + b[:, None].float() * post[..., None]).to(x.dtype)
 
 
@@ -129,6 +148,8 @@ class Stage(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.model = nn.Module()
+        self.pack_attention = Envs.RELAX_HY4_FLASH
+        self.replay = Envs.RELAX_HY4_REPLAY
         if start == 0:
             self.model.embed_tokens = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
         self.model.layers = nn.ModuleDict({str(i): Block(cfg, i, ep, dp) for i in range(start, stop)})
@@ -145,6 +166,7 @@ class Stage(nn.Module):
         recompute: bool = False,
         image_layout: tuple = (),
         image_features: Tensor | None = None,
+        restore=None,
     ) -> Tensor:
         if ids.ndim != 2 or ids.size(0) != 1 or sum(lengths) != ids.numel() or any(n <= 0 for n in lengths):
             raise ValueError("Hy4 requires one packed row with complete, positive document lengths")
@@ -153,6 +175,15 @@ class Stage(nn.Module):
         coordinates = indices = None
         if image_layout:
             coordinates, indices = image_positions(lengths, image_layout, ids.device)
+        image_id = getattr(self.cfg, "image_token_id", None)
+        if image_id is not None:
+            # Check every PP stage, including batches where all image fields went missing.
+            expected = torch.zeros_like(ids, dtype=torch.bool)
+            if indices is not None:
+                expected.index_fill_(0, indices, True)
+            torch._assert_async(
+                (expected == ids.eq(image_id)).all(), "HY4 image placeholders disagree with the packed image layout"
+            )
         if hasattr(self.model, "embed_tokens"):
             embedded = self.model.embed_tokens(ids)
             if indices is not None:
@@ -164,14 +195,41 @@ class Stage(nn.Module):
             if incoming is None or incoming.shape != (len(ids), 1, self.cfg.hidden_size * self.cfg.hc_mult):
                 raise ValueError("Missing or malformed four-stream pipeline activation")
             x = incoming.view(len(ids), self.cfg.hc_mult, -1)
+        packing = None
+        if self.pack_attention and x.is_cuda:
+            cu = torch.tensor(list(accumulate(lengths, initial=0)), dtype=torch.int32, device=x.device)
+            packing = pos, cu, max(lengths)
         for layer in self.model.layers.values():
             if recompute and self.training:
-                x = checkpoint(layer, x, ids, pos, lengths, coordinates, use_reentrant=False)
+                # Reentrant checkpointing keeps the first pass free of autograd
+                # hooks. It requires a differentiable input and backward().
+                replay = {} if self.replay and packing is not None and x.requires_grad else None
+                # Whole-document CP can place a long document on a single rank.
+                # Stash only that rank's layer inputs on the host. Reentrant
+                # checkpoint recomputes inside backward, outside this context.
+                spill = restore is not None and replay is not None and len(ids) > 40960
+                with torch.autograd.graph.save_on_cpu(pin_memory=True) if spill else nullcontext():
+                    x = checkpoint(
+                        layer,
+                        x,
+                        ids,
+                        pos,
+                        lengths,
+                        coordinates,
+                        packing,
+                        replay,
+                        use_reentrant=replay is not None,
+                        preserve_rng_state=replay is None,
+                    )
             else:
-                x = layer(x, ids, pos, lengths, coordinates)
+                x = layer(x, ids, pos, lengths, coordinates, packing)
         if not hasattr(self, "lm_head"):
             return x.reshape(len(ids), 1, -1).clone()
         collapsed, _ = self.model.hc_head(x)
         hidden = self.model.norm(collapsed)
+        if restore is not None:
+            from .doc_cp import zigzag
+
+            hidden = zigzag(hidden, *restore)
         logits, _ = self.lm_head(hidden.unsqueeze(1))
         return logits.transpose(0, 1).contiguous()

@@ -182,8 +182,8 @@ def main() -> None:
         base_url=os.environ["AGENT_BASE_URL"],
         api_key=os.environ.get("AGENT_API_KEY", "EMPTY"),
         http_client=httpx.Client(trust_env=False),
-        timeout=600,
-        max_retries=2,
+        timeout=float(os.environ.get("VSTAR_REQUEST_TIMEOUT", "600")),
+        max_retries=int(os.environ.get("VSTAR_MAX_RETRIES", "2")),
     )
     runner = HTTPRunner(args.processor, client, os.environ["AGENT_MODEL"])
     factor = int(runner.processor.image_processor.patch_size) * int(runner.processor.image_processor.merge_size)

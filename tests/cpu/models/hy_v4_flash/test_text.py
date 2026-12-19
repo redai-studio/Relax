@@ -132,7 +132,10 @@ def _distributed(rank: int, init: str) -> None:
         expected = ref(x, ids, scores)
         actual = shard(x, ids, scores)
         torch.testing.assert_close(actual, expected)
-        torch.testing.assert_close(torch.autograd.grad(actual.sum(), x)[0], torch.autograd.grad(expected.sum(), x)[0])
+        dx, gate, down = torch.autograd.grad(actual.sum(), (x, shard.gate_up_proj, shard.down_proj))
+        torch.testing.assert_close(dx, torch.autograd.grad(expected.sum(), x)[0])
+        if rank == 1:
+            assert torch.count_nonzero(gate) == torch.count_nonzero(down) == 0
         full, owner = Engram(config(), 2, None), Engram(config(), 2, dist.group.WORLD)
         owner.load_state_dict(full.state_dict())
         table = torch.randn(36, 2)
@@ -150,7 +153,8 @@ def test_two_rank_lookup_and_expert_gradients(tmp_path: Path) -> None:
     mp.spawn(_distributed, args=((tmp_path / "dist").as_uri(),), nprocs=2)
 
 
-def test_export_restores_frozen_rows_and_rejects_different_base(tmp_path: Path) -> None:
+@pytest.mark.parametrize("prefix", ["stage.", "model.module.module.stage."])
+def test_export_restores_frozen_rows_and_rejects_different_base(tmp_path: Path, prefix: str) -> None:
     import json
 
     import torch.distributed.checkpoint as dcp
@@ -172,8 +176,11 @@ def test_export_restores_frozen_rows_and_rejects_different_base(tmp_path: Path) 
     )
     trained = torch.randn_like(original[key])
     ckpt = tmp_path / "iter"
-    dcp.save({"stage." + key: trained}, checkpoint_id=ckpt, no_dist=True)
+    dcp.save({prefix + key: trained}, checkpoint_id=ckpt, no_dist=True)
     check_base(ckpt, base, record=True)
+    import os
+
+    os.utime(base / "base.safetensors", (1, 1))
     export(ckpt, base, tmp_path / "out")
     result = load_file(tmp_path / "out/base.safetensors")
     torch.testing.assert_close(result, {**original, key: trained})
@@ -220,6 +227,8 @@ def test_hy4_base_assistant_mask() -> None:
     )
     ids, mask = render_with_loss_mask(sample, tokenizer=tok)
     assert ids[mask.bool()].tolist() == [2, 4]
+    with pytest.raises(ValueError, match="masking reasoning"):
+        render_with_loss_mask(sample, tokenizer=tok, mask_reasoning=True)
 
 
 def test_legacy_indexed_rope():

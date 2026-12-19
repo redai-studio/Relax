@@ -285,7 +285,9 @@ def test_hy4_shared_template_and_image_budget(benchmark, monkeypatch):
     assert not benchmark.inference_chat_kwargs(processor)
     patched = benchmark.preserve_history_template(processor)
     assert patched == processor.tokenizer.chat_template == benchmark.preserve_history_template(processor)
-    assert "no_user_assistant_token = false" in patched
+    assert "no_user_assistant_token = true" in patched
+    processor.chat_template = "{% set no_user_assistant_token = false %}"
+    assert benchmark.preserve_history_template(processor) == patched
     monkeypatch.syspath_prepend(str(TOOLS))
     from vstar_benchmark import display_image
 

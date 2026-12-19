@@ -1559,6 +1559,8 @@ def render_with_loss_mask(
         tokenizer=tokenizer,
         apply_chat_template_kwargs=apply_chat_template_kwargs,
     )
+    if mask_reasoning and patch_result.patch_name == "hy4_base":
+        raise ValueError("HY4 does not support masking reasoning separately")
     merged = patch_result.kwargs
     effective_template = patch_result.template
     # Effective template is the override if provided, else the tokenizer's

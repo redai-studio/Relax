@@ -216,6 +216,12 @@ class Envs(metaclass=_EnvsMeta):
     USER = EnvProperty("USER", str, None)
     LOGNAME = EnvProperty("LOGNAME", str, None)
 
+    # Hy4 SFT performance options
+    RELAX_HY4_PACKED_HEAD = EnvProperty("RELAX_HY4_PACKED_HEAD", bool, False)
+    RELAX_HY4_FUSED_MOE = EnvProperty("RELAX_HY4_FUSED_MOE", bool, False)
+    RELAX_HY4_FLASH = EnvProperty("RELAX_HY4_FLASH", bool, False)
+    RELAX_HY4_REPLAY = EnvProperty("RELAX_HY4_REPLAY", bool, False)
+
     # ------------- OPD / SGLang patches -------------
     RELAX_OPD_PER_POS_TOKEN_IDS = EnvProperty("RELAX_OPD_PER_POS_TOKEN_IDS", bool, False)
     RELAX_REPLAY_REFERENCES = EnvProperty("RELAX_REPLAY_REFERENCES", bool, False)
