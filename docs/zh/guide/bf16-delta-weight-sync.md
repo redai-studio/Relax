@@ -37,6 +37,7 @@ memory_weight_sync_config:
   sender_pipeline: true
   coalesce_delta_frames: true
   verify_every: 0
+  auto_select: true
 ```
 
 | 字段 | 默认值 | 说明 |
@@ -53,6 +54,7 @@ memory_weight_sync_config:
 | `sender_pipeline` | `true` | 重叠下一帧差分打包与上一帧接收端安装及 HTTP ACK。 |
 | `coalesce_delta_frames` | `true` | 将小分片增量合并打包为 `WireBucket` 帧。 |
 | `verify_every` | `0` | 大于 `0` 时每 N 步与原生全量重载结果做逐字节校验。 |
+| `auto_select` | `true` | 开启四步外层发布耗时自动校准选路（原生 SEED → PROBE_FULL → Delta PROBE_DELTA → 择快锁定；耗时相等选原生全量并在下一暂停窗口安全释放接收端通信组）。开启 `full_only`、`verify_every > 0` 或 `anchor_interval == 1` 时自动跳过。 |
 
 ## 适用范围与验收建议
 
