@@ -14,13 +14,16 @@
 #   export MODEL_DIR=<dir holding Qwen3.8-Flash-Next-48L-ple-1M-128E> \
 #          DATA_DIR=<dir holding dapo-math-17k.jsonl and aime-2024/> \
 #          SAVE_DIR=<persistent checkpoint root>
-#   bash scripts/training/text/run-qwen38-flash-next-48L-dapo-math-grpo-16xnpu-colocate.sh
+#   bash scripts/training/text/run-qwen38-flash-next-dapo-math-grpo-16xnpu-colocate.sh
 #
 # Optional:
 #   NPU_DEVICES       visible die list, default 0..15
 #   SGLANG_SOURCE     SGLang source tree to put first on PYTHONPATH; leave unset
 #                     in the built image, set to a checkout for local testing
 #   SAVE_CHECKPOINT=0 skip checkpoint writes for a smoke run
+#   NO_SAVE_OPTIM=1   omit optimizer state from new checkpoints
+#   LOAD_FROM=<dir>   load a Megatron checkpoint from this directory
+#   LOAD_OPTIM=0      skip optimizer restore for LOAD_FROM (default 1 restores it)
 #   NUM_ROLLOUT=2     keep the test short
 
 set -ex
@@ -114,9 +117,10 @@ if [ "${SAVE_CHECKPOINT:-1}" != "0" ]; then
     fi
 fi
 if [ -n "${LOAD_FROM:-}" ]; then
-    CKPT_ARGS+=(
-        --load "${LOAD_FROM}"
-    )
+    CKPT_ARGS+=(--load "${LOAD_FROM}")
+    if [ "${LOAD_OPTIM:-1}" = "0" ]; then
+        CKPT_ARGS+=(--no-load-optim)
+    fi
 fi
 
 ROLLOUT_ARGS=(
