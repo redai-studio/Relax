@@ -193,7 +193,8 @@ def single_rank_control(monkeypatch):
     monkeypatch.setattr(device_direct.dist, "broadcast_object_list", lambda *args, **kwargs: None)
 
 
-def test_dcs_ple_keeps_pending_fused_weights_across_shards(single_rank_control):
+@pytest.mark.parametrize("table_name", [QWEN_PLE_NAME, "module.module.decoder.layers.0.ple.ple_embedding.weight"])
+def test_dcs_ple_keeps_pending_fused_weights_across_shards(single_rank_control, table_name):
     pending = ("model.layers.0.mlp.experts.w1_weight", torch.ones(2))
     sent = []
 
@@ -212,7 +213,7 @@ def test_dcs_ple_keeps_pending_fused_weights_across_shards(single_rank_control):
         split_fused_weight_pairs, pair_key=lambda name: "pair" if name == pending[0] else None
     )
     converted, original = [pending], []
-    size = backend._update_weight_from_distributed(QWEN_PLE_NAME, torch.ones(2), converted, original, 8, True)
+    size = backend._update_weight_from_distributed(table_name, torch.ones(2), converted, original, 8, True)
     assert converted == [pending]
     assert size == 8
     assert sent == ["hf.ple.shard_0.weight", "hf.ple.shard_1.weight"]
@@ -574,6 +575,20 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
                     target.tensor_model_parallel = False
                 local = checkpoint_utils.chunk_param(Namespace(), QWEN_PLE_NAME, target, full)
                 torch.testing.assert_close(local, table[rank * 6 : (rank + 1) * 6])
+
+        # MindSpeed owns rows over EP, including when TP is one. Check both
+        # directions against the known table rather than just a round trip.
+        name = "module.decoder.layers.0.ple.ple_embedding.weight"
+        with (
+            patch.object(common.mpu, "get_tensor_model_parallel_world_size", lambda: 1),
+            patch.object(common.mpu, "get_expert_model_parallel_world_size", lambda: 2),
+            patch.object(common.mpu, "get_expert_model_parallel_rank", lambda: rank),
+            patch.object(common.mpu, "get_expert_model_parallel_group", lambda: dist.group.WORLD),
+        ):
+            rows = table[rank * 6 : (rank + 1) * 6].clone()
+            rows.tensor_model_parallel = False
+            torch.testing.assert_close(common.all_gather_param(Namespace(), name, rows), table)
+            torch.testing.assert_close(checkpoint_utils.chunk_param(Namespace(), name, rows, table), rows)
 
     finally:
         dist.destroy_process_group()

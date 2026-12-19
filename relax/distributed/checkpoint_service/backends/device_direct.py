@@ -1783,7 +1783,9 @@ class DeviceDirectBackend(CommBackend):
         Returns the synchronized updated buffer size in bytes on every rank in
         the PP stage.
         """
-        if self._use_bridge and name.endswith(".per_layer_embedding.ple_embedding.ngram_embedding.weight"):
+        from relax.backends.megatron.weight_update.qwen_ple_filter import is_bridge_ple_table
+
+        if self._use_bridge and is_bridge_ple_table(name):
             return self._update_ple_weight_from_distributed(
                 name,
                 param,
@@ -1860,7 +1862,7 @@ class DeviceDirectBackend(CommBackend):
         skip_rollout: bool = False,
         src_err_box: list[Exception | None] | None = None,
     ) -> int:
-        """Keep every TP rank in Bridge's shard collectives; only src sends."""
+        """Assemble shards on all row owners and send from the source."""
 
         def send_from_source(action: Callable[[], Any]) -> Any:
             return self._sync_pp_src_action(action, context=f"PLE update {name}")
@@ -1888,7 +1890,7 @@ class DeviceDirectBackend(CommBackend):
 
         export_hf = not actor_fwd_only and not self._lora_skip_rollout_base and not skip_rollout
         if export_hf and getattr(self.args, "use_megatron_fsdp", False):
-            # Bridge streams TP-local rows. Undo only DP sharding, once for both consumers.
+            # Bridge streams local rows. Undo only DP sharding, once for both consumers.
             local_rows = self._megatron.fsdp_gather_local_param(local_rows, name)
 
         if not rollout_only:
@@ -1908,7 +1910,7 @@ class DeviceDirectBackend(CommBackend):
             return flush_rollout_bucket()
 
         if export_hf:
-            # PLE mappings expect TP-local rows and perform an all-reduce per
+            # PLE mappings expect local rows and perform an all-reduce per
             # HF shard. Neither gather the full table nor filter non-src ranks.
             with closing(self._bridge_converter.iter_ple_shards(name, local_rows)) as shards:
                 for converted in shards:
@@ -2508,7 +2510,7 @@ class RolloutEngine:
         self._hicache_weight_namespace = None
         self._api_request_kwargs = {"headers": {"Authorization": f"Bearer {api_key}"}} if api_key else {}
         self._admin_request_kwargs = {"headers": admin_headers} if admin_headers else {}
-        if node_info.get("metadata", {}).get("weight_versioned_hicache"):
+        if (node_info.get("metadata") or {}).get("weight_versioned_hicache"):
             from relax.backends.sglang.hicache_weight_namespace import HiCacheWeightNamespace, load_hicache_admin_key
 
             admin_key = load_hicache_admin_key()

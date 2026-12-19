@@ -180,9 +180,9 @@ jobs:
           platform: linux/arm64
           build-args: |
             NO_PROXY=localhost,127.0.0.1,::1,mirrors.tuna.tsinghua.edu.cn
-            SOC_VERSION=ascend910_9362
-            SOC_VERSION_FOR_SGL_BUILD=Ascend910_9362
-          hash-key: ${{ hashFiles('docker/Dockerfile.npu', '.dockerignore', 'requirements.txt', 'docker/npu_patch/**', '.github/actions/prepare-image/action.yml') }}
+            SOC_VERSION=ascend910_9392
+            SOC_VERSION_FOR_SGL_BUILD=Ascend910_9392
+          hash-key: ${{ hashFiles('docker/Dockerfile.npu', '.dockerignore', 'requirements.txt', 'docker/npu_patch/**', 'docker/patch/sglang-router/**', 'docker/scripts/build_sglang_router.sh', '.github/actions/prepare-image/action.yml') }}
 
       - name: Acquire test devices
         id: devices
@@ -238,7 +238,8 @@ jobs:
           docker exec --env TRAINING_SCRIPT "$CI_CONTAINER_NAME" bash -eo pipefail -c '
             source /usr/local/Ascend/ascend-toolkit/set_env.sh
             source /usr/local/Ascend/nnal/atb/set_env.sh
-            source /usr/local/Ascend/cann-9.0.0/share/info/ascendnpu-ir/bin/set_env.sh
+            ASCEND_TOOLKIT_HOME="${ASCEND_TOOLKIT_HOME:-/usr/local/Ascend/ascend-toolkit/latest}"
+            source "${ASCEND_TOOLKIT_HOME}/share/info/ascendnpu-ir/bin/set_env.sh"
             export LD_LIBRARY_PATH=/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common:${LD_LIBRARY_PATH:-}
             npu-smi info
             python3 -c "import torch, torch_npu; assert torch.npu.device_count() == 4, torch.npu.device_count()"
