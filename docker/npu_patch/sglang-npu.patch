@@ -10,11 +10,11 @@ Subject: [PATCH] fix(npu): keep Relax runtime compatibility on Qwen3.8 SGLang
  .../sglang/srt/utils/torch_memory_saver_adapter.py |  8 ++++----
  python/sglang/srt/managers/io_struct.py           | 14 ++++++++++++++
  python/sglang/srt/managers/scheduler.py           |  3 +++
- .../scheduler_components/flush_wrapper.py         | 21 +++++++++++++++++++++
+ .../scheduler_components/flush_wrapper.py         | 36 ++++++++++++++++++++++++++++++++++++
  .../scheduler_components/weight_updater.py        | 24 ++++++++++++++++++++----
  .../tokenizer_control_mixin.py                    | 14 +++++++++++---
  python/pyproject_npu.toml                          |  2 +-
- 10 files changed, 83 insertions(+), 15 deletions(-)
+ 10 files changed, 98 insertions(+), 15 deletions(-)
 
 diff --git a/python/sglang/srt/arg_groups/fields/exec_.py b/python/sglang/srt/arg_groups/fields/exec_.py
 --- a/python/sglang/srt/arg_groups/fields/exec_.py
@@ -169,21 +169,44 @@ index 04ef6ae4dc..e63cd57c9d 100644
              before_mb = torch.cuda.memory_reserved() / (1024 * 1024)
              torch.cuda.empty_cache()
 diff --git a/python/sglang/srt/managers/scheduler_components/flush_wrapper.py b/python/sglang/srt/managers/scheduler_components/flush_wrapper.py
-index 5dd7caafe2..14df36c182 100644
+index 5dd7caafe2..d87359fbcf 100644
 --- a/python/sglang/srt/managers/scheduler_components/flush_wrapper.py
 +++ b/python/sglang/srt/managers/scheduler_components/flush_wrapper.py
-@@ -2,7 +2,10 @@ import logging
+@@ -2,7 +2,33 @@ import logging
  import time
  from typing import Callable, Optional, Tuple
 
 +import torch
 +
  from sglang.srt.managers.io_struct import FlushCacheReqInput, FlushCacheReqOutput
-+from sglang.srt.runtime_context import get_parallel
++from sglang.srt.runtime_context import get_exec, get_parallel
++
++
++def _weight_update_ready(ready: bool) -> bool:
++    # Match RequestReceiver's control broadcast. With local control, another
++    # DP replica may still be running the scheduler's TP-wide all-gather.
++    parallel = get_parallel()
++    if parallel.attn_dp_enabled and (
++        parallel.enable_dp_attention_local_control_broadcast or get_exec().moe.is_ep_scale_joiner
++    ):
++        groups = []
++        if parallel.attn_tp_size > 1:
++            groups.append(parallel.attn_tp_group.cpu_group)
++        if parallel.attn_cp_size > 1:
++            groups.append(parallel.attn_cp_group.cpu_group)
++    else:
++        groups = [parallel.tp_group.cpu_group] if parallel.tp_size > 1 else []
++
++    if not groups:
++        return ready
++    busy = torch.tensor([int(not ready)], device="cpu")
++    for group in groups:
++        torch.distributed.all_reduce(busy, op=torch.distributed.ReduceOp.MAX, group=group)
++    return not busy.item()
 
 
  class SchedulerFlushWrapper:
-@@ -17,9 +20,27 @@ class SchedulerFlushWrapper:
+@@ -17,9 +43,19 @@ class SchedulerFlushWrapper:
          self._is_fully_idle = is_fully_idle
          # Answers a deferred flush through the scheduler's control-reply path.
          self._send_output = send_output
@@ -196,15 +219,7 @@ index 5dd7caafe2..14df36c182 100644
 +            # Deferred flush callbacks can run on different scheduler iterations.
 +            self.weight_update_ready = False
 +            ready = self._pending is None and self._flush_cache()
-+            parallel = get_parallel()
-+            if parallel.tp_size > 1:
-+                busy = torch.tensor([int(not ready)], device="cpu")
-+                torch.distributed.all_reduce(
-+                    busy,
-+                    op=torch.distributed.ReduceOp.MAX,
-+                    group=parallel.tp_group.cpu_group,
-+                )
-+                ready = not busy.item()
++            ready = _weight_update_ready(ready)
 +            self.weight_update_ready = ready
 +            return FlushCacheReqOutput(success=ready)
 +
