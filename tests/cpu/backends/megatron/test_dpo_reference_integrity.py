@@ -93,6 +93,7 @@ def reference_actor_methods():
         "_switch_model",
         "_is_standard_dpo",
         "_assert_dpo_reference_identity",
+        "_prepare_external_weights",
         "_rebuild_dpo_reference",
         "save_model",
     }
@@ -177,7 +178,7 @@ def test_reference_rebuild_preserves_actor_and_optimizer(
         megatron_to_hf_mode="bridge",
     )
     original_args = vars(instance.args).copy()
-    instance.model = [object()]
+    instance.model = [torch.nn.Module()]
     instance.optimizer = optimizer
     instance.weights_backuper = tensor_backuper.TensorBackuper.create(lambda: [("weight", parameter)], single_tag=None)
     instance.weights_backuper.backup("actor")
