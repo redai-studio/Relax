@@ -318,22 +318,26 @@ def test_bypass_restores_sequence_parallel_flag_after_chunked_call():
 
 
 @pytest.mark.parametrize(
-    ("fused_linear_ce", "adapter_head", "expected"),
-    [(False, False, True), (True, False, False), (False, True, False)],
+    ("head_kind", "expected"),
+    [("mcore", True), ("fused_ce", False), ("adapter", False), ("self_reducing", False)],
 )
-def test_bypass_sp_gather_matches_tp_grad_owner(monkeypatch, fused_linear_ce, adapter_head, expected):
-    """With SP-on, the gather must follow the configured TP-grad owner.
+def test_bypass_sp_gather_matches_tp_grad_owner(monkeypatch, head_kind, expected):
+    """Only a native head with suppressible dgrad can delegate TP reduction to the gather."""
 
-    The plain chunked head lets the gather's backward perform the single
-    reduce-scatter; fused linear CE performs its own TP all-reduce, so the
-    gather must only split the gradient in that case. A LoRA/adapter output
-    head also replays its original head with TP dgrad reduction enabled, so it
-    must only split the gradient as well.
-    """
-    base_head = _FakeLmHead(in_features=4, out_features=8)
-    base_head.sequence_parallel = True  # flip SP on so the gather branch fires
+    class _MCoreHead(_FakeLmHead):
+        disable_grad_reduce = False
+        allreduce_dgrad = False
 
-    if adapter_head:
+        def forward(self, *args, **kwargs):
+            assert self.disable_grad_reduce is expected
+            assert not self.allreduce_dgrad
+            return super().forward(*args, **kwargs)
+
+    monkeypatch.setattr("megatron.core.tensor_parallel.layers.ColumnParallelLinear", _MCoreHead)
+    base_head = _FakeLmHead() if head_kind == "self_reducing" else _MCoreHead()
+    base_head.sequence_parallel = True
+
+    if head_kind == "adapter":
 
         class _AdapterHead(torch.nn.Module):
             def __init__(self):
@@ -370,8 +374,18 @@ def test_bypass_sp_gather_matches_tp_grad_owner(monkeypatch, fused_linear_ce, ad
 
     m = M()
     x = torch.randn(3, 4)
-    with _bypass_output_layer(m, fused_linear_ce=fused_linear_ce):
-        m.output_layer(x)  # routes to patched _passthrough → spy_gather
+    with _bypass_output_layer(m, fused_linear_ce=head_kind == "fused_ce") as chunked_head:
+        hidden, _ = m.output_layer(x)
+        if head_kind != "adapter":
+            chunked_head(hidden)
+            assert head.sequence_parallel
+            if head_kind == "self_reducing":
+                # TE MXFP8 heads reduce dx internally and do not expose MCore's switches.
+                assert not hasattr(head, "disable_grad_reduce")
+                assert not hasattr(head, "allreduce_dgrad")
+            else:
+                assert not head.disable_grad_reduce
+                assert not head.allreduce_dgrad
 
     assert captured_kwargs.get("tensor_parallel_output_grad") is expected, (
         f"_passthrough must pass tensor_parallel_output_grad={expected} — got kwargs={captured_kwargs}."

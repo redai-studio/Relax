@@ -224,24 +224,21 @@ def _bypass_output_layer(
     deferred_weight = None
     main_head_deferred = False
 
-    # With SP on, the one-shot gather below is normally the only place the
-    # chunked head's input gradient can be reduced: `_chunked_call` disables the
-    # per-chunk ColumnParallelLinear dgrad all-reduce, and
-    # `tensor_parallel_output_grad=True` turns the gather's backward into ONE
-    # reduce-scatter per microbatch. Both halves must change together -- True
-    # alone double-counts (grad_norm x TP); disabling alone drops the reduction
-    # entirely. Fused linear CE is the exception: `_fused_ce()` bypasses
-    # `_chunked_call()` and its backward already all-reduces dx over TP, so the
-    # gather must only split the gradient and the per-chunk reduction must stay
-    # enabled for any fallback chunk. A LoRA/adapter output head replays the
-    # original head on sequence-local chunks, so its own TP dgrad reduction
-    # remains active; the outer gather must then only split the gradient or the
-    # adapter branch's input gradient is reduced twice.
-    gather_input_grad = (base_head is output_layer) and not fused_linear_ce
-    chunk_dgrad_via_gather = sp_enabled and gather_passthrough and gather_input_grad
-
+    chunk_dgrad_via_gather = False
     if sp_enabled and gather_passthrough:
+        from megatron.core.tensor_parallel.layers import ColumnParallelLinear
         from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
+
+        # Only the native MCore head honors both switches in _chunked_call.
+        # TE MXFP8 heads, adapters and fused CE reduce dx themselves. The gather
+        # must only split their gradient or it will be summed a second time.
+        chunk_dgrad_via_gather = (
+            base_head is output_layer
+            and not fused_linear_ce
+            and type(output_layer) is ColumnParallelLinear
+            and hasattr(output_layer, "disable_grad_reduce")
+            and hasattr(output_layer, "allreduce_dgrad")
+        )
 
     def _passthrough(input_, weight=None, runtime_gather_output=None, **kwargs):
         nonlocal deferred_weight, main_head_deferred, remaining_mtp_calls
@@ -262,7 +259,7 @@ def _bypass_output_layer(
         deferred_weight = weight
         if sp_enabled and gather_passthrough:
             input_ = gather_from_sequence_parallel_region(
-                input_, tensor_parallel_output_grad=gather_input_grad, group=tp_group
+                input_, tensor_parallel_output_grad=chunk_dgrad_via_gather, group=tp_group
             )
         return input_, None
 
@@ -308,8 +305,8 @@ def _bypass_output_layer(
             # every rank owns just its vocab shard: the per-chunk dgrad all-reduce
             # is redundant. Suppress it; the gather's backward reduce-scatter sums
             # the partial (vocab-shard) gradients once per microbatch.
-            prev_disable_grad_reduce = getattr(output_layer, "disable_grad_reduce", False)
-            prev_allreduce_dgrad = getattr(output_layer, "allreduce_dgrad", False)
+            prev_disable_grad_reduce = output_layer.disable_grad_reduce
+            prev_allreduce_dgrad = output_layer.allreduce_dgrad
             output_layer.disable_grad_reduce = True
             output_layer.allreduce_dgrad = False
         try:
