@@ -68,13 +68,17 @@ bash scripts/entrypoint/ray-job.sh scripts/training/sft/run-hy4-multimodal-256k.
 | `RELAX_HY4_CACHE_ATTN`    | 每层在同一微批内复用注意力输出和归一化统计量。单卡超过 17408 个位置时恢复重算。显存紧张时设为 0。                                        |
 | `RELAX_HY4_FUSED_STREAMS` | 融合四路归一化、加权归约和残差更新，保留 FP32 中间运算。                                                                                 |
 | `RELAX_HY4_FA4`           | 启用 [Relax 独立 FA4](../../../docker/blackwell-runtime.md) 和融合 QKV 重排。默认关闭。设为 0 使用 ATen 滑窗注意力和 Triton 稀疏注意力。 |
+| `RELAX_HY4_DEEPEP`        | 使用镜像中的 DeepEP v2 在节点内展开 EP8 路由。默认关闭。仅用于同一 NVLink 域内的专家并行组，脚本同时设置 `EP_DISABLE_GIN=1`。            |
 
 前三项由性能脚本默认启用。反向重算时复用同一微批内冻结的 Engram 查表结果，各层投影和归一化仍参与梯度计算。做对照时固定数据顺序、全局批量、学习率和重算设置。排除头两步预热，按总有效输入除以总耗时计算吞吐。整步 MFU 用 `perf/mfu/step` 按步时加权，含取数等待。训练阶段另看 `perf/mfu/actor_train`。两者均只计算有效模型工作量，排除重算、通信和填充，冻结视觉塔和压缩索引只计前向。
 
-在对应镜像中运行单卡前反向对照。
+启用 DeepEP 时，专家输出乘以 FP32 权重后按 BF16 传输并归约，舍入顺序与 NCCL 路径不同。任一卡分到的物理位置超过 17408 时，整个包统一使用 NCCL。
+
+在对应镜像中运行单卡前反向对照及四卡路由测试。
 
 ```bash
 RELAX_RUN_BLACKWELL_GPU_TESTS=1 python -m pytest -q tests/models/test_hy4_packed_gpu.py
+RELAX_RUN_BLACKWELL_GPU_TESTS=1 python -m pytest -q tests/gpux4/models/test_hy4_deepep.py
 ```
 
 ## 断点与导出

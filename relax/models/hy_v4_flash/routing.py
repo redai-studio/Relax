@@ -163,19 +163,6 @@ class Experts(nn.Module):
 
     def forward(self, x: Tensor, ids: Tensor, scores: Tensor, replay: dict | None = None) -> Tensor:
         n = self.down_proj.size(0)
-        # The replay belongs to this layer and this microbatch only. Reuse integer
-        # routing metadata during recomputation, never activations or scores.
-        if replay is not None and "expert" in replay:
-            route, order, ends, counts = replay["expert"]
-        else:
-            route = Dispatch(ids.flatten(), n, self.group)
-            order = route.local.argsort()
-            counts = torch.zeros(n, dtype=torch.int32, device=x.device)
-            counts.scatter_add_(0, route.local, torch.ones_like(route.local, dtype=torch.int32))
-            ends = counts.cumsum(0, dtype=torch.int32)
-
-            if replay is not None:
-                replay["expert"] = route, order, ends, counts
         from relax.utils.env import Envs
 
         fast = (
@@ -188,7 +175,32 @@ class Experts(nn.Module):
             and self.gate_up_proj.size(1) == 3072
             and x.shape[0] > 0
         )
-        if fast:
+        buffer = replay.get("ep_buffer") if replay is not None else None
+        if buffer is not None:
+            from .deepep import Combine
+            from .deepep import Dispatch as ExpandedDispatch
+            from .mix import Swi
+
+            if not fast or n * self.group.size() != 512:
+                raise ValueError("HY4 DeepEP requires the BF16 fused MoE layout")
+            tokens, prob = ExpandedDispatch.apply(x, scores.contiguous(), ids, buffer, replay)
+            handle = replay["ep_handle"]
+            ends = handle.psum_num_recv_tokens_per_expert
+        else:
+            # The replay belongs to this layer and this microbatch only. Reuse integer
+            # routing metadata during recomputation, never activations or scores.
+            if replay is not None and "expert" in replay:
+                route, order, ends, counts = replay["expert"]
+            else:
+                route = Dispatch(ids.flatten(), n, self.group)
+                order = route.local.argsort()
+                counts = torch.zeros(n, dtype=torch.int32, device=x.device)
+                counts.scatter_add_(0, route.local, torch.ones_like(route.local, dtype=torch.int32))
+                ends = counts.cumsum(0, dtype=torch.int32)
+
+                if replay is not None:
+                    replay["expert"] = route, order, ends, counts
+        if fast and buffer is None:
             from .mix import Expand, Mix, Permute, Swi, inverse
 
             if replay is not None and "permutations" in replay:
@@ -201,7 +213,7 @@ class Experts(nn.Module):
             if hasattr(route, "send"):
                 routed = _Exchange.apply(routed, route.send, route.recv, route.group)
             tokens = Permute.apply(routed, order, inv2)
-        else:
+        elif buffer is None:
             tokens = route.dispatch(x.repeat_interleave(ids.size(-1), 0))[order]
 
         def project(data: Tensor, weights: Tensor) -> Tensor:
@@ -220,6 +232,8 @@ class Experts(nn.Module):
         else:
             gate, up = project(tokens, self.gate_up_proj).chunk(2, -1)
             out = project(F.silu(gate.clamp(max=self.limit)) * up.clamp(-self.limit, self.limit), self.down_proj)
+        if buffer is not None:
+            return Combine.apply(out, prob, buffer, handle)
         if fast:
             values = Permute.apply(out, inv2, order)
             if hasattr(route, "send"):

@@ -203,6 +203,7 @@ class Stage(nn.Module):
         self.model = nn.Module()
         self.pack_attention = Envs.RELAX_HY4_FLASH
         self.replay = Envs.RELAX_HY4_REPLAY
+        self.ep = ep if Envs.RELAX_HY4_DEEPEP else None
         if start == 0:
             self.model.embed_tokens = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
         self.model.layers = nn.ModuleDict({str(i): Block(cfg, i, ep, dp) for i in range(start, stop)})
@@ -252,11 +253,29 @@ class Stage(nn.Module):
         if self.pack_attention and x.is_cuda:
             cu = torch.tensor(list(accumulate(lengths, initial=0)), dtype=torch.int32, device=x.device)
             packing = pos, cu, max(lengths)
+        buffer = None
+        if (
+            self.ep is not None
+            and restore is not None
+            and self.replay
+            and packing is not None
+            and recompute
+            and self.training
+        ):
+            # Decide on *all* CP lengths before switching collectives. In
+            # particular, a single oversized rank must fall back with its peers.
+            global_lengths, bins, _ = restore
+            if max(sum(global_lengths[j] for j in rank) for rank in bins) <= 17408:
+                from megatron.core.transformer.moe.fused_a2a import get_elastic_buffer
+
+                buffer = get_elastic_buffer(self.ep, 17408, 1536, 16)
         for layer in self.model.layers.values():
             if recompute and self.training:
                 # Reentrant checkpointing keeps the first pass free of autograd
                 # hooks. It requires a differentiable input and backward().
                 replay = {} if self.replay and packing is not None and x.requires_grad else None
+                if buffer is not None and replay is not None:
+                    replay["ep_buffer"] = buffer
                 # Whole-document CP can place a long document on a single rank.
                 # Stash only that rank's layer inputs on the host. Reentrant
                 # checkpoint recomputes inside backward, outside this context.
