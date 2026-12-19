@@ -2,6 +2,7 @@
 
 """Megatron provider for packed, multimodal Hy4 SFT."""
 
+import json
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -16,6 +17,8 @@ from megatron.core.dist_checkpointing.mapping import ShardedTensor
 from megatron.core.enums import ModelType
 from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from torch import Tensor
+
+from relax.utils.env import Envs
 
 from .assets import check_base
 from .model import Stage
@@ -212,10 +215,12 @@ class Hy4Bridge(MegatronModelBridge):
     ) -> list:
         models = megatron_model if isinstance(megatron_model, list) else [megatron_model]
         weights = Weights(Path(hf_pretrained.model_name_or_path))
+        path = Envs.RELAX_HY4_EXPERT_LOADS
+        counts = json.loads(Path(path).read_text()) if path else None
         for model in models:
             while hasattr(model, "module"):
                 model = model.module
             if weights.root != Path(model.config.hy4_path).resolve():
                 raise ValueError("Hy4 weights and frozen Engram tables must use the same checkpoint")
-            weights.load(model.stage, model.ep.rank(), model.ep.size())
+            weights.load(model.stage, model.ep.rank(), model.ep.size(), expert_loads=counts)
         return models

@@ -407,3 +407,42 @@ def test_engram_checkpoint_replay_preserves_trainable_gradients():
     torch.testing.assert_close(actual, expected)
     for p, ref in zip((x, *layer.parameters()), grads, strict=True):
         torch.testing.assert_close(p.grad, ref)
+
+
+def test_expert_lpt_import_keeps_gate_bias_and_expert_gradients_aligned(tmp_path: Path) -> None:
+    import json
+
+    from relax.models.hy_v4_flash.weights import expert_order
+
+    source = make_model()
+    source.model.layers["1"].mlp.gate.e_score_correction_bias.copy_(torch.tensor([0.13, 0.09, 0.04, -0.03]))
+    state = source.state_dict()
+    save_file(state, tmp_path / "model.safetensors")
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(state, "model.safetensors")})
+    )
+    loads = {"1": [11, 9, 5, 3]}
+    assert expert_order(loads["1"], 2) == [0, 3, 1, 2]
+    assert sorted(expert_order([0] * 8, 4)) == list(range(8))
+    loader = Weights(tmp_path)
+    shards = [Stage(config(), 0, 2, ep=SimpleNamespace(size=lambda: 2)) for _ in range(2)]
+    for i, m in enumerate(shards):
+        loader.load(m, i, 2, loads)
+    full = make_model()
+    merged = {
+        k: torch.cat([m.state_dict()[k] for m in shards]) if ".mlp.experts." in k else v
+        for k, v in shards[0].state_dict().items()
+    }
+    full.load_state_dict(merged)
+    ids = torch.tensor([[4, 3, 2, 1, 5]])
+    y = full(ids, (5,))
+    ref = source(ids, (5,))
+    torch.testing.assert_close(y, ref)
+    y.sum().backward()
+    ref.sum().backward()
+    for name, w in full.named_parameters():
+        if ".mlp.gate." in name or ".mlp.experts." in name:
+            torch.testing.assert_close(w.grad, source.get_parameter(name).grad[[0, 3, 1, 2]])
+    for bad in ({}, {"1": [2, 1]}, {"1": [1, 0, -1, 1]}, {"1": [0.5, 3, 0, 4]}):
+        with pytest.raises(ValueError):
+            loader.load(shards[0], 0, 2, bad)

@@ -16,6 +16,27 @@ from .model import Stage
 from .routing import Engram
 
 
+def expert_order(loads: list[int], size: int) -> list[int]:
+    """Assign the most frequently selected experts first, keeping equal shard
+    sizes."""
+    if (
+        size < 1
+        or not isinstance(loads, list)
+        or not loads
+        or len(loads) % size
+        or any(type(v) is not int or v < 0 for v in loads)
+    ):
+        raise ValueError("Expected one nonnegative count per expert and equally sized EP shards")
+    shards = [[] for _ in range(size)]
+    totals = [0] * size
+    for j in sorted(range(len(loads)), key=lambda j: -loads[j]):
+        free = (r for r in range(size) if len(shards[r]) < len(loads) // size)
+        rank = min(free, key=lambda r: (totals[r], len(shards[r]), r))
+        shards[rank].append(j)
+        totals[rank] += loads[j]
+    return [j for shard in shards for j in sorted(shard)]
+
+
 class Weights:
     def __init__(self, root: Path) -> None:
         self.root = root.resolve()
@@ -53,13 +74,33 @@ class Weights:
             dest.copy_(src)
 
     @torch.no_grad()
-    def load(self, stage: Stage, ep_rank: int = 0, ep_size: int = 1) -> None:
+    def load(self, stage: Stage, ep_rank: int = 0, ep_size: int = 1, expert_loads: dict | None = None) -> None:
+        # Permute *all* expert-indexed rows together once, before the first
+        # optimizer update. DCP and HF exports are then self-contained.
+        orders = {}
+        if expert_loads is not None:
+            layers = {str(i) for i, kind in enumerate(stage.cfg.mlp_layer_types) if kind == "sparse"}
+            if not isinstance(expert_loads, dict) or set(expert_loads) != layers:
+                raise ValueError("HY4 expert counts must cover every sparse layer")
+            for key, counts in expert_loads.items():
+                order = expert_order(counts, ep_size)
+                if len(order) != stage.cfg.n_routed_experts:
+                    raise ValueError("HY4 expert count width mismatch")
+                orders[f"model.layers.{key}.mlp"] = torch.tensor(order, dtype=torch.long, device="cpu")
         for name, dest in stage.state_dict(keep_vars=True).items():
+            order = orders.get(name.rsplit(".", 2)[0])
             if ".mlp.experts." in name:
                 width = dest.size(0)
-                src = self.read(name, ep_rank * width, (ep_rank + 1) * width)
+                lo, hi = ep_rank * width, (ep_rank + 1) * width
+                if order is None:
+                    src = self.read(name, lo, hi)
+                else:
+                    # The CPU safetensors mapping is lazy. Gather only owned rows.
+                    src = self.read(name).index_select(0, order[lo:hi])
                 if width * ep_size != stage.cfg.n_routed_experts:
                     raise ValueError("Expert shard size mismatch")
+            elif order is not None and name.endswith((".gate.weight", ".gate.e_score_correction_bias")):
+                src = self.read(name).index_select(0, order)
             else:
                 src = self.read(name)
             if src.shape != dest.shape:
