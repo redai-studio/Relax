@@ -1,0 +1,53 @@
+diff --git a/fsdp_turbo/memory/swap_optimizer/swap_optimizer.py b/fsdp_turbo/memory/swap_optimizer/swap_optimizer.py
+--- a/fsdp_turbo/memory/swap_optimizer/swap_optimizer.py
++++ b/fsdp_turbo/memory/swap_optimizer/swap_optimizer.py
+@@ -12,6 +12,8 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ import logging
++import os
++from collections import deque
+ from typing import TYPE_CHECKING, List, Optional, Tuple, Union
+ import torch
+ from torch import Tensor
+@@ -64,6 +66,22 @@
+     if nbytes >= 1024**2:
+         return f"{nbytes / 1024**2:.1f} MB"
+     return f"{nbytes / 1024:.1f} KB"
++
++
++class _D2HWindow:
++    """Limit the lifetime of device buffers enqueued for asynchronous host copies."""
++
++    def __init__(self, limit: int):
++        if limit < 0:
++            raise ValueError("FSDP_TURBO_D2H_WINDOW must be nonnegative")
++        self.limit = limit
++        self.pending = deque()
++
++    def record(self, stream):
++        # Retain the tail across steps. Lifetime tracking, not a device-wide fence.
++        self.pending.append(stream.record_event())
++        if len(self.pending) >= self.limit:
++            self.pending.popleft().synchronize()
+
+
+ # pylint: disable=no-member
+@@ -120,6 +138,8 @@
+         self.swap_state_keys = set()
+         self.param_prefetch = param_prefetch
+         self.chunk_numel = chunk_numel
++        limit = int(os.getenv("FSDP_TURBO_D2H_WINDOW", "0")) if backend is None else 0
++        self._d2h_window = _D2HWindow(limit) if limit else None
+         self.resident_states_ratio = resident_states_ratio
+         self._prefetch_budget_ratio = prefetch_budget_ratio
+         self._prefetch_batches = prefetch_batches
+@@ -763,6 +783,8 @@
+                         for dev_local in dev_tensors:
+                             dev_local.record_stream(self.swap_to_host_stream)
+                             dev_local.storage().resize_(0)
++                        if self._d2h_window is not None and dev_tensors:
++                            self._d2h_window.record(self.swap_to_host_stream)
+                 # param D2H stays blocking (pageable host memory: non_blocking still synchronizes)
+                 for param, param_local, param_was_cpu in updated:
+                     if param_was_cpu:
