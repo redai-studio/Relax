@@ -13,18 +13,16 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint
 
-from relax.utils.env import Envs
-
-from .attention import Attention, Norm
+from .attention import PACKED_TOKEN_LIMIT, Attention, Norm
 from .images import image_positions
 from .routing import Engram, Experts
 
 
 class HyperConnection(nn.Module):
-    def __init__(self, cfg: Any, head: bool = False) -> None:
+    def __init__(self, cfg: Any, head: bool = False, *, packed: bool = False) -> None:
         super().__init__()
         self.cfg = cfg
-        self.fuse = Envs.RELAX_HY4_FUSED_STREAMS and cfg.hc_mult == 4 and cfg.hidden_size == 3072
+        self.fuse = packed and cfg.hc_mult == 4 and cfg.hidden_size == 3072
         n = cfg.hc_mult
         if head:
             self.hc_head_fn = nn.Parameter(torch.empty(n, n * cfg.hidden_size, dtype=torch.float32))
@@ -70,21 +68,21 @@ class HyperConnection(nn.Module):
 
 
 class Dense(nn.Module):
-    def __init__(self, cfg: Any, shared: bool = False) -> None:
+    def __init__(self, cfg: Any, shared: bool = False, *, packed: bool = False) -> None:
         super().__init__()
         h = cfg.hidden_size
         m = cfg.moe_intermediate_size * cfg.n_shared_experts if shared else cfg.intermediate_size
         self.gate_proj = nn.Linear(h, m, bias=False)
         self.up_proj = nn.Linear(h, m, bias=False)
         self.down_proj = nn.Linear(m, h, bias=False)
-        self.post_fc2_norm = nn.Identity() if shared else Norm(h, cfg.rms_norm_eps)
+        self.post_fc2_norm = nn.Identity() if shared else Norm(h, cfg.rms_norm_eps, packed)
 
     def forward(self, x: Tensor) -> Tensor:
         return self.post_fc2_norm(self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x)))
 
 
 class LatentMoE(nn.Module):
-    def __init__(self, cfg: Any, group: dist.ProcessGroup | None) -> None:
+    def __init__(self, cfg: Any, group: dist.ProcessGroup | None, *, packed: bool = False) -> None:
         super().__init__()
         self.cfg = cfg
         h, d = cfg.hidden_size, cfg.routed_expert_hidden_size
@@ -94,7 +92,7 @@ class LatentMoE(nn.Module):
         self.routed_expert_down_proj = nn.Linear(h, d, bias=False)
         self.routed_expert_up_proj = nn.Linear(d, h, bias=False)
         self.experts = Experts(cfg, group)
-        self.combine_output_norm = Norm(h, cfg.rms_norm_eps)
+        self.combine_output_norm = Norm(h, cfg.rms_norm_eps, packed)
 
     def forward(self, x: Tensor, replay: dict | None = None) -> Tensor:
         weight = self.gate.weight
@@ -102,8 +100,7 @@ class LatentMoE(nn.Module):
             replay is not None
             and x.is_cuda
             and x.dtype == weight.dtype == torch.bfloat16
-            and len(x) <= 17408
-            and Envs.RELAX_HY4_FAST_ROUTER
+            and len(x) <= PACKED_TOKEN_LIMIT
         ):
             # Preserve the FP32 decision boundary, including tied scores.
             if "router" in replay:
@@ -129,16 +126,20 @@ class LatentMoE(nn.Module):
 
 
 class Block(nn.Module):
-    def __init__(self, cfg: Any, index: int, ep: dist.ProcessGroup | None, dp: dist.ProcessGroup | None) -> None:
+    def __init__(
+        self, cfg: Any, index: int, ep: dist.ProcessGroup | None, dp: dist.ProcessGroup | None, *, packed: bool = False
+    ) -> None:
         super().__init__()
         if index + 1 in cfg.engram_layer_ids:
             self.engram_layer = Engram(cfg, index + 1, dp)
-        self.hc_attn_layer = HyperConnection(cfg)
-        self.hc_mlp_layer = HyperConnection(cfg)
-        self.input_layernorm = Norm(cfg.hidden_size, cfg.rms_norm_eps)
-        self.post_attention_layernorm = Norm(cfg.hidden_size, cfg.rms_norm_eps)
-        self.self_attn = Attention(cfg, index)
-        self.mlp = Dense(cfg) if cfg.mlp_layer_types[index] == "dense" else LatentMoE(cfg, ep)
+        self.hc_attn_layer = HyperConnection(cfg, packed=packed)
+        self.hc_mlp_layer = HyperConnection(cfg, packed=packed)
+        self.input_layernorm = Norm(cfg.hidden_size, cfg.rms_norm_eps, packed)
+        self.post_attention_layernorm = Norm(cfg.hidden_size, cfg.rms_norm_eps, packed)
+        self.self_attn = Attention(cfg, index, packed)
+        self.mlp = (
+            Dense(cfg, packed=packed) if cfg.mlp_layer_types[index] == "dense" else LatentMoE(cfg, ep, packed=packed)
+        )
 
     def forward(
         self,
@@ -210,6 +211,7 @@ class OutputHead(nn.Linear):
     """Expose the FP32 projection through Relax's chunked SFT head
     interface."""
 
+    packed = False
     sequence_parallel = False
     gradient_accumulation_fusion = False
 
@@ -217,12 +219,7 @@ class OutputHead(nn.Linear):
         self, input_: Tensor, weight: Tensor | None = None, runtime_gather_output: bool | None = None
     ) -> tuple[Tensor, None]:
         w = self.weight if weight is None else weight
-        if (
-            Envs.RELAX_HY4_FAST_HEAD
-            and input_.is_cuda
-            and input_.dtype == w.dtype == torch.bfloat16
-            and input_.numel()
-        ):
+        if self.packed and input_.is_cuda and input_.dtype == w.dtype == torch.bfloat16 and input_.numel():
             logits = _PackedProjection.apply(input_.reshape(-1, w.size(1)), w)
             return logits.view(*input_.shape[:-1], w.size(0)), None
         return F.linear(input_.float(), w.float()), None
@@ -230,21 +227,31 @@ class OutputHead(nn.Linear):
 
 class Stage(nn.Module):
     def __init__(
-        self, cfg: Any, start: int, stop: int, ep: dist.ProcessGroup | None = None, dp: dist.ProcessGroup | None = None
+        self,
+        cfg: Any,
+        start: int,
+        stop: int,
+        ep: dist.ProcessGroup | None = None,
+        dp: dist.ProcessGroup | None = None,
+        *,
+        dispatch_sms: int | None = None,
+        record_routes: str | None = None,
     ) -> None:
         super().__init__()
         self.cfg = cfg
         self.model = nn.Module()
-        self.pack_attention = Envs.RELAX_HY4_FLASH
-        self.replay = Envs.RELAX_HY4_REPLAY
-        self.ep = ep if Envs.RELAX_HY4_DEEPEP else None
+        self.ep = ep
+        self.dispatch_sms = dispatch_sms
+        self.record_routes = record_routes
+        packed = dispatch_sms is not None
         if start == 0:
             self.model.embed_tokens = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
-        self.model.layers = nn.ModuleDict({str(i): Block(cfg, i, ep, dp) for i in range(start, stop)})
+        self.model.layers = nn.ModuleDict({str(i): Block(cfg, i, ep, dp, packed=packed) for i in range(start, stop)})
         if stop == cfg.num_hidden_layers:
-            self.model.hc_head = HyperConnection(cfg, head=True)
-            self.model.norm = Norm(cfg.hidden_size, cfg.rms_norm_eps)
+            self.model.hc_head = HyperConnection(cfg, head=True, packed=packed)
+            self.model.norm = Norm(cfg.hidden_size, cfg.rms_norm_eps, packed)
             self.lm_head = OutputHead(cfg.hidden_size, cfg.vocab_size, bias=False)
+            self.lm_head.packed = packed
 
     def forward(
         self,
@@ -284,40 +291,33 @@ class Stage(nn.Module):
                 raise ValueError("Missing or malformed four-stream pipeline activation")
             x = incoming.view(len(ids), self.cfg.hc_mult, -1)
         packing = None
-        if self.pack_attention and x.is_cuda:
+        if self.dispatch_sms is not None and x.is_cuda and restore is not None:
             cu = torch.tensor(list(accumulate(lengths, initial=0)), dtype=torch.int32, device=x.device)
             packing = pos, cu, max(lengths)
         buffer = None
-        if (
-            self.ep is not None
-            and restore is not None
-            and self.replay
-            and packing is not None
-            and recompute
-            and self.training
-        ):
+        if packing is not None and recompute and self.training:
             # Decide on *all* CP lengths before switching collectives. In
             # particular, a single oversized rank must fall back with its peers.
             global_lengths, bins, _ = restore
-            if max(sum(global_lengths[j] for j in rank) for rank in bins) <= 17408:
+            if max(sum(global_lengths[j] for j in rank) for rank in bins) <= PACKED_TOKEN_LIMIT:
                 from megatron.core.transformer.moe.fused_a2a import get_elastic_buffer
 
-                sms = Envs.RELAX_HY4_DEEPEP_SMS
+                sms = self.dispatch_sms
                 if sms and (
                     sms < 4 or sms % 2 or sms > torch.cuda.get_device_properties(x.device).multi_processor_count
                 ):
                     raise ValueError("Invalid HY4 DeepEP SM count")
-                buffer = get_elastic_buffer(self.ep, 17408, 1536, 16)
-        profile = Envs.RELAX_HY4_RECORD_ROUTES if self.training else ""
+                buffer = get_elastic_buffer(self.ep, PACKED_TOKEN_LIMIT, 1536, 16)
+        profile = self.record_routes if self.training else None
         routes = {}
         for key, layer in self.model.layers.items():
             if recompute and self.training:
                 # Reentrant checkpointing keeps the first pass free of autograd
                 # hooks. It requires a differentiable input and backward().
-                replay = {} if self.replay and packing is not None and x.requires_grad else None
+                replay = {} if packing is not None and x.requires_grad else None
                 if buffer is not None and replay is not None:
                     replay["ep_buffer"] = buffer
-                    replay["cache_dispatch"] = Envs.RELAX_HY4_CACHE_DISPATCH
+                    replay["cache_dispatch"] = not profile
                     replay["ep_sms"] = sms
                 # Whole-document CP can place a long document on a single rank.
                 # Stash only that rank's layer inputs on the host. Reentrant

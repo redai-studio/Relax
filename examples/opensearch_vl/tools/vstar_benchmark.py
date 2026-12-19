@@ -159,8 +159,12 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=16)
     parser.add_argument("--max-turns", type=int, default=10)
     parser.add_argument("--image-tokens", type=int, default=1024)
+    parser.add_argument("--request-timeout", type=float, default=600)
+    parser.add_argument("--max-retries", type=int, default=2)
     parser.add_argument("--max-cases", type=int, default=0)
     args = parser.parse_args()
+    if args.request_timeout <= 0 or args.max_retries < 0:
+        parser.error("Invalid request timeout or retry count")
     if args.workers < 1 or args.max_turns < 1 or args.image_tokens < 256 or args.max_cases < 0:
         parser.error("Invalid concurrency or generation budget")
     manifest = prepare(args.data)
@@ -182,8 +186,8 @@ def main() -> None:
         base_url=os.environ["AGENT_BASE_URL"],
         api_key=os.environ.get("AGENT_API_KEY", "EMPTY"),
         http_client=httpx.Client(trust_env=False),
-        timeout=float(os.environ.get("VSTAR_REQUEST_TIMEOUT", "600")),
-        max_retries=int(os.environ.get("VSTAR_MAX_RETRIES", "2")),
+        timeout=args.request_timeout,
+        max_retries=args.max_retries,
     )
     runner = HTTPRunner(args.processor, client, os.environ["AGENT_MODEL"])
     factor = int(runner.processor.image_processor.patch_size) * int(runner.processor.image_processor.merge_size)

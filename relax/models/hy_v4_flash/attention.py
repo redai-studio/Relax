@@ -11,53 +11,19 @@ import torch
 from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint
 
-from relax.utils.env import Envs
 
-
-class _FlashSink(torch.autograd.Function):
-    """Varlen causal FlashAttention with one zero-valued, trainable softmax
-    sink per head."""
-
-    @staticmethod
-    def forward(ctx, q, k, v, sink, cu, longest, window, cache):
-        # The native op exposes the real-key partition function in [heads, tokens].
-        opts = {} if window is None else dict(window_size_left=window - 1, window_size_right=0)
-        if cache is not None and "flash" in cache:
-            out, full, rng, unused = cache.pop("flash")
-        else:
-            y, lse, rng, unused, _ = torch.ops.aten._flash_attention_forward(
-                q, k, v, cu, cu, longest, longest, 0.0, True, False, **opts
-            )
-            full = torch.logaddexp(lse, sink[:, None])
-            scale = torch.sigmoid(lse - sink[:, None])
-            out = (y * scale.T.unsqueeze(-1)).to(y.dtype)
-            if cache is not None:
-                cache["flash"] = out, full, rng, unused
-        ctx.save_for_backward(q, k, v, out, full, sink, cu, rng, unused)
-        ctx.longest, ctx.opts = longest, opts
-        return out
-
-    @staticmethod
-    def backward(ctx, grad):
-        q, k, v, out, full, sink, cu, rng, unused = ctx.saved_tensors
-        # Reconstruct P(real key) using the adjusted LSE. D = dot(grad, out)
-        # must use the sink-normalized output as well.
-        dq, dk, dv = torch.ops.aten._flash_attention_backward(
-            grad.contiguous(), q, k, v, out, full, cu, cu, ctx.longest, ctx.longest, 0.0, True, rng, unused, **ctx.opts
-        )
-        ds = -((sink[:, None] - full).exp() * (grad.float() * out).sum(-1).T).sum(-1)
-        return dq, dk, dv, ds, None, None, None, None
+PACKED_TOKEN_LIMIT = 17408
 
 
 class Norm(nn.Module):
-    def __init__(self, size: int, eps: float) -> None:
+    def __init__(self, size: int, eps: float, packed: bool = False) -> None:
         super().__init__()
         self.weight = nn.Parameter(torch.ones(size))
         self.eps = eps
-        self.fast = Envs.RELAX_HY4_FUSED_STREAMS
+        self.packed = packed
 
     def forward(self, x: Tensor) -> Tensor:
-        if self.fast and x.is_cuda and x.dtype == torch.bfloat16:
+        if self.packed and x.is_cuda and x.dtype == torch.bfloat16:
             # Keep the BF16 rounding point before the learned scale.
             return torch.nn.functional.rms_norm(x, (x.size(-1),), eps=self.eps) * self.weight
         x32 = x.float()
@@ -74,20 +40,20 @@ def rotate(x: Tensor, angles: Tensor) -> Tensor:
 
 
 class Indexer(nn.Module):
-    def __init__(self, cfg: Any) -> None:
+    def __init__(self, cfg: Any, packed: bool = False) -> None:
         super().__init__()
         d, n = cfg.index_head_dim, cfg.index_n_heads
-        self.fast = Envs.RELAX_HY4_FA4
+        self.packed = packed
         self.group = cfg.compressed_indexer_compress_ratio
         self.limit = cfg.compressed_indexer_group_topk
         self.query_projection = nn.Linear(cfg.q_lora_rank, d * n, bias=False)
         self.head_weight_projection = nn.Linear(cfg.hidden_size, n, bias=False)
         self.token_key_projection = nn.Linear(cfg.hidden_size, d, bias=False)
-        self.token_key_norm = Norm(d, cfg.rms_norm_eps)
+        self.token_key_norm = Norm(d, cfg.rms_norm_eps, packed)
         self.key_gate_projection = nn.Linear(d, d, bias=False, dtype=torch.float32)
         self.key_value_projection = nn.Linear(d, d, bias=False, dtype=torch.float32)
         self.intra_group_ape = nn.Parameter(torch.zeros(self.group, d, dtype=torch.float32))
-        self.key_norm = Norm(d, cfg.rms_norm_eps).float()
+        self.key_norm = Norm(d, cfg.rms_norm_eps, packed).float()
         self.requires_grad_(False)
 
     @torch.no_grad()
@@ -114,7 +80,7 @@ class Indexer(nn.Module):
         keep[:prefix, : self.limit - 1] = True
         # No query in a tile can see any later group. Keep FP32 scoring,
         # including its reduction order, for ties at the selection boundary.
-        tile = 1024 if self.fast and len(x) <= 17408 else 256
+        tile = 1024 if self.packed and len(x) <= PACKED_TOKEN_LIMIT else 256
         for start in range(prefix, len(x), tile):
             end = min(len(x), start + tile)
             width = (end - 1) // g
@@ -151,14 +117,10 @@ class _GatedOutput(torch.autograd.Function):
 
 
 class Attention(nn.Module):
-    def __init__(self, cfg: Any, layer: int) -> None:
+    def __init__(self, cfg: Any, layer: int, packed: bool = False) -> None:
         super().__init__()
         kind = cfg.layer_types[layer]
         windowed = kind == "sliding_attention"
-        self.fast = Envs.RELAX_HY4_FLASH
-        self.fa4 = Envs.RELAX_HY4_FA4
-        self.cache_attention = Envs.RELAX_HY4_CACHE_ATTN
-        self.cache_gate = Envs.RELAX_HY4_CACHE_GATE
         self.window = cfg.sliding_window if windowed else None
         # Transformers may normalize layer_types without renaming the checkpoint's RoPE keys.
         if kind == "indexed_attention" and kind not in cfg.rope_parameters:
@@ -174,16 +136,16 @@ class Attention(nn.Module):
         self.v = cfg.swa_v_head_dim if windowed else cfg.v_head_dim
         h, q, kv = cfg.hidden_size, cfg.q_lora_rank, cfg.kv_lora_rank
         self.q_a_proj = nn.Linear(h, q, bias=False)
-        self.q_a_layernorm = Norm(q, cfg.rms_norm_eps)
+        self.q_a_layernorm = Norm(q, cfg.rms_norm_eps, packed)
         self.q_b_proj = nn.Linear(q, self.heads * (self.nope + self.rope), bias=False)
         self.kv_a_proj_with_mqa = nn.Linear(h, kv + self.rope, bias=False)
-        self.kv_a_layernorm = Norm(kv, cfg.rms_norm_eps)
+        self.kv_a_layernorm = Norm(kv, cfg.rms_norm_eps, packed)
         self.kv_b_proj = nn.Linear(kv, self.heads * (self.nope + self.v), bias=False)
         self.linear_gate = nn.Linear(h, self.heads * self.v, bias=False)
         self.o_proj = nn.Linear(self.heads * self.v, h, bias=False)
-        self.post_proj_norm = Norm(h, cfg.rms_norm_eps)
+        self.post_proj_norm = Norm(h, cfg.rms_norm_eps, packed)
         self.learnable_sink_param = nn.Parameter(torch.zeros(self.heads, dtype=torch.float32))
-        self.compressed_indexer = None if windowed else Indexer(cfg)
+        self.compressed_indexer = None if windowed else Indexer(cfg, packed)
 
     def attend(self, q: Tensor, k: Tensor, v: Tensor, keep: Tensor) -> Tensor:
         logits = (q.transpose(0, 1) @ k.permute(1, 2, 0)).float() * q.size(-1) ** -0.5
@@ -192,7 +154,7 @@ class Attention(nn.Module):
         probs = torch.cat((logits, sink), -1).softmax(-1)[..., :-1].to(v.dtype)
         return (probs @ v.transpose(0, 1)).transpose(0, 1)
 
-    def _project(self, x: Tensor, pos: Tensor, coordinates: Tensor | None):
+    def _project(self, x: Tensor, pos: Tensor, coordinates: Tensor | None, *, packed: bool = False):
         length = x.size(0)
         if self._inv_freq.device != x.device:
             self._inv_freq = self._inv_freq.to(x.device)
@@ -210,13 +172,7 @@ class Attention(nn.Module):
         latent = self.kv_a_layernorm(kv[:, : -self.rope])
         projected = self.kv_b_proj(latent).view(length, self.heads, -1)
         rope = rotate(kv[:, -self.rope :], angles)
-        if (
-            self.fa4
-            and query.is_cuda
-            and query.dtype == torch.bfloat16
-            and self.heads % 8 == 0
-            and (self.nope, self.rope, self.v) == (192, 64, 256)
-        ):
+        if packed and self.heads % 8 == 0:
             from .qkv import PackedQKV
 
             q, k, v = PackedQKV.apply(query, projected, rope, angles)
@@ -232,7 +188,7 @@ class Attention(nn.Module):
         q, k, v, latent_q, angles = self._project(x, pos, coordinates)
         mask = self.compressed_indexer(x, latent_q, angles) if self.compressed_indexer is not None else None
         chunks = []
-        tile = 512 if self.fast and x.is_cuda and length <= 4096 else 128
+        tile = 128
         for i in range(0, length, tile):
             end = min(i + tile, length)
             start = max(0, i - self.window + 1) if self.window else 0
@@ -243,7 +199,7 @@ class Attention(nn.Module):
             if mask is not None:
                 keep &= mask[i:end, pos[start:end] // self.compressed_indexer.group]
             args = (q[i:end], k[start:end], v[start:end], keep)
-            if not self.window and length > 2048 and tile == 128 and torch.is_grad_enabled():
+            if not self.window and length > 2048 and torch.is_grad_enabled():
                 # During outer layer recomputation, bound the saved probability matrices
                 # to one query tile. Pass views instead of closing over mutable indices.
                 chunks.append(checkpoint(self.attend, *args, use_reentrant=False, preserve_rng_state=False))
@@ -253,14 +209,12 @@ class Attention(nn.Module):
         return self.post_proj_norm(self.o_proj(out))
 
     def _flash(self, q, k, v, cu, longest, cache):
-        if self.fa4:
-            from .fa4 import Flash4
+        from .fa4 import Flash4
 
-            return Flash4.apply(q, k, v, self.learnable_sink_param, cu, longest, self.window, None, cache, None)
-        return _FlashSink.apply(q, k, v, self.learnable_sink_param, cu, longest, self.window, cache)
+        return Flash4.apply(q, k, v, self.learnable_sink_param, cu, longest, self.window, None, cache, None)
 
     def _gated_output(self, x, out, cache):
-        if cache is not None and self.cache_gate:
+        if cache is not None:
             projected = _GatedOutput.apply(x, out, self.linear_gate.weight, self.o_proj.weight, cache)
         else:
             projected = self.o_proj(out * self.linear_gate(x).sigmoid())
@@ -270,15 +224,15 @@ class Attention(nn.Module):
         self, x: Tensor, positions: Tensor, cu: Tensor, longest: int, coordinates: Tensor | None, cache=None
     ) -> Tensor:
         # Use a single set of projections across documents without mixing their attention.
-        q, k, v, _, _ = self._project(x, positions, coordinates)
+        q, k, v, _, _ = self._project(x, positions, coordinates, packed=True)
         out = self._flash(q, k, v, cu, longest, cache)
         return self._gated_output(x, out.flatten(1), cache)
 
     def indexed_packed(self, x, lengths, coordinates, packing, replay, cache=None):
-        from .indexed import Indexed
+        from .fa4 import Flash4
 
         pos, _, _ = packing
-        q, k, v, latent, angles = self._project(x, pos, coordinates)
+        q, k, v, latent, angles = self._project(x, pos, coordinates, packed=True)
         sparse = self.compressed_indexer
         limit = sparse.limit * sparse.group
         short = []
@@ -297,13 +251,9 @@ class Attention(nn.Module):
                     mask = sparse(x[sl], latent[sl], angles[sl])
                     if replay is not None:
                         replay[name] = mask
-                if self.fa4 and sparse.group == 4:
-                    from .fa4 import Flash4
-
-                    block = Flash4.apply(q[sl], k[sl], v[sl], self.learnable_sink_param, None, n, None, mask, cache, j)
-                else:
-                    block = Indexed.apply(q[sl], k[sl], v[sl], mask, self.learnable_sink_param, sparse.group, cache, j)
-                blocks.append(block)
+                blocks.append(
+                    Flash4.apply(q[sl], k[sl], v[sl], self.learnable_sink_param, None, n, None, mask, cache, j)
+                )
             base += n
         if short:
 
@@ -321,16 +271,16 @@ class Attention(nn.Module):
         self, x: Tensor, lengths: tuple[int, ...], coordinates: Tensor | None = None, packing=None, replay=None
     ) -> Tensor:
         if (
-            self.fast
-            and packing is not None
+            packing is not None
             and x.is_cuda
             and x.dtype == torch.bfloat16
-            and self.nope + self.rope == self.v == 256
+            and (self.nope, self.rope, self.v) == (192, 64, 256)
+            and (self.window or self.compressed_indexer.group == 4)
         ):
             # A layer-local reentrant checkpoint owns the dictionary. Bound
             # retained activations to the normal 256K / CP16 shard size plus
             # alignment. A long document can occupy an entire rank by itself.
-            cache = replay if self.cache_attention and len(x) <= 17408 else None
+            cache = replay if len(x) <= PACKED_TOKEN_LIMIT else None
             pos, cu, longest = packing
             if self.window or longest <= self.compressed_indexer.limit * self.compressed_indexer.group:
                 return self.packed(x, pos, cu, longest, coordinates, cache)

@@ -20,14 +20,14 @@ def _check_relative(actual, reference, limit):
     assert (actual.float() - reference.float()).norm() <= limit * reference.float().norm()
 
 
-def test_packed_head_preserves_fp32_scores_and_gradients(monkeypatch):
+def test_packed_head_preserves_fp32_scores_and_gradients():
     from relax.models.hy_v4_flash.model import OutputHead
 
     torch.manual_seed(419)
     head = OutputHead(3072, 8192, bias=False, device="cuda", dtype=torch.bfloat16)
     x = torch.randn(137, 1, 3072, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     labels = torch.randint(8192, (len(x),), device="cuda")
-    monkeypatch.setenv("RELAX_HY4_FAST_HEAD", "1")
+    head.packed = True
     logits, _ = head(x)
     expected = torch.nn.functional.linear(x.float(), head.weight.float())
     assert logits.dtype == torch.float32
@@ -60,23 +60,13 @@ def test_stream_mix_handles_four_streams_and_noncontiguous_gradients(post):
         _check_relative(got, ref, 2e-4)
 
 
-@pytest.mark.parametrize(
-    "fa4",
-    [
-        False,
-        pytest.param(
-            True,
-            marks=pytest.mark.skipif(
-                os.getenv("RELAX_RUN_BLACKWELL_GPU_TESTS") != "1",
-                reason="Requires the Relax SM103 image with pinned FA4",
-            ),
-        ),
-    ],
+@pytest.mark.skipif(
+    os.getenv("RELAX_RUN_BLACKWELL_GPU_TESTS") != "1",
+    reason="Requires the Relax SM103 image with pinned FA4",
 )
 @pytest.mark.parametrize("indexed,t", [(False, 2173), (True, 2173), (True, 4128)])
-def test_checkpoint_attention_respects_window_groups_and_learned_sink(indexed, t, fa4):
-    from relax.models.hy_v4_flash.attention import _FlashSink
-    from relax.models.hy_v4_flash.indexed import Indexed
+def test_checkpoint_attention_respects_window_groups_and_learned_sink(indexed, t):
+    from relax.models.hy_v4_flash.fa4 import Flash4
 
     torch.manual_seed(43)
     h = 4
@@ -95,15 +85,9 @@ def test_checkpoint_attention_respects_window_groups_and_learned_sink(indexed, t
     cache = {}
 
     def packed(q, k, v, sink):
-        if fa4:
-            from relax.models.hy_v4_flash.fa4 import Flash4
-
-            if indexed:
-                return Flash4.apply(q, k, v, sink, None, t, None, mask, cache, 0)
-            return Flash4.apply(q, k, v, sink, cu, t - 127, 512, None, cache, None)
         if indexed:
-            return Indexed.apply(q, k, v, mask, sink, 4, cache, 0)
-        return _FlashSink.apply(q, k, v, sink, cu, t - 127, 512, cache)
+            return Flash4.apply(q, k, v, sink, None, t, None, mask, cache, 0)
+        return Flash4.apply(q, k, v, sink, cu, t - 127, 512, None, cache, None)
 
     tensors = [a.requires_grad_() for a in (q, k, v, sink)]
     out = checkpoint(packed, *tensors, use_reentrant=True)
@@ -163,12 +147,11 @@ def test_stream_projection_preserves_gate_logits_and_gradients(branches):
 
 
 @pytest.mark.parametrize("dim", [512, 1024, 3072])
-def test_norm_keeps_bf16_rounding_before_scale(dim, monkeypatch):
+def test_norm_keeps_bf16_rounding_before_scale(dim):
     from relax.models.hy_v4_flash.attention import Norm
 
     torch.manual_seed(17)
-    monkeypatch.setenv("RELAX_HY4_FUSED_STREAMS", "1")
-    norm = Norm(dim, 1e-5).cuda().bfloat16()
+    norm = Norm(dim, 1e-5, packed=True).cuda().bfloat16()
     with torch.no_grad():
         norm.weight.uniform_(0.5, 1.5)
     x = torch.randn(137, dim + 64, device="cuda", dtype=torch.bfloat16)[:, :dim].requires_grad_()

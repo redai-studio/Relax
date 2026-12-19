@@ -63,3 +63,27 @@ def test_hy4_placeholder_check_on_each_pipeline_stage(first):
         with pytest.raises(RuntimeError, match="image placeholders"):
             stage(ids, (5, 2), image_layout=bad, **kwargs)
     stage(torch.ones_like(ids), (5, 2), **({} if first else dict(incoming=incoming)))
+
+
+def test_packed_runtime_uses_native_dispatcher_settings():
+    provider = object.__new__(Hy4Provider)
+    args = SimpleNamespace(
+        context_parallel_size=16,
+        moe_token_dispatcher_type="flex",
+        moe_flex_dispatcher_backend="deepepv2",
+        moe_flex_dispatcher_num_sms=96,
+    )
+    provider.configure_runtime(args)
+    assert args.pack_sft_head and args.global_packed_thd_cp and args.uses_unsplit_forward
+    assert provider.dispatch_sms == 96
+    args.hy4_record_routes = "record"
+    args.hy4_expert_loads = "loads.json"
+    with pytest.raises(ValueError, match="calibration"):
+        provider.configure_runtime(args)
+    args.hy4_record_routes = args.hy4_expert_loads = None
+    args.context_parallel_size = 1
+    with pytest.raises(ValueError, match="DeepEP"):
+        provider.configure_runtime(args)
+    args.moe_token_dispatcher_type = "alltoall"
+    provider.configure_runtime(args)
+    assert provider.dispatch_sms is None and not args.pack_sft_head

@@ -74,11 +74,11 @@ export SCRIPT=examples/opensearch_vl/scripts/run-hy4-flash-base-32xgpu.sh
 export HF_CHECKPOINT="${MODEL_DIR}/Hy4-flash-base"
 export EXP_NAME=hy4-opensearch-100
 export TRAIN_STEPS=100 GLOBAL_BATCH_SIZE=32 SEQ_LENGTH=32768
-export HY4_WEIGHTS_ONLY=1 LEARNING_RATE=5e-6 EVAL_INTERVAL=100 SAVE_INTERVAL=100
-export HY4_DATA_DIR="${DATA_DIR}/hy4"
+export LEARNING_RATE=5e-6 EVAL_INTERVAL=100 SAVE_INTERVAL=100
+prepared="${DATA_DIR}/hy4"
 python3 examples/opensearch_vl/tools/prepare_hy4.py \
-  "${DATA_DIR}/opensearch_vl/32k" "${HY4_DATA_DIR}/opensearch_vl/32k"
-DATA_DIR="$HY4_DATA_DIR" bash scripts/entrypoint/ray-job.sh "$SCRIPT" relax
+  "${DATA_DIR}/opensearch_vl/32k" "${prepared}/opensearch_vl/32k"
+DATA_DIR="$prepared" bash scripts/entrypoint/ray-job.sh "$SCRIPT" relax --no-save-optim
 python3 -m relax.models.hy_v4_flash.export --native-template --workers 4 \
   --checkpoint "${SAVE_DIR}/${EXP_NAME}/iter_0000099" --base "$HF_CHECKPOINT" \
   --output "${SAVE_DIR}/${EXP_NAME}/hy4-hf-final"

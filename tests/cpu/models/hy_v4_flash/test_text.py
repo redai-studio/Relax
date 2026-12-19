@@ -448,21 +448,24 @@ def test_expert_lpt_import_keeps_gate_bias_and_expert_gradients_aligned(tmp_path
             loader.load(shards[0], 0, 2, bad)
 
 
-def test_cp_lpt_audit_creates_node_local_directory(tmp_path, monkeypatch):
-    import json
-
+def test_cp_lpt_keeps_document_and_image_boundaries_on_both_stages():
     from relax.models.hy_v4_flash.doc_cp import local_inputs
 
-    root = tmp_path / "local" / "trace"
-    monkeypatch.setenv("HY4_PACK_AUDIT", str(root))
     params = SimpleNamespace(cu_seqlens_q_cpu=[0, 8, 12, 16], valid_seqlens_q_cpu=[7, 4, 3])
     cp = SimpleNamespace(rank=lambda: 1, size=lambda: 2)
-    for _ in range(2):
-        result = local_inputs(torch.arange(16)[None], params, (), None, cp, True)
-        torch.testing.assert_close(result[0], torch.arange(8, 16)[None])
-    rows = [json.loads(line) for line in (root / "1-1.jsonl").read_text().splitlines()]
-    assert len(rows) == 2 and rows[0] == rows[1]
-    assert rows[0]["docs"] == [1, 2] and rows[0]["local_tokens"] == 7 and rows[0]["physical"] == 16
+    layout = (((0, 2, 2),), (), ((1, 2, 2),))
+    pixels = torch.arange(8)[:, None]
+    for first in (True, False):
+        ids, lengths, images, local, restore = local_inputs(
+            torch.arange(16)[None], params, layout, pixels if first else None, cp, first
+        )
+        torch.testing.assert_close(ids, torch.arange(8, 16)[None])
+        assert lengths == (4, 4) and images == layout[1:]
+        assert restore[1] == [[0], [1, 2]]
+        if first:
+            torch.testing.assert_close(local, pixels[4:])
+        else:
+            assert local is None
 
 
 def test_route_profile_counts_physical_assignments_and_rejects_missing_peer(tmp_path, monkeypatch):

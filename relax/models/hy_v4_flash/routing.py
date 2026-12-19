@@ -163,10 +163,9 @@ class Experts(nn.Module):
 
     def forward(self, x: Tensor, ids: Tensor, scores: Tensor, replay: dict | None = None) -> Tensor:
         n = self.down_proj.size(0)
-        from relax.utils.env import Envs
 
         fast = (
-            Envs.RELAX_HY4_FUSED_MOE
+            replay is not None
             and x.is_cuda
             and x.dtype == torch.bfloat16
             and x.size(-1) == 1536

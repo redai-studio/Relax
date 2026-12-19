@@ -73,6 +73,5 @@ def _worker(rank: int, path: str) -> None:
     reason="Requires four NVLink GPUs and the pinned Relax DeepEP v2 image",
 )
 def test_deepep_recomputed_expert_outputs_and_gradients(monkeypatch, tmp_path):
-    monkeypatch.setenv("RELAX_HY4_FUSED_MOE", "1")
     monkeypatch.setenv("EP_DISABLE_GIN", "1")
     mp.spawn(_worker, args=((tmp_path / "init").as_uri(),), nprocs=4, join=True)

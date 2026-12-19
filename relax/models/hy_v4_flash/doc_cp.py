@@ -2,11 +2,6 @@
 
 """Whole-document context parallelism for packed HY4 training."""
 
-import json
-import os
-from functools import lru_cache
-from pathlib import Path
-
 import torch
 
 from .routing import _Exchange
@@ -46,15 +41,6 @@ def zigzag(x, lengths, bins, cp):
     return torch.cat(chunks)
 
 
-@lru_cache(maxsize=1)
-def _audit_dir(path: str) -> Path:
-    # The launcher creates the directory on its host. Other hosts may
-    # use node-local storage to avoid synchronous shared writes.
-    root = Path(path)
-    root.mkdir(parents=True, exist_ok=True)
-    return root
-
-
 def local_inputs(ids, params, layout, pixels, cp, first):
     cu = params.cu_seqlens_q_cpu
     valid = params.valid_seqlens_q_cpu
@@ -75,21 +61,4 @@ def local_inputs(ids, params, layout, pixels, cp, first):
         pixels = torch.cat([buf[j] for j in docs]) if any(local_layout) else None
     if not any(local_layout):
         local_layout = ()
-    path = os.environ.get("HY4_PACK_AUDIT")
-    if path:
-        rec = dict(
-            cp=cp.rank(),
-            first=first,
-            docs=docs,
-            total=sum(valid),
-            physical=sum(lengths),
-            local_tokens=sum(valid[j] for j in docs),
-            local_physical=ids.numel(),
-            images=sum(map(len, local_layout)),
-            visual=sum(h // 2 * (w // 2 + 1) for spans in local_layout for _, h, w in spans),
-            lengths=[valid[j] for j in docs],
-            patches=0 if pixels is None else pixels.shape[0],
-        )
-        with (_audit_dir(path) / f"{int(first)}-{cp.rank()}.jsonl").open("a") as out:
-            print(json.dumps(rec), file=out)
     return ids, tuple(lengths[j] for j in docs), local_layout, pixels, (lengths, bins, cp)

@@ -216,24 +216,6 @@ class Envs(metaclass=_EnvsMeta):
     USER = EnvProperty("USER", str, None)
     LOGNAME = EnvProperty("LOGNAME", str, None)
 
-    # Hy4 SFT performance options
-    RELAX_HY4_FUSED_STREAMS = EnvProperty("RELAX_HY4_FUSED_STREAMS", bool, False)
-    RELAX_HY4_FAST_ROUTER = EnvProperty("RELAX_HY4_FAST_ROUTER", bool, False)
-    RELAX_HY4_RECORD_ROUTES = EnvProperty("RELAX_HY4_RECORD_ROUTES", str, "")
-    RELAX_HY4_EXPERT_LOADS = EnvProperty("RELAX_HY4_EXPERT_LOADS", str, "")
-    RELAX_HY4_DEEPEP = EnvProperty("RELAX_HY4_DEEPEP", bool, False)
-    RELAX_HY4_FA4 = EnvProperty("RELAX_HY4_FA4", bool, False)
-    RELAX_HY4_FAST_HEAD = EnvProperty("RELAX_HY4_FAST_HEAD", bool, False)
-    RELAX_HY4_DEEPEP_SMS = EnvProperty("RELAX_HY4_DEEPEP_SMS", int, 0)
-    RELAX_HY4_LOCAL_ENGRAM = EnvProperty("RELAX_HY4_LOCAL_ENGRAM", bool, False)
-    RELAX_HY4_CACHE_DISPATCH = EnvProperty("RELAX_HY4_CACHE_DISPATCH", bool, False)
-    RELAX_HY4_CACHE_GATE = EnvProperty("RELAX_HY4_CACHE_GATE", bool, False)
-    RELAX_HY4_CACHE_ATTN = EnvProperty("RELAX_HY4_CACHE_ATTN", bool, False)
-    RELAX_HY4_PACKED_HEAD = EnvProperty("RELAX_HY4_PACKED_HEAD", bool, False)
-    RELAX_HY4_FUSED_MOE = EnvProperty("RELAX_HY4_FUSED_MOE", bool, False)
-    RELAX_HY4_FLASH = EnvProperty("RELAX_HY4_FLASH", bool, False)
-    RELAX_HY4_REPLAY = EnvProperty("RELAX_HY4_REPLAY", bool, False)
-
     # ------------- OPD / SGLang patches -------------
     RELAX_OPD_PER_POS_TOKEN_IDS = EnvProperty("RELAX_OPD_PER_POS_TOKEN_IDS", bool, False)
     RELAX_REPLAY_REFERENCES = EnvProperty("RELAX_REPLAY_REFERENCES", bool, False)

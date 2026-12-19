@@ -18,8 +18,6 @@ from megatron.core.enums import ModelType
 from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from torch import Tensor
 
-from relax.utils.env import Envs
-
 from .assets import check_base
 from .model import Stage
 from .vision import VisionTower
@@ -43,8 +41,16 @@ class Hy4Model(MegatronModule):
         with torch.device("meta"):
             # Frozen rows can be replicated across expert groups. The trainable
             # Engram projections still use the full data-parallel group.
-            owners = self.ep if Envs.RELAX_HY4_LOCAL_ENGRAM else self.dp
-            stage = Stage(config.hy4_text, start, stop, self.ep, owners)
+            owners = self.ep if config.dispatch_sms is not None else self.dp
+            stage = Stage(
+                config.hy4_text,
+                start,
+                stop,
+                self.ep,
+                owners,
+                dispatch_sms=config.dispatch_sms,
+                record_routes=config.record_routes,
+            )
         device = torch.device("cuda", torch.cuda.current_device())
         for path, module in stage.named_modules():
             for name, param in list(module.named_parameters(recurse=False)):
@@ -129,6 +135,10 @@ class Hy4Provider(GPTModelProvider):
     hy4_text: Any = None
     hy4_vision: Any = None
     relax_is_multimodal: bool = False
+    # None selects the reference recipe. Zero lets DeepEP choose its SM count.
+    dispatch_sms: int | None = None
+    record_routes: str | None = None
+    expert_loads: str | None = None
 
     @property
     def relax_multimodal_input_packer_path(self) -> str | None:
@@ -145,7 +155,17 @@ class Hy4Provider(GPTModelProvider):
         self.relax_is_multimodal = "image" in keys
         # _initialize_model_provider snapshots these fields before configure_runtime.
         # Refresh all three together so train and forward_only use identical packing.
-        if getattr(args, "context_parallel_size", 1) > 1:
+        cp = getattr(args, "context_parallel_size", 1)
+        flex = getattr(args, "moe_token_dispatcher_type", None) == "flex"
+        if flex and (cp <= 1 or getattr(args, "moe_flex_dispatcher_backend", None) != "deepepv2"):
+            raise ValueError("HY4 flex requires whole-document CP and DeepEP v2")
+        self.dispatch_sms = (getattr(args, "moe_flex_dispatcher_num_sms", None) or 0) if flex else None
+        self.record_routes = getattr(args, "hy4_record_routes", None)
+        self.expert_loads = getattr(args, "hy4_expert_loads", None)
+        if self.record_routes and (self.expert_loads or not flex):
+            raise ValueError("HY4 route calibration requires flex and the original expert order")
+        args.pack_sft_head = flex
+        if cp > 1:
             if getattr(args, "dynamic_context_parallel", False) or getattr(args, "allgather_cp", False):
                 raise ValueError("HY4 whole-document CP needs static zigzag loss")
             args.global_packed_thd_cp = True
@@ -218,12 +238,12 @@ class Hy4Bridge(MegatronModelBridge):
     ) -> list:
         models = megatron_model if isinstance(megatron_model, list) else [megatron_model]
         weights = Weights(Path(hf_pretrained.model_name_or_path))
-        path = Envs.RELAX_HY4_EXPERT_LOADS
-        counts = json.loads(Path(path).read_text()) if path else None
         for model in models:
             while hasattr(model, "module"):
                 model = model.module
             if weights.root != Path(model.config.hy4_path).resolve():
                 raise ValueError("Hy4 weights and frozen Engram tables must use the same checkpoint")
+            path = model.config.expert_loads
+            counts = json.loads(Path(path).read_text()) if path else None
             weights.load(model.stage, model.ep.rank(), model.ep.size(), expert_loads=counts)
         return models
