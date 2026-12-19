@@ -72,6 +72,7 @@ bash scripts/entrypoint/ray-job.sh scripts/training/sft/run-hy4-multimodal-256k.
 | `RELAX_HY4_FUSED_STREAMS`                | 融合四路归一化、加权归约和残差更新，保留 FP32 中间运算。                                                                                 |
 | `RELAX_HY4_FA4`                          | 启用 [Relax 独立 FA4](../../../docker/blackwell-runtime.md) 和融合 QKV 重排。默认关闭。设为 0 使用 ATen 滑窗注意力和 Triton 稀疏注意力。 |
 | `RELAX_HY4_DEEPEP`                       | 使用镜像中的 DeepEP v2 在节点内展开 EP8 路由。默认关闭。仅用于同一 NVLink 域内的专家并行组，脚本同时设置 `EP_DISABLE_GIN=1`。            |
+| `RELAX_HY4_CACHE_GATE`                   | 在注意力缓存生效时额外保留输出门值和投影结果，重算跳过两次矩阵乘法。默认关闭。                                                           |
 | `RELAX_HY4_FAST_ROUTER`                  | 同一微批复用 FP32 路由投影值，反向将梯度分成三份 BF16 残差并用 FP32 累加。默认关闭。                                                     |
 | `RELAX_FUSED_LOGPROB_ENTROPY`            | 对分块输出使用仓库的 Triton 融合打分。默认关闭。                                                                                         |
 | `SFT_IN_FLIGHT` / `SFT_PREFETCH_WORKERS` | 在途批次数和预取线程数，默认值分别为 2 和 8。增大在途批次数会增加主机内存需求。                                                          |

@@ -222,6 +222,7 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_HY4_DEEPEP = EnvProperty("RELAX_HY4_DEEPEP", bool, False)
     RELAX_HY4_FA4 = EnvProperty("RELAX_HY4_FA4", bool, False)
     RELAX_HY4_FAST_HEAD = EnvProperty("RELAX_HY4_FAST_HEAD", bool, False)
+    RELAX_HY4_CACHE_GATE = EnvProperty("RELAX_HY4_CACHE_GATE", bool, False)
     RELAX_HY4_CACHE_ATTN = EnvProperty("RELAX_HY4_CACHE_ATTN", bool, False)
     RELAX_HY4_PACKED_HEAD = EnvProperty("RELAX_HY4_PACKED_HEAD", bool, False)
     RELAX_HY4_FUSED_MOE = EnvProperty("RELAX_HY4_FUSED_MOE", bool, False)

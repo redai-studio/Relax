@@ -128,6 +128,28 @@ class Indexer(nn.Module):
         return keep
 
 
+class _GatedOutput(torch.autograd.Function):
+    """Reuse the BF16 gate and projected output during layer recomputation."""
+
+    @staticmethod
+    def forward(ctx, x, attended, gate_weight, out_weight, cache):
+        if "gated_output" in cache:
+            gate, result = cache.pop("gated_output")
+        else:
+            gate = (x @ gate_weight.T).sigmoid()
+            result = (attended * gate) @ out_weight.T
+            cache["gated_output"] = gate, result
+        ctx.save_for_backward(x, attended, gate_weight, out_weight, gate)
+        return result
+
+    @staticmethod
+    def backward(ctx, grad):
+        x, attended, gate_weight, out_weight, gate = ctx.saved_tensors
+        hidden_grad = grad @ out_weight
+        dgate = torch.ops.aten.sigmoid_backward(hidden_grad * attended, gate)
+        return dgate @ gate_weight, hidden_grad * gate, dgate.T @ x, grad.T @ (gate * attended), None
+
+
 class Attention(nn.Module):
     def __init__(self, cfg: Any, layer: int) -> None:
         super().__init__()
@@ -136,6 +158,7 @@ class Attention(nn.Module):
         self.fast = Envs.RELAX_HY4_FLASH
         self.fa4 = Envs.RELAX_HY4_FA4
         self.cache_attention = Envs.RELAX_HY4_CACHE_ATTN
+        self.cache_gate = Envs.RELAX_HY4_CACHE_GATE
         self.window = cfg.sliding_window if windowed else None
         # Transformers may normalize layer_types without renaming the checkpoint's RoPE keys.
         if kind == "indexed_attention" and kind not in cfg.rope_parameters:
@@ -236,14 +259,20 @@ class Attention(nn.Module):
             return Flash4.apply(q, k, v, self.learnable_sink_param, cu, longest, self.window, None, cache, None)
         return _FlashSink.apply(q, k, v, self.learnable_sink_param, cu, longest, self.window, cache)
 
+    def _gated_output(self, x, out, cache):
+        if cache is not None and self.cache_gate:
+            projected = _GatedOutput.apply(x, out, self.linear_gate.weight, self.o_proj.weight, cache)
+        else:
+            projected = self.o_proj(out * self.linear_gate(x).sigmoid())
+        return self.post_proj_norm(projected)
+
     def packed(
         self, x: Tensor, positions: Tensor, cu: Tensor, longest: int, coordinates: Tensor | None, cache=None
     ) -> Tensor:
         # Use a single set of projections across documents without mixing their attention.
         q, k, v, _, _ = self._project(x, positions, coordinates)
         out = self._flash(q, k, v, cu, longest, cache)
-        out = out.flatten(1) * self.linear_gate(x).sigmoid()
-        return self.post_proj_norm(self.o_proj(out))
+        return self._gated_output(x, out.flatten(1), cache)
 
     def indexed_packed(self, x, lengths, coordinates, packing, replay, cache=None):
         from .indexed import Indexed
@@ -286,8 +315,7 @@ class Attention(nn.Module):
             vals = self._flash(select(q), select(k), select(v), cum, max(small), cache)
             for (j, _, _), block in zip(short, vals.split(small), strict=True):
                 blocks[j] = block
-        out = torch.cat(blocks).flatten(1) * self.linear_gate(x).sigmoid()
-        return self.post_proj_norm(self.o_proj(out))
+        return self._gated_output(x, torch.cat(blocks).flatten(1), cache)
 
     def forward(
         self, x: Tensor, lengths: tuple[int, ...], coordinates: Tensor | None = None, packing=None, replay=None

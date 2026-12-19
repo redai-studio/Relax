@@ -200,6 +200,29 @@ def test_replayed_router_preserves_exact_logits_and_sparse_gradients():
         _check_relative(got, ref, 0.001)
 
 
+def test_recomputed_output_gate_matches_bf16_and_releases_cache():
+    from relax.models.hy_v4_flash.attention import _GatedOutput
+
+    torch.manual_seed(127)
+
+    def matrix(n, d):
+        return (torch.randn(n, d, device="cuda", dtype=torch.bfloat16) * 0.02).requires_grad_()
+
+    inputs = (matrix(227, 512), matrix(227, 2048), matrix(2048, 512), matrix(512, 2048))
+    x, attended, gate, w = inputs
+    cache = {}
+    out = checkpoint(_GatedOutput.apply, *inputs, cache, use_reentrant=True, preserve_rng_state=False)
+    assert "gated_output" in cache
+    reference = (attended * (x @ gate.T).sigmoid()) @ w.T
+    assert torch.equal(reference, out)
+    grad = torch.randn_like(out)
+    expected = torch.autograd.grad(reference, inputs, grad)
+    out.backward(grad)
+    assert not cache
+    for t, ref in zip(inputs, expected, strict=True):
+        assert torch.equal(t.grad, ref)
+
+
 @pytest.mark.skipif(
     os.getenv("RELAX_RUN_BLACKWELL_GPU_TESTS") != "1",
     reason="Large-index regression requires space for more than 2**31 BF16 elements",
