@@ -36,25 +36,24 @@ BACKEND_ARGS=(
     --turbo-config "$TURBO_CONFIG"
 )
 
-# Leave SAVE_DIR unset to benchmark from the initial weights without checkpoint I/O.
+# AdamWSwap keeps its moments outside the device tensors exposed to DCP.
 CKPT_ARGS=(
     --hf-checkpoint "$HF_CHECKPOINT"
+    --no-save-optim
+    --no-load-optim
 )
 if [[ -n "${SAVE_DIR:-}" ]]; then
+    echo "Saving weights only to $SAVE_DIR/$EXP_NAME-$now (no automatic resume)" >&2
     CKPT_ARGS+=(
-        --save "$SAVE_DIR/$EXP_NAME"
+        --save "$SAVE_DIR/$EXP_NAME-$now"
         --save-interval "${SAVE_INTERVAL:-25}"
         --max-actor-ckpt-to-keep 2
     )
-    if [[ -f "$SAVE_DIR/$EXP_NAME/latest_checkpointed_iteration.txt" ]]; then
-        CKPT_ARGS+=(--load "$SAVE_DIR/$EXP_NAME")
-    fi
 fi
 
 SFT_ARGS=(
     --loss-type sft
     --num-rollout "${NUM_STEPS:-50}"
-    --num-epoch 1
     --global-batch-size 512
     --micro-batch-size "${MICRO_BATCH_SIZE:-1}"
     --max-tokens-per-gpu "$((32768 / KV_CP))"
@@ -115,6 +114,7 @@ if [[ "${USE_CLEARML:-0}" == 1 ]]; then
         --tb-experiment-name "$EXP_NAME-$now"
     )
 fi
+TRAIN_ARGS+=("$@")
 
 if [[ "${DRY_RUN:-0}" == 1 ]]; then
     printf '%q ' python3 -m relax.entrypoints.train "${TRAIN_ARGS[@]}"
@@ -129,7 +129,7 @@ export RELAX="$RELAX_ROOT" FSDP_TURBO_ROOT
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}" MKL_NUM_THREADS="${MKL_NUM_THREADS:-4}" OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
 export HCCL_SOCKET_IFNAME="${HCCL_SOCKET_IFNAME:-$GLOO_SOCKET_IFNAME}"
 export TP_SOCKET_IFNAME="${TP_SOCKET_IFNAME:-$GLOO_SOCKET_IFNAME}"
-export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export PYTORCH_NPU_ALLOC_CONF="${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:True}"
 export HCCL_NPU_SOCKET_PORT_RANGE="${HCCL_NPU_SOCKET_PORT_RANGE:-auto}"
 export HCCL_CONNECT_TIMEOUT="${HCCL_CONNECT_TIMEOUT:-900}"
 export HCCL_EXEC_TIMEOUT="${HCCL_EXEC_TIMEOUT:-900}"
@@ -138,6 +138,8 @@ test -r "$FSDP_TURBO_ROOT/fsdp_turbo/__init__.py" || { echo "Missing FSDPTurbo c
 test -s "$DATA_PATH" || { echo "Missing training data" >&2; exit 1; }
 if [[ -z "${RELAX_ENTRYPOINT_MODE:-}" ]]; then
     export RELAX_SKIP_CLUSTER_CLEANUP=1
+    # ray-job.sh builds a fresh runtime environment and can re-exec this script.
+    export _V41_RUNTIME_ENV_JSON="${RUNTIME_ENV_JSON:-}"
     source "$RELAX_ROOT/scripts/entrypoint/ray-job.sh"
     set +x
 fi
@@ -146,9 +148,16 @@ RUNTIME_ENV_JSON=$(python3 - <<'PY'
 import json
 import os
 
-runtime = json.loads(os.environ.get("RUNTIME_ENV_JSON", "{}"))
+runtime = json.loads(os.getenv("RUNTIME_ENV_JSON") or "{}")
+overrides = json.loads(os.getenv("_V41_RUNTIME_ENV_JSON") or "{}")
+custom_env = overrides.pop("env_vars", {})
+runtime.update(overrides)
 env = runtime.setdefault("env_vars", {})
-paths = [os.environ["FSDP_TURBO_ROOT"], os.environ["RELAX"], env.get("PYTHONPATH", os.getenv("PYTHONPATH", ""))]
+paths = [
+    os.environ["FSDP_TURBO_ROOT"], os.environ["RELAX"],
+    custom_env.pop("PYTHONPATH", ""), env.get("PYTHONPATH", os.getenv("PYTHONPATH", "")),
+]
+env.update(custom_env)
 env["PYTHONPATH"] = os.pathsep.join(filter(None, paths))
 env["RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES"] = "1"
 env["RAY_OVERRIDE_JOB_RUNTIME_ENV"] = "1"
@@ -158,7 +167,7 @@ for key in (
     "HCCL_CONNECT_TIMEOUT", "HCCL_EXEC_TIMEOUT", "PYTORCH_NPU_ALLOC_CONF",
     "OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
 ):
-    env[key] = os.environ[key]
+    env.setdefault(key, os.environ[key])
 print(json.dumps(runtime))
 PY
 )

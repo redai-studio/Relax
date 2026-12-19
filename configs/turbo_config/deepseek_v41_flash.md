@@ -41,8 +41,9 @@ export RAY_JOB_ADDRESS="http://${MASTER_ADDR:?Set MASTER_ADDR to the Ray head ad
 Use a single supernode and the BF16 multimodal checkpoint for the 50-step benchmark. Keep the original frozen Engram tables and their scales. Start from the initial weights with the supplied YAML and no checkpoint I/O. The script sets up the Ray job environment and skips cluster cleanup. `DRY_RUN=1` prints the training command without contacting Ray.
 
 ```bash
-unset SAVE_DIR TURBO_CONFIG RAY_NO_WAIT
+unset SAVE_DIR TURBO_CONFIG RAY_NO_WAIT USE_CLEARML NUM_STEPS MICRO_BATCH_SIZE RUNTIME_ENV_JSON
 export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True RELAX_SFT_SELECTIVE_LOGITS=1
 script=scripts/training/sft/run-deepseek-v4.1-flash-sft-fsdp-turbo-256xnpu.sh
 DRY_RUN=1 bash "$script"
 bash "$script"
@@ -50,9 +51,9 @@ bash "$script"
 
 The [40-layer plan](deepseek_v41_flash_40l.yaml) uses TP 1, KV CP 4, FSDP 64, EP 32, expert FSDP 8 and vocabulary parallelism 128. Four ranks share each example. The 64 data groups process eight examples each per optimizer step with a microbatch of one. The 8,192-token budget per rank covers a 32,768-token example. The run uses AdamWSwap, a 1,000-step cosine schedule, seed 1234, shuffled data, two in-flight SFT steps, manual GC every step and 1,024-row attention tiles. It prefetches one layer of parameters in each direction and offloads recomputation inputs. The PR patch uses eager sparse attention and eager mHC premix.
 
-For a quick check, set `NUM_STEPS=3`. For a throughput comparison, keep the same input file and seed, discard the warm-up step and divide the sum of `perf/actor_train_tokens` by the sum of `perf/actor_train_time` over steps 2–50. Use the sum of `perf/train_time` and `perf/train_wait_time` for throughput including waits. Divide by 128 for per-card rates.
+For a quick check, run `NUM_STEPS=3 bash "$script"`. The run follows the step count across epoch boundaries. Extra training arguments after the script name apply to both the preview and the Ray job. For a throughput comparison, keep the same input file and seed, discard the warm-up step and divide the sum of `perf/actor_train_tokens` by the sum of `perf/actor_train_time` over steps 2–50. Use the sum of `perf/train_time` and `perf/train_wait_time` for throughput including waits. Divide by 128 for per-card rates.
 
-For a separate run with checkpoints, set `SAVE_DIR` to shared storage and use a distinct `EXP_NAME`. The script saves every 25 steps by default, keeps two checkpoints and resumes from `$SAVE_DIR/$EXP_NAME` when its completion marker exists. Set `USE_CLEARML=1` to enable ClearML and the metrics service. Keep these options off to repeat the benchmark.
+For a separate run with weight snapshots, set `SAVE_DIR` to shared storage. Each run writes to `$SAVE_DIR/$EXP_NAME-<timestamp>` every 25 steps by default and keeps the last two checkpoints. The pinned AdamWSwap stores its moments on the CPU outside the optimizer state available to DCP. This recipe passes `--no-save-optim --no-load-optim` and never resumes automatically. Loading a snapshot starts with a fresh optimizer. Set `USE_CLEARML=1` to enable ClearML and the metrics service. Leave both options off for the benchmark.
 
 ### First four layers on 32 logical devices
 
