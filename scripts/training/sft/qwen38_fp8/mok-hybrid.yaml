@@ -1,0 +1,8 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+qwen38_fp8_projections: true
+qwen38_fp8_mok: true
+custom_megatron_before_train_step_hook_path: relax.models.qwen3_8.fp8.mok_hybrid.before_step
+qwen38_fp8_mok_transport: both
+qwen38_fp8_mok_direct: true
+qwen38_fp8_mok_fuse_fc1: true
+qwen38_fp8_mok_overlap_dx_dw: true

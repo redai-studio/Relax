@@ -1,12 +1,9 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Selective MoE FP8 compute and parameter storage for Qwen3.8 Flash Next.
+"""Qwen3.8 expert FP8 and the independent attention projection recipe.
 
-The GDN input projection contains small gate sections which make its TP shards
-incompatible with block-scaled FP8. Keep attention, vision, PLE and MTP in
-their original precision while quantizing the backbone's aligned expert GEMMs.
-The global recipe stays enabled for expert padding and activation
-recomputation.
+The default --fp8 path uses aligned expert GEMMs and keeps attention in BF16.
+The opt-in tensorwise projection recipe keeps the global context in BF16.
 """
 
 from argparse import Namespace
@@ -104,6 +101,10 @@ def _store_mxfp8_weights(module: torch.nn.Module) -> None:
 def configure_fp8(model: torch.nn.Module, args: Namespace) -> dict[str, str]:
     """Configure TE layers before DDP; optionally replace expert weight
     storage."""
+    if getattr(args, "qwen38_fp8_projections", False) is not False:
+        from .fp8.precision import configure_projections
+
+        return configure_projections(model, args)
     if not getattr(args, "fp8", None):
         return {}
     if not getattr(args, "bf16", False):
