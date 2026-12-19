@@ -45,7 +45,7 @@
 #   (each node, all four in parallel:)
 #   export MODEL_DIR=<dir holding Qwen3.8-Flash-Next> DATA_DIR=<dir with sft/data/...> \
 #          EXP_DIR=<dir for checkpoints>
-#   bash scripts/training/sft/run-qwen38-flash-next-48L-pokemon-mtp-64xnpu.sh
+#   bash scripts/training/sft/run-qwen38-flash-next-pokemon-mtp-64xnpu.sh
 #
 # Under an external entrypoint (RELAX_ENTRYPOINT_MODE set by spmd-multinode.sh /
 # ray-job-npu.sh) the auto-source is skipped and the run joins the existing
@@ -162,13 +162,6 @@ export HYDRA_FULL_ERROR=1
 # `${VAR-default}` not `${VAR:-default}` on purpose: an explicitly empty
 # PYTORCH_NPU_ALLOC_CONF must disable this, not silently take the default.
 export PYTORCH_NPU_ALLOC_CONF="${PYTORCH_NPU_ALLOC_CONF-expandable_segments:True}"
-
-# QSA indexer training: positive coefficient unfreezes the selector and enables
-# its auxiliary block-KL loss; 0 keeps the historical frozen inference-only
-# behaviour. The matching `indexer` pattern was removed from
-# --freeze-params-name-list above.
-export RELAX_QSA_INDEXER_LOSS_COEFF="${RELAX_QSA_INDEXER_LOSS_COEFF:-0.001}"
-export RELAX_QSA_INDEXER_LOSS_TOKENS="${RELAX_QSA_INDEXER_LOSS_TOKENS:-512}"
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
 # Auto-source local environment when not launched via an external entrypoint.
@@ -496,7 +489,9 @@ if [ "${SEQUENCE_PARALLEL:-1}" != "0" ]; then
    PERF_ARGS+=(--sequence-parallel)
 fi
 
-# Freeze the vision tower and only the PLE embedding table.
+# Freeze the vision tower, QSA indexer and PLE embedding table.
+# The pinned MindSpeed-Bridge freezes the pretrained indexer and selects
+# attention blocks without autograd.
 #
 #   MindSpeed-Bridge registers the tower as `vision_model` and exposes
 #   `visual` as a property. Keep both patterns for implementations that
@@ -510,11 +505,8 @@ fi
 # Each entry is a separate re.search pattern. Ray joins the arguments
 # into a shell command, so keep the names separate to avoid shell operators
 # such as pipes and parentheses in a combined pattern.
-# `indexer` is intentionally absent: the QSA selector is trained by its
-# auxiliary block-KL loss (RELAX_QSA_INDEXER_LOSS_COEFF, exported in the 8L/48L
-# recipes); keeping the name here would freeze away that only gradient path.
 TRAINABLE_ARGS=(
-   --freeze-params-name-list visual vision_model 'ple[.]ple_embedding[.]weight$'
+   --freeze-params-name-list visual vision_model indexer 'ple[.]ple_embedding[.]weight$'
 )
 
 WANDB_ARGS=(

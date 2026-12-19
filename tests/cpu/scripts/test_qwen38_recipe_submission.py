@@ -297,7 +297,7 @@ def test_npu_submission_keeps_admin_key_out_of_trace(tmp_path, entry):
         EXP_DIR=str(tmp_path),
         DATA_DIR=str(tmp_path),
     )
-    args = [SCRIPTS / "run-qwen38-flash-next-48L-pokemon-mtp-64xnpu.sh"]
+    args = [SCRIPTS / "run-qwen38-flash-next-pokemon-mtp-64xnpu.sh"]
     if entry == "ray-job":
         jq = tools / "jq"
         jq.write_text("#!/bin/sh\necho 127.0.0.1\n")
