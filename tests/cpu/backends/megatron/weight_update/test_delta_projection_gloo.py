@@ -29,7 +29,6 @@ from relax.backends.megatron.weight_update.delta_weight_sync.projection import (
 )
 from relax.backends.megatron.weight_update.delta_weight_sync.source import BridgeShardSource
 from relax.backends.megatron.weight_update.fusion import fusion_groups
-from relax.distributed.delta_weight_sync.driver import NativeFullFallback
 
 
 def _free_port() -> int:
@@ -197,7 +196,7 @@ class PLENGramEmbeddingMapping:
     tp_group = etp_group = ep_group = pp_group = None
 
 
-def test_build_export_index_skips_frozen_ple_and_falls_back_on_trainable_ple(monkeypatch):
+def test_build_export_index_skips_frozen_ple_and_tags_trainable_ple(monkeypatch):
     from megatron.core import parallel_state as mpu
 
     dist.init_process_group(backend="gloo", init_method=f"tcp://127.0.0.1:{_free_port()}", rank=0, world_size=1)
@@ -226,16 +225,17 @@ def test_build_export_index_skips_frozen_ple_and_falls_back_on_trainable_ple(mon
             "model.ple.shard_0.weight": ((4, 4), torch.bfloat16),
         }
 
-        with pytest.raises(NativeFullFallback, match="Trainable PLE table"):
-            build_export_index(
-                bridge,
-                [],
-                {},
-                metadata_group=gloo_group,
-                postprocess=lambda _n, out: out,
-                postprocess_preserves_bits=lambda _n, _hf: True,
-                native_schema=schema,
-            )
+        index_trainable = build_export_index(
+            bridge,
+            [],
+            {},
+            metadata_group=gloo_group,
+            postprocess=lambda _n, out: out,
+            postprocess_preserves_bits=lambda _n, _hf: True,
+            native_schema=schema,
+        )
+        assert [r.megatron_name for r in index_trainable] == [linear_task.global_param_name]
+        assert index_trainable[0].slots == [("model.layers.0.linear.weight", (4, 4))]
 
         index = build_export_index(
             bridge,

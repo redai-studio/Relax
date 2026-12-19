@@ -43,6 +43,7 @@ class _ActivePublication:
     verifier: InstalledWeightVerifier | None = None
     receive_slab: torch.Tensor | None = None
     decode_workspace: torch.Tensor | None = None
+    reassembly: dict[str, tuple[torch.Tensor, int]] = field(default_factory=dict)
 
 
 @dataclass
@@ -119,6 +120,7 @@ def _release_active(state: _DeltaReceiverState) -> None:
             pass
         active.verifier = None
     active.receive_slab = active.decode_workspace = None
+    active.reassembly.clear()
 
 
 def _close_group(state: _DeltaReceiverState, *, abort: bool = False, raise_on_error: bool = False) -> None:
@@ -297,10 +299,18 @@ def _handle_apply_frame(
                 torch.cuda.synchronize(device)
             state.active.verifier = InstalledWeightVerifier(model)
         for spec, positions, values in frame_flushes(directory, raw):
-            apply_flush(model, spec, positions, values, decode_workspace=state.active.decode_workspace)
+            apply_flush(
+                model,
+                spec,
+                positions,
+                values,
+                decode_workspace=state.active.decode_workspace,
+                reassembly=state.active.reassembly,
+            )
             if state.active.seed and state.active.schema is not None:
                 for p in spec["params"]:
-                    state.active.schema[p["name"]] = (list(p["shape"]), str(p["dtype"]))
+                    if "slice_start" not in p or int(p["slice_end"]) == math.prod(p["shape"]):
+                        state.active.schema[p["name"]] = (list(p["shape"]), str(p["dtype"]))
         if device.type == "cuda":
             torch.cuda.synchronize(device)
         if total_bytes > int(cmd.get("staging_budget_bytes", 512 << 20)):
@@ -390,6 +400,8 @@ def control(model: torch.nn.Module, weights: Sequence[tuple[str, torch.Tensor]])
                 raise RuntimeError(
                     f"Finalize frame count mismatch: received {active.frames}, expected {int(cmd['frames'])}"
                 )
+            if active.reassembly:
+                raise RuntimeError(f"Incomplete reassembled tensors at finalize: {sorted(active.reassembly)[:8]}")
             if active.seed and active.schema is not None:
                 if schema_digest(active.schema) != cmd.get("schema_digest") or len(active.schema) != int(
                     cmd.get("schema_count", -1)

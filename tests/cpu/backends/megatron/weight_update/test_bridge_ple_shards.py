@@ -85,3 +85,11 @@ def test_bridge_ple_shards_restores_pp_group_on_early_close(qwen_ple_converter, 
     shards.close()
     assert mapping.pp_group is pp_group
     assert mapping.tp_group is tp_group
+
+
+@pytest.mark.parametrize("qwen_ple_converter", [(False, 0), (True, 1)], indirect=True)
+def test_bridge_ple_shard_count_matches_mapping_and_rejects_non_ple(qwen_ple_converter):
+    converter, name, *_ = qwen_ple_converter
+    assert converter.ple_shard_count("module.module." + name) == 3
+    with pytest.raises(ValueError, match="No Qwen4Exp PLE shard mapping"):
+        converter.ple_shard_count("language_model.decoder.layers.0.linear.weight")
