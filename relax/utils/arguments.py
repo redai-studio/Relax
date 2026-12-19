@@ -298,6 +298,42 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help="Max staleness for TransferQueue data system (0=on-policy).",
             )
             parser.add_argument(
+                "--enable-async-shadow-scheduling",
+                action="store_true",
+                default=False,
+                help="Run policy-aware async shadow scheduling (observation only, never alters live admission).",
+            )
+            parser.add_argument(
+                "--async-shadow-drift-high",
+                type=float,
+                default=0.25,
+                help="Upper policy drift P90 threshold (nats) for shadow tightening.",
+            )
+            parser.add_argument(
+                "--async-shadow-drift-low",
+                type=float,
+                default=0.08,
+                help="Lower policy drift P90 threshold (nats) for shadow relaxing when actor waits.",
+            )
+            parser.add_argument(
+                "--async-shadow-engine-mismatch-threshold",
+                type=float,
+                default=0.15,
+                help="Same-version train-vs-rollout mismatch threshold above which shadow stays static.",
+            )
+            parser.add_argument(
+                "--async-shadow-streak",
+                type=int,
+                default=3,
+                help="Consecutive windows required before shadow scheduling recommends a 1-step change.",
+            )
+            parser.add_argument(
+                "--async-shadow-cooldown",
+                type=int,
+                default=5,
+                help="Cooldown windows after each shadow staleness recommendation.",
+            )
+            parser.add_argument(
                 "--polling-mode",
                 type=bool,
                 default=True,

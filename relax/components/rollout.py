@@ -313,6 +313,36 @@ def satisfy_staleness(partition_list: Optional[List[str]], current_rollout_id: i
     return not steps or current_rollout_id + 1 - min(steps) <= max_staleness
 
 
+def evaluate_staleness_shadow(
+    controller: Any,
+    *,
+    window_id: int,
+    partition_list: Optional[List[str]],
+    current_rollout_id: int,
+    drift: Any = None,
+    wait_breakdown: Any = None,
+    pending_backfill_deficit: int = 0,
+    is_recovering: bool = False,
+    version_tracking_healthy: bool = True,
+    is_final_backfill: bool = False,
+) -> Any:
+    """Evaluate shadow staleness admission without mutating live rollout behavior."""
+    from relax.utils.async_scheduling import ShadowWindowObservation
+
+    obs = ShadowWindowObservation(
+        window_id=window_id,
+        current_rollout_id=current_rollout_id,
+        active_partition_steps=training_partition_steps(partition_list),
+        drift=drift,
+        wait_breakdown=wait_breakdown,
+        pending_backfill_deficit=pending_backfill_deficit,
+        is_recovering=is_recovering,
+        version_tracking_healthy=version_tracking_healthy,
+        is_final_backfill=is_final_backfill,
+    )
+    return controller.observe(obs)
+
+
 # Ray Serve's default max_ongoing_requests (5) throttles concurrent load; env-tunable like the genrm knob.
 ROLLOUT_SERVE_MAX_ONGOING_REQUESTS = Envs.ROLLOUT_SERVE_MAX_ONGOING_REQUESTS
 
