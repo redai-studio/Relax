@@ -163,6 +163,17 @@ python3 relax/entrypoints/train.py \
 
 查看快照：访问 [PyTorch Memory Viz](https://pytorch.org/memory_viz)，拖入生成的 `.pickle` 文件。
 
+::: tip
+`--record-memory-history` 同时会开启 **SGLang 推理引擎侧** 的内存历史录制：每个引擎的 scheduler 子进程（模型、KV cache 所在进程）各自记录分配历史，引擎 HTTP 进程暴露 `POST /relax_dump_memory_snapshot`。`--memory-snapshot-num-steps N` 同样生效——第 N-1 个 rollout 生成结束后，通过 router 向所有引擎请求一次性 dump，之后停止录制；推理引擎 OOM 或调度进程崩溃时也会自动 dump（NPU 无 C 级 OOM observer，依赖崩溃路径兜底）。注意：`_record_memory_history` 是进程级 API 且带调用栈录制开销，会轻微增加 rollout 延迟，建议仅诊断时开启。
+:::
+
+::: tip
+dump 文件名带 rollout step 编号（如 `memory_snapshot_step2_...`），同一 step 的训练侧与推理侧（含 `sglang_<引擎标签>_pid<调度进程 pid>`、每 TP rank 一个）快照在磁盘上自然归组，便于对照分析。引擎侧同样遵循 `RELAX_PROFILE_RANKS`，按**物理卡号**过滤 scheduler：scheduler 的 `gpu_id`（起始卡 + pp/tp 偏移，是进程可见设备列表内的序号）在列表为纯数字时会被映射回宿主机卡号（如 `CUDA_VISIBLE_DEVICES=4,5` 下 scheduler 以 0/1 运行、按卡 4/5 记录；GPU-UUID 列表时保持局部序号）。空 = 全部录制；如 `0` = 只录落在卡 0 上的 scheduler，多引擎共节点时也精确。训练侧另有 MindSpeed `--profile-ranks` 参数（默认 `[-1]` = 全部 rank）参与过滤，两层为交集。
+:::
+
+::: warning
+引擎侧录制的已知限制：多节点策略引擎（`rollout_num_gpus_per_engine > num_gpus_per_node`）的按需 dump 只会到达 node 0 的 HTTP 服务，follower 节点的 scheduler 会持续录制直至任务结束（其 OOM/崩溃 dump 为进程本地，仍会落盘）；`--sglang-tokenizer-worker-num > 1` 时 dump 路由不可用（404），录制仅支持 `tokenizer_worker_num == 1`；未设置 `--memory-snapshot-dir` 或 `--tb-experiment-name` 时默认快照目录按进程各自解析，同一 step 的训练侧与推理侧快照可能落在不同的 `traces/<timestamp>/` 目录——传入任一参数即可归组。
+:::
 ### 三种 Profiling 联合使用
 
 实际诊断中，可同时开启三种 profiling 以获得全面视图。以下是一个完整的联合使用示例：
@@ -204,9 +215,9 @@ traces/my-profiling-run/
 │   ├── train_overall_rank0_dp0_tp0_pp0.....pt.trace.json.gz
 │   ├── train_overall_rank1_dp0_tp1_pp0.....pt.trace.json.gz
 │   └── ...
-└── memory_snapshot/                       # 内存快照
-    ├── memory_snapshot_time..._rank0_dp0_tp0_pp0_snapshot.pickle
-    ├── memory_snapshot_time..._rank1_dp0_tp1_pp0_snapshot.pickle
+└── memory_snapshot/                       # 内存快照（文件名带 step 编号，同一步的训练/推理 dump 归为一组）
+    ├── memory_snapshot_step2_time..._rank0_dp0_tp0_pp0_snapshot.pickle
+    ├── memory_snapshot_step2_time..._sglang_<引擎标签>_pid<调度进程 pid>_requested.pickle
     └── ...
 ```
 

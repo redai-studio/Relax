@@ -460,6 +460,21 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_MOE_MATCH_TRAINING_ROUTED_EXPERT = EnvProperty("RELAX_MOE_MATCH_TRAINING_ROUTED_EXPERT", bool, False)
     RELAX_MOE_MATCH_TRAINING_SHARED_EXPERT = EnvProperty("RELAX_MOE_MATCH_TRAINING_SHARED_EXPERT", bool, False)
 
+    # ------------- SGLang engine memory snapshot -------------
+    # Internal, set by SGLangEngine._init_normal when --record-memory-history is on; the
+    # spawned SGLang server/scheduler subprocesses inherit them. Recording is process-local:
+    # each scheduler subprocess (model + KV cache live there) starts the allocator history
+    # by itself. Not a user knob — follow --record-memory-history instead.
+    RELAX_SGLANG_RECORD_MEMORY_HISTORY = EnvProperty("RELAX_SGLANG_RECORD_MEMORY_HISTORY", bool, False)
+    RELAX_SGLANG_MEMORY_SNAPSHOT_DIR = EnvProperty("RELAX_SGLANG_MEMORY_SNAPSHOT_DIR", str, None)
+    # Unique per engine server (class + engine rank + host + port); names the dump-request
+    # trigger file so co-located teachers/GenRM engines never cross-trigger.
+    RELAX_SGLANG_MEMORY_SNAPSHOT_TAG = EnvProperty("RELAX_SGLANG_MEMORY_SNAPSHOT_TAG", str, None)
+    # The engine's first physical card on the node; schedulers are ranked base + tp_rank,
+    # which RELAX_PROFILE_RANKS filters by (physical card ids, like the training side's
+    # global ranks on a full-node fsdp_turbo run).
+    RELAX_SGLANG_BASE_GPU_ID = EnvProperty("RELAX_SGLANG_BASE_GPU_ID", int, None)
+
     # ------------- Env validation -------------
     RELAX_STRICT_ENV = EnvProperty("RELAX_STRICT_ENV", bool, False)
     RELAX_EXTRA_ENV_ALLOWLIST = EnvProperty("RELAX_EXTRA_ENV_ALLOWLIST", str, "")

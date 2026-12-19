@@ -2,6 +2,7 @@
 
 import argparse
 import ctypes
+import functools
 import json
 import multiprocessing
 import os
@@ -286,21 +287,37 @@ def test_launch_server_process_returns_owned_process_and_only_head_waits(monkeyp
 
 
 @pytest.mark.parametrize(
-    ("routing_replay", "parent_alive", "references", "reference_publication", "disaggregation_mode"),
+    ("routing_replay", "memory_history", "parent_alive", "references", "reference_publication", "disaggregation_mode"),
     [
-        (False, True, False, False, "null"),
-        (True, True, False, False, "null"),
-        (False, False, False, False, "null"),
-        (False, True, True, True, "null"),
-        (True, True, True, True, "null"),
-        (False, True, True, False, "prefill"),
+        (False, False, True, False, False, "null"),
+        (True, False, True, False, False, "null"),
+        (False, True, True, False, False, "null"),
+        (True, True, True, False, False, "null"),
+        (False, False, False, False, False, "null"),
+        (False, True, False, False, False, "null"),
+        (False, False, True, True, True, "null"),
+        (True, False, True, True, True, "null"),
+        (False, True, True, True, True, "null"),
+        (False, False, True, True, False, "prefill"),
     ],
-    ids=["plain-launch", "patched-launch", "parent-exited", "references", "references-optimized", "pd-native"],
+    ids=[
+        "plain-launch",
+        "routing-replay",
+        "memory-history",
+        "routing-replay-and-memory-history",
+        "parent-exited",
+        "memory-history-parent-exited",
+        "references",
+        "references-optimized",
+        "memory-history-references",
+        "pd-native",
+    ],
 )
 def test_server_child_installs_parent_guard_before_check_and_preserves_patches(
     monkeypatch,
     sglang_engine_module,
     routing_replay,
+    memory_history,
     parent_alive,
     references,
     reference_publication,
@@ -318,28 +335,283 @@ def test_server_child_installs_parent_guard_before_check_and_preserves_patches(
         raising=False,
     )
 
+    route_install = Mock(side_effect=lambda: events.append("route"))
+    memory_snapshot = ModuleType("relax.backends.sglang.memory_snapshot")
+    memory_snapshot.install_dump_memory_snapshot_route = route_install
+    monkeypatch.setitem(sys.modules, memory_snapshot.__name__, memory_snapshot)
+
     def getppid():
         events.append("parent_check")
         return 123 if parent_alive else 1
 
     monkeypatch.setattr(module.os, "getppid", getppid)
     monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", routing_replay, raising=False)
+    monkeypatch.setattr(module.Envs, "RELAX_SGLANG_RECORD_MEMORY_HISTORY", memory_history, raising=False)
     monkeypatch.setattr(module.Envs, "RELAX_REPLAY_REFERENCES", references)
     server_args = SimpleNamespace(disaggregation_mode=disaggregation_mode)
     module._launch_server_with_patches(server_args, 123, reference_publication)
 
     if parent_alive:
-        assert events == ["guard", "parent_check", "launch"]
-        kwargs = {"run_scheduler_process_func": module._patched_run_scheduler_process} if routing_replay else {}
+        expected = ["guard", "parent_check"]
+        if memory_history:
+            expected.append("route")
+        expected.append("launch")
+        assert events == expected
+        # functools.partial never defines __eq__, so compare the chain
+        # structurally: what the scheduler entry is, and what memory history
+        # wrapped it with.
+        expected_entry = None
         if reference_publication:
-            kwargs = {
-                "run_scheduler_process_func": run_reference_scheduler,
-                "run_detokenizer_process_func": run_reference_detokenizer,
-            }
-        http_server.launch_server.assert_called_once_with(server_args, **kwargs)
+            expected_entry = run_reference_scheduler
+        elif routing_replay:
+            expected_entry = module._patched_run_scheduler_process
+        http_server.launch_server.assert_called_once()
+        assert http_server.launch_server.call_args.args == (server_args,)
+        call_kwargs = http_server.launch_server.call_args.kwargs
+        assert call_kwargs.get("run_detokenizer_process_func") is (
+            run_reference_detokenizer if reference_publication else None
+        )
+        scheduler_func = call_kwargs.get("run_scheduler_process_func")
+        if memory_history:
+            # Memory history is its own layer, wrapping even the reference
+            # scheduler (previously it was silently skipped by it).
+            assert isinstance(scheduler_func, functools.partial)
+            assert scheduler_func.func is module._run_scheduler_with_memory_history
+            assert scheduler_func.keywords == {"scheduler_entrypoint": expected_entry}
+        else:
+            assert scheduler_func is expected_entry
+        if memory_history:
+            route_install.assert_called_once_with()
+        else:
+            route_install.assert_not_called()
     else:
         assert events == ["guard", "parent_check"]
         http_server.launch_server.assert_not_called()
+        route_install.assert_not_called()
+
+
+@pytest.mark.parametrize("routing_replay", [False, True], ids=["plain", "routing-replay"])
+def test_patched_run_scheduler_process_applies_routing_replay(monkeypatch, sglang_engine_module, routing_replay):
+    module = sglang_engine_module
+    monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", routing_replay, raising=False)
+    monkeypatch.setattr(module.Envs, "RELAX_SGLANG_RECORD_MEMORY_HISTORY", False, raising=False)
+
+    routing_events = []
+    routing_patch = ModuleType("relax.backends.sglang.routing_replay_patch")
+    routing_patch.apply_patch = lambda: routing_events.append("apply")
+    monkeypatch.setitem(sys.modules, routing_patch.__name__, routing_patch)
+
+    scheduler = ModuleType("sglang.srt.managers.scheduler")
+    scheduler.run_scheduler_process = lambda *args, **kwargs: routing_events.append("run")
+    monkeypatch.setitem(sys.modules, scheduler.__name__, scheduler)
+
+    assert module._patched_run_scheduler_process(1, config="x") is None
+    assert routing_events == (["apply", "run"] if routing_replay else ["run"])
+
+
+@pytest.mark.parametrize(
+    ("memory_history", "fails", "with_entrypoint"),
+    [
+        (False, False, False),
+        (True, False, False),
+        (True, True, False),
+        (True, False, True),
+        (True, True, True),
+    ],
+    ids=[
+        "plain",
+        "memory-history",
+        "memory-history-scheduler-crash",
+        "memory-history-reference-entry",
+        "memory-history-reference-crash",
+    ],
+)
+def test_run_scheduler_with_memory_history_composes(
+    monkeypatch, sglang_engine_module, memory_history, fails, with_entrypoint
+):
+    """Recording is its own layer: it wraps the plain scheduler entry, an
+    explicitly chained entrypoint (the reference scheduler previously skipped
+    recording silently), and dumps while a crash is still unwinding."""
+    module = sglang_engine_module
+    monkeypatch.setattr(module.Envs, "RELAX_SGLANG_RECORD_MEMORY_HISTORY", memory_history, raising=False)
+    monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", False, raising=False)
+
+    recorder = Mock()
+    recorder.start.return_value = True
+    memory_snapshot = ModuleType("relax.backends.sglang.memory_snapshot")
+    memory_snapshot.scheduler_card_selected = Mock(return_value=True)
+    memory_snapshot.install_crash_dump_on_scheduler_class = Mock(return_value=True)
+    memory_snapshot.SGLangMemoryHistory = Mock()
+    memory_snapshot.SGLangMemoryHistory.from_env.return_value = recorder
+    monkeypatch.setitem(sys.modules, memory_snapshot.__name__, memory_snapshot)
+
+    native_calls = []
+    scheduler = ModuleType("sglang.srt.managers.scheduler")
+
+    def run_scheduler_process(server_args, port_args, gpu_id, tp_rank, pipe_writer):
+        native_calls.append("native")
+        if fails:
+            raise RuntimeError("scheduler crashed")
+
+    scheduler.run_scheduler_process = run_scheduler_process
+    monkeypatch.setitem(sys.modules, scheduler.__name__, scheduler)
+
+    entry_calls = []
+
+    def reference_entrypoint(*args, **kwargs):
+        entry_calls.append("entry")
+        if fails:
+            raise RuntimeError("scheduler crashed")
+
+    def call():
+        module._run_scheduler_with_memory_history(
+            "server-args",
+            "port-args",
+            3,
+            1,
+            "writer",
+            scheduler_entrypoint=reference_entrypoint if with_entrypoint else None,
+        )
+
+    if fails:
+        with pytest.raises(RuntimeError, match="scheduler crashed"):
+            call()
+        if memory_history:
+            recorder.dump_on_error.assert_called_once_with()
+    else:
+        assert call() is None
+        recorder.dump_on_error.assert_not_called()
+
+    # The chained entrypoint replaces the native one; otherwise the native
+    # scheduler runs directly.
+    assert entry_calls == (["entry"] if with_entrypoint else [])
+    assert native_calls == ([] if with_entrypoint else ["native"])
+
+    if memory_history:
+        memory_snapshot.SGLangMemoryHistory.from_env.assert_called_once_with()
+        recorder.start.assert_called_once_with()
+        # The scheduler's gpu_id (third positional parameter on every pinned
+        # sglang release) drives the card filter.
+        memory_snapshot.scheduler_card_selected.assert_called_once_with(3)
+        memory_snapshot.install_crash_dump_on_scheduler_class.assert_called_once_with(recorder)
+    else:
+        memory_snapshot.SGLangMemoryHistory.from_env.assert_not_called()
+        recorder.start.assert_not_called()
+        memory_snapshot.scheduler_card_selected.assert_not_called()
+
+
+def test_run_scheduler_with_memory_history_skips_unselected_cards(monkeypatch, sglang_engine_module):
+    module = sglang_engine_module
+    monkeypatch.setattr(module.Envs, "RELAX_SGLANG_RECORD_MEMORY_HISTORY", True, raising=False)
+    monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", False, raising=False)
+
+    native_calls = []
+    scheduler = ModuleType("sglang.srt.managers.scheduler")
+    scheduler.run_scheduler_process = lambda server_args, port_args, gpu_id, tp_rank, pipe_writer: native_calls.append(
+        "native"
+    )
+    monkeypatch.setitem(sys.modules, scheduler.__name__, scheduler)
+
+    memory_snapshot = ModuleType("relax.backends.sglang.memory_snapshot")
+    memory_snapshot.scheduler_card_selected = Mock(return_value=False)
+    memory_snapshot.install_crash_dump_on_scheduler_class = Mock(return_value=False)
+    memory_snapshot.SGLangMemoryHistory = Mock()
+    monkeypatch.setitem(sys.modules, memory_snapshot.__name__, memory_snapshot)
+
+    module._run_scheduler_with_memory_history("server-args", "port-args", 4, 0, "writer")
+    memory_snapshot.scheduler_card_selected.assert_called_once_with(4)
+    memory_snapshot.SGLangMemoryHistory.from_env.assert_not_called()
+    assert native_calls == ["native"]
+
+
+@pytest.mark.parametrize(
+    ("layout", "args", "kwargs"),
+    [
+        # sglang v0.5.21 / v1.0.0: gpu_id is the third positional parameter.
+        (
+            "modern",
+            ("server-args", "port-args", 4, 0, 0, None, "writer"),
+            {},
+        ),
+        (
+            "modern",
+            ("server-args", "port-args"),
+            {"gpu_id": 5, "tp_rank": 1, "pp_rank": 0, "dp_rank": None, "pipe_writer": "w"},
+        ),
+        # sglang v0.5.15: CP/DP/EP ranks sit between tp_rank and pp_rank.
+        (
+            "0515",
+            ("server-args", "port-args", 7, 2, 0, 0, 0, 0, None, "writer"),
+            {},
+        ),
+    ],
+    ids=["modern-positional", "modern-keyword", "0515-positional"],
+)
+def test_extract_scheduler_gpu_id_binds_pinned_sglang_signatures(
+    monkeypatch, sglang_engine_module, layout, args, kwargs
+):
+    module = sglang_engine_module
+    # Pin the visible-device env so the index-to-card mapping is a no-op
+    # (unset var keeps the id as-is) regardless of the host running the suite.
+    monkeypatch.setattr(module.device_utils, "get_visible_devices_env_var", lambda: "CUDA_VISIBLE_DEVICES")
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+
+    def run_modern(server_args, port_args, gpu_id, tp_rank, pp_rank, dp_rank, pipe_writer):
+        pass
+
+    def run_0515(
+        server_args, port_args, gpu_id, tp_rank, attn_cp_rank, moe_dp_rank, moe_ep_rank, pp_rank, dp_rank, pipe_writer
+    ):
+        pass
+
+    entrypoint = run_modern if layout == "modern" else run_0515
+    expected = kwargs.get("gpu_id") or args[2]
+    assert module._extract_scheduler_gpu_id(entrypoint, args, kwargs) == expected
+
+
+def test_extract_scheduler_gpu_id_falls_back_to_base_plus_tp_rank(monkeypatch, sglang_engine_module):
+    """Older layouts without a gpu_id parameter keep the base + tp_rank
+    approximation (exact for single-node TP), and so do unbindable calls."""
+    module = sglang_engine_module
+
+    def run_legacy(server_args, port_args, tp_rank, pipe_writer):
+        pass
+
+    monkeypatch.setattr(module.device_utils, "get_visible_devices_env_var", lambda: "CUDA_VISIBLE_DEVICES")
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(module.Envs, "RELAX_SGLANG_BASE_GPU_ID", 8, raising=False)
+    assert module._extract_scheduler_gpu_id(run_legacy, ("server-args", "port-args", 3, "writer"), {}) == 11
+    assert module._extract_scheduler_gpu_id(run_legacy, ("server-args", "port-args", "writer"), {"tp_rank": 3}) == 11
+
+
+def test_extract_scheduler_gpu_id_maps_visible_device_index_to_physical_card(monkeypatch, sglang_engine_module):
+    """``run_scheduler_process``'s ``gpu_id`` is an index into the process's
+    visible device list (``CUDA_VISIBLE_DEVICES=4,5`` -> 0/1;
+    ``SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS`` -> always 0), while
+    ``RELAX_PROFILE_RANKS`` selects host card numbers: translate through the
+    visible list when it holds plain indices; UUID lists and unset vars keep
+    the local index."""
+    module = sglang_engine_module
+
+    def run_modern(server_args, port_args, gpu_id, tp_rank, pp_rank, dp_rank, pipe_writer):
+        pass
+
+    monkeypatch.setattr(module.device_utils, "get_visible_devices_env_var", lambda: "CUDA_VISIBLE_DEVICES")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5")
+    assert module._extract_scheduler_gpu_id(run_modern, ("s", "p", 0, 0, 0, None, "w"), {}) == 4
+    assert module._extract_scheduler_gpu_id(run_modern, ("s", "p", 1, 1, 0, None, "w"), {}) == 5
+    # A single visible card (one device per process) maps every scheduler's
+    # gpu_id=0 to that host card.
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "6")
+    assert module._extract_scheduler_gpu_id(run_modern, ("s", "p", 0, 0, 0, None, "w"), {}) == 6
+    # Unset: gpu_id already is the host card number.
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    assert module._extract_scheduler_gpu_id(run_modern, ("s", "p", 4, 0, 0, None, "w"), {}) == 4
+    # GPU-UUID entries and out-of-range ids keep the local index as-is.
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-aaaa,GPU-bbbb")
+    assert module._extract_scheduler_gpu_id(run_modern, ("s", "p", 1, 1, 0, None, "w"), {}) == 1
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5")
+    assert module._extract_scheduler_gpu_id(run_modern, ("s", "p", 9, 0, 0, None, "w"), {}) == 9
 
 
 @pytest.mark.parametrize(
@@ -474,6 +746,7 @@ def test_genrm_launch_respects_instance_config(
         use_rollout_routing_replay=True,
         fp16=False,
         rollout_external=False,
+        record_memory_history=True,
         sglang_tokenizer_path="/models/policy",
         sglang_engram_config={"placement": "cpu"},
         sglang_external_model_package="policy.package",
@@ -496,6 +769,10 @@ def test_genrm_launch_respects_instance_config(
     assert os.environ.get("SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE") == (None if isolated else "policy.package")
     assert (os.environ.get("SGLANG_DSV4_FP4_DEQUANT") == "1") == (not isolated)
     assert os.environ["SGLANG_DSV4_FP4_EXPERTS"] == "1"
+    # The judge never joins the rollout router, so no dump request can reach
+    # it: recording must be cleared instead of carrying the overhead.
+    assert engine.args.record_memory_history is False
+    assert os.environ.get("RELAX_SGLANG_RECORD_MEMORY_HISTORY") is None
 
 
 @pytest.mark.parametrize("reward_type", ["qwen3", "deepseek_v41"])
