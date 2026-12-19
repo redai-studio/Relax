@@ -3,6 +3,7 @@
 # SFT with the 40-layer 1017 model and a frozen vision tower on 16 x 8 H800.
 # Set MODEL_DIR, DATA_DIR (train.jsonl and optional val.jsonl) and SAVE_DIR on the head node.
 set -eo pipefail
+export RAY_NO_WAIT="${RAY_NO_WAIT-}"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 RELAX_ROOT="$(cd -- "${SCRIPT_DIR}/../../../.." && pwd)"
 if [[ "${DRY_RUN:-0}" != 1 && -z "${RELAX_ENTRYPOINT_MODE:-}" ]]; then
@@ -163,8 +164,7 @@ print(json.dumps(runtime))
 PY
 )
 mkdir -p "${SAVE_DIR}/${EXP_NAME}/logs"
-ray job submit \
-    ${RAY_NO_WAIT:+--no-wait} \
+ray job submit ${RAY_NO_WAIT:+--no-wait} \
     --address="${RAY_JOB_ADDRESS:-${RAY_DASHBOARD_ADDRESS:-http://127.0.0.1:8265}}" \
     ${WORKING_DIR:+--working-dir "${WORKING_DIR}"} \
     --runtime-env-json="${RUNTIME_ENV_JSON}" \

@@ -70,7 +70,11 @@ from relax.utils.http_utils import (
 )
 from relax.utils.logging_utils import get_logger
 from relax.utils.misc import SingletonMeta, load_function
-from relax.utils.profile_utils import start_sglang_profile, stop_sglang_profile
+from relax.utils.profile_utils import (
+    dump_sglang_memory_snapshots,
+    start_sglang_profile,
+    stop_sglang_profile,
+)
 from relax.utils.s3_model_loader import prepare_model_maybe_update_args
 from relax.utils.sampling_mask import RolloutSamplingMask
 from relax.utils.sampling_replay import (
@@ -1466,6 +1470,10 @@ async def _generate_rollout_async(
 
     # Stop SGLang profiling if enabled (no-op if num_steps was set — SGLang auto-stops)
     await stop_sglang_profile(args, rollout_id)
+
+    # Dump the SGLang engines' memory snapshots once the requested number of
+    # rollout steps has finished (no-op when --record-memory-history is off).
+    await dump_sglang_memory_snapshots(args, rollout_id)
 
     sample = data[-1][0]
     logger.info(

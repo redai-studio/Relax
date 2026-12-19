@@ -1,24 +1,25 @@
 #!/bin/bash
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-# Full-model OpenR1 GRPO with a frozen vision tower on 16 x 8 H800.
+# OpenR1 GRPO with low reasoning effort and a frozen vision tower on 16 x 8 H800.
 # Four BF16 rollout engines each span four nodes (attention DP4 x TP8, MoE EP32).
 # Set MODEL_DIR, DATA_DIR and SAVE_DIR on the Ray head, then use:
-# bash scripts/entrypoint/ray-job.sh examples/models/deepseek-v4.1/scripts/run-deepseek-v4.1-flash-1017-openr1mm-128xh800.sh
+# bash scripts/entrypoint/ray-job.sh examples/models/deepseek-v41/scripts/run-deepseek-v4.1-flash-1017-openr1mm-128xh800.sh
 set -eo pipefail
+export RAY_NO_WAIT="${RAY_NO_WAIT-}"
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)
 : "${MODEL_DIR:?Set MODEL_DIR to the parent of the composite BF16 checkpoint}"
 : "${DATA_DIR:?Set DATA_DIR to the dataset root}"
 : "${SAVE_DIR:?Set SAVE_DIR to the experiment root}"
-export RAY_NO_WAIT="${RAY_NO_WAIT-}"
 
 HF_CKPT=${HF_CKPT:-${MODEL_DIR}/DeepSeek-V4.1-Flash-1017-bf16-vision}
 split_dir="${DATA_DIR}/multimodal-open-r1-8k-verified/splits/stratified-eval128-v1"
 ROLLOUT_BATCH_SIZE=${ROLLOUT_BATCH_SIZE:-64}
 N_SAMPLES_PER_PROMPT=${N_SAMPLES_PER_PROMPT:-8}
-EXP_NAME=${EXP_NAME:-deepseek-v41-1017-openr1mm-128xh800-bf16-ep32-grpo-gbs512}
+EXP_NAME="${EXP_NAME:-deepseek-v41-1017-openr1mm-128xh800-bf16-ep32-grpo-gbs512-think-low}"
+now=$(date +%Y%m%d-%H%M%S)
 RUN_DIR="${SAVE_DIR}/${EXP_NAME}"
-MAX_TOKENS_PER_GPU=${MAX_TOKENS_PER_GPU:-1024}
-SAVE_INTERVAL=${SAVE_INTERVAL:-100}
+MAX_TOKENS_PER_GPU=${MAX_TOKENS_PER_GPU:-4096}
+SAVE_INTERVAL=${SAVE_INTERVAL:-50}
 
 source "${ROOT}/scripts/models/deepseek-v4.1-flash.sh"
 validate_deepseek_v41_1017_base "${HF_CKPT}"
@@ -42,11 +43,11 @@ ROLLOUT_ARGS=(
     --label-key label
     --multimodal-keys '{"image":"image"}'
     --apply-chat-template
-    --apply-chat-template-kwargs '{"thinking_mode":"thinking"}'
+    --apply-chat-template-kwargs '{"thinking_mode":"thinking","reasoning_effort":"low"}'
     --system-prompt 'Solve the problem and put your final answer inside <answer> </answer> tags.'
     --rollout-shuffle
     --rollout-seed 42
-    --rm-type openr1mm
+    --custom-rm-path examples.models.deepseek-v41.rewards.openr1mm.reward_func
     --num-rollout 200
     --rollout-batch-size "${ROLLOUT_BATCH_SIZE}"
     --n-samples-per-prompt "${N_SAMPLES_PER_PROMPT}"
@@ -54,8 +55,8 @@ ROLLOUT_ARGS=(
     --num-steps-per-rollout 1
     --num-iters-per-train-update 1
     --rollout-max-prompt-len 2048
-    --rollout-max-response-len 2048
-    --rollout-max-context-len 4096
+    --rollout-max-response-len 6144
+    --rollout-max-context-len 8192
     --rollout-temperature 1
     --image-max-token-num 1024
     --balance-data
@@ -67,7 +68,7 @@ PERF_ARGS=(
     --cp-partition-mode contiguous
     --tensor-model-parallel-size 2
     --pipeline-model-parallel-size 4
-    --context-parallel-size 4
+    --context-parallel-size 2
     --expert-model-parallel-size 32
     --expert-tensor-parallel-size 1
     --sequence-parallel
@@ -125,7 +126,6 @@ OPTIMIZER_ARGS=(
     --use-precision-aware-optimizer
     --no-pin-cpu-grads
     --no-pin-cpu-params
-    --optimizer-offload-fraction 1.0
 )
 SGL_ARGS=(
     --rollout-num-gpus-per-engine 32
@@ -135,7 +135,7 @@ SGL_ARGS=(
     --sglang-server-concurrency 64
     --sglang-chunked-prefill-size 16384
     --sglang-engram-config '{"placement":"cpu"}'
-    --sglang-context-length 4096
+    --sglang-context-length 8192
     --sglang-attention-backend dsv4
     --sglang-image-processor-backend pil
     # Frozen image parameters are loaded from HF and must survive colocated weight release/resume.
@@ -167,7 +167,7 @@ TRACKING_ARGS=(
     --use-clearml
     --use-metrics-service
     --tb-project-name "${PROJECT_NAME:-Relax/rl/openr1mm}"
-    --tb-experiment-name "${EXP_NAME}-$(date +%Y%m%d-%H%M%S)"
+    --tb-experiment-name "${EXP_NAME}-${now}"
 )
 
 MISC_ARGS=(
@@ -220,6 +220,7 @@ env.update({
 })
 # Preserve custom passthrough names for detached Serve deployments.
 propagate = [
+    "SGLANG_OPT_FUSE_WQA_WKV",
     *os.environ.get("RELAX_PROPAGATE_ENV_VARS", "").split(","),
     *env.get("RELAX_PROPAGATE_ENV_VARS", "").split(","),
 ]
@@ -236,4 +237,4 @@ ray job submit ${RAY_NO_WAIT:+--no-wait} \
     ${WORKING_DIR:+--working-dir "${WORKING_DIR}"} \
     --runtime-env-json="${RUNTIME_ENV_JSON}" \
     -- python3 -m relax.entrypoints.train "${TRAIN_ARGS[@]}" \
-    2>&1 | tee "${RUN_DIR}/logs/submit-$(date +%Y%m%d-%H%M%S).log"
+    2>&1 | tee "${RUN_DIR}/logs/submit-${now}.log"
