@@ -9,20 +9,25 @@ def validate_mm_embedding_replay_args(args: Any, *, is_offline: bool) -> None:
     """Validate frozen CP1 visual consumers before launching workers."""
     from relax.utils.misc import get_hf_config
 
+    from .mm_cache_policy import (
+        MMReplayStage,
+        resolve_mm_replay_stage,
+        validate_mm_model_config,
+    )
+
     config = get_hf_config(args.hf_checkpoint)
-    vision = getattr(config, "vision_config", None)
-    text = getattr(config, "text_config", config)
     unsupported = []
-    hidden_size = {"qwen4_exp": 2560, "qwen3_5_moe": 2048}.get(getattr(config, "model_type", None))
-    if hidden_size is None or vision is None:
-        unsupported.append("requires a supported multimodal Qwen3.5 or Qwen3.8 checkpoint")
-    if vision is not None and (
-        getattr(vision, "out_hidden_size", None) != hidden_size
-        or getattr(vision, "spatial_merge_size", None) != 2
-        or getattr(vision, "deepstack_visual_indexes", None)
-        or getattr(text, "hidden_size", None) != hidden_size
-    ):
-        unsupported.append("requires the model visual width and R4 embeddings without DeepStack")
+    try:
+        stage = resolve_mm_replay_stage(args)
+    except ValueError:
+        stage = MMReplayStage.POST_PROJECTOR
+        unsupported.append("requires frozen vision model and projection/merger")
+
+    allow_extended = bool(getattr(args, "mm_replay_allow_extended_models", False))
+    try:
+        validate_mm_model_config(config, stage=stage, allow_extended_models=allow_extended)
+    except ValueError as err:
+        unsupported.append(str(err))
     asynchronous = args.fully_async or args.hybrid
     if is_offline or args.train_backend != "megatron" or not (args.colocate or asynchronous):
         unsupported.append("requires online Megatron training")
@@ -43,8 +48,6 @@ def validate_mm_embedding_replay_args(args: Any, *, is_offline: bool) -> None:
             unsupported.append("fully-async MM replay does not support a separate reference policy")
     if getattr(args, "context_parallel_size", 1) != 1 or getattr(args, "dynamic_context_parallel", False):
         unsupported.append("requires CP1 without dynamic CP")
-    if not args.freeze_vision_model or not args.freeze_vision_projection:
-        unsupported.append("requires frozen vision model and projection/merger")
     if not getattr(args, "bf16", True):
         unsupported.append("requires BF16 visual embeddings")
     if args.multimodal_keys is None:

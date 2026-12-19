@@ -2455,6 +2455,33 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help="Replay frozen Qwen visual embeddings through lossless BF16 references.",
             )
             parser.add_argument(
+                "--mm-replay-allow-trainable-projector",
+                action="store_true",
+                default=False,
+                help=(
+                    "Allow pre-projector frozen-ViT caching when --freeze-vision-model is set "
+                    "and --freeze-vision-projection is disabled so projector weights remain trainable."
+                ),
+            )
+            parser.add_argument(
+                "--mm-replay-allow-extended-models",
+                action="store_true",
+                default=False,
+                help="Enable registered frozen-vision model profiles beyond Qwen3.5/3.8 (e.g. Qwen3-VL, Qwen3-Omni, Keye-VL2).",
+            )
+            parser.add_argument(
+                "--mm-replay-preprocess-version",
+                type=str,
+                default="v1",
+                help="Preprocessing version tag included in scoped MM replay cache keys.",
+            )
+            parser.add_argument(
+                "--mm-replay-max-cache-bytes",
+                type=int,
+                default=2 * 1024 * 1024 * 1024,
+                help="Byte budget for the local lease-safe pre-projector embedding cache.",
+            )
+            parser.add_argument(
                 "--optimize-routing-replay",
                 action="store_true",
                 default=False,

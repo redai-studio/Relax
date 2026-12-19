@@ -364,12 +364,14 @@ def validate_mm_envelope(value: dict[str, Any]) -> None:
             or any(c not in "0123456789abcdef" for c in lease)
         ):
             raise ValueError("Invalid MM replay hash, grid or lease")
+        from .mm_cache_policy import supported_mm_embedding_widths
+
         ref = ReplayRef.from_dict(item["ref"])
         if (
             ref.kind != "mm_embedding"
             or ref.codec != "bf16-raw-v1"
             or ref.layers != 1
-            or ref.topk not in (2048, 2560)
+            or ref.topk not in supported_mm_embedding_widths()
             or ref.tokens != image_hash
             or ref.rows != grid[0] * grid[1] * grid[2] // 4
         ):

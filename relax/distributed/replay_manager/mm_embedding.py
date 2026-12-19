@@ -8,6 +8,7 @@ from time import monotonic, sleep
 from typing import Any
 
 from .codecs import BF16_RAW
+from .mm_cache_policy import supported_mm_embedding_widths
 from .ref_data import ReplayRef, validate_mm_envelope, validate_sample
 
 
@@ -75,7 +76,7 @@ class MMPublisher:
     ) -> None:
         if pending_timeout <= 0:
             raise ValueError("Media publication timeout must be positive")
-        if hidden_size not in (2048, 2560):
+        if hidden_size not in supported_mm_embedding_widths():
             raise ValueError("MM replay requires a supported visual embedding width")
         self.hidden_size = hidden_size
         self.store = store
