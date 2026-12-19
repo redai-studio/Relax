@@ -67,6 +67,8 @@ env["env_vars"].update(RELAX_HY4_FLASH="1",RELAX_HY4_PACKED_HEAD=os.environ["REL
 for key in ("RELAX_HY4_FAST_HEAD", "RELAX_HY4_CACHE_ATTN", "RELAX_HY4_FUSED_STREAMS"):
     env["env_vars"][key] = os.environ.get(key, "1")
 env["env_vars"]["RELAX_HY4_FA4"] = os.environ.get("RELAX_HY4_FA4", "0")
+for key in ("RELAX_HY4_FAST_ROUTER", "RELAX_FUSED_LOGPROB_ENTROPY"):
+    env["env_vars"][key] = os.environ.get(key, "0")
 if os.environ.get("RELAX_HY4_DEEPEP") == "1":
     env["env_vars"].update(RELAX_HY4_DEEPEP="1", EP_DISABLE_GIN="1")
 print(json.dumps(env))
@@ -87,7 +89,7 @@ PYENV
         --image-min-token-num 1
         --sft-prefetch-num-workers "${SFT_PREFETCH_WORKERS:-8}"
         --sft-prefetch-buffer-size 128
-        --sft-max-in-flight-steps 2
+        --sft-max-in-flight-steps "${SFT_IN_FLIGHT:-2}"
         --sft-train-data-prefetch
     )
 fi

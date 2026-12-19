@@ -97,7 +97,23 @@ class LatentMoE(nn.Module):
         self.combine_output_norm = Norm(h, cfg.rms_norm_eps)
 
     def forward(self, x: Tensor, replay: dict | None = None) -> Tensor:
-        scores = F.linear(x.float(), self.gate.weight.float()).sigmoid()
+        weight = self.gate.weight
+        if (
+            replay is not None
+            and x.is_cuda
+            and x.dtype == weight.dtype == torch.bfloat16
+            and len(x) <= 17408
+            and Envs.RELAX_HY4_FAST_ROUTER
+        ):
+            # Preserve the FP32 decision boundary, including tied scores.
+            if "router" in replay:
+                logits = _CachedRouter.apply(x, weight, replay.pop("router"))
+            else:
+                logits = F.linear(x.float(), weight.float())
+                replay["router"] = logits
+        else:
+            logits = F.linear(x.float(), weight.float())
+        scores = logits.sigmoid()
         if replay is not None and "ids" in replay:
             chosen = replay["ids"]
         else:
@@ -155,21 +171,39 @@ class _PackedProjection(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad):
-        x, w = ctx.saved_tensors
-        # Keep the low bits of the FP32 CE gradient. A single BF16 rounding
-        # here would lose small contributions before reduction over the vocabulary.
-        dx = dw = None
-        for i in range(3):
-            part = grad.bfloat16()
-            if ctx.needs_input_grad[0]:
-                update = torch.mm(part, w, out_dtype=torch.float32)
-                dx = update if dx is None else dx.add_(update)
-            if ctx.needs_input_grad[1]:
-                update = torch.mm(part.T, x, out_dtype=torch.float32)
-                dw = update if dw is None else dw.add_(update)
-            if i < 2:
-                grad = grad - part
-        return dx, dw
+        return _projection_grads(ctx, grad)
+
+
+def _projection_grads(ctx, grad):
+    x, w = ctx.saved_tensors
+    # Keep the low bits of the FP32 gradient. A single BF16 rounding
+    # here would lose small contributions before reduction over the vocabulary.
+    dx = dw = None
+    for i in range(3):
+        part = grad.bfloat16()
+        if ctx.needs_input_grad[0]:
+            update = torch.mm(part, w, out_dtype=torch.float32)
+            dx = update if dx is None else dx.add_(update)
+        if ctx.needs_input_grad[1]:
+            update = torch.mm(part.T, x, out_dtype=torch.float32)
+            dw = update if dw is None else dw.add_(update)
+        if i < 2:
+            grad = grad - part
+    return dx, dw
+
+
+class _CachedRouter(torch.autograd.Function):
+    """Reconnect unchanged FP32 router logits on checkpoint replay."""
+
+    @staticmethod
+    def forward(ctx, x, w, logits):
+        ctx.save_for_backward(x, w)
+        return logits
+
+    @staticmethod
+    def backward(ctx, grad):
+        dx, dw = _projection_grads(ctx, grad)
+        return dx, dw, None
 
 
 class OutputHead(nn.Linear):

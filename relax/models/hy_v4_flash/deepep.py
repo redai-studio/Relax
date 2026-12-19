@@ -51,13 +51,19 @@ class Combine(torch.autograd.Function):
     """Weight expanded rows locally before the BF16 transport reduction."""
 
     @staticmethod
-    def forward(ctx, x, weights, buffer, handle):
+    def forward(ctx, x, weights, buffer, handle, replay):
+        ctx.save_for_backward(x, weights)
+        ctx.handle, ctx.buffer = handle, buffer
+        # Only the reduced activations are retained. Score gradients still
+        # use the recomputed local expert outputs, before BF16 transport.
+        if "combined" in replay:
+            return replay.pop("combined")
         scaled = torch.empty_like(x)
         if len(x):
             _scale[(len(x),)](x, weights, scaled, None, None, False)
-        ctx.save_for_backward(x, weights)
-        ctx.handle, ctx.buffer = handle, buffer
-        return buffer.combine(scaled, handle)[0]
+        result = buffer.combine(scaled, handle)[0]
+        replay["combined"] = result
+        return result
 
     @staticmethod
     def backward(ctx, dy):
@@ -66,4 +72,4 @@ class Combine(torch.autograd.Function):
         dx, dw = torch.empty_like(x), torch.empty_like(weights)
         if len(x):
             _scale[(len(x),)](x, weights, dx, grad, dw, True)
-        return dx, dw, None, None
+        return dx, dw, None, None, None

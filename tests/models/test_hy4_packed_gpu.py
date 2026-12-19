@@ -73,13 +73,13 @@ def test_stream_mix_handles_four_streams_and_noncontiguous_gradients(post):
         ),
     ],
 )
-@pytest.mark.parametrize("indexed", [False, True])
-def test_checkpoint_attention_respects_window_groups_and_learned_sink(indexed, fa4):
+@pytest.mark.parametrize("indexed,t", [(False, 2173), (True, 2173), (True, 4128)])
+def test_checkpoint_attention_respects_window_groups_and_learned_sink(indexed, t, fa4):
     from relax.models.hy_v4_flash.attention import _FlashSink
     from relax.models.hy_v4_flash.indexed import Indexed
 
     torch.manual_seed(43)
-    t, h = 2173, 4
+    h = 4
     q, k, v, grad = [torch.randn(t, h, 256, device="cuda", dtype=torch.bfloat16) for _ in range(4)]
     sink = torch.randn(h, device="cuda")
     pos = torch.arange(t, device="cuda")
@@ -180,3 +180,21 @@ def test_norm_keeps_bf16_rounding_before_scale(dim, monkeypatch):
     args = (x, norm.weight)
     for a, b in zip(torch.autograd.grad(actual, args, grad), torch.autograd.grad(expected, args, grad), strict=True):
         _check_relative(a, b, 3e-4)
+
+
+def test_replayed_router_preserves_exact_logits_and_sparse_gradients():
+    from relax.models.hy_v4_flash.model import _CachedRouter
+
+    torch.manual_seed(473)
+    x = torch.randn(1056, 3072, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    w = torch.randn(512, 3072, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    logits = torch.nn.functional.linear(x.float(), w.float())
+    cached = _CachedRouter.apply(x, w, logits.detach())
+    grad = torch.zeros_like(logits)
+    indices = logits.topk(16, sorted=False).indices
+    grad.scatter_(1, indices, torch.randn_like(indices, dtype=grad.dtype))
+    assert torch.equal(cached, logits)
+    for got, ref in zip(
+        torch.autograd.grad(cached, (x, w), grad), torch.autograd.grad(logits, (x, w), grad), strict=True
+    ):
+        _check_relative(got, ref, 0.001)

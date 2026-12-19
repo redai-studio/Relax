@@ -5,6 +5,8 @@
 import cutlass
 import cutlass.cute as cute
 import torch
+import triton
+import triton.language as tl
 from _relax_fa4_pr2968.cute import utils
 from _relax_fa4_pr2968.cute.block_sparsity import BlockSparseTensorsTorch
 from _relax_fa4_pr2968.cute.interface import _flash_attn_bwd, _flash_attn_fwd
@@ -15,6 +17,31 @@ def _selected(batch, head, query, key, info, aux):
     i = utils.ssa_to_scalar(query)
     j = utils.ssa_to_scalar(key)
     return utils.scalar_to_ssa((i >= j) & (aux[0][i, j // 4] != 0), cutlass.Boolean)
+
+
+@cute.jit
+def _selected_word(batch, head, query, key, info, aux):
+    i = utils.ssa_to_scalar(query)
+    j = utils.ssa_to_scalar(key)
+    return utils.scalar_to_ssa(cutlass.Uint32(aux[0][i, j // 32]), cutlass.Uint32)
+
+
+_selected_word.__vec_size__ = 32
+
+
+@triton.jit
+def _pack_selection(X, Y, N, STRIDE):
+    i = tl.program_id(0)
+    j = tl.program_id(1) * 128 + tl.arange(0, 128)
+    g = tl.arange(0, 8)
+    bits = tl.load(X + i * STRIDE + j[:, None] * 8 + g[None, :], j[:, None] * 32 < N, 0).to(tl.int32)
+    # Each selected group enables four keys. Clip both the diagonal word
+    # and any later words in the same causal tile.
+    packed = tl.sum((bits * 15) << (g[None, :] * 4), 1)
+    ones = tl.full((), -1, tl.int32).to(tl.uint32)
+    diagonal = ones >> (31 - i % 32).to(tl.uint32)
+    causal = tl.where(j == i // 32, diagonal, ones)
+    tl.store(Y + i * (N // 32) + j, tl.where(j <= i // 32, packed & causal, 0), j * 32 < N)
 
 
 def _causal_blocks(length: int, device: torch.device, backward: bool) -> BlockSparseTensorsTorch:
@@ -39,9 +66,15 @@ def _causal_blocks(length: int, device: torch.device, backward: bool) -> BlockSp
 
 def _options(mask, cu, longest, window, backward):
     if mask is not None:
+        n = len(mask)
+        select, aux = _selected, mask.view(torch.uint8)
+        if not backward and n % 32 == 0 and mask.stride(1) == 1:
+            select = _selected_word
+            aux = mask.new_empty((n, n // 32), dtype=torch.int32)
+            _pack_selection[(n, triton.cdiv(n, 4096))](mask, aux, n, mask.stride(0))
         return dict(
-            mask_mod=_selected,
-            aux_tensors=[mask.view(torch.uint8)],
+            mask_mod=select,
+            aux_tensors=[aux],
             block_sparse_tensors=_causal_blocks(len(mask), mask.device, backward),
         )
     return dict(

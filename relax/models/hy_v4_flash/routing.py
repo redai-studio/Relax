@@ -233,7 +233,7 @@ class Experts(nn.Module):
             gate, up = project(tokens, self.gate_up_proj).chunk(2, -1)
             out = project(F.silu(gate.clamp(max=self.limit)) * up.clamp(-self.limit, self.limit), self.down_proj)
         if buffer is not None:
-            return Combine.apply(out, prob, buffer, handle)
+            return Combine.apply(out, prob, buffer, handle, replay)
         if fast:
             values = Permute.apply(out, inv2, order)
             if hasattr(route, "send"):
