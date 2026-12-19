@@ -302,6 +302,11 @@ class Stage(nn.Module):
             if max(sum(global_lengths[j] for j in rank) for rank in bins) <= 17408:
                 from megatron.core.transformer.moe.fused_a2a import get_elastic_buffer
 
+                sms = Envs.RELAX_HY4_DEEPEP_SMS
+                if sms and (
+                    sms < 4 or sms % 2 or sms > torch.cuda.get_device_properties(x.device).multi_processor_count
+                ):
+                    raise ValueError("Invalid HY4 DeepEP SM count")
                 buffer = get_elastic_buffer(self.ep, 17408, 1536, 16)
         for layer in self.model.layers.values():
             if recompute and self.training:
@@ -310,6 +315,8 @@ class Stage(nn.Module):
                 replay = {} if self.replay and packing is not None and x.requires_grad else None
                 if buffer is not None and replay is not None:
                     replay["ep_buffer"] = buffer
+                    replay["cache_dispatch"] = Envs.RELAX_HY4_CACHE_DISPATCH
+                    replay["ep_sms"] = sms
                 # Whole-document CP can place a long document on a single rank.
                 # Stash only that rank's layer inputs on the host. Reentrant
                 # checkpoint recomputes inside backward, outside this context.

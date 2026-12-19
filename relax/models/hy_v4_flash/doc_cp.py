@@ -4,6 +4,7 @@
 
 import json
 import os
+from functools import lru_cache
 from pathlib import Path
 
 import torch
@@ -45,6 +46,15 @@ def zigzag(x, lengths, bins, cp):
     return torch.cat(chunks)
 
 
+@lru_cache(maxsize=1)
+def _audit_dir(path: str) -> Path:
+    # The launcher creates the directory on its host. Other hosts may
+    # use node-local storage to avoid synchronous shared writes.
+    root = Path(path)
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
 def local_inputs(ids, params, layout, pixels, cp, first):
     cu = params.cu_seqlens_q_cpu
     valid = params.valid_seqlens_q_cpu
@@ -80,6 +90,6 @@ def local_inputs(ids, params, layout, pixels, cp, first):
             lengths=[valid[j] for j in docs],
             patches=0 if pixels is None else pixels.shape[0],
         )
-        with (Path(path) / f"{int(first)}-{cp.rank()}.jsonl").open("a") as out:
+        with (_audit_dir(path) / f"{int(first)}-{cp.rank()}.jsonl").open("a") as out:
             print(json.dumps(rec), file=out)
     return ids, tuple(lengths[j] for j in docs), local_layout, pixels, (lengths, bins, cp)

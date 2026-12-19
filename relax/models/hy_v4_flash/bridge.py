@@ -41,7 +41,10 @@ class Hy4Model(MegatronModule):
         self.edp = ps.get_expert_data_parallel_group()
         # No global FP32 initialization or full expert copies during construction.
         with torch.device("meta"):
-            stage = Stage(config.hy4_text, start, stop, self.ep, self.dp)
+            # Frozen rows can be replicated across expert groups. The trainable
+            # Engram projections still use the full data-parallel group.
+            owners = self.ep if Envs.RELAX_HY4_LOCAL_ENGRAM else self.dp
+            stage = Stage(config.hy4_text, start, stop, self.ep, owners)
         device = torch.device("cuda", torch.cuda.current_device())
         for path, module in stage.named_modules():
             for name, param in list(module.named_parameters(recurse=False)):

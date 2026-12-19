@@ -11,7 +11,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 : "${SAVE_DIR:?Set SAVE_DIR to a persistent checkpoint root}"
 HF_CHECKPOINT="${MODEL_DIR}/${MODEL_NAME:-Hy4-flash-base}"
 export EXP_NAME="${EXP_NAME:-hy4-multimodal-256k}"
-export HY4_PACK_AUDIT="${SAVE_DIR}/${EXP_NAME}-trace"
+export HY4_PACK_AUDIT="${HY4_AUDIT_ROOT:-${SAVE_DIR}}/${EXP_NAME}-trace"
 mkdir -p "${SAVE_DIR}"
 mkdir "${HY4_PACK_AUDIT}"
 export HY4_OPENSEARCH_VL=1
@@ -67,7 +67,8 @@ env["env_vars"].update(RELAX_HY4_FLASH="1",RELAX_HY4_PACKED_HEAD=os.environ["REL
 for key in ("RELAX_HY4_FAST_HEAD", "RELAX_HY4_CACHE_ATTN", "RELAX_HY4_FUSED_STREAMS"):
     env["env_vars"][key] = os.environ.get(key, "1")
 env["env_vars"]["RELAX_HY4_FA4"] = os.environ.get("RELAX_HY4_FA4", "0")
-for key in ("RELAX_HY4_FAST_ROUTER", "RELAX_FUSED_LOGPROB_ENTROPY", "RELAX_HY4_CACHE_GATE"):
+for key in ("RELAX_HY4_FAST_ROUTER", "RELAX_FUSED_LOGPROB_ENTROPY", "RELAX_HY4_CACHE_GATE",
+            "RELAX_HY4_CACHE_DISPATCH", "RELAX_HY4_LOCAL_ENGRAM", "RELAX_HY4_DEEPEP_SMS"):
     env["env_vars"][key] = os.environ.get(key, "0")
 if os.environ.get("RELAX_HY4_EXPERT_LOADS"):
     env["env_vars"]["RELAX_HY4_EXPERT_LOADS"] = os.environ["RELAX_HY4_EXPERT_LOADS"]
@@ -79,6 +80,9 @@ PYENV
     if [[ "${RELAX_HY4_DEEPEP:-0}" == 1 ]]; then
         # Only training actors allocate symmetric memory for DeepEP v2.
         SFT_ARGS+=(--train-env-vars '{"NCCL_CUMEM_ENABLE":"1"}')
+    fi
+    if [[ -n "${HY4_MANUAL_GC_INTERVAL:-}" ]]; then
+        SFT_ARGS+=(--manual-gc --manual-gc-interval "${HY4_MANUAL_GC_INTERVAL}")
     fi
     SFT_ARGS+=(
         --sft-chunked-logits

@@ -65,6 +65,8 @@ bash scripts/entrypoint/ray-job.sh scripts/training/sft/run-hy4-multimodal-256k.
 
 采用 TP1、PP2、CP16、EP8、ETP1。每个物理包有 262144 个位置，至少需要 16 篇完整文档。CP 按文档长度分配到各卡，单篇长文档仍可能造成负载不均。每图最多 256 个合并网格 token，另计行末标记。用 `${HY4_AUDIT_ROOT:-$SAVE_DIR}/$EXP_NAME-trace` 中两个流水段的逐包记录核对原文长度、图片和视觉 token。分别报告有效输入、监督 token 和填充比例，不能把包长当作单篇长度。
 
+可用 `HY4_MANUAL_GC_INTERVAL=10` 让各 rank 在步间统一回收，最后一步的回收开销也计入整步时间。若共享盘写入抖动，可设 `HY4_AUDIT_ROOT=/tmp` 并使用每次运行唯一的 `EXP_NAME`。结束后从所有节点收集 `/tmp/$EXP_NAME-trace/*.jsonl`，核对合计 32 份文件、每份行数等于全部微批数。自定义脚本默认写共享目录，高显存脚本默认写节点本地目录。
+
 | 变量                                     | 用途                                                                                                                                     |
 | ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
 | `RELAX_HY4_FAST_HEAD`                    | 分块投影用 BF16 输入、FP32 累加和输出。反向将 FP32 梯度拆成三份 BF16 残差分别计算，归约顺序可能引入浮点差异。                            |
@@ -72,6 +74,9 @@ bash scripts/entrypoint/ray-job.sh scripts/training/sft/run-hy4-multimodal-256k.
 | `RELAX_HY4_FUSED_STREAMS`                | 融合四路归一化、加权归约和残差更新，保留 FP32 中间运算。                                                                                 |
 | `RELAX_HY4_FA4`                          | 启用 [Relax 独立 FA4](../../../docker/blackwell-runtime.md) 和融合 QKV 重排。默认关闭。设为 0 使用 ATen 滑窗注意力和 Triton 稀疏注意力。 |
 | `RELAX_HY4_DEEPEP`                       | 使用镜像中的 DeepEP v2 在节点内展开 EP8 路由。默认关闭。仅用于同一 NVLink 域内的专家并行组，脚本同时设置 `EP_DISABLE_GIN=1`。            |
+| `RELAX_HY4_DEEPEP_SMS`                   | 设置 DeepEP 的 SM 数。默认 0 表示自动选择。手动设置时全组统一使用至少 4 且不超过设备 SM 总数的偶数。                                     |
+| `RELAX_HY4_LOCAL_ENGRAM`                 | 用 EP 组切分冻结的 Engram 表。每组一份，可避免跨节点查表，需额外显存。训练参数仍按原 DP 组同步。默认关闭。                               |
+| `RELAX_HY4_CACHE_DISPATCH`               | 同一微批缓存 DeepEP 展开后的 BF16 专家输入和 FP32 路由权重，重算跳过第二次分发。默认关闭。                                               |
 | `RELAX_HY4_CACHE_GATE`                   | 在注意力缓存生效时额外保留输出门值和投影结果，重算跳过两次矩阵乘法。默认关闭。                                                           |
 | `RELAX_HY4_FAST_ROUTER`                  | 同一微批复用 FP32 路由投影值，反向将梯度分成三份 BF16 残差并用 FP32 累加。默认关闭。                                                     |
 | `RELAX_FUSED_LOGPROB_ENTROPY`            | 对分块输出使用仓库的 Triton 融合打分。默认关闭。                                                                                         |
@@ -82,6 +87,8 @@ bash scripts/entrypoint/ray-job.sh scripts/training/sft/run-hy4-multimodal-256k.
 FA4 稀疏前向将四个位置共享的索引选择与逐位置因果掩码合并。长度能被 32 整除时，每个 32 位整数表示 32 个键的可见性，其余长度和反向仍使用原始掩码。
 
 启用 DeepEP 时，重算复用同一微批的归约输出，重建各专家的局部输出以计算路由权重梯度。专家输出乘以 FP32 权重后按 BF16 传输并归约，舍入顺序与 NCCL 路径不同。任一卡分到的物理位置超过 17408 时，整个包统一使用 NCCL。
+
+启用分发缓存时，所有 EP rank 必须使用相同设置。每个尚未反向的微批、每层、每卡按实际收到的专家行数额外占用显存，每行约 3,076 字节。若每卡平均收到 262,144 行，20 个 MoE 层和两个在途微批约增加 30 GiB。负载不均时峰值更高。
 
 ### 按历史路由量分配专家
 

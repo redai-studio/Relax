@@ -4,6 +4,7 @@
 
 import os
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -48,6 +49,15 @@ def _worker(rank: int, path: str) -> None:
 
             expected = run({})
             actual = run({"ep_buffer": buffer})
+            observed = Mock(wraps=buffer)
+            replay = {"ep_buffer": observed, "cache_dispatch": True, "ep_sms": 96}
+            cached = run(replay)
+            # Initial forward plus Combine.backward only.
+            assert observed.dispatch.call_count == 2
+            assert replay["ep_handle"].num_sms == 96
+            assert "dispatched" not in replay
+            for a, ref in zip(cached, actual, strict=True):
+                torch.testing.assert_close(a, ref, rtol=0, atol=0)
             for a, ref in zip(actual, expected, strict=True):
                 assert a is not None and ref is not None
                 if not ref.count_nonzero():

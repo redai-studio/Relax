@@ -446,3 +446,20 @@ def test_expert_lpt_import_keeps_gate_bias_and_expert_gradients_aligned(tmp_path
     for bad in ({}, {"1": [2, 1]}, {"1": [1, 0, -1, 1]}, {"1": [0.5, 3, 0, 4]}):
         with pytest.raises(ValueError):
             loader.load(shards[0], 0, 2, bad)
+
+
+def test_cp_lpt_audit_creates_node_local_directory(tmp_path, monkeypatch):
+    import json
+
+    from relax.models.hy_v4_flash.doc_cp import local_inputs
+
+    root = tmp_path / "local" / "trace"
+    monkeypatch.setenv("HY4_PACK_AUDIT", str(root))
+    params = SimpleNamespace(cu_seqlens_q_cpu=[0, 8, 12, 16], valid_seqlens_q_cpu=[7, 4, 3])
+    cp = SimpleNamespace(rank=lambda: 1, size=lambda: 2)
+    for _ in range(2):
+        result = local_inputs(torch.arange(16)[None], params, (), None, cp, True)
+        torch.testing.assert_close(result[0], torch.arange(8, 16)[None])
+    rows = [json.loads(line) for line in (root / "1-1.jsonl").read_text().splitlines()]
+    assert len(rows) == 2 and rows[0] == rows[1]
+    assert rows[0]["docs"] == [1, 2] and rows[0]["local_tokens"] == 7 and rows[0]["physical"] == 16

@@ -31,9 +31,15 @@ class Dispatch(torch.autograd.Function):
         handle = replay.get("ep_handle")
         if handle is None:
             tokens, _, prob, handle, _ = buffer.dispatch(
-                x, topk_idx=ids, topk_weights=scores, num_experts=512, do_expand=True
+                x, topk_idx=ids, topk_weights=scores, num_experts=512, do_expand=True, num_sms=replay.get("ep_sms", 0)
             )
             replay["ep_handle"] = handle
+            # All peers must skip this collective together. Never make a
+            # local decision based on the number of rows received.
+            if replay.get("cache_dispatch"):
+                replay["dispatched"] = tokens, prob
+        elif "dispatched" in replay:
+            tokens, prob = replay.pop("dispatched")
         else:
             tokens, _, prob, _, _ = buffer.dispatch(
                 x, topk_weights=scores, handle=handle, do_expand=True, num_sms=handle.num_sms
