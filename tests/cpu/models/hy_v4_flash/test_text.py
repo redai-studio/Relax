@@ -368,3 +368,42 @@ def test_chunked_hy4_projection_and_gradient():
     b = torch.autograd.grad(expected, (x, head.weight), incoming)
     for u, v in zip(a, b, strict=True):
         torch.testing.assert_close(u, v)
+
+
+@pytest.mark.parametrize("length", [4, 5, 260, 263])
+def test_indexer_keeps_first_group_and_current_group_on_ties(length):
+    """All closed groups tie.
+
+    The current group still gets its own slot.
+    """
+    indexer = make_model().model.layers["1"].self_attn.compressed_indexer
+    with torch.no_grad():
+        indexer.head_weight_projection.weight.zero_()
+    mask = indexer(torch.randn(length, 8), torch.randn(length, 4), torch.randn(length, 1))
+    if length == 4:
+        assert mask is None
+        return
+    row = torch.arange(length)
+    col = torch.arange(length // 2 + 1)
+    expected = (col == 0) | (col == row[:, None] // 2)
+    torch.testing.assert_close(mask, expected)
+
+
+def test_engram_checkpoint_replay_preserves_trainable_gradients():
+    from torch.utils.checkpoint import checkpoint
+
+    layer = make_model().model.layers["1"].engram_layer
+    ids = torch.tensor([1, 2, 3, 4, 0, 5, 6])
+    pos = torch.tensor([0, 1, 2, 3, 4, 0, 1])
+    x = torch.randn(len(ids), 4, 8, requires_grad=True)
+    dy = torch.randn_like(x)
+    expected = layer(x, ids, pos)
+    expected.backward(dy)
+    grads = [t.grad.clone() for t in (x, *layer.parameters())]
+    layer.zero_grad(set_to_none=True)
+    x.grad = None
+    actual = checkpoint(layer, x, ids, pos, {}, use_reentrant=True)
+    actual.backward(dy)
+    torch.testing.assert_close(actual, expected)
+    for p, ref in zip((x, *layer.parameters()), grads, strict=True):
+        torch.testing.assert_close(p.grad, ref)

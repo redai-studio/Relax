@@ -1,0 +1,94 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
+"""Optional SM10x kernels from the pinned Relax FA4 image."""
+
+import cutlass
+import cutlass.cute as cute
+import torch
+from _relax_fa4_pr2968.cute import utils
+from _relax_fa4_pr2968.cute.block_sparsity import BlockSparseTensorsTorch
+from _relax_fa4_pr2968.cute.interface import _flash_attn_bwd, _flash_attn_fwd
+
+
+@cute.jit
+def _selected(batch, head, query, key, info, aux):
+    i = utils.ssa_to_scalar(query)
+    j = utils.ssa_to_scalar(key)
+    return utils.scalar_to_ssa((i >= j) & (aux[0][i, j // 4] != 0), cutlass.Boolean)
+
+
+def _causal_blocks(length: int, device: torch.device, backward: bool) -> BlockSparseTensorsTorch:
+    """Visit only causal tiles. Every tile still applies the exact group mask.
+
+    Forward lists KV blocks 0..i per query block. Backward transposes this
+    traversal, visiting query blocks i..last per KV block.
+    """
+    n = (length + 127) // 128
+    rows = torch.arange(n, device=device, dtype=torch.int32)
+    if backward:
+        counts = n - rows
+        cols = (rows[:, None] + rows[None, :]) % n
+    else:
+        counts = rows + 1
+        cols = rows[None, :].expand(n, n).contiguous()
+    # The pinned kernel also expects storage for the empty unmasked list.
+    counts = counts[None, None]
+    cols = cols[None, None]
+    return BlockSparseTensorsTorch(counts, cols, torch.zeros_like(counts), cols, block_size=(128, 128))
+
+
+def _options(mask, cu, longest, window, backward):
+    if mask is not None:
+        return dict(
+            mask_mod=_selected,
+            aux_tensors=[mask.view(torch.uint8)],
+            block_sparse_tensors=_causal_blocks(len(mask), mask.device, backward),
+        )
+    return dict(
+        causal=True,
+        window_size_left=None if window is None else window - 1,
+        window_size_right=None if window is None else 0,
+        cu_seqlens_q=cu,
+        cu_seqlens_k=cu,
+        max_seqlen_q=longest,
+        max_seqlen_k=longest,
+    )
+
+
+class Flash4(torch.autograd.Function):
+    """Document-local R4 selection or packed varlen attention with native
+    sinks."""
+
+    @staticmethod
+    def forward(ctx, q, k, v, sink, cu, longest, window, mask, cache, doc):
+        key = ("fa4", doc)
+        if mask is not None:
+            q, k, v = q[None], k[None], v[None]
+        if cache is not None and key in cache:
+            out, lse = cache.pop(key)
+        else:
+            out, lse, *_ = _flash_attn_fwd(
+                q, k, v, learnable_sink=sink, return_lse=True, **_options(mask, cu, longest, window, False)
+            )
+            if cache is not None:
+                cache[key] = out, lse
+        ctx.save_for_backward(q, k, v, sink, out, lse, mask, cu)
+        ctx.longest, ctx.window = longest, window
+        return out[0] if mask is not None else out
+
+    @staticmethod
+    def backward(ctx, grad):
+        q, k, v, sink, out, lse, mask, cu = ctx.saved_tensors
+        dq, dk, dv, ds = _flash_attn_bwd(
+            q,
+            k,
+            v,
+            out,
+            grad.contiguous().view_as(out),
+            lse,
+            learnable_sink=sink,
+            **_options(mask, cu, ctx.longest, ctx.window, True),
+        )
+        if mask is not None:
+            dq, dk, dv = dq[0], dk[0], dv[0]
+        return dq, dk, dv, ds, None, None, None, None, None, None

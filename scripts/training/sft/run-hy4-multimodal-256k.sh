@@ -64,6 +64,9 @@ import json, os
 env = json.loads(os.environ["RUNTIME_ENV_JSON"])
 env["env_vars"].setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 env["env_vars"].update(RELAX_HY4_FLASH="1",RELAX_HY4_PACKED_HEAD=os.environ["RELAX_HY4_PACKED_HEAD"],RELAX_HY4_FUSED_MOE="1",RELAX_HY4_REPLAY="1",HY4_PACK_AUDIT=os.environ["HY4_PACK_AUDIT"])
+for key in ("RELAX_HY4_FAST_HEAD", "RELAX_HY4_CACHE_ATTN", "RELAX_HY4_FUSED_STREAMS"):
+    env["env_vars"][key] = os.environ.get(key, "1")
+env["env_vars"]["RELAX_HY4_FA4"] = os.environ.get("RELAX_HY4_FA4", "0")
 print(json.dumps(env))
 PYENV
 )"

@@ -1,6 +1,6 @@
 # Hy4-flash-base 文本与图文 SFT
 
-该实验配方使用 [腾讯 Hy4-flash-base](https://huggingface.co/tencent/Hy4-flash-base) 的原始 BF16 分片。以 `03e6bd9b999947851848f0b6ee9657919c7f88d3` 为核对版本。支持纯文本对话，以及带图片、工具调用和工具观察的多轮轨迹。暂不支持视频、音频、上下文并行、FP8 训练和在线 HF 导出。
+该实验配方使用 [腾讯 Hy4-flash-base](https://huggingface.co/tencent/Hy4-flash-base) 的原始 BF16 分片。以 `03e6bd9b999947851848f0b6ee9657919c7f88d3` 为核对版本。支持纯文本对话，以及带图片、工具调用和工具观察的多轮轨迹。256K 配方支持按整篇文档划分上下文。暂不支持视频、音频、单篇文档跨卡切分、FP8 训练和在线 HF 导出。
 
 ## 在已有 Ray 集群上启动
 
@@ -24,7 +24,7 @@ NUM_ROLLOUT=10 SAVE_INTERVAL=5 bash scripts/entrypoint/ray-job.sh \
 
 默认 TP1、CP1、PP2、EP8、ETP1，GBS 64，BF16 参数、FP32 梯度累加，分布式 Adam，逐层重算。首段持有第 0 到 20 层，末段持有第 21 到 41 层。四路残差以三维张量跨段传递。每段都需要同一微批的 token 和物理文档边界。原始基座的角色分隔符在 SFT 和离线导出时均启用，监督助手内容与轮次结束符。
 
-`SEQ_LENGTH` 默认为 4096，超长样本默认跳过。验证前统计实际分词长度与跳过率。长尾数据集应单独报告各长度区间的覆盖率。压缩索引和滑窗独立处理每篇文档。当前 PyTorch 实现分块计算注意力分数，长文档的稀疏层仍有二次计算开销。动态 all-to-all 需要将分片计数传回 CPU。多机吞吐与峰值显存尚待实测。
+`SEQ_LENGTH` 默认为 4096，超长样本默认跳过。验证前统计实际分词长度与跳过率。长尾数据集应单独报告各长度区间的覆盖率。压缩索引和滑窗独立处理每篇文档。当前 PyTorch 实现分块计算注意力分数，长文档的稀疏层仍有二次计算开销。动态 all-to-all 需要将分片计数传回 CPU。
 
 ## OpenSearch-VL 图文训练
 
@@ -48,9 +48,38 @@ bash scripts/entrypoint/ray-job.sh "$SCRIPT" relax
 
 按下节导出最后一步后，使用支持 HY4 的处理器和推理服务，参照 [V\*Bench 评测说明](../../opensearch_vl/evaluation.md) 设置数据目录、去重索引、模型来源、服务和客户端共用模板。官方处理器参考 [Transformers PR 50903](https://github.com/huggingface/transformers/pull/50903)，在隔离的评测环境中安装。服务和评测端都使用 `preserve_history_template` 启用角色分隔符，保持原生工具输出。先将 `HF_CHECKPOINT` 指向原始基座并运行 `bash "$SCRIPT" benchmark vstar base`，再切换到本次导出权重及其来源记录并运行 `bash "$SCRIPT" benchmark vstar relax`。最后执行 `bash "$SCRIPT" compare`，只接收同协议两组各 191 题的完整结果。每图预算包含合并网格的行末标记。
 
+## 256K 图文 packing 性能验证
+
+先按 OpenSearch-VL 流程核验模型精度。性能脚本沿用上面的模型、数据和输出目录变量，训练文件须包含真实图片和对应的对话。每轮使用新的实验名，脚本不保存断点。
+
+```bash
+export EXP_NAME=hy4-packed-run1
+export TRAIN_FILE=multimodal.jsonl
+export GLOBAL_BATCH_SIZE=800 NUM_ROLLOUT=7
+export RELAX_HY4_FA4=1  # 仅用于带独立 FA4 的 Relax SM10x 镜像
+bash scripts/entrypoint/ray-job.sh scripts/training/sft/run-hy4-multimodal-256k.sh
+```
+
+采用 TP1、PP2、CP16、EP8、ETP1。每个物理包有 262144 个位置，至少需要 16 篇完整文档。CP 按文档长度分配到各卡，单篇长文档仍可能造成负载不均。每图最多 256 个合并网格 token，另计行末标记。用 `${HY4_AUDIT_ROOT:-$SAVE_DIR}/$EXP_NAME-trace` 中两个流水段的逐包记录核对原文长度、图片和视觉 token。分别报告有效输入、监督 token 和填充比例，不能把包长当作单篇长度。
+
+| 变量                      | 用途                                                                                                                                     |
+| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `RELAX_HY4_FAST_HEAD`     | 分块投影用 BF16 输入、FP32 累加和输出。反向将 FP32 梯度拆成三份 BF16 残差分别计算，归约顺序可能引入浮点差异。                            |
+| `RELAX_HY4_CACHE_ATTN`    | 每层在同一微批内复用注意力输出和归一化统计量。单卡超过 17408 个位置时恢复重算。显存紧张时设为 0。                                        |
+| `RELAX_HY4_FUSED_STREAMS` | 融合四路归一化、加权归约和残差更新，保留 FP32 中间运算。                                                                                 |
+| `RELAX_HY4_FA4`           | 启用 [Relax 独立 FA4](../../../docker/blackwell-runtime.md) 和融合 QKV 重排。默认关闭。设为 0 使用 ATen 滑窗注意力和 Triton 稀疏注意力。 |
+
+前三项由性能脚本默认启用。反向重算时复用同一微批内冻结的 Engram 查表结果，各层投影和归一化仍参与梯度计算。做对照时固定数据顺序、全局批量、学习率和重算设置。排除头两步预热，按总有效输入除以总耗时计算吞吐。整步 MFU 用 `perf/mfu/step` 按步时加权，含取数等待。训练阶段另看 `perf/mfu/actor_train`。两者均只计算有效模型工作量，排除重算、通信和填充，冻结视觉塔和压缩索引只计前向。
+
+在对应镜像中运行单卡前反向对照。
+
+```bash
+RELAX_RUN_BLACKWELL_GPU_TESTS=1 python -m pytest -q tests/models/test_hy4_packed_gpu.py
+```
+
 ## 断点与导出
 
-冻结压缩索引和 Engram 大表，训练 Engram 投影、归一化及其他语言参数。四个表按所属流水段的数据并行组分行加载。断点只记录原始基座身份和模型训练状态，恢复时需保留基座和冻结分片的修改时间。以相同的 `SAVE_DIR`、`EXP_NAME` 和模型继续训练。显式使用新实验名可避免意外恢复旧断点。
+冻结压缩索引和 Engram 大表，训练 Engram 投影、归一化及其他语言参数。四个表按所属流水段的数据并行组分行加载。断点只记录原始基座身份和模型训练状态，恢复时需保留原始基座。新版记录校验冻结分片大小和 safetensors 文件头，无法检测仅修改张量数据的情况。旧版记录还需保留文件修改时间。以相同的 `SAVE_DIR`、`EXP_NAME` 和模型继续训练。显式使用新实验名可避免意外恢复旧断点。
 
 离线导出指定迭代的 torch_dist 目录，输出目录必须不存在。保留原始视觉权重、词表映射和冻结大表，逐分片重建语言权重。需为完整 HF 副本预留磁盘空间。
 

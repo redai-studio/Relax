@@ -19,15 +19,20 @@ class _FlashSink(torch.autograd.Function):
     sink per head."""
 
     @staticmethod
-    def forward(ctx, q, k, v, sink, cu, longest, window):
+    def forward(ctx, q, k, v, sink, cu, longest, window, cache):
         # The native op exposes the real-key partition function in [heads, tokens].
         opts = {} if window is None else dict(window_size_left=window - 1, window_size_right=0)
-        y, lse, rng, unused, _ = torch.ops.aten._flash_attention_forward(
-            q, k, v, cu, cu, longest, longest, 0.0, True, False, **opts
-        )
-        full = torch.logaddexp(lse, sink[:, None])
-        scale = torch.sigmoid(lse - sink[:, None])
-        out = (y * scale.T.unsqueeze(-1)).to(y.dtype)
+        if cache is not None and "flash" in cache:
+            out, full, rng, unused = cache.pop("flash")
+        else:
+            y, lse, rng, unused, _ = torch.ops.aten._flash_attention_forward(
+                q, k, v, cu, cu, longest, longest, 0.0, True, False, **opts
+            )
+            full = torch.logaddexp(lse, sink[:, None])
+            scale = torch.sigmoid(lse - sink[:, None])
+            out = (y * scale.T.unsqueeze(-1)).to(y.dtype)
+            if cache is not None:
+                cache["flash"] = out, full, rng, unused
         ctx.save_for_backward(q, k, v, out, full, sink, cu, rng, unused)
         ctx.longest, ctx.opts = longest, opts
         return out
@@ -41,7 +46,7 @@ class _FlashSink(torch.autograd.Function):
             grad.contiguous(), q, k, v, out, full, cu, cu, ctx.longest, ctx.longest, 0.0, True, rng, unused, **ctx.opts
         )
         ds = -((sink[:, None] - full).exp() * (grad.float() * out).sum(-1).T).sum(-1)
-        return dq, dk, dv, ds, None, None, None
+        return dq, dk, dv, ds, None, None, None, None
 
 
 class Norm(nn.Module):
@@ -49,8 +54,12 @@ class Norm(nn.Module):
         super().__init__()
         self.weight = nn.Parameter(torch.ones(size))
         self.eps = eps
+        self.fast = Envs.RELAX_HY4_FUSED_STREAMS
 
     def forward(self, x: Tensor) -> Tensor:
+        if self.fast and x.is_cuda and x.dtype == torch.bfloat16:
+            # Keep the BF16 rounding point before the learned scale.
+            return torch.nn.functional.rms_norm(x, (x.size(-1),), eps=self.eps) * self.weight
         x32 = x.float()
         return (x32 * torch.rsqrt(x32.square().mean(-1, keepdim=True) + self.eps)).to(x.dtype) * self.weight
 
@@ -68,6 +77,7 @@ class Indexer(nn.Module):
     def __init__(self, cfg: Any) -> None:
         super().__init__()
         d, n = cfg.index_head_dim, cfg.index_n_heads
+        self.fast = Envs.RELAX_HY4_FA4
         self.group = cfg.compressed_indexer_compress_ratio
         self.limit = cfg.compressed_indexer_group_topk
         self.query_projection = nn.Linear(cfg.q_lora_rank, d * n, bias=False)
@@ -91,24 +101,31 @@ class Indexer(nn.Module):
         keys = keys.to(self.key_gate_projection.weight.dtype)
         gate = (self.key_gate_projection(keys) + self.intra_group_ape).softmax(1)
         pooled = self.key_norm((gate * self.key_value_projection(keys)).sum(1)).to(x.dtype)
-        pooled = rotate(pooled, angles[:end:g]).float()
-        query = rotate(self.query_projection(q).view(len(q), -1, pooled.size(-1)), angles[:, None]).float()
+        pooled = rotate(pooled, angles[:end:g])
+        query = rotate(self.query_projection(q).view(len(q), -1, pooled.size(-1)), angles[:, None])
+        query, pooled = query.float(), pooled.float()
         weights = self.head_weight_projection(x).float() * (query.size(1) ** -0.5) * (query.size(2) ** -0.5)
         groups = torch.arange(len(x), device=x.device) // g
         closed = torch.arange(len(pooled), device=x.device)
-        masks = []
-        for start in range(0, len(x), 256):
-            part = slice(start, start + 256)
-            score = (query[part] @ pooled.T).relu()
+        keep = torch.zeros((len(x), len(pooled) + 1), device=x.device, dtype=torch.bool)
+        # Before the first eviction all past groups fit. Stable ties among
+        # masked columns fill the remaining slots from the left.
+        prefix = self.limit * g
+        keep[:prefix, : self.limit - 1] = True
+        # No query in a tile can see any later group. Keep FP32 scoring,
+        # including its reduction order, for ties at the selection boundary.
+        tile = 1024 if self.fast and len(x) <= 17408 else 256
+        for start in range(prefix, len(x), tile):
+            end = min(len(x), start + tile)
+            width = (end - 1) // g
+            part = slice(start, end)
+            score = (query[part] @ pooled[:width].T).relu_()
             score = torch.bmm(weights[part, None], score).squeeze(1)
-            own = groups[part, None]
-            score.masked_fill_(closed >= own, -torch.inf)
+            score.masked_fill_(closed[:width] >= groups[part, None], -torch.inf)
             selected = score.argsort(dim=-1, descending=True, stable=True)[:, : self.limit - 1]
-            keep = torch.zeros((len(selected), len(pooled) + 1), device=x.device, dtype=torch.bool)
-            keep.scatter_(1, selected, True)
-            keep.scatter_(1, own, True)
-            masks.append(keep)
-        return torch.cat(masks)
+            keep[part].scatter_(1, selected, True)
+        keep.scatter_(1, groups[:, None], True)
+        return keep
 
 
 class Attention(nn.Module):
@@ -117,6 +134,8 @@ class Attention(nn.Module):
         kind = cfg.layer_types[layer]
         windowed = kind == "sliding_attention"
         self.fast = Envs.RELAX_HY4_FLASH
+        self.fa4 = Envs.RELAX_HY4_FA4
+        self.cache_attention = Envs.RELAX_HY4_CACHE_ATTN
         self.window = cfg.sliding_window if windowed else None
         # Transformers may normalize layer_types without renaming the checkpoint's RoPE keys.
         if kind == "indexed_attention" and kind not in cfg.rope_parameters:
@@ -163,12 +182,25 @@ class Attention(nn.Module):
             axes = torch.where(columns < 30, columns % 3, 0)
             angles = coordinates[:, axes] * freq
         latent_q = self.q_a_layernorm(self.q_a_proj(x))
-        q = rotate(self.q_b_proj(latent_q).view(length, self.heads, -1), angles[:, None])
+        query = self.q_b_proj(latent_q).view(length, self.heads, -1)
         kv = self.kv_a_proj_with_mqa(x)
         latent = self.kv_a_layernorm(kv[:, : -self.rope])
-        plain, v = self.kv_b_proj(latent).view(length, self.heads, -1).split((self.nope, self.v), -1)
+        projected = self.kv_b_proj(latent).view(length, self.heads, -1)
         rope = rotate(kv[:, -self.rope :], angles)
-        k = torch.cat((plain, rope[:, None].expand(-1, self.heads, -1)), dim=-1)
+        if (
+            self.fa4
+            and query.is_cuda
+            and query.dtype == torch.bfloat16
+            and self.heads % 8 == 0
+            and (self.nope, self.rope, self.v) == (192, 64, 256)
+        ):
+            from .qkv import PackedQKV
+
+            q, k, v = PackedQKV.apply(query, projected, rope, angles)
+        else:
+            q = rotate(query, angles[:, None])
+            plain, v = projected.split((self.nope, self.v), -1)
+            k = torch.cat((plain, rope[:, None].expand(-1, self.heads, -1)), dim=-1)
         return q, k, v, latent_q, angles
 
     def document(self, x: Tensor, coordinates: Tensor | None = None) -> Tensor:
@@ -197,14 +229,23 @@ class Attention(nn.Module):
         out = torch.cat(chunks).flatten(1) * self.linear_gate(x).sigmoid()
         return self.post_proj_norm(self.o_proj(out))
 
-    def packed(self, x: Tensor, positions: Tensor, cu: Tensor, longest: int, coordinates: Tensor | None) -> Tensor:
+    def _flash(self, q, k, v, cu, longest, cache):
+        if self.fa4:
+            from .fa4 import Flash4
+
+            return Flash4.apply(q, k, v, self.learnable_sink_param, cu, longest, self.window, None, cache, None)
+        return _FlashSink.apply(q, k, v, self.learnable_sink_param, cu, longest, self.window, cache)
+
+    def packed(
+        self, x: Tensor, positions: Tensor, cu: Tensor, longest: int, coordinates: Tensor | None, cache=None
+    ) -> Tensor:
         # Use a single set of projections across documents without mixing their attention.
         q, k, v, _, _ = self._project(x, positions, coordinates)
-        out = _FlashSink.apply(q, k, v, self.learnable_sink_param, cu, longest, self.window)
+        out = self._flash(q, k, v, cu, longest, cache)
         out = out.flatten(1) * self.linear_gate(x).sigmoid()
         return self.post_proj_norm(self.o_proj(out))
 
-    def indexed_packed(self, x, lengths, coordinates, packing, replay):
+    def indexed_packed(self, x, lengths, coordinates, packing, replay, cache=None):
         from .indexed import Indexed
 
         pos, _, _ = packing
@@ -227,7 +268,13 @@ class Attention(nn.Module):
                     mask = sparse(x[sl], latent[sl], angles[sl])
                     if replay is not None:
                         replay[name] = mask
-                blocks.append(Indexed.apply(q[sl], k[sl], v[sl], mask, self.learnable_sink_param, sparse.group))
+                if self.fa4 and sparse.group == 4:
+                    from .fa4 import Flash4
+
+                    block = Flash4.apply(q[sl], k[sl], v[sl], self.learnable_sink_param, None, n, None, mask, cache, j)
+                else:
+                    block = Indexed.apply(q[sl], k[sl], v[sl], mask, self.learnable_sink_param, sparse.group, cache, j)
+                blocks.append(block)
             base += n
         if short:
 
@@ -236,7 +283,7 @@ class Attention(nn.Module):
 
             small = [n for j, start, n in short]
             cum = torch.tensor([0] + small, device=x.device, dtype=torch.int32).cumsum(0, dtype=torch.int32)
-            vals = _FlashSink.apply(select(q), select(k), select(v), self.learnable_sink_param, cum, max(small), None)
+            vals = self._flash(select(q), select(k), select(v), cum, max(small), cache)
             for (j, _, _), block in zip(short, vals.split(small), strict=True):
                 blocks[j] = block
         out = torch.cat(blocks).flatten(1) * self.linear_gate(x).sigmoid()
@@ -252,10 +299,14 @@ class Attention(nn.Module):
             and x.dtype == torch.bfloat16
             and self.nope + self.rope == self.v == 256
         ):
+            # A layer-local reentrant checkpoint owns the dictionary. Bound
+            # retained activations to the normal 256K / CP16 shard size plus
+            # alignment. A long document can occupy an entire rank by itself.
+            cache = replay if self.cache_attention and len(x) <= 17408 else None
             pos, cu, longest = packing
             if self.window or longest <= self.compressed_indexer.limit * self.compressed_indexer.group:
-                return self.packed(x, pos, cu, longest, coordinates)
-            return self.indexed_packed(x, lengths, coordinates, packing, replay)
+                return self.packed(x, pos, cu, longest, coordinates, cache)
+            return self.indexed_packed(x, lengths, coordinates, packing, replay, cache)
         positions = coordinates.split(lengths) if coordinates is not None else (None,) * len(lengths)
         return torch.cat(
             [self.document(doc, pos) for doc, pos in zip(x.split(lengths), positions, strict=True) if len(doc)]

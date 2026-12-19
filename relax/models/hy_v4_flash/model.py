@@ -24,6 +24,7 @@ class HyperConnection(nn.Module):
     def __init__(self, cfg: Any, head: bool = False) -> None:
         super().__init__()
         self.cfg = cfg
+        self.fuse = Envs.RELAX_HY4_FUSED_STREAMS and cfg.hc_mult == 4 and cfg.hidden_size == 3072
         n = cfg.hc_mult
         if head:
             self.hc_head_fn = nn.Parameter(torch.empty(n, n * cfg.hidden_size, dtype=torch.float32))
@@ -36,19 +37,36 @@ class HyperConnection(nn.Module):
             self.hc_pre.hc_scale = nn.Parameter(torch.ones(2, dtype=torch.float32))
 
     def forward(self, streams: Tensor) -> tuple[Tensor, Tensor | None]:
-        x = streams.float().flatten(1)
-        inv = torch.rsqrt(x.square().mean(-1, keepdim=True) + self.cfg.rms_norm_eps)
+        weight = self.hc_pre.hc_fn if hasattr(self, "hc_pre") else self.hc_head_fn
+        fused = self.fuse and streams.is_cuda and streams.dtype == torch.bfloat16 and weight.dtype == torch.float32
+        if fused:
+            from .streams import StreamMix, StreamProjection
+
+            logits = StreamProjection.apply(streams, weight, self.cfg.rms_norm_eps)
+        else:
+            x = streams.float().flatten(1)
+            inv = torch.rsqrt(x.square().mean(-1, keepdim=True) + self.cfg.rms_norm_eps)
+            logits = F.linear(x, weight) * inv
         post = None
         if hasattr(self, "hc_pre"):
             p = self.hc_pre
-            a, b = (F.linear(x, p.hc_fn) * inv).chunk(2, -1)
+            a, b = logits.chunk(2, -1)
             pre_base, post_base = p.hc_base.chunk(2)
             pre = torch.sigmoid(a * p.hc_scale[0] + pre_base)
             post = torch.sigmoid(b * p.hc_scale[1] + post_base) * self.cfg.hc_magnitude + self.cfg.hc_eps
         else:
-            pre = torch.sigmoid(F.linear(x, self.hc_head_fn) * inv * self.hc_head_scale + self.hc_head_base)
+            pre = torch.sigmoid(logits * self.hc_head_scale + self.hc_head_base)
+        if fused:
+            return StreamMix.apply(streams, pre + self.cfg.hc_eps, None), post
         value = ((pre + self.cfg.hc_eps).unsqueeze(-1) * streams.float()).sum(1)
         return value.to(streams.dtype), post
+
+    def residual(self, x: Tensor, branch: Tensor, post: Tensor) -> Tensor:
+        if self.fuse and x.is_cuda and x.dtype == branch.dtype == torch.bfloat16:
+            from .streams import StreamMix
+
+            return StreamMix.apply(x, post, branch)
+        return (x.float() + branch[:, None].float() * post[..., None]).to(x.dtype)
 
 
 class Dense(nn.Module):
@@ -117,14 +135,41 @@ class Block(nn.Module):
         replay=None,
     ) -> Tensor:
         if hasattr(self, "engram_layer"):
-            x = x + self.engram_layer(x, ids, pos)
+            x = x + self.engram_layer(x, ids, pos, replay)
         a, post = self.hc_attn_layer(x)
         a = self.self_attn(self.input_layernorm(a), lengths, coordinates, packing, replay)
-        x = (x.float() + a[:, None].float() * post[..., None]).to(x.dtype)
+        x = self.hc_attn_layer.residual(x, a, post)
         b, post = self.hc_mlp_layer(x)
         b = self.post_attention_layernorm(b)
         b = self.mlp(b, replay) if isinstance(self.mlp, LatentMoE) else self.mlp(b)
-        return (x.float() + b[:, None].float() * post[..., None]).to(x.dtype)
+        return self.hc_mlp_layer.residual(x, b, post)
+
+
+class _PackedProjection(torch.autograd.Function):
+    """BF16 operands, FP32 logits and accumulators for the chunked head."""
+
+    @staticmethod
+    def forward(ctx, x, w):
+        ctx.save_for_backward(x, w)
+        return torch.mm(x, w.T, out_dtype=torch.float32)
+
+    @staticmethod
+    def backward(ctx, grad):
+        x, w = ctx.saved_tensors
+        # Keep the low bits of the FP32 CE gradient. A single BF16 rounding
+        # here would lose small contributions before reduction over the vocabulary.
+        dx = dw = None
+        for i in range(3):
+            part = grad.bfloat16()
+            if ctx.needs_input_grad[0]:
+                update = torch.mm(part, w, out_dtype=torch.float32)
+                dx = update if dx is None else dx.add_(update)
+            if ctx.needs_input_grad[1]:
+                update = torch.mm(part.T, x, out_dtype=torch.float32)
+                dw = update if dw is None else dw.add_(update)
+            if i < 2:
+                grad = grad - part
+        return dx, dw
 
 
 class OutputHead(nn.Linear):
@@ -138,6 +183,14 @@ class OutputHead(nn.Linear):
         self, input_: Tensor, weight: Tensor | None = None, runtime_gather_output: bool | None = None
     ) -> tuple[Tensor, None]:
         w = self.weight if weight is None else weight
+        if (
+            Envs.RELAX_HY4_FAST_HEAD
+            and input_.is_cuda
+            and input_.dtype == w.dtype == torch.bfloat16
+            and input_.numel()
+        ):
+            logits = _PackedProjection.apply(input_.reshape(-1, w.size(1)), w)
+            return logits.view(*input_.shape[:-1], w.size(0)), None
         return F.linear(input_.float(), w.float()), None
 
 

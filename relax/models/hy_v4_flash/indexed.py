@@ -116,7 +116,7 @@ def _key_rows(
 
 class Indexed(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, q, k, v, mask, sink, group):
+    def forward(ctx, q, k, v, mask, sink, group, cache, doc):
         t, h, d = q.shape
         assert d == 256 and q.dtype == k.dtype == v.dtype == torch.bfloat16
         assert (
@@ -126,30 +126,36 @@ class Indexed(torch.autograd.Function):
             and mask.shape[1] * group >= t
         )
         q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
-        out = torch.empty_like(q)
-        lse = torch.empty((t, h), device=q.device, dtype=torch.float32)
-        _query_rows[(triton.cdiv(t, 64), h)](
-            q,
-            k,
-            v,
-            mask,
-            sink,
-            out,
-            lse,
-            None,
-            None,
-            None,
-            t,
-            mask.shape[1],
-            h,
-            d,
-            group,
-            64,
-            64,
-            False,
-            num_warps=8,
-            num_stages=1,
-        )
+        key = ("attention", doc)
+        if cache is not None and key in cache:
+            out, lse = cache.pop(key)
+        else:
+            out = torch.empty_like(q)
+            lse = torch.empty((t, h), device=q.device, dtype=torch.float32)
+            _query_rows[(triton.cdiv(t, 64), h)](
+                q,
+                k,
+                v,
+                mask,
+                sink,
+                out,
+                lse,
+                None,
+                None,
+                None,
+                t,
+                mask.shape[1],
+                h,
+                d,
+                group,
+                64,
+                64,
+                False,
+                num_warps=8,
+                num_stages=1,
+            )
+            if cache is not None:
+                cache[key] = out, lse
         ctx.save_for_backward(q, k, v, mask, sink, out, lse)
         ctx.group = group
         return out
@@ -187,4 +193,4 @@ class Indexed(torch.autograd.Function):
         _key_rows[(triton.cdiv(t, 64), h)](
             q, k, v, mask, lse, dy, delta, dk, dv, t, mask.shape[1], h, d, ctx.group, 64, 64, num_warps=8, num_stages=1
         )
-        return dq, dk, dv, None, ds, None
+        return dq, dk, dv, None, ds, None, None, None

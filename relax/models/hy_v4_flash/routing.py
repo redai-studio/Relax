@@ -116,14 +116,25 @@ class Engram(nn.Module):
         weights = torch.stack([n.weight for n in norms])
         return (F.rms_norm(x.float(), (x.size(-1),)) * weights.float()).to(x.dtype)
 
-    def forward(self, streams: Tensor, ids: Tensor, pos: Tensor) -> Tensor:
+    def _lookup(self, ids: Tensor, pos: Tensor, dtype: torch.dtype) -> Tensor:
         rows = self.hash_ids(ids, pos)
         route = Dispatch(rows.flatten(), self.block, self.group)
-        emb = route.combine(self.table[route.local]).view(*rows.shape, -1).to(streams.dtype)
+        emb = route.combine(self.table[route.local]).view(*rows.shape, -1).to(dtype)
         if self.cfg.engram_fp8_embedding:
             limit = torch.finfo(torch.float8_e4m3fn).max
             scale = emb.abs().amax(-1, keepdim=True).clamp_min(1e-12) / limit
             emb = (emb / scale).clamp(-limit, limit).to(torch.float8_e4m3fn).to(emb.dtype) * scale
+        return emb
+
+    def forward(self, streams: Tensor, ids: Tensor, pos: Tensor, replay: dict | None = None) -> Tensor:
+        # The table is frozen. Replay only the exchanged rows, before the
+        # first trainable normalization. All owners skip the same collective.
+        if replay is not None and "engram" in replay:
+            emb = replay.pop("engram")
+        else:
+            emb = self._lookup(ids, pos, streams.dtype)
+            if replay is not None:
+                replay["engram"] = emb
         x = self.norm(emb, self.lookup_per_head_norms).flatten(-2)
         key = self.norm(torch.stack([p(x) for p in self.key_projs], 1), self.norm_key)
         query = self.norm(streams, self.norm_query)

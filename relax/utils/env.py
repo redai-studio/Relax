@@ -217,6 +217,10 @@ class Envs(metaclass=_EnvsMeta):
     LOGNAME = EnvProperty("LOGNAME", str, None)
 
     # Hy4 SFT performance options
+    RELAX_HY4_FUSED_STREAMS = EnvProperty("RELAX_HY4_FUSED_STREAMS", bool, False)
+    RELAX_HY4_FA4 = EnvProperty("RELAX_HY4_FA4", bool, False)
+    RELAX_HY4_FAST_HEAD = EnvProperty("RELAX_HY4_FAST_HEAD", bool, False)
+    RELAX_HY4_CACHE_ATTN = EnvProperty("RELAX_HY4_CACHE_ATTN", bool, False)
     RELAX_HY4_PACKED_HEAD = EnvProperty("RELAX_HY4_PACKED_HEAD", bool, False)
     RELAX_HY4_FUSED_MOE = EnvProperty("RELAX_HY4_FUSED_MOE", bool, False)
     RELAX_HY4_FLASH = EnvProperty("RELAX_HY4_FLASH", bool, False)
