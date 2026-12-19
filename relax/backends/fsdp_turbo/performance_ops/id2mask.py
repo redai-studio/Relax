@@ -24,11 +24,12 @@ def _sanitize_block_ids(
     SR,
     SK,
     TOTAL,
+    IS_CONTIGUOUS: tl.constexpr,
     TILE: tl.constexpr,
 ):
     for start in range(tl.program_id(0) * TILE, TOTAL, tl.num_programs(0) * TILE):
         i = start.to(tl.int64) + tl.arange(0, TILE)
-        if (SK == 1 and SR == K) and SB == S * K:
+        if IS_CONTIGUOUS:
             x = tl.load(IDs + i, i < TOTAL, other=-1)
         else:
             row = i // K
@@ -160,6 +161,7 @@ def lightning_ids_to_mask(selected_blocks, *, query_length, kv_length, token_bud
             blocks,
             *selected_blocks.stride(),
             selected_blocks.numel(),
+            selected_blocks.is_contiguous(),
             2048,
             multibuffer=False,
         )

@@ -3,9 +3,21 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Any
 
 import torch
+
+
+@lru_cache(maxsize=1)
+def load_qhc():
+    try:
+        from cann_ops_transformer_qhcofficial.ops.mhc.text_gated_residual.text_gated_residual import (
+            text_gated_residual,
+        )
+    except (ImportError, OSError) as exc:
+        raise RuntimeError("AscendC QHC requires a working cann_ops_transformer_qhcofficial wheel") from exc
+    return text_gated_residual
 
 
 def text_gated_residual(
@@ -22,10 +34,7 @@ def text_gated_residual(
     The wheel owns first-order autograd, missing-output-gradient handling and
     checkpoint cache allocation. Its operator applies ``1 + gamma`` internally.
     """
-    from cann_ops_transformer_qhcofficial.ops.mhc.text_gated_residual.text_gated_residual import (
-        text_gated_residual as native_forward,
-    )
-
+    native_forward = load_qhc()
     if x.device.type not in ("npu", "privateuseone"):
         raise ValueError("AscendC QHC requires NPU input")
     if x.dtype not in (torch.bfloat16, torch.float16):

@@ -70,6 +70,8 @@ The following `relax_performance` selectors control Qwen4 Exp attention and gate
 
 Grouped QSA requires `token_budget` to be a positive multiple of 4 no greater than 2,048 for all sequence lengths.
 
+Grouped QSA accepts one unpadded causal sequence even when prefix validation is disabled. CP1 requires a full causal mask of shape [1, 1, S, S]. Ulysses requires all tokens before cp_sequence_length to be valid and discards only the extra CP alignment tail. Packed sequences are unsupported.
+
 Qwen4 Exp SFT supports MTP with chunked loss (`memory.chunk_loss: true`). Chunked loss requires TP=1 and `memory.chunk_batch: false`. Use CP=1 or Ulysses CP (SFT only). Set `memory.chunk_loss_size` to a positive integer to specify the number of rows per chunk.
 
 The full-layer 128-NPU SFT recipe is `scripts/training/sft/run-qwen3.8-flash-next-sft-fsdp-turbo-128xnpu.sh`, using `configs/turbo_config/qwen3_8_flash_next.yaml`. Set `HF_CHECKPOINT` to the model directory and `DATA_DIR` to the directory containing training parquet files. Use `LOAD_PATH` to resume and `SAVE_INTERVAL` to override the default checkpoint interval of 5000. Per-token loss is always enabled.

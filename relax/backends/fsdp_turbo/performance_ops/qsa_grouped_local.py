@@ -4,6 +4,20 @@
 import torch
 
 
+def _validate_causal_mask(mask, length):
+    if mask is None or mask.shape != (1, 1, length, length) or length == 0:
+        raise ValueError("Grouped QSA CP1 requires the full causal mask")
+    # Compare in tiles to avoid allocating another sequence-square mask.
+    keys = torch.arange(length, device=mask.device)
+    checks = []
+    for start in range(0, length, 256):
+        rows = keys[start : start + 256]
+        tile = mask[0, 0, start : start + 256]
+        allowed = tile if tile.dtype == torch.bool else tile >= 0
+        checks.append((allowed == (keys[None, :] <= rows[:, None])).all())
+    torch._assert_async(torch.stack(checks).all(), "Grouped QSA requires one unpadded causal sequence")
+
+
 def qsa_grouped_local_forward(
     self, hidden_states, position_embeddings, attention_mask, past_key_values=None, **kwargs
 ):
@@ -16,13 +30,12 @@ def qsa_grouped_local_forward(
         raise ValueError("Grouped QSA currently requires the validated MBS=1 pipeline")
     if past_key_values is not None:
         raise ValueError("Grouped QSA CP1 supports full-sequence training without KV cache")
-    if attention_mask is None or attention_mask.shape[-2:] != (length, length):
-        raise ValueError("Grouped QSA CP1 requires the full causal mask")
     budget, block = self.indexer.token_budget, self.indexer.compress_ratio
-    validate_grouped_qsa(length, budget, block, self.head_dim)
     heads, kv_heads = self.config.num_attention_heads, self.config.num_key_value_heads
-    if heads % kv_heads:
-        raise ValueError("Grouped QSA requires divisible Q/KV head geometry")
+    validate_grouped_qsa(budget, block, self.head_dim, heads, kv_heads)
+    if self.training and self.attention_dropout:
+        raise ValueError("Grouped QSA requires dropout=0")
+    _validate_causal_mask(attention_mask, length)
     query, gate = self.q_proj(hidden_states).view(batch, length, heads, self.head_dim * 2).chunk(2, -1)
     gate = gate.reshape(batch, length, -1)
     query = self.q_norm(query).transpose(1, 2)
@@ -32,8 +45,7 @@ def qsa_grouped_local_forward(
     with torch.no_grad():
         full_hidden = hidden_states.detach()
         full_positions = tuple(x.detach() for x in position_embeddings)
-        mask = attention_mask if self.indexer.qsa_triton_validate_prefix_mask else None
-        selected = self.indexer(full_hidden, full_positions, mask, return_block_ids=True)
+        selected = self.indexer(full_hidden, full_positions, None, return_block_ids=True)
         prefix = min(length, budget + block - 1)
         slots = torch.arange(budget // block + 1, dtype=torch.int32, device=hidden_states.device)
         rows = torch.arange(prefix, dtype=torch.int32, device=hidden_states.device)
@@ -42,8 +54,6 @@ def qsa_grouped_local_forward(
         carrier = torch.where(blocks >= 0, blocks * block, -1).contiguous()
         cu = torch.tensor([0, length], dtype=torch.int64, device=hidden_states.device)
         row_ids = torch.arange(length, dtype=torch.int32, device=hidden_states.device).view(1, -1)
-    if self.training and self.attention_dropout:
-        raise ValueError("Grouped QSA requires dropout=0")
     # All local KV heads share the same token selection and grouped plan.
     output = grouped_attention(
         query[0].transpose(0, 1),

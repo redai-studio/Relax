@@ -8,7 +8,7 @@ import triton.language as tl
 from .qhc_triton import _num_cores
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rows"])
 def _forward(
     Y,
     X,
@@ -40,7 +40,7 @@ def _forward(
             tl.store(Y + offset, x * rstd * (1.0 + w), col < size)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rows"])
 def _backward_input(
     DX, DY, X, W, R, rows, width: tl.constexpr, size: tl.constexpr, groups: tl.constexpr, BLOCK: tl.constexpr
 ):
@@ -67,7 +67,7 @@ def _backward_input(
             tl.store(DX + offset, dx, col < size)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rows"])
 def _backward_weight(
     PARTIAL,
     DY,

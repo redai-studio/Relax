@@ -11,24 +11,12 @@ import pytest
 import torch
 from torch import nn
 
-from relax.backends.fsdp_turbo.performance_ops.context_parallel import _grouped_block_ids
-from relax.backends.fsdp_turbo.performance_ops.qsa_grouped_local import qsa_grouped_local_forward
-
-
-@pytest.mark.parametrize("validate", [False, True])
-def test_grouped_indexer_only_receives_causal_mask_for_validation(validate):
-    indexer = Mock(qsa_triton_validate_prefix_mask=validate)
-    hidden = torch.zeros(1, 3, 2)
-    validity = torch.tensor([[1, 1, 0, 0]])
-    _grouped_block_ids(indexer, hidden, (), validity)
-    assert indexer.call_args.kwargs["return_block_ids"]
-    mask = indexer.call_args.args[2]
-    if validate:
-        expected = torch.tensor([[[[1, 0, 0], [1, 1, 0], [1, 1, 0]]]], dtype=torch.bool)
-        allowed = mask if mask.dtype == torch.bool else mask >= 0
-        torch.testing.assert_close(allowed, expected)
-    else:
-        assert mask is None
+from relax.backends.fsdp_turbo.performance_ops import context_parallel as cp
+from relax.backends.fsdp_turbo.performance_ops import qhc_ascendc
+from relax.backends.fsdp_turbo.performance_ops.qsa_grouped_local import (
+    _validate_causal_mask,
+    qsa_grouped_local_forward,
+)
 
 
 @pytest.fixture
@@ -56,10 +44,10 @@ def grouped_ops(monkeypatch):
 @pytest.mark.parametrize("length, capacity", [(1024, 256), (16384, 2112), (16385, 2112)])
 def test_grouped_capacity_boundary(grouped_ops, length, capacity):
     for budget in (4, 2048):
-        grouped_ops.validate_grouped_qsa(length, budget, 4, 256)
+        grouped_ops.validate_grouped_qsa(budget, 4, 256, 4, 2)
     for budget in (-4, 0, 2047, 2052, 4092, 4096):
         with pytest.raises(ValueError, match=rf"token_budget.*2048.*{budget}"):
-            grouped_ops.validate_grouped_qsa(length, budget, 4, 256)
+            grouped_ops.validate_grouped_qsa(budget, 4, 256, 4, 2)
 
     offsets = (0, length)
     cfg = grouped_ops.layout(offsets, offsets, 512, 4, "cpu")
@@ -87,7 +75,7 @@ def test_local_grouped_qsa_shares_plan_and_preserves_head_order_and_gradients(mo
     x = torch.arange(12, dtype=torch.float32).reshape(1, 4, 3).requires_grad_()
     mask = torch.full((1, 1, 4, 4), -torch.inf).triu(1)
     out, _ = qsa_grouped_local_forward(layer, x, (), mask)
-    assert layer.indexer.call_args.args[2] is (mask if validate else None)
+    assert layer.indexer.call_args.args[2] is None
     assert grouped_ops.binding().plan.call_count == 1
     q, gate = layer.q_proj(x).reshape(1, 4, 4, 512).chunk(2, -1)
     k, v = (proj(x).reshape(1, 4, 2, 256).repeat_interleave(2, dim=2) for proj in (layer.k_proj, layer.v_proj))
@@ -95,3 +83,104 @@ def test_local_grouped_qsa_shares_plan_and_preserves_head_order_and_gradients(mo
     torch.testing.assert_close(out, expected)
     params = (x, *layer.parameters())
     torch.testing.assert_close(torch.autograd.grad(out.sum(), params), torch.autograd.grad(expected.sum(), params))
+
+
+@pytest.mark.parametrize("boolean", [True, False])
+def test_grouped_mask_requires_single_unpadded_sequence(boolean):
+    causal = torch.ones(1, 1, 257, 257, dtype=torch.bool).tril()
+
+    def check(mask):
+        _validate_causal_mask(
+            mask if boolean else torch.zeros_like(mask, dtype=torch.float32).masked_fill(~mask, -torch.inf), 257
+        )
+
+    check(causal)
+    for row, col in [(256, 256), (256, 0), (0, 256)]:
+        invalid = causal.clone()
+        invalid[..., row, col] = ~invalid[..., row, col]
+        with pytest.raises(RuntimeError, match="unpadded"):
+            check(invalid)
+
+
+def test_grouped_local_head_limit(grouped_ops):
+    grouped_ops.validate_grouped_qsa(8, 4, 256, 64, 1, 2)
+    with pytest.raises(ValueError, match="32 local"):
+        grouped_ops.validate_grouped_qsa(8, 4, 256, 66, 1, 2)
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_ulysses_partial_kv_groups(monkeypatch, grouped_ops, rank):
+    monkeypatch.setattr(cp, "dist", SimpleNamespace(get_world_size=lambda group: 2, get_rank=lambda group: rank))
+    monkeypatch.setitem(
+        sys.modules,
+        "transformers.models.qwen4_exp.modeling_qwen4_exp",
+        SimpleNamespace(apply_rotary_pos_emb=lambda q, k, *args: (q, k)),
+    )
+    base = "fsdp_turbo.distributed.context_parallel."
+
+    def gather(x, *args, **kwargs):
+        return torch.cat([x, x], dim=2)
+
+    def exchange(x, group, scatter_dim, gather_dim):
+        return gather(x.chunk(2, dim=scatter_dim)[rank])
+
+    monkeypatch.setitem(sys.modules, base + "ulysses.utils", SimpleNamespace(ulysses_all_to_all=exchange))
+    monkeypatch.setitem(sys.modules, base + "kv_allgather.utils", SimpleNamespace(kv_allgather=gather))
+    monkeypatch.setitem(
+        sys.modules,
+        base + "ulysses.ulysses_attention",
+        SimpleNamespace(_gather_sequence=lambda x, group: torch.cat([x, x], dim=1)),
+    )
+    layer = nn.Module()
+    layer.config = SimpleNamespace(num_attention_heads=12, num_key_value_heads=3)
+    layer.head_dim, layer.scaling, layer.attention_dropout = 256, 1 / 16, 0
+    layer.indexer = Mock(
+        token_budget=8,
+        compress_ratio=4,
+        qsa_triton_validate_prefix_mask=False,
+        return_value=torch.empty(1, 0, 3, dtype=torch.int32),
+    )
+    x = torch.randn(1, 3, 2, requires_grad=True)
+    mask = torch.tensor([[1, 1, 1, 1, 0, 0]])
+
+    def run(validity):
+        return cp.qsa_grouped_forward(layer, x, (), validity, ulysses_group=None, cp_sequence_length=4)[0]
+
+    with pytest.raises(RuntimeError, match="unpadded"):
+        run(torch.tensor([[1, 0, 1, 1, 0, 0]]))
+    with pytest.raises(RuntimeError, match="unpadded"):
+        run(torch.tensor([[1, 1, 2, 2, 0, 0]]))
+    layer.attention_dropout = 0.1
+    with pytest.raises(ValueError, match="dropout"):
+        run(mask)
+    layer.attention_dropout = 0
+    layer.config.num_attention_heads = 9
+    with pytest.raises(ValueError, match="divisible"):
+        run(mask)
+    layer.config.num_attention_heads = 12
+    layer.q_proj, layer.k_proj, layer.v_proj = nn.Linear(2, 6144), nn.Linear(2, 768), nn.Linear(2, 768)
+    layer.q_norm, layer.k_norm, layer.o_proj = nn.Identity(), nn.Identity(), nn.Identity()
+    out = run(mask)
+    assert grouped_ops.binding().plan.call_count == 1
+    assert layer.indexer.call_args.args[2] is None
+    assert layer.indexer.call_args.kwargs["return_block_ids"]
+    q, gate = layer.q_proj(x).reshape(1, 3, 12, 512).chunk(2, -1)
+    k, v = (proj(x).reshape(1, 3, 3, 256).repeat_interleave(4, dim=2) for proj in (layer.k_proj, layer.v_proj))
+    local = (q + 2 * k + 3 * v).chunk(2, dim=2)[rank]
+    full = torch.cat([local, local[:, :1], torch.zeros_like(local[:, :2])], dim=1)
+    expected = (gather(full.chunk(2, dim=1)[rank]) * gate.sigmoid()).flatten(2)
+    torch.testing.assert_close(out, expected)
+    params = (x, *layer.parameters())
+    torch.testing.assert_close(torch.autograd.grad(out.sum(), params), torch.autograd.grad(expected.sum(), params))
+
+
+def test_qhc_checks_wheel_during_configuration(monkeypatch):
+    from relax.backends.fsdp_turbo.performance import configure_model
+
+    name = "cann_ops_transformer_qhcofficial.ops.mhc.text_gated_residual.text_gated_residual"
+    options = SimpleNamespace(attention_implementation="native", qhc_implementation="ascendc")
+    config = SimpleNamespace(relax_performance=options, distributed=SimpleNamespace())
+    monkeypatch.setitem(sys.modules, name, None)
+    qhc_ascendc.load_qhc.cache_clear()
+    with pytest.raises(RuntimeError, match="cann_ops_transformer_qhcofficial"):
+        configure_model(config, None)

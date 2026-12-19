@@ -124,7 +124,9 @@ def configure_model(config, text_config):
 
         binding()
     if options.qhc_implementation == "ascendc":
-        from .performance_ops.qhc_ascendc import qhc_forward  # noqa: F401
+        from .performance_ops.qhc_ascendc import load_qhc
+
+        load_qhc()
     if distributed.ulysses_parallel_size > 1 and (
         options.qsa_indexer_implementation == "ascendc" or options.attention_implementation == "npu"
     ):
