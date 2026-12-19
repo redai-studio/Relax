@@ -48,7 +48,6 @@ def _build_teacher_engine_env(args) -> dict[str, str]:
         # Native multimodal OPD must preserve the supplied response token IDs.
         "SGLANG_MM_AVOID_RETOKENIZE": "true",
         "RELAX_OPD_PER_POS_TOKEN_IDS": str(int(Envs.RELAX_OPD_PER_POS_TOKEN_IDS)),
-        "SGL_JIT_DEEPGEMM_PRECOMPILE": "false",
         "SGLANG_JIT_DEEPGEMM_PRECOMPILE": "false",
         "SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK": "false",
         "SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_FALLBACK_VARIANT": "true",

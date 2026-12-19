@@ -4089,7 +4089,7 @@ index 6680aab..48e65e5 100644
          # Pass input_ids to decoder for hash-based MoE routing
          decoder_extra_block_kwargs = dict(extra_block_kwargs or {})
          if self.config.moe_n_hash_layers > 0 and input_ids is not None:
-@@ -770,8 +791,80 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
+@@ -770,8 +791,78 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
              mhc_multistream=mhc_multistream,
              output_processor=output_processor,
              output_processor_context=output_processor_context,
@@ -4151,10 +4151,8 @@ index 6680aab..48e65e5 100644
 +                or getattr(packed_seq_params, "local_cp_size", None) is not None
 +                or getattr(packed_seq_params, "cp_partition_mode", "zigzag") != "zigzag"
 +                or cu_seqlens is None
-+                or parallel_state.get_tensor_model_parallel_world_size() != 4
-+                or not self.config.sequence_parallel
 +            ):
-+                raise ValueError("Sharded PLE requires static zigzag THD and TP4 with SP")
++                raise ValueError("Sharded PLE requires static zigzag THD")
 +            layout = valid_physical_layout(packed_seq_params)
 +            if layout is None:
 +                raise ValueError("Sharded PLE requires producer-bound physical THD boundaries")
@@ -4170,7 +4168,7 @@ index 6680aab..48e65e5 100644
      def _postprocess(
          self,
          hidden_states,
-@@ -796,6 +865,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
+@@ -796,6 +863,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
          mhc_multistream=None,
          output_processor=None,
          output_processor_context=None,
@@ -4178,7 +4176,7 @@ index 6680aab..48e65e5 100644
      ):
          """Postprocesses decoder hidden states to generate logits or compute loss.
  
-@@ -815,11 +885,33 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
+@@ -815,11 +883,33 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
              and inference_context.is_dynamic_batching()
              and inference_context.num_speculative_tokens > 0
          )
@@ -4212,7 +4210,7 @@ index 6680aab..48e65e5 100644
              and not (in_inference_mode or is_spec_decode)
          ):
              mtp_cp_group = resolve_cp_group(self.pg_collection.cp, packed_seq_params)
-@@ -849,13 +941,9 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
+@@ -849,13 +939,9 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                      ).transpose(0, 1)
                  sequence_roll_context = sequence_roll_context.prefetch_halos(
                      width=self.config.mtp_num_layers + 1,
@@ -4228,7 +4226,7 @@ index 6680aab..48e65e5 100644
                      loss_mask=loss_mask if self.post_process else None,
                      padding_mask=roll_padding_mask,
                      mtp_input_mask=mtp_input_mask if mtp_in_postprocess else None,
-@@ -866,7 +954,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
+@@ -866,7 +952,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
          if self.share_embeddings_and_output_weights:
              output_weight = self.shared_embedding_or_output_weight()
  
@@ -4237,7 +4235,7 @@ index 6680aab..48e65e5 100644
              hidden_states = self.mtp(
                  input_ids=input_ids,
                  position_ids=position_ids,
-@@ -902,11 +990,11 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
+@@ -902,11 +988,11 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                      )
                  else:
                      inference_context.mtp_decoder_hidden_states = hidden_states
@@ -8809,8 +8807,25 @@ index eae1da2..6d61de8 100644
              grad_input = te_general_gemm(
                  weight.to(ctx.router_dtype), grad_output, ctx.router_dtype, layout="NN", grad=True
              )
+diff --git a/megatron/core/transformer/module.py b/megatron/core/transformer/module.py
+index e276de5..3a434b1 100644
+--- a/megatron/core/transformer/module.py
++++ b/megatron/core/transformer/module.py
+@@ -824,6 +824,12 @@ class GraphableMegatronModule(MegatronModule):
+     def __call__(self, *args, **kwargs):
+         if self._should_call_local_cudagraph(*args, **kwargs):
++            if getattr(kwargs.get('packed_seq_params'), 'relax_moe_dummy', None) is not None:
++                return super().__call__(*args, **kwargs)
+             return self.cudagraph_manager(self, args, kwargs)
+         elif self._should_call_te_cudagraph(*args, **kwargs):
++            # Graph replay only carries tensor inputs. Use eager routing on all
++            # participating ranks for slots that need dummy-aware statistics.
++            if getattr(kwargs.get('packed_seq_params'), 'relax_moe_dummy', None) is not None:
++                return super().__call__(*args, **kwargs)
+             if not self.cuda_graphs:
+                 # Do CUDA Graphs capture.
 diff --git a/megatron/core/transformer/moe/router.py b/megatron/core/transformer/moe/router.py
-index 929c5e7..a69656b 100644
+index 929c5e7..2acee9a 100644
 --- a/megatron/core/transformer/moe/router.py
 +++ b/megatron/core/transformer/moe/router.py
 @@ -349,6 +349,10 @@ class TopKRouter(Router):
@@ -8824,6 +8839,24 @@ index 929c5e7..a69656b 100644
      def set_layer_number(self, layer_number: int):
          """Set the layer number and initialize hash routing for eligible layers."""
          super().set_layer_number(layer_number)
+@@ -455,7 +459,7 @@ class TopKRouter(Router):
+         return scores, map
+
+     def quantile_balancing(
+-        self, logits: torch.Tensor, dense_output: bool = False
++        self, logits: torch.Tensor, dense_output: bool = False, *, update_stats: bool = True
+     ) -> tuple[torch.Tensor, torch.Tensor]:
+         """Apply quantile-balancing (QB) routing to the logits tensor.
+
+@@ -506,7 +510,7 @@ class TopKRouter(Router):
+         gather_size = gather_group.size() if gather_group is not None else 1
+
+         should_update_beta = (
+-            self.training and torch.is_grad_enabled() and not self.frozen_expert_bias
++            update_stats and self.training and torch.is_grad_enabled() and not self.frozen_expert_bias
+         )
+
+         with torch.no_grad():
 @@ -616,6 +620,8 @@ class TopKRouter(Router):
          routing_map: torch.Tensor,
          with_padding_mask: bool = False,
@@ -8860,16 +8893,41 @@ index 929c5e7..a69656b 100644
              )
              / bsz
          )
-@@ -728,6 +736,8 @@ class TopKRouter(Router):
+@@ -728,6 +736,9 @@ class TopKRouter(Router):
          scores_for_aux_loss: torch.Tensor,
          routing_map: torch.Tensor,
          with_padding_mask: bool = False,
 +        *,
 +        allow_fusion: bool = True,
++        has_dummy: bool = False,
      ):
          """Apply the global auxiliary loss for the given scores and routing map."""
          global_aux_loss_coeff = self.get_aux_loss_coeff("global_aux_loss")
-@@ -755,7 +765,7 @@ class TopKRouter(Router):
+@@ -740,13 +751,20 @@ class TopKRouter(Router):
+             get_tokens_per_expert_and_token_count(
+                 routing_map=routing_map,
+                 reduce_group=self.tp_dp_cp_group,
+-                with_padding_mask=with_padding_mask,
++                with_padding_mask=with_padding_mask or has_dummy,
+                 topk=self.topk,
+             )
+         )
+         self.global_tokens_per_expert += global_tokens_per_expert
+-        self.ga_steps += 1
+-        averated_tokens_per_expert = self.global_tokens_per_expert / self.ga_steps
++        # VPP can append a globally empty slot. Keep the collective but do not
++        # advance the running average. Mixed slots count once on every rank.
++        if has_dummy:
++            self.ga_steps += (total_num_tokens > 0)
++            steps = self.ga_steps.clamp_min(1)
++        else:
++            self.ga_steps += 1
++            steps = self.ga_steps
++        averated_tokens_per_expert = self.global_tokens_per_expert / steps
+
+         global_aux_loss = switch_load_balancing_loss_func(
+             probs=scores_for_aux_loss,
+@@ -755,7 +773,7 @@ class TopKRouter(Router):
              topk=self.topk,
              num_experts=self.config.num_moe_experts,
              moe_aux_loss_coeff=global_aux_loss_coeff,
@@ -8878,7 +8936,7 @@ index 929c5e7..a69656b 100644
          )
  
          probs = self.attach_and_log_load_balancing_loss(
-@@ -1092,6 +1102,12 @@ class TopKRouter(Router):
+@@ -1092,6 +1110,12 @@ class TopKRouter(Router):
          routing_map = torch.zeros_like(logits, dtype=torch.bool).scatter(1, top_indices, True)
          return routing_probs, routing_map
  
@@ -8891,7 +8949,7 @@ index 929c5e7..a69656b 100644
      def routing(
          self,
          logits: torch.Tensor,
-@@ -1115,6 +1131,9 @@ class TopKRouter(Router):
+@@ -1115,6 +1139,9 @@ class TopKRouter(Router):
                  with shape [num_tokens, num_experts], or dense top-k indices with shape
                  [num_tokens, topk] for supported Flex backends.
          """
@@ -8901,7 +8959,41 @@ index 929c5e7..a69656b 100644
          seq_length, bsz = logits.shape[:2]
          observe_router_diagnostics = is_observing_tensor("router_diagnostics")
          if self.training and observe_router_diagnostics:
-@@ -1178,8 +1197,10 @@ class TopKRouter(Router):
+@@ -1138,6 +1165,11 @@ class TopKRouter(Router):
+         if padding_mask is not None:
+             padding_mask = padding_mask.reshape(-1)
+
++        # The marker travels with the microbatch through interleaving and recompute.
++        # True is a dummy, False is a real peer, None keeps the ordinary fast path.
++        dummy = getattr(packed_seq_params, "relax_moe_dummy", None)
++        if dummy:
++            padding_mask = torch.ones(logits.shape[0], dtype=torch.bool, device=logits.device)
+         # Apply Z-Loss
+         logits = self.apply_z_loss(logits, padding_mask=padding_mask)
+
+@@ -1158,16 +1190,19 @@ class TopKRouter(Router):
+         elif self.routing_type == "sinkhorn":
+             probs, routing_map = self.sinkhorn_load_balancing(logits)
+         elif self.use_micro_batch_quantile_balancing:
+-            assert padding_mask is None, (
++            assert dummy or padding_mask is None, (
+                 "Micro-batch quantile balancing does not support padding masks; "
+                 "padded tokens must not enter its quantile estimator."
+             )
+-            probs, routing_map = self.quantile_balancing(logits, dense_output=dense_output)
++            probs, routing_map = self.quantile_balancing(
++                logits, dense_output=dense_output, update_stats=not dummy
++            )
+         else:
+             # Activation checkpointing runs the original forward under no-grad and its
+             # recompute under enable-grad, so this gate records each token exactly once.
+             accumulate_qb_histogram = (
+                 self.use_quantile_balancing
++                and not dummy
+                 and self.training
+                 and torch.is_grad_enabled()
+                 and not self.frozen_expert_bias
+@@ -1178,8 +1213,10 @@ class TopKRouter(Router):
                      "histogram APIs do not accept a valid-token mask."
                  )
              # TE capability controls the implementation, not the requested output format.
@@ -8914,7 +9006,7 @@ index 929c5e7..a69656b 100644
              )
              topk_indices = (
                  torch.empty(
-@@ -1196,7 +1217,7 @@ class TopKRouter(Router):
+@@ -1196,7 +1233,7 @@ class TopKRouter(Router):
                  group_topk=self.config.moe_router_group_topk,
                  scaling_factor=self.config.moe_router_topk_scaling_factor,
                  score_function=self.score_function,
@@ -8923,7 +9015,16 @@ index 929c5e7..a69656b 100644
                  fused=fused,
                  router_replay=self.router_replay,
                  qb_histogram=self.qb_histogram if accumulate_qb_histogram else None,
-@@ -1231,14 +1252,14 @@ class TopKRouter(Router):
+@@ -1225,20 +1262,23 @@ class TopKRouter(Router):
+         apply_aux_loss = torch.is_grad_enabled() and aux_loss_enabled
+         compute_aux_inputs = self.training and (observe_router_diagnostics or apply_aux_loss)
+         if compute_aux_inputs:
++            # Mask auxiliary scores only. Keep dispatch and its backward graph intact.
++            if dummy:
++                allow_fusion = False
+             score_context = nullcontext() if apply_aux_loss else torch.no_grad()
+             with score_context:
+                 routing_map_for_aux_loss, scores_for_aux_loss = compute_routing_scores_for_aux_loss(
                      logits,
                      self.topk,
                      self.score_function,
@@ -8940,7 +9041,7 @@ index 929c5e7..a69656b 100644
                  )
                  actual_routing_map = routing_map
                  if actual_routing_map.dtype != torch.bool:
-@@ -1274,12 +1295,16 @@ class TopKRouter(Router):
+@@ -1274,12 +1314,16 @@ class TopKRouter(Router):
                      batch_dim=0,
                  )
              if apply_aux_loss:
@@ -8957,7 +9058,7 @@ index 929c5e7..a69656b 100644
                  )
                  probs = self._apply_seq_aux_loss(
                      probs,
-@@ -1289,12 +1314,14 @@ class TopKRouter(Router):
+@@ -1289,16 +1333,20 @@ class TopKRouter(Router):
                      bsz,
                      with_padding_mask=padding_mask is not None,
                      packed_seq_params=packed_seq_params,
@@ -8968,10 +9069,17 @@ index 929c5e7..a69656b 100644
                      scores_for_aux_loss,
                      routing_map_for_aux_loss,
                      with_padding_mask=padding_mask is not None,
++                    has_dummy=dummy is not None,
 +                    **fusion_override,
                  )
  
          # Optionally apply expert bias
+-        self._apply_expert_bias(routing_map, padding_mask=padding_mask)
++        if not dummy:
++            self._apply_expert_bias(routing_map, padding_mask=padding_mask)
+
+         return probs, routing_map
+
 diff --git a/megatron/core/transformer/moe/shared_experts.py b/megatron/core/transformer/moe/shared_experts.py
 index cc4f833..773e0dd 100644
 --- a/megatron/core/transformer/moe/shared_experts.py
@@ -12539,7 +12647,7 @@ index aa7ec93..809e49b 100644
                  if intermediate_tensors is not None:
                      return output, mlp_bias
 diff --git a/megatron/core/transformer/moe/router.py b/megatron/core/transformer/moe/router.py
-index a69656b..f8ae5ab 100644
+index 2acee9a..fc76784 100644
 --- a/megatron/core/transformer/moe/router.py
 +++ b/megatron/core/transformer/moe/router.py
 @@ -584,8 +584,8 @@ class TopKRouter(Router):

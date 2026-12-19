@@ -38,7 +38,7 @@ def load_turbo_admin_key(args: Any) -> str | None:
     """Return the Turbo admin key, or ``None`` outside fsdp_turbo or without
     ``FSDPTURBO_ADMIN_KEY_FILE``."""
     key_file = os.environ.get(_TURBO_ADMIN_KEY_FILE_ENV)
-    if getattr(args, "train_backend", None) != "fsdp_turbo" or not key_file:
+    if args.train_backend != "fsdp_turbo" or not key_file:
         return None
     return read_private_admin_key(key_file, owner="Turbo")
 

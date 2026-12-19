@@ -75,6 +75,7 @@ def log_perf_data_raw(
                 lora_scope=getattr(args, "lora_scope", "all"),
                 lora_target_modules=getattr(args, "lora_target_modules", None),
                 freeze_params_name_list=args.freeze_params_name_list,
+                disable_qwen_ple=getattr(args, "disable_qwen_ple", False),
                 only_train_params_name_list=args.only_train_params_name_list,
                 qsa_indexer_loss_coeff=getattr(args, "qsa_indexer_loss_coeff", 0.0),
             )

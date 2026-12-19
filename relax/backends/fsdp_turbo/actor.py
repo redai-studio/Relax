@@ -59,8 +59,9 @@ from relax.utils.device import get_torch_device_module, make_current_torch_devic
 from relax.utils.distributed_utils import get_gloo_group
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
+from relax.utils.memory_utils import print_memory
 from relax.utils.s3_model_loader import prepare_model_maybe_update_args
-from relax.utils.timer import Timer
+from relax.utils.timer import Timer, timer
 from relax.utils.training.data_fields import build_data_fields
 from relax.utils.training.intervals import should_save_checkpoint
 from relax.utils.utils import get_debug_data, record_batch_perf_metadata
@@ -139,6 +140,9 @@ class FSDPTurboTrainRayActor(TrainRayActor):
 
         # SFT has no rollout service to install a manager.
         self.rollout_manager = None
+        # None until the controller calls set_genrm_manager (TrainRayActor);
+        # genrm offload/onload coordination is skipped when it stays None.
+        self.genrm_manager = None
 
         # Heavy optional dependency: imported inside the actor process only.
         from transformers import AutoConfig, AutoTokenizer
@@ -483,6 +487,23 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                         self._turbo_profiler.close()
 
     def _train_rollout(self, rollout_id: int) -> None:
+        if self.args.offload_rollout and self.genrm_manager is not None:
+            # Offload is idempotent (MultiEngineManager skips when already
+            # offloaded), so this also covers the deferred-reward flow where a
+            # userland scorer may have re-onloaded GenRM mid-phase. Broadcast
+            # rank 0's outcome instead of a bare barrier: if the RPC raises,
+            # the other ranks would otherwise sit in the collective — or march
+            # into the training phase — without rank 0; they raise the same
+            # error instead.
+            offload_error: list[str | None] = [None]
+            if dist.get_rank() == 0:
+                try:
+                    ray.get([manager.offload.remote() for manager in self.genrm_manager])
+                except Exception as error:
+                    offload_error[0] = f"GenRM offload failed before training: {type(error).__name__}: {error}"
+            dist.broadcast_object_list(offload_error, src=0, group=get_gloo_group())
+            if offload_error[0] is not None:
+                raise RuntimeError(offload_error[0])
         if self.args.debug_train_only:
             logger.info(f"[fsdp_turbo] debug train only: rollout_id={rollout_id}")
             rollout_data = get_debug_data(
@@ -658,7 +679,8 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             self.save_model(rollout_id, force_sync=is_train_done)
 
         if self.rollout_manager is not None and not self.args.debug_train_only:
-            self.update_weights()
+            with timer("update_weights"):
+                self.update_weights()
 
         # Keep synchronous checkpoint and weight-sync OOMs inside the snapshot window.
         self._turbo_memory_snapshot.finish_step(rollout_id)
@@ -1075,7 +1097,8 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             # One flush after the perf log covers both the train and perf
             # scalars for this step. The shared perf helper must not flush:
             # Megatron/FSDP own their step-end reporting lifecycle.
-            tracking_utils.flush_metrics(self.args, rollout_id)
+            with timer("metrics_flush"):
+                tracking_utils.flush_metrics(self.args, rollout_id)
 
     # ------------------------------------------------------------------
     # SFT eval (PPL over the producer's eval chunks)
@@ -1301,6 +1324,13 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             self._model_backup.restore()
             self._offload_optimizer()
             dist.barrier(group=get_gloo_group())
+        if self.args.offload_rollout:
+            # Colocate: return idle training segments to the device before the
+            # engine onloads rollout weights. The caching allocator otherwise
+            # keeps the training peak (~20 GiB reserved vs ~3 GiB allocated)
+            # cached through the sync window, and the engine's expert NZ
+            # format cast during weight load can run out of device memory.
+            get_torch_device_module().empty_cache()
         if self.args.offload_rollout or self.args.use_fault_tolerance:
             recovery_error = [None]
             if dist.get_rank() == 0:
@@ -1329,13 +1359,58 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             dist.barrier(group=get_gloo_group())
             if dist.get_rank() == 0:
                 ray.get(self.rollout_manager.clear_num_new_engines.remote())
-        self.weight_updater.update_weights()
+        with timer("weight_sync"):
+            self.weight_updater.update_weights()
         if self._phase_offload:
             self.sleep()
             dist.barrier(group=get_gloo_group())
         # Warm KV and graph regions for the next generate round.
-        if self.args.offload_rollout and dist.get_rank() == 0:
-            ray.get(self.rollout_manager.onload_kv.remote())
+        if self.args.offload_rollout:
+            # The KV onload itself stays fire-and-forget: it drains in the
+            # rollout actor while this rank moves on, and generate/eval join it
+            # via _begin_generation (SFT predict joins via onload_kv). Only
+            # the registration RPC is awaited: Ray does not order calls across
+            # senders, so a generate/eval entering _begin_generation before
+            # this call is delivered would see no task and run against
+            # un-restored engines. A registration failure must still reach
+            # every rank before the next Gloo collective, or they would hang
+            # waiting for the rank that already died - rank 0 broadcasts the
+            # outcome, and any rank raises the same error.
+            kv_error = [None]
+            if dist.get_rank() == 0:
+                try:
+                    ray.get(self.rollout_manager.start_kv_onload.remote())
+                except Exception as error:
+                    kv_error[0] = f"Rollout KV onload registration failed: {type(error).__name__}: {error}"
+                # GenRM wakes with the rollout engines (megatron's update_weights
+                # tail): managers offload engines at deployment and
+                # release_memory_occupation pauses scheduler admission for the
+                # whole offloaded window, so judge requests against an un-woken
+                # engine queue forever instead of failing. Unlike the KV onload
+                # (draining in the background and joined through
+                # _begin_generation) the GenRM engines must be back before this
+                # returns, and a failure must reach every rank too, so rank 0
+                # awaits the onload and folds it into the same broadcast. With
+                # --defer-reward-to-post-process the userland scorer owns the
+                # GenRM lifecycle and it must stay offloaded while rollout owns
+                # the GPUs during generate in shared-bundles mode.
+                if (
+                    kv_error[0] is None
+                    and self.genrm_manager is not None
+                    and not self.args.defer_reward_to_post_process
+                ):
+                    try:
+                        ray.get([manager.onload.remote() for manager in self.genrm_manager])
+                    except Exception as error:
+                        kv_error[0] = f"GenRM onload failed: {type(error).__name__}: {error}"
+            dist.broadcast_object_list(kv_error, src=0, group=get_gloo_group())
+            if kv_error[0] is not None:
+                raise RuntimeError(kv_error[0])
+        if os.getenv("RELAX_FSDPTURBO_WEIGHT_SWITCH_MEMORY") == "1":
+            # Steady-state residency after the switch: what each train rank keeps
+            # on the device during the engine generate phase. The peak log only
+            # covers the sync; this catches the resident remainder.
+            print_memory(f"fsdp_turbo weight-switch v{self.weight_updater.weight_version} post-switch")
 
     def save_model(self, rollout_id: int, force_sync: bool = False) -> None:
         if self.args.debug_rollout_only or self.role != "actor":
