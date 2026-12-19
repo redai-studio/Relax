@@ -834,7 +834,15 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                     # them unscaled so the ratio and the n >= 2 check stay valid.
                     metrics[key] += value
                 else:
-                    weight = 1.0 if key == "pg_loss" else len(microbatch) / mean_step_samples
+                    if key == "pg_loss" or (
+                        key == "entropy_loss" and (token_global or self.args.calculate_per_token_loss)
+                    ):
+                        # Per-token aggregates already carry their share of the
+                        # global token count; sample-mean metrics are weighted
+                        # by this microbatch's sample share instead.
+                        weight = 1.0
+                    else:
+                        weight = len(microbatch) / mean_step_samples
                     metrics[key] += value * weight
         # Global max keys and the max-over-microbatches p99 keys use MAX; the
         # rest are sums scaled by metric_scale and averaged over the data group.

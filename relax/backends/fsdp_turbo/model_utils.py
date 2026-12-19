@@ -172,12 +172,22 @@ def _flat_logits_entropy(flat_logits: torch.Tensor, flat_targets: torch.Tensor, 
 
 
 def _chunk_position_entropy(
-    head: torch.nn.Module,
+    head_forward: Callable[..., torch.Tensor],
     hidden_states: torch.Tensor,
     targets: torch.Tensor,
     temperature: float = 1.0,
 ) -> torch.Tensor:
     """Per-position policy entropy (nats) via the chunked head's logits mode.
+
+    ``head_forward`` is the *bound* ``head.forward`` saved by
+    ``install_entropy_head_capture``, deliberately not the module itself:
+    calling ``head(...)`` would re-enter ``nn.Module.__call__`` and, with a
+    separately ``fully_shard``-wrapped ``lm_head`` (chunk-loss configs),
+    re-run the FSDP2 pre/post forward hooks per entropy chunk — each chunk
+    would reshard the weight, the next chunk would re-gather it, and ranks
+    with different padded lengths would issue different numbers of
+    collectives, deadlocking the step. The bound call reuses the weight the
+    outer (hook-owned) forward already unsharded.
 
     A no-grad extra projection over supervised rows only; zeros elsewhere.
     Shaped like the head's NLL output so response slicing reuses the exact log-
@@ -190,7 +200,7 @@ def _chunk_position_entropy(
     with torch.no_grad():
         for start in range(0, supervised.numel(), _ENTROPY_CHUNK_ROWS):
             selected = supervised[start : start + _ENTROPY_CHUNK_ROWS]
-            logits = head(flat_hidden[selected]).float()
+            logits = head_forward(flat_hidden[selected]).float()
             if temperature != 1.0:
                 logits = logits / temperature
             entropy[selected] = _logits_entropy(logits)
@@ -203,7 +213,9 @@ def install_entropy_head_capture(model: torch.nn.Module) -> None:
     The wrapper fires only while :data:`_entropy_capture` is active (RL loss
     forwards with ``--use-rollout-entropy``), keeps the first head call's
     entropy (the main head always runs before the MTP head), and passes the
-    fused NLL output through unchanged. Idempotent per model.
+    fused NLL output through unchanged. Idempotent per model. A failing entropy
+    computation propagates the original exception and stack — a monitoring
+    metric must not mask the real error (e.g. an OOM) behind a generic one.
     """
     head = getattr(model, "lm_head", None)
     if head is None:
@@ -218,13 +230,9 @@ def install_entropy_head_capture(model: torch.nn.Module) -> None:
         capture = _entropy_capture.get()
         targets = kwargs.get("targets")
         if capture is not None and capture.get("entropy") is None and targets is not None:
-            try:
-                capture["entropy"] = _chunk_position_entropy(
-                    head, hidden_states, targets, temperature=float(kwargs.get("temperature", 1.0) or 1.0)
-                )
-            except Exception as error:  # noqa: BLE001 - the monitoring metric must not break training
-                logger.warning(f"use_rollout_entropy: head entropy capture failed: {type(error).__name__}: {error}")
-                capture["entropy_error"] = f"{type(error).__name__}: {error}"
+            capture["entropy"] = _chunk_position_entropy(
+                original, hidden_states, targets, temperature=float(kwargs.get("temperature", 1.0) or 1.0)
+            )
         return output
 
     head.forward = forward_with_entropy_capture
@@ -272,7 +280,6 @@ def _forward_token_nll(
         finally:
             _entropy_capture.reset(token)
         entropy_stash["entropy"] = capture.get("entropy")
-        entropy_stash["entropy_error"] = capture.get("entropy_error")
         return result
     # MTP-patched models (Qwen3.8/qwen4_exp) consume the final hidden states
     # in their forward hook; without this the MTP loss silently never runs.
@@ -822,7 +829,10 @@ def grpo_microbatch_loss(
 
     ``--use-rollout-entropy`` reports the per-token policy entropy as the
     ``entropy_loss`` metric (Megatron parity, monitoring only: the entropy
-    bonus stays unimplemented, ``entropy_coef`` must remain 0).
+    bonus stays unimplemented, ``entropy_coef`` must remain 0). The aggregate
+    follows the loss regime: the per-sample masked mean by default, the
+    global token-weighted mean (same denominator as ``pg_loss``) under
+    ``--calculate-per-token-loss`` / token-global normalization.
     """
     tokens = rollout_data["tokens"]
     total_lengths = rollout_data["total_lengths"]
@@ -860,9 +870,8 @@ def grpo_microbatch_loss(
         position_entropy = entropy_stash.get("entropy")
         if position_entropy is None:
             raise RuntimeError(
-                "use_rollout_entropy requested but the forward produced no token entropy "
-                f"({entropy_stash.get('entropy_error') or 'no capture'}). Install the LM-head capture "
-                "via install_entropy_head_capture, or check the head forward logs."
+                "use_rollout_entropy requested but the fused forward produced no token entropy. "
+                "Install the LM-head capture via install_entropy_head_capture."
             )
 
     train_side_log_probs = rollout_data.get("log_probs")
@@ -874,6 +883,7 @@ def grpo_microbatch_loss(
     pg_losses: list[torch.Tensor] = []
     sampled_nlls: list[torch.Tensor] = []
     sampled_entropies: list[torch.Tensor] = []
+    sampled_entropy_sums: list[torch.Tensor] = []
     for row, sample_index in enumerate(microbatch):
         total_length = int(total_lengths[sample_index])
         response_length = int(response_lengths[sample_index])
@@ -885,6 +895,7 @@ def grpo_microbatch_loss(
         if position_entropy is not None:
             response_entropy = _slice_response_log_probs(position_entropy, row, total_length, response_length)
             sampled_entropies.append((response_entropy * mask).sum() / mask.sum().clamp(min=1.0))
+            sampled_entropy_sums.append((response_entropy * mask).detach().sum())
 
         if train_side_log_probs is not None:
             train_side.append(train_side_log_probs[sample_index].to(device=new_logp.device, dtype=new_logp.dtype))
@@ -951,8 +962,15 @@ def grpo_microbatch_loss(
     # Megatron parity for --use-rollout-entropy: the policy entropy joins the
     # metrics (train/entropy_loss) over the supervised response masks; the
     # entropy bonus itself stays unimplemented (entropy_coef must be 0).
+    # Under the per-token loss regime the entropy follows the same global
+    # token weighting as pg_loss (sum over supervised response tokens divided
+    # by the step's supervised token count); otherwise it stays the
+    # sample-mean aggregate.
     if sampled_entropies:
-        metrics["entropy_loss"] = float(torch.stack(sampled_entropies).mean().item())
+        if is_token_global or args.calculate_per_token_loss:
+            metrics["entropy_loss"] = float(torch.stack(sampled_entropy_sums).sum().item() / local_total)
+        else:
+            metrics["entropy_loss"] = float(torch.stack(sampled_entropies).mean().item())
     if args.get_mismatch_metrics:
         with torch.no_grad():
             metrics.update(
