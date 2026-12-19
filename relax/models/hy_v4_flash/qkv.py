@@ -9,7 +9,7 @@ import triton.language as tl
 
 @triton.jit
 def _layout(Query, KV, Rope, Cos, Sin, Q, K, V, H: tl.constexpr, BACK: tl.constexpr):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     head = row * H + tl.program_id(1) * 8 + tl.arange(0, 8)
     d = tl.arange(0, 256)
     i = head[:, None] * 256 + d[None, :]

@@ -31,7 +31,7 @@ _selected_word.__vec_size__ = 32
 
 @triton.jit
 def _pack_selection(X, Y, N, STRIDE):
-    i = tl.program_id(0)
+    i = tl.program_id(0).to(tl.int64)
     j = tl.program_id(1) * 128 + tl.arange(0, 128)
     g = tl.arange(0, 8)
     bits = tl.load(X + i * STRIDE + j[:, None] * 8 + g[None, :], j[:, None] * 32 < N, 0).to(tl.int32)

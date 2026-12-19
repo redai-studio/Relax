@@ -10,7 +10,7 @@ import triton.language as tl
 
 @triton.jit
 def _streams(X, Gate, Branch, Y, DY, DX, DG, D: tl.constexpr, B: tl.constexpr, POST: tl.constexpr, BACK: tl.constexpr):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     tile = tl.program_id(1)
     channel = tl.arange(0, 4)
     col = tile * B + tl.arange(0, B)
@@ -82,7 +82,7 @@ class StreamMix(torch.autograd.Function):
 
 @triton.jit
 def _promote_and_normalize(X, F, Inv, eps):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     sums = tl.full((4096,), 0.0, tl.float32)
     for j in tl.static_range(0, 12288, 4096):
         off = row * 12288 + j + tl.arange(0, 4096)
@@ -94,7 +94,7 @@ def _promote_and_normalize(X, F, Inv, eps):
 
 @triton.jit
 def _gate_backward(X, DX, Coef, Out):
-    tile = tl.program_id(0)
+    tile = tl.program_id(0).to(tl.int64)
     off = tile * 1024 + tl.arange(0, 1024)
     x = tl.load(X + off)
     dx = tl.load(DX + off)
