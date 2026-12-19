@@ -1463,7 +1463,9 @@ class DeviceDirectBackend(CommBackend):
                     if (rollout_only and skip_rollout_names)
                     else (lambda n: ".experts." not in n)
                 )
-                for name, param in self._named_params_and_buffers(name_filter=non_exp_filter, rollout_only=rollout_only):
+                for name, param in self._named_params_and_buffers(
+                    name_filter=non_exp_filter, rollout_only=rollout_only
+                ):
                     if not self._should_sync_tensor(name, param):
                         continue
                     skip_rollout = name in skip_rollout_names

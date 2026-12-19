@@ -22,8 +22,8 @@ from relax.utils.env import Envs
 def _core_forward(
     mixed: Tensor, a: Tensor, b: Tensor, a_log: Tensor, dt_bias: Tensor, cu: Tensor, heads: tuple[int, int, int, int]
 ) -> Tensor:
-    from sglang.kernels.ops.attention.fla.fused_gdn_gating import fused_gdn_gating
     from sglang.kernels.ops.attention.fla.gdn_chunked.chunk import chunk_gated_delta_rule
+    from sglang.kernels.ops.attention.linear.fused_gdn_gating import fused_gdn_gating
 
     hk, dk, hv, dv = heads
     rows = mixed.shape[0]

@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from relax.models.qwen4.policy_scores import uses_chunked_response_head
+from relax.utils.train_infer_bitwise import configure_train_infer_bitwise
 from tests.cpu.backends.megatron.test_rloo_policy_loss_dispatch import loss_module
 from tests.cpu.utils.test_arguments_opd_teacher_colocate import arguments_module as _arguments_module_fixture
 from tests.cpu.utils.test_arguments_rloo import _rloo_args
@@ -106,6 +107,7 @@ def test_native_cp2_singleton_uses_bounded_head_with_native_scores(arguments_mod
     [
         ("qwen3_5_moe", {}),
         ("qwen4_moe", {"allgather_cp": True}),
+        ("qwen4_moe", {"train_env_vars": {"RELAX_QWEN38_CP_QUAD_ZIGZAG": "1"}}),
         ("qwen4_moe", {"log_probs_chunk_size": 0}),
         ("qwen4_moe", {"batch_invariant_mode": True}),
         ("qwen4_moe", {"log_probs_max_tokens_per_gpu": 16384}),
@@ -115,3 +117,39 @@ def test_native_cp2_singleton_rejects_unsupported_heads(arguments_module, monkey
     monkeypatch.setattr("relax.utils.misc.get_hf_config", lambda _: SimpleNamespace(model_type=model_type))
     with pytest.raises(ValueError, match="must be >= rollout_max_context_len"):
         arguments_module.relax_validate_args(_native_args(**overrides))
+
+
+def test_bitwise_rejects_unsupported_layout_and_indexer_precision(monkeypatch):
+    monkeypatch.setattr("relax.utils.misc.get_hf_config", lambda _: SimpleNamespace(model_type="qwen4_moe"))
+    args = _native_args(
+        train_infer_bitwise=True,
+        expert_tensor_parallel_size=1,
+        expert_model_parallel_size=8,
+        rollout_num_gpus_per_engine=4,
+        sglang_dp_size=1,
+        sglang_attn_dp_size=2,
+        sglang_pp_size=1,
+        sglang_ep_size=1,
+        rollout_external=False,
+        sglang_config=None,
+        prefill_num_servers=None,
+        sglang_kv_cache_dtype="auto",
+        sglang_mamba_ssm_dtype=None,
+        qsa_indexer_loss_coeff=0,
+    )
+    monkeypatch.setenv("RELAX_QWEN38_CP_QUAD_ZIGZAG", "1")
+    with pytest.raises(ValueError, match="CP_QUAD_ZIGZAG"):
+        configure_train_infer_bitwise(args)
+    monkeypatch.delenv("RELAX_QWEN38_CP_QUAD_ZIGZAG")
+    with pytest.raises(ValueError, match="attention DP1"):
+        configure_train_infer_bitwise(args)
+    args.sglang_attn_dp_size = 1
+    args.sglang_qsa_indexer_dtype = "fp8_e4m3"
+    with pytest.raises(ValueError, match="BF16 QSA indexer"):
+        configure_train_infer_bitwise(args)
+    args.sglang_qsa_indexer_dtype = "auto"
+    configure_train_infer_bitwise(args)
+    assert not args.batch_invariant_mode and args.sglang_enable_deterministic_inference
+    args.batch_invariant_mode = True
+    with pytest.raises(ValueError, match="--batch-invariant-mode"):
+        configure_train_infer_bitwise(args)

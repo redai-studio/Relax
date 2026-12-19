@@ -41,6 +41,7 @@ def test_qwen4_qsa_pool_keeps_training_rounding_under_batch_invariance(monkeypat
 
 
 def _decode_gate(key: torch.Tensor, query: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
+    from sglang.srt.model_executor.forward_mode import ForwardMode
     from sglang.srt.models.qwen4_exp import Qwen4ExpPLELayer
 
     # Supply the already normalized inputs at the projection boundary and
@@ -59,7 +60,8 @@ def _decode_gate(key: torch.Tensor, query: torch.Tensor, value: torch.Tensor) ->
     layer.norm_conv = torch.nn.Identity()
     layer._short_conv = Mock(return_value=torch.zeros_like(query.flatten(1)))
     batch = SimpleNamespace(processed_tokens=rows, physical_tokens=rows, use_decode_fast_path=True)
-    return layer(query.flatten(1), None, batch).view_as(key)
+    forward_batch = SimpleNamespace(_original_forward_mode=None, forward_mode=ForwardMode.DECODE)
+    return layer(query.flatten(1), forward_batch, batch).view_as(key)
 
 
 @pytest.mark.usefixtures("sglang_cuda")

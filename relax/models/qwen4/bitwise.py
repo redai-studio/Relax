@@ -32,6 +32,12 @@ def _serving_rmsnorm(x, weight, eps, zero_centered_gamma):
 # SGLang imports above may have installed its inference config aliases.
 bridge.register_release_config()
 
-batch_invariant_kernels.configure_batch_invariant_matmul(matmul_persistent)
-batch_invariant_kernels.configure_batch_invariant_log_softmax(log_softmax)
-batch_invariant_kernels.configure_batch_invariant_rmsnorm(_serving_rmsnorm)
+
+def enable_shared_kernels() -> None:
+    """Bind the serving programs before MCore selects its GEMM backend."""
+    batch_invariant_kernels.configure_batch_invariant_matmul(matmul_persistent)
+    batch_invariant_kernels.configure_batch_invariant_log_softmax(log_softmax)
+    batch_invariant_kernels.configure_batch_invariant_rmsnorm(_serving_rmsnorm)
+    batch_invariant_kernels.enable_batch_invariant_mode(backend="triton")
+    if batch_invariant_kernels.get_batch_invariant_backend() != "triton":
+        raise RuntimeError("Qwen bitwise requires the shared Triton backend before model construction")

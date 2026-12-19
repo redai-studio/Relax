@@ -145,10 +145,8 @@ Use the CUDA 13 Hopper image built from this branch. The existing Docker
 build applies both dependency patches; do not use an older image with only a
 new Relax checkout:
 
-- SGLang 0.5.21: `docker/patch/sglang/v0.5.21.patch`.
-- Megatron-Bridge `6862ee170a2569607e8ebc5dde91f119779093ca` and the pinned
-  MCore source selected by the Dockerfile:
-  `docker/patch/megatron/20260915-4a4de8657.patch`.
+- SGLang 1.0.0 uses `docker/patch/sglang/v1.0.0.patch`.
+- Megatron-Bridge `137121984` and Megatron Core `f78809f6d` use `docker/patch/megatron/20261118-f78809f6d.patch`.
 - Existing CUDA 13, Transformer Engine, FLA and DeepEP runtime dependencies.
   Qwen4's expanded transport requires the installed `deep_ep.ElasticBuffer`
   API and matching `NCCL_CUMEM_ENABLE=1` on training and rollout workers.
@@ -344,5 +342,5 @@ Nonzero-gradient RL updates, the updated 8192-token training path, naturally
 occurring full-length 64K examples, rebuilt-image validation and the agreed
 five-pair performance gate remain open. The `--train-infer-bitwise` switch currently
 targets Qwen4. The Qwen3.5 recipe uses
-`RELAX_EXTRA_MODULES`, `--batch-invariant-mode` and
+`RELAX_EXTRA_MODULES` and
 `--sglang-enable-deterministic-inference` together.

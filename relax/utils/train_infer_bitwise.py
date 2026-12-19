@@ -4,6 +4,8 @@
 
 from argparse import Namespace
 
+from relax.utils.env import Envs, resolve_in
+
 
 QWEN4_TRAIN_ENV = {
     "RELAX_QSA_FIXED_KERNEL_CONFIG": "1",
@@ -20,6 +22,13 @@ QWEN4_ROLLOUT_ENV = {
 }
 
 
+def _quad_zigzag(args: Namespace) -> bool:
+    # Both response heads and the shared GDN assume two mirrored pieces per rank.
+    return Envs.RELAX_QWEN38_CP_QUAD_ZIGZAG or resolve_in(
+        "RELAX_QWEN38_CP_QUAD_ZIGZAG", (getattr(args, "train_env_vars", None) or {})
+    )
+
+
 def configure_qwen4_cp2_singleton(args: Namespace) -> bool:
     """Qualify an over-budget document without increasing the pack target."""
     if (
@@ -27,6 +36,7 @@ def configure_qwen4_cp2_singleton(args: Namespace) -> bool:
         or getattr(args, "context_parallel_size", 1) != 2
         or args.qkv_format != "thd"
         or args.allgather_cp
+        or _quad_zigzag(args)
     ):
         return False
     if getattr(args, "train_infer_bitwise", False):
@@ -71,6 +81,10 @@ def configure_train_infer_bitwise(args: Namespace) -> None:
     """Keep ordinary recipes unchanged; reject unsupported opt-in layouts."""
     if not getattr(args, "train_infer_bitwise", False):
         return
+    if getattr(args, "batch_invariant_mode", False):
+        raise ValueError(
+            "--train-infer-bitwise selects its own kernels and cannot combine with --batch-invariant-mode"
+        )
     if getattr(args, "custom_config_path", None):
         raise ValueError("--train-infer-bitwise does not support late custom-config overrides")
     if args.train_backend != "megatron":
@@ -95,6 +109,8 @@ def configure_train_infer_bitwise(args: Namespace) -> None:
         args.linear_cp_mode != "headwise" or getattr(args, "dynamic_context_parallel", False)
     ):
         raise ValueError("Qwen4 bitwise CP2 requires static headwise linear attention")
+    if args.context_parallel_size == 2 and _quad_zigzag(args):
+        raise ValueError("Qwen4 bitwise CP2 does not support RELAX_QWEN38_CP_QUAD_ZIGZAG")
     training_only = args.debug_train_only or args.load_debug_rollout_data is not None
     if not training_only:
         if (
@@ -102,8 +118,9 @@ def configure_train_infer_bitwise(args: Namespace) -> None:
             or args.sglang_ep_size != 1
             or (args.sglang_pp_size or 1) != 1
             or (args.sglang_dp_size or 1) != 1
+            or (getattr(args, "sglang_attn_dp_size", 1) or 1) != 1
         ):
-            raise ValueError("Qwen4 bitwise rollout requires TP1 or TP4 with EP1/PP1/DP1")
+            raise ValueError("Qwen4 bitwise rollout requires TP1 or TP4 with EP1/PP1/DP1 and attention DP1")
         if args.rollout_external or args.sglang_config is not None or args.prefill_num_servers is not None:
             raise ValueError("Qwen4 bitwise requires local regular rollout engines without engine overrides")
         if (
@@ -113,6 +130,8 @@ def configure_train_infer_bitwise(args: Namespace) -> None:
             raise ValueError("Qwen4 bitwise requires unquantized BF16 rollout weights")
         if args.sglang_kv_cache_dtype not in ("auto", "bfloat16"):
             raise ValueError("Qwen4 bitwise requires BF16 KV storage")
+        if getattr(args, "sglang_qsa_indexer_dtype", "auto") not in ("auto", "bfloat16"):
+            raise ValueError("Qwen4 bitwise requires BF16 QSA indexer storage")
         if args.sglang_mamba_ssm_dtype not in (None, "float32"):
             raise ValueError("Qwen4 bitwise requires FP32 recurrent state")
     if args.lora_rank or not args.bf16 or args.qsa_indexer_loss_coeff != 0:
@@ -125,5 +144,4 @@ def configure_train_infer_bitwise(args: Namespace) -> None:
             raise ValueError(f"--train-infer-bitwise requires {key}={value}")
         train_env[key] = value
     args.train_env_vars = train_env
-    args.batch_invariant_mode = True
     args.sglang_enable_deterministic_inference = True

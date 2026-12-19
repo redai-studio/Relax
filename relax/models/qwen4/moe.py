@@ -549,9 +549,6 @@ class Qwen4ExpandedManager(_DeepepV2Manager):
         )
         # Both autograd contexts independently retain copied handle metadata.
         self.handle = None
-        self.dispatched_probs = None
-        # Autograd owns the routing edge; the manager must not retain its graph.
-        self.token_probs = None
         return output
 
 

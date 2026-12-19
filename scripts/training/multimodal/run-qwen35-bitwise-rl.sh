@@ -40,7 +40,7 @@ TRAIN_ARGS=(
     --num-data-storage-units 1 --max-staleness 0 --update-weights-interval 1
     --tensor-model-parallel-size 1 --context-parallel-size 1 --pipeline-model-parallel-size 1
     --expert-model-parallel-size 4 --expert-tensor-parallel-size 1
-    --batch-invariant-mode --bf16 --seq-length 65536 --max-position-embeddings 65536
+    --bf16 --seq-length 65536 --max-position-embeddings 65536
     --moe-token-dispatcher-type flex --moe-flex-dispatcher-backend deepep --moe-grouped-gemm
     # Recompute four-layer groups; preserve the 64K per-GPU token budget.
     --recompute-granularity full --recompute-method uniform --recompute-num-layers 4

@@ -196,6 +196,7 @@ def test_cp2_soft_pack_budget_keeps_full_context_singleton(data_module, monkeypa
         global_batch_size=4,
         use_dynamic_batch_size=True,
         max_tokens_per_gpu=16384,
+        qwen38_sft_mok_packing=False,
         sft_packing_strategy="balanced",
         qkv_format="thd",
         dynamic_context_parallel=False,

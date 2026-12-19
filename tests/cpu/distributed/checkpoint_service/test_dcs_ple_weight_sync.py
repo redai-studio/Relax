@@ -44,7 +44,12 @@ def _backend(
 ):
     backend = DeviceDirectBackend.__new__(DeviceDirectBackend)
     backend.device = torch.device("cpu")
-    backend.args = Namespace(update_weight_buffer_size=8, train_backend="megatron", qwen_ple_skip_frozen_sync=False, use_gloo_process_groups=use_gloo)
+    backend.args = Namespace(
+        update_weight_buffer_size=8,
+        train_backend="megatron",
+        qwen_ple_skip_frozen_sync=False,
+        use_gloo_process_groups=use_gloo,
+    )
     backend.param_filter = WeightSyncFilter(backend.args, [])
     backend._raw_sync_world_size = 1
 
@@ -620,7 +625,13 @@ def _snapshot_backend_for_cpu_transfer_test(monkeypatch):
     """Isolate only H2D: execute the production snapshot iterator on real CPU
     tensors."""
     backend = DeviceDirectBackend.__new__(DeviceDirectBackend)
-    backend.args = Namespace(tensor_model_parallel_size=1, pipeline_model_parallel_size=1, use_megatron_fsdp=False)
+    backend.args = Namespace(
+        train_backend="megatron",
+        qwen_ple_skip_frozen_sync=False,
+        tensor_model_parallel_size=1,
+        pipeline_model_parallel_size=1,
+        use_megatron_fsdp=False,
+    )
     backend.device = torch.device("cuda", 0)
     backend.param_filter = WeightSyncFilter(backend.args, [])
     backend._use_bridge = True
@@ -703,7 +714,10 @@ def test_dcs_initial_rollout_only_snapshot_does_not_require_raw_topology(monkeyp
     class ReachedShardExport(Exception):
         pass
 
-    def inspect_payload(name, param, converted, original, size, rollout_only, actor_fwd_only, pbar):
+    def inspect_payload(
+        name, param, converted, original, size, rollout_only, actor_fwd_only, pbar, *, skip_rollout, src_err_box
+    ):
+        assert not skip_rollout and src_err_box == [None]
         observed.append((name, param, rollout_only, actor_fwd_only))
         raise ReachedShardExport
 
@@ -716,7 +730,7 @@ def test_dcs_initial_rollout_only_snapshot_does_not_require_raw_topology(monkeyp
     for rollout_only in (True, False):
         observed.clear()
         moved.clear()
-        with pytest.raises(ReachedShardExport):
+        with pytest.raises(RuntimeError, match="native non-expert weight pass failed: ReachedShardExport"):
             backend.update_weights_for_rollout(rollout_only=rollout_only)
         name, payload, actual_rollout_only, actor_fwd_only = observed[0]
         assert name == QWEN_PLE_NAME and actual_rollout_only is rollout_only and not actor_fwd_only

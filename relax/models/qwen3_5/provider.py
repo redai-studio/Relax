@@ -7,8 +7,9 @@ from argparse import Namespace
 from copy import copy
 from functools import partial
 
+from megatron.bridge.models.qwen.qwen4_exp_vl_bridge import Qwen4ExpVLMoEModelProvider
 from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.attention import Qwen3VLSelfAttention
-from megatron.bridge.models.qwen_vl.qwen35_vl_provider import Qwen35VLMoEModelProvider
+from megatron.bridge.models.qwen_vl.qwen35_vl_provider import _patch_standard_attention_specs
 from megatron.core.transformer.custom_layers.batch_invariant_kernels import is_batch_invariant_mode_enabled
 
 
@@ -28,7 +29,13 @@ class Qwen35SharedSelfAttention(Qwen3VLSelfAttention):
         return serving_rotary(t, freqs)
 
 
-class Qwen35BitwiseModelProvider(Qwen35VLMoEModelProvider):
+class Qwen35BitwiseModelProvider(Qwen4ExpVLMoEModelProvider):
+    """Reuse the GPT decoder constructor with Qwen3.5 config and mRoPE.
+
+    The stock Qwen3.5 Hybrid builder splits attention and MLP into separate
+    layers and bypasses the shared residual, GDN and vision bindings.
+    """
+
     def configure_runtime(self, args: Namespace) -> None:
         from relax.models.qwen4.policy_scores import uses_response_only_head
 
@@ -51,9 +58,12 @@ class Qwen35BitwiseModelProvider(Qwen35VLMoEModelProvider):
     def build_language_spec(self, vp_stage=None, pp_rank=None):
         from relax.utils.training.ppo_utils import configure_policy_score_backend
 
+        if self.mtp_num_layers:
+            raise NotImplementedError("Qwen3.5 shared training does not support MTP")
         self._relax_qwen35_shared_residual = is_batch_invariant_mode_enabled()
         native = super().build_language_spec(vp_stage=vp_stage, pp_rank=pp_rank)
-        if not is_batch_invariant_mode_enabled():
+        if not self._relax_qwen35_shared_residual:
+            _patch_standard_attention_specs(native, Qwen3VLSelfAttention)
             configure_policy_score_backend(None)
             return native
         if (
@@ -73,12 +83,8 @@ class Qwen35BitwiseModelProvider(Qwen35VLMoEModelProvider):
         spec.layer_specs = [copy(layer) for layer in native.layer_specs]
         for layer in spec.layer_specs:
             layer.submodules = copy(layer.submodules)
-            attention = layer.submodules.self_attention
-            if attention.module is Qwen3VLSelfAttention:
-                attention = copy(attention)
-                attention.module = Qwen35SharedSelfAttention
-                # Keep native TE FA3 (BI num_splits=1); no QSA or FP4 roundtrip.
-                layer.submodules.self_attention = attention
+            layer.submodules.self_attention = copy(layer.submodules.self_attention)
+        _patch_standard_attention_specs(spec, Qwen35SharedSelfAttention)
         bind_gdn(spec)
         bind_moe(spec)
         from megatron.core.extensions.transformer_engine import TELayerNormColumnParallelLinear
@@ -92,6 +98,9 @@ class Qwen35BitwiseModelProvider(Qwen35VLMoEModelProvider):
             layer.module = Qwen35ResidualLayer
             attention = copy(layer.submodules.self_attention)
             attention.submodules = copy(attention.submodules)
+            if attention.module is Qwen35SharedSelfAttention:
+                # MCore's model-wide BI switch is incompatible with DeepEP.
+                attention.submodules.core_attention = partial(attention.submodules.core_attention, num_splits=1)
             field = "in_proj" if hasattr(attention.submodules, "in_proj") else "linear_qkv"
             projection = getattr(attention.submodules, field)
             if projection is not TELayerNormColumnParallelLinear:

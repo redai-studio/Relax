@@ -7,7 +7,14 @@ import torch
 from torch import Tensor
 
 
-def token_routes(selection: Any, batch: int, sequence_length: int, *, query_positions: Tensor | None = None, query_ids: Tensor | None = None) -> Tensor:
+def token_routes(
+    selection: Any,
+    batch: int,
+    sequence_length: int,
+    *,
+    query_positions: Tensor | None = None,
+    query_ids: Tensor | None = None,
+) -> Tensor:
     """Expand each selected four-token block and the current incomplete
     tail."""
     ids = selection.selected_ids.view(batch, sequence_length, -1)

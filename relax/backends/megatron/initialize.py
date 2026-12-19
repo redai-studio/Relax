@@ -11,6 +11,7 @@ from megatron.core.config import set_experimental_flag
 from megatron.core.num_microbatches_calculator import init_num_microbatches_calculator
 from megatron.training import global_vars
 
+from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 
 
@@ -79,18 +80,17 @@ def _initialize_distributed(args, get_embedding_ranks=None, get_position_embeddi
 def init(args):
     global_vars.set_args(args)
 
-    if getattr(args, "train_infer_bitwise", False):
-        # Bind the paired programs in each fresh worker before enabling BI.
-        import importlib
+    qwen35_bitwise = "relax.models.qwen3_5.bitwise" in {mod.strip() for mod in Envs.RELAX_EXTRA_MODULES.split(",")}
+    if getattr(args, "train_infer_bitwise", False) or qwen35_bitwise:
+        # These providers own CP and MoE dispatch. Only bind the shared math
+        # here. MCore's independent model-wide BI recipe requires CP1/alltoall.
+        if qwen35_bitwise:
+            import importlib
 
-        importlib.import_module("relax.models.qwen4.bitwise")
+            importlib.import_module("relax.models.qwen3_5.bitwise")
+        from relax.models.qwen4.bitwise import enable_shared_kernels
 
-    # Relax owns initialization, so it must honor Megatron's BI switch here.
-    if args.batch_invariant_mode:
-        from megatron.core.transformer.custom_layers.batch_invariant_kernels import enable_batch_invariant_mode
-
-        enable_batch_invariant_mode()
-        logger.info("Enabled batch-invariant mode before model construction.")
+        enable_shared_kernels()
 
     if getattr(args, "disable_jit_fuser", False):
         from megatron.core.jit import disable_jit_fuser
