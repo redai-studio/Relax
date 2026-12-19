@@ -2104,11 +2104,11 @@ def test_gpu_fallback_exports_ple_via_iter_ple_shards_without_full_tp_gather(mon
         gather_seen.extend(info.name for info, _ in pairs)
         return [param.clone() for _, param in pairs]
 
+    fake_common.QWEN4EXP_PLE_TABLE_SUFFIX = ple_suffix
     fake_common.all_gather_params_async = _fake_all_gather_async
     monkeypatch.setitem(sys.modules, "relax.backends.megatron.weight_update.common", fake_common)
 
     fake_bridge = types.ModuleType("relax.backends.megatron.weight_update.hf_weight_iterator_bridge")
-    fake_bridge._QWEN4EXP_PLE_TABLE_SUFFIX = ple_suffix
     fake_bridge._pp_broadcast = lambda infos, _params: pp_seen.extend(info.name for info in infos)
     fake_bridge._broadcast_converted_bucket = lambda *_a, **_k: []
     fake_bridge._load_to_gpu = lambda *_a, **_k: []

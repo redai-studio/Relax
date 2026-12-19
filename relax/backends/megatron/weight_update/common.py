@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import inspect
+import os
 import re
 from argparse import Namespace
 from collections.abc import Iterator, Mapping, Sequence
@@ -11,10 +12,18 @@ from megatron.core import mpu
 from megatron.core.transformer.transformer_layer import get_transformer_layer_offset
 
 from relax.backends.megatron.misc_utils import strip_param_name_prefix
+from relax.backends.megatron.weight_update.qwen_ple_filter import QWEN_PLE_TABLE_PATTERN
 from relax.backends.megatron.weight_update.train_offload import torch_memory_saver_preloaded
 from relax.utils.device import is_npu_available, make_current_torch_device
 from relax.utils.misc import get_hf_config
 from relax.utils.types import ParamInfo
+
+
+QWEN4EXP_PLE_TABLE_SUFFIX = ".per_layer_embedding.ple_embedding.ngram_embedding.weight"
+
+
+def is_host_ple_table(name: str) -> bool:
+    return os.environ.get("QWEN38_PLE_CPU_OFFLOAD") == "1" and bool(re.search(QWEN_PLE_TABLE_PATTERN, name))
 
 
 def _allgather_dim0_uneven(local: torch.Tensor, group) -> torch.Tensor:
