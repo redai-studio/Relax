@@ -1,0 +1,100 @@
+# Kimi K3.1 Pro, 16 logical 910C devices. Paths and step count come from Relax.
+# FP32 offloaded optimizer parameters and BF16 FSDP compute.
+relax_performance:
+  adamw_fused: true
+model:
+  torch_dtype: fp32
+  attn_implementation: flash_attention_2
+  dsa_implementation: ascendc
+  use_grouped_expert_matmul: true
+  skip_kda_recompute: true
+  attn_res_implementation: auto
+ops:
+  chunk_kda: ascendc
+  lightning_indexer: ascendc
+  sparse_flash_attention: ascendc
+optimizer:
+  optimizer_type: AdamW
+  weight_decay: 0.0
+  adam_beta1: 0.9
+  adam_beta2: 0.95
+  adam_epsilon: 1.0e-8
+  lr: 1.0e-5
+  warmup_ratio: 0.0
+  lr_scheduler_type: CosineAnnealingLR
+  min_lr: 1.0e-6
+  clip_grad: 1.0
+run:
+  seed: 1234
+  max_steps: 1000  # Cosine period, independent of --num-rollout.
+data:
+  batch_size: 1
+  is_multimodal: true
+  max_seq_length: 32768
+distributed:
+  data_parallel_size: 1
+  fully_shard_parallel_size: 16
+  tensor_parallel_size: 1
+  ulysses_parallel_size: 1
+  kcp_parallel_size: 1
+  kda_p2p_parallel_size: 1
+  kv_allgather_parallel_size: 1
+  expert_parallel_size: 16
+  expert_fully_shard_parallel_size: 1
+  expert_data_parallel_size: 1
+  fsdp_plan:
+    apply_modules:
+      vision_tower: {}
+      mm_projector: {}
+      language_model.model.embed_tokens: {}
+      language_model.model.layers.{*}: {}
+      language_model.lm_head: {}
+    hook_modules:
+    - language_model.model.layers.{*}
+    num_to_forward_prefetch: 0
+    num_to_backward_prefetch: 0
+    param_dtype: bf16
+    reduce_dtype: fp32
+    output_dtype: bf16
+    cast_forward_inputs: true
+    cpu_offload: true
+    fsdp_implementation: native
+    pin_memory: false
+  ep_plan:
+    apply_modules:
+    - language_model.model.layers.{*}.block_sparse_moe.experts
+    dispatcher: custom_ep_forward_fused
+    fixed_router: false
+  cp_plan:
+    ulysses_function_patches: []
+    kcp_function_patches: []
+    kv_allgather_function_patches: []
+    loss_function_patches: []
+module_patches: []
+memory:
+  chunk_loss: false
+  recompute: true
+  recompute_plan:
+    use_reentrant: false
+    flatten_inputs: true
+    early_stop: false
+    swap_inputs: true
+    apply_modules:
+    - vision_tower.encoder.blocks.{*}
+    - language_model.model.layers.{*}
+    op_replay_scopes:
+    - name: moe_router
+      apply_modules:
+      - language_model.model.layers.{*}.block_sparse_moe.gate
+      save_rng: false
+      cache_ops:
+      - aten.matmul.default
+      - npu.npu_grouped_matmul.default
+  swap_activation: false
+  swap_backend: local
+  swap_activation_plan:
+    apply_modules:
+    - vision_tower.encoder.blocks.{*}
+    - language_model.model.layers.{*}
+quantization:
+  quantization_plan: null
