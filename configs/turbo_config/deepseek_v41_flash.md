@@ -68,7 +68,7 @@ SAVE_DIR="$ckpt_root" SAVE_INTERVAL=2 NUM_STEPS=2 bash "$script"
 LOAD_PATH="$ckpt_root/$EXP_NAME" NUM_STEPS=4 bash "$script"
 ```
 
-`NUM_STEPS` is the total target across runs. Set both `LOAD_PATH` and `SAVE_DIR` to keep saving during resumed training. Keep the original `HF_CHECKPOINT` for frozen Engram rows, the same input data and the same training plan. Old weights-only AdamWSwap snapshots lack the moments needed to resume AdamW. Set `USE_CLEARML=1` to enable ClearML and the metrics service.
+`NUM_STEPS` is the total target across runs. Set both `LOAD_PATH` and `SAVE_DIR` to keep saving during resumed training. Keep the original `HF_CHECKPOINT` for frozen Engram rows, the same input data and the same training plan. Resume from a checkpoint that includes the first and second moments of AdamW. Set `USE_CLEARML=1` to enable ClearML and the metrics service.
 
 ### First four layers on 32 logical devices
 
