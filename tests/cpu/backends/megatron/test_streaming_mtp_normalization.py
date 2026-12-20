@@ -227,11 +227,22 @@ def test_streaming_without_microbatch_mtp_normalization_stays_lazy(monkeypatch, 
         assert iterators == [stream]
         assert stream.offset == 0
         assert count == 1
-        assert len(list(iterators[0])) == 3
+        batches = list(iterators[0])
+        assert len(batches) == 3
+        if enable_mtp:
+            # The legacy tracker sums unweighted CE means across microbatches.
+            tracker["_relax_mtp_unscaled_ce"] = True
+            tracker["values"] = torch.tensor([sum(batch["mtp"] for batch, _ in batches)])
         return {}, 0.0
 
-    run, namespace, _, _ = _train_loop(monkeypatch, streaming_step, enable_mtp=enable_mtp, per_token=per_token)
+    run, namespace, tracker, logs = _train_loop(
+        monkeypatch, streaming_step, enable_mtp=enable_mtp, per_token=per_token
+    )
     run([stream], [1])
+    if enable_mtp:
+        assert logs[0]["train/mtp_raw_ce"] == pytest.approx(2.0)
+        assert logs[0]["train/mtp_objective"] == pytest.approx(0.2)
+        assert logs[0]["train/mtp_loss"] == pytest.approx(0.2)
 
 
 def test_streaming_mtp_rejects_an_empty_window_before_scheduling(monkeypatch):

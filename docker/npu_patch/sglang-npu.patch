@@ -1,4 +1,4 @@
-From 2be1efec7858d28be702915957f236789efee5f2 Mon Sep 17 00:00:00 2001
+From c6f70d174afee6b80f562c1e16ef72e9617d9725 Mon Sep 17 00:00:00 2001
 From: TheUgliestofWuli <ilanzhu@icloud.com>
 Date: Fri, 20 Nov 2026 16:20:54 +0000
 Subject: [PATCH] fix(npu): adapt SGLang to Relax weight updates and KV offload
@@ -12,14 +12,14 @@ Allow 1800 seconds for unbalanced model loading.
  python/sglang/srt/arg_groups/fields/exec_.py  |  5 +-
  python/sglang/srt/entrypoints/http_server.py  |  2 +-
  .../npu/quantization/moe_methods.py           |  5 +-
- python/sglang/srt/managers/io_struct.py       | 16 +++-
+ python/sglang/srt/managers/io_struct.py       | 17 +++-
  python/sglang/srt/managers/scheduler.py       |  8 ++
  .../scheduler_components/flush_wrapper.py     | 51 ++++++++++++
  .../scheduler_components/weight_updater.py    | 82 +++++++++++++++++--
  .../srt/managers/tokenizer_control_mixin.py   | 14 +++-
  .../load_model_utils.py                       |  2 +-
  .../srt/utils/torch_memory_saver_adapter.py   |  8 +-
- 11 files changed, 173 insertions(+), 22 deletions(-)
+ 11 files changed, 174 insertions(+), 22 deletions(-)
 
 diff --git a/python/pyproject_npu.toml b/python/pyproject_npu.toml
 index 47284904e5..726f365cb4 100644
@@ -80,7 +80,7 @@ index 8b7427c6d4..300ca1eb48 100644
          if weight_prefix == "w13":
              self._set_moe_dispatch_dtype(layer, "bf16")
 diff --git a/python/sglang/srt/managers/io_struct.py b/python/sglang/srt/managers/io_struct.py
-index d98554a0e7..d22902c0a5 100644
+index d98554a0e7..7eb6216829 100644
 --- a/python/sglang/srt/managers/io_struct.py
 +++ b/python/sglang/srt/managers/io_struct.py
 @@ -26,6 +26,7 @@ import copy
@@ -91,16 +91,17 @@ index d98554a0e7..d22902c0a5 100644
  from array import array
  from collections import Counter
  from dataclasses import dataclass, field
-@@ -347,6 +348,8 @@ class GenerateReqInput:
+@@ -347,6 +348,9 @@ class GenerateReqInput:
 
      # For DP routing — external router assigns a specific DP worker
      routed_dp_rank: Optional[int] = None
-+    # Deprecated alias still emitted by older DP-aware routers.
++    # Router 0.3.2+slime.dpaware still sends data_parallel_rank on its regular
++    # request path. Remove this alias once that path sends routed_dp_rank.
 +    data_parallel_rank: Optional[int] = None
      # For PD disagg — hint telling decode which prefill DP worker has the KV cache
      disagg_prefill_dp_rank: Optional[int] = None
      # Routing key for routing-key schedule policy
-@@ -478,6 +481,15 @@ class GenerateReqInput:
+@@ -478,6 +482,15 @@ class GenerateReqInput:
              ValueError: If inputs are not properly specified (e.g., none or all of
                         text, input_ids, input_embeds are provided)
          """
@@ -116,7 +117,7 @@ index d98554a0e7..d22902c0a5 100644
          self._validate_inputs()
          self._determine_batch_size()
          if self.session_id is not None and self.session_params is not None:
-@@ -2030,6 +2042,8 @@ class ClearHiCacheReqOutput(BaseReq, kw_only=True):
+@@ -2030,6 +2043,8 @@ class ClearHiCacheReqOutput(BaseReq, kw_only=True):
 
  class FlushCacheReqInput(BaseReq, kw_only=True):
      timeout_s: Optional[float] = None
@@ -125,7 +126,7 @@ index d98554a0e7..d22902c0a5 100644
 
 
  class FlushCacheReqOutput(BaseReq, kw_only=True):
-@@ -2190,7 +2204,7 @@ class UpdateWeightsFromDistributedReqInput(BaseReq, kw_only=True):
+@@ -2190,7 +2205,7 @@ class UpdateWeightsFromDistributedReqInput(BaseReq, kw_only=True):
      # Optional format specification for loading
      load_format: Optional[str] = None
      # which runners the op applies to

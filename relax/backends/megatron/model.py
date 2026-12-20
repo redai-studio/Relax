@@ -2281,10 +2281,11 @@ def train(
                     step_num_microbatches,
                     global_batch_sizes[step_id],
                 )
+                # Streaming schedules start with a placeholder count. Use the consumed window for MTP metrics.
                 if (
                     args.enable_mtp_training
-                    and not args.calculate_per_token_loss
                     and isinstance(step_data_iterator[0], StreamingTQIterator)
+                    and step_data_iterator[0].mb_count > 0
                 ):
                     step_num_microbatches = step_data_iterator[0].mb_count
             if keep_forward_pre_hook_disabled:
