@@ -460,6 +460,17 @@ class SGLangProducer(Producer):
             raise
 
 
+def generation_retry_payload(payload: dict, *, after_no_workers: bool) -> dict:
+    """Renew Replay leases even for a pre-dispatch 503 with a pending close."""
+    from .mm_sglang import ATTEMPT_PREFIX
+
+    rid = payload["rid"]
+    for prefix in (ATTEMPT_PREFIX, ROUTE_ATTEMPT_PREFIX):
+        if rid.startswith(prefix):
+            return {**payload, "rid": prefix + uuid4().hex}
+    return payload if after_no_workers else {**payload, "rid": uuid4().hex}
+
+
 async def post_generation_request(
     manager: ReplayManager,
     post: Callable,
@@ -468,7 +479,6 @@ async def post_generation_request(
     *,
     headers: dict | None,
     fail_fast_no_workers: bool,
-    retry_after_no_workers: bool = False,
 ) -> dict:
     """Keep response leases with the attempt until the receiver has its
     manifest."""
@@ -484,11 +494,6 @@ async def post_generation_request(
     if not agentic_routes and not rid.startswith((ATTEMPT_PREFIX, ROUTE_ATTEMPT_PREFIX)):
         return await post(url, payload, headers=headers, fail_fast_no_workers=fail_fast_no_workers, max_retries=1)
 
-    if retry_after_no_workers:
-        # The previous registry close may still be in flight after the router's 503.
-        prefix = ATTEMPT_PREFIX if rid.startswith(ATTEMPT_PREFIX) else ROUTE_ATTEMPT_PREFIX
-        rid = prefix + uuid4().hex
-        payload = {**payload, "rid": rid}
     store = manager.store()
     meta = {}
     pd_response, pd_owned = False, False
