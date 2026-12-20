@@ -217,6 +217,49 @@ def test_multinode_dist_ports_require_common_free_block_across_ranks(patch_ray_g
         )
 
 
+@pytest.mark.parametrize("peer_busy", [False, True])
+def test_multinode_dist_ports_last_legal_block(patch_ray_get, peer_busy):
+    from relax.distributed.ray import ray_actor
+    from relax.distributed.ray.rollout import _allocate_rollout_engine_addr_and_ports_normal
+
+    def engine_on(host, busy):
+        def available(port):
+            assert port <= 65535  # Fail fast if the real scanner ever runs past the TCP limit.
+            return not (busy and port == 65535)
+
+        def probe(**kwargs):
+            with (
+                patch.object(ray_actor, "get_current_node_ip", return_value=host),
+                patch.object(misc, "is_port_available", side_effect=available),
+            ):
+                return AwaitableValue(ray_actor.RayActor._get_current_node_ip_and_free_port(**kwargs))
+
+        engine = make_mock_engine()
+        engine._get_current_node_ip_and_free_port.remote.side_effect = probe
+        return engine
+
+    args = SimpleNamespace(
+        num_gpus_per_node=8,
+        rollout_num_gpus_per_engine=16,
+        sglang_dp_size=1,
+        genrm_instances=None,
+        genrm_model_path=None,
+    )
+    host_a, host_b = "192.0.2.1", "192.0.2.2"
+    engines = [(0, engine_on(host_a, False)), (1, engine_on(host_b, peer_busy))]
+    # HTTP and NCCL take 65503 and 65504. Only 65505..65535 fits all 31 ports.
+    if peer_busy:
+        with pytest.raises(RuntimeError, match="No common free block") as error:
+            _allocate_rollout_engine_addr_and_ports_normal(args=args, rollout_engines=engines, base_port=65503)
+        assert isinstance(error.value.__cause__, misc.PortRangeExhausted)
+    else:
+        ports, cursors = _allocate_rollout_engine_addr_and_ports_normal(
+            args=args, rollout_engines=engines, base_port=65503
+        )
+        assert ports[0]["dist_init_addr"] == ports[1]["dist_init_addr"] == f"{host_a}:65505"
+        assert cursors == {host_a: 65536, host_b: 65536}
+
+
 @pytest.mark.parametrize(
     ("genrm_config", "base_port", "busy_below", "expected_port", "expected_dist_port"),
     [
@@ -368,8 +411,13 @@ class TestBoundedPortWindow:
             with pytest.raises(RuntimeError):
                 misc.get_free_port(start_port=31999, consecutive=4, max_port=31999)
 
-    def test_get_free_port_unbounded_default_preserved(self):
-        """Default (max_port=None) preserves original unbounded behaviour."""
+    @pytest.mark.parametrize("limit", [None, 70000])
+    def test_get_free_port_rejects_overflow_before_probing(self, limit):
+        with patch.object(misc, "is_port_available", side_effect=AssertionError):
+            with pytest.raises(RuntimeError, match="65535"):
+                misc.get_free_port(start_port=65520, consecutive=31, max_port=limit)
+
+    def test_get_free_port_default_skips_busy_ports(self):
         busy = set(range(10000, 10005))
 
         def avail(p):

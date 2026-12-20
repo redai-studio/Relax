@@ -100,7 +100,7 @@ def colocate_custom_loss_inline_log_probs_blockers(
     ``RELAX_INLINE_OLD_LOG_PROBS=1``) allows single-update colocate GRPO with
     ``loss_type="custom_loss"``, PP/CP > 1, a separate ``ref`` backup, and
     frozen MoE router biases. The custom loss must fall back to detached
-    current-policy log-probs when ``batch["log_probs"]`` is omitted.
+    current-policy log-probs when ``batch.get("log_probs") is None``.
     """
     checks = {
         "colocate": bool(getattr(args, "colocate", False)),
@@ -128,6 +128,13 @@ def colocate_custom_loss_inline_log_probs_blockers(
         "steps_per_rollout_1": getattr(args, "num_steps_per_rollout", None) in (None, 1),
         "hidden_dropout_0": getattr(args, "hidden_dropout", None) == 0.0,
         "attn_dropout_0": getattr(args, "attention_dropout", None) == 0.0,
+        "no_moe_input_jitter": getattr(args, "moe_input_jitter_eps", None) is None,
+        "no_forced_load_balancing": not getattr(args, "moe_router_force_load_balancing", False),
+        "no_forced_biased_routing": getattr(args, "moe_router_force_biased", None) is None,
+        "no_expert_capacity": getattr(args, "moe_expert_capacity_factor", None) is None,
+        "no_fp8": getattr(args, "fp8", None) is None,
+        "no_fp4": getattr(args, "fp4", None) is None,
+        "no_fp8_param_gather": not getattr(args, "fp8_param_gather", False),
         "bias_rate_0": getattr(args, "moe_router_bias_update_rate", 0) == 0,
         "lb_none": getattr(args, "moe_router_load_balancing_type", "none") in ("none", ["none"], None),
         "one_step": len(num_microbatches) == 1,

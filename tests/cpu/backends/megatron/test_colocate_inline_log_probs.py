@@ -2,7 +2,9 @@
 
 """Safety gates and zero-KL inputs for single-update colocate GRPO."""
 
+from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -303,6 +305,13 @@ def test_custom_loss_opt_in_allows_pp_cp_and_ref_backup(monkeypatch):
         ("kl_coef", 0.01, "kl_coef_0"),
         ("num_iters_per_train_update", 2, "iters_per_update_1"),
         ("hidden_dropout", 0.1, "hidden_dropout_0"),
+        ("moe_input_jitter_eps", 0.01, "no_moe_input_jitter"),
+        ("moe_router_force_load_balancing", True, "no_forced_load_balancing"),
+        ("moe_router_force_biased", 0.1, "no_forced_biased_routing"),
+        ("moe_expert_capacity_factor", 1.0, "no_expert_capacity"),
+        ("fp8", "hybrid", "no_fp8"),
+        ("fp4", "nvfp4", "no_fp4"),
+        ("fp8_param_gather", True, "no_fp8_param_gather"),
         ("moe_router_bias_update_rate", 1e-3, "bias_rate_0"),
         ("moe_router_load_balancing_type", "aux_loss", "lb_none"),
         ("global_batch_size", 128, "full_rollout_gbs"),
@@ -329,3 +338,56 @@ def test_custom_loss_opt_in_rejects_multi_step_extra_backups_and_postprocess():
     assert colocate_custom_loss_inline_log_probs_blockers(
         actor.args, [28], backup_tags=["actor"], rollout_data_postprocess=lambda args: None
     ) == ["no_postprocess"]
+
+
+@pytest.mark.parametrize(
+    ("flag", "overrides", "inline"),
+    [
+        (None, {}, False),
+        ("0", {}, False),
+        ("1", {}, True),
+        ("1", {"moe_input_jitter_eps": 0.01}, False),
+        ("1", {"fp8": "hybrid"}, False),
+        ("1", {"fp4": "nvfp4"}, False),
+        # A malformed flag raises on access. Offline SFT must not read it.
+        ("invalid", {"loss_type": "sft", "compute_advantages_and_returns": False}, None),
+    ],
+)
+def test_train_actor_inline_old_log_probs(monkeypatch, flag, overrides, inline):
+    from relax.backends.megatron import actor as actor_module
+
+    if flag is None:
+        monkeypatch.delenv("RELAX_INLINE_OLD_LOG_PROBS", raising=False)
+    else:
+        monkeypatch.setenv("RELAX_INLINE_OLD_LOG_PROBS", flag)
+    actor = _custom_loss_actor()
+    vars(actor.args).update(use_dynamic_batch_size=False, use_rollout_routing_replay=False, **overrides)
+    if actor.args.loss_type == "sft":
+        del actor.weights_backuper
+    actor.model = []
+    actor._resident_sft_overlap_enabled = lambda: False
+    actor._is_standard_dpo = lambda: False
+    actor._active_model_tag = "actor"
+    actor._switch_model = Mock()
+    actor.compute_log_prob = Mock(return_value={})
+    monkeypatch.setattr(actor_module, "get_data_iterator", Mock(return_value=([object()], [28])))
+    monkeypatch.setattr(actor_module, "timer", lambda *_: nullcontext())
+    monkeypatch.setattr(actor_module, "inverse_timer", lambda *_: nullcontext())
+    monkeypatch.setattr(actor_module, "capture_hooks", Mock())
+
+    class ReachedRolloutLog(Exception):
+        pass
+
+    advantages = Mock()
+    monkeypatch.setattr(actor_module, "compute_advantages_and_returns", advantages)
+    monkeypatch.setattr(actor_module, "log_rollout_data", Mock(side_effect=ReachedRolloutLog))
+    with pytest.raises(ReachedRolloutLog):
+        actor_module.MegatronTrainRayActor.train_actor(actor, 1, {})
+
+    if inline is None:
+        actor.compute_log_prob.assert_not_called()
+        advantages.assert_not_called()
+        return
+    prefixes = [call.kwargs["store_prefix"] for call in actor.compute_log_prob.call_args_list]
+    assert prefixes == (["ref_"] if inline else ["ref_", ""])
+    assert advantages.call_args.kwargs["inline_log_probs"] is inline

@@ -71,7 +71,7 @@ from relax.utils.metrics.rollout_metrics import (
     compute_mopd_metrics,  # noqa: F401 - keep the existing import path
     compute_perf_metrics_from_samples,
 )
-from relax.utils.misc import load_function
+from relax.utils.misc import PortRangeExhausted, load_function
 from relax.utils.reload_utils import ReloadableMixin
 from relax.utils.s3_model_loader import (
     build_runai_streamer_env_for_load,
@@ -5399,19 +5399,25 @@ def _allocate_rollout_engine_addr_and_ports_normal(
         # Every node in a multi-node SGLang engine derives local ports from dist_init_addr,
         # so the consecutive block must be simultaneously free on all participating nodes.
         candidate = skip_genrm_window(max(node_port_cursor.get(host, base_port) for _, _, host in group), consecutive)
+        ranks = [rank for rank, _, _ in group]
+        exhausted = (
+            f"No common free block of {consecutive} consecutive port(s) starting at {base_port} "
+            f"across multi-node rollout ranks {ranks}"
+        )
         while True:
             if candidate + consecutive - 1 > 65535:
-                ranks = [rank for rank, _, _ in group]
-                raise RuntimeError(
-                    f"No common free block of {consecutive} consecutive port(s) starting at {base_port} "
-                    f"across multi-node rollout ranks {ranks}"
-                )
-            proposed = [
-                ray.get(
-                    engine._get_current_node_ip_and_free_port.remote(start_port=candidate, consecutive=consecutive)
-                )[1]
-                for _, engine, _ in group
-            ]
+                raise RuntimeError(exhausted)
+            try:
+                proposed = [
+                    ray.get(
+                        engine._get_current_node_ip_and_free_port.remote(start_port=candidate, consecutive=consecutive)
+                    )[1]
+                    for _, engine, _ in group
+                ]
+            except (PortRangeExhausted, ray.exceptions.RayTaskError) as exc:
+                if not isinstance(getattr(exc, "cause", exc), PortRangeExhausted):
+                    raise
+                raise RuntimeError(exhausted) from exc
             highest = max(proposed)
             next_candidate = skip_genrm_window(highest, consecutive)
             if next_candidate == candidate and all(port == candidate for port in proposed):

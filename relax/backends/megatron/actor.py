@@ -2199,7 +2199,7 @@ class MegatronTrainRayActor(TrainRayActor):
             backup_tags=self.weights_backuper.backup_tags,
             rollout_data_postprocess=self.rollout_data_postprocess,
         )
-        if not inline_old_log_probs and Envs.RELAX_INLINE_OLD_LOG_PROBS:
+        if not is_offline_mode(self.args) and not inline_old_log_probs and Envs.RELAX_INLINE_OLD_LOG_PROBS:
             inline_blockers = (
                 colocate_custom_loss_inline_log_probs_blockers(
                     self.args,
