@@ -56,6 +56,10 @@ MEGATRON_TIMER_SEGMENTS: Mapping[str, str] = {
     "optimizer-copy-main-to-model-params": "optim",
 }
 
+# RankTrace stores the original timer separately from its segment and phase.
+# Keep this order stable across releases, including for the forward-only subset.
+MEGATRON_TIMER_INDICES: Mapping[str, int] = {name: i for i, name in enumerate(MEGATRON_TIMER_SEGMENTS)}
+
 # Timer names left untimed on purpose: ``forward-backward`` wraps a whole step
 # and duplicates the segment timers (and Relax's own ``actor_train`` timer).
 IGNORED_TIMER_NAMES: frozenset[str] = frozenset({"forward-backward"})
@@ -108,8 +112,12 @@ def phase_timers(sink: EventSink) -> dict[str, StragglerTimers]:
     during training and forward-only passes.
     """
     return {
-        "train": StragglerTimers(sink, MEGATRON_TIMER_SEGMENTS, TIMER_PHASES, IGNORED_TIMER_NAMES),
-        "forward_only": StragglerTimers(sink, FORWARD_ONLY_TIMER_SEGMENTS, ignored=IGNORED_TIMER_NAMES),
+        "train": StragglerTimers(
+            sink, MEGATRON_TIMER_SEGMENTS, TIMER_PHASES, IGNORED_TIMER_NAMES, name_to_index=MEGATRON_TIMER_INDICES
+        ),
+        "forward_only": StragglerTimers(
+            sink, FORWARD_ONLY_TIMER_SEGMENTS, ignored=IGNORED_TIMER_NAMES, name_to_index=MEGATRON_TIMER_INDICES
+        ),
     }
 
 

@@ -4,6 +4,7 @@ training code's calls hand it, and the per-step reporting."""
 
 import ast
 import itertools
+import json
 import sys
 from argparse import Namespace
 from pathlib import Path
@@ -372,16 +373,35 @@ def test_custom_trace_sink_receives_gathered_samples_and_cannot_suppress_files(m
     monkeypatch.setattr(integration, "gloo_all_gather", lambda row: [list(row)])
     monkeypatch.setattr(integration, "gloo_gather_objects_to", lambda sample, dst: [sample])
     profiler = install_straggler_profiler("actor", _args(num_rollout=4))
+    names = [
+        "forward-send",
+        "forward-compute",
+        "forward-send-forward-recv",
+        "optimizer-copy-to-main-grad",
+        "optimizer-inner-step",
+    ]
     try:
         for step in range(4):
-            _step(profiler, step)
+            bracket(profiler.collector, names[0], phase="forward_only")
+            for name in names[1:]:
+                bracket(profiler.collector, name)
+            profiler.rollout_end(step)
         assert profiler.collector.health.errors_total == 0
     finally:
         profiler.collector.close()
     warmup, sampled = received
     assert warmup == (0, 0, None)
     assert sampled[:2] == (2, 0) and sampled[2].records
-    assert list(tmp_path.iterdir()) == ([tmp_path / "straggler_trace_rollout000002.json"] if write_files else [])
+    # The two optim timers share their segment and phase. Forward-only uses the same indices as training.
+    indices = [megatron_adapter.MEGATRON_TIMER_INDICES[name] for name in names]
+    assert list(sampled[2].records[2::7]) == indices
+    path = tmp_path / "straggler_trace_rollout000002.json"
+    assert list(tmp_path.iterdir()) == ([path] if write_files else [])
+    if write_files:
+        events = json.loads(path.read_text())["traceEvents"]
+        timers = [e["args"] for e in sorted(events, key=lambda e: e.get("ts", 0)) if "name_index" in e.get("args", {})]
+        assert [a["name"] for a in timers] == names
+        assert [a["name_index"] for a in timers] == indices
 
 
 # Megatron's schedule table for 4 micro-batches over 2 model chunks, in groups of 2.

@@ -54,7 +54,7 @@ def test_drain_folds_completed_events_in_order_and_recycles_them():
     bracket(collector)
     bracket(collector, "backward-compute")
     # Hold the second pair back: its end event is "still running".
-    _, _, _, pending_end, _, _, _ = collector.recorder._pending[1]
+    _, _, _, _, pending_end, *_ = collector.recorder._pending[1]
     pending_end.done = False
     assert collector.recorder.pending_events == 2
     assert collector.recorder.drain() == 1
@@ -77,7 +77,7 @@ def test_drain_stops_at_first_incomplete_pair_and_requires_both_events():
     bracket(collector, "backward-compute")
     # Pairs complete in stream order: an incomplete *start* of the first pair
     # blocks the (complete) second pair as well, so nothing is folded.
-    _, _, first_start, _, _, _, _ = collector.recorder._pending[0]
+    _, _, _, first_start, *_ = collector.recorder._pending[0]
     first_start.done = False
     assert collector.recorder.drain() == 0
     assert collector.recorder.pending_events == 2
@@ -89,7 +89,7 @@ def test_drain_leaves_queue_consistent_when_readout_raises():
     collector = _collector(world=1)
     bracket(collector)
     bracket(collector, "backward-compute")
-    _, _, start, _, _, _, _ = collector.recorder._pending[1]
+    _, _, _, start, *_ = collector.recorder._pending[1]
 
     def boom(other):
         raise RuntimeError("device error")
@@ -283,7 +283,7 @@ def test_unnumbered_brackets_carry_no_micro_batch_number_but_keep_their_tokens()
     assert [window.get(name) for name in ("mb_fwd_max", "mb_fwd_argmax", "mb_fwd_argmax_tokens")] == [7.0, -1.0, 900.0]
     collector.end_step(rollout_id=3)
     sample, _ = calls["gathered"][-1]
-    assert [(int(r[0]), int(r[2]), int(r[3])) for r in _rows(sample)] == [
+    assert [(int(r[0]), int(r[3]), int(r[4])) for r in _rows(sample)] == [
         (FIELD_INDEX["fwd"], -1, 300),
         (FIELD_INDEX["fwd"], -1, 900),
         (FIELD_INDEX["bwd"], -1, -1),
@@ -313,7 +313,7 @@ def test_under_interleaved_pp_brackets_take_the_micro_batch_and_model_chunk_of_t
     sample, _ = calls["gathered"][-1]
     fwd, bwd = FIELD_INDEX["fwd"], FIELD_INDEX["bwd"]
     # Backward steps follow the table with the model chunks reversed.
-    assert [(int(r[0]), int(r[2]), int(r[1])) for r in _rows(sample)] == [
+    assert [(int(r[0]), int(r[3]), int(r[1])) for r in _rows(sample)] == [
         *((fwd, micro_batch, chunk) for micro_batch, chunk in _TABLE_5),
         *((bwd, micro_batch, 1 - chunk) for micro_batch, chunk in _TABLE_5),
         (fwd, 5, 0),
@@ -437,7 +437,7 @@ def test_tracing_samples_the_first_step_of_every_window_after_the_first():
     (first, first_dst), (second, second_dst) = calls["gathered"]
     assert (first, first_dst, second_dst) == (None, 0, 0)
     # Only rollout 2; FakeEvent stamps the anchor, then each start / stop one apart.
-    assert [(int(row[0]), int(row[2]), row[4], row[5]) for row in _rows(second)] == [
+    assert [(int(row[0]), int(row[3]), row[5], row[6]) for row in _rows(second)] == [
         (FIELD_INDEX["fwd"], 0, 1.0, 2.0),
         (FIELD_INDEX["bwd"], 0, 3.0, 4.0),
     ]
@@ -482,7 +482,7 @@ def test_a_bracket_an_error_skips_in_the_sampled_step_counts_as_lost_and_one_aft
     bracket(collector)
     failing_bracket()
     # The sampled step's bracket is still in flight when the next step's bracket fails.
-    _, _, _, end, _, _, _ = collector.recorder._pending[0]
+    _, _, _, _, end, *_ = collector.recorder._pending[0]
     end.done = False
     collector.end_step(rollout_id=2)
     failing_bracket()
@@ -513,7 +513,7 @@ def test_a_sample_still_in_flight_at_the_close_is_dropped():
     collector, calls = _tracing_collector(interval=1)
     collector.end_step(rollout_id=0)
     bracket(collector)
-    _, _, _, end, _, _, _ = collector.recorder._pending[0]
+    _, _, _, _, end, *_ = collector.recorder._pending[0]
     end.done = False
     collector.end_step(rollout_id=1)
     assert calls["gathered"][-1][0] is None
@@ -604,7 +604,7 @@ def _module_bracket(collector, layer):
     start = collector.recorder.record_event()
     end = collector.recorder.record_event()
     if start is not None:
-        collector.recorder.push(_ATTN_FWD, layer, start, end, 0.0)
+        collector.recorder.push(_ATTN_FWD, layer, -1, start, end, 0.0)
 
 
 def test_the_modules_level_times_only_the_sampled_step_and_keeps_module_brackets_out_of_the_window():
@@ -623,6 +623,7 @@ def test_the_modules_level_times_only_the_sampled_step_and_keeps_module_brackets
     # The fwd bracket and the first module bracket, each under its own cap; the second module bracket is lost.
     rows = _rows(sample)
     assert [int(r[0]) for r in rows] == [FIELD_INDEX["fwd"], _ATTN_FWD] and rows[1][1] == 1.0
+    assert rows[1][2] == -1  # module hook, no Megatron timer
     assert sample.lost == 1
     assert [row[FIELD_INDEX["fwd"]] for row in gathered] == [2.0, 2.0]
     assert collector.health.errors_total == 0
@@ -691,7 +692,7 @@ def test_module_brackets_in_flight_at_the_close_do_not_count_as_unread():
     start = collector.recorder.record_event()
     end = collector.recorder.record_event()
     end.done = False
-    collector.recorder.push(_ATTN_FWD, 1, start, end, 0.0)
+    collector.recorder.push(_ATTN_FWD, 1, -1, start, end, 0.0)
     collector.end_step(rollout_id=1)
     assert rows[-1][FIELD_INDEX["unread"]] == 0.0
     # The sample is dropped, its module bracket with it.

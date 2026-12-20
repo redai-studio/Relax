@@ -164,6 +164,8 @@ The timings reuse the 22 timer call sites Megatron already has, grouped into the
 
 The primary loads the custom sink function once at initialization. Its analysis thread calls `sink(traces, meta, first_rollout)` when a sampled window closes. Both lists follow global rank order. Missing samples are `None`, including every sample in the warm-up window. Treat the inputs as read-only, return a scalar dictionary (possibly empty) promptly and offload slow I/O to a worker. File metrics take precedence on duplicate keys.
 
+Each row of `RankTrace.records` holds seven float32 values in order `segment`, `phase`, `name`, `micro_batch`, `tokens`, `start_ms`, and `end_ms`.
+
 With a trace directory, the first rollout of every window after the first (the sampled step) is written as `straggler_trace_rollout{N}.json`; open it in [ui.perfetto.dev](https://ui.perfetto.dev). The metrics service is not needed.
 
 Each rank is a row, ordered by (dp, pp, tp) so the stages of a pipeline sit next to each other. The row name carries the rank's measured PP wait and the bubble a balanced 1F1B pipeline would have with the rank's own forward and backward times; the difference is extra bubble. On the slowest stage the difference is negative; look at the other stages there. Within a row, slices nest by time:

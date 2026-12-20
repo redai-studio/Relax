@@ -22,11 +22,11 @@ write_window_trace = partial(trace_module.write_window_trace, sync_names=GRAD_SY
 
 
 def _bracket(segment, start, end, phase=None, micro_batch=-1, tokens=-1):
-    return (FIELD_INDEX[segment], FIELD_INDEX[phase] if phase else -1, micro_batch, tokens, start, end)
+    return (FIELD_INDEX[segment], FIELD_INDEX[phase] if phase else -1, -1, micro_batch, tokens, start, end)
 
 
 def _sync(start, end, timer="all-grads-sync"):
-    return (FIELD_INDEX["dp_grad_sync"], GRAD_SYNC_TIMERS.index(timer), -1, -1, start, end)
+    return (FIELD_INDEX["dp_grad_sync"], GRAD_SYNC_TIMERS.index(timer), -1, -1, -1, start, end)
 
 
 # Stage 0 of a two-stage 1F1B step: two forwards, a drain wait, two backwards,
@@ -240,7 +240,7 @@ def test_missing_samples_are_skipped_and_cpu_events_get_their_own_row():
 
 def _module(name, layer, start, end):
     block, direction = name.rsplit("_", 1)
-    return (module_segment(MODULE_NAMES, block, direction == "bwd"), layer, -1, -1, start, end)
+    return (module_segment(MODULE_NAMES, block, direction == "bwd"), layer, -1, -1, -1, start, end)
 
 
 def test_module_brackets_nest_in_their_micro_batch_and_mark_recompute_and_log_prob_forwards():
@@ -284,7 +284,7 @@ def test_brackets_without_a_micro_batch_number_are_named_without_one():
 
 def test_under_interleaved_pp_micro_batch_brackets_and_their_modules_name_the_model_chunk():
     fwd, bwd = FIELD_INDEX["fwd"], FIELD_INDEX["bwd"]
-    brackets = [(fwd, 1, 3, 300, 0, 10), (bwd, 0, 3, -1, 10, 30), _module("attn_fwd", 8, 1, 4)]
+    brackets = [(fwd, 1, -1, 3, 300, 0, 10), (bwd, 0, -1, 3, -1, 10, 30), _module("attn_fwd", 8, 1, 4)]
     trace, _ = build_trace([_trace(brackets)], _meta(1))
     named = {e["name"]: e.get("args", {}) for e in _slices(trace, 0) if e["name"] != "busy"}
     assert named == {

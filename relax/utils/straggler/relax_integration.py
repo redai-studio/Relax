@@ -133,6 +133,7 @@ def _trace_sink(traces_to: str, sink_path: str) -> TraceSink | None:
             Envs.RELAX_STRAGGLER_TRACE_KEEP,
             sync_names=megatron_adapter.GRAD_SYNC_TIMERS,
             module_names=megatron_adapter.MODULE_NAMES,
+            timer_names=tuple(megatron_adapter.MEGATRON_TIMER_INDICES),
         )
     if not sink_path:
         return file_sink

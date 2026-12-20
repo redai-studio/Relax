@@ -27,11 +27,23 @@ class EventSink(Protocol):
         ``None`` when recording is not possible right now (e.g. the stream is
         being captured into a CUDA graph)."""
 
-    def push(self, segment_index: int, phase_index: int, start_event: Any, end_event: Any, cpu_ms: float) -> None:
+    def push(
+        self,
+        segment_index: int,
+        phase_index: int,
+        name_index: int,
+        start_event: Any,
+        end_event: Any,
+        cpu_ms: float,
+    ) -> None:
         """Hand over one completed bracket for later, lazy readout;
         ``phase_index`` is a PP phase field, a gradient sync's phase slot (see
         ``stats.DP_REDUCTION_PHASE``), -1, or a module bracket's layer number
-        (negated for an MTP layer)."""
+        (negated for an MTP layer).
+
+        ``name_index`` identifies the original named timer, or is -1 for a
+        bracket without one.
+        """
 
     def discard_event(self, event: Any) -> None:
         """Return an event whose bracket could not be completed."""
@@ -96,11 +108,12 @@ class _SegmentTimer:
     the profiler can never take the training loop down.
     """
 
-    __slots__ = ("_segment_index", "_phase_index", "_sink", "_start_event", "_start_cpu")
+    __slots__ = ("_segment_index", "_phase_index", "_name_index", "_sink", "_start_event", "_start_cpu")
 
-    def __init__(self, segment_index: int, phase_index: int, sink: EventSink) -> None:
+    def __init__(self, segment_index: int, phase_index: int, name_index: int, sink: EventSink) -> None:
         self._segment_index = segment_index
         self._phase_index = phase_index
+        self._name_index = name_index
         self._sink = sink
         self._start_event: Any = None
         self._start_cpu: float = 0.0
@@ -132,6 +145,7 @@ class _SegmentTimer:
             self._sink.push(
                 self._segment_index,
                 self._phase_index,
+                self._name_index,
                 start_event,
                 end_event,
                 (perf_counter() - self._start_cpu) * 1e3,
@@ -147,9 +161,9 @@ class _SegmentTimer:
 
 class StragglerTimers:
     """Stand in for Megatron's ``Timers`` on ``ModelParallelConfig`` /
-    ``OptimizerConfig``: timer name -> segment (``name_to_segment``) and
-    phase slot (``name_to_phase``); ``ignored`` names are left untimed without
-    a warning.
+    ``OptimizerConfig``: timer name -> segment (``name_to_segment``),
+    phase slot (``name_to_phase``) and original timer name index (``name_to_index``).
+    ``ignored`` names are left untimed without a warning.
 
     Only the subset of the ``megatron.core.timers.Timers`` protocol that
     megatron.core itself uses is implemented (``__call__`` returning an object
@@ -165,10 +179,13 @@ class StragglerTimers:
         name_to_segment: Mapping[str, str],
         name_to_phase: Mapping[str, int] | None = None,
         ignored: frozenset[str] = frozenset(),
+        *,
+        name_to_index: Mapping[str, int] | None = None,
     ) -> None:
         self._sink = sink
         self._name_to_segment = dict(name_to_segment)
         self._name_to_phase = dict(name_to_phase or {})
+        self._name_to_index = dict(name_to_index or {})
         self._ignored = ignored
         self._timers: dict[str, _SegmentTimer | _NullTimer] = {}
         self._null = _NullTimer()
@@ -188,7 +205,12 @@ class StragglerTimers:
         if timer is None:
             segment = self._name_to_segment.get(name)
             if segment is not None:
-                timer = _SegmentTimer(FIELD_INDEX[segment], self._name_to_phase.get(name, -1), self._sink)
+                timer = _SegmentTimer(
+                    FIELD_INDEX[segment],
+                    self._name_to_phase.get(name, -1),
+                    self._name_to_index.get(name, -1),
+                    self._sink,
+                )
             else:
                 timer = self._null
                 if name not in self._ignored:

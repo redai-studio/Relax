@@ -164,6 +164,8 @@ closed; their time lands in the next window
 
 primary 在初始化时加载一次自定义 sink 函数。后台分析线程在每个采样窗口结束后调用 `sink(traces, meta, first_rollout)`。前两个列表按全局 rank 对齐，缺失的样本为 `None`，预热窗口所有样本均为 `None`。请只读输入并尽快返回标量字典（可为空），耗时 I/O 交给 sink 自己的后台线程。双写时，同名指标以文件输出为准。
 
+`RankTrace.records` 每条记录包含 7 个 float32，依次为 `segment`、`phase`、`name`、`micro_batch`、`tokens`、`start_ms`、`end_ms`。
+
 有 trace 目录时，从第二个窗口起，每个窗口的第一个 rollout（采样步）写成一个 `straggler_trace_rollout{N}.json`，用 [ui.perfetto.dev](https://ui.perfetto.dev) 打开；不需要 metrics service。
 
 每个 rank 一行，按 (dp, pp, tp) 排序，同一条流水线的各 stage 相邻。行名带该 rank 实测的 PP 等待和按它自己的前向、反向耗时推算的均衡 1F1B 气泡，两者之差就是多出来的气泡；最慢的 stage 差为负，这时看其他 stage。行内的切片按时间嵌套：

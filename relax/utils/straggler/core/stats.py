@@ -171,9 +171,10 @@ class RankMeta:
 
 
 # One bracket of a sampled step: segment, phase slot (see ``EventSink.push``; -1
-# if none), micro-batch (-1), tokens (-1), start and end in ms after the rank's
-# anchor event.
-RECORD_WIDTH = 6
+# if none), name, micro-batch (-1), tokens (-1), start and end in ms after the
+# rank's anchor event.
+RECORD_FIELDS: tuple[str, ...] = ("segment", "phase", "name", "micro_batch", "tokens", "start_ms", "end_ms")
+RECORD_WIDTH = len(RECORD_FIELDS)
 
 
 @dataclass
