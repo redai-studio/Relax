@@ -162,10 +162,11 @@ def stable_topk(score: Tensor, cols: Tensor, k: int) -> Tensor:
 
 def reference(q: Tensor, k: Tensor, v: Tensor, sink: Tensor, window: int) -> Tensor:
     n = len(q)
-    row = torch.arange(n, device=q.device)
-    keep = row[:, None] >= row[None, :]
+    query = torch.arange(len(k) - n, len(k), device=q.device)
+    distance = query[:, None] - torch.arange(len(k), device=q.device)
+    keep = distance >= 0
     if window:
-        keep &= row[:, None] - row[None, :] < window
+        keep &= distance < window
     scores = (q.transpose(0, 1) @ k.permute(1, 2, 0)).float() * q.size(-1) ** -0.5
     scores.masked_fill_(~keep, -torch.inf)
     prob = torch.cat((scores, sink[:, None, None].expand(-1, n, 1)), -1).softmax(-1)[..., :-1]
@@ -215,27 +216,23 @@ def window_attention(
 
     def extend(t, channel):
         a, b = t.chunk(2)
-        if channel is None:
-            pad = t.new_zeros((width, *t.shape[1:]))
-            return torch.cat(([pad] if r else []) + [a, pad, b])
         return torch.cat(([left[channel]] if r else []) + [a, right[channel], b])
 
-    inputs = [extend(t, i) for t, i in ((q, None), (k, 0), (v, 1))]
+    # The causal mask aligns queries with the end of each KV span. Only
+    # keys and values need the preceding window, never dummy queries.
+    k, v = extend(k, 0), extend(v, 1)
     first = half + (width if r else 0)
-    last = first + half + width
     if q.is_cuda:
-        cu = _cu(q.device, 0, first, last)
         from .fa4 import Flash4
 
-        result = Flash4.apply(*inputs, layer.learnable_sink_param, cu, half + width, layer.window, None, cache, doc)
-    else:
-        result = torch.cat(
-            [
-                reference(*[t[a:b] for t in inputs], layer.learnable_sink_param, layer.window)
-                for a, b in ((0, first), (first, last))
-            ]
-        )
-    return torch.cat((result[first - half : first], result[-half:]))
+        cu = _cu(q.device, 0, half, len(q)), _cu(q.device, 0, first, len(k))
+        return Flash4.apply(q, k, v, layer.learnable_sink_param, cu, half + width, layer.window, None, cache, doc)
+    return torch.cat(
+        [
+            reference(q[:half], k[:first], v[:first], layer.learnable_sink_param, layer.window),
+            reference(q[half:], k[first:], v[first:], layer.learnable_sink_param, layer.window),
+        ]
+    )
 
 
 class _GatherLatent(torch.autograd.Function):
@@ -354,14 +351,13 @@ def sequence_attention(
     cache = replay if len(x) <= PACKED_TOKEN_LIMIT else None
     sink = layer.learnable_sink_param.chunk(c)[cp.rank()]
     chunks = []
-    offset = 0
-    for j, n in enumerate(lengths):
-        s = slice(offset, offset + n)
-        offset += n
+    spans = zip(q.split(lengths), k.split(lengths), v.split(lengths), strict=True)
+    for j, (q_doc, k_doc, v_doc) in enumerate(spans):
+        n = len(q_doc)
         if layer.window and 1 < layer.window <= n // 2 + 1:
-            chunks.append(window_attention(layer, q[s], k[s], v[s], cp, cache, j))
+            chunks.append(window_attention(layer, q_doc, k_doc, v_doc, cp, cache, j))
             continue
-        a, b, d = (to_heads(t[s], cp) for t in (q, k, v))
+        a, b, d = (to_heads(t, cp) for t in (q_doc, k_doc, v_doc))
         if not x.is_cuda:
             y = reference(a, b, d, sink, layer.window)
         else:

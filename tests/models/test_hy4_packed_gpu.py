@@ -64,8 +64,8 @@ def test_stream_mix_handles_four_streams_and_noncontiguous_gradients(post):
     os.getenv("RELAX_RUN_BLACKWELL_GPU_TESTS") != "1",
     reason="Requires the Relax SM103 image with pinned FA4",
 )
-@pytest.mark.parametrize("indexed,t", [(False, 2173), (True, 2173), (True, 4128)])
-def test_checkpoint_attention_respects_window_groups_and_learned_sink(indexed, t):
+@pytest.mark.parametrize("indexed,t,halo", [(False, 2173, 0), (False, 2173, 511), (True, 2173, 0), (True, 4128, 0)])
+def test_checkpoint_attention_respects_window_groups_and_learned_sink(indexed, t, halo):
     from relax.models.hy_v4_flash.fa4 import Flash4
 
     torch.manual_seed(43)
@@ -82,6 +82,11 @@ def test_checkpoint_attention_respects_window_groups_and_learned_sink(indexed, t
         cu = torch.tensor([0, 105, 127, t], device="cuda", dtype=torch.int32)
         doc = torch.bucketize(pos, cu[1:], right=True)
         keep = (doc[:, None] == doc[None, :]) & (distance >= 0) & (distance < 512)
+        if halo:
+            # The last span keeps the left KV window but omits its queries.
+            rows = torch.cat((pos[:127], pos[127 + halo :]))
+            q, grad, keep = q[rows], grad[rows], keep[rows]
+            cu = torch.tensor([0, 105, 127, len(q)], device="cuda", dtype=torch.int32), cu
     cache = {}
 
     def packed(q, k, v, sink):
@@ -94,7 +99,7 @@ def test_checkpoint_attention_respects_window_groups_and_learned_sink(indexed, t
     out.backward(grad)
     a, b, c, s = [z.detach().float().requires_grad_() for z in tensors]
     scores = a.transpose(0, 1) @ b.permute(1, 2, 0) / 16
-    logits = torch.cat((scores.masked_fill(~keep, -torch.inf), s[:, None, None].expand(-1, t, 1)), -1)
+    logits = torch.cat((scores.masked_fill(~keep, -torch.inf), s[:, None, None].expand(-1, len(q), 1)), -1)
     expected = (logits.softmax(-1)[..., :-1] @ c.transpose(0, 1)).transpose(0, 1)
     expected.backward(grad.float())
     _check_relative(out, expected, 0.006)

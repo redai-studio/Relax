@@ -64,7 +64,7 @@ def _causal_blocks(length: int, device: torch.device, backward: bool) -> BlockSp
     return BlockSparseTensorsTorch(counts, cols, torch.zeros_like(counts), cols, block_size=(128, 128))
 
 
-def _options(mask, cu, longest, window, backward):
+def _options(mask, cu_q, cu_k, longest, window, backward):
     if mask is not None:
         n = len(mask)
         select, aux = _selected, mask.view(torch.uint8)
@@ -81,8 +81,8 @@ def _options(mask, cu, longest, window, backward):
         causal=True,
         window_size_left=None if window is None else window - 1,
         window_size_right=None if window is None else 0,
-        cu_seqlens_q=cu,
-        cu_seqlens_k=cu,
+        cu_seqlens_q=cu_q,
+        cu_seqlens_k=cu_k,
         max_seqlen_q=longest,
         max_seqlen_k=longest,
     )
@@ -94,6 +94,7 @@ class Flash4(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, q, k, v, sink, cu, longest, window, mask, cache, doc):
+        cu_q, cu_k = cu if isinstance(cu, tuple) else (cu, cu)
         key = ("fa4", doc)
         if mask is not None:
             q, k, v = q[None], k[None], v[None]
@@ -101,17 +102,17 @@ class Flash4(torch.autograd.Function):
             out, lse = cache.pop(key)
         else:
             out, lse, *_ = _flash_attn_fwd(
-                q, k, v, learnable_sink=sink, return_lse=True, **_options(mask, cu, longest, window, False)
+                q, k, v, learnable_sink=sink, return_lse=True, **_options(mask, cu_q, cu_k, longest, window, False)
             )
             if cache is not None:
                 cache[key] = out, lse
-        ctx.save_for_backward(q, k, v, sink, out, lse, mask, cu)
+        ctx.save_for_backward(q, k, v, sink, out, lse, mask, cu_q, cu_k)
         ctx.longest, ctx.window = longest, window
         return out[0] if mask is not None else out
 
     @staticmethod
     def backward(ctx, grad):
-        q, k, v, sink, out, lse, mask, cu = ctx.saved_tensors
+        q, k, v, sink, out, lse, mask, cu_q, cu_k = ctx.saved_tensors
         dq, dk, dv, ds = _flash_attn_bwd(
             q,
             k,
@@ -120,7 +121,7 @@ class Flash4(torch.autograd.Function):
             grad.contiguous().view_as(out),
             lse,
             learnable_sink=sink,
-            **_options(mask, cu, ctx.longest, ctx.window, True),
+            **_options(mask, cu_q, cu_k, ctx.longest, ctx.window, True),
         )
         if mask is not None:
             dq, dk, dv = dq[0], dk[0], dv[0]
