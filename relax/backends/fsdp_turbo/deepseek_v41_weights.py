@@ -40,7 +40,7 @@ class Checkpoint(ExitStack):
             from transformers.integrations.finegrained_fp8 import Fp8Dequantize
 
             decoder = Fp8Dequantize(None)
-            if weight.get_dtype() == "I8":
+            if weight.get_dtype() in ("I8", "U8"):
                 shape[-1] *= 2  # two FP4 values per byte
             scale = self.tensor(name.removesuffix(".weight") + ".scale")
             height, width = scale.get_shape()
@@ -58,6 +58,9 @@ class Checkpoint(ExitStack):
             end = math.ceil((start + j) / block) * block
             values = weight[begin:end]
             if scale is not None:
+                # Transformers dispatches packed FP4 on int8. Preserve both nibbles of U8 shards.
+                if values.dtype == torch.uint8:
+                    values = values.view(torch.int8)
                 values = decoder._dequantize_one(
                     values, scale[begin // block : end // block], output_dtype=torch.bfloat16
                 )

@@ -98,7 +98,8 @@ def build_model(checkpoint: str, tokenizer: Any, config: Any, dtype: torch.dtype
     model = build_deepseek_v41_model(
         model_args=ModelArgs(
             **options,
-            max_seq_len=config.data.max_seq_length,
+            # Size the model's position buffers for the padded input, including the last partial block.
+            max_seq_len=math.ceil(config.data.max_seq_length / PAD_MULTIPLE) * PAD_MULTIPLE,
             enable_long_sequence_chunking=True,
             long_sequence_chunking_plan=getattr(config.model, "long_sequence_chunking_plan", {}),
         ),

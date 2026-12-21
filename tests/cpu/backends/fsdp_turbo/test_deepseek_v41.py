@@ -139,7 +139,9 @@ def test_deepseek_v41_splits_only_sample_mean_training_before_forward(monkeypatc
     trainer.turbo = _NativeHead()
     trainer._rl_train_packing = None
     trainer.turbo.config = SimpleNamespace(
-        distributed=SimpleNamespace(kv_allgather_parallel_size=2), relax_performance=PerformanceConfig()
+        distributed=SimpleNamespace(kv_allgather_parallel_size=2),
+        data=SimpleNamespace(max_seq_length=6401),
+        relax_performance=PerformanceConfig(),
     )
     trainer.turbo.sft_pad_multiple = PAD_MULTIPLE
     lengths = [4864, 5376, 6400]
@@ -150,6 +152,10 @@ def test_deepseek_v41_splits_only_sample_mean_training_before_forward(monkeypatc
         assert trainer._aligned_microbatches(lengths, 8192) == [[0], [1], [2]]
         trainer.args.calculate_per_token_loss = True
         assert trainer._aligned_microbatches(lengths, 8192) == [[0, 1], [2]]
+        # A batch can hold more tokens than a single sequence. Padding is not part of the sample.
+        assert trainer._aligned_microbatches([6401], 8192) == [[0]]
+        with pytest.raises(ValueError, match="max_seq_length"):
+            trainer._aligned_microbatches([6402], 8192)
         trainer.args.calculate_per_token_loss = False
         trainer.turbo.eval()
         trainer.turbo.config.distributed.kv_allgather_parallel_size = 1
@@ -207,6 +213,21 @@ def test_deepseek_v41_expert_projections_preserve_expert_and_gate_order(tmp_path
     with Checkpoint(tmp_path) as checkpoint:
         checkpoint.copy_parameter("ffn.experts.gate_up_proj", dest)
     torch.testing.assert_close(dest, torch.tensor([[[1.0, 1.0], [2.0, 2.0]], [[3.0, 3.0], [4.0, 4.0]]]))
+
+
+def test_deepseek_v41_unsigned_fp4_expert_weights(tmp_path: Path) -> None:
+    # E2M1 packs the low nibble first. 0xB2 encodes +1 and -1.5, scaled by 2 here.
+    weights = {
+        "ffn.experts.0.w2.weight": torch.full((1, 16), 0xB2, dtype=torch.uint8),
+        "ffn.experts.0.w2.scale": torch.tensor([[128]], dtype=torch.uint8),
+    }
+    save_file(weights, tmp_path / "weights.safetensors")
+    index = {"weight_map": dict.fromkeys(weights, "weights.safetensors")}
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps(index))
+    dest = torch.empty(1, 1, 32)
+    with Checkpoint(tmp_path) as checkpoint:
+        checkpoint.copy_parameter("ffn.experts.down_proj", dest)
+    torch.testing.assert_close(dest, torch.tensor([2.0, -3.0] * 16).reshape(1, 1, 32))
 
 
 def test_deepseek_v41_shard_crossing_fp8_scale_boundary(tmp_path: Path) -> None:

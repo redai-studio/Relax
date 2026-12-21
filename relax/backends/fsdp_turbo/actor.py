@@ -611,13 +611,18 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         # Apply the same padded widths and token allowance to both grouping modes.
         multiple = getattr(self.turbo, "sft_pad_multiple", None)
         widths = lengths
+        packing_error = None
         if multiple is not None:
+            # Check unpadded rows. Report through the existing count exchange so all ranks stop before forward.
+            limit = self.turbo.config.data.max_seq_length
+            longest = max(lengths, default=0)
+            if longest > limit:
+                packing_error = f"Sample length {longest} exceeds data.max_seq_length={limit}"
             widths = [math.ceil(length / multiple) * multiple for length in lengths]
             if max_tokens:
                 max_tokens *= self.turbo.config.distributed.kv_allgather_parallel_size
         group = get_gloo_group()
         use_packing = self.turbo.config.relax_performance.use_packing
-        packing_error = None
         if self._rl_train_packing is not None:
             micro_batch_size = self._rl_train_packing["mbs"]
         if use_packing and (
@@ -681,10 +686,11 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             microbatches = build_microbatches(lengths, max_tokens, micro_batch_size)
         counts = [None] * dist.get_world_size(group)
         dist.all_gather_object(counts, packing_error or (len(microbatches), len(lengths)), group=group)
-        if use_packing:
+        if use_packing or multiple is not None:
             for rank, result in enumerate(counts):
                 if isinstance(result, str):
-                    raise ValueError(f"Document packing failed on rank {rank}: {result}")
+                    operation = "Document packing" if use_packing else "SFT batching"
+                    raise ValueError(f"{operation} failed on rank {rank}: {result}")
         aligned = align_microbatches(microbatches, counts)
         if self.turbo.config.relax_performance.sft_length_sorted_rounds:
             logger.info(
