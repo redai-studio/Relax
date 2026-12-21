@@ -37,7 +37,8 @@ def test_cublas_verification_uses_image_manifest(tmp_path, monkeypatch, tampered
         "relax.models.qwen3_5.dependency_checks",
         SimpleNamespace(runtime_manifest=lambda: manifest),
     )
-    monkeypatch.setitem(sys.modules, "transformer_engine_torch", SimpleNamespace(get_cublasLt_version=lambda: 130300))
+    tex = SimpleNamespace(get_cublasLt_version=lambda: 130403)
+    monkeypatch.setitem(sys.modules, "transformer_engine_torch", tex)
     original_read = Path.read_text
 
     def read_text(path, *args, **kwargs):
@@ -53,6 +54,9 @@ def test_cublas_verification_uses_image_manifest(tmp_path, monkeypatch, tampered
             module.verify_runtime()
     else:
         assert module.verify_runtime()["mapped"] == [str(library)]
+        tex.get_cublasLt_version = lambda: 130300
+        with pytest.raises(AssertionError):
+            module.verify_runtime()
 
 
 @pytest.mark.parametrize("mask", [[1, 0, 1, 0], [0, 0, 0, 0], [1, 1, 1, 1]])

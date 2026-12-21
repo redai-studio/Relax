@@ -71,7 +71,7 @@ def main() -> None:
     assert python_ast_hashes(sources / "fa4-isolated") == expected["fa4-isolated-python-ast"]
     assert hashes(site / "_relax_fa4_pr2968/cute") == fa4["fa4-isolated"]
     validate_source_dependencies(sources / "fa4-upstream/pyproject.toml")
-    cublas = Path("/opt/relax/cublas13.3/nvidia/cu13/lib")
+    cublas = site / "nvidia/cu13/lib"
     cublas_pins = json.loads(Path("/tmp/cublas-library-pins.json").read_text())
     for name, digest in cublas_pins.items():
         assert hashlib.sha256((cublas / name).read_bytes()).hexdigest() == digest, name

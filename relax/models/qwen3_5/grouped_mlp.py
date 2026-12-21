@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 
+CUBLASLT_VERSION = 130403
 _INSTALLED = None
 
 
@@ -28,8 +29,9 @@ def verify_runtime() -> dict:
     assert mapped == expected, (mapped, expected)
     for name, digest in pins.items():
         assert hashlib.sha256((library_root / name).read_bytes()).hexdigest() == digest
-    assert tex.get_cublasLt_version() == 130300
-    return {"mapped": sorted(mapped), "te_cublasLt_version": tex.get_cublasLt_version(), "torch": torch.__version__}
+    version = tex.get_cublasLt_version()
+    assert version == CUBLASLT_VERSION, version
+    return {"mapped": sorted(mapped), "te_cublasLt_version": version, "torch": torch.__version__}
 
 
 def install(args: Any, model: list, optimizer: Any) -> None:
