@@ -570,9 +570,16 @@ class MegatronTrainRayActor(TrainRayActor):
             args, role
         )
         if role == "actor" and args.use_rollout_mm_embedding_replay:
-            from relax.distributed.replay_manager.backend.mm_megatron import initialize_mm_replay_control_groups
+            from relax.distributed.replay_manager.backend.mm_megatron import (
+                initialize_mm_replay_control_groups,
+                install_pre_projector_vision_cache,
+            )
+            from relax.distributed.replay_manager.mm_cache_policy import uses_pre_projector_vision_cache
 
-            initialize_mm_replay_control_groups(self.model, get_gloo_group())
+            if uses_pre_projector_vision_cache(args):
+                install_pre_projector_vision_cache(self.model, args)
+            else:
+                initialize_mm_replay_control_groups(self.model, get_gloo_group())
         if role == "actor":
             from relax.utils.record_function_tags import install_record_function_tags
 

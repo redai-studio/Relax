@@ -2467,7 +2467,10 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 "--mm-replay-allow-extended-models",
                 action="store_true",
                 default=False,
-                help="Enable registered frozen-vision model profiles beyond Qwen3.5/3.8 (e.g. Qwen3-VL, Qwen3-Omni, Keye-VL2).",
+                help=(
+                    "Enable registered Qwen3VL-compatible frozen-vision model profiles beyond "
+                    "qwen4_exp/qwen3_5_moe (e.g. qwen4_moe, qwen3_5, non-DeepStack qwen3_vl)."
+                ),
             )
             parser.add_argument(
                 "--mm-replay-preprocess-version",
@@ -4614,10 +4617,12 @@ def relax_validate_args(args):
 
     if args.use_rollout_mm_embedding_replay:
         from relax.distributed.replay_manager.core import enable_reference_replay
+        from relax.distributed.replay_manager.mm_cache_policy import uses_rollout_mm_reference_replay
         from relax.distributed.replay_manager.validation import validate_mm_embedding_replay_args
 
-        enable_reference_replay()
         validate_mm_embedding_replay_args(args, is_offline=is_offline)
+        if uses_rollout_mm_reference_replay(args):
+            enable_reference_replay()
 
     if args.use_rollout_indexer_replay:
         unsupported = []

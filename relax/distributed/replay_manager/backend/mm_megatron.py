@@ -2,6 +2,8 @@
 
 """Frozen Qwen3.8 vision outputs consumed through reference replay."""
 
+import hashlib
+import uuid
 from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -15,7 +17,12 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
-from ..mm_cache_policy import MMReplayStage, supported_mm_embedding_widths
+from ..mm_cache_policy import (
+    MMCacheKeySpec,
+    MMReplayStage,
+    PreProjectorEmbeddingCache,
+    supported_mm_embedding_widths,
+)
 from ..ref_data import ReplayRef, validate_mm_envelope
 
 
@@ -112,6 +119,194 @@ def install_vision_replay(model: Any) -> None:
 
     model.forward = MethodType(forward, model)
     model._relax_mm_replay_installed = True
+
+
+def _hash_pixel_tensor(tensor: torch.Tensor) -> str:
+    raw = tensor.detach().contiguous().view(torch.uint8).cpu().numpy().tobytes()
+    return hashlib.sha256(raw).hexdigest()
+
+
+def install_pre_projector_vision_cache(
+    models_or_model: Any,
+    args: Any,
+    *,
+    namespace: str = "actor",
+) -> PreProjectorEmbeddingCache | None:
+    """Install actor-side frozen-ViT pre-projector cache keeping merger
+    trainable.
+
+    Runs the frozen vision encoder under ``torch.no_grad()`` only for unique
+    uncached items, stores detached pre-projector features in a lease-safe LRU
+    cache keyed via ``build_scoped_media_key``, and always runs
+    ``vision.merger`` inside live autograd so trainable projector gradients
+    remain bit-identical.
+    """
+    models = models_or_model if isinstance(models_or_model, (list, tuple)) else [models_or_model]
+    max_cache_bytes = int(getattr(args, "mm_replay_max_cache_bytes", 2 * 1024 * 1024 * 1024))
+    preprocess_version = str(getattr(args, "mm_replay_preprocess_version", "v1"))
+    model_revision = str(getattr(args, "hf_checkpoint", "default") or "default")
+
+    installed_cache: PreProjectorEmbeddingCache | None = None
+    for wrapped in models:
+        model = _model_module(wrapped)
+        if getattr(model, "_relax_pre_projector_cache_installed", False):
+            installed_cache = getattr(model, "_relax_pre_projector_cache", installed_cache)
+            continue
+        vision = getattr(model, "vision_model", None)
+        if vision is None:
+            continue
+        merger = getattr(vision, "merger", None)
+        if merger is None:
+            raise ValueError("Pre-projector vision cache requires a vision_model.merger module")
+        config = getattr(model, "vision_transformer_config", None)
+        if config is not None and getattr(config, "deepstack_visual_indexes", None):
+            raise ValueError("Pre-projector vision cache does not support DeepStack models")
+        unfrozen_backbone = [
+            name
+            for name, param in vision.named_parameters()
+            if param.requires_grad and name != "merger" and not name.startswith("merger.")
+        ]
+        if unfrozen_backbone:
+            raise ValueError(
+                "Pre-projector vision cache requires the entire vision encoder outside merger to be frozen"
+            )
+
+        cache = PreProjectorEmbeddingCache(max_bytes=max_cache_bytes)
+        original_vision = vision.forward
+        returns_tuple_box: list[bool | None] = [None]
+
+        @wraps(original_vision)
+        def cached_vision_forward(_vision: Any, *f_args: Any, **f_kwargs: Any) -> Any:
+            if uses_native_vision():
+                return original_vision(*f_args, **f_kwargs)
+
+            hidden_states = f_args[0] if len(f_args) >= 1 else f_kwargs.get("hidden_states")
+            grid_thw = f_args[1] if len(f_args) >= 2 else f_kwargs.get("grid_thw")
+            if (
+                hidden_states is None
+                or grid_thw is None
+                or not isinstance(hidden_states, torch.Tensor)
+                or not isinstance(grid_thw, torch.Tensor)
+                or grid_thw.ndim != 2
+                or grid_thw.shape[1] != 3
+                or grid_thw.shape[0] == 0
+            ):
+                return original_vision(*f_args, **f_kwargs)
+
+            grids = [(int(r[0]), int(r[1]), int(r[2])) for r in grid_thw.detach().cpu().tolist()]
+            patch_counts = [t * h * w for t, h, w in grids]
+            if sum(patch_counts) != hidden_states.shape[0]:
+                return original_vision(*f_args, **f_kwargs)
+
+            lease_id = uuid.uuid4().hex
+            acquired_keys: list[str] = []
+            item_slices: list[torch.Tensor] = []
+            offset = 0
+            for cnt in patch_counts:
+                item_slices.append(hidden_states[offset : offset + cnt])
+                offset += cnt
+
+            ordered_pre: list[torch.Tensor | None] = [None] * len(grids)
+            miss_order: list[int] = []
+            unique_miss_by_hash: dict[str, tuple[int, MMCacheKeySpec, torch.Tensor, tuple[int, int, int]]] = {}
+            miss_to_unique_hash: dict[int, str] = {}
+
+            try:
+                for idx, (grid, pix) in enumerate(zip(grids, item_slices, strict=True)):
+                    media_hash = _hash_pixel_tensor(pix)
+                    spec = MMCacheKeySpec(
+                        media_hash=media_hash,
+                        modality="video" if grid[0] > 1 else "image",
+                        grid=grid,
+                        stage=MMReplayStage.PRE_PROJECTOR,
+                        namespace=namespace,
+                        model_revision=model_revision,
+                        preprocess_version=preprocess_version,
+                    )
+                    hit = cache.acquire(spec, lease_id)
+                    if hit is not None:
+                        ordered_pre[idx] = hit
+                        # Track key for lease release via build_scoped_media_key.
+                        from ..mm_cache_policy import build_scoped_media_key
+
+                        acquired_keys.append(build_scoped_media_key(spec))
+                    else:
+                        miss_order.append(idx)
+                        dedup_id = f"{media_hash}:{grid}"
+                        miss_to_unique_hash[idx] = dedup_id
+                        if dedup_id not in unique_miss_by_hash:
+                            unique_miss_by_hash[dedup_id] = (idx, spec, pix, grid)
+
+                if unique_miss_by_hash:
+                    unique_entries = list(unique_miss_by_hash.items())
+                    miss_hidden = torch.cat([e[1][2] for e in unique_entries], dim=0)
+                    miss_grids_list = [e[1][3] for e in unique_entries]
+                    miss_grid_tensor = torch.tensor(miss_grids_list, dtype=grid_thw.dtype, device=grid_thw.device)
+                    miss_patch_counts = [t * h * w for t, h, w in miss_grids_list]
+                    total_miss_patches = sum(miss_patch_counts)
+
+                    captured: list[torch.Tensor] = []
+
+                    def _capture_merger_input(_mod: Any, inputs: tuple[Any, ...]) -> None:
+                        if inputs and isinstance(inputs[0], torch.Tensor):
+                            captured.append(inputs[0].detach())
+
+                    hook = merger.register_forward_pre_hook(_capture_merger_input)
+                    try:
+                        with torch.no_grad():
+                            raw_out = original_vision(miss_hidden, miss_grid_tensor)
+                    finally:
+                        hook.remove()
+
+                    if returns_tuple_box[0] is None:
+                        returns_tuple_box[0] = isinstance(raw_out, tuple)
+
+                    if not captured:
+                        return original_vision(*f_args, **f_kwargs)
+
+                    pre_cat = captured[0]
+                    pre_rows = pre_cat.shape[0]
+                    if any((pre_rows * cnt) % total_miss_patches != 0 for cnt in miss_patch_counts):
+                        return original_vision(*f_args, **f_kwargs)
+
+                    computed_by_hash: dict[str, torch.Tensor] = {}
+                    row_off = 0
+                    for (dedup_id, (_idx, spec, _pix, _grid)), cnt in zip(
+                        unique_entries, miss_patch_counts, strict=True
+                    ):
+                        item_rows = (pre_rows * cnt) // total_miss_patches
+                        feat_cpu = pre_cat[row_off : row_off + item_rows].detach().contiguous().cpu()
+                        row_off += item_rows
+                        computed_by_hash[dedup_id] = feat_cpu
+                        nbytes = int(feat_cpu.numel() * feat_cpu.element_size())
+                        if nbytes > 0 and nbytes <= cache.max_bytes:
+                            try:
+                                key = cache.put_and_acquire(spec, feat_cpu, nbytes=nbytes, lease_id=lease_id)
+                                acquired_keys.append(key)
+                            except MemoryError:
+                                pass
+
+                    for idx in miss_order:
+                        ordered_pre[idx] = computed_by_hash[miss_to_unique_hash[idx]]
+
+                pre_full = torch.cat(
+                    [t.to(device=hidden_states.device, non_blocking=True) for t in ordered_pre if t is not None],
+                    dim=0,
+                )
+                merged = merger(pre_full)
+                if returns_tuple_box[0] is False:
+                    return merged
+                return merged, []
+            finally:
+                for key in acquired_keys:
+                    cache.release(key, lease_id)
+
+        vision.forward = MethodType(cached_vision_forward, vision)
+        model._relax_pre_projector_cache = cache
+        model._relax_pre_projector_cache_installed = True
+        installed_cache = cache
+
+    return installed_cache
 
 
 def replay_layout(

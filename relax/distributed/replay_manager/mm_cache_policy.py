@@ -20,7 +20,7 @@ import json
 from collections import OrderedDict
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Sequence
+from typing import Any
 
 
 class MMReplayStage(str, Enum):
@@ -56,8 +56,8 @@ class MMReplayModelProfile:
 
 
 # Default registry preserving original Relax profiles (qwen4_exp, qwen3_5_moe)
-# and extending coverage to additional frozen-ViT multimodal families aligned
-# with real HuggingFace checkpoint configs (e.g. Qwen3.5-4B/9B dense).
+# and extending coverage to additional Qwen3VL-compatible frozen-ViT families
+# aligned with real HuggingFace checkpoint configs (e.g. Qwen4-35B-A3B, Qwen3.5-4B/9B).
 DEFAULT_MM_MODEL_PROFILES: dict[str, MMReplayModelProfile] = {
     "qwen4_exp": MMReplayModelProfile(
         model_type="qwen4_exp",
@@ -89,22 +89,8 @@ DEFAULT_MM_MODEL_PROFILES: dict[str, MMReplayModelProfile] = {
     ),
     "qwen3_vl": MMReplayModelProfile(
         model_type="qwen3_vl",
-        post_projector_widths=(2560, 3584),
+        post_projector_widths=(2560, 3584, 4096),
         pre_projector_widths=(1024, 1280),
-        spatial_merge_size=2,
-        allow_deepstack=False,
-    ),
-    "qwen3_omni": MMReplayModelProfile(
-        model_type="qwen3_omni",
-        post_projector_widths=(3584,),
-        pre_projector_widths=(1280,),
-        spatial_merge_size=2,
-        allow_deepstack=False,
-    ),
-    "keye_vl2": MMReplayModelProfile(
-        model_type="keye_vl2",
-        post_projector_widths=(3584,),
-        pre_projector_widths=(1152,),
         spatial_merge_size=2,
         allow_deepstack=False,
     ),
@@ -158,6 +144,25 @@ def resolve_mm_replay_stage(args: Any) -> MMReplayStage:
         "MM replay requires frozen vision model; trainable projector additionally requires "
         "--mm-replay-allow-trainable-projector"
     )
+
+
+def uses_pre_projector_vision_cache(args: Any) -> bool:
+    """Return True when actor-side frozen-ViT pre-projector caching is
+    active."""
+    if not getattr(args, "use_rollout_mm_embedding_replay", False):
+        return False
+    try:
+        return resolve_mm_replay_stage(args) == MMReplayStage.PRE_PROJECTOR
+    except ValueError:
+        return False
+
+
+def uses_rollout_mm_reference_replay(args: Any) -> bool:
+    """Return True when SGLang->Megatron post-projector reference replay is
+    active."""
+    if not getattr(args, "use_rollout_mm_embedding_replay", False):
+        return False
+    return not uses_pre_projector_vision_cache(args)
 
 
 def validate_mm_model_config(
@@ -385,7 +390,3 @@ class PreProjectorEmbeddingCache:
             "hit_rate": self.hits / total if total > 0 else 0.0,
             "evictions": self.evictions,
         }
-
-
-def _rows_for_grid(grid: Sequence[int], spatial_merge_size: int = 2) -> int:
-    return int(grid[0]) * int(grid[1]) * int(grid[2]) // (spatial_merge_size * spatial_merge_size)

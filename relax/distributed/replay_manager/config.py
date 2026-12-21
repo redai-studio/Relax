@@ -73,15 +73,19 @@ def reference_environment() -> dict[str, str]:
 
 
 def rollout_kinds(args: Any) -> frozenset[str]:
-    return frozenset(
+    from .mm_cache_policy import uses_rollout_mm_reference_replay
+
+    kinds = {
         kind
         for kind, flag in (
             ("sampling", "use_rollout_sampling_replay"),
             ("moe", "use_rollout_routing_replay"),
-            ("mm_embedding", "use_rollout_mm_embedding_replay"),
         )
         if getattr(args, flag, False)
-    )
+    }
+    if uses_rollout_mm_reference_replay(args):
+        kinds.add("mm_embedding")
+    return frozenset(kinds)
 
 
 def _supports_reference_training(args: Any, kinds: frozenset[str]) -> bool:

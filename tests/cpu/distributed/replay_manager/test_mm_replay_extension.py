@@ -7,8 +7,13 @@ from __future__ import annotations
 import hashlib
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
+import pytest
+
+from relax.distributed.replay_manager.config import rollout_kinds
 from relax.distributed.replay_manager.mm_cache_policy import (
+    _REGISTERED_PROFILES,
     MMCacheKeySpec,
     MMReplayModelProfile,
     MMReplayStage,
@@ -17,8 +22,11 @@ from relax.distributed.replay_manager.mm_cache_policy import (
     register_mm_model_profile,
     resolve_mm_replay_stage,
     supported_mm_embedding_widths,
+    uses_pre_projector_vision_cache,
+    uses_rollout_mm_reference_replay,
     validate_mm_model_config,
 )
+from relax.distributed.replay_manager.validation import validate_mm_embedding_replay_args
 
 
 def _sha256_hex(text: str) -> str:
@@ -46,24 +54,54 @@ def _make_hf_config(
     )
 
 
-class TestMMReplayExtension(unittest.TestCase):
-    def test_stage_resolution_for_frozen_vs_trainable_projector(self) -> None:
-        both_frozen = SimpleNamespace(
-            freeze_vision_model=True,
-            freeze_vision_projection=True,
-            mm_replay_allow_trainable_projector=False,
-        )
-        self.assertEqual(resolve_mm_replay_stage(both_frozen), MMReplayStage.POST_PROJECTOR)
+def _make_online_args(**overrides: object) -> SimpleNamespace:
+    base = {
+        "hf_checkpoint": "dummy-ckpt",
+        "use_rollout_mm_embedding_replay": True,
+        "freeze_vision_model": True,
+        "freeze_vision_projection": True,
+        "mm_replay_allow_trainable_projector": False,
+        "mm_replay_allow_extended_models": True,
+        "mm_replay_preprocess_version": "v1",
+        "mm_replay_max_cache_bytes": 1024 * 1024,
+        "fully_async": False,
+        "hybrid": False,
+        "train_backend": "megatron",
+        "colocate": True,
+        "context_parallel_size": 1,
+        "dynamic_context_parallel": False,
+        "bf16": True,
+        "multimodal_keys": {"images": "images"},
+        "advantage_estimator": "grpo",
+        "use_critic": False,
+        "rollout_function_path": "relax.engine.rollout.sglang_rollout.generate_rollout",
+        "custom_generate_function_path": None,
+        "qkv_format": "thd",
+    }
+    base.update(overrides)
+    return SimpleNamespace(**base)
 
-        trainable_proj_opt_in = SimpleNamespace(
+
+class TestMMReplayExtension(unittest.TestCase):
+    def test_stage_resolution_and_rollout_kind_dispatch(self) -> None:
+        both_frozen = _make_online_args(freeze_vision_model=True, freeze_vision_projection=True)
+        self.assertEqual(resolve_mm_replay_stage(both_frozen), MMReplayStage.POST_PROJECTOR)
+        self.assertTrue(uses_rollout_mm_reference_replay(both_frozen))
+        self.assertFalse(uses_pre_projector_vision_cache(both_frozen))
+        self.assertIn("mm_embedding", rollout_kinds(both_frozen))
+
+        trainable_proj_opt_in = _make_online_args(
             freeze_vision_model=True,
             freeze_vision_projection=False,
             mm_replay_allow_trainable_projector=True,
         )
         self.assertEqual(resolve_mm_replay_stage(trainable_proj_opt_in), MMReplayStage.PRE_PROJECTOR)
+        self.assertTrue(uses_pre_projector_vision_cache(trainable_proj_opt_in))
+        self.assertFalse(uses_rollout_mm_reference_replay(trainable_proj_opt_in))
+        # Actor-side pre-projector caching keeps pixels and does not register SGLang mm_embedding replay.
+        self.assertNotIn("mm_embedding", rollout_kinds(trainable_proj_opt_in))
 
-        # Without opt-in flag, trainable projector is rejected (backward compatibility).
-        trainable_proj_no_opt_in = SimpleNamespace(
+        trainable_proj_no_opt_in = _make_online_args(
             freeze_vision_model=True,
             freeze_vision_projection=False,
             mm_replay_allow_trainable_projector=False,
@@ -71,8 +109,7 @@ class TestMMReplayExtension(unittest.TestCase):
         with self.assertRaises(ValueError):
             resolve_mm_replay_stage(trainable_proj_no_opt_in)
 
-        # Unfrozen vision encoder is always rejected.
-        unfrozen_vit = SimpleNamespace(
+        unfrozen_vit = _make_online_args(
             freeze_vision_model=False,
             freeze_vision_projection=True,
             mm_replay_allow_trainable_projector=True,
@@ -80,29 +117,24 @@ class TestMMReplayExtension(unittest.TestCase):
         with self.assertRaises(ValueError):
             resolve_mm_replay_stage(unfrozen_vit)
 
-    def test_model_config_validation_and_deepstack_rejection(self) -> None:
-        # Original Qwen3.5 MoE passes without extended flag.
+    def test_model_config_validation_deepstack_and_entry_validation(self) -> None:
         q35 = _make_hf_config(model_type="qwen3_5_moe", out_hidden_size=2048, vision_hidden_size=1152)
         prof = validate_mm_model_config(q35, stage=MMReplayStage.POST_PROJECTOR, allow_extended_models=False)
         self.assertEqual(prof.post_projector_width, 2048)
 
-        # Extended Qwen4-35B-A3B (model_type='qwen4_moe') and Qwen3.5 dense (4B and 9B).
+        # Extended Qwen4-35B-A3B (qwen4_moe), Qwen3.5 dense (4B/9B), and non-DeepStack Qwen3-VL 8B (4096).
         q4_moe = _make_hf_config(model_type="qwen4_moe", out_hidden_size=2048, vision_hidden_size=1152)
-        prof_q4 = validate_mm_model_config(q4_moe, stage=MMReplayStage.POST_PROJECTOR, allow_extended_models=True)
-        self.assertIn(2048, prof_q4.post_projector_widths)
-        prof_q4_pre = validate_mm_model_config(q4_moe, stage=MMReplayStage.PRE_PROJECTOR, allow_extended_models=True)
-        self.assertIn(1152, prof_q4_pre.widths_for_stage(MMReplayStage.PRE_PROJECTOR))
-
         q35_4b = _make_hf_config(model_type="qwen3_5", out_hidden_size=2560, vision_hidden_size=1024)
         q35_9b = _make_hf_config(model_type="qwen3_5", out_hidden_size=4096, vision_hidden_size=1152)
+        q3vl_8b = _make_hf_config(model_type="qwen3_vl", out_hidden_size=4096, vision_hidden_size=1280)
+
         with self.assertRaises(ValueError):
             validate_mm_model_config(q35_4b, stage=MMReplayStage.POST_PROJECTOR, allow_extended_models=False)
-        prof_4b = validate_mm_model_config(q35_4b, stage=MMReplayStage.POST_PROJECTOR, allow_extended_models=True)
-        self.assertIn(2560, prof_4b.post_projector_widths)
-        prof_9b = validate_mm_model_config(q35_9b, stage=MMReplayStage.PRE_PROJECTOR, allow_extended_models=True)
-        self.assertIn(1152, prof_9b.widths_for_stage(MMReplayStage.PRE_PROJECTOR))
+        for cfg in (q4_moe, q35_4b, q35_9b, q3vl_8b):
+            validate_mm_model_config(cfg, stage=MMReplayStage.POST_PROJECTOR, allow_extended_models=True)
+            validate_mm_model_config(cfg, stage=MMReplayStage.PRE_PROJECTOR, allow_extended_models=True)
 
-        # DeepStack remains strictly rejected (e.g. Qwen3-VL-4B with deepstack_visual_indexes=[5, 11, 17]).
+        # Incompatible models (e.g. KeyeVL2 / qwen3_omni_moe) and DeepStack remain strictly rejected.
         q3vl_ds = _make_hf_config(
             model_type="qwen3_vl",
             out_hidden_size=2560,
@@ -112,7 +144,8 @@ class TestMMReplayExtension(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_mm_model_config(q3vl_ds, stage=MMReplayStage.POST_PROJECTOR, allow_extended_models=True)
 
-        # Custom profile registration propagates to supported widths.
+        # Custom profile registration propagates cleanly and restores global registry via addCleanup.
+        self.addCleanup(_REGISTERED_PROFILES.pop, "custom_vl_test", None)
         register_mm_model_profile(
             MMReplayModelProfile(
                 model_type="custom_vl_test",
@@ -124,6 +157,41 @@ class TestMMReplayExtension(unittest.TestCase):
         self.assertNotIn(1408, supported_mm_embedding_widths(stage=MMReplayStage.POST_PROJECTOR))
         self.assertIn(1408, supported_mm_embedding_widths(stage=MMReplayStage.PRE_PROJECTOR))
         self.assertNotIn(3072, supported_mm_embedding_widths(stage=MMReplayStage.PRE_PROJECTOR))
+
+    def test_validate_mm_embedding_replay_args_entry_point(self) -> None:
+        misc_mod = pytest.importorskip("relax.utils.misc", exc_type=ModuleNotFoundError)
+        q4_moe = _make_hf_config(model_type="qwen4_moe", out_hidden_size=2048, vision_hidden_size=1152)
+        q35_9b = _make_hf_config(model_type="qwen3_5", out_hidden_size=4096, vision_hidden_size=1152)
+        q3vl_8b = _make_hf_config(model_type="qwen3_vl", out_hidden_size=4096, vision_hidden_size=1280)
+        q3vl_ds = _make_hf_config(
+            model_type="qwen3_vl",
+            out_hidden_size=2560,
+            vision_hidden_size=1024,
+            deepstack_visual_indexes=[5, 11, 17],
+        )
+
+        for cfg in (q4_moe, q35_9b, q3vl_8b):
+            with patch.object(misc_mod, "get_hf_config", return_value=cfg):
+                validate_mm_embedding_replay_args(_make_online_args(), is_offline=False)
+                validate_mm_embedding_replay_args(
+                    _make_online_args(
+                        freeze_vision_projection=False,
+                        mm_replay_allow_trainable_projector=True,
+                    ),
+                    is_offline=False,
+                )
+
+        with patch.object(misc_mod, "get_hf_config", return_value=q4_moe):
+            with self.assertRaises(ValueError):
+                validate_mm_embedding_replay_args(_make_online_args(mm_replay_max_cache_bytes=0), is_offline=False)
+            with self.assertRaises(ValueError):
+                validate_mm_embedding_replay_args(
+                    _make_online_args(mm_replay_preprocess_version=" "), is_offline=False
+                )
+
+        with patch.object(misc_mod, "get_hf_config", return_value=q3vl_ds):
+            with self.assertRaises(ValueError):
+                validate_mm_embedding_replay_args(_make_online_args(), is_offline=False)
 
     def test_scoped_media_key_isolates_namespaces_and_rejects_stochastic_aug(self) -> None:
         raw_hash = _sha256_hex("sample-image-bytes")
@@ -159,14 +227,11 @@ class TestMMReplayExtension(unittest.TestCase):
         k_ref = build_scoped_media_key(ref_spec)
         k_v2 = build_scoped_media_key(v2_spec)
 
-        # Valid 64-hex SHA256 compatible with MM replay envelope wire format.
         self.assertEqual(len(k_actor), 64)
         self.assertNotEqual(k_actor, k_ref)
         self.assertNotEqual(k_actor, k_v2)
-        # Deterministic across repeated calls.
         self.assertEqual(k_actor, build_scoped_media_key(actor_spec))
 
-        # Stochastic augmentation must be rejected.
         stochastic = MMCacheKeySpec(
             media_hash=raw_hash,
             modality="image",
@@ -200,23 +265,19 @@ class TestMMReplayExtension(unittest.TestCase):
             namespace="actor",
         )
 
-        # Put actor entry (60B) with active lease; ref lookup misses because of namespace isolation.
         key_a = cache.put_and_acquire(spec_a, b"actor-feat-a", nbytes=60, lease_id="lease-1")
         self.assertIsNone(cache.acquire(spec_ref, lease_id="lease-ref"))
         self.assertEqual(cache.acquire(spec_a, lease_id="lease-2"), b"actor-feat-a")
 
-        # Cannot evict spec_a while leases are held -> MemoryError for incoming 60B entry.
         with self.assertRaises(MemoryError):
             cache.put_and_acquire(spec_b, b"actor-feat-b", nbytes=60, lease_id="lease-3")
 
-        # Release both leases on spec_a -> now spec_b evicts spec_a cleanly.
         cache.release(key_a, "lease-1")
         cache.release(key_a, "lease-2")
         key_b = cache.put_and_acquire(spec_b, b"actor-feat-b", nbytes=60, lease_id="lease-3")
         self.assertEqual(cache.used_bytes, 60)
         self.assertEqual(cache.evictions, 1)
 
-        # Namespace clear only removes unleased entries in the target namespace.
         cache.release(key_b, "lease-3")
         removed = cache.clear_namespace("actor")
         self.assertEqual(removed, 1)
@@ -253,7 +314,7 @@ class TestMMReplayExtension(unittest.TestCase):
                         "record": "b" * 32,
                         "rows": 64,
                         "layers": 1,
-                        "topk": 3584,
+                        "topk": 4096,
                         "codec": "bf16-raw-v1",
                         "tokens": scoped_key,
                         "chunk_rows": 64,
@@ -266,6 +327,82 @@ class TestMMReplayExtension(unittest.TestCase):
         envelope["media"][0]["ref"]["topk"] = 1280
         with self.assertRaises(ValueError):
             validate_mm_envelope(envelope)
+
+    def test_actor_pre_projector_vision_cache_exact_gradients_across_optimizer_step(self) -> None:
+        """Exercise install_pre_projector_vision_cache with trainable merger &
+        optimizer step."""
+        torch = pytest.importorskip("torch")
+        from relax.distributed.replay_manager.backend.mm_megatron import install_pre_projector_vision_cache
+
+        class _ToyVision(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.backbone = torch.nn.Linear(8, 16)
+                self.merger = torch.nn.Linear(16, 12)
+                self.backbone_calls = 0
+
+            def forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tensor) -> tuple[torch.Tensor, list]:
+                self.backbone_calls += 1
+                h = torch.relu(self.backbone(hidden_states))
+                # Simulate 2x2 spatial merge reducing rows by 4.
+                h = h.view(-1, 4, 16).mean(dim=1)
+                return self.merger(h), []
+
+        class _ToyWrapper(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.vision_model = _ToyVision()
+                self.vision_transformer_config = SimpleNamespace(deepstack_visual_indexes=None)
+
+        torch.manual_seed(0)
+        ref_model = _ToyWrapper()
+        cached_model = _ToyWrapper()
+        cached_model.load_state_dict(ref_model.state_dict())
+
+        for m in (ref_model, cached_model):
+            for p in m.vision_model.backbone.parameters():
+                p.requires_grad_(False)
+
+        args = _make_online_args(
+            freeze_vision_model=True,
+            freeze_vision_projection=False,
+            mm_replay_allow_trainable_projector=True,
+            mm_replay_max_cache_bytes=1024 * 1024,
+            mm_replay_preprocess_version="v1",
+        )
+        cache = install_pre_projector_vision_cache(cached_model, args)
+        assert cache is not None
+
+        opt_ref = torch.optim.SGD(ref_model.vision_model.merger.parameters(), lr=0.1)
+        opt_cached = torch.optim.SGD(cached_model.vision_model.merger.parameters(), lr=0.1)
+
+        img_a = torch.randn(16, 8)  # grid (1, 4, 4) -> 16 patches -> 4 merged tokens
+        img_b = torch.randn(16, 8)
+        # Batch with duplicate image A (G=2) + image B.
+        batch_pix = torch.cat([img_a, img_a, img_b], dim=0)
+        batch_grid = torch.tensor([[1, 4, 4], [1, 4, 4], [1, 4, 4]], dtype=torch.long)
+
+        for step in range(2):
+            opt_ref.zero_grad()
+            opt_cached.zero_grad()
+            out_ref, _ = ref_model.vision_model(batch_pix, batch_grid)
+            out_cached, _ = cached_model.vision_model(batch_pix, batch_grid)
+            torch.testing.assert_close(out_cached, out_ref, atol=0.0, rtol=0.0)
+
+            out_ref.sum().backward()
+            out_cached.sum().backward()
+            for p_ref, p_cached in zip(
+                ref_model.vision_model.merger.parameters(),
+                cached_model.vision_model.merger.parameters(),
+                strict=True,
+            ):
+                torch.testing.assert_close(p_cached.grad, p_ref.grad, atol=1e-6, rtol=1e-6)
+            opt_ref.step()
+            opt_cached.step()
+
+        # Step 0 runs backbone ONCE for deduplicated (A, B); step 1 runs backbone ZERO times (100% cache hit).
+        self.assertEqual(cached_model.vision_model.backbone_calls, 1)
+        self.assertEqual(cache.stats()["hits"], 3)
 
 
 if __name__ == "__main__":
