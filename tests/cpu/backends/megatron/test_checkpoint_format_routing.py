@@ -50,6 +50,7 @@ def checkpoint(request, monkeypatch):
     monkeypatch.setattr(module, "_LORA_CHECKPOINT_METADATA_ATTR", "relax_lora_checkpoint_metadata", raising=False)
     monkeypatch.setattr(module, "logger", Mock(), raising=False)
     monkeypatch.setattr(module, "_alias_renamed_transfer_queue_enum", lambda: None, raising=False)
+    monkeypatch.setattr(module, "_refill_frozen_ple_tables", lambda model: None, raising=False)
     return module
 
 

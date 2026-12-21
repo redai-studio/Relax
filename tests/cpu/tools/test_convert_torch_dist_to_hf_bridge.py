@@ -92,6 +92,23 @@ def test_build_lora_checkpoint_spec_returns_none_for_full_checkpoint():
     assert converter._build_lora_checkpoint_spec(_metadata({"decoder.layers.0.weight": (4, 4)})) is None
 
 
+def test_model_bridge_classifies_native_projection_and_nested_lora():
+    projection = "encoder.adapter.proj.weight"
+    prefix = "encoder.adapter.proj.adapter"
+    nested = {f"{prefix}.linear_in.weight": (4, 16), f"{prefix}.linear_out.weight": (32, 4)}
+
+    def is_adapter_param_name(key):
+        return ".adapter." in key.removeprefix("encoder.adapter.")
+
+    assert converter._build_lora_checkpoint_spec(_metadata({projection: (32, 16)}), is_adapter_param_name) is None
+    weights = {projection: (32, 16), **nested}
+    spec = converter._build_lora_checkpoint_spec(_metadata(weights), is_adapter_param_name)
+    assert spec["adapter_keys"] == set(nested)
+    chunk = SimpleNamespace(sharded_state_dict=lambda: {key: SimpleNamespace(key=key) for key in weights})
+    paths = converter._adapter_checkpoint_paths([chunk], is_adapter_param_name)
+    assert set(paths.values()) == set(nested)
+
+
 def test_build_lora_checkpoint_spec_rejects_half_pair():
     metadata = _metadata({"decoder.layers.0.in_proj.adapter.linear_in.weight": (32, 4096)})
     with pytest.raises(ValueError, match="incomplete LoRA adapter pair"):
