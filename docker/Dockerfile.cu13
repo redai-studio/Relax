@@ -442,7 +442,7 @@ ENV RELAX_HYBRID_EP_COMMIT=${HYBRID_EP_COMMIT}
 # DeepEP declares the pynvml distribution; nvidia-ml-py alone only supplies its import.
 # 13.0.1 permits nvidia-ml-py >=12 without the <13 cap of pynvml 12.0.0.
 # UltraEP requires NVML Python >=12.570 for the fabric-domain APIs.
-# Pin the split-K fix (6580689) before Blackwell records the shared cuBLAS libraries.
+# Both architectures need the cuBLAS split-K fix (6580689).
 RUN --mount=type=bind,from=hybridep_builder,source=/opt/ep-wheels,target=/tmp/ep-wheels \
     --mount=type=bind,from=ultra_ep_builder,source=/opt/ultra-ep-wheels,target=/tmp/ultra-ep-wheels \
     --mount=type=cache,target=/root/.cache/pip \
@@ -513,7 +513,6 @@ RUN --mount=type=bind,source=docker/patch/deepep/2.1.0-relax-namespace.patch,tar
     --mount=type=bind,source=docker/patch/flash-attention/56e48e3-fa4-isolated.patch,target=/tmp/qwen35-build/56e48e3-fa4-isolated.patch \
     --mount=type=bind,source=docker/patch/flash-qla/0.1.3-kkt-no-tma.patch,target=/tmp/qwen35-build/0.1.3-kkt-no-tma.patch \
     --mount=type=bind,source=docker/patch/flash-qla/0.1.3-cumsum-heads.patch,target=/tmp/qwen35-build/0.1.3-cumsum-heads.patch \
-    --mount=type=bind,source=docker/patch/cublas/13.4.3.11-library-pins.json,target=/tmp/cublas-library-pins.json \
     git init /tmp/flash-attention && cd /tmp/flash-attention && \
     git fetch --depth=1 https://github.com/Dao-AILab/flash-attention.git "$FA4_COMMIT" && \
     git checkout --detach FETCH_HEAD && \

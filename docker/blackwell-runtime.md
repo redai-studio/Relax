@@ -238,8 +238,8 @@ dependency branch and also needs its normal smoke/regression run.
 
 The two remote branch heads above were fetched again and are unchanged. The ZIP
 installer and activation/preflight scripts match the Qwen3.5 reference branch.
-FA4 upstream source hashes, isolated Python AST hashes, FlashQLA source files,
-and both cuBLAS library hashes matched the original delivery at the time of the audit. CuTe 4.6.2, DeepEP 2.1.0,
+FA4 upstream source hashes, isolated Python AST hashes and FlashQLA source files
+matched the original delivery at the time of the audit. CuTe 4.6.2, DeepEP 2.1.0,
 NCCL 2.30.7, NVSHMEM 3.4.5 and TE 2.18.0 are accounted for.
 
 The unified image uses TileLang 0.1.12, Quack 0.6.4 and FLA 0.5.2, whereas the
