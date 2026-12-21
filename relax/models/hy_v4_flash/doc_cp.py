@@ -1,10 +1,29 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Whole-document context parallelism for packed HY4 training."""
+"""Context parallelism for packed HY4 training."""
+
+from typing import NamedTuple
 
 import torch
+import torch.distributed as dist
 
+from .attention import PACKED_TOKEN_LIMIT
 from .routing import _Exchange
+
+
+class ContextPlan(NamedTuple):
+    """No document assignment means every rank owns mirrored spans of each
+    document."""
+
+    lengths: tuple[int, ...]
+    bins: list[list[int]] | None
+    cp: dist.ProcessGroup
+
+    @property
+    def max_tokens(self) -> int:
+        if self.bins is None:
+            return sum(self.lengths) // self.cp.size()
+        return max(sum(self.lengths[j] for j in rank) for rank in self.bins)
 
 
 def assign(lengths, size):
@@ -51,6 +70,11 @@ def local_inputs(ids, params, layout, pixels, cp, first):
         raise ValueError(
             f"Incomplete global THD row {len(valid)=} {len(layout)=} {len(lengths)=} {sum(lengths)=} {ids.shape=}"
         )
+    # For a small number of long trajectories, a whole document cannot be
+    # balanced across CP. Keep global token and image metadata until Stage
+    # constructs the loss-aligned local slices, including Engram predecessors.
+    if len(lengths) < cp.size() or max(lengths) > PACKED_TOKEN_LIMIT:
+        return ids, lengths, layout if any(layout) else (), pixels, ContextPlan(lengths, None, cp)
     bins = assign(lengths, cp.size())
     docs = bins[cp.rank()]
     ids = torch.cat([ids[:, cu[j] : cu[j + 1]] for j in docs], dim=1)
@@ -61,4 +85,4 @@ def local_inputs(ids, params, layout, pixels, cp, first):
         pixels = torch.cat([buf[j] for j in docs]) if any(local_layout) else None
     if not any(local_layout):
         local_layout = ()
-    return ids, tuple(lengths[j] for j in docs), local_layout, pixels, (lengths, bins, cp)
+    return ids, tuple(lengths[j] for j in docs), local_layout, pixels, ContextPlan(lengths, bins, cp)

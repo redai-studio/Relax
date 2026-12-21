@@ -13,7 +13,7 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint
 
-from .attention import PACKED_TOKEN_LIMIT, Attention, Norm
+from .attention import PACKED_TOKEN_LIMIT, Attention, Norm, SequencePacking
 from .images import image_positions
 from .routing import Engram, Experts
 
@@ -152,7 +152,8 @@ class Block(nn.Module):
         replay=None,
     ) -> Tensor:
         if hasattr(self, "engram_layer"):
-            x = x + self.engram_layer(x, ids, pos, replay)
+            history = packing.history if isinstance(packing, SequencePacking) else ids
+            x = x + self.engram_layer(x, history, pos, replay)
         a, post = self.hc_attn_layer(x)
         a = self.self_attn(self.input_layernorm(a), lengths, coordinates, packing, replay)
         x = self.hc_attn_layer.residual(x, a, post)
@@ -279,6 +280,24 @@ class Stage(nn.Module):
             torch._assert_async(
                 (expected == ids.eq(image_id)).all(), "HY4 image placeholders disagree with the packed image layout"
             )
+        split = restore is not None and restore.bins is None
+        history = None
+        if split:
+            from .sequence_cp import local_rows
+
+            cp = restore.cp
+            rows = local_rows(lengths, cp, ids.device)
+            pos = pos[rows]
+            if any(hasattr(layer, "engram_layer") for layer in self.model.layers.values()):
+                history = torch.stack([ids[rows - i] for i in range(self.cfg.engram_max_ngram_size)])
+            ids = ids[rows]
+            if coordinates is not None:
+                coordinates = coordinates[rows]
+                if indices is not None and image_features is not None:
+                    offsets = torch.searchsorted(indices, rows)
+                    indices = torch.where(ids == image_id)[0]
+                    image_features = image_features[offsets[indices]]
+            lengths = tuple(n // cp.size() for n in lengths)
         if hasattr(self.model, "embed_tokens"):
             embedded = self.model.embed_tokens(ids)
             if indices is not None:
@@ -291,15 +310,16 @@ class Stage(nn.Module):
                 raise ValueError("Missing or malformed four-stream pipeline activation")
             x = incoming.view(len(ids), self.cfg.hc_mult, -1)
         packing = None
-        if self.dispatch_sms is not None and x.is_cuda and restore is not None:
+        if split:
+            packing = SequencePacking(pos, cp, history)
+        elif self.dispatch_sms is not None and x.is_cuda and restore is not None:
             cu = torch.tensor(list(accumulate(lengths, initial=0)), dtype=torch.int32, device=x.device)
             packing = pos, cu, max(lengths)
         buffer = None
         if packing is not None and recompute and self.training:
             # Decide on *all* CP lengths before switching collectives. In
             # particular, a single oversized rank must fall back with its peers.
-            global_lengths, bins, _ = restore
-            if max(sum(global_lengths[j] for j in rank) for rank in bins) <= PACKED_TOKEN_LIMIT:
+            if x.is_cuda and self.dispatch_sms is not None and restore.max_tokens <= PACKED_TOKEN_LIMIT:
                 from megatron.core.transformer.moe.fused_a2a import get_elastic_buffer
 
                 sms = self.dispatch_sms
@@ -319,8 +339,7 @@ class Stage(nn.Module):
                     replay["ep_buffer"] = buffer
                     replay["cache_dispatch"] = not profile
                     replay["ep_sms"] = sms
-                # Whole-document CP can place a long document on a single rank.
-                # Stash only that rank's layer inputs on the host. Reentrant
+                # Offload only long shards. Reentrant
                 # checkpoint recomputes inside backward, outside this context.
                 spill = restore is not None and replay is not None and len(ids) > 40960
                 with torch.autograd.graph.save_on_cpu(pin_memory=True) if spill else nullcontext():
@@ -345,12 +364,12 @@ class Stage(nn.Module):
 
             if not routes or restore is None:
                 raise ValueError("HY4 calibration requires packed CP and route replay")
-            write_counts(profile, routes, restore[-1], self.cfg.n_routed_experts)
+            write_counts(profile, routes, restore.cp, self.cfg.n_routed_experts)
         if not hasattr(self, "lm_head"):
             return x.reshape(len(ids), 1, -1).clone()
         collapsed, _ = self.model.hc_head(x)
         hidden = self.model.norm(collapsed)
-        if restore is not None:
+        if restore is not None and not split:
             from .doc_cp import zigzag
 
             hidden = zigzag(hidden, *restore)

@@ -158,7 +158,7 @@ class Hy4Provider(GPTModelProvider):
         cp = getattr(args, "context_parallel_size", 1)
         flex = getattr(args, "moe_token_dispatcher_type", None) == "flex"
         if flex and (cp <= 1 or getattr(args, "moe_flex_dispatcher_backend", None) != "deepepv2"):
-            raise ValueError("HY4 flex requires whole-document CP and DeepEP v2")
+            raise ValueError("HY4 flex requires context parallelism and DeepEP v2")
         self.dispatch_sms = (getattr(args, "moe_flex_dispatcher_num_sms", None) or 0) if flex else None
         self.record_routes = getattr(args, "hy4_record_routes", None)
         self.expert_loads = getattr(args, "hy4_expert_loads", None)
@@ -167,7 +167,7 @@ class Hy4Provider(GPTModelProvider):
         args.pack_sft_head = flex
         if cp > 1:
             if getattr(args, "dynamic_context_parallel", False) or getattr(args, "allgather_cp", False):
-                raise ValueError("HY4 whole-document CP needs static zigzag loss")
+                raise ValueError("HY4 context parallelism needs static zigzag loss")
             args.global_packed_thd_cp = True
             args.uses_unsplit_forward = True
         args.is_vl_model = self.relax_is_multimodal

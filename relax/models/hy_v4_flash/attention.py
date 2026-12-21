@@ -5,14 +5,21 @@
 Every pooling window and RoPE sequence starts at a document boundary.
 """
 
-from typing import Any
+from typing import Any, NamedTuple
 
 import torch
+import torch.distributed as dist
 from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint
 
 
 PACKED_TOKEN_LIMIT = 17408
+
+
+class SequencePacking(NamedTuple):
+    positions: Tensor
+    cp: dist.ProcessGroup
+    history: Tensor | None
 
 
 class Norm(nn.Module):
@@ -56,6 +63,11 @@ class Indexer(nn.Module):
         self.key_norm = Norm(d, cfg.rms_norm_eps, packed).float()
         self.requires_grad_(False)
 
+    def pool(self, keys: Tensor) -> Tensor:
+        groups = keys.view(-1, self.group, keys.size(-1)).to(self.key_gate_projection.weight.dtype)
+        gate = (self.key_gate_projection(groups) + self.intra_group_ape).softmax(1)
+        return self.key_norm((gate * self.key_value_projection(groups)).sum(1)).to(keys.dtype)
+
     @torch.no_grad()
     def forward(self, x: Tensor, q: Tensor, angles: Tensor) -> Tensor | None:
         # All causal keys fit. Avoid scoring when the selection is known exactly.
@@ -63,11 +75,8 @@ class Indexer(nn.Module):
             return None
         g = self.group
         end = x.size(0) // g * g
-        keys = self.token_key_norm(self.token_key_projection(x[:end])).view(-1, g, self.intra_group_ape.size(-1))
-        keys = keys.to(self.key_gate_projection.weight.dtype)
-        gate = (self.key_gate_projection(keys) + self.intra_group_ape).softmax(1)
-        pooled = self.key_norm((gate * self.key_value_projection(keys)).sum(1)).to(x.dtype)
-        pooled = rotate(pooled, angles[:end:g])
+        keys = self.token_key_norm(self.token_key_projection(x[:end]))
+        pooled = rotate(self.pool(keys), angles[:end:g])
         query = rotate(self.query_projection(q).view(len(q), -1, pooled.size(-1)), angles[:, None])
         query, pooled = query.float(), pooled.float()
         weights = self.head_weight_projection(x).float() * (query.size(1) ** -0.5) * (query.size(2) ** -0.5)
@@ -154,7 +163,7 @@ class Attention(nn.Module):
         probs = torch.cat((logits, sink), -1).softmax(-1)[..., :-1].to(v.dtype)
         return (probs @ v.transpose(0, 1)).transpose(0, 1)
 
-    def _project(self, x: Tensor, pos: Tensor, coordinates: Tensor | None, *, packed: bool = False):
+    def _latent(self, x: Tensor, pos: Tensor, coordinates: Tensor | None):
         length = x.size(0)
         if self._inv_freq.device != x.device:
             self._inv_freq = self._inv_freq.to(x.device)
@@ -170,8 +179,12 @@ class Attention(nn.Module):
         query = self.q_b_proj(latent_q).view(length, self.heads, -1)
         kv = self.kv_a_proj_with_mqa(x)
         latent = self.kv_a_layernorm(kv[:, : -self.rope])
-        projected = self.kv_b_proj(latent).view(length, self.heads, -1)
         rope = rotate(kv[:, -self.rope :], angles)
+        return query, latent, rope, latent_q, angles
+
+    def _project(self, x: Tensor, pos: Tensor, coordinates: Tensor | None, *, packed: bool = False):
+        query, latent, rope, latent_q, angles = self._latent(x, pos, coordinates)
+        projected = self.kv_b_proj(latent).view(len(x), self.heads, -1)
         if packed and self.heads % 8 == 0:
             from .qkv import PackedQKV
 
@@ -270,6 +283,10 @@ class Attention(nn.Module):
     def forward(
         self, x: Tensor, lengths: tuple[int, ...], coordinates: Tensor | None = None, packing=None, replay=None
     ) -> Tensor:
+        if isinstance(packing, SequencePacking):
+            from .sequence_cp import sequence_attention
+
+            return sequence_attention(self, x, lengths, coordinates, packing.positions, packing.cp, replay)
         if (
             packing is not None
             and x.is_cuda

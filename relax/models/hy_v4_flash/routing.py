@@ -100,10 +100,10 @@ class Engram(nn.Module):
     def hash_ids(self, ids: Tensor, pos: Tensor) -> Tensor:
         pad = self.cfg.engram_pad_id
         tokens = self.lookup[torch.where(ids < self.lookup.numel(), ids, pad)]
-        mixed = tokens * self.factors[0]
+        mixed = (tokens[0] if tokens.ndim == 2 else tokens) * self.factors[0]
         hashes = []
         for i in range(1, self.cfg.engram_max_ngram_size):
-            previous = torch.where(pos >= i, tokens.roll(i), self.lookup[pad])
+            previous = torch.where(pos >= i, tokens[i] if tokens.ndim == 2 else tokens.roll(i), self.lookup[pad])
             mixed = mixed ^ (previous * self.factors[i])
             hashes.append(mixed)
         return (
@@ -142,6 +142,7 @@ class Engram(nn.Module):
         gate = (dot.sign() * dot.abs().clamp_min(1e-6).sqrt()).sigmoid().unsqueeze(-1)
         value = F.rms_norm(self.value_proj(x), (streams.size(-1),)) * self.unified_pre_gamma
         update = (gate + torch.stack(list(self.unified_per_hc_scales)).float()) * value[:, None].float()
+        ids = ids[0] if ids.ndim == 2 else ids
         masked = ids == self.cfg.engram_pad_id
         if hasattr(self.cfg, "image_token_id"):
             masked = masked | (ids == self.cfg.image_token_id)

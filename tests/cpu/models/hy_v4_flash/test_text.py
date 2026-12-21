@@ -115,6 +115,32 @@ def test_hf_stage_import(tmp_path: Path) -> None:
     torch.testing.assert_close(model(ids, (5,)), source(ids, (5,)))
 
 
+def _check_split_document(rank: int) -> None:
+    """A single document crosses both CP seams, including Engram lookback and
+    window halos."""
+    from relax.models.hy_v4_flash.doc_cp import local_inputs
+
+    model = make_model()
+    ids = torch.arange(1, 17)[None]
+    params = SimpleNamespace(cu_seqlens_q_cpu=(0, 16), valid_seqlens_q_cpu=(16,))
+    full = model(ids, (16,))
+    grad = torch.randn_like(full)
+    full.backward(grad)
+    expected = {k: p.grad.clone() for k, p in model.named_parameters() if p.grad is not None}
+    model.zero_grad(set_to_none=True)
+    data, lengths, _, _, plan = local_inputs(ids, params, (), None, dist.group.WORLD, False)
+    got = model(data, lengths, restore=plan, recompute=True)
+    rows = [0, 1, 2, 3, 12, 13, 14, 15] if rank == 0 else list(range(4, 12))
+    torch.testing.assert_close(got, full[:, rows])
+    got.backward(grad[:, rows])
+    for name, p in model.named_parameters():
+        if name in expected:
+            dist.all_reduce(p.grad)
+            torch.testing.assert_close(
+                p.grad, expected[name], atol=2e-5, rtol=1e-4, msg=lambda error: f"{name} {error}"
+            )
+
+
 def _distributed(rank: int, init: str) -> None:
     torch.set_num_threads(1)
     dist.init_process_group("gloo", init_method=init, rank=rank, world_size=2)
@@ -145,6 +171,7 @@ def _distributed(rank: int, init: str) -> None:
         streams = torch.randn(rank + 3, 4, 8)
         pos = torch.arange(len(streams))
         torch.testing.assert_close(owner(streams, pos + 1, pos), full(streams, pos + 1, pos))
+        _check_split_document(rank)
     finally:
         dist.destroy_process_group()
 

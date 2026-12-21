@@ -225,3 +225,25 @@ def test_expert_swiglu_large_offsets():
     assert torch.equal(actual[-2:], expected)
     assert torch.equal(x.grad[-2:], small.grad)
     assert not actual[0].count_nonzero()
+
+
+def test_sequence_index_preserves_causal_topk_and_exact_ties():
+    """Compare fused selection with stable FP32 scoring, including signed zero
+    ties."""
+    from relax.models.hy_v4_flash.index_score import corrected_scores
+    from relax.models.hy_v4_flash.sequence_cp import select_closed
+
+    select = pytest.importorskip("flashinfer.topk").top_k_ragged_transform
+    torch.manual_seed(2026)
+    q = torch.randn(128, 16, 128, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(32767, 128, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(128, 16, device="cuda", dtype=torch.bfloat16).float()
+    w[0].zero_()
+    visible = len(k) - torch.arange(len(q), device="cuda", dtype=torch.int32)
+    cols = torch.arange(len(k), device="cuda")
+    scores = corrected_scores(q, k, w, visible, k.float().norm(dim=-1).amax(), 511, select)
+    got = select_closed(scores, cols, visible, 511)
+    expected = torch.bmm(w[:, None], (q.float() @ k.float().T).relu_()).squeeze(1)
+    expected.masked_fill_(cols[None] >= visible[:, None], -torch.inf)
+    ids = expected.argsort(dim=-1, descending=True, stable=True)[:, :511]
+    torch.testing.assert_close(got.long().sort(1).values, ids.sort(1).values)

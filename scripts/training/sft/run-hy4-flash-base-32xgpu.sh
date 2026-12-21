@@ -24,6 +24,7 @@ if (( $# )); then shift; fi
 cp_size=1
 chunk=1024
 workers=8
+prefetch=128
 in_flight=4
 keep=2
 extra=()
@@ -41,11 +42,12 @@ case "$recipe" in
         extra+=(--tool-key tools --eval-prompt-data opensearch_val "$DATA_DIR/val.jsonl" --eval-interval "${EVAL_INTERVAL:-100}")
         ;;
     packed)
-        SEQ_LENGTH=262144
+        SEQ_LENGTH="${SEQ_LENGTH:-262144}"
         GLOBAL_BATCH_SIZE="${GLOBAL_BATCH_SIZE:-800}"
         cp_size=16
-        chunk=4096
-        workers=12
+        chunk=2048
+        workers=6
+        prefetch=32
         in_flight=3
         extra+=(
             --moe-token-dispatcher-type flex --moe-flex-dispatcher-backend deepepv2
@@ -55,8 +57,8 @@ case "$recipe" in
         ;;
     *) echo "Expected text, opensearch or packed" >&2; exit 2 ;;
 esac
-if (( GLOBAL_BATCH_SIZE < 16 || (cp_size == 1 && GLOBAL_BATCH_SIZE % 16 != 0) )); then
-    echo "GBS must be at least 16 and divisible by 16 for CP1" >&2
+if (( GLOBAL_BATCH_SIZE < 1 || (cp_size == 1 && GLOBAL_BATCH_SIZE % 16 != 0) )); then
+    echo "GBS must be positive and divisible by 16 for CP1" >&2
     exit 1
 fi
 if [[ "$recipe" != packed ]]; then
@@ -78,7 +80,7 @@ PY
         --sft-chunked-logits --sft-logits-chunk-size "$chunk" --recompute-loss-function
         --apply-chat-template-kwargs '{"preserve_thinking":true,"hy4_opensearch_vl":true}'
         --seed 42 --multimodal-keys '{"image":"images"}' --image-max-token-num 256 --image-min-token-num 1
-        --sft-prefetch-num-workers "$workers" --sft-prefetch-buffer-size 128
+        --sft-prefetch-num-workers "$workers" --sft-prefetch-buffer-size "$prefetch"
         --sft-max-in-flight-steps "$in_flight" --sft-train-data-prefetch
     )
 fi

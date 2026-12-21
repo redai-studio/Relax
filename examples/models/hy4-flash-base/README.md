@@ -1,6 +1,6 @@
 # Hy4-flash-base 文本与图文 SFT
 
-该实验配方使用 [腾讯 Hy4-flash-base](https://huggingface.co/tencent/Hy4-flash-base) 的原始 BF16 分片。以 `03e6bd9b999947851848f0b6ee9657919c7f88d3` 为核对版本。支持纯文本对话，以及带图片、工具调用和工具观察的多轮轨迹。256K 配方支持按整篇文档划分上下文。暂不支持视频、音频、单篇文档跨卡切分、FP8 训练和在线 HF 导出。
+该实验配方使用 [腾讯 Hy4-flash-base](https://huggingface.co/tencent/Hy4-flash-base) 的原始 BF16 分片。以 `03e6bd9b999947851848f0b6ee9657919c7f88d3` 为核对版本。支持纯文本对话，以及带图片、工具调用和工具观察的多轮轨迹。图文 packing 支持整篇分配和单篇跨卡切分。暂不支持视频、音频、FP8 训练和在线 HF 导出。
 
 ## 在已有 Ray 集群上启动
 
@@ -62,9 +62,18 @@ bash scripts/entrypoint/ray-job.sh scripts/training/sft/run-hy4-multimodal-256k-
 
 脚本先从 HF 基座跑 1 步，按层汇总各专家的路由次数。校准成功后从原始基座重新开始，按 LPT 分配专家，同时重排门控权重、校正偏置和两组专家权重。统计文件保存在 `$SAVE_DIR/$EXP_NAME-calibration/loads.json`。同一基座和相近数据分布可在命令末尾加 `--expert-loads /path/to/loads.json` 跳过校准。专家重排可能改变并列分数的选取和浮点归约顺序。
 
-每个包最多 262144 个位置，至少包含 16 篇完整文档。CP 按文档长度分配，每张图最多 256 个合并网格 token，另计行末标记。任一卡超过 17408 个位置时，整个包的专家通信回退到 NCCL。单篇很长时可在命令末尾加 `--no-overlap-grad-reduce`，先核对显存和梯度同步。重算会复用注意力结果和专家分发缓存，显存峰值取决于实际路由负载。
+每张图最多 256 个合并网格 token，另计行末标记。CP16 下，如果一个包少于 16 篇文档，或有文档对齐后超过 17408 个位置，各卡按前后对称的片段切分每篇文档，保留文档内的位置、图像边界和 Engram 历史。其他包继续按整篇文档做长度均衡。任一卡的本地总长度超过 17408 时，整个包的专家通信回退到 NCCL。
 
-默认运行 7 步，前 2 步预热。整步 MFU 用 `perf/mfu/step` 按步时加权，包含取数等待，训练阶段另看 `perf/mfu/actor_train`。两者均排除重算、通信和填充，冻结视觉塔和压缩索引只计前向。比较时固定数据顺序、全局批量、学习率与精度。
+校准后的性能脚本默认运行 7 步，前 2 步预热。长轨迹可直接使用下方命令，跳过专家校准和重排。示例用 192 条多图轨迹跑 12 步，GBS 为 16，平均长度 131072，最长 262144。换数据后按实际长度、可用显存和每步微批数调整批量。
+
+```bash
+EXP_NAME=hy4-long-256k SEQ_LENGTH=262144 GLOBAL_BATCH_SIZE=16 NUM_ROLLOUT=12 \
+    bash scripts/entrypoint/ray-job.sh scripts/training/sft/run-hy4-flash-base-32xgpu.sh packed
+```
+
+长轨迹路径使用 TileLang，支持 FlashMLA 和 FlashInfer 加速。图像展开后超过 `SEQ_LENGTH` 的样本整条跳过，启动前先核对样本覆盖率。测试 1M 时可从 `SEQ_LENGTH=1048576 GLOBAL_BATCH_SIZE=8` 开始，同时更换实验名和数据，先检查长样本是否实际进入训练及显存峰值。
+
+整步 MFU 用 `perf/mfu/step` 按步时加权，包含取数等待，训练阶段另看 `perf/mfu/actor_train`。两者均排除重算、通信和填充，冻结视觉塔和压缩索引只计前向。比较时固定数据顺序、全局批量、学习率与精度。
 
 ### GPU 对照
 
