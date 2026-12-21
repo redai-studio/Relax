@@ -1126,6 +1126,7 @@ def test_colocate_full_retires_replica_when_non_primary_node_dies(pool, monkeypa
 
     manager, server, baseline = pool
     primary, worker = make_mock_engine(), make_mock_engine()
+    primary._actor_id.hex.return_value = "primary"
     group = make_engine_group(
         args=manager.args,
         engines=[primary, worker],
@@ -1145,7 +1146,9 @@ def test_colocate_full_retires_replica_when_non_primary_node_dies(pool, monkeypa
 
     worker._get_local_state.return_value = ActorTableData.ActorState.DEAD
     assert manager.acquire_colocate_full(source) == (None, previous["group_name"])
+    assert manager.fence_failed_colocate_receivers(previous["group_name"]) == {"primary"}
     manager.acknowledge_colocate_group_removed(previous["group_name"])
+    assert manager.acquire_colocate_full(source) == (None, None)
     manager._check_and_handle_evictions()
 
     primary.unregister_from_router.remote.assert_called_once()

@@ -171,18 +171,35 @@ def test_mixed_full_failure_is_reported_only_before_release(monkeypatch, failing
         actor.rollout_manager.publish_colocate_full.remote.assert_not_called()
 
 
-def test_failed_colocate_retirement_reports_failure_before_rethrowing(monkeypatch):
+@pytest.mark.parametrize("success", [True, False])
+def test_colocate_retirement_requires_ack_only_from_intact_replicas(monkeypatch, success):
     actor = object.__new__(actor_module.MegatronTrainRayActor)
-    actor.weight_updater = Mock()
+    updater = actor.weight_updater = object.__new__(actor_module.UpdateWeightFromTensor)
+    updater.args = SimpleNamespace()
+    updater._model_update_groups = object()
+    updater._group_name = "retired"
+    broken, healthy = Mock(), Mock()
+    broken._actor_id.hex.return_value = "primary"
+    broken.destroy_weights_update_group.remote.side_effect = AssertionError("TP peer is dead")
+    healthy.destroy_weights_update_group.remote.return_value = {"success": success}
+    updater.distributed_rollout_engines = [broken, healthy]
     actor.rollout_manager = Mock()
-    actor.weight_updater.disconnect_distributed_group.side_effect = RuntimeError("receiver ACK failed")
+    actor.rollout_manager.fence_failed_colocate_receivers.remote.return_value = {"primary"}
     monkeypatch.setattr(actor_module.ray, "get", lambda ref, **kwargs: ref)
+    monkeypatch.setattr(actor_module.dist, "destroy_process_group", Mock())
+    monkeypatch.setattr(actor_module.time, "sleep", Mock())
 
-    with pytest.raises(RuntimeError, match="receiver ACK failed"):
+    if success:
         actor.disconnect_colocate_weight_group("retired")
+        actor.rollout_manager.acknowledge_colocate_group_removed.remote.assert_called_once_with("retired")
+        actor.rollout_manager.fail_colocate_full.remote.assert_not_called()
+    else:
+        with pytest.raises(RuntimeError, match="did not acknowledge"):
+            actor.disconnect_colocate_weight_group("retired")
+        actor.rollout_manager.fail_colocate_full.remote.assert_called_once_with("retired")
+        actor.rollout_manager.acknowledge_colocate_group_removed.remote.assert_not_called()
 
-    actor.rollout_manager.fail_colocate_full.remote.assert_called_once_with("retired")
-    actor.rollout_manager.acknowledge_colocate_group_removed.remote.assert_not_called()
+    healthy.destroy_weights_update_group.remote.assert_called_once_with("retired", strict=True)
 
 
 def test_colocate_admission_probes_before_requesting_full_snapshot(monkeypatch):

@@ -1751,11 +1751,23 @@ class RolloutManager(ReloadableMixin):
                 source, probe_result, self.server, self.get_rollout_engines_and_lock, self.rollout_engine_lock
             )
 
-    def _fence_dead_colocate_receivers(self, server: RolloutServer) -> None:
-        """Fence dead receivers but keep their handles until disconnect."""
+    @ray.method(concurrency_group="scale_in")
+    def fence_failed_colocate_receivers(self, group_name: str) -> set[str]:
+        """Recheck for dead peers when admission or scale-in retires a
+        group."""
+        with self._engine_lifecycle_lock:
+            current = self._colocate.remote_group
+            if current is None or current[0] != group_name:
+                return set()
+            return self._fence_dead_colocate_receivers(self.server)
+
+    def _fence_dead_colocate_receivers(self, server: RolloutServer) -> set[str]:
+        """Return failed replicas' primary IDs and retain handles for
+        shutdown."""
+        failed = set()
         # Older Routers do not retain actor IDs for safe removal after a crash.
         if parse(sglang_router.__version__) < parse("0.3.0"):
-            return
+            return failed
         for group in server.engine_groups:
             if not group.is_scaled_out or group.pg is None:
                 continue
@@ -1764,9 +1776,14 @@ class RolloutManager(ReloadableMixin):
                     continue
                 group.eviction_requested = True
                 group.lifecycle_status = EngineGroupLifecycle.DRAINING
-                # Every node is required for inference, but only node 0 owns a Router entry.
-                if slot % group.nodes_per_engine == 0:
-                    group.cleanup_confirmed_dead_engine(slot // group.nodes_per_engine, engine)
+                # The primary cannot broadcast a destroy request through an incomplete TP group.
+                index, node_rank = divmod(slot, group.nodes_per_engine)
+                primary = group.all_engines[index * group.nodes_per_engine]
+                if primary is not None:
+                    failed.add(primary._actor_id.hex())
+                if node_rank == 0:
+                    group.cleanup_confirmed_dead_engine(index, engine)
+        return failed
 
     @ray.method(concurrency_group="scale_in")
     def acknowledge_colocate_group_removed(self, group_name: str) -> None:

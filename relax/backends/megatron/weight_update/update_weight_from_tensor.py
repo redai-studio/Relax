@@ -719,7 +719,9 @@ class UpdateWeightFromTensor:
                 label,
             )
 
-    def disconnect_distributed_group(self, group_name: str | None = None) -> None:
+    def disconnect_distributed_group(
+        self, group_name: str | None = None, *, failed_receiver_ids: set[str] | None = None
+    ) -> None:
         if group_name is not None and getattr(self, "_uncertain_group_removal", None) == group_name:
             raise RuntimeError(f"Removal of weight-update group {group_name} failed without all acknowledgments")
         if self._model_update_groups is None or (group_name is not None and self._group_name != group_name):
@@ -727,12 +729,15 @@ class UpdateWeightFromTensor:
         # Remote acknowledgments can fail after the local handle has been destroyed.
         strict = group_name is not None
         cleanup = {"on_local_destroy": lambda: setattr(self, "_model_update_groups", None)} if strict else {}
+        engines = self.distributed_rollout_engines
+        if failed_receiver_ids:
+            engines = [engine for engine in engines if engine._actor_id.hex() not in failed_receiver_ids]
         try:
             disconnect_rollout_engines_from_distributed(
                 self.args,
                 self._group_name,
                 self._model_update_groups,
-                self.distributed_rollout_engines,
+                engines,
                 strict=strict,
                 **cleanup,
             )

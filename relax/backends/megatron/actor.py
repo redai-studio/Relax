@@ -3148,7 +3148,8 @@ class MegatronTrainRayActor(TrainRayActor):
 
     def disconnect_colocate_weight_group(self, name: str) -> None:
         try:
-            self.weight_updater.disconnect_distributed_group(name)
+            failed = ray.get(self.rollout_manager.fence_failed_colocate_receivers.remote(name))
+            self.weight_updater.disconnect_distributed_group(name, failed_receiver_ids=failed)
         except Exception:
             self._report_failed_colocate_full(name)
             raise
