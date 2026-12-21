@@ -75,7 +75,8 @@ RolloutDataSource → RolloutManager → SGLang → 奖励计算
     → TransferQueueClient → TrainRayActor
 ```
 
-存储后端: `ray_storage_client` (默认) · `mooncake_client` · `yuanrong_client`  
+存储后端: `ray_storage_client` (默认) · `mooncake_client` · `yuanrong_client`
+
 采样器: `grpo_group_n_sampler` · `rank_aware_sampler` · `sequential_sampler`
 
 ## 故障排除
