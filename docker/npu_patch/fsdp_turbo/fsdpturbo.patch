@@ -219,10 +219,10 @@ index 23767c0..654a993 100644
  
 diff --git a/fsdp_turbo/memory/chunk_loss/sft_head.py b/fsdp_turbo/memory/chunk_loss/sft_head.py
 new file mode 100644
-index 0000000..76cf743
+index 0000000..bdeb790
 --- /dev/null
 +++ b/fsdp_turbo/memory/chunk_loss/sft_head.py
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,79 @@
 +# Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
 +from __future__ import annotations
 +
@@ -246,51 +246,6 @@ index 0000000..76cf743
 +    targets = F.pad(targets, (0, padded_length - targets.size(1)), value=-100)
 +    rank = dist.get_rank(group)
 +    return targets.narrow(1, rank * local_sequence_length, local_sequence_length).contiguous()
-+
-+
-+class _ChunkedNLL(torch.autograd.Function):
-+    """Recompute token losses locally and return one weight gradient to FSDP."""
-+
-+    @staticmethod
-+    def forward(ctx, hidden, weight, targets, rows, token_nll):
-+        ctx.save_for_backward(hidden, weight, targets)
-+        ctx.rows = rows
-+        ctx.token_nll = token_nll
-+        # A custom forward runs without grad. Keep its cast out of the
-+        # autocast cache so later uses of this shared weight retain gradients.
-+        projection = weight.detach()
-+        if projection.dtype == torch.float32 and torch.is_autocast_enabled(hidden.device.type):
-+            projection = projection.to(torch.get_autocast_dtype(hidden.device.type))
-+        losses = []
-+        for inputs, labels in zip(hidden.split(rows), targets.split(rows)):
-+            logits = F.linear(inputs, projection)
-+            ctx.projection_dtype = logits.dtype
-+            losses.append(token_nll(logits, labels))
-+            del logits
-+        return torch.cat(losses)
-+
-+    @staticmethod
-+    @torch.autograd.function.once_differentiable
-+    def backward(ctx, grad_output):
-+        hidden, weight, targets = ctx.saved_tensors
-+        grad_hidden = torch.empty_like(hidden) if ctx.needs_input_grad[0] else None
-+        grad_weight = torch.zeros_like(weight)
-+        with torch.autocast(device_type=hidden.device.type, enabled=False):
-+            projection = weight.to(ctx.projection_dtype)
-+            # Match the reverse traversal of the checkpointed chunks.
-+            for start in reversed(range(0, targets.numel(), ctx.rows)):
-+                chunk = slice(start, start + ctx.rows)
-+                inputs = hidden[chunk].to(ctx.projection_dtype)
-+                logits = F.linear(inputs, projection).requires_grad_()
-+                with torch.enable_grad():
-+                    loss = ctx.token_nll(logits, targets[chunk])
-+                    (grad_logits,) = torch.autograd.grad(loss, logits, grad_output[chunk])
-+                del loss, logits
-+                if grad_hidden is not None:
-+                    grad_hidden[chunk] = grad_logits.matmul(projection)
-+                grad_weight.addmm_(grad_logits.to(weight.dtype).t(), inputs.to(weight.dtype))
-+                del grad_logits
-+        return grad_hidden, grad_weight, None, None, None
 +
 +
 +class SFTChunkedLMHead(nn.Linear):
@@ -317,7 +272,8 @@ index 0000000..76cf743
 +            logits = F.linear(hidden_states, weight, self.bias)
 +            return logits.to(head_output_dtype) if head_output_dtype is not None else logits
 +
-+        def token_nll(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
++        def chunk_nll(hidden: torch.Tensor, weight: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
++            logits = F.linear(hidden, weight)
 +            if head_output_dtype is not None:
 +                logits = logits.to(head_output_dtype)
 +            if model_output_dtype is not None:
@@ -334,12 +290,6 @@ index 0000000..76cf743
 +            # Keep empty shards connected to both FSDP backward paths.
 +            empty_weight_sum = weight.reshape(-1)[:0].sum(dtype=torch.float32)
 +            return (flat_hidden.sum(dim=-1, dtype=torch.float32) + empty_weight_sum).reshape_as(targets)
-+
-+        if torch.is_grad_enabled() and weight.requires_grad and flat_targets.numel() > chunk_rows:
-+            return _ChunkedNLL.apply(flat_hidden, weight, flat_targets, chunk_rows, token_nll).reshape_as(targets)
-+
-+        def chunk_nll(hidden, weight, labels):
-+            return token_nll(F.linear(hidden, weight), labels)
 +
 +        use_checkpoint = torch.is_grad_enabled() and (flat_hidden.requires_grad or weight.requires_grad)
 +        losses = []
