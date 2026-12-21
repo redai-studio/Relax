@@ -75,10 +75,17 @@ def collect_manual_gc(args: Namespace, *, final: bool = False) -> None:
 
     if not getattr(args, "manual_gc", False):
         return
-    if final or (args.manual_gc_interval > 0 and _manual_gc_step % args.manual_gc_interval == 0):
+    if final:
         gc.collect()
-    if not final:
-        _manual_gc_step += 1
+        return
+    interval = args.manual_gc_interval
+    if interval > 0 and _manual_gc_step % interval == 0:
+        # Offload creates many short-lived saved tensor handles. Bound old-generation pauses.
+        if getattr(args, "checkpoint_offload_mib", 0) and (_manual_gc_step // interval) % 3:
+            gc.collect(1)
+        else:
+            gc.collect()
+    _manual_gc_step += 1
 
 
 @contextmanager

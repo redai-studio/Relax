@@ -596,6 +596,14 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 "Each TP rank processes a chunk of images, then all-reduce gathers the full embedding.",
             )
             parser.add_argument(
+                "--checkpoint-offload-mib",
+                type=int,
+                default=0,
+                help="Pinned CPU memory per GPU in MiB for saved-activation offload and prefetch of Megatron "
+                "full-recompute groups. Requires BF16 and full recomputation with the uniform or block method. "
+                "Zero disables offload.",
+            )
+            parser.add_argument(
                 "--recompute-loss-function",
                 action="store_true",
                 help="Whether to recompute the loss function to save memory during training.",
@@ -5261,6 +5269,14 @@ def relax_validate_args(args):
     # Custom YAML is applied late and may override any checkpoint or MTP option, so
     # validate these modes only after those overrides settle.
     validate_save_lora_only_args(args)
+    if getattr(args, "checkpoint_offload_mib", 0):
+        if args.checkpoint_offload_mib < 0:
+            raise ValueError("--checkpoint-offload-mib must be nonnegative")
+        if args.train_backend != "megatron" or not args.bf16:
+            raise ValueError("--checkpoint-offload-mib requires the Megatron backend with BF16")
+        from relax.backends.megatron.checkpoint_offload_plan import validate_recompute
+
+        validate_recompute(args)
     if (
         not args.debug_rollout_only
         and args.custom_megatron_init_path == "relax.backends.megatron.async_checkpoint.install"

@@ -33,6 +33,7 @@ import os
 
 env = {"QWEN38_PLE_CPU_OFFLOAD": "1", "MCORE_QSA_SPARSE_BACKEND": "flex", "INDEXER_ROPE_NEOX_STYLE": "0"}
 for name in ("NCCL_IB_DISABLE", "NCCL_SOCKET_IFNAME", "GLOO_SOCKET_IFNAME",
+             "PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF", "RELAX_QWEN38_QSA_CPU_LAYOUT",
              "RELAX_LORA_SHARE_EXPERT_ADAPTERS", "RELAX_LORA_EXCLUDE_FROZEN_MODULES"):
     if name in os.environ:
         env[name] = os.environ[name]
