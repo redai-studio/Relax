@@ -23,7 +23,7 @@ The patch uses the image's FLA package, defers private FSDP imports and runs 96-
 
 ## Full-depth SFT on 64 hosts
 
-Launch the [1024-rank script](../../scripts/training/sft/run-kimi-k3.1-pro-sft-fsdp-turbo-1024xnpu.sh) once on the Ray head. Initialize CANN on every host before starting Ray. Check that Python can import `cann_ops_transformer` and `cann_ops_nn`. Configure the HCCL and Gloo network interfaces for the cluster.
+Launch the [512-card launcher](../../scripts/training/sft/run-kimi-k3.1-pro-sft-fsdp-turbo-512xnpu.sh) once on the Ray head. Initialize CANN on every host before starting Ray. Check that Python can import `cann_ops_transformer` and `cann_ops_nn`. Configure the HCCL and Gloo network interfaces for the cluster.
 
 Set `MASTER_ADDR` to the Ray head IP. Mount the source trees, checkpoint and data at identical absolute paths on all workers.
 
@@ -34,7 +34,7 @@ The default invocation submits to an existing Ray cluster. It never starts or st
 
 ```bash
 export MASTER_ADDR HF_CHECKPOINT DATA_PATH
-script=scripts/training/sft/run-kimi-k3.1-pro-sft-fsdp-turbo-1024xnpu.sh
+script=scripts/training/sft/run-kimi-k3.1-pro-sft-fsdp-turbo-512xnpu.sh
 DRY_RUN=1 bash "$script"
 bash "$script"  # Eight updates by default
 ```

@@ -13,7 +13,7 @@ import pytest
 def launch(tmp_path):
     # Copy the real launcher but isolate it from the entrypoint that stops local processes.
     root = Path(__file__).resolve().parents[3]
-    script = Path("scripts/training/sft/run-kimi-k3.1-pro-sft-fsdp-turbo-1024xnpu.sh")
+    script = Path("scripts/training/sft/run-kimi-k3.1-pro-sft-fsdp-turbo-512xnpu.sh")
     for path in (script, Path("configs/turbo_config/kimi_k31_pro.yaml")):
         (tmp_path / path).parent.mkdir(parents=True)
         shutil.copy(root / path, tmp_path / path)

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 # Kimi K3.1 Pro full SFT on an existing Ray head or dedicated hosts.
-# 64 hosts x 8 physical 910C devices x 2 logical NPUs = 1024 ranks.
+# 64 hosts x 8 physical 910C cards = 512 cards. Two dies per card give 1024 ranks.
 # See the image and Ray requirements in configs/turbo_config/kimi_k31_pro.md.
 set -eo pipefail
 
