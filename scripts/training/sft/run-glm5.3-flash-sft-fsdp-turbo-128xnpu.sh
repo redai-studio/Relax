@@ -19,7 +19,7 @@ MINDSPEED="${MINDSPEED:-/root/MindSpeed}"
 : "${DATA_PATH:?Set DATA_PATH to an OpenSearch-VL JSONL or Parquet file}"
 
 GLOBAL_BATCH_SIZE="${GLOBAL_BATCH_SIZE:-128}"
-OPENSEARCH_TOOL_TEMPLATE="${OPENSEARCH_TOOL_TEMPLATE:-1}"
+OPENSEARCH_TOOL_TEMPLATE="${OPENSEARCH_TOOL_TEMPLATE:-0}"
 SFT_LOGITS_CHUNK_SIZE="${SFT_LOGITS_CHUNK_SIZE-1024}"
 DATA_PAD_SIZE_MULTIPLIER="${DATA_PAD_SIZE_MULTIPLIER-2048}"
 
@@ -31,7 +31,11 @@ if [[ -n "${CHAT_KWARGS_FILE:-}" ]]; then
     CHAT_TEMPLATE_KWARGS="$(cat "$CHAT_KWARGS_FILE")"
 elif [[ -n "${APPLY_CHAT_TEMPLATE_KWARGS:-}" ]]; then
     CHAT_TEMPLATE_KWARGS="$APPLY_CHAT_TEMPLATE_KWARGS"
-elif [[ "$OPENSEARCH_TOOL_TEMPLATE" == 1 && -r "$HF_CHECKPOINT/chat_template.jinja" ]]; then
+elif [[ "$OPENSEARCH_TOOL_TEMPLATE" == 1 ]]; then
+    if [[ ! -r "$HF_CHECKPOINT/chat_template.jinja" ]]; then
+        echo "OPENSEARCH_TOOL_TEMPLATE=1 requires readable $HF_CHECKPOINT/chat_template.jinja" >&2
+        exit 1
+    fi
     CHAT_TEMPLATE_KWARGS=$(python3 - "$HF_CHECKPOINT" <<'PY'
 import json
 import sys
@@ -91,11 +95,9 @@ if [[ "${DRY_RUN:-0}" == 1 ]]; then
 fi
 
 if [[ -r /usr/local/Ascend/ascend-toolkit/set_env.sh ]]; then
-    # shellcheck disable=SC1091
     source /usr/local/Ascend/ascend-toolkit/set_env.sh
 fi
 if [[ -r /usr/local/Ascend/nnal/atb/set_env.sh ]]; then
-    # shellcheck disable=SC1091
     source /usr/local/Ascend/nnal/atb/set_env.sh
 fi
 
@@ -117,7 +119,7 @@ export CPU_AFFINITY_CONF="${CPU_AFFINITY_CONF:-2}"
 export MULTI_STREAM_MEMORY_REUSE="${MULTI_STREAM_MEMORY_REUSE:-1}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}" MKL_NUM_THREADS="${MKL_NUM_THREADS:-8}"
 export FSDPTURBO_ROOT MEGATRON MEGATRON_BRIDGE_SRC MINDSPEED
-PYTHONPATH=$(python3 - <<'PY'
+BASE_PYTHONPATH=$(python3 - <<'PY'
 import os
 
 parts = []
@@ -128,6 +130,19 @@ for candidate in (
     os.environ.get("MEGATRON_BRIDGE_SRC", ""),
     os.environ.get("MINDSPEED", ""),
     os.environ.get("MEGATRON", ""),
+):
+    if candidate and candidate not in parts:
+        parts.append(candidate)
+print(":".join(parts))
+PY
+)
+export BASE_PYTHONPATH
+PYTHONPATH=$(python3 - <<'PY'
+import os
+
+parts = []
+for candidate in (
+    *os.environ["BASE_PYTHONPATH"].split(":"),
     *os.environ.get("PYTHONPATH", "").split(":"),
 ):
     if candidate and candidate not in parts:
@@ -138,11 +153,15 @@ PY
 export PYTHONPATH
 
 WORLD_SIZE="$TOTAL_DEVICES" python3 - "$TURBO_CONFIG" <<'PY'
+import importlib
 import sys
 
-import torch_npu  # noqa: F401
-from fsdp_turbo.models.glm5_next.modeling_glm5_next import Glm5NextForConditionalGeneration  # noqa: F401
-from megatron.training.arguments import parse_args as _megatron_parse_args  # noqa: F401
+for module_name in (
+    "torch_npu",
+    "fsdp_turbo.models.glm5_next.modeling_glm5_next",
+    "megatron.training.arguments",
+):
+    importlib.import_module(module_name)
 from relax.backends.fsdp_turbo.turbo_config_utils import load_turbo_config
 
 load_turbo_config(sys.argv[1])
@@ -168,12 +187,7 @@ runtime = json.loads(os.environ.get("RUNTIME_ENV_JSON", "{}"))
 env = runtime.setdefault("env_vars", {})
 merged_parts = []
 for p in (
-    os.environ["RELAX_ROOT"],
-    os.environ.get("FSDPTURBO_ROOT", ""),
-    "/usr/local/Ascend/ascend-toolkit/latest/python/site-packages",
-    os.environ.get("MEGATRON_BRIDGE_SRC", ""),
-    os.environ.get("MINDSPEED", ""),
-    os.environ.get("MEGATRON", ""),
+    *os.environ["BASE_PYTHONPATH"].split(":"),
     *env.get("PYTHONPATH", "").split(":"),
     *os.environ.get("PYTHONPATH", "").split(":"),
 ):

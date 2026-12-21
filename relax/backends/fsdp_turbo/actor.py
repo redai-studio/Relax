@@ -38,6 +38,8 @@ from relax.backends.fsdp_turbo.model_utils import (
     sft_microbatch_nll_stats,
     sft_step_supervised_tokens,
 )
+from relax.backends.fsdp_turbo.optimizer import build_megatron_decay_param_groups
+from relax.backends.fsdp_turbo.sft_options import get_sft_model_options
 from relax.backends.fsdp_turbo.train_offload import HostBackups, model_storages, optimizer_storages
 from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_dp_size, load_turbo_config, validate_turbo_config
 from relax.backends.fsdp_turbo.weight_update import FSDPTurboUpdateWeight
@@ -160,7 +162,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         self.tokenizer = AutoTokenizer.from_pretrained(args.hf_checkpoint, trust_remote_code=True)
 
         self.turbo = build_turbo_model(args, turbo_config, self.hf_config)
-        self._glm5_next_sft = bool(getattr(self.turbo.model, "_relax_glm5_next_sft", False))
+        self._sft_options = get_sft_model_options(self.turbo.model)
         self._has_trainable_visual = any(
             param.requires_grad and "visual" in name.split(".") for name, param in self.turbo.named_parameters()
         )
@@ -190,8 +192,8 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             if mtp_depth > 0
             else None
         )
-        # GLM-5.3-Flash uses FSDPTurbo's memory.recompute plan rather than the HF checkpointing hook.
-        if not self._glm5_next_sft and hasattr(self.turbo.model, "gradient_checkpointing_enable"):
+        # Enable HF activation checkpointing unless the model builder relies on FSDPTurbo's own recompute plan.
+        if self._sft_options.enable_hf_checkpointing and hasattr(self.turbo.model, "gradient_checkpointing_enable"):
             self.turbo.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         self._set_train_mode()
         self._phase_offload = (
@@ -270,7 +272,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
 
     def _set_train_mode(self) -> None:
         self.turbo.train()
-        if self._glm5_next_sft and not self._has_trainable_visual:
+        if self._sft_options.frozen_visual_eval and not self._has_trainable_visual:
             visual = getattr(getattr(self.turbo.model, "model", None), "visual", None)
             if visual is not None:
                 visual.eval()
@@ -281,24 +283,24 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         from fsdp_turbo.training.factories import OptimizerFactory, SchedulerFactory
 
         optimizer_config = turbo_config.optimizer
-        from .models.glm5_next import resolve_fsdp_turbo_optimizer_params
         from .performance_config import optimizer_options
 
-        optimizer_params, group_stats = resolve_fsdp_turbo_optimizer_params(
-            self.turbo,
-            is_glm5_next_sft=self._glm5_next_sft,
-            weight_decay=optimizer_config.weight_decay,
-        )
-        if group_stats is not None:
+        if self._sft_options.megatron_weight_decay:
+            optimizer_params, group_stats = build_megatron_decay_param_groups(
+                self.turbo,
+                weight_decay=optimizer_config.weight_decay,
+            )
             logger.info(
-                "[glm5_next] optimizer param groups: "
+                "[fsdp_turbo] Megatron-aligned optimizer param groups: "
                 f"decay={group_stats['decay']} (wd={optimizer_config.weight_decay}) "
                 f"no_decay={group_stats['no_decay']} (wd=0.0) "
                 f"excluded_frozen={group_stats['excluded_frozen']}"
             )
         elif optimizer_config.optimizer_type == "AdamWSwap":
             # AdamWSwap allocates state eagerly, including for frozen CPU embeddings.
-            optimizer_params = [param for param in optimizer_params if param.requires_grad]
+            optimizer_params = [param for param in self.turbo.parameters() if param.requires_grad]
+        else:
+            optimizer_params = self.turbo.parameters()
 
         self.optimizer = OptimizerFactory.create(
             optimizer_config.optimizer_type,

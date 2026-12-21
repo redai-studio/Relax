@@ -18,13 +18,15 @@ from relax.backends.fsdp_turbo.models.glm5_next import (
     adapter as glm5_next_adapter,
 )
 from relax.backends.fsdp_turbo.models.glm5_next import (
-    build_glm5_next_optimizer_param_groups,
+    ensure_glm5_kda_backend,
     is_glm5_next,
-    is_glm5_next_no_decay_param,
     load_glm5_next_shards,
     normalize_glm5_next_layer_types,
-    resolve_fsdp_turbo_optimizer_params,
+    resolve_glm5_ce_chunk_rows,
+    unwrap_local_and_global_slices,
 )
+from relax.backends.fsdp_turbo.optimizer import build_megatron_decay_param_groups, is_megatron_no_decay_param
+from relax.backends.fsdp_turbo.sft_options import SFTModelOptions, get_sft_model_options, set_sft_model_options
 
 
 def test_is_glm5_next_and_layer_type_normalization() -> None:
@@ -39,6 +41,8 @@ def test_is_glm5_next_and_layer_type_normalization() -> None:
         "deepseek_sparse_attention",
         "deepseek_sparse_attention",
     ]
+    with pytest.raises(ValueError, match="Unsupported GLM-5.3-Flash layer_types"):
+        normalize_glm5_next_layer_types(["linear_attention", "unknown_attention"])
 
 
 class _Glm5NextStub(nn.Module):
@@ -59,8 +63,10 @@ class _Glm5NextStub(nn.Module):
             lm_head=self.lm_head,
             model=SimpleNamespace(visual=visual),
             config=SimpleNamespace(text_config=SimpleNamespace(eos_token_id=0)),
-            _relax_glm5_next_sft=True,
-            _relax_visual_dtype=torch.bfloat16,
+        )
+        set_sft_model_options(
+            self.model,
+            SFTModelOptions(use_supervised_projection=True, visual_dtype=torch.bfloat16),
         )
 
     def forward(self, input_ids, attention_mask, pixel_values=None, image_grid_thw=None, **kwargs):
@@ -103,8 +109,23 @@ def test_glm5_next_sft_projects_only_supervised_tokens_and_casts_pixels() -> Non
     nll, count = sft_microbatch_nll_stats(model, batch, [0], cpu)
     assert nll == pytest.approx(float(expected))
     assert count == 1
-    # Forward pre-hook must be removed after the call.
+    # Forward pre-hook must be removed after the call, including on forward failure.
     assert model.lm_head(torch.ones(1, 5, 1)).shape == (1, 5, 2)
+
+    orig_forward = model.forward
+
+    def _boom(*_a, **_k):
+        raise RuntimeError("boom during forward")
+
+    model.forward = _boom
+    with pytest.raises(RuntimeError, match="boom during forward"):
+        sft_microbatch_loss(model, batch, [0], cpu, 1, per_token_loss=True, step_token_count=2)
+    assert model.lm_head(torch.ones(1, 5, 1)).shape == (1, 5, 2)
+
+    model.forward = lambda input_ids, attention_mask, **_k: SimpleNamespace(logits=torch.zeros(1, 1, 2))
+    with pytest.raises(RuntimeError, match="lm_head pre-hook to execute once"):
+        sft_microbatch_loss(model, batch, [0], cpu, 1, per_token_loss=True, step_token_count=2)
+    model.forward = orig_forward
 
 
 def test_glm5_next_sft_supports_multibatch_right_padding_and_chunked_ce(monkeypatch) -> None:
@@ -119,13 +140,17 @@ def test_glm5_next_sft_supports_multibatch_right_padding_and_chunked_ce(monkeypa
     loss, _ = sft_microbatch_loss(model, batch, [0, 1], cpu, 2, per_token_loss=True, step_token_count=4)
     # Row 0 (len 4): hidden values [0, 1, 2, 3], supervised pos 0->tok 1, pos 2->tok 1
     # Row 1 (len 3, padded to 4): hidden values [4, 5, 6, 7], supervised pos 0->tok 0, pos 1->tok 1
-    logits_expected = torch.tensor([[0.0, 0.0], [0.0, 2.0], [0.0, 4.0], [0.0, 5.0]])
+    ref_weight = model.lm_head.weight.detach().clone().requires_grad_(True)
+    ref_hidden = torch.tensor([[0.0], [2.0], [4.0], [5.0]])
     targets_expected = torch.tensor([1, 1, 0, 1])
-    expected_nll = F.cross_entropy(logits_expected, targets_expected, reduction="sum")
+    expected_nll = F.cross_entropy(F.linear(ref_hidden, ref_weight), targets_expected, reduction="sum")
     torch.testing.assert_close(loss, expected_nll / 4)
+    loss.backward()
+    (expected_nll / 4).backward()
+    torch.testing.assert_close(model.lm_head.weight.grad, ref_weight.grad)
     assert model.head_input_shapes[-1] == (1, 4, 2)
     nll, count = sft_microbatch_nll_stats(model, batch, [0, 1], cpu)
-    assert nll == pytest.approx(float(expected_nll))
+    assert nll == pytest.approx(float(expected_nll.item()))
     assert count == 4
 
 
@@ -329,12 +354,12 @@ def test_glm5_next_loads_expert_and_efsdp_shards(tmp_path: Path) -> None:
 
 
 def test_glm5_next_optimizer_param_groups_matches_megatron_semantics() -> None:
-    assert is_glm5_next_no_decay_param("layers.0.input_layernorm.weight", (4096,))
-    assert is_glm5_next_no_decay_param("layers.0.self_attn.forget_gate.A_log", (64,))
-    assert is_glm5_next_no_decay_param("layers.0.self_attn.indexer.k_norm.bias", (128,))
-    assert is_glm5_next_no_decay_param("layers.0.custom.bias", (2, 4))
-    assert not is_glm5_next_no_decay_param("layers.0.mlp.gate.weight", (288, 4096))
-    assert not is_glm5_next_no_decay_param("layers.0.mlp.experts.gate_up_proj", (288, 4096, 4096))
+    assert is_megatron_no_decay_param("layers.0.input_layernorm.weight", (4096,))
+    assert is_megatron_no_decay_param("layers.0.self_attn.forget_gate.A_log", (64,))
+    assert is_megatron_no_decay_param("layers.0.self_attn.indexer.k_norm.bias", (128,))
+    assert is_megatron_no_decay_param("layers.0.custom.bias", (2, 4))
+    assert not is_megatron_no_decay_param("layers.0.mlp.gate.weight", (288, 4096))
+    assert not is_megatron_no_decay_param("layers.0.mlp.experts.gate_up_proj", (288, 4096, 4096))
 
     inner = nn.Module()
     inner.visual = nn.Module()
@@ -363,7 +388,7 @@ def test_glm5_next_optimizer_param_groups_matches_megatron_semantics() -> None:
 
     turbo_wrapper = nn.Module()
     turbo_wrapper.model = inner
-    groups, stats = build_glm5_next_optimizer_param_groups(turbo_wrapper, weight_decay=0.01)
+    groups, stats = build_megatron_decay_param_groups(turbo_wrapper, weight_decay=0.01)
 
     assert stats == {"decay": 3, "no_decay": 3, "excluded_frozen": 2}
     assert len(groups) == 2
@@ -378,8 +403,8 @@ def test_glm5_next_optimizer_param_groups_matches_megatron_semantics() -> None:
 
 
 def test_glm5_next_optimizer_dispatch_and_adamw_weight_decay_step() -> None:
-    """Verify GLM-5.3-Flash AdamW grouping and decoupled decay without optional
-    runtime deps."""
+    """Verify Megatron-aligned AdamW grouping and decoupled decay without
+    optional runtime deps."""
 
     def _make_turbo() -> tuple[nn.Module, nn.Module]:
         inner = nn.Module()
@@ -393,14 +418,10 @@ def test_glm5_next_optimizer_dispatch_and_adamw_weight_decay_step() -> None:
         turbo.model = inner
         return turbo, inner
 
-    # Non-GLM models keep the default single-group turbo.parameters() behavior.
+    # Default SFTModelOptions leaves megatron_weight_decay disabled so non-GLM models keep single-group AdamW.
     default_turbo, default_inner = _make_turbo()
-    default_params, default_stats = resolve_fsdp_turbo_optimizer_params(
-        default_turbo, is_glm5_next_sft=False, weight_decay=0.01
-    )
-    assert default_stats is None
-    assert not isinstance(default_params, list)
-    default_opt = torch.optim.AdamW(default_params, lr=0.1, weight_decay=0.01)
+    assert get_sft_model_options(default_turbo).megatron_weight_decay is False
+    default_opt = torch.optim.AdamW(default_turbo.parameters(), lr=0.1, weight_decay=0.01)
     assert len(default_opt.param_groups) == 1
     for p in (default_inner.ln, default_inner.proj.weight, default_inner.proj.bias):
         p.grad = torch.zeros_like(p)
@@ -410,9 +431,9 @@ def test_glm5_next_optimizer_dispatch_and_adamw_weight_decay_step() -> None:
     assert torch.allclose(default_inner.proj.bias, torch.full_like(default_inner.proj.bias, 2.0 * (1.0 - 0.1 * 0.01)))
     assert torch.equal(default_inner.frozen, torch.full_like(default_inner.frozen, 3.0))
 
-    # GLM-5.3-Flash SFT splits into decay (wd=0.01) + no-decay (wd=0.0) and excludes frozen params.
+    # Megatron-aligned grouping splits into decay (wd=0.01) + no-decay (wd=0.0) and excludes frozen params.
     glm_turbo, glm_inner = _make_turbo()
-    glm_groups, glm_stats = resolve_fsdp_turbo_optimizer_params(glm_turbo, is_glm5_next_sft=True, weight_decay=0.01)
+    glm_groups, glm_stats = build_megatron_decay_param_groups(glm_turbo, weight_decay=0.01)
     assert glm_stats == {"decay": 1, "no_decay": 2, "excluded_frozen": 1}
     assert isinstance(glm_groups, list) and len(glm_groups) == 2
     glm_opt = torch.optim.AdamW(glm_groups, lr=0.1, weight_decay=0.01)
@@ -480,7 +501,7 @@ def test_actor_init_optimizer_only_groups_glm5_next(monkeypatch) -> None:
 
     def _make_actor(is_glm5: bool):
         actor = object.__new__(FSDPTurboTrainRayActor)
-        actor._glm5_next_sft = is_glm5
+        actor._sft_options = SFTModelOptions(megatron_weight_decay=is_glm5)
         inner = nn.Module()
         inner.ln = nn.Parameter(torch.ones(4), requires_grad=True)
         inner.weight = nn.Parameter(torch.ones(4, 4), requires_grad=True)
@@ -545,18 +566,26 @@ def test_actor_init_optimizer_only_groups_glm5_next(monkeypatch) -> None:
 
 def test_glm5_next_ce_chunk_size_matches_full_ce(monkeypatch) -> None:
     from relax.backends.fsdp_turbo import model_utils
-    from relax.backends.fsdp_turbo.models.glm5_next import resolve_glm5_ce_chunk_rows
 
     # Parser defaults sft_logits_chunk_size=1024 even when omitted; keep 4096 unless opted in.
     assert resolve_glm5_ce_chunk_rows(SimpleNamespace(sft_chunked_logits=False, sft_logits_chunk_size=1024)) == 4096
     assert resolve_glm5_ce_chunk_rows(SimpleNamespace(sft_chunked_logits=True, sft_logits_chunk_size=1024)) == 1024
+    for bad in (0, -4):
+        with pytest.raises(ValueError, match="must be positive"):
+            resolve_glm5_ce_chunk_rows(SimpleNamespace(sft_chunked_logits=True, sft_logits_chunk_size=bad))
 
     torch.manual_seed(7)
     stub_full = _Glm5NextStub(hidden_dim=4, vocab_size=11)
     stub_chunk = _Glm5NextStub(hidden_dim=4, vocab_size=11)
     stub_chunk.lm_head.weight.data.copy_(stub_full.lm_head.weight.data)
-    stub_full.model._relax_sft_logits_chunk_size = 4096
-    stub_chunk.model._relax_sft_logits_chunk_size = 3
+    set_sft_model_options(
+        stub_full.model,
+        SFTModelOptions(use_supervised_projection=True, ce_chunk_rows=4096, visual_dtype=torch.bfloat16),
+    )
+    set_sft_model_options(
+        stub_chunk.model,
+        SFTModelOptions(use_supervised_projection=True, ce_chunk_rows=3, visual_dtype=torch.bfloat16),
+    )
 
     real_ce = model_utils._fp32_token_cross_entropy
     seen_chunks: list[int] = []
@@ -576,9 +605,19 @@ def test_glm5_next_ce_chunk_size_matches_full_ce(monkeypatch) -> None:
     seen_chunks.clear()
     loss_chunk, _ = sft_microbatch_loss(stub_chunk, rollout_data, [0], torch.device("cpu"), num_local_samples=1)
     assert seen_chunks == [3, 3, 3]
-    assert torch.allclose(loss_full, loss_chunk, atol=1e-6, rtol=1e-6)
+
+    ref_weight = stub_full.lm_head.weight.detach().clone().requires_grad_(True)
+    ref_hidden = torch.arange(9, dtype=torch.float32).reshape(9, 1).expand(9, 4)
+    ref_targets = torch.tensor([2, 3, 4, 5, 6, 7, 8, 9, 10], dtype=torch.long)
+    ref_loss = F.cross_entropy(F.linear(ref_hidden, ref_weight), ref_targets, reduction="mean")
+
+    torch.testing.assert_close(loss_full, ref_loss, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(loss_chunk, ref_loss, atol=1e-6, rtol=1e-6)
+    loss_full.backward()
     loss_chunk.backward()
-    assert stub_chunk.lm_head.weight.grad is not None
+    ref_loss.backward()
+    torch.testing.assert_close(stub_full.lm_head.weight.grad, ref_weight.grad, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(stub_chunk.lm_head.weight.grad, ref_weight.grad, atol=1e-6, rtol=1e-6)
 
 
 def test_glm5_next_loader_ignores_unused_mtp_draft_keys(tmp_path: Path) -> None:
@@ -637,17 +676,27 @@ def test_glm5_next_128die_config_and_build_guards(monkeypatch, tmp_path: Path) -
             self.model.visual.proj = nn.Linear(2, 2, bias=False)
             self.model.language_model = nn.Module()
 
-    state: dict[str, Any] = {"ckpt_layers": 45, "swap_manager": object()}
+    class _ValidSwapManager:
+        def step_end(self) -> None:
+            return None
+
+    state: dict[str, Any] = {"ckpt_layers": 45, "swap_manager": _ValidSwapManager(), "layer_types": None}
 
     class _FakeGlm5Config:
         @classmethod
         def from_pretrained(cls, _path: str):
+            layers = state["ckpt_layers"]
+            layer_types = (
+                list(state["layer_types"])
+                if state["layer_types"] is not None
+                else ["linear_attention" if i % 4 else "full_attention" for i in range(layers)]
+            )
             text_cfg = SimpleNamespace(
-                num_hidden_layers=state["ckpt_layers"],
+                num_hidden_layers=layers,
                 n_routed_experts=288,
                 moe_intermediate_size=2048,
                 hidden_size=4096,
-                layer_types=["linear_attention", "full_attention"],
+                layer_types=layer_types,
                 num_nextn_predict_layers=1,
                 index_share_for_mtp_iteration=True,
                 output_router_logits=True,
@@ -724,15 +773,31 @@ def test_glm5_next_128die_config_and_build_guards(monkeypatch, tmp_path: Path) -
     with pytest.raises(ValueError, match="Expert FSDP 3 must divide"):
         build_glm5_next_turbo(args, _make_cfg(ep=16, efsdp=3), torch.float32)
 
+    state["layer_types"] = ["linear_attention", "full_attention"]
+    with pytest.raises(ValueError, match="layer_types length"):
+        build_glm5_next_turbo(args, _make_cfg(num_layers=45, ep=16, efsdp=8, swap_inputs=True), torch.float32)
+    state["layer_types"] = None
+
     state["swap_manager"] = None
-    with pytest.raises(RuntimeError, match="turbo.swap_manager was not initialized"):
+    with pytest.raises(RuntimeError, match="turbo.swap_manager with step_end"):
         build_glm5_next_turbo(args, _make_cfg(swap_inputs=True), torch.float32)
 
     state["swap_manager"] = object()
+    with pytest.raises(RuntimeError, match="turbo.swap_manager with step_end"):
+        build_glm5_next_turbo(args, _make_cfg(swap_inputs=True), torch.float32)
+
+    state["swap_manager"] = _ValidSwapManager()
     valid_cfg = _make_cfg(num_layers=45, ep=16, efsdp=8, swap_inputs=True)
     turbo = build_glm5_next_turbo(args, valid_cfg, torch.float32)
-    assert turbo.model._relax_glm5_next_sft is True
-    assert turbo.model._relax_sft_logits_chunk_size == 1024
+    sft_opts = get_sft_model_options(turbo.model)
+    assert sft_opts == SFTModelOptions(
+        enable_hf_checkpointing=False,
+        frozen_visual_eval=True,
+        megatron_weight_decay=True,
+        use_supervised_projection=True,
+        ce_chunk_rows=1024,
+        visual_dtype=torch.bfloat16,
+    )
     assert "model.visual" in valid_cfg.distributed.fsdp_plan.ignored_modules
     assert not turbo.model.model.visual.proj.weight.requires_grad
     assert turbo.model.lm_head.weight.requires_grad
@@ -788,16 +853,33 @@ def _worker_ep_efsdp_8rank(rank: int, world_size: int, store_uri: str, ckpt_dir:
         efsdp_rank = rank // ep
         e_chunk = 8 // ep
         r_chunk = 8 // efsdp
+        d_chunk = 16 // world_size
+        exp_dense = full_dense[rank * d_chunk : (rank + 1) * d_chunk]
+        exp_bias = full_bias[rank * d_chunk : (rank + 1) * d_chunk]
         exp_gate = full_gate[
             ep_rank * e_chunk : (ep_rank + 1) * e_chunk,
             efsdp_rank * r_chunk : (efsdp_rank + 1) * r_chunk,
             :,
         ]
+        exp_down = full_down[
+            ep_rank * e_chunk : (ep_rank + 1) * e_chunk,
+            efsdp_rank * r_chunk : (efsdp_rank + 1) * r_chunk,
+            :,
+        ]
+        assert torch.equal(layer.dense_proj.to_local(), exp_dense)
+        assert torch.equal(layer.dense_bias.to_local(), exp_bias)
         assert torch.equal(layer.mlp.experts.gate_up_proj.to_local(), exp_gate)
+        assert torch.equal(layer.mlp.experts.down_proj.to_local(), exp_down)
 
-        groups, stats = build_glm5_next_optimizer_param_groups(layer, weight_decay=0.01)
+        groups, stats = build_megatron_decay_param_groups(layer, weight_decay=0.01)
         assert stats == {"decay": 3, "no_decay": 1, "excluded_frozen": 0}
         assert len(groups) == 2
+        assert {id(p) for p in groups[0]["params"]} == {
+            id(layer.dense_proj),
+            id(layer.mlp.experts.gate_up_proj),
+            id(layer.mlp.experts.down_proj),
+        }
+        assert {id(p) for p in groups[1]["params"]} == {id(layer.dense_bias)}
     finally:
         dist.destroy_process_group()
 
@@ -862,6 +944,13 @@ def test_actor_train_step_calls_swap_manager_step_end(monkeypatch) -> None:
         def zero_grad(self) -> None:
             self.zeros += 1
 
+    class _FakeScheduler:
+        def __init__(self) -> None:
+            self.steps = 0
+
+        def step(self) -> None:
+            self.steps += 1
+
     clip_mod = types.ModuleType("fsdp_turbo.training.clip_grads")
     clip_mod.clip_grad_norm = lambda *a, **k: torch.tensor(1.0)
     for mod_name in ("fsdp_turbo", "fsdp_turbo.training"):
@@ -898,12 +987,12 @@ def test_actor_train_step_calls_swap_manager_step_end(monkeypatch) -> None:
         actor._phase_offload = False
         actor.rollout_manager = None
         actor._log_rollout_and_perf = lambda *a, **k: None
-        actor._glm5_next_sft = False
+        actor._sft_options = SFTModelOptions()
         actor._aligned_microbatches = lambda lengths, max_t: [[0]]
         actor._mean_data_count = lambda count, dev: float(count)
         actor._train_sft = lambda *a, _s=skip_step, **k: ({"loss": 1.0}, _s)
         actor.optimizer = _FakeOpt()
-        actor.lr_scheduler = None
+        actor.lr_scheduler = _FakeScheduler()
         sm = _FakeSwapManager() if with_sm else None
         actor.turbo = SimpleNamespace(
             swap_manager=sm,
@@ -914,4 +1003,235 @@ def test_actor_train_step_calls_swap_manager_step_end(monkeypatch) -> None:
             assert sm.calls == 1
         expect_step = (not skip_step) and (clip_val == 1.0)
         assert actor.optimizer.steps == (1 if expect_step else 0)
+        assert actor.lr_scheduler.steps == (1 if expect_step else 0)
         assert actor.optimizer.zeros == 1
+
+
+def test_glm5_next_kda_backend_idempotent_fallback_and_arg_forwarding(monkeypatch) -> None:
+    import importlib.util
+    import sys
+    import types
+
+    calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+
+    def _make_kernel(name: str):
+        def _kernel(q, k, v, g, beta, scale=None, **kwargs):
+            calls.append((name, (q, k, v, g, beta, scale), dict(kwargs)))
+            return (name, scale, kwargs)
+
+        return _kernel
+
+    for mod_name in list(sys.modules):
+        if mod_name.startswith(("triton_ascend_kernels", "fsdp_turbo.ops.npu", "fla", "fla_npu")):
+            monkeypatch.delitem(sys.modules, mod_name, raising=False)
+
+    orig_find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, *a, **k: None if name == "triton_ascend_kernels" else orig_find_spec(name, *a, **k),
+    )
+
+    for pkg_name in (
+        "fla",
+        "fla.ops",
+        "fla.ops.kda",
+        "fla.ops.kda.chunk",
+        "fla.ops.kda.gate",
+        "fla.ops.kda.wy_fast",
+        "fla.ops.utils",
+        "fsdp_turbo",
+        "fsdp_turbo.ops",
+        "fsdp_turbo.ops.npu",
+    ):
+        monkeypatch.setitem(sys.modules, pkg_name, types.ModuleType(pkg_name))
+    sys.modules["fla.ops.kda"].chunk_kda = _make_kernel("fla")
+
+    npu_kda_mod = types.ModuleType("fsdp_turbo.ops.npu.chunk_kda")
+    npu_kda_mod._chunk_kda_impl = None
+    npu_kda_mod._CHUNK_KDA_BACKEND = None
+    ascendc_mod = types.ModuleType("fsdp_turbo.ops.npu.chunk_kda_ascendc")
+    ascendc_mod.chunk_kda_ascendc = _make_kernel("ascendc")
+    monkeypatch.setitem(sys.modules, "fsdp_turbo.ops.npu.chunk_kda", npu_kda_mod)
+    monkeypatch.setitem(sys.modules, "fsdp_turbo.ops.npu.chunk_kda_ascendc", ascendc_mod)
+    monkeypatch.setitem(sys.modules, "fla_npu", types.ModuleType("fla_npu"))
+
+    # Repeated calls must be idempotent and never raise `triton_ascend_kernels.__spec__ is None`.
+    assert ensure_glm5_kda_backend(prefer_ascendc=True) == "ascendc"
+    assert ensure_glm5_kda_backend(prefer_ascendc=True) == "ascendc"
+    assert sys.modules["triton_ascend_kernels"].__spec__ is not None
+
+    # Forwarding a 6th positional arg and bf16 A_log/dt_bias + skip_recompute must work cleanly.
+    res = npu_kda_mod._chunk_kda_impl(
+        "q",
+        "k",
+        "v",
+        "g",
+        "beta",
+        0.5,
+        skip_recompute=True,
+        A_log=torch.ones(2, dtype=torch.bfloat16),
+        dt_bias=torch.ones(2, dtype=torch.bfloat16),
+    )
+    assert res[0] == "ascendc" and res[1] == 0.5
+    assert res[2]["disable_recompute"] is True
+    assert res[2]["A_log"].dtype == torch.float32
+    assert res[2]["dt_bias"].dtype == torch.float32
+
+    # Missing fla_npu (ImportError) falls back to FLA Triton; wrapper accepts explicit disable_recompute kwarg.
+    monkeypatch.delitem(sys.modules, "fla_npu", raising=False)
+    monkeypatch.setattr(npu_kda_mod, "_relax_glm5_kda_backend", None, raising=False)
+    orig_import = importlib.import_module
+
+    def _missing_fla_npu(name: str, *a, **k):
+        if name == "fla_npu":
+            raise ModuleNotFoundError("No module named 'fla_npu'")
+        return orig_import(name, *a, **k)
+
+    monkeypatch.setattr(importlib, "import_module", _missing_fla_npu)
+    assert ensure_glm5_kda_backend(prefer_ascendc=True) == "fla_triton_ascend"
+    fla_res = npu_kda_mod._chunk_kda_impl(
+        "q", "k", "v", "g", "beta", 0.25, disable_recompute=True, skip_recompute=True
+    )
+    assert fla_res[0] == "fla" and fla_res[1] == 0.25 and fla_res[2]["disable_recompute"] is True
+
+    # Non-ImportError failures must propagate and roll back synthetic sys.modules aliases.
+    for mod_name in list(sys.modules):
+        if mod_name.startswith("triton_ascend_kernels"):
+            monkeypatch.delitem(sys.modules, mod_name, raising=False)
+    monkeypatch.setattr(npu_kda_mod, "_relax_glm5_kda_backend", None, raising=False)
+
+    def _broken_abi(name: str, *a, **k):
+        if name == "fla_npu":
+            raise RuntimeError("broken ABI")
+        return orig_import(name, *a, **k)
+
+    monkeypatch.setattr(importlib, "import_module", _broken_abi)
+    with pytest.raises(RuntimeError, match="broken ABI"):
+        ensure_glm5_kda_backend(prefer_ascendc=True)
+    assert "triton_ascend_kernels" not in sys.modules
+
+
+def test_glm5_next_loader_rejects_unsupported_placements_and_mismatched_fused_rows(tmp_path: Path) -> None:
+    from torch.distributed.tensor import DTensor, Partial, Shard
+
+    class _FakeStridedShard(Shard):
+        pass
+
+    for bad_placement in (Partial(), _FakeStridedShard(0)):
+
+        class _BadDTensor(DTensor):
+            def __new__(cls):
+                return torch.Tensor._make_subclass(cls, torch.empty(4, 4), require_grad=False)
+
+            def __init__(self) -> None:
+                pass
+
+            @property
+            def placements(self):
+                return (bad_placement,)
+
+            @property
+            def device_mesh(self):
+                return None
+
+            @property
+            def _local_tensor(self):
+                return torch.empty(2, 4)
+
+        with pytest.raises(ValueError, match="Unsupported DTensor placement"):
+            unwrap_local_and_global_slices(_BadDTensor())
+
+    # Mismatched dense gate/up rows (2 + 4 == 6 total, but not equal 3 + 3) must fail fast.
+    dense_model = nn.Module()
+    dense_model.mlp = nn.Module()
+    dense_model.mlp.gate_up_proj = nn.Linear(4, 6, bias=False)
+    bad_dense = {
+        "mlp.gate_proj.weight": torch.ones(2, 4),
+        "mlp.up_proj.weight": torch.ones(4, 4),
+    }
+    dense_dir = tmp_path / "bad_dense"
+    dense_dir.mkdir()
+    save_file(bad_dense, dense_dir / "model.safetensors")
+    with pytest.raises(ValueError, match="Invalid dim-0 size for mlp.gate_proj.weight: 2, expected 3"):
+        load_glm5_next_shards(dense_model, str(dense_dir))
+
+    # Mismatched routed expert gate/up rows must fail fast as well.
+    expert_model = nn.Module()
+    expert_model.mlp = nn.Module()
+    expert_model.mlp.experts = nn.Module()
+    expert_model.mlp.experts.register_parameter("gate_up_proj", nn.Parameter(torch.empty(1, 6, 4)))
+    bad_expert = {
+        "mlp.experts.0.gate_proj.weight": torch.ones(4, 4),
+        "mlp.experts.0.up_proj.weight": torch.ones(2, 4),
+    }
+    expert_dir = tmp_path / "bad_expert"
+    expert_dir.mkdir()
+    save_file(bad_expert, expert_dir / "model.safetensors")
+    with pytest.raises(ValueError, match="Invalid dim-0 size for mlp.experts.0.gate_proj.weight: 4, expected 3"):
+        load_glm5_next_shards(expert_model, str(expert_dir))
+
+
+def test_sft_microbatch_nll_stats_preserves_zero_padding_for_non_glm() -> None:
+    seen_input_ids: list[torch.Tensor] = []
+
+    class _PlainModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.config = SimpleNamespace(eos_token_id=99)
+            self.head = nn.Linear(1, 100, bias=False)
+
+        def forward(self, input_ids, attention_mask, **_kwargs):
+            seen_input_ids.append(input_ids.detach().clone())
+            bsz, seqlen = input_ids.shape
+            logits = self.head(torch.zeros(bsz, seqlen, 1))
+            return SimpleNamespace(logits=logits)
+
+    model = _PlainModel()
+    batch = {
+        "tokens": [torch.tensor([1, 2, 3, 4]), torch.tensor([5, 6])],
+        "total_lengths": [4, 2],
+        "loss_masks": [torch.tensor([0, 1, 1, 1]), torch.tensor([0, 1])],
+    }
+    sft_microbatch_loss(model, batch, [0, 1], torch.device("cpu"), num_local_samples=2)
+    assert seen_input_ids[-1][1, 2:].tolist() == [99, 99]
+
+    sft_microbatch_nll_stats(model, batch, [0, 1], torch.device("cpu"))
+    assert seen_input_ids[-1][1, 2:].tolist() == [0, 0]
+
+
+def test_actor_set_train_mode_respects_frozen_visual_eval_option() -> None:
+    try:
+        from relax.backends.fsdp_turbo.actor import FSDPTurboTrainRayActor
+    except ModuleNotFoundError as exc:
+        top_pkg = (exc.name or "").split(".", 1)[0]
+        if top_pkg in _OPTIONAL_ACTOR_RUNTIME_PKGS:
+            pytest.skip(f"Real actor import requires optional external runtime dependency: {exc.name}")
+        raise
+
+    def _make(frozen_visual_eval: bool, has_trainable_visual: bool):
+        actor = object.__new__(FSDPTurboTrainRayActor)
+        actor._sft_options = SFTModelOptions(frozen_visual_eval=frozen_visual_eval)
+        actor._has_trainable_visual = has_trainable_visual
+        visual = nn.Linear(2, 2)
+        backbone = nn.Module()
+        backbone.visual = visual
+        inner = nn.Module()
+        inner.model = backbone
+        turbo = nn.Module()
+        turbo.model = inner
+        actor.turbo = turbo
+        return actor, visual
+
+    glm_frozen, vis_frozen = _make(frozen_visual_eval=True, has_trainable_visual=False)
+    glm_frozen._set_train_mode()
+    assert glm_frozen.turbo.training is True
+    assert vis_frozen.training is False
+
+    glm_trainable, vis_trainable = _make(frozen_visual_eval=True, has_trainable_visual=True)
+    glm_trainable._set_train_mode()
+    assert vis_trainable.training is True
+
+    plain_frozen, vis_plain = _make(frozen_visual_eval=False, has_trainable_visual=False)
+    plain_frozen._set_train_mode()
+    assert vis_plain.training is True

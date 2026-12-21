@@ -25,6 +25,7 @@ import torch.nn.functional
 
 from relax.backends.fsdp_turbo.models.glm5_next import build_glm5_next_turbo, glm5_next_token_nll, is_glm5_next
 from relax.backends.fsdp_turbo.router_precision import enable_qwen4_router_fp32
+from relax.backends.fsdp_turbo.sft_options import get_sft_model_options
 from relax.engine.sft.runtime import is_sft_mode
 from relax.utils.device import make_current_torch_device
 from relax.utils.env import Envs
@@ -1002,7 +1003,8 @@ def _sft_projection_targets(
     model: torch.nn.Module, input_ids: torch.Tensor, rollout_data: Mapping[str, Any], microbatch: Sequence[int]
 ) -> torch.Tensor | None:
     inner = getattr(model, "model", model)
-    if not getattr(inner, "sft_chunk_rows", 0) and not getattr(inner, "_relax_glm5_next_sft", False):
+    options = get_sft_model_options(inner)
+    if not getattr(inner, "sft_chunk_rows", 0) and not options.use_supervised_projection:
         return None
 
     targets = torch.full_like(input_ids[:, 1:], -100)
@@ -1035,9 +1037,11 @@ def _sft_token_nll(
     microbatch: Sequence[int],
     device: torch.device,
     mtp_loss_scaling: float | None = None,
+    *,
+    pad_with_eos: bool = True,
 ) -> torch.Tensor:
     inner = getattr(model, "model", model)
-    is_glm5_sft = bool(getattr(inner, "_relax_glm5_next_sft", False))
+    options = get_sft_model_options(inner)
     tokens = rollout_data["tokens"]
     total_lengths = rollout_data["total_lengths"]
     mm_kwargs = _collate_multimodal_inputs(
@@ -1048,17 +1052,20 @@ def _sft_token_nll(
     )
 
     eos_token_id = None
-    for candidate in (model, getattr(model, "model", None)):  # unwrap FSDPTurbo
-        config = getattr(candidate, "config", None)
-        for token_config in (getattr(config, "text_config", None), config):
-            eos_token_id = getattr(token_config, "eos_token_id", None)
-            if isinstance(eos_token_id, (list, tuple)):
-                eos_token_id = eos_token_id[0] if eos_token_id else None
+    if pad_with_eos:
+        for candidate in (model, getattr(model, "model", None)):  # unwrap FSDPTurbo
+            config = getattr(candidate, "config", None)
+            for token_config in (getattr(config, "text_config", None), config):
+                eos_token_id = getattr(token_config, "eos_token_id", None)
+                if isinstance(eos_token_id, (list, tuple)):
+                    eos_token_id = eos_token_id[0] if eos_token_id else None
+                if eos_token_id is not None:
+                    break
             if eos_token_id is not None:
                 break
-        if eos_token_id is not None:
-            break
-    input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], device, pad_id_token=eos_token_id)
+        input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], device, pad_id_token=eos_token_id)
+    else:
+        input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], device)
     mtp_labels = None
     mtp_loss_mask = None
     if mtp_loss_scaling:
@@ -1070,7 +1077,7 @@ def _sft_token_nll(
             # Position i supervises token i+1, matching Megatron's full_loss_masks.
             mtp_loss_mask[row, : total_length - 1] = supervised[1:total_length]
     targets = _sft_projection_targets(model, input_ids, rollout_data, microbatch)
-    if is_glm5_sft:
+    if options.use_supervised_projection:
         return glm5_next_token_nll(model, input_ids, attention_mask, targets, mm_kwargs, device)
     return _forward_token_nll(
         model,
@@ -1186,7 +1193,7 @@ def sft_microbatch_nll_stats(
     are already CP-reduced; the actor's later deduplication counts tokens once.
     """
     total_lengths = rollout_data["total_lengths"]
-    token_nll = _sft_token_nll(model, rollout_data, microbatch, device)
+    token_nll = _sft_token_nll(model, rollout_data, microbatch, device, pad_with_eos=False)
 
     ulysses_group, _ulysses_rank, ulysses_size = _ulysses_cp_context()
     nll_sums: list[torch.Tensor] = []

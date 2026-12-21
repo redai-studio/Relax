@@ -1,21 +1,25 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 """GLM-5.3-Flash multimodal SFT on native FSDPTurbo."""
 
-import importlib.util
-import sys
-import types
+import importlib
 from argparse import Namespace
 from collections.abc import Sequence
 from typing import Any
 
 import torch
 
+from relax.backends.fsdp_turbo.sft_options import SFTModelOptions, get_sft_model_options, set_sft_model_options
 from relax.utils.logging_utils import get_logger
+
+from .kda import ensure_glm5_kda_backend
 
 
 logger = get_logger(__name__)
 
 _CE_CHUNK_ROWS = 4096
+_KNOWN_GLM5_LAYER_TYPES = frozenset(
+    {"linear_attention", "full_attention", "indexed_attention", "deepseek_sparse_attention"}
+)
 
 
 def resolve_glm5_ce_chunk_rows(args: Any) -> int:
@@ -28,8 +32,13 @@ def resolve_glm5_ce_chunk_rows(args: Any) -> int:
     """
     if bool(getattr(args, "sft_chunked_logits", False)):
         raw = getattr(args, "sft_logits_chunk_size", None)
-        if raw is not None and int(raw) > 0:
-            return int(raw)
+        if raw is not None:
+            chunk_rows = int(raw)
+            if chunk_rows <= 0:
+                raise ValueError(
+                    f"GLM-5.3-Flash --sft-logits-chunk-size must be positive when --sft-chunked-logits is set, got {raw}"
+                )
+            return chunk_rows
     return _CE_CHUNK_ROWS
 
 
@@ -40,76 +49,13 @@ def is_glm5_next(config: Any) -> bool:
 def normalize_glm5_next_layer_types(layer_types: Sequence[str]) -> list[str]:
     """Map HF full/indexed attention markers to FSDPTurbo's DSA dispatch
     tag."""
+    unknown = [layer_type for layer_type in layer_types if layer_type not in _KNOWN_GLM5_LAYER_TYPES]
+    if unknown:
+        raise ValueError(f"Unsupported GLM-5.3-Flash layer_types: {unknown}")
     return [
         "deepseek_sparse_attention" if layer_type in ("full_attention", "indexed_attention") else layer_type
         for layer_type in layer_types
     ]
-
-
-def ensure_glm5_kda_backend(*, prefer_ascendc: bool = True) -> str:
-    """Bridge FSDPTurbo's NPU KDA dispatch to the image's FLA/AscendC kernels.
-
-    The 910C Torch 2.13 image ships ``fla`` and ``fla_npu`` without the legacy
-    ``triton_ascend_kernels`` package name, causing FSDPTurbo's default import
-    to fall back to eager CPU KDA. Alias the module namespace in-process so
-    AscendC KDA (or Triton FLA fallback) runs without patching the image.
-    Remove this alias once all supported FSDPTurbo ``ops.npu.chunk_kda`` builds
-    import ``fla.ops.kda.*`` directly instead of ``triton_ascend_kernels.*``.
-    """
-    if importlib.util.find_spec("triton_ascend_kernels") is None:
-        import fla.ops.kda.chunk as fla_kda_chunk
-        import fla.ops.kda.gate as fla_kda_gate
-        import fla.ops.kda.wy_fast as fla_kda_wy
-        import fla.ops.utils as fla_ops_utils
-
-        for module_name in (
-            "triton_ascend_kernels",
-            "triton_ascend_kernels.attention",
-            "triton_ascend_kernels.attention.fla",
-            "triton_ascend_kernels.attention.fla.kda",
-        ):
-            sys.modules.setdefault(module_name, types.ModuleType(module_name))
-        sys.modules["triton_ascend_kernels.attention.fla.kda.chunk"] = fla_kda_chunk
-        sys.modules["triton_ascend_kernels.attention.fla.kda.gate"] = fla_kda_gate
-        sys.modules["triton_ascend_kernels.attention.fla.kda.wy_fast"] = fla_kda_wy
-        sys.modules["triton_ascend_kernels.attention.fla.kda.cumsum_kda"] = fla_ops_utils
-
-    import fsdp_turbo.ops.npu.chunk_kda as ft_npu_kda
-
-    if prefer_ascendc:
-        try:
-            import fla_npu  # noqa: F401
-            from fsdp_turbo.ops.npu.chunk_kda_ascendc import chunk_kda_ascendc
-
-            def _ascendc_kda_wrapper(q, k, v, g, beta, *args, **kwargs):
-                skip_recompute = kwargs.pop("skip_recompute", None)
-                if skip_recompute is not None and "disable_recompute" not in kwargs:
-                    kwargs["disable_recompute"] = bool(skip_recompute)
-                if kwargs.get("A_log") is not None and kwargs["A_log"].dtype != torch.float32:
-                    kwargs["A_log"] = kwargs["A_log"].float()
-                if kwargs.get("dt_bias") is not None and kwargs["dt_bias"].dtype != torch.float32:
-                    kwargs["dt_bias"] = kwargs["dt_bias"].float()
-                return chunk_kda_ascendc(q=q, k=k, v=v, g=g, beta=beta, *args, **kwargs)
-
-            ft_npu_kda._chunk_kda_impl = _ascendc_kda_wrapper
-            ft_npu_kda._CHUNK_KDA_BACKEND = "ascendc"
-            return "ascendc"
-        except Exception as exc:  # noqa: BLE001 - fall back to FLA Triton kernel if AscendC is absent
-            logger.warning(f"[glm5_next] AscendC chunk_kda unavailable ({exc}); falling back to FLA Triton KDA")
-
-    from fla.ops.kda import chunk_kda as fla_chunk_kda
-
-    def _fla_kda_wrapper(q, k, v, g, beta, *args, **kwargs):
-        kwargs.pop("skip_recompute", None)
-        if kwargs.get("A_log") is not None and kwargs["A_log"].dtype != torch.float32:
-            kwargs["A_log"] = kwargs["A_log"].float()
-        if kwargs.get("dt_bias") is not None and kwargs["dt_bias"].dtype != torch.float32:
-            kwargs["dt_bias"] = kwargs["dt_bias"].float()
-        return fla_chunk_kda(q=q, k=k, v=v, g=g, beta=beta, disable_recompute=False, **kwargs)
-
-    ft_npu_kda._chunk_kda_impl = _fla_kda_wrapper
-    ft_npu_kda._CHUNK_KDA_BACKEND = "fla_triton_ascend"
-    return "fla_triton_ascend"
 
 
 def glm5_next_token_nll(
@@ -121,9 +67,14 @@ def glm5_next_token_nll(
     device: torch.device,
 ) -> torch.Tensor:
     """Run Glm5Next forward while projecting only supervised positions through
-    lm_head."""
+    lm_head.
+
+    Note: All supervised positions in the microbatch are projected in one
+    ``lm_head`` call, then FP32 cross-entropy is chunked by ``ce_chunk_rows``.
+    """
     inner = model.model if hasattr(getattr(model, "model", None), "lm_head") else model
-    visual_dtype = getattr(inner, "_relax_visual_dtype", None)
+    options = get_sft_model_options(inner)
+    visual_dtype = options.visual_dtype
     if visual_dtype is None:
         visual = getattr(getattr(inner, "model", None), "visual", None)
         if visual is not None:
@@ -132,8 +83,8 @@ def glm5_next_token_nll(
                 visual_dtype = first_param.dtype
 
     forward_kwargs: dict[str, Any] = {
-        "input_ids": input_ids.to(device=device),
-        "attention_mask": attention_mask.to(device=device),
+        "input_ids": input_ids if input_ids.device == device else input_ids.to(device=device),
+        "attention_mask": attention_mask if attention_mask.device == device else attention_mask.to(device=device),
         "use_cache": False,
         "return_dict": True,
     }
@@ -142,7 +93,12 @@ def glm5_next_token_nll(
             forward_kwargs[key] = value
             continue
         if key in ("pixel_values", "pixel_values_videos") and visual_dtype is not None:
-            forward_kwargs[key] = value.to(device=device, dtype=visual_dtype)
+            if value.device == device and value.dtype == visual_dtype:
+                forward_kwargs[key] = value
+            else:
+                forward_kwargs[key] = value.to(device=device, dtype=visual_dtype)
+        elif value.device == device:
+            forward_kwargs[key] = value
         else:
             forward_kwargs[key] = value.to(device=device)
 
@@ -152,13 +108,18 @@ def glm5_next_token_nll(
     if has_supervised:
         labels = flat_targets.index_select(0, flat_positions).to(device=device)
         select_positions = flat_positions.to(device=device)
+        expected_projected = int(flat_positions.numel())
     else:
         labels = None
         select_positions = None
+        expected_projected = 1
 
     expected_shape = tuple(input_ids.shape)
+    hook_calls = 0
 
     def select_hidden(_module: torch.nn.Module, inputs: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor]:
+        nonlocal hook_calls
+        hook_calls += 1
         hidden = inputs[0]
         if tuple(hidden.shape[:2]) != expected_shape:
             raise ValueError(
@@ -176,100 +137,39 @@ def glm5_next_token_nll(
     finally:
         handle.remove()
 
+    if hook_calls != 1:
+        raise RuntimeError(f"Expected GLM-5.3-Flash lm_head pre-hook to execute once per forward, got {hook_calls}")
+    if tuple(logits.shape[:2]) != (1, expected_projected):
+        raise ValueError(
+            f"Unexpected GLM-5.3-Flash lm_head output shape {tuple(logits.shape[:2])}, "
+            f"expected (1, {expected_projected})"
+        )
+
     if not has_supervised:
         return (logits.float().sum() * 0.0).expand(targets.shape)
 
     from relax.backends.fsdp_turbo.model_utils import _fp32_token_cross_entropy
 
-    chunk_rows = int(getattr(inner, "_relax_sft_logits_chunk_size", _CE_CHUNK_ROWS) or _CE_CHUNK_ROWS)
-    if chunk_rows <= 0:
-        chunk_rows = _CE_CHUNK_ROWS
+    ce_chunk_rows = options.ce_chunk_rows if options.ce_chunk_rows is not None else _CE_CHUNK_ROWS
+    if ce_chunk_rows <= 0:
+        raise ValueError(f"GLM-5.3-Flash ce_chunk_rows must be positive, got {ce_chunk_rows}")
     selected_logits = logits[0]
-    if selected_logits.shape[0] <= chunk_rows:
+    if selected_logits.shape[0] <= ce_chunk_rows:
         losses = _fp32_token_cross_entropy(selected_logits, labels)
     else:
         chunks = [
             _fp32_token_cross_entropy(
-                selected_logits[start : start + chunk_rows],
-                labels[start : start + chunk_rows],
+                selected_logits[start : start + ce_chunk_rows],
+                labels[start : start + ce_chunk_rows],
             )
-            for start in range(0, selected_logits.shape[0], chunk_rows)
+            for start in range(0, selected_logits.shape[0], ce_chunk_rows)
         ]
         losses = torch.cat(chunks, dim=0)
     flat_nll = losses.new_zeros(flat_targets.shape).index_copy(0, select_positions, losses)
     return flat_nll.reshape(targets.shape)
 
 
-def is_glm5_next_no_decay_param(name: str, unsharded_shape: Sequence[int]) -> bool:
-    """Match Megatron standard weight-decay skipping on the unsharded
-    parameter."""
-    return len(unsharded_shape) == 1 or name.endswith(".bias")
-
-
-def _lookup_unsharded_shape(
-    name: str, param: torch.Tensor, unsharded_shapes: dict[str, tuple[int, ...]]
-) -> tuple[int, ...]:
-    shape = unsharded_shapes.get(name)
-    if shape is None and name.startswith("model."):
-        shape = unsharded_shapes.get(name[len("model.") :])
-    if shape is None:
-        return tuple(param.shape)
-    return shape
-
-
-def build_glm5_next_optimizer_param_groups(
-    model: torch.nn.Module,
-    weight_decay: float,
-) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """Build Megatron-aligned AdamW parameter groups for GLM-5.3-Flash SFT.
-
-    Uses original unsharded shapes so 1D parameters and ``*.bias`` skip weight
-    decay (``weight_decay=0.0``), remaining trainable parameters receive
-    ``weight_decay``, and frozen parameters are excluded from the optimizer.
-    """
-    inner = getattr(model, "model", model)
-    unsharded_shapes: dict[str, tuple[int, ...]] = getattr(inner, "_relax_unsharded_param_shapes", {})
-    decay_params: list[torch.nn.Parameter] = []
-    no_decay_params: list[torch.nn.Parameter] = []
-    frozen_count = 0
-
-    for name, param in model.named_parameters():
-        if not param.requires_grad:
-            frozen_count += 1
-            continue
-        shape = _lookup_unsharded_shape(name, param, unsharded_shapes)
-        if is_glm5_next_no_decay_param(name, shape):
-            no_decay_params.append(param)
-        else:
-            decay_params.append(param)
-
-    param_groups: list[dict[str, Any]] = []
-    if decay_params:
-        param_groups.append({"params": decay_params, "weight_decay": float(weight_decay)})
-    if no_decay_params:
-        param_groups.append({"params": no_decay_params, "weight_decay": 0.0})
-    stats = {
-        "decay": len(decay_params),
-        "no_decay": len(no_decay_params),
-        "excluded_frozen": frozen_count,
-    }
-    return param_groups, stats
-
-
-def resolve_fsdp_turbo_optimizer_params(
-    turbo: Any,
-    *,
-    is_glm5_next_sft: bool,
-    weight_decay: float,
-) -> tuple[Any, dict[str, int] | None]:
-    """Keep default single-group params for all models except GLM-5.3-Flash
-    SFT."""
-    if not is_glm5_next_sft:
-        return turbo.parameters(), None
-    return build_glm5_next_optimizer_param_groups(turbo, weight_decay)
-
-
-def build_glm5_next_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> torch.nn.Module:
+def _validate_glm5_next_config(args: Namespace, config: Any) -> int:
     from relax.engine.sft.runtime import is_sft_mode
 
     parallel = config.distributed
@@ -286,7 +186,96 @@ def build_glm5_next_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> t
         raise ValueError("GLM-5.3-Flash expert_fully_shard_parallel_size must be positive")
     if efsdp > 1 and parallel.expert_parallel_size <= 1:
         raise ValueError("GLM-5.3-Flash Expert FSDP requires expert_parallel_size > 1")
+    return efsdp
 
+
+def _configure_glm5_next_architecture(architecture: Any, config: Any, efsdp: int) -> Any:
+    parallel = config.distributed
+    options = config.model
+    text = architecture.text_config
+    if options.num_hidden_layers not in (None, text.num_hidden_layers):
+        raise ValueError(
+            f"GLM-5.3-Flash checkpoint has {text.num_hidden_layers} layers, "
+            f"but turbo config requested num_hidden_layers={options.num_hidden_layers}"
+        )
+    if parallel.expert_parallel_size > 1 and text.n_routed_experts % parallel.expert_parallel_size:
+        raise ValueError(
+            f"GLM-5.3-Flash expert_parallel_size {parallel.expert_parallel_size} "
+            f"must divide n_routed_experts={text.n_routed_experts}"
+        )
+    if efsdp > 1 and ((2 * text.moe_intermediate_size) % efsdp or text.hidden_size % efsdp):
+        raise ValueError(
+            f"Expert FSDP {efsdp} must divide both {2 * text.moe_intermediate_size} and {text.hidden_size}"
+        )
+
+    text.layer_types = normalize_glm5_next_layer_types(text.layer_types)
+    if len(text.layer_types) != text.num_hidden_layers:
+        raise ValueError(
+            f"GLM-5.3-Flash layer_types length ({len(text.layer_types)}) "
+            f"does not match num_hidden_layers ({text.num_hidden_layers})"
+        )
+    # Disable MTP draft layers and auxiliary router loss for SFT (no draft, aux_loss=0).
+    text.num_nextn_predict_layers = 0
+    text.index_share_for_mtp_iteration = False
+    text.output_router_logits = False
+    text.router_aux_loss_coef = 0.0
+    for component in (architecture, text):
+        component.use_cache = False
+    architecture._attn_implementation = "eager"
+    text._attn_implementation = "eager"
+    text.dsa_implementation = getattr(options, "dsa_implementation", "sfa")
+    text.indexer_implementation = getattr(options, "indexer_implementation", "triton")
+    text.kda_implementation = "triton"
+    text.causal_conv1d_implementation = "triton"
+    npu_fused_attn = bool(getattr(options, "npu_fused_attention", True))
+    text.use_npu_fused_attention = npu_fused_attn
+    if getattr(architecture, "vision_config", None) is not None:
+        architecture.vision_config.use_npu_fused_attention = npu_fused_attn
+    return text
+
+
+def _restore_glm5_next_buffers(
+    turbo: torch.nn.Module,
+    *,
+    device: torch.device,
+    compute_dtype: torch.dtype,
+    visual_excluded: bool,
+    vision_rope_cls: type,
+) -> None:
+    # Materializing meta tensors discards non-persistent vision RoPE inv_freq buffers.
+    for module in turbo.model.modules():
+        if isinstance(module, vision_rope_cls):
+            inv_freq = 1.0 / (module.theta ** (torch.arange(0, module.dim, 2, dtype=torch.float32) / module.dim))
+            module.inv_freq = torch.nn.Buffer(inv_freq.to(device=device, dtype=torch.float32), persistent=False)
+
+    visual = getattr(getattr(turbo.model, "model", None), "visual", None)
+    if visual_excluded and visual is not None:
+        for param in visual.parameters():
+            param.data = param.data.to(device=device, dtype=compute_dtype)
+            param.requires_grad_(False)
+        for name, buf in visual.named_buffers():
+            if name.endswith("inv_freq"):
+                buf.data = buf.data.to(device=device, dtype=torch.float32)
+            elif buf.is_floating_point():
+                buf.data = buf.data.to(device=device, dtype=compute_dtype)
+            else:
+                buf.data = buf.data.to(device=device)
+        visual.eval()
+
+    language_model = getattr(getattr(turbo.model, "model", None), "language_model", None)
+    if language_model is not None:
+        for name, buf in language_model.named_buffers():
+            if name.endswith("e_score_correction_bias"):
+                buf.data = buf.data.to(device=device, dtype=torch.float32)
+            else:
+                buf.data = buf.data.to(device=device)
+
+
+def build_glm5_next_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> torch.nn.Module:
+    efsdp = _validate_glm5_next_config(args, config)
+    parallel = config.distributed
+    options = config.model
+    ce_chunk_rows = resolve_glm5_ce_chunk_rows(args)
     kda_backend = ensure_glm5_kda_backend(prefer_ascendc=True)
 
     from fsdp_turbo.fsdp_turbo import FSDPTurbo
@@ -306,40 +295,7 @@ def build_glm5_next_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> t
 
     register_glm5_next()
     architecture = Glm5NextConfig.from_pretrained(args.hf_checkpoint)
-    text = architecture.text_config
-    if options.num_hidden_layers not in (None, text.num_hidden_layers):
-        raise ValueError(
-            f"GLM-5.3-Flash checkpoint has {text.num_hidden_layers} layers, "
-            f"but turbo config requested num_hidden_layers={options.num_hidden_layers}"
-        )
-    if parallel.expert_parallel_size > 1 and text.n_routed_experts % parallel.expert_parallel_size:
-        raise ValueError(
-            f"GLM-5.3-Flash expert_parallel_size {parallel.expert_parallel_size} "
-            f"must divide n_routed_experts={text.n_routed_experts}"
-        )
-    if efsdp > 1 and ((2 * text.moe_intermediate_size) % efsdp or text.hidden_size % efsdp):
-        raise ValueError(
-            f"Expert FSDP {efsdp} must divide both {2 * text.moe_intermediate_size} and {text.hidden_size}"
-        )
-
-    text.layer_types = normalize_glm5_next_layer_types(text.layer_types)
-    # Disable MTP draft layers and auxiliary router loss for SFT (no draft, aux_loss=0).
-    text.num_nextn_predict_layers = 0
-    text.index_share_for_mtp_iteration = False
-    text.output_router_logits = False
-    text.router_aux_loss_coef = 0.0
-    for component in (architecture, text):
-        component.use_cache = False
-    architecture._attn_implementation = "eager"
-    text._attn_implementation = "eager"
-    text.dsa_implementation = getattr(options, "dsa_implementation", "sfa")
-    text.indexer_implementation = getattr(options, "indexer_implementation", "triton")
-    text.kda_implementation = "triton"
-    text.causal_conv1d_implementation = "triton"
-    npu_fused_attn = bool(getattr(options, "npu_fused_attention", True))
-    text.use_npu_fused_attention = npu_fused_attn
-    if getattr(architecture, "vision_config", None) is not None:
-        architecture.vision_config.use_npu_fused_attention = npu_fused_attn
+    text = _configure_glm5_next_architecture(architecture, config, efsdp)
 
     with torch.device("meta"):
         model = Glm5NextForConditionalGeneration(architecture)
@@ -367,7 +323,7 @@ def build_glm5_next_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> t
     use_clipped_swiglu = bool(getattr(options, "use_fused_clipped_swiglu", False))
     if use_clipped_swiglu:
         try:
-            import cann_ops_nn  # noqa: F401
+            importlib.import_module("cann_ops_nn")
         except ImportError:
             logger.warning("[glm5_next] cann_ops_nn not found on PYTHONPATH; disabling use_fused_clipped_swiglu")
             use_clipped_swiglu = False
@@ -381,6 +337,17 @@ def build_glm5_next_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> t
     unsharded_param_shapes = {name: tuple(param.shape) for name, param in model.named_parameters()}
     turbo = FSDPTurbo(config=config, model=model)
     turbo.model._relax_unsharded_param_shapes = unsharded_param_shapes
+
+    recompute_plan = getattr(getattr(config, "memory", None), "recompute_plan", None)
+    swap_inputs_enabled = bool(getattr(recompute_plan, "swap_inputs", False))
+    flatten_inputs_enabled = bool(getattr(recompute_plan, "flatten_inputs", False))
+    swap_manager = getattr(turbo, "swap_manager", None)
+    swap_manager_active = swap_manager is not None
+    if swap_inputs_enabled and (not swap_manager_active or not callable(getattr(swap_manager, "step_end", None))):
+        raise RuntimeError(
+            "recompute_plan.swap_inputs=True was configured but turbo.swap_manager with step_end() was not initialized"
+        )
+
     device = make_current_torch_device()
     mat_device = "cpu" if fsdp_plan.cpu_offload else device
     orig_threads = torch.get_num_threads()
@@ -391,34 +358,13 @@ def build_glm5_next_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> t
     finally:
         torch.set_num_threads(orig_threads)
 
-    # Materializing meta tensors discards non-persistent vision RoPE inv_freq buffers.
-    for module in turbo.model.modules():
-        if isinstance(module, Glm5NextVisionRotaryEmbedding):
-            inv_freq = 1.0 / (module.theta ** (torch.arange(0, module.dim, 2, dtype=torch.float32) / module.dim))
-            module.inv_freq = torch.nn.Buffer(inv_freq.to(device=device, dtype=torch.float32), persistent=False)
-
-    visual = getattr(getattr(turbo.model, "model", None), "visual", None)
-    if visual_excluded and visual is not None:
-        for param in visual.parameters():
-            param.data = param.data.to(device=device, dtype=compute_dtype)
-            param.requires_grad_(False)
-        for name, buf in visual.named_buffers():
-            if name.endswith("inv_freq"):
-                buf.data = buf.data.to(device=device, dtype=torch.float32)
-            elif buf.is_floating_point():
-                buf.data = buf.data.to(device=device, dtype=compute_dtype)
-            else:
-                buf.data = buf.data.to(device=device)
-        visual.eval()
-        turbo.model._relax_visual_dtype = compute_dtype
-
-    language_model = getattr(getattr(turbo.model, "model", None), "language_model", None)
-    if language_model is not None:
-        for name, buf in language_model.named_buffers():
-            if name.endswith("e_score_correction_bias"):
-                buf.data = buf.data.to(device=device, dtype=torch.float32)
-            else:
-                buf.data = buf.data.to(device=device)
+    _restore_glm5_next_buffers(
+        turbo,
+        device=device,
+        compute_dtype=compute_dtype,
+        visual_excluded=visual_excluded,
+        vision_rope_cls=Glm5NextVisionRotaryEmbedding,
+    )
 
     leftover_meta = [
         name for name, tensor in (*turbo.model.named_parameters(), *turbo.model.named_buffers()) if tensor.is_meta
@@ -445,15 +391,18 @@ def build_glm5_next_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> t
                 frozen_visual_tensors += 1
         elif param.requires_grad:
             trainable_text_tensors += 1
-    ce_chunk_rows = resolve_glm5_ce_chunk_rows(args)
-    turbo.model._relax_sft_logits_chunk_size = ce_chunk_rows
-    turbo.model._relax_glm5_next_sft = True
-    recompute_plan = getattr(getattr(config, "memory", None), "recompute_plan", None)
-    swap_inputs_enabled = bool(getattr(recompute_plan, "swap_inputs", False))
-    flatten_inputs_enabled = bool(getattr(recompute_plan, "flatten_inputs", False))
-    swap_manager_active = getattr(turbo, "swap_manager", None) is not None
-    if swap_inputs_enabled and not swap_manager_active:
-        raise RuntimeError("recompute_plan.swap_inputs=True was configured but turbo.swap_manager was not initialized")
+
+    set_sft_model_options(
+        turbo.model,
+        SFTModelOptions(
+            enable_hf_checkpointing=False,
+            frozen_visual_eval=True,
+            megatron_weight_decay=True,
+            use_supervised_projection=True,
+            ce_chunk_rows=ce_chunk_rows,
+            visual_dtype=compute_dtype if visual_excluded else None,
+        ),
+    )
     logger.info(
         f"[glm5_next] ready: layers={text.num_hidden_layers} ep={parallel.expert_parallel_size} "
         f"efsdp={efsdp} kda_backend={kda_backend} fused_clipped_swiglu={patched_experts} "

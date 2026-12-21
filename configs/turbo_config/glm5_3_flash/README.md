@@ -34,14 +34,22 @@ export HCCL_SOCKET_IFNAME="$NIC" GLOO_SOCKET_IFNAME="$NIC" TP_SOCKET_IFNAME="$NI
 
 script=scripts/training/sft/run-glm5.3-flash-sft-fsdp-turbo-128xnpu.sh
 DRY_RUN=1 bash "$script"
-bash "$script"
+
+# Short smoke run (no checkpoint saved unless --save and --save-interval are passed)
+NUM_STEPS=5 bash "$script"
+
+# Full 1-epoch run saving model weights at the final step (omit --no-save-optim for resumable optimizer checkpoints)
+bash "$script" --save /path/to/save_dir --save-interval 1000 --no-save-optim
+
+# OpenSearch-VL parity run (explicitly opt into the JSON <tool_call> / <|user|> template override)
+OPENSEARCH_TOOL_TEMPLATE=1 bash "$script" --save /path/to/save_dir --save-interval 1000 --no-save-optim
 ```
 
 ## Key Defaults and Options
 
 - **Batching and optimization**: Global batch size `128`, `--micro-batch-size 1`, `32,768` max sequence length, `--data-pad-size-multiplier 2048`, `--calculate-per-token-loss`, `--balance-data`, `--seed 42`, constant LR `1e-5` (`lr == min_lr == 1e-5` with `CosineAnnealingLR`), AdamW `(0.9, 0.999)`, `clip_grad=1.0`, fused CPU AdamW (`relax_performance.adamw_fused: true`), and `pin_memory: false`.
 - **Megatron-aligned AdamW parameter grouping**: Judged from original unsharded parameter shapes so 1D parameters and `*.bias` receive `weight_decay=0.0`, remaining trainable weights receive `weight_decay=0.01`, and frozen parameters are excluded.
-- **Supervised-position chunked CE**: `lm_head` projects only supervised prediction positions (`targets != -100`) and computes FP32 cross-entropy in chunks. Setting `SFT_LOGITS_CHUNK_SIZE=1024` (default in the 128-die script) passes `--sft-chunked-logits --sft-logits-chunk-size 1024`, chunking post-projection FP32 CE in 1024-row blocks; setting `SFT_LOGITS_CHUNK_SIZE=""` keeps the 4096-row default.
-- **Chat template override**: Pass `CHAT_KWARGS_FILE=/path/to/chat_kwargs.json` to supply a pre-verified chat template payload verbatim, pass `APPLY_CHAT_TEMPLATE_KWARGS` inline, or set `OPENSEARCH_TOOL_TEMPLATE=0` to disable the built-in JSON `<tool_call>` template override.
-- **Step cap and submission ID**: Omit `NUM_STEPS` to run `--num-epoch "${NUM_EPOCH:-1}"` end to end, or set `NUM_STEPS=5` for a short smoke check. Set `SUBMISSION_ID` to assign an explicit Ray job submission ID.
+- **Supervised-position chunked CE**: `lm_head` projects all supervised prediction positions (`targets != -100`) in one forward pass and computes FP32 cross-entropy in chunks (peak logits memory still scales with the microbatch's supervised token count). Setting `SFT_LOGITS_CHUNK_SIZE=1024` (default in the 128-die script) passes `--sft-chunked-logits --sft-logits-chunk-size 1024`, chunking post-projection FP32 CE in 1024-row blocks; setting `SFT_LOGITS_CHUNK_SIZE=""` keeps the 4096-row default.
+- **Chat template override**: By default (`OPENSEARCH_TOOL_TEMPLATE=0`) the launcher keeps the checkpoint's native chat template (`{"reasoning_effort":"high","clear_thinking":false,"enable_thinking":true}`). Set `OPENSEARCH_TOOL_TEMPLATE=1` to opt into the OpenSearch-VL JSON `<tool_call>` / `<|user|>` template rewrite (requires `$HF_CHECKPOINT/chat_template.jinja`), or pass `CHAT_KWARGS_FILE=/path/to/chat_kwargs.json` / `APPLY_CHAT_TEMPLATE_KWARGS` for a custom payload.
+- **Checkpointing, step cap, and submission ID**: Checkpointing is off by default for 314B runs; pass `--save <dir> --save-interval <steps>` (plus `--no-save-optim` for weights-only final DCP checkpoints, since Relax also saves on the final step). Omit `NUM_STEPS` to run `--num-epoch "${NUM_EPOCH:-1}"` end to end, or set `NUM_STEPS=5` for a short smoke check. Set `SUBMISSION_ID` to assign an explicit Ray job submission ID.
 - **External cluster safety guard**: The launcher requires `RELAX_ENTRYPOINT_MODE` together with `MASTER_ADDR` or `RAY_ADDRESS` and refuses to fall back to local process cleanup.

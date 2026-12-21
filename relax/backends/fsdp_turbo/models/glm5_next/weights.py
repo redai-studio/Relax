@@ -20,20 +20,38 @@ def _has_suffix(name: str, suffix: str) -> bool:
 
 def unwrap_local_and_global_slices(target: torch.Tensor) -> tuple[torch.Tensor, tuple[slice, ...]]:
     """Return ``(local_tensor, global_slices)`` for a plain tensor or nested
-    DTensor."""
-    from torch.distributed.tensor import DTensor
+    contiguous DTensor.
+
+    Explicitly rejects non-contiguous or reduction placements such as
+    ``_StridedShard`` and ``Partial`` so unsupported layouts fail fast instead
+    of silently reading the wrong global rows.
+    """
+    from torch.distributed.tensor import DTensor, Replicate, Shard
     from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 
     current = target
     starts = [0] * target.ndim
     stops = list(target.shape)
     while isinstance(current, DTensor):
+        for placement in current.placements:
+            if type(placement) not in (Shard, Replicate):
+                raise ValueError(
+                    f"Unsupported DTensor placement {placement!r} for GLM-5.3-Flash sharded loader; "
+                    "only contiguous Shard and Replicate placements are supported"
+                )
         local_shape, global_offset = compute_local_shape_and_global_offset(
             current.shape, current.device_mesh, current.placements
         )
         for dim in range(len(starts)):
-            starts[dim] += int(global_offset[dim])
-            stops[dim] = starts[dim] + int(local_shape[dim])
+            next_start = starts[dim] + int(global_offset[dim])
+            next_stop = next_start + int(local_shape[dim])
+            if next_start < starts[dim] or next_stop > stops[dim]:
+                raise ValueError(
+                    f"DTensor slice [{next_start}, {next_stop}) exceeds parent bounds [{starts[dim]}, {stops[dim]}) "
+                    f"along dim {dim}"
+                )
+            starts[dim] = next_start
+            stops[dim] = next_stop
         current = current._local_tensor
     slices = tuple(slice(start, stop) for start, stop in zip(starts, stops, strict=True))
     expected_shape = tuple(stop - start for start, stop in zip(starts, stops, strict=True))
@@ -67,6 +85,10 @@ def _copy_direct(
     if source_shape != full_shape:
         raise ValueError(f"Invalid shape for {source_key}: {source_shape}, expected {full_shape}")
     value = source[slices] if slices else source[()]
+    if tuple(value.shape) != tuple(local.shape):
+        raise ValueError(
+            f"Sliced tensor shape {tuple(value.shape)} for {source_key} does not match {tuple(local.shape)}"
+        )
     local.copy_(value.to(dtype=local.dtype))
 
 
@@ -76,6 +98,8 @@ def _copy_cat_dim0(
     full_shape: tuple[int, ...],
     source_keys: tuple[str, ...],
     read: Any,
+    *,
+    expected_rows: tuple[int, ...] | None = None,
 ) -> None:
     """Copy a local slice of a dim-0 concatenation without reading full source
     tensors."""
@@ -85,6 +109,12 @@ def _copy_cat_dim0(
     for key, shape in zip(source_keys, shapes, strict=True):
         if len(shape) != len(full_shape) or shape[1:] != trailing:
             raise ValueError(f"Invalid trailing shape for {key}: {shape}, expected (*, {trailing})")
+    if expected_rows is not None:
+        if len(expected_rows) != len(source_keys):
+            raise ValueError(f"Expected {len(source_keys)} row counts for {source_keys}, got {len(expected_rows)}")
+        for key, shape, expected in zip(source_keys, shapes, expected_rows, strict=True):
+            if shape[0] != expected:
+                raise ValueError(f"Invalid dim-0 size for {key}: {shape[0]}, expected {expected}")
     total_rows = sum(shape[0] for shape in shapes)
     if total_rows != full_shape[0]:
         raise ValueError(
@@ -102,8 +132,18 @@ def _copy_cat_dim0(
             src_slice = slice(overlap_start - offset, overlap_stop - offset)
             dst_slice = slice(overlap_start - target_start, overlap_stop - target_start)
             value = source[(src_slice, *rest_slices)]
-            local[dst_slice].copy_(value.to(dtype=local.dtype))
+            dst = local[dst_slice]
+            if tuple(value.shape) != tuple(dst.shape):
+                raise ValueError(f"Sliced tensor shape {tuple(value.shape)} does not match {tuple(dst.shape)}")
+            dst.copy_(value.to(dtype=local.dtype))
         offset += rows
+
+
+def _equal_half_rows(total_rows: int, name: str) -> tuple[int, int]:
+    if total_rows <= 0 or total_rows % 2 != 0:
+        raise ValueError(f"Expected positive even dim-0 size for fused gate_up_proj {name}, got {total_rows}")
+    half = total_rows // 2
+    return (half, half)
 
 
 def _copy_experts(
@@ -119,9 +159,17 @@ def _copy_experts(
     expert_slice, row_slice, col_slice = slices
     per_expert_shape = (full_shape[1], full_shape[2])
     if kind == "gate_up_proj":
+        expected_rows = _equal_half_rows(per_expert_shape[0], name)
         for local_idx, expert in enumerate(range(expert_slice.start, expert_slice.stop)):
             keys = (f"{prefix}.{expert}.gate_proj.weight", f"{prefix}.{expert}.up_proj.weight")
-            _copy_cat_dim0(local[local_idx], (row_slice, col_slice), per_expert_shape, keys, read)
+            _copy_cat_dim0(
+                local[local_idx],
+                (row_slice, col_slice),
+                per_expert_shape,
+                keys,
+                read,
+                expected_rows=expected_rows,
+            )
     elif kind == "down_proj":
         for local_idx, expert in enumerate(range(expert_slice.start, expert_slice.stop)):
             key = f"{prefix}.{expert}.down_proj.weight"
@@ -179,7 +227,14 @@ def load_glm5_next_shards(model: torch.nn.Module, checkpoint: str) -> None:
             ):
                 prefix = name[: -len("gate_up_proj.weight")]
                 keys = (prefix + "gate_proj.weight", prefix + "up_proj.weight")
-                _copy_cat_dim0(local, slices, full_shape, keys, read)
+                _copy_cat_dim0(
+                    local,
+                    slices,
+                    full_shape,
+                    keys,
+                    read,
+                    expected_rows=_equal_half_rows(full_shape[0], name),
+                )
             elif _has_suffix(name, "mlp.experts.gate_up_proj") or _has_suffix(name, "mlp.experts.down_proj"):
                 _copy_experts(name, local, slices, full_shape, read)
             else:
