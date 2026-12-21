@@ -397,7 +397,7 @@ class ShadowSchedulerConfig:
             tighten_streak=streak,
             relax_streak=streak,
             cooldown_windows=int(getattr(args, "async_shadow_cooldown", 5)),
-            strict_on_policy=bool(getattr(args, "true_on_policy_mode", False)),
+            strict_on_policy=False,
         )
 
 
@@ -464,8 +464,10 @@ class ShadowSchedulingController:
     def observe(self, obs: ShadowWindowObservation) -> ShadowDecision:
         cfg = self.config
         prev = self.effective_staleness
-        live_admitted = _satisfy_staleness_steps(
-            obs.active_partition_steps, obs.current_rollout_id, cfg.user_max_staleness
+        live_admitted = (
+            True
+            if obs.is_final_backfill
+            else _satisfy_staleness_steps(obs.active_partition_steps, obs.current_rollout_id, cfg.user_max_staleness)
         )
         bottleneck = (
             obs.wait_breakdown.dominant_bottleneck()
@@ -482,28 +484,27 @@ class ShadowSchedulingController:
             # When backfill debt or recovery is active, admission itself must
             # fall back to the user's original staleness limit so old partitions
             # can close and emit is_last without deadlock.
-            shadow_limit = (
-                cfg.user_max_staleness
-                if (obs.pending_backfill_deficit > 0 or obs.is_final_backfill or obs.is_recovering)
-                else self.effective_staleness
-            )
-            shadow_admitted = _satisfy_staleness_steps(
-                obs.active_partition_steps, obs.current_rollout_id, shadow_limit
+            use_user_fallback = obs.pending_backfill_deficit > 0 or obs.is_final_backfill or obs.is_recovering
+            shadow_limit = cfg.user_max_staleness if use_user_fallback else self.effective_staleness
+            shadow_admitted = (
+                True
+                if obs.is_final_backfill
+                else _satisfy_staleness_steps(obs.active_partition_steps, obs.current_rollout_id, shadow_limit)
             )
             return ShadowDecision(
                 window_id=obs.window_id,
                 action=ShadowAction.STATIC_FALLBACK,
                 previous_effective_staleness=prev,
-                recommended_effective_staleness=self.effective_staleness,
+                recommended_effective_staleness=shadow_limit,
                 reason=guard_reason,
                 live_admitted=live_admitted,
                 shadow_admitted=shadow_admitted,
                 dominant_bottleneck=bottleneck,
             )
 
-        assert obs.drift is not None
-        assert obs.drift.policy_drift_p90 is not None
-        assert obs.drift.engine_mismatch_p90 is not None
+        drift = obs.drift
+        if drift is None or drift.policy_drift_p90 is None:
+            raise RuntimeError("ShadowSchedulingController static guard failed to reject missing drift summary")
 
         if self._cooldown_remaining > 0:
             self._cooldown_remaining -= 1
@@ -522,7 +523,7 @@ class ShadowSchedulingController:
                 dominant_bottleneck=bottleneck,
             )
 
-        policy_p90 = obs.drift.policy_drift_p90
+        policy_p90 = drift.policy_drift_p90
         actor_waiting = (
             obs.wait_breakdown is not None
             and obs.wait_breakdown.actor_wait_s >= cfg.min_actor_wait_s_for_relax
@@ -632,10 +633,14 @@ class ReplayResult:
 def replay_async_trace(
     windows: Iterable[ShadowWindowObservation],
     config: ShadowSchedulerConfig,
+    *,
+    deadlock_stall_windows: int = 5,
 ) -> ReplayResult:
     """Replay historical async windows through ShadowSchedulingController and
     check all V4 safety invariants (no deadlock, no bound violation, no
     backfill blocking, no false trigger on engine mismatch)."""
+    if deadlock_stall_windows < 1:
+        raise ValueError("deadlock_stall_windows must be >= 1")
     controller = ShadowSchedulingController(config)
     decisions: list[ShadowDecision] = []
     tighten_count = 0
@@ -644,8 +649,9 @@ def replay_async_trace(
     bounds_violations = 0
     backfill_block_violations = 0
     engine_mismatch_false_triggers = 0
-    consecutive_blocked = 0
-    max_consecutive_blocked = 0
+    stalled_blocked_streak = 0
+    max_stalled_blocked = 0
+    prev_blocked_min_step: int | None = None
     total_wait_saved = 0.0
     bottleneck_counts: dict[str, int] = {}
 
@@ -666,7 +672,13 @@ def replay_async_trace(
         min_bound = 0 if config.user_max_staleness == 0 else min(config.min_staleness, config.user_max_staleness)
         if not (min_bound <= decision.recommended_effective_staleness <= config.user_max_staleness):
             bounds_violations += 1
-        if abs(decision.recommended_effective_staleness - decision.previous_effective_staleness) > 1:
+        if decision.action == ShadowAction.STATIC_FALLBACK:
+            if decision.recommended_effective_staleness not in (
+                decision.previous_effective_staleness,
+                config.user_max_staleness,
+            ):
+                bounds_violations += 1
+        elif abs(decision.recommended_effective_staleness - decision.previous_effective_staleness) > 1:
             bounds_violations += 1
 
         if (
@@ -684,20 +696,27 @@ def replay_async_trace(
         ):
             engine_mismatch_false_triggers += 1
 
-        # Detect deadlock: if live rollout was admitted on an empty or lagging
-        # partition set yet shadow blocked across a sustained sequence while
-        # active partitions never advance.
-        if decision.live_admitted and not decision.shadow_admitted and not obs.active_partition_steps:
-            consecutive_blocked += 1
-        elif (
+        # Detect deadlock: shadow blocks an otherwise live-admitted window
+        # repeatedly while the oldest active partition fails to advance, or
+        # emits a non-positive staleness limit under a positive user limit.
+        if (
             not decision.shadow_admitted
             and decision.recommended_effective_staleness <= 0
             and config.user_max_staleness > 0
         ):
-            consecutive_blocked += 1
+            stalled_blocked_streak = max(stalled_blocked_streak + 1, deadlock_stall_windows)
+            prev_blocked_min_step = min(obs.active_partition_steps) if obs.active_partition_steps else None
+        elif decision.live_admitted and not decision.shadow_admitted:
+            cur_min_step = min(obs.active_partition_steps) if obs.active_partition_steps else None
+            if cur_min_step is None or (prev_blocked_min_step is not None and cur_min_step <= prev_blocked_min_step):
+                stalled_blocked_streak += 1
+            else:
+                stalled_blocked_streak = 1
+            prev_blocked_min_step = cur_min_step
         else:
-            consecutive_blocked = 0
-        max_consecutive_blocked = max(max_consecutive_blocked, consecutive_blocked)
+            stalled_blocked_streak = 0
+            prev_blocked_min_step = None
+        max_stalled_blocked = max(max_stalled_blocked, stalled_blocked_streak)
 
     return ReplayResult(
         decisions=tuple(decisions),
@@ -707,7 +726,7 @@ def replay_async_trace(
         bounds_violations=bounds_violations,
         backfill_block_violations=backfill_block_violations,
         engine_mismatch_false_triggers=engine_mismatch_false_triggers,
-        deadlock_detected=max_consecutive_blocked > 0,
+        deadlock_detected=max_stalled_blocked >= deadlock_stall_windows,
         total_estimated_wait_saved_s=total_wait_saved,
         bottleneck_counts=bottleneck_counts,
     )

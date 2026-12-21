@@ -13,11 +13,15 @@ from relax.utils.async_scheduling import (
     ShadowAction,
     ShadowSchedulerConfig,
     ShadowSchedulingController,
+    ShadowTelemetryBridge,
+    ShadowTelemetrySnapshot,
     ShadowWindowObservation,
     TrajectoryDriftSample,
+    build_drift_summary_from_rollout_data,
     compute_normalized_ess,
     compute_robust_drift_score,
     replay_async_trace,
+    shadow_telemetry_name,
     summarize_drift_batch,
 )
 
@@ -198,6 +202,95 @@ class TestAsyncShadowScheduling(unittest.TestCase):
         self.assertEqual(dec.action, ShadowAction.STATIC_FALLBACK)
         self.assertTrue(dec.live_admitted)
         self.assertTrue(dec.shadow_admitted)
+        self.assertEqual(dec.recommended_effective_staleness, 4)
+
+    def test_final_backfill_always_admits_live_and_shadow_consistently(self) -> None:
+        cfg = ShadowSchedulerConfig(user_max_staleness=2, tighten_streak=1, cooldown_windows=0)
+        ctrl = ShadowSchedulingController(cfg)
+        high_drift = _make_drift_summary(engine_diff=0.01, policy_diff=0.4)
+        ctrl.observe(ShadowWindowObservation(0, 10, [9], high_drift))
+        self.assertEqual(ctrl.effective_staleness, 1)
+
+        # Final backfill step lags beyond user_max_staleness (12 + 1 - 8 = 5 > 2),
+        # yet rollout_done allows live completion and shadow must stay aligned.
+        dec = ctrl.observe(
+            ShadowWindowObservation(
+                window_id=1,
+                current_rollout_id=12,
+                active_partition_steps=[8],
+                drift=high_drift,
+                is_final_backfill=True,
+            )
+        )
+        self.assertEqual(dec.action, ShadowAction.STATIC_FALLBACK)
+        self.assertTrue(dec.live_admitted)
+        self.assertTrue(dec.shadow_admitted)
+        self.assertEqual(dec.recommended_effective_staleness, 2)
+
+    def test_replay_detects_non_progressing_shadow_deadlock(self) -> None:
+        cfg = ShadowSchedulerConfig(user_max_staleness=4, min_staleness=1, tighten_streak=1, cooldown_windows=0)
+        high_drift = _make_drift_summary(engine_diff=0.01, policy_diff=0.4)
+        # Tighten 4 -> 3 -> 2 on windows 0..1, then active partition [10] stalls
+        # at staleness=4 (live admitted under 4, shadow blocked under 2) for 5 windows.
+        windows = [
+            ShadowWindowObservation(0, 10, [9], high_drift),
+            ShadowWindowObservation(1, 11, [10], high_drift),
+            *[ShadowWindowObservation(2 + k, 13, [10], high_drift) for k in range(5)],
+        ]
+        result = replay_async_trace(windows, cfg, deadlock_stall_windows=5)
+        self.assertTrue(result.deadlock_detected)
+        self.assertFalse(result.passed_safety_invariants)
+
+    def test_from_args_allows_fully_async_single_step_true_on_policy_mode(self) -> None:
+        args = type(
+            "Args",
+            (),
+            {
+                "max_staleness": 4,
+                "async_shadow_drift_high": 0.25,
+                "async_shadow_drift_low": 0.08,
+                "async_shadow_engine_mismatch_threshold": 0.15,
+                "async_shadow_streak": 1,
+                "async_shadow_cooldown": 0,
+                "true_on_policy_mode": True,
+            },
+        )()
+        cfg = ShadowSchedulerConfig.from_args(args)
+        self.assertFalse(cfg.strict_on_policy)
+        ctrl = ShadowSchedulingController(cfg)
+        dec = ctrl.observe(ShadowWindowObservation(0, 10, [9], _make_drift_summary(engine_diff=0.01, policy_diff=0.4)))
+        self.assertEqual(dec.action, ShadowAction.TIGHTEN)
+        self.assertEqual(dec.recommended_effective_staleness, 3)
+
+    def test_telemetry_bridge_roundtrip_from_rollout_data(self) -> None:
+        args = type("Args", (), {"exp_name": "unit_test_shadow_bridge"})()
+        channel = shadow_telemetry_name(args)
+        ShadowTelemetryBridge.clear(channel)
+        try:
+            rollout_data = {
+                "log_probs": [[-1.0, -1.2, -0.8] for _ in range(4)],
+                "rollout_log_probs": [[-1.02, -1.21, -0.79] for _ in range(4)],
+                "train_behavior_log_probs": [[-1.01, -1.20, -0.80] for _ in range(4)],
+                "loss_masks": [[1, 1, 1] for _ in range(4)],
+                "behavior_versions": [5, 5, 5, 5],
+            }
+            drift = build_drift_summary_from_rollout_data(rollout_data, consumer_version="7")
+            self.assertIsNotNone(drift)
+            self.assertTrue(drift.has_same_version_evidence)
+            self.assertEqual(drift.version_lag_max, 2)
+            wait = PartitionDelayBreakdown(partition_id="train_7", actor_wait_s=1.5, unknown_s=1.5)
+            ShadowTelemetryBridge.publish(
+                channel,
+                ShadowTelemetrySnapshot(step=7, partition_id="train_7", drift=drift, wait_breakdown=wait),
+            )
+            fetched = ShadowTelemetryBridge.fetch_latest(channel)
+            self.assertIsNotNone(fetched)
+            self.assertEqual(fetched.step, 7)
+            self.assertEqual(fetched.wait_breakdown.actor_wait_s, 1.5)
+            self.assertEqual(fetched.wait_breakdown.dominant_bottleneck(), PartitionWaitBottleneck.UNKNOWN)
+            self.assertFalse(fetched.wait_breakdown.actionable_by_admission_window())
+        finally:
+            ShadowTelemetryBridge.clear(channel)
 
     def test_offline_replay_passes_all_safety_invariants(self) -> None:
         cfg = ShadowSchedulerConfig(
@@ -256,7 +349,7 @@ class TestAsyncShadowScheduling(unittest.TestCase):
         with self.assertRaises(ValueError):
             ShadowSchedulerConfig.from_args(bad_args)
 
-        # Explicitly guard missing engine_mismatch_p90 without relying on bare assert.
+        # Missing same-version reference logprobs must fall back to static.
         ctrl = ShadowSchedulingController(cfg)
         no_ref_drift = _make_drift_summary(engine_diff=0.0, policy_diff=0.4, include_same_version=False)
         dec = ctrl.observe(ShadowWindowObservation(0, 5, [4], no_ref_drift))

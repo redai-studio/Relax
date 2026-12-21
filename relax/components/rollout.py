@@ -497,6 +497,7 @@ class Rollout(Base):
             if self.config.eval_interval is not None and self.step == 0 and not self.config.skip_eval_before_train:
                 await asyncio.shield(self._start_eval(rollout_id=0))
             partition_complete = None
+            last_observed_recovery_generation = self._recovery_gate.generation
             while True:
                 local_step = self.step
 
@@ -626,25 +627,37 @@ class Rollout(Base):
                                             ShadowSchedulerConfig.from_args(self.config)
                                         )
                                         self._shadow_scheduler = shadow_ctrl
-                                    from relax.utils.async_scheduling import PartitionDelayBreakdown
+                                    from relax.utils.async_scheduling import (
+                                        ShadowTelemetryBridge,
+                                        shadow_telemetry_name,
+                                    )
 
+                                    snapshot = ShadowTelemetryBridge.fetch_latest(shadow_telemetry_name(self.config))
+                                    drift = getattr(self, "_latest_shadow_drift_summary", None)
+                                    if drift is None and snapshot is not None:
+                                        drift = snapshot.drift
+                                    wait_breakdown = getattr(self, "_latest_shadow_wait_breakdown", None)
+                                    if wait_breakdown is None and snapshot is not None:
+                                        wait_breakdown = snapshot.wait_breakdown
+
+                                    is_recovering_step = generation != last_observed_recovery_generation
+                                    last_observed_recovery_generation = generation
                                     decision = evaluate_staleness_shadow(
                                         shadow_ctrl,
                                         window_id=local_step,
                                         partition_list=partition_list,
                                         current_rollout_id=local_step,
-                                        drift=getattr(self, "_latest_shadow_drift_summary", None),
-                                        wait_breakdown=PartitionDelayBreakdown(
-                                            partition_id=f"train_{local_step}",
-                                            actor_wait_s=float(wait_count),
-                                            admission_wait_s=float(wait_count),
-                                        ),
+                                        drift=drift,
+                                        wait_breakdown=wait_breakdown,
+                                        pending_backfill_deficit=1 if partition_complete is False else 0,
+                                        is_recovering=is_recovering_step,
                                         is_final_backfill=bool(is_final_backfill_step),
                                     )
                                     self._logger.info(
                                         f"Shadow scheduling step={local_step}: action={decision.action.value} "
                                         f"effective_staleness={decision.recommended_effective_staleness} "
                                         f"bottleneck={decision.dominant_bottleneck.value} "
+                                        f"rollout_backpressure_wait_s={wait_count} "
                                         f"reason={decision.reason}"
                                     )
                                 except Exception as shadow_err:
