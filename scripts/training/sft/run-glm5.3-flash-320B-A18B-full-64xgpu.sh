@@ -46,13 +46,31 @@ if [[ "${flash_hybrid_pattern}" != "${pattern//|/}" || "${flash_experts}" != 288
     exit 1
 fi
 
-# Scope the performance settings to this job's training actors.
-TRAIN_ENV_VARS='{
+# Opt in on training actors only. Set individual flags to 0 to use the native path.
+# At TP4, cuDNN backward needs the 64-head DSA split. Without cuDNN, attention reuse covers only KDA.
+# P2P_SHAPES accepts plan, check (compare with native exchange), or an empty value to disable.
+TRAIN_ENV_VARS=$(cat <<EOF
+{
     "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
     "CUDA_MODULE_LOADING": "EAGER",
     "TORCHINDUCTOR_COMPILE_THREADS": "1",
-    "RELAX_QWEN38_FLA_CONV_CACHE_REUSE": "1"
-}'
+    "RELAX_QWEN38_FLA_CONV_CACHE_REUSE": "1",
+    "RELAX_GLM53_DSA_SELECTION_REUSE": "${RELAX_GLM53_DSA_SELECTION_REUSE:-1}",
+    "RELAX_GLM53_DSA_TP_SPLIT": "${RELAX_GLM53_DSA_TP_SPLIT:-1}",
+    "RELAX_GLM53_DSA_CUDNN_BWD": "${RELAX_GLM53_DSA_CUDNN_BWD:-1}",
+    "RELAX_GLM53_KDA_OVERLAP": "${RELAX_GLM53_KDA_OVERLAP:-1}",
+    "RELAX_GLM53_ATTENTION_REUSE": "${RELAX_GLM53_ATTENTION_REUSE:-1}",
+    "RELAX_GLM53_MHC_POST": "${RELAX_GLM53_MHC_POST:-1}",
+    "RELAX_GLM53_MHC_PROJECTION": "${RELAX_GLM53_MHC_PROJECTION:-1}",
+    "RELAX_GLM53_SHARED_WEIGHT_GATHER": "${RELAX_GLM53_SHARED_WEIGHT_GATHER:-1}",
+    "RELAX_GLM53_COMBINE_REUSE": "${RELAX_GLM53_COMBINE_REUSE:-1}",
+    "RELAX_GLM53_SKIP_REPLAY_FC2": "${RELAX_GLM53_SKIP_REPLAY_FC2:-${RELAX_GLM53_COMBINE_REUSE:-1}}",
+    "RELAX_GLM53_P2P_SHAPES": "${RELAX_GLM53_P2P_SHAPES-plan}",
+    "RELAX_GLM53_RETAIN_PP_OUTPUTS": "${RELAX_GLM53_RETAIN_PP_OUTPUTS:-1}",
+    "RELAX_GLM53_PIPELINE_ADAM": "${RELAX_GLM53_PIPELINE_ADAM:-1}"
+}
+EOF
+)
 
 CKPT_ARGS=(
     --hf-checkpoint "${HF_CHECKPOINT}"

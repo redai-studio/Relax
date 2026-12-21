@@ -339,6 +339,25 @@ def test_glm53_flash_sft_preserves_bridge_layout_and_omits_draft_block(monkeypat
     assert not provider.mtp_use_repeated_layer
 
 
+def test_glm53_flash_rejects_lora_weight_gather(monkeypatch):
+    monkeypatch.setenv("RELAX_GLM53_SHARED_WEIGHT_GATHER", "1")
+
+    class GLM53FlashModelProvider(_FakeProvider):
+        vision_dp_when_tp = False
+
+    module, _ = _load_model_provider(monkeypatch, GLM53FlashModelProvider())
+    args = _bridge_args(
+        loss_type="sft",
+        lora_rank=8,
+        qkv_format="thd",
+        hybrid_layer_pattern=None,
+        dynamic_context_parallel=False,
+        enable_mtp_training=False,
+    )
+    with pytest.raises(ValueError, match="LoRA"):
+        module.get_model_provider_func(args)
+
+
 @pytest.mark.parametrize("inherited_backend", ["none", "cudnn"])
 @pytest.mark.parametrize(
     "backend,legacy_fusion,expected_backend",

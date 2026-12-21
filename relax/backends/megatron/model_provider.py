@@ -862,7 +862,7 @@ def get_model_provider_func(
         if is_lora_enabled(args):
             provide_with_cp_probe = wrap_model_provider_with_lora(provide_with_cp_probe, args)
 
-        if is_glm53_flash and (provider._relax_glm53_sft or Envs.RELAX_GLM53_DSA_SELECTION_REUSE):
+        if is_glm53_flash and Envs.RELAX_GLM53_DSA_SELECTION_REUSE:
             from relax.models.glm53_flash import configure_dsa_selection_reuse
 
             provide_with_lora = provide_with_cp_probe

@@ -17,8 +17,9 @@ from relax.backends.megatron.data import DataIterator
 
 
 class _PackedP2P(P2PCommunicator):
-    def __init__(self, pp_group: torch.distributed.ProcessGroup, config: Any, sizes: list[int]) -> None:
+    def __init__(self, pp_group: torch.distributed.ProcessGroup, config: Any, sizes: list[int], check: bool) -> None:
         super().__init__(pp_group, config)
+        self.check = check
         width = _get_pipeline_hidden_size(config)
         table = get_schedule_table(
             len(sizes), config.virtual_pipeline_model_parallel_size or 1, config.microbatch_group_size_per_vp_stage
@@ -39,12 +40,20 @@ class _PackedP2P(P2PCommunicator):
     ) -> tuple[list[int], list[int]]:
         prev = next(self.forward_shapes) if recv_prev else [0, 0, 0]
         following = next(self.backward_shapes) if recv_next else [0, 0, 0]
+        if self.check:
+            actual = super()._communicate_shapes(tensor_send_next, tensor_send_prev, recv_prev, recv_next)
+            if actual != (prev, following):
+                raise ValueError(f"THD pipeline shape mismatch {actual} vs {(prev, following)}")
         return prev, following
 
 
 def packed_pipeline_kwargs(args: Namespace, config: Any, data: DataIterator, count: int) -> dict[str, Any]:
+    mode = getattr(config, "_relax_p2p_shapes", "")
     if (
-        not config.variable_seq_lengths
+        mode not in ("check", "plan")
+        or config.context_parallel_size != 1
+        or not config.sequence_parallel
+        or not config.variable_seq_lengths
         or config.pipeline_p2p_fixed_shape
         or data.micro_batch_indices is None
         or data.dummy_micro_batch_offsets
@@ -58,5 +67,5 @@ def packed_pipeline_kwargs(args: Namespace, config: Any, data: DataIterator, cou
         size = sum(lengths[i] for i in data.micro_batch_indices[mb])
         sizes.append((size + (-size) % multiple) // tp)
     groups = _build_default_pg_collection()
-    comm = _PackedP2P(groups.pp, config, sizes)
+    comm = _PackedP2P(groups.pp, config, sizes, mode == "check")
     return {"p2p_communicator": comm, "pg_collection": groups}

@@ -1709,10 +1709,9 @@ def train_one_step(
     data_iterator, num_microbatches = _prepare_mtp_training_window(args, data_iterator, num_microbatches, model)
 
     config = getattr(model[0], "config", None)
-    glm53_sft = getattr(config, "_relax_glm53_sft", False)
     pipeline_adam = None
     if (
-        glm53_sft
+        getattr(config, "_relax_pipeline_adam", False)
         and len(model) == 2
         and num_microbatches >= 2
         and args.use_precision_aware_optimizer
@@ -1960,7 +1959,11 @@ def train_one_step(
     if Envs.ENABLE_ROUTING_REPLAY:
         forward_step = RoutingReplay.forward_stage()(forward_step)
     pipeline_kwargs = {}
-    if glm53_sft and config.pipeline_model_parallel_size > 1 and args.use_dynamic_batch_size:
+    if (
+        getattr(config, "_relax_p2p_shapes", "")
+        and config.pipeline_model_parallel_size > 1
+        and args.use_dynamic_batch_size
+    ):
         from relax.backends.megatron.packed_p2p import packed_pipeline_kwargs
 
         pipeline_kwargs = packed_pipeline_kwargs(args, config, data_iterator[0], num_microbatches)

@@ -13254,7 +13254,7 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/absorbed_m
 
 +    @property
 +    def _gather_qo(self) -> bool:
-+        return self.training and getattr(self.config, "_relax_glm53_sft", False)
++        return self.training and getattr(self.config, "_relax_dsa_tp_split", False)
 +
      def _get_v_up_weight(self) -> torch.Tensor:
          """Return V up-projection weight in per-head layout."""
@@ -13769,12 +13769,13 @@ diff --git a/megatron/core/transformer/hyper_connection.py b/megatron/core/trans
 
          if config.use_fused_mhc:
              if config.mhc_norm_eps_inside_sqrt or config.mhc_keep_mappings_in_fp32:
-@@ -364,6 +389,19 @@
+@@ -364,6 +389,20 @@
              self._h_aggregate_op = native_h_aggregate
              self._h_aggregate_into_op = native_h_aggregate_into
              self._h_post_bda_op = native_h_post_bda
 +            if (
-+                getattr(config, "_relax_glm53_sft", False)
++                getattr(config, "_relax_mhc_post", False)
++                and config.bf16
 +                and config.mhc_keep_mappings_in_fp32
 +                and self.n == 4
 +                and self.hidden_size == 4096
@@ -13782,14 +13783,14 @@ diff --git a/megatron/core/transformer/hyper_connection.py b/megatron/core/trans
 +                from megatron.core.fusions.fused_mhc_kernels import fused_h_post_bda
 +
 +                self._h_post_bda_op = partial(fused_h_post_bda, backend="triton")
-+                if config.recompute_granularity == "full" and config.mhc_norm_eps_inside_sqrt:
-+                    # The outer checkpoint already limits the lifetime of the FP32 projection input.
-+                    self._proj_rms_op = partial(native_proj_rms, eps_inside_sqrt=True)
-+                    self._checkpoint_proj = False
++            if getattr(config, "_relax_mhc_projection", False):
++                # Replay consumes the saved projection instead of checkpointing its FP32 input.
++                self._proj_rms_op = partial(native_proj_rms, eps_inside_sqrt=True)
++                self._checkpoint_proj = False
              self._proj_rms_compute_h_op = None
 
          self._init_weights()
-@@ -398,7 +436,7 @@
+@@ -398,7 +437,7 @@
          # projection. This avoids retaining a full FP32 copy of the residual stream.
          x_2d = x.reshape(s * b, nC)
          weight = self.mapping_proj.weight
@@ -13798,7 +13799,7 @@ diff --git a/megatron/core/transformer/hyper_connection.py b/megatron/core/trans
              proj, r = checkpoint(
                  self._proj_rms_op,
                  x_2d,
-@@ -445,7 +483,7 @@
+@@ -445,7 +484,7 @@
          return h_pre, h_post, h_res
 
      @nvtx_decorator(message="HyperConnection::compute_mappings")
@@ -13807,7 +13808,7 @@ diff --git a/megatron/core/transformer/hyper_connection.py b/megatron/core/trans
          """
          Compute mHC mappings from input hidden states.
 
-@@ -482,7 +520,7 @@
+@@ -482,7 +521,7 @@
          else:
              # Native path: separate proj_rms + _compute_h
              with torch.cuda.nvtx.range("HyperConnection::projection_and_get_norm"):
@@ -13816,7 +13817,7 @@ diff --git a/megatron/core/transformer/hyper_connection.py b/megatron/core/trans
              with torch.cuda.nvtx.range("HyperConnection::compute_h"):
                  h_pre, h_post, h_res = self._compute_h(proj, r)
              h_res = h_res.view(s, b, self.n, self.n)
-@@ -679,13 +717,38 @@
+@@ -679,13 +718,41 @@
              h_post: [s, b, n] - expansion weights
              residual: [s, b, n*C] - residual view for fused_h_res_h_post_bda
          """
@@ -13858,7 +13859,10 @@ diff --git a/megatron/core/transformer/hyper_connection.py b/megatron/core/trans
 +                projection = self._projection_and_get_norm(hs_for_mappings)
 +                proj, inv = projection
 +                scope[0].append((self, (proj.reshape(-1, 24), inv.reshape(-1, 1).contiguous())))
-+        h_pre, h_post, h_res = self.compute_mappings(hs_for_mappings, projection)
++        if projection is None:
++            h_pre, h_post, h_res = self.compute_mappings(hs_for_mappings)
++        else:
++            h_pre, h_post, h_res = self.compute_mappings(hs_for_mappings, projection)
 
          # Aggregate for layer input
          with torch.cuda.nvtx.range("HyperConnection::aggregate"):
@@ -13962,7 +13966,7 @@ diff --git a/megatron/core/fusions/fused_mhc_kernels.py b/megatron/core/fusions/
 diff --git a/megatron/core/tensor_parallel/layers.py b/megatron/core/tensor_parallel/layers.py
 --- a/megatron/core/tensor_parallel/layers.py
 +++ b/megatron/core/tensor_parallel/layers.py
-@@ -556,6 +556,49 @@
+@@ -556,6 +556,51 @@
          }
 
 
@@ -13973,6 +13977,9 @@ diff --git a/megatron/core/tensor_parallel/layers.py b/megatron/core/tensor_para
 +    def forward(ctx, x, w, group, layout):
 +        world = group.size()
 +        assert world == 4 and w.dtype == x.dtype == torch.bfloat16
++        main_grad = getattr(w, "main_grad", None)
++        if not w.requires_grad or main_grad is None or main_grad.dtype != torch.float32:
++            raise ValueError("GLM Flash weight gather requires trainable DDP weights with FP32 main_grad")
 +        packed = w.new_empty((world * w.size(0), w.size(1)))
 +        torch.distributed.all_gather_into_tensor(packed, w, group=group)
 +        rows, cols = w.shape
@@ -13992,7 +13999,6 @@ diff --git a/megatron/core/tensor_parallel/layers.py b/megatron/core/tensor_para
 +    @staticmethod
 +    def backward(ctx, dy):
 +        x, w, full = ctx.saved_tensors
-+        assert w.main_grad.dtype == torch.float32
 +        grad = dy.reshape(-1, dy.size(-1))
 +        dw = torch.mm(grad.T, x.reshape(-1, x.size(-1)), out_dtype=torch.float32)
 +        rows, cols = w.shape
@@ -14027,7 +14033,7 @@ diff --git a/megatron/core/transformer/moe/shared_experts.py b/megatron/core/tra
              pg_collection=pg_collection,
          )
 
-+        self.local_tokens = getattr(config, "_relax_glm53_sft", False)
++        self.local_tokens = getattr(config, "_relax_shared_weight_gather", False)
 +        if self.local_tokens:
 +            assert config.sequence_parallel and config.moe_shared_expert_overlap and self.tp_group.size() == 4
 +            assert not gate and not config.add_bias_linear and config.gradient_accumulation_fusion
@@ -14115,7 +14121,7 @@ diff --git a/megatron/core/ssm/gated_delta_net/kda.py b/megatron/core/ssm/gated_
              name=(name + ".beta_proj") if name is not None else None,
          )
 
-+        self.overlap_input = getattr(config, "_relax_glm53_sft", False)
++        self.overlap_input = getattr(config, "_relax_kda_overlap", False)
 +        if self.overlap_input:
 +            from torch.distributed import _symmetric_memory
 +
@@ -14277,23 +14283,24 @@ diff --git a/megatron/core/recompute.py b/megatron/core/recompute.py
 
  from megatron.core.context_parallel import ContextParallelLayoutState, CPLayout
  from megatron.core.fp4_utils import get_fp4_context
-@@ -16,6 +18,28 @@
+@@ -16,6 +18,29 @@
  from megatron.core.utils import make_viewless_tensor
 
 
-+def _with_attention_outputs(forward, keep_mla):
++def _with_attention_outputs(forward, *, reuse, cudnn_bwd, keep_mla):
 +    """Keep ordered outputs local to this checkpoint and its replay."""
 +    from megatron.core.ssm.gated_delta_net.kda import checkpoint_kda
 +    from megatron.core.transformer.experimental_attention_variant.ops.sparse_mla import checkpoint_mla
 +
-+    kda, mla = deque(), deque()
++    kda = deque() if reuse else None
++    mla = deque() if reuse and cudnn_bwd and keep_mla else None
 +
 +    @wraps(forward)
 +    def run(*args, **kwargs):
 +        # Capture grad mode outside SparseMLA.forward, which always runs under no_grad.
 +        kda_token = checkpoint_kda.set(kda)
-+        # The first stage also uses NoPE, but recomputes instead of retaining MLA outputs.
-+        mla_token = checkpoint_mla.set((mla if keep_mla else None, is_grad_enabled()))
++        # NoPE backward is independent of whether this stage retains MLA outputs.
++        mla_token = checkpoint_mla.set((mla, is_grad_enabled()) if cudnn_bwd else None)
 +        try:
 +            return forward(*args, **kwargs)
 +        finally:
@@ -14306,17 +14313,22 @@ diff --git a/megatron/core/recompute.py b/megatron/core/recompute.py
  def checkpointed_forward(
      self: MegatronModule,
      hidden_states: Tensor,
-@@ -225,6 +249,14 @@
+@@ -225,6 +250,19 @@
              input_ids,
          )
          if use_checkpoint:
-+            if getattr(self.config, "_relax_glm53_sft", False):
-+                from megatron.core.transformer.hyper_connection import with_mhc_projection_cache
++            reuse = getattr(self.config, "_relax_attention_reuse", False)
++            cudnn_bwd = getattr(self.config, "_relax_dsa_cudnn_bwd", False)
++            if reuse or cudnn_bwd:
++                keep_mla = not self.pre_process or self.config.pipeline_model_parallel_size == 1
++                cf = _with_attention_outputs(cf, reuse=reuse, cudnn_bwd=cudnn_bwd, keep_mla=keep_mla)
++            if getattr(self.config, "_relax_combine_reuse", False):
 +                from megatron.core.transformer.moe.fused_a2a import with_checkpoint_combine
 +
-+                keep_mla = not self.pre_process or self.config.pipeline_model_parallel_size == 1
-+                cf = _with_attention_outputs(cf, keep_mla)
 +                cf = with_checkpoint_combine(cf)
++            if getattr(self.config, "_relax_mhc_projection", False):
++                from megatron.core.transformer.hyper_connection import with_mhc_projection_cache
++
 +                cf = with_mhc_projection_cache(cf)
              if getattr(self.config, "moe_enable_ultraep", False):
                  from megatron.core.transformer.moe.ultra_ep import with_checkpoint_placements
@@ -14443,7 +14455,7 @@ diff --git a/megatron/core/transformer/moe/experts.py b/megatron/core/transforme
          # offload group must not hold such a tensor. The commit still happens after fc2 (below).
 -        output, output_bias = apply_module(self.linear_fc2)(bias_act_output, tokens_per_expert)
 +        scope = None
-+        if getattr(self.config, "_relax_glm53_sft", False) and bias_act_output.numel():
++        if getattr(self.config, "_relax_skip_replay_fc2", False) and bias_act_output.numel():
 +            from megatron.core.transformer.moe.fused_a2a import _combine_scope
 +
 +            scope = _combine_scope.get()
@@ -14491,7 +14503,7 @@ diff --git a/megatron/core/transformer/moe/token_dispatcher.py b/megatron/core/t
          return hidden_states, permuted_probs
 
      def get_restored_hidden_states_by_experts(self, hidden_states: torch.Tensor) -> torch.Tensor:
-+        if getattr(self.config, "_relax_glm53_sft", False) and hidden_states.numel():
++        if getattr(self.config, "_relax_skip_replay_fc2", False) and hidden_states.numel():
 +            from megatron.core.transformer.moe.fused_a2a import _combine_scope
 +
 +            scope = _combine_scope.get()
