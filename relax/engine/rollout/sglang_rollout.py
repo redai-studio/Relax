@@ -976,18 +976,18 @@ async def generate_and_rm_group(
         for sample in group:
             state.opd_manager.response_stats.admit(sample.response_key, sample.metadata["teacher_id"])
 
-    stagger_cfg = PrefillStaggerConfig.from_args(args)
-    stagger_coordinator = (
-        GroupPrefillCoordinator(stagger_cfg, abort_check=lambda: state.aborted)
+    stagger_coordinator = None
+    if not evaluation and getattr(args, "rollout_group_prefill_stagger", False):
+        stagger_cfg = PrefillStaggerConfig.from_args(args)
         if is_eligible_for_prefill_stagger(
             stagger_cfg,
             group,
             evaluation=evaluation,
             args=args,
             routing_policies=router_routing_policies(args),
-        )
-        else None
-    )
+            tokenizer=getattr(state, "tokenizer", None),
+        ):
+            stagger_coordinator = GroupPrefillCoordinator(stagger_cfg, abort_check=lambda: state.aborted)
 
     tasks = []
     generate_sample = observe_eval_task(generate_and_rm) if evaluation else generate_and_rm
@@ -997,7 +997,7 @@ async def generate_and_rm_group(
             seed = state.group_sampling_seeds[slot]
             current_sampling_params["sampling_seed"] = seed
         if stagger_coordinator is not None:
-            role = StaggerRole(coordinator=stagger_coordinator, is_leader=(pos == 0), slot=slot)
+            role = StaggerRole(coordinator=stagger_coordinator, is_leader=(pos == 0))
 
             async def _run_with_stagger(
                 _sample: Sample = sample,

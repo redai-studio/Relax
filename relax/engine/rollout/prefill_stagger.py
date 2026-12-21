@@ -14,8 +14,8 @@ Safety guarantees:
    - Pre-dispatch watchdog bounds waiting until the leader actually starts its
      engine request (guards against leader queueing/preprocessing stalls).
    - Stagger timer starts only when the leader actually dispatches the request,
-     releasing followers on an explicit prefix-ready signal or on timeout,
-     without ever waiting for full leader decode.
+     releasing followers on timeout or early leader completion without waiting
+     for full leader decode.
 3. Any leader error, cancellation, abort, or early exit immediately wakes all
    followers so the group can never deadlock.
 4. Per-slot sampling seeds, logprobs, cancellation, retry, and reward semantics
@@ -58,36 +58,61 @@ class PrefillStaggerConfig:
         )
 
 
-def _sample_prompt_identity(sample: Any) -> Any:
+def _get_preencoded_ids(sample: Any) -> list[int] | None:
     prompt_ids = getattr(sample, "prompt_token_ids", None)
+    if prompt_ids is not None:
+        return list(prompt_ids)
+    metadata = getattr(sample, "metadata", None)
+    if isinstance(metadata, dict):
+        meta_ids = metadata.get("prompt_token_ids")
+        if isinstance(meta_ids, list) and meta_ids:
+            return meta_ids
+    return None
+
+
+def _sample_prompt_identity(sample: Any) -> Any:
+    prompt_ids = _get_preencoded_ids(sample)
     if prompt_ids is not None:
         return ("ids", tuple(prompt_ids))
     return ("prompt", getattr(sample, "prompt", None))
 
 
-def _sample_prompt_token_count(sample: Any) -> int | None:
-    prompt_ids = getattr(sample, "prompt_token_ids", None)
+def _sample_prompt_token_count(sample: Any, *, tokenizer: Any = None) -> int | None:
+    prompt_ids = _get_preencoded_ids(sample)
     if prompt_ids is not None:
         return len(prompt_ids)
     tokens = getattr(sample, "tokens", None)
     resp_len = int(getattr(sample, "response_length", 0) or 0)
     if tokens:
         return max(0, len(tokens) - resp_len)
+    prompt = getattr(sample, "prompt", None)
+    if tokenizer is not None and isinstance(prompt, str) and prompt:
+        try:
+            encoded = tokenizer.encode(prompt, add_special_tokens=False)
+            return len(encoded)
+        except Exception:
+            return None
     return None
 
 
 def _is_multi_engine_without_manual_routing(
     args: Any,
-    routing_policies: Sequence[str] | None,
+    routing_policies: Sequence[str | None] | None,
 ) -> bool:
-    """Detect multi-engine rollouts where group requests are not pinned to one
+    """Detect multi-engine rollouts where prefill is not pinned to one
     engine."""
     if routing_policies is None:
         return False
-    if "manual" in routing_policies:
+    # router_routing_policies() returns (policy,) or (prefill_policy, decode_policy)
+    # under P/D disaggregation. Only prefill-stage manual affinity guarantees prefix reuse.
+    prefill_policy = routing_policies[0] if routing_policies else None
+    if prefill_policy == "manual":
         return False
-    server_urls = getattr(args, "sglang_server_urls", None)
-    if server_urls and len(server_urls) > 1:
+    external_addrs = getattr(args, "rollout_external_engine_addrs", None)
+    if external_addrs and len(external_addrs) > 1:
+        return True
+    prefill_servers = int(getattr(args, "prefill_num_servers", 0) or 0)
+    if prefill_servers > 1:
         return True
     rollout_gpus = int(getattr(args, "rollout_num_gpus", 0) or 0)
     gpus_per_engine = int(getattr(args, "rollout_num_gpus_per_engine", 0) or 0)
@@ -102,7 +127,8 @@ def is_eligible_for_prefill_stagger(
     *,
     evaluation: bool = False,
     args: Any = None,
-    routing_policies: Sequence[str] | None = None,
+    routing_policies: Sequence[str | None] | None = None,
+    tokenizer: Any = None,
 ) -> bool:
     """Only enable staggering for homogeneous first-turn training groups."""
     if not config.enabled or evaluation or len(group) <= 1:
@@ -129,8 +155,8 @@ def is_eligible_for_prefill_stagger(
             return False
 
     if config.min_prompt_tokens > 0:
-        prompt_tokens = _sample_prompt_token_count(group[0])
-        if prompt_tokens is not None and prompt_tokens < config.min_prompt_tokens:
+        prompt_tokens = _sample_prompt_token_count(group[0], tokenizer=tokenizer)
+        if prompt_tokens is None or prompt_tokens < config.min_prompt_tokens:
             return False
 
     return True
@@ -142,7 +168,6 @@ class StaggerRole:
 
     coordinator: "GroupPrefillCoordinator"
     is_leader: bool
-    slot: int
 
 
 _ACTIVE_STAGGER_ROLE: ContextVar[StaggerRole | None] = ContextVar("relax_prefill_stagger_role", default=None)
@@ -179,7 +204,6 @@ class GroupPrefillCoordinator:
         self._release_event = asyncio.Event()
 
         self.leader_dispatched_at: float | None = None
-        self.released_at: float | None = None
         self.release_reason: str | None = None
         self.follower_wait_times: list[float] = []
 
@@ -190,10 +214,6 @@ class GroupPrefillCoordinator:
             self._dispatched_event.set()
             if self.config.stagger_timeout_s <= 0.0:
                 self._release("zero_stagger")
-
-    def mark_prefix_ready(self) -> None:
-        """Called when a reliable prefix-cache-ready event is received."""
-        self._release("prefix_ready")
 
     def mark_leader_finished(self, *, failed: bool = False, cancelled: bool = False) -> None:
         """Called in leader's finally block to guarantee followers always
@@ -214,7 +234,6 @@ class GroupPrefillCoordinator:
             self._dispatched_event.set()
         if not self._release_event.is_set():
             self.release_reason = reason
-            self.released_at = self._clock()
             self._release_event.set()
 
     async def wait_for_leader(self) -> str:
