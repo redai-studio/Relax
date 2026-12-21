@@ -15,10 +15,10 @@ import httpx
 import ray
 
 from relax.backends.sglang.admin_auth import get_engine_admin_headers
-from relax.utils.chat_template import encode_generation_ids
-from relax.utils.genrm_metrics import observe_genrm_invocation
 from relax.core.node_group_affinity import genrm_elastic_enabled
+from relax.utils.chat_template import encode_generation_ids
 from relax.utils.genrm_client import GenRMInterrupted, GenRMLease, genrm_request_lease
+from relax.utils.genrm_metrics import observe_genrm_invocation
 from relax.utils.http_utils import _post, is_expected_sglang_499
 from relax.utils.logging_utils import get_logger
 from relax.utils.misc import load_function
@@ -160,13 +160,19 @@ class PartialGenRM:
         self._check_abort()
         if self._client is None:
             concurrency = self.args.reward_max_concurrency or 64
-            self._client = httpx.AsyncClient(limits=httpx.Limits(max_connections=concurrency), timeout=None)
+            self._client = httpx.AsyncClient(
+                limits=httpx.Limits(max_connections=concurrency), timeout=None, trust_env=False
+            )
         self.active[request_id] = url
         try:
             # Judge traffic has its own HTTP connection pool.
             if lease is not None:
                 lease.dispatched = True
-            result = await _post(self._client, f"{url}/generate", {**payload, "rid": request_id}, max_retries=1)
+            # Replayed checkpoints perform no request.
+            with observe_genrm_invocation() as invocation:
+                if invocation is not None:
+                    invocation.attempts += 1
+                result = await _post(self._client, f"{url}/generate", {**payload, "rid": request_id}, max_retries=1)
             if lease is not None:
                 lease.observe_response(result)
             return result

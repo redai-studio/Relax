@@ -183,6 +183,7 @@ class GenRM(Base):
     """
 
     rollout_backend: RolloutJudgeBackend | None = None
+    _elastic = False
 
     def __init__(
         self,
@@ -273,7 +274,11 @@ class GenRM(Base):
         """
         return None
 
-    @app.post("/generate", response_model_exclude_none=True, responses={503: {"description": "GenRM is temporarily unavailable. Retry the request."}})
+    @app.post(
+        "/generate",
+        response_model_exclude_none=True,
+        responses={503: {"description": "GenRM is temporarily unavailable. Retry the request."}},
+    )
     async def generate(self, request: GenerateRequest) -> GenerateResponse:
         """Generate response for given chat messages.
 
@@ -380,7 +385,10 @@ class GenRM(Base):
         self, route_key: Optional[str], messages: list[dict], sampling_params: Optional[dict] = None
     ) -> str:
         """Generate judge text on an engine of the selected instance."""
-        key = self._resolve_instance_key(route_key)
+        if self._elastic:
+            key = self._resolve_instance_key(route_key)
+        else:
+            key, _, host, port = self._pick_engine(route_key)
         sampling_config = self.instance_specs[key]["sampling_config"]
         chat_template_kwargs = sampling_config.get("chat_template_kwargs", {}) or {}
         defaults = {
@@ -440,10 +448,10 @@ class GenRM(Base):
                         status_code=503, detail="GenRM generation was interrupted", headers={"Retry-After": "1"}
                     )
                 else:
-                    _, _, host, port = self._pick_engine(route_key)
                     resp = await self._http_client.post(f"http://{host}:{port}{path}", json=payload)
                     resp.raise_for_status()
-                break
+                    output = resp.json()
+                    break
             except GenRMUnavailable as e:
                 raise HTTPException(status_code=503, detail=str(e), headers={"Retry-After": "1"}) from e
             except httpx.HTTPError as e:
@@ -455,12 +463,15 @@ class GenRM(Base):
                     # A transport error means this engine may be gone and its
                     # replacement will come back on a different port, so drop the
                     # cache and re-pick — retrying the same dead host is useless.
-                    if status == 0 and not self._elastic:
-                        self._engine_caches[key].invalidate()
+                    if not self._elastic:
+                        if status == 0:
+                            self._engine_caches[key].invalidate()
+                        _, _, host, port = self._pick_engine(route_key)
                     await asyncio.sleep(0.3 * attempt)
                     continue
                 raise
-        output = resp.json()
+        else:
+            raise RuntimeError("GenRM retry limit must be positive")
         if has_image:
             return output["choices"][0]["message"]["content"] or ""
         return output.get("text", "")

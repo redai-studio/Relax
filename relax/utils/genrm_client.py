@@ -55,6 +55,9 @@ class GenRMLease:
 
     def observe_response(self, output: dict) -> str | None:
         reason = ((output.get("meta_info") or {}).get("finish_reason") or {}).get("type")
+        if reason is None and output.get("choices"):
+            # Multimodal requests use the OpenAI chat response format.
+            reason = output["choices"][0].get("finish_reason")
         self.terminal = reason in {"stop", "length", "abort"}
         return reason
 

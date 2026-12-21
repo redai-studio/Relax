@@ -66,6 +66,8 @@ genrm_autoscalers:
     max_engines: 2
 ```
 
+自动缩容的下限取 `min_engines` 和初始副本数中的较大值。即使初始副本数高于 `min_engines`，自动扩容仍会根据负载触发，最多扩至 `max_engines`。
+
 此配置的状态、触发条件和历史可通过 `/autoscaler-genrm-reward` 查询，也可使用 `python -m relax.utils.autoscaler.monitor --url http://localhost:8000/autoscaler-genrm-reward` 查看。
 
 ## HTTP 端点

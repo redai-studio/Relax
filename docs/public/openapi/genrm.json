@@ -48,6 +48,26 @@
         }
       }
     },
+    "/v1/chat/completions": {
+      "post": {
+        "summary": "Chat Completions",
+        "operationId": "chat_completions_v1_chat_completions_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Chat Completions V1 Chat Completions Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/engines": {
       "get": {
         "summary": "Engines",
@@ -782,13 +802,35 @@
         "type": "object",
         "required": ["messages"],
         "title": "GenerateRequest",
-        "description": "Request model for genRM generation (OpenAI chat format).\n\nAccepts a list of messages in OpenAI format with optional sampling params."
+        "description": "Request model for genRM generation (OpenAI chat format).\n\nImage inputs use OpenAI `image_url` parts in message content. Image\nrequests accept temperature, top_p, top_k, and max_new_tokens in\nsampling_params."
       },
       "GenerateResponse": {
         "properties": {
           "response": {
             "type": "string",
             "title": "Response"
+          },
+          "weight_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Weight Version"
+          },
+          "weight_epoch": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Weight Epoch"
           }
         },
         "type": "object",

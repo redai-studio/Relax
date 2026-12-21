@@ -341,6 +341,44 @@ def test_fetch_engines_all_dead_returns_empty():
     assert engines == []
 
 
+@pytest.mark.parametrize(
+    ("replicas", "queue", "minimum", "expected_target"),
+    [(2, 100, 1, 3), (2, 0, 1, None), (3, 0, 1, 2), (3, 0, 3, None)],
+)
+def test_genrm_autoscaling_respects_baseline_and_configured_minimum(replicas, queue, minimum, expected_target):
+    payload = _engines_payload([{"rank": i, "url": f"http://judge-{i}", "status": "active"} for i in range(replicas)])
+    capacity = payload["models"].pop("default")
+    capacity.update(min_replicas=2, current_replicas=replicas, draining_replicas=0)
+    payload.update(role="genrm", models={"judge": capacity})
+    session = _FakePostSession(get_payload=payload, post_payload={"request_id": "scale", "status": "PENDING"})
+    service = _service(session)
+    service.config = AutoscalerConfig(
+        rollout_service_url="http://serve/rollout", genrm_model="judge", min_engines=minimum, max_engines=3
+    )
+    service.config.scale_in_policy.condition_duration_secs = 0
+    service.config.scale_out_policy.condition_duration_secs = 0
+    service.decision_engine = ScalingDecisionEngine(service.config)
+    service.metrics_collector = Mock()
+    service.metrics_collector.collect_all = AsyncMock(return_value={})
+    service.metrics_collector.get_aggregated_metrics.return_value = AggregatedMetrics(
+        num_engines=replicas, total_queue_reqs=queue, coverage=1, is_empty=False
+    )
+
+    asyncio.run(service._evaluate_and_scale())
+
+    service.metrics_collector.collect_all.assert_awaited_once()
+    status = asyncio.run(service.get_autoscaler_status())
+    assert status.min_engines == max(2, minimum)
+    assert service.config.min_engines == minimum
+    if expected_target is None:
+        assert service._state.last_decision.action == ScalingAction.NONE
+        assert not session.post_calls
+    else:
+        ((url, body),) = session.post_calls
+        assert url == ("http://serve/genrm/scale_out" if queue else "http://serve/genrm/scale_in")
+        assert body["num_replicas"] == expected_target
+
+
 def test_genrm_counts_allocated_baseline_while_it_is_offloaded():
     capacity = {
         "min_replicas": 1,

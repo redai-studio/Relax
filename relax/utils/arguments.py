@@ -16,6 +16,7 @@ from sglang_router.launch_router import RouterArgs
 from relax.algorithms import get_algorithm, list_algorithm_names
 from relax.backends.sglang.arguments import sglang_parse_args
 from relax.backends.sglang.arguments import validate_args as sglang_validate_args
+from relax.core.node_group_affinity import genrm_elastic_enabled
 from relax.engine.sft.data_pipeline_config import configure_sft_data_pipeline
 from relax.engine.sft.runtime import is_dpo_mode, is_offline_mode, is_sft_mode
 from relax.utils import device as device_utils
@@ -3610,14 +3611,16 @@ def _parse_genrm_elastic_config(config: object, name: str) -> dict:
 
 
 def _resolve_genrm_elastic_config(
-    instance: dict, defaults: dict, overrides: dict, args: argparse.Namespace, name: str
+    instance: dict, defaults: dict, overrides: dict, args: argparse.Namespace, name: str, *, enabled: bool
 ) -> dict | None:
     width = overrides.get("num_gpus_per_engine", defaults.get("num_gpus_per_engine"))
     engine_overrides = {**defaults.get("engine_config", {}), **overrides.get("engine_config", {})}
-    if width is None and not engine_overrides:
+    if not enabled and width is None and not engine_overrides:
         return None
     if width is None:
         width = instance["num_gpus_per_engine"]
+    if type(width) is not int or width <= 0:
+        raise ValueError(f"{name}.num_gpus_per_engine must be a positive integer.")
     gpus_per_node = args.num_gpus_per_node
     if gpus_per_node <= 0:
         raise ValueError("--num-gpus-per-node must be positive for elastic GenRM.")
@@ -3630,12 +3633,19 @@ def _resolve_genrm_elastic_config(
     }
     engine_config.update(engine_overrides)
 
-    # Elastic placement reserves one GPU per TP rank. PP and independent DP add ranks.
+    # GenRM never receives policy weight updates, so each replica must load its checkpoint.
+    if str(engine_config.get("load_format", "auto")).lower() == "dummy":
+        raise ValueError(f"{name} cannot use load_format=dummy for a frozen GenRM replica.")
+
+    # SGLang v1 counts independent DP ranks separately. GenRM owns its topology
+    # even when other rollout settings are inherited.
     if engine_config.get("pp_size", 1) != 1:
         raise ValueError(f"{name} requires pp_size=1 because all {width} reserved GPUs are used for TP.")
-    dp_attention = engine_config.get("enable_dp_attention", getattr(args, "sglang_enable_dp_attention", False))
-    if engine_config.get("dp_size", 1) != 1 and not dp_attention:
-        raise ValueError(f"{name} requires dp_size=1 unless enable_dp_attention is enabled.")
+    if engine_config.get("dp_size", 1) != 1:
+        raise ValueError(f"{name} requires dp_size=1. Use attn_dp_size for attention DP.")
+    attn_dp = engine_config.get("attn_dp_size", 1)
+    if type(attn_dp) is not int or attn_dp <= 0 or width % attn_dp:
+        raise ValueError(f"{name}.engine_config.attn_dp_size must be a positive divisor of TP size {width}.")
     return {"num_gpus_per_engine": width, "engine_config": engine_config}
 
 
@@ -3651,7 +3661,10 @@ def _resolve_genrm_instances(args) -> dict:
         getattr(args, "genrm_elastic_config", None), "--genrm-elastic-config"
     )
     instances = args.genrm_instances
+    elastic_enabled = genrm_elastic_enabled(args)
     if getattr(args, "genrm_backend", "model") == "rollout":
+        if elastic_enabled or elastic_defaults:
+            raise ValueError("--genrm-backend rollout cannot configure dedicated elastic GenRM replicas.")
         if instances is not None or args.genrm_model_path is not None or args.genrm_engine_config is not None:
             raise ValueError("--genrm-backend rollout cannot configure a dedicated GenRM engine.")
         if not args.fully_async or args.hybrid or args.train_backend != "megatron":
@@ -3700,7 +3713,7 @@ def _resolve_genrm_instances(args) -> dict:
             name = f"--genrm-instances[{key!r}].elastic_config"
             overrides = _parse_genrm_elastic_config(spec.get("elastic_config"), name)
             instance["elastic_config"] = _resolve_genrm_elastic_config(
-                instance, elastic_defaults, overrides, args, name
+                instance, elastic_defaults, overrides, args, name, enabled=elastic_enabled
             )
             resolved[key] = instance
         return resolved
@@ -3716,7 +3729,7 @@ def _resolve_genrm_instances(args) -> dict:
         "sampling_config": args.genrm_sampling_config or {},
     }
     instance["elastic_config"] = _resolve_genrm_elastic_config(
-        instance, elastic_defaults, {}, args, "--genrm-elastic-config"
+        instance, elastic_defaults, {}, args, "--genrm-elastic-config", enabled=elastic_enabled
     )
     return {_GENRM_DEFAULT_INSTANCE_KEY: instance}
 

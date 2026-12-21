@@ -193,15 +193,36 @@ def test_genrm_elastic_config_inherits_omitted_fields(_arguments_module, overrid
         ({"engine_config": {"model_path": "/other"}}, None, "cannot override these fields: model_path"),
         ({"num_gpus_per_engine": 4, "engine_config": {"pp_size": 2}}, None, "pp_size=1"),
         ({"num_gpus_per_engine": 4}, {"tp_size": 4, "pp_size": 2}, "pp_size=1"),
-        ({"num_gpus_per_engine": 4, "engine_config": {"dp_size": 2}}, None, "enable_dp_attention"),
+        ({"num_gpus_per_engine": 4, "engine_config": {"dp_size": 2}}, {"inherit_rollout_config": False}, "dp_size=1"),
+        ({"num_gpus_per_engine": 4, "engine_config": {"attn_dp_size": 3}}, None, "attn_dp_size"),
+        ({"engine_config": {"load_format": "dummy"}}, None, "dummy"),
+        (None, {"load_format": "dummy"}, "dummy"),
     ],
 )
 def test_genrm_elastic_config_rejects_invalid_placement_or_model_overrides(
     _resolve_genrm_instances, config, fixed_engine_config, message
 ):
-    args = _args(genrm_model_path="/judge", genrm_elastic_config=config, genrm_engine_config=fixed_engine_config)
+    args = _args(
+        genrm_model_path="/judge",
+        genrm_elastic=True,
+        genrm_elastic_config=config,
+        genrm_engine_config=fixed_engine_config,
+        sglang_enable_dp_attention=True,
+    )
     with pytest.raises(ValueError, match=message):
         _resolve_genrm_instances(args)
+
+
+def test_genrm_yaml_only_elastic_uses_new_placement(_resolve_genrm_instances, tmp_path):
+    config = tmp_path / "autoscaler.yaml"
+    config.write_text("enabled: false\ngenrm_autoscalers:\n  reward:\n    genrm_model: judge\n")
+    args = _args(
+        autoscaler_config=str(config),
+        genrm_instances={"judge": {"model_path": "/model", "num_gpus": 1, "engine_config": {"port": 1234}}},
+    )
+    spec = _resolve_genrm_instances(args)["judge"]
+    assert spec["engine_config"] == {"port": 1234}
+    assert spec["elastic_config"] == {"num_gpus_per_engine": 1, "engine_config": {}}
 
 
 def test_genrm_instances_requires_model_path(_resolve_genrm_instances):

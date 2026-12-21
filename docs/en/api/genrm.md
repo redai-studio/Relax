@@ -66,6 +66,8 @@ genrm_autoscalers:
     max_engines: 2
 ```
 
+The autoscaler keeps at least the larger of `min_engines` and the initial replica count. If the initial count exceeds `min_engines`, load can still trigger scale-out up to `max_engines`.
+
 The example publishes status, conditions, and scale history at `/autoscaler-genrm-reward`. Open the terminal monitor with `python -m relax.utils.autoscaler.monitor --url http://localhost:8000/autoscaler-genrm-reward`.
 
 ## HTTP Endpoints
