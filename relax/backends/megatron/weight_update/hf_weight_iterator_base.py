@@ -23,7 +23,11 @@ class HfWeightIteratorBase(ABC):
         self.model = model
         self.model_name = model_name
         self.quantization_config = quantization_config
-        self.param_filter = WeightSyncFilter(args, model)
+        preloaded_ple = args.qwen_ple_skip_frozen_sync and args.sglang_external_model_package in (
+            "relax.models.qwen4.preload",
+            "relax.models.qwen4.verify_refit",
+        )
+        self.param_filter = WeightSyncFilter(args, model, preloaded_ple=preloaded_ple)
 
     @abstractmethod
     def get_hf_weight_chunks(self, megatron_local_weights):

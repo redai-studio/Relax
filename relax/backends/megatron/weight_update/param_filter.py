@@ -12,7 +12,8 @@ import torch.distributed as dist
 
 
 class WeightSyncFilter:
-    def __init__(self, args: Namespace, model: Sequence[torch.nn.Module]) -> None:
+    def __init__(self, args: Namespace, model: Sequence[torch.nn.Module], *, preloaded_ple: bool = False) -> None:
+        self._preloaded_ple = preloaded_ple
         self.patterns: list[re.Pattern[str]] = []
         self._frozen_qwen_ple = args.qwen_ple_skip_frozen_sync
         self._model = model
@@ -30,12 +31,17 @@ class WeightSyncFilter:
             pattern = frozen_qwen_ple_skip_pattern(self._model, process_group, fsdp_turbo=self._fsdp_turbo)
             if pattern is not None:
                 self.patterns.append(re.compile(pattern))
+            elif self._preloaded_ple:
+                raise ValueError("Qwen4 PLE preloading requires a frozen CPU table")
             self._frozen_qwen_ple = False
         self.active = False
         if self.patterns:
             # A source can discover a replacement independently of its TP peers.
             # All ranks must take the same branch before parameter collectives.
-            ready = torch.tensor([all(role in self.completed for role in consumers)], dtype=torch.int32)
+            initialized = all(
+                role in self.completed or (self._preloaded_ple and role == "rollout") for role in consumers
+            )
+            ready = torch.tensor([initialized], dtype=torch.int32)
             dist.all_reduce(ready, op=dist.ReduceOp.MIN, group=process_group)
             self.active = bool(ready.item())
 

@@ -107,3 +107,23 @@ def test_default_filter_needs_no_extra_collectives(monkeypatch):
     policy = WeightSyncFilter(Namespace(train_backend="megatron", qwen_ple_skip_frozen_sync=False), [])
     policy.begin(("rollout",), object())
     assert not policy.should_skip("anything")
+
+
+def test_preloaded_ple_skips_first_rollout_and_replacement_but_not_raw_consumers(monkeypatch):
+    monkeypatch.setenv("QWEN38_PLE_CPU_OFFLOAD", "1")
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
+    args = Namespace(train_backend="megatron", qwen_ple_skip_frozen_sync=True)
+    policy = WeightSyncFilter(args, [_table_model(buffer=True)], preloaded_ple=True)
+    key = "decoder.layers.3.per_layer_embedding.ple_embedding.ngram_embedding.weight"
+    policy.begin(("rollout",), object())
+    assert policy.should_skip(key)
+    assert not policy.should_skip("decoder.layers.3.per_layer_embedding.projection.weight")
+    policy.reset()
+    policy.begin(("rollout",), object())
+    assert policy.should_skip(key)
+    policy.begin(("rollout", "raw"), object())
+    assert not policy.should_skip(key)
+
+    trainable = WeightSyncFilter(args, [_table_model(buffer=False, frozen=False)], preloaded_ple=True)
+    with pytest.raises(ValueError, match="frozen CPU"):
+        trainable.begin(("rollout",), object())
