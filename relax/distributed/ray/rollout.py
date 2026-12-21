@@ -1678,7 +1678,16 @@ class RolloutManager(ReloadableMixin):
         from relax.distributed.settlement import wait_all
 
         # Only an engine may send its admin credential to its own endpoint.
-        refs = [engine.abort_requests.remote() for engine in self.server.engines if engine]
+        # Engines being constructed have no requests or admin endpoint yet.
+        updates = self.rollout_updates
+        staged = getattr(updates.parallelism, "staged", ()) if updates else ()
+        refs = [
+            engine.abort_requests.remote()
+            for group in self.server.engine_groups
+            if group not in staged
+            for engine in group.engines
+            if engine
+        ]
         await asyncio.to_thread(wait_all, refs, 60)
 
     def _generate_batch(self, rollout_id: int) -> Any:

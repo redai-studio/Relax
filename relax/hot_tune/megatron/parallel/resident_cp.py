@@ -14,7 +14,7 @@ from megatron.core.utils import get_model_config
 from relax.engine.sft.runtime import is_sft_mode
 from relax.hot_tune.protocol import PreparedUpdate, UpdatePlan
 from relax.utils.data.wholepack_policy import enabled as wholepack_enabled
-from relax.utils.training.tensor_backper import TensorBackuper
+from relax.utils.training.tensor_backuper import TensorBackuper
 
 
 def validate_resident_cp(args, config):

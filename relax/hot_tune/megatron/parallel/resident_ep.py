@@ -26,7 +26,7 @@ from relax.backends.megatron.checkpoint_metadata import _collective_checkpoint_p
 from relax.hot_tune.megatron.optimizer import skip_unsharded_hdo_init
 from relax.hot_tune.protocol import PreparedUpdate, UpdatePlan
 from relax.utils.distributed_utils import get_gloo_group
-from relax.utils.training.tensor_backper import TensorBackuper
+from relax.utils.training.tensor_backuper import TensorBackuper
 
 from .resident_cp import available_cp_sizes, validate_resident_cp
 

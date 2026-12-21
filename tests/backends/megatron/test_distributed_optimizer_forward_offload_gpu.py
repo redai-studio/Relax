@@ -257,7 +257,12 @@ def test_distributed_optimizer_forward_offload_matches_resident_master(
             ):
                 left_opt, right_opt = left_child.optimizer, right_child.optimizer
                 for left_group, right_group in zip(left_opt.param_groups, right_opt.param_groups, strict=True):
-                    assert left_group["step"] == right_group["step"] == step + 1
+                    # FusedAdam skips empty local shards before creating the step counter.
+                    assert len(left_group["params"]) == len(right_group["params"])
+                    if left_group["params"]:
+                        assert left_group["step"] == right_group["step"] == step + 1
+                    else:
+                        assert "step" not in left_group and "step" not in right_group
                     assert left_group["lr"] == right_group["lr"] > 0
                     for left, right in zip(left_group["params"], right_group["params"], strict=True):
                         for key in ("master_param", "exp_avg", "exp_avg_sq"):
