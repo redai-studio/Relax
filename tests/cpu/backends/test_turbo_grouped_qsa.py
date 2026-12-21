@@ -143,7 +143,10 @@ def test_ulysses_partial_kv_groups(monkeypatch, grouped_ops, rank):
         qsa_triton_validate_prefix_mask=False,
         return_value=torch.empty(1, 0, 3, dtype=torch.int32),
     )
-    x = torch.randn(1, 3, 2, requires_grad=True)
+    # This checks head routing/autograd, not native low-precision numerics.
+    # Use float64: grouped and expanded-reference backward reduce head
+    # contributions differently, amplifying FP32 cancellation in x.grad.
+    x = torch.randn(1, 3, 2, dtype=torch.float64, requires_grad=True)
     mask = torch.tensor([[1, 1, 1, 1, 0, 0]])
 
     def run(validity):
@@ -161,7 +164,9 @@ def test_ulysses_partial_kv_groups(monkeypatch, grouped_ops, rank):
     with pytest.raises(ValueError, match="divisible"):
         run(mask)
     layer.config.num_attention_heads = 12
-    layer.q_proj, layer.k_proj, layer.v_proj = nn.Linear(2, 6144), nn.Linear(2, 768), nn.Linear(2, 768)
+    layer.q_proj = nn.Linear(2, 6144, dtype=x.dtype)
+    layer.k_proj = nn.Linear(2, 768, dtype=x.dtype)
+    layer.v_proj = nn.Linear(2, 768, dtype=x.dtype)
     layer.q_norm, layer.k_norm, layer.o_proj = nn.Identity(), nn.Identity(), nn.Identity()
     out = run(mask)
     assert grouped_ops.binding().plan.call_count == 1
