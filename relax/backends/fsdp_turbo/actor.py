@@ -150,8 +150,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         prepare_model_maybe_update_args(args)
         turbo_config = load_turbo_config(args.turbo_config)
         self.hf_config = AutoConfig.from_pretrained(args.hf_checkpoint, trust_remote_code=True)
-        # CP is SFT-only because GRPO logprob/advantage handling is not CP-aware;
-        # qwen4_exp shards fused sequences natively in its consolidated modeling.
+        # Qwen4-Exp supports Ulysses CP for SFT and packed GRPO.
         validate_turbo_config(turbo_config, allow_cp=is_sft_mode(args), native_cp=_is_qwen4_exp(self.hf_config))
 
         tq.init(args.tq_config)
@@ -254,13 +253,9 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             # Same for PLE: the non-VP build force-freezes the n-gram lookup
             # table, which the freeze regexes do not describe.
             self.flops_counter.ple_freeze_state = ple_freeze_state
-        # Turbo builds its MTP depth from the YAML alone (mtp_num_layers +
-        # mtp_loss_scaling_factor); the shared MFU logger must score the
-        # recipe the built model actually applies — MTP only runs when the
-        # SFT forward receives labels, and detach switches live on the built
-        # text config — not the default Megatron-side args flags.
+        # SFT and packed GRPO training pass labels to the configured MTP head.
         self.flops_counter.mtp_state = _resolved_mtp_estimation_state(
-            self.turbo.model, is_sft_mode(args), self._mtp_loss_scaling
+            self.turbo.model, is_sft_mode(args), self._mtp_loss_scaling, packed_rl=self._rl_train_packing is not None
         )
 
         # Initialize the metrics adapter on the primary rank.
@@ -578,9 +573,6 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             try:
                 if not max_tokens:
                     raise ValueError("Document packing requires a positive token budget")
-                # Legacy local SFT packing pairs documents under an MBS1 contract.
-                if is_sft_mode(self.args) and micro_batch_size != 1:
-                    raise ValueError("SFT packing requires MBS1")
                 cp = int(self.turbo.config.distributed.ulysses_parallel_size)
                 ratio = int(self.turbo.model.config.text_config.indexer_compress_ratio)
                 microbatches = document_packs(lengths, max_tokens, cp, ratio)
@@ -705,7 +697,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             metrics = (
                 {}
                 if skip_optimizer_step
-                else self._train_rl(rollout_id, rollout_data, microbatches, device, mean_step_samples)
+                else self._train_rl(rollout_id, rollout_data, microbatches, device, mean_step_samples, mean_tokens)
             )
 
         if skip_optimizer_step:
@@ -870,6 +862,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         microbatches: list[list[int]],
         device: torch.device,
         mean_step_samples: float,
+        mean_step_tokens: float,
     ) -> dict[str, float]:
         """Accumulate GRPO gradients and metrics for one optimizer batch."""
         metrics: dict[str, float] = defaultdict(float)
@@ -878,11 +871,6 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         from relax.algorithms import get_algorithm
 
         token_global = get_algorithm(self.args.advantage_estimator).advantage_normalization == "token_global"
-        mean_step_tokens = None
-        if token_global or self.args.calculate_per_token_loss:
-            mean_step_tokens = self._mean_data_count(
-                sum(float(mask.sum()) for mask in rollout_data["loss_masks"]), device
-            )
         # Recompute old-policy log-probs unless rollout log-probs are trusted.
         # Mismatch metrics need both sides on hand before the microbatch loop to
         # center the Pearson accumulators on the data-group means.

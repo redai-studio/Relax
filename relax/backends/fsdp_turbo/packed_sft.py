@@ -100,17 +100,16 @@ def _document_positions(model, data, index: int, length: int) -> torch.Tensor:
     return torch.arange(length).view(1, 1, -1).expand(3, 1, -1)
 
 
-def packed_sft_loss(model, data, indices, device, mtp_scaling, per_token_loss, step_count):
+def packed_sft_nll_stats(model, data, indices, device, *, with_mtp: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return CP-reduced NLL and the full pack token count for training or
+    evaluation."""
     from .model_utils import (
         _collate_multimodal_inputs,
         _forward_token_nll,
         _supervised_mask,
-        _take_mtp_loss,
         _ulysses_cp_context,
     )
 
-    if not per_token_loss or not step_count or not model.model.sft_chunk_rows:
-        raise ValueError("Document packing requires chunk loss and whole-step token normalization")
     group, rank, size = _ulysses_cp_context()
     layout = DocumentLayout(
         tuple(int(data["total_lengths"][i]) for i in indices),
@@ -143,8 +142,8 @@ def packed_sft_loss(model, data, indices, device, mtp_scaling, per_token_loss, s
         ids,
         torch.ones_like(ids),
         sft_targets=targets,
-        labels=ids if mtp_scaling else None,
-        mtp_loss_mask=mtp_mask if mtp_scaling else None,
+        labels=ids if with_mtp else None,
+        mtp_loss_mask=mtp_mask if with_mtp else None,
         sft_packing_layout=layout,
         sft_doc_weights=weights,
         sft_backbone_positions=torch.cat(positions, -1).to(device),
@@ -156,7 +155,15 @@ def packed_sft_loss(model, data, indices, device, mtp_scaling, per_token_loss, s
         from fsdp_turbo.distributed.context_parallel.loss import cp_all_reduce_forward_backward
 
         nll_sum = cp_all_reduce_forward_backward(nll_sum, group)
-    count = weights.sum()
+    return nll_sum, weights.sum()
+
+
+def packed_sft_loss(model, data, indices, device, mtp_scaling, per_token_loss, step_count):
+    from .model_utils import _take_mtp_loss
+
+    if not per_token_loss or not step_count or not model.model.sft_chunk_rows:
+        raise ValueError("Document packing requires chunk loss and whole-step token normalization")
+    nll_sum, count = packed_sft_nll_stats(model, data, indices, device, with_mtp=bool(mtp_scaling))
     loss = nll_sum / step_count
     metrics = {
         "loss": (nll_sum / count.clamp_min(1)).detach().item(),

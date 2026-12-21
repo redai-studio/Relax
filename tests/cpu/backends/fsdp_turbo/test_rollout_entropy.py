@@ -165,6 +165,36 @@ def _grpo_rollout_data():
     }
 
 
+@pytest.mark.parametrize("tokens,mean_tokens", [(2, 4.0), (6, 4.0), (1, 0.5)])
+def test_packed_grpo_mtp_uses_step_token_mean(monkeypatch, tokens, mean_tokens):
+    from relax.backends.fsdp_turbo import model_utils, packed_rl
+
+    _patch_policy_loss_eager(monkeypatch)
+    data = _grpo_rollout_data()
+    data["tokens"] = [torch.arange(tokens + 1)]
+    data["total_lengths"] = [tokens + 1]
+    data["response_lengths"] = [tokens]
+    data["loss_masks"] = [torch.ones(tokens)]
+    data["log_probs"] = [torch.zeros(tokens)]
+    data["advantages"] = [torch.zeros(tokens)]
+    mtp = torch.tensor(1.0, requires_grad=True)
+    model = SimpleNamespace(config=SimpleNamespace(relax_performance=SimpleNamespace(use_packing=True)))
+    monkeypatch.setattr(packed_rl, "packed_response_log_probs", lambda *a, **kw: (data["log_probs"], None))
+    monkeypatch.setattr(model_utils, "_take_mtp_loss", lambda model: mtp)
+    loss, metrics = grpo_microbatch_loss(
+        model,
+        _grpo_args(use_rollout_entropy=False),
+        data,
+        [0],
+        torch.device("cpu"),
+        step_token_count=mean_tokens,
+        mtp_loss_scaling=1.0,
+    )
+    loss.backward()
+    assert mtp.grad.item() == tokens / mean_tokens
+    assert metrics["mtp_denominator"] == tokens
+
+
 def _dense_model_logits():
     generator = torch.Generator().manual_seed(19)
     logits = torch.randn(2, 4, 5, generator=generator)

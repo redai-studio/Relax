@@ -1047,7 +1047,7 @@ def grpo_microbatch_loss(
             denominator = (
                 step_token_count if step_token_count is not None else sum(float(mask.sum()) for mask in loss_masks)
             )
-            loss = loss + mtp_loss_scaling * mtp_loss * (mb_weight / max(denominator, 1.0))
+            loss = loss + mtp_loss_scaling * mtp_loss * (mb_weight / (denominator if denominator > 0 else 1.0))
             metrics["mtp_numerator"] = float(mtp_loss.detach().item()) * mb_weight
             metrics["mtp_denominator"] = mb_weight
     # Megatron parity for --use-rollout-entropy: the policy entropy joins the
@@ -1266,6 +1266,13 @@ def sft_microbatch_nll_stats(
     PPL is ``exp(sum / count)`` after the DP-wide sum. Ulysses CP statistics
     are already CP-reduced; the actor's later deduplication counts tokens once.
     """
+    performance = getattr(getattr(model, "config", None), "relax_performance", None)
+    if len(microbatch) > 1 and getattr(performance, "use_packing", False):
+        from .packed_sft import packed_sft_nll_stats
+
+        nll_sum, count = packed_sft_nll_stats(model, rollout_data, microbatch, device)
+        return float(nll_sum.item()), int(count.item())
+
     tokens = rollout_data["tokens"]
     total_lengths = rollout_data["total_lengths"]
     mm_kwargs = _collate_multimodal_inputs(
@@ -2187,15 +2194,15 @@ def _resolved_ple_freeze_state(model: torch.nn.Module) -> tuple[bool | None, boo
     return (_bucket_freeze_state(lookup_seen, lookup_frozen), _bucket_freeze_state(projection_seen, projection_frozen))
 
 
-def _resolved_mtp_estimation_state(model: torch.nn.Module, sft_mode: bool, mtp_loss_scaling: float | None) -> dict:
+def _resolved_mtp_estimation_state(
+    model: torch.nn.Module, sft_mode: bool, mtp_loss_scaling: float | None, *, packed_rl: bool = False
+) -> dict:
     """Build the MFU estimator's MTP recipe from the actual training mode.
 
-    The MTP loss — and with it the MTP head's forward — only runs when the SFT
-    forward receives labels; the patched qwen4_exp forward returns before the
-    MTP head when labels is None, so an RL actor reusing an MTP-enabled YAML
-    must not count the MTP layer. Detach switches are read from the built text
-    config (fsdp_turbo forwards ``turbo_config.model.mtp_detach_*`` there),
-    matching the detach behavior the built model actually applies.
+    SFT and packed GRPO training supply labels to the MTP head. Unpacked GRPO
+    omits labels. Detach switches are read from the built text config
+    (fsdp_turbo forwards ``turbo_config.model.mtp_detach_*`` there), matching
+    the detach behavior the built model actually applies.
     """
     config = getattr(model, "config", None)
     text_cfg = getattr(config, "text_config", None) or config
@@ -2209,7 +2216,7 @@ def _resolved_mtp_estimation_state(model: torch.nn.Module, sft_mode: bool, mtp_l
         )
         if getattr(text_cfg, flag, False)
     )
-    enable = depth > 0 and bool(mtp_loss_scaling) and sft_mode
+    enable = depth > 0 and bool(mtp_loss_scaling) and (sft_mode or packed_rl)
     return {
         "enable_mtp_training": enable,
         "mtp_num_layers": depth if enable else 0,

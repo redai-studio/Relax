@@ -121,7 +121,8 @@ def test_cp_pairs_nonadjacent_short_documents_without_raising_budget():
 
 
 @pytest.mark.parametrize("vision_balance", [False, True])
-def test_nonadjacent_pack_preserves_tokens_targets_mtp_and_modality_indices(monkeypatch, vision_balance):
+@pytest.mark.parametrize("evaluate", [True, False])
+def test_nonadjacent_pack_preserves_tokens_targets_mtp_and_modality_indices(monkeypatch, vision_balance, evaluate):
     from relax.backends.fsdp_turbo import model_utils
     from relax.backends.fsdp_turbo.packed_sft import packed_sft_loss
 
@@ -152,9 +153,13 @@ def test_nonadjacent_pack_preserves_tokens_targets_mtp_and_modality_indices(monk
 
     def capture_forward(model, ids, attention_mask, **kwargs):
         assert ids.tolist() == [[10, 11, 12, 30, 31, 32, 33]]
-        assert kwargs["labels"] is ids
+        if evaluate:
+            assert not torch.is_grad_enabled()
+            assert kwargs["labels"] is None and kwargs["mtp_loss_mask"] is None
+        else:
+            assert kwargs["labels"] is ids
+            assert kwargs["mtp_loss_mask"].tolist() == [[True, True, False, False, True, True, False]]
         assert kwargs["sft_targets"].tolist() == [[11, 12, -100, -100, 32, 33, -100]]
-        assert kwargs["mtp_loss_mask"].tolist() == [[True, True, False, False, True, True, False]]
         assert kwargs["sft_packing_layout"].lengths == (3, 4)
         assert kwargs["sft_doc_weights"].tolist() == [2.0, 2.0]
         assert kwargs["sft_backbone_positions"][0].tolist() == [[0, 1, 2, 0, 1, 2, 3]]
@@ -169,6 +174,10 @@ def test_nonadjacent_pack_preserves_tokens_targets_mtp_and_modality_indices(monk
     monkeypatch.setattr(model_utils, "_forward_token_nll", capture_forward)
     monkeypatch.setattr(model_utils, "_take_mtp_loss", lambda model: 2 * scale)
     monkeypatch.setattr(model_utils, "_ulysses_cp_context", lambda: (None, 0, 1))
+    if evaluate:
+        model.config = SimpleNamespace(relax_performance=PerformanceConfig(use_packing=True))
+        assert model_utils.sft_microbatch_nll_stats(model, data, [0, 2], torch.device("cpu")) == (4.0, 4)
+        return
     loss, metrics = packed_sft_loss(model, data, [0, 2], torch.device("cpu"), 0.2, True, 8)
     torch.testing.assert_close(loss, torch.tensor(0.7))
     loss.backward()
@@ -233,6 +242,75 @@ def test_packed_mtp_releases_projection_before_decoder_without_changing_gradient
         results.append((loss.detach(), torch.autograd.grad(loss, parameters)))
         keep_alive.clear()
     torch.testing.assert_close(results[0], results[1])
+
+
+def test_packed_mtp_detaches_only_backbone():
+    from relax.backends.fsdp_turbo.packed_model import _mtp_forward
+
+    ids = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]])
+    backbone = torch.ones(1, 8, 1, requires_grad=True)
+    steps = []
+
+    def decoder(states, **kwargs):
+        steps.append(states)
+        return states * 2
+
+    model = SimpleNamespace(
+        config=SimpleNamespace(mtp_num_layers=2, hidden_size=1, sft_chunk_rows=2, mtp_detach_backbone=True),
+        hc_count=1,
+        _prepare_position_ids=lambda _, tokens, *args: (torch.arange(tokens.shape[1])[None], None, None),
+        pre_fc_norm_embedding=nn.Identity(),
+        pre_fc_norm_hidden=nn.Identity(),
+        fc_hidden=nn.Identity(),
+        fc_embedding=nn.Identity(),
+        layers=[decoder],
+        hyper_connection_mixer=None,
+    )
+    losses = _mtp_forward(
+        model,
+        None,
+        backbone,
+        input_ids=ids,
+        labels=ids,
+        attention_mask=torch.ones_like(ids),
+        embed_tokens=lambda tokens: torch.zeros_like(tokens).float().unsqueeze(-1),
+        rotary_emb=lambda *args: None,
+        output_layer=lambda states, targets, **kwargs: states.squeeze(-1) * targets.ne(-100),
+        sft_packing_layout=DocumentLayout((4, 4)),
+        sft_doc_weights=torch.ones(2),
+    )
+    first, trunk = torch.autograd.grad(losses[1], (steps[0], backbone), allow_unused=True)
+    assert trunk is None
+    assert first.sum().item() == 4.0
+
+
+@pytest.mark.parametrize("vp", [{"vp_plan": {"ngram_embedding": 0}}, {"vocab_parallel_size": 4}])
+def test_packing_rejects_vp_ple_before_binding(vp):
+    from relax.backends.fsdp_turbo.packed_model import install_packing
+
+    model = SimpleNamespace(
+        config=SimpleNamespace(model_type="qwen4_exp"),
+        model=SimpleNamespace(language_model=SimpleNamespace(layers=[SimpleNamespace(ple=nn.Identity())])),
+        enable_mtp=False,
+    )
+    config = SimpleNamespace(
+        distributed=SimpleNamespace(tensor_parallel_size=1, **vp),
+        memory=SimpleNamespace(chunk_loss=True),
+        relax_performance=PerformanceConfig(use_packing=True),
+    )
+    turbo = SimpleNamespace(model=model, config=config)
+    with pytest.raises(ValueError, match="replicated PLE"):
+        install_packing(turbo, SimpleNamespace(loss_type="policy_loss"))
+    with pytest.raises(ValueError, match="MBS1"):
+        install_packing(turbo, SimpleNamespace(loss_type="sft", micro_batch_size=2))
+
+
+def test_routing_replay_rejects_ulysses_at_install():
+    from relax.backends.fsdp_turbo.routing_replay import install_router_replay
+
+    model = SimpleNamespace(config=SimpleNamespace(distributed=SimpleNamespace(ulysses_parallel_size=2)))
+    with pytest.raises(ValueError, match="ulysses_parallel_size=1"):
+        install_router_replay(model, SimpleNamespace())
 
 
 def test_mtp_uses_main_token_weight_not_mtp_token_weight():

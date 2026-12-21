@@ -291,6 +291,9 @@ def _mtp_forward(
     group, _, _ = _ulysses_cp_context()
     weights = kwargs["sft_doc_weights"]
     losses = []
+    if getattr(self.config, "mtp_detach_backbone", False):
+        # Only cut the backbone input. Later depths still train earlier MTP steps.
+        hidden_states = hidden_states.detach().requires_grad_(True)
     for depth in range(self.config.mtp_num_layers):
         input_ids = layout.shift(input_ids)
         labels = layout.shift(labels, fill=-100)
@@ -342,8 +345,6 @@ def _mtp_forward(
             )
         if getattr(self.config, "mtp_detach_embedding", False):
             inputs = inputs.detach()
-        if getattr(self.config, "mtp_detach_backbone", False):
-            hidden_states = hidden_states.detach()
         position_embeddings = rotary_emb(inputs, local_positions)
         inputs = self.pre_fc_norm_embedding(inputs)
         hidden_states = self.pre_fc_norm_hidden(hidden_states)
@@ -411,6 +412,19 @@ def install_packing(turbo, args):
         raise ValueError("Document packing supports TP1 with optional Ulysses CP")
     if getattr(config.distributed, "kv_allgather_parallel_size", 1) != 1:
         raise ValueError("Document packing uses Ulysses CP, not KV-allgather CP")
+    layers = list(model.model.language_model.layers)
+    if model.enable_mtp:
+        layers.extend(model.mtp.layers)
+    # PLE runs once per document. VP collectives require equal call counts
+    # across ranks, while the planner only equalizes the number of packs.
+    distributed = config.distributed
+    if (
+        getattr(distributed, "vp_plan", None) is not None
+        or int(getattr(distributed, "vocab_parallel_size", 1) or 1) > 1
+    ) and any(getattr(layer, "ple", None) is not None for layer in layers):
+        raise ValueError(
+            "Document packing requires replicated PLE tables; disable vp_plan and set vocab_parallel_size=1"
+        )
     if not getattr(model, "_relax_packing_context_installed", False):
         raise RuntimeError("Packing context must be installed before activation checkpoint wrapping")
     _bind(model, _model_forward)
@@ -418,10 +432,8 @@ def install_packing(turbo, args):
     # metadata and optional balanced-vision dependencies for feature extraction.
     backbone_attribute = "_relax_model_forward" if getattr(model.model, "_relax_vision_metadata", False) else "forward"
     _bind(model.model, _backbone_forward, backbone_attribute)
-    layers = list(model.model.language_model.layers)
     if model.enable_mtp:
         _bind(model.mtp, _mtp_forward)
-        layers.extend(model.mtp.layers)
     for layer in layers:
         for name in ("ple", "linear_attn", "self_attn"):
             module = getattr(layer, name, None)
