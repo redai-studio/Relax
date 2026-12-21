@@ -2044,7 +2044,28 @@ diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py b/fsdp_
  @torch.no_grad()
  def _stream_indexer_forward(indexer, q, index_k, weights, start, total, candidates):
      """Select local CP rows without materializing local-query x global-key scores.
-@@ -260,9 +268,19 @@
+@@ -243,7 +251,13 @@
+         else 0
+     )
+     plan = indexer.chunking_plan
+-    query_tile = plan.candidate_query_tile if indexer.uses_candidates else plan.index_query_tile
++    # Until the visible prefix fills the candidate list, expanding padded
++    # blocks per query is expensive. Share keys and mask the scores instead.
++    mask_candidates = (
++        indexer.uses_candidates and q.device.type == "npu" and start // ratio < candidates.size(-1) * block_size
++    )
++    gather_candidates = indexer.uses_candidates and not mask_candidates
++    query_tile = plan.candidate_query_tile if gather_candidates else plan.index_query_tile
+     selected_parts = []
+     candidate_parts = []
+
+@@ -255,14 +269,24 @@
+             1, -1, 1
+         )
+
+-        if indexer.uses_candidates:
++        if gather_candidates:
+             block_ids = candidates[:, query_start:query_end]
              positions = (block_ids.unsqueeze(-1) * block_size + torch.arange(block_size, device=q.device)).flatten(-2)
              valid = (block_ids.unsqueeze(-1) >= 0).expand(-1, -1, -1, block_size).flatten(-2)
              valid = valid & (positions < key_count) & (positions < visible)
@@ -2067,7 +2088,35 @@ diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py b/fsdp_
              per_head = torch.einsum("bshd,bstd->bsht", local_q.float(), selected_k.float())
              local_scores = (per_head.relu_() * local_weights.float().unsqueeze(-1)).sum(dim=2)
              local_scores.masked_fill_(~valid, -torch.inf)
-@@ -298,10 +316,10 @@
+@@ -272,12 +296,26 @@
+             if selected_positions.shape[-1] < top_count:
+                 selected_positions = F.pad(selected_positions, (0, top_count - selected_positions.shape[-1]), value=-1)
+         else:
++            if mask_candidates:
++                # Reserve the last column for padding so it cannot mask block zero.
++                blocks = (key_count + block_size - 1) // block_size
++                ids = candidates[:, query_start:query_end].long()
++                keep = torch.zeros((*ids.shape[:-1], blocks + 1), dtype=torch.float32, device=q.device)
++                keep.scatter_(-1, ids.masked_fill((ids < 0) | (ids >= blocks), blocks), 1.0)
++                keep = keep.bool()
+             best_scores = best_positions = None
+             block_scores = block_positions = None
+-            for key_start in range(0, key_count, plan.index_key_tile):
++            key_limit = key_count
++            if mask_candidates:
++                # Skip wholly future tiles, retaining enough entries to pad top-k.
++                key_limit = min(key_count, max(top_count, (start + query_end) // ratio))
++            for key_start in range(0, key_limit, plan.index_key_tile):
+                 key_end = min(key_start + plan.index_key_tile, key_count)
+                 tile_scores = _compute_index_score(local_q, index_k[:, key_start:key_end], local_weights)
+                 key_positions = torch.arange(key_start, key_end, device=q.device).view(1, 1, -1)
++                if mask_candidates:
++                    block_ids = key_positions.view(-1) // block_size
++                    tile_scores.masked_fill_(~keep.index_select(-1, block_ids), -torch.inf)
+                 tile_scores.masked_fill_(key_positions >= visible, -torch.inf)
+                 key_positions = key_positions.expand(batch, query_end - query_start, -1)
+                 best_scores, best_positions = _merge_index_topk(
+@@ -298,10 +336,10 @@
              selected_positions = torch.where(best_scores > -torch.inf, best_positions + total, -1)
              if indexer.is_candidate_source:
                  candidate_parts.append(
@@ -2080,7 +2129,7 @@ diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py b/fsdp_
 
      if indexer.is_candidate_source:
          candidates = torch.cat(candidate_parts, dim=1)
-@@ -377,7 +395,7 @@
+@@ -377,7 +415,7 @@
          scores = scores.masked_fill(~candidates, -torch.inf)
      selected_scores, indices = _topk_by_position(scores, min(indexer.index_topk, total // ratio))
      indices = torch.where(selected_scores > -torch.inf, indices + total, -1)
@@ -2089,7 +2138,7 @@ diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py b/fsdp_
 
 
  def _bsnd_kv_slice(kv, start, end):
-@@ -488,7 +506,7 @@
+@@ -488,7 +526,7 @@
      batch, length, _ = hidden_states.shape
      size, rank = dist.get_world_size(group), dist.get_rank(group)
      start, total = rank * length, size * length
@@ -2098,7 +2147,7 @@ diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py b/fsdp_
          state if state is not None else ContextParallelAttentionState()
      )
      rope_head_dim = attention.rope_head_dim
-@@ -506,19 +524,28 @@
+@@ -506,19 +544,28 @@
      if attention.compress_ratio:
          latent = attention.compressor(hidden_states, 0) if attention.is_kv_source else None
          if attention.is_index_source:
