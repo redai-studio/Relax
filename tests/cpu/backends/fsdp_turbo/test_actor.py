@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Tests for the fsdp_turbo final-evaluation wait loop.
+"""CPU tests for FSDPTurbo actor initialization and final evaluation.
 
 Rank 0 keeps Ray Serve alive until the final eval pass finishes: a transient
 ``/is_eval_done`` failure must retry inside the wait budget instead of aborting
@@ -20,6 +20,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+import torch
 
 
 requests = pytest.importorskip("requests")
@@ -36,8 +37,7 @@ class _MockLoader(importlib.abc.Loader):
 class _AutoMock:
     # The actor module pulls Linux/NPU-only imports at load time
     # (transfer_queue, sglang bindings, megatron, fcntl); mock those trees so
-    # the wait loop is testable on CPU environments. Only module-level
-    # imports are mocked - the loop under test touches none of them.
+    # the actor can be imported without those dependencies on CPU.
     PREFIXES = ("transfer_queue", "sglang", "megatron", "fcntl", "resource", "pybase64")
 
     def find_spec(self, name, path, target=None):
@@ -151,3 +151,59 @@ def test_final_eval_wait_gives_up_on_persistent_poll_failures(monkeypatch):
     )
     assert time.monotonic() - start < 5.0
     assert len(polls) >= 2
+
+
+@pytest.mark.parametrize(("kind", "kimi"), [("AdamW", False), ("AdamWSwap", False), ("AdamWSwap", True)])
+def test_actor_optimizer_factory(monkeypatch, kind, kimi) -> None:
+    shell = _shell()
+    factories, create_optimizer, hook = MagicMock(), MagicMock(), MagicMock()
+    monkeypatch.setitem(sys.modules, "fsdp_turbo.quantization.cache", SimpleNamespace(hook_optimizer_step=hook))
+    monkeypatch.setitem(sys.modules, "fsdp_turbo.training.factories", factories)
+    monkeypatch.setitem(
+        sys.modules,
+        "fsdp_turbo.training.factories.optimizer_factory",
+        SimpleNamespace(create_optimizer=create_optimizer),
+    )
+    legacy_create = factories.OptimizerFactory.create
+    turbo = shell.turbo = torch.nn.Module()
+    turbo.model = torch.nn.Linear(2, 2)
+    turbo.model.bias.requires_grad_(False)
+    if kimi:
+        turbo.model._relax_kimi_sft = True
+    optimizer = SimpleNamespace(
+        optimizer_type=kind,
+        prefetch_states_at_backward=None,
+        resident_states_ratio=0.3,
+        lr=1e-5,
+        min_lr=1e-6,
+        lr_scheduler_type="CosineAnnealingLR",
+        weight_decay=0.1,
+        adam_beta1=0.9,
+        adam_beta2=0.95,
+        adam_epsilon=1e-8,
+    )
+    config = turbo.config = SimpleNamespace(
+        optimizer=optimizer,
+        run=SimpleNamespace(max_steps=1000),
+        distributed=SimpleNamespace(expert_parallel_size=64),
+        dram_pool=object(),
+        relax_performance=SimpleNamespace(adamw_fused=kimi or kind == "AdamW", adamw_foreach=None),
+    )
+    shell._training_options = actor.training_options(turbo)
+    shell._init_optimizer(shell.args, config)
+    if kimi:
+        create_optimizer.assert_called_once_with(turbo, config=optimizer, ep_size=64, dram_pool=config.dram_pool)
+        legacy_create.assert_not_called()
+        assert shell.optimizer is create_optimizer.return_value
+    else:
+        create_optimizer.assert_not_called()
+        legacy_create.assert_called_once()
+        assert shell.optimizer is legacy_create.return_value
+        if kind == "AdamWSwap":
+            assert legacy_create.call_args.args[1] == [turbo.model.weight]
+        else:
+            assert legacy_create.call_args.kwargs["fused"]
+    hook.assert_called_once_with(turbo, shell.optimizer)
+    factories.SchedulerFactory.create.assert_called_once_with(
+        "CosineAnnealingLR", shell.optimizer, T_max=1000, eta_min=optimizer.min_lr
+    )

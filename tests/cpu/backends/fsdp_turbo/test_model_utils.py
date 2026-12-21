@@ -10,6 +10,8 @@ from relax.backends.fsdp_turbo.model_utils import (
     _resolved_mtp_estimation_state,
     _resolved_ple_freeze_state,
     _resolved_vision_freeze_state,
+    training_options,
+    uses_native_cp,
 )
 
 
@@ -186,3 +188,21 @@ def test_resolved_vision_freeze_state_merger_only_freeze():
     model = _VisionModel()
     _apply_param_freeze(model, _freeze_args(r"^model\.visual\.(?:merger|deepstack_merger_list)\."))
     assert _resolved_vision_freeze_state(model) == (False, True)
+
+
+def test_model_training_options() -> None:
+    assert uses_native_cp(SimpleNamespace(model_type="kimi_k31_pro"))
+    assert uses_native_cp(SimpleNamespace(text_config=SimpleNamespace(model_type="qwen4_exp")))
+    assert not uses_native_cp(SimpleNamespace(model_type="deepseek_v4"))
+    turbo = torch.nn.Module()
+    turbo.model = torch.nn.Module()
+    turbo.model.visual = torch.nn.Linear(2, 2)
+    assert training_options(turbo).requires_visual_alignment
+    turbo.model.visual.requires_grad_(False)
+    legacy = training_options(turbo)
+    assert not legacy.requires_visual_alignment and legacy.post_process and legacy.hf_checkpointing
+    turbo.model._relax_kimi_sft = True
+    turbo.config = SimpleNamespace(optimizer=SimpleNamespace(optimizer_type="AdamW"))
+    kimi = training_options(turbo)
+    assert kimi.requires_visual_alignment and not kimi.post_process and not kimi.hf_checkpointing
+    assert not kimi.configured_swap

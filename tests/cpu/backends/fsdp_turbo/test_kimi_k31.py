@@ -1,28 +1,26 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import json
-import sys
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 import torch
 import torch.distributed as dist
 from safetensors.torch import save_file
 from torch import nn
+from torch.nn import functional as F
 
-from relax.backends.fsdp_turbo.model_utils import (
-    _compact_kimi_image_tokens,
-    _select_kimi_offloaded_experts,
-    _unpack_kimi_mxfp4,
-    load_kimi_k31_weights_sharded,
-    sft_microbatch_loss,
-    sft_microbatch_nll_stats,
-    training_options,
-    uses_native_cp,
-)
+from relax.backends.fsdp_turbo import model_utils as mu
+from relax.backends.fsdp_turbo.performance_config import PerformanceConfig
+
+
+def test_kimi_performance_options() -> None:
+    assert not PerformanceConfig.from_dict({}).kimi_pairwise_fsdp
+    assert PerformanceConfig.from_dict({"kimi_pairwise_fsdp": True}).kimi_pairwise_fsdp
+    with pytest.raises(ValueError, match="nonnegative"):
+        PerformanceConfig.from_dict({"kimi_offload_expert_layers": -1})
 
 
 def test_partial_offload_selects_last_moe_layers_only() -> None:
@@ -30,10 +28,10 @@ def test_partial_offload_selects_last_moe_layers_only() -> None:
     layers = [SimpleNamespace(block_sparse_moe=SimpleNamespace(experts=module)) for module in experts]
     layers.insert(2, SimpleNamespace(mlp=nn.Linear(2, 2)))
     model = SimpleNamespace(language_model=SimpleNamespace(model=SimpleNamespace(layers=layers)))
-    assert _select_kimi_offloaded_experts(model, 0) == []
+    assert mu._select_kimi_offloaded_experts(model, 0) == []
     with pytest.raises(ValueError, match="at most 3"):
-        _select_kimi_offloaded_experts(model, 4)
-    assert _select_kimi_offloaded_experts(model, 2) == experts[1:]
+        mu._select_kimi_offloaded_experts(model, 4)
+    assert mu._select_kimi_offloaded_experts(model, 2) == experts[1:]
     assert not getattr(experts[0], "_relax_offload_expert", False)
     assert experts[1]._relax_offload_expert and experts[2]._relax_offload_expert
 
@@ -41,61 +39,81 @@ def test_partial_offload_selects_last_moe_layers_only() -> None:
 def test_adjacent_images_keep_one_marker_each() -> None:
     grid = torch.tensor([[1, 2, 4], [1, 6, 2]])
     ids = torch.tensor([1, 9, 9, 9, 9, 9, 2])
-    torch.testing.assert_close(_compact_kimi_image_tokens(ids, grid, 9, (2, 2)), torch.tensor([1, 9, 9, 2]))
+    torch.testing.assert_close(mu._compact_kimi_image_tokens(ids, grid, 9, (2, 2)), torch.tensor([1, 9, 9, 2]))
     with pytest.raises(ValueError, match="Non-contiguous"):
-        _compact_kimi_image_tokens(torch.tensor([9, 1, 9, 9, 9, 9]), grid, 9, (2, 2))
+        mu._compact_kimi_image_tokens(torch.tensor([9, 1, 9, 9, 9, 9]), grid, 9, (2, 2))
+
+
+class _LanguageModel(nn.Module):
+    def __init__(self, width, vocab):
+        super().__init__()
+        self.lm_head = nn.Linear(width, vocab, bias=False)
+
+    def forward(self, inputs_embeds, **kwargs):
+        return inputs_embeds
 
 
 class _ImageModel(nn.Module):
-    """Only substitute the upstream VLM.
+    """Substitute image expansion while exercising the real Relax loss and
+    projection hooks."""
 
-    Use a real linear head and Relax's train/eval loss.
-    """
-
-    def __init__(self) -> None:
+    def __init__(self, hidden, vocab, expected_ids):
         super().__init__()
-        self.head = nn.Linear(1, 2, bias=False)
-        self.head.weight.data.copy_(torch.tensor([[0.0], [1.0]]))
+        self.hidden = nn.Parameter(hidden)
+        self.expected_ids = torch.tensor([expected_ids])
+        self.language_model = _LanguageModel(hidden.size(-1), vocab)
         config = SimpleNamespace(media_placeholder_token_id=9, vision_config=SimpleNamespace(merge_kernel_size=(2, 2)))
-        self.model = SimpleNamespace(
-            config=config, language_model=SimpleNamespace(lm_head=self.head), _relax_kimi_sft=True
-        )
+        self.model = SimpleNamespace(config=config, language_model=self.language_model, _relax_kimi_sft=True)
 
     def forward(self, input_ids, attention_mask, pixel_values, grid_thws, **kwargs):
-        torch.testing.assert_close(input_ids, torch.tensor([[0, 9, 1, 0]]))
+        torch.testing.assert_close(input_ids, self.expected_ids)
         torch.testing.assert_close(grid_thws, torch.tensor([[1, 2, 4]]))
         torch.testing.assert_close(attention_mask, torch.ones_like(input_ids))
-        hidden = torch.arange(5.0).reshape(1, 5, 1)
-        return SimpleNamespace(logits=self.head(hidden))
+        hidden = self.language_model(inputs_embeds=self.hidden, position_ids=None, attention_mask=None)
+        return SimpleNamespace(logits=self.language_model.lm_head(hidden))
+
+
+def _image_batch(tokens, mask):
+    return {
+        "tokens": [torch.tensor(tokens)],
+        "total_lengths": [len(tokens)],
+        "loss_masks": [torch.tensor(mask)],
+        "multimodal_train_inputs": [{"pixel_values": torch.ones(8, 3), "image_grid_thw": torch.tensor([[1, 2, 4]])}],
+    }
 
 
 def test_kimi_sft_projects_preceding_expanded_hidden_state() -> None:
-    model = _ImageModel()
-    batch = {
-        "tokens": [torch.tensor([0, 9, 9, 1, 0])],
-        "total_lengths": [5],
-        "loss_masks": [torch.tensor([0, 0, 0, 1, 0])],
-        "multimodal_train_inputs": [{"pixel_values": torch.ones(8, 3), "image_grid_thw": torch.tensor([[1, 2, 4]])}],
-    }
+    model = _ImageModel(torch.arange(5.0).reshape(1, 5, 1), vocab=2, expected_ids=[0, 9, 1, 0])
+    head = model.language_model.lm_head
+    with torch.no_grad():
+        head.weight.copy_(torch.tensor([[0.0], [1.0]]))
+    batch = _image_batch([0, 9, 9, 1, 0], [0, 0, 0, 1, 0])
     cpu = torch.device("cpu")
-    loss, _ = sft_microbatch_loss(model, batch, [0], cpu, 1, per_token_loss=True, step_token_count=2)
+    loss, _ = mu.sft_microbatch_loss(model, batch, [0], cpu, 1, per_token_loss=True, step_token_count=2)
     # Position 2 predicts class 1 with logits [0, 2]. A second sample contributes one token elsewhere.
     expected = torch.log1p(torch.exp(torch.tensor(-2.0)))
     torch.testing.assert_close(loss, expected / 2)
     loss.backward()
     grad = torch.sigmoid(torch.tensor(-2.0))
-    torch.testing.assert_close(model.head.weight.grad, torch.tensor([[grad], [-grad]]))
-    nll, count = sft_microbatch_nll_stats(model, batch, [0], cpu)
+    torch.testing.assert_close(head.weight.grad, torch.tensor([[grad], [-grad]]))
+    nll, count = mu.sft_microbatch_nll_stats(model, batch, [0], cpu)
     assert nll == pytest.approx(float(expected))
     assert count == 1
-    assert model.head(torch.ones(1, 5, 1)).shape == (1, 5, 2)
+    assert head(torch.ones(1, 5, 1)).shape == (1, 5, 2)
 
 
 def test_mxfp4_uses_low_nibble_first_and_block_scales() -> None:
     packed = torch.tensor([[0xA1] * 16 + [0x7F] * 16], dtype=torch.uint8)
-    decoded = _unpack_kimi_mxfp4(packed, torch.tensor([[127, 128]], dtype=torch.uint8))
+    decoded = mu._unpack_kimi_mxfp4(packed, torch.tensor([[127, 128]], dtype=torch.uint8))
     expected = torch.tensor([[0.5, -1.0] * 16 + [-12.0, 12.0] * 16], dtype=torch.bfloat16)
     torch.testing.assert_close(decoded, expected)
+
+
+def _save_checkpoint(tmp_path, weights):
+    save_file(weights, tmp_path / "model.safetensors")
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(weights, "model.safetensors")})
+    )
 
 
 def test_kimi_loads_mixed_expert_shards_and_zero_padded_decay(tmp_path) -> None:
@@ -112,11 +130,8 @@ def test_kimi_loads_mixed_expert_shards_and_zero_padded_decay(tmp_path) -> None:
         "moe.experts.0.w2.weight": torch.arange(64, dtype=torch.bfloat16).reshape(32, 2),
         "moe.A_log": torch.cat((torch.arange(96.0), torch.zeros(32))),
     }
-    save_file(weights, tmp_path / "model.safetensors")
-    (tmp_path / "model.safetensors.index.json").write_text(
-        json.dumps({"weight_map": dict.fromkeys(weights, "model.safetensors")})
-    )
-    load_kimi_k31_weights_sharded(model, str(tmp_path))
+    _save_checkpoint(tmp_path, weights)
+    mu.load_kimi_k31_weights_sharded(model, str(tmp_path))
     gate, up = model.moe.experts.gate_up_proj[0].chunk(2, dim=1)
     torch.testing.assert_close(gate, torch.tensor([[0.5, 0.5], [1.0, 1.0]] * 16))
     torch.testing.assert_close(up, weights["moe.experts.0.w3.weight"].float().T)
@@ -124,33 +139,41 @@ def test_kimi_loads_mixed_expert_shards_and_zero_padded_decay(tmp_path) -> None:
     torch.testing.assert_close(model.moe.A_log, torch.arange(96.0))
 
 
-def _load_ep_efsdp(rank: int, root: Path) -> None:
+def _gloo_worker(rank, root, check):
+    dist.init_process_group(
+        "gloo", init_method=(root / "store").as_uri(), rank=rank, world_size=4, timeout=timedelta(seconds=75)
+    )
+    try:
+        check(rank, root)
+    finally:
+        dist.destroy_process_group()
+
+
+def _run_distributed(tmp_path, check):
+    torch.multiprocessing.spawn(_gloo_worker, args=(tmp_path, check), nprocs=4)
+
+
+def _load_ep_efsdp(_rank: int, root: Path) -> None:
     from torch.distributed.device_mesh import init_device_mesh
     from torch.distributed.tensor import DTensor, Shard
 
-    dist.init_process_group(
-        "gloo", init_method=(root / "store").as_uri(), rank=rank, world_size=4, timeout=timedelta(seconds=60)
-    )
-    try:
-        mesh = init_device_mesh("cpu", (2, 2), mesh_dim_names=("efsdp", "ep"))
-        model = nn.Module()
-        model.moe = nn.Module()
-        experts = model.moe.experts = nn.Module()
-        for name, shape in (("gate_up_proj", (1, 48, 128)), ("down_proj", (1, 32, 96))):
-            local = torch.empty(shape)
-            experts.register_parameter(name, nn.Parameter(DTensor.from_local(local, mesh, [Shard(1), Shard(0)])))
+    mesh = init_device_mesh("cpu", (2, 2), mesh_dim_names=("efsdp", "ep"))
+    model = nn.Module()
+    model.moe = nn.Module()
+    experts = model.moe.experts = nn.Module()
+    for name, shape in (("gate_up_proj", (1, 48, 128)), ("down_proj", (1, 32, 96))):
+        local = torch.empty(shape)
+        experts.register_parameter(name, nn.Parameter(DTensor.from_local(local, mesh, [Shard(1), Shard(0)])))
 
-        load_kimi_k31_weights_sharded(model, str(root))
-        gate, up = experts.gate_up_proj.full_tensor().chunk(2, dim=-1)
-        down = experts.down_proj.full_tensor()
-        for expert in range(2):
-            # Each 48-column shard intersects the middle 32-value MXFP4 block.
-            expected = torch.tensor([0.5, 1.0] * 16 + [-2.0, 1.0] * 16 + [6.0, 8.0] * 16)
-            torch.testing.assert_close(gate[expert], expected[:, None].expand(96, 64) * (2**expert))
-            torch.testing.assert_close(up[expert], torch.arange(96.0)[:, None].expand(96, 64) + expert)
-            torch.testing.assert_close(down[expert], torch.arange(64.0)[:, None].expand(64, 96) - expert)
-    finally:
-        dist.destroy_process_group()
+    mu.load_kimi_k31_weights_sharded(model, str(root))
+    gate, up = experts.gate_up_proj.full_tensor().chunk(2, dim=-1)
+    down = experts.down_proj.full_tensor()
+    for expert in range(2):
+        # Each 48-column shard intersects the middle 32-value MXFP4 block.
+        expected = torch.tensor([0.5, 1.0] * 16 + [-2.0, 1.0] * 16 + [6.0, 8.0] * 16)
+        torch.testing.assert_close(gate[expert], expected[:, None].expand(96, 64) * (2**expert))
+        torch.testing.assert_close(up[expert], torch.arange(96.0)[:, None].expand(96, 64) + expert)
+        torch.testing.assert_close(down[expert], torch.arange(64.0)[:, None].expand(64, 96) - expert)
 
 
 def test_kimi_loads_expert_and_input_shards(tmp_path: Path) -> None:
@@ -164,86 +187,87 @@ def test_kimi_loads_expert_and_input_shards(tmp_path: Path) -> None:
         )
         weights[f"{prefix}.w3.weight"] = (torch.arange(96) + expert).repeat(64, 1).bfloat16()
         weights[f"{prefix}.w2.weight"] = (torch.arange(64) - expert).repeat(96, 1).bfloat16()
-    save_file(weights, tmp_path / "model.safetensors")
-    (tmp_path / "model.safetensors.index.json").write_text(
-        json.dumps({"weight_map": dict.fromkeys(weights, "model.safetensors")})
-    )
-    torch.multiprocessing.spawn(_load_ep_efsdp, args=(tmp_path,), nprocs=4)
+    _save_checkpoint(tmp_path, weights)
+    _run_distributed(tmp_path, _load_ep_efsdp)
 
 
-def test_model_training_options() -> None:
-    assert uses_native_cp(SimpleNamespace(model_type="kimi_k31_pro"))
-    assert uses_native_cp(SimpleNamespace(text_config=SimpleNamespace(model_type="qwen4_exp")))
-    assert not uses_native_cp(SimpleNamespace(model_type="deepseek_v4"))
-    turbo = nn.Module()
-    turbo.model = nn.Module()
-    turbo.model.visual = nn.Linear(2, 2)
-    assert training_options(turbo).requires_visual_alignment
-    turbo.model.visual.requires_grad_(False)
-    legacy = training_options(turbo)
-    assert not legacy.requires_visual_alignment and legacy.post_process and legacy.hf_checkpointing
-    turbo.model._relax_kimi_sft = True
-    turbo.config = SimpleNamespace(optimizer=SimpleNamespace(optimizer_type="AdamW"))
-    smoke = training_options(turbo)
-    assert smoke.requires_visual_alignment and not smoke.post_process and not smoke.hf_checkpointing
-    assert not smoke.configured_swap
+def _check_cp_loss(rank, _root):
+    from fsdp_turbo.distributed.context_parallel.kv_allgather.utils import kv_allgather
+
+    group = dist.group.WORLD
+    torch.manual_seed(22)
+    model = _ImageModel(torch.randn(1, 13, 3), vocab=7, expected_ids=[0, 9, 1, 2, 3, 4, 5, 6, 1, 2, 3, 1])
+    data = _image_batch([0, 9, 9, 1, 2, 3, 4, 5, 6, 1, 2, 3, 1], [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 1])
+    # The first prediction crosses the CP rank boundary. Ranks 1 and 3 have no targets.
+    ref = F.cross_entropy(model.language_model.lm_head(model.hidden[0, [3, 10, 11]]), torch.tensor([2, 3, 1]))
+    expected = torch.autograd.grad(ref, tuple(model.parameters()))
+    mu._ulysses_cp_context = lambda: (group, rank, 4)
+    actual, _ = mu.sft_microbatch_loss(
+        model, data, [0], torch.device("cpu"), 1, per_token_loss=True, step_token_count=3
+    )
+    torch.testing.assert_close(actual, ref)
+    actual.backward()
+    for p, g in zip(model.parameters(), expected, strict=True):
+        dist.all_reduce(p.grad, group=group)
+        torch.testing.assert_close(p.grad / 4, g)
+    v = torch.arange(12.0).reshape(4, 3).requires_grad_()
+    full = kv_allgather(v, group, gather_dim=0)
+    full[: (rank + 1) * 4].sum().backward()
+    torch.testing.assert_close(v.grad, torch.full_like(v, 4 - rank))
 
 
-@pytest.mark.parametrize(("kind", "kimi"), [("AdamW", False), ("AdamWSwap", False), ("AdamWSwap", True)])
-def test_actor_optimizer_factory(monkeypatch, kind, kimi) -> None:
-    from .test_actor_final_eval import _shell
+def test_kimi_ulysses_sft_matches_full_sequence(tmp_path: Path) -> None:
+    pytest.importorskip("fsdp_turbo.distributed.context_parallel.kv_allgather.utils")
+    _run_distributed(tmp_path, _check_cp_loss)
 
-    shell = _shell()
-    create_optimizer, legacy_create, schedule, hook = Mock(), Mock(), Mock(), Mock()
-    factories = "fsdp_turbo.training.factories"
-    monkeypatch.setitem(sys.modules, "fsdp_turbo.quantization.cache", SimpleNamespace(hook_optimizer_step=hook))
-    monkeypatch.setitem(
-        sys.modules,
-        factories,
-        SimpleNamespace(
-            OptimizerFactory=SimpleNamespace(create=legacy_create), SchedulerFactory=SimpleNamespace(create=schedule)
-        ),
+
+def test_kimi_pairwise_collectives(tmp_path: Path) -> None:
+    from torch.distributed.fsdp import FSDPModule
+
+    if not hasattr(FSDPModule, "set_custom_all_gather") or not hasattr(dist, "all_gather_single"):
+        pytest.skip("The Kimi pairwise recipe requires PyTorch 2.13 collective APIs")
+    _run_distributed(tmp_path, _check_collectives)
+
+
+def _check_collectives(rank, _root):
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.fsdp import fully_shard
+
+    from relax.backends.fsdp_turbo.performance_ops.pairwise_fsdp import (
+        _PairwiseGather,
+        _PairwiseScatter,
+        configure_pairwise_fsdp,
     )
-    monkeypatch.setitem(
-        sys.modules, factories + ".optimizer_factory", SimpleNamespace(create_optimizer=create_optimizer)
-    )
-    turbo = shell.turbo = nn.Module()
-    turbo.model = nn.Linear(2, 2)
-    turbo.model.bias.requires_grad_(False)
-    if kimi:
-        turbo.model._relax_kimi_sft = True
-    optimizer = SimpleNamespace(
-        optimizer_type=kind,
-        prefetch_states_at_backward=None,
-        resident_states_ratio=0.3,
-        lr=1e-5,
-        min_lr=1e-6,
-        lr_scheduler_type="CosineAnnealingLR",
-        weight_decay=0.1,
-        adam_beta1=0.9,
-        adam_beta2=0.95,
-        adam_epsilon=1e-8,
-    )
-    config = turbo.config = SimpleNamespace(
-        optimizer=optimizer,
-        run=SimpleNamespace(max_steps=1000),
-        distributed=SimpleNamespace(expert_parallel_size=64),
-        dram_pool=object(),
-        relax_performance=SimpleNamespace(adamw_fused=kimi or kind == "AdamW", adamw_foreach=None),
-    )
-    shell._training_options = training_options(turbo)
-    shell._init_optimizer(shell.args, config)
-    if kimi:
-        create_optimizer.assert_called_once_with(turbo, config=optimizer, ep_size=64, dram_pool=config.dram_pool)
-        legacy_create.assert_not_called()
-        assert shell.optimizer is create_optimizer.return_value
-    else:
-        create_optimizer.assert_not_called()
-        legacy_create.assert_called_once()
-        assert shell.optimizer is legacy_create.return_value
-        if kind == "AdamWSwap":
-            assert legacy_create.call_args.args[1] == [turbo.model.weight]
-        else:
-            assert legacy_create.call_args.kwargs["fused"]
-    hook.assert_called_once_with(turbo, shell.optimizer)
-    schedule.assert_called_once_with("CosineAnnealingLR", shell.optimizer, T_max=1000, eta_min=optimizer.min_lr)
+
+    group = dist.group.WORLD
+    mesh = init_device_mesh("cpu", (2, 2), mesh_dim_names=("side", "pair"))
+    side, pair = mesh.get_group("side"), mesh.get_group("pair")
+    gather = _PairwiseGather(side, pair)
+    scatter = _PairwiseScatter(side, pair)
+    for pg in (group, pair):
+        x = torch.arange(3.0) + rank * 3
+        actual = torch.empty(3 * pg.size())
+        expected = torch.empty_like(actual)
+        dist.all_gather_single(expected, x, group=pg)
+        gather(actual, x, pg, async_op=True).wait()
+        torch.testing.assert_close(actual, expected)
+        y = torch.empty_like(x)
+        scatter(y, actual + rank, pg, dist.ReduceOp.SUM, async_op=True).wait()
+        torch.testing.assert_close(y, x * pg.size() + sum(dist.get_process_group_ranks(pg)))
+
+    # Check that native FSDP uses the callbacks and still averages gradients exactly once.
+    torch.manual_seed(42)
+    ref = nn.Linear(8, 16)
+    model = nn.Linear(8, 16)
+    model.load_state_dict(ref.state_dict())
+    fully_shard(model, mesh=init_device_mesh("cpu", (4,), mesh_dim_names=("fsdp",)))
+    configure_pairwise_fsdp(SimpleNamespace(model=model), 4, "cpu")
+    inputs = torch.randn(5, 8) + rank
+    expected_y = ref(inputs)
+    output = model(inputs)
+    torch.testing.assert_close(output, expected_y)
+    expected_y.square().sum().backward()
+    output.square().sum().backward()
+    for param, sharded in zip(ref.parameters(), model.parameters(), strict=True):
+        dist.all_reduce(param.grad, group=group)
+        torch.testing.assert_close(param.grad / 4, sharded.grad.full_tensor())
