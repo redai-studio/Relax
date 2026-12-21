@@ -40,9 +40,9 @@ For a quick check, run `NUM_STEPS=3 bash "$script"`. The run follows the step co
 
 ## Reproduce on an earlier 910C image
 
-The [initial recipe](https://github.com/cattidea/Relax/tree/c5be39e0e1c4a23cfa7f88a2cdc88a163571fe92) uses the FSDPTurbo checkout bundled with the original PyTorch 2.13 image. Use that checkout unchanged to measure the baseline.
+Use the same Relax revision for both measurements. For the baseline, run the SFT script above with the FSDPTurbo bundled in the original PyTorch 2.13 image. Keep the image's compatibility changes. When the Relax training path changes, measure this baseline again before comparing the FSDPTurbo patch.
 
-In the optimized build, the NPU fallback gathers sparse KV rows with `index_select`. This keeps multi-dimensional indexing off the AI CPU, preserves the masked positions and accumulates gradients for repeated rows.
+In FSDPTurbo, the optimized NPU fallback gathers sparse KV rows with `index_select`. This keeps multi-dimensional indexing off the AI CPU, preserves the masked positions and accumulates gradients for repeated rows. Frozen host Engram tables skip the backward lookup so their sparse gradients cannot affect the global clipping coefficient.
 
 Images built from this revision of `Dockerfile.npu_turbo` already include the changes. On the earlier image only, set up the same shell variables as above, including `script`. From the updated Relax root, copy the image package to a fresh shared directory and apply only the affected files. This leaves the original checkout intact.
 
@@ -52,7 +52,7 @@ FSDP_TURBO_ROOT="$(mktemp -d "${SHARED_DIR:?Set SHARED_DIR outside any Git check
 export FSDP_TURBO_ROOT
 cp -a "$HOME/FSDPTurbo/fsdp_turbo" "$FSDP_TURBO_ROOT/"
 patch_file="$PWD/docker/npu_patch/fsdp_turbo/fsdpturbo.patch"
-files=(--include='fsdp_turbo/ops/cpu/sparse_attention.py')
+files=(--include='fsdp_turbo/models/deepseek/deepseek_v41/*' --include='fsdp_turbo/ops/cpu/sparse_attention.py')
 git -C "$FSDP_TURBO_ROOT" apply --check "${files[@]}" "$patch_file"
 git -C "$FSDP_TURBO_ROOT" apply "${files[@]}" "$patch_file"
 NUM_STEPS=3 bash "$script"

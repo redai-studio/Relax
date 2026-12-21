@@ -2026,6 +2026,25 @@ diff --git a/fsdp_turbo/memory/swap_activation/tensor_swap_manager.py b/fsdp_tur
              return swap_tensor
 
          def _on_get_saved_tensor(tensor) -> torch.Tensor:
+diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/engram/host_offload_engram.py b/fsdp_turbo/models/deepseek/deepseek_v41/engram/host_offload_engram.py
+--- a/fsdp_turbo/models/deepseek/deepseek_v41/engram/host_offload_engram.py
++++ b/fsdp_turbo/models/deepseek/deepseek_v41/engram/host_offload_engram.py
+@@ -652,11 +652,14 @@
+     @torch.compiler.disable
+     def forward(self, indices):
+         self._check_lookup_inputs(indices)
++        # A trainable anchor would accumulate sparse gradients for frozen
++        # tables. Those gradients enter global clipping and survive zero_grad.
++        anchor = self._grad_keepalive
+         fetched = _TorchHostFetch.apply(
+             self.weight,
+             indices.reshape(-1),
+             self,
+-            self._grad_keepalive,
++            anchor if self.weight.requires_grad else anchor.detach(),
+         )
+         return fetched.reshape(*indices.shape, self.embedding_dim)
+
 diff --git a/fsdp_turbo/ops/cpu/sparse_attention.py b/fsdp_turbo/ops/cpu/sparse_attention.py
 --- a/fsdp_turbo/ops/cpu/sparse_attention.py
 +++ b/fsdp_turbo/ops/cpu/sparse_attention.py
