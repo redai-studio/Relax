@@ -36,7 +36,19 @@ class RuntimeSwiGLU(RuntimeArtifact):
         fp8_input_store: bool = False,
         cpu_offload_input: bool = False,
         clamp_value: float | None = None,
+        gate_clamp_scale: float | None = None,
+        linear_clamp_scale: float | None = None,
     ) -> torch.Tensor:
+        if gate_clamp_scale is not None or linear_clamp_scale is not None:
+            return self.original(
+                tensor,
+                bias,
+                fp8_input_store,
+                cpu_offload_input,
+                clamp_value,
+                gate_clamp_scale=gate_clamp_scale,
+                linear_clamp_scale=linear_clamp_scale,
+            )
         if (
             bias is None
             and not fp8_input_store

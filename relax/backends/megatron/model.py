@@ -10,7 +10,7 @@ import time
 import uuid
 from argparse import Namespace
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -1167,6 +1167,17 @@ def _use_score_centering_response_head(args: Namespace) -> bool:
     return True
 
 
+@contextmanager
+def _schedule_timers(config: Any, timers: Any) -> Iterator[None]:
+    # Bridge serializes the model config during weight sync. Keep live recorders local to the schedule.
+    previous = getattr(config, "timers", None)
+    config.timers = timers
+    try:
+        yield
+    finally:
+        config.timers = previous
+
+
 @torch.no_grad()
 def forward_only(
     f: Callable[..., dict[str, list[torch.Tensor]]],
@@ -1377,21 +1388,22 @@ def forward_only(
         custom_before_log_prob_hook(args, model, store_prefix)
 
     forward_backward_func = get_forward_backward_func()
-    config.timers = straggler_timers("forward_only", model, num_microbatches)
+    timers = straggler_timers("forward_only", model, num_microbatches)
     forward_data_store = []
     num_steps_per_rollout = len(num_microbatches)
-    for step_id in range(num_steps_per_rollout):
-        forward_data_store += forward_backward_func(
-            forward_step_func=forward_step,
-            data_iterator=data_iterator,
-            model=model,
-            num_microbatches=num_microbatches[step_id],
-            seq_length=args.seq_length,
-            micro_batch_size=args.micro_batch_size,
-            forward_only=True,
-        )
-        if getattr(args, "empty_unused_memory_level", 0) >= 1:
-            device_module.empty_cache()
+    with _schedule_timers(config, timers):
+        for step_id in range(num_steps_per_rollout):
+            forward_data_store += forward_backward_func(
+                forward_step_func=forward_step,
+                data_iterator=data_iterator,
+                model=model,
+                num_microbatches=num_microbatches[step_id],
+                seq_length=args.seq_length,
+                micro_batch_size=args.micro_batch_size,
+                forward_only=True,
+            )
+            if getattr(args, "empty_unused_memory_level", 0) >= 1:
+                device_module.empty_cache()
 
     # Move model back to the train mode.
     for model_module in model:
@@ -1911,12 +1923,11 @@ def train_one_step(
     else:
         forward_backward_func = get_forward_backward_func()
     timers = straggler_timers("train", model, num_microbatches)
-    if timers is not None:
-        get_model_config(model[0]).timers = timers
     if Envs.ENABLE_ROUTING_REPLAY:
         forward_step = RoutingReplay.forward_stage()(forward_step)
     # Restore the optional ATen settings before optimizer work, including on schedule failure.
     with (
+        _schedule_timers(get_model_config(model[0]), timers) if timers is not None else nullcontext(),
         packing_metrics.collect_head_rows(),
         microbatch_trace_ranges(args, model, forward_backward_func),
         span("forward_backward", "relax.train.forward_backward"),

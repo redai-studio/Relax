@@ -126,7 +126,7 @@ def _train_loop(monkeypatch, step, *, enable_mtp=True, per_token=False):
         "finalize_model_grads": lambda *args: None,
         "train_one_step": step,
         "timer": lambda *args, **kwargs: nullcontext(),
-        "log_step_peak_memory": lambda *args: nullcontext(),
+        "log_step_peak_memory": lambda *args, allocated_peaks=None: nullcontext(),
         "logger": SimpleNamespace(info=lambda *args: None),
         "mpu": SimpleNamespace(
             get_data_parallel_rank=lambda **kwargs: 0,

@@ -286,6 +286,7 @@ def install_straggler_profiler(role: str, args: Any) -> StragglerProfiler | None
     """
     global _PROFILER
     runtime = (getattr(args, "sft_updates", None) or {}).get("runtime_profiling", False)
+    runtime = runtime or getattr(getattr(args, "_hot_tune", None), "diagnostics", False)
     if not (Envs.RELAX_STRAGGLER_PROFILER or runtime) or role not in PROFILED_ROLES:
         return None
     if _PROFILER is not None:
