@@ -2026,3 +2026,27 @@ diff --git a/fsdp_turbo/memory/swap_activation/tensor_swap_manager.py b/fsdp_tur
              return swap_tensor
 
          def _on_get_saved_tensor(tensor) -> torch.Tensor:
+diff --git a/fsdp_turbo/ops/cpu/sparse_attention.py b/fsdp_turbo/ops/cpu/sparse_attention.py
+--- a/fsdp_turbo/ops/cpu/sparse_attention.py
++++ b/fsdp_turbo/ops/cpu/sparse_attention.py
+@@ -67,8 +67,18 @@
+     topk_size = topk_indices.shape[-1]
+     topk_indices = topk_indices.to(query.device)
+     safe_indices = topk_indices.clamp_min(0).long()
+-    batch_indices = torch.arange(batch_size, device=key_value.device).view(batch_size, 1, 1)
+-    selected_key_value = key_value[batch_indices, safe_indices]
++    # NPU advanced indexing dispatches to AI CPU. Keep the gather on the device
++    # and let index_select accumulate gradients for repeated rows.
++    if key_value.device.type == "npu":
++        row_ids = safe_indices
++        if batch_size > 1:
++            offset = torch.arange(batch_size, device=key_value.device).view(batch_size, 1, 1)
++            row_ids = row_ids + offset * key_value.size(1)
++        rows = key_value.flatten(0, 1).index_select(0, row_ids.flatten())
++        selected_key_value = rows.view(batch_size, sequence_length, topk_size, key_value.size(-1))
++    else:
++        batch_indices = torch.arange(batch_size, device=key_value.device).view(batch_size, 1, 1)
++        selected_key_value = key_value[batch_indices, safe_indices]
+     attention_scores = torch.einsum("bshd,bskd->bshk", query, selected_key_value).float() * softmax_scale
+     attention_scores = attention_scores.masked_fill(topk_indices.unsqueeze(2) < 0, -torch.inf)
+     if attention_mask is not None and key_value.size(1) == attention_mask.size(1):

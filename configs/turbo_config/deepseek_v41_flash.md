@@ -38,6 +38,28 @@ The training plan uses TP 1, KV CP 4, FSDP 64, EP 32, expert FSDP 8 and vocabula
 
 For a quick check, run `NUM_STEPS=3 bash "$script"`. The run follows the step count across epoch boundaries. Extra training arguments after the script name apply to both the preview and the Ray job. For a throughput comparison, keep the same input file and seed, discard the warm-up step and divide the sum of `perf/actor_train_tokens` by the sum of `perf/actor_train_time` over steps 2–50. Use the sum of `perf/train_time` and `perf/train_wait_time` for throughput including waits. Divide by 128 for per-card rates.
 
+## Reproduce on an earlier 910C image
+
+The [initial recipe](https://github.com/cattidea/Relax/tree/c5be39e0e1c4a23cfa7f88a2cdc88a163571fe92) uses the FSDPTurbo checkout bundled with the original PyTorch 2.13 image. Use that checkout unchanged to measure the baseline.
+
+In the optimized build, the NPU fallback gathers sparse KV rows with `index_select`. This keeps multi-dimensional indexing off the AI CPU, preserves the masked positions and accumulates gradients for repeated rows.
+
+Images built from this revision of `Dockerfile.npu_turbo` already include the changes. On the earlier image only, set up the same shell variables as above, including `script`. From the updated Relax root, copy the image package to a fresh shared directory and apply only the affected files. This leaves the original checkout intact.
+
+```bash
+set -eo pipefail
+FSDP_TURBO_ROOT="$(mktemp -d "${SHARED_DIR:?Set SHARED_DIR outside any Git checkout}/v41-turbo.XXXXXXXX")"
+export FSDP_TURBO_ROOT
+cp -a "$HOME/FSDPTurbo/fsdp_turbo" "$FSDP_TURBO_ROOT/"
+patch_file="$PWD/docker/npu_patch/fsdp_turbo/fsdpturbo.patch"
+files=(--include='fsdp_turbo/ops/cpu/sparse_attention.py')
+git -C "$FSDP_TURBO_ROOT" apply --check "${files[@]}" "$patch_file"
+git -C "$FSDP_TURBO_ROOT" apply "${files[@]}" "$patch_file"
+NUM_STEPS=3 bash "$script"
+```
+
+Use the same initial weights and data order for both runs. Check the input and supervised token counts at each step before comparing loss and gradient norm. Exclude step 1 from throughput and divide the remaining input tokens by the sum of `actor_train_time` over the same steps. Divide by 128 for tokens per physical card per second.
+
 ## Save and resume
 
 Set `SAVE_DIR` to a shared directory and choose a fresh `EXP_NAME` for each independent run. The recipe saves model shards, AdamW state, the learning rate scheduler and the SFT data cursor under `$SAVE_DIR/$EXP_NAME`. SFT writes its data cursor before the first model checkpoint. To protect an existing run, the script accepts a non-empty output directory only when `LOAD_PATH` points to that same experiment root.
