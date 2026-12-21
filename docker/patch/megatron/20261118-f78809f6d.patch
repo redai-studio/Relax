@@ -12543,7 +12543,7 @@ index 8f2fba3..d580374 100644
                          new_sharded_offsets = sharded_offsets
                      else:
 diff --git a/megatron/core/transformer/moe/moe_layer.py b/megatron/core/transformer/moe/moe_layer.py
-index aa7ec93..809e49b 100644
+index aa7ec93..1ac1da9 100644
 --- a/megatron/core/transformer/moe/moe_layer.py
 +++ b/megatron/core/transformer/moe/moe_layer.py
 @@ -237,6 +237,7 @@ class BaseMoELayer(MegatronModule, ABC):
@@ -12631,7 +12631,37 @@ index aa7ec93..809e49b 100644
          comm_manager = getattr(self.token_dispatcher, "_comm_manager", None)
          if isinstance(comm_manager, VirtualExpertLoadBalancer):
              comm_manager.bind_experts(self.experts)
-@@ -920,6 +948,8 @@ class MoELayer(BaseMoELayer):
+@@ -705,15 +733,17 @@ class MoELayer(BaseMoELayer):
+             )
+         return int(math.prod(hidden_states.shape[:-1]))
+
+-    def dispatch(self, hidden_states: torch.Tensor, probs: torch.Tensor):
++    def dispatch(self, hidden_states: torch.Tensor, probs: torch.Tensor, placement_slot=None):
+         """Dispatches tokens to assigned expert ranks via communication.
+
+         This method performs the actual communication (e.g., All-to-All) to distribute
+         tokens and their associated probabilities to the devices hosting their assigned
+         experts.
+         """
++        if placement_slot is not None and not self.config.overlap_dispatch_backward_with_experts_wgrad:
++            hidden_states, probs = self.ultra_ep.before_dispatch(placement_slot, hidden_states, probs)
+         if self.config.overlap_dispatch_backward_with_experts_wgrad:
+-            wgrad = _DelayedExpertWgrad(self)
++            wgrad = _DelayedExpertWgrad(self, placement_slot)
+             hidden_states = _RegisterDelayedWgradForExperts.apply(wgrad, hidden_states)
+             # Flex creates the shared/routed fork inside token_dispatch for every backend.
+             # All-to-all forks in dispatch_preprocess, before the wgrad node above.
+@@ -794,6 +824,9 @@ class MoELayer(BaseMoELayer):
+             self.token_dispatcher.dispatch_postprocess(hidden_states, probs)
+         )
+         dispatched_input = self._maybe_record_overload_factor(dispatched_input, tokens_per_expert)
++        if self.ultra_ep is not None:
++            # Dispatch and permutation do not consume replica weights.
++            self.ultra_ep.wait_for_weights()
+         if (
+             hasattr(self, "_inference_token_dispatcher")
+             and getattr(self, "is_inference_cuda_graphed_iteration", True)
+@@ -920,6 +953,8 @@ class MoELayer(BaseMoELayer):
 
          # MoE forward: route -> dispatch -> compute -> combine
          def custom_forward(hidden_states, intermediate_tensors=None, padding_mask=None):
@@ -12640,7 +12670,7 @@ index aa7ec93..809e49b 100644
              shared_expert_output = None
              try:
                  if "route" in self.fwd_execution_map:
-@@ -936,6 +966,8 @@ class MoELayer(BaseMoELayer):
+@@ -936,6 +971,8 @@ class MoELayer(BaseMoELayer):
                      probs, routing_map = self.route(
                          layer_input, padding_mask, input_ids, packed_seq_params=packed_seq_params
                      )
@@ -12649,15 +12679,15 @@ index aa7ec93..809e49b 100644
                      hidden_states, probs = self.preprocess(
                          layer_input,
                          probs,
-@@ -961,12 +993,18 @@ class MoELayer(BaseMoELayer):
+@@ -961,12 +998,17 @@ class MoELayer(BaseMoELayer):
                  if intermediate_tensors is not None:
                      hidden_states, probs = intermediate_tensors
 
+-                dispatched_input, probs = self.dispatch(hidden_states, probs)
 +                if self.ultra_ep is not None:
-+                    hidden_states, probs = self.ultra_ep.before_dispatch(
-+                        placement_slot, hidden_states, probs
-+                    )
-                 dispatched_input, probs = self.dispatch(hidden_states, probs)
++                    dispatched_input, probs = self.dispatch(hidden_states, probs, placement_slot)
++                else:
++                    dispatched_input, probs = self.dispatch(hidden_states, probs)
                  output, mlp_bias = self.routed_experts_compute(dispatched_input, probs)
                  assert (
                      mlp_bias is None
@@ -12668,6 +12698,27 @@ index aa7ec93..809e49b 100644
 
                  if intermediate_tensors is not None:
                      return output, mlp_bias
+@@ -1054,8 +1096,9 @@ class _RecordExpertDgradCompletion(torch.autograd.Function):
+ class _DelayedExpertWgrad:
+     """Per-forward launch and completion state for deferred expert weight gradients."""
+
+-    def __init__(self, module: MoELayer):
++    def __init__(self, module: MoELayer, placement_slot=None):
+         self.module = module
++        self.placement_slot = placement_slot
+         self.completion = torch.cuda.Event()
+         self.launched = False
+
+@@ -1069,6 +1112,9 @@ class _DelayedExpertWgrad:
+         with torch.cuda.stream(wgrad_stream):
+             nvtx_range_push("delayed_expert_wgrad")
+             module.backward_dw(routed_experts=True, shared_experts=False)
++            if self.placement_slot is not None:
++                # The manager waits on this stream, after both FC2 and FC1 have written main_grad.
++                module.ultra_ep.start_grad_reduce(self.placement_slot)
+             nvtx_range_pop("delayed_expert_wgrad")
+             self.completion.record(wgrad_stream)
+         self.launched = True
 diff --git a/megatron/core/transformer/moe/router.py b/megatron/core/transformer/moe/router.py
 index 2acee9a..fc76784 100644
 --- a/megatron/core/transformer/moe/router.py
@@ -12771,10 +12822,10 @@ index f38f8a4..532428e 100644
      def check_over_budget(self):
 diff --git a/megatron/core/transformer/moe/ultra_ep.py b/megatron/core/transformer/moe/ultra_ep.py
 new file mode 100644
-index 0000000..188303d
+index 0000000..9440f80
 --- /dev/null
 +++ b/megatron/core/transformer/moe/ultra_ep.py
-@@ -0,0 +1,225 @@
+@@ -0,0 +1,252 @@
 +"""Megatron adapter for community UltraEP's dynamic expert replication."""
 +
 +from contextvars import ContextVar
@@ -12795,6 +12846,7 @@ index 0000000..188303d
 +class _CheckpointPlacement:
 +    slots: list[tuple["ExpertBalance", int, object]]
 +    replay: bool
++    replicas: dict[int, torch.Tensor] | None
 +    cursor: int = 0
 +
 +    def get_slot(self, balance: "ExpertBalance") -> int:
@@ -12815,9 +12867,10 @@ index 0000000..188303d
 +        return slot
 +
 +
-+def with_checkpoint_placements(forward):
++def with_checkpoint_placements(forward, *, reuse_weights=False):
 +    """Reuse each MoE call's forward placement during a native reentrant checkpoint."""
 +    slots: list[tuple[ExpertBalance, int, object]] = []
++    replicas = {} if reuse_weights else None
 +    recorded = False
 +
 +    @wraps(forward)
@@ -12828,7 +12881,7 @@ index 0000000..188303d
 +            # A checkpoint wrapper can retain this group's eager activations.
 +            return forward(*args, **kwargs)
 +
-+        placement = _CheckpointPlacement(slots, replay)
++        placement = _CheckpointPlacement(slots, replay, replicas)
 +        token = _checkpoint_placement.set(placement)
 +        try:
 +            result = forward(*args, **kwargs)
@@ -12843,7 +12896,7 @@ index 0000000..188303d
 +
 +
 +def get_manager(config, group):
-+    key = id(config), id(group)
++    key = getattr(config, "_ultra_ep_scope", id(config)), id(group)
 +    manager = _managers.get(key)
 +    if manager is None:
 +        try:
@@ -12854,6 +12907,12 @@ index 0000000..188303d
 +            raise RuntimeError("UltraEP requires the CUDA 13 Relax image with the UltraEP extension installed") from error
 +
 +        expert_numel = config.hidden_size * config.moe_ffn_hidden_size
++        # Interleaved 1F1B warms up (V-1)*G + 2*(PP-rank-1) forwards and reverses
++        # the chunk order in backward. G >= PP, so at most two groups for any one
++        # chunk can be live, including the forward just before its first backward.
++        slots = config.pipeline_model_parallel_size
++        if config.virtual_pipeline_model_parallel_size:
++            slots = 2 * config.microbatch_group_size_per_vp_stage
 +        manager = Manager(
 +            group=group,
 +            num_layers=config.num_layers,
@@ -12861,8 +12920,7 @@ index 0000000..188303d
 +            num_local_redundant_experts=config.moe_num_redundant_experts_per_rank,
 +            expert_fc1_numel=2 * expert_numel,
 +            expert_fc2_numel=expert_numel,
-+            # A pipeline stage can hold at most PP forwards per layer with 1F1B.
-+            max_microbatches=config.pipeline_model_parallel_size,
++            max_microbatches=slots,
 +            weight_data_dtype=torch.bfloat16,
 +            grad_dtype=torch.float32,
 +        )
@@ -12945,13 +13003,22 @@ index 0000000..188303d
 +            self.manager.update_placement(slot, routing_map)
 +        # Weight sync reads masters before the expert linears' DDP pre-hooks.
 +        ensure_params_ready(chain.from_iterable(self.masters))
-+        self.weights_event = self.manager.weight_sync(slot, async_finish=True)
++        if placement is not None and placement.replay and placement.replicas is not None:
++            self.manager.local_replica_weight_buffer.copy_(placement.replicas[slot])
++        else:
++            self.weights_event = self.manager.weight_sync(slot, async_finish=True)
 +        return self.manager.reroute(slot, probs, routing_map)
 +
 +    def before_dispatch(self, slot, inputs, probs):
-+        self.weights_event.current_stream_wait()
-+        self.weights_event = None
 +        return _StartGradReduce.apply(inputs, probs, self, slot)
++
++    def wait_for_weights(self):
++        if self.weights_event is not None:
++            self.weights_event.current_stream_wait()
++            self.weights_event = None
++
++    def start_grad_reduce(self, slot):
++        self.grad_event = self.manager.grad_reduce(slot, async_finish=True)
 +
 +    def finish(self, slot, output):
 +        # A later layer in the same recomputed block can replace the replica
@@ -12963,11 +13030,22 @@ index 0000000..188303d
 +    @staticmethod
 +    def forward(ctx, output, balance, slot):
 +        ctx.balance, ctx.slot = balance, slot
++        placement = _checkpoint_placement.get()
++        ctx.snapshot = None
++        if placement is not None and placement.replicas is not None:
++            if placement.replay:
++                ctx.snapshot = placement.replicas[slot]
++            else:
++                # Keep this graph's replicas, including both projections, across checkpoint replay.
++                placement.replicas[slot] = balance.manager.local_replica_weight_buffer.clone()
 +        return output
 +
 +    @staticmethod
 +    def backward(ctx, grad):
-+        ctx.balance.manager.weight_sync(ctx.slot, async_finish=False)
++        if ctx.snapshot is None:
++            ctx.balance.manager.weight_sync(ctx.slot, async_finish=False)
++        else:
++            ctx.balance.manager.local_replica_weight_buffer.copy_(ctx.snapshot)
 +        return grad, None, None
 +
 +
@@ -12979,7 +13057,7 @@ index 0000000..188303d
 +
 +    @staticmethod
 +    def backward(ctx, grad_inputs, grad_probs):
-+        ctx.balance.grad_event = ctx.balance.manager.grad_reduce(ctx.slot, async_finish=True)
++        ctx.balance.start_grad_reduce(ctx.slot)
 +        return grad_inputs, grad_probs, None, None
 +
 +
@@ -13001,7 +13079,7 @@ index 0000000..188303d
 +                    callback(param)
 +        return grad, None
 diff --git a/megatron/core/transformer/transformer_config.py b/megatron/core/transformer/transformer_config.py
-index 3e5ff2f..ca6a720 100644
+index 3e5ff2f..534ac01 100644
 --- a/megatron/core/transformer/transformer_config.py
 +++ b/megatron/core/transformer/transformer_config.py
 @@ -8,7 +8,7 @@ import os
@@ -13029,7 +13107,7 @@ index 3e5ff2f..ca6a720 100644
      moe_single_grouped_weight: bool = False
      """When using TE GroupedLinear for MoE experts, store expert weights as a single grouped
      parameter via Transformer Engine's `GroupedTensor`. Requires ``moe_grouped_gemm=True`` and
-@@ -3310,6 +3319,49 @@ class TransformerConfig(ModelParallelConfig):
+@@ -3310,6 +3319,55 @@ class TransformerConfig(ModelParallelConfig):
                      "Please set num_moe_experts or remove moe_ffn_hidden_size."
                  )
 
@@ -13060,21 +13138,27 @@ index 3e5ff2f..ca6a720 100644
 +                or self.moe_expert_capacity_factor is not None
 +                or self.transformer_impl == "inference_optimized"
 +                or self.overlap_moe_expert_parallel_comm
-+                or self.overlap_dispatch_backward_with_experts_wgrad
++                or (
++                    self.overlap_dispatch_backward_with_experts_wgrad
++                    and (
++                        self.moe_token_dispatcher_type != "flex"
++                        or self.moe_flex_dispatcher_backend != "deepep"
++                        or self.moe_megakernel_backend
++                    )
++                )
 +                or self.delay_wgrad_compute
 +                or self.cuda_graph_impl != "none"
 +                or "moe" in (self.recompute_modules or ())
-+                or self.virtual_pipeline_model_parallel_size
 +                or (self.mtp_num_layers and not self.mtp_uses_dense_ffn)
 +            ):
 +                raise ValueError(
 +                    "UltraEP requires eager native alltoall/flex training without EP overlap, "
-+                    "selective MoE recomputation, VPP or non-dense MTP"
++                    "selective MoE recomputation or non-dense MTP"
 +                )
 +            if self.recompute_granularity == "full" and (
-+                self.recompute_method != "uniform" or self.recompute_num_layers not in (1, 2)
++                self.recompute_method != "uniform" or self.recompute_num_layers not in (1, 2, 4)
 +            ):
-+                raise ValueError("UltraEP full recomputation requires uniform groups of one or two layers")
++                raise ValueError("UltraEP full recomputation requires uniform groups of one, two or four layers")
 +
          if self.moe_single_grouped_weight or self.moe_single_grouped_bias:
              if not self.moe_grouped_gemm:
@@ -14269,6 +14353,7 @@ diff --git a/megatron/core/ssm/gated_delta_net/kda.py b/megatron/core/ssm/gated_
 +        task.wait()
 +        return dx.view(-1, *full.shape[1:]), *dw, None
 diff --git a/megatron/core/recompute.py b/megatron/core/recompute.py
+index 94956f7..362d8b6 100644
 --- a/megatron/core/recompute.py
 +++ b/megatron/core/recompute.py
 @@ -1,8 +1,10 @@
@@ -14283,7 +14368,7 @@ diff --git a/megatron/core/recompute.py b/megatron/core/recompute.py
 
  from megatron.core.context_parallel import ContextParallelLayoutState, CPLayout
  from megatron.core.fp4_utils import get_fp4_context
-@@ -16,6 +18,29 @@
+@@ -16,6 +18,29 @@ from megatron.core.transformer.utils import precision_aware_checkpoint
  from megatron.core.utils import make_viewless_tensor
 
 
@@ -14313,7 +14398,7 @@ diff --git a/megatron/core/recompute.py b/megatron/core/recompute.py
  def checkpointed_forward(
      self: MegatronModule,
      hidden_states: Tensor,
-@@ -225,6 +250,19 @@
+@@ -225,10 +250,25 @@ def checkpointed_forward(
              input_ids,
          )
          if use_checkpoint:
@@ -14333,6 +14418,13 @@ diff --git a/megatron/core/recompute.py b/megatron/core/recompute.py
              if getattr(self.config, "moe_enable_ultraep", False):
                  from megatron.core.transformer.moe.ultra_ep import with_checkpoint_placements
 
+-                cf = with_checkpoint_placements(cf)
++                cf = with_checkpoint_placements(
++                    cf, reuse_weights=getattr(self.config, "_relax_ultraep_weight_reuse", False)
++                )
+             with checkpoint_offload_context(self, hidden_states, prefetch_state):
+                 hidden_states, context = precision_aware_checkpoint(
+                     cf,
 diff --git a/megatron/core/transformer/moe/fused_a2a.py b/megatron/core/transformer/moe/fused_a2a.py
 --- a/megatron/core/transformer/moe/fused_a2a.py
 +++ b/megatron/core/transformer/moe/fused_a2a.py
@@ -14570,6 +14662,26 @@ new file mode 100644
 +            m, n, 16, 128, num_warps=4,
 +        )
 +        return dx, dw, None
+diff --git a/megatron/core/models/hybrid/hybrid_layer_allocation.py b/megatron/core/models/hybrid/hybrid_layer_allocation.py
+index d72d31f..45c1457 100644
+--- a/megatron/core/models/hybrid/hybrid_layer_allocation.py
++++ b/megatron/core/models/hybrid/hybrid_layer_allocation.py
+@@ -475,8 +475,14 @@ def validate_segment_layers(
+         return list(segment)
+
+     layer_configs: list[TransformerConfig] = []
++    # Per-layer configs are copies. Share replica buffers only within this segment,
++    # even when independent models are built from the same stack configuration.
++    ultra_ep_scope = object()
+     for layer_symbol in segment:
+-        layer_configs.append(layer_utils.create_layer_config(config, layer_symbol))
++        layer_config = layer_utils.create_layer_config(config, layer_symbol)
++        if layer_symbol == Symbols.MOE and config.moe_enable_ultraep:
++            layer_config._ultra_ep_scope = ultra_ep_scope
++        layer_configs.append(layer_config)
+
+     return layer_configs
+
 # END common
 # BEGIN cu13
 diff --git a/megatron/core/optimizer/distrib_optimizer.py b/megatron/core/optimizer/distrib_optimizer.py
@@ -15374,7 +15486,7 @@ index bd28489..6c413f4 100644
 --- a/megatron/core/transformer/moe/ultra_ep.py
 +++ b/megatron/core/transformer/moe/ultra_ep.py
 @@ -79,7 +79,7 @@ def get_manager(config, group):
-         expert_numel = config.hidden_size * config.moe_ffn_hidden_size
+             slots = 2 * config.microbatch_group_size_per_vp_stage
          manager = Manager(
              group=group,
 -            num_layers=config.num_layers,
@@ -15503,10 +15615,10 @@ index ca6a720..7b697cf 100644
                  or self.moe_expert_capacity_factor is not None
                  or self.transformer_impl == "inference_optimized"
                  or self.overlap_moe_expert_parallel_comm
-@@ -3351,12 +3351,19 @@ class TransformerConfig(ModelParallelConfig):
+@@ -3351,11 +3351,21 @@ class TransformerConfig(ModelParallelConfig):
                  or self.cuda_graph_impl != "none"
                  or "moe" in (self.recompute_modules or ())
-                 or self.virtual_pipeline_model_parallel_size
++                or (self.virtual_pipeline_model_parallel_size and self.moe_megakernel_backend == "mok")
 -                or (self.mtp_num_layers and not self.mtp_uses_dense_ffn)
 +                or (self.mtp_num_layers and not self.mtp_uses_dense_ffn and self.moe_megakernel_backend != "mok")
 +                or (
@@ -15516,14 +15628,16 @@ index ca6a720..7b697cf 100644
              ):
                  raise ValueError(
 -                    "UltraEP requires eager native alltoall/flex training without EP overlap, "
--                    "selective MoE recomputation, VPP or non-dense MTP"
+-                    "selective MoE recomputation or non-dense MTP"
 +                    "UltraEP requires eager alltoall/flex or resident MoK without EP overlap, "
-+                    "selective MoE recomputation or VPP; routed MTP requires MoK"
++                    "selective MoE recomputation or interleaved MoK; routed MTP requires MoK"
                  )
 +            if self.mtp_use_repeated_layer and (self.mtp_num_layers or 0) > 1 and not self.mtp_uses_dense_ffn:
 +                # A later depth would overwrite the layer's placement before backward.
 +                raise ValueError("UltraEP requires distinct routed MTP layers for multiple prediction depths")
++            if self.moe_megakernel_backend == "mok" and self.recompute_granularity == "full" and self.recompute_num_layers == 4:
++                raise ValueError("UltraEP with MoK supports uniform groups of one or two layers")
              if self.recompute_granularity == "full" and (
-                 self.recompute_method != "uniform" or self.recompute_num_layers not in (1, 2)
+                 self.recompute_method != "uniform" or self.recompute_num_layers not in (1, 2, 4)
              ):
 # END blackwell

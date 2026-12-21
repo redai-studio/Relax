@@ -62,6 +62,7 @@ def _configure_sft_optimizations(provider: Any, args: Namespace) -> None:
     provider._relax_skip_replay_fc2 = Envs.RELAX_GLM53_SKIP_REPLAY_FC2
     provider._relax_p2p_shapes = Envs.RELAX_GLM53_P2P_SHAPES
     provider._relax_pipeline_adam = Envs.RELAX_GLM53_PIPELINE_ADAM
+    provider._relax_ultraep_weight_reuse = Envs.RELAX_GLM53_ULTRAEP_WEIGHT_REUSE
     if Envs.RELAX_GLM53_RETAIN_PP_OUTPUTS:
         provider.deallocate_pipeline_outputs = False
 
@@ -103,12 +104,8 @@ def _configure_sft_optimizations(provider: Any, args: Namespace) -> None:
         if provider.context_parallel_size != 1 or not provider.sequence_parallel:
             raise ValueError("GLM Flash attention optimizations require CP1 and sequence parallelism")
     if provider._relax_combine_reuse:
-        if (
-            args.moe_token_dispatcher_type != "flex"
-            or args.moe_flex_dispatcher_backend != "deepep"
-            or args.moe_enable_ultraep
-        ):
-            raise ValueError("GLM Flash combine reuse requires the DeepEP flex dispatcher without UltraEP")
+        if args.moe_token_dispatcher_type != "flex" or args.moe_flex_dispatcher_backend != "deepep":
+            raise ValueError("GLM Flash combine reuse requires the DeepEP flex dispatcher")
     if provider._relax_skip_replay_fc2:
         if not provider._relax_combine_reuse or not args.moe_grouped_gemm or not args.moe_permute_fusion:
             raise ValueError("GLM Flash FC2 replay requires combine reuse, grouped GEMM and fused permutation")

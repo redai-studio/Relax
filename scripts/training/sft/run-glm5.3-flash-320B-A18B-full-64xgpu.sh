@@ -39,21 +39,16 @@ if [[ -z "${RELAX_ENTRYPOINT_MODE:-}" ]]; then
 fi
 
 source "${SCRIPT_DIR}/../../models/glm5.3-flash-320B-A18B.sh"
+# Two virtual chunks per pipeline rank. Each pair is attention followed by FFN.
+pattern="K-K-K-DEKEKE|KEDEKEKE|KEDEKEKEKEDE|KEKEKEDEKEKEKE|DEKEKEKEDEKE|KEKEDEKEKEKEDE|KEKEKEDEKE|KEKEDEKE"
 run_name=glm5.3-flash-320B-A18B-full-64xgpu-32k
+dispatcher_sms=24
 if [[ "${ULTRAEP:-0}" == 1 ]]; then
-    # UltraEP replays the original placement with non-interleaved PP and one attention/FFN pair per checkpoint.
     run_name+=-ultraep
-    # Keep GPU memory available for expert replicas and the smaller recomputation groups.
-    offload_fraction=1.0
-    pattern="K-K-K-DEKEKEKEDEKEKEKEDE|KEKEKEDEKEKEKEDEKEKEKE|DEKEKEKEDEKEKEKEDEKEKE|KEDEKEKEKEDEKEKEKEDEKE"
-    MOE_ARGS=(--moe-enable-ultraep --moe-num-redundant-experts-per-rank 2 --recompute-num-layers 2)
-    RELAX_GLM53_COMBINE_REUSE="${RELAX_GLM53_COMBINE_REUSE:-0}"
-    RELAX_GLM53_PIPELINE_ADAM="${RELAX_GLM53_PIPELINE_ADAM:-0}"
+    dispatcher_sms=48
+    MOE_ARGS=(--moe-enable-ultraep --moe-num-redundant-experts-per-rank 1)
 else
-    offload_fraction=0.66
-    # Two virtual chunks per pipeline rank. Each pair is attention followed by FFN.
-    pattern="K-K-K-DEKEKE|KEDEKEKE|KEDEKEKEKEDE|KEKEKEDEKEKEKE|DEKEKEKEDEKE|KEKEDEKEKEKEDE|KEKEKEDEKE|KEKEDEKE"
-    MOE_ARGS=(--overlap-dispatch-backward-with-experts-wgrad --recompute-num-layers 4)
+    MOE_ARGS=()
 fi
 EXP_NAME="${EXP_NAME:-${run_name}}"
 if [[ "${flash_hybrid_pattern}" != "${pattern//|/}" || "${flash_experts}" != 288 ]]; then
@@ -82,6 +77,7 @@ TRAIN_ENV_VARS=$(cat <<EOF
     "RELAX_GLM53_SKIP_REPLAY_FC2": "${RELAX_GLM53_SKIP_REPLAY_FC2:-${RELAX_GLM53_COMBINE_REUSE:-1}}",
     "RELAX_GLM53_P2P_SHAPES": "${RELAX_GLM53_P2P_SHAPES-plan}",
     "RELAX_GLM53_RETAIN_PP_OUTPUTS": "${RELAX_GLM53_RETAIN_PP_OUTPUTS:-1}",
+    "RELAX_GLM53_ULTRAEP_WEIGHT_REUSE": "${RELAX_GLM53_ULTRAEP_WEIGHT_REUSE:-${ULTRAEP:-0}}",
     "RELAX_GLM53_PIPELINE_ADAM": "${RELAX_GLM53_PIPELINE_ADAM:-1}"
 }
 EOF
@@ -147,10 +143,12 @@ PERF_ARGS=(
     --moe-token-dispatcher-type flex
     --moe-flex-dispatcher-backend deepep
     "${MOE_ARGS[@]}"
-    --moe-flex-dispatcher-num-sms 24
+    --overlap-dispatch-backward-with-experts-wgrad
+    --moe-flex-dispatcher-num-sms "${dispatcher_sms}"
     --moe-shared-expert-overlap
     --recompute-granularity full
     --recompute-method uniform
+    --recompute-num-layers 4
     --disable-weights-backuper
     --no-offload-train
     --attention-backend flash
@@ -174,7 +172,7 @@ OPTIMIZER_ARGS=(
     --adam-eps 1e-8
     --clip-grad 1.0
     --chunked-optimizer-state-offload
-    --optimizer-state-offload-fraction "${offload_fraction}"
+    --optimizer-state-offload-fraction 0.66
     --optimizer-state-offload-chunk-size-mb 192
     --use-precision-aware-optimizer
     --main-grads-dtype fp32
