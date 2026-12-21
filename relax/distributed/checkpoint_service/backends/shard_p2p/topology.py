@@ -10,7 +10,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 
-@dataclass(frozen=True)
+HostKey = tuple[str, str, str]
+
+
+@dataclass(frozen=True, slots=True)
 class EndpointIdentity:
     """Static physical placement of one Actor or Rollout worker rank."""
 
@@ -22,24 +25,25 @@ class EndpointIdentity:
     replica_id: int = 0
     tp_rank: int = 0
     pp_rank: int = 0
+    ipc_ns: str = ""
 
     @property
-    def host_key(self) -> tuple[str, str]:
-        return (self.hostname, self.boot_id)
+    def host_key(self) -> HostKey:
+        return (self.hostname, self.boot_id, self.ipc_ns)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class HostAllGatherGroup:
     """Intra-host NVLink AllGather group for rollout replicas sharing one
     physical host.
 
     Unlike V1 (which disabled AllGather globally whenever rollout spanned >1
     host), Shard P2P groups replicas independently per physical ``(hostname,
-    boot_id)`` so multi-node rollout clusters still slash cross-node traffic by
-    ``len(member_ranks)`` per host.
+    boot_id, ipc_ns)`` so multi-node rollout clusters still slash cross-node
+    traffic by ``len(member_ranks)`` per host.
     """
 
-    host_key: tuple[str, str]
+    host_key: HostKey
     tp_rank: int
     pp_rank: int
     leader_rank: int
@@ -51,14 +55,18 @@ class HostAllGatherGroup:
 
 
 def same_host(a: EndpointIdentity, b: EndpointIdentity) -> bool:
-    """Return True when two workers share the same physical OS boot."""
-    return a.boot_id == b.boot_id and bool(a.boot_id)
+    """Return True when two workers share the same OS boot, container/host
+    name, and IPC namespace so POSIX `/dev/shm` and CUDA IPC are mutually
+    reachable."""
+    return bool(a.boot_id) and a.host_key == b.host_key
 
 
 def select_source_owner(
     candidates: Sequence[EndpointIdentity],
     dst: EndpointIdentity,
     shard_key: str,
+    *,
+    group_remote_by_host: bool = False,
 ) -> EndpointIdentity:
     """Pick the optimal Actor replica to feed ``dst`` for logical shard
     ``shard_key``.
@@ -67,8 +75,11 @@ def select_source_owner(
     1. Prefer Actor replicas on the **same physical host** (`boot_id` match) so
        colocated DP/CP shards stay on zero-RDMA intra-node CUDA IPC.
     2. Among tied candidates (same-host or cross-node), pick deterministically by
-       BLAKE2b hash of ``(shard_key, dst.rank)`` so cross-node fan-out load-balances
-       evenly across all DP / CP / EDP replicas instead of saturating DP0 / EDP0.
+       BLAKE2b hash of ``(shard_key, dst.rank)`` (or ``(shard_key, dst.host_key)``
+       for cross-host targets when ``group_remote_by_host=True`` so all Rollout
+       ranks sharing a destination host pick the same Actor DP/CP replica and
+       deduplicate cross-node RDMA to strictly 1x per host while still balancing
+       across parameters/layers).
     """
     if not candidates:
         raise ValueError(f"No source candidates available for {shard_key}")
@@ -77,7 +88,11 @@ def select_source_owner(
     pool = local if local else ordered
     if len(pool) == 1:
         return pool[0]
-    digest = hashlib.blake2b(f"{shard_key}:{dst.rank}".encode(), digest_size=8).digest()
+    if group_remote_by_host and not local:
+        scope = f"{dst.hostname}:{dst.boot_id}:{dst.ipc_ns}" if dst.ipc_ns else f"{dst.hostname}:{dst.boot_id}"
+    else:
+        scope = str(dst.rank)
+    digest = hashlib.blake2b(f"{shard_key}:{scope}".encode(), digest_size=8).digest()
     index = int.from_bytes(digest, "little") % len(pool)
     return pool[index]
 
@@ -96,7 +111,7 @@ def build_host_allgather_groups(
         ``(rank_to_leader, groups)`` where ``rank_to_leader`` maps every rollout
         rank to its intra-host leader rank (itself when sole occupant on that host).
     """
-    buckets: dict[tuple[tuple[str, str], int, int], list[EndpointIdentity]] = defaultdict(list)
+    buckets: dict[tuple[HostKey, int, int], list[EndpointIdentity]] = defaultdict(list)
     for ep in rollout_endpoints:
         buckets[(ep.host_key, ep.pp_rank, ep.tp_rank)].append(ep)
 

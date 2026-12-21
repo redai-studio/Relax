@@ -15,6 +15,7 @@ from transformers import PreTrainedTokenizerFast
 
 from relax.engine.rollout import partial_genrm
 from relax.engine.rollout.partial_genrm import PartialGenRM, PartialGenRMAborted
+from relax.utils.genrm_metrics import collect_genrm_metrics
 from relax.utils.types import Sample
 
 
@@ -27,6 +28,7 @@ async def judge(monkeypatch):
         genrm_model_path="judge",
         genrm_sampling_config={"max_response_len": 5},
         reward_max_concurrency=64,
+        train_backend="megatron",
     )
     state = SimpleNamespace(abort_event=asyncio.Event())
     helper = PartialGenRM(args, state)
@@ -76,14 +78,17 @@ async def test_partial_genrm_normalizes_completed_replayed_and_budget_results(ju
     monkeypatch.setattr(partial_genrm, "_post", post)
     sample = Sample(status=Sample.Status.COMPLETED)
     params = {"max_new_tokens": 1}
-    if reason == "abort":
-        with pytest.raises(PartialGenRMAborted):
-            await judge.bind(sample)(MESSAGES, params)
-    else:
+    with collect_genrm_metrics() as metrics:
+        if reason == "abort":
+            with pytest.raises(PartialGenRMAborted):
+                await judge.bind(sample)(MESSAGES, params)
+        else:
+            assert await judge.bind(sample)(MESSAGES, params) == "1"
         assert await judge.bind(sample)(MESSAGES, params) == "1"
-    assert await judge.bind(sample)(MESSAGES, params) == "1"
-    assert await judge.bind(sample)(MESSAGES, params) == "1"
+        assert await judge.bind(sample)(MESSAGES, params) == "1"
     assert post.await_count == 1
+    assert metrics.metrics()["perf/genrm_calls/sum"] == 1
+    assert metrics.metrics()["perf/genrm_attempts/sum"] == 1
 
 
 @pytest.mark.asyncio

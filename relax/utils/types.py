@@ -1,5 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+from __future__ import annotations
+
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -8,6 +10,7 @@ import numpy as np
 import torch
 
 from relax.utils.agentic_obs.records import UNASSIGNED_SAMPLE_EXPORT_ID
+from relax.utils.sampling_mask import RolloutSamplingMask
 
 
 _SPEC_TOKEN_COUNT_KEYS = (
@@ -17,12 +20,47 @@ _SPEC_TOKEN_COUNT_KEYS = (
 )
 
 
-def get_spec_token_counts(meta_info: dict[str, Any]) -> tuple[int, int]:
-    """Extract speculative decoding counts across SGLang metadata versions."""
-    for accept_key, draft_key in _SPEC_TOKEN_COUNT_KEYS:
-        if accept_key in meta_info and draft_key in meta_info:
-            return int(meta_info.get(accept_key, 0) or 0), int(meta_info.get(draft_key, 0) or 0)
-    return 0, 0
+_SPEC_FIELDS = ("spec_accept_token_num", "spec_draft_token_num", "spec_verify_ct", "completion_token_num")
+
+
+class _SpecCoverage(Enum):
+    EMPTY = "empty"
+
+
+def get_spec_counts(meta_info: dict[str, Any]) -> dict[str, int | None]:
+    """Read counters without confusing missing observations with zero."""
+    accept_key, draft_key = _SPEC_TOKEN_COUNT_KEYS[0]
+    for keys in _SPEC_TOKEN_COUNT_KEYS:
+        if any(key in meta_info for key in keys):
+            accept_key, draft_key = keys
+            break
+    values = (
+        meta_info.get(accept_key),
+        meta_info.get(draft_key),
+        meta_info.get("spec_verify_ct"),
+        meta_info.get("completion_tokens"),
+    )
+    return {
+        key: value if isinstance(value, int) and value >= 0 else None
+        for key, value in zip(_SPEC_FIELDS, values, strict=True)
+    }
+
+
+@dataclass(frozen=True)
+class WeightVersionSpan:
+    """One backend generate attempt's committed tokens annotated with the
+    engine's weight version at generation time.
+
+    Coordinates are relative to the resp node's ``train_token_delta`` (the
+    flattening into whole-response indices happens in ``build_sample``).
+    ``version`` is None when the engine did not report a version; unknown
+    versions are reported explicitly and never coerced to 0 or "latest".
+    """
+
+    version: str | None
+    token_start: int
+    token_end: int
+    attempt_seq: int
 
 
 @dataclass
@@ -46,6 +84,7 @@ class Sample:
     custom_advantage: float | list[float] | list[list[float]] | None = None
     loss_mask: list[int] | None = None
     weight_versions: list[str] = field(default_factory=list)
+    weight_version_spans: list[WeightVersionSpan] = field(default_factory=list)
     rollout_log_probs: list[float] | None = None  # Log probabilities from rollout engine
     rollout_topk_token_ids: np.ndarray | None = None  # [response_length, K], int32; -1 pads observations
     rollout_topk_log_probs: np.ndarray | None = None  # [response_length, K], float32; generation-time log-q
@@ -107,6 +146,7 @@ class Sample:
     agentic_prompt_source: dict[str, Any] | None = None
 
     non_generation_time: float = 0.0  # time spent in non-generation steps
+    rollout_sampling_mask: RolloutSamplingMask | None = None
 
     @property
     def response_key(self) -> int | str | None:
@@ -118,40 +158,75 @@ class Sample:
         spec_draft_token_num: int = 0
         spec_verify_ct: int = 0
         completion_token_num: int = 0
+        # None means a legacy dump with unknown coverage. EMPTY has no attempts yet.
+        missing_fields: list[str] | _SpecCoverage | None = _SpecCoverage.EMPTY
 
         @property
-        def spec_accept_rate(self) -> float:
-            return self.spec_accept_token_num / self.spec_draft_token_num if self.spec_draft_token_num > 0 else 0.0
+        def is_empty(self) -> bool:
+            """Whether no backend attempt has contributed to this
+            accumulator."""
+            return self.missing_fields is _SpecCoverage.EMPTY
 
-        @property
-        def spec_accept_length(self) -> float:
-            return self.completion_token_num / self.spec_verify_ct if self.spec_verify_ct > 0 else 0.0
+        def _missing_counter_names(self) -> list[str] | tuple[str, ...]:
+            if self.missing_fields is None:
+                return _SPEC_FIELDS
+            if self.missing_fields is _SpecCoverage.EMPTY:
+                return ()
+            return self.missing_fields
 
-        def add(self, meta_info: dict):
-            spec_accept_token_num, spec_draft_token_num = get_spec_token_counts(meta_info)
-            self.spec_accept_token_num += spec_accept_token_num
-            self.spec_draft_token_num += spec_draft_token_num
-            self.spec_verify_ct += meta_info.get("spec_verify_ct", 0)
-            self.completion_token_num += meta_info.get("completion_tokens", 0)
+        def add(self, meta_info: dict) -> None:
+            """Accumulate one backend attempt, retaining incomplete fields."""
+            counts = get_spec_counts(meta_info)
+            missing = set(self._missing_counter_names())
+            for key, value in counts.items():
+                if value is None:
+                    missing.add(key)
+                else:
+                    setattr(self, key, getattr(self, key) + value)
+            self.missing_fields = sorted(missing)
 
-        def to_dict(self):
-            return {
-                "spec_accept_token_num": self.spec_accept_token_num,
-                "spec_draft_token_num": self.spec_draft_token_num,
-                "spec_verify_ct": self.spec_verify_ct,
-                "completion_token_num": self.completion_token_num,
-            }
+        def merge(self, other: Sample.SpecInfo) -> None:
+            """Merge accumulated counts without promoting partial sums to
+            observations."""
+            if other.missing_fields is _SpecCoverage.EMPTY:
+                return
+            missing = set(self._missing_counter_names()).union(other._missing_counter_names())
+            for key in _SPEC_FIELDS:
+                setattr(self, key, getattr(self, key) + getattr(other, key))
+            self.missing_fields = sorted(missing)
+
+        def observed_counts(self) -> dict[str, int | None]:
+            """Return complete counters; None denotes unknown or partial
+            values."""
+            missing = self.missing_fields if isinstance(self.missing_fields, list) else _SPEC_FIELDS
+            return {key: None if key in missing else getattr(self, key) for key in _SPEC_FIELDS}
+
+        def to_dict(self) -> dict[str, Any]:
+            data = {key: getattr(self, key) for key in _SPEC_FIELDS}
+            if self.missing_fields is _SpecCoverage.EMPTY:
+                data["missing_fields"] = None
+            elif self.missing_fields is not None:
+                data["missing_fields"] = list(self.missing_fields)
+            return data
 
         @staticmethod
-        def from_dict(data: dict):
+        def from_dict(data: dict) -> Sample.SpecInfo:
             info = Sample.SpecInfo()
-            info.spec_accept_token_num = data.get("spec_accept_token_num", 0)
-            info.spec_draft_token_num = data.get("spec_draft_token_num", 0)
-            info.spec_verify_ct = data.get("spec_verify_ct", 0)
-            info.completion_token_num = data.get("completion_token_num", 0)
+            missing = data.get("missing_fields")
+            for key in _SPEC_FIELDS:
+                value = data.get(key)
+                if isinstance(value, int) and value >= 0:
+                    setattr(info, key, value)
+                elif missing is not None:
+                    missing = [*missing, key]
+            if "missing_fields" not in data:
+                info.missing_fields = None
+            elif missing is not None:
+                info.missing_fields = sorted(set(missing))
             return info
 
     spec_info: SpecInfo = field(default_factory=SpecInfo)
+    spec_generations: list[dict[str, Any]] | None = None
 
     @dataclass
     class PrefixCacheInfo:
@@ -184,17 +259,35 @@ class Sample:
 
     def to_dict(self):
         value = self.__dict__.copy()
+        mask = value.pop("rollout_sampling_mask", None)
+        if mask is not None:
+            value["rollout_sampling_mask"] = {"ids": mask.ids.tolist(), "offsets": mask.offsets.tolist()}
         value["status"] = self.status.value
         value["spec_info"] = self.spec_info.to_dict()
         value["prefix_cache_info"] = self.prefix_cache_info.to_dict()
+        value["weight_version_spans"] = [
+            {
+                "version": span.version,
+                "token_start": span.token_start,
+                "token_end": span.token_end,
+                "attempt_seq": span.attempt_seq,
+            }
+            for span in self.weight_version_spans
+        ]
         return value
 
     @staticmethod
     def from_dict(data: dict):
         data = dict(data)
+        if isinstance(data.get("rollout_sampling_mask"), dict):
+            data["rollout_sampling_mask"] = RolloutSamplingMask(**data["rollout_sampling_mask"])
         data["status"] = Sample.Status(data["status"])
         data["spec_info"] = Sample.SpecInfo.from_dict(data.get("spec_info", {}))
         data["prefix_cache_info"] = Sample.PrefixCacheInfo.from_dict(data.get("prefix_cache_info", {}))
+        data["weight_version_spans"] = [
+            WeightVersionSpan(**span) if isinstance(span, dict) else span
+            for span in data.get("weight_version_spans", [])
+        ]
 
         field_names = set(Sample.__dataclass_fields__.keys())
         init_data = {k: v for k, v in data.items() if k in field_names}
@@ -219,7 +312,9 @@ class Sample:
 
         And extract
         """
-        if args.sglang_speculative_algorithm:
+        finish_type = meta_info["finish_reason"]["type"]
+        empty_abort = finish_type == "abort" and meta_info.get("completion_tokens") == 0
+        if args.sglang_speculative_algorithm and not empty_abort:
             # cannot directly use spec info from sglang because of partial rollout.
             self.spec_info.add(meta_info=meta_info)
 
@@ -229,7 +324,7 @@ class Sample:
         if "weight_version" in meta_info:
             self.weight_versions.append(meta_info["weight_version"])
 
-        match meta_info["finish_reason"]["type"]:
+        match finish_type:
             case "length":
                 self.status = Sample.Status.TRUNCATED
             case "abort":

@@ -399,7 +399,8 @@ def _named_params_and_buffers_vanilla(
             return f"vp_stages.{vp_stage}.{strip_param_name_prefix(name)}"
 
         for name, param in model_module.named_parameters():
-            yield _compute_fqn(name), param
+            if not getattr(param, "is_eplb_replica", False):
+                yield _compute_fqn(name), param
 
         for name, buffer in _named_buffers_for_weight_update(model_module, include_persistent_buffers):
             yield _compute_fqn(name), buffer
@@ -427,7 +428,11 @@ def _named_params_and_buffers_global(
         else:
             layer_offset = get_transformer_layer_offset(model_module.config)
         hybrid_layer_indices = {}
-        if getattr(model_module.config, "hybrid_layer_pattern", None):
+        modules_fn = getattr(model_module, "modules", None)
+        has_hybrid_pattern = bool(getattr(model_module.config, "hybrid_layer_pattern", None)) or (
+            callable(modules_fn) and any(getattr(m, "hybrid_layer_pattern", None) for m in modules_fn())
+        )
+        if has_hybrid_pattern:
             # Hybrid stacks may choose unequal pipeline splits. Bridge uses the
             # constructed layer_number, which also determines checkpoint names.
             for module_name, layer in model_module.named_modules():
@@ -436,6 +441,8 @@ def _named_params_and_buffers_global(
                     prefix, local_index = match.groups()
                     hybrid_layer_indices[(prefix, local_index)] = layer.layer_number - 1
         for name, param in model_module.named_parameters():
+            if getattr(param, "is_eplb_replica", False):
+                continue
             # for model without ddp wrap
             if not name.startswith("module.module."):
                 name = "module." + name
@@ -452,10 +459,12 @@ def _named_params_and_buffers_global(
 
                 # MTP layer indices start from 0
                 middle_path, layer_idx, rest = match.groups()
-                # GPT MTP uses transformer_layer; hybrid MTP (e.g. Qwen3.8)
-                # nests its transformer layer inside mtp_model_layer.layers.
+                # GPT MTP uses transformer_layer; GLM-5 uses mtp_model_layer;
+                # hybrid MTP (e.g. Qwen3.8 / DeepSeek-V4) nests layers inside
+                # mtp_model_layer.layers.<idx>[.inner_layer].
                 expert_pattern = (
-                    r"((?:transformer_layer|mtp_model_layer\.layers\.\d+)\.mlp\.experts\..+)\.weight(\d+)$"
+                    r"((?:transformer_layer|mtp_model_layer(?:\.layers\.\d+)?)(?:\.inner_layer)?"
+                    r"\.mlp\.experts\..+)\.weight(\d+)$"
                 )
                 match = re.match(expert_pattern, rest)
                 if not match:

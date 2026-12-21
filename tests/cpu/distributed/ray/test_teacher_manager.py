@@ -63,6 +63,7 @@ def _make_teacher_manager(monkeypatch, *, num_replicas=1, gpus_per_replica=16, s
         genrm_instances=None,
         genrm_model_path=None,
         enable_affinity=True,
+        autoscaler_config=None,
     )
     pg = ("shared-pg", list(range(160)), [i % 8 for i in range(160)]) if shared_pg else None
     manager_cls = teacher_manager_module.TeacherManager.__ray_metadata__.modified_class
@@ -132,8 +133,9 @@ def test_teacher_env_matches_rollout_genrm_stability_envs(monkeypatch):
 
     assert env["SGLANG_MM_AVOID_RETOKENIZE"] == "true"
     assert env["SGLANG_JIT_DEEPGEMM_PRECOMPILE"] == "false"
-    assert env["SGL_DISABLE_TP_MEMORY_INBALANCE_CHECK"] == "true"
-    assert env["SGLANG_DISABLE_TP_MEMORY_INBALANCE_CHECK"] == "true"
+    assert env["SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK"] == "false"
+    assert "SGL_DISABLE_TP_MEMORY_INBALANCE_CHECK" not in env
+    assert "SGLANG_DISABLE_TP_MEMORY_INBALANCE_CHECK" not in env
     assert env["SGLANG_MEMORY_SAVER_CUDA_GRAPH"] == "true"
     assert env["SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_FALLBACK_VARIANT"] == "true"
     assert env["SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION"] == "false"
@@ -181,15 +183,19 @@ def test_dedicated_teacher_recovery_requires_global_restart(monkeypatch):
         manager.recover()
 
 
-@pytest.mark.parametrize("shared", [False, True])
-@pytest.mark.parametrize("affinity", [False, True])
-def test_teacher_placement_uses_distributed_factory_and_preserves_ownership(monkeypatch, shared, affinity):
+@pytest.mark.parametrize(
+    "shared,affinity,elastic",
+    [(False, False, False), (False, True, False), (True, False, False), (True, True, False), (False, True, True)],
+)
+def test_teacher_placement_uses_distributed_factory_and_preserves_ownership(monkeypatch, shared, affinity, elastic):
     teacher_manager = _import_teacher_manager(monkeypatch)
     placement = importlib.import_module("relax.distributed.ray.placement_group")
     assert teacher_manager.create_placement_group is placement.create_placement_group
     manager_cls = teacher_manager.TeacherManager.__ray_metadata__.modified_class
     manager = object.__new__(manager_cls)
-    manager.args = SimpleNamespace(enable_affinity=affinity, rollout_num_gpus=4, num_gpus_per_node=8)
+    manager.args = SimpleNamespace(
+        enable_affinity=affinity, rollout_num_gpus=4, num_gpus_per_node=8, _relax_elastic_rollout_enabled=elastic
+    )
     manager.nodes_per_engine = 1
     manager.gpus_per_replica = 2
     manager._shared_pg = shared
@@ -207,7 +213,9 @@ def test_teacher_placement_uses_distributed_factory_and_preserves_ownership(monk
     else:
         assert pg is placement.create_placement_group.return_value
         assert gpu_index == 0
-        placement.create_placement_group.assert_called_once_with(num_gpus=2, node_group_affinity=affinity)
+        placement.create_placement_group.assert_called_once_with(
+            num_gpus=2, node_group_affinity=affinity, timeout=1800 if elastic else None
+        )
 
 
 @pytest.mark.parametrize("bundle_offset", [0, 16, 32, 48, 64])
@@ -382,3 +390,13 @@ def test_multinode_teacher_routes_and_memory_operations_use_only_heads(monkeypat
 def test_teacher_rejects_partial_multinode_replica(monkeypatch):
     with pytest.raises(AssertionError, match="must be divisible"):
         _make_teacher_manager(monkeypatch, gpus_per_replica=12)
+
+
+def test_teacher_sleep_comm_disables_graph_saver_default(monkeypatch):
+    teacher_manager = _import_teacher_manager(monkeypatch)
+    monkeypatch.setenv("SGLANG_NPU_SLEEP_COMM", "1")
+    monkeypatch.delenv("SGLANG_MEMORY_SAVER_CUDA_GRAPH", raising=False)
+    args = SimpleNamespace(fp16=False)
+    assert teacher_manager._build_teacher_engine_env(args)["SGLANG_MEMORY_SAVER_CUDA_GRAPH"] == "false"
+    monkeypatch.setenv("SGLANG_MEMORY_SAVER_CUDA_GRAPH", "true")
+    assert teacher_manager._build_teacher_engine_env(args)["SGLANG_MEMORY_SAVER_CUDA_GRAPH"] == "true"

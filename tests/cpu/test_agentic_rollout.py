@@ -9,6 +9,7 @@ from argparse import Namespace
 from collections import deque
 from contextlib import asynccontextmanager
 from functools import partial
+from pathlib import Path
 from threading import Event
 from types import ModuleType, SimpleNamespace
 from typing import Any
@@ -18,12 +19,14 @@ import httpx
 import numpy as np
 import pytest
 
+from relax.agentic.observability import SessionObservation, ShardTrajectoryRecorder
 from relax.agentic.pipeline import (
     GroupExport,
     GroupInput,
     RuntimeGroupError,
     SampleExport,
     SessionExport,
+    TrainingFieldArtifact,
 )
 from relax.agentic.pipeline import runtime as runtime_mod
 from relax.agentic.pipeline.prepare import PrepareDomain
@@ -153,6 +156,64 @@ async def test_reward_domain_delegates_sample_reward_to_executor(monkeypatch, ro
 
     assert calls == [(sample, rollout_mode == "eval")]
     assert sample.reward == 1.0
+
+
+async def test_resident_genrm_reports_call_once_in_completion_window(monkeypatch) -> None:
+    from relax.engine.rollout.base_types import RolloutFnTrainOutput
+    from relax.utils.genrm_client import GenRMClient
+
+    args = _runtime_args(
+        num_rollout=3,
+        partial_rollout=True,
+        agentic_prelaunch=False,
+        sglang_profile=False,
+        debug_rollout_only=False,
+        use_dynamic_global_batch_size=False,
+    )
+    runtime = MagicMock(teacher_routing_enabled=False, collect_first_request_metrics=AsyncMock(return_value={}))
+    reward = RewardDomain(args, "train", None)
+    pipeline = AgenticResidentPipeline(args, MagicMock(), runtime, reward, TransferDomain(args=args), None)
+    monkeypatch.setattr("relax.agentic.rollout._log_rollout_data", MagicMock())
+
+    started = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def respond(request):
+        started.set()
+        await finish.wait()
+        return httpx.Response(200, json={"response": "1"})
+
+    async def score(args, sample, *, evaluation):
+        return float(await client.generate([]))
+
+    pending = None
+
+    async def run_groups(context):
+        nonlocal pending
+        if context.rollout_id == 0:
+            pending = asyncio.create_task(reward._score_sample(Sample()))
+            await started.wait()
+        return RolloutFnTrainOutput(samples=[])
+
+    monkeypatch.setattr("relax.agentic.pipeline.reward.async_rm", score)
+    monkeypatch.setattr(pipeline, "_run_rollout_step", run_groups)
+    client = object.__new__(GenRMClient)
+    client.service_url = "http://judge.test"
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as transport_client:
+        client._async_client = transport_client
+        first = await asyncio.wait_for(pipeline.run_step(0), timeout=5)
+        # Complete between steps, then run an independent evaluation before reporting.
+        finish.set()
+        await pending
+        await RewardDomain(args, "eval", None)._score_sample(Sample())
+        second = await pipeline.run_step(1)
+        third = await pipeline.run_step(2)
+
+    assert "perf/genrm_calls/sum" not in first.metrics
+    assert second.metrics["perf/genrm_calls/sum"] == 1
+    assert second.metrics["perf/genrm_attempts/sum"] == 1
+    assert second.metrics["perf/genrm_time/sum"] == second.metrics["perf/genrm_time/mean"]
+    assert "perf/genrm_calls/sum" not in third.metrics
 
 
 @pytest.mark.parametrize("cancel", [False, True], ids=["across_steps", "cancel"])
@@ -605,6 +666,8 @@ async def test_prepare_gate_defers_unstarted_groups_and_adhoc_refills_current_ga
     runtime = RuntimeDomain(
         Namespace(
             use_opd=False,
+            agent_env=[],
+            train_backend="megatron",
             rollout_global_dataset=False,
             agentic_runtime_groups=None,
             agentic_prepare_groups=16,
@@ -661,6 +724,8 @@ async def test_cancelled_group_export_releases_shard_ownership(monkeypatch):
     runtime = RuntimeDomain(
         Namespace(
             use_opd=False,
+            agent_env=[],
+            train_backend="megatron",
             rollout_global_dataset=False,
             agentic_runtime_groups=None,
             agentic_prepare_groups=16,
@@ -872,7 +937,7 @@ def test_streaming_transfer_backfills_previous_partition_before_current() -> Non
 
 async def test_streaming_eos_waits_for_prior_write_before_entering_transfer(monkeypatch) -> None:
     pipeline = object.__new__(AgenticResidentPipeline)
-    pipeline._stage_recorder = SimpleNamespace(enabled=False)
+    pipeline.args = _transfer_args()
     pipeline._changed = asyncio.Event()
     entered = []
     release_first = asyncio.Event()
@@ -1047,6 +1112,7 @@ def _backend_adapter() -> SGLangBackendAdapter:
     adapter = object.__new__(SGLangBackendAdapter)
     adapter._args = SimpleNamespace(
         advantage_estimator="grpo",
+        train_backend="megatron",
         sglang_router_ip="10.0.0.1",
         sglang_router_port=8000,
         use_rollout_routing_replay=False,
@@ -1325,7 +1391,9 @@ def agentic_replay_store(monkeypatch):
         store.close_run()
 
 
-@pytest.mark.parametrize("delivery", ["success", "response-lost", "late-publication"])
+@pytest.mark.parametrize(
+    "delivery", ["success", "response-lost", "late-publication", "router-resampled", "cancelled-during-close"]
+)
 async def test_agentic_r3_handoff_by_wire_id(monkeypatch, agentic_replay_store, delivery):
     import torch
 
@@ -1343,7 +1411,7 @@ async def test_agentic_r3_handoff_by_wire_id(monkeypatch, agentic_replay_store, 
         return sglang._advance_publication(processor, req, 1, {"moe": lambda: capturer}, final=True)["moe"]
 
     async def send(url, payload, **_kwargs):
-        calls.append((url, payload))
+        calls.append((url, dict(payload)))
         if url.endswith("/abort_request"):
             return {}
         if delivery == "late-publication":
@@ -1351,6 +1419,8 @@ async def test_agentic_r3_handoff_by_wire_id(monkeypatch, agentic_replay_store, 
         route = seal(payload)
         if delivery == "response-lost":
             raise httpx.ReadError("lost after sealing")
+        if delivery in {"router-resampled", "cancelled-during-close"} and len(calls) == 1:
+            raise _upstream_request_error()
         return {
             "output_ids": [2],
             "meta_info": {"finish_reason": {"type": "stop"}, "routed_experts": sglang._wire_ref(route)},
@@ -1358,20 +1428,40 @@ async def test_agentic_r3_handoff_by_wire_id(monkeypatch, agentic_replay_store, 
 
     monkeypatch.setattr(adapter, "_managed_post", send)
     monkeypatch.setattr(runtime_mod, "post", send)
-    result = adapter.generate(
-        input_ids=[1], sampling_params={}, session_id="s", request_id="r", lora_path="v", engine_url="http://worker"
-    )
-    if delivery == "success":
+    managed = {"lora_path": "v", "engine_url": "http://worker"}
+    if delivery in {"router-resampled", "cancelled-during-close"}:
+        managed = {}
+        adapter._worker_urls = AsyncMock(return_value=["http://worker"])
+    result = adapter.generate(input_ids=[1], sampling_params={}, session_id="s", request_id="r", **managed)
+    if delivery in {"success", "router-resampled"}:
         meta = (await result).meta_info
         producer = runtime_mod.replay_data_manager.register_producer({"moe"})
         refs = producer.response_refs(meta)
         await producer.adopt_response(refs, "session")
         assert refs and body.blocks
         store.discard(refs)
-        assert len(calls) == 1
+        if delivery == "router-resampled":
+            (_, first), (abort_url, abort), (_, replacement) = calls
+            assert abort_url == "http://worker/abort_request" and abort["rid"] == first["rid"]
+            assert replacement["rid"] != first["rid"]
+        else:
+            assert len(calls) == 1
     else:
-        with pytest.raises(httpx.ReadError):
-            await result
+        if delivery == "cancelled-during-close":
+            abandon = store.abandon_response_attempt
+
+            async def cancel_while_closing(rid):
+                # The replay helper shields this cleanup from the caller's cancellation.
+                runner.cancel()
+                await abandon(rid)
+
+            monkeypatch.setattr(store, "abandon_response_attempt", cancel_while_closing)
+            runner = asyncio.create_task(result)
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(runner, 3)
+        else:
+            with pytest.raises(httpx.ReadError):
+                await result
         await adapter.abort_request("r")
         (generate_url, payload), (abort_url, abort) = calls
         assert generate_url.endswith("/generate") and abort_url.endswith("/abort_request")
@@ -1448,6 +1538,53 @@ async def test_agentic_r3_pause_during_rejected_request_cleanup(monkeypatch, age
     finally:
         release.set()
         await asyncio.gather(runner, return_exceptions=True)
+
+
+async def test_duplicate_wire_id_does_not_abort_worker_owner_during_replay_cleanup(monkeypatch, agentic_replay_store):
+    store, _, _ = agentic_replay_store
+    adapter = _backend_adapter()
+    adapter._args.use_rollout_routing_replay = True
+    adapter._worker_urls = AsyncMock(return_value=["http://worker"])
+    generated, aborted = [], []
+    closing, release = asyncio.Event(), asyncio.Event()
+    abandon = store.abandon_response_attempt
+
+    async def reject_duplicate(url, payload, **_kwargs):
+        rid = payload["rid"]
+        if url.endswith("/abort_request"):
+            aborted.append(rid)
+            return {}
+        generated.append(rid)
+        detail = {"error": {"message": f"Duplicate request ID detected: {rid}"}}
+        httpx.Response(400, request=httpx.Request("POST", url), json=detail).raise_for_status()
+
+    async def blocked_abandon(rid):
+        if not closing.is_set():
+            closing.set()
+            await release.wait()
+        await abandon(rid)
+
+    monkeypatch.setattr(runtime_mod, "post", reject_duplicate)
+    monkeypatch.setattr(store, "abandon_response_attempt", blocked_abandon)
+    options = dict(input_ids=[1], sampling_params={}, session_id="s", request_id="r")
+    runner = asyncio.create_task(adapter.generate(**options))
+    try:
+        await asyncio.wait_for(closing.wait(), 3)
+        await asyncio.wait_for(adapter.abort_request("r", retain_request=True), 3)
+        assert not aborted
+        with pytest.raises(runtime_mod.BackendRequestConflictError):
+            await asyncio.wait_for(adapter.generate(**options), 3)
+    finally:
+        release.set()
+        (rejected,) = await asyncio.wait_for(asyncio.gather(runner, return_exceptions=True), 3)
+    (wire_id,) = generated
+    assert wire_id != "r"
+    assert isinstance(rejected, httpx.HTTPStatusError)
+    assert isinstance(rejected, runtime_mod.BackendDuplicateRequestError)
+    assert rejected.response.status_code == 400
+    assert rejected.response.json() == {"error": {"message": f"Duplicate request ID detected: {wire_id}"}}
+    assert wire_id in str(rejected)
+    assert not adapter._requests
 
 
 @pytest.mark.parametrize("valid_score_centering", [False, True])
@@ -1790,7 +1927,7 @@ async def test_runtime_router_publication_waits_for_every_owner(fails) -> None:
         for i in range(3)
     ]
     runtime = RuntimeDomain(
-        Namespace(use_opd=False, rollout_engine_init_timeout=1.0),
+        Namespace(use_opd=False, agent_env=[], train_backend="megatron", rollout_engine_init_timeout=1.0),
         "train",
         [SimpleNamespace(handle=handle) for handle in handles[:2]],
         concurrency=1,
@@ -1833,7 +1970,8 @@ def test_agentic_ingress_keeps_requested_port_while_deferring_router(monkeypatch
     monkeypatch.setattr(service.ray, "get", lambda _ref: None)
     monkeypatch.setattr(service.serve, "run", MagicMock())
     monkeypatch.setattr(service, "_DEPLOYED_ADMISSION_COORDINATOR", None)
-    args = Namespace(sglang_router_ip=None, sglang_router_port=3131)
+    monkeypatch.setattr(service, "_DEPLOYED_SESSION_SHARDS", None)
+    args = Namespace(sglang_router_ip=None, sglang_router_port=3131, train_backend="megatron")
 
     service.deploy_agentic_chat_api_services(config=args, runtime_env={})
 
@@ -2186,6 +2324,12 @@ def _router_503() -> httpx.HTTPStatusError:
     return httpx.HTTPStatusError("router unavailable", request=request, response=response)
 
 
+def _upstream_request_error() -> httpx.HTTPStatusError:
+    request = httpx.Request("POST", "http://router/generate")
+    response = httpx.Response(500, request=request, json={"error": {"code": "call_upstream_request_error"}})
+    return httpx.HTTPStatusError("upstream request failed", request=request, response=response)
+
+
 def _router_recovery_shard():
     shard = _shard_new()
     shard.args = SimpleNamespace(
@@ -2226,6 +2370,257 @@ def _router_recovery_shard():
     ir.sampling_params = {"max_new_tokens": 8}
     session.live_irs.add(ir)
     return shard, group, session, ir
+
+
+async def test_agentic_upstream_recovery_commits_one_response(monkeypatch):
+    shard, _, session, ir = _router_recovery_shard()
+    shard.args.agentic_reasoning_parser = shard.args.agentic_tool_call_parser = None
+    shard._agent_cleanup_tasks = set()
+    shard._trajectory_recorder = service_mod.ShardTrajectoryRecorder(shard.args, shard_ordinal=0)
+    forest, obs = _forest_with_initial_obs(
+        session_id=session.session_id,
+        messages=[{"role": "user", "content": "p"}],
+        train_token_delta=[112],
+        rollout_token_delta=[112],
+    )
+    session.forest = forest
+    ir.parent_state_hash = obs.state_hash
+    ir.history_train_token_prefix = ir.history_rollout_token_prefix = [112]
+    ir.pending_token_delta.clear()
+    before = set(forest.nodes_by_hash)
+    adapter = shard._generation_backend = _backend_adapter()
+    adapter._args.agentic_max_resamples = 2
+    workers = ["http://primary", "http://secondary"]
+    adapter._worker_urls = AsyncMock(return_value=workers)
+    generated, aborted = [], []
+
+    async def send(url, payload, **_kwargs):
+        if url.endswith("/abort_request"):
+            aborted.append((url, payload["rid"]))
+            return {}
+        assert sorted(aborted) == sorted(
+            (f"{worker}/abort_request", prev["rid"]) for prev in generated for worker in workers
+        )
+        for prev in generated:
+            assert not (payload["rid"].startswith(prev["rid"]) or prev["rid"].startswith(payload["rid"]))
+            assert payload == {**prev, "rid": payload["rid"]}
+        generated.append(dict(payload))
+        if len(generated) < 3:
+            raise _upstream_request_error()
+        return {
+            "output_ids": [97],
+            "meta_info": {"output_token_logprobs": [[-0.5, 97]], "finish_reason": {"type": "stop"}},
+        }
+
+    monkeypatch.setattr(runtime_mod, "post", send)
+    runner = ir.runner_task = asyncio.create_task(shard._run_ir(session, ir))
+    await asyncio.wait_for(runner, 3)
+    if session.cleanup_task is not None:
+        await asyncio.wait_for(session.cleanup_task, 3)
+    response = ir.waiter.result()
+    assert "message" in response, response
+    assert response["message"]["content"] == "a"
+    assert len(generated) == 3
+    (response_hash,) = set(forest.nodes_by_hash) - before
+    sample = forest.build_sample(leaf_state_hash=response_hash, tokenizer=adapter.tokenizer)
+    assert sample.tokens == [112, 97] and sample.rollout_log_probs == [-0.5]
+
+
+@pytest.mark.parametrize("interruption", ["negative-ack", "pause"])
+async def test_agentic_upstream_recovery_stops_at_interrupted_cleanup(monkeypatch, interruption):
+    adapter = _backend_adapter()
+    adapter._worker_urls = AsyncMock(return_value=["http://worker"])
+    generated, aborted = [], []
+    cleanup_started, release = asyncio.Event(), asyncio.Event()
+
+    async def send(url, payload, **_kwargs):
+        if url.endswith("/generate"):
+            generated.append(payload["rid"])
+            assert len(generated) == 1, "Resampled before cleanup was confirmed"
+            raise _upstream_request_error()
+        aborted.append(payload["rid"])
+        cleanup_started.set()
+        if interruption == "pause":
+            await release.wait()
+        return {"success": interruption != "negative-ack"}
+
+    monkeypatch.setattr(runtime_mod, "post", send)
+    task = asyncio.create_task(adapter.generate(input_ids=[1], sampling_params={}, session_id="s", request_id="r"))
+    try:
+        if interruption == "pause":
+            await asyncio.wait_for(cleanup_started.wait(), 3)
+            # Let the in-flight cleanup finish after the pause has claimed the logical request.
+            asyncio.get_running_loop().call_soon(release.set)
+            await asyncio.wait_for(adapter.abort_request("r", retain_request=True), 3)
+        with pytest.raises(httpx.HTTPStatusError, match="upstream request failed"):
+            await asyncio.wait_for(task, 3)
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+    assert aborted and set(aborted) == set(generated) == {"r"}
+
+
+@pytest.mark.parametrize(("budget", "expected_sends"), [(0, 1), (None, 2), (2, 3)])
+async def test_agentic_resample_budget_exhaustion_retains_last_attempt(monkeypatch, budget, expected_sends):
+    from uuid import UUID
+
+    adapter = _backend_adapter()
+    if budget is not None:
+        adapter._args.agentic_max_resamples = budget
+    adapter._worker_urls = AsyncMock(return_value=["http://worker"])
+    generated, aborted = [], []
+    # The second candidate collides with the first wire RID "a" under SGLang prefix aborts.
+    candidates = iter(UUID(hex=digit * 32) for digit in ("b", "a", "c"))
+    monkeypatch.setattr(runtime_mod, "uuid", SimpleNamespace(uuid4=candidates.__next__))
+
+    async def send(url, payload, **_kwargs):
+        if url.endswith("/abort_request"):
+            aborted.append(payload["rid"])
+            return {}
+        generated.append(payload["rid"])
+        assert len(generated) <= expected_sends
+        raise _upstream_request_error()
+
+    monkeypatch.setattr(runtime_mod, "post", send)
+    with pytest.raises(httpx.HTTPStatusError, match="upstream request failed"):
+        await adapter.generate(input_ids=[1], sampling_params={}, session_id="s", request_id="a")
+    assert len(set(generated)) == expected_sends
+    assert all(not rid.startswith("a") for rid in generated[1:])
+    assert aborted == generated[:-1]
+    await adapter.abort_request("a")
+    assert aborted == generated
+
+
+async def test_agentic_resample_budget_does_not_restart_on_replacement_no_workers(monkeypatch):
+    shard, _, session, ir = _router_recovery_shard()
+    adapter = shard._generation_backend = _backend_adapter()
+    adapter._args.agentic_max_resamples = 2
+    adapter._worker_urls = AsyncMock(return_value=["http://worker"])
+    generated, aborted = [], []
+
+    async def send(url, payload, **_kwargs):
+        if url.endswith("/abort_request"):
+            aborted.append(payload["rid"])
+            return {}
+        generated.append(payload["rid"])
+        if len(generated) == 1:
+            raise _upstream_request_error()
+        raise _router_503()
+
+    monkeypatch.setattr(runtime_mod, "post", send)
+    shard._handle_infra_failure = AsyncMock()
+    runner = ir.runner_task = asyncio.create_task(shard._run_ir(session, ir))
+    await asyncio.wait_for(runner, 4)
+    assert len(generated) == len(set(generated)) == 2
+    assert aborted == generated[:1]
+    shard._handle_infra_failure.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "status,code,cleanup,drop",
+    [
+        pytest.param(502, "prefill_server_error", "unconfirmed", True, id="prefill-send-failure"),
+        pytest.param(502, "prefill_server_error", None, False, id="missing-cleanup-header"),
+        pytest.param(502, "decode_server_error", "unconfirmed", True, id="decode-send-failure"),
+        pytest.param(502, "decode_server_error", None, False, id="decode-missing-cleanup-header"),
+        pytest.param(502, "router_error", "unconfirmed", False, id="unrelated-router-error"),
+        pytest.param(502, None, "unconfirmed", False, id="only-body-error-code"),
+        pytest.param(503, "prefill_server_error", "unconfirmed", False, id="different-status"),
+    ],
+)
+async def test_unconfirmed_pd_without_restart_spec_drops_group_and_releases_request_permit(
+    monkeypatch, status, code, cleanup, drop
+):
+    from relax.utils import http_utils
+
+    monkeypatch.delenv("RELAX_HICACHE_ADMIN_KEY_FILE", raising=False)
+    shard, group, session, ir = _router_recovery_shard()
+    del shard._admission_lease, shard._sglang_request_permit
+    shard.args.agentic_admission_scope = "all"
+    shard._admission_client = None
+    shard._agent_cleanup_tasks, shard._permit_cleanup_tasks = set(), set()
+
+    adapter = _backend_adapter()
+    adapter._args.prefill_num_servers = 1
+    shard._generation_backend = adapter
+    coordinator_cls = AdmissionCoordinator.__ray_metadata__.modified_class
+    coordinator = coordinator_cls(
+        Namespace(
+            agentic_program_admission=False,
+            sglang_router_ip=adapter._args.sglang_router_ip,
+            sglang_router_port=adapter._args.sglang_router_port,
+            agentic_admission_max_wait_s=5,
+            agentic_admission_headroom=1.0,
+            agentic_admission_pressure_threshold=1.0,
+            sglang_server_concurrency=1,
+            rollout_num_gpus=1,
+            rollout_num_gpus_per_engine=1,
+        )
+    )
+    acquire = AsyncMock(wraps=coordinator.acquire_request_permit)
+    release = AsyncMock(wraps=coordinator.release_request_permit)
+    shard._sglang_request_limiter = SimpleNamespace(
+        acquire_request_permit=SimpleNamespace(remote=acquire),
+        release_request_permit=SimpleNamespace(remote=release),
+        cancel_request_permit=SimpleNamespace(remote=coordinator.cancel_request_permit),
+    )
+    generate_rids, abort_rids = [], []
+    headers = {"x-smg-error-code": code} if code is not None else {}
+    if cleanup is not None:
+        headers["x-sglang-pd-cleanup"] = cleanup
+
+    def respond(request):
+        if request.url.path == "/generate":
+            assert request.method == "POST" and request.url.host == adapter._args.sglang_router_ip
+            generate_rids.append(json.loads(request.content)["rid"])
+            return httpx.Response(status, headers=headers, json={"error": {"code": code or "prefill_server_error"}})
+        if request.url.path == "/workers":
+            return httpx.Response(200, json={"workers": [{"url": "http://prefill:8000"}]})
+        assert request.url.path == "/abort_request" and request.url.host == "prefill"
+        abort_rids.append(json.loads(request.content)["rid"])
+        return httpx.Response(200, json={"success": True})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        adapter._managed_http = client
+        monkeypatch.setattr(http_utils, "_http_client", client)
+        monkeypatch.setattr(http_utils, "_distributed_post_enabled", False)
+        ir.runner_task = asyncio.create_task(shard._run_ir(session, ir))
+        try:
+            await asyncio.wait_for(ir.runner_task, 3)
+            assert len(generate_rids) == 1
+            assert group.drop_committed and session.result_cell.terminal
+            stream, results, take = _runtime_result_stream(session.session_id)
+            take.return_value = (session.result_cell.take(),)
+            await runtime_mod._take_session_results(stream, results)
+
+            if drop:
+                assert stream.recoverable_infra_failed
+                assert stream.first_request_barrier.result() is False
+                assert results[0].completion.result() is None
+            else:
+                assert not stream.recoverable_infra_failed
+                with pytest.raises(RuntimeGroupError):
+                    stream.first_request_barrier.result()
+                with pytest.raises(RuntimeGroupError):
+                    results[0].completion.result()
+            release.assert_awaited_once_with(acquire.await_args.args[0])
+            assert await asyncio.wait_for(coordinator.acquire_request_permit("next-group"), 1)
+            assert coordinator._request_permits.locked()
+            await coordinator.release_request_permit("next-group")
+
+            shard._closed = True
+            await asyncio.wait_for(asyncio.gather(session.cleanup_task, return_exceptions=True), 3)
+            assert abort_rids == generate_rids
+            assert not adapter._requests
+        finally:
+            shard._closed = True
+            if session.cleanup_retry is not None:
+                session.cleanup_retry.cancel()
+            pending = tuple(shard._agent_cleanup_tasks)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            await coordinator.shutdown()
 
 
 @pytest.mark.asyncio
@@ -2290,7 +2685,7 @@ async def test_agentic_run_ir_requeues_empty_delta_abort_without_clearing_prefix
     ir.pending_topk_token_ids_delta = [np.array([[300, 301]], dtype=np.int32)]
     ir.pending_topk_logprob_delta = [np.array([[-0.5, -2.0]], dtype=np.float32)]
     ir.pending_weight_version_delta = ["v1"]
-    ir.pending_spec_delta["completion_token_num"] = 1
+    ir.pending_spec_info.add({"completion_tokens": 1})
     ir.pending_prefix_cache_delta["cached_tokens"] = 2
 
     async def generate(**_kwargs):
@@ -2307,7 +2702,7 @@ async def test_agentic_run_ir_requeues_empty_delta_abort_without_clearing_prefix
     np.testing.assert_array_equal(ir.pending_topk_token_ids_delta[0], [[300, 301]])
     np.testing.assert_array_equal(ir.pending_topk_logprob_delta[0], [[-0.5, -2.0]])
     assert ir.pending_weight_version_delta == ["v1"]
-    assert ir.pending_spec_delta["completion_token_num"] == 1
+    assert ir.pending_spec_info.completion_token_num == 1
     assert ir.pending_prefix_cache_delta["cached_tokens"] == 2
 
 
@@ -2371,6 +2766,282 @@ async def test_score_centering_reserved_tokens_survive_partial_resume_and_export
     np.testing.assert_array_equal(sample.rollout_topk_support_complete, [False] * 4)
 
 
+async def _run_reasoning_request(
+    parser, template, normalized, chunks, *, defaults=None, sample_kwargs=None, tool_parser=None, model_path=None
+):
+    pytest.importorskip("sglang.srt.parser.reasoning_parser")
+    from jinja2 import Template
+
+    from tests.cpu.agentic.test_eager_session_generation import harness
+
+    tokenizer = _FakeTokenizer()
+    tokenizer.name_or_path = model_path
+    tokenizer.chat_template = template
+    jinja = Template(template)
+    tokenizer.apply_chat_template = lambda messages, **kwargs: jinja.render(messages=messages, **kwargs)
+    sent_prompts = []
+
+    async def generate(*, input_ids, **kwargs):
+        chunk = chunks[len(sent_prompts)]
+        sent_prompts.append(tokenizer.decode(input_ids))
+        finish = "stop" if tool_parser else "length"
+        if len(sent_prompts) < len(chunks):
+            finish = "abort"
+        return BackendGenerateResult(_chars(chunk), [-0.5] * len(chunk), finish, {}, 0.01)
+
+    async with harness(
+        agentic_reasoning_parser=parser,
+        agentic_tool_call_parser=tool_parser,
+        rollout_max_context_len=1024 if tool_parser else 100,
+        rollout_max_response_len=512 if tool_parser else 32,
+    ) as h:
+        backend = h.shard._generation_backend
+        backend.tokenizer = tokenizer
+        backend.compiler = runtime_mod.SGLangMessageCompiler(
+            tokenizer=tokenizer,
+            processor=None,
+            apply_chat_template_kwargs=defaults,
+            reasoning_parser=parser,
+            cpu_executor=None,
+        )
+        backend.tool_parser_adapter = backend.compiler.tool_parser_adapter
+        backend.generate = generate
+        samples = [
+            Sample(prompt="p", index=i, metadata={"apply_chat_template_kwargs": sample_kwargs or {}}) for i in range(2)
+        ]
+        stream = await h.runtime.prepare_group(GroupInput("g", samples))
+        session = h.shard._groups[stream.group_id].sessions[0]
+        await h.runtime.resume_generation(0)
+        await h.runtime.lease_group(stream, 0)
+        response = await asyncio.wait_for(
+            service_mod.AgenticChatAPIService.func_or_class._complete_generation(
+                SimpleNamespace(),
+                shard=h.runtime._shards[0].handle,
+                session_id=session.session_id,
+                normalized=normalized,
+            ),
+            timeout=5,
+        )
+        if tool_parser:
+            assert response["finish_reason"] == ("tool_calls" if response["message"].get("tool_calls") else "stop")
+        records = ()
+        if normalized["reasoning"] is None:
+            # An agent reuses its original request arguments to export a Chat Completions branch.
+            records = (
+                {
+                    "name": "answer",
+                    "messages": [*normalized["messages"], response["message"]],
+                    "tools": normalized["tools"],
+                    "chat_template_kwargs": normalized["chat_template_kwargs"],
+                    "metadata": {},
+                },
+            )
+        transport = h.shard._build_session_export_transport(
+            session=session, reward=1.0, metadata={}, output_records=records, finalize_events={}
+        )
+        sample = TrainingFieldArtifact(transport.exports[0]["sample_payload"]).to_sample()
+        return sent_prompts, response["message"], sample
+
+
+# The original hybrid Qwen3 template only prefills an empty reasoning block when disabled.
+_QWEN_HYBRID_TEMPLATE = (
+    "{{ messages[-1].content }}{% if add_generation_prompt %}<|im_start|>assistant\n"
+    "{% if enable_thinking is defined and enable_thinking is false %}<think>\n\n</think>\n\n{% endif %}{% endif %}"
+)
+
+
+@pytest.mark.parametrize(
+    "parser, template, user, kwargs, expected",
+    [
+        ("qwen3", _QWEN_HYBRID_TEMPLATE, "p", {}, {"content": "42"}),
+        ("qwen3-thinking", _QWEN_HYBRID_TEMPLATE, "p", {}, {"content": "", "reasoning_content": "42"}),
+        ("qwen3-thinking", _QWEN_HYBRID_TEMPLATE, "p", {"enable_thinking": False}, {"content": "42"}),
+        ("qwen3", "{{ messages[-1].content }}", "explain <think>", {"enable_thinking": False}, {"content": "42"}),
+        (
+            "qwen3",
+            "{{ messages[-1].content }}{% if add_generation_prompt %}<think>\n{% endif %}",
+            "p",
+            {},
+            {"content": "", "reasoning_content": "42"},
+        ),
+    ],
+)
+async def test_agentic_qwen_response_uses_assistant_generation_prompt(parser, template, user, kwargs, expected):
+    normalized = _normalized_chat_request(
+        {"messages": [{"role": "user", "content": user}], "chat_template_kwargs": kwargs}
+    )
+    _, message, _ = await _run_reasoning_request(parser, template, normalized, ["42"])
+    assert message == {"role": "assistant", **expected}
+
+
+@pytest.mark.parametrize(
+    "suffix, output, expected",
+    [
+        ("assistant\n<think>", "why</think>42", {"content": "42", "reasoning_content": "why"}),
+        ("assistant\n", "42", {"content": "42"}),
+    ],
+)
+async def test_agentic_mimo_parser_uses_assistant_prefix(suffix, output, expected):
+    template = "{{ messages[-1].content }}{% if add_generation_prompt %}" + suffix + "{% endif %}"
+    normalized = _normalized_chat_request({"messages": [{"role": "user", "content": "explain <think>"}]})
+    _, message, _ = await _run_reasoning_request("mimo", template, normalized, [output])
+    assert message == {"role": "assistant", **expected}
+
+
+@pytest.mark.parametrize("protocol", ["messages", "chat"])
+async def test_agentic_minimax_disables_thinking_with_native_mode(protocol):
+    # MiniMax-M3 prefills a closer for disabled, an opener for enabled and neither for adaptive.
+    template = (
+        "{{ messages[-1].content }}{% if add_generation_prompt %}"
+        "{% if thinking_mode == 'enabled' %}<mm:think>{% elif thinking_mode == 'disabled' %}</mm:think>{% endif %}"
+        "{% endif %}"
+    )
+    messages = [{"role": "user", "content": "p"}]
+    if protocol == "messages":
+        normalized = service_mod._normalized_anthropic_request(
+            {"messages": messages, "max_tokens": 2, "thinking": {"type": "disabled"}}
+        )
+        defaults, sample_kwargs = {"thinking_mode": "enabled"}, {}
+    else:
+        normalized = _normalized_chat_request({"messages": messages})
+        defaults, sample_kwargs = {"thinking_mode": "adaptive"}, {"thinking": False}
+    sent, message, sample = await _run_reasoning_request(
+        "minimax-m3", template, normalized, ["42"], defaults=defaults, sample_kwargs=sample_kwargs
+    )
+    assert sent == ["p</mm:think>"] and message == {"role": "assistant", "content": "42"}
+    assert sample.tokens == _chars("p</mm:think>42")
+
+
+@pytest.mark.parametrize("protocol", ["responses", "messages", "chat", "chat_with_override"])
+async def test_agentic_reasoning_request_controls_generation_and_resumed_response(protocol):
+    # The template reads thinking_mode first; neither branch prefills a <think> marker.
+    template = (
+        "{{ messages[-1].content }}{% if add_generation_prompt %}{{ separator }}"
+        "{% if thinking_mode is defined %}{{ 'reason' if thinking_mode == 'thinking' else 'answer' }}"
+        "{% elif thinking %}reason{% else %}answer{% endif %}{% endif %}"
+    )
+    sample_kwargs = {}
+    if protocol == "responses":
+        normalized = service_mod._normalized_responses_request({"input": "p", "reasoning": {"effort": "high"}})
+    elif protocol == "messages":
+        normalized = service_mod._normalized_anthropic_request(
+            {"messages": [{"role": "user", "content": "p"}], "max_tokens": 2, "thinking": {"type": "disabled"}}
+        )
+    else:
+        request = {"messages": [{"role": "user", "content": "p"}]}
+        if protocol == "chat_with_override":
+            request["chat_template_kwargs"] = {"thinking": False}
+            sample_kwargs = {"thinking_mode": "thinking"}
+        else:
+            sample_kwargs = {"thinking": True}
+        normalized = _normalized_chat_request(request)
+
+    thinking = protocol in {"responses", "chat"}
+    if thinking:
+        prompt, chunks = "p:reason", ["why", "</think>42"]
+        expected = {"content": "42", "reasoning_content": "why"}
+    else:
+        prompt, chunks, expected = "p:answer", ["4", "2"], {"content": "42"}
+
+    sent_prompts, message, sample = await _run_reasoning_request(
+        "deepseek-v3",
+        template,
+        normalized,
+        chunks,
+        defaults={"thinking_mode": "chat" if thinking else "thinking", "separator": ":"},
+        sample_kwargs=sample_kwargs,
+    )
+    assert sent_prompts == [prompt, prompt + chunks[0]]
+    assert message == {"role": "assistant", **expected}
+    output = "".join(chunks)
+    assert sample.tokens == _chars(prompt + output)
+    assert sample.rollout_log_probs == [-0.5] * len(output)
+
+
+async def _run_deepseek_tool_request(
+    tmp_path: Path, output: str, *, thinking: bool = True, model_type: str = "deepseek_v4"
+) -> tuple[dict[str, Any], Sample]:
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": model_type}))
+    function = {
+        "name": "search",
+        "parameters": {
+            "type": "object",
+            "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}},
+            "required": ["query"],
+        },
+    }
+    normalized = _normalized_chat_request(
+        {"messages": [{"role": "user", "content": "p"}], "tools": [{"type": "function", "function": function}]}
+    )
+    template = "{{ messages[-1].content }}" + ("{% if add_generation_prompt %}<think>{% endif %}" if thinking else "")
+    raw = ("why</think>" if thinking else "") + output
+    _, message, sample = await _run_reasoning_request(
+        "deepseek-v4" if thinking else None,
+        template,
+        normalized,
+        [raw],
+        tool_parser="deepseekv4",
+        model_path=str(tmp_path),
+    )
+    assert message.get("reasoning_content") == ("why" if thinking else None)
+    assert sample.tokens == _chars(("p<think>" if thinking else "p") + raw)
+    assert sample.rollout_log_probs == [-0.5] * len(raw)
+    return message, sample
+
+
+async def test_agentic_deepseek_repairs_dsml_for_execution_only(tmp_path: Path) -> None:
+    message, _ = await _run_deepseek_tool_request(
+        tmp_path,
+        'before<｜DSML｜tool_calls><tool_search><parameter name="query">001 &amp; 上海</parameter>'
+        '<parameter name="limit">3</parameter></tool_search></｜DSML｜tool_calls>\n'
+        '<｜DSML｜tool_calls><｜DSML｜invoke name="search">{"query":"\\u003c/｜DSML｜invoke>"}</｜DSML｜invoke></｜DSML｜tool_calls>'
+        "<｜end▁of▁sentence｜>",
+    )
+    assert message["content"] == "before"
+    assert [json.loads(call["function"]["arguments"]) for call in message["tool_calls"]] == [
+        {"query": "001 &amp; 上海", "limit": 3},
+        {"query": "</｜DSML｜invoke>"},
+    ]
+
+
+@pytest.mark.parametrize(
+    "output, thinking",
+    [
+        pytest.param('<｜DSML｜invoke name="search">{"query":"unfinished', False, id="bare-no-thinking"),
+        pytest.param(
+            '<｜DSML｜tool_calls><｜DSML｜invoke name="search">{"query":"first"}</｜DSML｜invoke>'
+            '<｜DSML｜invoke name="search">{"query":"unfinished',
+            True,
+            id="truncated-batch",
+        ),
+        pytest.param(
+            '<｜DSML｜tool_calls><｜DSML｜invoke name="search"><｜DSML｜parameter name="query" string="true">'
+            'a</parameter></invoke><invoke name="search"><parameter name="query" string="true">'
+            "b</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>",
+            False,
+            id="mixed-delimiters-across-invocations",
+        ),
+    ],
+)
+async def test_agentic_deepseek_invalid_dsml_preserves_text_without_partial_execution(
+    tmp_path: Path, output: str, thinking: bool
+) -> None:
+    message, sample = await _run_deepseek_tool_request(tmp_path, output, thinking=thinking)
+    assert message["content"] == output
+    assert "tool_calls" not in message
+    assert sample.metadata["response_parser"]["tool_calls_executed"] is False
+    assert sample.metadata["response_parser"]["tool_parse_error"]
+
+
+async def test_agentic_tool_parser_without_model_adapter_uses_native_sglang(tmp_path: Path) -> None:
+    # A matching parser name alone must not enable V4's required-argument policy.
+    message, sample = await _run_deepseek_tool_request(
+        tmp_path, '<｜DSML｜invoke name="search"/>', model_type="deepseek_v41"
+    )
+    assert json.loads(message["tool_calls"][0]["function"]["arguments"]) == {}
+    assert "response_parser" not in sample.metadata
+
+
 async def test_score_centering_partial_attempts_commit_aligned_candidates() -> None:
     shard, _group, session, ir = _router_recovery_shard()
     shard.args.agentic_reasoning_parser = None
@@ -2414,6 +3085,9 @@ async def test_score_centering_partial_attempts_commit_aligned_candidates() -> N
 @pytest.mark.parametrize("capacity_limit", ["budget", "backend_error", "zero_decode"])
 async def test_agentic_context_exhaustion_preserves_partial_generation(capacity_limit: str) -> None:
     shard, _group, session, ir = _router_recovery_shard()
+    shard._trajectory_recorder = ShardTrajectoryRecorder(shard.args, shard_ordinal=0)
+    session.observation = SessionObservation()
+    session.observation.begin_call(ir.request_id)
     shard.args.agentic_reasoning_parser = None
     shard.args.agentic_tool_call_parser = None
     shard._max_context_len = lambda _group: 100
@@ -2471,6 +3145,10 @@ async def test_agentic_context_exhaustion_preserves_partial_generation(capacity_
     assert payload["finish_reason"] == "length"
     assert payload["message"]["content"] == "ab"
     assert payload["usage"]["completion_tokens"] == 2
+    assert (
+        session.observation.calls[ir.request_id]["resp_state_hash"]
+        == session.resp_state_hash_by_request_id[ir.request_id]
+    )
     assert ir not in session.live_irs and not session.queued_irs
     sample = forest.build_sample(
         leaf_state_hash=session.resp_state_hash_by_request_id[ir.request_id], tokenizer=_FakeTokenizer()
@@ -2482,9 +3160,43 @@ async def test_agentic_context_exhaustion_preserves_partial_generation(capacity_
     np.testing.assert_array_equal(sample.rollout_topk_log_probs, [[-1.0, -2.0], [-0.5, -2.0]])
 
 
+async def test_agentic_observation_preserves_tool_call_finish_reason(monkeypatch) -> None:
+    shard, _, session, ir = _router_recovery_shard()
+    shard.args.agentic_reasoning_parser = None
+    shard._trajectory_recorder = ShardTrajectoryRecorder(shard.args, shard_ordinal=0)
+    session.observation = SessionObservation()
+    session.observation.begin_call(ir.request_id)
+    session.forest, prompt = _forest_with_initial_obs(
+        session_id=session.session_id,
+        messages=[{"role": "user", "content": "p"}],
+        train_token_delta=[112],
+        rollout_token_delta=[112],
+    )
+    ir.parent_state_hash = prompt.state_hash
+    ir.pending_token_delta = []
+    shard._generation_backend = SimpleNamespace(
+        tokenizer=_FakeTokenizer(),
+        generate=AsyncMock(return_value=BackendGenerateResult([97], [-0.1], "stop", {}, 0.1)),
+    )
+    tool_call = {"id": "call-1", "type": "function", "function": {"name": "search", "arguments": "{}"}}
+    message = {"role": "assistant", "content": "", "tool_calls": [tool_call]}
+    monkeypatch.setattr(service_mod, "_decode_response_payload", lambda **_: ([message], True))
+
+    ir.runner_task = asyncio.create_task(shard._run_ir(session, ir))
+    await ir.runner_task
+
+    assert ir.waiter.result()["finish_reason"] == "tool_calls"
+    call = session.observation.calls[ir.request_id]
+    assert call["finish_reason"] == "tool_calls"
+    assert call["attempts"][0]["finish_reason"] == "stop"
+
+
 @pytest.mark.parametrize("backend_error", [False, True])
 async def test_agentic_no_decode_capacity_returns_context_error_without_commit(backend_error: bool) -> None:
     shard, _group, session, ir = _router_recovery_shard()
+    shard._trajectory_recorder = ShardTrajectoryRecorder(shard.args, shard_ordinal=0)
+    session.observation = SessionObservation()
+    session.observation.begin_call(ir.request_id)
     shard._max_context_len = lambda _group: 100
     ir.pending_token_delta = []
     ir.history_train_token_prefix = [112]
@@ -2515,6 +3227,8 @@ async def test_agentic_no_decode_capacity_returns_context_error_without_commit(b
 
     payload = ir.waiter.result()
     assert payload["error"]["code"] == "context_length_exceeded"
+    if not backend_error:
+        assert session.observation.calls[ir.request_id]["finish_reason"] == "length"
     assert ir not in session.live_irs and not session.queued_irs
     assert forest.nodes_by_hash == initial_nodes
     assert session.resp_state_hash_by_request_id == {}
@@ -2570,7 +3284,7 @@ async def test_agentic_persistent_router_503_fails_after_one_wait(monkeypatch):
     assert not adapter._requests
 
 
-@pytest.mark.parametrize("failure", ["unclassified-503", "transport", "no-workers"])
+@pytest.mark.parametrize("failure", ["unclassified-503", "model-error", "transport", "no-workers"])
 async def test_generation_failure_aborts_only_potentially_dispatched_requests(monkeypatch, failure):
     adapter = _backend_adapter()
     adapter._args.use_rollout_mm_embedding_replay = True
@@ -2586,7 +3300,10 @@ async def test_generation_failure_aborts_only_potentially_dispatched_requests(mo
             raise httpx.ConnectError("connection interrupted", request=request)
         if failure == "no-workers":
             raise _router_503()
-        response = httpx.Response(503, request=request, text="Service unavailable")
+        if failure == "model-error":
+            response = httpx.Response(500, request=request, json={"error": {"code": "model_error"}})
+        else:
+            response = httpx.Response(503, request=request, text="Service unavailable")
         raise httpx.HTTPStatusError("unclassified failure", request=request, response=response)
 
     monkeypatch.setattr(runtime_mod, "post", post)
@@ -2634,6 +3351,41 @@ async def test_routed_generation_does_not_resend_after_ambiguous_failure(monkeyp
         await adapter.abort_request("ambiguous-eval")
         await adapter.abort_request("ambiguous-eval")
     assert aborted == ["ambiguous-eval"]
+
+
+async def test_shard_rejects_duplicate_before_dispatch_and_preserves_original_abort(monkeypatch):
+    shard, group, session, ir = _router_recovery_shard()
+    adapter = _backend_adapter()
+    adapter._args.use_rollout_mm_embedding_replay = True
+    adapter._worker_urls = AsyncMock(return_value=["http://worker"])
+    shard._generation_backend = adapter
+    request_id = service_mod._backend_request_id(ir)
+    generated, aborted = [], []
+
+    async def post(url, payload, **_kwargs):
+        if url.endswith("/abort_request"):
+            aborted.append(payload["rid"])
+            return {}
+        generated.append(payload["rid"])
+        if len(generated) == 1:
+            raise httpx.ReadError("worker accepted but response was lost")
+        request = httpx.Request("POST", url)
+        response = httpx.Response(400, request=request, json={"error": {"message": "Duplicate request ID detected"}})
+        response.raise_for_status()
+
+    monkeypatch.setattr(runtime_mod, "post", post)
+    with pytest.raises(httpx.ReadError):
+        await adapter.generate(input_ids=[1], sampling_params={}, session_id=session.session_id, request_id=request_id)
+
+    ir.runner_task = asyncio.create_task(shard._run_ir(session, ir))
+    await asyncio.wait_for(ir.runner_task, 2)
+    error = ir.waiter.exception()
+    assert len(generated) == 1 and generated[0] != request_id and not aborted
+    assert isinstance(error, runtime_mod.BackendRequestConflictError)
+    assert not ir.backend_started and session.phase is service_mod.SessionPhase.ACTIVE
+    assert not session.result_cell.terminal and not group.drop_committed
+    await adapter.abort_request(request_id)
+    assert aborted == generated
 
 
 @pytest.mark.parametrize("rollout_mode,abort_failures", [("train", 0), ("eval", 0), ("train", 1), ("eval", 2)])
@@ -3313,7 +4065,9 @@ async def test_managed_prepare_gate_does_not_bind_and_failed_fleet_injection_clo
     handles = [SimpleNamespace(set_lora_runtime=remote(AsyncMock()), shutdown=remote(AsyncMock())) for _ in range(2)]
     handles[1].set_lora_runtime.remote.side_effect = RuntimeError("failed injection")
     bindings = [SimpleNamespace(actor_name=f"shard-{i}", handle=handle) for i, handle in enumerate(handles)]
-    domain = RuntimeDomain(Namespace(use_opd=False), "train", bindings, concurrency=1)
+    domain = RuntimeDomain(
+        Namespace(use_opd=False, agent_env=[], train_backend="megatron"), "train", bindings, concurrency=1
+    )
     with pytest.raises(RuntimeError, match="failed to configure"):
         await domain.bind_lora_runtime(object())
     for handle in handles:
@@ -3342,24 +4096,27 @@ async def test_pause_abort_propagates_ordinary_error_after_finalization() -> Non
 async def test_routing_replay_preserves_routes_across_partial_attempts():
     import base64
 
-    shard, _group, _session, ir = _router_recovery_shard()
+    shard, _group, session, ir = _router_recovery_shard()
     shard.args.use_rollout_routing_replay = True
+    shard.args.hybrid = False
     shard.args.num_layers, shard.args.moe_router_topk = 2, 2
     ir.history_train_token_prefix = [1, 2, 3]
     ir.pending_token_delta = []
     first = np.full((4, 2, 2), 10, dtype=np.int32)
     second = np.full((6, 2, 2), 99, dtype=np.int32)
     second[4:] = 20
-    for routes in (first, second):
+    stale_prefill = np.full((2, 2, 2), 77, dtype=np.int32)
+    for tokens, routes in (([], stale_prefill), ([4, 5], first), ([6, 7], second)):
         shard._apply_generate_result(
             ir,
             BackendGenerateResult(
-                new_tokens=[4, 5],
-                new_log_probs=[-0.1, -0.2],
+                new_tokens=tokens,
+                new_log_probs=[-0.1] * len(tokens),
                 finish_type="abort",
                 meta_info={"routed_experts": base64.b64encode(routes.tobytes()).decode()},
                 elapsed=0.1,
             ),
+            session=session,
         )
     np.testing.assert_array_equal(ir.pending_routed_experts[:4], first)
     np.testing.assert_array_equal(ir.pending_routed_experts[4:], second[4:])
@@ -3883,3 +4640,112 @@ def test_streaming_transfer_preserves_batch_wide_custom_reward_processing():
     assert partition == 0 and batch == groups and is_last
     samples = [sample for group in batch for sample in group.samples]
     assert post_process_rewards(args, samples) == [-0.5, -0.5, 0.5, 0.5]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_agentic_backend_requests_use_their_chat_headers(monkeypatch, tmp_path):
+    from rl_lens import Stage
+    from rl_lens import tracing as sdk_tracing
+
+    from relax.agentic.observability import SessionObservation, ShardTrajectoryRecorder
+    from relax.utils import tracing as tracing
+
+    monkeypatch.setenv("RL_LENS_ENABLED", "true")
+    monkeypatch.setenv("RL_LENS_EXPORTER", "file")
+    monkeypatch.setenv("RL_LENS_RUN_ID", "agent-parent-test")
+    monkeypatch.setenv("OTEL_EXPORTER_FILE_DIR", str(tmp_path))
+    monkeypatch.setattr(sdk_tracing, "_TRACER_PID", None)
+    monkeypatch.delenv("OTEL_SDK_DISABLED", raising=False)
+    parents = [Stage("relax.agentic_chatapi") for _ in range(2)]
+    ready = asyncio.Event()
+    entered = 0
+    headers_by_prompt_token = {}
+    recorders = []
+
+    async def post(url, payload, headers=None, **kwargs):
+        nonlocal entered
+        entered += 1
+        if entered == 2:
+            ready.set()
+        await ready.wait()
+        headers_by_prompt_token[payload["input_ids"][0]] = dict(headers)
+        return {
+            "output_ids": [7],
+            "meta_info": {"id": payload["rid"], "weight_version": "7", "finish_reason": {"type": "stop"}},
+        }
+
+    monkeypatch.setattr(runtime_mod, "post", post)
+    tasks = []
+    try:
+        for index, parent in enumerate(parents):
+            shard, group, session, ir = _router_recovery_shard()
+            session.session_id = f"session-{index}"
+            ir.request_id = f"request-{index}"
+            ir.history_rollout_token_prefix = [index]
+            session.observation = SessionObservation()
+            ir.trace_headers = parent.headers()
+            shard._trajectory_recorder = ShardTrajectoryRecorder(
+                Namespace(
+                    dump_agentic_obs=str(tmp_path / str(index)),
+                    agentic_obs_run_id="retry",
+                    dump_agentic_obs_media=False,
+                ),
+                shard_ordinal=index,
+            )
+            recorders.append(shard._trajectory_recorder)
+            adapter = _backend_adapter()
+            adapter._args.sglang_router_policy = "consistent_hashing"
+            shard._generation_backend = adapter
+            shard._terminal_response_locked = lambda **kwargs: {"ok": True}
+            task = asyncio.create_task(shard._run_ir(session, ir))
+            ir.runner_task = task
+            tasks.extend((task, ir.waiter))
+        await asyncio.wait_for(asyncio.gather(*tasks), timeout=5)
+        headers = {}
+        tracing.inject_context(headers)
+        assert headers == {}
+        assert entered == len(parents)
+        for index, parent in enumerate(parents):
+            headers = headers_by_prompt_token[index]
+            context = parent.context()
+            assert (
+                headers["traceparent"] == f"00-{context['trace_id']}-{context['span_id']}-{context['trace_flags']:02x}"
+            )
+            assert headers["X-SMG-Routing-Key"] == f"session-{index}"
+    finally:
+        for parent in parents:
+            parent.end()
+        for recorder in recorders:
+            await recorder.aclose()
+
+
+async def test_chat_api_without_tracing_sends_no_trace_headers(monkeypatch) -> None:
+    from ray import serve
+
+    monkeypatch.setenv("RL_LENS_ENABLED", "false")
+    service_cls = service_mod.AgenticChatAPIService.func_or_class
+    shard = MagicMock()
+    shard.chat.remote = AsyncMock(
+        return_value={
+            "request_id": "r1",
+            "message": {"role": "assistant", "content": "4"},
+            "finish_reason": "stop",
+            "logprobs": None,
+            "usage": {},
+        }
+    )
+    shard.mark_chat_service_response_ready.remote = AsyncMock()
+    service = SimpleNamespace(_session_shards={"s": shard})
+    for name in ("_handle_generation_request", "_shard_handle", "_complete_generation"):
+        setattr(service, name, getattr(service_cls, name).__get__(service))
+    monkeypatch.setattr(serve, "get_replica_context", lambda: SimpleNamespace(servable_object=service))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=service_mod.app), base_url="http://test") as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={"messages": [{"role": "user", "content": "2+2?"}]},
+            headers={"authorization": "Bearer s.session-A", "traceparent": "00-" + "1" * 32 + "-" + "2" * 16 + "-01"},
+        )
+    assert response.status_code == 200
+    kwargs = shard.chat.remote.await_args.kwargs
+    assert kwargs["session_id"] == "s.session-A"
+    assert "trace_headers" not in kwargs

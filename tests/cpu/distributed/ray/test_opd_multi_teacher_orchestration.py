@@ -13,7 +13,7 @@ import json
 import sys
 from argparse import Namespace
 from types import ModuleType
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -80,7 +80,8 @@ def _base_args(**overrides):
     return Namespace(**defaults)
 
 
-def test_multi_teacher_bundle_offsets_are_prefix_sums_not_index_times_size(monkeypatch):
+@pytest.mark.parametrize("elastic", [False, True])
+def test_multi_teacher_bundle_offsets_are_prefix_sums_not_index_times_size(monkeypatch, elastic):
     """Legacy checkpoint paths still receive equal, non-overlapping GPU
     shares."""
     import ray
@@ -92,18 +93,19 @@ def test_multi_teacher_bundle_offsets_are_prefix_sums_not_index_times_size(monke
     _install_fake_teacher_manager(monkeypatch, captured)
     monkeypatch.setattr(opd_utils, "is_managed_opd_teacher_colocate", lambda args: True)
     full_pg = ("pg", list(range(16)), list(range(16)))
-    monkeypatch.setattr(
-        "relax.core.service.create_placement_group",
-        lambda **kwargs: full_pg,
-    )
+    allocate = Mock(return_value=full_pg)
+    monkeypatch.setattr("relax.core.service.create_placement_group", allocate)
     checkpoint_to_source = {"/ckpt/math": "math", "/ckpt/code": "code"}
     monkeypatch.setattr(ray, "get", lambda ref: [f"http://{checkpoint_to_source[ref[0]]}/generate"])
 
-    args = _base_args()
+    args = _base_args(_relax_elastic_rollout_enabled=elastic)
     routes_json = json.dumps({"math": "/ckpt/math", "code": "/ckpt/code"})
 
     shared_pg, managers = opd_utils._start_managed_multi_teacher(args, routes_json)
 
+    allocate.assert_called_once_with(
+        num_gpus=16, node_group_affinity=args.enable_affinity, timeout=1800 if elastic else None
+    )
     assert shared_pg == full_pg
     assert isinstance(managers, list) and len(managers) == 2
 
@@ -262,6 +264,7 @@ def test_shared_teacher_starts_one_pool_for_three_routes(monkeypatch, tmp_path, 
         opd_teacher_delta_dir=str(tmp_path),
         opd_teacher_routes=json.dumps(routes),
         teacher_num_gpus_per_engine=4,
+        sglang_attn_dp_size=8,
         offload_rollout=True,
     )
     if fail_start:
@@ -276,6 +279,8 @@ def test_shared_teacher_starts_one_pool_for_three_routes(monkeypatch, tmp_path, 
     engine_args, replicas, tp = spawn.call_args.args
     assert (engine_args.teacher_hf_checkpoint, replicas, tp) == (routes["eval"], 2, 4)
     settings = opd_utils.build_teacher_overrides(engine_args, colocate_sync=True)
+    teacher = opd_utils.build_teacher_engine_args(engine_args, settings)
+    assert teacher.sglang_attn_dp_size == 1 and args.sglang_attn_dp_size == 8
     assert (settings["dtype"], settings["custom_weight_loader"]) == ("bfloat16", [LOADER])
     shared.assert_called_once_with(
         args, physical, urls, initial_teacher="eval", teacher_to_adts_id=route_ids, tp_size=4

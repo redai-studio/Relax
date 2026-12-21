@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from relax.utils.chat_template import merge_chat_template_kwargs
 from relax.utils.data import data_utils
 from relax.utils.data.data import Dataset
 from relax.utils.data.data_utils import build_messages, collect_message_multimodal_data
@@ -303,21 +304,36 @@ def test_process_raw_sample_keeps_native_ids_after_custom_prompt(monkeypatch):
         def decode(self, ids, **kwargs):
             return bytes(ids[:-1]).decode()
 
+    def custom_prompt(prompt: str, data: dict) -> str:
+        data["extra_info"] = {"conversation_id": "updated", "apply_chat_template_kwargs": {"thinking_mode": "chat"}}
+        return prompt + " Respond in JSON."
+
     monkeypatch.setattr(data_utils, "qwen4_chat_encoder", lambda tokenizer: object())
     sample = data_utils.process_raw_sample(
-        {
-            "text": "question",
-            "metadata": {"apply_chat_template_kwargs": {"enable_thinking": False}},
-        },
+        {"text": "question", "extra_info": {"conversation_id": "original"}},
         Tokenizer(),
         None,
+        metadata_key="extra_info",
         apply_chat_template=True,
         apply_chat_template_kwargs={"enable_thinking": True},
-        custom_prompt_func=lambda prompt, data: prompt + " Respond in JSON.",
+        custom_prompt_func=custom_prompt,
     )
 
+    assert sample.metadata["conversation_id"] == "updated"
     assert sample.prompt == "question Respond in JSON."
     assert sample.prompt_token_ids == [*b"question Respond in JSON.", 256]
+
+
+@pytest.mark.parametrize(
+    ("effort", "enabled", "expected_effort"),
+    [("high", False, None), ("off", True, None), ("low", True, "low")],
+)
+def test_chat_template_sample_switch_keeps_only_compatible_inherited_effort(effort, enabled, expected_effort):
+    kwargs = merge_chat_template_kwargs(
+        {"reasoning_effort": effort}, {"thinking": enabled}, thinking_key="enable_thinking"
+    )
+    assert kwargs["enable_thinking"] is enabled
+    assert kwargs.get("reasoning_effort") == expected_effort
 
 
 def test_length_filters_use_native_ids_instead_of_rendered_text():

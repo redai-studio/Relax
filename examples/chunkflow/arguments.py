@@ -69,7 +69,7 @@ def validate_args(args: Namespace) -> None:
         raise ValueError(
             "--use-chunkflow requires --num-distributed-optimizer-instances 1 for gradient synchronization"
         )
-    if not getattr(args, "calculate_per_token_loss", False):
+    if not args.calculate_per_token_loss:
         raise ValueError(
             "--use-chunkflow requires --calculate-per-token-loss: sample-mean loss would treat "
             "each chunk as a separate sample and change the training objective."

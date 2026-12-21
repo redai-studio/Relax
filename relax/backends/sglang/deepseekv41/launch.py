@@ -4,6 +4,7 @@
 
 import argparse
 import json
+import os
 from collections.abc import MutableMapping
 
 from relax.utils.model_assets import get_local_model_assets, load_model_assets
@@ -18,6 +19,16 @@ POLICY_ENV_VARS = (
 MODEL_CONFIG_FIELDS = ("engram_config",)
 
 
+def _engram_layout(raw: dict | str, nnodes: int):
+    from sglang.srt.arg_groups.engram_config import EngramConfig
+
+    # In v1 CPU tables default to rank-local shards even on a single node.
+    config = EngramConfig.from_dict(json.loads(raw) if isinstance(raw, str) else raw)
+    if config.replication == "per_node" and nnodes > 1:
+        raise ValueError("engram_config replication 'per_node' requires a single node.")
+    return config.placement, config.replication, config.group_size, config.group_store
+
+
 def check_external_server_args(expected: dict, actual: dict) -> None:
     expected_config = expected.get("engram_config")
     if expected_config is None:
@@ -27,10 +38,8 @@ def check_external_server_args(expected: dict, actual: dict) -> None:
         # An external service may have selected its layout through its own environment.
         raise AssertionError("External SGLang engine must report engram_config and nnodes to verify the layout.")
 
-    from sglang.srt.arg_groups.engram_config import engram_host_table_layout
-
-    expected_layout = engram_host_table_layout(expected_config, expected["nnodes"])
-    actual_layout = engram_host_table_layout(actual_config, actual["nnodes"])
+    expected_layout = _engram_layout(expected_config, expected["nnodes"])
+    actual_layout = _engram_layout(actual_config, actual["nnodes"])
     if actual_layout != expected_layout:
         raise AssertionError(
             f"External SGLang engine argument differs: engram_config "
@@ -54,6 +63,17 @@ def clear_policy_settings(
     if env.get("SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE") == __package__:
         del env["SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"]
         env.pop("SGLANG_EXTERNAL_MM_MODEL_ARCH", None)
+
+
+def configure_weight_reload(
+    args: argparse.Namespace, server_args: dict, *, is_policy_engine: bool, external: bool
+) -> None:
+    if external or not is_policy_engine or args.debug_rollout_only:
+        return
+
+    # Even LoRA adapter mode pushes the base weights once.
+    # SGLang v1 rejects online updates when CUDA graphs retain derived mHC weight splits.
+    os.environ["SGLANG_OPT_DEEPGEMM_HC_PRENORM"] = "0"
 
 
 def configure_policy(args: argparse.Namespace, kwargs: dict) -> None:

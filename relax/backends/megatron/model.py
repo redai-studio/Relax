@@ -39,12 +39,13 @@ from relax.backends.megatron.async_checkpoint import (
     validate_checkpoint_model,
     wait_for_checkpoint_copy,
 )
+from relax.backends.megatron.aten_scope import scoped_aten_no_fill
 from relax.backends.megatron.checkpoint import _save_lora_to_checkpoint
+from relax.backends.megatron.telemetry import observe_step, span
 from relax.engine.sft.runtime import is_rm_mode, resident_sft_param_overlap_enabled, should_bypass_main_output_layer
 from relax.models.common.lora import finalize_lora_models
 from relax.utils import tracking_utils
-from relax.utils.agentic_obs import agentic_obs_enabled
-from relax.utils.agentic_obs.records import OBSERVATION_DATA_FIELDS
+from relax.utils.agentic_obs import observation_data_fields
 from relax.utils.data.stream_dataloader import MicroBatchListIterator, StreamingTQIterator
 from relax.utils.device import device_module
 from relax.utils.env import Envs
@@ -54,8 +55,11 @@ from relax.utils.megatron_peft_utils import is_lora_enabled
 from relax.utils.memory_utils import available_memory, clear_memory, collect_manual_gc, log_step_peak_memory
 from relax.utils.opd.opd_utils import consume_opd_train_data
 from relax.utils.replay import capture_hooks
+from relax.utils.sampling_mask import SAMPLING_MASK_FIELDS
 from relax.utils.straggler import note_microbatch_tokens, straggler_timers
 from relax.utils.timer import Timer, timer
+from relax.utils.tracing.train import record_optimizer_result as record_rl_optimizer_result
+from relax.utils.tracing.train import trace_model_train
 from relax.utils.training.metadata_metrics import (
     METADATA_GROUP_FIELD,
     align_metadata_step_metrics,
@@ -87,6 +91,7 @@ from .cp_utils import needs_unsplit_forward
 from .data import ROLLOUT_MINI_GLOBAL_SAMPLE_COUNTS_KEY, DataIterator, get_batch
 from .loss import (
     get_log_probs_and_entropy,
+    get_values,
     loss_function,
     normalize_reduced_loss_metrics,
     use_response_only_fp32_logits,
@@ -99,6 +104,7 @@ from .model_provider import (
     wrap_model_provider_with_freeze,
 )
 from .selective_logits import supports_selective_head_rows
+from .train_trace_ranges import microbatch_trace_ranges, train_range
 
 
 logger = get_logger(__name__)
@@ -648,6 +654,12 @@ def setup_model_and_optimizer(
     """
     assert not args.moe_use_upcycling
     assert args.load is not None or args.pretrained_checkpoint is not None
+    if getattr(args, "moe_enable_ultraep", False):
+        if role in ("reference", "actor_fwd"):
+            # Forward-only workers inherit the actor's settings but have no DDP main_grad.
+            args.moe_enable_ultraep = False
+        elif args.offload_train or args.use_megatron_fsdp:
+            raise ValueError("UltraEP requires resident parameters with Megatron DDP")
     skip_nonfinite = configure_nonfinite_guard(args)
 
     if getattr(args, "use_megatron_fsdp", False):
@@ -663,10 +675,25 @@ def setup_model_and_optimizer(
             for chunk in model:
                 configure_mfsdp_persistent_head(_find_lm_output_layer(chunk))
     else:
+        wrap_with_ddp = role in ("actor", "critic")
+        model_kwargs = {}
+        if wrap_with_ddp and getattr(args, "overlap_dispatch_backward_with_experts_wgrad", False):
+            from megatron.training.training import get_megatron_ddp_config
+
+            if getattr(args, "use_torch_fsdp2", False):
+                raise ValueError(
+                    "--overlap-dispatch-backward-with-experts-wgrad is incompatible with --use-torch-fsdp2."
+                )
+            # TE defers only the marked expert weights to backward_dw. DDP must
+            # wait for those module hooks, while model-level delay stays off.
+            ddp_config = get_megatron_ddp_config(args)
+            ddp_config.delay_wgrad_compute = True
+            model_kwargs["ddp_config"] = ddp_config
         model = get_model(
             wrap_model_provider_with_freeze(get_model_provider_func(args, role), args),
             ModelType.encoder_or_decoder,
-            wrap_with_ddp=role in ["actor", "critic"],
+            wrap_with_ddp=wrap_with_ddp,
+            **model_kwargs,
         )
     synchronize_unsplit_forward(args)
     finalize_lora_models([_unwrap_module(chunk) for chunk in model], args)
@@ -1165,6 +1192,9 @@ def forward_only(
         iterator.reset()
 
     config = get_model_config(model[0])
+    score_with_sampling = (
+        not store_prefix and f is not get_values and getattr(args, "use_rollout_sampling_replay", False)
+    )
 
     def forward_step(
         data_iterator: DataIterator, model: GPTModel, return_schedule_plan: bool = False
@@ -1197,6 +1227,7 @@ def forward_only(
                 "classification_labels",
                 "sample_weights",
                 "pre_shifted_labels",
+                *(SAMPLING_MASK_FIELDS if score_with_sampling else ()),
             ],
             args.data_pad_size_multiplier,
             args.qkv_format,
@@ -1285,6 +1316,8 @@ def forward_only(
             total_lengths=total_lengths,
             response_lengths=response_lengths,
             with_entropy=args.use_rollout_entropy,
+            rollout_sampling_mask_ids=batch.get("rollout_sampling_mask_ids"),
+            rollout_sampling_mask_offsets=batch.get("rollout_sampling_mask_offsets"),
             max_seq_lens=batch.get("max_seq_lens", None),
             padded_total_lengths=batch.get("padded_total_lengths", None),
             cp_output_is_zigzag=batch.get("cp_output_is_zigzag", False),
@@ -1511,13 +1544,10 @@ def train_one_step(
     from relax.distributed.replay_manager import replay_data_manager, rollout_kinds
     from relax.distributed.replay_manager.backend.megatron import RoutingReplay
 
+    role = getattr(model[0], "role", None)
+    train_with_sampling = role == "actor" and getattr(args, "use_rollout_sampling_replay", False)
     bind_routing_replay = None
-    if (
-        (kinds := rollout_kinds(args))
-        and args.fully_async
-        and not args.hybrid
-        and getattr(model[0], "role", None) == "actor"
-    ):
+    if (kinds := rollout_kinds(args) - {"sampling"}) and args.fully_async and not args.hybrid and role == "actor":
         consumer = replay_data_manager.register_consumer(kinds)
         bind_routing_replay = consumer.streaming_binding(args, model, f"train_{rollout_id}")
 
@@ -1583,7 +1613,15 @@ def train_one_step(
         is_vl_model = getattr(args, "is_vl_model", False)
         mtp_only = args.mtp_only_training
         # Get the batch.
-        with timer(f"get_data_batch_{uuid.uuid4().hex[:8]}", keep=False):
+        with (
+            train_range(args, "relax/data/get_batch"),
+            # Formatting a traceback can stat source files on the shared filesystem on every microbatch.
+            timer(
+                f"get_data_batch_{uuid.uuid4().hex[:8]}",
+                keep=False,
+                capture_stack=getattr(args, "timeline_dump_dir", None) is not None,
+            ),
+        ):
             _opd_keys: list[str] = []
             if args.use_opd:
                 consume_opd_train_data(_opd_keys, args)
@@ -1607,13 +1645,15 @@ def train_one_step(
                     "advantages",
                     "returns",
                     "rollout_log_probs",
+                    *(SAMPLING_MASK_FIELDS if train_with_sampling else ()),
                     "rollout_topk_token_ids",
                     "rollout_topk_log_probs",
                     "rollout_topk_support_complete",
                     "max_seq_lens",
                     "sample_index_mask_sums",
+                    "sample_indices",
                     "pre_shifted_labels",
-                    *(OBSERVATION_DATA_FIELDS if agentic_obs_enabled(args) else ()),
+                    *observation_data_fields(args),
                     *_opd_keys,
                 ],
                 args.data_pad_size_multiplier,
@@ -1806,7 +1846,13 @@ def train_one_step(
         get_model_config(model[0]).timers = timers
     if Envs.ENABLE_ROUTING_REPLAY:
         forward_step = RoutingReplay.forward_stage()(forward_step)
-    with packing_metrics.collect_head_rows():
+    # Restore the optional ATen settings before optimizer work, including on schedule failure.
+    with (
+        packing_metrics.collect_head_rows(),
+        microbatch_trace_ranges(args, model, forward_backward_func),
+        span("forward_backward", "relax.train.forward_backward"),
+        scoped_aten_no_fill(),
+    ):
         losses_reduced = forward_backward_func(
             forward_step_func=forward_step,
             data_iterator=data_iterator,
@@ -1831,7 +1877,7 @@ def train_one_step(
         check_mtp_only_grad(model, step_id, require_non_mtp_zero=not main_loss_has_tokens)
 
     critic_value_head_snapshot = None
-    if args.ci_test and rollout_id == 0 and step_id == 0 and getattr(model[0], "role", "actor") == "critic":
+    if args.ci_test and rollout_id == 0 and step_id == 0 and role == "critic":
         from relax.backends.megatron.ci_utils import capture_critic_value_head_update
 
         critic_value_head_snapshot = capture_critic_value_head_update(model)
@@ -1868,9 +1914,14 @@ def train_one_step(
         grad_norm = 0.0
         num_zeros_in_grad = None
         record_optimizer_result(False)
+        record_rl_optimizer_result(False, "zero_effective_tokens")
     else:
         try:
-            update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
+            with span("optimizer", "relax.optimizer.step") as optimizer_span:
+                with train_range(args, "relax/optimizer/step"):
+                    update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
+                if optimizer_span is not None:
+                    optimizer_span.set_attribute("relax.optimizer.update_successful", bool(update_successful))
         except NonFiniteGradientNormError as exc:
             # Only the synchronized pre-update norm guard can take this path: it runs before
             # clipping or *any* child optimizer update. Do not swallow unrelated
@@ -1893,6 +1944,12 @@ def train_one_step(
                 exc_info=True,
             )
         record_optimizer_result(bool(update_successful))
+        record_rl_optimizer_result(
+            bool(update_successful),
+            "nonfinite_gradient_norm"
+            if skipped_nonfinite_grad
+            else ("gradient_overflow" if not update_successful and grad_norm is None else None),
+        )
 
         if not getattr(args, "check_for_nan_in_loss_and_grad", True):
             # fp16 with dynamic loss scaling auto-disables this flag (see Megatron arguments.py).
@@ -2000,6 +2057,7 @@ def should_disable_forward_pre_hook(args: Namespace) -> bool:
     )
 
 
+@trace_model_train(step_arg="rollout_id", model_arg="model", get_args=get_args)
 def train(
     rollout_id: int,
     model: Sequence[DDP],
@@ -2007,6 +2065,8 @@ def train(
     opt_param_scheduler: OptimizerParamScheduler,
     data_iterator: Sequence[DataIterator],
     num_microbatches: Sequence[int],
+    *,
+    consumed_weight_version: str | None = None,
 ) -> None:
     """Run training over a rollout consisting of multiple steps.
 
@@ -2020,6 +2080,7 @@ def train(
         opt_param_scheduler (OptimizerParamScheduler): LR/WD scheduler.
         data_iterator (Sequence[DataIterator]): Iterable(s) yielding training batches.
         num_microbatches (Sequence[int]): Microbatches per step in the rollout.
+        consumed_weight_version (str | None): Weight version the actor consumed for this rollout.
     """
     args = get_args()
     Timer().head_projection_tokens = {}
@@ -2177,12 +2238,26 @@ def train(
         step_data_iterator = [data_iterator[step_id]] if use_step_iterators else data_iterator
         step_num_microbatches = num_microbatches[step_id]
         from relax.utils.agentic_obs.train_hooks import observe_train_step
+        from relax.utils.tracing.train import record_update as record_rl_update
 
         # Cover all micro-batches, the optimizer, and post-step parameter gather.
         with log_step_peak_memory(rollout_id, rollout_id * num_steps_per_rollout + step_id, memory_ranks, memory_role):
             with (
-                timer(f"train_micro_batch_{step_id}", keep=False),
-                observe_train_step(args, rollout_id, step_id, role=getattr(model[0], "role", "actor")),
+                train_range(args, "relax/update/rollout={}/step={}", rollout_id, step_id),
+                timer(
+                    f"train_micro_batch_{step_id}",
+                    keep=False,
+                    capture_stack=getattr(args, "timeline_dump_dir", None) is not None,
+                ),
+                observe_train_step(
+                    args,
+                    rollout_id,
+                    step_id,
+                    role=getattr(model[0], "role", "actor"),
+                    consumed_weight_version=consumed_weight_version,
+                ),
+                record_rl_update(args, rollout_id, step_id, role=getattr(model[0], "role", "actor")),
+                observe_step(rollout_id, step_id, role=getattr(model[0], "role", "actor")),
             ):
                 loss_dict, grad_norm = train_one_step(
                     args,
@@ -2701,7 +2776,19 @@ def save_hf_model(args, rollout_id: int, model: Sequence[DDP], *, force_sync: bo
 
         # Relax only for a group that really will end up absent.
         allow_missing_vision_keys = vision_absent_from_model and not supplementing_vision
+        omit_ple = getattr(args, "disable_qwen_ple", False)
         strict = not (allow_missing_mtp_keys or allow_missing_vision_keys)
+        if omit_ple:
+            # Bridge builds output shards from the reference index. Exclude only PLE
+            # so strict validation still covers every other tensor in a mixed shard.
+            source = bridge.hf_pretrained.state.source
+            save_generator = source.save_generator
+            ple_keys = tuple(key for key in source.get_all_keys() if ".ple." in key)
+
+            def save_without_ple(*args, ignored_source_keys=None, **kwargs):
+                return save_generator(*args, ignored_source_keys=(*(ignored_source_keys or ()), *ple_keys), **kwargs)
+
+            source.save_generator = save_without_ple
 
         restore_draft_supplement = None
         try:
@@ -2720,6 +2807,8 @@ def save_hf_model(args, rollout_id: int, model: Sequence[DDP], *, force_sync: bo
                     **({"weight_dtype": torch.bfloat16} if cast_weights_to_bf16 else {}),
                 )
         finally:
+            if omit_ple:
+                source.save_generator = save_generator
             if restore_draft_supplement is not None:
                 restore_draft_supplement()
             if restore_save_generator is not None:
@@ -2736,7 +2825,7 @@ def save_hf_model(args, rollout_id: int, model: Sequence[DDP], *, force_sync: bo
             not torch.distributed.is_initialized()
             or torch.distributed.get_rank(group=torch.distributed.group.WORLD) == 0
         )
-        if (allow_missing_mtp_keys or allow_missing_vision_keys) and is_export_writer and not save_fp8:
+        if not strict and is_export_writer and not save_fp8:
             reconcile_hf_export_index(
                 str(path),
                 reference_hf_dir=export_reference,
@@ -2754,6 +2843,12 @@ def save_hf_model(args, rollout_id: int, model: Sequence[DDP], *, force_sync: bo
                 args.save_hf_fp8_block_size,
                 fp8_writer.result.modules_to_not_convert,
             )
+
+        if omit_ple and is_export_writer:
+            config_path = path / "config.json"
+            config = json.loads(config_path.read_text())
+            config.get("text_config", config).update(ple_layer_ids=[], number_of_conv_states=1)
+            config_path.write_text(json.dumps(config, indent=2, ensure_ascii=False) + "\n")
 
         if is_lora_enabled(args):
             _save_lora_to_checkpoint(model, str(path), args, bridge=bridge)

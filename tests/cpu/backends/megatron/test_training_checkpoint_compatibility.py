@@ -93,6 +93,7 @@ def test_reset_sgd_momentum_prevents_zero_gradient_update(reset):
         "relax/backends/megatron/model.py",
         {"train"},
         {
+            "trace_model_train": lambda **_: lambda fn: fn,
             "get_args": lambda: args,
             "Timer": Timer,
             "DataIterator": type("DataIterator", (), {}),

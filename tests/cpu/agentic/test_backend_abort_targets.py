@@ -3,7 +3,6 @@
 import asyncio
 import json
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -20,6 +19,7 @@ def adapter(monkeypatch, client: httpx.AsyncClient):
         sglang_router_policy="cache_aware",
         advantage_estimator="grpo",
         prefill_num_servers=None,
+        train_backend="megatron",
     )
     attempt = runtime._BackendAttempt("relax-agentic-r3-mm-exact-wire-id", set())
     attempt.send_done.set()  # The generate response was lost before cleanup began.
@@ -102,9 +102,9 @@ async def test_rejected_generate_400_releases_wire_owner(monkeypatch, context_er
         error_type = runtime.BackendContextLengthExceededError if context_error else httpx.HTTPStatusError
         with pytest.raises(error_type):
             await backend.generate(
-                input_ids=[1], sampling_params={"max_new_tokens": 1}, session_id="session", request_id="request"
+                input_ids=[1], sampling_params={"max_new_tokens": 1}, session_id="session", request_id="rejected"
             )
-        assert not backend._requests
+        assert set(backend._requests) == {"request"}
 
 
 @pytest.mark.asyncio
@@ -133,11 +133,15 @@ async def test_terminal_abort_reaches_worker_while_generate_holds_only_connectio
 
     app = web.Application()
     app.add_routes([web.post("/generate", generate), web.get("/workers", workers), web.post("/abort_request", abort)])
-    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    # Generation and abort must reach the worker even when the caller uses a proxy.
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
     monkeypatch.setattr(http_utils, "_http_client", None)
     monkeypatch.setattr(http_utils, "_distributed_post_enabled", False)
     monkeypatch.setattr(http_utils, "_client_concurrency", 0)
-    monkeypatch.setattr(runtime, "load_agentic_compiler_resources", lambda _: Mock(processor=None))
+    resources = runtime.AgenticCompilerResources(tokenizer=object(), processor=None, cpu_executor=None)
+    monkeypatch.setattr(runtime, "load_agentic_compiler_resources", lambda _: resources)
     async with TestServer(app) as server:
         args = SimpleNamespace(
             sglang_router_ip=server.host,
@@ -150,6 +154,7 @@ async def test_terminal_abort_reaches_worker_while_generate_holds_only_connectio
             apply_chat_template_kwargs={},
             use_audio_in_video=False,
             advantage_estimator="grpo",
+            train_backend="megatron",
         )
         backend = runtime.SGLangBackendAdapter(args)
         task = asyncio.create_task(
@@ -190,13 +195,13 @@ async def test_pd_cancel_diagnostics_preserve_error_and_wire_owner(
         backend = adapter(monkeypatch, client)
         with pytest.raises(httpx.HTTPStatusError) as caught:
             await backend.generate(
-                input_ids=[1], sampling_params={"max_new_tokens": 1}, session_id="session", request_id="request"
+                input_ids=[1], sampling_params={"max_new_tokens": 1}, session_id="session", request_id="pd-request"
             )
         assert caught.value.response.status_code == status
         assert caught.value.response.json() == body
         assert runtime._http_failure_metadata(caught.value) == expected
-        attempt = backend._requests["request"]
-        assert attempt.wire_id == "request"
+        attempt = backend._requests["pd-request"]
+        assert attempt.wire_id == "pd-request"
         assert attempt.send_done.is_set()
     diagnostics = [
         record.getMessage() for record in caplog.records if "Agentic HTTP generation failed" in record.getMessage()

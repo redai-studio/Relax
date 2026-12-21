@@ -16,8 +16,10 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 
+from relax.backends.megatron.train_trace_ranges import train_range
 from relax.utils.data.stream_dataloader import StreamingTQIterator
 from relax.utils.timer import Timer
+from relax.utils.tracing.train import trace_model_train
 
 
 _ROOT = Path(__file__).resolve().parents[4]
@@ -102,7 +104,13 @@ def _train_loop(monkeypatch, step, *, enable_mtp=True, per_token=False):
     monkeypatch.setitem(sys.modules, hooks.__name__, hooks)
     monkeypatch.setattr(torch.distributed, "get_rank", lambda **kwargs: 0)
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
+    from relax.backends.megatron.telemetry import observe_step
+
+    monkeypatch.setitem(sys.modules, "megatron.training", SimpleNamespace(get_args=lambda: args))
     namespace = {
+        "trace_model_train": trace_model_train,
+        "train_range": train_range,
+        "observe_step": observe_step,
         "torch": torch,
         "Timer": Timer,
         "get_args": lambda: args,

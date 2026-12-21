@@ -93,7 +93,11 @@ def test_bridge_snapshot_names_are_initialized_before_first_sync(monkeypatch):
     monkeypatch.setattr(
         device_direct,
         "_load_megatron_dependencies",
-        lambda: SimpleNamespace(named_params_and_buffers=named_params, get_dcs_bucket_splitter=lambda *a, **kw: None),
+        lambda: SimpleNamespace(
+            named_params_and_buffers=named_params,
+            get_dcs_bucket_splitter=lambda *a, **kw: None,
+            WeightSyncFilter=WeightSyncFilter,
+        ),
     )
     monkeypatch.setitem(
         sys.modules,
@@ -184,6 +188,7 @@ def test_rollout_only_skips_actor_fwd_group_init(monkeypatch):
     actor_mod = _import_actor_module()
 
     actor = actor_mod.MegatronTrainRayActor.__new__(actor_mod.MegatronTrainRayActor)
+    actor.args = SimpleNamespace(rollout_http_timeout=10)
     actor._weight_sync_lock = None
     client = MagicMock()
     actor.checkpoint_engine_client = client

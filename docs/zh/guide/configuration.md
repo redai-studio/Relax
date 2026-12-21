@@ -59,7 +59,20 @@ SFT 使用可训练视觉塔时，各 rank 每个 microbatch 必须进入相同�
 
 优化器和学习率以 Turbo YAML/JSON 的 `optimizer` 为准，Megatron CLI 优化器参数不会覆盖它。显式 `warmup_steps`（包括 `0`）优先于 `warmup_ratio`。batch size 和数据路径仍通过 CLI 设置。
 
-Ulysses CP 目前仅支持 SFT。Qwen4 Exp SFT 可以组合 CP 与 `memory.chunk_loss: true`，通过 `memory.chunk_loss_size` 指定分块行数；要求 TP=1、MTP 关闭，且保持 `memory.chunk_batch: false`。`chunk_batch` 与 `chunk_loss` 是不同配置，不能用前者替代后者。
+以下 `relax_performance` 选项控制 Qwen4 Exp 注意力和门控残差。AscendC QHC 和分组 QSA 需要 #928 的 Turbo 镜像提供的 NPU 训练算子。
+
+| 选项 | 默认值 | 其他可选值 |
+| --- | --- | --- |
+| `qhc_implementation` | `native` | `triton`、`ascendc` 均包含分组 RMSNorm，需保持 `grouped_rmsnorm_implementation` 为 `native`。 |
+| `qsa_indexer_implementation` | `triton` | `ascendc` 选择 LightningIndexer。 |
+| `qsa_id2mask_implementation` | `eager` | `triton` 要求使用 AscendC 索引器。分组 QSA 直接使用块编号。 |
+| `attention_implementation` | `native` | `npu`、`ascendc_grouped`。分组 QSA 要求 TP=1、每次前向一条序列、使用 AscendC 索引器并设置 `skip_flash_attn_recompute: false`。上下文并行仅支持 Ulysses。训练需要梯度时，前向算子会为反向保存 FP32 输出，因此 Q/K/V 必须为 BF16。 |
+
+对于任意序列长度，分组 QSA 的 `token_budget` 必须是 4 的正整数倍且不超过 2048。每个 rank 上，每个 KV 头最多对应 16 个 Q 头。
+
+分组 QSA 仅支持单条无填充的因果序列，即使关闭前缀校验也会检查掩码。CP1 要求形状为 [1, 1, S, S] 的完整因果掩码。Ulysses 要求 cp_sequence_length 范围内的所有 token 有效，只裁掉 CP 对齐产生的尾部填充。不支持打包多条序列。
+
+Qwen4 Exp SFT 支持同时启用 MTP 和分块损失（`memory.chunk_loss: true`）。分块损失要求 TP=1、`memory.chunk_batch: false`，并使用 CP=1 或 Ulysses CP（仅支持 SFT）。`memory.chunk_loss_size` 指定每块的行数，取正整数。
 
 全层 128-NPU SFT 脚本为 `scripts/training/sft/run-qwen3.8-flash-next-sft-fsdp-turbo-128xnpu.sh`，使用 `configs/turbo_config/qwen3_8_flash_next.yaml`。通过 `HF_CHECKPOINT` 指定模型目录、`DATA_DIR` 指定训练 parquet 所在目录；`LOAD_PATH` 用于续训，`SAVE_INTERVAL` 可覆盖默认的 5000 步保存间隔。始终开启 per-token loss。
 
@@ -68,7 +81,7 @@ Ulysses CP 目前仅支持 SFT。Qwen4 Exp SFT 可以组合 CP 与 `memory.chunk
 Turbo 使用独立的镜像标签：
 
 ```bash
-docker build -f docker/Dockerfile.npu_turbo_cann92 -t relax-turbo:cann92 .
+docker build -f docker/Dockerfile.npu_turbo -t relax-turbo:cann92 .
 ```
 
 若通过 Makefile 选择此 Dockerfile，也需在命令行指定独立的 `ASCEND_DEV_IMAGE`，避免复用默认 NPU 镜像标签。
@@ -201,7 +214,7 @@ driver 与训练 rank 使用不同 UID 时，应在启动前预置共享组可�
 | `--update-weight-buffer-size` | int | 512MB | 权重更新的缓冲区大小（字节）。分块更新权重，对 MoE 模型有用 |
 | `--update-weights-interval` | int | 1 | 权重更新间隔 |
 | `--keep-old-actor` | flag | False | 是否在训练过程中保留 Rollout 模型 |
-| `--use-shard-p2p-weight-sync` | flag | False | 开启 CUDA Megatron Colocate Shard P2P 权重同步（不满足准入条件时自动回退原生路径）。详见 [Shard P2P Colocate 权重同步](./shard-p2p-weight-sync.md) |
+| `--use-shard-p2p-weight-sync` | flag | False | 开启 CUDA Megatron Shard P2P 权重同步（支持 Colocate 与 Fully Async / Hybrid，不满足准入条件时自动回退原生路径）。详见 [Shard P2P 权重同步](./shard-p2p-weight-sync.md) |
 | `--shard-p2p-staging-buffer-size` | int | 128 | Shard P2P 固定双缓冲单槽大小（MiB）；紧显存场景可调小至 `64` 或 `32` |
 | `--check-shard-p2p-weight-consistency` | flag | False | Shard P2P 首轮同步（`v=1`）与原生 Bridge 做全量 64 位逐位校验 |
 
@@ -418,6 +431,7 @@ PPO 当前支持同步 colocate 模式，并要求在 `--resource` 中包含 `cr
 |------|------|--------|------|
 | `--use-routing-replay` | flag | False | 启用 Routing Replay（[论文](https://arxiv.org/abs/2507.18071)） |
 | `--use-rollout-routing-replay` | flag | False | 启用 Rollout Routing Replay（[论文](https://arxiv.org/abs/2510.11370)）。启用后会自动开启 `--use-routing-replay` |
+| `--use-rollout-sampling-replay` | flag | False | 启用 Sampling Replay，在 rollout 记录的 sampling mask 上计算 Actor logprob（要求 Megatron `policy_loss`、正整数 `--rollout-top-k` 和 `--sglang-sampling-backend pytorch`）。详见 [Sampling Replay](../examples/algorithms.md#sampling-replay) 和 [Replay Manager](./replay-manager.md)。 |
 | `--use-opsm` | flag | False | 启用 Off-Policy Sequence Masking (OPSM) |
 | `--opsm-delta` | float | 1e-4 | OPSM 阈值 |
 
@@ -427,7 +441,7 @@ PPO 当前支持同步 colocate 模式，并要求在 `--resource` 中包含 `cr
 |------|------|--------|------|
 | `--reset-optimizer-states` | flag | False | 每次 Rollout 后是否重置优化器状态 |
 | `--use-rollout-entropy` | flag | False | 计算 logprobs 时是否同时计算熵。用于特殊 loss mask |
-| `--get-mismatch-metrics` | flag | False | 是否计算 mismatch 指标。需要同时设置 `--custom-tis-function-path` |
+| `--get-mismatch-metrics` | flag | False | 记录训推差异。默认使用内置指标，可通过 `--custom-tis-function-path` 自定义。只有启用 `--use-tis` 才会应用回调返回的损失和掩码 |
 
 ---
 
@@ -577,7 +591,10 @@ SFT 还会用到通用的[数据配置](#数据配置)参数，特别是 `--inpu
 | `--rm-type-infer` | flag | False | 无显式类型时按注册的 label matcher 推断 Reward 类型；与显式类型冲突时告警并以显式类型优先 |
 | `--custom-rm-path` | str | None | 自定义 Reward 函数路径。单样本函数接收一个样本；batch/group 函数接收完整样本列表，并为每个样本返回一个结果。会绕过格式感知路由 |
 | `--reward-max-concurrency` | int | 64 | 每个调用方进程内同时执行的 Reward 调用数上限。一次自定义 batch/group 调用计为一个调用 |
-| `--reward-num-workers` | int | 16 | 用于执行同步 Reward 的 Ray Actor 数量。异步自定义 Reward 不使用这些 worker |
+| `--reward-num-workers` | int | 16 | 每个同步判分池的 Ray Actor 数量。Ray 会尽量将它们分散到符合资源条件的节点。异步自定义 Reward 在调用进程内执行 |
+| `--async-eval-reward-num-workers` | int | 沿用 `--reward-num-workers` | 后台评测执行同步 Reward 函数时使用的 worker 数量，最小为 1。前台执行同步判分时复用训练池。与 `--disable-eval-async-judge` 同时显式设置时，Relax 会在启动时提示该数量不生效 |
+| `--reward-worker-max-concurrency` | int | 1 | 每个 worker 进程内可同时执行的同步自定义 Reward 调用数。线程安全的函数可设为大于 1 的值以启用多线程。函数若需独占进程内状态或必须在主线程执行，请使用 1 |
+| `--reward-worker-startup-concurrency` | int | 16 | 每个同步判分池每批最多启动的 Actor 数量。上一批全部就绪后才提交下一批，设为 0 会一次性提交整个池 |
 | `--reward-key` | str | None | Reward 函数返回 dict 时提取 reward 值的 key |
 | `--eval-reward-key` | str | None | 评估时的 reward key。None 时等于 `--reward-key` |
 | `--group-rm` | flag | False | 是否对整个 group 做 Reward 计算 |
@@ -585,17 +602,37 @@ SFT 还会用到通用的[数据配置](#数据配置)参数，特别是 `--inpu
 | `--custom-reward-post-process-path` | str | None | 自定义 reward 后处理函数路径。默认是 GRPO 的归一化处理 |
 | `--custom-convert-samples-to-train-data-path` | str | None | 自定义样本到训练数据的转换函数。签名：`def convert_samples_to_train_data(args, samples) -> dict` |
 
+如果同步自定义 Reward 主要在等待外部 Judge，并且支持多线程并发，可设置 `--reward-num-workers 96 --reward-worker-max-concurrency 2`。这样每个进程可用两个线程同时判分。要让一个调用方用满这 192 个位置，需将 `--reward-max-concurrency` 设为至少 192。
+
+如果启用多线程的作业还调用了内置同步 Reward，Relax 会按需为内置函数创建独立的进程池。池中每个 worker 一次执行一个调用。
+
+Agent Judge 可通过 `--group-rm --custom-rm-path package.module.score_group` 接入训练。异步回调按收到的样本顺序构建 `GroupRequest`，为每条记录分配唯一的候选 ID，并返回 `relax.engine.judges.BridgeRuntime` 的 `await runtime.evaluate(request)`。回调负责配置 provider、聚合策略并在结束时关闭 runtime。每条有效候选的 payload 须提供数值 `reward`。配置 `--reward-key` 时，使用指定字段并保留整个 payload 字典。回调未显式处理被拒绝的组时，训练奖励入口会抛出 `RewardExecutionError`。
+
 ---
 
 ## GenRM（生成式奖励模型）
 
 | 参数 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
+| `--genrm-backend` | str | `model` | 使用独立模型，或设为 `rollout` 复用框架管理的 Rollout 引擎 |
 | `--genrm-model-path` | str | None | GenRM 模型路径。设置后启用 GenRM |
 | `--genrm-num-gpus` | int | 1 | GenRM 使用的总 GPU 数 |
 | `--genrm-num-gpus-per-engine` | int | 1 | 每个 GenRM 引擎实例的 GPU 数 |
 | `--genrm-engine-config` | json | None | GenRM 引擎初始化参数。示例：`'{"dp_size": 1, "pp_size": 1, "max_total_tokens": 8192}'` |
 | `--genrm-sampling-config` | json | None | GenRM 采样参数。可用 key：`temperature`（默认 0.1）、`top_p`（默认 1.0）、`top_k`（默认 -1）、`max_response_len`（默认 4096） |
+
+使用框架管理的 Rollout 时，可以在 Megatron 全异步训练中设置 `--genrm-backend rollout`。
+在 `--resource` 中配置 `"genrm": [1, 0]`，专用 GenRM 模型和引擎配置留空。
+该模式使用首个配置的 Rollout 策略模型提供 `/generate` 和非流式 `/v1/chat/completions`，图片输入能力取决于模型。
+权重发布成功后开放评分，支持全量权重和合并后的 LoRA 更新。
+`/generate` 请求可省略 `route_key` 或使用 `__default__`。其他键返回 HTTP 422。
+共享评分要求所有策略引擎都收到已发布的权重。使用该后端时请关闭自动扩容，手工扩容请求会返回 HTTP 409。
+
+标准和 Agentic 训练 rollout 记录本进程中 GenRM 客户端的调用次数 `perf/genrm_calls/sum`、
+HTTP 尝试次数 `perf/genrm_attempts/sum` 和耗时 `perf/genrm_time/{sum,mean,max}`。
+每次调用结束时计数一次，耗时以秒为单位，包含重试和退避。跨步的 Agentic 调用计入结束时所在的统计窗口。
+评测请求和独立 Ray RewardWorker 进程内的调用不计入这些指标。OpenAI 格式的评分请求可通过
+`GenRMClient.chat_completions()` 纳入统计。Partial GenRM 只统计实际发出的分段请求，跳过重放结果。
 
 ---
 

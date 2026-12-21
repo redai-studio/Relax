@@ -18,6 +18,7 @@ from relax.backends.megatron.misc_utils import strip_param_name_prefix
 from relax.backends.megatron.weight_conversion.processors import quantize_params, remove_padding
 from relax.backends.megatron.weight_update.common import named_params_and_buffers
 from relax.backends.megatron.weight_update.expert_routing import bf16_expert_projection
+from relax.models.gemma4.attention import gemma4_omits_v_proj
 from relax.utils import device as device_utils
 from relax.utils.logging_utils import get_logger
 
@@ -733,6 +734,11 @@ class BridgeConverter:
                     type(task.megatron_module).__name__ if task.megatron_module else "None",
                 )
                 raise
+
+        if gemma4_omits_v_proj(mapping, task.megatron_module) is True and isinstance(mapping.hf_param, dict):
+            v_key = mapping.hf_param.get("v")
+            if v_key in converted_dict:
+                converted_dict = {k: v for k, v in converted_dict.items() if k != v_key}
 
         converted_named_tensors = []
         for hf_name, tensor in converted_dict.items():

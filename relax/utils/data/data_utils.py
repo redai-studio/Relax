@@ -38,6 +38,7 @@ try:
 except ImportError:
     pq = None
 
+from relax.utils.chat_template import merge_chat_template_kwargs, native_generation_prompt
 from relax.utils.data.qwen4 import qwen4_chat_encoder
 from relax.utils.multimodal.config import MultimodalConfig
 from relax.utils.opd.opd_utils import build_opd_teacher_sample_fields
@@ -395,6 +396,9 @@ def process_raw_sample(
     # Both chat templates and multimodal inputs require conversation format
     as_conversation = apply_chat_template or (multimodal_keys is not None)
     prompt = build_messages(data, prompt_key, system_prompt, as_conversation, multimodal_keys, custom_prompt_func)
+    if custom_prompt_func is not None:
+        # The hook may replace the row's metadata dictionary.
+        metadata = data.get(metadata_key) or {}
 
     # MOPD: surface top-level ``data_source`` column into metadata so the
     # per-sample teacher router (``_pick_teacher_url``) can look it up via
@@ -417,15 +421,18 @@ def process_raw_sample(
         assert isinstance(tools, list), f"tools must be a list, got {type(tools)} instead"
         metadata["tools"] = tools
 
-    # Apply chat template if needed.
-    # Per-sample override: a sample may carry its own ``apply_chat_template_kwargs``
-    # in ``metadata`` (e.g. per-sample ``enable_thinking``). It is merged on top of
-    # the global kwargs so the global value is the default and the per-sample value
-    # wins. Samples without this metadata key keep the global behavior unchanged.
-    per_sample_kwargs = metadata.get("apply_chat_template_kwargs") if isinstance(metadata, dict) else None
-    merged_chat_template_kwargs = {**(apply_chat_template_kwargs or {}), **(per_sample_kwargs or {})}
+    native_prompt = None
+    if apply_chat_template:
+        per_sample_kwargs = metadata.get("apply_chat_template_kwargs") if isinstance(metadata, dict) else None
+        merged_chat_template_kwargs = merge_chat_template_kwargs(
+            apply_chat_template_kwargs, per_sample_kwargs, tokenizer=tokenizer, tools=tools
+        )
+        native_prompt = native_generation_prompt(tokenizer, prompt, tools=tools, **merged_chat_template_kwargs)
     prompt_token_ids = None
-    if (
+    if native_prompt is not None:
+        # Rendering to plain text loses the distinction between literal and template control tokens.
+        output_prompt, prompt_token_ids, image_order = native_prompt
+    elif (
         apply_chat_template
         and qwen4_chat_encoder(tokenizer) is not None
         and not multimodal_keys
@@ -467,6 +474,13 @@ def process_raw_sample(
         multimodal_inputs = process_vision_info(
             prompt, processor, use_audio_in_video=use_audio_in_video, config=multimodal_config
         )
+        if native_prompt is not None:
+            # Parallel tool results may have been reordered by the checkpoint renderer.
+            images = multimodal_inputs.get("images") or []
+            if sorted(image_order) != list(range(len(images))):
+                raise ValueError("Rendered image references do not match the prompt images")
+            if image_order:
+                multimodal_inputs["images"] = [images[i] for i in image_order]
     else:
         multimodal_inputs = None
 
@@ -543,12 +557,6 @@ def check_sample_length(
         return len(token_ids) <= max_length
     try:
         tools = sample.metadata.get("tools") if isinstance(sample.metadata, dict) else None
-        # Honor per-sample apply_chat_template_kwargs (same merge as process_raw_sample)
-        # so length filtering renders the prompt exactly as the rollout will.
-        per_sample_kwargs = (
-            sample.metadata.get("apply_chat_template_kwargs") if isinstance(sample.metadata, dict) else None
-        )
-        merged_chat_template_kwargs = {**(apply_chat_template_kwargs or {}), **(per_sample_kwargs or {})}
         input_ids = sample.prompt_token_ids
         if isinstance(sample.prompt, str):
             prompt_text = sample.prompt
@@ -556,6 +564,12 @@ def check_sample_length(
             if not hasattr(tokenizer, "apply_chat_template"):
                 logger.warning("Skipping max_length check for list prompt because tokenizer has no chat template.")
                 return True
+            per_sample_kwargs = (
+                sample.metadata.get("apply_chat_template_kwargs") if isinstance(sample.metadata, dict) else None
+            )
+            merged_chat_template_kwargs = merge_chat_template_kwargs(
+                apply_chat_template_kwargs, per_sample_kwargs, tokenizer=tokenizer, tools=tools
+            )
             prompt_text = tokenizer.apply_chat_template(
                 sample.prompt,
                 tools=tools,
@@ -975,7 +989,11 @@ class BaseDataset(abc.ABC):
         from relax.utils.agentic_obs.source import SourceRow, snapshot_source
 
         source = (
-            snapshot_source(data, metadata_key=self.metadata_key, split=getattr(self, "source_split", "train"))
+            snapshot_source(
+                data,
+                metadata_key=self.metadata_key,
+                split=getattr(self, "source_split", "train"),
+            )
             if isinstance(data, SourceRow)
             else None
         )

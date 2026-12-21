@@ -791,10 +791,15 @@ def validate_i2i_sft_config(args: Namespace) -> None:
             "image_prefetch_workers",
             "dp_tier_micro_balance",
             "dp_tier_rank_rotation",
+            "condition_cache_bytes",
+            "condition_cache_entries",
         }
     )
     _fail(errors, bool(unknown), f"Unknown i2i_sft_config keys: {sorted(unknown)}")
     args.i2i_sft_config = config = {**defaults, **config}
+    for field, default, minimum in (("condition_cache_bytes", 0, 0), ("condition_cache_entries", 128, 1)):
+        value = config.get(field, default)
+        _fail(errors, type(value) is not int or value < minimum, f"{field} must be an integer >= {minimum}")
     depth, workers = config.get("image_prefetch_depth", 0), config.get("image_prefetch_workers", 2)
     _fail(errors, type(depth) is not int or depth < 0, "image_prefetch_depth must be a nonnegative integer")
     _fail(errors, type(workers) is not int or workers <= 0, "image_prefetch_workers must be a positive integer")
@@ -834,11 +839,6 @@ def validate_i2i_sft_config(args: Namespace) -> None:
         type(config["prefix_gradient_checkpointing"]) is not bool,
         "prefix_gradient_checkpointing must be boolean",
     )
-    _fail(
-        errors,
-        config["deterministic_attention"] and config["attention_implementation"] != "flash_attention_2",
-        "Deterministic image SFT currently requires flash_attention_2",
-    )
     tiers = config.get("fixed_pixels_tiers")
     _fail(
         errors,
@@ -853,7 +853,7 @@ def validate_i2i_sft_config(args: Namespace) -> None:
         "dp_tier_micro_balance requires at least two fixed_pixels_tiers",
     )
     if isinstance(tiers, list) and len(tiers) > 1 and seed is None:
-        seed = config["seed"] = getattr(args, "seed", 42)
+        seed = config["seed"] = args.seed
     _fail(errors, seed is not None and type(seed) is not int, "i2i_sft_config.seed must be an integer when set")
     args.model_adapter_path = args.model_adapter_path or "relax.models.sensenova.adapter.SenseNovaSFTAdapter"
     # These controls have no implementation in the supervised image path.
@@ -896,10 +896,10 @@ def validate_i2i_sft_config(args: Namespace) -> None:
         args.task_type != "causal_lm",
         "Image SFT does not support text classification",
     )
-    _fail(errors, getattr(args, "micro_batch_size", 1) != 1, "Image SFT currently requires --micro-batch-size 1")
+    _fail(errors, args.micro_batch_size != 1, "Image SFT currently requires --micro-batch-size 1")
     _fail(errors, args.n_samples_per_prompt != 1, "Image SFT requires --n-samples-per-prompt 1")
     _fail(errors, args.num_updates_per_batch != 1, "Image SFT takes one optimizer update per batch")
-    batch = getattr(args, "global_batch_size", 0) or 0
+    batch = args.global_batch_size or 0
     _fail(
         errors,
         batch <= 0 or batch != args.rollout_batch_size,

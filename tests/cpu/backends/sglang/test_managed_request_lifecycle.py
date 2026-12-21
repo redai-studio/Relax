@@ -49,6 +49,9 @@ async def tokenizer():
     manager.request_logger = SimpleNamespace(log_received_request=Mock())
     manager.auto_create_handle_loop = Mock()
     manager._dispatch_to_scheduler = Mock()
+    manager.positional_embeds_transport = SimpleNamespace(
+        prepare_for_dispatch=Mock(return_value=[]), cancel_for_dispatch=Mock()
+    )
     manager.config_value = lambda _: "0"
     manager.incremental_streaming_output = False
     with get_context().override_server_args(
@@ -207,6 +210,10 @@ async def test_parent_abort_during_child_mm_preparation_prevents_dispatch(tokeni
         assert not manager.rid_to_state[child.rid].dispatched
         assert all(isinstance(call.args[0], tokenizer[2]) for call in manager._dispatch_to_scheduler.call_args_list)
         manager.cuda_vmm_feature_transport.cancel_for_dispatch.assert_called_once_with([])
+        if Version(metadata.version("sglang")) >= Version("1.0.0"):
+            manager.positional_embeds_transport.cancel_for_dispatch.assert_called_once_with([])
+        else:
+            manager.positional_embeds_transport.cancel_for_dispatch.assert_not_called()
         manager._release_req_states_on_failure({parent.rid, child.rid})
         await asyncio.gather(*manager._lora_release_tasks)
         assert manager.lora_registry.request_count(parent.lora_id) == 0
@@ -268,3 +275,78 @@ async def test_child_abort_isolated_and_failed_send_can_retry(tokenizer):
     manager._handle_abort_req(abort_type(rid=children[0]))
     manager._handle_abort_req(abort_type(rid=children[1]))
     _start(manager, request_type, parent.rid)
+
+
+@pytest.mark.parametrize("partial_dispatch", [False, True])
+async def test_generate_batch_drains_before_reuse_and_preserves_peer_errors(tokenizer, monkeypatch, partial_dispatch):
+    """Reuse both RIDs in the next HTTP call, including after a competing
+    failure."""
+    if Version(metadata.version("sglang")) < Version("1.0.0"):
+        pytest.skip("SGLang v1 tokenizer dispatch")
+    import httpx
+    from fastapi import FastAPI
+    from sglang.srt.entrypoints import http_server
+
+    manager, _, abort_type = tokenizer
+    monkeypatch.setattr(http_server, "_global_state", SimpleNamespace(tokenizer_manager=manager))
+    manager.request_logger.log_finished_request = Mock()
+    manager.request_metrics_exporter_manager = SimpleNamespace(exporter_enabled=lambda: False)
+    loop = asyncio.get_running_loop()
+    controls = []
+    sibling_outcomes = iter([499, 500, 499])
+
+    def finish(rid, status):
+        message = f"Request {rid} was aborted" if status == 499 else "independent failure"
+        reason = {"type": "abort", "message": message, "status_code": status}
+        manager._handle_abort_req(abort_type(rid=rid, finished_reason=reason))
+
+    def dispatch_abort(abort):
+        if partial_dispatch and (not isinstance(abort, abort_type) or abort.rid == "ab-1"):
+            # Only the dispatched sibling will receive a terminal receipt.
+            return
+        assert abort.from_tokenizer and abort.rid == "ab-2"
+        controls.append(abort.rid)
+        loop.call_soon(finish, abort.rid, next(sibling_outcomes))
+
+    async def tokenize(n, obj):
+        return [obj[i] for i in range(n)]
+
+    async def send(batch):
+        for child in batch:
+            manager._mark_state_dispatched(child.rid)
+        # Only the first response is unsolicited. The sibling needs an abort
+        # before it will send its terminal receipt.
+        loop.call_soon(finish, "ab-1", 499)
+
+    async def tokenize_one(obj):
+        if obj.rid == "ab-1":
+            manager.abort_request(obj.rid)
+        return SimpleNamespace(
+            mm_inputs=None, rid=obj.rid, time_stats=manager.rid_to_state[obj.rid].time_stats, wrap_pickle_fields=Mock()
+        )
+
+    manager.cuda_vmm_feature_transport = SimpleNamespace(
+        prepare_for_dispatch_async=AsyncMock(return_value=[]), cancel_for_dispatch=Mock()
+    )
+    manager.canary_info_hook = None
+    manager._tokenize_one_request = tokenize_one
+    manager._should_use_batch_tokenization = lambda *_: not partial_dispatch
+    manager._batch_tokenize_and_process = tokenize
+    manager._send_batch_request = send
+    manager._dispatch_to_scheduler = dispatch_abort
+    app = FastAPI()
+    app.post("/generate")(http_server.generate_request)
+    payload = {"input_ids": [[11, 22], [33, 44]], "rid": ["ab-1", "ab-2"], "stream": False}
+    if partial_dispatch:
+        # Dispatch ab-2 before cancelling ab-1 during tokenization.
+        payload["rid"].reverse()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+        for expected in (499, 500, 499):
+            response = await asyncio.wait_for(client.post("/generate", json=payload), timeout=12)
+            assert response.status_code == expected
+            if expected == 499:
+                assert response.json() == {"error": {"message": "Request ab-1 was aborted"}}
+            else:
+                assert "independent failure" in response.text
+            assert not manager.rid_to_state and not manager._lora_draining_requests
+    assert controls == ["ab-2"] * 3

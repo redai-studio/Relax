@@ -22,6 +22,7 @@ try_import_telemetry_hook()
 from relax.core.controller import Controller  # noqa: E402
 from relax.core.node_group_affinity import maybe_pin_baseline_to_stable  # noqa: E402
 from relax.distributed.replay_manager import configure_training_replay  # noqa: E402
+from relax.utils import tracing  # noqa: E402
 from relax.utils.agentic_obs.run_hooks import RunRecorder  # noqa: E402
 from relax.utils.arguments import parse_args  # noqa: E402
 from relax.utils.logging_utils import get_logger  # noqa: E402
@@ -46,6 +47,7 @@ _NORMAL_SHUTDOWN_TIMEOUT_SEC = 1800
 
 def _hard_exit(code: int):
     """Exit without running Python/native extension destructors."""
+    tracing.flush()
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.flush()
@@ -157,6 +159,8 @@ def _graceful_shutdown(sig=None, frame=None, exit_code: int | None = None):
 
 
 def main(args):
+    from relax.backends.sglang.admin_auth import prepare_rollout_admin_key
+
     global _ctrl, _fault_runtime, _kernel_cache_heartbeat, _run_recorder, _training_completed, _unhandled_exit_code
 
     # Startup failures need the same cleanup as failures in the training loop.
@@ -164,6 +168,7 @@ def main(args):
     signal.signal(signal.SIGINT, _graceful_shutdown)
     atexit.register(_graceful_shutdown)
 
+    tracing.initialize_run(args)
     _run_recorder = RunRecorder(args)
     _run_recorder.start()
     try:
@@ -211,6 +216,8 @@ def main(args):
         # Serve for the /metrics endpoint) and before Controller() (wandb primary
         # writes wandb_run_id into args, which then propagates to remote actors).
         init_tracking(args)
+        if getattr(args, "rollout_num_gpus_per_engine", None):
+            prepare_rollout_admin_key(args, share=True)
 
         maybe_pin_baseline_to_stable(args)
 

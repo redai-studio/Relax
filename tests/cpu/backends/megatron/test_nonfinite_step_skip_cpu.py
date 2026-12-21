@@ -17,7 +17,10 @@ import pytest
 import torch
 
 from relax.backends.megatron.async_checkpoint import wait_for_checkpoint_copy
+from relax.backends.megatron.telemetry import span
+from relax.backends.megatron.train_trace_ranges import train_range
 from relax.utils.agentic_obs.train_hooks import record_optimizer_result
+from relax.utils.tracing.train import record_optimizer_result as record_rl_optimizer_result
 from relax.utils.training.nonfinite_grad import configure_nonfinite_guard, install_nonfinite_guard
 
 
@@ -51,6 +54,8 @@ def update_block(guard):
     def run(optimizer, scheduler, chunks):
         errors = []
         context = dict(
+            span=span,
+            train_range=train_range,
             optimizer=optimizer,
             opt_param_scheduler=scheduler,
             model=chunks,
@@ -59,6 +64,7 @@ def update_block(guard):
             _is_global_zero_token_step=lambda _: False,
             wait_for_checkpoint_copy=wait_for_checkpoint_copy,
             record_optimizer_result=record_optimizer_result,
+            record_rl_optimizer_result=record_rl_optimizer_result,
             step_id=128,
             rollout_id=128,
             step_global_batch_size=1600,

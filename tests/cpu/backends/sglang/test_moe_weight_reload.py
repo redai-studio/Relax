@@ -2,6 +2,8 @@
 
 """MoE weight reloads and native/legacy weight update sessions."""
 
+from __future__ import annotations
+
 import ast
 import sys
 from contextlib import nullcontext
@@ -43,8 +45,28 @@ def _restore(backend: str):
             is_flashinfer_trtllm=lambda: backend == "flashinfer_trtllm",
         ),
     }
-    exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), namespace)
-    return namespace[function.name], SimpleNamespace(use_flashinfer_trtllm_moe=backend.startswith("flashinfer_trtllm"))
+    # v1 undoes FlashInfer's block and row permutations before the first bucket.
+    helpers = [
+        node
+        for node in tree.body
+        if (isinstance(node, ast.FunctionDef) and node.name == "_fused_expert_weight_name")
+        or (isinstance(node, ast.Assign) and getattr(node.targets[0], "id", None) == "_FUSED_EXPERT_WEIGHT_NAMES")
+    ]
+    methods = [
+        node
+        for node in cls.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name in {"_canonical_expert_weight_shape", "_restore_trtllm_bf16_canonical_layout"}
+    ]
+    exec(compile(ast.Module(body=[*helpers, *methods, function], type_ignores=[]), str(path), "exec"), namespace)
+    method = SimpleNamespace(
+        use_flashinfer_trtllm_moe=backend.startswith("flashinfer_trtllm"),
+        _cache_permute_indices={},
+        _trtllm_bf16_row_permutation=lambda layer, name, tile: torch.arange(tile.shape[0]).roll(1),
+    )
+    for node in methods:
+        setattr(method, node.name, MethodType(namespace[node.name], method))
+    return namespace[function.name], method
 
 
 @pytest.mark.parametrize(
@@ -63,20 +85,32 @@ def test_bf16_moe_hot_copy_preserves_storage(backend: str, weight_name: str, is_
         shape = (2, 256 * (2 if is_gated else 1), 128)
     else:
         shape = (2, 128, 256)
-    expected = torch.arange(shape[0] * shape[1] * shape[2], dtype=torch.float32).reshape(shape).to(torch.bfloat16)
-    blocked_shape = (shape[0], shape[1] * shape[2] // 64, 64)
-    param = torch.nn.Parameter(torch.zeros_like(expected).reshape(blocked_shape), requires_grad=False)
+    expected = torch.arange(shape[0] * shape[1] * shape[2]).reshape(shape).remainder(127).to(torch.bfloat16)
+
+    def blocked(tensor):
+        if hasattr(method, "_restore_trtllm_bf16_canonical_layout"):
+            # One non-self-inverse row rotation, then 128-byte column blocks.
+            return torch.stack(tensor.roll(1, dims=1).split(64, dim=2), dim=1)
+        return tensor.reshape(shape[0], -1, 64)
+
+    param = torch.nn.Parameter(blocked(expected.clone()), requires_grad=False)
     pointer = param.data_ptr()
+    previous = expected
     for value in (1, 3):
         restore(method, layer, param, f"model.layers.0.mlp.experts.{weight_name}")
+        assert layer._relax_trtllm_bf16_needs_repack
         assert tuple(param.shape) == shape
         assert param.data_ptr() == pointer
+        torch.testing.assert_close(param, previous, rtol=0, atol=0)
         param.copy_(expected + value)
         # Later buckets must not reinterpret or overwrite the values already copied.
         restore(method, layer, param, f"model.layers.0.mlp.experts.{weight_name}")
         torch.testing.assert_close(param, expected + value, rtol=0, atol=0)
         assert param.data_ptr() == pointer
-        param.data = param.data.reshape(blocked_shape)
+        previous = expected + value
+        packed = blocked(previous)
+        param.data = param.data.reshape_as(packed)
+        param.copy_(packed)
 
 
 def _lifecycle_method(relative_path: str, class_name: str, method_name: str):
@@ -117,10 +151,11 @@ def test_bf16_moe_legacy_resume_repacks_once(explicit_postprocess: bool) -> None
         process_weights_after_loading=lambda module: pytest.fail("unmodified layer")
     )
     manager = SimpleNamespace(
+        _legacy_weight_update_runners={},
         _select_runners=lambda: [
             ("target", SimpleNamespace(model=torch.nn.Sequential(layer))),
             ("draft", SimpleNamespace(model=torch.nn.Sequential(untouched))),
-        ]
+        ],
     )
     if explicit_postprocess:
         pack(layer)
@@ -265,11 +300,19 @@ def manager(monkeypatch):
         node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "SchedulerWeightUpdaterManager"
     )
     names = {"begin_weight_update", "end_weight_update", "post_process_weights", "update_weights_from_tensor"}
+    # v1 starts a deferred legacy session only outside a native update.
+    if any(isinstance(node, ast.FunctionDef) and node.name == "_begin_legacy_weight_update" for node in cls.body):
+        names.add("_begin_legacy_weight_update")
     nodes = sessions + [node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name in names]
     events = []
     loader = ModuleType("sglang.srt.model_loader.loader")
     loader.post_load_weights = lambda model: events.append((model.role, "post_load"))
     monkeypatch.setitem(sys.modules, loader.__name__, loader)
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.model_executor.model_runner_components.weight_updater",
+        SimpleNamespace(_unsupported_derived_weight_cache_error=lambda model: None),
+    )
     namespace = {
         "msgspec": msgspec,
         "logger": SimpleNamespace(error=lambda *_: None),
@@ -323,13 +366,19 @@ def manager(monkeypatch):
             model=model,
             post_process_weights=post,
             weight_updater=SimpleNamespace(
-                begin_weight_update=restore, end_weight_update=end, update_weights_from_tensor=load
+                begin_weight_update=restore,
+                end_weight_update=end,
+                update_weights_from_tensor=load,
+                get_model=lambda model=model: model,
+                _assert_weight_cache_inactive=lambda op: None,
             ),
         )
         runners.append((role, runner))
 
     obj = SimpleNamespace(
         _session=None,
+        _legacy_weight_update_runners={},
+        scheduler=SimpleNamespace(wait_for_launched_forward=lambda: None),
         _select_runners=lambda selector="all": [
             (role, runner) for role, runner in runners if selector in ("all", role)
         ],
@@ -337,7 +386,8 @@ def manager(monkeypatch):
         tp_worker=SimpleNamespace(deserialize_own_rank=lambda value: value),
         draft_worker=object(),
         _observe_weight_load=lambda _: nullcontext(),
-        flush_cache_after_weight_update=lambda _: None,
+        flush_cache_after_weight_update=lambda req, success=True, message="Success": (success, message),
+        clear_mm_embedding_cache_after_update=lambda: None,
         record_weight_version_after_update=lambda _: None,
         events=events,
         runners=runners,
@@ -421,6 +471,8 @@ def test_tensor_update_finishes_copy_before_sender_reuses_storage(monkeypatch, l
     monkeypatch.setattr(torch.cpu, "synchronize", finish_copies)
     monkeypatch.setattr(updater_module, "get_model", lambda: SimpleNamespace(weight_cache_mode="off"))
     monkeypatch.setattr(updater_module, "monkey_patch_torch_reductions", lambda: None)
+    if hasattr(updater_module, "get_parallel"):
+        monkeypatch.setattr(updater_module, "get_parallel", lambda: SimpleNamespace(tp_rank=0))
     updater = updater_module.WeightUpdater(
         tp_rank=0,
         device="cpu",

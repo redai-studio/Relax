@@ -163,14 +163,14 @@ SGLANG_ARGS=(
 # GenRM engine (Qwen3.5-397B-A17B FP8) on the SAME 16 GPUs as rollout.
 # TP=8 is hard-capped by FP8 quantization: shared_expert per-partition must
 # divide block_n=128, i.e. 1024/TP % 128 == 0 → TP must divide 8. So we run
-# 2 engines of TP=DP=EP=8 across the 16 GPUs; router load-balances the batch.
+# 2 engines of TP=EP=8 and attention DP=8 across the 16 GPUs; router load-balances the batch.
 # Onloaded only during the post-process batch pass; asleep during rollout
 # and train.
 GENRM_ARGS=(
    --genrm-model-path ${MODEL_DIR}/Qwen3.5-397B-A17B-FP8/
    --genrm-num-gpus 16
    --genrm-num-gpus-per-engine 8
-   --genrm-engine-config '{"context_length": 10240, "mem_fraction_static": 0.90, "mm_feature_transport": "cpu", "dp_size": 8, "ep_size": 8, "enable_dp_attention": true, "moe_dense_tp_size": 1, "enable_dp_lm_head": true, "disable_cuda_graph": true, "server_concurrency": 1024, "watchdog_timeout": 3600}'
+   --genrm-engine-config '{"context_length": 10240, "mem_fraction_static": 0.90, "mm_feature_transport": "cpu", "attn_dp_size": 8, "ep_size": 8, "moe_dense_tp_size": 1, "enable_dp_lm_head": true, "disable_cuda_graph": true, "watchdog_timeout": 3600}'
    --genrm-sampling-config '{"temperature": 0.1, "top_p": 1.0, "top_k": -1, "max_response_len": 32, "chat_template_kwargs": {"enable_thinking": false}}'
 )
 

@@ -37,16 +37,20 @@ def test_gpu_native_mixed_jpeg_preprocessing(qwen_processor: Any) -> None:
 def test_real_gpu_oom_retries_image_processor_on_cpu(qwen_processor: Any) -> None:
     # Limit this process's allocator rather than fill the device or fake an OOM.
     # IPC transport uses the ordinary CUDA allocator, as production tokenizer workers do.
-    qwen_processor.mm_feature_transport = "cuda_ipc"
+    from sglang.srt.multimodal.transport.feature_transport import MultimodalFeatureTransport
+
+    qwen_processor._feature_transport = MultimodalFeatureTransport("cuda_ipc", base_gpu_id=0, skip_mm_pool=True)
     image = Image.new("RGB", (2048, 2048), (32, 96, 180))
     prompt = "<|vision_start|><|image_pad|><|vision_end|>"
     hf = qwen_processor._processor
     expected = hf(text=[prompt], images=[image], padding=True, return_tensors="pt", device="cpu")
     torch.cuda.empty_cache()
     total = torch.cuda.get_device_properties(0).total_memory
+    before_ooms = torch.cuda.memory_stats()["num_ooms"]
     torch.cuda.set_per_process_memory_fraction(64 * 1024**2 / total)
     try:
         actual = qwen_processor.process_mm_data(prompt, images=[image])
+        assert torch.cuda.memory_stats()["num_ooms"] > before_ooms
     finally:
         torch.cuda.set_per_process_memory_fraction(1.0)
     assert actual["pixel_values"].device.type == "cpu"

@@ -3,15 +3,21 @@
 import asyncio
 import inspect
 import random
-from contextlib import nullcontext
+import threading
+from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from typing import Any, Callable
 
 import aiohttp
 import ray
 
 from relax.core.node_group_affinity import with_control_plane_affinity
+from relax.engine.judges import GroupOutcome, JudgeContractError
+from relax.utils.async_utils import finish_before_cancellation
 from relax.utils.logging_utils import get_logger
 from relax.utils.misc import load_function
+from relax.utils.tracing.decorators import trace_reward
 from relax.utils.types import Sample
 
 from .async_eval import (
@@ -107,6 +113,27 @@ def _custom_reward_kwargs(function: Callable[..., Any], kwargs: dict[str, Any]) 
     return {key: value for key, value in kwargs.items() if key != "evaluation"}
 
 
+def _custom_reward_result(args: Any, sample: Sample | list[Sample], result: Any, *, evaluation: bool) -> Any:
+    if not isinstance(result, GroupOutcome):
+        return result
+    if not isinstance(sample, list) or not args.group_rm:
+        raise JudgeContractError("GroupOutcome requires a custom group reward (--group-rm)")
+    if result.status == "rejected":
+        raise RuntimeError(f"Judge rejected group: {result.reason}")
+    if len(result.results) != len(sample) or len({item["candidate_id"] for item in result.results}) != len(sample):
+        raise JudgeContractError("Judge results must cover every sample exactly once")
+
+    reward_key = (getattr(args, "eval_reward_key", None) if evaluation else None) or args.reward_key
+    field = reward_key or "reward"
+    rewards = []
+    for item in result.results:
+        payload = item["payload"]
+        if type(payload.get(field)) not in (int, float):
+            raise JudgeContractError(f"Judge result for {item['candidate_id']!r} requires a numeric {field!r}")
+        rewards.append(payload if reward_key else payload[field])
+    return rewards
+
+
 def _sample_context(sample: Sample | list[Sample]) -> str:
     if isinstance(sample, list):
         displayed_samples = sample[:_MAX_GROUP_CONTEXT_SAMPLES]
@@ -149,10 +176,8 @@ def _get_shared_session() -> aiohttp.ClientSession:
 # ---------------------------------------------------------------------------
 # Solves three problems at once:
 # 1. CPU-intensive reward functions no longer block the async event loop.
-# 2. Thread-unsafe libraries (e.g. math_verify) are safely isolated inside
-#    their own process – each Actor is single-threaded by default.
-# 3. Per-process concurrency is bounded by the number of workers in the pool
-#    combined with the asyncio.Semaphore in RewardExecutor.
+# 2. Built-in scorers (e.g. math_verify) run serially on the actor's main thread.
+# 3. Synchronous custom scorers can opt into a threaded actor for overlapping judge I/O.
 # ---------------------------------------------------------------------------
 
 
@@ -167,24 +192,45 @@ class RewardWorker:
 
     def __init__(self) -> None:
         self._custom_reward_functions: dict[str, Callable[..., Any]] = {}
+        self._reload_condition = threading.Condition()
+        self._active_calls = 0
+        self._pending_reloads = 0
 
-    def _load_custom_reward(self, path: str) -> Callable[..., Any]:
-        function = self._custom_reward_functions.get(path)
-        if function is None:
-            function = load_function(path)
-            if not callable(function):
-                raise TypeError(f"Custom reward {path!r} is not callable.")
-            self._custom_reward_functions[path] = function
-        return function
+    @contextmanager
+    def _use_custom_reward(self, path: str) -> Iterator[Callable[..., Any]]:
+        with self._reload_condition:
+            self._reload_condition.wait_for(lambda: self._pending_reloads == 0)
+            function = self._custom_reward_functions.get(path)
+            if function is None:
+                function = load_function(path)
+                if not callable(function):
+                    raise TypeError(f"Custom reward {path!r} is not callable.")
+                self._custom_reward_functions[path] = function
+            self._active_calls += 1
+        try:
+            yield function
+        finally:
+            with self._reload_condition:
+                self._active_calls -= 1
+                if not self._active_calls:
+                    self._reload_condition.notify_all()
 
     def reload_custom_reward(self, path: str) -> None:
         """Reload and cache a custom reward function in this worker process."""
         from relax.utils.reload_utils import reload_function
 
-        function = reload_function(path)
-        if function is None or not callable(function):
-            raise RuntimeError(f"Failed to reload custom reward {path!r} in RewardWorker.")
-        self._custom_reward_functions[path] = function
+        # importlib.reload mutates module globals that running scorers may still read.
+        with self._reload_condition:
+            self._pending_reloads += 1
+            try:
+                self._reload_condition.wait_for(lambda: self._active_calls == 0)
+                function = reload_function(path)
+                if function is None or not callable(function):
+                    raise RuntimeError(f"Failed to reload custom reward {path!r} in RewardWorker.")
+                self._custom_reward_functions[path] = function
+            finally:
+                self._pending_reloads -= 1
+                self._reload_condition.notify_all()
 
     def compute_custom(
         self,
@@ -194,10 +240,9 @@ class RewardWorker:
         kwargs: dict[str, Any] | None = None,
     ) -> Any:
         """Execute a synchronous custom reward payload."""
-        function = self._load_custom_reward(path)
         # Context variables from the submitting process do not reach this worker.
         eval_recovery = (kwargs or {}).get("evaluation", False) and getattr(args, "inference_recovery", False)
-        with raw_score_errors() if eval_recovery else nullcontext():
+        with self._use_custom_reward(path) as function, raw_score_errors() if eval_recovery else nullcontext():
             result = function(args, sample, **_custom_reward_kwargs(function, kwargs or {}))
         if inspect.isawaitable(result):
             close = getattr(result, "close", None)
@@ -242,8 +287,10 @@ class RewardExecutor:
         self._worker_name_prefix = worker_name_prefix
         self._semaphore: asyncio.Semaphore | None = None
         self._workers: list = []
+        self._worker_pools: dict[int, deque[ray.actor.ActorHandle]] = {}
+        self._custom_pool_widths: dict[str, set[int]] = {}
+        self._starting_workers: dict[int, dict[int, ray.actor.ActorHandle]] = {}
         self._worker_init_lock = None
-        self._worker_index = 0
         self._custom_reward_functions: dict[str, Callable[..., Any]] = {}
         self._custom_reward_is_async: dict[str, bool] = {}
         self._submission_cleanup_tasks: set[asyncio.Task] = set()
@@ -270,37 +317,66 @@ class RewardExecutor:
         if self._semaphore is None:
             self._semaphore = asyncio.Semaphore(self._max_concurrency)
 
-    async def _ensure_workers(self, args: Any = None):
-        if self._workers:
-            return
+    async def _ensure_workers(self, args: Any = None, *, builtin: bool = False) -> deque[ray.actor.ActorHandle]:
+        concurrency = 1
+        if not builtin and (path := getattr(args, "custom_rm_path", None)):
+            concurrency = getattr(args, "reward_worker_max_concurrency", 1)
+            self._custom_pool_widths.setdefault(path, set()).add(concurrency)
+        if concurrency in self._worker_pools:
+            return self._worker_pools[concurrency]
         if self._worker_init_lock is None:
             self._worker_init_lock = asyncio.Lock()
         async with self._worker_init_lock:
-            if self._workers:
-                return
-            self._workers = await asyncio.to_thread(
-                lambda: [
-                    RewardWorker.options(
-                        **with_control_plane_affinity(
-                            args,
-                            {
-                                "name": f"{self._worker_name_prefix}_{i}",
-                                "get_if_exists": True,
-                            },
-                        )
-                    ).remote()
-                    for i in range(self._num_workers)
-                ]
-            )
+            if concurrency in self._worker_pools:
+                return self._worker_pools[concurrency]
+            options = with_control_plane_affinity(args, {"scheduling_strategy": "SPREAD", "get_if_exists": True})
+            prefix = self._worker_name_prefix
+            if concurrency > 1:
+                # Ray reuses named actors even if their requested options differ. Keep built-ins on the main thread.
+                prefix = f"{prefix}_threads_{concurrency}"
+                options["max_concurrency"] = concurrency
+            starting = self._starting_workers.setdefault(concurrency, {})
+
+            def submit_batch(start: int, stop: int) -> None:
+                for i in range(start, stop):
+                    if i not in starting:
+                        # Named lookups return weak handles. Retain the original across startup failures.
+                        starting[i] = RewardWorker.options(name=f"{prefix}_{i}", **options).remote()
+
+            startup_concurrency = getattr(args, "reward_worker_startup_concurrency", 16)
+            batch_size = startup_concurrency or max(self._num_workers, 1)
+            for start in range(0, self._num_workers, batch_size):
+                stop = min(start + batch_size, self._num_workers)
+                # Finish submission before a cancelled caller releases the init lock.
+                await finish_before_cancellation(asyncio.to_thread(submit_batch, start, stop), "reward-worker-submit")
+                if stop < self._num_workers:
+                    # Actor handles exist before their constructors run. Only a ready batch admits the next.
+                    results = await asyncio.gather(
+                        *(starting[i].__ray_ready__.remote() for i in range(start, stop)),
+                        return_exceptions=True,
+                    )
+                    for i, result in enumerate(results, start):
+                        if isinstance(result, ray.exceptions.ActorDiedError):
+                            del starting[i]
+                    for result in results:
+                        if isinstance(result, BaseException):
+                            raise result
+            workers = deque(starting[i] for i in range(self._num_workers))
+            self._workers.extend(workers)
+            self._worker_pools[concurrency] = workers
+            del self._starting_workers[concurrency]
             logger.info(
-                "RewardExecutor: created %d RewardWorker actors (max_concurrency=%d)",
+                "RewardExecutor: created %d RewardWorker actors (calls per worker=%d, caller limit=%d)",
                 self._num_workers,
+                concurrency,
                 self._max_concurrency,
             )
+            return workers
 
-    def _next_worker(self):
-        worker = self._workers[self._worker_index % self._num_workers]
-        self._worker_index += 1
+    async def _next_worker(self, args: Any, *, builtin: bool = False) -> ray.actor.ActorHandle:
+        workers = await self._ensure_workers(args, builtin=builtin)
+        worker = workers[0]
+        workers.rotate(-1)
         return worker
 
     def _load_custom_reward(self, path: str) -> Callable[..., Any]:
@@ -318,15 +394,25 @@ class RewardExecutor:
         self._custom_reward_functions.pop(path, None)
         self._custom_reward_is_async.pop(path, None)
 
-        if not self._workers:
-            return
-        ray.get([worker.reload_custom_reward.remote(path) for worker in self._workers])
+        # Refresh every worker of the custom pool, including cold workers. A separate
+        # built-in pool should not import the business scorer just because it was reloaded.
+        refs = [
+            worker.reload_custom_reward.remote(path)
+            for width in tuple(self._custom_pool_widths.get(path, ()))
+            for worker in tuple(self._worker_pools.get(width, ()))
+        ]
+        if refs:
+            ray.get(refs)
 
     def close_workers(self) -> None:
         """Release this instance's workers after scoring has stopped."""
         for worker in self._workers:
             ray.kill(worker)
         self._workers.clear()
+        self._worker_pools.clear()
+        self._custom_pool_widths.clear()
+        # A partially built pool may contain named actors owned by another caller.
+        self._starting_workers.clear()
 
     @staticmethod
     def _cancel_worker_call(ref, *, custom_rm_path: str) -> None:
@@ -371,19 +457,19 @@ class RewardExecutor:
         try:
             function = self._load_custom_reward(path)
             if self._custom_reward_is_async[path]:
-                return await function(args, sample, **_custom_reward_kwargs(function, kwargs))
-
-            await self._ensure_workers(args)
-            worker = self._next_worker()
-            ref = await self._submit_worker_call(
-                lambda: worker.compute_custom.remote(path, args, sample, kwargs),
-                custom_rm_path=path,
-            )
-            try:
-                return await ref
-            except asyncio.CancelledError:
-                self._cancel_worker_call(ref, custom_rm_path=path)
-                raise
+                result = await function(args, sample, **_custom_reward_kwargs(function, kwargs))
+            else:
+                worker = await self._next_worker(args)
+                ref = await self._submit_worker_call(
+                    lambda: worker.compute_custom.remote(path, args, sample, kwargs),
+                    custom_rm_path=path,
+                )
+                try:
+                    result = await ref
+                except asyncio.CancelledError:
+                    self._cancel_worker_call(ref, custom_rm_path=path)
+                    raise
+            return _custom_reward_result(args, sample, result, evaluation=kwargs.get("evaluation", False))
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -470,8 +556,7 @@ class RewardExecutor:
             # Default to sync path for any non-empty rm_type not registered
             # as async; unknown types keep failing inside the worker.
             if rm_type:
-                await self._ensure_workers(args)
-                worker = self._next_worker()
+                worker = await self._next_worker(args, builtin=True)
                 ref = worker.compute.remote(rm_type, response, label, metadata=metadata)
                 return await ref
 
@@ -536,6 +621,7 @@ register_reward("dapo-genrm", async_compute_score_genrm, mode="async")
 register_reward("dummy", lambda args, sample: _dummy_reward(args), mode="async")
 
 
+@trace_reward(args_arg="args", sample_arg="sample")
 async def async_rm(args, sample: Sample, **kwargs):
     """Single-sample reward computation.
 
@@ -546,6 +632,7 @@ async def async_rm(args, sample: Sample, **kwargs):
         return await _get_reward_executor(args).execute(args, sample, **kwargs)
 
 
+@trace_reward(args_arg="args", sample_arg="samples")
 async def batched_async_rm(
     args,
     samples: list[Sample],

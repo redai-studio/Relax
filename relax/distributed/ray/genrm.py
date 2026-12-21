@@ -14,8 +14,10 @@ import ray
 from relax.backends.sglang.genrm_config import genrm_engine_env_vars, genrm_inherits_rollout_config
 from relax.backends.sglang.sglang_engine import GenRMEngine
 from relax.core.node_group_affinity import with_control_plane_affinity
+from relax.distributed.ray.engine_env import finalize_engine_env
 from relax.distributed.ray.multi_engine_manager import MultiEngineManager, _is_engine_dead  # noqa: F401
 from relax.distributed.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST, Lock
+from relax.utils.env import Envs
 from relax.utils.http_utils import init_http_client
 from relax.utils.logging_utils import get_logger
 
@@ -58,6 +60,7 @@ class GenRMManager(MultiEngineManager):
             nodes_per_engine=nodes_per_engine,
             engine_actor_cls=GenRMEngine,
             skip_init=args.debug_train_only,
+            startup_timeout_s=args.rollout_engine_init_timeout,
             log_prefix="GenRM",
         )
         self.num_new_engines = len(self.engines)
@@ -118,13 +121,11 @@ class GenRMManager(MultiEngineManager):
 
     def _build_engine_env_vars(self) -> dict[str, str]:
         env_vars = {name: "1" for name in NOSET_VISIBLE_DEVICES_ENV_VARS_LIST} | {
-            "SGL_JIT_DEEPGEMM_PRECOMPILE": "false",
             "SGLANG_JIT_DEEPGEMM_PRECOMPILE": "false",
             # See rollout.py: recent SGLang reads SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK
             # (default True) and the deprecation shim value-copies SGL_DISABLE_* into it,
             # so the old DISABLE vars re-enable the check. Set ENABLE=false directly.
             "SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK": "false",
-            "SGLANG_MEMORY_SAVER_CUDA_GRAPH": "true",
             "SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_FALLBACK_VARIANT": "true",
             "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION": "false",
             "SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE": "false",
@@ -135,8 +136,15 @@ class GenRMManager(MultiEngineManager):
         engine_config = self.args.genrm_engine_config or {}
         if genrm_inherits_rollout_config(engine_config) and getattr(self.args, "fp16", False):
             env_vars["SGLANG_MAMBA_CONV_DTYPE"] = "float16"
+        # GenRM-only memory/CANN knobs (e.g. SGLANG_NPU_SLEEP_COMM=1 drops the graph
+        # pool and HCCL comms on release) stay scoped to the GenRM engines; the
+        # rollout engines and training actors must not inherit them.
+        for spec in Envs.RELAX_GENRM_EXTRA_ENV_VARS.split(","):
+            name, sep, value = spec.strip().partition("=")
+            if name:
+                env_vars[name] = value
         env_vars.update(genrm_engine_env_vars(engine_config))
-        return env_vars
+        return finalize_engine_env(env_vars)
 
     def _allocate_engine_addr_and_ports(self, *, new_engines):
         return _allocate_genrm_engine_addr_and_ports(
@@ -158,6 +166,9 @@ def _allocate_genrm_engine_addr_and_ports(*, args, new_engines, port_window_inde
     see a given port as free (probe-then-bind race) and then collide when
     their SGLang servers actually bind it.
     """
+    # The judge has its own topology, independent of the rollout policy.
+    config = getattr(args, "genrm_engine_config", None) or {}
+    dist_ports = 30 + config.get("dp_size", 1) * config.get("attn_dp_size", 1)
     window_start = _GENRM_PORT_BASE + port_window_index * _GENRM_PORT_WINDOW_SIZE
     window_end = window_start + _GENRM_PORT_WINDOW_SIZE - 1
     if port_window_index < 0 or window_end > _MAX_PORT:
@@ -167,8 +178,6 @@ def _allocate_genrm_engine_addr_and_ports(*, args, new_engines, port_window_inde
         )
 
     num_engines_per_node = max(1, min(args.num_gpus_per_node, args.genrm_num_gpus) // args.genrm_num_gpus_per_engine)
-    engine_config = args.genrm_engine_config or {}
-    dp_size = args.sglang_dp_size if genrm_inherits_rollout_config(engine_config) else engine_config.get("dp_size", 1)
     addr_and_ports = {}
 
     visited_nodes = set()
@@ -213,14 +222,14 @@ def _allocate_genrm_engine_addr_and_ports(*, args, new_engines, port_window_inde
             num_node_per_engine = args.genrm_num_gpus_per_engine // args.num_gpus_per_node
             if rank % num_node_per_engine == 0:
                 # First node in the engine, allocate dist_init_addr port
-                dist_init_addr = f"{get_addr()}:{get_port(30 + dp_size)}"
+                dist_init_addr = f"{get_addr()}:{get_port(dist_ports)}"
                 for i in range(num_node_per_engine):
                     addr_and_ports.setdefault(rank + i, {})
                     addr_and_ports[rank + i]["dist_init_addr"] = dist_init_addr
         else:
             for i in range(num_engines_on_this_node):
                 addr_and_ports.setdefault(rank + i, {})
-                addr_and_ports[rank + i]["dist_init_addr"] = f"{get_addr()}:{get_port(30 + dp_size)}"
+                addr_and_ports[rank + i]["dist_init_addr"] = f"{get_addr()}:{get_port(dist_ports)}"
 
     for rank, _ in new_engines:
         for key in ["port", "nccl_port", "dist_init_addr"]:

@@ -36,6 +36,7 @@ async def test_routing_replay_abort_does_not_cache_logprob_placeholder(monkeypat
         sglang_router_policy="round_robin",
         sglang_speculative_algorithm="NEXTN",
         advantage_estimator="grpo",
+        train_backend="megatron",
         custom_generate_function_path=None,
         num_layers=46,
         moe_router_topk=8,
@@ -181,6 +182,20 @@ async def test_standard_post_maps_strict_499_to_generation_abort(monkeypatch, fu
 
 
 @pytest.mark.asyncio
+async def test_standard_generation_assigns_unique_rids_and_keeps_explicit_ids(monkeypatch):
+    post = AsyncMock(return_value={"meta_info": {}})
+    monkeypatch.setattr(sglang_rollout, "post", post)
+    state = SimpleNamespace(abort_event=asyncio.Event())
+    for payload in ({}, {}, {"rid": "caller-supplied"}):
+        await _post_generation(_router_args(), state, "http://test/generate", payload, None, evaluation=False)
+
+    first, second, explicit = (call.args[1]["rid"] for call in post.await_args_list)
+    assert isinstance(first, str) and first
+    assert isinstance(second, str) and second != first
+    assert explicit == "caller-supplied"
+
+
+@pytest.mark.asyncio
 async def test_eval_delegate_skips_reference_capture_and_keeps_sglang_499_visible(monkeypatch):
     from relax.distributed.replay_manager.config import ReplayConfig
     from relax.distributed.replay_manager.core import ReplayManager
@@ -219,7 +234,7 @@ async def test_eval_delegate_skips_reference_capture_and_keeps_sglang_499_visibl
             state, args, Sample(prompt="x"), {"max_new_tokens": 1}, evaluation=True
         )
     payload = post.await_args.args[1]
-    assert "rid" not in payload and "return_routed_experts" not in payload
+    assert payload["rid"] and "return_routed_experts" not in payload
     assert exc_info.value is error
 
 
@@ -298,10 +313,11 @@ async def test_router_no_workers_waits_once_then_retries(monkeypatch, lost_repla
     )
 
     assert result == {"meta_info": {}}
+    assert len(calls) == 2
     if lost_replay_close:
-        assert len(calls) == 2 and calls[0]["rid"] != calls[1]["rid"]
+        assert calls[0]["rid"] == payload["rid"] != calls[1]["rid"]
     else:
-        assert calls == [payload, payload]
+        assert calls[0]["rid"] == calls[1]["rid"]
 
 
 @pytest.mark.asyncio
@@ -964,3 +980,51 @@ async def test_eval_keeps_original_complete_prompt_groups(monkeypatch, group_rm,
     assert out["group_size"] == 2
     assert out["num_prompts"] == 2 and out["num_valid_prompts"] == 1
     assert compute_pass_rate(out["rewards"], out["group_size"]) == {"pass@1": 0.5, "pass@2": 1.0}
+
+
+@pytest.mark.asyncio
+async def test_standard_generation_retry_preserves_parent_and_routing(monkeypatch, tmp_path):
+    from rl_lens import tracing as sdk_tracing
+
+    from relax.utils import tracing as tracing
+
+    monkeypatch.setenv("RL_LENS_ENABLED", "true")
+    monkeypatch.setenv("RL_LENS_EXPORTER", "file")
+    monkeypatch.setenv("RL_LENS_RUN_ID", "retry-parent")
+    monkeypatch.setenv("OTEL_EXPORTER_FILE_DIR", str(tmp_path))
+    monkeypatch.setattr(sdk_tracing, "_TRACER_PID", None)
+    monkeypatch.delenv("OTEL_SDK_DISABLED", raising=False)
+    args = _router_args(fully_async=True)
+    parent = tracing.stage("rl.rollout.sample")
+    calls = []
+
+    async def post(url, payload, headers=None, **kwargs):
+        calls.append(dict(headers))
+        if len(calls) == 1:
+            raise _status_error(503, body={"error": {"code": "no_available_workers"}})
+        return {"ok": True}
+
+    async def timeout(*args, **kwargs):
+        args[0].close()
+        raise asyncio.TimeoutError
+
+    monkeypatch.setattr(sglang_rollout, "post", post)
+    monkeypatch.setattr(sglang_rollout.asyncio, "wait_for", timeout)
+    try:
+        with parent as span:
+            assert await _post_generation(
+                args,
+                SimpleNamespace(abort_event=asyncio.Event()),
+                "http://test/generate",
+                {},
+                {"X-SMG-Routing-Key": "group"},
+                False,
+            ) == {"ok": True}
+        assert tracing.inject_context() is None
+        assert len(calls) == 2 and calls[0] == calls[1]
+        context = span.context()
+        assert calls[0]["traceparent"] == f"00-{context['trace_id']}-{context['span_id']}-{context['trace_flags']:02x}"
+        assert calls[0]["X-SMG-Routing-Key"] == "group"
+    finally:
+        if sdk_tracing._TRACER_PROVIDER is not None:
+            sdk_tracing._TRACER_PROVIDER.shutdown()

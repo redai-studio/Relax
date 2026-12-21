@@ -13,12 +13,14 @@ from tensordict import TensorDict
 from relax.algorithms.advantages import compute_advantages_and_returns
 from relax.components.base import Base
 from relax.components.recovery import RecoveryGate
+from relax.utils import tracing
 from relax.utils.async_utils import run as run_
 from relax.utils.opd.opd_utils import (
     apply_opd_to_advantages,
     consume_opd_advantage_data,
 )
 from relax.utils.tq.lifecycle import attach_tq_client
+from relax.utils.tracing.advantage import record_cpu_advantage_results
 from relax.utils.training.ppo_utils import compute_approx_kl
 
 
@@ -50,7 +52,20 @@ class Advantages(Base):
         # compute; running them inline blocks the event loop for the full tq
         # wait (20s+ under data imbalance), starving Serve's event-loop health
         # probe and triggering a false-positive "event loop unresponsive" kill.
-        await asyncio.to_thread(self._run_blocking)
+        try:
+            await asyncio.to_thread(self._run_blocking)
+        except Exception as exc:
+            message = f"Advantage computation failed at step {self.step}: {type(exc).__name__}: {exc}"
+            self._logger.exception(message)
+            try:
+                await asyncio.wait_for(self.healthy.report_error.remote(self.role, message), timeout=30)
+            except Exception as report_error:
+                self._logger.exception("Failed to report advantage computation failure")
+                raise exc from report_error
+            if getattr(self.config, "use_health_check", False):
+                # The write may have committed. Wait for Controller to cancel this replica during recovery.
+                await asyncio.Future()
+            raise
 
     def _advantage_fields(self) -> list[str]:
         fields = ["tokens", "total_lengths", "response_lengths", "loss_masks", "rollout_log_probs", "rewards"]
@@ -59,6 +74,10 @@ class Advantages(Base):
         if self.config.kl_coef != 0 or self.config.use_kl_loss:
             fields.append("ref_log_probs")
         consume_opd_advantage_data(fields, self.config)
+        if tracing.enabled():
+            fields.append(
+                "sample_export_ids" if getattr(self.config, "use_agentic_rollout", False) else "sample_indices"
+            )
         return fields
 
     def _run_blocking(self) -> None:
@@ -66,26 +85,19 @@ class Advantages(Base):
             partition_id=f"train_{self.step}", task_name="compute_advantages_and_returns"
         )
         fields = self._advantage_fields()
-        try:
-            while self.step < self.config.num_rollout:
-                step = self._recovery.admit(self.step, self.data_system_client, fields)
-                if step is None:
-                    break
-                self.step = step
-                try:
-                    self._compute_partition(step, fields)
-                    self.step = step + 1
-                except Exception as exc:
-                    self._recovery.fail(exc)
-                    raise
-                finally:
-                    self._recovery.leave()
-        except Exception as e:
-            error_msg = f"Advantage computation failed at step {self.step}: {type(e).__name__}: {str(e)}"
-            self._logger.exception(error_msg)
-            self.healthy.report_error.remote("advantage", error_msg)
-            if self._recovery.state is not None or not getattr(self.config, "use_health_check", False):
+        while self.step < self.config.num_rollout:
+            step = self._recovery.admit(self.step, self.data_system_client, fields)
+            if step is None:
+                break
+            self.step = step
+            try:
+                self._compute_partition(step, fields)
+                self.step = step + 1
+            except Exception as exc:
+                self._recovery.fail(exc)
                 raise
+            finally:
+                self._recovery.leave()
 
     def _compute_partition(self, step: int, fields: list[str]) -> None:
         self._logger.info(f"Getting rollout_id: {step} data for compute advantages and returns.")
@@ -119,7 +131,11 @@ class Advantages(Base):
                 time.sleep(0.05)
                 continue
             rollout_data = run_(self.data_system_client.async_get_data(batch_meta))
-            advantages_and_returns = self.compute_advantages_and_returns(rollout_data)
+            with tracing.stages.advantage_compute(step=step, estimator=self.config.advantage_estimator) as span:
+                advantages_and_returns = self.compute_advantages_and_returns(rollout_data)
+                span.freeze_end()
+                if tracing.enabled() and advantages_and_returns is not None:
+                    record_cpu_advantage_results(span, rollout_data, advantages_and_returns)
             advantages_and_returns = TensorDict(advantages_and_returns, batch_size=[len(batch_meta.samples)])
             # Actor can delete the partition as soon as the final advantages become readable.
             partition_drained = getattr(self.config, "fully_async", False) and run_(

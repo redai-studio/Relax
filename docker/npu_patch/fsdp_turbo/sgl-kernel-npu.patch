@@ -1,0 +1,260 @@
+# Base: sgl-kernel-npu 2415c348f5b1dbbd603acc07a42e19c150e2175b (PR #1076
+# head, per the benchmark/qwen38_flash_next repro README; the A3 GBSA
+# operators now ride the ops_transformer profile's sgl_ops_transformer_qsa
+# additional build, and grouped matmul moved to torch.ops.npu, so the
+# old optional ops_transformer_gmm93 profile is gone from this base).
+# The torch_memory_saver entrypoint fix keeps **kwargs passthrough
+# for torch.npu.graph and empty_cache after pool release. The entrypoint.py
+# blob is unchanged from the af22f59 base, so the delta ports as-is.
+# PR #1163 (upstream merge 4ae013d7) is folded in on the same base:
+# cann_mem_create now aligns sizes to the CANN allocation granularity
+# (2 MiB on Ascend HBM) before aclrtMallocPhysical/aclrtReserveMemAddress/
+# aclrtMapMem and returns the aligned size, so small unaligned allocations
+# (NPU graph regions) no longer abort with ACL_ERROR_RT_DRV_INTERNAL_ERROR
+# (507899); resume() writes the aligned size back into the allocation
+# metadata; pause/resume gain TMS_DEBUG_STATS statistics; cuda_graph
+# exposes auto_dispatch_capture. Its entrypoint.py hunks are merged with
+# the **kwargs hunks above (auto_dispatch_capture before **kwargs).
+# SGL_KERNEL_NPU_SKIP_STANDARD_OPP=1 keeps the bundled standard vendor out of
+# training workers using the CANN Indexer V2 ABI.
+# Apply from the repository root with git apply -p1.
+diff --git a/contrib/torch_memory_saver/csrc/core.cpp b/contrib/torch_memory_saver/csrc/core.cpp
+index 4551b8d..c0adf46 100644
+--- a/contrib/torch_memory_saver/csrc/core.cpp
++++ b/contrib/torch_memory_saver/csrc/core.cpp
+@@ -1,6 +1,8 @@
+ #include "core.h"
+ #include "api_forwarder.h"
+ #include "utils.h"
++#include <map>
++#include <string>
+ 
+ TorchMemorySaver::TorchMemorySaver() {}
+ 
+@@ -13,15 +15,15 @@ aclError TorchMemorySaver::malloc(void **ptr, int device, size_t size,
+                                   const std::string &tag,
+                                   const bool enable_cpu_backup) {
+   aclrtDrvMemHandle allocHandle;
+-  CANNUtils::cann_mem_create(&allocHandle, size, device);
+-  int ret = aclrtReserveMemAddress(ptr, size, 0, nullptr, 0);
++  size_t alloc_size = CANNUtils::cann_mem_create(&allocHandle, size, device);
++  int ret = aclrtReserveMemAddress(ptr, alloc_size, 0, nullptr, 0);
+   SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtReserveMemAddress failed");
+-  ret = aclrtMapMem(*ptr, size, 0, allocHandle, 0);
++  ret = aclrtMapMem(*ptr, alloc_size, 0, allocHandle, 0);
+   SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtMapMem failed");
+   {
+     const std::lock_guard<std::mutex> lock(allocator_metadata_mutex_);
+     allocation_metadata_.emplace(
+-        *ptr, AllocationMetadata{size, device, allocHandle, tag,
++        *ptr, AllocationMetadata{alloc_size, device, allocHandle, tag,
+                                  enable_cpu_backup, nullptr});
+   }
+ #ifdef TMS_DEBUG_LOG
+@@ -70,6 +72,9 @@ aclError TorchMemorySaver::free(void *ptr) {
+ 
+ void TorchMemorySaver::pause(const std::string &tag) {
+   const std::lock_guard<std::mutex> lock(allocator_metadata_mutex_);
++  const bool debug_stats = get_bool_env_var("TMS_DEBUG_STATS");
++  size_t matched_count = 0;
++  size_t matched_bytes = 0;
+   for (auto it = allocation_metadata_.begin(); it != allocation_metadata_.end();
+        ++it) {
+     void *ptr = it->first;
+@@ -77,6 +82,10 @@ void TorchMemorySaver::pause(const std::string &tag) {
+     if (!tag.empty() && metadata.tag != tag) {
+       continue;
+     }
++    if (debug_stats) {
++      ++matched_count;
++      matched_bytes += metadata.size;
++    }
+ 
+     if (metadata.enable_cpu_backup) {
+       if (nullptr == metadata.cpu_backup) {
+@@ -103,10 +112,37 @@ void TorchMemorySaver::pause(const std::string &tag) {
+ 
+ #endif
+   }
++  if (debug_stats) {
++    std::map<std::string, std::pair<size_t, size_t>> per_tag;
++    size_t total_count = 0;
++    size_t total_bytes = 0;
++    for (auto it = allocation_metadata_.begin();
++         it != allocation_metadata_.end(); ++it) {
++      const AllocationMetadata &m = it->second;
++      ++total_count;
++      total_bytes += m.size;
++      auto &entry = per_tag[m.tag];
++      ++entry.first;
++      entry.second += m.size;
++    }
++    std::cerr << "[torch_memory_saver.cpp] pause tag='" << tag
++              << "' matched_count=" << matched_count
++              << " matched_bytes=" << matched_bytes
++              << " total_count=" << total_count
++              << " total_bytes=" << total_bytes << std::endl;
++    for (const auto &kv : per_tag) {
++      std::cerr << "[torch_memory_saver.cpp]   tag='" << kv.first
++                << "' count=" << kv.second.first
++                << " bytes=" << kv.second.second << std::endl;
++    }
++  }
+ }
+ 
+ void TorchMemorySaver::resume(const std::string &tag) {
+   const std::lock_guard<std::mutex> lock(allocator_metadata_mutex_);
++  const bool debug_stats = get_bool_env_var("TMS_DEBUG_STATS");
++  size_t matched_count = 0;
++  size_t matched_bytes = 0;
+ 
+   for (auto it = allocation_metadata_.begin(); it != allocation_metadata_.end();
+        ++it) {
+@@ -116,9 +152,14 @@ void TorchMemorySaver::resume(const std::string &tag) {
+     if (!tag.empty() && metadata.tag != tag) {
+       continue;
+     }
++    if (debug_stats) {
++      ++matched_count;
++      matched_bytes += metadata.size;
++    }
+ 
+     aclrtDrvMemHandle newAllocHandle;
+-    CANNUtils::cann_mem_create(&newAllocHandle, metadata.size, metadata.device);
++    metadata.size = CANNUtils::cann_mem_create(&newAllocHandle, metadata.size,
++                                               metadata.device);
+ 
+     aclrtMapMem(ptr, metadata.size, 0, newAllocHandle, 0);
+ 
+@@ -144,4 +185,9 @@ void TorchMemorySaver::resume(const std::string &tag) {
+ 
+     metadata.allocHandle = newAllocHandle;
+   }
++  if (debug_stats) {
++    std::cerr << "[torch_memory_saver.cpp] resume tag='" << tag
++              << "' matched_count=" << matched_count
++              << " matched_bytes=" << matched_bytes << std::endl;
++  }
+ }
+diff --git a/contrib/torch_memory_saver/csrc/utils.h b/contrib/torch_memory_saver/csrc/utils.h
+index 980273f..9bcc11a 100644
+--- a/contrib/torch_memory_saver/csrc/utils.h
++++ b/contrib/torch_memory_saver/csrc/utils.h
+@@ -24,8 +24,8 @@
+   } while (false)
+ 
+ namespace CANNUtils {
+-static void cann_mem_create(aclrtDrvMemHandle *alloc_handle, size_t size,
+-                            int device) {
++static size_t cann_mem_create(aclrtDrvMemHandle *alloc_handle, size_t size,
++                              int device) {
+   aclrtPhysicalMemProp prop = {};
+   prop.allocationType = ACL_MEM_ALLOCATION_TYPE_PINNED;
+   prop.location.type = ACL_MEM_LOCATION_TYPE_DEVICE;
+@@ -33,8 +33,28 @@ static void cann_mem_create(aclrtDrvMemHandle *alloc_handle, size_t size,
+   prop.memAttr = ACL_HBM_MEM_HUGE;
+   prop.reserve = 0;
+   prop.handleType = ACL_MEM_HANDLE_TYPE_NONE;
+-  aclError ret = aclrtMallocPhysical(alloc_handle, size, &prop, 0);
++
++  // aclrtMallocPhysical / aclrtReserveMemAddress / aclrtMapMem all require
++  // sizes aligned to the allocation granularity (2 MiB on Ascend HBM).
++  // Small allocations (e.g. 32 B) otherwise fail with
++  // ACL_ERROR_RT_DRV_INTERNAL_ERROR (507899).
++  size_t granularity = 0;
++  aclError gran_ret = aclrtMemGetAllocationGranularity(
++      &prop, ACL_RT_MEM_ALLOC_GRANULARITY_MINIMUM, &granularity);
++  if (gran_ret != ACL_SUCCESS || granularity == 0) {
++    granularity = 2 * 1024 * 1024;
++  }
++  size_t aligned_size = ((size + granularity - 1) / granularity) * granularity;
++
++  aclError ret = aclrtMallocPhysical(alloc_handle, aligned_size, &prop, 0);
++  if (ret != ACL_SUCCESS) {
++    std::cerr << "[torch_memory_saver.cpp] aclrtMallocPhysical failed"
++              << " ret=" << ret << " size=" << size
++              << " aligned_size=" << aligned_size << " device=" << device
++              << " granularity=" << granularity << std::endl;
++  }
+   SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtMallocPhysical failed");
++  return aligned_size;
+ }
+ 
+ static int cann_ctx_get_device() {
+diff --git a/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py b/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py
+index b14c561..5ddb9a9 100644
+--- a/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py
++++ b/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py
+@@ -36,6 +36,8 @@ class TorchMemorySaver:
+         capture_error_mode="global",
+         tag: str = _TAG_DEFAULT,
+         enable_cpu_backup: bool = False,
++        auto_dispatch_capture: bool = False,
++        **kwargs,
+     ):
+         """Similar to `torch.cuda.graph`, but ensures memory in it to be pauseable."""
+         self._ensure_initialized()
+@@ -46,6 +48,8 @@ class TorchMemorySaver:
+             capture_error_mode=capture_error_mode,
+             tag=tag,
+             enable_cpu_backup=enable_cpu_backup,
++            auto_dispatch_capture=auto_dispatch_capture,
++            **kwargs
+         ):
+             yield
+ 
+@@ -115,12 +119,19 @@ class _TorchMemorySaverImpl:
+         capture_error_mode,
+         tag: str,
+         enable_cpu_backup: bool,
++        auto_dispatch_capture: bool = False,
++        **kwargs,
+     ):
+         assert (
+             self._hook_mode == "preload"
+         ), "Only hook_mode=preload supports pauseable CUDA Graph currently"
+         with torch.npu.graph(
+-            cuda_graph, pool=pool, stream=stream, capture_error_mode=capture_error_mode
++            cuda_graph,
++            pool=pool,
++            stream=stream,
++            capture_error_mode=capture_error_mode,
++            auto_dispatch_capture=auto_dispatch_capture,
++            **kwargs,
+         ):
+             with self._with_region_config(tag=tag, enable_cpu_backup=enable_cpu_backup):
+                 yield
+@@ -159,6 +170,7 @@ class _TorchMemorySaverImpl:
+             # only be released after the memory region is resumed and empty_cache() is invoked.
+             torch_npu._C._npu_releasePool(torch.npu.current_device(), pool.id)
+             del pool
++            torch.npu.empty_cache()
+         finally:
+             self._binary_wrapper.cdll.tms_set_interesting_region(True)
+ 
+diff --git a/python/sgl_kernel_npu/sgl_kernel_npu/__init__.py b/python/sgl_kernel_npu/sgl_kernel_npu/__init__.py
+index 01d497f..92ca05a 100644
+--- a/python/sgl_kernel_npu/sgl_kernel_npu/__init__.py
++++ b/python/sgl_kernel_npu/sgl_kernel_npu/__init__.py
+@@ -22,8 +22,12 @@ if (pathlib.Path(__file__).parent / "_cann").is_dir():
+                 "The wheel is missing its CANN library: {}".format(_cann_library)
+             )
+         _vendors.append(str(_cann_vendor))
++    _standard_vendor = "vendor_sgl_ops_transformer_transformer"
++    _skip_standard_vendor = os.environ.get("SGL_KERNEL_NPU_SKIP_STANDARD_OPP") == "1"
+     for _dependency in _manifest.get("third_party", []):
+         _name = _dependency["vendor_directory"]
++        if _skip_standard_vendor and _name == _standard_vendor:
++            continue
+         if pathlib.Path(_name).name != _name or _name in (".", ".."):
+             raise RuntimeError("Invalid bundled vendor name: " + _name)
+         _vendor = _cann_vendor.parent / _name
+@@ -31,6 +35,8 @@ if (pathlib.Path(__file__).parent / "_cann").is_dir():
+             raise RuntimeError("Missing bundled third-party vendor: " + str(_vendor))
+         _vendors.append(str(_vendor))
+     _opp_paths = os.environ.get("ASCEND_CUSTOM_OPP_PATH", "").split(os.pathsep)
++    if _skip_standard_vendor:
++        _opp_paths = [path for path in _opp_paths if pathlib.Path(path).name != _standard_vendor]
+     os.environ["ASCEND_CUSTOM_OPP_PATH"] = os.pathsep.join(
+         list(dict.fromkeys(_vendors + [path for path in _opp_paths if path]))
+     )

@@ -82,12 +82,8 @@ RUN pip install triton-ascend==3.2.1 --extra-index-url=https://triton-ascend.osi
     cd /root && rm -rf /root/pytorch
 RUN pip_install() { pip install "$@" || pip install --index-url https://pypi.org/simple "$@"; }; \
     pip_install tensordict==0.10.0 pyvers==0.1.0 --no-deps
-RUN git clone https://github.com/redai-studio/TransferQueue.git /root/TransferQueue && \
-    cd /root/TransferQueue && \
-    git checkout 9784ad0d8a5f0db93ff8326379ab2a6d06e640a0 && \
-    pip install /root/TransferQueue --no-deps --no-build-isolation && \
-    cd /root && \
-    rm -rf /root/TransferQueue
+RUN pip install --no-cache-dir --no-deps --force-reinstall --no-build-isolation \
+    "transferqueue @ git+https://github.com/redai-studio/TransferQueue.git@806f2167578cc4572df631bcc77a1c3b50bfc9d9"
 
 # Install the MindSpeed/Megatron stack.
 RUN git clone https://gitcode.com/ascend/MindSpeed.git /root/MindSpeed && \

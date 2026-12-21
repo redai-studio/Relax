@@ -17,7 +17,6 @@ from omegaconf import OmegaConf
 from ray import serve
 from ray.util.placement_group import remove_placement_group
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy, PlacementGroupSchedulingStrategy
-from transfer_queue import SeqlenBalancedSampler
 
 from relax import utils as relax_utils
 from relax.agentic.session.service import (
@@ -27,7 +26,11 @@ from relax.agentic.session.service import (
 from relax.algorithms import algorithm_needs_critic
 from relax.backends.fsdp_turbo.checkpoint_publication import checkpoint_saving_enabled
 from relax.components.recovery import InferenceRecoveryState, inference_recovery_enabled
-from relax.core.node_group_affinity import require_control_plane_resource, with_control_plane_affinity
+from relax.core.node_group_affinity import (
+    elastic_rollout_enabled,
+    require_control_plane_resource,
+    with_control_plane_affinity,
+)
 from relax.core.optional_roles import GENRM_ROLE, register_extra_roles
 from relax.core.registry import ALGOS, ROLES, process_role
 from relax.core.service import Service, create_placement_group
@@ -218,6 +221,7 @@ class Controller:
         config.inference_recovery = False
         self.serve_dict = {}
         self._teacher_manager = None
+        self._judge_weight_state = None
         # Initialize health management system
         self.runtime_env = {} if runtime_env is None else runtime_env
         self._health_check_enabled = getattr(config, "use_health_check", False)
@@ -273,6 +277,11 @@ class Controller:
         self._sft_line_offsets_cache = resolve_sft_num_rollout(self.config)
 
         try:
+            if state_name := getattr(config, "_genrm_rollout_state_name", None):
+                from relax.distributed.ray.judge_weight_state import create_judge_weight_state
+
+                self._judge_weight_state = create_judge_weight_state(state_name)
+                ray.get(self._judge_weight_state.begin_update.remote(), timeout=config.rollout_http_timeout)
             # Agentic shards and data-source actors may read model metadata as
             # soon as they are created, before service prefetch begins.
             self._remove_stale_model_caches_before_startup()
@@ -444,11 +453,10 @@ class Controller:
                     global_batch_size=self.config.global_batch_size,
                 )
             else:
-                sampler = SeqlenBalancedSampler(
-                    n_samples_per_prompt=self.config.n_samples_per_prompt,
-                    dp_size=dp_size,
-                )
-            logger.info(f"Using SeqlenBalancedSampler with dp_size={dp_size}")
+                from relax.utils.data.sft_dp_balance import build_sft_sampler
+
+                sampler = build_sft_sampler(self.config, dp_size)
+            logger.info(f"Using {type(sampler).__name__} with dp_size={dp_size}")
         elif getattr(self.config, "balance_data", False):
             sampler = IdentityWindowSampler(dp_size=dp_size, placement="balanced")
             logger.info(f"Using IdentityWindowSampler with balanced row placement, dp_size={dp_size}")
@@ -1196,13 +1204,15 @@ class Controller:
 
         cluster_resources = ray.cluster_resources()
         accel_resource = device_utils.get_ray_accelerator_name()
+        if accel_resource == "CPU":
+            accel_resource = "GPU"
         total_available = int(cluster_resources.get(accel_resource, 0))
 
         logger.info(
             f"Resource validation: required GPUs={total_required}, cluster GPUs={total_available}, colocate={colocate}"
         )
 
-        if total_required > total_available:
+        if total_required > total_available and not elastic_rollout_enabled(self.config):
             role_details = ", ".join(f"{role}={num_gpus}" for role, _, num_gpus, _ in roles_to_create)
             raise RuntimeError(
                 f"Insufficient GPU resources: {total_required} GPUs required but only "
@@ -1301,9 +1311,12 @@ class Controller:
         if teacher_pg is not None:
             shared_pg = teacher_pg
         elif actor_rollout_colocate and not self.config.hybrid:
+            from relax.distributed.ray.placement_group import ELASTIC_PLACEMENT_TIMEOUT_S
+
             shared_pg = create_placement_group(
                 num_gpus=self.config.resource[ROLES.actor][1],
                 node_group_affinity=self.config.enable_affinity,
+                timeout=ELASTIC_PLACEMENT_TIMEOUT_S if elastic_rollout_enabled(self.config) else None,
             )
         else:
             shared_pg = None
@@ -1425,6 +1438,9 @@ class Controller:
 
         step = run(self._prepare_inference_recovery(role, state, deadline))
         self._check_inference_recovery(state)
+        if str(role) == "rollout" and (judge_state := getattr(self, "_judge_weight_state", None)) is not None:
+            # A new router may be reachable before the replacement receives weights.
+            ray.get(judge_state.begin_update.remote(), timeout=max(0, deadline - time.monotonic()))
         # Cancellation of the waiter must not detach an untracked rebuild thread.
         self.serve_dict[role].rebuild_for_recovery(lambda: self._check_inference_recovery(state))
         self._check_inference_recovery(state)
@@ -1692,6 +1708,9 @@ class Controller:
             # weights have been synchronized. Remove source weight shards
             # before any service starts its training/rollout loop.
             if not resume_existing:
+                from relax.utils import tracing
+
+                tracing.record_job_setup(self.config)
                 self._cleanup_s3_model_weights_after_init()
 
             task_refs = []
@@ -1966,9 +1985,8 @@ class Controller:
     def _restart_serve(self, role: str, worker: threading.Thread | None = None) -> None:
         """Restart a service after it becomes unhealthy.
 
-        Global restart (full Controller re-initialization from zero) is triggered when:
-        - role is "actor" (actor is the core training service), OR
-        - restart_count >= 3 for any role (too many restarts, need a clean slate)
+        Rebuild all services when they must restore shared state together,
+        or when a role reaches three restarts.
 
         For other cases, delegates to Service.restart() for in-place restart.
 
@@ -2008,6 +2026,7 @@ class Controller:
             ROLES.actor_fwd,
             ROLES.critic,
             ROLES.reference,
+            ROLES.advantages,  # An unacknowledged TQ write may already be readable by the Actor.
             GENRM_ROLE,
         }
         global_restart = role in full_rewire_roles or restart_count >= 3
@@ -2018,9 +2037,6 @@ class Controller:
                 role, self._restart_mode, self.config, self.serve_dict
             )
         if global_restart:
-            # Perform full Controller re-initialization from zero when:
-            # 1. Actor fails (core training service, all other services depend on it)
-            # 2. Any service has been restarted >= 3 times (system is unstable)
             reason = (
                 f"{role} requires cross-service rewiring"
                 if role in full_rewire_roles
@@ -2283,6 +2299,11 @@ class Controller:
 
                 fence_checkpoint_publishers(config.save)
             recovery_load_path(config)
+
+            # Serve serializes config during initialization. The old Ray job no longer owns any references.
+            from relax.backends.sglang.admin_auth import refresh_rollout_admin_key
+
+            refresh_rollout_admin_key(config)
             self.__init__(config, runtime_env, fault_events=self._fault_events, fault_recovery=self._fault_recovery)
             self._fault_rebuild_ready = self._fault_recovery
             if self._fault_events is not None:

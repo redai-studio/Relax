@@ -9,7 +9,7 @@
 #     bash scripts/entrypoint/ray-job.sh \
 #       examples/claude_code_harbor/scripts/run-qwen38-flash-next-192xgpu-8p8d-async-muon-sc.sh
 #
-# Defaults: 64 prompt groups x 8 Sessions = 512 logical samples per update.
+# The selected trial determines prompt groups, Sessions per group and update size.
 # L3 is disabled by default. Enable it explicitly with ENABLE_MOONCAKE_L3=1
 # and MOONCAKE_L3_CONFIG=/path/to/mooncake-store.json.
 # Context length comes from the existing Harbor config.yaml (131072 tokens).
@@ -45,7 +45,8 @@ NUM_ROLLOUT SAVE_INTERVAL MAX_ACTOR_CKPT_TO_KEEP MAX_OUTPUT_TOKENS
 ENABLE_MOONCAKE_L3
 """.split())
 raw = config["env"]
-missing, unknown = required - raw.keys(), raw.keys() - required - {"MOONCAKE_L3_CONFIG"}
+optional_integers = {"AGENTIC_SESSION_SHARD_COUNT"}
+missing, unknown = required - raw.keys(), raw.keys() - required - optional_integers - {"MOONCAKE_L3_CONFIG"}
 if missing or unknown:
     raise SystemExit(f"Trial YAML keys: missing={sorted(missing)}, unsupported={sorted(unknown)}")
 values = {}
@@ -59,7 +60,9 @@ for key, value in raw.items():
     else:
         raise SystemExit(f"Trial YAML env.{key} must be a finite scalar")
     values[key] = value
-for key in required - {"SGLANG_CONFIG"}:
+for key in (required | optional_integers) - {"SGLANG_CONFIG"}:
+    if key not in values:
+        continue
     value = values[key]
     if re.fullmatch(r"[0-9]+", value) is None or int(value) > 2147483647:
         raise SystemExit(f"{key} must be a nonnegative integer <= 2147483647")
@@ -97,6 +100,8 @@ for key, value in values.items():
     print(f"export {key}={shlex.quote(value)}")
 PY
 )"
+# Optional recipe values must also come only from YAML, never inherited shell state.
+unset AGENTIC_SESSION_SHARD_COUNT
 eval "${RECIPE_ENV}"
 
 export RAY_NO_WAIT="${RAY_NO_WAIT-}"
@@ -297,6 +302,7 @@ ROLLOUT_ARGS=(
     --rollout-max-context-len "${MAX_CONTEXT_TOKENS}"
     --balance-data
     --skip-eval-before-train
+    --use-fault-tolerance
 )
 
 AGENTIC_ARGS=(
@@ -323,6 +329,9 @@ AGENTIC_ARGS=(
     "HARBOR_SESSION_CAPACITY_PER_NODE=${HARBOR_SESSION_CAPACITY_PER_NODE}"
     "HARBOR_SESSION_POOL_SCOPE=${SUBMISSION_ID}"
 )
+if [[ -n "${AGENTIC_SESSION_SHARD_COUNT:-}" ]]; then
+    AGENTIC_ARGS+=(--agentic-session-shard-count "${AGENTIC_SESSION_SHARD_COUNT}")
+fi
 
 SCORE_CENTERING_ARGS=(
     --advantage-estimator score_centering
@@ -413,8 +422,7 @@ SGLANG_ARGS=(
     --sglang-config "${SGLANG_CONFIG}"
     --sglang-served-model-name relax_model
     --sglang-load-format dummy
-    --sglang-enable-dp-attention
-    --sglang-dp-size 2
+    --sglang-attn-dp-size 2
     --sglang-ep-size 8
     --sglang-kv-cache-dtype fp8_e4m3
     --sglang-mem-fraction-static 0.78

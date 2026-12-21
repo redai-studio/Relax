@@ -47,6 +47,9 @@ def manager_pool(sglang_cuda: None) -> Iterator[tuple[Any, Any]]:
     pool = MmItemMemoryPool(8 * 1024**2, 3600, 0, 1, max_inflight_slices=8)
     manager = TokenizerManager.__new__(TokenizerManager)
     manager.mm_processor = SimpleNamespace(cudaipc_mmfeature_pool=pool)
+    manager.server_args = SimpleNamespace(base_gpu_id=0)
+    manager.init_positional_embeds_transport()
+    manager.canary_info_hook = None
     manager.rid_to_state = {}
     manager.encoder_dispatch_ready = {}
     manager._lora_draining_requests = {}

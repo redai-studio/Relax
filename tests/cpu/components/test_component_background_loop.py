@@ -4,6 +4,7 @@ import asyncio
 import importlib
 import threading
 from argparse import Namespace
+from inspect import unwrap
 from unittest.mock import AsyncMock, Mock, call
 
 import pytest
@@ -210,7 +211,7 @@ async def test_reference_forward_run_keeps_reference_task_and_heartbeat(componen
 async def test_component_constructor_initializes_shared_runner(component, monkeypatch):
     # Serve ingress serializes the class; its functions can own copied globals.
     # Patch the bindings the deployed constructor actually resolves.
-    namespace = type(component).__init__.__globals__
+    namespace = unwrap(type(component).__init__).__globals__
     train_group = Mock()
     train_group.init_and_wait.return_value = [0]
     monkeypatch.setitem(namespace, "allocate_train_group", Mock(return_value=train_group))
