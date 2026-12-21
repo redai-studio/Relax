@@ -1463,7 +1463,7 @@ index 75602c090e..6b207cdea9 100644
      def check_weights(self, recv_req: CheckWeightsReqInput):
          try:
 diff --git a/python/sglang/srt/managers/tokenizer_manager.py b/python/sglang/srt/managers/tokenizer_manager.py
-index bae4a98..f94b8bd 100644
+index bae4a98..655918a 100644
 --- a/python/sglang/srt/managers/tokenizer_manager.py
 +++ b/python/sglang/srt/managers/tokenizer_manager.py
 @@ -1116,6 +1116,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
@@ -1495,8 +1495,7 @@ index bae4a98..f94b8bd 100644
 +            return
 +
 +        # Relax sends a decimal group_index, or a session ID for other traffic.
-+        headers = getattr(request, "headers", None)
-+        key = headers.get("x-smg-routing-key") if headers is not None else None
++        key = request.headers.get("x-smg-routing-key")
 +        if not (
 +            isinstance(key, str)
 +            and 1 <= len(key) <= 20
@@ -1510,6 +1509,7 @@ index bae4a98..f94b8bd 100644
 +            parallel.dp_size != 1
 +            or parallel.attn_dp_size <= 1
 +            or parallel.elastic_ep_initial_size is not None
++            or get_exec().moe.elastic_ep_backend is not None
 +            or self.elastic_worker_count != parallel.attn_dp_size
 +        ):
 +            return
