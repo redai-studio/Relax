@@ -2084,6 +2084,57 @@ diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py b/fsdp_
 
 
  def _bsnd_kv_slice(kv, start, end):
+@@ -488,7 +503,7 @@
+     batch, length, _ = hidden_states.shape
+     size, rank = dist.get_world_size(group), dist.get_rank(group)
+     start, total = rank * length, size * length
+-    compress_kv, index_k, topk_idxs, candidates, indexer_inputs = (
++    compress_kv, index_k, topk_idxs, candidates, indexer_inputs, selection = (
+         state if state is not None else ContextParallelAttentionState()
+     )
+     rope_head_dim = attention.rope_head_dim
+@@ -506,19 +521,28 @@
+     if attention.compress_ratio:
+         latent = attention.compressor(hidden_states, 0) if attention.is_kv_source else None
+         if attention.is_index_source:
+-            topk_idxs, index_k, candidates, indexer_inputs = _indexer_forward(
+-                attention.indexer,
+-                hidden_states,
+-                query_latent,
+-                latent,
+-                attention.freqs_cis,
+-                start,
+-                total,
+-                group,
+-                index_k,
+-                candidates,
+-                **({"attention_mask": attention_mask} if attention.indexer.use_fused_lightning_indexer else {}),
+-            )
++            if selection is not None and selection.selected is not None:
++                topk_idxs, index_k, candidates = selection.selected
++                indexer_inputs = None
++            else:
++                # Without an auxiliary loss, only integer positions reach attention.
++                with torch.set_grad_enabled(selection is None and torch.is_grad_enabled()):
++                    topk_idxs, index_k, candidates, indexer_inputs = _indexer_forward(
++                        attention.indexer,
++                        hidden_states,
++                        query_latent,
++                        latent,
++                        attention.freqs_cis,
++                        start,
++                        total,
++                        group,
++                        index_k,
++                        candidates,
++                        **({"attention_mask": attention_mask} if attention.indexer.use_fused_lightning_indexer else {}),
++                    )
++                if selection is not None:
++                    selection.selected = (topk_idxs, index_k, candidates)
++                    indexer_inputs = None
+         if latent is not None:
+             # Index K was computed from the unrotated latent above. Clone before
+             # RoPE so autograd's saved indexer input is never modified in place.
 diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/engram/host_offload_engram.py b/fsdp_turbo/models/deepseek/deepseek_v41/engram/host_offload_engram.py
 --- a/fsdp_turbo/models/deepseek/deepseek_v41/engram/host_offload_engram.py
 +++ b/fsdp_turbo/models/deepseek/deepseek_v41/engram/host_offload_engram.py
@@ -2103,6 +2154,63 @@ diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/engram/host_offload_engram.
          )
          return fetched.reshape(*indices.shape, self.embedding_dim)
 
+diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/model.py b/fsdp_turbo/models/deepseek/deepseek_v41/model.py
+--- a/fsdp_turbo/models/deepseek/deepseek_v41/model.py
++++ b/fsdp_turbo/models/deepseek/deepseek_v41/model.py
+@@ -75,6 +75,7 @@
+ from .model_args import ModelArgs as ModelArgs
+ from .runtime import (
+     ContextParallelAttentionState,
++    _IndexerReplay,
+     SharedAttentionRuntime as SharedAttentionRuntime,
+     shared_attn as shared_attn,
+ )
+@@ -261,6 +262,16 @@
+             # not their output.
+             if layer_id in self.target_layer_ids:
+                 main_hiddens.append(h.mean(dim=2))
++            # Each live forward needs a separate cache across block recomputation.
++            if (
++                cp_group is not None
++                and self.training
++                and torch.is_grad_enabled()
++                and layer.attn.is_index_source
++                and not layer.attn.indexer_loss_coeff
++                and not layer.attn.indexer.use_fused_lightning_indexer
++            ):
++                cp_state = cp_state._replace(selection=_IndexerReplay())
+             layer_output = layer(
+                 h,
+                 start_pos,
+diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/runtime.py b/fsdp_turbo/models/deepseek/deepseek_v41/runtime.py
+--- a/fsdp_turbo/models/deepseek/deepseek_v41/runtime.py
++++ b/fsdp_turbo/models/deepseek/deepseek_v41/runtime.py
+@@ -25,6 +25,17 @@
+ from typing import NamedTuple
+
+
++class _IndexerReplay:
++    """Hold discrete CP selections for the lifetime of a single checkpointed block."""
++
++    __slots__ = ("selected",)
++
++    def __init__(self) -> None:
++        self.selected: tuple[
++            torch.Tensor, torch.Tensor, torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None
++        ] | None = None
++
++
+ class ContextParallelAttentionState(NamedTuple):
+     """Pass cross-layer CP tensors explicitly across activation-checkpoint boundaries.
+
+@@ -37,6 +48,7 @@
+     topk_idxs: torch.Tensor | None = None
+     candidates: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None = None
+     indexer_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
++    selection: _IndexerReplay | None = None
+
+
+ _SLOTS = (
 diff --git a/fsdp_turbo/ops/cpu/sparse_attention.py b/fsdp_turbo/ops/cpu/sparse_attention.py
 --- a/fsdp_turbo/ops/cpu/sparse_attention.py
 +++ b/fsdp_turbo/ops/cpu/sparse_attention.py
