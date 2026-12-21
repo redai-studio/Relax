@@ -1,7 +1,7 @@
 ---
 description: Ray orchestration & service deployment expert. Fire when working on
-  Ray Serve deployment, placement groups, service lifecycle, rollout engine 
-  management, health monitoring, or troubleshooting job launch and GPU 
+  Ray Serve deployment, placement groups, service lifecycle, rollout engine
+  management, health monitoring, or troubleshooting job launch and GPU
   allocation issues.
 mode: subagent
 temperature: 0.1
