@@ -7,7 +7,7 @@
 # the matching Megatron patch and DeepEP. Submit from the same CUDA 13 image
 # as the workers. Its Linux Ray CLI uses shlex.join to quote the pipeline '|'
 # separators. Ray 2.55.1 uses Windows quoting and breaks this argument.
-# Set ULTRAEP=1 with the UltraEP extension installed to balance experts within each NVLink domain.
+# Use the -ultraep.sh recipe for dynamic expert balancing within each NVLink domain.
 # Reuse EXP_NAME to resume from a native checkpoint. Use a new name for a new run.
 #   MODEL_DIR=/shared/hf DATA_DIR=/shared/data SAVE_DIR=/shared/output \
 #     RAY_JOBS_ADDRESS=http://ray-head:8265 \
@@ -70,11 +70,9 @@ TRAIN_ENV_VARS=$(cat <<EOF
     "RELAX_GLM53_DSA_CUDNN_BWD": "${RELAX_GLM53_DSA_CUDNN_BWD:-1}",
     "RELAX_GLM53_KDA_OVERLAP": "${RELAX_GLM53_KDA_OVERLAP:-1}",
     "RELAX_GLM53_ATTENTION_REUSE": "${RELAX_GLM53_ATTENTION_REUSE:-1}",
-    "RELAX_GLM53_MHC_POST": "${RELAX_GLM53_MHC_POST:-1}",
-    "RELAX_GLM53_MHC_PROJECTION": "${RELAX_GLM53_MHC_PROJECTION:-1}",
+    "RELAX_GLM53_MHC": "${RELAX_GLM53_MHC:-1}",
     "RELAX_GLM53_SHARED_WEIGHT_GATHER": "${RELAX_GLM53_SHARED_WEIGHT_GATHER:-1}",
     "RELAX_GLM53_COMBINE_REUSE": "${RELAX_GLM53_COMBINE_REUSE:-1}",
-    "RELAX_GLM53_SKIP_REPLAY_FC2": "${RELAX_GLM53_SKIP_REPLAY_FC2:-${RELAX_GLM53_COMBINE_REUSE:-1}}",
     "RELAX_GLM53_P2P_SHAPES": "${RELAX_GLM53_P2P_SHAPES-plan}",
     "RELAX_GLM53_RETAIN_PP_OUTPUTS": "${RELAX_GLM53_RETAIN_PP_OUTPUTS:-1}",
     "RELAX_GLM53_ULTRAEP_WEIGHT_REUSE": "${RELAX_GLM53_ULTRAEP_WEIGHT_REUSE:-${ULTRAEP:-0}}",

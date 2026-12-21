@@ -13858,7 +13858,7 @@ diff --git a/megatron/core/transformer/hyper_connection.py b/megatron/core/trans
              self._h_aggregate_into_op = native_h_aggregate_into
              self._h_post_bda_op = native_h_post_bda
 +            if (
-+                getattr(config, "_relax_mhc_post", False)
++                getattr(config, "_relax_mhc", False)
 +                and config.bf16
 +                and config.mhc_keep_mappings_in_fp32
 +                and self.n == 4
@@ -13867,7 +13867,7 @@ diff --git a/megatron/core/transformer/hyper_connection.py b/megatron/core/trans
 +                from megatron.core.fusions.fused_mhc_kernels import fused_h_post_bda
 +
 +                self._h_post_bda_op = partial(fused_h_post_bda, backend="triton")
-+            if getattr(config, "_relax_mhc_projection", False):
++            if getattr(config, "_relax_mhc", False):
 +                # Replay consumes the saved projection instead of checkpointing its FP32 input.
 +                self._proj_rms_op = partial(native_proj_rms, eps_inside_sqrt=True)
 +                self._checkpoint_proj = False
@@ -14411,7 +14411,7 @@ index 94956f7..362d8b6 100644
 +                from megatron.core.transformer.moe.fused_a2a import with_checkpoint_combine
 +
 +                cf = with_checkpoint_combine(cf)
-+            if getattr(self.config, "_relax_mhc_projection", False):
++            if getattr(self.config, "_relax_mhc", False):
 +                from megatron.core.transformer.hyper_connection import with_mhc_projection_cache
 +
 +                cf = with_mhc_projection_cache(cf)
@@ -14547,7 +14547,7 @@ diff --git a/megatron/core/transformer/moe/experts.py b/megatron/core/transforme
          # offload group must not hold such a tensor. The commit still happens after fc2 (below).
 -        output, output_bias = apply_module(self.linear_fc2)(bias_act_output, tokens_per_expert)
 +        scope = None
-+        if getattr(self.config, "_relax_skip_replay_fc2", False) and bias_act_output.numel():
++        if getattr(self.config, "_relax_combine_reuse", False) and bias_act_output.numel():
 +            from megatron.core.transformer.moe.fused_a2a import _combine_scope
 +
 +            scope = _combine_scope.get()
@@ -14595,7 +14595,7 @@ diff --git a/megatron/core/transformer/moe/token_dispatcher.py b/megatron/core/t
          return hidden_states, permuted_probs
 
      def get_restored_hidden_states_by_experts(self, hidden_states: torch.Tensor) -> torch.Tensor:
-+        if getattr(self.config, "_relax_skip_replay_fc2", False) and hidden_states.numel():
++        if getattr(self.config, "_relax_combine_reuse", False) and hidden_states.numel():
 +            from megatron.core.transformer.moe.fused_a2a import _combine_scope
 +
 +            scope = _combine_scope.get()

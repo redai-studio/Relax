@@ -55,11 +55,9 @@ def _configure_sft_optimizations(provider: Any, args: Namespace) -> None:
     provider._relax_dsa_cudnn_bwd = Envs.RELAX_GLM53_DSA_CUDNN_BWD
     provider._relax_kda_overlap = Envs.RELAX_GLM53_KDA_OVERLAP
     provider._relax_attention_reuse = Envs.RELAX_GLM53_ATTENTION_REUSE
-    provider._relax_mhc_post = Envs.RELAX_GLM53_MHC_POST
-    provider._relax_mhc_projection = Envs.RELAX_GLM53_MHC_PROJECTION
+    provider._relax_mhc = Envs.RELAX_GLM53_MHC
     provider._relax_shared_weight_gather = Envs.RELAX_GLM53_SHARED_WEIGHT_GATHER
     provider._relax_combine_reuse = Envs.RELAX_GLM53_COMBINE_REUSE
-    provider._relax_skip_replay_fc2 = Envs.RELAX_GLM53_SKIP_REPLAY_FC2
     provider._relax_p2p_shapes = Envs.RELAX_GLM53_P2P_SHAPES
     provider._relax_pipeline_adam = Envs.RELAX_GLM53_PIPELINE_ADAM
     provider._relax_ultraep_weight_reuse = Envs.RELAX_GLM53_ULTRAEP_WEIGHT_REUSE
@@ -72,7 +70,7 @@ def _configure_sft_optimizations(provider: Any, args: Namespace) -> None:
         or provider._relax_shared_weight_gather
         or provider._relax_kda_overlap
         or provider._relax_attention_reuse
-        or provider._relax_skip_replay_fc2
+        or provider._relax_combine_reuse
     ):
         if args.lora_rank or args.use_megatron_fsdp or args.use_torch_fsdp2:
             raise ValueError("GLM Flash fused projections require local DDP weights without LoRA or FSDP")
@@ -90,7 +88,7 @@ def _configure_sft_optimizations(provider: Any, args: Namespace) -> None:
     if (
         provider._relax_attention_reuse
         or provider._relax_dsa_cudnn_bwd
-        or provider._relax_mhc_projection
+        or provider._relax_mhc
         or provider._relax_combine_reuse
         or provider._relax_pipeline_adam
     ):
@@ -106,15 +104,14 @@ def _configure_sft_optimizations(provider: Any, args: Namespace) -> None:
     if provider._relax_combine_reuse:
         if args.moe_token_dispatcher_type != "flex" or args.moe_flex_dispatcher_backend != "deepep":
             raise ValueError("GLM Flash combine reuse requires the DeepEP flex dispatcher")
-    if provider._relax_skip_replay_fc2:
-        if not provider._relax_combine_reuse or not args.moe_grouped_gemm or not args.moe_permute_fusion:
-            raise ValueError("GLM Flash FC2 replay requires combine reuse, grouped GEMM and fused permutation")
+        if not args.moe_grouped_gemm or not args.moe_permute_fusion:
+            raise ValueError("GLM Flash combine reuse requires grouped GEMM and fused permutation")
         if (
             args.moe_use_grouped_tensor
             or args.moe_virtual_expert_load_balance
             or provider.expert_tensor_parallel_size != 1
         ):
-            raise ValueError("GLM Flash FC2 replay requires standard TE grouped experts with ETP1")
+            raise ValueError("GLM Flash combine reuse requires standard TE grouped experts with ETP1")
 
 
 def supplement_draft_weights(
