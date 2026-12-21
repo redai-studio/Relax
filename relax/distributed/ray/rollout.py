@@ -1681,12 +1681,14 @@ class RolloutManager(ReloadableMixin):
         for group in server.engine_groups:
             if not group.is_scaled_out or group.pg is None:
                 continue
-            for index, engine in enumerate(group.engines):
+            for slot, engine in enumerate(group.all_engines):
                 if engine is None or _read_local_actor_state(engine, self._engine_actor_states)[0] != "DEAD":
                     continue
                 group.eviction_requested = True
                 group.lifecycle_status = EngineGroupLifecycle.DRAINING
-                group.cleanup_confirmed_dead_engine(index, engine)
+                # Every node is required for inference, but only node 0 owns a Router entry.
+                if slot % group.nodes_per_engine == 0:
+                    group.cleanup_confirmed_dead_engine(slot // group.nodes_per_engine, engine)
 
     @ray.method(concurrency_group="scale_in")
     def acknowledge_colocate_group_removed(self, group_name: str) -> None:
@@ -4902,6 +4904,9 @@ class RolloutManager(ReloadableMixin):
                     if record is not None and record.actor_confirmed_dead:
                         record.dcs_unregistered = True
                         group.all_engines[slot] = None
+                    for i, worker in self._get_live_engine_actors(group, node0_idx):
+                        if i != slot and _read_local_actor_state(worker, self._engine_actor_states)[0] == "DEAD":
+                            group.all_engines[i] = None
 
         unregistered_engine_infos, router_failed = await self._drain_engines(
             engine_infos,
@@ -5317,8 +5322,7 @@ class RolloutManager(ReloadableMixin):
                             ):
                                 evicted_engine_infos.append((server_name, group, node0_idx))
                                 handled.add((id(group), node0_idx))
-                                continue
-                        if engine is None:
+                        if engine is None or (id(group), node0_idx) in handled:
                             continue
                         try:
                             pending.append(

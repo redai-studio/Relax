@@ -1118,3 +1118,39 @@ def test_colocate_full_retires_dead_receiver_before_next_update(pool, monkeypatc
     snapshot, _ = manager.acquire_colocate_full(source)
     assert [receiver[0] for receiver in snapshot["receivers"]] == [baseline.engines[0], survivor]
     assert snapshot["group_name"] != previous["group_name"]
+
+
+def test_colocate_full_retires_replica_when_non_primary_node_dies(pool, monkeypatch):
+    from ray.core.generated.gcs_pb2 import ActorTableData
+
+    from relax.distributed.ray import rollout
+
+    manager, server, baseline = pool
+    primary, worker = make_mock_engine(), make_mock_engine()
+    group = make_engine_group(
+        args=manager.args,
+        engines=[primary, worker],
+        num_gpus_per_engine=2 * manager.args.num_gpus_per_node,
+        is_scaled_out=True,
+        rank_offset=1,
+    )
+    group.pg = (object(), [0, 1], [0, 0])
+    server.engine_groups.append(group)
+    primary.shutdown.options.return_value.remote.return_value = AwaitableValue(None)
+    monkeypatch.setattr(rollout.ray, "kill", Mock())
+    remove_pg = Mock()
+    monkeypatch.setattr(rollout.ray.util, "remove_placement_group", remove_pg)
+    source = object()
+    previous, _ = manager.acquire_colocate_full(source)
+    manager.release_colocate_full()
+
+    worker._get_local_state.return_value = ActorTableData.ActorState.DEAD
+    assert manager.acquire_colocate_full(source) == (None, previous["group_name"])
+    manager.acknowledge_colocate_group_removed(previous["group_name"])
+    manager._check_and_handle_evictions()
+
+    primary.unregister_from_router.remote.assert_called_once()
+    primary.shutdown.options.return_value.remote.assert_called_once()
+    worker.shutdown.options.assert_not_called()
+    remove_pg.assert_called_once_with(group.pg[0])
+    assert server.engine_groups == [baseline]
