@@ -28,6 +28,11 @@ def validate_mm_embedding_replay_args(args: Any, *, is_offline: bool) -> None:
         validate_mm_model_config(config, stage=stage, allow_extended_models=allow_extended)
     except ValueError as err:
         unsupported.append(str(err))
+    if stage == MMReplayStage.PRE_PROJECTOR:
+        unsupported.append(
+            "online SGLang->Megatron rollout replay currently requires frozen projection/merger "
+            "(POST_PROJECTOR); trainable-projector PRE_PROJECTOR caching is not yet wired into mm_megatron"
+        )
     asynchronous = args.fully_async or args.hybrid
     if is_offline or args.train_backend != "megatron" or not (args.colocate or asynchronous):
         unsupported.append("requires online Megatron training")

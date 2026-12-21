@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Scoped cache keys, model profile registry, and pre-projector cache for MM replay (V4 P1-G).
+"""Scoped cache keys, model profile registry, and pre-projector cache for MM
+replay (V4 P1-G).
 
 Extends Relax's existing frozen visual-embedding replay (`mm_embedding.py`) to:
 1. Centralize supported visual-encoder profiles (Qwen3.5/3.8, Qwen3-VL, Qwen3-Omni,
@@ -131,16 +132,21 @@ def get_mm_model_profile(model_type: str | None) -> MMReplayModelProfile | None:
     return _REGISTERED_PROFILES.get(model_type)
 
 
-def supported_mm_embedding_widths() -> frozenset[int]:
+def supported_mm_embedding_widths(*, stage: MMReplayStage | None = None) -> frozenset[int]:
+    """Return registered visual embedding widths, optionally filtered by
+    stage."""
     widths: set[int] = set()
     for profile in _REGISTERED_PROFILES.values():
-        widths.update(profile.post_projector_widths)
-        widths.update(profile.pre_projector_widths)
+        if stage is None or stage == MMReplayStage.POST_PROJECTOR:
+            widths.update(profile.post_projector_widths)
+        if stage is None or stage == MMReplayStage.PRE_PROJECTOR:
+            widths.update(profile.pre_projector_widths)
     return frozenset(widths)
 
 
 def resolve_mm_replay_stage(args: Any) -> MMReplayStage:
-    """Resolve caching stage from freeze flags and trainable-projector opt-in."""
+    """Resolve caching stage from freeze flags and trainable-projector opt-
+    in."""
     freeze_vision = bool(getattr(args, "freeze_vision_model", False))
     freeze_proj = bool(getattr(args, "freeze_vision_projection", False))
     allow_trainable_proj = bool(getattr(args, "mm_replay_allow_trainable_projector", False))
@@ -203,7 +209,8 @@ def validate_mm_model_config(
 
 @dataclass(frozen=True)
 class MMCacheKeySpec:
-    """Full provenance specification for a reusable frozen-vision feature entry."""
+    """Full provenance specification for a reusable frozen-vision feature
+    entry."""
 
     media_hash: str
     modality: str
@@ -231,7 +238,8 @@ class MMCacheKeySpec:
 
 
 def build_scoped_media_key(spec: MMCacheKeySpec) -> str:
-    """Derive a deterministic 64-hex scoped key compatible with MM replay envelopes.
+    """Derive a deterministic 64-hex scoped key compatible with MM replay
+    envelopes.
 
     Rejects inputs with non-deterministic stochastic augmentation so stale or
     mismatched visual features are never reused.
@@ -264,7 +272,8 @@ class _CacheRecord:
 
 
 class PreProjectorEmbeddingCache:
-    """Lease-safe, byte-bounded LRU cache for frozen-ViT pre-projector features.
+    """Lease-safe, byte-bounded LRU cache for frozen-ViT pre-projector
+    features.
 
     - Isolates namespaces (e.g., ``actor`` vs ``ref``) via scoped keys.
     - Never evicts entries that still have active leases.

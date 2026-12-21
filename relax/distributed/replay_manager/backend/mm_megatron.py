@@ -15,6 +15,7 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
+from ..mm_cache_policy import MMReplayStage, supported_mm_embedding_widths
 from ..ref_data import ReplayRef, validate_mm_envelope
 
 
@@ -63,8 +64,9 @@ def install_vision_replay(model: Any) -> None:
     config = getattr(model, "vision_transformer_config", None)
     if config is None or getattr(config, "deepstack_visual_indexes", None):
         raise ValueError("Qwen3.8 MM replay requires a vision config without DeepStack outputs")
-    if model.config.hidden_size not in (2048, 2560) or model.config.context_parallel_size != 1:
-        raise ValueError("MM replay requires supported visual width (2048 or 2560) and CP1")
+    supported_widths = supported_mm_embedding_widths(stage=MMReplayStage.POST_PROJECTOR)
+    if model.config.hidden_size not in supported_widths or model.config.context_parallel_size != 1:
+        raise ValueError(f"MM replay requires supported visual width {sorted(supported_widths)} and CP1")
 
     import importlib
 
@@ -126,7 +128,7 @@ def replay_layout(
     if (
         replay.embeddings.ndim != 2
         or replay.embeddings.shape[0] != rows
-        or replay.embeddings.shape[1] not in (2048, 2560)
+        or replay.embeddings.shape[1] not in supported_mm_embedding_widths(stage=MMReplayStage.POST_PROJECTOR)
         or replay.embeddings.dtype != torch.bfloat16
     ):
         raise ValueError("Replay embedding shape/dtype does not match the visual grid")

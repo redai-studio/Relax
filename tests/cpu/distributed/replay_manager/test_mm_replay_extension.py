@@ -120,8 +120,10 @@ class TestMMReplayExtension(unittest.TestCase):
                 pre_projector_widths=(1408,),
             )
         )
-        self.assertIn(3072, supported_mm_embedding_widths())
-        self.assertIn(1408, supported_mm_embedding_widths())
+        self.assertIn(3072, supported_mm_embedding_widths(stage=MMReplayStage.POST_PROJECTOR))
+        self.assertNotIn(1408, supported_mm_embedding_widths(stage=MMReplayStage.POST_PROJECTOR))
+        self.assertIn(1408, supported_mm_embedding_widths(stage=MMReplayStage.PRE_PROJECTOR))
+        self.assertNotIn(3072, supported_mm_embedding_widths(stage=MMReplayStage.PRE_PROJECTOR))
 
     def test_scoped_media_key_isolates_namespaces_and_rejects_stochastic_aug(self) -> None:
         raw_hash = _sha256_hex("sample-image-bytes")
@@ -231,7 +233,7 @@ class TestMMReplayExtension(unittest.TestCase):
                 media_hash=_sha256_hex("qwen3-vl-img"),
                 modality="image",
                 grid=(1, 16, 16),
-                stage=MMReplayStage.PRE_PROJECTOR,
+                stage=MMReplayStage.POST_PROJECTOR,
                 namespace="actor",
             )
         )
@@ -251,7 +253,7 @@ class TestMMReplayExtension(unittest.TestCase):
                         "record": "b" * 32,
                         "rows": 64,
                         "layers": 1,
-                        "topk": 1280,
+                        "topk": 3584,
                         "codec": "bf16-raw-v1",
                         "tokens": scoped_key,
                         "chunk_rows": 64,
@@ -260,6 +262,10 @@ class TestMMReplayExtension(unittest.TestCase):
             ],
         }
         validate_mm_envelope(envelope)
+        # Pre-projector widths (e.g. 1280) must be rejected by POST_PROJECTOR wire validation.
+        envelope["media"][0]["ref"]["topk"] = 1280
+        with self.assertRaises(ValueError):
+            validate_mm_envelope(envelope)
 
 
 if __name__ == "__main__":
