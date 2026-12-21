@@ -22,8 +22,6 @@ _PROJECTIONS = ("in_proj", "out_proj", "linear_qkv", "linear_proj")
 
 
 def _validate(args: Namespace) -> None:
-    if args.qwen38_fp8_projections is not True:
-        raise ValueError("qwen38_fp8_projections must be a boolean")
     if (
         not args.bf16
         or not args.sequence_parallel

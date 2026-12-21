@@ -11,6 +11,7 @@ import torch
     reason="Requires one SM100 or SM103 GPU for mixed E5M2 and E4M3 Tensor Core operations",
 )
 def test_mok_hybrid_grouped_forward_and_gradients_with_empty_expert() -> None:
+    from relax.models.qwen3_8.fp8 import mok_cast, mok_fc1
     from relax.models.qwen3_8.fp8.mok_gemm import project, wgrad
 
     # A zero-length middle segment must skip an expert without shifting scales
@@ -44,6 +45,14 @@ def test_mok_hybrid_grouped_forward_and_gradients_with_empty_expert() -> None:
         torch.testing.assert_close(y[segment], expected.bfloat16(), rtol=0, atol=0)
         torch.testing.assert_close(dx[segment], d_input.bfloat16(), rtol=0, atol=0)
         torch.testing.assert_close(grads[i], d_weight + 1, rtol=0, atol=0)
+
+    # A non-power-of-two scale exercises BF16 rounding of gate/up before SwiGLU.
+    # Checkpoint forward and recomputation must feed identical E4M3 values and scales to FC2.
+    fc1_xs = xs * 0.7
+    hidden, inverse = mok_fc1.project(qx, fc1_xs, qw, ws, ends)
+    recomputed, scales = mok_cast.swiglu(project(qx, fc1_xs, qw, ws, ends), ends)
+    torch.testing.assert_close(hidden.view(torch.uint8), recomputed.view(torch.uint8), rtol=0, atol=0)
+    torch.testing.assert_close(inverse, scales, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(

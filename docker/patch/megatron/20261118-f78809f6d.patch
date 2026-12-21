@@ -13172,7 +13172,7 @@ index 7e7b58c..c999430 100644
 # END cu13
 # BEGIN blackwell
 diff --git a/megatron/core/transformer/moe/megakernel/mok/backend.py b/megatron/core/transformer/moe/megakernel/mok/backend.py
-index 7dbc30b..980c0ea 100644
+index 7dbc30b..8dcd6a2 100644
 --- a/megatron/core/transformer/moe/megakernel/mok/backend.py
 +++ b/megatron/core/transformer/moe/megakernel/mok/backend.py
 @@ -10,12 +10,15 @@ from __future__ import annotations
@@ -13318,8 +13318,27 @@ index 7dbc30b..980c0ea 100644
          if self.native_single_grouped_weights:
              return (self.routed_fc2_weight,)
          return tuple(getattr(self, name) for name in self._routed_fc2_parameter_names)
-@@ -163,10 +210,37 @@ class MoKMegakernel(MegakernelBackend):
+@@ -161,12 +208,43 @@ class MoKMegakernel(MegakernelBackend):
+         """Return routed parameters tracked by the MOK autograd bridge."""
+         return self.routed_fc1_parameters + self.routed_fc2_parameters
 
++    def fsdp_main_grad_views(self) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
++        """Get the current FC1/FC2 accumulation buffers, including empty experts."""
++        params = self.autograd_routed_parameters
++        if not all(getattr(p, "__fsdp_param__", False) for p in params):
++            raise RuntimeError("MoK FSDP backward must run after the native backward all-gather")
++        grads = tuple(p.get_main_grad() for p in params)
++        if not all(
++            g.is_contiguous() and g.shape == p.shape and g.dtype in (torch.float32, torch.bfloat16)
++            for p, g in zip(params, grads, strict=True)
++        ):
++            raise RuntimeError("MoK FSDP expected contiguous, unsharded FP32 or BF16 gradient views")
++        # The split MoK backward accumulates. Fresh sharded communication buckets need overwrite.
++        scratch = [g for p, g in zip(params, grads, strict=True) if p.overwrite_main_grad]
++        if scratch:
++            torch._foreach_zero_(scratch)
++        return grads[:self.num_local_experts], grads[self.num_local_experts:]
++
      def main_grad_arguments(self):
          """Return MOK logical main grads and optional per-expert descriptors."""
 -        shared_fc1_grad = _main_grad_buffer(self.shared_fc1_weight)
@@ -13337,20 +13356,7 @@ index 7dbc30b..980c0ea 100644
 +            else None
 +        )
 +        if self.fsdp_bf16:
-+            params = self.autograd_routed_parameters
-+            if not all(getattr(p, "__fsdp_param__", False) for p in params):
-+                raise RuntimeError("MoK FSDP backward must run after the native backward all-gather")
-+            grads = [p.get_main_grad() for p in params]
-+            if not all(
-+                g.is_contiguous() and g.shape == p.shape and g.dtype in (torch.float32, torch.bfloat16)
-+                for p, g in zip(params, grads, strict=True)
-+            ):
-+                raise RuntimeError("MoK FSDP expected contiguous, unsharded FP32 or BF16 gradient views")
-+            # The split MoK backward accumulates. Fresh sharded communication buckets need overwrite.
-+            scratch = [g for p, g in zip(params, grads, strict=True) if p.overwrite_main_grad]
-+            if scratch:
-+                torch._foreach_zero_(scratch)
-+            fc1_main_grads, fc2_main_grads = grads[:self.num_local_experts], grads[self.num_local_experts:]
++            fc1_main_grads, fc2_main_grads = self.fsdp_main_grad_views()
 +        else:
 +            fc1_main_grads = tuple(_main_grad_buffer(param) for param in self.routed_fc1_parameters)
 +            fc2_main_grads = tuple(_main_grad_buffer(param) for param in self.routed_fc2_parameters)
@@ -13360,10 +13366,16 @@ index 7dbc30b..980c0ea 100644
          main_grads = (shared_fc1_grad, fc1_main_grads[0], shared_fc2_grad, fc2_main_grads[0])
          if self.native_single_grouped_weights:
              return main_grads, None
-@@ -238,6 +312,13 @@ class MoKMegakernel(MegakernelBackend):
+@@ -238,6 +316,19 @@ class MoKMegakernel(MegakernelBackend):
          # second optimizer parameter or checkpoint entry.
          self.register_parameter("shared_output_gate_weight", output_gate)
 
++    def train(self, mode: bool = True) -> MoKMegakernel:
++        if not mode and self._relax_routed_forward is not None:
++            # The optimizer has updated BF16 weights since the cached training casts.
++            self._routed_weight_view_cache = None
++        return super().train(mode)
++
 +    @torch.no_grad()
 +    def invalidate_storage_cache(self) -> None:
 +        """Discard address-dependent descriptors before native storage is offloaded."""
@@ -13374,7 +13386,7 @@ index 7dbc30b..980c0ea 100644
      @torch.no_grad()
      def quantized_routed_weights(self):
          """Alias native payloads and refresh the converted scales after parameter sync.
-@@ -249,6 +330,14 @@ class MoKMegakernel(MegakernelBackend):
+@@ -249,6 +340,14 @@ class MoKMegakernel(MegakernelBackend):
          Scale conversion still needs to run after each optimizer update, in place
          so descriptors keep their addresses. It does not requantize the weights.
          """
@@ -13389,7 +13401,7 @@ index 7dbc30b..980c0ea 100644
          needs_weight_view_update = self._routed_weight_view_cache is None or (
              self.use_mxfp8_weights and self.is_first_microbatch
          )
-@@ -258,14 +347,15 @@ class MoKMegakernel(MegakernelBackend):
+@@ -258,14 +357,15 @@ class MoKMegakernel(MegakernelBackend):
                  if self._routed_weight_view_cache is None
                  else self._routed_weight_view_cache
              )
@@ -13407,7 +13419,7 @@ index 7dbc30b..980c0ea 100644
                  rows=self.hidden_size,
                  columns=self.intermediate_size,
                  cached_view=cached_fc2,
-@@ -358,7 +448,7 @@ class MoKMegakernel(MegakernelBackend):
+@@ -358,7 +458,7 @@ class MoKMegakernel(MegakernelBackend):
      def forward(
          self, hidden_states: torch.Tensor, probs: torch.Tensor, routing_map: torch.Tensor
      ) -> torch.Tensor:
@@ -13416,7 +13428,7 @@ index 7dbc30b..980c0ea 100644
 
          Args:
              hidden_states: Input activations of shape ``[..., hidden_size]``.
-@@ -367,15 +457,38 @@ class MoKMegakernel(MegakernelBackend):
+@@ -367,15 +467,38 @@ class MoKMegakernel(MegakernelBackend):
 
          Returns:
              MoE output with the same shape as ``hidden_states``.
@@ -13455,7 +13467,7 @@ index 7dbc30b..980c0ea 100644
 
          output = _MoKAutograd.apply(
              self,
-@@ -387,4 +500,4 @@ class MoKMegakernel(MegakernelBackend):
+@@ -387,4 +510,4 @@ class MoKMegakernel(MegakernelBackend):
              self.shared_fc1_weight,
              self.shared_fc2_weight,
          )

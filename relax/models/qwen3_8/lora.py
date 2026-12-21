@@ -99,7 +99,8 @@ def validate_qwen38_lora(models: Sequence[torch.nn.Module], args: Namespace) -> 
     Called once after all VP chunks are built. World validation must not run in
     the provider, whose invocation count can differ between pipeline stages.
     """
-    if not any(hasattr(model, "_relax_qwen38_lora_targets") for model in models):
+    packed_fp8 = getattr(args, "qwen38_fp8_projections", False) and getattr(args, "lora_rank", 0) > 0
+    if not packed_fp8 and not any(hasattr(model, "_relax_qwen38_lora_targets") for model in models):
         return
 
     from megatron.bridge.peft.lora_layers import LinearAdapter
@@ -114,6 +115,11 @@ def validate_qwen38_lora(models: Sequence[torch.nn.Module], args: Namespace) -> 
     for model in models:
         errors.extend(getattr(model, "_relax_qwen38_lora_errors", ()))
         modules = dict(model.named_modules())
+        if packed_fp8:
+            # Check actual wrappers after scope and freeze filtering. LoRA adds in ordinary row order.
+            for name, wrapper in modules.items():
+                if getattr(getattr(wrapper, "to_wrap", None), "_q38_fp8_prefix", None) is not None:
+                    errors.append(f"{name}: LoRA cannot add to a packed FP8 projection")
         targets = getattr(model, "_relax_qwen38_lora_targets", ())
         for owner_name in dict.fromkeys(name.rpartition(".")[0] for name in targets):
             if isinstance(modules[owner_name], PerLayerEmbedding):
@@ -159,7 +165,7 @@ def validate_qwen38_lora(models: Sequence[torch.nn.Module], args: Namespace) -> 
         if not totals[target]:
             failures.append(f"{target}: no Qwen3.8 HC/PLE projection matched on any pipeline stage")
     if failures:
-        raise ValueError("Invalid Qwen3.8 HC/PLE LoRA: " + "; ".join(dict.fromkeys(failures)))
+        raise ValueError("Invalid Qwen3.8 LoRA: " + "; ".join(dict.fromkeys(failures)))
 
     # get_model has already moved parameters to their training device. Its
     # optional DDP initialization broadcast covers DP/CP, not TP copies of

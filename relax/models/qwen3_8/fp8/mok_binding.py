@@ -89,7 +89,7 @@ def configure_mok(model: Module, args: Namespace) -> None:
             raise ValueError("FP8 MoK requires hidden and expert widths divisible by 128")
         if module.swiglu_limit is not None or module.situ_beta is not None:
             raise ValueError("FP8 MoK only supports unclamped SwiGLU")
-        if not hasattr(module, "_relax_routed_forward"):
+        if not hasattr(module, "_relax_routed_forward") or not hasattr(module, "fsdp_main_grad_views"):
             raise RuntimeError("FP8 MoK requires the Relax Blackwell Megatron routed-forward patch on every worker")
         if module._relax_routed_forward is not None:
             raise RuntimeError(f"MoK already has a routed forward override at local layer {index}")

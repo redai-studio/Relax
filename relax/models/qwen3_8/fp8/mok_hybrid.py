@@ -120,24 +120,6 @@ def _fence(w: Any) -> None:
     barrier_all(w.barrier_buffer, w.barrier_buffer_ptrs, w.barrier_buffer_multicast_ptr, w.barrier_target)
 
 
-def _gradients(module: Any) -> tuple:
-    # MFSDP rematerializes these views before backward. The same expert can
-    # receive zero tokens, so even untouched overwrite buffers must be zero.
-    params = module.autograd_routed_parameters
-    if not all(getattr(p, "__fsdp_param__", False) for p in params):
-        raise RuntimeError("MoK backward must run after the MFSDP backward all-gather")
-    grads = tuple(p.get_main_grad() for p in params)
-    if any(
-        g.shape != p.shape or not g.is_contiguous() or g.dtype not in (torch.float32, torch.bfloat16)
-        for p, g in zip(params, grads, strict=True)
-    ):
-        raise RuntimeError("Expected contiguous full MFSDP gradient views")
-    fresh = [g for p, g in zip(params, grads, strict=True) if p.overwrite_main_grad]
-    if fresh:
-        torch._foreach_zero_(fresh)
-    return grads[: module.num_local_experts], grads[module.num_local_experts :]
-
-
 @triton.jit
 def _router_dot(Y, DY, Top, DP, H: tl.constexpr, TOPK: tl.constexpr, TILE: tl.constexpr):
     route = tl.program_id(0)
@@ -253,7 +235,7 @@ class RoutedHybrid(torch.autograd.Function):
             direct=module._hybrid_direct,
         )
         dh = mok_gemm.project(*qdy, *w2, ends, transposed=True)
-        dw1, dw2 = _gradients(module)
+        dw1, dw2 = module.fsdp_main_grad_views()
         mok_gemm.wgrad(*qdy, h, hs, ends, dw2)
         del qdy
         qgu = mok_cast.swiglu_backward(gu, dh, ends)

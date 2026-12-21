@@ -101,7 +101,24 @@ def _store_mxfp8_weights(module: torch.nn.Module) -> None:
 def configure_fp8(model: torch.nn.Module, args: Namespace) -> dict[str, str]:
     """Configure TE layers before DDP; optionally replace expert weight
     storage."""
-    if getattr(args, "qwen38_fp8_projections", False) is not False:
+    # Custom YAML fields bypass argparse. Reject ambiguous precision before the BF16 early return.
+    projections = getattr(args, "qwen38_fp8_projections", False)
+    mok = getattr(args, "qwen38_fp8_mok", False)
+    switches = ("qwen38_fp8_mok_direct", "qwen38_fp8_mok_fuse_fc1", "qwen38_fp8_mok_overlap_dx_dw")
+    for key in ("qwen38_fp8_projections", "qwen38_fp8_mok", *switches):
+        if not isinstance(getattr(args, key, False), bool):
+            raise ValueError(f"{key} must be a boolean")
+    if mok and not projections:
+        raise ValueError("qwen38_fp8_mok requires qwen38_fp8_projections")
+    if not mok and (
+        any(getattr(args, key, False) for key in switches)
+        or getattr(args, "qwen38_fp8_mok_transport", "bf16") != "bf16"
+    ):
+        raise ValueError("FP8 MoK transport and optimizations require qwen38_fp8_mok")
+    hook = "relax.models.qwen3_8.fp8.mok_hybrid.before_step"
+    if mok != (getattr(args, "custom_megatron_before_train_step_hook_path", None) == hook):
+        raise ValueError(f"Use {hook} as the training step hook exactly when qwen38_fp8_mok is enabled")
+    if projections:
         from .fp8.precision import configure_projections
 
         return configure_projections(model, args)
