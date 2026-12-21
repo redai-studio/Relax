@@ -91,6 +91,7 @@ def packed_assignments(
     cp: int,
     ratio: int,
     *,
+    identity_count: int | None = None,
     greedy: bool = False,
     sort_rounds: bool = True,
 ) -> tuple[list[list[int]], dict[int, dict]]:
@@ -98,7 +99,9 @@ def packed_assignments(
     assignments."""
     if dp_size <= 0 or ep_width <= 0 or dp_size % ep_width or mbs <= 0:
         raise ValueError("Invalid packed-round geometry")
-    if not lengths or (not greedy and len(lengths) % dp_size) or limit <= 0:
+    if identity_count is not None and len(lengths) != identity_count:
+        raise ValueError("Packed Turbo GRPO requires one physical row per sample identity")
+    if not lengths or len(lengths) % dp_size or limit <= 0:
         raise ValueError("Packed rounds require a complete positive global batch and token budget")
     sizes = {i: padded_length(length, cp, ratio) for i, length in lengths.items()}
     capacity = min(limit, max(sizes.values())) if cp > 1 else limit

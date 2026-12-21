@@ -780,7 +780,7 @@ def get_debug_data(
                     locations.append((len(shards), j))
                 shards.append(shard)
         assignments, updates = packed_assignments(
-            lengths, dp_size=dp_size, **rl_packing, greedy=True, sort_rounds=True
+            lengths, dp_size=dp_size, identity_count=batch_size * dp_size, **rl_packing, greedy=True, sort_rounds=True
         )
         ids = assignments[dp_rank]
         columns = set().union(*(shard.keys() for shard in shards))

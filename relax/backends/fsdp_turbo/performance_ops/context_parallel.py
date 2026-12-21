@@ -25,8 +25,9 @@ def conv_time_first(self, x, weight, bias, activation, cu_seqlens=None):
         "weight": weight.transpose(0, 1).contiguous(),
         "bias": bias,
         "activation": activation,
-        "cu_seqlens": cu_seqlens,
     }
+    if cu_seqlens is not None:
+        inputs["cu_seqlens"] = cu_seqlens
     if self.causal_conv1d_implementation == "triton_fp32":
         from fsdp_turbo.ops.triton.causal_conv1d import causal_conv1d_triton
 

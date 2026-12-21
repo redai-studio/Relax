@@ -34,6 +34,21 @@ def test_rank_order_and_padding_gradients(cp):
     torch.testing.assert_close(x.grad, 2 * x)
 
 
+def test_unpacked_triton_convolution_omits_segment_argument(monkeypatch):
+    from relax.backends.fsdp_turbo.performance_ops.context_parallel import conv_time_first
+
+    def triton(*, x, weight, bias, activation):
+        return x, None
+
+    monkeypatch.setitem(sys.modules, "fsdp_turbo.ops.causal_conv1d", SimpleNamespace(causal_conv1d=Mock()))
+    monkeypatch.setitem(
+        sys.modules, "fsdp_turbo.ops.triton.causal_conv1d", SimpleNamespace(causal_conv1d_triton=triton)
+    )
+    layer = SimpleNamespace(head_v_dim=2, causal_conv1d_implementation="triton_fp32")
+    x = torch.ones(1, 4, 2)
+    torch.testing.assert_close(conv_time_first(layer, x, torch.ones(2, 3), None, "silu"), x)
+
+
 def test_packed_gdn_replay(monkeypatch):
     ops = pytest.importorskip("fsdp_turbo.ops")
 

@@ -158,6 +158,18 @@ def test_general_mbs_checkpoint_rejects_changed_mbs():
         LengthSortedRoundSampler(4, 8, 2, 1).load_checkpoint(sampler.save_checkpoint())
 
 
+def test_cp_packing_caps_uniform_documents_at_single_document_peak():
+    from relax.utils.data.packed_length_rounds import PLAN_KEY, packed_assignments
+
+    lengths = dict.fromkeys(range(8), 4095)
+    _, metadata = packed_assignments(lengths, 2, 2, 1, 32768, 2, 4, greedy=True)
+    headers = [row[PLAN_KEY] for row in metadata.values() if "groups" in row[PLAN_KEY]]
+    assert len(headers) == 2
+    for header in headers:
+        assert header["capacity"] == 4096
+        assert [len(group) for group in header["groups"]] == [1] * 4
+
+
 def test_greedy_packing_keeps_membership_when_round_sort_changes():
     from relax.utils.data.packed_length_rounds import packed_assignments, packed_microbatches, restore_packed_plans
 

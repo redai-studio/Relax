@@ -78,6 +78,8 @@ Qwen4 Exp SFT 支持同时启用 MTP 和分块损失。GRPO 在 CP=1 时支持�
 
 `sft_length_sorted_rounds` 开启同步长度分轮，装包时可同时用 `sft_greedy_packing` 启用全局贪心分配。Qwen4 Exp RL 在具备 chunk loss 时，可通过 `use_packing` 启用按身份窗口生成的全局装包计划。响应 log-prob 按各自的文档边界计算。非 1.0 的 rollout temperature 依赖支持温度参数的 Turbo chunk-loss head。
 
+装包 GRPO 每个逻辑样本对应一行文本，每个 rollout 对应一个全局优化器批次。Ulysses CP 大于 1 时，SFT 和 GRPO 取 `max_tokens_per_gpu` 与本批次内最长文档经 CP 补齐后的长度两者中的较小值作为单包容量，控制装包后的序列长度不超过单文档峰值。因此，即使 token 预算较大，长度相近的文档也可能全部单独执行。
+
 SFT 和 GRPO 的单文档微批默认使用原生 chunk loss 前向。GRPO 在采集熵或回放路由的前向中，即使只有一篇文档也走装包路径。路由回放要求 `ulysses_parallel_size: 1`。含 PLE 的模型装包时需使用复制的词表，移除 `vp_plan` 并将 `vocab_parallel_size` 设为 1。多文档微批将 `gdn_implementation` 和 `causal_conv1d_implementation` 同时设为 `ascendc`，并设置 `skip_gdn_recompute: false` 后，GDN 按文档边界执行分段扫描。启用 `attention_implementation: ascendc_grouped`、`qsa_indexer_implementation: ascendc` 和 `skip_flash_attn_recompute: false` 可按文档边界批量执行 QSA。其他后端继续逐文档计算。使用配套的 Turbo chunk loss 输出头时，装包训练支持 MTP。
 
 全层 128-NPU SFT 脚本为 `scripts/training/sft/run-qwen3.8-flash-next-sft-fsdp-turbo-128xnpu.sh`，使用 `configs/turbo_config/qwen3_8_flash_next.yaml`。通过 `HF_CHECKPOINT` 指定模型目录、`DATA_DIR` 指定训练 parquet 所在目录；`LOAD_PATH` 用于续训，`SAVE_INTERVAL` 可覆盖默认的 5000 步保存间隔。始终开启 per-token loss。

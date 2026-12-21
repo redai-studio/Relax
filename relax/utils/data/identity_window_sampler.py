@@ -222,7 +222,12 @@ class IdentityWindowSampler(StreamingTokenBudgetSampler):
             from relax.utils.data.packed_length_rounds import packed_assignments
 
             rank_rows, updates = packed_assignments(
-                lengths, dp_size=self.dp_size, **packing, greedy=True, sort_rounds=True
+                lengths,
+                dp_size=self.dp_size,
+                identity_count=target_identity_count,
+                **packing,
+                greedy=True,
+                sort_rounds=True,
             )
             partition.set_custom_meta({i: {**custom_meta[i], **plan} for i, plan in updates.items()})
             self._packed_windows[(partition_id, task_name, batch_index)] = updates

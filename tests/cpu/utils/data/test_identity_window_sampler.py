@@ -27,14 +27,31 @@ class _Partition:
         return {index: self._custom_meta[index] for index in global_indexes}
 
 
+@pytest.mark.parametrize("rows,length", [(7, 10), (7, 15), (8, 2)])
+def test_turbo_packing_rejects_multirow_identities_before_placement(rows, length):
+    partition = _Partition(dict.fromkeys(range(rows), length))
+    for i in range(6, rows):
+        partition._custom_meta[i]["sample_index"] = 0
+    sampler = IdentityWindowSampler(dp_size=2, placement="sequential")
+    with pytest.raises(ValueError, match="one physical row per sample identity"):
+        sampler.sample(
+            list(range(rows)),
+            batch_size=3,
+            partition_id="p",
+            task_name="train",
+            batch_index=0,
+            partition=partition,
+            dp_rank=0,
+            rl_train_packing=dict(ep_width=2, mbs=1, limit=16, cp=1, ratio=4),
+        )
+
+
 def test_rl_train_packs_the_complete_identity_window_and_replays_metadata():
     from relax.utils.data.packed_length_rounds import PLAN_KEY, packed_microbatches, restore_packed_plans
 
-    lengths = dict(enumerate([15, 5, 4, 3, 2, 2, 1]))
+    lengths = dict(enumerate([15, 5, 4, 3, 2, 1]))
     partition = _Partition(lengths)
     partition.set_custom_meta = partition._custom_meta.update
-    # Six logical samples, seven physical rows. The first identity has two rows.
-    partition._custom_meta[6]["sample_index"] = 0
     sampler = IdentityWindowSampler(dp_size=2, placement="sequential")
     kwargs = dict(
         batch_size=3,
@@ -44,7 +61,7 @@ def test_rl_train_packs_the_complete_identity_window_and_replays_metadata():
         partition=partition,
         rl_train_packing=dict(ep_width=2, mbs=1, limit=16, cp=1, ratio=4),
     )
-    assert sampler.sample(list(range(6)), dp_rank=1, **kwargs) == ([], [])
+    assert sampler.sample(list(range(5)), dp_rank=1, **kwargs) == ([], [])
     plans = []
     for rank in (0, 1):
         ids, used = sampler.sample(list(lengths), dp_rank=rank, **kwargs)
@@ -67,7 +84,7 @@ def test_rl_train_packs_the_complete_identity_window_and_replays_metadata():
     assert all(PLAN_KEY in partition._custom_meta[i] for i in ids)
     # Other consumers still see the original sequential sampler.
     kwargs["task_name"] = "ref"
-    assert sampler.sample(list(lengths), dp_rank=0, **kwargs)[0] == [0, 6, 1, 2]
+    assert sampler.sample(list(lengths), dp_rank=0, **kwargs)[0] == [0, 1, 2]
 
 
 @pytest.mark.parametrize("first_rank", [0, 1])

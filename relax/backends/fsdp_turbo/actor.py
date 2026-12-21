@@ -369,7 +369,6 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             if data_rank == self._dp_rank:
                 self._same_data_group = group
                 self._same_data_ranks = ranks
-                self._same_data_ranks = ranks
 
     # ------------------------------------------------------------------
     # Data plane
@@ -553,10 +552,9 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                     int(self.turbo.config.distributed.ulysses_parallel_size),
                     int(self.turbo.model.config.text_config.indexer_compress_ratio),
                 )
-                if self._rl_train_packing is not None:
-                    if len(plans) != 1:
-                        raise ValueError("Turbo RL requires one optimizer batch per rollout")
-                elif local_batch_size is None and any(p["global_count"] != self.args.global_batch_size for p in plans):
+                if self._rl_train_packing is not None and len(plans) != 1:
+                    raise ValueError("Turbo RL requires one optimizer batch per rollout")
+                if local_batch_size is None and any(p["global_count"] != self.args.global_batch_size for p in plans):
                     raise ValueError("Packed plan does not match configured GBS")
             except Exception as exc:
                 error = str(exc)
@@ -683,9 +681,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 device,
             )
             if has_images:
-                if not self._use_document_packing:
-                    raise ValueError("fsdp_turbo image GRPO requires document packing")
-                self._validate_visual_microbatches(rollout_data, microbatches)
+                raise ValueError("fsdp_turbo supports text GRPO only; multimodal rollout payloads are unsupported")
         skip_optimizer_step = False
         if is_sft_mode(self.args):
             metrics, skip_optimizer_step = self._train_sft(
@@ -866,6 +862,10 @@ class FSDPTurboTrainRayActor(TrainRayActor):
     ) -> dict[str, float]:
         """Accumulate GRPO gradients and metrics for one optimizer batch."""
         metrics: dict[str, float] = defaultdict(float)
+        report_mtp = self._rl_train_packing is not None and self._mtp_loss_scaling
+        if report_mtp:
+            # Keep the reduction order identical even for empty responses.
+            metrics.update(mtp_numerator=0.0, mtp_denominator=0.0)
         if self._routing_replay is not None:
             self._routing_replay.clear()
         from relax.algorithms import get_algorithm
@@ -998,14 +998,6 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                     else:
                         weight = len(microbatch) / mean_step_samples
                     metrics[key] += value * weight
-        if self._rl_train_packing is not None and self._mtp_loss_scaling:
-            mtp = torch.tensor(
-                [metrics.pop("mtp_numerator", 0.0), metrics.pop("mtp_denominator", 0.0)],
-                dtype=torch.float32,
-                device=device,
-            )
-            dist.all_reduce(mtp, group=self.parallel_state.get_group("data"))
-            metrics["mtp_loss"] = float((mtp[0] / mtp[1].clamp_min(1)).item())
         # Global max keys and the max-over-microbatches p99 keys use MAX; the
         # rest are sums scaled by metric_scale and averaged over the data group.
         max_keys = [key for key in metrics if key.endswith(("_abs_max", "_abs_p99"))]
@@ -1024,6 +1016,11 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             )
             for key, value in zip(max_keys, reduced_max.tolist()):
                 metrics[key] = value
+        if report_mtp:
+            # Both sums share the same DP divisor, which cancels in the ratio.
+            numerator = metrics.pop("mtp_numerator")
+            denominator = metrics.pop("mtp_denominator")
+            metrics["mtp_loss"] = numerator / denominator if denominator > 0 else 0.0
         finalize_consistency_metrics(metrics)
         metrics.update(self._advantage_return_metrics(rollout_data, advantages, returns, device))
 
