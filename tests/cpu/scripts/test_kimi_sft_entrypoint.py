@@ -22,7 +22,10 @@ def launch(tmp_path):
     adapter = tmp_path / "fsdp_turbo/models/kimi/kimi_k31_pro/adapter.py"
     adapter.parent.mkdir(parents=True)
     adapter.touch()
-    for name in ("model.safetensors.index.json", "fsdp_turbo/fsdp_turbo_config.py", "train.jsonl", "config.yaml"):
+    config = Path("configs/turbo_config/kimi_k31_pro.yaml")
+    (tmp_path / config).parent.mkdir(parents=True)
+    shutil.copy(Path(__file__).resolve().parents[3] / config, tmp_path / config)
+    for name in ("model.safetensors.index.json", "fsdp_turbo/fsdp_turbo_config.py", "train.jsonl"):
         (tmp_path / name).touch()
 
     def run(**overrides):
@@ -30,7 +33,6 @@ def launch(tmp_path):
             PATH=os.environ["PATH"],
             HF_CHECKPOINT=str(tmp_path),
             FSDPTURBO_ROOT=str(tmp_path),
-            TURBO_CONFIG=str(tmp_path / "config.yaml"),
             DATA_PATH=str(tmp_path / "train.jsonl"),
             POD_NAME="head",
             MASTER_ADDR="head",

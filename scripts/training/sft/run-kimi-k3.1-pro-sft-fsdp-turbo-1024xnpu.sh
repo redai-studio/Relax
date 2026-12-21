@@ -7,7 +7,7 @@ set -eo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 RELAX_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
-TURBO_CONFIG="${TURBO_CONFIG:-$RELAX_ROOT/configs/turbo_config/kimi_k31_pro_1024xnpu.yaml}"
+TURBO_CONFIG="${TURBO_CONFIG:-$RELAX_ROOT/configs/turbo_config/kimi_k31_pro.yaml}"
 : "${HF_CHECKPOINT:?Set HF_CHECKPOINT to the full Kimi checkpoint}"
 : "${DATA_PATH:?Set DATA_PATH to an OpenSearch-VL JSONL or Parquet file}"
 

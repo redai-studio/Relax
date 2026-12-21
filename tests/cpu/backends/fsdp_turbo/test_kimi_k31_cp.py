@@ -145,7 +145,7 @@ def test_kimi_full_recipe() -> None:
     from relax.backends.fsdp_turbo.performance_config import PerformanceConfig
 
     folder = Path(__file__).resolve().parents[4] / "configs/turbo_config"
-    config = yaml.safe_load((folder / "kimi_k31_pro_1024xnpu.yaml").read_text())
+    config = yaml.safe_load((folder / "kimi_k31_pro.yaml").read_text())
     perf = PerformanceConfig.from_dict(config["relax_performance"])
     assert perf.kimi_pairwise_fsdp and perf.kimi_offload_expert_layers == 0
     assert config["optimizer"]["optimizer_type"] == "AdamWSwap"
