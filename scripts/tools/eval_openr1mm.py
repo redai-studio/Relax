@@ -41,9 +41,12 @@ _CHOICE_WIDTH = str.maketrans(
     "ＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴＵＶＷＸＹＺ（），：；／", "ABCDEFGHIJKLMNOPQRSTUVWXYZ(),:;/"
 )
 # Only a wrapped label is atomic. Keep markers inside other parentheses visible.
-_TOKEN = re.compile(r"\(\s*[A-Z]\s*项?\s*\)|(?i:and/or)|[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)*|答案|选项|或者|或是|以及|\S")
+_TOKEN = re.compile(
+    r"\(\s*[A-Z]\s*项?\s*\)|(?i:and/or)|\d+\.\d+|[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)*|答案|选项|或者|或是|以及|\S"
+)
 _MARKERS = {"answer", "option", "choice", "答案", "选项"}
 _JOINERS = {"and", "or", "and/or", "和", "或", "或者", "或是", "与", "及", "且", "以及", "、", "&", ";", "/"}
+_OPERATORS = {"+", "-", "*", "/", "^"}
 _SEPARATORS = _JOINERS | {",", ".", ":", "+", "("}
 _BOUNDARIES = _SEPARATORS | {"", ")", "。", "!", "！", "?", "？"}
 
@@ -60,30 +63,21 @@ def _choice_tokens(text: str) -> list[str]:
     """Normalize markers and suffixes once for all list positions."""
     tokens = [""]  # A leading label has no marker.
     openings: list[int] = []
-    last_choice = 0
+    last_explicit = 0
     for word in _TOKEN.findall(text.translate(_CHOICE_WIDTH)):
         if tokens[-1].lower() in _MARKERS and word.lower() in {"is", "是", "为", ":"}:
             continue
         if tokens[-1].isupper() and word == "项":
             continue
+        tokens.append(word)
         if word == "(":
-            openings.append(len(tokens))
+            openings.append(len(tokens) - 1)
         elif word == ")" and openings:
             opening = openings.pop()
-            if (
-                len(tokens) == opening + 2
-                and _label(tokens[-1])
-                and tokens[opening - 1].lower() in _MARKERS | _JOINERS
-            ):
-                del tokens[opening]  # Option (AB) has the same label as Option AB.
-                continue
-            # Keep (option B) and (B or C) visible. Punctuation in captions
-            # such as (U.S. history) must not start another list.
-            if last_choice < opening:
-                del tokens[opening + 1 :]
-        elif word.lower() in _MARKERS or (tokens[-1].lower() in _JOINERS | {","} and _label(word)):
-            last_choice = len(tokens)
-        tokens.append(word)
+            if last_explicit < opening:
+                _fold_group(tokens, opening)
+        if tokens[-2].lower() in _MARKERS and _label(tokens[-1]):
+            last_explicit = len(tokens) - 1
     return tokens + ["", ""]
 
 
@@ -91,6 +85,23 @@ def _label(token: str) -> str:
     if token.startswith("(") and token.endswith(")"):
         token = token[1:-1].strip().removesuffix("项").strip()
     return token if token.isascii() and token.isalpha() and token.isupper() else ""
+
+
+def _fold_group(tokens: list[str], opening: int) -> None:
+    """Keep lists visible, normalize a named label, or hide a caption."""
+    # Inspect the start, since a caption like (U.S. and U.K.) also contains a joiner.
+    first = tokens[opening + 1]
+    if first.lower() in _JOINERS:
+        return
+    label = _label(first)
+    if label:
+        sep = tokens[opening + 2].lower()
+        if sep in _JOINERS | {","} and _label(tokens[opening + 3]):
+            return
+        if tokens[opening - 1].lower() in _MARKERS | _JOINERS and sep in {")", ":", ".", ",", "-"}:
+            tokens[opening:] = [f"({label})"]  # or (B: blue), Option (AB)
+            return
+    tokens[opening:] = ["(", ")"]
 
 
 def _continues_list(tokens: list[str], end: int, i: int) -> bool:
@@ -135,24 +146,26 @@ def _is_article(tokens: list[str], i: int) -> bool:
 
 
 def _equation_operands(tokens: list[str]) -> set[int]:
-    """Walk left from each equality, stopping at the end of the local
-    expression."""
+    """Walk left through the operands and operators of each local equation."""
     operands = set()
     for i, token in enumerate(tokens):
         if token != "=":
             continue
-        pos = i - 1
-        while pos > 0:
-            if tokens[pos] == ")" and tokens[pos - 1] == "(":
-                pos -= 2  # A (area) = 12
-            if pos >= 3 and tokens[pos].isdigit() and tokens[pos - 1] == "." and tokens[pos - 2].isdigit():
-                pos -= 2
-            if pos <= 0 or not (tokens[pos].isalnum() or _label(tokens[pos])):
-                break
-            operands.add(pos)
-            if tokens[pos - 1] not in {"+", "-", "/"}:
-                break
-            pos -= 2
+        depth = 0
+        for pos in range(i - 1, 0, -1):
+            word = tokens[pos]
+            if word == ")":
+                depth += 1
+            elif word == "(":
+                if not depth:  # The equality is inside a caption.
+                    break
+                depth -= 1
+            elif word not in _OPERATORS:
+                if not (word[0].isalnum() or _label(word)):
+                    break
+                operands.add(pos)
+                if tokens[pos - 1] not in _OPERATORS | {"("}:
+                    break
     return operands
 
 
