@@ -29,7 +29,7 @@ from relax.utils.device import make_current_torch_device
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 from relax.utils.misc import load_function
-from relax.utils.training.ppo_utils import compute_policy_loss
+from relax.utils.training.ppo_utils import compute_policy_loss, vanilla_tis_function
 
 
 logger = get_logger(__name__)
@@ -504,53 +504,6 @@ _CONSISTENCY_BUCKETS = (1, 4, 16, 64)
 _CONSISTENCY_BUCKET_NAMES = ("0", "1_3", "4_15", "16_63", "64p")
 
 
-def _vanilla_tis_function(
-    args,
-    *,
-    pg_loss: torch.Tensor,
-    train_log_probs: list[torch.Tensor],
-    rollout_log_probs: list[torch.Tensor],
-    loss_masks: list[torch.Tensor],
-    **kwargs: Any,
-) -> tuple[torch.Tensor, list[torch.Tensor], dict[str, torch.Tensor]]:
-    """Truncated Importance Sampling with the Megatron ``vanilla_tis_function``
-    contract.
-
-    Weights are ``clamp(exp(train_logp - rollout_logp), tis_clip_low, tis_clip)`` applied to the
-    per-token policy loss; masks are returned unchanged. Custom TIS/RS functions loaded via
-    ``--custom-tis-function-path`` share this call signature and may return modified masks
-    (rejection sampling); the caller keeps aggregating metrics over the original masks. The
-    Megatron original lives in ``relax.backends.megatron.loss``; it is mirrored here because that
-    module imports ``megatron.core`` at the top level, which fsdp_turbo-only environments lack.
-    """
-    rollout_log_probs = torch.cat(rollout_log_probs, dim=0)
-    train_log_probs = torch.cat(train_log_probs, dim=0)
-
-    log_ratio = train_log_probs - rollout_log_probs
-    tis = torch.exp(log_ratio)
-    tis_abs = (tis - 1).abs()
-    tis_weights = torch.clamp(
-        tis, min=float(getattr(args, "tis_clip_low", 0.0)), max=float(getattr(args, "tis_clip", 2.0))
-    )
-    tis_clipfrac = (tis_weights != tis).float()
-    # K3 KL ≈ E[exp(log_ratio) - log_ratio - 1]; direct KL = E[log π_rollout - log π_train].
-    mismatch_k3_kl = tis - log_ratio - 1
-    mismatch_kl = -log_ratio
-    metrics = {
-        "tis": tis.clone().detach(),
-        "tis_clipfrac": tis_clipfrac.clone().detach(),
-        "tis_abs": tis_abs.clone().detach(),
-        "mismatch_kl": mismatch_kl.clone().detach(),
-        "mismatch_k3_kl": mismatch_k3_kl.clone().detach(),
-    }
-    return pg_loss * tis_weights, loss_masks, metrics
-
-
-# Public handle for --custom-tis-function-path (the training runbooks point it at
-# relax.backends.fsdp_turbo.model_utils.vanilla_tis_function).
-vanilla_tis_function = _vanilla_tis_function
-
-
 def _empty_consistency_metrics() -> dict[str, float]:
     """Uniform zero-valued key set for ranks with no supervised tokens.
 
@@ -1005,17 +958,32 @@ def grpo_microbatch_loss(
     eff_masks: list[torch.Tensor] | None = None
     tis_metrics: dict[str, torch.Tensor] = {}
     if tis_active:
-        if getattr(args, "custom_tis_function_path", None) is not None:
+        custom_tis = getattr(args, "custom_tis_function_path", None) is not None
+        if custom_tis:
             tis_func = load_function(args.custom_tis_function_path)
         else:
-            tis_func = _vanilla_tis_function
+            tis_func = vanilla_tis_function
         response_sizes = [int(response_lengths[i]) for i in microbatch]
+        # Snapshot the train-side ratio before the callback: a custom TIS/RS
+        # function may rewrite its inputs in place (Megatron contract), and
+        # the ois / consistency diagnostics below must stay pre-correction.
+        ois = [(new - old).detach().exp() for new, old in zip(tis_new_logps, tis_old_logps, strict=True)]
+        if custom_tis:
+            # Isolate the callback inputs so in-place rewrites cannot leak
+            # into the diagnostics or the caller's rollout_data tensors.
+            callback_train = [t.clone() for t in train_side]
+            callback_rollout = [t.clone() for t in rollout_side]
+            callback_masks = [m.clone() for m in consistency_masks]
+        else:
+            callback_train = train_side
+            callback_rollout = rollout_side
+            callback_masks = consistency_masks
         pg_loss_cat, modified_masks, tis_metrics = tis_func(
-            args,
+            args=args,
             pg_loss=torch.cat(tis_loss_tokens),
-            train_log_probs=train_side,
-            rollout_log_probs=rollout_side,
-            loss_masks=[loss_masks[i].to(device=device, dtype=torch.float32) for i in microbatch],
+            train_log_probs=callback_train,
+            rollout_log_probs=callback_rollout,
+            loss_masks=callback_masks,
             total_lengths=[int(total_lengths[i]) for i in microbatch],
             response_lengths=response_sizes,
         )
@@ -1083,7 +1051,6 @@ def grpo_microbatch_loss(
             # original pre-correction masks.
             for metric_key, metric_value in tis_metrics.items():
                 metrics[metric_key] = _masked_sample_mean(list(metric_value.split(response_sizes)), consistency_masks)
-            ois = [(new - old).exp() for new, old in zip(tis_new_logps, tis_old_logps, strict=True)]
             metrics["ois"] = _masked_sample_mean(ois, consistency_masks)
     if args.get_mismatch_metrics:
         with torch.no_grad():

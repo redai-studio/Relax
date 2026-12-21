@@ -99,13 +99,14 @@ def _masked_sample_mean(values, masks):
 
 
 def test_grpo_microbatch_loss_tis_reweights_loss_with_clamped_ratio(monkeypatch):
-    # Sample 0 keeps a mid-range TIS ratio (no clamp); sample 1 exceeds
-    # tis_clip so the weight saturates and clipfrac reports it. The loss and
-    # every metric are hand-derived: forgetting the reweight, clamping at the
-    # wrong bound, or aggregating over the wrong mask side changes them.
+    # Sample 0 hits the tis_clip_low bound on its second token (ratio
+    # exp(-1.7) < 0.25) and keeps a mid-range ratio on the first; sample 1
+    # exceeds tis_clip so the weight saturates. The loss and every metric are
+    # hand-derived: forgetting the reweight, clamping at the wrong bound, or
+    # aggregating over the wrong mask side changes them.
     _patch_policy_loss_eager(monkeypatch)
     logits, model = _dense_model_logits()
-    data = _grpo_rollout_data(rollout_log_probs=[torch.tensor([-0.9, -1.1]), torch.tensor([-1.9])])
+    data = _grpo_rollout_data(rollout_log_probs=[torch.tensor([-0.9, 1.0]), torch.tensor([-1.9])])
     args = _grpo_args(use_tis=True, tis_clip=2.0, tis_clip_low=0.25)
     loss, metrics = grpo_microbatch_loss(model, args, data, [0, 1], torch.device("cpu"))
 
@@ -181,20 +182,29 @@ def test_grpo_microbatch_loss_tis_requires_rollout_log_probs(monkeypatch):
         grpo_microbatch_loss(model, _grpo_args(use_tis=True), data, [0, 1], torch.device("cpu"))
 
 
-def _rejection_all_tis(args, *, pg_loss, train_log_probs, rollout_log_probs, loss_masks, **kwargs):
-    """Rejection-sampling stand-in: drop every supervised token's loss."""
+def _rejection_all_tis(*, args, pg_loss, train_log_probs, rollout_log_probs, loss_masks, **kwargs):
+    """Rejection-sampling stand-in that also rewrites its inputs in place.
+
+    The in-place writes mirror the Megatron custom-TIS callback contract: the
+    caller must hand the callback isolated copies so they stay local to the
+    callback instead of leaking into the diagnostics or the caller's tensors.
+    """
+    train_log_probs[0].sub_(8.0)
+    rollout_log_probs[0].add_(8.0)
+    loss_masks[0].fill_(0.0)
     zeroed = [torch.zeros_like(m) for m in loss_masks]
-    return pg_loss * 0.0, zeroed, {"custom_tis": torch.ones_like(pg_loss)}
+    return pg_loss, zeroed, {"custom_tis": torch.ones_like(pg_loss)}
 
 
 def test_grpo_microbatch_loss_tis_custom_path_rejection_masks_drive_loss(monkeypatch):
     # --custom-tis-function-path loads a real module attribute (the 256-NPU
     # runbook points it at the backend's own vanilla handle). The custom
-    # function may return modified masks (rejection sampling): those masks
-    # must drive the loss reduction while its metrics still aggregate over
-    # the original masks.
+    # function may return modified masks (rejection sampling) and rewrite its
+    # inputs in place: those masks must drive the loss reduction while its
+    # metrics, the ois diagnostic, and the caller's rollout_data stay on the
+    # pre-correction values.
     _patch_policy_loss_eager(monkeypatch)
-    _logits, model = _dense_model_logits()
+    logits, model = _dense_model_logits()
     data = _grpo_rollout_data(rollout_log_probs=[torch.tensor([-0.9, -1.1]), torch.tensor([-1.9])])
     args = _grpo_args(
         use_tis=True, custom_tis_function_path="tests.cpu.backends.fsdp_turbo.test_tis._rejection_all_tis"
@@ -203,19 +213,33 @@ def test_grpo_microbatch_loss_tis_custom_path_rejection_masks_drive_loss(monkeyp
     assert float(loss.detach()) == pytest.approx(0.0)
     assert metrics["custom_tis"] == pytest.approx(1.0)
     assert metrics["ratio_clipped_frac"] == pytest.approx(0.0)
+    new_logps = _dense_new_logp(logits, data)
+    assert metrics["ois"] == pytest.approx(
+        _masked_sample_mean([(n - o).exp() for n, o in zip(new_logps, data["log_probs"])], data["loss_masks"]),
+        abs=1e-6,
+    )
+    # The callback rewrites its inputs in place; the caller's tensors must
+    # keep the pre-correction values.
+    torch.testing.assert_close(data["log_probs"][0], torch.tensor([-0.5, -0.7]))
+    torch.testing.assert_close(data["rollout_log_probs"][0], torch.tensor([-0.9, -1.1]))
+    torch.testing.assert_close(data["loss_masks"][0], torch.tensor([1.0, 1.0]))
 
 
-def _rejection_first_sample_tis(args, *, pg_loss, train_log_probs, rollout_log_probs, loss_masks, **kwargs):
-    """Rejection-sampling stand-in: keep only sample 1's supervision."""
+def _rejection_first_sample_tis(*, args, pg_loss, train_log_probs, rollout_log_probs, loss_masks, **kwargs):
+    """Rejection-sampling stand-in: drop one token of sample 0, keep sample
+    1."""
     zeroed = [torch.zeros_like(m) for m in loss_masks]
+    zeroed[0] = loss_masks[0].clone()
+    zeroed[0][1] = 0.0
     zeroed[1] = loss_masks[1].clone()
     return pg_loss, zeroed, {}
 
 
 def test_grpo_microbatch_loss_tis_per_token_regime_follows_modified_masks(monkeypatch):
     # Under --calculate-per-token-loss the per-sample means are weighted by
-    # the loss-effective (TIS-modified) token counts, so the rejected sample
-    # contributes neither numerator nor its original token share.
+    # the loss-effective (TIS-modified) token counts, so the rejected token of
+    # sample 0 drops out of both the numerator and the token count; sample 1
+    # is untouched.
     _patch_policy_loss_eager(monkeypatch)
     logits, model = _dense_model_logits()
     data = _grpo_rollout_data(rollout_log_probs=[torch.tensor([-0.9, -1.1]), torch.tensor([-1.9])])
@@ -227,11 +251,12 @@ def test_grpo_microbatch_loss_tis_per_token_regime_follows_modified_masks(monkey
     loss, _metrics = grpo_microbatch_loss(model, args, data, [0, 1], torch.device("cpu"), step_token_count=3.0)
 
     new_logps = _dense_new_logp(logits, data)
-    pg, _ = _ppo_clip_per_token(new_logps[1], data["log_probs"][1], data["advantages"][1], 0.2, 0.2)
+    pg0, _ = _ppo_clip_per_token(new_logps[0], data["log_probs"][0], data["advantages"][0], 0.2, 0.2)
+    pg1, _ = _ppo_clip_per_token(new_logps[1], data["log_probs"][1], data["advantages"][1], 0.2, 0.2)
     # The custom TIS function returns the per-token loss unchanged (it only
-    # modifies masks), so the expected numerator is the raw clipped loss of
-    # sample 1's single supervised token, normalized by the step token count.
-    expected = (pg * data["loss_masks"][1]).sum() / 3.0
+    # modifies masks), so the expected numerator is the surviving token's
+    # clipped loss of each sample, normalized by the step token count.
+    expected = (pg0[0] + (pg1 * data["loss_masks"][1]).sum()) / 3.0
     torch.testing.assert_close(loss.detach(), expected)
 
 
@@ -271,7 +296,4 @@ def _rl_args(**overrides):
 
 
 def test_validate_fsdp_turbo_args_accepts_use_tis():
-    # --use-tis used to sit in the fsdp_turbo RL rejection list; the
-    # implementation lives in grpo_microbatch_loss and the validator must
-    # accept the flag (a restored rejection fails this).
     validate_fsdp_turbo_args(_rl_args(use_tis=True))
