@@ -1073,3 +1073,48 @@ async def test_scale_in_waits_for_actor_admission_within_request_budget(pool, mo
     if train_duration > 600:
         assert manager._colocate.retiring == "old-group"
         assert "Timed out disconnecting" in request.error_message
+
+
+def test_colocate_full_retires_dead_receiver_before_next_update(pool, monkeypatch):
+    from ray.core.generated.gcs_pb2 import ActorTableData
+
+    from relax.distributed.ray import rollout
+
+    manager, server, baseline = pool
+    monkeypatch.setattr(rollout.sglang_router, "__version__", "0.3.2")
+    source = object()
+    dead, survivor = make_mock_engine(), make_mock_engine()
+    dead._actor_id.hex.return_value = "dead"
+    survivor._actor_id.hex.return_value = "survivor"
+    group = make_engine_group(args=manager.args, engines=[dead], is_scaled_out=True, rank_offset=1)
+    group.pg = (object(), [0], [0])
+    group.skip_dcs_registration = True
+    group.engine_init_records[0] = rollout._EngineInitRecord(
+        {"url": "http://worker:15000"}, router_cleanup=rollout.RouterWorkerCleanup("dead")
+    )
+    live = make_engine_group(args=manager.args, engines=[survivor], is_scaled_out=True, rank_offset=2)
+    server.engine_groups.extend([group, live])
+    states = ActorTableData.ActorState
+    dead._get_local_state.return_value = states.ALIVE
+    survivor._get_local_state.return_value = states.ALIVE
+    previous, _ = manager.acquire_colocate_full(source)
+    manager.release_colocate_full()
+
+    dead._get_local_state.return_value = states.DEAD
+    assert manager.acquire_colocate_full(source) == (None, previous["group_name"])
+    manager.acknowledge_colocate_group_removed(previous["group_name"])
+
+    cleanup = Mock(side_effect=[False, True])
+    remove_pg = Mock()
+    monkeypatch.setattr(rollout, "remove_dead_router_worker", cleanup)
+    monkeypatch.setattr(rollout.ray.util, "remove_placement_group", remove_pg)
+    manager._check_and_handle_evictions()
+    assert manager.acquire_colocate_full(source) == (None, None)
+    remove_pg.assert_not_called()
+    manager._check_and_handle_evictions()
+    remove_pg.assert_called_once_with(group.pg[0])
+    assert cleanup.call_args.args[2].actor_id == "dead"
+    assert server.engine_groups == [baseline, live]
+    snapshot, _ = manager.acquire_colocate_full(source)
+    assert [receiver[0] for receiver in snapshot["receivers"]] == [baseline.engines[0], survivor]
+    assert snapshot["group_name"] != previous["group_name"]

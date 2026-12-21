@@ -348,6 +348,23 @@ def test_independent_engines_reuse_group_and_destroy_only_matching_generation(mo
     assert disconnect.call_args.args == (updater.args, "next", "next-handle", [dynamic])
 
 
+@pytest.mark.parametrize("success", [True, False])
+def test_colocate_disconnect_still_requires_live_receiver_ack(monkeypatch, success):
+    from ray.exceptions import ActorDiedError
+
+    from relax.backends.megatron.weight_update import update_weight_from_distributed as distributed
+
+    dead, live = Mock(), Mock()
+    monkeypatch.setattr(distributed.ray, "get", Mock(side_effect=[ActorDiedError(), {"success": success}]))
+    monkeypatch.setattr(distributed.dist, "destroy_process_group", Mock())
+    monkeypatch.setattr(distributed.time, "sleep", Mock())
+    if success:
+        distributed.disconnect_rollout_engines_from_distributed(None, "old", object(), [dead, live], strict=True)
+    else:
+        with pytest.raises(RuntimeError, match="did not acknowledge"):
+            distributed.disconnect_rollout_engines_from_distributed(None, "old", object(), [dead, live], strict=True)
+
+
 def test_failed_retirement_ack_does_not_destroy_the_local_group_twice(monkeypatch):
     updater = sync.UpdateWeightFromTensor.__new__(sync.UpdateWeightFromTensor)
     updater.args = SimpleNamespace()
@@ -356,7 +373,7 @@ def test_failed_retirement_ack_does_not_destroy_the_local_group_twice(monkeypatc
     updater.distributed_rollout_engines = [Mock()]
     destroy_group = Mock()
     monkeypatch.setattr(sync.dist, "destroy_process_group", destroy_group)
-    monkeypatch.setattr(sync.ray, "get", Mock(return_value=[{"success": False}]))
+    monkeypatch.setattr(sync.ray, "get", Mock(return_value={"success": False}))
 
     with pytest.raises(RuntimeError, match="did not acknowledge"):
         updater.disconnect_distributed_group("full")

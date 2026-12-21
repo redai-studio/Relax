@@ -1666,9 +1666,27 @@ class RolloutManager(ReloadableMixin):
     def acquire_colocate_full(
         self, source: Any, probe_result: tuple[int, bool, bool, tuple[ray.ObjectRef, ...]] | None = None
     ) -> tuple[dict | None, str | None]:
-        return self._colocate.acquire_full(
-            source, probe_result, self.server, self.get_rollout_engines_and_lock, self.rollout_engine_lock
-        )
+        with self._engine_lifecycle_lock:
+            # A receiver can die after the last eviction poll, without ever reporting SIGTERM.
+            self._fence_dead_colocate_receivers(self.server)
+            return self._colocate.acquire_full(
+                source, probe_result, self.server, self.get_rollout_engines_and_lock, self.rollout_engine_lock
+            )
+
+    def _fence_dead_colocate_receivers(self, server: RolloutServer) -> None:
+        """Fence dead receivers but keep their handles until disconnect."""
+        # Older Routers do not retain actor IDs for safe removal after a crash.
+        if parse(sglang_router.__version__) < parse("0.3.0"):
+            return
+        for group in server.engine_groups:
+            if not group.is_scaled_out or group.pg is None:
+                continue
+            for index, engine in enumerate(group.engines):
+                if engine is None or _read_local_actor_state(engine, self._engine_actor_states)[0] != "DEAD":
+                    continue
+                group.eviction_requested = True
+                group.lifecycle_status = EngineGroupLifecycle.DRAINING
+                group.cleanup_confirmed_dead_engine(index, engine)
 
     @ray.method(concurrency_group="scale_in")
     def acknowledge_colocate_group_removed(self, group_name: str) -> None:
@@ -4876,6 +4894,14 @@ class RolloutManager(ReloadableMixin):
             await self._colocate.disconnect_group_for_removal(
                 engine_ids, shutdown_timeout + 35.0 if disconnect_timeout is None else disconnect_timeout
             )
+            # Only clear dead handles after disconnect. Colocate replicas have no DCS registration.
+            with self._engine_lifecycle_lock:
+                for group, node0_idx in engine_infos:
+                    slot = node0_idx * group.nodes_per_engine
+                    record = group.engine_init_records.get(slot)
+                    if record is not None and record.actor_confirmed_dead:
+                        record.dcs_unregistered = True
+                        group.all_engines[slot] = None
 
         unregistered_engine_infos, router_failed = await self._drain_engines(
             engine_infos,
@@ -4996,6 +5022,9 @@ class RolloutManager(ReloadableMixin):
                 raise RuntimeError(f"Router did not remove engine {engine_id}")
             if tracked:
                 record.router_removed = True
+            elif is_sync_colocate(self.args) and record is not None:
+                # The actor may die during drain, after it has already unregistered.
+                record.router_removed = record.dcs_unregistered = True
             logger.info(f"[ScaleIn] Removed engine {engine_id} from router")
 
             for monitor in self._health_monitors:
@@ -5259,13 +5288,14 @@ class RolloutManager(ReloadableMixin):
                 logger.exception("[Eviction] Unhandled error in eviction monitor loop")
 
     def _check_and_handle_evictions(self):
-        """Poll live elastic actors independently for graceful SIGTERM
-        intent."""
+        """Collect eviction requests and confirmed receiver deaths."""
         pending = []
         evicted_engine_infos = []
         handled = set()
         with self._engine_lifecycle_lock:
             for server_name, srv in self.servers.items():
+                if is_sync_colocate(self.args):
+                    self._fence_dead_colocate_receivers(srv)
                 candidates = self._colocate.pending_groups(server_name)
                 for group in [*srv.engine_groups, *candidates]:
                     if (
@@ -5312,8 +5342,7 @@ class RolloutManager(ReloadableMixin):
                     handled.add((id(group), node0_idx))
                     evicted_engine_infos.append((server_name, group, node0_idx))
             except Exception as e:
-                # Hard actor failure belongs to the fault-recovery follow-up,
-                # not this graceful-eviction path.
+                # A failed probe alone does not establish actor death.
                 logger.debug("[Eviction] Graceful probe failed: %s", e)
 
         if evicted_engine_infos:
