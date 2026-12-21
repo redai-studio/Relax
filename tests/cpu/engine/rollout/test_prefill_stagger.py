@@ -82,7 +82,7 @@ class TestPrefillStagger(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(
             is_eligible_for_prefill_stagger(cfg, group, args=pd_args, routing_policies=("manual", "round_robin"))
         )
-        ext_args = SimpleNamespace(rollout_external_engine_addrs=["10.0.0.1:8000", "10.0.0.2:8000"])
+        ext_args = SimpleNamespace(rollout_external_engine_addrs=["127.0.0.1:8000", "127.0.0.1:8001"])
         self.assertFalse(is_eligible_for_prefill_stagger(cfg, group, args=ext_args, routing_policies=("round_robin",)))
         single_engine_args = SimpleNamespace(rollout_num_gpus=8, rollout_num_gpus_per_engine=8)
         self.assertTrue(
