@@ -1,13 +1,8 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 """Tests for ``validate_fsdp_turbo_args`` engine-parallelism acceptance.
 
-The validator gates the fsdp_turbo RL configuration before any engine or
-training process starts. Attention-DP engines (``--sglang-attn-dp-size > 1``)
-are supported by the weight-sync implementation - replicated dense streams
-reach every engine slot, expert blocks follow the [MoE DP, EP, MoE TP]
-worker ordering, and PLE shards map via ``_ple_shard_range(dp_attention)`` -
-so the validator must accept them, while still rejecting engine data and
-pipeline parallelism, whose colocated sync paths are not implemented.
+The validator must accept attention-DP engines (``--sglang-attn-dp-size > 1``)
+and still reject engine-level data and pipeline parallelism.
 """
 
 from __future__ import annotations
