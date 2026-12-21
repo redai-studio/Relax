@@ -407,7 +407,8 @@ def _worker_gdn_direct(rank: int, init_method: str, control_dir: str, artifact_i
         assert_parity(_forward_backward(gdn, hidden, packed(), grad_out))
 
         directory = Path(control_dir)
-        target = gdn_cp_patch(SimpleNamespace(), directory / "artifacts", directory, [gdn])
+        args = SimpleNamespace(context_parallel_size=cp_group.size())
+        target = gdn_cp_patch(args, directory / "artifacts", directory, [gdn])
         update = target.prepare({"artifact_id": artifact_id})
         update.commit()
         try:

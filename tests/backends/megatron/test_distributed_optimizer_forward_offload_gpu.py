@@ -9,6 +9,7 @@ cover QSA, MoE routing or long-sequence kernels.
 
 import os
 from argparse import Namespace
+from collections.abc import Iterator
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -18,12 +19,33 @@ import torch
 import torch.distributed as dist
 
 
+@pytest.fixture(scope="module")
+def nccl_rank(tmp_path_factory: pytest.TempPathFactory) -> Iterator[int]:
+    pytest.importorskip("megatron.core", exc_type=ImportError)
+    # Both parameterizations use the same torchrun rendezvous. Keep the world
+    # group alive so the second case cannot read stale NCCL bootstrap keys.
+    assert not dist.is_initialized(), "Run this regression in a dedicated pytest process"
+    torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
+    rank = int(os.environ.get("RANK", "0"))
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    dist.init_process_group(
+        "nccl",
+        init_method="env://" if world_size > 1 else (tmp_path_factory.mktemp("nccl") / "rendezvous").as_uri(),
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=90),
+    )
+    try:
+        yield rank
+    finally:
+        dist.destroy_process_group()
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="DistributedOptimizer and TE Adam require CUDA")
 @pytest.mark.parametrize("overlap", [False, True], ids=["synchronous_gather", "overlapped_gather"])
 def test_distributed_optimizer_forward_offload_matches_resident_master(
-    monkeypatch: pytest.MonkeyPatch, tmp_path, record_property, overlap: bool
+    monkeypatch: pytest.MonkeyPatch, nccl_rank: int, record_property, overlap: bool
 ) -> None:
-    pytest.importorskip("megatron.core", exc_type=ImportError)
     from megatron.core import parallel_state
     from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
     from megatron.core.distributed import param_and_grad_buffer as buffer_module
@@ -37,17 +59,6 @@ def test_distributed_optimizer_forward_offload_matches_resident_master(
     from relax.backends.megatron import model as module
     from relax.utils.training.nonfinite_grad import configure_nonfinite_guard, install_nonfinite_guard
 
-    assert not dist.is_initialized(), "Run this regression in a dedicated pytest process"
-    torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
-    rank = int(os.environ.get("RANK", "0"))
-    world_size = int(os.environ.get("WORLD_SIZE", "1"))
-    dist.init_process_group(
-        "nccl",
-        init_method="env://" if world_size > 1 else (tmp_path / "rendezvous").as_uri(),
-        rank=rank,
-        world_size=world_size,
-        timeout=timedelta(seconds=90),
-    )
     try:
         parallel_state.initialize_model_parallel(create_gloo_process_groups=False)
         config = TransformerConfig(
@@ -185,7 +196,7 @@ def test_distributed_optimizer_forward_offload_matches_resident_master(
             losses[variant].append(loss.detach())
             loss.backward()
             models[variant].finish_grad_sync()
-            if context.get("bad") is not None and rank == 0:
+            if context.get("bad") is not None and nccl_rank == 0:
                 models[variant].module.up.weight.main_grad.view(-1)[0] = context["bad"]
             return []
 
@@ -283,4 +294,3 @@ def test_distributed_optimizer_forward_offload_matches_resident_master(
     finally:
         torch.cuda.synchronize()
         parallel_state.destroy_model_parallel()
-        dist.destroy_process_group()
