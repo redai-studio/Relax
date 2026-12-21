@@ -111,8 +111,19 @@ def test_pool_rejects_invalid_layout(fields):
 
 
 def test_pool_unequal_engines_preserve_gpu_ownership():
-    base = Layout("manual", 6, 1, 1, 1)
+    args = SimpleNamespace(
+        sglang_router_policy=None,
+        router_policy="cache_aware",
+        rollout_num_gpus=24,
+        rollout_num_gpus_per_engine=4,
+        genrm_num_gpus=8,
+        genrm_num_gpus_per_engine=8,
+        sglang_attn_dp_size=1,
+        genrm_engine_config={},
+    )
+    base = Layout.from_args(args)
     changed = base.updated({"rollout_replicas": 4, "genrm_replicas": 2}, 4, 8)
+    assert changed.router_policy == "cache_aware"
     assert changed.updated({"rollout_replicas": 6, "genrm_replicas": 1}, 4, 8) == base
     with pytest.raises(ValueError, match="total number of GPUs"):
         base.updated({"rollout_replicas": 5, "genrm_replicas": 2}, 4, 8)

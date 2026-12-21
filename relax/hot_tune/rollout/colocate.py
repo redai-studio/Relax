@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 from relax.hot_tune.rollout import update_directory, uses_colocate_pool
+from relax.utils.http_utils import router_routing_policies
 from relax.utils.logging_utils import get_logger
 
 
@@ -31,7 +32,7 @@ class Layout:
     @classmethod
     def from_args(cls, args):
         return cls(
-            args.sglang_router_policy,
+            router_routing_policies(args)[0],
             args.rollout_num_gpus // args.rollout_num_gpus_per_engine,
             args.genrm_num_gpus // args.genrm_num_gpus_per_engine,
             args.sglang_attn_dp_size,
@@ -42,7 +43,7 @@ class Layout:
         if not isinstance(changes, dict) or not changes or changes.keys() - asdict(self).keys():
             raise ValueError("Expected one or more colocated pool settings")
         new = replace(self, **changes)
-        if new.router_policy not in ("round_robin", "manual"):
+        if new.router_policy not in ("round_robin", "manual", "cache_aware"):
             raise ValueError("Unsupported routing policy")
         if any(type(n) is not int or n <= 0 for n in (new.rollout_replicas, new.genrm_replicas)):
             raise ValueError("Both roles need a positive integer replica count")
@@ -328,7 +329,7 @@ class ColocatePool:
                     retire_slots(engines, missing)
                     raise
             self.manager._next_engine_rank = count
-        if args.sglang_router_policy != target.router_policy or self.reconnect or self._router_dirty:
+        if router_routing_policies(args)[0] != target.router_policy or self.reconnect or self._router_dirty:
             self._replace_router(target.router_policy)
 
     def _replace_router(self, policy):

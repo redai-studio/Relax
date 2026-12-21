@@ -22,7 +22,7 @@ from relax.distributed.settlement import UnsafeInferenceError, wait_all
 from relax.engine.rollout.dispatch import RolloutDispatchGate
 from relax.hot_tune import operators
 from relax.utils.async_utils import get_async_loop
-from relax.utils.http_utils import _wrap_ipv6
+from relax.utils.http_utils import _wrap_ipv6, router_routing_policies
 from relax.utils.logging_utils import get_logger
 
 from . import engine_group_size, shares_rollout_gpus
@@ -101,7 +101,7 @@ def validate_parallelism(args: Any, pg: tuple) -> None:
         raise ValueError("Preallocated running limits require a positive initial limit")
     if settings.rollout_target == ROUTER_TARGET and (
         args.hybrid
-        or args.sglang_router_policy != "cache_aware"
+        or router_routing_policies(args) != ("cache_aware",)
         or args.rollout_num_gpus // args.rollout_num_gpus_per_engine < 2
         or args.partial_rollout
     ):
