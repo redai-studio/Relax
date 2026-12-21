@@ -12,7 +12,7 @@ import torch.distributed as dist
 from safetensors.torch import save_file
 
 from relax.backends.fsdp_turbo import checkpoint
-from relax.backends.fsdp_turbo.deepseek_v41 import PAD_MULTIPLE, _prediction_rows, forward_nll
+from relax.backends.fsdp_turbo.deepseek_v41 import PAD_MULTIPLE, forward_nll
 from relax.backends.fsdp_turbo.deepseek_v41_weights import Checkpoint
 from relax.backends.fsdp_turbo.model_utils import build_turbo_model, sft_microbatch_loss, sft_microbatch_nll_stats
 from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_dp_size, validate_turbo_config
@@ -168,15 +168,6 @@ def test_deepseek_v41_microbatch_shifts_each_row_and_ignores_right_padding() -> 
     assert count.item() == 3  # targets 7, 8 and 4
     nll.backward()
     assert mean.grad.item() == 3
-
-
-def test_deepseek_v41_projection_includes_next_shard_target_and_excludes_next_row() -> None:
-    # The first token on the second shard is predicted by the last local state.
-    masks = [torch.tensor([1, 0, 0, 0, 1, 0]), torch.tensor([1, 1, 0])]
-    device = torch.device("cpu")
-    rows = _prediction_rows(masks, [6, 3], 0, 4, device)
-    assert rows.tolist() == [3, 4]
-    assert _prediction_rows(masks, [6, 3], 4, 4, device).numel() == 0
 
 
 def test_deepseek_v41_sft_keeps_preprocessed_tokens_on_device() -> None:

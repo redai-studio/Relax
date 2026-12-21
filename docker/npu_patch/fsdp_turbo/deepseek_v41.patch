@@ -24,68 +24,9 @@ index c1fac24..e411b11 100644
  __all__ = [
      'fully_shard',
      'FSDPStrategy',
-diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/adapter.py b/fsdp_turbo/models/deepseek/deepseek_v41/adapter.py
---- a/fsdp_turbo/models/deepseek/deepseek_v41/adapter.py
-+++ b/fsdp_turbo/models/deepseek/deepseek_v41/adapter.py
-@@ -138,13 +138,24 @@
-         for table in self._gradient_offload_tables:
-             table.pending_sparse_grad()
-
--    def _cp_chunk_loss_function(self, hidden_states, head_weight, head_bias, labels, *, group):
-+    def _cp_chunk_loss_function(self, hidden_states, head_weight, head_bias, labels, *, group, selected=None):
-         """Compute globally normalized CP chunk loss inside the FSDP-managed head call."""
-         from fsdp_turbo.distributed.context_parallel.loss import cp_chunk_lm_loss, shift_labels_globally
-
-         local_shift_labels = None
-         num_items_in_batch = None
--        if self.tnd_context_parallel is not None:
-+        if selected is not None:
-+            # Predictor rows were selected on CPU before the forward pass.
-+            width = hidden_states.size(1)
-+            start = torch.distributed.get_rank(group) * width
-+            shifted = shift_labels_globally(labels)
-+            local = shifted[:, start:start + width].reshape(-1)
-+            # Even empty ranks run one ignored row to preserve head collectives.
-+            if selected.numel() == 0:
-+                selected = selected.new_zeros(1)
-+            local_shift_labels = local.index_select(0, selected).unsqueeze(0)
-+            hidden_states = hidden_states.flatten(0, 1).index_select(0, selected).unsqueeze(0)
-+        elif self.tnd_context_parallel is not None:
-             plan = self.tnd_context_parallel.plan
-             targets = shift_labels_globally(labels.to(hidden_states.device), plan.cu_ends[1:-1])
-             # Count before slicing so unequal shards share the global denominator.
-@@ -283,6 +294,7 @@
-         sfa_layout: str | list[str] | tuple[str, ...] = "BSND",
-         actual_seq_len: torch.Tensor | None = None,
-         position_ids: torch.LongTensor | None = None,
-+        selective_rows: torch.Tensor | None = None,
-         **model_inputs: object,
-     ) -> DeepseekV41CausalLMOutput:
-         """Compute training logits and optional causal loss.
-@@ -405,7 +417,8 @@
-
-         if self.enable_chunk_loss and labels is not None and (tnd is not None or cp_group is not None):
-             loss_group = tnd.group if tnd is not None else cp_group
--            loss = self.model.head(hidden_states, partial(self._cp_chunk_loss_function, group=loss_group), labels)
-+            loss_fn = partial(self._cp_chunk_loss_function, group=loss_group, selected=selective_rows)
-+            loss = self.model.head(hidden_states, loss_fn, labels)
-             logits = None
-         elif self.enable_chunk_loss and shift_labels is not None:
-             logits = None
 diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py b/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py
 --- a/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py
 +++ b/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py
-@@ -13,8 +13,8 @@
- # limitations under the License.
- """Contiguous BSND KV-AllGather training for DeepSeek-V4.1.
-
--Q and hidden states stay local. Original KV, compressed KV and index K use
--global sequence coordinates. Window-only BSND attention crops raw KV after gathering.
-+Q and hidden states stay local. Raw KV exchanges only the window boundary when possible.
-+Compressed KV and index K use global sequence coordinates.
- """
-
- from __future__ import annotations
 @@ -225,7 +225,9 @@
      )
      if indexer.is_candidate_source:
@@ -97,83 +38,16 @@ diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py b/fsdp_
 
 
  def _bsnd_kv_slice(kv, start, end):
-@@ -234,20 +236,38 @@
-     return rows.view(rows.shape)
-
-
--def _bsnd_cp_flash_attention(attention, query, kv, window_indices, compress_kv, topk_idxs, prefix_end, *, kv_start=0):
-+def _window_kv(kv, group, window_size, need_full):
-+    length = kv.size(1)
-+    halo = window_size - 1
-+    if need_full or not 0 < halo < length or dist.get_world_size(group) == 1:
-+        return kv_allgather(kv, group, gather_dim=1), 0
-+    rank = dist.get_rank(group)
-+    tails = kv_allgather(kv[:, -halo:].contiguous(), group, gather_dim=1)
-+    # Rank zero crops this prefix in forward but still joins reduce-scatter in backward.
-+    previous = tails.narrow(1, max(0, rank - 1) * halo, halo)
-+    return torch.cat((previous, kv), dim=1), rank * length - halo
-+
-+
-+def _bsnd_cp_flash_attention(
-+    attention, query, kv, window_indices, compress_kv, topk_idxs, prefix_end, *, kv_start=0, global_length=None
-+):
-     """Right-align Q and raw KV at global prefix_end; kv starts at global kv_start."""
-     ratio = attention.compress_ratio or 1
-     compressed_length = prefix_end // ratio if compress_kv is not None else 0
-     window_start = 0
--    if not attention.compress_ratio:
-+    if not attention.compress_ratio or global_length is not None:
-         window_start = max(0, prefix_end - query.size(1) - attention.window_size + 1)
-         if window_start:
--            # The eager backend uses explicit indices into this tile's KV.
-             window_indices = (window_indices - window_start).clamp_min_(-1)
+@@ -247,7 +249,7 @@
      relative_indices = None
      if compressed_length:
          # CP top-k addresses [original KV | compressed KV]; the kernel indexes compressed KV alone.
 -        relative_indices = canonical_index_order(torch.where(topk_idxs >= 0, topk_idxs - kv.size(1), -1))
-+        if global_length is None:
-+            # Full-KV callers may pass top-k with leading padding.
-+            relative_indices = canonical_index_order(torch.where(topk_idxs >= 0, topk_idxs - kv.size(1), -1))
-+        else:
-+            # The CP indexer already sorted these rows before slicing the raw KV.
-+            relative_indices = torch.where(topk_idxs >= 0, topk_idxs - global_length, -1)
++        relative_indices = torch.where(topk_idxs >= 0, topk_idxs - kv.size(1), -1)
      return indexed_sparse_attention(
          query.contiguous(),
          _bsnd_kv_slice(kv, window_start - kv_start, prefix_end - kv_start),
-@@ -262,16 +282,18 @@
-
-
- def _tiled_indexed_attention(
--    attention, query_latent, kv, indices, rotary_freqs, *, shard_start=0, compress_kv=None, topk_idxs=None
-+    attention, query_latent, kv, indices, rotary_freqs, *, shard_start=0, compress_kv=None, topk_idxs=None,
-+    kv_start=0, global_length=None,
- ):
-     """Recompute Q, attention and output projection per tile from the compact query latent."""
-     batch, length = query_latent.shape[:2]
-     tile_size = attention.query_tile_size or length
--    kv_start = 0
--    if not attention.compress_ratio:
--        # Share one slice of the gathered KV so only its backward expands to global length.
--        kv_start = max(0, shard_start - attention.window_size + 1)
--        kv = kv.narrow(1, kv_start, shard_start + length - kv_start)
-+    # Only sharded CP supplies global_length separately from the local raw KV.
-+    # Full-KV compressed attention keeps its global prefix and indices.
-+    if not attention.compress_ratio or global_length is not None:
-+        window_start = max(0, shard_start - attention.window_size + 1)
-+        kv = kv.narrow(1, window_start - kv_start, shard_start + length - window_start)
-+        kv_start = window_start
-
-     def forward_tile(local_latent, local_indices, local_freqs, raw_kv, compressed_kv, compressed_indices, prefix_end):
-         local_q = attention.wq_b(local_latent).unflatten(-1, (attention.n_local_heads, attention.head_dim))
-@@ -285,6 +307,7 @@
-             compressed_indices,
-             prefix_end,
-             kv_start=kv_start,
-+            global_length=global_length,
-         )
-         tile = tile.clone()
-         tile = apply_rotary_emb(tile, local_freqs, True)
-@@ -330,14 +353,14 @@
+@@ -330,7 +332,7 @@
      batch, length, _ = hidden_states.shape
      size, rank = dist.get_world_size(group), dist.get_rank(group)
      start, total = rank * length, size * length
@@ -182,15 +56,7 @@ diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py b/fsdp_
          state if state is not None else ContextParallelAttentionState()
      )
      rotary_freqs = attention.freqs_cis[start : start + length]
-     query_latent = attention.q_norm(attention.wq_a(hidden_states))
-     kv = attention.kv_norm(attention.wkv(hidden_states))
-     kv = apply_rotary_emb(kv, rotary_freqs)
--    kv = kv_allgather(kv, group, gather_dim=1)
-+    kv, kv_start = _window_kv(kv, group, attention.window_size, attention.indexer_loss_coeff)
-     # Build only local rows, in the same order as the non-CP prefill implementation.
-     end = torch.arange(start, start + length, device=hidden_states.device).unsqueeze(1)
-     indices = (end - attention.window_size + 1).clamp_min(0) + torch.arange(
-@@ -347,19 +370,28 @@
+@@ -347,19 +349,28 @@
      if attention.compress_ratio:
          latent = attention.compressor(hidden_states, 0) if attention.is_kv_source else None
          if attention.is_index_source:
@@ -232,15 +98,6 @@ diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py b/fsdp_
          if latent is not None:
              # Index K was computed from the unrotated latent above. Clone before
              # RoPE so autograd's saved indexer input is never modified in place.
-@@ -395,6 +427,8 @@
-         indices,
-         rotary_freqs,
-         shard_start=start,
-+        kv_start=kv_start,
-+        global_length=total,
-         compress_kv=compress_kv if attention.compress_ratio else None,
-         topk_idxs=topk_idxs if attention.compress_ratio else None,
-     )
 diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/experts.py b/fsdp_turbo/models/deepseek/deepseek_v41/experts.py
 --- a/fsdp_turbo/models/deepseek/deepseek_v41/experts.py
 +++ b/fsdp_turbo/models/deepseek/deepseek_v41/experts.py

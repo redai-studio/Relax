@@ -1024,10 +1024,8 @@ def sft_step_supervised_tokens(rollout_data: Mapping[str, Any]) -> int:
     """
     from relax.utils.sft_utils import align_loss_mask_for_sft
 
-    # Reuse the pre-transfer masks when selecting logits to avoid a device sync per row.
-    masks = rollout_data.get("selective_loss_masks_cpu", rollout_data["loss_masks"])
     total = 0
-    for total_length, mask in zip(rollout_data["total_lengths"], masks):
+    for total_length, mask in zip(rollout_data["total_lengths"], rollout_data["loss_masks"]):
         aligned = align_loss_mask_for_sft(mask.to(dtype=torch.float32))
         total += int(aligned[: int(total_length) - 1].sum().item())
     return total

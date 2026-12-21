@@ -10,15 +10,13 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import torch
-import torch.distributed as dist
 
 
 PAD_MULTIPLE = 128
 
 
 def model_options(config: dict[str, Any], depth: int | None) -> dict[str, Any]:
-    """Translate the composite HF configuration and retain a prefix of the
-    decoder."""
+    """Map the composite HF configuration to FSDPTurbo model arguments."""
     text, vision = config["text_config"], config["vision_config"]
     rope = text["rope_scaling"]
     if depth is None:
@@ -137,21 +135,6 @@ def _images(mm: Mapping[str, torch.Tensor], length: int, types: torch.Tensor, ra
     return images
 
 
-def _prediction_rows(
-    masks: Sequence[torch.Tensor], lengths: Sequence[int], start: int, width: int, device: torch.device
-) -> torch.Tensor:
-    """Select local predictors on CPU.
-
-    The target at a CP boundary belongs to the preceding rank.
-    """
-    rows = []
-    for row, (mask, length) in enumerate(zip(masks, lengths, strict=True)):
-        # Each sequence is shifted independently. Padding and the final predictor are ignored.
-        targets = mask.reshape(-1)[start + 1 : min(length, start + width + 1)]
-        rows.append(targets.nonzero(as_tuple=True)[0] + row * width)
-    return torch.cat(rows).to(device=device, non_blocking=True)
-
-
 def forward_nll(
     model: torch.nn.Module, data: Mapping[str, Any], microbatch: Sequence[int], device: torch.device
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -172,16 +155,7 @@ def forward_nll(
         mm = inputs[index] if inputs else None
         images.append(_images(mm, length, types[row], args.vision_downsample_ratio) if mm else [])
 
-    kwargs = {}
-    cpu_masks = data.get("selective_loss_masks_cpu")
-    if cpu_masks is not None and (group := model.model._kv_cp_group) is not None:
-        width = ids.size(1) // dist.get_world_size(group)
-        start = dist.get_rank(group) * width
-        kwargs["selective_rows"] = _prediction_rows([cpu_masks[i] for i in microbatch], lengths, start, width, device)
-
     # Text-only ranks must also enter the adapter's dummy vision forward.
-    result = model(
-        input_ids=ids, labels=labels, attention_mask=attention_mask, token_types=types, images=images, **kwargs
-    )
+    result = model(input_ids=ids, labels=labels, attention_mask=attention_mask, token_types=types, images=images)
     count = labels[:, 1:].ne(-100).sum(dtype=torch.float32).reshape(1)
     return result.loss.float().reshape(1) * count, count
