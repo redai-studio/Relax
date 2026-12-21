@@ -7,6 +7,7 @@
 # the matching Megatron patch and DeepEP. Submit from the same CUDA 13 image
 # as the workers. Its Linux Ray CLI uses shlex.join to quote the pipeline '|'
 # separators. Ray 2.55.1 uses Windows quoting and breaks this argument.
+# Set ULTRAEP=1 with the UltraEP extension installed to balance experts within each NVLink domain.
 # Reuse EXP_NAME to resume from a native checkpoint. Use a new name for a new run.
 #   MODEL_DIR=/shared/hf DATA_DIR=/shared/data SAVE_DIR=/shared/output \
 #     RAY_JOBS_ADDRESS=http://ray-head:8265 \
@@ -23,7 +24,6 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 HF_CHECKPOINT="${MODEL_DIR}${MODEL_NAME:+/${MODEL_NAME}}"
 TRAIN_FILE="${TRAIN_FILE:-train.jsonl}"
 PROJECT_NAME="${PROJECT_NAME:-Relax/sft/glm5.3-flash}"
-EXP_NAME="${EXP_NAME:-glm5.3-flash-320B-A18B-full-64xgpu-32k}"
 now=$(date "+%Y%m%d-%H%M%S")
 
 if [[ ! -f "${DATA_DIR}/${TRAIN_FILE}" ]]; then
@@ -39,8 +39,20 @@ if [[ -z "${RELAX_ENTRYPOINT_MODE:-}" ]]; then
 fi
 
 source "${SCRIPT_DIR}/../../models/glm5.3-flash-320B-A18B.sh"
-# Two virtual chunks per pipeline rank. Each pair is attention followed by FFN.
-pattern="K-K-K-DEKEKE|KEDEKEKE|KEDEKEKEKEDE|KEKEKEDEKEKEKE|DEKEKEKEDEKE|KEKEDEKEKEKEDE|KEKEKEDEKE|KEKEDEKE"
+run_name=glm5.3-flash-320B-A18B-full-64xgpu-32k
+if [[ "${ULTRAEP:-0}" == 1 ]]; then
+    # UltraEP replays the original placement with non-interleaved PP and one attention/FFN pair per checkpoint.
+    run_name+=-ultraep
+    pattern="K-K-K-DEKEKEKEDEKEKEKEDE|KEKEKEDEKEKEKEDEKEKEKE|DEKEKEKEDEKEKEKEDEKEKE|KEDEKEKEKEDEKEKEKEDEKE"
+    MOE_ARGS=(--moe-enable-ultraep --moe-num-redundant-experts-per-rank 2 --recompute-num-layers 2)
+    RELAX_GLM53_COMBINE_REUSE="${RELAX_GLM53_COMBINE_REUSE:-0}"
+    RELAX_GLM53_PIPELINE_ADAM="${RELAX_GLM53_PIPELINE_ADAM:-0}"
+else
+    # Two virtual chunks per pipeline rank. Each pair is attention followed by FFN.
+    pattern="K-K-K-DEKEKE|KEDEKEKE|KEDEKEKEKEDE|KEKEKEDEKEKEKE|DEKEKEKEDEKE|KEKEDEKEKEKEDE|KEKEKEDEKE|KEKEDEKE"
+    MOE_ARGS=(--overlap-dispatch-backward-with-experts-wgrad --recompute-num-layers 4)
+fi
+EXP_NAME="${EXP_NAME:-${run_name}}"
 if [[ "${flash_hybrid_pattern}" != "${pattern//|/}" || "${flash_experts}" != 288 ]]; then
     echo "Expected the 45-layer GLM-5.3 Flash layout with 288 routed experts" >&2
     exit 1
@@ -131,12 +143,11 @@ PERF_ARGS=(
     --moe-router-fusion
     --moe-token-dispatcher-type flex
     --moe-flex-dispatcher-backend deepep
-    --overlap-dispatch-backward-with-experts-wgrad
+    "${MOE_ARGS[@]}"
     --moe-flex-dispatcher-num-sms 24
     --moe-shared-expert-overlap
     --recompute-granularity full
     --recompute-method uniform
-    --recompute-num-layers 4
     --disable-weights-backuper
     --no-offload-train
     --attention-backend flash
