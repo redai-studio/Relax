@@ -10,7 +10,7 @@ model:
   attn_implementation: flash_attention_2
   dsa_implementation: ascendc
   use_grouped_expert_matmul: true
-  skip_kda_recompute: false
+  skip_kda_recompute: true
   attn_res_implementation: auto
 ops:
   chunk_kda: ascendc
@@ -29,6 +29,7 @@ optimizer:
   clip_grad: 1.0
   swap_prefetch_budget_ratio: 0.7
   swap_prefetch_batches: 4
+  resident_states_ratio: 0.3
   param_prefetch: false
   clip_grad_keep_on_device: false
   prefetch_states_at_backward: null
@@ -60,8 +61,8 @@ distributed:
       language_model.lm_head: {}
     hook_modules:
     - language_model.model.layers.{*}
-    num_to_forward_prefetch: 0
-    num_to_backward_prefetch: 0
+    num_to_forward_prefetch: 1
+    num_to_backward_prefetch: 1
     prefetch_modules:
     - language_model.model.embed_tokens
     - vision_tower
@@ -96,7 +97,7 @@ memory:
     cpu_arena_pool_policy: none
     enable_prefetch: true
     capacity_mb: 8192
-    keep_rate: 0.0
+    keep_rate: 0.125
   recompute: true
   recompute_plan:
     use_reentrant: false
@@ -104,7 +105,6 @@ memory:
     early_stop: false
     swap_inputs: true
     apply_modules:
-    - vision_tower.encoder.blocks.{*}
     - language_model.model.layers.{*}
     op_replay_scopes:
     - name: moe_router
