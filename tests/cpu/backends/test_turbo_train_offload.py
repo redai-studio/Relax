@@ -99,20 +99,35 @@ def _patch_actor_rpc_and_dist(monkeypatch, actor, calls, rank=0):
     monkeypatch.setattr(actor.dist, "barrier", lambda group=None: calls.append("barrier"))
 
 
-def test_empty_rollout_keeps_training_storage_offloaded_and_runs_final_gc(monkeypatch: pytest.MonkeyPatch) -> None:
+def _make_train_actor(*, offload_rollout):
     from relax.backends.fsdp_turbo import actor
+    from relax.backends.fsdp_turbo.memory_snapshot import TurboTrainMemorySnapshot
+    from relax.backends.fsdp_turbo.profiling import TurboTrainProfiler
 
     trainer = actor.FSDPTurboTrainRayActor.__new__(actor.FSDPTurboTrainRayActor)
     trainer.args = SimpleNamespace(
+        offload_rollout=offload_rollout,
         debug_train_only=False,
+        num_rollout=1,
         global_batch_size=1,
         loss_type="policy_loss",
-        offload_rollout=False,
-        num_rollout=2,
-        manual_gc=True,
-        manual_gc_interval=0,
+    )
+    trainer._manual_gc = None
+    trainer._turbo_profiler = TurboTrainProfiler(SimpleNamespace(enabled=False))
+    trainer._turbo_memory_snapshot = TurboTrainMemorySnapshot(
+        SimpleNamespace(enable=False, mem_info=False, end_step=None), "."
     )
     trainer._dp_size = 1
+    return trainer
+
+
+def test_empty_rollout_keeps_training_storage_offloaded_and_runs_final_gc(monkeypatch: pytest.MonkeyPatch) -> None:
+    from relax.backends.fsdp_turbo import actor
+
+    trainer = _make_train_actor(offload_rollout=False)
+    trainer.args.num_rollout = 2
+    trainer.args.manual_gc = True
+    trainer.args.manual_gc_interval = 0
     trainer.genrm_manager = None
     trainer._phase_offload = True
     trainer._model_backup = HostBackups()
@@ -143,11 +158,7 @@ def test_train_offloads_genrm_before_the_all_rank_gate(monkeypatch):
     from relax.backends.fsdp_turbo import actor
 
     calls = []
-    trainer = actor.FSDPTurboTrainRayActor.__new__(actor.FSDPTurboTrainRayActor)
-    trainer.args = SimpleNamespace(
-        debug_train_only=False, global_batch_size=1, loss_type="policy_loss", offload_rollout=True, num_rollout=1
-    )
-    trainer._dp_size = 1
+    trainer = _make_train_actor(offload_rollout=True)
     trainer.genrm_manager = [_FakeGenrmManager(calls)]
     monkeypatch.setattr(trainer, "all_consumed", lambda *args: True)
     monkeypatch.setattr(actor, "build_data_fields", lambda *args, **kwargs: [])
@@ -165,11 +176,7 @@ def test_train_rank_one_skips_the_rpc_but_joins_the_gate(monkeypatch):
     from relax.backends.fsdp_turbo import actor
 
     calls = []
-    trainer = actor.FSDPTurboTrainRayActor.__new__(actor.FSDPTurboTrainRayActor)
-    trainer.args = SimpleNamespace(
-        debug_train_only=False, global_batch_size=1, loss_type="policy_loss", offload_rollout=True, num_rollout=1
-    )
-    trainer._dp_size = 1
+    trainer = _make_train_actor(offload_rollout=True)
     trainer.genrm_manager = [_FakeGenrmManager(calls)]
     monkeypatch.setattr(trainer, "all_consumed", lambda *args: True)
     monkeypatch.setattr(actor, "build_data_fields", lambda *args, **kwargs: [])
@@ -187,11 +194,7 @@ def test_train_broadcasts_rank_zero_genrm_offload_failure(monkeypatch):
     from relax.backends.fsdp_turbo import actor
 
     calls = []
-    trainer = actor.FSDPTurboTrainRayActor.__new__(actor.FSDPTurboTrainRayActor)
-    trainer.args = SimpleNamespace(
-        debug_train_only=False, global_batch_size=1, loss_type="policy_loss", offload_rollout=True, num_rollout=1
-    )
-    trainer._dp_size = 1
+    trainer = _make_train_actor(offload_rollout=True)
     trainer.genrm_manager = [_FakeGenrmManager(calls, offload_error=RuntimeError("engine died mid-offload"))]
     monkeypatch.setattr(trainer, "all_consumed", lambda *args: True)
     monkeypatch.setattr(actor, "build_data_fields", lambda *args, **kwargs: [])
@@ -208,11 +211,7 @@ def test_train_without_genrm_manager_skips_offload_and_gate(monkeypatch):
     from relax.backends.fsdp_turbo import actor
 
     calls = []
-    trainer = actor.FSDPTurboTrainRayActor.__new__(actor.FSDPTurboTrainRayActor)
-    trainer.args = SimpleNamespace(
-        debug_train_only=False, global_batch_size=1, loss_type="policy_loss", offload_rollout=True, num_rollout=1
-    )
-    trainer._dp_size = 1
+    trainer = _make_train_actor(offload_rollout=True)
     trainer.genrm_manager = None
     monkeypatch.setattr(trainer, "all_consumed", lambda *args: True)
     monkeypatch.setattr(actor, "build_data_fields", lambda *args, **kwargs: [])
