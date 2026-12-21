@@ -5468,6 +5468,31 @@ index d99ea74..5aacfce 100644
 +                else "Aborted by decode-side abort notification.",
 +            )
 
+diff --git a/python/sglang/srt/disaggregation/mori/conn.py b/python/sglang/srt/disaggregation/mori/conn.py
+index ec1921d..6d24913 100644
+--- a/python/sglang/srt/disaggregation/mori/conn.py
++++ b/python/sglang/srt/disaggregation/mori/conn.py
+@@ -1998,2 +1998,20 @@ class MoriKVManager(CommonKVManager):
+             )
++        if state_type == StateType.QSA_PENDING:
++            # Each peer sizes its ring from its own speculative width, and both
++            # offsets use the source item length: reject a mismatch before any
++            # entry can overwrite another request's rows.
++            if len(src_state_item_lens) != n_src or len(dst_state_item_lens) != n_dst:
++                raise RuntimeError(
++                    f"{state_type.upper()} item-length metadata is inconsistent"
++                )
++            mismatches = [
++                (i, j, src_state_item_lens[i], dst_state_item_lens[j])
++                for i, j in pairs
++                if src_state_item_lens[i] != dst_state_item_lens[j]
++            ]
++            if mismatches:
++                raise RuntimeError(
++                    f"{state_type.upper()} layout differs between mapped "
++                    f"prefill and decode entries: {mismatches}"
++                )
+         for i, j in pairs:
 diff --git a/python/sglang/srt/disaggregation/nixl/conn.py b/python/sglang/srt/disaggregation/nixl/conn.py
 index e88c52d..204a50d 100644
 --- a/python/sglang/srt/disaggregation/nixl/conn.py
@@ -10291,6 +10316,19 @@ index 7693660..00c9606 100644
 -                )
 +                break
              node = node.parent
+diff --git a/python/sglang/srt/mem_cache/static_kv_storage.py b/python/sglang/srt/mem_cache/static_kv_storage.py
+index f61111b..3ec1bc3 100644
+--- a/python/sglang/srt/mem_cache/static_kv_storage.py
++++ b/python/sglang/srt/mem_cache/static_kv_storage.py
+@@ -772,3 +772,7 @@ class StaticKVStorage:
+     def entry_wire_key(self, entry: WireEntry) -> Optional[str]:
+-        """See `KVStorage.entry_wire_key`: none for a static pool's entries."""
++        """PD peers must agree on the per-request stride of the pending QSA ring."""
++        from sglang.srt.disaggregation.base.conn import StateType
++
++        if entry.state_type == StateType.QSA_PENDING:
++            return f"qsa_ring_size={self._allocator.get_kvcache().qsa_ring_size}"
+         return None
 diff --git a/python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.py b/python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.py
 index ed4db5b..d503e23 100644
 --- a/python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.py
