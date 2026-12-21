@@ -86,5 +86,6 @@ export RUNTIME_ENV_JSON="{
    \"RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES\": \"1\"
 }
 }"
+source "${_LOCAL_SH_DIR}/npu-admin-env.sh"
 
 echo "=== Local environment ready ==="

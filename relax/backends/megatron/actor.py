@@ -17,14 +17,6 @@ import ray
 import torch
 import torch.distributed as dist
 from megatron.core import mpu
-
-
-try:
-    # NPU patch
-    from mindspeed.megatron_adaptor import repatch
-except ImportError:
-    repatch = None
-
 from tensordict import TensorDict
 from transformers import AutoTokenizer
 
@@ -120,7 +112,7 @@ from relax.utils.utils import (
 from ...utils.profile_utils import TrainProfiler
 from ...utils.straggler import install_straggler_profiler
 from ...utils.training.tensor_backuper import TensorBackuper
-from . import telemetry, tracing_utils
+from . import legacy_repatch, telemetry, tracing_utils
 from .async_checkpoint import is_installed as checkpoint_snapshot_installed
 from .checkpoint import _checkpoint_iteration_dir, is_megatron_checkpoint, load_checkpoint
 from .collective_utils import _agree_drained
@@ -488,8 +480,8 @@ class MegatronTrainRayActor(TrainRayActor):
 
         self.genrm_manager = None
 
-        if repatch is not None:
-            repatch(args)
+        if legacy_repatch is not None:
+            legacy_repatch(args)
         init(args)
         try:
             if tracing.enabled():
@@ -3205,6 +3197,14 @@ class MegatronTrainRayActor(TrainRayActor):
             self._training_state_parked = True
 
         if self.args.offload_rollout:
+            # Weight-update scratch buffers stay in the training allocator's cache
+            # after update_weights(). SGLang's resume_memory_occupation remaps its
+            # whole KV pool with aclrtMallocPhysical, so cached blocks can leave it
+            # just short at high --sglang-mem-fraction-static. The TMS path owns its
+            # allocations in a dedicated pool; only the NPU selective path needs
+            # this. CUDA already clears in print_memory(clear_before_print=...).
+            if device_utils.is_npu_available and not self._train_state_offloader.uses_tms:
+                clear_memory()
             # Wait for every trainer to release update buffers before restoring KV/GenRM.
             dist.barrier(group=get_gloo_group())
 

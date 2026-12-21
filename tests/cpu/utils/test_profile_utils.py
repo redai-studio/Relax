@@ -114,6 +114,27 @@ def test_train_output_dir_does_not_redirect_other_profilers(monkeypatch, tmp_pat
     assert profile_utils._get_sglang_trace_dir(args) == "traces/run/sglang_trace"
 
 
+def test_train_profiler_falls_back_to_add_metadata_json(monkeypatch, tmp_path):
+    profiler = Mock(spec_set=["add_metadata_json"])
+    monkeypatch.setattr(profile_utils.torch.profiler, "profile", lambda **kwargs: profiler)
+    args = Namespace(
+        profile_output_dir=str(tmp_path),
+        profile_step_start=1,
+        profile_step_end=3,
+        profile_with_stack=False,
+        profile_with_memory=False,
+        profile_with_flops=False,
+    )
+
+    assert profile_utils._create_torch_profiler(args, "train_overall") is profiler
+    profiler.add_metadata_json.assert_called_once()
+    key, payload = profiler.add_metadata_json.call_args.args
+    assert key == "relax"
+    metadata = json.loads(payload)
+    assert metadata["target"] == "train_overall"
+    assert metadata["window"] == {"start": 1, "end": 3}
+
+
 @pytest.mark.parametrize(
     ("record", "num_steps", "rollout_id", "expected"),
     [
@@ -566,3 +587,39 @@ def test_failed_trace_export_preserves_local_evidence(monkeypatch, tmp_path):
     assert len(retained) == 1
     assert retained[0].read_text() == '{"traceEvents": ['
     assert not list(output.iterdir())
+
+
+def test_sglang_profile_control_requests_use_admin_headers(monkeypatch, tmp_path):
+    import asyncio
+
+    calls = []
+
+    async def fake_post(url, payload, **kwargs):
+        calls.append((url, kwargs.get("headers")))
+        return {}
+
+    async def fake_urls(_args):
+        return ["http://worker:8000"]
+
+    monkeypatch.setenv("SGLANG_ADMIN_API_KEY", "profile-admin")
+    monkeypatch.setattr(profile_utils, "_should_profile_sglang", lambda *_args: True)
+    monkeypatch.setattr(profile_utils, "_get_sglang_worker_urls", fake_urls)
+    monkeypatch.setattr(profile_utils, "_get_sglang_trace_dir", lambda _args: str(tmp_path))
+    monkeypatch.setattr("relax.utils.http_utils.post", fake_post)
+    args = Namespace(
+        train_backend="megatron",
+        sglang_profile_num_steps=-1,
+        sglang_profile_activities=["CPU"],
+        sglang_profile_by_stage=False,
+        sglang_profile_with_stack=False,
+        sglang_profile_record_shapes=False,
+    )
+
+    asyncio.run(profile_utils.start_sglang_profile(args, 0))
+    asyncio.run(profile_utils.stop_sglang_profile(args, 0))
+
+    assert [url for url, _ in calls] == ["http://worker:8000/start_profile", "http://worker:8000/stop_profile"]
+    assert [headers for _, headers in calls] == [
+        {"Authorization": "Bearer profile-admin"},
+        {"Authorization": "Bearer profile-admin"},
+    ]
