@@ -36,19 +36,50 @@ def pro() -> MiMoV2ModelProvider:
     )
 
 
-def test_mimo_pro_cp4_routes_images_locally_only_with_a2a(pro):
-    args = Namespace(
+@pytest.fixture
+def image_args():
+    return Namespace(
         multimodal_keys={"image": "images"},
         qkv_format="thd",
         allgather_cp=False,
         cp_partition_mode="zigzag",
         dynamic_context_parallel=False,
     )
-    pro.configure_runtime(args)
-    assert args.mimo_local_image_cp and args.is_vl_model
+
+
+def test_mimo_flash_cp8_requires_tp2_and_frozen_vision(image_args):
+    flash = MiMoV2ModelProvider(
+        num_layers=1,
+        hidden_size=4096,
+        num_attention_heads=64,
+        kv_channels=192,
+        hybrid_attention_pattern=[0],
+        tensor_model_parallel_size=2,
+        context_parallel_size=8,
+        cp_comm_type="a2a",
+        freeze_vision_model=True,
+        freeze_vision_projection=True,
+        hf_model_path="checkpoint",
+        vision_config={"spatial_merge_size": 2},
+        image_token_id=1,
+    )
+    flash.configure_runtime(image_args)
+    assert image_args.mimo_local_image_cp and image_args.is_vl_model
+    flash.tensor_model_parallel_size = 4
+    with pytest.raises(ValueError, match="TP=2"):
+        flash.configure_runtime(image_args)
+    flash.tensor_model_parallel_size = 2
+    flash.freeze_vision_projection = False
+    with pytest.raises(ValueError, match="frozen"):
+        flash.configure_runtime(image_args)
+
+
+def test_mimo_pro_cp4_routes_images_locally_only_with_a2a(pro, image_args):
+    pro.configure_runtime(image_args)
+    assert image_args.mimo_local_image_cp and image_args.is_vl_model
     pro.cp_comm_type = "all_gather"
     with pytest.raises(ValueError, match="a2a"):
-        pro.configure_runtime(args)
+        pro.configure_runtime(image_args)
 
 
 def _init_te(module, *, config, **kwargs):

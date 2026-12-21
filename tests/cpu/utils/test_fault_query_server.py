@@ -419,7 +419,6 @@ def test_http_keep_alive_and_pipeline_are_closed_after_one_response(start_server
 
 
 def test_http_slow_response_holds_four_slots_then_recovers_without_request_threads(start_server, monkeypatch):
-    monkeypatch.setattr(query_server, "QUERY_TIMEOUT_SECONDS", 0.8)
     original_connection_made = query_server._ConnectionDeadline.connection_made
 
     def small_send_buffer(protocol, transport):
@@ -435,17 +434,20 @@ def test_http_slow_response_holds_four_slots_then_recovers_without_request_threa
     try:
         for _ in range(4):
             client = socket.socket()
-            client.settimeout(2)
+            client.settimeout(5)
             client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
             client.connect(address(server))
             client.sendall(b"GET /fault-events/v1/events HTTP/1.1\r\nHost: localhost\r\n\r\n")
             clients.append(client)
-        wait_until(lambda: server._app.active == 4, timeout=0.5)
+        # Wait for each response to start without draining the slow clients' buffers.
+        for client in clients:
+            assert client.recv(1, socket.MSG_PEEK)
+        assert server._app.active == 4
         status, _, body = get(server)
         assert status == 503 and body == b'{"code":"UNAVAILABLE"}'
         assert runtime.calls == 4
         assert {thread.ident for thread in threading.enumerate()} == baseline_threads
-        wait_until(lambda: server._app.active == 0, timeout=2)
+        wait_until(lambda: server._app.active == 0)
         runtime.result = {"events": []}
         assert get(server)[0] == 200
         for client in clients:

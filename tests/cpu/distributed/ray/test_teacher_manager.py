@@ -133,8 +133,9 @@ def test_teacher_env_matches_rollout_genrm_stability_envs(monkeypatch):
 
     assert env["SGLANG_MM_AVOID_RETOKENIZE"] == "true"
     assert env["SGLANG_JIT_DEEPGEMM_PRECOMPILE"] == "false"
-    assert env["SGL_DISABLE_TP_MEMORY_INBALANCE_CHECK"] == "true"
-    assert env["SGLANG_DISABLE_TP_MEMORY_INBALANCE_CHECK"] == "true"
+    assert env["SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK"] == "false"
+    assert "SGL_DISABLE_TP_MEMORY_INBALANCE_CHECK" not in env
+    assert "SGLANG_DISABLE_TP_MEMORY_INBALANCE_CHECK" not in env
     assert env["SGLANG_MEMORY_SAVER_CUDA_GRAPH"] == "true"
     assert env["SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_FALLBACK_VARIANT"] == "true"
     assert env["SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION"] == "false"

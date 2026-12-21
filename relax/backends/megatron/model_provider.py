@@ -26,6 +26,7 @@ from megatron.core.transformer.multi_token_prediction import MultiTokenPredictio
 from megatron.core.transformer.spec_utils import import_module
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.arguments import core_transformer_config_from_args
+from megatron.training.global_vars import set_args
 from transformers import PretrainedConfig
 
 from relax.models.common.lora import resolve_lora_targets
@@ -163,7 +164,9 @@ def _initialize_model_provider(args: argparse.Namespace) -> Any:
 
 
 def _is_qwen38_provider(provider: Any) -> bool:
-    return bool(getattr(provider, "qsa_indexer_n_heads", None) and getattr(provider, "ple_layer_ids", None))
+    return bool(
+        getattr(provider, "qsa_indexer_n_heads", None) and getattr(provider, "mhc_variant", None) == "gated_residual"
+    )
 
 
 def _configure_dsv4_pipeline_layout(provider: Any, *, split_decoder: bool) -> None:
@@ -228,6 +231,10 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
         "attention_backend",
         "tensor_model_parallel_size",
         "sequence_parallel",
+        "tp_comm_overlap",
+        "tp_comm_overlap_ag",
+        "tp_comm_overlap_rs",
+        "tp_comm_overlap_cfg",
         "pipeline_model_parallel_size",
         "virtual_pipeline_model_parallel_size",
         # Let a launch script pass an explicit --pipeline-model-parallel-layout
@@ -255,6 +262,7 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
         "fp8",
         "fp8_recipe",
         "fp8_quantizer_factory",
+        "disable_parameter_transpose_cache",
         "masked_softmax_fusion",
         "bias_dropout_fusion",
         "apply_rope_fusion",
@@ -489,6 +497,9 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
         if Envs.RELAX_GLM53_DSA_SELECTION_REUSE and (args.loss_type != "sft" or not is_lora_enabled(args)):
             raise ValueError("GLM Flash DSA selection reuse requires LoRA SFT")
 
+    if getattr(args, "disable_qwen_ple", False) and _is_qwen38_provider(provider):
+        provider.ple_layer_ids = []
+
     provider.finalize()
     _validate_linear_cp_mode(args, provider)
     if is_glm53_flash:
@@ -496,18 +507,27 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
         # owns the physical layout, so the CLI never sees this pattern.
         args.hybrid_layer_pattern = provider.hybrid_layer_pattern
 
+    # MindSpeed-Bridge activates itself lazily from the AutoBridge factory above and
+    # publishes its own feature-argument Namespace through
+    # ``megatron.training.global_vars.set_args``, which hides the training Namespace
+    # from every Megatron ``get_args()`` caller (e.g. ``get_model`` reading
+    # ``create_all_gather_group``). Re-publish our Namespace now that Bridge is done
+    # with the provider; Bridge features keep their own view through
+    # ``megatron_adaptor.utils.args_utils.get_full_args``.
+    set_args(args)
+
     # Pickle provider for offline inspection / reproducibility (only on rank 0)
     if not dist.is_initialized() or dist.get_rank(group=dist.group.WORLD) == 0:
         save_path = args.save or "/tmp/relax"
         _dump_provider_config(provider, save_path)
 
     if Envs.RELAX_QWEN38_CP_QUAD_ZIGZAG and provider.context_parallel_size > 1:
-        if Envs.RELAX_QWEN38_PLE_SHARDED:
+        if Envs.RELAX_QWEN38_PLE_SHARDED and getattr(provider, "ple_layer_ids", None):
             raise ValueError("RELAX_QWEN38_CP_QUAD_ZIGZAG is incompatible with RELAX_QWEN38_PLE_SHARDED for CP > 1")
         if (
             not _is_qwen38_provider(provider)
             or getattr(args, "qkv_format", "thd") != "thd"
-            or getattr(args, "allgather_cp", False)
+            or args.allgather_cp
             or getattr(args, "dynamic_context_parallel", False)
         ):
             raise ValueError("Quad zigzag requires a Qwen packed THD provider with static per-document CP")
@@ -518,7 +538,7 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
         if Envs.RELAX_QWEN38_CP_QUAD_ZIGZAG:
             from relax.models.qwen3_8.quad_zigzag import install as install_quad_zigzag
 
-            install_quad_zigzag()
+            install_quad_zigzag(ple_enabled=bool(provider.ple_layer_ids))
     return provider
 
 
@@ -535,7 +555,7 @@ def _configure_bridge_model(
         from relax.models.qwen3_8.precision import configure_fp8
 
         configure_fp8(model, args)
-        if Envs.RELAX_QWEN38_PLE_COMPACT_GRAD:
+        if Envs.RELAX_QWEN38_PLE_COMPACT_GRAD and provider.ple_layer_ids:
             from relax.models.qwen3_8.ops.ple_row_grad import configure as configure_ple_row_grad
 
             configure_ple_row_grad(model, args)
@@ -580,10 +600,17 @@ def _make_json_safe(value: Any, seen: set[int] | None = None) -> Any:
 def _dump_provider_config(provider: Any, save_path: str) -> None:
     os.makedirs(save_path, exist_ok=True)
 
+    # Best effort: this dump is a debugging artifact, never a training input. The NPU
+    # Bridge runtime replaces provider classes it re-exports into ``megatron.bridge``,
+    # so pickling can fail on class identity ("it's not the same object as ..."); the
+    # JSON snapshot below still carries the full config.
     pkl_path = os.path.join(save_path, "transformer_config.pkl")
-    with open(pkl_path, "wb") as f:
-        pickle.dump(provider, f)
-    logger.info(f"Provider config saved to {pkl_path}")
+    try:
+        with open(pkl_path, "wb") as f:
+            pickle.dump(provider, f)
+        logger.info(f"Provider config saved to {pkl_path}")
+    except Exception as e:
+        logger.warning(f"Skipped provider pickle dump to {pkl_path}: {type(e).__name__}: {e}")
 
     json_path = os.path.join(save_path, "transformer_config.json")
     with open(json_path, "w") as f:

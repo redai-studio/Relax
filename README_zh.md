@@ -16,7 +16,7 @@
   <a href="https://arxiv.org/abs/2604.11554">
     <img src="https://img.shields.io/static/v1?label=arXiv&message=Paper&color=red" alt="arXiv">
   </a>
-  <a href="https://redai-studio.github.io/Relax">
+  <a href="https://redai-studio.github.io/Relax/zh/">
     <img src="https://img.shields.io/badge/docs-latest-brightgreen.svg" alt="Documentation">
   </a>
   <a href="https://github.com/redai-studio/Relax/discussions/48" target="_blank">
@@ -119,24 +119,24 @@ Relax 专为**全模态强化学习训练**设计 —— 文本、视觉、音�
 
 | 模型系列                                                             | 规模                                       | 模态               | 典型任务                                                                           | 后端     |
 | :------------------------------------------------------------------- | :----------------------------------------- | :----------------- | :--------------------------------------------------------------------------------- | :------- |
-| **Qwen3**                                                            | 4B, 30B-A3B (MoE)                          | 文本               | 数学推理、代码生成、多轮对话、工具调用                                             | Megatron |
-| **Qwen3-VL**                                                         | 4B, 30B-A3B                                | 视觉 + 语言        | 视觉问答、图像理解、多模态推理                                                     | Megatron |
-| **Qwen3.5**                                                          | 4B, 9B, 27B, 35B-A3B, 122B-A10B, 397B-A17B | 文本 + 视觉        | 推理、视觉问答、多模态推理                                                         | Megatron |
-| **Qwen3-Omni**                                                       | 30B-A3B                                    | 文本 + 视觉 + 音频 | 图文音频联合问答、全模态理解                                                       | Megatron |
-| **Qwen3.6**                                                          | 27B, 35B-A3B                               | 文本 + 视觉        | 推理、视觉问答、多模态推理                                                         | Megatron |
-| **Qwen3.8**                                                          | 27B                                        | 文本 + 视觉        | 推理、视觉问答、多模态推理                                                         | Megatron |
-| **[Qwen3.8-Flash-Next](docs/zh/guide/qwen38-long-context.md)**       | —                                          | 文本 + 视觉        | 长上下文指令遵循、数学推理、视觉推理                                               | Megatron |
 | **Qwen4**                                                            | 35B-A3B (MoE)                              | 文本 + 图像        | [长上下文指令遵循](docs/zh/guide/qwen38-long-context.md#qwen4)、数学推理、视觉推理 | Megatron |
-| **GLM5**                                                             | 744B-A40B (MoE)                            | 文本               | 数学推理、代码生成、多轮对话                                                       | Megatron |
-| **DeepSeek-V4-Flash-0731**                                           | MoE                                        | 文本               | 数学推理                                                                           | Megatron |
-| **DeepSeek-V4.1-Flash-1017**                                         | MoE                                        | 文本 + 图像        | 视觉问答、多模态推理                                                               | Megatron |
-| **Gemma 4**                                                          | 26B-A4B (MoE)                              | 文本               | 数学推理                                                                           | Megatron |
-| **[Gemma 4](docs/zh/guide/sft-training.md#gemma4-31b-文本-64k-sft)** | 31B                                        | 文本 + 图像        | 多轮对话、[视觉问答](docs/zh/guide/sft-training.md#gemma4-31b-packed-图像-sft)     | Megatron |
-| **Keye-VL 2.0**                                                      | 30B-A3B (MoE)                              | 文本 + 图像        | 数学推理、视觉推理                                                                 | Megatron |
-| **Kimi K2.6**                                                        | ~1T-A32B (MoE)                             | 视觉 + 语言        | 视觉问答、多模态推理                                                               | Megatron |
-| **Kimi K3**                                                          | ~2.78T (MoE)                               | 视觉 + 语言        | 常识推理、图像描述、视觉推理                                                       | Megatron |
+| **[Qwen3.8-Flash-Next](docs/zh/guide/qwen38-long-context.md)**       | —                                          | 文本 + 视觉        | 长上下文指令遵循、数学推理、视觉推理                                               | Megatron |
+| **Qwen3.8**                                                          | 27B                                        | 文本 + 视觉        | 推理、视觉问答、多模态推理                                                         | Megatron |
+| **Qwen3.6**                                                          | 27B, 35B-A3B                               | 文本 + 视觉        | 推理、视觉问答、多模态推理                                                         | Megatron |
+| **Qwen3.5**                                                          | 4B, 9B, 27B, 35B-A3B, 122B-A10B, 397B-A17B | 文本 + 视觉        | 推理、视觉问答、多模态推理                                                         | Megatron |
+| **Qwen3-VL**                                                         | 4B, 30B-A3B                                | 视觉 + 语言        | 视觉问答、图像理解、多模态推理                                                     | Megatron |
+| **Qwen3-Omni**                                                       | 30B-A3B                                    | 文本 + 视觉 + 音频 | 图文音频联合问答、全模态理解                                                       | Megatron |
+| **Qwen3**                                                            | 4B, 30B-A3B (MoE)                          | 文本               | 数学推理、代码生成、多轮对话、工具调用                                             | Megatron |
 | **Kimi K3.1 Pro**                                                    | —                                          | 文本 + 图像        | 视觉问答                                                                           | Megatron |
+| **Kimi K3**                                                          | ~2.78T (MoE)                               | 视觉 + 语言        | 常识推理、图像描述、视觉推理                                                       | Megatron |
+| **Kimi K2.6**                                                        | ~1T-A32B (MoE)                             | 视觉 + 语言        | 视觉问答、多模态推理                                                               | Megatron |
+| **DeepSeek-V4.1-Flash-1017**                                         | MoE                                        | 文本 + 图像        | 视觉问答、多模态推理                                                               | Megatron |
+| **DeepSeek-V4-Flash-0731**                                           | MoE                                        | 文本               | 数学推理                                                                           | Megatron |
+| **Keye-VL 2.0**                                                      | 30B-A3B (MoE)                              | 文本 + 图像        | 数学推理、视觉推理                                                                 | Megatron |
+| **[Gemma 4](docs/zh/guide/sft-training.md#gemma4-31b-文本-64k-sft)** | 31B                                        | 文本 + 图像        | 多轮对话、[视觉问答](docs/zh/guide/sft-training.md#gemma4-31b-packed-图像-sft)     | Megatron |
+| **Gemma 4**                                                          | 26B-A4B (MoE)                              | 文本               | 数学推理                                                                           | Megatron |
 | **[dots.mocr](https://huggingface.co/rednote-hilab/dots.mocr)**      | 3B                                         | 视觉 + 语言        | OCR、文档理解、多模态推理                                                          | Megatron |
+| **GLM5**                                                             | 744B-A40B (MoE)                            | 文本               | 数学推理、代码生成、多轮对话                                                       | Megatron |
 
 > 📖 新模型架构通过 Megatron Bridge 接入；Rollout、训练与权重转换所需的适配点请参阅[外部模型接入指南](docs/zh/guide/external-model-integration.md)。
 
@@ -216,56 +216,6 @@ training step 0/200
 Relax 保存的 checkpoint 为 Megatron DCP 格式，可通过 `scripts/tools/convert_torch_dist_to_hf_bridge.py` 转换为 HuggingFace 权重。
 
 > 📖 完整教程：[快速上手指南](docs/zh/guide/quick-start.md) · [自定义训练](docs/zh/guide/customize-training.md) · [配置指南](docs/zh/guide/configuration.md)
-
-______________________________________________________________________
-
-## ⚡ 核心特性
-
-### 基于 TransferQueue 的全异步训练
-
-在全异步模式下，Rollout、Actor、ActorFwd、Reference、Advantages 运行在**独立 GPU 集群**上完全并行。三大机制共同保证高吞吐：
-
-- **StreamingDataLoader** — Actor 在 Rollout 增量写入 TransferQueue 的同时即可开始消费样本，消除阶段之间的 GPU 空闲。
-- **可配置 staleness** — `--max-staleness` 精确控制数据新鲜度，在 on-policy 准确性与训练吞吐之间灵活权衡。
-- **DCS 权重同步** — 每一步训练结束后，权重通过分布式 Checkpoint 服务（DCS）以 NCCL 广播方式从 Actor 分发至 Rollout/ActorFwd/Reference，与下一步训练计算重叠。
-
-### Agentic RL
-
-Relax 为多轮闭环"执行 → 观察 → 决策"训练提供一等公民支持：
-
-- **多轮采样 + loss masking** — 模型输出（mask=1）与环境观察（mask=0）清晰区分，只有模型动作参与训练。
-- **环境与 Rollout 解耦** — 标准 `BaseInteractionEnv` 接口（`reset`、`step`、`format_observation`）让环境独立于采样器演进。
-- **VLM 多模态上下文累积** — Rollout 侧的 `image_data` 与训练侧的 `multimodal_train_inputs` 每轮增量合并，确保多轮视觉观察正确拼接。
-- **灵活的终止条件** — 组合 `max_turns`、token 预算耗尽与环境 `done` 信号。DeepEyes 示例展示了 Qwen3-VL-30B-A3B 的 Agentic 多轮 GRPO 训练。
-
-### Rollout 弹性扩缩容
-
-由于 RL 训练中 60–70% 的时间花在 Rollout 阶段，Relax 通过 **HTTP REST API** 在训练过程中动态增减推理引擎，无需中断训练循环：
-
-- **`ray_native`** 模式 — 指定目标引擎数量，Relax 自动在当前 Ray 集群内分配资源并启动新的 SGLang 引擎。
-- **`external`** 模式 — 注册部署在其他集群的 SGLang 引擎，面向跨集群联邦推理，适合抢占式或闲置资源。
-
-扩缩容操作异步、幂等、互斥，支持优雅缩容（等待在途请求完成）与取消回滚。启动参数定义的初始引擎受保护，只有动态添加的引擎可被缩容。
-
-### Megatron 训练后端与 SGLang 推理
-
-训练后端采用 **Megatron-LM**，完整支持 Tensor / Pipeline / Context / Expert 并行，适配 MoE 与超深模型。推理后端采用 **SGLang** 并统一管理进程生命周期。新模型架构通过 Megatron Bridge 接入，HF ↔ Megatron 权重自动转换。
-
-### 可插拔奖励中心
-
-内置数学（DeepScaler、DAPO）、GPQA、F1、IFBench、多选题、多模态 Open-R1，以及 **GenRM**（生成式 LLM-as-judge）等奖励函数。自定义奖励只需在 `relax/engine/rewards/` 中添加一个文件。
-
-### 生产级运维
-
-- **HealthManager** — 心跳监控 + 两级自动恢复（优先就地恢复，失败后全局重启）。
-- **Metrics Service** — 集中式 Ray Serve 部署，向 TensorBoard、WandB、ClearML 分发指标。
-- **Notifications** — 通过 Apprise 发送实时训练告警（Slack、微信、邮件等）。
-
-______________________________________________________________________
-
-## 📚 文档
-
-完整的双语文档请访问 **[redai-studio.github.io/Relax](https://redai-studio.github.io/Relax)**。
 
 ______________________________________________________________________
 

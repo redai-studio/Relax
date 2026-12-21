@@ -110,6 +110,7 @@ def test_direct_matches_installed_sglang_fused_moe_loader(monkeypatch, tp, ep, d
     )
     for rank, (expert_rank, expert_tp_rank) in enumerate(ranks):
         receiver_layer._expert_storage_rank = expert_rank
+        receiver_layer.moe_tp_rank = expert_tp_rank
         w13, w2 = (
             torch.empty(e // ep, 2 * i // moe_tp, h, dtype=torch.bfloat16),
             torch.empty(e // ep, h, i // moe_tp, dtype=torch.bfloat16),
@@ -118,9 +119,9 @@ def test_direct_matches_installed_sglang_fused_moe_loader(monkeypatch, tp, ep, d
             local_expert = layer_module.FusedMoE._map_global_expert_id_to_local_expert_id(receiver_layer, expert)
             if local_expert == -1:
                 continue
-            layer_module.FusedMoE._load_w13(receiver_layer, w13[local_expert], 0, "w1", gate[expert], expert_tp_rank)
-            layer_module.FusedMoE._load_w13(receiver_layer, w13[local_expert], 0, "w3", up[expert], expert_tp_rank)
-            layer_module.FusedMoE._load_w2(receiver_layer, w2[local_expert], 1, "w2", down[expert], expert_tp_rank)
+            layer_module.FusedMoE._load_w13(receiver_layer, w13[local_expert], 0, "w1", gate[expert])
+            layer_module.FusedMoE._load_w13(receiver_layer, w13[local_expert], 0, "w3", up[expert])
+            layer_module.FusedMoE._load_w2(receiver_layer, w2[local_expert], 1, "w2", down[expert])
         assert torch.equal(w13, layout.shard(torch.cat((gate, up), dim=1), "gate_up_proj", rank))
         assert torch.equal(w2, layout.shard(down, "down_proj", rank))
 

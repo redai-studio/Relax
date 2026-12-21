@@ -85,9 +85,9 @@ def test_wholepack_real_sampler_checkpoint_replay(oversize, dp, gbs, tp, capacit
     import transfer_queue
 
     if vars(transfer_queue).get("__relax_ci_stub__", False) or not hasattr(transfer_queue, "SeqlenBalancedSampler"):
-        pytest.skip("Requires Docker-pinned TransferQueue 9784ad0")
+        pytest.skip("Requires the pinned TransferQueue sampler")
     if "assignment_transform" not in inspect.signature(transfer_queue.SeqlenBalancedSampler.sample).parameters:
-        pytest.skip("Requires the image-built TransferQueue assignment_transform patch")
+        pytest.skip("Requires the image-built TransferQueue assignment_transform callback")
 
     class Partition:
         def __init__(self):
@@ -233,7 +233,7 @@ def test_real_assignment_api_owns_cache_and_checkpoint_replay(invalid):
 
     cls = getattr(transfer_queue, "SeqlenBalancedSampler", None)
     if cls is None or "assignment_transform" not in inspect.signature(cls.sample).parameters:
-        pytest.skip("Requires the image-built TransferQueue assignment_transform patch")
+        pytest.skip("Requires the image-built TransferQueue assignment_transform callback")
     sampler = cls(n_samples_per_prompt=1, dp_size=2)
     calls = []
 

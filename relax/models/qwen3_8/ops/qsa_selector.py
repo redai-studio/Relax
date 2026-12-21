@@ -22,7 +22,7 @@ def _score_kernel(
     scale: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     row = offsets // columns
     col = offsets % columns
     valid = row < rows

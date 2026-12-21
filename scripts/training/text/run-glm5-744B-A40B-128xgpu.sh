@@ -136,9 +136,8 @@ OPTIMIZER_ARGS=(
 SGLANG_ARGS=(
    --rollout-num-gpus-per-engine 64
    --sglang-mem-fraction-static 0.7
-   --sglang-enable-dp-attention
    --sglang-ep-size 64
-   --sglang-dp-size 64
+   --sglang-attn-dp-size 64
    --sglang-moe-dense-tp-size 1
    --sglang-enable-dp-lm-head
 
@@ -156,7 +155,7 @@ SGLANG_ARGS=(
    --sglang-page-size 64
    --sglang-nsa-decode-backend flashmla_sparse
    --sglang-nsa-prefill-backend flashmla_sparse
-   --sglang-attention-backend nsa
+   --sglang-attention-backend dsa
    --sglang-cuda-graph-max-bs 8
 
    --sglang-max-running-requests 512

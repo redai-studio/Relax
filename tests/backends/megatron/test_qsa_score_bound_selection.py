@@ -15,8 +15,8 @@ import torch
 
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
-    reason="QSA DoSA requires an SM103 GPU",
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((9, 0), (10, 3)),
+    reason="QSA DoSA requires an SM90 or SM103 GPU",
 )
 
 

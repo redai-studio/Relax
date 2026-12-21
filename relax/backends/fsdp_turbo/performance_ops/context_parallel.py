@@ -79,3 +79,71 @@ def qsa_forward(self, hidden_states, position_embeddings, attention_mask, *, uly
     output = ulysses_all_to_all(output.contiguous(), ulysses_group, scatter_dim=1, gather_dim=2)
     output = output[:, :, :heads].reshape(batch, local_length, -1) * torch.sigmoid(gate)
     return self.o_proj(output), None
+
+
+def qsa_grouped_forward(self, hidden_states, position_embeddings, attention_mask, *, ulysses_group, **kwargs):
+    from fsdp_turbo.distributed.context_parallel.kv_allgather.utils import kv_allgather
+    from fsdp_turbo.distributed.context_parallel.ulysses.ulysses_attention import _gather_sequence
+    from fsdp_turbo.distributed.context_parallel.ulysses.utils import ulysses_all_to_all
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import apply_rotary_pos_emb
+
+    from .qsa_grouped_ascendc import grouped_attention, validate_grouped_qsa
+
+    batch, local_length, _ = hidden_states.shape
+    if batch != 1:
+        raise ValueError("Grouped QSA currently requires the validated MBS=1 pipeline")
+    size, rank = dist.get_world_size(ulysses_group), dist.get_rank(ulysses_group)
+    padded_length = local_length * size
+    length = kwargs["cp_sequence_length"]
+    if not 0 < length <= padded_length or attention_mask is None or attention_mask.shape != (batch, padded_length):
+        raise ValueError("Ulysses QSA requires original sequence length and full padded validity")
+    budget, block = self.indexer.token_budget, self.indexer.compress_ratio
+    heads, kv_heads = self.config.num_attention_heads, self.config.num_key_value_heads
+    validate_grouped_qsa(budget, block, self.head_dim, heads, kv_heads, size)
+    if self.training and self.attention_dropout:
+        raise ValueError("Grouped QSA requires dropout=0")
+    torch._assert_async(attention_mask[:, :length].eq(1).all(), "Grouped QSA requires one unpadded causal sequence")
+    local_heads = heads // size
+    query, gate = self.q_proj(hidden_states).view(batch, local_length, heads, self.head_dim * 2).chunk(2, -1)
+    gate = gate.reshape(batch, local_length, -1)
+    query = self.q_norm(query).transpose(1, 2)
+    key = self.k_norm(self.k_proj(hidden_states).view(batch, local_length, kv_heads, self.head_dim)).transpose(1, 2)
+    value = self.v_proj(hidden_states).view(batch, local_length, kv_heads, self.head_dim).transpose(1, 2)
+    query, key = apply_rotary_pos_emb(query, key, *position_embeddings)
+    query = ulysses_all_to_all(query, ulysses_group, scatter_dim=1, gather_dim=2)[:, :, :length].contiguous()
+    key = kv_allgather(key, ulysses_group, gather_dim=2)[:, :, :length]
+    value = kv_allgather(value, ulysses_group, gather_dim=2)[:, :, :length]
+    with torch.no_grad():
+        full_hidden = _gather_sequence(hidden_states.detach(), ulysses_group)[:, :length]
+        full_positions = tuple(_gather_sequence(x.detach(), ulysses_group)[:, :length] for x in position_embeddings)
+        selected = self.indexer(full_hidden, full_positions, None, return_block_ids=True)
+        prefix = min(length, budget + block - 1)
+        slots = torch.arange(budget // block + 1, dtype=torch.int32, device=hidden_states.device)
+        rows = torch.arange(prefix, dtype=torch.int32, device=hidden_states.device)
+        dense = torch.where(slots[None, :] <= rows[:, None] // block, slots[None, :], -1)
+        blocks = torch.cat((dense, selected[0]), dim=0)
+        carrier = torch.where(blocks >= 0, blocks * block, -1).contiguous()
+        cu = torch.tensor([0, length], dtype=torch.int64, device=hidden_states.device)
+        row_ids = torch.arange(length, dtype=torch.int32, device=hidden_states.device).view(1, -1)
+    # A rank can own partial groups at either end of its contiguous Q slice.
+    q_per_kv = heads // kv_heads
+    start, end = rank * local_heads, (rank + 1) * local_heads
+    first, stop = start // q_per_kv, (end - 1) // q_per_kv + 1
+    q_splits = tuple(min(end, (i + 1) * q_per_kv) - max(start, i * q_per_kv) for i in range(first, stop))
+    output = grouped_attention(
+        query[0].transpose(0, 1),
+        key[0, first:stop].transpose(0, 1),
+        value[0, first:stop].transpose(0, 1),
+        carrier,
+        row_ids,
+        cu,
+        cu,
+        (0, length),
+        (0, length),
+        self.scaling,
+        q_splits=q_splits,
+    ).unsqueeze(0)
+    output = F.pad(output, (0, 0, 0, 0, 0, padded_length - length))
+    output = ulysses_all_to_all(output.contiguous(), ulysses_group, scatter_dim=1, gather_dim=2)
+    output = output.reshape(batch, local_length, -1) * torch.sigmoid(gate)
+    return self.o_proj(output), None
