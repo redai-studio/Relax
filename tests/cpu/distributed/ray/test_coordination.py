@@ -229,6 +229,53 @@ class TestGCTerminalRequests:
 
 
 class TestCheckAndHandleEvictions:
+    def test_sigterm_before_monitor_poll_blocks_elastic_weight_update(self, patch_ray_get):
+        engine = make_mock_engine(evicted=True)
+        group = make_engine_group(engines=[engine], is_scaled_out=True)
+        group.pg = (MagicMock(), [], [])
+        server = make_rollout_server(engine_groups=[group])
+        manager = create_test_manager(args=group.args, servers={"default": server})
+
+        # Manually added replicas on jobs without the autoscaler retain their original admission path.
+        assert manager.set_weight_updating(True)
+        engine.is_evicted.remote.assert_not_called()
+        manager.set_weight_updating(False)
+
+        manager.args._relax_elastic_rollout_enabled = True
+        with patch("ray.wait", side_effect=lambda refs, **kwargs: (refs, [])):
+            assert not manager.set_weight_updating(True)
+            assert not manager._is_weight_updating
+        engine.shutdown.remote.assert_not_called()
+
+    def test_elastic_eviction_waits_for_weight_update_then_skips_drain_sleep(self, patch_ray_get):
+        engine = make_mock_engine()
+        group = make_engine_group(engines=[engine], is_scaled_out=True)
+        group.pg = (MagicMock(), [], [])
+        group.args._relax_elastic_rollout_enabled = True
+        server = make_rollout_server(engine_groups=[group])
+        manager = create_test_manager(args=group.args, servers={"default": server})
+        manager._training_weight_updating = True
+
+        def finish_update(_seconds):
+            assert group.lifecycle_status is EngineGroupLifecycle.DRAINING
+            engine.unregister_from_router.remote.assert_not_called()
+            engine.unregister_dcs.remote.assert_not_called()
+            manager.set_weight_updating(False)
+
+        with (
+            patch("relax.distributed.ray.rollout.time.sleep", side_effect=finish_update) as wait,
+            patch("asyncio.sleep", new_callable=AsyncMock) as drain,
+            patch("ray.util.remove_placement_group"),
+        ):
+            manager._handle_evictions([("default", group, 0)])
+
+        wait.assert_called_once()
+        drain.assert_not_awaited()
+        engine.unregister_from_router.remote.assert_called_once()
+        engine.unregister_dcs.remote.assert_called_once()
+        engine.shutdown.remote.assert_called_once()
+        assert manager.set_weight_updating(True)
+
     def test_detects_evicted_engines(self, patch_ray_get):
         e_normal = make_mock_engine(evicted=False)
         e_evicted = make_mock_engine(evicted=True)
