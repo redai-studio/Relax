@@ -7,12 +7,39 @@ import logging
 import os
 import sys
 from argparse import Namespace
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
 from relax.utils import profile_utils
+
+
+@pytest.mark.parametrize("event", ["oom", "scheduled", "failed_oom"])
+def test_torch_memory_profiler_preserves_first_snapshot(monkeypatch, tmp_path, event):
+    observers = []
+    memory = Mock()
+    monkeypatch.setattr(profile_utils.torch._C, "_cuda_attach_out_of_memory_observer", observers.append, raising=False)
+    monkeypatch.setattr(profile_utils.device_utils, "get_torch_device_module", lambda: profile_utils.torch.cuda)
+    monkeypatch.setattr(profile_utils.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(profile_utils.torch.cuda, "memory", memory)
+    monkeypatch.setattr(profile_utils, "print_memory", Mock())
+    args = Namespace(memory_snapshot_dir=str(tmp_path), memory_snapshot_path="snapshot.pickle")
+    recorder = profile_utils._TorchMemoryProfiler(args)
+    recorder.start()
+    [observe] = observers
+    if event == "failed_oom":
+        memory._dump_snapshot.side_effect = [OSError("write failed"), None]
+    if event != "scheduled":
+        observe(0, 1, 2, 3)
+        memory._dump_snapshot.assert_called_once()
+    if event == "oom":
+        observe(0, 1, 2, 3)
+    recorder.stop()
+    observe(0, 1, 2, 3)
+    assert memory._dump_snapshot.call_count == (2 if event == "failed_oom" else 1)
+    memory._record_memory_history.assert_called_with(enabled=None)
 
 
 @pytest.mark.parametrize("initialized", [False, True])
@@ -111,7 +138,7 @@ def test_train_output_dir_does_not_redirect_other_profilers(monkeypatch, tmp_pat
     assert profile_utils._get_train_trace_dir(args) == "train-only"
     snapshot = profile_utils._BaseMemoryProfiler(args)
     assert snapshot._dump_path().parent.as_posix() == "traces/run/memory_snapshot"
-    assert profile_utils._get_sglang_trace_dir(args) == "traces/run/sglang_trace"
+    assert Path(profile_utils._get_sglang_trace_dir(args)).as_posix() == "traces/run/sglang_trace"
 
 
 def test_train_profiler_falls_back_to_add_metadata_json(monkeypatch, tmp_path):

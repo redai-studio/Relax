@@ -881,3 +881,31 @@ RAY_NO_WAIT=1 CKPT=/path/to/gemma4 PROMPT_DATA=/path/to/image-messages.jsonl \
 视觉特征在唯一一次 sequence-parallel scatter 前写入 embedding。processor 插入的图像分隔符和展开的图像 tokens 均不参与 loss。注意力遵循 [Transformers 5.16 Gemma4 mask](https://github.com/huggingface/transformers/blob/v5.16.0/src/transformers/models/gemma4/modeling_gemma4.py)：全局层保持因果；当 `use_bidirectional_attention="vision"` 时，滑窗层采用 `(因果 OR 同图像) AND 滑动窗口`。不同 packed 样本之间保持隔离。
 
 适配器支持 CP1、PP1 的图像输入；音频、视频和 MoE VL 接入不在此 profile 范围内。建议保留默认超长策略 `skip`，保证图像 features 与 tokens 对齐。整模 CUDA 数值一致性、TP8 图像训练、64K 显存／稳定性及训练后视觉权重导出仍需在目标环境验证；CPU 适配器测试仅验证接口与梯度链路。
+
+### FSDPTurbo Profiling
+
+Relax的FSDPTurbo训练后端直接读取`--turbo-config`中的`run.profile`。例如，用以下配置只采集全局rank 0的第5个训练步。
+
+```yaml
+run:
+  profile:
+    enabled: true
+    ranks: [0]
+    wait_steps: 0
+    warmup_steps: 0
+    active_steps: 1
+    repeat: 1
+    skip_first: 4
+    output_dir: ./profile
+    record_shapes: false
+    profile_memory: false
+    with_stack: false
+```
+
+按actor完成的训练步推进采集，每步可包含多个微批。`ranks: null`采集全部全局rank，`ranks: []`不采集。`output_dir`相对于训练进程工作目录，也可以使用所有采集rank可写的绝对路径。开启`run.profile.enabled`后使用Turbo调度，旧的`RELAX_PROFILE_MB`微批调试路径停用。
+
+显存快照按从 0 开始的 `rollout_id` 计步，覆盖训练微批、优化器更新、本步同步执行的 checkpoint 保存和权重同步，在评估前结束。后台异步写入在本步返回后发生的异常不在采集范围内。
+
+启用 `--record-memory-history` 且 `--profile-target` 包含 `train_overall` 时，命中 rank 过滤条件的 Torch 进程级记录器优先，同一 rank 的 Turbo 窗口采集在本次运行中停用。设置 `--memory-snapshot-num-steps N` 后，进程级记录器在 `rollout_id=N-1` 完成时保存快照。续训起始步已越过该步时不启动进程级记录器，Turbo 窗口仍按自身配置采集。正常提前结束时仅关闭记录器，不补写定时快照。训练异常（包括 DCP 保存失败）会触发一次快照保存尝试，若 CUDA OOM 回调已保存现场，则保留该快照。
+
+AdamWSwap 的 `prefetch_states_at_backward` 建议指定唯一模块名。若匹配多个模块，actor 会告警并沿用遍历时的首个匹配项。该模块可能在反向较晚时才执行，缩短预取与计算重叠的时间。
