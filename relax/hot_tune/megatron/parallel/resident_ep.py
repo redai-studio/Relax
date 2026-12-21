@@ -2,6 +2,7 @@
 
 """Replace routed experts on existing Megatron training ranks."""
 
+import gc
 import os
 import tempfile
 import time
@@ -365,6 +366,9 @@ class ResidentExpertParallel:
 
     @torch.no_grad()
     def _build(self, size, timings):
+        # Retired DDP hooks can keep whole expert buffers alive in cycles.
+        if not self.cache_layouts:
+            gc.collect()
         started = time.monotonic()
         groups = self._groups(size)
         timings["groups_s"] = time.monotonic() - started
@@ -473,12 +477,15 @@ class ResidentExpertParallel:
                 if storage.data_ptr() not in retired_storage:
                     elements = storage.nbytes() // master.element_size()
                     retired_storage[storage.data_ptr()] = master.as_strided((elements,), (1,), storage_offset=0)
-        self.actor.optimizer = ChainedOptimizer([self.dense_optimizer, new_expert])
+        # Training callbacks can retain the original chain. Keep its identity
+        # while replacing the expert child and the donor DDP references.
+        optimizer = self.actor.optimizer
+        replacement = ChainedOptimizer([self.dense_optimizer, new_expert])
+        optimizer.chained_optimizers[:] = replacement.chained_optimizers
+        optimizer.model_chunks = replacement.model_chunks
         if retired_storage:
             self.inactive_pinned_storage = list(retired_storage.values())
-        self.actor._train_state_offloader.optimizer = self.actor.optimizer
         scheduler = self.actor.opt_param_scheduler
-        scheduler.optimizer = self.actor.optimizer
         scheduler.num_steps = self.initial_steps
         scheduler.step(0)
         mpu._EXPERT_MODEL_PARALLEL_GROUP = groups.ep
