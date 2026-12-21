@@ -1008,10 +1008,9 @@ index 235a616..49585f0 100644
          """
          Maintain the expert bias in float32.
 diff --git a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py b/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
-index c87ccd5ff..dce1f6b07 100644
 --- a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
 +++ b/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
-@@ -271,7 +271,9 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
+@@ -271,7 +271,9 @@
                  orig_param = param
                  cpu_copy = False
                  if offload_params_numel < offload_threshold and param.is_cuda:
@@ -1022,3 +1021,26 @@ index c87ccd5ff..dce1f6b07 100644
                      offload_params_numel += param.numel()
                      cpu_copy = True
                  if self.param_update_in_fp32 and param.dtype != torch.float32:
+@@ -373,12 +375,18 @@
+             fp32_param = self.param_to_fp32_param[param]
+             fp32_param.data.copy_(v["master_param"])
+ 
++    @torch.no_grad()
+     def update_fp32_param_by_new_param(self):
+         """
+-        Update the fp32 parameters by the new parameters.
+-        """
+-        for param, fp32_param in self.param_to_fp32_param.items():
+-            fp32_param.data.copy_(param)
++        Refresh optimizer copies after loading new model parameters.
++
++        Already-FP32 parameters can also have a separate CPU copy, even though
++        they are absent from param_to_fp32_param. Leaving that copy stale would
++        overwrite the loaded model parameter on the first optimizer step.
++        """
++        for param, inner_param in self.param_to_inner_param.items():
++            if inner_param is not param:
++                inner_param.copy_(param)
+ 
+     def _register_load_state_dict_hooks(self):
+         def pre_load_state_dict_hook(self, state_dict):
