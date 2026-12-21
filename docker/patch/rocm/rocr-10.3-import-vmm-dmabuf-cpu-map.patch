@@ -1,0 +1,28 @@
+ROCr (libhsa-runtime64), ROCm 10.3 release line: CPU-map imported VMM dma-bufs through the dma-buf fd.
+Without it, CUDA/HIP-IPC reads of VMM memory exported from GPUs other than 0 return wrong data with no
+error (seen on MI308X, not on MI350X), which corrupts colocated rollout weights on engines 1-7.
+Upstream ROCm/rocm-systems commit 6d77f814a5 (PR 17308), first in ROCm 10.4; applied onto
+release/therock-10.3 at c6a97ad0d9.
+
+diff --git a/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/runtime.cpp b/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/runtime.cpp
+index bb2a7d048..7011b35cf 100644
+--- a/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/runtime.cpp
++++ b/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/runtime.cpp
+@@ -4707,6 +4707,17 @@ hsa_status_t Runtime::MappedHandleAllowedAgent::EnableAccess(hsa_access_permissi
+ 
+     MemoryHandle* memHandle = mappedHandle->mem_handle;
+ 
++    // Map imported dma-bufs through the fd so the exporting device services CPU faults.
++    // A render-node offset from any other device SIGBUSes on first access.
++    if (memHandle->imported && !memHandle->is_fabric_handle) {
++      if (!rocr::os::MapMemory(va, size, PermissionsToMemProt(perms),
++                               memHandle->driver_handle.dmabuf_fd, mappedHandle->offset)) {
++        return HSA_STATUS_ERROR;
++      }
++      permissions = perms;
++      return HSA_STATUS_SUCCESS;
++    }
++
+     // For imported handles, we don't have a region/drm_owner 
+     // we can import into first enabled gpu agent for getting an mmap_offset
+     if (!memHandle->drm_owner && memHandle->imported) {

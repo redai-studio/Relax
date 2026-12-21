@@ -118,17 +118,21 @@ Hopper and CUDA 12 retain their existing backend selection.
 
 ## Build the ROCm Image
 
-ROCm pins Megatron Bridge `6862ee170`, Megatron Core `4a4de8657`, and
-`patch/megatron/20260915-4a4de8657.patch`. Keep changes for this checkout in
-that versioned patch. The build applies its `common` and `cu13` sections in
-order to retain the Kimi and checkpoint fixes.
+ROCm pins the same Megatron Bridge `137121984` and Megatron Core `f78809f6d` as
+the CUDA images, with `patch/megatron/20261118-f78809f6d.patch`. Keep changes for
+this checkout in that versioned patch. The build applies its `common` and `cu13`
+sections in order.
 
-`docker/Dockerfile.rocm` targets AMD Instinct GPUs; `GPU_ARCH` selects the variant:
+`docker/Dockerfile.rocm` targets AMD Instinct GPUs. It builds on
+`rocm/primus:v26.11` (ROCm 10.3, torch 2.15, Transformer Engine, flash-attn and
+aiter for both architectures) and builds SGLang v1.0.0 from source with the same
+Relax patches as `Dockerfile.cu13`, plus the ROCm fixes in `patch/rocm`.
+`GPU_ARCH` selects the variant:
 
-| `GPU_ARCH`         | GPUs           | SGLang base image                      |
-| ------------------ | -------------- | -------------------------------------- |
-| `gfx950` (default) | MI350X, MI355X | `lmsysorg/sglang:v0.5.21-rocm10-mi35x` |
-| `gfx942`           | MI300X, MI325X | `lmsysorg/sglang:v0.5.21-rocm10-mi30x` |
+| `GPU_ARCH`         | GPUs           | Notes                                                                           |
+| ------------------ | -------------- | ------------------------------------------------------------------------------- |
+| `gfx950` (default) | MI350X, MI355X |                                                                                 |
+| `gfx942`           | MI300X, MI308X | Rebuilds ROCr with rocm-systems `6d77f814a5` (VMM IPC import fix, in ROCm 10.4) |
 
 ```bash
 docker build -f docker/Dockerfile.rocm -t relax:dev-rocm-gfx950 .

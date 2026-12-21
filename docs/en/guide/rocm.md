@@ -2,25 +2,24 @@
 
 Relax runs on AMD Instinct GPUs through a ROCm Docker image built from `docker/Dockerfile.rocm`. The training scripts, launchers, and configuration are the same as on NVIDIA GPUs; the image supplies a ROCm build of the software stack underneath them:
 
-- **Base**: SGLang's official ROCm 10 image (Ubuntu 24.04, ROCm 10 SDK, PyTorch 2.11 for ROCm, aiter kernels), pinned by digest.
-- **SGLang 0.5.21** with the same Relax patch, Rust radix-tree cache, and DP-aware router as the CUDA 13 image, plus a ROCm fix from `docker/patch/rocm/`.
-- **Megatron** built from the same Megatron-Bridge commit and patch sequence as the CUDA 13 image.
-- **Transformer Engine, apex, and flash-attn** as prebuilt ROCm wheels, checked against SHA-256 digests during the build.
+- **Base**: `rocm/primus:v26.11` (ROCm 10.3 SDK, PyTorch 2.15 for ROCm, Transformer Engine, flash-attn and aiter kernels for both GPU generations), pinned by digest.
+- **SGLang v1.0.0** built from source with the same Relax patch, Rust radix-tree cache, and DP-aware router as the CUDA 13 image, plus the ROCm fixes in `docker/patch/rocm/`.
+- **Megatron** built from the same Megatron-Bridge and Megatron-Core commits and patch as the CUDA 13 image.
 
 ## Supported GPUs
 
-The `GPU_ARCH` build argument selects the GPU generation. Each value uses a matching SGLang base image and set of prebuilt wheels.
+The `GPU_ARCH` build argument selects the GPU generation. Both values use the same base image.
 
-| `GPU_ARCH` | GPUs | SGLang base image |
+| `GPU_ARCH` | GPUs | Notes |
 | --- | --- | --- |
-| `gfx950` (default) | MI350X, MI355X | `lmsysorg/sglang:v0.5.21-rocm10-mi35x` |
-| `gfx942` | MI300X, MI325X | `lmsysorg/sglang:v0.5.21-rocm10-mi30x` |
+| `gfx950` (default) | MI350X, MI355X | |
+| `gfx942` | MI300X, MI308X | Also rebuilds ROCr with the VMM IPC import fix from rocm-systems `6d77f814a5`, which first ships in ROCm 10.4. Without it, colocated rollout weights are corrupted on GPUs other than GPU 0. |
 
-Both targets come from the same Dockerfile. The `gfx942` variant has not yet been validated on MI300-series hardware, so check a short run before relying on it for long jobs.
+Both targets come from the same Dockerfile and were validated with Qwen3-30B-A3B smoke runs in colocate and fully async mode, on MI350X and MI308X.
 
 ## Build the Image
 
-Run the build from the repository root. The build does not need a GPU, but it downloads sources and packages from GitHub, PyPI, and the Rust toolchain servers, and the resulting image is about 50 GB.
+Run the build from the repository root. The build does not need a GPU, but it downloads sources and packages from GitHub, PyPI, and the Rust toolchain servers, and the resulting image is about 36 GB.
 
 ```bash
 cd Relax
@@ -28,13 +27,11 @@ cd Relax
 # MI350X / MI355X
 DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile.rocm -t relax:dev-rocm-gfx950 .
 
-# MI300X / MI325X
+# MI300X / MI308X
 DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile.rocm --build-arg GPU_ARCH=gfx942 -t relax:dev-rocm-gfx942 .
 ```
 
 Docker's standard proxy arguments (`--build-arg HTTP_PROXY=...`, `HTTPS_PROXY`, `NO_PROXY`) apply when the build host needs a proxy.
-
-The build stops at the `sha256sum -c SHA256SUMS` step if a prebuilt wheel no longer matches its recorded digest. That failure means the upstream release asset changed; review the new file before updating the digest in `docker/Dockerfile.rocm`.
 
 ## Start a Container
 
@@ -82,8 +79,8 @@ The image sets these environment variables. Keep them unless you are debugging t
 
 | Variable | Value | Purpose |
 | --- | --- | --- |
-| `HSA_ENABLE_IPC_MODE_LEGACY` | `1` | ROCm 7.2 and later share GPU memory between processes through dma-buf, which leaks exported memory in colocated training. Legacy IPC avoids the leak. |
+| `SGLANG_USE_AITER` | `1` | Uses aiter's MoE, attention and norm kernels, as SGLang's own ROCm images do. |
 | `RAY_ACCEL_ENV_VAR_OVERRIDE_ON_ZERO` | `0` | Keeps GPUs visible to Ray actors that request no GPUs, so device checks in those actors do not fail. |
 | `SGLANG_RUST_BUILD_MODE` | `never` | Uses the Rust radix-tree cache built into the image instead of compiling one in every new container. |
 
-The SGLang base image also enables aiter kernels with `SGLANG_USE_AITER=1`.
+aiter's fused MoE runs only when each GPU's share of the expert intermediate size is a multiple of 128; otherwise SGLang logs `aiter CK fused-MoE does not support this layer` and falls back to the Triton MoE kernel.
