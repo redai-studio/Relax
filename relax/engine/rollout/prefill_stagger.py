@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Leader-follower prefill staggering for homogeneous GRPO prompt groups (V4 P1-F).
+"""Leader-follower prefill staggering for homogeneous GRPO prompt groups (V4
+P1-F).
 
 When all responses of a prompt group share the same first-turn prefix and are
 pinned to one engine via manual group routing, submitting all G requests in the
@@ -75,18 +76,49 @@ def _sample_prompt_token_count(sample: Any) -> int | None:
     return None
 
 
+def _is_multi_engine_without_manual_routing(
+    args: Any,
+    routing_policies: Sequence[str] | None,
+) -> bool:
+    """Detect multi-engine rollouts where group requests are not pinned to one
+    engine."""
+    if routing_policies is None:
+        return False
+    if "manual" in routing_policies:
+        return False
+    server_urls = getattr(args, "sglang_server_urls", None)
+    if server_urls and len(server_urls) > 1:
+        return True
+    rollout_gpus = int(getattr(args, "rollout_num_gpus", 0) or 0)
+    gpus_per_engine = int(getattr(args, "rollout_num_gpus_per_engine", 0) or 0)
+    if rollout_gpus > 0 and gpus_per_engine > 0 and rollout_gpus // gpus_per_engine > 1:
+        return True
+    return False
+
+
 def is_eligible_for_prefill_stagger(
     config: PrefillStaggerConfig,
     group: Sequence[Any],
     *,
     evaluation: bool = False,
+    args: Any = None,
+    routing_policies: Sequence[str] | None = None,
 ) -> bool:
     """Only enable staggering for homogeneous first-turn training groups."""
     if not config.enabled or evaluation or len(group) <= 1:
         return False
 
+    if args is not None:
+        # Custom generators may not delegate to _generate(), where leader dispatch is signalled.
+        if getattr(args, "custom_generate_function_path", None):
+            return False
+        if _is_multi_engine_without_manual_routing(args, routing_policies):
+            return False
+
     first_id = _sample_prompt_identity(group[0])
     for sample in group:
+        if getattr(sample, "generate_function_path", None):
+            return False
         if int(getattr(sample, "response_length", 0) or 0) > 0:
             return False
         status = getattr(sample, "status", None)
@@ -164,7 +196,8 @@ class GroupPrefillCoordinator:
         self._release("prefix_ready")
 
     def mark_leader_finished(self, *, failed: bool = False, cancelled: bool = False) -> None:
-        """Called in leader's finally block to guarantee followers always wake."""
+        """Called in leader's finally block to guarantee followers always
+        wake."""
         if cancelled:
             self._release("leader_cancelled")
         elif failed:

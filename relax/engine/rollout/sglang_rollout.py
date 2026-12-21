@@ -979,7 +979,13 @@ async def generate_and_rm_group(
     stagger_cfg = PrefillStaggerConfig.from_args(args)
     stagger_coordinator = (
         GroupPrefillCoordinator(stagger_cfg, abort_check=lambda: state.aborted)
-        if is_eligible_for_prefill_stagger(stagger_cfg, group, evaluation=evaluation)
+        if is_eligible_for_prefill_stagger(
+            stagger_cfg,
+            group,
+            evaluation=evaluation,
+            args=args,
+            routing_policies=router_routing_policies(args),
+        )
         else None
     )
 

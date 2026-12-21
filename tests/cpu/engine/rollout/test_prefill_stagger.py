@@ -45,6 +45,24 @@ class TestPrefillStagger(unittest.IsolatedAsyncioTestCase):
         # Short prompt below min_prompt_tokens rejected
         short = [_DummySample(prompt="hi", prompt_token_ids=[1, 2]) for _ in range(4)]
         self.assertFalse(is_eligible_for_prefill_stagger(cfg, short))
+        # Custom generator path (args-level or sample-level) rejected
+        custom_args = type("Args", (), {"custom_generate_function_path": "pkg.mod.fn"})()
+        self.assertFalse(is_eligible_for_prefill_stagger(cfg, group, args=custom_args))
+        custom_sample = _DummySample(prompt="hello", prompt_token_ids=[1, 2, 3, 4, 5])
+        custom_sample.generate_function_path = "pkg.mod.fn"  # type: ignore[attr-defined]
+        self.assertFalse(is_eligible_for_prefill_stagger(cfg, [group[0], custom_sample]))
+        # Multi-engine without manual routing rejected; manual routing or single-engine allowed
+        multi_engine_args = type("Args", (), {"rollout_num_gpus": 16, "rollout_num_gpus_per_engine": 8})()
+        self.assertFalse(
+            is_eligible_for_prefill_stagger(cfg, group, args=multi_engine_args, routing_policies=("cache_aware",))
+        )
+        self.assertTrue(
+            is_eligible_for_prefill_stagger(cfg, group, args=multi_engine_args, routing_policies=("manual",))
+        )
+        single_engine_args = type("Args", (), {"rollout_num_gpus": 8, "rollout_num_gpus_per_engine": 8})()
+        self.assertTrue(
+            is_eligible_for_prefill_stagger(cfg, group, args=single_engine_args, routing_policies=("cache_aware",))
+        )
 
     async def test_prefix_ready_releases_followers_without_waiting_for_decode(self) -> None:
         cfg = PrefillStaggerConfig(enabled=True, stagger_timeout_s=2.0, pre_dispatch_timeout_s=2.0)
@@ -119,7 +137,8 @@ class TestPrefillStagger(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reason, "leader_failed")
 
     async def test_no_deadlock_with_permit_size_one_and_preserves_slot_seeds(self) -> None:
-        """Followers wait BEFORE acquiring semaphore so concurrency=1 never deadlocks."""
+        """Followers wait BEFORE acquiring semaphore so concurrency=1 never
+        deadlocks."""
         cfg = PrefillStaggerConfig(enabled=True, stagger_timeout_s=0.03, pre_dispatch_timeout_s=1.0)
         coord = GroupPrefillCoordinator(cfg)
         sem = asyncio.BoundedSemaphore(1)

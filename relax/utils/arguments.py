@@ -4612,6 +4612,11 @@ def relax_validate_args(args):
             "whereas 'partial_rollout' introduces partial off-policy behavior. These two features are mutually exclusive."
         )
 
+    if getattr(args, "rollout_group_prefill_stagger", False):
+        from relax.engine.rollout.prefill_stagger import PrefillStaggerConfig
+
+        PrefillStaggerConfig.from_args(args)
+
     if args.use_rollout_mm_embedding_replay:
         from relax.distributed.replay_manager.core import enable_reference_replay
         from relax.distributed.replay_manager.validation import validate_mm_embedding_replay_args
