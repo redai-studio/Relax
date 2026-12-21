@@ -1,10 +1,8 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 """Admin credentials for SGLang management endpoints.
 
-Versioned HiCache and Turbo engines read their key from different environment
-variables and apply different policies. Only the private-file read, the
-Authorization header and the Turbo selection used by generic control-plane
-callers live here; each entry keeps its own policy.
+Managed engines and control clients share a job key. Turbo can supply it from a
+private file. Versioned HiCache applies its own endpoint policy.
 """
 
 from __future__ import annotations
@@ -38,7 +36,7 @@ def load_turbo_admin_key(args: Any) -> str | None:
     """Return the Turbo admin key, or ``None`` outside fsdp_turbo or without
     ``FSDPTURBO_ADMIN_KEY_FILE``."""
     key_file = os.environ.get(_TURBO_ADMIN_KEY_FILE_ENV)
-    if getattr(args, "train_backend", None) != "fsdp_turbo" or not key_file:
+    if args.train_backend != "fsdp_turbo" or not key_file:
         return None
     return read_private_admin_key(key_file, owner="Turbo")
 

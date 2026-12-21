@@ -17,6 +17,7 @@ from relax.core.node_group_affinity import with_control_plane_affinity
 from relax.distributed.ray.engine_env import finalize_engine_env
 from relax.distributed.ray.multi_engine_manager import MultiEngineManager, _is_engine_dead  # noqa: F401
 from relax.distributed.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST, Lock
+from relax.utils.env import Envs
 from relax.utils.http_utils import init_http_client
 from relax.utils.logging_utils import get_logger
 
@@ -120,7 +121,6 @@ class GenRMManager(MultiEngineManager):
 
     def _build_engine_env_vars(self) -> dict[str, str]:
         env_vars = {name: "1" for name in NOSET_VISIBLE_DEVICES_ENV_VARS_LIST} | {
-            "SGL_JIT_DEEPGEMM_PRECOMPILE": "false",
             "SGLANG_JIT_DEEPGEMM_PRECOMPILE": "false",
             # See rollout.py: recent SGLang reads SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK
             # (default True) and the deprecation shim value-copies SGL_DISABLE_* into it,
@@ -136,6 +136,13 @@ class GenRMManager(MultiEngineManager):
         engine_config = self.args.genrm_engine_config or {}
         if genrm_inherits_rollout_config(engine_config) and getattr(self.args, "fp16", False):
             env_vars["SGLANG_MAMBA_CONV_DTYPE"] = "float16"
+        # GenRM-only memory/CANN knobs (e.g. SGLANG_NPU_SLEEP_COMM=1 drops the graph
+        # pool and HCCL comms on release) stay scoped to the GenRM engines; the
+        # rollout engines and training actors must not inherit them.
+        for spec in Envs.RELAX_GENRM_EXTRA_ENV_VARS.split(","):
+            name, sep, value = spec.strip().partition("=")
+            if name:
+                env_vars[name] = value
         env_vars.update(genrm_engine_env_vars(engine_config))
         return finalize_engine_env(env_vars)
 

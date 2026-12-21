@@ -10,8 +10,7 @@ try:
 except ImportError as e:
     raise ImportError(
         "transfer_queue is out of date (missing StreamingTokenBudgetSampler). "
-        "Use a Relax training image built with the TransferQueue patches in "
-        "docker/patch/transferqueue; see its README.md for the image build details."
+        "Use a Relax training image with the pinned TransferQueue revision."
     ) from e
 
 from relax.utils.data.seqlen_balancing import get_seqlen_balanced_partitions
@@ -102,6 +101,8 @@ class IdentityWindowSampler(StreamingTokenBudgetSampler):
         self._cache_window_by_key: dict[tuple[str, str, int, int], int] = {}
         self._window_buckets: dict[tuple[str, str, int], dict[int, list[int]]] = {}
         self._window_resolved_lengths: dict[tuple[str, str, int], dict[int, int]] = {}
+        self._dispatched: dict[tuple[str, str], dict[int, int]] = {}
+        self._dummy_rounds: dict[tuple[str, str], set[tuple[int, int]]] = {}
 
     def _cached_result(
         self,

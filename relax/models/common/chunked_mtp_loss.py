@@ -13,7 +13,7 @@ from megatron.core.transformer.multi_token_prediction import (
     roll_tensor,
 )
 
-from relax.backends.megatron.selective_logits import supports_selective_head_rows
+from relax.models.common.mtp_metrics import mtp_tracker_parameters
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 from relax.utils.training.fused_ce import ce_implementation, te_cross_entropy
@@ -23,16 +23,26 @@ from relax.utils.training.packing_metrics import record_head_rows
 logger = get_logger(__name__)
 
 _ROLL_TENSOR_PARAMETERS = set(inspect.signature(roll_tensor).parameters)
-_MTP_TRACKER_PARAMETERS = set(inspect.signature(MTPLossLoggingHelper.save_loss_to_tracker).parameters)
+_MTP_TRACKER_PARAMETERS = mtp_tracker_parameters(MTPLossLoggingHelper.save_loss_to_tracker)
 _COMPUTE_MTP_ACCEPTANCE_COUNTS = getattr(_mtp_mod, "_compute_mtp_acceptance_counts", None)
 
 
 def _normalization_counts(num_tokens, original_num_tokens, cp_group):
+    """Return counts normalized over the context-parallel group.
+
+    Older Core builds lack ``get_mtp_normalization_counts``. Keep the CP
+    contract locally: every rank must contribute its local pre-roll and post-
+    roll counts, including ranks with no local targets.
+    """
     helper = getattr(_mtp_mod, "get_mtp_normalization_counts", None)
     if helper is not None:
         return helper(num_tokens, original_num_tokens, cp_group)
-    if cp_group is not None and cp_group.size() > 1:
-        raise RuntimeError("MTP with CP requires the current docker/patch/latest/megatron.patch")
+    cp_size = cp_group.size() if cp_group is not None else 1
+    if cp_size > 1:
+        original = torch.zeros_like(num_tokens) if original_num_tokens is None else original_num_tokens
+        counts = torch.stack((num_tokens, original))
+        torch.distributed.all_reduce(counts, group=cp_group)
+        return counts[0], counts[1], cp_size
     return num_tokens, original_num_tokens, 1
 
 
@@ -235,10 +245,20 @@ def _save_mtp_loss_to_tracker(
     cp_size=1,
     avg_group=None,
 ):
-    """Log MTP loss across the legacy and token-aware tracker APIs."""
+    """Log one zero-based MTP depth across legacy and token-aware trackers."""
+    if not 0 <= layer_number < config.mtp_num_layers:
+        raise ValueError(f"Invalid MTP layer index {layer_number} for {config.mtp_num_layers} layers")
     if avg_group is None:
         avg_group = parallel_state.get_data_parallel_group(with_context_parallel=True)
     denominator = num_tokens if global_num_tokens is None else global_num_tokens
+    # Token-weighted metric: keep the raw CE sum and the valid-token count per
+    # depth; the training loop reduces them once and divides at the end.
+    tracker = MTPLossLoggingHelper.tracker
+    for key in ("_relax_mtp_loss_sum", "_relax_mtp_token_count"):
+        if key not in tracker:
+            tracker[key] = torch.zeros(config.mtp_num_layers, device=mtp_loss.device, dtype=torch.float32)
+    tracker["_relax_mtp_loss_sum"][layer_number] += mtp_loss.detach().float().sum()
+    tracker["_relax_mtp_token_count"][layer_number] += num_tokens.detach().float()
     # Preserve the Qwen3.8 baseline's mean of per-microbatch raw CEs,
     # independently of the new runtime's token-weighted objective tracker.
     if (
@@ -250,7 +270,7 @@ def _save_mtp_loss_to_tracker(
         if key not in tracker:
             tracker[key] = mtp_loss.new_zeros(config.mtp_num_layers, dtype=torch.float32)
         raw_mean = mtp_loss.detach().float().sum() / num_tokens.detach().clamp(min=1)
-        tracker[key][layer_number - 1].add_(raw_mean)
+        tracker[key][layer_number].add_(raw_mean)
     if "num_tokens" in _MTP_TRACKER_PARAMETERS:
         mtp_loss_scale = config.mtp_loss_scaling_factor / config.mtp_num_layers
         kwargs = {
@@ -268,9 +288,11 @@ def _save_mtp_loss_to_tracker(
         )
         return
 
-    mtp_loss_for_log = (torch.sum(mtp_loss) * cp_size * (denominator > 0).to(mtp_loss.dtype)) / denominator.clamp(
-        min=1
-    )
+    # The legacy tracker accumulates unscaled microbatch means, like the NPU native head.
+    tracker["_relax_mtp_unscaled_ce"] = True
+    mtp_loss_for_log = (
+        torch.sum(mtp_loss.detach()) * cp_size * (denominator > 0).to(mtp_loss.dtype)
+    ) / denominator.clamp(min=1)
     MTPLossLoggingHelper.save_loss_to_tracker(
         mtp_loss_for_log,
         layer_number,
@@ -335,8 +357,8 @@ def _main_update_token_normalization_enabled() -> bool:
         getattr(args, "loss_type", None) != "sft"
         or not args.enable_mtp_training
         or not args.sft_chunked_logits
-        or not getattr(args, "calculate_per_token_loss", False)
-        or getattr(args, "mtp_num_layers", None) != 1
+        or not args.calculate_per_token_loss
+        or args.mtp_num_layers != 1
     ):
         raise ValueError("main_update_tokens MTP normalization requires chunked one-layer per-token SFT")
     return True
@@ -369,6 +391,8 @@ def process_mtp_loss(
     The caller retains the native implementation for gate-off and fused-linear
     CE.
     """
+    from relax.backends.megatron.selective_logits import supports_selective_head_rows
+
     main_update_tokens = _main_update_token_normalization_enabled()
     # ---- chunked native path ----
     hidden_states_list = torch.chunk(hidden_states, 1 + config.mtp_num_layers, dim=0)
@@ -385,12 +409,12 @@ def process_mtp_loss(
             return hidden_states
         if loss_mask is None:
             loss_mask = torch.ones_like(input_ids)
-        labels, loss_mask = roll_tensor(
-            [input_ids, loss_mask],
+        labels, loss_mask, _ = _roll_mtp_labels_and_mask(
+            input_ids,
+            loss_mask,
             cp_group=cp_group,
             packed_seq_params=packed_seq_params,
-            roll_context=sequence_roll_context,
-            sequence_fields=["input_ids", "loss_mask"],
+            sequence_roll_context=sequence_roll_context,
             roll_depth=0,
             **layout_kwargs,
         )
@@ -487,16 +511,25 @@ def process_mtp_loss(
 
         layer_loss_mask = loss_mask
         if mtp_input_mask is not None:
-            [mtp_input_mask] = roll_tensor(
-                [mtp_input_mask],
-                cp_group=cp_group,
-                packed_seq_params=packed_seq_params,
-                fill_values=[False],
-                roll_context=sequence_roll_context,
-                sequence_fields=["mtp_input_mask"],
-                roll_depth=mtp_layer_number,
-                **layout_kwargs,
-            )
+            if "tensors" in _ROLL_TENSOR_PARAMETERS:
+                [mtp_input_mask] = roll_tensor(
+                    [mtp_input_mask],
+                    cp_group=cp_group,
+                    packed_seq_params=packed_seq_params,
+                    fill_values=[False],
+                    roll_context=sequence_roll_context,
+                    sequence_fields=["mtp_input_mask"],
+                    roll_depth=mtp_layer_number,
+                    **layout_kwargs,
+                )
+            else:
+                mtp_input_mask, _ = roll_tensor(
+                    mtp_input_mask,
+                    shifts=-1,
+                    dims=-1,
+                    cp_group=cp_group,
+                    packed_seq_params=packed_seq_params,
+                )
             cumulative_mtp_input_mask = (
                 mtp_input_mask if cumulative_mtp_input_mask is None else cumulative_mtp_input_mask & mtp_input_mask
             )

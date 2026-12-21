@@ -522,6 +522,26 @@ def test_actor_init_optimizer_only_groups_glm5_next(monkeypatch) -> None:
     assert all_opt_ids == {id(glm_inner.weight), id(glm_inner.ln)}
     assert id(glm_inner.frozen) not in all_opt_ids
 
+    swap_cfg = SimpleNamespace(
+        optimizer=SimpleNamespace(**vars(turbo_cfg.optimizer) | {"optimizer_type": "AdamWSwap"}),
+        run=turbo_cfg.run,
+        relax_performance=turbo_cfg.relax_performance,
+    )
+    non_glm_swap, non_glm_swap_inner = _make_actor(is_glm5=False)
+    non_glm_swap._init_optimizer(args, swap_cfg)
+    assert isinstance(captured[-1], list)
+    assert {id(p) for p in captured[-1]} == {id(non_glm_swap_inner.weight), id(non_glm_swap_inner.ln)}
+    assert id(non_glm_swap_inner.frozen) not in {id(p) for p in captured[-1]}
+
+    glm_swap, glm_swap_inner = _make_actor(is_glm5=True)
+    glm_swap._init_optimizer(args, swap_cfg)
+    assert isinstance(captured[-1], list)
+    assert len(glm_swap.optimizer.param_groups) == 2
+    assert {id(p) for g in glm_swap.optimizer.param_groups for p in g["params"]} == {
+        id(glm_swap_inner.weight),
+        id(glm_swap_inner.ln),
+    }
+
 
 def test_glm5_next_ce_chunk_size_matches_full_ce(monkeypatch) -> None:
     from relax.backends.fsdp_turbo import model_utils
@@ -875,6 +895,7 @@ def test_actor_train_step_calls_swap_manager_step_end(monkeypatch) -> None:
             sft_eval_on_epoch_end=False,
         )
         actor._dp_size = 1
+        actor._phase_offload = False
         actor.rollout_manager = None
         actor._log_rollout_and_perf = lambda *a, **k: None
         actor._glm5_next_sft = False

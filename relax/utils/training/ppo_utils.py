@@ -558,7 +558,10 @@ class _VocabParallelLogProbEntropy(torch.autograd.Function):
         sum_softmax_times_logits = vocab_parallel_logits.new_empty((0,))
 
         def sum_softmax_logits(softmax: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
-            if softmax.is_cuda:
+            # Test the device type, not ``is_cuda``: transfer_to_npu (imported by
+            # megatron_adaptor) answers True for NPU tensors, which would send
+            # Ascend down the CUDA branch below and pay a [N, 1, vocab] bmm.
+            if softmax.device.type == "cuda":
                 # Avoid materializing the full [seq_len, vocab] product buffer.
                 return torch.einsum("ij,ij->i", softmax, logits).unsqueeze(-1)
             return (softmax * logits).sum(dim=-1, keepdim=True)
@@ -690,6 +693,23 @@ def _calculate_log_probs_and_entropy_chunk(
     with_entropy_grad: bool = True,
     log_prob_keep_mask: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    from relax.utils.env import Envs
+
+    if Envs.RELAX_FUSED_LOGPROB_ENTROPY and log_prob_keep_mask is None:
+        from relax.utils.training.fused_logprob_entropy import (
+            fused_vocab_parallel_logprob_entropy,
+            is_fused_logprob_entropy_supported,
+        )
+
+        if is_fused_logprob_entropy_supported(logits, log_prob_keep_mask):
+            return fused_vocab_parallel_logprob_entropy(
+                logits,
+                tokens,
+                tp_group,
+                with_entropy=with_entropy,
+                with_entropy_grad=with_entropy_grad,
+            )
+
     log_prob, entropy = _VocabParallelLogProbEntropy.apply(
         logits,
         tokens,

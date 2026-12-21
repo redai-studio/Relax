@@ -75,15 +75,14 @@ def check_transfer_queue_version() -> None:
     except PackageNotFoundError as e:
         raise ImportError(
             "transferqueue is not installed. Fully async training requires a training image built with "
-            "Relax's TransferQueue patch. Use an image built from this Relax checkout; "
-            "see docker/patch/transferqueue/README.md."
+            "the pinned TransferQueue revision. Use an image built from this Relax checkout."
         ) from e
 
     if parse_version(installed) < parse_version(_MIN_TQ_VERSION):
         raise RuntimeError(
             f"transferqueue {installed} is out of date (requires >= {_MIN_TQ_VERSION}). "
-            "Fully async training requires a training image built with Relax's TransferQueue patch. "
-            "Use an image built from this Relax checkout; see docker/patch/transferqueue/README.md."
+            "Fully async training requires a training image built with the pinned TransferQueue revision. "
+            "Use an image built from this Relax checkout."
         )
 
 
@@ -760,6 +759,15 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help="Use the patched Qwen3.8 Megatron Bridge layout with 32-row MoK MXFP8 tiles per CP shard.",
             )
             parser.add_argument(
+                "--sft-dp-balance-strategy",
+                choices=["kk", "lpt"],
+                default="kk",
+                help="Assign SFT samples before local packing. kk keeps equal sample counts. lpt assigns the "
+                "longest samples first to the least loaded rank and allows unequal counts. Requires the "
+                "TransferQueue partition_fn callback. With sharded prepacking, LPT runs per shard. "
+                "LPT MoE padding requires the matching Relax Megatron router patch.",
+            )
+            parser.add_argument(
                 "--sft-packing-strategy",
                 choices=["balanced", "binpack"],
                 default="balanced",
@@ -969,6 +977,16 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--rollout-max-resamples",
+                type=_nonnegative_int,
+                default=1,
+                help=(
+                    "Maximum additional attempts per native, non-PD generation after a router "
+                    "call_upstream_request_error. Requires worker acknowledgment of the previous RID's abort. "
+                    "Defaults to 1. Set to 0 to disable resampling."
+                ),
+            )
+            parser.add_argument(
                 "--rollout-function-path",
                 type=str,
                 default="relax.engine.rollout.sglang_rollout.generate_rollout",
@@ -1172,6 +1190,12 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             # update weight
+            parser.add_argument(
+                "--disable-qwen-ple",
+                action="store_true",
+                help="Omit Qwen3.8/Qwen4 per-layer embeddings from training, rollout and weight loading. "
+                "Requires Megatron without FSDP. Disables whole-checkpoint page-cache warmup.",
+            )
             parser.add_argument(
                 "--qwen-ple-skip-frozen-sync",
                 action="store_true",
@@ -2083,6 +2107,9 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             reset_arg(parser, "--save", type=str, default=None)
             _add_step_or_epoch_interval(parser, "--save-interval")
             reset_arg(parser, "--async-save", action="store_true")
+            # Megatron disables --async-save unless a persistent checkpoint worker is
+            # requested; this port's parser snapshot predates the flag, so add it here.
+            reset_arg(parser, "--use-persistent-ckpt-worker", action="store_true", default=False)
             parser.add_argument(
                 "--save-lora-only",
                 action="store_true",
@@ -2694,8 +2721,9 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             parser.add_argument(
                 "--profile-output-dir",
                 type=str,
-                default="traces",
-                help="Root directory for profiler outputs. Experiment name and trace type are appended.",
+                default=None,
+                help="Write training trace files directly to this directory. "
+                "Defaults to traces/<experiment name or timestamp>/train_trace.",
             )
             parser.add_argument(
                 "--profile-target",
@@ -3915,7 +3943,7 @@ def _validate_reinforce_plus_plus_args(args, is_offline: bool) -> None:
         raise ValueError(f"--advantage-estimator {estimator} currently requires --colocate.")
     if getattr(args, "context_parallel_size", 1) != 1:
         raise ValueError(f"--advantage-estimator {estimator} currently requires --context-parallel-size 1.")
-    if getattr(args, "calculate_per_token_loss", False):
+    if args.calculate_per_token_loss:
         raise ValueError(
             f"--advantage-estimator {estimator} uses response-mean loss reduction; "
             "--calculate-per-token-loss is not supported."
@@ -4435,6 +4463,17 @@ def _configure_rollout_only_gpus(args: argparse.Namespace) -> None:
 
 
 def relax_validate_args(args):
+    if getattr(args, "disable_qwen_ple", False):
+        if (
+            args.train_backend != "megatron"
+            or getattr(args, "use_megatron_fsdp", False)
+            or getattr(args, "use_torch_fsdp2", False)
+        ):
+            raise ValueError("--disable-qwen-ple requires --train-backend megatron without FSDP")
+        # Whole-file warmup also reads PLE tensors sharing a shard with decoder weights.
+        args.warm_hf_checkpoint_page_cache = False
+        args.qwen_ple_skip_frozen_sync = False
+
     if args.qwen38_sft_mok_packing and (
         args.train_backend != "megatron" or args.megatron_to_hf_mode != "bridge" or args.custom_model_provider_path
     ):
@@ -4869,7 +4908,6 @@ def relax_validate_args(args):
 
     _validate_cpt_args(args)
     _validate_sft_mask_reasoning_args(args)
-
     if is_offline:
         if not args.custom_dataset_class_path and not args.prompt_data:
             raise ValueError(f"--loss-type {args.loss_type} requires --prompt-data.")
@@ -5189,6 +5227,26 @@ def relax_validate_args(args):
         args.use_routing_replay = True
 
     apply_custom_config_overrides(args)
+    if args.sft_dp_balance_strategy not in ("kk", "lpt"):
+        raise ValueError("--sft-dp-balance-strategy must be kk or lpt")
+    if args.sft_dp_balance_strategy == "lpt" and (
+        not is_sft_mode(args)
+        or is_i2i_sft(args)
+        or args.task_type != "causal_lm"
+        or args.sft_training_mode != "sft"
+        or args.train_backend != "megatron"
+        or not args.use_dynamic_batch_size
+        or args.n_samples_per_prompt != 1
+        or args.sft_wholepack
+        or args.debug_train_only
+        or args.fully_async
+        or args.hybrid
+    ):
+        raise ValueError(
+            "--sft-dp-balance-strategy lpt requires dynamic Megatron causal-LM SFT with "
+            "--n-samples-per-prompt 1 and no wholepack, debug-only, fully async or hybrid mode."
+        )
+
     if getattr(args, "async_eval_reward_num_workers", None) is not None and args.disable_eval_async_judge:
         logger.warning(
             "Ignoring --async-eval-reward-num-workers=%s because "

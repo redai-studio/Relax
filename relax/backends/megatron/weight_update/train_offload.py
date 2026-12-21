@@ -650,8 +650,11 @@ class MegatronTrainStateOffloader:
         if self.enabled:
             # Offload can run after every rollout; discover model-owned activation caches only once.
             self._release_hooks = []
+            self._ultra_ep_balances = []
             for chunk in model or ():
                 for module in chunk.modules():
+                    if getattr(args, "moe_enable_ultraep", False) and getattr(module, "ultra_ep", None) is not None:
+                        self._ultra_ep_balances.append(module.ultra_ep)
                     release = getattr(module, "_release_transient_state", None)
                     if callable(release):
                         self._release_hooks.append(release)
@@ -693,6 +696,10 @@ class MegatronTrainStateOffloader:
         """
         if self.enabled:
             self._strategy.reload()
+            # Selective offload resizes DDP storages. ExpertBalance.begin must
+            # republish both weight and main_grad addresses before the next sync.
+            for balance in self._ultra_ep_balances:
+                balance.master_ptrs_registered = False
 
     def begin_weight_sync(self, weights: dict[str, torch.Tensor], *, overlap: bool) -> torch.cuda.Event:
         """Prepare the CPU backup and retain Actor GPU weights for the

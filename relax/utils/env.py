@@ -142,6 +142,20 @@ class EnvProperty:
         return self.resolve()
 
 
+def validate_engram_table_mode(mode: str) -> str:
+    if mode not in ("mmap", "preload", "mlock"):
+        raise ValueError(
+            f"Invalid v41_engram_table_mode={mode!r} (RELAX_DSV41_ENGRAM_TABLE_MODE), expected mmap, preload or mlock."
+        )
+    return mode
+
+
+class _EngramTableModeProperty(EnvProperty):
+    def parse(self, raw: Optional[str]) -> str:
+        # An explicit empty value must not silently opt a host into locking the tables.
+        return validate_engram_table_mode(self._default if raw is None else raw)
+
+
 class _QSAFusedAttentionProperty(EnvProperty):
     """Keep the boolean switch compatible while allowing explicit versioned
     backends."""
@@ -218,10 +232,12 @@ class Envs(metaclass=_EnvsMeta):
 
     # Qwen model compatibility and optional training kernels.
     RELAX_LOGPROB_FAST_PATH = EnvProperty("RELAX_LOGPROB_FAST_PATH", bool, False)
+    RELAX_FUSED_LOGPROB_ENTROPY = EnvProperty("RELAX_FUSED_LOGPROB_ENTROPY", bool, False)
     RELAX_SFT_RESIDENT_PARAM_OVERLAP = EnvProperty("RELAX_SFT_RESIDENT_PARAM_OVERLAP", bool, False)
     RELAX_AUTOTUNE_LOG_DIR = EnvProperty("RELAX_AUTOTUNE_LOG_DIR", str, None)
     RELAX_PROFILE_RANKS = EnvProperty("RELAX_PROFILE_RANKS", str, None)
     RELAX_PROFILE_GZIP_LEVEL = EnvProperty("RELAX_PROFILE_GZIP_LEVEL", int, None)
+    QWEN38_MEGA_MOE = EnvProperty("QWEN38_MEGA_MOE", bool, False)
     RELAX_QWEN38_HC_FUSED_MIX = EnvProperty("RELAX_QWEN38_HC_FUSED_MIX", bool, True)
     RELAX_QWEN38_CHECKPOINT_CPU_OFFLOAD = EnvProperty("RELAX_QWEN38_CHECKPOINT_CPU_OFFLOAD", bool, False)
     RELAX_QWEN38_CHECKPOINT_ASYNC_D2H = EnvProperty("RELAX_QWEN38_CHECKPOINT_ASYNC_D2H", bool, False)
@@ -275,6 +291,12 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_QWEN38_QSA_GROUPED_BACKWARD_WARPS = EnvProperty("RELAX_QWEN38_QSA_GROUPED_BACKWARD_WARPS", int, 4)
     RELAX_QWEN38_QSA_GROUPED_BACKWARD_STAGES = EnvProperty("RELAX_QWEN38_QSA_GROUPED_BACKWARD_STAGES", int, 1)
     RELAX_QWEN38_QSA_GROUPED_BACKWARD_BLOCK_K = EnvProperty("RELAX_QWEN38_QSA_GROUPED_BACKWARD_BLOCK_K", int, 64)
+    RELAX_QWEN38_QSA_GROUPED_CP_BF16 = EnvProperty("RELAX_QWEN38_QSA_GROUPED_CP_BF16", bool, True)
+    RELAX_QWEN38_QSA_GROUPED_CSR_BACKWARD = EnvProperty("RELAX_QWEN38_QSA_GROUPED_CSR_BACKWARD", bool, False)
+    RELAX_QWEN38_QSA_GROUPED_CSR_SPLIT_THRESHOLD = EnvProperty(
+        "RELAX_QWEN38_QSA_GROUPED_CSR_SPLIT_THRESHOLD", int, 1024
+    )
+    RELAX_QWEN38_QSA_GROUPED_CSR_NUM_SPLITS = EnvProperty("RELAX_QWEN38_QSA_GROUPED_CSR_NUM_SPLITS", int, 8)
     RELAX_QWEN38_QSA_SELECTOR_COMPILE = EnvProperty("RELAX_QWEN38_QSA_SELECTOR_COMPILE", bool, False)
     RELAX_QSA_EXACT_FRESH_MODE = EnvProperty("RELAX_QSA_EXACT_FRESH_MODE", str, "")
     RELAX_QWEN38_QSA_SELECTOR_BACKEND = EnvProperty("RELAX_QWEN38_QSA_SELECTOR_BACKEND", str, "torch")
@@ -344,6 +366,11 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_STRAGGLER_LEVEL = EnvProperty("RELAX_STRAGGLER_LEVEL", int, -1)
     RELAX_STRAGGLER_CONTROL_POLL_S = EnvProperty("RELAX_STRAGGLER_CONTROL_POLL_S", float, 5.0)
 
+    # V4.1 Engram file mappings. Locking requires enough host RAM and memlock allowance.
+    RELAX_DSV41_ENGRAM_TABLE_MODE = _EngramTableModeProperty(
+        "RELAX_DSV41_ENGRAM_TABLE_MODE", str, "mmap", propagate=True
+    )
+
     # ------------- DeepSeek-V4 MXFP4 QAT -------------
     # Used only by relax.models.deepseek_v4.provider.model_provider;
     # these settings do not enable QAT without selecting that custom model provider.
@@ -408,6 +435,12 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_SKIP_NONFINITE_GRAD = EnvProperty("RELAX_SKIP_NONFINITE_GRAD", bool, False, propagate=True)
     # Rollout-only NAME=VALUE pairs; NPU/CANN performance knobs can hang FSDP backward in training actors.
     RELAX_ROLLOUT_EXTRA_ENV_VARS = EnvProperty("RELAX_ROLLOUT_EXTRA_ENV_VARS", str, "")
+    # GenRM-only NAME=VALUE pairs; engine-only memory/CANN knobs (e.g. SGLANG_NPU_SLEEP_COMM=1) must
+    # stay scoped to the GenRM engines and never reach rollout engines or training actors. GenRMManager
+    # runs inside the detached GenRM Serve replica, so the value must propagate from the driver to
+    # survive reused Ray clusters (a setdefault passthrough only; the pairs still expand inside
+    # GenRMManager and stay scoped to the GenRM engines).
+    RELAX_GENRM_EXTRA_ENV_VARS = EnvProperty("RELAX_GENRM_EXTRA_ENV_VARS", str, "", propagate=True)
 
     # Model numerical alignment; enabled only by an explicit recipe.
     RELAX_QWEN38_GDN_BF16_EXP = EnvProperty("RELAX_QWEN38_GDN_BF16_EXP", bool, False)
@@ -433,6 +466,21 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_MOE_MCORE_WEIGHTED_ACTIVATION = EnvProperty("RELAX_MOE_MCORE_WEIGHTED_ACTIVATION", bool, False)
     RELAX_MOE_MATCH_TRAINING_ROUTED_EXPERT = EnvProperty("RELAX_MOE_MATCH_TRAINING_ROUTED_EXPERT", bool, False)
     RELAX_MOE_MATCH_TRAINING_SHARED_EXPERT = EnvProperty("RELAX_MOE_MATCH_TRAINING_SHARED_EXPERT", bool, False)
+
+    # ------------- SGLang engine memory snapshot -------------
+    # Internal, set by SGLangEngine._init_normal when --record-memory-history is on; the
+    # spawned SGLang server/scheduler subprocesses inherit them. Recording is process-local:
+    # each scheduler subprocess (model + KV cache live there) starts the allocator history
+    # by itself. Not a user knob — follow --record-memory-history instead.
+    RELAX_SGLANG_RECORD_MEMORY_HISTORY = EnvProperty("RELAX_SGLANG_RECORD_MEMORY_HISTORY", bool, False)
+    RELAX_SGLANG_MEMORY_SNAPSHOT_DIR = EnvProperty("RELAX_SGLANG_MEMORY_SNAPSHOT_DIR", str, None)
+    # Unique per engine server (class + engine rank + host + port); names the dump-request
+    # trigger file so co-located teachers/GenRM engines never cross-trigger.
+    RELAX_SGLANG_MEMORY_SNAPSHOT_TAG = EnvProperty("RELAX_SGLANG_MEMORY_SNAPSHOT_TAG", str, None)
+    # The engine's first physical card on the node; schedulers are ranked base + tp_rank,
+    # which RELAX_PROFILE_RANKS filters by (physical card ids, like the training side's
+    # global ranks on a full-node fsdp_turbo run).
+    RELAX_SGLANG_BASE_GPU_ID = EnvProperty("RELAX_SGLANG_BASE_GPU_ID", int, None)
 
     # ------------- Env validation -------------
     RELAX_STRICT_ENV = EnvProperty("RELAX_STRICT_ENV", bool, False)

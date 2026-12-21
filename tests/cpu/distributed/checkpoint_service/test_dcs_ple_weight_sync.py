@@ -39,6 +39,8 @@ def _backend(converter, gather, send_hf, send_raw, *, source=True, skip_base=Fal
     backend._is_pp_src_rank = source
     backend._use_bridge = True
     backend._bridge_converter = converter
+    backend.weight_version = 0
+    backend._skip_empty_actor_fwd_ref_sync = False
     backend._megatron = SimpleNamespace(
         all_gather_param=gather,
         mpu=SimpleNamespace(
@@ -191,7 +193,8 @@ def single_rank_control(monkeypatch):
     monkeypatch.setattr(device_direct.dist, "broadcast_object_list", lambda *args, **kwargs: None)
 
 
-def test_dcs_ple_keeps_pending_fused_weights_across_shards(single_rank_control):
+@pytest.mark.parametrize("table_name", [QWEN_PLE_NAME, "module.module.decoder.layers.0.ple.ple_embedding.weight"])
+def test_dcs_ple_keeps_pending_fused_weights_across_shards(single_rank_control, table_name):
     pending = ("model.layers.0.mlp.experts.w1_weight", torch.ones(2))
     sent = []
 
@@ -210,7 +213,7 @@ def test_dcs_ple_keeps_pending_fused_weights_across_shards(single_rank_control):
         split_fused_weight_pairs, pair_key=lambda name: "pair" if name == pending[0] else None
     )
     converted, original = [pending], []
-    size = backend._update_weight_from_distributed(QWEN_PLE_NAME, torch.ones(2), converted, original, 8, True)
+    size = backend._update_weight_from_distributed(table_name, torch.ones(2), converted, original, 8, True)
     assert converted == [pending]
     assert size == 8
     assert sent == ["hf.ple.shard_0.weight", "hf.ple.shard_1.weight"]
@@ -539,10 +542,17 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
                     if expect_raw or expect_hf:
                         assert converter_calls == ["init", "configs"]
                         assert cache_releases == [True]
-                        assert backend.weight_version == previous_version + 1
+                        if not actor_fwd_only:
+                            # An actor_fwd-only refresh reaches the reference
+                            # model only: the ordinal must not advance (F3).
+                            assert backend.weight_version == previous_version + 1
                     else:
                         assert converter_calls == cache_releases == []
-                        assert backend.weight_version == 0
+                    # Only a sync that reaches the rollout engines publishes a new
+                    # ordinal: an actor_fwd-only refresh leaves generation on the
+                    # previous version. skip_ple steps already assert per-send.
+                    if not skip_ple:
+                        assert backend.weight_version == (0 if actor_fwd_only else step + 1)
                     dist.barrier(group=dist.group.WORLD)
         from relax.backends.megatron.weight_update import common
         from relax.distributed.checkpoint_service import utils as checkpoint_utils
@@ -565,6 +575,20 @@ def _consumer_topology_worker(rank: int, rendezvous: str) -> None:
                     target.tensor_model_parallel = False
                 local = checkpoint_utils.chunk_param(Namespace(), QWEN_PLE_NAME, target, full)
                 torch.testing.assert_close(local, table[rank * 6 : (rank + 1) * 6])
+
+        # MindSpeed owns rows over EP, including when TP is one. Check both
+        # directions against the known table rather than just a round trip.
+        name = "module.decoder.layers.0.ple.ple_embedding.weight"
+        with (
+            patch.object(common.mpu, "get_tensor_model_parallel_world_size", lambda: 1),
+            patch.object(common.mpu, "get_expert_model_parallel_world_size", lambda: 2),
+            patch.object(common.mpu, "get_expert_model_parallel_rank", lambda: rank),
+            patch.object(common.mpu, "get_expert_model_parallel_group", lambda: dist.group.WORLD),
+        ):
+            rows = table[rank * 6 : (rank + 1) * 6].clone()
+            rows.tensor_model_parallel = False
+            torch.testing.assert_close(common.all_gather_param(Namespace(), name, rows), table)
+            torch.testing.assert_close(checkpoint_utils.chunk_param(Namespace(), name, rows, table), rows)
 
     finally:
         dist.destroy_process_group()

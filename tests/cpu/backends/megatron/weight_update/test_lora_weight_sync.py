@@ -733,3 +733,110 @@ def test_lora_engine_effective_topology(adapter_server_args, overrides, adapter_
         server_args, _ = _compute_server_args(*positional, **kwargs)
         assert server_args["tp_size"] == 2
         assert server_args["pp_size"] == 2
+
+
+def _colocate_delta_updater(monkeypatch, *, unchanged):
+    """An adapter-mode updater whose delta decision is controlled by the
+    caller."""
+    sync_module = pytest.importorskip("relax.backends.megatron.weight_update.update_weight_from_tensor")
+
+    updater = object.__new__(sync_module.UpdateWeightFromTensor)
+    updater.weight_version = 3
+    updater.weights_getter = lambda: {}
+    updater._ipc_engine = None  # the IPC push returns after the collective gather
+    updater._lora_sync = SimpleNamespace(
+        adapter_loaded=True,
+        prev_state=None,
+        should_skip=lambda _params: (unchanged, {}),
+        export_local_adapter=lambda _params: {},
+        gather_full_adapter=lambda local, all_gather: local,
+        config_dict=lambda: {},
+    )
+    calls = []
+
+    def engine():
+        return SimpleNamespace(
+            pause_generation=SimpleNamespace(remote=lambda: calls.append(("pause_generation", ()))),
+            flush_cache=SimpleNamespace(remote=lambda: calls.append(("flush_cache", ()))),
+            continue_generation=SimpleNamespace(remote=lambda: calls.append(("continue_generation", ()))),
+            update_weight_version=SimpleNamespace(
+                remote=lambda version: calls.append(("update_weight_version", (version,)))
+            ),
+        )
+
+    updater.rollout_engines = [engine(), engine()]
+    monkeypatch.setattr(sync_module.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(sync_module.dist, "barrier", lambda **_kw: None)
+    monkeypatch.setattr(sync_module.dist, "all_reduce", lambda *_a, **_kw: None)
+    monkeypatch.setattr(sync_module, "get_gloo_group", lambda: object())
+    monkeypatch.setattr(sync_module.ray, "get", lambda value: value)
+    return updater, calls
+
+
+def test_colocate_adapter_delta_skip_leaves_the_ordinal_alone(monkeypatch):
+    """A skipped delta publishes nothing, so the consumed ordinal must not
+    move.
+
+    ``_sync_lora_delta_only`` advanced ``weight_version`` before deciding to
+    skip, so a step where no adapter parameter moved read v2 on the consumption
+    side while generation still sampled v1 — every later age read one too high.
+    """
+    updater, calls = _colocate_delta_updater(monkeypatch, unchanged=True)
+    updater._sync_lora_delta_only()
+    assert updater.weight_version == 3  # nothing reached the engines
+    names = [name for name, _ in calls]
+    assert "pause_generation" not in names and "update_weight_version" not in names
+
+
+def test_colocate_adapter_publish_advances_and_stamps_the_engine(monkeypatch):
+    """A real publish advances the ordinal and stamps it on the engines.
+
+    The adapter payload carries no version, so without the explicit stamp the
+    engines keep labeling generation with the previous ordinal while the
+    training side reads the advanced one.
+    """
+    updater, calls = _colocate_delta_updater(monkeypatch, unchanged=False)
+    updater._sync_lora_delta_only()
+    assert updater.weight_version == 4  # exactly one step, after the confirmed push
+    # The stamp rides after the push and before generation resumes.
+    names = [name for name, _ in calls]
+    assert names.index("update_weight_version") < names.index("continue_generation")
+    assert ("update_weight_version", ("4",)) in calls
+
+
+def test_colocate_adapter_stamp_failure_keeps_every_rank_on_the_old_ordinal(monkeypatch):
+    """A stamp only rank 0 can see must not leave the group split.
+
+    Only rank 0 issues ``update_weight_version``; with the verdict not shared,
+    every other rank adopted the new ordinal and ``adapter_loaded`` while rank
+    0 stayed on the old one — a group-wide inconsistency that persisted into
+    the next sync. The stamp verdict is all-reduced before any rank adopts the
+    ordinal.
+    """
+    updater, calls = _colocate_delta_updater(monkeypatch, unchanged=False)
+    sync_module = pytest.importorskip("relax.backends.megatron.weight_update.update_weight_from_tensor")
+
+    def fail_stamps(refs):
+        if isinstance(refs, list) and refs and getattr(refs[0], "stamp", False):
+            raise RuntimeError("engine rejected the stamp")
+        return refs
+
+    monkeypatch.setattr(sync_module.ray, "get", fail_stamps)
+    # The stamp RPC returns a marker the failing ray.get can recognize; the
+    # pause/flush awaits must still pass through. The calls list no longer
+    # records the stamp, so the assertion below counts it via the marker.
+    stamp_count = []
+
+    def stamp_remote(version):
+        stamp_count.append(version)
+        return SimpleNamespace(stamp=True)
+
+    for engine_stub in updater.rollout_engines:
+        engine_stub.update_weight_version = SimpleNamespace(remote=stamp_remote)
+    with pytest.raises(RuntimeError, match="LoRA adapter push to the rollout engines failed"):
+        updater._sync_lora_delta_only()
+
+    assert updater.weight_version == 3  # no rank adopted the unpublished ordinal
+    assert stamp_count == ["4", "4"]  # both engines got the (failed) stamp
+    names = [name for name, _ in calls]
+    assert "continue_generation" in names  # generation resumed before the raise

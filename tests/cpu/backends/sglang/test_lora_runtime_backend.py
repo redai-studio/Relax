@@ -64,7 +64,7 @@ async def test_runtime_credentials_follow_engine_and_request_scope(receiver_runt
     from relax.backends.sglang.admin_auth import get_engine_admin_key, prepare_rollout_admin_key
 
     monkeypatch.delenv("SGLANG_ADMIN_API_KEY", raising=False)
-    args = SimpleNamespace()
+    args = SimpleNamespace(train_backend="megatron")
     prepare_rollout_admin_key(args)
     admin = get_engine_admin_key(args)
     api = secrets.token_urlsafe()

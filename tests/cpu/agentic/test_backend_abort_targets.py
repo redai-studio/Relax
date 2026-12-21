@@ -19,6 +19,7 @@ def adapter(monkeypatch, client: httpx.AsyncClient):
         sglang_router_policy="cache_aware",
         advantage_estimator="grpo",
         prefill_num_servers=None,
+        train_backend="megatron",
     )
     attempt = runtime._BackendAttempt("relax-agentic-r3-mm-exact-wire-id", set())
     attempt.send_done.set()  # The generate response was lost before cleanup began.
@@ -153,6 +154,7 @@ async def test_terminal_abort_reaches_worker_while_generate_holds_only_connectio
             apply_chat_template_kwargs={},
             use_audio_in_video=False,
             advantage_estimator="grpo",
+            train_backend="megatron",
         )
         backend = runtime.SGLangBackendAdapter(args)
         task = asyncio.create_task(

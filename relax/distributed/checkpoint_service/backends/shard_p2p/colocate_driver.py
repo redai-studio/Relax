@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import json
+import pickle
 import time
 import uuid
 import zlib
@@ -391,6 +392,7 @@ class ConsistencyAuditSession:
         source_tensors: Mapping[str, torch.Tensor],
         sync_rpc_launcher: Callable[[Any, list[tuple[str, torch.Tensor]]], Any],
         on_error: Callable[[], None] | None = None,
+        quant_recipes: Mapping[str, Any] | None = None,
     ) -> None:
         try:
             driver.sync_direct_weights(
@@ -400,6 +402,7 @@ class ConsistencyAuditSession:
                 async_rpc_launcher=sync_rpc_launcher,
                 rpc_waiter=self.rpc_waiter,
                 verify=True,
+                quant_recipes=quant_recipes,
             )
         except Exception:
             if on_error is not None:
@@ -474,6 +477,8 @@ class ShardP2PDriver:
         self._actor_identity = endpoint_identity_dict(self.device)
         self._local_channels: dict[int, LocalIpcSignalChannel] = {}
         self._session_tag = ""
+        self.eplb_dynamic: bool = False
+        self._bound_eplb_fingerprints: dict[int, str] = {}
 
     def ensure_pool(self, *, need_h2d: bool, need_tx: bool) -> StagingPool:
         if self.pool is not None:
@@ -523,6 +528,7 @@ class ShardP2PDriver:
             raise NotImplementedError("enable_replica_allgather is not implemented on the Shard P2P receiver")
         use_dist = self.gloo_group is not None and dist.is_initialized()
         # 1. Gather Actor EndpointIdentities, SourceRegionSpecs, and candidate_specs to rank 0 only
+        t_gather0 = time.monotonic()
         my_actor_ep = EndpointIdentity(
             rank=self.rank,
             hostname=self._actor_identity["hostname"],
@@ -536,18 +542,27 @@ class ShardP2PDriver:
         all_source_regions: list[SourceRegionSpec] = []
         merged_specs: dict[str, Any] = {}
         if use_dist:
+            local_blob = zlib.compress(
+                pickle.dumps((my_actor_ep, list(source_regions), local_specs), protocol=pickle.HIGHEST_PROTOCOL),
+                level=1,
+            )
             gathered: list[Any] | None = [None] * self.world_size if self.rank == 0 else None
             dist.gather_object(
-                (my_actor_ep, list(source_regions), local_specs),
+                local_blob,
                 object_gather_list=gathered,
                 dst=0,
                 group=self.gloo_group,
             )
             if self.rank == 0:
                 assert gathered is not None
-                actor_eps = [item[0] for item in gathered]
-                all_source_regions = [reg for item in gathered for reg in item[1]]
-                for item in gathered:
+                if len(gathered) > 4:
+                    with ThreadPoolExecutor(max_workers=min(8, len(gathered))) as pool_exec:
+                        unpacked = list(pool_exec.map(lambda b: pickle.loads(zlib.decompress(b)), gathered))
+                else:
+                    unpacked = [pickle.loads(zlib.decompress(b)) for b in gathered]
+                actor_eps = [item[0] for item in unpacked]
+                all_source_regions = [reg for item in unpacked for reg in item[1]]
+                for item in unpacked:
                     merged_specs.update(item[2])
         else:
             actor_eps = [my_actor_ep]
@@ -562,6 +577,14 @@ class ShardP2PDriver:
         init_error: str | None = None
         if self.rank == 0:
             try:
+                use_specs_blob = len(merged_specs) >= 256
+                specs_blob = (
+                    base64.b64encode(
+                        zlib.compress(json.dumps(merged_specs, separators=(",", ":")).encode("utf-8"), level=1)
+                    ).decode("ascii")
+                    if use_specs_blob
+                    else ""
+                )
                 can_parallel_init = (
                     async_rpc_launcher is not None
                     and rpc_waiter is not None
@@ -575,19 +598,20 @@ class ShardP2PDriver:
                     for replica_id, (engine, eng_gpus) in enumerate(
                         zip(rollout_engines, engine_gpu_counts, strict=True)
                     ):
+                        init_body: dict[str, Any] = {
+                            "slot_bytes": self.slot_bytes,
+                            "allocate_rx": False,
+                            "base_rollout_rank": base_rank,
+                            "replica_id": replica_id,
+                        }
+                        if use_specs_blob:
+                            init_body["candidate_specs_blob"] = specs_blob
+                        else:
+                            init_body["candidate_specs"] = merged_specs
                         init_cmds.append(
                             (
                                 engine,
-                                encode_command(
-                                    "init_endpoint",
-                                    {
-                                        "slot_bytes": self.slot_bytes,
-                                        "allocate_rx": False,
-                                        "base_rollout_rank": base_rank,
-                                        "replica_id": replica_id,
-                                        "candidate_specs": merged_specs,
-                                    },
-                                ),
+                                encode_command("init_endpoint", init_body, compress=not use_specs_blob),
                             )
                         )
                         base_rank += int(eng_gpus)
@@ -637,8 +661,17 @@ class ShardP2PDriver:
         active_relay_leaders: set[int] = set()
         relay_ipc_handles_by_dst: dict[str, dict[str, Any]] = {}
         relay_in_signals_by_dst: dict[str, list[dict[str, Any]]] = {}
+        eplb_fps_by_rank: dict[int, str] = {}
         if self.rank == 0:
             try:
+                eplb_dynamic_flag = any(bool(r.get("eplb_dynamic", False)) for r in rollout_replies)
+                eplb_fps_by_rank = {
+                    int(r["rollout_rank"]): str(r.get("eplb_fingerprint", "")) for r in rollout_replies
+                }
+                if eplb_dynamic_flag and any(not fp_val for fp_val in eplb_fps_by_rank.values()):
+                    raise RuntimeError(
+                        "Dynamic EPLB is active on Rollout, but one or more ranks reported an empty eplb_fingerprint"
+                    )
                 rollout_eps = [
                     EndpointIdentity(
                         rank=int(r["rollout_rank"]),
@@ -766,6 +799,7 @@ class ShardP2PDriver:
                     global_plan.num_waves,
                     global_plan.direct_replica_bytes,
                     global_plan.total_replica_bytes,
+                    eplb_dynamic_flag,
                 )
                 del global_plan
             except Exception as exc:
@@ -805,6 +839,7 @@ class ShardP2PDriver:
             num_waves,
             direct_replica_bytes,
             total_replica_bytes,
+            eplb_dynamic_flag,
         ) = common_meta[0]
 
         # 3. Phase 2 + Local setup (parallel across ALL Actor ranks):
@@ -959,6 +994,7 @@ class ShardP2PDriver:
                     }
                     eng_leaders = {rk: rank_to_leader[int(rk)] for rk in eng_ranks if int(rk) in rank_to_leader}
                     eng_active_relay_leaders = sorted(int(rk) for rk in eng_ranks if int(rk) in active_relay_leaders)
+                    eng_eplb_fps = {rk: eplb_fps_by_rank.get(int(rk), "") for rk in eng_ranks}
                     # Inner slots_bin_by_dst entries are already zlib-compressed per dst_rank;
                     # skip outer re-compression so each SGLang worker decompresses only its own slice.
                     bind_cmd = encode_command(
@@ -976,6 +1012,8 @@ class ShardP2PDriver:
                             "param_table": param_table_list,
                             "slots_bin_by_dst": eng_slots_bin,
                             "rank_to_leader": eng_leaders,
+                            "eplb_dynamic": bool(eplb_dynamic_flag),
+                            "eplb_fingerprints_by_dst": eng_eplb_fps,
                         },
                         compress=False,
                     )
@@ -1014,12 +1052,15 @@ class ShardP2PDriver:
             total_replica_bytes=total_replica_bytes,
         )
         self.schedule = schedule
+        self.eplb_dynamic = bool(eplb_dynamic_flag)
+        if self.rank == 0:
+            self._bound_eplb_fingerprints = dict(eplb_fps_by_rank)
         if self.rank == 0:
             direct_pct = (100.0 * direct_replica_bytes / total_replica_bytes) if total_replica_bytes > 0 else 0.0
             logger.info(
                 "Shard P2P bound schedule fp=%s direct=%d fallback=%d direct_gib=%.2f direct_pct=%.2f%% "
                 "local_gib=%.2f remote_gib=%.2f waves=%d relay_links=%d "
-                "(init=%.1fs plan=%.1fs prep=%.1fs setup=%.1fs bind=%.1fs)",
+                "(gather=%.1fs init=%.1fs plan=%.1fs prep=%.1fs setup=%.1fs bind=%.1fs)",
                 schedule.topology_fingerprint[:12],
                 len(schedule.direct_logical_params),
                 len(schedule.fallback_logical_params),
@@ -1029,6 +1070,7 @@ class ShardP2PDriver:
                 schedule.total_remote_bytes / 1024**3,
                 num_waves,
                 relay_link_count,
+                t_init0 - t_gather0,
                 t_plan0 - t_init0,
                 t_prep0 - t_plan0,
                 t_setup0 - t_prep0,
@@ -1036,6 +1078,50 @@ class ShardP2PDriver:
                 time.monotonic() - t_bind0,
             )
         return schedule
+
+    def check_eplb_layout_changed(
+        self,
+        *,
+        rollout_engines: Sequence[Any],
+        async_rpc_launcher: Callable[[Any, list[tuple[str, torch.Tensor]]], Any],
+        rpc_waiter: Callable[[Sequence[Any]], list[Mapping[str, Any]]],
+    ) -> bool:
+        """Return True iff EPLB is active and any Rollout worker's expert
+        placement fingerprint changed since `plan_and_bind()` (0 RPCs when
+        `self.eplb_dynamic` is False)."""
+        if not self.eplb_dynamic or self.schedule is None:
+            return False
+        changed = False
+        check_err: str | None = None
+        if self.rank == 0:
+            check_cmd = encode_command("check_eplb_layout")
+            replies, check_err = _dispatch_control_rpcs(
+                [(eng, check_cmd) for eng in rollout_engines],
+                rpc_caller=lambda eng, payload: rpc_waiter([async_rpc_launcher(eng, payload)])[0],
+                async_rpc_launcher=async_rpc_launcher,
+                rpc_waiter=rpc_waiter,
+                timeout_s=60.0,
+            )
+            if check_err is None:
+                seen_ranks: set[int] = set()
+                for eng_replies in replies:
+                    for rep in eng_replies:
+                        rk = int(rep.get("rollout_rank", -1))
+                        seen_ranks.add(rk)
+                        cur_fp = str(rep.get("eplb_fingerprint", ""))
+                        expected_fp = self._bound_eplb_fingerprints.get(rk, "")
+                        if bool(rep.get("changed", False)) or not cur_fp or not expected_fp or cur_fp != expected_fp:
+                            changed = True
+                if seen_ranks != set(self._bound_eplb_fingerprints.keys()):
+                    changed = True
+        _raise_if_any_rank_failed(check_err, self.gloo_group, "Shard P2P check_eplb_layout failed")
+        if self.gloo_group is not None and dist.is_initialized():
+            box = [changed]
+            dist.broadcast_object_list(box, src=0, group=self.gloo_group)
+            changed = bool(box[0])
+        if changed and self.rank == 0:
+            logger.info("[Shard P2P] EPLB expert layout changed on Rollout; triggering automatic schedule rebind")
+        return changed
 
     def sync_direct_weights(
         self,
@@ -1047,6 +1133,7 @@ class ShardP2PDriver:
         rpc_waiter: Callable[[Sequence[Any]], list[Mapping[str, Any]]],
         timeout_s: float = 120.0,
         verify: bool = False,
+        quant_recipes: Mapping[str, Any] | None = None,
     ) -> None:
         """Execute one steady-state weight sync (0 ibv_reg_mr, 0 dynamic GPU
         allocs, 0 NCCL PG reloads)."""
@@ -1085,6 +1172,8 @@ class ShardP2PDriver:
         def poll_local_acks() -> list[tuple[int, int, int]]:
             return [(dst_r, ver, sid) for dst_r, ch in local_channels.items() for ver, sid in ch.poll_ack()]
 
+        sender_profile: dict[str, Any] | None = {} if self.rank == 0 else None
+
         def _run_wave(wave_slots: Sequence[Any] | None) -> bool:
             nonlocal sync_error
             if sync_error is None and wave_slots and self.device.type == "cuda":
@@ -1097,6 +1186,8 @@ class ShardP2PDriver:
                         local_signal_send=send_local_signal if local_channels else None,
                         local_ack_poll=poll_local_acks if local_channels else None,
                         timeout_s=timeout_s,
+                        quant_recipes=quant_recipes,
+                        profile_out=sender_profile,
                     )
                 except Exception as exc:
                     sync_error = str(exc) or type(exc).__name__
@@ -1113,17 +1204,36 @@ class ShardP2PDriver:
                 if _run_wave(slots_by_wave.get(wave_id)):
                     any_wave_failed = True
                     break
-
         # 3. Wait for every Rollout engine execute_sync RPC individually so sibling refs always drain
+        recv_max_s = 0.0
+        recv_max_slots = 0
         if self.rank == 0 and futures:
             rpc_timeout = (
                 min(30.0, timeout_s)
                 if (sync_error is not None or any_wave_failed)
                 else max(300.0, timeout_s * num_waves + 60.0)
             )
-            _, wait_err = _wait_all_futures(futures, rpc_waiter, parse_replies=True, timeout_s=rpc_timeout)
+            eng_replies, wait_err = _wait_all_futures(futures, rpc_waiter, parse_replies=True, timeout_s=rpc_timeout)
             if wait_err is not None:
                 sync_error = wait_err if sync_error is None else f"{sync_error}; {wait_err}"
+            else:
+                for rep_list in eng_replies:
+                    for rep in rep_list:
+                        recv_max_s = max(recv_max_s, float(rep.get("recv_s", 0.0) or 0.0))
+                        recv_max_slots = max(recv_max_slots, int(rep.get("slots_applied", 0) or 0))
+        if self.rank == 0 and sender_profile and sender_profile.get("slots", 0) > 0:
+            logger.info(
+                "[Shard P2P] rank0_sender v=%d slots=%d writes=%d h2d=%.2fs pack=%.2fs post=%.2fs loop=%.2fs recv_max=%.2fs recv_max_slots=%d",
+                version,
+                int(sender_profile.get("slots", 0)),
+                int(sender_profile.get("writes", 0)),
+                float(sender_profile.get("h2d_s", 0.0)),
+                float(sender_profile.get("pack_s", 0.0)),
+                float(sender_profile.get("post_s", 0.0)),
+                float(sender_profile.get("total_s", 0.0)),
+                recv_max_s,
+                recv_max_slots,
+            )
 
         _raise_if_any_rank_failed(sync_error, self.gloo_group, "Shard P2P direct weight sync failed")
 
@@ -1141,6 +1251,8 @@ class ShardP2PDriver:
                 pass
             self.pool = None
         self.schedule = None
+        self.eplb_dynamic = False
+        self._bound_eplb_fingerprints.clear()
 
 
 ColocateShardP2PDriver = ShardP2PDriver

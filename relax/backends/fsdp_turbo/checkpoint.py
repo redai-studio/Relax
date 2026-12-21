@@ -250,6 +250,27 @@ def _restore_vp_tables_after_gather(model: torch.nn.Module, optimizer: torch.opt
         module._parameters[attr] = param
 
 
+def _load_empty_optimizer_state(model: torch.nn.Module, optimizer: torch.optim.Optimizer, saved: dict) -> None:
+    """Restore an empty AdamW group after filtering frozen parameters."""
+    groups = saved["param_groups"]
+    if not isinstance(optimizer, torch.optim.AdamW) or len(groups) != 1 or len(optimizer.param_groups) != 1:
+        return optimizer.load_state_dict(saved)
+
+    old, current = groups[0], optimizer.param_groups[0]
+    if "betas" not in old or len(old["params"]) <= len(current["params"]):
+        return optimizer.load_state_dict(saved)
+
+    params = list(model.parameters())
+    trainable = [id(p) for p in params if p.requires_grad]
+    if len(old["params"]) != len(params) or trainable != [id(p) for p in current["params"]]:
+        return optimizer.load_state_dict(saved)
+
+    # Keep AdamWSwap's preallocated buffers and execution flags intact.
+    for key in ("lr", "initial_lr", "betas", "eps", "weight_decay", "maximize"):
+        if key in old:
+            current[key] = old[key]
+
+
 # DCP sharded path (default).
 
 if _HAS_DCP:
@@ -312,7 +333,7 @@ if _HAS_DCP:
             if not state_dict.get("optim", {}).get("state"):
                 set_model_state_dict(self.model, model_sd, options=StateDictOptions(strict=False))
                 if self.optimizer is not None:
-                    self.optimizer.load_state_dict(state_dict["optim"])
+                    _load_empty_optimizer_state(self.model, self.optimizer, state_dict["optim"])
                 self.rollout_id = int(state_dict.get("rollout_id", 0))
                 return
             # Re-inject skipped frozen tables so strict restore sees a complete mapping.
@@ -913,7 +934,7 @@ def load_checkpoint(
                         entry[key] = _localize_full_tensor(value, skeleton[name])
             set_optimizer_state_dict(model, optimizer, optimizer_state, options=options)
         else:
-            optimizer.load_state_dict(optimizer_state)
+            _load_empty_optimizer_state(model, optimizer, optimizer_state)
     # VP tables bypassed the gather and must be restored from per-rank shards.
     vp_params = _find_vp_table_params(model)
     if vp_params:
