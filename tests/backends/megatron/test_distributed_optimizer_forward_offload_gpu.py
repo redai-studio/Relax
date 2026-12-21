@@ -4,10 +4,12 @@
 Run in a dedicated pytest process, optionally under torchrun for multiple
 ranks. Checks real DDP buffers, optimizer shards, clipping, parameter gather
 and nonfinite rejection with only rank zero injecting bad gradients. Does not
-cover QSA, MoE routing or long-sequence kernels.
+cover QSA, MoE routing or long-sequence kernels. The candidate also exercises
+colocate park/wake between updates with real optimizer-owned state.
 """
 
 import os
+import traceback
 from argparse import Namespace
 from datetime import timedelta
 from types import SimpleNamespace
@@ -35,6 +37,7 @@ def test_distributed_optimizer_forward_offload_matches_resident_master(
     from transformer_engine.pytorch.optimizers import FusedAdam
 
     from relax.backends.megatron import model as module
+    from relax.backends.megatron.weight_update.train_offload import _SelectiveOffloadStrategy
     from relax.utils.training.nonfinite_grad import configure_nonfinite_guard, install_nonfinite_guard
 
     assert not dist.is_initialized(), "Run this regression in a dedicated pytest process"
@@ -129,6 +132,14 @@ def test_distributed_optimizer_forward_offload_matches_resident_master(
                 install_nonfinite_guard(optimizer, [ddp], process_group=dist.group.WORLD)
             models.append(ddp)
             optimizers.append(optimizer)
+
+        offloader = _SelectiveOffloadStrategy([models[1]], optimizers[1], SimpleNamespace(optimizer_cpu_offload=False))
+        assert all(not child.optimizer.state for child in optimizers[1].chained_optimizers)
+        offloader.offload()
+        offloader.reload()
+        assert all(not child.optimizer.state for child in optimizers[1].chained_optimizers)
+        for left, right in zip(models[0].parameters(), models[1].parameters(), strict=True):
+            torch.testing.assert_close(left, right, rtol=0, atol=0)
 
         args = Namespace(
             empty_unused_memory_level=0,
@@ -257,7 +268,12 @@ def test_distributed_optimizer_forward_offload_matches_resident_master(
             ):
                 left_opt, right_opt = left_child.optimizer, right_child.optimizer
                 for left_group, right_group in zip(left_opt.param_groups, right_opt.param_groups, strict=True):
-                    assert left_group["step"] == right_group["step"] == step + 1
+                    assert len(left_group["params"]) == len(right_group["params"])
+                    if left_group["params"]:
+                        assert left_group["step"] == right_group["step"] == step + 1
+                    else:
+                        # DistOpt preserves groups with no local shard; no Adam step is scheduled for them.
+                        assert left_group.get("step") == right_group.get("step")
                     assert left_group["lr"] == right_group["lr"] > 0
                     for left, right in zip(left_group["params"], right_group["params"], strict=True):
                         for key in ("master_param", "exp_avg", "exp_avg_sq"):
@@ -267,6 +283,20 @@ def test_distributed_optimizer_forward_offload_matches_resident_master(
                                 rtol=0,
                                 atol=0,
                             )
+            offloader.offload()
+            parked_state = [
+                (state, key, state[key])
+                for child in optimizers[1].chained_optimizers
+                for state in child.optimizer.state.values()
+                for key in ("master_param", "exp_avg", "exp_avg_sq")
+            ]
+            assert parked_state
+            assert all(value.device.type == "cpu" and value.is_pinned() for _, _, value in parked_state)
+            assert all(buffer.param_data.untyped_storage().nbytes() == 0 for buffer in models[1].buffers)
+            offloader.reload()
+            assert all(state[key] is value for state, key, value in parked_state)
+            for left, right in zip(models[0].parameters(), models[1].parameters(), strict=True):
+                torch.testing.assert_close(left, right, rtol=0, atol=0)
         assert gather.call_count >= 8
         assert any(
             not torch.equal(parameter, initial)
@@ -275,6 +305,10 @@ def test_distributed_optimizer_forward_offload_matches_resident_master(
         record_property("model_parameter_bytes", model_bytes)
         record_property("gradient_norms", [float(norm) for norm in gradient_norms])
         record_property("param_gather_calls", gather.call_count)
+    except BaseException:
+        # A peer may still be in NCCL; expose the first failure before collective teardown can wait on it.
+        traceback.print_exc()
+        raise
     finally:
         torch.cuda.synchronize()
         parallel_state.destroy_model_parallel()
