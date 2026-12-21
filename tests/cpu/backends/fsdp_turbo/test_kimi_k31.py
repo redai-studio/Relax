@@ -13,9 +13,11 @@ import torch.distributed as dist
 from safetensors.torch import save_file
 from torch import nn
 
-from relax.backends.fsdp_turbo.kimi_k31 import _select_offloaded_experts, compact_image_tokens
-from relax.backends.fsdp_turbo.kimi_k31_weights import load_kimi_shards, unpack_mxfp4
 from relax.backends.fsdp_turbo.model_utils import (
+    _compact_kimi_image_tokens,
+    _select_kimi_offloaded_experts,
+    _unpack_kimi_mxfp4,
+    load_kimi_k31_weights_sharded,
     sft_microbatch_loss,
     sft_microbatch_nll_stats,
     training_options,
@@ -29,10 +31,10 @@ def test_partial_offload_selects_last_moe_layers_only() -> None:
     layers = [SimpleNamespace(block_sparse_moe=SimpleNamespace(experts=module)) for module in experts]
     layers.insert(2, SimpleNamespace(mlp=nn.Linear(2, 2)))
     model = SimpleNamespace(language_model=SimpleNamespace(model=SimpleNamespace(layers=layers)))
-    assert _select_offloaded_experts(model, 0) == []
+    assert _select_kimi_offloaded_experts(model, 0) == []
     with pytest.raises(ValueError, match="at most 3"):
-        _select_offloaded_experts(model, 4)
-    assert _select_offloaded_experts(model, 2) == experts[1:]
+        _select_kimi_offloaded_experts(model, 4)
+    assert _select_kimi_offloaded_experts(model, 2) == experts[1:]
     assert not getattr(experts[0], "_relax_offload_expert", False)
     assert experts[1]._relax_offload_expert and experts[2]._relax_offload_expert
 
@@ -40,9 +42,9 @@ def test_partial_offload_selects_last_moe_layers_only() -> None:
 def test_adjacent_images_keep_one_marker_each() -> None:
     grid = torch.tensor([[1, 2, 4], [1, 6, 2]])
     ids = torch.tensor([1, 9, 9, 9, 9, 9, 2])
-    torch.testing.assert_close(compact_image_tokens(ids, grid, 9, (2, 2)), torch.tensor([1, 9, 9, 2]))
+    torch.testing.assert_close(_compact_kimi_image_tokens(ids, grid, 9, (2, 2)), torch.tensor([1, 9, 9, 2]))
     with pytest.raises(ValueError, match="Non-contiguous"):
-        compact_image_tokens(torch.tensor([9, 1, 9, 9, 9, 9]), grid, 9, (2, 2))
+        _compact_kimi_image_tokens(torch.tensor([9, 1, 9, 9, 9, 9]), grid, 9, (2, 2))
 
 
 class _ImageModel(nn.Module):
@@ -92,7 +94,7 @@ def test_kimi_sft_projects_preceding_expanded_hidden_state() -> None:
 
 def test_mxfp4_uses_low_nibble_first_and_block_scales() -> None:
     packed = torch.tensor([[0xA1] * 16 + [0x7F] * 16], dtype=torch.uint8)
-    decoded = unpack_mxfp4(packed, torch.tensor([[127, 128]], dtype=torch.uint8))
+    decoded = _unpack_kimi_mxfp4(packed, torch.tensor([[127, 128]], dtype=torch.uint8))
     expected = torch.tensor([[0.5, -1.0] * 16 + [-12.0, 12.0] * 16], dtype=torch.bfloat16)
     torch.testing.assert_close(decoded, expected)
 
@@ -115,7 +117,7 @@ def test_kimi_loads_mixed_expert_shards_and_zero_padded_decay(tmp_path) -> None:
     (tmp_path / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": dict.fromkeys(weights, "model.safetensors")})
     )
-    load_kimi_shards(model, str(tmp_path))
+    load_kimi_k31_weights_sharded(model, str(tmp_path))
     gate, up = model.moe.experts.gate_up_proj[0].chunk(2, dim=1)
     torch.testing.assert_close(gate, torch.tensor([[0.5, 0.5], [1.0, 1.0]] * 16))
     torch.testing.assert_close(up, weights["moe.experts.0.w3.weight"].float().T)
@@ -139,7 +141,7 @@ def _load_ep_efsdp(rank: int, root: Path) -> None:
             local = torch.empty(shape)
             experts.register_parameter(name, nn.Parameter(DTensor.from_local(local, mesh, [Shard(1), Shard(0)])))
 
-        load_kimi_shards(model, str(root))
+        load_kimi_k31_weights_sharded(model, str(root))
         gate, up = experts.gate_up_proj.full_tensor().chunk(2, dim=-1)
         down = experts.down_proj.full_tensor()
         for expert in range(2):

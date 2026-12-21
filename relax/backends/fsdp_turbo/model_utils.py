@@ -14,16 +14,16 @@ import os
 import re
 import types
 from argparse import Namespace
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
 import torch
 import torch.distributed as dist
 import torch.nn.functional
 
-from relax.backends.fsdp_turbo.kimi_k31 import build_kimi_turbo, is_kimi_k31, kimi_token_nll
 from relax.backends.fsdp_turbo.router_precision import enable_qwen4_router_fp32
 from relax.engine.sft.runtime import is_sft_mode
 from relax.utils.device import make_current_torch_device
@@ -998,6 +998,111 @@ def _supervised_mask(loss_mask: torch.Tensor, total_length: int, device: torch.d
     return aligned[: total_length - 1].to(device=device)
 
 
+def _compact_kimi_image_tokens(
+    ids: torch.Tensor, grid: torch.Tensor, placeholder: int, merge: tuple[int, int]
+) -> torch.Tensor:
+    """Keep one marker per image, even for adjacent images without
+    separators."""
+    if grid.ndim != 2 or grid.shape[1] != 3 or grid.shape[0] == 0:
+        raise ValueError("Kimi requires image_grid_thw with shape [images, 3]")
+    # Temporal pooling precedes the spatial merger. Each row contributes H*W/(kh*kw) tokens.
+    heights, widths = grid[:, 1], grid[:, 2]
+    lengths = (heights // merge[0]) * (widths // merge[1])
+    positions = torch.where(ids == placeholder)[0]
+    starts = lengths.cumsum(0) - lengths
+    valid = (heights % merge[0] == 0) & (widths % merge[1] == 0) & (heights > 0) & (widths > 0) & (grid[:, 0] == 1)
+    if not valid.all() or lengths.sum() != positions.numel():
+        raise ValueError("Kimi image grid/token mismatch")
+    first = positions.index_select(0, starts.long())
+    last = positions.index_select(0, (starts + lengths - 1).long())
+    if not (last - first + 1 == lengths).all():
+        raise ValueError("Non-contiguous Kimi image tokens")
+    keep = ids != placeholder
+    keep[first] = True
+    return ids[keep]
+
+
+def _kimi_token_nll(
+    model: torch.nn.Module,
+    input_ids: torch.Tensor,
+    targets: torch.Tensor,
+    multimodal: dict[str, torch.Tensor],
+    device: torch.device,
+    *,
+    cp_group: dist.ProcessGroup | None = None,
+) -> torch.Tensor:
+    """Run the compact HF forward, but score positions in Relax's expanded
+    sequence."""
+    if input_ids.size(0) != 1:
+        raise ValueError("Kimi FSDPTurbo requires --micro-batch-size 1")
+    inner = getattr(model, "model", model)
+    config = inner.config
+    ids = input_ids[0]
+    pixels = multimodal.get("pixel_values")
+    grid = multimodal.get("image_grid_thw")
+    if (pixels is None) != (grid is None):
+        raise ValueError("Kimi requires pixel_values and image_grid_thw together")
+    if grid is not None:
+        ids = _compact_kimi_image_tokens(
+            ids, grid, config.media_placeholder_token_id, config.vision_config.merge_kernel_size
+        )
+        pixels = pixels.to(device=device)
+        grid = grid.to(device=device)
+    elif (ids == config.media_placeholder_token_id).any():
+        raise ValueError("Kimi image tokens without pixels")
+
+    def shard_fused_inputs(_module: torch.nn.Module, args: tuple, kwargs: dict[str, Any]) -> tuple:
+        from fsdp_turbo.distributed.context_parallel.batch import pad_tensor_to_group, split_tensor_to_group
+
+        hidden = kwargs["inputs_embeds"]
+        if hidden.shape[:2] != input_ids.shape or kwargs.get("cu_seqlens") is not None:
+            raise ValueError("Kimi CP requires a single expanded image/text sequence")
+        # Shard after image expansion. Local slicing leaves only local gradients
+        # on replicated embeddings. FSDP averages them after the CP loss correction.
+        padded = pad_tensor_to_group(hidden, cp_group, dim=1)
+        kwargs["inputs_embeds"] = split_tensor_to_group(padded, cp_group, dim=1)
+        # Kimi uses no RoPE. Right padding follows all valid queries, so it
+        # cannot affect their causal attention and is excluded by the loss mask.
+        kwargs["position_ids"] = None
+        kwargs["attention_mask"] = None
+        return args, kwargs
+
+    positions = torch.where(targets[0] != -100)[0]
+    # A prompt-only shard must still traverse the head and participate in backward.
+    if cp_group is not None and positions.numel() == 0:
+        positions = targets.new_zeros(1)
+    labels = targets[0].index_select(0, positions).to(device=device)
+    positions = positions.to(device=device)
+
+    def select_hidden(_module: torch.nn.Module, inputs: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor]:
+        hidden = inputs[0]
+        if hidden.shape[1] != (targets.shape[1] if cp_group is not None else input_ids.shape[1]):
+            raise ValueError("Kimi visual feature expansion differs from the SFT token sequence")
+        return (hidden.index_select(1, positions),)
+
+    # Upstream projects every position to FP32 logits. Limit the projection itself, not just CE.
+    handle = inner.language_model.lm_head.register_forward_pre_hook(select_hidden)
+    shard_handle = None
+    try:
+        if cp_group is not None:
+            shard_handle = inner.language_model.register_forward_pre_hook(shard_fused_inputs, with_kwargs=True)
+        compact = ids.unsqueeze(0).to(device=device)
+        logits = model(
+            input_ids=compact,
+            attention_mask=torch.ones_like(compact),
+            pixel_values=pixels,
+            grid_thws=grid,
+            use_cache=False,
+            return_dict=True,
+        ).logits
+    finally:
+        handle.remove()
+        if shard_handle is not None:
+            shard_handle.remove()
+    losses = torch.nn.functional.cross_entropy(logits[0].float(), labels, reduction="none")
+    return losses.new_zeros(targets.shape).index_copy(1, positions, losses.unsqueeze(0))
+
+
 def _is_kimi_sft(model: torch.nn.Module) -> bool:
     return getattr(getattr(model, "model", model), "_relax_kimi_sft", False)
 
@@ -1081,7 +1186,7 @@ def _sft_token_nll(
         if size > 1:
             # Shift before sharding so a boundary token predicts the next rank's first token.
             targets = _cp_shard_targets(targets, group, (input_ids.size(1) + size - 1) // size)
-        return kimi_token_nll(model, input_ids, targets, mm_kwargs, device, cp_group=group)
+        return _kimi_token_nll(model, input_ids, targets, mm_kwargs, device, cp_group=group)
     return _forward_token_nll(
         model,
         input_ids,
@@ -1864,6 +1969,103 @@ def load_qwen4_exp_weights_sharded(model: torch.nn.Module, src_path: str, strict
     }
 
 
+def _unpack_kimi_mxfp4(packed: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """E2M1, low nibble first, with one E8M0 exponent per 32 consecutive
+    weights."""
+    if packed.dtype != torch.uint8 or scale.dtype != torch.uint8 or packed.ndim != 2:
+        raise ValueError("Kimi MXFP4 expects uint8 packed weights and E8M0 scales")
+    if packed.shape[1] % 16 or scale.shape != (packed.shape[0], packed.shape[1] // 16) or torch.any(scale == 255):
+        raise ValueError("Invalid Kimi MXFP4 block count or reserved E8M0 scale")
+    # Decode one projection at a time on the host.
+    magnitudes = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=torch.float32)
+    values = torch.cat((magnitudes, -magnitudes))
+    codes = torch.stack((packed & 15, packed >> 4), dim=-1).reshape(-1, 32)
+    decoded = torch.ldexp(values[codes.long()], scale.reshape(-1, 1).int() - 127)
+    return decoded.reshape(packed.shape[0], -1).to(torch.bfloat16)
+
+
+def _read_kimi_expert_columns(
+    read: Any, key: str, shape: tuple[int, int], start: int, stop: int, *, packed: bool
+) -> torch.Tensor:
+    """Read the local input columns of a HF [out, in] projection."""
+    rows, width = shape
+    if not packed:
+        source = read(key)
+        if tuple(source.get_shape()) != shape:
+            raise ValueError(f"Invalid expert shape for {key}: expected {shape}")
+        return source[:, start:stop]
+
+    data = read(key + "_packed")
+    scales = read(key + "_scale")
+    if width % 32 or tuple(data.get_shape()) != (rows, width // 2) or tuple(scales.get_shape()) != (rows, width // 32):
+        raise ValueError(f"Invalid MXFP4 expert shape for {key}: expected decoded shape {shape}")
+    # One E8M0 scale covers 16 packed bytes. Decode only blocks intersecting this rank.
+    first, end = start // 32, (stop + 31) // 32
+    decoded = _unpack_kimi_mxfp4(data[:, first * 16 : end * 16], scales[:, first:end])
+    return decoded[:, start - first * 32 : stop - first * 32]
+
+
+def _copy_kimi_experts(
+    name: str, local: torch.Tensor, offsets: tuple[int, ...], width: int, read: Any, index: dict[str, str]
+) -> None:
+    prefix, kind = name.rsplit(".", 1)
+    # Grouped matmul stores [expert, in, out]. EP selects experts and EFSDP selects inputs.
+    projections = {"gate_up_proj": ("w1", "w3"), "down_proj": ("w2",)}[kind]
+    start = offsets[1]
+    stop = start + local.shape[1]
+    for expert, row in enumerate(local, start=offsets[0]):
+        for projection, target in zip(projections, row.chunk(len(projections), dim=-1), strict=True):
+            key = f"{prefix}.{expert}.{projection}.weight"
+            weight = _read_kimi_expert_columns(
+                read, key, (target.shape[1], width), start, stop, packed=key not in index
+            )
+            target.copy_(weight.T)
+
+
+@torch.no_grad()
+def load_kimi_k31_weights_sharded(model: torch.nn.Module, checkpoint: str) -> None:
+    """Read local Kimi HF shards, including BF16 and packed MXFP4 expert
+    projections."""
+    from safetensors import safe_open
+    from torch.distributed.tensor import DTensor
+    from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
+
+    root = Path(checkpoint)
+    index = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
+    with ExitStack() as stack:
+        files = {}
+
+        def read(key: str) -> Any:
+            shard = index[key]
+            if shard not in files:
+                files[shard] = stack.enter_context(safe_open(root / shard, framework="pt", device="cpu"))
+            return files[shard].get_slice(key)
+
+        for name, param in model.named_parameters():
+            local = param
+            offsets = (0,) * param.ndim
+            if isinstance(param, DTensor):
+                local = param.to_local()
+                _, offsets = compute_local_shape_and_global_offset(param.shape, param.device_mesh, param.placements)
+            if local.numel() == 0:
+                continue
+            if ".experts." in name and name not in index:
+                if local.shape[2:] != param.shape[2:]:
+                    raise ValueError("Kimi per-expert weights do not support output-axis sharding")
+                _copy_kimi_experts(name, local, offsets, param.shape[1], read, index)
+                continue
+            source = read(name)
+            shape = source.get_shape()
+            # KDA checkpoints may pad the 96 decay heads to a 128-element tile.
+            if name.endswith(".A_log") and shape == [128] and tuple(param.shape) == (96,):
+                if torch.count_nonzero(source[96:]):
+                    raise ValueError(f"Nonzero KDA padding in {name}")
+            elif tuple(shape) != tuple(param.shape):
+                raise ValueError(f"Invalid shape for {name}: {shape}, expected {param.shape}")
+            slices = tuple(slice(start, start + size) for start, size in zip(offsets, local.shape, strict=True))
+            local.copy_(source[slices])
+
+
 def __ks(shard_path):
     from safetensors import safe_open
 
@@ -1977,10 +2179,14 @@ def _is_qwen4_exp(hf_config) -> bool:
     return False
 
 
+def _is_kimi_k31(config: Any) -> bool:
+    return getattr(config, "model_type", None) in ("kimi_k31", "kimi_k31_pro")
+
+
 def uses_native_cp(hf_config) -> bool:
     """These models shard fused multimodal sequences inside the forward
     pass."""
-    return _is_qwen4_exp(hf_config) or is_kimi_k31(hf_config)
+    return _is_qwen4_exp(hf_config) or _is_kimi_k31(hf_config)
 
 
 @dataclass(frozen=True)
@@ -2638,6 +2844,136 @@ def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
     return turbo
 
 
+def _select_kimi_offloaded_experts(model: torch.nn.Module, count: int) -> list[torch.nn.Module]:
+    """Select the last MoE layers, whose gradients arrive first during
+    backward."""
+    if not count:
+        return []
+    experts = [
+        layer.block_sparse_moe.experts
+        for layer in model.language_model.model.layers
+        if hasattr(getattr(layer, "block_sparse_moe", None), "experts")
+    ]
+    if not 0 < count <= len(experts):
+        raise ValueError(f"Expected at most {len(experts)} offloaded MoE layers, got {count}")
+    selected = experts[-count:]
+    for module in selected:
+        module._relax_offload_expert = True
+    return selected
+
+
+def _build_kimi_k31_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> torch.nn.Module:
+    """Build Kimi on meta and materialize local shards after FSDP wrapping."""
+    parallel = config.distributed
+    if not is_sft_mode(args) or args.micro_batch_size != 1:
+        raise ValueError("Kimi K3.1 Pro on FSDPTurbo requires SFT with --micro-batch-size 1")
+    if parallel.tensor_parallel_size != 1 or config.memory.chunk_loss:
+        raise ValueError("Kimi K3.1 Pro requires TP=1 and chunk_loss=false")
+    cp = parallel.ulysses_parallel_size
+    if cp > 1 and (config.model.dsa_implementation != "ascendc" or parallel.cp_plan.ulysses_function_patches):
+        raise ValueError("Kimi Ulysses requires AscendC DSA and an empty ulysses_function_patches list")
+    options = config.model
+    if options.skip_weight_load or getattr(options, "mtp_num_layers", 0):
+        raise ValueError("Kimi SFT requires pretrained weights and MTP disabled")
+
+    efsdp = parallel.expert_fully_shard_parallel_size
+    if efsdp < 1:
+        raise ValueError("Kimi expert_fully_shard_parallel_size must be positive")
+    if efsdp > 1 and parallel.expert_parallel_size <= 1:
+        raise ValueError("Kimi Expert FSDP requires expert_parallel_size > 1")
+    if not hasattr(config.ops, "chunk_kda"):
+        raise ValueError(
+            "Kimi requires the patched FSDPTurbo checkout described in configs/turbo_config/kimi_k31_pro.md"
+        )
+
+    from fsdp_turbo.fsdp_turbo import FSDPTurbo
+    from fsdp_turbo.memory.recompute.recompute import register_replay_context
+    from fsdp_turbo.models.kimi.kimi_k31_pro.adapter import (
+        KimiK31ProTrainingModel,
+        kimi_k31_pro_dsa_loss_replay_context,
+    )
+    from fsdp_turbo.models.kimi.kimi_k31_pro.configuration_kimi_k31_pro import KimiK31ProConfig
+    from fsdp_turbo.models.kimi.kimi_k31_pro.modeling_kimi_k31_pro import get_1d_sincos_pos_embed
+    from fsdp_turbo.ops import set_ops_backend_config
+    from fsdp_turbo.utils.model import convert_model_dtype, set_attn_implementation
+
+    architecture = KimiK31ProConfig.from_pretrained(args.hf_checkpoint)
+    text = architecture.text_config
+    if not text.dsa_config or options.num_hidden_layers not in (None, text.num_hidden_layers):
+        raise ValueError("Use a Kimi K3.1 Pro checkpoint with a matching KDA/DSA layer layout")
+    # Native FSDP shards dimension 1 of both grouped expert matrices evenly.
+    expert_width = getattr(text, "routed_expert_hidden_size", None) or text.hidden_size
+    if efsdp > 1 and (expert_width % efsdp or text.moe_intermediate_size % efsdp):
+        raise ValueError(f"Expert FSDP {efsdp} must divide both {expert_width} and {text.moe_intermediate_size}")
+    for component in (architecture, text):
+        component.__dict__.pop("quantization_config", None)
+        component.use_cache = False
+    set_attn_implementation(architecture, options.attn_implementation)
+    text.dsa_config["implementation"] = options.dsa_implementation
+    text.use_grouped_expert_matmul = getattr(options, "use_grouped_expert_matmul", True)
+    text.skip_kda_recompute = getattr(options, "skip_kda_recompute", True)
+    text.attn_res_implementation = getattr(options, "attn_res_implementation", "auto")
+    set_ops_backend_config(config.ops)
+    register_replay_context(kimi_k31_pro_dsa_loss_replay_context)
+    with torch.device("meta"):
+        model = KimiK31ProTrainingModel(architecture)
+    model.tie_weights()
+    convert_model_dtype(model, dtype)
+    _apply_param_freeze(model, args)
+    if any(p.requires_grad for name, p in model.named_parameters() if ".self_attn.indexer." in name):
+        raise ValueError("Kimi CE-only SFT requires freezing the DSA indexer")
+    count = config.relax_performance.kimi_offload_expert_layers
+    if count and (
+        parallel.fsdp_plan.cpu_offload
+        or parallel.fsdp_plan.fsdp_implementation != "native"
+        or efsdp <= 1
+        or config.optimizer.optimizer_type != "AdamWSwap"
+    ):
+        raise ValueError("Partial expert offload requires native Expert FSDP, AdamWSwap and cpu_offload=false")
+    offloaded = _select_kimi_offloaded_experts(model, count)
+    turbo = FSDPTurbo(config=config, model=model)
+    if any(not getattr(m, "_relax_expert_offload_applied", False) for m in offloaded):
+        raise RuntimeError("Apply the Kimi partial Expert FSDP offload patch to FSDPTurbo")
+    if cp > 1:
+        from fsdp_turbo.distributed.context_parallel.ulysses.kda import get_ulysses_kda_forward
+        from fsdp_turbo.distributed.context_parallel.ulysses.utils import get_ulysses_context
+
+        group, _, size = get_ulysses_context()
+        if size != cp or text.linear_attn_config["num_heads"] % cp:
+            raise ValueError("Kimi CP group size must match the configuration and divide the KDA heads")
+        for layer in turbo.model.language_model.model.layers:
+            attn = layer.self_attn
+            if layer.is_linear_attn:
+                attn.forward = types.MethodType(get_ulysses_kda_forward(type(attn).forward, group), attn)
+            else:
+                if not hasattr(attn, "ulysses_group"):
+                    raise RuntimeError("Apply the Kimi FSDPTurbo CP patch before enabling Ulysses")
+                attn.ulysses_group = group
+    device = make_current_torch_device()
+    turbo.model.to_empty(device="cpu" if parallel.fsdp_plan.cpu_offload else device)
+    # Materialize selected DTensor shards on CPU before loading any weights.
+    for experts in offloaded:
+        experts.to_empty(device="cpu")
+    if offloaded:
+        shards = [param.to_local() for module in offloaded for param in module.parameters()]
+        if not shards or not all(shard.is_cpu for shard in shards):
+            raise RuntimeError("Kimi expert placement does not match the selected CPU offload policy")
+        size = sum(shard.numel() * shard.element_size() for shard in shards)
+        logger.info(f"Kimi expert offload: {count} layers, {size / 2**30:.2f} GiB parameters per rank")
+    # to_empty discards this non-persistent vision buffer. It is not in the HF index.
+    pos = turbo.model.vision_tower.patch_embed.pos_emb
+    pos.time_weight = (
+        torch.from_numpy(get_1d_sincos_pos_embed(pos.dim, pos.num_frames)).float().unsqueeze(1).to(device)
+    )
+    if config.relax_performance.kimi_pairwise_fsdp:
+        from relax.backends.fsdp_turbo.performance_ops.pairwise_fsdp import configure_pairwise_fsdp
+
+        configure_pairwise_fsdp(turbo, parallel.fully_shard_parallel_size, device.type)
+    load_kimi_k31_weights_sharded(turbo.model, args.hf_checkpoint)
+    turbo.model._relax_kimi_sft = True
+    return turbo
+
+
 def build_turbo_model(args: Namespace, turbo_config, hf_config) -> torch.nn.Module:
     """Build the configured model and wrap it with FSDPTurbo."""
     # MoonEP's NPU backend still uses this legacy accelerator API.
@@ -2658,8 +2994,8 @@ def build_turbo_model(args: Namespace, turbo_config, hf_config) -> torch.nn.Modu
         }
         torch_dtype = dtype_map.get(str(raw_dtype).lower(), torch.bfloat16)
     logger.info(f"[fsdp_turbo] model.torch_dtype={raw_dtype!r} -> master dtype {torch_dtype}")
-    if is_kimi_k31(hf_config):
-        turbo = build_kimi_turbo(args, turbo_config, torch_dtype, freeze_params=_apply_param_freeze)
+    if _is_kimi_k31(hf_config):
+        turbo = _build_kimi_k31_turbo(args, turbo_config, torch_dtype)
     elif _is_qwen4_exp(hf_config):
         turbo = _build_qwen4_exp_turbo(args, turbo_config, torch_dtype)
     elif _is_deepseek_v4(hf_config):
