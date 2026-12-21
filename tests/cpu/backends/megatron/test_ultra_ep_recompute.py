@@ -440,7 +440,7 @@ def test_ultra_ep_republishes_ddp_addresses_after_selective_reload(monkeypatch: 
     layer.ultra_ep = ultra_ep.ExpertBalance(manager, layer, 1)
     layer.expert_parallel_buffers = [SimpleNamespace(param_data=weights, grad_data=grads)]
     args = SimpleNamespace(
-        offload_train=True, selective_offload=True, optimizer_cpu_offload=True, moe_enable_ultraep=True
+        offload_train=True, selective_offload=True, optimizer_cpu_offload=True, moe_enable_ultraep=True, fp8=None
     )
     offloader = train_offload.MegatronTrainStateOffloader([layer], None, args)
     with torch.no_grad():
