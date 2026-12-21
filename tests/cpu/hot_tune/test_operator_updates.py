@@ -1,0 +1,316 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
+import hashlib
+import sys
+from datetime import timedelta
+from types import SimpleNamespace
+
+import pytest
+import torch
+import torch.distributed as dist
+
+from relax.hot_tune.control import ArtifactControl
+from relax.hot_tune.grpo import create_session
+from relax.hot_tune.lifecycle import RoleLifecycle
+from relax.hot_tune.mode import configure_hot_tune
+from relax.hot_tune.operators import operator_boundary
+
+
+class Policy:
+    def __init__(self, role, layer, root, *, group=None, colocate=False):
+        self.role = role
+        self.model = [layer]
+        self._active_model_tag = "actor"
+        self.args = SimpleNamespace(
+            advantage_estimator="grpo",
+            colocate=colocate,
+            hybrid=group is None and not colocate,
+            fully_async=group is not None,
+            true_on_policy_mode=False,
+            offload_train=colocate,
+            pipeline_model_parallel_size=1,
+        )
+        self.args.hot_tune = {"mode": "benchmark", "directory": str(root.parents[1]), "operator_roles": ["actor"]}
+        configure_hot_tune(self.args)
+        self._operator_session = create_session(self, group if group is not None else dist.group.WORLD)
+
+    @operator_boundary
+    def step(self, rollout_id, x):
+        return self.model[0](x)
+
+
+def register(control, source):
+    site, metadata = next(iter(control.call_sites().items()))
+    digest = hashlib.sha256(source.encode()).hexdigest()
+    (control.inbox / f"{digest}.py").write_text(source)
+    artifact = control.register_artifact({"call_site": site, "abi": metadata["abi"], "sha256": digest})
+    return {"target": site, "candidate": {"artifact_id": artifact["id"]}, "expected_revision": 0}
+
+
+@pytest.fixture
+def job(tmp_path):
+    dist.init_process_group("gloo", init_method=(tmp_path / "rendezvous").as_uri(), rank=0, world_size=1)
+    try:
+        yield tmp_path
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("colocate", [False, True], ids=["hybrid", "colocate"])
+def test_operator_updates_promote_and_restore_with_live_parameters(job, colocate):
+    role = "actor"
+    root = job / "operators" / role
+    (root / "artifacts").mkdir(parents=True)
+    control = ArtifactControl(root, mode="benchmark", inbox=root / "artifacts")
+    layer = torch.nn.Linear(1, 1, bias=False)
+    weight = layer.weight
+    with torch.no_grad():
+        weight.fill_(3)
+    policy = Policy(role, layer, root, colocate=colocate)
+    plan = control.plan(
+        register(
+            control,
+            """
+def invoke(original, layer, args, kwargs):
+    layer.hits += 1
+    return args[0] * layer.weight
+""",
+        ),
+        None,
+    )
+    layer.hits = 0
+    x = torch.tensor([[2.0]], requires_grad=True)
+    policy.step(0, x)
+    assert control.status(plan["id"])["phase"] == "planned"
+    applied = control.apply({"plan_id": plan["id"], "expected_revision": 0}, None)["id"]
+    lifecycle = RoleLifecycle()
+    lifecycle.training = root
+    with pytest.raises(RuntimeError, match="pending"):
+        lifecycle.reserve(role, "stop")
+    result = policy.step(1, x)
+    assert control.status(applied)["phase"] == "verified"
+    assert layer.weight is weight and weight.grad is None
+    result.sum().backward()
+    torch.testing.assert_close(weight.grad, torch.tensor([[2.0]]))
+    policy._active_model_tag = "ref"
+    policy.step(2, x)
+    policy._active_model_tag = "actor"
+    assert layer.hits == 1
+    with pytest.raises(RuntimeError, match="Roll back"):
+        lifecycle.reserve(role, "stop")
+    with torch.no_grad():
+        if colocate:
+            # Manual offload can replace the backing allocation between training steps.
+            weight.set_(torch.full_like(weight, 4))
+        else:
+            weight.fill_(4)
+    torch.testing.assert_close(policy.step(3, x), torch.tensor([[8.0]]))
+    assert layer.hits == 2
+    undo = control.rollback(applied, {"expected_revision": 1}, None)["id"]
+    policy.step(4, x)
+    assert control.status(undo)["phase"] == "rolled_back"
+    assert layer.hits == 2
+    lifecycle.begin(role, "stop", None, 2)
+    lifecycle.finish(role, "stopped")
+    lifecycle.begin(role, "start", None, 3)
+    restarted = Policy(role, layer, root, colocate=colocate)
+    lifecycle.finish(role, "running")
+    assert lifecycle.revision(role) == restarted._operator_session.revision == 4
+
+
+def _paired_policy(rank, root):
+    dist.init_process_group(
+        "gloo", init_method=(root / "rendezvous").as_uri(), rank=rank, world_size=2, timeout=timedelta(seconds=30)
+    )
+    try:
+        groups = [dist.new_group([i]) for i in range(2)]
+        role = ("actor", "actor_fwd")[rank]
+        layer = torch.nn.Identity()
+        layer.calls = 0
+        layer.offset = rank
+        policy = Policy(role, layer, root, group=groups[rank])
+        session = policy._operator_session
+        control = ArtifactControl(root, mode="benchmark", inbox=root / "artifacts")
+
+        def transfer(step):
+            session.begin_transfer()
+            dist.barrier(group=dist.group.WORLD)
+            session.finish_transfer(step)
+
+        for attempt in range(2):
+            if rank == 0:
+                source = "def invoke(original, layer, args, kwargs):\n    layer.calls += 1\n    return args[0]"
+                request = register(control, source if attempt else source + " + layer.offset")
+                plan = control.plan(dict(request, expected_revision=session.revision), None)
+            transfer(0)
+            if rank == 0:
+                applied = control.apply({"plan_id": plan["id"], "expected_revision": session.revision}, None)
+            transfer(1)
+            x = torch.tensor([1.0], requires_grad=rank == 0)
+            with torch.set_grad_enabled(rank == 0):
+                assert policy.step(2, x) is x
+            transfer(2)
+            if rank == 0:
+                status = control.status(applied["id"])
+                assert status["phase"] == ("verified" if attempt else "rolled_back")
+                assert [r["role"] for r in status["execution_ranks"]] == ["actor", "actor_fwd"]
+            calls = layer.calls
+            policy.step(3, x)
+            assert layer.calls == calls + attempt
+        if rank == 0:
+            control.rollback(applied["id"], {"expected_revision": session.revision}, None)
+        transfer(4)
+        policy.step(5, x)
+        assert layer.calls == calls + 1
+        # Only the forward worker is replaced. The surviving trainer must adopt its new revision
+        # without replaying the last rollback or retaining a plan from the old pair.
+        revision = session.revision
+        if rank == 1:
+            lifecycle = RoleLifecycle()
+            lifecycle.training = root
+            lifecycle.begin(role, "stop", None, revision)
+            lifecycle.finish(role, "stopped")
+            lifecycle.begin(role, "start", None, revision + 1)
+            session = Policy(role, torch.nn.Identity(), root, group=groups[rank])._operator_session
+            lifecycle.finish(role, "running")
+        dist.barrier(group=dist.group.WORLD)
+        if rank == 0:
+            plan = control.plan(dict(request, expected_revision=revision + 2), None)
+        transfer(6)
+        assert session.revision == revision + 2
+        if rank == 0:
+            assert control.status(plan["id"])["phase"] == "planned"
+    finally:
+        dist.destroy_process_group()
+
+
+def test_operator_updates_join_forward_vote_before_promotion(tmp_path):
+    root = tmp_path / "operators" / "actor"
+    (root / "artifacts").mkdir(parents=True)
+    torch.multiprocessing.spawn(_paired_policy, args=(root,), nprocs=2)
+
+
+def test_operator_updates_reject_wrong_backward_before_training(job):
+    root = job / "operators" / "actor"
+    (root / "artifacts").mkdir(parents=True)
+    control = ArtifactControl(root, mode="benchmark", inbox=root / "artifacts")
+    policy = Policy("actor", torch.nn.Identity(), root)
+    plan = control.plan(
+        register(
+            control,
+            """
+def invoke(original, layer, args, kwargs):
+    x = args[0]
+    return x + (x - x.detach())
+""",
+        ),
+        None,
+    )
+    x = torch.tensor([2.0], requires_grad=True)
+    policy.step(0, x)
+    applied = control.apply({"plan_id": plan["id"], "expected_revision": 0}, None)
+    policy.step(1, x).sum().backward()
+    torch.testing.assert_close(x.grad, torch.ones_like(x))
+    assert control.status(applied["id"])["phase"] == "rolled_back"
+    assert policy.step(2, x) is x
+
+
+def test_scheduler_method_evidence_survives_health_polls_and_resets_on_rollback(tmp_path):
+    from relax.hot_tune.rollout.sglang_methods import SchedulerMethods
+
+    inbox = tmp_path / "artifacts"
+    inbox.mkdir()
+    control = ArtifactControl(tmp_path, mode="benchmark", inbox=inbox)
+    model = torch.nn.ReLU()
+    scheduler = SchedulerMethods(tmp_path, model)
+    candidate = register(control, "def invoke(original, layer, args, kwargs):\n    return args[0].clamp_min(0)")
+    x = torch.tensor([-1.0, 2.0])
+    scheduler.switch(candidate["candidate"]["artifact_id"])
+    assert not scheduler.snapshot()["executed"]
+    torch.testing.assert_close(model(x), torch.tensor([0.0, 2.0]))
+    assert scheduler.snapshot()["executed"]
+    assert scheduler.snapshot()["executed"]
+    scheduler.switch("native")
+    torch.testing.assert_close(model(x), torch.tensor([0.0, 2.0]))
+    bad = register(control, "def invoke(original, layer, args, kwargs):\n    return args[0].abs()")
+    scheduler.switch(bad["candidate"]["artifact_id"])
+    assert not scheduler.snapshot()["executed"]
+    torch.testing.assert_close(model(x), torch.tensor([0.0, 2.0]))
+    assert scheduler.snapshot()["output_check_failed"]
+    assert not scheduler.snapshot()["executed"]
+
+
+square_launch = None
+
+
+def test_actor_discovers_custom_op_and_rejects_equal_output_with_wrong_gradient(job, monkeypatch):
+
+    @torch.library.custom_op("relax_test::native_square", mutates_args=())
+    def square(x: torch.Tensor) -> torch.Tensor:
+        return x.square()
+
+    def save(ctx, inputs, output):
+        ctx.save_for_backward(*inputs)
+
+    square.register_autograd(lambda ctx, grad: 2 * ctx.saved_tensors[0] * grad, setup_context=save)
+    monkeypatch.setattr(sys.modules[__name__], "square_launch", square)
+
+    class Layer(torch.nn.Module):
+        def forward(self, x):
+            return square_launch(x)
+
+    root = job / "operators" / "actor"
+    inbox = root / "artifacts"
+    inbox.mkdir(parents=True)
+    control = ArtifactControl(root, mode="benchmark", inbox=inbox)
+    policy = Policy("actor", Layer(), root)
+    x = torch.tensor([2.0, -3.0], requires_grad=True)
+    policy.step(0, x)
+    (site,) = [name for name in control.call_sites() if name.endswith(".square_launch")]
+    metadata = control.call_sites()[site]
+    assert metadata["observed"]["tensors"] == [{"shape": [2], "dtype": "torch.float32"}]
+    source = """
+import torch
+@torch.library.custom_op("relax_test::bad_square", mutates_args=())
+def kernel(x: torch.Tensor) -> torch.Tensor:
+    return x*x
+
+kernel.register_autograd(lambda ctx, grad: grad)
+"""
+    sha = hashlib.sha256(source.encode()).hexdigest()
+    (inbox / f"{sha}.py").write_text(source)
+    artifact = control.register_artifact({"call_site": site, "abi": metadata["abi"], "sha256": sha})
+    plan = control.plan({"target": site, "candidate": {"artifact_id": artifact["id"]}, "expected_revision": 0}, None)
+    policy.step(1, x)
+    applied = control.apply({"plan_id": plan["id"], "expected_revision": 0}, None)
+    policy.step(2, x).sum().backward()
+    torch.testing.assert_close(x.grad, torch.tensor([4.0, -6.0]))
+    status = control.status(applied["id"])
+    assert status["phase"] == "rolled_back"
+    assert "AssertionError" in status["execution_ranks"][0]["value"]["error"]
+    assert sys.modules[__name__].square_launch is square
+
+
+def test_actor_plan_leaves_torch_dispatcher_binding_intact(job):
+    class Layer(torch.nn.Module):
+        def forward(self, x):
+            return torch.ops.aten.relu.default(x)
+
+    root = job / "operators" / "actor"
+    inbox = root / "artifacts"
+    inbox.mkdir(parents=True)
+    control = ArtifactControl(root, mode="benchmark", inbox=inbox)
+    original = torch.ops.aten.relu
+    policy = Policy("actor", Layer(), root)
+    site = "kernel.custom_op.torch.ops.aten.relu"
+    meta = control.call_sites()[site]
+    assert meta["restart_required"]
+    source = b"kernel = None"
+    sha = hashlib.sha256(source).hexdigest()
+    (inbox / f"{sha}.py").write_bytes(source)
+    art = control.register_artifact({"call_site": site, "abi": meta["abi"], "sha256": sha})
+    plan = control.plan({"target": site, "candidate": {"artifact_id": art["id"]}, "expected_revision": 0}, None)
+    torch.testing.assert_close(policy.step(0, torch.tensor([-1, 2])), torch.tensor([0, 2]))
+    result = control.status(plan["id"])["plan"]
+    assert not result["supported"] and "Actor" in result["reason"]
+    assert torch.ops.aten.relu is original

@@ -1,0 +1,122 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
+"""Job-scoped admission for online training updates."""
+
+from argparse import Namespace
+from dataclasses import dataclass
+from enum import Enum
+from pathlib import Path
+
+from relax.utils.logging_utils import get_logger
+
+from .rollout.targets import GDN_TARGET, ROUTER_TARGET
+from .sft.state import control_directory
+
+
+logger = get_logger(__name__)
+RUNTIME_REFUSAL = "RUNTIME_GUARANTEE_UNAVAILABLE"
+
+
+class HotTuneMode(str, Enum):
+    RUNTIME = "runtime"
+    BENCHMARK = "benchmark"
+
+
+@dataclass(frozen=True)
+class HotTuneConfig:
+    mode: HotTuneMode
+    directory: Path
+    rollout: Path | None = None
+    operator_roles: tuple[str, ...] = ()
+    diagnostics: bool = False
+    rollout_target: str | None = None
+    running_capacity: int = 0
+    concurrency_limit: int | None = None
+    maintenance_id: str | None = None
+
+    @property
+    def scheduler_updates(self) -> bool:
+        return self.rollout_target == GDN_TARGET or "rollout" in self.operator_roles or bool(self.running_capacity)
+
+    @property
+    def actor_directory(self) -> Path | None:
+        return self.directory / "operators" / "actor" if "actor" in self.operator_roles else None
+
+
+def resolve_mode(config: Namespace) -> HotTuneMode | None:
+    settings = getattr(config, "hot_tune", None)
+    if settings is None and getattr(config, "sft_updates", None) is None:
+        return None
+    if not isinstance(settings, dict) or settings.get("mode") not in ("runtime", "benchmark"):
+        raise ValueError("Set hot_tune.mode explicitly to runtime or benchmark in --custom-config-path")
+    if getattr(config, "use_fault_tolerance", False) or getattr(config, "use_health_check", False):
+        raise ValueError("Hot-Tuning is incompatible with --use-fault-tolerance and --use-health-check")
+    return HotTuneMode(settings["mode"])
+
+
+def configure_hot_tune(config: Namespace) -> None:
+    from .rollout import shares_rollout_gpus
+
+    mode = resolve_mode(config)
+    config._hot_tune = None
+    config.rollout_maintenance_id = None
+    if mode is None:
+        return
+    options = config.hot_tune
+    unknown = options.keys() - {"mode", "directory", "operator_roles", "diagnostics", "rollout", "maintenance_id"}
+    if unknown:
+        raise ValueError(f"Unknown hot_tune options: {sorted(unknown)}")
+    roles = options.get("operator_roles", [])
+    if not isinstance(roles, list) or any(role not in ("actor", "actor_fwd", "rollout") for role in roles):
+        raise ValueError("hot_tune.operator_roles must list actor, actor_fwd or rollout")
+    roles = tuple("actor" if role == "actor_fwd" else role for role in roles)
+    diagnostics = options.get("diagnostics", False)
+    if type(diagnostics) is not bool or (diagnostics and "actor" not in roles):
+        raise ValueError("hot_tune.diagnostics requires the actor operator role")
+    maintenance = options.get("maintenance_id")
+    if maintenance is not None and (not isinstance(maintenance, str) or not maintenance.strip()):
+        raise ValueError("hot_tune.maintenance_id must be a nonempty job name")
+    rollout = options.get("rollout", {})
+    if not isinstance(rollout, dict) or rollout.keys() - {"target", "running_capacity"}:
+        raise ValueError("hot_tune.rollout accepts target or running_capacity")
+    target = rollout.get("target")
+    capacity = rollout.get("running_capacity", 0)
+    if target not in (None, GDN_TARGET, ROUTER_TARGET) or type(capacity) is not int or capacity < 0:
+        raise ValueError("Invalid hot_tune.rollout target or running_capacity")
+    if sum((bool(target), bool(capacity), "rollout" in roles)) > 1:
+        raise ValueError("Choose one rollout operator, router policy or preallocated request pool")
+    if mode == HotTuneMode.RUNTIME and (roles or maintenance or target or capacity):
+        raise ValueError(f"{RUNTIME_REFUSAL}: operator updates, maintenance and scheduler hooks require benchmark")
+
+    sft = control_directory(config)
+    use_rollout = "rollout" in options or "rollout" in roles
+    if sft and (use_rollout or maintenance):
+        raise ValueError("SFT cannot enable GRPO rollout updates or role maintenance")
+    root = options.get("directory")
+    if root is not None:
+        if not isinstance(root, str) or not root.strip():
+            raise ValueError("hot_tune.directory must be a nonempty path")
+        directory = Path(root)
+        if not directory.is_absolute():
+            directory = Path(config.custom_config_path).parent / directory
+        directory = directory.resolve()
+    elif sft:
+        directory = sft
+    else:
+        raise ValueError("GRPO Hot-Tuning requires hot_tune.directory")
+    if not (sft or use_rollout or roles or maintenance):
+        raise ValueError("Select rollout, operator_roles or maintenance_id in hot_tune")
+    config.rollout_maintenance_id = maintenance
+    config._hot_tune = HotTuneConfig(
+        mode=mode,
+        directory=directory,
+        rollout=directory / "rollout" if use_rollout else None,
+        operator_roles=roles,
+        diagnostics=diagnostics,
+        rollout_target=target,
+        running_capacity=capacity,
+        concurrency_limit=None if shares_rollout_gpus(config) else getattr(config, "sglang_server_concurrency", None),
+        maintenance_id=maintenance,
+    )
+    if mode == HotTuneMode.BENCHMARK:
+        logger.warning("Hot-Tuning benchmark mode: results may be incorrect. Restart training from scratch.")

@@ -412,6 +412,25 @@ class DeviceDirectBackend(CommBackend):
                 continue
             yield name, tensor
 
+    def disconnect_actor(self) -> None:
+        """Detach both ends of an idle weight transport before replacing the
+        sender."""
+        if self.role_info.role_name == "actor_fwd":
+            groups = self._model_update_groups_for_actor_fwd_ref
+            if groups is not None:
+                for group in groups.values():
+                    dist.destroy_process_group(group)
+                self._model_update_groups_for_actor_fwd_ref = None
+            return
+
+        self.reset_inference_transport("actor_fwd")
+        if self._model_update_groups is not None:
+            requests = self._batch_request("/destroy_weights_update_group", {"group_name": self._group_name})
+            dist.destroy_process_group(self._model_update_groups)
+            self._model_update_groups = None
+            ray.get(requests, timeout=60)
+        self.reset_inference_transport("rollout")
+
     def _close_shard_p2p(self) -> None:
         """Close Shard P2P driver/staging state safely (safe when bypassed in
         tests)."""

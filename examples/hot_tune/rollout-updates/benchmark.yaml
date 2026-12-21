@@ -1,0 +1,4 @@
+hot_tune:
+  mode: benchmark
+  directory: update-control
+  rollout: {}

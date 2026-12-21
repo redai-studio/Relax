@@ -187,8 +187,8 @@ class EventRecorder:
             return None
         if not self._step_open:
             self._step_open = True
-            if self._sample_next:
-                self._begin_trace()
+        if self._sample_next:
+            self._begin_trace()
         if self._train_thread is None:
             self._train_thread = threading.get_ident()
         event = self._pool.acquire()
@@ -417,6 +417,11 @@ class EventRecorder:
         self._step_open = False
         self._step_numbers = dict.fromkeys(_NUMBERED, 0)
         self._schedule = None
+        self._close_sample()
+        self._note_step_peaks()
+        self.window.add("num_steps", 1.0)
+
+    def _close_sample(self) -> None:
         if self._trace is not None and self._trace.end is None:
             self._detach_modules()
             self._trace.end = self._pushed
@@ -426,8 +431,33 @@ class EventRecorder:
                     "trace", self._cpu_events_source, self._trace.wall, self._wall(), default=[]
                 )
             self._finish_trace()
-        self._note_step_peaks()
-        self.window.add("num_steps", 1.0)
+
+    def begin_requested_sample(self, modules: bool):
+        """Reuse the installed timers for a separate one-step sample."""
+        recording, modules_on = self.recording, self.modules_on
+        sample_next = self._sample_next
+        if self._trace is not None:
+            self._synchronize()
+            self.drain()
+            self._drop_trace()
+        previous_sample, previous_cpu = self._trace_done, self._cpu_events
+        self._trace_done, self._cpu_events = None, []
+        self.recording, self.modules_on = True, modules
+        self._sample_next = True
+
+        def finish():
+            try:
+                self._synchronize()
+                self.drain()
+                self._close_sample()
+                return self.take_sample()
+            finally:
+                self._drop_trace()
+                self._trace_done, self._cpu_events = previous_sample, previous_cpu
+                self._sample_next = sample_next
+                self.recording, self.modules_on = recording, modules_on
+
+        return finish
 
     def _note_step_peaks(self) -> None:
         """Keep the largest one-step total of each step-peak segment; a bracket

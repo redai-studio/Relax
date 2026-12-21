@@ -122,9 +122,17 @@ def configure_mfsdp_persistent_head(layer: torch.nn.Module | None) -> None:
 
 
 def supported(
-    layer: Any, hidden: torch.Tensor, weight: torch.Tensor | None, gather_output: bool | None = None
+    layer: Any,
+    hidden: torch.Tensor,
+    weight: torch.Tensor | None,
+    gather_output: bool | None = None,
+    *,
+    enabled: bool | None = None,
+    check_backend: bool = True,
 ) -> bool:
-    if not Envs.RELAX_SFT_FUSED_LINEAR_CE or not hidden.is_cuda or weight is None:
+    if enabled is None:
+        enabled = Envs.RELAX_SFT_FUSED_LINEAR_CE
+    if not enabled or not hidden.is_cuda or weight is None:
         return False
     if not _is_native_head(layer) or (gather_output if gather_output is not None else layer.gather_output):
         return False
@@ -138,12 +146,12 @@ def supported(
         return False
     return (
         hidden.device == weight.device
-        and _supports_fused_head(layer, weight, mfsdp=mfsdp)
+        and _supports_fused_head(layer, weight, mfsdp=mfsdp, check_backend=check_backend)
         and hidden.shape[-1] == weight.shape[-1]
     )
 
 
-def _supports_fused_head(layer: Any, weight: torch.Tensor, *, mfsdp: bool) -> bool:
+def _supports_fused_head(layer: Any, weight: torch.Tensor, *, mfsdp: bool, check_backend: bool = True) -> bool:
     """Shared static eligibility before changing the main and MTP head's wgrad
     policy."""
     if layer.bias is not None or weight.device.type != "cuda":
@@ -179,9 +187,10 @@ def _supports_fused_head(layer: Any, weight: torch.Tensor, *, mfsdp: bool) -> bo
             return False
     if getattr(layer.config, "defer_embedding_wgrad_compute", False):
         return False
-    architecture = torch.cuda.get_device_capability(weight.device)[0]
-    if architecture not in (9, 10) or (architecture == 9 and not _hopper_runtime_available()):
-        return False
+    if check_backend:
+        architecture = torch.cuda.get_device_capability(weight.device)[0]
+        if architecture not in (9, 10) or (architecture == 9 and not _hopper_runtime_available()):
+            return False
     return (
         weight.dtype == torch.bfloat16
         and weight.ndim == 2

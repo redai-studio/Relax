@@ -1,0 +1,248 @@
+# 热调优（Hot-Tuning）HTTP API
+
+向运行中的作业提交变更或查看回执时，可以在这里查请求字段和状态。第一次运行请先看 [监督微调（SFT）算子试验](./sft-operator-updates/README.md)或 [Rollout 张量并行（TP）切换](./rollout-updates/README.md)。
+
+## 作业模式
+
+在 `--custom-config-path` 指定的 YAML 顶层设置 `hot_tune: {mode: runtime}` 或 `hot_tune: {mode: benchmark}`。启用热调优时必须显式选择。通过 `GET /hot-tune/roles` 查看 `mode`，请求不能改变模式。旧版 Actor、Rollout 入口和独立 SFT 服务沿用作业模式。
+
+`runtime` 仅开放快照中列出的 `rollout.request_concurrency`。例如，初始并发为 8 时，可以提交 `{"target":"rollout.request_concurrency","candidate":{"request_concurrency":4},"expected_revision":0}`，在原有权重同步边界生效。并发上限为快照的 `max_request_concurrency`。超出上限、试用算子、切换拓扑或手动启停角色等请求在入队前返回 HTTP 409 和 `{"detail":{"code":"RUNTIME_GUARANTEE_UNAVAILABLE","mode":"runtime"}}`。不会自动转为性能试验。
+
+`benchmark` 沿用下方各目标的校验和试验规则。只用它测量 MFU 等性能指标，训练结果和检查点可能不正确。确定参数后从头启动正式训练。
+
+两种模式均禁止开启 `--use-fault-tolerance` 和 `--use-health-check`。GRPO 并发调整的最小配置如下。
+
+```yaml
+hot_tune:
+  mode: runtime
+  directory: ./updates
+  rollout: {}
+```
+
+每个作业使用独立的共享目录。相对路径以 YAML 所在目录为基准。下文的 `$CONTROL` 指 `hot_tune.directory` 的绝对路径，统一入口从该目录读取令牌，旧 Rollout 入口从 `$CONTROL/rollout` 读取令牌。
+
+## 连接作业
+
+| 服务           | 更新路径 `U`         | 如何取得当前版本                                                                        |
+| -------------- | -------------------- | --------------------------------------------------------------------------------------- |
+| Megatron SFT   | `/actor/sft/updates` | 读取作业 `sft_updates.directory` 下 `state.json` 的 `active_revision`。                 |
+| SGLang rollout | `/rollout/updates`   | `GET /rollout/updates` 返回 `active_revision`、当前 `layout` 和该作业开放的 `targets`。 |
+
+每个请求都要携带 `Authorization: Bearer <token>`。令牌取自相应作业控制目录下 `http-token.json` 的 `token` 字段。请限制该目录的访问权限。SFT 和 rollout 各用各的令牌和版本号，新会话从版本 0 开始。
+
+## 计划、提交、查询与回退
+
+下表的 `U` 代表上表中的更新路径。POST 请求体采用 JSON。表中三个 POST 请求受理后都返回 HTTP 202 和本次操作的 `id`。客户端用这个 ID 轮询回执。
+
+| 请求                         | JSON 字段                                                       | 用法                                                                                                                 |
+| ---------------------------- | --------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `POST U/plan`                | `target`、`candidate`、`expected_revision`                      | 请求执行器检查候选配置，核对计划回执后再提交。                                                                       |
+| `POST U`                     | `plan_id`、`expected_revision`，要求试验的 SFT 目标还需 `trial` | 在生成计划时的版本上执行变更。保存返回的 **apply ID**。                                                              |
+| `GET U/{id}`                 | 无                                                              | 查询计划、提交或回退操作的回执。等待执行时，返回值可能只有 `id` 和 `phase: queued`。                                 |
+| `POST U/{apply_id}/rollback` | `expected_revision`                                             | 仅当该更新仍然生效且执行器仍保有回退状态时，才能恢复之前的设置。传入**当前版本号**，随后用新返回的回退 ID 查询结果。 |
+
+[三个驻留层级](../../docs/zh/guide/hot-tuning.md#三个驻留层级)按变更时保留的状态划分。Tier 1 调整在线参数，Tier 2 在固定拓扑内热替换算子，Tier 3 调整并行布局或重建副本。SFT 回执中的 `plan.level` 是目标实现使用的编号，两套数字不能直接换算。例如，常驻上下文并行（CP）从 CP2 切到 CP1 属于 Tier 3，该目标返回的 `plan.level` 为 1。客户端应按以下字段判断是否可以提交。
+
+- **SFT 训练进程内更新。** 等到 `phase: planned` 后还要检查 `plan.supported`。即使各训练进程（rank）一致判定不支持候选配置，也会返回 `planned`。`plan.supported` 为 false 时，先读 `plan.reason`，再调整候选或作业配置。为 true 时，只有 `plan.requires_trial` 为 true 才在提交请求中附上 `trial`。
+- **SFT 整组切换和 rollout 更新。** 这两类执行器在规划阶段就会拒绝无效计划。收到 `planned` 后，可在同一版本上提交。Rollout 回执直接给出已检查的 `target`、`candidate` 和原配置 `previous`。
+
+例如，要在 rollout 作业中规划从 TP1 切换到 TP2，把 `RELAX_URL` 设为 Ray Serve 地址，`ROLLOUT_DIR` 设为该作业的 rollout 控制目录。以下命令使用 `curl` 和 `jq`。先确认作业快照中的 `targets` 包含 `sglang.parallel_topology`。
+
+```bash
+U="${RELAX_URL%/}/rollout/updates"
+AUTH="Authorization: Bearer $(jq -r .token "$ROLLOUT_DIR/http-token.json")"
+revision=$(curl -fsS -H "$AUTH" "$U" | jq -er .active_revision)
+plan=$(curl -fsS -H "$AUTH" -H 'Content-Type: application/json' \
+  -d "{\"target\":\"sglang.parallel_topology\",\"candidate\":{\"tp\":2},\"expected_revision\":$revision}" \
+  "$U/plan" | jq -er .id)
+curl -fsS -H "$AUTH" "$U/$plan"
+```
+
+计划、提交和回退都可携带 `Idempotency-Key`。若响应丢失，可以用相同的键重发完全相同的操作和请求体。下一次操作应换新键。遇到 HTTP 409，先核对进行中的请求、当前版本和计划。401 表示令牌无效，404 可能表示功能未开启或 ID 不存在，422 表示输入不合法，503 可能表示执行器还在初始化。
+
+## 完整停止和重启角色
+
+在满足[角色重启条件](../../docs/zh/guide/inference-recovery.md#role-restart)的 GRPO 作业中，先配置[常驻 HTTP 入口](../../docs/zh/guide/hot-tuning.md#role-lifecycle)。它与原来的 SFT 和 Rollout 路径共用对应的更新状态，目标角色停服时仍能查询回执。只在可信网络中使用，请勿打印令牌。
+
+以 Actor 为例。将 `RELAX_URL` 指向该作业的 Ray Serve 地址，先查角色及可用目标。维护推理引擎时把 `role` 改成 `rollout`。
+
+```bash
+CONTROL=/path/to/updates
+role=actor
+base="${RELAX_URL%/}/hot-tune/roles"
+U="$base/$role/updates"
+AUTH="Authorization: Bearer $(jq -er .token "$CONTROL/http-token.json")"
+curl -fsS -H "$AUTH" "$base"
+curl -fsS -H "$AUTH" "$U" | jq '{phase,active_revision,targets,stop_id,generation}'
+```
+
+确认角色处于 `running`，且 `targets` 包含 `role.lifecycle`。下表假设当前版本为 3。请替换为实际的版本号和响应 ID。每个 POST 使用独立的 `Idempotency-Key`，重发同一请求时复用原键。
+
+| 顺序 | 请求                     | 请求体或操作                                                                                                   |
+| ---- | ------------------------ | -------------------------------------------------------------------------------------------------------------- |
+| 1    | `POST U/plan`            | `{"target":"role.lifecycle","candidate":{"action":"stop"},"expected_revision":3}`                              |
+| 2    | `GET U/{stop-plan-id}`   | 确认 `phase=planned`，查看是否暂停训练、是否需要检查点。                                                       |
+| 3    | `POST U`                 | `{"plan_id":"<stop-plan-id>","expected_revision":3}`                                                           |
+| 4    | `GET U/{stop-apply-id}`  | 等待 `stopped`。此时才能修改共享源码。保留这次执行 ID，重新从 `GET U` 读取版本。                               |
+| 5    | `POST U/plan`            | `{"target":"role.lifecycle","candidate":{"action":"start","stop_id":"<stop-apply-id>"},"expected_revision":4}` |
+| 6    | `GET U/{start-plan-id}`  | 确认 `phase=planned`。                                                                                         |
+| 7    | `POST U`                 | `{"plan_id":"<start-plan-id>","expected_revision":4}`                                                          |
+| 8    | `GET U/{start-apply-id}` | 等待 `running`，再查 `GET U` 确认版本为 5、`generation` 已推进。                                               |
+
+如果启动回执为 `failed`，先查角色快照。只有清理完成并回到 `stopped` 后，才可修正代码、沿用原 `stop_id` 和最新版本重新规划启动。重新尝试要用新键。生命周期操作不接受 `rollback`。若要撤销代码修改，需在停服期间恢复原文件，再启动角色。
+
+### GRPO 的训练布局切换（实验中）
+
+共卡 Actor 的完整启停要求启用训练和推理卸载、CPU 权重备份、原生 `torch_dist` 检查点和角色局部恢复。先回退训练端的算子候选。停服时 Controller 先排空请求、卸载推理，再唤醒训练组保存完整状态。启动时复用原放置组，重新绑定原 Rollout，在推送权重、恢复 KV 和同步训练步后放行。
+
+Hybrid 和全异步要求 Actor 常驻。仅重建训练组，Rollout 保留，独立 ActorFwd 保留原布局并重新接收策略权重。全异步每次采样恰好一个全局训练批次时，会自动跳过独立 ActorFwd。
+
+当 Actor 快照的 `targets` 包含 `megatron.parallel_topology` 时，可按相同的计划、应用和查询流程重建训练组。需要固定 PP1、分布式优化器和全并行保存，关闭动态 CP、LoRA 和路由回放。TP、EP 或 ETP 变更需启用 `--dist-ckpt-optim-fully-reshardable`。切换 CP 前需启用 `--calculate-per-token-loss`。以下示例将 CP1 改为 CP2，版本号取当前 `active_revision`。
+
+```json
+{"target":"megatron.parallel_topology","candidate":{"cp":2},"expected_revision":0}
+```
+
+先检查计划中的 `previous`、`layout`、`rebuild` 和 `restore_rng`。GPU 总数固定，DP 随 TP 和 CP 推导。TP 变化时 Megatron 会跳过原随机数状态。提交计划会自动停止并启动 Actor，无需另发启停请求。成功后用 `POST U/{apply-id}/rollback` 和最新版本恢复原布局，保留中间训练进度。候选启动失败且原布局恢复成功返回 `recovered`。两次启动均失败时，按停服后的手动重试流程处理。
+
+## 发现并替换模块方法
+
+在 `benchmark` 模式的 `hot_tune` 下设置 `operator_roles: [actor, rollout]`，只保留需要的角色。`actor_fwd` 是 `actor` 的兼容别名。默认关闭。各角色从实际模型发现 `forward`、`forward_*` 和[后端专用调用点](./design/operators.md#注意力适配)。一个调用点匹配同一具体类型的所有实例。候选可以在作业运行中登记，无需预先列出类名。
+
+| 执行端           | 启动要求                                                                                                                                                                                                                                                                      | 共享工件目录                         |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------ |
+| Megatron SFT     | 选择 `actor`，沿用[实例方法试验](./sft-operator-updates/configuration.md#替换实例方法)的约束和可信目录，可省略 `runtime_method_patches`。显式登记的方法优先。                                                                                                                 | `sft_updates.trusted_artifact_inbox` |
+| Colocate GRPO    | 选择 `actor`。在训练状态加载后验证，卸载前完成全组表决。可同时启用 `rollout`，使用固定引擎布局，关闭 GenRM 副本调配。                                                                                                                                                         | `$CONTROL/operators/actor/artifacts` |
+| Hybrid GRPO      | 选择 `actor`。策略前向和训练共享实现，参考、教师和旧策略模型沿用原方法。                                                                                                                                                                                                      | `$CONTROL/operators/actor/artifacts` |
+| Fully Async GRPO | 选择 `actor`，只提交一次。独立 ActorFwd 在权重同步边界共同验证和回退。                                                                                                                                                                                                        | `$CONTROL/operators/actor/artifacts` |
+| SGLang           | 选择 `rollout`，按 [Rollout 示例](./rollout-updates/README.md)启用更新，固定 TP1、TP2 或 TP4。设置 `--sglang-cuda-graph-backend-prefill disabled`。decode 可启用 CUDA Graph，要求支持重捕获和回放观测的 SGLang 版本。单独使用此模式，关闭请求池预留、GDN 专项更新和路由灰度。 | `$CONTROL/rollout/artifacts`         |
+
+GRPO 训练端要求 Megatron、PP1、固定并行组和即时执行。共卡允许训练卸载，Hybrid 和全异步要求训练常驻。配置 `hot_tune.directory` 和算子角色即可启动统一 HTTP 服务。每次启动使用新目录，各节点必须看到同一份文件。
+
+**只在可信开发作业上启用。** 启动前为每个选中的角色创建仅受信操作者可写的工件目录。工件在工作进程内执行 Python 代码，摘要只校验文件内容。SGLang 的管理凭证单独保存在 Rollout 控制目录中，勿分发给调优客户端。
+
+先用下面的透传文件 `candidate.py` 验证调用路径。候选必须保持原有签名、张量布局、数值与梯度语义。
+
+```python
+def invoke(original, layer, args, kwargs):
+    return original(*args, **kwargs)
+```
+
+将 `R` 设为 `$RELAX_URL/hot-tune/roles/<role>`，`AUTH` 使用统一入口的鉴权头。查询 `GET R`，从 `targets` 选取 ABI 为 `module-method-v1` 的目标作为 `SITE`。将 `INBOX` 设为表中对应目录。
+
+```bash
+digest=$(sha256sum candidate.py | cut -d' ' -f1)
+install -m 600 candidate.py "$INBOX/$digest.py"
+artifact=$(curl -fsS -H "$AUTH" -H 'Content-Type: application/json' \
+  -d "$(jq -n --arg s "$SITE" --arg d "$digest" '{call_site:$s,abi:"module-method-v1",sha256:$d}')" \
+  "$R/operators/artifacts" | jq -er .id)
+revision=$(curl -fsS -H "$AUTH" "$R" | jq -er .active_revision)
+curl -fsS -H "$AUTH" -H 'Content-Type: application/json' \
+  -d "$(jq -n --arg s "$SITE" --arg id "$artifact" --argjson r "$revision" \
+    '{target:$s,candidate:{artifact_id:$id},expected_revision:$r}')" "$R/updates/plan"
+```
+
+继续按[提交与回退流程](#计划提交查询与回退)操作，使用 `U=$R/updates`。先查计划回执，再提交计划 ID 和同一版本。每次回退使用执行 ID 和最新版本。GRPO 和 Rollout 先回退活动方法，再试下一项或停掉该角色。
+
+- **SFT** 仍需提交包含工件摘要和数值门槛的 `trial`。查看真实训练步的损失、梯度范数和性能。
+- **GRPO** 只试无副作用、确定性、无集合通信的本地算子。对照输入支持张量与简单标量组成的容器。每个匹配实例用首次有效输入及参数副本分别跑原方法和候选。Actor 比较输出和一次向量雅可比积，ActorFwd 只比较输出。本步训练仍使用原实现。所有 rank 都通过才会在后续调用使用候选。可在候选中加 `max_time_ratio` 限制本地候选耗时与原方法耗时之比。单次计时受预热影响。Fully Async 需要等下一次向 ActorFwd 传输权重，查看回执的 `execution_ranks[].role` 核对两组结果。
+- **Rollout** 在权重同步边界排空请求。固定提示词探测时，每个实例首次命中会同时执行原方法和候选，直接比较输出张量，因此只适用于无副作用的方法。还会检查进程、调用次数、参数存储、生成结果和 logprob。回执中的探测耗时包含校验开销。启用 decode 图时，同时检查 `tp_ranks` 下每个 rank 的 `captured_modules`、`decode_graph_batches` 和 `graph_replayed`。探测失败会尝试恢复已切换副本。
+
+发现方法不保证底层内核可替换。会修改缓存、工作区、参数布局或跨 rank 通信协议的实现需要专门适配。若进程退出或集合通信卡住，方法回退无法恢复进程。接入新模型时，用不同输入对照原生与候选的输出，训练侧还要核对梯度。回退后继续运行多个批次，确认各 rank 已恢复原实现。
+
+### 发现并替换内核
+
+沿用上面的角色开关、受信任工件目录、登记和版本检查。先运行一个有代表性的批次，从调用点目录选择 `kernel.triton.*`、`kernel.extension.*` 或 `kernel.custom_op.*`。使用返回的完整名称和 `abi` 登记源码，计划的 `target` 填同一名称，`candidate` 填 `{"artifact_id":"<登记返回的 id>"}`。训练侧沿用原来的试验要求。
+
+- `observed` 列出首次看到的张量形状、类型、签名和捕获状态。尚无观测可能是未走到该分支，也可能是发现前已录图。用更新回执的 `execution_ranks` 或 `tp_ranks` 确认每个进程都命中。
+- 工件导出函数 `kernel`。Triton 候选用 `@triton.jit`，保留参数名、顺序和 constexpr 位置。CUDA 扩展导出独立的 pybind 函数，用 `load(name=__name__, ...)` 构建，源码与编译选项写入工件。自定义算子使用独立注册名。仅允许可信作者提交，服务在工作进程内执行代码。
+- 只支持参数可隔离且语义不变的计算。首次非捕获调用用独立张量核对结果、输入改写和可用的梯度。`changed_tensor_indices` 记录探测中内容变化的张量下标，不代表完整的写集合。读取外部状态、使用集合通信、依赖存储别名或改变 KV 格式的实现需要适配。
+- Rollout 计划的 `impact` 列出执行阶段、需重录的批次和缓存处理。切换时清空缓存。核对 `replayed_batches`、`captured_modules` 和 `executed`。确认丢失时重试同一决定，无法确认时保持停流。还原用同一更新的 rollback。
+- 只能替换 Python 可达的绑定。发现 `restart_required` 时需手动重启对应角色。不会覆盖已加载的动态库、替换全局 dispatcher 注册或改写编译图中的静态调用。
+
+### GRPO 训练设置和诊断
+
+设置 `R=$RELAX_URL/hot-tune/roles/actor`，通过 `GET $R` 查看当前可用目标。以下训练配置沿用 `$R/updates/plan` 和相同的提交、回退接口。
+
+| 目标                 | 示例 candidate                | 条件                                                                                                             |
+| -------------------- | ----------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `megatron.packing`   | `{"max_tokens_per_gpu":8192}` | 动态批次。同时更新训练和前向预算，回退分别恢复原值。Hybrid 还可传 `"packing_strategy":"binpack"` 或 `"balanced"` |
+| `megatron.recompute` | `{"gdn":true}`                | 模型包含支持选择性重计算的 GDN，ActorFwd 只投兼容性票                                                            |
+| `megatron.fusions`   | `{"bias_swiglu_fusion":true}` | 仅 Hybrid 训练试验。一次启用一个原生选项，另可选择 `apply_rope_fusion` 或 `bias_dropout_fusion`                  |
+| `megatron.optimizer` | `{"artifact_id":"<id>"}`      | 仅 Hybrid 训练试验。使用快照公布的 ABI，工件定义 `step(original, optimizer, args, kwargs)`                       |
+
+符合条件的 Hybrid GRPO 作业选择 `actor` 后可使用融合和优化器试验。要求常驻 BF16、CP1、Megatron ChainedOptimizer、每轮一次可重放的优化器更新，关闭路由回放、参数收集重叠和 MTP。先采集至少三个可比训练步，提交时沿用 SFT 的 `trial`，按实际 GRPO 基线设置损失与梯度范围。优化器候选需附带工件摘要。回退恢复实现，已更新的参数继续保留。
+
+如需诊断，选择 `actor` 并在 `hot_tune` 下设置 `diagnostics: true`。在 `$R/profiles` 提交例如 `{"profiler":"torch","num_steps":1,"ranks":[0]}`，在 `$R/captures` 提交例如 `{"step":8,"ranks":[0],"max_microbatches":1}`，指定尚未开始的训练步。使用 `GET $R/profiles/<id>` 或 `GET $R/captures/<id>` 查询，使用 `GET $R/captures/<id>/ranks/0` 获取输入。采集可能包含训练数据，仅限可信环境。
+
+## 如何解读回执
+
+- **SFT** 更新提交后，版本号可能已经递增，而回执仍是 `awaiting_execution`。等真实训练步或试验完成后再看是否 `verified`。`trial_running` 表示还在采样。读到 `unverified`、`refused`、`conflict`、`failed` 或 `rolled_back` 时，请先查看回执详情。整组切换返回 `recovered`，表示目标训练组启动失败，作业恢复了原布局并完成了一个有效的优化器更新步。`in_doubt` 表示各 rank 未能确认恢复成功。算子回退会恢复原实现，已经提交的优化器步仍然有效。训练布局试验则会从固定初始权重比较不同布局，详见[并行布局配置](./sft-operator-updates/configuration.md#切换并行布局)。
+- **Rollout** 更新可能先进入 `switching` 再变为 `applied`。TP 切换要等相关引擎同步权重、重新接入路由后才完成。主动回退成功应读到 `rolled_back`。若收到 `refused`、`recovered` 或 `failed`，不能据此认定候选已经生效，下一次提交前请重新查询快照。
+
+## 调优目标与候选配置
+
+| SFT 目标                                                                  | Tier | 候选配置与约束                                                                                                                                                                                                                       |
+| ------------------------------------------------------------------------- | ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `sft.packing`                                                             | 1    | 可设置 `max_tokens_per_gpu`、`packing_strategy`（`balanced` 或 `binpack`），也可同时设置两者。要求动态组批且模型外层以 eager 方式执行。不支持 wholepack、异步预打包、动态 CP、all-gather CP、embedding 任务、外层编译或 CUDA Graph。 |
+| `megatron.parallel_topology`                                              | 3    | 例如，在允许整组切换的八进程作业中，`{"tp":4,"dp":2}` 请求四路张量并行、两路数据并行（DP）。执行器检查目标布局。                                                                                                                     |
+| `megatron.resident_context_parallel`、`megatron.resident_expert_parallel` | 3    | 切换上下文并行或专家并行（EP）布局，候选值取决于作业启动时启用的模式。                                                                                                                                                               |
+| `sft.optimizer`                                                           | 2    | 启用 `sft_updates.runtime_optimizer` 和可信工件目录后，可在现有训练进程内替换 `ChainedOptimizer.step` 的实现。优化器仍在原设备上运行。                                                                                               |
+| `megatron.fusions`、`megatron.recompute`、其他注册的算子调用点            | 2    | 由作业配置决定是否可用。通过 `GET /actor/sft/call-sites` 查询作业公布的选项或候选代码的调用约定（ABI）。                                                                                                                             |
+
+对要求试验的 SFT 目标，`trial` 必须给出 `steps`（2–50）、`loss_bounds`、`grad_norm_bounds`，目标可选仅测量（`measure_only: true`）、吞吐最低提升比例（`min_speedup`），或显存降幅与吞吐最大降幅（同时提供 `min_peak_memory_reduction_bytes` 和 `max_throughput_drop`）。可选的 `warmup_steps` 默认为 1。工件试验还需传入计划对应的 `artifact_sha256`。计时试验至少需要三个可对照的基线步，要求批次可重放、每个 rollout 只有一次优化器更新，且优化器为 Megatron 的 `ChainedOptimizer`。若按显存降幅验收，基线步还须包含峰值已分配显存。例如，吞吐提升 5% 对应 `min_speedup: 0.05`，显存目标下允许吞吐下降 10% 对应 `max_throughput_drop: 0.10`。Rollout 不接受 `trial`。
+
+Rollout 更新要求 Megatron 以[全异步](../../docs/zh/guide/fully-async-training.md)或 [Hybrid](../../docs/zh/guide/hybrid-training.md) 模式训练，并在同一节点为 SGLang 固定分配四张编号连续的 GPU。在 YAML 中设置 `hot_tune.rollout`。以下专项试验仅限 `benchmark`，在 `rollout` 下选填一项。用 `GET /rollout/updates` 查询当前推理池实际开放的目标。
+
+| Rollout 目标                  | Tier   | 候选配置与生效方式                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| ----------------------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `sglang.parallel_topology`    | 3      | `{"tp":2}` 在权重同步边界调整推理池。若快照包含此目标，可选 TP 宽度为 1、2、4。                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `rollout.request_concurrency` | 1      | `{"request_concurrency":8}` 按每个推理副本 8 个请求计算客户端分发的总并发上限。四个副本共用的分发上限为 32。此更新不改各引擎的 `max_running_requests`。                                                                                                                                                                                                                                                                                                                                                  |
+| `sglang.engine`               | 1 或 3 | 可修改 `max_running_requests`、`chunked_prefill_size`、`prefill_max_requests`、`schedule_policy`（`fcfs` 或 `lpm`）、`mem_fraction_static`（大于 0 且小于 1）或 `cuda_graph_max_bs_decode`。其中四个整数字段均须为正整数。每次修改一个字段，只有 `max_running_requests` 和 `chunked_prefill_size` 允许同时修改。仅单独调整 `max_running_requests` 且新值落在预留容量内时可原地更新（Tier 1）。调整 `chunked_prefill_size` 时，即使 TP 不变，也要重建受影响的副本（Tier 3）。其他引擎字段同样走重建流程。 |
+| `sglang.gdn_decode`           | 2      | 在 Gated DeltaNet（GDN）解码模式下，从快照中选取已登记的 `operator_digest`。调度器切换算子并重新捕获解码用的 CUDA Graph。                                                                                                                                                                                                                                                                                                                                                                                |
+| `sglang.router_canary`        | 1      | 启用路由灰度后，`{"percent":25}` 将约 25% 的提示词组分配给 `power_of_two` 路由器。取值为 0–100 的整数。                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `rollout.refill`              | 1      | 仅适用于 Hybrid。`{"over_sampling_batch_size":48}` 调整新采样窗口一次补入的样本批量，至少须覆盖一个 rollout batch。                                                                                                                                                                                                                                                                                                                                                                                      |
+| `rollout.weight_sync`         | 1      | 仅适用于 Hybrid。`{"update_weights_interval":2}` 在一次实际权重同步后启用新间隔。取值范围是 1 到 `max(1, max_staleness)`。                                                                                                                                                                                                                                                                                                                                                                               |
+
+以下三种启动模式均保持推理池布局固定，同一作业最多选一种。
+
+- **预留请求池容量。** 使用 SGLang 0.5.21 和 TP1 时，例如设置 `running_capacity: 64` 并用 `--sglang-max-running-requests` 给出不超过该容量的正整数初值。如果只改 `max_running_requests`，且候选值落在预留容量内，执行器会先排空副本，再原地修改调度器。其他引擎配置变更走副本重建流程。
+- **GDN decode。** 设置 `target: sglang.gdn_decode`，要求 Qwen3.5、SGLang 0.5.21、TP1、eager prefill，并启用 decode CUDA Graph。TP 切换示例所用的 Qwen3-4B 不满足模型条件。
+- **Router 灰度。** 设置 `target: sglang.router_canary`，要求 Fully Async rollout、`cache_aware` 主路由策略和至少两个固定副本，并关闭 partial rollout。
+
+## SFT 工件、性能分析与输入采集
+
+试用可信算子代码前，通过 `GET /actor/sft/call-sites` 获取调用点的 ABI，再将源码以 `<sha256>.py` 为文件名原子发布到 `trusted_artifact_inbox`。该目录需对所有 worker 可见。worker 会执行其中的 Python 代码，只应给可信发布者写权限。向 `POST /actor/sft/artifacts` 提交 `sha256`、`call_site` 和 `abi`，取回注册 ID。规划更新时使用 `{"artifact_id":"<id>"}` 作为候选配置。注册本身不会切换正在运行的算子。
+
+启用性能分析需配置 `sft_updates.runtime_profiling`。可用 `straggler` 定位落后的训练进程。若启动时没有启用 PyTorch profiler，也可选 `torch` 记录算子耗时。输入采集需配置 `sft_updates.capture_model_inputs`，并使用静态上下文并行和流水线并行度 1。
+
+| `/actor/sft` 下的可选接口                                       | 用途                                                                                                               |
+| --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `GET /artifacts/{id}`                                           | 查看工件注册信息。                                                                                                 |
+| `POST /profiles`、`GET /profiles/{id}`、`DELETE /profiles/{id}` | 安排、查询或取消性能分析。必填 `profiler` 和 `num_steps`，可选 `ranks`、`start_step`、`options`、`output_subdir`。 |
+| `POST /captures`、`GET /captures/{id}`                          | 安排和查询某个未来训练步（`step`）的输入采集，可用 `ranks`、`max_microbatches` 限定范围。                          |
+| `GET /captures/{id}/ranks/{rank}`                               | 指定 rank 完成采集后下载张量文件。若文件含训练数据，请限制访问权限。                                               |
+
+### 在常驻 SFT 进程里按需采集 Nsight Systems
+
+启动前在原有的 `sft_updates` 下设置 `runtime_profiling: true` 和 `nsys_ranks: [0]`。Ray 只在列出的 rank 上预挂 NSys，未配置时沿用普通启动流程。节点需安装支持 `repeat:async` 的 NSys，并能访问共享控制目录。这里按 NSys 2026.4 验证。已经启动且未预挂的进程无法用此接口补挂。预挂 rank 不可同时使用 PyTorch CUDA profiler。
+
+用作业的 Bearer 令牌向 `POST /hot-tune/roles/actor/profiles` 提交以下请求，在下一个可用训练步从第一次反向矩阵乘开始，采集到第三次返回、约 5 秒超时或步结束，先到为准。
+
+```json
+{
+  "profiler": "nsys",
+  "num_steps": 1,
+  "ranks": [0],
+  "options": {"operator": "aten.mm.default", "phase": "backward", "calls": 3, "max_seconds": 5}
+}
+```
+
+- `ranks` 默认使用全部预挂 rank。`start_step` 是可选的起始步号。`num_steps` 是连续训练步数，每步独立采集。`max_seconds` 每步默认 5 秒，范围为 (0, 60\]。计时器在进程内运行，线程调度可能使结束略晚。
+- `operator` 使用 PyTorch dispatcher 的完整算子名，包含重载名。只匹配实际经过 dispatcher 的调用，无法匹配任意 CUDA kernel 或图内融合算子。`phase` 可用 `forward`、`backward` 或默认的 `both`，按是否在 autograd 节点内执行区分，反向重算也属于反向。`calls` 默认 1，最多 10000。不指定算子时省略 `phase` 和 `calls`，从步开始按时长采集。
+- `GET /hot-tune/roles/actor/profiles/{id}` 查询。检查 `steps[].ranks[].value` 中的实际调用次数、时长、停止原因和报告路径。无命中时检查该 rank 的 `error`。`completed` 表示采集已结束，等 `report_available` 为真再读取异步导出的 `.nsys-rep`。报告固定写入控制目录下的 `profiles/nsys/`。可以再次 POST，无需重启模型。`DELETE` 同一路径会在下一步边界取消后续采集。
+- NVTX 标注每次命中，报告也包含连续窗口内并发的其他工作。采集步会引入测量开销，不能用于性能晋级。Relax 内置算子试验期间拒绝采集，外部计分脚本应另选无采集的窗口。
+
+### 在同一步边界连续处理更新
+
+固定采样长度的 Megatron SFT 自定义 target 可设置正整数类属性 `window_steps`，例如设为 3 表示切换步加两步测量。使用每步轮询。计划成功后训练线程最多等 8 秒接收应用请求。从切入步起满指定步数时，训练线程最多等 8 秒接收回滚请求。回滚成功后可在同一边界继续处理下一次计划和应用，每次等待独立限时。客户端仍需主动提交回滚，超时不会自动恢复。普通 target 维持原有行为。每项操作保留原有版本、全 rank 一致性和执行检查。

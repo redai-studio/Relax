@@ -19,6 +19,7 @@ from relax.distributed.ray.actor_group import RayTrainGroup
 
 def _group(*actors: Any) -> RayTrainGroup:
     group = object.__new__(RayTrainGroup)
+    group._actor_lock = None
     group._actor_handlers = list(actors)
     return group
 
@@ -43,10 +44,34 @@ def test_init_and_wait_preserves_success_and_cleans_submission_failure(monkeypat
     assert group._actor_handlers == [actor]
 
     monkeypatch.setattr(group, "async_init", lambda *_args, **_kwargs: _raise(RuntimeError("submission failed")))
-    monkeypatch.setattr(group, "_terminate_failed_init", lambda: group._actor_handlers.clear())
+    monkeypatch.setattr(group, "terminate", lambda: group._actor_handlers.clear())
     with pytest.raises(RuntimeError, match="submission failed"):
         group.init_and_wait(object(), "actor")
     assert group._actor_handlers == []
+
+
+def test_init_timeout_terminates_an_unresponsive_group(monkeypatch: pytest.MonkeyPatch) -> None:
+    actor = _actor("termination")
+    group = _group(actor)
+    monkeypatch.setattr(group, "async_init", lambda *_args, **_kwargs: ["initialization"])
+
+    def wait(refs: list[str], *, timeout: float, **_kwargs: Any):
+        assert timeout is not None
+        return ([], refs) if refs == ["initialization"] else (refs, [])
+
+    killed: list[Any] = []
+    monkeypatch.setattr(ray, "wait", wait)
+    monkeypatch.setattr(ray, "kill", lambda worker, no_restart: killed.append(worker))
+    monkeypatch.setattr(
+        ray,
+        "get",
+        lambda _ref: _raise(ray.exceptions.RayActorError(error_msg="actor terminated")),
+    )
+
+    with pytest.raises(TimeoutError, match="train actor initialization"):
+        group.init_and_wait(object(), "actor", timeout=0.1)
+    assert killed == [actor]
+    assert group.get_recovery_children() == []
 
 
 def test_first_rank_failure_kills_and_confirms_every_actor(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -88,7 +113,7 @@ def test_unconfirmed_cleanup_keeps_group_and_fails_closed(monkeypatch: pytest.Mo
         monkeypatch.setattr(ray, "kill", lambda *_args, **_kwargs: None)
         monkeypatch.setattr(ray, "wait", lambda refs, **_kwargs: ([], list(refs)))
     with pytest.raises(RuntimeError, match="Failed to confirm train actor cleanup") as excinfo:
-        group._terminate_failed_init(timeout=0.1)
+        group.terminate(timeout=0.1)
     assert "private detail" not in str(excinfo.value)
     assert group._actor_handlers == actors
 
