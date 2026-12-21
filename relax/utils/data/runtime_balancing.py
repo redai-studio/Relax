@@ -144,6 +144,7 @@ def fit_nonnegative_huber_ridge(
     lam = float(prior_reg)
 
     for _ in range(irls_iters):
+        outer_prev_beta = list(beta)
         # Compute IRLS weights for Huber loss: w_i = 1 if |r_i| <= delta else delta / |r_i|.
         weights: list[float] = []
         for x, y in zip(features, targets, strict=True):
@@ -158,7 +159,6 @@ def fit_nonnegative_huber_ridge(
             y - math.fsum(bj * xj for bj, xj in zip(beta, x, strict=True))
             for x, y in zip(features, targets, strict=True)
         ]
-        max_delta = 0.0
         for _ in range(cd_iters):
             sweep_delta = 0.0
             for j in range(n_dim):
@@ -183,10 +183,10 @@ def fit_nonnegative_huber_ridge(
                         if x_ij != 0.0:
                             residuals[i] -= diff * x_ij
                     sweep_delta = max(sweep_delta, abs(diff))
-            max_delta = sweep_delta
             if sweep_delta < 1e-8:
                 break
-        if max_delta < 1e-7:
+        outer_delta = max(abs(a - b) for a, b in zip(beta, outer_prev_beta, strict=True))
+        if outer_delta < 1e-7:
             break
 
     return tuple(beta)
@@ -264,9 +264,8 @@ class MicrobatchRuntimeCostModel:
         fitted_mae = sum(abs(o.duration_ms - self._dot(o.features, beta)) for o in val_obs) / len(val_obs)
         prior_mae = sum(abs(o.duration_ms - self._dot(o.features, self.prior_beta)) for o in val_obs) / len(val_obs)
 
-        # Require fitted model not to degrade holdout MAE beyond a 5% tolerance
-        # vs the analytical prior (and produce finite positive predictions).
-        passed = math.isfinite(fitted_mae) and fitted_mae <= prior_mae * 1.05 + 1e-6
+        # Require fitted model to strictly beat the analytical prior on holdout MAE.
+        passed = math.isfinite(fitted_mae) and math.isfinite(prior_mae) and fitted_mae < prior_mae
         self._holdout_passed[bucket] = passed
         if passed:
             # Refit on all observations once holdout gate passes.
@@ -437,52 +436,84 @@ class DPBalancingPlan:
         return max(self.predicted_rank_ms, default=0.0)
 
 
+def _pack_ffd_capacity_safe(specs: Sequence[SampleCostSpec], capacity: int) -> list[list[SampleCostSpec]]:
+    """Deterministic seqlen First-Fit Decreasing (FFD) capacity-safe
+    packing."""
+    ordered = sorted(specs, key=lambda s: (s.seq_len, -s.sample_idx), reverse=True)
+    packs: list[list[SampleCostSpec]] = []
+    pack_tokens: list[int] = []
+    for s in ordered:
+        placed = False
+        for idx, tok in enumerate(pack_tokens):
+            if tok + s.seq_len <= capacity and pack_tokens[idx] <= capacity:
+                packs[idx].append(s)
+                pack_tokens[idx] += s.seq_len
+                placed = True
+                break
+        if not placed:
+            packs.append([s])
+            pack_tokens.append(s.seq_len)
+    return packs
+
+
 def _pack_rank_first_fit_capacity_safe(
     specs: Sequence[SampleCostSpec],
     capacity: int,
     num_microbatches: int,
     cost_model: MicrobatchRuntimeCostModel,
     bucket: CostBucketKey,
+    *,
+    use_runtime_cost: bool = True,
 ) -> tuple[list[list[SampleCostSpec]], set[int]]:
     """Pack samples into exactly ``num_microbatches`` capacity-safe
     microbatches.
 
     Oversized singletons (> capacity) are isolated into their own microbatch.
-    If fewer real packs are created than ``num_microbatches``, splittable packs
+    If cost-based worst-fit packing exceeds ``num_microbatches``, automatically
+    falls back to capacity-safe seqlen FFD so feasible batches never abort. If
+    fewer real packs are created than ``num_microbatches``, splittable packs
     are split first before padding with dummy copies of the cheapest pack.
     """
     if not specs:
         raise ValueError("each DP rank must receive at least one sample")
 
-    # Sort descending by predicted marginal runtime (LPT), tie-break by seq_len.
-    ordered = sorted(
-        specs,
-        key=lambda s: (cost_model.predict_sample_marginal_ms(s, bucket=bucket), s.seq_len, -s.sample_idx),
-        reverse=True,
-    )
-    packs: list[list[SampleCostSpec]] = []
-    pack_tokens: list[int] = []
-    pack_costs: list[float] = []
+    if use_runtime_cost:
+        ordered = sorted(
+            specs,
+            key=lambda s: (cost_model.predict_sample_marginal_ms(s, bucket=bucket), s.seq_len, -s.sample_idx),
+            reverse=True,
+        )
+        packs: list[list[SampleCostSpec]] = []
+        pack_tokens: list[int] = []
+        pack_costs: list[float] = []
 
-    for s in ordered:
-        s_cost = cost_model.predict_sample_marginal_ms(s, bucket=bucket)
-        # Find feasible pack with minimum predicted cost to balance per-MB work.
-        best_idx = None
-        for idx, tok in enumerate(pack_tokens):
-            if tok + s.seq_len <= capacity and (len(packs[idx]) == 0 or pack_tokens[idx] <= capacity):
-                if best_idx is None or pack_costs[idx] < pack_costs[best_idx]:
-                    best_idx = idx
-        if best_idx is None:
-            packs.append([s])
-            pack_tokens.append(s.seq_len)
-            pack_costs.append(s_cost)
-        else:
-            packs[best_idx].append(s)
-            pack_tokens[best_idx] += s.seq_len
-            pack_costs[best_idx] += s_cost
+        for s in ordered:
+            s_cost = cost_model.predict_sample_marginal_ms(s, bucket=bucket)
+            best_idx = None
+            for idx, tok in enumerate(pack_tokens):
+                if tok + s.seq_len <= capacity and (len(packs[idx]) == 0 or pack_tokens[idx] <= capacity):
+                    if best_idx is None or pack_costs[idx] < pack_costs[best_idx]:
+                        best_idx = idx
+            if best_idx is None:
+                packs.append([s])
+                pack_tokens.append(s.seq_len)
+                pack_costs.append(s_cost)
+            else:
+                packs[best_idx].append(s)
+                pack_tokens[best_idx] += s.seq_len
+                pack_costs[best_idx] += s_cost
+
+        if len(packs) > num_microbatches:
+            packs = _pack_ffd_capacity_safe(specs, capacity)
+            pack_tokens = [sum(s.seq_len for s in p) for p in packs]
+            pack_costs = [sum(cost_model.predict_sample_marginal_ms(s, bucket=bucket) for s in p) for p in packs]
+    else:
+        packs = _pack_ffd_capacity_safe(specs, capacity)
+        pack_tokens = [sum(s.seq_len for s in p) for p in packs]
+        pack_costs = [float(t) for t in pack_tokens]
 
     if len(packs) > num_microbatches:
-        raise RuntimeError(f"capacity-safe packing needs {len(packs)} > num_microbatches={num_microbatches}")
+        raise ValueError(f"capacity-safe packing needs {len(packs)} > num_microbatches={num_microbatches}")
 
     # Split heaviest multi-sample packs before resorting to dummy padding.
     while len(packs) < num_microbatches:
@@ -491,7 +522,9 @@ def _pack_rank_first_fit_capacity_safe(
             break
         heaviest = max(splittable, key=lambda idx: (pack_costs[idx], pack_tokens[idx]))
         moved = packs[heaviest].pop()
-        moved_cost = cost_model.predict_sample_marginal_ms(moved, bucket=bucket)
+        moved_cost = (
+            cost_model.predict_sample_marginal_ms(moved, bucket=bucket) if use_runtime_cost else float(moved.seq_len)
+        )
         pack_tokens[heaviest] -= moved.seq_len
         pack_costs[heaviest] -= moved_cost
         packs.append([moved])
@@ -516,18 +549,7 @@ def _pack_rank_first_fit_capacity_safe(
 
 
 def _min_required_microbatches(specs: Sequence[SampleCostSpec], capacity: int) -> int:
-    ordered = sorted(specs, key=lambda s: s.seq_len, reverse=True)
-    bins: list[int] = []
-    for s in ordered:
-        placed = False
-        for i, tok in enumerate(bins):
-            if tok + s.seq_len <= capacity:
-                bins[i] += s.seq_len
-                placed = True
-                break
-        if not placed:
-            bins.append(s.seq_len)
-    return max(1, len(bins))
+    return max(1, len(_pack_ffd_capacity_safe(specs, capacity)))
 
 
 def _round_up(value: int, multiple: int) -> int:
@@ -610,6 +632,30 @@ def plan_dp_runtime_balanced_partitions(
         rank_buckets[lightest].append(moved)
         rank_loads[lightest] += c
 
+    # Phase 2b: Low-row dummy-avoidance repair (mirroring sft_dp_balance.py).
+    # If any rank has fewer real samples than the synchronized microbatch count,
+    # borrow the lowest-cost sample from a surplus rank so a single long-tail
+    # sample does not have to be duplicated as a full-cost dummy microbatch.
+    avg_rows = len(samples) // dp_size
+    for _ in range(len(samples)):
+        required_k = max(_min_required_microbatches(rb, token_capacity) for rb in rank_buckets)
+        synced_num_mbs = _round_up(required_k, vpp_group_size)
+        target_rows = min(avg_rows, synced_num_mbs)
+        underfilled = [r for r in range(dp_size) if len(rank_buckets[r]) < target_rows]
+        if not underfilled:
+            break
+        donors = [r for r in range(dp_size) if len(rank_buckets[r]) > target_rows]
+        if not donors:
+            break
+        dst = underfilled[0]
+        src = max(donors, key=lambda r: (len(rank_buckets[r]), rank_loads[r]))
+        cand_idx = min(range(len(rank_buckets[src])), key=lambda idx: item_cost[rank_buckets[src][idx].sample_idx])
+        moved = rank_buckets[src].pop(cand_idx)
+        c = item_cost[moved.sample_idx]
+        rank_loads[src] -= c
+        rank_buckets[dst].append(moved)
+        rank_loads[dst] += c
+
     # Phase 3: Compute synchronized num_microbatches across all DP ranks (VPP-aligned).
     required_k = max(_min_required_microbatches(rb, token_capacity) for rb in rank_buckets)
     synced_num_mbs = _round_up(required_k, vpp_group_size)
@@ -621,7 +667,12 @@ def plan_dp_runtime_balanced_partitions(
 
     for rb in rank_buckets:
         packs, dummy_offsets = _pack_rank_first_fit_capacity_safe(
-            rb, token_capacity, synced_num_mbs, cost_model, bucket
+            rb,
+            token_capacity,
+            synced_num_mbs,
+            cost_model,
+            bucket,
+            use_runtime_cost=use_runtime,
         )
         mb_indices = tuple(tuple(s.sample_idx for s in p) for p in packs)
         rank_mbs.append(mb_indices)

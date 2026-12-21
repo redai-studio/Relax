@@ -310,22 +310,20 @@ def _split_to_count(
 
 
 def _extract_sample_vision_patches(rollout_data: dict[str, Any], num_samples: int) -> list[int]:
-    """Best-effort per-sample visual patch count extraction for runtime
-    balancing."""
+    """Best-effort per-sample visual patch count extraction via shared grid
+    helper."""
     mm_inputs = rollout_data.get("multimodal_train_inputs")
     if not isinstance(mm_inputs, Sequence) or len(mm_inputs) != num_samples:
         return [0] * num_samples
+    from relax.utils.utils import _extract_image_grids
+
     counts: list[int] = []
     for entry in mm_inputs:
-        patches = 0
-        if isinstance(entry, dict):
-            for key in ("image_grid_thw", "video_grid_thw"):
-                grid = entry.get(key)
-                if grid is not None and hasattr(grid, "tolist"):
-                    for row in grid.tolist():
-                        if isinstance(row, (list, tuple)) and len(row) == 3:
-                            patches += int(row[0]) * int(row[1]) * int(row[2])
-        counts.append(patches)
+        if entry is None:
+            counts.append(0)
+            continue
+        grids = _extract_image_grids(entry)
+        counts.append(sum(t * h * w for t, h, w in grids))
     return counts
 
 
@@ -1837,7 +1835,7 @@ def get_data_iterator(
                             cost_model=runtime_cost_model,
                             bucket=bucket,
                         )
-                    except ValueError:
+                    except (ValueError, RuntimeError):
                         partitions = None
 
             if partitions is None:
