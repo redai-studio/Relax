@@ -17,7 +17,6 @@ from omegaconf import OmegaConf
 from ray import serve
 from ray.util.placement_group import remove_placement_group
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy, PlacementGroupSchedulingStrategy
-from transfer_queue import SeqlenBalancedSampler
 
 from relax import utils as relax_utils
 from relax.agentic.session.service import (
@@ -460,11 +459,10 @@ class Controller:
                     global_batch_size=self.config.global_batch_size,
                 )
             else:
-                sampler = SeqlenBalancedSampler(
-                    n_samples_per_prompt=self.config.n_samples_per_prompt,
-                    dp_size=dp_size,
-                )
-            logger.info(f"Using SeqlenBalancedSampler with dp_size={dp_size}")
+                from relax.utils.data.sft_dp_balance import build_sft_sampler
+
+                sampler = build_sft_sampler(self.config, dp_size)
+            logger.info(f"Using {type(sampler).__name__} with dp_size={dp_size}")
         elif getattr(self.config, "balance_data", False):
             sampler = IdentityWindowSampler(dp_size=dp_size, placement="balanced")
             logger.info(f"Using IdentityWindowSampler with balanced row placement, dp_size={dp_size}")
@@ -2307,6 +2305,11 @@ class Controller:
 
                 fence_checkpoint_publishers(config.save)
             recovery_load_path(config)
+
+            # Serve serializes config during initialization. The old Ray job no longer owns any references.
+            from relax.backends.sglang.admin_auth import refresh_rollout_admin_key
+
+            refresh_rollout_admin_key(config)
             self.__init__(config, runtime_env, fault_events=self._fault_events, fault_recovery=self._fault_recovery)
             self._fault_rebuild_ready = self._fault_recovery
             if self._fault_events is not None:

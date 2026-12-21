@@ -141,7 +141,7 @@ def validate_preference_args(args: Namespace) -> None:
         raise ValueError("preference objectives require --use-gloo-process-groups for DP iterator control data")
     if args.sft_chunked_logits or args.enable_mtp_training:
         raise ValueError("preference objectives v1 do not support SFT chunked logits or MTP")
-    if getattr(args, "calculate_per_token_loss", False):
+    if args.calculate_per_token_loss:
         raise ValueError("preference objectives use pair reduction and reject --calculate-per-token-loss")
     if int(args.lora_rank or 0) > 0:
         raise ValueError("preference objectives v1 do not support LoRA")
@@ -175,7 +175,7 @@ def validate_preference_args(args: Namespace) -> None:
             )
         if not args.dpo_reference_free and args.ref_update_interval is not None:
             raise ValueError("standard DPO requires a frozen reference and rejects --ref-update-interval")
-        if not args.dpo_reference_free and not getattr(args, "enable_weights_backuper", False):
+        if not args.dpo_reference_free and not args.enable_weights_backuper:
             raise ValueError("standard DPO requires --enable-weights-backuper for actor/ref snapshots")
 
 

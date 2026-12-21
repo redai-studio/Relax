@@ -116,6 +116,7 @@ def _sender_buckets(weight_sync_functions, entries, limit, pairing):
             all_gather_param=lambda args, name, param: param,
         ),
         _bridge_converter=SimpleNamespace(convert=lambda name, param: dict(entries)[name][1]),
+        _sync_pp_src_action=lambda fn, **_kw: fn(),
         _update_bucket_weights_from_distributed=lambda tensors, **kwargs: sent.append(list(tensors)),
     )
     buffer_size = 0

@@ -188,8 +188,10 @@ class V41CarryPlan:
             if self.candidate_ratio <= 0 or self.candidate_block_size <= 0:
                 raise ValueError("DeepSeek V4.1: candidate source ratio and block size must be positive.")
             width = candidate_width
-            shape = (b, local_length, width)
             blocks = (width + self.candidate_block_size - 1) // self.candidate_block_size
+            # THD keeps one flag per candidate block across layers. The wire
+            # format already stores one byte per block for both layouts.
+            shape = (b, local_length, blocks if layout is not None else width)
             elements = (b * local_length * blocks + 1) // 2
             sections.append(_CarrySection("candidates", None, shape, "candidate", elements))
         return tuple(sections)
@@ -244,7 +246,7 @@ def v41_pack_carry(hidden: torch.Tensor, runtime: V41Runtime, plan: V41CarryPlan
         elif section.encoding == "candidate":
             if value.dtype != torch.bool:
                 raise ValueError("DeepSeek V4.1 carry candidates must be a boolean mask.")
-            flat = _bits_to_bf16(value[..., :: plan.candidate_block_size])
+            flat = _bits_to_bf16(value if runtime.thd_layout is not None else value[..., :: plan.candidate_block_size])
         else:
             if value.dtype != hidden.dtype:
                 raise ValueError(f"DeepSeek V4.1 carry {section.name} must have the hidden-state BF16 dtype.")
@@ -289,9 +291,12 @@ def v41_unpack_carry(
             value = flat.detach().view(torch.int32).view(section.shape).to(torch.int64)
         elif section.encoding == "candidate":
             b, s, width = section.shape
-            blocks = (width + plan.candidate_block_size - 1) // plan.candidate_block_size
+            size = plan.candidate_block_size
+            blocks = width if layout is not None else (width + size - 1) // size
             raw = flat.detach().view(torch.uint8)[: b * s * blocks]
-            value = raw.view(b, s, blocks).bool().repeat_interleave(plan.candidate_block_size, dim=-1)[..., :width]
+            value = raw.view(b, s, blocks).bool()
+            if layout is None:
+                value = value.repeat_interleave(size, dim=-1)[..., :width]
         else:
             value = flat.view(section.shape)
         if section.key is None:

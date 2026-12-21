@@ -123,7 +123,9 @@ def test_opd_scheduler_source_preserves_queries_across_chunks(width):
     for start, end, expected in [(0, 3, []), (3, 7, queries[:3]), (7, 10, queries[3:])]:
         for request in requests:
             request.prefix_indices = list(range(start))
-            request.extend_range = SimpleNamespace(length=end - start)
+            request.prefix_len = start
+            request.extend_len = end - start
+            request.extend_range = SimpleNamespace(length=request.extend_len)
         prepare(batch, requests, [min(max(4 - start, 0), end - start)] * 3)
         assert batch.token_ids_logprobs == [expected, [2, 8], None]
         assert requests[0].logprob.token_ids_logprob == flat

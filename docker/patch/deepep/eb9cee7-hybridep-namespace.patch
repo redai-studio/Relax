@@ -1,7 +1,15 @@
 diff --git a/setup.py b/setup.py
 --- a/setup.py
 +++ b/setup.py
-@@ -150,7 +150,7 @@
+@@ -52,7 +52,6 @@
+     # Basic compile arguments
+     compile_args = {
+         "nvcc": [
+-            "-std=c++17",
+             "-Xcompiler",
+             "-fPIC",
+             "--expt-relaxed-constexpr",
+@@ -150,7 +149,7 @@
      print()
 
      extension_hybrid_ep_cpp = CUDAExtension(
@@ -10,7 +18,7 @@ diff --git a/setup.py b/setup.py
          sources=sources,
          include_dirs=include_dirs,
          library_dirs=library_dirs,
-@@ -252,7 +252,9 @@
+@@ -252,7 +251,9 @@
      print()
 
      extension_deep_ep_cpp = CUDAExtension(
@@ -21,7 +29,7 @@ diff --git a/setup.py b/setup.py
          include_dirs=include_dirs,
          library_dirs=library_dirs,
          sources=sources,
-@@ -271,11 +273,10 @@
+@@ -271,11 +272,10 @@
          revision = ''
 
      setuptools.setup(
@@ -36,7 +44,7 @@ diff --git a/setup.py b/setup.py
          install_requires=[
              'pynvml',
          ],
-@@ -287,7 +288,7 @@
+@@ -287,7 +287,7 @@
              'build_ext': BuildExtension
          },
          package_data={

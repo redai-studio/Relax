@@ -335,8 +335,8 @@ def _main_update_token_normalization_enabled() -> bool:
         getattr(args, "loss_type", None) != "sft"
         or not args.enable_mtp_training
         or not args.sft_chunked_logits
-        or not getattr(args, "calculate_per_token_loss", False)
-        or getattr(args, "mtp_num_layers", None) != 1
+        or not args.calculate_per_token_loss
+        or args.mtp_num_layers != 1
     ):
         raise ValueError("main_update_tokens MTP normalization requires chunked one-layer per-token SFT")
     return True

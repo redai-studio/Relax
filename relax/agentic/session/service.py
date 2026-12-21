@@ -46,6 +46,7 @@ from relax.agentic.pipeline import (
 )
 from relax.agentic.pipeline.runtime import (
     BackendContextLengthExceededError,
+    BackendRequestConflictError,
     SGLangBackendAdapter,
     finish_before_cancellation,
     is_unconfirmed_pd_transport,
@@ -71,6 +72,7 @@ from relax.agentic.session.replay import ReplayHoldings, validate_reference_expo
 from relax.agentic.session.state import (
     InflightRequest,
     MsgNode,
+    ReplaySkip,
     RequestKind,
     SessionForest,
     _merge_export_metadata,
@@ -93,7 +95,9 @@ from relax.utils.agentic_obs.writers import best_effort
 from relax.utils.chat_template import THINKING_KEYS, merge_chat_template_kwargs
 from relax.utils.http_utils import is_router_no_available_workers
 from relax.utils.logging_utils import get_logger
+from relax.utils.megatron_peft_utils import is_lora_adapter_mode
 from relax.utils.tracing.agentic import SessionTrace
+from relax.utils.types import WeightVersionSpan
 
 
 # Stable actor-name prefix embedded in opaque Session route tokens. Renaming it
@@ -121,7 +125,12 @@ _AGENTIC_SHARD_ALLOCATOR_ENV = {
 # value can starve long-lived chat/progress RPCs, while an unnecessarily large
 # value permits more live Python coroutines and memory pressure.
 _AGENTIC_SHARD_MAX_CONCURRENCY = 4096
+_SESSION_CLOSE_TIMEOUT_S = 2.0
 _BACKEND_CONTROL_TIMEOUT_S = 2.0
+# The completion-version status query is audit metadata on the finalize path:
+# bound it so a queued or slow RPC cannot delay the normal export. Past the
+# bound the version exports as unknown, same as an RPC failure.
+_COMPLETION_VERSION_TIMEOUT_S = 2.0
 _BACKEND_CLEANUP_RETRY_SECONDS = 1.0
 _AGENT_CLEANUP_TIMEOUT_S = 150.0
 # Explicit external-resource accounting includes the supervisor's separate root
@@ -259,6 +268,8 @@ def _decode_response_payload(
     tools: list[dict[str, Any]],
     parent_state_hash: str,
     template_adapter: ModuleType | None = None,
+    tool_parser_adapter: ModuleType | None = None,
+    diagnostics: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
     if not token_ids:
         raise RuntimeError("Generation backend returned a terminal response without output tokens")
@@ -292,12 +303,27 @@ def _decode_response_payload(
         from sglang.srt.entrypoints.openai.protocol import Tool
         from sglang.srt.function_call.function_call_parser import FunctionCallParser
 
-        parser = FunctionCallParser(
-            [Tool.model_validate(tool) for tool in tools],
-            str(tool_call_parser_name),
-        )
-        parsed_text, call_items = parser.parse_non_stream(text)
-        text = parsed_text if isinstance(parsed_text, str) else ""
+        parser_name = str(tool_call_parser_name)
+        parser = FunctionCallParser([Tool.model_validate(tool) for tool in tools], parser_name)
+        parser_input, expected_calls = text, None
+        parse_error = None
+        if tool_parser_adapter is not None:
+            try:
+                parser_input, expected_calls = tool_parser_adapter.normalize_tool_calls(text, tools, parser_name)
+            except (ValueError, RecursionError) as error:
+                parse_error = str(error)
+        if parse_error is None:
+            parsed_text, call_items = parser.parse_non_stream(parser_input)
+            if expected_calls is not None and len(call_items) != expected_calls:
+                parse_error = f"Expected {expected_calls} tool calls, parsed {len(call_items)}"
+            else:
+                text = parsed_text if isinstance(parsed_text, str) else ""
+        if parse_error is not None:
+            # Keep the original response scoreable without executing a partial batch.
+            call_items = []
+            if diagnostics is not None:
+                diagnostics.update(tool_parse_error=parse_error, tool_calls_executed=False)
+            logger.warning("Preserving invalid %s tool output without execution: %s", parser_name, parse_error)
         for call_index, call_item in enumerate(call_items):
             call_payload = json.dumps(
                 {
@@ -327,6 +353,12 @@ def _decode_response_payload(
     return check_messages([message]), bool(tool_calls)
 
 
+def _allows_routing_replay_mismatch(args: Namespace) -> bool:
+    """Whether this run opted into router top-k fallback on capture
+    mismatch."""
+    return args.train_backend == "fsdp_turbo" and bool(getattr(args, "routing_replay_allow_mismatch", False))
+
+
 def _decode_routed_experts(
     *,
     args: Namespace,
@@ -339,14 +371,24 @@ def _decode_routed_experts(
     import numpy as np
     import pybase64
 
-    return np.frombuffer(
+    values = np.frombuffer(
         pybase64.b64decode(str(encoded).encode("ascii")),
         dtype=np.int32,
-    ).reshape(
-        token_count - 1,
-        args.num_layers,
-        args.moe_router_topk,
     )
+    rows = max(token_count - 1, 0)
+    expected_shape = (rows, args.num_layers, args.moe_router_topk)
+    if values.size != rows * args.num_layers * args.moe_router_topk:
+        message = f"Routed-expert alignment mismatch: values.size={values.size} expected_shape={expected_shape}"
+        if not _allows_routing_replay_mismatch(args):
+            raise ValueError(message)
+        # A dedicated marker survives the forest merge and makes the
+        # training-side non-strict controller use the router's own top-k for
+        # the whole microbatch. A real zero-row capture (history length one
+        # before any token is generated) stays an ndarray and can still be
+        # extended by a later complete capture.
+        logger.warning("%s; marking routing replay skipped for this sample", message)
+        return ReplaySkip(layers=args.num_layers, topk=args.moe_router_topk)
+    return values.reshape(expected_shape)
 
 
 class AgenticChatRequestError(HTTPException):
@@ -1387,6 +1429,35 @@ async def _buffered_sse_events(
 
 class _NonFinalizableExportError(AgentExecutionError):
     """Controlled Session exit without an exportable committed response."""
+
+
+def _accept_inline_routed_experts(args: Namespace, ir: Any, result: Any) -> None:
+    """Decode and merge one full-delivery attempt into the IR lineage."""
+    token_count = len(ir.history_train_token_prefix) + len(ir.pending_token_delta)
+    routed_experts = _decode_routed_experts(args=args, meta_info=result.meta_info, token_count=token_count)
+    if args.use_rollout_routing_replay and result.new_tokens and routed_experts is None:
+        raise ValueError("Backend omitted routed experts for newly accepted tokens")
+    ir.pending_routed_experts = merge_routed_experts(
+        ir.pending_routed_experts,
+        routed_experts,
+        expected_rows=max(0, token_count - 1),
+    )
+
+
+def _validate_inline_r3_export_shape(
+    args: Namespace,
+    *,
+    expected_shape: tuple[int, ...],
+    actual_shape: tuple[int, ...] | None,
+) -> None:
+    """Allow a zero-row skip marker through non-strict inline R3 exports."""
+    if actual_shape == expected_shape:
+        return
+    if _allows_routing_replay_mismatch(args) and actual_shape is not None and actual_shape[0] == 0:
+        return
+    raise _NonFinalizableExportError(
+        f"R3 export routed-experts shape {actual_shape} does not match expected {expected_shape}"
+    )
 
 
 class SessionPhase(Enum):
@@ -3178,6 +3249,9 @@ class AgenticSessionShard:
         def is_current() -> bool:
             return session.phase is SessionPhase.ACTIVE and ir in session.live_irs and ir.runner_task is runner_task
 
+        def can_resample() -> bool:
+            return is_current() and (self._group_generation_open(group) or session.protected_until_finalize)
+
         async with session.lock:
             if not is_current():
                 return
@@ -3236,6 +3310,14 @@ class AgenticSessionShard:
                             if observation
                             else None
                         )
+                        # Allocate the span ordinal before dispatch, at the same
+                        # point the observation timeline numbers this attempt.
+                        # A router 503 retry then yields timeline [(0, failed),
+                        # (1, completed)] for the same request, and the committed
+                        # span must say attempt 1 — reading a post-result counter
+                        # would attribute the kept tokens to the failed attempt.
+                        attempt_seq = ir.weight_version_attempt_count
+                        ir.weight_version_attempt_count += 1
                         generation_complete = False
                         try:
                             result = await self._generation_backend.generate(
@@ -3252,6 +3334,7 @@ class AgenticSessionShard:
                                 evaluation=group.rollout_mode == "eval",
                                 routed_experts_start_len=ir.referenced_route_rows,
                                 fail_fast_no_workers=router_recovery_enabled,
+                                can_resample=can_resample,
                                 **managed_kwargs,
                             )
                             generation_complete = True
@@ -3268,6 +3351,15 @@ class AgenticSessionShard:
                             if session.lora_binding is not None:
                                 result.meta_info["engine_weight_version"] = result.meta_info.get("weight_version")
                                 result.meta_info["weight_version"] = str(session.lora_binding.version_id)
+                            elif is_lora_adapter_mode(self.args):
+                                # Traditional adapter mode sends no ``lora_path``, so
+                                # SGLang 0.5.21 serves the frozen base for this request
+                                # while the engine's counter still advances with every
+                                # adapter publish. That counter cannot prove this request
+                                # used the adapter, so the span version must stay unknown;
+                                # the engine's own label is kept for diagnostics only.
+                                result.meta_info["engine_weight_version"] = result.meta_info.get("weight_version")
+                                result.meta_info["weight_version"] = None
                             if observation is not None:
                                 # Count each returned delta before cleanup or a
                                 # superseding generation gate can discard it.
@@ -3296,14 +3388,14 @@ class AgenticSessionShard:
                                 and isinstance(error, httpx.HTTPStatusError)
                                 and is_router_no_available_workers(error)
                             )
-                            if router_unavailable:
-                                # The router rejected this attempt before dispatch. Clear
-                                # backend ownership before context cleanup can await, so a
-                                # concurrent pause treats the runner as cancellable waiting.
+                            before_dispatch = router_unavailable or isinstance(error, BackendRequestConflictError)
+                            if before_dispatch:
+                                # This IR has no worker to abort. A conflicting ID
+                                # still belongs to the earlier attempt.
                                 ir.backend_started = False
                             if observation is not None:
                                 # A pre-dispatch rejection cannot hide generated tokens.
-                                if not router_unavailable:
+                                if not before_dispatch:
                                     observation.token_count_complete = False
                                 observation_attempt.update(
                                     status="cancelled" if isinstance(error, asyncio.CancelledError) else "failed",
@@ -3330,8 +3422,8 @@ class AgenticSessionShard:
                                         f"Replacement generation failed: {error}"
                                     ) from error
                                 if isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 400:
-                                    # A definitive parameter rejection owns no live
-                                    # generation and must only fail this IR.
+                                    # The backend rejected this submission. Any earlier
+                                    # generation with the same RID has its own owner.
                                     ir.backend_started = False
                                 raise
                         finally:
@@ -3436,7 +3528,7 @@ class AgenticSessionShard:
             ir.runner_task = None
             ir.backend_started = False
             try:
-                self._apply_generate_result(ir, result, session=session)
+                self._apply_generate_result(ir, result, session=session, attempt_seq=attempt_seq)
                 finish_type = result.finish_type
                 if _last_token_is_stop_token(
                     token_ids=result.new_tokens,
@@ -3508,10 +3600,22 @@ class AgenticSessionShard:
         result: Any,
         *,
         session: _SessionRecord | None = None,
+        attempt_seq: int | None = None,
     ) -> None:
-        """Accumulate one backend attempt on the stable IR ref."""
+        """Accumulate one backend attempt on the stable IR ref.
 
+        ``attempt_seq`` is the ordinal allocated at dispatch (before
+        ``generate``), so the span names the attempt the result came from even
+        after a router 503 retry. ``None`` (direct callers and older tests)
+        allocates one here for compatibility.
+        """
+
+        if attempt_seq is None:
+            attempt_seq = ir.weight_version_attempt_count
+            ir.weight_version_attempt_count += 1
+        token_start = len(ir.pending_token_delta)
         ir.pending_token_delta.extend(result.new_tokens)
+        token_end = len(ir.pending_token_delta)
         ir.pending_logprob_delta.extend(result.new_log_probs)
         if getattr(result, "new_topk_token_ids", None) is not None:
             ir.pending_topk_token_ids_delta.append(result.new_topk_token_ids)
@@ -3522,6 +3626,16 @@ class AgenticSessionShard:
             )
         ir.pending_generation_elapsed_s += result.elapsed
         ir.latest_backend_meta = dict(result.meta_info)
+        weight_version = result.meta_info.get("weight_version")
+        if token_end > token_start:
+            ir.pending_weight_version_spans.append(
+                WeightVersionSpan(
+                    version=str(weight_version) if weight_version is not None else None,
+                    token_start=token_start,
+                    token_end=token_end,
+                    attempt_seq=attempt_seq,
+                )
+            )
         self._accumulate_request_meta(ir, meta_info=result.meta_info)
         if result.new_tokens or result.finish_type != "abort":
             ir.pending_spec_info.add(result.meta_info)
@@ -3540,18 +3654,7 @@ class AgenticSessionShard:
         ):
             # A retry can use newer weights. Only an attempt that accepts tokens owns the new route rows.
             return
-        routed_experts = _decode_routed_experts(
-            args=self.args,
-            meta_info=result.meta_info,
-            token_count=len(ir.history_train_token_prefix) + len(ir.pending_token_delta),
-        )
-        if rollout_routing_replay and result.new_tokens and routed_experts is None:
-            raise ValueError("Backend omitted routed experts for newly accepted tokens")
-        ir.pending_routed_experts = merge_routed_experts(
-            ir.pending_routed_experts,
-            routed_experts,
-            expected_rows=max(0, len(ir.history_train_token_prefix) + len(ir.pending_token_delta) - 1),
-        )
+        _accept_inline_routed_experts(self.args, ir, result)
 
     def _context_exhausted_response_locked(
         self,
@@ -3603,10 +3706,12 @@ class AgenticSessionShard:
             }
         )
         forest = cast(SessionForest, session.forest)
+        parser_diagnostics: dict[str, Any] = {}
         response_messages, has_tool_calls = _decode_response_payload(
             args=self.args,
             tokenizer=self._generation_backend.tokenizer,
             template_adapter=getattr(self._generation_backend, "template_adapter", None),
+            tool_parser_adapter=getattr(self._generation_backend, "tool_parser_adapter", None),
             generation_prompt=forest.nodes_by_hash[ir.parent_state_hash].generation_prompt,
             chat_template_kwargs=(
                 forest.subtree_chat_template_kwargs(ir.parent_state_hash) if self.args.agentic_reasoning_parser else {}
@@ -3614,7 +3719,10 @@ class AgenticSessionShard:
             token_ids=ir.pending_token_delta,
             tools=forest.subtree_tools(ir.parent_state_hash),
             parent_state_hash=ir.parent_state_hash,
+            diagnostics=parser_diagnostics,
         )
+        if parser_diagnostics:
+            ir.pending_export_metadata_patch["response_parser"] = parser_diagnostics
         response_node = forest.append_resp(
             parent_state_hash=ir.parent_state_hash,
             rollout_id=ir.rollout_id,
@@ -3632,6 +3740,7 @@ class AgenticSessionShard:
             if ir.pending_topk_support_complete_delta
             else None,
             weight_version_delta=ir.pending_weight_version_delta,
+            weight_version_spans=ir.pending_weight_version_spans,
             request_id=ir.request_id,
             spec_info=ir.pending_spec_info,
             prefix_cache_delta=ir.pending_prefix_cache_delta,
@@ -3802,17 +3911,41 @@ class AgenticSessionShard:
         finalize_arrive_at = time.time()
         outcome: _SessionResultPayload
         failure = None
+        # Close the Session's commit window before the stamp query: the query
+        # is a bounded await, and while it is in flight a late reply (an agent
+        # exiting on the first round's result while the second round's response
+        # lands) must be rejected by the existing ``is_current`` checks rather
+        # than being able to commit into the Forest past the finalize marker.
+        # The finalize timestamps still bracket the whole window: the stamp
+        # query sits between them on the same path.
         async with session.lock:
             finalize_lock_acquired_at = time.time()
             if session.phase is not SessionPhase.ACTIVE:
                 return
             session.phase = SessionPhase.FINALIZING
+        completion_version = await self._completion_weight_version(session)
+        async with session.lock:
+            # The stamp query released the lock, and a controlled group drop
+            # during that window may already have published the Session's
+            # result (``_finish_session`` saw no finish task and the Session
+            # still in its group) and scheduled cleanup that clears
+            # ``resources`` / ``forest``. Exporting here would either crash on
+            # the cleared resources (turning a normal drop into a fatal
+            # RuntimeGroupError in eager mode) or write an orphan trajectory
+            # no later drop can mark failed.
+            if session.finish_task is not None or session not in session.group.sessions:
+                return
             try:
                 output = cast(SessionResources, session.resources).process.output
+                # The completion stamp rides with the finalize timestamps: both
+                # land in the trajectory trace's ``events`` mapping via
+                # ``_build_sample``, and ``None`` (unknown boundary) writes
+                # nothing rather than publishing a guess.
                 finalize_events = {
                     "finalize_arrive_at": finalize_arrive_at,
                     "finalize_lock_acquired_at": finalize_lock_acquired_at,
                     "finalize_start_at": time.time(),
+                    "generation_complete_weight_version": completion_version,
                 }
                 outcome = self._build_session_export_transport(
                     session=session,
@@ -3837,6 +3970,65 @@ class AgenticSessionShard:
                 )
                 failure = ("export_failed", "infra", str(outcome))
         await self._finish_session(session, outcome, failure=failure)
+
+    async def _completion_weight_version(self, session: _SessionRecord) -> str | None:
+        """Confirmed release read where the completion marker meets the ledger.
+
+        Read once after the Session's commit window is closed (FINALIZING) —
+        the point on the completion path closest to the completion event itself
+        — and only from a publication ledger carrying confirmed releases in the
+        same version-id space the span labels use. On the managed LoRA path
+        that ledger is the runtime's
+        ``default_version`` (``LoRAVersionManager.commit`` advances it, and
+        only then), so a release that landed while the Session's last tool call
+        was still returning is included. The finalize marker arrives at the
+        actor as one status RPC, and the reply is the ledger snapshot taken
+        where that marker lands — the same single event loop the commits run
+        on, so the stamp and every publication are totally ordered and no
+        cross-process clock comparison is involved. Every release committing
+        between the Session's completion and the read is folded into the stamp,
+        so the wait undercounts all of them — the guide documents this bounded
+        approximation explicitly. Paths with no ledger to read (the ordinary
+        colocate/hybrid/traditional-DCS paths) leave the completion stamp
+        ``None`` and the wait unknown — never a substitute observation.
+
+        Observability metadata only: with dumping off the query would be a pure
+        extra RPC on the finalize path, so it is skipped; the read stays bounded
+        by ``_COMPLETION_VERSION_TIMEOUT_S`` so a queued or slow reply cannot
+        delay the normal export.
+        """
+
+        if not self._trajectory_recorder.enabled:
+            return None
+        # ``getattr`` with a default: the query is observability metadata and
+        # must not fail finalization, and test shards built without ``__init__``
+        # carry no ``_lora_runtime`` attribute at all.
+        if getattr(self, "_lora_runtime", None) is None:
+            # Ordinary path: no publication ledger at the completion event, so
+            # the boundary stays unknown.
+            return None
+        try:
+            status = await asyncio.wait_for(self._lora_runtime.status.remote(), timeout=_COMPLETION_VERSION_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            logger.warning(
+                "agentic_obs: completion weight version timed out after %ss for session_id=%s",
+                _COMPLETION_VERSION_TIMEOUT_S,
+                session.session_id,
+            )
+            return None
+        except Exception as error:  # noqa: BLE001 - observability must not fail finalization
+            logger.warning(
+                "agentic_obs: completion weight version unavailable for session_id=%s: %s: %s",
+                session.session_id,
+                type(error).__name__,
+                error,
+            )
+            return None
+        default = status.get("default_version") if isinstance(status, dict) else None
+        # The ledger snapshot taken where the finalize marker lands is the
+        # boundary itself; a missing value (no publisher, bare status shape)
+        # leaves the wait unknown rather than borrowing any other observation.
+        return None if default is None else str(default)
 
     def _build_session_export_transport(
         self,
@@ -3911,10 +4103,11 @@ class AgenticSessionShard:
                 expected_shape = (len(sample_payload["tokens"]) - 1, self.args.num_layers, self.args.moe_router_topk)
                 routed_experts = sample_payload["rollout_routed_experts"]
                 actual_shape = None if routed_experts is None else routed_experts.shape
-                if actual_shape != expected_shape:
-                    raise _NonFinalizableExportError(
-                        f"R3 export routed-experts shape {actual_shape} does not match expected {expected_shape}"
-                    )
+                _validate_inline_r3_export_shape(
+                    self.args,
+                    expected_shape=expected_shape,
+                    actual_shape=actual_shape,
+                )
         session.trace.record_exports(prepared, export_started_at)
         # Publish trajectories only after every export has passed validation.
         for state_hash, export_payload in prepared:

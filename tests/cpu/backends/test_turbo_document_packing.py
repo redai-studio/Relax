@@ -367,6 +367,7 @@ def test_grpo_empty_response_pack_backpropagates_zero(monkeypatch, cp_size, rank
     model = TinyChunkedLM()
     args = SimpleNamespace(
         use_rollout_logprobs=False,
+        get_mismatch_metrics=False,
         rollout_temperature=1.0,
         eps_clip=0.2,
         eps_clip_high=None,

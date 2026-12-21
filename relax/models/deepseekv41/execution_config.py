@@ -5,8 +5,11 @@
 from argparse import Namespace
 from typing import Any
 
+from relax.utils.env import Envs, validate_engram_table_mode
+
 
 def _validate_runtime_layout(provider: Any) -> None:
+    validate_engram_table_mode(getattr(provider, "v41_engram_table_mode", Envs.RELAX_DSV41_ENGRAM_TABLE_MODE))
     if getattr(provider, "cuda_graph_impl", "none") not in (None, "none"):
         raise NotImplementedError("DeepSeek V4.1 training CUDA-graph capture/replay is not supported yet.")
     qkv_format = getattr(provider, "v41_qkv_format", "bshd")
@@ -74,6 +77,7 @@ def configure_execution_runtime(provider: Any, args: Namespace) -> None:
     """
     for source, target, default in (
         ("hf_checkpoint", "v41_hf_checkpoint", None),
+        ("v41_engram_table_mode", "v41_engram_table_mode", Envs.RELAX_DSV41_ENGRAM_TABLE_MODE),
         ("qkv_format", "v41_qkv_format", "bshd"),
         ("allgather_cp", "v41_allgather_cp", False),
         ("use_rollout_indexer_replay", "v41_indexer_replay", False),

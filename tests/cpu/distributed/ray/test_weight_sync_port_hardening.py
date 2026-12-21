@@ -53,6 +53,67 @@ logger = get_logger(__name__)
 EPHEMERAL_FLOOR = 32768  # Linux default ephemeral range starts here.
 
 
+def test_dist_ports_follow_the_group_and_judge_attention_dp_widths(patch_ray_get):
+    from relax.distributed.ray.genrm import _allocate_genrm_engine_addr_and_ports
+    from relax.distributed.ray.rollout import _allocate_rollout_engine_addr_and_ports_normal
+
+    args = SimpleNamespace(
+        num_gpus_per_node=8,
+        rollout_num_gpus_per_engine=8,
+        sglang_dp_size=1,
+        sglang_attn_dp_size=8,
+        genrm_instances=None,
+        genrm_model_path=None,
+        genrm_num_gpus=8,
+        genrm_num_gpus_per_engine=4,
+        genrm_engine_config={"attn_dp_size": 2},
+    )
+    engine = make_mock_engine()
+    engine._get_current_node_ip_and_free_port.remote.side_effect = lambda start_port=10000, **kwargs: AwaitableValue(
+        ("192.0.2.1", start_port)
+    )
+    _, cursors = _allocate_rollout_engine_addr_and_ports_normal(
+        args=args, rollout_engines=[(0, engine)], sglang_overrides={"attn_dp_size": 4}
+    )
+    assert cursors == {"192.0.2.1": 15000 + 2 + 30 + 4}
+    ports = _allocate_genrm_engine_addr_and_ports(args=args, new_engines=[(0, engine), (1, engine)])
+    first, second = (int(ports[i]["dist_init_addr"].split(":")[-1]) for i in (0, 1))
+    assert second - first == 30 + 2
+
+
+def test_diffusion_ports_keep_the_offline_broker_free_on_each_replica(patch_ray_get):
+    from relax.distributed.ray.rollout import _allocate_rollout_engine_addr_and_ports_normal
+
+    def allocate(start_port=10000, consecutive=1):
+        # The first HTTP port is available, but its adjacent broker port is occupied.
+        if start_port <= 18001 < start_port + consecutive:
+            start_port = 18002
+        return AwaitableValue(("192.0.2.1", start_port))
+
+    engine = make_mock_engine()
+    engine._get_current_node_ip_and_free_port.remote.side_effect = allocate
+    args = SimpleNamespace(
+        num_gpus_per_node=8,
+        rollout_num_gpus_per_engine=1,
+        rollout_engine_class_path="relax.backends.sglang.diffusion_engine.SGLangNativeGenerationEngine",
+        sglang_dp_size=1,
+        genrm_instances=None,
+        genrm_model_path=None,
+    )
+    ports, _ = _allocate_rollout_engine_addr_and_ports_normal(
+        args=args, rollout_engines=[(0, engine), (1, engine)], base_port=18000
+    )
+    occupied = {18001}
+    for replica in ports.values():
+        http = replica["port"]
+        master = replica["nccl_port"]
+        scheduler = int(replica["dist_init_addr"].rsplit(":", 1)[1])
+        endpoints = {http, http + 1, master, scheduler}
+        assert len(endpoints) == 4
+        assert endpoints.isdisjoint(occupied)
+        occupied.update(endpoints)
+
+
 @pytest.mark.parametrize("gpus_per_engine", [4, 16], ids=["independent-tp4", "two-node-tp16"])
 def test_adjacent_engine_ranks_allocate_ports_on_their_own_nodes(patch_ray_get, gpus_per_engine):
     from relax.distributed.ray.rollout import _allocate_rollout_engine_addr_and_ports_normal

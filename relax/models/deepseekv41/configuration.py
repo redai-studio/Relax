@@ -140,7 +140,7 @@ def configure_runtime(provider: Any, args: Namespace) -> None:
     loaded."""
     from .execution_config import configure_execution_runtime
 
-    if getattr(args, "mtp_num_layers", None):
+    if args.mtp_num_layers:
         raise ValueError("DeepSeek V4.1 training does not support MTP/DSpark.")
     provider.mtp_num_layers = None
     configure_execution_runtime(provider, args)

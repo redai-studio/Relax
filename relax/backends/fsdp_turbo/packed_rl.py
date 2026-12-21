@@ -43,9 +43,7 @@ def _singleton_response(model, data, index, device, temperature, with_mtp):
         if stop > start:
             mask[:, start:stop] = data["loss_masks"][index].to(device=device, dtype=torch.bool)
         mm.update(labels=ids, mtp_loss_mask=mask)
-    row = _forward_token_log_probs(
-        model, ids, torch.ones_like(ids), temperature=temperature, sft_targets=ids[:, 1:], **mm
-    )[0]
+    row = _forward_token_log_probs(model, ids, torch.ones_like(ids), temperature=temperature, **mm)[0]
     group, rank, size = _ulysses_cp_context()
     if size == 1:
         return row[start:stop]
@@ -97,7 +95,7 @@ def packed_response_log_probs(
     if not getattr(inner, "sft_chunk_rows", 0):
         raise ValueError("RL document packing requires chunk loss (memory.chunk_loss)")
     group, rank, size = _ulysses_cp_context()
-    if len(indices) == 1 and not with_entropy and not (routing_replay is not None and size > 1):
+    if len(indices) == 1 and not with_entropy and routing_replay is None:
         return [_singleton_response(model, data, indices[0], device, temperature, with_mtp)], None
     lengths = tuple(int(data["total_lengths"][i]) for i in indices)
     layout = DocumentLayout(lengths, size, rank, int(inner.config.text_config.indexer_compress_ratio))

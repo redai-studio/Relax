@@ -32,6 +32,9 @@ def test_checkpoint_sender_uses_effective_rollout_quantization(monkeypatch, tmp_
     actor.args = SimpleNamespace(
         sglang_json_model_override_args=None if overrides is None else json.dumps(overrides),
         sglang_hf_checkpoint=None,
+        sglang_dtype="bfloat16",
+        debug_train_only=False,
+        fp16=False,
         hf_checkpoint=str(tmp_path),
         coordinator_url="http://coordinator.test",
         model_name="test-model",
@@ -53,9 +56,16 @@ def test_checkpoint_sender_uses_effective_rollout_quantization(monkeypatch, tmp_
 
     actual = actor._create_checkpoint_engine_client("actor")
 
-    expected = checkpoint_quantization if overrides is None else overrides["quantization_config"]
     assert actual is client.return_value
-    assert client.call_args.kwargs["quantization_config"] == expected
+    config = client.call_args.kwargs["quantization_config"]
+    if config is not None:
+        config = {k: v for k, v in config.items() if not k.startswith("_")}
+    assert config == (checkpoint_quantization if overrides is None else overrides["quantization_config"])
+
+
+def test_debug_training_has_no_rollout_receiver(resolve_rollout_quantization_config):
+    args = SimpleNamespace(debug_train_only=True)
+    assert resolve_rollout_quantization_config(args, None) is None
 
 
 @pytest.mark.parametrize("failure", ["none", "acquire", "publish", "release"])
@@ -193,8 +203,8 @@ def test_single_rank_actor_fwd_initialization_failure_exits_all_trainers(monkeyp
     assert [call.args for call in manager.set_weight_updating.remote.call_args_list] == [(True,), (False,)]
 
 
-@pytest.mark.parametrize("managed", [False, True])
-def test_manager_assignment_configures_publication_on_every_training_rank(monkeypatch, managed):
+@pytest.mark.parametrize("managed,shared_key", [(False, False), (True, False), (True, True)])
+def test_manager_assignment_configures_publication_on_every_training_rank(monkeypatch, managed, shared_key):
     monkeypatch.setattr(actor_module.ray, "get", lambda value, **kwargs: value)
     config = object() if managed else None
     lock = object()
@@ -202,6 +212,7 @@ def test_manager_assignment_configures_publication_on_every_training_rank(monkey
         set_train_parallel_config=SimpleNamespace(remote=Mock()),
         get_weight_sync_lock=SimpleNamespace(remote=Mock(return_value=lock)),
         get_lora_training_config=SimpleNamespace(remote=Mock(return_value=config)),
+        get_rollout_admin_headers=SimpleNamespace(remote=Mock(return_value={"Authorization": "Bearer unit-test"})),
     )
     for rank in (0, 1):
         actor = object.__new__(actor_module.MegatronTrainRayActor)
@@ -214,11 +225,17 @@ def test_manager_assignment_configures_publication_on_every_training_rank(monkey
             offload_rollout=False,
             lora_adapter_mode=True,
         )
+        if shared_key:
+            actor.args._sglang_admin_key_ref = object()
         actor.train_parallel_config = {}
         backend = SimpleNamespace(configure_lora_publication=Mock())
         actor.checkpoint_engine_client = SimpleNamespace(backend=backend)
         actor.set_rollout_manager(manager)
         assert actor._managed_lora_publication is managed
+        if shared_key:
+            manager.get_rollout_admin_headers.remote.assert_not_called()
+        else:
+            assert backend.rollout_admin_headers == {"Authorization": "Bearer unit-test"}
         assert actor._weight_sync_lock is lock
         if managed:
             backend.configure_lora_publication.assert_called_once_with(config, manager)

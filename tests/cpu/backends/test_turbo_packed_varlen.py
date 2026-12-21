@@ -114,7 +114,7 @@ def test_tnd_indexer_resets_blocks(monkeypatch):
 
 
 def test_packed_grouped_qsa_matches_documents(monkeypatch):
-    from relax.backends.fsdp_turbo.performance_ops import qsa_grouped_ascendc as ops
+
     from relax.backends.fsdp_turbo.performance_ops.qsa_grouped_local import qsa_grouped_local_forward
 
     plans = []
@@ -146,7 +146,12 @@ def test_packed_grouped_qsa_matches_documents(monkeypatch):
             return torch.autograd.grad(attention(*inputs, blocks[0], scale), inputs, dout)
 
     native = SimpleNamespace(plan=plan, forward_fp32=forward, backward=backward)
-    monkeypatch.setattr(ops, "binding", lambda: native)
+    monkeypatch.setitem(sys.modules, "qwen38_fused_train_ops.grouped_qsa", SimpleNamespace(binding=lambda: native))
+    name = "relax.backends.fsdp_turbo.performance_ops.qsa_grouped_ascendc"
+    spec = importlib.util.find_spec(name)
+    ops = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ops)
+    monkeypatch.setitem(sys.modules, name, ops)
 
     monkeypatch.setitem(
         sys.modules,
@@ -160,7 +165,9 @@ def test_packed_grouped_qsa_matches_documents(monkeypatch):
     layer.o_proj = nn.Linear(512, 3)
     layer.q_norm, layer.k_norm = nn.Identity(), nn.Identity()
 
-    def index(hidden, positions, mask, *, packed_lengths):
+    def index(hidden, positions, mask, *, packed_lengths=None, return_block_ids=False):
+        if return_block_ids:
+            return torch.empty(1, 0, 2, dtype=torch.int32)
         assert mask is None
         blocks = []
         start = 0
@@ -170,6 +177,7 @@ def test_packed_grouped_qsa_matches_documents(monkeypatch):
         return torch.tensor(blocks, dtype=torch.int32)
 
     layer.indexer = Mock(side_effect=index)
+    layer.indexer.token_budget, layer.indexer.compress_ratio = 4, 4
     layer.indexer.qsa_triton_validate_prefix_mask = True
     lengths = (3, 1, 7)
     x = torch.randn(1, sum(lengths), 3, requires_grad=True)

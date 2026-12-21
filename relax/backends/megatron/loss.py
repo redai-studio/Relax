@@ -1247,21 +1247,14 @@ def policy_loss_function(
     if args.use_opsm:
         pg_loss = pg_loss * opsm_mask
 
-    # Apply off-policy correction using importance sampling if enabled
+    pg_loss_masks = batch["loss_masks"]
     if not is_score_centering and (args.get_mismatch_metrics or args.use_tis):
-        # NOTE:
-        # `tis_func` may apply rejection-sampling style masking (RS) and return `modified_response_masks`.
-        # We rebuild `sum_of_sample_mean` with those masks to correct denominators for loss/backprop.
-        #
-        # However, mismatch/TIS/RS metrics (e.g., "truncate_fraction") are often defined over the
-        # *pre-RS* valid tokens. If we aggregate metrics with `modified_response_masks`, the rejected
-        # tokens are excluded from the denominator and the metric can be artificially driven to 0.
-        # Keep a copy of the original reducer (based on `batch["loss_masks"]`) for metric aggregation.
+        # Rejection rates must count rejected tokens, so aggregate diagnostics with the original masks.
         sum_of_sample_mean_for_mismatch_metrics = sum_of_sample_mean
 
         assert "rollout_log_probs" in batch, "rollout_log_probs must be provided for TIS"
 
-        ois = (-ppo_kl).exp()
+        ois = (-ppo_kl.detach()).exp()
         # In true on-policy mode batch["log_probs"] is absent; old_log_probs (detached
         # list of this-step forward) is numerically identical to what actor_fwd produced,
         # so TIS measures the same train-engine vs rollout-engine mismatch.
@@ -1282,14 +1275,26 @@ def policy_loss_function(
             tis_func = load_function(args.custom_tis_function_path)
         else:
             tis_func = vanilla_tis_function
-        pg_loss, modified_response_masks, tis_metrics = tis_func(**tis_kwargs)
+        if args.use_tis:
+            pg_loss, pg_loss_masks, tis_metrics = tis_func(**tis_kwargs)
+        else:
+            # A custom TIS/RS callback may reweight or mask its inputs in place.
+            with torch.no_grad():
+                if args.custom_tis_function_path is not None:
+                    tis_kwargs["pg_loss"] = pg_loss.clone()
+                    for key in ("train_log_probs", "rollout_log_probs", "loss_masks"):
+                        tis_kwargs[key] = [row.clone() for row in tis_kwargs[key]]
+                    tis_kwargs["total_lengths"] = list(total_lengths)
+                    tis_kwargs["response_lengths"] = list(response_lengths)
+                _, _, tis_metrics = tis_func(**tis_kwargs)
 
+    if not is_score_centering and args.use_tis:
         # Rebuild with the modified numerator mask while preserving the original
         # logical-sample denominator. The masks are sliced with CP in the reducer.
         sum_of_sample_mean = get_sum_of_sample_mean(
             total_lengths,
             response_lengths,
-            modified_response_masks,
+            pg_loss_masks,
             args.calculate_per_token_loss,
             args.qkv_format,
             max_seq_lens,
@@ -1299,15 +1304,11 @@ def policy_loss_function(
             sample_denoms=batch.get("sample_index_mask_sums", None),
         )
         if is_token_global:
-            sum_of_sample_mean = _get_reinforce_plus_plus_mask_safe_reducer(
-                sum_of_sample_mean, modified_response_masks
-            )
+            sum_of_sample_mean = _get_reinforce_plus_plus_mask_safe_reducer(sum_of_sample_mean, pg_loss_masks)
 
     # Determine pg_loss reducer: use custom if specified, otherwise default
     if args.custom_pg_loss_reducer_function_path is not None:
         custom_pg_loss_reducer_func = load_function(args.custom_pg_loss_reducer_function_path)
-        # Determine which loss_masks to use for pg_loss reducer
-        pg_loss_masks = modified_response_masks if (args.get_mismatch_metrics or args.use_tis) else batch["loss_masks"]
         pg_loss_reducer = custom_pg_loss_reducer_func(
             total_lengths, response_lengths, pg_loss_masks, args.calculate_per_token_loss
         )

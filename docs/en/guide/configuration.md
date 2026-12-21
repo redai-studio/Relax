@@ -59,7 +59,20 @@ Trainable visual towers require matching image/video branches across ranks in ea
 
 The Turbo YAML/JSON `optimizer` section controls optimizer and LR settings; Megatron CLI optimizer flags do not override it. Explicit `warmup_steps`, including `0`, overrides `warmup_ratio`. Batch size and data paths remain CLI settings.
 
-Without packing, Ulysses CP is limited to SFT and Qwen4 Exp chunk loss requires MTP disabled. With `relax_performance.use_packing: true`, both Qwen4 Exp SFT and GRPO support Ulysses CP and MTP. Use TP=1, `memory.chunk_loss: true` and `memory.chunk_batch: false`. Set the chunk row count with `memory.chunk_loss_size`.
+The following `relax_performance` selectors control Qwen4 Exp attention and gated residuals. AscendC QHC and grouped QSA require the NPU training operators packaged in the Turbo image from #928.
+
+| Selector | Default | Other choices |
+| --- | --- | --- |
+| `qhc_implementation` | `native` | `triton`, `ascendc`. Both include grouped RMSNorm, so leave `grouped_rmsnorm_implementation` at `native`. |
+| `qsa_indexer_implementation` | `triton` | `ascendc` selects LightningIndexer. |
+| `qsa_id2mask_implementation` | `eager` | `triton` requires the AscendC indexer. Grouped QSA consumes block IDs directly. |
+| `attention_implementation` | `native` | `npu` or `ascendc_grouped`. Grouped QSA requires TP=1, one sequence per forward, the AscendC indexer and `skip_flash_attn_recompute: false`. Only Ulysses CP is supported. Training with gradients requires BF16 Q/K/V because the forward kernel saves FP32 output for backward. |
+
+Grouped QSA requires `token_budget` to be a positive multiple of 4 no greater than 2,048 for all sequence lengths. Each rank can process at most 16 Q heads per KV head.
+
+Without document packing, grouped QSA accepts one unpadded causal sequence even when prefix validation is disabled. CP1 requires a full causal mask of shape [1, 1, S, S]. Ulysses requires all tokens before cp_sequence_length to be valid and discards only the extra CP alignment tail.
+
+Qwen4 Exp SFT supports MTP with chunked loss. GRPO supports chunked loss at CP=1 and additionally supports Ulysses CP and MTP with `relax_performance.use_packing: true`. Set TP=1, `memory.chunk_loss: true`, `memory.chunk_batch: false` and a positive `memory.chunk_loss_size`.
 
 Local SFT packing requires MBS=1, a positive token budget and per-token loss. Length rounds support multiple packs per microbatch. Each document keeps its own attention and supervision boundaries.
 
@@ -207,7 +220,7 @@ To carry the model weights forward to the current runtime, [export standard Hugg
 | `--update-weight-buffer-size` | int | 512MB | Buffer size for weight updates in bytes. Updates weights in chunks, useful for MoE models |
 | `--update-weights-interval` | int | 1 | Weight update interval |
 | `--keep-old-actor` | flag | False | Whether to keep Rollout model during training |
-| `--use-shard-p2p-weight-sync` | flag | False | Enable CUDA Megatron Colocate Shard P2P weight sync (falls back to native sync if admission checks fail). See [Shard P2P Colocate Weight Sync](./shard-p2p-weight-sync.md) |
+| `--use-shard-p2p-weight-sync` | flag | False | Enable CUDA Megatron Shard P2P weight sync for Colocate, Fully Async, and Hybrid modes (falls back to native sync if admission checks fail). See [Shard P2P Weight Sync](./shard-p2p-weight-sync.md) |
 | `--shard-p2p-staging-buffer-size` | int | 128 | Per-slot fixed double-buffer size in MiB for Shard P2P (try `64` or `32` on memory-tight jobs) |
 | `--check-shard-p2p-weight-consistency` | flag | False | Run a full 64-bit bitwise audit against native Bridge on initial Shard P2P sync (`v=1`) |
 
@@ -434,7 +447,7 @@ PPO currently supports synchronous colocate mode and requires `critic` and `adva
 |-----------|------|---------|-------------|
 | `--reset-optimizer-states` | flag | False | Whether to reset optimizer state after each Rollout |
 | `--use-rollout-entropy` | flag | False | Whether to compute entropy when calculating logprobs. Used for special loss mask |
-| `--get-mismatch-metrics` | flag | False | Whether to compute mismatch metrics. Requires setting `--custom-tis-function-path` |
+| `--get-mismatch-metrics` | flag | False | Report train/rollout mismatch using built-in metrics or an optional `--custom-tis-function-path`. Only `--use-tis` applies the callback's loss and masks |
 
 ---
 
@@ -584,7 +597,10 @@ These flags configure reward computation for generated rollout samples. Use `--l
 | `--rm-type-infer` | flag | False | Infer the reward type from the sample label via registered matchers when no explicit type is set; conflicts warn and the explicit type wins |
 | `--custom-rm-path` | str | None | Custom reward function path. A single-sample function receives one sample; a batched/group function receives the complete sample list and returns one result per sample. Bypasses format-aware routing |
 | `--reward-max-concurrency` | int | 64 | Maximum concurrent reward calls in each caller process. One custom batch/group invocation counts as one call |
-| `--reward-num-workers` | int | 16 | Number of Ray actors used to run synchronous rewards. Async custom rewards do not use these workers |
+| `--reward-num-workers` | int | 16 | Number of Ray actors per synchronous reward pool. Ray spreads them across eligible nodes where possible. Async custom rewards run in the caller process |
+| `--async-eval-reward-num-workers` | int | Inherits `--reward-num-workers` | Number of workers for synchronous reward functions during background eval (minimum 1). Inline synchronous scoring uses the training pool. If set together with `--disable-eval-async-judge`, Relax warns at startup and ignores the worker count for eval |
+| `--reward-worker-max-concurrency` | int | 1 | Maximum simultaneous synchronous custom reward calls per worker process. Set above 1 to run thread-safe custom functions on separate threads. Functions that need exclusive access or the main thread require 1 |
+| `--reward-worker-startup-concurrency` | int | 16 | Maximum actors per startup batch in each synchronous reward pool. Each batch must be ready before the next is submitted. Set to 0 to submit the whole pool at once |
 | `--reward-key` | str | None | Key to extract reward value when reward function returns dict |
 | `--eval-reward-key` | str | None | Reward key for evaluation. When None, equals `--reward-key` |
 | `--group-rm` | flag | False | Whether to compute reward for entire group |
@@ -592,12 +608,11 @@ These flags configure reward computation for generated rollout samples. Use `--l
 | `--custom-reward-post-process-path` | str | None | Custom reward postprocessing function path. Default is GRPO normalization |
 | `--custom-convert-samples-to-train-data-path` | str | None | Custom function to convert samples to training data. Signature: `def convert_samples_to_train_data(args, samples) -> dict` |
 
-For an agent-backed group reward, set `--group-rm --custom-rm-path package.module.score_group`.
-The async hook receives the sample list. Build a `GroupRequest` in that order with a unique candidate ID for each row. Return
-`await runtime.evaluate(request)` from a `relax.engine.judges.BridgeRuntime`. The hook owns its
-providers, aggregation policy and runtime lifetime. Each accepted candidate payload must have
-a numeric `reward` field, or the configured `--reward-key` (preserving the payload as a dict).
-A rejected group raises `RewardExecutionError` unless the hook handles that outcome explicitly.
+A thread-safe synchronous reward function that waits for an external judge can use `--reward-num-workers 96 --reward-worker-max-concurrency 2`. Each process can run two calls on separate threads. To let one caller use all 192 slots, set `--reward-max-concurrency` to at least 192.
+
+When a job enables worker threads and also calls built-in synchronous rewards, Relax creates a separate pool for the built-in functions on demand. Each worker in that pool runs one call at a time.
+
+For an agent-backed group reward, set `--group-rm --custom-rm-path package.module.score_group`. The async hook receives the sample list. Build a `GroupRequest` in that order with a unique candidate ID for each row. Return `await runtime.evaluate(request)` from a `relax.engine.judges.BridgeRuntime`. The hook owns its providers, aggregation policy and runtime lifetime. Each accepted candidate payload must have a numeric `reward` field, or the configured `--reward-key` (preserving the payload as a dict). A rejected group raises `RewardExecutionError` unless the hook handles that outcome explicitly.
 
 ---
 

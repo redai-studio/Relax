@@ -49,7 +49,7 @@ class PerformanceConfig:
             "moe_implementation": ("native", "megamoe"),
             "rmsnormgated_implementation": ("native", "triton"),
             "grouped_rmsnorm_implementation": ("native", "triton"),
-            "qhc_implementation": ("native", "triton"),
+            "qhc_implementation": ("native", "triton", "ascendc"),
             "gdn_implementation": ("auto", "triton", "ascendc"),
             "causal_conv1d_implementation": ("auto", "triton", "ascendc"),
             "qsa_indexer_implementation": ("triton", "ascendc"),
@@ -85,25 +85,21 @@ class PerformanceConfig:
             raise ValueError("AdamW fused and foreach cannot both be enabled")
         if options.gdn_grouped_qk and options.gdn_implementation != "ascendc":
             raise ValueError("gdn_grouped_qk requires gdn_implementation=ascendc")
-        if options.qhc_implementation == "triton" and options.grouped_rmsnorm_implementation == "triton":
+        if options.qhc_implementation in ("triton", "ascendc") and options.grouped_rmsnorm_implementation == "triton":
             raise ValueError(
-                "Triton QHC already includes grouped RMSNorm; select either QHC or standalone grouped RMSNorm"
+                "The selected QHC implementation includes grouped RMSNorm; select either QHC or standalone grouped RMSNorm"
             )
         if options.attention_implementation == "ascendc_grouped":
-            if (
-                not options.use_packing
-                or options.qsa_indexer_implementation != "ascendc"
-                or options.skip_flash_attn_recompute
-            ):
-                raise ValueError("Grouped QSA requires packing, AscendC indexer and normal attention recomputation")
+            if options.qsa_indexer_implementation != "ascendc" or options.skip_flash_attn_recompute:
+                raise ValueError("Grouped QSA requires AscendC indexer and normal attention recomputation")
         if options.sft_greedy_packing and not options.use_packing:
             raise ValueError("sft_greedy_packing requires use_packing")
         return options
 
 
 def optimizer_options(config):
-    options = config.relax_performance
     result = {}
+    options = config.relax_performance
     if options.adamw_fused or options.adamw_foreach is not None:
         if config.optimizer.optimizer_type.lower() != "adamw":
             raise ValueError("relax_performance optimizer options require AdamW")
@@ -112,4 +108,8 @@ def optimizer_options(config):
         result["fused"] = options.adamw_fused
         if options.adamw_foreach is not None:
             result["foreach"] = options.adamw_foreach
+    if config.optimizer.optimizer_type == "AdamWSwap":
+        state_keys = getattr(config.optimizer, "state_keys", None)
+        if state_keys is not None:
+            result["state_keys"] = state_keys
     return result

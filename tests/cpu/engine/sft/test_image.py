@@ -40,6 +40,7 @@ def _args(**overrides):
         prompt_data="/worker/data.json",
         i2i_sft_config={"data_root": "/worker", "dataset_size": 19},
         global_batch_size=8,
+        micro_batch_size=1,
         rollout_batch_size=8,
         fsdp_trainable_mode="full",
         model_adapter_path=None,

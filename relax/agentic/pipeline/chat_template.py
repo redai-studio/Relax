@@ -70,7 +70,7 @@ def render_prompt(
         return prompt, dummy, None
 
     context = _DUMMY_MESSAGES if observation else []
-    if template_adapter is not None:
+    if hasattr(template_adapter, "render_agentic_prompt"):
         return template_adapter.render_agentic_prompt(
             render,
             tokenizer,

@@ -87,6 +87,40 @@ def prepare_selective_logits_from_cpu_masks(batch: dict, args: Namespace) -> Non
         packed.relax_sft_selective_full_rows = cpu_packed.relax_sft_selective_full_rows
 
 
+def prepare_selective_logits_contiguous(batch: dict, cp_size: int, cp_rank: int, *, masks_aligned: bool) -> None:
+    """Select local predictor rows before allgather CP redistributes the
+    loss."""
+    masks = batch["loss_masks"] if masks_aligned else batch["selective_loss_masks_cpu"]
+    width = batch["tokens"].shape[1]  # Global THD padding is already included.
+    chunk_start = cp_rank * width
+    main_rows = []
+    seq_end = 0
+    for mask, total, response in zip(masks, batch["total_lengths"], batch["response_lengths"], strict=True):
+        if mask.device.type != "cpu" or mask.numel() != response:
+            raise ValueError("Contiguous selective logits require one CPU mask entry per response token")
+        seq_end += total
+        # get_responses assigns target t to the rank owning predictor t - 1.
+        # Intersect in response coordinates, including targets across a CP cut.
+        predictor_start = seq_end - response - 1
+        start = max(0, chunk_start - predictor_start)
+        stop = min(response, chunk_start + width - predictor_start)
+        if stop <= start:
+            main_rows.append((0, torch.empty(0, dtype=torch.long)))
+            continue
+
+        # For full-document SFT the first target has no in-document predictor.
+        # Keep its slot for redistribution, but never project the previous
+        # document's last row. CPU prepacking has already shifted these masks.
+        skip = int(total == response and start == 0)
+        shift = int(total == response and masks_aligned)
+        local = mask.reshape(-1)[start + skip - shift : stop - shift]
+        indices = local.nonzero(as_tuple=True)[0]
+        main_rows.append((stop - start, indices + skip if skip else indices))
+
+    batch["selective_logit_rows"] = main_rows
+    batch["selective_logit_rows_cp_size"] = cp_size
+
+
 def prepare_selective_logits_zigzag(
     batch: dict, args: Namespace, cp_size: int, cp_rank: int, *, masks_aligned: bool
 ) -> None:

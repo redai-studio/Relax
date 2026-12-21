@@ -123,6 +123,10 @@ def configure_model(config, text_config):
         from .performance_ops.qsa_grouped_ascendc import binding
 
         binding()
+    if options.qhc_implementation == "ascendc":
+        from .performance_ops.qhc_ascendc import load_qhc
+
+        load_qhc()
     if distributed.ulysses_parallel_size > 1 and (
         options.qsa_indexer_implementation == "ascendc" or options.attention_implementation == "npu"
     ):
@@ -305,8 +309,13 @@ def install_model_optimizations(model, config, options):
         elif name == "Qwen4ExpTextRMSNormGated" and options.rmsnormgated_implementation == "triton":
             module.forward = MethodType(_gated_norm, module)
             counts["rmsnormgated"] += 1
-        elif name == "Qwen4ExpTextGatedResidual" and options.qhc_implementation == "triton":
-            module.forward = MethodType(_qhc, module)
+        elif name == "Qwen4ExpTextGatedResidual" and options.qhc_implementation in ("triton", "ascendc"):
+            forward = _qhc
+            if options.qhc_implementation == "ascendc":
+                from .performance_ops.qhc_ascendc import qhc_forward
+
+                forward = qhc_forward
+            module.forward = MethodType(forward, module)
             counts["qhc"] += 1
         elif (
             name == "Qwen4ExpTextRMSNorm"
@@ -334,7 +343,7 @@ def install_model_optimizations(model, config, options):
         ("megamoe", options.moe_implementation == "megamoe"),
         ("rmsnormgated", options.rmsnormgated_implementation == "triton"),
         ("grouped_rmsnorm", options.grouped_rmsnorm_implementation == "triton"),
-        ("qhc", options.qhc_implementation == "triton"),
+        ("qhc", options.qhc_implementation in ("triton", "ascendc")),
         ("qsa_indexer", options.qsa_indexer_implementation == "ascendc"),
     ):
         if selected and not counts[key]:

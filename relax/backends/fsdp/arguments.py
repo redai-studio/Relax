@@ -853,7 +853,7 @@ def validate_i2i_sft_config(args: Namespace) -> None:
         "dp_tier_micro_balance requires at least two fixed_pixels_tiers",
     )
     if isinstance(tiers, list) and len(tiers) > 1 and seed is None:
-        seed = config["seed"] = getattr(args, "seed", 42)
+        seed = config["seed"] = args.seed
     _fail(errors, seed is not None and type(seed) is not int, "i2i_sft_config.seed must be an integer when set")
     args.model_adapter_path = args.model_adapter_path or "relax.models.sensenova.adapter.SenseNovaSFTAdapter"
     # These controls have no implementation in the supervised image path.
@@ -896,10 +896,10 @@ def validate_i2i_sft_config(args: Namespace) -> None:
         args.task_type != "causal_lm",
         "Image SFT does not support text classification",
     )
-    _fail(errors, getattr(args, "micro_batch_size", 1) != 1, "Image SFT currently requires --micro-batch-size 1")
+    _fail(errors, args.micro_batch_size != 1, "Image SFT currently requires --micro-batch-size 1")
     _fail(errors, args.n_samples_per_prompt != 1, "Image SFT requires --n-samples-per-prompt 1")
     _fail(errors, args.num_updates_per_batch != 1, "Image SFT takes one optimizer update per batch")
-    batch = getattr(args, "global_batch_size", 0) or 0
+    batch = args.global_batch_size or 0
     _fail(
         errors,
         batch <= 0 or batch != args.rollout_batch_size,

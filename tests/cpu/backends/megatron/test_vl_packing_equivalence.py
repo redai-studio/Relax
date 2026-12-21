@@ -95,6 +95,8 @@ def test_vl_packing_matches_independent_samples_logits_and_gradients(monkeypatch
     [
         ([0, 5, 6, 7], [1, 2, 3, 4, 8]),
         ([6], [0, 5, 7], [1, 4, 8], [2, 3]),
+        # At CP8 the last rank sees only text and padding across both documents.
+        ([6], [0, 7], [1, 8], [2], [3], [4], [5], []),
     ],
 )
 def test_cp_image_rows_match_each_packed_document(monkeypatch, expected_rows):

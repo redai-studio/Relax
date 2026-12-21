@@ -6,17 +6,21 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 import torch
+from qwen38_fused_train_ops.grouped_qsa import binding
 from torch.autograd.function import once_differentiable
 
 
-def binding():
-    from qwen38_fused_train_ops.grouped_qsa import binding as native_binding
-
-    return native_binding()
-
-
-def qsa_group_plan(*args):
-    return binding().plan(*args)
+def validate_grouped_qsa(budget, block, head_dim, heads, kv_heads, cp_size=1):
+    if heads <= 0 or kv_heads <= 0 or heads % kv_heads or heads % cp_size:
+        raise ValueError("Grouped QSA requires Q heads divisible by KV heads and CP size")
+    # Rank zero has the widest local overlap. Reject on all ranks before collectives.
+    if min(heads // kv_heads, heads // cp_size) > 16:
+        raise ValueError("Grouped QSA supports at most 16 local Q heads per KV head")
+    if block != 4 or head_dim != 256:
+        raise ValueError("Grouped QSA requires block_size=4 and head_dim=256")
+    # QsaGroupPlan reads topK from the carrier width even for a fully dense prefix.
+    if budget <= 0 or budget % block or budget > 2048:
+        raise ValueError(f"Grouped QSA requires token_budget to be a positive multiple of 4 <= 2048, got {budget}")
 
 
 @dataclass(frozen=True)
@@ -24,7 +28,6 @@ class Layout:
     descriptors: torch.Tensor
     cu_q: torch.Tensor
     used_q: torch.Tensor
-    probe: torch.Tensor | None
     group_size: int
     max_q: int
     max_kv: int
@@ -38,7 +41,7 @@ class Layout:
 def layout(q_offsets, kv_offsets, topk, group_size, device):
     if len(q_offsets) != len(kv_offsets):
         raise ValueError("Q and KV must have the same number of continuous intervals")
-    used, desc, probes = [], [], []
+    used, desc = [], []
     max_kv = max(b - a for a, b in zip(kv_offsets, kv_offsets[1:]))
     max_blocks = (max_kv + 3) // 4
     max_possible = min(max_blocks, (topk + 1) * group_size)
@@ -47,26 +50,18 @@ def layout(q_offsets, kv_offsets, topk, group_size, device):
         q_len, kv_len = qb - qa, kb - ka
         if not 0 < q_len <= kv_len:
             raise ValueError("Grouped QSA requires a right-aligned Q interval in its KV prefix")
-        first_group = len(desc)
         for first in range(qa, qb, group_size):
             n = min(group_size, qb - first)
             desc.append((first, n, kv_len - q_len + first - qa, (kv_len + 3) // 4))
-        group_count = len(desc) - first_group
-        if (kv_len + 3) // 4 > 4096:
-            # A partial last group exaggerates overlap. Probe the last
-            # full group and two interior groups before allocating a full plan.
-            last = first_group + max(0, q_len // group_size - 1)
-            probes.extend((last, max(first_group, last - group_count // 8), max(first_group, last - group_count // 2)))
         used.append(q_len)
 
     def npu(values, dtype):
-        return torch.tensor(values, dtype=dtype).to(device, non_blocking=True)
+        return torch.tensor(values, dtype=dtype, device=device)
 
     return Layout(
         npu(desc, torch.int32),
         npu(q_offsets, torch.int64),
         npu(used, torch.int32),
-        npu([desc[i] for i in sorted(set(probes))], torch.int32) if probes and max_possible > capacity else None,
         group_size,
         max(used),
         max_kv,
@@ -78,7 +73,7 @@ def layout(q_offsets, kv_offsets, topk, group_size, device):
 
 
 def prepare(carrier, rows, cfg):
-    indices, sizes, mask = qsa_group_plan(
+    return binding().plan(
         carrier,
         rows,
         cfg.descriptors,
@@ -86,7 +81,6 @@ def prepare(carrier, rows, cfg):
         cfg.capacity,
         cfg.max_blocks,
     )
-    return indices, sizes, mask
 
 
 def pad_kv(tensor, cfg):
@@ -193,10 +187,11 @@ def _apply_group(q, k, v, indices, sizes, mask, cu_q, cu_kv, cfg, scale):
     return forward(q, k, v, (indices, sizes, mask), cfg, cu_kv, scale)[0]
 
 
-def grouped_attention(q, k, v, carrier, rows, cu_q, cu_kv, q_offsets, kv_offsets, scale):
+def grouped_attention(q, k, v, carrier, rows, cu_q, cu_kv, q_offsets, kv_offsets, scale, *, q_splits=None):
     kv_heads = k.size(1)
-    q_heads_per_kv = q.size(1) // kv_heads
-    cfg, plan = adaptive_plan(carrier, rows, q_offsets, kv_offsets, q.device, q_heads_per_kv)
+    if q_splits is None:
+        q_splits = (q.size(1) // kv_heads,) * kv_heads
+    cfg, plan = adaptive_plan(carrier, rows, q_offsets, kv_offsets, q.device, max(q_splits))
     if plan is None:
         raise RuntimeError("Grouped QSA could not construct a valid plan even with four Q rows per group")
 
@@ -209,7 +204,7 @@ def grouped_attention(q, k, v, carrier, rows, cu_q, cu_kv, q_offsets, kv_offsets
     return torch.cat(
         [
             _apply_group(qh, kh, vh, *args)
-            for qh, kh, vh in zip(q.split(q_heads_per_kv, dim=1), k.split(1, dim=1), v.split(1, dim=1), strict=True)
+            for qh, kh, vh in zip(q.split(q_splits, dim=1), k.split(1, dim=1), v.split(1, dim=1), strict=True)
         ],
         dim=1,
     )

@@ -68,7 +68,7 @@ def hydrate_art_micro_batches(
     from relax.backends.fsdp.art import art_update_windows
     from relax.models.diffusion_art import art_scalar_covariance
 
-    if not 0 <= dp_rank < dp_world or int(getattr(args, "micro_batch_size", 1)) != 1:
+    if not 0 <= dp_rank < dp_world or int(args.micro_batch_size) != 1:
         raise ValueError("ART requires a valid DP rank and micro_batch_size=1.")
     if "art_rewards" not in rows or "valid_masks" not in rows:
         raise ValueError("ART requires dedicated raw art_rewards and valid_masks columns.")
@@ -104,7 +104,7 @@ def hydrate_art_micro_batches(
     plans = art_update_windows(
         [group for group, _slot in identities],
         world_size=dp_world,
-        seed=getattr(args, "seed", 42),
+        seed=args.seed,
         rollout_id=rollout_id,
     )
     destinations = {

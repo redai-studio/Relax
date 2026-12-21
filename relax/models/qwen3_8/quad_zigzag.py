@@ -79,7 +79,7 @@ def _mtp_roll(native):
     return roll
 
 
-def install():
+def install(*, ple_enabled: bool = True) -> None:
     """Bind the new partition to the same Python consumers used by the pinned
     recipe."""
     from megatron.bridge.models.qwen_vl.modelling_qwen3_vl import model as bridge
@@ -94,7 +94,7 @@ def install():
 
     # ROCm's 4a4de8657 patch builds PLE windows inline. Remove this guard and the one at installation
     # once all supported Megatron patches provide _input_halo_windows via an upgrade or backport.
-    if os.environ.get("QWEN38_PLE_INPUT_HALO_CP") == "1" and not hasattr(ple, "_input_halo_windows"):
+    if ple_enabled and os.environ.get("QWEN38_PLE_INPUT_HALO_CP") == "1" and not hasattr(ple, "_input_halo_windows"):
         raise RuntimeError("Quad zigzag with PLE input halos requires the current Relax Megatron patch")
 
     if bridge.preprocess_packed_seqs is _preprocess:
@@ -136,5 +136,5 @@ def install():
 
     routes._build_thd_layout_segments = route_segments
     mtp._roll_tensor_packed_seq_zigzag_cp = _mtp_roll(mtp._roll_tensor_packed_seq_zigzag_cp)
-    if hasattr(ple, "_input_halo_windows"):
+    if ple_enabled and hasattr(ple, "_input_halo_windows"):
         ple._input_halo_windows = quad_halo_windows
