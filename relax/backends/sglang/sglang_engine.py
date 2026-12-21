@@ -1305,6 +1305,7 @@ class SGLangEngine(RayActor):
             states
             and all("moe_runner_backend" in state for state in states)
             and layout.get("moe_runner_backend") == "auto"
+            and not layout.get("quantization")
             and layout["is_cuda"]
         ):
             # Unquantized CUDA FusedMoE uses the standard Triton layout for auto.
