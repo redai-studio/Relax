@@ -7,6 +7,9 @@ Use the SFT test.parquet (messages, images, source_id). Each problem receives
 independent seeded samples. Only final <answer> content is scored against the
 reference <answer>, never the reference or generated reasoning. Results retain
 all generations; pass@k uses the unbiased combinatorial estimator.
+
+Scorer v3 keeps explicit lists of options distinct from single choices.
+Use a new output directory for runs scored with v3 instead of resuming v2.
 """
 
 from __future__ import annotations
@@ -32,7 +35,21 @@ SYSTEM_PROMPT = (
     "Solve the problem using the image. Put only the final answer inside <answer>...</answer>. "
     "For multiple-choice questions, give the option letter."
 )
-SCORER_VERSION = "final_answer_rule_v2"
+SCORER_VERSION = "final_answer_rule_v3"
+
+# Capture the entire label so that AB cannot be mistaken for A. Allow a
+# Chinese suffix such as 项, which would not match a Unicode word boundary.
+_CHOICE_PREFIX = r"(?:(?i:\b(?:option|choice|answer)\s*(?:is\s+)?(?:option\s+)?)|(?:选项|答案)(?:是|为)?\s*)"
+_CHOICE_LABEL = r"[(（]?([A-Z]+)(?![A-Za-z0-9_])"
+_CHOICE = re.compile(rf"(?:{_CHOICE_PREFIX}|^(?=[A-Z](?:[.:]\s|$))){_CHOICE_LABEL}")
+_CHOICE_SEPARATOR = r"(?:\s*(?:[、,，/;&+；和与及]|或[者是]?|以及)\s*|\s+(?:(?i:and|or)\s+)?)"
+
+# Distinguish a second label in "A. B." from the article in "B. A red car".
+_CHOICE_LIST = re.compile(
+    rf"(?:^|{_CHOICE_PREFIX}){_CHOICE_LABEL}[)）]?项?"
+    r"(?:[.:]\s+[A-Z](?=[.:)]|$)"
+    rf"|{_CHOICE_SEPARATOR}{_CHOICE_PREFIX}?{_CHOICE_LABEL})"
+)
 
 
 def extract_answer(text: str) -> str | None:
@@ -43,17 +60,21 @@ def extract_answer(text: str) -> str | None:
     return answer or None
 
 
+def _single_choice(text: str) -> str | None:
+    labels = set(_CHOICE.findall(text))
+    if len(labels) != 1:
+        return None
+    label = labels.pop()
+    return label if len(label) == 1 and not _CHOICE_LIST.search(text) else None
+
+
 def canonical_answer(text: str) -> tuple[str, str]:
     """Normalize explicit choices and complete math; keep prose/multi-value
     answers intact."""
     text = " ".join(text.strip().split())
-    choices = re.findall(r"(?:option|choice|answer)\s*(?:is\s+)?(?:option\s+)?\(?([A-Z])\b", text)
-    choices += re.findall(r"(?:选项|答案)(?:是|为)?\s*([A-Z])", text)
-    if len(set(choices)) == 1:
-        return "letter", choices[0]
-    leading = re.match(r"^([A-Z])(?:[.:]\s|$)", text)
-    if leading:
-        return "letter", leading[1]
+    choice = _single_choice(text)
+    if choice is not None:
+        return "letter", choice
     text = re.sub(r"^(?:Therefore,?\s*)?(?:So\s+)?(?:the\s+)?(?:correct\s+)?answer\s+is\s+", "", text, flags=re.I)
     text = text.rstrip(".")
     text = text.replace("\\\\", "\\")
