@@ -77,15 +77,13 @@ jobs:
           CI_IMAGE: ${{ steps.image.outputs.image-id }}
           CI_DEVICES: ${{ steps.devices.outputs.devices }}
           NUM_GPUS: ${{ matrix.gpus }}
-          JIT_CACHE_REPO_ID: ${{ github.event.pull_request.head.repo.id || github.repository_id }}
           UV_CACHE_DIR: /uv-cache
           UV_LINK_MODE: copy
           ARTIFACT_DIR: ${{ runner.temp }}/${{ env.ARTIFACT_NAME }}
         run: |
           set -euo pipefail
           HOST_UV_CACHE_DIR="$HOME/.cache/uv"
-          # Keep compiled kernels from different forks in separate directories.
-          HOST_JIT_CACHE_DIR="$HOME/.cache/jit-integration/$JIT_CACHE_REPO_ID"
+          HOST_JIT_CACHE_DIR="$HOME/.cache/jit"
           mkdir -p "$HOST_UV_CACHE_DIR" "$HOST_JIT_CACHE_DIR" "$ARTIFACT_DIR"
 
           # Each runner provisions the cases' model and dataset files in ~/model and ~/data.
