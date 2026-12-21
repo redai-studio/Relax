@@ -163,7 +163,6 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         self.tokenizer = AutoTokenizer.from_pretrained(args.hf_checkpoint, trust_remote_code=True)
 
         self.turbo = build_turbo_model(args, turbo_config, self.hf_config)
-        self._training_options = training_options(self.turbo)
 
         # Rollout routing replay: SGLang records MoE top-k ids during rollout,
         # and the replay-aware FP32 router reuses them in every training
@@ -190,9 +189,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             if mtp_depth > 0
             else None
         )
-        if self._training_options.hf_checkpointing and hasattr(self.turbo.model, "gradient_checkpointing_enable"):
-            self.turbo.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-        self.turbo.train()
+        self._prepare_model_for_training()
         self._phase_offload = (
             args.offload_train and not is_sft_mode(args) and not turbo_config.distributed.fsdp_plan.cpu_offload
         )
@@ -266,6 +263,12 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         # Start inter-step train_wait; _train_actor brackets full-step train and compute-only actor_train.
         Timer().start("train_wait")
         return resumed_rollout_id
+
+    def _prepare_model_for_training(self) -> None:
+        self._training_options = training_options(self.turbo)
+        if self._training_options.hf_checkpointing and hasattr(self.turbo.model, "gradient_checkpointing_enable"):
+            self.turbo.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        self.turbo.train()
 
     def _init_optimizer(self, args: Namespace, turbo_config) -> None:
         """Initialize the optimizer and its learning-rate schedule."""
@@ -467,6 +470,10 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             )
             if self._training_options.post_process:
                 post_process_rollout_data(self.args, rollout_data)
+            else:
+                # Debug samples bypass the queue's tensor conversion. Keep ragged rows on CPU.
+                for key, dtype in (("tokens", torch.long), ("loss_masks", torch.int)):
+                    rollout_data[key] = [torch.as_tensor(row, dtype=dtype, device="cpu") for row in rollout_data[key]]
             self._train_actor(rollout_id, rollout_data)
             return
 

@@ -14,6 +14,7 @@ from torch.nn import functional as F
 
 from relax.backends.fsdp_turbo import model_utils as mu
 from relax.backends.fsdp_turbo.performance_config import PerformanceConfig
+from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_dp_size
 
 
 def test_kimi_performance_options() -> None:
@@ -21,6 +22,16 @@ def test_kimi_performance_options() -> None:
     assert PerformanceConfig.from_dict({"kimi_pairwise_fsdp": True}).kimi_pairwise_fsdp
     with pytest.raises(ValueError, match="nonnegative"):
         PerformanceConfig.from_dict({"kimi_offload_expert_layers": -1})
+
+
+def test_cp_replicas_share_input_batches():
+    # Expert sharding changes weight placement, not the number of independent samples.
+    plan = dict(fully_shard_parallel_size=16, expert_parallel_size=8, expert_fully_shard_parallel_size=2)
+    args = SimpleNamespace(resource={"actor": [1, 16]}, turbo_config=json.dumps({"distributed": plan}))
+    assert get_turbo_dp_size(args) == 16
+    plan["ulysses_parallel_size"] = 4
+    args.turbo_config = json.dumps({"distributed": plan})
+    assert get_turbo_dp_size(args) == 4
 
 
 def test_partial_offload_selects_last_moe_layers_only() -> None:

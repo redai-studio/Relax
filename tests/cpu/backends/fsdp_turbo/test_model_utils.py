@@ -199,10 +199,7 @@ def test_model_training_options() -> None:
     turbo.model.visual = torch.nn.Linear(2, 2)
     assert training_options(turbo).requires_visual_alignment
     turbo.model.visual.requires_grad_(False)
-    legacy = training_options(turbo)
-    assert not legacy.requires_visual_alignment and legacy.post_process and legacy.hf_checkpointing
+    assert not training_options(turbo).requires_visual_alignment
     turbo.model._relax_kimi_sft = True
     turbo.config = SimpleNamespace(optimizer=SimpleNamespace(optimizer_type="AdamW"))
-    kimi = training_options(turbo)
-    assert kimi.requires_visual_alignment and not kimi.post_process and not kimi.hf_checkpointing
-    assert not kimi.configured_swap
+    assert training_options(turbo).requires_visual_alignment

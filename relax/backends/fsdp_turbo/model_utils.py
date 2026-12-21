@@ -2873,7 +2873,7 @@ def _build_kimi_k31_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> t
     if cp > 1 and (config.model.dsa_implementation != "ascendc" or parallel.cp_plan.ulysses_function_patches):
         raise ValueError("Kimi Ulysses requires AscendC DSA and an empty ulysses_function_patches list")
     options = config.model
-    if options.skip_weight_load or getattr(options, "mtp_num_layers", 0):
+    if options.skip_weight_load or options.mtp_num_layers:
         raise ValueError("Kimi SFT requires pretrained weights and MTP disabled")
 
     efsdp = parallel.expert_fully_shard_parallel_size

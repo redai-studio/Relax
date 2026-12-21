@@ -189,7 +189,7 @@ def test_actor_optimizer_factory(monkeypatch, kind, kimi) -> None:
         dram_pool=object(),
         relax_performance=SimpleNamespace(adamw_fused=kimi or kind == "AdamW", adamw_foreach=None),
     )
-    shell._training_options = actor.training_options(turbo)
+    shell._prepare_model_for_training()
     shell._init_optimizer(shell.args, config)
     if kimi:
         create_optimizer.assert_called_once_with(turbo, config=optimizer, ep_size=64, dram_pool=config.dram_pool)
@@ -207,3 +207,49 @@ def test_actor_optimizer_factory(monkeypatch, kind, kimi) -> None:
     factories.SchedulerFactory.create.assert_called_once_with(
         "CosineAnnealingLR", shell.optimizer, T_max=1000, eta_min=optimizer.min_lr
     )
+
+
+def _training_shell(kimi):
+    shell = _shell(debug_train_only=True, offload_rollout=False, global_batch_size=2)
+    shell._dp_size, shell._dp_rank = 1, 0
+    shell.turbo = torch.nn.Module()
+    shell.turbo.model = torch.nn.Module()
+    shell.turbo.model.gradient_checkpointing_enable = MagicMock()
+    if kimi:
+        shell.turbo.model._relax_kimi_sft = True
+    shell.turbo.config = SimpleNamespace(optimizer=SimpleNamespace(optimizer_type="AdamW"))
+    shell._prepare_model_for_training()
+    return shell
+
+
+@pytest.mark.parametrize("kimi", [False, True])
+def test_actor_checkpointing_and_queue_input_placement(monkeypatch, kimi):
+    shell = _training_shell(kimi)
+    enable = shell.turbo.model.gradient_checkpointing_enable
+    if kimi:
+        enable.assert_not_called()
+    else:
+        enable.assert_called_once_with(gradient_checkpointing_kwargs={"use_reentrant": False})
+
+    shell.data_system_client = object()
+    shell._same_data_group = None
+    fetch = MagicMock(return_value=({"tokens": []}, None))
+    monkeypatch.setattr(actor, "get_data_from_transfer_queue", fetch)
+    monkeypatch.setattr(actor.dist, "all_reduce", lambda *args, **kwargs: None)
+    shell._fetch_batch_with_agreement("sft", "train", ["tokens"], 2, 0)
+    assert fetch.call_args.kwargs["post_process"] is (not kimi)
+
+
+def test_debug_sft_keeps_ragged_inputs_on_cpu(monkeypatch):
+    from relax.backends.fsdp_turbo.model_utils import _pad_batch, sft_step_supervised_tokens
+
+    shell = _training_shell(kimi=True)
+    batch = {"tokens": [[4, 5, 6], [7, 8]], "loss_masks": [[0, 1, 1], [0, 1]], "total_lengths": [3, 2]}
+    monkeypatch.setattr(actor, "get_debug_data", lambda *a, **kw: batch)
+    shell._train_actor = MagicMock()
+    shell.train(0)
+    data = shell._train_actor.call_args.args[1]
+    assert sft_step_supervised_tokens(data) == 3
+    ids, _ = _pad_batch(data["tokens"], torch.device("cpu"))
+    torch.testing.assert_close(ids, torch.tensor([[4, 5, 6], [7, 8, 0]]))
+    assert all(t.device.type == "cpu" for key in ("tokens", "loss_masks") for t in data[key])

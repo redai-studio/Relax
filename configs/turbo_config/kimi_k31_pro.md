@@ -4,6 +4,10 @@ The [Kimi K3.1 Pro configuration](kimi_k31_pro.yaml) trains all 93 layers on 64 
 
 ## Prepare the backend
 
+Before running either setup path, use a Relax checkout that includes [PR #1114](https://github.com/redai-studio/Relax/pull/1114). It provides the Kimi Docker build option and `docker/npu_patch/fsdp_turbo/kimi_k31_pro.patch`. Until it lands, use the [PR #1114 source tree](https://github.com/Michael-Salon/Relax/tree/2f16f16e444bfae9b0cf85f4304814b7a1830e6c) for the setup commands below. Run training from the Relax checkout with Kimi SFT support.
+
+If your SGLang build leaves `sglang_attn_dp_size` unset, include [PR #1113](https://github.com/redai-studio/Relax/pull/1113) in the training checkout to handle that default during argument parsing.
+
 Build the Kimi variant of the [Torch 2.13 / CANN 9.2 image](../../docker/Dockerfile.npu_turbo). It sets `FSDPTURBO_ROOT` to the patched installation. The default build keeps the Qwen revision.
 
 ```bash
@@ -23,7 +27,7 @@ The patch uses the image's FLA package, defers private FSDP imports and runs 96-
 
 ## Full-depth SFT on 64 hosts
 
-Launch the [512-card launcher](../../scripts/training/sft/run-kimi-k3.1-pro-sft-fsdp-turbo-512xnpu.sh) once on the Ray head. Initialize CANN on every host before starting Ray. Check that Python can import `cann_ops_transformer` and `cann_ops_nn`. Configure the HCCL and Gloo network interfaces for the cluster.
+Run the [512-card launcher](../../scripts/training/sft/run-kimi-k3.1-pro-sft-fsdp-turbo-512xnpu.sh) once on the Ray head. Initialize CANN on every host before starting Ray. Check that Python can import `cann_ops_transformer` and `cann_ops_nn`. Configure the HCCL and Gloo network interfaces for the cluster.
 
 Set `MASTER_ADDR` to the Ray head IP. Mount the source trees, checkpoint and data at identical absolute paths on all workers.
 
