@@ -680,7 +680,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             self.optimizer.zero_grad()
             metrics["grad_norm"] = grad_norm_value
             metrics["optimizer_step_skipped"] = float(not bool(finite.item()))
-        swap_manager = getattr(self.turbo, "swap_manager", None)
+        swap_manager = getattr(getattr(self, "turbo", None), "swap_manager", None)
         if swap_manager is not None:
             swap_manager.step_end()
         metrics["lr"] = float(self.optimizer.param_groups[0]["lr"])
