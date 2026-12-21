@@ -231,17 +231,25 @@ class TestGCTerminalRequests:
 class TestCheckAndHandleEvictions:
     @pytest.mark.parametrize("autoscaler", [False, True])
     def test_sigterm_blocks_sync_until_monitor_removes_replica(self, patch_ray_get, autoscaler):
+        from relax.utils.health_monitor import RolloutHealthMonitor
+
         engine = make_mock_engine(evicted=True)
         group = make_engine_group(engines=[engine], is_scaled_out=True)
         group.pg = (MagicMock(), [], [])
         group.args._relax_elastic_rollout_enabled = autoscaler
         server = make_rollout_server(engine_groups=[group])
         manager = create_test_manager(args=group.args, servers={"default": server})
+        group.args.rollout_health_check_first_wait = 0
+        group.args.rollout_health_check_max_consecutive_failures = 1
+        monitor = RolloutHealthMonitor(group, group.args)
+        manager._health_monitors.append(monitor)
 
         with patch("ray.wait", side_effect=lambda refs, **kwargs: (refs, [])):
             assert not manager.set_weight_updating(True)
         assert group.lifecycle_status is EngineGroupLifecycle.DRAINING
         assert not manager._is_weight_updating
+        engine.health_generate.remote.side_effect = ConnectionError()
+        monitor._run_health_checks()
         engine.shutdown.remote.assert_not_called()
 
         # No more replies from this worker. The first signal must survive the caller's retry.
@@ -250,6 +258,59 @@ class TestCheckAndHandleEvictions:
             manager._check_and_handle_evictions()
         engine.shutdown.remote.assert_called_once()
         assert manager.set_weight_updating(True)
+
+    @pytest.mark.parametrize("autoscaler", [False, True])
+    def test_eviction_during_health_monitor_shutdown(self, patch_ray_get, autoscaler):
+        from ray.exceptions import ActorDiedError
+
+        from relax.distributed.ray import rollout
+
+        engine = make_mock_engine(evicted=True)
+        engine._actor_id.hex.return_value = "evicted"
+        group = make_engine_group(engines=[engine], is_scaled_out=True)
+        group.pg = (object(), [], [])
+        group.skip_router_registration = True
+        group.args._relax_elastic_rollout_enabled = autoscaler
+        group.args.coordinator_url = "http://coordinator"
+        group.args.rollout_health_check_first_wait = 0
+        group.args.rollout_health_check_max_consecutive_failures = 2
+        group.engine_init_records[0] = rollout._EngineInitRecord(
+            {"url": "http://worker:15000"}, router_cleanup=rollout.RouterWorkerCleanup("evicted")
+        )
+        server = make_rollout_server(engine_groups=[group])
+        manager = create_test_manager(args=group.args, servers={"default": server})
+        monitor = rollout.RolloutHealthMonitor(
+            group, group.args, on_actor_dead=group.cleanup_confirmed_dead_engine if autoscaler else None
+        )
+        manager._health_monitors.append(monitor)
+
+        # The monitor has passed its intentional-removal check but has not yet cleared the slot.
+        def shutdown():
+            manager.set_weight_updating(True)
+            raise ActorDiedError()
+
+        engine.shutdown.remote.side_effect = shutdown
+        engine.health_generate.remote.side_effect = ConnectionError() if autoscaler else ActorDiedError()
+        with patch("ray.wait", side_effect=lambda refs, **kwargs: (refs, [])):
+            if autoscaler:
+                monitor._run_health_checks()
+            monitor._run_health_checks()
+        assert group.all_engines == [None]
+        assert not manager.set_weight_updating(True)
+
+        with (
+            patch.object(rollout, "remove_dead_router_worker", return_value=True) as router,
+            patch.object(rollout.requests, "delete", return_value=MagicMock(status_code=200)) as dcs,
+            patch("ray.util.remove_placement_group") as remove_pg,
+        ):
+            manager._check_and_handle_evictions()
+
+        remove_pg.assert_called_once_with(group.pg[0])
+        assert not group.evicted_replicas
+        assert manager._find_active_scale_request() is None
+        assert manager.set_weight_updating(True)
+        router.assert_called_once()
+        assert dcs.call_args.kwargs["params"]["actor_id"] == "evicted"
 
     def test_weight_sync_does_not_probe_baseline_or_external_engines(self):
         baseline = make_engine_group(engines=[make_mock_engine()])
