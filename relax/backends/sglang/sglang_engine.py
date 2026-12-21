@@ -1,5 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+from __future__ import annotations
+
 import copy
 import dataclasses
 import functools
@@ -498,6 +500,10 @@ def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, refere
     - this HTTP server process: memory history exposes a dump route
       (``POST /relax_dump_memory_snapshot``).
     """
+    # Some NPU stacks set a forkserver context while importing torch_npu.
+    # SGLang's scheduler children rely on spawn semantics; pin the method in
+    # this launcher process before SGLang starts them.
+    multiprocessing.set_start_method("spawn", force=True)
     from sglang.srt.entrypoints.http_server import launch_server
     from sglang.srt.utils import kill_itself_when_parent_died
 
@@ -606,9 +612,16 @@ def launch_server_process(server_args: ServerArgs, *, reference_publication: boo
     if server_args.node_rank != 0:
         return p
 
+    # ServerArgs leaves ``admin_api_key`` unresolved until ``resolve_once``;
+    # SGLang resolves a missing explicit key from ``SGLANG_ADMIN_API_KEY``.
+    # The health flush is an ADMIN_OPTIONAL endpoint, so use the same effective
+    # admin key here instead of sending a bare/invalid bearer token.
+    api_key = (
+        getattr(server_args, "admin_api_key", None) or os.environ.get("SGLANG_ADMIN_API_KEY") or server_args.api_key
+    )
     _wait_server_healthy(
         base_url=server_args.url(),
-        api_key=getattr(server_args, "admin_api_key", None) or server_args.api_key,
+        api_key=api_key,
         is_process_alive=lambda: p.is_alive(),
     )
 
@@ -627,10 +640,9 @@ def _wait_server_healthy(base_url, api_key, is_process_alive, timeout=None):
             limit (backward-compatible default).  A ``TimeoutError`` is
             raised when the deadline is exceeded.
     """
-    headers = {
-        "Content-Type": "application/json; charset=utf-8",
-        "Authorization": f"Bearer {api_key}",
-    }
+    headers = {"Content-Type": "application/json; charset=utf-8"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     # Per-request timeout for individual HTTP calls so that a single
     # ``requests.get`` does not block indefinitely on a black-holed host.
     _REQUEST_TIMEOUT = 10  # seconds (connect + read)
@@ -1073,6 +1085,7 @@ class SGLangEngine(RayActor):
             warm_hf_checkpoint_page_cache(server_args_dict.get("model_path"))
 
         server_args_dict = {**server_args_dict, "host": server_args_dict["host"].strip("[]")}
+
         server_args = ServerArgs(**server_args_dict)
         self._router_bootstrap_port = (
             server_args.disaggregation_bootstrap_port if self.worker_type == "prefill" else None

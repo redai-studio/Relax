@@ -2,6 +2,7 @@
 
 import asyncio
 import gzip
+import inspect
 import json
 import os
 import shutil
@@ -81,24 +82,28 @@ def _should_profile_train_rank(args) -> bool:
     return _profile_this_rank() and torch.distributed.get_rank(group=torch.distributed.group.WORLD) in ranks
 
 
+def start_train_memory_profiler(args):
+    """Start process-wide recording only for selected training ranks."""
+    if not (
+        args.record_memory_history and "train_overall" in args.profile_target and _should_profile_train_rank(args)
+    ):
+        return None
+    recorder = _BaseMemoryProfiler.create(args)
+    recorder.start()
+    logger.info(f"Memory profiler for overall training is enabled, dump dir: {args.memory_snapshot_dir}")
+    return recorder
+
+
 class TrainProfiler:
     def __init__(self, args):
         self.args = args
         self._torch_profiler_overall = None
-        self._memory_profiler_overall = None
 
         if args.use_pytorch_profiler and ("train_overall" in args.profile_target) and _should_profile_train_rank(args):
             self._torch_profiler_overall = _create_torch_profiler(args, name="train_overall")
             logger.info(f"PyTorch profiler for overall training is enabled, dump dir: {_get_train_trace_dir(args)}")
 
-        if (
-            args.record_memory_history
-            and ("train_overall" in args.profile_target)
-            and _should_profile_train_rank(args)
-        ):
-            self._memory_profiler_overall = _BaseMemoryProfiler.create(args)
-            self._memory_profiler_overall.start()
-            logger.info(f"Memory profiler for overall training is enabled, dump dir: {args.memory_snapshot_dir}")
+        self._memory_profiler_overall = start_train_memory_profiler(args)
 
     def on_init_end(self):
         if self._torch_profiler_overall is not None:
@@ -165,7 +170,15 @@ def _get_train_trace_dir(args):
 def _create_train_trace_handler(trace_dir: str, worker_name: str) -> Callable[[torch.profiler.profile], None]:
     compression = Envs.RELAX_PROFILE_GZIP_LEVEL
     if compression is None:
-        return torch.profiler.tensorboard_trace_handler(trace_dir, worker_name=worker_name, use_gzip=True)
+        handler = torch.profiler.tensorboard_trace_handler
+        try:
+            params = inspect.signature(handler).parameters
+        except (TypeError, ValueError):
+            params = {}
+        kwargs = {"worker_name": worker_name}
+        if not params or "use_gzip" in params:
+            kwargs["use_gzip"] = True
+        return handler(trace_dir, **kwargs)
     level = int(compression)
     if not 0 <= level <= 9:
         raise ValueError("RELAX_PROFILE_GZIP_LEVEL must be an integer from 0 through 9")
@@ -233,7 +246,11 @@ def _create_torch_profiler(args, name):
             "with_flops": args.profile_with_flops,
         },
     }
-    profiler.preset_metadata_json("relax", json.dumps(metadata))
+    metadata_json = json.dumps(metadata)
+    if hasattr(profiler, "preset_metadata_json"):
+        profiler.preset_metadata_json("relax", metadata_json)
+    else:
+        profiler.add_metadata_json("relax", metadata_json)
     return profiler
 
 
@@ -285,9 +302,15 @@ class _BaseMemoryProfiler:
     def stop(self):
         raise NotImplementedError
 
+    def close(self):
+        """Release an unfinished recording without requesting a snapshot."""
+        self.stop()
+
 
 class _TorchMemoryProfiler(_BaseMemoryProfiler):
     def start(self):
+        self._active = False
+        self._dumped = False
         logger.info("Attach OOM dump memory history.")
 
         # Memory snapshot APIs are currently CUDA-specific.
@@ -306,13 +329,23 @@ class _TorchMemoryProfiler(_BaseMemoryProfiler):
             stacks="all",
         )
 
+        self._active = True
+
         def oom_observer(device, alloc, device_alloc, device_free):
+            # CUDA keeps observers registered after this recording ends.
+            if not self._active or self._dumped:
+                return
             path = self._dump_path()
             logger.info(
                 f"Observe OOM, will dump snapshot to {path}. ({device=} {alloc=} {device_alloc=} {device_free=}; stacktrace is as follows)"
             )
             traceback.print_stack()
-            device_mod.memory._dump_snapshot(path)
+            try:
+                device_mod.memory._dump_snapshot(path)
+            except Exception:
+                logger.warning("OOM snapshot failed; will retry on stop", exc_info=True)
+                return
+            self._dumped = True
             print_memory("when oom")
 
         # The attach call initializes the CUDA runtime and raises on hosts without a usable
@@ -328,16 +361,22 @@ class _TorchMemoryProfiler(_BaseMemoryProfiler):
             torch._C._cuda_attach_out_of_memory_observer(oom_observer)
 
     def stop(self):
-        path = self._dump_path()
-        logger.info(f"Dump memory snapshot to: {path}")
-        device_mod = device_utils.get_torch_device_module()
-        if not hasattr(device_mod, "memory"):
-            logger.warning(
-                f"Memory snapshot profiling is not supported on {device_utils.get_device_name()} backend, skipping."
-            )
+        if not self._active:
             return
-        device_mod.memory._dump_snapshot(path)
-        device_mod.memory._record_memory_history(enabled=None)
+        self._active = False
+        memory = device_utils.get_torch_device_module().memory
+        try:
+            if not self._dumped:
+                path = self._dump_path()
+                logger.info(f"Dump memory snapshot to: {path}")
+                memory._dump_snapshot(path)
+        finally:
+            memory._record_memory_history(enabled=None)
+
+    def close(self):
+        if self._active:
+            self._active = False
+            device_utils.get_torch_device_module().memory._record_memory_history(enabled=None)
 
 
 class _MemrayMemoryProfiler(_BaseMemoryProfiler):
@@ -472,10 +511,11 @@ async def start_sglang_profile(args, rollout_id: int) -> None:
         f"Starting SGLang profiling on {len(urls)} engines for rollout step {rollout_id}, "
         f"output_dir={step_dir}, num_steps={num_steps}"
     )
+    headers = get_engine_admin_headers(args)
     tasks = []
     for i, url in enumerate(urls):
         payload = {**base_payload, "profile_prefix": f"engine{i}"}
-        tasks.append(post(f"{url}/start_profile", payload, headers=get_engine_admin_headers(args)))
+        tasks.append(post(f"{url}/start_profile", payload, headers=headers))
     results = await asyncio.gather(*tasks, return_exceptions=True)
     for url, result in zip(urls, results, strict=False):
         if isinstance(result, BaseException):
@@ -499,7 +539,8 @@ async def stop_sglang_profile(args, rollout_id: int) -> None:
 
     urls = await _get_sglang_worker_urls(args)
     logger.info(f"Stopping SGLang profiling on {len(urls)} engines for rollout step {rollout_id}")
-    tasks = [post(f"{url}/stop_profile", {}, headers=get_engine_admin_headers(args)) for url in urls]
+    headers = get_engine_admin_headers(args)
+    tasks = [post(f"{url}/stop_profile", {}, headers=headers) for url in urls]
     results = await asyncio.gather(*tasks, return_exceptions=True)
     for url, result in zip(urls, results, strict=False):
         if isinstance(result, BaseException):

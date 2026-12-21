@@ -1,10 +1,8 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 """Admin credentials for SGLang management endpoints.
 
-Versioned HiCache and Turbo engines read their key from different environment
-variables and apply different policies. Only the private-file read, the
-Authorization header and the Turbo selection used by generic control-plane
-callers live here; each entry keeps its own policy.
+Managed engines and control clients share a job key. Turbo can supply it from a
+private file. Versioned HiCache applies its own endpoint policy.
 """
 
 from __future__ import annotations

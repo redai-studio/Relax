@@ -52,8 +52,10 @@ from relax.utils.async_utils import finish_before_cancellation
 from relax.utils.http_utils import (
     get,
     init_http_client,
+    is_abort_acknowledged,
     is_expected_sglang_499,
     is_router_no_available_workers,
+    is_router_upstream_failure,
     post,
     router_routing_policies,
     router_uses_pd_disaggregation,
@@ -569,17 +571,6 @@ def _is_duplicate_request(error: httpx.HTTPStatusError, wire_id: str) -> bool:
     return isinstance(detail, dict) and detail.get("message") == f"Duplicate request ID detected: {wire_id}"
 
 
-def _is_router_upstream_failure(error: httpx.HTTPStatusError) -> bool:
-    if error.response.status_code != 500:
-        return False
-    try:
-        body = error.response.json()
-    except ValueError:
-        return False
-    detail = body.get("error") if isinstance(body, dict) else None
-    return isinstance(detail, dict) and detail.get("code") == "call_upstream_request_error"
-
-
 @dataclass
 class _BackendAttempt:
     wire_id: str
@@ -738,7 +729,7 @@ class SGLangBackendAdapter:
                         request=error.request,
                         response=error.response,
                     ) from error
-                elif _is_router_upstream_failure(error) and not router_uses_pd_disaggregation(self._args):
+                elif is_router_upstream_failure(error) and not router_uses_pd_disaggregation(self._args):
                     upstream_failure = error
                 raise
 
@@ -989,12 +980,7 @@ class SGLangBackendAdapter:
             if url in control_headers:
                 kwargs["headers"] = control_headers[url]
             reply = await post(f"{url}/abort_request", {"rid": attempt.wire_id}, **kwargs)
-            # Native SGLang returns an empty 200. Some workers return an explicit acknowledgment.
-            if (
-                attempt.require_abort_ack
-                and reply not in ("", {})
-                and not (isinstance(reply, dict) and reply.get("success") is True and not reply.get("error"))
-            ):
+            if attempt.require_abort_ack and not is_abort_acknowledged(reply):
                 raise RuntimeError(f"SGLang worker {url} did not acknowledge the abort for {attempt.wire_id}")
             if final:
                 targets.discard(url)
