@@ -172,6 +172,13 @@ class FSDPTurboTrainRayActor(TrainRayActor):
 
             self._routing_replay = install_router_replay(self.turbo, args)
 
+        if getattr(args, "use_rollout_entropy", False):
+            # RL entropy metric: bind the chunked LM head to stash per-token
+            # policy entropy while the GRPO loss forwards run.
+            from .model_utils import install_entropy_head_capture
+
+            install_entropy_head_capture(self.turbo.model)
+
         # MTP (Qwen3.8/qwen4_exp multi-token prediction): scaling applied to
         # the MTP loss stashed by the patched forward; None disables it.
         mtp_depth = int(getattr(turbo_config.model, "mtp_num_layers", 0) or 0)
@@ -874,7 +881,15 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                     # them unscaled so the ratio and the n >= 2 check stay valid.
                     metrics[key] += value
                 else:
-                    weight = 1.0 if key == "pg_loss" else len(microbatch) / mean_step_samples
+                    if key == "pg_loss" or (
+                        key == "entropy_loss" and (token_global or self.args.calculate_per_token_loss)
+                    ):
+                        # Per-token aggregates already carry their share of the
+                        # global token count; sample-mean metrics are weighted
+                        # by this microbatch's sample share instead.
+                        weight = 1.0
+                    else:
+                        weight = len(microbatch) / mean_step_samples
                     metrics[key] += value * weight
         # Global max keys and the max-over-microbatches p99 keys use MAX; the
         # rest are sums scaled by metric_scale and averaged over the data group.

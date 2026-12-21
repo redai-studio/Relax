@@ -15,6 +15,7 @@ import re
 import types
 from argparse import Namespace
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
@@ -145,6 +146,103 @@ def _cp_shard_targets(targets: torch.Tensor, group, local_positions: int) -> tor
     return split_tensor_to_group(targets, group, dim=1)
 
 
+# Active only around RL loss forwards that request the entropy metric
+# (--use-rollout-entropy); the LM-head wrapper below captures into it.
+_entropy_capture: ContextVar[dict | None] = ContextVar("relax_token_entropy_capture", default=None)
+
+_ENTROPY_CHUNK_ROWS = 256  # bounded [rows, vocab] fp32 temporaries per entropy chunk
+
+
+def _logits_entropy(logits: torch.Tensor) -> torch.Tensor:
+    """Row entropy (nats) of fp32 logits: ``logZ - sum_v p_v * logit_v``."""
+    log_z = torch.logsumexp(logits, dim=-1)
+    probs = (logits - log_z.unsqueeze(-1)).exp()
+    return log_z - (probs * logits).sum(dim=-1)
+
+
+def _flat_logits_entropy(flat_logits: torch.Tensor, flat_targets: torch.Tensor, temperature: float) -> torch.Tensor:
+    """Per-row entropy over supervised rows, zero elsewhere (monitoring
+    only)."""
+    supervised = flat_targets.ne(-100).nonzero().squeeze(-1)
+    entropy = torch.zeros(flat_targets.numel(), dtype=torch.float32, device=flat_logits.device)
+    with torch.no_grad():
+        for start in range(0, supervised.numel(), _ENTROPY_CHUNK_ROWS):
+            selected = supervised[start : start + _ENTROPY_CHUNK_ROWS]
+            logits = flat_logits[selected].float()
+            if temperature != 1.0:
+                logits = logits / temperature
+            entropy[selected] = _logits_entropy(logits)
+    return entropy
+
+
+def _chunk_position_entropy(
+    head_forward: Callable[..., torch.Tensor],
+    hidden_states: torch.Tensor,
+    targets: torch.Tensor,
+    temperature: float = 1.0,
+) -> torch.Tensor:
+    """Per-position policy entropy (nats) via the chunked head's logits mode.
+
+    ``head_forward`` is the *bound* ``head.forward`` saved by
+    ``install_entropy_head_capture``, deliberately not the module itself:
+    calling ``head(...)`` would re-enter ``nn.Module.__call__`` and, with a
+    separately ``fully_shard``-wrapped ``lm_head`` (chunk-loss configs),
+    re-run the FSDP2 pre/post forward hooks per entropy chunk — each chunk
+    would reshard the weight, the next chunk would re-gather it, and ranks
+    with different padded lengths would issue different numbers of
+    collectives, deadlocking the step. The bound call reuses the weight the
+    outer (hook-owned) forward already unsharded.
+
+    A no-grad extra projection over supervised rows only; zeros elsewhere.
+    Shaped like the head's NLL output so response slicing reuses the exact log-
+    prob frames.
+    """
+    flat_hidden = hidden_states[:, : targets.size(1)].reshape(-1, hidden_states.size(-1))
+    flat_targets = targets.reshape(-1)
+    supervised = flat_targets.ne(-100).nonzero().squeeze(-1)
+    entropy = torch.zeros(flat_targets.numel(), dtype=torch.float32, device=flat_hidden.device)
+    with torch.no_grad():
+        for start in range(0, supervised.numel(), _ENTROPY_CHUNK_ROWS):
+            selected = supervised[start : start + _ENTROPY_CHUNK_ROWS]
+            logits = head_forward(flat_hidden[selected]).float()
+            if temperature != 1.0:
+                logits = logits / temperature
+            entropy[selected] = _logits_entropy(logits)
+    return entropy.reshape(targets.shape)
+
+
+def install_entropy_head_capture(model: torch.nn.Module) -> None:
+    """Bind the chunked LM head to also stash per-position token entropy.
+
+    The wrapper fires only while :data:`_entropy_capture` is active (RL loss
+    forwards with ``--use-rollout-entropy``), keeps the first head call's
+    entropy (the main head always runs before the MTP head), and passes the
+    fused NLL output through unchanged. Idempotent per model. A failing entropy
+    computation propagates the original exception and stack — a monitoring
+    metric must not mask the real error (e.g. an OOM) behind a generic one.
+    """
+    head = getattr(model, "lm_head", None)
+    if head is None:
+        logger.warning("use_rollout_entropy: model has no lm_head attribute; entropy metric unavailable")
+        return
+    if getattr(head, "_relax_entropy_capture", False):
+        return
+    original = head.forward
+
+    def forward_with_entropy_capture(hidden_states, *args, **kwargs):
+        output = original(hidden_states, *args, **kwargs)
+        capture = _entropy_capture.get()
+        targets = kwargs.get("targets")
+        if capture is not None and capture.get("entropy") is None and targets is not None:
+            capture["entropy"] = _chunk_position_entropy(
+                original, hidden_states, targets, temperature=float(kwargs.get("temperature", 1.0) or 1.0)
+            )
+        return output
+
+    head.forward = forward_with_entropy_capture
+    head._relax_entropy_capture = True
+
+
 def _forward_token_nll(
     model: torch.nn.Module,
     input_ids: torch.Tensor,
@@ -152,13 +250,17 @@ def _forward_token_nll(
     temperature: float = 1.0,
     *,
     sft_targets: torch.Tensor | None = None,
+    entropy_stash: dict | None = None,
     **model_kwargs,
 ) -> torch.Tensor:
     """Return next-token NLL as fp32 ``[B, T-1]`` using chunked fused CE.
 
     Chunking avoids retaining full ``[positions, vocab]`` fp32 intermediates.
     With Ulysses CP, shift targets on the complete sequence before applying the
-    model's contiguous shard exactly once.
+    model's contiguous shard exactly once. ``entropy_stash`` (RL
+    ``--use-rollout-entropy``) receives the matching per-position policy
+    entropy: computed from the materialized logits here, or captured from the
+    chunked LM head wrapper on the fused path.
     """
     _ensure_mm_token_type_ids(model, input_ids, model_kwargs)
     # Route labels only to MTP; the main head uses the chunked NLL below.
@@ -171,7 +273,18 @@ def _forward_token_nll(
         if labels is not None:
             forward_kwargs["labels"] = labels
             forward_kwargs["mtp_loss_mask"] = mtp_loss_mask
-        return model(input_ids=input_ids, attention_mask=attention_mask, sft_targets=sft_targets, **forward_kwargs)
+        if entropy_stash is None:
+            return model(input_ids=input_ids, attention_mask=attention_mask, sft_targets=sft_targets, **forward_kwargs)
+        capture: dict = {}
+        token = _entropy_capture.set(capture)
+        try:
+            result = model(
+                input_ids=input_ids, attention_mask=attention_mask, sft_targets=sft_targets, **forward_kwargs
+            )
+        finally:
+            _entropy_capture.reset(token)
+        entropy_stash["entropy"] = capture.get("entropy")
+        return result
     # MTP-patched models (Qwen3.8/qwen4_exp) consume the final hidden states
     # in their forward hook; without this the MTP loss silently never runs.
     inner = model if getattr(model, "mtp", None) is not None else getattr(model, "model", model)
@@ -207,6 +320,10 @@ def _forward_token_nll(
             end = min(start + chunk, flat_logits.size(0))
             chunk_nll = _fp32_token_cross_entropy(flat_logits[start:end], flat_targets[start:end], temperature)
             nll[start:end] = chunk_nll.to(torch.float32)
+        if entropy_stash is not None:
+            entropy_stash["entropy"] = _flat_logits_entropy(flat_logits, flat_targets, temperature).reshape(
+                batch_size, -1
+            )
         return nll.reshape(batch_size, -1)
 
     shifted_logits = logits[:, :-1]  # view [B, T-1, V]
@@ -219,6 +336,10 @@ def _forward_token_nll(
         end = min(start + chunk, batch_size * num_positions)
         chunk_nll = _fp32_token_cross_entropy(flat_logits[start:end], flat_targets[start:end], temperature)
         nll[start:end] = chunk_nll.to(torch.float32)
+    if entropy_stash is not None:
+        entropy_stash["entropy"] = _flat_logits_entropy(flat_logits, flat_targets, temperature).reshape(
+            batch_size, num_positions
+        )
     return nll.reshape(batch_size, num_positions)
 
 
@@ -245,11 +366,19 @@ def _forward_token_log_probs(
     model: torch.nn.Module,
     input_ids: torch.Tensor,
     attention_mask: torch.Tensor,
+    *,
+    entropy_stash: dict | None = None,
     **model_kwargs,
 ) -> torch.Tensor:
-    """Per-position log-probs of the NEXT token: ``[B, T-1]`` (fp32)."""
+    """Per-position log-probs of the NEXT token: ``[B, T-1]`` (fp32).
+
+    ``entropy_stash`` mirrors ``_forward_token_nll``: filled with the matching
+    per-position policy entropy when requested (``--use-rollout-entropy``).
+    """
     targets = input_ids[:, 1:] if getattr(model.model, "sft_chunk_rows", 0) else None
-    return -_forward_token_nll(model, input_ids, attention_mask, sft_targets=targets, **model_kwargs)
+    return -_forward_token_nll(
+        model, input_ids, attention_mask, sft_targets=targets, entropy_stash=entropy_stash, **model_kwargs
+    )
 
 
 def _ensure_mm_token_type_ids(model: torch.nn.Module, input_ids: torch.Tensor, mm_kwargs: dict) -> None:
@@ -701,6 +830,13 @@ def grpo_microbatch_loss(
     Accumulate per-sample masked token means over the complete step. The actor
     supplies data-group-averaged sample/token counts for unequal ranks; absent
     overrides, use the complete local batch rather than this microbatch.
+
+    ``--use-rollout-entropy`` reports the per-token policy entropy as the
+    ``entropy_loss`` metric (Megatron parity, monitoring only: the entropy
+    bonus stays unimplemented, ``entropy_coef`` must remain 0). The aggregate
+    follows the loss regime: the per-sample masked mean by default, the
+    global token-weighted mean (same denominator as ``pg_loss``) under
+    ``--calculate-per-token-loss`` / token-global normalization.
     """
     tokens = rollout_data["tokens"]
     total_lengths = rollout_data["total_lengths"]
@@ -725,9 +861,22 @@ def grpo_microbatch_loss(
             rollout_id=rollout_id,
             cp_size=ulysses_size,
         )
+    entropy_stash = {} if getattr(args, "use_rollout_entropy", False) else None
     token_log_probs = _forward_token_log_probs(
-        model, input_ids, attention_mask, temperature=float(args.rollout_temperature)
+        model,
+        input_ids,
+        attention_mask,
+        temperature=float(args.rollout_temperature),
+        entropy_stash=entropy_stash,
     )
+    position_entropy = None
+    if entropy_stash is not None:
+        position_entropy = entropy_stash.get("entropy")
+        if position_entropy is None:
+            raise RuntimeError(
+                "use_rollout_entropy requested but the fused forward produced no token entropy. "
+                "Install the LM-head capture via install_entropy_head_capture."
+            )
 
     train_side_log_probs = rollout_data.get("log_probs")
     rollout_log_probs = rollout_data.get("rollout_log_probs")
@@ -737,6 +886,8 @@ def grpo_microbatch_loss(
     ratio_clipped_frac = 0.0
     pg_losses: list[torch.Tensor] = []
     sampled_nlls: list[torch.Tensor] = []
+    sampled_entropies: list[torch.Tensor] = []
+    sampled_entropy_sums: list[torch.Tensor] = []
     for row, sample_index in enumerate(microbatch):
         total_length = int(total_lengths[sample_index])
         response_length = int(response_lengths[sample_index])
@@ -744,6 +895,11 @@ def grpo_microbatch_loss(
         old_logp = old_log_probs[sample_index].to(device=new_logp.device, dtype=new_logp.dtype)
         adv = advantages[sample_index].to(device=new_logp.device, dtype=torch.float32)
         mask = loss_masks[sample_index].to(device=new_logp.device, dtype=torch.float32)
+
+        if position_entropy is not None:
+            response_entropy = _slice_response_log_probs(position_entropy, row, total_length, response_length)
+            sampled_entropies.append((response_entropy * mask).sum() / mask.sum().clamp(min=1.0))
+            sampled_entropy_sums.append((response_entropy * mask).detach().sum())
 
         if train_side_log_probs is not None:
             train_side.append(train_side_log_probs[sample_index].to(device=new_logp.device, dtype=new_logp.dtype))
@@ -807,6 +963,18 @@ def grpo_microbatch_loss(
         "ratio_clipped_frac": ratio_clipped_frac,
         "sampled_nll": float(torch.stack(sampled_nlls).mean().item()),
     }
+    # Megatron parity for --use-rollout-entropy: the policy entropy joins the
+    # metrics (train/entropy_loss) over the supervised response masks; the
+    # entropy bonus itself stays unimplemented (entropy_coef must be 0).
+    # Under the per-token loss regime the entropy follows the same global
+    # token weighting as pg_loss (sum over supervised response tokens divided
+    # by the step's supervised token count); otherwise it stays the
+    # sample-mean aggregate.
+    if sampled_entropies:
+        if is_token_global or args.calculate_per_token_loss:
+            metrics["entropy_loss"] = float(torch.stack(sampled_entropy_sums).sum().item() / local_total)
+        else:
+            metrics["entropy_loss"] = float(torch.stack(sampled_entropies).mean().item())
     if args.get_mismatch_metrics:
         with torch.no_grad():
             metrics.update(
