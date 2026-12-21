@@ -22,7 +22,7 @@ import torch
 import torch.distributed as dist
 
 from relax.utils import device
-from relax.utils.env import Envs
+from relax.utils.env import Envs, mask_if_sensitive
 from relax.utils.logging_utils import get_logger
 from relax.utils.metrics.metric_utils import compute_rollout_step
 from relax.utils.straggler import megatron_adapter
@@ -95,12 +95,23 @@ def device_synchronize() -> Callable[[], None]:
 
 
 def local_rank_meta() -> RankMeta:
+    index = device.device_module.current_device() if device.is_available() else -1
+    gpu_uuid = ""
+    if index >= 0 and device.get_device_name() == "cuda":
+        try:
+            props = device.device_module.get_device_properties(index)
+            gpu_uuid = str(getattr(props, "uuid", None) or "")
+        except (AttributeError, RuntimeError) as exc:
+            logger.warning("Straggler profiler could not read the GPU UUID: %s", exc)
+    names = (name.strip() for name in Envs.RELAX_STRAGGLER_RANK_META_ENV_VARS.split(","))
     return RankMeta(
         # Indexes the gathered table: the straggler group spans every global rank.
         rank=dist.get_rank(),
         **megatron_adapter.parallel_ranks(),
         host=socket.gethostname(),
-        device=device.device_module.current_device() if device.is_available() else -1,
+        device=index,
+        gpu_uuid=gpu_uuid,
+        envs={name: mask_if_sensitive(name, os.environ[name]) for name in names if name and name in os.environ},
     )
 
 

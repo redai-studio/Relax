@@ -356,6 +356,8 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_STRAGGLER_PERSIST_WINDOWS = EnvProperty("RELAX_STRAGGLER_PERSIST_WINDOWS", int, 3)
     RELAX_STRAGGLER_RECOVER_WINDOWS = EnvProperty("RELAX_STRAGGLER_RECOVER_WINDOWS", int, 2)
     RELAX_STRAGGLER_GATHER_TIMEOUT_S = EnvProperty("RELAX_STRAGGLER_GATHER_TIMEOUT_S", float, 60.0)
+    # Forward only the list of names. Each rank reads the values from its own environment.
+    RELAX_STRAGGLER_RANK_META_ENV_VARS = EnvProperty("RELAX_STRAGGLER_RANK_META_ENV_VARS", str, "", propagate=True)
     # The primary can write sampled steps to files, a custom TraceSink, or both.
     RELAX_STRAGGLER_TRACE_DIR = EnvProperty("RELAX_STRAGGLER_TRACE_DIR", str, "")
     RELAX_STRAGGLER_TRACE_KEEP = EnvProperty("RELAX_STRAGGLER_TRACE_KEEP", int, 50)

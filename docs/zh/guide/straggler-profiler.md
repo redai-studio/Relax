@@ -35,6 +35,7 @@ env_vars:
 | `RELAX_STRAGGLER_GATHER_TIMEOUT_S` | float | 60.0 | 分析器专用 Gloo 组的超时（秒），只决定某个 rank 进程消失时其余 rank 最多等多久。 |
 | `RELAX_STRAGGLER_TRACE_DIR` | str | 空 | 采样步 trace 文件目录。默认使用 `--timeline-dump-dir` 下的 `straggler/`，均未设置时不写文件。 |
 | `RELAX_STRAGGLER_TRACE_SINK_PATH` | str | 空 | `TraceSink` 函数路径，如 `my_plugin.export`。可单独使用，也可与文件同时启用。 |
+| `RELAX_STRAGGLER_RANK_META_ENV_VARS` | str | 空 | 逗号分隔的变量名，如 `POD_NAME,HOST_IP`。只向 Ray 传递名单，每个 rank 初始化时从本进程读取，写入 `RankMeta.envs`。跳过未设置的变量，按 Relax 的敏感名称规则脱敏。请勿指定凭据。 |
 | `RELAX_STRAGGLER_TRACE_KEEP` | int | 50 | 保留最新的多少个 trace 文件。 |
 | `RELAX_STRAGGLER_LEVEL` | int | −1 | 启动级别（见「级别」）。−1 表示配置了 trace 目录或自定义 sink 且不超过 256 个 rank 时为 2，否则为 1。 |
 | `RELAX_STRAGGLER_CONTROL_POLL_S` | float | 5.0 | primary 向 metrics service 查询级别的间隔（秒）。 |
@@ -47,6 +48,8 @@ env_vars:
 默认值不会按 rollout 时长自动调整，运行中也不能改：各 rank 必须在同一个 rollout 参加 gather，而各 rank 本地测到的时长可能不同。
 
 开启后，每个 actor 进程启动时打印一行 `Straggler profiler enabled: report_interval=… primary=… level=… control=… trace_dir=… meta=RankMeta(…)`，`trace_dir=-` 表示不写 trace 文件。critic、reference 和 `actor_fwd` 不跑训练步，不做分析。
+
+自定义 `TraceSink` 收到的 `RankMeta.gpu_uuid` 是当前 CUDA 设备的 UUID，无法获取时为空字符串。`RankMeta.envs` 默认是空字典，启动日志不打印其中的内容。
 
 ## 级别
 

@@ -129,6 +129,26 @@ def _use_backend(monkeypatch, backend, available=True):
     monkeypatch.setattr(device, "get_device_name", lambda: "npu")
 
 
+def test_local_rank_meta_captures_only_selected_worker_env_and_current_gpu(monkeypatch):
+    devices = [SimpleNamespace(uuid="gpu-a"), SimpleNamespace(uuid="gpu-b")]
+    _use_backend(monkeypatch, SimpleNamespace(current_device=lambda: 1, get_device_properties=devices.__getitem__))
+    monkeypatch.setattr(integration.device, "get_device_name", lambda: "cuda")
+    monkeypatch.setattr(integration.dist, "get_rank", lambda: 7)
+    monkeypatch.setattr(megatron_adapter, "parallel_ranks", lambda: {"dp": 1, "tp": 0, "pp": 3})
+    monkeypatch.setenv("POD_NAME", "worker-7")
+    monkeypatch.setenv("POD_UID", "unselected")
+    monkeypatch.setenv("TEST_TOKEN", "hidden")
+    monkeypatch.delenv("MISSING_NAME", raising=False)
+    monkeypatch.delenv("RELAX_STRAGGLER_RANK_META_ENV_VARS", raising=False)
+    assert integration.local_rank_meta().envs == {}
+
+    monkeypatch.setenv("RELAX_STRAGGLER_RANK_META_ENV_VARS", " POD_NAME, MISSING_NAME, TEST_TOKEN, POD_NAME, ")
+    rank = integration.local_rank_meta()
+    assert (rank.device, rank.gpu_uuid) == (1, "gpu-b")
+    assert rank.envs == {"POD_NAME": "worker-7", "TEST_TOKEN": "***"}
+    assert "worker-7" not in repr(rank)
+
+
 def test_timing_events_come_from_the_active_accelerator(monkeypatch):
     backend = _FakeBackend()
     _use_backend(monkeypatch, backend)

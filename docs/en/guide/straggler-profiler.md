@@ -35,6 +35,7 @@ Every training rank must see the same values (and the same `--timeline-dump-dir`
 | `RELAX_STRAGGLER_GATHER_TIMEOUT_S` | float | 60.0 | Timeout in seconds of the profiler's dedicated Gloo group; it only bounds how long the other ranks wait once a rank process has disappeared. |
 | `RELAX_STRAGGLER_TRACE_DIR` | str | empty | Trace file directory. Defaults to `straggler/` under `--timeline-dump-dir`. Without either, no files are written. |
 | `RELAX_STRAGGLER_TRACE_SINK_PATH` | str | empty | Dotted path to a `TraceSink` function, e.g. `my_plugin.export`. Works with or without file output. |
+| `RELAX_STRAGGLER_RANK_META_ENV_VARS` | str | empty | Comma-separated names such as `POD_NAME,HOST_IP`. Ray receives only the list. At startup each rank reads its own environment into `RankMeta.envs`, skips unset names and masks sensitive values using Relax's name rules. Do not include credentials. |
 | `RELAX_STRAGGLER_TRACE_KEEP` | int | 50 | Number of newest trace files to keep. |
 | `RELAX_STRAGGLER_LEVEL` | int | −1 | Start level (see *Levels*). At −1, a trace directory or custom sink enables level 2 for up to 256 ranks. Otherwise the default is 1. |
 | `RELAX_STRAGGLER_CONTROL_POLL_S` | float | 5.0 | How often, in seconds, the primary rank asks the metrics service for a level. |
@@ -47,6 +48,8 @@ Every training rank must see the same values (and the same `--timeline-dump-dir`
 The default does not follow the rollout length and the value cannot change while training runs: every rank must join the gather at the same rollout, and the lengths the ranks measure may differ.
 
 Each actor process logs `Straggler profiler enabled: report_interval=… primary=… level=… control=… trace_dir=… meta=RankMeta(…)` at start-up; `trace_dir=-` means no trace files are written. Critic, reference and `actor_fwd` actors run no training steps and are not profiled.
+
+Custom trace sinks receive the current CUDA device UUID in `RankMeta.gpu_uuid`, or an empty string if unavailable. `RankMeta.envs` defaults to an empty dictionary. The startup log omits its contents.
 
 ## Levels
 

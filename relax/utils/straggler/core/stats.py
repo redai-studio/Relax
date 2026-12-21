@@ -164,6 +164,8 @@ class RankMeta:
     device: int = -1
     # The rank that logs metrics and receives the sampled-step traces.
     primary: bool = False
+    gpu_uuid: str = ""
+    envs: dict[str, str] = field(default_factory=dict, repr=False, hash=False)
 
     @property
     def tag(self) -> str:
