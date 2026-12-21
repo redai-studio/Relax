@@ -82,7 +82,6 @@ def test_messages_remove_reference_and_replace_image_marker() -> None:
         ("<answer>答案是（A）（B）</answer>", "答案是（A）（C）", False),
         ("<answer>Option A and/or B</answer>", "A", False),
         ("<answer>Option A or B because both work</answer>", "A", False),
-        ("<answer>Answer: A or Option B</answer>", "B", False),
         ("<answer>B</answer>", "答案：A 或选项B", False),
         ("<answer>A. B.</answer>", "A", False),
         ("<answer>A. B, C</answer>", "A", False),
@@ -101,6 +100,53 @@ def test_messages_remove_reference_and_replace_image_marker() -> None:
 )
 def test_score_only_matches_complete_final_answers(pred: str, gold: str, correct: bool) -> None:
     assert evaluation.score_answer(pred, gold)["correct"] is correct
+
+
+@pytest.mark.parametrize(
+    "left,right,correct",
+    [
+        # Option lists remain distinct from single choices and from other lists.
+        ("answer is (A)(B)", "A", False),
+        ("Option A and/or B", "Option A and/or C", False),
+        ("Answer: A or Option B", "B", False),
+        ("答案是A/B均可", "A", False),
+        ("答案是(A)(B)都正确", "A", False),
+        ("答案是（A项）和（B项）", "A", False),
+        ("答案是（A项）（B项）", "A", False),
+        ("Option A or Option AB", "A", False),
+        ("Option A, option AB", "A", False),
+        ("Option AB or Option C", "C", False),
+        ("答案是A或AB", "A", False),
+        ("答案是A（甲）或B（乙）", "A", False),
+        ("A or option B because both work", "B", False),
+        ("Option A or B, $12$", "12", False),
+        # Explicit labels can follow an acronym or precede an explanation.
+        ("The correct answer is DNA, which corresponds to option B.", "B", True),
+        ("The correct answer is II, which corresponds to option B.", "B", True),
+        ("YES, option B.", "B", True),
+        ("The answer is A based on the graph.", "A", True),
+        ("The answer is A in this figure.", "A", True),
+        ("The answer is A as shown.", "A", True),
+        # An indefinite article belongs to the noun phrase.
+        ("The Answer is A red car", "A red car", True),
+        ("Answer is A T-shirt", "A T-shirt", True),
+        ("Answer is A T-shirt", "A", False),
+        ("Answer is A 3D shape", "A 3D shape", True),
+        ("Answer is A 3D shape", "A", False),
+        # Leading variables must not override a quantity or a later explicit choice.
+        ("A (area) = $12$", "12", True),
+        ("The answer is A (area) = $12$", "12", True),
+        ("A (area) = 20, so the answer is B.", "B", True),
+        ("A + B + C = 180°, so the answer is D.", "D", True),
+        ("A + B, so the answer is D.", "D", True),
+        ("X and Y are perpendicular, so the answer is C.", "C", True),
+        ("A + A + A = 3", "A", False),
+        ("X / X = 1", "X", False),
+    ],
+)
+def test_score_answer_choice_boundaries_in_prediction_and_reference(left: str, right: str, correct: bool) -> None:
+    assert evaluation.score_answer(f"<answer>{left}</answer>", right)["correct"] is correct
+    assert evaluation.score_answer(f"<answer>{right}</answer>", left)["correct"] is correct
 
 
 def test_summary_does_not_treat_missing_requests_as_complete() -> None:

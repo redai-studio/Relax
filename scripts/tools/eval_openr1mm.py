@@ -37,23 +37,19 @@ SYSTEM_PROMPT = (
 )
 SCORER_VERSION = "final_answer_rule_v3"
 
-_FULLWIDTH_LABELS = str.maketrans("ＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴＵＶＷＸＹＺ", "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
-_ZH_PREFIX = r"(?:选项|答案)(?:是|为)?"
-_CHOICE_PREFIX = rf"(?:(?i:\b(?:option|choice|answer)(?:\s+is)?(?:\s+option)?)|{_ZH_PREFIX})\s*[:：]?\s*"
-_CHOICE_LABEL = r"[(（]?(?P<label>[A-Z])(?![A-Za-z0-9_])[)）]?项?"
-_CHOICE = re.compile(rf"(?P<prefix>{_CHOICE_PREFIX}|^){_CHOICE_LABEL}")
-# Keep a second compact answer ("答案是A，答案是AB") from being silently
-# dropped, without treating a value like "DNA，对应选项B" as option labels.
-_COMPACT_CHOICES = re.compile(
-    rf"{_ZH_PREFIX}\s*[:：]?\s*[(（]?[A-Z]{{2,}}[)）]?项?(?=[.。!?！？]?$|[,，、。]\s*{_CHOICE_PREFIX})"
+_CHOICE_WIDTH = str.maketrans(
+    "ＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴＵＶＷＸＹＺ（），：；／", "ABCDEFGHIJKLMNOPQRSTUVWXYZ(),:;/"
 )
-_ANSWER_ARTICLE = re.compile(r"(?i:answer(?: is)?[:：]?) A (?!because\b|since\b)[A-Za-z]{2}")
-_JOINER = r"(?:[、;&；和与及]|或[者是]?|以及|(?i:\b(?:and/or|and|or)\b))"
-_NEXT_CHOICE = re.compile(
-    rf"(?:\s*[,，]?\s*(?P<joiner>{_JOINER})\s*|\s*[.,，:+/]\s*|\s+|(?=[(（]))"
-    rf"(?:{_CHOICE_PREFIX})?{_CHOICE_LABEL}"
+# Keep acronyms, hyphenated words and values such as 3D intact.
+_TOKEN = re.compile(r"\([^()]*\)|(?i:and/or)|[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)*|答案|选项|或者|或是|以及|\S")
+_MARKERS = {"answer", "option", "choice", "答案", "选项"}
+_ALTERNATIVES = {"or", "and/or", "或", "或者", "或是"}
+_JOINERS = _ALTERNATIVES | {"and", "和", "与", "及", "且", "以及", "、", "&", ";", "/"}
+_SEPARATORS = _JOINERS | {",", ".", ":", "+"}
+_END = {"", ".", "。", "!", "！", "?", "？"}
+_EXPLANATION_STARTS = frozenset(
+    "according as at based because by for from in near on since under with which that when where".split()
 )
-_LABEL_END = re.compile(rf"$|[.,，:。!?！？（(]|\s*(?:{_JOINER}|[+/])|\s+[A-Z]\b")
 
 
 def extract_answer(text: str) -> str | None:
@@ -64,41 +60,108 @@ def extract_answer(text: str) -> str | None:
     return answer or None
 
 
-def _single_choice(text: str) -> str | None:
-    """Return a unique option, leaving ambiguous answers to the text and math
-    rules."""
-    text = text.translate(_FULLWIDTH_LABELS)
-    if _COMPACT_CHOICES.search(text):
-        return None
-    labels = set()
-    end = 0
-    while match := _CHOICE.search(text, end):
-        label = match["label"]
-        end = match.end()
-        while following := _NEXT_CHOICE.match(text, end):
-            # After weak separators, distinguish "A. B." from "B. A red car"
-            # and "答案是A，X轴表示时间". An explicit "or" or "和" joins options.
-            if not following["joiner"] and not _LABEL_END.match(text, following.end()):
-                break
-            if following["label"] != label:
-                return None
-            end = following.end()
-        if end == match.end():
-            if not match["prefix"] and end < len(text) and not text.startswith((". ", ": ", " (", "（"), end):
-                continue
-            if _ANSWER_ARTICLE.match(text, match.start()):
-                continue
+def _label(token: str) -> str:
+    """Read the whole token so (A项) is a label but (A red car) is not."""
+    if token.startswith("(") and token.endswith(")"):
+        token = token[1:-1].strip().removesuffix("项").strip()
+    return token if token.isascii() and token.isalpha() and token.isupper() else ""
+
+
+def _option_list(tokens: list[str], pos: int) -> tuple[set[str], int]:
+    """Read options and their descriptions, returning the first unconsumed
+    position."""
+    labels: set[str] = set()
+    end = pos
+    while label := _label(tokens[pos]):
         labels.add(label)
-    return labels.pop() if len(labels) == 1 else None
+        end = pos + 1
+        if tokens[end] == "项":
+            end += 1
+        # An adjacent (B) continues a list, whereas (DNA) describes the option.
+        if tokens[end].startswith("(") and len(_label(tokens[end])) != 1:
+            end += 1
+        sep = tokens[end].lower()
+        pos = end + 1 if sep in _SEPARATORS else end
+        if sep == "," and tokens[pos].lower() in _JOINERS:
+            pos += 1
+        if tokens[pos].lower() in _MARKERS:
+            pos += 1
+        elif sep not in _JOINERS and not tokens[pos].startswith("("):
+            # After a weak separator, distinguish "A. B." from "B. A red car"
+            # and "答案是A，X轴表示时间" by checking what follows the letter.
+            if len(_label(tokens[pos])) != 1:
+                break
+            tail = tokens[pos + 1]
+            if tail.lower() not in _SEPARATORS | _END and not tail.startswith("(") and len(_label(tail)) != 1:
+                break
+    return labels, end
+
+
+def _choice_labels(text: str) -> set[str]:
+    """Collect explicit choices.
+
+    Only accept a bare initial label in option syntax.
+    """
+    tokens = _TOKEN.findall(text.translate(_CHOICE_WIDTH)) + [""]  # End of input also terminates a label.
+    labels: set[str] = set()
+    consumed = 0
+    for start, token in enumerate(tokens):
+        marker = token.lower()
+        if start < consumed or (start and marker not in _MARKERS):
+            continue
+        explicit = marker in _MARKERS
+        pos = start
+        if explicit:
+            pos += 1
+            if tokens[pos].lower() in {"is", "是", "为"}:
+                pos += 1
+            if tokens[pos] == ":":
+                pos += 1
+        label = _label(tokens[pos])
+        if not label:
+            continue
+        tail = tokens[pos + 1].lower()
+        if len(label) > 1:
+            # "Option AB" is compact, but "YES, which corresponds to option B"
+            # starts with a value, not a group of choices.
+            if marker in {"option", "choice", "选项"} or (
+                marker == "答案" and (tail in _END or tail in _JOINERS or tokens[pos + 2].lower() in _MARKERS)
+            ):
+                labels.add(label)
+            continue
+
+        options, end = _option_list(tokens, pos)
+        rest = tokens[end]
+        if rest in {"=", "+", "-", "*", "^"}:
+            continue
+        if not explicit:
+            # A variable or the subject of a sentence must not override a later
+            # explicit choice ("X and Y are perpendicular, so the answer is C").
+            if tail == "+":
+                continue
+            alternatives = tail in _ALTERNATIVES and len(options) > 1
+            if rest not in _END and rest != ":" and not alternatives:
+                continue
+        elif marker == "answer" and tokens[pos] == "A" and end == pos + 1:
+            # "A T-shirt" is a noun phrase. "A based on ..." explains a choice.
+            if tail.isascii() and tail[:1].isalnum() and tail not in _EXPLANATION_STARTS:
+                continue
+        consumed = end
+        labels.update(options)
+    return labels
 
 
 def canonical_answer(text: str) -> tuple[str, str]:
     """Normalize explicit choices and complete math; keep prose/multi-value
     answers intact."""
     text = " ".join(text.strip().split())
-    choice = _single_choice(text)
-    if choice is not None:
-        return "letter", choice
+    labels = _choice_labels(text)
+    if labels:
+        label = labels.pop()
+        if not labels and len(label) == 1:
+            return "letter", label
+        # Do not re-score a choice list using a number from its explanation.
+        return "text", text.casefold()
     text = re.sub(r"^(?:Therefore,?\s*)?(?:So\s+)?(?:the\s+)?(?:correct\s+)?answer\s+is\s+", "", text, flags=re.I)
     text = text.rstrip(".")
     text = text.replace("\\\\", "\\")
