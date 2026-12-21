@@ -273,6 +273,8 @@ def validate_turbo_config(
             raise ValueError("DeepSeek V4.1 requires SFT, TP=1 and only supports KV-allgather CP.")
         if getattr(config.model, "mtp_num_layers", 0):
             raise ValueError("DeepSeek V4.1 SFT requires MTP disabled.")
+        if getattr(config.model, "indexer_loss_coeff", 0):
+            raise ValueError("DeepSeek V4.1 SFT requires model.indexer_loss_coeff=0.")
         if config.model.engram_storage_backend != "host_offload":
             raise ValueError("DeepSeek V4.1 SFT requires model.engram_storage_backend=host_offload.")
         return

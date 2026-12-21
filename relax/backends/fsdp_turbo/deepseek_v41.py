@@ -40,6 +40,7 @@ def model_options(config: dict[str, Any], depth: int | None) -> dict[str, Any]:
         n_activated_experts=text["num_experts_per_tok"],
         score_func=text["scoring_func"],
         route_scale=text["routed_scaling_factor"],
+        norm_topk_prob=text.get("norm_topk_prob", True),
         swiglu_limit=text["swiglu_limit"],
         q_lora_rank=text["q_lora_rank"],
         head_dim=text["head_dim"],

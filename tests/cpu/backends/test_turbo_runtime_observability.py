@@ -237,7 +237,7 @@ def test_actor_reports_snapshot_error_before_closing(monkeypatch, stage):
     trainer._train_rollout = lambda step: trainer._train_actor(step, {"total_lengths": [1]})
     trainer._aligned_microbatches = Mock(return_value=[[0]])
     trainer._mean_data_count = Mock(return_value=1)
-    trainer.turbo = Mock(spec=["on_step_end"])
+    trainer.turbo = SimpleNamespace(swap_manager=Mock())
     trainer._train_sft = Mock(return_value=({}, True))
     trainer.optimizer = Mock(param_groups=[{"lr": 0.0}])
     trainer.rollout_manager = Mock()
@@ -259,6 +259,8 @@ def test_actor_reports_snapshot_error_before_closing(monkeypatch, stage):
     with pytest.raises(type(error)) as caught:
         trainer.train(1)
     assert caught.value is error
+    # A skipped update still ends the activation-cache iteration before checkpoint or weight sync.
+    trainer.turbo.swap_manager.step_end.assert_called_once_with()
     tracker.on_error.assert_called_once_with(1, error)
     tracker.on_step_end.assert_not_called()
     tracker._stop_memory_history.assert_called_once_with()

@@ -34,6 +34,10 @@ def test_turbo_kv_partners_share_one_sampler_slot() -> None:
         validate_turbo_config(config, native_kv_cp=True)
     with pytest.raises(ValueError, match="Ulysses"):
         validate_turbo_config(config, allow_cp=True, native_cp=True)
+    config.model.indexer_loss_coeff = 0.01
+    with pytest.raises(ValueError, match="indexer_loss_coeff"):
+        validate_turbo_config(config, allow_cp=True, native_kv_cp=True)
+    config.model.indexer_loss_coeff = 0.0
     config.model.engram_storage_backend = "elastic_buffer"
     with pytest.raises(ValueError, match="host_offload"):
         validate_turbo_config(config, allow_cp=True, native_kv_cp=True)

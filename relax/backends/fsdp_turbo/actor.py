@@ -820,6 +820,9 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         on_step_end = getattr(self.turbo, "on_step_end", None)
         if on_step_end is not None:
             on_step_end()
+        elif (swap_manager := getattr(self.turbo, "swap_manager", None)) is not None:
+            # The 910C image's BaseTrainer calls the manager directly (86c476bd).
+            swap_manager.step_end()
 
         # Include the final collection in the last training step's throughput.
         is_train_done = rollout_id + 1 == self.args.num_rollout
