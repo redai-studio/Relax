@@ -2238,3 +2238,39 @@ diff --git a/fsdp_turbo/ops/cpu/sparse_attention.py b/fsdp_turbo/ops/cpu/sparse_
      attention_scores = torch.einsum("bshd,bskd->bshk", query, selected_key_value).float() * softmax_scale
      attention_scores = attention_scores.masked_fill(topk_indices.unsqueeze(2) < 0, -torch.inf)
      if attention_mask is not None and key_value.size(1) == attention_mask.size(1):
+diff --git a/fsdp_turbo/ops/mhc/mhc_ascendc.py b/fsdp_turbo/ops/mhc/mhc_ascendc.py
+--- a/fsdp_turbo/ops/mhc/mhc_ascendc.py
++++ b/fsdp_turbo/ops/mhc/mhc_ascendc.py
+@@ -202,17 +202,30 @@
+         )
+
+
++@lru_cache(maxsize=1)
++def _get_mhc_post_ops() -> tuple:
++    # 910C provides the post pair independently of the pre/sinkhorn kernels.
++    try:
++        from cann_ops_transformer import mhc_post, mhc_post_backward
++    except ImportError:
++        ops = _get_mhc_ops()
++        return ops.post, ops.post_backward
++    return mhc_post, mhc_post_backward
++
++
+ class _MhcPostFunction(torch.autograd.Function):
+     @staticmethod
+     def forward(ctx, residual, h_res, h_out, h_post):
+-        output = _get_mhc_ops().post(residual, h_res, h_out, h_post)
++        post, _ = _get_mhc_post_ops()
++        output = post(residual, h_res, h_out, h_post)
+         ctx.save_for_backward(residual, h_res, h_out, h_post)
+         return output
+
+     @staticmethod
+     def backward(ctx, grad_output):
+         residual, h_res, h_out, h_post = ctx.saved_tensors
+-        return _get_mhc_ops().post_backward(grad_output.contiguous(), residual, h_res, h_out, h_post)
++        _, post_backward = _get_mhc_post_ops()
++        return post_backward(grad_output.contiguous(), residual, h_res, h_out, h_post)
+
+
+ def _validate_pre_inputs(
