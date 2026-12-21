@@ -98,6 +98,7 @@ Only needed for **agentic** algorithms (e.g., tool-calling agents). Skip for pur
 ```python
 from redaccel.verl.agent.tool_envs import ToolBase
 
+
 class VideoSearchTools(ToolBase):
     def reset(self, raw_prompt, multi_modal_data, origin_multi_modal_data, **kwargs): ...
     def execute(self, action_string, **kwargs) -> tuple: ...
@@ -150,12 +151,14 @@ RedAccel uses `redaccel.verl.rewards.utils.call_gemini_flash`. In Relax, use dir
 import os
 from openai import OpenAI
 
+
 def _get_judge_client():
     api_key = os.environ.get("DEEPEYES_JUDGE_API_KEY") or os.environ.get("OPENAI_API_KEY")
     base_url = os.environ.get("DEEPEYES_JUDGE_BASE_URL") or os.environ.get("OPENAI_BASE_URL")
     client = OpenAI(api_key=api_key, base_url=base_url)
     model = os.environ.get("DEEPEYES_JUDGE_MODEL", "gpt-4o")
     return client, model
+
 
 def call_judge(prompt: str, timeout: int = 120) -> str:
     client, model = _get_judge_client()

@@ -49,6 +49,7 @@
 
 ```python
 import inspect
+
 HAS_DYNAMIC_CP = "dynamic_context_parallel" in inspect.signature(mpu.initialize_model_parallel).parameters
 ```
 
@@ -62,10 +63,17 @@ HAS_DYNAMIC_CP = "dynamic_context_parallel" in inspect.signature(mpu.initialize_
 
 ```python
 # relax/utils/arguments.py（新增 group "Dynamic CP"）
-parser.add_argument("--dynamic-context-parallel", action="store_true",
-                    help="Enable per-microbatch adaptive CP size (requires Megatron-LM PR #3405).")
-parser.add_argument("--max-seqlen-per-dp-cp-rank", type=int, default=None,
-                    help="Upper bound of tokens per DP×CP rank. Required when --dynamic-context-parallel.")
+parser.add_argument(
+    "--dynamic-context-parallel",
+    action="store_true",
+    help="Enable per-microbatch adaptive CP size (requires Megatron-LM PR #3405).",
+)
+parser.add_argument(
+    "--max-seqlen-per-dp-cp-rank",
+    type=int,
+    default=None,
+    help="Upper bound of tokens per DP×CP rank. Required when --dynamic-context-parallel.",
+)
 ```
 
 ```python
@@ -92,7 +100,7 @@ mpu.initialize_model_parallel(..., **extra)
 ```python
 if args.dynamic_context_parallel:
     overrides["max_seqlen_per_dp_cp_rank"] = args.max_seqlen_per_dp_cp_rank
-    overrides["dynamic_context_parallel"] = False                # 同 verl 注释里的 "bad coupling" 绕道
+    overrides["dynamic_context_parallel"] = False  # 同 verl 注释里的 "bad coupling" 绕道
     overrides["context_parallel_size"] = mpu.get_data_parallel_world_size()  # 让 bridge 误以为 cp=DP
 ```
 
@@ -128,8 +136,9 @@ def gather_max_local_cp(local_cp: int, dp_group) -> int:
 if args.dynamic_context_parallel:
     per_mb_cp_size = []
     for mb_samples in partitioned_microbatches:
-        local = decide_local_cp_size(mb_samples, args.max_seqlen_per_dp_cp_rank,
-                                      mpu.get_data_parallel_world_size(with_context_parallel=False))
+        local = decide_local_cp_size(
+            mb_samples, args.max_seqlen_per_dp_cp_rank, mpu.get_data_parallel_world_size(with_context_parallel=False)
+        )
         per_mb_cp_size.append(gather_max_local_cp(local, mpu.get_data_parallel_group()))
 else:
     per_mb_cp_size = [args.context_parallel_size] * len(partitioned_microbatches)
@@ -142,10 +151,10 @@ else:
 ```python
 # 改前: max_tokens_per_gpu * cp_size
 # 改后:
-budget_cp = args.context_parallel_size if not args.dynamic_context_parallel \
-            else 1   # MVP: 不预知，就按最坏的 cp=1 打包，让 dynamic_cp 决策时再涨 cp
-get_minimum_num_micro_batch_size(samples[start:end],
-                                 args.max_tokens_per_gpu * budget_cp)
+budget_cp = (
+    args.context_parallel_size if not args.dynamic_context_parallel else 1
+)  # MVP: 不预知，就按最坏的 cp=1 打包，让 dynamic_cp 决策时再涨 cp
+get_minimum_num_micro_batch_size(samples[start:end], args.max_tokens_per_gpu * budget_cp)
 ```
 
 > 这里有个微妙取舍：dynamic CP 的 "动态" 是在 batch 已经分好后的 second pass。打包阶段用 `cp=1` 的 budget 意味着每 micro-batch 都按 "塞满单卡" 打 → 长样本最多触发 cp=8，能跑通；但短样本浪费空间。Phase 2 可以重排打包。
@@ -186,8 +195,7 @@ def get_batch(args, samples, ..., local_cp_size: Optional[int] = None):
 local_cp_size = batch.get("local_cp_size")  # None 表示静态 CP
 batch_processed = get_batch(..., local_cp_size=local_cp_size)
 output_tensor = model(...)
-return output_tensor, partial(postprocess_fn, ..., local_cp_size=local_cp_size,
-                              cp_group=batch_processed["cp_group"])
+return output_tensor, partial(postprocess_fn, ..., local_cp_size=local_cp_size, cp_group=batch_processed["cp_group"])
 ```
 
 #### b) `cp_utils.py` 全部公共 helper
@@ -215,8 +223,8 @@ cp_rank = torch.distributed.get_rank(cp_group) if cp_group else mpu.get_context_
 effective_cp = local_cp_size if local_cp_size is not None else mpu.get_context_parallel_world_size()
 # DP 维度 Phase 1 MVP 仍按全局 DP（cp 同 DP 内统一），不变
 dp_x_cp = mpu.get_data_parallel_world_size(with_context_parallel=False) * effective_cp
-loss = loss * num_microbatches / global_batch_size * dp_x_cp        # sample-mean
-loss = loss * effective_cp                                          # per-token
+loss = loss * num_microbatches / global_batch_size * dp_x_cp  # sample-mean
+loss = loss * effective_cp  # per-token
 ```
 
 > ⚠️ **Phase 1 关键约束**：MVP 同一 micro-batch 内所有 DP rank 用相同 cp，所以 `mpu.get_data_parallel_world_size(with_context_parallel=True)` 在 Phase 1 ≡ `dp * effective_cp`，等价。Phase 2 引入异构后才会破。

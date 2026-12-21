@@ -222,9 +222,9 @@ The Controller manages the lifecycle of all components via Ray Serve:
 ```python
 # Controller registers all services
 ctrl = Controller(args, runtime_env)
-ctrl.register_all_serve()   # Deploy Actor, Rollout, Critic, ...
-ctrl.training_loop()        # Start training loop
-ctrl.shutdown()             # Clean up SGLang engines
+ctrl.register_all_serve()  # Deploy Actor, Rollout, Critic, ...
+ctrl.training_loop()  # Start training loop
+ctrl.shutdown()  # Clean up SGLang engines
 ```
 
 ## Deployment

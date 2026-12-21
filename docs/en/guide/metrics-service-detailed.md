@@ -207,6 +207,7 @@ class MetricsServiceAdapter:
 ```python
 # Enable verbose logging
 import logging
+
 logging.basicConfig(level=logging.DEBUG)
 
 # Check service health
@@ -254,7 +255,7 @@ event_begin = {
     "ts": int(time.time() * 1e6),
     "pid": 0,
     "tid": 0,
-    "args": {"step": 100}
+    "args": {"step": 100},
 }
 client.log_metric(step=100, metric_name="timeline", metric_value=[event_begin])
 
@@ -268,7 +269,7 @@ event_end = {
     "ts": int(time.time() * 1e6),
     "pid": 0,
     "tid": 0,
-    "args": {"step": 100}
+    "args": {"step": 100},
 }
 client.log_metric(step=100, metric_name="timeline", metric_value=[event_end])
 

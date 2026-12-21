@@ -146,19 +146,15 @@ Address any [CI failures](#ci) and review feedback on the same branch. Validate,
 Example:
 
 ```python
-def compute_reward(
-    response: str,
-    ground_truth: dict,
-    reward_type: str = "f1"
-) -> float:
+def compute_reward(response: str, ground_truth: dict, reward_type: str = "f1") -> float:
     """
     Compute the reward score for a generated response.
-    
+
     Args:
         response: Model's generated response
         ground_truth: Ground truth data
         reward_type: Type of reward to compute
-        
+
     Returns:
         Reward score between 0 and 1
     """
@@ -182,13 +178,14 @@ def compute_reward(
 ```python
 from relax.utils.metrics.client import MetricsClient
 
+
 def test_metrics_client_log_metric():
     """Test logging metrics."""
     client = MetricsClient(service_url="http://localhost:8000/metrics")
-    
+
     # Log metric
     client.log_metric(step=1, metric_name="test/metric", metric_value=0.5)
-    
+
     # Verify buffered metrics
     assert client.get_buffered_metrics_count(step=1) == 1
 ```

@@ -164,6 +164,8 @@ register_reward("my_reward", "my_pkg.my_module:my_reward_fn")  # def my_reward_f
 
 ```python
 from relax.utils.types import Sample
+
+
 # 必需签名
 async def generate(args: Any, sample: Sample, sampling_params: dict) -> Sample: ...
 # 可选：添加 evaluation 参数 — 框架在评估时自动传入 True
@@ -177,24 +179,33 @@ async def generate(args: Any, sample: Sample, sampling_params: dict, evaluation:
 ```python
 from relax.engine.rollout.sglang_rollout import GenerateState
 
+
 async def generate(args, sample: Sample, sampling_params) -> Sample:
     state = GenerateState(args)
     url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}/generate"
-    env = build_env(sample=sample, args=args); env.reset()
+    env = build_env(sample=sample, args=args)
+    env.reset()
     prompt_ids = state.tokenizer.encode(sample.prompt, add_special_tokens=False)
     sample.tokens, sample.loss_mask, sample.rollout_log_probs, response_tokens = list(prompt_ids), [], [], []
     for turn in range(args.max_turns):
         # 每轮各取一次 permit：post_generate 内部获取/释放，环境与工具执行期间不占用
-        output = await state.post_generate(url, {"input_ids": sample.tokens, "sampling_params": sampling_params, "return_logprob": True})
+        output = await state.post_generate(
+            url, {"input_ids": sample.tokens, "sampling_params": sampling_params, "return_logprob": True}
+        )
         new_tokens = [t[1] for t in output["meta_info"]["output_token_logprobs"]]
         new_probs = [t[0] for t in output["meta_info"]["output_token_logprobs"]]
-        sample.tokens.extend(new_tokens); response_tokens.extend(new_tokens)                 # 模型输出
-        sample.loss_mask.extend([1] * len(new_tokens)); sample.rollout_log_probs.extend(new_probs)
+        sample.tokens.extend(new_tokens)
+        response_tokens.extend(new_tokens)  # 模型输出
+        sample.loss_mask.extend([1] * len(new_tokens))
+        sample.rollout_log_probs.extend(new_probs)
         observation, done, info = env.step(output["text"])
-        if done: break
+        if done:
+            break
         obs_ids = state.tokenizer.encode(observation, add_special_tokens=False)
-        sample.tokens.extend(obs_ids); response_tokens.extend(obs_ids)                       # 环境观测
-        sample.loss_mask.extend([0] * len(obs_ids)); sample.rollout_log_probs.extend([0.0] * len(obs_ids))
+        sample.tokens.extend(obs_ids)
+        response_tokens.extend(obs_ids)  # 环境观测
+        sample.loss_mask.extend([0] * len(obs_ids))
+        sample.rollout_log_probs.extend([0.0] * len(obs_ids))
     sample.response = state.tokenizer.decode(response_tokens, skip_special_tokens=False)
     sample.response_length = len(response_tokens)
     sample.status = Sample.Status.COMPLETED

@@ -209,9 +209,9 @@ Controller 通过 Ray Serve 管理所有组件的生命周期：
 ```python
 # Controller 注册所有服务
 ctrl = Controller(args, runtime_env)
-ctrl.register_all_serve()   # 部署 Actor, Rollout, Critic, ...
-ctrl.training_loop()        # 启动训练循环
-ctrl.shutdown()             # 清理 SGLang 引擎
+ctrl.register_all_serve()  # 部署 Actor, Rollout, Critic, ...
+ctrl.training_loop()  # 启动训练循环
+ctrl.shutdown()  # 清理 SGLang 引擎
 ```
 
 ## 部署

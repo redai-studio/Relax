@@ -54,8 +54,7 @@ Bridge 注册 HF 架构名：
     source="DotsOCRForCausalLM",
     target=DotsOCRModel,
 )
-class DotsOCRBridge(MegatronModelBridge):
-    ...
+class DotsOCRBridge(MegatronModelBridge): ...
 ```
 
 `source` 必须匹配 HF checkpoint 的 architecture。还需要在 `relax/models/__init__.py` 导入对应 Megatron package，确保 `AutoBridge.from_hf_pretrained(...)` 前完成注册。

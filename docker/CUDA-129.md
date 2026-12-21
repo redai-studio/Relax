@@ -534,11 +534,7 @@ from pathlib import Path
 
 
 dist = md.distribution("torch")
-metadata = next(
-    Path(dist.locate_file(p))
-    for p in dist.files
-    if str(p).endswith(".dist-info/METADATA")
-)
+metadata = next(Path(dist.locate_file(p)) for p in dist.files if str(p).endswith(".dist-info/METADATA"))
 text, count = re.subn(
     r"(?m)^(Requires-Dist: nvidia-nccl-cu12)[^;\n]*(;[^\n]*)?$",
     lambda match: match[1] + "==2.30.7" + (match[2] or ""),
@@ -836,11 +832,7 @@ def adapt_metadata(root: Path):
     requirements.append("nvidia-cudnn-frontend==1.32.0+cu12")
     (root / "requirements-cu129.txt").write_text("\n".join(requirements) + "\n")
     (root / "extensions-cu129.json").write_text(json.dumps(extensions, indent=2) + "\n")
-    print(
-        json.dumps(
-            {"metadata_changes": changes, "native_extensions": extensions}, indent=2
-        )
-    )
+    print(json.dumps({"metadata_changes": changes, "native_extensions": extensions}, indent=2))
 
 
 def adapt_kernel(root: Path):
@@ -854,9 +846,7 @@ def adapt_kernel(root: Path):
         source,
     )
     if count != 2:
-        raise RuntimeError(
-            f"Upstream architecture conditions changed: expected 2, found {count}"
-        )
+        raise RuntimeError(f"Upstream architecture conditions changed: expected 2, found {count}")
     source = re.sub(
         r"# =+ Common SM100\+ Build =+ #.*?(?=find_package\(Python3)",
         "",
@@ -875,13 +865,9 @@ def adapt_kernel(root: Path):
         source,
         flags=re.S,
     )
-    source = re.sub(
-        r"^install\(TARGETS common_ops_sm100_build[^\n]*\)\n", "", source, flags=re.M
-    )
+    source = re.sub(r"^install\(TARGETS common_ops_sm100_build[^\n]*\)\n", "", source, flags=re.M)
     if "common_ops_sm100_build" in source:
-        raise RuntimeError(
-            "Upstream SM100 target changed; review the Hopper adaptation"
-        )
+        raise RuntimeError("Upstream SM100 target changed; review the Hopper adaptation")
     path.write_text(source)
 
 
@@ -912,9 +898,7 @@ from pathlib import Path
 def adapt_deepep(root: Path):
     path = root / "sgl_deep_ep/build_sgl_deep_ep.sh"
     source = path.read_text()
-    source = source.replace(
-        "    13.0|13.0.*)", "    12.9|12.9.*) CUDA_TAG=cu129 ;;\n    13.0|13.0.*)"
-    )
+    source = source.replace("    13.0|13.0.*)", "    12.9|12.9.*) CUDA_TAG=cu129 ;;\n    13.0|13.0.*)")
     source = source.replace("EXPECTED_CUDA_MAJOR = 13", "EXPECTED_CUDA_MAJOR = 12")
     source = source.replace("${CUDA_HOME}/include/cccl", "${CUDA_HOME}/include")
     source = source.replace(
@@ -924,7 +908,9 @@ def adapt_deepep(root: Path):
     path.write_text(source)
     path = root / "setup.py"
     source = path.read_text()
-    path.write_text(source.replace("'/usr/local/cuda/include/cccl'", "os.path.join(os.environ['CUDA_HOME'], 'include')"))
+    path.write_text(
+        source.replace("'/usr/local/cuda/include/cccl'", "os.path.join(os.environ['CUDA_HOME'], 'include')")
+    )
 
 
 def adapt_flashmla(root: Path):
@@ -932,9 +918,7 @@ def adapt_flashmla(root: Path):
     # their schemas and compile the frozen Hopper implementations on CUDA 12.
     path = root / "setup.py"
     source = path.read_text()
-    source = source.replace(
-        'CUDA_ARCHS = ["sm_100a", "sm_103a"]', 'CUDA_ARCHS = ["sm_90a"]'
-    )
+    source = source.replace('CUDA_ARCHS = ["sm_100a", "sm_103a"]', 'CUDA_ARCHS = ["sm_90a"]')
     source = source.replace(
         "major > 13 or (major == 13 and minor >= 1)",
         "major > 12 or (major == 12 and minor >= 9)",
@@ -1028,9 +1012,7 @@ import triton.language as tl
 def add_kernel(x, y, output, n: tl.constexpr, BLOCK: tl.constexpr):
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < n
-    tl.store(
-        output + offsets, tl.load(x + offsets, mask) + tl.load(y + offsets, mask), mask
-    )
+    tl.store(output + offsets, tl.load(x + offsets, mask) + tl.load(y + offsets, mask), mask)
 
 
 def verify_deep_gemm_and_mla():
@@ -1054,9 +1036,7 @@ def verify_deep_gemm_and_mla():
     block_table = torch.zeros(1, 1, device="cuda", dtype=torch.int32)
     lengths = torch.tensor([64], device="cuda", dtype=torch.int32)
     metadata, splits = get_mla_metadata()
-    output, _ = flash_mla_with_kvcache(
-        q, cache, block_table, lengths, 512, metadata, splits
-    )
+    output, _ = flash_mla_with_kvcache(q, cache, block_table, lengths, 512, metadata, splits)
     keys = cache[0, :, 0].float()
     reference = ((q[0, 0].float() @ keys.T) / (576**0.5)).softmax(-1) @ keys[:, :512]
     torch.testing.assert_close(output[0, 0].float(), reference, atol=0.04, rtol=0.02)
@@ -1083,16 +1063,12 @@ def verify():
     x = torch.randn(32, 512, device="cuda", dtype=torch.bfloat16)
     weight = torch.randn(512, device="cuda", dtype=torch.bfloat16)
     actual = sgl_kernel.rmsnorm(x, weight, 1e-6)
-    reference = (
-        x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + 1e-6)
-    ).to(x.dtype) * weight
+    reference = (x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + 1e-6)).to(x.dtype) * weight
     torch.testing.assert_close(actual, reference, atol=0.04, rtol=0.02)
 
     import flashinfer
 
-    q, k, v = [
-        torch.randn(16, 4, 64, device="cuda", dtype=torch.bfloat16) for _ in range(3)
-    ]
+    q, k, v = [torch.randn(16, 4, 64, device="cuda", dtype=torch.bfloat16) for _ in range(3)]
     reference = (
         functional.scaled_dot_product_attention(
             q.transpose(0, 1).unsqueeze(0),
@@ -1208,9 +1184,7 @@ def main(attention_backend):
 
     with tempfile.TemporaryDirectory(prefix="cu129-llama-") as path:
         model.save_pretrained(path)
-        tokenizer = Tokenizer(
-            WordLevel({f"t{i}": i for i in range(128)}, unk_token="t0")
-        )
+        tokenizer = Tokenizer(WordLevel({f"t{i}": i for i in range(128)}, unk_token="t0"))
         tokenizer.pre_tokenizer = Whitespace()
         PreTrainedTokenizerFast(
             tokenizer_object=tokenizer,
@@ -1258,9 +1232,7 @@ def main(attention_backend):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "--attention-backend", choices=("fa3", "flashinfer"), default="fa3"
-    )
+    parser.add_argument("--attention-backend", choices=("fa3", "flashinfer"), default="fa3")
     main(parser.parse_args().attention_backend)
 ```
 

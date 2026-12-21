@@ -45,11 +45,9 @@ class VideoAgentChatScoreV7(GRPORewards):
         self.local_step += 1
         res = []
         for completion, solution in zip(completions, solutions):
-            res.append(compute_score(
-                completion, solution,
-                extra_info=kwargs.get("extra_info"),
-                local_step=self.local_step
-            ))
+            res.append(
+                compute_score(completion, solution, extra_info=kwargs.get("extra_info"), local_step=self.local_step)
+            )
         return res
 ```
 
@@ -126,7 +124,7 @@ ______________________________________________________________________
 # RedAccel observation
 obs = {
     "chat": [{"role": "user", "content": f"<tool_response>{result}</tool_response>"}],
-    "multi_modal_data": {"image": [img]}
+    "multi_modal_data": {"image": [img]},
 }
 # or just
 obs = [{"role": "user", "content": "..."}]
@@ -138,8 +136,8 @@ obs = [{"role": "user", "content": "..."}]
 # Relax observation
 obs = {
     "obs_str": "<tool_response>search result text</tool_response>",
-    "role": "user",                                    # or "tool"
-    "multi_modal_data": {"image": [pil_image]},        # optional
+    "role": "user",  # or "tool"
+    "multi_modal_data": {"image": [pil_image]},  # optional
 }
 ```
 
@@ -181,6 +179,7 @@ from openai import OpenAI
 
 _client = None
 
+
 def _get_client():
     global _client
     if _client is None:
@@ -189,6 +188,7 @@ def _get_client():
             base_url=os.environ.get("JUDGE_BASE_URL"),
         )
     return _client
+
 
 def call_judge(prompt: str, model: str = None, timeout: int = 120) -> str:
     client = _get_client()
@@ -213,6 +213,7 @@ def call_judge(prompt: str, model: str = None, timeout: int = 120) -> str:
 
 ```python
 import httpx
+
 
 async def call_judge_async(prompt: str, timeout: int = 120) -> str:
     url = os.environ["JUDGE_BASE_URL"] + "/chat/completions"

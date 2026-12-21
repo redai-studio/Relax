@@ -46,7 +46,8 @@ A typical verl reward function handles one specific dataset:
 # verl/utils/reward_score/gsm8k.py
 import re
 
-def compute_score(solution_str, ground_truth, method='strict', format_score=0.1, score=1.0):
+
+def compute_score(solution_str, ground_truth, method="strict", format_score=0.1, score=1.0):
     """Extract answer from #### pattern and compare with ground truth."""
     # Extract answer
     if "####" in solution_str:
@@ -102,12 +103,15 @@ verl's `default_compute_score` dispatches to different functions based on `data_
 def default_compute_score(data_source, solution_str, ground_truth, extra_info=None, **kwargs):
     if data_source == "openai/gsm8k":
         from . import gsm8k
+
         res = gsm8k.compute_score(solution_str, ground_truth)
     elif data_source in ["math_dapo", "math"]:
         from . import math_dapo
+
         res = math_dapo.compute_score(solution_str, ground_truth)
     elif data_source in ["codecontests", "apps"]:
         from . import prime_code
+
         res = prime_code.compute_score(solution_str, ground_truth, continuous=True)
     else:
         raise NotImplementedError(f"Reward function is not implemented for {data_source=}")
@@ -121,6 +125,7 @@ In Relax, each recipe lives in its own directory with its own reward. You don't 
 ```python
 # examples/math_grpo/reward_math.py
 from relax.utils.types import Sample
+
 
 # Copy the specific math scoring logic directly
 def compute_score(predict_str: str, ground_truth: str) -> dict:
@@ -166,9 +171,7 @@ custom_reward_function:
 
 ```python
 # my_reward.py
-def compute_score(data_source, solution_str, ground_truth, extra_info=None,
-                  format_score=0.1, use_strict=True):
-    ...
+def compute_score(data_source, solution_str, ground_truth, extra_info=None, format_score=0.1, use_strict=True): ...
 ```
 
 **After (Relax):**
@@ -189,9 +192,11 @@ use_strict: true
 # examples/<algo>/reward_<algo>.py
 from relax.utils.types import Sample
 
+
 def compute_score(predict_str: str, ground_truth: str, format_score: float = 0.1, use_strict: bool = True) -> dict:
     ...
     return {"score": score}
+
 
 async def reward_func(args, sample: Sample, **kwargs):
     format_score = getattr(args, "format_score", 0.1)
@@ -227,6 +232,7 @@ Add `--group-rm` to CLI and change reward function to accept `samples: list[Samp
 ```python
 # examples/<algo>/reward_<algo>.py
 from relax.utils.types import Sample
+
 
 async def reward_func(args, samples: list[Sample], **kwargs):
     """Batch reward: receives all n samples for one prompt as a list."""
@@ -290,25 +296,26 @@ tools:
 import json
 import re
 
+
 class MyAgentEnv(BaseInteractionEnv):
     def step(self, response_text: str):
         # Parse tool calls from model output
         tool_calls = self._parse_tool_calls(response_text)
-        
+
         for tool_call in tool_calls:
             if tool_call["name"] == "calc_gsm8k_reward":
                 answer = tool_call["arguments"].get("answer", "")
                 result = self._check_answer(answer)
                 obs = {"obs_str": f"Result: {result}", "role": "tool"}
                 return obs, True, {"answer": answer}
-        
+
         # No valid tool call
         return {"obs_str": "Please use the tool to submit your answer.", "role": "user"}, False, {}
-    
+
     def _parse_tool_calls(self, text):
         """Parse function call from model output."""
         # Match common function call patterns
-        pattern = r'<tool_call>\s*(\{.*?\})\s*</tool_call>'
+        pattern = r"<tool_call>\s*(\{.*?\})\s*</tool_call>"
         matches = re.findall(pattern, text, re.DOTALL)
         calls = []
         for match in matches:
@@ -333,7 +340,7 @@ class MyAgentEnv(BaseInteractionEnv):
 ```python
 def build_env(sample: Sample = None, args=None, **_) -> MyAgentEnv:
     """Factory function, required by Relax rollout."""
-    max_turns = getattr(args, 'max_turns', 5)
+    max_turns = getattr(args, "max_turns", 5)
     image = None
     if sample and sample.multimodal_inputs:
         images = sample.multimodal_inputs.get("images") or sample.multimodal_inputs.get("image")
@@ -403,14 +410,10 @@ import pandas as pd
 
 df = pd.read_parquet("verl_data/train.parquet")
 # Extract ground_truth from reward_model dict
-df["label"] = df["reward_model"].apply(
-    lambda x: x.get("ground_truth", "") if isinstance(x, dict) else str(x)
-)
+df["label"] = df["reward_model"].apply(lambda x: x.get("ground_truth", "") if isinstance(x, dict) else str(x))
 # Optionally, also extract data_source into metadata-friendly format
 if "extra_info" not in df.columns:
-    df["extra_info"] = df.apply(
-        lambda row: {"data_source": row.get("data_source", "")}, axis=1
-    )
+    df["extra_info"] = df.apply(lambda row: {"data_source": row.get("data_source", "")}, axis=1)
 df.to_parquet("relax_data/train.parquet", index=False)
 ```
 
@@ -865,7 +868,7 @@ class Gsm8kToolEnv(BaseInteractionEnv):
 
     def _parse_tool_calls(self, text):
         """Parse function calls from model output."""
-        pattern = r'<tool_call>\s*(\{.*?\})\s*</tool_call>'
+        pattern = r"<tool_call>\s*(\{.*?\})\s*</tool_call>"
         matches = re.findall(pattern, text, re.DOTALL)
         calls = []
         for match in matches:
@@ -892,7 +895,7 @@ class Gsm8kToolEnv(BaseInteractionEnv):
 
 def build_env(sample: Sample = None, args=None, **_) -> Gsm8kToolEnv:
     """Factory function, required by Relax rollout."""
-    max_turns = getattr(args, 'max_turns', 5)
+    max_turns = getattr(args, "max_turns", 5)
     env = Gsm8kToolEnv(max_turns=max_turns)
     if sample:
         env.ground_truth = sample.label
@@ -973,6 +976,7 @@ verl recipes that use LLM-based reward scoring (e.g., OpenAI API calls, local ju
 # verl: synchronous LLM judge call
 import openai
 
+
 def compute_score(data_source, solution_str, ground_truth, extra_info=None):
     client = openai.OpenAI(base_url="http://localhost:8000/v1", api_key="EMPTY")
     response = client.chat.completions.create(
@@ -998,20 +1002,24 @@ from relax.utils.types import Sample
 
 _client = httpx.AsyncClient(timeout=60)
 
+
 async def reward_func(args, sample: Sample, **kwargs):
     """LLM-as-Judge reward using async HTTP."""
     judge_url = getattr(args, "judge_url", "http://localhost:8000/v1/chat/completions")
     judge_model = getattr(args, "judge_model", "judge-model")
 
-    resp = await _client.post(judge_url, json={
-        "model": judge_model,
-        "messages": [
-            {"role": "system", "content": "Rate the following answer 1-10."},
-            {"role": "user", "content": f"Question: {sample.prompt}\nAnswer: {sample.response}"},
-        ],
-        "max_tokens": 64,
-        "temperature": 0,
-    })
+    resp = await _client.post(
+        judge_url,
+        json={
+            "model": judge_model,
+            "messages": [
+                {"role": "system", "content": "Rate the following answer 1-10."},
+                {"role": "user", "content": f"Question: {sample.prompt}\nAnswer: {sample.response}"},
+            ],
+            "max_tokens": 64,
+            "temperature": 0,
+        },
+    )
     result = resp.json()
     score_text = result["choices"][0]["message"]["content"]
     score = float(score_text.strip()) / 10.0

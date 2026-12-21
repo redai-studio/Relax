@@ -21,7 +21,7 @@ repos:
       -   id: trailing-whitespace
           types_or: [python, yaml, json, shell, c, proto]
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.15.9
+    rev: v0.17.6
     hooks:
       - id: ruff-check
         args: [--fix]

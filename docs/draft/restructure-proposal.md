@@ -354,8 +354,7 @@ relax/
 # relax/components/actor.py
 @serve.deployment(max_ongoing_requests=10, max_queued_requests=20)
 @serve.ingress(app)
-class Actor(Base):
-    ...
+class Actor(Base): ...
 ```
 
 命名为 `components/` 后，`from relax.components.actor import Actor` 立即传达了"这是一个可部署的组件"。

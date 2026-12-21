@@ -90,7 +90,7 @@ config = DCSConfig(
     heartbeat_interval_seconds=5.0,
     heartbeat_timeout_seconds=30.0,
     checkpoint_dir="/checkpoints",
-    tensor_fusion_threshold=1024*1024,  # 1MB
+    tensor_fusion_threshold=1024 * 1024,  # 1MB
     enable_metrics=True,
 )
 ```
@@ -208,13 +208,14 @@ Production-grade observability with Prometheus export.
 
 ```python
 metrics = MetricsCollector()
-metrics.record_send(bytes_sent=1024*1024, duration=0.05)
+metrics.record_send(bytes_sent=1024 * 1024, duration=0.05)
 print(metrics.export_prometheus())  # Prometheus format
 
 # Global instance
 from relax.distributed.checkpoint_service.metrics import get_metrics
+
 metrics = get_metrics()
-metrics.record_save(bytes_saved=5*1024*1024, duration=1.2)
+metrics.record_save(bytes_saved=5 * 1024 * 1024, duration=1.2)
 ```
 
 ______________________________________________________________________
@@ -333,7 +334,7 @@ backend = CpuOffloadTcpBackend(
         tcp_nodelay=True,
         tcp_buffer_size=65536,
         pinned_memory=True,
-    )
+    ),
 )
 ```
 
@@ -385,12 +386,12 @@ Data plane client for checkpoint operations.
 #### Properties:
 
 ```python
-client.role          # Logical role name
-client.rank          # Rank within role
-client.world_size    # Total processes in role
-client.node_id       # Unique identifier
-client.is_registered # Registration status
-client.backend       # Communication backend instance
+client.role  # Logical role name
+client.rank  # Rank within role
+client.world_size  # Total processes in role
+client.node_id  # Unique identifier
+client.is_registered  # Registration status
+client.backend  # Communication backend instance
 ```
 
 #### Example Usage:
@@ -398,6 +399,7 @@ client.backend       # Communication backend instance
 ```python
 import asyncio
 from relax.distributed.checkpoint_service import CheckpointEngineClient, BackendType
+
 
 async def main():
     client = CheckpointEngineClient(
@@ -418,6 +420,7 @@ async def main():
     await client.update_weights_for_actor_fwd_ref(rollout_id=100)
 
     await client.stop()
+
 
 asyncio.run(main())
 ```
@@ -570,10 +573,7 @@ In-memory topology database with lifecycle management.
 **Example Usage:**
 
 ```python
-manager = TopologyManager(
-    config=TopologyConfig(role_mappings={"actor": "rollout"}),
-    heartbeat_timeout=30.0
-)
+manager = TopologyManager(config=TopologyConfig(role_mappings={"actor": "rollout"}), heartbeat_timeout=30.0)
 
 # Register nodes
 manager.register(RoleInfo(role_name="actor", rank=0, ip="10.0.0.1", port=20000))
@@ -693,7 +693,7 @@ config = DCSConfig(
     backend_type=BackendType.TCP,  # TCP for long-distance
     tcp_nodelay=True,
     pinned_memory=True,
-    tensor_fusion_threshold=10*1024*1024,  # 10MB for TCP
+    tensor_fusion_threshold=10 * 1024 * 1024,  # 10MB for TCP
 )
 
 client = CheckpointEngineClient(
@@ -732,9 +732,9 @@ config.pinned_memory = True  # Default, recommended for GPU
 For TCP backend:
 
 ```python
-config.tcp_nodelay = True              # Disable Nagle's algorithm
-config.tcp_buffer_size = 65536         # 64KB buffers
-config.comm_base_port = 20000          # Base port
+config.tcp_nodelay = True  # Disable Nagle's algorithm
+config.tcp_buffer_size = 65536  # 64KB buffers
+config.comm_base_port = 20000  # Base port
 ```
 
 ### Heartbeat
@@ -742,8 +742,8 @@ config.comm_base_port = 20000          # Base port
 Adjust for network reliability:
 
 ```python
-config.heartbeat_interval_seconds = 5.0   # Every 5 seconds
-config.heartbeat_timeout_seconds = 30.0   # 30 second deadline
+config.heartbeat_interval_seconds = 5.0  # Every 5 seconds
+config.heartbeat_timeout_seconds = 30.0  # 30 second deadline
 ```
 
 ______________________________________________________________________
@@ -840,7 +840,7 @@ role_info = RoleInfo(
         "pp_size": 2,
         "gpu_model": "A100",
         "memory_gb": 80,
-    }
+    },
 )
 
 client = CheckpointEngineClient(

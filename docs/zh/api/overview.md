@@ -84,12 +84,7 @@ health_manager.start(on_unhealthy=callback_fn)
 ```python
 from relax.utils.types import Sample
 
-sample = Sample(
-    prompt="法国的首都是什么？",
-    response="巴黎",
-    reward=1.0,
-    metadata={"source": "dataset"}
-)
+sample = Sample(prompt="法国的首都是什么？", response="巴黎", reward=1.0, metadata={"source": "dataset"})
 ```
 
 ### Episode（回合）
@@ -97,11 +92,7 @@ sample = Sample(
 ```python
 from relax.utils.types import Episode
 
-episode = Episode(
-    samples=[sample1, sample2, sample3],
-    total_reward=2.5,
-    length=3
-)
+episode = Episode(samples=[sample1, sample2, sample3], total_reward=2.5, length=3)
 ```
 
 ## 配置
@@ -139,11 +130,8 @@ Relax 在整个代码库中使用类型提示：
 from typing import Dict, List, Optional
 from relax.components import Actor
 
-def train_actor(
-    actor: Actor,
-    episodes: List[Episode],
-    learning_rate: float = 1e-5
-) -> Dict[str, float]:
+
+def train_actor(actor: Actor, episodes: List[Episode], learning_rate: float = 1e-5) -> Dict[str, float]:
     """在 episodes 上训练 actor。"""
     ...
 ```
@@ -153,11 +141,7 @@ def train_actor(
 常见异常：
 
 ```python
-from relax.exceptions import (
-    ConfigurationError,
-    ServiceDeploymentError,
-    CheckpointError
-)
+from relax.exceptions import ConfigurationError, ServiceDeploymentError, CheckpointError
 
 try:
     controller.deploy_services()

@@ -178,12 +178,12 @@ Hook 通过点分路径加载（`importlib.import_module` + `getattr`），因�
 
 ```python
 def my_hook(
-    args,                # argparse.Namespace，完整训练参数
-    hf_path: str,        # 已展开占位符的绝对路径，例如 ".../iter_42"
-    rollout_id: int,     # 当前 rollout 号
+    args,  # argparse.Namespace，完整训练参数
+    hf_path: str,  # 已展开占位符的绝对路径，例如 ".../iter_42"
+    rollout_id: int,  # 当前 rollout 号
     *,
-    dtype: str,          # "bf16" 或 "fp8"
-    is_lora: bool,       # 训练是否启用 LoRA（True 时 hf_path 下含 lora_adapter/ 子目录）
+    dtype: str,  # "bf16" 或 "fp8"
+    is_lora: bool,  # 训练是否启用 LoRA（True 时 hf_path 下含 lora_adapter/ 子目录）
 ) -> None: ...
 ```
 

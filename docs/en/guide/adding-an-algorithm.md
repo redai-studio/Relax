@@ -117,6 +117,7 @@ def normalize_my_strategy(args, samples, raw_rewards):
     ...
     return normalized  # one scalar per sample
 
+
 REWARD_NORMALIZERS["my_strategy"] = normalize_my_strategy
 ```
 
@@ -132,6 +133,7 @@ returning `(advantages, returns)`, both `list[Tensor]`:
 def advantage_my_algo(args, *, rewards, kl, **_unused):
     ...
     return advantages, returns
+
 
 ADVANTAGE_FNS["my_algo"] = advantage_my_algo
 ```

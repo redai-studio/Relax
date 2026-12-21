@@ -23,6 +23,7 @@ Concrete code examples extracted from the Relax codebase.
 import re
 import torch
 
+
 def convert_qwen2_to_hf(args, name, param):
     # 全局参数
     if name == "module.module.embedding.word_embeddings.weight":
@@ -51,9 +52,7 @@ def convert_qwen2_to_hf(args, name, param):
         elif rest == "self_attention.linear_qkv.weight":
             # GQA 拆分：Megatron 按 [Q_group0, K0, V0, Q_group1, K1, V1, ...] 排列
             param = param.view(args.num_query_groups, -1, head_dim, args.hidden_size)
-            q_param, k_param, v_param = torch.split(
-                param, split_size_or_sections=[value_num_per_group, 1, 1], dim=1
-            )
+            q_param, k_param, v_param = torch.split(param, split_size_or_sections=[value_num_per_group, 1, 1], dim=1)
             q_param = q_param.reshape(-1, args.hidden_size)
             k_param = k_param.reshape(-1, args.hidden_size)
             v_param = v_param.reshape(-1, args.hidden_size)
@@ -99,6 +98,7 @@ def convert_qwen2_to_hf(args, name, param):
 ```python
 from slime.utils.misc import get_hf_config
 
+
 def convert_qwen3_5_to_hf(args, name, param):
     # 1. MTP (Multi-Token Prediction) 层代理
     if "mtp.layers" in name:
@@ -108,7 +108,7 @@ def convert_qwen3_5_to_hf(args, name, param):
 
     # 2. 归一化 module prefix (Qwen3.5 多了 language_model 层级)
     if name.startswith("module.module.language_model."):
-        name = "module.module." + name[len("module.module.language_model."):]
+        name = "module.module." + name[len("module.module.language_model.") :]
     while name.startswith("module.module.module."):
         name = name.replace("module.module.module.", "module.module.", 1)
 
@@ -166,7 +166,7 @@ def all_gather_param(args, name: str, param: torch.nn.Parameter) -> torch.Tensor
         config = get_hf_config(args.hf_checkpoint).text_config
         qk_dim = config.linear_key_head_dim * config.linear_num_key_heads
         v_dim = config.linear_value_head_dim * config.linear_num_value_heads
-        qk_dim = qk_dim // tp_size    # 每个 TP rank 持有的 qk 维度
+        qk_dim = qk_dim // tp_size  # 每个 TP rank 持有的 qk 维度
         v_dim = v_dim // tp_size
 
         q = param[torch.arange(qk_dim)]
@@ -237,6 +237,7 @@ def chunk_param(args, name, target_param, full_param):
 # 顶部 import（按字母序）
 from .qwen3_5 import convert_qwen3_5_to_hf
 
+
 # 路由函数（注意顺序：具体 → 通用）
 def _convert_to_hf_core(args, model_name, name, param):
     if "glm4moelite" in model_name or "deepseekv3" in model_name:
@@ -251,11 +252,11 @@ def _convert_to_hf_core(args, model_name, name, param):
         converted_named_tensors = convert_qwen3moe_to_hf(args, name, param)
     elif "qwen3next" in model_name:
         converted_named_tensors = convert_qwen3_next_to_hf(args, name, param)
-    elif "qwen3_5" in model_name:                          # ← 更具体
+    elif "qwen3_5" in model_name:  # ← 更具体
         converted_named_tensors = convert_qwen3_5_to_hf(args, name, param)
     elif "qwen3vl" in model_name:
         converted_named_tensors = convert_qwen3vl_to_hf(args, name, param)
-    elif "qwen2" in model_name or "qwen3" in model_name:   # ← 更通用
+    elif "qwen2" in model_name or "qwen3" in model_name:  # ← 更通用
         converted_named_tensors = convert_qwen2_to_hf(args, name, param)
     ...
 ```

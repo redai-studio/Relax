@@ -178,12 +178,12 @@ A ready-made example lives at `scripts/tools/model_upload_hook.py`; its `push_to
 
 ```python
 def my_hook(
-    args,                # argparse.Namespace, full training args
-    hf_path: str,        # absolute path with the placeholder expanded, e.g. ".../iter_42"
-    rollout_id: int,     # current rollout id
+    args,  # argparse.Namespace, full training args
+    hf_path: str,  # absolute path with the placeholder expanded, e.g. ".../iter_42"
+    rollout_id: int,  # current rollout id
     *,
-    dtype: str,          # "bf16" or "fp8"
-    is_lora: bool,       # whether LoRA is enabled (True means hf_path contains a lora_adapter/ subdir)
+    dtype: str,  # "bf16" or "fp8"
+    is_lora: bool,  # whether LoRA is enabled (True means hf_path contains a lora_adapter/ subdir)
 ) -> None: ...
 ```
 

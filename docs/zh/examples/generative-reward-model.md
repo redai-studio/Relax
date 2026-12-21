@@ -402,6 +402,7 @@ MODULE_TO_ROUTE_KEY = {
     "final_answer": "final_answer_judge",
 }
 
+
 async def agentic_reward_func(args, sample, **kwargs) -> dict:
     genrm_client = get_genrm_client()
     per_step_scores = []
@@ -436,6 +437,7 @@ DAPO_GENRM_PROMPT_TEMPLATE = """Below are two answers to a question. ...
 [Model_answer] : {predict_str}
 Judgement:"""
 
+
 def _format_messages(question, ground_truth, predict_str):
     # 提取 "Answer:" 之后的部分，若无则截取末尾 300 字符
     if "Answer:" in predict_str:
@@ -443,12 +445,15 @@ def _format_messages(question, ground_truth, predict_str):
     else:
         predict_str = predict_str[-300:]
     prompt = DAPO_GENRM_PROMPT_TEMPLATE.format(
-        question=question, ground_truth=ground_truth, predict_str=predict_str,
+        question=question,
+        ground_truth=ground_truth,
+        predict_str=predict_str,
     )
     return [{"role": "user", "content": prompt}]
 
+
 async def async_compute_score_genrm(args, sample) -> dict:
-    genrm_client = get_genrm_client()          # 单例 HTTP 客户端
+    genrm_client = get_genrm_client()  # 单例 HTTP 客户端
     question = sample.metadata.get("question", "")
     ground_truth = sample.metadata.get("label", "")
     messages = _format_messages(question, ground_truth, sample.response)

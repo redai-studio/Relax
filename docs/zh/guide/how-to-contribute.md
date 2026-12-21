@@ -146,14 +146,10 @@ git push origin feat/your-change
 示例：
 
 ```python
-def compute_reward(
-    response: str,
-    ground_truth: dict,
-    reward_type: str = "f1"
-) -> float:
+def compute_reward(response: str, ground_truth: dict, reward_type: str = "f1") -> float:
     """
     计算生成响应的奖励分数。
-    
+
     Args:
         response: 模型生成的响应
         ground_truth: 真实数据
@@ -181,6 +177,7 @@ def compute_reward(
 
 ```python
 from relax.utils.metrics.client import MetricsClient
+
 
 def test_metrics_client_log_metric():
     """测试记录指标。"""
