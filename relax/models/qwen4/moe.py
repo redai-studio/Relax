@@ -128,6 +128,20 @@ def _dgrad(weights, gradient, counts, output_dtype):
     return out
 
 
+def _wgrad_operands(tensor: Tensor, counts: tuple[int, ...], padded: list[int]) -> list[Tensor]:
+    parts = tensor.split(counts)
+    if all(n == k for n, k in zip(counts, padded, strict=True)):
+        return list(parts)
+    # Pack once per operand, keeping the zeros inside each expert's K interval.
+    zeros = tensor.new_zeros((127, tensor.size(1)))
+    pieces = []
+    for part, k in zip(parts, padded, strict=True):
+        pieces.append(part)
+        if k > part.size(0):
+            pieces.append(zeros[: k - part.size(0)])
+    return list(torch.cat(pieces).split(padded))
+
+
 def _wgrad(inputs, gradient, weights, counts, fused):
     if fused:
         assert all(
@@ -140,14 +154,17 @@ def _wgrad(inputs, gradient, weights, counts, fused):
         output = [w.main_grad for w in weights]
     else:
         output = [torch.empty_like(w, dtype=torch.float32) for w in weights]
+    # cuBLAS issue 6580689: split-K can drop trailing rows in dY.T @ X.
+    # Align only expert weight gradients. Dispatch, forward and dgrad use the true counts.
+    padded = [(n + 127) // 128 * 128 for n in counts]
     general_grouped_gemm(
-        list(torch.split(inputs, counts)),
-        list(torch.split(gradient, counts)),
+        _wgrad_operands(inputs, counts, padded),
+        _wgrad_operands(gradient, counts, padded),
         output,
         [None] * len(weights),
         torch.float32,
         layout="NT",
-        m_splits=list(counts),
+        m_splits=padded,
         grad=True,
         accumulate=fused,
     )
