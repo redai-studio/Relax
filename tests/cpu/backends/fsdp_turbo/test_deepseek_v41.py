@@ -57,7 +57,7 @@ def test_deepseek_v41_dcp_keeps_hf_engram_shards_and_restores_adamw(
     model = torch.nn.Module()
     model.tables = torch.nn.ModuleList([torch.nn.Embedding(2, 2), torch.nn.Embedding(2, 2)])
     model.proj = torch.nn.Linear(2, 1)
-    # FSDPTurbo marks owner-local CPU weights after VP sharding.
+    # FSDPTurbo marks owner-local CPU weights after sharding the Engram table.
     for table in model.tables:
         table.weight.requires_grad_(False)
         table.weight._engram_host_offload = True
@@ -70,7 +70,7 @@ def test_deepseek_v41_dcp_keeps_hf_engram_shards_and_restores_adamw(
     checkpoint._save_dcp(str(tmp_path), model, old, 4)
     assert [id(p) for p in old.param_groups[0]["params"]] == param_ids
     with torch.no_grad():
-        # Resume with a different VP owner. Its freshly loaded HF rows must survive the DCP restore.
+        # Resume with a different shard owner. Its freshly loaded HF rows must survive the DCP restore.
         for i, table in enumerate(model.tables):
             table.weight.fill_(7 + i)
         model.proj.weight.zero_()

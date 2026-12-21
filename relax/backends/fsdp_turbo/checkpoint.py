@@ -248,7 +248,7 @@ def _without_vp_tables(
 
 
 def _frozen_host_engram_params(model: torch.nn.Module) -> dict[str, torch.nn.Parameter]:
-    # Native Engram emits weight.vp_shard_* keys that DCP cannot resolve as parameter names.
+    # Engram adds shard suffixes to weight keys that DCP cannot resolve as parameter names.
     # Frozen shards are already loaded from HF on each rank before resume.
     tables = {name: p for name, p in model.named_parameters() if getattr(p, "_engram_host_offload", False)}
     if any(p.requires_grad for p in tables.values()):

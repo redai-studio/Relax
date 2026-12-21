@@ -7,7 +7,7 @@ set -eo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 RELAX_ROOT="$(cd -- "$SCRIPT_DIR/../../.." && pwd)"
 TURBO_CONFIG="${TURBO_CONFIG:-$RELAX_ROOT/configs/turbo_config/deepseek_v41_flash.yaml}"
-: "${FSDP_TURBO_ROOT:?Set FSDP_TURBO_ROOT to the patched FSDPTurbo checkout}"
+FSDP_TURBO_ROOT="${FSDP_TURBO_ROOT:-$HOME/FSDPTurbo}"
 HF_CHECKPOINT="${HF_CHECKPOINT:-${MODEL_DIR:?Set MODEL_DIR to the composite BF16 checkpoint directory}}"
 DATA_PATH="${DATA_PATH:-${DATA_DIR:?Set DATA_DIR to the directory containing train.jsonl}/train.jsonl}"
 EXP_NAME="${EXP_NAME:-deepseek-v4.1-flash-sft-fsdp-turbo-256xnpu}"

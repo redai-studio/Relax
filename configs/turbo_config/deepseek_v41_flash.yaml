@@ -7,21 +7,17 @@ model:
   torch_dtype: fp32
   head_compute_dtype: bf16
   engram_storage_backend: host_offload
+  use_fused_clipped_swiglu: true
+  use_fused_vision_flash_attn: true
+  use_sparse_flash_attn: false
+  use_fused_lightning_indexer: false
+  use_fused_compressor: false
+  use_triton_inplace_rope: false
+  use_fused_partial_rotary: false
+  engram_gate_impl: eager
 ops:
-  clipped_swiglu: ascendc
-  compressor: eager
-  sparse_flash_mla: eager
-  lightning_indexer_v2: eager
-  sparse_lightning_indexer: eager
-  hf32_linear: ascendc
-  einsum: eager
-  vision_flash_attention: ascendc
-  rope: ascendc
-  inplace_rope: eager
-  partial_rope: eager
   mhc_pre_sinkhorn_premix: eager
-  mhc_post: ascendc
-  engram_gate: eager
+  mhc_post: eager
 optimizer:
   optimizer_type: AdamW
   weight_decay: 0.0
