@@ -37,6 +37,7 @@ known-third-party = [
 ]
 
 [tool.ruff.format]
+exclude = ["*.md"]
 quote-style = "double"
 indent-style = "space"
 docstring-code-format = true
