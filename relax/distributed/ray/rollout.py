@@ -5706,6 +5706,33 @@ def start_rollout_servers(args, pg) -> dict[str, RolloutServer]:
         raise
 
 
+def _validate_fsdp_turbo_engine_groups(args, model_cfg) -> None:
+    """Reject engine-group parallelism unsupported by the colocated weight
+    sync.
+
+    Engine-level DP/PP stay rejected. Attention DP is supported when enabled
+    through the CLI flag; a YAML-only ``attn_dp_size`` override is rejected
+    because the PLE shard sync follows the CLI-derived
+    ``sglang_enable_dp_attention`` and would silently miss shards.
+    """
+    for group in model_cfg.engine_groups:
+        if group.worker_type == "placeholder":
+            continue
+        for field in ("dp_size", "pp_size"):
+            value = group.overrides.get(field, getattr(args, f"sglang_{field}", 1))
+            if int(value or 1) != 1:
+                raise ValueError(f"fsdp_turbo weight synchronization requires final SGLang {field}=1")
+        attn_dp = int(group.overrides.get("attn_dp_size", getattr(args, "sglang_attn_dp_size", 1)) or 1)
+        if attn_dp > 1 and not getattr(args, "sglang_enable_dp_attention", False):
+            raise ValueError(
+                "fsdp_turbo weight synchronization requires --sglang-attn-dp-size to enable engine-group "
+                "attn_dp_size (the PLE shard sync follows the CLI-derived flag)"
+            )
+        tp_size = int(group.overrides.get("tp_size", group.num_gpus_per_engine))
+        if tp_size != group.num_gpus_per_engine:
+            raise ValueError("fsdp_turbo SGLang tp_size must match the allocated GPUs per engine")
+
+
 def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup]) -> dict[str, RolloutServer]:
     """Start rollout servers: one per model, each with its own router.
 
@@ -5729,16 +5756,7 @@ def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup]) -> 
         model_cfg.resolve(args)
 
         if model_idx == 0 and args.train_backend == "fsdp_turbo":
-            for group in model_cfg.engine_groups:
-                if group.worker_type == "placeholder":
-                    continue
-                for field in ("dp_size", "pp_size", "attn_dp_size"):
-                    value = group.overrides.get(field, getattr(args, f"sglang_{field}", 1))
-                    if int(value or 1) != 1:
-                        raise ValueError(f"fsdp_turbo weight synchronization requires final SGLang {field}=1")
-                tp_size = int(group.overrides.get("tp_size", group.num_gpus_per_engine))
-                if tp_size != group.num_gpus_per_engine:
-                    raise ValueError("fsdp_turbo SGLang tp_size must match the allocated GPUs per engine")
+            _validate_fsdp_turbo_engine_groups(args, model_cfg)
 
         has_pd = model_cfg.has_pd_disaggregation
         endpoint = (args.sglang_router_ip, args.sglang_router_port)

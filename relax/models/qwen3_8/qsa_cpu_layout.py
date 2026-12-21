@@ -14,6 +14,7 @@ from megatron.core.transformer.experimental_attention_variant import qsa
 from torch import Tensor
 
 from relax.backends.megatron.qsa_layout_metadata import get_cpu_layout
+from relax.models.qwen3_8.qsa_pool import pool_complete_blocks
 
 
 _layout: ContextVar[tuple[int, int, tuple[int, ...]] | None] = ContextVar("qsa_cpu_layout", default=None)
@@ -69,26 +70,7 @@ def _pool_keys(
     layout = _layout.get()
     if layout is None:
         return qsa.QSAIndexer._relax_native_pool_keys(self, raw_keys, doc_ids, positions, max_doc_len)
-    R = self.compress_ratio
-    n_docs = layout[0]
-    n_blocks_max = max_doc_len // R
-    D = raw_keys.shape[-1]
-    block_of_token = positions.long() // R
-    in_block = block_of_token < n_blocks_max  # tokens of the incomplete tail are dropped
-    # A block is complete when its document has >= (block+1)*R tokens.
-    doc_lens = torch.zeros(n_docs, dtype=torch.long, device=raw_keys.device)
-    doc_lens.scatter_add_(0, doc_ids.long(), torch.ones_like(doc_ids, dtype=torch.long))
-    blocks_per_doc = doc_lens // R
-    block_valid = torch.arange(n_blocks_max, device=raw_keys.device).unsqueeze(0) < blocks_per_doc.unsqueeze(1)
-    flat_index = (doc_ids.long() * n_blocks_max + block_of_token)[in_block]
-    pooled = torch.zeros(n_docs * n_blocks_max, D, dtype=torch.float32, device=raw_keys.device)
-    pooled.index_add_(0, flat_index, raw_keys[in_block].float())
-    pooled = (pooled / R).to(raw_keys.dtype).view(n_docs, n_blocks_max, D)
-    pooled = pooled * block_valid.unsqueeze(-1).to(pooled.dtype)
-    block_positions = (
-        (torch.arange(n_blocks_max, device=raw_keys.device, dtype=torch.long) * R).unsqueeze(0).expand(n_docs, -1)
-    )
-    return pooled, block_positions, block_valid
+    return pool_complete_blocks(raw_keys, doc_ids, layout[0], max_doc_len, self.compress_ratio)
 
 
 @torch.no_grad()

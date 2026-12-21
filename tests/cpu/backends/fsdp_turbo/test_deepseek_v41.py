@@ -15,6 +15,7 @@ from relax.backends.fsdp_turbo import checkpoint
 from relax.backends.fsdp_turbo.deepseek_v41 import PAD_MULTIPLE, forward_nll
 from relax.backends.fsdp_turbo.deepseek_v41_weights import Checkpoint
 from relax.backends.fsdp_turbo.model_utils import build_turbo_model, sft_microbatch_loss, sft_microbatch_nll_stats
+from relax.backends.fsdp_turbo.performance_config import PerformanceConfig
 from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_dp_size, validate_turbo_config
 
 
@@ -132,7 +133,10 @@ def test_deepseek_v41_splits_only_sample_mean_training_before_forward(monkeypatc
     trainer = actor.FSDPTurboTrainRayActor.__new__(actor.FSDPTurboTrainRayActor)
     trainer.args = SimpleNamespace(loss_type="sft", micro_batch_size=3, calculate_per_token_loss=False)
     trainer.turbo = _NativeHead()
-    trainer.turbo.config = SimpleNamespace(distributed=SimpleNamespace(kv_allgather_parallel_size=2))
+    trainer._rl_train_packing = None
+    trainer.turbo.config = SimpleNamespace(
+        distributed=SimpleNamespace(kv_allgather_parallel_size=2), relax_performance=PerformanceConfig()
+    )
     trainer.turbo.sft_pad_multiple = PAD_MULTIPLE
     lengths = [4864, 5376, 6400]
     dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
