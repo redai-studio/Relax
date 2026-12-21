@@ -23,7 +23,6 @@ from relax.backends.fsdp_turbo.model_utils import (
     training_options,
     uses_native_cp,
 )
-from relax.backends.fsdp_turbo.performance_config import build_optimizer
 
 
 def test_partial_offload_selects_last_moe_layers_only() -> None:
@@ -190,23 +189,36 @@ def test_model_training_options() -> None:
     assert not smoke.configured_swap
 
 
-def test_swap_factory_preserves_budgets_and_legacy_frozen_filter(monkeypatch) -> None:
-    create_optimizer, legacy_create = Mock(), Mock()
+@pytest.mark.parametrize(("kind", "kimi"), [("AdamW", False), ("AdamWSwap", False), ("AdamWSwap", True)])
+def test_actor_optimizer_factory(monkeypatch, kind, kimi) -> None:
+    from .test_actor_final_eval import _shell
+
+    shell = _shell()
+    create_optimizer, legacy_create, schedule, hook = Mock(), Mock(), Mock(), Mock()
     factories = "fsdp_turbo.training.factories"
+    monkeypatch.setitem(sys.modules, "fsdp_turbo.quantization.cache", SimpleNamespace(hook_optimizer_step=hook))
     monkeypatch.setitem(
-        sys.modules, factories, SimpleNamespace(OptimizerFactory=SimpleNamespace(create=legacy_create))
+        sys.modules,
+        factories,
+        SimpleNamespace(
+            OptimizerFactory=SimpleNamespace(create=legacy_create), SchedulerFactory=SimpleNamespace(create=schedule)
+        ),
     )
     monkeypatch.setitem(
         sys.modules, factories + ".optimizer_factory", SimpleNamespace(create_optimizer=create_optimizer)
     )
-    turbo = nn.Module()
+    turbo = shell.turbo = nn.Module()
     turbo.model = nn.Linear(2, 2)
     turbo.model.bias.requires_grad_(False)
+    if kimi:
+        turbo.model._relax_kimi_sft = True
     optimizer = SimpleNamespace(
-        optimizer_type="AdamWSwap",
+        optimizer_type=kind,
         prefetch_states_at_backward=None,
         resident_states_ratio=0.3,
         lr=1e-5,
+        min_lr=1e-6,
+        lr_scheduler_type="CosineAnnealingLR",
         weight_decay=0.1,
         adam_beta1=0.9,
         adam_beta2=0.95,
@@ -214,14 +226,24 @@ def test_swap_factory_preserves_budgets_and_legacy_frozen_filter(monkeypatch) ->
     )
     config = turbo.config = SimpleNamespace(
         optimizer=optimizer,
+        run=SimpleNamespace(max_steps=1000),
         distributed=SimpleNamespace(expert_parallel_size=64),
         dram_pool=object(),
-        relax_performance=SimpleNamespace(adamw_fused=False, adamw_foreach=None),
+        relax_performance=SimpleNamespace(adamw_fused=kimi or kind == "AdamW", adamw_foreach=None),
     )
-    build_optimizer(turbo, config, configured_swap=training_options(turbo).configured_swap)
-    assert legacy_create.call_args.args[1] == [turbo.model.weight]
-    turbo.model._relax_kimi_sft = True
-    config.relax_performance.adamw_fused = True
-    build_optimizer(turbo, config, configured_swap=training_options(turbo).configured_swap)
-    create_optimizer.assert_called_once_with(turbo, config=optimizer, ep_size=64, dram_pool=config.dram_pool)
-    legacy_create.assert_called_once()
+    shell._training_options = training_options(turbo)
+    shell._init_optimizer(shell.args, config)
+    if kimi:
+        create_optimizer.assert_called_once_with(turbo, config=optimizer, ep_size=64, dram_pool=config.dram_pool)
+        legacy_create.assert_not_called()
+        assert shell.optimizer is create_optimizer.return_value
+    else:
+        create_optimizer.assert_not_called()
+        legacy_create.assert_called_once()
+        assert shell.optimizer is legacy_create.return_value
+        if kind == "AdamWSwap":
+            assert legacy_create.call_args.args[1] == [turbo.model.weight]
+        else:
+            assert legacy_create.call_args.kwargs["fused"]
+    hook.assert_called_once_with(turbo, shell.optimizer)
+    schedule.assert_called_once_with("CosineAnnealingLR", shell.optimizer, T_max=1000, eta_min=optimizer.min_lr)

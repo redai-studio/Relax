@@ -270,14 +270,40 @@ class FSDPTurboTrainRayActor(TrainRayActor):
     def _init_optimizer(self, args: Namespace, turbo_config) -> None:
         """Initialize the optimizer and its learning-rate schedule."""
         from fsdp_turbo.quantization.cache import hook_optimizer_step
-        from fsdp_turbo.training.factories import SchedulerFactory
+        from fsdp_turbo.training.factories import OptimizerFactory, SchedulerFactory
 
-        from .performance_config import build_optimizer
+        from .performance_config import optimizer_options
 
         optimizer_config = turbo_config.optimizer
-        self.optimizer = build_optimizer(
-            self.turbo, turbo_config, configured_swap=self._training_options.configured_swap
-        )
+        if self._training_options.configured_swap:
+            from fsdp_turbo.training.factories.optimizer_factory import create_optimizer
+
+            # The config-aware factory owns swap budgets, state placement and the fused kernel.
+            if turbo_config.relax_performance.adamw_foreach:
+                raise ValueError("AdamWSwap does not support adamw_foreach")
+            if optimizer_config.prefetch_states_at_backward:
+                raise ValueError("Configured AdamWSwap requires prefetch_states_at_backward: null")
+            self.optimizer = create_optimizer(
+                self.turbo,
+                config=optimizer_config,
+                ep_size=turbo_config.distributed.expert_parallel_size,
+                dram_pool=turbo_config.dram_pool,
+            )
+        else:
+            params = self.turbo.parameters()
+            if optimizer_config.optimizer_type == "AdamWSwap":
+                # AdamWSwap allocates state eagerly, including for frozen CPU embeddings.
+                params = [param for param in params if param.requires_grad]
+
+            self.optimizer = OptimizerFactory.create(
+                optimizer_config.optimizer_type,
+                params,
+                lr=optimizer_config.lr,
+                weight_decay=optimizer_config.weight_decay,
+                betas=(optimizer_config.adam_beta1, optimizer_config.adam_beta2),
+                eps=optimizer_config.adam_epsilon,
+                **optimizer_options(turbo_config),
+            )
         hook_optimizer_step(self.turbo, self.optimizer)
         total_steps = (
             int(turbo_config.run.max_steps) if int(turbo_config.run.max_steps) > 0 else max(int(args.num_rollout), 1)
