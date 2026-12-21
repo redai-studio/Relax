@@ -83,7 +83,8 @@ jobs:
         run: |
           set -euo pipefail
           HOST_UV_CACHE_DIR="$HOME/.cache/uv"
-          mkdir -p "$HOST_UV_CACHE_DIR" "$ARTIFACT_DIR"
+          HOST_JIT_CACHE_DIR="$HOME/.cache/jit"
+          mkdir -p "$HOST_UV_CACHE_DIR" "$HOST_JIT_CACHE_DIR" "$ARTIFACT_DIR"
 
           # Each runner provisions the cases' model and dataset files in ~/model and ~/data.
           # Keep Ray processes, network, IPC and /tmp private to this container.
@@ -94,6 +95,7 @@ jobs:
             -v "$GITHUB_WORKSPACE:/source:ro" \
             -v "$ARTIFACT_DIR:/artifacts" \
             -v "$HOST_UV_CACHE_DIR:$UV_CACHE_DIR" \
+            -v "$HOST_JIT_CACHE_DIR:/jit-cache" \
             --mount "type=bind,source=$HOME/model,target=/models,readonly" \
             --mount "type=bind,source=$HOME/data,target=/data,readonly" \
             --workdir /workspace/Relax \
@@ -106,6 +108,9 @@ jobs:
             --env CLEARML_CONFIG_FILE=/source/.github/ci/clearml.conf \
             --env UV_CACHE_DIR \
             --env UV_LINK_MODE \
+            --env TILELANG_CACHE_DIR=/jit-cache/tilelang \
+            --env TRITON_CACHE_DIR=/jit-cache/triton \
+            --env TORCHINDUCTOR_CACHE_DIR=/jit-cache/inductor \
             --env http_proxy \
             --env https_proxy \
             --env no_proxy \
