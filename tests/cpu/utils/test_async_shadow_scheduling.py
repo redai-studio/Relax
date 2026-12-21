@@ -1,10 +1,10 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""CPU tests for P1-E policy-aware async shadow scheduling and wait breakdown."""
+"""CPU tests for P1-E policy-aware async shadow scheduling and wait
+breakdown."""
 
 from __future__ import annotations
 
-import math
 import unittest
 
 from relax.utils.async_scheduling import (
@@ -157,10 +157,7 @@ class TestAsyncShadowScheduling(unittest.TestCase):
         )
 
         # 3 consecutive high-drift windows -> tighten 4 -> 3 on window 2.
-        actions = [
-            ctrl.observe(ShadowWindowObservation(i, 10 + i, [9 + i], high_drift)).action
-            for i in range(3)
-        ]
+        actions = [ctrl.observe(ShadowWindowObservation(i, 10 + i, [9 + i], high_drift)).action for i in range(3)]
         self.assertEqual(actions, [ShadowAction.HOLD, ShadowAction.HOLD, ShadowAction.TIGHTEN])
         self.assertEqual(ctrl.effective_staleness, 3)
 
@@ -231,6 +228,40 @@ class TestAsyncShadowScheduling(unittest.TestCase):
         self.assertEqual(result.relax_count, 1)
         self.assertGreaterEqual(result.static_fallback_count, 3)
         self.assertGreater(result.total_estimated_wait_saved_s, 0.0)
+
+    def test_from_args_validation_and_missing_engine_mismatch_guard(self) -> None:
+        args = type(
+            "Args",
+            (),
+            {
+                "max_staleness": 3,
+                "async_shadow_drift_high": 0.3,
+                "async_shadow_drift_low": 0.1,
+                "async_shadow_engine_mismatch_threshold": 0.15,
+                "async_shadow_streak": 2,
+                "async_shadow_cooldown": 4,
+                "true_on_policy_mode": False,
+            },
+        )()
+        cfg = ShadowSchedulerConfig.from_args(args)
+        self.assertEqual(cfg.user_max_staleness, 3)
+        self.assertEqual(cfg.tighten_streak, 2)
+        self.assertEqual(cfg.cooldown_windows, 4)
+
+        bad_args = type(
+            "Args",
+            (),
+            {"max_staleness": 3, "async_shadow_drift_high": 0.05, "async_shadow_drift_low": 0.1},
+        )()
+        with self.assertRaises(ValueError):
+            ShadowSchedulerConfig.from_args(bad_args)
+
+        # Explicitly guard missing engine_mismatch_p90 without relying on bare assert.
+        ctrl = ShadowSchedulingController(cfg)
+        no_ref_drift = _make_drift_summary(engine_diff=0.0, policy_diff=0.4, include_same_version=False)
+        dec = ctrl.observe(ShadowWindowObservation(0, 5, [4], no_ref_drift))
+        self.assertEqual(dec.action, ShadowAction.STATIC_FALLBACK)
+        self.assertIn("missing_same_version_drift_evidence", dec.reason)
 
 
 if __name__ == "__main__":

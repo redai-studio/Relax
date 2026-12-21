@@ -4621,6 +4621,11 @@ def relax_validate_args(args):
             "whereas 'partial_rollout' introduces partial off-policy behavior. These two features are mutually exclusive."
         )
 
+    if getattr(args, "enable_async_shadow_scheduling", False):
+        from relax.utils.async_scheduling import ShadowSchedulerConfig
+
+        ShadowSchedulerConfig.from_args(args)
+
     if args.use_rollout_mm_embedding_replay:
         from relax.distributed.replay_manager.core import enable_reference_replay
         from relax.distributed.replay_manager.validation import validate_mm_embedding_replay_args

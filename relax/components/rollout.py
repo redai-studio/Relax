@@ -326,7 +326,8 @@ def evaluate_staleness_shadow(
     version_tracking_healthy: bool = True,
     is_final_backfill: bool = False,
 ) -> Any:
-    """Evaluate shadow staleness admission without mutating live rollout behavior."""
+    """Evaluate shadow staleness admission without mutating live rollout
+    behavior."""
     from relax.utils.async_scheduling import ShadowWindowObservation
 
     obs = ShadowWindowObservation(
@@ -612,6 +613,44 @@ class Rollout(Base):
                         else:
                             if wait_count > 0:
                                 self._logger.info(f"Rollout {local_step}: data system caught up after {wait_count}s")
+                            if getattr(self.config, "enable_async_shadow_scheduling", False):
+                                try:
+                                    shadow_ctrl = getattr(self, "_shadow_scheduler", None)
+                                    if shadow_ctrl is None:
+                                        from relax.utils.async_scheduling import (
+                                            ShadowSchedulerConfig,
+                                            ShadowSchedulingController,
+                                        )
+
+                                        shadow_ctrl = ShadowSchedulingController(
+                                            ShadowSchedulerConfig.from_args(self.config)
+                                        )
+                                        self._shadow_scheduler = shadow_ctrl
+                                    from relax.utils.async_scheduling import PartitionDelayBreakdown
+
+                                    decision = evaluate_staleness_shadow(
+                                        shadow_ctrl,
+                                        window_id=local_step,
+                                        partition_list=partition_list,
+                                        current_rollout_id=local_step,
+                                        drift=getattr(self, "_latest_shadow_drift_summary", None),
+                                        wait_breakdown=PartitionDelayBreakdown(
+                                            partition_id=f"train_{local_step}",
+                                            actor_wait_s=float(wait_count),
+                                            admission_wait_s=float(wait_count),
+                                        ),
+                                        is_final_backfill=bool(is_final_backfill_step),
+                                    )
+                                    self._logger.info(
+                                        f"Shadow scheduling step={local_step}: action={decision.action.value} "
+                                        f"effective_staleness={decision.recommended_effective_staleness} "
+                                        f"bottleneck={decision.dominant_bottleneck.value} "
+                                        f"reason={decision.reason}"
+                                    )
+                                except Exception as shadow_err:
+                                    self._logger.warning(
+                                        f"Shadow scheduling observation skipped at step {local_step}: {shadow_err}"
+                                    )
                             break
 
                     if restart_window:

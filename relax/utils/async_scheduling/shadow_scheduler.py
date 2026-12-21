@@ -21,7 +21,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Iterable, Sequence
+from typing import Any, Iterable, Sequence
 
 
 class PartitionWaitBottleneck(str, Enum):
@@ -38,7 +38,8 @@ class PartitionWaitBottleneck(str, Enum):
 
 @dataclass(frozen=True)
 class PartitionDelayBreakdown:
-    """Causal latency decomposition of the last group delaying a target partition.
+    """Causal latency decomposition of the last group delaying a target
+    partition.
 
     All durations are in seconds and represent non-overlapping segments along
     the critical path of the partition waited on by the Actor.
@@ -94,7 +95,8 @@ class PartitionDelayBreakdown:
         )
 
     def dominant_bottleneck(self, *, min_wait_s: float = 1e-6) -> PartitionWaitBottleneck:
-        """Identify the dominant cause of Actor wait without double-counting."""
+        """Identify the dominant cause of Actor wait without double-
+        counting."""
         if self.actor_wait_s <= min_wait_s:
             return PartitionWaitBottleneck.NONE
         buckets = (
@@ -111,8 +113,8 @@ class PartitionDelayBreakdown:
         return label
 
     def actionable_by_admission_window(self) -> bool:
-        """Return True only when partition wait is NOT dominated by request tail
-        or weight-sync pauses (which belong to separate projects)."""
+        """Return True only when partition wait is NOT dominated by request
+        tail or weight-sync pauses (which belong to separate projects)."""
         dom = self.dominant_bottleneck()
         return dom in (
             PartitionWaitBottleneck.ADMISSION_THROTTLE,
@@ -242,7 +244,8 @@ def _quantile(sorted_values: Sequence[float], q: float) -> float | None:
 
 @dataclass(frozen=True)
 class DriftBatchSummary:
-    """Trajectory-equal-weight summary separating engine mismatch vs policy drift."""
+    """Trajectory-equal-weight summary separating engine mismatch vs policy
+    drift."""
 
     total_trajectories: int
     total_valid_trajectories: int
@@ -278,7 +281,8 @@ def summarize_drift_batch(
     clip_nats: float = 2.0,
     zero_lag_total_baseline: float | None = None,
 ) -> DriftBatchSummary:
-    """Aggregate equal-weight trajectory drift scores for one observation window."""
+    """Aggregate equal-weight trajectory drift scores for one observation
+    window."""
     total_scores: list[float] = []
     engine_scores: list[float] = []
     policy_scores: list[float] = []
@@ -380,10 +384,27 @@ class ShadowSchedulerConfig:
         if self.tighten_streak < 1 or self.relax_streak < 1 or self.cooldown_windows < 0:
             raise ValueError("streaks must be >= 1 and cooldown >= 0")
 
+    @classmethod
+    def from_args(cls, args: Any) -> "ShadowSchedulerConfig":
+        """Build and validate shadow scheduler config from parsed Relax CLI
+        args."""
+        streak = int(getattr(args, "async_shadow_streak", 3))
+        return cls(
+            user_max_staleness=int(getattr(args, "max_staleness", 0)),
+            drift_high_threshold=float(getattr(args, "async_shadow_drift_high", 0.25)),
+            drift_low_threshold=float(getattr(args, "async_shadow_drift_low", 0.08)),
+            engine_mismatch_threshold=float(getattr(args, "async_shadow_engine_mismatch_threshold", 0.15)),
+            tighten_streak=streak,
+            relax_streak=streak,
+            cooldown_windows=int(getattr(args, "async_shadow_cooldown", 5)),
+            strict_on_policy=bool(getattr(args, "true_on_policy_mode", False)),
+        )
+
 
 @dataclass(frozen=True)
 class ShadowWindowObservation:
-    """One observation window fed into the shadow scheduler or offline replay."""
+    """One observation window fed into the shadow scheduler or offline
+    replay."""
 
     window_id: int
     current_rollout_id: int
@@ -526,7 +547,9 @@ class ShadowSchedulingController:
             self._cooldown_remaining = cfg.cooldown_windows
             self.reset_streaks()
             action = ShadowAction.TIGHTEN
-            reason = f"policy_drift_p90={policy_p90:.4f} > {cfg.drift_high_threshold:.4f} for {cfg.tighten_streak} windows"
+            reason = (
+                f"policy_drift_p90={policy_p90:.4f} > {cfg.drift_high_threshold:.4f} for {cfg.tighten_streak} windows"
+            )
         elif self._relax_streak >= cfg.relax_streak and self.effective_staleness < cfg.user_max_staleness:
             self.effective_staleness += 1
             self._cooldown_remaining = cfg.cooldown_windows
@@ -573,18 +596,17 @@ class ShadowSchedulingController:
             )
         if obs.drift.nonfinite_token_count > 0:
             return f"nonfinite_logprobs_detected ({obs.drift.nonfinite_token_count})"
-        assert obs.drift.engine_mismatch_p90 is not None
+        if obs.drift.engine_mismatch_p90 is None:
+            return "missing_same_version_drift_evidence"
         if obs.drift.engine_mismatch_p90 > cfg.engine_mismatch_threshold:
-            return (
-                f"engine_mismatch_spike "
-                f"({obs.drift.engine_mismatch_p90:.4f} > {cfg.engine_mismatch_threshold:.4f})"
-            )
+            return f"engine_mismatch_spike ({obs.drift.engine_mismatch_p90:.4f} > {cfg.engine_mismatch_threshold:.4f})"
         return None
 
 
 @dataclass(frozen=True)
 class ReplayResult:
-    """Verification summary of an offline shadow replay over historical windows."""
+    """Verification summary of an offline shadow replay over historical
+    windows."""
 
     decisions: tuple[ShadowDecision, ...]
     tighten_count: int
@@ -612,8 +634,8 @@ def replay_async_trace(
     config: ShadowSchedulerConfig,
 ) -> ReplayResult:
     """Replay historical async windows through ShadowSchedulingController and
-    check all V4 safety invariants (no deadlock, no bound violation, no backfill
-    blocking, no false trigger on engine mismatch)."""
+    check all V4 safety invariants (no deadlock, no bound violation, no
+    backfill blocking, no false trigger on engine mismatch)."""
     controller = ShadowSchedulingController(config)
     decisions: list[ShadowDecision] = []
     tighten_count = 0
@@ -647,7 +669,11 @@ def replay_async_trace(
         if abs(decision.recommended_effective_staleness - decision.previous_effective_staleness) > 1:
             bounds_violations += 1
 
-        if (obs.pending_backfill_deficit > 0 or obs.is_final_backfill) and decision.live_admitted and not decision.shadow_admitted:
+        if (
+            (obs.pending_backfill_deficit > 0 or obs.is_final_backfill)
+            and decision.live_admitted
+            and not decision.shadow_admitted
+        ):
             backfill_block_violations += 1
 
         if (
@@ -663,7 +689,11 @@ def replay_async_trace(
         # active partitions never advance.
         if decision.live_admitted and not decision.shadow_admitted and not obs.active_partition_steps:
             consecutive_blocked += 1
-        elif not decision.shadow_admitted and decision.recommended_effective_staleness <= 0 and config.user_max_staleness > 0:
+        elif (
+            not decision.shadow_admitted
+            and decision.recommended_effective_staleness <= 0
+            and config.user_max_staleness > 0
+        ):
             consecutive_blocked += 1
         else:
             consecutive_blocked = 0
