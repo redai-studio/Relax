@@ -126,6 +126,7 @@ def test_adjacent_engine_ranks_allocate_ports_on_their_own_nodes(patch_ray_get, 
         return engine
 
     host_a, host_b = "192.0.2.1", "192.0.2.2"
+    first_a, first_b = (18000, 19000) if gpus_per_engine == 4 else (21000, 22000)
     args = SimpleNamespace(
         num_gpus_per_node=8,
         rollout_num_gpus_per_engine=gpus_per_engine,
@@ -136,17 +137,17 @@ def test_adjacent_engine_ranks_allocate_ports_on_their_own_nodes(patch_ray_get, 
     ports, _ = _allocate_rollout_engine_addr_and_ports_normal(
         args=args,
         rollout_engines=[
-            (3, engine_on(host_a, 18000)),
-            (4, engine_on(host_b, 19000)),
-            (5, engine_on(host_a, 18000)),
-            (6, engine_on(host_b, 19000)),
+            (3, engine_on(host_a, first_a)),
+            (4, engine_on(host_b, first_b)),
+            (5, engine_on(host_a, first_a)),
+            (6, engine_on(host_b, first_b)),
         ],
         rank_offset=3,
         worker_type="prefill",
     )
 
     assert [ports[rank]["host"] for rank in (3, 4)] == [host_a, host_b]
-    for rank, first_port in [(3, 18000), (4, 19000)]:
+    for rank, first_port in [(3, first_a), (4, first_b)]:
         assert ports[rank]["port"] == first_port
         assert ports[rank]["nccl_port"] == first_port + 1
         assert ports[rank]["disaggregation_bootstrap_port"] == first_port + 2
@@ -158,11 +159,55 @@ def test_adjacent_engine_ranks_allocate_ports_on_their_own_nodes(patch_ray_get, 
         assert ports[6]["port"] == 19003 + 31
     else:
         # Multi-node engines derive local ports from dist_init_addr on every rank,
-        # so the shared block starts only where both hosts are free (19003 here).
-        assert ports[3]["dist_init_addr"] == f"{host_a}:19003"
+        # so the shared block starts only where both hosts are free (22003 here).
+        assert ports[3]["dist_init_addr"] == f"{host_a}:22003"
         assert ports[4]["dist_init_addr"] == ports[3]["dist_init_addr"]
-        assert ports[5]["port"] == 19003 + 31
-        assert ports[6]["port"] == 19003 + 31
+        assert ports[5]["port"] == 22003 + 31
+        assert ports[6]["port"] == 22003 + 31
+
+
+def test_multinode_rollout_defaults_base_port_to_20000_below_ephemeral(patch_ray_get):
+    """Multi-node rollout engines default to port 20000 (above Ray worker/GenRM
+    ports and below Linux's ephemeral range), while single-node stays at
+    15000."""
+    from relax.distributed.ray.rollout import _allocate_rollout_engine_addr_and_ports_normal
+
+    def engine_on(host: str):
+        engine = make_mock_engine()
+        engine._get_current_node_ip_and_free_port.remote.side_effect = lambda start_port=10000, consecutive=1: (
+            AwaitableValue((host, start_port))
+        )
+        return engine
+
+    single_args = SimpleNamespace(
+        num_gpus_per_node=8,
+        rollout_num_gpus_per_engine=8,
+        sglang_dp_size=1,
+        genrm_instances=None,
+        genrm_model_path=None,
+    )
+    single_ports, _ = _allocate_rollout_engine_addr_and_ports_normal(
+        args=single_args, rollout_engines=[(0, engine_on("192.0.2.1"))]
+    )
+    assert single_ports[0]["port"] == 15000
+    assert single_ports[0]["dist_init_addr"] == "192.0.2.1:15002"
+
+    multi_args = SimpleNamespace(
+        num_gpus_per_node=8,
+        rollout_num_gpus_per_engine=16,
+        sglang_dp_size=2,
+        genrm_instances=None,
+        genrm_model_path=None,
+    )
+    multi_ports, multi_cursors = _allocate_rollout_engine_addr_and_ports_normal(
+        args=multi_args,
+        rollout_engines=[(0, engine_on("192.0.2.1")), (1, engine_on("192.0.2.2"))],
+    )
+    assert multi_ports[0]["port"] == 20000
+    assert multi_ports[1]["port"] == 20000
+    assert multi_ports[0]["dist_init_addr"] == "192.0.2.1:20002"
+    assert multi_ports[1]["dist_init_addr"] == "192.0.2.1:20002"
+    assert max(multi_cursors.values()) < EPHEMERAL_FLOOR
 
 
 def test_multinode_dist_ports_require_common_free_block_across_ranks(patch_ray_get):

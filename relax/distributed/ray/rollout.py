@@ -667,7 +667,19 @@ class EngineGroup:
         else:
             # Compute base_port from the maximum cursor across all nodes that
             # this group's engines may land on (conservative: just use global max).
-            base_port = max(port_cursors.values()) if port_cursors else find_available_port(15000)
+            # Multi-node engines start at 20000 to avoid Ray's default worker range
+            # (10002-19999) and GenRM's 16000+ window while staying below Linux's
+            # default ephemeral port range (32768-65535).
+            default_base_port = (
+                _DEFAULT_MULTI_NODE_ROLLOUT_BASE_PORT
+                if self.nodes_per_engine > 1
+                else _DEFAULT_SINGLE_NODE_ROLLOUT_BASE_PORT
+            )
+            base_port = (
+                max(max(port_cursors.values()), default_base_port)
+                if port_cursors
+                else find_available_port(default_base_port)
+            )
             addr_and_ports, port_cursors = _allocate_rollout_engine_addr_and_ports_normal(
                 args=self.args,
                 rollout_engines=rollout_engines,
@@ -5342,6 +5354,10 @@ def _allocate_rollout_engine_addr_and_ports_external(args, rollout_engines):
     return addr_and_ports
 
 
+_DEFAULT_SINGLE_NODE_ROLLOUT_BASE_PORT = 15000
+_DEFAULT_MULTI_NODE_ROLLOUT_BASE_PORT = 20000
+
+
 def _allocate_rollout_engine_addr_and_ports_normal(
     *,
     args,
@@ -5349,7 +5365,7 @@ def _allocate_rollout_engine_addr_and_ports_normal(
     worker_type="regular",
     num_gpus_per_engine=None,
     rank_offset=0,
-    base_port=15000,
+    base_port: int | None = None,
     sglang_overrides=None,
 ):
     # Reserve one derived scheduler port per attention-DP rank inside the TP group.
@@ -5362,6 +5378,10 @@ def _allocate_rollout_engine_addr_and_ports_normal(
         server_ports = getattr(_resolve_rollout_engine_class(args), "server_port_count", 1)
     gpus_per_engine = num_gpus_per_engine or args.rollout_num_gpus_per_engine
     nodes_per_engine = max(1, gpus_per_engine // args.num_gpus_per_node)
+    if base_port is None:
+        base_port = (
+            _DEFAULT_MULTI_NODE_ROLLOUT_BASE_PORT if nodes_per_engine > 1 else _DEFAULT_SINGLE_NODE_ROLLOUT_BASE_PORT
+        )
     addr_and_ports: dict[int, dict] = {}
 
     genrm_instances = getattr(args, "_genrm_instances_resolved", None)
