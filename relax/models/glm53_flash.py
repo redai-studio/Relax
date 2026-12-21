@@ -9,6 +9,7 @@ from typing import Any
 import torch
 
 from relax.engine.sft.runtime import is_sft_mode
+from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 
 
@@ -22,6 +23,8 @@ def configure_runtime(provider: Any, args: Namespace) -> None:
         provider.hybrid_layer_pattern = pattern
 
     is_sft = is_sft_mode(args)
+    if Envs.RELAX_GLM53_DSA_HEAD_EXCHANGE and not (is_sft and Envs.RELAX_GLM53_DSA_SELECTION_REUSE):
+        raise ValueError("GLM Flash head exchange requires SFT with DSA selection reuse")
     packed_cp = provider.context_parallel_size > 1
     packed = args.qkv_format == "thd"
     args.needs_cpu_image_grid = provider.vision_dp_when_tp and provider.tensor_model_parallel_size > 1
@@ -39,12 +42,93 @@ def configure_runtime(provider: Any, args: Namespace) -> None:
         args.global_packed_thd_cp = True
         args.uses_unsplit_forward = True
 
+    if Envs.RELAX_GLM53_SHARED_WEIGHT_GATHER:
+        # The shared projections address local weights and accumulate directly into main_grad.
+        if not is_sft or args.overlap_grad_reduce or args.overlap_param_gather:
+            raise ValueError("GLM Flash shared weight gather requires SFT without overlapped DDP collectives")
+        provider._relax_shared_weight_gather = True
+
+    if Envs.RELAX_GLM53_KDA_GATHER:
+        if not is_sft or packed_cp or args.transformer_impl != "transformer_engine" or args.tp_comm_overlap:
+            raise ValueError("GLM Flash KDA gather requires TE SFT with CP1 and no TP communication overlap")
+        provider._relax_kda_gather = True
+
+    if Envs.RELAX_GLM53_KDA_OVERLAP:
+        if (
+            not Envs.RELAX_GLM53_KDA_GATHER
+            or not args.bf16
+            or args.fp8
+            or args.fp4
+            or args.lora_rank
+            or args.overlap_grad_reduce
+            or args.overlap_param_gather
+        ):
+            raise ValueError("GLM Flash KDA overlap requires BF16 KDA gather without LoRA or DDP overlap")
+        provider._relax_kda_overlap = True
+
+    if Envs.RELAX_GLM53_ATTENTION_REUSE:
+        if (
+            not Envs.RELAX_GLM53_DSA_HEAD_EXCHANGE
+            or not Envs.RELAX_GLM53_KDA_GATHER
+            or args.lora_rank
+            or args.overlap_grad_reduce
+            or args.overlap_param_gather
+        ):
+            raise ValueError(
+                "GLM Flash attention reuse requires head exchange and KDA gather without LoRA or DDP overlap"
+            )
+        provider._relax_attention_reuse = True
+
+    if Envs.RELAX_GLM53_COMBINE_REUSE:
+        if (
+            not is_sft
+            or packed_cp
+            or not args.bf16
+            or args.recompute_granularity != "full"
+            or args.recompute_method != "uniform"
+            or args.moe_token_dispatcher_type != "flex"
+            or args.moe_flex_dispatcher_backend != "deepep"
+            or getattr(args, "moe_enable_ultraep", False)
+        ):
+            raise ValueError(
+                "GLM Flash combine reuse requires BF16 DeepEP SFT with CP1 and full uniform recomputation"
+            )
+        provider._relax_combine_reuse = True
+
+    if Envs.RELAX_GLM53_MHC_PROJECTION:
+        if not Envs.RELAX_GLM53_MHC_POST or not Envs.RELAX_GLM53_COMBINE_REUSE:
+            raise ValueError("GLM Flash mHC projection reuse requires mHC post and BF16 SFT combine reuse")
+        provider._relax_mhc_projection = True
+
+    if Envs.RELAX_GLM53_SKIP_REPLAY_FC2:
+        if (
+            not Envs.RELAX_GLM53_COMBINE_REUSE
+            or args.transformer_impl != "transformer_engine"
+            or not args.moe_grouped_gemm
+            or not args.moe_permute_fusion
+            or not args.gradient_accumulation_fusion
+            or args.add_bias_linear
+            or args.fp8
+            or args.fp4
+            or args.moe_use_grouped_tensor
+            or args.moe_virtual_expert_load_balance
+            or args.lora_rank
+            or args.overlap_grad_reduce
+            or args.overlap_param_gather
+        ):
+            raise ValueError(
+                "GLM Flash FC2 replay requires combine reuse and standard bias-free BF16 TE grouped experts"
+            )
+        provider._relax_skip_replay_fc2 = True
+
     if is_sft:
         # The HF checkpoint contains a draft block, but ordinary SFT
         # consumes only the main model logits and supplies no MTP labels.
         provider.mtp_num_layers = None
         provider.mtp_hybrid_override_pattern = None
         provider.mtp_use_repeated_layer = False
+        if Envs.RELAX_GLM53_RETAIN_PP_OUTPUTS:
+            provider.deallocate_pipeline_outputs = False
 
 
 def supplement_draft_weights(
@@ -118,6 +202,19 @@ def configure_dsa_selection_reuse(model: torch.nn.Module) -> None:
         if indexer is None or indexer.index_kpool <= 1:
             raise ValueError("GLM Flash DSA selection reuse requires an independent KPool indexer")
         configure_indexer_recompute_reuse(attention, pool_size=indexer.index_kpool)
+        attention._relax_kpool_tp_split = Envs.RELAX_GLM53_DSA_TP_SPLIT
+        if Envs.RELAX_GLM53_DSA_HEAD_EXCHANGE:
+            if (
+                not attention._relax_kpool_tp_split
+                or not Envs.RELAX_GLM53_DSA_CUDNN_BWD
+                or config.tensor_model_parallel_size != 4
+                or config.context_parallel_size != 1
+                or not config.sequence_parallel
+                or config.qk_pos_emb_head_dim
+                or config.dsa_kernel_backend != "tilelang"
+            ):
+                raise ValueError("GLM Flash head exchange requires TP4 SP, CP1, NoPE, KPool split and TileLang/cuDNN")
+            attention._relax_exchange_heads = True
 
     original = stack.forward
 

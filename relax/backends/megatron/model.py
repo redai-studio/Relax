@@ -10,7 +10,7 @@ import string
 import uuid
 from argparse import Namespace
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -46,6 +46,7 @@ from relax.backends.megatron.telemetry import observe_step, span
 from relax.engine.sft.runtime import is_rm_mode, resident_sft_param_overlap_enabled, should_bypass_main_output_layer
 from relax.models.common.lora import finalize_lora_models
 from relax.models.common.mtp_metrics import mtp_metric_scales
+from relax.models.glm53_expert_layout import logical_expert_order
 from relax.utils import tracking_utils
 from relax.utils.agentic_obs import observation_data_fields
 from relax.utils.data.stream_dataloader import MicroBatchListIterator, StreamingTQIterator
@@ -1708,6 +1709,30 @@ def train_one_step(
     # the native schedule needs the fixed accumulation count.
     data_iterator, num_microbatches = _prepare_mtp_training_window(args, data_iterator, num_microbatches, model)
 
+    pipeline_adam = None
+    if Envs.RELAX_GLM53_PIPELINE_ADAM:
+        from megatron.core.optimizer.optimizer import ChainedOptimizer
+
+        from relax.backends.megatron.pipeline_adam import PipelineAdamState
+
+        config = get_model_config(model[0])
+        if (
+            type(config).__name__ != "GLM53FlashModelProvider"
+            or args.loss_type != "sft"
+            or not args.bf16
+            or not args.use_precision_aware_optimizer
+            or args.recompute_granularity != "full"
+            or args.recompute_method != "uniform"
+            or len(model) != 2
+            or not callable(config.finalize_model_grads_func)
+            or not optimizer_config.chunked_optimizer_state_offload
+            or not 0 < optimizer_config.optimizer_state_offload_fraction < 1
+        ):
+            raise ValueError("Pipeline Adam requires GLM Flash BF16 SFT, VP2, full recomputation and partial offload")
+        prefetch_chunk = model[0] if mpu.get_pipeline_model_parallel_rank() == 0 else None
+        managers = tuple(ChainedOptimizer._iter_optimizer_state_offloaders(optimizer))
+        pipeline_adam = PipelineAdamState(managers, num_microbatches)
+
     main_loss_has_tokens = False
     packing_metrics = PackingMetrics()
 
@@ -1901,6 +1926,8 @@ def train_one_step(
                 loss.register_hook(lambda _grad: model.module.pre_backward(skip_backward_hook=False))
             return loss, num_tokens, metrics
 
+        if pipeline_adam is not None and model is prefetch_chunk:
+            pipeline_adam.attach(output_tensor)
         return output_tensor, loss_callback_with_packing_metrics
 
     # Dynamic CP: forward_step overwrites pg_collection.cp per micro-batch (VL bridge);
@@ -1940,13 +1967,40 @@ def train_one_step(
         get_model_config(model[0]).timers = timers
     if Envs.ENABLE_ROUTING_REPLAY:
         forward_step = RoutingReplay.forward_stage()(forward_step)
+    pipeline_kwargs = {}
+    if Envs.RELAX_GLM53_P2P_SHAPES:
+        from relax.backends.megatron.packed_p2p import packed_pipeline_kwargs
+
+        pipeline_kwargs = packed_pipeline_kwargs(
+            args, get_model_config(model[0]), data_iterator[0], num_microbatches, Envs.RELAX_GLM53_P2P_SHAPES
+        )
     # Restore the optional ATen settings before optimizer work, including on schedule failure.
     with (
+        ExitStack() as hooks,
         packing_metrics.collect_head_rows(),
         microbatch_trace_ranges(args, model, forward_backward_func),
         span("forward_backward", "relax.train.forward_backward"),
         scoped_aten_no_fill(),
     ):
+        if pipeline_adam is not None:
+            # Wait for two attention/FFN pairs, since a virtual stage can start with MLA before KDA.
+            for chunk in model:
+                decoder = unwrap_model(chunk).language_model.decoder
+                if len(decoder.layers) < 5:
+                    raise ValueError("Pipeline Adam needs at least five decoder modules in each virtual stage")
+                hooks.enter_context(decoder.layers[4].register_forward_pre_hook(pipeline_adam.offload))
+            if prefetch_chunk is None:
+                # Drain one part while waiting for the first pipeline input.
+                pipeline_adam.offload_part()
+                # Downstream stages can use the wait for PP0 after sending their last input gradient.
+                finalize = config.finalize_model_grads_func
+
+                def prefetch_and_finalize(*args: Any, **kwargs: Any) -> None:
+                    pipeline_adam.prefetch()
+                    finalize(*args, **kwargs)
+
+                hooks.callback(setattr, config, "finalize_model_grads_func", finalize)
+                config.finalize_model_grads_func = prefetch_and_finalize
         losses_reduced = forward_backward_func(
             forward_step_func=forward_step,
             data_iterator=data_iterator,
@@ -1956,7 +2010,10 @@ def train_one_step(
             micro_batch_size=args.micro_batch_size,
             decoder_seq_length=args.decoder_seq_length,
             forward_only=False,
+            **pipeline_kwargs,
         )
+    if pipeline_adam is not None:
+        pipeline_adam.wait()
     if bind_routing_replay is not None:
         RoutingReplay.clear_all()
 
@@ -2614,7 +2671,7 @@ def save(
     memory_before = available_memory()
     clear_memory()
     logger.info("Checkpoint cache release: before=%s after=%s", memory_before, available_memory())
-    with checkpoint_source(optimizer):
+    with checkpoint_source(optimizer), logical_expert_order(model):
         save_checkpoint(
             iteration,
             model,
@@ -2917,7 +2974,7 @@ def save_hf_model(args, rollout_id: int, model: Sequence[DDP], *, force_sync: bo
                 restore_draft_supplement = supplement_draft_weights(
                     bridge, bf16_export_reference_loader(bridge) if save_fp8 else bf16_reference
                 )
-            with patch_megatron_model(model):
+            with logical_expert_order(model), patch_megatron_model(model):
                 bridge.save_hf_pretrained(
                     model,
                     path=path,

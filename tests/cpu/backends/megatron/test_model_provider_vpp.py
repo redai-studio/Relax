@@ -303,7 +303,10 @@ def test_bridge_swiglu_fusion(monkeypatch, provider_overrides, fusion_flag, expe
     assert provider.bias_activation_fusion is expected
 
 
-def test_glm53_flash_sft_preserves_bridge_layout_and_omits_draft_block(monkeypatch):
+@pytest.mark.parametrize("selection_reuse", ["0", "1"])
+def test_glm53_flash_sft_preserves_bridge_layout_and_omits_draft_block(monkeypatch, selection_reuse):
+    monkeypatch.setenv("RELAX_GLM53_DSA_SELECTION_REUSE", selection_reuse)
+
     class GLM53FlashModelProvider(_FakeProvider):
         vision_dp_when_tp = False
 

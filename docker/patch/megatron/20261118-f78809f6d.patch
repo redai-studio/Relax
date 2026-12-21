@@ -637,6 +637,21 @@ index 902588e..3401f98 100644
 
          config_kwargs.update(
              normalization="RMSNorm",
+diff --git a/megatron/bridge/models/hybrid_mla_provider.py b/megatron/bridge/models/hybrid_mla_provider.py
+--- a/megatron/bridge/models/hybrid_mla_provider.py
++++ b/megatron/bridge/models/hybrid_mla_provider.py
+@@ -31,9 +31,9 @@
+     """Ensure shared DSA indexers never reference a previous pipeline stage."""
+     layer_offset = 0
+     for segment_idx, segment in enumerate(main_pattern.split(Symbols.PIPE)):
+-        if segment_idx > 0 and (not segment or segment[0] != Symbols.DS_ATTENTION):
++        if segment_idx > 0 and not segment.startswith((Symbols.DS_ATTENTION, Symbols.KDA)):
+             raise ValueError(
+-                "Hybrid MLA pipeline separators must be placed before DSA layers "
++                "Hybrid MLA pipeline separators must be placed before DSA or KDA layers "
+                 "so attention and FFN physical layers stay together."
+             )
+         for local_idx, layer_type in enumerate(segment):
 diff --git a/megatron/bridge/models/kimi/kimi_k3_layers.py b/megatron/bridge/models/kimi/kimi_k3_layers.py
 index 4b15202..04bc5a8 100644
 --- a/megatron/bridge/models/kimi/kimi_k3_layers.py
@@ -13208,6 +13223,1591 @@ index 1cccec8..39688fe 100644
      dkv = postprocess_kernel(dkv)
 
      dq = dq[:, :S].contiguous()
+diff --git a/megatron/core/transformer/experimental_attention_variant/absorbed_mla.py b/megatron/core/transformer/experimental_attention_variant/absorbed_mla.py
+--- a/megatron/core/transformer/experimental_attention_variant/absorbed_mla.py
++++ b/megatron/core/transformer/experimental_attention_variant/absorbed_mla.py
+@@ -678,6 +678,8 @@
+             k_up_weight, _ = self._get_kv_up_weights()
+
+             if not self.use_rope:
++                if self._defer_k_up:
++                    return q.contiguous(), kv_compressed.clone()
+                 q_absorbed = torch.einsum("...nd,ndk->...nk", q, k_up_weight)
+                 q_absorbed = q_absorbed.contiguous()
+                 assert q_absorbed.size(-1) == self.config.kv_lora_rank
+@@ -807,6 +809,10 @@
+             )
+
+         return q_absorbed, kv_compressed, q_compressed
++
++    @property
++    def _defer_k_up(self) -> bool:
++        return self.training and getattr(self.core_attention, "_relax_exchange_heads", False)
+
+     def _get_v_up_weight(self) -> torch.Tensor:
+         """Return V up-projection weight in per-head layout."""
+@@ -1057,6 +1063,7 @@
+                 position_ids=position_ids,
+                 packed_seq_params=packed_seq_params,
+                 attn_mask_type=self.attn_mask_type,
++                **({"deferred_k_up": self._get_kv_up_weights()[0]} if self._defer_k_up else {}),
+             )
+
+         # ==================================
+diff --git a/megatron/core/transformer/experimental_attention_variant/dsa.py b/megatron/core/transformer/experimental_attention_variant/dsa.py
+--- a/megatron/core/transformer/experimental_attention_variant/dsa.py
++++ b/megatron/core/transformer/experimental_attention_variant/dsa.py
+@@ -1,5 +1,6 @@
+ # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
++import bisect
+ import copy
+ import functools
+ import logging
+@@ -876,6 +877,8 @@
+     pool_token_base: torch.Tensor,
+     sk: int,
+     use_relu: bool,
++    split_group: Optional[torch.distributed.ProcessGroup] = None,
++    cu_seqlens_cpu: Optional[list[int]] = None,
+ ) -> torch.Tensor:
+     """Compute KPool scores and selection in query chunks.
+
+@@ -885,7 +888,12 @@
+     sq, batch, n_heads, _ = q.shape
+     num_pools = k_pooled.size(0)
+     budget = index_topk // pool_size
+-    pool_topk = torch.full((batch, sq, budget), -1, dtype=torch.int64, device=q.device)
++    pool_topk = torch.full(
++        (batch, sq, budget),
++        -1,
++        dtype=torch.int32 if split_group is not None else torch.int64,
++        device=q.device,
++    )
+     if sq == 0 or budget == 0 or num_pools == 0:
+         return pool_topk
+
+@@ -895,14 +903,32 @@
+     k_fp32 = k_pooled.float()
+     pool_exists_mask = pool_exists.view(1, 1, -1) if pool_exists is not None else None
+
+-    for start in range(0, sq, chunk_size):
++    pool_starts = [0]
++    if split_group is not None and cu_seqlens_cpu is not None:
++        for a, b in zip(cu_seqlens_cpu, cu_seqlens_cpu[1:]):
++            pool_starts.append(pool_starts[-1] + (b - a) // pool_size)
++    starts = range(0, sq, chunk_size)
++    if split_group is not None:
++        starts = starts[split_group.rank() :: split_group.size()]
++        # One rank owns each complete row. Sum pool IDs before expanding them to token IDs.
++        pool_topk[:, :, :select_k].zero_()
++    for start in starts:
+         end = min(start + chunk_size, sq)
+-        scores = torch.einsum('sbhd,tbd->sbht', q[start:end].float(), k_fp32)
++        lo, hi = 0, num_pools
++        if len(pool_starts) > 1:
++            # A chunk cannot see earlier documents or complete pools beyond its last query.
++            left = pool_starts[bisect.bisect_right(cu_seqlens_cpu, start) - 1]
++            lo = left // 128 * 128
++            hi = min(num_pools, math.ceil(end / (128 * pool_size)) * 128)
++        scores = torch.einsum('sbhd,tbd->sbht', q[start:end].float(), k_fp32[lo:hi])
+         if use_relu:
+             scores.relu_()
+         scores.mul_(weights[start:end].unsqueeze(-1))
+         score_chunk = scores.sum(dim=2).transpose(0, 1)
+         del scores
++        if lo or hi < num_pools:
++            # Keep the original top-k width and column ordering, including ties.
++            score_chunk = torch.nn.functional.pad(score_chunk, (lo, num_pools - hi), value=-float("inf"))
+
+         if varlen_starts is not None:
+             valid = dsa_masking.build_valid_mask_from_starts_ends(
+@@ -920,6 +946,10 @@
+         topk_indices.masked_fill_(topk_scores == float('-inf'), -1)
+         pool_topk[:, start:end, :select_k] = topk_indices
+
++    if split_group is not None:
++        torch.distributed.all_reduce(pool_topk, group=split_group)
++        if select_k < budget:
++            pool_topk[:, :, select_k:] = -1
+     return pool_topk
+
+
+@@ -955,6 +985,8 @@
+     fp8_indexer: bool = False,
+     rotate_activation_enabled: bool = False,
+     return_index_scores: bool = True,
++    split_group: Optional[torch.distributed.ProcessGroup] = None,
++    cu_seqlens_cpu: Optional[list[int]] = None,
+ ):
+     """Select complete causal pools and append each query's incomplete tail.
+
+@@ -1048,6 +1080,8 @@
+             pool_token_base=pool_token_base,
+             sk=sk,
+             use_relu=use_relu,
++            split_group=split_group,
++            cu_seqlens_cpu=cu_seqlens_cpu,
+         )
+
+     # Expand [batch * queries, pools] to a fixed token budget.
+@@ -2686,6 +2720,7 @@
+         attention_bias: torch.Tensor = None,
+         packed_seq_params: PackedSeqParams = None,
+         up_v_weight: Optional[torch.Tensor] = None,
++        deferred_k_up: Optional[torch.Tensor] = None,
+     ):
+         """
+         Forward pass for Sparse Attention.
+@@ -2725,7 +2760,8 @@
+             latent_v_channels > 0
+             and expected_absorbed_dim > 0
+             and key.size(2) == 1
+-            and query.size(-1) == key.size(-1) == expected_absorbed_dim
++            and key.size(-1) == expected_absorbed_dim
++            and (query.size(-1) == expected_absorbed_dim or deferred_k_up is not None)
+         )
+         if value is None and not absorbed_mla:
+             raise RuntimeError(
+@@ -3351,6 +3387,17 @@
+                         fp8_indexer=self.indexer.index_kpool_use_quantization,
+                         rotate_activation_enabled=self.config.dsa_indexer_rotate_activation,
+                         return_index_scores=False,
++                        cu_seqlens_cpu=getattr(packed_seq_params, "cu_seqlens_q_cpu", None),
++                        split_group=(
++                            tp_group
++                            if self.index_share
++                            and getattr(self, "_relax_kpool_tp_split", False)
++                            and packed_thd
++                            and cp_size == 1
++                            and tp_size > 1
++                            and not sequence_parallel_query_is_local
++                            else None
++                        ),
+                     )
+                     del _index_scores
+                     self.indexer._kpool_gate_score = None
+@@ -3416,6 +3463,23 @@
+             varlen_ends=varlen_ends,
+             key_positions=key_positions,
+         )
++        if deferred_k_up is not None:
++            from megatron.core.tensor_parallel.mappings import all_to_all_hp2sp, all_to_all_sp2hp
++
++            # Exchange the narrower Q and O activations, leaving KV replicated and the selection cache intact.
++            assert packed_thd and sq % 4 == 0 and not use_indexer_loss and topk_length is None
++            assert query.shape == (sq, 1, 16, 256) and key.shape == (sq, 1, 1, 512)
++            local_q = all_to_all_hp2sp(query.view(sq, -1), group=tp_group).view(sq // 4, 64, 256)
++            k_up = gather_from_sequence_parallel_region(deferred_k_up.contiguous(), group=tp_group)
++            query = torch.einsum("snh,nhr->snr", local_q, k_up).contiguous().unsqueeze(1)
++            start = tp_group.rank() * (sq // 4)
++            rows = slice(start, start + sq // 4)
++            topk_indices = topk_indices[:, rows].contiguous()
++            if varlen_starts is not None:
++                varlen_starts, varlen_ends = varlen_starts[rows], varlen_ends[rows]
++            elif float_mask is not None:
++                float_mask = float_mask[..., rows, :]
++            up_v_weight = gather_from_sequence_parallel_region(up_v_weight, group=tp_group)
+         output = _run_sparse_attention(
+             absorbed_mla=absorbed_mla,
+             query=query,
+@@ -3433,6 +3497,8 @@
+             all_topk_rows_nonempty=all_topk_rows_nonempty,
+         )
+
++        if deferred_k_up is not None:
++            output = all_to_all_sp2hp(output.view(sq // 4, -1), group=tp_group).view(sq, 1, -1)
+         if use_indexer_loss:
+             if indexer_loss is None:
+                 raise RuntimeError("Indexer loss path did not produce a valid loss tensor.")
+diff --git a/megatron/core/transformer/experimental_attention_variant/dsa_cudnn_kernels.py b/megatron/core/transformer/experimental_attention_variant/dsa_cudnn_kernels.py
+--- a/megatron/core/transformer/experimental_attention_variant/dsa_cudnn_kernels.py
++++ b/megatron/core/transformer/experimental_attention_variant/dsa_cudnn_kernels.py
+@@ -2415,6 +2415,7 @@
+     skv: int,
+     grad_output: Tensor,
+     all_topk_rows_nonempty: bool = False,
++    pad_query_heads: bool = True,
+ ) -> Tuple[Tensor, Tensor]:
+     """Run sparse attention backward with fixed-shape handling for empty top-k rows."""
+     d_v = out_flat.shape[-1]
+@@ -2426,7 +2427,7 @@
+     bwd_lse = lse
+     bwd_attn_sink = attn_sink
+     padded_num_heads = num_heads
+-    if q_flat.is_cuda:
++    if q_flat.is_cuda and pad_query_heads:
+         padded_num_heads = _get_head_padding(num_heads)
+     if padded_num_heads != num_heads:
+         bwd_q_flat = q_flat.new_zeros((q_flat.size(0), padded_num_heads, q_flat.size(2)))
+diff --git a/megatron/core/transformer/experimental_attention_variant/ops/tilelang_dsa.py b/megatron/core/transformer/experimental_attention_variant/ops/tilelang_dsa.py
+--- a/megatron/core/transformer/experimental_attention_variant/ops/tilelang_dsa.py
++++ b/megatron/core/transformer/experimental_attention_variant/ops/tilelang_dsa.py
+@@ -793,10 +793,13 @@
+     if not _is_supported_sparse_mla_head_count(kernel_heads, kv_group=key.size(2)):
+         return None
+     if query.size(-1) == 512:
+-        # NoPE has no positional channels. Zero padding preserves QK scores and gradients
+-        # while satisfying SparseMLA's 512 latent + 64 RoPE layout; keep the caller's scale.
+-        query = torch.nn.functional.pad(query, (0, 64))
+-        key = torch.nn.functional.pad(key, (0, 64))
++        from relax.utils.env import Envs
++
++        # TP4 owns 16 heads before the exchange and 64 heads after it.
++        supported = query_heads == 16 or (query_heads == 64 and Envs.RELAX_GLM53_DSA_HEAD_EXCHANGE)
++        if not (Envs.RELAX_GLM53_DSA_CUDNN_BWD and query.size(1) == 1 and supported):
++            query = torch.nn.functional.pad(query, (0, 64))
++            key = torch.nn.functional.pad(key, (0, 64))
+     topk_width = topk_indices.size(-1)
+     padded_topk_width = (topk_width + 63) // 64 * 64
+     if padded_topk_width != topk_width:
+diff --git a/megatron/core/transformer/experimental_attention_variant/ops/sparse_mla.py b/megatron/core/transformer/experimental_attention_variant/ops/sparse_mla.py
+--- a/megatron/core/transformer/experimental_attention_variant/ops/sparse_mla.py
++++ b/megatron/core/transformer/experimental_attention_variant/ops/sparse_mla.py
+@@ -1,4 +1,6 @@
+ # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++
++import math
+
+ import torch
+
+@@ -58,15 +60,23 @@
+         kv = _canonicalize_batch_stride(kv)
+         ctx.scaling = scaling
+         valid_heads = _valid_head_mask(indices, q.size(-2))
+-        tl_out, tl_lse = sparse_mla_fwd_interface(q, kv, indices, sm_scale=scaling)
++        # The GLM NoPE path has no key-only channels.
++        ctx.use_cudnn_bwd = q.size(-1) == 512
++        if ctx.use_cudnn_bwd:
++            tl_out, tl_lse = sparse_mla_fwd_interface(
++                q, kv, indices, sm_scale=scaling, num_stages=1, threads=256 if q.size(2) == 64 else 128
++            )
++        else:
++            tl_out, tl_lse = sparse_mla_fwd_interface(q, kv, indices, sm_scale=scaling)
+         tl_out = _zero_invalid_heads(tl_out, valid_heads)
+         lse_zero = torch.zeros((), dtype=tl_lse.dtype, device=tl_lse.device)
+         tl_lse = torch.where(valid_heads, tl_lse, lse_zero)
+
+-        # Do not save tl_out/tl_lse: backward recomputes them just long enough to form
+-        # delta and run the kernel. Saved inputs still go through autograd's saved-tensor
+-        # hooks/offload path and retain_graph can recompute these tensors again.
+-        ctx.save_for_backward(q, kv, indices, valid_heads)
++        if ctx.use_cudnn_bwd:
++            # Only the gradient-tracked replay retains these outputs under full checkpointing.
++            ctx.save_for_backward(q, kv, indices, tl_out, tl_lse)
++        else:
++            ctx.save_for_backward(q, kv, indices, valid_heads)
+
+         return tl_out, tl_lse
+
+@@ -79,9 +89,34 @@
+         Returns:
+             Gradients for q, kv, and indices (None for indices)
+         """
+-        q, kv, indices, valid_heads = ctx.saved_tensors
+         scaling = ctx.scaling
+         grad_output = grad_output.contiguous()
++        if ctx.use_cudnn_bwd:
++            from ..dsa_cudnn_kernels import _run_sparse_attention_backward
++            from .triton_sparse_mla_compact import pack_rows
++
++            q, kv, indices, tl_out, tl_lse = ctx.saved_tensors
++            compact, lengths = pack_rows(indices[0, :, 0])
++            dq, dkv = _run_sparse_attention_backward(
++                q_flat=q[0],
++                kv_flat=kv[0, :, 0],
++                attn_sink=q.new_full((q.size(2),), -math.inf, dtype=torch.float32),
++                global_idxs=compact,
++                out_flat=tl_out[0],
++                lse=tl_lse[0] * math.log(2),  # TileLang stores log2, cuDNN expects ln.
++                topk_length=lengths,
++                softmax_scale=scaling,
++                sq=q.size(1),
++                b=1,
++                num_heads=q.size(2),
++                d=q.size(3),
++                skv=kv.size(1),
++                grad_output=grad_output,
++                pad_query_heads=False,
++            )
++            return dq.view_as(q), dkv.view_as(kv), None, None
++
++        q, kv, indices, valid_heads = ctx.saved_tensors
+         grad_output = _zero_invalid_heads(grad_output, valid_heads)
+         with torch.no_grad():
+             tl_out, tl_lse = sparse_mla_fwd_interface(q, kv, indices, sm_scale=scaling)
+diff --git a/megatron/core/transformer/experimental_attention_variant/ops/triton_sparse_mla_compact.py b/megatron/core/transformer/experimental_attention_variant/ops/triton_sparse_mla_compact.py
+new file mode 100644
+--- /dev/null
++++ b/megatron/core/transformer/experimental_attention_variant/ops/triton_sparse_mla_compact.py
+@@ -0,0 +1,29 @@
++# Copyright (c) 2026 Relax Authors. All Rights Reserved.
++
++"""Compact the fixed-width GLM Flash KPool rows in token order for cuDNN."""
++
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _pack_rows(indices, compact, lengths, K: tl.constexpr, BLOCK: tl.constexpr):
++    row = tl.program_id(0)
++    i = tl.arange(0, BLOCK)
++    val = tl.load(indices + row * K + i, mask=i < K, other=-1)
++    keep = (val >= 0).to(tl.int32)
++    prefix = tl.cumsum(keep, axis=0)
++    count = tl.sum(keep, axis=0)
++    # Scatter valid entries into the prefix and write zeros into each unused slot.
++    dest = tl.where(keep != 0, prefix - 1, count + i - prefix)
++    tl.store(compact + row * K + dest, tl.maximum(val, 0), mask=i < K)
++    tl.store(lengths + row, count)
++
++
++def pack_rows(idx: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
++    rows, k = idx.shape
++    out = torch.empty_like(idx)
++    lengths = idx.new_empty(rows)
++    _pack_rows[(rows,)](idx, out, lengths, k, triton.next_power_of_2(k), num_warps=4)
++    return out, lengths
+diff --git a/megatron/core/transformer/experimental_attention_variant/ops/tilelang_sparse_mla_fwd.py b/megatron/core/transformer/experimental_attention_variant/ops/tilelang_sparse_mla_fwd.py
+--- a/megatron/core/transformer/experimental_attention_variant/ops/tilelang_sparse_mla_fwd.py
++++ b/megatron/core/transformer/experimental_attention_variant/ops/tilelang_sparse_mla_fwd.py
+@@ -81,7 +81,7 @@
+     """Build sparse-MLA forward kernel."""
+     require_tilelang()
+     assert dim == tilelang.math.next_power_of_2(dim), f"dim must be a power of two, got dim={dim}"
+-    assert tail_dim == tilelang.math.next_power_of_2(
++    assert tail_dim == 0 or tail_dim == tilelang.math.next_power_of_2(
+         tail_dim
+     ), f"tail_dim must be a power of two, got tail_dim={tail_dim}"
+     assert (
+@@ -122,6 +122,7 @@
+         num_stages = min(num_stages, NI - 2)
+     D = dim
+     D_tail = tail_dim
++    tail_storage = max(tail_dim, 1)
+
+     if head_kv > 64:
+         assert head_kv % 64 == 0, "head_kv should be a multiple of 64"
+@@ -141,9 +142,9 @@
+     ):
+         with T.Kernel(seq_len * REPLICATE_H, batch, kv_group, threads=threads) as (bx, by, bz):
+             Q_shared = T.alloc_shared([H_per_block, D], dtype)
+-            Q_tail_shared = T.alloc_shared([H_per_block, D_tail], dtype)
++            Q_tail_shared = T.alloc_shared([H_per_block, tail_storage], dtype)
+             KV_shared = T.alloc_shared([BI, D], dtype)
+-            K_tail_shared = T.alloc_shared([BI, D_tail], dtype)
++            K_tail_shared = T.alloc_shared([BI, tail_storage], dtype)
+             O_shared = T.alloc_shared([H_per_block, D], dtype)
+             Lse_shared = T.alloc_shared([H_per_block], accum_dtype)
+             mask = T.alloc_fragment([BI], "bool")
+@@ -170,7 +171,8 @@
+             H1 = H0 + H_per_block
+
+             T.copy(Q[b_i, s_i, H0:H1, :D], Q_shared)
+-            T.copy(Q[b_i, s_i, H0:H1, D:], Q_tail_shared)
++            if D_tail > 0:
++                T.copy(Q[b_i, s_i, H0:H1, D:], Q_tail_shared)
+
+             for i_i in T.Pipelined(NI, num_stages=num_stages):
+                 for bi_i in T.Parallel(BI):
+@@ -181,23 +183,25 @@
+                     idx = Indices[b_i, s_i, g_i, i_i * BI + bi_i]
+                     safe_idx = T.max(idx, 0)
+                     KV_shared[bi_i, d_i] = KV[b_i, safe_idx, g_i, d_i]
+-                for bi_i, d_i in T.Parallel(BI, D_tail):
+-                    idx = Indices[b_i, s_i, g_i, i_i * BI + bi_i]
+-                    safe_idx = T.max(idx, 0)
+-                    K_tail_shared[bi_i, d_i] = KV[b_i, safe_idx, g_i, D + d_i]
++                if D_tail > 0:
++                    for bi_i, d_i in T.Parallel(BI, D_tail):
++                        idx = Indices[b_i, s_i, g_i, i_i * BI + bi_i]
++                        safe_idx = T.max(idx, 0)
++                        K_tail_shared[bi_i, d_i] = KV[b_i, safe_idx, g_i, D + d_i]
+
+                 for h_i, bi_i in T.Parallel(H_per_block, BI):
+                     acc_s[h_i, bi_i] = T.if_then_else(mask[bi_i], 0, -T.infinity(acc_s.dtype))
+                 T.gemm(
+                     Q_shared, KV_shared, acc_s, transpose_B=True, policy=T.GemmWarpPolicy.FullRow
+                 )
+-                T.gemm(
+-                    Q_tail_shared,
+-                    K_tail_shared,
+-                    acc_s,
+-                    transpose_B=True,
+-                    policy=T.GemmWarpPolicy.FullRow,
+-                )
++                if D_tail > 0:
++                    T.gemm(
++                        Q_tail_shared,
++                        K_tail_shared,
++                        acc_s,
++                        transpose_B=True,
++                        policy=T.GemmWarpPolicy.FullRow,
++                    )
+                 T.copy(m_i, m_i_prev)
+                 T.reduce_max(acc_s, m_i, dim=1, clear=False)
+                 for h_i in T.Parallel(H_per_block):
+@@ -253,8 +257,8 @@
+         kv_dim == dim_plus_tail_dim
+     ), "q and kv must have the same embedding dimension on the last axis"
+     assert (
+-        dim_plus_tail_dim == 576
+-    ), "TileLang sparse MLA fwd is currently specialized for dim_plus_tail_dim=576"
++        dim_plus_tail_dim in (512, 576)
++    ), "TileLang sparse MLA fwd is currently specialized for dim_plus_tail_dim in (512, 576)"
+     dim = d_v
+     assert 0 < dim <= dim_plus_tail_dim, f"d_v must be in (0, {dim_plus_tail_dim}], but got {dim}"
+
+diff --git a/megatron/core/transformer/hyper_connection.py b/megatron/core/transformer/hyper_connection.py
+--- a/megatron/core/transformer/hyper_connection.py
++++ b/megatron/core/transformer/hyper_connection.py
+@@ -167,6 +167,14 @@
+     return NativeHAggregateInto.apply(x, h_pre, out)
+
+
++def _use_glm53_mhc_post(n: int, hidden_size: int) -> bool:
++    if n != 4 or hidden_size != 4096:
++        return False
++    from relax.utils.env import Envs
++
++    return Envs.RELAX_GLM53_MHC_POST
++
++
+ # dynamic=True handles the hybrid mHC variable-shape path (was blanket-disabled)
+ @torch.compile
+ def native_h_post_bda(
+@@ -339,6 +347,7 @@
+         # Full recompute forwards run under no_grad and replay with gradients. Use the
+         # same FP32 arithmetic in both passes; compiling only one changes norm reductions.
+         self._proj_rms_op = partial(_proj_rms_impl, eps_inside_sqrt=config.mhc_norm_eps_inside_sqrt)
++        self._checkpoint_proj = True
+
+         if config.use_fused_mhc:
+             if config.mhc_norm_eps_inside_sqrt or config.mhc_keep_mappings_in_fp32:
+@@ -364,6 +373,14 @@
+             self._h_aggregate_op = native_h_aggregate
+             self._h_aggregate_into_op = native_h_aggregate_into
+             self._h_post_bda_op = native_h_post_bda
++            if config.mhc_keep_mappings_in_fp32 and config.bf16 and _use_glm53_mhc_post(self.n, self.hidden_size):
++                from megatron.core.fusions.fused_mhc_kernels import fused_h_post_bda
++
++                self._h_post_bda_op = partial(fused_h_post_bda, backend="triton")
++                if config.recompute_granularity == "full" and config.mhc_norm_eps_inside_sqrt:
++                    # The outer checkpoint already limits the lifetime of the FP32 projection input.
++                    self._proj_rms_op = partial(native_proj_rms, eps_inside_sqrt=True)
++                    self._checkpoint_proj = False
+             self._proj_rms_compute_h_op = None
+
+         self._init_weights()
+@@ -398,7 +415,7 @@
+         # projection. This avoids retaining a full FP32 copy of the residual stream.
+         x_2d = x.reshape(s * b, nC)
+         weight = self.mapping_proj.weight
+-        if torch.is_grad_enabled() and (x_2d.requires_grad or weight.requires_grad):
++        if self._checkpoint_proj and torch.is_grad_enabled() and (x_2d.requires_grad or weight.requires_grad):
+             proj, r = checkpoint(
+                 self._proj_rms_op,
+                 x_2d,
+diff --git a/megatron/core/fusions/fused_mhc_kernels.py b/megatron/core/fusions/fused_mhc_kernels.py
+--- a/megatron/core/fusions/fused_mhc_kernels.py
++++ b/megatron/core/fusions/fused_mhc_kernels.py
+@@ -520,6 +520,15 @@
+     # H_post BDA
+     # ============================================================================
+
++    def _hpb_tuning(block_c: int, block_s: int, warps: int) -> dict:
++        # Keep the original search outside the measured GLM Flash shape.
++        def prune(configs, args, **kwargs):
++            if _use_glm53_mhc_post(args["N"], args["C"]):
++                return [triton.Config({"BLOCK_C": block_c, "BLOCK_S": block_s}, num_warps=warps)]
++            return configs
++
++        return {"early_config_prune": prune}
++
+     @triton.autotune(
+         configs=[
+             triton.Config({"BLOCK_C": bc, "BLOCK_S": bs}, num_warps=nw)
+@@ -528,6 +537,7 @@
+             for nw in (2, 4, 8)
+         ],
+         key=["C", "N"],
++        prune_configs_by=_hpb_tuning(512, 4, 8),
+     )
+     @triton.jit
+     def _triton_hpb_fwd_kernel(
+@@ -550,6 +560,7 @@
+         stride_out_n,
+         stride_out_c,
+         HAS_BIAS: tl.constexpr,
++        MIXED: tl.constexpr,
+         BLOCK_C: tl.constexpr,
+         BLOCK_S: tl.constexpr,
+     ):
+@@ -571,7 +582,11 @@
+
+         for i in tl.static_range(N):
+             hp_i = tl.load(hp_ptr + offs_s * N + i, mask=mask_s, other=0.0).to(tl.float32)
+-            out_i = hp_i[:, None] * x_tile
++            if MIXED:
++                # Match native FP32 bmm accumulation before adding the branch output.
++                out_i = tl.zeros((BLOCK_S, BLOCK_C), dtype=tl.float32)
++            else:
++                out_i = hp_i[:, None] * x_tile
+
+             for j in tl.static_range(N):
+                 hr_ji = tl.load(
+@@ -588,6 +603,8 @@
+                     other=0.0,
+                 ).to(tl.float32)
+                 out_i += hr_ji[:, None] * orig_j
++            if MIXED:
++                out_i += hp_i[:, None] * x_tile
+
+             tl.store(
+                 out_ptr + offs_s[:, None] * stride_out_s + i * stride_out_n + offs_c[None, :],
+@@ -601,7 +618,13 @@
+         s, b, n, C = original_residual.shape
+         sb = s * b
+         dev = h_res.device
+-        out = torch.empty(sb, n, C, dtype=h_res.dtype, device=dev)
++        mixed = (
++            h_res.dtype == torch.float32
++            and original_residual.dtype == torch.bfloat16
++            and _use_glm53_mhc_post(n, C)
++        )
++        out_dtype = original_residual.dtype if mixed else h_res.dtype
++        out = torch.empty(sb, n, C, dtype=out_dtype, device=dev)
+         hr_flat = h_res.contiguous().view(sb, n, n)
+         orig_flat = original_residual.contiguous().view(sb, n, C)
+         hp_flat = h_post.contiguous().view(sb, n)
+@@ -628,6 +651,7 @@
+             out.stride(1),
+             out.stride(2),
+             HAS_BIAS=(bias is not None),
++            MIXED=mixed,
+         )
+         return out.view(s, b, n, C)
+
+@@ -639,6 +663,7 @@
+             for nw in (2, 4, 8)
+         ],
+         key=["C", "N"],
++        prune_configs_by=_hpb_tuning(512, 2, 8),
+     )
+     @triton.jit
+     def _triton_hpb_bwd_g_x_orig_kernel(
+@@ -714,6 +739,7 @@
+             for nw in (2, 4, 8)
+         ],
+         key=["C", "N"],
++        prune_configs_by=_hpb_tuning(256, 2, 2),
+     )
+     @triton.jit
+     def _triton_hpb_bwd_g_hp_hr_kernel(
+@@ -2693,6 +2719,7 @@
+ # ============================================================================
+
+ from megatron.core.transformer.hyper_connection import (
++    _use_glm53_mhc_post,
+     native_fused_add_3,
+     native_h_aggregate,
+     native_h_post_bda,
+diff --git a/megatron/core/tensor_parallel/layers.py b/megatron/core/tensor_parallel/layers.py
+--- a/megatron/core/tensor_parallel/layers.py
++++ b/megatron/core/tensor_parallel/layers.py
+@@ -554,6 +554,49 @@
+                 dp_cp_group=metadata["dp_cp_group"],
+             )
+         }
++
++
++class GatheredWeightLinear(torch.autograd.Function):
++    """GLM TP4 sequence-local projection. Gather the weight along its partitioned axis, then sum its FP32 gradient."""
++
++    @staticmethod
++    def forward(ctx, x, w, group, layout):
++        world = group.size()
++        assert world == 4 and w.dtype == x.dtype == torch.bfloat16
++        packed = w.new_empty((world * w.size(0), w.size(1)))
++        torch.distributed.all_gather_into_tensor(packed, w, group=group)
++        rows, cols = w.shape
++        if layout == "gated":
++            # Each rank stores its own [gate, up] slice.
++            full = packed.view(world, 2, rows // 2, cols).transpose(0, 1).reshape(-1, cols)
++        elif layout == "row":
++            full = packed.view(world, rows, cols).transpose(0, 1).reshape(rows, -1)
++        else:
++            assert layout == "column"
++            full = packed
++        ctx.save_for_backward(x, w, full)
++        ctx.layout = layout
++        ctx.group = group
++        return F.linear(x, full)
++
++    @staticmethod
++    def backward(ctx, dy):
++        x, w, full = ctx.saved_tensors
++        assert w.main_grad.dtype == torch.float32
++        grad = dy.reshape(-1, dy.size(-1))
++        dw = torch.mm(grad.T, x.reshape(-1, x.size(-1)), out_dtype=torch.float32)
++        rows, cols = w.shape
++        if ctx.layout == "gated":
++            dw = dw.view(2, 4, rows // 2, cols).transpose(0, 1).reshape(-1, cols)
++        elif ctx.layout == "row":
++            dw = dw.view(rows, 4, cols).transpose(0, 1).reshape(-1, cols)
++        part = torch.empty_like(w.main_grad)
++        task = torch.distributed.reduce_scatter_tensor(part, dw, group=ctx.group, async_op=True)
++        dx = torch.mm(grad, full).view_as(x)
++        task.wait()
++        w.main_grad.add_(part)
++        w.grad_added_to_main_grad = True
++        return dx, None, None, None
+
+
+ class LinearWithFrozenWeight(torch.autograd.Function):
+diff --git a/megatron/core/transformer/moe/shared_experts.py b/megatron/core/transformer/moe/shared_experts.py
+--- a/megatron/core/transformer/moe/shared_experts.py
++++ b/megatron/core/transformer/moe/shared_experts.py
+@@ -19,6 +19,7 @@
+ from megatron.core.fusions.fused_bias_geglu import bias_geglu_impl
+ from megatron.core.fusions.fused_bias_gelu import bias_gelu_impl
+ from megatron.core.fusions.fused_bias_swiglu import bias_swiglu_impl
++from megatron.core.tensor_parallel.layers import GatheredWeightLinear
+ from megatron.core.tensor_parallel.mappings import (
+     copy_to_tensor_model_parallel_region,
+     gather_from_sequence_parallel_region,
+@@ -140,6 +141,11 @@
+             pg_collection=pg_collection,
+         )
+
++        self.local_tokens = getattr(config, "_relax_shared_weight_gather", False)
++        if self.local_tokens:
++            assert config.sequence_parallel and config.moe_shared_expert_overlap and self.tp_group.size() == 4
++            assert not gate and not config.add_bias_linear and config.gradient_accumulation_fusion
++            assert not config.use_grouped_gemm_for_shared_expert and config.moe_shared_expert_glu_interleave_size is None
+         self.use_shared_expert_gate = gate
+         if self.use_shared_expert_gate:
+             # TODO: Add support for GPU initialization, which requires updating the golden values.
+@@ -265,7 +271,9 @@
+             if self.use_shared_expert_gate:
+                 logits = torch.nn.functional.linear(input, self.gate_weight)
+                 self.gate_score = torch.nn.functional.sigmoid(logits)
+-            if self.config.sequence_parallel:
++            if self.local_tokens:
++                self.cached_fc1_input = input.view_as(input)
++            elif self.config.sequence_parallel:
+                 self.cached_fc1_input = gather_from_sequence_parallel_region(
+                     input, tensor_parallel_output_grad=True, group=self.tp_group
+                 )
+@@ -286,9 +294,15 @@
+         """
+         with torch.cuda.stream(self.stream):
+             # [s, b, 4 * h/p]
+-            intermediate_parallel, bias_parallel = apply_module(self.linear_fc1)(
+-                self.cached_fc1_input
+-            )
++            if self.local_tokens:
++                intermediate_parallel = GatheredWeightLinear.apply(
++                    self.cached_fc1_input, self.linear_fc1.weight, self.tp_group, "gated"
++                )
++                bias_parallel = None
++            else:
++                intermediate_parallel, bias_parallel = apply_module(self.linear_fc1)(
++                    self.cached_fc1_input
++                )
+             self.cached_fc1_input = None
+
+             if self.config.use_te_activation_func:
+@@ -379,7 +393,12 @@
+         assert self.cached_fc2_input is not None
+         with torch.cuda.stream(self.stream):
+             # [s, b, h]
+-            self.cached_fc2_output, _ = apply_module(self.linear_fc2)(self.cached_fc2_input)
++            if self.local_tokens:
++                self.cached_fc2_output = GatheredWeightLinear.apply(
++                    self.cached_fc2_input, self.linear_fc2.weight, self.tp_group, "row"
++                )
++            else:
++                self.cached_fc2_output, _ = apply_module(self.linear_fc2)(self.cached_fc2_input)
+             self.cached_fc2_input = None
+
+     @overlap_state_check(
+@@ -392,7 +411,9 @@
+         It is only useful when --moe-shared-expert-overlap is set and may be changed.
+         """
+         with torch.cuda.stream(self.stream):
+-            if self.config.sequence_parallel:
++            if self.local_tokens:
++                self.cached_output = self.cached_fc2_output
++            elif self.config.sequence_parallel:
+                 self.cached_output = reduce_scatter_to_sequence_parallel_region(
+                     self.cached_fc2_output, group=self.tp_group
+                 )
+diff --git a/megatron/core/transformer/experimental_attention_variant/absorbed_mla.py b/megatron/core/transformer/experimental_attention_variant/absorbed_mla.py
+--- a/megatron/core/transformer/experimental_attention_variant/absorbed_mla.py
++++ b/megatron/core/transformer/experimental_attention_variant/absorbed_mla.py
+@@ -33,7 +33,7 @@
+ )
+ from megatron.core.packed_seq_params import resolve_cp_group
+ from megatron.core.process_groups_config import ProcessGroupCollection
+-from megatron.core.tensor_parallel.layers import ColumnParallelLinear
++from megatron.core.tensor_parallel.layers import ColumnParallelLinear, GatheredWeightLinear
+ from megatron.core.tensor_parallel.mappings import (
+     gather_from_sequence_parallel_region,
+     gather_from_tensor_model_parallel_region,
+@@ -658,6 +658,12 @@
+             otherwise, they maintain the unpacked shape [s, b, ...]. In subsequent code comments,
+             we uniformly use [num_tokens, ...] to denote [s, b, ...] or [t, ...] for two cases.
+             """
++            if self._gather_qo:
++                assert self.linear_gate is None and not self.recompute_up_proj and self.config.sequence_parallel
++                assert self.config.gradient_accumulation_fusion and not self.config.add_bias_linear
++                assert self.num_attention_heads_per_partition == 16 and self.tp_group.size() == 4
++                q = GatheredWeightLinear.apply(q_compressed, self.linear_q_up_proj.weight, self.tp_group, "column")
++                return q.view(-1, 1, 64, 256), kv_compressed.unsqueeze(-2).clone()
+             if self.config.q_lora_rank is not None:
+                 # q_compressed: [num_tokens, q_lora_rank]
+                 # q: [num_tokens, n * (qk_head_dim + qk_pos_emb_head_dim)]
+@@ -813,6 +819,10 @@
+     @property
+     def _defer_k_up(self) -> bool:
+         return self.training and getattr(self.core_attention, "_relax_exchange_heads", False)
++
++    @property
++    def _gather_qo(self) -> bool:
++        return self._defer_k_up and getattr(self.config, "_relax_shared_weight_gather", False)
+
+     def _get_v_up_weight(self) -> torch.Tensor:
+         """Return V up-projection weight in per-head layout."""
+@@ -1069,6 +1079,13 @@
+         # ==================================
+         # Apply V up projection
+         # ==================================
++        if self._gather_qo:
++            assert self.core_attention.consumes_absorbed_v_up_projection
++            assert core_attn_out.shape == (*hidden_states.shape[:-1], 64 * 256)
++            output = GatheredWeightLinear.apply(core_attn_out, self.linear_proj.weight, self.tp_group, "row")
++            self.pg_collection.cp = _orig_cp_group
++            return output, None
++
+         core_consumed_v_up_projection = getattr(
+             self.core_attention, "consumes_absorbed_v_up_projection", False
+         )
+diff --git a/megatron/core/transformer/experimental_attention_variant/dsa.py b/megatron/core/transformer/experimental_attention_variant/dsa.py
+--- a/megatron/core/transformer/experimental_attention_variant/dsa.py
++++ b/megatron/core/transformer/experimental_attention_variant/dsa.py
+@@ -879,6 +879,7 @@
+     use_relu: bool,
+     split_group: Optional[torch.distributed.ProcessGroup] = None,
+     cu_seqlens_cpu: Optional[list[int]] = None,
++    local_rows: bool = False,
+ ) -> torch.Tensor:
+     """Compute KPool scores and selection in query chunks.
+
+@@ -947,7 +948,13 @@
+         pool_topk[:, start:end, :select_k] = topk_indices
+
+     if split_group is not None:
+-        torch.distributed.all_reduce(pool_topk, group=split_group)
++        if local_rows:
++            assert batch == 1 and sq % split_group.size() == 0
++            ids = pool_topk.new_empty((sq // split_group.size(), budget))
++            torch.distributed.reduce_scatter_tensor(ids, pool_topk[0], group=split_group)
++            pool_topk = ids.unsqueeze(0)
++        else:
++            torch.distributed.all_reduce(pool_topk, group=split_group)
+         if select_k < budget:
+             pool_topk[:, :, select_k:] = -1
+     return pool_topk
+@@ -987,6 +994,7 @@
+     return_index_scores: bool = True,
+     split_group: Optional[torch.distributed.ProcessGroup] = None,
+     cu_seqlens_cpu: Optional[list[int]] = None,
++    local_rows: bool = False,
+ ):
+     """Select complete causal pools and append each query's incomplete tail.
+
+@@ -1081,8 +1089,15 @@
+             sk=sk,
+             use_relu=use_relu,
+             split_group=split_group,
++            local_rows=local_rows,
+             cu_seqlens_cpu=cu_seqlens_cpu,
+         )
++
++    if local_rows:
++        assert mask is None and v_starts is not None and v_ends is not None and q.size(1) == 1
++        start = split_group.rank() * pool_topk.size(1)
++        rows = slice(start, start + pool_topk.size(1))
++        q, v_starts, v_ends = q[rows], v_starts[rows], v_ends[rows]
+
+     # Expand [batch * queries, pools] to a fixed token budget.
+     rows = pool_topk.shape[0] * pool_topk.shape[1]
+@@ -2777,6 +2792,10 @@
+             )
+
+         sq, b, _, _ = query.size()
++        local_rows = deferred_k_up is not None and getattr(self.config, "_relax_shared_weight_gather", False)
++        if local_rows:
++            # The indexer sees all keys and produces only the rows for this TP rank.
++            sq = key.size(0)
+         local_sequence_rows = x.size(0)
+
+         cp_group = getattr(self.pg_collection, "cp", None)
+@@ -3388,9 +3407,10 @@
+                         rotate_activation_enabled=self.config.dsa_indexer_rotate_activation,
+                         return_index_scores=False,
+                         cu_seqlens_cpu=getattr(packed_seq_params, "cu_seqlens_q_cpu", None),
++                        local_rows=local_rows,
+                         split_group=(
+                             tp_group
+-                            if self.index_share
++                            if (self.index_share or local_rows)
+                             and getattr(self, "_relax_kpool_tp_split", False)
+                             and packed_thd
+                             and cp_size == 1
+@@ -3466,15 +3486,21 @@
+         if deferred_k_up is not None:
+             from megatron.core.tensor_parallel.mappings import all_to_all_hp2sp, all_to_all_sp2hp
+
+-            # Exchange the narrower Q and O activations, leaving KV replicated and the selection cache intact.
+             assert packed_thd and sq % 4 == 0 and not use_indexer_loss and topk_length is None
+-            assert query.shape == (sq, 1, 16, 256) and key.shape == (sq, 1, 1, 512)
+-            local_q = all_to_all_hp2sp(query.view(sq, -1), group=tp_group).view(sq // 4, 64, 256)
++            assert key.shape == (sq, 1, 1, 512)
++            if local_rows:
++                assert query.shape == (sq // 4, 1, 64, 256)
++                local_q = query.squeeze(1)
++            else:
++                assert query.shape == (sq, 1, 16, 256)
++                local_q = all_to_all_hp2sp(query.view(sq, -1), group=tp_group).view(sq // 4, 64, 256)
+             k_up = gather_from_sequence_parallel_region(deferred_k_up.contiguous(), group=tp_group)
+             query = torch.einsum("snh,nhr->snr", local_q, k_up).contiguous().unsqueeze(1)
+             start = tp_group.rank() * (sq // 4)
+             rows = slice(start, start + sq // 4)
+-            topk_indices = topk_indices[:, rows].contiguous()
++            if not local_rows:
++                topk_indices = topk_indices[:, rows].contiguous()
++            assert topk_indices.size(1) == sq // 4
+             if varlen_starts is not None:
+                 varlen_starts, varlen_ends = varlen_starts[rows], varlen_ends[rows]
+             elif float_mask is not None:
+@@ -3497,7 +3523,7 @@
+             all_topk_rows_nonempty=all_topk_rows_nonempty,
+         )
+
+-        if deferred_k_up is not None:
++        if deferred_k_up is not None and not local_rows:
+             output = all_to_all_sp2hp(output.view(sq // 4, -1), group=tp_group).view(sq, 1, -1)
+         if use_indexer_loss:
+             if indexer_loss is None:
+diff --git a/megatron/core/ssm/gated_delta_net/kda.py b/megatron/core/ssm/gated_delta_net/kda.py
+--- a/megatron/core/ssm/gated_delta_net/kda.py
++++ b/megatron/core/ssm/gated_delta_net/kda.py
+@@ -130,6 +130,15 @@
+             tp_group=self.pg_collection.tp,
+             name=(name + ".beta_proj") if name is not None else None,
+         )
++
++        self.share_input = getattr(config, "_relax_kda_gather", False)
++        if self.share_input:
++            if not self.two_stage_gates or self.sp_size != 4 or config.params_dtype != torch.bfloat16:
++                raise ValueError("GLM Flash KDA input gather requires two-stage BF16 gates and TP4 sequence parallelism")
++            # Keep TE's column-sharded weights. A single autograd gather handles both projections.
++            for projection in (self.in_proj, self.beta_proj):
++                projection.parallel_mode = None
++                projection.sequence_parallel = False
+
+         # These kernel parameters participate in FP32 gate math and must remain
+         # FP32 through model casting, optimizer construction, and checkpointing.
+@@ -269,6 +278,13 @@
+         gate = gate.reshape(-1, self.value_head_dim)
+         return apply_attention_output_gate(x, gate, 'elementwise', cast_mode='none').to(x_dtype)
+
++    def _input_projections(self, x):
++        if self.share_input:
++            x = tensor_parallel.gather_from_sequence_parallel_region(x, group=self.tp_group)
++        qkv, _ = self._proj(self.in_proj, x)
++        beta, _ = self._proj(self.beta_proj, x)
++        return qkv, beta
++
+     def _proj(self, proj, x):
+         """Apply a projection GEMM, forcing BF16 when kda_disable_fp8 is set.
+
+@@ -487,8 +503,7 @@
+
+         # Input projections. Beta intentionally remains a separate matrix.
+         nvtx_range_push(suffix="in_proj")
+-        qkvfg, _ = self._proj(self.in_proj, hidden_states)
+-        beta, _ = self._proj(self.beta_proj, hidden_states)
++        qkvfg, beta = self._input_projections(hidden_states)
+         nvtx_range_pop(suffix="in_proj")
+
+         qkvfg, thd_cp_a2a_inv = a2a_cp_to_hp(
+diff --git a/megatron/core/recompute.py b/megatron/core/recompute.py
+--- a/megatron/core/recompute.py
++++ b/megatron/core/recompute.py
+@@ -225,6 +225,10 @@
+             input_ids,
+         )
+         if use_checkpoint:
++            if getattr(self.config, "_relax_combine_reuse", False):
++                from megatron.core.transformer.moe.fused_a2a import with_checkpoint_combine
++
++                cf = with_checkpoint_combine(cf)
+             if getattr(self.config, "moe_enable_ultraep", False):
+                 from megatron.core.transformer.moe.ultra_ep import with_checkpoint_placements
+
+diff --git a/megatron/core/transformer/moe/fused_a2a.py b/megatron/core/transformer/moe/fused_a2a.py
+--- a/megatron/core/transformer/moe/fused_a2a.py
++++ b/megatron/core/transformer/moe/fused_a2a.py
+@@ -4,6 +4,9 @@
+ # Licensed under the MIT License - https://github.com/deepseek-ai/DeepEP/blob/main/LICENSE
+
+ import inspect
++from collections import deque
++from contextvars import ContextVar
++from functools import wraps
+ from typing import Callable, Optional
+
+ from megatron.core.utils import internal_api
+@@ -225,12 +228,39 @@
+         return grad_x, None, grad_token_probs, None, None, None, None
+
+
++_combine_scope = ContextVar("checkpoint_combine", default=None)
++
++
++def with_checkpoint_combine(forward):
++    """Keep each checkpoint's ordered outputs local to its own forward and replay."""
++    saved = deque()
++
++    @wraps(forward)
++    def run(*args, **kwargs):
++        token = _combine_scope.set((saved, torch.is_grad_enabled()))
++        try:
++            return forward(*args, **kwargs)
++        finally:
++            _combine_scope.reset(token)
++
++    return run
++
++
+ class FusedCombine(torch.autograd.Function):
+     """Fused combine operation for MoE output combining computation and communication."""
+
+     @staticmethod
+     def forward(ctx, x, group, handle, async_finish=False, allocate_on_comm_stream=False):
+         """Forward pass of fused combine."""
++        ctx.handle = handle
++        ctx.group = group
++        ctx.async_finish = async_finish
++        ctx.allocate_on_comm_stream = allocate_on_comm_stream
++        scope = _combine_scope.get()
++        if scope is not None and scope[1]:
++            # Backward dispatch still uses this replay's fresh routing handle.
++            return scope[0].popleft(), None
++
+         previous_event = None
+         if async_finish:
+             previous_event = EventOverlap(EventHandle())
+@@ -246,10 +276,9 @@
+         if async_finish:
+             after_event.current_stream_wait()
+
+-        ctx.handle = handle
+-        ctx.group = group
+-        ctx.async_finish = async_finish
+-        ctx.allocate_on_comm_stream = allocate_on_comm_stream
++        if scope is not None:
++            # Shared experts add to combined_x in place after we return.
++            scope[0].append(combined_x.clone())
+         return combined_x, None
+
+     @staticmethod
+diff --git a/megatron/core/transformer/moe/token_dispatcher.py b/megatron/core/transformer/moe/token_dispatcher.py
+--- a/megatron/core/transformer/moe/token_dispatcher.py
++++ b/megatron/core/transformer/moe/token_dispatcher.py
+@@ -1618,6 +1618,7 @@
+         self.permute_fusion = config.moe_permute_fusion
+
+         # Metadata
++        self._relax_expert_slots: Optional[torch.Tensor] = None
+         self.token_indices: Optional[torch.Tensor] = None
+         self.token_probs: Optional[torch.Tensor] = None
+         # Handle used for combine operation
+@@ -1663,6 +1664,8 @@
+         if self.capacity_factor is not None:
+             mask = self.token_probs == 0
+             self.token_indices = self.token_indices.masked_fill(mask, -1)
++        if self._relax_expert_slots is not None:
++            self.token_indices = self._relax_expert_slots[self.token_indices]
+
+     def dispatch(
+         self,
+diff --git a/megatron/core/recompute.py b/megatron/core/recompute.py
+--- a/megatron/core/recompute.py
++++ b/megatron/core/recompute.py
+@@ -1,8 +1,10 @@
+ # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++from collections import deque
+ from contextlib import ExitStack, nullcontext
++from functools import wraps
+ from typing import List, Optional, Set, Tuple, Union
+
+-from torch import Tensor
++from torch import Tensor, is_grad_enabled
+
+ from megatron.core.context_parallel import ContextParallelLayoutState, CPLayout
+ from megatron.core.fp4_utils import get_fp4_context
+@@ -14,6 +16,27 @@
+ from megatron.core.transformer.transformer_layer import TransformerLayer
+ from megatron.core.transformer.utils import precision_aware_checkpoint
+ from megatron.core.utils import make_viewless_tensor
++
++
++def _with_attention_outputs(forward, keep_mla):
++    """Keep ordered outputs local to this checkpoint and its replay."""
++    from megatron.core.ssm.gated_delta_net.kda import checkpoint_kda
++    from megatron.core.transformer.experimental_attention_variant.ops.sparse_mla import checkpoint_mla
++
++    kda, mla = deque(), deque()
++
++    @wraps(forward)
++    def run(*args, **kwargs):
++        # Capture grad mode outside SparseMLA.forward, which always runs under no_grad.
++        kda_token = checkpoint_kda.set(kda)
++        mla_token = checkpoint_mla.set((mla, is_grad_enabled()) if keep_mla else None)
++        try:
++            return forward(*args, **kwargs)
++        finally:
++            checkpoint_mla.reset(mla_token)
++            checkpoint_kda.reset(kda_token)
++
++    return run
+
+
+ def checkpointed_forward(
+@@ -225,6 +248,9 @@
+             input_ids,
+         )
+         if use_checkpoint:
++            if getattr(self.config, "_relax_attention_reuse", False):
++                keep_mla = not self.pre_process or self.config.pipeline_model_parallel_size == 1
++                cf = _with_attention_outputs(cf, keep_mla)
+             if getattr(self.config, "_relax_combine_reuse", False):
+                 from megatron.core.transformer.moe.fused_a2a import with_checkpoint_combine
+
+diff --git a/megatron/core/ssm/gated_delta_net/kda.py b/megatron/core/ssm/gated_delta_net/kda.py
+--- a/megatron/core/ssm/gated_delta_net/kda.py
++++ b/megatron/core/ssm/gated_delta_net/kda.py
+@@ -3,6 +3,7 @@
+ """Kimi Delta Attention, a channel-wise Gated DeltaNet variant."""
+
+ import math
++from contextvars import ContextVar
+ from dataclasses import dataclass
+ from functools import partial
+ from typing import Optional
+@@ -46,6 +47,9 @@
+ except ImportError:  # pragma: no cover
+     chunk_kda = None
+     HAVE_FLA_KDA = False
++
++
++checkpoint_kda = ContextVar("checkpoint_kda", default=None)
+
+
+ @dataclass
+@@ -643,7 +647,23 @@
+
+         # Output projection.
+         nvtx_range_push(suffix="out_proj")
+-        out, out_bias = self._proj(self.out_proj, norm_out)
++        saved = checkpoint_kda.get()
++        if saved is not None and torch.is_grad_enabled():
++            out = _ReplayKDAOutput.apply(norm_out, self.out_proj.weight, self.tp_group, saved.popleft())
++            out_bias = None
++        else:
++            out, out_bias = self._proj(self.out_proj, norm_out)
++            if saved is not None:
++                if (
++                    not self.out_proj.weight.requires_grad
++                    or out_bias is not None
++                    or self.out_proj.use_bias
++                    or not self.out_proj.fuse_wgrad_accumulation
++                ):
++                    raise ValueError(
++                        "KDA output reuse requires a trainable bias-free TE projection with fused weight gradients"
++                    )
++                saved.append(out.detach())
+         nvtx_range_pop(suffix="out_proj")
+
+         if self.recompute_norm_out and self.training:
+@@ -878,3 +898,37 @@
+             self.f_b_proj.backward_dw()
+             self.g_a_proj.backward_dw()
+             self.g_b_proj.backward_dw()
++
++
++class _ReplayKDAOutput(torch.autograd.Function):
++    """Skip the row projection and reduce-scatter. Rebuild its backward from fresh inputs."""
++
++    @staticmethod
++    def forward(ctx, x, weight, group, output):
++        ctx.save_for_backward(x, weight)
++        ctx.group = group
++        return output
++
++    @staticmethod
++    def backward(ctx, dy):
++        from transformer_engine.pytorch.cpp_extensions import general_gemm
++        from transformer_engine.pytorch.module.base import get_dummy_wgrad
++
++        x, weight = ctx.saved_tensors
++        if weight.main_grad.dtype != torch.float32 or getattr(weight, "overwrite_main_grad", False):
++            raise ValueError("KDA output reuse requires FP32 weight gradient accumulation")
++        grad = x.new_empty(x.numel() // weight.size(1), weight.size(0))
++        torch.distributed.all_gather_into_tensor(grad, dy.contiguous().view(-1, grad.size(1)), group=ctx.group)
++        dx = general_gemm(weight, grad, out_dtype=x.dtype, layout="NN", grad=True)[0]
++        general_gemm(
++            x.reshape(grad.size(0), -1),
++            grad,
++            out_dtype=weight.main_grad.dtype,
++            layout="NT",
++            grad=True,
++            out=weight.main_grad,
++            accumulate=True,
++        )
++        weight.grad_added_to_main_grad = True
++        dw = get_dummy_wgrad(list(weight.shape), weight.dtype, zero=getattr(weight, "zero_out_wgrad", False))
++        return dx.view_as(x), dw, None, None
+diff --git a/megatron/core/transformer/experimental_attention_variant/ops/sparse_mla.py b/megatron/core/transformer/experimental_attention_variant/ops/sparse_mla.py
+--- a/megatron/core/transformer/experimental_attention_variant/ops/sparse_mla.py
++++ b/megatron/core/transformer/experimental_attention_variant/ops/sparse_mla.py
+@@ -1,6 +1,7 @@
+ # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+ import math
++from contextvars import ContextVar
+
+ import torch
+
+@@ -10,6 +11,9 @@
+ from .tilelang_sparse_mla_fwd import sparse_mla_fwd_interface
+
+ HAVE_TILELANG_SPARSE_MLA = HAVE_TILELANG_SPARSE_MLA_BWD and HAVE_TILELANG_SPARSE_MLA_FWD
++
++
++checkpoint_mla = ContextVar("checkpoint_mla", default=None)
+
+
+ def _canonicalize_batch_stride(tensor: torch.Tensor) -> torch.Tensor:
+@@ -59,18 +63,24 @@
+         q = _canonicalize_batch_stride(q)
+         kv = _canonicalize_batch_stride(kv)
+         ctx.scaling = scaling
+-        valid_heads = _valid_head_mask(indices, q.size(-2))
+         # The GLM NoPE path has no key-only channels.
+         ctx.use_cudnn_bwd = q.size(-1) == 512
+-        if ctx.use_cudnn_bwd:
+-            tl_out, tl_lse = sparse_mla_fwd_interface(
+-                q, kv, indices, sm_scale=scaling, num_stages=1, threads=256 if q.size(2) == 64 else 128
+-            )
++        scope = checkpoint_mla.get() if ctx.use_cudnn_bwd else None
++        if scope is not None and scope[1]:
++            tl_out, tl_lse = scope[0].popleft()
+         else:
+-            tl_out, tl_lse = sparse_mla_fwd_interface(q, kv, indices, sm_scale=scaling)
+-        tl_out = _zero_invalid_heads(tl_out, valid_heads)
+-        lse_zero = torch.zeros((), dtype=tl_lse.dtype, device=tl_lse.device)
+-        tl_lse = torch.where(valid_heads, tl_lse, lse_zero)
++            valid_heads = _valid_head_mask(indices, q.size(-2))
++            if ctx.use_cudnn_bwd:
++                tl_out, tl_lse = sparse_mla_fwd_interface(
++                    q, kv, indices, sm_scale=scaling, num_stages=1, threads=256 if q.size(2) == 64 else 128
++                )
++            else:
++                tl_out, tl_lse = sparse_mla_fwd_interface(q, kv, indices, sm_scale=scaling)
++            tl_out = _zero_invalid_heads(tl_out, valid_heads)
++            lse_zero = torch.zeros((), dtype=tl_lse.dtype, device=tl_lse.device)
++            tl_lse = torch.where(valid_heads, tl_lse, lse_zero)
++            if scope is not None:
++                scope[0].append((tl_out.detach(), tl_lse.detach()))
+
+         if ctx.use_cudnn_bwd:
+             # Only the gradient-tracked replay retains these outputs under full checkpointing.
+diff --git a/megatron/core/transformer/moe/experts.py b/megatron/core/transformer/moe/experts.py
+--- a/megatron/core/transformer/moe/experts.py
++++ b/megatron/core/transformer/moe/experts.py
+@@ -275,6 +275,45 @@
+         """Run the wgrad GEMM now and start FC2's virtual-expert reduction behind it."""
+         wgrad_gemm(*tensors)
+         self._load_balancer.start_fc2_grad_reduce()
++
++
++class _ReplayFC2(torch.autograd.Function):
++    """Keep FC2's VJP when DeepEP reuses its combined value (bias-free TE BF16)."""
++
++    @staticmethod
++    def forward(ctx, x, splits, store, *weights):
++        ctx.splits = splits
++        ctx.store = store
++        ctx.save_for_backward(x, *weights)
++        # ReplayRestore and FusedCombine only need the shape and the autograd edge.
++        return x.new_empty((x.size(0), weights[0].size(0)))
++
++    @staticmethod
++    def backward(ctx, dy):
++        from functools import partial
++
++        from transformer_engine.pytorch.cpp_extensions import general_grouped_gemm
++        from transformer_engine.pytorch.module.base import get_dummy_wgrad
++
++        x, *weights = ctx.saved_tensors
++        splits = ctx.splits
++        grad = torch.split(dy.contiguous(), splits)
++        dx = torch.empty_like(x)
++        opts = dict(quantization_params=[None] * len(splits), out_dtype=x.dtype, m_splits=splits, grad=True)
++        general_grouped_gemm(weights, grad, [dx], single_output=True, layout="NN", **opts)
++        wgrad = partial(general_grouped_gemm, layout="NT", accumulate=True, **opts)
++        if any(w.main_grad.dtype != torch.float32 or getattr(w, "overwrite_main_grad", False) for w in weights):
++            raise ValueError("FC2 replay requires FP32 weight gradient accumulation")
++        tensors = [torch.split(x, splits), grad, [w.main_grad for w in weights]]
++        if ctx.store is not None and ctx.store.delay_wgrad_compute():
++            ctx.store.put(tensors, wgrad)
++        else:
++            wgrad(*tensors)
++        grads = []
++        for w in weights:
++            w.grad_added_to_main_grad = True
++            grads.append(get_dummy_wgrad(list(w.shape), w.dtype, zero=getattr(w, "zero_out_wgrad", False)))
++        return dx, None, None, *grads
+
+
+ class TEGroupedMLP(MegatronModule):
+@@ -1341,7 +1380,20 @@
+         # fc2 runs outside the group-MLP offload group's saved-tensor hooks: with moe_act
+         # recompute its saved input is discarded (storage resized to 0) right after fc2, and an
+         # offload group must not hold such a tensor. The commit still happens after fc2 (below).
+-        output, output_bias = apply_module(self.linear_fc2)(bias_act_output, tokens_per_expert)
++        scope = None
++        if getattr(self.config, "_relax_skip_replay_fc2", False) and bias_act_output.numel():
++            from megatron.core.transformer.moe.fused_a2a import _combine_scope
++
++            scope = _combine_scope.get()
++        if scope is not None and scope[1]:
++            fc2 = self.linear_fc2
++            weights = fc2._get_weight_tensors()
++            if not scope[0] or bias_act_output.dtype != torch.bfloat16 or not all(w.requires_grad for w in weights):
++                raise ValueError("FC2 replay requires a cached combine and trainable BF16 experts")
++            output = _ReplayFC2.apply(bias_act_output, tokens_per_expert, fc2.wgrad_store, *weights)
++            output_bias = None
++        else:
++            output, output_bias = apply_module(self.linear_fc2)(bias_act_output, tokens_per_expert)
+         if setup_activation_checkpoint:
+             self.activation_checkpoint.discard_output_and_register_recompute(output)
+
+diff --git a/megatron/core/transformer/moe/token_dispatcher.py b/megatron/core/transformer/moe/token_dispatcher.py
+--- a/megatron/core/transformer/moe/token_dispatcher.py
++++ b/megatron/core/transformer/moe/token_dispatcher.py
+@@ -1566,6 +1566,24 @@
+         return hidden_states
+
+
++class _ReplayRestore(torch.autograd.Function):
++    """FusedCombine only consumes its cached value. Retain TE's exact permutation adjoint."""
++
++    @staticmethod
++    def forward(ctx, x, row_ids, pad_offsets, shape):
++        ctx.save_for_backward(row_ids, pad_offsets)
++        ctx.rows = x.size(0)
++        return x.new_empty(shape)
++
++    @staticmethod
++    def backward(ctx, dy):
++        rows, offsets = ctx.saved_tensors
++        grad = torch.ops.te_moe.unpermute_mask_map_bwd_no_probs(
++            dy, rows, offsets, dy.size(0), (rows.size(1) - 1) // 2, ctx.rows, dy.size(1)
++        )
++        return grad, None, None, None
++
++
+ class _DeepepManager(_DispatchManager):
+     """
+     A manager class to handle fused all-to-all communication processes for MoE models using
+@@ -1821,6 +1839,14 @@
+         return hidden_states, permuted_probs
+
+     def get_restored_hidden_states_by_experts(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        if getattr(self.config, "_relax_skip_replay_fc2", False) and hidden_states.numel():
++            from megatron.core.transformer.moe.fused_a2a import _combine_scope
++
++            scope = _combine_scope.get()
++            if scope is not None and scope[1]:
++                return _ReplayRestore.apply(
++                    hidden_states, self.reversed_mapping_for_combine, self.pad_offsets, self.hidden_shape_before_permute
++                )
+         hidden_states = unpermute(
+             hidden_states,
+             self.reversed_mapping_for_combine,
+diff --git a/megatron/core/ssm/gated_delta_net/kda.py b/megatron/core/ssm/gated_delta_net/kda.py
+--- a/megatron/core/ssm/gated_delta_net/kda.py
++++ b/megatron/core/ssm/gated_delta_net/kda.py
+@@ -136,11 +136,18 @@
+         )
+
+         self.share_input = getattr(config, "_relax_kda_gather", False)
++        self.overlap_input = getattr(config, "_relax_kda_overlap", False)
+         if self.share_input:
+             if not self.two_stage_gates or self.sp_size != 4 or config.params_dtype != torch.bfloat16:
+                 raise ValueError("GLM Flash KDA input gather requires two-stage BF16 gates and TP4 sequence parallelism")
++            if self.overlap_input:
++                from torch.distributed import _symmetric_memory
++
++                _symmetric_memory.enable_symm_mem_for_group(self.tp_group.group_name)
+             # Keep TE's column-sharded weights. A single autograd gather handles both projections.
+             for projection in (self.in_proj, self.beta_proj):
++                if self.overlap_input and (projection.use_bias or not projection.fuse_wgrad_accumulation):
++                    raise ValueError("KDA overlap requires bias-free TE projections with fused weight gradients")
+                 projection.parallel_mode = None
+                 projection.sequence_parallel = False
+
+@@ -283,6 +290,8 @@
+         return apply_attention_output_gate(x, gate, 'elementwise', cast_mode='none').to(x_dtype)
+
+     def _input_projections(self, x):
++        if self.overlap_input:
++            return _KDAInputProjection.apply(x, self.in_proj.weight, self.beta_proj.weight, self.tp_group)
+         if self.share_input:
+             x = tensor_parallel.gather_from_sequence_parallel_region(x, group=self.tp_group)
+         qkv, _ = self._proj(self.in_proj, x)
+@@ -932,3 +941,46 @@
+         weight.grad_added_to_main_grad = True
+         dw = get_dummy_wgrad(list(weight.shape), weight.dtype, zero=getattr(weight, "zero_out_wgrad", False))
+         return dx.view_as(x), dw, None, None
++
++
++class _KDAInputProjection(torch.autograd.Function):
++    """Overlap the TP input gather with both projections and the input gradient reduction with dW."""
++
++    @staticmethod
++    def forward(ctx, x, qkv, beta, group):
++        if not qkv.requires_grad or not beta.requires_grad:
++            raise ValueError("KDA overlap requires trainable QKV and beta projections")
++        full, outputs = torch.ops.symm_mem.fused_all_gather_matmul(
++            x, [qkv.t(), beta.t()], 0, group.group_name
++        )
++        ctx.save_for_backward(full, qkv, beta)
++        ctx.group = group
++        return tuple(outputs)
++
++    @staticmethod
++    def backward(ctx, dqkv, dbeta):
++        from transformer_engine.pytorch.cpp_extensions import general_gemm
++        from transformer_engine.pytorch.module.base import get_dummy_wgrad
++
++        full, qkv, beta = ctx.saved_tensors
++        for weight in (qkv, beta):
++            if weight.main_grad.dtype != torch.float32 or getattr(weight, "overwrite_main_grad", False):
++                raise ValueError("KDA overlap requires FP32 weight gradient accumulation")
++        flat = full.view(-1, full.size(-1))
++        dqkv = dqkv.contiguous().view(flat.size(0), -1)
++        dbeta = dbeta.contiguous().view(flat.size(0), -1)
++        grad = general_gemm(qkv, dqkv, out_dtype=flat.dtype, layout="NN", grad=True)[0]
++        grad.add_(general_gemm(beta, dbeta, out_dtype=flat.dtype, layout="NN", grad=True)[0])
++        dx = grad.new_empty(grad.size(0) // ctx.group.size(), grad.size(1))
++        task = torch.distributed.reduce_scatter_tensor(dx, grad, group=ctx.group, async_op=True)
++        dw = []
++        for weight, dy in ((qkv, dqkv), (beta, dbeta)):
++            general_gemm(
++                flat, dy, out_dtype=torch.float32, layout="NT", grad=True, out=weight.main_grad, accumulate=True
++            )
++            weight.grad_added_to_main_grad = True
++            dw.append(
++                get_dummy_wgrad(list(weight.shape), weight.dtype, zero=getattr(weight, "zero_out_wgrad", False))
++            )
++        task.wait()
++        return dx.view(-1, *full.shape[1:]), *dw, None
+diff --git a/megatron/core/transformer/hyper_connection.py b/megatron/core/transformer/hyper_connection.py
+--- a/megatron/core/transformer/hyper_connection.py
++++ b/megatron/core/transformer/hyper_connection.py
+@@ -1,7 +1,9 @@
+ # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+ import math
+-from functools import partial
++from collections import deque
++from contextvars import ContextVar
++from functools import partial, wraps
+ from typing import TYPE_CHECKING, Optional, Tuple
+
+ import torch
+@@ -231,6 +233,28 @@
+     return a + b + c
+
+
++_projection_scope = ContextVar("checkpoint_mhc_projection", default=None)
++
++
++def with_mhc_projection_cache(forward):
++    """Keep each checkpoint's projections until the corresponding replay."""
++    saved = deque()
++
++    @wraps(forward)
++    def run(*args, **kwargs):
++        replay = torch.is_grad_enabled()
++        token = _projection_scope.set((saved, replay))
++        try:
++            output = forward(*args, **kwargs)
++            if replay and saved:
++                raise RuntimeError("Unconsumed mHC projection during checkpoint replay")
++            return output
++        finally:
++            _projection_scope.reset(token)
++
++    return run
++
++
+ class BroadcastTensorFused(torch.autograd.Function):
+     """Split one tensor into 3 autograd-graph children sharing the same storage.
+
+@@ -462,7 +486,7 @@
+         return h_pre, h_post, h_res
+
+     @nvtx_decorator(message="HyperConnection::compute_mappings")
+-    def compute_mappings(self, x: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
++    def compute_mappings(self, x: Tensor, projection: Optional[Tuple[Tensor, Tensor]] = None) -> Tuple[Tensor, Tensor, Tensor]:
+         """
+         Compute mHC mappings from input hidden states.
+
+@@ -499,7 +523,7 @@
+         else:
+             # Native path: separate proj_rms + _compute_h
+             with torch.cuda.nvtx.range("HyperConnection::projection_and_get_norm"):
+-                proj, r = self._projection_and_get_norm(x)
++                proj, r = self._projection_and_get_norm(x) if projection is None else projection
+             with torch.cuda.nvtx.range("HyperConnection::compute_h"):
+                 h_pre, h_post, h_res = self._compute_h(proj, r)
+             h_res = h_res.view(s, b, self.n, self.n)
+@@ -696,13 +720,38 @@
+             h_post: [s, b, n] - expansion weights
+             residual: [s, b, n*C] - residual view for fused_h_res_h_post_bda
+         """
+-        # Split into 3 views to avoid extra grad accumulations in backward
+-        hs_for_mappings, hs_for_aggregate, hs_for_residual = BroadcastTensorFused.apply(
+-            hidden_states, self._fused_add_3_op
+-        )
+-
+-        # Compute mappings
+-        h_pre, h_post, h_res = self.compute_mappings(hs_for_mappings)
++        scope = _projection_scope.get()
++        projection = None
++        if scope is not None and scope[1]:
++            from megatron.core.fusions.glm53_mhc_projection import ReplayMHCProjection
++
++            module, cache = scope[0].popleft()
++            if module is not self:
++                raise RuntimeError("mHC projection replay order changed")
++            s, b, n = hidden_states.shape
++            x = hidden_states.reshape(s * b, n).contiguous()
++            proj, inv, aggregate, residual = ReplayMHCProjection.apply(x, self.mapping_proj.weight, cache)
++            hs_for_aggregate = aggregate.view(s, b, n)
++            hs_for_residual = residual.view(s, b, n)
++            projection = proj.view(s, b, 24), inv.view(s, b, 1)
++            hs_for_mappings = hidden_states
++        else:
++            hs_for_mappings, hs_for_aggregate, hs_for_residual = BroadcastTensorFused.apply(
++                hidden_states, self._fused_add_3_op
++            )
++            if scope is not None:
++                weight = self.mapping_proj.weight
++                if (
++                    self.config.use_fused_mhc or not self.config.mhc_norm_eps_inside_sqrt
++                    or not self.config.mhc_keep_mappings_in_fp32
++                    or (self.n, self.hidden_size) != (4, 4096) or hidden_states.dtype != torch.bfloat16
++                    or weight.shape != (24, 16384) or weight.dtype != torch.float32 or not weight.is_contiguous()
++                ):
++                    raise ValueError("mHC projection reuse requires native four-stream GLM Flash with FP32 mappings")
++                projection = self._projection_and_get_norm(hs_for_mappings)
++                proj, inv = projection
++                scope[0].append((self, (proj.reshape(-1, 24), inv.reshape(-1, 1).contiguous())))
++        h_pre, h_post, h_res = self.compute_mappings(hs_for_mappings, projection)
+
+         # Aggregate for layer input
+         with torch.cuda.nvtx.range("HyperConnection::aggregate"):
+diff --git a/megatron/core/recompute.py b/megatron/core/recompute.py
+--- a/megatron/core/recompute.py
++++ b/megatron/core/recompute.py
+@@ -255,6 +255,10 @@
+                 from megatron.core.transformer.moe.fused_a2a import with_checkpoint_combine
+
+                 cf = with_checkpoint_combine(cf)
++            if getattr(self.config, "_relax_mhc_projection", False):
++                from megatron.core.transformer.hyper_connection import with_mhc_projection_cache
++
++                cf = with_mhc_projection_cache(cf)
+             if getattr(self.config, "moe_enable_ultraep", False):
+                 from megatron.core.transformer.moe.ultra_ep import with_checkpoint_placements
+
+diff --git a/megatron/core/fusions/glm53_mhc_projection.py b/megatron/core/fusions/glm53_mhc_projection.py
+new file mode 100644
+--- /dev/null
++++ b/megatron/core/fusions/glm53_mhc_projection.py
+@@ -0,0 +1,51 @@
++# Copyright (c) 2026 Relax Authors. All Rights Reserved.
++
++"""Backward for GLM Flash's four-stream mHC projection on checkpoint replay."""
++
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _projection_grad(X, W, R, DP, DR, A, B, DX, M, N: tl.constexpr, TM: tl.constexpr, TN: tl.constexpr):
++    i = tl.program_id(0) * TM + tl.arange(0, TM)
++    j = tl.program_id(1) * TN + tl.arange(0, TN)
++    k = tl.arange(0, 32)
++    dp = tl.load(DP + i[:, None] * 24 + k[None, :], (i[:, None] < M) & (k[None, :] < 24), 0.0)
++    w = tl.load(W + k[:, None] * N + j[None, :], k[:, None] < 24, 0.0)
++    dx = tl.dot(dp, w, input_precision="ieee")
++    inv = tl.load(R + i, i < M, 0.0)
++    dr = tl.load(DR + i, i < M, 0.0)
++    off = i[:, None] * N + j[None, :]
++    x = tl.load(X + off, i[:, None] < M, 0.0).to(tl.float32)
++    result = dx - x * (dr * inv * inv * inv / N)[:, None]
++    # Match the BF16 projection gradient before adding the two other branches.
++    a = tl.load(A + off, i[:, None] < M, 0.0).to(tl.float32)
++    b = tl.load(B + off, i[:, None] < M, 0.0).to(tl.float32)
++    result = result.to(tl.bfloat16).to(tl.float32) + a + b
++    tl.store(DX + off, result, i[:, None] < M)
++
++
++class ReplayMHCProjection(torch.autograd.Function):
++    """Reattach the saved projection and inverse RMS to the replayed inputs."""
++
++    @staticmethod
++    def forward(ctx, x, weight, cache):
++        proj, inv = cache
++        ctx.save_for_backward(x, weight, inv)
++        return proj, inv, x.view_as(x), x.view_as(x)
++
++    @staticmethod
++    def backward(ctx, dp, dr, aggregate, residual):
++        x, weight, inv = ctx.saved_tensors
++        m, n = x.shape
++        dp = dp.contiguous()
++        with torch.autocast(device_type="cuda", enabled=False):
++            dw = torch.mm(dp.t(), x.float())
++        dx = torch.empty_like(x)
++        _projection_grad[(triton.cdiv(m, 16), n // 128)](
++            x, weight, inv, dp, dr.contiguous(), aggregate.contiguous(), residual.contiguous(), dx,
++            m, n, 16, 128, num_warps=4,
++        )
++        return dx, dw, None
 # END common
 # BEGIN cu13
 diff --git a/megatron/core/optimizer/distrib_optimizer.py b/megatron/core/optimizer/distrib_optimizer.py
