@@ -891,3 +891,15 @@ def test_update_config_validate_backstop_rejects_invariant_violation():
     req = ConfigUpdateRequest(metrics_interval_secs=100.0)  # > evaluation_interval_secs
     with pytest.raises(ValueError):
         asyncio.run(svc.update_config(req))
+
+
+@pytest.mark.parametrize("status", ["ACTIVE", "PARTIAL"])
+def test_genrm_scale_out_completion_restarts_cooldown(status):
+    svc = _service(_FakeSession(get_payload={"status": status, "engine_ids": ["engine_2"]}))
+    svc.config.genrm_model = "judge"
+    svc.decision_engine = ScalingDecisionEngine(svc.config)
+    svc._state.last_scale_time = 1
+    svc._state.last_scale_action = ScalingAction.SCALE_OUT
+    svc._state.pending_requests = [{"request_id": "op", "action": "scale_out", "status": "PENDING"}]
+    asyncio.run(svc._update_pending_requests())
+    assert svc._state.last_scale_time == svc._state.scale_history[0]["completed_at"]

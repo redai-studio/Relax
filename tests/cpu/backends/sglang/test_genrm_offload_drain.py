@@ -237,3 +237,54 @@ def test_partial_resume_does_not_reopen_admission(patched):
     _make_engine().resume_memory_occupation(tags=["weights"])
 
     assert "continue_generation" not in fake_requests.calls
+
+
+@pytest.mark.parametrize("idle,healthy,expected", [(True, True, True), (True, False, False), (False, True, False)])
+def test_genrm_recovery_requires_http_drain_and_generation_probe(patched, idle, healthy, expected):
+    reqs, _ = patched(flush_statuses=[400, 200])
+    engine = _make_engine()
+    engine.elastic_server_alive = Mock(return_value=True)
+    engine.requires_elastic_retirement = Mock(return_value=False)
+    engine._make_request = Mock(side_effect=[{"sealed": True}, {"sealed": True, "idle": idle}])
+    engine.health_generate = Mock(return_value=healthy)
+    assert engine.recover_elastic(["late"], timeout=10) is expected
+    assert reqs.calls == ["pause_generation", "flush_cache", "flush_cache"] + (["continue_generation"] if idle else [])
+    assert engine.health_generate.called == idle
+
+
+@pytest.mark.asyncio
+async def test_genrm_fence_rejects_a_delayed_post_even_after_reopening():
+    import asyncio
+
+    import httpx
+    from fastapi import FastAPI
+
+    from relax.backends.sglang.genrm_fence import GenRMFence
+
+    app = FastAPI()
+    GenRMFence(app)
+    entered, release = asyncio.Event(), asyncio.Event()
+    seen = []
+
+    @app.post("/generate")
+    async def handler():
+        seen.append(True)
+        entered.set()
+        await release.wait()
+        return {"text": "ok"}
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
+        requests = {"rids": ["before", "after"]}
+        f = asyncio.create_task(c.post("/generate", headers={"x-relax-genrm-rid": "before"}))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            result = await c.post("/relax_genrm_fence", json=requests)
+            assert result.json() == {"sealed": True, "idle": False}
+        finally:
+            release.set()
+            await f
+        assert (await c.post("/relax_genrm_fence", json=requests)).json()["idle"]
+        assert (await c.post("/generate", headers={"x-relax-genrm-rid": "fresh"})).status_code == 200
+        for rid in requests["rids"]:
+            assert (await c.post("/generate", headers={"x-relax-genrm-rid": rid})).status_code == 409
+        assert len(seen) == 2

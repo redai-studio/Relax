@@ -210,6 +210,16 @@ class _GenRMEnginePool(MultiEngineManager):
             logger.warning("Could not verify GenRM replica eviction intent", exc_info=True)
             return require_response
 
+    def recover_elastic(self, request_ids: list[str], deadline: float) -> bool:
+        if self.eviction_requested(require_response=True):
+            return False
+        head = self.engines[0]
+        recovered = ray.get(
+            head.recover_elastic.remote(request_ids, timeout=remaining(deadline)),
+            timeout=remaining(deadline),
+        )
+        return recovered is True and not self.eviction_requested(require_response=True)
+
     def retire_elastic(self, deadline: float, *, drain: bool, fence: bool, force: bool = False) -> None:
         if (force or drain) and not self._elastic_drained:
             head = self.engines[0]
@@ -395,7 +405,7 @@ class GenRMManager(_GenRMEnginePool):
                 raise RuntimeError("GenRM scale-out stopped")
             if self._elastic.needs_cleanup():
                 # A retiring replica may hold the GPUs the candidate needs.
-                self._elastic.retry_cleanup(deadline=min(deadline, time.monotonic() + 2))
+                self._elastic.retry_cleanup(deadline=min(deadline, time.monotonic() + 15))
 
         wait = partial(wait_for_replica, poll=poll)
         elastic_config = self.args.genrm_elastic_config

@@ -32,6 +32,36 @@ logger = get_logger(__name__)
 _genrm_client: Optional["GenRMClient"] = None
 
 
+# Expire idle judge connections before SGLang's default five-second timeout.
+GENRM_KEEPALIVE_EXPIRY = 2.0
+
+
+async def trace_genrm_request(request: httpx.Request) -> None:
+    """Log only transport metadata on failure, never the judge input or
+    headers."""
+    rid = request.headers.get("x-relax-genrm-rid")
+    if not rid:
+        return
+    reused = True
+
+    async def trace(event: str, info: dict) -> None:
+        nonlocal reused
+        if event == "connection.connect_tcp.started":
+            reused = False
+        if event.endswith(".failed"):
+            logger.warning(
+                "GenRM transport rid=%s host=%s port=%s phase=%s reused=%s error=%s",
+                rid,
+                request.url.host,
+                request.url.port,
+                event,
+                reused,
+                type(info.get("exception")).__name__,
+            )
+
+    request.extensions["trace"] = trace
+
+
 class GenRMUnavailable(RuntimeError):
     """The model is temporarily unable to complete a request."""
 
@@ -79,6 +109,8 @@ async def genrm_request_lease(manager: Any) -> AsyncIterator[GenRMLease]:
     async def release() -> None:
         if await admission is not None:
             uncertain = lease is not None and lease.dispatched and not lease.terminal
+            if uncertain:
+                logger.warning("GenRM unknown outcome rid=%s endpoint=%s", request_id, lease.url)
             interrupted = await manager.finish_genrm_request.remote(request_id, uncertain)
             if lease is not None:
                 lease.interrupted = bool(interrupted)
@@ -129,12 +161,12 @@ class GenRMClient:
         self.service_url = service_url.rstrip("/")
         self.timeout = timeout
         # Raise pool limits above httpx's default 100 — a reward step can fire
-        # thousands of concurrent judge calls and a small pool serializes them;
-        # keepalive_expiry >> the default 5s so reused connections aren't reaped
-        # mid-burst.
+        # thousands of concurrent judge calls and a small pool serializes them.
         self._async_client = httpx.AsyncClient(
             timeout=timeout,
-            limits=httpx.Limits(max_connections=2048, max_keepalive_connections=2048, keepalive_expiry=600),
+            limits=httpx.Limits(
+                max_connections=2048, max_keepalive_connections=2048, keepalive_expiry=GENRM_KEEPALIVE_EXPIRY
+            ),
         )
         # Keep a sync client for health checks during init and non-async contexts
         self._sync_client = httpx.Client(timeout=timeout)

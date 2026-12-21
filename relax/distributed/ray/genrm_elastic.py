@@ -50,6 +50,7 @@ class ElasticReplica:
     pool: Any = None
     endpoint: tuple[str, int] | None = None
     nodes: tuple[str, ...] = ()
+    uncertain_ids: set[str] = field(default_factory=set)
     needs_fence: bool = False
     force: bool = False
 
@@ -141,6 +142,7 @@ class GenRMElasticPool:
             rank = ranks[self._cursor % len(ranks)]
             self._cursor += 1
             self._leases[request_id] = rank
+            logger.debug("GenRM admitted rid=%s rank=%s endpoint=%s", request_id, rank, endpoints[rank])
             return endpoints[rank]
 
     def finish(self, request_id: str, *, uncertain: bool = False) -> bool:
@@ -149,8 +151,20 @@ class GenRMElasticPool:
             interrupted = request_id in self._interrupted
             self._interrupted.discard(request_id)
             if uncertain and not interrupted and rank is not None:
-                replica = self._extra.pop(rank, None) or self._retiring.get(rank)
+                active = self._extra.pop(rank, None)
+                replica = active or self._retiring.get(rank)
                 if replica is not None:
+                    # Only uncertain delivery can initiate recovery. Never
+                    # reverse a concurrent shrink, eviction or shutdown.
+                    if active or replica.uncertain_ids:
+                        replica.uncertain_ids.add(request_id)
+                    logger.warning(
+                        "GenRM uncertain rid=%s rank=%s endpoint=%s pending_fences=%s",
+                        request_id,
+                        rank,
+                        replica.endpoint,
+                        len(replica.uncertain_ids),
+                    )
                     # A POST may still be in transit. Close engine admission
                     # before accepting an idle sample as proof of drain.
                     replica.needs_fence = True
@@ -533,6 +547,35 @@ class GenRMElasticPool:
             occupied = set(self._leases.values())
             return any(replica.force or rank not in occupied for rank, replica in self._retiring.items())
 
+    def _recover(self, replica: ElasticReplica, deadline: float) -> bool:
+        # The scale lane serializes lifecycle work. Routing and shutdown may
+        # still run concurrently, so never hold the routing lock across RPCs.
+        with self._condition:
+            if self._closed or replica.force or not replica.uncertain_ids:
+                return False
+            request_ids = sorted(replica.uncertain_ids)
+            replica.uncertain_ids.clear()
+        recovered = False
+        try:
+            recovered = replica.pool.recover_elastic(request_ids, min(deadline, time.monotonic() + 15))
+        except Exception:
+            logger.warning("GenRM recovery failed rank=%s", replica.rank, exc_info=True)
+        with self._condition:
+            if (
+                recovered is True
+                and not self._closed
+                and not replica.force
+                and self._retiring.get(replica.rank) is replica
+            ):
+                replica.needs_fence = False
+                self._extra[replica.rank] = self._retiring.pop(replica.rank)
+                logger.info(
+                    "GenRM restored rank=%s endpoint=%s sealed_rids=%s", replica.rank, replica.endpoint, request_ids
+                )
+                return True
+        logger.warning("GenRM retiring rank=%s after unresolved rids=%s", replica.rank, request_ids)
+        return False
+
     def retry_cleanup(self, *, deadline: float | None = None) -> None:
         with self._condition:
             occupied = set(self._leases.values())
@@ -541,6 +584,8 @@ class GenRMElasticPool:
             cleanup_deadline = time.monotonic() + 45 if deadline is None else deadline
             if cleanup_deadline <= time.monotonic():
                 break
+            if self._recover(replica, cleanup_deadline):
+                continue
             try:
                 self._retire(replica, cleanup_deadline)
             except Exception:

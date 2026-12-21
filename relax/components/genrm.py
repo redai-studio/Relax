@@ -39,7 +39,7 @@ from relax.distributed.ray.rollout_scale_types import ScaleInStatus, ScaleOutSta
 from relax.utils.chat_template import encode_generation_ids
 from relax.utils.data.processing_utils import load_tokenizer
 from relax.utils.env import Envs
-from relax.utils.genrm_client import GenRMUnavailable, genrm_request_lease
+from relax.utils.genrm_client import GENRM_KEEPALIVE_EXPIRY, GenRMUnavailable, genrm_request_lease, trace_genrm_request
 from relax.utils.logging_utils import get_logger
 
 
@@ -224,15 +224,15 @@ class GenRM(Base):
 
         # Shared HTTP client for engine calls (avoids per-request connection overhead).
         # Raise pool limits well above httpx's default 100 so one replica can fan out
-        # many concurrent engine requests; keepalive_expiry >> the default 5s so
-        # idle-then-reused connections aren't reaped mid-burst (avoids ReadError/500).
+        # many concurrent engine requests.
         self._http_client = httpx.AsyncClient(
             timeout=1800,
+            event_hooks={"request": [trace_genrm_request]},
             trust_env=False,
             limits=httpx.Limits(
                 max_connections=_GENRM_HTTP_MAX_CONNECTIONS,
                 max_keepalive_connections=max_idle,
-                keepalive_expiry=600,
+                keepalive_expiry=GENRM_KEEPALIVE_EXPIRY,
             ),
         )
 
@@ -434,7 +434,9 @@ class GenRM(Base):
                         lease.dispatched = True
                         try:
                             resp = await self._http_client.post(
-                                f"{lease.url}{path}", json={**payload, "rid": lease.request_id}
+                                f"{lease.url}{path}",
+                                json={**payload, "rid": lease.request_id},
+                                headers={"x-relax-genrm-rid": lease.request_id},
                             )
                             resp.raise_for_status()
                         except httpx.HTTPStatusError as error:
