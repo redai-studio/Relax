@@ -977,6 +977,16 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--rollout-max-resamples",
+                type=_nonnegative_int,
+                default=1,
+                help=(
+                    "Maximum additional attempts per native, non-PD generation after a router "
+                    "call_upstream_request_error. Requires worker acknowledgment of the previous RID's abort. "
+                    "Defaults to 1. Set to 0 to disable resampling."
+                ),
+            )
+            parser.add_argument(
                 "--rollout-function-path",
                 type=str,
                 default="relax.engine.rollout.sglang_rollout.generate_rollout",

@@ -55,7 +55,7 @@ def aiohttp_json_post_kwargs(payload: dict) -> dict:
 
 
 def router_uses_pd_disaggregation(args: Namespace) -> bool:
-    return getattr(args, "_sglang_router_pd_disaggregation", args.prefill_num_servers is not None)
+    return getattr(args, "_sglang_router_pd_disaggregation", getattr(args, "prefill_num_servers", None) is not None)
 
 
 def router_routing_policies(args: Namespace) -> tuple[str | None, ...]:
@@ -99,19 +99,30 @@ def is_expected_sglang_499(error: httpx.HTTPStatusError) -> bool:
     return isinstance(message, str) and re.fullmatch(r"Request \S+ was aborted", message) is not None
 
 
-def is_router_no_available_workers(error: httpx.HTTPStatusError) -> bool:
-    """Match the router response emitted before a request is dispatched."""
-    if error.response.status_code != 503:
+def _is_router_error(error: httpx.HTTPStatusError, status: int, code: str) -> bool:
+    if error.response.status_code != status:
         return False
     try:
         body = error.response.json()
     except ValueError:
         return False
-    return (
-        isinstance(body, dict)
-        and isinstance(body.get("error"), dict)
-        and body["error"].get("code") == "no_available_workers"
-    )
+    detail = body.get("error") if isinstance(body, dict) else None
+    return isinstance(detail, dict) and detail.get("code") == code
+
+
+def is_router_no_available_workers(error: httpx.HTTPStatusError) -> bool:
+    """Match the router response emitted before a request is dispatched."""
+    return _is_router_error(error, 503, "no_available_workers")
+
+
+def is_router_upstream_failure(error: httpx.HTTPStatusError) -> bool:
+    """Match a failed upstream send whose dispatch status is unknown."""
+    return _is_router_error(error, 500, "call_upstream_request_error")
+
+
+def is_abort_acknowledged(reply: object) -> bool:
+    # Native SGLang returns an empty 200. Some workers return an explicit acknowledgment.
+    return reply in ("", {}) or (isinstance(reply, dict) and reply.get("success") is True and not reply.get("error"))
 
 
 def find_available_port(base_port: int):
@@ -243,9 +254,10 @@ def router_worker_base_urls(urls: Iterable[str]) -> list[str]:
     return list(dict.fromkeys(router_worker_base_url(url) for url in urls))
 
 
-async def get_router_worker_urls(router_base: str) -> list[str]:
+async def get_router_worker_urls(router_base: str, *, client: httpx.AsyncClient | None = None) -> list[str]:
     """Discover reachable, deduplicated worker URLs from the native router."""
-    response = await get(f"{router_base}/workers")
+    url = f"{router_base}/workers"
+    response = await get(url) if client is None else await get(url, client=client)
     return router_worker_base_urls(worker["url"] for worker in response["workers"])
 
 
