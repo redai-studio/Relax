@@ -279,6 +279,7 @@ def _save_mtp_loss_to_tracker(
     global_num_tokens=None,
     cp_size=1,
     avg_group=None,
+    record_legacy_raw_ce: bool = True,
 ):
     """Log one zero-based MTP depth across legacy and token-aware trackers."""
     if not 0 <= layer_number < config.mtp_num_layers:
@@ -294,10 +295,11 @@ def _save_mtp_loss_to_tracker(
             tracker[key] = torch.zeros(config.mtp_num_layers, device=mtp_loss.device, dtype=torch.float32)
     tracker["_relax_mtp_loss_sum"][layer_number] += mtp_loss.detach().float().sum()
     tracker["_relax_mtp_token_count"][layer_number] += num_tokens.detach().float()
-    # Preserve the Qwen3.8 baseline's mean of per-microbatch raw CEs,
+    # Preserve the Qwen3.8 SFT baseline's mean of per-microbatch raw CEs,
     # independently of the new runtime's token-weighted objective tracker.
     if (
-        getattr(config, "mhc_variant", None) == "gated_residual"
+        record_legacy_raw_ce
+        and getattr(config, "mhc_variant", None) == "gated_residual"
         and parallel_state.get_context_parallel_world_size() == 1
     ):
         tracker = MTPLossLoggingHelper.tracker
@@ -636,6 +638,7 @@ def process_mtp_loss(
                 global_num_tokens=global_num_tokens,
                 cp_size=cp_size,
                 avg_group=metric_avg_group,
+                record_legacy_raw_ce=not recompute_grpo_head,
             )
         mtp_loss_scale = config.mtp_loss_scaling_factor / config.mtp_num_layers
         if config.calculate_per_token_loss:

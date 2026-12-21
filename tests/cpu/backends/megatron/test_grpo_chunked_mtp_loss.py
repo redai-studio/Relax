@@ -199,34 +199,37 @@ def test_grpo_chunked_gate_requires_opt_in_and_detached_native_head(monkeypatch)
     assert not gate()
 
 
-def test_process_mtp_loss_records_multi_depth_gated_residual_ce_in_order(monkeypatch):
+@pytest.mark.parametrize("loss_type", ["sft", "policy_loss"])
+def test_process_mtp_loss_records_multi_depth_gated_residual_ce_in_order(monkeypatch, loss_type):
     mtp = pytest.importorskip("relax.models.common.chunked_mtp_loss", exc_type=ImportError)
     global_vars = pytest.importorskip("megatron.training.global_vars", exc_type=ImportError)
+    is_grpo = loss_type == "policy_loss"
     args = SimpleNamespace(
-        loss_type="policy_loss",
+        loss_type=loss_type,
         advantage_estimator="grpo",
         task_type="causal_lm",
         enable_mtp_training=True,
-        sft_chunked_logits=False,
+        sft_chunked_logits=not is_grpo,
         sft_logits_chunk_size=2,
-        mtp_detach_paths=["lm-head"],
+        mtp_detach_paths=["lm-head"] if is_grpo else [],
     )
     config = SimpleNamespace(
         mhc_variant="gated_residual",
         mtp_num_layers=2,
         mtp_loss_scaling_factor=0.2,
         calculate_per_token_loss=False,
-        mtp_detach_lm_head=True,
+        mtp_detach_lm_head=is_grpo,
     )
     monkeypatch.setattr(global_vars, "get_args", lambda: args)
-    monkeypatch.setenv("RELAX_GRPO_CHUNKED_MTP_LOSS", "1")
+    monkeypatch.setenv("RELAX_GRPO_CHUNKED_MTP_LOSS", "1" if is_grpo else "0")
     monkeypatch.setattr(mtp, "ce_implementation", lambda _: "native")
     monkeypatch.setattr(mtp, "_COMPUTE_MTP_ACCEPTANCE_COUNTS", None)
     monkeypatch.setattr(mtp.MTPLossAutoScaler, "apply", lambda hidden, _loss: hidden)
     monkeypatch.setattr(mtp.parallel_state, "get_context_parallel_world_size", lambda: 1)
     monkeypatch.setattr(mtp.parallel_state, "get_data_parallel_group", lambda **_kw: "dp")
     monkeypatch.setattr(mtp.MTPLossLoggingHelper, "tracker", {})
-    monkeypatch.setattr(mtp.MTPLossLoggingHelper, "save_loss_to_tracker", lambda *a, **kw: None)
+    save_calls = []
+    monkeypatch.setattr(mtp.MTPLossLoggingHelper, "save_loss_to_tracker", lambda *a, **kw: save_calls.append(a))
 
     class Head(torch.nn.Linear):
         def forward(self, hidden, weight=None, runtime_gather_output=None):
@@ -247,8 +250,15 @@ def test_process_mtp_loss_records_multi_depth_gated_residual_ce_in_order(monkeyp
     mask = torch.tensor([[1, 1, 1, 1]])
     mtp.process_mtp_loss(hidden, labels, mask, head, None, None, True, token_ce, config)
 
-    recorded = mtp.MTPLossLoggingHelper.tracker["relax_mtp_microbatch_raw_ce"].tolist()
+    tracker = mtp.MTPLossLoggingHelper.tracker
     expected_depth0 = F.cross_entropy(torch.zeros(1, 2), torch.tensor([1])).item()
     expected_depth1 = F.cross_entropy(torch.tensor([[2.0, 0.0]]), torch.tensor([1])).item()
     assert expected_depth0 != pytest.approx(expected_depth1)
-    assert recorded == pytest.approx([expected_depth0, expected_depth1])
+    token_weighted = (tracker["_relax_mtp_loss_sum"] / tracker["_relax_mtp_token_count"]).tolist()
+    assert token_weighted == pytest.approx([expected_depth0, expected_depth1])
+    assert len(save_calls) == 2
+    if is_grpo:
+        # GRPO must preserve native scaled train/mtp_loss rather than SFT's unscaled raw-CE override.
+        assert "relax_mtp_microbatch_raw_ce" not in tracker
+    else:
+        assert tracker["relax_mtp_microbatch_raw_ce"].tolist() == pytest.approx([expected_depth0, expected_depth1])

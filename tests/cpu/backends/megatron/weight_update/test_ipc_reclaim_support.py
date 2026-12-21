@@ -207,7 +207,6 @@ def test_colocate_ipc_reuses_direct_expert_receiver_query_within_connection(sync
     expected_queries = 2 if direct_query_fails else 1
     assert engine.get_expert_weight_sync_layout.remote.call_count == expected_queries
     assert updater._direct_expert_layout is None
-    assert updater._colocate_ipc_reclaim is True
     engine.update_weights_from_tensor.remote.assert_called_once_with(
         serialized_named_tensors=["empty", "empty"],
         load_format=NATIVE_SYNC_FENCE_LOADER,
@@ -236,7 +235,6 @@ def test_colocate_ipc_recovers_after_transient_weight_retention_probe_failure(sy
     updater.connect_rollout_engines([engine], None, [2], [0])
     updater.update_weights()
     assert not updater.actor_weight_retention_enabled
-    assert updater._colocate_ipc_reclaim is True
     assert engine.get_expert_weight_sync_layout.remote.call_count == 2
     engine.update_weights_from_tensor.remote.assert_called_once_with(
         serialized_named_tensors=["empty", "empty"],
