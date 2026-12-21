@@ -111,6 +111,7 @@ env = {
     "CUBLASLT_HEURISTICS_CACHE_CAPACITY": "32768",
     "PYTORCH_ALLOC_CONF": "expandable_segments:True",
     "RELAX_SFT_SELECTIVE_LOGITS": "1",
+    # Zigzag CP2 supports selective logits for text only. Image microbatches require #1061.
     "RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS": "1",
 }
 for name in (
