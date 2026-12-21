@@ -40,16 +40,12 @@ SCORER_VERSION = "final_answer_rule_v3"
 _CHOICE_WIDTH = str.maketrans(
     "ＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴＵＶＷＸＹＺ（），：；／", "ABCDEFGHIJKLMNOPQRSTUVWXYZ(),:;/"
 )
-# Keep acronyms, hyphenated words and values such as 3D intact.
-_TOKEN = re.compile(r"\([^()]*\)|(?i:and/or)|[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)*|答案|选项|或者|或是|以及|\S")
+# Only a wrapped label is atomic. Keep markers inside other parentheses visible.
+_TOKEN = re.compile(r"\(\s*[A-Z]\s*项?\s*\)|(?i:and/or)|[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)*|答案|选项|或者|或是|以及|\S")
 _MARKERS = {"answer", "option", "choice", "答案", "选项"}
-_ALTERNATIVES = {"or", "and/or", "或", "或者", "或是"}
-_JOINERS = _ALTERNATIVES | {"and", "和", "与", "及", "且", "以及", "、", "&", ";", "/"}
-_SEPARATORS = _JOINERS | {",", ".", ":", "+"}
-_END = {"", ".", "。", "!", "！", "?", "？"}
-_EXPLANATION_STARTS = frozenset(
-    "according as at based because by for from in near on since under with which that when where".split()
-)
+_JOINERS = {"and", "or", "and/or", "和", "或", "或者", "或是", "与", "及", "且", "以及", "、", "&", ";", "/"}
+_SEPARATORS = _JOINERS | {",", ".", ":", "+", "("}
+_BOUNDARIES = _SEPARATORS | {"", ")", "。", "!", "！", "?", "？"}
 
 
 def extract_answer(text: str) -> str | None:
@@ -60,94 +56,103 @@ def extract_answer(text: str) -> str | None:
     return answer or None
 
 
+def _choice_tokens(text: str) -> list[str]:
+    """Normalize markers and suffixes once for all list positions."""
+    tokens = [""]  # A leading label has no marker.
+    for word in _TOKEN.findall(text.translate(_CHOICE_WIDTH)):
+        if tokens[-1].lower() in _MARKERS and word.lower() in {"is", "是", "为", ":"}:
+            continue
+        if tokens[-1].isupper() and word == "项":
+            continue
+        tokens.append(word)
+    return tokens + ["", ""]
+
+
 def _label(token: str) -> str:
-    """Read the whole token so (A项) is a label but (A red car) is not."""
     if token.startswith("(") and token.endswith(")"):
         token = token[1:-1].strip().removesuffix("项").strip()
     return token if token.isascii() and token.isalpha() and token.isupper() else ""
 
 
-def _option_list(tokens: list[str], pos: int) -> tuple[set[str], int]:
-    """Read options and their descriptions, returning the first unconsumed
-    position."""
-    labels: set[str] = set()
-    end = pos
-    while label := _label(tokens[pos]):
-        labels.add(label)
-        end = pos + 1
-        if tokens[end] == "项":
-            end += 1
-        # An adjacent (B) continues a list, whereas (DNA) describes the option.
-        if tokens[end].startswith("(") and len(_label(tokens[end])) != 1:
-            end += 1
-        sep = tokens[end].lower()
-        pos = end + 1 if sep in _SEPARATORS else end
-        if sep == "," and tokens[pos].lower() in _JOINERS:
-            pos += 1
-        if tokens[pos].lower() in _MARKERS:
-            pos += 1
-        elif sep not in _JOINERS and not tokens[pos].startswith("("):
-            # After a weak separator, distinguish "A. B." from "B. A red car"
-            # and "答案是A，X轴表示时间" by checking what follows the letter.
-            if len(_label(tokens[pos])) != 1:
-                break
-            tail = tokens[pos + 1]
-            if tail.lower() not in _SEPARATORS | _END and not tail.startswith("(") and len(_label(tail)) != 1:
-                break
-    return labels, end
+def _continues_list(tokens: list[str], end: int, i: int) -> bool:
+    """Allow a caption between a label and the next separator."""
+    gap = tokens[end:i]
+    if gap and gap[0] == "(" and ")" in gap:
+        gap = gap[gap.index(")") + 1 :]
+    if any(part.lower() not in _SEPARATORS for part in gap):
+        return False
+    if tokens[i - 1].lower() in _JOINERS or tokens[i].startswith("("):
+        return True
+    # A weak separator can also introduce a description ("X轴", "A red car").
+    after = tokens[i + 1]
+    return len(tokens[i]) == 1 and (after.lower() in _BOUNDARIES or len(_label(after)) == 1)
+
+
+def _leading_choice(tokens: list[str]) -> bool:
+    """Allow a label, caption or list, but not a leading variable."""
+    sep = tokens[2].lower()
+    if sep == "(":
+        return ")" in tokens and tokens[tokens.index(")") + 1].lower() in _BOUNDARIES
+    if sep in _JOINERS | {","}:
+        if tokens[3].lower() in _MARKERS or tokens[3] == "(":
+            return True
+        return sep in {",", "or", "或", "and/or"} and bool(_label(tokens[3])) and tokens[4].lower() in _BOUNDARIES
+    return sep in {"", ".", ":", "。", "!", "！", "?", "？"}
+
+
+def _is_article(tokens: list[str], i: int) -> bool:
+    """Keep a noun phrase intact unless the words after A explain a choice."""
+    word, following = tokens[i + 1].lower(), tokens[i + 2].lower()
+    if not word.isascii() or not word[:1].isalnum() or word in _JOINERS:
+        return False
+    # "A near the top" introduces a separate noun phrase after the label.
+    if following in {"the", "this", "these", "those"}:
+        return False
+    if (word, following) in {("based", "on"), ("according", "to")}:
+        return False
+    if word in {"only", "here", "clearly"} and following in _BOUNDARIES:
+        return False
+    return word not in {"as", "because", "by", "from", "in", "on", "since", "with"}
 
 
 def _choice_labels(text: str) -> set[str]:
-    """Collect explicit choices.
-
-    Only accept a bare initial label in option syntax.
-    """
-    tokens = _TOKEN.findall(text.translate(_CHOICE_WIDTH)) + [""]  # End of input also terminates a label.
+    """Collect explicit, leading and list-connected labels."""
+    tokens = _choice_tokens(text)
+    last_marker = max((i for i, word in enumerate(tokens) if word.lower() in _MARKERS), default=0)
+    equation = "=" in tokens
     labels: set[str] = set()
-    consumed = 0
-    for start, token in enumerate(tokens):
-        marker = token.lower()
-        if start < consumed or (start and marker not in _MARKERS):
-            continue
-        explicit = marker in _MARKERS
-        pos = start
-        if explicit:
-            pos += 1
-            if tokens[pos].lower() in {"is", "是", "为"}:
-                pos += 1
-            if tokens[pos] == ":":
-                pos += 1
-        label = _label(tokens[pos])
+    end = 0
+    for i, word in enumerate(tokens):
+        label = _label(word)
         if not label:
             continue
-        tail = tokens[pos + 1].lower()
-        if len(label) > 1:
-            # "Option AB" is compact, but "YES, which corresponds to option B"
-            # starts with a value, not a group of choices.
-            if marker in {"option", "choice", "选项"} or (
-                marker == "答案" and (tail in _END or tail in _JOINERS or tokens[pos + 2].lower() in _MARKERS)
-            ):
-                labels.add(label)
+        marker, tail = tokens[i - 1].lower(), tokens[i + 1].lower()
+        # Keep "option B - red car" but leave "A - B" and "A (area) = ..." to math.
+        if tail in {"=", "*", "^"} or (tail in {"-", "+", "("} and equation):
+            continue
+        if tail == "-" and len(_label(tokens[i + 2])) == 1:
             continue
 
-        options, end = _option_list(tokens, pos)
-        rest = tokens[end]
-        if rest in {"=", "+", "-", "*", "^"}:
+        if marker in _MARKERS:
+            # A value before an explicit option ("YES, ... option B") is not another label.
+            value = marker == "answer" or (
+                marker == "答案" and i < last_marker and tokens[i + 2].lower() not in _MARKERS
+            )
+            if len(label) > 1 and value:
+                continue
+            if marker == "answer" and word == "A" and _is_article(tokens, i):
+                continue
+        elif i == 1:
+            # Bare variables in "X / X" and "X and Y are ..." must stay prose.
+            if len(label) != 1 or not _leading_choice(tokens):
+                continue
+        elif marker == "(" and len(label) > 1:
+            continue  # An acronym in "B (DNA)" is part of the caption.
+        elif not end or not _continues_list(tokens, end, i):
+            end = 0
             continue
-        if not explicit:
-            # A variable or the subject of a sentence must not override a later
-            # explicit choice ("X and Y are perpendicular, so the answer is C").
-            if tail == "+":
-                continue
-            alternatives = tail in _ALTERNATIVES and len(options) > 1
-            if rest not in _END and rest != ":" and not alternatives:
-                continue
-        elif marker == "answer" and tokens[pos] == "A" and end == pos + 1:
-            # "A T-shirt" is a noun phrase. "A based on ..." explains a choice.
-            if tail.isascii() and tail[:1].isalnum() and tail not in _EXPLANATION_STARTS:
-                continue
-        consumed = end
-        labels.update(options)
+        labels.add(label)
+        end = i + 1
     return labels
 
 
