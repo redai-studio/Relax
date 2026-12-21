@@ -6,7 +6,7 @@ import asyncio
 import json
 import threading
 import time
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, replace
 from numbers import Integral
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
@@ -72,7 +72,7 @@ def _resolve_learn_flag(raw: dict, role: str) -> bool:
 
     Ignoring ``loss`` silently trains on turns the dataset explicitly excluded.
     """
-    if raw.get("learn") is not None:
+    if "learn" in raw:
         return bool(raw["learn"])
     if "loss" in raw:
         global _LOSS_FIELD_SEEN
@@ -263,7 +263,7 @@ def _normalize_tool_calls(value: Any) -> list[dict] | None:
     return calls
 
 
-def _apply_conversation_key_map(messages: list[Any], key_map: dict[str, str]) -> list[dict]:
+def apply_conversation_key_map(messages: list[Any], key_map: dict[str, str]) -> list[dict]:
     """Rewrite non-OpenAI message dicts into the ``{role, content}`` shape.
 
     A single flat ``key_map`` covers two distinct renames:
@@ -295,37 +295,6 @@ def _apply_conversation_key_map(messages: list[Any], key_map: dict[str, str]) ->
     return out
 
 
-def _normalize_refusal_content(raw: dict[str, Any]) -> None:
-    """Convert OpenAI assistant refusals to text without dropping other
-    content."""
-    content = raw.get("content")
-    if isinstance(content, list):
-        parts = []
-        for part in content:
-            if isinstance(part, dict) and part.get("type") == "refusal":
-                if not isinstance(part.get("refusal"), str):
-                    raise ValueError("SFT refusal content parts must contain refusal text")
-                part = {"type": "text", "text": part["refusal"]}
-            parts.append(part)
-        raw["content"] = content = parts
-    refusal = raw.get("refusal")
-    if refusal is None:
-        return
-    if not isinstance(refusal, str):
-        raise ValueError("SFT refusal must be a string")
-    if content is None or content == "" or content == []:
-        raw["content"] = refusal
-    elif refusal:
-        text = content
-        if isinstance(content, list) and all(
-            isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)
-            for part in content
-        ):
-            text = "".join(part["text"] for part in content)
-        if text != refusal:
-            raise ValueError("SFT message has conflicting content and refusal text")
-
-
 def _canonicalize_messages(raw_messages: list[dict], *, require_response: bool) -> list[CanonicalMessage]:
     messages: list[CanonicalMessage] = []
     tool_names_by_id = {}
@@ -337,28 +306,16 @@ def _canonicalize_messages(raw_messages: list[dict], *, require_response: bool) 
             if tool_call.get("id") and isinstance(function, dict) and function.get("name"):
                 tool_names_by_id[tool_call["id"]] = function["name"]
 
-    message_fields = {field.name for field in fields(CanonicalMessage)}
-    for original in raw_messages:
-        raw = dict(original)
+    for raw in raw_messages:
         role = raw.get("role")
         if role is None:
             raise ValueError(f"SFT message missing role: {raw}")
-        if role == "assistant":
-            _normalize_refusal_content(raw)
-        # Older OpenAI function messages use the same canonical tool structure.
-        if role == "function":
-            role = "tool"
-        if raw.get("function_call") is not None:
-            if raw.get("tool_calls"):
-                raise ValueError("SFT message has both function_call and tool_calls")
-            raw["tool_calls"] = [{"type": "function", "function": raw["function_call"]}]
-        if role == "assistant" and raw.get("tool_calls") and raw.get("content") is None:
-            raw["content"] = ""
-        if "content" not in raw:
+        if "content" not in raw and not (role == "assistant" and raw.get("tool_calls")):
             raise ValueError(f"SFT message missing content: {raw}")
-        flattened_call = role == "tool_call"
-        if flattened_call:
-            content = raw["content"]
+        content = raw.get("content")
+        if content is None and role == "assistant" and raw.get("tool_calls"):
+            content = ""
+        if role == "tool_call":
             # Multimodal build_messages wraps string content in text parts.
             if isinstance(content, list):
                 if any(not isinstance(part, dict) or part.get("type") != "text" for part in content):
@@ -375,40 +332,38 @@ def _canonicalize_messages(raw_messages: list[dict], *, require_response: bool) 
             if call_id is not None:
                 tool_call["id"] = call_id
                 tool_names_by_id[call_id] = call["name"]
-            raw.pop("tool_call_id", None)
-            raw.update(content="", tool_calls=[tool_call])
-            role = "assistant"
+            raw = {**raw, "tool_call_id": None, "tool_calls": [tool_call]}
+            role, content = "assistant", ""
         if role == "tool_response":
             role = "tool"
-        # Parquet fills missing struct fields with null; null is not an
-        # explicit opt-out from the role's default supervision.
-        learn = raw.get("learn")
-        weight = raw.get("weight")
-        if weight is not None:
-            if type(weight) is not int or weight not in (0, 1) or role not in _LEARN_ROLES:
-                raise ValueError("SFT weight must be 0 or 1 on an assistant/function_call message")
-            if learn is not None and bool(learn) != bool(weight):
-                raise ValueError("SFT message has conflicting weight and learn values")
-            raw["learn"] = weight
-        raw.update(role=role, learn=_resolve_learn_flag(raw, role))
-        if raw.get("tool_calls") is not None:
-            raw["tool_calls"] = _normalize_tool_calls(raw["tool_calls"])
-        if raw.get("tool_call_id") and not raw.get("name"):
-            raw["name"] = tool_names_by_id.get(raw["tool_call_id"])
-        message = CanonicalMessage(**{key: value for key, value in raw.items() if key in message_fields})
-        # Keep SFT's flattened-call merge, but never lose reasoning or other
-        # per-message fields by folding a richer fragment into its predecessor.
+        learn = _resolve_learn_flag(raw, role)
+        tool_calls = _normalize_tool_calls(raw.get("tool_calls"))
+        # Do not merge away reasoning or other metadata on a separate call.
         if (
-            flattened_call
+            raw["role"] == "tool_call"
             and messages
             and messages[-1].role == "assistant"
-            and messages[-1].learn == message.learn
-            and all(raw.get(key) is None for key in message_fields - {"role", "content", "learn", "tool_calls"})
+            and messages[-1].learn == learn
+            and all(raw.get(key) is None for key in ("reasoning_content", "name", "tools", "response_format"))
         ):
+            assert tool_calls is not None
             previous = messages[-1]
-            previous.tool_calls = [*(previous.tool_calls or []), *message.tool_calls]
-        else:
-            messages.append(message)
+            previous.tool_calls = [*(previous.tool_calls or []), *tool_calls]
+            continue
+        tool_call_id = raw.get("tool_call_id")
+        messages.append(
+            CanonicalMessage(
+                role=role,
+                content=content,
+                learn=learn,
+                tool_calls=tool_calls,
+                tool_call_id=tool_call_id,
+                name=raw.get("name") or tool_names_by_id.get(tool_call_id),
+                reasoning_content=raw.get("reasoning_content"),
+                tools=raw.get("tools"),
+                response_format=raw.get("response_format"),
+            )
+        )
     if require_response and not any(message.learn for message in messages):
         raise ValueError("SFT training row has no assistant/function_call response tokens.")
     return messages
@@ -448,7 +403,7 @@ def build_canonical_sample_from_row(
             # (build_messages, _canonicalize_messages) hits the hard-coded
             # OpenAI-format requirements. Shallow-copy the row so we don't
             # mutate the reader's cache.
-            prompt = _apply_conversation_key_map(prompt, conversation_key_map)
+            prompt = apply_conversation_key_map(prompt, conversation_key_map)
             row = {**row, prompt_key: prompt}
         if "message_loss_mask" in row:
             message_mask = row["message_loss_mask"]
@@ -489,7 +444,7 @@ def build_canonical_sample_from_row(
                 f"{label_key!r}: available keys={list(row.keys())}"
             )
         if isinstance(prompt, list) and conversation_key_map:
-            prompt = _apply_conversation_key_map(prompt, conversation_key_map)
+            prompt = apply_conversation_key_map(prompt, conversation_key_map)
             row = {**row, prompt_key: prompt}
         _validate_multimodal_contract(
             row,

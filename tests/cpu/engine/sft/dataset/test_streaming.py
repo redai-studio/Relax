@@ -89,7 +89,7 @@ def test_archived_recipe_key_map_preserves_legacy_supervision_and_explicit_flags
         {"role": "tool_call", "content": '{"name":"lookup","arguments":{}}', "step_loss_mask": 0, "loss": True},
     ]
     original = deepcopy(raw)
-    mapped = streaming_module._apply_conversation_key_map(
+    mapped = streaming_module.apply_conversation_key_map(
         raw, {"tool_call": "assistant", "step_loss_mask": "legacy_step_loss_mask"}
     )
     messages = _canonicalize_messages(mapped, require_response=True)

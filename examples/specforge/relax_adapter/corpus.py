@@ -115,6 +115,64 @@ def validate_canonical_row(row: dict) -> None:
         raise ValueError(f"Capture requires canonical data from prepare_data: {error}") from error
 
 
+def _normalize_refusal_content(raw: dict[str, Any]) -> None:
+    """Convert OpenAI assistant refusals to text without dropping other
+    content."""
+    content = raw.get("content")
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "refusal":
+                if not isinstance(part.get("refusal"), str):
+                    raise ValueError("OpenAI refusal content parts must contain refusal text")
+                part = {"type": "text", "text": part["refusal"]}
+            parts.append(part)
+        raw["content"] = content = parts
+    refusal = raw.get("refusal")
+    if refusal is None:
+        return
+    if not isinstance(refusal, str):
+        raise ValueError("OpenAI refusal must be a string")
+    if content is None or content == "" or content == []:
+        raw["content"] = refusal
+    elif refusal:
+        text = content
+        if isinstance(content, list) and all(
+            isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)
+            for part in content
+        ):
+            text = "".join(part["text"] for part in content)
+        if text != refusal:
+            raise ValueError("OpenAI message has conflicting content and refusal text")
+
+
+def _normalize_chat_message(message: dict, mask: int | None = None) -> dict:
+    """Translate external chat fields before the shared SFT builder runs."""
+    raw = dict(message)
+    role = raw.get("role")
+    if role == "assistant":
+        _normalize_refusal_content(raw)
+    if role == "function":
+        raw["role"] = "tool"
+    if raw.get("function_call") is not None:
+        if raw.get("tool_calls"):
+            raise ValueError("Message has both function_call and tool_calls")
+        raw["tool_calls"] = [{"type": "function", "function": raw.pop("function_call")}]
+
+    # Parquet fills missing struct fields with null. Let SFT apply its role default.
+    if raw.get("learn") is None:
+        raw.pop("learn", None)
+    weight = raw.get("weight")
+    if weight is not None:
+        if type(weight) is not int or weight not in (0, 1) or role not in ("assistant", "function_call", "tool_call"):
+            raise ValueError("OpenAI weight must be 0 or 1 on an assistant or function call")
+        learn = raw.get("learn") if mask is None else mask
+        if learn is not None and bool(learn) != bool(weight):
+            raise ValueError("Message has conflicting weight and learn values")
+        raw["learn"] = bool(weight)
+    return raw
+
+
 def normalize_row(
     row: Mapping[str, Any],
     input_format: str,
@@ -130,7 +188,7 @@ def normalize_row(
 ) -> dict:
     """Use SFT's row builder; serialize its dataclass fields without a new
     schema."""
-    from relax.engine.sft.dataset.streaming import build_canonical_sample_from_row
+    from relax.engine.sft.dataset.streaming import apply_conversation_key_map, build_canonical_sample_from_row
 
     row = dict(row)
     if any(row.get(key) for key in ("images", "videos", "audios")):
@@ -169,6 +227,15 @@ def normalize_row(
         raise ValueError(f"Unsupported input format: {input_format}")
     if input_format in ("alpaca", "sharegpt") and system_prompt is None:
         system_prompt = row.get("system")
+    if label_key is None and isinstance(row.get(prompt_key), list):
+        messages = row[prompt_key]
+        if conversation_key_map:
+            messages = apply_conversation_key_map(messages, conversation_key_map)
+        mask = row.get("message_loss_mask")
+        if isinstance(mask, list) and len(mask) == len(messages):
+            row[prompt_key] = [_normalize_chat_message(m, bit) for m, bit in zip(messages, mask, strict=True)]
+        else:
+            row[prompt_key] = [_normalize_chat_message(m) for m in messages]
     sample = build_canonical_sample_from_row(
         row,
         row_index=row_index,
@@ -180,7 +247,6 @@ def normalize_row(
         system_prompt=system_prompt,
         require_response=False,
         source_name="specforge",
-        conversation_key_map=conversation_key_map,
     )
     result = {key: value for key, value in asdict(sample).items() if value is not None}
     result["messages"] = [

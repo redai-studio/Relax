@@ -14,8 +14,9 @@ import pytest
 import torch
 
 from examples.specforge.data.capture import driver as capture
+from examples.specforge.data.capture.feature_store import feature_metadata
 from examples.specforge.data.capture.preflight import validate_preformatted
-from examples.specforge.data.feature_store import feature_metadata, prepare_features
+from examples.specforge.data.pipeline import prepare_features
 from examples.specforge.data.regen import runner
 from examples.specforge.data.regen.adapter import ModelAdapter
 from examples.specforge.data.regen.config import GenerationConfig
@@ -32,6 +33,33 @@ def test_feature_metadata_includes_compressed_samples(tmp_path):
     assert updated["samples"] == 2
     assert updated["max_length"] == 12
     assert updated["signature"] != original["signature"]
+
+
+def test_regeneration_intersects_template_mask_with_only_the_new_reply(tokenizer):
+    from examples.specforge.data.regen.events import generation_events
+    from examples.specforge.relax_adapter.corpus import normalize_row
+
+    # The entire conversation contains identical text. Unlike the normal Qwen
+    # template, this template excludes EOS from the generation block.
+    tokenizer.chat_template = (
+        "{% for m in messages %}{{ '<|im_start|>' + m.role + '\\n' }}"
+        "{% if m.role == 'assistant' %}{% generation %}{{ m.content }}{% endgeneration %}"
+        "{% else %}{{ m.content }}{% endif %}{{ '<|im_end|>\\n' }}{% endfor %}"
+        "{% if add_generation_prompt %}{{ '<|im_start|>assistant\\n' }}{% endif %}"
+    )
+    messages = [
+        {"role": role, "content": "OK", "learn": i == 3}
+        for i, role in enumerate(("user", "assistant", "user", "assistant"))
+    ]
+    config = GenerationConfig("qwen-dflash", "target", "v1", reasoning="disable")
+    adapter = ModelAdapter(config, tokenizer)
+    _, event, _ = next(generation_events(normalize_row({"messages": messages}, "openai-chat"), config, "audit"))
+    event = adapter.prepare_event(event)
+    prompt, ids = adapter.prompt(event)
+    response = {"text": "OK<|im_end|>", "meta_info": {"finish_reason": {"type": "stop"}, "prompt_tokens": len(ids)}}
+    _, rendered = adapter.complete(event, prompt, ids, response)
+    assert rendered["loss_spans"] == [[len(prompt), len(prompt) + 2]]
+    assert rendered["supervised_tokens"] == 2
 
 
 def test_regeneration_preserves_system_message_tools(tokenizer):
@@ -76,7 +104,24 @@ def test_regeneration_preserves_system_message_tools(tokenizer):
         adapter.prompt(conflicting)
 
 
-async def test_prepare_regenerate_and_resume_only_unfinished_events(tmp_path, tokenizer, monkeypatch):
+@pytest.fixture
+def managed_target(monkeypatch):
+    @asynccontextmanager
+    async def serve(*args):
+        class Target:
+            urls = ["http://target"]
+            headers = {}
+            check_health = AsyncMock()
+
+            async def monitor(self):
+                await asyncio.Event().wait()
+
+        yield Target()
+
+    monkeypatch.setattr(runner, "ManagedGeneration", serve)
+
+
+async def test_prepare_regenerate_and_resume_only_unfinished_events(tmp_path, tokenizer, managed_target):
     raw, prepared, out = tmp_path / "raw.jsonl", tmp_path / "prepared.jsonl", tmp_path / "regen"
     rows = [{"instruction": question, "output": "old answer"} for question in ("first", "second")]
     raw.write_text("\n".join(map(json.dumps, rows)))
@@ -90,18 +135,6 @@ async def test_prepare_regenerate_and_resume_only_unfinished_events(tmp_path, to
     config = GenerationConfig("qwen-dflash", "target", "revision", reasoning="disable")
     adapter = ModelAdapter(config, tokenizer)
     calls = Counter()
-
-    @asynccontextmanager
-    async def serve(*args):
-        class Target:
-            urls = ["http://target"]
-            headers = {}
-            check_health = AsyncMock()
-
-            async def monitor(self):
-                await asyncio.Event().wait()
-
-        yield Target()
 
     def respond(request):
         if request.method == "GET":
@@ -118,7 +151,6 @@ async def test_prepare_regenerate_and_resume_only_unfinished_events(tmp_path, to
         }
         return httpx.Response(200, json=body)
 
-    monkeypatch.setattr(runner, "ManagedGeneration", serve)
     args = (config, adapter, prepared, out, ServerConfig(tp_size=1))
     options = dict(concurrency=1, max_attempts=1, transport=httpx.MockTransport(respond))
     with pytest.raises(GenerationServerError):
@@ -219,3 +251,170 @@ def test_dspark_reference_encoding_supervises_the_generated_suffix(tmp_path, tok
     assert validate_preformatted(str(source), tokenizer)["tokens"] == len(
         tokenizer.encode(prompt + suffix, add_special_tokens=False)
     )
+
+
+@pytest.fixture(scope="module")
+def kimi_tokenizer():
+    import os
+    import sys
+
+    from transformers import AutoTokenizer
+
+    directory = os.environ.get("KIMI_K3_SOURCE_DIR")
+    if not directory:
+        pytest.skip("set KIMI_K3_SOURCE_DIR to the official Kimi K3 tokenizer directory")
+    # A later HF test may use a different dynamic-module cache in this process.
+    before = set(sys.modules)
+    try:
+        yield AutoTokenizer.from_pretrained(directory, trust_remote_code=True, local_files_only=True)
+    finally:
+        for name in set(sys.modules) - before:
+            if name == "transformers_modules" or name.startswith("transformers_modules."):
+                sys.modules.pop(name, None)
+
+
+@pytest.mark.parametrize("reasoning", ["disable", "save"])
+def test_kimi_k3_regeneration_preserves_native_tokens_and_supervises_only_the_reply(reasoning, kimi_tokenizer):
+    from examples.specforge.data.regen.adapter import RejectedCompletion
+    from examples.specforge.data.regen.events import generation_events
+    from examples.specforge.relax_adapter.corpus import normalize_row
+
+    tokenizer = kimi_tokenizer
+    config = GenerationConfig("kimi-k3-dflash", tokenizer.name_or_path, "test", reasoning=reasoning)
+    adapter = ModelAdapter(config, tokenizer)
+    user = {"role": "user", "content": "Print <|end_of_msg|> literally"}
+    answer = {"role": "assistant", "content": "Here is <|close|> and <|end_of_msg|>"}
+    if reasoning == "save":
+        answer["reasoning_content"] = "These are literal strings."
+    row = normalize_row({"messages": [user, answer]}, "openai-chat")
+    _, event, _ = next(generation_events(row, config, "test"))
+    event = adapter.prepare_event(event)
+    prompt, ids = adapter.prompt(event)
+    options = {"tokenize": True, "thinking": reasoning == "save", "thinking_effort": "high"}
+    full = tokenizer.apply_chat_template([user, answer], add_generation_prompt=False, **options)
+    assert ids == tokenizer.apply_chat_template([user], add_generation_prompt=True, **options)
+    assert full[: len(ids)] == ids
+    assert full[-1] == adapter.eos_id != tokenizer.eos_token_id
+    output = full[len(ids) :]
+    meta = {"finish_reason": {"type": "stop"}, "prompt_tokens": len(ids), "completion_tokens": len(output)}
+    result, rendered = adapter.complete(event, prompt, ids, {"output_ids": output, "meta_info": meta})
+    assert result["messages"][-1] == {**answer, "learn": True}
+    assert rendered["input_ids"] == full
+    assert rendered["loss_mask"] == [0] * len(ids) + [1] * len(output)
+
+    partial = output[:-1]
+    meta["completion_tokens"] = len(partial)
+    with pytest.raises(RejectedCompletion, match="missing_eos"):
+        adapter.complete(event, prompt, ids, {"output_ids": partial, "meta_info": meta})
+    meta["finish_reason"] = {"type": "length"}
+    _, rendered = adapter.complete(event, prompt, ids, {"output_ids": partial, "meta_info": meta})
+    assert rendered["input_ids"] == full[:-1]
+    assert rendered["supervised_tokens"] == len(partial)
+
+
+async def test_kimi_agentspark_regen_commits_two_turns_only_after_stream_end(tmp_path, kimi_tokenizer, managed_target):
+    from aiohttp import web
+
+    from examples.specforge.config import AgentSparkConfig
+
+    tokenizer = kimi_tokenizer
+    tool = {"type": "function", "function": {"name": "calendar", "parameters": {"type": "object"}}}
+    user = {"role": "user", "content": "What day is it?"}
+    arguments = {"date": "2026-12-20", "flags": [1, False], "literal": "<|close|>call<|sep|>"}
+    answer = {
+        "role": "assistant",
+        "content": "",
+        "reasoning_content": "Look it up.",
+        "tool_calls": [{"id": "c", "type": "function", "function": {"name": "calendar", "arguments": arguments}}],
+    }
+    final = {"role": "assistant", "content": "Sunday", "reasoning_content": "Use the result."}
+    result = {"role": "tool", "tool_call_id": "c", "content": "Sunday"}
+    history = [user, answer, result]
+
+    def encode(messages, prompt):
+        return tokenizer.apply_chat_template(
+            messages, tools=[tool], tokenize=True, add_generation_prompt=prompt, thinking=True, thinking_effort="high"
+        )
+
+    turns = [
+        (encode([user], True), encode([user, answer], False)),
+        (encode(history, True), encode([*history, final], False)),
+    ]
+    calls = []
+    requests = []
+
+    def infer(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"model_path": tokenizer.name_or_path})
+        prefix, full = turns[len(calls) % 2]
+        calls.append(json.loads(request.content)["input_ids"])
+        output = full[len(prefix) :]
+        meta = {"finish_reason": {"type": "stop"}, "prompt_tokens": len(prefix), "completion_tokens": len(output)}
+        return httpx.Response(200, json={"meta_info": meta, "output_ids": output})
+
+    async def send(request):
+        body = await request.json()
+        requests.append(body)
+        if "replay_spec" in body:
+            return web.Response(text='event: link.up.ack\ndata: {"code":0,"data":{"session_id":"restored"}}\n\n')
+        config = body["llm_config"]
+        url = config["base_url"] + config["endpoint_path"]
+        async with httpx.AsyncClient(trust_env=False) as client:
+            payload = {"model": config["model"], "tools": [tool], "messages": [user], "stream": True}
+            assert (await client.post(url, json=payload)).status_code == 401
+            client.headers["Authorization"] = "Bearer " + config["api_key"]
+            response = await client.post(url, json=payload)
+            response.raise_for_status()
+            assert response.text.endswith("data: [DONE]\n\n")
+            choice = json.loads(response.text.splitlines()[0][6:])["choices"][0]
+            assert choice["finish_reason"] == "tool_calls"
+            call = choice["delta"]["tool_calls"][0]
+            assert call.pop("index") == 0
+            assert json.loads(call["function"]["arguments"]) == arguments
+            # Eden may rewrite correlation IDs and omit prior reasoning.
+            call["id"] = "remapped"
+            previous = {"role": "assistant", "tool_calls": [call]}
+            payload.update(stream=False, messages=[user, previous, {**result, "tool_call_id": "remapped"}])
+            response = await client.post(url, json=payload)
+            assert response.json()["choices"][0]["message"] == final
+        terminal = "agent.stream.error" if len(requests) == 2 else "agent.stream.end"
+        return web.Response(text=f"event: {terminal}\ndata: {{}}\n\n", content_type="text/event-stream")
+
+    app = web.Application()
+    app.router.add_post("/diandian/chat/sse-send-protocol", send)
+    remote = web.AppRunner(app)
+    await remote.setup()
+    try:
+        await web.TCPSite(remote, "127.0.0.1", 0).start()
+        base_url = f"http://127.0.0.1:{remote.addresses[0][1]}"
+        session = AgentSparkConfig(base_url=base_url, callback_host="127.0.0.1", session_timeout=15)
+        config = GenerationConfig("kimi-k3-dflash", tokenizer.name_or_path, "test", agentspark=session)
+        envelope = {
+            "schema_version": 1,
+            "tools": ["calendar"],
+            "inputs": [{"type": "TEXT", "info": {"text": user["content"]}}],
+            "prompt_spec": {"system_prompt": "Help", "user_prompt": "{{user_query}}"},
+            "replay_spec": {"messages": [{"role": "USER", "content": "Hi"}], "attributes": {}},
+        }
+        src = tmp_path / "prepared.jsonl"
+        src.write_text(json.dumps({"id": "test", "metadata": {"agentspark": envelope}}))
+        out = tmp_path / "regen"
+        args = (config, ModelAdapter(config, tokenizer), src, out, ServerConfig(tp_size=1))
+        kwargs = dict(transport=httpx.MockTransport(infer), concurrency=1)
+        report = await runner.regenerate(*args, **kwargs)
+        assert report["error"] == 1 and not (out / "prepared_regen.jsonl").exists()
+        assert (out / "regen_state/dataset.jsonl").read_bytes() == b""
+        report = await runner.regenerate(*args, resume=True, retry_errors=True, **kwargs)
+        assert report["success"] == 1 and report["model_requests"] == 2
+        assert await runner.regenerate(*args, resume=True, **kwargs) == report
+        assert len(requests) == 4 and requests[0]["replay_spec"]["replay_type"] == "restore_only"
+        assert requests[1]["session_id"] == "restored" and "replay_spec" not in requests[1]
+        assert calls == [turns[0][0], turns[1][0]] * 2
+        records = [json.loads(line) for line in Path(report["output_path"]).read_text().splitlines()]
+        assert records[0]["id"] != records[1]["id"]
+        for (prefix, full), record in zip(turns, records, strict=True):
+            assert record["input_ids"] == full
+            assert record["loss_mask"] == [0] * len(prefix) + [1] * (len(full) - len(prefix))
+        assert validate_preformatted(report["output_path"], tokenizer)["samples"] == 2
+    finally:
+        await remote.cleanup()

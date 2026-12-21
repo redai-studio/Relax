@@ -19,7 +19,8 @@ from examples.specforge.data.capture.config import (
     capture_engine_options,
     validate_capture_server,
 )
-from examples.specforge.relax_adapter.rendering import project_loss_spans
+from examples.specforge.data.capture.preflight import preformatted_tokens
+from examples.specforge.relax_adapter.corpus import iter_rows
 from relax.utils.logging_utils import get_logger
 
 
@@ -83,18 +84,7 @@ def load_draft_sliding_window(draft_config_path: str) -> Optional[int]:
 
 def iter_preformatted_rows(data_path: str, limit):
     """Yield non-empty preformatted rows with their stable output index."""
-    index = 0
-    with open(data_path) as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            row = json.loads(line)
-            if row.get("text"):
-                yield index, row
-                index += 1
-            if limit is not None and index >= limit:
-                return
+    yield from iter_rows(data_path, limit)
 
 
 def load_preformatted_metadata(data_path: str, limit) -> List[Dict]:
@@ -127,7 +117,7 @@ def build_compact_capture_plan(loss_mask: torch.Tensor, sliding_window: Optional
     if loss_mask.ndim != 1:
         raise ValueError("loss_mask must be one-dimensional")
     if sliding_window is None:
-        # DFlash's full attention needs the original positions and all context,
+        # DFlash needs the original positions and all context,
         # including gaps between assistant turns and the complete prompt.
         if has_consecutive_supervised_tokens(loss_mask):
             return [(0, loss_mask.numel())], loss_mask.clone()
@@ -172,47 +162,33 @@ def compact_tensor_ranges(tensor: torch.Tensor, keep_ranges: list) -> torch.Tens
 
 
 def _tokenize_preformatted_batch(
-    indexed_rows: List[tuple], tokenizer, max_length: int, sliding_window: Optional[int]
+    indexed_rows: List[tuple],
+    tokenizer,
+    max_length: int,
+    sliding_window: Optional[int],
+    vocab_size: Optional[int] = None,
 ) -> tuple:
-    """Tokenize one bounded text batch and preserve each row's source index."""
+    """Prepare a bounded batch and preserve each row's source index."""
     prepared = []
     skipped = 0
-    encoded = tokenizer(
-        [row["text"] for _, row in indexed_rows],
-        add_special_tokens=False,
-        return_offsets_mapping=True,
-        truncation=True,
-        max_length=max_length,
-        padding=False,
-    )
-    input_id_batches = encoded["input_ids"]
-    offset_batches = encoded["offset_mapping"]
-    if len(input_id_batches) != len(indexed_rows) or len(offset_batches) != len(indexed_rows):
-        raise RuntimeError(
-            f"tokenizer returned {len(input_id_batches)} id rows and {len(offset_batches)} offset rows "
-            f"for a batch of {len(indexed_rows)} texts"
+    # Keep the fast tokenizer's batched path for text-only shards. K3 passes IDs unchanged.
+    encoded = None
+    if tokenizer is not None and all(isinstance(row.get("text"), str) for _, row in indexed_rows):
+        batch = tokenizer(
+            [row["text"] for _, row in indexed_rows], add_special_tokens=False, return_offsets_mapping=True
         )
-    for (index, row), input_ids, offset_mapping in zip(
-        indexed_rows,
-        input_id_batches,
-        offset_batches,
-    ):
-        if len(input_ids) != len(offset_mapping):
-            raise RuntimeError(
-                f"preformatted row {index} has {len(input_ids)} token ids but {len(offset_mapping)} tokenizer offsets"
-            )
-        expected = row.get("tokens")
-        if expected is not None and len(input_ids) < max_length and len(input_ids) != expected:
-            # A systematic mismatch means this tokenizer is not the one that
-            # produced the file (wrong --target-model-path, or a model dir whose
-            # chat_template.jinja changed), which would silently shift every
-            # supervised span. Fail rather than capture garbage features.
-            raise RuntimeError(
-                f"preformatted row {index} tokenizes to {len(input_ids)} tokens but was written with "
-                f"{expected}. The corpus was prepared with a different tokenizer than "
-                "--target-model-path."
-            )
-        loss_mask = project_loss_spans(row.get("loss_spans") or [], offset_mapping)
+        encoded = list(zip(batch["input_ids"], batch["offset_mapping"], strict=True))
+        if len(encoded) != len(indexed_rows):
+            raise ValueError("tokenizer returned a different number of rows")
+    for position, (index, row) in enumerate(indexed_rows):
+        input_ids, loss_mask = preformatted_tokens(
+            index,
+            row,
+            tokenizer,
+            max_length,
+            vocab_size=vocab_size,
+            encoded=encoded[position] if encoded is not None else None,
+        )
         loss_mask = torch.tensor(loss_mask, dtype=torch.uint8)
         keep_ranges, loss_mask = build_compact_capture_plan(loss_mask, sliding_window)
         if not keep_ranges:
@@ -231,6 +207,8 @@ def iter_tokenized_preformatted_batches(
     max_length: int,
     sliding_window: Optional[int],
     tokenize_batch_size: int,
+    *,
+    vocab_size: Optional[int] = None,
 ):
     """Stream bounded tokenizer batches without retaining the whole corpus."""
     if tokenize_batch_size < 1:
@@ -241,59 +219,24 @@ def iter_tokenized_preformatted_batches(
         if len(indexed_rows) < tokenize_batch_size:
             continue
         current_rows, indexed_rows = indexed_rows, []
-        yield _tokenize_preformatted_batch(current_rows, tokenizer, max_length, sliding_window)
+        yield _tokenize_preformatted_batch(current_rows, tokenizer, max_length, sliding_window, vocab_size)
     if indexed_rows:
-        yield _tokenize_preformatted_batch(indexed_rows, tokenizer, max_length, sliding_window)
-
-
-def _fail_if_all_preformatted_skipped(rows: List[Dict], skipped: int, max_length: int, truncation_side: str) -> None:
-    """Turn a zero-feature run into an actionable error."""
-    if not rows or skipped != len(rows):
-        return
-
-    declared_lengths = [row.get("tokens") for row in rows if type(row.get("tokens")) is int]
-    message = (
-        f"all {len(rows)} preformatted samples have fewer than two consecutive supervised tokens after "
-        f"{truncation_side} truncation to --max-length {max_length}"
-    )
-    if declared_lengths:
-        over_limit = sum(length > max_length for length in declared_lengths)
-        minimum, maximum = min(declared_lengths), max(declared_lengths)
-        message += (
-            f"; declared token lengths range from {minimum} to {maximum}, and {over_limit}/{len(declared_lengths)} "
-            "rows exceed this limit"
-        )
-        if over_limit:
-            message += (
-                f". Increase --max-length to at least {maximum} to preserve every full row, or regenerate the "
-                "corpus by selecting shorter complete conversations, then run prepare_data and capture again"
-            )
-        else:
-            message += ". Check that loss_spans contain valid character ranges for the selected tokenizer"
-    raise RuntimeError(message)
+        yield _tokenize_preformatted_batch(indexed_rows, tokenizer, max_length, sliding_window, vocab_size)
 
 
 def has_consecutive_supervised_tokens(loss_mask: torch.Tensor) -> bool:
-    """DSpark needs at least two adjacent supervised tokens.
-
-    Mirrors SpecForge's `specforge/data/loss_mask.py` check. It is re-applied
-    here because the trainer-side check raises at *load* time, and truncation
-    to `--max-length` can invalidate a sample that passed at conversation
-    level.
-    """
+    """SpecForge requires two adjacent supervised tokens for a valid anchor."""
     values = loss_mask.tolist()
     return any(bool(a) and bool(b) for a, b in zip(values, values[1:]))
 
 
 def capture_preformatted(args: argparse.Namespace, first_index: int, headers: dict[str, str]) -> None:
     import requests
-    from transformers import AutoTokenizer
 
-    tokenizer = AutoTokenizer.from_pretrained(args.target_model_path, trust_remote_code=True, local_files_only=True)
     with requests.Session() as http:
         http.trust_env = False
         http.headers.update(headers)
-        capture_records(args, tokenizer, http=http, first_index=first_index, require_records=False)
+        capture_records(args, None, http=http, first_index=first_index, require_records=False)
 
 
 def capture_records(
@@ -312,16 +255,28 @@ def capture_records(
     sliding_window = load_draft_sliding_window(args.draft_model_config)
     inflight_dir = args.capture_dir or os.path.abspath(args.output_path).rstrip(os.sep) + "_inflight"
 
-    from transformers import AutoConfig
-
-    target_config = AutoConfig.from_pretrained(args.target_model_path, trust_remote_code=True)
+    # Read the same local checkpoint metadata as the driver. Token-native K3
+    # capture needs neither the Hugging Face config class nor a tokenizer.
+    with (Path(args.target_model_path) / "config.json").open() as stream:
+        target_config = json.load(stream)
     args.capture_algorithm = "dflash" if sliding_window is None else "dspark"
-    args.capture_model_type = target_config.model_type
+    args.capture_model_type = target_config["model_type"]
     if args.capture_algorithm == "dflash":
         from examples.specforge.training.draft_config import load_draft_config, validate_dflash_target
 
-        validate_dflash_target(load_draft_config(args.draft_model_config), target_config.to_dict())
-    hidden_size = getattr(target_config, "text_config", target_config).hidden_size
+        validate_dflash_target(load_draft_config(args.draft_model_config), target_config)
+    if args.capture_model_type == "kimi_k3":
+        if sliding_window is not None:
+            raise ValueError("Kimi-K3 capture requires full-context DFlash")
+        tokenizer = None
+    elif tokenizer is None:
+        from transformers import AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(
+            args.target_model_path, trust_remote_code=True, local_files_only=True
+        )
+    text_config = target_config.get("text_config") or target_config
+    hidden_size = text_config["hidden_size"]
     expected_aux_width = hidden_size * len(layer_ids)
     logger.info(
         f"capture layers={layer_ids}, hidden_size={hidden_size}, expected aux width={expected_aux_width}, "
@@ -430,6 +385,7 @@ def capture_records(
         args.max_length,
         sliding_window,
         tokenize_batch_size,
+        vocab_size=text_config.get("vocab_size"),
     )
     sentinel = object()
     processed_rows = usable_rows = 0
@@ -462,12 +418,8 @@ def capture_records(
     finally:
         tokenized_batches.close()
         logger.info("Capture shard %s: %s", args.data_path, stats)
-    _fail_if_all_preformatted_skipped(
-        rows,
-        skipped_short,
-        args.max_length,
-        getattr(tokenizer, "truncation_side", "right"),
-    )
+    if usable_rows != len(rows):
+        raise RuntimeError(f"Expected {len(rows)} preformatted samples, prepared {usable_rows}")
     logger.info(f"tokenized {usable_rows} usable samples ({skipped_short} skipped)")
     if usable_rows:
         logger.info(

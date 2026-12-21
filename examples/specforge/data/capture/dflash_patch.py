@@ -1,7 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Qwen DFlash capture using the installed SGLang model's native layer
-hooks."""
+"""DFlash capture using the installed SGLang model's native layer hooks."""
 
 import os
 from typing import Any
@@ -16,6 +15,10 @@ _installed_model_type: str | None = None
 
 
 def _model_classes(model_type: str) -> tuple[type, type]:
+    if model_type == "kimi_k3":
+        from sglang.srt.models.kimi_k3 import KimiK3LinearForCausalLM, KimiK3LinearModel
+
+        return KimiK3LinearForCausalLM, KimiK3LinearModel
     if model_type == "qwen3_5":
         from sglang.srt.models.qwen3_5 import Qwen3_5ForCausalLM, Qwen3_5ForConditionalGeneration
 
@@ -48,8 +51,8 @@ def install(model_type: str) -> None:
 
     def outer_forward(self: Any, *args: Any, **kwargs: Any) -> Any:
         if not getattr(self, "_relax_dflash_capture_enabled", False):
-            # The outer SGLang API applies the +1 offset itself. These are the
-            # original decoder layer IDs used by HF hidden_states[id + 1].
+            # Pass decoder output IDs unchanged. Qwen shifts them internally,
+            # while K3 captures the AttnRes stream directly after each layer.
             self.set_dflash_layers_to_capture(layer_ids)
             self._relax_dflash_capture_enabled = True
         return original_outer(self, *args, **kwargs)
@@ -60,7 +63,7 @@ def install(model_type: str) -> None:
             try:
                 if get_tp_group().rank_in_group != 0:
                     return result
-                if not (isinstance(result, tuple) and len(result) == 2 and isinstance(result[1], list)):
+                if not (isinstance(result, tuple) and len(result) == 2):
                     raise RuntimeError("DFlash capture was not enabled on the target model")
                 hidden, aux = result
                 write_capture_chunks(hidden, aux, forward_batch, output_dir, layer_ids, model_type)

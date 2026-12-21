@@ -44,7 +44,7 @@ def main():
         package_data={
             "": ["*.yaml"],
             "relax.models.qwen3_8.ops.qsa_cute": ["ordinal_rank.cu"],
-            "examples.specforge": ["configs/*.json", "configs/draft_models/*.json", "configs/recipes/*.yaml"],
+            "examples.specforge": ["configs/draft_models/*.json", "configs/recipes/*.yaml"],
         },
         packages=find_packages(),
         python_requires=">=3.10.0",

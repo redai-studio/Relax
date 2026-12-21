@@ -19,7 +19,7 @@ class OfflineConfigBuilder:
     def __init__(self, config: SpecforgeWorkflowConfig, draft_checkpoint_override: Optional[str] = None):
         self.config = config
         # The warm-start directory produced by the workflow's init stage
-        # (`export/init_dspark_v4_from_target.py`), which is only known at
+        # (`dspark_v4/init_from_target.py`), which is only known at
         # runtime and therefore cannot come from the user's config.
         self.draft_checkpoint_override = draft_checkpoint_override
 

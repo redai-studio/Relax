@@ -169,7 +169,7 @@ class NodeTraining:
         if not self.is_primary:
             # The backend awaits node 0's prepare before dispatching peer prepares.
             return init_dir
-        from examples.specforge.training.export.init_dspark_v4_from_target import initialize_draft
+        from examples.specforge.training.dspark_v4.init_from_target import initialize_draft
 
         initialize_draft(
             output_dir=init_dir,
@@ -219,7 +219,7 @@ class NodeTraining:
         if serving:
             normalize_dflash_export(hf_export_dir, self.config.draft.config_path)
         if self.config.export.format == "official_bundle":
-            from examples.specforge.training.export.bundle_dspark_v4_official import bundle
+            from examples.specforge.training.dspark_v4.bundle import bundle
 
             bundle(hf_export_dir, bundle_dir, self.config.target.model_path)
 

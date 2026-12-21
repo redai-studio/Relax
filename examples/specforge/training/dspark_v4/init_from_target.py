@@ -24,7 +24,7 @@ import shutil
 
 import torch
 
-from examples.specforge.training.export.dspark_v4_official_weights import (
+from examples.specforge.training.dspark_v4.official_weights import (
     dequant_fp4_packed,
     dequant_fp8_block,
     iter_official_tensors,

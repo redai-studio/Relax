@@ -25,8 +25,12 @@ data_preparation:
 
 将 `target_revision` 替换为实际使用的模型版本。保留配方中的 `capture.aux_layer_ids`，按模型和集群容量设置 `capture.tp_size`、`capture.num_replicas`。重生成的 `regen.concurrency` 至少为其副本数；采集的每个副本使用单节点 TP。以下示例使用 8 张训练 GPU，数量须与工作流拓扑一致。
 
+将 `RAY_JOB_ADDRESS` 设为集群的 Ray Jobs HTTP 地址，在仓库根目录提交任务。
+
 ```bash
-bash examples/specforge/submit.sh --config /shared/config/offline.yaml
+ray job submit --address "$RAY_JOB_ADDRESS" --working-dir . \
+  --runtime-env-json '{"env_vars":{"RAY_JOB_STOP_WAIT_TIME_S":"65"}}' \
+  -- python3 -m examples.specforge.train --config /shared/config/offline.yaml
 ```
 
 ## 从已有产物开始或恢复

@@ -106,69 +106,10 @@ def test_openai_call_only_assistant_may_omit_content(content):
     assert message.content == "" and message.learn is False and message.tool_calls == raw["tool_calls"]
 
 
-@pytest.mark.parametrize(
-    "role, expected", [("user", False), ("tool", False), ("assistant", True), ("function_call", True)]
-)
-def test_canonicalize_messages_null_learn_uses_role_default(role, expected):
-    message = _canonicalize_messages([{"role": role, "content": "text", "learn": None}], require_response=False)[0]
-    assert message.learn is expected
-
-
-@pytest.mark.parametrize("weight", [0, 1])
-@pytest.mark.parametrize("learn", ["missing", None, "matching"])
-def test_canonicalize_messages_openai_weight_controls_supervision(weight, learn):
-    raw = {"role": "assistant", "content": "answer", "weight": weight}
-    if learn != "missing":
-        raw["learn"] = bool(weight) if learn == "matching" else learn
-    original = dict(raw)
-    message = _canonicalize_messages([raw], require_response=False)[0]
-    assert message.learn is bool(weight)
-    assert raw == original
-
-
-@pytest.mark.parametrize("weight", [0, 1])
-def test_canonicalize_messages_rejects_conflicting_weight_and_learn(weight):
-    raw = {"role": "assistant", "content": "answer", "weight": weight, "learn": not weight}
-    with pytest.raises(ValueError, match="weight.*learn"):
-        _canonicalize_messages([raw], require_response=False)
-
-
-@pytest.mark.parametrize("weight", [-1, 2, 0.5, "0", False])
-def test_canonicalize_messages_rejects_invalid_openai_weight(weight):
-    with pytest.raises(ValueError, match="weight"):
-        _canonicalize_messages([{"role": "assistant", "content": "answer", "weight": weight}], require_response=False)
-
-
-@pytest.mark.parametrize("content", ["missing", None, "", "Cannot comply."])
-def test_canonicalize_messages_preserves_refusal_text(content):
-    raw = {"role": "assistant", "refusal": "Cannot comply.", "weight": 0}
-    if content != "missing":
-        raw["content"] = content
-    original = dict(raw)
-    message = _canonicalize_messages([raw], require_response=False)[0]
-    assert message.content == "Cannot comply." and message.learn is False
-    assert raw == original
-
-
-def test_canonicalize_messages_preserves_mixed_refusal_parts_without_mutation():
-    raw = {
-        "role": "assistant",
-        "content": [{"type": "text", "text": "Sorry. "}, {"type": "refusal", "refusal": "Cannot comply."}],
-    }
-    original = json.dumps(raw)
-    message = _canonicalize_messages([raw], require_response=True)[0]
-    assert message.content == [{"type": "text", "text": "Sorry. "}, {"type": "text", "text": "Cannot comply."}]
-    assert message.learn is True and json.dumps(raw) == original
-
-
-@pytest.mark.parametrize(
-    "fields",
-    [
-        {"content": "different", "refusal": "Cannot comply."},
-        {"content": None, "refusal": 123},
-        {"content": [{"type": "refusal", "refusal": None}]},
-    ],
-)
-def test_canonicalize_messages_rejects_ambiguous_or_invalid_refusal(fields):
-    with pytest.raises(ValueError, match="refusal"):
-        _canonicalize_messages([{"role": "assistant", **fields}], require_response=False)
+def test_sft_uses_explicit_learn_and_ignores_external_weight():
+    raw = [
+        {"role": "assistant", "content": "context", "learn": None},
+        {"role": "assistant", "content": "answer", "weight": 0},
+    ]
+    messages = _canonicalize_messages(raw, require_response=True)
+    assert [m.learn for m in messages] == [False, True]

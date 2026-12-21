@@ -60,10 +60,12 @@ def validate_capture_server(info: Dict[str, Any], max_length: int, *, algorithm:
     for key in ("enable_mixed_chunk", "enable_dynamic_chunking", "allow_auto_truncate"):
         if info.get(key) is not False:
             raise ValueError(f"capture server requires {key}=False")
-    for key in ("dp_size", "pp_size", "attn_cp_size", "dcp_size"):
+    for key in ("dp_size", "pp_size", "ep_size", "moe_dp_size", "attn_cp_size", "dcp_size"):
         if info.get(key, 1) != 1:
             raise ValueError(f"offline capture supports pure TP only; requires {key}=1")
     if info.get("enable_dp_attention", False):
         raise ValueError("offline capture does not support DP attention")
+    if info.get("enable_prefill_cp", False):
+        raise ValueError("offline capture does not support context-parallel prefill")
     if "max_req_input_len" in info and info["max_req_input_len"] <= max_length:
         raise ValueError("capture server KV/input capacity is too small for max_length")

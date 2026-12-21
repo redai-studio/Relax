@@ -86,7 +86,7 @@ class MultiEngineManager:
         engine_actor_cls: type,
         skip_init: bool = False,
         log_prefix: str = "",
-        engine_shutdown_timeout: float = _ENGINE_SHUTDOWN_TIMEOUT_S,
+        engine_shutdown_timeout: float | None = None,
     ) -> None:
         self.args = args
         self.engine_actor_cls = engine_actor_cls
@@ -235,12 +235,10 @@ class MultiEngineManager:
         ray.get(handles, timeout=_ENGINE_REBUILD_TIMEOUT_S)
 
     def _shutdown_slots(self, ranks: list[int]) -> list[Exception]:
-        """Stop a batch within one wait budget; return errors after cleanup.
-
-        The default lifecycle logs failures and continues. Callers that need to
-        report cleanup failures can retain the returned exceptions.
-        """
-        deadline = time.monotonic() + self._engine_shutdown_timeout
+        """Keep per-slot timeouts unless the caller supplies a whole-pool
+        budget."""
+        budget = self._engine_shutdown_timeout
+        deadline = time.monotonic() + budget if budget is not None else None
         errors: list[Exception] = []
         # Submit every shutdown before waiting: TP peers may need to exit together.
         handles = {}
@@ -257,7 +255,10 @@ class MultiEngineManager:
             if engine is not None:
                 try:
                     if rank in handles:
-                        ray.get(handles[rank], timeout=max(0, deadline - time.monotonic()))
+                        timeout = (
+                            _ENGINE_SHUTDOWN_TIMEOUT_S if deadline is None else max(0, deadline - time.monotonic())
+                        )
+                        ray.get(handles[rank], timeout=timeout)
                 except Exception as exc:
                     errors.append(exc)
                     logger.warning(f"{self._log_prefix} engine rank={rank} shutdown failed (killing anyway): {exc}")
@@ -272,7 +273,6 @@ class MultiEngineManager:
             error = self._remove_owned_pg(rank)
             if error is not None:
                 errors.append(error)
-            self._engine_addr_and_ports.pop(rank, None)
         return errors
 
     def _remove_owned_pg(self, rank: int) -> Optional[Exception]:
@@ -421,4 +421,6 @@ class MultiEngineManager:
         """Tear down every engine and remove any placement group this manager
         created for it."""
         self._shutdown_slots(list(range(len(self.all_engines))))
+        # Retired colocated teachers reuse their advertised URLs on recovery.
+        self._engine_addr_and_ports.clear()
         logger.info(f"{self._log_prefix} shutdown complete.")

@@ -182,6 +182,8 @@ def resolve_workflow_config(
             if overrides.setdefault("moe_intermediate_size", width) != width:
                 raise ValueError("conflicting DSpark intermediate-size overrides")
     else:
+        if draft.get("checkpoint_path") and "config_path" not in draft:
+            draft["config_path"] = str(Path(draft["checkpoint_path"]) / "config.json")
         if draft.get("config_path") and "aux_layer_ids" not in workflow.get("capture", {}):
             model = load_draft_config(draft["config_path"])
             workflow.setdefault("capture", {})["aux_layer_ids"] = model["dflash_config"]["target_layer_ids"]
@@ -198,7 +200,7 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     import ray
 
-    from .data.feature_store import prepare_features
+    from .data.pipeline import prepare_features
     from .relax_adapter.placement import train_on_nodes
     from .workflow import run_workflow
 

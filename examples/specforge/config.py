@@ -8,13 +8,17 @@ specforge_workflow YAML block.
 """
 
 import copy
+import json
 import math
 import os
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
+
+from .training.draft_config import dflash_target_keys
 
 
 class StrictModel(BaseModel):
@@ -55,7 +59,36 @@ class ServerConfig:
             raise ValueError("Invalid memory fraction or chunked prefill size")
 
 
+class AgentSparkConfig(StrictModel):
+    base_url: str = Field(min_length=1)
+    callback_host: str = Field(min_length=1)
+    model: str = Field(default="Kimi-K3", min_length=1)
+    agent: str = Field(default="diandian", min_length=1)
+    max_turns: int = Field(default=16, gt=0)
+    session_timeout: float = Field(default=1200, gt=0, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def _validate_network(self):
+        from ipaddress import IPv4Address
+        from urllib.parse import urlsplit
+
+        url = urlsplit(self.base_url)
+        if (
+            url.scheme not in {"http", "https"}
+            or not url.hostname
+            or url.username is not None
+            or url.query
+            or url.fragment
+        ):
+            raise ValueError("AgentSpark requires an HTTP(S) service URL without credentials or query")
+        host = IPv4Address(self.callback_host)
+        if host.is_unspecified or host.is_multicast:
+            raise ValueError("Set callback_host to the reachable IPv4 address of the Regen driver")
+        return self
+
+
 class RegenStage(StrictModel):
+    agentspark: AgentSparkConfig | None = None
     server: ServerConfig
     sampling: dict[str, Any] = Field(default_factory=dict)
     concurrency: int = Field(default=4, gt=0)
@@ -143,7 +176,7 @@ class TargetConfig(StrictModel):
 class DraftConfig(StrictModel):
     """Draft model architecture and how its weights start out.
 
-    `init` selects the warm start that `training/export/init_dspark_v4_from_target.py`
+    `init` selects the warm start that `training/dspark_v4/init_from_target.py`
     builds during the workflow's `init` stage:
 
     - `from_target` copies the target's own layers 40-42 into the three mtp
@@ -293,13 +326,17 @@ class SpecforgeWorkflowConfig(StrictModel):
         if value["draft"].get("algorithm") != "dflash":
             return value
         value = copy.deepcopy(value)
+        # Keep legacy Qwen defaults when validating before the checkpoint is
+        # mounted. The driver always checks keys against the actual target.
+        model_type = "qwen3_5"
+        target = value.get("target")
+        if isinstance(target, dict) and not {"embedding_key", "lm_head_key"} <= target.keys():
+            model_path = target.get("model_path")
+            if isinstance(model_path, str) and (path := Path(model_path) / "config.json").is_file():
+                model_type = json.loads(path.read_text()).get("model_type")
         defaults = {
             "draft": {"architecture": "dflash", "init": "random"},
-            "target": {
-                "embedding_key": "model.language_model.embed_tokens.weight",
-                "lm_head_key": "lm_head.weight",
-                "mask_token_id": None,
-            },
+            "target": {**dflash_target_keys(model_type), "mask_token_id": None},
             "training": {"strategy": "dflash", "attention_backend": "flex_attention"},
             "export": {"format": "hf"},
         }

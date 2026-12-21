@@ -8,7 +8,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from .config import SpecforgeWorkflowConfig
-from .data.feature_store import file_lock
+from .data.io import file_lock
 from .training.stages import NodeTraining
 
 

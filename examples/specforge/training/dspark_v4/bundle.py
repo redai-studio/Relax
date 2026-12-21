@@ -13,7 +13,7 @@ from typing import Dict
 
 import torch
 
-from examples.specforge.training.export.dspark_v4_official_weights import (
+from examples.specforge.training.dspark_v4.official_weights import (
     FP4_GROUP,
     FP8_BLOCK,
     dequant_fp4_packed,

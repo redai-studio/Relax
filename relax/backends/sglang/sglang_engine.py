@@ -22,7 +22,6 @@ import sglang_router
 from packaging.version import parse
 from requests.exceptions import ConnectTimeout
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils import kill_process_tree
 
 
 try:
@@ -32,6 +31,7 @@ except ImportError:
     # imports working, but fail closed if S3 streaming is requested.
     _SGLANG_LOAD_FORMAT_CHOICES = None
 
+from relax.backends.sglang.server_process import run_in_session, stop_server_process
 from relax.distributed.checkpoint_service.client.engine import create_client
 from relax.distributed.ray.ray_actor import RayActor
 from relax.utils import device as device_utils
@@ -433,99 +433,6 @@ def _resolve_external_model_arch(package_name):
     return None
 
 
-def _launch_server_in_session(
-    server_args: ServerArgs,
-    session_ready: Any,
-    owner_pid: int,
-    reference_publication: bool = False,
-    scheduler_entrypoint: Callable | None = None,
-) -> None:
-    """Isolate an owned server before it can create scheduler children."""
-    os.setsid()
-    session_ready.value = True
-
-    def watch_owner() -> None:
-        while os.getppid() == owner_pid:
-            time.sleep(1)
-        # Ray may forcibly kill the owning actor before shutdown can run.
-        os.killpg(os.getpid(), signal.SIGKILL)
-
-    threading.Thread(target=watch_owner, daemon=True).start()
-    _launch_server_with_patches(server_args, None, reference_publication, scheduler_entrypoint)
-
-
-def stop_server_process(process: multiprocessing.Process, timeout: float = 30.0) -> None:
-    """Stop an owned server, including descendants of an exited group
-    leader."""
-    import psutil
-
-    if process.pid is None:
-        return
-    # init failure and a threaded actor's shutdown can race on the same handle.
-    lock = process.__dict__.setdefault("_relax_stop_lock", threading.Lock())
-    with lock:
-        if getattr(process, "_relax_stopped", False):
-            return
-        deadline = time.monotonic() + timeout
-        session_ready = getattr(process, "_relax_session_ready", None)
-        if session_ready is not None:
-            handshake_deadline = min(deadline, time.monotonic() + 1)
-            while not session_ready.value and process.is_alive() and time.monotonic() < handshake_deadline:
-                time.sleep(0.01)
-            if not session_ready.value and process.is_alive():
-                # No scheduler can start before the session handshake. Stop the
-                # leader first, then recheck a possible concurrent setsid().
-                process.kill()
-        isolated = session_ready is not None and session_ready.value
-        members = []
-        if isolated:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        else:
-            try:
-                parent = psutil.Process(process.pid)
-                members = [parent, *parent.children(recursive=True)]
-            except psutil.NoSuchProcess:
-                pass
-            kill_process_tree(process.pid, wait_timeout=max(0, deadline - time.monotonic()))
-        process.join(timeout=max(0, deadline - time.monotonic()))
-        isolated = session_ready is not None and session_ready.value
-        while True:
-            if isolated:
-                # Discover members after killing/reaping the leader as well:
-                # startup can fork workers while a previous scan is in flight.
-                members = []
-                for member in psutil.process_iter():
-                    try:
-                        if os.getpgid(member.pid) == process.pid:
-                            members.append(member)
-                    except (ProcessLookupError, PermissionError, psutil.NoSuchProcess):
-                        pass
-            live = []
-            for member in members:
-                try:
-                    if member.is_running() and member.status() != psutil.STATUS_ZOMBIE:
-                        live.append(member)
-                except psutil.NoSuchProcess:
-                    pass
-            members = live
-            if not members:
-                break
-            if isolated:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"SGLang workers did not stop within {timeout}s: {[p.pid for p in members]}")
-            time.sleep(min(0.05, max(0, deadline - time.monotonic())))
-        if process.is_alive():
-            raise TimeoutError(f"SGLang process {process.pid} did not stop within {timeout}s")
-        process._relax_stopped = True
-
-
 def launch_server_process(
     server_args: ServerArgs,
     *,
@@ -556,12 +463,16 @@ def launch_server_process(
     # A killed child can leave multiprocessing.Event's Condition locked. This
     # single-writer flag has no lock for shutdown to acquire after SIGKILL.
     session_ready = multiprocessing.RawValue("b", False) if isolate_process_group else None
-    target = _launch_server_in_session if isolate_process_group else _launch_server_with_patches
+    target = _launch_server_with_patches
     target_args = (
-        (server_args, session_ready, os.getpid(), reference_publication, scheduler_entrypoint)
-        if isolate_process_group
-        else (server_args, os.getpid(), reference_publication, scheduler_entrypoint)
+        server_args,
+        None if isolate_process_group else os.getpid(),
+        reference_publication,
+        scheduler_entrypoint,
     )
+    if isolate_process_group:
+        target_args = (session_ready, os.getpid(), target, *target_args)
+        target = run_in_session
     p = multiprocessing.Process(target=target, args=target_args)
     p._relax_session_ready = session_ready
     try:
@@ -588,7 +499,9 @@ def launch_server_process(
         raise
 
 
-def _wait_server_healthy(base_url, api_key, is_process_alive, timeout=None, cancel_event=None, *, admin_api_key=None):
+def _wait_server_healthy(
+    base_url, api_key, is_process_alive, timeout=None, cancel_event=None, *, admin_api_key=None, external=False
+):
     """Wait until the server at *base_url* is healthy.
 
     Args:
@@ -617,36 +530,33 @@ def _wait_server_healthy(base_url, api_key, is_process_alive, timeout=None, canc
                 f"Timed out waiting for server to become healthy at {base_url} (phase={phase}, timeout={timeout}s)"
             )
 
+    def request_timeout() -> float:
+        if deadline is None:
+            return _REQUEST_TIMEOUT
+        return max(0.001, min(_REQUEST_TIMEOUT, deadline - time.monotonic()))
+
     with requests.Session() as session:
-        session.trust_env = False
-        # flush_cache drains startup work before training callers offload.
-        phases = (
-            ("get_model_info", "health_generate", "flush_cache") if api_key else ("health_generate", "flush_cache")
-        )
+        # Only owned listeners have a local authentication contract. External
+        # gateways may use a proxy or deny anonymous requests differently.
+        if not external:
+            session.trust_env = False
+        phases = ["health_generate", "flush_cache"]
+        if api_key and not external:
+            phases.insert(0, "get_model_info")
         for phase in phases:
             token = (admin_api_key or api_key) if phase == "flush_cache" else api_key
             headers = {"Authorization": f"Bearer {token}"} if token else {}
             while True:
                 _check_deadline(phase)
-                remaining = deadline - time.monotonic() if deadline is not None else _REQUEST_TIMEOUT
                 try:
-                    response = session.get(
-                        f"{base_url}/{phase}", headers=headers, timeout=max(0.001, min(_REQUEST_TIMEOUT, remaining))
-                    )
+                    url = f"{base_url}/{phase}"
+                    response = session.get(url, headers=headers, timeout=request_timeout())
                     _check_deadline(phase)
                     if phase == "get_model_info" and response.status_code in (401, 403):
                         raise RuntimeError(f"Server at {base_url} rejected the configured API key")
                     if response.status_code == 200:
                         if phase == "get_model_info":
-                            anonymous = session.get(
-                                f"{base_url}/get_model_info",
-                                timeout=max(
-                                    0.001,
-                                    min(_REQUEST_TIMEOUT, deadline - time.monotonic())
-                                    if deadline is not None
-                                    else _REQUEST_TIMEOUT,
-                                ),
-                            )
+                            anonymous = session.get(url, timeout=request_timeout())
                             _check_deadline(phase)
                             if anonymous.status_code != 401:
                                 raise RuntimeError(f"Server at {base_url} does not enforce the configured API key")
@@ -883,7 +793,7 @@ class SGLangEngine(RayActor):
 
         api_key = expect_server_args.get("api_key")
         admin_api_key = expect_server_args.get("admin_api_key")
-        info_key = api_key or admin_api_key
+        info_key = admin_api_key or api_key
         request_kwargs = {"headers": {"Authorization": f"Bearer {info_key}"}} if info_key else {}
 
         def _get_actual_server_args():
@@ -905,6 +815,7 @@ class SGLangEngine(RayActor):
             admin_api_key=admin_api_key,
             is_process_alive=lambda: True,
             timeout=timeout,
+            external=True,
         )
         actual_server_args = _get_actual_server_args()
         _sanity_check_server_args(actual_server_args, expect_server_args)

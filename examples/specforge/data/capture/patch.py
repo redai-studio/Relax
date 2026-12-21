@@ -134,14 +134,21 @@ def write_capture_chunks(
     if not rids or not any(rid.startswith(capture_chunks.RID_PREFIX) for rid in rids):
         return
 
-    if len(aux_list) != len(layer_ids):
+    # SGLang 1.0 packs K3's TP-only captures along the feature dimension.
+    packed = isinstance(aux_list, torch.Tensor)
+    if packed:
+        if aux_list.shape != (hidden_states.shape[0], hidden_states.shape[1] * len(layer_ids)):
+            raise RuntimeError("packed DFlash capture shape disagrees with the requested layers")
+    elif len(aux_list) != len(layer_ids):
         raise RuntimeError(f"expected {len(layer_ids)} captured aux layers, got {len(aux_list)}")
 
     seq_lens = _host_lengths(forward_batch, "extend_seq_lens")
     prefix_lens = _host_lengths(forward_batch, "extend_prefix_lens")
     if not (len(rids) == len(seq_lens) == len(prefix_lens)):
         raise RuntimeError("capture batch metadata length mismatch")
-    if any(t.shape[0] != sum(seq_lens) for t in [hidden_states, *aux_list]):
+    if hidden_states.shape[0] != sum(seq_lens) or (
+        not packed and any(t.shape[0] != hidden_states.shape[0] for t in aux_list)
+    ):
         raise RuntimeError("capture metadata disagrees with hidden-state rows")
     original_lengths = getattr(forward_batch, "orig_seq_lens", None)
     if original_lengths is not None:
@@ -161,14 +168,18 @@ def write_capture_chunks(
             ):
                 row_start = offset + local_start
                 row_end = offset + local_end
-                payload = {
-                    "hidden_states": torch.cat(
+                if packed:
+                    aux = aux_list[row_start:row_end].detach().to(device="cpu", dtype=torch.bfloat16, copy=True)
+                else:
+                    aux = torch.cat(
                         [
                             tensor[row_start:row_end].detach().to(device="cpu", dtype=torch.bfloat16)
                             for tensor in aux_list
                         ],
                         dim=-1,
-                    ).unsqueeze(0),
+                    )
+                payload = {
+                    "hidden_states": aux.unsqueeze(0),
                     "target_last_hidden_states": hidden_states[row_start:row_end]
                     .detach()
                     .to(device="cpu", dtype=torch.bfloat16)
@@ -188,7 +199,7 @@ def run_scheduler_process_with_capture(*args, **kwargs):
     scheduler-process patches.
     """
     model_type = os.environ.get("RELAX_SPECFORGE_CAPTURE_MODEL_TYPE", "deepseek_v4")
-    if model_type in ("qwen3_5", "qwen3_5_moe"):
+    if model_type in ("qwen3_5", "qwen3_5_moe", "kimi_k3"):
         from examples.specforge.data.capture.dflash_patch import install as install_dflash
 
         install_dflash(model_type)

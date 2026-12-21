@@ -1,18 +1,31 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Model renderers for capture; supervision is tracked before tokenization."""
+"""Shared text preparation, tokenizer identity and supervision for capture."""
 
 from __future__ import annotations
 
 import copy
 import hashlib
-import importlib.util
 import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from examples.specforge.data.io import fingerprint
 from relax.engine.sft.dataset.sample import CanonicalMessage, CanonicalSample
+from relax.utils.data.kimi_k3 import is_kimi_k3_tokenizer
+
+
+def tokenizer_digest(tokenizer: Any, model_path: str) -> str:
+    if is_kimi_k3_tokenizer(tokenizer):
+        from relax.utils.replay.bundle import sha256_file
+
+        root = Path(model_path)
+        files = ["tokenization_kimi.py", "encoding_k3.py", "tokenizer_config.json", "tiktoken.model"]
+        if (root / "added_tokens.json").is_file():
+            files.append("added_tokens.json")
+        return fingerprint({name: sha256_file(root / name) for name in files})
+    return hashlib.sha256(tokenizer.backend_tokenizer.to_str().encode()).hexdigest()
 
 
 @dataclass
@@ -49,6 +62,13 @@ def project_loss_spans(spans: list, offsets: list) -> list[int]:
 
 
 def tokenize_rendered(rendered: RenderedSample, tokenizer: Any) -> tuple[list[int], list[int]]:
+    encoded = tokenizer(rendered.text, add_special_tokens=False, return_offsets_mapping=True)
+    return tokens_with_loss_mask(rendered, encoded["input_ids"], encoded["offset_mapping"])
+
+
+def tokens_with_loss_mask(rendered: RenderedSample, ids: list[int], offsets: list) -> tuple[list[int], list[int]]:
+    if len(ids) != len(offsets):
+        raise ValueError("tokenizer returned different numbers of token IDs and offsets")
     previous = 0
     for span in rendered.loss_spans:
         if (
@@ -59,8 +79,7 @@ def tokenize_rendered(rendered: RenderedSample, tokenizer: Any) -> tuple[list[in
         ):
             raise ValueError("loss_spans must be sorted non-overlapping character intervals within text")
         previous = span[1]
-    encoded = tokenizer(rendered.text, add_special_tokens=False, return_offsets_mapping=True)
-    return list(encoded["input_ids"]), project_loss_spans(rendered.loss_spans, encoded["offset_mapping"])
+    return list(ids), project_loss_spans(rendered.loss_spans, offsets)
 
 
 def _check_supervision(messages: list[dict]) -> None:
@@ -74,7 +93,7 @@ def _check_supervision(messages: list[dict]) -> None:
             )
 
 
-def _prepare_capture_row(row: dict) -> dict:
+def prepare_capture_row(row: dict) -> dict:
     """Adapt canonical data on a copy at the text-model boundary."""
     row = copy.deepcopy(row)
     messages = row["messages"]
@@ -131,137 +150,25 @@ def _prepare_capture_row(row: dict) -> dict:
     return row
 
 
-class DeepSeekV4Encoder:
-    """Trace reference render_message on the complete preprocessed
-    conversation.
-
-    Assistant fragments contain reasoning, answer, calls and EOS. The preceding
-    user fragment owns the assistant header and thinking scaffold, which are
-    not prediction targets. No substring search or unstable prefix differencing
-    is used.
-    """
-
-    def __init__(
-        self,
-        encoding_path: str,
-        *,
-        thinking_mode: str = "thinking",
-        drop_thinking: bool = False,
-        reasoning_effort: str = "low",
-    ) -> None:
-        path = Path(encoding_path)
-        spec = importlib.util.spec_from_file_location("_specforge_dsv4_encoding", path)
-        if spec is None or spec.loader is None:
-            raise ValueError(f"Cannot load DSv4 encoder: {path}")
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        for name in (
-            "encode_messages",
-            "render_message",
-            "merge_tool_messages",
-            "sort_tool_results_by_call_order",
-            "_drop_thinking_messages",
-            "bos_token",
-        ):
-            if not hasattr(module, name):
-                raise ValueError(f"DSv4 encoder lacks required API {name}: {path}")
-        if thinking_mode not in ("chat", "thinking") or reasoning_effort not in ("low", "high", "max"):
-            raise ValueError("Invalid DSv4 thinking mode or reasoning effort")
-        self.module = module
-        self.thinking_mode = thinking_mode
-        self.drop_thinking = drop_thinking
-        self.reasoning_effort = reasoning_effort
-        self.identity = {
-            "renderer": "deepseek-v4-encoding",
-            "path": str(path.resolve()),
-            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-            "thinking_mode": thinking_mode,
-            "drop_thinking": drop_thinking,
-            "reasoning_effort": reasoning_effort,
-        }
-
-    def prepare_messages(self, row: dict) -> list[dict]:
-        row = _prepare_capture_row(row)
-        messages = row["messages"]
-        if not messages or messages[0]["role"] not in ("system", "user", "developer"):
-            raise ValueError("A training conversation must start with system, user or developer")
-        for index, message in enumerate(messages):
-            message["_capture_source_index"] = index
-            message["learn"] = message.get("learn", message["role"] == "assistant")
-            if message.get("task") is not None or message.get("wo_eos"):
-                raise ValueError("Task prompts and unfinished wo_eos assistant turns are not supported for capture")
-            if message["role"] == "assistant":
-                content = message["content"]
-                if content.startswith("<think>") and "</think>" in content:
-                    reasoning, answer = content[len("<think>") :].split("</think>", 1)
-                    if message.get("reasoning_content") not in (None, reasoning):
-                        raise ValueError("Conflicting inline and structured reasoning_content")
-                    message["reasoning_content"], message["content"] = reasoning, answer
-                if message.get("reasoning_content") and message["learn"] and self.thinking_mode == "chat":
-                    raise ValueError("chat mode would discard supervised reasoning; use thinking mode")
-            for call in message.get("tool_calls") or []:
-                function = call["function"]
-                arguments = function.get("arguments", {})
-                if isinstance(arguments, str):
-                    parsed = json.loads(arguments)
-                else:
-                    parsed = arguments
-                if not isinstance(parsed, dict):
-                    raise ValueError("Tool arguments must be a JSON object")
-                # The reference calls json.loads; passing a dict changes DSML semantics.
-                function["arguments"] = (
-                    arguments if isinstance(arguments, str) else json.dumps(parsed, ensure_ascii=False)
-                )
-        tools = row.get("tools") or []
-        if tools:
-            if messages[0]["role"] != "system":
-                messages.insert(0, {"role": "system", "content": "", "learn": False})
-            existing = messages[0].get("tools")
-            if existing and existing != tools:
-                raise ValueError("Conflicting top-level and system-message tools")
-            messages[0]["tools"] = copy.deepcopy(tools)
-        return messages
-
-    def render(self, row: dict) -> RenderedSample:
-        messages = self.prepare_messages(row)
-        encoder = self.module
-        processed = encoder.sort_tool_results_by_call_order(encoder.merge_tool_messages(messages))
-        drop = self.drop_thinking and not any(message.get("tools") for message in processed)
-        if self.thinking_mode == "thinking" and drop:
-            original = {message.get("_capture_source_index"): message for message in processed}
-            processed = encoder._drop_thinking_messages(processed)
-            for message in processed:
-                source = original.get(message.get("_capture_source_index"), {})
-                if message.get("learn") and source.get("reasoning_content") != message.get("reasoning_content"):
-                    raise ValueError("drop_thinking would remove supervised historical reasoning")
-        chunks = [encoder.bos_token]
-        position = len(chunks[0])
-        spans = []
-        for index, message in enumerate(processed):
-            fragment = encoder.render_message(
-                index,
-                processed,
-                thinking_mode=self.thinking_mode,
-                drop_thinking=drop,
-                reasoning_effort=self.reasoning_effort,
-            )
-            if message["role"] == "assistant" and message.get("learn", True):
-                spans.append((position, position + len(fragment)))
-            chunks.append(fragment)
-            position += len(fragment)
-        text = "".join(chunks)
-        reference = encoder.encode_messages(
-            copy.deepcopy(messages),
-            thinking_mode=self.thinking_mode,
-            drop_thinking=self.drop_thinking,
-            add_default_bos_token=True,
-            reasoning_effort=self.reasoning_effort,
-        )
-        if text != reference:
-            raise ValueError(
-                "DSv4 traced rendering differs from reference encode_messages; encoder version unsupported"
-            )
-        return RenderedSample(text, merge_spans(spans))
+def prepare_chat_sample(row: dict) -> CanonicalSample:
+    row = prepare_capture_row(row)
+    # HF passes tool schemas to Jinja as a top-level variable. Canonical
+    # rows also allow them on system messages; keep both forms equivalent.
+    for message in row["messages"]:
+        if message["role"] == "system" and message.get("tools"):
+            if row.get("tools") is not None and row["tools"] != message["tools"]:
+                raise ValueError("Conflicting top-level and system-message tool schemas")
+            row["tools"] = message["tools"]
+        for call in message.get("tool_calls") or []:
+            function = call["function"]
+            # HF templates consume argument objects, unlike the DSv4 encoder.
+            if isinstance(function.get("arguments"), str):
+                function["arguments"] = json.loads(function["arguments"])
+    return CanonicalSample(
+        messages=[CanonicalMessage(**message) for message in row["messages"]],
+        metadata=row["metadata"],
+        tools=row.get("tools"),
+    )
 
 
 class HFJinjaRenderer:
@@ -276,31 +183,11 @@ class HFJinjaRenderer:
             "template_kwargs": self.template_kwargs,
         }
 
-    def _prepare_sample(self, row: dict) -> CanonicalSample:
-        row = _prepare_capture_row(row)
-        # HF passes tool schemas to Jinja as a top-level variable. Canonical
-        # rows also allow them on system messages; keep both forms equivalent.
-        for message in row["messages"]:
-            if message["role"] == "system" and message.get("tools"):
-                if row.get("tools") is not None and row["tools"] != message["tools"]:
-                    raise ValueError("Conflicting top-level and system-message tool schemas")
-                row["tools"] = message["tools"]
-            for call in message.get("tool_calls") or []:
-                function = call["function"]
-                # HF templates consume argument objects, unlike the DSv4 encoder.
-                if isinstance(function.get("arguments"), str):
-                    function["arguments"] = json.loads(function["arguments"])
-        return CanonicalSample(
-            messages=[CanonicalMessage(**message) for message in row["messages"]],
-            metadata=row["metadata"],
-            tools=row.get("tools"),
-        )
-
     def render_prompt(self, row: dict) -> str:
         from relax.engine.sft.dataset.chat_template import render_to_text
 
         return render_to_text(
-            self._prepare_sample(row),
+            prepare_chat_sample(row),
             tokenizer=self.tokenizer,
             apply_chat_template_kwargs={**self.template_kwargs, "add_generation_prompt": True},
         )
@@ -308,7 +195,7 @@ class HFJinjaRenderer:
     def render(self, row: dict) -> RenderedSample:
         from relax.engine.sft.dataset.chat_template import HAS_GENERATION_MARKER, render_to_text, render_with_loss_mask
 
-        sample = self._prepare_sample(row)
+        sample = prepare_chat_sample(row)
         # Without generation spans the SFT fallback recognizes textual role
         # delimiters. Literal delimiters in source data must not become labels.
         effective = (
@@ -345,33 +232,8 @@ class HFJinjaRenderer:
                         "use deepseek-v4-encoding for DSv4 or a template with generation spans"
                     )
         text = render_to_text(sample, tokenizer=self.tokenizer, apply_chat_template_kwargs=self.template_kwargs)
-        if HAS_GENERATION_MARKER(effective):
-            from examples.specforge.data.jinja_supervision import generation_spans
-            from relax.engine.sft.dataset.chat_template import (
-                _EMBEDDED_THINK_INDICES_KEY,
-                _prepare_chat_messages,
-                _resolve_sft_template_kwargs,
-            )
-
-            patch = _resolve_sft_template_kwargs(
-                sample, tokenizer=self.tokenizer, apply_chat_template_kwargs=self.template_kwargs
-            )
-            messages, kwargs = _prepare_chat_messages(
-                sample,
-                patch.kwargs,
-                last_turn_only=False,
-                normalize_deepseek_reasoning=_EMBEDDED_THINK_INDICES_KEY in patch.kwargs,
-            )
-            spans = generation_spans(
-                template=patch.template,
-                reference=text,
-                messages=messages,
-                learns=[message.learn for message in sample.messages],
-                tools=sample.tools,
-                template_kwargs=kwargs,
-                tokenizer=self.tokenizer,
-            )
-            return RenderedSample(text, merge_spans(spans))
+        # Reuse SFT's effective template and native HF generation mask or its
+        # message-aware fallback. Regen intersects this mask with the sampled suffix.
         ids, mask = render_with_loss_mask(
             sample, tokenizer=self.tokenizer, apply_chat_template_kwargs=self.template_kwargs
         )

@@ -7,34 +7,18 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
-import os
 import sqlite3
-import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-from examples.specforge.data.regen.config import GenerationConfig, fingerprint, serialize
+from examples.specforge.data.io import atomic_jsonl, fingerprint, serialize
+from examples.specforge.data.regen.config import GenerationConfig
 from examples.specforge.data.regen.events import generation_events, source_identity
 from examples.specforge.relax_adapter.corpus import iter_rows
 
 
 OUTPUT_LAYOUT_VERSION = 3
-
-
-def atomic_jsonl(path: Path, rows: Iterator[dict]) -> None:
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as handle:
-            temporary = Path(handle.name)
-            for row in rows:
-                handle.write(serialize(row) + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
 
 
 class RunState:
@@ -84,7 +68,13 @@ class RunState:
                 raise ValueError("Resume configuration/tokenizer/encoder differs from the original run")
             with self.db:
                 self.db.execute("INSERT OR IGNORE INTO settings VALUES ('manifest', ?)", (serialize(manifest),))
-                self.db.execute("UPDATE events SET status='pending' WHERE status='running'")
+                if manifest.get("generation", {}).get("agentspark"):
+                    # A lost session may already have executed tools. Never replay it on plain resume.
+                    self.db.execute(
+                        "UPDATE events SET status='error', error='interrupted_agent_session' WHERE status='running'"
+                    )
+                else:
+                    self.db.execute("UPDATE events SET status='pending' WHERE status='running'")
             self.run_id = fingerprint(manifest)
         except BaseException:
             self.close()
@@ -148,8 +138,15 @@ class RunState:
         try:
             with self.db:
                 ordinal = 0
-                for _, row in iter_rows(path):
-                    key, digest = source_identity(row), fingerprint(row)
+                for index, row in iter_rows(path):
+                    if config.agentspark:
+                        from examples.specforge.data.regen.agentspark import session_event
+
+                        row = session_event(row, path.name, index, self.run_id)
+                        key = row["metadata"]["specforge_regen"]["source_key"]
+                    else:
+                        key = source_identity(row)
+                    digest = fingerprint(row)
                     try:
                         self.db.execute("INSERT INTO seen VALUES (?)", (key,))
                     except sqlite3.IntegrityError as error:
@@ -160,7 +157,10 @@ class RunState:
                             raise ValueError(f"Source changed since initial run: {row['id']!r}")
                         continue
                     self.db.execute("INSERT INTO sources VALUES (?, ?)", (key, digest))
-                    for event_id, event, reason in generation_events(row, config, self.run_id):
+                    events = (
+                        [(row["id"], row, None)] if config.agentspark else generation_events(row, config, self.run_id)
+                    )
+                    for event_id, event, reason in events:
                         self.db.execute(
                             "INSERT INTO events(id, ordinal, event, status, error) VALUES (?, ?, ?, ?, ?)",
                             (event_id, ordinal, serialize(event), "skipped" if reason else "pending", reason),
@@ -205,7 +205,11 @@ class RunState:
             "SELECT id, event, result, error, attempts FROM events WHERE status=? ORDER BY ordinal", (status,)
         ):
             if field:
-                yield json.loads(result)[field]
+                value = json.loads(result)[field]
+                if isinstance(value, list):
+                    yield from value
+                else:
+                    yield value
             else:
                 source = json.loads(event)
                 yield {
@@ -228,6 +232,8 @@ class RunState:
         if report["pending"] or report["running"]:
             raise ValueError("Cannot publish an incomplete run; resume pending events first")
         manifest = json.loads(self.db.execute("SELECT value FROM settings WHERE key='manifest'").fetchone()[0])
+        if manifest.get("generation", {}).get("agentspark"):
+            report["model_requests"] = sum(1 for _ in self._rows("success", "canonical"))
         atomic_jsonl(self.output_dir / "manifest.json", iter([manifest]))
         atomic_jsonl(self.output_dir / "dataset.jsonl", self._rows("success", "canonical"))
         atomic_jsonl(self.output_dir / "errors.jsonl", self._rows("error"))

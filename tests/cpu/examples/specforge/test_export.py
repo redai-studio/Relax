@@ -10,7 +10,7 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
-from examples.specforge.training.export.bundle_dspark_v4_official import bundle
+from examples.specforge.training.dspark_v4.bundle import bundle
 
 
 @pytest.fixture

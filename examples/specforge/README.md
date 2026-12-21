@@ -1,6 +1,6 @@
-# SpecForge 离线训练：DSpark 与 Qwen DFlash
+# SpecForge 离线训练：DSpark 与 DFlash
 
-支持 DeepSeek-V4 DSpark，以及 Qwen3.5-4B、Qwen3.5-9B、Qwen3.5-35B-A3B DFlash 的
+支持 DeepSeek-V4 DSpark，以及 Qwen3.5-4B、Qwen3.5-9B、Qwen3.5-35B-A3B 和 Kimi K3 DFlash 的
 离线流程。标准化语料由 `prepare_data` 构建。独立的 SpecForge Ray Job 支持从标准化对话、已渲染数据或已有训练特征开始。
 
 ## 从标准化对话启动一个 Ray Job
@@ -38,16 +38,45 @@ capture:
 
 ## 启动入口
 
-从仓库根目录提交一个 Ray Job。先在对应 recipe 中填写各节点可见的目标模型、特征和输出目录。
+从仓库根目录提交自定义配方。先将 `RAY_JOB_ADDRESS` 设为集群的 Ray Jobs HTTP 地址，在对应 recipe 中填写各节点可见的目标模型、特征和输出目录。
 
 ```bash
-bash examples/specforge/submit.sh --config examples/specforge/configs/recipes/qwen3.5-9b-dflash-offline.yaml
+ray job submit --address "$RAY_JOB_ADDRESS" --working-dir . \
+  --runtime-env-json '{"env_vars":{"RAY_JOB_STOP_WAIT_TIME_S":"65"}}' \
+  -- python3 -m examples.specforge.train --config examples/specforge/configs/recipes/qwen3.5-9b-dflash-offline.yaml
 ```
 
-`RAY_JOB_ADDRESS` 指向集群的 Ray Jobs HTTP 地址。`submit.sh` 提交 `python -m examples.specforge.train` 并配置停止宽限期。QS 的 `stage=speculative` 通过适配器将同一入口与生成的配置一起提交。driver 按配置执行数据阶段，通过 Ray 放置每个节点的 torchrun，rank 直接调用已安装的 SpecForge。模型 JSON 位于 `configs/draft_models/`，其中的链接保留老 checkpoint 记录的真实路径。
+模型脚本会自动设置至少 65 秒的停止宽限期。QS 的 `stage=speculative` 通过适配器将同一入口与生成的配置一起提交。driver 按配置执行数据阶段，通过 Ray 放置每个节点的 torchrun，rank 直接调用已安装的 SpecForge。所有模型的 draft JSON 统一放在 `configs/draft_models/`，工作流 YAML 放在 `configs/recipes/`。
 
 训练进程日志位于 `control/logs/`，checkpoint 指针为 `<run-id>-latest`，导出位于 `artifacts/`。
-跨版本精确续训时，给 `--draft-config` 传旧实验 `control/relax_input.yaml` 记录的 `draft.config_path`，保留该文件的原始字节。新任务会将 Ray 上传包内的模型 JSON 固定在共享 run 的 `configs/` 下。
+精确续训需要保持本次训练使用的 draft 配置路径与内容不变。新任务会将 Ray 上传包内的模型 JSON 固定在共享 run 的 `configs/` 下。
+
+## Kimi K3 DFlash
+
+使用 [Kimi K3 配置](configs/recipes/kimi-k3-dflash-offline.yaml)，将 `target.model_path` 指向带有完整 tokenizer 和 Python 编码器的 K3 HF 目录。
+当前支持 K3 纯文本、单节点纯 TP 采集。请先筛选出无需图片、附件或缺失历史就能独立理解的对话。K3.1 DSA 未接入。
+
+对于已筛选的单轮数据，可用 `prepare_data --input-format alpaca --input-key query --label-key label` 标准化。
+若 `label` 是空字符串，保留该字段作为待生成的 assistant 轮次，并在 recipe 的 `specforge_workflow` 下增加以下配置。
+
+```yaml
+data_preparation:
+  source: /shared/data/kimi-canonical.jsonl
+  target_revision: checkpoint-revision
+  enable_thinking: false
+  regen:
+    server: {tp_size: 8}
+    sampling: {max_length: 4096, max_new_tokens: 512}
+```
+
+请为每个 checkpoint 设置唯一的 `target_revision`。生成时直接使用 XTML 编码的提示词 ID 和 SGLang 返回的 `output_ids`，
+只监督生成的后缀。正常结束使用 `<|end_of_msg|>`，达到长度上限时保留实际返回的 token。
+已有 token 数据可省略 `regen`，每行提供字符串 `id`、等长的 `input_ids` 与 0/1 `loss_mask`、总长度 `tokens` 和掩码之和 `supervised_tokens`。
+K3 不接受仅含 `text/loss_spans` 的输入。
+
+[Draft 配置](configs/draft_models/kimi-k3-dflash.json) 采用 [Kimi-K3-DFlash](https://huggingface.co/modal-labs/Kimi-K3-DFlash/blob/main/config.json)
+的六层滑窗结构和 16 token block。采集层编号为 `[19, 37, 54, 66, 78, 90]`，通过 SGLang 的 K3 原生接口直接传入。
+每条样本保留完整上下文，辅助特征形状为 `[1, L, 43008]`。默认从随机初始化开始训练 draft，冻结目标模型的词嵌入和输出头。
 
 ## Qwen DFlash
 
@@ -64,7 +93,7 @@ Qwen 使用 [Relax CUDA dev 镜像](../../docker/README.md#specforge-training) �
 | `qwen3.5-9b`      | `Qwen3.5-9B`      | 5          | 1, 8, 15, 22, 29  | 248070     |
 | `qwen3.5-35b-a3b` | `Qwen3.5-35B-A3B` | 8          | 1, 10, 19, 28, 37 | 248070     |
 
-每个模型都有 `configs/<DFLASH_MODEL>-dflash.json` 和对应的
+每个模型都有 `configs/draft_models/<DFLASH_MODEL>-dflash.json` 和对应的
 `examples/specforge/configs/recipes/<DFLASH_MODEL>-dflash-offline.yaml`。采集层与 mask 从 JSON 读取；Qwen3.5
 的训练 embedding key 是 `model.language_model.embed_tokens.weight`，
 head 均为 `lm_head.weight`。配置会校验 target 文本
@@ -91,24 +120,24 @@ DFlash 全 attention 保留完整 prompt、轮次间隔和原始位置。复用�
 切换 target 模型时可以复用 canonical 对话语料，但必须重新 tokenize 并采集
 target 特征，使用新的实验目录；不同 target 的 draft checkpoint 不能作为完整续训点。
 
-在训练节点先检查现有包可以导入，再提交 Ray 任务。以下脚本默认 8 卡、每节点 8 进程，
+在训练节点先检查现有包可以导入。设置 `RAY_JOB_ADDRESS` 后提交 Ray 任务。以下脚本默认 8 卡、每节点 8 进程，
 通过 `DRAFT_GPUS` / `DFLASH_GPUS_PER_NODE` 修改；这些是示例参数，需匹配实际资源。
 
 ```bash
 python -c 'import specforge.data.preprocessing; import specforge.modeling.auto'
-export RAY_JOB_ADDRESS=<Ray-Jobs-HTTP-地址>
-bash scripts/training/dflash/run-qwen3.5-4b-dflash-offline.sh
+export MODEL_DIR=/shared/models DATA_DIR=/shared/features SAVE_DIR=/shared/checkpoints
+bash examples/specforge/scripts/run-qwen3.5-4b-dflash-offline.sh
 ```
 
-各模型的便捷脚本复用同一提交器，训练参数集中在对应 YAML。
+每个型号都有独立的启动脚本，脚本中直接指定对应的 YAML 和模型目录，并提交 Ray Job。
 
-| 模型            | 启动脚本                                                        |
-| --------------- | --------------------------------------------------------------- |
-| Qwen3.5-4B      | `scripts/training/dflash/run-qwen3.5-4b-dflash-offline.sh`      |
-| Qwen3.5-9B      | `scripts/training/dflash/run-qwen3.5-9b-dflash-offline.sh`      |
-| Qwen3.5-35B-A3B | `scripts/training/dflash/run-qwen3.5-35b-a3b-dflash-offline.sh` |
+| 模型            | 启动脚本                                                           |
+| --------------- | ------------------------------------------------------------------ |
+| Qwen3.5-4B      | `examples/specforge/scripts/run-qwen3.5-4b-dflash-offline.sh`      |
+| Qwen3.5-9B      | `examples/specforge/scripts/run-qwen3.5-9b-dflash-offline.sh`      |
+| Qwen3.5-35B-A3B | `examples/specforge/scripts/run-qwen3.5-35b-a3b-dflash-offline.sh` |
 
-通用脚本 `run-qwen-dflash-offline.sh` 使用 `DFLASH_MODEL` 选择预设，默认 Qwen3.5-4B。
+也可以用通用入口 `run-qwen-dflash-offline.sh`，它根据 `DFLASH_MODEL` 调用上表中的脚本，默认选择 Qwen3.5-4B。
 `MODEL_DIR`、`DATA_DIR`、`SAVE_DIR` 指向共享路径。脚本读取 `$MODEL_DIR/<模型名>` 和 `$DATA_DIR/<预设>/data`，在 `$SAVE_DIR/$EXP_NAME` 保存 checkpoint。设置 `RAY_NO_WAIT=1` 可异步提交，训练日志在 `control/logs/`，QS 可通过配置的 JSONL 跟踪 loss 等指标。
 
 - **首次训练**：`draft.init=random`，跳过 DSpark 的 target-copy initializer；
@@ -139,7 +168,7 @@ bash scripts/training/dflash/run-qwen3.5-4b-dflash-offline.sh
 ```bash
 MODEL_DIR=/shared/models HIDDEN_STATES_PATH=/shared/features \
 EXP_DIR=/shared/experiments/dspark RESUME_FROM="" DRAFT_INIT=from_target \
-bash scripts/training/dspark/run-deepseek-v4-dspark-offline.sh
+bash examples/specforge/scripts/run-deepseek-v4-dspark-offline.sh
 ```
 
 示例从 `$MODEL_DIR/DeepSeek-V4-Flash-0731` 加载目标模型，从 `$HIDDEN_STATES_PATH/data` 读取特征。
@@ -154,7 +183,7 @@ bash scripts/training/dspark/run-deepseek-v4-dspark-offline.sh
 
 ```bash
 DSPARK_CONFIG=<修改后的offline.yaml> \
-bash scripts/training/dspark/run-deepseek-v4-dspark-offline.sh
+bash examples/specforge/scripts/run-deepseek-v4-dspark-offline.sh
 ```
 
 训练阶段按 `topology.nnodes × nproc_per_node` 申请 GPU，Ray 为每个节点放置一个独占所需 GPU 的 launcher。主节点负责 rendezvous 和初始化，所有节点完成训练后仅导出一次。
@@ -165,7 +194,11 @@ bash scripts/training/dspark/run-deepseek-v4-dspark-offline.sh
 转换为 `CanonicalSample` 的 JSONL 表示（`messages`、`tools`、`metadata`，另保留样本 `id`）。
 字段以 `relax/engine/sft/dataset/sample.py` 为准，包含工具调用、关联 ID、reasoning 和
 逐消息 `learn`；元数据沿用 SFT 的 `source_dataset`、`row_index` 规则。
-准备阶段不加载模型 tokenizer。重生成阶段使用目标模型对应的 Jinja 模板或 DSv4 编码器。
+准备阶段不加载模型 tokenizer。每个重生成事件只监督一次新回答，各模型的对齐方式如下。
+
+- Qwen 复用 Relax SFT 的 Jinja 模板和 token 掩码，只保留与生成后缀重叠的区间。模板在 EOS 后附加的换行不参与训练。
+- DeepSeek V4 使用快照中的 `encoding/encoding_dsv4.py` 编码和解析 DSML。完整回合重新编码后必须与提示词和生成文本的拼接一致，才监督包含 EOS 的生成后缀。
+- Kimi K3 使用原生 XTML token ID，直接拼接输入与输出，并将输入掩码置零。
 
 ```bash
 python -m examples.specforge.prepare_data \
@@ -190,8 +223,8 @@ Relax 扩展的 `tool_call` 将 content 中的 JSON `name/arguments` 转为 assi
 `function_call` 在 Relax 中是允许普通文本的独立角色，不能当成 `tool_call` JSON 解析；
 其内容在 prepare 保持原样，capture 为模型将这个 assistant 类角色映射为 assistant。
 标准 OpenAI assistant 工具调用允许省略 content 或使用 null；旧 OpenAI 的 assistant
-`function_call` 字段和 `function` 结果角色也由共享 SFT 入口转换。
-OpenAI 消息的整数 `weight: 0/1` 映射为不监督/监督；与非 null 的显式 `learn` 冲突时
+`function_call` 字段和 `function` 结果角色由 SpecForge 在调用共享 SFT 入口前转换。
+SpecForge 将 OpenAI 消息的整数 `weight: 0/1` 映射为不监督/监督；与非 null 的显式 `learn` 冲突时
 报错。`learn: null`（包括 Parquet 为缺失字段补出的 null）按角色默认值处理。
 assistant 的 `refusal` 字段和 refusal content part 转为普通文本；同时存在且内容不同的
 非空 `content` 与 `refusal` 会报错，避免丢失正文。
@@ -213,17 +246,19 @@ prepare 保留原始调用 ID、参数的字符串/对象形式、文本块列�
 重复执行会重新生成输出；转换失败时保留已有文件。
 不再提供 `--dataset`、预设下载器或按数据集名称分流，所有数据都经过同一个转换入口。
 
-QS raw 任务先执行 `prepare_data`，再把规范 JSONL 交给同一个示例 driver。重生成后按字符区间 `loss_spans` 对齐监督 token，并校验 token 数、上下文长度和连续监督区间。详见[中文指南](../../docs/zh/guide/specforge-regeneration.md)和[英文指南](../../docs/en/guide/specforge-regeneration.md)。
+QS raw 任务先执行 `prepare_data`，再把规范 JSONL 交给同一个示例 driver。重生成后使用字符区间 `loss_spans` 或 Kimi K3 的原生 `loss_mask` 对齐监督 token，并校验 token 数、上下文长度和连续监督区间。详见[中文指南](../../docs/zh/guide/specforge-regeneration.md)和[英文指南](../../docs/en/guide/specforge-regeneration.md)。
 
 ## 模块与职责
 
 | 示例文件                               | 职责                                                                                   |
 | -------------------------------------- | -------------------------------------------------------------------------------------- |
 | `train.py`、`config.py`、`workflow.py` | 解析配置、连接 Ray、选择阶段并管理运行目录锁及停止信号                                 |
-| `prepare_data.py`、`data/`             | 标准化语料、重生成回答、采集 hidden states，校验并原子发布训练特征                     |
+| `prepare_data.py`、`data/pipeline.py`  | 标准化语料，编排可选的重生成及特征采集                                                 |
+| `data/capture/feature_store.py`        | 校验、复用和原子发布训练特征                                                           |
+| `data/regen/`                          | 构造生成事件，管理请求、重试与生成账本                                                 |
 | `relax_adapter/`                       | 对接 Relax SFT 与 SGLang 引擎，管理各阶段的 Ray 放置和回收                             |
 | `training/`                            | 初始化 draft，生成各节点的训练配置，通过 torchrun 启动 SpecForge rank，导出 checkpoint |
-| `training/export/`                     | DeepSeek-V4 官方权重初始化、格式转换和 bundle                                          |
+| `training/dspark_v4/`                  | DeepSeek-V4 官方权重初始化、格式转换和 bundle                                          |
 
 在 Relax CUDA dev 镜像中，从仓库根目录运行离线训练的 CPU 测试。
 

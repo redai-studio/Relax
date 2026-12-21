@@ -214,6 +214,89 @@ def test_dflash_schema_loads_qwen35_target_embeddings_without_cli(offline_recipe
     torch.testing.assert_close(loaded.lm_head.weight, head, rtol=0, atol=0)
 
 
+def test_dflash_kimi_k3_warm_start_loads_archived_draft_and_frozen_target(offline_recipe, tmp_path, monkeypatch):
+    pytest.importorskip("specforge.application")
+    import torch
+    from safetensors.torch import save_file
+    from specforge.application import resolve_run
+    from specforge.config import Config
+    from specforge.modeling.auto import AutoDraftModel
+    from specforge.training.assembly import build_model_bundle
+    from transformers import Qwen3Config
+
+    monkeypatch.setenv("SPECFORGE_DEVICE", "cpu")
+    raw = offline_recipe("kimi-k3-dflash")
+    raw["target"].pop("embedding_key", None)
+    raw["target"].pop("lm_head_key", None)
+    target = Path(raw["target"]["model_path"])
+    target.mkdir()
+    text = {"model_type": "kimi_linear", "num_hidden_layers": 93, "vocab_size": 32, "hidden_size": 8}
+    (target / "config.json").write_text(json.dumps({"model_type": "kimi_k3", "text_config": text}))
+    # Both frozen tensors live in the same shard in the Kimi-K3 HF weight index.
+    embedding = torch.arange(256, dtype=torch.bfloat16).reshape(32, 8)
+    weights = {"language_model.model.embed_tokens.weight": embedding, "language_model.lm_head.weight": -embedding}
+    save_file(weights, target / "shard.safetensors")
+    (target / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(weights, "shard.safetensors")})
+    )
+
+    # Keep the released layer layout, but shrink the tensors for CPU. The
+    # original modal-labs/Kimi-K3-DFlash archive has only a nested block_size.
+    draft = json.loads(Path(raw["draft"].pop("config_path")).read_text())
+    draft.update(
+        hidden_size=8,
+        intermediate_size=16,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=4,
+        vocab_size=32,
+        bos_token_id=1,
+        eos_token_id=2,
+        pad_token_id=0,
+    )
+    draft["dflash_config"]["mask_token_id"] = 31
+    checkpoint = tmp_path / "warm"
+    checkpoint.mkdir()
+    original = AutoDraftModel.from_config(Qwen3Config.from_dict(draft), torch_dtype=torch.bfloat16)
+    save_file(original.state_dict(), checkpoint / "model.safetensors")
+    del draft["block_size"]
+    archived = json.dumps(draft).encode()
+    (checkpoint / "config.json").write_bytes(archived)
+    raw["draft"]["checkpoint_path"] = str(checkpoint)
+    raw["training"]["attention_backend"] = "sdpa"
+    del raw["capture"]["aux_layer_ids"]
+
+    resolved = resolve_workflow_config(raw)
+    workflow = SpecforgeWorkflowConfig.model_validate(resolved)
+    recipe = Config.model_validate(OfflineConfigBuilder(workflow).build())
+    bundle = build_model_bundle(recipe, algorithm=resolve_run(recipe).algorithm)
+    assert (checkpoint / "config.json").read_bytes() == archived
+    assert bundle.capture_layers == workflow.capture.aux_layer_ids == [19, 37, 54, 66, 78, 90]
+    assert bundle.model.block_size == 16
+    torch.testing.assert_close(bundle.draft_model.state_dict(), original.state_dict(), rtol=0, atol=0)
+    torch.testing.assert_close(bundle.model.embed_tokens.weight, embedding, rtol=0, atol=0)
+    torch.testing.assert_close(bundle.model.lm_head.weight, -embedding, rtol=0, atol=0)
+    assert not bundle.model.embed_tokens.weight.requires_grad and not bundle.model.lm_head.weight.requires_grad
+
+
+def test_dflash_kimi_k3_rejects_dsa_and_wrong_checkpoint_keys(offline_recipe):
+    raw = offline_recipe("kimi-k3-dflash")
+    target = Path(raw["target"]["model_path"])
+    target.mkdir()
+    text = {"model_type": "kimi_linear", "num_hidden_layers": 93, "vocab_size": 163840, "hidden_size": 7168}
+    config = {"model_type": "kimi_k3", "text_config": text}
+    (target / "config.json").write_text(json.dumps(config))
+    resolve_workflow_config(raw)
+    raw["target"]["lm_head_key"] = "lm_head.weight"
+    with pytest.raises(ValueError, match="lm_head_key"):
+        resolve_workflow_config(raw)
+    raw["target"]["lm_head_key"] = "language_model.lm_head.weight"
+    text["dsa_config"] = {"index_topk": 2048}
+    (target / "config.json").write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="DSA"):
+        resolve_workflow_config(raw)
+
+
 @pytest.mark.parametrize(
     ("single_file", "batch_size", "epochs", "accumulation", "expected"),
     [(False, 2, 3, 4, 2), (True, 1, 3, 2, 1), (True, 2, 1, 1, None)],

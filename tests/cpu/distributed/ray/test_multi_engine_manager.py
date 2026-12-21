@@ -499,6 +499,7 @@ def test_multi_engine_manager_shutdown_shares_deadline_including_submission(_pat
     assert _patch_ray.killed == engines
     assert manager.all_engines == [None] * 4
     assert manager._engine_placements == {}
+    manager.shutdown()
     assert manager._engine_addr_and_ports == {}
 
 
@@ -545,8 +546,9 @@ def test_multi_engine_manager_shutdown_returns_errors_after_attempting_all_clean
     assert waited == (engines[1:] if stage == "submission" else engines)
     assert removed == ["pg-0", "pg-1"]
     assert manager.all_engines == [None, None]
-    assert manager._engine_placements == manager._engine_addr_and_ports == {}
+    assert manager._engine_placements == {}
     manager.shutdown()
+    assert manager._engine_addr_and_ports == {}
     assert killed == engines
     assert removed == ["pg-0", "pg-1"]
 

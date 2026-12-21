@@ -7,7 +7,8 @@ from __future__ import annotations
 import copy
 from collections.abc import Iterator
 
-from examples.specforge.data.regen.config import GenerationConfig, fingerprint
+from examples.specforge.data.io import fingerprint
+from examples.specforge.data.regen.config import GenerationConfig
 from examples.specforge.relax_adapter.corpus import validate_canonical_row
 
 

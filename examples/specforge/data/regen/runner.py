@@ -9,6 +9,7 @@ import math
 import os
 import random
 import time
+from functools import partial
 from pathlib import Path
 
 import httpx
@@ -63,7 +64,7 @@ async def regenerate(
     if retry_errors and not resume:
         raise ValueError("retry_errors requires resume")
     if not input_path.is_file() or input_path.suffix != ".jsonl":
-        raise ValueError("Input must be canonical JSONL from examples.specforge.prepare_data")
+        raise ValueError("Input must be a prepared JSONL file")
     output_dir = output_dir if output_dir is not None else input_path.parent
     if any((output_dir / name).resolve() in input_path.resolve().parents for name in ("regen_state", "state")):
         raise ValueError("Input must be outside the regeneration state directory")
@@ -121,16 +122,104 @@ async def regenerate(
             failed_urls: set[str] = set()
             failure_limit = max(2, concurrency) * max_attempts
 
+            async def generate(
+                replica: int, event_id: str, turn_id: str, input_ids: list[int], limit: int | None = None
+            ) -> dict | None:
+                nonlocal consecutive_failures
+                payload = {
+                    "input_ids": input_ids,
+                    "sampling_params": {
+                        **config.sampling_params(turn_id, prompt_tokens=len(input_ids)),
+                        "stop_token_ids": [adapter.eos_id],
+                    },
+                    "stream": False,
+                }
+                if limit is not None:
+                    params = payload["sampling_params"]
+                    params["max_new_tokens"] = min(params["max_new_tokens"], limit)
+                for attempt in range(max_attempts):
+                    target = (replica + attempt) % len(server.urls)
+                    url = server.urls[target]
+                    await state.attempted(event_id)
+                    try:
+                        async with slots[target]:
+                            started = time.monotonic()
+                            stats["attempts"] += 1
+                            response = await client.post(url + "/generate", json=payload)
+                            response.raise_for_status()
+                            body = response.json()
+                        consecutive_failures = 0
+                        failed_urls.clear()
+                        if attempt:
+                            stats["recovered"] += 1
+                            logger.info(
+                                f"Generation request recovered: event_id={event_id} url={url} "
+                                f"attempt={attempt + 1}/{max_attempts} "
+                                f"elapsed_seconds={time.monotonic() - started:.3f}"
+                            )
+                        return body
+                    except (httpx.TransportError, httpx.HTTPStatusError) as error:
+                        stats["failures"] += 1
+                        retryable = (
+                            not isinstance(error, httpx.HTTPStatusError)
+                            or error.response.status_code in (408, 409, 425, 429)
+                            or error.response.status_code >= 500
+                        )
+                        logger.warning(
+                            f"Generation request failed: event_id={event_id} url={url} "
+                            f"attempt={attempt + 1}/{max_attempts} prompt_tokens={len(input_ids)} "
+                            f"elapsed_seconds={time.monotonic() - started:.3f} "
+                            f"retryable={retryable} causes={_exception_chain(error)}"
+                        )
+                        if not retryable:
+                            consecutive_failures = 0
+                            failed_urls.clear()
+                            raise ValueError(
+                                f"Target rejected generation ({error.response.status_code}): "
+                                f"{error.response.text[:1000]}"
+                            ) from error
+                        consecutive_failures += 1
+                        failed_urls.add(url)
+                        await server.check_health()
+                        if consecutive_failures >= failure_limit and len(failed_urls) == len(server.urls):
+                            raise GenerationServerError(
+                                f"Target pool unavailable after {consecutive_failures} consecutive request "
+                                f"failures across all replicas; set data_preparation.resume=true to continue"
+                            ) from error
+                        if attempt + 1 == max_attempts:
+                            if config.agentspark:
+                                raise GenerationServerError("AgentSpark target generation failed") from error
+                            # Keep this event resumable without blocking unrelated rows.
+                            # claim() selects only pending rows, so it is not retried
+                            # forever in this run. No incomplete export is published.
+                            await state.finish(
+                                event_id,
+                                "running",
+                                error=f"requests_exhausted: url={url} causes={_exception_chain(error)}",
+                            )
+                            stats["deferred"] += 1
+                            logger.error(
+                                f"Generation request deferred until resume: event_id={event_id} "
+                                f"url={url} attempts={max_attempts}"
+                            )
+                            return None
+                        await asyncio.sleep(min(2**attempt, 30) + random.uniform(0, 0.5))
+
             async def worker(replica: int) -> None:
-                nonlocal last_progress, consecutive_failures
+                nonlocal last_progress
                 while claimed := await state.claim():
                     # Locally rejected rows perform no HTTP await. Yield between
                     # rows so cancellation and the engine monitor still run.
                     await asyncio.sleep(0)
                     event_id, event = claimed
                     body = None
-                    received_response = False
                     try:
+                        if config.agentspark:
+                            from examples.specforge.data.regen.agentspark import run_session
+
+                            result = await run_session(adapter, event, partial(generate, replica, event_id))
+                            await state.finish(event_id, "success", result=result)
+                            continue
                         processing_started = time.monotonic()
                         event = adapter.prepare_event(event)
                         prompt, input_ids = adapter.prompt(event)
@@ -140,81 +229,8 @@ async def regenerate(
                                 f"Slow generation preparation: event_id={event_id} "
                                 f"elapsed_seconds={preparation_seconds:.3f}"
                             )
-                        payload = {
-                            "input_ids": input_ids,
-                            "sampling_params": {
-                                **config.sampling_params(event_id, prompt_tokens=len(input_ids)),
-                                "stop_token_ids": [adapter.eos_id],
-                            },
-                            "stream": False,
-                        }
-                        for attempt in range(max_attempts):
-                            target = (replica + attempt) % len(server.urls)
-                            url = server.urls[target]
-                            await state.attempted(event_id)
-                            try:
-                                async with slots[target]:
-                                    started = time.monotonic()
-                                    stats["attempts"] += 1
-                                    response = await client.post(url + "/generate", json=payload)
-                                    response.raise_for_status()
-                                    body = response.json()
-                                    received_response = True
-                                consecutive_failures = 0
-                                failed_urls.clear()
-                                if attempt:
-                                    stats["recovered"] += 1
-                                    logger.info(
-                                        f"Generation request recovered: event_id={event_id} url={url} "
-                                        f"attempt={attempt + 1}/{max_attempts} "
-                                        f"elapsed_seconds={time.monotonic() - started:.3f}"
-                                    )
-                                break
-                            except (httpx.TransportError, httpx.HTTPStatusError) as error:
-                                stats["failures"] += 1
-                                retryable = (
-                                    not isinstance(error, httpx.HTTPStatusError)
-                                    or error.response.status_code in (408, 409, 425, 429)
-                                    or error.response.status_code >= 500
-                                )
-                                logger.warning(
-                                    f"Generation request failed: event_id={event_id} url={url} "
-                                    f"attempt={attempt + 1}/{max_attempts} prompt_tokens={len(input_ids)} "
-                                    f"elapsed_seconds={time.monotonic() - started:.3f} "
-                                    f"retryable={retryable} causes={_exception_chain(error)}"
-                                )
-                                if not retryable:
-                                    consecutive_failures = 0
-                                    failed_urls.clear()
-                                    raise ValueError(
-                                        f"Target rejected generation ({error.response.status_code}): "
-                                        f"{error.response.text[:1000]}"
-                                    ) from error
-                                consecutive_failures += 1
-                                failed_urls.add(url)
-                                await server.check_health()
-                                if consecutive_failures >= failure_limit and len(failed_urls) == len(server.urls):
-                                    raise GenerationServerError(
-                                        f"Target pool unavailable after {consecutive_failures} consecutive request "
-                                        f"failures across all replicas; set data_preparation.resume=true to continue"
-                                    ) from error
-                                if attempt + 1 == max_attempts:
-                                    # Keep this event resumable without blocking unrelated rows.
-                                    # claim() selects only pending rows, so it is not retried
-                                    # forever in this run. No incomplete export is published.
-                                    await state.finish(
-                                        event_id,
-                                        "running",
-                                        error=f"requests_exhausted: url={url} causes={_exception_chain(error)}",
-                                    )
-                                    stats["deferred"] += 1
-                                    logger.error(
-                                        f"Generation request deferred until resume: event_id={event_id} "
-                                        f"url={url} attempts={max_attempts}"
-                                    )
-                                    break
-                                await asyncio.sleep(min(2**attempt, 30) + random.uniform(0, 0.5))
-                        if received_response:
+                        body = await generate(replica, event_id, event_id, input_ids)
+                        if body is not None:
                             processing_started = time.monotonic()
                             canonical, rendered = adapter.complete(event, prompt, input_ids, body)
                             processing_seconds = time.monotonic() - processing_started

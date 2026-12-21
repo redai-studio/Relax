@@ -25,8 +25,12 @@ data_preparation:
 
 Set `target_revision` to the model revision you are using. Keep the recipe’s `capture.aux_layer_ids` and size `capture.tp_size` and `capture.num_replicas` for the target and available GPUs. Set `regen.concurrency` to at least the number of regeneration replicas. Each capture replica runs tensor parallelism on one node. Set the training GPU count with topology.nnodes and topology.nproc_per_node.
 
+Set `RAY_JOB_ADDRESS` to the Ray Jobs HTTP address and submit from the repository root.
+
 ```bash
-bash examples/specforge/submit.sh --config /shared/config/offline.yaml
+ray job submit --address "$RAY_JOB_ADDRESS" --working-dir . \
+  --runtime-env-json '{"env_vars":{"RAY_JOB_STOP_WAIT_TIME_S":"65"}}' \
+  -- python3 -m examples.specforge.train --config /shared/config/offline.yaml
 ```
 
 ## Use existing artifacts or resume

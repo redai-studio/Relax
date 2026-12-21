@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Validate DSpark V4 / Qwen DFlash, workflow compatibility and script
+"""Validate DSpark V4 and DFlash workflow compatibility and script
 overrides."""
 
 from __future__ import annotations
@@ -21,6 +21,8 @@ def load_draft_config(path: str) -> dict[str, Any]:
     with open(path) as stream:
         config = json.load(stream)
     validate_draft_config(config)
+    if "block_size" not in config:
+        config["block_size"] = config["dflash_config"]["block_size"]
     return config
 
 
@@ -58,7 +60,6 @@ def validate_dflash_config(config: dict[str, Any]) -> None:
         raise ValueError("DFlash requires DFlashDraftModel with model_type=qwen3")
     for key, minimum in (
         ("num_hidden_layers", 1),
-        ("block_size", 2),
         ("hidden_size", 1),
         ("intermediate_size", 1),
         ("vocab_size", 1),
@@ -99,16 +100,39 @@ def validate_dflash_config(config: dict[str, Any]) -> None:
     mask = method.get("mask_token_id")
     if type(mask) is not int or not 0 <= mask < config["vocab_size"]:
         raise ValueError("DFlash config must define a valid dflash_config.mask_token_id")
-    if method.get("block_size", config["block_size"]) != config["block_size"]:
+    block_size = config.get("block_size", method.get("block_size"))
+    if type(block_size) is not int or block_size < 2:
+        raise ValueError("DFlash block_size must be an integer >= 2")
+    nested = method.get("block_size", block_size)
+    if type(nested) is not int or nested != block_size:
         raise ValueError("DFlash top-level and nested block_size must agree")
+
+
+def dflash_target_keys(model_type: str | None) -> dict[str, str]:
+    """Frozen text weights in each supported target checkpoint layout."""
+    if model_type in ("qwen3_5", "qwen3_5_moe"):
+        return {"embedding_key": "model.language_model.embed_tokens.weight", "lm_head_key": "lm_head.weight"}
+    if model_type == "kimi_k3":
+        return {
+            "embedding_key": "language_model.model.embed_tokens.weight",
+            "lm_head_key": "language_model.lm_head.weight",
+        }
+    raise ValueError(f"offline DFlash supports Qwen3.5 dense/MoE and Kimi-K3 text capture only, got {model_type!r}")
 
 
 def validate_dflash_target(draft: dict[str, Any], target: dict[str, Any]) -> None:
     """Check text dimensions without loading target or draft weights."""
     validate_dflash_config(draft)
-    if target.get("model_type") not in ("qwen3_5", "qwen3_5_moe"):
-        raise ValueError("offline DFlash supports Qwen3.5 dense/MoE text capture only")
+    model_type = target.get("model_type")
+    dflash_target_keys(model_type)
     text = target.get("text_config") or target
+    if model_type == "kimi_k3":
+        if not isinstance(text, dict) or text.get("model_type") != "kimi_linear":
+            raise ValueError("Kimi-K3 DFlash requires text_config.model_type=kimi_linear")
+        if text.get("dsa_config") is not None or target.get("dsa_config") is not None:
+            raise ValueError("Kimi-K3.1 DSA is not supported for offline DFlash")
+        if target.get("tie_word_embeddings") or text.get("tie_word_embeddings"):
+            raise ValueError("Kimi-K3 DFlash requires tie_word_embeddings=false")
     for draft_key, target_key in (
         ("hidden_size", "hidden_size"),
         ("vocab_size", "vocab_size"),
@@ -168,9 +192,9 @@ def validate_draft_compatibility(config: SpecforgeWorkflowConfig) -> None:
         with open(os.path.join(config.target.model_path, "config.json")) as stream:
             target = json.load(stream)
         validate_dflash_target(draft_config, target)
-        embedding_key = "model.language_model.embed_tokens.weight"
-        if config.target.embedding_key != embedding_key or config.target.lm_head_key != "lm_head.weight":
-            raise ValueError(f"DFlash target requires embedding_key={embedding_key} and lm_head_key=lm_head.weight")
+        for key, expected in dflash_target_keys(target["model_type"]).items():
+            if getattr(config.target, key) != expected:
+                raise ValueError(f"DFlash target requires {key}={expected}")
         mask = draft_config["dflash_config"]["mask_token_id"]
         if config.target.mask_token_id not in (None, mask):
             raise ValueError("target.mask_token_id must match the DFlash draft config")
@@ -231,10 +255,10 @@ def _validate_draft_matches_target(draft_config: dict[str, Any], target_model_pa
 
 
 def resolve_draft_config(source: str, output_dir: str, overrides: Mapping[str, int]) -> str:
-    """Reuse the source without overrides; otherwise publish an immutable JSON.
+    """Reuse compatible sources or publish an immutable JSON for SpecForge.
 
-    Exact resume compares both the path and the raw bytes of this file. Keep
-    legacy source paths unchanged and reuse the same snapshot on resubmission.
+    Exact resume compares both the path and the raw bytes of this file. Reuse
+    the same snapshot on resubmission.
     """
     source_path = Path(source).expanduser().resolve()
     with source_path.open() as stream:
@@ -244,6 +268,10 @@ def resolve_draft_config(source: str, output_dir: str, overrides: Mapping[str, i
     is_dflash = config.get("architectures") == ["DFlashDraftModel"]
     if is_dflash:
         validate_dflash_config(config)
+        # Released Kimi-K3 drafts carry only the nested value. SpecForge
+        # reads config.block_size even for a weights-only warm start.
+        if "block_size" not in config:
+            overrides = {"block_size": config["dflash_config"]["block_size"], **overrides}
     width_key = "intermediate_size" if is_dflash else "moe_intermediate_size"
     unknown = set(overrides) - {"num_hidden_layers", "block_size", width_key}
     if unknown:

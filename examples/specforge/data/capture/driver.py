@@ -83,16 +83,18 @@ def capture_features(
         mem_fraction_static=options.mem_fraction_static,
         moe_runner_backend="marlin" if algorithm == "dspark" else "auto",
     )
+    overrides = capture_engine_options(max_length, options.batch_size, options.prefill_tokens, algorithm=algorithm)
+    if model_type == "kimi_k3":
+        # Requests carry complete XTML token IDs. Keep the native K3 wrapper
+        # for checkpoint loading, but bypass media processing and detokenization.
+        overrides.update(enable_multimodal=False, skip_tokenizer_init=True)
     pool = TargetEnginePool(
         config.target.model_path,
         config.draft.seed,
         server,
         len(shards) * options.batch_size,
         threading.Event(),
-        overrides={
-            **capture_engine_options(max_length, options.batch_size, options.prefill_tokens, algorithm=algorithm),
-            "watchdog_timeout": 3600,
-        },
+        overrides={**overrides, "watchdog_timeout": 3600},
         scheduler_entrypoint=run_scheduler_process_with_capture,
         env_vars={
             "RELAX_DSPARK_CAPTURE_DIR": str(inflight),

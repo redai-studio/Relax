@@ -1,0 +1,48 @@
+# Replace paths with shared absolute paths before submitting.
+# Draft from modal-labs/Kimi-K3-DFlash (f31c747), with block_size also at the top level for SpecForge.
+specforge_workflow:
+  mode: offline
+  run:
+    id: kimi-k3-dflash-offline
+    output_dir: ./outputs/kimi-k3-dflash-offline
+    stages: [train, export]
+  topology:
+    nnodes: 1
+    nproc_per_node: 8
+  target:
+    model_path: ./models/Kimi-K3
+    embedding_key: language_model.model.embed_tokens.weight
+    lm_head_key: language_model.lm_head.weight
+  draft:
+    algorithm: dflash
+    init: random
+    config_path: examples/specforge/configs/draft_models/kimi-k3-dflash.json
+    seed: 42
+    # checkpoint_path: ./models/Kimi-K3-DFlash
+  data:
+    hidden_states_path: ./features/kimi-k3/data
+    is_preformatted: true
+    max_length: 4096
+    chat_template: kimi-k3-thinking
+  training:
+    num_epochs: 1
+    batch_size: 1
+    num_anchors: 512
+    accumulation_steps: 4
+    learning_rate: 1.0e-4
+    max_grad_norm: 1.0
+    lr_warmup_ratio: 0.03
+    save_interval: 100
+    log_interval: 1
+    max_checkpoints: 2
+    dataloader_num_workers: 2
+    fsdp_sharding: FULL_SHARD
+    fsdp_no_sync_grad_accum: false
+    optimizer_cpu_offload: false
+    attention_backend: flex_attention
+    # resume_from: ./outputs/kimi-k3-dflash-offline/kimi-k3-dflash-offline-latest
+  capture:
+    aux_layer_ids: [19, 37, 54, 66, 78, 90]
+    context_length: 4104
+  export:
+    format: hf

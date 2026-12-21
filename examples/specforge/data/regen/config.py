@@ -4,19 +4,10 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import math
 from dataclasses import asdict, dataclass
-from typing import Any
 
-
-def serialize(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
-
-
-def fingerprint(value: Any) -> str:
-    return hashlib.sha256(serialize(value).encode()).hexdigest()
+from examples.specforge.config import AgentSparkConfig
 
 
 @dataclass(frozen=True)
@@ -35,9 +26,12 @@ class GenerationConfig:
     max_new_tokens: int | None = 32768
     max_length: int | None = None
     seed: int = 42
+    agentspark: AgentSparkConfig | None = None
 
     def __post_init__(self) -> None:
-        if self.profile not in ("qwen-dflash", "deepseek-v4-dspark"):
+        if self.agentspark is not None and (self.profile != "kimi-k3-dflash" or self.drop_history_reasoning):
+            raise ValueError("AgentSpark requires kimi-k3-dflash with preserved history")
+        if self.profile not in ("qwen-dflash", "kimi-k3-dflash", "deepseek-v4-dspark"):
             raise ValueError("Unknown generation profile")
         if not self.target_model_path.strip() or not self.model_revision.strip():
             raise ValueError("target_model_path and model_revision must be nonempty")
@@ -72,7 +66,11 @@ class GenerationConfig:
         return (self.history_reasoning or ("drop" if self.profile == "qwen-dflash" else "preserve")) == "drop"
 
     def identity(self) -> dict:
-        return {**asdict(self), "history_reasoning": "drop" if self.drop_history_reasoning else "preserve"}
+        settings = {**asdict(self), "history_reasoning": "drop" if self.drop_history_reasoning else "preserve"}
+        settings.pop("agentspark")
+        if self.agentspark is not None:
+            settings["agentspark"] = self.agentspark.model_dump(exclude={"callback_host", "session_timeout"})
+        return settings
 
     def generation_budget(self, prompt_tokens: int) -> int:
         """Keep the requested generation budget; the engine checks its context.

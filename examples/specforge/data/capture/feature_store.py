@@ -1,27 +1,17 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Prepare offline features once on the driver, before reserving training
-GPUs."""
+"""Validate, publish and reuse captured hidden states."""
 
-import asyncio
-import fcntl
 import gzip
 import hashlib
 import json
 import os
 import tempfile
-from contextlib import contextmanager, nullcontext
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from examples.specforge.config import SpecforgeWorkflowConfig
-from examples.specforge.data.regen.state import atomic_jsonl
-from examples.specforge.training.draft_config import validate_draft_compatibility
-from relax.utils.logging_utils import get_logger
-
-
-logger = get_logger(__name__)
+from examples.specforge.data.io import atomic_jsonl
 
 
 def _fingerprint(value: object) -> str:
@@ -61,58 +51,7 @@ def feature_metadata(root: Path, layer_ids: list[int]) -> dict:
     }
 
 
-@contextmanager
-def file_lock(path: Path, mode: int):
-    with path.open("a") as stream:
-        try:
-            fcntl.flock(stream, mode | fcntl.LOCK_NB)
-        except BlockingIOError as error:
-            raise ValueError(f"another job is using {path}") from error
-        yield
-
-
-def _regenerate(
-    config: SpecforgeWorkflowConfig, source: Path, run: Path, tokenizer: Any, node_group: str | None
-) -> dict:
-    from examples.specforge.data.regen.adapter import ModelAdapter
-    from examples.specforge.data.regen.config import GenerationConfig
-    from examples.specforge.data.regen.runner import regenerate
-
-    plan = config.data_preparation
-    stage = plan.regen
-    revision = plan.target_revision
-    generation = GenerationConfig(
-        target_model_path=config.target.model_path,
-        model_revision=revision if isinstance(revision, str) else json.dumps(revision),
-        profile="qwen-dflash" if config.draft.algorithm == "dflash" else "deepseek-v4-dspark",
-        **{
-            "seed": config.draft.seed,
-            "reasoning": "disable" if plan.enable_thinking is False else "save",
-            **stage.sampling,
-        },
-    )
-    report = asyncio.run(
-        regenerate(
-            generation,
-            ModelAdapter(generation, tokenizer, stage.encoding_path),
-            source,
-            run / "regen",
-            replace(stage.server, node_group=node_group),
-            concurrency=stage.concurrency,
-            timeout=stage.request_timeout,
-            max_attempts=stage.max_attempts,
-            resume=plan.resume or bool(config.training.resume_from),
-            retry_errors=stage.retry_errors,
-        )
-    )
-    if report["error"] or not report["success"]:
-        raise ValueError(
-            f"regen produced {report['success']} successes and {report['error']} errors; see {run / 'regen/regen_state'}"
-        )
-    return report
-
-
-def _materialize(
+def materialize_features(
     config: SpecforgeWorkflowConfig,
     source: Path,
     run: Path,
@@ -123,6 +62,7 @@ def _materialize(
 ) -> tuple[int, int]:
     from examples.specforge.data.capture.driver import capture_features
     from examples.specforge.data.capture.preflight import validate_preformatted
+    from examples.specforge.relax_adapter.rendering import tokenizer_digest
     from relax.utils.replay.bundle import sha256_file
 
     plan = config.data_preparation
@@ -144,7 +84,7 @@ def _materialize(
             raise ValueError("regen output changed before capture")
         provenance["regen"] = _fingerprint({"run": regen["run_fingerprint"], "sha256": digest})
     else:
-        provenance["tokenizer"] = hashlib.sha256(tokenizer.backend_tokenizer.to_str().encode()).hexdigest()
+        provenance["tokenizer"] = tokenizer_digest(tokenizer, config.target.model_path)
         provenance["target_config"] = _fingerprint(target)
 
     manifest_path = destination / "features_manifest.json"
@@ -204,39 +144,3 @@ def _materialize(
             raise ValueError("target, draft or features changed since the saved training run")
     atomic_jsonl(saved, iter([record]))
     return features["max_length"], context
-
-
-def prepare_features(workflow: dict, *, node_group: str | None = None) -> None:
-    """Resolve data lengths in the actual workflow only after complete feature
-    publication."""
-    from transformers import AutoTokenizer
-
-    config = SpecforgeWorkflowConfig.model_validate(workflow, context={"ray_managed": True})
-    validate_draft_compatibility(config)
-    plan = config.data_preparation
-    source = Path(plan.source).expanduser().resolve(strict=True)
-    if not source.is_file() or source.suffix != ".jsonl":
-        raise ValueError("data_preparation.source must be a JSONL file")
-    run = Path(config.run.output_dir).expanduser().resolve()
-    dest = Path(config.data.hidden_states_path).expanduser().absolute()
-    if dest.is_symlink() or source == dest or source.is_relative_to(dest):
-        raise ValueError("hidden_states_path must be a separate feature directory")
-    run.mkdir(parents=True, exist_ok=True)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tokenizer = AutoTokenizer.from_pretrained(config.target.model_path, trust_remote_code=True, local_files_only=True)
-    if not tokenizer.is_fast:
-        raise ValueError("capture supervision requires a fast tokenizer")
-
-    with file_lock(dest.with_name(f".{dest.name}.lock"), fcntl.LOCK_EX):
-        regen = None
-        if plan.regen:
-            logger.info("speculative phase=regen")
-            regen = _regenerate(config, source, run, tokenizer, node_group)
-            source = Path(regen["output_path"])
-        logger.info("speculative phase=capture")
-        with file_lock(source.with_name(f".{source.name}.lock"), fcntl.LOCK_SH) if regen else nullcontext():
-            length, context = _materialize(config, source, run, dest, tokenizer, regen, node_group)
-        workflow["data"].update(hidden_states_path=str(dest), max_length=length)
-        workflow["capture"]["context_length"] = context
-        workflow.pop("data_preparation")
-        logger.info(f"SpecForge features ready at {dest}: training length {length}, capture length {context}")

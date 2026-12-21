@@ -7,19 +7,24 @@ from types import SimpleNamespace
 import httpx
 import pytest
 import torch
-from transformers import AutoConfig
 
-from examples.specforge.data.capture.client import capture_records
+from examples.specforge.data.capture.client import capture_records, iter_tokenized_preformatted_batches
 from examples.specforge.data.capture.config import capture_engine_options
 from examples.specforge.data.capture.patch import write_capture_chunks
+from examples.specforge.data.capture.preflight import validate_preformatted
 
 
-@pytest.fixture(params=["dspark", "dflash"])
-def captured(request, tmp_path, tokenizer, offline_recipe, monkeypatch):
-    algorithm = request.param
+@pytest.fixture
+def captured(request, tmp_path, tokenizer, offline_recipe):
+    kimi = request.param == "kimi_k3"
+    algorithm = "dflash" if kimi else request.param
     draft_path, source = tmp_path / "draft.json", tmp_path / "data.jsonl"
     output, inflight = tmp_path / "features", tmp_path / "inflight"
-    if algorithm == "dflash":
+    if kimi:
+        with open(offline_recipe("kimi-k3-dflash")["draft"]["config_path"]) as stream:
+            draft = json.load(stream)
+        draft.update(hidden_size=16, sliding_window=2)
+    elif algorithm == "dflash":
         with open(offline_recipe("qwen3.5-4b-dflash")["draft"]["config_path"]) as stream:
             draft = json.load(stream)
         draft.update(
@@ -42,7 +47,9 @@ def captured(request, tmp_path, tokenizer, offline_recipe, monkeypatch):
         )
     else:
         draft = {"architectures": ["DSparkV4DraftModel"], "sliding_window": 2}
-    draft["dflash_config"] = {"target_layer_ids": [0, 2, 4], "mask_token_id": 127}
+    if not kimi:
+        draft["dflash_config"] = {"target_layer_ids": [0, 2, 4], "mask_token_id": 127}
+    layer_ids = draft["dflash_config"]["target_layer_ids"]
     draft_path.write_text(json.dumps(draft))
     target = dict(
         model_type="qwen3_5" if algorithm == "dflash" else "deepseek_v4",
@@ -51,26 +58,42 @@ def captured(request, tmp_path, tokenizer, offline_recipe, monkeypatch):
         num_hidden_layers=6,
     )
     text = "abcdefghijklmnopqrstuvwx"
-    source.write_text(json.dumps({"text": text, "loss_spans": [[4, 8], [17, 22]], "tokens": len(text)}))
+    if kimi:
+        target.update(model_type="kimi_linear", num_hidden_layers=93, vocab_size=163840)
+        target = {"model_type": "kimi_k3", "text_config": target}
+        ids = [163584, 3, 0, 4] * 6
+        mask = [0] * 4 + [1] * 4 + [0] * 9 + [1] * 5 + [0] * 2
+        row = {"id": "k3", "input_ids": ids, "loss_mask": mask, "tokens": 24, "supervised_tokens": 9}
+        tokenizer = None
+    else:
+        ids = tokenizer(text, add_special_tokens=False)["input_ids"]
+        row = {"text": text, "loss_spans": [[4, 8], [17, 22]], "tokens": len(text)}
+    target_dir = tmp_path / "target"
+    target_dir.mkdir()
+    (target_dir / "config.json").write_text(json.dumps(target))
+    source.write_text(json.dumps(row))
+    report = validate_preformatted(str(source), tokenizer, max_length=24)
+    assert report["max_tokens"] == 24 and report["supervised_tokens"] == 9
     generator = torch.Generator().manual_seed(123)
     hidden = {
         key: torch.randn(1, len(text), width, generator=generator).bfloat16()
-        for key, width in (("hidden_states", 48), ("target_last_hidden_states", 16))
+        for key, width in (("hidden_states", 16 * len(layer_ids)), ("target_last_hidden_states", 16))
     }
 
     def serve(request):
         if request.url.path == "/generate":
             payload = json.loads(request.content)
             (rid,) = payload["rid"]
-            assert payload["input_ids"] == [tokenizer(text, add_special_tokens=False)["input_ids"]]
+            assert payload["input_ids"] == [ids]
             for start, stop in [(12, len(text)), (0, 12)]:
                 batch = SimpleNamespace(rids=[rid], extend_seq_lens_cpu=[stop - start], extend_prefix_lens_cpu=[start])
+                aux = hidden["hidden_states"][0, start:stop]
                 write_capture_chunks(
                     hidden["target_last_hidden_states"][0, start:stop],
-                    hidden["hidden_states"][0, start:stop].split(16, dim=-1),
+                    aux if kimi else aux.split(16, dim=-1),
                     batch,
                     str(inflight),
-                    [0, 2, 4],
+                    layer_ids,
                     target["model_type"],
                 )
             return httpx.Response(200)
@@ -78,11 +101,11 @@ def captured(request, tmp_path, tokenizer, offline_recipe, monkeypatch):
             return httpx.Response(200)
         assert request.url.path == "/server_info"
         return httpx.Response(
-            200, json=dict(capture_engine_options(32, 1, 256, algorithm=algorithm), model_path="target")
+            200, json=dict(capture_engine_options(32, 1, 256, algorithm=algorithm), model_path=str(target_dir))
         )
 
     args = Namespace(
-        target_model_path="target",
+        target_model_path=str(target_dir),
         draft_model_config=str(draft_path),
         data_path=str(source),
         output_path=str(output),
@@ -96,23 +119,54 @@ def captured(request, tmp_path, tokenizer, offline_recipe, monkeypatch):
         request_timeout=1,
         server_wait_timeout=1,
     )
-    with monkeypatch.context() as mock, httpx.Client(transport=httpx.MockTransport(serve)) as http:
-        mock.setattr(AutoConfig, "from_pretrained", lambda *a, **kw: SimpleNamespace(**target, to_dict=lambda: target))
+    with httpx.Client(transport=httpx.MockTransport(serve)) as http:
         capture_records(args, tokenizer, http=http, first_index=7)
     record = torch.load(output / "rows_0-100/data_7.ckpt", weights_only=True)
-    return algorithm, draft_path, record, hidden, text
+    return request.param, draft_path, record, hidden, text
 
 
+@pytest.mark.parametrize("captured", ["dspark", "dflash", "kimi_k3"], indirect=True)
 def test_capture_preserves_positions_and_supervision(captured, tmp_path, tokenizer):
     algorithm, _, record, hidden, text = captured
     assert not list((tmp_path / "inflight").iterdir())
-    positions = list(range(24)) if algorithm == "dflash" else [*range(2, 8), *range(15, 22)]
-    assert record["input_ids"].tolist() == [tokenizer.convert_tokens_to_ids(text[i]) for i in positions]
+    positions = [*range(2, 8), *range(15, 22)] if algorithm == "dspark" else list(range(24))
+    ids = [163584, 3, 0, 4] * 6 if algorithm == "kimi_k3" else tokenizer.convert_tokens_to_ids(list(text))
+    assert record["input_ids"].tolist() == [ids[i] for i in positions]
     assert record["loss_mask"].tolist() == [int(4 <= i < 8 or 17 <= i < 22) for i in positions]
     for key in hidden:
         torch.testing.assert_close(record[key], hidden[key][:, positions])
 
 
+@pytest.mark.parametrize(
+    ("change", "error"),
+    [
+        ({"text": "abc", "loss_spans": [[1, 3]]}, "mixes"),
+        ({"input_ids": [3, False, 4]}, "input_ids"),
+        ({"loss_mask": [1, 1]}, "length"),
+        ({"loss_mask": [0, 1, 2]}, "zeros and ones"),
+        ({"tokens": 2}, "tokens"),
+        ({"supervised_tokens": 3}, "supervised_tokens"),
+        ({"loss_mask": [1, 0, 1]}, "consecutive"),
+    ],
+)
+def test_capture_rejects_invalid_token_rows_before_and_during_capture(tmp_path, change, error):
+    source = tmp_path / "input.jsonl"
+    row = {"id": "k3", "input_ids": [3, 0, 4], "loss_mask": [0, 1, 1], "tokens": 3, "supervised_tokens": 2}
+    source.write_text(json.dumps({**row, **change}))
+    with pytest.raises(ValueError, match=error):
+        validate_preformatted(str(source), None)
+    with pytest.raises(ValueError, match=error):
+        next(iter_tokenized_preformatted_batches(str(source), None, None, 3, None, 1))
+
+
+def test_capture_rejects_text_that_only_matches_declared_length_after_truncation(tmp_path, tokenizer):
+    source = tmp_path / "input.jsonl"
+    source.write_text(json.dumps({"text": "abcd", "loss_spans": [[1, 4]], "tokens": 3}))
+    with pytest.raises(ValueError, match="tokens"):
+        next(iter_tokenized_preformatted_batches(str(source), None, tokenizer, 3, None, 1))
+
+
+@pytest.mark.parametrize("captured", ["dspark", "dflash"], indirect=True)
 def test_captured_record_trains_a_draft_on_cpu(captured, tmp_path, offline_recipe):
     pytest.importorskip("specforge")
     from specforge.algorithms.common import hidden_states_data as data

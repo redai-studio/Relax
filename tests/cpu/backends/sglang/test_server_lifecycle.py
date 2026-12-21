@@ -170,6 +170,26 @@ def test_health_verifies_private_service_before_warmup_or_flush(monkeypatch, lis
         assert all(endpoint == "get_model_info" for endpoint, _ in calls)
 
 
+def test_external_engine_accepts_a_gateway_without_private_listener_probing(monkeypatch):
+    engine = module.SGLangEngine(SimpleNamespace(rollout_external=True), rank=0)
+    engine.server_host, engine.server_port = "external", 8000
+    engine._skip_router_registration = True
+    calls = []
+
+    def get(url, *, timeout, headers=None):
+        calls.append(url.rsplit("/", 1)[-1])
+        return SimpleNamespace(status_code=200 if headers else 403)
+
+    session = Mock()
+    session.__enter__ = Mock(return_value=session)
+    session.__exit__ = Mock(return_value=False)
+    session.get.side_effect = get
+    monkeypatch.setattr(module.requests, "Session", lambda: session)
+    monkeypatch.setattr(module.requests, "get", Mock(return_value=Mock(json=lambda: {})))
+    engine._init_external({"api_key": "inference"}, [])
+    assert calls == ["health_generate", "flush_cache"]
+
+
 @pytest.mark.parametrize("api_key", [None, "inference"])
 def test_health_uses_admin_key_only_for_flush(monkeypatch, api_key):
     calls = []
@@ -344,7 +364,7 @@ def test_stop_server_process_passes_remaining_budget_to_tree_cleanup(monkeypatch
         budgets.append(wait_timeout)
         clock[0] += wait_timeout
 
-    monkeypatch.setattr(module, "kill_process_tree", kill_tree)
+    monkeypatch.setattr("sglang.srt.utils.kill_process_tree", kill_tree)
     module.stop_server_process(process, timeout=1)
 
     # Discovery consumes the same budget as reap/join; an exhausted deadline
@@ -426,7 +446,7 @@ def test_concurrent_cleanup_is_idempotent_and_waits_for_process():
         process.join(timeout=2)
 
 
-def _fake_http_server(connection, parent_pid, reference_publication, scheduler_entrypoint=None) -> None:
+def _fake_http_server(connection) -> None:
     child = os.fork()
     if child == 0:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -438,9 +458,8 @@ def _fake_http_server(connection, parent_pid, reference_publication, scheduler_e
 
 def _cpu_server_owner(connection) -> None:
     ctx = multiprocessing.get_context("fork")
-    module._launch_server_with_patches = _fake_http_server
     child = ctx.Process(
-        target=module._launch_server_in_session, args=(connection, ctx.RawValue("b", False), os.getpid())
+        target=module.run_in_session, args=(ctx.RawValue("b", False), os.getpid(), _fake_http_server, connection)
     )
     child.start()
     _sleep_forever()
