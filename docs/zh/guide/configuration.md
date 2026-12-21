@@ -71,6 +71,12 @@ Turbo 使用独立的镜像标签：
 docker build -f docker/Dockerfile.npu_turbo -t relax-turbo:cann92 .
 ```
 
+Kimi K3.1 Pro 使用单独的 FSDPTurbo 版本和配套补丁。构建时指定独立标签，保留默认的 Qwen 环境。镜像通过 `FSDPTURBO_ROOT` 提供已安装的源码路径。
+
+```bash
+docker build -f docker/Dockerfile.npu_turbo --build-arg FSDPTURBO_VARIANT=kimi-k31 -t relax-turbo:kimi-k31 .
+```
+
 若通过 Makefile 选择此 Dockerfile，也需在命令行指定独立的 `ASCEND_DEV_IMAGE`，避免复用默认 NPU 镜像标签。
 
 通过 `--load` 恢复 DCP 或 legacy checkpoint 均需 `lr_scheduler.pt`，缺少该文件的旧 checkpoint 会报错。新训练使用兼容的 HF 模型目录作为 `--hf-checkpoint`，不能直接使用 DCP 目录。

@@ -246,14 +246,20 @@ RUN python -m pip install --no-cache-dir --no-deps \
         grpcio-health-checking==1.76.0 \
         grpcio-reflection==1.76.0
 
-COPY docker/npu_patch/fsdp_turbo/fsdpturbo.patch /root/Relax/docker/npu_patch/fsdp_turbo/
-
-# Patch base: 86c476bde97f657e0a0a70fd2a093ffbdb61e0cb.
-RUN git clone https://gitcode.com/Ascend/FSDPTurbo.git /root/FSDPTurbo && \
-    cd /root/FSDPTurbo && \
-    git checkout 86c476bde97f657e0a0a70fd2a093ffbdb61e0cb && \
-    git apply --check /root/Relax/docker/npu_patch/fsdp_turbo/fsdpturbo.patch && \
-    git apply /root/Relax/docker/npu_patch/fsdp_turbo/fsdpturbo.patch && \
+# Each patch is tied to one upstream revision. Keep the default Qwen checkout unchanged.
+ARG FSDPTURBO_VARIANT=default
+ENV FSDPTURBO_ROOT=/root/FSDPTurbo
+COPY docker/npu_patch/fsdp_turbo/fsdpturbo.patch docker/npu_patch/fsdp_turbo/kimi_k31_pro.patch /root/Relax/docker/npu_patch/fsdp_turbo/
+RUN case "$FSDPTURBO_VARIANT" in \
+        default) rev=86c476bde97f657e0a0a70fd2a093ffbdb61e0cb; patch_file=fsdpturbo.patch ;; \
+        kimi-k31) rev=68754b2259ffab2364120bf496bb11bce37c9866; patch_file=kimi_k31_pro.patch ;; \
+        *) echo "Unknown FSDPTURBO_VARIANT: $FSDPTURBO_VARIANT" >&2; exit 1 ;; \
+    esac && \
+    git clone https://gitcode.com/Ascend/FSDPTurbo.git "$FSDPTURBO_ROOT" && \
+    cd "$FSDPTURBO_ROOT" && \
+    git checkout --detach "$rev" && \
+    git apply --check "/root/Relax/docker/npu_patch/fsdp_turbo/$patch_file" && \
+    git apply "/root/Relax/docker/npu_patch/fsdp_turbo/$patch_file" && \
     pip install -e . --no-deps --no-build-isolation
 
 RUN python -m pip install --no-cache-dir --no-deps \
