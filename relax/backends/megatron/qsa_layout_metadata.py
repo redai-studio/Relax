@@ -64,10 +64,16 @@ def rebind_mapped_layout(mapped: Any, record: tuple[Any, ...] | None) -> None:
         bind_physical_layout(mapped, record[2])
 
 
-def get_cpu_layout(packed: Any, batch_size: int, seq_len: int) -> tuple[int, int, tuple[int, ...]] | None:
+def get_cpu_layout(
+    packed: Any, batch_size: int, seq_len: int, *, require_enabled: bool = True
+) -> tuple[int, int, tuple[int, ...]] | None:
     """Return exact n_docs/max_doc_len/offsets without accelerator scalar
-    reads."""
-    if not Envs.RELAX_QWEN38_QSA_CPU_LAYOUT or batch_size <= 0 or seq_len <= 0:
+    reads.
+
+    Native callers can reuse validated metadata without enabling the
+    alternative CPU-layout selector by setting ``require_enabled=False``.
+    """
+    if (require_enabled and not Envs.RELAX_QWEN38_QSA_CPU_LAYOUT) or batch_size <= 0 or seq_len <= 0:
         return None
     if packed is None or getattr(packed, "qkv_format", None) != "thd":
         return batch_size, seq_len, tuple(index * seq_len for index in range(batch_size + 1))

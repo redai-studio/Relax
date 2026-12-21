@@ -123,7 +123,8 @@ def _layer(expert_balance, manager, layer_number, weights):
     return forward, linears
 
 
-def test_flex_shared_expert_overlap_preserves_ultra_ep_restore_backward():
+@pytest.mark.parametrize("staged", [False, True])
+def test_flex_shared_expert_overlap_preserves_ultra_ep_restore_backward(staged):
     ultra_ep = pytest.importorskip("megatron.core.transformer.moe.ultra_ep", exc_type=ImportError)
     from megatron.core.transformer.moe.token_dispatcher import MoEFlexTokenDispatcher
 
@@ -133,7 +134,7 @@ def test_flex_shared_expert_overlap_preserves_ultra_ep_restore_backward():
     routed = torch.tensor([[2.0]], requires_grad=True)
     shared = torch.tensor([[3.0]], requires_grad=True)
     dispatcher = SimpleNamespace(
-        config=SimpleNamespace(moe_enable_ultraep=True),
+        config=SimpleNamespace(moe_enable_ultraep=True, moe_shared_expert_staged_overlap=staged),
         _comm_manager=SimpleNamespace(release_router_probs=lambda: None),
         shared_experts=SimpleNamespace(
             linear_fc2_forward=lambda _: None,

@@ -91,6 +91,8 @@ def _install_fake_megatron(monkeypatch, provider=None):
     transformer_config = types.ModuleType("megatron.core.transformer.transformer_config")
     training = types.ModuleType("megatron.training")
     arguments = types.ModuleType("megatron.training.arguments")
+    global_vars = types.ModuleType("megatron.training.global_vars")
+    global_vars.set_args = Mock()
     tokenizer_package = types.ModuleType("megatron.training.tokenizer")
     tokenizer = types.ModuleType("megatron.training.tokenizer.tokenizer")
     training_training = types.ModuleType("megatron.training.training")
@@ -163,6 +165,7 @@ def _install_fake_megatron(monkeypatch, provider=None):
         "megatron.core.transformer.transformer_config": transformer_config,
         "megatron.training": training,
         "megatron.training.arguments": arguments,
+        "megatron.training.global_vars": global_vars,
         "megatron.training.tokenizer": tokenizer_package,
         "megatron.training.tokenizer.tokenizer": tokenizer,
         "megatron.training.training": training_training,
@@ -844,6 +847,39 @@ def test_custom_provider_forwards_supported_mcore_arguments(monkeypatch, accepts
     assert calls == [expected]
 
 
+@pytest.mark.parametrize("case", ["missing", "unsupported", "disabled", "mixed", "enabled", "wrapped", "nested"])
+def test_custom_provider_checks_returned_staged_overlap_before_wrapping(monkeypatch, case):
+    module, _ = _load_model_provider(monkeypatch)
+    model = torch.nn.Module()
+    if case == "unsupported":
+        model.config = SimpleNamespace()
+    elif case != "missing":
+        model.config = SimpleNamespace(moe_shared_expert_staged_overlap=case not in ("disabled", "wrapped"))
+    if case in ("mixed", "wrapped", "nested"):
+        model.moe = torch.nn.Module()
+        model.moe.config = SimpleNamespace(num_moe_experts=8, moe_shared_expert_staged_overlap=True)
+        if case == "nested":
+            del model.config
+        else:
+            model.moe.token_dispatcher = object()
+    if case == "mixed":
+        model.other_moe = torch.nn.Module()
+        model.other_moe.token_dispatcher = object()
+        model.other_moe.config = SimpleNamespace(num_moe_experts=8, moe_shared_expert_staged_overlap=False)
+
+    def custom(pre_process, post_process, vp_stage):
+        return model
+
+    monkeypatch.setattr(module, "load_function", lambda path: custom)
+    args = _bridge_args(custom_model_provider_path="custom.provider", moe_shared_expert_staged_overlap=True)
+    provider = module.get_model_provider_func(args)
+    if case in ("enabled", "wrapped", "nested"):
+        assert provider() is model
+    else:
+        with pytest.raises(RuntimeError, match="staged-overlap.*custom model provider"):
+            provider()
+
+
 def test_bridge_provider_receives_mcore_process_groups_through_wrappers(monkeypatch):
     module, provider = _load_model_provider(monkeypatch)
     monkeypatch.setattr(module, "is_lora_enabled", lambda args: True)
@@ -860,9 +896,10 @@ def test_bridge_provider_receives_mcore_process_groups_through_wrappers(monkeypa
 
 
 @pytest.mark.parametrize("explicit_config", [True, False])
-def test_raw_provider_uses_supplied_config_and_process_groups(monkeypatch, explicit_config):
+@pytest.mark.parametrize("staged", [True, False])
+def test_raw_provider_uses_supplied_config_and_process_groups(monkeypatch, explicit_config, staged):
     module, _ = _load_model_provider(monkeypatch)
-    config = object()
+    config = SimpleNamespace(moe_shared_expert_staged_overlap=True) if staged else object()
     pg_collection = object()
     constructed = []
     config_calls = []
@@ -879,6 +916,7 @@ def test_raw_provider_uses_supplied_config_and_process_groups(monkeypatch, expli
     monkeypatch.setattr(module, "GPTModel", make_model)
     args = _bridge_args(
         megatron_to_hf_mode="raw",
+        moe_shared_expert_staged_overlap=staged,
         transformer_impl="transformer_engine",
         spec=None,
         num_experts=None,
@@ -905,6 +943,27 @@ def test_raw_provider_uses_supplied_config_and_process_groups(monkeypatch, expli
     assert constructed[0]["config"] is config
     assert constructed[0]["pg_collection"] is pg_collection
     assert constructed[0]["vp_stage"] == 2
+
+
+@pytest.mark.parametrize("explicit_config", [True, False])
+@pytest.mark.parametrize("config_fields", [{}, {"moe_shared_expert_staged_overlap": False}])
+def test_raw_provider_rejects_unaccepted_staged_overlap(monkeypatch, explicit_config, config_fields):
+    module, _ = _load_model_provider(monkeypatch)
+    config = SimpleNamespace(**config_fields)
+    monkeypatch.setattr(module, "core_transformer_config_from_args", lambda args: config)
+
+    def unexpected_model(**kwargs):
+        raise AssertionError("Unsupported staged overlap must fail before model construction")
+
+    monkeypatch.setattr(module, "GPTModel", unexpected_model)
+    args = _bridge_args(
+        megatron_to_hf_mode="raw",
+        transformer_impl="transformer_engine",
+        moe_shared_expert_staged_overlap=True,
+    )
+    provider = module.get_model_provider_func(args)
+    with pytest.raises(RuntimeError, match="requires the current Relax Megatron image patch"):
+        provider(config=config if explicit_config else None)
 
 
 @pytest.mark.parametrize(

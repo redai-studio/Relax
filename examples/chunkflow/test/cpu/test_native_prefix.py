@@ -23,6 +23,7 @@ import megatron.core
 import pytest
 import torch
 import torch.nn.functional as F
+from megatron.core.transformer.experimental_attention_variant import qsa as native_qsa
 
 from examples.chunkflow.adapters import prefix, qsa
 from examples.chunkflow.integration import install, uninstall
@@ -99,6 +100,7 @@ def load_native():
         dataclass=dataclass,
         replace=replace,
         nullcontext=nullcontext,
+        _CPU_LAYOUT_UNSET=native_qsa._CPU_LAYOUT_UNSET,
         __name__=__name__,
         SelfAttention=TinySelfAttention,
         MegatronModule=torch.nn.Module,

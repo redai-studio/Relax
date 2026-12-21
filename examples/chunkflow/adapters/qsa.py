@@ -63,10 +63,10 @@ def install(module: Any, chunk_size: int, runtime: ChunkflowRuntime) -> Callable
     selection_layout: ContextVar[Any] = ContextVar("chunkflow_qsa_selection_layout", default=None)
 
     @wraps(original_pool)
-    def pool_keys(raw_keys: Any, doc_ids: Any, positions: Any, max_doc_len: int) -> Any:
+    def pool_keys(raw_keys: Any, doc_ids: Any, positions: Any, max_doc_len: int, **kwargs: Any) -> Any:
         # Native top-k tie ordering can change with the score width. Preserve
         # the parent pack's block axis, including its masked future blocks.
-        return original_pool(raw_keys, doc_ids, positions, parent_length.get() or max_doc_len)
+        return original_pool(raw_keys, doc_ids, positions, parent_length.get() or max_doc_len, **kwargs)
 
     @wraps(original_select)
     def select_blocks(
