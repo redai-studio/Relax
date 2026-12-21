@@ -855,10 +855,6 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
 
     if state["megatron"]:
         from relax.backends.megatron.fsdp_pp_patch import check_fsdp_pp_checkpoint_support
-        from relax.utils.env import Envs
-
-        if Envs.RELAX_GLM53_EXPERT_LAYOUT:
-            raise ValueError("GLM Flash expert placement requires initialization from HF weights")
 
         check_fsdp_pp_checkpoint_support(args)
         current_is_rm = is_rm_mode(args) and getattr(ddp_model[0], "role", "actor") == "actor"
@@ -1139,13 +1135,6 @@ def _load_checkpoint_hf(ddp_model, optimizer, args, load_path: str | None):
                     bridge.export_weight_dtype = "fp8"
                 with _patch_scatter_dtype_cast():
                     bridge.load_hf_weights(ddp_model)
-
-    from relax.utils.env import Envs
-
-    if Envs.RELAX_GLM53_EXPERT_LAYOUT:
-        from relax.models.glm53_expert_layout import install
-
-        install(ddp_model, args, bridge.hf_pretrained.config.model_type)
 
     # Copied from Megatron-core :: load_checkpoint (with simplifications)
     if (args.fp16 or args.bf16) and optimizer is not None:

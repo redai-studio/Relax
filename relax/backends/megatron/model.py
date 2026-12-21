@@ -46,7 +46,6 @@ from relax.backends.megatron.telemetry import observe_step, span
 from relax.engine.sft.runtime import is_rm_mode, resident_sft_param_overlap_enabled, should_bypass_main_output_layer
 from relax.models.common.lora import finalize_lora_models
 from relax.models.common.mtp_metrics import mtp_metric_scales
-from relax.models.glm53_expert_layout import logical_expert_order
 from relax.utils import tracking_utils
 from relax.utils.agentic_obs import observation_data_fields
 from relax.utils.data.stream_dataloader import MicroBatchListIterator, StreamingTQIterator
@@ -2671,7 +2670,7 @@ def save(
     memory_before = available_memory()
     clear_memory()
     logger.info("Checkpoint cache release: before=%s after=%s", memory_before, available_memory())
-    with checkpoint_source(optimizer), logical_expert_order(model):
+    with checkpoint_source(optimizer):
         save_checkpoint(
             iteration,
             model,
@@ -2974,7 +2973,7 @@ def save_hf_model(args, rollout_id: int, model: Sequence[DDP], *, force_sync: bo
                 restore_draft_supplement = supplement_draft_weights(
                     bridge, bf16_export_reference_loader(bridge) if save_fp8 else bf16_reference
                 )
-            with logical_expert_order(model), patch_megatron_model(model):
+            with patch_megatron_model(model):
                 bridge.save_hf_pretrained(
                     model,
                     path=path,

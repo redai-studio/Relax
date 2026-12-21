@@ -14227,26 +14227,6 @@ diff --git a/megatron/core/transformer/moe/fused_a2a.py b/megatron/core/transfor
          return combined_x, None
 
      @staticmethod
-diff --git a/megatron/core/transformer/moe/token_dispatcher.py b/megatron/core/transformer/moe/token_dispatcher.py
---- a/megatron/core/transformer/moe/token_dispatcher.py
-+++ b/megatron/core/transformer/moe/token_dispatcher.py
-@@ -1618,6 +1618,7 @@
-         self.permute_fusion = config.moe_permute_fusion
-
-         # Metadata
-+        self._relax_expert_slots: Optional[torch.Tensor] = None
-         self.token_indices: Optional[torch.Tensor] = None
-         self.token_probs: Optional[torch.Tensor] = None
-         # Handle used for combine operation
-@@ -1663,6 +1664,8 @@
-         if self.capacity_factor is not None:
-             mask = self.token_probs == 0
-             self.token_indices = self.token_indices.masked_fill(mask, -1)
-+        if self._relax_expert_slots is not None:
-+            self.token_indices = self._relax_expert_slots[self.token_indices]
-
-     def dispatch(
-         self,
 diff --git a/megatron/core/recompute.py b/megatron/core/recompute.py
 --- a/megatron/core/recompute.py
 +++ b/megatron/core/recompute.py
