@@ -985,6 +985,9 @@ def test_actor_train_step_calls_swap_manager_step_end(monkeypatch) -> None:
         )
         actor._dp_size = 1
         actor._phase_offload = False
+        actor._turbo_profiler = SimpleNamespace(start_step=lambda: None, finish_step=lambda **_k: None)
+        actor._turbo_memory_snapshot = SimpleNamespace(start_step=lambda _s: None, finish_step=lambda _s: None)
+        actor._manual_gc = None
         actor.rollout_manager = None
         actor._log_rollout_and_perf = lambda *a, **k: None
         actor._sft_options = SFTModelOptions()
