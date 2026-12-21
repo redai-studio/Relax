@@ -20,7 +20,7 @@ Design highlights:
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Sequence
 
 
@@ -39,7 +39,8 @@ class CostBucketKey:
 
 @dataclass(frozen=True)
 class LayerMixProfile:
-    """Layer composition weights for hybrid dense / linear (GDN) / sparse (QSA/DSA) models."""
+    """Layer composition weights for hybrid dense / linear (GDN) / sparse
+    (QSA/DSA) models."""
 
     dense_attn_fraction: float = 1.0
     linear_attn_fraction: float = 0.0
@@ -192,7 +193,8 @@ def fit_nonnegative_huber_ridge(
 
 
 class MicrobatchRuntimeCostModel:
-    """Bucketed runtime cost estimator with analytical prior and holdout gating."""
+    """Bucketed runtime cost estimator with analytical prior and holdout
+    gating."""
 
     def __init__(
         self,
@@ -231,7 +233,7 @@ class MicrobatchRuntimeCostModel:
         hist = self._observations.setdefault(bucket, [])
         hist.append(obs)
         if len(hist) > self.max_history:
-            del hist[:-self.max_history]
+            del hist[: -self.max_history]
 
     def fit(self, bucket: CostBucketKey) -> tuple[bool, float | None, float | None]:
         """Fit bucket parameters and run chronological holdout validation.
@@ -279,6 +281,33 @@ class MicrobatchRuntimeCostModel:
             self._fitted_beta.pop(bucket, None)
         return passed, fitted_mae, prior_mae
 
+    def merge_observations(
+        self,
+        bucket: CostBucketKey,
+        observations: Sequence[MicrobatchObservation],
+    ) -> None:
+        """Append observations gathered from peer DP ranks into ``bucket``."""
+        for obs in observations:
+            self.record(bucket, obs)
+
+    def export_state(self) -> dict[str, Any]:
+        """Serialize fitted parameters and holdout flags for cross-DP
+        broadcast.
+
+        Callers in distributed training should fit on DP rank 0 and broadcast
+        this payload to all peer DP ranks so every rank produces identical
+        plans.
+        """
+        return {
+            "fitted_beta": {k: list(v) for k, v in self._fitted_beta.items()},
+            "holdout_passed": dict(self._holdout_passed),
+        }
+
+    def import_state(self, state: dict[str, Any]) -> None:
+        """Load fitted parameters broadcast from DP rank 0."""
+        self._fitted_beta = {k: tuple(float(x) for x in v) for k, v in state.get("fitted_beta", {}).items()}
+        self._holdout_passed = {k: bool(v) for k, v in state.get("holdout_passed", {}).items()}
+
     def is_bucket_ready(self, bucket: CostBucketKey) -> bool:
         return bool(self._holdout_passed.get(bucket, False) and bucket in self._fitted_beta)
 
@@ -303,7 +332,8 @@ class MicrobatchRuntimeCostModel:
         *,
         bucket: CostBucketKey = CostBucketKey(),
     ) -> float:
-        """Marginal cost of one sample excluding constant per-microbatch launch bias."""
+        """Marginal cost of one sample excluding constant per-microbatch launch
+        bias."""
         feats = extract_microbatch_features([sample], layer_mix=self.layer_mix)
         beta = self.get_beta(bucket)
         return math.fsum(f * b for f, b in zip(feats[1:], beta[1:], strict=True))
@@ -316,8 +346,11 @@ class MicrobatchRuntimeCostModel:
 class MicrobatchTimingCollector:
     """Async CUDA-Event (or injected clock) microbatch duration collector."""
 
-    def __init__(self, *, warmup_steps: int = 2) -> None:
+    def __init__(self, *, warmup_steps: int = 2, max_pending: int = 256) -> None:
+        if max_pending <= 0:
+            raise ValueError("max_pending must be positive")
         self.warmup_steps = max(0, warmup_steps)
+        self.max_pending = max_pending
         self._step_count = 0
         self._pending: list[tuple[CostBucketKey, tuple[float, ...], Any, Any, bool]] = []
 
@@ -365,6 +398,8 @@ class MicrobatchTimingCollector:
         _, _, _, end_ev, _ = handle
         end_ev.record()
         self._pending.append(handle)
+        if len(self._pending) > self.max_pending:
+            del self._pending[: len(self._pending) - self.max_pending]
 
     def flush_cuda_events(self, model: MicrobatchRuntimeCostModel) -> int:
         """Harvest completed CUDA events without stalling active kernels."""
@@ -386,7 +421,8 @@ class MicrobatchTimingCollector:
 
 @dataclass(frozen=True)
 class DPBalancingPlan:
-    """Validated cross-DP sample assignment and synchronized microbatch plan."""
+    """Validated cross-DP sample assignment and synchronized microbatch
+    plan."""
 
     rank_sample_indices: tuple[tuple[int, ...], ...]
     rank_microbatches: tuple[tuple[tuple[int, ...], ...], ...]
@@ -408,7 +444,8 @@ def _pack_rank_first_fit_capacity_safe(
     cost_model: MicrobatchRuntimeCostModel,
     bucket: CostBucketKey,
 ) -> tuple[list[list[SampleCostSpec]], set[int]]:
-    """Pack samples into exactly ``num_microbatches`` capacity-safe microbatches.
+    """Pack samples into exactly ``num_microbatches`` capacity-safe
+    microbatches.
 
     Oversized singletons (> capacity) are isolated into their own microbatch.
     If fewer real packs are created than ``num_microbatches``, splittable packs
@@ -541,7 +578,9 @@ def plan_dp_runtime_balanced_partitions(
     for s in ordered:
         # Prefer empty ranks first so no rank is starved.
         empty_ranks = [r for r in range(dp_size) if not rank_buckets[r]]
-        target = empty_ranks[0] if empty_ranks else min(range(dp_size), key=lambda r: (rank_loads[r], len(rank_buckets[r])))
+        target = (
+            empty_ranks[0] if empty_ranks else min(range(dp_size), key=lambda r: (rank_loads[r], len(rank_buckets[r])))
+        )
         rank_buckets[target].append(s)
         rank_loads[target] += item_cost[s.sample_idx]
 
@@ -607,3 +646,32 @@ def plan_dp_runtime_balanced_partitions(
         used_runtime_model=use_runtime,
         fallback_reason=fallback_reason,
     )
+
+
+def pack_local_runtime_balanced_microbatches(
+    samples: Sequence[SampleCostSpec],
+    *,
+    num_microbatches: int,
+    token_capacity: int,
+    cost_model: MicrobatchRuntimeCostModel,
+    bucket: CostBucketKey = CostBucketKey(),
+) -> tuple[list[list[int]], set[int]]:
+    """Pack one DP rank's samples into an exact synchronized
+    ``num_microbatches``."""
+    packs, dummy_offsets = _pack_rank_first_fit_capacity_safe(
+        samples, token_capacity, num_microbatches, cost_model, bucket
+    )
+    return [[s.sample_idx for s in p] for p in packs], dummy_offsets
+
+
+def validate_runtime_balancing_args(args: Any) -> None:
+    """Validate runtime-aware balancing CLI flags at startup."""
+    huber_delta = float(getattr(args, "runtime_balance_huber_delta", 5.0))
+    prior_reg = float(getattr(args, "runtime_balance_prior_reg", 0.1))
+    min_samples = int(getattr(args, "runtime_balance_min_samples", 16))
+    if huber_delta <= 0.0:
+        raise ValueError(f"--runtime-balance-huber-delta must be > 0, got {huber_delta}")
+    if prior_reg < 0.0:
+        raise ValueError(f"--runtime-balance-prior-reg must be >= 0, got {prior_reg}")
+    if min_samples < 4:
+        raise ValueError(f"--runtime-balance-min-samples must be >= 4, got {min_samples}")

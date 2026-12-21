@@ -4612,6 +4612,11 @@ def relax_validate_args(args):
             "whereas 'partial_rollout' introduces partial off-policy behavior. These two features are mutually exclusive."
         )
 
+    if getattr(args, "use_runtime_aware_balancing", False):
+        from relax.utils.data.runtime_balancing import validate_runtime_balancing_args
+
+        validate_runtime_balancing_args(args)
+
     if args.use_rollout_mm_embedding_replay:
         from relax.distributed.replay_manager.core import enable_reference_replay
         from relax.distributed.replay_manager.validation import validate_mm_embedding_replay_args

@@ -309,6 +309,26 @@ def _split_to_count(
         partition_token_counts.append(sample_length)
 
 
+def _extract_sample_vision_patches(rollout_data: dict[str, Any], num_samples: int) -> list[int]:
+    """Best-effort per-sample visual patch count extraction for runtime
+    balancing."""
+    mm_inputs = rollout_data.get("multimodal_train_inputs")
+    if not isinstance(mm_inputs, Sequence) or len(mm_inputs) != num_samples:
+        return [0] * num_samples
+    counts: list[int] = []
+    for entry in mm_inputs:
+        patches = 0
+        if isinstance(entry, dict):
+            for key in ("image_grid_thw", "video_grid_thw"):
+                grid = entry.get(key)
+                if grid is not None and hasattr(grid, "tolist"):
+                    for row in grid.tolist():
+                        if isinstance(row, (list, tuple)) and len(row) == 3:
+                            patches += int(row[0]) * int(row[1]) * int(row[2])
+        counts.append(patches)
+    return counts
+
+
 def plan_step_runtime_balanced_dp(
     total_lengths: Sequence[int],
     *,
@@ -1769,6 +1789,13 @@ def get_data_iterator(
         if check_moe:
             min_rows = -num_microbatches.pop()
 
+        use_runtime_balancing = bool(getattr(args, "use_runtime_aware_balancing", False))
+        runtime_cost_model = rollout_data.get("_runtime_cost_model") if use_runtime_balancing else None
+        runtime_bucket = rollout_data.get("_runtime_cost_bucket") if use_runtime_balancing else None
+        sample_vision_patches = (
+            _extract_sample_vision_patches(rollout_data, len(samples)) if runtime_cost_model is not None else None
+        )
+
         # Prefer Karmarkar-Karp balancing when it respects capacity. If it
         # overflows, first-fit reconstructs the schedule used to derive the
         # local K, keeping indivisible oversized samples isolated, then
@@ -1779,13 +1806,48 @@ def get_data_iterator(
             start = step_offsets[i]
             end = step_offsets[i + 1]
             step_samples = samples[start:end]
-            partitions, local_dummy_offsets = _get_seqlen_partitions_with_dummy_padding(
-                step_samples,
-                num_mbs,
-                micro_batch_token_capacity,
-                packing_strategy=packing_strategy,
-                lpt=lpt,
-            )
+            partitions = None
+            local_dummy_offsets: set[int] = set()
+            if runtime_cost_model is not None:
+                from relax.utils.data.runtime_balancing import (
+                    CostBucketKey,
+                    SampleCostSpec,
+                    pack_local_runtime_balanced_microbatches,
+                )
+
+                bucket = runtime_bucket if runtime_bucket is not None else CostBucketKey()
+                if runtime_cost_model.is_bucket_ready(bucket):
+                    step_specs = [
+                        SampleCostSpec(
+                            sample_idx=local_idx,
+                            seq_len=int(length),
+                            vision_patches=(
+                                int(sample_vision_patches[start + local_idx])
+                                if sample_vision_patches is not None
+                                else 0
+                            ),
+                        )
+                        for local_idx, length in enumerate(step_samples)
+                    ]
+                    try:
+                        partitions, local_dummy_offsets = pack_local_runtime_balanced_microbatches(
+                            step_specs,
+                            num_microbatches=num_mbs,
+                            token_capacity=micro_batch_token_capacity,
+                            cost_model=runtime_cost_model,
+                            bucket=bucket,
+                        )
+                    except ValueError:
+                        partitions = None
+
+            if partitions is None:
+                partitions, local_dummy_offsets = _get_seqlen_partitions_with_dummy_padding(
+                    step_samples,
+                    num_mbs,
+                    micro_batch_token_capacity,
+                    packing_strategy=packing_strategy,
+                    lpt=lpt,
+                )
             base_offset = len(micro_batch_indices)
             micro_batch_indices.extend([[idx + start for idx in partition] for partition in partitions])
             dummy_micro_batch_offsets.update(base_offset + offset for offset in local_dummy_offsets)

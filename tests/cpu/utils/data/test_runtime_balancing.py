@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""CPU tests for P1-H runtime-aware microbatch cost model and cross-DP balancing."""
+"""CPU tests for P1-H runtime-aware microbatch cost model and cross-DP
+balancing."""
 
 from __future__ import annotations
 
@@ -16,7 +17,9 @@ from relax.utils.data.runtime_balancing import (
     SampleCostSpec,
     extract_microbatch_features,
     fit_nonnegative_huber_ridge,
+    pack_local_runtime_balanced_microbatches,
     plan_dp_runtime_balanced_partitions,
+    validate_runtime_balancing_args,
 )
 
 
@@ -75,7 +78,9 @@ class TestRuntimeBalancing(unittest.TestCase):
 
         # Planner must cleanly fall back when model is not ready.
         specs = [SampleCostSpec(i, 1024 + (i % 4) * 512) for i in range(8)]
-        plan = plan_dp_runtime_balanced_partitions(specs, dp_size=2, token_capacity=4096, cost_model=model, bucket=bucket)
+        plan = plan_dp_runtime_balanced_partitions(
+            specs, dp_size=2, token_capacity=4096, cost_model=model, bucket=bucket
+        )
         self.assertFalse(plan.used_runtime_model)
         self.assertEqual(plan.fallback_reason, "bucket_model_not_ready_using_seqlen_fallback")
 
@@ -105,10 +110,7 @@ class TestRuntimeBalancing(unittest.TestCase):
 
         # Construct heterogeneous batch: all samples have the SAME seq_len=2000,
         # but half have heavy vision patches (3000) and half are text-only (0).
-        specs = [
-            SampleCostSpec(i, seq_len=2000, vision_patches=3000 if i < 4 else 0)
-            for i in range(8)
-        ]
+        specs = [SampleCostSpec(i, seq_len=2000, vision_patches=3000 if i < 4 else 0) for i in range(8)]
         # Naive seqlen-only split puts samples 0..3 (all heavy vision) on rank 0
         # and 4..7 (text only) on rank 1 -> severe makespan imbalance.
         naive_rank0_ms = sum(
@@ -160,6 +162,52 @@ class TestRuntimeBalancing(unittest.TestCase):
                 if offset not in dummies:
                     all_real_indices.extend(mb)
         self.assertEqual(sorted(all_real_indices), [0, 1, 2, 3, 4, 5])
+
+    def test_cross_dp_state_sync_and_pending_cap_and_arg_validation(self) -> None:
+        bucket = CostBucketKey(model_type="qwen4_moe", tp_size=8)
+        rank0 = MicrobatchRuntimeCostModel(min_fit_samples=10, prior_reg=1e-3)
+        rank1 = MicrobatchRuntimeCostModel(min_fit_samples=10, prior_reg=1e-3)
+        true_beta = (1.0, 2.0, 0.5, 0.0, 5.0, 0.0)
+        obs = []
+        for i in range(20):
+            s = [SampleCostSpec(0, 1000 + i * 100, vision_patches=(i % 4) * 512)]
+            x = extract_microbatch_features(s)
+            y = sum(a * b for a, b in zip(x, true_beta, strict=True))
+            obs.append(MicrobatchObservation(features=x, duration_ms=y))
+        rank0.merge_observations(bucket, obs)
+        passed, _, _ = rank0.fit(bucket)
+        self.assertTrue(passed)
+        # Broadcast state from rank 0 to rank 1 -> identical plans on both ranks.
+        rank1.import_state(rank0.export_state())
+        specs = [SampleCostSpec(i, 2000, vision_patches=(i % 2) * 2048) for i in range(8)]
+        p0 = plan_dp_runtime_balanced_partitions(
+            specs, dp_size=2, token_capacity=4096, cost_model=rank0, bucket=bucket
+        )
+        p1 = plan_dp_runtime_balanced_partitions(
+            specs, dp_size=2, token_capacity=4096, cost_model=rank1, bucket=bucket
+        )
+        self.assertEqual(p0, p1)
+
+        local_mbs, local_dummies = pack_local_runtime_balanced_microbatches(
+            specs[:4], num_microbatches=2, token_capacity=4096, cost_model=rank1, bucket=bucket
+        )
+        self.assertEqual(len(local_mbs), 2)
+        self.assertEqual(local_dummies, set())
+
+        # Pending CUDA event buffer is bounded by max_pending.
+        class _DummyEv:
+            def record(self) -> None:
+                pass
+
+        collector = MicrobatchTimingCollector(max_pending=2)
+        for i in range(5):
+            collector.end_cuda_microbatch((bucket, (1.0, 0.0, 0.0, 0.0, 0.0, 0.0), _DummyEv(), _DummyEv(), False))
+        self.assertEqual(len(collector._pending), 2)
+
+        # Startup argument validation rejects invalid flags.
+        bad_args = type("Args", (), {"runtime_balance_huber_delta": -1.0})()
+        with self.assertRaises(ValueError):
+            validate_runtime_balancing_args(bad_args)
 
 
 if __name__ == "__main__":
