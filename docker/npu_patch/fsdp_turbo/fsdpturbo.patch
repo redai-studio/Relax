@@ -2026,6 +2026,27 @@ diff --git a/fsdp_turbo/memory/swap_activation/tensor_swap_manager.py b/fsdp_tur
              return swap_tensor
 
          def _on_get_saved_tensor(tensor) -> torch.Tensor:
+diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py b/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py
+--- a/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py
++++ b/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py
+@@ -261,8 +261,15 @@
+             valid = (block_ids.unsqueeze(-1) >= 0).expand(-1, -1, -1, block_size).flatten(-2)
+             valid = valid & (positions < key_count) & (positions < visible)
+             safe_positions = positions.clamp(0, key_count - 1).long()
+-            batch_ids = torch.arange(batch, device=q.device).view(batch, 1, 1)
+-            selected_k = index_k[batch_ids, safe_positions]
++            if index_k.device.type == "npu":
++                if batch > 1:
++                    offset = torch.arange(batch, device=q.device).view(batch, 1, 1)
++                    safe_positions = safe_positions + offset * index_k.size(1)
++                rows = index_k.flatten(0, 1).index_select(0, safe_positions.flatten())
++                selected_k = rows.view(*safe_positions.shape, index_k.size(-1))
++            else:
++                batch_ids = torch.arange(batch, device=q.device).view(batch, 1, 1)
++                selected_k = index_k[batch_ids, safe_positions]
+             per_head = torch.einsum("bshd,bstd->bsht", local_q.float(), selected_k.float())
+             local_scores = (per_head.relu_() * local_weights.float().unsqueeze(-1)).sum(dim=2)
+             local_scores.masked_fill_(~valid, -torch.inf)
 diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/engram/host_offload_engram.py b/fsdp_turbo/models/deepseek/deepseek_v41/engram/host_offload_engram.py
 --- a/fsdp_turbo/models/deepseek/deepseek_v41/engram/host_offload_engram.py
 +++ b/fsdp_turbo/models/deepseek/deepseek_v41/engram/host_offload_engram.py
