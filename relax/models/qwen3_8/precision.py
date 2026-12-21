@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Selective MoE FP8 compute and parameter storage for Qwen3.8 Flash Next.
+"""Selective MoE FP8 compute and parameter storage for Qwen3.8 and Qwen4.
 
 The GDN input projection contains small gate sections which make its TP shards
 incompatible with block-scaled FP8. Keep attention, vision, PLE and MTP in
@@ -17,6 +17,7 @@ import torch
 
 from relax.utils.logging_utils import get_logger
 from relax.utils.quant_cast import get_hf_quantization_config
+from relax.utils.quant_cast.routed_fp8 import is_routed_expert_projection
 
 
 logger = get_logger(__name__)
@@ -101,6 +102,22 @@ def _store_mxfp8_weights(module: torch.nn.Module) -> None:
         module.register_parameter(name, quantized)
 
 
+def _validate_blockwise_recipe(config: Any) -> None:
+    """Check the effective TE recipe, including import-time scale defaults."""
+    from megatron.core.fp8_utils import get_fp8_recipe
+    from transformer_engine.common.recipe import Float8BlockScaling, Format
+
+    recipe = get_fp8_recipe(config)
+    if not isinstance(recipe, Float8BlockScaling) or recipe.fp8_format != Format.E4M3:
+        raise ValueError("Qwen blockwise experts require the TE E4M3 blockwise recipe")
+    if (recipe.x_block_scaling_dim, recipe.w_block_scaling_dim) != (1, 2):
+        raise ValueError("Expected 1x128 activations and 128x128 weights")
+    if any(
+        q.power_2_scale for q in (recipe.fp8_quant_fwd_inp, recipe.fp8_quant_fwd_weight, recipe.fp8_quant_bwd_grad)
+    ):
+        raise ValueError("Set NVTE_FP8_BLOCK_SCALING_FP32_SCALES=1 before importing Transformer Engine")
+
+
 def configure_fp8(model: torch.nn.Module, args: Namespace) -> dict[str, str]:
     """Configure TE layers before DDP; optionally replace expert weight
     storage."""
@@ -143,6 +160,9 @@ def configure_fp8(model: torch.nn.Module, args: Namespace) -> dict[str, str]:
     from megatron.core.quantization.quant_config import MatchContext, QuantizationConfig
     from transformer_engine import pytorch as te
 
+    if recipe == "blockwise":
+        _validate_blockwise_recipe(model.config)
+
     plan: dict[str, str] = {}
     pending = []
     for name, module in model.named_modules():
@@ -150,13 +170,16 @@ def configure_fp8(model: torch.nn.Module, args: Namespace) -> dict[str, str]:
             continue
         if not callable(getattr(module, "finish_init", None)):
             raise RuntimeError(f"Qwen3.8 FP8 requires MCore per-module precision support for {name}")
-        parts = name.split(".")
-        expert = (
-            bool({"experts", "shared_experts"}.intersection(parts))
-            and parts[-1] in ("linear_fc1", "linear_fc2")
-            and "mtp" not in parts
-            and "vision_model" not in parts
-        )
+        if recipe == "blockwise":
+            expert = is_routed_expert_projection(name)
+        else:
+            parts = name.split(".")
+            expert = (
+                bool({"experts", "shared_experts"}.intersection(parts))
+                and parts[-1] in ("linear_fc1", "linear_fc2")
+                and "mtp" not in parts
+                and "vision_model" not in parts
+            )
         if expert:
             if primary_fp8 and getattr(module, "single_grouped_weight", False):
                 raise ValueError("Qwen3.8 FP8 parameter storage requires individual expert weights")

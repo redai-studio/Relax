@@ -320,7 +320,7 @@ def test_forward_only_skips_fp32_output_for_models_without_parameter(monkeypatch
 
     monkeypatch.setattr(training, "get_log_probs_and_entropy", score)
     monkeypatch.setattr(training, "get_batch", lambda *a, **kw: batch)
-    monkeypatch.setattr(training, "get_model_config", lambda m: SimpleNamespace(timers=None))
+    monkeypatch.setattr(training, "get_model_config", lambda m: SimpleNamespace(timers=None, fp8=None))
     monkeypatch.setattr(training.mpu, "is_pipeline_last_stage", lambda: True)
 
     for model, expected_dtype in [

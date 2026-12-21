@@ -32,7 +32,19 @@ class _FakeModel:
 
 
 @pytest.mark.parametrize("memory_level", [0, 1, 2])
-def test_forward_only_does_not_merge_dynamic_cp_aggregate_outputs(monkeypatch, memory_level):
+@pytest.mark.parametrize(
+    ("recipe", "dropout", "prefix", "training"),
+    [
+        (None, 0.0, "", False),
+        ("blockwise", 0.0, "", True),
+        ("blockwise", 0.1, "", False),
+        ("blockwise", 0.0, "ref_", False),
+        ("tensorwise", 0.0, "", False),
+    ],
+)
+def test_forward_only_does_not_merge_dynamic_cp_aggregate_outputs(
+    monkeypatch, memory_level, recipe, dropout, prefix, training
+):
     """Per-microbatch aggregates must not enter per-sample CP collectives."""
     model_module = pytest.importorskip("relax.backends.megatron.model")
     cp_utils = pytest.importorskip("relax.backends.megatron.cp_utils")
@@ -46,6 +58,8 @@ def test_forward_only_does_not_merge_dynamic_cp_aggregate_outputs(monkeypatch, m
 
     args = Namespace(
         allgather_cp=False,
+        advantage_estimator="grpo",
+        lora_dropout=0.0,
         custom_megatron_before_log_prob_hook_path=None,
         data_pad_size_multiplier=1,
         dynamic_context_parallel=True,
@@ -75,10 +89,14 @@ def test_forward_only_does_not_merge_dynamic_cp_aggregate_outputs(monkeypatch, m
     fake_model = _FakeModel()
 
     monkeypatch.setattr(model_module, "get_batch", lambda *_, **__: batch)
-    monkeypatch.setattr(model_module, "get_model_config", lambda _: SimpleNamespace(timers="unused"))
+    config = SimpleNamespace(
+        timers=None, fp8="e4m3" if recipe else None, fp8_recipe=recipe, hidden_dropout=dropout, attention_dropout=0.0
+    )
+    monkeypatch.setattr(model_module, "get_model_config", lambda _: config)
     monkeypatch.setattr(model_module.mpu, "is_pipeline_last_stage", lambda: True)
 
     def fake_forward_backward_func(**kwargs):
+        assert fake_model.training is training
         output, callback = kwargs["forward_step_func"](iterator, fake_model)
         _, result = callback(output)
         events.append("forward")
@@ -97,17 +115,19 @@ def test_forward_only_does_not_merge_dynamic_cp_aggregate_outputs(monkeypatch, m
             "num_tokens": [torch.tensor([2])],
         }
 
+    monkeypatch.setattr(model_module, "get_log_probs_and_entropy", aggregate_callback)
     result = model_module.forward_only(
         aggregate_callback,
         args,
         [fake_model],
         [iterator],
         [1],
+        store_prefix=prefix,
         per_sample_output=False,
     )
 
-    assert result["sum_neg_log_prob"][0].item() == 5.0
-    assert result["num_tokens"][0].item() == 2
+    assert result[prefix + "sum_neg_log_prob"][0].item() == 5.0
+    assert result[prefix + "num_tokens"][0].item() == 2
     assert fake_model.training is True
     assert events == ["forward"] + (["release"] if memory_level else [])
 

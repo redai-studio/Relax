@@ -697,3 +697,47 @@ def test_hf_loader_passes_original_values_to_optimizer_and_releases_capture(chec
     else:
         optimizer.reload_model_params.assert_not_called()
     assert bridge.unquantized_state_dict is None
+
+
+def test_qwen_blockwise_configures_only_backbone_routed_projections(monkeypatch, precision):
+    te = pytest.importorskip("transformer_engine.pytorch", exc_type=ImportError)
+    fp8 = pytest.importorskip("megatron.core.fp8_utils", exc_type=ImportError)
+    from transformer_engine.common.recipe import Float8BlockScaling, Format, QParams
+
+    recipe = Float8BlockScaling(fp8_format=Format.E4M3)
+    monkeypatch.setattr(fp8, "get_fp8_recipe", lambda config: recipe)
+    for field in ("fp8_quant_fwd_inp", "fp8_quant_fwd_weight", "fp8_quant_bwd_grad"):
+        setattr(recipe, field, QParams(power_2_scale=False))
+    routed = {
+        f"language_model.decoder.layers.{layer}.mlp.experts.linear_fc{fc}" for layer in range(40) for fc in (1, 2)
+    }
+    plain = {
+        "language_model.decoder.layers.0.mlp.shared_experts.linear_fc1",
+        "language_model.decoder.layers.0.mlp.shared_experts.linear_fc2",
+        "language_model.decoder.layers.0.self_attention.linear_qkv",
+        "language_model.decoder.layers.0.self_attention.in_proj",
+        "language_model.decoder.layers.0.self_attention.indexer.wq_b",
+        "language_model.decoder.layers.0.mlp.router",
+        "language_model.decoder.layers.0.attn_hyper_connection",
+        "vision_model.decoder.layers.0.mlp.experts.linear_fc1",
+        "language_model.mtp.layers.0.mlp.experts.linear_fc1",
+        "language_model.output_layer",
+    }
+    modules = {}
+    for name in routed | plain:
+        layer = Mock(spec=te.GroupedLinear if name in routed else te.Linear)
+        layer.finish_init = Mock()
+        layer.named_parameters.return_value = [("weight0", torch.empty(128, 128))]
+        modules[name] = layer
+    model = SimpleNamespace(config=object(), named_modules=modules.items)
+    args = SimpleNamespace(fp8="e4m3", bf16=True, fp8_recipe="blockwise")
+    plan = precision.configure_fp8(model, args)
+    assert {name for name, mode in plan.items() if mode == "blockwise"} == routed
+    for name in routed:
+        modules[name].finish_init.assert_called_once_with(None)
+    for name in plain:
+        assert modules[name].finish_init.call_args.args[0].config["training_recipe"] == {}
+
+    recipe.fp8_quant_fwd_weight = QParams(power_2_scale=True)
+    with pytest.raises(ValueError, match="NVTE_FP8_BLOCK_SCALING_FP32_SCALES"):
+        precision.configure_fp8(model, args)
