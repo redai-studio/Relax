@@ -1428,7 +1428,7 @@ index ffc3133..723ff52 100644
 +        **_gdn_gate_flags(a),
      )
 diff --git a/python/sglang/kernels/ops/attention/linear/fused_sigmoid_gating_recurrent.py b/python/sglang/kernels/ops/attention/linear/fused_sigmoid_gating_recurrent.py
-index cfbb695..27a2ee7 100644
+index cfbb695..cd8a001 100644
 --- a/python/sglang/kernels/ops/attention/linear/fused_sigmoid_gating_recurrent.py
 +++ b/python/sglang/kernels/ops/attention/linear/fused_sigmoid_gating_recurrent.py
 @@ -8,2 +8,6 @@ import triton.language as tl
@@ -1457,7 +1457,13 @@ index cfbb695..27a2ee7 100644
                  )
 -                b_g = -tl.exp(b_A_log) * softplus_x
 
-@@ -806,2 +806,6 @@ def fused_sigmoid_gating_delta_rule_update(
+@@ -422,2 +422,5 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
+             b_beta = b_b
++        elif CACHE_INTERMEDIATE_STATES and not IS_KDA:
++            # Match packed GDN decode: round beta before the FP32 state update.
++            b_beta = tl.sigmoid(b_b).to(b.dtype.element_ty).to(tl.float32)
+         else:
+@@ -806,2 +809,6 @@ def fused_sigmoid_gating_delta_rule_update(
          USE_LOWER_BOUND=lower_bound is not None,
 +        **_gdn_gate_flags(
 +            None if is_kda else a,
