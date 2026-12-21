@@ -36,12 +36,15 @@ class Checkpoint(ExitStack):
         shape = list(weight.get_shape())
         block = 1
         scale = None
-        if weight.get_dtype() not in ("BF16", "F32"):
+        dtype = weight.get_dtype()
+        # Engram keeps full-width E4M3 bytes even in a BF16 checkpoint. Experts pack two E2M1 values per byte.
+        packed_fp4 = dtype == "I8" or (dtype == "U8" and not name.endswith(".engram.embed.weight"))
+        if dtype not in ("BF16", "F32"):
             from transformers.integrations.finegrained_fp8 import Fp8Dequantize
 
             decoder = Fp8Dequantize(None)
-            if weight.get_dtype() in ("I8", "U8"):
-                shape[-1] *= 2  # two FP4 values per byte
+            if packed_fp4:
+                shape[-1] *= 2
             scale = self.tensor(name.removesuffix(".weight") + ".scale")
             height, width = scale.get_shape()
             block = rows // height
@@ -58,9 +61,8 @@ class Checkpoint(ExitStack):
             end = math.ceil((start + j) / block) * block
             values = weight[begin:end]
             if scale is not None:
-                # Transformers dispatches packed FP4 on int8. Preserve both nibbles of U8 shards.
                 if values.dtype == torch.uint8:
-                    values = values.view(torch.int8)
+                    values = values.view(torch.int8 if packed_fp4 else torch.float8_e4m3fn)
                 values = decoder._dequantize_one(
                     values, scale[begin // block : end // block], output_dtype=torch.bfloat16
                 )

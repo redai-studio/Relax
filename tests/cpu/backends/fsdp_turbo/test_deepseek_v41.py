@@ -215,19 +215,25 @@ def test_deepseek_v41_expert_projections_preserve_expert_and_gate_order(tmp_path
     torch.testing.assert_close(dest, torch.tensor([[[1.0, 1.0], [2.0, 2.0]], [[3.0, 3.0], [4.0, 4.0]]]))
 
 
-def test_deepseek_v41_unsigned_fp4_expert_weights(tmp_path: Path) -> None:
-    # E2M1 packs the low nibble first. 0xB2 encodes +1 and -1.5, scaled by 2 here.
+def test_deepseek_v41_unsigned_fp4_experts_and_fp8_engram(tmp_path: Path) -> None:
+    # 0xB2 stores +1 and -1.5 in packed E2M1, but a single -0.625 in E4M3.
+    # Both the expert and the second Engram row have a scale of 2.
     weights = {
         "ffn.experts.0.w2.weight": torch.full((1, 16), 0xB2, dtype=torch.uint8),
         "ffn.experts.0.w2.scale": torch.tensor([[128]], dtype=torch.uint8),
+        "layers.1.engram.embed.weight": torch.full((2, 32), 0xB2, dtype=torch.uint8),
+        "layers.1.engram.embed.scale": torch.tensor([[127], [128]], dtype=torch.uint8),
     }
     save_file(weights, tmp_path / "weights.safetensors")
     index = {"weight_map": dict.fromkeys(weights, "weights.safetensors")}
     (tmp_path / "model.safetensors.index.json").write_text(json.dumps(index))
     dest = torch.empty(1, 1, 32)
+    table = torch.empty(1, 32)
     with Checkpoint(tmp_path) as checkpoint:
         checkpoint.copy_parameter("ffn.experts.down_proj", dest)
+        checkpoint.copy_rows("layers.1.engram.embed.weight", table, rows=2, start=1)
     torch.testing.assert_close(dest, torch.tensor([2.0, -3.0] * 16).reshape(1, 1, 32))
+    torch.testing.assert_close(table, torch.full((1, 32), -1.25))
 
 
 def test_deepseek_v41_shard_crossing_fp8_scale_boundary(tmp_path: Path) -> None:
