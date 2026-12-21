@@ -29,6 +29,9 @@ class Backend:
     def eviction_requested(self, *, require_response: bool = False) -> bool:
         return self.evicted
 
+    def recover_elastic(self, request_ids, deadline):
+        return False
+
     def retire_elastic(self, deadline: float, *, drain: bool, fence: bool, force: bool) -> None:
         self.retired = True
         self.fenced = fence
@@ -292,7 +295,7 @@ def test_scale_in_reports_failure_if_any_selected_replica_cannot_be_released():
     assert pool.needs_cleanup()
 
 
-def test_lost_scoring_response_removes_route_and_fences_the_backend_before_retiring():
+def test_lost_scoring_response_fences_and_retires_when_recovery_unconfirmed():
     pool = GenRMElasticPool(1, {0: BASELINE})
     _, operation = pool.reserve("out", 2, 10)
     backend = Backend()
@@ -456,3 +459,68 @@ async def test_cancellation_while_admission_pending_releases_the_late_lease():
         await asyncio.wait_for(task, timeout=2)
     await asyncio.wait_for(finished.wait(), timeout=2)
     assert not admitted
+
+
+def test_genrm_unknown_requests_recover_only_after_last_lease_and_backend_fence():
+    pool = GenRMElasticPool(1, {0: BASELINE})
+    _, op = pool.reserve("out", 2, 30)
+    recovered = []
+
+    class Recoverable(Backend):
+        def recover_elastic(self, request_ids, deadline):
+            recovered.append(set(request_ids))
+            return True
+
+    backend = Recoverable()
+
+    def start(replica, deadline):
+        replica.pool, replica.endpoint = backend, EXTRA
+
+    pool.execute(op, start)
+    for key in ("first", "second", "last"):
+        assert pool.admit(key + "-base") == BASELINE
+        pool.finish(key + "-base")
+        assert pool.admit(key) == EXTRA
+    pool.finish("first", uncertain=True)
+    pool.finish("second", uncertain=True)
+    pool.retry_cleanup()
+    assert not recovered and not backend.retired
+    assert pool.describe()["current_replicas"] == 1
+    pool.finish("last")
+    pool.retry_cleanup()
+    assert recovered == [{"first", "second"}]
+    assert not backend.retired and pool.describe()["draining_replicas"] == 0
+    assert pool.admit("next") == BASELINE
+    assert pool.admit("back") == EXTRA
+
+
+def test_genrm_recovery_cannot_reopen_admission_during_shutdown():
+    pool = GenRMElasticPool(1, {0: BASELINE})
+    _, op = pool.reserve("out", 2, 30)
+    started, release = Event(), Event()
+
+    class BlockingBackend(Backend):
+        def recover_elastic(self, request_ids, deadline):
+            started.set()
+            assert release.wait(3)
+            return True
+
+    backend = BlockingBackend()
+
+    def start(replica, deadline):
+        replica.pool, replica.endpoint = backend, EXTRA
+
+    pool.execute(op, start)
+    pool.admit("baseline")
+    assert pool.admit("lost") == EXTRA
+    pool.finish("lost", uncertain=True)
+    with ThreadPoolExecutor(max_workers=1) as ex:
+        task = ex.submit(pool.retry_cleanup)
+        try:
+            assert started.wait(3)
+            pool.stop_admission()
+        finally:
+            release.set()
+        task.result(timeout=3)
+    assert pool.describe()["current_replicas"] == 1
+    assert backend.retired and backend.fenced

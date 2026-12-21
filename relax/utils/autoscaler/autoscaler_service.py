@@ -663,6 +663,16 @@ class AutoscalerService(Base):
                 logger.warning(f"Error checking request {req.get('request_id')}: {e}")
 
         for req in completed:
+            if (
+                self.config.genrm_model is not None
+                and req.get("action", "scale_out") == "scale_out"
+                and req.get("status") in {"ACTIVE", "PARTIAL"}
+            ):
+                # Loading can outlast the entire cooldown. PARTIAL also
+                # publishes new engines even when older ones have disappeared.
+                self._state.last_scale_time = req.setdefault("completed_at", time.time())
+                self._state.last_scale_action = ScalingAction.SCALE_OUT
+                self.decision_engine.reset_condition_trackers()
             self._state.pending_requests.remove(req)
             req["status"] = req.get("status", "UNKNOWN")
             self._state.scale_history.appendleft(req)

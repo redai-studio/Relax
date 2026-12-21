@@ -528,6 +528,11 @@ def _launch_server_with_patches(
 
     from sglang.srt.entrypoints.http_server import launch_server
 
+    if launch_gate is not None and getattr(server_args, "tokenizer_worker_num", 1) == 1:
+        from relax.backends.sglang.genrm_fence import install_genrm_fence
+
+        install_genrm_fence()
+
     if Envs.RELAX_SGLANG_RECORD_MEMORY_HISTORY:
         from relax.backends.sglang.memory_snapshot import install_dump_memory_snapshot_route
 
@@ -2331,6 +2336,36 @@ class GenRMEngine(SGLangEngine):
 
     def requires_elastic_retirement(self) -> bool:
         return self.is_evicted() or not self.elastic_server_alive()
+
+    def recover_elastic(self, request_ids: list[str], *, timeout: float) -> bool:
+        """Seal late arrivals, drain both HTTP and scheduler work, then
+        probe."""
+        deadline = time.monotonic() + timeout
+
+        def remaining() -> float:
+            budget = deadline - time.monotonic()
+            if budget <= 0:
+                raise TimeoutError("GenRM recovery deadline exceeded")
+            return budget
+
+        if self.requires_elastic_retirement():
+            return False
+        payload = {"rids": request_ids}
+        # An abort acknowledgement alone doesn't exclude a delayed POST. Seal
+        # those IDs for this process's lifetime before pausing the scheduler.
+        result = self._make_request("relax_genrm_fence", payload, timeout=remaining())
+        if result.get("sealed") is not True:
+            return False
+        self.drain_elastic(fence=True, timeout=remaining())
+        if self.requires_elastic_retirement():
+            return False
+        # An already admitted request may still be in the tokenizer waiting
+        # for resume, even though the scheduler reports an idle cache.
+        result = self._make_request("relax_genrm_fence", payload, timeout=remaining())
+        if result.get("sealed") is not True or result.get("idle") is not True:
+            return False
+        self.continue_generation(timeout=remaining())
+        return self.health_generate(timeout=remaining()) and not self.requires_elastic_retirement()
 
     def drain_elastic(self, *, fence: bool, timeout: float) -> None:
         deadline = time.monotonic() + timeout

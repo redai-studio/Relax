@@ -63,6 +63,7 @@ async def test_genrm_generate_forwards_image_messages_to_judge(elastic):
     assert payload.get("max_completion_tokens", payload.get("max_tokens")) == 17
     assert result.response == "PASS"
     if elastic:
+        assert sent.headers["x-relax-genrm-rid"] == payload["rid"]
         manager.admit_genrm_request.remote.assert_awaited_once_with(payload["rid"])
         manager.finish_genrm_request.remote.assert_awaited_once_with(payload["rid"], False)
 

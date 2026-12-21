@@ -64,6 +64,8 @@ async def test_forced_replica_disconnect_keeps_the_last_partial_checkpoint(judge
         with pytest.raises(PartialGenRMAborted):
             await judge.bind(sample)(MESSAGES, None)
     assert await judge.bind(sample)(MESSAGES, None) == "prefix"
+    for call in post.await_args_list:
+        assert call.kwargs["headers"]["x-relax-genrm-rid"] == call.args[2]["rid"]
     assert [call.args[2]["input_ids"] for call in post.await_args_list] == [[10, 11], [10, 11, 2, 3], [10, 11, 2, 3]]
 
 

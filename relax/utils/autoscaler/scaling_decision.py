@@ -174,8 +174,15 @@ class ScalingDecisionEngine:
         """
         now = time.time()
 
-        # Update debounce state before gates so invalid observations reset streaks.
-        self._update_condition_trackers(aggregated_metrics, self._clock())
+        active_pending = [
+            r for r in pending_requests if not is_scale_request_terminal(r.get("action", "scale_out"), r.get("status"))
+        ]
+        # Offloaded fixed replicas and pending allocations are included in
+        # current_engines, but cannot contribute a valid low-load observation.
+        allow_scale_in = self.config.genrm_model is None or (
+            not active_pending and aggregated_metrics.num_engines == current_engines
+        )
+        self._update_condition_trackers(aggregated_metrics, self._clock(), allow_scale_in=allow_scale_in)
 
         # Missing metrics are not equivalent to an idle engine.
         if aggregated_metrics.is_empty:
@@ -196,7 +203,14 @@ class ScalingDecisionEngine:
             )
             time_since_scale = now - last_scale_time
 
-            if time_since_scale < cooldown_secs:
+            # A sustained live queue can undo a premature GenRM scale-in.
+            # Never bypass the other direction's cooldown or the pending gate.
+            urgent_backlog = (
+                self.config.genrm_model is not None
+                and last_scale_action == ScalingAction.SCALE_IN
+                and self._sustained("scale_out", "queue_backlog", self.config.scale_out_policy.condition_duration_secs)
+            )
+            if time_since_scale < cooldown_secs and not urgent_backlog:
                 logger.debug(
                     f"[Autoscaler] In cooldown: {time_since_scale:.1f}s < {cooldown_secs}s "
                     f"(last action: {last_scale_action.value if last_scale_action else 'none'})"
@@ -210,9 +224,6 @@ class ScalingDecisionEngine:
                 )
 
         # 2. Check for pending scale operations
-        active_pending = [
-            r for r in pending_requests if not is_scale_request_terminal(r.get("action", "scale_out"), r.get("status"))
-        ]
         if active_pending:
             return ScalingDecision(
                 action=ScalingAction.NONE,
@@ -251,7 +262,7 @@ class ScalingDecisionEngine:
 
         # 4. Evaluate scale-in conditions (all conditions must be met)
         # Scale-in requires stricter coverage before removing capacity.
-        if current_engines > max(self.config.min_engines, min_replicas):
+        if allow_scale_in and current_engines > max(self.config.min_engines, min_replicas):
             if aggregated_metrics.coverage < self.config.min_coverage_scale_in:
                 logger.debug(
                     f"[Autoscaler] Scale-in suppressed: coverage {aggregated_metrics.coverage:.2f} "
@@ -285,10 +296,12 @@ class ScalingDecisionEngine:
             metrics_snapshot=aggregated_metrics.to_dict(),
         )
 
-    def _update_condition_trackers(self, metrics: AggregatedMetrics, now: float) -> None:
+    def _update_condition_trackers(
+        self, metrics: AggregatedMetrics, now: float, *, allow_scale_in: bool = True
+    ) -> None:
         """Advance debounce trackers for one observation."""
         valid_out = (not metrics.is_empty) and metrics.coverage >= self.config.min_coverage_scale_out
-        valid_in = (not metrics.is_empty) and metrics.coverage >= self.config.min_coverage_scale_in
+        valid_in = allow_scale_in and (not metrics.is_empty) and metrics.coverage >= self.config.min_coverage_scale_in
         self._advance_direction("scale_out", self.scale_out_conditions, metrics, valid_out, now)
         self._advance_direction("scale_in", self.scale_in_conditions, metrics, valid_in, now)
 

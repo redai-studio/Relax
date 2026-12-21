@@ -17,7 +17,13 @@ import ray
 from relax.backends.sglang.admin_auth import get_engine_admin_headers
 from relax.core.node_group_affinity import genrm_elastic_enabled
 from relax.utils.chat_template import encode_generation_ids
-from relax.utils.genrm_client import GenRMInterrupted, GenRMLease, genrm_request_lease
+from relax.utils.genrm_client import (
+    GENRM_KEEPALIVE_EXPIRY,
+    GenRMInterrupted,
+    GenRMLease,
+    genrm_request_lease,
+    trace_genrm_request,
+)
 from relax.utils.genrm_metrics import observe_genrm_invocation
 from relax.utils.http_utils import _post, is_expected_sglang_499
 from relax.utils.logging_utils import get_logger
@@ -161,7 +167,10 @@ class PartialGenRM:
         if self._client is None:
             concurrency = self.args.reward_max_concurrency or 64
             self._client = httpx.AsyncClient(
-                limits=httpx.Limits(max_connections=concurrency), timeout=None, trust_env=False
+                limits=httpx.Limits(max_connections=concurrency, keepalive_expiry=GENRM_KEEPALIVE_EXPIRY),
+                timeout=None,
+                trust_env=False,
+                event_hooks={"request": [trace_genrm_request]},
             )
         self.active[request_id] = url
         try:
@@ -172,7 +181,13 @@ class PartialGenRM:
             with observe_genrm_invocation() as invocation:
                 if invocation is not None:
                     invocation.attempts += 1
-                result = await _post(self._client, f"{url}/generate", {**payload, "rid": request_id}, max_retries=1)
+                result = await _post(
+                    self._client,
+                    f"{url}/generate",
+                    {**payload, "rid": request_id},
+                    max_retries=1,
+                    headers={"x-relax-genrm-rid": request_id},
+                )
             if lease is not None:
                 lease.observe_response(result)
             return result
