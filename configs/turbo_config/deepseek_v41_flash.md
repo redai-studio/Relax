@@ -42,7 +42,7 @@ For a quick check, run `NUM_STEPS=3 bash "$script"`. The run follows the step co
 
 Use the same Relax revision for both measurements. For the baseline, run the SFT script above with the FSDPTurbo bundled in the original PyTorch 2.13 image. Keep the image's compatibility changes. When the Relax training path changes, measure this baseline again before comparing the FSDPTurbo patch.
 
-In FSDPTurbo, the optimized NPU fallback gathers sparse KV rows with `index_select`. This keeps multi-dimensional indexing off the AI CPU, preserves the masked positions and accumulates gradients for repeated rows. Frozen host Engram tables skip the backward lookup so their sparse gradients cannot affect the global clipping coefficient.
+In FSDPTurbo, the optimized NPU fallback gathers sparse KV rows with `index_select`. This keeps multi-dimensional indexing off the AI CPU, preserves the masked positions and accumulates gradients for repeated rows. Frozen host Engram tables skip the backward lookup so their sparse gradients cannot affect the global clipping coefficient. On NPU, eager attention distributes masked positions across KV rows so zero gradients do not all target row zero. The CP indexer also gathers candidate keys by row and sorts bounded integer positions in FP32. Score ranking and tie order stay unchanged.
 
 Images built from this revision of `Dockerfile.npu_turbo` already include the changes. On the earlier image only, set up the same shell variables as above, including `script`. From the updated Relax root, copy the image package to a fresh shared directory and apply only the affected files. This leaves the original checkout intact.
 

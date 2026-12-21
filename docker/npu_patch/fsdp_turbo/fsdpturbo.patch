@@ -2106,7 +2106,7 @@ diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/engram/host_offload_engram.
 diff --git a/fsdp_turbo/ops/cpu/sparse_attention.py b/fsdp_turbo/ops/cpu/sparse_attention.py
 --- a/fsdp_turbo/ops/cpu/sparse_attention.py
 +++ b/fsdp_turbo/ops/cpu/sparse_attention.py
-@@ -67,8 +67,18 @@
+@@ -67,8 +67,21 @@
      topk_size = topk_indices.shape[-1]
      topk_indices = topk_indices.to(query.device)
      safe_indices = topk_indices.clamp_min(0).long()
@@ -2115,7 +2115,10 @@ diff --git a/fsdp_turbo/ops/cpu/sparse_attention.py b/fsdp_turbo/ops/cpu/sparse_
 +    # NPU advanced indexing dispatches to AI CPU. Keep the gather on the device
 +    # and let index_select accumulate gradients for repeated rows.
 +    if key_value.device.type == "npu":
-+        row_ids = safe_indices
++        # The mask makes invalid positions contribute zero. Distribute these
++        # updates across rows to avoid serializing all of them on row zero.
++        filler = torch.arange(topk_size, device=query.device, dtype=topk_indices.dtype).remainder(key_value.size(1))
++        row_ids = torch.where(topk_indices >= 0, topk_indices, filler).long()
 +        if batch_size > 1:
 +            offset = torch.arange(batch_size, device=key_value.device).view(batch_size, 1, 1)
 +            row_ids = row_ids + offset * key_value.size(1)
