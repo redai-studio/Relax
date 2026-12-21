@@ -471,6 +471,14 @@ def generation_retry_payload(payload: dict, *, after_no_workers: bool) -> dict:
     return payload if after_no_workers else {**payload, "rid": uuid4().hex}
 
 
+def _note_generation_cleanup_failure(error: BaseException, note: str) -> None:
+    if hasattr(error, "add_note"):
+        error.add_note(note)
+    else:
+        # Python 3.10 still needs the cleanup marker to prevent unsafe resampling.
+        error.__dict__.setdefault("__notes__", []).append(note)
+
+
 async def post_generation_request(
     manager: ReplayManager,
     post: Callable,
@@ -537,13 +545,13 @@ async def post_generation_request(
         try:
             await finish_before_cancellation(store.abandon_response_attempt(rid), "close-replay-attempt")
         except (Exception, asyncio.CancelledError) as cleanup:
-            error.add_note(f"Replay attempt {rid} cleanup failed: {cleanup!r}")
+            _note_generation_cleanup_failure(error, f"Replay attempt {rid} cleanup failed: {cleanup!r}")
         # Acceptance may have committed just before its waiter was cancelled.
         if meta and (not pd_response or pd_owned):
             try:
                 manager.register_producer({"mm_embedding"}).discard_response(meta)
             except Exception as cleanup:
-                error.add_note(f"Replay response cleanup failed: {cleanup!r}")
+                _note_generation_cleanup_failure(error, f"Replay response cleanup failed: {cleanup!r}")
         raise
 
 

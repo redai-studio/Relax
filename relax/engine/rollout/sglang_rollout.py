@@ -388,7 +388,8 @@ async def _abort_for_resample(args: Namespace, url: str, rid: str) -> None:
         workers = await get_router_worker_urls(url.removesuffix("/generate"), client=client)
         if not workers:
             raise RuntimeError(f"No SGLang workers to confirm abort for {rid}")
-        headers = get_engine_admin_headers(args)
+        # Resolving a shared admin key may block on ray.get or file I/O.
+        headers = await asyncio.to_thread(get_engine_admin_headers, args)
         replies = await asyncio.gather(
             *(
                 post(f"{worker}/abort_request", {"rid": rid}, headers=headers, client=client, max_retries=1)
@@ -414,10 +415,10 @@ async def _post_generation(
     resamples = 0
     waited_for_workers = False
     abort_event = getattr(state, "abort_event", None)
-    task = asyncio.current_task()
+    cancelling = getattr(asyncio.current_task(), "cancelling", None)
 
     def check_cancelled() -> None:
-        if task is not None and task.cancelling():
+        if cancelling is not None and cancelling():
             raise asyncio.CancelledError
         if not evaluation and abort_event is not None and abort_event.is_set():
             raise GenerationAborted
@@ -455,7 +456,8 @@ async def _post_generation(
                 try:
                     await asyncio.wait_for(_abort_for_resample(args, url, rid), timeout=10.0)
                 except Exception as cleanup:
-                    error.add_note(f"Cannot confirm SGLang abort for {rid}: {cleanup!r}")
+                    if hasattr(error, "add_note"):
+                        error.add_note(f"Cannot confirm SGLang abort for {rid}: {cleanup!r}")
                     raise error from cleanup
                 check_cancelled()
                 payload = generation_retry_payload(payload, after_no_workers=False)

@@ -9,6 +9,7 @@ from argparse import Namespace
 from contextlib import asynccontextmanager
 from functools import partial
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -81,22 +82,32 @@ async def _mock_router(monkeypatch, transport):
 _UPSTREAM_ERROR = {"error": {"code": "call_upstream_request_error"}}
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("replay", [False, True])
-async def test_resample_cancels_wire_rid_before_opening_new_attempt(monkeypatch, replay):
+def _replay_request(monkeypatch):
+    from relax.distributed.replay_manager.config import ReplayConfig
+    from relax.distributed.replay_manager.core import ReplayInventory, ReplayManager
+    from relax.distributed.replay_manager.storage import TQReplayStorage
     from relax.engine.rollout import sglang_rollout as rollout
 
+    config = ReplayConfig(delivery="reference", run_id="a")
+    inventory = ReplayInventory(config, lambda _: None)
+    store = TQReplayStorage(config, inventory=inventory)
+    manager = ReplayManager(config=config, store_factory=lambda: store)
+    monkeypatch.setattr(rollout, "replay_data_manager", manager)
+    return manager.register_producer({"moe"}).request_options(), inventory
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replay,evaluation", [(False, False), (True, False), (False, True)])
+async def test_resample_cancels_wire_rid_before_opening_new_attempt(monkeypatch, replay, evaluation):
+    from relax.engine.rollout import sglang_rollout as rollout
+
+    state = SimpleNamespace(abort_event=asyncio.Event())
+    if evaluation:
+        state.abort_event.set()  # A training abort must not cancel evaluation.
     payload = {"input_ids": [1], "sampling_params": {"temperature": 0.8}}
     if replay:
-        from relax.distributed.replay_manager.config import ReplayConfig
-        from relax.distributed.replay_manager.core import ReplayInventory, ReplayManager
-        from relax.distributed.replay_manager.storage import TQReplayStorage
-
-        config = ReplayConfig(delivery="reference", run_id="a")
-        store = TQReplayStorage(config, inventory=ReplayInventory(config, lambda _: None))
-        manager = ReplayManager(config=config, store_factory=lambda: store)
-        monkeypatch.setattr(rollout, "replay_data_manager", manager)
-        payload.update(manager.register_producer({"moe"}).request_options())
+        options, _ = _replay_request(monkeypatch)
+        payload.update(options)
 
     sent, aborted = [], []
 
@@ -135,15 +146,37 @@ async def test_resample_cancels_wire_rid_before_opening_new_attempt(monkeypatch,
             router_cb_timeout_duration_secs=0,
             sglang_admin_api_key="test",
         )
-        result = await rollout._post_generation(
-            args, SimpleNamespace(abort_event=asyncio.Event()), "http://router/generate", payload, None, False
-        )
+        result = await rollout._post_generation(args, state, "http://router/generate", payload, None, evaluation)
     assert result["text"] == "success"
     assert len(sent) == len({data["rid"] for data in sent}) == 2 + int(replay)
     if replay:
         assert sent[0]["rid"] == payload["rid"]
         assert all(data["rid"].startswith("relax-r3-attempt-") for data in sent)
     assert all(data == {**payload, "rid": data["rid"]} for data in sent)
+
+
+@pytest.mark.asyncio
+async def test_resample_preserves_upstream_error_when_replay_cleanup_fails(monkeypatch):
+    from relax.engine.rollout import sglang_rollout as rollout
+
+    payload, inventory = _replay_request(monkeypatch)
+    close = Mock(side_effect=OSError("Replay registry unavailable"))
+    monkeypatch.setattr(inventory, "finish_response_attempt", close)
+    requests = []
+    upstream = httpx.Response(500, json=_UPSTREAM_ERROR)
+
+    async def transport(request):
+        requests.append(request.url.path)
+        return upstream
+
+    async with _mock_router(monkeypatch, transport):
+        with pytest.raises(httpx.HTTPStatusError) as exc:
+            await rollout._post_generation(
+                Namespace(fully_async=False), None, "http://router/generate", payload, None, False
+            )
+    close.assert_called_with(payload["rid"])
+    assert exc.value.response is upstream
+    assert requests == ["/generate"]
 
 
 @pytest.mark.asyncio
