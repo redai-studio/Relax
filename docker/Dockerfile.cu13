@@ -572,7 +572,7 @@ RUN . /etc/relax_build.env && \
 # SM90 can share DSA backward signatures after making the length clamp dynamic;
 # SM100 kernels retain width-dependent compile-time tuning.
 # The Blackwell Muon recipes use the delivery wheel with the image's existing Torch and Triton.
-# cu130 pins cuBLAS 13.1.1.3. Apply NVIDIA's split-K fix (6580689) after dependency resolution.
+# On Hopper, apply NVIDIA's cuBLAS split-K fix (6580689) after cu130 dependency resolution.
 RUN --mount=type=bind,source=docker/patch/cudnn/1.32.0-dsa-sm90-signature-cache.patch,target=/tmp/cudnn-dsa.patch \
     if [ "$RELAX_GPU_ARCH" = "hopper" ]; then \
         CUDNN_SITE="$(python -c 'import importlib.metadata as m; \
@@ -581,13 +581,13 @@ RUN --mount=type=bind,source=docker/patch/cudnn/1.32.0-dsa-sm90-signature-cache.
             print(m.distribution("nvidia-cudnn-frontend").locate_file(""))')" && \
         patch --batch --forward --fuzz=0 -d "$CUDNN_SITE" -p1 < /tmp/cudnn-dsa.patch && \
         python -m py_compile "$CUDNN_SITE/cudnn/deepseek_sparse_attention/sparse_attention_backward/_interface_sm90.py" \
-            "$CUDNN_SITE/cudnn/deepseek_sparse_attention/sparse_attention_backward/dsa_bwd_sm90.py"; \
+            "$CUDNN_SITE/cudnn/deepseek_sparse_attention/sparse_attention_backward/dsa_bwd_sm90.py" && \
+        python -m pip install --no-cache-dir --no-deps --only-binary=:all: 'nvidia-cublas==13.1.2.11'; \
     elif [ "$RELAX_GPU_ARCH" = "blackwell" ]; then \
         printf '%s\n' 'emerging-optimizers==0.3.0 --hash=sha256:e993682a8b93b6953b3056b0d4e2714e3a3182b0c85f456bcc78d76cd7b47429' | \
             python -m pip install --no-cache-dir --only-binary=:all: --no-deps --require-hashes -r /dev/stdin && \
         python -c "from emerging_optimizers.orthogonalized_optimizers import Muon; from emerging_optimizers.registry import get_optimizer_cls; assert get_optimizer_cls('muon') is Muon"; \
     fi && \
-    python -m pip install --no-cache-dir --no-deps --only-binary=:all: 'nvidia-cublas==13.1.2.11' && \
     python /opt/relax/validate_hybridep_install.py && \
     python /opt/relax/validate_final_runtime.py && \
     sed 's/^ray==2\.56\.1$/ray==2.56.1.*/' "$PIP_CONSTRAINT" > /etc/relax-cu130-runtime-constraints.txt
