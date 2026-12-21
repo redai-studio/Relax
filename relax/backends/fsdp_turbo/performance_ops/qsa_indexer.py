@@ -175,7 +175,7 @@ def qsa_lightning_selected_token_mask(
     raw_keys: torch.Tensor,
     full_cos: torch.Tensor,
     full_sin: torch.Tensor,
-    attention_mask: torch.Tensor,
+    attention_mask: torch.Tensor | None,
     k_norm: Callable[[torch.Tensor], torch.Tensor],
     *,
     token_budget: int,
@@ -192,6 +192,8 @@ def qsa_lightning_selected_token_mask(
     When ``return_block_ids`` is true, dense-prefix rows are omitted; the
     attention adapter restores them with ``complete_block_ids``.
     """
+    if attention_mask is None and not (return_token_ids or return_block_ids):
+        raise ValueError("An attention mask is required for dense mask output")
     if return_token_ids and return_block_ids:
         raise ValueError("return_token_ids and return_block_ids are mutually exclusive")
     if id2mask_implementation not in ("eager", "triton"):
@@ -373,16 +375,15 @@ def qwen4_exp_qsa_indexer_forward_lightning(
     self,
     hidden_states: torch.Tensor,
     position_embeddings: tuple[torch.Tensor, torch.Tensor],
-    attention_mask: torch.Tensor,
+    attention_mask: torch.Tensor | None,
     past_key_values=None,
     return_block_ids: bool = False,
 ) -> torch.Tensor:
     """Drop-in frozen Qwen4ExpTextQSAIndexer forward using CANN V2."""
     batch, sequence, _ = hidden_states.shape
     full_cos, full_sin = position_embeddings
-    if return_block_ids:
-        raise NotImplementedError("Block-ID attention is not supported by this adapter")
-    if self.qsa_triton_validate_prefix_mask:
+    # Grouped adapters already enforce a stricter, unpadded causal mask.
+    if self.qsa_triton_validate_prefix_mask and not return_block_ids:
         from ..performance import validate_lightning_mask
 
         validate_lightning_mask(attention_mask, sequence, full_cos.shape[1])
