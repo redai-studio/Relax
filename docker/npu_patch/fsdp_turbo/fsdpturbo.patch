@@ -2243,6 +2243,19 @@ diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/runtime.py b/fsdp_turbo/mod
 
 
  _SLOTS = (
+diff --git a/fsdp_turbo/ops/cpu/rope.py b/fsdp_turbo/ops/cpu/rope.py
+--- a/fsdp_turbo/ops/cpu/rope.py
++++ b/fsdp_turbo/ops/cpu/rope.py
+@@ -25,7 +25,8 @@
+     if inverse:
+         sin = -sin
+     if interleaved:
+-        left, right = value[..., ::2], value[..., 1::2]
++        # Use a single stacked gradient instead of two strided slice scatters.
++        left, right = value.unflatten(-1, (-1, 2)).unbind(-1)
+     else:
+         left, right = value.chunk(2, -1)
+     real = left * cos - right * sin
 diff --git a/fsdp_turbo/ops/cpu/sparse_attention.py b/fsdp_turbo/ops/cpu/sparse_attention.py
 --- a/fsdp_turbo/ops/cpu/sparse_attention.py
 +++ b/fsdp_turbo/ops/cpu/sparse_attention.py
