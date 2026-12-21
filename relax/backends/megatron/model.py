@@ -2834,12 +2834,19 @@ def initialize_model_and_optimizer(
     """
 
     if torch.version.hip:
-        import megatron.core.dist_checkpointing.strategies.filesystem_async as filesystem_async_module
+        try:
+            import megatron.core.dist_checkpointing.strategies.filesystem_async as filesystem_async_module
+        except ModuleNotFoundError:
+            try:
+                import nvidia_resiliency_ext.checkpointing.async_ckpt.filesystem_async as filesystem_async_module
+            except ModuleNotFoundError:
+                filesystem_async_module = None
 
-        from relax.utils.rocm_checkpoint_writer import ROCmFileSystemWriterAsync
+        if filesystem_async_module is not None:
+            from relax.utils.rocm_checkpoint_writer import ROCmFileSystemWriterAsync
 
-        filesystem_async_module.FileSystemWriterAsync = ROCmFileSystemWriterAsync
-        logger.info("[ROCm] Applied FileSystemWriterAsync patch for HIP compatibility")
+            filesystem_async_module.FileSystemWriterAsync = ROCmFileSystemWriterAsync
+            logger.info("[ROCm] Applied FileSystemWriterAsync patch for HIP compatibility")
 
     model, optimizer, opt_param_scheduler = setup_model_and_optimizer(args, role)
     model[0].role = role
