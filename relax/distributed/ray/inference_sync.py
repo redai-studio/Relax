@@ -9,8 +9,8 @@ from typing import Any, Callable
 
 import requests
 
-from relax.agentic import overlaps_agentic_eval
 from relax.distributed.settlement import wait_all
+from relax.engine.rollout.eval_overlap import requires_eval_barrier
 from relax.engine.sft.runtime import is_offline_mode, overlaps_sft_step_tail
 from relax.utils import tracing
 from relax.utils.logging_utils import get_logger
@@ -64,7 +64,7 @@ def check_services_health(args: Namespace, *, managed: bool = False) -> tuple[bo
             else:
                 time.sleep(1)
     except Exception as e:
-        if component_recovery:
+        if component_recovery or requires_eval_barrier(args):
             raise
         logger.warning(
             f"Error checking rollout service: {e}, maybe caused by rollout server failure. "
@@ -100,8 +100,8 @@ def wait_for_previous_eval(max_wait_seconds: int | None) -> None:
     try:
         rollout_serve_url = get_serve_url("rollout")
         start_time = time.monotonic()
-        # Agentic eval has no overall deadline. Bound each request so a dead peer is still detected.
-        params = {"wait_seconds": 5} if max_wait_seconds is None else None
+        # Bound each long poll so a dead peer is still detected.
+        params = {"wait_seconds": 5}
         while True:
             response = requests.get(f"{rollout_serve_url}/is_eval_done", params=params, timeout=10)
             response.raise_for_status()
@@ -119,8 +119,6 @@ def wait_for_previous_eval(max_wait_seconds: int | None) -> None:
                 )
                 break
             logger.info("Waiting for previous evaluation to finish before updating weights...")
-            if max_wait_seconds is not None:
-                time.sleep(10)
     except Exception as e:
         if max_wait_seconds is None:
             raise
@@ -134,7 +132,7 @@ def _end_rollout_update(config: Namespace, step: int, *, managed: bool) -> None:
         response = requests.get(f"{get_serve_url('rollout')}/end_update_weight", timeout=config.rollout_http_timeout)
         response.raise_for_status()
     except Exception as exc:
-        if getattr(config, "inference_recovery", False):
+        if getattr(config, "inference_recovery", False) or requires_eval_barrier(config):
             raise
         logger.warning(f"Error ending update weight for rollout_id {step}: {exc}")
 
@@ -147,7 +145,7 @@ def _evaluate_rollout(config: Namespace, step: int, *, asynchronous: bool, manag
             response = requests.get(f"{rollout_url}/evaluate", params={"train_step": step})
             response.raise_for_status()
         except Exception as exc:
-            if overlaps_agentic_eval(config):
+            if requires_eval_barrier(config):
                 raise
             logger.warning(f"Error during actor post-train evaluation for rollout_id {step}: {exc}")
     finally:
@@ -174,13 +172,12 @@ def complete_inference_step(
         settle(train_group.async_inference_call("finish_training_metrics", step))
         return
     asynchronous = config.fully_async or config.hybrid
-    # An agent may run longer than the legacy 30-minute best-effort wait.
-    # Never swap the model underneath an unfinished Agentic evaluation.
-    overlap_eval = overlaps_agentic_eval(config)
-    eval_timeout = None if overlap_eval else 1800
+    # Never swap the model underneath an overlapping evaluation.
+    strict_eval = requires_eval_barrier(config)
+    eval_timeout = None if strict_eval else 1800
     # Without offload the Actor can consume the partition before Rollout
     # finishes its own evaluation barrier.
-    if asynchronous or (overlap_eval and not config.offload_rollout):
+    if asynchronous or (strict_eval and not config.offload_rollout):
         wait_for_previous_eval(eval_timeout)
     if asynchronous:
         started = time.monotonic()

@@ -50,6 +50,7 @@ from relax.distributed.replay_manager import replay_data_manager
 from relax.distributed.replay_manager.producer import PendingSampleWrite
 from relax.engine.rollout import on_policy_distillation as opd
 from relax.engine.rollout.base_types import RolloutFnEvalOutput, RolloutFnTrainOutput
+from relax.engine.rollout.eval_overlap import eval_progress, wait_for_scheduled_eval
 from relax.utils import tracing, tracking_utils
 from relax.utils.agentic_obs import agentic_obs_enabled, collect_agentic_observations
 from relax.utils.genrm_metrics import GenRMMetrics, collect_genrm_metrics
@@ -738,7 +739,12 @@ class AgenticResidentPipeline:
         # can be active, so carrying it again would make the next open fail.
         # Zero staleness blocks the next rollout until training consumes this
         # partition, so it cannot leave debt for that next rollout to fill.
-        if self.args.fully_async and self.args.max_staleness > 0 and not context.final_backfill:
+        if (
+            self.args.fully_async
+            and self.args.max_staleness > 0
+            and not context.final_backfill
+            and not wait_for_scheduled_eval(self.args, context.rollout_id)
+        ):
             return (
                 get_local_rollout_manager().training_weight_updating
                 and self.transfer_domain.previous_debt == 0
@@ -952,6 +958,8 @@ class AgenticResidentPipeline:
             self._boundary_pause_reason = "offload"
         elif self._final_generation_step(context):
             self._boundary_pause_reason = "final_drain"
+        elif wait_for_scheduled_eval(self.args, context.rollout_id):
+            self._boundary_pause_reason = "eval"
         elif get_local_rollout_manager().training_weight_updating or self.transfer_domain.total_debt:
             self._boundary_pause_reason = "weight_update"
         else:
@@ -1226,6 +1234,8 @@ async def _eval_groups(
         if task.cancelled() or task.exception() is not None:
             return
         progress.update(sample_count)
+        if admission := eval_progress.get():
+            admission.advance(sample_count)
         group = task.result()
         if not first_sample_logged and group is not None and group.samples:
             sample = group.samples[0]
@@ -1528,12 +1538,20 @@ async def _eval_rollout(
     results = {}
     eval_metrics = {}
     reward_key = args.eval_reward_key or args.reward_key
+    # Agentic datasets run sequentially. Only fractional admission needs
+    # all post-filter sample counts before the first group completes.
+    prepared = {}
+    if admission := eval_progress.get():
+        for index, cfg in enumerate(args.eval_datasets):
+            prepared[index] = await asyncio.to_thread(_build_eval_samples, args, cfg)
+            admission.register(len(prepared[index]))
     for dataset_index, dataset_cfg in enumerate(args.eval_datasets):
-        samples = (
-            await asyncio.to_thread(_build_eval_samples, args, dataset_cfg)
-            if overlaps_agentic_eval(args)
-            else _build_eval_samples(args, dataset_cfg)
-        )
+        if prepared:
+            samples = prepared.pop(dataset_index)
+        elif overlaps_agentic_eval(args):
+            samples = await asyncio.to_thread(_build_eval_samples, args, dataset_cfg)
+        else:
+            samples = _build_eval_samples(args, dataset_cfg)
         progress = tqdm(total=len(samples), desc=f"Eval {dataset_cfg.name}", unit="sample")
         grouped_samples: dict[int, list[Sample]] = {}
         for sample in samples:

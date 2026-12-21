@@ -14,15 +14,21 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from ray import serve
 
-from relax.agentic import overlaps_agentic_eval
 from relax.components.base import Base
 from relax.components.recovery import RecoveryGate
 from relax.distributed.coordination import PeerStepBarrier
 from relax.distributed.ray.placement_group import create_rollout_manager
 from relax.engine.rollout.base_types import DatasetStateMismatchError, EvalJudgeError
+from relax.engine.rollout.eval_overlap import (
+    eval_rollout_start_ratio,
+    overlaps_eval,
+    requires_eval_barrier,
+    wait_for_scheduled_eval,
+)
 from relax.utils import tracing
 from relax.utils.env import Envs
 from relax.utils.http_utils import _wrap_ipv6
+from relax.utils.misc import should_run_periodic_action
 from relax.utils.tq.lifecycle import attach_tq_client, training_partition_steps
 
 
@@ -377,9 +383,7 @@ class Rollout(Base):
 
         step = local_step + 1
 
-        should_eval = (step % self.config.eval_interval == 0) or (
-            self.num_rollout_per_epoch is not None and step % self.num_rollout_per_epoch == 0
-        )
+        should_eval = should_run_periodic_action(local_step, self.config.eval_interval, self.num_rollout_per_epoch)
         self._logger.info(f"Checking whether to evaluate rollout {step}, should_eval: {should_eval}")
         return should_eval
 
@@ -442,7 +446,11 @@ class Rollout(Base):
         del rollout
         self._peer_barrier = peers
 
-    def _start_eval(self, rollout_id: int) -> asyncio.Future:
+    async def _start_eval(self, rollout_id: int, *, initial: bool = False) -> asyncio.Future:
+        if 0 < eval_rollout_start_ratio(self.config) < 1 and (initial or rollout_id + 1 < self.config.num_rollout):
+            # Install the gate before submitting either actor call. Async Ray
+            # actors need not start eval() before a subsequent generate().
+            await self.rollout_manager.prepare_eval_progress.remote()
         ref = self.rollout_manager.eval.remote(rollout_id=rollout_id)
         task = asyncio.ensure_future(ref)
         self._eval_handlers[task] = ref
@@ -472,8 +480,9 @@ class Rollout(Base):
             return
         try:
             if self.config.eval_interval is not None and self.step == 0 and not self.config.skip_eval_before_train:
-                self._start_eval(rollout_id=0)
-            overlap_eval = overlaps_agentic_eval(self.config)
+                await self._start_eval(rollout_id=0, initial=True)
+            overlap_eval = overlaps_eval(self.config)
+            self._scheduled_eval = asyncio.Event()
             partition_complete = None
             while True:
                 local_step = self.step
@@ -599,6 +608,11 @@ class Rollout(Base):
 
                     if restart_window:
                         continue
+                    if wait_for_scheduled_eval(self.config, local_step):
+                        # Hybrid can finish production ahead of the Actor. Wait for
+                        # /evaluate to install the gate for the newly published policy.
+                        await self._scheduled_eval.wait()
+                        self._scheduled_eval.clear()
                     await self._maybe_save_data(local_step)
                     self.step += 1
                     if is_final_backfill_step:
@@ -674,14 +688,19 @@ class Rollout(Base):
         try:
             if self._should_eval(train_step):
                 self._logger.info(f"Evaluating train_step {train_step}")
-                self._start_eval(rollout_id=train_step)
+                await self._start_eval(rollout_id=train_step)
+                if wait_for_scheduled_eval(self.config, train_step):
+                    self._scheduled_eval.set()
             return {"status": "ok", "rollout_id": train_step}
         except Exception as e:
             error_msg = f"Evaluation failed for train_step {train_step}: {type(e).__name__}: {str(e)}"
             self._logger.exception(error_msg)
             self.healthy.report_error.remote("rollout", error_msg)
-            if overlaps_agentic_eval(self.config):
-                raise HTTPException(status_code=500, detail="Failed to schedule Agentic evaluation") from e
+            if requires_eval_barrier(self.config):
+                self._eval_error = e
+                if wait_for_scheduled_eval(self.config, train_step):
+                    self._scheduled_eval.set()
+                raise HTTPException(status_code=500, detail="Failed to schedule evaluation") from e
             return {"status": "error", "message": error_msg}
 
     @app.get("/predict")
@@ -770,8 +789,8 @@ class Rollout(Base):
             await asyncio.wait(
                 tuple(self._eval_handlers), timeout=min(wait_seconds, 5.0), return_when=asyncio.FIRST_COMPLETED
             )
-        if self._eval_error is not None and overlaps_agentic_eval(self.config):
-            raise HTTPException(status_code=500, detail="Agentic evaluation failed")
+        if self._eval_error is not None and requires_eval_barrier(self.config):
+            raise HTTPException(status_code=500, detail="Evaluation failed")
         return {"done": not self._eval_handlers}
 
     @app.get("/end_update_weight")

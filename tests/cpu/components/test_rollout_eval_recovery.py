@@ -50,7 +50,7 @@ async def test_eval_long_poll_preserves_generation_on_timeout_and_disconnect():
         await release.wait()
 
     rollout = _component(score, Mock())
-    evaluation = rollout._start_eval(0)
+    evaluation = await rollout._start_eval(0)
     try:
         async with asyncio.timeout(2):
             assert not (await rollout.is_eval_done())["done"]
@@ -86,7 +86,7 @@ async def test_agentic_eval_long_poll_reports_failure_while_another_eval_is_pend
 
     rollout = _component(score, Mock())
     rollout.config = SimpleNamespace(use_agentic_rollout=True, hybrid=True, eval_interval=1, num_rollout=2)
-    tasks = [rollout._start_eval(i) for i in range(2)]
+    tasks = [await rollout._start_eval(i) for i in range(2)]
     try:
         async with asyncio.timeout(2):
             waiting = asyncio.create_task(rollout.is_eval_done(wait_seconds=5))
@@ -363,8 +363,124 @@ async def test_new_judge_failure_reaches_drain_while_another_generation_is_pendi
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("hybrid", "offload_enabled"), [(False, True), (False, False), (True, False)])
-async def test_agentic_initial_and_periodic_eval_share_generation_but_not_offload(hybrid, offload_enabled):
+async def test_hybrid_serial_rollout_waits_for_actor_to_schedule_and_finish_eval():
+    first_batch = asyncio.Event()
+    calls = []
+
+    async def evaluate(rollout_id):
+        calls.append(("eval", rollout_id))
+
+    async def generate(rollout_id, *, trace_headers):
+        calls.append(("train", rollout_id))
+        first_batch.set()
+        return True
+
+    rollout = _component(evaluate, Mock())
+    rollout.config = SimpleNamespace(
+        use_agentic_rollout=True,
+        hybrid=True,
+        fully_async=True,
+        offload_rollout=False,
+        eval_interval=1,
+        eval_prompt_data=["eval"],
+        eval_rollout_start_ratio=1.0,
+        skip_eval_before_train=True,
+        num_rollout=2,
+        max_staleness=2,
+        save=None,
+    )
+    rollout.step = 0
+    rollout.status = "running"
+    rollout._stop_event = asyncio.Event()
+    rollout._peer_barrier = None
+    rollout._recovery_gate = Mock(state=None, admit=lambda step: step)
+    rollout.healthy = Mock()
+    rollout.data_system_client = SimpleNamespace(async_get_partition_list=AsyncMock(return_value=[]))
+    rollout.rollout_manager.generate = SimpleNamespace(remote=generate)
+    task = asyncio.create_task(rollout._async_run())
+    try:
+        async with asyncio.timeout(5):
+            await first_batch.wait()
+            await rollout.evaluate(0)
+            await task
+        assert calls == [("train", 0), ("eval", 0), ("train", 1)]
+    finally:
+        task.cancel()
+        await asyncio.gather(task, *rollout._eval_handlers, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail", [False, True])
+async def test_rollout_fractional_admission_counts_all_datasets_and_propagates_errors(fail):
+    import threading
+
+    from relax.engine.rollout.eval_overlap import eval_progress
+
+    manager = _manager()
+    manager.args = SimpleNamespace(
+        eval_rollout_start_ratio=0.5,
+        eval_datasets=["small", "large"],
+        eval_function_path="relax.engine.rollout.sglang_rollout.generate_rollout",
+        disable_eval_async_judge=True,
+        ci_test=False,
+        partial_rollout=False,
+    )
+    manager.data_source = manager.data_system_client = None
+    manager._begin_generation = AsyncMock()
+    manager.health_monitoring_resume = Mock()
+    manager.submit_eval_result = AsyncMock()
+    manager._generate_batch = Mock(return_value=SimpleNamespace(partition_complete=True))
+    loop = asyncio.get_running_loop()
+    first_done = asyncio.Event()
+    continue_eval, finish = threading.Event(), threading.Event()
+
+    def evaluate(*args, **kwargs):
+        progress = eval_progress.get()
+        progress.register(2)
+        progress.register(5)
+        progress.advance(2)
+        progress.advance()
+        loop.call_soon_threadsafe(first_done.set)
+        assert continue_eval.wait(5)
+        if fail:
+            raise ValueError("eval failed before admission")
+        progress.advance()
+        assert finish.wait(5)
+        return {}
+
+    manager.eval_generate_rollout = evaluate
+    await manager.prepare_eval_progress()
+    # Ray can enter generate before the evaluation thread has started.
+    train = asyncio.create_task(manager.generate(0))
+    evaluation = asyncio.create_task(manager.eval(0))
+    try:
+        async with asyncio.timeout(5):
+            await first_done.wait()
+            assert not train.done()
+            manager._generate_batch.assert_not_called()
+            continue_eval.set()
+            if fail:
+                for task in (evaluation, train):
+                    with pytest.raises(ValueError, match="eval failed before admission"):
+                        await task
+                manager._generate_batch.assert_not_called()
+            else:
+                assert await train
+                assert not evaluation.done()
+                finish.set()
+                await evaluation
+    finally:
+        continue_eval.set()
+        finish.set()
+        await asyncio.gather(train, evaluation, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("hybrid", "offload_enabled", "agentic"),
+    [(False, True, True), (False, False, True), (True, False, True), (False, True, False), (True, False, False)],
+)
+async def test_initial_and_periodic_eval_share_generation_but_not_offload(hybrid, offload_enabled, agentic):
     from unittest.mock import AsyncMock
 
     started = [asyncio.Event(), asyncio.Event()]
@@ -379,7 +495,8 @@ async def test_agentic_initial_and_periodic_eval_share_generation_but_not_offloa
 
     rollout = _component(score, Mock())
     rollout.config = SimpleNamespace(
-        use_agentic_rollout=True,
+        use_agentic_rollout=agentic,
+        eval_rollout_start_ratio=None if agentic else 0.0,
         colocate=not hybrid,
         hybrid=hybrid,
         fully_async=hybrid,

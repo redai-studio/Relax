@@ -287,8 +287,8 @@ def test_offline_and_no_peer_training_never_enter_rl_sync(monkeypatch, mode):
     request.assert_not_called()
 
 
-@pytest.mark.parametrize("hybrid", [True, False])
-def test_agentic_waits_for_eval_past_legacy_deadline_before_publication(monkeypatch, hybrid):
+@pytest.mark.parametrize(("hybrid", "agentic"), [(True, True), (False, True), (True, False), (False, False)])
+def test_overlap_waits_for_eval_past_legacy_deadline_before_publication(monkeypatch, hybrid, agentic):
     events = []
     ticks = iter((0, 1900, 2000, 2100, 2200))
     statuses = iter((False, True))
@@ -306,7 +306,8 @@ def test_agentic_waits_for_eval_past_legacy_deadline_before_publication(monkeypa
     monkeypatch.setattr(inference_sync, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
     monkeypatch.setattr(inference_sync, "check_services_health", lambda *a, **kw: (True, False))
     args = SimpleNamespace(
-        use_agentic_rollout=True,
+        use_agentic_rollout=agentic,
+        eval_rollout_start_ratio=None if agentic else 0.5,
         hybrid=hybrid,
         colocate=not hybrid,
         offload_rollout=False,

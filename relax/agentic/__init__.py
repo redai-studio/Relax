@@ -4,6 +4,7 @@
 
 from typing import Any
 
+from relax.engine.rollout.eval_overlap import overlaps_eval
 from relax.utils.log_style import format_badge
 
 
@@ -33,14 +34,4 @@ def format_agentic_status(message: str) -> str:
 def overlaps_agentic_eval(args: Any) -> bool:
     """Share one policy version between Agentic evaluation and rollout
     generation."""
-    return bool(
-        getattr(args, "use_agentic_rollout", False)
-        # Only Megatron publishes through complete_inference_step's eval barrier.
-        and getattr(args, "train_backend", "megatron") == "megatron"
-        and getattr(args, "eval_interval", None) is not None
-        and getattr(args, "num_rollout", 0) > 0
-        and (
-            getattr(args, "hybrid", False)
-            or (getattr(args, "colocate", False) and not getattr(args, "fully_async", False))
-        )
-    )
+    return bool(getattr(args, "use_agentic_rollout", False) and overlaps_eval(args))
