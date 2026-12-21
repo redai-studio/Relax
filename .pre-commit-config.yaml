@@ -26,6 +26,7 @@ repos:
       - id: ruff-check
         args: [--fix]
       - id: ruff-format
+        exclude_types: [markdown]
   - repo: https://github.com/executablebooks/mdformat
     rev: 0.7.9
     hooks:
