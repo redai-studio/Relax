@@ -399,6 +399,7 @@ class EngineGroup:
     skip_router_registration: bool = False  # Skip router registration until weight sync completes
     lifecycle_status: EngineGroupLifecycle = EngineGroupLifecycle.ACTIVE
     eviction_requested: bool = False
+    evicted_replicas: set[int] = dataclasses.field(default_factory=set, init=False)
     require_router_registration: bool = False  # Verify managed PD registration before publication
     engine_init_records: dict[int, _EngineInitRecord] = dataclasses.field(default_factory=dict)
     router_dp_aware: bool = False  # Per-model Router mode, including group-only YAML overrides.
@@ -1163,10 +1164,9 @@ class RolloutManager(ReloadableMixin):
 
         # Eviction monitoring: periodically check if any engine received SIGTERM
         self._eviction_monitor_stop = threading.Event()
+        self._eviction_wakeup = threading.Event()
         self._eviction_monitor_thread = None
-        self._eviction_check_interval = getattr(
-            args, "eviction_check_interval", 1.0 if self._use_fast_eviction else 10.0
-        )
+        self._eviction_check_interval = getattr(args, "eviction_check_interval", 10.0)
         if not self.args.debug_train_only:
             self._start_eviction_monitor()
 
@@ -3224,6 +3224,11 @@ class RolloutManager(ReloadableMixin):
             monitor.start()
             self._health_monitors.append(monitor)
 
+        if engine_group.pg is not None and self.args.fully_async:
+            # Native replicas can also be added manually, without the autoscaler.
+            self._eviction_check_interval = getattr(self.args, "eviction_check_interval", 1.0)
+            self._eviction_wakeup.set()
+
         logger.info(
             f"{log_prefix} {replica_str}: fully registered. "
             f"Total engine_groups: {len(srv.engine_groups)}, "
@@ -4355,7 +4360,8 @@ class RolloutManager(ReloadableMixin):
         """
         # A worker can still pass DCS health checks after SIGTERM. Let the monitor
         # own removal and use the existing scale-in retry before starting NCCL.
-        if is_updating and self._use_fast_eviction and self._collect_evictions(timeout=0.25):
+        if is_updating and self.args.fully_async and self._collect_evictions(before_update=True):
+            self._eviction_wakeup.set()
             return False
         with self._engine_lifecycle_lock:
             if is_updating and any(
@@ -4957,6 +4963,7 @@ class RolloutManager(ReloadableMixin):
 
         with self._engine_lifecycle_lock:
             for i, _ in live_actors:
+                group.evicted_replicas.discard(i // group.nodes_per_engine)
                 group.all_engines[i] = None
 
     async def _remove_engine(self, group, node0_idx: int, shutdown_timeout: float) -> None:
@@ -5075,10 +5082,6 @@ class RolloutManager(ReloadableMixin):
         return [r.to_dict() for r in requests]
 
     # ===================== Eviction Monitoring ==============
-    @property
-    def _use_fast_eviction(self) -> bool:
-        return self.args.fully_async and elastic_rollout_enabled(self.args)
-
     def _start_eviction_monitor(self):
         """Start a background thread that periodically polls engines for
         SIGTERM eviction."""
@@ -5099,6 +5102,7 @@ class RolloutManager(ReloadableMixin):
         if self._eviction_monitor_thread is None:
             return
         self._eviction_monitor_stop.set()
+        self._eviction_wakeup.set()
         self._eviction_monitor_thread.join(timeout=self._eviction_check_interval + 5 if timeout is None else timeout)
         if self._eviction_monitor_thread.is_alive():
             if timeout != 0:
@@ -5110,7 +5114,9 @@ class RolloutManager(ReloadableMixin):
     def _eviction_monitor_loop(self):
         """Background loop: poll all engines for eviction status."""
         while not self._eviction_monitor_stop.is_set():
-            if self._eviction_monitor_stop.wait(timeout=self._eviction_check_interval):
+            self._eviction_wakeup.wait(timeout=self._eviction_check_interval)
+            self._eviction_wakeup.clear()
+            if self._eviction_monitor_stop.is_set():
                 break
 
             try:
@@ -5119,11 +5125,11 @@ class RolloutManager(ReloadableMixin):
                 logger.exception("[Eviction] Unhandled error in eviction monitor loop")
 
     def _check_and_handle_evictions(self):
-        evictions = self._collect_evictions(timeout=1.0 if self._use_fast_eviction else 5.0)
+        evictions = self._collect_evictions()
         if evictions:
             self._handle_evictions(evictions)
 
-    def _collect_evictions(self, timeout: float) -> list[tuple[str, EngineGroup, int]]:
+    def _collect_evictions(self, *, before_update: bool = False) -> list[tuple[str, EngineGroup, int]]:
         """Poll live elastic actors independently for graceful SIGTERM
         intent."""
         pending = []
@@ -5138,8 +5144,14 @@ class RolloutManager(ReloadableMixin):
                         or group.lifecycle_status not in (EngineGroupLifecycle.ACTIVE, EngineGroupLifecycle.DRAINING)
                     ):
                         continue
+                    if before_update and group.lifecycle_status is EngineGroupLifecycle.DRAINING:
+                        continue
                     for actor_idx, engine in enumerate(group.all_engines):
                         node0_idx = actor_idx // group.nodes_per_engine
+                        if node0_idx in group.evicted_replicas:
+                            if actor_idx % group.nodes_per_engine == 0:
+                                evicted_engine_infos.append((server_name, group, node0_idx))
+                            continue
                         if group.eviction_requested and actor_idx % group.nodes_per_engine == 0:
                             record = group.engine_init_records.get(actor_idx)
                             if record is not None and (
@@ -5157,25 +5169,41 @@ class RolloutManager(ReloadableMixin):
                                     engine.is_evicted.remote(),
                                     server_name,
                                     group,
-                                    node0_idx,
+                                    actor_idx,
+                                    engine,
                                 )
                             )
                         except Exception as e:
                             logger.debug("[Eviction] Failed to submit graceful probe: %s", e)
 
         refs = [item[0] for item in pending]
+        timeout = 0.25 if before_update else 1.0
+        if evicted_engine_infos:
+            timeout = 0.0  # Do not delay a confirmed eviction for unrelated probes.
         ready_set = set(ray.wait(refs, num_returns=len(refs), timeout=timeout)[0]) if refs else set()
-        for ref, server_name, group, node0_idx in pending:
+        for ref, server_name, group, actor_idx, engine in pending:
+            node0_idx = actor_idx // group.nodes_per_engine
             if ref not in ready_set or (id(group), node0_idx) in handled:
                 continue
             try:
-                if ray.get(ref):
-                    handled.add((id(group), node0_idx))
-                    evicted_engine_infos.append((server_name, group, node0_idx))
+                if not ray.get(ref):
+                    continue
             except Exception as e:
                 # Hard actor failure belongs to the fault-recovery follow-up,
                 # not this graceful-eviction path.
                 logger.debug("[Eviction] Graceful probe failed: %s", e)
+                continue
+
+            # A terminating worker may never answer another probe. Remember its
+            # replica until removal, but ignore late replies from replaced actors.
+            with self._engine_lifecycle_lock:
+                if group.all_engines[actor_idx] is not engine:
+                    continue
+                group.evicted_replicas.add(node0_idx)
+                group.eviction_requested = True
+                group.lifecycle_status = EngineGroupLifecycle.DRAINING
+            handled.add((id(group), node0_idx))
+            evicted_engine_infos.append((server_name, group, node0_idx))
 
         return evicted_engine_infos
 
@@ -5229,15 +5257,14 @@ class RolloutManager(ReloadableMixin):
         engine_ids = [f"group_{group.rank_offset}_engine_{idx}" for _, _, group, idx in claimed]
         logger.info("[Eviction] Gracefully removing engines %s", engine_ids)
         try:
-            elastic = self._use_fast_eviction
-            wait_timeout = self.args.scale_in_drain_timeout + 60.0
-            deadline = time.monotonic() + wait_timeout
+            wait_started = time.monotonic()
+            deadline = wait_started + self.args.scale_in_drain_timeout + 60.0
             while self._is_weight_updating:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     logger.warning("[Eviction] Timed out waiting for the weight-update fence for %s", engine_ids)
                     return
-                time.sleep(min(0.1 if elastic else 1.0, remaining))
+                time.sleep(min(0.1, remaining))
 
             batches: dict[str, tuple[RolloutServer, list[tuple[EngineGroup, int]]]] = {}
             for srv_name, srv, group, node0_idx in claimed:
@@ -5256,7 +5283,7 @@ class RolloutManager(ReloadableMixin):
                             shutdown_timeout=self.args.scale_in_shutdown_timeout,
                             # Skip only the fixed sleep after Router removal. Keep the
                             # Router and DCS acknowledgments before stopping the engine.
-                            force=elastic,
+                            force=True,
                         )
                         for _, (srv, infos) in batch_items
                     ],
@@ -5264,7 +5291,14 @@ class RolloutManager(ReloadableMixin):
                 )
                 return [(srv_name, result) for (srv_name, _), result in zip(batch_items, results)]
 
+            removal_started = time.monotonic()
             batch_results = asyncio.run(_remove_batches())
+            logger.info(
+                "[Eviction] Engines %s: weight update wait %.2fs, removal %.2fs",
+                engine_ids,
+                removal_started - wait_started,
+                time.monotonic() - removal_started,
+            )
         except Exception:
             logger.exception("[Eviction] Graceful removal failed for %s", engine_ids)
             return

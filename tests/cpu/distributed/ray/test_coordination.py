@@ -229,23 +229,38 @@ class TestGCTerminalRequests:
 
 
 class TestCheckAndHandleEvictions:
-    def test_sigterm_before_monitor_poll_blocks_elastic_weight_update(self, patch_ray_get):
+    @pytest.mark.parametrize("autoscaler", [False, True])
+    def test_sigterm_blocks_sync_until_monitor_removes_replica(self, patch_ray_get, autoscaler):
         engine = make_mock_engine(evicted=True)
         group = make_engine_group(engines=[engine], is_scaled_out=True)
         group.pg = (MagicMock(), [], [])
+        group.args._relax_elastic_rollout_enabled = autoscaler
         server = make_rollout_server(engine_groups=[group])
         manager = create_test_manager(args=group.args, servers={"default": server})
 
-        # Manually added replicas on jobs without the autoscaler retain their original admission path.
-        assert manager.set_weight_updating(True)
-        engine.is_evicted.remote.assert_not_called()
-        manager.set_weight_updating(False)
-
-        manager.args._relax_elastic_rollout_enabled = True
         with patch("ray.wait", side_effect=lambda refs, **kwargs: (refs, [])):
             assert not manager.set_weight_updating(True)
-            assert not manager._is_weight_updating
+        assert group.lifecycle_status is EngineGroupLifecycle.DRAINING
+        assert not manager._is_weight_updating
         engine.shutdown.remote.assert_not_called()
+
+        # No more replies from this worker. The first signal must survive the caller's retry.
+        with patch("ray.wait", return_value=([], [])), patch("ray.util.remove_placement_group"):
+            assert not manager.set_weight_updating(True)
+            manager._check_and_handle_evictions()
+        engine.shutdown.remote.assert_called_once()
+        assert manager.set_weight_updating(True)
+
+    def test_weight_sync_does_not_probe_baseline_or_external_engines(self):
+        baseline = make_engine_group(engines=[make_mock_engine()])
+        baseline.pg = (MagicMock(), [], [])
+        external = make_engine_group(engines=[make_mock_engine()], is_scaled_out=True)
+        server = make_rollout_server(engine_groups=[baseline, external])
+        manager = create_test_manager(servers={"default": server})
+
+        assert manager.set_weight_updating(True)
+        baseline.engines[0].is_evicted.remote.assert_not_called()
+        external.engines[0].is_evicted.remote.assert_not_called()
 
     def test_elastic_eviction_waits_for_weight_update_then_skips_drain_sleep(self, patch_ray_get):
         engine = make_mock_engine()
@@ -379,7 +394,7 @@ class TestHandleEvictions:
             [(first_group, 0), (second_group, 0)],
             drain_timeout=30.0,
             shutdown_timeout=30.0,
-            force=False,
+            force=True,
         )
 
     def test_batch_dcs_failure_does_not_block_cleanup(self, patch_ray_get):
