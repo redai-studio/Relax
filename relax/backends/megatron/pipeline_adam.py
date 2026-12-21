@@ -4,16 +4,27 @@ from collections.abc import Sequence
 
 import torch
 from megatron.core.optimizer.cpu_offloading.chunked_optimizer_state_offload import ChunkedOptimizerStateOffloader
+from megatron.core.optimizer.optimizer import ChainedOptimizer
+from megatron.core.utils import unwrap_model
 
 
 class PipelineAdamState:
     """Move TE Adam state out during forward and back during cooldown or
     gradient finalization."""
 
+    @classmethod
+    def create(
+        cls, model: Sequence[torch.nn.Module], optimizer: ChainedOptimizer, microbatches: int
+    ) -> "PipelineAdamState | None":
+        if any(len(unwrap_model(chunk).language_model.decoder.layers) < 5 for chunk in model):
+            return None
+        managers = [m for m in ChainedOptimizer._iter_optimizer_state_offloaders(optimizer) if m._resident_params]
+        if not managers or not all(m._master_in_optimizer_state for m in managers):
+            return None
+        return cls(managers, microbatches)
+
     def __init__(self, managers: Sequence[ChunkedOptimizerStateOffloader], microbatches: int) -> None:
-        self.managers = [manager for manager in managers if manager._resident_params]
-        if microbatches < 2 or not self.managers or not all(m._master_in_optimizer_state for m in self.managers):
-            raise ValueError("Pipeline Adam requires multiple microbatches and resident TE Adam state")
+        self.managers = managers
         self.remaining = microbatches - 1
         self.prefetched = False
         self.parts = min(6, self.remaining)

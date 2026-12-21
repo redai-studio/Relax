@@ -1708,29 +1708,22 @@ def train_one_step(
     # the native schedule needs the fixed accumulation count.
     data_iterator, num_microbatches = _prepare_mtp_training_window(args, data_iterator, num_microbatches, model)
 
+    config = getattr(model[0], "config", None)
+    glm53_sft = getattr(config, "_relax_glm53_sft", False)
     pipeline_adam = None
-    if Envs.RELAX_GLM53_PIPELINE_ADAM:
-        from megatron.core.optimizer.optimizer import ChainedOptimizer
-
+    if (
+        glm53_sft
+        and len(model) == 2
+        and num_microbatches >= 2
+        and args.use_precision_aware_optimizer
+        and callable(config.finalize_model_grads_func)
+        and getattr(optimizer_config, "chunked_optimizer_state_offload", False)
+        and 0 < optimizer_config.optimizer_state_offload_fraction < 1
+    ):
         from relax.backends.megatron.pipeline_adam import PipelineAdamState
 
-        config = get_model_config(model[0])
-        if (
-            type(config).__name__ != "GLM53FlashModelProvider"
-            or args.loss_type != "sft"
-            or not args.bf16
-            or not args.use_precision_aware_optimizer
-            or args.recompute_granularity != "full"
-            or args.recompute_method != "uniform"
-            or len(model) != 2
-            or not callable(config.finalize_model_grads_func)
-            or not optimizer_config.chunked_optimizer_state_offload
-            or not 0 < optimizer_config.optimizer_state_offload_fraction < 1
-        ):
-            raise ValueError("Pipeline Adam requires GLM Flash BF16 SFT, VP2, full recomputation and partial offload")
+        pipeline_adam = PipelineAdamState.create(model, optimizer, num_microbatches)
         prefetch_chunk = model[0] if mpu.get_pipeline_model_parallel_rank() == 0 else None
-        managers = tuple(ChainedOptimizer._iter_optimizer_state_offloaders(optimizer))
-        pipeline_adam = PipelineAdamState(managers, num_microbatches)
 
     main_loss_has_tokens = False
     packing_metrics = PackingMetrics()
@@ -1967,12 +1960,10 @@ def train_one_step(
     if Envs.ENABLE_ROUTING_REPLAY:
         forward_step = RoutingReplay.forward_stage()(forward_step)
     pipeline_kwargs = {}
-    if Envs.RELAX_GLM53_P2P_SHAPES:
+    if glm53_sft and config.pipeline_model_parallel_size > 1 and args.use_dynamic_batch_size:
         from relax.backends.megatron.packed_p2p import packed_pipeline_kwargs
 
-        pipeline_kwargs = packed_pipeline_kwargs(
-            args, get_model_config(model[0]), data_iterator[0], num_microbatches, Envs.RELAX_GLM53_P2P_SHAPES
-        )
+        pipeline_kwargs = packed_pipeline_kwargs(args, config, data_iterator[0], num_microbatches)
     # Restore the optional ATen settings before optimizer work, including on schedule failure.
     with (
         ExitStack() as hooks,
@@ -1985,8 +1976,6 @@ def train_one_step(
             # Wait for two attention/FFN pairs, since a virtual stage can start with MLA before KDA.
             for chunk in model:
                 decoder = unwrap_model(chunk).language_model.decoder
-                if len(decoder.layers) < 5:
-                    raise ValueError("Pipeline Adam needs at least five decoder modules in each virtual stage")
                 hooks.enter_context(decoder.layers[4].register_forward_pre_hook(pipeline_adam.offload))
             if prefetch_chunk is None:
                 # Drain one part while waiting for the first pipeline input.
