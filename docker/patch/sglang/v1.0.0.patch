@@ -6253,6 +6253,49 @@ index 24fd722..7214e69 100644
 +        or os.environ.get("RELAX_GDN_PREFILL_FULLCORE") == "1"
 +        or os.environ.get("RELAX_GDN_PREFILL_BETA_BF16") == "1"
          or get_exec().deterministic.enable_deterministic_inference
+diff --git a/python/sglang/srt/layers/attention/qsa/graph_metadata.py b/python/sglang/srt/layers/attention/qsa/graph_metadata.py
+index 3ac793f..96c3ce4 100644
+--- a/python/sglang/srt/layers/attention/qsa/graph_metadata.py
++++ b/python/sglang/srt/layers/attention/qsa/graph_metadata.py
+@@ -85,2 +85,3 @@ def _qsa_graph_row_metadata_kernel(
+     RATIO: tl.constexpr,
++    RING: tl.constexpr,
+     FULL_PAGE: tl.constexpr,  # full-KV tokens per page
+@@ -130,3 +131,3 @@ def _qsa_graph_row_metadata_kernel(
+         tl.store(logical_positions_ptr + row, current)
+-        tl.store(state_slots_ptr + row, req * RATIO + (current % RATIO).to(tl.int64))
++        tl.store(state_slots_ptr + row, req * RING + (current % RING).to(tl.int64))
+         ring_base = row.to(tl.int64) * RATIO
+@@ -134,3 +135,3 @@ def _qsa_graph_row_metadata_kernel(
+             member = tl.maximum(current - (RATIO - 1 - k), 0)
+-            slot = req * RATIO + (member % RATIO).to(tl.int64)
++            slot = req * RING + (member % RING).to(tl.int64)
+             tl.store(ring_locs_ptr + ring_base + k, slot.to(tl.int32))
+@@ -209,2 +210,3 @@ def launch_graph_metadata(
+         RATIO=indexer.compress_ratio,
++        RING=pool.qsa_ring_size,
+         FULL_PAGE=pool.qsa_compressed_page_size * indexer.compress_ratio,
+@@ -234,2 +236,3 @@ def _qsa_draft_graph_metadata_kernel(
+     RATIO: tl.constexpr,
++    RING: tl.constexpr,
+     FULL_PAGE: tl.constexpr,
+@@ -252,2 +255,3 @@ def _qsa_draft_graph_metadata_kernel(
+                 RATIO,
++                RING,
+                 FULL_PAGE,
+@@ -286,2 +290,3 @@ def prepare_draft_graph_metadata(metadata, req_to_token, pool):
+         pool.qsa_compress_ratio,
++        pool.qsa_ring_size,
+         pool.qsa_compressed_page_size * pool.qsa_compress_ratio,
+@@ -291,3 +296,3 @@ def prepare_draft_graph_metadata(metadata, req_to_token, pool):
+ def launch_draft_graph_metadata(args, seq_lens, req_pool_indices, bs, num_padding):
+-    buffers, req_to_token, row_stride, max_pages, ratio, full_page = args
++    buffers, req_to_token, row_stride, max_pages, ratio, ring, full_page = args
+     if bs == 0:
+@@ -304,2 +309,3 @@ def launch_draft_graph_metadata(args, seq_lens, req_pool_indices, bs, num_paddin
+         ratio,
++        ring,
+         full_page,
 diff --git a/python/sglang/srt/layers/attention/qsa/kernel.py b/python/sglang/srt/layers/attention/qsa/kernel.py
 index 82c63d4..efe69bc 100644
 --- a/python/sglang/srt/layers/attention/qsa/kernel.py
@@ -6268,18 +6311,132 @@ index 82c63d4..efe69bc 100644
 +            is_batch_invariant_mode_enabled() or envs.SGLANG_QSA_DETERMINISTIC_TOPK.get()
 +        ) and not is_hip():
              from flashinfer import TopKTieBreak, top_k_ragged_transform
+diff --git a/python/sglang/srt/layers/attention/qsa/metadata.py b/python/sglang/srt/layers/attention/qsa/metadata.py
+index 2efd099..9346d02 100644
+--- a/python/sglang/srt/layers/attention/qsa/metadata.py
++++ b/python/sglang/srt/layers/attention/qsa/metadata.py
+@@ -249,6 +249,7 @@ def build_pending_ring_slots(
+     compress_ratio: int,
++    ring_size: int,
+     is_extend: bool,
+ ) -> torch.Tensor:
+-    """Pending-ring slot ``req_pool_idx * ratio + position % ratio`` per token.
+-    On extend, tokens before the pending tail dump into rows [0, ratio),
++    """Pending-ring slot ``req_pool_idx * ring_size + position % ring_size`` per token.
++    On extend, tokens before the pending tail dump into rows [0, ring_size),
+     which no request owns (request slot 0 is never allocated); CUDA-graph safe."""
+@@ -257,3 +258,3 @@ def build_pending_ring_slots(
+     positions = logical_positions.long()
+-    slots = requests * compress_ratio + positions % compress_ratio
++    slots = requests * ring_size + positions % ring_size
+     if is_extend:
+@@ -261,3 +262,3 @@ def build_pending_ring_slots(
+         pending = positions >= (lengths // compress_ratio) * compress_ratio
+-        slots = torch.where(pending, slots, positions % compress_ratio)
++        slots = torch.where(pending, slots, positions % ring_size)
+     return slots
+@@ -271,2 +272,3 @@ def build_group_ring_slots(
+     compress_ratio: int,
++    ring_size: int,
+ ) -> torch.Tensor:
+@@ -282,3 +284,3 @@ def build_group_ring_slots(
+     positions = (group_end_positions[:, None] - offsets[None, :]).clamp_min(0)
+-    return requests[:, None] * compress_ratio + positions % compress_ratio
++    return requests[:, None] * ring_size + positions % ring_size
+
 diff --git a/python/sglang/srt/layers/attention/qsa/qsa_indexer.py b/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
-index f9e2d49..ffb0d55 100644
+index f9e2d49..be5a2bd 100644
 --- a/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
 +++ b/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
 @@ -9,2 +9,3 @@ import torch
  from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 +from sglang.srt.environ import envs
  from sglang.srt.layers.attention.qsa.kernel import (
-@@ -543,2 +544,3 @@ class QSAIndexer(MultiPlatformOp):
+@@ -275,2 +276,3 @@ class QSAIndexer(MultiPlatformOp):
+             compress_ratio=self.compress_ratio,
++            ring_size=metadata.token_to_kv_pool.qsa_ring_size,
+             is_extend=is_extend,
+@@ -286,2 +288,3 @@ class QSAIndexer(MultiPlatformOp):
+             compress_ratio=self.compress_ratio,
++            ring_size=metadata.token_to_kv_pool.qsa_ring_size,
+         )
+@@ -342,3 +345,3 @@ class QSAIndexer(MultiPlatformOp):
+             # Paged eager rows (speculative fallback) complete at most one
+-            # group each; its members are exactly the pending ring window.
++            # group each; the pending ring still holds all of its members.
+             group_locs = metadata.compress_group_ring_locs
+@@ -543,2 +546,3 @@ class QSAIndexer(MultiPlatformOp):
              and not is_batch_invariant_mode_enabled()
 +            and not envs.SGLANG_QSA_DETERMINISTIC_TOPK.get()
          )
+diff --git a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+index a39dd4a..241fd0b 100644
+--- a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
++++ b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+@@ -278,3 +278,3 @@ class QSAPoolView(msgspec.Struct, frozen=True):
+     key_state: Tuple[torch.Tensor, ...]  # pending raw-key ring
+-    rope_positions: torch.Tensor  # [request slots * ratio, 3] of the pending keys
++    rope_positions: torch.Tensor  # [request slots * ring, 3] of the pending keys
+     compress_ratio: int
+@@ -358,16 +358,22 @@ class QwenSparseAttnBackend(AttentionBackend):
+     def _require_chain_speculation(self, forward_mode, spec_info) -> None:
+-        if forward_mode is None or not forward_mode.is_target_verify():
++        if forward_mode is None:
+             return
+-        if int(getattr(spec_info, "topk", 1) or 1) != 1:
+-            raise NotImplementedError(
+-                "Qwen QSA target verification supports only speculative_eagle_topk=1"
+-            )
+-        draft_tokens = int(getattr(spec_info, "draft_token_num", 0) or 0)
+-        if draft_tokens > self.compress_ratio:
+-            # The pending-group ring keys state by position % ratio; a verify
+-            # window wider than the ratio would collide within one forward.
++        if forward_mode.is_target_verify():
++            if int(getattr(spec_info, "topk", 1) or 1) != 1:
++                raise NotImplementedError(
++                    "Qwen QSA target verification supports only speculative_eagle_topk=1"
++                )
++            rows = int(getattr(spec_info, "draft_token_num", 0) or 0)
++        elif forward_mode.is_draft_extend_v2():
++            rows = int(getattr(spec_info, "num_tokens_per_req", 0) or 0)
++        else:
++            return
++        ring_size = self.token_to_kv_pool.qsa_ring_size
++        # Ring must fit max uncompressed tokens (compress_ratio - 1) + draft rows.
++        if self.compress_ratio + rows - 1 > ring_size:
+             raise NotImplementedError(
+-                "Qwen QSA requires speculative_num_draft_tokens <= the QSA "
+-                f"compress ratio ({self.compress_ratio}): the pending "
+-                f"index-key ring holds one group; got {draft_tokens}"
++                f"Qwen QSA {forward_mode.name} of {rows} rows per request needs "
++                "a pending index-key ring of at least "
++                f"{self.compress_ratio + rows - 1} slots, but it has {ring_size} "
++                "(sized at startup from --speculative-num-draft-tokens)"
+             )
+@@ -809,2 +815,3 @@ class QwenSparseAttnBackend(AttentionBackend):
+                 compress_ratio=self.compress_ratio,
++                ring_size=self.token_to_kv_pool.qsa_ring_size,
+                 is_extend=group_member_rows is not None,
+@@ -827,2 +834,3 @@ class QwenSparseAttnBackend(AttentionBackend):
+                         compress_ratio=self.compress_ratio,
++                        ring_size=self.token_to_kv_pool.qsa_ring_size,
+                     )
+@@ -1007,3 +1015,2 @@ class QwenSparseAttnBackend(AttentionBackend):
+     ) -> None:
+-        self._require_chain_speculation(forward_mode, spec_info)
+         if self.token_to_kv_pool is None:
+@@ -1019,2 +1026,3 @@ class QwenSparseAttnBackend(AttentionBackend):
+             raise RuntimeError("QSA CUDA graph state is not initialized")
++        self._require_chain_speculation(forward_mode, spec_info)
+         pool = self.token_to_kv_pool
+@@ -1269,2 +1277,3 @@ class QwenSparseAttnBackend(AttentionBackend):
+                 compress_ratio=ratio,
++                ring_size=pool.qsa_ring_size,
+                 is_extend=False,
+@@ -1278,2 +1287,3 @@ class QwenSparseAttnBackend(AttentionBackend):
+                 compress_ratio=ratio,
++                ring_size=pool.qsa_ring_size,
+             ).to(torch.int32)
 diff --git a/python/sglang/srt/layers/attention/qsa/sparse_attn.py b/python/sglang/srt/layers/attention/qsa/sparse_attn.py
 index 07ad1ae..8f81bc6 100644
 --- a/python/sglang/srt/layers/attention/qsa/sparse_attn.py
@@ -9926,6 +10083,14 @@ index 428e37a..50d8ebb 100644
          self._checkpoint_extra_buffers = ()
 +        self._checkpoint_extra_names = ()
          self.mamba_layer_ids = layer_ids
+diff --git a/python/sglang/srt/mem_cache/kv_cache_configurator.py b/python/sglang/srt/mem_cache/kv_cache_configurator.py
+index 0bf2d69..7936bd3 100644
+--- a/python/sglang/srt/mem_cache/kv_cache_configurator.py
++++ b/python/sglang/srt/mem_cache/kv_cache_configurator.py
+@@ -2917,2 +2917,3 @@ class KVCacheConfigurator:
+                 qsa_indexer_dtype=resolve_qsa_indexer_dtype(qsa_indexer_dtype),
++                qsa_max_rows_per_request=max_speculative_num_draft_tokens() or 1,
+             )
 diff --git a/python/sglang/srt/mem_cache/memory_pool.py b/python/sglang/srt/mem_cache/memory_pool.py
 index f325a52..6d565cb 100644
 --- a/python/sglang/srt/mem_cache/memory_pool.py
@@ -10005,14 +10170,44 @@ index 0418a3c..af88ef6 100644
 +                element_size_list.append(row.nbytes)
          return ptr_list, element_size_list
 diff --git a/python/sglang/srt/mem_cache/qsa_kv_pool.py b/python/sglang/srt/mem_cache/qsa_kv_pool.py
-index d38506c..cfe5b44 100644
+index d38506c..39b9a8c 100644
 --- a/python/sglang/srt/mem_cache/qsa_kv_pool.py
 +++ b/python/sglang/srt/mem_cache/qsa_kv_pool.py
 @@ -25,2 +25,3 @@ from sglang.srt.mem_cache.memory_pool import GB, HybridLinearKVPool, MambaPool
  from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 +from sglang.srt.platforms import current_platform
 
-@@ -257,2 +258,67 @@ class QSATokenToKVPool(HybridLinearKVPool):
+@@ -54,2 +55,7 @@ def resolve_qsa_indexer_dtype(name: str) -> torch.dtype:
+
++def qsa_pending_ring_size(compress_ratio: int, max_rows_per_request: int = 1) -> int:
++    span = int(compress_ratio) + max(int(max_rows_per_request), 1) - 1
++    return 1 << (span - 1).bit_length()
++
++
+ class QSATokenToKVPool(HybridLinearKVPool):
+@@ -120,2 +126,3 @@ class QSATokenToKVPool(HybridLinearKVPool):
+         qsa_indexer_dtype: torch.dtype = torch.bfloat16,
++        qsa_max_rows_per_request: int = 1,
+     ):
+@@ -194,5 +201,6 @@ class QSATokenToKVPool(HybridLinearKVPool):
+         # Pre-compression index-K state is a per-request ring, not a per-token cache:
+-        # only the pending group's ``ratio`` members must survive a forward,
+-        # addressed as ``req_pool_idx * ratio + position % ratio``.
+-        # Request slot 0 is never allocated, so rows [0, ratio) are the inert dump.
++        # only the members of groups still to be compressed must survive a
++        # forward, addressed as ``req_pool_idx * ring + position % ring``
++        # (qsa_pending_ring_size). Request slot 0 is never allocated, so rows
++        # [0, ring) are the inert dump.
+         if num_request_slots <= 0:
+@@ -202,3 +210,6 @@ class QSATokenToKVPool(HybridLinearKVPool):
+         self.qsa_num_request_slots = int(num_request_slots)
+-        ring_slots = self.qsa_num_request_slots * self.qsa_compress_ratio
++        self.qsa_ring_size = qsa_pending_ring_size(
++            self.qsa_compress_ratio, qsa_max_rows_per_request
++        )
++        ring_slots = self.qsa_num_request_slots * self.qsa_ring_size
+         # These buffers participate in Mooncake PD transfer just like the base
+@@ -257,2 +268,67 @@ class QSATokenToKVPool(HybridLinearKVPool):
 
 +    def _qsa_ring_rows(self, req_pool_index) -> torch.Tensor:
 +        # Include every pending key and its MRoPE coordinates.
@@ -10080,6 +10275,11 @@ index d38506c..cfe5b44 100644
 +        current_platform.synchronize()
 +
      def get_qsa_key_state_buffer(self, layer_id: int) -> torch.Tensor:
+@@ -315,3 +391,3 @@ class QSATokenToKVPool(HybridLinearKVPool):
+             tensors,
+-            self.qsa_compress_ratio,
++            self.qsa_ring_size,
+         )
 diff --git a/python/sglang/srt/mem_cache/radix_cache.py b/python/sglang/srt/mem_cache/radix_cache.py
 index 7693660..00c9606 100644
 --- a/python/sglang/srt/mem_cache/radix_cache.py
