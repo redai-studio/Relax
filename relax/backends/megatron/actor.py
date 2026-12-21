@@ -2204,9 +2204,11 @@ class MegatronTrainRayActor(TrainRayActor):
         *,
         rewindable: bool,
     ) -> None:
-        batch = (rollout_id, self.model, self.optimizer, self.opt_param_scheduler, data_iterator, num_microbatches)
-        version = self._consumed_weight_version()
         session = getattr(self, "_sft_update_session", None)
+        reset = getattr(session, "resident_reset", None)
+        train_step = reset.index if reset is not None and reset.active else rollout_id
+        batch = (train_step, self.model, self.optimizer, self.opt_param_scheduler, data_iterator, num_microbatches)
+        version = self._consumed_weight_version()
         operator_session = getattr(self, "_operator_session", None)
         if session is None and not (operator_session and operator_session.runtime_artifacts):
             with timer("actor_train"):
@@ -2230,7 +2232,11 @@ class MegatronTrainRayActor(TrainRayActor):
         prepared_num_microbatches: list[int] | None = None,
     ) -> None:
         # Verify the candidate while training storage and process groups are still live.
-        self._train_actor_step(rollout_id, rollout_data, prepared_data_iterator, prepared_num_microbatches)
+        reset = getattr(getattr(self, "_sft_update_session", None), "resident_reset", None)
+        if reset is not None and not reset.unavailable:
+            reset.run(rollout_id, rollout_data, self._train_actor_step)
+        else:
+            self._train_actor_step(rollout_id, rollout_data, prepared_data_iterator, prepared_num_microbatches)
         if (
             self._per_step_rollout
             and self.args.offload_train
@@ -2273,7 +2279,7 @@ class MegatronTrainRayActor(TrainRayActor):
         trial = getattr(self.args, "_sft_trial", None)
         if trial:
             trial.begin_step()
-        if update_session is not None:
+        if update_session is not None and not update_session.resident_reset_enabled:
             update_session.before_step(rollout_id)
         uses_prepared_sft_window = prepared_data_iterator is not None and prepared_num_microbatches is not None
         if not uses_prepared_sft_window:
@@ -2455,7 +2461,9 @@ class MegatronTrainRayActor(TrainRayActor):
         )
         if kinds:
             log_reference_replay_metrics(replay_cache, self.args, rollout_id)
-        log_perf_data(rollout_id, self.args, flops_counter=self.flops_counter)
+        reset = getattr(update_session, "resident_reset", None)
+        log_step = rollout_id + (reset.extra_steps if reset else 0)
+        log_perf_data(log_step, self.args, flops_counter=self.flops_counter)
 
         is_train_done = (rollout_id + 1) == self.args.num_rollout
         if should_save_checkpoint(self.args, rollout_id + 1):

@@ -223,6 +223,41 @@ Rollout 并发更新按实际副本数量计算。切换 TP 时使用[全异步]
 | `POST /captures`、`GET /captures/{id}`                          | 安排和查询某个未来训练步（`step`）的输入采集，可用 `ranks`、`max_microbatches` 限定范围。                          |
 | `GET /captures/{id}/ranks/{rank}`                               | 指定 rank 完成采集后下载张量文件。若文件含训练数据，请限制访问权限。                                               |
 
+### 同布局 SFT 从初态复验
+
+**重置会丢弃当前训练进度。** 仅用于从固定 HF 权重开始的同步 Megatron SFT benchmark，使用 BF16、Adam、固定并行布局和每个 rollout 一次优化器更新。支持分布式优化器和 CPU 卸载。关闭断点续训、保存、每步清空优化器、参数跨步重叠、异步预打包和动态 CP。不要同时切换并行布局。未配置 `resident_reset` 的作业不会留存快照。
+
+```yaml
+trusted_candidate_dir: candidates
+hot_tune:
+  mode: benchmark
+sft_updates:
+  directory: control
+  target_factory: relax.hot_tune.sft.candidate.register
+  resident_reset:
+    target: sft.candidate
+    steps: 20
+```
+
+`steps` 为保留的初始批次数，按复验最长窗口设定。每个 rank 在 CPU 保留权重、持久缓冲区、优化器初态和这些批次，启动前要预留主机内存。只复验原生实现可以省略 `target_factory` 和 `resident_reset.target`。示例工厂要求用 `trusted_candidate_dir` 指定可信候选目录。使用已有工厂时，`target` 填它注册的名字。工厂接收 40 位小写十六进制 BLAKE2b-160 摘要，返回相同身份的可回退实现。
+
+先回退已有更新。向 `POST /actor/sft/updates/plan` 发送下方请求，替换当前版本号。将 `digest` 设为 `null` 复验原生实现，或填入已就位的候选摘要。预算不能超过已缓存的批次。检查 `plan.supported` 和 `plan.reason` 后，按上文用计划 ID 提交并查询。重试同一次操作时保持请求体和 `Idempotency-Key` 不变。
+
+```json
+{"target":"sft.resident_reset","candidate":{"digest":null,"steps":6},"expected_revision":0}
+```
+
+| 回执阶段    | 含义                                                                                                  |
+| ----------- | ----------------------------------------------------------------------------------------------------- |
+| `ready`     | 所有 rank 已恢复并安装完成，尚无首步结果                                                              |
+| `replaying` | 读取 `execution_ranks` 和 `steps`，按 `segment_id` 和 `segment_step` 归档，`global_step` 对应训练指标 |
+| `completed` | 耗尽预算并撤销实现，精度、判稳和晋级仍由调用方判断                                                    |
+| `cancelled` | 调用方用当前 revision 向该 apply ID 提交 rollback，已在步边界停止并撤销实现                           |
+| `rejected`  | 执行证据或输入校验失败，丢弃整段                                                                      |
+| `in_doubt`  | 恢复或回滚失败，检查 `failed_stage` 和 `failed_ranks`，禁止继续测量，需要冷启动                       |
+
+安装和撤销各推进一次 revision。复验期间保留在线批次，预取队列满后生产者等待，复验只消费独立的缓存副本。结束后沿用复验结束时的权重和优化器继续在线热筛。要再次从初态测量，重新提交重置。控制目录中的 `initial.json` 记录初态来源与各 rank 快照大小，`initial-step-<步号>.json` 记录首次在线运行的输入和更新。采集冷启动对照时，先跑满需要对齐的原生步数再热切换。参数摘要仅抽样诊断，首步另核对卸载的主权重。回执 `seconds` 中的 `ready`、`first_valid_result`、`total` 都从请求受理开始计时，不能与各阶段耗时相加。
+
 ### 在常驻 SFT 进程里按需采集 Nsight Systems
 
 启动前在原有的 `sft_updates` 下设置 `runtime_profiling: true` 和 `nsys_ranks: [0]`。Ray 只在列出的 rank 上预挂 NSys，未配置时沿用普通启动流程。节点需安装支持 `repeat:async` 的 NSys，并能访问共享控制目录。这里按 NSys 2026.4 验证。已经启动且未预挂的进程无法用此接口补挂。预挂 rank 不可同时使用 PyTorch CUDA profiler。

@@ -249,6 +249,10 @@ class MegatronUpdateSession:
                 required.add("megatron.gdn_cp")
             if missing := required - call_sites.keys():
                 raise ValueError(f"No pipeline stage owns {missing}")
+        if reset := settings.get("resident_reset"):
+            from .resident_reset import TARGET as reset_target
+
+            call_sites[reset_target] = {"level": 1, "rebuilds_training_state": True, **reset}
         if call_sites and session.rank == 0:
             publish_json(directory / "call-sites.json", call_sites)
         if settings.get("capture_model_inputs", False):
@@ -293,6 +297,7 @@ class MegatronUpdateSession:
         self.capture = None
         self.profile = None
         self.trial = None
+        self.resident_reset = None
         self.runtime_artifacts = False
         self.baseline: list[dict] = []
         self.history: list[tuple[str, PreparedUpdate]] = []
@@ -303,6 +308,10 @@ class MegatronUpdateSession:
         self.publisher = publisher and self.rank == 0
         if self.publisher and join_revision is None:
             self.job_state.initialize()
+
+    @property
+    def resident_reset_enabled(self) -> bool:
+        return self.resident_reset is not None and not self.resident_reset.unavailable
 
     def pipeline_sites(self, local: dict, stage: int) -> dict:
         """Collect the union across stages, requiring consistent replicas
@@ -331,7 +340,9 @@ class MegatronUpdateSession:
         self.baseline.clear()
         self.seen = None
 
-    def _commit_revision(self, receipt: dict, phase: str, *, rollback_of: str | None = None) -> None:
+    def _commit_revision(
+        self, receipt: dict, phase: str, *, rollback_of: str | None = None, recovered: bool = False
+    ) -> None:
         receipt["phase"] = phase
 
         def publish():
@@ -340,6 +351,7 @@ class MegatronUpdateSession:
                     self.revision,
                     receipt,
                     rollback_of=rollback_of,
+                    recovered=recovered,
                     retained_undo=self.history[-1][0] if self.history else None,
                 )
 
@@ -516,6 +528,10 @@ class MegatronUpdateSession:
             )
             return
 
+        if self.resident_reset is not None and self.targets.get(target) is self.resident_reset:
+            self.resident_reset.start(receipt, request, candidate)
+            return
+
         def prepare() -> PreparedUpdate | None:
             self._drain_device()
             if absent:
@@ -651,16 +667,30 @@ class MegatronUpdateSession:
         peaks = []
         if self.runtime_artifacts and single_update:
             options["allocated_peaks"] = peaks
-        if self.capture is not None and self.capture.start(step, self.revision):
+        reset = self.resident_reset
+        if reset is not None:
+            options["log_rollout_id"] = step + reset.extra_steps
+        if self.capture is not None and not (reset and reset.active) and self.capture.start(step, self.revision):
             if single_update:
                 options["input_capture"] = self.capture.record
             else:
                 self.capture.error = "Model-input capture requires one optimizer update per rollout"
+        recording = reset is not None and reset.recording
+        if recording:
+            reset.inputs = []
+            capture = options.get("input_capture")
+
+            def record(forward_kwargs: dict, batch: dict) -> None:
+                reset.capture(forward_kwargs, batch)
+                if capture is not None:
+                    capture(forward_kwargs, batch)
+
+            options["input_capture"] = record
         profile = self.profile.capture(step) if self.profile is not None else nullcontext(False)
         with profile as profiled, timer("actor_train"):
             measurement = None
             tokens = 0
-            if self.runtime_artifacts:
+            if self.runtime_artifacts or recording:
                 measurement = run_measured_step(self, optimizer, partial(train, **options), rewindable=rewindable)
                 if (
                     mpu.get_tensor_model_parallel_rank() == 0
@@ -679,9 +709,11 @@ class MegatronUpdateSession:
                 local_tokens=tokens,
                 peak_allocated_bytes=peaks[0] if len(peaks) == 1 else None,
             )
+        if recording:
+            reset.observe(step, measurement)
         if self.capture is not None:
             self.capture.finish()
-        if step + 1 >= args.num_rollout:
+        if step + 1 >= args.num_rollout and not (reset and reset.active):
             self.close()
 
     def after_step(
@@ -786,4 +818,18 @@ def create_sft_session(actor: Any, group: Any) -> MegatronUpdateSession:
         from relax.hot_tune.megatron.parallel.resident_ep import ResidentExpertParallel
 
         resident_ep = ResidentExpertParallel(actor)
-    return MegatronUpdateSession.from_args(args, actor.model, group, resident_cp=resident_cp, resident_ep=resident_ep)
+    session = MegatronUpdateSession.from_args(
+        args, actor.model, group, resident_cp=resident_cp, resident_ep=resident_ep
+    )
+    if "resident_reset" in args.sft_updates:
+        from megatron.core.optimizer.optimizer import ChainedOptimizer
+
+        from .resident_reset import TARGET, ResidentReset
+
+        if TARGET in session.targets:
+            raise ValueError(f"Duplicate update target {TARGET}")
+        session.resident_reset = ResidentReset(actor, session, args.sft_updates["resident_reset"])
+        if type(actor.optimizer) is not ChainedOptimizer:
+            session.resident_reset.unavailable = "Requires measurable Megatron ChainedOptimizer updates"
+        session.targets[TARGET] = session.resident_reset
+    return session

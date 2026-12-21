@@ -2160,6 +2160,7 @@ def train(
     num_microbatches: Sequence[int],
     *,
     observation: "StepObservation | None" = None,
+    log_rollout_id: int | None = None,
     input_capture: Callable[[dict, dict], None] | None = None,
     allocated_peaks: list[int] | None = None,
     consumed_weight_version: str | None = None,
@@ -2497,7 +2498,8 @@ def train(
             and mpu.get_tensor_model_parallel_rank() == 0
             and mpu.get_pipeline_model_parallel_rank() == mpu.get_pipeline_model_parallel_world_size() - 1
         ):
-            accumulated_step_id = rollout_id * num_steps_per_rollout + step_id
+            log_id = rollout_id if log_rollout_id is None else log_rollout_id
+            accumulated_step_id = log_id * num_steps_per_rollout + step_id
             role = getattr(model[0], "role", "actor")
             role_tag = "" if role == "actor" else f"{role}-"
             log_dict = {

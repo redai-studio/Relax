@@ -25,6 +25,23 @@ def test_mode_requires_explicit_job_choice(tmp_path):
         load_or_create_token(tmp_path, "benchmark")
 
 
+def test_mode_only_allows_resident_reset_on_benchmark_sft(tmp_path):
+    config = Namespace(
+        hot_tune={"mode": "runtime"},
+        loss_type="sft",
+        sft_updates={"directory": str(tmp_path), "resident_reset": {"steps": 2}},
+    )
+    with pytest.raises(ValueError, match="benchmark SFT"):
+        configure_hot_tune(config)
+    config.hot_tune["mode"] = "benchmark"
+    config.loss_type = "policy"
+    with pytest.raises(ValueError, match="benchmark SFT"):
+        configure_hot_tune(config)
+    config.loss_type = "sft"
+    configure_hot_tune(config)
+    assert config._hot_tune.directory == tmp_path
+
+
 def test_mode_standalone_sft_cannot_override_job(tmp_path):
     JobUpdateState(tmp_path).initialize()
     token = load_or_create_token(tmp_path, "runtime")

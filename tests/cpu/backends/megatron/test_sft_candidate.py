@@ -167,3 +167,123 @@ def test_digest_capture_compares_inputs_and_loss_separately(job):
     assert rows[0]["loss_inputs"] == rows[2]["loss_inputs"]
     assert rows[0]["loss_inputs"] != rows[3]["loss_inputs"]
     assert rows[0]["model_inputs"] == rows[3]["model_inputs"]
+
+
+@pytest.fixture
+def replay_job(job):
+    from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
+    from megatron.core.tensor_parallel.random import CudaRNGStatesTracker
+
+    from relax.hot_tune.megatron.initial_state import InitialState
+    from relax.hot_tune.megatron.resident_reset import TARGET, ResidentReset
+
+    args, model, session, control = job
+    args.hf_checkpoint = args.load = "initial"
+    args.optimizer = "adam"
+    args.bf16 = True
+    args.save = None
+    args.reset_optimizer_states = args.sft_async_prepack = False
+    args.consumed_train_samples = 0
+    model[0] = torch.nn.Linear(1, 1, bias=False)
+    model[0].register_buffer("count", torch.zeros(1))
+    optimizer = torch.optim.Adam(model[0].parameters())
+    scheduler = OptimizerParamScheduler(
+        optimizer,
+        init_lr=0.001,
+        max_lr=0.01,
+        min_lr=0.001,
+        lr_warmup_steps=1,
+        lr_decay_steps=10,
+        lr_decay_style="linear",
+        start_wd=0.0,
+        end_wd=0.0,
+        wd_incr_steps=10,
+        wd_incr_style="constant",
+    )
+    actor = Namespace(args=args, model=model, optimizer=optimizer, opt_param_scheduler=scheduler)
+    reset = ResidentReset(actor, session, {"target": "sft.candidate", "steps": 1})
+    session.targets[TARGET] = session.resident_reset = reset
+    reset.initial = InitialState(actor, CudaRNGStatesTracker())
+    reset.initial_id = "cold"
+    reset.job_id = "job"
+    return reset, control
+
+
+def test_resident_reset_repeats_adam_update_and_preserves_live_batch(replay_job):
+    from relax.hot_tune.megatron.trial_step import MeasuredStep
+
+    reset, control = replay_job
+    actor = reset.actor
+    layer = actor.model[0]
+    # A process-local view cannot cross the control group's pickle boundary.
+    data = {"tokens": torch.tensor([3.0]), "view": memoryview(b"local")}
+    reset._cache(data)
+    observed = []
+
+    def train(step, batch, *_):
+        value = batch["tokens"]
+        actor.optimizer.zero_grad()
+        output = layer(value)
+        loss = output.sum() * torch.rand(())
+        loss.backward()
+        actor.optimizer.step()
+        actor.opt_param_scheduler.step(1)
+        actor.args.consumed_train_samples += 1
+        layer.count.add_(1)
+        observed.append(
+            (
+                float(value),
+                float(loss.detach()),
+                layer.weight.detach().clone(),
+                actor.optimizer.state[layer.weight]["step"].clone(),
+            )
+        )
+        if reset.recording:
+            reset.inputs = []
+            reset.capture({"tokens": value}, {})
+            reset.observe(step, MeasuredStep(0.1, True, float(loss.detach()), float(layer.weight.grad.norm())))
+        value.zero_()
+
+    reset.recording = True
+    train(0, data)
+    for rev in (0, 2):
+        plan = control.plan(
+            dict(target="sft.resident_reset", expected_revision=rev, candidate=dict(steps=1, digest=None)), None
+        )
+        reset.session.before_step(1)
+        body = dict(plan_id=plan["id"], expected_revision=rev)
+        request = control.apply(body, str(rev))
+        reset.run(1, {"tokens": torch.tensor([5.0])}, train)
+        assert control.apply(body, str(rev)) == request
+        receipt = control.status(request["id"])
+        assert receipt["phase"] == "completed" and receipt["active_revision"] == rev + 2
+        assert observed[-2] == observed[0]
+        assert observed[-1][0] == 5.0
+        assert layer.count == actor.args.consumed_train_samples == actor.opt_param_scheduler.num_steps == 2
+
+
+def test_resident_reset_cancellation_reverts_candidate_before_live_step(replay_job):
+    reset, control = replay_job
+    actor = reset.actor
+    reset._cache({"tokens": torch.ones(1)})
+    plan = control.plan(
+        dict(
+            target="sft.resident_reset",
+            expected_revision=0,
+            candidate=dict(steps=1, digest=actor.args.initial_candidate),
+        ),
+        None,
+    )
+    reset.session.before_step(1)
+    request = control.apply(dict(plan_id=plan["id"], expected_revision=0), None)
+    reset.session.before_step(2)
+    value = torch.ones(1)
+    assert actor.model[0](value) == 2 * actor.model[0].weight
+    with pytest.raises(HTTPException) as error:
+        control.plan(dict(target="sft.packing", candidate={}, expected_revision=1), None)
+    assert error.value.status_code == 409
+    undo = control.rollback(request["id"], dict(expected_revision=1), None)
+    assert reset._poll_stop()
+    assert control.status(undo["id"])["phase"] == "rolled_back"
+    assert control.status(request["id"])["completed_steps"] == 0
+    assert actor.model[0](value) == actor.model[0].weight

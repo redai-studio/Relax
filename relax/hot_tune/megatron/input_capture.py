@@ -20,22 +20,22 @@ from relax.utils.logging_utils import get_logger
 logger = get_logger(__name__)
 
 
-def _portable(value: Any) -> Any:
+def _portable(value: Any, *, non_blocking: bool = False) -> Any:
     if isinstance(value, torch.Tensor):
-        return value.detach().to("cpu", copy=True)
+        return value.detach().to("cpu", copy=True, non_blocking=non_blocking)
     if isinstance(value, PackedSeqParams):
         return {
             "_relax_type": "PackedSeqParams",
             **{
-                field.name: _portable(getattr(value, field.name))
+                field.name: _portable(getattr(value, field.name), non_blocking=non_blocking)
                 for field in dataclasses.fields(value)
                 if field.name not in {"cp_group", "cp_partition_route"}
             },
         }
     if isinstance(value, dict):
-        return {key: _portable(item) for key, item in value.items()}
+        return {key: _portable(item, non_blocking=non_blocking) for key, item in value.items()}
     if isinstance(value, (tuple, list)):
-        return type(value)(_portable(item) for item in value)
+        return type(value)(_portable(item, non_blocking=non_blocking) for item in value)
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
     raise TypeError(f"Cannot record input type {type(value).__name__}")

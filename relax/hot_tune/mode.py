@@ -86,6 +86,26 @@ def configure_hot_tune(config: Namespace) -> None:
     if mode == HotTuneMode.RUNTIME and (roles or maintenance or target or capacity):
         raise ValueError(f"{RUNTIME_REFUSAL}: operator updates, maintenance and scheduler hooks require benchmark")
 
+    updates = getattr(config, "sft_updates", None) or {}
+    if "resident_reset" in updates:
+        reset = updates["resident_reset"]
+        if mode != HotTuneMode.BENCHMARK or getattr(config, "loss_type", None) != "sft":
+            raise ValueError("sft_updates.resident_reset requires benchmark SFT")
+        if (
+            not isinstance(reset, dict)
+            or reset.keys() - {"steps", "target"}
+            or type(reset.get("steps")) is not int
+            or reset["steps"] < 1
+            or (
+                "target" in reset
+                and (
+                    not isinstance(reset["target"], str)
+                    or not reset["target"]
+                    or reset["target"] == "sft.resident_reset"
+                )
+            )
+        ):
+            raise ValueError("resident_reset requires positive steps and an optional candidate target")
     sft = control_directory(config)
     use_rollout = "rollout" in options or "rollout" in roles
     if sft and (use_rollout or maintenance):

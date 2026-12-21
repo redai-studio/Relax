@@ -130,7 +130,7 @@ class UpdateControl:
                 receipt = self.read(pending["id"], "receipt")
                 if (
                     receipt is None
-                    or receipt["phase"] in ("awaiting_execution", "trial_running")
+                    or receipt["phase"] in ("awaiting_execution", "trial_running", "ready", "replaying")
                     and action != "rollback"
                 ):
                     raise HTTPException(409, "An update request is still in flight")
