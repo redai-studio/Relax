@@ -1,6 +1,8 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import asyncio
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +28,46 @@ from .targets import (
 
 class RolloutUpdateSession:
     """Consume decisions at the rollout weight-sync boundary."""
+
+    @classmethod
+    def create(cls, manager: Any, directory: Path) -> "RolloutUpdateSession":
+        import ray
+
+        from relax.utils.data.processing_utils import load_tokenizer
+
+        from . import uses_colocate_pool
+
+        if uses_colocate_pool(manager.args):
+            return cls(directory, ColocatePool(manager))
+
+        tokenizer = load_tokenizer(manager.args.hf_checkpoint, trust_remote_code=True)
+        shadow = tokenizer.encode("What is two plus two? The answer is", add_special_tokens=False)
+        parallelism = RolloutParallelism(manager, shadow)
+        if manager.args._hot_tune.rollout_target == ROUTER_TARGET:
+            from relax.engine.rollout.router_canary import RouterCanary
+            from relax.utils.async_utils import run
+
+            urls = ray.get([engine.get_url.remote() for engine in parallelism.server.engines], timeout=30)
+            parallelism.router_canary = RouterCanary(manager.start_shadow_router(urls), urls)
+            run(parallelism.router_canary.validate(parallelism.router_url))
+        return cls(directory, parallelism)
+
+    async def generate(self, generate_batch: Callable, rollout_id: int) -> Any:
+        from relax.engine.rollout.dispatch import rollout_dispatch_gate
+        from relax.engine.rollout.router_canary import rollout_router_canary
+
+        await self.before_generation(rollout_id)
+        parallelism = self.parallelism
+        dispatch_token = rollout_dispatch_gate.set(parallelism.dispatch)
+        routing_token = rollout_router_canary.set(parallelism.router_canary)
+        try:
+            if getattr(parallelism, "handoff", None) is not None:
+                return await parallelism.generate_during_handoff(generate_batch, rollout_id)
+            else:
+                return await asyncio.to_thread(generate_batch, rollout_id)
+        finally:
+            rollout_router_canary.reset(routing_token)
+            rollout_dispatch_gate.reset(dispatch_token)
 
     def __init__(self, directory: Path, parallelism: RolloutParallelism | ColocatePool) -> None:
         self.directory = directory

@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from torch import nn
 from torch.nn import functional as F
 
-from relax.hot_tune.sft.protocol import PreparedUpdate, UpdatePlan
+from relax.hot_tune.protocol import PreparedUpdate, UpdatePlan
 
 
 TARGET = "megatron.fusions"

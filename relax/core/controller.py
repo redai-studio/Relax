@@ -7,10 +7,8 @@ import threading
 import time
 import traceback
 from argparse import Namespace
-from contextlib import ExitStack
 from enum import Enum, IntEnum
 from functools import partial
-from tempfile import TemporaryDirectory
 from typing import Any, Optional
 
 import ray
@@ -1393,20 +1391,6 @@ class Controller:
             return
         shutdown_agentic_chat_api_services()
 
-    def _deploy_hot_tune(self, roles: list[str]) -> None:
-        from relax.hot_tune.api import HotTuneControl
-        from relax.hot_tune.sft.state import control_directory
-
-        deployment = HotTuneControl.options(
-            ray_actor_options=with_control_plane_affinity(self.config, {"num_cpus": 0})
-        )
-        serve.run(
-            deployment.bind(self.config._hot_tune, roles, self._inference_recovery, control_directory(self.config)),
-            name="hot_tune",
-            route_prefix="/hot-tune",
-        )
-        self._hot_tune_deployed = True
-
     def _create_inference_recovery_state(self) -> Any:
         """Create this Controller generation's component admission state."""
         config = self.config
@@ -1483,7 +1467,17 @@ class Controller:
             ray.get(judge_state.begin_update.remote(), timeout=max(0, deadline - time.monotonic()))
         # Cancellation of the waiter must not detach an untracked rebuild thread.
         if planned:
-            self._maintain_role(str(role), state, step)
+            from relax.hot_tune.maintenance import maintain_role
+
+            maintain_role(
+                self.config,
+                self.serve_dict,
+                str(role),
+                state,
+                step,
+                _is_colocate(self.config),
+                lambda: self._check_inference_recovery(state),
+            )
         else:
             self.serve_dict[role].rebuild_for_recovery(lambda: self._check_inference_recovery(state))
         self._check_inference_recovery(state)
@@ -1494,51 +1488,6 @@ class Controller:
             f"next_training_step={step} elapsed_s={time.monotonic() - started:.3f}"
         )
         return response
-
-    def _maintain_role(self, role: str, state: Any, step: int) -> None:
-        """Keep the job paused on the recovery worker until the operator
-        restarts this role."""
-        with ExitStack() as resources:
-            actor_resume = None
-            if role == "actor":
-                root = self.config.save or self.config._hot_tune.directory
-                if root:
-                    os.makedirs(root, exist_ok=True)
-                directory = resources.enter_context(TemporaryDirectory(prefix=".actor-restart-", dir=root))
-                actor = self.serve_dict["actor"].handle
-                colocated = _is_colocate(self.config)
-                if colocated:
-                    # The drained Rollout may still own the weight and KV pools. Free
-                    # them before waking the old Actor or constructing its replacement.
-                    manager = run(self.serve_dict["rollout"].get_rollout_manager())
-                    ray.get(manager.offload.remote(), timeout=self.config.rollout_http_timeout)
-                version = actor.save_for_restart.remote(directory, step).result(timeout_s=660)
-                self._check_inference_recovery(state)
-                if not colocated:
-                    peers = [actor.disconnect_actor.remote()]
-                    if "actor_fwd" in self.serve_dict:
-                        peers.append(self.serve_dict["actor_fwd"].handle.disconnect_actor.remote())
-                    for peer in peers:
-                        peer.result(timeout_s=120)
-                actor_resume = (directory, step, version)
-            self._replace_maintenance_role(role, state, actor_resume)
-
-    def _replace_maintenance_role(self, role: str, state: Any, actor_resume: tuple[str, int, int] | None) -> None:
-        service = self.serve_dict[role]
-        service.stop_for_recovery(lambda: self._check_inference_recovery(state))
-        ray.get(state.mark_stopped.remote(role))
-        while True:
-            self._check_inference_recovery(state)
-            status = ray.get(state.control.remote(role), timeout=5)
-            if status["phase"] == "failed":
-                raise RuntimeError(f"Concurrent failure during {role} maintenance: {status['error']}")
-            if status["phase"] == "starting":
-                self._check_inference_recovery(state)
-                error = service.start_role(actor_resume, layout=status.get("layout"))
-                if error is None:
-                    return
-                ray.get(state.mark_stopped.remote(role, error))
-            time.sleep(0.5)
 
     async def _drain_inference_recovery(self, role: str, state: Any) -> int:
         rollout = self.serve_dict["rollout"]
@@ -1815,20 +1764,15 @@ class Controller:
             service_names = []
             maintenance = recovery_state is not None and getattr(self.config, "rollout_maintenance_id", None)
             if maintenance:
-                roles = [str(role) for role in self.serve_dict]
-                # Colocated training restores the CPU backup through the tensor updater.
-                if "actor" in roles and (
-                    (self.config.offload_train and not _is_colocate(self.config))
-                    or self.config.ckpt_format != "torch_dist"
-                    or (self.config.actor_num_nodes > 1 and not self.config.save)
-                ):
-                    logger.warning(
-                        "Actor restart requires colocated or resident training and a shared torch_dist checkpoint"
-                    )
-                    roles.remove("actor")
+                from relax.hot_tune.maintenance import maintenance_roles
+
+                roles = maintenance_roles(self.config, self.serve_dict, _is_colocate(self.config))
                 await recovery_state.enable_maintenance.remote(roles, self.config._hot_tune.rollout, self.config)
             if not resume_existing and getattr(self.config, "_hot_tune", None):
-                await asyncio.to_thread(self._deploy_hot_tune, roles if maintenance else [])
+                from relax.hot_tune.api import deploy_hot_tune
+
+                await asyncio.to_thread(deploy_hot_tune, self.config, roles if maintenance else [], recovery_state)
+                self._hot_tune_deployed = True
             for role, service in self.serve_dict.items():
                 task_ref = service._task_ref if resume_existing else service.run()
                 if task_ref is not None:

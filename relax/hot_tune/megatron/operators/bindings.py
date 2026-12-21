@@ -14,7 +14,7 @@ from typing import Any
 
 import torch
 
-from relax.hot_tune.sft.protocol import PreparedUpdate, UpdatePlan
+from relax.hot_tune.protocol import PreparedUpdate, UpdatePlan
 from relax.hot_tune.sft.state import read_json, request_file
 from relax.utils.misc import load_function
 

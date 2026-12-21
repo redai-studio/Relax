@@ -9,8 +9,9 @@ import asyncio
 import copy
 import time
 from dataclasses import asdict, dataclass, replace
+from typing import Any
 
-from relax.hot_tune.rollout import uses_colocate_pool
+from relax.hot_tune.rollout import update_directory, uses_colocate_pool
 from relax.utils.logging_utils import get_logger
 
 
@@ -357,3 +358,85 @@ class ColocatePool:
                     pass
                 time.sleep(1)
         raise RuntimeError("Router did not register the requested rollout workers")
+
+
+def prewarm_judges(manager: Any, pg_id: Any, bundles: list, target: Layout) -> None:
+    import ray
+
+    count = target.genrm_replicas - len(manager.all_engines)
+    if (
+        update_directory(manager.args) is None
+        or count <= 0
+        or not manager._onloaded
+        or target.genrm_defer
+        or getattr(manager, "_standby", None) is not None
+        or manager.pg[0].id != pg_id
+        or list(manager.pg[1]) != list(bundles)
+        or (target.rollout_replicas + target.genrm_replicas) * WIDTH != len(bundles)
+        or manager.args.rollout_num_gpus != (target.rollout_replicas + count) * WIDTH
+    ):
+        raise RuntimeError("GenRM prewarm does not match the released prefix")
+    shadow = copy.copy(manager)
+    shadow.args = copy.copy(manager.args)
+    shadow.args.rollout_num_gpus = target.rollout_replicas * WIDTH
+    shadow.args.genrm_num_gpus = target.genrm_replicas * WIDTH
+    shadow._engine_placements = {}
+    shadow._engine_addr_and_ports = {}
+    shadow.all_engines = [None] * count
+    slots = list(range(count))
+    shadow._init_engines(slots)
+    try:
+        ray.get([engine.release_memory_occupation.remote() for engine in shadow.all_engines], timeout=300)
+    except Exception:
+        retire_slots(shadow.all_engines, slots)
+        raise
+    manager._standby = (target, shadow)
+
+
+def resize_offloaded_pool(manager: Any, pg_id: Any, bundles: list, target: Layout) -> bool:
+    import ray
+
+    if (
+        update_directory(manager.args) is None
+        or manager._onloaded
+        or manager.bundle_offset
+        or manager.nodes_per_engine != 1
+        or manager.num_gpu_per_engine != WIDTH
+        or manager.pg[0].id != pg_id
+        or list(manager.pg[1]) != list(bundles)
+        or (target.genrm_replicas + (0 if target.genrm_defer else target.rollout_replicas)) * WIDTH != len(bundles)
+        or (target.genrm_defer and target.rollout_replicas != target.genrm_replicas)
+    ):
+        raise RuntimeError("Expected an idle, offloaded GenRM on the same fixed TP8 pool")
+    count = target.genrm_replicas
+    size = len(manager.all_engines)
+    config = manager.args.genrm_engine_config
+    rebuild = config.get("attn_dp_size", 1) != target.genrm_dp
+    if not rebuild and count == size and all(e is not None for e in manager.all_engines):
+        return False
+    keep = 0 if rebuild else min(size, count)
+    retire_slots(manager.all_engines, range(size - keep))
+    manager.all_engines = [None] * (count - keep) + manager.all_engines[size - keep :]
+    for attr in ("_engine_placements", "_engine_addr_and_ports"):
+        old = getattr(manager, attr)
+        setattr(manager, attr, {k + count - size: v for k, v in old.items() if k >= size - keep})
+    manager.args.rollout_num_gpus = target.rollout_replicas * WIDTH
+    manager.args.genrm_num_gpus = count * WIDTH
+    manager.args._pool_defer_genrm = manager.args._genrm_colocate_with_rollout = target.genrm_defer
+    manager.args.genrm_engine_config = dict(config, attn_dp_size=target.genrm_dp)
+    if getattr(manager, "_standby", None) is not None:
+        expected, shadow = manager._standby
+        if expected != target or count - keep != len(shadow.all_engines):
+            raise RuntimeError("Unexpected GenRM standby layout")
+        manager.all_engines[: count - keep] = shadow.all_engines
+        manager._engine_placements.update(shadow._engine_placements)
+        manager._engine_addr_and_ports.update(shadow._engine_addr_and_ports)
+        manager._standby = None
+    missing = [i for i, e in enumerate(manager.all_engines) if e is None]
+    manager.num_new_engines = manager._init_engines(missing)
+    try:
+        ray.get([manager.all_engines[i].release_memory_occupation.remote() for i in missing], timeout=300)
+    except Exception:
+        retire_slots(manager.all_engines, missing)
+        raise
+    return True

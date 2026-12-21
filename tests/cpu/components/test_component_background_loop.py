@@ -6,7 +6,6 @@ import threading
 from argparse import Namespace
 from inspect import unwrap
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, Mock, call
 
 import pytest
@@ -116,18 +115,42 @@ async def test_component_success_preserves_step_heartbeat_and_reset(component):
 
 
 @pytest.mark.parametrize("component", [("actor", "Actor")], indirect=True)
-async def test_actor_discards_session_shard_cache_when_training_finishes(component, tmp_path: Path) -> None:
-    cache = TemporaryDirectory(dir=tmp_path)
-    shard = Path(cache.name) / "tp-0.pt"
+async def test_actor_discards_session_shard_cache_when_training_finishes(
+    component, tmp_path: Path, monkeypatch
+) -> None:
+    from relax.hot_tune.sft.groups import SFTTrainingGroups
+
+    monkeypatch.setattr("relax.hot_tune.sft.groups.allocate_train_group", Mock())
+    vars(component.config).update(
+        loss_type="sft",
+        train_backend="megatron",
+        fully_async=False,
+        hybrid=False,
+        colocate=False,
+        offload_train=False,
+        kl_coef=0,
+        use_kl_loss=False,
+        opd_teacher_load=None,
+        save=None,
+        megatron_to_hf_mode="bridge",
+        sft_wholepack=False,
+        hf_checkpoint="initial",
+        load="initial",
+        actor_num_nodes=1,
+        bf16=True,
+        lora_rank=0,
+        sft_updates={"directory": str(tmp_path), "parallel_topology": {"shard_cache_root": str(tmp_path)}},
+    )
+    component._sft_groups = SFTTrainingGroups(component.config, 1, None, None, "actor", component._stop_event)
+    shard = Path(component.config._sft_weight_cache_root) / "tp-0.pt"
     shard.write_bytes(b"trial weight shard")
-    component._sft_weight_cache = cache
     component._execute_training = Mock(return_value=False)
 
     await component.run()
 
     assert component.step == component.config.num_rollout
     assert not shard.exists()
-    assert component._sft_weight_cache is None
+    assert component._sft_groups.weight_cache is None
 
 
 @pytest.mark.parametrize("component", [("actor", "Actor")], indirect=True)

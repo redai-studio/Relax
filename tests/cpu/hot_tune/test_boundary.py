@@ -7,8 +7,8 @@ import pytest
 import torch.distributed as dist
 
 from relax.hot_tune.control import UpdateControl
-from relax.hot_tune.sft.megatron.session import MegatronUpdateSession
-from relax.hot_tune.sft.protocol import PreparedUpdate, UpdatePlan
+from relax.hot_tune.megatron.session import MegatronUpdateSession
+from relax.hot_tune.protocol import PreparedUpdate, UpdatePlan
 
 
 class Adapter:

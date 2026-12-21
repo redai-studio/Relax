@@ -17,12 +17,12 @@ import torch
 import torch.distributed as dist
 from torch.utils._pytree import tree_flatten, tree_map
 
+from relax.hot_tune.megatron.operators.bindings import RuntimeMethodPatch
+from relax.hot_tune.megatron.session import MegatronUpdateSession
+from relax.hot_tune.megatron.targets import PackingTarget, outer_artifact_level
 from relax.hot_tune.operators import describe_methods, discover_methods
+from relax.hot_tune.protocol import PreparedUpdate, UpdatePlan
 from relax.hot_tune.rollout import shares_rollout_gpus
-from relax.hot_tune.sft.megatron.operators.bindings import RuntimeMethodPatch
-from relax.hot_tune.sft.megatron.session import MegatronUpdateSession
-from relax.hot_tune.sft.megatron.targets import PackingTarget, outer_artifact_level
-from relax.hot_tune.sft.protocol import PreparedUpdate, UpdatePlan
 from relax.hot_tune.state import publish_json, read_json, request_file
 
 
@@ -224,7 +224,7 @@ class TrainingFusions:
     reference calls untouched."""
 
     def __init__(self, model: list) -> None:
-        from .sft.megatron.operators.fusions import MegatronFusions
+        from .megatron.operators.fusions import MegatronFusions
 
         self.target = MegatronFusions(model)
         self.active = None
@@ -382,8 +382,8 @@ def create_session(actor: Any, group: Any) -> ActorUpdateSession:
     if joining:
         session.seen = (read_json(directory / "pending.json") or {}).get("id")
     if role == "actor" and args._hot_tune.diagnostics:
-        from .sft.megatron.input_capture import SFTInputCapture
-        from .sft.megatron.profile import SFTProfile
+        from .megatron.input_capture import SFTInputCapture
+        from .megatron.profile import SFTProfile
 
         capabilities = ["straggler"]
         if not args.use_pytorch_profiler:
@@ -394,9 +394,9 @@ def create_session(actor: Any, group: Any) -> ActorUpdateSession:
     if role == "actor" and args.hybrid and args._hot_tune.mode == "benchmark":
         from megatron.core.optimizer.optimizer import ChainedOptimizer
 
-        from .sft.megatron.operators.fusions import OPTIONS
-        from .sft.megatron.operators.fusions import TARGET as FUSIONS
-        from .sft.megatron.operators.optimizer import RuntimeOptimizerPatch
+        from .megatron.operators.fusions import OPTIONS
+        from .megatron.operators.fusions import TARGET as FUSIONS
+        from .megatron.operators.optimizer import RuntimeOptimizerPatch
 
         if (
             type(getattr(actor, "optimizer", None)) is ChainedOptimizer
@@ -424,7 +424,7 @@ def create_session(actor: Any, group: Any) -> ActorUpdateSession:
             targets["megatron.packing"] = packing
             sites["megatron.packing"] = {"level": 0, "options": list(packing.options)}
     if any(type(layer).__name__ == "GatedDeltaNet" for chunk in actor.model for layer in chunk.modules()):
-        from .sft.megatron.operators.recompute import GDN, TARGET, MegatronRecompute
+        from .megatron.operators.recompute import GDN, TARGET, MegatronRecompute
 
         targets[TARGET] = MegatronRecompute(actor.model, forward_only=role == "actor_fwd")
         sites[TARGET] = {"level": 1, "options": [GDN]}

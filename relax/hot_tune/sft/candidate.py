@@ -16,7 +16,7 @@ from typing import Any
 
 import torch.distributed as dist
 
-from relax.hot_tune.sft.protocol import PreparedUpdate, Target, UpdatePlan
+from relax.hot_tune.protocol import PreparedUpdate, Target, UpdatePlan
 from relax.utils.logging_utils import get_logger
 
 

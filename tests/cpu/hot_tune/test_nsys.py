@@ -8,8 +8,8 @@ import torch.distributed as dist
 from fastapi.testclient import TestClient
 
 from relax.hot_tune.control import load_or_create_token
-from relax.hot_tune.sft.megatron.profile import SFTProfile
-from relax.hot_tune.sft.megatron.session import MegatronUpdateSession
+from relax.hot_tune.megatron.profile import SFTProfile
+from relax.hot_tune.megatron.session import MegatronUpdateSession
 from relax.hot_tune.sft.service import create_app
 
 

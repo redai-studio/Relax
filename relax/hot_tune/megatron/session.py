@@ -14,7 +14,7 @@ import torch.distributed as dist
 
 from relax.engine.sft.runtime import is_sft_mode, resident_sft_param_overlap_enabled
 from relax.hot_tune.operators import describe_methods, discover_methods, enabled
-from relax.hot_tune.sft.protocol import PreparedUpdate, Target, UpdatePlan
+from relax.hot_tune.protocol import PreparedUpdate, Target, UpdatePlan
 from relax.hot_tune.sft.state import (
     RESIDENT_CP_TARGET,
     RESIDENT_EP_TARGET,
@@ -26,7 +26,7 @@ from relax.hot_tune.sft.state import (
     request_file,
     topology_source,
 )
-from relax.hot_tune.sft.trial import evaluate_trial, validate_trial
+from relax.hot_tune.trial import evaluate_trial, validate_trial
 from relax.utils.misc import load_function
 from relax.utils.timer import timer
 
@@ -715,3 +715,18 @@ class MegatronUpdateSession:
 
 # Keep the existing SFT import and factory API.
 SFTUpdateSession = MegatronUpdateSession
+
+
+def create_sft_session(actor: Any, group: Any) -> MegatronUpdateSession:
+    args = actor.args
+    resident_cp = None
+    if args.sft_updates.get("resident_context_parallel"):
+        from relax.hot_tune.megatron.parallel.resident_cp import ResidentContextParallel
+
+        resident_cp = ResidentContextParallel(args, actor.model, actor.optimizer, actor.opt_param_scheduler)
+    resident_ep = None
+    if args.sft_updates.get("resident_expert_parallel"):
+        from relax.hot_tune.megatron.parallel.resident_ep import ResidentExpertParallel
+
+        resident_ep = ResidentExpertParallel(actor)
+    return MegatronUpdateSession.from_args(args, actor.model, group, resident_cp=resident_cp, resident_ep=resident_ep)

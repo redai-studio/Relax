@@ -51,7 +51,7 @@ class SFTWeightCache:
     """Session-local CPU shard cache for synchronous, single-node BF16 SFT."""
 
     def __init__(self, args: Namespace, source: str) -> None:
-        self.stats = args._sft_init_timings
+        self.stats = args._sft_trial.timings
         root = Path(args._sft_weight_cache_root)
         self.directory = root / _layout_key(args, source)
         coordinates = (mpu.get_pipeline_model_parallel_rank(), mpu.get_tensor_model_parallel_rank())
@@ -119,7 +119,7 @@ class SFTReshardableWeightCache:
     layouts."""
 
     def __init__(self, args: Namespace, source: str) -> None:
-        self.stats = args._sft_init_timings
+        self.stats = args._sft_trial.timings
         self.directory = Path(args._sft_weight_cache_root) / _layout_key(args, source, reshardable=True)
 
     @staticmethod
@@ -225,3 +225,28 @@ class SFTReshardableWeightCache:
                 shutil.rmtree(staging, ignore_errors=True)
         finally:
             self.stats["shard_cache_publish"] = time.monotonic() - started
+
+
+def load_before_optimizer(args: Namespace, model: list) -> bool | None:
+    """Return None if ineligible, False on a cache miss and True on a hit."""
+    from relax.engine.sft.runtime import is_rm_mode
+
+    if (
+        args.optimizer_cpu_offload
+        and args.finetune
+        and args.no_load_optim
+        and getattr(args, "_sft_reshardable_weight_cache", False)
+        and not args.only_load_weight
+        and not getattr(args, "fp8_param_gather", False)
+        and not getattr(args, "load_main_params_from_ckpt", False)
+        and args.load == args.hf_checkpoint
+        and args.task_type != "seq_cls"
+        and not is_rm_mode(args)
+    ):
+        from relax.backends.megatron.checkpoint import _select_hf_load_source, is_megatron_checkpoint
+
+        if not is_megatron_checkpoint(args.load):
+            source = _select_hf_load_source(args, args.load)
+            cache = SFTReshardableWeightCache(args, source)
+            return cache.load(model)
+    return None

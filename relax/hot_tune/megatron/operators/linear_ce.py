@@ -7,7 +7,7 @@ from typing import Any
 
 import torch
 
-from relax.hot_tune.sft.protocol import PreparedUpdate, UpdatePlan
+from relax.hot_tune.protocol import PreparedUpdate, UpdatePlan
 
 from .bindings import prepare_bindings
 from .ce import RuntimeCrossEntropy

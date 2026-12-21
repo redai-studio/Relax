@@ -336,8 +336,8 @@ def test_real_mcore_chain_guard_survives_checkpoint_and_skips_all_children(tmp_p
         method = chain.get_grad_norm
         for child in children:
             child.param.grad = torch.tensor([0.1, -0.2])
-        from relax.hot_tune.sft.megatron.trial_step import StepObservation
-        from relax.hot_tune.sft.trial import SFTTrialRejected
+        from relax.hot_tune.megatron.trial_step import StepObservation
+        from relax.hot_tune.trial import SFTTrialRejected
 
         group = torch.distributed.group.WORLD
         # Sample-mean GRPO supplies only numerators. Four samples contribute eight loss units.

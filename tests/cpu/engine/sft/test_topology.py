@@ -80,8 +80,8 @@ def test_topology_update_commits_revision_only_after_start_or_recovery(tmp_path:
 
         import torch.distributed as dist
 
-        from relax.hot_tune.sft.megatron.session import SFTUpdateSession
-        from relax.hot_tune.sft.megatron.targets import PackingTarget
+        from relax.hot_tune.megatron.session import SFTUpdateSession
+        from relax.hot_tune.megatron.targets import PackingTarget
 
         packing = PackingTarget(
             Namespace(
@@ -122,7 +122,7 @@ def test_topology_update_commits_revision_only_after_start_or_recovery(tmp_path:
 
 
 def test_weight_cache_key_tracks_source_revision_and_parallel_layout(tmp_path: Path) -> None:
-    from relax.hot_tune.sft.megatron.parallel.weight_cache import _layout_key
+    from relax.hot_tune.megatron.parallel.weight_cache import _layout_key
 
     tensor_file = tmp_path / "model.safetensors"
     tensor_file.write_bytes(b"first immutable checkpoint version")
@@ -154,7 +154,7 @@ def test_weight_cache_key_tracks_source_revision_and_parallel_layout(tmp_path: P
 
 
 def test_topology_resolves_dense_and_expert_axes_independently() -> None:
-    from relax.hot_tune.sft.megatron.parallel.topology import resolve_sft_topology, sft_topology_layout
+    from relax.hot_tune.megatron.parallel.topology import resolve_sft_topology, sft_topology_layout
 
     config = Namespace(
         tensor_model_parallel_size=2,
@@ -192,8 +192,8 @@ def test_rollback_restores_previous_packing_even_if_its_undo_was_evicted(tmp_pat
     import torch.distributed as dist
     from fastapi import HTTPException
 
-    from relax.hot_tune.sft.megatron.session import SFTUpdateSession
-    from relax.hot_tune.sft.megatron.targets import PackingTarget
+    from relax.hot_tune.megatron.session import SFTUpdateSession
+    from relax.hot_tune.megatron.targets import PackingTarget
 
     args = Namespace(
         use_dynamic_batch_size=True, max_tokens_per_gpu=4096, sft_packing_strategy="balanced", sft_wholepack=False

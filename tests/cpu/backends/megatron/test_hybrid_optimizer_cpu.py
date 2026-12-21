@@ -23,11 +23,9 @@ hybrid_module = pytest.importorskip("megatron.core.optimizer.cpu_offloading.hybr
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer  # noqa: E402
 
 from relax.backends.megatron.compat import (  # noqa: E402
-    _allocate_pinned_hdo_masters,
     _patch_hdo_group_steps,
     patch_hybrid_optimizer_native_fp32_checkpoint_load,
     preserve_hdo_dp_reshardable_steps_on_load,
-    skip_unsharded_hdo_init,
 )
 
 
@@ -42,6 +40,8 @@ def test_pooled_hdo_masters_reuse_disjoint_views(monkeypatch: pytest.MonkeyPatch
         raise AssertionError("An exact available master buffer should be reused")
 
     monkeypatch.setattr(torch, "empty", unexpected_allocation)
+    from relax.hot_tune.megatron.optimizer import _allocate_pinned_hdo_masters
+
     masters, reused = _allocate_pinned_hdo_masters(params, [reusable])
     assert reused == 1
     masters[params[0]].fill_(2)
@@ -57,6 +57,8 @@ def test_skip_unsharded_hdo_bootstrap_restores_factory(monkeypatch: pytest.Monke
     monkeypatch.setattr(HybridDeviceOptimizer, "_init_sub_optimizers", lambda self: calls.append(self))
     param = torch.nn.Parameter(torch.ones(2))
     with pytest.raises(RuntimeError, match="abort"):
+        from relax.hot_tune.megatron.optimizer import skip_unsharded_hdo_init
+
         with skip_unsharded_hdo_init(True):
             bootstrap = factory.HybridDeviceOptimizer([param], lr=0.25)
             assert bootstrap.param_groups[0]["params"][0] is param

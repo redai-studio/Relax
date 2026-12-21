@@ -19,8 +19,8 @@ from typing import Any
 import torch
 from torch.utils._pytree import tree_flatten, tree_map
 
-from .sft.megatron.operators.bindings import RuntimeArtifact, prepare_bindings
-from .sft.protocol import PreparedUpdate, UpdatePlan
+from .megatron.operators.bindings import RuntimeArtifact, prepare_bindings
+from .protocol import PreparedUpdate, UpdatePlan
 from .state import publish_json, read_json
 
 

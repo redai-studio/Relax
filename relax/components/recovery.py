@@ -12,6 +12,7 @@ import ray
 from relax.distributed.replay_manager.config import references_enabled, rollout_kinds
 from relax.distributed.settlement import UnsafeInferenceError, wait_all
 from relax.engine.sft.runtime import is_offline_mode
+from relax.hot_tune.lifecycle import MAINTENANCE_ROLES as MAINTENANCE_ROLES
 from relax.hot_tune.lifecycle import RoleLifecycle
 from relax.hot_tune.mode import RUNTIME_REFUSAL, HotTuneMode
 from relax.utils.async_utils import run
@@ -20,7 +21,6 @@ from relax.utils.async_utils import run
 MAINTENANCE_NAMESPACE = "relax-rollout-maintenance"
 ROLLOUT_DRAINED = "rollout_drained"
 ROLE_DRAINED = ROLLOUT_DRAINED
-MAINTENANCE_ROLES = ("rollout", "advantages", "actor_fwd", "actor")
 
 
 class RecoveryGate:
@@ -130,17 +130,13 @@ class InferenceRecoveryState:
         self.generation = 0
         self.step = 0
         self.attempts = 0
-        self.phase = "initializing"
         self.lifecycle = RoleLifecycle()
         self.actor_trained = False
-        self.maintenance_roles = {"rollout"}
-        self.maintenance_role: str | None = None
         self.last_rollout_step: int | None = None
-        self.start_error: str | None = None
 
     def rollout_ready(self, last_step: int) -> None:
         self.last_rollout_step = last_step
-        self.phase = "running"
+        self.lifecycle.phase = "running"
 
     def lifecycle_request(self, role: str, action: str, body: dict, key: str | None = None) -> dict:
         if self.hot_tune_mode == HotTuneMode.RUNTIME and action not in ("snapshot", "status"):
@@ -150,16 +146,7 @@ class InferenceRecoveryState:
     def enable_maintenance(
         self, roles: list[str], rollout_directory: str | None = None, actor_config: Namespace | None = None
     ) -> None:
-        if rollout_directory and not self.lifecycle.rollout:
-            from pathlib import Path
-
-            self.lifecycle = RoleLifecycle(Path(rollout_directory))
-        settings = getattr(actor_config, "_hot_tune", None)
-        if settings and settings.actor_directory:
-            self.lifecycle.training = settings.actor_directory
-        self.maintenance_roles = set(roles).intersection(MAINTENANCE_ROLES)
-        if actor_config is not None and "actor" in self.maintenance_roles:
-            self.lifecycle.configure_actor(actor_config)
+        self.lifecycle.enable(roles, rollout_directory, actor_config)
 
     def rollout_control(self, action: str = "status") -> dict:
         return self.control("rollout", action)
@@ -171,56 +158,19 @@ class InferenceRecoveryState:
         synchronization."""
         if self.hot_tune_mode == HotTuneMode.RUNTIME and action != "status":
             raise RuntimeError(RUNTIME_REFUSAL)
-        if role not in self.maintenance_roles:
-            raise ValueError(f"Maintenance unavailable for {role}. Available roles: {sorted(self.maintenance_roles)}")
-        if self.maintenance_role is not None and self.maintenance_role != role:
-            raise RuntimeError(f"Maintenance already in progress for {self.maintenance_role}")
-        if action == "stop":
-            if self.phase != "running" or self.paused or self.sync:
-                raise RuntimeError(f"{role} must be running and outside weight synchronization or recovery")
-            if role == "actor" and not self.actor_trained:
-                raise RuntimeError("Wait for the first Actor training step before stopping it")
-            if role == "actor_fwd" and self.fwd_ready:
-                raise RuntimeError("Wait until ActorFwd is outside weight synchronization")
-            self.lifecycle.begin(role, action, identifier, expected)
-            self.maintenance_role = role
-            self.paused = True
-            self.phase = "draining"
-        elif action == "start":
-            if self.phase != "stopped" or self.failures:
-                raise RuntimeError(f"Wait for {role} to stop before starting it")
-            self.lifecycle.begin(role, action, identifier, expected)
-            self.start_error = None
-            self.phase = "starting"
-        elif action != "status":
-            raise ValueError(f"Unknown maintenance action: {action}")
-        if self.failures:
-            return dict(phase="failed", generation=self.generation, error=dict(self.failures))
-        status = dict(phase=self.phase, generation=self.generation, error=self.start_error)
-        if role == "actor" and self.phase == "starting" and self.lifecycle.layout:
-            status["layout"] = self.lifecycle.start_layout()
-        return status
+        return self.lifecycle.control(self, role, action, identifier, expected)
 
     def rollout_stopped(self, error: str | None = None) -> None:
         self.mark_stopped("rollout", error)
 
     def mark_stopped(self, role: str, error: str | None = None) -> None:
-        if self.maintenance_role != role or self.phase not in ("draining", "starting"):
-            raise RuntimeError(f"No pending maintenance for {role}")
-        if not self.paused or self.active or self.sync or self.failures:
-            raise RuntimeError("Cannot park a busy or failed job")
-        if self.lifecycle.advance_layout(error):
-            self.phase = "starting"
-            return
-        self.lifecycle.finish(role, "stopped", error)
-        self.start_error = error
-        self.phase = "stopped"
+        self.lifecycle.mark_stopped(self, role, error)
 
     def snapshot(self) -> dict:
         return dict(
             paused=self.paused,
-            draining=self.phase == "draining",
-            maintenance_role=self.maintenance_role,
+            draining=self.lifecycle.phase == "draining",
+            maintenance_role=self.lifecycle.role,
             failures=dict(self.failures),
             active=dict(self.active),
             sync=self.sync,
@@ -236,7 +186,7 @@ class InferenceRecoveryState:
         if role in self.active:
             raise RuntimeError(f"Concurrent {role} operation")
         if role == "rollout" and self.last_rollout_step is not None and step >= self.last_rollout_step:
-            self.phase = "finishing"
+            self.lifecycle.phase = "finishing"
         self.active[role] = step
         return True
 
@@ -252,15 +202,15 @@ class InferenceRecoveryState:
 
     def request_recovery(self, role: str) -> int:
         self.paused = True
-        if self.phase == "draining":
-            if role != self.maintenance_role or self.failures or self.sync or self.unsafe:
+        if self.lifecycle.phase == "draining":
+            if role != self.lifecycle.role or self.failures or self.sync or self.unsafe:
                 raise RuntimeError("Failure during planned role maintenance")
             return 0  # Planned maintenance does not consume the failure budget.
         if self.hot_tune_mode is not None:
             raise RuntimeError("Automatic recovery is disabled during Hot-Tuning")
         if role == "rollout":
             # resume() opens the gate before the replacement run loop advertises readiness.
-            self.phase = "initializing"
+            self.lifecycle.phase = "initializing"
         self.attempts += 1
         if self.unsafe or self.sync or set(self.failures) != {role}:
             raise RuntimeError("Concurrent failure or weight synchronization requires global restart")
@@ -271,7 +221,7 @@ class InferenceRecoveryState:
     def set_fwd_ready(self, ready: bool) -> bool:
         # Serialize the receiver with stop. Once draining, the old forward
         # group must never start a receive that the paused Actor cannot match.
-        if ready and self.maintenance_role == "actor_fwd":
+        if ready and self.lifecycle.role == "actor_fwd":
             return False
         self.fwd_ready = ready
         return True
@@ -291,13 +241,7 @@ class InferenceRecoveryState:
     def resume(self, step: int) -> int:
         if self.active or self.sync or self.unsafe:
             raise RuntimeError("Old operations have not stopped")
-        if self.phase in ("draining", "stopped") or (self.phase == "starting" and self.failures):
-            raise RuntimeError("Role maintenance is incomplete")
-        if self.maintenance_role is not None:
-            self.lifecycle.finish(self.maintenance_role, "running")
-        if self.maintenance_role is not None and self.maintenance_role != "rollout":
-            self.phase = "running"
-        self.maintenance_role = None
+        self.lifecycle.resume(self)
         self.generation += 1
         self.step = step
         self.failures.clear()

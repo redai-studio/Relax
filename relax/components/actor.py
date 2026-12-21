@@ -4,13 +4,12 @@ import asyncio
 import threading
 import time
 from argparse import Namespace
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 from contextlib import suppress
 from typing import Any, Dict, Optional
 
 import ray
-from fastapi import FastAPI, Header, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import FastAPI
 from ray import serve
 
 from relax.components.background_loop import BackgroundLoopRunner
@@ -27,8 +26,8 @@ from relax.engine.sft.runtime import (
     sft_partition_ids,
     sft_task_name,
 )
-from relax.hot_tune.sft.service import SFTControl, load_or_create_token
-from relax.hot_tune.sft.state import TOPOLOGY_TARGET, artifact_inbox, control_directory
+from relax.hot_tune.sft.groups import SFTTrainingGroups
+from relax.hot_tune.sft.service import SFTControl, install_sft_routes
 from relax.utils import tracing
 from relax.utils.async_utils import get_async_loop, run
 from relax.utils.opd.opd_utils import set_managed_opd_teacher_on_train_group
@@ -38,6 +37,7 @@ from relax.utils.training.intervals import should_save_checkpoint
 
 
 app = FastAPI()
+install_sft_routes(app)
 
 
 def _resolve_start_rollout_id(
@@ -63,6 +63,8 @@ class Actor(Base):
     - fully_async: Asynchronous training without waiting for rollout data
     - sync: Waits for rollout data before each training step
     """
+
+    _sft_groups: SFTTrainingGroups | None = None
 
     def __init__(
         self,
@@ -90,93 +92,26 @@ class Actor(Base):
         self._loop_runner = BackgroundLoopRunner()
         self._pending_sft_clear: Future[None] | None = None
 
-        self._sft_topology = None
-        self._sft_standby_executor = None
-        self._sft_standby = None
-        self._sft_parked_groups = {}
-        self._sft_parked_memory = {}
-        self._sft_retain_groups = False
-        prewarm_layout = None
-        directory = control_directory(config)
-        topology = (getattr(config, "sft_updates", None) or {}).get("parallel_topology")
-        if topology:
-            if not isinstance(topology, dict):
-                raise ValueError("sft_updates.parallel_topology must be a mapping")
-            from relax.hot_tune.sft.megatron.parallel.topology import validate_topology_session
-            from relax.hot_tune.sft.topology_switch import SFTTopologySwitch
-
-            validate_topology_session(config)
-            self._sft_topology = SFTTopologySwitch(
-                directory,
-                num_gpus,
-                float(topology.get("timeout", 300)),
-                followup_wait=float(topology.get("followup_wait", 0)),
-            )
-            self._topology_allocation = (num_gpus, pgs, runtime_env)
-            self._sft_retain_groups = bool(topology.get("retain_workers"))
-            release_standby_grads = topology.get("release_standby_grad_buffers", False)
-            if type(release_standby_grads) is not bool or release_standby_grads and not self._sft_retain_groups:
-                raise ValueError("release_standby_grad_buffers requires a boolean and retained SFT workers")
-            if self._sft_retain_groups and (
-                not config.bf16
-                or not config.use_distributed_optimizer
-                or config.actor_num_nodes != 1
-                or config.pipeline_model_parallel_size != 1
-                or config.lora_rank
-                or getattr(config, "fp8", None)
-                or getattr(config, "sft_async_prepack", False)
-                or bool(
-                    config.num_experts
-                    and (not config.optimizer_cpu_offload or config.expert_tensor_parallel_size != 1)
-                )
-            ):
-                raise ValueError(
-                    "Retained worker layouts require single-node BF16 PP1 SFT with distributed optimizer. "
-                    "MoE layouts also require ETP1 and CPU optimizer offload."
-                )
-            prewarm_layout = topology.get("prewarm_layout")
-            if prewarm_layout is not None:
-                from relax.hot_tune.sft.megatron.parallel.topology import resolve_sft_topology, sft_topology_layout
-
-                if not self._sft_retain_groups:
-                    raise ValueError("prewarm_layout requires retained SFT workers")
-                prewarm_layout = resolve_sft_topology(config, prewarm_layout, num_gpus)
-                if sft_topology_layout(prewarm_layout) == sft_topology_layout(config):
-                    raise ValueError("prewarm_layout must name a different topology")
-            self._sft_prestart_workers = bool(topology.get("prestart_workers")) and not self._sft_retain_groups
-            if cache_root := topology.get("shard_cache_root"):
-                from pathlib import Path
-                from tempfile import TemporaryDirectory
-
-                if config.actor_num_nodes != 1 or not config.bf16 or getattr(config, "fp8", None) or config.lora_rank:
-                    raise ValueError("The SFT shard cache requires single-node BF16 training without FP8 or LoRA")
-                self._sft_weight_cache = TemporaryDirectory(prefix="relax-sft-", dir=Path(cache_root))
-                config._sft_weight_cache_root = self._sft_weight_cache.name
-                config._sft_reshardable_weight_cache = bool(topology.get("reshardable_weight_cache"))
-
         if resume is not None:
-            config.load, config.start_rollout_id, config._actor_weight_version = resume
-            config.ckpt_step = None
-            config.override_ckpt_iteration = None
-            config.no_load_optim = config.no_load_rng = config.only_load_weight = config.finetune = False
-            config.override_opt_param_scheduler = False
-            config.use_checkpoint_opt_param_scheduler = True
-        if self._sft_topology is None:
+            from relax.hot_tune.megatron.restart import configure_restart
+
+            configure_restart(config, resume)
+        if not (getattr(config, "sft_updates", None) or {}).get("parallel_topology"):
             self.actor_model = allocate_train_group(
                 args=config, num_gpus=num_gpus, pg=pgs, runtime_env=runtime_env, role=self.role
             )
             init_timeout = {}
         else:
-            self.actor_model, _ = self._allocate_sft_group(config)
-            init_timeout = {"timeout": self._sft_topology.timeout}
+            self._sft_groups = SFTTrainingGroups(config, num_gpus, pgs, runtime_env, role, self._stop_event)
+            self.actor_model = self._sft_groups.active
+            init_timeout = {"timeout": self._sft_groups.switch.timeout}
 
-        self.data_system_client = attach_tq_client(
-            self.config.tq_config,
-            role=self.role,
-        )
-
-        self._ensure_sft_standby_started()
         try:
+            self.data_system_client = attach_tq_client(
+                self.config.tq_config,
+                role=self.role,
+            )
+
             self.steps = self.actor_model.init_and_wait(
                 config,
                 role=self.role,
@@ -191,23 +126,13 @@ class Actor(Base):
             if resume is not None and set(self.steps) != {config.start_rollout_id}:
                 self.actor_model.terminate()
                 raise RuntimeError(f"Actor restored steps {self.steps}, expected {config.start_rollout_id}")
-            if prewarm_layout is not None:
-                self._prewarm_sft_group(prewarm_layout)
+            if self._sft_groups:
+                self._sft_groups.prewarm()
+            self._sft_control = SFTControl.from_config(config)
         except BaseException:
-            if self._sft_standby_executor is not None:
-                self._close_sft_standby()
+            if self._sft_groups:
+                self._sft_groups.close()
             raise
-
-        self._sft_control = (
-            SFTControl(
-                directory,
-                load_or_create_token(directory, config._hot_tune.mode),
-                mode=config._hot_tune.mode,
-                inbox=artifact_inbox(config),
-            )
-            if directory is not None
-            else None
-        )
 
         assert len(set(self.steps)) == 1
         configured_step = self.config.start_rollout_id
@@ -342,7 +267,6 @@ class Actor(Base):
         thread-safe access to `self.step` and respects a stop event.
         """
 
-        self._ensure_sft_standby_started()
         try:
             while True:
                 if self._pending_sft_clear is not None and self._pending_sft_clear.done():
@@ -357,19 +281,11 @@ class Actor(Base):
                     self._logger.info("All training steps finished")
                     break
 
-                if getattr(self, "_sft_topology", None) is not None:
-                    self._sft_topology.wait_followup()
+                if self._sft_groups:
+                    self._sft_groups.switch.wait_followup()
                     if self._stop_event.is_set():
                         break
-                    self.config = self._sft_topology.before_step(
-                        self.config,
-                        local_step,
-                        self._finish_sft_clear,
-                        self._park_sft_group
-                        if getattr(self, "_sft_retain_groups", False)
-                        else self.actor_model.terminate,
-                        self._start_sft_group,
-                    )
+                    self.config, self.actor_model = self._sft_groups.before_step(local_step, self._finish_sft_clear)
 
                 if not self.config.fully_async and self.config.colocate and not self.config.debug_train_only:
                     if not self._wait_for_rollout_data():
@@ -396,8 +312,8 @@ class Actor(Base):
             self._finish_sft_clear()
 
         except Exception as e:
-            if topology := getattr(self, "_sft_topology", None):
-                topology.abort_step(e)
+            if self._sft_groups:
+                self._sft_groups.switch.abort_step(e)
             try:
                 self._finish_sft_clear()
             except Exception:
@@ -417,15 +333,8 @@ class Actor(Base):
                 self._stop_event.wait()
             raise
         finally:
-            if getattr(self, "_sft_standby_executor", None) is not None:
-                self._close_sft_standby()
-            for group in getattr(self, "_sft_parked_groups", {}).values():
-                if group is not self.actor_model:
-                    try:
-                        group.terminate()
-                    except Exception:
-                        self._logger.exception("Retained SFT worker cleanup failed")
-            self._cleanup_sft_weight_cache()
+            if self._sft_groups:
+                self._sft_groups.close()
 
         # A requested stop is incomplete training, but not a health failure.
         if self.step < self.config.num_rollout and not self._recovery.drained:
@@ -437,33 +346,8 @@ class Actor(Base):
         self._logger.info(f"Actor training step {local_step}/{self.config.num_rollout}")
         did_train = self._execute_training()
         self._logger.info(f"Actor training completed step {local_step}/{self.config.num_rollout}")
-        topology = getattr(self, "_sft_topology", None)
-        if topology is not None and topology.result is not None:
-            ranks = self._recovery.wait(self.actor_model.async_inference_call("sft_topology_snapshot"))
-            metrics = next((rank["metrics"] for rank in ranks if rank["metrics"] is not None), None)
-            if metrics is not None:
-                metrics["optimizer_updated"] = all(rank["optimizer_updated"] for rank in ranks)
-                metrics["peak_allocated_bytes"] = max(rank["peak_allocated_bytes"] for rank in ranks)
-                metrics["peak_reserved_bytes"] = max(rank["peak_reserved_bytes"] for rank in ranks)
-                ready_ranks = topology.result.get("recovery_ranks", topology.result.get("ranks", ()))
-                init_grad = {
-                    rank["rank"]: (rank.get("init") or {}).get("hdo_cpu_grad_allocate_s", 0.0) for rank in ready_ranks
-                }
-                metrics["hdo_cpu_grad_allocate_s"] = max(
-                    (rank.get("init") or {}).get("hdo_cpu_grad_allocate_s", 0.0) - init_grad.get(rank["rank"], 0.0)
-                    for rank in ranks
-                )
-                ready_compile = {
-                    rank["rank"]: rank["torch_compile"] for rank in ready_ranks if "torch_compile" in rank
-                }
-                metrics["torch_compile_by_rank"] = {
-                    str(rank["rank"]): {
-                        key: value - ready_compile[rank["rank"]][key] for key, value in rank["torch_compile"].items()
-                    }
-                    for rank in ranks
-                    if rank["rank"] in ready_compile and "torch_compile" in rank
-                }
-            topology.after_step(local_step, metrics)
+        if self._sft_groups:
+            self._sft_groups.after_step(local_step, self._recovery.wait)
 
         self._finish_sft_clear()
         if did_train and overlaps_sft_step_tail(self.config):
@@ -479,175 +363,6 @@ class Actor(Base):
             self.healthy.update_heartbeat.remote("actor", local_step + 1)
         with self._lock:
             self.step = local_step + 1
-
-    def _cleanup_sft_weight_cache(self) -> None:
-        if cache := getattr(self, "_sft_weight_cache", None):
-            try:
-                cache.cleanup()
-            except OSError:
-                self._logger.exception("Failed to remove the session-local SFT weight cache")
-            else:
-                self._sft_weight_cache = None
-
-    def _allocate_sft_group(self, config: Namespace, *, standby: bool = False):
-        num_gpus, placement, runtime_env = self._topology_allocation
-        started = time.monotonic()
-        group = allocate_train_group(
-            config,
-            num_gpus,
-            placement,
-            runtime_env,
-            role=self.role,
-            rendezvous_timeout=self._sft_topology.timeout,
-        )
-        if standby and config.sft_updates["parallel_topology"].get("prewarm_image_workers"):
-            try:
-                ray.get(
-                    group.async_inference_call("prestart_sft_image_workers", config),
-                    timeout=max(0.1, self._sft_topology.timeout - (time.monotonic() - started)),
-                )
-            except Exception:
-                group.terminate()
-                raise
-        return group, time.monotonic() - started
-
-    def _queue_sft_standby(self, config: Namespace) -> None:
-        if self._sft_standby_executor is not None and not self._stop_event.is_set():
-            # The existing 0.4-GPU placement-bundle share also fits one set of
-            # standby workers. Their models and collectives are still uninitialized.
-            self._sft_standby = self._sft_standby_executor.submit(self._allocate_sft_group, config, standby=True)
-
-    def _ensure_sft_standby_started(self) -> None:
-        if getattr(self, "_sft_prestart_workers", False) and self._sft_standby_executor is None:
-            # Start CPU-only preparation while rank initialization or a step is
-            # using the current training group.
-            self._sft_standby_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sft-standby")
-            self._queue_sft_standby(self.config)
-
-    def _close_sft_standby(self) -> None:
-        future, self._sft_standby = self._sft_standby, None
-        self._sft_standby_executor.shutdown(wait=True, cancel_futures=True)
-        self._sft_standby_executor = None
-        if future is not None and not future.cancelled():
-            try:
-                group, _ = future.result()
-                group.terminate()
-            except Exception:
-                self._logger.exception("SFT standby worker cleanup failed")
-
-    def _prewarm_sft_group(self, config: Namespace) -> None:
-        from relax.distributed.ray.actor_group import TrainGroupCleanupError
-        from relax.hot_tune.sft.megatron.parallel.topology import sft_topology_layout
-
-        source, target = sft_topology_layout(self.config), sft_topology_layout(config)
-        growth = max(1.0, source["tp"] / target["tp"], source["ep"] / target["ep"])
-        memory = ray.get(self.actor_model.async_inference_call("park_sft_topology", False), timeout=30)
-        if any(rank["free_bytes"] < rank["allocated_bytes"] * growth for rank in memory):
-            self._logger.info("Skipping retained layout prewarm because GPU memory is limited")
-            return
-        config._sft_join_revision = 0
-        try:
-            group, _ = self._allocate_sft_group(config, standby=True)
-            try:
-                group.init_and_wait(config, self.role, timeout=self._sft_topology.timeout)
-                memory = ray.get(group.async_inference_call("park_sft_topology"), timeout=30)
-            except Exception:
-                group.terminate()
-                raise
-        except TrainGroupCleanupError:
-            raise
-        except Exception:
-            self._logger.exception("Retained layout prewarm failed")
-            return
-        layout = tuple(target.items())
-        self._sft_parked_groups[layout] = group
-        self._sft_parked_memory[layout] = memory
-
-    def _park_sft_group(self) -> list[dict]:
-        from relax.hot_tune.sft.megatron.parallel.topology import sft_topology_layout
-
-        layout = tuple(sft_topology_layout(self.config).items())
-        memory = ray.get(self.actor_model.async_inference_call("park_sft_topology"), timeout=30)
-        self._sft_parked_memory[layout] = memory
-        self._sft_parked_groups[layout] = self.actor_model
-        return memory
-
-    def _start_sft_group(self, config: Namespace, timings: dict) -> list[dict]:
-        from relax.distributed.ray.actor_group import TrainGroupCleanupError
-        from relax.hot_tune.sft.megatron.parallel.topology import sft_topology_layout
-
-        timeout = self._sft_topology.timeout
-        started = time.monotonic()
-        layout = sft_topology_layout(config)
-        if self._sft_retain_groups:
-            key = tuple(layout.items())
-            if retained := self._sft_parked_groups.pop(key, None):
-                self._sft_parked_memory.pop(key, None)
-                try:
-                    ranks = ray.get(
-                        retained.async_inference_call(
-                            "resume_sft_topology", config._sft_join_revision, config._sft_executor_generation
-                        ),
-                        timeout=timeout,
-                    )
-                    if any(any(rank[f"{axis}_size"] != size for axis, size in layout.items()) for rank in ranks):
-                        raise RuntimeError("Retained worker layout differs from the topology plan")
-                except Exception:
-                    retained.terminate()
-                    raise
-                self.actor_model = retained
-                timings["resume_retained_workers"] = time.monotonic() - started
-                return ranks
-            previous = sft_topology_layout(self.config)
-            previous_key = tuple(previous.items())
-            if memory := self._sft_parked_memory.get(previous_key):
-                free_bytes = min(rank["free_bytes"] for rank in memory)
-                reclaimed_bytes = 0
-                for old_key, parked in list(self._sft_parked_groups.items()):
-                    if parked is not self.actor_model:
-                        parked.terminate()
-                        old_memory = self._sft_parked_memory.pop(old_key)
-                        reclaimed_bytes += min(rank["allocated_bytes"] for rank in old_memory)
-                        del self._sft_parked_groups[old_key]
-                tp_growth = previous["tp"] / layout["tp"] - 1
-                estimate = max(
-                    rank["peak_allocated_bytes"] + int(rank["allocated_bytes"] * tp_growth) for rank in memory
-                )
-                timings["retained_admission"] = {
-                    "free_bytes": free_bytes,
-                    "evicted_allocated_bytes": reclaimed_bytes,
-                    "estimated_required_bytes": estimate,
-                }
-                if free_bytes + reclaimed_bytes < estimate:
-                    self.actor_model.terminate()
-                    self._sft_parked_groups.pop(previous_key, None)
-                    self._sft_parked_memory.pop(previous_key, None)
-        future, self._sft_standby = self._sft_standby, None
-        group = None
-        if future is not None:
-            try:
-                group, preparation = future.result()
-                timings["standby_prepare"] = preparation
-            except TrainGroupCleanupError:
-                raise
-            except Exception:
-                self._logger.exception("SFT standby workers failed to start, allocating a fresh group")
-        if group is None:
-            group, _ = self._allocate_sft_group(config)
-        timings["schedule"] = time.monotonic() - started
-        try:
-            started = time.monotonic()
-            group.init_and_wait(config, self.role, timeout=max(0.1, timeout - timings["schedule"]))
-            timings["initialize"] = time.monotonic() - started
-            ranks = ray.get(group.async_inference_call("sft_topology_snapshot"), timeout=30)
-            if any(any(rank[f"{axis}_size"] != size for axis, size in layout.items()) for rank in ranks):
-                raise RuntimeError("Effective Megatron rank layout differs from the topology plan")
-        except Exception:
-            group.terminate()
-            raise
-        self.actor_model = group
-        self._queue_sft_standby(config)
-        return ranks
 
     async def _clear_sft_step(self, step: int) -> None:
         started = time.perf_counter()
@@ -814,7 +529,7 @@ class Actor(Base):
         """
         import time
 
-        if getattr(self, "_sft_topology", None) is not None:
+        if self._sft_groups:
             raise RuntimeError("Parallel SFT trials require the continuous Actor training loop")
         self._logger.info(f"Actor.train called with step={step}, clear_data={clear_data}")
         self.step = step
@@ -867,95 +582,12 @@ class Actor(Base):
         stops.
         """
         self._stop_event.set()
-        if getattr(self, "_sft_topology", None) is not None:
-            self._sft_topology.notify_followup()
-        if await self._loop_runner.join(timeout=5):
-            self._cleanup_sft_weight_cache()
+        if self._sft_groups:
+            self._sft_groups.switch.notify_followup()
+        if await self._loop_runner.join(timeout=5) and self._sft_groups:
+            self._sft_groups.close()
 
     # --- HTTP endpoints for restart / recovery (bypass Ray Serve handle) ---
-
-    def _authorized_sft_control(self, authorization: str | None) -> SFTControl:
-        if self._sft_control is None:
-            raise HTTPException(404, "SFT updates are disabled for this job")
-        self._sft_control.authorize(authorization)
-        return self._sft_control
-
-    @app.post("/sft/updates/plan", status_code=202)
-    def http_sft_plan(
-        self, body: dict, authorization: str | None = Header(None), idempotency_key: str | None = Header(None)
-    ) -> dict:
-        response = self._authorized_sft_control(authorization).plan(body, idempotency_key)
-        if self._sft_topology is not None and body["target"] == TOPOLOGY_TARGET:
-            self._sft_topology.plan(self.config, self.step, response["id"])
-        return response
-
-    @app.post("/sft/updates", status_code=202)
-    def http_sft_apply(
-        self, body: dict, authorization: str | None = Header(None), idempotency_key: str | None = Header(None)
-    ) -> dict:
-        response = self._authorized_sft_control(authorization).apply(body, idempotency_key)
-        if self._sft_topology is not None:
-            self._sft_topology.notify_followup()
-        return response
-
-    @app.get("/sft/updates/{identifier}")
-    def http_sft_status(self, identifier: str, authorization: str | None = Header(None)) -> dict:
-        return self._authorized_sft_control(authorization).status(identifier)
-
-    @app.post("/sft/updates/{identifier}/rollback", status_code=202)
-    def http_sft_rollback(
-        self,
-        identifier: str,
-        body: dict,
-        authorization: str | None = Header(None),
-        idempotency_key: str | None = Header(None),
-    ) -> dict:
-        response = self._authorized_sft_control(authorization).rollback(identifier, body, idempotency_key)
-        if self._sft_topology is not None:
-            self._sft_topology.notify_followup()
-        return response
-
-    @app.get("/sft/call-sites")
-    def http_sft_call_sites(self, authorization: str | None = Header(None)) -> dict:
-        control = self._authorized_sft_control(authorization)
-        return control.snapshot({"targets": control.call_sites()})["targets"]
-
-    @app.post("/sft/artifacts", status_code=202)
-    def http_sft_register_artifact(self, body: dict, authorization: str | None = Header(None)) -> dict:
-        return self._authorized_sft_control(authorization).register_artifact(body)
-
-    @app.get("/sft/artifacts/{identifier}")
-    def http_sft_artifact_status(self, identifier: str, authorization: str | None = Header(None)) -> dict:
-        return self._authorized_sft_control(authorization).artifact_status(identifier)
-
-    @app.post("/sft/profiles", status_code=202)
-    def http_sft_profile(self, body: dict, authorization: str | None = Header(None)) -> dict:
-        response = self._authorized_sft_control(authorization).schedule_profile(body)
-        if self._sft_topology is not None:
-            self._sft_topology.notify_followup()
-        return response
-
-    @app.get("/sft/profiles/{identifier}")
-    def http_sft_profile_status(self, identifier: str, authorization: str | None = Header(None)) -> dict:
-        return self._authorized_sft_control(authorization).profile_status(identifier)
-
-    @app.delete("/sft/profiles/{identifier}", status_code=202)
-    def http_sft_profile_cancel(self, identifier: str, authorization: str | None = Header(None)) -> dict:
-        return self._authorized_sft_control(authorization).cancel_profile(identifier)
-
-    @app.post("/sft/captures", status_code=202)
-    def http_sft_capture(self, body: dict, authorization: str | None = Header(None)) -> dict:
-        return self._authorized_sft_control(authorization).schedule_capture(body)
-
-    @app.get("/sft/captures/{identifier}")
-    def http_sft_capture_status(self, identifier: str, authorization: str | None = Header(None)) -> dict:
-        return self._authorized_sft_control(authorization).capture_status(identifier)
-
-    @app.get("/sft/captures/{identifier}/ranks/{rank}")
-    def http_sft_capture_file(
-        self, identifier: str, rank: int, authorization: str | None = Header(None)
-    ) -> FileResponse:
-        return self._authorized_sft_control(authorization).capture_file(identifier, rank)
 
     @app.get("/get_step")
     def http_get_step(self) -> dict:

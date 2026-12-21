@@ -335,8 +335,8 @@ def _worker_gdn_direct(rank: int, init_method: str, control_dir: str, artifact_i
     from megatron.core import parallel_state
     from megatron.core.packed_seq_params import PackedSeqParams
 
-    from relax.hot_tune.sft.megatron.operators.gdn import gdn_cp_patch
-    from relax.hot_tune.sft.megatron.operators.recompute import MegatronRecompute
+    from relax.hot_tune.megatron.operators.gdn import gdn_cp_patch
+    from relax.hot_tune.megatron.operators.recompute import MegatronRecompute
 
     _use_one_fla_config()
     torch.cuda.set_device(rank)

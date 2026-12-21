@@ -51,7 +51,7 @@ class SFTTopologySwitch:
         receipt["seconds"]["cutover"] = (ready_ns - receipt["submitted_ns"]) / 1e9
 
     def _prepare(self, args: Namespace, request: dict, source: dict, state: dict, step: int) -> tuple[Namespace, dict]:
-        from .megatron.parallel.topology import resolve_sft_topology, sft_topology_layout
+        from relax.hot_tune.megatron.parallel.topology import resolve_sft_topology, sft_topology_layout
 
         revision = state["active_revision"]
         if request["expected_revision"] != revision:
@@ -137,7 +137,7 @@ class SFTTopologySwitch:
         stop_group: Callable,
         start_group: Callable,
     ) -> Namespace:
-        from .megatron.parallel.topology import resolve_sft_topology
+        from relax.hot_tune.megatron.parallel.topology import resolve_sft_topology
 
         with self.job_state.locked():
             request = read_json(self.directory / "pending.json")

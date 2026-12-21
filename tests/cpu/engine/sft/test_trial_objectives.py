@@ -2,7 +2,7 @@
 
 import pytest
 
-from relax.hot_tune.sft.trial import evaluate_trial, validate_trial
+from relax.hot_tune.trial import evaluate_trial, validate_trial
 
 
 _COMMON = {"steps": 2, "loss_bounds": [0, 20], "grad_norm_bounds": [0, 1000]}

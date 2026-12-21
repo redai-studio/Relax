@@ -75,7 +75,7 @@ def test_forward_offload_preserves_adam_updates_and_cpu_residency(
     from torch.multiprocessing.reductions import StorageWeakRef
 
     from relax.backends.megatron import model as module
-    from relax.hot_tune.sft.megatron.operators.optimizer import _storage
+    from relax.hot_tune.megatron.operators.optimizer import _storage
 
     parameters = [
         torch.nn.Parameter(torch.linspace(-0.75, 0.75, count, device="cuda", dtype=torch.bfloat16))

@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 import torch.distributed as dist
 
-from relax.hot_tune.sft.trial import SFTTrialRejected
+from relax.hot_tune.trial import SFTTrialRejected
 from relax.utils.replay import capture_hooks
 
 

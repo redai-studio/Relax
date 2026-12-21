@@ -12,7 +12,7 @@ from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
 from megatron.core.utils import get_model_config
 
 from relax.engine.sft.runtime import is_sft_mode
-from relax.hot_tune.sft.protocol import PreparedUpdate, UpdatePlan
+from relax.hot_tune.protocol import PreparedUpdate, UpdatePlan
 from relax.utils.data.wholepack_policy import enabled as wholepack_enabled
 from relax.utils.training.tensor_backper import TensorBackuper
 
@@ -100,7 +100,7 @@ class ResidentContextParallel:
         self._parameters = parameters
         self._parameter_storage = tuple((name, param.data_ptr()) for name, param in parameters())
         self.args._sft_resident_cp_size = 2
-        self.args._sft_resident_cp_microbatches = 0
+        self.args._sft_trial.cp_microbatches = 0
 
     def plan(self, candidate: object) -> UpdatePlan:
         supported = type(candidate) is int and candidate in (1, 2)
@@ -158,7 +158,7 @@ class ResidentContextParallel:
             timings["switch_s"] = time.monotonic() - started
 
         def witness() -> dict:
-            microbatches = self.args._sft_resident_cp_microbatches
+            microbatches = self.args._sft_trial.cp_microbatches
             requested = self.args._sft_resident_cp_size
             actual = mpu.get_dynamic_data_context_parallel_groups(group_size=requested).size()
             storage_reused = self._parameter_storage == tuple(
@@ -166,7 +166,7 @@ class ResidentContextParallel:
             )
             return {
                 "executed": (
-                    microbatches > 0 and actual == requested and storage_reused and self.args._sft_step_optimizer_ok
+                    microbatches > 0 and actual == requested and storage_reused and self.args._sft_trial.optimizer_ok
                 ),
                 "pid": os.getpid(),
                 "parameter_storage_reused": storage_reused,

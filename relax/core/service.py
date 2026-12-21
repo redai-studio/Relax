@@ -157,10 +157,9 @@ class Service:
         actor_options = {"resume": actor_resume} if actor_resume is not None else {}
         config = self.config
         if layout is not None:
-            from relax.hot_tune.sft.megatron.parallel.topology import resolve_parallel_layout, sft_topology_layout
+            from relax.hot_tune.lifecycle import deployment_config
 
-            if layout != sft_topology_layout(config):
-                config = resolve_parallel_layout(config, layout, self.num_gpus)
+            config = deployment_config(self.config, layout, self.num_gpus)
         if self.data_source is not None:
             self.service = self.cls.options(ray_actor_options=ray_actor_options, max_constructor_retry_count=1).bind(
                 self.healthy, pgs, self.config, data_source=self.data_source, runtime_env=self.runtime_env

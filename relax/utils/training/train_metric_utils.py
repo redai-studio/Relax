@@ -161,7 +161,7 @@ def log_perf_data_raw(
         # HTTP request on the training thread, so extra scalars must not add a request of their own.
         log_dict.update(extra_metrics)
 
-    if (topology := getattr(args, "_sft_topology_metrics", None)) is not None:
+    if (topology := getattr(getattr(args, "_sft_trial", None), "metrics", None)) is not None:
         topology.update(
             {key: value for key, value in log_dict.items() if isinstance(value, (float, int)) and math.isfinite(value)}
         )

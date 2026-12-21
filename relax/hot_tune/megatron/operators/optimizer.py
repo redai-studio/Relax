@@ -11,7 +11,7 @@ from typing import Any
 
 import torch
 
-from relax.hot_tune.sft.protocol import PreparedUpdate
+from relax.hot_tune.protocol import PreparedUpdate
 
 from .bindings import RuntimeArtifact, prepare_bindings
 

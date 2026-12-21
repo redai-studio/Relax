@@ -23,8 +23,8 @@ from megatron.core.transformer.moe.token_dispatcher import MoEAlltoAllTokenDispa
 from torch.distributed.checkpoint import CheckpointException
 
 from relax.backends.megatron.checkpoint_metadata import _collective_checkpoint_probe
-from relax.backends.megatron.compat import skip_unsharded_hdo_init
-from relax.hot_tune.sft.protocol import PreparedUpdate, UpdatePlan
+from relax.hot_tune.megatron.optimizer import skip_unsharded_hdo_init
+from relax.hot_tune.protocol import PreparedUpdate, UpdatePlan
 from relax.utils.distributed_utils import get_gloo_group
 from relax.utils.training.tensor_backper import TensorBackuper
 
@@ -178,7 +178,7 @@ class ResidentExpertParallel:
         args._sft_resident_ep_size = self.ep
         if self.dynamic_cp:
             args._sft_resident_cp_size = self.cp
-            args._sft_resident_cp_microbatches = 0
+            args._sft_trial.cp_microbatches = 0
         if prewarm_half_world:
             size, _ = self._parse_layout(self.world_size // 2)
             if size == self.ep:
@@ -192,7 +192,7 @@ class ResidentExpertParallel:
             self.layouts[size] = layout
             self.layout_buffers[size] = _buffer_storage(layout.bindings.expert_parallel_buffers)
             self.unused_layouts.add(size)
-            stats = getattr(args, "_sft_init_timings", None)
+            stats = args._sft_trial.timings
             if stats is not None:
                 stats["prewarm_experts"] = timings
 
@@ -527,7 +527,7 @@ class ResidentExpertParallel:
                 if self.dynamic_cp
                 else mpu.get_context_parallel_world_size()
             )
-            cp_executed = not self.dynamic_cp or self.actor.args._sft_resident_cp_microbatches > 0
+            cp_executed = not self.dynamic_cp or self.actor.args._sft_trial.cp_microbatches > 0
             compile_stats = self.actor.sft_topology_snapshot()["torch_compile"]
             return {
                 "executed": (
@@ -537,7 +537,7 @@ class ResidentExpertParallel:
                     and all(len(layer.local_expert_indices) == local_experts for layer in self.layers)
                     and dense_reused
                     and (cached_buffers is None or reused_expert_buffers)
-                    and self.actor.args._sft_step_optimizer_ok
+                    and self.actor.args._sft_trial.optimizer_ok
                 ),
                 "ep": actual_ep,
                 "effective_cp": actual_cp,

@@ -1046,30 +1046,15 @@ class RolloutManager(ReloadableMixin):
     _WEIGHT_SYNC_MAX_INIT_ATTEMPTS = Envs.RELAX_WEIGHT_SYNC_MAX_INIT_ATTEMPTS
 
     def __init__(self, args, pg, data_source=None):
-        from relax.hot_tune.rollout import update_directory, uses_colocate_pool
+        from relax.hot_tune.rollout import prepare_rollout_updates
 
         if getattr(args, "_genrm_rollout_state_name", None) and elastic_rollout_enabled(args):
             raise ValueError("--genrm-backend rollout is incompatible with an enabled --autoscaler-config.")
         tracing.set_process_role("rollout_manager", group="rollout")
         self.pg = pg
         self.args = args
-        directory = update_directory(args)
+        directory = prepare_rollout_updates(args, pg)
         self.rollout_updates = None
-        if directory is not None:
-            from relax.hot_tune.rollout.parallelism import validate_parallelism
-
-            if uses_colocate_pool(args):
-                from relax.hot_tune.rollout.colocate import validate_pool
-
-                validate_pool(args, pg)
-            else:
-                validate_parallelism(args, pg)
-                args._rollout_update_pool = True
-            if args._hot_tune.scheduler_updates:
-                from relax.hot_tune.control import load_or_create_token
-
-                directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-                load_or_create_token(directory, args._hot_tune.mode)
         self._engine_actor_states = _get_engine_actor_states()
         self._dynamic_global_batch_size = None
         self._eval_judge = None
@@ -1195,33 +1180,16 @@ class RolloutManager(ReloadableMixin):
             self._start_eviction_monitor()
 
     def _initialize_rollout_updates(self, directory: Path) -> None:
-        from relax.hot_tune.rollout import uses_colocate_pool
-        from relax.hot_tune.rollout.parallelism import RolloutParallelism
         from relax.hot_tune.rollout.session import RolloutUpdateSession
-        from relax.hot_tune.rollout.targets import ROUTER_TARGET
-        from relax.utils.data.processing_utils import load_tokenizer
 
-        if uses_colocate_pool(self.args):
-            from relax.hot_tune.rollout.colocate import ColocatePool
+        self.rollout_updates = RolloutUpdateSession.create(self, directory)
 
-            self.rollout_updates = RolloutUpdateSession(directory, ColocatePool(self))
-            return
-
-        tokenizer = load_tokenizer(self.args.hf_checkpoint, trust_remote_code=True)
-        shadow = tokenizer.encode("What is two plus two? The answer is", add_special_tokens=False)
-        parallelism = RolloutParallelism(self, shadow)
-        if self.args._hot_tune.rollout_target == ROUTER_TARGET:
-            from relax.engine.rollout.router_canary import RouterCanary
-            from relax.utils.async_utils import run
-
-            urls = ray.get([engine.get_url.remote() for engine in parallelism.server.engines], timeout=30)
-            candidate_args = copy.copy(self.args)
-            candidate_args.sglang_router_policy = "power_of_two"
-            ip, port = _start_router(candidate_args, force_new=True, initial_worker_urls=urls)
-            self._recovery_router_processes.append(_get_launched_router_processes()[-1])
-            parallelism.router_canary = RouterCanary(f"http://{ip}:{port}", urls)
-            run(parallelism.router_canary.validate(parallelism.router_url))
-        self.rollout_updates = RolloutUpdateSession(directory, parallelism)
+    def start_shadow_router(self, urls: list[str]) -> str:
+        candidate_args = copy.copy(self.args)
+        candidate_args.sglang_router_policy = "power_of_two"
+        ip, port = _start_router(candidate_args, force_new=True, initial_worker_urls=urls)
+        self._recovery_router_processes.append(_get_launched_router_processes()[-1])
+        return f"http://{ip}:{port}"
 
     # A slow judge may finish before reload can proceed. Keep these synchronous
     # RPCs serialized without blocking the generation/health event loop.
@@ -1779,21 +1747,7 @@ class RolloutManager(ReloadableMixin):
 
         self._recovery_generate_active = True
         if getattr(self, "rollout_updates", None) is not None:
-            from relax.engine.rollout.dispatch import rollout_dispatch_gate
-            from relax.engine.rollout.router_canary import rollout_router_canary
-
-            await self.rollout_updates.before_generation(rollout_id)
-            parallelism = self.rollout_updates.parallelism
-            dispatch_token = rollout_dispatch_gate.set(parallelism.dispatch)
-            routing_token = rollout_router_canary.set(parallelism.router_canary)
-            try:
-                if getattr(parallelism, "handoff", None) is not None:
-                    output = await parallelism.generate_during_handoff(self._generate_batch, rollout_id)
-                else:
-                    output = await asyncio.to_thread(self._generate_batch, rollout_id)
-            finally:
-                rollout_router_canary.reset(routing_token)
-                rollout_dispatch_gate.reset(dispatch_token)
+            output = await self.rollout_updates.generate(self._generate_batch, rollout_id)
         else:
             output = await asyncio.to_thread(self._generate_batch, rollout_id)
         if self.args.partial_rollout and self.args.use_dynamic_global_batch_size:

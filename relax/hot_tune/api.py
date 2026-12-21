@@ -185,3 +185,15 @@ class HotTuneControl:
         if identifier.startswith("life-"):
             return await self._lifecycle(role, "rollback", dict(body, id=identifier), idempotency_key)
         return self._control(role).rollback(identifier, body, idempotency_key)
+
+
+def deploy_hot_tune(config: Any, roles: list[str], recovery: Any) -> None:
+    from relax.core.node_group_affinity import with_control_plane_affinity
+    from relax.hot_tune.sft.state import control_directory
+
+    deployment = HotTuneControl.options(ray_actor_options=with_control_plane_affinity(config, {"num_cpus": 0}))
+    serve.run(
+        deployment.bind(config._hot_tune, roles, recovery, control_directory(config)),
+        name="hot_tune",
+        route_prefix="/hot-tune",
+    )

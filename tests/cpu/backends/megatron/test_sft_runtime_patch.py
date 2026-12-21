@@ -26,7 +26,7 @@ def test_sft_control_rejects_retired_operator_configuration(tmp_path, settings, 
 def test_method_patch_session_accepts_fixed_cp_without_enabling_cp_ce(tmp_path, cp_size):
     import torch.distributed as dist
 
-    from relax.hot_tune.sft.megatron.session import SFTUpdateSession
+    from relax.hot_tune.megatron.session import SFTUpdateSession
 
     (tmp_path / "artifacts").mkdir()
     args = Namespace(
@@ -89,8 +89,8 @@ def test_method_patch_session_accepts_fixed_cp_without_enabling_cp_ce(tmp_path, 
 @pytest.mark.parametrize("use_gdn_preset", [False, True])
 def test_method_patch_uses_native_forward_and_restores_previous_binding(tmp_path, monkeypatch, use_gdn_preset):
     vendor = pytest.importorskip("megatron.core.ssm.gated_delta_net")
-    from relax.hot_tune.sft.megatron.operators.bindings import RuntimeMethodPatch
-    from relax.hot_tune.sft.megatron.operators.gdn import gdn_cp_patch
+    from relax.hot_tune.megatron.operators.bindings import RuntimeMethodPatch
+    from relax.hot_tune.megatron.operators.gdn import gdn_cp_patch
     from relax.hot_tune.sft.service import SFTControl
 
     class Layer(torch.nn.Linear):
@@ -152,7 +152,7 @@ def test_method_patch_uses_native_forward_and_restores_previous_binding(tmp_path
 
 
 def test_chunked_ce_uses_shared_binding_and_restores_initial_implementation(tmp_path):
-    from relax.hot_tune.sft.megatron.operators.ce import RuntimeCrossEntropy
+    from relax.hot_tune.megatron.operators.ce import RuntimeCrossEntropy
     from relax.hot_tune.sft.service import SFTControl
     from relax.hot_tune.sft.state import publish_json
 
@@ -186,7 +186,7 @@ def test_chunked_ce_uses_shared_binding_and_restores_initial_implementation(tmp_
 
 
 def test_region_binding_preserves_chunk_metadata_and_custom_execution_evidence():
-    from relax.hot_tune.sft.megatron.operators.bindings import prepare_bindings
+    from relax.hot_tune.megatron.operators.bindings import prepare_bindings
 
     def previous(tensor):
         return tensor
@@ -214,9 +214,9 @@ def test_region_binding_preserves_chunk_metadata_and_custom_execution_evidence()
 def test_measure_only_reports_resident_cutover_and_rolls_back(tmp_path):
     import torch.distributed as dist
 
-    from relax.hot_tune.sft.megatron.operators.ce import RuntimeCrossEntropy
-    from relax.hot_tune.sft.megatron.session import SFTUpdateSession
-    from relax.hot_tune.sft.megatron.trial_step import MeasuredStep
+    from relax.hot_tune.megatron.operators.ce import RuntimeCrossEntropy
+    from relax.hot_tune.megatron.session import SFTUpdateSession
+    from relax.hot_tune.megatron.trial_step import MeasuredStep
     from relax.hot_tune.sft.service import SFTControl
     from relax.hot_tune.sft.state import publish_json
 
@@ -292,7 +292,7 @@ def test_registered_ce_artifact_runs_chunked_loss(tmp_path):
 
     from relax.backends.megatron.loss import _chunked_sft_log_probs
     from relax.backends.megatron.model import _bypass_output_layer
-    from relax.hot_tune.sft.megatron.operators.ce import RuntimeCrossEntropy
+    from relax.hot_tune.megatron.operators.ce import RuntimeCrossEntropy
     from relax.hot_tune.sft.service import SFTControl
     from relax.hot_tune.sft.state import publish_json
 

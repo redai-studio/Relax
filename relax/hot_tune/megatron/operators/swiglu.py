@@ -9,7 +9,7 @@ from typing import Any
 import torch
 from torch.autograd.function import once_differentiable
 
-from relax.hot_tune.sft.protocol import PreparedUpdate, UpdatePlan
+from relax.hot_tune.protocol import PreparedUpdate, UpdatePlan
 
 from .bindings import RuntimeArtifact, prepare_bindings
 

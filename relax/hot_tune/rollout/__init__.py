@@ -1,9 +1,16 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 from argparse import Namespace
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from relax.hot_tune import operators
+
+
+if TYPE_CHECKING:
+    from relax.hot_tune.mode import HotTuneConfig
 
 
 def shares_rollout_gpus(args: Namespace) -> bool:
@@ -82,3 +89,53 @@ def read_update_token(directory: Path) -> str:
     if credentials is None:
         raise RuntimeError("The rollout update token was not initialized")
     return credentials["token"]
+
+
+def prepare_rollout_updates(args: Namespace, pg: tuple) -> Path | None:
+    directory = update_directory(args)
+    if directory is not None:
+        from relax.hot_tune.rollout.parallelism import validate_parallelism
+
+        if uses_colocate_pool(args):
+            from relax.hot_tune.rollout.colocate import validate_pool
+
+            validate_pool(args, pg)
+        else:
+            validate_parallelism(args, pg)
+            args._rollout_update_pool = True
+        if args._hot_tune.scheduler_updates:
+            from relax.hot_tune.control import load_or_create_token
+
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            load_or_create_token(directory, args._hot_tune.mode)
+    return directory
+
+
+def scheduler_options(args: Namespace, server_args: dict) -> dict:
+    """Reserve the configured pool before SGLang sizes its buffers."""
+    settings = args._hot_tune if getattr(args, "_rollout_update_pool", False) else None
+    running_limit = None
+    if settings and settings.running_capacity:
+        running_limit = server_args["max_running_requests"]
+        server_args["max_running_requests"] = max(running_limit, settings.running_capacity)
+    return {"hot_tune": settings, "running_limit": running_limit} if settings and settings.scheduler_updates else {}
+
+
+def tuning_scheduler(hot_tune: "HotTuneConfig", running_limit: int | None, entrypoint: Callable | None) -> Callable:
+    if running_limit is not None:
+        from relax.hot_tune.rollout.sglang_limits import run_scheduler_with_running_limit
+
+        return partial(
+            run_scheduler_with_running_limit,
+            initial=running_limit,
+            directory=hot_tune.rollout,
+            scheduler_entrypoint=entrypoint,
+        )
+    from relax.hot_tune.rollout.sglang_gdn import run_scheduler_with_operator_update
+
+    return partial(
+        run_scheduler_with_operator_update,
+        directory=hot_tune.rollout,
+        methods="rollout" in hot_tune.operator_roles,
+        scheduler_entrypoint=entrypoint,
+    )

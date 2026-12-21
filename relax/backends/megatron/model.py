@@ -44,7 +44,9 @@ from relax.backends.megatron.aten_scope import scoped_aten_no_fill
 from relax.backends.megatron.checkpoint import _save_lora_to_checkpoint
 from relax.backends.megatron.telemetry import observe_step, span
 from relax.engine.sft.runtime import is_rm_mode, resident_sft_param_overlap_enabled, should_bypass_main_output_layer
-from relax.hot_tune.sft.trial import SFTTrialRejected
+from relax.hot_tune.megatron.optimizer import optimizer_init_context, training_model_provider
+from relax.hot_tune.megatron.parallel.state import init_timings
+from relax.hot_tune.trial import SFTTrialRejected
 from relax.models.common.lora import finalize_lora_models
 from relax.models.common.mtp_metrics import mtp_metric_scales
 from relax.utils import tracking_utils
@@ -106,7 +108,7 @@ from .train_trace_ranges import microbatch_trace_ranges, train_range
 
 
 if TYPE_CHECKING:
-    from relax.hot_tune.sft.megatron.trial_step import StepObservation
+    from relax.hot_tune.megatron.trial_step import StepObservation
 
 
 logger = get_logger(__name__)
@@ -692,7 +694,7 @@ def _build_model_for_training(args: Namespace, role: str) -> tuple[list[DDP], bo
     )
     skip_nonfinite = configure_nonfinite_guard(args, enabled=runtime_artifacts)
 
-    timings = getattr(args, "_sft_init_timings", None)
+    timings = init_timings(args)
     started = time.monotonic()
     if getattr(args, "use_megatron_fsdp", False):
         model = get_bridge_distributed_model(args, role, wrap_with_ddp=role in ["actor", "critic"])
@@ -708,34 +710,7 @@ def _build_model_for_training(args: Namespace, role: str) -> tuple[list[DDP], bo
                 configure_mfsdp_persistent_head(_find_lm_output_layer(chunk))
     else:
         provider = wrap_model_provider_with_freeze(get_model_provider_func(args, role), args)
-        model_provider = provider
-        # Megatron normally merges experts into the dense optimizer when EP=1 and ETP=TP.
-        # Keep the checkpoint's two optimizer groups stable across that boundary, before DDP
-        # builds gradient buckets. In this layout EDP and the dense reduction group coincide.
-        separate_experts = (
-            role == "actor"
-            and getattr(args, "rollout_maintenance_id", None)
-            and args.num_experts
-            and args.dist_ckpt_optim_fully_reshardable
-            and args.expert_model_parallel_size == 1
-            and (args.expert_tensor_parallel_size or args.tensor_model_parallel_size)
-            == args.tensor_model_parallel_size
-        )
-        if timings is not None or separate_experts:
-
-            def model_provider(*provider_args, **provider_kwargs):
-                provider_started = time.monotonic()
-                chunk = provider(*provider_args, **provider_kwargs)
-                if timings is not None:
-                    timings["model_provider"] = (
-                        timings.get("model_provider", 0.0) + time.monotonic() - provider_started
-                    )
-                if separate_experts:
-                    for name, param in chunk.named_parameters():
-                        if ".experts." in name:
-                            param.allreduce = False
-                return chunk
-
+        model_provider = training_model_provider(args, role, provider, timings)
         wrap_with_ddp = role in ("actor", "critic")
         model_kwargs = {}
         if wrap_with_ddp and getattr(args, "overlap_dispatch_backward_with_experts_wgrad", False):
@@ -811,7 +786,7 @@ def _build_training_optimizer(args: Namespace, model: list[DDP], skip_nonfinite:
     if args.only_load_weight:
         return None, None
 
-    timings = getattr(args, "_sft_init_timings", None)
+    timings = init_timings(args)
     kwargs = _build_optimizer_config_kwargs(args)
     config = OptimizerConfig(**kwargs)
     config.timers = straggler_timers("train")
@@ -826,27 +801,8 @@ def _build_training_optimizer(args: Namespace, model: list[DDP], skip_nonfinite:
         if patch_hdo_native_fp32_gradients():
             logger.info("Enabled HDO native FP32 GPU gradients.")
 
-    from .compat import skip_unsharded_hdo_init
-
-    update_settings = getattr(args, "sft_updates", None) or {}
-    resident_parallel = bool(
-        update_settings.get("resident_context_parallel")
-        or update_settings.get("resident_expert_parallel")
-        or (update_settings.get("parallel_topology") or {}).get("retain_workers")
-    )
-    skip_unsharded = (
-        (timings is not None or resident_parallel)
-        and config.optimizer == "adam"
-        and config.optimizer_cpu_offload
-        and config.use_distributed_optimizer
-        and all(isinstance(chunk, DDP) and not chunk.ddp_config.use_megatron_fsdp for chunk in model)
-    )
     started = time.monotonic()
-    with skip_unsharded_hdo_init(
-        skip_unsharded,
-        direct_cpu_copy=resident_parallel or getattr(args, "_sft_reshardable_weight_cache", False),
-        timings=timings,
-    ):
+    with optimizer_init_context(args, config, model, timings):
         optimizer = get_megatron_optimizer(
             config=config,
             model_chunks=model,
@@ -2116,12 +2072,8 @@ def train_one_step(
         else:
             grad_norm = float("nan")
 
-    if (
-        getattr(args, "_sft_executor_generation", None) is not None
-        or getattr(args, "_sft_resident_cp_size", None) is not None
-        or getattr(args, "_sft_resident_ep_size", None) is not None
-    ):
-        args._sft_step_optimizer_ok &= bool(update_successful)
+    if parallel_trial := getattr(args, "_sft_trial", None):
+        parallel_trial.optimizer_ok &= bool(update_successful)
 
     if critic_value_head_snapshot is not None:
         from relax.backends.megatron.ci_utils import assert_critic_value_head_updated
@@ -2273,9 +2225,10 @@ def train(
         # Fused accumulation writes main_grad; remove the eager grad hooks before backward.
         enable_expert_parallel_grad_sync_in_finalize(model)
         finalize_grads_func = finalize_model_grads_with_expert_adapter_sync
+    parallel_trial = getattr(args, "_sft_trial", None)
     config.finalize_model_grads_func = (
         partial(_finalize_model_grads_with_memory_release, finalize_grads_func=finalize_grads_func)
-        if getattr(args, "empty_unused_memory_level", 0) >= 1 or getattr(args, "_sft_retained_grad_sync_cold", False)
+        if getattr(args, "empty_unused_memory_level", 0) >= 1 or (parallel_trial and parallel_trial.cold_grad_sync)
         else finalize_grads_func
     )
 
@@ -2567,11 +2520,7 @@ def train(
                 log_dict[f"train/{role_tag}mtp_acceptance"] = mtp_acceptance
             log_dict[f"train/{role_tag}global_batch_size"] = global_batch_sizes[step_id]
             if getattr(args, "_sft_executor_generation", None) is not None:
-                args._sft_topology_metrics = {
-                    key: value
-                    for key, value in log_dict.items()
-                    if isinstance(value, (float, int)) and math.isfinite(value)
-                }
+                args._sft_trial.record(log_dict)
 
             for param_group_id, param_group in enumerate(optimizer.param_groups):
                 log_dict[f"train/{role_tag}lr-pg_{param_group_id}"] = opt_param_scheduler.get_lr(param_group)
@@ -3061,35 +3010,15 @@ def initialize_model_and_optimizer(
         filesystem_async_module.FileSystemWriterAsync = ROCmFileSystemWriterAsync
         logger.info("[ROCm] Applied FileSystemWriterAsync patch for HIP compatibility")
 
-    timings = getattr(args, "_sft_init_timings", None)
+    timings = init_timings(args)
     started = time.monotonic()
     model, skip_nonfinite = _build_model_for_training(args, role)
     model[0].role = role
-    optimizer = opt_param_scheduler = None
-    loaded_sft_cache = False
-    sft_cache_checked = False
-    if (
-        role == "actor"
-        and args.optimizer_cpu_offload
-        and args.finetune
-        and args.no_load_optim
-        and getattr(args, "_sft_reshardable_weight_cache", False)
-        and not args.only_load_weight
-        and not getattr(args, "fp8_param_gather", False)
-        and not getattr(args, "load_main_params_from_ckpt", False)
-        and args.load == args.hf_checkpoint
-        and args.task_type != "seq_cls"
-        and not is_rm_mode(args)
-    ):
-        from relax.hot_tune.sft.megatron.parallel.weight_cache import SFTReshardableWeightCache
+    loaded_sft_cache = None
+    if role == "actor" and getattr(args, "_sft_reshardable_weight_cache", False):
+        from relax.hot_tune.megatron.parallel.weight_cache import load_before_optimizer
 
-        from .checkpoint import _select_hf_load_source, is_megatron_checkpoint
-
-        if not is_megatron_checkpoint(args.load):
-            source = _select_hf_load_source(args, args.load)
-            cache = SFTReshardableWeightCache(args, source)
-            loaded_sft_cache = cache.load(model)
-            sft_cache_checked = True
+        loaded_sft_cache = load_before_optimizer(args, model)
     optimizer, opt_param_scheduler = _build_training_optimizer(args, model, skip_nonfinite)
     if timings is not None:
         if loaded_sft_cache:
@@ -3118,7 +3047,7 @@ def initialize_model_and_optimizer(
             opt_param_scheduler,
             checkpointing_context={},
             skip_load_to_model_and_opt=False,
-            sft_cache_checked=sft_cache_checked,
+            sft_cache_checked=loaded_sft_cache is not None,
         )
         if timings is not None:
             timings["load_weights"] = time.monotonic() - started

@@ -16,9 +16,22 @@ from .sft.state import TOPOLOGY_TARGET
 from .state import JobUpdateState, publish_json, read_json, request_file
 
 
+MAINTENANCE_ROLES = ("rollout", "advantages", "actor_fwd", "actor")
+
+
+def deployment_config(config: Namespace, layout: dict, num_gpus: int) -> Namespace:
+    from .megatron.parallel.topology import resolve_parallel_layout, sft_topology_layout
+
+    return config if layout == sft_topology_layout(config) else resolve_parallel_layout(config, layout, num_gpus)
+
+
 class RoleLifecycle:
     def __init__(self, rollout_directory: Path | None = None) -> None:
         self.rollout = JobUpdateState(rollout_directory) if rollout_directory else None
+        self.phase = "initializing"
+        self.roles = {"rollout"}
+        self.role: str | None = None
+        self.start_error: str | None = None
         self.training: Path | None = None
         self.revisions: dict[str, int] = {}
         self.requests: dict[str, tuple] = {}
@@ -28,9 +41,71 @@ class RoleLifecycle:
         self.actor_config: Namespace | None = None
         self.layout: dict[str, int] | None = None
 
+    def enable(self, roles: list[str], rollout_directory: str | None, actor_config: Namespace | None) -> None:
+        if rollout_directory and not self.rollout:
+            self.rollout = JobUpdateState(Path(rollout_directory))
+        settings = getattr(actor_config, "_hot_tune", None)
+        if settings and settings.actor_directory:
+            self.training = settings.actor_directory
+        self.roles = set(roles).intersection(MAINTENANCE_ROLES)
+        if actor_config is not None and "actor" in self.roles:
+            self.configure_actor(actor_config)
+
+    def control(self, gate: Any, role: str, action: str, identifier: str | None, expected: int | None) -> dict:
+        if role not in self.roles:
+            raise ValueError(f"Maintenance unavailable for {role}. Available roles: {sorted(self.roles)}")
+        if self.role is not None and self.role != role:
+            raise RuntimeError(f"Maintenance already in progress for {self.role}")
+        if action == "stop":
+            if self.phase != "running" or gate.paused or gate.sync:
+                raise RuntimeError(f"{role} must be running and outside weight synchronization or recovery")
+            if role == "actor" and not gate.actor_trained:
+                raise RuntimeError("Wait for the first Actor training step before stopping it")
+            if role == "actor_fwd" and gate.fwd_ready:
+                raise RuntimeError("Wait until ActorFwd is outside weight synchronization")
+            self.begin(role, action, identifier, expected)
+            self.role = role
+            gate.paused = True
+            self.phase = "draining"
+        elif action == "start":
+            if self.phase != "stopped" or gate.failures:
+                raise RuntimeError(f"Wait for {role} to stop before starting it")
+            self.begin(role, action, identifier, expected)
+            self.start_error = None
+            self.phase = "starting"
+        elif action != "status":
+            raise ValueError(f"Unknown maintenance action: {action}")
+        if gate.failures:
+            return dict(phase="failed", generation=gate.generation, error=dict(gate.failures))
+        status = dict(phase=self.phase, generation=gate.generation, error=self.start_error)
+        if role == "actor" and self.phase == "starting" and self.layout:
+            status["layout"] = self.start_layout()
+        return status
+
+    def mark_stopped(self, gate: Any, role: str, error: str | None) -> None:
+        if self.role != role or self.phase not in ("draining", "starting"):
+            raise RuntimeError(f"No pending maintenance for {role}")
+        if not gate.paused or gate.active or gate.sync or gate.failures:
+            raise RuntimeError("Cannot park a busy or failed job")
+        if self.advance_layout(error):
+            self.phase = "starting"
+            return
+        self.finish(role, "stopped", error)
+        self.start_error = error
+        self.phase = "stopped"
+
+    def resume(self, gate: Any) -> None:
+        if self.phase in ("draining", "stopped") or (self.phase == "starting" and gate.failures):
+            raise RuntimeError("Role maintenance is incomplete")
+        if self.role is not None:
+            self.finish(self.role, "running")
+        if self.role is not None and self.role != "rollout":
+            self.phase = "running"
+        self.role = None
+
     def configure_actor(self, args: Namespace) -> None:
+        from .megatron.parallel.topology import sft_topology_layout
         from .rollout import shares_rollout_gpus
-        from .sft.megatron.parallel.topology import sft_topology_layout
 
         # A separate ActorFwd retains its own layout. Controller reconnects it
         # and pushes the reconstructed policy through the raw weight transport.
@@ -47,7 +122,7 @@ class RoleLifecycle:
             self.layout = sft_topology_layout(args)
 
     def _plan_layout(self, role: str, candidate: dict) -> dict:
-        from .sft.megatron.parallel.topology import resolve_parallel_layout, sft_topology_layout
+        from .megatron.parallel.topology import resolve_parallel_layout, sft_topology_layout
 
         args = self.actor_config
         if role != "actor" or args is None or not self.layout:
@@ -161,15 +236,15 @@ class RoleLifecycle:
             self.stop_id = None
 
     def request(self, gate: Any, role: str, action: str, body: dict, key: str | None) -> dict:
-        if role not in gate.maintenance_roles:
+        if role not in self.roles:
             raise ValueError("Role maintenance unavailable")
         if action == "snapshot":
             return dict(
                 active_revision=self.revision(role),
-                phase=gate.phase if gate.maintenance_role in (None, role) else "paused",
+                phase=self.phase if self.role in (None, role) else "paused",
                 generation=gate.generation,
-                stop_id=self.stop_id if gate.maintenance_role == role else None,
-                error=gate.start_error,
+                stop_id=self.stop_id if self.role == role else None,
+                error=self.start_error,
                 **({"layout": self.layout} if role == "actor" and self.layout else {}),
             )
         if action == "status":
@@ -197,10 +272,10 @@ class RoleLifecycle:
             elif body["target"] != "role.lifecycle":
                 raise ValueError("Unknown lifecycle target")
             if layout or candidate == {"action": "stop"}:
-                if gate.phase != "running" or gate.paused:
+                if self.phase != "running" or gate.paused:
                     raise RuntimeError("Role is not running")
             elif candidate.get("action") == "start" and set(candidate) == {"action", "stop_id"}:
-                if gate.phase != "stopped" or gate.maintenance_role != role or candidate["stop_id"] != self.stop_id:
+                if self.phase != "stopped" or self.role != role or candidate["stop_id"] != self.stop_id:
                     raise RuntimeError("No matching stopped role")
             else:
                 raise ValueError("Expected stop or start with stop_id")

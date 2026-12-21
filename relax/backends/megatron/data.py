@@ -625,7 +625,7 @@ def get_batch(
             cp_size = dynamic_cp_split_data(batch, mt)
         else:
             cp_size = fixed_cp_size
-            get_args()._sft_resident_cp_microbatches += 1
+            get_args()._sft_trial.cp_microbatches += 1
         batch["dynamic_cp_size"] = cp_size
         cp_group = mpu.get_dynamic_data_context_parallel_groups(group_size=cp_size)
         cp_rank = dist.get_rank(cp_group)

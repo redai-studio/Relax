@@ -535,23 +535,11 @@ def _launch_server_with_patches(
         }
     elif Envs.RELAX_OPTIMIZE_ROUTING_REPLAY:
         launch_kwargs["run_scheduler_process_func"] = _patched_run_scheduler_process
-    if running_limit is not None:
-        from relax.hot_tune.rollout.sglang_limits import run_scheduler_with_running_limit
+    if hot_tune is not None:
+        from relax.hot_tune.rollout import tuning_scheduler
 
-        launch_kwargs["run_scheduler_process_func"] = functools.partial(
-            run_scheduler_with_running_limit,
-            initial=running_limit,
-            directory=hot_tune.rollout,
-            scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
-        )
-    elif hot_tune is not None:
-        from relax.hot_tune.rollout.sglang_gdn import run_scheduler_with_operator_update
-
-        launch_kwargs["run_scheduler_process_func"] = functools.partial(
-            run_scheduler_with_operator_update,
-            directory=hot_tune.rollout,
-            methods="rollout" in hot_tune.operator_roles,
-            scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
+        launch_kwargs["run_scheduler_process_func"] = tuning_scheduler(
+            hot_tune, running_limit, launch_kwargs.get("run_scheduler_process_func")
         )
     # Memory history is its own layer so it also wraps the reference-scheduler
     # entry above — which replaces run_scheduler_process_func outright and
@@ -1117,20 +1105,15 @@ class SGLangEngine(RayActor):
             warm_hf_checkpoint_page_cache(server_args_dict.get("model_path"))
 
         server_args_dict = {**server_args_dict, "host": server_args_dict["host"].strip("[]")}
-        settings = self.args._hot_tune if getattr(self.args, "_rollout_update_pool", False) else None
-        running_limit = None
-        if settings and settings.running_capacity:
-            running_limit = server_args_dict["max_running_requests"]
-            server_args_dict["max_running_requests"] = max(running_limit, settings.running_capacity)
+        from relax.hot_tune.rollout import scheduler_options
+
+        options = scheduler_options(self.args, server_args_dict)
         server_args = ServerArgs(**server_args_dict)
         self._router_bootstrap_port = (
             server_args.disaggregation_bootstrap_port if self.worker_type == "prefill" else None
         )
         self._router_dp_size = server_args.dp_size
-        launch_options = {"reference_publication": reference_publication}
-        if settings and settings.scheduler_updates:
-            launch_options.update(hot_tune=settings, running_limit=running_limit)
-        self.process = launch_server_process(server_args, **launch_options)
+        self.process = launch_server_process(server_args, reference_publication=reference_publication, **options)
 
         bootstrap_port = self._router_bootstrap_port
         # Only register to router if skip_router_registration=False

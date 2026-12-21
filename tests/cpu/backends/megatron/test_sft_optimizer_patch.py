@@ -14,7 +14,7 @@ import torch
 def optimizer_target(tmp_path, monkeypatch):
     from megatron.core.optimizer import optimizer as core
 
-    from relax.hot_tune.sft.megatron.operators.optimizer import RuntimeOptimizerPatch
+    from relax.hot_tune.megatron.operators.optimizer import RuntimeOptimizerPatch
     from relax.hot_tune.sft.service import SFTControl
     from relax.hot_tune.sft.state import publish_json
 
@@ -104,7 +104,7 @@ def test_optimizer_patch_rejects_replaced_resident_moment(optimizer_target):
 def test_optimizer_storage_traverses_real_multi_child_chain():
     from megatron.core.optimizer.optimizer import ChainedOptimizer
 
-    from relax.hot_tune.sft.megatron.operators.optimizer import _storage
+    from relax.hot_tune.megatron.operators.optimizer import _storage
 
     parameters = [torch.nn.Parameter(torch.tensor([value])) for value in (1.0, 2.0)]
     children = [torch.optim.AdamW([parameter]) for parameter in parameters]

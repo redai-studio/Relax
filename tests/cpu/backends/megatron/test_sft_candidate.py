@@ -9,13 +9,13 @@ import torch
 import torch.distributed as dist
 from fastapi import HTTPException
 
+from relax.hot_tune.megatron.session import MegatronUpdateSession
 from relax.hot_tune.sft.candidate import CandidateTarget, before_step
-from relax.hot_tune.sft.megatron.session import MegatronUpdateSession
 from relax.hot_tune.sft.service import MegatronControl
 
 
 SOURCE = b"""
-from relax.hot_tune.sft.protocol import PreparedUpdate
+from relax.hot_tune.protocol import PreparedUpdate
 
 def prepare(args, model):
     layer = model[0]

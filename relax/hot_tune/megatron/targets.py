@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 import torch
 
-from relax.hot_tune.sft.protocol import PreparedUpdate, UpdatePlan
+from relax.hot_tune.protocol import PreparedUpdate, UpdatePlan
 from relax.utils.data.wholepack_policy import enabled as wholepack_enabled
 
 

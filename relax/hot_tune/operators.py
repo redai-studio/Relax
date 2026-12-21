@@ -8,7 +8,7 @@ Never import a class supplied by an HTTP client.
 import sys
 from collections import defaultdict
 from collections.abc import Callable
-from functools import wraps
+from functools import partial, wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from torch.nn import Module
 
-    from .sft.megatron.operators.bindings import RuntimeMethodPatch
+    from .megatron.operators.bindings import RuntimeMethodPatch
 
 
 METHOD_ABI = "module-method-v1"
@@ -43,7 +43,7 @@ def discover_methods(
 ) -> dict[str, "RuntimeMethodPatch"]:
     from torch import nn
 
-    from .sft.megatron.operators.bindings import RuntimeMethodPatch
+    from .megatron.operators.bindings import RuntimeMethodPatch
 
     if not inbox.is_dir() or inbox.is_symlink():
         raise ValueError("Create a private, shared artifact directory before enabling operator updates")
@@ -108,6 +108,30 @@ def describe_methods(targets: dict[str, "RuntimeMethodPatch"]) -> dict[str, dict
         }
         for key, target in targets.items()
     }
+
+
+def train_step(
+    actor: Any, train: Callable, step: int, num_microbatches: list, rollout_data: dict, *, rewindable: bool
+) -> None:
+    """Run SFT and Hybrid trials at the same batch boundary."""
+    session = getattr(actor, "_sft_update_session", None)
+    if session is None:
+        session = actor._operator_session
+        if session.packing:
+            session.packing.calls += 1
+        train = partial(session.fusions.run, train)
+
+    single = len(num_microbatches) == 1
+    session.train_step(
+        actor.args,
+        actor.optimizer,
+        train,
+        step=step,
+        single_update=single,
+        rewindable=single and rewindable,
+        total_lengths=rollout_data["total_lengths"],
+        profiler_active=actor.prof.is_collecting(),
+    )
 
 
 def train_options(actor: Any) -> dict:

@@ -1136,7 +1136,7 @@ def _load_checkpoint_hf(ddp_model, optimizer, args, load_path: str | None, *, sf
 
     cache = None
     if getattr(args, "_sft_weight_cache_root", None):
-        from relax.hot_tune.sft.megatron.parallel.weight_cache import SFTReshardableWeightCache, SFTWeightCache
+        from relax.hot_tune.megatron.parallel.weight_cache import SFTReshardableWeightCache, SFTWeightCache
 
         cache_cls = (
             SFTReshardableWeightCache if getattr(args, "_sft_reshardable_weight_cache", False) else SFTWeightCache

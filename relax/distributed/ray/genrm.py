@@ -7,7 +7,6 @@ This module implements a simplified manager for genRM engines, built on top of
 onload/offload) with GenRM-specific placement and engine wiring.
 """
 
-import copy
 import logging
 
 import ray
@@ -85,90 +84,18 @@ class GenRMManager(MultiEngineManager):
 
         Keep get_engine_hosts_ports responsive for existing judges.
         """
-        from relax.hot_tune.rollout import update_directory
-        from relax.hot_tune.rollout.colocate import WIDTH, retire_slots
+        from relax.hot_tune.rollout.colocate import prewarm_judges
 
-        count = target.genrm_replicas - len(self.all_engines)
-        if (
-            update_directory(self.args) is None
-            or count <= 0
-            or not self._onloaded
-            or target.genrm_defer
-            or getattr(self, "_standby", None) is not None
-            or self.pg[0].id != pg_id
-            or list(self.pg[1]) != list(bundles)
-            or (target.rollout_replicas + target.genrm_replicas) * WIDTH != len(bundles)
-            or self.args.rollout_num_gpus != (target.rollout_replicas + count) * WIDTH
-        ):
-            raise RuntimeError("GenRM prewarm does not match the released prefix")
-        shadow = copy.copy(self)
-        shadow.args = copy.copy(self.args)
-        shadow.args.rollout_num_gpus = target.rollout_replicas * WIDTH
-        shadow.args.genrm_num_gpus = target.genrm_replicas * WIDTH
-        shadow._engine_placements = {}
-        shadow._engine_addr_and_ports = {}
-        shadow.all_engines = [None] * count
-        slots = list(range(count))
-        shadow._init_engines(slots)
-        try:
-            ray.get([engine.release_memory_occupation.remote() for engine in shadow.all_engines], timeout=300)
-        except Exception:
-            retire_slots(shadow.all_engines, slots)
-            raise
-        self._standby = (target, shadow)
+        prewarm_judges(self, pg_id, bundles, target)
 
     def resize_offloaded_pool(self, pg_id, bundles, target):
         """Keep the suffix of the shared PG.
 
         Surviving judges never change physical GPUs.
         """
-        from relax.hot_tune.rollout import update_directory
-        from relax.hot_tune.rollout.colocate import WIDTH, retire_slots
+        from relax.hot_tune.rollout.colocate import resize_offloaded_pool
 
-        if (
-            update_directory(self.args) is None
-            or self._onloaded
-            or self.bundle_offset
-            or self.nodes_per_engine != 1
-            or self.num_gpu_per_engine != WIDTH
-            or self.pg[0].id != pg_id
-            or list(self.pg[1]) != list(bundles)
-            or (target.genrm_replicas + (0 if target.genrm_defer else target.rollout_replicas)) * WIDTH != len(bundles)
-            or (target.genrm_defer and target.rollout_replicas != target.genrm_replicas)
-        ):
-            raise RuntimeError("Expected an idle, offloaded GenRM on the same fixed TP8 pool")
-        count = target.genrm_replicas
-        size = len(self.all_engines)
-        config = self.args.genrm_engine_config
-        rebuild = config.get("attn_dp_size", 1) != target.genrm_dp
-        if not rebuild and count == size and all(e is not None for e in self.all_engines):
-            return False
-        keep = 0 if rebuild else min(size, count)
-        retire_slots(self.all_engines, range(size - keep))
-        self.all_engines = [None] * (count - keep) + self.all_engines[size - keep :]
-        for attr in ("_engine_placements", "_engine_addr_and_ports"):
-            old = getattr(self, attr)
-            setattr(self, attr, {k + count - size: v for k, v in old.items() if k >= size - keep})
-        self.args.rollout_num_gpus = target.rollout_replicas * WIDTH
-        self.args.genrm_num_gpus = count * WIDTH
-        self.args._pool_defer_genrm = self.args._genrm_colocate_with_rollout = target.genrm_defer
-        self.args.genrm_engine_config = dict(config, attn_dp_size=target.genrm_dp)
-        if getattr(self, "_standby", None) is not None:
-            expected, shadow = self._standby
-            if expected != target or count - keep != len(shadow.all_engines):
-                raise RuntimeError("Unexpected GenRM standby layout")
-            self.all_engines[: count - keep] = shadow.all_engines
-            self._engine_placements.update(shadow._engine_placements)
-            self._engine_addr_and_ports.update(shadow._engine_addr_and_ports)
-            self._standby = None
-        missing = [i for i, e in enumerate(self.all_engines) if e is None]
-        self.num_new_engines = self._init_engines(missing)
-        try:
-            ray.get([self.all_engines[i].release_memory_occupation.remote() for i in missing], timeout=300)
-        except Exception:
-            retire_slots(self.all_engines, missing)
-            raise
-        return True
+        return resize_offloaded_pool(self, pg_id, bundles, target)
 
     def get_genrm_engines_and_lock(self):
         return self.engines, self.genrm_engine_lock, self.num_new_engines

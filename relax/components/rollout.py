@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, Union
 
 import httpx
 import ray
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from ray import serve
@@ -19,8 +19,8 @@ from relax.components.recovery import ROLE_DRAINED, RecoveryGate
 from relax.distributed.coordination import PeerStepBarrier
 from relax.distributed.ray.placement_group import create_rollout_manager
 from relax.engine.rollout.base_types import DatasetStateMismatchError, EvalJudgeError
-from relax.hot_tune.control import UpdateControl, load_or_create_token
 from relax.hot_tune.rollout import update_directory
+from relax.hot_tune.rollout.service import install_rollout_routes, rollout_control
 from relax.utils import tracing
 from relax.utils.env import Envs
 from relax.utils.http_utils import _wrap_ipv6
@@ -28,6 +28,7 @@ from relax.utils.tq.lifecycle import attach_tq_client, training_partition_steps
 
 
 app = FastAPI()
+install_rollout_routes(app)
 
 
 # ===================== Scale-Out API Models =====================
@@ -356,17 +357,7 @@ class Rollout(Base):
         self.rollout_manager, self.num_rollout_per_epoch = create_rollout_manager(
             config, pg, data_source=data_source, runtime_env=runtime_env
         )
-        directory = update_directory(config)
-        self._rollout_control = (
-            UpdateControl(
-                directory,
-                load_or_create_token(directory, config._hot_tune.mode),
-                mode=config._hot_tune.mode,
-                concurrency_limit=config._hot_tune.concurrency_limit,
-            )
-            if directory
-            else None
-        )
+        self._rollout_control = rollout_control(config)
         self.step = 0
         self.data_source = data_source
 
@@ -659,45 +650,6 @@ class Rollout(Base):
                 pass
 
     # --- HTTP endpoints for restart / recovery (bypass Ray Serve handle) ---
-
-    def _authorized_rollout_control(self, authorization: str | None) -> UpdateControl:
-        if self._rollout_control is None:
-            raise HTTPException(404, "Rollout updates are disabled for this job")
-        self._rollout_control.authorize(authorization)
-        return self._rollout_control
-
-    @app.get("/updates")
-    async def http_rollout_updates(self, authorization: str | None = Header(None)) -> dict:
-        control = self._authorized_rollout_control(authorization)
-        return control.snapshot(await self.rollout_manager.rollout_update_snapshot.remote())
-
-    @app.post("/updates/plan", status_code=202)
-    async def http_rollout_plan(
-        self, body: dict, authorization: str | None = Header(None), idempotency_key: str | None = Header(None)
-    ) -> dict:
-        response = self._authorized_rollout_control(authorization).plan(body, idempotency_key)
-        await self.rollout_manager.plan_rollout_update.remote(response["id"])
-        return response
-
-    @app.post("/updates", status_code=202)
-    def http_rollout_apply(
-        self, body: dict, authorization: str | None = Header(None), idempotency_key: str | None = Header(None)
-    ) -> dict:
-        return self._authorized_rollout_control(authorization).apply(body, idempotency_key)
-
-    @app.get("/updates/{identifier}")
-    def http_rollout_status(self, identifier: str, authorization: str | None = Header(None)) -> dict:
-        return self._authorized_rollout_control(authorization).status(identifier)
-
-    @app.post("/updates/{identifier}/rollback", status_code=202)
-    def http_rollout_rollback(
-        self,
-        identifier: str,
-        body: dict,
-        authorization: str | None = Header(None),
-        idempotency_key: str | None = Header(None),
-    ) -> dict:
-        return self._authorized_rollout_control(authorization).rollback(identifier, body, idempotency_key)
 
     @app.get("/get_step")
     def http_get_step(self) -> dict:
