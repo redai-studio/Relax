@@ -2159,6 +2159,33 @@ diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/engram/host_offload_engram.
          )
          return fetched.reshape(*indices.shape, self.embedding_dim)
 
+diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/experts.py b/fsdp_turbo/models/deepseek/deepseek_v41/experts.py
+--- a/fsdp_turbo/models/deepseek/deepseek_v41/experts.py
++++ b/fsdp_turbo/models/deepseek/deepseek_v41/experts.py
+@@ -153,6 +153,9 @@
+     input_split, output_splits = split_sizes
+     hidden_states = unpermute(hidden_states, unpermute_indices2, use_eager=not fused)
+     hidden_states = all_to_all_single_autograd(hidden_states, input_split, output_splits, ep_group)
++    # The first inverse permutation and the exchange both move whole rows.
++    # Widen only when combining the routed outputs for each token.
++    hidden_states = hidden_states.float()
+     if weights_applied:
+         hidden_states = _unpermute_preweighted(hidden_states, unpermute_indices1, top_k_weights.shape)
+     else:
+@@ -424,11 +427,11 @@
+
+         # Probabilities are already applied. Fused routing needs its paired
+         # inverse map and unit weights; eager routing can skip that multiply.
+-        # Keep return AllToAll and summation FP32 in both paths.
++        # Return rows in the projection dtype and accumulate them in FP32.
+         combine_weights = torch.ones_like(topk_weights, dtype=torch.float32) if fused_permute else topk_weights
+         output = alltoall_combine(
+             ep_group,
+-            expert_output.float(),
++            expert_output,
+             combine_weights,
+             unpermute_indices,
+             split_sizes,
 diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/model.py b/fsdp_turbo/models/deepseek/deepseek_v41/model.py
 --- a/fsdp_turbo/models/deepseek/deepseek_v41/model.py
 +++ b/fsdp_turbo/models/deepseek/deepseek_v41/model.py
