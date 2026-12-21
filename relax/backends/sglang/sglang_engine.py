@@ -41,6 +41,7 @@ from relax.backends.sglang import model_launch_adapters
 from relax.backends.sglang.genrm_config import genrm_engine_env_vars, genrm_inherits_rollout_config
 from relax.distributed.checkpoint_service.client.engine import create_client
 from relax.distributed.ray.ray_actor import RayActor
+from relax.hot_tune.mode import HotTuneConfig
 from relax.utils import device as device_utils
 from relax.utils import scale_utils
 from relax.utils.async_utils import run
@@ -486,7 +487,13 @@ def _run_scheduler_with_shard_p2p(
     return scheduler_entrypoint(*args, **kwargs)
 
 
-def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, reference_publication: bool = False):
+def _launch_server_with_patches(
+    server_args: ServerArgs,
+    parent_pid: int,
+    reference_publication: bool = False,
+    running_limit: int | None = None,
+    hot_tune: HotTuneConfig | None = None,
+):
     """Launch the server with the capture hooks configured by its engine.
 
     Each hook is gated by its own env flag so any combination is valid:
@@ -528,6 +535,24 @@ def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, refere
         }
     elif Envs.RELAX_OPTIMIZE_ROUTING_REPLAY:
         launch_kwargs["run_scheduler_process_func"] = _patched_run_scheduler_process
+    if running_limit is not None:
+        from relax.hot_tune.rollout.sglang_limits import run_scheduler_with_running_limit
+
+        launch_kwargs["run_scheduler_process_func"] = functools.partial(
+            run_scheduler_with_running_limit,
+            initial=running_limit,
+            directory=hot_tune.rollout,
+            scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
+        )
+    elif hot_tune is not None:
+        from relax.hot_tune.rollout.sglang_gdn import run_scheduler_with_operator_update
+
+        launch_kwargs["run_scheduler_process_func"] = functools.partial(
+            run_scheduler_with_operator_update,
+            directory=hot_tune.rollout,
+            methods="rollout" in hot_tune.operator_roles,
+            scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
+        )
     # Memory history is its own layer so it also wraps the reference-scheduler
     # entry above — which replaces run_scheduler_process_func outright and
     # previously skipped recording silently — as well as the plain entry.
@@ -587,7 +612,13 @@ def _resolve_external_model_arch(package_name):
     return None
 
 
-def launch_server_process(server_args: ServerArgs, *, reference_publication: bool = False) -> multiprocessing.Process:
+def launch_server_process(
+    server_args: ServerArgs,
+    *,
+    reference_publication: bool = False,
+    running_limit: int | None = None,
+    hot_tune: HotTuneConfig | None = None,
+) -> multiprocessing.Process:
     multiprocessing.set_start_method("spawn", force=True)
 
     # Each SGLang patch is controlled by its own env flag and applied
@@ -604,9 +635,10 @@ def launch_server_process(server_args: ServerArgs, *, reference_publication: boo
         f"routing_replay={optimize}, per_pos_token_ids={per_pos}, memory_history={memory_history}"
     )
 
-    p = multiprocessing.Process(
-        target=_launch_server_with_patches, args=(server_args, os.getpid(), reference_publication)
-    )
+    target = _launch_server_with_patches
+    if hot_tune is not None:
+        target = functools.partial(target, running_limit=running_limit, hot_tune=hot_tune)
+    p = multiprocessing.Process(target=target, args=(server_args, os.getpid(), reference_publication))
     p.start()
 
     if server_args.node_rank != 0:
@@ -1085,13 +1117,20 @@ class SGLangEngine(RayActor):
             warm_hf_checkpoint_page_cache(server_args_dict.get("model_path"))
 
         server_args_dict = {**server_args_dict, "host": server_args_dict["host"].strip("[]")}
-
+        settings = self.args._hot_tune if getattr(self.args, "_rollout_update_pool", False) else None
+        running_limit = None
+        if settings and settings.running_capacity:
+            running_limit = server_args_dict["max_running_requests"]
+            server_args_dict["max_running_requests"] = max(running_limit, settings.running_capacity)
         server_args = ServerArgs(**server_args_dict)
         self._router_bootstrap_port = (
             server_args.disaggregation_bootstrap_port if self.worker_type == "prefill" else None
         )
         self._router_dp_size = server_args.dp_size
-        self.process = launch_server_process(server_args, reference_publication=reference_publication)
+        launch_options = {"reference_publication": reference_publication}
+        if settings and settings.scheduler_updates:
+            launch_options.update(hot_tune=settings, running_limit=running_limit)
+        self.process = launch_server_process(server_args, **launch_options)
 
         bootstrap_port = self._router_bootstrap_port
         # Only register to router if skip_router_registration=False
@@ -1442,7 +1481,7 @@ class SGLangEngine(RayActor):
                 json={"abort_all": True},
                 timeout=timeout,
                 **getattr(self, "_admin_request_kwargs", {}),
-            )
+            ).raise_for_status()
         except Exception as e:  # noqa: BLE001 — best-effort, keep offloading
             logger.info(f"abort_requests failed (continuing to flush): {e}")
 
@@ -1495,7 +1534,7 @@ class SGLangEngine(RayActor):
             if process is not None:
                 kill_process_tree(process.pid)
 
-    def shutdown_for_recovery(self, timeout: float = 15.0) -> None:
+    def shutdown_for_recovery(self, timeout: float = 15.0, *, unregister: bool = True) -> None:
         """Confirm the still-observable local server tree exits after
         shutdown."""
         import psutil
@@ -1519,6 +1558,14 @@ class SGLangEngine(RayActor):
         alive = [child for child in alive if still_running(child)]
         if alive:
             raise RuntimeError(f"SGLang server processes did not exit: {[child.pid for child in alive]}")
+        if unregister and (client := getattr(self, "checkpoint_engine_client", None)) is not None:
+            run(client.unregister_for_recovery(replaced_role="rollout"))
+
+    def shutdown_for_rollout_update(self) -> None:
+        process = getattr(self, "process", None)
+        if process is not None and process.is_alive():
+            # The parallelism switch already removed the slot from DCS.
+            self.shutdown_for_recovery(unregister=False)
 
     def __del__(self):
         """Safety net: kill SGLang child processes when the actor is garbage-

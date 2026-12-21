@@ -41,6 +41,7 @@ def main(directory: Path) -> None:
     )
     try:
         group = object.__new__(RayTrainGroup)
+        group._actor_lock = None
         group._actor_handlers = [InitActor.remote(True), InitActor.remote(False)]
         with_error = False
         try:

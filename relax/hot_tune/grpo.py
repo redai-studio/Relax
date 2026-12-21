@@ -1,0 +1,433 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
+"""Run one shadow comparison per local method before promoting a GRPO
+operator."""
+
+import copy
+import json
+import math
+import time
+import uuid
+from contextlib import contextmanager
+from dataclasses import fields, replace
+from datetime import timedelta
+from typing import Any, Callable
+
+import torch
+import torch.distributed as dist
+from torch.utils._pytree import tree_flatten, tree_map
+
+from relax.hot_tune.operators import describe_methods, discover_methods
+from relax.hot_tune.rollout import shares_rollout_gpus
+from relax.hot_tune.sft.megatron.operators.bindings import RuntimeMethodPatch
+from relax.hot_tune.sft.megatron.session import MegatronUpdateSession
+from relax.hot_tune.sft.megatron.targets import PackingTarget, outer_artifact_level
+from relax.hot_tune.sft.protocol import PreparedUpdate, UpdatePlan
+from relax.hot_tune.state import publish_json, read_json, request_file
+
+
+def _copy_tensor(value: Any) -> Any:
+    if isinstance(value, torch.Tensor):
+        return value.detach().clone().requires_grad_(value.requires_grad)
+    if value is None or isinstance(value, (int, float, str, torch.dtype, torch.device)):
+        return value
+    if type(value).__module__ == "megatron.core.transformer.experimental_attention_variant.qsa" and (
+        type(value).__name__ == "QSASelection"
+    ):
+        return replace(value, **{f.name: _copy_tensor(getattr(value, f.name)) for f in fields(value)})
+    if any(
+        base.__module__ == "megatron.core.transformer.transformer_config" and base.__name__ == "TransformerConfig"
+        for base in type(value).__mro__
+    ):
+        # DSA reads backend and MLA dimensions from config. Distributed groups must never be deep-copied.
+        return copy.copy(value)
+    raise ValueError("Shadow validation requires tensor inputs and immutable scalar metadata")
+
+
+class _Probe(torch.nn.Module):
+    """Substitute private parameter and buffer copies without installing
+    gradient hooks on the live weights."""
+
+    def __init__(self, layer: torch.nn.Module, function: Callable) -> None:
+        super().__init__()
+        self.layer = layer
+        self.function = function
+
+    def forward(self, *args: Any, **kwargs: Any) -> Any:
+        return self.function(*args, **kwargs)
+
+
+def _measure(layer: torch.nn.Module, function: Callable, args: tuple, kwargs: dict, backward: bool) -> tuple:
+    probe = _Probe(layer, function)
+    args, kwargs = tree_map(_copy_tensor, (args, kwargs))
+    state = {**dict(probe.named_parameters()), **dict(probe.named_buffers())}
+    state = tree_map(_copy_tensor, state)
+    tensors = [v for v in tree_flatten((args, kwargs, state))[0] if isinstance(v, torch.Tensor)]
+    devices = sorted({v.device.index for v in tensors if v.is_cuda})
+    with torch.random.fork_rng(devices=devices):
+        for device in devices:
+            torch.cuda.synchronize(device)
+        start = time.perf_counter()
+        output = torch.func.functional_call(probe, state, args, kwargs)
+        outputs = [v for v in tree_flatten(output)[0] if isinstance(v, torch.Tensor)]
+        if not outputs:
+            raise ValueError("No tensor output")
+        grads = ()
+        if backward:
+            inputs = [v for v in tensors if v.requires_grad]
+            active = [v for v in outputs if v.requires_grad]
+            if not active or not inputs:
+                raise ValueError("No differentiable input or output")
+            # A constant cotangent can hide permutations of token or feature gradients.
+            grads = torch.autograd.grad(
+                active, inputs, [torch.rand_like(v).add_(0.5) for v in active], allow_unused=True
+            )
+            if all(g is None for g in grads):
+                raise ValueError("Missing gradients")
+        for device in devices:
+            torch.cuda.synchronize(device)
+        elapsed = time.perf_counter() - start
+        return tree_map(_copy_tensor, output), grads, elapsed
+
+
+@contextmanager
+def _deterministic_scatter(call_site: str):
+    # The unfused DSA VJP accumulates repeated key indices. BF16 atomics can make even identical
+    # candidates disagree. Restrict deterministic reductions to the two isolated probe calls.
+    if call_site != "megatron.dsa.sparse_attention":
+        yield
+        return
+    previous = torch.are_deterministic_algorithms_enabled()
+    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    try:
+        torch.use_deterministic_algorithms(True)
+        yield
+    finally:
+        torch.use_deterministic_algorithms(previous, warn_only=warn_only)
+
+
+class CheckedMethod:
+    def __init__(self, patch: RuntimeMethodPatch, role: str, is_policy: Callable[[], bool]) -> None:
+        self.patch = patch
+        self.backward = role == "actor"
+        self.is_policy = is_policy
+
+    def plan(self, candidate: dict) -> UpdatePlan:
+        if not isinstance(candidate, dict) or set(candidate) - {"artifact_id", "max_time_ratio"}:
+            raise ValueError("Expected artifact_id and optional max_time_ratio")
+        ratio = candidate.get("max_time_ratio", 1)
+        if type(ratio) not in (int, float) or not math.isfinite(ratio) or ratio <= 0:
+            raise ValueError("Expected a positive finite time ratio")
+        if not isinstance(candidate.get("artifact_id"), str):
+            raise ValueError("Expected a registered artifact ID")
+        plan = self.patch.plan({"artifact_id": candidate["artifact_id"]})
+        return replace(plan, requires_trial=False)
+
+    def prepare(self, candidate: dict) -> PreparedUpdate:
+        samples = {}
+        promoted = False
+        failure = None
+
+        def wrap(implementation: Callable) -> Callable:
+            def invoke(original, layer, args, kwargs):
+                nonlocal failure
+                if not self.is_policy():
+                    return original(*args, **kwargs)
+                if promoted:
+                    return implementation(original, layer, args, kwargs)
+
+                def trial(*a, **kw):
+                    return implementation(original, layer, a, kw)
+
+                if failure is None and id(layer) not in samples and (not self.backward or torch.is_grad_enabled()):
+                    try:
+                        with _deterministic_scatter(self.patch.call_site):
+                            expected, gradients, baseline = _measure(layer, original, args, kwargs, self.backward)
+                            actual, observed, elapsed = _measure(layer, trial, args, kwargs, self.backward)
+                        torch.testing.assert_close(actual, expected)
+                        torch.testing.assert_close(observed, gradients)
+                        samples[id(layer)] = (baseline, elapsed)
+                    except Exception as error:
+                        failure = f"{type(error).__name__}: {error}"[:512]
+                # Only the original result enters the live step until every rank has validated.
+                return original(*args, **kwargs)
+
+            return invoke
+
+        prepared = self.patch.prepare_method({"artifact_id": candidate["artifact_id"]}, wrap)
+
+        def witness() -> dict:
+            nonlocal promoted
+            result = prepared.witness()
+            baseline = sum(row[0] for row in samples.values())
+            elapsed = sum(row[1] for row in samples.values())
+            within_budget = "max_time_ratio" not in candidate or elapsed <= baseline * candidate["max_time_ratio"]
+            promoted = result["executed"] and len(samples) == len(self.patch.modules) and within_budget and not failure
+            return dict(
+                result,
+                executed=promoted,
+                checked=len(samples),
+                backward=self.backward,
+                error=failure,
+                native_seconds=baseline,
+                candidate_seconds=elapsed,
+                within_budget=within_budget,
+            )
+
+        return replace(prepared, witness=witness, rollback_on_unverified=True)
+
+
+class ActorPacking(PackingTarget):
+    """Hybrid rebuilds packed iterators; the async streaming iterator consumes
+    only a token budget."""
+
+    def __init__(self, actor: Any) -> None:
+        super().__init__(actor.args, actor.model)
+        self.args = actor.args
+        if not self.args.hybrid:
+            del self.options["packing_strategy"]
+
+    def plan(self, candidate: dict) -> UpdatePlan:
+        plan = super().plan(candidate)
+        if "max_tokens_per_gpu" in candidate:
+            from relax.backends.megatron.data import _get_micro_batch_token_capacity
+
+            _get_micro_batch_token_capacity(
+                self.args, candidate["max_tokens_per_gpu"], self.args.context_parallel_size
+            )
+        return plan
+
+    def prepare(self, candidate: dict) -> PreparedUpdate:
+        update = super().prepare(candidate)
+        fields = {"max_tokens_per_gpu": "max_tokens_per_gpu", "packing_strategy": "sft_packing_strategy"}
+        previous = {fields[key]: getattr(self.args, fields[key]) for key in candidate}
+        if "max_tokens_per_gpu" in candidate:
+            previous["log_probs_max_tokens_per_gpu"] = self.args.log_probs_max_tokens_per_gpu
+
+        def commit() -> None:
+            update.commit()
+            for key, value in candidate.items():
+                setattr(self.args, fields[key], value)
+            if "max_tokens_per_gpu" in candidate:
+                self.args.log_probs_max_tokens_per_gpu = candidate["max_tokens_per_gpu"]
+
+        def rollback() -> None:
+            update.rollback()
+            for key, value in previous.items():
+                setattr(self.args, key, value)
+
+        return replace(update, commit=commit, rollback=rollback, rollback_on_unverified=True)
+
+
+class TrainingFusions:
+    """Apply the native switches strictly inside training, leaving Hybrid
+    reference calls untouched."""
+
+    def __init__(self, model: list) -> None:
+        from .sft.megatron.operators.fusions import MegatronFusions
+
+        self.target = MegatronFusions(model)
+        self.active = None
+
+    def plan(self, candidate: dict) -> UpdatePlan:
+        return self.target.plan(candidate)
+
+    def prepare(self, candidate: dict) -> PreparedUpdate:
+        prepared = self.target.prepare(candidate)
+
+        def commit() -> None:
+            self.active = prepared
+
+        def rollback() -> None:
+            self.active = None
+
+        return replace(prepared, commit=commit, rollback=rollback)
+
+    def run(self, train: Callable, **options: Any) -> None:
+        active = self.active
+        try:
+            if active:
+                active.commit()
+            train(**options)
+        finally:
+            if active:
+                active.rollback()
+
+
+class ActorUpdateSession(MegatronUpdateSession):
+    """Join the two independent Gloo groups only at an Actor → ActorFwd weight
+    transfer."""
+
+    def __init__(self, *args, role: str, paired: bool, **kwargs) -> None:
+        self.packing = None
+        self.role = role
+        self.paired = paired
+        self.in_transfer = False
+        super().__init__(*args, publisher=role == "actor", **kwargs)
+
+    def _plan(self, target: str, candidate: Any) -> UpdatePlan:
+        if self.history:
+            raise ValueError("Roll back the active Actor update before trying another one")
+        return super()._plan(target, candidate)
+
+    def begin_transfer(self) -> None:
+        # Publish before sending weights. The receiver can only observe this transfer after DCS returns.
+        if not self.publisher or not self.paired:
+            return
+        state = self.job_state.read()
+        pending = read_json(self.directory / "pending.json")
+        if pending and (
+            pending["id"] == self.seen
+            or state.get("maintenance")
+            or read_json(request_file(self.directory, pending["id"], "receipt"))
+        ):
+            pending = None
+        publish_json(
+            self.directory / "transfer.json",
+            dict(
+                nonce=uuid.uuid4().hex,
+                request=pending,
+                verifying=self.verifying is not None,
+                revision=state["active_revision"],
+                maintenance=state.get("maintenance"),
+            ),
+        )
+
+    def finish_transfer(self, step: int) -> None:
+        if not self.paired:
+            return
+        message = [read_json(self.directory / "transfer.json") if self.rank == 0 else None]
+        dist.broadcast_object_list(message, src=dist.get_global_rank(self.group, 0), group=self.group)
+        command = message[0]
+        if command["maintenance"]:
+            return
+        if self.revision != command["revision"]:
+            if self.history:
+                raise RuntimeError("Actor revision changed with active bindings")
+            self.revision = command["revision"]
+            self.plans.clear()
+        if not command["request"] and not command["verifying"]:
+            return
+        if self.rank == 0:
+            self.store = dist.FileStore(str(self.directory / command["nonce"]), 2)
+            self.store.set_timeout(timedelta(seconds=120))
+            self.vote = 0
+        self.in_transfer = True
+        try:
+            if command["verifying"]:
+                self.after_step(step=step)
+            self.dispatch(command["request"], step + 1)
+        finally:
+            self.in_transfer = False
+            if self.rank == 0:
+                del self.store
+
+    def _collect(self, function: Callable) -> tuple[Any, list[dict]]:
+        result, reports = super()._collect(function)
+        if not self.in_transfer:
+            return result, reports
+        combined = [None]
+        if self.rank == 0:
+            self.vote += 1
+            peer = "actor_fwd" if self.role == "actor" else "actor"
+            for report in reports:
+                report["role"] = self.role
+            payload = json.dumps(reports, allow_nan=False)
+            self.store.set(f"{self.role}/{self.vote}", payload)
+            reports = json.loads(payload)
+            remote = json.loads(self.store.get(f"{peer}/{self.vote}"))
+            combined[0] = reports + remote if self.publisher else remote + reports
+        dist.broadcast_object_list(combined, src=dist.get_global_rank(self.group, 0), group=self.group)
+        return result, combined[0]
+
+
+def create_session(actor: Any, group: Any) -> ActorUpdateSession:
+    args, role = actor.args, actor.role
+    colocated = shares_rollout_gpus(args)
+    if (
+        args.advantage_estimator != "grpo"
+        or not (args.hybrid or args.fully_async or (colocated and role == "actor"))
+        or (args.offload_train and not colocated)
+        or args.pipeline_model_parallel_size != 1
+        or getattr(args, "dynamic_context_parallel", False)
+        or outer_artifact_level(actor.model)
+    ):
+        raise ValueError("Operator updates require eager Megatron GRPO with PP1 and resident or colocated training")
+    directory = args._hot_tune.actor_directory
+    methods = discover_methods(actor.model, directory, directory / "artifacts")
+
+    def is_policy() -> bool:
+        return role == "actor_fwd" or not (args.hybrid or colocated) or actor._active_model_tag == "actor"
+
+    from .kernels import KernelPatch
+
+    targets = {}
+    for key, patch in methods.items():
+        if isinstance(patch, KernelPatch):
+            patch.is_policy = is_policy
+            targets[key] = patch
+        else:
+            targets[key] = CheckedMethod(patch, role, is_policy)
+    state = read_json(directory / "state.json")
+    joining = state is not None and state.get("maintenance") == role
+    session = ActorUpdateSession(
+        directory,
+        group,
+        targets,
+        cadence=1,
+        role=role,
+        paired=args.fully_async and not args.hybrid and not args.true_on_policy_mode,
+        join_revision=state["active_revision"] + 1 if joining else None,
+    )
+    if joining:
+        session.seen = (read_json(directory / "pending.json") or {}).get("id")
+    if role == "actor" and args._hot_tune.diagnostics:
+        from .sft.megatron.input_capture import SFTInputCapture
+        from .sft.megatron.profile import SFTProfile
+
+        capabilities = ["straggler"]
+        if not args.use_pytorch_profiler:
+            capabilities.append("torch")
+        session.profile = SFTProfile(session, args.num_rollout, capabilities)
+        session.capture = SFTInputCapture(directory, group, args.num_rollout)
+    sites = describe_methods(methods)
+    if role == "actor" and args.hybrid and args._hot_tune.mode == "benchmark":
+        from megatron.core.optimizer.optimizer import ChainedOptimizer
+
+        from .sft.megatron.operators.fusions import OPTIONS
+        from .sft.megatron.operators.fusions import TARGET as FUSIONS
+        from .sft.megatron.operators.optimizer import RuntimeOptimizerPatch
+
+        if (
+            type(getattr(actor, "optimizer", None)) is ChainedOptimizer
+            and args.bf16
+            and args.context_parallel_size == 1
+            and not args.use_routing_replay
+            and not getattr(args, "use_rollout_indexer_replay", False)
+            and not args.reset_optimizer_states
+            and not args.overlap_param_gather
+            and not args.enable_mtp_training
+            and not args.custom_megatron_before_train_step_hook_path
+        ):
+            session.runtime_artifacts = True
+            session.fusions = TrainingFusions(actor.model)
+            targets[FUSIONS] = session.fusions
+            sites[FUSIONS] = {"level": 1, "options": OPTIONS}
+            optimizer = RuntimeOptimizerPatch(args, directory / "artifacts", directory)
+            optimizer.call_site = "megatron.optimizer"
+            targets[optimizer.call_site] = optimizer
+            sites[optimizer.call_site] = {"level": 1, "abi": optimizer.abi, "entry_point": "step"}
+    if not colocated and getattr(args, "use_dynamic_batch_size", False):
+        packing = ActorPacking(actor)
+        if packing.supported:
+            session.packing = packing
+            targets["megatron.packing"] = packing
+            sites["megatron.packing"] = {"level": 0, "options": list(packing.options)}
+    if any(type(layer).__name__ == "GatedDeltaNet" for chunk in actor.model for layer in chunk.modules()):
+        from .sft.megatron.operators.recompute import GDN, TARGET, MegatronRecompute
+
+        targets[TARGET] = MegatronRecompute(actor.model, forward_only=role == "actor_fwd")
+        sites[TARGET] = {"level": 1, "options": [GDN]}
+    if session.publisher:
+        publish_json(directory / "call-sites.json", sites)
+    return session

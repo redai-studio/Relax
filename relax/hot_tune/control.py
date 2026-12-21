@@ -1,0 +1,237 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
+"""Authenticated request admission for job-local online updates."""
+
+import fcntl
+import hashlib
+import json
+import re
+import secrets
+import time
+import uuid
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from fastapi import Header, HTTPException
+
+from .mode import RUNTIME_REFUSAL, HotTuneMode
+from .rollout.targets import CONCURRENCY_TARGET, positive_int
+from .state import JobUpdateState, publish_json, read_json, request_file
+
+
+def load_or_create_token(directory: Path, mode: HotTuneMode) -> str:
+    mode = HotTuneMode(mode)
+    with (directory / "http.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        path = directory / "http-token.json"
+        credentials = read_json(path)
+        if credentials is None:
+            credentials = {"token": secrets.token_urlsafe(32), "mode": mode.value}
+            publish_json(path, credentials)
+        if credentials.get("mode") != mode:
+            raise ValueError("Cannot change hot_tune.mode in an existing job directory")
+        return credentials["token"]
+
+
+def require_benchmark(mode: HotTuneMode) -> None:
+    if mode != HotTuneMode.BENCHMARK:
+        raise HTTPException(409, {"code": RUNTIME_REFUSAL, "mode": mode})
+
+
+class UpdateControl:
+    def __init__(
+        self,
+        directory: Path,
+        token: str | None = None,
+        *,
+        mode: HotTuneMode,
+        concurrency_limit: int | None = None,
+        trial_validator: Callable[[Any], None] | None = None,
+    ) -> None:
+        self.mode = HotTuneMode(mode)
+        self.concurrency_limit = concurrency_limit
+        self.directory = directory
+        self.job_state = JobUpdateState(directory)
+        self.token = token
+        self.trial_validator = trial_validator
+
+    def authorize(self, authorization: str | None) -> None:
+        if self.token is not None and (
+            authorization is None
+            or not secrets.compare_digest(authorization.encode(), f"Bearer {self.token}".encode())
+        ):
+            raise HTTPException(401, "Invalid job token")
+
+    def read(self, identifier: str, kind: str) -> dict[str, Any] | None:
+        try:
+            return read_json(request_file(self.directory, identifier, kind))
+        except ValueError as exc:
+            raise HTTPException(404, "Unknown update") from exc
+
+    def snapshot(self, state: dict) -> dict:
+        state["mode"] = self.mode.value
+        if self.mode == HotTuneMode.RUNTIME:
+            targets = state.get("targets", {})
+            state["targets"] = {}
+            if positive_int(self.concurrency_limit) and CONCURRENCY_TARGET in targets:
+                state["targets"][CONCURRENCY_TARGET] = targets[CONCURRENCY_TARGET]
+                state["max_request_concurrency"] = self.concurrency_limit
+        return state
+
+    def _admit(self, operation: dict, *, rollback: bool = False) -> None:
+        if self.mode == HotTuneMode.BENCHMARK:
+            return
+        candidate = operation.get("previous" if rollback else "candidate")
+        if not (
+            operation.get("target") == CONCURRENCY_TARGET
+            and positive_int(self.concurrency_limit)
+            and isinstance(candidate, dict)
+            and set(candidate) == {"request_concurrency"}
+            and positive_int(candidate["request_concurrency"])
+            and candidate["request_concurrency"] <= self.concurrency_limit
+        ):
+            require_benchmark(self.mode)
+
+    def enqueue(self, action: str, fields: dict[str, Any], key: str | None) -> dict[str, Any]:
+        if action == "plan":
+            self._admit(fields)
+        if "trial" in fields:
+            require_benchmark(self.mode)
+        revision = fields.get("expected_revision")
+        if type(revision) is not int or revision < 0:
+            raise HTTPException(422, "expected_revision must be a nonnegative integer")
+        request = dict(fields, action=action)
+        try:
+            json.dumps(request, allow_nan=False)
+        except ValueError as exc:
+            raise HTTPException(422, "Request must contain finite JSON values") from exc
+        identifier = hashlib.sha256(key.encode()).hexdigest()[:32] if key else uuid.uuid4().hex
+        request["id"] = identifier
+        with self.job_state.locked():
+            previous = self.read(identifier, "request")
+            if previous is not None:
+                if {name: value for name, value in previous.items() if name != "submitted_ns"} != request:
+                    raise HTTPException(409, "Idempotency key already used for another request")
+                return {"id": identifier}
+            state = self.job_state.read()
+            if state is None:
+                raise HTTPException(503, "The executor has not initialized the update session")
+            if state.get("maintenance"):
+                raise HTTPException(409, "Role maintenance in progress")
+            if state.get("switching"):
+                raise HTTPException(409, "The executor is switching")
+            if state.get("closed", False):
+                raise HTTPException(409, "The update session is closed")
+            if state["active_revision"] != revision:
+                raise HTTPException(409, "Active revision changed")
+            pending = read_json(self.directory / "pending.json")
+            if pending is not None:
+                receipt = self.read(pending["id"], "receipt")
+                if (
+                    receipt is None
+                    or receipt["phase"] in ("awaiting_execution", "trial_running")
+                    and action != "rollback"
+                ):
+                    raise HTTPException(409, "An update request is still in flight")
+            if action == "apply":
+                plan = self.read(fields["plan_id"], "receipt")
+                if not plan or plan["phase"] != "planned" or plan["active_revision"] != revision:
+                    raise HTTPException(409, "Plan is missing, refused or stale")
+                self._admit(plan)
+            if action == "rollback" and (
+                fields["update_id"] != state.get("active_update") or not state.get("can_rollback", True)
+            ):
+                raise HTTPException(409, "Only an active update with a retained rollback can be rolled back")
+            if action == "rollback" and self.mode == HotTuneMode.RUNTIME:
+                self._admit(self.read(fields["update_id"], "receipt") or {}, rollback=True)
+            request["submitted_ns"] = time.time_ns()
+            publish_json(request_file(self.directory, identifier, "request"), request)
+            publish_json(self.directory / "pending.json", request)
+        return {"id": identifier}
+
+    def plan(self, body: dict[str, Any], idempotency_key: str | None = Header(None)) -> dict[str, Any]:
+        if set(body) != {"target", "candidate", "expected_revision"} or not isinstance(body["target"], str):
+            raise HTTPException(422, "Expected target, candidate and expected_revision")
+        return self.enqueue("plan", body, idempotency_key)
+
+    def apply(self, body: dict[str, Any], idempotency_key: str | None = Header(None)) -> dict[str, Any]:
+        if set(body) - {"plan_id", "expected_revision", "trial"} or not isinstance(body.get("plan_id"), str):
+            raise HTTPException(422, "Expected plan_id, expected_revision and optional trial")
+        if "trial" in body:
+            require_benchmark(self.mode)
+            if self.trial_validator is None:
+                raise HTTPException(422, "This session does not accept trial options")
+            try:
+                self.trial_validator(body["trial"])
+            except (ValueError, OverflowError) as exc:
+                raise HTTPException(422, str(exc)) from exc
+        return self.enqueue("apply", body, idempotency_key)
+
+    def status(self, identifier: str) -> dict[str, Any]:
+        if self.read(identifier, "request") is None:
+            raise HTTPException(404, "Unknown update")
+        return self.read(identifier, "receipt") or {"id": identifier, "phase": "queued"}
+
+    def rollback(
+        self, identifier: str, body: dict[str, Any], idempotency_key: str | None = Header(None)
+    ) -> dict[str, Any]:
+        if set(body) != {"expected_revision"}:
+            raise HTTPException(422, "Expected expected_revision")
+        return self.enqueue("rollback", dict(body, update_id=identifier), idempotency_key)
+
+
+class ArtifactControl(UpdateControl):
+    """Register only files provisioned by the job operator, against a worker-
+    published ABI."""
+
+    def __init__(
+        self,
+        directory: Path,
+        token: str | None = None,
+        *,
+        mode: HotTuneMode,
+        concurrency_limit: int | None = None,
+        inbox: Path | None = None,
+        trial_validator: Callable | None = None,
+    ) -> None:
+        super().__init__(
+            directory, token, mode=mode, concurrency_limit=concurrency_limit, trial_validator=trial_validator
+        )
+        self.inbox = inbox
+
+    def call_sites(self) -> dict:
+        from .kernels import catalog
+
+        return catalog(self.directory)
+
+    def register_artifact(self, body: dict) -> dict:
+        require_benchmark(self.mode)
+        if self.inbox is None:
+            raise HTTPException(404, "Runtime artifacts are disabled for this job")
+        digest = body.get("sha256")
+        if (
+            set(body) != {"sha256", "call_site", "abi"}
+            or not isinstance(digest, str)
+            or not re.fullmatch("[0-9a-f]{64}", digest)
+        ):
+            raise HTTPException(422, "Expected sha256, call_site and abi")
+        call_site = body["call_site"]
+        if (
+            not isinstance(call_site, str)
+            or not isinstance(body["abi"], str)
+            or self.call_sites().get(call_site, {}).get("abi") != body["abi"]
+        ):
+            raise HTTPException(422, "Unknown call-site ABI")
+        path = self.inbox / f"{digest}.py"
+        if not path.is_file() or path.is_symlink():
+            raise HTTPException(404, "Artifact is missing from the trusted inbox")
+        identifier = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()[:32]
+        publish_json(request_file(self.directory, identifier, "artifact"), body)
+        return {"id": identifier, **body}
+
+    def artifact_status(self, identifier: str) -> dict:
+        artifact = self.read(identifier, "artifact")
+        if artifact is None:
+            raise HTTPException(404, "Unknown runtime artifact")
+        return {"id": identifier, **artifact}

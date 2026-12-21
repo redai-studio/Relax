@@ -50,6 +50,15 @@ def _args(**overrides):
     return SimpleNamespace(**values)
 
 
+@pytest.mark.parametrize("width", [1, 2])
+def test_attention_dp_width_controls_router_without_legacy_flag(sglang_arguments_module, width):
+    args = _args(sglang_attn_dp_size=width, rollout_num_gpus_per_engine=2)
+    del args.sglang_enable_dp_attention
+    sglang_arguments_module.validate_args(args)
+    assert args.router_dp_aware is (width > 1)
+    assert args.sglang_enable_dp_attention is (width > 1)
+
+
 def test_dp_attention_enables_router_dp_aware_with_warning(sglang_arguments_module, monkeypatch):
     logger = Mock()
     monkeypatch.setattr(sglang_arguments_module, "logger", logger)

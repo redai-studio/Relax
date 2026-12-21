@@ -57,6 +57,7 @@ def update_block(guard):
             span=span,
             train_range=train_range,
             optimizer=optimizer,
+            observation=None,
             opt_param_scheduler=scheduler,
             model=chunks,
             args=SimpleNamespace(check_for_nan_in_loss_and_grad=False),
@@ -270,7 +271,8 @@ def test_unvalidated_storage_modes_fail_explicitly(monkeypatch, option):
         configure_nonfinite_guard(args)
 
 
-def test_real_mcore_chain_guard_survives_checkpoint_and_skips_all_children(tmp_path):
+@pytest.mark.parametrize("sample_count", [None, 4], ids=["token-mean", "grpo-sample-mean"])
+def test_real_mcore_chain_guard_survives_checkpoint_and_skips_all_children(tmp_path, sample_count):
     """Actual MCore step/get_norm/load_state_dict, using CPU Adam children.
 
     Different child norm groups exercise MCore's composite-norm path. This does
@@ -334,7 +336,21 @@ def test_real_mcore_chain_guard_survives_checkpoint_and_skips_all_children(tmp_p
         method = chain.get_grad_norm
         for child in children:
             child.param.grad = torch.tensor([0.1, -0.2])
-        assert chain.step()[0]
+        from relax.hot_tune.sft.megatron.trial_step import StepObservation
+        from relax.hot_tune.sft.trial import SFTTrialRejected
+
+        group = torch.distributed.group.WORLD
+        # Sample-mean GRPO supplies only numerators. Four samples contribute eight loss units.
+        totals = [0.0 if sample_count else 4.0, 8.0]
+        trial = {"policy": {"loss_bounds": [0.0, 1.0], "grad_norm_bounds": [0.0, 10.0]}}
+        with pytest.raises(SFTTrialRejected):
+            StepObservation(group, trial).optimizer_step(chain, ["loss"], totals, sample_count=sample_count)
+        assert all(not child.optimizer.state for child in children)
+        assert chain.get_grad_norm is method
+        baseline = StepObservation(group, None)
+        assert baseline.optimizer_step(chain, ["loss"], totals, sample_count=sample_count)[0]
+        assert baseline.result.optimizer_updated and baseline.result.loss == 2.0
+        assert baseline.result.grad_norm == pytest.approx((2 * (0.1**2 + 0.2**2)) ** 0.5)
         state = copy.deepcopy(chain.state_dict())
         chain.load_state_dict(state)
         install_nonfinite_guard(chain, model, process_group=torch.distributed.group.WORLD)

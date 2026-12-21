@@ -137,7 +137,14 @@ def print_memory(msg, clear_before_print: bool = False):
 
 
 @contextmanager
-def log_step_peak_memory(rollout_id: int, step: int, ranks: dict[str, int], role: str = "actor") -> Iterator[None]:
+def log_step_peak_memory(
+    rollout_id: int,
+    step: int,
+    ranks: dict[str, int],
+    role: str = "actor",
+    *,
+    allocated_peaks: list[int] | None = None,
+) -> Iterator[None]:
     """Log this process's allocator peaks over one training iteration.
 
     Resetting peaks neither releases cached memory nor synchronizes the device.
@@ -172,6 +179,8 @@ def log_step_peak_memory(rollout_id: int, step: int, ranks: dict[str, int], role
         except (AttributeError, NotImplementedError, RuntimeError) as exc:
             logger.warning("Step-Memory-Peak unavailable after step: %s", exc)
         else:
+            if status == "complete" and allocated_peaks is not None:
+                allocated_peaks.append(allocated)
             memory = {
                 "device": str(device),
                 "peak_allocated_GB": _byte_to_gb(allocated),

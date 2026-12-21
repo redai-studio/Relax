@@ -1,0 +1,144 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
+"""Discover call sites on live model instances.
+
+Never import a class supplied by an HTTP client.
+"""
+
+import sys
+from collections import defaultdict
+from collections.abc import Callable
+from functools import wraps
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+
+if TYPE_CHECKING:
+    from torch.nn import Module
+
+    from .sft.megatron.operators.bindings import RuntimeMethodPatch
+
+
+METHOD_ABI = "module-method-v1"
+
+
+def enabled(args: Any, role: str) -> bool:
+    settings = getattr(args, "_hot_tune", None)
+    return settings is not None and ("actor" if role == "actor_fwd" else role) in settings.operator_roles
+
+
+# Only pure computation inside attention is eligible. Leave CP collectives, routing caches and loss hooks intact.
+_ATTENTION = "megatron.core.transformer.experimental_attention_variant"
+_KERNEL_METHODS = {
+    "sglang.srt.layers.attention.qsa.qsa_indexer.QSAIndexer": ("select_prefill_tokens", "select_decode_tokens"),
+    f"{_ATTENTION}.qsa.QSACoreAttention": ("_id_sparse_forward", "_flex_forward", "_dense_masked_forward"),
+    f"{_ATTENTION}.qsa.QSAIndexer": ("_pool_keys",),
+    f"{_ATTENTION}.dsa.DSAIndexer": ("_project_indexer_weights", "_apply_rope"),
+    "megatron.core.ssm.gated_delta_net.gdn.GatedDeltaNet": ("_compute_gates", "_apply_gated_norm", "gated_delta_rule"),
+}
+
+
+def discover_methods(
+    model: list["Module"], directory: Path, inbox: Path, *, exclude: set[tuple[int, str]] | None = None
+) -> dict[str, "RuntimeMethodPatch"]:
+    from torch import nn
+
+    from .sft.megatron.operators.bindings import RuntimeMethodPatch
+
+    if not inbox.is_dir() or inbox.is_symlink():
+        raise ValueError("Create a private, shared artifact directory before enabling operator updates")
+    by_type = defaultdict(list)
+    for chunk in model:
+        for module in chunk.modules():
+            by_type[type(module)].append(module)
+    targets = {}
+    for cls, instances in by_type.items():
+        # Limit discovery to computation methods, excluding lifecycle, state and serialization hooks.
+        names = sorted(name for name in dir(cls) if name == "forward" or name.startswith("forward_"))
+        qualified = f"{cls.__module__}.{cls.__qualname__}"
+        if qualified in (
+            "sglang.srt.layers.attention.qsa.qsa_indexer.QSAIndexer",
+            "sglang.srt.layers.attention.dsa.dsa_indexer.Indexer",
+        ):
+            # The outer indexer writes live cache slots. Probe only pure selectors and inner launches.
+            names = []
+        if qualified == f"{_ATTENTION}.dsa.DSAttention":
+            # Megatron dispatches both absorbed and standard MLA through this module function.
+            owner = sys.modules[cls.__module__]
+            method = "_run_sparse_attention"
+            if callable(getattr(owner, method, None)) and (not exclude or (id(owner), method) not in exclude):
+                site = "megatron.dsa.sparse_attention"
+                targets[site] = RuntimeMethodPatch(
+                    None,
+                    inbox,
+                    directory,
+                    [owner],
+                    call_site=site,
+                    abi=METHOD_ABI,
+                    method=method,
+                    entry_point="invoke",
+                )
+        for method in [*names, *_KERNEL_METHODS.get(qualified, ())]:
+            if getattr(cls, method, None) is nn.Module.forward or not all(
+                callable(getattr(layer, method, None)) for layer in instances
+            ):
+                continue
+            if exclude and any((id(layer), method) in exclude for layer in instances):
+                continue
+            name = f"method.{cls.__module__}.{cls.__qualname__}.{method}"
+            if name in targets:
+                raise ValueError(f"Ambiguous operator type: {name}")
+            targets[name] = RuntimeMethodPatch(
+                None, inbox, directory, instances, call_site=name, abi=METHOD_ABI, method=method, entry_point="invoke"
+            )
+    from .kernels import discover_kernels
+
+    targets.update(discover_kernels(by_type, directory, inbox, exclude))
+    return targets
+
+
+def describe_methods(targets: dict[str, "RuntimeMethodPatch"]) -> dict[str, dict[str, Any]]:
+    return {
+        key: {
+            "abi": target.abi,
+            "method": target.method,
+            "modules": len(target.modules),
+            "entry_point": target.entry_point,
+            **target.metadata,
+        }
+        for key, target in targets.items()
+    }
+
+
+def train_options(actor: Any) -> dict:
+    session = getattr(actor, "_operator_session", None)
+    if session and session.capture and session.capture.request and session.rank in session.capture.request["ranks"]:
+        return {"input_capture": session.capture.record}
+    return {}
+
+
+def operator_boundary(function: Callable) -> Callable:
+    @wraps(function)
+    def run(actor, rollout_id, *args, **kwargs):
+        session = getattr(actor, "_operator_session", None)
+        if session is None:
+            return function(actor, rollout_id, *args, **kwargs)
+        if not session.paired or session.profile:
+            session.before_step(rollout_id, profile_only=session.paired)
+        if session.runtime_artifacts:
+            # Measured Hybrid calls enter the shared train_step after building a rewindable iterator.
+            return function(actor, rollout_id, *args, **kwargs)
+        if session.profile:
+            session.capture.start(rollout_id, session.revision)
+            with session.profile.capture(rollout_id):
+                result = function(actor, rollout_id, *args, **kwargs)
+            session.capture.finish()
+        else:
+            result = function(actor, rollout_id, *args, **kwargs)
+        if session.packing is not None:
+            session.packing.calls += 1
+        if not session.paired:
+            session.after_step(step=rollout_id)
+        return result
+
+    return run

@@ -100,3 +100,31 @@ def test_actor_initialization_preserves_reference_requirements(
 
     group.init_and_wait.assert_called_once_with(config, role="actor", with_ref=expected_ref, with_opd_teacher=False)
     assert actor.data_system_client is client
+
+
+@pytest.mark.parametrize("steps", [[4, 4], [3, 3], [4, 5]])
+def test_actor_maintenance_checks_all_restored_steps_before_resuming(monkeypatch, steps):
+    from relax.components.actor import Actor
+
+    config = _mk_actor_config("policy_loss")
+    config.fully_async = True
+    config.num_rollout = 10
+    config._start_rollout_id_explicit = True
+    config.no_load_optim = config.no_load_rng = True
+    group = MagicMock()
+    group.init_and_wait.return_value = steps
+    actor_class = Actor.func_or_class.__mro__[1]
+    init_globals = unwrap(actor_class.__init__).__globals__
+    monkeypatch.setitem(init_globals, "attach_tq_client", MagicMock())
+    monkeypatch.setitem(init_globals, "allocate_train_group", lambda **_: group)
+    if steps != [4, 4]:
+        with pytest.raises(RuntimeError, match="Actor restored steps"):
+            actor_class(None, None, 2, config, "actor", resume=("restart", 4, 7))
+        group.terminate.assert_called_once()
+        return
+    actor = actor_class(None, None, 2, config, "actor", resume=("restart", 4, 7))
+    assert actor.get_step() == 4
+    restored = group.init_and_wait.call_args.args[0]
+    assert restored.load == "restart" and not restored.no_load_optim and not restored.no_load_rng
+    actor.stop_for_recovery()
+    group.terminate.assert_called_once()
