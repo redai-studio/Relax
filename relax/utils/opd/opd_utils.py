@@ -171,6 +171,11 @@ def build_teacher_engine_args(args: Any, overrides: dict[str, object]) -> Any:
     teacher_args.use_rollout_routing_replay = False
     teacher_args.use_rollout_indexer_replay = False
     teacher_args.use_rollout_mm_embedding_replay = False
+    # Memory-history dumps fan out through the rollout router, which the
+    # standalone teacher never joins: recording would only carry the
+    # stacks="all" overhead to the end of the job. GenRM gets the same
+    # treatment in GenRMEngine.init().
+    teacher_args.record_memory_history = False
     for key, value in overrides.items():
         setattr(teacher_args, f"sglang_{key}", value)
     return teacher_args

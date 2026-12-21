@@ -103,6 +103,7 @@ jobs:
             --env DATA_DIR=/data \
             --env EXP_DIR=/artifacts \
             --env CLEARML_OFFLINE_MODE=1 \
+            --env CLEARML_CONFIG_FILE=/source/.github/ci/clearml.conf \
             --env UV_CACHE_DIR \
             --env UV_LINK_MODE \
             --env http_proxy \
@@ -222,6 +223,7 @@ jobs:
             --env DATA_DIR=/data \
             --env EXP_DIR=/artifacts \
             --env CLEARML_OFFLINE_MODE=1 \
+            --env CLEARML_CONFIG_FILE=/source/.github/ci/clearml.conf \
             --entrypoint /bin/bash "$CI_IMAGE" -c 'sleep infinity'
           docker inspect --format 'Test image: {{.Config.Image}} ({{.Image}})' "$CI_CONTAINER_NAME"
           docker start "$CI_CONTAINER_NAME"

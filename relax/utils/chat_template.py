@@ -15,6 +15,29 @@ _OFF_EFFORTS = ("none", "no_think", "off")
 _ON_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
 
 
+def native_generation_prompt(
+    tokenizer: Any, messages: list[dict], **options: Any
+) -> tuple[str, list[int], list[int]] | None:
+    """Return display text, exact prompt IDs and image order when the
+    checkpoint supports them."""
+    encoder = getattr(tokenizer, "__dict__", {}).get("relax_generation_encoder")
+    if encoder is None or options.get("chat_template") is not None:
+        return None
+    return encoder(tokenizer, messages, **options)
+
+
+def encode_generation_ids(tokenizer: Any, messages: list[dict], **options: Any) -> list[int]:
+    """Encode a judge prompt for /generate, including models with native
+    control-token boundaries."""
+    native = native_generation_prompt(tokenizer, messages, **options)
+    if native is not None:
+        return native[1]
+    ids = tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True, **options)
+    if isinstance(ids, list):
+        return ids
+    return list(ids["input_ids"]) if hasattr(ids, "__getitem__") and "input_ids" in ids else list(ids)
+
+
 @lru_cache(maxsize=64)
 def _template_switches(template: str) -> tuple[tuple[str, ...], tuple[str, str] | None]:
     from jinja2 import TemplateError, meta, nodes

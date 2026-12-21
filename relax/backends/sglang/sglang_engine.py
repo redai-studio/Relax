@@ -3,6 +3,7 @@
 import copy
 import dataclasses
 import functools
+import inspect
 import ipaddress
 import json
 import multiprocessing
@@ -322,21 +323,121 @@ def _to_local_gpu_id(physical_gpu_id: int) -> int:
     )
 
 
-def _patched_run_scheduler_process(*args, **kwargs):
-    """Scheduler-subprocess entry used for the routing-replay path.
+def _local_gpu_id_to_physical_card(gpu_id: int) -> int:
+    """Map ``run_scheduler_process``'s ``gpu_id`` back to the host card number.
 
-    This wrapper is only installed when ``--optimize-routing-replay`` is
-    enabled (see ``_launch_server_with_patches``), so the routing-replay async
-    D→H patch is applied **unconditionally** here, preserving the original
-    behavior.
+    ``gpu_id`` indexes the scheduler's *visible* device list, not the host
+    cards: with ``CUDA_VISIBLE_DEVICES=4,5`` (or the Ascend equivalent) sglang
+    hands the schedulers 0/1, and with ``SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS=1``
+    every scheduler subprocess sees a single card and receives ``gpu_id=0``.
+    ``RELAX_PROFILE_RANKS`` selects host card numbers, so translate through
+    the visible list when it holds plain indices; GPU-UUID lists and unset
+    vars keep the id as-is (UUIDs are the only handle there and the filter
+    degrades to the local index).
     """
-    from relax.backends.sglang.routing_replay_patch import apply_patch
+    try:
+        visible_env = device_utils.get_visible_devices_env_var()
+    except Exception:
+        return gpu_id
+    raw = os.environ.get(visible_env, "")
+    if not raw:
+        return gpu_id
+    try:
+        visible = [int(part) for part in raw.split(",") if part.strip()]
+    except ValueError:
+        return gpu_id  # GPU-UUID entries: the local index is the only handle
+    if 0 <= gpu_id < len(visible):
+        return visible[gpu_id]
+    return gpu_id
 
-    apply_patch()
+
+def _extract_scheduler_gpu_id(run_scheduler_process, args, kwargs) -> int | None:
+    """Extract the scheduler's physical card id from the wrapped call.
+
+    Binds the call to ``run_scheduler_process``'s own signature instead of
+    guessing positional layouts: every sglang release Relax pins (v0.5.15,
+    v0.5.21, v1.0.0) passes ``gpu_id`` — ``base_gpu_id + pp/tp offsets`` per
+    scheduler, as an index into the process's visible device list — as a
+    (positional) parameter; ``_local_gpu_id_to_physical_card`` translates it
+    back to the host card ``RELAX_PROFILE_RANKS`` selects by. Older layouts
+    without it fall back to ``RELAX_SGLANG_BASE_GPU_ID + tp_rank``, exact for
+    single-node TP. None means unknown and the card filter fails open (records
+    everything).
+    """
+    try:
+        bound = inspect.signature(run_scheduler_process).bind(*args, **kwargs)
+        gpu_id = bound.arguments.get("gpu_id")
+        if isinstance(gpu_id, int):
+            return _local_gpu_id_to_physical_card(gpu_id)
+        tp_rank = bound.arguments.get("tp_rank")
+    except (TypeError, ValueError):
+        tp_rank = kwargs.get("tp_rank")
+    if not isinstance(tp_rank, int):
+        return None
+    base = Envs.RELAX_SGLANG_BASE_GPU_ID
+    return (base if base is not None else 0) + tp_rank
+
+
+def _patched_run_scheduler_process(*args, **kwargs):
+    """Scheduler-subprocess entry installing the routing-replay patch.
+
+    Installed whenever ``RELAX_OPTIMIZE_ROUTING_REPLAY=1`` (see
+    ``_launch_server_with_patches``). Memory-history recording is a separate
+    layer (``_run_scheduler_with_memory_history``) so both hooks — and the
+    reference-scheduler entry — compose freely.
+    """
+    if Envs.RELAX_OPTIMIZE_ROUTING_REPLAY:
+        from relax.backends.sglang.routing_replay_patch import apply_patch
+
+        apply_patch()
 
     from sglang.srt.managers.scheduler import run_scheduler_process
 
     return run_scheduler_process(*args, **kwargs)
+
+
+def _run_scheduler_with_memory_history(*args, scheduler_entrypoint=None, **kwargs):
+    """Record allocator memory history around any scheduler entrypoint.
+
+    A standalone layer (chained with ``functools.partial`` exactly like the
+    model-loading-timeout and shard-p2p wrappers) so recording also wraps the
+    reference-scheduler entry (``RELAX_REPLAY_REFERENCES``), which replaces
+    ``run_scheduler_process_func`` outright and previously skipped recording
+    silently. ``RELAX_PROFILE_RANKS`` limits recording to the schedulers on the
+    listed physical cards, mirroring the training side's rank filter.
+    """
+    recorder = None
+    if Envs.RELAX_SGLANG_RECORD_MEMORY_HISTORY:
+        from sglang.srt.managers.scheduler import run_scheduler_process
+
+        from relax.backends.sglang.memory_snapshot import (
+            SGLangMemoryHistory,
+            install_crash_dump_on_scheduler_class,
+            scheduler_card_selected,
+        )
+
+        gpu_id = _extract_scheduler_gpu_id(run_scheduler_process, args, kwargs)
+        if gpu_id is None or scheduler_card_selected(gpu_id):
+            recorder = SGLangMemoryHistory.from_env()
+            recorder.start()
+            # sglang's run_scheduler_process swallows scheduler crashes
+            # (except Exception -> SIGQUIT, no re-raise), so the outer handler
+            # below would never fire on them; the class patch dumps while the
+            # exception is still unwinding.
+            install_crash_dump_on_scheduler_class(recorder)
+
+    if scheduler_entrypoint is None:
+        from sglang.srt.managers.scheduler import run_scheduler_process
+
+        scheduler_entrypoint = run_scheduler_process
+    try:
+        return scheduler_entrypoint(*args, **kwargs)
+    except BaseException:
+        if recorder is not None:
+            # NPU has no C-level OOM observer: land the dump while the
+            # exception is still unwinding and the scheduler process is alive.
+            recorder.dump_on_error()
+        raise
 
 
 def _run_scheduler_with_model_loading_timeout(
@@ -384,7 +485,19 @@ def _run_scheduler_with_shard_p2p(
 
 
 def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, reference_publication: bool = False):
-    """Launch the server with the capture hooks configured by its engine."""
+    """Launch the server with the capture hooks configured by its engine.
+
+    Each hook is gated by its own env flag so any combination is valid:
+
+    - scheduler subprocess: routing-replay (``RELAX_OPTIMIZE_ROUTING_REPLAY=1``)
+      hooks ``run_scheduler_process`` via ``_patched_run_scheduler_process``,
+      and memory history (``RELAX_SGLANG_RECORD_MEMORY_HISTORY=1``) wraps
+      whatever scheduler entry is active — the plain one, the routing-replay
+      one, or the reference-scheduler one — via
+      ``_run_scheduler_with_memory_history``;
+    - this HTTP server process: memory history exposes a dump route
+      (``POST /relax_dump_memory_snapshot``).
+    """
     from sglang.srt.entrypoints.http_server import launch_server
     from sglang.srt.utils import kill_itself_when_parent_died
 
@@ -393,6 +506,11 @@ def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, refere
     kill_itself_when_parent_died()
     if os.getppid() != parent_pid:
         return
+
+    if Envs.RELAX_SGLANG_RECORD_MEMORY_HISTORY:
+        from relax.backends.sglang.memory_snapshot import install_dump_memory_snapshot_route
+
+        install_dump_memory_snapshot_route()
 
     launch_kwargs = {}
     if reference_publication:
@@ -404,6 +522,14 @@ def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, refere
         }
     elif Envs.RELAX_OPTIMIZE_ROUTING_REPLAY:
         launch_kwargs["run_scheduler_process_func"] = _patched_run_scheduler_process
+    # Memory history is its own layer so it also wraps the reference-scheduler
+    # entry above — which replaces run_scheduler_process_func outright and
+    # previously skipped recording silently — as well as the plain entry.
+    if Envs.RELAX_SGLANG_RECORD_MEMORY_HISTORY:
+        launch_kwargs["run_scheduler_process_func"] = functools.partial(
+            _run_scheduler_with_memory_history,
+            scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
+        )
     if Envs.RELAX_MODEL_LOADING_TIMEOUT_S > 0:
         launch_kwargs["run_scheduler_process_func"] = functools.partial(
             _run_scheduler_with_model_loading_timeout,
@@ -461,13 +587,15 @@ def launch_server_process(server_args: ServerArgs, *, reference_publication: boo
     # Each SGLang patch is controlled by its own env flag and applied
     # independently (see ``_launch_server_with_patches`` and
     # ``_patched_run_scheduler_process``); any combination is valid:
-    #   - RELAX_OPTIMIZE_ROUTING_REPLAY : async D→H routing-replay patch (runtime)
-    #   - RELAX_OPD_PER_POS_TOKEN_IDS   : OPD per-position token_ids logprob;
+    #   - RELAX_OPTIMIZE_ROUTING_REPLAY        : async D→H routing-replay patch (runtime)
+    #   - RELAX_OPD_PER_POS_TOKEN_IDS          : OPD per-position token_ids logprob;
+    #   - RELAX_SGLANG_RECORD_MEMORY_HISTORY   : inference-side allocator history recording;
     optimize = Envs.RELAX_OPTIMIZE_ROUTING_REPLAY
     per_pos = Envs.RELAX_OPD_PER_POS_TOKEN_IDS
+    memory_history = Envs.RELAX_SGLANG_RECORD_MEMORY_HISTORY
     logger.info(
         "Launching SGLang server with independently-gated patches: "
-        f"routing_replay={optimize}, per_pos_token_ids={per_pos}"
+        f"routing_replay={optimize}, per_pos_token_ids={per_pos}, memory_history={memory_history}"
     )
 
     p = multiprocessing.Process(
@@ -836,6 +964,46 @@ class SGLangEngine(RayActor):
         if not self._skip_router_registration:
             self.register_to_router()
 
+    def _set_memory_history_env(self):
+        """Propagate ``--record-memory-history`` to the spawned SGLang
+        subprocesses.
+
+        Must be set before launch_server_process() spawns the child process
+        (multiprocessing start_method='spawn'), because the child inherits the
+        parent's os.environ at spawn time. The scheduler subprocesses — where
+        the model and KV cache live — start the allocator history recording
+        themselves (``_run_scheduler_with_memory_history``), and the tag scopes
+        the dump-request trigger file so co-located teacher/GenRM engines never
+        cross-trigger. Engines that never join the rollout router (GenRM,
+        teachers) clear ``record_memory_history`` instead: no dump request can
+        ever reach them, so they would only carry the recording overhead.
+        """
+        if not getattr(self.args, "record_memory_history", False):
+            return
+        # Imported lazily (and only when enabled): profile_utils pulls in
+        # http_utils/torch, which the sglang_engine_module test fixture
+        # replaces with lightweight fakes.
+        from relax.utils.profile_utils import resolve_memory_snapshot_dir
+
+        host = (self.server_host or "").strip("[]").replace(":", "-").replace(".", "-")
+        # RELAX_PROFILE_RANKS filters by the scheduler's physical card id,
+        # taken from run_scheduler_process's gpu_id parameter (base_gpu_id +
+        # pp/tp offsets) on every pinned sglang release; the base kept here is
+        # only the fallback for older layouts without a gpu_id parameter.
+        base_gpu_id = self.base_gpu_id if self.base_gpu_id is not None else get_base_gpu_id(self.args, self.rank)
+        os.environ["RELAX_SGLANG_RECORD_MEMORY_HISTORY"] = "1"
+        os.environ["RELAX_SGLANG_MEMORY_SNAPSHOT_DIR"] = resolve_memory_snapshot_dir(self.args)
+        os.environ["RELAX_SGLANG_MEMORY_SNAPSHOT_TAG"] = (
+            f"{type(self).__name__}_engine{self.rank}_{host}_{self.server_port}"
+        )
+        os.environ["RELAX_SGLANG_BASE_GPU_ID"] = str(base_gpu_id)
+        logger.info(
+            "Enable SGLang memory history recording: dir=%s, tag=%s, base_gpu_id=%s",
+            os.environ["RELAX_SGLANG_MEMORY_SNAPSHOT_DIR"],
+            os.environ["RELAX_SGLANG_MEMORY_SNAPSHOT_TAG"],
+            base_gpu_id,
+        )
+
     def _init_normal(
         self, server_args_dict, *, apply_policy_load_plan: bool = True, reference_publication: bool = False
     ):
@@ -871,6 +1039,8 @@ class SGLangEngine(RayActor):
         logger.info(f"Launch HttpServerEngineAdapter at: {self.server_host}:{self.server_port}")
         if self.args.optimize_routing_replay:
             os.environ["RELAX_OPTIMIZE_ROUTING_REPLAY"] = "1"
+
+        self._set_memory_history_env()
 
         if Envs.RELAX_OPD_PER_POS_TOKEN_IDS:
             os.environ["RELAX_FORCE_LOGPROBS_BASE64"] = "1"
@@ -2054,6 +2224,15 @@ class GenRMEngine(SGLangEngine):
         self.router_ip = ""
         self.router_port = 0
         self._skip_router_registration = True
+        # Memory-history dumps fan out through the rollout router, which the
+        # judge never joins (it stays reachable through its manager only), so
+        # recording would carry the stacks="all" overhead to the end of the
+        # job without any dump ever landing. Teachers get the same treatment
+        # in build_teacher_engine_args().
+        if getattr(self.args, "record_memory_history", False):
+            self.args = copy.copy(self.args)
+            self.args.record_memory_history = False
+            logger.info("GenRM engine skips memory history recording: dump requests only reach rollout-router engines")
 
         host = host or get_host_info()[1]
 
