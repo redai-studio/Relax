@@ -452,8 +452,19 @@ class UpdateWeightFromTensor:
                 timeout_minutes=self.args.distributed_timeout_minutes,
                 process_groups=None,
             )
+        cached_layouts = (
+            receiver_layouts
+            if not self.use_distribute and isinstance(receiver_layouts, list) and receiver_layouts
+            else None
+        )
+        if cached_layouts is None and sp2p_err is None and isinstance(sp2p_layouts, list) and sp2p_layouts:
+            cached_layouts = sp2p_layouts
         if getattr(self, "_auto_route_candidate", False) and explicit_placement and not self.use_distribute:
-            self._configure_auto_expert_routing(colocate_gpu_counts, colocate_gpu_offsets)
+            auto_layouts = self._configure_auto_expert_routing(
+                colocate_gpu_counts, colocate_gpu_offsets, receiver_layouts=cached_layouts
+            )
+            if cached_layouts is None and isinstance(auto_layouts, list) and auto_layouts:
+                cached_layouts = auto_layouts
 
         if self._route_experts and not getattr(self, "_auto_expert_routing", False):
             placement = (tuple(colocate_gpu_offsets), tuple(colocate_gpu_counts))
@@ -483,14 +494,10 @@ class UpdateWeightFromTensor:
             )
             self._expert_routing_placement = placement
 
-        direct_layouts: list[dict] | None = None
         if not getattr(self, "_use_shard_p2p", False):
-            direct_input_layouts = (
-                receiver_layouts
-                if self.actor_weight_retention_enabled
-                else (sp2p_layouts if sp2p_err is None else None)
-            )
-            direct_layouts = self._configure_direct_experts(colocate_gpu_counts, receiver_layouts=direct_input_layouts)
+            direct_layouts = self._configure_direct_experts(colocate_gpu_counts, receiver_layouts=cached_layouts)
+            if cached_layouts is None and isinstance(direct_layouts, list) and direct_layouts:
+                cached_layouts = direct_layouts
 
         # Create IPC Gloo gather groups (only on first call; partitioning is
         # fixed across reconnects).
@@ -513,17 +520,12 @@ class UpdateWeightFromTensor:
             if start <= dist.get_rank() < end:
                 self._ipc_engine = engine
 
-        reclaim_layouts = receiver_layouts
-        if reclaim_layouts is None and sp2p_err is None:
-            reclaim_layouts = sp2p_layouts
-        if reclaim_layouts is None and isinstance(direct_layouts, list):
-            reclaim_layouts = direct_layouts
         self._configure_colocate_ipc_reclaim(
             gathered_actor_node_ids,
             engine_node_ids,
             colocate_gpu_counts,
             colocate_gpu_offsets,
-            receiver_layouts=reclaim_layouts,
+            receiver_layouts=cached_layouts,
         )
 
     def _configure_colocate_ipc_reclaim(
@@ -564,7 +566,7 @@ class UpdateWeightFromTensor:
         if not ready.item():
             return
         reason = None
-        if receiver_layouts is None:
+        if not receiver_layouts:
             receiver_layouts, reason = _query_receiver_layouts(self.rollout_engines, group)
         if reason is None:
             reason = validate_colocate_ipc_completion(
@@ -692,14 +694,20 @@ class UpdateWeightFromTensor:
                 else f"retain {len(self.process_groups_for_update)} PP/EP/TP/ETP groups",
             )
 
-    def _configure_auto_expert_routing(self, gpu_counts: Sequence[int], gpu_offsets: Sequence[int]) -> None:
+    def _configure_auto_expert_routing(
+        self,
+        gpu_counts: Sequence[int],
+        gpu_offsets: Sequence[int],
+        *,
+        receiver_layouts: list[dict] | None = None,
+    ) -> list[dict] | None:
         """Negotiate BF16 routing before changing any receiver weights."""
         group = get_gloo_group()
         if self.actor_weight_retention_enabled:
             # Routed updates can resume generation before the Actor releases its GPU source.
             if dist.get_rank(group=group) == 0:
                 logger.info("Automatic BF16 expert routing disabled for retained Actor weights")
-            return
+            return None
         configure = getattr(self._hf_weight_iterator, "configure_expert_routing", None)
         ready = torch.tensor(
             [
@@ -720,8 +728,11 @@ class UpdateWeightFromTensor:
         )
         dist.all_reduce(ready, op=dist.ReduceOp.MIN, group=group)
         if not ready.item():
-            return
-        receivers, reason = _query_receiver_layouts(self.rollout_engines, group)
+            return None
+        receivers, reason = (
+            _query_receiver_layouts(self.rollout_engines, group) if not receiver_layouts else (receiver_layouts, None)
+        )
+        queried_layouts = receivers if reason is None and receivers else None
         layout = None
         try:
             if reason is not None or not receivers or len(receivers) != len(gpu_counts):
@@ -743,6 +754,7 @@ class UpdateWeightFromTensor:
             configure(None)
         if dist.get_rank(group=group) == 0:
             logger.info("Weight sync BF16 expert routing: %s", layout if agreed.item() else reason or "peer rejected")
+        return queried_layouts
 
     def _configure_direct_experts(
         self, gpu_counts: Sequence[int], *, receiver_layouts: list[dict] | None = None
@@ -773,11 +785,9 @@ class UpdateWeightFromTensor:
                 configure(None)
             return None
         receivers, reason = (
-            _query_receiver_layouts(self.rollout_engines, group)
-            if receiver_layouts is None
-            else (receiver_layouts, None)
+            _query_receiver_layouts(self.rollout_engines, group) if not receiver_layouts else (receiver_layouts, None)
         )
-        queried_layouts = receivers if reason is None else None
+        queried_layouts = receivers if reason is None and receivers else None
         layout = None
         if reason is None:
             try:

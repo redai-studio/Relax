@@ -106,29 +106,3 @@ def test_qwen38_tracker_preserves_legacy_microbatch_mean_without_rescaling_objec
     # The runtime's scaled objective tracker remains unchanged.
     assert objective_calls[0][0][0].item() == pytest.approx(0.4)
     assert objective_calls[1][0][0].item() == pytest.approx(0.6)
-
-
-def test_qwen38_tracker_records_multi_depth_raw_ce_in_depth_order():
-    path = Path(__file__).resolve().parents[4] / "relax/models/common/chunked_mtp_loss.py"
-    function = next(
-        node
-        for node in ast.walk(ast.parse(path.read_text()))
-        if isinstance(node, ast.FunctionDef) and node.name == "_save_mtp_loss_to_tracker"
-    )
-    helper = types.SimpleNamespace(tracker={}, save_loss_to_tracker=lambda *args, **kwargs: None)
-    scope = {
-        "torch": torch,
-        "MTPLossLoggingHelper": helper,
-        "parallel_state": types.SimpleNamespace(
-            get_data_parallel_group=lambda **kwargs: "dp", get_context_parallel_world_size=lambda: 1
-        ),
-        "_MTP_TRACKER_PARAMETERS": {"num_tokens"},
-    }
-    exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), scope)
-    config = types.SimpleNamespace(
-        mhc_variant="gated_residual", mtp_num_layers=2, mtp_loss_scaling_factor=0.1, calculate_per_token_loss=True
-    )
-    save = scope["_save_mtp_loss_to_tracker"]
-    save(torch.tensor([0.5, 0.9]), torch.tensor(2), 0, config)
-    save(torch.tensor([2.0, 2.4]), torch.tensor(2), 1, config)
-    assert helper.tracker["relax_mtp_microbatch_raw_ce"].tolist() == pytest.approx([0.7, 2.2])

@@ -90,6 +90,9 @@ def local_actor(sync, monkeypatch):
     monkeypatch.setattr(sync.dist, "broadcast_object_list", Mock())
 
     def gather_actor_nodes(out, local, *, group):
+        if not isinstance(local, tuple):
+            out[:] = [local] * len(out)
+            return
         _, *state = local
         out[:] = [(node, *state) for node in ["a", "a", "b", "b"]]
 
@@ -205,6 +208,36 @@ def test_colocate_ipc_reuses_direct_expert_receiver_query_within_connection(sync
     assert engine.get_expert_weight_sync_layout.remote.call_count == expected_queries
     assert updater._direct_expert_layout is None
     assert updater._colocate_ipc_reclaim is True
+    engine.update_weights_from_tensor.remote.assert_called_once_with(
+        serialized_named_tensors=["empty", "empty"],
+        load_format=NATIVE_SYNC_FENCE_LOADER,
+        flush_cache=False,
+    )
+    collect.assert_called_once_with()
+
+
+@pytest.mark.parametrize("with_direct_experts", [False, True])
+def test_colocate_ipc_recovers_after_transient_weight_retention_probe_failure(sync, local_actor, with_direct_experts):
+    updater, collect = local_actor
+    updater.actor_weight_retention_requested = True
+    updater.actor_weight_retention_fallback_reason = None
+    updater.args.use_direct_gpu_weight_sync = True
+    if with_direct_experts:
+        updater._hf_weight_iterator = SimpleNamespace(
+            param_filter=WeightSyncFilter(updater.args, []),
+            get_hf_weight_chunks=lambda _: iter([[("weight", object())]]),
+            configure_direct_experts=Mock(return_value=False),
+            _bf16_expert_buckets=True,
+        )
+    engine = _engine()
+    # Retention probe fails transiently and returns []; later negotiation must not treat [] as a valid layout.
+    engine.get_expert_weight_sync_layout.remote.side_effect = [RuntimeError("transient"), _receiver()]
+
+    updater.connect_rollout_engines([engine], None, [2], [0])
+    updater.update_weights()
+    assert not updater.actor_weight_retention_enabled
+    assert updater._colocate_ipc_reclaim is True
+    assert engine.get_expert_weight_sync_layout.remote.call_count == 2
     engine.update_weights_from_tensor.remote.assert_called_once_with(
         serialized_named_tensors=["empty", "empty"],
         load_format=NATIVE_SYNC_FENCE_LOADER,
