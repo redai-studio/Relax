@@ -524,3 +524,43 @@ def test_genrm_recovery_cannot_reopen_admission_during_shutdown():
         task.result(timeout=3)
     assert pool.describe()["current_replicas"] == 1
     assert backend.retired and backend.fenced
+
+
+@pytest.mark.parametrize("phase", ["before_shrink", "noop_shrink", "during_expand", "after_expand"])
+def test_recovery_cannot_exceed_absolute_replica_target(phase):
+    pool = GenRMElasticPool(1, {0: BASELINE})
+    _, initial = pool.reserve("out", 2, 30)
+    backend = Backend()
+    backend.recover_elastic = lambda ids, deadline: True
+
+    def start(replica, deadline):
+        replica.pool, replica.endpoint = backend, EXTRA
+
+    pool.execute(initial, start)
+    pool.admit("first")
+    assert pool.admit("lost") == EXTRA
+    pool.finish("first")
+    if phase == "before_shrink":
+        _, shrink = pool.reserve("in", 1, 30)
+    pool.finish("lost", uncertain=True)
+
+    if phase == "noop_shrink":
+        assert pool.reserve("in", 1, 30)[0]["status"] == "NOOP"
+    if phase in {"before_shrink", "noop_shrink"}:
+        if phase == "before_shrink":
+            pool.execute(shrink, prepare)
+        pool.retry_cleanup()
+        assert pool.describe()["current_replicas"] == 1 and backend.retired
+        return
+
+    def replace(replica, deadline):
+        if phase == "during_expand":
+            pool.retry_cleanup()
+        replica.pool, replica.endpoint = Backend(), ("judge-c", 17000)
+
+    _, expansion = pool.reserve("out", 2, 30)
+    pool.execute(expansion, replace)
+    pool.retry_cleanup()
+    assert pool.describe()["current_replicas"] == 2
+    assert pool.status("out", expansion)["status"] == "ACTIVE"
+    assert pool.describe()["draining_replicas"] == 0

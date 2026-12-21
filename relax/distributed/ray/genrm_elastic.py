@@ -118,6 +118,7 @@ class GenRMElasticPool:
         self._interrupted: set[str] = set()
         self._cursor = 0
         self._next_rank = baseline_count
+        self._recovery_limit = baseline_count
         self._operations: dict[str, ScaleOperation] = {}
         self._active: ScaleOperation | None = None
         self._closed = False
@@ -278,6 +279,9 @@ class GenRMElasticPool:
             count = self._baseline_count + len(self._extra)
             target_met = target > 0 and (count >= target if direction == "out" else count <= target)
             if target_met and not dry_run:
+                if direction == "in":
+                    # Quarantined replicas are invisible to the live count.
+                    self._recovery_limit = min(self._recovery_limit, target)
                 return {
                     "status": "NOOP",
                     "request_id": None,
@@ -396,7 +400,7 @@ class GenRMElasticPool:
         bring_up: Callable[[ElasticReplica, float], None],
     ) -> None:
         with self._condition:
-            count = operation.target - self._baseline_count - len(self._extra)
+            count = max(0, operation.target - self._baseline_count - len(self._extra))
             request.num_replicas = count
             ranks = range(self._next_rank, self._next_rank + count)
             self._next_rank += count
@@ -441,18 +445,25 @@ class GenRMElasticPool:
             if cancelling or self._closed or (rejected and not self._keep_partial):
                 rejected.extend(ready)
                 ready.clear()
+            # A recovery can finish while allocation polls for free GPUs.
+            # Prefer the restored replica to a redundant new one.
+            capacity = max(0, operation.target - self._baseline_count - len(self._extra))
+            rejected.extend(ready[capacity:])
+            ready = ready[:capacity]
             self._retiring.update((replica.rank, replica) for replica in rejected)
             if cancelling:
                 operation.cancel_cleanup = {replica.rank for replica in rejected}
             else:
                 # Publish and mark terminal while holding the same lock as cancel.
+                if ready:
+                    self._recovery_limit = operation.target
                 self._extra.update((replica.rank, replica) for replica in ready)
                 request.engine_ids = [f"engine_{replica.rank}" for replica in ready]
                 request.failure_categories = scale_utils._scale_out_failure_categories(failures)
                 error = scale_utils._aggregate_scale_out_reasons(failures)
                 if self._closed:
                     status, error = ScaleOutStatus.FAILED, "GenRM is shutting down"
-                elif self._baseline_count + len(self._extra) == operation.target:
+                elif self._baseline_count + len(self._extra) >= operation.target:
                     status = ScaleOutStatus.ACTIVE
                 elif ready:
                     status = ScaleOutStatus.PARTIAL
@@ -475,11 +486,14 @@ class GenRMElasticPool:
         with self._condition:
             # URL targets stay tied to their original replica IDs even if a port
             # is reused. A numerical target uses the current live count.
+            if request.num_replicas:
+                self._recovery_limit = operation.target
             ranks = self._select_scale_in(operation.target, ()) if request.num_replicas else operation.selected
             selected = {}
             for rank in ranks:
                 replica = self._extra.pop(rank, None) or self._retiring.get(rank)
                 if replica is not None:
+                    replica.uncertain_ids.clear()
                     selected[rank] = self._retiring[rank] = replica
             request.selected_engines = [f"engine_{rank}" for rank in ranks]
             if request.force:
@@ -547,11 +561,19 @@ class GenRMElasticPool:
             occupied = set(self._leases.values())
             return any(replica.force or rank not in occupied for rank, replica in self._retiring.items())
 
+    def _can_restore(self, replica: ElasticReplica) -> bool:
+        # Called under the routing lock, before and after the backend RPC.
+        if self._closed or replica.force or self._retiring.get(replica.rank) is not replica:
+            return False
+        if self._active is not None and self._active.direction == "in" and replica.rank in self._active.selected:
+            return False
+        return self._baseline_count + len(self._extra) < self._recovery_limit
+
     def _recover(self, replica: ElasticReplica, deadline: float) -> bool:
         # The scale lane serializes lifecycle work. Routing and shutdown may
         # still run concurrently, so never hold the routing lock across RPCs.
         with self._condition:
-            if self._closed or replica.force or not replica.uncertain_ids:
+            if not replica.uncertain_ids or not self._can_restore(replica):
                 return False
             request_ids = sorted(replica.uncertain_ids)
             replica.uncertain_ids.clear()
@@ -561,12 +583,7 @@ class GenRMElasticPool:
         except Exception:
             logger.warning("GenRM recovery failed rank=%s", replica.rank, exc_info=True)
         with self._condition:
-            if (
-                recovered is True
-                and not self._closed
-                and not replica.force
-                and self._retiring.get(replica.rank) is replica
-            ):
+            if recovered is True and self._can_restore(replica):
                 replica.needs_fence = False
                 self._extra[replica.rank] = self._retiring.pop(replica.rank)
                 logger.info(
