@@ -590,6 +590,17 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 "Each TP rank processes a chunk of images, then all-reduce gathers the full embedding.",
             )
             parser.add_argument(
+                "--adaptive-activation-offload",
+                action="store_true",
+                help="Profile three PP1 steps and offload selected decoder segments.",
+            )
+            parser.add_argument(
+                "--activation-gpu-pool-gib",
+                type=float,
+                default=10,
+                help="Shared GPU activation arena per rank in GiB for adaptive offload.",
+            )
+            parser.add_argument(
                 "--checkpoint-offload-mib",
                 type=int,
                 default=0,
@@ -5181,6 +5192,16 @@ def relax_validate_args(args):
     # Custom YAML is applied late and may override any checkpoint or MTP option, so
     # validate these modes only after those overrides settle.
     validate_save_lora_only_args(args)
+    if getattr(args, "adaptive_activation_offload", False):
+        if not math.isfinite(args.activation_gpu_pool_gib) or args.activation_gpu_pool_gib < 2:
+            raise ValueError("--activation-gpu-pool-gib must be finite and at least 2 GiB")
+        if (
+            args.pipeline_model_parallel_size != 1
+            or args.recompute_method != "uniform"
+            or args.recompute_num_layers != 1
+        ):
+            raise ValueError("Adaptive offload requires PP1 and uniform one-layer checkpoints")
+        args.checkpoint_offload_mib = args.checkpoint_offload_mib or 65536
     if getattr(args, "checkpoint_offload_mib", 0):
         if args.checkpoint_offload_mib < 0:
             raise ValueError("--checkpoint-offload-mib must be nonnegative")

@@ -2328,6 +2328,10 @@ class MegatronTrainRayActor(TrainRayActor):
                             close()
 
             self.prof.step(rollout_id=rollout_id)
+            if getattr(self.args, "adaptive_activation_offload", False) and rollout_id + 1 == self.args.num_rollout:
+                from relax.backends.megatron.adaptive_probe import restore_gc
+
+                restore_gc()
 
         train_dump_utils.save_debug_train_data(
             self.args, rollout_id=rollout_id, rollout_data=rollout_data, tokenizer=self.tokenizer
@@ -2761,6 +2765,10 @@ class MegatronTrainRayActor(TrainRayActor):
                 )
 
             self.prof.step(rollout_id=rollout_id)
+            if getattr(self.args, "adaptive_activation_offload", False) and rollout_id + 1 == self.args.num_rollout:
+                from relax.backends.megatron.adaptive_probe import restore_gc
+
+                restore_gc()
 
         train_dump_utils.save_debug_train_data(
             self.args, rollout_id=rollout_id, rollout_data=rollout_data, tokenizer=self.tokenizer
@@ -2833,6 +2841,10 @@ class MegatronTrainRayActor(TrainRayActor):
                     self.num_microbatches,
                 )
             self.prof.step(rollout_id=rollout_id)
+            if getattr(self.args, "adaptive_activation_offload", False) and rollout_id + 1 == self.args.num_rollout:
+                from relax.backends.megatron.adaptive_probe import restore_gc
+
+                restore_gc()
             # [perf] Time actor spent waiting for TQ data (starvation).
             # Unlike tgd_fetch (per-RPC duration), this is the full wait window per mb.
             _stream_iters = [it for it in self.data_iterator if isinstance(it, StreamingTQIterator)]

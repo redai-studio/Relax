@@ -110,7 +110,7 @@ class _Arena:
 
 
 class _Slab:
-    __slots__ = ("host", "gpu", "events", "consumers", "__weakref__")
+    __slots__ = ("__weakref__", "consumers", "events", "gpu", "host", "slot_offset")
 
     def __init__(self, host: Tensor) -> None:
         self.host = host
@@ -120,7 +120,7 @@ class _Slab:
 
 
 class _Saved:
-    __slots__ = ("source", "version", "shape", "stride", "span", "offset", "slab", "group")
+    __slots__ = ("group", "offset", "shape", "slab", "source", "span", "stride", "version")
 
     def __init__(self, tensor: Tensor) -> None:
         self.source = tensor.detach()
@@ -147,11 +147,14 @@ class _Saved:
         if key not in slab.consumers:
             stream = torch.cuda.Stream(stream_id=key[0], device_index=key[1], device_type=key[2])
             if key not in group.consumers:
+                end = group.probe.begin(group.sample, "wait", stream) if group.sample is not None else None
                 stream.wait_event(group.ready)
+                if end is not None:
+                    end.record(stream)
                 group.consumers.add(key)
             gpu.record_stream(stream)
             slab.consumers.add(key)
-        return gpu.as_strided(self.shape, self.stride, self.offset)
+        return gpu.as_strided(self.shape, self.stride, gpu.storage_offset() + self.offset)
 
 
 def _unpack(saved: Any) -> Tensor:
@@ -172,6 +175,9 @@ def _backend_owned(tensor: Tensor) -> bool:
 class _Group:
     def __init__(self, manager: CheckpointActivationOffload) -> None:
         self.manager = manager
+        self.probe = getattr(manager, "probe", None)
+        self.sample = self.probe.current if self.probe is not None and self.probe.active else None
+        self.timing = None
         self.pending: dict[tuple, _Saved] = {}
         self.originals: list[tuple[int, weakref.ReferenceType[Tensor]]] = []
         self.excluded: set[int] = set()
@@ -211,22 +217,28 @@ class _Group:
         self.producers.add(torch._C._cuda_getCurrentStream(self.manager.device_index))
         return saved
 
-    def flush(self) -> None:
+    def flush(self, *, measure_only: bool = False) -> int | None:
         if not self.pending:
-            return
+            return 0 if measure_only else None
         manager = self.manager
-        manager.arena.collect()
-        compute = torch.cuda.current_stream(manager.device)
-        cur_id = compute.stream_id
-        for stream_id, device_index, device_type in self.producers:
-            if stream_id != cur_id:
-                producer = torch.cuda.Stream(stream_id=stream_id, device_index=device_index, device_type=device_type)
-                compute.wait_stream(producer)
+        if not measure_only:
+            manager.arena.collect()
+            compute = torch.cuda.current_stream(manager.device)
+            cur_id = compute.stream_id
+            for stream_id, device_index, device_type in self.producers:
+                if stream_id != cur_id:
+                    producer = torch.cuda.Stream(
+                        stream_id=stream_id, device_index=device_index, device_type=device_type
+                    )
+                    compute.wait_stream(producer)
         for storage, ref in self.originals:
             original = ref()
             if original is not None and _backend_owned(original):
                 self.excluded.add(storage)
         batches: dict[torch.dtype, list[_Saved]] = {}
+        adaptive = measure_only or (hasattr(self, "slot") and getattr(manager, "s1", None) is not None)
+        ranges = {}
+        aliases = []
         for key, saved in self.pending.items():
             t = saved.source
             if (
@@ -236,10 +248,31 @@ class _Group:
                 or t.storage_offset() + saved.span > t.untyped_storage().nbytes() // t.element_size()
             ):
                 continue
+            if adaptive and t.is_contiguous():
+                # Contiguous reshapes can share the snapshot, but each consumer keeps its own view and version.
+                region = (key[0], key[1], t.dtype, saved.span, saved.version)
+                owner = ranges.setdefault(region, saved)
+                if owner is not saved:
+                    aliases.append((saved, owner))
+                    continue
             batches.setdefault(t.dtype, []).append(saved)
         self.originals.clear()
         self.pending.clear()
         self.producers.clear()
+        if measure_only or hasattr(self, "slot"):
+            upper = sum(t.span * t.source.element_size() + _ALIGNMENT for ts in batches.values() for t in ts)
+            upper += len(batches) * _ALIGNMENT
+            if measure_only:
+                return upper
+            if getattr(manager, "s1", None) is not None:
+                if not batches or (not self.resident and not any(n >= upper for _, n in manager.arena.free)):
+                    return
+                if not self.slot.allocate(upper):
+                    # The forward already ran. Preserve the original saves and demote next step.
+                    return
+            else:
+                self.slot.allocate(upper)
+            self.slot_used = 0
         submitted = []
         try:
             for dtype, tickets in batches.items():
@@ -248,9 +281,17 @@ class _Group:
                     submitted.append(slab)
         finally:
             if submitted:
+                if self.timing is not None:
+                    self.timing.record(manager.d2h)
                 self.written = manager.d2h.record_event()
                 for slab in submitted:
                     slab.events.append(self.written)
+
+        for view, owner in aliases:
+            if owner.slab is not None:
+                view.offset, view.slab, view.group = owner.offset, owner.slab, self
+                manager.stats["alias_bytes"] += view.span * view.source.element_size()
+                view.source.data = manager.empty.view(view.source.dtype)
 
     def _offload(self, dtype: torch.dtype, tickets: list[_Saved], compute: torch.cuda.Stream) -> _Slab | None:
         # Pack a private snapshot. Preserve every source view's alignment and physical strides.
@@ -266,28 +307,62 @@ class _Group:
             count = saved.offset + saved.span
             t.record_stream(compute)
             parts.append(t.as_strided((saved.span,), (1,)))
-        slab = manager.arena.acquire(count, dtype)
+        resident = getattr(self, "resident", False)
+        slab = _Slab(manager.empty.view(dtype)) if resident else manager.arena.acquire(count, dtype)
         if slab is None:
+            if hasattr(self, "slot"):
+                raise RuntimeError("QSA pinned pool exhausted")
             manager.stats["budget_kept_bytes"] += count * dtype.itemsize
             return None
-        snapshot = torch.cat(parts)
-        stream = manager.d2h
-        stream.wait_stream(compute)
-        with torch.cuda.stream(stream):
-            try:
-                snapshot.record_stream(stream)
-                slab.host.copy_(snapshot, non_blocking=True)
-            except BaseException:
-                slab.events.append(stream.record_event())
-                raise
-        manager.stats["d2h_bytes"] += slab.host.nbytes
+        if hasattr(self, "slot"):
+            slab.slot_offset = self.slot_used
+            self.slot_used += ((count * dtype.itemsize + _ALIGNMENT - 1) // _ALIGNMENT) * _ALIGNMENT
+            snapshot = self.slot.view(slab.slot_offset, count, dtype)
+            torch.cat(parts, out=snapshot)
+        else:
+            snapshot = torch.cat(parts)
+        if resident:
+            slab.gpu = snapshot
+        elif hasattr(self, "staged"):
+            # Only the compact snapshot in the bounded lease survives until submission.
+            self.staged.append((slab, snapshot))
+        else:
+            stream = manager.d2h
+            stream.wait_stream(compute)
+            with torch.cuda.stream(stream):
+                try:
+                    if self.sample is not None and self.timing is None and getattr(self.probe, "policy", None) is None:
+                        self.timing = self.probe.begin(self.sample, "d2h", stream)
+                    snapshot.record_stream(stream)
+                    slab.host.copy_(snapshot, non_blocking=True)
+                except BaseException:
+                    slab.events.append(stream.record_event())
+                    raise
+            manager.stats["d2h_bytes"] += slab.host.nbytes
         self.slabs.append(weakref.ref(slab))
         for saved in tickets:
             saved.slab = slab
             saved.group = self
             # Keep the original version counter without retaining its CUDA storage.
             saved.source.data = manager.empty.view(dtype)
-        return slab
+        return None if resident or hasattr(self, "staged") else slab
+
+    def submit_staged(self) -> None:
+        stream = self.manager.d2h
+        stream.wait_event(self.packed)
+        stream.wait_stream(torch.cuda.current_stream(self.manager.device))
+        with torch.cuda.stream(stream):
+            try:
+                for slab, snapshot in self.staged:
+                    snapshot.record_stream(stream)
+                    slab.host.copy_(snapshot, non_blocking=True)
+                    self.manager.stats["d2h_bytes"] += slab.host.nbytes
+            finally:
+                self.written = stream.record_event()
+                for slab, _ in self.staged:
+                    slab.events.append(self.written)
+                self.slot.written(self.written)
+                self.staged.clear()
 
     def reload(self) -> None:
         with self.reload_lock:
@@ -296,23 +371,36 @@ class _Group:
             stream = self.manager.h2d
             slabs = [slab for ref in self.slabs if (slab := ref()) is not None]
             with torch.cuda.stream(stream):
+                if hasattr(self, "slot"):
+                    self.slot.acquire(stream)
+                    self.slot.busy = True
                 stream.wait_event(self.written)
+                end = None
+                if self.sample is not None and getattr(self.probe, "policy", None) is None:
+                    end = self.probe.begin(self.sample, "h2d", stream)
                 try:
                     for slab in slabs:
                         if slab.gpu is None:
                             # This contiguous slab is entirely overwritten before any consumer can see it.
                             host = slab.host
-                            storage = torch.UntypedStorage(host.nbytes, device=self.manager.device)
-                            dst = torch.empty(0, dtype=host.dtype, device=self.manager.device)
-                            dst.set_(storage, 0, host.shape, host.stride())
+                            if hasattr(self, "slot"):
+                                dst = self.slot.view(slab.slot_offset, host.numel(), host.dtype)
+                            else:
+                                storage = torch.UntypedStorage(host.nbytes, device=self.manager.device)
+                                dst = torch.empty(0, dtype=host.dtype, device=self.manager.device)
+                                dst.set_(storage, 0, host.shape, host.stride())
                             slab.gpu = dst.copy_(host, non_blocking=True)
                             self.manager.stats["h2d_bytes"] += slab.host.nbytes
                 finally:
                     # Protect every pinned lease even if only part of the group was submitted.
+                    if end is not None:
+                        end.record(stream)
                     done = stream.record_event()
                     for slab in slabs:
                         slab.events[:] = [done]
                 self.ready = done
+                if hasattr(self, "slot"):
+                    weakref.finalize(self, self.slot.release, self.consumers, done)
 
 
 class _Capture:
@@ -403,8 +491,14 @@ class CheckpointActivationOffload:
     def _enter_layer(self, module: nn.Module, inputs: tuple) -> None:
         if (capture := self.capture.get()) is not None:
             capture.advance()
+        elif (probe := getattr(self, "probe", None)) is not None and probe.active and torch.is_grad_enabled():
+            probe.replay[id(module)] = probe.begin(probe.index[id(module)], "replay")
 
     def _leave_layer(self, module: nn.Module, inputs: tuple, output: Any) -> None:
+        if (probe := getattr(self, "probe", None)) is not None and probe.active:
+            replay_end = probe.replay.pop(id(module), None)
+            if replay_end is not None:
+                replay_end.record()
         if (capture := self.capture.get()) is not None:
             previous = capture.last
             group = capture.group

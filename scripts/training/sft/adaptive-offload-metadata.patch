@@ -1,0 +1,59 @@
+--- a/megatron/core/transformer/moe/token_dispatcher.py
++++ b/megatron/core/transformer/moe/token_dispatcher.py
+@@ -1717,12 +1717,13 @@
+         )
+
+         mask = indices != -1
+-        valid_indices = indices[mask]
+-        row_indices = torch.arange(batch_size, device=indices.device).repeat_interleave(
+-            mask.sum(dim=1)
+-        )
++        from relax.backends.megatron.sm_metadata import selected_offsets
++
++        offsets = selected_offsets(mask, "deepep")
++        valid_indices = indices.reshape(-1).index_select(0, offsets)
++        row_indices = offsets // indices.shape[1]
+         multihot_routing_map[row_indices, valid_indices] = 1
+-        multihot_probs[row_indices, valid_indices] = probs[mask]
++        multihot_probs[row_indices, valid_indices] = probs.reshape(-1).index_select(0, offsets)
+         return multihot_routing_map.bool(), multihot_probs
+
+     def get_number_of_tokens_per_expert(self) -> torch.Tensor:
+--- a/megatron/core/transformer/experimental_attention_variant/qsa.py
++++ b/megatron/core/transformer/experimental_attention_variant/qsa.py
+@@ -216,8 +216,10 @@
+         doc = torch.searchsorted(starts, arange, right=True) - 1
+         doc = doc.clamp_min(0)
+         positions = arange - starts[doc]
++        from relax.backends.megatron.sm_metadata import read_int
++
+         max_doc_len = (
+-            int((cu[1:] - cu[:-1]).max().item())
++            read_int((cu[1:] - cu[:-1]).max(), "max_doc_len")
+             if stage2_max_doc_len is None
+             else stage2_max_doc_len
+         )
+@@ -355,7 +357,9 @@
+             block_valid [n_docs, n_blocks_max])``. Only complete blocks are valid.
+         """
+         R = self.compress_ratio
+-        n_docs = int(doc_ids.max().item()) + 1
++        from relax.backends.megatron.sm_metadata import read_int, selected_offsets
++
++        n_docs = read_int(doc_ids.max(), "n_docs") + 1
+         n_blocks_max = max_doc_len // R
+         D = raw_keys.shape[-1]
+         block_of_token = positions.long() // R
+@@ -367,9 +371,10 @@
+         block_valid = torch.arange(n_blocks_max, device=raw_keys.device).unsqueeze(
+             0
+         ) < blocks_per_doc.unsqueeze(1)
+-        flat_index = (doc_ids.long() * n_blocks_max + block_of_token)[in_block]
++        offsets = selected_offsets(in_block, "pool")
++        flat_index = (doc_ids.long() * n_blocks_max + block_of_token).index_select(0, offsets)
+         pooled = torch.zeros(n_docs * n_blocks_max, D, dtype=torch.float32, device=raw_keys.device)
+-        pooled.index_add_(0, flat_index, raw_keys[in_block].float())
++        pooled.index_add_(0, flat_index, raw_keys.index_select(0, offsets).float())
+         pooled = (pooled / R).to(raw_keys.dtype).view(n_docs, n_blocks_max, D)
+         pooled = pooled * block_valid.unsqueeze(-1).to(pooled.dtype)
+         block_positions = (

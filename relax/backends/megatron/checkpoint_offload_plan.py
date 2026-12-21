@@ -89,6 +89,8 @@ class CheckpointOffloadPlan:
         return ``(result, next_previous)``."""
         if not (block.training and torch.is_grad_enabled()):
             return native(), previous
+        if hasattr(self.manager, "s1"):
+            return self.manager.s1.run(start, forward, inputs, previous, native)
         if start < self.layer_limit:
             return self.run(start, forward, inputs, previous)
         from megatron.core.transformer.moe.moe_utils import checkpoint_sorted_topk
@@ -198,10 +200,20 @@ def install(
 
     if len(model) != 1:
         raise ValueError("Saved-activation offload requires one local model chunk")
+    if getattr(args, "adaptive_activation_offload", False):
+        from relax.backends.megatron.adaptive_probe import align_full_gc, record_gc
+
+        record_gc(rollout_id)
+        align_full_gc(rollout_id)
     chunk = model[0]
     existing = getattr(chunk, _ATTR, None)
     if existing is not None:
         existing.manager.refresh(chunk)
+        if hasattr(existing.manager, "s1"):
+            scheduler = existing.manager.s1
+            scheduler.advance(scheduler.step + 1)
+            existing.layer_limit = len(scheduler.selected)
+            return
         existing.synchronize()
         return
     decoder = _decoder(chunk)
@@ -211,12 +223,20 @@ def install(
     manager = CheckpointActivationOffload(
         chunk, capacity_bytes=args.checkpoint_offload_mib << 20, layers=decoder.layers
     )
+    if getattr(args, "adaptive_activation_offload", False):
+        from relax.backends.megatron.adaptive_probe import warm_first_gdn
+        from relax.backends.megatron.s45_runtime import Fine
+
+        warm_first_gdn(layers)
+        manager.s1 = Fine(manager, layers, int(args.activation_gpu_pool_gib * (1 << 30)))
     _keep_mtp_resident(chunk)
     mixers = _recompute_hyper_connection_mix(layers)
     from relax.backends.megatron.checkpoint_metadata_transfer import install as install_metadata_transfer
 
     meta_direct = install_metadata_transfer(device=manager.device, model=chunk)
     plan = CheckpointOffloadPlan(manager, cfg, len(layers))
+    if hasattr(manager, "s1"):
+        plan.layer_limit = len(layers)
     setattr(decoder, _ATTR, plan)
     setattr(chunk, _ATTR, plan)
     logger.info(
