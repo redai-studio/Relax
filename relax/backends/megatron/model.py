@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import dataclasses
+import inspect
 import itertools
 import json
 import math
@@ -598,6 +599,21 @@ def _validate_vit_lr_trainable_params(args: Namespace, model: list[DDP]) -> None
         raise RuntimeError("--vit-lr did not match any trainable vision-encoder parameters in the distributed model.")
 
 
+def _validate_chunked_mtp_lora_head(args: Namespace, model: Sequence[torch.nn.Module]) -> None:
+    """Reject LoRA-wrapped sequence-parallel heads when chunked MTP is
+    active."""
+    if not args.enable_mtp_training:
+        return
+    from relax.models.common.chunked_mtp_loss import should_chunk_mtp_loss
+
+    for chunk in model:
+        if not should_chunk_mtp_loss(get_model_config(chunk), args=args):
+            continue
+        head = _find_lm_output_layer(chunk)
+        if getattr(getattr(head, "to_wrap", None), "sequence_parallel", False):
+            raise ValueError("Chunked MTP with sequence parallelism requires an output head without LoRA")
+
+
 def _configure_chunked_head_grad_sync(args: Namespace, model: Sequence[DDP]) -> None:
     """Install the chunked head's completion policy after DDP builds
     buckets."""
@@ -697,11 +713,7 @@ def setup_model_and_optimizer(
         )
     synchronize_unsplit_forward(args)
     finalize_lora_models([_unwrap_module(chunk) for chunk in model], args)
-    if args.enable_mtp_training and args.sft_chunked_logits:
-        for chunk in model:
-            head = _find_lm_output_layer(chunk)
-            if getattr(getattr(head, "to_wrap", None), "sequence_parallel", False):
-                raise ValueError("Chunked MTP with sequence parallelism requires an output head without LoRA")
+    _validate_chunked_mtp_lora_head(args, model)
     validate_mtp_only_trainable_params(args, model)
     if role == "actor" or args.loss_type == "sft":
         _configure_chunked_head_grad_sync(args, model)
@@ -1034,6 +1046,38 @@ def _unwrap_module(module: torch.nn.Module) -> torch.nn.Module:
     return module
 
 
+def _supports_fp32_output(model: Any) -> bool:
+    """Return True when the active wrapper stack or model accepts
+    ``fp32_output``."""
+    seen: set[int] = set()
+    current = model
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        target = getattr(current, "forward", current)
+        try:
+            params = inspect.signature(target).parameters
+        except (TypeError, ValueError):
+            return False
+        if "fp32_output" in params:
+            return True
+        if not any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()):
+            return False
+        next_module = getattr(current, "module", None)
+        if callable(next_module):
+            current = next_module
+            continue
+        next_module = getattr(current, "_orig_mod", None)
+        if callable(next_module):
+            current = next_module
+            continue
+        language_model = getattr(current, "language_model", None)
+        if callable(language_model):
+            current = language_model
+            continue
+        return False
+    return False
+
+
 def has_conditional_branch_sync(model_chunks: Sequence[DDP]) -> bool:
     """Return whether any model chunk installed a conditional branch sync
     adapter."""
@@ -1295,7 +1339,7 @@ def forward_only(
             forward_kwargs["padding_mask"] = batch["padding_mask"]
         response_head = f is get_log_probs_and_entropy and _use_score_centering_response_head(args)
         score = f
-        if f is get_log_probs_and_entropy and use_response_only_fp32_logits(args):
+        if f is get_log_probs_and_entropy and use_response_only_fp32_logits(args) and _supports_fp32_output(model):
             forward_kwargs["fp32_output"] = False
         if response_head:
             if args.bf16 or args.fp16:
@@ -1729,7 +1773,7 @@ def train_one_step(
                 forward_kwargs.update(mm_inputs)
 
             # These paths cast response logits after the full model forward.
-            if response_only_fp32 or (
+            if (response_only_fp32 and _supports_fp32_output(model)) or (
                 args.loss_type == "policy_loss"
                 and args.advantage_estimator == "score_centering"
                 and (args.bf16 or args.fp16)

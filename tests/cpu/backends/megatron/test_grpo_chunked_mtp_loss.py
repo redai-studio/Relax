@@ -44,7 +44,11 @@ def test_chunked_mtp_head_matches_full_projection(monkeypatch, recompute, dtype,
     def token_ce(labels, logits):
         return F.cross_entropy(logits[:, 0].float(), labels[0], reduction="none").unsqueeze(0)
 
+    acceptance_calls = 0
+
     def acceptance(logits, labels, mask, head, gather_output, tp_group):
+        nonlocal acceptance_calls
+        acceptance_calls += 1
         assert tp_group is group
         matches = (logits[:, 0].argmax(-1) == labels[0]) & mask[0]
         return matches.sum(), mask.sum()
@@ -86,9 +90,11 @@ def test_chunked_mtp_head_matches_full_projection(monkeypatch, recompute, dtype,
     if recompute:
         assert all(11 not in shape for shape in saved_shapes), "No vocabulary-sized activations should survive forward"
         assert len(head.projected_rows) == 2 * forward_projections
+        assert acceptance_calls == forward_projections
         assert head.weight.grad is None
     else:
         assert len(head.projected_rows) == forward_projections
+        assert acceptance_calls == forward_projections
         # The reduction of weight gradients can sum in a different order.
         torch.testing.assert_close(head.weight.grad, reference_weight.grad)
 
@@ -191,3 +197,58 @@ def test_grpo_chunked_gate_requires_opt_in_and_detached_native_head(monkeypatch)
     assert not gate()
     args.mtp_detach_paths = None
     assert not gate()
+
+
+def test_process_mtp_loss_records_multi_depth_gated_residual_ce_in_order(monkeypatch):
+    mtp = pytest.importorskip("relax.models.common.chunked_mtp_loss", exc_type=ImportError)
+    global_vars = pytest.importorskip("megatron.training.global_vars", exc_type=ImportError)
+    args = SimpleNamespace(
+        loss_type="policy_loss",
+        advantage_estimator="grpo",
+        task_type="causal_lm",
+        enable_mtp_training=True,
+        sft_chunked_logits=False,
+        sft_logits_chunk_size=2,
+        mtp_detach_paths=["lm-head"],
+    )
+    config = SimpleNamespace(
+        mhc_variant="gated_residual",
+        mtp_num_layers=2,
+        mtp_loss_scaling_factor=0.2,
+        calculate_per_token_loss=False,
+        mtp_detach_lm_head=True,
+    )
+    monkeypatch.setattr(global_vars, "get_args", lambda: args)
+    monkeypatch.setenv("RELAX_GRPO_CHUNKED_MTP_LOSS", "1")
+    monkeypatch.setattr(mtp, "ce_implementation", lambda _: "native")
+    monkeypatch.setattr(mtp, "_COMPUTE_MTP_ACCEPTANCE_COUNTS", None)
+    monkeypatch.setattr(mtp.MTPLossAutoScaler, "apply", lambda hidden, _loss: hidden)
+    monkeypatch.setattr(mtp.parallel_state, "get_context_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(mtp.parallel_state, "get_data_parallel_group", lambda **_kw: "dp")
+    monkeypatch.setattr(mtp.MTPLossLoggingHelper, "tracker", {})
+    monkeypatch.setattr(mtp.MTPLossLoggingHelper, "save_loss_to_tracker", lambda *a, **kw: None)
+
+    class Head(torch.nn.Linear):
+        def forward(self, hidden, weight=None, runtime_gather_output=None):
+            return F.linear(hidden, self.weight if weight is None else weight), None
+
+    def token_ce(labels, logits):
+        return F.cross_entropy(logits.squeeze(1), labels.flatten(), reduction="none").view_as(labels)
+
+    head = Head(2, 2, bias=False, dtype=torch.float32)
+    with torch.no_grad():
+        head.weight.copy_(torch.eye(2))
+    # Depth 0 sees equal logits (CE = ln 2); depth 1 sees strong wrong logits (higher CE).
+    main_h = torch.zeros(4, 1, 2)
+    depth0_h = torch.zeros(4, 1, 2)
+    depth1_h = torch.tensor([[[2.0, 0.0]], [[2.0, 0.0]], [[2.0, 0.0]], [[2.0, 0.0]]])
+    hidden = torch.cat([main_h, depth0_h, depth1_h], dim=0)
+    labels = torch.tensor([[1, 1, 1, 1]])
+    mask = torch.tensor([[1, 1, 1, 1]])
+    mtp.process_mtp_loss(hidden, labels, mask, head, None, None, True, token_ce, config)
+
+    recorded = mtp.MTPLossLoggingHelper.tracker["relax_mtp_microbatch_raw_ce"].tolist()
+    expected_depth0 = F.cross_entropy(torch.zeros(1, 2), torch.tensor([1])).item()
+    expected_depth1 = F.cross_entropy(torch.tensor([[2.0, 0.0]]), torch.tensor([1])).item()
+    assert expected_depth0 != pytest.approx(expected_depth1)
+    assert recorded == pytest.approx([expected_depth0, expected_depth1])

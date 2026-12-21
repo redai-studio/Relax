@@ -210,3 +210,171 @@ def test_chunked_grpo_main_bypass_preserves_detached_mtp_calls(monkeypatch):
     assert project._relax_grpo_response_head
     main_logits, _ = project(hidden[:2])
     torch.testing.assert_close(main_logits, head(hidden[:2])[0], rtol=0, atol=0)
+
+
+def test_supports_fp32_output_inspects_wrapper_stack_and_language_model():
+    training = pytest.importorskip("relax.backends.megatron.model", exc_type=ImportError)
+
+    class StrictModel(torch.nn.Module):
+        def forward(self, input_ids, position_ids=None, attention_mask=None, labels=None, packed_seq_params=None):
+            return input_ids
+
+    class Float16Wrapper(torch.nn.Module):
+        def __init__(self, module):
+            super().__init__()
+            self.module = module
+
+        def forward(self, *inputs, fp32_output=True, **kwargs):
+            return self.module(*inputs, **kwargs)
+
+    class PassThroughWrapper(torch.nn.Module):
+        def __init__(self, module):
+            super().__init__()
+            self.module = module
+
+        def forward(self, *inputs, **kwargs):
+            return self.module(*inputs, **kwargs)
+
+    class VLWrapper(torch.nn.Module):
+        def __init__(self, language_model):
+            super().__init__()
+            self.language_model = language_model
+
+        def forward(self, input_ids, **kwargs):
+            return self.language_model(input_ids=input_ids, **kwargs)
+
+    class ExplicitFp32OutputModel(torch.nn.Module):
+        def forward(self, input_ids, *, fp32_output=True):
+            return input_ids
+
+    assert not training._supports_fp32_output(StrictModel())
+    assert training._supports_fp32_output(PassThroughWrapper(Float16Wrapper(StrictModel())))
+    assert not training._supports_fp32_output(PassThroughWrapper(StrictModel()))
+    assert not training._supports_fp32_output(VLWrapper(StrictModel()))
+    assert training._supports_fp32_output(VLWrapper(ExplicitFp32OutputModel()))
+    assert training._supports_fp32_output(ExplicitFp32OutputModel())
+
+
+def test_forward_only_skips_fp32_output_for_models_without_parameter(monkeypatch):
+    from types import SimpleNamespace
+
+    training = pytest.importorskip("relax.backends.megatron.model", exc_type=ImportError)
+    args = _args(
+        advantage_estimator="grpo",
+        bf16=True,
+        fp16=False,
+        use_opd=False,
+        allgather_cp=False,
+        custom_megatron_before_log_prob_hook_path=None,
+        data_pad_size_multiplier=1,
+        empty_unused_memory_level=0,
+        micro_batch_size=1,
+        qkv_format="thd",
+        seq_length=4,
+        use_dynamic_batch_size=False,
+        use_rollout_entropy=False,
+    )
+    batch = dict(
+        unconcat_tokens=[torch.tensor([0, 1, 2])],
+        tokens=torch.tensor([[0, 1, 2]]),
+        packed_seq_params=None,
+        total_lengths=[3],
+        response_lengths=[2],
+        full_loss_masks=None,
+    )
+
+    class StrictModel(torch.nn.Module):
+        def forward(self, input_ids, position_ids, attention_mask, labels, packed_seq_params, loss_mask):
+            return torch.ones((1, input_ids.shape[1], 5), dtype=torch.float32)
+
+    class VLStrictModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.language_model = StrictModel()
+
+        def forward(self, **kwargs):
+            return self.language_model(**kwargs)
+
+    class Float16StrictModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.module = StrictModel()
+            self.seen_fp32_output = []
+
+        def forward(self, *inputs, fp32_output=True, **kwargs):
+            self.seen_fp32_output.append(fp32_output)
+            out = self.module(*inputs, **kwargs)
+            return out if fp32_output else out.bfloat16()
+
+    class Iterator:
+        micro_batch_indices = [[0]]
+
+        def reset(self):
+            pass
+
+    seen_dtypes = []
+
+    def score(logits, **_kwargs):
+        seen_dtypes.append(logits.dtype)
+        return torch.empty(0), {"ok": [torch.ones(1)]}
+
+    monkeypatch.setattr(training, "get_log_probs_and_entropy", score)
+    monkeypatch.setattr(training, "get_batch", lambda *a, **kw: batch)
+    monkeypatch.setattr(training, "get_model_config", lambda m: SimpleNamespace(timers=None))
+    monkeypatch.setattr(training.mpu, "is_pipeline_last_stage", lambda: True)
+
+    for model, expected_dtype in [
+        (StrictModel(), torch.float32),
+        (VLStrictModel(), torch.float32),
+        (Float16StrictModel(), torch.bfloat16),
+    ]:
+        iterator = Iterator()
+
+        def cpu_schedule(**kwargs):
+            output, callback = kwargs["forward_step_func"](iterator, model)
+            _, result = callback(output)
+            return [result]
+
+        monkeypatch.setattr(training, "get_forward_backward_func", lambda: cpu_schedule)
+        seen_dtypes.clear()
+        training.forward_only(score, args, [model], [iterator], [1], per_sample_output=False)
+        assert seen_dtypes == [expected_dtype]
+        if isinstance(model, Float16StrictModel):
+            assert model.seen_fp32_output == [False]
+
+
+def test_chunked_mtp_lora_sp_guard_covers_grpo_only_opt_in(monkeypatch):
+    from types import SimpleNamespace
+
+    training = pytest.importorskip("relax.backends.megatron.model", exc_type=ImportError)
+    head = torch.nn.Module()
+    head.to_wrap = SimpleNamespace(sequence_parallel=True)
+    chunk = torch.nn.Module()
+    chunk.output_layer = head
+    config = SimpleNamespace(
+        mtp_loss_type="ce",
+        mtp_loss_early_backward=False,
+        cross_entropy_loss_fusion=False,
+        cross_entropy_fusion_impl="native",
+    )
+    monkeypatch.setattr(training, "get_model_config", lambda _m: config)
+
+    args = _args(
+        advantage_estimator="grpo",
+        enable_mtp_training=True,
+        sft_chunked_logits=False,
+        mtp_detach_paths=["lm-head"],
+        use_opd=False,
+        mtp_only_training=False,
+        cross_entropy_loss_fusion=False,
+    )
+    monkeypatch.delenv("RELAX_GRPO_CHUNKED_LM_HEAD", raising=False)
+    monkeypatch.delenv("RELAX_GRPO_CHUNKED_MTP_LOSS", raising=False)
+    training._validate_chunked_mtp_lora_head(args, [chunk])
+
+    monkeypatch.setenv("RELAX_GRPO_CHUNKED_MTP_LOSS", "1")
+    with pytest.raises(ValueError, match="without LoRA"):
+        training._validate_chunked_mtp_lora_head(args, [chunk])
+
+    config.mtp_loss_type = "e2e_tv"
+    training._validate_chunked_mtp_lora_head(args, [chunk])

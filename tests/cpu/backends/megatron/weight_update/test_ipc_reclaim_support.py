@@ -179,3 +179,35 @@ def test_colocate_ipc_negotiation_skips_other_weight_update_protocols(sync, loca
     updater._configure_colocate_ipc_reclaim(["a", "a", "b", "b"], ["a"], [2], [0])
     engine.get_expert_weight_sync_layout.remote.assert_not_called()
     sync.dist.all_reduce.assert_not_called()
+
+
+@pytest.mark.parametrize("direct_query_fails", [False, True])
+def test_colocate_ipc_reuses_direct_expert_receiver_query_within_connection(sync, local_actor, direct_query_fails):
+    updater, collect = local_actor
+    configure_direct = Mock(return_value=False)
+    updater._hf_weight_iterator = SimpleNamespace(
+        param_filter=WeightSyncFilter(updater.args, []),
+        get_hf_weight_chunks=lambda _: iter([[("weight", object())]]),
+        configure_direct_experts=configure_direct,
+        _bf16_expert_buckets=True,
+    )
+    engine = _engine()
+    if direct_query_fails:
+        # First query (direct experts) fails; IPC reclaim retries independently and succeeds.
+        engine.get_expert_weight_sync_layout.remote.side_effect = [RuntimeError("transient"), _receiver()]
+    else:
+        # Receiver lacks direct-expert geometry but still advertises the generic IPC fence loader.
+        engine.get_expert_weight_sync_layout.remote.return_value = _receiver()
+
+    updater.connect_rollout_engines([engine], None, [2], [0])
+    updater.update_weights()
+    expected_queries = 2 if direct_query_fails else 1
+    assert engine.get_expert_weight_sync_layout.remote.call_count == expected_queries
+    assert updater._direct_expert_layout is None
+    assert updater._colocate_ipc_reclaim is True
+    engine.update_weights_from_tensor.remote.assert_called_once_with(
+        serialized_named_tensors=["empty", "empty"],
+        load_format=NATIVE_SYNC_FENCE_LOADER,
+        flush_cache=False,
+    )
+    collect.assert_called_once_with()

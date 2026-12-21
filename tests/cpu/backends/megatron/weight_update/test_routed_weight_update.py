@@ -307,8 +307,7 @@ def test_retained_sync_drains_ipc_before_fencing_and_closing(module, monkeypatch
 def test_standard_colocate_reclaims_only_after_receiver_fence(module, monkeypatch, case):
     from weakref import ref
 
-    class Chunk(list):
-        pass
+    import torch
 
     rank = int(case in ("peer", "peer_collect_failure"))
     events, exported = [], []
@@ -323,9 +322,9 @@ def test_standard_colocate_reclaims_only_after_receiver_fence(module, monkeypatc
         getattr(engine, method).remote.side_effect = lambda name=method: events.append(name) or {"success": True}
 
     def chunks(_weights):
-        chunk = Chunk()
-        exported.append(ref(chunk))
-        yield chunk
+        tensor = torch.ones(2)
+        exported.append(ref(tensor))
+        yield [("weight", tensor)]
 
     def fence(**kwargs):
         assert kwargs["load_format"] == module.NATIVE_SYNC_FENCE_LOADER

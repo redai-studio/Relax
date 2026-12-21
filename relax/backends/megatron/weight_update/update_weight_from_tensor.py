@@ -483,10 +483,14 @@ class UpdateWeightFromTensor:
             )
             self._expert_routing_placement = placement
 
+        direct_layouts: list[dict] | None = None
         if not getattr(self, "_use_shard_p2p", False):
-            self._configure_direct_experts(
-                colocate_gpu_counts, receiver_layouts=receiver_layouts if self.actor_weight_retention_enabled else None
+            direct_input_layouts = (
+                receiver_layouts
+                if self.actor_weight_retention_enabled
+                else (sp2p_layouts if sp2p_err is None else None)
             )
+            direct_layouts = self._configure_direct_experts(colocate_gpu_counts, receiver_layouts=direct_input_layouts)
 
         # Create IPC Gloo gather groups (only on first call; partitioning is
         # fixed across reconnects).
@@ -512,6 +516,8 @@ class UpdateWeightFromTensor:
         reclaim_layouts = receiver_layouts
         if reclaim_layouts is None and sp2p_err is None:
             reclaim_layouts = sp2p_layouts
+        if reclaim_layouts is None and isinstance(direct_layouts, list):
+            reclaim_layouts = direct_layouts
         self._configure_colocate_ipc_reclaim(
             gathered_actor_node_ids,
             engine_node_ids,
@@ -740,7 +746,7 @@ class UpdateWeightFromTensor:
 
     def _configure_direct_experts(
         self, gpu_counts: Sequence[int], *, receiver_layouts: list[dict] | None = None
-    ) -> None:
+    ) -> list[dict] | None:
         """Negotiate one fast path using actual training and receiver
         capabilities."""
         configure = getattr(self._hf_weight_iterator, "configure_direct_experts", None)
@@ -754,7 +760,7 @@ class UpdateWeightFromTensor:
         ):
             if configure is not None:
                 configure(None)
-            return
+            return None
         group = get_gloo_group()
         ready = torch.tensor(
             [int(configure is not None and bool(getattr(self._hf_weight_iterator, "_bf16_expert_buckets", None)))],
@@ -765,12 +771,13 @@ class UpdateWeightFromTensor:
         if not ready.item():
             if configure is not None:
                 configure(None)
-            return
+            return None
         receivers, reason = (
             _query_receiver_layouts(self.rollout_engines, group)
             if receiver_layouts is None
             else (receiver_layouts, None)
         )
+        queried_layouts = receivers if reason is None else None
         layout = None
         if reason is None:
             try:
@@ -805,6 +812,7 @@ class UpdateWeightFromTensor:
                 "packed BF16 direct" if self._direct_expert_layout else "standard HF",
                 self._direct_expert_layout or reason or "source expert mapping/geometry requires HF loading",
             )
+        return queried_layouts
 
     @torch.no_grad()
     @tracing.traced(tracing.stages.actor_publish_weights)

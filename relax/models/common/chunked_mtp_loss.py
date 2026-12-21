@@ -4,7 +4,6 @@ MCore entry point."""
 
 import inspect
 from collections.abc import Callable
-from contextlib import nullcontext
 from functools import partial
 
 import torch
@@ -106,9 +105,9 @@ def _chunked_head_ce(
             raise ValueError("Checkpointed MTP requires the tensor parallel group for sequence parallelism")
         sp_size = tp_group.size()
 
-    # The eager path can be entered from a compiled MoE router. Disable
-    # Dynamo at this boundary, including for the CE indexing operations.
-    with nullcontext() if recompute else torch._dynamo.config.patch(disable=True):
+    # Both eager and checkpointed paths can be entered from a compiled MoE
+    # router. Disable Dynamo at this boundary, including for CE indexing.
+    with torch._dynamo.config.patch(disable=True):
         if gather_hidden:
             from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
 
@@ -207,6 +206,28 @@ def _chunked_head_ce(
                 loss = compute_language_model_loss(labels, logits)
                 return loss, acceptance(logits)
 
+            def checkpoint_chunk(
+                chunk_hidden: torch.Tensor, chunk_labels: torch.Tensor, chunk_mask: torch.Tensor | None
+            ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
+                counted = False
+                chunk_counts: tuple[torch.Tensor, torch.Tensor] | None = None
+
+                def run(
+                    inner_hidden: torch.Tensor, inner_labels: torch.Tensor, inner_mask: torch.Tensor | None
+                ) -> torch.Tensor:
+                    nonlocal counted, chunk_counts
+                    # Acceptance counts are detached metrics; skip argmax and TP sync on backward recompute.
+                    chunk_loss, measured = score_chunk(inner_hidden, inner_labels, None if counted else inner_mask)
+                    if not counted:
+                        chunk_counts = measured
+                        counted = True
+                    return chunk_loss
+
+                chunk_loss = checkpoint(run, chunk_hidden, chunk_labels, chunk_mask, use_reentrant=False)
+                result_counts = chunk_counts
+                chunk_counts = None
+                return chunk_loss, result_counts
+
             labels_by_rank = mtp_labels.reshape(batch_size, sp_size, local_rows)
             mask_by_rank = loss_mask.reshape_as(labels_by_rank) if collect_acceptance else None
             local_chunk_size = max(1, chunk_size // sp_size)
@@ -218,7 +239,7 @@ def _chunked_head_ce(
                 mask = None if mask_by_rank is None else mask_by_rank[:, :, rows].reshape(batch_size, -1)
                 hidden = mtp_hidden[rows]
                 if recompute:
-                    loss, counts = checkpoint(score_chunk, hidden, labels, mask, use_reentrant=False)
+                    loss, counts = checkpoint_chunk(hidden, labels, mask)
                 else:
                     loss, counts = score_chunk(hidden, labels, mask)
                 chunk_losses.append(loss.reshape(batch_size, sp_size, -1))
@@ -264,7 +285,7 @@ def _save_mtp_loss_to_tracker(
         if key not in tracker:
             tracker[key] = mtp_loss.new_zeros(config.mtp_num_layers, dtype=torch.float32)
         raw_mean = mtp_loss.detach().float().sum() / num_tokens.detach().clamp(min=1)
-        tracker[key][layer_number - 1].add_(raw_mean)
+        tracker[key][layer_number].add_(raw_mean)
     if "num_tokens" in _MTP_TRACKER_PARAMETERS:
         mtp_loss_scale = config.mtp_loss_scaling_factor / config.mtp_num_layers
         kwargs = {
