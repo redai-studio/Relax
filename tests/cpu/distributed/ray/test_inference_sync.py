@@ -295,6 +295,7 @@ def test_agentic_waits_for_eval_past_legacy_deadline_before_publication(monkeypa
 
     def get(url, **kwargs):
         if url.endswith("/is_eval_done"):
+            assert 0 < kwargs["params"]["wait_seconds"] < kwargs["timeout"]
             done = next(statuses)
             events.append(("eval", done))
             return _Resp({"done": done})
@@ -302,7 +303,7 @@ def test_agentic_waits_for_eval_past_legacy_deadline_before_publication(monkeypa
 
     monkeypatch.setattr(inference_sync, "get_serve_url", lambda _: "http://rollout")
     monkeypatch.setattr(inference_sync.requests, "get", get)
-    monkeypatch.setattr(inference_sync, "time", SimpleNamespace(monotonic=lambda: next(ticks), sleep=lambda _: None))
+    monkeypatch.setattr(inference_sync, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
     monkeypatch.setattr(inference_sync, "check_services_health", lambda *a, **kw: (True, False))
     args = SimpleNamespace(
         use_agentic_rollout=True,

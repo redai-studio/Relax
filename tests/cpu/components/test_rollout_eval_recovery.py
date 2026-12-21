@@ -43,6 +43,66 @@ def _component(eval_rpc, drain_rpc):
 
 
 @pytest.mark.asyncio
+async def test_eval_long_poll_preserves_generation_on_timeout_and_disconnect():
+    release = asyncio.Event()
+
+    async def score(rollout_id):
+        await release.wait()
+
+    rollout = _component(score, Mock())
+    evaluation = rollout._start_eval(0)
+    try:
+        async with asyncio.timeout(2):
+            assert not (await rollout.is_eval_done())["done"]
+            assert not (await rollout.is_eval_done(wait_seconds=0.01))["done"]
+            disconnected = asyncio.create_task(rollout.is_eval_done(wait_seconds=5))
+            await asyncio.sleep(0)
+            disconnected.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await disconnected
+            assert not evaluation.done()
+
+            waiting = asyncio.create_task(rollout.is_eval_done(wait_seconds=5))
+            await asyncio.sleep(0)
+            assert not waiting.done()
+            release.set()
+            assert (await waiting)["done"]
+    finally:
+        release.set()
+        await asyncio.gather(evaluation, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_agentic_eval_long_poll_reports_failure_while_another_eval_is_pending():
+    release = asyncio.Event()
+    fail = asyncio.Event()
+
+    async def score(rollout_id):
+        if rollout_id == 0:
+            await release.wait()
+        else:
+            await fail.wait()
+            raise EvalJudgeError("score failed")
+
+    rollout = _component(score, Mock())
+    rollout.config = SimpleNamespace(use_agentic_rollout=True, hybrid=True, eval_interval=1, num_rollout=2)
+    tasks = [rollout._start_eval(i) for i in range(2)]
+    try:
+        async with asyncio.timeout(2):
+            waiting = asyncio.create_task(rollout.is_eval_done(wait_seconds=5))
+            await asyncio.sleep(0)
+            fail.set()
+            with pytest.raises(HTTPException) as error:
+                await waiting
+            assert error.value.status_code == 500
+            assert not tasks[0].done()
+    finally:
+        fail.set()
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_recovery_closes_admission_and_waits_for_earlier_evaluation():
     first_started = asyncio.Event()
     submit_first = asyncio.Event()

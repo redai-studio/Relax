@@ -100,8 +100,10 @@ def wait_for_previous_eval(max_wait_seconds: int | None) -> None:
     try:
         rollout_serve_url = get_serve_url("rollout")
         start_time = time.monotonic()
+        # Agentic eval has no overall deadline. Bound each request so a dead peer is still detected.
+        params = {"wait_seconds": 5} if max_wait_seconds is None else None
         while True:
-            response = requests.get(f"{rollout_serve_url}/is_eval_done", timeout=10)
+            response = requests.get(f"{rollout_serve_url}/is_eval_done", params=params, timeout=10)
             response.raise_for_status()
             status = response.json()
             done = status.get("done", True) if max_wait_seconds is not None else status.get("done")
@@ -117,7 +119,8 @@ def wait_for_previous_eval(max_wait_seconds: int | None) -> None:
                 )
                 break
             logger.info("Waiting for previous evaluation to finish before updating weights...")
-            time.sleep(10)
+            if max_wait_seconds is not None:
+                time.sleep(10)
     except Exception as e:
         if max_wait_seconds is None:
             raise

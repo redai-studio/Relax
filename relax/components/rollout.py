@@ -763,9 +763,13 @@ class Rollout(Base):
         return await self.data_system_client.async_check_production_status(["tokens"], partition_id)
 
     @app.get("/is_eval_done")
-    async def is_eval_done(self):
-        """Check whether the previous evaluation has finished (success or
-        failure)."""
+    async def is_eval_done(self, wait_seconds: float = 0) -> dict[str, bool]:
+        """Optionally wait for an evaluation before checking all handlers."""
+        if wait_seconds > 0 and self._eval_handlers and self._eval_error is None:
+            # A timed-out or disconnected observer must not cancel the underlying evaluations.
+            await asyncio.wait(
+                tuple(self._eval_handlers), timeout=min(wait_seconds, 5.0), return_when=asyncio.FIRST_COMPLETED
+            )
         if self._eval_error is not None and overlaps_agentic_eval(self.config):
             raise HTTPException(status_code=500, detail="Agentic evaluation failed")
         return {"done": not self._eval_handlers}
