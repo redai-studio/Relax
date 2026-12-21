@@ -415,3 +415,46 @@ def test_mok_ultra_ep_routed_mtp_config():
         _mok_mtp_config(moe_megakernel_backend_config={"fsdp_bf16": True})
     with pytest.raises(ValueError, match="distinct routed MTP layers"):
         _mok_mtp_config(mtp_num_layers=2, mtp_use_repeated_layer=True)
+
+
+def test_ultra_ep_republishes_ddp_addresses_after_selective_reload(monkeypatch: pytest.MonkeyPatch) -> None:
+    ultra_ep = pytest.importorskip("megatron.core.transformer.moe.ultra_ep", exc_type=ImportError)
+    from relax.backends.megatron.weight_update import train_offload
+
+    monkeypatch.setattr(train_offload, "_PIN_MEMORY", False)
+    monkeypatch.setattr(train_offload, "_NON_BLOCKING", False)
+    monkeypatch.setattr(train_offload.device_utils, "make_current_torch_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(train_offload, "device_module", SimpleNamespace(empty_cache=lambda: None))
+    manager = _ReplicaBuffer()
+    layer = torch.nn.Module()
+    layer.linear_fc1, layer.linear_fc2 = torch.nn.Module(), torch.nn.Module()
+    weights = torch.arange(4, dtype=torch.bfloat16)
+    grads = torch.ones(4)
+    for i, proj in enumerate((layer.linear_fc1, layer.linear_fc2)):
+        for j in range(2):
+            start = 2 * i + j
+            param = torch.nn.Parameter(weights[start : start + 1])
+            param.main_grad = grads[start : start + 1]
+            proj.register_parameter(f"weight{j}", param)
+        proj.register_parameter("weight2", torch.nn.Parameter(torch.zeros(1)))
+    layer.ultra_ep = ultra_ep.ExpertBalance(manager, layer, 1)
+    layer.expert_parallel_buffers = [SimpleNamespace(param_data=weights, grad_data=grads)]
+    args = SimpleNamespace(
+        offload_train=True, selective_offload=True, optimizer_cpu_offload=True, moe_enable_ultraep=True, fp8=None
+    )
+    offloader = train_offload.MegatronTrainStateOffloader([layer], None, args)
+    with torch.no_grad():
+        layer.ultra_ep.begin(torch.zeros(1))
+        # Clear the stand-in registry to require fresh registration even if the allocator reuses an address.
+        for _ in range(2):
+            offloader.offload()
+            assert weights.untyped_storage().nbytes() == grads.untyped_storage().nbytes() == 0
+            offloader.reload()
+            torch.testing.assert_close(weights, torch.arange(4, dtype=torch.bfloat16))
+            assert grads.count_nonzero() == 0
+            manager.masters.clear()
+            layer.ultra_ep.begin(torch.zeros(1))
+            (fc1, fc2), (grad1, grad2) = manager.masters[1]
+            assert [t.data_ptr() for t in fc1 + fc2] == [t.data_ptr() for t in weights]
+            assert [t.data_ptr() for t in grad1 + grad2] == [t.data_ptr() for t in grads]
+            grads.fill_(1)

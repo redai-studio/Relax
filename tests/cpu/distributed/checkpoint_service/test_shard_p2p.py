@@ -2057,7 +2057,16 @@ def test_deserialize_own_rank_selects_pp_major_or_tp_only_payload(monkeypatch) -
     assert tp_worker.BaseTpWorker.deserialize_own_rank(worker, payloads[:3]) == 1
 
 
-def test_gpu_fallback_exports_ple_via_iter_ple_shards_without_full_tp_gather(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    "ple_name",
+    [
+        "module.embedding.per_layer_embedding.ple_embedding.ngram_embedding.weight",
+        "module.decoder.layers.0.ple.ple_embedding.weight",
+        "ple.ple_embedding.weight",
+        "per_layer_embedding.ple_embedding.ngram_embedding.weight",
+    ],
+)
+def test_gpu_fallback_exports_ple_via_iter_ple_shards_without_full_tp_gather(monkeypatch, ple_name) -> None:
     """PLE fallback parameters must preserve PP broadcast and stream via
     `converter.iter_ple_shards()` in original order without entering
     `all_gather_params_async()`."""
@@ -2069,8 +2078,6 @@ def test_gpu_fallback_exports_ple_via_iter_ple_shards_without_full_tp_gather(mon
         _FallbackPlanItem,
     )
 
-    ple_suffix = ".per_layer_embedding.ple_embedding.ngram_embedding.weight"
-    ple_name = f"module.embedding{ple_suffix}"
     norm0_name = "module.decoder.layers.0.input_layernorm.weight"
     norm1_name = "module.decoder.final_layernorm.weight"
 
@@ -2108,7 +2115,6 @@ def test_gpu_fallback_exports_ple_via_iter_ple_shards_without_full_tp_gather(mon
     monkeypatch.setitem(sys.modules, "relax.backends.megatron.weight_update.common", fake_common)
 
     fake_bridge = types.ModuleType("relax.backends.megatron.weight_update.hf_weight_iterator_bridge")
-    fake_bridge._QWEN4EXP_PLE_TABLE_SUFFIX = ple_suffix
     fake_bridge._pp_broadcast = lambda infos, _params: pp_seen.extend(info.name for info in infos)
     fake_bridge._broadcast_converted_bucket = lambda *_a, **_k: []
     fake_bridge._load_to_gpu = lambda *_a, **_k: []
@@ -2155,6 +2161,8 @@ def test_gpu_fallback_exports_ple_via_iter_ple_shards_without_full_tp_gather(mon
         _FallbackPlanItem(info=_mk_info(ple_name, t_ple), owner_ranks=(0,), is_tp_sharded=True),
         _FallbackPlanItem(info=_mk_info(norm1_name, t_norm1), owner_ranks=(0,), is_tp_sharded=False),
     ]
+    row_group = "tp" if "per_layer_embedding" in ple_name else "ep"
+    assert src.required_fallback_group_kinds == {"pp", row_group}
 
     chunks = list(
         src.iter_fallback_hf_chunks_gpu(
@@ -2182,6 +2190,7 @@ def _make_connect_rollout_engines_harness(monkeypatch, uw, *, offload_train: boo
     monkeypatch.setattr(uw.dist, "get_rank", lambda group=None: 0)
     monkeypatch.setattr(uw.dist, "get_world_size", lambda group=None: 1)
     monkeypatch.setattr(uw.dist, "all_gather_object", lambda out, obj, group=None: out.__setitem__(0, obj))
+    monkeypatch.setattr(uw.dist, "all_reduce", lambda *_a, **_k: None)
     monkeypatch.setattr(uw.dist, "new_group", lambda ranks, backend=None: object())
     monkeypatch.setattr(uw.ray, "get_runtime_context", lambda: SimpleNamespace(get_node_id=lambda: "node-0"))
     monkeypatch.setattr(uw.ray, "get", lambda refs: [{"node_id": "node-0"} for _ in refs])

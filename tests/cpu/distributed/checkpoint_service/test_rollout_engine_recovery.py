@@ -28,6 +28,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Set
+from unittest.mock import Mock
 
 import pytest
 
@@ -76,6 +77,21 @@ def _sequence(values):
         return set(seq.pop(0)) if seq else set()
 
     return _fn
+
+
+def test_rollout_engine_separates_control_and_server_info_credentials(monkeypatch):
+    actor_cls = device_direct.RolloutEngine.__ray_metadata__.modified_class
+    info = {"ip": "127.0.0.1", "port": 8000, "metadata": None}
+    control = {"Authorization": "Bearer test-admin"}
+    engine = actor_cls(0, info, control, api_key="test-client")
+    get, post = Mock(), Mock()
+    monkeypatch.setattr(device_direct.requests, "get", get)
+    monkeypatch.setattr(device_direct.requests, "post", post)
+
+    engine.get_server_info()
+    engine.make_request("begin_weight_update")
+    assert get.call_args.kwargs["headers"] == {"Authorization": "Bearer test-client"}
+    assert post.call_args.kwargs["headers"] == control
 
 
 def test_update_rollout_engines_all_healthy_returns_without_prune():

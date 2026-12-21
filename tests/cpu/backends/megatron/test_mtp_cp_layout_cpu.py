@@ -7,6 +7,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from relax.models.common.mtp_metrics import mtp_metric_scales
+
 
 @pytest.fixture
 def mtp_model():
@@ -20,6 +22,7 @@ def mtp_loss(monkeypatch):
     from relax.models.common import chunked_mtp_loss
 
     # The CPU head computes complete logits and has no vocabulary-parallel group.
+    monkeypatch.setattr(chunked_mtp_loss, "ce_implementation", lambda _: "native")
     monkeypatch.setattr(chunked_mtp_loss, "_COMPUTE_MTP_ACCEPTANCE_COUNTS", None)
     return chunked_mtp_loss
 
@@ -270,28 +273,55 @@ def test_zero_supervision_singleton_keeps_local_mask_and_zero_gradient(pack_batc
 
 
 @pytest.mark.parametrize("per_token,microbatches,values", [(True, 4, [0.2, 0.4]), (False, 4, [0.8, 1.6])])
-def test_mtp_metrics_preserve_objective_and_recover_raw_ce(mtp_model, per_token, microbatches, values):
+def test_mtp_metrics_preserve_objective_and_recover_raw_ce(per_token, microbatches, values):
     args = Namespace(
         calculate_per_token_loss=per_token,
         mtp_num_layers=2,
         mtp_loss_scaling_factor=0.2,
         megatron_to_hf_mode="raw",
     )
-    objective, raw = mtp_model._mtp_metric_scales(args, microbatches, token_tracker=True)
+    tracker = Namespace(tracker={}, save_loss_to_tracker=lambda loss, num_tokens: None)
+    objective, raw = mtp_metric_scales(args, microbatches, tracker_helper=tracker)
     torch.testing.assert_close(torch.tensor(values) * objective, torch.tensor([0.2, 0.4]))
     torch.testing.assert_close(torch.tensor(values) * raw, torch.tensor([2.0, 4.0]))
 
 
-def test_mtp_metrics_keep_legacy_normalization_and_handle_zero_scale(mtp_model):
+def test_mtp_metrics_keep_legacy_normalization_and_handle_zero_scale():
     args = Namespace(
         calculate_per_token_loss=True,
         mtp_num_layers=2,
         mtp_loss_scaling_factor=0.2,
         megatron_to_hf_mode="raw",
     )
-    assert mtp_model._mtp_metric_scales(args, 4, token_tracker=False) == (0.25, None)
+    tracker = Namespace(tracker={}, save_loss_to_tracker=lambda loss: None)
+    assert mtp_metric_scales(args, 4, tracker_helper=tracker) == (0.25, None)
     args.mtp_loss_scaling_factor = 0
-    assert mtp_model._mtp_metric_scales(args, 4, token_tracker=True) == (1.0, None)
+    tracker = Namespace(tracker={}, save_loss_to_tracker=lambda loss, num_tokens: None)
+    assert mtp_metric_scales(args, 4, tracker_helper=tracker) == (1.0, None)
+
+
+@pytest.mark.parametrize("factor", [0.1, 0.0])
+def test_mtp_legacy_tracker_reports_scaled_objective_and_raw_ce(monkeypatch, mtp_loss, factor):
+    from relax.backends.megatron.ci_utils import check_mtp_loss
+
+    # Two microbatches. The unscaled mean would fail the CI limit of 1.
+    config = Namespace(mtp_num_layers=1, mtp_loss_scaling_factor=factor, calculate_per_token_loss=True)
+    helper = mtp_loss.MTPLossLoggingHelper
+    tracker = {"values": torch.zeros(1)}
+
+    def save(loss, layer_number, num_layers, **kwargs):
+        tracker["values"][layer_number] += loss.detach()
+
+    monkeypatch.setattr(helper, "tracker", tracker)
+    monkeypatch.setattr(helper, "save_loss_to_tracker", staticmethod(save))
+    monkeypatch.setattr(mtp_loss, "_MTP_TRACKER_PARAMETERS", {"loss", "layer_number", "num_layers"})
+    for ce in (1.5, 2.5):
+        mtp_loss._save_mtp_loss_to_tracker(torch.tensor([ce]), torch.tensor(1), 0, config, avg_group=object())
+    objective, raw = mtp_metric_scales(config, 2, tracker_helper=helper)
+    weighted = float(tracker["values"].sum() * objective)
+    check_mtp_loss(weighted)
+    assert weighted == pytest.approx(2.0 * factor)
+    assert float(tracker["values"].mean() * raw) == pytest.approx(2.0)
 
 
 def test_single_sequence_output_preserves_hidden_gradient_and_checks_mask(mtp_model):

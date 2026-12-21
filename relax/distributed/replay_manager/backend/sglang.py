@@ -460,6 +460,25 @@ class SGLangProducer(Producer):
             raise
 
 
+def generation_retry_payload(payload: dict, *, after_no_workers: bool) -> dict:
+    """Renew Replay leases even for a pre-dispatch 503 with a pending close."""
+    from .mm_sglang import ATTEMPT_PREFIX
+
+    rid = payload["rid"]
+    for prefix in (ATTEMPT_PREFIX, ROUTE_ATTEMPT_PREFIX):
+        if rid.startswith(prefix):
+            return {**payload, "rid": prefix + uuid4().hex}
+    return payload if after_no_workers else {**payload, "rid": uuid4().hex}
+
+
+def _note_generation_cleanup_failure(error: BaseException, note: str) -> None:
+    if hasattr(error, "add_note"):
+        error.add_note(note)
+    else:
+        # Python 3.10 still needs the cleanup marker to prevent unsafe resampling.
+        error.__dict__.setdefault("__notes__", []).append(note)
+
+
 async def post_generation_request(
     manager: ReplayManager,
     post: Callable,
@@ -468,7 +487,6 @@ async def post_generation_request(
     *,
     headers: dict | None,
     fail_fast_no_workers: bool,
-    retry_after_no_workers: bool = False,
 ) -> dict:
     """Keep response leases with the attempt until the receiver has its
     manifest."""
@@ -484,11 +502,6 @@ async def post_generation_request(
     if not agentic_routes and not rid.startswith((ATTEMPT_PREFIX, ROUTE_ATTEMPT_PREFIX)):
         return await post(url, payload, headers=headers, fail_fast_no_workers=fail_fast_no_workers, max_retries=1)
 
-    if retry_after_no_workers:
-        # The previous registry close may still be in flight after the router's 503.
-        prefix = ATTEMPT_PREFIX if rid.startswith(ATTEMPT_PREFIX) else ROUTE_ATTEMPT_PREFIX
-        rid = prefix + uuid4().hex
-        payload = {**payload, "rid": rid}
     store = manager.store()
     meta = {}
     pd_response, pd_owned = False, False
@@ -532,13 +545,13 @@ async def post_generation_request(
         try:
             await finish_before_cancellation(store.abandon_response_attempt(rid), "close-replay-attempt")
         except (Exception, asyncio.CancelledError) as cleanup:
-            error.add_note(f"Replay attempt {rid} cleanup failed: {cleanup!r}")
+            _note_generation_cleanup_failure(error, f"Replay attempt {rid} cleanup failed: {cleanup!r}")
         # Acceptance may have committed just before its waiter was cancelled.
         if meta and (not pd_response or pd_owned):
             try:
                 manager.register_producer({"mm_embedding"}).discard_response(meta)
             except Exception as cleanup:
-                error.add_note(f"Replay response cleanup failed: {cleanup!r}")
+                _note_generation_cleanup_failure(error, f"Replay response cleanup failed: {cleanup!r}")
         raise
 
 
@@ -1054,14 +1067,15 @@ def install_scheduler_patch(
                     elif not req.finished() and not req.is_retracted and not native_request(self, req):
                         if pd_prefill and prefill_slots is None:
                             continue  # Older capture APIs keep terminal publication.
-                        # Only the already accepted prefix is stable. A verify
-                        # batch may also contain speculative tokens not accepted yet.
+                        # Before result processing, output_ids excludes unverified drafts.
+                        # Speculative decode can omit CPU lengths. Chunked prefill still needs the cap.
                         accepted = len(req.origin_input_ids) + len(req.output_ids)
-                        target = min(int(batch.seq_lens_cpu[i]), accepted) - 1
+                        if batch.seq_lens_cpu is not None:
+                            accepted = min(accepted, int(batch.seq_lens_cpu[i]))
                         _advance_publication(
                             self,
                             req,
-                            max(0, target),
+                            max(0, accepted - 1),
                             capturers,
                             final=False,
                             engine_publisher=engine_publisher,

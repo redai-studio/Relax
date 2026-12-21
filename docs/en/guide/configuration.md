@@ -59,7 +59,28 @@ Trainable visual towers require matching image/video branches across ranks in ea
 
 The Turbo YAML/JSON `optimizer` section controls optimizer and LR settings; Megatron CLI optimizer flags do not override it. Explicit `warmup_steps`, including `0`, overrides `warmup_ratio`. Batch size and data paths remain CLI settings.
 
-Qwen4 Exp SFT supports MTP with chunked loss (`memory.chunk_loss: true`). Chunked loss requires TP=1 and `memory.chunk_batch: false`. Use CP=1 or Ulysses CP (SFT only). Set `memory.chunk_loss_size` to a positive integer to specify the number of rows per chunk.
+The following `relax_performance` selectors control Qwen4 Exp attention and gated residuals. AscendC QHC and grouped QSA require the NPU training operators packaged in the Turbo image from #928.
+
+| Selector | Default | Other choices |
+| --- | --- | --- |
+| `qhc_implementation` | `native` | `triton`, `ascendc`. Both include grouped RMSNorm, so leave `grouped_rmsnorm_implementation` at `native`. |
+| `qsa_indexer_implementation` | `triton` | `ascendc` selects LightningIndexer. |
+| `qsa_id2mask_implementation` | `eager` | `triton` requires the AscendC indexer. Grouped QSA consumes block IDs directly. |
+| `attention_implementation` | `native` | `npu` or `ascendc_grouped`. Grouped QSA requires TP=1, one batch row per forward (one document or one pack), the AscendC indexer and `skip_flash_attn_recompute: false`. Only Ulysses CP is supported. Training with gradients requires BF16 Q/K/V because the forward kernel saves FP32 output for backward. |
+
+Grouped QSA requires `token_budget` to be a positive multiple of 4 no greater than 2,048 for all sequence lengths. Each rank can process at most 16 Q heads per KV head.
+
+Without document packing, grouped QSA accepts one unpadded causal sequence even when prefix validation is disabled. CP1 requires a full causal mask of shape [1, 1, S, S]. Ulysses requires all tokens before cp_sequence_length to be valid and discards only the extra CP alignment tail.
+
+Qwen4 Exp SFT supports MTP with chunked loss. GRPO supports chunked loss at CP=1 and additionally supports Ulysses CP and MTP with `relax_performance.use_packing: true`. Set TP=1, `memory.chunk_loss: true`, `memory.chunk_batch: false` and a positive `memory.chunk_loss_size`.
+
+Local SFT packing requires MBS=1, a positive token budget and per-token loss. Length rounds support multiple packs per microbatch. Each document keeps its own attention and supervision boundaries.
+
+`sft_length_sorted_rounds` enables synchronous length rounds. With packing enabled, `sft_greedy_packing` also enables global greedy assignment. For Qwen4 Exp RL, `use_packing` enables the identity-aware global packing plan when chunk loss is available. Each packed response is scored in its original document frame. Non-unit rollout temperature requires the temperature-aware Turbo chunk-loss head.
+
+Packed GRPO uses one text row per sample identity and one global optimizer batch per rollout. With Ulysses CP greater than one, SFT and GRPO cap each pack at the smaller of `max_tokens_per_gpu` and the longest CP-padded document in the planning batch. This bounds the packed sequence length by the single-document peak. Similar-length documents can therefore run individually even with a larger token budget.
+
+SFT and GRPO use the native chunked forward for a single document by default. GRPO forwards that collect entropy or replay routing use the packed path even for one document. Routing replay requires `ulysses_parallel_size: 1`. For packing with PLE, use replicated tables by removing `vp_plan` and setting `vocab_parallel_size` to 1. For multiple documents, setting both `gdn_implementation` and `causal_conv1d_implementation` to `ascendc` with `skip_gdn_recompute: false` runs a segmented GDN scan. Select `attention_implementation: ascendc_grouped` with `qsa_indexer_implementation: ascendc` and `skip_flash_attn_recompute: false` to run grouped QSA with document boundaries. Other backends process each document separately. Packed training supports MTP with the matching Turbo chunk-loss head.
 
 The full-layer 128-NPU SFT recipe is `scripts/training/sft/run-qwen3.8-flash-next-sft-fsdp-turbo-128xnpu.sh`, using `configs/turbo_config/qwen3_8_flash_next.yaml`. Set `HF_CHECKPOINT` to the model directory and `DATA_DIR` to the directory containing training parquet files. Use `LOAD_PATH` to resume and `SAVE_INTERVAL` to override the default checkpoint interval of 5000. Per-token loss is always enabled.
 
