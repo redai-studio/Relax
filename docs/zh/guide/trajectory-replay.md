@@ -141,38 +141,24 @@ export RELAX_REPLAY_CAPTURE_ROLLOUTS=0
 import torch
 from relax.utils.replay.bundle import BundleWriter
 from relax.utils.replay.schema import (
-    ActorStepId,
-    BundleIndex,
-    Identity,
-    Manifest,
-    ProducerInfo,
-    RecomputeConfig,
-    SampleRecord,
-    StageCapability,
-    StageContract,
-    StageId,
+    ActorStepId, BundleIndex, Identity, Manifest, ProducerInfo,
+    RecomputeConfig, SampleRecord, StageCapability, StageContract, StageId,
 )
 
 index = BundleIndex(
     bundle_id="b-00001",
     identity=Identity(actor_step_id=ActorStepId(rollout_id=120, step_id=0), rank={"cp": 1}),
-    samples=[
-        SampleRecord(sample_id="s-0", group_index=0, response_length=2, total_length=3, loss_mask=[1, 1], reward=-1.0),
-        ...,
-    ],
+    samples=[SampleRecord(sample_id="s-0", group_index=0, response_length=2, total_length=3,
+                          loss_mask=[1, 1], reward=-1.0), ...],
     config=RecomputeConfig(advantage_estimator="grpo"),
 )
 manifest = Manifest(
-    format_version="2.0.0",
-    bundle_id="b-00001",
+    format_version="2.0.0", bundle_id="b-00001",
     producer=ProducerInfo(commit="...", torch_version=torch.__version__),
-    stage_contracts={
-        stage: StageContract(stage=stage, version="v2", capability=StageCapability.RECOMPUTE)
-        for stage in (StageId.SAMPLE, StageId.ADVANTAGE_KL, StageId.ADVANTAGE_ESTIMATE, StageId.LOSS_POLICY)
-    },
-    payloads={},
-    comparison_policy=...,
-    redaction={"prompt": "hash"},
+    stage_contracts={stage: StageContract(stage=stage, version="v2", capability=StageCapability.RECOMPUTE)
+                     for stage in (StageId.SAMPLE, StageId.ADVANTAGE_KL,
+                                   StageId.ADVANTAGE_ESTIMATE, StageId.LOSS_POLICY)},
+    payloads={}, comparison_policy=..., redaction={"prompt": "hash"},
 )
 expected = {"loss.policy": {"loss": ...}}
 

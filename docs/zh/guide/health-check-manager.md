@@ -77,12 +77,12 @@ ray job submit --address="http://127.0.0.1:8265" \
 ```python
 @dataclass
 class ServiceHealthState:
-    healthy: bool = True  # 当前健康状态
-    error: Optional[str] = None  # 不健康时的错误信息
-    last_heartbeat: float = time.time()  # 上次心跳时间戳
-    current_step: int = 0  # 最新上报的训练步数
-    task_running: bool = False  # 服务任务是否正在运行
-    restart_count: int = 0  # 该服务的重启次数
+    healthy: bool = True              # 当前健康状态
+    error: Optional[str] = None       # 不健康时的错误信息
+    last_heartbeat: float = time.time() # 上次心跳时间戳
+    current_step: int = 0             # 最新上报的训练步数
+    task_running: bool = False        # 服务任务是否正在运行
+    restart_count: int = 0            # 该服务的重启次数
 ```
 
 ## 检测机制

@@ -57,20 +57,25 @@ from relax.utils.misc import create_namespace
 
 # 创建配置
 args_dict = {
-    "use_wandb": True,
-    "use_tensorboard": True,
-    "use_clearml": False,
-    "tb_project_name": "my-project",
-    "tb_experiment_name": "experiment-1",
-    "wandb_project": "my-project",
-    "wandb_team": "my-team",
-    "use_metrics_service": True,
+    'use_wandb': True,
+    'use_tensorboard': True,
+    'use_clearml': False,
+    'tb_project_name': 'my-project',
+    'tb_experiment_name': 'experiment-1',
+    'wandb_project': 'my-project',
+    'wandb_team': 'my-team',
+    'use_metrics_service': True,
 }
 args = create_namespace(args_dict)
 
 # 部署服务
 ray.init()
-deployment = MetricsService.bind(healthy=None, pg=None, config=args, role="metrics")
+deployment = MetricsService.bind(
+    healthy=None,
+    pg=None,
+    config=args,
+    role="metrics"
+)
 serve.run(deployment, name="metrics", route_prefix="/metrics")
 ```
 
@@ -247,7 +252,6 @@ class MetricsServiceAdapter:
 ```python
 # 启用详细日志
 import logging
-
 logging.basicConfig(level=logging.DEBUG)
 
 # 检查服务健康

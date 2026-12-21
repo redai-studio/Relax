@@ -82,12 +82,12 @@ Fully Async 模式下系统部署 6 个角色（由 `relax/core/registry.py` 中
 
 ```python
 class ROLES(StrEnum):
-    actor: str = "actor"  # 策略模型训练
-    critic: str = "critic"  # 价值模型训练（可选）
-    rollout: str = "rollout"  # SGLang 推理引擎，生成样本
-    advantages: str = "advantages"  # 优势和回报计算
-    reference: str = "reference"  # 参考模型前向（KL 散度）
-    actor_fwd: str = "actor_fwd"  # 当前策略前向（log prob）
+    actor: str = "actor"           # 策略模型训练
+    critic: str = "critic"         # 价值模型训练（可选）
+    rollout: str = "rollout"       # SGLang 推理引擎，生成样本
+    advantages: str = "advantages" # 优势和回报计算
+    reference: str = "reference"   # 参考模型前向（KL 散度）
+    actor_fwd: str = "actor_fwd"   # 当前策略前向（log prob）
 ```
 
 角色选择逻辑（`relax/core/registry.py`）：
@@ -95,7 +95,7 @@ class ROLES(StrEnum):
 ```python
 def process_role(config):
     if config.fully_async:
-        return ROLES  # 全部 6 个角色
+        return ROLES           # 全部 6 个角色
     else:
         return ROLES_COLOCATE  # 仅 actor, critic, rollout
 ```
@@ -153,20 +153,10 @@ SimpleStorage 不设固定行数上限（`total_storage_size=None`），这不�
 class StreamingDataset(IterableDataset):
     """流式数据集，从 TransferQueue 动态获取数据"""
 
-    def __init__(
-        self,
-        config,
-        batch_size,
-        micro_batch_size,
-        data_fields,
-        partition_id,
-        task_name,
-        dp_rank,
-        fetch_batch_fn,
-        process_batch_fn,
-    ):
-        self.buffer = []  # 已拉取批次的缓存
-        self.batch_index = 0  # 当前消费位置
+    def __init__(self, config, batch_size, micro_batch_size, data_fields,
+                 partition_id, task_name, dp_rank, fetch_batch_fn, process_batch_fn):
+        self.buffer = []       # 已拉取批次的缓存
+        self.batch_index = 0   # 当前消费位置
 
     def __iter__(self):
         while not consumed:
@@ -192,7 +182,8 @@ Fully Async 模式使用定制的 `get_data_from_transfer_queue()` 函数（`rel
 
 ```python
 # broadcast_pp 是 fully_async 的反义
-fetch_batch_fn = partial(get_data_from_transfer_queue, broadcast_pp=not getattr(args, "fully_async", False))
+fetch_batch_fn = partial(get_data_from_transfer_queue,
+                         broadcast_pp=not getattr(args, "fully_async", False))
 ```
 
 **广播策略差异**：
@@ -224,9 +215,11 @@ def create_stream_dataloader(args, rollout_id, task_name, data_fields, dp_rank):
     dataloader = StreamingDataLoader(dataset)
 
     # 计算每个 rollout 的训练步数
-    num_steps_per_rollout = args.rollout_batch_size * args.n_samples_per_prompt // args.global_batch_size
+    num_steps_per_rollout = (args.rollout_batch_size * args.n_samples_per_prompt
+                            // args.global_batch_size)
     num_microbatches = [
-        args.global_batch_size // dp_world_size // args.micro_batch_size for _ in range(num_steps_per_rollout)
+        args.global_batch_size // dp_world_size // args.micro_batch_size
+        for _ in range(num_steps_per_rollout)
     ]
     return [dataloader for _ in range(vpp_size)], num_microbatches
 ```
@@ -422,7 +415,6 @@ def _background_run(self):
         run(self.data_system_client.async_clear_partition(f"train_{local_step}"))
         with self._lock:
             self.step += 1
-
 
 def _execute_training(self):
     if self.step < self.config.num_critic_only_steps:

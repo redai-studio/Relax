@@ -83,7 +83,12 @@ Scaled-out 引擎跳过 DCS 注册，通过 P2P 方式直接从 seed engine 同�
 ```python
 # 在 MegatronTrainRayActor.update_weights_fully_async() 中
 # DCS 权重同步完成后，触发 P2P 同步
-if not rollout_only and dist.get_rank() == 0 and hasattr(self, "rollout_manager") and self.rollout_manager is not None:
+if (
+    not rollout_only
+    and dist.get_rank() == 0
+    and hasattr(self, "rollout_manager")
+    and self.rollout_manager is not None
+):
     result = ray.get(
         self.rollout_manager.sync_weights_for_scaled_out_engines.remote(),
         timeout=300,
@@ -133,20 +138,20 @@ PENDING → CREATING/CONNECTING → HEALTH_CHECKING → WEIGHT_SYNCING → READY
 ```python
 @dataclass
 class ScaleOutRequest:
-    request_id: str  # UUID，唯一标识
-    mode: str  # "ray_native" | "external"
-    status: str  # 状态机状态
-    num_replicas: int  # 目标副本总数（绝对值，非增量）(ray_native)
-    external_engine_addrs: list[str]  # 外部引擎地址列表 (external)
-    created_at: float  # 创建时间戳
-    updated_at: float  # 最后更新时间戳
-    timeout_secs: float  # 超时时间
-
+    request_id: str                    # UUID，唯一标识
+    mode: str                          # "ray_native" | "external"
+    status: str                        # 状态机状态
+    num_replicas: int                  # 目标副本总数（绝对值，非增量）(ray_native)
+    external_engine_addrs: list[str]   # 外部引擎地址列表 (external)
+    created_at: float                  # 创建时间戳
+    updated_at: float                  # 最后更新时间戳
+    timeout_secs: float                # 超时时间
+    
     # 追踪信息
-    engine_ids: list[str]  # 已创建/连接的引擎 ID 列表
-    failed_engines: list[str]  # 失败的引擎 ID
-    error_message: str | None  # 错误信息
-    weight_version: str | None  # 同步的权重版本
+    engine_ids: list[str]              # 已创建/连接的引擎 ID 列表
+    failed_engines: list[str]          # 失败的引擎 ID
+    error_message: str | None          # 错误信息
+    weight_version: str | None         # 同步的权重版本
 ```
 
 #### API 接口设计
@@ -340,11 +345,11 @@ async def scale_out_ray_native(request: ScaleOutRequest) -> None:
 async def scale_out_external(request: ScaleOutRequest) -> None:
     # 1. 连接阶段
     request.status = "CONNECTING"
-
+    
     new_engines = []
     for addr in request.external_engine_addrs:
         host, port = addr.split(":")
-
+        
         # 1.1 创建 SGLangEngine actor (连接模式)
         # 注意：skip_dcs_registration=True，外部引擎不注册到 DCS
         engine = SGLangEngine.options(
@@ -356,39 +361,36 @@ async def scale_out_external(request: ScaleOutRequest) -> None:
             worker_type="regular",
             skip_dcs_registration=True,  # 跳过 DCS 注册
         )
-
+        
         # 1.2 初始化连接
         try:
-            ray.get(
-                engine.init.remote(
-                    dist_init_addr=f"{host}:{port}",
-                    port=int(port),
-                    nccl_port=None,
-                    host=host,
-                    router_ip=request.external_router_addr or self.server.router_ip,
-                    router_port=request.external_router_addr or self.server.router_port,
-                ),
-                timeout=30,
-            )
+            ray.get(engine.init.remote(
+                dist_init_addr=f"{host}:{port}",
+                port=int(port),
+                nccl_port=None,
+                host=host,
+                router_ip=request.external_router_addr or self.server.router_ip,
+                router_port=request.external_router_addr or self.server.router_port,
+            ), timeout=30)
         except Exception as e:
             request.status = "FAILED"
             request.error_message = f"Failed to connect to {addr}: {e}"
             await self._rollback_engines(new_engines)
             return
-
+        
         new_engines.append(engine)
-
+    
     # 2. 健康检查
     request.status = "HEALTH_CHECKING"
     # ... 同 ray_native
-
+    
     # 3. 权重同步延迟到 Actor 的 DCS 同步完成后
     # 注意：不在扩容时同步权重，而是等待 Actor 调用 sync_weights_for_scaled_out_engines()
-
+    
     # 4. Router 注册 (如果使用本地 router)
     if not request.external_router_addr:
         await self._register_engines_to_router(new_engines)
-
+    
     # 5. 创建 EngineGroup 并加入
     new_group = EngineGroup(
         args=self.args,
@@ -628,22 +630,22 @@ PENDING → DRAINING → REMOVING → COMPLETED
 ```python
 @dataclass
 class ScaleInRequest:
-    request_id: str  # UUID，唯一标识
-    status: str  # 状态机状态
-    num_replicas: int  # 预期缩容到的目标副本数（绝对值，非要缩的数量）
-    target_engines: list[str]  # 待移除引擎地址/ID（仅当 num_replicas=0 时生效）
-    created_at: float  # 创建时间戳
-    updated_at: float  # 最后更新时间戳
-    timeout_secs: float  # 总体超时时间
-    force: bool  # 是否强制缩容
-    dry_run: bool  # 是否仅预览
+    request_id: str                    # UUID，唯一标识
+    status: str                        # 状态机状态
+    num_replicas: int                  # 预期缩容到的目标副本数（绝对值，非要缩的数量）
+    target_engines: list[str]          # 待移除引擎地址/ID（仅当 num_replicas=0 时生效）
+    created_at: float                  # 创建时间戳
+    updated_at: float                  # 最后更新时间戳
+    timeout_secs: float                # 总体超时时间
+    force: bool                        # 是否强制缩容
+    dry_run: bool                      # 是否仅预览
 
     # 追踪信息
-    selected_engines: list[str]  # 选中待移除的引擎 ID 列表
-    removed_engines: list[str]  # 已成功移除的引擎 ID
-    failed_engines: list[str]  # 移除失败的引擎 ID
-    error_message: str | None  # 错误信息
-    partial_samples_recovered: int  # 回收的部分样本数
+    selected_engines: list[str]        # 选中待移除的引擎 ID 列表
+    removed_engines: list[str]         # 已成功移除的引擎 ID
+    failed_engines: list[str]          # 移除失败的引擎 ID
+    error_message: str | None          # 错误信息
+    partial_samples_recovered: int     # 回收的部分样本数
 ```
 
 #### API 接口设计
@@ -819,11 +821,11 @@ def _select_engines_for_removal(self, request: ScaleInRequest, srv) -> list:
     缩容优先级：
     1. LIFO: 优先缩减最后加入的 EngineGroup (最近扩容的)
     2. 在同一 EngineGroup 内从后往前选 node0_idx
-
+    
     行为由请求参数决定（无需 mode 字段）：
     - num_replicas > 0: 按数量缩容，num_replicas 是目标副本数（绝对值）
     - num_replicas = 0 + target_engines: 按目标缩容
-
+    
     返回: list[tuple[EngineGroup, int]]  —— (group, node0_idx)
     """
     candidates = []
@@ -842,7 +844,8 @@ def _select_engines_for_removal(self, request: ScaleInRequest, srv) -> list:
     else:
         # 按目标缩容：精确匹配引擎 ID
         target_set = set(request.target_engines)
-        candidates = [(g, idx) for g, idx in candidates if f"group_{g.rank_offset}_engine_{idx}" in target_set]
+        candidates = [(g, idx) for g, idx in candidates
+                       if f"group_{g.rank_offset}_engine_{idx}" in target_set]
     return candidates
 ```
 

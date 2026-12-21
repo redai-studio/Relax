@@ -167,7 +167,6 @@ Only needed for **multi-turn** or **tool-calling** recipes. Skip for pure single
 from verl.tools.base_tool import BaseTool
 from verl.tools.schemas import OpenAIFunctionToolSchema, ToolResponse
 
-
 class MyTool(BaseTool):
     def __init__(self, config: dict, tool_schema: OpenAIFunctionToolSchema):
         super().__init__(config, tool_schema)
@@ -337,7 +336,6 @@ verl parquet files are **not directly compatible** with Relax. You must write a 
 # scripts/tools/process_<algo>.py — conversion script template
 import pandas as pd
 
-
 def convert_row(row):
     result = {
         "prompt": row["prompt"],  # keep chat format as-is
@@ -350,7 +348,6 @@ def convert_row(row):
     if "extra_info" in row:
         result["extra_info"] = row["extra_info"]
     return result
-
 
 df = pd.read_parquet("verl_data/train.parquet")
 df_out = pd.DataFrame([convert_row(row) for _, row in df.iterrows()])
@@ -781,24 +778,20 @@ from relax.utils.types import Sample
 
 _client = httpx.AsyncClient(timeout=60)
 
-
 async def reward_func(args, sample: Sample, **kwargs):
     """LLM-as-Judge reward using async HTTP."""
     judge_url = getattr(args, "judge_url", "http://localhost:8000/v1/chat/completions")
     judge_model = getattr(args, "judge_model", "judge-model")
 
-    resp = await _client.post(
-        judge_url,
-        json={
-            "model": judge_model,
-            "messages": [
-                {"role": "system", "content": "Rate the following answer..."},
-                {"role": "user", "content": f"Question: {sample.prompt}\nAnswer: {sample.response}"},
-            ],
-            "max_tokens": 64,
-            "temperature": 0,
-        },
-    )
+    resp = await _client.post(judge_url, json={
+        "model": judge_model,
+        "messages": [
+            {"role": "system", "content": "Rate the following answer..."},
+            {"role": "user", "content": f"Question: {sample.prompt}\nAnswer: {sample.response}"},
+        ],
+        "max_tokens": 64,
+        "temperature": 0,
+    })
     result = resp.json()
     score_text = result["choices"][0]["message"]["content"]
     score = float(score_text.strip()) / 10.0  # normalize

@@ -85,7 +85,6 @@ def normalize_my_strategy(args, samples, raw_rewards):
     ...
     return normalized  # 每个 sample 一个标量
 
-
 REWARD_NORMALIZERS["my_strategy"] = normalize_my_strategy
 ```
 
@@ -97,7 +96,6 @@ REWARD_NORMALIZERS["my_strategy"] = normalize_my_strategy
 def advantage_my_algo(args, *, rewards, kl, **_unused):
     ...
     return advantages, returns
-
 
 ADVANTAGE_FNS["my_algo"] = advantage_my_algo
 ```

@@ -54,7 +54,8 @@ The bridge registers the HF architecture name:
     source="DotsOCRForCausalLM",
     target=DotsOCRModel,
 )
-class DotsOCRBridge(MegatronModelBridge): ...
+class DotsOCRBridge(MegatronModelBridge):
+    ...
 ```
 
 The `source` value must match the HF checkpoint architecture. Import the Megatron package from `relax/models/__init__.py` so the registration runs before `AutoBridge.from_hf_pretrained(...)`.

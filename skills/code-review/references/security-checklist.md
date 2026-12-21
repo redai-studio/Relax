@@ -51,12 +51,9 @@ ______________________________________________________________________
 ```python
 # Bad: non-atomic increment
 counter = 0
-
-
 def increment():
     global counter
     counter += 1  # Not atomic!
-
 
 # Good: use lock
 with lock:

@@ -301,7 +301,7 @@ class IndexManager:
                 crossed_epoch = True
                 remaining = self.total_size
             take = min(n - len(indices), remaining)
-            indices.extend(self.indices[self.position : self.position + take])
+            indices.extend(self.indices[self.position:self.position + take])
             self.position += take
         return indices, crossed_epoch
 ```
@@ -404,7 +404,6 @@ def get_state(self) -> dict:
         "total_processed": self._total_processed,
     }
 
-
 def load_state(self, state: dict) -> None:
     self.index_manager.load_state(state)
     self._filter_count = state.get("filter_count", 0)
@@ -429,7 +428,6 @@ def _create_dataset(args, tokenizer, processor):
 
     if use_streaming:
         from relax.utils.data.streaming_dataset import StreamingDataset
-
         return StreamingDataset(
             path=args.prompt_data,
             tokenizer=tokenizer,

@@ -85,7 +85,7 @@ config = DCSConfig(
     heartbeat_interval_seconds=5.0,
     heartbeat_timeout_seconds=30.0,
     checkpoint_dir="/checkpoints",
-    tensor_fusion_threshold=1024 * 1024,  # 1MB
+    tensor_fusion_threshold=1024*1024,  # 1MB
     enable_metrics=True,
 )
 ```
@@ -150,14 +150,13 @@ ______________________________________________________________________
 
 ```python
 metrics = MetricsCollector()
-metrics.record_send(bytes_sent=1024 * 1024, duration=0.05)
+metrics.record_send(bytes_sent=1024*1024, duration=0.05)
 print(metrics.export_prometheus())  # Prometheus 格式
 
 # 全局实例
 from relax.distributed.checkpoint_service.metrics import get_metrics
-
 metrics = get_metrics()
-metrics.record_save(bytes_saved=5 * 1024 * 1024, duration=1.2)
+metrics.record_save(bytes_saved=5*1024*1024, duration=1.2)
 ```
 
 ______________________________________________________________________
@@ -312,12 +311,12 @@ ______________________________________________________________________
 #### 属性：
 
 ```python
-client.role  # 逻辑角色名称
-client.rank  # 角色内的 rank
-client.world_size  # 角色内的总进程数
-client.node_id  # 唯一标识符
-client.is_registered  # 注册状态
-client.backend  # 通信后端实例
+client.role          # 逻辑角色名称
+client.rank          # 角色内的 rank
+client.world_size    # 角色内的总进程数
+client.node_id       # 唯一标识符
+client.is_registered # 注册状态
+client.backend       # 通信后端实例
 ```
 
 #### 使用示例：
@@ -325,7 +324,6 @@ client.backend  # 通信后端实例
 ```python
 import asyncio
 from relax.distributed.checkpoint_service import CheckpointEngineClient, BackendType
-
 
 async def main():
     client = CheckpointEngineClient(
@@ -351,7 +349,6 @@ async def main():
     await client.init_process_groups_for_actor_fwd_ref(rollout_id=100)
 
     await client.stop()
-
 
 asyncio.run(main())
 ```
@@ -558,7 +555,10 @@ serve.run(DCSCoordinator.bind(config=config), name="dcs_coordinator", route_pref
 **使用示例：**
 
 ```python
-manager = TopologyManager(config=TopologyConfig(role_mappings={"actor": "rollout"}), heartbeat_timeout=30.0)
+manager = TopologyManager(
+    config=TopologyConfig(role_mappings={"actor": "rollout"}),
+    heartbeat_timeout=30.0
+)
 
 # 注册节点
 manager.register(RoleInfo(role_name="actor", rank=0, ip="10.0.0.1", port=20000))
@@ -682,9 +682,9 @@ config.pinned_memory = True  # 默认，推荐用于 GPU
 ### TCP 设置
 
 ```python
-config.tcp_nodelay = True  # 禁用 Nagle 算法
-config.tcp_buffer_size = 65536  # 64KB 缓冲区
-config.comm_base_port = 20000  # 基础端口
+config.tcp_nodelay = True              # 禁用 Nagle 算法
+config.tcp_buffer_size = 65536         # 64KB 缓冲区
+config.comm_base_port = 20000          # 基础端口
 ```
 
 ### 心跳
@@ -692,8 +692,8 @@ config.comm_base_port = 20000  # 基础端口
 针对网络可靠性调整：
 
 ```python
-config.heartbeat_interval_seconds = 5.0  # 每 5 秒
-config.heartbeat_timeout_seconds = 30.0  # 30 秒截止
+config.heartbeat_interval_seconds = 5.0   # 每 5 秒
+config.heartbeat_timeout_seconds = 30.0   # 30 秒截止
 ```
 
 ______________________________________________________________________
@@ -791,7 +791,7 @@ role_info = RoleInfo(
         "is_pp_src_rank": True,
         "master_address": "<node-ip>",
         "master_port": 29500,
-    },
+    }
 )
 ```
 

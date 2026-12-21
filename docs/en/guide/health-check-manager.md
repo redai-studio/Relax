@@ -77,12 +77,12 @@ Each service has a `ServiceHealthState` dataclass:
 ```python
 @dataclass
 class ServiceHealthState:
-    healthy: bool = True  # Current health status
-    error: Optional[str] = None  # Error message if unhealthy
-    last_heartbeat: float = time.time()  # Last heartbeat timestamp
-    current_step: int = 0  # Latest reported training step
-    task_running: bool = False  # Whether the service task is running
-    restart_count: int = 0  # Number of restarts for this service
+    healthy: bool = True              # Current health status
+    error: Optional[str] = None       # Error message if unhealthy
+    last_heartbeat: float = time.time() # Last heartbeat timestamp
+    current_step: int = 0             # Latest reported training step
+    task_running: bool = False        # Whether the service task is running
+    restart_count: int = 0            # Number of restarts for this service
 ```
 
 ## Detection Mechanisms

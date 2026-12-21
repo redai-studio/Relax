@@ -80,12 +80,12 @@ ______________________________________________________________________
 
 ```python
 class ROLES(StrEnum):
-    actor: str = "actor"  # 策略模型训练
-    critic: str = "critic"  # 价值模型训练（可选）
-    rollout: str = "rollout"  # SGLang 推理引擎，生成采样数据
+    actor: str = "actor"         # 策略模型训练
+    critic: str = "critic"       # 价值模型训练（可选）
+    rollout: str = "rollout"     # SGLang 推理引擎，生成采样数据
     advantages: str = "advantages"  # 优势和回报计算
-    reference: str = "reference"  # 参考模型前向计算（KL 散度）
-    actor_fwd: str = "actor_fwd"  # 当前策略前向计算（log prob）
+    reference: str = "reference"   # 参考模型前向计算（KL 散度）
+    actor_fwd: str = "actor_fwd"   # 当前策略前向计算（log prob）
 ```
 
 **角色选择逻辑**（`relax/utils/const.py:process_role()`）：
@@ -93,7 +93,7 @@ class ROLES(StrEnum):
 ```python
 def process_role(config):
     if config.fully_async:
-        return ROLES  # 全部 6 个角色
+        return ROLES           # 全部 6 个角色
     else:
         return ROLES_COLOCATE  # 仅 actor, critic, rollout
 ```
@@ -151,20 +151,10 @@ SimpleStorage 不设固定行数上限（`total_storage_size=None`），这不�
 class StreamingDataset(IterableDataset):
     """流式数据集，支持从 TransferQueue 动态拉取数据"""
 
-    def __init__(
-        self,
-        config,
-        batch_size,
-        micro_batch_size,
-        data_fields,
-        partition_id,
-        task_name,
-        dp_rank,
-        fetch_batch_fn,
-        process_batch_fn,
-    ):
-        self.buffer = []  # 缓存已获取的批次
-        self.batch_index = 0  # 当前消费位置
+    def __init__(self, config, batch_size, micro_batch_size, data_fields,
+                 partition_id, task_name, dp_rank, fetch_batch_fn, process_batch_fn):
+        self.buffer = []       # 缓存已获取的批次
+        self.batch_index = 0   # 当前消费位置
 
     def __iter__(self):
         while not consumed:
@@ -190,7 +180,8 @@ Fully Async 模式使用定制的 `get_data_from_transfer_queue()` 函数（`rel
 
 ```python
 # broadcast_pp 是 fully_async 的反向标记
-fetch_batch_fn = partial(get_data_from_transfer_queue, broadcast_pp=not getattr(args, "fully_async", False))
+fetch_batch_fn = partial(get_data_from_transfer_queue,
+                         broadcast_pp=not getattr(args, "fully_async", False))
 ```
 
 **广播策略差异**：
@@ -222,9 +213,11 @@ def create_stream_dataloader(args, rollout_id, task_name, data_fields, dp_rank):
     dataloader = StreamingDataLoader(dataset)
 
     # 计算每个 rollout 的训练步数
-    num_steps_per_rollout = args.rollout_batch_size * args.n_samples_per_prompt // args.global_batch_size
+    num_steps_per_rollout = (args.rollout_batch_size * args.n_samples_per_prompt
+                            // args.global_batch_size)
     num_microbatches = [
-        args.global_batch_size // dp_world_size // args.micro_batch_size for _ in range(num_steps_per_rollout)
+        args.global_batch_size // dp_world_size // args.micro_batch_size
+        for _ in range(num_steps_per_rollout)
     ]
     return [dataloader for _ in range(vpp_size)], num_microbatches
 ```
@@ -286,7 +279,7 @@ self.checkpoint_engine_client = run(
     create_client(
         args=self.args,
         coordinator_url=self.args.coordinator_url,
-        role=role,  # "actor", "actor_fwd", 或 "reference"
+        role=role,       # "actor", "actor_fwd", 或 "reference"
         rank=dist.get_rank(),
         model=self.model,
         model_name=...,
@@ -335,12 +328,14 @@ ActorFwd 和 Reference 通过 DCS 的 PP-aware 通信组接收权重：
 async def init_process_groups_for_actor_fwd_ref(self, rollout_id):
     # 检查是否需要更新 Reference（按 ref_update_interval）
     self.need_update_ref = (
-        self.args.ref_update_interval is not None and (rollout_id + 1) % self.args.ref_update_interval == 0
+        self.args.ref_update_interval is not None
+        and (rollout_id + 1) % self.args.ref_update_interval == 0
     )
     # 从 Coordinator 获取通信组信息
     data = await self._http_client.get(
         f"{self.coordinator_url}/get_model_update_group_ranks",
-        params={"role": self.role, "rank": self.rank, "need_update_ref": self.need_update_ref},
+        params={"role": self.role, "rank": self.rank,
+                "need_update_ref": self.need_update_ref},
     )
     # 初始化 NCCL process group
     self._backend.init_process_groups_for_actor_fwd_ref(data)
@@ -470,7 +465,9 @@ while True:
         partition_list = run(self.data_system_client.async_get_partition_list())
         rollout_done = local_step + 1 == self.config.num_rollout
 
-        should_continue = rollout_done or satisfy_staleness(partition_list, local_step, self.config.max_staleness)
+        should_continue = rollout_done or satisfy_staleness(
+            partition_list, local_step, self.config.max_staleness
+        )
 
         if not should_continue:
             # Rollout 领先太多，等待 Actor 消费数据
@@ -521,7 +518,6 @@ def _background_run(self):
         run(self.data_system_client.async_clear_partition(f"train_{self.step}"))
         self.step += 1
 
-
 def _execute_training(self):
     if self.config.fully_async:
         ray.get(self.actor_model.train_fully_async(self.step))
@@ -550,9 +546,8 @@ async def train_async(self, rollout_id):
 
     # 2. 执行 Megatron 训练
     with timer("actor_train"):
-        train(
-            rollout_id, self.model, self.optimizer, self.opt_param_scheduler, self.data_iterator, self.num_microbatches
-        )
+        train(rollout_id, self.model, self.optimizer,
+              self.opt_param_scheduler, self.data_iterator, self.num_microbatches)
 
     # 3. 检查服务健康状态
     rollout_only, actor_fwd_only = self._check_services_health()
@@ -600,7 +595,9 @@ async def can_do_update_weight_for_async(self):
         # 检查当前 partition 的数据是否已被消费（已写入 TransferQueue）
         if self.data_system_client.check_production_status(
             ["tokens"], f"train_{self.step - 1}"
-        ) or self.data_system_client.check_production_status(["tokens"], f"train_{self.step}"):
+        ) or self.data_system_client.check_production_status(
+            ["tokens"], f"train_{self.step}"
+        ):
             self.status = "paused"  # 暂停 rollout 循环
             ray.get(self.rollout_manager.health_monitoring_pause.remote())
             return 1

@@ -492,7 +492,10 @@ def advantage_func(
     main_scores = [float(exports["main"]["outcome"]) for exports in metadata_by_slot]
     mean = statistics.fmean(main_scores)
     return [
-        {name: (score - mean) * float(metadata.get("usefulness", 1.0)) for name, metadata in exports.items()}
+        {
+            name: (score - mean) * float(metadata.get("usefulness", 1.0))
+            for name, metadata in exports.items()
+        }
         for exports, score in zip(metadata_by_slot, main_scores)
     ]
 ```

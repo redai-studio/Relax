@@ -82,12 +82,12 @@ In Fully Async mode, the system deploys 6 roles (defined by the `ROLES` StrEnum 
 
 ```python
 class ROLES(StrEnum):
-    actor: str = "actor"  # Policy model training
-    critic: str = "critic"  # Value model training (optional)
-    rollout: str = "rollout"  # SGLang inference engine, generates samples
-    advantages: str = "advantages"  # Advantage and return computation
-    reference: str = "reference"  # Reference model forward (KL divergence)
-    actor_fwd: str = "actor_fwd"  # Current policy forward (log prob)
+    actor: str = "actor"           # Policy model training
+    critic: str = "critic"         # Value model training (optional)
+    rollout: str = "rollout"       # SGLang inference engine, generates samples
+    advantages: str = "advantages" # Advantage and return computation
+    reference: str = "reference"   # Reference model forward (KL divergence)
+    actor_fwd: str = "actor_fwd"   # Current policy forward (log prob)
 ```
 
 Role selection logic (`relax/core/registry.py`):
@@ -95,7 +95,7 @@ Role selection logic (`relax/core/registry.py`):
 ```python
 def process_role(config):
     if config.fully_async:
-        return ROLES  # All 6 roles
+        return ROLES           # All 6 roles
     else:
         return ROLES_COLOCATE  # Only actor, critic, rollout
 ```
@@ -153,20 +153,10 @@ In Fully Async mode, Actor uses `StreamingDataLoader` for **streaming data consu
 class StreamingDataset(IterableDataset):
     """Streaming dataset that dynamically fetches data from TransferQueue"""
 
-    def __init__(
-        self,
-        config,
-        batch_size,
-        micro_batch_size,
-        data_fields,
-        partition_id,
-        task_name,
-        dp_rank,
-        fetch_batch_fn,
-        process_batch_fn,
-    ):
-        self.buffer = []  # Cache for fetched batches
-        self.batch_index = 0  # Current consumption position
+    def __init__(self, config, batch_size, micro_batch_size, data_fields,
+                 partition_id, task_name, dp_rank, fetch_batch_fn, process_batch_fn):
+        self.buffer = []       # Cache for fetched batches
+        self.batch_index = 0   # Current consumption position
 
     def __iter__(self):
         while not consumed:
@@ -192,7 +182,8 @@ Fully Async mode uses a customized `get_data_from_transfer_queue()` function (`r
 
 ```python
 # broadcast_pp is the inverse of fully_async
-fetch_batch_fn = partial(get_data_from_transfer_queue, broadcast_pp=not getattr(args, "fully_async", False))
+fetch_batch_fn = partial(get_data_from_transfer_queue,
+                         broadcast_pp=not getattr(args, "fully_async", False))
 ```
 
 **Broadcast strategy differences**:
@@ -224,9 +215,11 @@ def create_stream_dataloader(args, rollout_id, task_name, data_fields, dp_rank):
     dataloader = StreamingDataLoader(dataset)
 
     # Compute training steps per rollout
-    num_steps_per_rollout = args.rollout_batch_size * args.n_samples_per_prompt // args.global_batch_size
+    num_steps_per_rollout = (args.rollout_batch_size * args.n_samples_per_prompt
+                            // args.global_batch_size)
     num_microbatches = [
-        args.global_batch_size // dp_world_size // args.micro_batch_size for _ in range(num_steps_per_rollout)
+        args.global_batch_size // dp_world_size // args.micro_batch_size
+        for _ in range(num_steps_per_rollout)
     ]
     return [dataloader for _ in range(vpp_size)], num_microbatches
 ```
@@ -420,7 +413,6 @@ def _background_run(self):
         run(self.data_system_client.async_clear_partition(f"train_{local_step}"))
         with self._lock:
             self.step += 1
-
 
 def _execute_training(self):
     if self.step < self.config.num_critic_only_steps:

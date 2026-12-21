@@ -174,7 +174,7 @@ FSDP 后端直接使用 HuggingFace 模型，权重名就是 HF 原生名称，*
 不同模型 prefix 深度可能不同。如 Qwen3.5 多了 `language_model` 层，需要在转换器开头归一化：
 ```python
 if name.startswith("module.module.language_model."):
-    name = "module.module." + name[len("module.module.language_model.") :]
+    name = "module.module." + name[len("module.module.language_model."):]
 ```
 
 ### 2. 多模态子模型绕过 TP
@@ -204,7 +204,6 @@ Bridge 自动处理名称转换，但 `all_gather_param`/`chunk_param` 中的自
 模型特有参数通过 `get_hf_config()` 获取（`@lru_cache`，只加载一次）：
 ```python
 from slime.utils.misc import get_hf_config
-
 config = get_hf_config(args.hf_checkpoint)  # .text_config.xxx
 ```
 
@@ -212,7 +211,7 @@ config = get_hf_config(args.hf_checkpoint)  # .text_config.xxx
 共卡模式使用 `UpdateWeightFromTensor`，内部通过 `HfWeightIteratorBase.create()` 根据 `megatron_to_hf_mode` 选择迭代器。raw 模式需要 `convert_to_global_name=True`（将 VP/PP 局部层索引转换为全局索引），bridge 模式不需要：
 ```python
 # actor.py:154
-convert_to_global_name = args.megatron_to_hf_mode == "raw"
+convert_to_global_name=args.megatron_to_hf_mode == "raw"
 ```
 
 ## Validation Checklist

@@ -87,7 +87,8 @@ Bridge 注册关系如下：
     source="DotsOCRForCausalLM",
     target=DotsOCRModel,
 )
-class DotsOCRBridge(MegatronModelBridge): ...
+class DotsOCRBridge(MegatronModelBridge):
+    ...
 ```
 
 `source` 必须匹配 HF checkpoint 中的模型架构名。否则 `AutoBridge.from_hf_pretrained(...)` 找不到对应 bridge，训练侧模型无法构建或会错误落到其他 bridge。
@@ -364,7 +365,8 @@ Megatron 侧通过 Bridge 注册：
     source="DotsOCRForCausalLM",
     target=DotsOCRModel,
 )
-class DotsOCRBridge(MegatronModelBridge): ...
+class DotsOCRBridge(MegatronModelBridge):
+    ...
 ```
 
 `relax/models/__init__.py` 会导入 `relax.models.dots_ocr.megatron`，从而触发 bridge 注册。训练启动后，Relax 的 Megatron backend 会调用 `AutoBridge.from_hf_pretrained(...)`，根据 HF checkpoint 的架构名找到 `DotsOCRBridge`。

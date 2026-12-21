@@ -150,7 +150,7 @@ adapter = _AppriseAdapter(args)
 adapter.send_alert(
     title="Custom Alert",
     message="Abnormal situation detected, please check",
-    level="warning",  # info, warning, error
+    level="warning"  # info, warning, error
 )
 ```
 
@@ -163,15 +163,11 @@ from relax.utils.tracking_utils import init_tracking, log, finish_tracking
 init_tracking(args)
 
 # Log metrics (will automatically send notifications)
-log(
-    args,
-    {
-        "step": 100,
-        "rollout/raw_reward": 0.75,
-        "train/grad_norm": 1.23,
-    },
-    step_key="step",
-)
+log(args, {
+    "step": 100,
+    "rollout/raw_reward": 0.75,
+    "train/grad_norm": 1.23,
+}, step_key="step")
 
 # Call when training completes
 finish_tracking(args)

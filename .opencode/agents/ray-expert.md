@@ -68,8 +68,8 @@ Relax wraps training workers as Ray actors. Key pattern:
 
 ```python
 # Define actor class (not decorated at definition time)
-class MegatronTrainRayActor(TrainRayActor): ...
-
+class MegatronTrainRayActor(TrainRayActor):
+    ...
 
 # Decorate at instantiation time with resource requirements
 TrainRayActor = ray.remote(num_gpus=1, runtime_env={"env_vars": env_vars})(actor_impl)
@@ -99,7 +99,6 @@ master_addr, master_port = ray.get(actor.get_master_addr_and_port.remote())
 
 # Batch blocking get -- wait for all actors
 ray.get([actor.train.remote(rollout_id) for actor in self._actor_handlers])
-
 
 # Async refs (return ObjectRef list, don't block)
 def async_init(self, args, role, with_ref=False):
@@ -143,7 +142,7 @@ Ray normally manages `CUDA_VISIBLE_DEVICES`. In Relax, we override this behavior
 NOSET_VISIBLE_DEVICES_ENV_VARS_LIST = [
     "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES",
     "RAY_EXPERIMENTAL_NOSET_ROCR_VISIBLE_DEVICES",
-    ...,
+    ...
 ]
 env_vars = {name: "1" for name in NOSET_VISIBLE_DEVICES_ENV_VARS_LIST}
 ```
@@ -173,7 +172,6 @@ After PG creation, Relax probes GPU assignments to build a deterministic mapping
 class InfoActor:
     def get_ip_and_gpu_id(self):
         return ray.util.get_node_ip_address(), ray.get_gpu_ids()[0]
-
 
 # Spawn one InfoActor per bundle, collect (IP, GPU_ID), then sort
 info_actors = [
@@ -380,7 +378,8 @@ class RolloutManager(ReloadableMixin):
     ...
 
     @ray.method(concurrency_group="health_monitoring")
-    def set_force_unhealthy(self, engine_id: int) -> None: ...
+    def set_force_unhealthy(self, engine_id: int) -> None:
+        ...
 ```
 
 This prevents health check RPCs from being blocked by long-running rollout operations.
