@@ -384,9 +384,18 @@ def disconnect_rollout_engines_from_distributed(
     dist.destroy_process_group(model_update_groups)
     if on_local_destroy is not None:
         on_local_destroy()
-    results = ray.get(refs, timeout=35) if strict else ray.get(refs)
-    if strict and any(not isinstance(result, dict) or result.get("success") is not True for result in results):
-        raise RuntimeError(f"Engine did not acknowledge destruction of weight-update group {group_name}")
+    if strict:
+        # A dead receiver has no group left to destroy. Still require every live peer's acknowledgment.
+        deadline = time.monotonic() + 35
+        for ref in refs:
+            try:
+                result = ray.get(ref, timeout=max(0, deadline - time.monotonic()))
+            except ray.exceptions.ActorDiedError:
+                continue
+            if not isinstance(result, dict) or result.get("success") is not True:
+                raise RuntimeError(f"Engine did not acknowledge destruction of weight-update group {group_name}")
+    else:
+        ray.get(refs)
     # Wait for NCCL socket ports to be released by the OS
     time.sleep(2.0)
 
