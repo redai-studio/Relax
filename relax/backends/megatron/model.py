@@ -642,8 +642,20 @@ def setup_model_and_optimizer(
         if role in ("reference", "actor_fwd"):
             # Forward-only workers inherit the actor's settings but have no DDP main_grad.
             args.moe_enable_ultraep = False
-        elif args.offload_train or args.use_megatron_fsdp:
-            raise ValueError("UltraEP requires resident parameters with Megatron DDP")
+        elif args.use_megatron_fsdp:
+            raise ValueError("UltraEP requires Megatron DDP")
+        elif args.offload_train and not (
+            role == "actor"
+            and args.colocate
+            and args.selective_offload
+            and args.keep_train_process_groups
+            and not args.fully_async
+            and not args.hybrid
+        ):
+            raise ValueError(
+                "UltraEP train offload requires a synchronous Megatron DDP Actor with "
+                "--colocate --selective-offload --keep-train-process-groups"
+            )
     skip_nonfinite = configure_nonfinite_guard(args)
 
     if getattr(args, "use_megatron_fsdp", False):
