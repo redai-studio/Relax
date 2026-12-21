@@ -5732,7 +5732,9 @@ def _start_rollout_servers_impl(args, pg, started_groups: list[EngineGroup]) -> 
             for group in model_cfg.engine_groups:
                 if group.worker_type == "placeholder":
                     continue
-                for field in ("dp_size", "pp_size", "attn_dp_size"):
+                # Attention-DP engines are allowed: the CLI-level check in
+                # validate_fsdp_turbo_args documents the sync-path support.
+                for field in ("dp_size", "pp_size"):
                     value = group.overrides.get(field, getattr(args, f"sglang_{field}", 1))
                     if int(value or 1) != 1:
                         raise ValueError(f"fsdp_turbo weight synchronization requires final SGLang {field}=1")
