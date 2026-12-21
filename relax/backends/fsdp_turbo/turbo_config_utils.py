@@ -286,8 +286,8 @@ def validate_fsdp_turbo_args(args) -> None:
             problems.append("fsdp_turbo weight synchronization requires --sglang-pp-size 1")
         if int(getattr(args, "sglang_dp_size", 1) or 1) != 1:
             problems.append("fsdp_turbo weight synchronization requires --sglang-dp-size 1")
-        if int(getattr(args, "sglang_attn_dp_size", 1) or 1) != 1:
-            problems.append("fsdp_turbo weight synchronization requires --sglang-attn-dp-size 1")
+        # Engine-level DP/PP stay rejected; attention-DP (--sglang-attn-dp-size)
+        # is supported by the sync paths.
         rows = int(args.rollout_batch_size or 0) * int(args.n_samples_per_prompt or 1)
         if rows != int(args.global_batch_size or rows):
             problems.append(

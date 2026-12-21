@@ -108,7 +108,29 @@ def endpoint_identity_dict(device: torch.device, generation: str = "shard-p2p") 
     return result
 
 
-IPC_DTYPES = {str(dtype): dtype for dtype in (torch.bfloat16, torch.uint8, torch.float8_e4m3fn, torch.float32)}
+IPC_DTYPES = {
+    str(dtype): dtype for dtype in (torch.bfloat16, torch.float16, torch.uint8, torch.float8_e4m3fn, torch.float32)
+}
+
+
+def shard_p2p_quantization_supported(args: Any, quantization_config: Any) -> bool:
+    """Return True when online quantized Shard P2P direct sync supports
+    ``quantization_config`` on the current runtime."""
+    if not quantization_config:
+        return True
+    if not isinstance(quantization_config, dict):
+        return False
+    quant_method = quantization_config.get("quant_method")
+    if quant_method == "compressed-tensors":
+        return quantization_config.get("format") == "mxfp4-pack-quantized"
+    if quant_method == "fp8":
+        from relax.backends.megatron.weight_conversion.processors.quantizer_fp8 import resolve_fp8_block_quant_policy
+
+        try:
+            return resolve_fp8_block_quant_policy(args, quantization_config) is not None
+        except Exception:
+            return False
+    return False
 
 
 def shard_p2p_admission_reason(
@@ -144,8 +166,13 @@ def shard_p2p_admission_reason(
         return "LoRA enabled"
     if quantization_config is None:
         quantization_config = getattr(args, "quantization_config", None)
-    if quantization_config:
-        return "quantized weight sync enabled"
+    if quantization_config and not shard_p2p_quantization_supported(args, quantization_config):
+        qmethod = (
+            quantization_config.get("quant_method")
+            if isinstance(quantization_config, dict)
+            else type(quantization_config).__name__
+        )
+        return f"unsupported quantized weight sync ({qmethod!r})"
     if getattr(args, "use_megatron_fsdp", False):
         return "Megatron FSDP enabled"
     if getattr(args, "sglang_speculative_algorithm", None):

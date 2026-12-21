@@ -5,6 +5,7 @@ import re
 import torch
 from megatron.core import mpu
 
+from relax.backends.megatron.weight_update.qwen_ple_filter import is_mindspeed_ple_table
 from relax.utils.logging_utils import get_logger
 from relax.utils.misc import get_hf_config
 
@@ -72,6 +73,11 @@ def chunk_param(
     # 1. expert_bias is not sharded
     if "expert_bias" in name:
         return full_param
+
+    if is_mindspeed_ple_table(name):
+        return full_param.chunk(mpu.get_expert_model_parallel_world_size(), dim=0)[
+            mpu.get_expert_model_parallel_rank()
+        ]
 
     if name.endswith(".per_layer_embedding.ple_embedding.ngram_embedding.weight") and not getattr(
         target_param, "tensor_model_parallel", False

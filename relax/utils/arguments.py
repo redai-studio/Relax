@@ -424,6 +424,14 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 default="thd",
                 help="The qkv layout for Megatron backend.",
             )
+            # Pinned Megatron-LM parsers exclude this TransformerConfig field from CLI generation;
+            # drop this registration once all supported CUDA/ROCm/NPU pins expose it natively.
+            reset_arg(
+                parser,
+                "--disable-parameter-transpose-cache",
+                action="store_true",
+                help="Recompute low-precision weight transposes instead of caching them across microbatches.",
+            )
             qsa_coeff_option = "--qsa-indexer-loss-coeff"
             if qsa_coeff_option in parser._option_string_actions:
                 # Megatron registers TransformerConfig fields on newer revisions.
@@ -974,6 +982,16 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                     "The name of the model, this is used to convert the megatron weights into huggingface format. "
                     "If not set, we will use `type(AutoConfig.from_pretrained(args.hf_checkpoint)).__name__.lower()` as model_name. "
                     "Also, sometimes this will help alleviate the bug that transformers cannot find certain model."
+                ),
+            )
+            parser.add_argument(
+                "--rollout-max-resamples",
+                type=_nonnegative_int,
+                default=1,
+                help=(
+                    "Maximum additional attempts per native, non-PD generation after a router "
+                    "call_upstream_request_error. Requires worker acknowledgment of the previous RID's abort. "
+                    "Defaults to 1. Set to 0 to disable resampling."
                 ),
             )
             parser.add_argument(
@@ -2097,6 +2115,9 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             reset_arg(parser, "--save", type=str, default=None)
             _add_step_or_epoch_interval(parser, "--save-interval")
             reset_arg(parser, "--async-save", action="store_true")
+            # Megatron disables --async-save unless a persistent checkpoint worker is
+            # requested; this port's parser snapshot predates the flag, so add it here.
+            reset_arg(parser, "--use-persistent-ckpt-worker", action="store_true", default=False)
             parser.add_argument(
                 "--save-lora-only",
                 action="store_true",

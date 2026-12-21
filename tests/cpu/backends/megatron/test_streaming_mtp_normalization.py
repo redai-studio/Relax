@@ -17,6 +17,7 @@ import pytest
 import torch
 
 from relax.backends.megatron.train_trace_ranges import train_range
+from relax.models.common.mtp_metrics import mtp_metric_scales
 from relax.utils.data.stream_dataloader import StreamingTQIterator
 from relax.utils.timer import Timer
 from relax.utils.tracing.train import trace_model_train
@@ -110,6 +111,7 @@ def _train_loop(monkeypatch, step, *, enable_mtp=True, per_token=False):
     namespace = {
         "trace_model_train": trace_model_train,
         "train_range": train_range,
+        "mtp_metric_scales": mtp_metric_scales,
         "observe_step": observe_step,
         "torch": torch,
         "Timer": Timer,
@@ -143,7 +145,7 @@ def _train_loop(monkeypatch, step, *, enable_mtp=True, per_token=False):
     _load("relax/utils/data/stream_dataloader.py", {"MicroBatchListIterator"}, namespace)
     _load(
         "relax/backends/megatron/model.py",
-        {"train", "_mtp_metric_scales", "_attach_mtp_forward_kwargs", "_prepare_mtp_training_window"},
+        {"train", "_attach_mtp_forward_kwargs", "_prepare_mtp_training_window"},
         namespace,
     )
 
@@ -225,11 +227,22 @@ def test_streaming_without_microbatch_mtp_normalization_stays_lazy(monkeypatch, 
         assert iterators == [stream]
         assert stream.offset == 0
         assert count == 1
-        assert len(list(iterators[0])) == 3
+        batches = list(iterators[0])
+        assert len(batches) == 3
+        if enable_mtp:
+            # The legacy tracker sums unweighted CE means across microbatches.
+            tracker["_relax_mtp_unscaled_ce"] = True
+            tracker["values"] = torch.tensor([sum(batch["mtp"] for batch, _ in batches)])
         return {}, 0.0
 
-    run, namespace, _, _ = _train_loop(monkeypatch, streaming_step, enable_mtp=enable_mtp, per_token=per_token)
+    run, namespace, tracker, logs = _train_loop(
+        monkeypatch, streaming_step, enable_mtp=enable_mtp, per_token=per_token
+    )
     run([stream], [1])
+    if enable_mtp:
+        assert logs[0]["train/mtp_raw_ce"] == pytest.approx(2.0)
+        assert logs[0]["train/mtp_objective"] == pytest.approx(0.2)
+        assert logs[0]["train/mtp_loss"] == pytest.approx(0.2)
 
 
 def test_streaming_mtp_rejects_an_empty_window_before_scheduling(monkeypatch):
