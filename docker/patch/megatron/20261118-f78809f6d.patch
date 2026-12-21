@@ -13332,18 +13332,24 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/absorbed_m
              if self.config.q_lora_rank is not None:
                  # q_compressed: [num_tokens, q_lora_rank]
                  # q: [num_tokens, n * (qk_head_dim + qk_pos_emb_head_dim)]
-@@ -808,6 +814,10 @@
+@@ -808,6 +814,16 @@
 
          return q_absorbed, kv_compressed, q_compressed
 
 +    @property
 +    def _gather_qo(self) -> bool:
-+        return self.training and getattr(self.config, "_relax_dsa_tp_split", False)
++        # Selective attention checkpoints expect Q with the K projection already absorbed.
++        return (
++            self.training
++            and getattr(self.config, "_relax_dsa_tp_split", False)
++            and not self.checkpoint_core_attention
++            and not self.recompute_up_proj
++        )
 +
      def _get_v_up_weight(self) -> torch.Tensor:
          """Return V up-projection weight in per-head layout."""
          _, v_up_weight = self._get_kv_up_weights()
-@@ -1057,11 +1067,19 @@
+@@ -1057,11 +1073,19 @@
                  position_ids=position_ids,
                  packed_seq_params=packed_seq_params,
                  attn_mask_type=self.attn_mask_type,
