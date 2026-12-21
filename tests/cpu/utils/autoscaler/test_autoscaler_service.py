@@ -4,13 +4,14 @@
 
 import asyncio
 import json
+import time
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from relax.utils.autoscaler.autoscaler_service import AutoscalerService, AutoscalerState
 from relax.utils.autoscaler.config import AutoscalerConfig
-from relax.utils.autoscaler.metrics_collector import AggregatedMetrics
+from relax.utils.autoscaler.metrics_collector import AggregatedMetrics, MetricsCollector
 from relax.utils.autoscaler.scaling_decision import ScalingAction, ScalingDecision, ScalingDecisionEngine
 
 
@@ -903,3 +904,63 @@ def test_genrm_scale_out_completion_restarts_cooldown(status):
     svc._state.pending_requests = [{"request_id": "op", "action": "scale_out", "status": "PENDING"}]
     asyncio.run(svc._update_pending_requests())
     assert svc._state.last_scale_time == svc._state.scale_history[0]["completed_at"]
+
+
+def test_genrm_pending_allocation_does_not_count_towards_idle_window():
+    cfg = AutoscalerConfig(genrm_model="judge", evaluation_interval_secs=30)
+    cfg.scale_in_policy.condition_duration_secs = 120
+    clock = Mock(return_value=0)
+    engine = ScalingDecisionEngine(cfg, clock=clock)
+    idle = AggregatedMetrics(num_engines=2)
+    for t in range(0, 150, 30):
+        clock.return_value = t
+        engine.evaluate(idle, 3, None, None, [{"action": "scale_out", "status": "PENDING"}])
+    idle.num_engines = 3
+    for t in range(150, 270, 30):
+        clock.return_value = t
+        assert engine.evaluate(idle, 3, None, None, []).action == ScalingAction.NONE
+    clock.return_value = 270
+    assert engine.evaluate(idle, 3, None, None, []).action == ScalingAction.SCALE_IN
+
+
+def test_genrm_only_sustained_queue_can_reverse_recent_scale_in():
+    cfg = AutoscalerConfig(genrm_model="judge", max_engines=4, evaluation_interval_secs=30)
+    cfg.scale_out_policy.condition_duration_secs = 30
+    clock = Mock(return_value=0)
+    engine = ScalingDecisionEngine(cfg, clock=clock)
+    busy = AggregatedMetrics(num_engines=2, total_queue_reqs=200)
+    now = time.time()
+    assert engine.evaluate(busy, 2, now, ScalingAction.SCALE_IN, []).action == ScalingAction.NONE
+    clock.return_value = 30
+    assert engine.evaluate(busy, 2, now, ScalingAction.SCALE_OUT, []).action == ScalingAction.NONE
+    assert engine.evaluate(busy, 2, now, ScalingAction.SCALE_IN, [{"status": "PENDING"}]).action == ScalingAction.NONE
+    assert engine.evaluate(busy, 2, now, ScalingAction.SCALE_IN, []).action == ScalingAction.SCALE_OUT
+
+
+def test_genrm_latency_only_counts_new_observations_from_the_same_engine():
+    from unittest.mock import MagicMock
+
+    c = MetricsCollector(AutoscalerConfig(genrm_model="judge"))
+    c._session = MagicMock()
+    resp = c._session.get.return_value.__aenter__.return_value
+    resp.status = 200
+
+    def sample(n, slow, url="http://first"):
+        resp.text = AsyncMock(
+            return_value=(
+                f'sglang:time_to_first_token_seconds_bucket{{le="1"}} {n - slow}\n'
+                f'sglang:time_to_first_token_seconds_bucket{{le="+Inf"}} {n}\n'
+                f"sglang:time_to_first_token_seconds_count {n}\n"
+            )
+        )
+        snap = asyncio.run(c.collect_all([{"id": "one", "url": url}]))
+        assert snap
+        c.add_snapshot(snap)
+        return c.get_aggregated_metrics()
+
+    assert sample(100, 100).max_ttft_p95 == 0
+    assert sample(100, 100).max_ttft_p95 == 0
+    assert sample(102, 101).max_ttft_p95_overflow
+    assert not sample(103, 101).max_ttft_p95_overflow
+    assert sample(2, 2).max_ttft_p95 == 0
+    assert sample(4, 4, "http://replacement").max_ttft_p95 == 0

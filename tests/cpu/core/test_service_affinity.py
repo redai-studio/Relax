@@ -3,7 +3,7 @@
 """Tests for placement-group node affinity."""
 
 from argparse import Namespace
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -49,7 +49,8 @@ def _run_create_placement_group(num_gpus=2, node_group_affinity=True, cluster_re
         return MagicMock(name="pg")
 
     def _fake_ray_get(arg, **_kwargs):
-        # The probe returns one placement per bundle after pg.ready().
+        # Second call passes a list of get_gpu_placement futures -> return one
+        # (ip, gpu_id, node_id) tuple per bundle. First call is pg.ready() (unused).
         if isinstance(arg, list):
             return [("10.0.0.1", i, "node-1") for i in range(len(arg))]
         return None
@@ -296,8 +297,7 @@ def test_placement_sorts_nodes_numerically_then_gpu_and_releases_only_info_actor
     factory.assert_called_once_with([{"GPU": 1, "CPU": 1}] * 4, strategy="PACK")
     assert [entry.kwargs["placement_group_bundle_index"] for entry in strategy.call_args_list] == [0, 1, 2, 3]
     assert all(entry.kwargs["placement_group"] is pg for entry in strategy.call_args_list)
-    assert kill.call_count == len(info_actors)
-    kill.assert_has_calls([call(actor) for actor in info_actors], any_order=True)
+    assert [entry.args[0] for entry in kill.call_args_list] == info_actors
 
 
 def test_service_reuses_shared_pg_without_factory_or_cleanup():
@@ -395,8 +395,8 @@ def test_service_forwards_elastic_timeout_on_init_and_rebuild(elastic):
         assert service._ensure_placement_group() is new_pg
 
     assert mock_cpg.call_count == 2
-    for pg_call in mock_cpg.call_args_list:
-        assert pg_call.kwargs == {"num_gpus": 2, "node_group_affinity": True, "timeout": expected_timeout}
+    for call in mock_cpg.call_args_list:
+        assert call.kwargs == {"num_gpus": 2, "node_group_affinity": True, "timeout": expected_timeout}
     remove.assert_called_once_with(old_pg[0])
 
 
@@ -417,7 +417,7 @@ def test_create_pg_cold_start_without_accelerators_requests_gpu(monkeypatch, tim
     monkeypatch.setattr(module, "placement_group", _fake_pg)
     monkeypatch.setattr(module.device_utils, "get_ray_accelerator_name", lambda: "CPU")
     monkeypatch.setattr(module, "InfoActor", info_cls)
-    monkeypatch.setattr(module.ray, "get", MagicMock(side_effect=[None, [("192.0.2.2", 0, "node-1")]]))
+    monkeypatch.setattr(module.ray, "get", MagicMock(side_effect=[None, [("192.0.2.2", 0, "b")]]))
     monkeypatch.setattr(module.ray, "kill", MagicMock())
 
     if timeout is None:

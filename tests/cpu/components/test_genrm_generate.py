@@ -1,8 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import json
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -15,8 +14,7 @@ from relax.utils.genrm_client import GenRMClient
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("elastic", [False, True])
-async def test_genrm_generate_forwards_image_messages_to_judge(elastic):
+async def test_genrm_generate_forwards_image_messages_to_judge():
     messages = [
         {"role": "system", "content": "Judge the comparison."},
         {
@@ -29,15 +27,7 @@ async def test_genrm_generate_forwards_image_messages_to_judge(elastic):
         },
     ]
     replica = object.__new__(GenRM.func_or_class)
-    replica._elastic = elastic
-    if elastic:
-        manager = SimpleNamespace(
-            admit_genrm_request=SimpleNamespace(remote=AsyncMock(return_value=("judge.example.org", 80))),
-            finish_genrm_request=SimpleNamespace(remote=AsyncMock(return_value=False)),
-        )
-        replica.genrm_managers = {"vision": manager}
-    else:
-        replica._pick_engine = lambda key: (key, 0, "judge.example.org", 80)
+    replica._pick_engine = lambda key: (key, 0, "judge.example.org", 80)
     replica.instance_specs = {
         "vision": {
             "sampling_config": {"max_response_len": 128, "chat_template_kwargs": {"enable_thinking": False}},
@@ -48,7 +38,7 @@ async def test_genrm_generate_forwards_image_messages_to_judge(elastic):
 
     def engine(request: httpx.Request) -> httpx.Response:
         requests.append(request)
-        return httpx.Response(200, json={"choices": [{"message": {"content": "PASS"}, "finish_reason": "stop"}]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "PASS"}}]})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(engine)) as replica._http_client:
         result = await replica.generate(
@@ -62,10 +52,6 @@ async def test_genrm_generate_forwards_image_messages_to_judge(elastic):
     assert payload["chat_template_kwargs"] == {"enable_thinking": False}
     assert payload.get("max_completion_tokens", payload.get("max_tokens")) == 17
     assert result.response == "PASS"
-    if elastic:
-        assert sent.headers["x-relax-genrm-rid"] == payload["rid"]
-        manager.admit_genrm_request.remote.assert_awaited_once_with(payload["rid"])
-        manager.finish_genrm_request.remote.assert_awaited_once_with(payload["rid"], False)
 
 
 @pytest.mark.asyncio

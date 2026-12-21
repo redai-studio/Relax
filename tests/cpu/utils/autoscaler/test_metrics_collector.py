@@ -301,32 +301,3 @@ def test_aggregated_overflow_or_reduced_across_engines():
     agg = collector.get_aggregated_metrics()
     assert agg.max_queue_time_p95_overflow is True
     assert agg.max_ttft_p95_overflow is False
-
-
-def test_genrm_latency_only_counts_new_observations_from_the_same_engine():
-    from unittest.mock import AsyncMock, MagicMock
-
-    c = MetricsCollector(AutoscalerConfig(genrm_model="judge"))
-    c._session = MagicMock()
-    resp = c._session.get.return_value.__aenter__.return_value
-    resp.status = 200
-
-    def sample(n, slow, url="http://first"):
-        resp.text = AsyncMock(
-            return_value=(
-                f'sglang:time_to_first_token_seconds_bucket{{le="1"}} {n - slow}\n'
-                f'sglang:time_to_first_token_seconds_bucket{{le="+Inf"}} {n}\n'
-                f"sglang:time_to_first_token_seconds_count {n}\n"
-            )
-        )
-        snap = asyncio.run(c.collect_all([{"id": "one", "url": url}]))
-        assert snap
-        c.add_snapshot(snap)
-        return c.get_aggregated_metrics()
-
-    assert sample(100, 100).max_ttft_p95 == 0
-    assert sample(100, 100).max_ttft_p95 == 0
-    assert sample(102, 101).max_ttft_p95_overflow
-    assert not sample(103, 101).max_ttft_p95_overflow
-    assert sample(2, 2).max_ttft_p95 == 0
-    assert sample(4, 4, "http://replacement").max_ttft_p95 == 0

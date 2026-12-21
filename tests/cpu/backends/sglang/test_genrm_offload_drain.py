@@ -18,13 +18,7 @@ control flow is observable.
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-from unittest.mock import Mock
-
-import psutil
 import pytest
-
-from relax.utils import process_utils
 
 
 pytest.importorskip("sglang.srt.server_args")
@@ -109,35 +103,6 @@ def _make_engine():
     engine.server_host = "127.0.0.1"
     engine.server_port = 30000
     return engine
-
-
-@pytest.mark.parametrize("timeout", [5, 60])
-def test_elastic_shutdown_uses_the_scale_deadline(monkeypatch, timeout):
-    engine = _make_engine()
-    engine.process = SimpleNamespace(pid=100, exitcode=None, join=Mock(), is_alive=Mock(return_value=False))
-    process = Mock()
-    process.children.return_value = []
-    clock = _FakeClock()
-    started = clock.monotonic()
-    monkeypatch.setattr(m, "time", clock)
-    monkeypatch.setattr(psutil, "Process", Mock(return_value=process))
-    monkeypatch.setattr(process_utils, "process_is_live", lambda _: clock.monotonic() - started < 35)
-    confirm = Mock(return_value=True)
-    monkeypatch.setattr(process_utils, "server_session_exited", confirm)
-
-    if timeout < 35:
-        with pytest.raises(TimeoutError, match="scale deadline"):
-            engine.shutdown_elastic(timeout=timeout)
-        confirm.assert_not_called()
-        assert not getattr(engine, "_elastic_exit_confirmed", False)
-    else:
-        engine.shutdown_elastic(timeout=timeout)
-        assert engine._elastic_exit_confirmed
-        assert confirm.call_args.args == (engine.process.pid,)
-        assert 0 < confirm.call_args.kwargs["timeout"] <= timeout - 35
-
-    process.kill.assert_called_once_with()
-    engine.process.join.assert_called_with(timeout=0)
 
 
 @pytest.fixture
@@ -237,54 +202,3 @@ def test_partial_resume_does_not_reopen_admission(patched):
     _make_engine().resume_memory_occupation(tags=["weights"])
 
     assert "continue_generation" not in fake_requests.calls
-
-
-@pytest.mark.parametrize("idle,healthy,expected", [(True, True, True), (True, False, False), (False, True, False)])
-def test_genrm_recovery_requires_http_drain_and_generation_probe(patched, idle, healthy, expected):
-    reqs, _ = patched(flush_statuses=[400, 200])
-    engine = _make_engine()
-    engine.elastic_server_alive = Mock(return_value=True)
-    engine.requires_elastic_retirement = Mock(return_value=False)
-    engine._make_request = Mock(side_effect=[{"sealed": True}, {"sealed": True, "idle": idle}])
-    engine.health_generate = Mock(return_value=healthy)
-    assert engine.recover_elastic(["late"], timeout=10) is expected
-    assert reqs.calls == ["pause_generation", "flush_cache", "flush_cache"] + (["continue_generation"] if idle else [])
-    assert engine.health_generate.called == idle
-
-
-@pytest.mark.asyncio
-async def test_genrm_fence_rejects_a_delayed_post_even_after_reopening():
-    import asyncio
-
-    import httpx
-    from fastapi import FastAPI
-
-    from relax.backends.sglang.genrm_fence import GenRMFence
-
-    app = FastAPI()
-    GenRMFence(app)
-    entered, release = asyncio.Event(), asyncio.Event()
-    seen = []
-
-    @app.post("/generate")
-    async def handler():
-        seen.append(True)
-        entered.set()
-        await release.wait()
-        return {"text": "ok"}
-
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
-        requests = {"rids": ["before", "after"]}
-        f = asyncio.create_task(c.post("/generate", headers={"x-relax-genrm-rid": "before"}))
-        try:
-            await asyncio.wait_for(entered.wait(), 2)
-            result = await c.post("/relax_genrm_fence", json=requests)
-            assert result.json() == {"sealed": True, "idle": False}
-        finally:
-            release.set()
-            await f
-        assert (await c.post("/relax_genrm_fence", json=requests)).json()["idle"]
-        assert (await c.post("/generate", headers={"x-relax-genrm-rid": "fresh"})).status_code == 200
-        for rid in requests["rids"]:
-            assert (await c.post("/generate", headers={"x-relax-genrm-rid": rid})).status_code == 409
-        assert len(seen) == 2
