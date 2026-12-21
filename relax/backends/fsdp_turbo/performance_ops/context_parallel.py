@@ -90,11 +90,6 @@ def qsa_forward(self, hidden_states, position_embeddings, attention_mask, *, uly
 def qsa_grouped_forward(
     self, hidden_states, position_embeddings, attention_mask, *, ulysses_group, packed_layout=None, **kwargs
 ):
-    from transformers.models.qwen4_exp.modeling_qwen4_exp import apply_rotary_pos_emb
-
-    from .packed_attention import pack_rows, restore_rows
-    from .qsa_grouped_ascendc import grouped_attention, validate_grouped_qsa
-
     batch, local_length, _ = hidden_states.shape
     if batch != 1:
         raise ValueError("Grouped QSA currently requires the validated MBS=1 pipeline")
@@ -117,7 +112,29 @@ def qsa_grouped_forward(
         if (rank, size) != (packed_layout.cp_rank, packed_layout.cp_size):
             raise ValueError("Packed QSA layout does not match the Ulysses group")
         offsets = packed_layout.offsets
-        length = offsets[-1]
+    return _run_grouped_qsa(
+        self,
+        hidden_states,
+        position_embeddings,
+        offsets,
+        size=size,
+        rank=rank,
+        ulysses_group=ulysses_group,
+        packed_layout=packed_layout,
+    )
+
+
+def _run_grouped_qsa(self, hidden_states, position_embeddings, offsets, *, size, rank, ulysses_group, packed_layout):
+    """Run one shared plan for the local Q heads of a validated sequence or
+    pack."""
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import apply_rotary_pos_emb
+
+    from .packed_attention import pack_rows, restore_rows
+    from .qsa_grouped_ascendc import grouped_attention, validate_grouped_qsa
+
+    batch, local_length, _ = hidden_states.shape
+    length = offsets[-1]
+    padded_length = local_length * size
     heads, kv_heads = self.config.num_attention_heads, self.config.num_key_value_heads
     budget, block = self.indexer.token_budget, self.indexer.compress_ratio
     validate_grouped_qsa(budget, block, self.head_dim, heads, kv_heads, size)
@@ -184,9 +201,9 @@ def qsa_grouped_forward(
         self.scaling,
         q_splits=q_splits,
     ).unsqueeze(0)
-    if packed_layout is None:
+    if packed_layout is None and padded_length > length:
         output = F.pad(output, (0, 0, 0, 0, 0, padded_length - length))
-    else:
+    elif packed_layout is not None:
         output = restore_rows(output, packed_layout)
     if size > 1:
         output = ulysses_all_to_all(output.contiguous(), ulysses_group, scatter_dim=1, gather_dim=2)

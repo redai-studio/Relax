@@ -74,6 +74,13 @@ def test_local_grouped_qsa_shares_plan_and_preserves_head_order_and_gradients(mo
     )
     x = torch.arange(12, dtype=torch.float32).reshape(1, 4, 3).requires_grad_()
     mask = torch.full((1, 1, 4, 4), -torch.inf).triu(1)
+    with pytest.raises(ValueError, match="KV cache"):
+        qsa_grouped_local_forward(layer, x, (), mask, past_key_values=object())
+    with pytest.raises(ValueError, match="MBS=1"):
+        qsa_grouped_local_forward(layer, x.expand(2, -1, -1), (), mask)
+    with pytest.raises(ValueError, match="full causal mask"):
+        qsa_grouped_local_forward(layer, x, (), None)
+    layer.indexer.assert_not_called()
     out, _ = qsa_grouped_local_forward(layer, x, (), mask)
     assert layer.indexer.call_args.args[2] is None
     assert grouped_ops.binding().plan.call_count == 1
@@ -170,6 +177,7 @@ def test_ulysses_partial_kv_groups(monkeypatch, grouped_ops, rank):
     assert grouped_ops.binding().plan.call_count == 1
     assert layer.indexer.call_args.args[2] is None
     assert layer.indexer.call_args.kwargs["return_block_ids"]
+    assert layer.indexer.call_args.args[0].shape[1] == 4
     q, gate = layer.q_proj(x).reshape(1, 3, 12, 512).chunk(2, -1)
     k, v = (proj(x).reshape(1, 3, 3, 256).repeat_interleave(4, dim=2) for proj in (layer.k_proj, layer.v_proj))
     local = (q + 2 * k + 3 * v).chunk(2, dim=2)[rank]

@@ -66,7 +66,7 @@ The following `relax_performance` selectors control Qwen4 Exp attention and gate
 | `qhc_implementation` | `native` | `triton`, `ascendc`. Both include grouped RMSNorm, so leave `grouped_rmsnorm_implementation` at `native`. |
 | `qsa_indexer_implementation` | `triton` | `ascendc` selects LightningIndexer. |
 | `qsa_id2mask_implementation` | `eager` | `triton` requires the AscendC indexer. Grouped QSA consumes block IDs directly. |
-| `attention_implementation` | `native` | `npu` or `ascendc_grouped`. Grouped QSA requires TP=1, one sequence per forward, the AscendC indexer and `skip_flash_attn_recompute: false`. Only Ulysses CP is supported. Training with gradients requires BF16 Q/K/V because the forward kernel saves FP32 output for backward. |
+| `attention_implementation` | `native` | `npu` or `ascendc_grouped`. Grouped QSA requires TP=1, one batch row per forward (one document or one pack), the AscendC indexer and `skip_flash_attn_recompute: false`. Only Ulysses CP is supported. Training with gradients requires BF16 Q/K/V because the forward kernel saves FP32 output for backward. |
 
 Grouped QSA requires `token_budget` to be a positive multiple of 4 no greater than 2,048 for all sequence lengths. Each rank can process at most 16 Q heads per KV head.
 
