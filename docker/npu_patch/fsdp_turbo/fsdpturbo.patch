@@ -2319,3 +2319,52 @@ diff --git a/fsdp_turbo/ops/mhc/mhc_ascendc.py b/fsdp_turbo/ops/mhc/mhc_ascendc.
 
 
  def _validate_pre_inputs(
+diff --git a/fsdp_turbo/ops/mhc/mhc_eager.py b/fsdp_turbo/ops/mhc/mhc_eager.py
+--- a/fsdp_turbo/ops/mhc/mhc_eager.py
++++ b/fsdp_turbo/ops/mhc/mhc_eager.py
+@@ -15,6 +15,8 @@
+ # limitations under the License.
+
+ """Portable PyTorch mHC implementations with autograd."""
++
++from collections.abc import Callable
+
+ import torch
+ import torch.nn.functional as F
+@@ -66,14 +68,23 @@
+     hc_eps: float = 1e-6,
+     norm_eps: float = 1e-6,
+     sequence_tile_size: int = 2048,
++    split_sinkhorn: Callable = _hc_split_sinkhorn,
+ ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+     """Match reference arithmetic; sequence_tile_size applies only to AscendC."""
+     flat_x = x.flatten(-2).float()
+     inv_rms = torch.rsqrt(flat_x.square().mean(dim=-1, keepdim=True) + norm_eps)
+     mixes = F.linear(flat_x, phi.float()) * inv_rms
+-    h_pre, h_post, h_res = _hc_split_sinkhorn(mixes, alpha, bias, hc_mult=hc_mult, sinkhorn_iters=num_iters, eps=hc_eps)
++    h_pre, h_post, h_res = split_sinkhorn(mixes, alpha, bias, hc_mult, num_iters, hc_eps)
+     h_in = torch.sum(premix.unsqueeze(-1) * x.float(), dim=-2).to(x.dtype)
+     return h_in, h_post, h_res, h_pre
++
++
++@register_op("mhc_pre_sinkhorn_premix", "triton", devices=("npu",))
++def _mhc_pre_triton(*args, **kwargs) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++    """Keep V4.1's previous premix and fuse only coefficient normalization."""
++    from fsdp_turbo.ops.npu.sinkhorn import hc_split_sinkhorn_npu
++
++    return mhc_pre_sinkhorn_premix(*args, split_sinkhorn=hc_split_sinkhorn_npu, **kwargs)
+
+
+ @register_op("mhc_post", "eager")
+diff --git a/fsdp_turbo/ops/triton/utils.py b/fsdp_turbo/ops/triton/utils.py
+--- a/fsdp_turbo/ops/triton/utils.py
++++ b/fsdp_turbo/ops/triton/utils.py
+@@ -214,7 +214,7 @@
+     accelerator = torch.accelerator.current_accelerator()
+     if accelerator is None or accelerator.type != tensor_device.type:
+         raise RuntimeError(f'Input tensor is on {tensor_device.type}, but the current accelerator is {accelerator}.')
+-    return torch.accelerator.device(tensor_device.index)
++    return torch.accelerator.device_index(tensor_device.index)
+
+
+ def input_guard(fn: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:

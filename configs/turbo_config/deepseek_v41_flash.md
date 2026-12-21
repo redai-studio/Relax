@@ -8,7 +8,7 @@ The recipe uses the BF16 multimodal checkpoint with all 384 routed experts and t
 
 Use the PyTorch 2.13 environment from [Dockerfile.npu_turbo](../../docker/Dockerfile.npu_turbo) on every host. The script puts the image's `$HOME/FSDPTurbo` checkout (revision `86c476bd` with the image's compatibility changes) first on `PYTHONPATH`. Keep Megatron-LM, Megatron-Bridge's `src` directory and MindSpeed on `PYTHONPATH` for the Relax argument parser.
 
-This revision takes the attention, indexer, vision and activation switches under `model`. The `ops` mapping selects the two mHC implementations. The original image checks for both premix and post kernels. Keep both operations on `eager` for the baseline. With the FSDPTurbo changes below, 910C can use `ops.mhc_post: ascendc` independently and keep premix on `eager`.
+This revision takes the attention, indexer, vision and activation switches under `model`. The `ops` mapping selects the two mHC implementations. The original image checks for both premix and post kernels. Keep both operations on `eager` for the baseline. The optimized configuration below selects Triton for Sinkhorn and AscendC for the post operation. It uses the Triton kernels shipped with the 910C image.
 
 FSDPTurbo handles KV AllGather and chunked loss. Labels shift before sharding, so the preceding shard predicts each supervised token at a shard boundary. Host Engram tables are sharded over the expert parallel group.
 
@@ -42,7 +42,7 @@ For a quick check, run `NUM_STEPS=3 bash "$script"`. The run follows the step co
 
 Use the same Relax revision for both measurements. For the baseline, run `NUM_STEPS=2 bash "$script"` with the FSDPTurbo bundled in the original PyTorch 2.13 image. Keep the image's compatibility changes. The initial baseline completed two steps and timed out in the AI CPU `Index` operator on step 3. When the Relax training path changes, measure this baseline again before comparing the FSDPTurbo patch.
 
-In FSDPTurbo, the optimized NPU fallback gathers sparse KV rows with `index_select`. This keeps multi-dimensional indexing off the AI CPU, preserves the masked positions and accumulates gradients for repeated rows. Frozen host Engram tables skip the backward lookup so their sparse gradients cannot affect the global clipping coefficient. On NPU, eager attention distributes masked positions across KV rows so zero gradients do not all target row zero. The CP indexer also gathers candidate keys by row and sorts bounded integer positions in FP32. Score ranking and tie order stay unchanged. The AscendC mHC post wrapper loads its forward and backward kernels independently, as in [upstream FSDPTurbo](https://gitcode.com/Ascend/FSDPTurbo/commit/0c7545e84781778f73774c923c5bd234e1520440). On a rebuilt image, set `ops.mhc_post: ascendc` in a copy of the recipe and export its path as `TURBO_CONFIG`. During layer recomputation, KV CP reuses the eager Indexer's selections from that forward pass when its auxiliary loss is disabled. The candidate gather also distributes masked reads over key rows. These scores are excluded before ranking. RoPE views adjacent channels in pairs for the backward pass. Experts exchange rows in projection precision and accumulate the returned rows in FP32.
+In FSDPTurbo, the optimized NPU fallback gathers sparse KV rows with `index_select`. This keeps multi-dimensional indexing off the AI CPU, preserves the masked positions and accumulates gradients for repeated rows. Frozen host Engram tables skip the backward lookup so their sparse gradients cannot affect the global clipping coefficient. On NPU, eager attention distributes masked positions across KV rows so zero gradients do not all target row zero. The CP indexer also gathers candidate keys by row and sorts bounded integer positions in FP32. Score ranking and tie order stay unchanged. The AscendC mHC post wrapper loads its forward and backward kernels independently, as in [upstream FSDPTurbo](https://gitcode.com/Ascend/FSDPTurbo/commit/0c7545e84781778f73774c923c5bd234e1520440). On a rebuilt image, set `ops.mhc_pre_sinkhorn_premix: triton` and `ops.mhc_post: ascendc` in a copy of the recipe and export its path as `TURBO_CONFIG`. During layer recomputation, KV CP reuses the eager Indexer's selections from that forward pass when its auxiliary loss is disabled. The Triton backend reuses FSDPTurbo's HC split and Sinkhorn kernel. V4.1 still mixes with the previous sublayer's coefficients. The device context uses `torch.accelerator.device_index` on PyTorch 2.13. The candidate gather also distributes masked reads over key rows. These scores are excluded before ranking. RoPE views adjacent channels in pairs for the backward pass. Experts exchange rows in projection precision and accumulate the returned rows in FP32.
 
 Images built from this revision of `Dockerfile.npu_turbo` already include the changes. On the earlier image only, set up the same shell variables as above, including `script`. From the updated Relax root, copy the image package to a fresh shared directory and apply only the affected files. This leaves the original checkout intact.
 
@@ -52,11 +52,13 @@ FSDP_TURBO_ROOT="$(mktemp -d "${SHARED_DIR:?Set SHARED_DIR outside any Git check
 export FSDP_TURBO_ROOT
 cp -a "$HOME/FSDPTurbo/fsdp_turbo" "$FSDP_TURBO_ROOT/"
 patch_file="$PWD/docker/npu_patch/fsdp_turbo/fsdpturbo.patch"
-files=(--include='fsdp_turbo/models/deepseek/deepseek_v41/*' --include='fsdp_turbo/ops/cpu/rope.py' --include='fsdp_turbo/ops/cpu/sparse_attention.py' --include='fsdp_turbo/ops/mhc/mhc_ascendc.py')
+files=(--include='fsdp_turbo/models/deepseek/deepseek_v41/*' --include='fsdp_turbo/ops/cpu/rope.py' --include='fsdp_turbo/ops/cpu/sparse_attention.py' --include='fsdp_turbo/ops/mhc/mhc_ascendc.py' --include='fsdp_turbo/ops/mhc/mhc_eager.py' --include='fsdp_turbo/ops/triton/utils.py')
 git -C "$FSDP_TURBO_ROOT" apply --check "${files[@]}" "$patch_file"
 git -C "$FSDP_TURBO_ROOT" apply "${files[@]}" "$patch_file"
 export TURBO_CONFIG="$FSDP_TURBO_ROOT/deepseek_v41_flash.yaml"
-sed 's/^  mhc_post: eager$/  mhc_post: ascendc/' configs/turbo_config/deepseek_v41_flash.yaml > "$TURBO_CONFIG"
+sed -e 's/^  mhc_pre_sinkhorn_premix: eager$/  mhc_pre_sinkhorn_premix: triton/' \
+    -e 's/^  mhc_post: eager$/  mhc_post: ascendc/' configs/turbo_config/deepseek_v41_flash.yaml > "$TURBO_CONFIG"
+grep -qx '  mhc_pre_sinkhorn_premix: triton' "$TURBO_CONFIG"
 grep -qx '  mhc_post: ascendc' "$TURBO_CONFIG"
 NUM_STEPS=3 bash "$script"
 ```
