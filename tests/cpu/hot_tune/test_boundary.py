@@ -89,3 +89,48 @@ def test_normal_plan_does_not_hold_boundary(worker):
     session.before_step(0)
     assert client.status(plan["id"])["phase"] == "planned"
     assert not session.history and adapter.value is None
+
+
+def _stage_update(rank, directory):
+    from datetime import timedelta
+
+    dist.init_process_group(
+        "gloo", init_method=(directory / "rendezvous").as_uri(), rank=rank, world_size=2, timeout=timedelta(seconds=30)
+    )
+    try:
+        adapter = Adapter()
+        adapter.window_steps = 0
+        local = {"head": adapter} if rank else {}
+        session = MegatronUpdateSession(directory, dist.group.WORLD, local, 1)
+        sites = session.pipeline_sites({name: {"level": 1} for name in local}, rank)
+        assert sites["head"]["pipeline_stages"] == [1]
+        client = UpdateControl(directory, mode="benchmark")
+
+        def execute(action, **fields):
+            if rank == 0:
+                request = client.enqueue(action, fields, None)
+            session.before_step(0)
+            session.after_step()
+            return client.status(request["id"]) if rank == 0 else {}
+
+        plan = execute("plan", target="head", candidate="one", expected_revision=0)
+        update = execute("apply", plan_id=plan.get("id"), expected_revision=0)
+        assert adapter.value == ("one" if rank else None)
+        if rank == 0:
+            assert update["phase"] == "verified"
+            first, last = update["execution_ranks"]
+            assert first["value"]["participating"] is False
+            assert last["value"]["executed"] is True
+        execute("rollback", update_id=update.get("id"), expected_revision=1)
+        assert adapter.value is None and session.revision == 2
+        plan = execute("plan", target="head", candidate="unused", expected_revision=2)
+        execute("apply", plan_id=plan.get("id"), expected_revision=2)
+        assert session.revision == 4 and adapter.value is None
+    finally:
+        dist.destroy_process_group()
+
+
+def test_pipeline_update_only_verifies_owners_and_rolls_back_all_stages(tmp_path):
+    import torch.multiprocessing as mp
+
+    mp.spawn(_stage_update, args=(tmp_path,), nprocs=2)

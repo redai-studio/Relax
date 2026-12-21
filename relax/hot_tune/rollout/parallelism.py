@@ -8,7 +8,6 @@ import math
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from importlib.metadata import version
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -26,8 +25,8 @@ from relax.utils.async_utils import get_async_loop
 from relax.utils.http_utils import _wrap_ipv6
 from relax.utils.logging_utils import get_logger
 
-from . import shares_rollout_gpus
-from .targets import ENGINE_FIELDS, GDN_TARGET, ROUTER_TARGET, TP_WIDTHS, effective_engine_value
+from . import engine_group_size, shares_rollout_gpus
+from .targets import ENGINE_FIELDS, GDN_TARGET, ROUTER_TARGET, effective_engine_value
 
 
 if TYPE_CHECKING:
@@ -43,7 +42,7 @@ _PROBE_NEAR_TIE = 0.05
 def validate_parallelism(args: Any, pg: tuple) -> None:
     settings = args._hot_tune
     fixed_methods = operators.enabled(args, "rollout")
-    colocated = shares_rollout_gpus(args) and fixed_methods
+    colocated = shares_rollout_gpus(args)
     incompatible = (
         "debug_train_only",
         "debug_rollout_only",
@@ -59,11 +58,11 @@ def validate_parallelism(args: Any, pg: tuple) -> None:
         "sglang_router_ip",
         "router_dp_aware",
         "sglang_speculative_algorithm",
-        "sglang_enable_dp_attention",
         "sglang_api_key",
     )
     if colocated:
-        incompatible += ("_genrm_instances_resolved",)
+        if fixed_methods:
+            incompatible += ("_genrm_instances_resolved",)
     else:
         incompatible += ("offload_rollout", "offload_train")
     incompatible += ("use_fault_tolerance",)
@@ -73,58 +72,64 @@ def validate_parallelism(args: Any, pg: tuple) -> None:
         not (args.fully_async or args.hybrid or colocated)
         or (getattr(args, "colocate", False) and not (args.hybrid or colocated))
         or args.train_backend != "megatron"
-        or (not fixed_methods and args.rollout_num_gpus != 4)
-        or args.rollout_num_gpus_per_engine not in TP_WIDTHS
+        or args.rollout_num_gpus_per_engine <= 0
         or args.rollout_num_gpus <= 0
         or args.rollout_num_gpus % args.rollout_num_gpus_per_engine
-        or args.num_gpus_per_node < (args.rollout_num_gpus_per_engine if fixed_methods else 4)
         or not args.rollout_global_dataset
         or args.lora_rank > 0
         or args.eval_interval is not None
         or args.rollout_function_path != "relax.engine.rollout.sglang_rollout.generate_rollout"
-        or any(getattr(args, f"sglang_{axis}_size", 1) != 1 for axis in ("pp", "dp", "ep"))
         or any(getattr(args, field, None) for field in incompatible)
         or elastic_rollout_enabled(args)
-        or parse(sglang_router.__version__) < parse("0.3.0")
     ):
         raise ValueError("Unsupported Megatron/SGLang rollout update configuration or GPU layout")
+    if settings.mode == "runtime":
+        return
+    if parse(sglang_router.__version__) < parse("0.3.0"):
+        raise ValueError("Rollout engine updates need the SGLang router worker API")
+    if getattr(args, "sglang_enable_dp_attention", False) or any(
+        getattr(args, f"sglang_{axis}_size", 1) != 1 for axis in ("pp", "dp", "ep")
+    ):
+        raise ValueError("Rollout engine updates currently coordinate one scheduler TP group per replica")
     if fixed_methods:
         if args.sglang_cuda_graph_backend_prefill != "disabled":
             raise ValueError("Rollout method updates require fixed engines with eager prefill")
         return
-    placement, bundles, physical = pg
-    nodes = placement_group_table(placement)["bundles_to_node_id"]
-    gpu_ids = [int(gpu) for gpu in physical[:4]]
-    if len(gpu_ids) != 4 or gpu_ids != list(range(gpu_ids[0], gpu_ids[0] + 4)):
-        raise ValueError("TP switching requires four consecutive physical rollout GPUs")
-    if len({nodes[bundle] for bundle in bundles[:4]}) != 1:
-        raise ValueError("TP switching requires all four rollout GPUs on one node")
-    if settings.running_capacity and (
-        args.rollout_num_gpus_per_engine != 1
-        or version("sglang") != "0.5.21"
-        or not 0 < (args.sglang_max_running_requests or 0) <= settings.running_capacity
-    ):
-        raise ValueError("Preallocated running limits require SGLang 0.5.21, TP1 and a positive initial limit")
+    if colocated and (settings.rollout_target or settings.running_capacity):
+        raise ValueError("Scheduler and router updates require dedicated rollout engines")
+    if settings.running_capacity and (not 0 < (args.sglang_max_running_requests or 0) <= settings.running_capacity):
+        raise ValueError("Preallocated running limits require a positive initial limit")
     if settings.rollout_target == ROUTER_TARGET and (
         args.hybrid
         or args.sglang_router_policy != "cache_aware"
-        or args.rollout_num_gpus_per_engine == 4
+        or args.rollout_num_gpus // args.rollout_num_gpus_per_engine < 2
         or args.partial_rollout
     ):
         raise ValueError("Router canary requires fully async cache_aware rollout with at least two fixed replicas")
     if settings.rollout_target == GDN_TARGET:
-        if (
-            args.rollout_num_gpus_per_engine != 1
-            or version("sglang") != "0.5.21"
-            or args.sglang_cuda_graph_backend_prefill != "disabled"
-            or args.sglang_disable_decode_cuda_graph
-        ):
-            raise ValueError("Rollout GDN updates require TP1, SGLang 0.5.21, eager prefill and decode CUDA Graphs")
-        from transformers import AutoConfig
+        if args.sglang_cuda_graph_backend_prefill != "disabled" or args.sglang_disable_decode_cuda_graph:
+            raise ValueError("Rollout GDN updates require eager prefill and decode CUDA Graphs")
 
-        config = AutoConfig.from_pretrained(args.sglang_hf_checkpoint or args.hf_checkpoint, trust_remote_code=True)
-        if config.model_type not in {"qwen3_5", "qwen3_5_moe"}:
-            raise ValueError("Rollout GDN updates require a Qwen3.5 model")
+
+def placement_slots(pg: tuple, total: int) -> list[tuple[str, int]]:
+    placement, bundles, physical = pg
+    nodes = placement_group_table(placement)["bundles_to_node_id"]
+    slots = [(nodes[bundle], int(gpu)) for bundle, gpu in zip(bundles[:total], physical[:total], strict=True)]
+    if len(slots) != total or len(set(slots)) != total:
+        raise ValueError("Incomplete or overlapping Rollout GPU placement")
+    return slots
+
+
+def fits_engines(slots: list[tuple[str, int]], width: int) -> bool:
+    """Each replacement engine needs a contiguous block on one node."""
+    return len(slots) % width == 0 and all(
+        slots[i] == (slots[i - 1][0], slots[i - 1][1] + 1) for i in range(len(slots)) if i % width
+    )
+
+
+def placement_widths(pg: tuple, total: int, per_node: int) -> list[int]:
+    slots = placement_slots(pg, total)
+    return [width for width in range(1, min(per_node, total) + 1) if fits_engines(slots, width)]
 
 
 async def _settled(refs: list, timeout: float) -> list:
@@ -236,6 +241,10 @@ class RolloutParallelism:
         if self.status in ("pending", "switching", "restoring", "unsafe"):
             raise ValueError("TP layout change is already in progress or unsafe")
         if target != self.source or engine_settings is not None:
+            self.original = [
+                (group.gpu_offset, len(group.engines), group.num_gpus_per_engine, dict(group.sglang_overrides))
+                for group in self.server.engine_groups
+            ]
             self.target = target
             self.next_overrides = self.overrides | (engine_settings or {})
             self.next_overrides = {name: value for name, value in self.next_overrides.items() if value is not None}
@@ -496,13 +505,11 @@ class RolloutParallelism:
         self.server.engine_groups = [group for group in self.server.engine_groups if group not in groups]
         self.staged = []
 
-    async def _start(self, width: int, offsets: list[int], overrides: dict) -> None:
+    async def _start(self, layout: list[tuple[int, int, int, dict]]) -> None:
         from relax.distributed.ray.rollout import EngineGroup
 
-        group_gpus = 4 if width == 4 else 2
         try:
-            for offset in offsets:
-                count = group_gpus // width
+            for offset, count, width, overrides in layout:
                 group = EngineGroup(
                     args=self.manager.args,
                     pg=self.manager.pg,
@@ -542,16 +549,22 @@ class RolloutParallelism:
         with self._timed("retire"):
             await self._retire(list(self.server.engine_groups))
         with self._timed("engine_start"):
-            await self._start(self.source, [0] if self.source == 4 else [0, 2], self.overrides)
+            await self._start(self.original)
         self.sync_started_at = time.monotonic()
 
     async def prepare(self) -> bool:
         if self.status not in ("pending", "switching") or not self.manager.training_weight_updating:
             return False
         groups = list(self.server.engine_groups)
-        full = self.source == self.target or self.source == 4 or self.target == 4
-        retiring = groups if full else [next(group for group in groups if group.num_gpus_per_engine != self.target)]
-        offsets = ([0] if self.target == 4 else [0, 2]) if full else [retiring[0].gpu_offset]
+        span = engine_group_size(self.manager.args, self.target)
+        if self.source != self.target and all(len(g.engines) * g.num_gpus_per_engine == span for g in groups):
+            retiring = [next(group for group in groups if group.num_gpus_per_engine != self.target)]
+            offsets = [retiring[0].gpu_offset]
+        else:
+            retiring = groups
+            start = min(group.gpu_offset for group in groups)
+            offsets = range(start, start + self.manager.args.rollout_num_gpus, span)
+        replacement = [(offset, span // self.target, self.target, self.next_overrides.copy()) for offset in offsets]
         try:
             await self._pause()
         except TimeoutError as error:
@@ -569,7 +582,7 @@ class RolloutParallelism:
             if self.server.engine_groups:
                 await self._resume()
             with self._timed("engine_start"):
-                await self._start(self.target, offsets, self.next_overrides)
+                await self._start(replacement)
             await self._pause()
         except UnsafeInferenceError:
             raise

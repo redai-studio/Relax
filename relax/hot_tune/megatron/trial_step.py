@@ -35,12 +35,16 @@ class StepObservation:
         self.result = MeasuredStep()
 
     def optimizer_step(
-        self, optimizer: Any, keys: list[str], values: list[float], *, sample_count: int | None = None
+        self, optimizer: Any, keys: list[str] | None, values: list[float] | None, *, sample_count: int | None = None
     ) -> tuple:
         from relax.backends.megatron.loss import normalize_reduced_loss_metrics
 
-        denominator = values[0] if sample_count is None else sample_count
-        loss = normalize_reduced_loss_metrics(keys, [denominator, *values[1:]])["loss"]
+        # Only the pipeline tail computes reduced loss. Reuse the pre-step
+        # vote so every stage makes the same accept/reject decision.
+        loss = None
+        if values is not None and keys is not None:
+            denominator = values[0] if sample_count is None else sample_count
+            loss = normalize_reduced_loss_metrics(keys, [denominator, *values[1:]])["loss"]
         original = optimizer.get_grad_norm
         previous = vars(optimizer).get("get_grad_norm")
 
@@ -50,9 +54,15 @@ class StepObservation:
             reports = [None] * dist.get_world_size(self.group)
             dist.all_gather_object(
                 reports,
-                (loss if math.isfinite(loss) else None, grad if math.isfinite(grad) else None),
+                (loss, grad if math.isfinite(grad) else None),
                 group=self.group,
             )
+            losses = [value for value, _ in reports if value is not None]
+            if not losses:
+                raise RuntimeError("No pipeline stage reported trial loss")
+            reduced = losses[0]
+            reports = [(reduced if value is None else value, norm) for value, norm in reports]
+            reports = [(value if math.isfinite(value) else None, norm) for value, norm in reports]
             self.result.loss, self.result.grad_norm = reports[self.group.rank()]
             if self.trial is not None:
                 loss_low, loss_high = self.trial["policy"]["loss_bounds"]

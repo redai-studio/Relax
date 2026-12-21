@@ -28,7 +28,7 @@ from relax.hot_tune.protocol import PreparedUpdate, UpdatePlan
 from relax.utils.distributed_utils import get_gloo_group
 from relax.utils.training.tensor_backper import TensorBackuper
 
-from .resident_cp import validate_resident_cp
+from .resident_cp import available_cp_sizes, validate_resident_cp
 
 
 class _ExpertLayout(NamedTuple):
@@ -54,13 +54,15 @@ class ResidentExpertParallel:
         (outer,) = actor.model
         config = outer.config
         ddp = outer.ddp_config
-        self.world_size = dist.get_world_size()
+        self.stage = mpu.get_pipeline_model_parallel_rank()
+        self.stage_size = dist.get_world_size(get_gloo_group()) // args.pipeline_model_parallel_size
         self.dynamic_cp = getattr(args, "dynamic_context_parallel", False)
         if self.dynamic_cp:
             validate_resident_cp(args, config)
             if args.sft_updates.get("resident_context_parallel"):
                 raise ValueError("Use the resident expert target for combined CP and EP updates")
         self.cp = args.context_parallel_size
+        self.cp_options = available_cp_sizes(self.cp) if self.dynamic_cp else [self.cp]
         if (
             not isinstance(outer, DistributedDataParallel)
             or not isinstance(actor.optimizer, ChainedOptimizer)
@@ -70,15 +72,12 @@ class ResidentExpertParallel:
             or args.lora_rank
             or args.save
             or args.load != args.hf_checkpoint
-            or args.actor_num_nodes != 1
             or args.offload_train
             or args.kl_coef
             or args.use_kl_loss
             or args.opd_teacher_load
-            or args.pipeline_model_parallel_size != 1
             or (not self.dynamic_cp and args.context_parallel_size != 1)
             or args.expert_tensor_parallel_size != 1
-            or args.expert_model_parallel_size != self.world_size
             or not ddp.use_distributed_optimizer
             or ddp.use_megatron_fsdp
             or ddp.num_distributed_optimizer_instances != 1
@@ -95,7 +94,7 @@ class ResidentExpertParallel:
             or config.log_moe_overload_factor
             or config.moe_router_load_balancing_type not in ("aux_loss", "none")
         ):
-            raise ValueError("Resident EP requires an initial EP=WORLD BF16 all-to-all SFT layout without DDP overlap")
+            raise ValueError("Resident EP requires an eager BF16 all-to-all SFT layout without DDP overlap")
 
         self.actor = actor
         option = args.sft_updates["resident_expert_parallel"]
@@ -119,7 +118,15 @@ class ResidentExpertParallel:
         self.layers = [layer for layer in outer.modules() if isinstance(layer, MoELayer)]
         if not self.layers or not all(isinstance(layer.experts, TEGroupedMLP) for layer in self.layers):
             raise ValueError("Resident EP requires TE grouped experts")
-        self.ep = self.world_size
+        # Preserve actual pipeline partners, including non-contiguous rank layouts.
+        pp_ranks = dist.get_process_group_ranks(mpu.get_pipeline_model_parallel_group())
+        columns = [None] * dist.get_world_size(get_gloo_group())
+        dist.all_gather_object(columns, tuple(pp_ranks), group=get_gloo_group())
+        self.stages = list(zip(*sorted(set(columns)), strict=True))
+        if any(len(stage) != self.stage_size for stage in self.stages):
+            raise ValueError("Resident EP requires a rectangular pipeline rank layout")
+        self.stage_ranks = self.stages[self.stage]
+        self.ep = mpu.get_expert_model_parallel_world_size()
         self.num_experts = config.num_moe_experts
         self.dense_optimizer = actor.optimizer.chained_optimizers[0]
         self.inactive_pinned_storage = []
@@ -144,11 +151,14 @@ class ResidentExpertParallel:
         else:
             initial_path = [None]
             self.snapshot_dir = None
-            if dist.get_rank() == 0:
-                self.snapshot_dir = tempfile.TemporaryDirectory(prefix="relax-sft-ep-", dir="/dev/shm")
+            if dist.get_rank(get_gloo_group()) == 0:
+                from relax.hot_tune.sft.state import control_directory
+
+                self.snapshot_dir = tempfile.TemporaryDirectory(prefix="relax-sft-ep-", dir=control_directory(args))
                 initial_path[0] = self.snapshot_dir.name
             dist.broadcast_object_list(initial_path, src=0, group=get_gloo_group())
             self.snapshot_path = initial_path[0]
+            _collective_checkpoint_probe(lambda: os.stat(self.snapshot_path) is not None)
             dist_checkpointing.save(self._state([layer.experts for layer in self.layers]), self.snapshot_path)
         expert_bindings = SimpleNamespace(
             expert_parallel_buffers=outer.expert_parallel_buffers,
@@ -179,10 +189,8 @@ class ResidentExpertParallel:
         if self.dynamic_cp:
             args._sft_resident_cp_size = self.cp
             args._sft_trial.cp_microbatches = 0
-        if prewarm_half_world:
-            size, _ = self._parse_layout(self.world_size // 2)
-            if size == self.ep:
-                raise ValueError("Prewarming EP needs two distinct layouts")
+        if prewarm_half_world and self.stage_size // 2 != self.ep:
+            size, _ = self._parse_layout(self.stage_size // 2)
             timings = {}
             layout = self._build(size, timings)
             if reserve_cpu_grads := getattr(layout.optimizer.optimizer, "reserve_cpu_grad_storage", None):
@@ -200,7 +208,7 @@ class ResidentExpertParallel:
         metadata = {"dp_cp_group": mpu.get_data_parallel_group(with_context_parallel=True)}
         state = {}
         for i, module in enumerate(experts):
-            values = module.sharded_state_dict(prefix=f"layer{i}.", metadata=metadata)
+            values = module.sharded_state_dict(prefix=f"stage{self.stage}.layer{i}.", metadata=metadata)
             # Fine-tuning BF16 needs the routed weights. A newly constructed
             # grouped module already owns its layout-specific TE extra state.
             state[str(i)] = {
@@ -219,8 +227,7 @@ class ResidentExpertParallel:
 
     @torch.no_grad()
     def _capture_expert_weights(self):
-        if mpu.get_expert_model_parallel_rank() != dist.get_rank():
-            raise ValueError("GPU expert reshard requires initial rank order to match expert ownership")
+        self.source_indices = self._expert_owners(self.layers[0].local_expert_indices)
         bank = []
         for weights in self._linear_weights(layer.experts for layer in self.layers):
             reference = weights[0]
@@ -230,30 +237,57 @@ class ResidentExpertParallel:
         torch.cuda.synchronize()
         return bank
 
+    def _expert_owners(self, indices: list[int]) -> list[list[int]]:
+        rows = [None] * dist.get_world_size(get_gloo_group())
+        dist.all_gather_object(rows, list(indices), group=get_gloo_group())
+        owners = [rows[rank] for rank in self.stage_ranks]
+        if {index for row in owners for index in row} != set(range(self.num_experts)):
+            raise ValueError("Incomplete expert partition")
+        return owners
+
     @torch.no_grad()
     def _transfer_expert_weights(self, experts, size):
-        destinations = list(self._linear_weights(experts))
-        rank = dist.get_rank()
-        device = torch.device("cuda", torch.cuda.current_device())
-        if size == self.world_size:
-            for targets, host in zip(destinations, self.expert_weight_bank, strict=True):
-                torch._foreach_copy_(targets, list(host.unbind()), non_blocking=True)
-        else:
-            # Adjacent ranks own consecutive source expert blocks. Each new
-            # replica keeps its own block and receives just the sibling block.
-            peer = rank ^ 1
-            for targets, host in zip(destinations, self.expert_weight_bank, strict=True):
-                local = host.to(device=device, non_blocking=True)
-                other = torch.empty_like(local)
-                for work in dist.batch_isend_irecv(
-                    [
-                        dist.P2POp(dist.isend, local, peer),
-                        dist.P2POp(dist.irecv, other, peer),
-                    ]
-                ):
+        group = self.groups[size].ep
+        count = self.num_experts // size
+        first = group.rank() * count
+        destinations = self._expert_owners(list(range(first, first + count)))
+        rank = self.stage_ranks.index(dist.get_rank(get_gloo_group()))
+        # Every rank computes the same transfers. Prefer an existing local copy,
+        # otherwise read one replica of the initial expert from its owner.
+        owners = [[] for _ in range(self.num_experts)]
+        for source, indices in enumerate(self.source_indices):
+            for index in indices:
+                owners[index].append(source)
+        transfers = {}
+        for dest, indices in enumerate(destinations):
+            for slot, index in enumerate(indices):
+                replicas = owners[index]
+                source = dest if dest in replicas else replicas[dest % len(replicas)]
+                if rank in (source, dest):
+                    transfers.setdefault((source, dest), []).append((self.source_indices[source].index(index), slot))
+        for targets, host in zip(self._linear_weights(experts), self.expert_weight_bank, strict=True):
+            local = host.to(device=targets[0].device, non_blocking=True)
+            operations = []
+            received = []
+            for (source, dest), slots in transfers.items():
+                if source == dest:
+                    for src, dst in slots:
+                        targets[dst].copy_(local[src])
+                elif source == rank:
+                    payload = torch.stack([local[src] for src, _ in slots])
+                    operations.append(dist.P2POp(dist.isend, payload, self.stage_ranks[dest], group=dist.group.WORLD))
+                else:
+                    payload = local.new_empty((len(slots), *local.shape[1:]))
+                    operations.append(
+                        dist.P2POp(dist.irecv, payload, self.stage_ranks[source], group=dist.group.WORLD)
+                    )
+                    received.append((payload, slots))
+            if operations:
+                for work in dist.batch_isend_irecv(operations):
                     work.wait()
-                blocks = (other, local) if rank % 2 else (local, other)
-                torch._foreach_copy_(targets, [tensor for block in blocks for tensor in block.unbind()])
+            for payload, slots in received:
+                for block, (_, dst) in zip(payload.unbind(), slots, strict=True):
+                    targets[dst].copy_(block)
         torch.cuda.synchronize()
 
     def _parse_layout(self, candidate):
@@ -263,13 +297,15 @@ class ResidentExpertParallel:
             cp = candidate.get("cp", self.cp)
         if (
             type(ep) is not int
-            or ep not in (self.world_size, self.world_size // 2)
             or ep < 1
+            or self.stage_size % ep
             or self.num_experts % ep
             or type(cp) is not int
-            or cp not in (1, self.actor.args.context_parallel_size)
+            or cp not in self.cp_options
         ):
-            raise ValueError("Choose full-world or half-world EP and an enabled effective CP size")
+            raise ValueError(
+                "EP must divide both the rank count and expert count. CP must have a matching prebuilt group"
+            )
         return ep, cp
 
     def plan(self, candidate):
@@ -292,31 +328,38 @@ class ResidentExpertParallel:
 
     def _groups(self, size):
         if size not in self.groups:
-            rank = dist.get_rank()
+            rank = dist.get_rank(get_gloo_group())
             groups = copy(self.base_groups)
-            replicas = self.world_size // size
-            for replica in range(replicas):
-                members = (
-                    list(range(replica, self.world_size, replicas))
-                    if self.gpu_reshard
-                    else list(range(replica * size, (replica + 1) * size))
-                )
-                group = dist.new_group(members)
-                if rank in members:
-                    groups.ep = groups.tp_ep = groups.tp_ep_pp = group
-            for start in range(size):
-                members = (
-                    list(range(start * replicas, (start + 1) * replicas))
-                    if self.gpu_reshard
-                    else list(range(start, self.world_size, size))
-                )
-                group = dist.new_group(members)
-                group_gloo = (
-                    dist.new_group(members, backend="gloo") if self.actor.args.use_gloo_process_groups else None
-                )
-                if rank in members:
-                    groups.expt_dp = group
-                    self.expert_gloo[size] = group_gloo
+            replicas = self.stage_size // size
+            # Every worker creates the same groups in the same order, but
+            # expert and expert-DP collectives never span pipeline stages.
+            for stage in self.stages:
+                for replica in range(replicas):
+                    members = stage[replica * size : (replica + 1) * size]
+                    group = dist.new_group(list(members))
+                    if rank in members:
+                        groups.ep = groups.tp_ep = group
+                for start in range(size):
+                    members = stage[start::size]
+                    group = dist.new_group(list(members))
+                    group_gloo = (
+                        dist.new_group(list(members), backend="gloo")
+                        if self.actor.args.use_gloo_process_groups
+                        else None
+                    )
+                    if rank in members:
+                        groups.expt_dp = group
+                        self.expert_gloo[size] = group_gloo
+            if len(self.stages) == 1:
+                groups.tp_ep_pp = groups.tp_ep
+            else:
+                for replica in range(replicas):
+                    members = [
+                        rank_id for stage in self.stages for rank_id in stage[replica * size : (replica + 1) * size]
+                    ]
+                    group = dist.new_group(members)
+                    if rank in members:
+                        groups.tp_ep_pp = group
             self.groups[size] = groups
         return self.groups[size]
 
@@ -384,7 +427,7 @@ class ResidentExpertParallel:
             raise RuntimeError("Unable to restore the routed expert shards") from error
         for i, module in enumerate(experts):
             values = {
-                k.removeprefix(f"layer{i}."): v
+                k.removeprefix(f"stage{self.stage}.layer{i}."): v
                 for k, v in state[str(i)].items()
                 if not k.rsplit(".", 1)[-1].startswith("_extra_state")
             }

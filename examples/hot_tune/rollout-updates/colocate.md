@@ -4,7 +4,7 @@
 
 在 `--custom-config-path` 指定的 YAML 中配置 `hot_tune: {mode: benchmark, directory: ./updates, rollout: {}}`，每次启动使用独立的共享目录。Rollout 控制目录为 `./updates/rollout`，相对 YAML 解析。控制面从该目录的 `http-token.json` 读取 Bearer token。请勿在日志中打印 token。
 
-适用于同步 Megatron colocate、训练和推理都启用 offload、全量权重同步、单个独立配置的 GenRM、每个副本使用一台 8 卡机器。以下示例用四个节点，其中一个节点用于 Rollout，其余三个用于 GenRM。
+适用于同步 Megatron colocate、训练和推理都启用 offload、全量权重同步、单个独立配置的 GenRM。每个副本需要同一节点上的一段连续 GPU。两种角色的单副本卡数可以不同，调整副本数时按各自宽度计算总卡数，分时模式要求两种角色都能单独用满整个池。以下示例每个副本占 8 卡，用四个节点，其中一个节点用于 Rollout，其余三个用于 GenRM。
 
 | 变更                           | 发给 `sglang.colocate_pool` 的 candidate                       | 影响                                                                                                       |
 | ------------------------------ | -------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |

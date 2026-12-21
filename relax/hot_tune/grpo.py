@@ -348,11 +348,10 @@ def create_session(actor: Any, group: Any) -> ActorUpdateSession:
         args.advantage_estimator != "grpo"
         or not (args.hybrid or args.fully_async or (colocated and role == "actor"))
         or (args.offload_train and not colocated)
-        or args.pipeline_model_parallel_size != 1
         or getattr(args, "dynamic_context_parallel", False)
         or outer_artifact_level(actor.model)
     ):
-        raise ValueError("Operator updates require eager Megatron GRPO with PP1 and resident or colocated training")
+        raise ValueError("Operator updates require eager Megatron GRPO with resident or colocated training")
     directory = args._hot_tune.actor_directory
     methods = discover_methods(actor.model, directory, directory / "artifacts")
 
@@ -428,6 +427,10 @@ def create_session(actor: Any, group: Any) -> ActorUpdateSession:
 
         targets[TARGET] = MegatronRecompute(actor.model, forward_only=role == "actor_fwd")
         sites[TARGET] = {"level": 1, "options": [GDN]}
+    if args.pipeline_model_parallel_size > 1:
+        from megatron.core import mpu
+
+        sites = session.pipeline_sites(sites, mpu.get_pipeline_model_parallel_rank())
     if session.publisher:
         publish_json(directory / "call-sites.json", sites)
     return session

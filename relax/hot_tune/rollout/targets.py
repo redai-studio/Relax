@@ -10,7 +10,6 @@ GDN_TARGET = "sglang.gdn_decode"
 ROUTER_TARGET = "sglang.router_canary"
 REFILL_TARGET = "rollout.refill"
 SYNC_TARGET = "rollout.weight_sync"
-TP_WIDTHS = (1, 2, 4)
 ENGINE_FIELDS = (
     "max_running_requests",
     "chunked_prefill_size",
@@ -44,8 +43,8 @@ def validate_candidate(target: str, candidate: Any) -> None:
     if not isinstance(candidate, dict) or not candidate:
         raise ValueError("Candidate must be a nonempty object")
     if target == TP_TARGET:
-        if set(candidate) != {"tp"} or not positive_int(candidate["tp"]) or candidate["tp"] not in TP_WIDTHS:
-            raise ValueError("Candidate requires tp of 1, 2 or 4")
+        if set(candidate) != {"tp"} or not positive_int(candidate["tp"]):
+            raise ValueError("Candidate requires a positive integer tp")
     elif target == CONCURRENCY_TARGET:
         if set(candidate) != {"request_concurrency"} or not positive_int(candidate["request_concurrency"]):
             raise ValueError("Candidate requires a positive request_concurrency per replica")

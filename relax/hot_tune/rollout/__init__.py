@@ -23,8 +23,12 @@ def shares_rollout_gpus(args: Namespace) -> bool:
 
 
 def uses_colocate_pool(args: Namespace) -> bool:
-    # The GenRM handoff owns TP8 slots. Fixed engine method updates keep the original placement.
-    return shares_rollout_gpus(args) and not operators.enabled(args, "rollout")
+    return (
+        shares_rollout_gpus(args)
+        and bool(getattr(args, "genrm_num_gpus", 0))
+        and not operators.enabled(args, "rollout")
+        and args._hot_tune.mode == "benchmark"
+    )
 
 
 def update_directory(args: Namespace) -> Path | None:
@@ -103,12 +107,30 @@ def prepare_rollout_updates(args: Namespace, pg: tuple) -> Path | None:
         else:
             validate_parallelism(args, pg)
             args._rollout_update_pool = True
+            settings = args._hot_tune
+            if (
+                settings.mode == "benchmark"
+                and not shares_rollout_gpus(args)
+                and not settings.scheduler_updates
+                and not settings.rollout_target
+            ):
+                from .parallelism import placement_widths
+
+                args._rollout_tp_widths = placement_widths(pg, args.rollout_num_gpus, args.num_gpus_per_node)
         if args._hot_tune.scheduler_updates:
             from relax.hot_tune.control import load_or_create_token
 
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             load_or_create_token(directory, args._hot_tune.mode)
     return directory
+
+
+def engine_group_size(args: Namespace, width: int) -> int:
+    """Keep independent spans for rolling TP changes when placement allows
+    it."""
+    total = args.rollout_num_gpus
+    candidates = getattr(args, "_rollout_tp_widths", ())
+    return max((size for size in candidates if size < total and size % width == 0), default=total)
 
 
 def scheduler_options(args: Namespace, server_args: dict) -> dict:

@@ -53,8 +53,6 @@ class SFTTrainingGroups:
         if self._retain_groups and (
             not config.bf16
             or not config.use_distributed_optimizer
-            or config.actor_num_nodes != 1
-            or config.pipeline_model_parallel_size != 1
             or config.lora_rank
             or getattr(config, "fp8", None)
             or getattr(config, "sft_async_prepack", False)
@@ -63,7 +61,7 @@ class SFTTrainingGroups:
             )
         ):
             raise ValueError(
-                "Retained worker layouts require single-node BF16 PP1 SFT with distributed optimizer. "
+                "Retained worker layouts require BF16 SFT with distributed optimizer. "
                 "MoE layouts also require ETP1 and CPU optimizer offload."
             )
         prewarm_layout = topology.get("prewarm_layout")
@@ -80,8 +78,8 @@ class SFTTrainingGroups:
             from pathlib import Path
             from tempfile import TemporaryDirectory
 
-            if config.actor_num_nodes != 1 or not config.bf16 or getattr(config, "fp8", None) or config.lora_rank:
-                raise ValueError("The SFT shard cache requires single-node BF16 training without FP8 or LoRA")
+            if not config.bf16 or getattr(config, "fp8", None) or config.lora_rank:
+                raise ValueError("The SFT shard cache requires BF16 training without FP8 or LoRA")
             self.weight_cache = TemporaryDirectory(prefix="relax-sft-", dir=Path(cache_root))
             config._sft_weight_cache_root = self.weight_cache.name
             config._sft_reshardable_weight_cache = bool(topology.get("reshardable_weight_cache"))

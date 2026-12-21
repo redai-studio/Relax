@@ -55,8 +55,6 @@ def resolve_mode(config: Namespace) -> HotTuneMode | None:
 
 
 def configure_hot_tune(config: Namespace) -> None:
-    from .rollout import shares_rollout_gpus
-
     mode = resolve_mode(config)
     config._hot_tune = None
     config.rollout_maintenance_id = None
@@ -115,7 +113,7 @@ def configure_hot_tune(config: Namespace) -> None:
         diagnostics=diagnostics,
         rollout_target=target,
         running_capacity=capacity,
-        concurrency_limit=None if shares_rollout_gpus(config) else getattr(config, "sglang_server_concurrency", None),
+        concurrency_limit=getattr(config, "sglang_server_concurrency", None),
         maintenance_id=maintenance,
     )
     if mode == HotTuneMode.BENCHMARK:

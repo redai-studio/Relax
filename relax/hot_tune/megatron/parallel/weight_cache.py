@@ -48,11 +48,12 @@ def _layout_key(args: Namespace, source: str, *, reshardable: bool = False) -> s
 
 
 class SFTWeightCache:
-    """Session-local CPU shard cache for synchronous, single-node BF16 SFT."""
+    """Session-local CPU shard cache for synchronous BF16 SFT."""
 
     def __init__(self, args: Namespace, source: str) -> None:
         self.stats = args._sft_trial.timings
         root = Path(args._sft_weight_cache_root)
+        _collective_checkpoint_probe(lambda: root.stat() is not None)
         self.directory = root / _layout_key(args, source)
         coordinates = (mpu.get_pipeline_model_parallel_rank(), mpu.get_tensor_model_parallel_rank())
         if getattr(args, "num_experts", None):

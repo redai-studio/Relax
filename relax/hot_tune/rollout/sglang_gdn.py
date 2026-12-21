@@ -68,8 +68,21 @@ def install_operator_update(directory: Path) -> None:
     )
     from sglang.srt.models import qwen3_5
 
+    from .sglang_methods import _gather
+
+    if not hasattr(qwen3_5, "_GDN_FUSED_QKVZBA_RATIOS"):
+        raise ValueError("SGLang does not expose the GDN projection dispatch")
     token = read_update_token(directory)
     qwen3_5._gdn_decode_fused_proj_conv = False
+    init = Scheduler.__init__
+
+    @wraps(init)
+    def initialize(self: Any, *args: Any, **kwargs: Any) -> None:
+        init(self, *args, **kwargs)
+        model = self.tp_worker.model_runner.model
+        if not any(isinstance(layer, qwen3_5.Qwen3_5GatedDeltaNet) for layer in model.modules()):
+            raise ValueError("The loaded model has no compatible GDN projection operator")
+
     previous_forward = qwen3_5.Qwen3_5GatedDeltaNet.forward
     previous_read = Scheduler.get_internal_state
     previous_update = Scheduler.set_internal_state
@@ -111,29 +124,31 @@ def install_operator_update(directory: Path) -> None:
             and digest in IMPLEMENTATIONS
             and hmac.compare_digest(supplied.encode(), _signature(token, digest).encode())
         )
-        if not accepted:
+        prior = qwen3_5._gdn_decode_fused_proj_conv
+        votes = _gather(self.tp_cpu_group, (accepted, digest, prior))
+        if not all(vote == (True, digest, prior) for vote in votes):
             return SetInternalStateReqOutput(updated=False)
         enabled = IMPLEMENTATIONS[digest]
-        prior = qwen3_5._gdn_decode_fused_proj_conv
         if enabled == prior:
             return SetInternalStateReqOutput(updated=True)
-        if not self.is_fully_idle():
+        if not all(_gather(self.tp_cpu_group, self.is_fully_idle())):
             return SetInternalStateReqOutput(updated=False)
 
+        ready = True
         try:
             validate_elastic_cuda_graph_recapture()
         except ValueError as error:
             logger.warning("Cannot update the GDN decode Graph: %s", error)
-            return SetInternalStateReqOutput(updated=False)
+            ready = False
 
         runner = self.tp_worker.model_runner
         graph = runner.decode_cuda_graph_runner
-        if graph is None:
+        if not all(_gather(self.tp_cpu_group, ready and graph is not None)):
             return SetInternalStateReqOutput(updated=False)
         batches = list(graph.capture_bs)
         del graph
         torch.cuda.synchronize()
-        if not self.flush_cache(empty_cache=False):
+        if not all(_gather(self.tp_cpu_group, self.flush_cache(empty_cache=False))):
             return SetInternalStateReqOutput(updated=False)
 
         def capture(choice: bool) -> None:
@@ -156,10 +171,13 @@ def install_operator_update(directory: Path) -> None:
                 raise RuntimeError("GDN update changed the decode Graph coverage")
             torch.cuda.synchronize()
 
+        captured = True
         try:
             capture(enabled)
         except Exception:
             logger.exception("GDN operator capture failed. Recreating the previous decode Graph.")
+            captured = False
+        if not all(_gather(self.tp_cpu_group, captured)):
             capture(prior)
             return SetInternalStateReqOutput(updated=False)
         self._relax_gdn_graph_epoch = getattr(self, "_relax_gdn_graph_epoch", 0) + 1
@@ -167,6 +185,7 @@ def install_operator_update(directory: Path) -> None:
         return SetInternalStateReqOutput(updated=True)
 
     qwen3_5.Qwen3_5GatedDeltaNet.forward = forward
+    Scheduler.__init__ = initialize
     Scheduler.get_internal_state = read
     Scheduler.set_internal_state = update
 

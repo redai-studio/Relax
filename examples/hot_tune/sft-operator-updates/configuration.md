@@ -130,7 +130,7 @@ sft_updates:
 
 ## 切换 GDN 选择性重计算
 
-使用原生 eager GDN、PP1 和固定并行组，先在关闭 GDN 重计算的状态下测量基线。基线也要关闭整层重计算、`gdn_norm_out` 激活检查点、激活卸载到 CPU 和 CUDA Graph。9B 示例启动脚本默认启用整层重计算，做此试验时须从启动配置中去掉对应参数。
+使用原生 eager GDN 和固定并行组，先在关闭 GDN 重计算的状态下测量基线。基线也要关闭整层重计算、`gdn_norm_out` 激活检查点、激活卸载到 CPU 和 CUDA Graph。9B 示例启动脚本默认启用整层重计算，做此试验时须从启动配置中去掉对应参数。
 
 ```yaml
 hot_tune:
@@ -185,11 +185,11 @@ sft_updates:
 PYTHONPATH="$PWD" python3 "$EXAMPLE/drive_parallel_topology.py" "$CONTROL" --resident-cp 1 --resident-cp 2
 ```
 
-整数候选值指定实际使用 CP1 或 CP2。训练进程保留参数存储、分布式数据并行（DDP）缓冲区和优化器对象。每次切换都会恢复初始权重、刷新优化器主权重并重置学习率调度器，默认还会清空优化器历史。做耗时对比时，可以设置 `resident_context_parallel: {reset_optimizer_history: false}` 保留优化器历史，权重仍会恢复。
+从调用点的 options 中选择有效 CP。候选值必须整除物理 CP，且预建通信组的 rank 与数据切分一致。训练进程保留参数存储、分布式数据并行（DDP）缓冲区和优化器对象。每次切换都会恢复初始权重、刷新优化器主权重并重置学习率调度器，默认还会清空优化器历史。做耗时对比时，可以设置 `resident_context_parallel: {reset_optimizer_history: false}` 保留优化器历史，权重仍会恢复。
 
 ### 切换 MoE 模型的专家并行度
 
-八卡 Qwen3.5-35B-A3B 示例需要在 YAML 路径后、其他训练参数前传入 `--model Qwen3.5-35B-A3B`。对该模型，脚本默认使用 TP2、EP8、ETP1、PP1 和固定 CP1。进程内切换 EP 要求单节点、初始 EP 等于总进程数、使用 Transformer Engine 分组专家和 all-to-all 分发，并使用兼容的分布式优化器。关闭 DDP 通信重叠和训练检查点保存。
+八卡 Qwen3.5-35B-A3B 示例需要在 YAML 路径后、其他训练参数前传入 `--model Qwen3.5-35B-A3B`。对该模型，脚本默认使用 TP2、EP8、ETP1、PP1 和固定 CP1。进程内切换 EP 要求使用 Transformer Engine 分组专家和 all-to-all 分发，并使用兼容的分布式优化器。关闭 DDP 通信重叠和训练检查点保存。
 
 ```yaml
 hot_tune:
@@ -206,13 +206,13 @@ sft_updates:
 PYTHONPATH="$PWD" python3 "$EXAMPLE/drive_parallel_topology.py" "$CONTROL" --resident-ep 4 --resident-ep 8
 ```
 
-整数候选值可取总进程数或其一半。切换时，训练进程保留稠密参数存储和 DDP 存储，恢复基线权重，并重新配置专家分片。启用缓存会在显存中保留专家布局，预热半数进程的布局依赖该缓存。若作业在物理 CP2 上启用了动态 CP，该 EP 调用点还支持同时指定 CP 和 EP，例如 `--resident-ep '{"cp":1,"ep":8}'`。
+EP 候选值必须同时整除每个流水线阶段的进程数和模型的专家数。使用分布式 checkpoint 时，控制目录须对所有节点可见。切换时，训练进程保留稠密参数存储和 DDP 存储，恢复基线权重，并重新配置专家分片。启用缓存会在显存中保留专家布局，预热半数进程的布局依赖该缓存。若作业在物理 CP2 上启用了动态 CP，该 EP 调用点还支持同时指定 CP 和 EP，例如 `--resident-ep '{"cp":1,"ep":8}'`。
 
 ## 对训练步做性能剖析或采集输入
 
 要在指定进程上做性能剖析，设置 `sft_updates.runtime_profiling: true`。如果启动时没有启用 PyTorch 性能分析器，可向 `POST /actor/sft/profiles` 提交 `{"profiler":"torch","num_steps":1,"ranks":[0],"options":{"record_shapes":true}}`，对进程 0 的一个训练步记录算子和输入形状。
 
-要采集模型输入，请使用[输入采集配置](qwen3.5-9b-opensearch-vl-capture.yaml)启动，并在第 12 步前向 `POST /actor/sft/captures` 提交 `{"step":12,"ranks":[0],"max_microbatches":2}`。输入采集要求固定 CP 和 PP1。采集结果可能包含真实训练数据，应限制访问权限，做吞吐对比时也要排除采集步。
+要采集模型输入，请使用[输入采集配置](qwen3.5-9b-opensearch-vl-capture.yaml)启动，并在第 12 步前向 `POST /actor/sft/captures` 提交 `{"step":12,"ranks":[0],"max_microbatches":2}`。输入采集要求固定 CP。采集结果可能包含真实训练数据，应限制访问权限，做吞吐对比时也要排除采集步。
 
 认证方式和回执查询接口见 [HTTP 接口手册](../http-api.md)。
 
@@ -225,7 +225,7 @@ PYTHONPATH="$PWD" python3 "$EXAMPLE/drive_parallel_topology.py" "$CONTROL" --res
 - 使用 `sft_operator_updates` 的作业要移除旧的 manifest 配置。旧示例的 `bias_dropout_add` 不是在线工件调用点。要试用自定义算子，请在 `sft_updates` 中启用相应调用点，用 `GET /actor/sft/call-sites` 核对名称和 ABI，再按下述步骤登记并提交候选。
 - 使用 `sft_fixed_artifact` 或 `sft_updates.initial_runtime_artifacts` 的作业要移除相应配置，保留已验证的源码及其 SHA-256。按下述步骤在新作业登记并提交相同摘要的工件。候选在作业运行期间切入，不保证从第一个训练步生效。
 
-以分块交叉熵为例，按[启动说明](README.md#启动训练作业)使用[在线更新配置](qwen3.5-9b-opensearch-vl-runtime-l1.yaml)启动新作业。该调用点要求 eager BF16、按 token 计算损失、PP1、固定 CP1 和分块 logits。保持温度为 1，并关闭多 token 预测（MTP）。在新作业中跳过开头两步，再收集至少三个可比较的基线步。不要沿用上一次作业的计划 ID、回执或版本号。
+以分块交叉熵为例，按[启动说明](README.md#启动训练作业)使用[在线更新配置](qwen3.5-9b-opensearch-vl-runtime-l1.yaml)启动新作业。该调用点要求 eager BF16、按 token 计算损失、固定 CP1 和分块 logits。保持温度为 1，并关闭多 token 预测（MTP）。在新作业中跳过开头两步，再收集至少三个可比较的基线步。不要沿用上一次作业的计划 ID、回执或版本号。
 
 **只想复测时**，按[提交候选算子并查看回执](README.md#提交候选算子并查看回执)运行 `drive_operator_trial.py`，把源码路径换成已验证的文件，把控制目录和工件目录换成新作业的路径。脚本在新作业登记源码摘要，测量候选，通过后主动恢复原实现。
 

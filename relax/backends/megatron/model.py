@@ -2005,9 +2005,7 @@ def train_one_step(
                     if observation is None:
                         update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
                     else:
-                        # Trials require PP1. Reuse the DP+CP reduction already performed after backward.
-                        assert metric_keys is not None and metric_values is not None
-                        observed_values = metric_values.tolist()
+                        observed_values = metric_values.tolist() if metric_values is not None else None
                         update_successful, grad_norm, num_zeros_in_grad = observation.optimizer_step(
                             optimizer,
                             metric_keys,

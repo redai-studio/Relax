@@ -107,7 +107,15 @@ def test_hybrid_updates_keep_separate_rollout_targets(tmp_path, monkeypatch):
 )
 def test_pool_rejects_invalid_layout(fields):
     with pytest.raises(ValueError):
-        BASE.updated(fields)
+        BASE.updated(fields, 8, 8)
+
+
+def test_pool_unequal_engines_preserve_gpu_ownership():
+    base = Layout("manual", 6, 1, 1, 1)
+    changed = base.updated({"rollout_replicas": 4, "genrm_replicas": 2}, 4, 8)
+    assert changed.updated({"rollout_replicas": 6, "genrm_replicas": 1}, 4, 8) == base
+    with pytest.raises(ValueError, match="total number of GPUs"):
+        base.updated({"rollout_replicas": 5, "genrm_replicas": 2}, 4, 8)
 
 
 @pytest.fixture
@@ -116,6 +124,8 @@ def pool(tmp_path, monkeypatch):
     args = SimpleNamespace(
         num_rollout=20,
         rollout_num_gpus=16,
+        rollout_num_gpus_per_engine=8,
+        genrm_num_gpus_per_engine=8,
         genrm_num_gpus=48,
         sglang_router_policy="round_robin",
         sglang_dp_size=1,
@@ -141,7 +151,11 @@ def pool(tmp_path, monkeypatch):
         events.append(("start", slot))
         return Mock(slot=slot)
 
-    pg = (SimpleNamespace(id="pg"), list(range(64)), list(range(64)))
+    from relax.hot_tune.rollout import parallelism
+
+    nodes = {index: index // 8 for index in range(64)}
+    monkeypatch.setattr(parallelism, "placement_group_table", lambda _: {"bundles_to_node_id": nodes})
+    pg = (SimpleNamespace(id="pg"), list(nodes), list(range(8)) * 8)
 
     class Group(SimpleNamespace):
         def start_engines(self, slots):
@@ -445,3 +459,14 @@ def test_scheduler_retries_same_decision_and_reports_lost_acknowledgements(tmp_p
             assert len(requests) == 4 and requests[2] == requests[3] != requests[1]
 
     asyncio.run(run())
+
+
+def test_rollout_tp_candidates_follow_node_boundaries_and_physical_gaps(monkeypatch):
+    from relax.hot_tune.rollout import parallelism
+
+    nodes = {index: index // 8 for index in range(16)}
+    monkeypatch.setattr(parallelism, "placement_group_table", lambda _: {"bundles_to_node_id": nodes})
+    pg = (None, list(nodes), list(range(8)) * 2)
+    assert parallelism.placement_widths(pg, 16, 8) == [1, 2, 4, 8]
+    fragmented = (None, [0, 1, 4, 5, 8, 9, 10, 11], [0, 1, 4, 5, 0, 1, 2, 3])
+    assert parallelism.placement_widths(fragmented, 8, 8) == [1, 2]

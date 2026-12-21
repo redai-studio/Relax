@@ -21,7 +21,6 @@ from .targets import (
     ROUTER_TARGET,
     SYNC_TARGET,
     TP_TARGET,
-    TP_WIDTHS,
     validate_candidate,
 )
 
@@ -40,8 +39,10 @@ class RolloutUpdateSession:
         if uses_colocate_pool(manager.args):
             return cls(directory, ColocatePool(manager))
 
-        tokenizer = load_tokenizer(manager.args.hf_checkpoint, trust_remote_code=True)
-        shadow = tokenizer.encode("What is two plus two? The answer is", add_special_tokens=False)
+        shadow = []
+        if manager.args._hot_tune.mode == "benchmark":
+            tokenizer = load_tokenizer(manager.args.hf_checkpoint, trust_remote_code=True)
+            shadow = tokenizer.encode("What is two plus two? The answer is", add_special_tokens=False)
         parallelism = RolloutParallelism(manager, shadow)
         if manager.args._hot_tune.rollout_target == ROUTER_TARGET:
             from relax.engine.rollout.router_canary import RouterCanary
@@ -95,6 +96,8 @@ class RolloutUpdateSession:
         if self.colocated_methods:
             return catalog(self.directory)
         targets = {CONCURRENCY_TARGET: {"request_concurrency": self.parallelism.concurrency}}
+        if self.args._hot_tune.mode == "runtime" or shares_rollout_gpus(self.args):
+            return targets
         if self.parallelism.router_canary is not None:
             targets[ROUTER_TARGET] = {"policy": "power_of_two", "percent": self.parallelism.router_canary.percent}
         elif operators.enabled(self.args, "rollout"):
@@ -107,9 +110,13 @@ class RolloutUpdateSession:
                 "active": self.parallelism.operator_digest,
             }
         else:
-            targets[ENGINE_TARGET] = list(ENGINE_FIELDS)
-            if not self.parallelism.running_capacity:
-                targets[TP_TARGET] = {"tp": list(TP_WIDTHS)}
+            widths = getattr(self.args, "_rollout_tp_widths", [self.parallelism.source])
+            if self.parallelism.source in widths:
+                targets[ENGINE_TARGET] = list(ENGINE_FIELDS)
+                if not self.parallelism.running_capacity:
+                    targets[TP_TARGET] = {"tp": widths}
+            elif self.parallelism.running_capacity:
+                targets[ENGINE_TARGET] = ["max_running_requests"]
         if self.args.hybrid:
             targets[REFILL_TARGET] = {"over_sampling_batch_size": self.refill}
             targets[SYNC_TARGET] = {"update_weights_interval": self.sync_interval}
@@ -155,6 +162,8 @@ class RolloutUpdateSession:
                     previous = self.parallelism.layout()
                     candidate = asdict(self.parallelism.propose(candidate))
                 elif target == TP_TARGET:
+                    if candidate["tp"] not in targets[target]["tp"]:
+                        raise ValueError("Requested TP cannot be placed on the allocated GPUs")
                     previous = {"tp": self.parallelism.source}
                 elif target == CONCURRENCY_TARGET:
                     previous = {"request_concurrency": self.parallelism.concurrency}
@@ -180,6 +189,8 @@ class RolloutUpdateSession:
                         raise ValueError("Weight sync interval exceeds this job's staleness limit")
                     previous = {"update_weights_interval": self.sync_interval}
                 else:
+                    if not candidate.keys() <= set(targets[target]):
+                        raise ValueError("This placement cannot rebuild the requested engines")
                     previous = self.parallelism.engine_settings(candidate)
                 if candidate == previous:
                     raise ValueError("Candidate is already active")
@@ -242,7 +253,7 @@ class RolloutUpdateSession:
             return
         previous = pool.current
         try:
-            target = previous.updated(self.decision["candidate"])
+            target = pool.propose(self.decision["candidate"])
             if handoff is None:
                 if pool.start_handoff(target, managers[0]):
                     self._write(
@@ -278,6 +289,16 @@ class RolloutUpdateSession:
 
     async def before_generation(self, rollout_id: int) -> None:
         # During colocated weight sync KV storage can still be offloaded. Probe only after onload.
+        if (
+            shares_rollout_gpus(self.args)
+            and not self.colocated_methods
+            and not isinstance(self.parallelism, ColocatePool)
+        ):
+            self._admit()
+            if self.request is not None:
+                await self.parallelism.resize_dispatch(self.decision["candidate"]["request_concurrency"])
+                self._finish("applied", first_rollout_id=rollout_id)
+            return
         if not self.colocated_methods:
             self.publish_colocate(rollout_id)
             return

@@ -97,7 +97,7 @@ curl -fsS -H "$AUTH" "$U" | jq '{phase,active_revision,targets,stop_id,generatio
 
 Hybrid 和全异步要求 Actor 常驻。仅重建训练组，Rollout 保留，独立 ActorFwd 保留原布局并重新接收策略权重。全异步每次采样恰好一个全局训练批次时，会自动跳过独立 ActorFwd。
 
-当 Actor 快照的 `targets` 包含 `megatron.parallel_topology` 时，可按相同的计划、应用和查询流程重建训练组。需要固定 PP1、分布式优化器和全并行保存，关闭动态 CP、LoRA 和路由回放。TP、EP 或 ETP 变更需启用 `--dist-ckpt-optim-fully-reshardable`。切换 CP 前需启用 `--calculate-per-token-loss`。以下示例将 CP1 改为 CP2，版本号取当前 `active_revision`。
+当 Actor 快照的 `targets` 包含 `megatron.parallel_topology` 时，可按相同的计划、应用和查询流程重建训练组。需要保持 PP 不变、使用分布式优化器和全并行保存，关闭动态 CP、LoRA 和路由回放。TP、EP 或 ETP 变更需启用 `--dist-ckpt-optim-fully-reshardable`。切换 CP 前需启用 `--calculate-per-token-loss`。以下示例将 CP1 改为 CP2，版本号取当前 `active_revision`。
 
 ```json
 {"target":"megatron.parallel_topology","candidate":{"cp":2},"expected_revision":0}
@@ -109,15 +109,15 @@ Hybrid 和全异步要求 Actor 常驻。仅重建训练组，Rollout 保留，�
 
 在 `benchmark` 模式的 `hot_tune` 下设置 `operator_roles: [actor, rollout]`，只保留需要的角色。`actor_fwd` 是 `actor` 的兼容别名。默认关闭。各角色从实际模型发现 `forward`、`forward_*` 和[后端专用调用点](./design/operators.md#注意力适配)。一个调用点匹配同一具体类型的所有实例。候选可以在作业运行中登记，无需预先列出类名。
 
-| 执行端           | 启动要求                                                                                                                                                                                                                                                                      | 共享工件目录                         |
-| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------ |
-| Megatron SFT     | 选择 `actor`，沿用[实例方法试验](./sft-operator-updates/configuration.md#替换实例方法)的约束和可信目录，可省略 `runtime_method_patches`。显式登记的方法优先。                                                                                                                 | `sft_updates.trusted_artifact_inbox` |
-| Colocate GRPO    | 选择 `actor`。在训练状态加载后验证，卸载前完成全组表决。可同时启用 `rollout`，使用固定引擎布局，关闭 GenRM 副本调配。                                                                                                                                                         | `$CONTROL/operators/actor/artifacts` |
-| Hybrid GRPO      | 选择 `actor`。策略前向和训练共享实现，参考、教师和旧策略模型沿用原方法。                                                                                                                                                                                                      | `$CONTROL/operators/actor/artifacts` |
-| Fully Async GRPO | 选择 `actor`，只提交一次。独立 ActorFwd 在权重同步边界共同验证和回退。                                                                                                                                                                                                        | `$CONTROL/operators/actor/artifacts` |
-| SGLang           | 选择 `rollout`，按 [Rollout 示例](./rollout-updates/README.md)启用更新，固定 TP1、TP2 或 TP4。设置 `--sglang-cuda-graph-backend-prefill disabled`。decode 可启用 CUDA Graph，要求支持重捕获和回放观测的 SGLang 版本。单独使用此模式，关闭请求池预留、GDN 专项更新和路由灰度。 | `$CONTROL/rollout/artifacts`         |
+| 执行端           | 启动要求                                                                                                                                                                                                                                                                        | 共享工件目录                         |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------ |
+| Megatron SFT     | 选择 `actor`，沿用[实例方法试验](./sft-operator-updates/configuration.md#替换实例方法)的约束和可信目录，可省略 `runtime_method_patches`。显式登记的方法优先。                                                                                                                   | `sft_updates.trusted_artifact_inbox` |
+| Colocate GRPO    | 选择 `actor`。在训练状态加载后验证，卸载前完成全组表决。可同时启用 `rollout`，使用固定引擎布局，关闭 GenRM 副本调配。                                                                                                                                                           | `$CONTROL/operators/actor/artifacts` |
+| Hybrid GRPO      | 选择 `actor`。策略前向和训练共享实现，参考、教师和旧策略模型沿用原方法。                                                                                                                                                                                                        | `$CONTROL/operators/actor/artifacts` |
+| Fully Async GRPO | 选择 `actor`，只提交一次。独立 ActorFwd 在权重同步边界共同验证和回退。                                                                                                                                                                                                          | `$CONTROL/operators/actor/artifacts` |
+| SGLang           | 选择 `rollout`，按 [Rollout 示例](./rollout-updates/README.md)启用更新，保持当前引擎的 TP 不变。设置 `--sglang-cuda-graph-backend-prefill disabled`。decode 可启用 CUDA Graph，要求支持重捕获和回放观测的 SGLang 版本。单独使用此模式，关闭请求池预留、GDN 专项更新和路由灰度。 | `$CONTROL/rollout/artifacts`         |
 
-GRPO 训练端要求 Megatron、PP1、固定并行组和即时执行。共卡允许训练卸载，Hybrid 和全异步要求训练常驻。配置 `hot_tune.directory` 和算子角色即可启动统一 HTTP 服务。每次启动使用新目录，各节点必须看到同一份文件。
+GRPO 训练端要求 Megatron、固定并行组和即时执行。使用流水线并行时，算子目录汇总各级的调用点，只有持有目标算子的级执行替换和验收。所有级共同确认更新或回退。共卡允许训练卸载，Hybrid 和全异步要求训练常驻。配置 `hot_tune.directory` 和算子角色即可启动统一 HTTP 服务。每次启动使用新目录，各节点必须看到同一份文件。
 
 **只在可信开发作业上启用。** 启动前为每个选中的角色创建仅受信操作者可写的工件目录。工件在工作进程内执行 Python 代码，摘要只校验文件内容。SGLang 的管理凭证单独保存在 Rollout 控制目录中，勿分发给调优客户端。
 
@@ -192,11 +192,11 @@ curl -fsS -H "$AUTH" -H 'Content-Type: application/json' \
 
 对要求试验的 SFT 目标，`trial` 必须给出 `steps`（2–50）、`loss_bounds`、`grad_norm_bounds`，目标可选仅测量（`measure_only: true`）、吞吐最低提升比例（`min_speedup`），或显存降幅与吞吐最大降幅（同时提供 `min_peak_memory_reduction_bytes` 和 `max_throughput_drop`）。可选的 `warmup_steps` 默认为 1。工件试验还需传入计划对应的 `artifact_sha256`。计时试验至少需要三个可对照的基线步，要求批次可重放、每个 rollout 只有一次优化器更新，且优化器为 Megatron 的 `ChainedOptimizer`。若按显存降幅验收，基线步还须包含峰值已分配显存。例如，吞吐提升 5% 对应 `min_speedup: 0.05`，显存目标下允许吞吐下降 10% 对应 `max_throughput_drop: 0.10`。Rollout 不接受 `trial`。
 
-Rollout 更新要求 Megatron 以[全异步](../../docs/zh/guide/fully-async-training.md)或 [Hybrid](../../docs/zh/guide/hybrid-training.md) 模式训练，并在同一节点为 SGLang 固定分配四张编号连续的 GPU。在 YAML 中设置 `hot_tune.rollout`。以下专项试验仅限 `benchmark`，在 `rollout` 下选填一项。用 `GET /rollout/updates` 查询当前推理池实际开放的目标。
+Rollout 并发更新按实际副本数量计算。切换 TP 时使用[全异步](../../docs/zh/guide/fully-async-training.md)或 [Hybrid](../../docs/zh/guide/hybrid-training.md) 模式，每个新引擎需要同一节点内连续的卡位。在 YAML 中设置 `hot_tune.rollout`。以下专项试验仅限 `benchmark`，在 `rollout` 下选填一项。用 `GET /rollout/updates` 查询当前推理池实际开放的目标。
 
 | Rollout 目标                  | Tier   | 候选配置与生效方式                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | ----------------------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `sglang.parallel_topology`    | 3      | `{"tp":2}` 在权重同步边界调整推理池。若快照包含此目标，可选 TP 宽度为 1、2、4。                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `sglang.parallel_topology`    | 3      | `{"tp":2}` 在权重同步边界调整推理池。从快照中选择当前资源可放置的 TP 宽度，模型和后端也须支持该分片。                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `rollout.request_concurrency` | 1      | `{"request_concurrency":8}` 按每个推理副本 8 个请求计算客户端分发的总并发上限。四个副本共用的分发上限为 32。此更新不改各引擎的 `max_running_requests`。                                                                                                                                                                                                                                                                                                                                                  |
 | `sglang.engine`               | 1 或 3 | 可修改 `max_running_requests`、`chunked_prefill_size`、`prefill_max_requests`、`schedule_policy`（`fcfs` 或 `lpm`）、`mem_fraction_static`（大于 0 且小于 1）或 `cuda_graph_max_bs_decode`。其中四个整数字段均须为正整数。每次修改一个字段，只有 `max_running_requests` 和 `chunked_prefill_size` 允许同时修改。仅单独调整 `max_running_requests` 且新值落在预留容量内时可原地更新（Tier 1）。调整 `chunked_prefill_size` 时，即使 TP 不变，也要重建受影响的副本（Tier 3）。其他引擎字段同样走重建流程。 |
 | `sglang.gdn_decode`           | 2      | 在 Gated DeltaNet（GDN）解码模式下，从快照中选取已登记的 `operator_digest`。调度器切换算子并重新捕获解码用的 CUDA Graph。                                                                                                                                                                                                                                                                                                                                                                                |
@@ -206,8 +206,8 @@ Rollout 更新要求 Megatron 以[全异步](../../docs/zh/guide/fully-async-tra
 
 以下三种启动模式均保持推理池布局固定，同一作业最多选一种。
 
-- **预留请求池容量。** 使用 SGLang 0.5.21 和 TP1 时，例如设置 `running_capacity: 64` 并用 `--sglang-max-running-requests` 给出不超过该容量的正整数初值。如果只改 `max_running_requests`，且候选值落在预留容量内，执行器会先排空副本，再原地修改调度器。其他引擎配置变更走副本重建流程。
-- **GDN decode。** 设置 `target: sglang.gdn_decode`，要求 Qwen3.5、SGLang 0.5.21、TP1、eager prefill，并启用 decode CUDA Graph。TP 切换示例所用的 Qwen3-4B 不满足模型条件。
+- **预留请求池容量。** 使用支持调度器容量更新的 SGLang，例如设置 `running_capacity: 64` 并用 `--sglang-max-running-requests` 给出不超过该容量的正整数初值。如果只改 `max_running_requests`，且候选值落在预留容量内，执行器会先排空副本，再原地修改调度器。其他引擎配置变更走副本重建流程。
+- **GDN decode。** 设置 `target: sglang.gdn_decode`，要求 SGLang 提供兼容的 Qwen3.5 GDN 投影算子、eager prefill，并启用 decode CUDA Graph。TP 切换示例所用的 Qwen3-4B 不满足模型条件。
 - **Router 灰度。** 设置 `target: sglang.router_canary`，要求 Fully Async rollout、`cache_aware` 主路由策略和至少两个固定副本，并关闭 partial rollout。
 
 ## SFT 工件、性能分析与输入采集

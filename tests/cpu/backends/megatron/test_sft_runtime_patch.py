@@ -106,7 +106,7 @@ def test_method_patch_uses_native_forward_and_restores_previous_binding(tmp_path
     inbox.mkdir()
     control = SFTControl(tmp_path, mode="benchmark", inbox=inbox)
     if use_gdn_preset:
-        target = gdn_cp_patch(Namespace(), inbox, tmp_path, [layer])
+        target = gdn_cp_patch(Namespace(context_parallel_size=2), inbox, tmp_path, [layer])
     else:
         target = RuntimeMethodPatch.from_config(
             Namespace(),

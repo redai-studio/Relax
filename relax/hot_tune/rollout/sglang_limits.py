@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Opt-in SGLang TP1 scheduler limit backed by a preallocated request pool."""
+"""Opt-in SGLang scheduler limit backed by a preallocated request pool."""
 
 from __future__ import annotations
 
@@ -36,6 +36,8 @@ async def set_running_limit(
 def install_running_limit(initial: int, directory: Path) -> None:
     from sglang.srt.managers.io_struct import SetInternalStateReqOutput
     from sglang.srt.managers.scheduler import Scheduler, get_context, get_parallel
+
+    from .sglang_methods import _gather
 
     token = read_update_token(directory)
     init = Scheduler.__init__
@@ -78,6 +80,8 @@ def install_running_limit(initial: int, directory: Path) -> None:
             and hmac.compare_digest(request.rid.encode(), _signature(token, limit).encode())
             and (limit == self.max_running_requests or self.is_fully_idle())
         )
+        votes = _gather(self.tp_cpu_group, (accepted, limit))
+        accepted = all(ok and value == limit for ok, value in votes)
         if accepted:
             apply_limit(self, limit)
         return SetInternalStateReqOutput(updated=accepted)

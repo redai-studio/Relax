@@ -429,22 +429,25 @@ class UpdateWeightFromTensor:
 
         pool = update_directory(self.args) is not None and uses_colocate_pool(self.args)
         if pool:
-            from relax.hot_tune.rollout.colocate import WIDTH
+            pool_width = self.args.rollout_num_gpus_per_engine
 
             world = len(gathered_actor_node_ids)
             if (
                 self.use_distribute
                 or not explicit_placement
-                or world % WIDTH
                 or not colocate_engine_nums
-                or colocate_engine_nums * WIDTH > world
+                or colocate_engine_nums * pool_width > world
                 or any(
-                    set(gathered_actor_node_ids[i * WIDTH : (i + 1) * WIDTH]) != {node_id}
+                    set(gathered_actor_node_ids[i * pool_width : (i + 1) * pool_width]) != {node_id}
                     for i, node_id in enumerate(engine_node_ids)
                 )
-                or placement != (tuple(range(0, colocate_engine_nums * WIDTH, WIDTH)), (WIDTH,) * colocate_engine_nums)
+                or placement
+                != (
+                    tuple(range(0, colocate_engine_nums * pool_width, pool_width)),
+                    (pool_width,) * colocate_engine_nums,
+                )
             ):
-                raise ValueError("Colocate updates require a dense prefix of TP8 receivers")
+                raise ValueError("Colocate updates require a dense prefix of node-local rollout receivers")
         if not pool and self._ipc_placement not in (None, placement):
             raise ValueError("Weight sync cannot reconnect with changed IPC GPU placement")
 
@@ -506,10 +509,10 @@ class UpdateWeightFromTensor:
         # Create IPC Gloo gather groups (only on first call; partitioning is
         # fixed across reconnects).
         if self._ipc_placement is None:
-            # Reserve one Gloo group per node once, including future Rollout slots.
+            # Reserve one Gloo group per Rollout engine once, including future Rollout slots.
             offsets, counts = placement
             if pool:
-                offsets, counts = range(0, world, WIDTH), [WIDTH] * (world // WIDTH)
+                offsets, counts = range(0, world - pool_width + 1, pool_width), [pool_width] * (world // pool_width)
             for offset, count in zip(offsets, counts, strict=True):
                 group_ranks = list(range(offset, offset + count))
                 new_group = dist.new_group(ranks=group_ranks, backend="gloo")

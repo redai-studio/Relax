@@ -173,11 +173,14 @@ class RuntimeMethodPatch(RuntimeArtifact):
         module_type = load_function(config["module_type"])
         if not isinstance(module_type, type) or not issubclass(module_type, torch.nn.Module):
             raise ValueError("runtime method patches require a torch module type")
+        modules = [module for chunk in model for module in chunk.modules() if isinstance(module, module_type)]
+        if not modules and getattr(args, "pipeline_model_parallel_size", 1) > 1:
+            return None
         return cls(
             args,
             inbox,
             directory,
-            [module for chunk in model for module in chunk.modules() if isinstance(module, module_type)],
+            modules,
             **{key: value for key, value in config.items() if key != "module_type"},
         )
 

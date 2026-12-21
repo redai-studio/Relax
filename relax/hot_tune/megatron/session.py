@@ -100,12 +100,11 @@ class MegatronUpdateSession:
         if not ce_enabled and any(settings.get(key) for key in ce_options):
             raise ValueError("CE and activation region options require runtime_ce")
         # Declared instance methods retain the job's existing CP group. Their
-        # registered ABI owns any collectives; the GDN preset remains CP2-only.
+        # registered ABI owns any collectives.
         # CE and the built-in fusion adapters are still qualified only at CP1.
         if has_declared_patches and (
             inbox is None
             or args.context_parallel_size < 1
-            or (gdn_cp and args.context_parallel_size != 2)
             or getattr(args, "dynamic_context_parallel", False)
             or resident_cp is not None
             or resident_ep is not None
@@ -114,7 +113,7 @@ class MegatronUpdateSession:
         ):
             raise ValueError("Runtime method patches require a trusted inbox and fixed supported parallel groups")
         if resident_cp is not None:
-            call_sites[RESIDENT_CP_TARGET] = {"level": 1, "options": [1, 2]}
+            call_sites[RESIDENT_CP_TARGET] = {"level": 1, "options": resident_cp.options}
         if resident_ep is not None:
             call_sites[RESIDENT_EP_TARGET] = {"level": 4}
         if inbox is not None or settings.get("megatron_fusions"):
@@ -126,13 +125,12 @@ class MegatronUpdateSession:
                 or args.use_routing_replay
                 or getattr(args, "use_rollout_indexer_replay", False)
                 or args.custom_megatron_before_train_step_hook_path
-                or args.pipeline_model_parallel_size != 1
                 or (args.context_parallel_size != 1 and not has_declared_patches)
                 or args.rollout_temperature != 1.0
                 or args.enable_mtp_training
                 or outer_artifact_level(model)
             ):
-                raise ValueError("Runtime trials require resident eager BF16 per-token SFT with PP1 and supported CP")
+                raise ValueError("Runtime trials require resident eager BF16 per-token SFT with supported CP")
             session.runtime_artifacts = True
         if inbox is not None and not inbox.is_dir():
             raise ValueError("The trusted artifact inbox must be created by the job operator")
@@ -145,6 +143,7 @@ class MegatronUpdateSession:
             ]
             if gdn_cp:
                 patches.append(gdn_cp_patch(args, inbox, directory, model))
+            patches = [patch for patch in patches if patch is not None]
             bindings = set()
             for patch in patches:
                 if patch.call_site in targets or bindings & patch.binding_keys:
@@ -228,8 +227,7 @@ class MegatronUpdateSession:
             if TARGET in targets:
                 raise ValueError(f"Duplicate SFT update target {TARGET}")
             if (
-                args.pipeline_model_parallel_size != 1
-                or getattr(args, "dynamic_context_parallel", False)
+                getattr(args, "dynamic_context_parallel", False)
                 or outer_artifact_level(model)
                 or session.topology_enabled
                 or resident_cp is not None
@@ -238,13 +236,26 @@ class MegatronUpdateSession:
                 raise ValueError("Native recompute updates require an eager executor with fixed parallel groups")
             targets[TARGET] = MegatronRecompute(model)
             call_sites[TARGET] = {"level": 1, "options": [GDN]}
+        if getattr(args, "pipeline_model_parallel_size", 1) > 1:
+            for name in list(call_sites):
+                target = targets[name]
+                if getattr(target, "head", True) is None or not getattr(target, "layers", True):
+                    del targets[name], call_sites[name]
+            from megatron.core import mpu
+
+            call_sites = session.pipeline_sites(call_sites, mpu.get_pipeline_model_parallel_rank())
+            required = {config["call_site"] for config in method_patches}
+            if gdn_cp:
+                required.add("megatron.gdn_cp")
+            if missing := required - call_sites.keys():
+                raise ValueError(f"No pipeline stage owns {missing}")
         if call_sites and session.rank == 0:
             publish_json(directory / "call-sites.json", call_sites)
         if settings.get("capture_model_inputs", False):
             from .input_capture import SFTInputCapture
 
-            if getattr(args, "dynamic_context_parallel", False) or args.pipeline_model_parallel_size != 1:
-                raise ValueError("Model-input capture currently requires static context parallelism and PP=1")
+            if getattr(args, "dynamic_context_parallel", False):
+                raise ValueError("Model-input capture currently requires static context parallelism")
             session.capture = SFTInputCapture(directory, group, args.num_rollout)
         if settings.get("runtime_profiling"):
             from .profile import SFTProfile
@@ -273,6 +284,7 @@ class MegatronUpdateSession:
         self.rank = dist.get_rank(group)
         self.world_size = dist.get_world_size(group)
         self.targets = targets
+        self.absent_sites: set[str] = set()
         self.cadence = cadence
         self.revision = 0 if join_revision is None else join_revision
         self.topology_enabled = topology_enabled
@@ -291,6 +303,25 @@ class MegatronUpdateSession:
         self.publisher = publisher and self.rank == 0
         if self.publisher and join_revision is None:
             self.job_state.initialize()
+
+    def pipeline_sites(self, local: dict, stage: int) -> dict:
+        """Collect the union across stages, requiring consistent replicas
+        within each stage."""
+        rows = [None] * self.world_size
+        dist.all_gather_object(rows, (stage, local), group=self.group)
+        stages = {}
+        merged = {}
+        for stage, sites in rows:
+            if stages.setdefault(stage, sites.keys()) != sites.keys():
+                raise ValueError(f"Inconsistent operator discovery on pipeline stage {stage}")
+            for name, fields in sites.items():
+                entry = merged.setdefault(name, {**fields, "pipeline_stages": []})
+                if any(entry.get(key) != fields.get(key) for key in ("abi", "level", "entry_point", "method")):
+                    raise ValueError(f"Conflicting pipeline operator contracts for {name}")
+                if stage not in entry["pipeline_stages"]:
+                    entry["pipeline_stages"].append(stage)
+        self.absent_sites = merged.keys() - local.keys()
+        return merged
 
     def rejoin_topology(self, revision: int) -> None:
         if not self.topology_enabled or self.closed or self.history or self.verifying:
@@ -346,6 +377,13 @@ class MegatronUpdateSession:
     def _failed(reports: list[dict[str, Any]]) -> bool:
         return any(report["error"] is not None for report in reports)
 
+    @staticmethod
+    def _verified(reports: list[dict]) -> bool:
+        if MegatronUpdateSession._failed(reports):
+            return False
+        owners = [row["value"] for row in reports if row["value"].get("participating", True)]
+        return bool(owners) and all(value["executed"] for value in owners)
+
     def _plan(self, target: str, candidate: Any) -> UpdatePlan:
         if target not in self.targets:
             raise ValueError(f"Unknown Megatron update target {target!r}")
@@ -394,7 +432,9 @@ class MegatronUpdateSession:
                 if self.window_end is None or self.revision == previous:
                     return
                 self.window_end = None
-            elif request["id"] not in self.plans or not getattr(self.targets[request["target"]], "window_steps", 0):
+            elif request["id"] not in self.plans or not getattr(
+                self.targets.get(request["target"]), "window_steps", 0
+            ):
                 return
             if index == 2:
                 return
@@ -428,11 +468,16 @@ class MegatronUpdateSession:
                 self._receipt(receipt, "refused", error="Plan is not available in this session")
                 return
             target, candidate, _ = cached
-        plan, reports = self._collect(lambda: self._plan(target, candidate))
+        # Non-owning stages vote at every boundary but cannot bind or execute the operator.
+        absent = target in self.absent_sites
+        plan, reports = self._collect(lambda: None if absent else self._plan(target, candidate))
         receipt.update(target=target, plan_ranks=reports)
-        if self._failed(reports) or any(report["value"] != reports[0]["value"] for report in reports):
+        plans = [report["value"] for report in reports if report["value"] is not None]
+        if self._failed(reports) or not plans or any(value != plans[0] for value in plans):
             self._receipt(receipt, "refused", error="Ranks could not agree on the update plan")
             return
+        if absent:
+            plan = UpdatePlan(**{**plans[0], "artifacts": tuple(plans[0]["artifacts"])})
         receipt["plan"] = asdict(plan)
         if request["action"] == "plan":
             self.plans[self.seen] = (target, candidate, plan)
@@ -471,8 +516,10 @@ class MegatronUpdateSession:
             )
             return
 
-        def prepare() -> PreparedUpdate:
+        def prepare() -> PreparedUpdate | None:
             self._drain_device()
+            if absent:
+                return None
             result = self.targets[target].prepare(candidate)
             self._drain_device()
             return result
@@ -480,9 +527,12 @@ class MegatronUpdateSession:
         prepare_started_ns = time.time_ns()
         prepared, reports = self._collect(prepare)
         receipt["prepare_ranks"] = reports
-        if self._failed(reports) or any(report["value"] != reports[0]["value"] for report in reports):
+        identities = [row["value"] for row in reports if row["value"] is not None]
+        if self._failed(reports) or not identities or any(value != identities[0] for value in identities):
             self._receipt(receipt, "refused", error="Ranks could not prepare the same artifact")
             return
+        if absent:
+            prepared = PreparedUpdate(identities[0], lambda: None, lambda: None, lambda: {"participating": False})
         _, reports = self._collect(prepared.commit)
         receipt["commit_ranks"] = reports
         if self._failed(reports):
@@ -499,11 +549,12 @@ class MegatronUpdateSession:
             }
         self._commit_revision(receipt, "awaiting_execution")
         self.verifying = (receipt, prepared)
-        window = getattr(self.targets[target], "window_steps", 0)
+        window = getattr(self.targets.get(target), "window_steps", 0)
         self.window_end = step + window if window and trial is None else None
         if trial is not None:
             self.trial = {
                 "policy": trial,
+                "committed_steps": 0,
                 "samples": [],
                 "baseline": baseline[-5:],
                 "timing_scope": "synchronized_megatron_train",
@@ -611,7 +662,11 @@ class MegatronUpdateSession:
             tokens = 0
             if self.runtime_artifacts:
                 measurement = run_measured_step(self, optimizer, partial(train, **options), rewindable=rewindable)
-                if mpu.get_tensor_model_parallel_rank() == 0 and mpu.get_context_parallel_rank() == 0:
+                if (
+                    mpu.get_tensor_model_parallel_rank() == 0
+                    and mpu.get_context_parallel_rank() == 0
+                    and mpu.is_pipeline_last_stage(ignore_virtual=True)
+                ):
                     tokens = int(sum(total_lengths))
             else:
                 train(**options)
@@ -665,7 +720,7 @@ class MegatronUpdateSession:
         receipt, prepared = self.verifying
         if self.trial is not None:
             _, reports = self._collect(prepared.execution_witness)
-            verified = not self._failed(reports) and all(report["value"]["executed"] for report in reports)
+            verified = self._verified(reports)
             receipt["execution_ranks"] = reports
             if committed and not verified:
                 self.reject_trial("Runtime implementation execution could not be confirmed")
@@ -673,7 +728,7 @@ class MegatronUpdateSession:
             trial = self.trial
             if committed and "submitted_ns" in receipt and "first_valid_result" not in receipt["seconds"]:
                 receipt["seconds"]["first_valid_result"] = (time.time_ns() - receipt["submitted_ns"]) / 1e9
-            trial["committed_steps"] = trial.get("committed_steps", 0) + int(committed)
+            trial["committed_steps"] += int(committed)
             policy = trial["policy"]
             warmup = policy.get("warmup_steps", 1)
             if trial["committed_steps"] > warmup and sample is not None:
@@ -697,11 +752,13 @@ class MegatronUpdateSession:
             self.trial = None
             self.verifying = None
             return
-        _, reports = self._collect(prepared.execution_witness)
-        verified = not self._failed(reports) and all(
-            isinstance(report["value"], dict) and report["value"].get("executed") for report in reports
+        _, reports = self._collect(
+            lambda: dict(prepared.execution_witness(), rollback_on_unverified=prepared.rollback_on_unverified)
         )
-        if not verified and prepared.rollback_on_unverified:
+        verified = self._verified(reports)
+        if not verified and (
+            self._failed(reports) or any(report["value"]["rollback_on_unverified"] for report in reports)
+        ):
             receipt["execution_ranks"] = reports
             self.window_end = None
             self._reject_verification("Update execution could not be confirmed on all ranks")

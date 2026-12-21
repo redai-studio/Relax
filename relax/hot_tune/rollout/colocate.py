@@ -2,7 +2,7 @@
 
 """Synchronous Rollout and GenRM pools.
 
-A slot is one complete TP8 node.
+An engine slot occupies the GPU width configured for its role.
 """
 
 import asyncio
@@ -17,7 +17,6 @@ from relax.utils.logging_utils import get_logger
 
 logger = get_logger(__name__)
 POOL_TARGET = "sglang.colocate_pool"
-WIDTH = 8
 
 
 @dataclass(frozen=True)
@@ -33,13 +32,13 @@ class Layout:
     def from_args(cls, args):
         return cls(
             args.sglang_router_policy,
-            args.rollout_num_gpus // WIDTH,
-            args.genrm_num_gpus // WIDTH,
+            args.rollout_num_gpus // args.rollout_num_gpus_per_engine,
+            args.genrm_num_gpus // args.genrm_num_gpus_per_engine,
             args.sglang_attn_dp_size,
             args.genrm_engine_config.get("attn_dp_size", 1),
         )
 
-    def updated(self, changes):
+    def updated(self, changes, rollout_width: int, genrm_width: int):
         if not isinstance(changes, dict) or not changes or changes.keys() - asdict(self).keys():
             raise ValueError("Expected one or more colocated pool settings")
         new = replace(self, **changes)
@@ -47,16 +46,21 @@ class Layout:
             raise ValueError("Unsupported routing policy")
         if any(type(n) is not int or n <= 0 for n in (new.rollout_replicas, new.genrm_replicas)):
             raise ValueError("Both roles need a positive integer replica count")
-        nodes = self.rollout_replicas if self.genrm_defer else self.rollout_replicas + self.genrm_replicas
+        total = self.rollout_replicas * rollout_width
+        if not self.genrm_defer:
+            total += self.genrm_replicas * genrm_width
+        rollout = new.rollout_replicas * rollout_width
+        genrm = new.genrm_replicas * genrm_width
         if type(new.genrm_defer) is not bool:
             raise ValueError("genrm_defer must be boolean")
         if new.genrm_defer:
-            if new.genrm_replicas != nodes or new.rollout_replicas != nodes:
+            if rollout != total or genrm != total:
                 raise ValueError("Deferred Rollout and GenRM each need the full pool")
-        elif new.rollout_replicas + new.genrm_replicas != nodes:
-            raise ValueError("Change both replica counts together, preserving the total number of nodes")
-        if any(type(n) is not int or n not in (1, 2) for n in (new.rollout_dp, new.genrm_dp)):
-            raise ValueError("DP attention supports 1 (disabled) or 2")
+        elif rollout + genrm != total:
+            raise ValueError("Change both replica counts together, preserving the total number of GPUs")
+        for dp, width in ((new.rollout_dp, rollout_width), (new.genrm_dp, genrm_width)):
+            if type(dp) is not int or dp <= 0 or width % dp:
+                raise ValueError("Attention DP must divide the engine width")
         return new
 
 
@@ -77,17 +81,30 @@ def validate_pool(args, pg):
         or args.use_agentic_rollout
         or args.defer_reward_to_post_process
         or getattr(args, "_genrm_colocate_with_rollout", False)
-        or set(args._genrm_instances_resolved or {}) != {"__default__"}
+        or len(args._genrm_instances_resolved or {}) != 1
         or args.genrm_engine_config.get("inherit_rollout_config", True)
         or args.genrm_engine_config.get("pp_size", 1) != 1
-        or not (args.num_gpus_per_node == args.rollout_num_gpus_per_engine == args.genrm_num_gpus_per_engine == WIDTH)
-        or args.rollout_num_gpus % WIDTH
-        or args.genrm_num_gpus % WIDTH
+        or args.rollout_num_gpus_per_engine <= 0
+        or args.genrm_num_gpus_per_engine <= 0
+        or args.rollout_num_gpus % args.rollout_num_gpus_per_engine
+        or args.genrm_num_gpus % args.genrm_num_gpus_per_engine
         or args.rollout_num_gpus + args.genrm_num_gpus != len(pg[2])
     ):
-        raise ValueError("Pool updates require synchronous split-bundle Megatron, full sync and one TP8 GenRM")
+        raise ValueError("Pool updates require synchronous split-bundle Megatron, full sync and one GenRM")
     layout = Layout.from_args(args)
-    layout.updated(asdict(layout))
+    layout.updated(asdict(layout), args.rollout_num_gpus_per_engine, args.genrm_num_gpus_per_engine)
+    _validate_placement(layout, args, pg)
+
+
+def _validate_placement(layout: Layout, args: Any, pg: tuple) -> None:
+    from .parallelism import fits_engines, placement_slots
+
+    slots = placement_slots(pg, len(pg[2]))
+    width = args.rollout_num_gpus_per_engine
+    split = layout.rollout_replicas * width
+    judges = slots if layout.genrm_defer else slots[split:]
+    if not fits_engines(slots[:split], width) or not fits_engines(judges, args.genrm_num_gpus_per_engine):
+        raise ValueError("Colocated handoff needs node-local engine slots for both roles")
 
 
 class UnconfirmedShutdown(RuntimeError):
@@ -142,8 +159,9 @@ class ColocatePool:
         return asdict(self.current)
 
     def propose(self, changes):
-        proposed = self.current.updated(changes)
         args = self.manager.args
+        proposed = self.current.updated(changes, args.rollout_num_gpus_per_engine, args.genrm_num_gpus_per_engine)
+        _validate_placement(proposed, args, self.manager.pg)
         if proposed.genrm_defer and (
             not args.group_rm
             or args.eval_interval
@@ -193,8 +211,8 @@ class ColocatePool:
         # Do not mutate the active engine list, args or init records used by health probes.
         shadow = copy.copy(self.group)
         shadow.args = copy.copy(self.manager.args)
-        shadow.args.rollout_num_gpus = h.target.rollout_replicas * WIDTH
-        shadow.args.genrm_num_gpus = h.target.genrm_replicas * WIDTH
+        shadow.args.rollout_num_gpus = h.target.rollout_replicas * shadow.args.rollout_num_gpus_per_engine
+        shadow.args.genrm_num_gpus = h.target.genrm_replicas * shadow.args.genrm_num_gpus_per_engine
         shadow.skip_router_registration = True
         shadow.engine_init_records = {}
         shadow.all_engines = [None] * h.target.rollout_replicas
@@ -283,8 +301,8 @@ class ColocatePool:
                 group.engine_init_records.pop(slot, None)
             del engines[cut:]
             engines.extend([None] * (count - len(engines)))
-            args.rollout_num_gpus = count * WIDTH
-            args.genrm_num_gpus = target.genrm_replicas * WIDTH
+            args.rollout_num_gpus = count * args.rollout_num_gpus_per_engine
+            args.genrm_num_gpus = target.genrm_replicas * args.genrm_num_gpus_per_engine
             args.sglang_attn_dp_size = target.rollout_dp
             args.sglang_enable_dp_attention = target.rollout_dp > 1
             args.router_dp_aware = args.sglang_enable_dp_attention
@@ -363,6 +381,8 @@ class ColocatePool:
 def prewarm_judges(manager: Any, pg_id: Any, bundles: list, target: Layout) -> None:
     import ray
 
+    rollout = target.rollout_replicas * manager.args.rollout_num_gpus_per_engine
+    genrm = target.genrm_replicas * manager.args.genrm_num_gpus_per_engine
     count = target.genrm_replicas - len(manager.all_engines)
     if (
         update_directory(manager.args) is None
@@ -372,14 +392,14 @@ def prewarm_judges(manager: Any, pg_id: Any, bundles: list, target: Layout) -> N
         or getattr(manager, "_standby", None) is not None
         or manager.pg[0].id != pg_id
         or list(manager.pg[1]) != list(bundles)
-        or (target.rollout_replicas + target.genrm_replicas) * WIDTH != len(bundles)
-        or manager.args.rollout_num_gpus != (target.rollout_replicas + count) * WIDTH
+        or rollout + genrm != len(bundles)
+        or manager.args.rollout_num_gpus != rollout + count * manager.num_gpu_per_engine
     ):
         raise RuntimeError("GenRM prewarm does not match the released prefix")
     shadow = copy.copy(manager)
     shadow.args = copy.copy(manager.args)
-    shadow.args.rollout_num_gpus = target.rollout_replicas * WIDTH
-    shadow.args.genrm_num_gpus = target.genrm_replicas * WIDTH
+    shadow.args.rollout_num_gpus = rollout
+    shadow.args.genrm_num_gpus = genrm
     shadow._engine_placements = {}
     shadow._engine_addr_and_ports = {}
     shadow.all_engines = [None] * count
@@ -396,18 +416,20 @@ def prewarm_judges(manager: Any, pg_id: Any, bundles: list, target: Layout) -> N
 def resize_offloaded_pool(manager: Any, pg_id: Any, bundles: list, target: Layout) -> bool:
     import ray
 
+    rollout = target.rollout_replicas * manager.args.rollout_num_gpus_per_engine
+    genrm = target.genrm_replicas * manager.args.genrm_num_gpus_per_engine
     if (
         update_directory(manager.args) is None
         or manager._onloaded
         or manager.bundle_offset
         or manager.nodes_per_engine != 1
-        or manager.num_gpu_per_engine != WIDTH
+        or manager.num_gpu_per_engine != manager.args.genrm_num_gpus_per_engine
         or manager.pg[0].id != pg_id
         or list(manager.pg[1]) != list(bundles)
-        or (target.genrm_replicas + (0 if target.genrm_defer else target.rollout_replicas)) * WIDTH != len(bundles)
-        or (target.genrm_defer and target.rollout_replicas != target.genrm_replicas)
+        or genrm + (0 if target.genrm_defer else rollout) != len(bundles)
+        or (target.genrm_defer and rollout != genrm)
     ):
-        raise RuntimeError("Expected an idle, offloaded GenRM on the same fixed TP8 pool")
+        raise RuntimeError("Expected an idle, offloaded GenRM on the same GPU pool")
     count = target.genrm_replicas
     size = len(manager.all_engines)
     config = manager.args.genrm_engine_config
@@ -420,8 +442,8 @@ def resize_offloaded_pool(manager: Any, pg_id: Any, bundles: list, target: Layou
     for attr in ("_engine_placements", "_engine_addr_and_ports"):
         old = getattr(manager, attr)
         setattr(manager, attr, {k + count - size: v for k, v in old.items() if k >= size - keep})
-    manager.args.rollout_num_gpus = target.rollout_replicas * WIDTH
-    manager.args.genrm_num_gpus = count * WIDTH
+    manager.args.rollout_num_gpus = rollout
+    manager.args.genrm_num_gpus = genrm
     manager.args._pool_defer_genrm = manager.args._genrm_colocate_with_rollout = target.genrm_defer
     manager.args.genrm_engine_config = dict(config, attn_dp_size=target.genrm_dp)
     if getattr(manager, "_standby", None) is not None:

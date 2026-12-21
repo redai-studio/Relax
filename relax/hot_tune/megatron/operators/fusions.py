@@ -26,9 +26,8 @@ class MegatronFusions:
 
         attentions = [module for chunk in model for module in chunk.modules() if isinstance(module, SelfAttention)]
         self.absolute_rope = any(
-            "qwen_vl.modelling_qwen3_vl" in type(module).__module__
-            or getattr(module.config, "position_embedding_type", None) == "mrope"
-            or "qwen_vl.modelling_qwen3_vl" in type(module.config).__module__
+            getattr(module.config, "position_embedding_type", None) == "mrope"
+            or getattr(module.config, "mrope_section", None) is not None
             for module in attentions
         )
         mlps = [module for chunk in model for module in chunk.modules() if isinstance(module, MLP)]
@@ -68,7 +67,7 @@ class MegatronFusions:
         if option not in OPTIONS or enabled is not True:
             raise ValueError(f"Expected one of {OPTIONS} set to true")
         if option == ROPE and self.absolute_rope:
-            raise ValueError("Megatron fused RoPE is incompatible with Qwen-VL absolute rotary embeddings")
+            raise ValueError("Megatron fused RoPE is incompatible with absolute rotary embeddings")
         configs = self.configs[option]
         if option == SWIGLU and not configs:
             raise ValueError("Native SwiGLU fusion requires a compatible dense Megatron gated SiLU MLP")

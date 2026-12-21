@@ -5947,18 +5947,16 @@ def _resolve_sglang_config(args) -> SglangConfig:
     elif args.prefill_num_servers is not None:
         config = SglangConfig.from_prefill_num_servers(args)
     else:
-        split = (
-            getattr(args, "_rollout_update_pool", False)
-            and args.rollout_num_gpus == 4
-            and args.rollout_num_gpus_per_engine < 4
-        )
-        group_sizes = [2, 2] if split else [args.rollout_num_gpus]
+        from relax.hot_tune.rollout import engine_group_size
+
+        span = engine_group_size(args, args.rollout_num_gpus_per_engine)
         config = SglangConfig(
             models=[
                 ModelConfig(
                     name="default",
                     engine_groups=[
-                        EngineGroupConfig(worker_type="regular", num_gpus=group_gpus) for group_gpus in group_sizes
+                        EngineGroupConfig(worker_type="regular", num_gpus=span)
+                        for _ in range(args.rollout_num_gpus // span)
                     ],
                 )
             ]

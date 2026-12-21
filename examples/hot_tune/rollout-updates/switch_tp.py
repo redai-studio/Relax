@@ -39,7 +39,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--url", default="http://127.0.0.1:8000/rollout/")
-    parser.add_argument("--tp", type=int, required=True, choices=(1, 2, 4))
+    parser.add_argument("--tp", type=int, required=True)
     parser.add_argument("--timeout", type=float, default=600)
     parser.add_argument("--rollback", action="store_true")
     args = parser.parse_args()

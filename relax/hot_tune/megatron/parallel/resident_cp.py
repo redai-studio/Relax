@@ -27,8 +27,6 @@ def validate_resident_cp(args, config):
     if (
         not is_sft_mode(args)
         or not getattr(args, "dynamic_context_parallel", False)
-        or args.context_parallel_size != 2
-        or args.pipeline_model_parallel_size != 1
         or args.qkv_format != "thd"
         or not args.bf16
         or not args.calculate_per_token_loss
@@ -55,10 +53,33 @@ def validate_resident_cp(args, config):
         or args.global_batch_size % (args.data_parallel_size * args.context_parallel_size)
     ):
         raise ValueError(
-            "Resident CP requires BF16 THD SFT with PP1, physical CP2, raw balanced batches, "
+            "Resident CP requires BF16 THD SFT with raw balanced batches, "
             "distributed optimizer, and complete batches divisible by logical DP. "
             "MoE routing must leave auxiliary losses and expert bias updates disabled."
         )
+
+
+def available_cp_sizes(physical: int) -> list[int]:
+    """Use only prebuilt groups matching the data iterator's contiguous
+    subdivisions."""
+    import torch.distributed as dist
+
+    physical_ranks = dist.get_process_group_ranks(mpu.get_context_parallel_group())
+    cp_rank = mpu.get_context_parallel_rank()
+    available = []
+    for width in range(1, physical + 1):
+        if physical % width:
+            continue
+        try:
+            group = mpu.get_dynamic_data_context_parallel_groups(group_size=width)
+        except (AssertionError, KeyError, ValueError):
+            continue
+        start = cp_rank // width * width
+        if group is not None and dist.get_process_group_ranks(group) == physical_ranks[start : start + width]:
+            available.append(width)
+    if physical not in available:
+        raise ValueError("Dynamic CP groups do not match the training layout")
+    return available
 
 
 class ResidentContextParallel:
@@ -99,15 +120,16 @@ class ResidentContextParallel:
         self.weights.backup("initial")
         self._parameters = parameters
         self._parameter_storage = tuple((name, param.data_ptr()) for name, param in parameters())
-        self.args._sft_resident_cp_size = 2
+        self.options = available_cp_sizes(args.context_parallel_size)
+        self.args._sft_resident_cp_size = args.context_parallel_size
         self.args._sft_trial.cp_microbatches = 0
 
     def plan(self, candidate: object) -> UpdatePlan:
-        supported = type(candidate) is int and candidate in (1, 2)
+        supported = type(candidate) is int and candidate in self.options
         return UpdatePlan(
             level=1,
             artifacts=(),
-            reason="" if supported else "Choose effective CP1 or CP2 within the prebuilt CP2 layout",
+            reason="" if supported else f"Choose a prebuilt CP group from {self.options}",
             supported=supported,
         )
 

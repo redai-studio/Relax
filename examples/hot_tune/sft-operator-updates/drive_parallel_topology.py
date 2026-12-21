@@ -19,9 +19,7 @@ def main() -> None:
     layout_options = parser.add_mutually_exclusive_group(required=True)
     layout_options.add_argument("--layout", nargs=2, type=int, action="append", metavar=("TP", "DP"))
     layout_options.add_argument("--candidate", type=json.loads, action="append", help="Topology object as JSON")
-    layout_options.add_argument(
-        "--resident-cp", type=int, choices=(1, 2), action="append", help="Effective resident CP"
-    )
+    layout_options.add_argument("--resident-cp", type=int, action="append", help="Effective resident CP")
     layout_options.add_argument(
         "--resident-ep", type=json.loads, action="append", help="EP size or a combined CP and EP object as JSON"
     )

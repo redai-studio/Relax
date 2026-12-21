@@ -475,6 +475,7 @@ def test_pool_reconnect_remaps_transferred_node_without_recreating_groups(monkey
     updater = sync.UpdateWeightFromTensor.__new__(sync.UpdateWeightFromTensor)
     updater.actor_weight_retention_requested = updater.actor_weight_retention_enabled = False
     updater.args = SimpleNamespace(
+        genrm_num_gpus=48,
         rollout_num_gpus_per_engine=8,
         offload_train=False,
         colocate=True,

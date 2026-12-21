@@ -111,7 +111,6 @@ class RoleLifecycle:
         # and pushes the reconstructed policy through the raw weight transport.
         if (
             (shares_rollout_gpus(args) or ((args.hybrid or args.fully_async) and not args.offload_train))
-            and args.pipeline_model_parallel_size == 1
             and not args.dynamic_context_parallel
             and not args.lora_rank
             and not args.use_routing_replay
