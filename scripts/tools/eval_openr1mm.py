@@ -37,19 +37,23 @@ SYSTEM_PROMPT = (
 )
 SCORER_VERSION = "final_answer_rule_v3"
 
-# Capture the entire label so that AB cannot be mistaken for A. Allow a
-# Chinese suffix such as 项, which would not match a Unicode word boundary.
-_CHOICE_PREFIX = r"(?:(?i:\b(?:option|choice|answer)\s*(?:is\s+)?(?:option\s+)?)|(?:选项|答案)(?:是|为)?\s*)"
-_CHOICE_LABEL = r"[(（]?([A-Z]+)(?![A-Za-z0-9_])"
-_CHOICE = re.compile(rf"(?:{_CHOICE_PREFIX}|^(?=[A-Z](?:[.:]\s|$))){_CHOICE_LABEL}")
-_CHOICE_SEPARATOR = r"(?:\s*(?:[、,，/;&+；和与及]|或[者是]?|以及)\s*|\s+(?:(?i:and|or)\s+)?)"
-
-# Distinguish a second label in "A. B." from the article in "B. A red car".
-_CHOICE_LIST = re.compile(
-    rf"(?:^|{_CHOICE_PREFIX}){_CHOICE_LABEL}[)）]?项?"
-    r"(?:[.:]\s+[A-Z](?=[.:)]|$)"
-    rf"|{_CHOICE_SEPARATOR}{_CHOICE_PREFIX}?{_CHOICE_LABEL})"
+_FULLWIDTH_LABELS = str.maketrans("ＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴＵＶＷＸＹＺ", "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+_ZH_PREFIX = r"(?:选项|答案)(?:是|为)?"
+_CHOICE_PREFIX = rf"(?:(?i:\b(?:option|choice|answer)(?:\s+is)?(?:\s+option)?)|{_ZH_PREFIX})\s*[:：]?\s*"
+_CHOICE_LABEL = r"[(（]?(?P<label>[A-Z])(?![A-Za-z0-9_])[)）]?项?"
+_CHOICE = re.compile(rf"(?P<prefix>{_CHOICE_PREFIX}|^){_CHOICE_LABEL}")
+# Keep a second compact answer ("答案是A，答案是AB") from being silently
+# dropped, without treating a value like "DNA，对应选项B" as option labels.
+_COMPACT_CHOICES = re.compile(
+    rf"{_ZH_PREFIX}\s*[:：]?\s*[(（]?[A-Z]{{2,}}[)）]?项?(?=[.。!?！？]?$|[,，、。]\s*{_CHOICE_PREFIX})"
 )
+_ANSWER_ARTICLE = re.compile(r"(?i:answer(?: is)?[:：]?) A (?!because\b|since\b)[A-Za-z]{2}")
+_JOINER = r"(?:[、;&；和与及]|或[者是]?|以及|(?i:\b(?:and/or|and|or)\b))"
+_NEXT_CHOICE = re.compile(
+    rf"(?:\s*[,，]?\s*(?P<joiner>{_JOINER})\s*|\s*[.,，:+/]\s*|\s+|(?=[(（]))"
+    rf"(?:{_CHOICE_PREFIX})?{_CHOICE_LABEL}"
+)
+_LABEL_END = re.compile(rf"$|[.,，:。!?！？（(]|\s*(?:{_JOINER}|[+/])|\s+[A-Z]\b")
 
 
 def extract_answer(text: str) -> str | None:
@@ -61,11 +65,31 @@ def extract_answer(text: str) -> str | None:
 
 
 def _single_choice(text: str) -> str | None:
-    labels = set(_CHOICE.findall(text))
-    if len(labels) != 1:
+    """Return a unique option, leaving ambiguous answers to the text and math
+    rules."""
+    text = text.translate(_FULLWIDTH_LABELS)
+    if _COMPACT_CHOICES.search(text):
         return None
-    label = labels.pop()
-    return label if len(label) == 1 and not _CHOICE_LIST.search(text) else None
+    labels = set()
+    end = 0
+    while match := _CHOICE.search(text, end):
+        label = match["label"]
+        end = match.end()
+        while following := _NEXT_CHOICE.match(text, end):
+            # After weak separators, distinguish "A. B." from "B. A red car"
+            # and "答案是A，X轴表示时间". An explicit "or" or "和" joins options.
+            if not following["joiner"] and not _LABEL_END.match(text, following.end()):
+                break
+            if following["label"] != label:
+                return None
+            end = following.end()
+        if end == match.end():
+            if not match["prefix"] and end < len(text) and not text.startswith((". ", ": ", " (", "（"), end):
+                continue
+            if _ANSWER_ARTICLE.match(text, match.start()):
+                continue
+        labels.add(label)
+    return labels.pop() if len(labels) == 1 else None
 
 
 def canonical_answer(text: str) -> tuple[str, str]:
