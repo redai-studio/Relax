@@ -59,11 +59,30 @@ def extract_answer(text: str) -> str | None:
 def _choice_tokens(text: str) -> list[str]:
     """Normalize markers and suffixes once for all list positions."""
     tokens = [""]  # A leading label has no marker.
+    openings: list[int] = []
+    last_choice = 0
     for word in _TOKEN.findall(text.translate(_CHOICE_WIDTH)):
         if tokens[-1].lower() in _MARKERS and word.lower() in {"is", "是", "为", ":"}:
             continue
         if tokens[-1].isupper() and word == "项":
             continue
+        if word == "(":
+            openings.append(len(tokens))
+        elif word == ")" and openings:
+            opening = openings.pop()
+            if (
+                len(tokens) == opening + 2
+                and _label(tokens[-1])
+                and tokens[opening - 1].lower() in _MARKERS | _JOINERS
+            ):
+                del tokens[opening]  # Option (AB) has the same label as Option AB.
+                continue
+            # Keep (option B) and (B or C) visible. Punctuation in captions
+            # such as (U.S. history) must not start another list.
+            if last_choice < opening:
+                del tokens[opening + 1 :]
+        elif word.lower() in _MARKERS or (tokens[-1].lower() in _JOINERS | {","} and _label(word)):
+            last_choice = len(tokens)
         tokens.append(word)
     return tokens + ["", ""]
 
@@ -112,14 +131,36 @@ def _is_article(tokens: list[str], i: int) -> bool:
         return False
     if word in {"only", "here", "clearly"} and following in _BOUNDARIES:
         return False
-    return word not in {"as", "because", "by", "from", "in", "on", "since", "with"}
+    return word not in {"as", "because", "by", "from", "in", "on", "since", "that", "when", "where", "which", "with"}
+
+
+def _equation_operands(tokens: list[str]) -> set[int]:
+    """Walk left from each equality, stopping at the end of the local
+    expression."""
+    operands = set()
+    for i, token in enumerate(tokens):
+        if token != "=":
+            continue
+        pos = i - 1
+        while pos > 0:
+            if tokens[pos] == ")" and tokens[pos - 1] == "(":
+                pos -= 2  # A (area) = 12
+            if pos >= 3 and tokens[pos].isdigit() and tokens[pos - 1] == "." and tokens[pos - 2].isdigit():
+                pos -= 2
+            if pos <= 0 or not (tokens[pos].isalnum() or _label(tokens[pos])):
+                break
+            operands.add(pos)
+            if tokens[pos - 1] not in {"+", "-", "/"}:
+                break
+            pos -= 2
+    return operands
 
 
 def _choice_labels(text: str) -> set[str]:
     """Collect explicit, leading and list-connected labels."""
     tokens = _choice_tokens(text)
     last_marker = max((i for i, word in enumerate(tokens) if word.lower() in _MARKERS), default=0)
-    equation = "=" in tokens
+    operands = _equation_operands(tokens)
     labels: set[str] = set()
     end = 0
     for i, word in enumerate(tokens):
@@ -127,10 +168,7 @@ def _choice_labels(text: str) -> set[str]:
         if not label:
             continue
         marker, tail = tokens[i - 1].lower(), tokens[i + 1].lower()
-        # Keep "option B - red car" but leave "A - B" and "A (area) = ..." to math.
-        if tail in {"=", "*", "^"} or (tail in {"-", "+", "("} and equation):
-            continue
-        if tail == "-" and len(_label(tokens[i + 2])) == 1:
+        if i in operands or tail in {"*", "^"} or (tail == "-" and len(_label(tokens[i + 2])) == 1):
             continue
 
         if marker in _MARKERS:
@@ -146,8 +184,6 @@ def _choice_labels(text: str) -> set[str]:
             # Bare variables in "X / X" and "X and Y are ..." must stay prose.
             if len(label) != 1 or not _leading_choice(tokens):
                 continue
-        elif marker == "(" and len(label) > 1:
-            continue  # An acronym in "B (DNA)" is part of the caption.
         elif not end or not _continues_list(tokens, end, i):
             end = 0
             continue
