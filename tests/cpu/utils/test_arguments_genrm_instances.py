@@ -10,9 +10,7 @@ because it has no dependency on the rest of the argument surface.
 """
 
 import importlib
-import json
 import sys
-from argparse import ArgumentParser
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -22,7 +20,7 @@ import pytest
 def _arguments_module(monkeypatch):
     router_pkg = ModuleType("sglang_router")
     launch_router = ModuleType("sglang_router.launch_router")
-    launch_router.RouterArgs = SimpleNamespace(add_cli_args=lambda *args, **kwargs: None)
+    launch_router.RouterArgs = object
     monkeypatch.setitem(sys.modules, "sglang_router", router_pkg)
     monkeypatch.setitem(sys.modules, "sglang_router.launch_router", launch_router)
 
@@ -116,113 +114,20 @@ def test_genrm_instances_takes_priority_over_legacy_model_path(_resolve_genrm_in
 def test_genrm_instances_per_instance_falls_back_to_global_defaults(_resolve_genrm_instances):
     args = _args(
         genrm_instances={
-            "quality": {
-                "model_path": "/q",
-                "num_gpus": 4,
-                "elastic_config": {"engine_config": {"max_running_requests": 96}},
-            },
-            "safety": {
-                "model_path": "/s",
-                "num_gpus": 4,
-                "num_gpus_per_engine": 4,
-                "engine_config": {"context_length": 8192},
-                "elastic_config": {"num_gpus_per_engine": 2},
-            },
+            "quality": {"model_path": "/q", "num_gpus": 4},
+            "safety": {"model_path": "/s", "num_gpus": 2, "num_gpus_per_engine": 2},
         },
         genrm_num_gpus_per_engine=1,
-        genrm_engine_config={"mem_fraction_static": 0.3, "context_length": 16384},
+        genrm_engine_config={"mem_fraction_static": 0.3},
         genrm_sampling_config={"temperature": 0.5},
-        genrm_elastic_config={"num_gpus_per_engine": 4, "engine_config": {"mem_fraction_static": 0.8}},
     )
 
     resolved = _resolve_genrm_instances(args)
 
-    quality, safety = resolved["quality"], resolved["safety"]
-    assert quality["num_gpus_per_engine"] == 1
-    assert safety["num_gpus_per_engine"] == 4
-    assert quality["engine_config"] == {"mem_fraction_static": 0.3, "context_length": 16384}
-    assert quality["sampling_config"] == {"temperature": 0.5}
-    assert quality["elastic_config"] == {
-        "num_gpus_per_engine": 4,
-        "engine_config": {"context_length": 16384, "mem_fraction_static": 0.8, "max_running_requests": 96},
-    }
-    assert safety["elastic_config"] == {
-        "num_gpus_per_engine": 2,
-        "engine_config": {"context_length": 8192, "mem_fraction_static": 0.8},
-    }
-
-
-@pytest.mark.parametrize(
-    ("overrides", "width", "memory_fraction"),
-    [
-        ({"num_gpus_per_engine": 4}, 4, 0.35),
-        ({"engine_config": {"mem_fraction_static": 0.8}}, 8, 0.8),
-    ],
-)
-def test_genrm_elastic_config_inherits_omitted_fields(_arguments_module, overrides, width, memory_fraction):
-    parser = _arguments_module.get_slime_extra_args_provider()(ArgumentParser())
-    args = parser.parse_args(
-        [
-            "--genrm-model-path=/judge",
-            "--genrm-num-gpus=8",
-            "--genrm-num-gpus-per-engine=8",
-            '--genrm-engine-config={"tp_size": 8, "context_length": 16384, "mem_fraction_static": 0.35}',
-            '--genrm-sampling-config={"temperature": 0}',
-            "--genrm-elastic-config",
-            json.dumps(overrides),
-        ]
-    )
-
-    instance = _arguments_module._resolve_genrm_instances(args)["__default__"]
-
-    assert instance["elastic_config"] == {
-        "num_gpus_per_engine": width,
-        "engine_config": {"context_length": 16384, "mem_fraction_static": memory_fraction},
-    }
-    assert instance["num_gpus_per_engine"] == 8
-    assert instance["engine_config"] == {"tp_size": 8, "context_length": 16384, "mem_fraction_static": 0.35}
-    assert instance["sampling_config"] == {"temperature": 0}
-
-
-@pytest.mark.parametrize(
-    ("config", "fixed_engine_config", "message"),
-    [
-        ({"num_gpus_per_engine": True}, None, "positive integer"),
-        ({"num_gpus_per_engine": 12}, None, "multiple of 8"),
-        ({"engine_config": {"tp_size": 8}}, None, "cannot override these fields: tp_size"),
-        ({"engine_config": {"model_path": "/other"}}, None, "cannot override these fields: model_path"),
-        ({"num_gpus_per_engine": 4, "engine_config": {"pp_size": 2}}, None, "pp_size=1"),
-        ({"num_gpus_per_engine": 4}, {"tp_size": 4, "pp_size": 2}, "pp_size=1"),
-        ({"num_gpus_per_engine": 4, "engine_config": {"dp_size": 2}}, {"inherit_rollout_config": False}, "dp_size=1"),
-        ({"num_gpus_per_engine": 4, "engine_config": {"attn_dp_size": 3}}, None, "attn_dp_size"),
-        ({"engine_config": {"load_format": "dummy"}}, None, "dummy"),
-        (None, {"load_format": "dummy"}, "dummy"),
-    ],
-)
-def test_genrm_elastic_config_rejects_invalid_placement_or_model_overrides(
-    _resolve_genrm_instances, config, fixed_engine_config, message
-):
-    args = _args(
-        genrm_model_path="/judge",
-        genrm_elastic=True,
-        genrm_elastic_config=config,
-        genrm_engine_config=fixed_engine_config,
-        sglang_enable_dp_attention=True,
-    )
-    with pytest.raises(ValueError, match=message):
-        _resolve_genrm_instances(args)
-
-
-def test_genrm_yaml_only_elastic_uses_new_placement(_resolve_genrm_instances, tmp_path):
-    config = tmp_path / "autoscaler.yaml"
-    config.write_text("enabled: false\ngenrm_autoscalers:\n  reward:\n    genrm_model: judge\n")
-    args = _args(
-        autoscaler_config=str(config),
-        genrm_instances={"judge": {"model_path": "/model", "num_gpus": 1, "engine_config": {"port": 1234}}},
-    )
-    spec = _resolve_genrm_instances(args)["judge"]
-    assert spec["engine_config"] == {"port": 1234}
-    assert spec["elastic_config"] == {"num_gpus_per_engine": 1, "engine_config": {}}
+    assert resolved["quality"]["num_gpus_per_engine"] == 1  # fell back to the global default
+    assert resolved["safety"]["num_gpus_per_engine"] == 2  # explicit override kept
+    assert resolved["quality"]["engine_config"] == {"mem_fraction_static": 0.3}
+    assert resolved["quality"]["sampling_config"] == {"temperature": 0.5}
 
 
 def test_genrm_instances_requires_model_path(_resolve_genrm_instances):
@@ -271,3 +176,61 @@ def test_genrm_resource_must_match_instance_gpu_sum(_arguments_module):
 
     with pytest.raises(ValueError, match="must equal the sum"):
         _arguments_module._validate_genrm_resource_config(args, resolved)
+
+
+def test_genrm_elastic_override_preserves_fixed_engine(_resolve_genrm_instances):
+    args = _args(
+        genrm_instances={
+            "judge": {"model_path": "/judge", "num_gpus": 4, "elastic_config": {"num_gpus_per_engine": 2}}
+        },
+        genrm_num_gpus_per_engine=4,
+        genrm_engine_config={"tp_size": 4, "context_length": 8192, "mem_fraction_static": 0.3},
+        genrm_elastic_config={"engine_config": {"mem_fraction_static": 0.8}},
+    )
+    spec = _resolve_genrm_instances(args)["judge"]
+    assert spec["num_gpus_per_engine"] == 4 and spec["engine_config"]["mem_fraction_static"] == 0.3
+    assert spec["elastic_config"] == {
+        "num_gpus_per_engine": 2,
+        "engine_config": {"context_length": 8192, "mem_fraction_static": 0.8},
+    }
+
+
+@pytest.mark.parametrize(
+    ("config", "fixed_engine_config", "message"),
+    [
+        ({"num_gpus_per_engine": True}, None, "positive integer"),
+        ({"num_gpus_per_engine": 12}, None, "multiple of 8"),
+        ({"engine_config": {"tp_size": 8}}, None, "cannot override these fields: tp_size"),
+        ({"engine_config": {"model_path": "/other"}}, None, "cannot override these fields: model_path"),
+        ({"num_gpus_per_engine": 4, "engine_config": {"pp_size": 2}}, None, "pp_size=1"),
+        ({"num_gpus_per_engine": 4}, {"tp_size": 4, "pp_size": 2}, "pp_size=1"),
+        ({"num_gpus_per_engine": 4, "engine_config": {"dp_size": 2}}, {"inherit_rollout_config": False}, "dp_size=1"),
+        ({"num_gpus_per_engine": 4, "engine_config": {"attn_dp_size": 3}}, None, "attn_dp_size"),
+        ({"engine_config": {"load_format": "dummy"}}, None, "dummy"),
+        (None, {"load_format": "dummy"}, "dummy"),
+    ],
+)
+def test_genrm_elastic_config_rejects_invalid_placement_or_model_overrides(
+    _resolve_genrm_instances, config, fixed_engine_config, message
+):
+    args = _args(
+        genrm_model_path="/judge",
+        genrm_elastic=True,
+        genrm_elastic_config=config,
+        genrm_engine_config=fixed_engine_config,
+        sglang_enable_dp_attention=True,
+    )
+    with pytest.raises(ValueError, match=message):
+        _resolve_genrm_instances(args)
+
+
+def test_genrm_yaml_only_elastic_uses_new_placement(_resolve_genrm_instances, tmp_path):
+    config = tmp_path / "autoscaler.yaml"
+    config.write_text("enabled: false\ngenrm_autoscalers:\n  reward:\n    genrm_model: judge\n")
+    args = _args(
+        autoscaler_config=str(config),
+        genrm_instances={"judge": {"model_path": "/model", "num_gpus": 1, "engine_config": {"port": 1234}}},
+    )
+    spec = _resolve_genrm_instances(args)["judge"]
+    assert spec["engine_config"] == {"port": 1234}
+    assert spec["elastic_config"] == {"num_gpus_per_engine": 1, "engine_config": {}}

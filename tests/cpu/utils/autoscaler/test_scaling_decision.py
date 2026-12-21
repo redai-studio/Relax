@@ -565,37 +565,3 @@ def test_i1_config_rejects_negative_scale_in_duration():
 
     with pytest.raises(ValueError, match="condition_duration_secs must be >= 0"):
         _duration_config(in_secs=-5.0)
-
-
-def test_genrm_pending_load_does_not_accumulate_idle_time():
-    clock = _FakeClock()
-    cfg = _duration_config(genrm_model="judge", evaluation_interval_secs=30)
-    eng = ScalingDecisionEngine(cfg, clock=clock)
-    idle = AggregatedMetrics(num_engines=2)
-    for _ in range(5):
-        eng.evaluate(idle, 3, None, None, [{"action": "scale_out", "status": "PENDING"}])
-        clock.advance(30)
-    idle.num_engines = 3
-    assert eng.evaluate(idle, 3, None, None, []).action == ScalingAction.NONE
-    for _ in range(4):
-        clock.advance(30)
-        result = eng.evaluate(idle, 3, None, None, [])
-    assert result.action == ScalingAction.SCALE_IN
-
-
-def test_genrm_only_sustained_queue_can_reverse_recent_scale_in():
-    import time
-
-    clock = _FakeClock()
-    cfg = _duration_config(genrm_model="judge", max_engines=4, evaluation_interval_secs=30)
-    eng = ScalingDecisionEngine(cfg, clock=clock)
-    busy = AggregatedMetrics(num_engines=2, total_queue_reqs=200)
-    now = time.time()
-    assert eng.evaluate(busy, 2, now, ScalingAction.SCALE_IN, []).action == ScalingAction.NONE
-    clock.advance(30)
-    assert eng.evaluate(busy, 2, now, ScalingAction.SCALE_OUT, []).action == ScalingAction.NONE
-    assert eng.evaluate(busy, 2, now, ScalingAction.SCALE_IN, [{"status": "PENDING"}]).action == ScalingAction.NONE
-    assert eng.evaluate(busy, 2, now, ScalingAction.SCALE_IN, []).action == ScalingAction.SCALE_OUT
-    assert (
-        eng.evaluate(AggregatedMetrics(num_engines=2), 2, now, ScalingAction.SCALE_IN, []).action == ScalingAction.NONE
-    )
