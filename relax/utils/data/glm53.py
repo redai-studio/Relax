@@ -49,6 +49,25 @@ def trim_observation_boundary(
     return train_prompt_ids, backend_prompt_ids
 
 
+def should_force_reasoning(
+    *,
+    chat_template_kwargs: dict[str, Any] | None = None,
+    generation_prompt: str | None = None,
+) -> bool:
+    """Return whether GLM-5.3's generation prompt enters an unclosed think
+    block."""
+    if generation_prompt is not None:
+        last_open = generation_prompt.rfind("<think>")
+        last_close = generation_prompt.rfind("</think>")
+        if last_close != -1 and last_close > last_open:
+            return False
+        if last_open > last_close:
+            return True
+    if (chat_template_kwargs or {}).get("enable_thinking") is False:
+        return False
+    return FORCE_REASONING
+
+
 def visible_content_token_spans(
     tokenizer: Any,
     token_ids: list[int],
@@ -57,15 +76,19 @@ def visible_content_token_spans(
     generation_prompt: str | None = None,
 ) -> list[tuple[int, int]] | None:
     """Return the visible half-open interval on one sampled GLM-5.3 turn."""
-    del chat_template_kwargs, generation_prompt
+    if not token_ids:
+        return []
     if not callable(getattr(tokenizer, "convert_tokens_to_ids", None)) or not callable(
         getattr(tokenizer, "convert_ids_to_tokens", None)
     ):
         return None
     close = _special_id(tokenizer, "</think>")
-    if close not in token_ids:
-        return []
-    start = token_ids.index(close) + 1
+    if should_force_reasoning(chat_template_kwargs=chat_template_kwargs, generation_prompt=generation_prompt):
+        if close not in token_ids:
+            return []
+        start = token_ids.index(close) + 1
+    else:
+        start = 0
     stop_ids = {_special_id(tokenizer, spelling) for spelling in (*ROLE_STOPS, "<tool_call>")}
     end = next((idx for idx in range(start, len(token_ids)) if token_ids[idx] in stop_ids), len(token_ids))
     return [(start, end)] if start < end else []

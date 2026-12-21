@@ -460,6 +460,21 @@ def test_visible_content_token_spans_and_trace_export() -> None:
     assert kimi_k3.visible_content_token_spans(k3_tok, ids[:4], chat_template_kwargs={"thinking": True}) == []
     assert kimi_k3.visible_content_token_spans(k3_tok, ids[8:], chat_template_kwargs={"thinking": False}) == [(0, 1)]
     assert kimi_k3.visible_content_token_spans(k3_tok, ids, chat_template_kwargs={}) is None
+    skipped_think_ids = k3_tok.convert_tokens_to_ids(["answer", "<|close|>", "response", "<|sep|>", "<|end_of_msg|>"])
+    assert kimi_k3.visible_content_token_spans(k3_tok, skipped_think_ids, chat_template_kwargs={"thinking": True}) == [
+        (0, 1)
+    ]
+    assert (
+        kimi_k3.visible_content_token_spans(k3_tok, skipped_think_ids[1:], chat_template_kwargs={"thinking": True})
+        == []
+    )
+    missing_sep_tok = PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(models.WordLevel({"<unk>": 0, "answer": 1}, unk_token="<unk>")),
+        unk_token="<unk>",
+    )
+    missing_sep_tok.add_tokens(["<|open|>", "<|close|>", "<|end_of_msg|>"], special_tokens=True)
+    with pytest.raises(ValueError, match="Kimi K3 structural token vocabulary is missing"):
+        kimi_k3.visible_content_token_spans(missing_sep_tok, [1], chat_template_kwargs={"thinking": True})
 
     glm_tok = _make_word_tokenizer(
         ["why", "answer", "call"],
@@ -470,6 +485,30 @@ def test_visible_content_token_spans_and_trace_export() -> None:
     assert glm53.visible_content_token_spans(glm_tok, g_ids) == [(2, 3)]
     assert glm53.visible_content_token_spans(glm_tok, g_ids[:1]) == []
     assert glm53.visible_content_token_spans(glm_tok, glm_tok.convert_tokens_to_ids(["</think>", "<tool_call>"])) == []
+    assert glm53.visible_content_token_spans(
+        glm_tok,
+        glm_tok.convert_tokens_to_ids(["answer", "<|endoftext|>"]),
+        generation_prompt="<|assistant|></think>",
+    ) == [(0, 1)]
+    assert glm53.visible_content_token_spans(
+        glm_tok,
+        glm_tok.convert_tokens_to_ids(["answer", "<tool_call>", "call"]),
+        generation_prompt="<|assistant|><think></think>",
+    ) == [(0, 1)]
+    assert glm53.visible_content_token_spans(
+        glm_tok,
+        glm_tok.convert_tokens_to_ids(["answer", "<|endoftext|>"]),
+        chat_template_kwargs={"enable_thinking": False},
+    ) == [(0, 1)]
+    assert (
+        glm53.visible_content_token_spans(
+            glm_tok,
+            glm_tok.convert_tokens_to_ids(["why"]),
+            generation_prompt="<|assistant|><think>",
+            chat_template_kwargs={"enable_thinking": False},
+        )
+        == []
+    )
 
     mimo_tok = _make_word_tokenizer(
         ["same", "answer", "tool"],
@@ -592,3 +631,96 @@ def test_visible_content_token_spans_and_trace_export() -> None:
     )
     sample = forest.build_sample(leaf_state_hash=resp.state_hash, tokenizer=k3_tok)
     assert sample.metadata["agentic_trace"]["turns"][0]["visible_content_token_spans"] == [[8, 9]]
+
+
+def test_compiler_captures_generation_prompt_without_reasoning_parser(tmp_path: Path) -> None:
+    """SGLangMessageCompiler captures generation_prompt for template adapters
+    providing visible_content_token_spans even when reasoning_parser is
+    unset."""
+    from tokenizers import pre_tokenizers
+
+    model_dir = tmp_path / "mimo"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(json.dumps({"model_type": "mimo_v2"}))
+    mimo_tok = _make_word_tokenizer(
+        ["hello", "answer", "user", "assistant"],
+        specials=["<think>", "</think>", "<tool_call>", "</tool_call>"],
+        eos_token="<|im_end|>",
+    )
+    mimo_tok.backend_tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
+    mimo_tok.name_or_path = str(model_dir)
+    mimo_tok.chat_template = (
+        "{% for m in messages %}{{ m['role'] }} {{ m['content'] }} {% endfor %}"
+        "{% if add_generation_prompt %}assistant <think></think>{% endif %}"
+    )
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        compiler = SGLangMessageCompiler(
+            tokenizer=mimo_tok,
+            processor=None,
+            reasoning_parser=None,
+            cpu_executor=executor,
+        )
+        assert compiler._capture_generation_prompt is True
+        _, _, _, _, generation_prompt = compiler._build_prompt_sync(
+            messages=[{"role": "user", "content": "hello"}],
+            tools=None,
+            chat_template_kwargs={},
+        )
+    assert generation_prompt == "assistant <think></think>"
+    assert mimo.visible_content_token_spans(
+        mimo_tok,
+        mimo_tok.convert_tokens_to_ids(["answer", "<|im_end|>"]),
+        generation_prompt=generation_prompt,
+    ) == [(0, 1)]
+
+
+def test_glm53_legacy_reasoning_parser_respects_closed_generation_prompt(monkeypatch) -> None:
+    """Without ReasoningParser.for_generation, GLM-5.3 only forces reasoning
+    when the prompt enters an unclosed think block."""
+    seen_kwargs: list[dict] = []
+
+    class LegacyReasoningParser:
+        def __init__(self, **kwargs):
+            seen_kwargs.append(kwargs)
+
+        def parse_non_stream(self, text: str):
+            return (text, "") if seen_kwargs[-1].get("force_reasoning") else ("", text)
+
+    fake_parser_mod = ModuleType("sglang.srt.parser.reasoning_parser")
+    monkeypatch.setattr(fake_parser_mod, "ReasoningParser", LegacyReasoningParser, raising=False)
+    monkeypatch.setitem(sys.modules, "sglang.srt.parser.reasoning_parser", fake_parser_mod)
+
+    glm_tok = _make_word_tokenizer(
+        ["answer"],
+        specials=["</think>", "<tool_call>", "<|user|>", "<|observation|>"],
+        eos_token="<|endoftext|>",
+    )
+    args = SimpleNamespace(agentic_reasoning_parser="glm45", agentic_tool_call_parser=None)
+    answer_ids = glm_tok.convert_tokens_to_ids(["answer", "<|endoftext|>"])
+
+    non_thinking_msgs, _ = _decode_response_payload(
+        args=args,
+        tokenizer=glm_tok,
+        generation_prompt="<|assistant|></think>",
+        chat_template_kwargs={"enable_thinking": False},
+        token_ids=answer_ids,
+        tools=[],
+        parent_state_hash="h0",
+        template_adapter=glm53,
+    )
+    assert seen_kwargs[-1].get("force_reasoning") is None
+    assert non_thinking_msgs[0]["content"] == "answer"
+    assert "reasoning_content" not in non_thinking_msgs[0]
+
+    thinking_msgs, _ = _decode_response_payload(
+        args=args,
+        tokenizer=glm_tok,
+        generation_prompt="<|assistant|><think>",
+        chat_template_kwargs={},
+        token_ids=answer_ids,
+        tools=[],
+        parent_state_hash="h0",
+        template_adapter=glm53,
+    )
+    assert seen_kwargs[-1].get("force_reasoning") is True
+    assert thinking_msgs[0]["reasoning_content"] == "answer"

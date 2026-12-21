@@ -165,7 +165,15 @@ def visible_content_token_spans(
         return None
     names = (_OPEN, _CLOSE, _SEP, _END)
     ids = [convert(name) for name in names]
-    if any(type(value) is not int or value < 0 for value in ids) or len(set(ids)) != len(ids):
+    unk_id = getattr(tokenizer, "unk_token_id", None)
+    convert_back = getattr(tokenizer, "convert_ids_to_tokens", None)
+    if (
+        any(type(value) is not int or value < 0 or (unk_id is not None and value == unk_id) for value in ids)
+        or len(set(ids)) != len(ids)
+        or (
+            callable(convert_back) and any(convert_back(value) != name for value, name in zip(ids, names, strict=True))
+        )
+    ):
         raise ValueError("Kimi K3 structural token vocabulary is missing.")
     opening, closing, separator, _ = ids
     structural = set(ids)
@@ -187,6 +195,8 @@ def visible_content_token_spans(
             start += 1
         after_think = header(start, closing, "think")
         if after_think is None:
+            if header(start, closing, "response") is not None:
+                return [(0, start)] if start > 0 else []
             return []
         after_open = header(after_think, opening, "response")
         if after_open is None:

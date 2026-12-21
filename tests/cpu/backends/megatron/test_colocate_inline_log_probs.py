@@ -354,6 +354,7 @@ def test_custom_loss_opt_in_rejects_multi_step_extra_backups_and_postprocess():
     ],
 )
 def test_train_actor_inline_old_log_probs(monkeypatch, flag, overrides, inline):
+    pytest.importorskip("megatron.core", reason="Actor tests require Megatron Core", exc_type=ImportError)
     from relax.backends.megatron import actor as actor_module
 
     if flag is None:

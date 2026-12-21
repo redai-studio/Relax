@@ -297,7 +297,11 @@ def _decode_response_payload(
                 "model_type": str(args.agentic_reasoning_parser),
                 "stream_reasoning": False,
             }
-            if getattr(template_adapter, "FORCE_REASONING", False):
+            force_fn = getattr(template_adapter, "should_force_reasoning", None)
+            if callable(force_fn):
+                if force_fn(chat_template_kwargs=chat_template_kwargs, generation_prompt=generation_prompt):
+                    parser_kwargs["force_reasoning"] = True
+            elif getattr(template_adapter, "FORCE_REASONING", False):
                 parser_kwargs["force_reasoning"] = True
             parser = ReasoningParser(**parser_kwargs)
         parsed_reasoning, parsed_text = parser.parse_non_stream(text)

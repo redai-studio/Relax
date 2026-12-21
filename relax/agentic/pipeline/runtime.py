@@ -254,8 +254,10 @@ class SGLangMessageCompiler:
         self.use_audio_in_video = use_audio_in_video
         self.multimodal_config = multimodal_config
         self.cpu_executor = cpu_executor
-        self._capture_generation_prompt = False
-        if reasoning_parser:
+        self._capture_generation_prompt = callable(
+            getattr(self.template_adapter, "visible_content_token_spans", None)
+        ) or callable(getattr(self.template_adapter, "should_force_reasoning", None))
+        if not self._capture_generation_prompt and reasoning_parser:
             from sglang.srt.parser.reasoning_parser import ReasoningParser
 
             self._capture_generation_prompt = hasattr(ReasoningParser, "for_generation")
