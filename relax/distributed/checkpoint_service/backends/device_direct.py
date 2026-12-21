@@ -1152,6 +1152,11 @@ class DeviceDirectBackend(CommBackend):
         )
 
         pause_rollout = not actor_fwd_only and (not managed or not self._lora_sync.base_sync_done)
+        # Load inside a weight-update session, like the colocate tensor path, so the engine
+        # re-runs its post-load step (e.g. the aiter MoE shuffle on ROCm) once every bucket landed.
+        from relax.backends.sglang.sglang_engine import _sglang_has_weight_update_session
+
+        update_session = pause_rollout and not managed and _sglang_has_weight_update_session()
         # An adapter delta publish (base already synced) advances the ordinal
         # only after its confirmed push, but the pause/flush below runs first.
         # Prepare the versioned HiCache namespace for the ordinal this call
@@ -1213,6 +1218,8 @@ class DeviceDirectBackend(CommBackend):
                     "/post_process_weights",
                     {"restore_weights_before_load": True, "post_process_quantization": False},
                 )
+            if update_session:
+                self._rollout_control_request("/begin_weight_update", {})
 
         # non expert params
         pbar = tqdm(desc=f"[{self._group_name}] Update weights") if self._is_pp_src_rank else None
@@ -1306,6 +1313,8 @@ class DeviceDirectBackend(CommBackend):
                     "/post_process_weights",
                     {"restore_weights_before_load": False, "post_process_quantization": True},
                 )
+            if update_session:
+                self._rollout_control_request("/end_weight_update", {})
             # Adapter mode stamps the served ordinal inside _broadcast_adapter
             # (one confirmed stamp per publish, and none on a delta-skip), so
             # the generic explicit stamp below must not re-send it here.
