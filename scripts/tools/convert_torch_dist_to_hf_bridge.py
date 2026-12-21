@@ -4,7 +4,7 @@ import argparse
 import os
 import re
 import sys
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +22,7 @@ _pythonpath_entries = [
 os.environ["PYTHONPATH"] = os.pathsep.join([_RELAX_ROOT, *_pythonpath_entries])
 
 from relax.utils.logging_utils import get_logger  # noqa: E402
+from scripts.tools.convert_checkpoint_lora import pair_lora_factors  # noqa: E402
 
 
 logger = get_logger(__name__)
@@ -32,6 +33,7 @@ _original_transformer_config_from_args = None
 _original_save_file = None
 _provider_override = {}
 _lora_checkpoint_spec = None
+_GDN_SPLIT_NAMES = ("query", "key", "value", "z", "beta", "alpha")
 
 
 def _resolve_checkpoint_dir(input_dir):
@@ -51,7 +53,12 @@ def _read_checkpoint_metadata(input_dir):
     return FileSystemReader(_resolve_checkpoint_dir(input_dir)).read_metadata()
 
 
-def _build_lora_checkpoint_spec(metadata):
+def _is_checkpoint_adapter_weight(key: str, is_adapter_param_name: Callable[[str], bool] | None) -> bool:
+    is_adapter = ".adapter." in key if is_adapter_param_name is None else is_adapter_param_name(key)
+    return is_adapter and key.endswith(".weight")
+
+
+def _build_lora_checkpoint_spec(metadata, is_adapter_param_name: Callable[[str], bool] | None = None):
     """Describe the LoRA structure stored in a torch-dist checkpoint.
 
     Full module paths are recovered from the checkpoint instead of recomputing
@@ -64,7 +71,7 @@ def _build_lora_checkpoint_spec(metadata):
         # Model-space optimizer moments can end in the same names as the adapters.
         if re.match(r"^(?:chained_\d+\.)?optimizer(?:\.|$)", key):
             continue
-        if ".adapter." not in key or not key.endswith(".weight"):
+        if not _is_checkpoint_adapter_weight(key, is_adapter_param_name):
             continue
         size = getattr(value, "size", None)
         if size is not None:
@@ -73,36 +80,8 @@ def _build_lora_checkpoint_spec(metadata):
     if not adapter_shapes:
         return None
 
-    suffixes = (".adapter.linear_in.weight", ".adapter.linear_out.weight")
-    pairs = {}
-    unrecognized = []
-    for key in adapter_shapes:
-        for side, suffix in zip(("in", "out"), suffixes):
-            if key.endswith(suffix):
-                pairs.setdefault(key[: -len(suffix)], {})[side] = key
-                break
-        else:
-            unrecognized.append(key)
-
-    if unrecognized:
-        raise ValueError(
-            f"Checkpoint contains {len(unrecognized)} unsupported adapter weight key(s), "
-            f"e.g. {sorted(unrecognized)[:3]}"
-        )
-    incomplete = sorted(prefix for prefix, pair in pairs.items() if set(pair) != {"in", "out"})
-    if incomplete:
-        raise ValueError(f"Checkpoint contains {len(incomplete)} incomplete LoRA adapter pair(s): {incomplete[:3]}")
-
-    ranks = set()
-    for pair in pairs.values():
-        in_shape = adapter_shapes[pair["in"]]
-        out_shape = adapter_shapes[pair["out"]]
-        if len(in_shape) not in (2, 3) or len(out_shape) != len(in_shape):
-            raise ValueError(f"Unsupported LoRA adapter shapes: linear_in={in_shape}, linear_out={out_shape}")
-        ranks.add(in_shape[-2])
-        if out_shape[-1] != in_shape[-2] or out_shape[:-2] != in_shape[:-2]:
-            raise ValueError(f"LoRA rank mismatch: linear_in={in_shape}, linear_out={out_shape}")
-
+    pairs = pair_lora_factors(adapter_shapes)
+    ranks = {pair.rank for pair in pairs.values()}
     if len(ranks) != 1:
         raise ValueError(
             f"Checkpoint contains multiple LoRA ranks {sorted(ranks)}; automatic reconstruction is unsafe"
@@ -112,14 +91,24 @@ def _build_lora_checkpoint_spec(metadata):
     if len(model_targets) != len(pairs):
         raise ValueError("Multiple checkpoint LoRA paths collapse to the same model module path")
 
+    # GDN base weights have separate DCP factory keys, but their LoRA B is
+    # saved as one row-sharded tensor with all six projections on each rank.
+    gdn_sections = {}
+    for prefix, pair in pairs.items():
+        if prefix.endswith(".self_attention.in_proj") and f"{prefix}.weight.query" in metadata.state_dict_metadata:
+            gdn_sections[pair.b] = tuple(
+                metadata.state_dict_metadata[f"{prefix}.weight.{field}"].size[0] for field in _GDN_SPLIT_NAMES
+            )
     return {
         "rank": ranks.pop(),
         "target_modules": sorted(model_targets),
         "adapter_keys": set(adapter_shapes),
+        "is_adapter_param_name": is_adapter_param_name,
+        "gdn_sections": gdn_sections,
         # Vision layers also prepend a layer axis to otherwise dense adapters.
         # Only grouped MoE paths carry an expert axis.
         "share_expert_adapters": not any(
-            ".mlp.experts." in prefix and len(adapter_shapes[pair["in"]]) == 3 for prefix, pair in pairs.items()
+            ".mlp.experts." in prefix and len(adapter_shapes[pair.a]) == 3 for prefix, pair in pairs.items()
         ),
     }
 
@@ -150,14 +139,33 @@ def _assert_adapter_coverage(expected, actual):
         )
 
 
-def _adapter_checkpoint_keys_from_model(model_chunks):
-    actual = set()
-    for chunk in model_chunks:
+def _restore_gdn_lora_rows(model_chunks: list[torch.nn.Module], spec: dict) -> None:
+    """Restore GDN LoRA B rows for the single-rank Bridge merge."""
+    source_tp = spec["source_tp"]
+    if source_tp == 1:
+        return
+    from megatron.core.utils import unwrap_model
+
+    chunks = unwrap_model(model_chunks)
+    for (index, name), sections in spec["gdn_local_sections"].items():
+        weight = chunks[index].get_parameter(name)
+        if weight.ndim != 2 or sum(sections) != weight.shape[0] or any(n <= 0 or n % source_tp for n in sections):
+            raise ValueError(f"Invalid GDN LoRA layout for {name}: {weight.shape=}, {sections=}, {source_tp=}")
+        per_rank = weight.reshape(source_tp, -1, weight.shape[1])
+        parts = per_rank.split([n // source_tp for n in sections], dim=1)
+        weight.copy_(torch.cat([part.reshape(-1, weight.shape[1]) for part in parts]))
+
+
+def _adapter_checkpoint_paths(
+    model_chunks: list[torch.nn.Module], is_adapter_param_name: Callable[[str], bool] | None = None
+) -> dict[tuple[int, str], str]:
+    paths = {}
+    for index, chunk in enumerate(model_chunks):
         for dict_key, sharded_value in chunk.sharded_state_dict().items():
             checkpoint_key = getattr(sharded_value, "key", dict_key)
-            if ".adapter." in checkpoint_key and checkpoint_key.endswith(".weight"):
-                actual.add(checkpoint_key)
-    return actual
+            if _is_checkpoint_adapter_weight(checkpoint_key, is_adapter_param_name):
+                paths[index, dict_key] = checkpoint_key
+    return paths
 
 
 def _register_lora_hook(provider, checkpoint_args, spec):
@@ -203,8 +211,26 @@ def _register_lora_hook(provider, checkpoint_args, spec):
         else:
             peft = create_peft(peft_config)
         model_chunks = peft(model_chunks, training=False)
-        actual = _adapter_checkpoint_keys_from_model(model_chunks)
+        paths = _adapter_checkpoint_paths(model_chunks, spec["is_adapter_param_name"])
+        actual = set(paths.values())
         _assert_adapter_coverage(spec["adapter_keys"], actual)
+        sections = spec["gdn_sections"]
+        local_sections = {path: sections[key] for path, key in paths.items() if key in sections}
+        if getattr(checkpoint_args, "relax_lora_checkpoint_metadata", None) is not None:
+            # Adapter-only DCPs omit the base projection. The single-rank
+            # attention module has the same split table used by its DCP writer.
+            for (index, name), key in paths.items():
+                if not key.endswith(".self_attention.in_proj.adapter.linear_out.weight"):
+                    continue
+                attention = model_chunks[index].get_submodule(name.rsplit(".", 4)[0])
+                if tuple(getattr(attention, "in_proj_split_names", ())) == _GDN_SPLIT_NAMES:
+                    local_sections[index, name] = attention.in_proj_split_sections
+        if local_sections:
+            source_tp = getattr(checkpoint_args, "tensor_model_parallel_size", None)
+            if not isinstance(source_tp, int) or source_tp < 1:
+                raise ValueError("GDN LoRA export requires the checkpoint's tensor_model_parallel_size")
+            spec["source_tp"] = source_tp
+            spec["gdn_local_sections"] = local_sections
         print(
             f"[convert] Reconstructed {len(actual) // 2} LoRA module(s): rank={rank}, alpha={alpha}, "
             f"share_expert_adapters={spec['share_expert_adapters']}"
@@ -409,7 +435,7 @@ def _load_lightweight_lora(bridge, input_dir, origin_hf_dir, saved_args, metadat
         raise ValueError("--origin-hf-dir does not match the HF base recorded in the lightweight LoRA checkpoint")
     if spec is None:
         raise ValueError("Lightweight LoRA checkpoint has no adapter weights")
-    for name in ("lora_rank", "lora_alpha"):
+    for name in ("lora_rank", "lora_alpha", "tensor_model_parallel_size"):
         if metadata.get(name) != getattr(saved_args, name, None):
             raise ValueError(f"Lightweight LoRA checkpoint metadata disagrees with training args for {name}")
 
@@ -435,7 +461,9 @@ def _load_lightweight_lora(bridge, input_dir, origin_hf_dir, saved_args, metadat
 
 
 @torch.no_grad()
-def _export_checkpoint(bridge, input_dir, output_dir, strict, *, weight_dtype=None, origin_hf_dir=None):
+def _export_checkpoint(
+    bridge, input_dir, output_dir, strict, *, weight_dtype=None, origin_hf_dir=None, lora_spec=None
+):
     """Load torch-dist weights and explicitly merge any reconstructed LoRA on
     HF export."""
     from megatron.bridge.training.model_load_save import temporary_distributed_context
@@ -453,9 +481,11 @@ def _export_checkpoint(bridge, input_dir, output_dir, strict, *, weight_dtype=No
         if metadata is None:
             megatron_model = bridge.load_megatron_model(input_dir, wrap_with_ddp=False, use_cpu_initialization=True)
         else:
-            megatron_model = _load_lightweight_lora(
-                bridge, input_dir, origin_hf_dir, saved_args, metadata, _lora_checkpoint_spec
-            )
+            megatron_model = _load_lightweight_lora(bridge, input_dir, origin_hf_dir, saved_args, metadata, lora_spec)
+        if lora_spec and lora_spec.get("gdn_local_sections"):
+            # Bridge can retry load_state_dict with tensors aliasing the model.
+            # Repack once, after the final load and before either HF writer.
+            _restore_gdn_lora_rows(megatron_model, lora_spec)
         bridge.save_hf_pretrained(megatron_model, output_dir, **save_kwargs)
 
 
@@ -579,7 +609,8 @@ if __name__ == "__main__":
     # Pin metadata inspection and all subsequent reads to the same iteration.
     args.input_dir = str(_resolve_checkpoint_dir(args.input_dir))
     checkpoint_metadata = _read_checkpoint_metadata(args.input_dir)
-    _lora_checkpoint_spec = _build_lora_checkpoint_spec(checkpoint_metadata)
+    is_adapter_param_name = getattr(bridge._model_bridge, "_is_adapter_param_name", None)
+    _lora_checkpoint_spec = _build_lora_checkpoint_spec(checkpoint_metadata, is_adapter_param_name)
     if _lora_checkpoint_spec is None:
         print("[convert] No LoRA adapter weights detected; exporting the full checkpoint directly")
     else:
@@ -643,6 +674,7 @@ if __name__ == "__main__":
             strict=not allow_missing_mtp_keys,
             weight_dtype=torch.bfloat16 if args.bf16 else None,
             origin_hf_dir=args.origin_hf_dir,
+            lora_spec=_lora_checkpoint_spec,
         )
     finally:
         if source is not None and original_save_generator is not None:

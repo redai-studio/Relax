@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
 import os
 
 import torch
@@ -31,14 +33,11 @@ setup(
         CUDAExtension(
             name="fake_int4_quant_cuda",
             sources=["fake_int4_quant_cuda.cu"],
+            # Let BuildExtension select the standard required by the installed Torch headers.
             extra_compile_args={
-                "cxx": [
-                    "-O3",
-                    "-std=c++17",
-                ],
+                "cxx": ["-O3"],
                 "nvcc": [
                     "-O3",
-                    "-std=c++17",
                     "--expt-relaxed-constexpr",
                     "-Xcompiler",
                     "-fPIC",

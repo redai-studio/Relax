@@ -18,6 +18,7 @@ from relax.backends.megatron.misc_utils import strip_param_name_prefix
 from relax.backends.megatron.weight_conversion.processors import quantize_params, remove_padding
 from relax.backends.megatron.weight_update.common import named_params_and_buffers
 from relax.backends.megatron.weight_update.expert_routing import bf16_expert_projection
+from relax.models.gemma4.attention import gemma4_omits_v_proj
 from relax.utils import device as device_utils
 from relax.utils.logging_utils import get_logger
 
@@ -636,8 +637,6 @@ class BridgeConverter:
         The Bridge mapping owns the TP all-reduce for each shard. All TP ranks
         must consume this iterator in the same order.
         """
-        from megatron.bridge.models.qwen.qwen4_exp_bridge import PLENGramEmbeddingMapping
-
         self.init_tasks()
         global_name, task = self._lookup_task(_normalize_global_name(name))
         if task is None:
@@ -646,8 +645,19 @@ class BridgeConverter:
             global_name, mapping = self._lookup_mapping(global_name)
         else:
             mapping = task.mapping
-        if not isinstance(mapping, PLENGramEmbeddingMapping):
-            raise ValueError(f"No Qwen4Exp PLE shard mapping for {global_name}")
+        # Qwen4Exp lives in MindSpeed-Bridge on the NPU stack; do not import the
+        # GPU-side Megatron-Bridge class.  The PLE mapping protocol is small:
+        # ``megatron_to_hf`` performs the lazy per-shard assembly; ``num_shards``
+        # and ``pp_group`` provide the geometry and pipeline broadcast.  The
+        # fixed CUDA image's PLENGramEmbeddingMapping exposes ``gather_shard``
+        # rather than ``assemble_shard``, so validate the export entrypoint we
+        # actually call.
+        if not (
+            callable(getattr(mapping, "megatron_to_hf", None))
+            and hasattr(mapping, "num_shards")
+            and hasattr(mapping, "pp_group")
+        ):
+            raise ValueError(f"No Qwen4Exp PLE shard mapping for {global_name} (mapping={type(mapping).__name__})")
 
         # Relax has already broadcast this TP-local tensor over PP/EP. Preserve
         # Bridge's TP group so _PLEShardExport.gather_shard can all-reduce rows.
@@ -733,6 +743,11 @@ class BridgeConverter:
                     type(task.megatron_module).__name__ if task.megatron_module else "None",
                 )
                 raise
+
+        if gemma4_omits_v_proj(mapping, task.megatron_module) is True and isinstance(mapping.hf_param, dict):
+            v_key = mapping.hf_param.get("v")
+            if v_key in converted_dict:
+                converted_dict = {k: v for k, v in converted_dict.items() if k != v_key}
 
         converted_named_tensors = []
         for hf_name, tensor in converted_dict.items():

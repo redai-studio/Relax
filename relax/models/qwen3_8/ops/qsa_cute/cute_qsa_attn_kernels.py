@@ -1304,7 +1304,7 @@ def _row_vec(mX, off, n: cutlass.Constexpr):
 
 
 class QSADkvSm100:
-    """dk / dv per KV tile of ``KB`` selection blocks (``64`` KV rows),
+    """dk / dv per KV tile of ``KB`` selection blocks (``RT = 4 * KB`` KV rows),
     deterministic.
 
     One CTA per (KV tile, KV head, column split). Columns are the tile's flattened query-CSR
@@ -1313,33 +1313,32 @@ class QSADkvSm100:
     that the host sums in a fixed order. No atomics.
 
     Per chunk (transposed orientation, every MMA has M = 128):
-      S = Q K^T, dP = dO V^T              [128 cols x 64 kv]   (TMEM)
+      S = Q K^T, dP = dO V^T              [128 cols x RT kv]   (TMEM)
       P = exp2(S * scale * log2e - lse) (masked), dS = P * (dP - delta)  -> smem (bf16)
-      dV^T += dO^T P, dK^T += Q^T dS      [D x 64 kv] per 128-row d-half (TMEM accumulators)
+      dV^T += dO^T P, dK^T += Q^T dS      [D x RT kv] per 128-row d-half (TMEM accumulators)
     The transposed operands are MN-major views of the same K-major Q / dO tiles. Q and dO have
     separate single-stage buffers; dP is issued before S and P before dS, so the next chunk's dO
-    is gathered while dS / dK^T of the current chunk are still being computed (the 224 KB of
-    shared memory leave no room for a second Q/dO stage at head dim 256).
+    is gathered while dS / dK^T of the current chunk are still being computed.
     """
 
-    def __init__(self, head_dim: int, group: int, tile_blocks: int = 16):
+    def __init__(self, head_dim: int, group: int, tile_blocks: int = 8):
         assert head_dim in (128, 256)
-        assert tile_blocks * 4 == 64
+        assert tile_blocks in (8, 16)
         self.D = head_dim
         self.ND = head_dim // 128
         self.G = group
         self.KB = tile_blocks
-        self.RT = 64  # KV rows per tile
+        self.RT = tile_blocks * 4  # KV rows per tile
         self.CQ = 128  # columns per chunk
         self.compute_warps = (0, 1, 2, 3)
         self.mma_warp = 4
         self.load_warps = (8, 9, 10, 11)
         self.num_threads = 32 * 12
         self.tmem_s = 0
-        self.tmem_dp = 64
-        self.tmem_dv = 128
-        self.tmem_dk = 128 + 64 * self.ND
-        self.tmem_cols = 512
+        self.tmem_dp = self.RT
+        self.tmem_dv = 2 * self.RT
+        self.tmem_dk = (2 + self.ND) * self.RT
+        self.tmem_cols = 1 << ((2 + 2 * self.ND) * self.RT - 1).bit_length()
         self.regs_compute = 216
         self.regs_load = 144
         self.regs_other = 144
@@ -1392,7 +1391,7 @@ class QSADkvSm100:
             mbar_ds: cute.struct.MemRange[Int64, 2]
             mbar_acc: cute.struct.MemRange[Int64, 2]
             tmem_holding_buf: Int32
-            sTok: cute.struct.MemRange[Int32, 64]
+            sTok: cute.struct.MemRange[Int32, RT]
             sQ: cute.struct.Align[cute.struct.MemRange[dt, cute.cosize(sQ_l)], 1024]
             sdO: cute.struct.Align[cute.struct.MemRange[dt, cute.cosize(sQ_l)], 1024]
             sK: cute.struct.Align[cute.struct.MemRange[dt, cute.cosize(sK_l)], 1024]
@@ -1558,7 +1557,7 @@ class QSADkvSm100:
         sdOt = cute.make_tensor(cute.recast_ptr(sdO.iterator, sQt_l.inner), sQt_l.outer)
         sP = storage.sP.get_tensor(sP_l.outer, swizzle=sP_l.inner)
         sdS = storage.sdS.get_tensor(sP_l.outer, swizzle=sP_l.inner)
-        sTok = storage.sTok.get_tensor(cute.make_layout((64,)))
+        sTok = storage.sTok.get_tensor(cute.make_layout((RT,)))
 
         thr_s = mma_s.get_slice(0)
         thr_acc = mma_dv.get_slice(0)
@@ -1716,7 +1715,7 @@ class QSADkvSm100:
             p_prod = pipeline.make_pipeline_state(Prod, 1)
             ds_prod = pipeline.make_pipeline_state(Prod, 1)
             acc_cons = pipeline.make_pipeline_state(Cons, 1)
-            ld_atom = cute.make_copy_atom(tcgen05.Ld32x32bOp(tcgen05.Repetition(32)), Float32)
+            ld_atom = cute.make_copy_atom(tcgen05.Ld32x32bOp(tcgen05.Repetition(RT // 2)), Float32)
             tiled_ld = tcgen05.make_tmem_copy(ld_atom, tStS[(None, None), 0, 0])
             thr_ld = tiled_ld.get_slice(c)
             tSc = thr_ld.partition_D(tScS)

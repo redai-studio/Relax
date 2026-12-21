@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-import json
+import logging
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -9,6 +9,20 @@ import pytest
 from relax.engine.sft.runtime import sft_tq_num_shards
 from relax.utils.env import EnvProperty, Envs, known_env_names
 from relax.utils.utils import post_process_env
+
+
+@pytest.fixture(autouse=True)
+def _preconfigure_logging():
+    """Configure logging before caplog installs its root handler.
+
+    ``configure_logger()`` removes all root handlers on its first effective
+    call. Doing that during setup keeps pytest's caplog handler intact for the
+    test call phase.
+    """
+    from relax.utils.logging_utils import configure_logger
+
+    configure_logger()
+    yield
 
 
 def _make_args() -> SimpleNamespace:
@@ -136,6 +150,24 @@ def test_post_process_env_forwards_only_opted_in_bindings(monkeypatch):
     assert "LOCAL_RANK" not in env
 
 
+def test_post_process_env_propagates_sdk_configuration(monkeypatch):
+    from rl_lens import get_runtime_envs, initialize_run
+
+    monkeypatch.setenv("RL_LENS_RUN_ID", "previous-run")
+    monkeypatch.setenv("RL_LENS_ENABLED", "true")
+    monkeypatch.setenv("RL_LENS_EXPORTER", "both")
+    monkeypatch.setenv("OTEL_RESOURCE_ATTRIBUTES", "team=rl")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://localhost:4318/v1/traces")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "x-test=local")
+    monkeypatch.setattr("relax.utils.utils._resolve_to_ip", lambda _addr: "127.0.0.1")
+    initialize_run("env-bridge-run")
+    runtime_env = post_process_env(_make_args(), {"env_vars": {"EXISTING_ENV": "preserved"}})
+    assert runtime_env["env_vars"]["EXISTING_ENV"] == "preserved"
+    assert runtime_env["env_vars"]["RL_LENS_RUN_ID"] == "env-bridge-run"
+    for key, value in get_runtime_envs().items():
+        assert runtime_env["env_vars"][key] == value
+
+
 def test_post_process_env_propagates_kernel_cache_session(monkeypatch):
     monkeypatch.setenv("RELAX_KERNEL_CACHE_DIR", "/shared/cache")
     monkeypatch.setenv("RELAX_KERNEL_CACHE_LOCAL_DIR", "/local/cache")
@@ -190,19 +222,6 @@ def test_post_process_env_tokenizer_passthrough(monkeypatch, configured, expecte
     assert env["RELAX_PROCESSOR_POOL_SIZE"] == "96"
 
 
-def test_post_process_env_preserves_ray_job_library_path_reference(monkeypatch):
-    monkeypatch.setenv("RELAX_PROPAGATE_ENV_VARS", "LD_LIBRARY_PATH")
-    monkeypatch.setenv("LD_LIBRARY_PATH", "/head/cuda/compat:/head/torch")
-    monkeypatch.setenv(
-        "RAY_JOB_CONFIG_JSON_ENV_VAR",
-        json.dumps({"runtime_env": {"env_vars": {"LD_LIBRARY_PATH": "${LD_LIBRARY_PATH}"}}}),
-    )
-    monkeypatch.setattr("relax.utils.utils._resolve_to_ip", lambda _addr: "127.0.0.1")
-
-    runtime_env = post_process_env(_make_args(), {"env_vars": {}})
-    assert runtime_env["env_vars"]["LD_LIBRARY_PATH"] == "${LD_LIBRARY_PATH}"
-
-
 @pytest.mark.parametrize("driver_value", [None, "false"])
 def test_post_process_env_tokenizer_without_passthrough_list(monkeypatch, driver_value):
     monkeypatch.delenv("RELAX_PROPAGATE_ENV_VARS", raising=False)
@@ -213,6 +232,16 @@ def test_post_process_env_tokenizer_without_passthrough_list(monkeypatch, driver
     monkeypatch.setattr("relax.utils.utils._resolve_to_ip", lambda _addr: "127.0.0.1")
     env = post_process_env(_make_args(), {"env_vars": {}})["env_vars"]
     assert env.get("TOKENIZERS_PARALLELISM") == driver_value
+
+
+def test_post_process_env_redacts_credentials_in_log(monkeypatch, caplog):
+    monkeypatch.setattr("relax.utils.utils._resolve_to_ip", lambda _addr: "127.0.0.1")
+    secret = "clearml-secret-value-123"
+    with caplog.at_level(logging.INFO):
+        post_process_env(_make_args(), {"env_vars": {"CLEARML_API_SECRET_KEY": secret}})
+
+    assert secret not in caplog.text
+    assert "CLEARML_API_SECRET_KEY" in caplog.text
 
 
 def test_nonfinite_delivery_policy_reaches_training_workers(monkeypatch):

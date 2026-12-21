@@ -274,3 +274,72 @@ asyncio.run(run())
             await asyncio.wait(tuple(handlers), timeout=10)
         if session_dir is not None:
             shutil.rmtree(session_dir, ignore_errors=True)
+
+
+@pytest.mark.parametrize("phase", ["queue", "startup", "first_ir", "foreign_grant"])
+async def test_first_ir_deadline_distinguishes_slot_queue_and_actual_startup(tmp_path, phase):
+    ready = tmp_path / "agent-ready"
+    root_code = "import json,os,time;from pathlib import Path;"
+    nonce = "'another-execution'" if phase == "foreign_grant" else "os.environ['RELAX_AGENT_STARTUP_NONCE']"
+    reported_phase = "queued" if phase == "queue" else "acquired"
+    root_code += (
+        "p=Path(os.environ['RELAX_AGENT_STARTUP_READY_PATH']);"
+        "marker={'session_id':os.environ['RELAX_SESSION_ID'],"
+        f"'nonce':{nonce},'phase':{reported_phase!r},'at_monotonic':time.monotonic()}};"
+        "q=p.with_suffix('.tmp');q.write_text(json.dumps(marker));q.replace(p);"
+    )
+    root_code += f"Path({str(ready)!r}).touch();\nwhile True: time.sleep(0.01)\n"
+    handlers = set()
+
+    async def handle(reader, writer):
+        task = asyncio.current_task()
+        handlers.add(task)
+        try:
+            await ipc._handle_launcher_client(reader, writer)
+        finally:
+            handlers.discard(task)
+
+    socket_path = str(tmp_path / "launcher.sock")
+    server = await asyncio.start_unix_server(handle, path=socket_path)
+    process = ipc.ManagedAgentProcess(
+        ipc.LauncherClient(socket_path),
+        ipc.ManagedCommandAppSpec(
+            command=f"{shlex.quote(sys.executable)} -c {shlex.quote(root_code)}",
+            cwd=str(tmp_path),
+        ),
+        ipc.SessionInput(session_id="startup-budget", group_id="g", rollout_mode="train"),
+    )
+    waiter = None
+    try:
+        await eventually(ready.exists)
+        first_ir = asyncio.Event()
+        waiter = asyncio.create_task(
+            process.wait_for_first_ir(
+                first_ir,
+                queue_timeout_s=0.1 if phase in ("queue", "first_ir") else 2,
+                startup_timeout_s=0.1 if phase == "startup" else 2,
+            )
+        )
+        if phase == "first_ir":
+            # The former queue deadline must not kill startup after a valid grant.
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(asyncio.shield(waiter), 0.25)
+            first_ir.set()
+            await asyncio.wait_for(waiter, 1)
+        elif phase == "foreign_grant":
+            with pytest.raises(ipc.LauncherProtocolError, match="identity differs"):
+                await asyncio.wait_for(waiter, 1)
+        else:
+            with pytest.raises(ipc.AgentExecutionError) as caught:
+                await asyncio.wait_for(waiter, 1)
+            expected = "agent_slot_queue_timeout" if phase == "queue" else "agent_startup_timeout"
+            assert caught.value.reason_code == expected
+    finally:
+        if waiter is not None:
+            waiter.cancel()
+            await asyncio.gather(waiter, return_exceptions=True)
+        await asyncio.wait_for(process.terminate_and_join(), 10)
+        server.close()
+        await server.wait_closed()
+        if handlers:
+            await asyncio.wait_for(asyncio.gather(*tuple(handlers)), 10)

@@ -45,6 +45,7 @@ class Roles(StrEnum):
     critic = "critic"
     reference = "reference"
     advantages = "advantages"
+    sft = "sft"
 
 
 def load_classes(path, names, namespace):
@@ -75,7 +76,7 @@ def cpu_algorithm_registry(monkeypatch):
     # module imports model components; substitute the same CPU role set.
     registry = ModuleType("relax.core.registry")
     registry.resolve_algorithm = lambda config: {
-        role: object for role in (Roles.actor, Roles.actor_fwd, Roles.advantages)
+        role: object for role in (Roles.actor, Roles.actor_fwd, Roles.advantages, Roles.sft)
     }
     monkeypatch.setitem(sys.modules, "relax.core.registry", registry)
 
@@ -90,7 +91,7 @@ def runtime():
     assert not value._consumer.is_alive()
 
 
-def observe(runtime, roles=(Roles.advantages,)):
+def observe(runtime, roles=(Roles.sft,)):
     faults = [
         FaultContext(str.__str__(role), new_id(), runtime.generation, new_id(), "reported_error") for role in roles
     ]
@@ -126,7 +127,7 @@ def make_service(trace, *, failure=None):
     }
     cls = load_classes("relax/core/service.py", {"Service"}, namespace)["Service"]
     service = object.__new__(cls)
-    service.role = Roles.advantages
+    service.role = Roles.sft
     service.config = SimpleNamespace()
     service._task_ref = None
     service._stop_heartbeat_thread = lambda: trace.append("stop_heartbeat")
@@ -220,11 +221,11 @@ def test_actual_local_restart_preserves_business_trace_and_uses_real_step_eviden
     observe(runtime)
     trace, baseline_trace = [], []
     service = make_service(trace, failure=failure)
-    controller, _ = make_controller(runtime, {Roles.advantages: service}, trace)
+    controller, _ = make_controller(runtime, {Roles.sft: service}, trace)
     baseline_service = make_service(baseline_trace, failure=failure)
-    baseline, _ = make_controller(None, {Roles.advantages: baseline_service}, baseline_trace)
-    baseline.restart_serve(Roles.advantages)
-    controller.restart_serve(Roles.advantages)
+    baseline, _ = make_controller(None, {Roles.sft: baseline_service}, baseline_trace)
+    baseline.restart_serve(Roles.sft)
+    controller.restart_serve(Roles.sft)
     assert trace == baseline_trace
     assert controller._restart_mode == baseline._restart_mode == "local"
     assert controller._restart_done_event.is_set()
@@ -274,10 +275,10 @@ def test_default_off_never_evaluates_recovery_plan(monkeypatch):
 
     trace = []
     service = make_service(trace)
-    controller, _ = make_controller(None, {Roles.advantages: service}, trace)
+    controller, _ = make_controller(None, {Roles.sft: service}, trace)
     plan = Mock(side_effect=AssertionError("disabled observation must not evaluate a plan"))
     monkeypatch.setattr(runtime_module, "expected_evidence", plan)
-    controller.restart_serve(Roles.advantages)
+    controller.restart_serve(Roles.sft)
     assert "submit_task" in trace and controller._restart_error is None
     plan.assert_not_called()
 
@@ -319,12 +320,12 @@ def test_local_recovery_context_stays_owned_until_restart_is_complete_and_consum
         restart(fault_observer=fault_observer)
 
     service.restart = blocked_restart
-    controller, _ = make_controller(runtime, {Roles.advantages: service}, trace)
-    first = threading.Thread(target=controller.restart_serve, args=(Roles.advantages,))
+    controller, _ = make_controller(runtime, {Roles.sft: service}, trace)
+    first = threading.Thread(target=controller.restart_serve, args=(Roles.sft,))
 
     def next_restart():
         second_started.set()
-        controller.restart_serve(Roles.advantages)
+        controller.restart_serve(Roles.sft)
 
     second = threading.Thread(target=next_restart)
     first.start()
@@ -354,14 +355,14 @@ def test_local_recovery_context_stays_owned_until_restart_is_complete_and_consum
 def test_local_completion_follows_all_original_controller_success_actions(runtime):
     observe(runtime)
     trace = []
-    controller, logger = make_controller(runtime, {Roles.advantages: make_service(trace)}, trace)
+    controller, logger = make_controller(runtime, {Roles.sft: make_service(trace)}, trace)
 
     def fail_final_log(message, *args, **kwargs):
         if "restarted successfully" in message:
             raise RuntimeError("original final action failed")
 
     logger.info.side_effect = fail_final_log
-    controller.restart_serve(Roles.advantages)
+    controller.restart_serve(Roles.sft)
     assert isinstance(controller._restart_error, RuntimeError)
     terminals = [row for row in records(runtime) if row["event_type"].startswith("recovery_")]
     assert [row["event_type"] for row in terminals] == ["recovery_failed"]
@@ -382,7 +383,7 @@ def test_unregistered_role_records_skip_and_preserves_upstream_failure_handshake
 @pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize("failure", ["unknown_role", "counter"])
 def test_early_recovery_error_stops_checker_and_cancels_without_reusing_previous_context(runtime, enabled, failure):
-    observe(runtime, (Roles.reference if failure == "unknown_role" else Roles.advantages,))
+    observe(runtime, (Roles.reference if failure == "unknown_role" else Roles.sft,))
     trace = []
     controller, _ = make_controller(runtime if enabled else None, {}, trace)
     controller._fault_recovery = object()
@@ -393,7 +394,7 @@ def test_early_recovery_error_stops_checker_and_cancels_without_reusing_previous
     if failure == "counter":
         controller._health_manager.increment_restart_count = Mock(side_effect=error)
 
-    controller.restart_serve(Roles.reference if failure == "unknown_role" else Roles.advantages)
+    controller.restart_serve(Roles.reference if failure == "unknown_role" else Roles.sft)
 
     assert controller._restart_done_event.is_set()
     assert not controller._restart_consumed_event.is_set()
@@ -459,20 +460,20 @@ def test_successful_global_rebuild_remains_unverified_in_this_batch(runtime):
 
 def test_same_fault_can_retry_in_later_actual_controller_round(runtime):
     faults = observe(runtime)
-    controller, _ = make_controller(runtime, {Roles.advantages: make_service([], failure="step")}, [])
-    controller.restart_serve(Roles.advantages)
+    controller, _ = make_controller(runtime, {Roles.sft: make_service([], failure="step")}, [])
+    controller.restart_serve(Roles.sft)
     first = controller._fault_recovery
     controller._consume_restart_cycle()
     runtime.observe_snapshot(
         {
             "source_generation": 0,
-            "roles": [Roles.advantages],
+            "roles": [Roles.sft],
             "faults": [asdict(faults[0])],
             "observation_error": False,
         }
     )
-    controller.serve_dict[Roles.advantages] = make_service([])
-    controller.restart_serve(Roles.advantages)
+    controller.serve_dict[Roles.sft] = make_service([])
+    controller.restart_serve(Roles.sft)
     second = controller._fault_recovery
     assert first.recovery_id != second.recovery_id
     events = records(runtime)
@@ -497,8 +498,8 @@ def test_actual_local_end_releases_missing_evidence_without_blocking_next_recove
             evidence(recovery, **kwargs)
 
     monkeypatch.setattr(runtime, "evidence", contend_on_step)
-    controller, _ = make_controller(runtime, {Roles.advantages: make_service([])}, [])
-    controller.restart_serve(Roles.advantages)
+    controller, _ = make_controller(runtime, {Roles.sft: make_service([])}, [])
+    controller.restart_serve(Roles.sft)
     incomplete = controller._fault_recovery
     assert controller._restart_error is None
     assert incomplete.outcome is None and incomplete.recovery_id not in runtime._recoveries
@@ -509,8 +510,8 @@ def test_actual_local_end_releases_missing_evidence_without_blocking_next_recove
     controller._consume_restart_cycle()
     monkeypatch.setattr(runtime, "evidence", evidence)
     observe(runtime)
-    controller.serve_dict[Roles.advantages] = make_service([])
-    controller.restart_serve(Roles.advantages)
+    controller.serve_dict[Roles.sft] = make_service([])
+    controller.restart_serve(Roles.sft)
     assert controller._fault_recovery.outcome == "recovery_succeeded"
     assert pending_global.outcome is None and runtime.generation == 1
 

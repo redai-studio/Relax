@@ -41,14 +41,14 @@ class ReplayHoldings(PublisherHoldings):
         if len(capture_prefix) != len(ir.history_train_token_prefix):
             capture_prefix = ir.history_train_token_prefix
         tokens = ir.history_train_token_prefix + ir.pending_token_delta
-        with producer.response_route_span(
+        with producer.response_route_spans(
             meta, args, tokens, capture_prefix + captured_delta, ir.referenced_route_rows, required=bool(size)
-        ) as span:
-            if span is not None:
+        ) as spans:
+            if spans:
                 ir.pending_routed_experts = merge_routed_experts(
-                    ir.pending_routed_experts, (span,), expected_rows=len(tokens) - 1
+                    ir.pending_routed_experts, spans, expected_rows=len(tokens) - 1
                 )
-                self.refs[span.ref.record] = span.ref
+                self.refs.update((span.ref.record, span.ref) for span in spans)
 
 
 def validate_reference_exports(args: Any, exports: Sequence[dict]) -> None:

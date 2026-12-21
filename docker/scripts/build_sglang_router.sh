@@ -18,8 +18,11 @@ printf '%s  %s\n' "$ARCHIVE_SHA256" "$ARCHIVE" | sha256sum --check
 mkdir -p "$BUILD_DIR/source" "$WHEEL_DIR"
 tar -xzf "$ARCHIVE" -C "$BUILD_DIR/source" --strip-components=1
 cd "$BUILD_DIR/source"
-git apply --check "$PATCH_DIR/v0.3.2-9daabcd-pd-dp-aware.patch"
-git apply "$PATCH_DIR/v0.3.2-9daabcd-pd-dp-aware.patch"
+# TMPDIR may live inside a checkout. Do not let git discover that outer
+# repository and silently skip patch paths outside its current subdirectory.
+GIT_CEILING_DIRECTORIES="$BUILD_DIR" git apply --check "$PATCH_DIR/v0.3.2-9daabcd-pd-dp-aware.patch"
+GIT_CEILING_DIRECTORIES="$BUILD_DIR" git apply "$PATCH_DIR/v0.3.2-9daabcd-pd-dp-aware.patch"
+GIT_CEILING_DIRECTORIES="$BUILD_DIR" git apply --reverse --check "$PATCH_DIR/v0.3.2-9daabcd-pd-dp-aware.patch"
 cp "$PATCH_DIR/v0.3.2-9daabcd-Cargo.lock" bindings/python/Cargo.lock
 
 # Identify the patched wheel independently of an inherited stock/slime wheel.
@@ -40,6 +43,7 @@ project.write_text(text.replace('version = "0.3.2"', f'version = "{version}"'))
 (package / "version.py").write_text(f'__version__ = "{version}"\n')
 record = {
     "version": version,
+    "capabilities": ["pd_replay_manifest_v1"],
     "source_commit": sys.argv[2],
     "source_archive_sha256": sys.argv[3],
     "patch_sha256": hashlib.sha256((patch_dir / "v0.3.2-9daabcd-pd-dp-aware.patch").read_bytes()).hexdigest(),

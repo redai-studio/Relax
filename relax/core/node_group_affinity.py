@@ -43,16 +43,26 @@ def elastic_rollout_enabled(args: Any) -> bool:
     )
 
 
-def genrm_elastic_enabled(args: Any) -> bool:
-    return getattr(args, _ELASTIC_GENRM_ENABLED_ATTR, getattr(args, "genrm_elastic", False))
+def genrm_elastic_enabled(args: Any, *, policies: dict | None = None) -> bool:
+    """Resolve CLI and YAML activation even before the driver pins the
+    baseline."""
+    enabled = getattr(args, _ELASTIC_GENRM_ENABLED_ATTR, None)
+    if enabled is not None:
+        return enabled
+    if getattr(args, "genrm_elastic", False):
+        return True
+    if policies is None:
+        config_path = getattr(args, "autoscaler_config", None)
+        policies = _configured_autoscalers(config_path) if config_path else {}
+    return any(policy.enabled and policy.genrm_model is not None for policy in policies.values())
 
 
 def maybe_pin_baseline_to_stable(args) -> None:
     """Pin an elastic job's baseline roles to the stable worker group."""
     config_path = args.autoscaler_config
-    policies = _configured_autoscalers(config_path).values() if config_path else ()
-    autoscaler_enabled = any(policy.enabled and policy.genrm_model is None for policy in policies)
-    genrm_enabled = genrm_elastic_enabled(args) or any(policy.enabled and policy.genrm_model for policy in policies)
+    policies = _configured_autoscalers(config_path) if config_path else {}
+    autoscaler_enabled = any(policy.enabled and policy.genrm_model is None for policy in policies.values())
+    genrm_enabled = genrm_elastic_enabled(args, policies=policies)
     # Resolve the job's setting before passing args to remote actors.
     setattr(args, _ELASTIC_ROLLOUT_ENABLED_ATTR, autoscaler_enabled)
     setattr(args, _ELASTIC_GENRM_ENABLED_ATTR, genrm_enabled)
@@ -69,7 +79,7 @@ def maybe_pin_baseline_to_stable(args) -> None:
 
 def _get_elastic_node_group(args: Any) -> Optional[str]:
     """Return the baseline node group for an enabled Relax autoscaler job."""
-    if args is None or not getattr(args, "enable_affinity", True):
+    if args is None or not args.enable_affinity:
         return None
 
     if hasattr(args, _CONTROL_PLANE_NODE_GROUP_ATTR):
@@ -99,7 +109,7 @@ def _scale_out_node_group(args: Any) -> Optional[str]:
     if prefix is not None:
         # An explicitly empty prefix keeps scale-out on generic resources.
         return prefix.strip() or None
-    if getattr(args, "enable_affinity", True):
+    if args.enable_affinity:
         return Envs.RELAX_ELASTIC_NODE_GROUP
     return None
 

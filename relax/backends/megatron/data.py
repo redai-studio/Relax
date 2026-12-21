@@ -20,8 +20,14 @@ from torch.nn.utils.rnn import pad_sequence
 from relax.engine.sft.runtime import is_embedding_sft_mode, is_preference_mode, is_sft_mode
 from relax.utils import device as device_utils
 from relax.utils import tracking_utils
+from relax.utils.data import zigzag
 from relax.utils.data.data import get_minimum_num_micro_batch_size
-from relax.utils.data.packing import get_binpack_partitions, padded_document_length, vl_cp_document_alignment
+from relax.utils.data.packing import (
+    get_binpack_partitions,
+    padded_document_length,
+    padded_token_budget,
+    vl_cp_document_alignment,
+)
 from relax.utils.data.seqlen_balancing import get_seqlen_balanced_partitions
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
@@ -29,6 +35,7 @@ from relax.utils.metrics.metric_utils import compute_rollout_step
 from relax.utils.misc import load_function
 from relax.utils.multimodal.stats import count_images, get_multimodal_token_counts
 from relax.utils.opd.opd_utils import OPD_ROLLOUT_LOG_SKIP_FIELDS
+from relax.utils.sampling_mask import SAMPLING_MASK_FIELDS
 from relax.utils.straggler import straggler_rollout_end
 from relax.utils.timer import Timer
 from relax.utils.training import train_metric_utils
@@ -45,6 +52,7 @@ from .cp_utils import (
     slice_bshd_contiguous_cp,
     slice_log_prob_with_cp,
     slice_with_cp,
+    zigzag_cp_bounds,
 )
 from .qsa_layout_metadata import bind_physical_layout, rebind_mapped_layout, valid_physical_layout
 
@@ -92,7 +100,7 @@ def build_rollout_minibatch_plan(args: Namespace, dp_size: int) -> RolloutMiniBa
 
     num_rollout_minis = args.num_steps_per_rollout
     if num_rollout_minis is None:
-        global_batch_size = getattr(args, "global_batch_size", None)
+        global_batch_size = args.global_batch_size
         if global_batch_size is None:
             raise ValueError("global_batch_size is required when num_steps_per_rollout is not set")
         total_samples = rollout_batch_size * n_samples_per_prompt
@@ -125,7 +133,7 @@ def build_rollout_minibatch_plan(args: Namespace, dp_size: int) -> RolloutMiniBa
             f"got mini_global_samples={mini_global_samples}, dp_size={dp_size}"
         )
 
-    global_batch_size = getattr(args, "global_batch_size", None)
+    global_batch_size = args.global_batch_size
     if global_batch_size is not None and int(global_batch_size) != mini_global_samples:
         raise ValueError(
             "global_batch_size must match the fixed-n_samples rollout mini size in phase 1, "
@@ -212,14 +220,9 @@ def _round_up_to_microbatch_group(num_microbatches: torch.Tensor, microbatch_gro
 
 
 def _get_micro_batch_token_capacity(args: Namespace, max_tokens: int, cp_size: int) -> int:
-    if args.allgather_cp:
+    if args.allgather_cp or getattr(args, "mimo_local_image_cp", False):
         pad_size = mpu.get_tensor_model_parallel_world_size() * args.data_pad_size_multiplier
-        if pad_size <= 0 or max_tokens < pad_size:
-            raise ValueError(
-                "allgather CP padding must fit within max_tokens_per_gpu: "
-                f"max_tokens_per_gpu={max_tokens}, local_pad_size={pad_size}"
-            )
-        return cp_size * (max_tokens // pad_size) * pad_size
+        max_tokens = padded_token_budget(max_tokens, pad_size)
     return max_tokens * cp_size
 
 
@@ -270,6 +273,25 @@ def _get_capacity_safe_balanced_partitions(
             f"first_fit_partitions={len(partitions)}, num_partitions={num_partitions}, capacity={capacity}"
         )
 
+    _split_to_count(partitions, partition_token_counts, total_lengths, num_partitions)
+
+    flat_indices = [idx for partition in partitions for idx in partition]
+    if sorted(flat_indices) != list(range(len(total_lengths))) or not _partitions_fit_capacity_or_singleton_oversize(
+        partitions, partition_token_counts, total_lengths, capacity
+    ):
+        raise RuntimeError("capacity-safe dynamic microbatch partitioning produced an invalid partition")
+
+    logger.warning(
+        "Balanced dynamic microbatches violated token capacity; using first-fit partitions with any oversized "
+        "samples isolated: "
+        f"balanced_max_tokens={balanced_max_tokens}, capacity={capacity}, num_partitions={num_partitions}"
+    )
+    return partitions
+
+
+def _split_to_count(
+    partitions: list[list[int]], partition_token_counts: list[int], total_lengths: Sequence[int], num_partitions: int
+) -> None:
     while len(partitions) < num_partitions:
         splittable = [idx for idx, partition in enumerate(partitions) if len(partition) > 1]
         if not splittable:
@@ -286,28 +308,20 @@ def _get_capacity_safe_balanced_partitions(
         partitions.append([sample_idx])
         partition_token_counts.append(sample_length)
 
-    flat_indices = [idx for partition in partitions for idx in partition]
-    if sorted(flat_indices) != list(range(len(total_lengths))) or not _partitions_fit_capacity_or_singleton_oversize(
-        partitions, partition_token_counts, total_lengths, capacity
-    ):
-        raise RuntimeError("capacity-safe dynamic microbatch partitioning produced an invalid partition")
-
-    logger.warning(
-        "Balanced dynamic microbatches violated token capacity; using first-fit partitions with any oversized "
-        "samples isolated: "
-        f"balanced_max_tokens={balanced_max_tokens}, capacity={capacity}, num_partitions={num_partitions}"
-    )
-    return partitions
-
 
 def _get_seqlen_partitions_with_dummy_padding(
     seqlens: list[int],
     num_partitions: int,
     capacity: int,
     packing_strategy: str = "balanced",
+    *,
+    lpt: bool = False,
 ) -> tuple[list[list[int]], set[int]]:
     if packing_strategy == "binpack":
         partitions = get_binpack_partitions(seqlens, capacity)
+        if lpt and len(partitions) < num_partitions:
+            loads = [sum(seqlens[i] for i in part) for part in partitions]
+            _split_to_count(partitions, loads, seqlens, min(num_partitions, len(seqlens)))
     else:
         real_partition_count = min(len(seqlens), num_partitions)
         partitions = _get_capacity_safe_balanced_partitions(seqlens, real_partition_count, capacity)
@@ -322,6 +336,22 @@ def _get_seqlen_partitions_with_dummy_padding(
             partitions.append(list(shortest_partition))
             dummy_offsets.add(offset)
     return partitions, dummy_offsets
+
+
+def plan_sft_prepack(
+    args: Namespace, samples: list[int], num_partitions: int | None = None
+) -> tuple[list[list[int]], set[int]]:
+    """Plan the local CPU window or align it to the DP-wide microbatch
+    count."""
+    capacity = _get_micro_batch_token_capacity(args, args.max_tokens_per_gpu, mpu.get_context_parallel_world_size())
+    if num_partitions is None:
+        if args.sft_packing_strategy == "binpack":
+            return get_binpack_partitions(samples, capacity), set()
+        num_partitions = get_minimum_num_micro_batch_size(samples, capacity)
+    lpt = getattr(args, "sft_dp_balance_strategy", "kk") == "lpt"
+    return _get_seqlen_partitions_with_dummy_padding(
+        samples, num_partitions, capacity, args.sft_packing_strategy, lpt=lpt
+    )
 
 
 def pad_and_flatten(
@@ -425,6 +455,41 @@ def _build_allgather_thd_metadata(
     return real_cu_seqlens, padded_cu_seqlens, max_seqlen, padding_mask
 
 
+def mimo_cp_image_rows(tokens, image_token_id, cp_size, cp_rank):
+    """Return local feature rows and the full slot count for one CPU
+    document."""
+    tokens = torch.as_tensor(tokens, device="cpu")
+    slots = torch.where(tokens == image_token_id)[0]
+    _, (start, end), (mirror_start, mirror_end) = zigzag_cp_bounds(tokens.numel(), cp_size, cp_rank)
+    rows = torch.where(((start <= slots) & (slots < end)) | ((mirror_start <= slots) & (slots < mirror_end)))[0]
+    return rows, slots.numel()
+
+
+def _lpt_dummy_batch(batch: dict, device: torch.device | None) -> dict:
+    """Build one text-only next-token pair.
+
+    Normal packing applies TP/CP and model padding.
+    """
+    from relax.utils.training.metadata_metrics import METADATA_GROUP_FIELD
+
+    device = device or batch["tokens"][0].device
+    dummy = {
+        "__is_dummy__": True,
+        "tokens": [torch.zeros(2, dtype=torch.long, device=device)],
+        "loss_masks": [torch.zeros(2, dtype=torch.int, device=device)],
+        "total_lengths": [2],
+        "response_lengths": [2],
+    }
+    # Preserve metric schemas and step metadata without retaining any image,
+    # replay payload, labels or per-token fields from the placeholder row.
+    for key in ("micro_batch_index", "dynamic_global_batch_size", "dataset_ids", METADATA_GROUP_FIELD):
+        if batch.get(key) is not None:
+            dummy[key] = batch[key]
+    if batch.get("selective_loss_masks_cpu") is not None:
+        dummy["selective_loss_masks_cpu"] = [torch.zeros(2, dtype=torch.int, device="cpu")]
+    return dummy
+
+
 def get_batch(
     data_iterator: "DataIterator",
     keys: Sequence[str],
@@ -456,6 +521,21 @@ def get_batch(
     """
 
     assert "tokens" in keys
+    sampling_reference = False
+    if "rollout_sampling_mask_ids" in keys and get_args().use_rollout_sampling_replay:
+        from megatron.core.utils import unwrap_model
+
+        from relax.distributed.replay_manager import replay_data_manager
+
+        sampling_reference = replay_data_manager.uses_references and (
+            model_chunk is None or unwrap_model(model_chunk).post_process
+        )
+    if sampling_reference:
+        keys = (
+            *[key for key in keys if key not in SAMPLING_MASK_FIELDS],
+            "rollout_replay_refs",
+            "sampling_replay_partition",
+        )
     replay_mm = False
     if isinstance(data_iterator, DataIterator):
         if getattr(get_args(), "use_rollout_mm_embedding_replay", False):
@@ -465,6 +545,8 @@ def get_batch(
             if replay_mm and "rollout_replay_refs" not in keys:
                 keys = (*keys, "rollout_replay_refs")
         extra_keys = []
+        if "mimo_cp_image_rows" in data_iterator.rollout_data:
+            extra_keys.append("mimo_cp_image_rows")
         if Envs.RELAX_SFT_SELECTIVE_LOGITS:
             extra_keys.append("selective_loss_masks_cpu")
         if "embedding_positions" in data_iterator.rollout_data:
@@ -485,11 +567,25 @@ def get_batch(
     else:
         batch, _ = next(data_iterator)
 
+    from relax.backends.megatron.tracing_utils import sample_identities
     from relax.utils.agentic_obs.train_hooks import capture_training_input
+    from relax.utils.tracing.train import record_samples
 
-    capture_training_input(batch)
+    lpt_dummy = batch.get("__is_dummy__", False) and getattr(get_args(), "sft_dp_balance_strategy", "kk") == "lpt"
+    if lpt_dummy and not isinstance(batch, PrepackedBatch):
+        batch = _lpt_dummy_batch(batch, pack_device)
+        replay_mm = sampling_reference = False
+    if not lpt_dummy:
+        capture_training_input(batch)
+        record_samples(sample_identities(batch))
     if isinstance(batch, PrepackedBatch):
         return batch
+
+    if sampling_reference:
+        from relax.distributed.replay_manager.sampling import materialize
+
+        batch = dict(batch)
+        materialize(batch, replay_data_manager.region(batch.pop("sampling_replay_partition")[0]))
 
     if pack_device is not None:
         for key, dtype in (
@@ -501,8 +597,19 @@ def get_batch(
             if values is not None:
                 batch[key] = [torch.as_tensor(value, dtype=dtype, device=pack_device) for value in values]
 
-    use_dynamic_context_parallel = getattr(get_args(), "dynamic_context_parallel", False)
-    if use_dynamic_context_parallel and os.environ.get("QWEN38_PLE_INPUT_HALO_CP") == "1":
+    args = get_args()
+    use_dynamic_context_parallel = getattr(args, "dynamic_context_parallel", False)
+    ple_enabled = not getattr(args, "disable_qwen_ple", False)
+    use_sharded_ple = ple_enabled and Envs.RELAX_QWEN38_PLE_SHARDED
+    use_ple_halo = ple_enabled and os.environ.get("QWEN38_PLE_INPUT_HALO_CP") == "1"
+    if use_sharded_ple:
+        from megatron.core.transformer.per_layer_embedding import PerLayerEmbedding
+
+        if not hasattr(PerLayerEmbedding, "prepare_sharded"):
+            raise RuntimeError("RELAX_QWEN38_PLE_SHARDED requires the sharded PLE Megatron patch in this image.")
+        if use_dynamic_context_parallel or allgather_cp:
+            raise ValueError("Sharded PLE requires static zigzag context parallelism.")
+    if use_dynamic_context_parallel and use_ple_halo:
         raise ValueError("Input-halo PLE does not support dynamic context parallelism")
     if use_dynamic_context_parallel and pack_device is not None and pack_device.type == "cpu":
         raise ValueError("CPU prepacking does not support dynamic context parallelism.")
@@ -525,7 +632,7 @@ def get_batch(
         cp_size = mpu.get_context_parallel_world_size()
         cp_rank = mpu.get_context_parallel_rank()
 
-    if allgather_cp and cp_size > 1 and os.environ.get("QWEN38_PLE_INPUT_HALO_CP") == "1":
+    if allgather_cp and cp_size > 1 and use_ple_halo:
         raise ValueError("Input-halo PLE requires per-document zigzag packing, not allgather CP")
 
     tokens = batch["tokens"]
@@ -551,6 +658,7 @@ def get_batch(
             raise ValueError("pre-shifted labels and tokens must have identical per-sample shapes")
         batch["unconcat_pre_shifted_labels"] = pre_shifted_labels
 
+    global_packed_thd_cp = qkv_format == "thd" and cp_size > 1 and getattr(get_args(), "global_packed_thd_cp", False)
     if qkv_format == "bshd":
         max_seqlen = batch["max_seq_lens"][0]
         assert max([t.size(0) for t in tokens]) <= max_seqlen
@@ -581,6 +689,52 @@ def get_batch(
             tokens = [slice_with_cp(t, pad_token_id, qkv_format, max_seqlen) for t in tokens]
         tokens = torch.stack(tokens)
         packed_seq_params = None
+
+    elif global_packed_thd_cp:
+        # GLM Bridge consumes a single global THD row. Keep one physical
+        # layout for the Bridge, rank-local tokens, and the external SFT loss.
+        align_size = 2 * cp_size * mpu.get_tensor_model_parallel_world_size()
+        valid_lengths = [t.numel() for t in tokens]
+        padded_lengths = [padded_document_length(length, align_size) for length in valid_lengths]
+        padded_tokens = [
+            F.pad(t, (0, length - t.numel()), value=pad_token_id)
+            for t, length in zip(tokens, padded_lengths, strict=True)
+        ]
+        offsets = [0]
+        for length in padded_lengths:
+            offsets.append(offsets[-1] + length)
+        cu_seqlens = torch.tensor(offsets, dtype=torch.int32, device=batch_device)
+        max_seqlen = max(padded_lengths)
+        packed_seq_params = PackedSeqParams(
+            qkv_format="thd",
+            cu_seqlens_q=cu_seqlens,
+            cu_seqlens_kv=cu_seqlens,
+            cu_seqlens_q_padded=cu_seqlens,
+            cu_seqlens_kv_padded=cu_seqlens,
+            max_seqlen_q=max_seqlen,
+            max_seqlen_kv=max_seqlen,
+        )
+        packed_seq_params.cu_seqlens_q_cpu = offsets
+        packed_seq_params.valid_seqlens_q_cpu = valid_lengths
+        packed_seq_params.num_valid_tokens = sum(valid_lengths)
+        if getattr(get_args(), "linear_cp_mode", None) == "chunkwise" and not use_dynamic_context_parallel:
+            _prebuild_cp_route(packed_seq_params, offsets, cp_size, cp_rank, batch_device)
+        batch["unsplit_tokens"] = torch.cat(padded_tokens).unsqueeze(0)
+        batch["vlm_packed_seq_params"] = packed_seq_params
+        batch["padded_total_lengths"] = padded_lengths
+        batch["cp_output_is_zigzag"] = True
+        tokens = torch.cat(
+            [slice_with_cp(t, pad_token_id, dynamic_cp_size=cp_size, dynamic_cp_rank=cp_rank) for t in padded_tokens]
+        ).unsqueeze(0)
+        if valid_lengths != padded_lengths:
+            positions = torch.arange(max_seqlen, device=batch_device)
+            batch["padding_mask"] = torch.cat(
+                [
+                    slice_with_cp(positions[:padded] >= valid, True, dynamic_cp_size=cp_size, dynamic_cp_rank=cp_rank)
+                    for valid, padded in zip(valid_lengths, padded_lengths, strict=True)
+                ]
+            ).unsqueeze(0)
+        pad = 0
 
     elif qkv_format == "thd":
         # bridge Qwen3VLModel.forward (used for Qwen3-VL and text-only
@@ -636,7 +790,7 @@ def get_batch(
             vlm_packed_seq_params.qsa_select_offsets_cpu = tuple(select_offsets)
             if Envs.RELAX_QWEN38_GDN_CP_PREBUILD_ROUTE and not use_dynamic_context_parallel and not allgather_cp:
                 _prebuild_cp_route(vlm_packed_seq_params, select_offsets, cp_size, cp_rank, device)
-            if Envs.RELAX_QWEN38_QSA_CPU_LAYOUT or os.environ.get("QWEN38_PLE_INPUT_HALO_CP") == "1":
+            if use_sharded_ple or Envs.RELAX_QWEN38_QSA_CPU_LAYOUT or use_ple_halo:
                 bind_physical_layout(vlm_packed_seq_params, tuple(select_offsets))
             if qsa_stage2_enabled:
                 # Keep the attention/CP boundaries physical. Stage-2 QSA uses
@@ -750,7 +904,7 @@ def get_batch(
         packed_seq_params.qsa_select_offsets_cpu = tuple(select_offsets)
         if Envs.RELAX_QWEN38_GDN_CP_PREBUILD_ROUTE and not use_dynamic_context_parallel and not allgather_cp:
             _prebuild_cp_route(packed_seq_params, select_offsets, cp_size, cp_rank, batch_device)
-        if Envs.RELAX_QWEN38_QSA_CPU_LAYOUT or os.environ.get("QWEN38_PLE_INPUT_HALO_CP") == "1":
+        if use_sharded_ple or Envs.RELAX_QWEN38_QSA_CPU_LAYOUT or use_ple_halo:
             bind_physical_layout(packed_seq_params, tuple(select_offsets))
         if use_dynamic_context_parallel:
             packed_seq_params.local_cp_size = cp_size
@@ -782,8 +936,8 @@ def get_batch(
     loss_masks: list[torch.Tensor] = []
     per_sample_loss_masks: list[torch.Tensor] = []
     full_per_sample_loss_masks: list[torch.Tensor] = []
-    for loss_mask, total_length, response_length in zip(
-        batch["loss_masks"], batch["total_lengths"], batch["response_lengths"], strict=True
+    for sample_idx, (loss_mask, total_length, response_length) in enumerate(
+        zip(batch["loss_masks"], batch["total_lengths"], batch["response_lengths"], strict=True)
     ):
         if pre_shifted_labels is not None:
             if response_length != total_length:
@@ -799,6 +953,8 @@ def get_batch(
         # Pre-CP, per-sample full-length mask used for the bridge-aligned MTP
         # labels/mask below (built after this loop closes).
         full_per_sample_loss_masks.append(loss_mask)
+        if global_packed_thd_cp:
+            loss_mask = F.pad(loss_mask, (0, padded_lengths[sample_idx] - total_length), value=0)
         if qkv_format == "bshd" and allgather_cp:
             loss_mask = slice_bshd_contiguous_cp(loss_mask, 0, max_seqlen, cp_size=cp_size, cp_rank=cp_rank)
         elif not allgather_cp:
@@ -859,11 +1015,9 @@ def get_batch(
             # each MTP depth would supervise the position one past what it predicts.
             mtp_labels_padded = F.pad(t_padded[1:], (0, 1), value=pad_token_id)
             mtp_loss_mask_padded = m_padded
-            chunk = pad_to // (2 * cp_size)
-            s1, e1 = chunk * cp_rank, chunk * (cp_rank + 1)
-            s2, e2 = chunk * (2 * cp_size - cp_rank - 1), chunk * (2 * cp_size - cp_rank)
-            mtp_label_chunks.append(torch.cat([mtp_labels_padded[s1:e1], mtp_labels_padded[s2:e2]]))
-            mtp_loss_chunks.append(torch.cat([mtp_loss_mask_padded[s1:e1], mtp_loss_mask_padded[s2:e2]]))
+            segments = zigzag.ranges(pad_to, cp_size, cp_rank)
+            mtp_label_chunks.extend(mtp_labels_padded[a:b] for a, b in segments)
+            mtp_loss_chunks.extend(mtp_loss_mask_padded[a:b] for a, b in segments)
         batch["unsplit_mtp_labels"] = torch.cat(mtp_label_chunks).unsqueeze(0)
         batch["unsplit_mtp_loss_mask"] = torch.cat(mtp_loss_chunks).unsqueeze(0)
 
@@ -910,6 +1064,19 @@ def get_batch(
                     multimodal_data[key] = torch.cat(tensor_list, dim=0)
                 multimodal_num_items[key] = [t.size(0) for t in tensor_list]
 
+        if getattr(get_args(), "mimo_local_image_cp", False) and "pixel_values" in multimodal_data:
+            image_rows = batch.pop("mimo_cp_image_rows")
+            full_count = 0
+            local_rows = []
+            for rows, count in image_rows:
+                local_rows.append(rows + full_count)
+                full_count += count
+            multimodal_data["image_feature_indices"] = torch.cat(local_rows).to(batch_device, non_blocking=True)
+            multimodal_data["image_slot_count"] = full_count
+        if getattr(get_args(), "needs_cpu_image_grid", False):
+            grid = multimodal_data.get("image_grid_thw")
+            if grid is not None and grid.device.type == "cpu":
+                multimodal_data["image_grid_thw_cpu"] = grid.tolist()
         batch["multimodal_train_inputs"] = multimodal_data
         batch["multimodal_num_items"] = multimodal_num_items
 
@@ -965,6 +1132,7 @@ def get_batch(
     ):
         from .selective_logits import (
             prepare_selective_logits,
+            prepare_selective_logits_contiguous,
             prepare_selective_logits_from_cpu_masks,
             prepare_selective_logits_zigzag,
         )
@@ -983,11 +1151,25 @@ def get_batch(
                     prepare_selective_logits_from_cpu_masks(batch, get_args())
         elif (
             (cpu_batch or cpu_masks)
-            # Text-only SFT samples can carry empty multimodal slots.
-            and not any(multimodal_train_inputs or ())
+            and allgather_cp
+            and getattr(packed_seq_params, "cp_partition_mode", None) == "contiguous"
+            and not batch.get("cp_output_is_zigzag", False)
+            and not use_dynamic_context_parallel
+            and not getattr(get_args(), "enable_mtp_training", False)
+            and pre_shifted_labels is None
             and not replay_mm
-            and not allgather_cp
-            and getattr(packed_seq_params, "cp_partition_mode", None) != "contiguous"
+            and (not any(multimodal_train_inputs or ()) or Envs.RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS)
+        ):
+            prepare_selective_logits_contiguous(batch, cp_size, cp_rank, masks_aligned=cpu_batch)
+        elif (cpu_batch or cpu_masks) and (
+            global_packed_thd_cp
+            or (
+                # Text-only SFT samples can carry empty multimodal slots.
+                not any(multimodal_train_inputs or ())
+                and not replay_mm
+                and not allgather_cp
+                and getattr(packed_seq_params, "cp_partition_mode", None) != "contiguous"
+            )
         ):
             prepare_selective_logits_zigzag(batch, get_args(), cp_size, cp_rank, masks_aligned=cpu_batch)
 
@@ -1011,6 +1193,8 @@ def get_batch(
     for packed_key in ("packed_seq_params", "vlm_packed_seq_params"):
         if batch.get(packed_key) is not None:
             batch[packed_key].is_dummy = batch.get("__is_dummy__", False)
+            if lpt_dummy or batch.get("__lpt_dummy_peer__", False):
+                batch[packed_key].relax_moe_dummy = lpt_dummy
             if not is_sft_mode(get_args()) and not is_preference_mode(get_args()) and "response_lengths" in batch:
                 # Visual placeholders belong to the prompt, not generated token IDs.
                 batch[packed_key].prompt_lengths = [
@@ -1139,6 +1323,7 @@ class DataIterator:
         self.micro_batch_indices = micro_batch_indices
         self.max_tokens_per_gpu = max_tokens_per_gpu
         self.dummy_micro_batch_offsets = dummy_micro_batch_offsets or set()
+        self.first_lpt_dummy: int | None = None
         assert micro_batch_size is None or micro_batch_indices is None
         self.offset = 0
 
@@ -1175,6 +1360,8 @@ class DataIterator:
         if self.micro_batch_indices is not None:
             if self.offset in self.dummy_micro_batch_offsets:
                 batch["__is_dummy__"] = True
+            elif self.first_lpt_dummy is not None and self.offset >= self.first_lpt_dummy:
+                batch["__lpt_dummy_peer__"] = True
             self.offset += 1
         else:
             self.offset += self.micro_batch_size
@@ -1369,6 +1556,13 @@ def get_data_iterator(
 
     num_local_samples = len(rollout_data["total_lengths"])
     step_global_sample_counts = rollout_data.get(ROLLOUT_MINI_GLOBAL_SAMPLE_COUNTS_KEY)
+    lpt = (
+        getattr(args, "sft_dp_balance_strategy", "kk") == "lpt"
+        and ROLLOUT_MINI_LOCAL_SAMPLE_COUNTS_KEY in rollout_data
+    )
+    if lpt and step_global_sample_counts is None:
+        # A complete TQ SFT batch is one step, including ranks with more than GBS / DP rows.
+        step_global_sample_counts = [args.global_batch_size]
     if args.partial_rollout and args.use_dynamic_global_batch_size:
         if step_global_sample_counts is not None:
             if not isinstance(step_global_sample_counts, list) or len(step_global_sample_counts) != 1:
@@ -1497,6 +1691,8 @@ def get_data_iterator(
         if args.qkv_format == "thd" and cp_size > 1 and needs_unsplit_input:
             alignment = vl_cp_document_alignment(args, mpu.get_tensor_model_parallel_world_size(), cp_size)
             samples = [padded_document_length(length, alignment) for length in samples]
+        elif getattr(args, "mimo_local_image_cp", False):
+            samples = [padded_document_length(length, 2 * cp_size) for length in samples]
         num_microbatches = []
         step_offsets = np.cumsum([0, *step_local_sample_counts]).tolist()
         for i in range(num_steps_per_rollout):
@@ -1509,17 +1705,28 @@ def get_data_iterator(
                     get_minimum_num_micro_batch_size(samples[start:end], micro_batch_token_capacity)
                 )
 
+        # Piggyback MIN(rows) on the existing MAX so real peers also use
+        # reduced token counts for global MoE loss when a rank needs padding.
+        check_moe = lpt and getattr(args, "num_experts", None)
+        if check_moe:
+            num_microbatches.append(-num_local_samples)
         required_num_microbatches = torch.tensor(
             num_microbatches, dtype=torch.int, device=device_utils.make_current_torch_device()
         )
         dist.all_reduce(required_num_microbatches, op=dist.ReduceOp.MAX, group=dp_group)
-        num_microbatches = required_num_microbatches
-
         if vpp_size > 1:
-            # vpp requires the number of microbatches to be divisible by vpp_size
-            num_microbatches = _round_up_to_microbatch_group(num_microbatches, microbatch_group_size_per_vp_stage)
+            if check_moe:
+                required_num_microbatches[:-1] = _round_up_to_microbatch_group(
+                    required_num_microbatches[:-1], microbatch_group_size_per_vp_stage
+                )
+            else:
+                required_num_microbatches = _round_up_to_microbatch_group(
+                    required_num_microbatches, microbatch_group_size_per_vp_stage
+                )
 
-        num_microbatches = num_microbatches.tolist()
+        num_microbatches = required_num_microbatches.tolist()
+        if check_moe:
+            min_rows = -num_microbatches.pop()
 
         # Prefer Karmarkar-Karp balancing when it respects capacity. If it
         # overflows, first-fit reconstructs the schedule used to derive the
@@ -1536,6 +1743,7 @@ def get_data_iterator(
                 num_mbs,
                 micro_batch_token_capacity,
                 packing_strategy=packing_strategy,
+                lpt=lpt,
             )
             base_offset = len(micro_batch_indices)
             micro_batch_indices.extend([[idx + start for idx in partition] for partition in partitions])
@@ -1582,6 +1790,10 @@ def get_data_iterator(
             max_tokens_per_gpu=_max_tokens,
             dummy_micro_batch_offsets=dummy_micro_batch_offsets,
         )
+        if check_moe and min_rows < num_microbatches[0]:
+            for iterator in data_iterator:
+                # Dynamic CP sorts packs independently, so a dummy can move to any slot.
+                iterator.first_lpt_dummy = 0 if getattr(args, "dynamic_context_parallel", False) else min_rows
 
     return (
         data_iterator,
@@ -1648,6 +1860,8 @@ def log_rollout_data(
                 "agentic_group_ids",
                 "rollout_routed_experts",
                 "rollout_replay_refs",
+                "sampling_replay_partition",
+                *SAMPLING_MASK_FIELDS,
                 "rollout_topk_token_ids",
                 "rollout_topk_log_probs",
                 "rollout_topk_support_complete",
@@ -1939,8 +2153,11 @@ def move_tensors_to_device(data: Any, device: torch.device, *, non_blocking: boo
     if isinstance(data, dict):
         # MoonViT consumes grid_thws as Python geometry. Preserve host metadata
         # instead of copying it to CUDA only to synchronize it back in forward.
+        # Sampling replay also selects CSR rows on CPU before building its GPU mask.
         return {
-            k: v if k == "grid_thws" else move_tensors_to_device(v, device, non_blocking=non_blocking)
+            k: v
+            if k in ("grid_thws", *SAMPLING_MASK_FIELDS)
+            else move_tensors_to_device(v, device, non_blocking=non_blocking)
             for k, v in data.items()
         }
     if isinstance(data, list):

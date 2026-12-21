@@ -16,7 +16,7 @@
   <a href="https://arxiv.org/abs/2604.11554">
     <img src="https://img.shields.io/static/v1?label=arXiv&message=Paper&color=red" alt="arXiv">
   </a>
-  <a href="https://redai-studio.github.io/Relax">
+  <a href="https://redai-studio.github.io/Relax/zh/">
     <img src="https://img.shields.io/badge/docs-latest-brightgreen.svg" alt="Documentation">
   </a>
   <a href="https://github.com/redai-studio/Relax/discussions/48" target="_blank">
@@ -54,14 +54,16 @@ ______________________________________________________________________
 
 ## 📢 最新动态
 
-| 📣 更新                                                                                                                                                                            |
-| :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **\[08/20/2026\]** 🧠 新增 **M2PO**、**RLOO** 与两种 **REINFORCE++** 算法；提供 RLOO 与 REINFORCE++ 可运行配方，并在[算法参考](docs/zh/examples/algorithms.md)中涵盖以上四种算法。 |
-| **\[08/19/2026\]** 🤖 新增支持多上下文轨迹导出的 multi-agent 训练，并提供 [Search-R1 参考配方](examples/search_r1/)。                                                              |
-| **\[08/18/2026\]** 🪶 LoRA RL 现已支持 MoE 模型的 adapter 与 merge 两种工作流，详见 [LoRA 训练指南](docs/zh/guide/low-rank-adaptation-training.md)。                               |
-| **\[05/26/2026\]** 🔁 新增 **Hybrid** 执行模式 —— 流式数据 + 进程内 ref/actor_fwd，支持 `--balance-data`，详见 [Hybrid 训练指南](docs/zh/guide/hybrid-training.md)。               |
-| **\[05/11/2026\]** 🚀 支持 Qwen3.6 系列模型（纯文本+多模）！                                                                                                                       |
-| **\[04/15/2026\]** 🎉 Relax 正式开源！                                                                                                                                             |
+| 📣 更新                                                                                                                                                                                    |
+| :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **\[12/09/2026\]** 🚀 新增 **Qwen4-35B-A3B** 支持（文本和图像）。                                                                                                                          |
+| **\[11/30/2026\]** 🎉 [Relax v0.2.0](https://github.com/redai-studio/Relax/releases/tag/v0.2.0) 新增 Agentic RL 训练能力，支持更大规模模型的后训练，并提供适用于 1M token 序列的 recipe。  |
+| **\[08/20/2026\]** 🧠 新增 **M2PO**、**RLOO** 与两种 **REINFORCE++** 算法；提供可直接运行的 RLOO 与 REINFORCE++ recipe，并在[算法参考](docs/zh/examples/algorithms.md)中涵盖以上四种算法。 |
+| **\[08/19/2026\]** 🤖 新增支持多上下文轨迹导出的 multi-agent 训练，并提供 [Search-R1 参考 recipe](examples/search_r1/)。                                                                   |
+| **\[08/18/2026\]** 🪶 LoRA RL 现已支持 MoE 模型的 adapter 与 merge 两种工作流，详见 [LoRA 训练指南](docs/zh/guide/low-rank-adaptation-training.md)。                                       |
+| **\[05/26/2026\]** 🔁 新增 **Hybrid** 执行模式 —— 流式数据 + 进程内 ref/actor_fwd，支持 `--balance-data`，详见 [Hybrid 训练指南](docs/zh/guide/hybrid-training.md)。                       |
+| **\[05/11/2026\]** 🚀 支持 Qwen3.6 系列模型（纯文本+多模）！                                                                                                                               |
+| **\[04/15/2026\]** 🎉 Relax 正式开源！                                                                                                                                                     |
 
 ______________________________________________________________________
 
@@ -107,7 +109,7 @@ ______________________________________________________________________
 | **CISPO**                  | 策略优化     | Clipped Importance-ratio Soft Policy Optimization |
 | **On-Policy Distillation** | 知识迁移     | 基于 KL 惩罚的师生蒸馏                            |
 
-> 📖 各算法的目标函数、训练脚本与执行模式限制请参阅[算法参考](docs/zh/examples/algorithms.md)。
+> 📖 各算法的目标函数、recipe 与执行模式限制请参阅[算法参考](docs/zh/examples/algorithms.md)。
 
 ______________________________________________________________________
 
@@ -115,18 +117,26 @@ ______________________________________________________________________
 
 Relax 专为**全模态强化学习训练**设计 —— 文本、视觉、音频统一框架。通过 `--multimodal-keys` 参数灵活配置多模态数据，框架内置了完整的图像、视频、音频处理管线（`relax/utils/multimodal/`），支持图像 token 数量控制、视频帧率采样、音频采样率等精细调节。
 
-| 模型系列                                                        | 规模                                       | 模态               | 典型任务                                 | 后端     |
-| :-------------------------------------------------------------- | :----------------------------------------- | :----------------- | :--------------------------------------- | :------- |
-| **Qwen3**                                                       | 4B, 30B-A3B (MoE)                          | 文本               | 数学推理、代码生成、多轮对话、工具调用   | Megatron |
-| **Qwen3-VL**                                                    | 4B, 30B-A3B                                | 视觉 + 语言        | 视觉问答、图像理解、多模态推理           | Megatron |
-| **Qwen3.5**                                                     | 4B, 9B, 27B, 35B-A3B, 122B-A10B, 397B-A17B | 文本 + 视觉        | 推理、SFT、视觉问答、多模态推理          | Megatron |
-| **Qwen3-Omni**                                                  | 30B-A3B                                    | 文本 + 视觉 + 音频 | 图文音频联合问答、全模态理解             | Megatron |
-| **Qwen3.6**                                                     | 27B, 35B-A3B                               | 文本 + 视觉        | 推理、视觉问答、多模态推理               | Megatron |
-| **Qwen3.8**                                                     | 27B                                        | 文本 + 视觉        | 推理、SFT、视觉问答、多模态推理          | Megatron |
-| **GLM5**                                                        | 744B-A40B (MoE)                            | 文本               | 数学推理、代码生成、多轮对话             | Megatron |
-| **Kimi K2.6**                                                   | ~1T-A32B (MoE)                             | 视觉 + 语言        | 视觉问答、多模态推理；支持 INT4 QAT 训练 | Megatron |
-| **[Kimi K3](./examples/models/kimi-k3/)**                       | ~2.78T (MoE)                               | 视觉 + 语言        | 全参 / LoRA SFT、多模态 GRPO、HF 导出    | Megatron |
-| **[dots.mocr](https://huggingface.co/rednote-hilab/dots.mocr)** | 3B                                         | 视觉 + 语言        | OCR、文档理解、多模态推理                | Megatron |
+| 模型系列                                                             | 规模                                       | 模态               | 典型任务                                                                           | 后端     |
+| :------------------------------------------------------------------- | :----------------------------------------- | :----------------- | :--------------------------------------------------------------------------------- | :------- |
+| **Qwen4**                                                            | 35B-A3B (MoE)                              | 文本 + 图像        | [长上下文指令遵循](docs/zh/guide/qwen38-long-context.md#qwen4)、数学推理、视觉推理 | Megatron |
+| **[Qwen3.8-Flash-Next](docs/zh/guide/qwen38-long-context.md)**       | —                                          | 文本 + 视觉        | 长上下文指令遵循、数学推理、视觉推理                                               | Megatron |
+| **Qwen3.8**                                                          | 27B                                        | 文本 + 视觉        | 推理、视觉问答、多模态推理                                                         | Megatron |
+| **Qwen3.6**                                                          | 27B, 35B-A3B                               | 文本 + 视觉        | 推理、视觉问答、多模态推理                                                         | Megatron |
+| **Qwen3.5**                                                          | 4B, 9B, 27B, 35B-A3B, 122B-A10B, 397B-A17B | 文本 + 视觉        | 推理、视觉问答、多模态推理                                                         | Megatron |
+| **Qwen3-VL**                                                         | 4B, 30B-A3B                                | 视觉 + 语言        | 视觉问答、图像理解、多模态推理                                                     | Megatron |
+| **Qwen3-Omni**                                                       | 30B-A3B                                    | 文本 + 视觉 + 音频 | 图文音频联合问答、全模态理解                                                       | Megatron |
+| **Qwen3**                                                            | 4B, 30B-A3B (MoE)                          | 文本               | 数学推理、代码生成、多轮对话、工具调用                                             | Megatron |
+| **Kimi K3.1 Pro**                                                    | —                                          | 文本 + 图像        | 视觉问答                                                                           | Megatron |
+| **Kimi K3**                                                          | ~2.78T (MoE)                               | 视觉 + 语言        | 常识推理、图像描述、视觉推理                                                       | Megatron |
+| **Kimi K2.6**                                                        | ~1T-A32B (MoE)                             | 视觉 + 语言        | 视觉问答、多模态推理                                                               | Megatron |
+| **DeepSeek-V4.1-Flash-1017**                                         | MoE                                        | 文本 + 图像        | 视觉问答、多模态推理                                                               | Megatron |
+| **DeepSeek-V4-Flash-0731**                                           | MoE                                        | 文本               | 数学推理                                                                           | Megatron |
+| **Keye-VL 2.0**                                                      | 30B-A3B (MoE)                              | 文本 + 图像        | 数学推理、视觉推理                                                                 | Megatron |
+| **[Gemma 4](docs/zh/guide/sft-training.md#gemma4-31b-文本-64k-sft)** | 31B                                        | 文本 + 图像        | 多轮对话、[视觉问答](docs/zh/guide/sft-training.md#gemma4-31b-packed-图像-sft)     | Megatron |
+| **Gemma 4**                                                          | 26B-A4B (MoE)                              | 文本               | 数学推理                                                                           | Megatron |
+| **[dots.mocr](https://huggingface.co/rednote-hilab/dots.mocr)**      | 3B                                         | 视觉 + 语言        | OCR、文档理解、多模态推理                                                          | Megatron |
+| **GLM5**                                                             | 744B-A40B (MoE)                            | 文本               | 数学推理、代码生成、多轮对话                                                       | Megatron |
 
 > 📖 新模型架构通过 Megatron Bridge 接入；Rollout、训练与权重转换所需的适配点请参阅[外部模型接入指南](docs/zh/guide/external-model-integration.md)。
 
@@ -209,65 +219,15 @@ Relax 保存的 checkpoint 为 Megatron DCP 格式，可通过 `scripts/tools/co
 
 ______________________________________________________________________
 
-## ⚡ 核心特性
-
-### 基于 TransferQueue 的全异步训练
-
-在全异步模式下，Rollout、Actor、ActorFwd、Reference、Advantages 运行在**独立 GPU 集群**上完全并行。三大机制共同保证高吞吐：
-
-- **StreamingDataLoader** — Actor 在 Rollout 增量写入 TransferQueue 的同时即可开始消费样本，消除阶段之间的 GPU 空闲。
-- **可配置 staleness** — `--max-staleness` 精确控制数据新鲜度，在 on-policy 准确性与训练吞吐之间灵活权衡。
-- **DCS 权重同步** — 每一步训练结束后，权重通过分布式 Checkpoint 服务（DCS）以 NCCL 广播方式从 Actor 分发至 Rollout/ActorFwd/Reference，与下一步训练计算重叠。
-
-### Agentic RL
-
-Relax 为多轮闭环"执行 → 观察 → 决策"训练提供一等公民支持：
-
-- **多轮采样 + loss masking** — 模型输出（mask=1）与环境观察（mask=0）清晰区分，只有模型动作参与训练。
-- **环境与 Rollout 解耦** — 标准 `BaseInteractionEnv` 接口（`reset`、`step`、`format_observation`）让环境独立于采样器演进。
-- **VLM 多模态上下文累积** — Rollout 侧的 `image_data` 与训练侧的 `multimodal_train_inputs` 每轮增量合并，确保多轮视觉观察正确拼接。
-- **灵活的终止条件** — 组合 `max_turns`、token 预算耗尽与环境 `done` 信号。DeepEyes 示例展示了 Qwen3-VL-30B-A3B 的 Agentic 多轮 GRPO 训练。
-
-### Rollout 弹性扩缩容
-
-由于 RL 训练中 60–70% 的时间花在 Rollout 阶段，Relax 通过 **HTTP REST API** 在训练过程中动态增减推理引擎，无需中断训练循环：
-
-- **`ray_native`** 模式 — 指定目标引擎数量，Relax 自动在当前 Ray 集群内分配资源并启动新的 SGLang 引擎。
-- **`external`** 模式 — 注册部署在其他集群的 SGLang 引擎，面向跨集群联邦推理，适合抢占式或闲置资源。
-
-扩缩容操作异步、幂等、互斥，支持优雅缩容（等待在途请求完成）与取消回滚。启动参数定义的初始引擎受保护，只有动态添加的引擎可被缩容。
-
-### Megatron 训练后端与 SGLang 推理
-
-训练后端采用 **Megatron-LM**，完整支持 Tensor / Pipeline / Context / Expert 并行，适配 MoE 与超深模型。推理后端采用 **SGLang** 并统一管理进程生命周期。新模型架构通过 Megatron Bridge 接入，HF ↔ Megatron 权重自动转换。
-
-### 可插拔奖励中心
-
-内置数学（DeepScaler、DAPO）、GPQA、F1、IFBench、多选题、多模态 Open-R1，以及 **GenRM**（生成式 LLM-as-judge）等奖励函数。自定义奖励只需在 `relax/engine/rewards/` 中添加一个文件。
-
-### 生产级运维
-
-- **HealthManager** — 心跳监控 + 两级自动恢复（优先就地恢复，失败后全局重启）。
-- **Metrics Service** — 集中式 Ray Serve 部署，向 TensorBoard、WandB、ClearML 分发指标。
-- **Notifications** — 通过 Apprise 发送实时训练告警（Slack、微信、邮件等）。
-
-______________________________________________________________________
-
-## 📚 文档
-
-完整的双语文档请访问 **[redai-studio.github.io/Relax](https://redai-studio.github.io/Relax)**。
-
-______________________________________________________________________
-
 ## 🧪 示例
 
 | 示例                                                         | 描述                                    |
 | :----------------------------------------------------------- | :-------------------------------------- |
-| [算法配方](./examples/algorithms/)                           | RLOO、REINFORCE++、CISPO 等策略优化算法 |
+| [算法 recipe](./examples/algorithms/)                        | RLOO、REINFORCE++、CISPO 等策略优化算法 |
 | [DeepEyes](./examples/deepeyes/)                             | 基于 Qwen3-VL 的多模态视觉语言 RL       |
 | [Search-R1](./examples/search_r1/)                           | 搜索增强的单智能体与 multi-agent RL     |
 | [Mini-SWE-Agent](./examples/mini_swe_agent/)                 | 面向软件工程任务的 Agentic RL           |
-| [NeMo Gym Agentic](./examples/nemo_gym_agentic/)             | Agentic 环境集成与可运行配方            |
+| [NeMo Gym Agentic](./examples/nemo_gym_agentic/)             | Agentic 环境集成与可运行的 recipe       |
 | [On-Policy Distillation](./examples/on_policy_distillation/) | 基于 KL 惩罚的师生知识蒸馏              |
 
 ______________________________________________________________________
@@ -278,31 +238,13 @@ ______________________________________________________________________
 | :------------------------------------------------------- | :------------------------------------------------------------------------------------------------------ |
 | [HyperEyes](https://github.com/DeepExperience/HyperEyes) | 一个并行多模态搜索智能体，使用 Relax 进行高效的 RL 训练，结合视觉定位与检索能力并发搜索多个实体。       |
 | [Iris](https://github.com/AllSpark-Research/Iris)        | 基于 Relax、从 Qwen3.5/3.6 后训练得到的开放权重搜索智能体系列，面向长程搜索、迭代证据收集与上下文管理。 |
+| [CUE-MT](https://arxiv.org/pdf/2611.02009)               | 基于 Relax 进行 GRPO 训练的社交媒体翻译模型。评估模型结合检索结果，奖励能传达原文文化含义的译文。       |
 
 ______________________________________________________________________
 
 ## 🤝 参与贡献
 
 欢迎各种形式的贡献！请阅读 [贡献指南](docs/zh/guide/how-to-contribute.md) 了解详情。
-
-______________________________________________________________________
-
-## 🛠️ AI 编程技能（Skills）
-
-Relax 在 `skills/` 目录下内置了一套 [Claude Code](https://claude.ai/code) 斜杠命令技能，用于加速开发和运维工作。在 Claude Code 中以 `/技能名` 方式调用。
-
-| 技能                 | 描述                                                           |
-| :------------------- | :------------------------------------------------------------- |
-| `/code-review`       | 专业代码审查 —— 检测 SOLID 违规、安全风险、ML/分布式训练问题   |
-| `/debug-hang`        | 自动排查 Ray 分布式训练 hang 问题，收集调用栈与 Actor 状态     |
-| `/dev`               | 开发调试 Relax 代码；向远程 Ray 集群提交并监控训练任务         |
-| `/doc-writer`        | 编写和维护中英双语 VitePress 文档                              |
-| `/git-commit`        | 生成 Conventional Commits 格式提交，自动运行 pre-commit 钩子   |
-| `/model-integration` | 新模型架构接入训练管线的分步指南                               |
-| `/perf-doctor`       | 审查训练启动脚本中的性能与显存配置问题                         |
-| `/ssh-ray-cluster`   | SSH 连接远程 Ray 集群 Head 节点，检查状态、日志和调试任务      |
-| `/verl-to-relax`     | 将 RL 配方从 verl 迁移到 Relax（奖励函数、工具环境、启动脚本） |
-| `/creating-skills`   | 按 Anthropic 最佳实践编写新 Claude Code 技能的指南             |
 
 ______________________________________________________________________
 

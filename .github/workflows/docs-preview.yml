@@ -1,0 +1,40 @@
+name: Preview Docs
+
+on:
+  workflow_run:
+    workflows: [Deploy Docs to GitHub Pages]
+    types: [completed]
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: write
+
+jobs:
+  preview:
+    if: >-
+      github.repository == 'redai-studio/Relax' &&
+      vars.CLOUDFLARE_PAGES_PROJECT != '' &&
+      github.event.workflow_run.path == '.github/workflows/deploy-docs.yml' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: docs-preview-${{ github.event.workflow_run.head_repository.id }}-${{ github.event.workflow_run.head_branch }}
+    environment:
+      name: docs-preview
+      deployment: false
+    steps:
+      # workflow_run checks out the default branch. Only the static site comes from the PR.
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/actions/cloudflare-pages-preview
+          sparse-checkout-cone-mode: false
+      - uses: ./.github/actions/cloudflare-pages-preview
+        with:
+          artifact-name: docs-preview-${{ github.event.workflow_run.run_attempt }}
+          project-name: ${{ vars.CLOUDFLARE_PAGES_PROJECT }}
+          account-id: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}

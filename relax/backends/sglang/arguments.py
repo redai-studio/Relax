@@ -304,7 +304,7 @@ def add_sglang_arguments(parser):
     return parser
 
 
-def validate_router_replay_support() -> None:
+def validate_router_replay_support(*, pd_references: bool = False) -> None:
     """Require a known raw-JSON router build for framework-managed R3
     rollout."""
     import sglang_router
@@ -320,6 +320,12 @@ def validate_router_replay_support() -> None:
         and record.get("source_commit") == "9daabcd801c861088d93b8ce8a2a831490ce4bee"
         and record.get("version") == sglang_router.__version__ == "0.3.2+slime.dpaware"
     ):
+        if pd_references and "pd_replay_manifest_v1" not in record.get("capabilities", ()):
+            raise ValueError(
+                "P/D reference replay requires the pd_replay_manifest_v1 router capability. "
+                "Rebuild Relax's router wheel with docker/scripts/build_sglang_router.sh "
+                "and install it on the driver and router hosts."
+            )
         return
     raise ValueError(
         "--use-rollout-routing-replay requires a router that preserves raw /generate fields "
@@ -330,15 +336,10 @@ def validate_router_replay_support() -> None:
 
 
 def validate_args(args):
-    if getattr(args, "router_decode_policy", None) == "session_least_load" and not (
-        args.use_agentic_rollout and getattr(args, "agentic_session_lifecycle", False)
-    ):
-        raise ValueError("session_least_load requires agentic rollout with Session lifecycle cleanup")
-
     if (
-        getattr(args, "use_rollout_routing_replay", False)
+        args.use_rollout_routing_replay
         and not args.debug_train_only
-        and not getattr(args, "load_debug_rollout_data", None)
+        and not args.load_debug_rollout_data
         and not args.sglang_router_ip
     ):
         validate_router_replay_support()
@@ -366,7 +367,14 @@ def validate_args(args):
     else:
         args.sglang_tp_size = args.rollout_num_gpus_per_engine
 
-    if args.sglang_dp_size > 1:
+    if hasattr(args, "sglang_attn_dp_size"):
+        if args.sglang_dp_size != 1:
+            raise ValueError(
+                "SGLang v1 weight updates require --sglang-dp-size 1. Use --sglang-attn-dp-size for "
+                "attention DP and let Relax launch separate engines for independent replicas."
+            )
+        args.sglang_enable_dp_attention = args.sglang_attn_dp_size > 1
+    elif args.sglang_dp_size > 1:
         assert args.sglang_enable_dp_attention
 
     if args.sglang_enable_dp_attention and not args.router_dp_aware:
@@ -416,4 +424,7 @@ def sglang_parse_args():
     parser.set_defaults(sglang_tensor_parallel_size=sglang_tp_size)
 
     args, _ = parser.parse_known_args()
+    # Relax validates indexer replay before the SGLang validation pass.
+    if hasattr(args, "sglang_attn_dp_size"):
+        args.sglang_enable_dp_attention = args.sglang_attn_dp_size > 1
     return args

@@ -1,3 +1,4 @@
+import asyncio
 import importlib
 import json
 import sys
@@ -225,6 +226,49 @@ def test_fetch_data_from_transfer_queue_returns_raw_cpu_payload(monkeypatch):
     assert client.meta_kwargs["sampling_config"] == {"dp_rank": 1, "batch_index": 0, "partition_id": "sft_3"}
 
 
+def test_shard_fetch_retries_empty_and_checks_fixed_assignments(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    stream = _load_stream_module(monkeypatch)
+    client = Namespace(async_get_meta=AsyncMock(), async_get_data=AsyncMock())
+    params = (client, "sft_train", ["tokens"], ["a", "b"], 2, 0)
+    client.async_get_meta.side_effect = [Namespace(size=1), Namespace(size=0)]
+    assert asyncio.run(stream.fetch_sft_shards(*params, variable_rows=True)) is None
+    client.async_get_meta.side_effect = [Namespace(size=1), Namespace(size=3)]
+    with pytest.raises(RuntimeError, match="Partial SFT shard"):
+        asyncio.run(stream.fetch_sft_shards(*params, variable_rows=False))
+    client.async_get_data.assert_not_awaited()
+
+
+@pytest.mark.parametrize("rows", [1, 5])
+def test_lpt_fetch_checks_assigned_rows_instead_of_nominal_request(monkeypatch, rows):
+    stream = _load_stream_module(monkeypatch)
+    payload = {
+        "tokens": torch.ones((rows, 2), dtype=torch.long),
+        "loss_masks": torch.ones((rows, 2), dtype=torch.int),
+        "total_lengths": torch.full((rows,), 2),
+    }
+    meta = Namespace(size=rows)
+    kwargs = dict(
+        args=Namespace(loss_type="sft", sft_dp_balance_strategy="lpt", use_rollout_indexer_replay=False),
+        tq_client=None,
+        data_fields=list(payload),
+        batch_size=3,
+        partition_id="sft_0",
+        task_name="sft_train",
+        sampling_config={},
+        batch_index=0,
+        per_rank_fetch=True,
+        synchronize_per_rank_fetch=False,
+        post_process=False,
+    )
+    batch, _ = stream.get_data_from_transfer_queue(**kwargs, prefetched_rollout_data=[payload, meta])
+    assert batch["total_lengths"] == [2] * rows
+    meta.size += 1
+    with pytest.raises(RuntimeError, match="LPT payload"):
+        stream.get_data_from_transfer_queue(**kwargs, prefetched_rollout_data=[payload, meta])
+
+
 def test_prefetched_raw_payload_skips_second_tq_rpc(monkeypatch):
     stream_module = _load_stream_module(monkeypatch)
     monkeypatch.setattr(stream_module.device_utils, "make_current_torch_device", lambda: torch.device("cpu"))
@@ -271,7 +315,7 @@ def test_per_rank_fetch_preserves_model_owned_media_fields(monkeypatch, rank, fi
     fields = {"pixels": torch.zeros(2), "grid": torch.ones(2)}
     payload = {"multimodal_train_inputs": [Namespace(data=fields), Namespace(data=None)]}
     batch, _ = stream.get_data_from_transfer_queue(
-        args=Namespace(first_stage_only_mm_fields=first_stage_fields),
+        args=Namespace(first_stage_only_mm_fields=first_stage_fields, use_rollout_indexer_replay=False),
         tq_client=None,
         data_fields=["multimodal_train_inputs"],
         batch_size=2,
@@ -770,7 +814,7 @@ def _known_tensor_broadcast_worker(rank, rendezvous):
                     batch_size=[3],
                 )
                 result, _ = stream_module.get_data_from_transfer_queue(
-                    args=Namespace(),
+                    args=Namespace(use_rollout_indexer_replay=False),
                     tq_client=None,
                     data_fields=list(source.keys()),
                     batch_size=3,
@@ -791,7 +835,7 @@ def _known_tensor_broadcast_worker(rank, rendezvous):
                 # tensor collective, preventing a malformed producer deadlock.
                 with pytest.raises(RuntimeError, match="Unable to transfer Score Centering Top-K rows"):
                     stream_module.get_data_from_transfer_queue(
-                        args=Namespace(),
+                        args=Namespace(use_rollout_indexer_replay=False),
                         tq_client=None,
                         data_fields=["rollout_topk_token_ids"],
                         batch_size=1,
@@ -843,6 +887,7 @@ def test_sc_topk_stays_host_resident_while_training_fields_move(monkeypatch, dyn
         allgather_cp=False,
         rollout_top_logprobs_num=2,
         train_backend="megatron",
+        use_rollout_indexer_replay=False,
     )
     stream.post_process_rollout_data(args, data)
     assert data["tokens"][0].device.type == "meta"

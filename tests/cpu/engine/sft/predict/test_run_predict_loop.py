@@ -91,6 +91,8 @@ def test_render_eval_prompts_uses_seeded_random_eval_rows(monkeypatch, scoring):
             accessed_indices.append(idx)
             sample = _sample([("user", f"q{idx}", False), ("assistant", f"a{idx}", True)])
             sample.metadata["row_index"] = idx
+            if not canonical_samples:
+                sample.metadata["apply_chat_template_kwargs"] = {"thinking_mode": "chat", "reasoning_effort": "none"}
             canonical_samples.append(sample)
             return sample
 
@@ -98,12 +100,15 @@ def test_render_eval_prompts_uses_seeded_random_eval_rows(monkeypatch, scoring):
             pass
 
     class _FakeTokenizer:
-        def apply_chat_template(self, messages, **kwargs):  # noqa: ARG002
-            return messages[-1]["content"]
+        def apply_chat_template(
+            self, messages, *, tools, tokenize, add_generation_prompt, enable_thinking, reasoning_effort
+        ):
+            assert add_generation_prompt and not tokenize
+            return f"{messages[-1]['content']} {reasoning_effort}" + (" <think>" if enable_thinking else "")
 
         def encode(self, prompt, *, add_special_tokens):
             assert not add_special_tokens
-            return [100, int(prompt.removeprefix("q"))]
+            return [100, int(prompt.split()[0].removeprefix("q"))]
 
     monkeypatch.setattr("transformers.AutoTokenizer.from_pretrained", lambda *args, **kwargs: _FakeTokenizer())
     monkeypatch.setattr("relax.engine.sft.dataset.streaming.SFTStreamingDataset", _FakeDataset)
@@ -121,6 +126,11 @@ def test_render_eval_prompts_uses_seeded_random_eval_rows(monkeypatch, scoring):
         metadata_key="metadata",
         tool_key=None,
         system_prompt=None,
+        apply_chat_template_kwargs={
+            "enable_thinking": True,
+            "reasoning_effort": "low",
+            "add_generation_prompt": False,
+        },
     )
 
     samples = [] if scoring else None
@@ -129,17 +139,91 @@ def test_render_eval_prompts_uses_seeded_random_eval_rows(monkeypatch, scoring):
 
     assert accessed_indices == list(expected_eval_indices)
     assert [reference for _, reference, _ in rendered] == [f"a{idx}" for idx in expected_eval_indices]
+    expected_prompts = [f"q{expected_eval_indices[0]} none", f"q{expected_eval_indices[1]} low <think>"]
+    assert [prompt for prompt, _, _ in rendered] == expected_prompts
     if scoring:
         for position, (sample, canonical, idx) in enumerate(
             zip(samples, canonical_samples, expected_eval_indices, strict=True)
         ):
             assert sample.index == sample.group_index == position
-            assert sample.prompt == f"q{idx}"
+            assert sample.prompt == expected_prompts[position]
             assert sample.label == f"a{idx}"
             assert sample.tokens == [100, idx]
             assert sample.response_length == 0
             assert sample.metadata == canonical.metadata
             assert sample.metadata is not canonical.metadata
+
+
+@pytest.fixture
+def glm_flash_eval_config(monkeypatch, tmp_path):
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from transformers import AutoTokenizer, PreTrainedTokenizerFast
+
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]")))
+    tokenizer.chat_template = """
+        {%- set effective_reasoning_effort = reasoning_effort | default('default') -%}
+        {{- 'Reasoning Effort: ' + effective_reasoning_effort -}}
+        {%- set ns = namespace(last_user_index=0) -%}
+        {%- for m in messages -%}
+            {%- if m.role == 'user' -%}<|user|>{{ m.content }}
+            {%- elif m.role == 'assistant' -%}<|assistant|>
+                {%- set reasoning_content = m.reasoning_content -%}
+                {%- if (not clear_thinking or loop.index0 > ns.last_user_index) and reasoning_content is defined -%}
+                    {{- '<think>' + reasoning_content + '</think>' -}}
+                {%- endif -%}
+                {{- m.content -}}
+            {%- endif -%}
+        {%- endfor -%}
+        {%- if add_generation_prompt -%}<|assistant|>{{- '<think>' -}}{%- endif -%}
+    """
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *args, **kwargs: tokenizer)
+    rows = {
+        "recipe": {},
+        "invalid": {"apply_chat_template_kwargs": {"enable_thinking": "false"}},
+        "plain": {"chat_template_kwargs": {"enable_thinking": False, "reasoning_effort": "low"}},
+        "override": {
+            "chat_template_kwargs": {"enable_thinking": False},
+            "apply_chat_template_kwargs": {
+                "thinking_mode": "thinking",
+                "add_generation_prompt": False,
+                "continue_final_message": True,
+            },
+        },
+    }
+    eval_path = tmp_path / "eval.jsonl"
+    with eval_path.open("w", encoding="utf-8") as handle:
+        for label, metadata in rows.items():
+            messages = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": label}]
+            handle.write(json.dumps({"messages": messages, "metadata": metadata}) + "\n")
+    return SimpleNamespace(
+        hf_checkpoint="/fake/model",
+        max_tokens_per_gpu=128,
+        eval_prompt_data=["eval", str(eval_path)],
+        input_key="messages",
+        label_key=None,
+        multimodal_keys=None,
+        metadata_key="metadata",
+        tool_key=None,
+        system_prompt=None,
+        apply_chat_template_kwargs={"enable_thinking": True, "reasoning_effort": "high"},
+    )
+
+
+def test_render_eval_prompts_uses_glm_flash_thinking_mode(glm_flash_eval_config):
+    rendered = predict_loop.render_eval_prompts(glm_flash_eval_config)
+    prefix = "Reasoning Effort: high<|user|>Q<|assistant|>"
+    assert rendered == [
+        (prefix + "<think>", "recipe", None),
+        (prefix + "</think>", "plain", None),
+        (prefix + "<think>", "override", None),
+    ]
+
+
+def test_render_eval_prompts_rejects_invalid_glm_flash_recipe(glm_flash_eval_config):
+    glm_flash_eval_config.apply_chat_template_kwargs["enable_thinking"] = "false"
+    with pytest.raises(ValueError, match="enable_thinking must be true or false"):
+        predict_loop.render_eval_prompts(glm_flash_eval_config)
 
 
 class _FakeRolloutManager:

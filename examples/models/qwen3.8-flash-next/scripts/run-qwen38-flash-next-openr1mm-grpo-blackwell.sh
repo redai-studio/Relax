@@ -76,8 +76,7 @@ case "${WORLD_SIZE}" in
         export NCCL_P2P_PXN_LEVEL=0
         ROLLOUT_TOPOLOGY_ARGS=(
             --rollout-num-gpus-per-engine 16
-            --sglang-enable-dp-attention
-            --sglang-dp-size 2
+            --sglang-attn-dp-size 2
             --sglang-ep-size 16
         )
         ;;
@@ -172,7 +171,7 @@ export RELAX_QWEN38_FP32_ROUTER=1
 
 MODEL_NAME="${MODEL_NAME:-Qwen3.8-Flash-Next}"
 PROJECT_NAME="${PROJECT_NAME:-Relax/rl/openr1mm}"
-DEFAULT_EXP_NAME="qwen38-flash-next-openr1mm-grpo-${TOTAL_GPUS}xgpu-blackwell-280g-colocate-t4p${PP_SIZE}c${CP_SIZE}e${EP_SIZE}-ple-frozen-vision-frozen-tis-bs512-think-answer"
+DEFAULT_EXP_NAME="qwen38-flash-next-openr1mm-grpo-${TOTAL_GPUS}xgpu-blackwell-colocate-t4p${PP_SIZE}c${CP_SIZE}e${EP_SIZE}-ple-frozen-vision-frozen-tis-bs512-think-answer"
 if [ "${ENABLE_MTP}" = 1 ]; then
     DEFAULT_EXP_NAME+="-mtp"
 fi

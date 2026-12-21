@@ -160,9 +160,7 @@ SGLANG_ARGS=(
    --sglang-mem-fraction-static 0.8
    --sglang-router-policy consistent_hashing
 
-   # --sglang-enable-session-radix-cache
    # --sglang-radix-eviction-policy priority
-   # --agentic-session-lifecycle
    # --agentic-program-admission
    # --agentic-admission-headroom 0.90
    # --agentic-admission-pressure-threshold 0.92

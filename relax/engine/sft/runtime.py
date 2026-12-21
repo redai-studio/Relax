@@ -117,9 +117,9 @@ def validate_preference_args(args: Namespace) -> None:
         raise ValueError("preference objectives require --task-type causal_lm")
     if args.mtp_only_training:
         raise ValueError("preference objectives v1 do not support MTP-only training")
-    if getattr(args, "custom_dataset_class_path", None):
+    if args.custom_dataset_class_path:
         raise ValueError("preference objectives do not support --custom-dataset-class")
-    if getattr(args, "multimodal_keys", None) is not None:
+    if args.multimodal_keys is not None:
         raise ValueError("preference objectives v1 support pure text only")
     if int(args.n_samples_per_prompt) != 1:
         raise ValueError("preference objectives require --n-samples-per-prompt 1")
@@ -141,7 +141,7 @@ def validate_preference_args(args: Namespace) -> None:
         raise ValueError("preference objectives require --use-gloo-process-groups for DP iterator control data")
     if args.sft_chunked_logits or args.enable_mtp_training:
         raise ValueError("preference objectives v1 do not support SFT chunked logits or MTP")
-    if getattr(args, "calculate_per_token_loss", False):
+    if args.calculate_per_token_loss:
         raise ValueError("preference objectives use pair reduction and reject --calculate-per-token-loss")
     if int(args.lora_rank or 0) > 0:
         raise ValueError("preference objectives v1 do not support LoRA")
@@ -167,7 +167,7 @@ def validate_preference_args(args: Namespace) -> None:
         beta = float(args.dpo_beta)
         if not math.isfinite(beta) or beta <= 0:
             raise ValueError(f"--dpo-beta must be finite and positive, got {beta}")
-        likelihood_temperature = float(getattr(args, "rollout_temperature", 1.0))
+        likelihood_temperature = float(args.rollout_temperature)
         if not math.isfinite(likelihood_temperature) or likelihood_temperature != 1.0:
             raise ValueError(
                 "DPO requires --rollout-temperature 1.0 so sampling temperature does not scale "
@@ -175,7 +175,7 @@ def validate_preference_args(args: Namespace) -> None:
             )
         if not args.dpo_reference_free and args.ref_update_interval is not None:
             raise ValueError("standard DPO requires a frozen reference and rejects --ref-update-interval")
-        if not args.dpo_reference_free and not getattr(args, "enable_weights_backuper", False):
+        if not args.dpo_reference_free and not args.enable_weights_backuper:
             raise ValueError("standard DPO requires --enable-weights-backuper for actor/ref snapshots")
 
 

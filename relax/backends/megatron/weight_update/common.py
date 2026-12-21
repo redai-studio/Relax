@@ -11,6 +11,7 @@ from megatron.core import mpu
 from megatron.core.transformer.transformer_layer import get_transformer_layer_offset
 
 from relax.backends.megatron.misc_utils import strip_param_name_prefix
+from relax.backends.megatron.weight_update.qwen_ple_filter import is_mindspeed_ple_table
 from relax.backends.megatron.weight_update.train_offload import torch_memory_saver_preloaded
 from relax.utils.device import is_npu_available, make_current_torch_device
 from relax.utils.misc import get_hf_config
@@ -160,6 +161,13 @@ def gdn_component_sizes(config, tp_size: int, name: str) -> tuple[int, ...] | No
     if not any(key in name for key in ("self_attention.conv1d.weight", "self_attention.in_proj.weight")):
         return None
     config = getattr(config, "text_config", None) or config
+    if getattr(config, "model_type", None) == "glm5_next_text":
+        # Flash KDA shards Q, K and V independently, then concatenates them locally.
+        kda = config.linear_attn_config
+        if kda["num_heads"] % tp_size:
+            raise ValueError("GLM Flash KDA head count must be divisible by TP size")
+        local_width = kda["head_dim"] * (kda["num_heads"] // tp_size)
+        return (local_width,) * 3
     if not all(
         hasattr(config, key)
         for key in ("linear_num_key_heads", "linear_num_value_heads", "linear_key_head_dim", "linear_value_head_dim")
@@ -181,7 +189,8 @@ def _restore_tp_weight(name, partitions, partition_dim, split_sizes=None):
         assert partition_dim == 0, "GDN components must be sharded along rows"
         components = [part.split(split_sizes, dim=0) for part in partitions]
         return torch.cat([parts[index] for index in range(len(split_sizes)) for parts in components], dim=0)
-    if "linear_fc1.weight" in name and "vision_model" not in name:
+    visual_fc1 = re.search(r"(?:^|\.)visual\.(?:decoder\.layers\.\d+\.mlp|merger)\.linear_fc1\.weight$", name)
+    if "linear_fc1.weight" in name and "vision_model" not in name and not visual_fc1:
         components = [part.chunk(2, dim=0) for part in partitions]
         partitions = [part[0] for part in components] + [part[1] for part in components]
         if is_npu_available:
@@ -209,22 +218,28 @@ def _gather_tp_weights(named_params, *, split_sizes, async_op):
             param.tensor_model_parallel = True
             param.partition_dim = 0
             param.partition_stride = 1
-        if not hasattr(param, "tensor_model_parallel"):
-            multimodal = any(part in name for part in (".audio_model.", ".vision_model.", ".video_model."))
-            assert multimodal or not isinstance(param, torch.nn.Parameter), f"{name} lacks TP metadata"
-            tasks.append((name, param, None, None))
-            continue
-        if not param.tensor_model_parallel or getattr(param, "parallel_mode", None) == "duplicated":
-            tasks.append((name, param.data, None, None))
-            continue
-        if ".experts." in name:
-            size, group = mpu.get_expert_tensor_parallel_world_size(), mpu.get_expert_tensor_parallel_group()
+        if is_mindspeed_ple_table(name):
+            # Raw actor_fwd/ref transfers need the complete table. MindSpeed
+            # partitions rows over EP even when the parameter has no TP metadata.
+            size, group = mpu.get_expert_model_parallel_world_size(), mpu.get_expert_model_parallel_group()
+            partition_dim, stride = 0, 1
         else:
-            size, group = mpu.get_tensor_model_parallel_world_size(), mpu.get_tensor_model_parallel_group()
-        stride = getattr(param, "partition_stride", 1)
-        if "linear_fc1" not in name:
-            assert stride == 1, f"Unsupported partition stride for {name}"
-        partition_dim = param.partition_dim
+            if not hasattr(param, "tensor_model_parallel"):
+                multimodal = any(part in name for part in (".audio_model.", ".vision_model.", ".video_model."))
+                assert multimodal or not isinstance(param, torch.nn.Parameter), f"{name} lacks TP metadata"
+                tasks.append((name, param, None, None))
+                continue
+            if not param.tensor_model_parallel or getattr(param, "parallel_mode", None) == "duplicated":
+                tasks.append((name, param.data, None, None))
+                continue
+            if ".experts." in name:
+                size, group = mpu.get_expert_tensor_parallel_world_size(), mpu.get_expert_tensor_parallel_group()
+            else:
+                size, group = mpu.get_tensor_model_parallel_world_size(), mpu.get_tensor_model_parallel_group()
+            stride = getattr(param, "partition_stride", 1)
+            if "linear_fc1" not in name:
+                assert stride == 1, f"Unsupported partition stride for {name}"
+            partition_dim = param.partition_dim
         plain_layout = name not in split_sizes and "linear_fc1.weight" not in name and "linear_fc2.weight" not in name
         if size == 1 and plain_layout:
             tasks.append((name, param.detach().contiguous(), None, None))
@@ -392,7 +407,8 @@ def _named_params_and_buffers_vanilla(
             return f"vp_stages.{vp_stage}.{strip_param_name_prefix(name)}"
 
         for name, param in model_module.named_parameters():
-            yield _compute_fqn(name), param
+            if not getattr(param, "is_eplb_replica", False):
+                yield _compute_fqn(name), param
 
         for name, buffer in _named_buffers_for_weight_update(model_module, include_persistent_buffers):
             yield _compute_fqn(name), buffer
@@ -419,7 +435,22 @@ def _named_params_and_buffers_global(
             layer_offset = get_transformer_layer_offset(model_module.config, vp_stage)
         else:
             layer_offset = get_transformer_layer_offset(model_module.config)
+        hybrid_layer_indices = {}
+        modules_fn = getattr(model_module, "modules", None)
+        has_hybrid_pattern = bool(getattr(model_module.config, "hybrid_layer_pattern", None)) or (
+            callable(modules_fn) and any(getattr(m, "hybrid_layer_pattern", None) for m in modules_fn())
+        )
+        if has_hybrid_pattern:
+            # Hybrid stacks may choose unequal pipeline splits. Bridge uses the
+            # constructed layer_number, which also determines checkpoint names.
+            for module_name, layer in model_module.named_modules():
+                match = re.fullmatch(r"(?:(.*)\.)?decoder\.layers\.(\d+)", strip_param_name_prefix(module_name))
+                if match and hasattr(layer, "layer_number"):
+                    prefix, local_index = match.groups()
+                    hybrid_layer_indices[(prefix, local_index)] = layer.layer_number - 1
         for name, param in model_module.named_parameters():
+            if getattr(param, "is_eplb_replica", False):
+                continue
             # for model without ddp wrap
             if not name.startswith("module.module."):
                 name = "module." + name
@@ -436,10 +467,12 @@ def _named_params_and_buffers_global(
 
                 # MTP layer indices start from 0
                 middle_path, layer_idx, rest = match.groups()
-                # GPT MTP uses transformer_layer; hybrid MTP (e.g. Qwen3.8)
-                # nests its transformer layer inside mtp_model_layer.layers.
+                # GPT MTP uses transformer_layer; GLM-5 uses mtp_model_layer;
+                # hybrid MTP (e.g. Qwen3.8 / DeepSeek-V4) nests layers inside
+                # mtp_model_layer.layers.<idx>[.inner_layer].
                 expert_pattern = (
-                    r"((?:transformer_layer|mtp_model_layer\.layers\.\d+)\.mlp\.experts\..+)\.weight(\d+)$"
+                    r"((?:transformer_layer|mtp_model_layer(?:\.layers\.\d+)?)(?:\.inner_layer)?"
+                    r"\.mlp\.experts\..+)\.weight(\d+)$"
                 )
                 match = re.match(expert_pattern, rest)
                 if not match:
@@ -459,24 +492,18 @@ def _named_params_and_buffers_global(
                 continue
 
             middle_path, layer_idx, rest = match.groups()
+            global_layer_idx = hybrid_layer_indices.get((middle_path, layer_idx), int(layer_idx) + layer_offset)
             if middle_path is None:
                 middle_path = ""
             else:
                 middle_path += "."
-            layer_idx = int(layer_idx) + layer_offset
 
-            # this is hardcoded for te grouped matmul
-            expert_pattern = r"mlp.experts\.(.+)\.weight(\d+)"
-            match = re.match(expert_pattern, rest)
+            match = re.fullmatch(r"((?:inner_layer\.)?mlp\.experts\..+)\.weight(\d+)", rest)
             if match:
                 rest, expert_idx = match.groups()
                 expert_idx = int(expert_idx) + expert_offset
-                yield (
-                    f"module.module.{middle_path}decoder.layers.{layer_idx}.mlp.experts.{rest}.weight{expert_idx}",
-                    param,
-                )
-            else:
-                yield f"module.module.{middle_path}decoder.layers.{layer_idx}.{rest}", param
+                rest = f"{rest}.weight{expert_idx}"
+            yield f"module.module.{middle_path}decoder.layers.{global_layer_idx}.{rest}", param
 
         # Treat selected model-state buffers needed by rollout as normal parameters.
         for name, buffer in _named_buffers_for_weight_update(model_module, include_persistent_buffers):
@@ -491,9 +518,9 @@ def _named_params_and_buffers_global(
                 yield name, buffer
             else:
                 middle_path, layer_idx, rest = match.groups()
+                global_layer_idx = hybrid_layer_indices.get((middle_path, layer_idx), int(layer_idx) + layer_offset)
                 if middle_path is None:
                     middle_path = ""
                 else:
                     middle_path += "."
-                layer_idx = int(layer_idx) + layer_offset
-                yield f"module.module.{middle_path}decoder.layers.{layer_idx}.{rest}", buffer
+                yield f"module.module.{middle_path}decoder.layers.{global_layer_idx}.{rest}", buffer

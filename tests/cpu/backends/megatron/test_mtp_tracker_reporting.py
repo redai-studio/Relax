@@ -12,6 +12,8 @@ from pathlib import Path
 import pytest
 import torch
 
+from relax.models.common.mtp_metrics import mtp_metric_scales
+
 
 @pytest.mark.parametrize("total,expected", [(8.0, 0.75), (0.0, None)])
 @pytest.mark.parametrize("legacy_raw_ce", [False, True])
@@ -54,19 +56,13 @@ def test_current_tracker_is_reduced_once_and_loss_keeps_microbatch_average(
     end = source.index("        # per train step log.", start)
     scope = {
         "torch": torch,
+        "mtp_metric_scales": mtp_metric_scales,
         "step_num_microbatches": 2,
         "mpu": types.SimpleNamespace(get_data_parallel_group=lambda **kwargs: "dp"),
         "args": types.SimpleNamespace(
             enable_mtp_training=True, ci_test=False, calculate_per_token_loss=True, mtp_loss_scaling_factor=0.1
         ),
     }
-    helper = next(
-        node
-        for node in ast.parse(source).body
-        if isinstance(node, ast.FunctionDef) and node.name == "_mtp_metric_scales"
-    )
-    scope["Namespace"] = types.SimpleNamespace
-    exec(compile(ast.Module(body=[helper], type_ignores=[]), str(path), "exec"), scope)
     exec(compile(textwrap.dedent(source[start:end]), str(path), "exec"), scope)
     assert calls == (["legacy_reduce"] if legacy_raw_ce else []) + ["reduce", "clean"]
     assert scope["mtp_losses"] == pytest.approx(0.8)
@@ -75,7 +71,8 @@ def test_current_tracker_is_reduced_once_and_loss_keeps_microbatch_average(
     assert "relax_mtp_microbatch_raw_ce" not in Helper.tracker
 
 
-def test_qwen38_tracker_preserves_legacy_microbatch_mean_without_rescaling_objective():
+@pytest.fixture
+def mtp_tracker():
     path = Path(__file__).resolve().parents[4] / "relax/models/common/chunked_mtp_loss.py"
     function = next(
         node
@@ -95,14 +92,35 @@ def test_qwen38_tracker_preserves_legacy_microbatch_mean_without_rescaling_objec
         "_MTP_TRACKER_PARAMETERS": {"num_tokens"},
     }
     exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), scope)
+    return scope["_save_mtp_loss_to_tracker"], helper.tracker, objective_calls
+
+
+def test_qwen38_tracker_preserves_legacy_microbatch_mean_without_rescaling_objective(mtp_tracker):
+    save, tracker, objective_calls = mtp_tracker
     config = types.SimpleNamespace(
         mhc_variant="gated_residual", mtp_num_layers=1, mtp_loss_scaling_factor=0.1, calculate_per_token_loss=True
     )
-    save = scope["_save_mtp_loss_to_tracker"]
-    save(torch.tensor([1.0, 3.0]), torch.tensor(2), 1, config)
-    save(torch.ones(6), torch.tensor(6), 1, config)
+    save(torch.tensor([1.0, 3.0]), torch.tensor(2), 0, config)
+    save(torch.ones(6), torch.tensor(6), 0, config)
     # Baseline reporting: (2 + 1) / 2 = 1.5, not token-weighted CE 10 / 8 = 1.25.
-    assert helper.tracker["relax_mtp_microbatch_raw_ce"].item() / 2 == pytest.approx(1.5)
+    assert tracker["relax_mtp_microbatch_raw_ce"].item() / 2 == pytest.approx(1.5)
     # The runtime's scaled objective tracker remains unchanged.
     assert objective_calls[0][0][0].item() == pytest.approx(0.4)
     assert objective_calls[1][0][0].item() == pytest.approx(0.6)
+
+
+def test_qwen38_tracker_uses_zero_based_depths(mtp_tracker):
+    save, tracker, objective_calls = mtp_tracker
+    config = types.SimpleNamespace(
+        mhc_variant="gated_residual", mtp_num_layers=2, mtp_loss_scaling_factor=0.1, calculate_per_token_loss=True
+    )
+    save(torch.tensor([1.0]), torch.tensor(1), 0, config)
+    save(torch.tensor([2.0, 4.0]), torch.tensor(2), 1, config)
+
+    assert tracker["_relax_mtp_loss_sum"].tolist() == [1.0, 6.0]
+    assert tracker["_relax_mtp_token_count"].tolist() == [1.0, 2.0]
+    assert tracker["relax_mtp_microbatch_raw_ce"].tolist() == [1.0, 3.0]
+    assert [args[2] for args, _ in objective_calls] == [0, 1]
+    for invalid_depth in (-1, 2):
+        with pytest.raises(ValueError, match="MTP layer index"):
+            save(torch.ones(1), torch.tensor(1), invalid_depth, config)

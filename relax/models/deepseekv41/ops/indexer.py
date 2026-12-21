@@ -15,7 +15,7 @@ from .quant import fake_quant_fp4
 
 
 def select_candidate_blocks(
-    logits: torch.Tensor, lengths: torch.Tensor, topk_blocks: int, block_size: int
+    logits: torch.Tensor, lengths: torch.Tensor, topk_blocks: int, block_size: int, *, block_mask: bool = False
 ) -> torch.Tensor:
     width = logits.shape[-1]
     scores = F.pad(logits, (0, -width % block_size), value=-torch.inf).unflatten(-1, (-1, block_size)).amax(-1)
@@ -23,6 +23,8 @@ def select_candidate_blocks(
     scores = scores.masked_fill(torch.arange(scores.shape[-1], device=logits.device) == last, torch.inf)
     top = scores.topk(min(topk_blocks, scores.shape[-1]), dim=-1)
     keep = torch.zeros_like(scores, dtype=torch.bool).scatter_(-1, top.indices, top.values > -torch.inf)
+    if block_mask:
+        return keep
     return keep.repeat_interleave(block_size, dim=-1)[..., :width]
 
 
@@ -117,6 +119,8 @@ class DeepSeekV41Indexer(MegatronModule):
         weights: torch.Tensor,
         lengths: torch.Tensor,
         candidates: torch.Tensor | None,
+        *,
+        block_mask: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Retrieve keys for queries that share one sample's key coordinate
         system."""
@@ -133,12 +137,26 @@ class DeepSeekV41Indexer(MegatronModule):
                         lengths[start:end].unsqueeze(-1),
                         self.candidate_topk_blocks,
                         self.candidate_block_size,
+                        block_mask=block_mask,
                     )
                 )
             elif self.uses_candidates:
                 if candidates is None:
                     raise RuntimeError("DeepSeek V4.1 candidate source must run before this indexer.")
-                scores.masked_fill_(~candidates[:, start:end], -torch.inf)
+                mask = ~candidates[:, start:end]
+                if block_mask:
+                    # Broadcast block flags over scores, without materializing
+                    # [queries, keys] booleans on each reindex or reuse layer.
+                    size = self.candidate_block_size
+                    full = n_kv - n_kv % size
+                    if full:
+                        scores[..., :full].unflatten(-1, (-1, size)).masked_fill_(
+                            mask[..., : full // size, None], -torch.inf
+                        )
+                    if full < n_kv:
+                        scores[..., full:].masked_fill_(mask[..., full // size : full // size + 1], -torch.inf)
+                else:
+                    scores.masked_fill_(mask, -torch.inf)
             if n_kv < self.topk:
                 scores = F.pad(scores, (0, self.topk - n_kv), value=-torch.inf)
             values, top = scores.topk(self.topk, dim=-1)

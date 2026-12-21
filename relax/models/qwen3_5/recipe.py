@@ -31,7 +31,7 @@ def keep_within_tp4_dispatch_limit(
 
 
 def enabled(args: Any) -> bool:
-    return getattr(args, "custom_megatron_before_train_step_hook_path", None) == ENTRY
+    return args.custom_megatron_before_train_step_hook_path == ENTRY
 
 
 def _check_args(args: Any) -> None:
@@ -57,7 +57,7 @@ def _check_args(args: Any) -> None:
         assert not args.use_precision_aware_optimizer and not args.optimizer_cpu_offload
     else:
         assert args.use_distributed_optimizer
-        assert getattr(args, "use_precision_aware_optimizer", False)
+        assert args.use_precision_aware_optimizer
         assert getattr(args, "optimizer_cpu_offload", False)
     assert args.optimizer_offload_fraction == 0.0
 

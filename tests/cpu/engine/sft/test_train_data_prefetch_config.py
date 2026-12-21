@@ -23,6 +23,7 @@ def make_args(**overrides):
         train_backend="megatron",
         max_staleness=1,
         per_rank_fetch=False,
+        sft_dp_balance_strategy="kk",
         sft_async_prepack=False,
         sft_train_data_prefetch=False,
         sft_wholepack=False,
@@ -37,6 +38,7 @@ def make_args(**overrides):
     )
     values.update(overrides)
     values.setdefault("use_rollout_indexer_replay", False)
+    values.setdefault("custom_megatron_before_train_step_hook_path", None)
     return SimpleNamespace(**values)
 
 
@@ -44,6 +46,7 @@ def make_args(**overrides):
     "overrides,prepack,prefetch,image",
     [
         ({}, True, False, False),
+        ({"sft_dp_balance_strategy": "lpt"}, True, False, False),
         ({"loss_type": "dpo"}, False, True, False),
         ({"loss_type": "rm"}, False, True, False),
         ({"loss_type": "dpo", "max_staleness": 0}, False, False, False),
@@ -115,6 +118,7 @@ def test_pipeline_i2i_fsdp_does_not_require_megatron_arguments():
         max_staleness=1,
         multimodal_keys=None,
         sft_wholepack=False,
+        custom_megatron_before_train_step_hook_path=None,
     )
     configure_sft_data_pipeline(args)
     assert not args.per_rank_fetch

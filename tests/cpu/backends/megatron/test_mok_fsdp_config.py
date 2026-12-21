@@ -18,6 +18,7 @@ def _config(**overrides):
         moe_router_topk=2,
         moe_grouped_gemm=True,
         gated_linear_unit=True,
+        add_bias_linear=False,
         activation_func=F.silu,
         bf16=True,
         params_dtype=torch.bfloat16,
@@ -41,7 +42,11 @@ def test_mok_ordinary_ddp_still_requires_fused_accumulation():
 @pytest.mark.parametrize(
     "overrides", [{"fp8": "hybrid"}, {"moe_single_grouped_weight": True, "moe_use_grouped_tensor": True}]
 )
-def test_mok_fsdp_rejects_incompatible_weight_storage(overrides):
+def test_mok_fsdp_rejects_incompatible_weight_storage(monkeypatch, overrides):
+    from megatron.core.transformer import transformer_config
+
+    # The storage policy must reject the option even on systems with TE grouped tensors.
+    monkeypatch.setattr(transformer_config, "is_te_min_version", lambda *args, **kwargs: True)
     with pytest.raises(ValueError, match="split BF16 parameters"):
         _config(**overrides)
 
@@ -107,7 +112,7 @@ def test_mok_fsdp_cli_validates_gradient_dtypes(monkeypatch, main_dtype, comm_dt
 @pytest.mark.parametrize("freeze_expert,allreduce", [(True, True), (True, False), (False, True)])
 def test_mok_fsdp_checks_frozen_experts_before_distributed_setup(monkeypatch, freeze_expert, allreduce):
     from megatron.core.distributed.distributed_data_parallel_config import DistributedDataParallelConfig
-    from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallel
+    from megatron.core.distributed.fsdp import mcore_fsdp_adapter
 
     class ReachedDistributedSetup(Exception):
         pass
@@ -123,11 +128,13 @@ def test_mok_fsdp_checks_frozen_experts_before_distributed_setup(monkeypatch, fr
     module.layer.router.requires_grad_(False)
     if freeze_expert:
         module.layer.experts.requires_grad_(False)
-    monkeypatch.setattr(FullyShardedDataParallel, "_init_dist_index", distributed_boundary)
+    constructor = mcore_fsdp_adapter.FullyShardedDataParallel
+    implementation = getattr(mcore_fsdp_adapter, "FullyShardedDataParallelV1", constructor)
+    monkeypatch.setattr(implementation, "_init_dist_index", distributed_boundary)
     if freeze_expert:
         with pytest.raises(ValueError, match="frozen routed expert weights"):
-            FullyShardedDataParallel(_config(), DistributedDataParallelConfig(), module)
+            constructor(_config(), DistributedDataParallelConfig(), module)
     else:
         # Frozen non-expert weights must reach the external distributed boundary.
         with pytest.raises(ReachedDistributedSetup):
-            FullyShardedDataParallel(_config(), DistributedDataParallelConfig(), module)
+            constructor(_config(), DistributedDataParallelConfig(), module)

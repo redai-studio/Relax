@@ -53,11 +53,13 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-    def reply(self, body, status=200):
+    def reply(self, body, status=200, *, location=None):
         payload = json.dumps(body, ensure_ascii=False).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
+        if location is not None:
+            self.send_header("Location", location)
         self.end_headers()
         self.wfile.write(payload)
 
@@ -66,13 +68,13 @@ class Handler(BaseHTTPRequestHandler):
             {
                 "model_path": self.server.model_path,
                 "is_generation": True,
-                "dp_size": getattr(self.server, "dp_size", 1),
-                "tp_size": 1,
-                "enable_dp_attention": getattr(self.server, "dp_size", 1) > 1,
+                **self.server.parallel_info,
+                "tp_size": self.server.num_ranks,
+                "enable_dp_attention": self.server.num_ranks > 1,
                 "disaggregation_mode": self.server.role,
                 "max_total_num_tokens": 65536,
-                "internal_states": [{}] * getattr(self.server, "dp_size", 1),
-                "version": "0.5.21",
+                "internal_states": [{}] * self.server.num_ranks,
+                "version": "1.0.0" if "attn_dp_size" in self.server.parallel_info else "0.5.21",
             }
         )
 
@@ -110,7 +112,11 @@ class Handler(BaseHTTPRequestHandler):
             self.connection.close()
             return
         if self.server.response_status != 200:
-            self.reply({"error": {"message": f"{self.server.role} rejected request"}}, self.server.response_status)
+            self.reply(
+                {"error": {"message": f"{self.server.role} rejected request"}},
+                self.server.response_status,
+                location=self.server.redirect_url,
+            )
             return
         body = self.server.result
         if isinstance(body, list) and body and isinstance(body[0], bytes):
@@ -156,12 +162,15 @@ def router(tmp_path, request):
     for role in ("null", "null") if regular else ("prefill", "decode"):
         worker = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         worker.daemon_threads = True
-        worker.dp_size = 2 if pd_retry else 1
+        worker.num_ranks = 2 if pd_retry else 1
+        # Exercise both server_info contracts in the existing DP routing tests.
+        worker.parallel_info = {"dp_size": 1, "attn_dp_size": 2} if session_policy else {"dp_size": worker.num_ranks}
         worker.session_policy = session_policy
         worker.response_finished = threading.Event()
         worker.close_connections = regular
         worker.role, worker.model_path, worker.received = role, str(tokenizer), []
         worker.response_status, worker.response_gate, worker.disconnect = 200, None, False
+        worker.redirect_url = None
         worker.stale_after_s, worker.wire_attempts, worker.stale_resets = None, [], []
         worker.controls = []
         worker.result = response(3, 1, [1] * 12)
@@ -299,7 +308,7 @@ def test_regular_router_preserves_replay_request_fields(router):
 
 
 @pytest.mark.parametrize("router", ["regular"], indirect=True)
-@pytest.mark.parametrize("failure", ["connection-refused", "response-lost"])
+@pytest.mark.parametrize("failure", ["connection-refused", "response-lost", "redirect"])
 def test_regular_router_only_retries_before_dispatch(router, failure):
     _, workers = router
     with generate(router, rid="warmup") as response:
@@ -316,11 +325,20 @@ def test_regular_router_only_retries_before_dispatch(router, failure):
         assert [item["rid"] for item in healthy.received] == ["warmup", "request"]
         assert f"Failed to send typed request worker_url={target.url}" in target.router_log_path.read_text()
     else:
-        target.disconnect = True
+        if failure == "redirect":
+            target.response_status, target.redirect_url = 307, healthy.url + "/generate"
+        else:
+            target.disconnect = True
         with pytest.raises(HTTPError) as error:
             generate(router, rid="request")
-        assert error.value.code in (500, 502, 503)
-        assert b"no_available_workers" not in error.value.read()
+        with error.value as response:
+            if failure == "redirect":
+                assert response.code == 502
+                assert response.headers.get("Location") is None
+                assert b"redirect" in response.read().lower()
+            else:
+                assert response.code in (500, 502, 503)
+                assert b"no_available_workers" not in response.read()
         assert [item["rid"] for item in target.received] == ["request"]
         assert [item["rid"] for item in healthy.received] == ["warmup"]
 

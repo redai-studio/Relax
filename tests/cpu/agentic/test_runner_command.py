@@ -2,6 +2,7 @@
 """Native command launch through the real supervisor, without descendant
 adoption."""
 
+import asyncio
 import json
 import os
 import select
@@ -11,6 +12,32 @@ import sys
 import time
 
 import pytest
+
+from relax.agentic.runner import ipc
+
+
+@pytest.mark.asyncio
+async def test_launcher_error_without_spawn_status_keeps_release_unconfirmed(tmp_path, monkeypatch):
+    # An older daemon's error text cannot prove whether the agent was started.
+    async def ambiguous_launch(reader, writer):
+        await ipc._read_launcher_message(reader)
+        await ipc._write_launcher_message(writer, {"error": "[Errno 11] Resource temporarily unavailable"})
+        writer.close()
+        await writer.wait_closed()
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(ipc.tempfile, "tempdir", str(tmp_path))
+    async with await asyncio.start_unix_server(ambiguous_launch, path="launcher.sock"):
+        process = ipc.ManagedAgentProcess(
+            ipc.LauncherClient("launcher.sock"),
+            ipc.ManagedCommandAppSpec(command="unused", cwd=str(tmp_path)),
+            ipc.SessionInput(session_id="s", group_id="g", rollout_mode="train"),
+            require_resource_release=True,
+        )
+        with pytest.raises(RuntimeError, match="Resource temporarily unavailable"):
+            await asyncio.wait_for(process.wait(), 3)
+        await asyncio.wait_for(process.terminate_and_join(), 3)
+        assert not process.resource_released
 
 
 def supervise(tmp_path, command, *, terminate_when=None):

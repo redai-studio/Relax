@@ -4,10 +4,10 @@ import os
 import socket
 import time
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 
 import ray
-from ray.util.placement_group import PlacementGroup, placement_group
+from ray.util.placement_group import PlacementGroup, placement_group, remove_placement_group
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy, PlacementGroupSchedulingStrategy
 
 from relax.core.node_group_affinity import (
@@ -27,6 +27,7 @@ from .actor_group import RayTrainGroup
 
 
 logger = get_logger(__name__)
+ELASTIC_PLACEMENT_TIMEOUT_S = 1800
 
 
 def _get_head_node_id():
@@ -40,6 +41,7 @@ def _get_head_node_id():
     head_ip = Envs.SLIME_HOST_IP
     if not head_ip:
         _, head_ip = get_host_info()
+    head_ip = head_ip.strip("[]")
 
     # Find the node ID that matches the head IP
     nodes = ray.nodes()
@@ -51,7 +53,10 @@ def _get_head_node_id():
                 logger.info(f"Found head node: IP={head_ip}, NodeID={node_id}")
                 return node_id
 
-    # Fallback to current node if no match found
+    if Envs.SLIME_HOST_IP and head_ip not in ("127.0.0.1", "::1", "localhost", "0.0.0.0", "::"):
+        raise RuntimeError(f"Configured SLIME_HOST_IP={head_ip} does not belong to an alive Ray node")
+
+    # Local loopback/wildcard addresses refer to the current node.
     logger.warning(f"Could not find node with IP {head_ip} in ray.nodes(), falling back to current node")
     return ray.get_runtime_context().get_node_id()
 
@@ -94,7 +99,8 @@ def order_gpu_bundles(placements: list[tuple[str, int, str]]) -> list[tuple[int,
 
 
 def gpu_bundle(node_group: str | None = None) -> dict[str, int]:
-    bundle = {device_utils.get_ray_accelerator_name(): 1, "CPU": 1}
+    accelerator = device_utils.get_ray_accelerator_name()
+    bundle = {"GPU" if accelerator == "CPU" else accelerator: 1, "CPU": 1}
     if node_group:
         # Keep the marker in the demand even when the group has zero nodes.
         bundle[f"{node_group}_gpu"] = 1
@@ -104,9 +110,12 @@ def gpu_bundle(node_group: str | None = None) -> dict[str, int]:
 @contextmanager
 def probe_gpu_bundles(pg: PlacementGroup, num_bundles: int) -> Iterator[list[ray.ObjectRef]]:
     """Hold one probe per GPU bundle until the caller reads its placement."""
-    accelerator_kwargs = get_ray_accelerator_kwargs(1)
+    accelerator_kwargs = (
+        {"num_gpus": 1} if device_utils.get_ray_accelerator_name() == "CPU" else get_ray_accelerator_kwargs(1)
+    )
     refs = []
-    with ExitStack() as cleanup:
+    probes = []
+    try:
         for index in range(num_bundles):
             probe = InfoActor.options(
                 scheduling_strategy=PlacementGroupSchedulingStrategy(
@@ -114,9 +123,15 @@ def probe_gpu_bundles(pg: PlacementGroup, num_bundles: int) -> Iterator[list[ray
                 ),
                 **accelerator_kwargs,
             ).remote()
-            cleanup.callback(ray.kill, probe)
+            probes.append(probe)
             refs.append(probe.get_gpu_placement.remote())
         yield refs
+    finally:
+        for probe in probes:
+            try:
+                ray.kill(probe)
+            except Exception as exc:
+                logger.warning(f"Failed to kill InfoActor during cleanup: {exc}")
 
 
 def _require_node_group_markers(node_group: str, retries: int = 3, retry_delay: float = 2.0) -> None:
@@ -148,20 +163,31 @@ def _require_node_group_markers(node_group: str, retries: int = 3, retry_delay: 
 
 
 def create_placement_group(
-    num_gpus: int, node_group_affinity: bool = True
+    num_gpus: int, node_group_affinity: bool = True, *, timeout: float | None = None
 ) -> tuple[PlacementGroup, list[int], list[int]]:
     """Create a packed GPU placement group with optional node-group
     affinity."""
+    detected_accel = device_utils.get_ray_accelerator_name()
+    if detected_accel == "CPU" and timeout is None:
+        raise RuntimeError(f"Insufficient GPU resources: {num_gpus} GPUs required but no accelerator is available")
     node_group = os.environ.get("RELAX_INITIAL_NODE_GROUP", "").strip() if node_group_affinity else None
     base_bundle = gpu_bundle(node_group)
     if node_group:
         _require_node_group_markers(node_group)
         base_bundle[f"{node_group}_cpu"] = 1
     pg = placement_group([dict(base_bundle) for _ in range(num_gpus)], strategy="PACK")
-    ray.get(pg.ready())
-    with probe_gpu_bundles(pg, num_gpus) as refs:
-        placements = ray.get(refs)
-    ordered = order_gpu_bundles(placements)
+    try:
+        # Submit the real resource demand before waiting for elastic workers.
+        ray.get(pg.ready(), timeout=timeout)
+        with probe_gpu_bundles(pg, num_gpus) as refs:
+            placements = ray.get(refs, timeout=timeout)
+        ordered = order_gpu_bundles(placements)
+    except BaseException:
+        try:
+            remove_placement_group(pg)
+        except Exception as exc:
+            logger.warning(f"Failed to remove placement group during cleanup: {exc}")
+        raise
     for i, (index, host, gpu, _) in enumerate(ordered):
         logger.info(f"  bundle {i:4}, actual_bundle_index: {index:4}, node: {host}, gpu: {gpu}")
     return pg, [row[0] for row in ordered], [row[2] for row in ordered]
@@ -187,12 +213,17 @@ def create_rollout_manager(args, pg, data_source=None, runtime_env=None):
     head_node_id = _get_head_node_id()
     logger.info(f"Scheduling RolloutManager on head node: {head_node_id}")
     require_control_plane_resource_on_node(args, head_node_id)
+    # KubeRay heads can advertise zero schedulable CPUs while hosting the control plane.
+    zero_cpu_control_plane = any(
+        node["NodeID"] == head_node_id and node.get("Alive", False) and node.get("Resources", {}).get("CPU", 0) == 0
+        for node in ray.nodes()
+    )
 
     rollout_manager = RolloutManager.options(
         **with_control_plane_affinity(
             args,
             {
-                "num_cpus": 1,
+                "num_cpus": 0 if zero_cpu_control_plane else 1,
                 "num_gpus": 0,
                 "runtime_env": runtime_env,
                 "scheduling_strategy": NodeAffinitySchedulingStrategy(

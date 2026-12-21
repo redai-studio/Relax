@@ -11,9 +11,10 @@ import torch
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
-from relax.engine.sft.dataset.chat_template import render_with_loss_mask
+from relax.engine.sft.dataset.chat_template import render_to_text, render_with_loss_mask
 from relax.engine.sft.dataset.qwen_chat_template_patch import _QWEN38_PRESERVE_HISTORY_GATE
 from relax.engine.sft.dataset.streaming import SFTStreamingDataset, _build_canonical_sample_from_row
+from relax.utils.sft_utils import align_loss_mask_for_sft
 from tests.cpu.engine.sft.dataset.test_chat_template import (
     _ds_sample,
     _FakeDeepSeekTokenizer,
@@ -52,19 +53,132 @@ def _tokenizer(native=False):
     return tokenizer
 
 
-def _sample(messages):
+def _sample(messages, *, multimodal_keys=None):
     return _build_canonical_sample_from_row(
         {"messages": messages},
         row_index=0,
         prompt_key="messages",
         label_key=None,
-        multimodal_keys=None,
+        multimodal_keys=multimodal_keys,
         metadata_key="metadata",
         tool_key="tools",
         system_prompt=None,
         require_response=True,
         source_name="test",
     )
+
+
+@pytest.fixture
+def mimo_tokenizer():
+    tokenizer = _tokenizer()
+    tokenizer.add_special_tokens({"additional_special_tokens": ["<think>", "</think>", "<|im_end|>"]})
+    # MiMo generates the opening tag in thinking mode and prefills the empty block in chat mode.
+    tokenizer.chat_template = (
+        "{% for message in messages %}"
+        "{% set content = message.content if message.content is string "
+        "else message.content | map(attribute='text', default='<image>') | join %}"
+        "{% if message.role == 'assistant' %}"
+        "{% set reasoning = message.get('reasoning_content', '') %}"
+        "{{ '<|im_start|>assistant\\n<think>' ~ reasoning ~ '</think>' ~ content }}"
+        "{% else %}{{ '<|im_start|>' ~ message.role ~ '\\n' ~ content }}{% endif %}"
+        "{{ '<|im_end|>' }}{% endfor %}"
+        "{% if add_generation_prompt %}{{ '<|im_start|>assistant\\n' }}"
+        "{% if enable_thinking is false %}{{ '<think></think>' }}{% endif %}{% endif %}"
+    )
+    return tokenizer
+
+
+def test_mimo_empty_think_mask_preserves_nonempty_reasoning_and_rendered_text(mimo_tokenizer):
+    sample = _sample(
+        [
+            {"role": "user", "content": "Question"},
+            {"role": "assistant", "content": [{"type": "text", "text": "<think>\nWHY</think>ANSWER"}]},
+            {"role": "user", "content": "Follow-up"},
+            {"role": "assistant", "content": "FINAL"},
+        ]
+    )
+    ids, mask = render_with_loss_mask(sample, tokenizer=mimo_tokenizer, ignore_empty_think=True)
+    rendered = render_to_text(sample, tokenizer=mimo_tokenizer)
+    assert mimo_tokenizer.decode(ids) == rendered
+    assert rendered.count("<think>") == 2
+    assert mimo_tokenizer.decode(ids[mask.bool()]) == "<think>\nWHY</think>ANSWER<|im_end|>FINAL<|im_end|>"
+
+
+@pytest.mark.parametrize(
+    "dataset_flag,override,thinking",
+    [
+        (False, None, False),
+        (False, {"enable_thinking": True}, True),
+        (True, {"enable_thinking": False}, False),
+        (False, {"thinking": True}, True),
+        (False, {"thinking_mode": "thinking"}, True),
+        (True, {"thinking_mode": "chat"}, False),
+    ],
+)
+def test_mimo_last_round_loss_starts_at_native_generation_boundary(mimo_tokenizer, dataset_flag, override, thinking):
+    history = [
+        {"role": "user", "content": "Earlier question"},
+        {"role": "assistant", "content": "Earlier answer"},
+        {"role": "user", "content": "Question"},
+    ]
+    sample = _sample([*history, {"role": "assistant", "content": "ANSWER"}])
+    sample.metadata["chat_template_kwargs"] = {"enable_thinking": dataset_flag}
+    if override is not None:
+        sample.metadata["apply_chat_template_kwargs"] = override
+    ids, mask = render_with_loss_mask(
+        sample,
+        tokenizer=mimo_tokenizer,
+        last_turn_only=True,
+        apply_chat_template_kwargs={"enable_thinking": not thinking},
+    )
+    prefix = mimo_tokenizer.apply_chat_template(
+        history, add_generation_prompt=True, tokenize=True, return_dict=False, enable_thinking=thinking
+    )
+    assert ids[: len(prefix)].tolist() == prefix
+    assert not mask[: len(prefix)].any()
+    assert align_loss_mask_for_sft(mask)[len(prefix) - 1] == 1
+    expected = "<think></think>ANSWER<|im_end|>" if thinking else "ANSWER<|im_end|>"
+    assert mimo_tokenizer.decode(ids[mask.bool()]) == expected
+
+
+def test_mimo_masks_thinking_across_text_blocks_and_preserves_media(mimo_tokenizer):
+    content = [
+        {"type": "text", "text": "  <thi"},
+        {"type": "text", "text": "nk>WHY</thi"},
+        {"type": "text", "text": "nk>ANSWER"},
+        {"type": "image", "image": "example.png"},
+        {"type": "text", "text": "TAIL"},
+    ]
+    sample = _sample([{"role": "assistant", "content": content}], multimodal_keys={"image": "images"})
+    original = deepcopy(sample.messages)
+    ids, mask = render_with_loss_mask(sample, tokenizer=mimo_tokenizer, mask_reasoning=True)
+    rendered = render_to_text(sample, tokenizer=mimo_tokenizer)
+    assert (
+        mimo_tokenizer.decode(ids)
+        == rendered
+        == "<|im_start|>assistant\n<think>WHY</think>ANSWER<image>TAIL<|im_end|>"
+    )
+    assert mimo_tokenizer.decode(ids[mask.bool()]) == "ANSWER<image>TAIL<|im_end|>"
+    assert sample.messages == original
+
+
+def test_mimo_rejects_duplicate_reasoning_sources(mimo_tokenizer):
+    sample = _sample([{"role": "assistant", "content": "<think>WHY</think>ANSWER", "reasoning_content": "OTHER"}])
+    with pytest.raises(ValueError, match="both reasoning_content and a leading"):
+        render_with_loss_mask(sample, tokenizer=mimo_tokenizer)
+
+
+def test_mimo_template_override_keeps_custom_chatml_behavior(mimo_tokenizer):
+    sample = _sample([{"role": "assistant", "content": "<think>\nWHY</think>ANSWER"}])
+    sample.metadata["chat_template_kwargs"] = {"enable_thinking": False}
+    custom = (
+        "<|im_start|>assistant\n{% if enable_thinking %}{{ messages[0].content }}{% else %}CHAT{% endif %}<|im_end|>"
+    )
+    ids, mask = render_with_loss_mask(
+        sample, tokenizer=mimo_tokenizer, apply_chat_template_kwargs={"chat_template": custom, "enable_thinking": True}
+    )
+    assert mimo_tokenizer.decode(ids) == "<|im_start|>assistant\n<think>\nWHY</think>ANSWER<|im_end|>"
+    assert mimo_tokenizer.decode(ids[mask.bool()]) == "WHY</think>ANSWER<|im_end|>"
 
 
 @pytest.fixture
@@ -203,6 +317,38 @@ def test_mask_composes_with_step_exclusion_and_last_round(native, last_only):
     learned = tokenizer.decode(ids[mask.bool()])
     assert learned == ("" if last_only else "HISTORY<|im_end|>\n") + "ANSWER<|im_end|>\n"
     assert "OLD_REASON" in tokenizer.decode(ids) and "EXCLUDED" in tokenizer.decode(ids)
+
+
+@pytest.mark.parametrize(
+    ("reasoning", "prefill", "expected"),
+    [
+        ("", "", "<think></think>\nANSWER"),
+        ("", "<think></think>", "\nANSWER"),
+        ("</think> hidden", "<think></think>", "\nANSWER"),
+    ],
+)
+def test_chatml_disabled_thinking_preserves_answer_whitespace(reasoning, prefill, expected):
+    tokenizer = _tokenizer()
+    tokenizer.chat_template = (
+        "{% for m in messages %}<|im_start|>{{ m.role }}\n"
+        "{% if m.role == 'assistant' %}<think>{{ m.reasoning_content }}</think>{% endif %}"
+        "{{ m.content }}<|im_end|>{% endfor %}"
+        "{% if add_generation_prompt %}<|im_start|>assistant\n"
+        "{% if enable_thinking is false %}" + prefill + "{% endif %}{% endif %}"
+    )
+    sample = _sample(
+        [
+            {"role": "user", "content": "Q"},
+            {"role": "assistant", "content": "\nANSWER", "reasoning_content": reasoning},
+        ]
+    )
+    ids, mask = render_with_loss_mask(
+        sample,
+        tokenizer=tokenizer,
+        apply_chat_template_kwargs={"enable_thinking": False},
+        mask_reasoning=bool(reasoning),
+    )
+    assert tokenizer.decode(ids[mask.bool()]) == expected + "<|im_end|>"
 
 
 @pytest.mark.parametrize("ignore_empty", [False, True])

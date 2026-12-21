@@ -1,13 +1,6 @@
 # Native router support for R3 and PD DP-aware routing
 
-`v0.3.2-9daabcd-pd-dp-aware.patch` applies to the R3-capable
-[`zhuzilin/sgl-router` fork at `9daabcd801c861088d93b8ce8a2a831490ce4bee`](https://github.com/zhuzilin/sgl-router/tree/9daabcd801c861088d93b8ce8a2a831490ce4bee).
-Both CUDA Dockerfiles (`docker/Dockerfile` and `docker/Dockerfile.cu13`) build
-and install this patched router automatically. Use it together with Relax's
-SGLang v0.5.17 patch for the
-[1P1D attention-DP2 recipe](../../../examples/mini_swe_agent/README.md#train-with-cpu-caching).
-CPU cache itself also supports centralized deployment; it does not require PD
-separation or DP-aware routing.
+`v0.3.2-9daabcd-pd-dp-aware.patch` applies to the R3-capable [`zhuzilin/sgl-router` fork at `9daabcd801c861088d93b8ce8a2a831490ce4bee`](https://github.com/zhuzilin/sgl-router/tree/9daabcd801c861088d93b8ce8a2a831490ce4bee). Both CUDA Dockerfiles (`docker/Dockerfile` and `docker/Dockerfile.cu13`) build and install this router alongside Relax's patched SGLang v1.0.0 for the [1P1D attention-DP2 recipe](../../../examples/mini_swe_agent/README.md#train-with-cpu-caching). The Ascend image (`docker/Dockerfile.npu`) builds the same router with its separately pinned SGLang revision and NPU patches. CPU caching also works with centralized deployment without PD separation or DP-aware routing.
 
 The patch keeps virtual worker identities and per-rank metrics, while sending
 HTTP requests and KV bootstrap to physical endpoints. It passes independent
@@ -31,20 +24,39 @@ operators must deploy a router with the same R3 forwarding capability; Relax
 cannot infer that capability from the client's installed package. Non-R3 jobs
 continue to use the normal dependency range.
 
+## P/D reference manifests
+
+Managed reference R3 requires the `pd_replay_manifest_v1` capability in
+`_relax_build.json`. Rebuild the wheel after updating this patch; the version
+number alone does not distinguish older builds. The managed router checks the
+capability on its launch host. External router operators must deploy the same
+protocol explicitly.
+
+P publishes prompt rows as a prefix record plus a separate handoff row. D
+publishes only the generated suffix; its uncomputed prompt slots never enter a
+reference. The HTTP `replay_pd` envelope contains the phase, unique request RID,
+token counts, absolute start offset and at most three record descriptors. The
+router validates both manifests and merges descriptors only. It rejects mixed
+inline/reference responses, mismatched requests, owners, shapes or row coverage.
+Zero-token completions omit the handoff record; one-token completions need no D
+record. JSON, batched responses and terminal SSE events use the same merge.
+
+The receiver validates attempt membership at response handoff and token identity
+before accepting the route spans. Both P and D remain under the request's replay attempt until delivery;
+cancellation or malformed responses reclaim the attempt, including late seals.
+Each attention-DP replica publishes once, independently of the other phase's DP
+rank. Explicit full delivery and unpatched external engines retain native arrays.
+
+Run `tests/cpu/backends/sglang/test_pd_replay_manifest_router.py` against the newly
+built native extension, together with `test_pd_routing_replay_router.py` and
+`test_pd_failure_cleanup_router.py`. These tests exercise real HTTP routing and
+R3 storage/ownership with CPU capture and worker boundaries.
+
 ## Image build
 
-The `router_builder` stage uses the same `TRAIN_IMAGE` as the final image,
-including when an external training image is supplied. It installs Rust 1.97.1
-and maturin 1.9.6, verifies the pinned source archive, applies the router patch,
-and builds a wheel with the checked-in Cargo lockfile and `--locked`. Rust and
-build-only dependencies remain in the builder stage. `ROUTER_BUILD_JOBS`
-(default: 16) controls build parallelism.
+The CUDA `router_builder` stage uses the final image's `TRAIN_IMAGE`, including external training images. The NPU builder and runtime share the same CANN base. The builder installs Rust 1.97.1 and maturin 1.9.6, verifies the pinned source archive, applies the router patch, and builds a wheel with the checked-in Cargo lockfile and `--locked`. Rust and build-only dependencies remain in the builder stage. `ROUTER_BUILD_JOBS` (default: 16) controls build parallelism.
 
-The final image installs the wheel after Python requirements, replacing any
-inherited stock router. Its version is `0.3.2+slime.dpaware`. The packaged
-`sglang_router/_relax_build.json` records the source commit, archive checksum,
-patch checksum, lockfile checksum and Rust version. The image build verifies
-that the native extension imports and the expected patched version is loaded.
+The NPU image installs the wheel before Python requirements and pins its version for dependency resolution. The CUDA images install it after Python requirements. Its version is `0.3.2+slime.dpaware`. The packaged `sglang_router/_relax_build.json` records the source commit, archive checksum, patch checksum, lockfile checksum and Rust version. The image build verifies that the native extension imports and the expected patched version is loaded.
 
 ## Build an isolated wheel
 

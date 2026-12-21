@@ -228,32 +228,54 @@ def test_negotiation_preserves_full_engine_placement_for_expert_parallelism(monk
     configure.assert_called_once_with(expected)
 
 
-@pytest.mark.parametrize("rank", [0, 3])
-def test_reconnect_creates_groups_once_including_placeholder_ranks(monkeypatch, rank):
+def _same_node_updater(monkeypatch, *, rank, world_size, engine_gpus, colocate):
     updater = sync.UpdateWeightFromTensor.__new__(sync.UpdateWeightFromTensor)
     updater.actor_weight_retention_requested = updater.actor_weight_retention_enabled = False
+    updater._model_update_groups = None
     updater.args = SimpleNamespace(
-        rollout_num_gpus_per_engine=2,
+        rollout_num_gpus_per_engine=engine_gpus,
         offload_train=False,
-        colocate=True,
+        colocate=colocate,
         megatron_to_hf_mode="bridge",
         rollout_external=False,
     )
     updater._route_experts = False
     updater._ipc_placement = updater._ipc_gather_group = updater._ipc_gather_src = updater._ipc_engine = None
     updater._configure_direct_experts = Mock()
-    updater._hf_weight_iterator = SimpleNamespace(param_filter=WeightSyncFilter(SimpleNamespace(), []))
-    first, replacement = Mock(), Mock()
+    updater._hf_weight_iterator = SimpleNamespace(
+        param_filter=WeightSyncFilter(SimpleNamespace(train_backend="megatron", qwen_ple_skip_frozen_sync=False), [])
+    )
     monkeypatch.setattr(sync.ray, "get", lambda refs: [{"node_id": "local"} for _ in refs])
     monkeypatch.setattr(sync.ray, "get_runtime_context", lambda: SimpleNamespace(get_node_id=lambda: "local"))
     monkeypatch.setattr(sync, "get_gloo_group", lambda: "gloo")
-    monkeypatch.setattr(sync.dist, "get_world_size", lambda group=None: 4)
+    monkeypatch.setattr(sync.dist, "get_world_size", lambda group=None: world_size)
     monkeypatch.setattr(sync.dist, "get_rank", lambda group=None: rank)
     monkeypatch.setattr(
-        sync.dist, "all_gather_object", lambda out, local, **kw: out.__setitem__(slice(None), [local] * 4)
+        sync.dist, "all_gather_object", lambda out, local, **kw: out.__setitem__(slice(None), [local] * world_size)
     )
     create = Mock(return_value="ipc")
     monkeypatch.setattr(sync.dist, "new_group", create)
+    return updater, create
+
+
+def test_separate_gpu_pools_on_one_node_use_distributed_broadcast(monkeypatch):
+    updater, create = _same_node_updater(monkeypatch, rank=0, world_size=2, engine_gpus=4, colocate=False)
+    for axis in ("data", "tensor_model", "pipeline_model"):
+        monkeypatch.setattr(sync.mpu, f"get_{axis}_parallel_rank", Mock(return_value=0))
+    connect = Mock()
+    monkeypatch.setattr(sync, "connect_rollout_engines_from_distributed", connect)
+    engine = Mock()
+    updater.connect_rollout_engines([engine], None, [4], [0])
+    create.assert_not_called()
+    connect.assert_called_once_with(updater.args, updater._group_name, [engine], engine_gpu_counts=[4])
+    assert updater.distributed_rollout_engines == [engine]
+    assert not updater.rollout_engines and updater._ipc_engine is None
+
+
+@pytest.mark.parametrize("rank", [0, 3])
+def test_reconnect_creates_groups_once_including_placeholder_ranks(monkeypatch, rank):
+    updater, create = _same_node_updater(monkeypatch, rank=rank, world_size=4, engine_gpus=2, colocate=True)
+    first, replacement = Mock(), Mock()
     updater.connect_rollout_engines([first], None, [2], [0])
     updater.connect_rollout_engines([replacement], None, [2], [0])
     create.assert_called_once_with(ranks=[0, 1], backend="gloo")
@@ -371,7 +393,8 @@ def test_pipeline_retains_both_chunks_until_submitted_readers_finish(monkeypatch
         return [{} for _ in names] if isinstance(refs, list) else {}
 
     updater._hf_weight_iterator = SimpleNamespace(
-        get_hf_weight_chunks=chunks, param_filter=WeightSyncFilter(SimpleNamespace(), [])
+        get_hf_weight_chunks=chunks,
+        param_filter=WeightSyncFilter(SimpleNamespace(train_backend="megatron", qwen_ple_skip_frozen_sync=False), []),
     )
     updater._send_hf_params = send
     monkeypatch.setattr(sync.ray, "get", get)
@@ -405,7 +428,12 @@ def test_auto_async_plan_reads_gdn_config_only_for_sharded_parameters(monkeypatc
         )
     )
     monkeypatch.setattr(bridge, "get_hf_config", config)
-    iterator = HfWeightIteratorBridge(SimpleNamespace(hf_checkpoint="test"), [], "any-model", None)
+    iterator = HfWeightIteratorBridge(
+        SimpleNamespace(hf_checkpoint="test", train_backend="megatron", qwen_ple_skip_frozen_sync=False),
+        [],
+        "any-model",
+        None,
+    )
     assert iterator._async_weight_gather
     if kind == "sharded":
         config.assert_called_once_with("test")
@@ -430,5 +458,12 @@ def test_expert_eligibility_uses_full_buffer_instead_of_per_owner_quota(monkeypa
     monkeypatch.setattr(bridge.mpu, "get_expert_model_parallel_world_size", lambda: 16)
     monkeypatch.setattr(bridge.mpu, "get_expert_model_parallel_group", lambda: "ep")
     monkeypatch.setattr(bridge.dist, "get_process_group_ranks", lambda group: list(range(16)))
-    iterator = HfWeightIteratorBridge(SimpleNamespace(update_weight_buffer_size=512 * 1024**2), [], "any-model", None)
+    iterator = HfWeightIteratorBridge(
+        SimpleNamespace(
+            update_weight_buffer_size=512 * 1024**2, train_backend="megatron", qwen_ple_skip_frozen_sync=False
+        ),
+        [],
+        "any-model",
+        None,
+    )
     assert (iterator._bf16_expert_buckets is not None) is enabled

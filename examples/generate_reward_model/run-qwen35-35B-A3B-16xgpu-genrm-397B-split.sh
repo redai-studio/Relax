@@ -134,7 +134,7 @@ SGLANG_ARGS=(
 
 # GenRM engine (Qwen3.5-397B-A17B FP8) on dedicated 8-GPU bundle. Only shares
 # GPUs with actor (which offloads during judging); rollout is on the other 8.
-# TP=DP=EP=8: shared_expert per-partition = 1024/8 = 128, matches FP8 block_n.
+# TP=EP=8 and attention DP=8: shared_expert per-partition = 1024/8 = 128, matches FP8 block_n.
 # mem_fraction 0.85: 397B FP8 weights ~50GB/GPU + KV; actor CUDA ctx fits in
 # the remaining ~15% since actor offloads its weights during judge phase.
 # disable_cuda_graph: judge is short-generation only (max 1024 tokens, temp 0.1),
@@ -144,7 +144,7 @@ GENRM_ARGS=(
    --genrm-model-path ${MODEL_DIR}/Qwen3.5-397B-A17B-FP8/
    --genrm-num-gpus 8
    --genrm-num-gpus-per-engine 8
-   --genrm-engine-config '{"context_length": 10240, "mem_fraction_static": 0.85, "dp_size": 8, "ep_size": 8, "enable_dp_attention": true, "moe_dense_tp_size": 1, "enable_dp_lm_head": true, "disable_cuda_graph": true, "server_concurrency": 1024, "watchdog_timeout": 3600}'
+   --genrm-engine-config '{"context_length": 10240, "mem_fraction_static": 0.85, "attn_dp_size": 8, "ep_size": 8, "moe_dense_tp_size": 1, "enable_dp_lm_head": true, "disable_cuda_graph": true, "watchdog_timeout": 3600}'
    --genrm-sampling-config '{"temperature": 0.1, "top_p": 1.0, "top_k": -1, "max_response_len": 32, "chat_template_kwargs": {"enable_thinking": false}}'
 )
 
@@ -187,7 +187,7 @@ export RUNTIME_ENV_JSON
 # dedicated 8-GPU bundles (rollout_num_gpus + genrm_num_gpus == actor_total
 # triggers split-bundles colocate in relax/utils/arguments.py:2887).
 #   - rollout (35B-A3B) on 8 GPUs, TP=8 SGLang engine
-#   - GenRM   (397B-A17B FP8) on the other 8 GPUs, TP=DP=EP=8, dp-attention
+#   - GenRM   (397B-A17B FP8) on the other 8 GPUs, TP=EP=8 and attention DP=8, dp-attention
 # Reward is fired inline per-sample during rollout (rm-type=dapo-genrm), so
 # GenRM overlaps with rollout generation. Best when the rollout has long tails
 # (agentic multi-turn, high variance response length) — the tail hides GenRM

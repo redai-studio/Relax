@@ -26,9 +26,7 @@ We publish two types of Docker images for Relax:
 
 Run these commands from the repository root. Set `REGISTRY` to your registry and optional namespace; `IMAGE_REPOSITORY` defaults to `relax`.
 
-For CUDA 12, the default base is `ghcr.io/redai-studio/relaxrl:sglang-v0.5.21-cu129`.
-See [CUDA-129.md](CUDA-129.md) to build your own base, or set `BASE_IMAGE`
-to another compatible SGLang 0.5.21 image.
+On Hopper, the CUDA 12.9 build defaults to `ghcr.io/redai-studio/relaxrl:sglang-v1.0.0-cu129`. To use a local build, follow the [CUDA 12.9 build recipe](CUDA-129.md) and set `BASE_IMAGE=sglang:v1.0.0-cu129`.
 
 ```bash
 export REGISTRY=ghcr.io/redai-studio
@@ -98,21 +96,18 @@ CUDA 12.9 / Hopper 的 SGLang 构建、训练 wheel 缓存导出与复用，见 
 
 ### CUDA Patches and MoK
 
-CUDA and ROCm builds use `patch/latest/megatron.patch`, a symlink to
-`patch/megatron/20260915-4a4de8657.patch`. This versioned file contains the complete
-Bridge/MCore changes, with `common`, `cu13`, and `blackwell` sections selected in
-order. ROCm retains its existing Kimi/checkpoint fixes by applying `common` and
-`cu13`; the section name does not install CUDA dependencies. Keep new Megatron
-changes in this file rather than adding feature patches. Historical versioned
-Megatron and SGLang patches remain available.
+CUDA 12.9 and CUDA 13 default to `patch/latest/megatron.patch`, a symlink to
+`patch/megatron/20261118-f78809f6d.patch` for Megatron Bridge `137121984` and
+Megatron Core `f78809f6d`. Both apply `common` and `cu13` in order. CUDA 13
+Blackwell also applies `blackwell`. Keep CUDA fixes in this versioned patch.
 
-`PATCH_VERSION` defaults to `latest` and continues to select
+On CUDA, `PATCH_VERSION` defaults to `latest` and selects
 `patch/${PATCH_VERSION}/megatron.patch`. Custom patch sets must supply the
-complete merged patch with the same sections. CUDA 12 selects the complete
-SGLang v0.5.21 patch through `patch/${PATCH_VERSION}/sglang.patch` for both
-the Rust tree core and the runtime. With `ENABLE_SGLANG_PATCH=0`, it applies
-only the package metadata needed for Transformers compatibility and uses the
-binding from the base image. CUDA 13 uses the same versioned SGLang patch.
+complete merged patch with the same sections. CUDA 12 and CUDA 13 use
+`patch/sglang/v1.0.0.patch`. CUDA 12 applies the FlashMLA interface change
+in the train image. Both CUDA recipes pin Transformers 5.23.0 for Megatron
+Bridge and apply the corresponding SGLang package metadata change. On CUDA
+12, `ENABLE_SGLANG_PATCH=0` skips the remaining runtime hunks.
 Third-party patches remain
 standalone files, grouped by component and version; build helpers remain under
 `scripts/`.
@@ -122,6 +117,11 @@ There is no separate MoK Dockerfile. See [MoK usage and limitations](mok/README.
 Hopper and CUDA 12 retain their existing backend selection.
 
 ## Build the ROCm Image
+
+ROCm pins Megatron Bridge `6862ee170`, Megatron Core `4a4de8657`, and
+`patch/megatron/20260915-4a4de8657.patch`. Keep changes for this checkout in
+that versioned patch. The build applies its `common` and `cu13` sections in
+order to retain the Kimi and checkpoint fixes.
 
 `docker/Dockerfile.rocm` targets AMD Instinct GPUs; `GPU_ARCH` selects the variant:
 

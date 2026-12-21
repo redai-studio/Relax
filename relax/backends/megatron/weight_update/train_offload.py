@@ -41,7 +41,7 @@ logger = get_logger(__name__)
 
 
 # Host-side backup tensors may use pinned memory / async copies only where the backend
-# supports it — on Kunlunxin both segfault. Mirrors relax/utils/training/tensor_backper.py.
+# supports it — on Kunlunxin both segfault. Mirrors relax/utils/training/tensor_backuper.py.
 _PIN_MEMORY = device_utils.use_pinned_host_memory()
 _NON_BLOCKING = device_utils.use_non_blocking_copy()
 
@@ -650,8 +650,11 @@ class MegatronTrainStateOffloader:
         if self.enabled:
             # Offload can run after every rollout; discover model-owned activation caches only once.
             self._release_hooks = []
+            self._ultra_ep_balances = []
             for chunk in model or ():
                 for module in chunk.modules():
+                    if getattr(args, "moe_enable_ultraep", False) and getattr(module, "ultra_ep", None) is not None:
+                        self._ultra_ep_balances.append(module.ultra_ep)
                     release = getattr(module, "_release_transient_state", None)
                     if callable(release):
                         self._release_hooks.append(release)
@@ -663,7 +666,7 @@ class MegatronTrainStateOffloader:
         offload."""
         from torch_memory_saver import torch_memory_saver
 
-        margin = max(int(getattr(args, "train_memory_margin_bytes", 0)), 0)
+        margin = max(int(args.train_memory_margin_bytes), 0)
         try:
             torch_memory_saver.memory_margin_bytes = margin
             if margin > 0:
@@ -693,6 +696,10 @@ class MegatronTrainStateOffloader:
         """
         if self.enabled:
             self._strategy.reload()
+            # Selective offload resizes DDP storages. ExpertBalance.begin must
+            # republish both weight and main_grad addresses before the next sync.
+            for balance in self._ultra_ep_balances:
+                balance.master_ptrs_registered = False
 
     def begin_weight_sync(self, weights: dict[str, torch.Tensor], *, overlap: bool) -> torch.cuda.Event:
         """Prepare the CPU backup and retain Actor GPU weights for the
@@ -741,7 +748,7 @@ def configure_train_process_group_retention(args: Any, offloader: Any, group: An
     if requested:
         if not args.colocate or not args.offload_train:
             reason = "requires colocate and train-state offload"
-        elif getattr(args, "fully_async", False) or getattr(args, "hybrid", False):
+        elif args.fully_async or args.hybrid:
             reason = "requires the synchronous Actor lifecycle"
         elif getattr(args, "moe_megakernel_backend", None) == "mok":
             reason = "MoK is unsupported with --keep-train-process-groups"

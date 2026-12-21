@@ -92,7 +92,9 @@ def test_train_async_metrics_include_the_component_owned_tail(backend, monkeypat
     monkeypatch.setattr(inference_sync, "check_services_health", Mock(return_value=(True, False)))
     monkeypatch.setattr(inference_sync, "wait_for_previous_eval", Mock())
     monkeypatch.setattr(inference_sync, "_evaluate_rollout", Mock())
-    monkeypatch.setattr(backend, "train", Mock(side_effect=lambda *args: advance(1.0)))
+    # The real train() takes consumed_weight_version= (and may grow further
+    # kwargs); the mock only advances the clock, so it must swallow them.
+    monkeypatch.setattr(backend, "train", Mock(side_effect=lambda *args, **kwargs: advance(1.0)))
     monkeypatch.setattr(backend, "log_rollout_data", Mock())
     monkeypatch.setattr(
         backend,
@@ -144,8 +146,9 @@ def test_train_async_metrics_include_the_component_owned_tail(backend, monkeypat
     assert backend.train.call_args.args[1:4] == (worker.model, worker.optimizer, worker.opt_param_scheduler)
 
 
+@pytest.mark.parametrize("ultraep", [False, True])
 @pytest.mark.parametrize("mode", ["success", "export_error", "cleanup_error"])
-def test_colocate_cpu_export_preserves_training_state(backend, monkeypatch, mode):
+def test_colocate_cpu_export_preserves_training_state(backend, monkeypatch, mode, ultraep):
     events = []
     pool_alive = False
 
@@ -170,7 +173,7 @@ def test_colocate_cpu_export_preserves_training_state(backend, monkeypatch, mode
     getter = Mock(return_value=weights)
     updater = Mock(spec=backend.UpdateWeightFromTensor)
     updater.weights_getter = getter
-    updater.args = SimpleNamespace(offload_rollout=True)
+    updater.args = SimpleNamespace(offload_rollout=True, train_backend="megatron", qwen_ple_skip_frozen_sync=False)
     updater._hf_weight_iterator = SimpleNamespace(param_filter=WeightSyncFilter(updater.args, []))
     updater.prepare_for_recovery.side_effect = lambda *topology: backend.UpdateWeightFromTensor.prepare_for_recovery(
         updater, *topology
@@ -192,6 +195,7 @@ def test_colocate_cpu_export_preserves_training_state(backend, monkeypatch, mode
         fully_async=False,
         offload_train=True,
         enable_weights_backuper=True,
+        moe_enable_ultraep=ultraep,
         offload_rollout=True,
         distributed_timeout_minutes=1,
     )
@@ -211,15 +215,16 @@ def test_colocate_cpu_export_preserves_training_state(backend, monkeypatch, mode
     monkeypatch.setattr(backend, "destroy_process_groups", lambda: events.append("destroy"))
     monkeypatch.setattr(backend, "clear_memory", clear)
     monkeypatch.setattr(backend, "device_module", Mock())
+    teardown = ["clear", "exit"] + ([] if ultraep else ["destroy"])
     if mode != "success":
         with pytest.raises(RuntimeError, match="export failed|cleanup failed"):
             backend.MegatronTrainRayActor.recovery_update_weights_colocate(worker, ["new"], "lock", [1], [0])
-        assert events == ["enter"] + (["export"] if mode == "cleanup_error" else []) + ["clear", "exit", "destroy"]
+        assert events == ["enter"] + (["export"] if mode == "cleanup_error" else []) + teardown
         manager.onload_kv.remote.assert_not_called()
         manager.clear_num_new_engines.remote.assert_not_called()
     else:
         backend.MegatronTrainRayActor.recovery_update_weights_colocate(worker, ["new"], "lock", [1], [0])
-        assert events == ["enter", "export", "clear", "exit", "destroy"]
+        assert events == ["enter", "export"] + teardown
         manager.clear_num_new_engines.remote.assert_not_called()
     assert (worker.model, worker.optimizer, worker.opt_param_scheduler) == identities
     assert updater.weights_getter is getter
@@ -230,3 +235,29 @@ def test_colocate_cpu_export_preserves_training_state(backend, monkeypatch, mode
     worker.wake_up.assert_not_called()
     worker._train_state_offloader.reload.assert_not_called()
     backend.dist.destroy_process_group.assert_called_once_with("old_sender")
+
+
+@pytest.mark.parametrize("ultraep", [False, True])
+def test_checkpoint_preserves_ultraep_process_groups(backend, monkeypatch, ultraep):
+    worker = _actor(
+        backend,
+        debug_rollout_only=False,
+        offload_train=True,
+        moe_enable_ultraep=ultraep,
+        async_save=False,
+        save_lora_only=False,
+        save_hf=None,
+    )
+    worker.role = "actor"
+    worker._per_step_rollout = True
+    worker._flush_resident_sft_parameters = Mock()
+    worker._is_standard_dpo = Mock(return_value=False)
+    worker.model, worker.optimizer, worker.opt_param_scheduler = object(), object(), object()
+    for name in ("reload_process_groups", "save", "rotate_ckpt", "destroy_process_groups"):
+        monkeypatch.setattr(backend, name, Mock())
+
+    backend.MegatronTrainRayActor.save_model.__wrapped__(worker, 7)
+
+    backend.reload_process_groups.assert_called_once_with()
+    backend.save.assert_called_once()
+    assert backend.destroy_process_groups.call_count == (0 if ultraep else 1)

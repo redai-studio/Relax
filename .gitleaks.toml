@@ -4,6 +4,19 @@ title = "Custom Gitleaks Configuration for Relax"
 [extend]
 useDefault = true
 
+# QSA compares public GBSA tiling enum identifiers; these are not API keys.
+# Keep the built-in detector and suppress only this value grammar in this patch.
+[[rules]]
+id = "generic-api-key"
+  [[rules.allowlists]]
+  description = "Public GBSA tiling constants in the QSA dependency patch"
+  condition = "AND"
+  paths = ['''^docker/npu_patch/fsdp_turbo/fused_ops/QSA\.patch$''']
+  regexTarget = "secret"
+  regexes = [
+    '''^GBSA_(?:FP16|BF16)_TND_(?:TND|PA_BBND)_(?:HALFSM_)?(?:NOMASK_)?TILING(?:_RESIDUAL)?(?:_LSE_OUT)?$''',
+  ]
+
 # Custom rule: Internal domain - xiaohongshu.com
 [[rules]]
 id = "internal-domain-xiaohongshu"
@@ -19,6 +32,13 @@ id = "internal-path-mnt"
 description = "Detects references to internal mount path /mnt/"
 regex = '''(?i)/mnt/[^\s'"]+'''
 tags = ["internal", "path"]
+
+# Match explicit image tags and dated tags used on their own or in filenames.
+[[rules]]
+id = "internal-qs-image"
+description = "Detects internal QS image tags"
+regex = '''(?i)(?::(?:ascend-)?qs-[a-z0-9_]|\bqs-[0-9]{8})[a-z0-9_.-]*'''
+tags = ["internal", "image"]
 
 # Custom rule: Platform injected environment variables - QS_ prefix
 [[rules]]
@@ -103,8 +123,6 @@ tags = ["internal", "ip", "private"]
   ]
 
 # Blackwell-series and H100 model names use memory + architecture profiles.
-# For reviewed compatibility keys, synthetic fixtures or upstream references, use
-# an inline gitleaks:allow comment with the reason nearby (suppresses the whole line).
 [[rules]]
 id = "nvidia-gpu-model"
 description = "Use GPU memory and architecture instead of Blackwell-series and H100 model names"

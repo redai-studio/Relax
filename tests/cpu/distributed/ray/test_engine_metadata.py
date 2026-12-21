@@ -78,7 +78,7 @@ def zero_wait_get(monkeypatch):
 
 def make_manager(engines, refs):
     group = rollout.EngineGroup(
-        args=SimpleNamespace(num_gpus_per_node=8),
+        args=SimpleNamespace(num_gpus_per_node=8, rollout_engine_class_path=None),
         pg=None,
         all_engines=engines,
         num_gpus_per_engine=1,
@@ -96,6 +96,8 @@ def make_manager(engines, refs):
         rollout_external=False,
         use_fault_tolerance=False,
         scale_weight_sync_precheck=True,
+        rollout_engine_class_path=None,
+        train_backend="megatron",
     )
     return manager, group
 
@@ -546,6 +548,7 @@ def test_start_engines_records_original_refs_and_preserves_live_slots(monkeypatc
         debug_train_only=False,
         rollout_external=mode == "initial_external",
         hf_checkpoint="/test/model",
+        rollout_engine_class_path=None,
     )
     first_ref, second_ref = InitResult(pending=True), InitResult(pending=True)
 
@@ -618,6 +621,7 @@ def test_start_engines_preserves_submitted_record_on_later_synchronous_failure(m
         debug_train_only=False,
         rollout_external=True,
         hf_checkpoint="/test/model",
+        rollout_engine_class_path=None,
     )
     group.pg = (object(), list(range(8)), list(range(8)))
     first_ref = InitResult(pending=True)
@@ -741,7 +745,12 @@ def test_native_finalizer_keeps_existing_init_record_identity():
 def prepare_sglang_init(monkeypatch, *, external=False, node_rank=0):
     from relax.backends.sglang import sglang_engine
 
-    args = SimpleNamespace(sglang_router_ip="127.0.0.1", sglang_router_port=3000, rollout_external=external)
+    args = SimpleNamespace(
+        sglang_router_ip="127.0.0.1",
+        sglang_router_port=3000,
+        rollout_external=external,
+        train_backend="megatron",
+    )
     engine = sglang_engine.SGLangEngine(args, rank=node_rank)
     events = []
 

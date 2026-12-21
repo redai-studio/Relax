@@ -37,7 +37,12 @@ from relax.utils.logging_utils import get_logger
 
 ROOT = Path(__file__).resolve().parents[3]
 ROLES = SimpleNamespace(
-    actor="actor", actor_fwd="actor_fwd", reference="reference", rollout="rollout", critic="critic"
+    actor="actor",
+    actor_fwd="actor_fwd",
+    reference="reference",
+    rollout="rollout",
+    critic="critic",
+    advantages="advantages",
 )
 
 
@@ -251,5 +256,8 @@ def config(**kwargs):
         fully_async=True,
         hybrid=False,
         loss_type=None,
+        autoscaler_config=None,
+        enable_affinity=True,
+        train_backend="megatron",
     )
     return Namespace(**{**values, **kwargs})

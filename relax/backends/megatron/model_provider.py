@@ -26,6 +26,8 @@ from megatron.core.transformer.multi_token_prediction import MultiTokenPredictio
 from megatron.core.transformer.spec_utils import import_module
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.arguments import core_transformer_config_from_args
+from megatron.training.global_vars import set_args
+from transformers import PretrainedConfig
 
 from relax.models.common.lora import resolve_lora_targets
 from relax.utils.device import is_npu_available, make_current_torch_device
@@ -36,6 +38,7 @@ from relax.utils.megatron_peft_utils import (
     build_lora_peft,
     count_adapter_parameters,
     exclude_frozen_lora_target_modules,
+    fix_shared_expert_lora_overlap,
     inherit_lora_tp_grad_sync,
     install_gdn_gate_mask_hooks,
     is_lora_adapter_mode,
@@ -74,6 +77,38 @@ def configure_gdn_a_log_fp32(model: torch.nn.Module) -> None:
         mark_keep_in_fp32(module.A_log)
 
 
+def configure_model_fp32(model: torch.nn.Module) -> None:
+    """Make Bridge precision declarations visible to MCore's Float16Module."""
+    try:
+        from megatron.core.transformer.module import mark_keep_in_fp32
+    except ImportError:
+        # Older MCore builds still use the HF loader's expert-bias restoration.
+        # Remove this fallback once all supported Float16Module wrappers honor FP32 marks.
+        return
+
+    for module in model.modules():
+        parameter_names = vars(module).get("_keep_in_float32_parameter_names", ())
+        if not isinstance(parameter_names, (list, tuple)):
+            raise TypeError("_keep_in_float32_parameter_names must be a list or tuple")
+        for name in parameter_names:
+            parameter = getattr(module, name, None)
+            if not isinstance(parameter, torch.nn.Parameter):
+                raise TypeError(f"{type(module).__name__}.{name} must be a Parameter to remain in FP32")
+            parameter.data = parameter.data.float()
+            mark_keep_in_fp32(parameter)
+
+        keep_router_buffers = getattr(module, "_maintain_float32_expert_bias", None)
+        if callable(keep_router_buffers):
+            keep_router_buffers()
+            # Core creates these buffers on the current device, so the mark
+            # survives get_model's device placement before Float16Module.
+            for name in ("expert_bias", "qb_bin_bounds"):
+                buffer = getattr(module, name, None)
+                if buffer is None:
+                    continue
+                mark_keep_in_fp32(buffer)
+
+
 def configure_mtp_detach_paths(args: argparse.Namespace, model: torch.nn.Module) -> None:
     """Propagate MTP detach-path settings to every Megatron model config."""
     detach_paths = frozenset(args.mtp_detach_paths)
@@ -109,21 +144,62 @@ def _initialize_model_provider(args: argparse.Namespace) -> Any:
         ensure_backend(args)
 
     provider = None
-    if not getattr(args, "custom_model_provider_path", None) and args.megatron_to_hf_mode == "bridge":
+    if not args.custom_model_provider_path and args.megatron_to_hf_mode == "bridge":
         from megatron.bridge import AutoBridge
 
+        from relax.models import _MINIMAX_IMPORT_ERROR
+
         bridge = AutoBridge.from_hf_pretrained(args.hf_checkpoint, trust_remote_code=True)
+        if _MINIMAX_IMPORT_ERROR is not None and bridge.hf_pretrained.config.model_type == "minimax_m3_vl":
+            raise ImportError("Failed to register the Relax MiniMax Bridge.") from _MINIMAX_IMPORT_ERROR
         provider = bridge.to_megatron_provider(load_weights=False)
+    elif Envs.RELAX_QWEN38_CP_QUAD_ZIGZAG and args.context_parallel_size > 1:
+        raise ValueError("Quad zigzag requires the Qwen Bridge provider without --custom-model-provider-path")
     # Resolve once, after provider selection and before model/data setup. A VL
     # checkpoint can produce a text-only provider despite its processor files.
-    args.is_vl_model = resolve_is_vl_model(provider, getattr(args, "hf_checkpoint", None))
+    args.is_vl_model = resolve_is_vl_model(provider, args.hf_checkpoint)
     args.multimodal_input_packer_path = getattr(provider, "relax_multimodal_input_packer_path", None)
     args.first_stage_only_mm_fields = getattr(provider, "relax_first_stage_only_mm_fields", ())
     return provider
 
 
 def _is_qwen38_provider(provider: Any) -> bool:
-    return bool(getattr(provider, "qsa_indexer_n_heads", None) and getattr(provider, "ple_layer_ids", None))
+    return bool(
+        getattr(provider, "qsa_indexer_n_heads", None) and getattr(provider, "mhc_variant", None) == "gated_residual"
+    )
+
+
+def _configure_dsv4_pipeline_layout(provider: Any, *, split_decoder: bool) -> None:
+    from megatron.bridge.models.deepseek.deepseek_v4_bridge import set_deepseek_v4_pipeline_model_parallel_layout
+
+    logical_layout = provider.pipeline_model_parallel_layout
+    if not split_decoder or logical_layout is None:
+        set_deepseek_v4_pipeline_model_parallel_layout(provider)
+        return
+
+    from megatron.core.transformer.enums import LayerType
+    from megatron.core.transformer.pipeline_parallel_layer_layout import PipelineParallelLayerLayout
+
+    pp_size = provider.pipeline_model_parallel_size
+    if isinstance(logical_layout, str):
+        logical_layout = PipelineParallelLayerLayout.from_str(logical_layout, pp_size)
+    elif isinstance(logical_layout, list):
+        logical_layout = PipelineParallelLayerLayout(logical_layout, pp_size)
+    vp_size = logical_layout.virtual_pipeline_model_parallel_size
+    if provider.virtual_pipeline_model_parallel_size not in (None, vp_size):
+        raise ValueError("DeepSeek-V4 pipeline layout conflicts with the virtual pipeline parallel size")
+    if vp_size > 1:
+        provider.virtual_pipeline_model_parallel_size = vp_size
+
+    stages = [logical_layout.layout[pp][vp] for vp in range(vp_size) for pp in range(pp_size)]
+    set_deepseek_v4_pipeline_model_parallel_layout(
+        provider, logical_layers_per_stage=[stage.count(LayerType.decoder) for stage in stages]
+    )
+    # Keep the caller's placement of embedding, MTP, and loss. Only the
+    # decoder entries expand into one physical attention and one MoE layer.
+    provider.pipeline_model_parallel_layout = [
+        [layer for entry in stage for layer in (entry,) * (2 if entry == LayerType.decoder else 1)] for stage in stages
+    ]
 
 
 def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -> Any:
@@ -131,6 +207,19 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
     if provider is None:
         provider = _initialize_model_provider(args)
     is_kimi_k3 = hasattr(provider, "kimi_kda_layers")
+    is_dsv4 = getattr(provider, "experimental_attention_variant", None) == "dsv4_hybrid"
+    is_split_dsv4 = is_dsv4 and bool(getattr(provider, "hybrid_layer_pattern", None))
+    is_glm53_flash = type(provider).__name__ == "GLM53FlashModelProvider"
+    if is_split_dsv4 and args.num_layers is not None:
+        from megatron.core.models.hybrid.hybrid_layer_allocation import get_hybrid_total_layer_count
+
+        # Rollout replay expects one column per attention/MoE pair in the decoder.
+        logical_layers = get_hybrid_total_layer_count(provider.hybrid_layer_pattern) // 2
+        if args.num_layers != logical_layers:
+            raise ValueError(
+                f"DeepSeek-V4 --num-layers={args.num_layers} conflicts with {logical_layers} logical decoder layers "
+                "in the checkpoint. Use the checkpoint's logical layer count for routing replay."
+            )
     architecture_keys = getattr(provider, "relax_architecture_keys", ())
     if is_kimi_k3:
         from relax.models.kimi_k3.configuration import ARCHITECTURE_KEYS, configure_runtime
@@ -142,6 +231,10 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
         "attention_backend",
         "tensor_model_parallel_size",
         "sequence_parallel",
+        "tp_comm_overlap",
+        "tp_comm_overlap_ag",
+        "tp_comm_overlap_rs",
+        "tp_comm_overlap_cfg",
         "pipeline_model_parallel_size",
         "virtual_pipeline_model_parallel_size",
         # Let a launch script pass an explicit --pipeline-model-parallel-layout
@@ -191,6 +284,8 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
         "_relax_qwen35_optimized",
         "moe_aux_loss_coeff",
         "moe_token_dispatcher_type",
+        "moe_enable_ultraep",
+        "moe_num_redundant_experts_per_rank",
         "moe_megakernel_backend",
         "moe_megakernel_backend_config",
         "moe_shared_expert_overlap",
@@ -208,6 +303,7 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
         "vision_dp_when_tp",
         "vision_dp_when_cp",
         "calculate_per_token_loss",
+        "deterministic_mode",
         "cross_entropy_loss_fusion",
         "cross_entropy_fusion_impl",
         "mtp_num_layers",
@@ -257,8 +353,14 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
         if attr in args_dict and attr in bridge_keys:
             if attr in architecture_keys:
                 continue
+            # Both providers split each logical HF block into physical layers.
+            # The CLI and rollout still use the logical count and MoE frequency.
+            if (is_glm53_flash or is_split_dsv4) and attr in {"num_layers", "moe_layer_freq"}:
+                continue
             old_val = getattr(provider, attr)
             new_val = args_dict[attr]
+            if attr == "linear_cp_mode" and new_val is None:
+                continue
             if attr == "cp_comm_type" and isinstance(new_val, list) and len(new_val) == 1:
                 new_val = new_val[0]
             if getattr(args, "dynamic_context_parallel", False):
@@ -289,7 +391,7 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
     # CLI predates that Bridge rename and exposes ``vision_dp_when_tp``.
     # Without this compatibility mapping the parsed flag is silently
     # ignored, so every CP rank repeats the full vision forward.
-    if getattr(args, "vision_dp_when_tp", False) and hasattr(provider, "vision_dp_when_cp"):
+    if args.vision_dp_when_tp and hasattr(provider, "vision_dp_when_cp"):
         if not provider.vision_dp_when_cp:
             logger.info("Mapping --vision-dp-when-tp to provider.vision_dp_when_cp for Qwen3.5-VL vision sharding.")
         provider.vision_dp_when_cp = True
@@ -339,16 +441,12 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
     # DSv4's hash-routed MoE layers must share a stage with the embedding, so mcore
     # requires an explicit pipeline_model_parallel_layout when PP > 1. The bridge
     # auto-installs one in apply_overrides_and_finalize(), which we bypass.
-    if (
-        getattr(provider, "experimental_attention_variant", None) == "dsv4_hybrid"
+    if is_split_dsv4 or (
+        is_dsv4
         and (getattr(provider, "pipeline_model_parallel_size", 1) or 1) > 1
         and getattr(provider, "pipeline_model_parallel_layout", None) is None
     ):
-        from megatron.bridge.models.deepseek.deepseek_v4_bridge import (
-            set_deepseek_v4_pipeline_model_parallel_layout,
-        )
-
-        set_deepseek_v4_pipeline_model_parallel_layout(provider)
+        _configure_dsv4_pipeline_layout(provider, split_decoder=is_split_dsv4)
         logger.info(f"Set provider.pipeline_model_parallel_layout: {provider.pipeline_model_parallel_layout}")
 
         # mcore rejects a layout that coexists with num_layers_in_first/last_pipeline_stage
@@ -391,18 +489,55 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
             )
             provider.apply_dsa_kernel_fusion = want_fusion
 
-    _validate_linear_cp_mode(args, provider)
+    if is_glm53_flash:
+        from relax.models.glm53_flash import configure_runtime as configure_flash_runtime
+
+        configure_flash_runtime(provider, args)
+        if Envs.RELAX_GLM53_DSA_SELECTION_REUSE and (args.loss_type != "sft" or not is_lora_enabled(args)):
+            raise ValueError("GLM Flash DSA selection reuse requires LoRA SFT")
+
+    if getattr(args, "disable_qwen_ple", False) and _is_qwen38_provider(provider):
+        provider.ple_layer_ids = []
+
     provider.finalize()
+    _validate_linear_cp_mode(args, provider)
+    if is_glm53_flash:
+        # MCore records the source architecture in checkpoint args. Bridge
+        # owns the physical layout, so the CLI never sees this pattern.
+        args.hybrid_layer_pattern = provider.hybrid_layer_pattern
+
+    # MindSpeed-Bridge activates itself lazily from the AutoBridge factory above and
+    # publishes its own feature-argument Namespace through
+    # ``megatron.training.global_vars.set_args``, which hides the training Namespace
+    # from every Megatron ``get_args()`` caller (e.g. ``get_model`` reading
+    # ``create_all_gather_group``). Re-publish our Namespace now that Bridge is done
+    # with the provider; Bridge features keep their own view through
+    # ``megatron_adaptor.utils.args_utils.get_full_args``.
+    set_args(args)
 
     # Pickle provider for offline inspection / reproducibility (only on rank 0)
     if not dist.is_initialized() or dist.get_rank(group=dist.group.WORLD) == 0:
         save_path = args.save or "/tmp/relax"
         _dump_provider_config(provider, save_path)
 
+    if Envs.RELAX_QWEN38_CP_QUAD_ZIGZAG and provider.context_parallel_size > 1:
+        if Envs.RELAX_QWEN38_PLE_SHARDED and getattr(provider, "ple_layer_ids", None):
+            raise ValueError("RELAX_QWEN38_CP_QUAD_ZIGZAG is incompatible with RELAX_QWEN38_PLE_SHARDED for CP > 1")
+        if (
+            not _is_qwen38_provider(provider)
+            or getattr(args, "qkv_format", "thd") != "thd"
+            or args.allgather_cp
+            or getattr(args, "dynamic_context_parallel", False)
+        ):
+            raise ValueError("Quad zigzag requires a Qwen packed THD provider with static per-document CP")
     if _is_qwen38_provider(provider) and provider.context_parallel_size > 1:
         from relax.models.qwen3_8.gdn_cp import install as install_gdn_cp
 
         install_gdn_cp()
+        if Envs.RELAX_QWEN38_CP_QUAD_ZIGZAG:
+            from relax.models.qwen3_8.quad_zigzag import install as install_quad_zigzag
+
+            install_quad_zigzag(ple_enabled=bool(provider.ple_layer_ids))
     return provider
 
 
@@ -419,10 +554,11 @@ def _configure_bridge_model(
         from relax.models.qwen3_8.precision import configure_fp8
 
         configure_fp8(model, args)
-        if Envs.RELAX_QWEN38_PLE_COMPACT_GRAD:
+        if Envs.RELAX_QWEN38_PLE_COMPACT_GRAD and provider.ple_layer_ids:
             from relax.models.qwen3_8.ops.ple_row_grad import configure as configure_ple_row_grad
 
             configure_ple_row_grad(model, args)
+    configure_model_fp32(model)
     configure_gdn_a_log_fp32(model)
     configure_mtp_detach_paths(args, model)
     install_critic_value_head_in_provider(model, role, post_process, stash_lm_head=True)
@@ -463,10 +599,17 @@ def _make_json_safe(value: Any, seen: set[int] | None = None) -> Any:
 def _dump_provider_config(provider: Any, save_path: str) -> None:
     os.makedirs(save_path, exist_ok=True)
 
+    # Best effort: this dump is a debugging artifact, never a training input. The NPU
+    # Bridge runtime replaces provider classes it re-exports into ``megatron.bridge``,
+    # so pickling can fail on class identity ("it's not the same object as ..."); the
+    # JSON snapshot below still carries the full config.
     pkl_path = os.path.join(save_path, "transformer_config.pkl")
-    with open(pkl_path, "wb") as f:
-        pickle.dump(provider, f)
-    logger.info(f"Provider config saved to {pkl_path}")
+    try:
+        with open(pkl_path, "wb") as f:
+            pickle.dump(provider, f)
+        logger.info(f"Provider config saved to {pkl_path}")
+    except Exception as e:
+        logger.warning(f"Skipped provider pickle dump to {pkl_path}: {type(e).__name__}: {e}")
 
     json_path = os.path.join(save_path, "transformer_config.json")
     with open(json_path, "w") as f:
@@ -696,6 +839,7 @@ def get_model_provider_func(
 
     if args.megatron_to_hf_mode == "bridge":
         provider = _configure_bridge_provider(args, provider)
+        is_glm53_flash = type(provider).__name__ == "GLM53FlashModelProvider"
         original_provide = provider.provide
 
         def provide_with_cp_probe(*p_args, **p_kwargs):
@@ -716,6 +860,18 @@ def get_model_provider_func(
 
         if is_lora_enabled(args):
             provide_with_cp_probe = wrap_model_provider_with_lora(provide_with_cp_probe, args)
+
+        if is_glm53_flash and Envs.RELAX_GLM53_DSA_SELECTION_REUSE:
+            from relax.models.glm53_flash import configure_dsa_selection_reuse
+
+            provide_with_lora = provide_with_cp_probe
+
+            def provide_with_selection_reuse(*p_args, **p_kwargs):
+                model = provide_with_lora(*p_args, **p_kwargs)
+                configure_dsa_selection_reuse(model)
+                return model
+
+            return provide_with_selection_reuse
 
         return provide_with_cp_probe
 
@@ -906,9 +1062,14 @@ def wrap_model_provider_with_lora(original_provider, args):
                     model, list(peft.target_modules), args.freeze_params_name_list
                 )
             model = peft(model, training=True)
+            fix_shared_expert_lora_overlap(model)
             inherit_lora_tp_grad_sync(model)
             ensure_sequence_classification_head_trainable(model, args, "actor", post_process)
-            gdn_gate_masked = install_gdn_gate_mask_hooks(model) if is_lora_adapter_mode(args) else 0
+            mask_gdn_gates = (
+                is_lora_adapter_mode(args)
+                and PretrainedConfig.get_config_dict(args.hf_checkpoint)[0]["model_type"] != "qwen4_moe"
+            )
+            gdn_gate_masked = install_gdn_gate_mask_hooks(model) if mask_gdn_gates else 0
             adapter_names = [n for n, _ in model.named_parameters() if is_lora_adapter_param(n)]
             by_role = summarize_lora_modules(adapter_names)
             vision_wrapped = _global_vision_lora_count(by_role.get("vision", 0), args)
@@ -963,10 +1124,12 @@ def get_bridge_distributed_model(
 ) -> list[torch.nn.Module]:
     if args.megatron_to_hf_mode != "bridge":
         raise ValueError("Megatron-FSDP is only supported with --megatron-to-hf-mode bridge")
-    if getattr(args, "custom_model_provider_path", None):
+    if args.custom_model_provider_path:
         raise ValueError("Megatron-FSDP does not support --custom-model-provider-path; use the Bridge provider")
     if is_lora_enabled(args):
         raise ValueError("Megatron-FSDP does not support Relax LoRA yet; use ordinary Megatron DDP for LoRA training")
+    if getattr(args, "megatron_fsdp_version", 1) != 1:
+        raise ValueError("Relax supports Megatron-FSDP v1. Use --megatron-fsdp-version 1.")
 
     provider = _configure_bridge_provider(args)
     if not hasattr(provider, "provide_distributed_model"):
@@ -1001,9 +1164,9 @@ def get_bridge_distributed_model(
     ddp_config = get_megatron_ddp_config(args) if wrap_with_ddp else None
     if (
         ddp_config is not None
-        and getattr(args, "loss_type", None) == "sft"
+        and args.loss_type == "sft"
         and args.sft_chunked_logits
-        and getattr(args, "recompute_loss_function", False)
+        and args.recompute_loss_function
         and (
             ddp_config.overlap_grad_reduce
             # MegatronFSDP forces overlap on when gradients are sharded.

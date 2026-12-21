@@ -302,6 +302,7 @@ class _Harness:
             agentic_runtime_groups=None,
             agentic_native_replay_dir=None,
             agentic_program_admission=False,
+            custom_reward_post_process_path=None,
         )
         self.sink = _Sink(self)
         self.manager = SimpleNamespace(training_weight_updating=False)
@@ -371,7 +372,7 @@ class _Harness:
         self.group_tasks.append(task)
         self.pipeline._active_group_tasks.append(task)
 
-    async def generate(self, *, rollout_id):
+    async def generate(self, *, rollout_id, **_):
         self.generate_ids.append(rollout_id)
         context = StepContext(rollout_id, final_backfill=rollout_id >= self.args.num_rollout)
         self.contexts.append(context)

@@ -55,7 +55,7 @@ def capture():
 
 def item(media_hash=12, start=0):
     return SimpleNamespace(
-        hash=media_hash,
+        cache_key=media_hash.to_bytes(32, "big"),
         modality=SimpleNamespace(name="IMAGE"),
         image_grid_thw=torch.tensor([[1, 4, 4]]),
         offsets=[(start, start + 3)],
@@ -217,7 +217,7 @@ async def test_builtin_mm_generation_transfers_only_delivered_response_leases(ca
             raise httpx.ReadError("response lost after capture completes")
         return httpx.Response(200, json={"meta_info": {META_FIELD: entries}})
 
-    args = SimpleNamespace(fully_async=True)
+    args = SimpleNamespace(fully_async=True, train_backend="megatron")
     async with httpx.AsyncClient(transport=httpx.MockTransport(worker)) as client:
         monkeypatch.setattr(http_utils, "_http_client", client)
         monkeypatch.setattr(http_utils, "_distributed_post_enabled", False)
@@ -249,7 +249,7 @@ async def test_agentic_mm_response_lease_follows_wire_request(capture, monkeypat
     monkeypatch.setattr(agentic, "replay_data_manager", manager)
     monkeypatch.setattr(sglang, "replay_data_manager", manager)
     monkeypatch.setenv("RELAX_REPLAY_REFERENCES", "1")
-    adapter = _backend_adapter(lifecycle_enabled=False)
+    adapter = _backend_adapter()
     adapter._args.use_rollout_mm_embedding_replay = True
     adapter._args.use_rollout_routing_replay = r3
     expected = torch.ones(4, 2560, dtype=torch.bfloat16)
@@ -411,10 +411,9 @@ def test_mm_sglang_hooks_wait_for_all_references_and_emit_once(monkeypatch, capt
     capturer_module.RoutedExpertsCapturer = type("Capturer", (), {"on_forward_end": lambda self: None})
     schedule = modules["sglang.srt.managers.mm_schedule"]
     for name in (
-        "_batch_encode_per_image_misses",
+        "_slice_item_chunk",
         "_get_precomputed_embedding",
         "_get_chunked_embedding_full",
-        "_get_chunked_embedding_by_item",
         "get_embedding_chunk",
     ):
         setattr(schedule, name, lambda *args, **kwargs: None)
@@ -600,7 +599,7 @@ def test_mm_video_frame_spans_and_repeated_images_keep_media_occurrences(capture
     image = item()
     image.offsets = [(0, 3), (20, 23)]
     video = SimpleNamespace(
-        hash=25,
+        cache_key=(25).to_bytes(32, "big"),
         modality=SimpleNamespace(name="VIDEO"),
         video_grid_thw=torch.tensor([[2, 4, 4]]),
         offsets=[(8, 11), (14, 17)],

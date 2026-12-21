@@ -75,7 +75,11 @@ def api(monkeypatch, patched_source):
     install("megatron.core", mpu=parallel, parallel_state=parallel, DistributedDataParallel=torch.nn.Module)
     install("megatron.core.fp8_utils", FP8_TENSOR_CLASS=(), HAVE_TE_FP8_TENSOR_CLASS=False)
     install("megatron.core.transformer.module", MegatronModule=torch.nn.Module, Float16Module=torch.nn.Module)
-    install("megatron.core.transformer.transformer_config", TransformerConfig=placeholder("TransformerConfig"))
+    install(
+        "megatron.core.transformer.transformer_config",
+        TransformerConfig=placeholder("TransformerConfig"),
+        MLATransformerConfig=placeholder("MLATransformerConfig"),
+    )
     install(
         "megatron.core.utils",
         get_pg_rank=lambda group: 0 if group is None else group.rank(),
@@ -103,16 +107,25 @@ def api(monkeypatch, patched_source):
         **{name: placeholder(name) for name in ("AdapterWeight", "AdapterWeightConversionTask", "MegatronPeftBridge")},
     )
     install("megatron.bridge.models.conversion.quant_bridge", MegatronQuantizationBridge=placeholder("QuantBridge"))
-    install("megatron.bridge.models.conversion.transformers_compat", rope_theta_from_hf=lambda config: None)
+    install(
+        "megatron.bridge.models.conversion.transformers_compat",
+        rope_theta_from_hf=lambda config: None,
+        partial_rotary_factor_from_hf=lambda config: None,
+    )
     install("megatron.bridge.models.decorators.dispatch", dispatch=lambda function: function)
     install("megatron.bridge.models.gpt.model_config", BridgeGPTModelConfig=placeholder("BridgeGPTModelConfig"))
     install("megatron.bridge.models.model_provider", ModelProviderMixin=placeholder("ModelProviderMixin"))
     install("megatron.bridge.models.transformer_config", TransformerConfig=placeholder("BridgeTransformerConfig"))
     install("megatron.bridge.utils", fusions=SimpleNamespace())
     install("megatron.bridge.utils.activation_map", ACTIVATION_FUNC_MAP={})
+    install("megatron.bridge.models.hf_pretrained.causal_lm", PreTrainedCausalLM=placeholder("PreTrainedCausalLM"))
     state = load("bridge/models/hf_pretrained/state.py")
     utils = load("bridge/models/conversion/utils.py")
     load("bridge/models/conversion/quantization_utils.py")
+    # These modules are available with the CUDA image's newer Bridge pin.
+    for relative in ("bridge/models/conversion/gtp.py", "bridge/models/conversion/fp8_export.py"):
+        if (patched_source / relative).is_file():
+            load(relative)
     mapping = load("bridge/models/conversion/param_mapping.py")
     load("bridge/models/conversion/quant_mapping.py")
     load("bridge/models/conversion/mapping_registry.py")
@@ -153,6 +166,18 @@ def api(monkeypatch, patched_source):
     install("megatron.bridge.models.qwen_vl.qwen35_vl_provider", Qwen35VLMoEModelProvider=placeholder("VLProvider"))
     qwen_vl = load("bridge/models/qwen/qwen4_exp_vl_bridge.py")
     return SimpleNamespace(state=state, mapping=mapping, bridge=bridge, qwen=qwen, qwen_vl=qwen_vl, parallel=parallel)
+
+
+@pytest.fixture(scope="module")
+def qwen38_text_config(patched_source):
+    # Load the real Transformers config before the Bridge fixture isolates model construction.
+    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
+
+    return Qwen4ExpTextConfig(num_hidden_layers=2, layer_types=["linear_attention", "full_attention"])
+
+
+def test_qwen38_bridge_preserves_sparse_attention_from_hf(qwen38_text_config, api):
+    assert api.qwen.linear_attention_pattern_from_hf(qwen38_text_config) == [1, 0]
 
 
 def _bridge(api):

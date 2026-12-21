@@ -33,6 +33,70 @@ def _qwen38_indexer_pairs(length: int, budget: int, ratio: int) -> int:
     return 0 if length <= cutoff else floor_sum(length) - floor_sum(cutoff)
 
 
+def _qwen38_ple_probes(layer: int, name: str, backend: str | None) -> tuple[str, ...]:
+    """One backend's spellings of a PLE parameter for freeze auditing.
+
+    Freeze regexes are written against the parameter names of the backend that
+    applies them: Megatron/bridge matches
+    ``decoder.layers.*.per_layer_embedding.*`` (raw and
+    ``language_model``-prefixed), HF/fsdp_turbo matches
+    ``model.language_model.layers.*.ple.*`` with a nested ``ple_embedding`` for
+    the n-gram lookup table. A regex from one backend never matches the other's
+    names, so auditing both spellings at once would certify freezes that never
+    take effect; an unknown backend cannot certify anything, so the estimator
+    refuses rather than score frozen weights as trainable.
+    """
+    if backend in ("fsdp", "fsdp_turbo"):
+        return (f"model.language_model.layers.{layer}.ple.{name}",)
+    if backend == "megatron":
+        return (
+            f"decoder.layers.{layer}.per_layer_embedding.{name}",
+            f"language_model.decoder.layers.{layer}.per_layer_embedding.{name}",
+        )
+    return ()
+
+
+def _qwen38_vision_probes(depth: int, backend: str | None) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """One backend's real vision parameter names, as (tower, projection).
+
+    Used to detect whether freeze regexes touch the vision tree at all:
+    fsdp/fsdp_turbo patterns are written against ``model.visual.*`` (the
+    transformers Qwen3-VL modules), Megatron patterns against
+    ``vision_model.*`` (the spelling its freeze loop sees and the Qwen3.5
+    weight conversion maps to the HF names). A regex from one backend never
+    matches the other's names. Whole-scope freezes are NOT certified from these
+    probes — regex semantics such as negative lookaheads cannot be
+    reconstructed — so only the resolved post-freeze parameter state or the
+    explicit Megatron freeze flags can certify a frozen scope. The tower probes
+    cover every block for sensitivity.
+    """
+    if backend in ("fsdp", "fsdp_turbo"):
+        tower = tuple(
+            f"model.visual.blocks.{block}.{leaf}"
+            for block in range(depth)
+            for leaf in ("attn.qkv.weight", "mlp.linear_fc1.weight")
+        )
+        projection = (
+            "model.visual.patch_embed.proj.weight",
+            "model.visual.merger.linear_fc1.weight",
+            "model.visual.merger.linear_fc2.weight",
+        )
+    elif backend == "megatron":
+        tower = tuple(
+            f"vision_model.decoder.layers.{block}.{leaf}"
+            for block in range(depth)
+            for leaf in ("self_attention.linear_qkv.weight", "mlp.linear_fc1.weight")
+        )
+        projection = (
+            "vision_model.patch_embed.proj.weight",
+            "vision_model.merger.linear_fc1.weight",
+            "vision_model.merger.linear_fc2.weight",
+        )
+    else:
+        return (), ()
+    return tower, projection
+
+
 def _estimate_qwen38_flops(
     config: Any, tokens_sum: int, batch_seqlens: list[int], delta_time: float, **kwargs: Any
 ) -> float:
@@ -40,7 +104,7 @@ def _estimate_qwen38_flops(
 
     Includes language fwd/bwd, frozen auxiliary forwards and PLE conv input
     gradients. PLE projections/norms/conv may be all frozen or all trainable.
-    Vision and its projection may be jointly frozen or jointly trainable. GDN
+    The vision tower and its projection can be frozen independently. GDN
     recurrence uses the conventional 22-FLOP approximation. Excludes
     recomputation, padding, communication, duplicated CP work and small
     elementwise/top-k operations. Document boundaries remain independent. MTP
@@ -72,29 +136,111 @@ def _estimate_qwen38_flops(
         "norm_conv.weight",
         "conv1d.weight",
     )
-    frozen_ple = [
-        any(re.search(pattern, f"per_layer_embedding.{name}") for pattern in patterns) for name in ple_parameters
-    ]
+    backend = kwargs.get("train_backend")
+    resolved_ple_freeze = kwargs.get("resolved_ple_freeze")
+    resolved_vision_freeze = kwargs.get("resolved_vision_freeze")
+    if patterns and backend is None and (resolved_ple_freeze is None or resolved_vision_freeze is None):
+        # The regex certification below needs the backend's parameter
+        # spellings: with no backend the probes match nothing and every
+        # frozen weight would be silently scored as trainable, inflating MFU.
+        # Resolved freeze states certify their scope directly and need no
+        # backend.
+        logger.warning(
+            "Qwen3.8 MFU cannot audit freeze regexes without the training backend's parameter "
+            "spellings; pass train_backend or the resolved freeze states."
+        )
+        return 0.0
+    if resolved_ple_freeze is not None:
+        # Post-build parameter state, authoritative: without VP the build
+        # force-freezes the n-gram lookup table, which the freeze regexes do
+        # not describe. Each bucket is fully frozen (True), fully trainable
+        # (False), or partially frozen (None); whole-bucket scoring cannot
+        # price a partial freeze, so refuse instead of over-counting the
+        # frozen weights' backward work.
+        if resolved_ple_freeze[0] is None or resolved_ple_freeze[1] is None:
+            logger.warning(
+                "Qwen3.8 MFU cannot score partially frozen PLE buckets (lookup=%s, projections=%s); "
+                "refusing the estimate." % (resolved_ple_freeze[0], resolved_ple_freeze[1])
+            )
+            return 0.0
+        frozen_ple = [bool(resolved_ple_freeze[0])] + [bool(resolved_ple_freeze[1])] * (len(ple_parameters) - 1)
+    else:
+        frozen_ple = [
+            any(re.search(pattern, probe) for pattern in patterns for probe in _qwen38_ple_probes(0, name, backend))
+            for name in ple_parameters
+        ]
     train_ple_branch = not any(frozen_ple[1:])
     images = kwargs.get("images_seqlens") or []
-    frozen_vision = bool(kwargs.get("freeze_vision_model", False))
-    frozen_vision_projection = bool(kwargs.get("freeze_vision_projection", False))
+    vision = getattr(config, "vision_config", None)
+    tower_probes, projection_probes = _qwen38_vision_probes(getattr(vision, "depth", 0), backend)
+    if resolved_vision_freeze is not None:
+        # The backend that applied the freeze reports the actual tower and
+        # projection scopes; regex semantics (including exclusions) cannot
+        # be reconstructed by probing names, so this state is authoritative.
+        # Each scope is fully frozen (True), fully trainable (False), or
+        # partially frozen (None); whole-scope scoring cannot price a
+        # partial scope, so refuse instead of over- or under-counting.
+        if images and (resolved_vision_freeze[0] is None or resolved_vision_freeze[1] is None):
+            logger.warning(
+                "Qwen3.8 MFU cannot score partially frozen vision scopes; pass a whole-scope freeze "
+                "policy or split the partial scope into its own estimate."
+            )
+            return 0.0
+        frozen_vision = bool(resolved_vision_freeze[0])
+        frozen_vision_projection = bool(resolved_vision_freeze[1])
+    else:
+        # Without the resolved state, a regex that touches the vision tree
+        # cannot be certified as a whole-scope freeze: skip the estimate
+        # instead of guessing which parts stay trainable. Megatron keeps its
+        # split --freeze-vision-model/--freeze-vision-projection flags.
+        if images and any(
+            re.search(pattern, probe) for pattern in patterns for probe in tower_probes + projection_probes
+        ):
+            logger.warning(
+                "Qwen3.8 MFU cannot certify the vision freeze scope of the regexes without the "
+                "post-freeze parameter state; pass resolved_vision_freeze or use the split "
+                "--freeze-vision-model/--freeze-vision-projection flags."
+            )
+            return 0.0
+        frozen_vision = bool(kwargs.get("freeze_vision_model", False))
+        frozen_vision_projection = bool(kwargs.get("freeze_vision_projection", False))
     text = getattr(config, "text_config", config)
     # Layer indices can be PP-local. Reject prefix/layer-specific exceptions to
-    # the suffix policy for either the text or VL model's parameter names.
-    uniform_ple_policy = all(
-        any(re.search(pattern, f"{prefix}decoder.layers.{layer}.per_layer_embedding.{name}") for pattern in patterns)
-        == frozen
-        for prefix in ("", "language_model.")
-        for layer in range(text.num_hidden_layers)
-        for name, frozen in zip(ple_parameters, frozen_ple)
-    )
+    # the suffix policy across the backend's parameter spellings.
+    if resolved_ple_freeze is not None:
+        # The resolved state already collapses mixed per-layer freeze states
+        # into one conservative (lookup, projections) pair; treat it as
+        # uniform without re-deriving regex semantics.
+        uniform_ple_policy = True
+    else:
+        uniform_ple_policy = all(
+            any(
+                re.search(pattern, probe) for pattern in patterns for probe in _qwen38_ple_probes(layer, name, backend)
+            )
+            == frozen
+            for layer in range(text.num_hidden_layers)
+            for name, frozen in zip(ple_parameters, frozen_ple)
+        )
     mtp_layers = 0
     mtp_head_factor = 6
     if kwargs.get("enable_mtp_training", False):
         mtp = getattr(text, "mtp", None)
         mtp_types = mtp.get("layer_types") if isinstance(mtp, dict) else getattr(mtp, "layer_types", None)
         mtp_types = getattr(text, "mtp_layer_types", None) or mtp_types
+        if mtp_types is None:
+            if backend == "fsdp_turbo":
+                # fsdp_turbo builds its single MTP depth as full attention
+                # (modeling_qwen4_exp) even when the HF config omits the
+                # nested mtp dict; score the one-layer recipe.
+                mtp_types = ["full_attention"]
+            else:
+                # Other backends derive the MTP layer type from their own
+                # config; assuming full attention would bypass the recipe
+                # check below and could mis-score the MTP block.
+                logger.warning(
+                    "Qwen3.8 MFU requires mtp.layer_types to score MTP on backend %r; refusing the estimate." % backend
+                )
+                return 0.0
         detach_paths = kwargs.get("mtp_detach_paths", ("embedding", "backbone", "lm-head"))
         if detach_paths in ("none", ("none",), ["none"]):
             detach_paths = ()
@@ -115,15 +261,10 @@ def _estimate_qwen38_flops(
         mtp_layers = 1
         # Detached output weights still propagate gradients into MTP hidden states.
         mtp_head_factor = 4 if "lm-head" in detach_paths else 6
-    if (
-        not (all(frozen_ple) or train_ple_branch)
-        or not uniform_ple_policy
-        or (images and frozen_vision != frozen_vision_projection)
-    ):
+    ple_layers = 0 if kwargs.get("disable_qwen_ple") else len(text.ple_layer_ids)
+    if ple_layers and (not (all(frozen_ple) or train_ple_branch) or not uniform_ple_policy):
         logger.warning(
-            "Qwen3.8 MFU requires jointly frozen/trainable vision and projection, "
-            "and fully frozen PLE, "
-            "fully trainable PLE, or only its lookup table frozen; other partial freezes are not supported."
+            "Qwen3.8/Qwen4 MFU requires PLE to be fully frozen, fully trainable, or frozen only at its lookup table."
         )
         return 0.0
     hidden, layers = text.hidden_size, text.num_hidden_layers + mtp_layers
@@ -163,7 +304,6 @@ def _estimate_qwen38_flops(
     # Detachment precedes trainable enorm/hnorm, so both projections still need
     # dInput as well as dWeight. Joint training already backprops the main model.
     linear += 6 * mtp_layers * (channels + 1) * hidden**2
-    ple_layers = len(text.ple_layer_ids)
     # Frozen lookup outputs need no dInput: trainable key/value projections cost
     # forward + dWeight (4), not the usual forward + dInput + dWeight (6).
     projection_factor = 4 if train_ple_branch else 2
@@ -193,18 +333,26 @@ def _estimate_qwen38_flops(
         * text.indexer_head_dim
         * sum(_qwen38_indexer_pairs(length, budget, ratio) for length in batch_seqlens)
     )
+    images = kwargs.get("images_seqlens")
     if images:
         vision = config.vision_config
         width, depth, intermediate = vision.hidden_size, vision.depth, vision.intermediate_size
         merge = vision.spatial_merge_size**2
-        # Pixels have no gradients: patch embedding needs forward + dWeight,
-        # while subsequent trainable blocks/mergers also need dInput.
-        projection_factor = 2 if frozen_vision else 4
-        linear_factor = 2 if frozen_vision else 6
-        attention_factor = 4 if frozen_vision else 12
-        projection = projection_factor * width * vision.in_channels * vision.temporal_patch_size * vision.patch_size**2
+        # The tower and merger scopes above are already resolved (actual
+        # post-freeze state when the backend reported one, split flags
+        # otherwise); derive the independent training states from them.
+        train_vision = not frozen_vision
+        train_merger = not frozen_vision_projection
+        # The patch embedding never needs pixel gradients.
+        patch_factor = 4 if train_vision else 2
+        linear_factor = 6 if train_vision else 2
+        attention_factor = 12 if train_vision else 4
+        # Both merger linears need dInput for a trainable ViT or merger input norm.
+        # Only a trainable merger needs dWeight.
+        merger_factor = 2 * (1 + int(train_vision or train_merger) + int(train_merger))
+        projection = patch_factor * width * vision.in_channels * vision.temporal_patch_size * vision.patch_size**2
         blocks = linear_factor * depth * (4 * width**2 + 2 * width * intermediate)
-        merger = linear_factor * ((merge * width) ** 2 + merge * width * vision.out_hidden_size)
+        merger = merger_factor * ((merge * width) ** 2 + merge * width * vision.out_hidden_size)
         merger *= 1 + len(getattr(vision, "deepstack_visual_indexes", []))
         total += (projection + blocks) * sum(images)
         total += attention_factor * depth * width * sum(length**2 for length in images)

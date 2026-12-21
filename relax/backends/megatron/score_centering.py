@@ -216,7 +216,7 @@ def _project_score_centering_blocks(
             vocab_size,
             args.rollout_temperature,
             with_entropy,
-            with_entropy and getattr(args, "entropy_coef", 0.0) != 0,
+            with_entropy and args.entropy_coef != 0,
             0,
         )
         return values, entropy
@@ -236,7 +236,7 @@ def _project_score_centering_blocks(
                 scores, entropy = project(block, targets)
             values.append(scores)
             if entropy is not None:
-                if getattr(args, "entropy_coef", 0.0) == 0:
+                if args.entropy_coef == 0:
                     entropy = entropy.detach()
                 entropies.append(entropy)
 
@@ -245,7 +245,7 @@ def _project_score_centering_blocks(
         empty = hidden_states.reshape(-1, hidden_states.size(-1))[:0].sum(dim=-1, dtype=torch.float32)
         if torch.is_grad_enabled() and not empty.requires_grad:
             empty = empty.detach().requires_grad_()
-        entropy = empty if getattr(args, "entropy_coef", 0.0) != 0 else empty.detach()
+        entropy = empty if args.entropy_coef != 0 else empty.detach()
         return empty[:, None].expand(0, ids.size(1)), entropy if with_entropy else None
     return torch.cat(values), torch.cat(entropies) if with_entropy else None
 

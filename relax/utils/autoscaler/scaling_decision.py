@@ -150,6 +150,8 @@ class ScalingDecisionEngine:
         last_scale_time: Optional[float],
         last_scale_action: Optional[ScalingAction],
         pending_requests: List[Dict[str, Any]],
+        *,
+        min_replicas: int = 0,
     ) -> ScalingDecision:
         """Evaluate current state and return a scaling decision.
 
@@ -165,6 +167,7 @@ class ScalingDecisionEngine:
             last_scale_time: Timestamp of the last scaling operation.
             last_scale_action: Action of the last scaling operation.
             pending_requests: List of pending scaling requests.
+            min_replicas: Fixed replicas which cannot be removed by scale-in.
 
         Returns:
             ScalingDecision with the recommended action.
@@ -248,7 +251,7 @@ class ScalingDecisionEngine:
 
         # 4. Evaluate scale-in conditions (all conditions must be met)
         # Scale-in requires stricter coverage before removing capacity.
-        if current_engines > self.config.min_engines:
+        if current_engines > max(self.config.min_engines, min_replicas):
             if aggregated_metrics.coverage < self.config.min_coverage_scale_in:
                 logger.debug(
                     f"[Autoscaler] Scale-in suppressed: coverage {aggregated_metrics.coverage:.2f} "

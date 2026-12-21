@@ -30,15 +30,15 @@ bash scripts/entrypoint/ray-job.sh scripts/training/<实际启动脚本>.sh
 
 - `train_overall` 是默认 target，`TrainProfiler.on_init_end()` 启动 profiler，Actor 的 `self.prof.step(...)` 推进采样。它可以覆盖供数、log-prob、训练和同步，不能把整个窗口都算作 forward/backward。
 - `train_actor`、`train_log_probs` 是合法选项，且定义了 iterator 包装器，但当前仓库没有调用 `iterate_train_actor` / `iterate_train_log_probs` 的位置。不要推荐单独选择它们来采集当前 Megatron 训练；以后若接入，重新核对推进粒度。
-- `profile_step_start/end` 控制 profiler 的本地推进次数，end 包含在内；不是 microbatch 编号，也不保证等于业务 rollout_id 或 optimizer step。不同 Actor 路径的调用点不同，log-prob 路径也调用 `self.prof.step`。
+- `profile_step_start/end` 控制 profiler 的本地推进次数，end 包含在内；不是 microbatch 编号，也不保证等于训练的 rollout_id 或 optimizer step。不同 Actor 路径的调用点不同，log-prob 路径也调用 `self.prof.step`。
 - 当前 schedule：`wait=max(start-1, 0)`、`warmup=1 if start>0 else 0`、`active=end-start+1`、`repeat=1`。例中 #0/#1 等待、#2 预热、#3 记录；需运行到该 active 区间结束后的 `step()`，才能触发导出。确保 `0 <= start <= end` 且任务有足够的推进次数。
-- `_create_torch_profiler` 没有 rank 筛选判断；不要假设上游同名 profiler 的 rank 参数在这里生效。多 rank trace 从实际输出中选择。
+- `--profile-ranks` 选择 global rank，空列表表示全选；`RELAX_PROFILE_RANKS` 可进一步收窄为交集。新 trace 顶层的 `relax` 字段记录实际 rank 及可用的并行坐标。
 
 依据：[profile_utils.py](../../../relax/utils/profile_utils.py) 的 `TrainProfiler` / `_create_torch_profiler`，[actor.py](../../../relax/backends/megatron/actor.py) 的 `self.prof` 调用点，[参数定义](../../../relax/utils/arguments.py) 的 `--profile-target`；总开关和 step 参数由 [Megatron 参数解析器](../../../relax/backends/megatron/arguments.py) 引入，已有 [训练脚本示例](../../../scripts/training/text/run-qwen3-30B-A3B-8xgpu.sh)。
 
 ## 2. 找到并收集原始 trace
 
-输出在 **worker 工作目录** 下的 `traces/<tb-experiment-name>/train_trace/`；没有 experiment name 时使用时间戳。`--tensorboard-dir` 不决定这条路径。文件名形如：
+显式传入 `--profile-output-dir` 时，训练 trace 直接写进该目录。省略时，输出在 **worker 工作目录** 下的 `traces/<tb-experiment-name>/train_trace/`；没有 experiment name 时使用时间戳。`--tensorboard-dir` 不决定这条路径。文件名形如：
 
 ```text
 train_overall_rank0_dp0_tp0_pp0.<timestamp>.pt.trace.json.gz

@@ -55,6 +55,17 @@ def verify_assets(assets: Path, lock: dict) -> None:
     print(f"Verified runtime archive and {len(wheels)} Harbor wheels", flush=True)
 
 
+def verify_training_base(tq_commit: str) -> None:
+    distribution = metadata.distribution("TransferQueue")
+    source = distribution.read_text("direct_url.json")
+    if not source:
+        raise RuntimeError("TransferQueue has no pip source record. Rebuild the training image from Git.")
+    vcs = json.loads(source).get("vcs_info", {})
+    if vcs.get("vcs") != "git" or vcs.get("commit_id") != tq_commit:
+        raise RuntimeError(f"Expected TransferQueue Git commit {tq_commit}, found {vcs.get('commit_id')}")
+    print(f"Verified TransferQueue {distribution.version} at {tq_commit}", flush=True)
+
+
 def core_versions() -> dict:
     return {
         name: metadata.version(name)
@@ -65,6 +76,7 @@ def core_versions() -> dict:
             "transformer-engine",
             "nvidia-nccl-cu13",
             "nvidia-nvshmem-cu13",
+            "TransferQueue",
         )
     }
 
@@ -73,6 +85,7 @@ def install(args) -> None:
     if platform.machine() != "x86_64" or sys.version_info[:2] != (3, 12):
         raise RuntimeError("Harbor assets require Linux x86_64 and training Python 3.12")
     lock = json.loads(args.lock.read_text())
+    verify_training_base(args.tq_commit)
     verify_assets(args.assets, lock)
     before = core_versions()
     HOME.mkdir(parents=True)
@@ -179,6 +192,7 @@ def main() -> None:
         p.add_argument("--lock", type=Path, required=True)
         if command == "install":
             p.add_argument("--patch", type=Path, required=True)
+            p.add_argument("--tq-commit", required=True)
     args = parser.parse_args()
     if args.command == "install":
         install(args)

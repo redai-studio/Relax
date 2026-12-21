@@ -8,11 +8,16 @@ local sequence shards, and SFT statistics are reduced over the CP group.
 
 from __future__ import annotations
 
+import json
+import math
 import os
 import re
 import types
 from argparse import Namespace
-from typing import Any, Callable, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import replace
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 import torch
 import torch.distributed as dist
@@ -137,6 +142,103 @@ def _cp_shard_targets(targets: torch.Tensor, group, local_positions: int) -> tor
     return split_tensor_to_group(targets, group, dim=1)
 
 
+# Active only around RL loss forwards that request the entropy metric
+# (--use-rollout-entropy); the LM-head wrapper below captures into it.
+_entropy_capture: ContextVar[dict | None] = ContextVar("relax_token_entropy_capture", default=None)
+
+_ENTROPY_CHUNK_ROWS = 256  # bounded [rows, vocab] fp32 temporaries per entropy chunk
+
+
+def _logits_entropy(logits: torch.Tensor) -> torch.Tensor:
+    """Row entropy (nats) of fp32 logits: ``logZ - sum_v p_v * logit_v``."""
+    log_z = torch.logsumexp(logits, dim=-1)
+    probs = (logits - log_z.unsqueeze(-1)).exp()
+    return log_z - (probs * logits).sum(dim=-1)
+
+
+def _flat_logits_entropy(flat_logits: torch.Tensor, flat_targets: torch.Tensor, temperature: float) -> torch.Tensor:
+    """Per-row entropy over supervised rows, zero elsewhere (monitoring
+    only)."""
+    supervised = flat_targets.ne(-100).nonzero().squeeze(-1)
+    entropy = torch.zeros(flat_targets.numel(), dtype=torch.float32, device=flat_logits.device)
+    with torch.no_grad():
+        for start in range(0, supervised.numel(), _ENTROPY_CHUNK_ROWS):
+            selected = supervised[start : start + _ENTROPY_CHUNK_ROWS]
+            logits = flat_logits[selected].float()
+            if temperature != 1.0:
+                logits = logits / temperature
+            entropy[selected] = _logits_entropy(logits)
+    return entropy
+
+
+def _chunk_position_entropy(
+    head_forward: Callable[..., torch.Tensor],
+    hidden_states: torch.Tensor,
+    targets: torch.Tensor,
+    temperature: float = 1.0,
+) -> torch.Tensor:
+    """Per-position policy entropy (nats) via the chunked head's logits mode.
+
+    ``head_forward`` is the *bound* ``head.forward`` saved by
+    ``install_entropy_head_capture``, deliberately not the module itself:
+    calling ``head(...)`` would re-enter ``nn.Module.__call__`` and, with a
+    separately ``fully_shard``-wrapped ``lm_head`` (chunk-loss configs),
+    re-run the FSDP2 pre/post forward hooks per entropy chunk — each chunk
+    would reshard the weight, the next chunk would re-gather it, and ranks
+    with different padded lengths would issue different numbers of
+    collectives, deadlocking the step. The bound call reuses the weight the
+    outer (hook-owned) forward already unsharded.
+
+    A no-grad extra projection over supervised rows only; zeros elsewhere.
+    Shaped like the head's NLL output so response slicing reuses the exact log-
+    prob frames.
+    """
+    flat_hidden = hidden_states[:, : targets.size(1)].reshape(-1, hidden_states.size(-1))
+    flat_targets = targets.reshape(-1)
+    supervised = flat_targets.ne(-100).nonzero().squeeze(-1)
+    entropy = torch.zeros(flat_targets.numel(), dtype=torch.float32, device=flat_hidden.device)
+    with torch.no_grad():
+        for start in range(0, supervised.numel(), _ENTROPY_CHUNK_ROWS):
+            selected = supervised[start : start + _ENTROPY_CHUNK_ROWS]
+            logits = head_forward(flat_hidden[selected]).float()
+            if temperature != 1.0:
+                logits = logits / temperature
+            entropy[selected] = _logits_entropy(logits)
+    return entropy.reshape(targets.shape)
+
+
+def install_entropy_head_capture(model: torch.nn.Module) -> None:
+    """Bind the chunked LM head to also stash per-position token entropy.
+
+    The wrapper fires only while :data:`_entropy_capture` is active (RL loss
+    forwards with ``--use-rollout-entropy``), keeps the first head call's
+    entropy (the main head always runs before the MTP head), and passes the
+    fused NLL output through unchanged. Idempotent per model. A failing entropy
+    computation propagates the original exception and stack — a monitoring
+    metric must not mask the real error (e.g. an OOM) behind a generic one.
+    """
+    head = getattr(model, "lm_head", None)
+    if head is None:
+        logger.warning("use_rollout_entropy: model has no lm_head attribute; entropy metric unavailable")
+        return
+    if getattr(head, "_relax_entropy_capture", False):
+        return
+    original = head.forward
+
+    def forward_with_entropy_capture(hidden_states, *args, **kwargs):
+        output = original(hidden_states, *args, **kwargs)
+        capture = _entropy_capture.get()
+        targets = kwargs.get("targets")
+        if capture is not None and capture.get("entropy") is None and targets is not None:
+            capture["entropy"] = _chunk_position_entropy(
+                original, hidden_states, targets, temperature=float(kwargs.get("temperature", 1.0) or 1.0)
+            )
+        return output
+
+    head.forward = forward_with_entropy_capture
+    head._relax_entropy_capture = True
+
+
 def _forward_token_nll(
     model: torch.nn.Module,
     input_ids: torch.Tensor,
@@ -144,21 +246,41 @@ def _forward_token_nll(
     temperature: float = 1.0,
     *,
     sft_targets: torch.Tensor | None = None,
+    entropy_stash: dict | None = None,
     **model_kwargs,
 ) -> torch.Tensor:
     """Return next-token NLL as fp32 ``[B, T-1]`` using chunked fused CE.
 
     Chunking avoids retaining full ``[positions, vocab]`` fp32 intermediates.
     With Ulysses CP, shift targets on the complete sequence before applying the
-    model's contiguous shard exactly once.
+    model's contiguous shard exactly once. ``entropy_stash`` (RL
+    ``--use-rollout-entropy``) receives the matching per-position policy
+    entropy: computed from the materialized logits here, or captured from the
+    chunked LM head wrapper on the fused path.
     """
     _ensure_mm_token_type_ids(model, input_ids, model_kwargs)
     # Route labels only to MTP; the main head uses the chunked NLL below.
     labels = model_kwargs.pop("labels", None)
     mtp_loss_mask = model_kwargs.pop("mtp_loss_mask", None)
     forward_kwargs = {"use_cache": False, **model_kwargs}
+    if sft_targets is not None and temperature != 1.0:
+        forward_kwargs["sft_temperature"] = temperature
     if sft_targets is not None:
-        return model(input_ids=input_ids, attention_mask=attention_mask, sft_targets=sft_targets, **forward_kwargs)
+        if labels is not None:
+            forward_kwargs["labels"] = labels
+            forward_kwargs["mtp_loss_mask"] = mtp_loss_mask
+        if entropy_stash is None:
+            return model(input_ids=input_ids, attention_mask=attention_mask, sft_targets=sft_targets, **forward_kwargs)
+        capture: dict = {}
+        token = _entropy_capture.set(capture)
+        try:
+            result = model(
+                input_ids=input_ids, attention_mask=attention_mask, sft_targets=sft_targets, **forward_kwargs
+            )
+        finally:
+            _entropy_capture.reset(token)
+        entropy_stash["entropy"] = capture.get("entropy")
+        return result
     # MTP-patched models (Qwen3.8/qwen4_exp) consume the final hidden states
     # in their forward hook; without this the MTP loss silently never runs.
     inner = model if getattr(model, "mtp", None) is not None else getattr(model, "model", model)
@@ -194,6 +316,10 @@ def _forward_token_nll(
             end = min(start + chunk, flat_logits.size(0))
             chunk_nll = _fp32_token_cross_entropy(flat_logits[start:end], flat_targets[start:end], temperature)
             nll[start:end] = chunk_nll.to(torch.float32)
+        if entropy_stash is not None:
+            entropy_stash["entropy"] = _flat_logits_entropy(flat_logits, flat_targets, temperature).reshape(
+                batch_size, -1
+            )
         return nll.reshape(batch_size, -1)
 
     shifted_logits = logits[:, :-1]  # view [B, T-1, V]
@@ -206,6 +332,10 @@ def _forward_token_nll(
         end = min(start + chunk, batch_size * num_positions)
         chunk_nll = _fp32_token_cross_entropy(flat_logits[start:end], flat_targets[start:end], temperature)
         nll[start:end] = chunk_nll.to(torch.float32)
+    if entropy_stash is not None:
+        entropy_stash["entropy"] = _flat_logits_entropy(flat_logits, flat_targets, temperature).reshape(
+            batch_size, num_positions
+        )
     return nll.reshape(batch_size, num_positions)
 
 
@@ -232,10 +362,19 @@ def _forward_token_log_probs(
     model: torch.nn.Module,
     input_ids: torch.Tensor,
     attention_mask: torch.Tensor,
+    *,
+    entropy_stash: dict | None = None,
     **model_kwargs,
 ) -> torch.Tensor:
-    """Per-position log-probs of the NEXT token: ``[B, T-1]`` (fp32)."""
-    return -_forward_token_nll(model, input_ids, attention_mask, **model_kwargs)
+    """Per-position log-probs of the NEXT token: ``[B, T-1]`` (fp32).
+
+    ``entropy_stash`` mirrors ``_forward_token_nll``: filled with the matching
+    per-position policy entropy when requested (``--use-rollout-entropy``).
+    """
+    targets = input_ids[:, 1:] if getattr(model.model, "sft_chunk_rows", 0) else None
+    return -_forward_token_nll(
+        model, input_ids, attention_mask, sft_targets=targets, entropy_stash=entropy_stash, **model_kwargs
+    )
 
 
 def _ensure_mm_token_type_ids(model: torch.nn.Module, input_ids: torch.Tensor, mm_kwargs: dict) -> None:
@@ -271,7 +410,8 @@ def _collate_multimodal_inputs(
     multimodal_train_inputs: Sequence[Mapping[str, Any] | None] | None,
     microbatch: Sequence[int],
     device: torch.device,
-) -> dict[str, torch.Tensor]:
+    preserve_vision_metadata: bool = False,
+) -> dict[str, Any]:
     """Concatenate multimodal tensors along dim 0 in sample order.
 
     Qwen-VL grid metadata describes image boundaries, so no padding is needed.
@@ -288,7 +428,18 @@ def _collate_multimodal_inputs(
                 continue  # per-token field: rebuilt in _ensure_mm_token_type_ids
             tensor = value if isinstance(value, torch.Tensor) else torch.as_tensor(value)
             per_key.setdefault(key, []).append(tensor)
-    return {key: torch.cat(tensors, dim=0).to(device) for key, tensors in per_key.items()}
+    combined = {key: torch.cat(tensors, dim=0) for key, tensors in per_key.items()}
+    result = {key: tensor.to(device) for key, tensor in combined.items()}
+    if preserve_vision_metadata:
+        grids = {}
+        for modality in ("image", "video"):
+            grid = combined.get(modality + "_grid_thw")
+            if grid is not None:
+                if grid.device.type != "cpu":
+                    raise ValueError("Vision adapters require CPU grid metadata before device transfer")
+                grids[modality] = grid.tolist()
+        result["_relax_vision_grids"] = grids
+    return result
 
 
 def _slice_response_log_probs(
@@ -309,18 +460,34 @@ def compute_rollout_log_probs(
     microbatches: Sequence[Sequence[int]],
     device: torch.device,
     temperature: float = 1.0,
+    routing_replay: Any | None = None,
+    rollout_id: int | None = None,
 ) -> list[torch.Tensor]:
     """Recompute response log-probs when rollout log-probs are not reused."""
     model.eval()
     tokens = rollout_data["tokens"]
     total_lengths = rollout_data["total_lengths"]
     response_lengths = rollout_data["response_lengths"]
+    _, _, ulysses_size = _ulysses_cp_context()
     log_probs: list[torch.Tensor | None] = [None] * len(tokens)
     # Retained eval graphs can exhaust HBM and hang the NPU at the next HCCL collective.
     with torch.no_grad():
         for microbatch in microbatches:
             input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], device)
-            token_log_probs = _forward_token_log_probs(model, input_ids, attention_mask, temperature=temperature)
+            if routing_replay is not None:
+                routing_replay.begin_padded(
+                    rollout_data,
+                    microbatch,
+                    input_ids.shape[1],
+                    device,
+                    rollout_id=rollout_id,
+                    cp_size=ulysses_size,
+                )
+            try:
+                token_log_probs = _forward_token_log_probs(model, input_ids, attention_mask, temperature=temperature)
+            finally:
+                if routing_replay is not None:
+                    routing_replay.clear()
             for row, sample_index in enumerate(microbatch):
                 log_probs[sample_index] = _slice_response_log_probs(
                     token_log_probs,
@@ -332,6 +499,315 @@ def compute_rollout_log_probs(
     return [lp for lp in log_probs if lp is not None]
 
 
+_CONSISTENCY_BUCKETS = (1, 4, 16, 64)
+_CONSISTENCY_BUCKET_NAMES = ("0", "1_3", "4_15", "16_63", "64p")
+
+
+def _empty_consistency_metrics() -> dict[str, float]:
+    """Uniform zero-valued key set for ranks with no supervised tokens.
+
+    The actor all-reduces one flat tensor built from this key set, so every
+    data-group rank must contribute the same keys even when its local
+    microbatch is empty.
+    """
+    metrics: dict[str, float] = {
+        "train_rollout_prob_count": 0.0,
+        "train_rollout_prob_abs_max": 0.0,
+        "train_rollout_logprob_abs_max": 0.0,
+        "train_rollout_prob_max_microbatch_abs_p99": 0.0,
+        "train_rollout_logprob_max_microbatch_abs_p99": 0.0,
+    }
+    for prefix in ("prob", "logprob"):
+        for suffix in ("sum_x", "sum_y", "sum_xy", "sum_x2", "sum_y2"):
+            metrics[f"train_rollout_{prefix}_{suffix}"] = 0.0
+    for name in _CONSISTENCY_BUCKET_NAMES:
+        metrics[f"train_rollout_bucket_count_{name}"] = 0.0
+        metrics[f"train_rollout_prob_abs_sum_{name}"] = 0.0
+        metrics[f"train_rollout_logprob_abs_sum_{name}"] = 0.0
+    return metrics
+
+
+def _masked_cat(values: Sequence[torch.Tensor], masks: Sequence[torch.Tensor]) -> torch.Tensor | None:
+    """Concatenate the valid entries of per-sample tensors."""
+    parts: list[torch.Tensor] = []
+    for value, mask in zip(values, masks):
+        flat_mask = mask.reshape(-1).to(dtype=torch.bool)
+        if flat_mask.any():
+            parts.append(value.reshape(-1)[flat_mask])
+    if not parts:
+        return None
+    return torch.cat(parts)
+
+
+def _pearson_from_sums(
+    n: float,
+    sx: float,
+    sy: float,
+    sxy: float,
+    sx2: float,
+    sy2: float,
+    *,
+    minimum_n: float = 2.0,
+) -> float:
+    # Step-level sums are scaled by the data-group denominator, so their n is a
+    # scaled count rather than an integer; Pearson is invariant under that
+    # uniform scaling. The caller passes minimum_n=0 there and relies on the
+    # variance denominator, while a per-microbatch n=1 stays undefined. The
+    # accumulators are centered by a shared reference (see
+    # consistency_reference_stats) so this raw-moment formula stays stable.
+    if n < minimum_n:
+        return float("nan")
+    numerator = n * sxy - sx * sy
+    variance_x = n * sx2 - sx * sx
+    variance_y = n * sy2 - sy * sy
+    denominator = math.sqrt(max(variance_x, 0.0) * max(variance_y, 0.0))
+    if denominator <= 0.0:
+        return float("nan")
+    return numerator / denominator
+
+
+def consistency_reference_stats(
+    rollout_data: Mapping[str, Any], device: torch.device, group: Any
+) -> dict[str, float] | None:
+    """Data-group means used to center the Pearson accumulators.
+
+    FP32 raw moments of log-probs near -1 lose the tiny variance to
+    cancellation in ``n*sum(x^2) - sum(x)^2``. Centering every microbatch and
+    rank by the same global means keeps the second moments representable while
+    the reduction stays in FP32 (NPU collectives reject float64).
+    """
+    train = rollout_data.get("log_probs")
+    rollout = rollout_data.get("rollout_log_probs")
+    masks = rollout_data.get("loss_masks") or []
+    sums = torch.zeros(5, dtype=torch.float32, device=device)
+    if train is not None and rollout is not None:
+        for index, mask in enumerate(masks):
+            if index >= len(train) or index >= len(rollout):
+                continue
+            mask = mask.to(device=device, dtype=torch.bool).reshape(-1)
+            x = train[index].to(device=device, dtype=torch.float32).reshape(-1)
+            y = rollout[index].to(device=device, dtype=torch.float32).reshape(-1)
+            if mask.numel() != x.numel() or mask.numel() != y.numel() or not mask.any():
+                continue
+            x = x[mask]
+            y = y[mask]
+            sums[0] += x.numel()
+            sums[1] += x.sum()
+            sums[2] += y.sum()
+            sums[3] += x.exp().sum()
+            sums[4] += y.exp().sum()
+    dist.all_reduce(sums, group=group)
+    count = float(sums[0])
+    if count <= 0:
+        return None
+    return {
+        "logprob_x": float(sums[1]) / count,
+        "logprob_y": float(sums[2]) / count,
+        "prob_x": float(sums[3]) / count,
+        "prob_y": float(sums[4]) / count,
+    }
+
+
+def _moment_sums(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    ref_x: float,
+    ref_y: float,
+) -> tuple[float, float, float, float, float]:
+    """Raw sums of one centered pair ``(sx, sy, sxy, sx2, sy2)``."""
+    centered_x = x - ref_x
+    centered_y = y - ref_y
+    return (
+        float(centered_x.sum()),
+        float(centered_y.sum()),
+        float((centered_x * centered_y).sum()),
+        float((centered_x * centered_x).sum()),
+        float((centered_y * centered_y).sum()),
+    )
+
+
+def _consistency_micro_metrics(
+    train_side: Sequence[torch.Tensor],
+    rollout_side: Sequence[torch.Tensor],
+    masks: Sequence[torch.Tensor],
+    *,
+    microbatch: Sequence[int],
+    rollout_id: int | None,
+    shifts: Mapping[str, float] | None = None,
+) -> dict[str, float]:
+    """Centered sums for step-level Pearson/bucket stats plus a per-microbatch
+    log.
+
+    Sums and counts share the caller's metric_scale, so mean and Pearson ratios
+    are unchanged. ``shifts`` holds the data-group means used to center both
+    sides for the step-level accumulators; per-microbatch diagnostic pearsons
+    re-center on the microbatch itself. Without shifts each microbatch centers
+    by its own mean. Max keys and the max-over-microbatches p99 keys are
+    reduced with MAX by the caller. The p99 key is the largest per-microbatch
+    p99, not the step-level p99 over all tokens, so it is named
+    ``max_microbatch_abs_p99``; per-microbatch values are also logged for the
+    first few rollouts so a long-response run exposes where the error
+    accumulates.
+    """
+    if not train_side or not rollout_side or len(train_side) != len(masks) or len(rollout_side) != len(masks):
+        return _empty_consistency_metrics()
+    train_logprobs = _masked_cat(train_side, masks)
+    rollout_logprobs = _masked_cat(rollout_side, masks)
+    if train_logprobs is None or rollout_logprobs is None or train_logprobs.numel() == 0:
+        return _empty_consistency_metrics()
+    device = train_logprobs.device
+    train_logprobs = train_logprobs.float()
+    rollout_logprobs = rollout_logprobs.float()
+    train_probs = train_logprobs.exp()
+    rollout_probs = rollout_logprobs.exp()
+
+    positions = []
+    for mask in masks:
+        flat_mask = mask.reshape(-1).to(dtype=torch.bool)
+        if flat_mask.any():
+            positions.append(torch.arange(flat_mask.numel(), device=device)[flat_mask])
+    position = torch.cat(positions) if positions else torch.empty(0, dtype=torch.long, device=device)
+
+    prob_abs = (train_probs - rollout_probs).abs()
+    lp_abs = (train_logprobs - rollout_logprobs).abs()
+
+    n = float(train_probs.numel())
+    if shifts is None:
+        # Center each side by its own mean so the FP32 second moments keep the
+        # (possibly tiny) variance instead of cancelling against ~1 values.
+        prob_ref_x = float(train_probs.double().mean())
+        prob_ref_y = float(rollout_probs.double().mean())
+        lp_ref_x = float(train_logprobs.double().mean())
+        lp_ref_y = float(rollout_logprobs.double().mean())
+    else:
+        prob_ref_x = float(shifts["prob_x"])
+        prob_ref_y = float(shifts["prob_y"])
+        lp_ref_x = float(shifts["logprob_x"])
+        lp_ref_y = float(shifts["logprob_y"])
+    prob_sx, prob_sy, prob_sxy, prob_sx2, prob_sy2 = _moment_sums(train_probs, rollout_probs, prob_ref_x, prob_ref_y)
+    lp_sx, lp_sy, lp_sxy, lp_sx2, lp_sy2 = _moment_sums(train_logprobs, rollout_logprobs, lp_ref_x, lp_ref_y)
+
+    metrics = {
+        "train_rollout_prob_count": n,
+        "train_rollout_prob_sum_x": prob_sx,
+        "train_rollout_prob_sum_y": prob_sy,
+        "train_rollout_prob_sum_xy": prob_sxy,
+        "train_rollout_prob_sum_x2": prob_sx2,
+        "train_rollout_prob_sum_y2": prob_sy2,
+        "train_rollout_logprob_sum_x": lp_sx,
+        "train_rollout_logprob_sum_y": lp_sy,
+        "train_rollout_logprob_sum_xy": lp_sxy,
+        "train_rollout_logprob_sum_x2": lp_sx2,
+        "train_rollout_logprob_sum_y2": lp_sy2,
+        "train_rollout_prob_abs_max": float(prob_abs.max()),
+        "train_rollout_logprob_abs_max": float(lp_abs.max()),
+        "train_rollout_prob_max_microbatch_abs_p99": float(torch.quantile(prob_abs.cpu(), 0.99)),
+        "train_rollout_logprob_max_microbatch_abs_p99": float(torch.quantile(lp_abs.cpu(), 0.99)),
+    }
+
+    # right=True puts values equal to a boundary into the bucket named by that
+    # boundary (position 1 -> "1_3", 4 -> "4_15", 16 -> "16_63", 64 -> "64p").
+    bucket_ids = torch.bucketize(position, torch.tensor(_CONSISTENCY_BUCKETS, device=device), right=True)
+    bucket_summary: dict[str, dict[str, float]] = {}
+    for index, name in enumerate(_CONSISTENCY_BUCKET_NAMES):
+        selected = bucket_ids == index
+        count = int(selected.sum())
+        metrics[f"train_rollout_bucket_count_{name}"] = float(count)
+        if count:
+            prob_selected = prob_abs[selected]
+            lp_selected = lp_abs[selected]
+            metrics[f"train_rollout_prob_abs_sum_{name}"] = float(prob_selected.sum())
+            metrics[f"train_rollout_logprob_abs_sum_{name}"] = float(lp_selected.sum())
+            bucket_summary[name] = {
+                "count": count,
+                "prob_abs_mean": float(prob_selected.mean()),
+                "prob_abs_max": float(prob_selected.max()),
+                "logprob_abs_mean": float(lp_selected.mean()),
+                "logprob_abs_max": float(lp_selected.max()),
+            }
+        else:
+            metrics[f"train_rollout_prob_abs_sum_{name}"] = 0.0
+            metrics[f"train_rollout_logprob_abs_sum_{name}"] = 0.0
+
+    if rollout_id is None or int(rollout_id) < 3:
+        # Diagnose each microbatch against its own means: the shared step-level
+        # center can sit far from a rank's microbatch, which re-introduces the
+        # FP32 cancellation the accumulators were centered to avoid.
+        local_prob_sums = _moment_sums(
+            train_probs,
+            rollout_probs,
+            float(train_probs.double().mean()),
+            float(rollout_probs.double().mean()),
+        )
+        local_lp_sums = _moment_sums(
+            train_logprobs,
+            rollout_logprobs,
+            float(train_logprobs.double().mean()),
+            float(rollout_logprobs.double().mean()),
+        )
+        summary = {
+            "rollout": None if rollout_id is None else int(rollout_id),
+            "mb": [int(index) for index in microbatch],
+            "n": int(n),
+            "train_logprob_mean": lp_ref_x + lp_sx / n,
+            "rollout_logprob_mean": lp_ref_y + lp_sy / n,
+            "train_prob_mean": prob_ref_x + prob_sx / n,
+            "rollout_prob_mean": prob_ref_y + prob_sy / n,
+            "prob_pearson": _pearson_from_sums(n, *local_prob_sums),
+            "prob_abs_max": metrics["train_rollout_prob_abs_max"],
+            "prob_abs_p99": metrics["train_rollout_prob_max_microbatch_abs_p99"],
+            "logprob_pearson": _pearson_from_sums(n, *local_lp_sums),
+            "logprob_abs_max": metrics["train_rollout_logprob_abs_max"],
+            "logprob_abs_p99": metrics["train_rollout_logprob_max_microbatch_abs_p99"],
+            "buckets": bucket_summary,
+        }
+        logger.info("[fsdp_turbo] consistency %s", json.dumps(summary, sort_keys=True))
+    return metrics
+
+
+def finalize_consistency_metrics(metrics: dict[str, float]) -> None:
+    """Convert accumulated centered sums into step-level ratios in place.
+
+    Called after the data-group all-reduce. The centered sums and counts are
+    removed so the step log keeps only interpretable values.
+    """
+    count = metrics.pop("train_rollout_prob_count", None)
+    if count is None:
+        return
+    n = float(count)
+    keys = {
+        "prob": (
+            "train_rollout_prob_sum_x",
+            "train_rollout_prob_sum_y",
+            "train_rollout_prob_sum_xy",
+            "train_rollout_prob_sum_x2",
+            "train_rollout_prob_sum_y2",
+        ),
+        "logprob": (
+            "train_rollout_logprob_sum_x",
+            "train_rollout_logprob_sum_y",
+            "train_rollout_logprob_sum_xy",
+            "train_rollout_logprob_sum_x2",
+            "train_rollout_logprob_sum_y2",
+        ),
+    }
+    for label, names in keys.items():
+        values = [metrics.pop(name, None) for name in names]
+        if any(value is None for value in values):
+            continue
+        metrics[f"train_rollout_{label}_pearson"] = _pearson_from_sums(n, *values, minimum_n=0.0)
+    for name in _CONSISTENCY_BUCKET_NAMES:
+        bucket_count = metrics.pop(f"train_rollout_bucket_count_{name}", None)
+        prob_sum = metrics.pop(f"train_rollout_prob_abs_sum_{name}", None)
+        lp_sum = metrics.pop(f"train_rollout_logprob_abs_sum_{name}", None)
+        if bucket_count is None or bucket_count <= 0.0:
+            continue
+        if prob_sum is not None:
+            metrics[f"train_rollout_prob_abs_diff_{name}"] = prob_sum / bucket_count
+        if lp_sum is not None:
+            metrics[f"train_rollout_logprob_abs_diff_{name}"] = lp_sum / bucket_count
+
+
 def grpo_microbatch_loss(
     model: torch.nn.Module,
     args,
@@ -341,12 +817,22 @@ def grpo_microbatch_loss(
     *,
     step_sample_count: float | None = None,
     step_token_count: float | None = None,
+    routing_replay: Any | None = None,
+    rollout_id: int | None = None,
+    consistency_shifts: Mapping[str, float] | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute GRPO clipped-surrogate loss for one microbatch.
 
     Accumulate per-sample masked token means over the complete step. The actor
     supplies data-group-averaged sample/token counts for unequal ranks; absent
     overrides, use the complete local batch rather than this microbatch.
+
+    ``--use-rollout-entropy`` reports the per-token policy entropy as the
+    ``entropy_loss`` metric (Megatron parity, monitoring only: the entropy
+    bonus stays unimplemented, ``entropy_coef`` must remain 0). The aggregate
+    follows the loss regime: the per-sample masked mean by default, the
+    global token-weighted mean (same denominator as ``pg_loss``) under
+    ``--calculate-per-token-loss`` / token-global normalization.
     """
     tokens = rollout_data["tokens"]
     total_lengths = rollout_data["total_lengths"]
@@ -355,14 +841,49 @@ def grpo_microbatch_loss(
     advantages = rollout_data["advantages"]
     old_log_probs = rollout_data["rollout_log_probs" if args.use_rollout_logprobs else "log_probs"]
 
-    input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], device)
-    token_log_probs = _forward_token_log_probs(
-        model, input_ids, attention_mask, temperature=float(getattr(args, "rollout_temperature", 1.0))
-    )
+    if routing_replay is not None:
+        # Drop any payload left by a previous microbatch; the forward below
+        # installs the current one. The actor clears it again after backward.
+        routing_replay.clear()
 
+    input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], device)
+    if routing_replay is not None:
+        _, _, ulysses_size = _ulysses_cp_context()
+        routing_replay.begin_padded(
+            rollout_data,
+            microbatch,
+            input_ids.shape[1],
+            device,
+            rollout_id=rollout_id,
+            cp_size=ulysses_size,
+        )
+    entropy_stash = {} if getattr(args, "use_rollout_entropy", False) else None
+    token_log_probs = _forward_token_log_probs(
+        model,
+        input_ids,
+        attention_mask,
+        temperature=float(args.rollout_temperature),
+        entropy_stash=entropy_stash,
+    )
+    position_entropy = None
+    if entropy_stash is not None:
+        position_entropy = entropy_stash.get("entropy")
+        if position_entropy is None:
+            raise RuntimeError(
+                "use_rollout_entropy requested but the fused forward produced no token entropy. "
+                "Install the LM-head capture via install_entropy_head_capture."
+            )
+
+    train_side_log_probs = rollout_data.get("log_probs")
+    rollout_log_probs = rollout_data.get("rollout_log_probs")
+    train_side: list[torch.Tensor] = []
+    rollout_side: list[torch.Tensor] = []
+    consistency_masks: list[torch.Tensor] = []
     ratio_clipped_frac = 0.0
     pg_losses: list[torch.Tensor] = []
     sampled_nlls: list[torch.Tensor] = []
+    sampled_entropies: list[torch.Tensor] = []
+    sampled_entropy_sums: list[torch.Tensor] = []
     for row, sample_index in enumerate(microbatch):
         total_length = int(total_lengths[sample_index])
         response_length = int(response_lengths[sample_index])
@@ -371,8 +892,29 @@ def grpo_microbatch_loss(
         adv = advantages[sample_index].to(device=new_logp.device, dtype=torch.float32)
         mask = loss_masks[sample_index].to(device=new_logp.device, dtype=torch.float32)
 
-        clip_eps = float(getattr(args, "eps_clip", 0.2))
-        high = getattr(args, "eps_clip_high", None)
+        if position_entropy is not None:
+            response_entropy = _slice_response_log_probs(position_entropy, row, total_length, response_length)
+            sampled_entropies.append((response_entropy * mask).sum() / mask.sum().clamp(min=1.0))
+            sampled_entropy_sums.append((response_entropy * mask).detach().sum())
+
+        if train_side_log_probs is not None:
+            train_side.append(train_side_log_probs[sample_index].to(device=new_logp.device, dtype=new_logp.dtype))
+        else:
+            # --use-rollout-logprobs without the mismatch recompute: the fresh
+            # training forward is the train-side reference.
+            train_side.append(new_logp.detach())
+        if rollout_log_probs is not None:
+            rollout_row = rollout_log_probs[sample_index]
+            if rollout_row.numel() != response_length:
+                raise ValueError(
+                    f"rollout_log_probs[{sample_index}] has {rollout_row.numel()} entries "
+                    f"but the response has {response_length} tokens"
+                )
+            rollout_side.append(rollout_row.to(device=new_logp.device, dtype=new_logp.dtype))
+        consistency_masks.append(mask)
+
+        clip_eps = float(args.eps_clip)
+        high = args.eps_clip_high
         high = clip_eps if high is None else float(high)
         # The shared helper is torch.compile-decorated for CUDA. Its eager
         # function keeps the same math without invoking CUDA Inductor on NPU.
@@ -384,7 +926,7 @@ def grpo_microbatch_loss(
             adv.detach(),
             clip_eps,
             high,
-            getattr(args, "eps_clip_c", None),
+            args.eps_clip_c,
         )
         with torch.no_grad():
             ratio_clipped_frac += ((clipped * mask).sum() / mask.sum().clamp(min=1.0)).item() / len(microbatch)
@@ -395,7 +937,7 @@ def grpo_microbatch_loss(
     from relax.algorithms import get_algorithm
 
     is_token_global = get_algorithm(args.advantage_estimator).advantage_normalization == "token_global"
-    if is_token_global or getattr(args, "calculate_per_token_loss", False):
+    if is_token_global or args.calculate_per_token_loss:
         # Weight sample means by supervised tokens so microbatch gradients sum to the global token mean.
         local_total = step_token_count
         if local_total is None:
@@ -417,6 +959,30 @@ def grpo_microbatch_loss(
         "ratio_clipped_frac": ratio_clipped_frac,
         "sampled_nll": float(torch.stack(sampled_nlls).mean().item()),
     }
+    # Megatron parity for --use-rollout-entropy: the policy entropy joins the
+    # metrics (train/entropy_loss) over the supervised response masks; the
+    # entropy bonus itself stays unimplemented (entropy_coef must be 0).
+    # Under the per-token loss regime the entropy follows the same global
+    # token weighting as pg_loss (sum over supervised response tokens divided
+    # by the step's supervised token count); otherwise it stays the
+    # sample-mean aggregate.
+    if sampled_entropies:
+        if is_token_global or args.calculate_per_token_loss:
+            metrics["entropy_loss"] = float(torch.stack(sampled_entropy_sums).sum().item() / local_total)
+        else:
+            metrics["entropy_loss"] = float(torch.stack(sampled_entropies).mean().item())
+    if args.get_mismatch_metrics:
+        with torch.no_grad():
+            metrics.update(
+                _consistency_micro_metrics(
+                    train_side,
+                    rollout_side,
+                    consistency_masks,
+                    microbatch=microbatch,
+                    rollout_id=rollout_id,
+                    shifts=consistency_shifts,
+                )
+            )
     return loss, metrics
 
 
@@ -487,7 +1053,12 @@ def sft_microbatch_loss(
     """
     tokens = rollout_data["tokens"]
     total_lengths = rollout_data["total_lengths"]
-    mm_kwargs = _collate_multimodal_inputs(rollout_data.get("multimodal_train_inputs"), microbatch, device)
+    mm_kwargs = _collate_multimodal_inputs(
+        rollout_data.get("multimodal_train_inputs"),
+        microbatch,
+        device,
+        preserve_vision_metadata=getattr(getattr(model, "model", model), "_relax_vision_metadata", False),
+    )
 
     eos_token_id = None
     for candidate in (model, getattr(model, "model", None)):  # unwrap FSDPTurbo
@@ -599,7 +1170,12 @@ def sft_microbatch_nll_stats(
     """
     tokens = rollout_data["tokens"]
     total_lengths = rollout_data["total_lengths"]
-    mm_kwargs = _collate_multimodal_inputs(rollout_data.get("multimodal_train_inputs"), microbatch, device)
+    mm_kwargs = _collate_multimodal_inputs(
+        rollout_data.get("multimodal_train_inputs"),
+        microbatch,
+        device,
+        preserve_vision_metadata=getattr(getattr(model, "model", model), "_relax_vision_metadata", False),
+    )
 
     input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], device)
     targets = _chunked_sft_targets(model, input_ids, rollout_data, microbatch)
@@ -1439,6 +2015,110 @@ def _exclude_frozen_visual_from_fsdp(model: torch.nn.Module, fsdp_plan: Any) -> 
     return True
 
 
+def _bucket_freeze_state(seen: int, frozen_count: int) -> bool | None:
+    """Map a counted parameter bucket to fully frozen / trainable / partial.
+
+    Returns True when every parameter is frozen, False when none is (or the
+    bucket is empty), and None when the bucket mixes both — whole-bucket
+    scoring cannot price that mix.
+    """
+    if seen == 0 or frozen_count == 0:
+        return False
+    return True if frozen_count == seen else None
+
+
+def _resolved_vision_freeze_state(model: torch.nn.Module) -> tuple[bool | None, bool | None] | None:
+    """Aggregate the visual subtree's actual freeze scopes after the policy.
+
+    Each scope is True (fully frozen), False (fully trainable), or None
+    (partially frozen). The tower scope covers the patch embedding, position
+    embedding and ViT blocks; the projection scope covers the merger and the
+    deepstack mergers — the same boundary the estimator's independent
+    tower/merger accounting scores, and the one Megatron splits on. The Qwen3.8
+    MFU estimator scores whole scopes only, so partial scopes must refuse the
+    estimate instead of over- or under-counting. Freeze regex semantics —
+    including negative lookaheads that keep single weights trainable — cannot
+    be reconstructed from name probes, so the post-freeze ``requires_grad``
+    state is the authoritative certification. Returns None when the model has
+    no visual parameters.
+    """
+    visual = getattr(getattr(model, "model", None), "visual", None)
+    if visual is None:
+        return None
+    tower_seen = tower_frozen = 0
+    projection_seen = projection_frozen = 0
+    for name, param in visual.named_parameters():
+        frozen = not param.requires_grad
+        if name.startswith(("merger.", "deepstack_merger_list.")):
+            projection_seen += 1
+            projection_frozen += frozen
+        else:
+            tower_seen += 1
+            tower_frozen += frozen
+    if not tower_seen and not projection_seen:
+        return None
+    return (_bucket_freeze_state(tower_seen, tower_frozen), _bucket_freeze_state(projection_seen, projection_frozen))
+
+
+def _resolved_ple_freeze_state(model: torch.nn.Module) -> tuple[bool | None, bool | None] | None:
+    """Aggregate the PLE parameters' actual freeze state after the build.
+
+    Each bucket is True (fully frozen), False (fully trainable), or None
+    (partially frozen — e.g. the force-frozen lookup plus a regex that freezes
+    only ``key_proj``). The Qwen3.8 MFU estimator scores whole buckets only, so
+    a partial bucket must refuse the estimate instead of collapsing it to the
+    trainable side and over-counting the frozen weights' backward work. The
+    non-VP build materializes the CPU n-gram lookup table with a forced freeze,
+    so the freeze regexes do not describe it; the built parameters are the
+    authoritative state. Returns None when the model has no PLE parameters.
+    """
+    lookup_seen = lookup_frozen = 0
+    projection_seen = projection_frozen = 0
+    for name, param in model.named_parameters():
+        if ".ple." not in name:
+            continue
+        frozen = not param.requires_grad
+        if name.endswith("ple_embedding.ngram_embedding.weight"):
+            lookup_seen += 1
+            lookup_frozen += frozen
+        else:
+            projection_seen += 1
+            projection_frozen += frozen
+    if not lookup_seen and not projection_seen:
+        return None
+    return (_bucket_freeze_state(lookup_seen, lookup_frozen), _bucket_freeze_state(projection_seen, projection_frozen))
+
+
+def _resolved_mtp_estimation_state(model: torch.nn.Module, sft_mode: bool, mtp_loss_scaling: float | None) -> dict:
+    """Build the MFU estimator's MTP recipe from the actual training mode.
+
+    The MTP loss — and with it the MTP head's forward — only runs when the SFT
+    forward receives labels; the patched qwen4_exp forward returns before the
+    MTP head when labels is None, so an RL actor reusing an MTP-enabled YAML
+    must not count the MTP layer. Detach switches are read from the built text
+    config (fsdp_turbo forwards ``turbo_config.model.mtp_detach_*`` there),
+    matching the detach behavior the built model actually applies.
+    """
+    config = getattr(model, "config", None)
+    text_cfg = getattr(config, "text_config", None) or config
+    depth = int(getattr(text_cfg, "mtp_num_layers", 0) or 0)
+    detach_paths = tuple(
+        path
+        for path, flag in (
+            ("embedding", "mtp_detach_embedding"),
+            ("backbone", "mtp_detach_backbone"),
+            ("lm-head", "mtp_detach_lm_head"),
+        )
+        if getattr(text_cfg, flag, False)
+    )
+    enable = depth > 0 and bool(mtp_loss_scaling) and sft_mode
+    return {
+        "enable_mtp_training": enable,
+        "mtp_num_layers": depth if enable else 0,
+        "mtp_detach_paths": detach_paths,
+    }
+
+
 def _materialize_frozen_visual(model: torch.nn.Module, fsdp_plan: Any, master_dtype: torch.dtype) -> None:
     """Place ignored vision weights on the compute device after checkpoint
     load."""
@@ -1670,6 +2350,66 @@ def _restore_qwen4_exp_nonpersistent_buffers(model: torch.nn.Module, device: str
     logger.info(f"[qwen4_exp] restored non-persistent rotary buffers on {len(restored)} modules")
 
 
+@contextmanager
+def _qwen4_exp_fsdp_order(model: torch.nn.Module, distributed: Any) -> Iterator[None]:
+    """Shard children first and resolve expert ownership in parent-first
+    order."""
+    from fsdp_turbo.distributed.fully_shard_parallel import fully_shard_parallel as fsp
+
+    get_modules = fsp.get_fsdp_modules
+    dense: dict[torch.nn.Module, dict] = {}
+
+    def _post_order(root: torch.nn.Module, fsdp_plan: Any, ignored_modules: set[str]) -> dict:
+        modules = get_modules(root, fsdp_plan, ignored_modules)
+        if root is not model:
+            return modules
+        # Turbo needs the original parent-first order to find each expert's nearest enclosing layer.
+        dense.update(modules)
+        return {unit: modules[unit] for _, unit in fsp._post_order_traverse(root) if unit in modules}
+
+    set_prefetch = fsp.set_modules_to_prefetch
+
+    def _configure(root, modules, plan, experts, moe_blocks):
+        if root is not model:
+            return set_prefetch(root, modules, plan, experts, moe_blocks)
+
+        # Turbo reuses these mappings for backward hooks and forward A2A waits.
+        if distributed.ep_plan is not None and distributed.ep_plan.apply_efsdp_modules:
+            owners, blocks = fsp.get_layer_expert_units(root, distributed.ep_plan, dense)
+            experts.clear()
+            experts.update(owners)
+            moe_blocks.clear()
+            moe_blocks.update(blocks)
+
+        if not plan.num_to_forward_prefetch:
+            return set_prefetch(root, modules, plan, experts, moe_blocks)
+        if plan.num_to_backward_prefetch:
+            set_prefetch(root, modules, replace(plan, num_to_forward_prefetch=0), experts, moe_blocks)
+
+        forward = replace(plan, num_to_backward_prefetch=0)
+        modules.clear()
+        if plan.prefetch_modules is None:
+            # Vision is optional. Only prefetch its blocks once the tower actually runs.
+            visual = getattr(model.model, "visual", None)
+            if visual is not None:
+                vision = {unit: dense.pop(unit) for unit in visual.modules() if unit in dense}
+                if vision:
+                    set_prefetch(root, vision, forward, experts, moe_blocks)
+            for unit in (model.model, model.model.get_input_embeddings()):
+                if unit in dense:
+                    modules[unit] = dense[unit]
+        modules.update(dense)
+        set_prefetch(root, modules, forward, experts, moe_blocks)
+
+    fsp.get_fsdp_modules = _post_order
+    fsp.set_modules_to_prefetch = _configure
+    try:
+        yield
+    finally:
+        fsp.get_fsdp_modules = get_modules
+        fsp.set_modules_to_prefetch = set_prefetch
+
+
 def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
     """Build and wrap Qwen3.8-Flash-Next with fsdp_turbo's consolidated
     modeling.
@@ -1741,16 +2481,33 @@ def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
     text_cfg.enable_ep_balance = False
     text_cfg.max_dup_experts_num = 2
     text_cfg.mtp_num_layers = int(getattr(turbo_config.model, "mtp_num_layers", 0) or 0)
+    for _flag in ("mtp_detach_embedding", "mtp_detach_backbone", "mtp_detach_lm_head"):
+        if hasattr(turbo_config.model, _flag):
+            setattr(text_cfg, _flag, bool(getattr(turbo_config.model, _flag)))
+
+    from .performance import attention_recompute_policy, configure_model, install_model_optimizations
+
+    performance_options = configure_model(turbo_config, text_cfg)
+    if not is_sft_mode(args) and (
+        performance_options.vision_load_balance
+        or performance_options.vision_frame_chunk_size
+        or performance_options.token_chunk_size
+        or performance_options.moe_implementation == "megamoe"
+    ):
+        raise ValueError("Vision balancing, token chunks and MegaMoE currently support SFT only")
 
     # Build only the meta skeleton here.  Materializing a complete model in
     # every rank before FSDP wrapping causes a ranks x full-model host-memory
     # peak, especially with fp32 master weights.
     with torch.device("meta"):
         model = Qwen4ExpForConditionalGeneration(model_config)
-    if is_sft_mode(args):
+    # GRPO needs the patched FP32 router when rollout routing replay feeds the
+    # controller into the router forward; SFT already uses it for parity.
+    if is_sft_mode(args) or getattr(args, "use_rollout_routing_replay", False):
         router_fp32 = Envs.RELAX_SFT_ROUTER_FP32
         patched_routers = enable_qwen4_router_fp32(model) if router_fp32 else 0
         logger.info(f"[qwen4_exp] router precision: fp32={router_fp32} patched_modules={patched_routers}")
+    install_model_optimizations(model, turbo_config, performance_options)
     convert_model_dtype(model, turbo_config.model.torch_dtype)
 
     from fsdp_turbo.models.qwen.modeling_qwen4_exp import restore_ngram_integer_buffers
@@ -1760,36 +2517,38 @@ def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
     _pin_fp_state_to_compute_dtype(model, turbo_config, torch_dtype)
     _apply_param_freeze(model, args)
     frozen_visual_replica = _exclude_frozen_visual_from_fsdp(model, turbo_config.distributed.fsdp_plan)
+    vision_freeze_state = _resolved_vision_freeze_state(model)
 
     # Clear the default ParallelState created by from_pretrained so FSDPTurbo uses the real plan.
     from fsdp_turbo.distributed.parallel_state import ParallelState, Singleton
 
     Singleton._instances.pop(ParallelState, None)
 
-    from fsdp_turbo.distributed.fully_shard_parallel import fully_shard_parallel as _fsp
+    if vp_enabled:
+        # Materialize the trainable table before VP shards its local slice onto the accelerator.
+        from fsdp_turbo.models.qwen.modeling_qwen4_exp import materialize_ngram_embedding_on_cpu
 
-    _orig_get_fsdp_modules = _fsp.get_fsdp_modules
-
-    def _get_fsdp_modules_post_order(model, fsdp_plan, ignored_modules):
-        fsdp_modules = {}
-        for name, module in _fsp._post_order_traverse(model):
-            for pattern, plan in fsdp_plan.apply_modules.items():
-                if _fsp.module_name_match(pattern, name) and name not in ignored_modules:
-                    fsdp_modules.setdefault(module, {}).update(plan)
-        if not fsdp_modules:
-            raise RuntimeError(f"[FSDP2] No module named {list(fsdp_plan.apply_modules.keys())}.")
-        return fsdp_modules
-
-    _fsp.get_fsdp_modules = _get_fsdp_modules_post_order
-    try:
-        if vp_enabled:
-            # Materialize the trainable table before VP shards its local slice onto the accelerator.
-            from fsdp_turbo.models.qwen.modeling_qwen4_exp import materialize_ngram_embedding_on_cpu
-
-            materialize_ngram_embedding_on_cpu(model, dtype=torch.bfloat16, hf_dir=model_path, freeze=False)
+        materialize_ngram_embedding_on_cpu(model, dtype=torch.bfloat16, hf_dir=model_path, freeze=False)
+    with (
+        attention_recompute_policy(turbo_config, performance_options),
+        _qwen4_exp_fsdp_order(model, turbo_config.distributed),
+    ):
         turbo = FSDPTurbo(config=turbo_config, model=model)
-    finally:
-        _fsp.get_fsdp_modules = _orig_get_fsdp_modules
+
+    if performance_options.token_chunk_size:
+        from .performance_ops.token_chunks import initialize_token_distribution
+
+        initialize_token_distribution(turbo)
+    if performance_options.vision_load_balance:
+        from .performance_ops.vision import initialize_vision_distribution
+
+        initialize_vision_distribution(turbo)
+
+    if vision_freeze_state is not None:
+        # Post-freeze vision scopes for the MFU estimator: freeze regex
+        # semantics (e.g. negative lookaheads) cannot be reconstructed from
+        # name probes, so the estimator certifies from this actual state.
+        model.vision_freeze_state = vision_freeze_state
 
     # Materialize meta shards without replacing the already loaded VP table.
     # Restore non-persistent buffers separately because checkpoints omit them.
@@ -1820,6 +2579,13 @@ def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
 
         materialize_ngram_embedding_on_cpu(turbo, dtype=torch.bfloat16, hf_dir=model_path, freeze=True)
         _pin_ngram_tables_to_bf16(turbo)
+
+    ple_freeze_state = _resolved_ple_freeze_state(turbo.model)
+    if ple_freeze_state is not None:
+        # Post-build PLE state for the MFU estimator: without VP the build
+        # force-freezes the n-gram lookup table regardless of the freeze
+        # regexes, so the estimator certifies from this actual state.
+        turbo.model.ple_freeze_state = ple_freeze_state
 
     logger.info("[qwen4_exp] meta model materialized with local shards and wrapped by FSDPTurbo")
     return turbo

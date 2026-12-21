@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import json
 import os
 import time
 import uuid
@@ -27,6 +26,8 @@ from relax.agentic.inventory import InventoryRecorder
 from relax.agentic.pipeline import (
     GroupExport,
     GroupInput,
+    MissingSessionResourceReceipt,
+    RecoverableSessionFailure,
     RuntimeGroupError,
     SampleExport,
     SessionExport,
@@ -34,26 +35,34 @@ from relax.agentic.pipeline import (
     SessionShardProgress,
     SessionSpec,
     TrainingFieldArtifact,
+    UnconfirmedSessionResources,
 )
+from relax.agentic.pipeline.chat_template import render_prompt
 from relax.agentic.pipeline.session_capacity import SessionCapacity, SessionReservation
 from relax.agentic.profile import mark_sample_agentic_event
 from relax.agentic.session.state import check_messages
 from relax.agentic.startup_metrics import aggregate_first_request_metrics
+from relax.backends.sglang.admin_auth import admin_request_headers, get_engine_admin_headers
 from relax.distributed.replay_manager import replay_data_manager, rollout_kinds
 from relax.distributed.replay_manager.backend.sglang import post_generation_request
 from relax.engine.rollout import on_policy_distillation as opd
+from relax.utils import tracing
 from relax.utils.agentic_obs.records import utc_now
 from relax.utils.async_utils import finish_before_cancellation
 from relax.utils.http_utils import (
     get,
     init_http_client,
+    is_abort_acknowledged,
     is_expected_sglang_499,
     is_router_no_available_workers,
+    is_router_upstream_failure,
     post,
     router_routing_policies,
+    router_uses_pd_disaggregation,
     router_worker_base_urls,
 )
 from relax.utils.logging_utils import get_logger
+from relax.utils.model_assets import get_local_model_assets, load_model_assets
 from relax.utils.multimodal.config import MultimodalConfig
 from relax.utils.s3_model_loader import prepare_model_maybe_update_args
 from relax.utils.score_centering import (
@@ -68,6 +77,20 @@ from relax.utils.types import Sample
 
 logger = get_logger(__name__)
 _CLEANUP_GRACE_S = 5.0
+_RESAMPLE_ABORT_TIMEOUT_S = 10.0
+_PD_TRANSPORT_CODES = ("prefill_server_error", "decode_server_error")
+
+
+def _pd_failure_headers(response: httpx.Response) -> tuple[str, str]:
+    cleanup = "unconfirmed" if response.headers.get("x-sglang-pd-cleanup") == "unconfirmed" else "unknown"
+    code = response.headers.get("x-smg-error-code")
+    return cleanup, code if code in _PD_TRANSPORT_CODES else "unknown"
+
+
+def is_unconfirmed_pd_transport(error: httpx.HTTPStatusError) -> bool:
+    """Only router headers on a 502 establish an unconfirmed dispatch."""
+    cleanup, code = _pd_failure_headers(error.response)
+    return error.response.status_code == 502 and cleanup == "unconfirmed" and code in _PD_TRANSPORT_CODES
 
 
 def _http_failure_metadata(error: httpx.HTTPStatusError) -> tuple[str, str]:
@@ -76,13 +99,12 @@ def _http_failure_metadata(error: httpx.HTTPStatusError) -> tuple[str, str]:
     cleanup = "unknown"
     code = "unknown"
     try:
-        if error.response.headers.get("x-sglang-pd-cleanup") == "unconfirmed":
-            cleanup = "unconfirmed"
+        cleanup, code = _pd_failure_headers(error.response)
         if len(error.response.content) <= 16384:
             body = error.response.json()
             detail = body.get("error") if isinstance(body, dict) else None
             value = detail.get("code") if isinstance(detail, dict) else None
-            if value in ("decode_server_error", "prefill_internal_error", "no_available_workers"):
+            if value in (*_PD_TRANSPORT_CODES, "prefill_internal_error", "no_available_workers"):
                 code = value
             elif error.response.status_code == 424 and value == "pd_cancellation_unconfirmed":
                 # This router response does not carry the cleanup header.
@@ -92,47 +114,6 @@ def _http_failure_metadata(error: httpx.HTTPStatusError) -> tuple[str, str]:
         # Diagnostics must not replace the original HTTP error.
         pass
     return cleanup, code
-
-
-# Compiler calibration messages used to measure the chat-template prefix. Their
-# exact roles and text affect prefix subtraction, so changes require tokenizer
-# and template coverage rather than cosmetic editing.
-_DUMMY_MESSAGES = [
-    {"role": "system", "content": "You are a helpful assistant."},
-    {"role": "user", "content": "I am a user."},
-]
-
-
-# OpenAI stores historical function.arguments as JSON text, while current
-# Hugging Face tool-use templates such as Qwen3.5 expect a mapping. Match
-# SGLang serving_chat by decoding arguments only in this rendering copy.
-def _messages_for_chat_template(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    rendered_messages = list(messages)
-    for message_index, message in enumerate(messages):
-        tool_calls = message.get("tool_calls") or ()
-        rendered_tool_calls = list(tool_calls)
-        changed = False
-        for call_index, tool_call in enumerate(tool_calls):
-            function = tool_call["function"]
-            arguments = function.get("arguments")
-            if isinstance(arguments, str):
-                try:
-                    arguments = json.loads(arguments)
-                except json.JSONDecodeError as exc:
-                    raise ValueError("Assistant tool call function.arguments must be valid JSON.") from exc
-                if not isinstance(arguments, dict):
-                    raise ValueError("Assistant tool call function.arguments must be a JSON object.")
-                rendered_function = dict(function)
-                rendered_function["arguments"] = arguments
-                rendered_tool_call = dict(tool_call)
-                rendered_tool_call["function"] = rendered_function
-                rendered_tool_calls[call_index] = rendered_tool_call
-                changed = True
-        if changed:
-            rendered_message = dict(message)
-            rendered_message["tool_calls"] = rendered_tool_calls
-            rendered_messages[message_index] = rendered_message
-    return rendered_messages
 
 
 @dataclass(frozen=True)
@@ -216,6 +197,7 @@ class EncodedMessages:
     backend_video_data: list[str] = field(default_factory=list)
     multimodal_train_inputs: dict[str, Any] | None = None
     timing: dict[str, float] = field(default_factory=dict)
+    generation_prompt: str | None = None
 
 
 @dataclass
@@ -237,6 +219,15 @@ class BackendContextLengthExceededError(RuntimeError):
     """The generation backend rejected a request whose context is too long."""
 
 
+class BackendRequestConflictError(RuntimeError):
+    """An earlier generation still owns this backend request ID."""
+
+
+class BackendDuplicateRequestError(httpx.HTTPStatusError):
+    """SGLang rejected this submission because its physical RID was already in
+    use."""
+
+
 class SGLangMessageCompiler:
     """Message compiler used by the Shard-owned SGLang adapter."""
 
@@ -247,86 +238,70 @@ class SGLangMessageCompiler:
         processor: Any,
         processor_pool: Any | None = None,
         apply_chat_template_kwargs: dict[str, Any] | None = None,
+        reasoning_parser: str | None = None,
         use_audio_in_video: bool = False,
         multimodal_config: Any | None = None,
         cpu_executor: Executor,
     ) -> None:
         self.tokenizer = tokenizer
+        assets, _ = get_local_model_assets(getattr(tokenizer, "name_or_path", None))
+        self.template_adapter = getattr(assets, "AGENTIC_CHAT_TEMPLATE", None)
+        tool_parser = getattr(assets, "AGENTIC_TOOL_PARSER", None)
+        self.tool_parser_adapter = load_model_assets(*tool_parser) if tool_parser else None
         self.processor = processor
         self.processor_pool = processor_pool
         self.apply_chat_template_kwargs = apply_chat_template_kwargs or {}
         self.use_audio_in_video = use_audio_in_video
         self.multimodal_config = multimodal_config
         self.cpu_executor = cpu_executor
+        self._capture_generation_prompt = False
+        if reasoning_parser:
+            from sglang.srt.parser.reasoning_parser import ReasoningParser
+
+            self._capture_generation_prompt = hasattr(ReasoningParser, "for_generation")
 
     def _build_prompt_sync(
         self,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
         chat_template_kwargs: dict[str, Any] | None,
-    ) -> tuple[str, list[int], int, dict[str, float]]:
+        observation: bool = False,
+        previous_message: dict[str, Any] | None = None,
+        previous_token: int | None = None,
+    ) -> tuple[str, list[int], int, dict[str, float], str | None]:
         template_started_at = time.monotonic()
-        prompt_text = self.tokenizer.apply_chat_template(
-            _messages_for_chat_template(messages),
-            tools=tools,
-            tokenize=False,
-            add_generation_prompt=True,
-            **(chat_template_kwargs or {}),
+        prompt_text, prefix, generation_prompt = render_prompt(
+            self.tokenizer,
+            messages,
+            tools,
+            chat_template_kwargs or {},
+            template_adapter=self.template_adapter,
+            capture_generation_prompt=self._capture_generation_prompt,
+            observation=observation,
+            previous_message=previous_message,
+            previous_token=previous_token,
         )
         template_elapsed_s = time.monotonic() - template_started_at
 
         tokenize_started_at = time.monotonic()
+        trim_length = len(self.tokenizer.encode(prefix, add_special_tokens=False)) if prefix else 0
         backend_prompt_ids = list(self.tokenizer.encode(prompt_text, add_special_tokens=False))
-        tokenize_elapsed_s = time.monotonic() - tokenize_started_at
-        return (
-            prompt_text,
-            backend_prompt_ids,
-            0,
-            {
-                "apply_chat_template_elapsed_s": template_elapsed_s,
-                "tokenizer_encode_elapsed_s": tokenize_elapsed_s,
-            },
-        )
-
-    def _build_observation_prompt_sync(
-        self,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]] | None,
-        chat_template_kwargs: dict[str, Any] | None,
-    ) -> tuple[str, list[int], int, dict[str, float]]:
-        template_kwargs = chat_template_kwargs or {}
-        rendered_messages = _messages_for_chat_template(messages)
-        template_started_at = time.monotonic()
-        dummy_prompt = self.tokenizer.apply_chat_template(
-            _DUMMY_MESSAGES,
-            tools=tools,
-            tokenize=False,
-            add_generation_prompt=False,
-            **template_kwargs,
-        ).rstrip("\n")
-        formatted_prompt = self.tokenizer.apply_chat_template(
-            _DUMMY_MESSAGES + rendered_messages,
-            tools=tools,
-            tokenize=False,
-            add_generation_prompt=True,
-            **template_kwargs,
-        )
-        template_elapsed_s = time.monotonic() - template_started_at
-
-        tokenize_started_at = time.monotonic()
-        trim_length = len(self.tokenizer.encode(dummy_prompt, add_special_tokens=False))
-        backend_prompt_ids = list(self.tokenizer.encode(formatted_prompt, add_special_tokens=False))
-        tokenize_elapsed_s = time.monotonic() - tokenize_started_at
         if trim_length:
             backend_prompt_ids = backend_prompt_ids[trim_length:]
+        if observation and generation_prompt:
+            # The delta compiler drops the dummy prefix before sending this turn.
+            header_start = len(prompt_text) - len(generation_prompt)
+            if not backend_prompt_ids or not prompt_text.startswith(prefix, 0, header_start):
+                generation_prompt = None
         return (
-            formatted_prompt,
+            prompt_text,
             backend_prompt_ids,
             trim_length,
             {
                 "apply_chat_template_elapsed_s": template_elapsed_s,
-                "tokenizer_encode_elapsed_s": tokenize_elapsed_s,
+                "tokenizer_encode_elapsed_s": time.monotonic() - tokenize_started_at,
             },
+            generation_prompt,
         )
 
     async def _run_processor_async(
@@ -446,26 +421,28 @@ class SGLangMessageCompiler:
         audio_data = list(results[offset:])
         return image_data, audio_data, video_data, {"media_encode_elapsed_s": time.monotonic() - started_at}
 
-    async def _encode_with_prompt_builder(
+    async def _encode(
         self,
         messages: list[dict[str, Any]],
         *,
         tools: list[dict[str, Any]] | None,
         chat_template_kwargs: dict[str, Any] | None,
         multimodal_inputs: dict[str, Any] | None,
-        prompt_builder: Callable[
-            [list[dict[str, Any]], list[dict[str, Any]] | None, dict[str, Any] | None],
-            tuple[str, list[int], int, dict[str, float]],
-        ],
+        observation: bool = False,
+        previous_message: dict[str, Any] | None = None,
+        previous_token: int | None = None,
     ) -> EncodedMessages:
         total_started_at = time.monotonic()
         loop = asyncio.get_running_loop()
         prompt_future = loop.run_in_executor(
             self.cpu_executor,
-            prompt_builder,
+            self._build_prompt_sync,
             messages,
             tools,
             chat_template_kwargs,
+            observation,
+            previous_message,
+            previous_token,
         )
         if multimodal_inputs is not None:
             multimodal_future = loop.run_in_executor(
@@ -482,11 +459,11 @@ class SGLangMessageCompiler:
         normalized_multimodal_inputs = None
         multimodal_timing: dict[str, float] = {}
         if multimodal_future is None:
-            prompt_text, backend_prompt_ids, trim_length, prompt_timing = await prompt_future
+            prompt_result = await prompt_future
         else:
             prompt_result, multimodal_result = await asyncio.gather(prompt_future, multimodal_future)
-            prompt_text, backend_prompt_ids, trim_length, prompt_timing = prompt_result
             normalized_multimodal_inputs, multimodal_timing = multimodal_result
+        prompt_text, backend_prompt_ids, trim_length, prompt_timing, generation_prompt = prompt_result
         has_media = normalized_multimodal_inputs is not None and any(
             normalized_multimodal_inputs.get(key) for key in ("images", "videos", "audio")
         )
@@ -521,6 +498,7 @@ class SGLangMessageCompiler:
             backend_video_data=video_data,
             multimodal_train_inputs=multimodal_train_inputs,
             timing=timing,
+            generation_prompt=generation_prompt,
         )
 
     async def encode_messages(
@@ -531,12 +509,11 @@ class SGLangMessageCompiler:
         chat_template_kwargs: dict[str, Any] | None = None,
         multimodal_inputs: dict[str, Any] | None = None,
     ) -> EncodedMessages:
-        return await self._encode_with_prompt_builder(
+        return await self._encode(
             messages,
             tools=tools,
             chat_template_kwargs=chat_template_kwargs,
             multimodal_inputs=multimodal_inputs,
-            prompt_builder=self._build_prompt_sync,
         )
 
     async def encode_observation_delta(
@@ -546,13 +523,17 @@ class SGLangMessageCompiler:
         tools: list[dict[str, Any]] | None,
         chat_template_kwargs: dict[str, Any] | None = None,
         multimodal_inputs: dict[str, Any] | None = None,
+        previous_message: dict[str, Any] | None = None,
+        previous_token: int | None = None,
     ) -> EncodedMessages:
-        return await self._encode_with_prompt_builder(
+        return await self._encode(
             messages_delta,
             tools=tools,
             chat_template_kwargs=chat_template_kwargs,
             multimodal_inputs=multimodal_inputs,
-            prompt_builder=self._build_observation_prompt_sync,
+            observation=True,
+            previous_message=previous_message,
+            previous_token=previous_token,
         )
 
 
@@ -579,11 +560,25 @@ def _is_context_length_error(error: httpx.HTTPStatusError) -> bool:
     return "maximum context length" in response_text or "Requested token count exceeds" in response_text
 
 
+def _is_duplicate_request(error: httpx.HTTPStatusError, wire_id: str) -> bool:
+    if error.response.status_code != 400:
+        return False
+    try:
+        body = error.response.json()
+    except ValueError:
+        return False
+    detail = body.get("error") if isinstance(body, dict) else None
+    return isinstance(detail, dict) and detail.get("message") == f"Duplicate request ID detected: {wire_id}"
+
+
 @dataclass
 class _BackendAttempt:
     wire_id: str
     targets: set[str]
     send_done: asyncio.Event = field(default_factory=asyncio.Event)
+    abort_requested: bool = False
+    pending_dispatch: bool = False
+    require_abort_ack: bool = False
 
 
 class SGLangBackendAdapter:
@@ -591,9 +586,6 @@ class SGLangBackendAdapter:
 
     def __init__(self, args: Namespace) -> None:
         self._args = args
-        self._session_lifecycle = args.agentic_session_lifecycle
-        if getattr(args, "router_decode_policy", None) == "session_least_load" and not self._session_lifecycle:
-            raise ValueError("session_least_load requires agentic_session_lifecycle for binding cleanup")
         init_http_client(args)
         self._native_replay = None
         if replay_dir := args.agentic_native_replay_dir:
@@ -603,22 +595,26 @@ class SGLangBackendAdapter:
         self._resources = load_agentic_compiler_resources(args)
         if score_centering_enabled(args):
             resolve_score_centering_vocab_size(args)
-        self._requests: dict[str, _BackendAttempt] = {}
-        self._session_endpoints: dict[str, set[str]] = {}
-        self._session_route_seals: set[str] = set()
+        # None reserves a rejected logical ID while its replay cleanup finishes.
+        self._requests: dict[str, _BackendAttempt | None] = {}
         # Worker discovery and cleanup must not queue behind routed generation.
         # Managed generation also uses this client and is already bounded by request permits.
-        self._managed_http = httpx.AsyncClient(timeout=None, limits=httpx.Limits(max_connections=None))
+        self._managed_http = httpx.AsyncClient(
+            timeout=None, limits=httpx.Limits(max_connections=None), trust_env=False
+        )
         self.tokenizer = self._resources.tokenizer
         self.compiler = SGLangMessageCompiler(
             tokenizer=self._resources.tokenizer,
             processor=self._resources.processor,
             processor_pool=self._resources.processor_pool,
             apply_chat_template_kwargs=args.apply_chat_template_kwargs,
+            reasoning_parser=getattr(args, "agentic_reasoning_parser", None),
             use_audio_in_video=args.use_audio_in_video,
             multimodal_config=MultimodalConfig.from_args(args),
             cpu_executor=self._resources.cpu_executor,
         )
+        self.template_adapter = self.compiler.template_adapter
+        self.tool_parser_adapter = self.compiler.tool_parser_adapter
 
     @property
     def _router_url(self) -> str:
@@ -641,9 +637,15 @@ class SGLangBackendAdapter:
         fail_fast_no_workers: bool = False,
         lora_path: str | None = None,
         engine_url: str | None = None,
+        can_resample: Callable[[], bool] | None = None,
+        headers: dict[str, str] | None = None,
     ) -> BackendGenerateResult:
         if (lora_path is None) != (engine_url is None):
             raise ValueError("managed generation requires both a version and an engine endpoint")
+        # Registration below is synchronous up to the first await. Keep the original
+        # owner until its send or abort has settled, including after a lost response.
+        if request_id in self._requests:
+            raise BackendRequestConflictError(f"Backend request ID is still in use: {request_id}")
         producer = replay_data_manager.register_producer(rollout_kinds(self._args))
         payload = {
             "input_ids": input_ids,
@@ -664,53 +666,131 @@ class SGLangBackendAdapter:
             payload["audio_data"] = list(audio_data)
         if video_data:
             payload["video_data"] = video_data
-        if session_id and self._session_lifecycle:
-            # The full input_ids remain authoritative; session_id only tags
-            # the resulting radix leaves for terminal cleanup.
-            payload["session_id"] = session_id
         if lora_path is not None:
             payload["lora_path"] = lora_path
-            if session_id:
-                self._session_endpoints.setdefault(session_id, set()).add(engine_url)
-        headers = None
         if session_id and any(
             policy in ("consistent_hashing", "manual", "session_least_load")
             for policy in router_routing_policies(self._args)
         ):
-            headers = {"X-SMG-Routing-Key": session_id}
+            headers = {**(headers or {}), "X-SMG-Routing-Key": session_id}
         recorder = getattr(self, "_native_replay", None)
-        capture_seq = (
-            recorder.record_request(payload, session_id=session_id, routing_key=session_id if headers else None)
-            if recorder is not None
-            else None
-        )
+        send = self._managed_post if engine_url else post
+
+        async def post_once(url: str, payload: dict, **kwargs: Any) -> dict:
+            if recorder is None:
+                return await send(url, payload, **kwargs)
+            # A resample has its own wire RID and terminal response or error.
+            seq = recorder.record_request(
+                payload, session_id=session_id, routing_key=(headers or {}).get("X-SMG-Routing-Key")
+            )
+            sent_at = time.monotonic()
+            try:
+                output = await send(url, payload, **kwargs)
+            except BaseException as error:
+                recorder.record_exception(seq, error, elapsed_s=time.monotonic() - sent_at)
+                raise
+            recorder.record_response(seq, output, elapsed_s=time.monotonic() - sent_at)
+            return output
+
         started = time.monotonic()
         attempt = _BackendAttempt(payload["rid"], {engine_url} if engine_url else set())
         self._requests[request_id] = attempt
+        previous_failure: httpx.HTTPStatusError | None = None
+        upstream_failure: httpx.HTTPStatusError | None
+
+        def resample_allowed() -> bool:
+            return not attempt.abort_requested and (can_resample is None or can_resample())
 
         async def post_to_router(url: str, payload: dict, **kwargs: Any) -> dict:
+            nonlocal upstream_failure
+            # Opening a replay attempt can yield after registering the replacement.
+            if attempt.pending_dispatch:
+                if not resample_allowed():
+                    assert previous_failure is not None
+                    raise previous_failure
+                attempt.pending_dispatch = False
             # A lost response may already have produced tokens on a worker.
             kwargs["max_retries"] = 1
             try:
-                return await post(url, payload, **kwargs)
+                return await post_once(url, payload, **kwargs)
             except httpx.HTTPStatusError as error:
                 if is_router_no_available_workers(error):
                     # Pause can race replay cleanup. The router confirmed there is no worker to abort.
-                    self._requests.pop(request_id, None)
+                    self._requests[request_id] = None
+                    if previous_failure is not None:
+                        # The Session's no-worker recovery would restart the original RID.
+                        raise previous_failure from error
+                elif _is_duplicate_request(error, attempt.wire_id) and not router_uses_pd_disaggregation(self._args):
+                    # This submission owns no work on the worker. A concurrent pause
+                    # must not abort the earlier generation that actually owns the RID.
+                    self._requests[request_id] = None
+                    raise BackendDuplicateRequestError(
+                        f"SGLang rejected /generate: Duplicate request ID detected: {attempt.wire_id}",
+                        request=error.request,
+                        response=error.response,
+                    ) from error
+                elif is_router_upstream_failure(error) and not router_uses_pd_disaggregation(self._args):
+                    upstream_failure = error
                 raise
 
+        max_resamples = getattr(self._args, "agentic_max_resamples", 1)
+        failed_rids: list[str] = []
         try:
-            output = await post_generation_request(
-                replay_data_manager,
-                self._managed_post if engine_url else post_to_router,
-                f"{engine_url or self._router_url}/generate",
-                payload,
-                headers=headers,
-                fail_fast_no_workers=fail_fast_no_workers,
-            )
+            while True:
+                upstream_failure = None
+                try:
+                    output = await post_generation_request(
+                        replay_data_manager,
+                        post_once if engine_url else post_to_router,
+                        f"{engine_url or self._router_url}/generate",
+                        payload,
+                        headers=headers,
+                        fail_fast_no_workers=fail_fast_no_workers,
+                    )
+                    break
+                except httpx.HTTPStatusError as error:
+                    if error is not upstream_failure or not attempt.wire_id or not resample_allowed():
+                        raise
+                    # Replay cleanup preserves the original HTTP failure if its caller
+                    # is cancelled while abandoning the failed generation.
+                    caller = asyncio.current_task()
+                    if caller is not None and caller.cancelling():
+                        raise asyncio.CancelledError from error
+                    if len(failed_rids) >= max_resamples:
+                        raise
+                    # Keep the logical ID reserved until every registered worker ACKs.
+                    attempt.require_abort_ack = True
+                    try:
+                        await asyncio.wait_for(
+                            self._abort_attempt(request_id, attempt, retain_request=True), _RESAMPLE_ABORT_TIMEOUT_S
+                        )
+                    except Exception as cleanup_error:
+                        error.add_note(f"Cannot confirm cleanup of {attempt.wire_id}: {cleanup_error!r}")
+                        raise error from cleanup_error
+                    if self._requests.get(request_id) is not attempt or not resample_allowed():
+                        raise
+                    previous_failure = error
+
+                failed_rids.append(attempt.wire_id)
+                # SGLang aborts by prefix. A late abort must match none of the other attempts.
+                while True:
+                    options = producer.request_options(evaluation=evaluation, request_id=uuid.uuid4().hex)
+                    rid = options["rid"]
+                    if not any(rid.startswith(old) or old.startswith(rid) for old in failed_rids):
+                        break
+                logger.warning(
+                    "Resampling uncommitted generation %s (%d/%d): old RID=%s new RID=%s",
+                    request_id,
+                    len(failed_rids),
+                    max_resamples,
+                    attempt.wire_id,
+                    rid,
+                )
+                payload = {**payload, **options}
+                attempt.send_done.set()
+                attempt = _BackendAttempt(rid, set(), pending_dispatch=True, require_abort_ack=True)
+                self._requests[request_id] = attempt
         except httpx.HTTPStatusError as error:
-            if recorder is not None:
-                recorder.record_exception(capture_seq, error, elapsed_s=time.monotonic() - started)
             aborted = is_expected_sglang_499(error)
             if not aborted:
                 pd_cleanup, backend_code = _http_failure_metadata(error)
@@ -727,6 +807,8 @@ class SGLangBackendAdapter:
                 )
             if aborted or error.response.status_code == 400:
                 self._requests.pop(request_id, None)
+            if isinstance(error, BackendDuplicateRequestError):
+                raise
             if _is_context_length_error(error):
                 raise BackendContextLengthExceededError(error.response.text) from error
             if aborted:
@@ -738,16 +820,12 @@ class SGLangBackendAdapter:
                     elapsed=time.monotonic() - started,
                 )
             raise
-        except BaseException as error:
-            if recorder is not None:
-                recorder.record_exception(capture_seq, error, elapsed_s=time.monotonic() - started)
-            raise
         finally:
             attempt.send_done.set()
+            if self._requests.get(request_id) is None or attempt.pending_dispatch:
+                self._requests.pop(request_id, None)
         self._requests.pop(request_id, None)
         elapsed = time.monotonic() - started
-        if recorder is not None:
-            recorder.record_response(capture_seq, output, elapsed_s=elapsed)
         meta_info = dict(output["meta_info"])
         # A sealed body must survive parsing only if its manifest reaches the Session.
         with producer.response(meta_info, evaluation=evaluation):
@@ -836,8 +914,9 @@ class SGLangBackendAdapter:
         return response.json()
 
     async def _abort_control_headers(self, targets: set[str]) -> dict[str, dict[str, str]]:
+        control_headers = get_engine_admin_headers(self._args)
         if not os.environ.get("RELAX_HICACHE_ADMIN_KEY_FILE"):
-            return {}
+            return {url: control_headers for url in targets} if control_headers else {}
 
         # The admin credential is only for confirmed P control endpoints. The
         # legacy URL-only discovery cannot establish a worker's role.
@@ -860,20 +939,28 @@ class SGLangBackendAdapter:
             raise RuntimeError("Cannot authenticate backend abort for an unknown worker")
 
         prefill_targets = {url for url in targets if roles[url] == "prefill"}
+        result = {url: control_headers for url in targets - prefill_targets} if control_headers else {}
         if not prefill_targets:
-            return {}
+            return result
         headers = getattr(self, "_hicache_abort_headers", None)
         if headers is None:
             from relax.backends.sglang.hicache_weight_namespace import load_hicache_admin_key
 
-            headers = {"Authorization": f"Bearer {load_hicache_admin_key()}"}
+            headers = admin_request_headers(load_hicache_admin_key())
             self._hicache_abort_headers = headers
-        return {url: headers for url in prefill_targets}
+        return result | {url: headers for url in prefill_targets}
 
     async def abort_request(self, request_id: str, *, retain_request: bool = False) -> None:
         attempt = self._requests.get(request_id)
         if attempt is None:
             return
+        # Latch before discovery or worker I/O so recovery cannot launch a replacement.
+        attempt.abort_requested = True
+        if attempt.pending_dispatch:
+            return
+        await self._abort_attempt(request_id, attempt, retain_request=retain_request)
+
+    async def _abort_attempt(self, request_id: str, attempt: _BackendAttempt, *, retain_request: bool) -> None:
         targets = attempt.targets
         if not targets:
             targets.update(await self._worker_urls())
@@ -887,10 +974,14 @@ class SGLangBackendAdapter:
             return
 
         async def abort(url: str, *, final: bool) -> None:
+            if self._requests.get(request_id) is not attempt:
+                return
             kwargs: dict[str, Any] = {"client": self._managed_http}
             if url in control_headers:
                 kwargs["headers"] = control_headers[url]
-            await post(f"{url}/abort_request", {"rid": attempt.wire_id}, **kwargs)
+            reply = await post(f"{url}/abort_request", {"rid": attempt.wire_id}, **kwargs)
+            if attempt.require_abort_ack and not is_abort_acknowledged(reply):
+                raise RuntimeError(f"SGLang worker {url} did not acknowledge the abort for {attempt.wire_id}")
             if final:
                 targets.discard(url)
 
@@ -916,156 +1007,25 @@ class SGLangBackendAdapter:
             except asyncio.TimeoutError:
                 pass
 
-    async def close_session(self, session_id: str, *, timeout_s: float) -> bool:
-        """Confirm control delivery, retrying unconfirmed targets in three
-        bounded windows.
+    async def release_routing_key(self, session_id: str, *, timeout_s: float) -> None:
+        """Seal a sticky Router binding without touching engine KV caches.
 
-        Each window includes discovery and POSTs. An HTTP success is not proof
-        that scheduler/cache cleanup has completed.
+        Only session_least_load owns persistent bindings. Its seal ACK is a
+        routing receipt, not confirmation of request or physical cleanup.
         """
-        if not self._session_lifecycle:
-            self._session_endpoints.pop(session_id, None)
-            self._session_route_seals.discard(session_id)
-            return True
-
-        targets = self._session_endpoints.get(session_id)
-        pending = set(targets) if targets is not None else None
-        outcomes: dict[str, dict[str, Any]] = {}
-        seal_pending = (
-            getattr(self._args, "router_decode_policy", None) == "session_least_load"
-            and session_id not in self._session_route_seals
+        if getattr(self._args, "router_decode_policy", None) != "session_least_load":
+            return
+        receipt = await asyncio.wait_for(
+            post(
+                f"{self._router_url}/session_routes/close",
+                {"session_id": session_id},
+                max_retries=1,
+                client=self._managed_http,
+            ),
+            timeout=timeout_s,
         )
-
-        def endpoint(url: str) -> str:
-            try:
-                parsed = httpx.URL(url)
-                return f"{parsed.scheme}://{parsed.host}:{parsed.port}"
-            except Exception:
-                return "<invalid-worker-url>"
-
-        async def close_target(url: str) -> None:
-            key = endpoint(url)
-            try:
-                await post(
-                    f"{url}/close_session",
-                    {"session_id": session_id},
-                    max_retries=1,
-                    client=self._managed_http,
-                )
-            except Exception as error:
-                outcomes[key] = {
-                    "control_ack": "unknown",
-                    "error_type": type(error).__name__,
-                    "http_status": (error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None),
-                }
-            else:
-                # Save individual ACKs before waiting for slower peers.
-                outcomes[key] = {"control_ack": "http_success"}
-                pending.discard(url)
-
-        async def seal_route() -> None:
-            nonlocal seal_pending
-            # Routing seal is independent of physical worker cleanup. A failed
-            # seal must not prevent workers from receiving their close controls.
-            try:
-                receipt = await post(
-                    f"{self._router_url}/session_routes/close",
-                    {"session_id": session_id},
-                    max_retries=1,
-                    client=self._managed_http,
-                )
-                if not isinstance(receipt, dict) or receipt.get("sealed") is not True:
-                    raise RuntimeError("Router did not confirm the session routing seal")
-            except Exception as error:
-                outcomes["router_seal"] = {"control_ack": "unknown", "error_type": type(error).__name__}
-            else:
-                # 202 is only a seal ACK: uncertain requests stay owned by Router.
-                seal_pending = False
-                self._session_route_seals.add(session_id)
-                outcomes["router_seal"] = {"control_ack": "sealed"}
-
-        async def close_workers() -> None:
-            nonlocal pending
-            if pending is None:
-                urls = await self._worker_urls()
-                if not urls:
-                    raise RuntimeError("Cannot close a backend session without any worker targets")
-                pending = set(urls)
-            for url in pending:
-                outcomes[endpoint(url)] = {"control_ack": "unknown", "error_type": None, "http_status": None}
-            tasks = [asyncio.create_task(close_target(url)) for url in sorted(pending)]
-            try:
-                await asyncio.gather(*tasks)
-            finally:
-                for task in tasks:
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-
-        async def close_window() -> None:
-            if not seal_pending:
-                await close_workers()
-                return
-            # Start the seal first, but allow cleanup to progress independently
-            # if its HTTP response is lost. Both fit the existing window deadline.
-            tasks = [asyncio.create_task(seal_route()), asyncio.create_task(close_workers())]
-            try:
-                results = await asyncio.gather(*tasks, return_exceptions=True)
-                for result in results:
-                    if isinstance(result, BaseException):
-                        raise result
-            finally:
-                for task in tasks:
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-
-        confirmed = False
-        try:
-            for attempt in range(1, 4):
-                started = time.monotonic()
-                stage = "router_seal" if seal_pending else ("discovery" if pending is None else "targets")
-                error_type = None
-                try:
-                    await asyncio.wait_for(close_window(), timeout=timeout_s)
-                except Exception as error:
-                    error_type = type(error).__name__
-                if pending is not None and not seal_pending:
-                    stage = "targets"
-                    for url in pending:
-                        key = endpoint(url)
-                        if error_type is not None and outcomes.get(key, {}).get("error_type") is None:
-                            outcomes[key] = {"control_ack": "unknown", "error_type": error_type, "http_status": None}
-                if not seal_pending and pending is not None and not pending:
-                    if attempt > 1:
-                        logger.info(
-                            "Backend session close control recovered session_id=%s attempt=%d targets=%s",
-                            session_id,
-                            attempt,
-                            outcomes,
-                        )
-                    confirmed = True
-                    self._session_endpoints.pop(session_id, None)
-                    self._session_route_seals.discard(session_id)
-                    return True
-                logger.warning(
-                    "Backend session close control unconfirmed session_id=%s attempt=%d/3 stage=%s "
-                    "elapsed_s=%.3f error_type=%s targets=%s",
-                    session_id,
-                    attempt,
-                    stage,
-                    time.monotonic() - started,
-                    error_type,
-                    outcomes,
-                )
-                if attempt < 3:
-                    await asyncio.sleep(0.25)
-            return False
-        finally:
-            # Lost close controls retain their original endpoints for the next
-            # owned retry, independently of request-abort and process receipts.
-            if pending is not None and not confirmed:
-                self._session_endpoints[session_id] = set(pending)
+        if not isinstance(receipt, dict) or receipt.get("sealed") is not True:
+            raise RuntimeError("Router did not confirm the session routing seal")
 
     async def _worker_urls(self) -> list[str]:
         """Include unhealthy workers: health is not proof that a request
@@ -1230,6 +1190,7 @@ class _GroupShardReservation:
     launch_decision: Optional[asyncio.Future[bool]]
     released: asyncio.Event = field(default_factory=asyncio.Event)
     session_capacity: SessionReservation | None = None
+    missing_release_receipt: bool = False
 
 
 @dataclass(eq=False)
@@ -1252,6 +1213,7 @@ class RuntimeGroupStream:
     preparation_task: Optional["asyncio.Task[None]"] = None
     closing: bool = False
     runtime_admitted: bool = False
+    recoverable_infra_failed: bool = False
 
 
 def agentic_eval_concurrency_from_args(args: Namespace, eval_group_size: int) -> int:
@@ -1280,7 +1242,7 @@ class RuntimeDomain:
         # This per-agent release contract is independent of SessionCapacity.
         # Read only explicit command settings, never ambient process environment.
         release_intent = "0"
-        for setting in getattr(args, "agent_env", ()):
+        for setting in args.agent_env:
             key, separator, value = setting.partition("=")
             if key.strip() == "AGENT_REQUIRE_RESOURCE_RELEASE":
                 if not separator or value not in ("0", "1"):
@@ -1295,6 +1257,7 @@ class RuntimeDomain:
         self.concurrency = concurrency
         self._admission_coordinator = admission_coordinator
         self._resident_group_permits = asyncio.Semaphore(concurrency)
+        self._infra_failed_groups = 0
         per_node = getattr(args, "agentic_session_capacity_per_node", None)
         incremental = getattr(args, "agentic_incremental_session_start", False)
         if type(standalone_eager_session_generation) is not bool:
@@ -1305,7 +1268,7 @@ class RuntimeDomain:
         if standalone_eager_session_generation:
             if (
                 rollout_mode != "train"
-                or getattr(args, "n_samples_per_prompt", None) != 16
+                or args.n_samples_per_prompt != 16
                 or per_node not in (64, 68, 72)
                 or incremental is not True
                 or concurrency != 32
@@ -1358,7 +1321,7 @@ class RuntimeDomain:
         shard_entries, admission_coordinator = await service.runtime_resources.remote()
         node_ids = await asyncio.wait_for(
             asyncio.gather(*(handle.runtime_node_id.remote() for _name, handle in shard_entries)),
-            timeout=getattr(args, "rollout_engine_init_timeout", 3600.0),
+            timeout=args.rollout_engine_init_timeout,
         )
         if not shard_entries or any(not isinstance(node_id, str) or not node_id for node_id in node_ids):
             raise RuntimeGroupError("SessionShard node identity is required before starting groups")
@@ -1503,7 +1466,9 @@ class RuntimeDomain:
             self._inventory.preparation_failed(group_id, session_ids, error, started_at=prepare_started_at)
             raise
         self._inventory.record_group(group_id, group_input.samples, session_ids, started_at=prepare_started_at_utc)
+        trace_headers = tracing.current_headers()
         for spec in session_specs:
+            spec.trace_headers = trace_headers
             spec.observation_stage_id = f"session:{spec.session_id}:rollout"
             spec.observation_started_at = prepare_started_at_utc
         shard.group_streams[group_id] = stream
@@ -1639,6 +1604,10 @@ class RuntimeDomain:
                 ]
                 if candidates:
                     break
+                if self._reserved_group_shards and all(
+                    owner.missing_release_receipt for owner in self._reserved_group_shards.values()
+                ):
+                    raise RuntimeGroupError("Cannot admit the Group because of missing release receipts")
                 for shard in self._shards:
                     if shard.observer_task is not None and shard.observer_task.done():
                         shard.observer_task.result()
@@ -1927,7 +1896,13 @@ class RuntimeDomain:
             return
         await finish_before_cancellation(self._drop_group_and_release(stream), f"runtime-drop:{stream.group_id}")
 
+    def collect_infra_failure_metrics(self) -> dict[str, int]:
+        count, self._infra_failed_groups = self._infra_failed_groups, 0
+        return {"agentic/recovery/infra_failed_groups": count}
+
     async def _drop_group_and_release(self, stream: RuntimeGroupStream) -> None:
+        if stream.recoverable_infra_failed and not stream.dropping:
+            self._infra_failed_groups += 1
         stream.dropping = True
         # Keep announced exports attributable while their logical transfer ends.
         # Logical Group capacity is released before joining driver-local transfers.
@@ -1990,7 +1965,9 @@ class RuntimeDomain:
         """Replay resource receipts on transport failure; never silently lose
         credits."""
         attempts = 3 if self._session_capacity is not None else 1
-        for attempt in range(attempts):
+        attempt = 0
+        unconfirmed_retry_delay = 1.0
+        while attempt < attempts:
             try:
                 ref = (
                     stream.shard.handle.drop_group.remote(stream.group_id, reason=stream.stop_reason)
@@ -2016,8 +1993,25 @@ class RuntimeDomain:
                     self._capacity_cleanup_error = None
                 return
             except Exception as error:
-                if attempt + 1 < attempts:
-                    await asyncio.sleep(0.1 * (attempt + 1))
+                if stream.recoverable_infra_failed and isinstance(error, MissingSessionResourceReceipt):
+                    # No join can supply new proof. Keep the debit and the final
+                    # shutdown check, but do not poll a retired process forever.
+                    reservation = self._reserved_group_shards.get(stream.group_id)
+                    if reservation is not None:
+                        reservation.missing_release_receipt = True
+                        self._state_changed.set()
+                    logger.error("Retaining unresolved Session capacity for group_id=%s: %s", stream.group_id, error)
+                    return
+                if stream.recoverable_infra_failed and isinstance(error, UnconfirmedSessionResources):
+                    # Keep the physical debit and this single cleanup owner. Other
+                    # Groups can continue while real release receipts are pending.
+                    logger.warning("Retaining unconfirmed Group resources group_id=%s: %s", stream.group_id, error)
+                    await asyncio.sleep(unconfirmed_retry_delay)
+                    unconfirmed_retry_delay = min(2 * unconfirmed_retry_delay, 30.0)
+                    continue
+                attempt += 1
+                if attempt < attempts:
+                    await asyncio.sleep(0.1 * attempt)
                     continue
                 if self._session_capacity is not None:
                     self._capacity_cleanup_error = RuntimeGroupError(
@@ -2088,21 +2082,9 @@ class RuntimeDomain:
             logger.warning("Some Shards did not acknowledge startup metrics scope retirement")
 
     async def collect_agentic_kv_metrics(self) -> dict[str, float]:
-        if not self.args.agentic_program_admission and not getattr(self.args, "agentic_session_lifecycle", False):
+        if not self.args.agentic_program_admission:
             return {}
-        shard_metrics = await asyncio.gather(
-            *(shard.handle.agentic_kv_metrics.remote(reset=True) for shard in self._shards),
-            return_exceptions=True,
-        )
         metrics: dict[str, float] = {}
-        for snapshot in shard_metrics:
-            if isinstance(snapshot, BaseException):
-                continue
-            for key, value in snapshot.items():
-                if key == "session/lifecycle_enabled":
-                    metrics[key] = max(metrics.get(key, 0.0), float(value))
-                else:
-                    metrics[key] = metrics.get(key, 0.0) + float(value)
         if self._admission_coordinator is not None:
             try:
                 metrics.update(await self._admission_coordinator.metrics.remote(True))
@@ -2211,6 +2193,9 @@ async def _take_session_results(
         )
         export_error: Exception | None = None
         for result, session_result in result_pairs:
+            if isinstance(session_result, RecoverableSessionFailure):
+                stream.recoverable_infra_failed = True
+                session_result = None
             try:
                 _resolve_session_export(result, session_result)
             except Exception as error:
@@ -2222,7 +2207,9 @@ async def _take_session_results(
                 stream.first_request_barrier.set_exception(group_error)
             elif export_error is not None:
                 stream.first_request_barrier.set_exception(export_error)
-            elif any(session_result is None for _result, session_result in result_pairs):
+            elif stream.recoverable_infra_failed or any(
+                session_result is None for _result, session_result in result_pairs
+            ):
                 stream.first_request_barrier.set_result(False)
     except Exception as error:
         for result in results:

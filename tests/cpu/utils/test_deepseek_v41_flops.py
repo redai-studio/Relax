@@ -60,6 +60,12 @@ def test_v41_counts_concrete_gemm_shapes_and_frozen_router(forward_only, expecte
     assert flops(cfg, forward_only=forward_only) == pytest.approx(expected)
 
 
+def test_v41_selective_logits_only_discount_head_gemms():
+    cfg = config()
+    # Of eight backbone tokens only three run [4, 7] forward, dX and dW GEMMs.
+    assert flops(cfg, lm_head_tokens=3.0) == pytest.approx(15456 - 5 * 6 * 4 * 7)
+
+
 @pytest.mark.parametrize("forward_only, expected_extra", [(True, 1748), (False, 3348)])
 def test_v41_reuses_compression_and_indexing_across_layers(forward_only, expected_extra):
     baseline = config()
@@ -122,7 +128,19 @@ def test_v41_image_batch_logs_frozen_vision_flops_and_mfu(monkeypatch, vision_co
     monkeypatch.setattr(train_metric_utils, "Timer", lambda: timer)
     monkeypatch.setattr(train_metric_utils.tracking_utils, "log", lambda _, metrics, **kw: logs.update(metrics))
     train_metric_utils.log_perf_data_raw(
-        0, SimpleNamespace(wandb_always_use_train_step=False), True, FlopsCounter(vision_config), world_size=2
+        0,
+        SimpleNamespace(
+            wandb_always_use_train_step=False,
+            freeze_language_model=False,
+            freeze_vision_model=False,
+            freeze_vision_projection=False,
+            lora_rank=0,
+            freeze_params_name_list=None,
+            only_train_params_name_list=None,
+        ),
+        True,
+        FlopsCounter(vision_config),
+        world_size=2,
     )
 
     # Separate VisionInput forwards use 20² and 10² attention pairs. Padding the

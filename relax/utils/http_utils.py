@@ -4,6 +4,7 @@ import asyncio
 import ipaddress
 import json
 import multiprocessing
+import os
 import random
 import re
 import socket
@@ -53,11 +54,14 @@ def aiohttp_json_post_kwargs(payload: dict) -> dict:
     }
 
 
+def router_uses_pd_disaggregation(args: Namespace) -> bool:
+    return getattr(args, "_sglang_router_pd_disaggregation", getattr(args, "prefill_num_servers", None) is not None)
+
+
 def router_routing_policies(args: Namespace) -> tuple[str | None, ...]:
     """Return the policies used by the primary model's router."""
-    policy = getattr(args, "sglang_router_policy", None) or getattr(args, "router_policy", None)
-    has_pd = getattr(args, "_sglang_router_pd_disaggregation", args.prefill_num_servers is not None)
-    if has_pd:
+    policy = args.sglang_router_policy or getattr(args, "router_policy", None)
+    if router_uses_pd_disaggregation(args):
         return (
             getattr(args, "router_prefill_policy", None) or policy,
             getattr(args, "router_decode_policy", None) or policy,
@@ -95,19 +99,30 @@ def is_expected_sglang_499(error: httpx.HTTPStatusError) -> bool:
     return isinstance(message, str) and re.fullmatch(r"Request \S+ was aborted", message) is not None
 
 
-def is_router_no_available_workers(error: httpx.HTTPStatusError) -> bool:
-    """Match the router response emitted before a request is dispatched."""
-    if error.response.status_code != 503:
+def _is_router_error(error: httpx.HTTPStatusError, status: int, code: str) -> bool:
+    if error.response.status_code != status:
         return False
     try:
         body = error.response.json()
     except ValueError:
         return False
-    return (
-        isinstance(body, dict)
-        and isinstance(body.get("error"), dict)
-        and body["error"].get("code") == "no_available_workers"
-    )
+    detail = body.get("error") if isinstance(body, dict) else None
+    return isinstance(detail, dict) and detail.get("code") == code
+
+
+def is_router_no_available_workers(error: httpx.HTTPStatusError) -> bool:
+    """Match the router response emitted before a request is dispatched."""
+    return _is_router_error(error, 503, "no_available_workers")
+
+
+def is_router_upstream_failure(error: httpx.HTTPStatusError) -> bool:
+    """Match a failed upstream send whose dispatch status is unknown."""
+    return _is_router_error(error, 500, "call_upstream_request_error")
+
+
+def is_abort_acknowledged(reply: object) -> bool:
+    # Native SGLang returns an empty 200. Some workers return an explicit acknowledgment.
+    return reply in ("", {}) or (isinstance(reply, dict) and reply.get("success") is True and not reply.get("error"))
 
 
 def find_available_port(base_port: int):
@@ -239,14 +254,22 @@ def router_worker_base_urls(urls: Iterable[str]) -> list[str]:
     return list(dict.fromkeys(router_worker_base_url(url) for url in urls))
 
 
-async def get_router_worker_urls(router_base: str) -> list[str]:
+async def get_router_worker_urls(router_base: str, *, client: httpx.AsyncClient | None = None) -> list[str]:
     """Discover reachable, deduplicated worker URLs from the native router."""
-    response = await get(f"{router_base}/workers")
+    url = f"{router_base}/workers"
+    response = await get(url) if client is None else await get(url, client=client)
     return router_worker_base_urls(worker["url"] for worker in response["workers"])
 
 
 def run_router(args):
+    # The native router only contacts cluster workers. Isolate its child
+    # process from proxies configured for external services in the parent.
+    proxy_vars = {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}
+    saved = {key: value for key, value in os.environ.items() if key.lower() in proxy_vars}
     try:
+        for key in saved:
+            del os.environ[key]
+        os.environ["no_proxy"] = os.environ["NO_PROXY"] = "*"
         from sglang_router.launch_router import launch_router
 
         router = launch_router(args)
@@ -256,6 +279,10 @@ def run_router(args):
     except Exception as e:
         logger.info(e)
         return 1
+    finally:
+        os.environ.pop("no_proxy", None)
+        os.environ.pop("NO_PROXY", None)
+        os.environ.update(saved)
 
 
 def terminate_process(process: multiprocessing.Process, timeout: float = 1.0) -> None:
@@ -369,6 +396,7 @@ def init_http_client(args):
         _http_client = httpx.AsyncClient(
             limits=httpx.Limits(max_connections=_client_concurrency),
             timeout=httpx.Timeout(None),
+            trust_env=False,
         )
 
     # Optionally initialize distributed POST via Ray without changing interfaces
@@ -403,6 +431,7 @@ def _init_ray_distributed_post(args):
             self._client = httpx.AsyncClient(
                 limits=httpx.Limits(max_connections=max(1, concurrency)),
                 timeout=httpx.Timeout(None),
+                trust_env=False,
             )
 
         async def do_post(self, url, payload, max_retries=MAX_RETRIES, headers=None, fail_fast_no_workers=False):

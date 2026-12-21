@@ -88,10 +88,8 @@ the installed SGLang version. Compare them with the exact model and chat-templat
 
 ## Optional runtime controls
 
-Read this section only when Session lifecycle or program admission is enabled. Resolve values and dependencies with
+Read this section only when program admission is enabled. Resolve values and dependencies with
 [parameter-preflight.md](parameter-preflight.md).
-
-Session lifecycle terminal cleanup performs bounded `close_session` calls.
 
 Program admission runs before the fleet request permit. Protected requests bypass admission, stale or unavailable metrics
 fail open, and aged waiters bypass after the configured maximum wait.

@@ -13,12 +13,13 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 @pytest.mark.parametrize("marker", ["", '; platform_system == "Linux" and platform_machine == "x86_64"'])
-def test_runtime_check_accepts_only_documented_nccl_override(marker):
+def test_runtime_check_rejects_obsolete_nccl_override(marker):
     validator = _load_dependency_validator()
     line = (
         f"torch 2.11.0+cu130 has requirement nvidia-nccl-cu13==2.29.7{marker}, but you have nvidia-nccl-cu13 2.30.7.\n"
     )
-    validator(subprocess.CompletedProcess([], 1, line, ""))
+    with pytest.raises(RuntimeError, match="nvidia-nccl-cu13"):
+        validator(subprocess.CompletedProcess([], 1, line, ""))
     validator(subprocess.CompletedProcess([], 0, "No broken requirements found.\n", ""))
 
 
@@ -71,7 +72,7 @@ def test_copied_jit_source_dependencies_are_checked(tmp_path, monkeypatch, insta
 def test_fused_expert_dispatch_preserves_counts_and_gradients(monkeypatch):
     """Execute the patched method without CUDA/TE to check dispatch and
     padding."""
-    from types import SimpleNamespace
+    from types import MethodType, SimpleNamespace
 
     import torch
     from megatron.core.transformer.moe import experts
@@ -112,7 +113,13 @@ def test_fused_expert_dispatch_preserves_counts_and_gradients(monkeypatch):
         calls.append(True)
         return value * 2
 
-    module = SimpleNamespace(config=config, _use_grouped_tensor=False, _fused_ops=(fused,))
+    module = SimpleNamespace(
+        config=config,
+        _use_grouped_tensor=False,
+        _fused_ops=(fused,),
+        linear_fc2=SimpleNamespace(use_bias=False),
+    )
+    module._get_paged_stash_scope = MethodType(experts.TEGroupedMLP._get_paged_stash_scope, module)
     result = experts.TEGroupedMLP._fused_forward(module, hidden, counts, probs)
     result.sum().backward()
     torch.testing.assert_close(hidden.grad, torch.full_like(hidden, 2))

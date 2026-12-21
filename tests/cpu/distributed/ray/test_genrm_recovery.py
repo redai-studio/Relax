@@ -168,8 +168,8 @@ def test_genrm_placement_keeps_engines_inside_their_gpu_region(
 @pytest.mark.parametrize(
     ("elastic_config", "expected_width", "expected_memory_fraction"),
     [
-        (None, 8, 0.35),
-        ({"num_gpus_per_engine": 4, "engine_config": {"mem_fraction_static": 0.8}}, 4, 0.8),
+        (None, 4, 0.35),
+        ({"num_gpus_per_engine": 2, "engine_config": {"mem_fraction_static": 0.8, "attn_dp_size": 2}}, 2, 0.8),
     ],
     ids=["inherit-fixed-spec", "elastic-spec"],
 )
@@ -182,9 +182,13 @@ def test_genrm_scale_out_uses_same_width_for_placement_and_engine(
     args = SimpleNamespace(
         genrm_instances=None,
         genrm_model_path="/judge",
-        genrm_num_gpus=8,
-        genrm_num_gpus_per_engine=8,
-        genrm_engine_config={"mem_fraction_static": 0.35, "context_length": 16384},
+        hf_checkpoint="/policy",
+        debug_train_only=False,
+        rollout_engine_init_timeout=60,
+        genrm_elastic=True,
+        genrm_num_gpus=4,
+        genrm_num_gpus_per_engine=4,
+        genrm_engine_config={"base_gpu_id": 0, "mem_fraction_static": 0.35, "context_length": 16384},
         genrm_sampling_config=None,
         genrm_elastic_config=elastic_config,
         num_gpus_per_node=8,
@@ -203,17 +207,67 @@ def test_genrm_scale_out_uses_same_width_for_placement_and_engine(
     manager.args = manager_actor.options.return_value.remote.call_args.args[0]
     manager.port_window_index = 0
 
-    allocate, start_pool = Mock(), Mock()
+    # The new PG occupies different GPUs from the fixed engine.
+    allocate = Mock(return_value=("extra-pg", list(range(expected_width)), list(range(4, 4 + expected_width))))
     endpoint = ("localhost", 16500)
-    start_pool.return_value.get_engine_hosts_ports.return_value = [endpoint]
     monkeypatch.setattr(genrm_module, "allocate_replica", allocate)
-    monkeypatch.setattr(genrm_module, "_GenRMEnginePool", start_pool)
-    manager._bring_up_elastic(ElasticReplica(rank=1), deadline=10.0)
+    monkeypatch.setattr(genrm_module._GenRMEnginePool, "start_elastic", Mock())
+    monkeypatch.setattr(genrm_module._GenRMEnginePool, "get_engine_hosts_ports", Mock(return_value=[endpoint]))
+    replica = ElasticReplica(rank=1)
+    manager._bring_up_elastic(replica, deadline=10.0)
 
-    engine_args = start_pool.call_args.args[0]
-    server_args, _ = _compute_genrm_server_args(engine_args, 0, None, 16501, *endpoint, base_gpu_id=0)
+    engine_args = replica.pool.args
+    pg, _, index = replica.pool._resolve_placement(0)
+    server_args, _ = _compute_genrm_server_args(engine_args, 0, None, 16501, *endpoint, base_gpu_id=pg[2][index])
+    assert server_args["base_gpu_id"] == 4
+    assert server_args["attn_dp_size"] == (2 if elastic_config else 1)
     assert allocate.call_args.args[1] == engine_args.genrm_num_gpus == server_args["tp_size"] == expected_width
     assert server_args["mem_fraction_static"] == expected_memory_fraction
     assert server_args["context_length"] == 16384
-    assert manager.args.genrm_num_gpus_per_engine == 8
-    assert manager.args.genrm_engine_config == {"mem_fraction_static": 0.35, "context_length": 16384}
+    assert manager.args.genrm_num_gpus_per_engine == 4
+    assert manager.args.genrm_engine_config == {"base_gpu_id": 0, "mem_fraction_static": 0.35, "context_length": 16384}
+
+
+def test_genrm_sleep_comm_uses_instance_env_before_graph_default(monkeypatch):
+    monkeypatch.delenv("SGLANG_MEMORY_SAVER_CUDA_GRAPH", raising=False)
+    monkeypatch.setenv("SGLANG_NPU_SLEEP_COMM", "0")
+    manager = object.__new__(GenRMManager.__ray_metadata__.modified_class)
+    manager.args = SimpleNamespace(fp16=False, genrm_engine_config={"env_vars": {"SGLANG_NPU_SLEEP_COMM": "1"}})
+    assert manager._build_engine_env_vars()["SGLANG_MEMORY_SAVER_CUDA_GRAPH"] == "false"
+    manager.args.genrm_engine_config["env_vars"]["SGLANG_MEMORY_SAVER_CUDA_GRAPH"] = "true"
+    assert manager._build_engine_env_vars()["SGLANG_MEMORY_SAVER_CUDA_GRAPH"] == "true"
+
+
+def test_genrm_extra_env_vars_scoped_to_genrm_engines(monkeypatch):
+    monkeypatch.delenv("SGLANG_MEMORY_SAVER_CUDA_GRAPH", raising=False)
+    monkeypatch.setenv("SGLANG_NPU_SLEEP_COMM", "0")
+    # Whitespace around the separator is tolerated, like the rollout parser.
+    monkeypatch.setenv("RELAX_GENRM_EXTRA_ENV_VARS", "SGLANG_NPU_SLEEP_COMM=1, SGLANG_MEMORY_SAVER_CUDA_GRAPH=0")
+    manager = object.__new__(GenRMManager.__ray_metadata__.modified_class)
+    manager.args = SimpleNamespace(fp16=False, genrm_engine_config={})
+    env = manager._build_engine_env_vars()
+    assert env["SGLANG_NPU_SLEEP_COMM"] == "1"
+    # SLEEP_COMM makes finalize_engine_env default the graph saver off; the
+    # explicit pair above must still win (the comm tag owns the graph
+    # lifecycle under SLEEP_COMM).
+    assert env["SGLANG_MEMORY_SAVER_CUDA_GRAPH"] == "0"
+
+
+def test_genrm_extra_env_vars_do_not_shadow_engine_config(monkeypatch):
+    monkeypatch.setenv("RELAX_GENRM_EXTRA_ENV_VARS", "SGLANG_NPU_SLEEP_COMM=1")
+    manager = object.__new__(GenRMManager.__ray_metadata__.modified_class)
+    manager.args = SimpleNamespace(fp16=False, genrm_engine_config={"env_vars": {"SGLANG_NPU_SLEEP_COMM": "0"}})
+    # The per-instance config is the more specific intent; the env baseline
+    # only fills in knobs the config does not set.
+    assert manager._build_engine_env_vars()["SGLANG_NPU_SLEEP_COMM"] == "0"
+
+
+def test_genrm_extra_env_vars_unset_leaves_engine_env_alone(monkeypatch):
+    monkeypatch.delenv("RELAX_GENRM_EXTRA_ENV_VARS", raising=False)
+    monkeypatch.delenv("SGLANG_MEMORY_SAVER_CUDA_GRAPH", raising=False)
+    monkeypatch.delenv("SGLANG_NPU_SLEEP_COMM", raising=False)
+    manager = object.__new__(GenRMManager.__ray_metadata__.modified_class)
+    manager.args = SimpleNamespace(fp16=False, genrm_engine_config={})
+    env = manager._build_engine_env_vars()
+    assert "SGLANG_NPU_SLEEP_COMM" not in env
+    assert env["SGLANG_MEMORY_SAVER_CUDA_GRAPH"] == "true"

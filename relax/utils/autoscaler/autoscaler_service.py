@@ -350,6 +350,7 @@ class AutoscalerService(Base):
             last_scale_time=self._state.last_scale_time,
             last_scale_action=self._state.last_scale_action,
             pending_requests=self._state.pending_requests,
+            min_replicas=observation.get("min_replicas", 0),
         )
         self._state.last_decision = decision
 
@@ -407,8 +408,9 @@ class AutoscalerService(Base):
                 info = data["models"].get(model)
                 if data.get("role") != "genrm" or set(data["models"]) != {model} or not isinstance(info, dict):
                     return [], incomplete("genrm_unavailable")
-                if self.config.min_engines < info["min_replicas"]:
-                    return [], incomplete("min_engines_below_initial_capacity")
+                baseline = info["min_replicas"]
+                if type(baseline) is not int or baseline < 0 or type(info["current_replicas"]) is not int:
+                    raise ValueError("GenRM replica counts must be non-negative integers")
             for model_name, model_info in data["models"].items():
                 if not isinstance(model_info, dict) or not isinstance(model_info.get("engine_groups"), list):
                     raise ValueError("engine_groups must be a list")
@@ -432,7 +434,8 @@ class AutoscalerService(Base):
                 offloaded = info.get("offloaded_replicas", 0)
                 if (
                     type(offloaded) is not int
-                    or not 0 <= offloaded <= info["min_replicas"]
+                    or not 0 <= offloaded <= baseline
+                    or info["current_replicas"] < baseline
                     or len(engines) + offloaded != info["current_replicas"]
                     or info["draining_replicas"]
                 ):
@@ -456,7 +459,11 @@ class AutoscalerService(Base):
             ) or observation["complete"] != (not issues):
                 raise ValueError("observation issues and completeness are inconsistent")
             if model is not None:
-                observation = {**observation, "allocated_replicas": info["current_replicas"]}
+                observation = {
+                    **observation,
+                    "allocated_replicas": info["current_replicas"],
+                    "min_replicas": baseline,
+                }
             return engines, observation
         except (ValueError, TypeError, KeyError) as e:
             logger.warning(f"Invalid engine observation: {e}")
@@ -681,7 +688,7 @@ class AutoscalerService(Base):
             running=self._state.running,
             current_engines=len(engines),
             engine_observation=observation,
-            min_engines=self.config.min_engines,
+            min_engines=max(self.config.min_engines, observation.get("min_replicas", 0)),
             max_engines=self.config.max_engines,
             last_scale_time=self._state.last_scale_time,
             last_scale_action=(self._state.last_scale_action.value if self._state.last_scale_action else None),

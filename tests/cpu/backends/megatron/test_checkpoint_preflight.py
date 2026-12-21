@@ -3,6 +3,7 @@
 """Checkpoint selection, real DCP metadata and two-rank failure agreement."""
 
 import ast
+import inspect
 import multiprocessing
 import os
 import re
@@ -41,6 +42,7 @@ def _load_checkpoint_module():
         "_is_dir_nonempty",
         "_metadata_value",
         "_load_checkpoint_metadata",
+        "_refill_frozen_ple_tables",
         "_validate_reward_model_tensor_metadata",
         "_alias_renamed_transfer_queue_enum",
         "_format_opt_param_scheduler_error",
@@ -51,6 +53,7 @@ def _load_checkpoint_module():
     ]
     module = ModuleType("checkpoint_routing_under_test")
     module.__dict__.update(
+        inspect=inspect,
         Namespace=Namespace,
         Path=Path,
         CHECKPOINT_BASE_REQUIREMENTS=CHECKPOINT_BASE_REQUIREMENTS,
@@ -72,6 +75,10 @@ def _load_checkpoint_module():
         _load_checkpoint_megatron=None,
     )
     exec(compile(ast.Module(body=definitions, type_ignores=[]), str(source), "exec"), module.__dict__)
+    # These routing/preflight fixtures use None/Namespace as placeholder
+    # models; actual PLE refill has a dedicated regression in
+    # test_checkpoint_ple_refill.py.
+    module._refill_frozen_ple_tables = lambda model: None
     return module
 
 
@@ -297,7 +304,12 @@ def test_checkpoint_fsdp_dtensor_reads_real_dcp_state(monkeypatch, tmp_path, ove
     save(state, checkpoint_id=directory)
     (tmp_path / "latest_checkpointed_iteration.txt").write_text("7")
     assert not (directory / "metadata.json").exists() and not (directory / "common.pt").exists()
-    args = Namespace(load=str(tmp_path), ckpt_format="fsdp_dtensor", **overrides)
+    args = Namespace(
+        load=str(tmp_path),
+        ckpt_format="fsdp_dtensor",
+        use_precision_aware_optimizer=False,
+        **overrides,
+    )
     calls = []
     monkeypatch.setattr(checkpoint, "get_args", lambda: args)
     monkeypatch.setattr(checkpoint, "_load_checkpoint_megatron", lambda **kw: calls.append("native") or (7, 0))
@@ -362,7 +374,7 @@ def _probe_worker(rank, rendezvous, output):
     try:
         for mode in ("valid", "missing", "permission", "metadata", "tracker", "optimizer"):
             calls = []
-            checkpoint.get_args = lambda: Namespace(load="/shared/checkpoint")
+            checkpoint.get_args = lambda: Namespace(load="/shared/checkpoint", use_precision_aware_optimizer=False)
             checkpoint._load_checkpoint_hf = lambda **kw: calls.append("hf")
             checkpoint._load_checkpoint_megatron = lambda **kw: calls.append("dcp")
             checkpoint._load_checkpoint_metadata = lambda *a, **kw: {}

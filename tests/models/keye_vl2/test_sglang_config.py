@@ -29,8 +29,9 @@ def test_keye_decode_accepts_default_context_length(monkeypatch, context_length,
     )
     attention.attn = SimpleNamespace(layer_id=0)
     attention.o_proj = lambda hidden: (hidden, None)
+    write_locs = []
     pool = SimpleNamespace(
-        set_kv_buffer=lambda *args: None,
+        set_kv_buffer=lambda layer, loc, k, v: write_locs.append(loc),
         keye_index_cache={0: torch.zeros(128, 64, device="cuda")},
         get_key_buffer=lambda layer: torch.zeros(128, 1, 128, device="cuda"),
         get_value_buffer=lambda layer: torch.zeros(128, 1, 128, device="cuda"),
@@ -50,6 +51,7 @@ def test_keye_decode_accepts_default_context_length(monkeypatch, context_length,
     monkeypatch.setattr(model, "paged_decode", decode)
     batch = SimpleNamespace(
         out_cache_loc=torch.tensor([0], device="cuda"),
+        out_cache_loc_is_physical=True,
         req_pool_indices=torch.tensor([0], device="cuda"),
         seq_lens=torch.tensor([1], device="cuda"),
         seq_lens_cpu=[1],
@@ -58,6 +60,9 @@ def test_keye_decode_accepts_default_context_length(monkeypatch, context_length,
     output = attention(torch.tensor([0], device="cuda"), torch.ones(1, 512, device="cuda"), batch)
     assert output.shape == (1, 256)
     assert capacities == [expected_capacity]
+    (write_loc,) = write_locs
+    assert write_loc.loc is batch.out_cache_loc
+    assert write_loc.physical is True
 
 
 @pytest.mark.parametrize(

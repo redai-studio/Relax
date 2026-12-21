@@ -86,6 +86,7 @@ class MultiEngineManager:
         nodes_per_engine: int = 1,
         engine_actor_cls: type,
         skip_init: bool = False,
+        startup_timeout_s: float = _ENGINE_REBUILD_TIMEOUT_S,
         log_prefix: str = "",
     ) -> None:
         self.args = args
@@ -103,7 +104,7 @@ class MultiEngineManager:
         self._onloaded = True
 
         if not skip_init:
-            self._init_engines(list(range(num_slots)))
+            self._init_engines(list(range(num_slots)), timeout_s=startup_timeout_s)
 
     @property
     def engines(self) -> list[Any]:
@@ -169,6 +170,7 @@ class MultiEngineManager:
         self,
         ranks: list[int],
         *,
+        timeout_s: float = _ENGINE_REBUILD_TIMEOUT_S,
         deadline: float | None = None,
         cleanup_on_failure: bool = True,
         wait_for_init: Callable | None = None,
@@ -226,7 +228,7 @@ class MultiEngineManager:
             ]
             # Bounded: a bundle on a dead node never schedules, and an unbounded
             # ray.get would block the training step forever.
-            timeout = _ENGINE_REBUILD_TIMEOUT_S if deadline is None else max(0.0, deadline - time.monotonic())
+            timeout = timeout_s if deadline is None else max(0.0, deadline - time.monotonic())
             (wait_for_init or ray.get)(init_handles, timeout=timeout)
         except Exception:
             if cleanup_on_failure:

@@ -3,12 +3,15 @@
 import argparse
 import os
 import re
+import signal
 import subprocess
 import sys
+import time
 from typing import Any, List, Optional
 
 import ray
 from loguru import logger
+from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 
 # Dangerous command patterns (whitelist approach would be safer but harder to maintain)
@@ -74,11 +77,20 @@ def is_command_safe(cmd: str) -> tuple[bool, Optional[str]]:
     return True, None
 
 
+def _terminate_command_group(process: subprocess.Popen) -> None:
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait()
+
+
 @ray.remote
-def run_command(cmd: str, expose_gpus: bool = False) -> dict[str, Any]:
+def run_command(cmd: str, expose_gpus: bool = False, timeout: Optional[int] = None) -> dict[str, Any]:
     """Run command on remote Ray node with timeout."""
     # Get timeout from environment variable
-    timeout = int(os.environ.get("RAY_CMD_TIMEOUT", str(DEFAULT_TIMEOUT)))
+    if timeout is None:
+        timeout = int(os.environ.get("RAY_CMD_TIMEOUT", str(DEFAULT_TIMEOUT)))
 
     # Safety check on remote node
     is_safe, reason = is_command_safe(cmd)
@@ -102,6 +114,8 @@ def run_command(cmd: str, expose_gpus: bool = False) -> dict[str, Any]:
     if expose_gpus:
         env.pop("CUDA_VISIBLE_DEVICES", None)
 
+    process = None
+    completed = False
     try:
         # Use Popen for better control, with timeout
         process = subprocess.Popen(
@@ -111,14 +125,25 @@ def run_command(cmd: str, expose_gpus: bool = False) -> dict[str, Any]:
             text=True,
             bufsize=1,  # Line buffered
             env=env,
+            start_new_session=True,
         )
 
+        deadline = time.monotonic() + timeout
         try:
-            stdout, stderr = process.communicate(timeout=timeout)
-            returncode = process.returncode
+            while True:
+                try:
+                    # Return to Python regularly so Ray can deliver cancellation.
+                    stdout, stderr = process.communicate(timeout=min(0.2, max(0, deadline - time.monotonic())))
+                    completed = True
+                    returncode = process.returncode
+                    break
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline:
+                        raise
         except subprocess.TimeoutExpired:
-            process.kill()
+            _terminate_command_group(process)
             stdout, stderr = process.communicate()
+            completed = True
             returncode = -1
             return {
                 "node": os.uname()[1],
@@ -152,6 +177,11 @@ def run_command(cmd: str, expose_gpus: bool = False) -> dict[str, Any]:
             "returncode": -1,
             "timed_out": False,
         }
+    finally:
+        # Cooperative Ray cancellation raises KeyboardInterrupt in this worker.
+        # Reap its command before allowing that cancellation to leave the task.
+        if process is not None and not completed:
+            _terminate_command_group(process)
 
 
 def format_output(result: dict[str, Any], show_stdout_stderr: bool = True) -> str:
@@ -302,8 +332,8 @@ Examples:
         "-t",
         "--timeout",
         type=int,
-        default=DEFAULT_TIMEOUT,
-        help=f"Command timeout in seconds (default: {DEFAULT_TIMEOUT})",
+        default=int(os.environ.get("RAY_CMD_TIMEOUT", DEFAULT_TIMEOUT)),
+        help="Scheduling and command timeout in seconds (default: %(default)s)",
     )
 
     parser.add_argument(
@@ -325,6 +355,8 @@ Examples:
 
 def main():
     args = parse_args()
+    if args.timeout <= 0:
+        raise ValueError("--timeout must be positive")
 
     # Initialize Ray if not already done
     if not ray.is_initialized():
@@ -400,6 +432,7 @@ def main():
     # Create tasks for each target node
     tasks = []
     node_addresses = []
+    deadline = time.monotonic() + timeout
 
     for node in target_nodes:
         # Use NodeManagerAddress for resource binding
@@ -407,7 +440,10 @@ def main():
         node_id_full = node["NodeID"]
         gpu_count = int(node.get("Resources", {}).get("GPU", 0))
 
-        task = run_command.options(resources={f"node:{node_address}": 1}).remote(cmd, args.with_gpu)
+        task = run_command.options(
+            scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=node_id_full, soft=False),
+            max_retries=0,
+        ).remote(cmd, args.with_gpu, timeout)
         tasks.append(task)
         node_addresses.append(node_address)
 
@@ -415,8 +451,59 @@ def main():
 
     logger.info(f"✨ 已向 {len(tasks)} 个节点发送命令 (timeout={timeout}s)")
 
-    # Collect all results
-    results = ray.get(tasks)
+    # Bound scheduling and execution with one deadline while letting healthy
+    # nodes finish when another node disappears mid-batch.
+    task_to_index = {task: i for i, task in enumerate(tasks)}
+    results: list[Optional[dict[str, Any]]] = [None] * len(tasks)
+    pending = list(tasks)
+    try:
+        while pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            ready, pending = ray.wait(pending, num_returns=1, timeout=remaining)
+            if not ready:
+                break
+            for task in ready:
+                idx = task_to_index[task]
+                try:
+                    results[idx] = ray.get(task)
+                except Exception as exc:
+                    results[idx] = {
+                        "node": node_addresses[idx],
+                        "success": False,
+                        "output": "",
+                        "stdout": "",
+                        "stderr": "",
+                        "error": str(exc) or type(exc).__name__,
+                        "returncode": -1,
+                        "timed_out": False,
+                    }
+    except BaseException:
+        for task in pending:
+            try:
+                ray.cancel(task, force=False)
+            except Exception as exc:
+                logger.warning(f"Failed to cancel pending task during interrupt: {exc}")
+        raise
+
+    if pending:
+        for task in pending:
+            try:
+                ray.cancel(task, force=False)
+            except Exception as exc:
+                logger.warning(f"Failed to cancel timed-out task: {exc}")
+            idx = task_to_index[task]
+            results[idx] = {
+                "node": node_addresses[idx],
+                "success": False,
+                "output": "",
+                "stdout": "",
+                "stderr": "",
+                "error": f"Task timed out after {timeout} seconds",
+                "returncode": -1,
+                "timed_out": True,
+            }
 
     # Print formatted results
     print("\n" + "=" * 60)

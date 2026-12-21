@@ -50,7 +50,14 @@ def test_reference_non_owner_keeps_capture_but_skips_routing_snapshot(monkeypatc
 
 @pytest.mark.parametrize(
     "expert_config,expected_codec",
-    [({"num_experts": 256}, "uint8"), ({"n_routed_experts": 256}, "uint8"), ({"num_experts": 257}, "int32")],
+    [
+        ({"num_experts": 256}, "uint8"),
+        ({"n_routed_experts": 256}, "uint8"),
+        ({"num_experts": 257}, "int16"),
+        ({"num_experts": 512}, "int16"),
+        ({"num_experts": 32768}, "int16"),
+        ({"num_experts": 32769}, "int32"),
+    ],
 )
 def test_multimodal_r3_hashes_the_original_placeholder_tokens(monkeypatch, expert_config, expected_codec):
     import torch
@@ -89,7 +96,10 @@ def test_multimodal_r3_hashes_the_original_placeholder_tokens(monkeypatch, exper
         assert sample.rollout_replay_refs == refs
         ref = ReplayRef.from_dict(refs["moe"])
         assert ref.codec == expected_codec
-        assert sum(value.nbytes for value in body.blocks.values()) == (6 if expected_codec == "uint8" else 24)
+        assert (
+            sum(value.nbytes for value in body.blocks.values())
+            == {"uint8": 6, "int16": 12, "int32": 24}[expected_codec]
+        )
         output = np.empty((3, 2), dtype=np.int64)
         with store.reader([ref]) as session:
             session.read_into(0, 0, [0, 1, 2], output, [0, 1, 2])
@@ -436,3 +446,79 @@ def test_reference_tq_topology_cache_preserves_thread_restore_and_fallback(monke
     assert queries == [False]
     assert threads == [8, 24, 8, 24, 8, 24]
     assert fallback == [(None, "fallback"), (32, "fallback")]
+
+
+def test_accept_response_non_strict_keeps_mismatched_rows_for_router_fallback():
+    import base64
+
+    from relax.distributed.replay_manager.config import ReplayConfig
+    from relax.distributed.replay_manager.core import ReplayManager
+    from relax.utils.types import Sample
+
+    manager = ReplayManager(config=ReplayConfig(delivery="full"))
+    producer = manager.register_producer({"moe"})
+    payload = base64.b64encode(np.array([2, 3], dtype=np.int32).tobytes()).decode()
+    sample = Sample(
+        tokens=[10, 11, 12, 13],
+        response_length=1,
+        loss_mask=[1],
+        status=Sample.Status.COMPLETED,
+    )
+    args = SimpleNamespace(
+        num_layers=1,
+        moe_router_topk=2,
+        train_backend="fsdp_turbo",
+        routing_replay_allow_mismatch=True,
+    )
+
+    producer.accept_response(sample, {"routed_experts": payload}, args)
+
+    # 4 tokens expect 3 rows; the single captured row is preserved so the
+    # training-side non-strict replay can detect the mismatch and use top-k.
+    assert sample.rollout_routed_experts.shape == (1, 1, 2)
+    np.testing.assert_array_equal(sample.rollout_routed_experts.reshape(-1), [2, 3])
+    fields = producer.build_tq_fields([sample], model_args=args)
+    np.testing.assert_array_equal(fields["rollout_routed_experts"][0].reshape(-1), [2, 3])
+
+    # A payload that is not a whole number of token rows becomes a zero-row
+    # capture with the model's width; the consumer also falls back on it.
+    partial_payload = base64.b64encode(np.array([2, 3, 1], dtype=np.int32).tobytes()).decode()
+    partial = Sample(
+        tokens=[20, 21, 22, 23],
+        response_length=1,
+        loss_mask=[1],
+        status=Sample.Status.COMPLETED,
+    )
+    args.num_layers = 2
+    producer.accept_response(partial, {"routed_experts": partial_payload}, args)
+    assert partial.rollout_routed_experts.shape == (0, 2, 2)
+    partial_fields = producer.build_tq_fields([partial], model_args=args)
+    packed = manager.pack("rollout_routed_experts", partial_fields["rollout_routed_experts"])
+    assert packed.values().shape == (0, 4)
+
+
+def test_accept_response_strict_rejects_mismatched_rows():
+    import base64
+
+    from relax.distributed.replay_manager.config import ReplayConfig
+    from relax.distributed.replay_manager.core import ReplayManager
+    from relax.utils.types import Sample
+
+    manager = ReplayManager(config=ReplayConfig(delivery="full"))
+    producer = manager.register_producer({"moe"})
+    payload = base64.b64encode(np.array([2, 3], dtype=np.int32).tobytes()).decode()
+    sample = Sample(
+        tokens=[10, 11, 12, 13],
+        response_length=1,
+        loss_mask=[1],
+        status=Sample.Status.COMPLETED,
+    )
+    args = SimpleNamespace(
+        num_layers=1,
+        moe_router_topk=2,
+        train_backend="fsdp_turbo",
+        routing_replay_allow_mismatch=False,
+    )
+
+    with pytest.raises(ValueError, match="Routed-expert alignment mismatch"):
+        producer.accept_response(sample, {"routed_experts": payload}, args)

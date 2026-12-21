@@ -15,6 +15,7 @@ from transformers import PreTrainedTokenizerFast
 
 from relax.engine.rollout import partial_genrm
 from relax.engine.rollout.partial_genrm import PartialGenRM, PartialGenRMAborted
+from relax.utils.genrm_metrics import collect_genrm_metrics
 from relax.utils.types import Sample
 
 
@@ -27,6 +28,7 @@ async def judge(monkeypatch):
         genrm_model_path="judge",
         genrm_sampling_config={"max_response_len": 5},
         reward_max_concurrency=64,
+        train_backend="megatron",
     )
     state = SimpleNamespace(abort_event=asyncio.Event())
     helper = PartialGenRM(args, state)
@@ -95,14 +97,17 @@ async def test_partial_genrm_normalizes_completed_replayed_and_budget_results(ju
     monkeypatch.setattr(partial_genrm, "_post", post)
     sample = Sample(status=Sample.Status.COMPLETED)
     params = {"max_new_tokens": 1}
-    if reason == "abort":
-        with pytest.raises(PartialGenRMAborted):
-            await judge.bind(sample)(MESSAGES, params)
-    else:
+    with collect_genrm_metrics() as metrics:
+        if reason == "abort":
+            with pytest.raises(PartialGenRMAborted):
+                await judge.bind(sample)(MESSAGES, params)
+        else:
+            assert await judge.bind(sample)(MESSAGES, params) == "1"
         assert await judge.bind(sample)(MESSAGES, params) == "1"
-    assert await judge.bind(sample)(MESSAGES, params) == "1"
-    assert await judge.bind(sample)(MESSAGES, params) == "1"
+        assert await judge.bind(sample)(MESSAGES, params) == "1"
     assert post.await_count == 1
+    assert metrics.metrics()["perf/genrm_calls/sum"] == 1
+    assert metrics.metrics()["perf/genrm_attempts/sum"] == 1
 
 
 @pytest.mark.asyncio
@@ -297,16 +302,16 @@ async def test_partial_genrm_stops_dispatch_after_discovery_abort(judge, monkeyp
 @pytest.mark.asyncio
 async def test_partial_genrm_abort_drains_late_http_dispatch(judge, monkeypatch):
     entered, released = asyncio.Event(), asyncio.Event()
-    aborts = 0
+    judge.args.sglang_admin_api_key = "test-admin"
+    aborts = []
     request_ids = []
 
     async def post(client, url, payload, **kwargs):
-        nonlocal aborts
         if url.endswith("/abort_request"):
             assert payload == {"rid": request_ids[0]}
-            aborts += 1
+            aborts.append(kwargs.get("headers"))
             # The first abort arrives before generate reaches the scheduler.
-            if aborts == 2:
+            if len(aborts) == 2:
                 released.set()
             return {}
         request_ids.append(payload["rid"])
@@ -321,7 +326,7 @@ async def test_partial_genrm_abort_drains_late_http_dispatch(judge, monkeypatch)
     await asyncio.wait_for(judge.abort_engines(), timeout=3)
     with pytest.raises(PartialGenRMAborted):
         await task
-    assert aborts == 2
+    assert aborts == [{"Authorization": "Bearer test-admin"}] * 2
     assert not judge.active
 
 

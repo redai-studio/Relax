@@ -332,6 +332,100 @@ def _check_topology(rank, url):
                         "pass": squared.item() == expected,
                     }
                 )
+        # The older ROCm pin is unchanged. On the newer Core the outer
+        # strategy has no effect unless the adapter creates an outer axis.
+        if hasattr(factory, "FullyShardedDataParallelV2"):
+            tp_ranks = torch.arange(4).reshape(2, 2)
+            pp_ranks = torch.tensor(pairs[rank // 2]).reshape(2, 1)
+            for layout, tp, dp, pp, ranks, instances in [
+                ("outer_tp2", pairs, cross, single, tp_ranks, 2),
+                ("outer_pp2", single, pairs, cross, pp_ranks, 2),
+                ("outer_subworld", single, pairs, single, pp_ranks, 2),
+                ("single_instance_tp2", pairs, cross, single, tp_ranks, 1),
+                ("single_instance_pp2", single, pairs, cross, pp_ranks, 1),
+            ]:
+                tp_sharded = tp == pairs
+                model_parallel = tp if tp_sharded else pp
+                hybrid = instances > 1
+                pg = ProcessGroupCollection(
+                    tp=group(tp),
+                    mp=group(model_parallel),
+                    dp=group(dp),
+                    dp_cp=group(dp),
+                    ep=group(single),
+                    expt_tp=group(tp),
+                    expt_dp=group(dp),
+                    tp_ep_pp=group(model_parallel),
+                    intra_dist_opt=group(model_parallel if hybrid else allr),
+                    intra_dp_cp=group(single if hybrid else dp),
+                    intra_expt_dp=group(single if hybrid else dp),
+                    inter_dist_opt=group(dp) if hybrid else None,
+                )
+                mesh = DeviceMesh.from_group(
+                    ([pg.inter_dist_opt] if hybrid else []) + [pg.intra_dp_cp, pg.tp],
+                    "cpu",
+                    mesh=ranks.unsqueeze(1) if hybrid else ranks,
+                    mesh_dim_names=("outer", "dp", "tp") if hybrid else ("dp", "tp"),
+                )
+                index = FSDPDistributedIndex(
+                    mesh,
+                    dp_shard_dim="dp",
+                    dp_outer_dim="outer" if hybrid else None,
+                    tp_dim="tp",
+                    hybrid_fsdp_group=pg.dp_cp if hybrid else None,
+                    hsdp_outer_dp_shard=hybrid,
+                )
+                raw = torch.nn.Parameter(torch.zeros(2))
+                raw.allreduce = True
+                raw.tensor_model_parallel = tp_sharded
+                raw.partition_dim = 0 if raw.tensor_model_parallel else -1
+                grad = make_fsdp_dtensor(torch.tensor([float(rank + 1)]), raw, index)
+                model = torch.nn.Module()
+                model.register_parameter("weight", raw)
+                buffer = object.__new__(ParamAndGradBuffer)
+                buffer.parameter_groups, _, _ = _get_parameter_groups(
+                    model, BucketingPolicy(data_parallel_sharding_strategy="optim_grads_params"), {}
+                )
+                buffer.param_to_name = {raw: "weight"}
+                buffer.dist_main_weight = {"weight": grad.detach().clone()}
+                buffer.dist_index = index
+                param = dict(buffer._init_optimizer_named_parameters())["weight"]
+                param.__fsdp_param__ = True
+                param.grad = grad
+                model.weight = param
+                model.ddp_config = DistributedDataParallelConfig(
+                    use_megatron_fsdp=True,
+                    use_distributed_optimizer=True,
+                    data_parallel_sharding_strategy="optim_grads_params",
+                    outer_dp_sharding_strategy="optim",
+                    num_distributed_optimizer_instances=instances,
+                )
+                model.config = SimpleNamespace(context_parallel_size=1)
+                options = dict(config_overrides={}, use_gloo_process_groups=False, pg_collection=pg)
+                if layout == "outer_subworld":
+                    try:
+                        factory.get_megatron_optimizer(config, [model], **options)
+                    except ValueError as err:
+                        rejected_world = "full model process group" in str(err)
+                    else:
+                        rejected_world = False
+                    results.append({"layout": layout, "rank": rank, "pass": rejected_world})
+                    options["param_group_process_group"] = pg.dp_cp
+                optimizer = factory.get_megatron_optimizer(config, [model], **options)
+                grads = optimizer._filter_grads_for_norm([param])
+                squared = sum((g.double().square().sum() for g in grads), torch.zeros((), dtype=torch.float64))
+                dist.all_reduce(squared, group=optimizer.get_grad_stats_parallel_group())
+                # Shards contain 1, 2, 3, 4. Only separate models have separate totals.
+                expected = (5 if rank < 2 else 25) if layout == "outer_subworld" else 30
+                results.append(
+                    {
+                        "layout": layout,
+                        "rank": rank,
+                        "expected": expected,
+                        "actual": squared.item(),
+                        "pass": squared.item() == expected,
+                    }
+                )
         gathered = [None] * 4 if rank == 0 else None
         dist.gather_object(results, gathered, dst=0)
         if rank == 0:

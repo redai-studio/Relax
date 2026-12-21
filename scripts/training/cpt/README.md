@@ -12,13 +12,11 @@ Relax 复用 SFT pipeline 执行纯文本 CPT。数据为 JSONL，每行可使�
 
 这些配置均使用 dynamic batching、`seq-length=4096`、`max-tokens-per-gpu=32768`、BF16、sequence parallel、Flash Attention、full recompute 和 shared expert overlap。
 
-已验证镜像：
+可从 GHCR 拉取训练镜像：
 
-```text
-relax:qs-20260916-89830e62
+```bash
+docker pull ghcr.io/redai-studio/relaxrl:dev-20260916-89830e62
 ```
-
-镜像中的 `/root/Megatron-LM` 已包含 expert grad norm 修复。
 
 ## 单机 8 卡
 

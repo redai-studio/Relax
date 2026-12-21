@@ -159,7 +159,7 @@ OPTIMIZER_ARGS=(
 
 SGLANG_ARGS=(
   --rollout-num-gpus-per-engine 8
-  --sglang-mem-fraction-static 0.85
+  --sglang-mem-fraction-static 0.7
   --sglang-max-running-requests 132
   --sglang-cuda-graph-bs 4 8 16 24 32 40 48 64 128
   --sglang-device npu
@@ -192,6 +192,7 @@ MISC_ARGS=(
 )
 
 mkdir -p log
+{ set +x; } 2>/dev/null
 ray job submit ${RAY_NO_WAIT:+--no-wait} --address="http://${MASTER_ADDR}:8265" \
   ${WORKING_DIR:+--working-dir "${WORKING_DIR}"} \
   --runtime-env-json="${RUNTIME_ENV_JSON}" \

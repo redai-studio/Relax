@@ -50,10 +50,10 @@ def add_arguments(parser: ArgumentParser) -> ArgumentParser:
 def validate_args(args: Namespace) -> None:
     """Reject unsupported execution and loss contracts before training
     starts."""
-    if not getattr(args, "use_chunkflow", False):
+    if not args.use_chunkflow:
         return
 
-    chunk_size = getattr(args, "chunkflow_chunk_size", 0)
+    chunk_size = args.chunkflow_chunk_size
     if chunk_size <= 0:
         raise ValueError(
             f"--use-chunkflow requires --chunkflow-chunk-size > 0 (got {chunk_size}); "
@@ -69,7 +69,7 @@ def validate_args(args: Namespace) -> None:
         raise ValueError(
             "--use-chunkflow requires --num-distributed-optimizer-instances 1 for gradient synchronization"
         )
-    if not getattr(args, "calculate_per_token_loss", False):
+    if not args.calculate_per_token_loss:
         raise ValueError(
             "--use-chunkflow requires --calculate-per-token-loss: sample-mean loss would treat "
             "each chunk as a separate sample and change the training objective."
@@ -103,7 +103,7 @@ def validate_args(args: Namespace) -> None:
             "streaming iterators have an unknown micro-batch count, but ChunkFlow requires a fixed plan. "
             "Disable --fully-async or --use-dynamic-batch-size."
         )
-    if getattr(args, "chunkflow_keep_last_k", 0) < 0:
+    if args.chunkflow_keep_last_k < 0:
         raise ValueError(
             f"--chunkflow-keep-last-k must be >= 0 (0 keeps every chunk), got {args.chunkflow_keep_last_k}"
         )
