@@ -25,10 +25,8 @@ from relax.algorithms.advantages import compute_advantages_and_returns
 from relax.backends.fsdp_turbo.checkpoint import load_checkpoint, save_checkpoint, validate_checkpoint_publisher
 from relax.backends.fsdp_turbo.checkpoint_publication import checkpoint_saving_enabled
 from relax.backends.fsdp_turbo.data_parallel import build_microbatches
-from relax.backends.fsdp_turbo.kimi_k31 import is_kimi_k31
 from relax.backends.fsdp_turbo.lr_scheduler import MegatronParityWarmupCosineScheduler
 from relax.backends.fsdp_turbo.model_utils import (
-    _is_qwen4_exp,
     _resolved_mtp_estimation_state,
     build_turbo_model,
     compute_rollout_log_probs,
@@ -38,6 +36,8 @@ from relax.backends.fsdp_turbo.model_utils import (
     sft_microbatch_loss,
     sft_microbatch_nll_stats,
     sft_step_supervised_tokens,
+    training_options,
+    uses_native_cp,
 )
 from relax.backends.fsdp_turbo.train_offload import HostBackups, model_storages, optimizer_storages
 from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_dp_size, load_turbo_config, validate_turbo_config
@@ -148,11 +148,10 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         prepare_model_maybe_update_args(args)
         turbo_config = load_turbo_config(args.turbo_config)
         self.hf_config = AutoConfig.from_pretrained(args.hf_checkpoint, trust_remote_code=True)
-        # Qwen4 Exp and Kimi shard fused multimodal sequences inside the model.
         validate_turbo_config(
             turbo_config,
             allow_cp=is_sft_mode(args),
-            native_cp=_is_qwen4_exp(self.hf_config) or is_kimi_k31(self.hf_config),
+            native_cp=uses_native_cp(self.hf_config),
         )
 
         tq.init(args.tq_config)
@@ -161,11 +160,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         self.tokenizer = AutoTokenizer.from_pretrained(args.hf_checkpoint, trust_remote_code=True)
 
         self.turbo = build_turbo_model(args, turbo_config, self.hf_config)
-        # Kimi shards both vision tower and projector even with frozen vision parameters.
-        self._kimi_sft = getattr(self.turbo.model, "_relax_kimi_sft", False)
-        self._requires_visual_alignment = self._kimi_sft or any(
-            param.requires_grad and "visual" in name.split(".") for name, param in self.turbo.named_parameters()
-        )
+        self._training_options = training_options(self.turbo)
 
         # Rollout routing replay: SGLang records MoE top-k ids during rollout,
         # and the replay-aware FP32 router reuses them in every training
@@ -185,8 +180,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             if mtp_depth > 0
             else None
         )
-        # Kimi uses the Turbo recompute plan with DSA replay, not the HF checkpointing hook.
-        if not self._kimi_sft and hasattr(self.turbo.model, "gradient_checkpointing_enable"):
+        if self._training_options.hf_checkpointing and hasattr(self.turbo.model, "gradient_checkpointing_enable"):
             self.turbo.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         self.turbo.train()
         self._phase_offload = (
@@ -266,40 +260,14 @@ class FSDPTurboTrainRayActor(TrainRayActor):
     def _init_optimizer(self, args: Namespace, turbo_config) -> None:
         """Initialize the optimizer and its learning-rate schedule."""
         from fsdp_turbo.quantization.cache import hook_optimizer_step
-        from fsdp_turbo.training.factories import OptimizerFactory, SchedulerFactory
+        from fsdp_turbo.training.factories import SchedulerFactory
+
+        from .performance_config import build_optimizer
 
         optimizer_config = turbo_config.optimizer
-        from .performance_config import optimizer_options
-
-        if self._kimi_sft and optimizer_config.optimizer_type == "AdamWSwap":
-            from fsdp_turbo.training.factories.optimizer_factory import create_optimizer
-
-            # The config-aware factory owns swap budgets, state placement and the fused kernel.
-            if turbo_config.relax_performance.adamw_foreach:
-                raise ValueError("AdamWSwap does not support adamw_foreach")
-            if optimizer_config.prefetch_states_at_backward:
-                raise ValueError("Kimi SFT requires prefetch_states_at_backward: null")
-            self.optimizer = create_optimizer(
-                self.turbo,
-                config=optimizer_config,
-                ep_size=turbo_config.distributed.expert_parallel_size,
-                dram_pool=turbo_config.dram_pool,
-            )
-        else:
-            params = self.turbo.parameters()
-            if optimizer_config.optimizer_type == "AdamWSwap":
-                # AdamWSwap allocates state eagerly, including for frozen CPU embeddings.
-                params = [param for param in params if param.requires_grad]
-
-            self.optimizer = OptimizerFactory.create(
-                optimizer_config.optimizer_type,
-                params,
-                lr=optimizer_config.lr,
-                weight_decay=optimizer_config.weight_decay,
-                betas=(optimizer_config.adam_beta1, optimizer_config.adam_beta2),
-                eps=optimizer_config.adam_epsilon,
-                **optimizer_options(turbo_config),
-            )
+        self.optimizer = build_optimizer(
+            self.turbo, turbo_config, configured_swap=self._training_options.configured_swap
+        )
         hook_optimizer_step(self.turbo, self.optimizer)
         total_steps = (
             int(turbo_config.run.max_steps) if int(turbo_config.run.max_steps) > 0 else max(int(args.num_rollout), 1)
@@ -409,7 +377,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 batch_index,
                 broadcast_pp=False,
                 per_rank_fetch=True,
-                post_process=not self._kimi_sft,
+                post_process=self._training_options.post_process,
                 synchronize_per_rank_fetch=False,
             )
             return rollout_data
@@ -444,7 +412,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             rollout_data = get_debug_data(
                 self.args, rollout_id, self.args.global_batch_size // self._dp_size, dp_rank=self._dp_rank
             )
-            if not self._kimi_sft:
+            if self._training_options.post_process:
                 post_process_rollout_data(self.args, rollout_data)
             self._train_actor(rollout_id, rollout_data)
             return
@@ -495,7 +463,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         return float(count.item()) / self._dp_size
 
     def _validate_visual_microbatches(self, rollout_data: dict, microbatches: list[list[int]]) -> None:
-        if not self._requires_visual_alignment:
+        if not self._training_options.requires_visual_alignment:
             return
         inputs = rollout_data.get("multimodal_train_inputs") or []
         schedule = [
@@ -568,7 +536,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             from fsdp_turbo.training.clip_grads import clip_grad_norm
 
             clip_options = {}
-            if self._kimi_sft and self.turbo.config.optimizer.optimizer_type == "AdamWSwap":
+            if self._training_options.configured_swap:
                 clip_options["keep_on_device"] = self.turbo.config.optimizer.clip_grad_keep_on_device
             grad_norm = clip_grad_norm(
                 self.turbo,
@@ -589,9 +557,10 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             self.optimizer.zero_grad()
             metrics["grad_norm"] = grad_norm_value
             metrics["optimizer_step_skipped"] = float(not bool(finite.item()))
-        if self._kimi_sft:
-            # The replay and activation swap cache spans every microbatch in this step.
-            self.turbo.on_step_end()
+        # Newer runtimes clear replay and activation swap caches once per step.
+        on_step_end = getattr(self.turbo, "on_step_end", None)
+        if callable(on_step_end):
+            on_step_end()
         metrics["lr"] = float(self.optimizer.param_groups[0]["lr"])
 
         # Exclude checkpoint, weight sync, and eval from actor_train.

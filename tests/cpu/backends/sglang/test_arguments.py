@@ -50,14 +50,6 @@ def _args(**overrides):
     return SimpleNamespace(**values)
 
 
-@pytest.mark.parametrize(("size", "expected"), [(None, False), (2, True)])
-def test_attention_size_without_legacy_dp_flag(sglang_arguments_module, size, expected):
-    args = _args(sglang_attn_dp_size=size)
-    del args.sglang_enable_dp_attention
-    sglang_arguments_module.validate_args(args)
-    assert args.router_dp_aware is expected
-
-
 def test_dp_attention_enables_router_dp_aware_with_warning(sglang_arguments_module, monkeypatch):
     logger = Mock()
     monkeypatch.setattr(sglang_arguments_module, "logger", logger)

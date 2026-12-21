@@ -4,7 +4,13 @@ Choose the four-layer example on one 910C host or the [full-depth recipe](#full-
 
 ## Prepare the backend
 
-Start from the Torch 2.13 / CANN 9.2 environment in [PR #928](https://github.com/redai-studio/Relax/pull/928). Its default FSDPTurbo revision predates the [Kimi example](https://gitcode.com/Ascend/FSDPTurbo/blob/68754b2259ffab2364120bf496bb11bce37c9866/examples/kimi_k31_pro/config.yaml). Use a separate source checkout for this job. Run the following from the Relax root with a fresh writable checkout path.
+Build the Kimi variant of the [Torch 2.13 / CANN 9.2 image](../../docker/Dockerfile.npu_turbo). It sets `FSDPTURBO_ROOT` to the patched installation. The default build keeps the Qwen revision.
+
+```bash
+docker build -f docker/Dockerfile.npu_turbo --build-arg FSDPTURBO_VARIANT=kimi-k31 -t relax-turbo:kimi-k31 .
+```
+
+For development on an existing CANN 9.2 image, set `KIMI_TURBO_ROOT` to override the image checkout. Run the following from the Relax root with a fresh writable checkout path.
 
 ```bash
 export KIMI_TURBO_ROOT="${PWD}/../FSDPTurbo-kimi-k31"
@@ -27,7 +33,7 @@ python3 -m scripts.tools.prepare_kimi_k31_smoke model "$FULL_CHECKPOINT" "$HF_CH
 Set `HF_CHECKPOINT` and `DATA_PATH` to absolute paths visible to all workers. Use OpenSearch-VL JSONL or Parquet rows with `messages`, `images` and optional `tools`. Images must be readable on the host. Keep at least one image per row for the reference run. Text-only and image-bearing ranks cannot enter different sharded vision forwards in the same microbatch.
 
 ```bash
-export HF_CHECKPOINT DATA_PATH KIMI_TURBO_ROOT
+export HF_CHECKPOINT DATA_PATH
 script=scripts/training/sft/run-kimi-k3.1-pro-sft-fsdp-turbo-16xnpu.sh
 DRY_RUN=1 bash "$script"
 # Only on a dedicated host. The local NPU entrypoint cleans up existing processes.
@@ -52,12 +58,18 @@ EP partitions the 896 experts. Expert FSDP partitions each local projection alon
 
 The [full-depth configuration](kimi_k31_pro_1024xnpu.yaml) uses 64 hosts with eight physical 910C devices per host. Each device exposes two logical NPUs. Launch the [1024-rank script](../../scripts/training/sft/run-kimi-k3.1-pro-sft-fsdp-turbo-1024xnpu.sh) once on the head of an idle Ray cluster. Use a Torch 2.13 NPU environment with CANN 9.2 and the patched FSDPTurbo source above. Mount both source trees, the original indexed 93-layer checkpoint and the dataset under identical absolute paths on every node. Initialize the CANN environment on every host before starting Ray. Check that the Python environment can import `cann_ops_transformer` and `cann_ops_nn`. Configure the HCCL and Gloo network interfaces for the cluster.
 
-Set `MASTER_ADDR` to the Ray head IP, `HF_CHECKPOINT` to the full checkpoint directory and `DATA_PATH` to the multimodal training file. Retain the image alignment and dataset requirements of the four-layer recipe. Set `KIMI_TURBO_ROOT` to the patched checkout. The script uses an existing Ray cluster and leaves other jobs untouched.
+Set `MASTER_ADDR` to the Ray head IP, `HF_CHECKPOINT` to the full checkpoint directory and `DATA_PATH` to the multimodal training file. Retain the image alignment and dataset requirements of the four-layer recipe. The default invocation submits to an existing Ray cluster. It never starts or stops Ray.
 
 ```bash
 script=scripts/training/sft/run-kimi-k3.1-pro-sft-fsdp-turbo-1024xnpu.sh
 DRY_RUN=1 bash "$script"
 bash "$script"  # Eight updates by default
+```
+
+On **dedicated hosts only**, run the command below on each host to use the [multi-node NPU entrypoint](../../scripts/entrypoint/local-npu-multinode.sh). It stops local Ray and Python processes before startup. Set `MASTER_ADDR` to the head pod name and provide each host's own `POD_NAME` and `HOST_IP`. Leave `RELAX_ENTRYPOINT_MODE`, `RAY_ADDRESS` and `RAY_DASHBOARD_ADDRESS` unset. Workers join the cluster and only the head submits training.
+
+```bash
+START_LOCAL_RAY=1 WORLD_SIZE=64 NUM_NPUS=16 bash "$script"
 ```
 
 The full-depth recipe uses pretrained weights and learned routing. It freezes the vision tower and DSA indexer, preserves the thinking template and computes a global mean over supervised tokens. `NUM_STEPS` sets the number of updates to attempt. The 1,000-step cosine schedule is independent of the test length. This recipe does not request checkpoint export.

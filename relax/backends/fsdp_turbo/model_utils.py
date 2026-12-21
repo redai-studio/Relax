@@ -15,7 +15,7 @@ import re
 import types
 from argparse import Namespace
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
 import torch
@@ -830,11 +830,15 @@ def _supervised_mask(loss_mask: torch.Tensor, total_length: int, device: torch.d
     return aligned[: total_length - 1].to(device=device)
 
 
+def _is_kimi_sft(model: torch.nn.Module) -> bool:
+    return getattr(getattr(model, "model", model), "_relax_kimi_sft", False)
+
+
 def _sft_projection_targets(
     model: torch.nn.Module, input_ids: torch.Tensor, rollout_data: Mapping[str, Any], microbatch: Sequence[int]
 ) -> torch.Tensor | None:
     inner = getattr(model, "model", model)
-    if not getattr(inner, "sft_chunk_rows", 0) and not getattr(inner, "_relax_kimi_sft", False):
+    if not getattr(inner, "sft_chunk_rows", 0) and not _is_kimi_sft(model):
         return None
 
     targets = torch.full_like(input_ids[:, 1:], -100)
@@ -870,7 +874,7 @@ def _sft_token_nll(
 ) -> torch.Tensor:
     # Kimi compacts image spans and selects supervised positions on the original
     # CPU batch. Only compact IDs, image inputs and projection indices move to NPU.
-    kimi = getattr(getattr(model, "model", None), "_relax_kimi_sft", False)
+    kimi = _is_kimi_sft(model)
     input_device = torch.device("cpu") if kimi else device
     tokens = rollout_data["tokens"]
     total_lengths = rollout_data["total_lengths"]
@@ -1805,6 +1809,36 @@ def _is_qwen4_exp(hf_config) -> bool:
     return False
 
 
+def uses_native_cp(hf_config) -> bool:
+    """These models shard fused multimodal sequences inside the forward
+    pass."""
+    return _is_qwen4_exp(hf_config) or is_kimi_k31(hf_config)
+
+
+@dataclass(frozen=True)
+class TrainingOptions:
+    requires_visual_alignment: bool
+    post_process: bool = True
+    hf_checkpointing: bool = True
+    configured_swap: bool = False
+
+
+def training_options(turbo: torch.nn.Module) -> TrainingOptions:
+    if _is_kimi_sft(turbo):
+        # Even frozen vision modules are sharded. Keep expanded inputs on CPU
+        # and let Turbo manage activation recomputation and DSA replay.
+        return TrainingOptions(
+            requires_visual_alignment=True,
+            post_process=False,
+            hf_checkpointing=False,
+            configured_swap=turbo.config.optimizer.optimizer_type == "AdamWSwap",
+        )
+    trainable_vision = any(
+        param.requires_grad and "visual" in name.split(".") for name, param in turbo.named_parameters()
+    )
+    return TrainingOptions(requires_visual_alignment=trainable_vision)
+
+
 def _is_deepseek_v4(hf_config) -> bool:
     """DeepSeek-V4 (deepseek_v4) detection — plain or composite config."""
     for candidate in (hf_config, getattr(hf_config, "text_config", None)):
@@ -2457,7 +2491,7 @@ def build_turbo_model(args: Namespace, turbo_config, hf_config) -> torch.nn.Modu
         torch_dtype = dtype_map.get(str(raw_dtype).lower(), torch.bfloat16)
     logger.info(f"[fsdp_turbo] model.torch_dtype={raw_dtype!r} -> master dtype {torch_dtype}")
     if is_kimi_k31(hf_config):
-        turbo = build_kimi_turbo(args, turbo_config, torch_dtype)
+        turbo = build_kimi_turbo(args, turbo_config, torch_dtype, freeze_params=_apply_param_freeze)
     elif _is_qwen4_exp(hf_config):
         turbo = _build_qwen4_exp_turbo(args, turbo_config, torch_dtype)
     elif _is_deepseek_v4(hf_config):

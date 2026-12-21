@@ -7,7 +7,6 @@ set -eo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 RELAX_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 TURBO_CONFIG="${TURBO_CONFIG:-$RELAX_ROOT/configs/turbo_config/kimi_k31_pro.yaml}"
-: "${KIMI_TURBO_ROOT:?Set KIMI_TURBO_ROOT to the patched Kimi FSDPTurbo checkout}"
 : "${HF_CHECKPOINT:?Set HF_CHECKPOINT to the four-layer Kimi checkpoint}"
 : "${DATA_PATH:?Set DATA_PATH to an OpenSearch-VL JSONL or Parquet file}"
 
@@ -35,7 +34,13 @@ if [[ "${DRY_RUN:-0}" == 1 ]]; then
     exit 0
 fi
 
+KIMI_TURBO_ROOT="${KIMI_TURBO_ROOT:-${FSDPTURBO_ROOT:-}}"
+: "${KIMI_TURBO_ROOT:?Use the Kimi image or set KIMI_TURBO_ROOT to a patched FSDPTurbo checkout}"
 KIMI_TURBO_ROOT="$(cd "$KIMI_TURBO_ROOT" && pwd)"
+if [[ ! -r "$KIMI_TURBO_ROOT/fsdp_turbo/models/kimi/kimi_k31_pro/adapter.py" ]]; then
+    echo "Missing Kimi adapter in $KIMI_TURBO_ROOT" >&2
+    exit 1
+fi
 export KIMI_TURBO_ROOT
 test -r "$HF_CHECKPOINT/model.safetensors.index.json" || { echo "Missing Kimi safetensors index" >&2; exit 1; }
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True

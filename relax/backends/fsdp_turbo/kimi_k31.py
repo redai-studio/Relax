@@ -3,7 +3,7 @@
 
 from argparse import Namespace
 from types import MethodType
-from typing import Any
+from typing import Any, Callable
 
 import torch
 import torch.nn.functional as F
@@ -50,7 +50,7 @@ def kimi_token_nll(
     sequence."""
     if input_ids.size(0) != 1:
         raise ValueError("Kimi FSDPTurbo requires --micro-batch-size 1")
-    inner = model.model
+    inner = getattr(model, "model", model)
     config = inner.config
     ids = input_ids[0]
     pixels = multimodal.get("pixel_values")
@@ -136,7 +136,9 @@ def _select_offloaded_experts(model: torch.nn.Module, count: int) -> list[torch.
     return selected
 
 
-def build_kimi_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> torch.nn.Module:
+def build_kimi_turbo(
+    args: Namespace, config: Any, dtype: torch.dtype, *, freeze_params: Callable[[torch.nn.Module, Namespace], None]
+) -> torch.nn.Module:
     from relax.engine.sft.runtime import is_sft_mode
 
     parallel = config.distributed
@@ -173,7 +175,6 @@ def build_kimi_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> torch.
     from fsdp_turbo.utils.model import convert_model_dtype, set_attn_implementation
 
     from relax.backends.fsdp_turbo.kimi_k31_weights import load_kimi_shards
-    from relax.backends.fsdp_turbo.model_utils import _apply_param_freeze
     from relax.utils.device import make_current_torch_device
 
     architecture = KimiK31ProConfig.from_pretrained(args.hf_checkpoint)
@@ -198,7 +199,7 @@ def build_kimi_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> torch.
         model = KimiK31ProTrainingModel(architecture)
     model.tie_weights()
     convert_model_dtype(model, dtype)
-    _apply_param_freeze(model, args)
+    freeze_params(model, args)
     if any(p.requires_grad for name, p in model.named_parameters() if ".self_attn.indexer." in name):
         raise ValueError("Kimi CE-only SFT requires freezing the DSA indexer")
     count = config.relax_performance.kimi_offload_expert_layers
@@ -247,7 +248,7 @@ def build_kimi_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> torch.
         torch.from_numpy(get_1d_sincos_pos_embed(pos.dim, pos.num_frames)).float().unsqueeze(1).to(device)
     )
     if config.relax_performance.kimi_pairwise_fsdp:
-        from relax.backends.fsdp_turbo.kimi_k31_collectives import configure_pairwise_fsdp
+        from relax.backends.fsdp_turbo.performance_ops.pairwise_fsdp import configure_pairwise_fsdp
 
         configure_pairwise_fsdp(turbo, parallel.fully_shard_parallel_size, device.type)
     load_kimi_shards(turbo.model, args.hf_checkpoint)

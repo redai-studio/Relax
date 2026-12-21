@@ -1,9 +1,11 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import json
+import sys
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -13,7 +15,13 @@ from torch import nn
 
 from relax.backends.fsdp_turbo.kimi_k31 import _select_offloaded_experts, compact_image_tokens
 from relax.backends.fsdp_turbo.kimi_k31_weights import load_kimi_shards, unpack_mxfp4
-from relax.backends.fsdp_turbo.model_utils import sft_microbatch_loss, sft_microbatch_nll_stats
+from relax.backends.fsdp_turbo.model_utils import (
+    sft_microbatch_loss,
+    sft_microbatch_nll_stats,
+    training_options,
+    uses_native_cp,
+)
+from relax.backends.fsdp_turbo.performance_config import build_optimizer
 
 
 def test_partial_offload_selects_last_moe_layers_only() -> None:
@@ -160,3 +168,58 @@ def test_kimi_loads_expert_and_input_shards(tmp_path: Path) -> None:
         json.dumps({"weight_map": dict.fromkeys(weights, "model.safetensors")})
     )
     torch.multiprocessing.spawn(_load_ep_efsdp, args=(tmp_path,), nprocs=4)
+
+
+def test_model_training_options() -> None:
+    assert uses_native_cp(SimpleNamespace(model_type="kimi_k31_pro"))
+    assert uses_native_cp(SimpleNamespace(text_config=SimpleNamespace(model_type="qwen4_exp")))
+    assert not uses_native_cp(SimpleNamespace(model_type="deepseek_v4"))
+    turbo = nn.Module()
+    turbo.model = nn.Module()
+    turbo.model.visual = nn.Linear(2, 2)
+    assert training_options(turbo).requires_visual_alignment
+    turbo.model.visual.requires_grad_(False)
+    legacy = training_options(turbo)
+    assert not legacy.requires_visual_alignment and legacy.post_process and legacy.hf_checkpointing
+    turbo.model._relax_kimi_sft = True
+    turbo.config = SimpleNamespace(optimizer=SimpleNamespace(optimizer_type="AdamW"))
+    smoke = training_options(turbo)
+    assert smoke.requires_visual_alignment and not smoke.post_process and not smoke.hf_checkpointing
+    assert not smoke.configured_swap
+
+
+def test_swap_factory_preserves_budgets_and_legacy_frozen_filter(monkeypatch) -> None:
+    create_optimizer, legacy_create = Mock(), Mock()
+    factories = "fsdp_turbo.training.factories"
+    monkeypatch.setitem(
+        sys.modules, factories, SimpleNamespace(OptimizerFactory=SimpleNamespace(create=legacy_create))
+    )
+    monkeypatch.setitem(
+        sys.modules, factories + ".optimizer_factory", SimpleNamespace(create_optimizer=create_optimizer)
+    )
+    turbo = nn.Module()
+    turbo.model = nn.Linear(2, 2)
+    turbo.model.bias.requires_grad_(False)
+    optimizer = SimpleNamespace(
+        optimizer_type="AdamWSwap",
+        prefetch_states_at_backward=None,
+        resident_states_ratio=0.3,
+        lr=1e-5,
+        weight_decay=0.1,
+        adam_beta1=0.9,
+        adam_beta2=0.95,
+        adam_epsilon=1e-8,
+    )
+    config = turbo.config = SimpleNamespace(
+        optimizer=optimizer,
+        distributed=SimpleNamespace(expert_parallel_size=64),
+        dram_pool=object(),
+        relax_performance=SimpleNamespace(adamw_fused=False, adamw_foreach=None),
+    )
+    build_optimizer(turbo, config, configured_swap=training_options(turbo).configured_swap)
+    assert legacy_create.call_args.args[1] == [turbo.model.weight]
+    turbo.model._relax_kimi_sft = True
+    config.relax_performance.adamw_fused = True
+    build_optimizer(turbo, config, configured_swap=training_options(turbo).configured_swap)
+    create_optimizer.assert_called_once_with(turbo, config=optimizer, ep_size=64, dram_pool=config.dram_pool)
+    legacy_create.assert_called_once()

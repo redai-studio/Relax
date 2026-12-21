@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""Validated, opt-in Qwen4-Exp performance options owned by Relax."""
+"""Validated, opt-in FSDPTurbo performance options owned by Relax."""
 
 from dataclasses import dataclass, fields
 
@@ -106,3 +106,40 @@ def optimizer_options(config):
         if state_keys is not None:
             result["state_keys"] = state_keys
     return result
+
+
+def build_optimizer(turbo, turbo_config, *, configured_swap: bool):
+    """Pass the complete swap budget to runtimes with a config-aware
+    factory."""
+    from fsdp_turbo.training.factories import OptimizerFactory
+
+    optimizer_config = turbo_config.optimizer
+    if configured_swap:
+        from fsdp_turbo.training.factories.optimizer_factory import create_optimizer
+
+        # The config-aware factory owns swap budgets, state placement and the fused kernel.
+        if turbo_config.relax_performance.adamw_foreach:
+            raise ValueError("AdamWSwap does not support adamw_foreach")
+        if optimizer_config.prefetch_states_at_backward:
+            raise ValueError("Configured AdamWSwap requires prefetch_states_at_backward: null")
+        return create_optimizer(
+            turbo,
+            config=optimizer_config,
+            ep_size=turbo_config.distributed.expert_parallel_size,
+            dram_pool=turbo_config.dram_pool,
+        )
+
+    params = turbo.parameters()
+    if optimizer_config.optimizer_type == "AdamWSwap":
+        # AdamWSwap allocates state eagerly, including for frozen CPU embeddings.
+        params = [param for param in params if param.requires_grad]
+
+    return OptimizerFactory.create(
+        optimizer_config.optimizer_type,
+        params,
+        lr=optimizer_config.lr,
+        weight_decay=optimizer_config.weight_decay,
+        betas=(optimizer_config.adam_beta1, optimizer_config.adam_beta2),
+        eps=optimizer_config.adam_epsilon,
+        **optimizer_options(turbo_config),
+    )

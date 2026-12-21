@@ -1,6 +1,5 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""Optional two-stage collectives for Kimi dense FSDP groups on dual-die
-NPUs."""
+"""Optional two-stage collectives for dense FSDP groups on dual-die NPUs."""
 
 import torch
 import torch.distributed as dist
@@ -51,7 +50,7 @@ def configure_pairwise_fsdp(turbo: torch.nn.Module, world_size: int, device_type
     Leave smaller expert groups on native FSDP.
     """
     if world_size != dist.get_world_size(dist.group.WORLD) or world_size % 2:
-        raise ValueError("Kimi pairwise FSDP requires an even, full-world FSDP group")
+        raise ValueError("Pairwise FSDP requires an even, full-world FSDP group")
     mesh = init_device_mesh(device_type, (world_size // 2, 2), mesh_dim_names=("side", "pair"))
     side, pair = mesh.get_group("side"), mesh.get_group("pair")
     gather = _PairwiseGather(side, pair)
@@ -63,6 +62,6 @@ def configure_pairwise_fsdp(turbo: torch.nn.Module, world_size: int, device_type
             module.set_custom_reduce_scatter(scatter)
             installed = True
     if not installed:
-        raise ValueError("Kimi pairwise collectives require native FSDP modules")
+        raise ValueError("Pairwise collectives require native FSDP modules")
     # FSDPTurbo's gradient clipping also reduces dense DTensor norms over the world.
     turbo._relax_norm_groups = (side, pair)

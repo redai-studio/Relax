@@ -100,7 +100,7 @@ def _check_collectives(rank: int, group: dist.ProcessGroup) -> None:
     from torch.distributed.device_mesh import init_device_mesh
     from torch.distributed.fsdp import fully_shard
 
-    from relax.backends.fsdp_turbo.kimi_k31_collectives import (
+    from relax.backends.fsdp_turbo.performance_ops.pairwise_fsdp import (
         _PairwiseGather,
         _PairwiseScatter,
         configure_pairwise_fsdp,
