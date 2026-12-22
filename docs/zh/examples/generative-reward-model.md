@@ -215,7 +215,7 @@ curl http://localhost:8000/genrm/health
 --genrm-elastic-config '{"num_gpus_per_engine":4,"engine_config":{"mem_fraction_static":0.8}}'
 ```
 
-此例为每个外挂副本分配 4 张 GPU，并用 TP4 启动。省略卡数时继承固定副本的规格。`engine_config` 按键覆盖固定副本的引擎配置，模型和采样参数沿用固定副本。即使没有配置覆盖项，每个外挂副本也会按自己的 Ray Placement Group 确定 GPU 和地址。外挂卡数决定 TP 大小。合并后的配置要求 `pp_size=1` 和 `dp_size=1`。如需启用注意力数据并行，设置能整除 TP 大小的 `attn_dp_size`。外挂副本必须加载真实权重，不能使用 `load_format=dummy`。
+此例为每个外挂副本分配 4 张 GPU，并用 TP4 启动。省略卡数时继承固定副本的规格。`engine_config` 按键覆盖固定副本的引擎配置，模型和采样参数沿用固定副本。即使没有配置覆盖项，每个外挂副本也会按自己的 Ray Placement Group 确定 GPU 和地址。外挂卡数决定 TP 大小。合并后的配置要求 `pp_size=1` 和 `dp_size=1`。`ep_size` 和 `attn_dp_size × attn_cp_size` 都必须整除 TP。若 `moe_dp_size > 1`，它必须等于 `attn_cp_size`，此时启用专家并行还要求 `ep_size × moe_dp_size` 等于 TP。默认会从 Rollout 继承 `attn_cp_size` 和 `moe_dp_size`，可在外挂配置中覆盖。外挂副本必须加载真实权重，不能使用 `load_format=dummy`。
 
 使用 `--genrm-instances` 时，可以为每个实例填写同结构的 `elastic_config`，按字段覆盖全局的外挂配置。
 

@@ -26,6 +26,10 @@ logger = get_logger(__name__)
 _HISTORY_SIZE = 128
 
 
+class _TargetReached(Exception):
+    """A recovered replica filled the last slot during startup."""
+
+
 def remaining(deadline: float) -> float:
     budget = deadline - time.monotonic()
     if budget <= 0:
@@ -62,6 +66,7 @@ class ScaleOperation:
     selected: tuple[int, ...] = ()
     started_at: float = field(default_factory=time.monotonic)
     cancel_cleanup: set[int] | None = None
+    staged_count: int = 0
 
     @property
     def direction(self) -> str:
@@ -228,7 +233,9 @@ class GenRMElasticPool:
     def _select_scale_in(self, target: int, engine_urls: tuple[str, ...], *, force: bool = False) -> tuple[int, ...]:
         if target:
             count = max(0, self._baseline_count + len(self._extra) - target)
-            return tuple(sorted(self._extra, reverse=True)[:count])
+            live = tuple(sorted(self._extra, reverse=True)[:count])
+            # Draining replicas already own GPUs but do not count towards the live target.
+            return live + tuple(self._retiring) if force else live
         addresses = set(engine_urls)
         replicas = self._retiring | self._extra if force else self._extra
         # Prefer an active replica if its address was reused after shutdown.
@@ -278,7 +285,8 @@ class GenRMElasticPool:
                 }, None
             count = self._baseline_count + len(self._extra)
             target_met = target > 0 and (count >= target if direction == "out" else count <= target)
-            if target_met and not dry_run:
+            force_drain = direction == "in" and force and bool(self._retiring)
+            if target_met and not dry_run and not force_drain:
                 if direction == "in":
                     # Quarantined replicas are invisible to the live count.
                     self._recovery_limit = min(self._recovery_limit, target)
@@ -392,6 +400,24 @@ class GenRMElasticPool:
         else:
             self._shrink(operation, request, deadline)
 
+    def _cleanup_during_expansion(self, deadline: float) -> None:
+        if self.needs_cleanup():
+            self.retry_cleanup(deadline=min(deadline, time.monotonic() + 15))
+
+    def _target_reached(self) -> bool:
+        with self._condition:
+            operation = self._active
+            return operation is not None and (
+                self._baseline_count + len(self._extra) + operation.staged_count >= operation.target
+            )
+
+    def poll_scale_out(self, deadline: float) -> None:
+        if self.stopping():
+            raise RuntimeError("GenRM scale-out stopped")
+        self._cleanup_during_expansion(deadline)
+        if self._target_reached():
+            raise _TargetReached
+
     def _expand(
         self,
         operation: ScaleOperation,
@@ -399,19 +425,26 @@ class GenRMElasticPool:
         deadline: float,
         bring_up: Callable[[ElasticReplica, float], None],
     ) -> None:
+        self._cleanup_during_expansion(deadline)
         with self._condition:
             count = max(0, operation.target - self._baseline_count - len(self._extra))
             request.num_replicas = count
             ranks = range(self._next_rank, self._next_rank + count)
             self._next_rank += count
         ready, rejected, failures = [], [], []
+        surplus = None
         for rank in ranks:
-            if self.stopping():
+            if self.stopping() or self._target_reached():
                 break
             replica = ElasticReplica(rank)
             try:
                 remaining(deadline)
                 bring_up(replica, deadline)
+            except _TargetReached:
+                # The candidate may already own a placement group. Dispose of it
+                # without treating recovery as a startup failure under rollback_all.
+                surplus = replica
+                break
             except Exception as exc:
                 rejected.append(replica)
                 if self.stopping():
@@ -425,6 +458,7 @@ class GenRMElasticPool:
                     break
             else:
                 ready.append(replica)
+                operation.staged_count = len(ready)
 
         # Earlier replicas can be reclaimed while a later one waits for GPUs.
         # Recheck privately staged replicas before any of them enter routing.
@@ -448,6 +482,8 @@ class GenRMElasticPool:
             # A recovery can finish while allocation polls for free GPUs.
             # Prefer the restored replica to a redundant new one.
             capacity = max(0, operation.target - self._baseline_count - len(self._extra))
+            if surplus is not None:
+                rejected.append(surplus)
             rejected.extend(ready[capacity:])
             ready = ready[:capacity]
             self._retiring.update((replica.rank, replica) for replica in rejected)
@@ -486,9 +522,9 @@ class GenRMElasticPool:
         with self._condition:
             # URL targets stay tied to their original replica IDs even if a port
             # is reused. A numerical target uses the current live count.
+            ranks = operation.selected
             if request.num_replicas:
-                self._recovery_limit = operation.target
-            ranks = self._select_scale_in(operation.target, ()) if request.num_replicas else operation.selected
+                ranks = self._select_scale_in(operation.target, (), force=request.force)
             selected = {}
             for rank in ranks:
                 replica = self._extra.pop(rank, None) or self._retiring.get(rank)
@@ -509,6 +545,8 @@ class GenRMElasticPool:
                     self._complete(operation, ScaleInStatus.FAILED, "GenRM is shutting down")
                     return
             if not timed_out:
+                if request.num_replicas:
+                    self._recovery_limit = operation.target
                 request.update_status(ScaleInStatus.REMOVING)
 
         if timed_out:
