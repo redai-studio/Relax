@@ -3,7 +3,7 @@
 """Single-GPU regression tests for many queries sharing the same sparse KV
 entries."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
 import pytest
 import torch
@@ -16,20 +16,32 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.fixture
-def deterministic() -> Iterator[torch.Generator]:
+def cuda_rng() -> Iterator[torch.Generator]:
     previous = torch.get_deterministic_debug_mode()
     try:
-        torch.use_deterministic_algorithms(True)
+        torch.use_deterministic_algorithms(False)
         yield torch.Generator(device="cuda").manual_seed(23)
     finally:
         torch.set_deterministic_debug_mode(previous)
 
 
-def test_qsa_selected_id_gradients_repeat_with_shared_kv(deterministic: torch.Generator) -> None:
+def _check_gradients(run: Callable[[], tuple[torch.Tensor, ...]], reference: tuple[torch.Tensor, ...]) -> None:
+    # Warm up the atomic kernel before requesting the same shape in deterministic mode.
+    atomic = run()
+    torch.use_deterministic_algorithms(True)
+    for default, first, second, expected in zip(atomic, run(), run(), reference, strict=True):
+        torch.testing.assert_close(first, second, rtol=0, atol=0)
+        for actual in (default, first):
+            # BF16 attention uses the same relative L2 budget as the GLM sparse MLA tests.
+            error = (actual.float() - expected).norm() / expected.norm()
+            assert error < 0.02, f"Relative L2 error: {error.item()}"
+
+
+def test_qsa_selected_id_gradients_repeat_with_shared_kv(cuda_rng: torch.Generator) -> None:
     from megatron.core.transformer.experimental_attention_variant.qsa_id_sparse import qsa_sparse_attention_id
 
     def tensor(heads: int) -> torch.Tensor:
-        return torch.randn(2, heads, 512, 128, device="cuda", dtype=torch.bfloat16, generator=deterministic)
+        return torch.randn(2, heads, 512, 128, device="cuda", dtype=torch.bfloat16, generator=cuda_rng)
 
     inputs = tuple(tensor(h).requires_grad_() for h in (8, 2, 2))
     grad = tensor(8)
@@ -41,17 +53,43 @@ def test_qsa_selected_id_gradients_repeat_with_shared_kv(deterministic: torch.Ge
         out = qsa_sparse_attention_id(*inputs, ids, pos, ratio=4)
         return torch.autograd.grad(out, inputs, grad)
 
-    for first, second in zip(run(), run(), strict=True):
-        assert first.isfinite().all() and first.count_nonzero()
-        torch.testing.assert_close(first, second, rtol=0, atol=0)
+    # These IDs expose the first 32 complete blocks and the current incomplete block.
+    q, k, v = (x.detach().float().requires_grad_() for x in inputs)
+    i, j = pos[0, :, None], pos[0, None, :]
+    allowed = (j <= i) & ((j < 32 * 4) | (j >= (i + 1) // 4 * 4))
+    scores = (q @ k.repeat_interleave(4, dim=1).transpose(-1, -2)) * 128**-0.5
+    expected = scores.masked_fill(~allowed, -torch.inf).softmax(-1) @ v.repeat_interleave(4, dim=1)
+    _check_gradients(run, torch.autograd.grad(expected, (q, k, v), grad.float()))
 
 
-def test_dsa_tilelang_masked_padding_preserves_output_and_gradients(deterministic: torch.Generator) -> None:
+def test_dsa_tilelang_gradients_across_head_blocks(cuda_rng: torch.Generator) -> None:
+    from megatron.core.transformer.experimental_attention_variant.ops.sparse_mla import SparseMLA
+
+    # 64 query heads share one KV head across two backward blocks.
+    q = torch.randn(256, 64, 576, device="cuda", dtype=torch.bfloat16, generator=cuda_rng, requires_grad=True)
+    kv = torch.randn(256, 1, 576, device="cuda", dtype=torch.bfloat16, generator=cuda_rng, requires_grad=True)
+    grad = torch.randn(256, 64, 512, device="cuda", dtype=torch.bfloat16, generator=cuda_rng)
+    rows = torch.arange(256, device="cuda", dtype=torch.int32)
+    ids = torch.where(rows[:, None] >= rows[None, :], rows, -1)[:, None, :]
+
+    def run() -> tuple[torch.Tensor, ...]:
+        out, _ = SparseMLA.apply(q, kv, ids, 576**-0.5)
+        return torch.autograd.grad(out, (q, kv), grad)
+
+    ref_q, ref_kv = (x.detach().float().requires_grad_() for x in (q, kv))
+    scores = (ref_q @ ref_kv[:, 0].T) * 576**-0.5
+    causal = torch.ones(256, 256, dtype=torch.bool, device="cuda").tril()
+    expected = scores.masked_fill(~causal[:, None, :], -torch.inf).softmax(-1) @ ref_kv[:, 0, :512]
+    _check_gradients(run, torch.autograd.grad(expected, (ref_q, ref_kv), grad.float()))
+
+
+def test_dsa_tilelang_masked_padding_preserves_output_and_gradients(cuda_rng: torch.Generator) -> None:
     from megatron.core.transformer.experimental_attention_variant.ops.sparse_mla import SparseMLA
 
     def tensor(*shape: int) -> torch.Tensor:
-        return torch.randn(*shape, device="cuda", dtype=torch.bfloat16, generator=deterministic)
+        return torch.randn(*shape, device="cuda", dtype=torch.bfloat16, generator=cuda_rng)
 
+    torch.use_deterministic_algorithms(True)
     q = tensor(1, 256, 16, 576).requires_grad_()
     kv = tensor(1, 256, 1, 576).requires_grad_()
     grad = tensor(1, 256, 16, 512)

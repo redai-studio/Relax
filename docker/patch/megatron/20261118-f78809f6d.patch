@@ -7580,7 +7580,7 @@ index 0000000..5277b11
 +    return out
 diff --git a/megatron/core/transformer/experimental_attention_variant/qsa_id_sparse.py b/megatron/core/transformer/experimental_attention_variant/qsa_id_sparse.py
 new file mode 100644
-index 0000000..153e4a9
+index 0000000..f053f74
 --- /dev/null
 +++ b/megatron/core/transformer/experimental_attention_variant/qsa_id_sparse.py
 @@ -0,0 +1,289 @@
@@ -7739,13 +7739,13 @@ index 0000000..153e4a9
 +        dq += tl.sum(ds[:, None] * keys, 0)
 +        if Dest is not None:
 +            slots = chunk * block_n + tl.arange(0, block_n)
-+            width = (topk + 1) * ratio
-+            idx = (tl.program_id(0) * hq + h) * width + slots
++            slots_per_head = (topk + 1) * ratio
++            idx = (tl.program_id(0) * hq + h) * slots_per_head + slots
 +            dest = (b * hk + kh) * seq_len + kv_idx
-+            tl.store(Dest + idx, tl.where(valid, dest, idx % (hk * seq_len)), slots < width)
++            tl.store(Dest + idx, tl.where(valid, dest, idx % (hk * seq_len)), slots < slots_per_head)
 +            ptr = idx[:, None].to(tl.int64) * dim + dims[None, :]
-+            tl.store(DK + ptr, ds[:, None] * q_vec[None, :], slots[:, None] < width)
-+            tl.store(DV + ptr, p[:, None] * do[None, :], slots[:, None] < width)
++            tl.store(DK + ptr, ds[:, None] * q_vec[None, :], slots[:, None] < slots_per_head)
++            tl.store(DV + ptr, p[:, None] * do[None, :], slots[:, None] < slots_per_head)
 +        else:
 +            tl.atomic_add(DK + kv_ptr, ds[:, None] * q_vec[None, :], valid[:, None], sem="relaxed")
 +            tl.atomic_add(DV + kv_ptr, p[:, None] * do[None, :], valid[:, None], sem="relaxed")
@@ -7794,18 +7794,18 @@ index 0000000..153e4a9
 +        dk = torch.zeros_like(key, dtype=torch.float32)
 +        dv = torch.zeros_like(value, dtype=torch.float32)
 +        deterministic = torch.are_deterministic_algorithms_enabled()
-+        width = hq * (topk + 1) * ctx.ratio
++        slots_per_row = hq * (topk + 1) * ctx.ratio
 +        rows = b * seq_len
 +        # Bound scratch space for ordered reduction of per-query K/V contributions.
-+        chunk = max(1, (64 << 20) // (width * (2 * dim + 1) * dk.element_size())) if deterministic else rows
++        chunk = max(1, (64 << 20) // (slots_per_row * (2 * dim + 1) * dk.element_size())) if deterministic else rows
 +        grad_output = grad_output.contiguous()
 +        for start in range(0, rows, chunk):
 +            count = min(chunk, rows - start)
 +            dest = None
 +            keys, values = dk, dv
 +            if deterministic:
-+                dest = torch.empty(count * width, device=query.device, dtype=torch.int32)
-+                keys = dk.new_empty((count * width, dim))
++                dest = torch.empty(count * slots_per_row, device=query.device, dtype=torch.int32)
++                keys = dk.new_empty((count * slots_per_row, dim))
 +                values = torch.empty_like(keys)
 +            _qsa_id_bwd[(count, hq)](
 +                query, key, value, block_ids, positions, output, lse, grad_output,
@@ -13065,7 +13065,7 @@ index 3e5ff2f..ca6a720 100644
              if not self.moe_grouped_gemm:
                  raise ValueError(
 diff --git a/megatron/core/transformer/experimental_attention_variant/ops/tilelang_sparse_mla_bwd.py b/megatron/core/transformer/experimental_attention_variant/ops/tilelang_sparse_mla_bwd.py
-index 1cccec8..7004990 100644
+index 1cccec8..39688fe 100644
 --- a/megatron/core/transformer/experimental_attention_variant/ops/tilelang_sparse_mla_bwd.py
 +++ b/megatron/core/transformer/experimental_attention_variant/ops/tilelang_sparse_mla_bwd.py
 @@ -48,12 +48,14 @@ def _get_bwd_kernel(
@@ -13174,7 +13174,7 @@ index 1cccec8..7004990 100644
 
              # Store the accumulated dQ
              T.copy(acc_dq, dQ_shared)
-@@ -516,7 +527,31 @@ def sparse_mla_bwd(q, kv, o, do, indices, lse, sm_scale=None, delta=None):  # pr
+@@ -516,7 +527,32 @@ def sparse_mla_bwd(q, kv, o, do, indices, lse, sm_scale=None, delta=None):  # pr
              raise ValueError("sparse_mla_bwd requires either output tensor o or precomputed delta")
          delta = _sparse_mla_delta_batched(o, do)
      dkv = torch.zeros_like(kv, dtype=torch.float32)
@@ -13202,6 +13202,7 @@ index 1cccec8..7004990 100644
 +            parts = parts.sum(dim=3) if blocks > 1 else parts.squeeze(3)
 +            parts.masked_fill_((ids < 0).unsqueeze(-1), 0)
 +            dkv.flatten(0, 2).index_add_(0, destinations.flatten(), parts.flatten(0, 3))
++            del parts
 +    else:
 +        dq = bwd_kernel(q, kv, do, indices, lse, delta, dkv)
      dkv = postprocess_kernel(dkv)
