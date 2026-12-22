@@ -12,7 +12,7 @@ import torch
 import torch.distributed as dist
 from torch import Tensor
 
-from .attention import PACKED_TOKEN_LIMIT, Attention, Indexer, rotate
+from .attention import PACKED_TOKEN_LIMIT, Attention, Indexer, join_rows, rotate
 from .routing import _Exchange
 
 
@@ -56,10 +56,8 @@ def to_rows(t: Tensor, cp: dist.ProcessGroup) -> Tensor:
 
 
 @torch.no_grad()
-def select_groups(idx: Indexer, x: Tensor, q: Tensor, angles: Tensor, pos: Tensor, cp: dist.ProcessGroup) -> Tensor:
-    # Only the frozen, compressed key index is needed globally. Never keep
-    # an [L,L/4] bitmap. Each query owns its current and up to K-1 closed groups.
-    g, limit = idx.group, idx.limit
+def _index_keys(idx: Indexer, x: Tensor, angles: Tensor, cp: dist.ProcessGroup) -> Tensor:
+    g = idx.group
     keys = idx.token_key_norm(idx.token_key_projection(x))
     if len(x) % (2 * g):
         keys = gather(keys, cp)
@@ -72,6 +70,24 @@ def select_groups(idx: Indexer, x: Tensor, q: Tensor, angles: Tensor, pos: Tenso
     keys = rotate(torch.cat(pooled), ka[:end:g])
     if len(x) % (2 * g) == 0:
         keys = gather(keys, cp)
+    return keys
+
+
+@torch.no_grad()
+def select_groups(
+    idx: Indexer,
+    x: Tensor,
+    q: Tensor,
+    angles: Tensor,
+    pos: Tensor,
+    cp: dist.ProcessGroup,
+    *,
+    keys: Tensor | None = None,
+) -> Tensor:
+    # Each query owns its current and up to K-1 closed groups.
+    g, limit = idx.group, idx.limit
+    if keys is None:
+        keys = _index_keys(idx, x, angles, cp)
     query = rotate(idx.query_projection(q).view(len(q), -1, keys.size(-1)), angles[:, None])
     fused = (
         query.is_cuda
@@ -266,16 +282,42 @@ def token_indices(routes: Tensor, pos: Tensor, group: int) -> Tensor:
     return ids.masked_fill_((ids < 0) | (ids > pos[:, None]), -1)
 
 
-def _routes(
-    idx: Indexer, x: Tensor, q: Tensor, angles: Tensor, pos: Tensor, cp: dist.ProcessGroup, replay: dict | None, j: int
-) -> Tensor:
-    key = ("long_routes", j)
-    if replay is not None and key in replay:
-        return replay.pop(key)
-    local = select_groups(idx, x, q, angles, pos, cp)
-    if replay is not None:
-        replay[key] = local
-    return local
+def _sparse_inputs(
+    idx: Indexer,
+    x: Tensor,
+    q: Tensor,
+    angles: Tensor,
+    pos: Tensor,
+    latent: Tensor,
+    cp: dist.ProcessGroup,
+    replay: dict | None,
+    cache: dict | None,
+    doc: int,
+) -> tuple[Tensor, Tensor]:
+    route_key = ("long_routes", doc)
+    if replay is not None and route_key in replay:
+        routes = replay.pop(route_key)
+    elif cache is not None and not torch.is_grad_enabled():
+        # Finish compressed-key collectives first. Only the no-grad checkpoint
+        # pass can bypass _GatherLatent and overlap its transfer with scoring.
+        keys = _index_keys(idx, x, angles, cp)
+        shards = latent.new_empty((len(latent) * cp.size(), latent.size(-1)))
+        work = dist.all_gather_into_tensor(shards, latent, group=cp, async_op=True)
+        try:
+            routes = select_groups(idx, x, q, angles, pos, cp, keys=keys)
+            ids = token_indices(routes, pos, idx.group)
+        finally:
+            work.wait()
+        kv = restore_order(shards.unflatten(0, (cp.size(), -1)))
+        cache[route_key] = routes
+        cache[("cp_shared_kv", doc)] = kv
+        return ids, kv
+    else:
+        routes = select_groups(idx, x, q, angles, pos, cp)
+        if replay is not None:
+            replay[route_key] = routes
+    # Reattach the cached latent to reduce-scatter backward on recompute.
+    return token_indices(routes, pos, idx.group), _GatherLatent.apply(latent, cp, cache, doc)
 
 
 def absorbed_attention(
@@ -309,12 +351,11 @@ def absorbed_attention(
         offset += n
         pos = positions[s]
         if n * cp.size() > idx.limit * idx.group:
-            routes = _routes(idx, x[s], latent_q[s], angles[s], pos, cp, replay, j)
-            ids = token_indices(routes, pos, idx.group)
+            ids, keys = _sparse_inputs(idx, x[s], latent_q[s], angles[s], pos, kv[s], cp, replay, cache, j)
         else:
             ids = torch.arange(n * cp.size(), device=x.device, dtype=torch.int32)
             ids = torch.where(ids <= pos[:, None], ids, -1)
-        keys = _GatherLatent.apply(kv[s], cp, cache, j)
+            keys = _GatherLatent.apply(kv[s], cp, cache, j)
         if x.is_cuda:
             from ..deepseekv41.ops.sparse_attention import sparse_attention
 
@@ -328,7 +369,7 @@ def absorbed_attention(
             probs = torch.cat((logits, sink[:, None, None].expand(-1, n, 1)), -1).softmax(-1)[..., :-1]
             ctx = torch.einsum("hqk,kd->qhd", probs, keys[:, : latent.size(-1)])
         outputs.append(torch.bmm(ctx.transpose(0, 1), wv.transpose(1, 2)).transpose(0, 1))
-    return layer._gated_output(x, torch.cat(outputs).flatten(1), None)
+    return layer._gated_output(x, join_rows(outputs).flatten(1), None)
 
 
 def sequence_attention(
@@ -366,4 +407,4 @@ def sequence_attention(
             cu = _cu(x.device, 0, n * c)
             y = Flash4.apply(a, b, d, sink, cu, n * c, layer.window, None, cache, j)
         chunks.append(to_rows(y, cp))
-    return layer._gated_output(x, torch.cat(chunks).flatten(1), None)
+    return layer._gated_output(x, join_rows(chunks).flatten(1), None)

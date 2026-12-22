@@ -16,6 +16,11 @@ from torch.utils.checkpoint import checkpoint
 PACKED_TOKEN_LIMIT = 17408
 
 
+def join_rows(parts: list[Tensor]) -> Tensor:
+    """Avoid a full activation copy for a single document or tile."""
+    return parts[0] if len(parts) == 1 else torch.cat(parts)
+
+
 class SequencePacking(NamedTuple):
     positions: Tensor
     cp: dist.ProcessGroup
@@ -218,8 +223,7 @@ class Attention(nn.Module):
                 chunks.append(checkpoint(self.attend, *args, use_reentrant=False, preserve_rng_state=False))
             else:
                 chunks.append(self.attend(*args))
-        out = torch.cat(chunks).flatten(1) * self.linear_gate(x).sigmoid()
-        return self.post_proj_norm(self.o_proj(out))
+        return self._gated_output(x, join_rows(chunks).flatten(1), None)
 
     def _flash(self, q, k, v, cu, longest, cache):
         from .fa4 import Flash4
@@ -278,7 +282,7 @@ class Attention(nn.Module):
             vals = self._flash(select(q), select(k), select(v), cum, max(small), cache)
             for (j, _, _), block in zip(short, vals.split(small), strict=True):
                 blocks[j] = block
-        return self._gated_output(x, torch.cat(blocks).flatten(1), cache)
+        return self._gated_output(x, join_rows(blocks).flatten(1), cache)
 
     def forward(
         self, x: Tensor, lengths: tuple[int, ...], coordinates: Tensor | None = None, packing=None, replay=None
@@ -303,6 +307,6 @@ class Attention(nn.Module):
                 return self.packed(x, pos, cu, longest, coordinates, cache)
             return self.indexed_packed(x, lengths, coordinates, packing, replay, cache)
         positions = coordinates.split(lengths) if coordinates is not None else (None,) * len(lengths)
-        return torch.cat(
+        return join_rows(
             [self.document(doc, pos) for doc, pos in zip(x.split(lengths), positions, strict=True) if len(doc)]
         )
