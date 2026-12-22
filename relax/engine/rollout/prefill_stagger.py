@@ -77,6 +77,17 @@ def _sample_prompt_identity(sample: Any) -> Any:
     return ("prompt", getattr(sample, "prompt", None))
 
 
+def _sample_has_unexpanded_multimodal_inputs(sample: Any) -> bool:
+    """Return True when a sample carries raw multimodal payloads whose visual
+    placeholder tokens have not yet been expanded into ``prompt_token_ids``."""
+    if _get_preencoded_ids(sample) is not None or getattr(sample, "tokens", None):
+        return False
+    mm_inputs = getattr(sample, "multimodal_inputs", None)
+    if isinstance(mm_inputs, dict):
+        return any(bool(v) for v in mm_inputs.values())
+    return bool(mm_inputs)
+
+
 def _sample_prompt_token_count(sample: Any, *, tokenizer: Any = None) -> int | None:
     prompt_ids = _get_preencoded_ids(sample)
     if prompt_ids is not None:
@@ -154,7 +165,7 @@ def is_eligible_for_prefill_stagger(
         if _sample_prompt_identity(sample) != first_id:
             return False
 
-    if config.min_prompt_tokens > 0:
+    if config.min_prompt_tokens > 0 and not _sample_has_unexpanded_multimodal_inputs(group[0]):
         prompt_tokens = _sample_prompt_token_count(group[0], tokenizer=tokenizer)
         if prompt_tokens is None or prompt_tokens < config.min_prompt_tokens:
             return False

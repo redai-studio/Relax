@@ -29,6 +29,7 @@ class _DummySample:
     status: str = "PENDING"
     generate_function_path: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    multimodal_inputs: dict[str, Any] | None = None
 
 
 class TestPrefillStagger(unittest.IsolatedAsyncioTestCase):
@@ -58,6 +59,10 @@ class TestPrefillStagger(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(is_eligible_for_prefill_stagger(cfg, unknown))
         fake_tok = SimpleNamespace(encode=lambda text, add_special_tokens=False: text.split())
         self.assertTrue(is_eligible_for_prefill_stagger(cfg, unknown, tokenizer=fake_tok))
+        # Unexpanded multimodal groups with short text prompts must not be dropped by text-only min_prompt_tokens
+        mm_cfg = PrefillStaggerConfig(enabled=True, min_prompt_tokens=512)
+        mm_group = [_DummySample(prompt="<image> describe", multimodal_inputs={"images": ["img_0"]}) for _ in range(4)]
+        self.assertTrue(is_eligible_for_prefill_stagger(mm_cfg, mm_group, tokenizer=fake_tok))
         # Custom generator path (args-level or sample-level) rejected
         custom_args = SimpleNamespace(custom_generate_function_path="pkg.mod.fn")
         self.assertFalse(is_eligible_for_prefill_stagger(cfg, group, args=custom_args))
@@ -143,14 +148,18 @@ class TestPrefillStagger(unittest.IsolatedAsyncioTestCase):
         from relax.utils.types import Sample
 
         dispatch_order: list[int] = []
-        observed_seeds: dict[int, int] = {}
+        leader_in_post = asyncio.Event()
+        release_leader = asyncio.Event()
 
         async def fake_post(args: Any, state: Any, url: str, payload: dict[str, Any], headers: Any, evaluation: bool):
             seed = payload["sampling_params"]["sampling_seed"]
             slot = seed - 1000
             dispatch_order.append(slot)
-            observed_seeds[slot] = seed
-            await asyncio.sleep(0.01)
+            if slot == 0:
+                leader_in_post.set()
+                await release_leader.wait()
+            else:
+                await asyncio.sleep(0.005)
             return {
                 "text": f"resp-{slot}",
                 "output_ids": [42],
@@ -170,7 +179,7 @@ class TestPrefillStagger(unittest.IsolatedAsyncioTestCase):
             rollout_num_gpus=8,
             rollout_num_gpus_per_engine=8,
             rollout_group_prefill_stagger=True,
-            rollout_group_prefill_stagger_timeout=0.03,
+            rollout_group_prefill_stagger_timeout=0.5,
             rollout_group_prefill_pre_dispatch_timeout=1.0,
             rollout_group_prefill_min_prompt_tokens=4,
             sglang_enable_deterministic_inference=True,
@@ -196,7 +205,7 @@ class TestPrefillStagger(unittest.IsolatedAsyncioTestCase):
             processor=None,
             opd_manager=None,
             aborted=False,
-            semaphore=asyncio.BoundedSemaphore(1),
+            semaphore=asyncio.BoundedSemaphore(2),
             dp_rank_context=nullcontext,
             group_sampling_seeds=[1000 + i for i in range(4)],
             partial_genrm=None,
@@ -217,14 +226,22 @@ class TestPrefillStagger(unittest.IsolatedAsyncioTestCase):
             patch.object(sglang_rollout, "async_rm", side_effect=fake_rm),
             patch.object(sglang_rollout, "_score_generated_group", side_effect=passthrough_score),
         ):
-            results = await asyncio.wait_for(
-                sglang_rollout.generate_and_rm_group(args, group, {"max_new_tokens": 8}, evaluation=False),
-                timeout=3.0,
+            group_task = asyncio.create_task(
+                sglang_rollout.generate_and_rm_group(args, group, {"max_new_tokens": 8}, evaluation=False)
             )
+            await asyncio.wait_for(leader_in_post.wait(), timeout=1.0)
+            # Yield so followers reach wait_for_leader() while leader is parked in fake_post.
+            await asyncio.sleep(0.02)
+            # Second permit must still be free because waiting followers do not hold the semaphore.
+            await asyncio.wait_for(state.semaphore.acquire(), timeout=0.05)
+            state.semaphore.release()
+            release_leader.set()
+            results = await asyncio.wait_for(group_task, timeout=3.0)
 
         self.assertEqual(len(results), 4)
         self.assertEqual(dispatch_order[0], 0)
-        self.assertEqual(observed_seeds, {0: 1000, 1: 1001, 2: 1002, 3: 1003})
+        # Bind each result sample position directly to its expected deterministic seed.
+        self.assertEqual([r.response for r in results], [f"resp-{i}" for i in range(4)])
         stagger_meta = results[0].metadata.get("_prefill_stagger")
         self.assertIsNotNone(stagger_meta)
         self.assertTrue(stagger_meta["leader_dispatched"])
