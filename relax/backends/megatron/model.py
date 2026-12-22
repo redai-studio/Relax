@@ -1429,8 +1429,11 @@ def forward_only(
         return output_tensor, f_partial
 
     # TE selects different kernels in eval mode, breaking old/new policy parity.
+    target = f
+    while isinstance(target, partial):
+        target = target.func
     keep_training = (
-        f is get_log_probs_and_entropy
+        target is get_log_probs_and_entropy
         and not store_prefix
         and config.fp8
         and config.fp8_recipe == "blockwise"

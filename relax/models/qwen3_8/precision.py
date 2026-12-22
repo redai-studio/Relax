@@ -9,6 +9,7 @@ The global recipe stays enabled for expert padding and activation
 recomputation.
 """
 
+import json
 from argparse import Namespace
 from collections.abc import Callable
 from typing import Any
@@ -17,7 +18,7 @@ import torch
 
 from relax.utils.logging_utils import get_logger
 from relax.utils.quant_cast import get_hf_quantization_config
-from relax.utils.quant_cast.routed_fp8 import is_routed_expert_projection
+from relax.utils.quant_cast.routed_fp8 import is_routed_blockwise_fp8, is_routed_expert_projection
 
 
 logger = get_logger(__name__)
@@ -160,7 +161,11 @@ def configure_fp8(model: torch.nn.Module, args: Namespace) -> dict[str, str]:
     from megatron.core.quantization.quant_config import MatchContext, QuantizationConfig
     from transformer_engine import pytorch as te
 
-    if recipe == "blockwise":
+    overrides = getattr(args, "sglang_json_model_override_args", None)
+    routed_only = recipe == "blockwise" and is_routed_blockwise_fp8(
+        get_hf_quantization_config(json.loads(overrides or "{}")) or {}
+    )
+    if routed_only:
         _validate_blockwise_recipe(model.config)
 
     plan: dict[str, str] = {}
@@ -170,7 +175,7 @@ def configure_fp8(model: torch.nn.Module, args: Namespace) -> dict[str, str]:
             continue
         if not callable(getattr(module, "finish_init", None)):
             raise RuntimeError(f"Qwen3.8 FP8 requires MCore per-module precision support for {name}")
-        if recipe == "blockwise":
+        if routed_only:
             expert = is_routed_expert_projection(name)
         else:
             parts = name.split(".")
@@ -204,6 +209,10 @@ def configure_fp8(model: torch.nn.Module, args: Namespace) -> dict[str, str]:
         plan[name] = recipe if expert else "bf16"
         pending.append((module, quant_config, expert))
 
+    expert_count = sum(value == recipe for value in plan.values())
+    if routed_only and not expert_count:
+        raise ValueError("routed_experts_only matched no grouped expert projections. Enable --moe-grouped-gemm.")
+
     # Validate the whole stage before applying any overrides.
     for module, quant_config, expert in pending:
         module.finish_init(quant_config)
@@ -211,9 +220,9 @@ def configure_fp8(model: torch.nn.Module, args: Namespace) -> dict[str, str]:
             _store_mxfp8_weights(module)
     logger.info(
         "Qwen3.8 precision: %d backbone expert GEMMs use %s; %d TE modules retain BF16; expert parameters use %s storage",
-        sum(value == recipe for value in plan.values()),
+        expert_count,
         recipe,
-        sum(value == "bf16" for value in plan.values()),
+        len(plan) - expert_count,
         "MXFP8" if primary_fp8 else "BF16",
     )
     logger.debug("Qwen3.8 module precision: %s", plan)

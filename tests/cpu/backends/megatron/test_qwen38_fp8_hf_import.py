@@ -699,7 +699,8 @@ def test_hf_loader_passes_original_values_to_optimizer_and_releases_capture(chec
     assert bridge.unquantized_state_dict is None
 
 
-def test_qwen_blockwise_configures_only_backbone_routed_projections(monkeypatch, precision):
+@pytest.fixture
+def blockwise(monkeypatch):
     te = pytest.importorskip("transformer_engine.pytorch", exc_type=ImportError)
     fp8 = pytest.importorskip("megatron.core.fp8_utils", exc_type=ImportError)
     from transformer_engine.common.recipe import Float8BlockScaling, Format, QParams
@@ -708,12 +709,28 @@ def test_qwen_blockwise_configures_only_backbone_routed_projections(monkeypatch,
     monkeypatch.setattr(fp8, "get_fp8_recipe", lambda config: recipe)
     for field in ("fp8_quant_fwd_inp", "fp8_quant_fwd_weight", "fp8_quant_bwd_grad"):
         setattr(recipe, field, QParams(power_2_scale=False))
+    config = dict(
+        quant_method="fp8", activation_scheme="dynamic", weight_block_size=[128, 128], routed_experts_only=True
+    )
+    args = SimpleNamespace(
+        fp8="e4m3",
+        bf16=True,
+        fp8_recipe="blockwise",
+        sglang_json_model_override_args=json.dumps({"quantization_config": config}),
+    )
+    return te, recipe, args
+
+
+@pytest.mark.parametrize("routed_only", [True, False])
+def test_qwen_blockwise_expert_selection(precision, blockwise, routed_only):
+    from transformer_engine.common.recipe import QParams
+
+    te, recipe, args = blockwise
     routed = {
         f"language_model.decoder.layers.{layer}.mlp.experts.linear_fc{fc}" for layer in range(40) for fc in (1, 2)
     }
+    shared = {f"language_model.decoder.layers.0.mlp.shared_experts.linear_fc{fc}" for fc in (1, 2)}
     plain = {
-        "language_model.decoder.layers.0.mlp.shared_experts.linear_fc1",
-        "language_model.decoder.layers.0.mlp.shared_experts.linear_fc2",
         "language_model.decoder.layers.0.self_attention.linear_qkv",
         "language_model.decoder.layers.0.self_attention.in_proj",
         "language_model.decoder.layers.0.self_attention.indexer.wq_b",
@@ -724,20 +741,40 @@ def test_qwen_blockwise_configures_only_backbone_routed_projections(monkeypatch,
         "language_model.output_layer",
     }
     modules = {}
-    for name in routed | plain:
+    for name in routed | shared | plain:
         layer = Mock(spec=te.GroupedLinear if name in routed else te.Linear)
         layer.finish_init = Mock()
         layer.named_parameters.return_value = [("weight0", torch.empty(128, 128))]
         modules[name] = layer
     model = SimpleNamespace(config=object(), named_modules=modules.items)
-    args = SimpleNamespace(fp8="e4m3", bf16=True, fp8_recipe="blockwise")
+    if not routed_only:
+        del args.sglang_json_model_override_args
+        recipe.fp8_quant_fwd_weight = QParams(power_2_scale=True)
+    expected = routed if routed_only else routed | shared
     plan = precision.configure_fp8(model, args)
-    assert {name for name, mode in plan.items() if mode == "blockwise"} == routed
-    for name in routed:
+    assert {name for name, mode in plan.items() if mode == "blockwise"} == expected
+    for name in expected:
         modules[name].finish_init.assert_called_once_with(None)
-    for name in plain:
+    for name in modules.keys() - expected:
         assert modules[name].finish_init.call_args.args[0].config["training_recipe"] == {}
 
+
+def test_qwen_routed_blockwise_requires_fp32_scales(precision, blockwise):
+    from transformer_engine.common.recipe import QParams
+
+    _, recipe, args = blockwise
+    model = SimpleNamespace(config=object(), named_modules=lambda: ())
     recipe.fp8_quant_fwd_weight = QParams(power_2_scale=True)
     with pytest.raises(ValueError, match="NVTE_FP8_BLOCK_SCALING_FP32_SCALES"):
         precision.configure_fp8(model, args)
+
+
+def test_qwen_routed_blockwise_rejects_ungrouped_experts(precision, blockwise):
+    te, _, args = blockwise
+    layer = Mock(spec=te.Linear)
+    layer.finish_init = Mock()
+    modules = {"decoder.layers.0.mlp.experts.local_experts.0.linear_fc1": layer}
+    model = SimpleNamespace(config=object(), named_modules=modules.items)
+    with pytest.raises(ValueError, match="routed_experts_only"):
+        precision.configure_fp8(model, args)
+    layer.finish_init.assert_not_called()

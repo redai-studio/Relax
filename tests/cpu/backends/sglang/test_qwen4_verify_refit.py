@@ -71,4 +71,5 @@ def test_refit_compares_live_expert_and_scales_on_direct_forward(monkeypatch, co
     else:
         probe.forward()
         probe.load_weights(weights)
-        assert probe._refit == 2 and probe._samples is None
+        expert.w13_weight.zero_()
+        probe.forward()

@@ -51,12 +51,14 @@ def receiver(backend="triton", **overrides):
 @pytest.mark.parametrize(
     ("fp8", "failure"),
     [(False, kind) for kind in ("none", "layout", "query", "source", "peer", "fsdp", "retained")]
-    + [(True, kind) for kind in ("none", "layout", "runner", "a2a", "peer")],
+    + [(True, kind) for kind in ("none", "layout", "runner", "a2a", "peer", "cross_node", "mixed")],
 )
 def test_native_routing_negotiates_before_enabling_and_restores_fallback(monkeypatch, failure, fp8):
     updater = sync.UpdateWeightFromTensor.__new__(sync.UpdateWeightFromTensor)
     updater.args = SimpleNamespace(num_experts=4, use_megatron_fsdp=failure == "fsdp")
     updater.actor_weight_retention_enabled = failure == "retained"
+    updater.use_distribute = failure == "mixed"
+    updater._ipc_engines_local = failure != "cross_node"
     updater._route_experts = updater._auto_expert_routing = False
     updater.rollout_engines = [Mock()]
     configured, reductions = [], []
@@ -116,8 +118,9 @@ def test_native_routing_negotiates_before_enabling_and_restores_fallback(monkeyp
         assert not configured
         assert reductions == [0]
         sync.ray.get.assert_not_called()
-    elif failure == "retained":
+    elif failure in ("retained", "cross_node", "mixed"):
         assert not configured and not reductions
+        sync.ray.get.assert_not_called()
     else:
         assert configured[-1] is None
 
@@ -294,17 +297,28 @@ def _same_node_updater(monkeypatch, *, rank, world_size, engine_gpus, colocate):
     return updater, create
 
 
-def test_routed_fp8_rejects_an_ipc_engine_spanning_two_nodes(monkeypatch):
+@pytest.mark.parametrize("nodes", [["local"], ["local", "remote"]], ids=["cross_node", "mixed"])
+def test_routed_fp8_falls_back_to_standard_sync_for_nonlocal_engines(monkeypatch, nodes):
     updater, create = _same_node_updater(monkeypatch, rank=0, world_size=2, engine_gpus=2, colocate=True)
     updater.quantization_config = _routed_fp8_config()
+    updater._auto_route_candidate = True
+    engines = [Mock() for _ in nodes]
+    monkeypatch.setattr(sync.ray, "get", lambda refs: [{"node_id": node} for node in nodes])
+    monkeypatch.setattr(sync.mpu, "get_data_parallel_rank", lambda **kw: 1)
 
     def gather(out, local, **kwargs):
-        out[:] = [local, ("remote", *local[1:])]
+        out[:] = [local, ("second", *local[1:]) if isinstance(local, tuple) else local]
 
     monkeypatch.setattr(sync.dist, "all_gather_object", gather)
-    with pytest.raises(ValueError, match="same node"):
-        updater.connect_rollout_engines([Mock()], None, [2], [0])
-    create.assert_not_called()
+    locality = Mock(wraps=sync.ipc_engines_are_local)
+    monkeypatch.setattr(sync, "ipc_engines_are_local", locality)
+    updater.connect_rollout_engines(engines, None, [2] * len(nodes), [2 * i for i in range(len(nodes))])
+
+    locality.assert_called_once_with(("local", "second"), ["local"], [2], [0])
+    create.assert_called_once_with(ranks=[0, 1], backend="gloo")
+    assert not updater._route_experts
+    assert updater._ipc_engine is engines[0]
+    assert updater.rollout_engines == engines[:1]
 
 
 def test_separate_gpu_pools_on_one_node_use_distributed_broadcast(monkeypatch):

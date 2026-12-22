@@ -309,14 +309,6 @@ class UpdateWeightFromTensor:
                 colocate_engine_nums += 1
 
         self.use_distribute = len(rollout_engines) > colocate_engine_nums
-        if (
-            routed_fp8
-            and not self.use_distribute
-            and not ipc_engines_are_local(
-                gathered_actor_node_ids, engine_node_ids, engine_gpu_counts, engine_gpu_offsets
-            )
-        ):
-            raise ValueError("Routed FP8 requires each IPC engine and its Actor ranks on the same node")
         if self._route_experts and self.use_distribute:
             raise ValueError("Expert routing does not support mixed remote/colocated engines")
 
@@ -346,6 +338,9 @@ class UpdateWeightFromTensor:
         colocate_gpu_offsets = engine_gpu_offsets[:colocate_engine_nums]
         colocate_gpu_counts = engine_gpu_counts[:colocate_engine_nums]
         self._colocate_gpu_counts = tuple(colocate_gpu_counts)
+        self._ipc_engines_local = ipc_engines_are_local(
+            gathered_actor_node_ids, engine_node_ids[:colocate_engine_nums], colocate_gpu_counts, colocate_gpu_offsets
+        )
         prev_sync_pgs = getattr(self, "process_groups_for_update", None)
         shard_p2p_disabled = False
         sp2p_layouts: list[dict] | None = None
@@ -476,7 +471,7 @@ class UpdateWeightFromTensor:
         )
         if cached_layouts is None and sp2p_err is None and isinstance(sp2p_layouts, list) and sp2p_layouts:
             cached_layouts = sp2p_layouts
-        if getattr(self, "_auto_route_candidate", False) and explicit_placement and not self.use_distribute:
+        if getattr(self, "_auto_route_candidate", False) and explicit_placement:
             auto_layouts = self._configure_auto_expert_routing(
                 colocate_gpu_counts, colocate_gpu_offsets, receiver_layouts=cached_layouts
             )
@@ -720,6 +715,11 @@ class UpdateWeightFromTensor:
     ) -> list[dict] | None:
         """Negotiate expert routing before updating receiver weights."""
         group = get_gloo_group()
+        if self.use_distribute or (self.quantization_config and not self._ipc_engines_local):
+            if dist.get_rank(group=group) == 0:
+                reason = "remote rollout engines" if self.use_distribute else "an IPC engine spans multiple nodes"
+                logger.info("Automatic expert routing disabled: %s. Falling back to standard weight sync.", reason)
+            return None
         if self.actor_weight_retention_enabled:
             # Routed updates can resume generation before the Actor releases its GPU source.
             if dist.get_rank(group=group) == 0:

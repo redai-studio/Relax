@@ -3,6 +3,7 @@
 """Regression tests for dynamic-CP output handling in forward-only passes."""
 
 from argparse import Namespace
+from functools import partial, update_wrapper
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -33,17 +34,19 @@ class _FakeModel:
 
 @pytest.mark.parametrize("memory_level", [0, 1, 2])
 @pytest.mark.parametrize(
-    ("recipe", "dropout", "prefix", "training"),
+    ("recipe", "dropout", "prefix", "wrapper", "training"),
     [
-        (None, 0.0, "", False),
-        ("blockwise", 0.0, "", True),
-        ("blockwise", 0.1, "", False),
-        ("blockwise", 0.0, "ref_", False),
-        ("tensorwise", 0.0, "", False),
+        (None, 0.0, "", None, False),
+        ("blockwise", 0.0, "", None, True),
+        ("blockwise", 0.0, "", "replay", True),
+        ("blockwise", 0.0, "", "topk", True),
+        ("blockwise", 0.1, "", None, False),
+        ("blockwise", 0.0, "ref_", None, False),
+        ("tensorwise", 0.0, "", None, False),
     ],
 )
 def test_forward_only_does_not_merge_dynamic_cp_aggregate_outputs(
-    monkeypatch, memory_level, recipe, dropout, prefix, training
+    monkeypatch, memory_level, recipe, dropout, prefix, wrapper, training
 ):
     """Per-microbatch aggregates must not enter per-sample CP collectives."""
     model_module = pytest.importorskip("relax.backends.megatron.model")
@@ -116,8 +119,14 @@ def test_forward_only_does_not_merge_dynamic_cp_aggregate_outputs(
         }
 
     monkeypatch.setattr(model_module, "get_log_probs_and_entropy", aggregate_callback)
+    callback = aggregate_callback
+    if wrapper == "replay":
+        callback = partial(callback, use_rollout_sampling_replay=True)
+    elif wrapper == "topk":
+        topk = update_wrapper(partial(callback, with_topk=True), callback)
+        callback = partial(topk, topk_k=4)
     result = model_module.forward_only(
-        aggregate_callback,
+        callback,
         args,
         [fake_model],
         [iterator],
