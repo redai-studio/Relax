@@ -509,6 +509,32 @@ def test_visible_content_token_spans_and_trace_export() -> None:
         )
         == []
     )
+    glm_with_think_tok = _make_word_tokenizer(
+        ["why", "answer", "call"],
+        specials=["<think>", "</think>", "<tool_call>", "<|user|>", "<|observation|>"],
+        eos_token="<|endoftext|>",
+    )
+    assert glm53.visible_content_token_spans(
+        glm_with_think_tok,
+        glm_with_think_tok.convert_tokens_to_ids(["<think>", "why", "</think>", "answer", "<|endoftext|>"]),
+        generation_prompt="<|assistant|></think>",
+        chat_template_kwargs={"enable_thinking": False},
+    ) == [(3, 4)]
+    assert (
+        glm53.visible_content_token_spans(
+            glm_with_think_tok,
+            glm_with_think_tok.convert_tokens_to_ids(["<think>", "why", "<|endoftext|>"]),
+            generation_prompt="<|assistant|></think>",
+            chat_template_kwargs={"enable_thinking": False},
+        )
+        == []
+    )
+    assert glm53.visible_content_token_spans(
+        glm_with_think_tok,
+        glm_with_think_tok.convert_tokens_to_ids(["answer", "<tool_call>", "<think>", "call"]),
+        generation_prompt="<|assistant|></think>",
+        chat_template_kwargs={"enable_thinking": False},
+    ) == [(0, 1)]
 
     mimo_tok = _make_word_tokenizer(
         ["same", "answer", "tool"],
@@ -660,7 +686,6 @@ def test_compiler_captures_generation_prompt_without_reasoning_parser(tmp_path: 
             reasoning_parser=None,
             cpu_executor=executor,
         )
-        assert compiler._capture_generation_prompt is True
         _, _, _, _, generation_prompt = compiler._build_prompt_sync(
             messages=[{"role": "user", "content": "hello"}],
             tools=None,

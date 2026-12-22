@@ -68,6 +68,13 @@ def should_force_reasoning(
     return FORCE_REASONING
 
 
+def _optional_special_id(tokenizer: Any, spelling: str) -> int | None:
+    value = tokenizer.convert_tokens_to_ids(spelling)
+    if type(value) is int and tokenizer.convert_ids_to_tokens(value) == spelling:
+        return value
+    return None
+
+
 def visible_content_token_spans(
     tokenizer: Any,
     token_ids: list[int],
@@ -83,12 +90,20 @@ def visible_content_token_spans(
     ):
         return None
     close = _special_id(tokenizer, "</think>")
+    stop_ids = {_special_id(tokenizer, spelling) for spelling in (*ROLE_STOPS, "<tool_call>")}
     if should_force_reasoning(chat_template_kwargs=chat_template_kwargs, generation_prompt=generation_prompt):
         if close not in token_ids:
             return []
         start = token_ids.index(close) + 1
     else:
-        start = 0
-    stop_ids = {_special_id(tokenizer, spelling) for spelling in (*ROLE_STOPS, "<tool_call>")}
+        first_stop = next((idx for idx, token_id in enumerate(token_ids) if token_id in stop_ids), len(token_ids))
+        open_id = _optional_special_id(tokenizer, "<think>")
+        if open_id is not None and open_id in token_ids[:first_stop]:
+            open_idx = token_ids.index(open_id, 0, first_stop)
+            if close not in token_ids[open_idx + 1 : first_stop]:
+                return []
+            start = token_ids.index(close, open_idx + 1, first_stop) + 1
+        else:
+            start = 0
     end = next((idx for idx in range(start, len(token_ids)) if token_ids[idx] in stop_ids), len(token_ids))
     return [(start, end)] if start < end else []
