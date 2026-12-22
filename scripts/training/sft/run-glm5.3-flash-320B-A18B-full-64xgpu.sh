@@ -171,6 +171,7 @@ OPTIMIZER_ARGS=(
     --adam-eps 1e-8
     --clip-grad 1.0
     --chunked-optimizer-state-offload
+    # The fraction governs chunked offload. Pipeline Adam also stages the remaining states in pinned host memory.
     --optimizer-state-offload-fraction 0.66
     --optimizer-state-offload-chunk-size-mb 192
     --use-precision-aware-optimizer

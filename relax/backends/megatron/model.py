@@ -1964,6 +1964,7 @@ def train_one_step(
         getattr(config, "_relax_p2p_shapes", "")
         and config.pipeline_model_parallel_size > 1
         and args.use_dynamic_batch_size
+        and isinstance(data_iterator[0], DataIterator)
     ):
         from relax.backends.megatron.packed_p2p import packed_pipeline_kwargs
 

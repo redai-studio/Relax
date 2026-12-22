@@ -13324,14 +13324,14 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/absorbed_m
              we uniformly use [num_tokens, ...] to denote [s, b, ...] or [t, ...] for two cases.
              """
 +            if self._gather_qo:
-+                assert self.linear_gate is None and not self.recompute_up_proj and self.config.sequence_parallel
++                assert self.config.sequence_parallel
 +                assert self.config.gradient_accumulation_fusion and not self.config.add_bias_linear
 +                q = GatheredWeightLinear.apply(q_compressed, self.linear_q_up_proj.weight, self.tp_group, "column")
 +                return q.view(q.size(0), 1, -1, self.q_head_dim), kv_compressed.unsqueeze(-2).clone()
              if self.config.q_lora_rank is not None:
                  # q_compressed: [num_tokens, q_lora_rank]
                  # q: [num_tokens, n * (qk_head_dim + qk_pos_emb_head_dim)]
-@@ -808,6 +813,18 @@
+@@ -808,6 +813,21 @@
 
          return q_absorbed, kv_compressed, q_compressed
 
@@ -13342,7 +13342,10 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/absorbed_m
 +            self.training
 +            and getattr(self.config, "_relax_dsa_tp_split", False)
 +            and get_pg_size(self.tp_group) > 1
-+            and not self.config.qk_pos_emb_head_dim
++            and self.config.dsa_indexer_kpool > 1
++            and self.config.q_lora_rank is not None
++            and self.linear_gate is None
++            and not self.use_rope
 +            and not self.checkpoint_core_attention
 +            and not self.recompute_up_proj
 +        )
@@ -13350,7 +13353,7 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/absorbed_m
      def _get_v_up_weight(self) -> torch.Tensor:
          """Return V up-projection weight in per-head layout."""
          _, v_up_weight = self._get_kv_up_weights()
-@@ -1057,11 +1074,19 @@
+@@ -1057,11 +1077,19 @@
                  position_ids=position_ids,
                  packed_seq_params=packed_seq_params,
                  attn_mask_type=self.attn_mask_type,
