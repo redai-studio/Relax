@@ -44,8 +44,12 @@ if [ -z "${RELAX_ENTRYPOINT_MODE:-}" ] && [ -n "${RAY_ADDRESS:-}" ] && timeout 5
         echo "Existing Ray cluster: worker skips training submission."
         exit 0
     fi
-fi
-if [[ -z "${RELAX_ENTRYPOINT_MODE:-}" ]]; then
+    # The cluster is alive and this is the head: source ray-job-npu.sh
+    # directly. Going through local-npu-multinode.sh would re-probe the GCS
+    # (timeout 5 ray status) and its failure branch runs `ray stop --force`,
+    # killing the cluster that was just confirmed alive.
+    source "${SCRIPT_DIR}/../../../../scripts/entrypoint/ray-job-npu.sh"
+elif [[ -z "${RELAX_ENTRYPOINT_MODE:-}" ]]; then
     source "${SCRIPT_DIR}/../../../../scripts/entrypoint/local-npu-multinode.sh"
 fi
 RAY_API_SERVER_ADDRESS="${RAY_API_SERVER_ADDRESS:-http://${MASTER_ADDR}:8265}"
@@ -61,10 +65,8 @@ for required in "${HF_CHECKPOINT}/config.json" "${PROMPT_SET}" "${TURBO_CONFIG}"
     [[ -f "${required}" ]] || { echo "Missing file: ${required}" >&2; exit 1; }
 done
 
-# Single source of truth: get_turbo_sglang_model_override is the helper
-# sglang_engine.py also applies to policy engines at startup. The previous
-# inline copy could drift from it (it lacked the number_of_conv_states=1
-# fallback for ple_layer_ids=[]); the checkpoint-type guard stays local.
+# Single source of truth: reuse get_turbo_sglang_model_override (also applied by
+# sglang_engine.py at policy engine startup) while keeping the checkpoint-type guard here.
 MODEL_OVERRIDE=$(python3 - "${TURBO_CONFIG}" "${HF_CHECKPOINT}" <<'PY'
 import sys
 
@@ -137,19 +139,18 @@ ROLLOUT_EXTRA_ENV=(
 export RELAX_ROLLOUT_EXTRA_ENV_VARS="${RELAX_ROLLOUT_EXTRA_ENV_VARS:-$(IFS=,; echo "${ROLLOUT_EXTRA_ENV[*]}")}"
 export RELAX_GENRM_EXTRA_ENV_VARS="${RELAX_GENRM_EXTRA_ENV_VARS:-SGLANG_NPU_SLEEP_COMM=0,SGLANG_MEMORY_SAVER_CUDA_GRAPH=0}"
 
-# Plain single-quoted patterns without shell metacharacters: the old
-# "'...(|)...'" form leaned on ray==2.55.1's list2cmdline stripping the inner
-# quotes, which shlex.join (ray>=2.56) preserves — the freeze regexes would
-# silently mismatch and leave the visual tower trainable. FSDP parameter
-# names always carry a layer prefix, so the leading (^|\.) alternation is
-# covered by the plain "\." form.
+# Use separate shell-safe patterns with [.] for literal dots: ray==2.55.1
+# joins argv with subprocess.list2cmdline and runs it through /bin/sh, so
+# parentheses, '?' or '\.' fail or lose escaping, while ray>=2.56 (shlex.join)
+# preserves literal quotes. FSDP parameter names always carry a layer prefix.
 FREEZE_PARITY_ARGS=()
 [ "${FREEZE_INDEXER_VISUAL:-1}" != "0" ] && FREEZE_PARITY_ARGS=(
     --freeze-params-name-list
-    '\.self_attn\.(compressor\.)?indexer\.'
-    '\.visual\.'
-    '\.ple\.'
-    '\.ngram_embedding\.'
+    '[.]self_attn[.]indexer[.]'
+    '[.]self_attn[.]compressor[.]indexer[.]'
+    '[.]visual[.]'
+    '[.]ple[.]'
+    '[.]ngram_embedding[.]'
 )
 BACKEND_ARGS=(
     --train-backend fsdp_turbo --turbo-config "${TURBO_CONFIG}"
