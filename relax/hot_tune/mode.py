@@ -29,6 +29,7 @@ class HotTuneConfig:
     rollout: Path | None = None
     operator_roles: tuple[str, ...] = ()
     diagnostics: bool = False
+    nsys_ranks: tuple[int, ...] = ()
     rollout_target: str | None = None
     running_capacity: int = 0
     concurrency_limit: int | None = None
@@ -61,7 +62,15 @@ def configure_hot_tune(config: Namespace) -> None:
     if mode is None:
         return
     options = config.hot_tune
-    unknown = options.keys() - {"mode", "directory", "operator_roles", "diagnostics", "rollout", "maintenance_id"}
+    unknown = options.keys() - {
+        "mode",
+        "directory",
+        "operator_roles",
+        "diagnostics",
+        "nsys_ranks",
+        "rollout",
+        "maintenance_id",
+    }
     if unknown:
         raise ValueError(f"Unknown hot_tune options: {sorted(unknown)}")
     roles = options.get("operator_roles", [])
@@ -107,6 +116,13 @@ def configure_hot_tune(config: Namespace) -> None:
         ):
             raise ValueError("resident_reset requires positive steps and an optional candidate target")
     sft = control_directory(config)
+    nsys_ranks = ()
+    if "nsys_ranks" in options:
+        from .sft.nsys import validate_ranks
+
+        if sft or not diagnostics or getattr(config, "advantage_estimator", None) != "grpo":
+            raise ValueError("hot_tune.nsys_ranks requires GRPO Actor diagnostics. Use sft_updates.nsys_ranks for SFT")
+        nsys_ranks = validate_ranks(options["nsys_ranks"])
     use_rollout = "rollout" in options or "rollout" in roles
     if sft and (use_rollout or maintenance):
         raise ValueError("SFT cannot enable GRPO rollout updates or role maintenance")
@@ -131,6 +147,7 @@ def configure_hot_tune(config: Namespace) -> None:
         rollout=directory / "rollout" if use_rollout else None,
         operator_roles=roles,
         diagnostics=diagnostics,
+        nsys_ranks=nsys_ranks,
         rollout_target=target,
         running_capacity=capacity,
         concurrency_limit=getattr(config, "sglang_server_concurrency", None),

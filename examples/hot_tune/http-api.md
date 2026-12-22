@@ -258,11 +258,24 @@ sft_updates:
 
 安装和撤销各推进一次 revision。复验期间保留在线批次，预取队列满后生产者等待，复验只消费独立的缓存副本。结束后沿用复验结束时的权重和优化器继续在线热筛。要再次从初态测量，重新提交重置。控制目录中的 `initial.json` 记录初态来源与各 rank 快照大小，`initial-step-<步号>.json` 记录首次在线运行的输入和更新。采集冷启动对照时，先跑满需要对齐的原生步数再热切换。参数摘要仅抽样诊断，首步另核对卸载的主权重。回执 `seconds` 中的 `ready`、`first_valid_result`、`total` 都从请求受理开始计时，不能与各阶段耗时相加。
 
-### 在常驻 SFT 进程里按需采集 Nsight Systems
+### 在 GRPO Actor 和 SFT 中按需采集 Nsight Systems
 
-启动前在原有的 `sft_updates` 下设置 `runtime_profiling: true` 和 `nsys_ranks: [0]`。Ray 只在列出的 rank 上预挂 NSys，未配置时沿用普通启动流程。节点需安装支持 `repeat:async` 的 NSys，并能访问共享控制目录。这里按 NSys 2026.4 验证。已经启动且未预挂的进程无法用此接口补挂。预挂 rank 不可同时使用 PyTorch CUDA profiler。
+GRPO 在启动前配置以下 YAML。共卡、Hybrid 和全异步模式都只采集 Actor 训练进程。独立 ActorFwd 和 Rollout 不挂载 NSys。共卡作业只采集 Actor 时，省略 `rollout` 字段，填入 `rollout: {}` 也会开启推理侧的更新校验。报告目录为 `hot_tune.directory` 下的 `operators/actor/profiles/nsys/`。
 
-用作业的 Bearer 令牌向 `POST /hot-tune/roles/actor/profiles` 提交以下请求，在下一个可用训练步从第一次反向矩阵乘开始，采集到第三次返回、约 5 秒超时或步结束，先到为准。
+```yaml
+hot_tune:
+  mode: benchmark
+  directory: ./control
+  operator_roles: [actor]
+  diagnostics: true
+  nsys_ranks: [0]
+```
+
+SFT 使用 `hot_tune.mode: benchmark`，在原有的 `sft_updates` 下设置 `runtime_profiling: true` 和 `nsys_ranks: [0]`。报告目录为 `sft_updates.directory` 下的 `profiles/nsys/`。
+
+两种作业都使用 Actor 组内的 rank 编号。Ray 只在列出的 rank 上预挂 NSys。节点需安装支持 `repeat:async` 的 NSys，并能访问共享控制目录。这里按 NSys 2026.4 验证。已经启动且未预挂的进程无法用此接口补挂。预挂 rank 不可同时使用 PyTorch CUDA profiler。
+
+用作业的 Bearer 令牌向 `POST /hot-tune/roles/actor/profiles` 提交以下请求，在下一个可用训练步从第一次反向矩阵乘开始采集。第三次调用后等待当前 CUDA 流完成，再结束采集。若先达到约 5 秒的时限或训练步提前结束，采集窗口会提前关闭。
 
 ```json
 {
@@ -274,8 +287,8 @@ sft_updates:
 ```
 
 - `ranks` 默认使用全部预挂 rank。`start_step` 是可选的起始步号。`num_steps` 是连续训练步数，每步独立采集。`max_seconds` 每步默认 5 秒，范围为 (0, 60\]。计时器在进程内运行，线程调度可能使结束略晚。
-- `operator` 使用 PyTorch dispatcher 的完整算子名，包含重载名。只匹配实际经过 dispatcher 的调用，无法匹配任意 CUDA kernel 或图内融合算子。`phase` 可用 `forward`、`backward` 或默认的 `both`，按是否在 autograd 节点内执行区分，反向重算也属于反向。`calls` 默认 1，最多 10000。不指定算子时省略 `phase` 和 `calls`，从步开始按时长采集。
-- `GET /hot-tune/roles/actor/profiles/{id}` 查询。检查 `steps[].ranks[].value` 中的实际调用次数、时长、停止原因和报告路径。无命中时检查该 rank 的 `error`。`completed` 表示采集已结束，等 `report_available` 为真再读取异步导出的 `.nsys-rep`。报告固定写入控制目录下的 `profiles/nsys/`。可以再次 POST，无需重启模型。`DELETE` 同一路径会在下一步边界取消后续采集。
+- `operator` 使用 PyTorch dispatcher 的完整算子名，包含重载名。只匹配实际经过 dispatcher 的调用，无法匹配任意 CUDA kernel 或图内融合算子。`phase` 可用 `forward`、`backward` 或默认的 `both`，按是否在 autograd 节点内执行区分，反向重算也属于反向。`calls` 默认 1，最多 10000。不指定算子时省略 `phase` 和 `calls`，从步开始按时长采集。共卡时步首可能在搬运数据，过短的窗口可能只记录到内存拷贝。要观察特定计算，优先指定算子。
+- `GET /hot-tune/roles/actor/profiles/{id}` 查询。检查 `steps[].ranks[].value` 中的实际调用次数、时长、停止原因和报告路径。无命中时检查该 rank 的 `error`。`completed` 表示采集已结束，等 `report_available` 为真再读取异步导出的 `.nsys-rep`。检查报告中的 GPU 时间线，超时截断可能遗漏尚未执行的 kernel。可以再次 POST，无需重启模型。`DELETE` 同一路径会在下一步边界取消后续采集。
 - NVTX 标注每次命中，报告也包含连续窗口内并发的其他工作。采集步会引入测量开销，不能用于性能晋级。Relax 内置算子试验期间拒绝采集，外部计分脚本应另选无采集的窗口。
 
 ### 在同一步边界连续处理更新

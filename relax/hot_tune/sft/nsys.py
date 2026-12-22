@@ -1,7 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Opt-in Nsight Systems launch and on-demand capture for resident SFT
-actors."""
+"""On-demand Nsight Systems capture for SFT and GRPO actors."""
 
 import re
 import threading
@@ -15,22 +14,35 @@ from .state import control_directory
 RANGE = "relax.sft.capture"
 
 
-def launch_options(args: Any, world_size: int, env: dict) -> dict[int, dict]:
-    settings = getattr(args, "sft_updates", None) or {}
-    if "nsys_ranks" not in settings:
-        return {}
-    ranks = settings["nsys_ranks"]
+def validate_ranks(ranks: Any) -> tuple[int, ...]:
     if (
-        not settings.get("runtime_profiling")
-        or not isinstance(ranks, list)
+        not isinstance(ranks, list)
         or not ranks
-        or any(type(i) is not int or not 0 <= i < world_size for i in ranks)
+        or any(type(i) is not int or i < 0 for i in ranks)
         or len(set(ranks)) != len(ranks)
     ):
-        raise ValueError("nsys_ranks requires runtime_profiling and distinct actor ranks")
+        raise ValueError("nsys_ranks requires a nonempty list of distinct nonnegative actor ranks")
+    return tuple(ranks)
+
+
+def launch_options(args: Any, world_size: int, env: dict) -> dict[int, dict]:
+    settings = getattr(args, "sft_updates", None) or {}
+    if "nsys_ranks" in settings:
+        if not settings.get("runtime_profiling"):
+            raise ValueError("sft_updates.nsys_ranks requires runtime_profiling")
+        ranks = validate_ranks(settings["nsys_ranks"])
+        directory = control_directory(args)
+    else:
+        config = getattr(args, "_hot_tune", None)
+        if not config or not config.nsys_ranks:
+            return {}
+        ranks = config.nsys_ranks
+        directory = config.actor_directory
+    if max(ranks) >= world_size:
+        raise ValueError(f"nsys_ranks must be smaller than actor world size {world_size}")
     if getattr(args, "use_pytorch_profiler", False):
         raise ValueError("Nsight Systems and PyTorch CUDA profiling cannot share CUPTI")
-    output = control_directory(args) / "profiles" / "nsys"
+    output = directory / "profiles" / "nsys"
     # Ray builds the worker command from these arguments without shell quoting.
     if not re.fullmatch(r"[A-Za-z0-9_./-]+", str(output)):
         raise ValueError("Use a simple shared directory for Nsight Systems reports")
@@ -124,12 +136,15 @@ class NsysCapture:
                 if not capture.calls:
                     capture.begin()
                 capture.calls += 1
-                try:
-                    with torch.cuda.nvtx.range(f"{target} #{capture.calls}"):
-                        return func(*args, **(kwargs or {}))
-                finally:
-                    if capture.calls >= capture.options.get("calls", 1):
-                        capture.stop("calls")
+                with torch.cuda.nvtx.range(f"{target} #{capture.calls}"):
+                    result = func(*args, **(kwargs or {}))
+                if capture.calls >= capture.options.get("calls", 1) and capture.reason is None:
+                    # Closing the NVTX range at host dispatch can drop the last queued kernels.
+                    # Drain only the profiled stream, once per explicit operator capture.
+                    if torch.cuda.is_initialized():
+                        torch.cuda.current_stream().synchronize()
+                    capture.stop("calls")
+                return result
 
         self.mode = Match()
         self.mode.__enter__()

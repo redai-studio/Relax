@@ -23,9 +23,15 @@
 | 请求并发与引擎配置                  | Hybrid、全异步可调并发、请求上限、预填充、调度策略和显存比例。部分变更重建副本                      | —                                                                          | —                                                              |
 | 模式专属调度                        | 共卡可调配 GenRM 副本、DP Attention 和分时切换。全异步支持路由灰度。Hybrid 可调补样量和权重同步间隔 | —                                                                          | —                                                              |
 | 性能评估                            | 探测耗时                                                                                            | 本地算子耗时比上限                                                         | 多步吞吐、峰值显存门槛                                         |
-| Profiler 与输入采集                 | —                                                                                                   | 训练侧可选                                                                 | 支持                                                           |
+| 同布局重置与重放                    | —                                                                                                   | —                                                                          | 常驻进程恢复初态，按缓存批次重放原生实现或候选                 |
+| Torch、Straggler 与输入采集         | —                                                                                                   | 三种模式的 Actor 训练进程                                                  | 支持                                                           |
+| Nsight Systems 按需采集             | —                                                                                                   | 三种模式仅 Actor，独立 ActorFwd 不参与                                     | 支持                                                           |
 
 共卡和 Hybrid 的策略前向与训练共享 Actor。全异步按需部署独立 ActorFwd，独立部署的 Advantages 也支持[完整启停](./http-api.md#完整停止和重启角色)。角色重启须满足[恢复条件](../../docs/zh/guide/inference-recovery.md#role-restart)。SFT 整组布局试验从固定初始权重开始。
+
+[Nsight Systems 采集](./http-api.md#在-grpo-actor-和-sft-中按需采集-nsight-systems)需要启动前指定 rank。GRPO 使用 `hot_tune.nsys_ranks`，SFT 使用 `sft_updates.nsys_ranks`。启动后可通过 HTTP 按训练步、算子和前反向发起采集、查询报告或取消。采集步不参与性能计分。
+
+[SFT 同布局重放](./http-api.md#同布局-sft-从初态复验)仅用于 benchmark。重置会丢弃当前训练进度，要求从固定 HF 权重启动并预留 CPU 内存。
 
 [内核替换](./http-api.md#发现并替换内核)只覆盖可重绑定的调用点，不能直接覆写已加载的动态库或全局 dispatcher 注册。涉及缓存写入、通信或工作区变化时需专门适配。Rollout 通用算子、GDN 专项、路由灰度、请求池预留和 TP 切换使用不同启动配置。共卡的通用算子更新与 GenRM 副本调配分开启用。
 

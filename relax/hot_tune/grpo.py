@@ -387,7 +387,7 @@ def create_session(actor: Any, group: Any) -> ActorUpdateSession:
         capabilities = ["straggler"]
         if not args.use_pytorch_profiler:
             capabilities.append("torch")
-        session.profile = SFTProfile(session, args.num_rollout, capabilities)
+        session.profile = SFTProfile(session, args.num_rollout, capabilities, list(args._hot_tune.nsys_ranks))
         session.capture = SFTInputCapture(directory, group, args.num_rollout)
     sites = describe_methods(methods)
     if role == "actor" and args.hybrid and args._hot_tune.mode == "benchmark":

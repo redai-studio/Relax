@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import hashlib
+import os
 import sys
 from datetime import timedelta
 from types import SimpleNamespace
@@ -14,10 +15,12 @@ from relax.hot_tune.grpo import create_session
 from relax.hot_tune.lifecycle import RoleLifecycle
 from relax.hot_tune.mode import configure_hot_tune
 from relax.hot_tune.operators import operator_boundary
+from relax.hot_tune.sft.nsys import launch_options
+from relax.hot_tune.sft.service import MegatronControl
 
 
 class Policy:
-    def __init__(self, role, layer, root, *, group=None, colocate=False):
+    def __init__(self, role, layer, root, *, group=None, colocate=False, diagnostics=False):
         self.role = role
         self.model = [layer]
         self._active_model_tag = "actor"
@@ -31,6 +34,10 @@ class Policy:
             pipeline_model_parallel_size=1,
         )
         self.args.hot_tune = {"mode": "benchmark", "directory": str(root.parents[1]), "operator_roles": ["actor"]}
+        if diagnostics:
+            self.args.hot_tune.update(diagnostics=True, nsys_ranks=[0])
+            self.args.num_rollout = 3
+            self.args.use_pytorch_profiler = False
         configure_hot_tune(self.args)
         self._operator_session = create_session(self, group if group is not None else dist.group.WORLD)
 
@@ -54,6 +61,26 @@ def job(tmp_path):
         yield tmp_path
     finally:
         dist.destroy_process_group()
+
+
+def test_operator_updates_grpo_profiles_only_actor_at_training_boundary(job, monkeypatch):
+    root = job / "operators" / "actor"
+    (root / "artifacts").mkdir(parents=True)
+    policy = Policy("actor", torch.nn.Linear(1, 1, bias=False), root, group=dist.group.WORLD, diagnostics=True)
+    forward = Policy("actor_fwd", torch.nn.Identity(), root, group=dist.group.WORLD, diagnostics=True)
+    control = MegatronControl(root, mode="benchmark", inbox=root / "artifacts")
+    ranges = []
+    monkeypatch.setattr(torch.cuda.nvtx, "range_start", lambda name: ranges.append("open") or 1)
+    monkeypatch.setattr(torch.cuda.nvtx, "range_end", lambda handle: ranges.append("close"))
+    request = control.schedule_profile({"profiler": "nsys", "num_steps": 1})
+    forward.step(0, torch.ones(1, 1))
+    assert not ranges and control.profile_status(request["id"])["phase"] == "queued"
+    policy.step(0, torch.ones(1, 1))
+    result = control.profile_status(request["id"])
+    assert ranges == ["open", "close"] and result["phase"] == "completed"
+    report = result["steps"][0]["ranks"][0]["value"]["report"]
+    output = launch_options(policy.args, 1, {})[0]["runtime_env"]["_nsight"]["o"]
+    assert report == output.replace("%p", str(os.getpid())) + ".1.nsys-rep"
 
 
 @pytest.mark.parametrize("colocate", [False, True], ids=["hybrid", "colocate"])
