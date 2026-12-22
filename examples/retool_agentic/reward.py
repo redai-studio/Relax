@@ -39,12 +39,16 @@ async def reward_func(args: Any, sample: Sample, **kwargs: Any) -> dict:
         sample.metadata[TRACE_KEY]["terminal_status"] = sample.status.value
     # Session export records the actual rollout that generated this context.
     # Draw indices can advance further when a failed group is replaced.
-    if args.hybrid:
+    evaluation = kwargs.get("evaluation", False)
+    if args.hybrid or evaluation:
         if not sample.weight_versions or any(
             not str(version).isdigit() or int(version) < 1 for version in sample.weight_versions
         ):
-            raise RuntimeError(f"Invalid hybrid policy versions: {sample.weight_versions}")
+            raise RuntimeError(f"Invalid policy versions: {sample.weight_versions}")
         versions = list(map(int, sample.weight_versions))
+        # An eval ID names the triggering step, not the version published after it.
+        if evaluation and versions[0] != versions[-1]:
+            raise RuntimeError(f"Evaluation crossed policy versions: {versions}")
         if versions != sorted(versions):
             raise RuntimeError(f"Hybrid policy versions went backwards: {versions}")
         sample.metadata.update(

@@ -13,6 +13,7 @@ import random
 import threading
 import time
 import uuid
+from concurrent.futures import Future
 from typing import Any, Optional
 
 import ray
@@ -24,6 +25,7 @@ from ray.actor import ActorHandle
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH, GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_WEIGHTS
 
+from relax.agentic import has_agentic_eval
 from relax.backends.sglang.admin_auth import get_engine_admin_headers, get_engine_admin_key, prepare_rollout_admin_key
 from relax.backends.sglang.sglang_engine import RouterWorkerCleanup, SGLangEngine, remove_dead_router_worker
 from relax.core.node_group_affinity import (
@@ -48,6 +50,7 @@ from relax.engine.rewards.async_eval import (
     eval_judge_errors,
 )
 from relax.engine.rollout.base_types import DatasetStateMismatchError, call_rollout_fn
+from relax.engine.rollout.eval_overlap import EvalProgress, overlaps_eval
 from relax.utils import device as device_utils
 from relax.utils import scale_utils, tracing, tracking_utils
 from relax.utils.env import Envs
@@ -1053,6 +1056,12 @@ class RolloutManager(ReloadableMixin):
         self._engine_actor_states = _get_engine_actor_states()
         self._dynamic_global_batch_size = None
         self._eval_judge = None
+        self._eval_progress: EvalProgress | None = None
+        if overlaps_eval(args) and not args.use_agentic_rollout:
+            # Both worker threads must submit to the same native generation loop.
+            from relax.utils.async_utils import get_async_loop
+
+            get_async_loop()
         self._eval_judge_init_lock = asyncio.Lock()
         self._eval_judge_tasks: set[asyncio.Task] = set()
         self._eval_judge_errors: list[str] = []
@@ -1481,6 +1490,24 @@ class RolloutManager(ReloadableMixin):
                 # Routers are child processes of this Ray actor, so its process
                 # owns the registry; the Controller driver's registry is separate.
                 stop_launched_routers()
+                if has_agentic_eval(getattr(self, "args", None)):
+                    from relax.agentic.rollout import shutdown_agentic_resident_pipeline
+
+                    # A cancelled Ray call can still own the entry lock in a
+                    # worker thread. Never spend the controller's disposal
+                    # deadline waiting for it or for remote resource receipts.
+                    result: Future[None] = Future()
+
+                    def cleanup() -> None:
+                        try:
+                            shutdown_agentic_resident_pipeline()
+                        except BaseException as error:
+                            result.set_exception(error)
+                        else:
+                            result.set_result(None)
+
+                    threading.Thread(target=cleanup, daemon=True).start()
+                    result.result(timeout=1)
 
     def get_recovery_children(self) -> list[Any]:
         """Return owned Ray children; Router subprocesses stay in this
@@ -1643,7 +1670,8 @@ class RolloutManager(ReloadableMixin):
 
     def get_num_rollout_per_epoch(self):
         assert self.args.rollout_global_dataset
-        return ray.get(self.data_source.lengths.remote()) // self.args.rollout_batch_size
+        self.args.num_rollout_per_epoch = ray.get(self.data_source.lengths.remote()) // self.args.rollout_batch_size
+        return self.args.num_rollout_per_epoch
 
     def _generate_batch(self, rollout_id: int) -> Any:
         try:
@@ -1664,6 +1692,11 @@ class RolloutManager(ReloadableMixin):
         parent_headers="trace_headers",
     )
     async def generate(self, rollout_id: int, *, trace_headers: dict[str, str] | None = None) -> bool | None:
+        progress = getattr(self, "_eval_progress", None)
+        if progress is not None:
+            await progress.ready.wait()
+            if progress.error is not None:
+                raise progress.error
         await self._begin_generation()
         self.rollout_id = rollout_id
         self.health_monitoring_resume()
@@ -1683,11 +1716,17 @@ class RolloutManager(ReloadableMixin):
             )
         return output.partition_complete
 
-    async def eval(self, rollout_id):
-        await self._begin_generation()
-        self.health_monitoring_resume()
+    async def prepare_eval_progress(self) -> None:
+        self._eval_progress = EvalProgress(self.args.eval_rollout_start_ratio, len(self.args.eval_datasets))
 
+    async def eval(self, rollout_id):
+        from relax.engine.rollout.eval_overlap import eval_progress
+
+        progress = getattr(self, "_eval_progress", None)
+        token = eval_progress.set(progress)
         try:
+            await self._begin_generation()
+            self.health_monitoring_resume()
             result, pending = await asyncio.to_thread(
                 call_eval_with_deferred_rewards,
                 self.eval_generate_rollout,
@@ -1698,10 +1737,20 @@ class RolloutManager(ReloadableMixin):
             )
             with eval_judge_errors(getattr(self.args, "inference_recovery", False)):
                 await self.submit_eval_result(rollout_id, result, pending)
-        except EvalJudgeError as exc:
-            # The drain can run before this submission's ObjectRef delivers the error.
-            self._eval_judge_errors.append(f"rollout {rollout_id}: {exc}")
+        except BaseException as exc:
+            if progress is not None:
+                progress.error = exc
+            if isinstance(exc, EvalJudgeError):
+                # The drain can run before this submission's ObjectRef delivers the error.
+                self._eval_judge_errors.append(f"rollout {rollout_id}: {exc}")
             raise
+        finally:
+            eval_progress.reset(token)
+            if progress is not None:
+                progress.ready.set()  # Also release waiters on empty datasets or failure.
+                # Keep a failed gate latched if generate() has not entered yet.
+                if progress.error is None:
+                    self._eval_progress = None
 
     async def submit_eval_result(self, rollout_id: int, result: Any, pending: list[DeferredReward]) -> None:
         """Record inline scores or enqueue captured judges from RL or SFT."""

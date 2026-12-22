@@ -274,6 +274,26 @@ async def test_dispatch_optin_vs_legacy_lock_scope(monkeypatch) -> None:
     assert not optin_state.semaphore.locked()
 
 
+async def test_custom_eval_permit_ignores_training_abort_until_reset(monkeypatch) -> None:
+    state = object.__new__(sglang_rollout.GenerateState)
+    state.permit_manager = InferencePermitManager(1)
+    state.aborted = True
+    state.dp_counts = [0]
+
+    async def generate(args, sample, sampling_params):
+        async with state.inference_permit():
+            sample.status = Sample.Status.COMPLETED
+        return sample
+
+    generate.manages_inference_permit = True
+    monkeypatch.setattr(sglang_rollout, "load_function", lambda path: generate)
+    sample = await _dispatch_generate(state, _StubArgs("custom"), _StubSample(), {}, evaluation=True)
+    assert sample.status == Sample.Status.COMPLETED
+    with pytest.raises(GenerationAborted):
+        async with state.inference_permit():
+            pytest.fail("training was admitted during abort")
+
+
 async def test_uncaught_abort_contained_in_dispatch(monkeypatch) -> None:
     """V4/compat: GenerationAborted raised inside an opt-in function (and NOT
     caught by it) is contained by _dispatch_generate, which returns an ABORTED
