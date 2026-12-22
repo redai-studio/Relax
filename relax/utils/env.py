@@ -251,13 +251,8 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_QWEN38_HC_FUSED_COMBINE = EnvProperty("RELAX_QWEN38_HC_FUSED_COMBINE", bool, True)
     RELAX_QWEN38_PLE_COMPACT_GRAD = EnvProperty("RELAX_QWEN38_PLE_COMPACT_GRAD", bool, False)
     RELAX_QWEN38_PLE_FUSED_CONV = EnvProperty("RELAX_QWEN38_PLE_FUSED_CONV", bool, False)
-    RELAX_RL_SELECTIVE_LOGITS = EnvProperty("RELAX_RL_SELECTIVE_LOGITS", bool, propagate=True)
-    # Legacy switches apply only to their original algorithm when the shared flag is unset.
-    RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD = EnvProperty(
-        "RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD", bool, False
-    )
+    RELAX_RL_SELECTIVE_LOGITS = EnvProperty("RELAX_RL_SELECTIVE_LOGITS", bool, False, propagate=True)
     RELAX_GRPO_CHUNKED_MTP_LOSS = EnvProperty("RELAX_GRPO_CHUNKED_MTP_LOSS", bool, False)
-    RELAX_GRPO_CHUNKED_LM_HEAD = EnvProperty("RELAX_GRPO_CHUNKED_LM_HEAD", bool, False)
     RELAX_QWEN38_PLE_CP_FUSED_CONV = EnvProperty("RELAX_QWEN38_PLE_CP_FUSED_CONV", bool, False)
     RELAX_CP4_FLASH_QLA = EnvProperty("RELAX_CP4_FLASH_QLA", bool, False)
     RELAX_QWEN38_RECORD_FUNCTION_TAGS = EnvProperty("RELAX_QWEN38_RECORD_FUNCTION_TAGS", bool, False)

@@ -617,7 +617,11 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 "--no-recompute-loss-function-use-reentrant to use the recommended non-reentrant implementation.",
             )
             parser.add_argument(
-                "--log-probs-chunk-size", type=int, default=-1, help="Chunk size to compute log probs to save memory"
+                "--log-probs-chunk-size",
+                type=int,
+                default=-1,
+                help="Rows per log-probability chunk. With RELAX_RL_SELECTIVE_LOGITS, this also bounds "
+                "each LM head projection (1024 rows for non-positive values).",
             )
             parser.add_argument(
                 "--sft-logits-chunk-size",
@@ -625,8 +629,7 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 default=1024,
                 help="SFT only: chunk size for the lm_head + CE matmul under "
                 "sft_loss_function_chunked (avoids materializing full [B,S,V/TP] logits). "
-                "Independent from --log-probs-chunk-size, which only chunks the post-logits "
-                "log_prob reduce used by RL paths and SFT eval (PPL).",
+                "Independent from --log-probs-chunk-size.",
             )
             parser.add_argument(
                 "--sft-chunked-logits",
