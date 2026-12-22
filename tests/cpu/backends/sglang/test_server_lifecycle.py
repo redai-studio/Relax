@@ -8,6 +8,7 @@ import signal
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -239,9 +240,14 @@ def test_shutdown_unregisters_engine_after_deferred_registration(monkeypatch):
     unregister.assert_called_once_with(timeout=5.0)
 
 
-@pytest.mark.parametrize("engine_class", [module.SGLangEngine, module.GenRMEngine])
+@pytest.mark.parametrize(
+    ("engine_class", "startup_timeout"),
+    [(module.SGLangEngine, None), (module.SGLangEngine, 7), (module.GenRMEngine, None)],
+)
 @pytest.mark.parametrize("node_rank", [0, 1])
-def test_teacher_and_genrm_retain_shared_initialization_and_idempotent_cleanup(monkeypatch, engine_class, node_rank):
+def test_teacher_and_genrm_retain_shared_initialization_and_idempotent_cleanup(
+    monkeypatch, engine_class, startup_timeout, node_rank
+):
     args = SimpleNamespace(
         rollout_external=False,
         genrm_engine_config={},
@@ -271,7 +277,7 @@ def test_teacher_and_genrm_retain_shared_initialization_and_idempotent_cleanup(m
     monkeypatch.setattr(module, "launch_server_process", launch)
     stopped = Mock()
     monkeypatch.setattr(module, "stop_server_process", stopped)
-    engine = engine_class(args, rank=node_rank)
+    engine = engine_class(args, rank=node_rank, startup_timeout=startup_timeout)
     router, dcs = Mock(), Mock()
     monkeypatch.setattr(engine, "register_to_router", router)
     monkeypatch.setattr(engine, "register_dcs", dcs)
@@ -283,7 +289,7 @@ def test_teacher_and_genrm_retain_shared_initialization_and_idempotent_cleanup(m
     )
     engine.init("127.0.0.1:20002", 20000, 20001, **init_kwargs)
     assert engine.process is process
-    assert launches[0]["startup_timeout"] is None  # Existing manager/barrier owns its budget.
+    assert launches[0]["startup_timeout"] == startup_timeout
     assert launches[0]["isolate_process_group"] is False
     router.assert_not_called()
     dcs.assert_not_called()
@@ -419,28 +425,38 @@ def test_stop_before_session_handshake_avoids_callers_process_group(monkeypatch)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires fork")
-def test_concurrent_cleanup_is_idempotent_and_waits_for_process():
-    ctx = multiprocessing.get_context("fork")
-    process = ctx.Process(target=_sleep_forever)
+def test_concurrent_cleanup_is_idempotent_and_waits_for_process(monkeypatch):
+    from sglang.srt.utils import kill_process_tree
+
+    entered, release, second_started = threading.Event(), threading.Event(), threading.Event()
+    process = multiprocessing.get_context("fork").Process(target=_sleep_forever)
+
+    def blocked_kill(pid, **kwargs):
+        assert not entered.is_set(), "cleanup re-entered"
+        entered.set()
+        assert release.wait(5)
+        kill_process_tree(pid, **kwargs)
+
+    def stop_again():
+        second_started.set()
+        module.stop_server_process(process, timeout=2)
+
+    monkeypatch.setattr("sglang.srt.utils.kill_process_tree", blocked_kill)
     process.start()
-    errors = []
-    barrier = threading.Barrier(2)
-
-    def stop():
-        try:
-            barrier.wait(timeout=2)
-            module.stop_server_process(process, timeout=2)
-        except BaseException as error:
-            errors.append(error)
-
-    threads = [threading.Thread(target=stop) for _ in range(2)]
     try:
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(timeout=5)
-        assert not any(thread.is_alive() for thread in threads)
-        assert not errors and not process.is_alive()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(module.stop_server_process, process, timeout=2)
+            try:
+                assert entered.wait(2)
+                second = pool.submit(stop_again)
+                assert second_started.wait(2)
+                with pytest.raises(TimeoutError):
+                    second.result(timeout=0.1)
+            finally:
+                release.set()
+            first.result(timeout=5)
+            second.result(timeout=5)
+        assert not process.is_alive()
     finally:
         if process.is_alive():
             process.kill()

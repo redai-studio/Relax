@@ -82,15 +82,13 @@ def tokens_with_loss_mask(rendered: RenderedSample, ids: list[int], offsets: lis
     return list(ids), project_loss_spans(rendered.loss_spans, offsets)
 
 
-def _check_supervision(messages: list[dict]) -> None:
+def validate_supervision(messages: list[dict]) -> None:
     for message in messages:
         learn = message.get("learn", message["role"] == "assistant")
         if not isinstance(learn, bool):
             raise ValueError("learn must be a JSON boolean")
-        if learn and message["role"] != "assistant":
-            raise ValueError(
-                "capture supports learn=true on assistant messages only; other roles must use learn=false"
-            )
+        if learn and message["role"] not in ("assistant", "function_call"):
+            raise ValueError("capture supports learn=true only on assistant or function_call messages")
 
 
 def prepare_capture_row(row: dict) -> dict:
@@ -111,7 +109,7 @@ def prepare_capture_row(row: dict) -> dict:
         if not isinstance(content, str):
             raise ValueError("Capture requires text content; multimodal content is not supported")
         message["content"] = content
-    _check_supervision(messages)
+    validate_supervision(messages)
     for container in [row, *messages]:
         if container.get("tools"):
             container["tools"] = [

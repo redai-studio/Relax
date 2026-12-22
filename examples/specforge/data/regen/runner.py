@@ -14,9 +14,9 @@ from pathlib import Path
 
 import httpx
 
-from examples.specforge.data.regen.adapter import ModelAdapter, RejectedCompletion
+from examples.specforge.data.regen.adapter import ModelAdapter
 from examples.specforge.data.regen.async_state import AsyncRunState
-from examples.specforge.data.regen.config import GenerationConfig
+from examples.specforge.data.regen.config import GenerationConfig, RejectedCompletion
 from examples.specforge.data.regen.managed import GenerationServerError, ManagedGeneration, ServerConfig
 from relax.utils.logging_utils import get_logger
 
@@ -129,14 +129,11 @@ async def regenerate(
                 payload = {
                     "input_ids": input_ids,
                     "sampling_params": {
-                        **config.sampling_params(turn_id, prompt_tokens=len(input_ids)),
+                        **config.sampling_params(turn_id, prompt_tokens=len(input_ids), limit=limit),
                         "stop_token_ids": [adapter.eos_id],
                     },
                     "stream": False,
                 }
-                if limit is not None:
-                    params = payload["sampling_params"]
-                    params["max_new_tokens"] = min(params["max_new_tokens"], limit)
                 for attempt in range(max_attempts):
                     target = (replica + attempt) % len(server.urls)
                     url = server.urls[target]

@@ -10,6 +10,10 @@ from dataclasses import asdict, dataclass
 from examples.specforge.config import AgentSparkConfig
 
 
+class RejectedCompletion(ValueError):
+    """A request or response to skip during regeneration."""
+
+
 @dataclass(frozen=True)
 class GenerationConfig:
     profile: str
@@ -27,6 +31,7 @@ class GenerationConfig:
     max_length: int | None = None
     seed: int = 42
     agentspark: AgentSparkConfig | None = None
+    trust_remote_code: bool = True
 
     def __post_init__(self) -> None:
         if self.agentspark is not None and (self.profile != "kimi-k3-dflash" or self.drop_history_reasoning):
@@ -67,30 +72,30 @@ class GenerationConfig:
 
     def identity(self) -> dict:
         settings = {**asdict(self), "history_reasoning": "drop" if self.drop_history_reasoning else "preserve"}
+        settings.pop("trust_remote_code")  # Keep existing run identities across loading policy changes.
         settings.pop("agentspark")
         if self.agentspark is not None:
             settings["agentspark"] = self.agentspark.model_dump(exclude={"callback_host", "session_timeout"})
         return settings
 
-    def generation_budget(self, prompt_tokens: int) -> int:
-        """Keep the requested generation budget; the engine checks its context.
-
-        Explicit legacy total budgets retain the eight-token capture margin.
-        """
+    def generation_budget(self, prompt_tokens: int, limit: int | None = None) -> int:
+        """Apply the callback limit before checking context space."""
         remaining = None if self.max_length is None else self.max_length - prompt_tokens - 8
         budget = remaining if self.max_new_tokens is None else self.max_new_tokens
+        if limit is not None:
+            budget = min(budget, limit)
         if prompt_tokens < 1 or budget < 1 or (remaining is not None and budget > remaining):
-            raise ValueError("context_budget: prompt + generation budget + 8 exceeds max_length")
+            raise RejectedCompletion("context_budget: prompt + generation budget + 8 exceeds max_length")
         return budget
 
-    def sampling_params(self, event_id: str, *, prompt_tokens: int) -> dict:
+    def sampling_params(self, event_id: str, *, prompt_tokens: int, limit: int | None = None) -> dict:
         return {
             "temperature": self.temperature,
             "top_p": self.top_p,
             "top_k": self.top_k,
             "repetition_penalty": self.repetition_penalty,
             "presence_penalty": self.presence_penalty,
-            "max_new_tokens": self.generation_budget(prompt_tokens),
+            "max_new_tokens": self.generation_budget(prompt_tokens, limit),
             "sampling_seed": (self.seed + int(event_id[:8], 16)) % (2**31),
             "skip_special_tokens": False,
             "no_stop_trim": True,

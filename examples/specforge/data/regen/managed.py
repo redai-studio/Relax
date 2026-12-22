@@ -39,6 +39,7 @@ class ManagedGeneration:
             self.cancel,
             overrides={
                 "context_length": self.generation.max_length,
+                "trust_remote_code": self.generation.trust_remote_code,
                 "moe_runner_backend": self.config.moe_runner_backend
                 or ("marlin" if self.generation.profile == "deepseek-v4-dspark" else "auto"),
             },

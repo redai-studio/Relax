@@ -36,6 +36,7 @@ def _regenerate(
         profile = "kimi-k3-dflash" if is_kimi_k3_tokenizer(tokenizer) else "qwen-dflash"
     generation = GenerationConfig(
         target_model_path=config.target.model_path,
+        trust_remote_code=config.target.trust_remote_code,
         model_revision=revision if isinstance(revision, str) else json.dumps(revision),
         profile=profile,
         agentspark=stage.agentspark,
@@ -83,7 +84,9 @@ def prepare_features(workflow: dict, *, node_group: str | None = None) -> None:
         raise ValueError("hidden_states_path must be a separate feature directory")
     run.mkdir(parents=True, exist_ok=True)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tokenizer = AutoTokenizer.from_pretrained(config.target.model_path, trust_remote_code=True, local_files_only=True)
+    tokenizer = AutoTokenizer.from_pretrained(
+        config.target.model_path, trust_remote_code=config.target.trust_remote_code, local_files_only=True
+    )
     if not is_kimi_k3_tokenizer(tokenizer) and not tokenizer.is_fast:
         raise ValueError("capture requires a fast tokenizer or the Kimi K3 segment tokenizer")
 

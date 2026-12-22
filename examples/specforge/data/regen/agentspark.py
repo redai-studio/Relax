@@ -15,7 +15,8 @@ from aiohttp import web
 
 from examples.specforge.config import GenerationServerError
 from examples.specforge.data.io import fingerprint
-from examples.specforge.data.regen.adapter import ModelAdapter, RejectedCompletion
+from examples.specforge.data.regen.adapter import ModelAdapter
+from examples.specforge.data.regen.config import RejectedCompletion
 from examples.specforge.relax_adapter.corpus import validate_canonical_row
 
 
@@ -150,7 +151,9 @@ class _Session:
         auth = request.headers.get("Authorization", "").encode()
         if not secrets.compare_digest(auth, f"Bearer {self.secret}".encode()):
             raise web.HTTPUnauthorized()
-        if self.error or self.active or len(self.rows) >= self.settings.max_turns:
+        if self.error is not None:
+            raise web.HTTPConflict()
+        if self.active or len(self.rows) >= self.settings.max_turns:
             self.error = RuntimeError("Concurrent, failed or over-budget callback")
             raise web.HTTPConflict()
         self.active = True
@@ -161,7 +164,7 @@ class _Session:
             payload = json.loads(body)
             return await self.complete(payload)
         except Exception as exc:
-            self.error = exc
+            self.error = self.error or exc
             return web.json_response({"error": {"message": "generation failed"}}, status=400)
         finally:
             self.active = False
@@ -197,7 +200,9 @@ class _Session:
             if ids[: len(prefix)] != prefix:
                 raise ValueError("Changed Kimi history prefix")
             ids = self.records[-1]["input_ids"] + ids[len(prefix) :]
-        limit = payload.get("max_completion_tokens") or payload.get("max_tokens")
+        limit = payload.get("max_completion_tokens")
+        if limit is None:
+            limit = payload.get("max_tokens")
         if limit is not None and (type(limit) is not int or limit < 1):
             raise ValueError("Invalid callback token budget")
         result = await self.generate(event["id"], ids, limit)

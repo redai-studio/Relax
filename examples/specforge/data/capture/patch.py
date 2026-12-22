@@ -2,27 +2,9 @@
 
 """DSpark feature capture patch, applied inside the SGLang scheduler process.
 
-Why this exists (see the design doc's offline-capture section): SpecForge's own
-offline capture backend (`specforge/offline_capture/sglang_backend/`) is a
-~940-line fork of SGLang's `ModelRunner` internals pinned to 0.5.14, and
-upstream never exercised it for DeepSeek-V4 — every DSv4 recipe in SpecForge
-uses the *online* capture server instead. Rather than chase that fork forward
-(0.5.17 moved `tp_rank`/`tp_size` into a `ParallelState` object), this module
-captures the two tensors DSpark needs directly from the model, using only
-API surface that 0.5.17 already provides:
-
-- `DeepseekV4ForCausalLM.set_dspark_layers_to_capture(layer_ids)`
-  (`srt/models/deepseek_v4.py:2545-2553`) turns on per-layer aux capture.
-  Upstream only calls it when a DSpark draft worker exists — there is no
-  server arg for it (`model_runner.py` carries a literal
-  "TODO: expose this to server args?") — so we set it ourselves.
-- With capture on, the inner `DeepseekV4Model.forward` returns
-  `(post-norm hidden_states, pre_hc_head), dspark_aux_hidden_states`
-  (`:2461-2467`), where each aux entry is already the mHC-aware
-  `completed.mean(dim=1)` of that layer (`:2433-2440`). Both tensors we need
-  are therefore available from one forward; only the outer forward's
-  `logits_processor` call collapses them to one, which is why the hook sits on
-  the inner model.
+The inner DeepSeek-V4 forward exposes both post-norm hidden states and the
+per-layer auxiliary features before the outer logits processor consumes them.
+SGLang 1.0 packs those features into a single tensor in decoder layer order.
 
 Offline requests register their full token length and retained training ranges
 in `capture_chunks` before submission. The hook intersects each forward chunk
@@ -38,6 +20,7 @@ import os
 import torch
 
 from examples.specforge.data.capture import chunks as capture_chunks
+from examples.specforge.training.draft_config import validate_target_layer_ids
 from relax.utils.logging_utils import get_logger
 
 
@@ -56,11 +39,13 @@ def _capture_dir() -> str:
     return path
 
 
-def _layer_ids() -> list:
+def _layer_ids() -> list[int]:
     raw = os.environ.get(ENV_LAYER_IDS)
     if not raw:
         raise RuntimeError(f"{ENV_LAYER_IDS} must be set (e.g. '40,41,42')")
-    return [int(x) for x in raw.split(",") if x.strip()]
+    layers = [int(x) for x in raw.split(",") if x.strip()]
+    validate_target_layer_ids(layers)
+    return layers
 
 
 def install() -> None:
@@ -100,7 +85,13 @@ def install() -> None:
         result = original_inner_forward(self, input_ids, positions, forward_batch, *args, **kwargs)
         try:
             if forward_batch.forward_mode.is_extend() and get_tp_group().rank_in_group == 0:
-                if not (isinstance(result, tuple) and len(result) == 2 and isinstance(result[1], list)):
+                if not (
+                    isinstance(result, tuple)
+                    and len(result) == 2
+                    and isinstance(result[0], tuple)
+                    and len(result[0]) == 2
+                    and isinstance(result[1], (list, torch.Tensor))
+                ):
                     raise RuntimeError("DSpark capture was not enabled on the target model")
                 (hidden, _pre_hc_head), aux = result
                 write_capture_chunks(hidden, aux, forward_batch, output_dir, layer_ids, "deepseek_v4")
@@ -134,11 +125,11 @@ def write_capture_chunks(
     if not rids or not any(rid.startswith(capture_chunks.RID_PREFIX) for rid in rids):
         return
 
-    # SGLang 1.0 packs K3's TP-only captures along the feature dimension.
+    # SGLang 1.0 packs DSpark and K3 captures along the feature dimension.
     packed = isinstance(aux_list, torch.Tensor)
     if packed:
         if aux_list.shape != (hidden_states.shape[0], hidden_states.shape[1] * len(layer_ids)):
-            raise RuntimeError("packed DFlash capture shape disagrees with the requested layers")
+            raise RuntimeError("packed capture shape disagrees with the requested layers")
     elif len(aux_list) != len(layer_ids):
         raise RuntimeError(f"expected {len(layer_ids)} captured aux layers, got {len(aux_list)}")
 

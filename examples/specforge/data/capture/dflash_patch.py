@@ -44,8 +44,6 @@ def install(model_type: str) -> None:
     original_outer = outer_cls.forward
     original_inner = inner_cls.forward
     layer_ids = _layer_ids()
-    if not layer_ids or layer_ids != sorted(set(layer_ids)) or min(layer_ids) < 0:
-        raise ValueError("DFlash capture layer IDs must be nonnegative, increasing and unique")
     output_dir = _capture_dir()
     os.makedirs(output_dir, exist_ok=True)
 

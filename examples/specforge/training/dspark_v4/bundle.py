@@ -8,7 +8,6 @@ import errno
 import json
 import os
 import shutil
-import struct
 from typing import Dict
 
 import torch
@@ -16,6 +15,7 @@ import torch
 from examples.specforge.training.dspark_v4.official_weights import (
     FP4_GROUP,
     FP8_BLOCK,
+    _read_safetensors_header,
     dequant_fp4_packed,
     dequant_fp8_block,
     iter_official_tensors,
@@ -55,11 +55,11 @@ def quant_fp4_packed(weight: torch.Tensor):
 
     sign = q < 0
     mag = q.abs()
-    # nearest e2m1 magnitude via bucket midpoints (ties round down toward the
-    # even-mantissa neighbor for the 2.5/3.5/5.0 cases per RNE; exact grid
-    # values — the only thing the round-trip self-test checks — are unaffected)
-    midpoints = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0])
-    code = torch.bucketize(mag, midpoints, right=False)  # 0..7
+    # bucketize assigns ties to the lower code. Shift odd boundaries down
+    # one float32 ULP so their exact ties go to the upper, even code.
+    midpoints = (FP4_POS[:-1] + FP4_POS[1:]) / 2
+    midpoints[1::2] = torch.nextafter(midpoints[1::2], torch.tensor(0.0))
+    code = torch.bucketize(mag, midpoints)
     nibble = (code + torch.where(sign, 8, 0)).to(torch.uint8)
 
     nibble = nibble.view(out_dim, in_dim // 2, 2)
@@ -74,16 +74,11 @@ def _official_headers(snapshot: str) -> Dict[str, dict]:
     headers: Dict[str, dict] = {}
     for shard in shards:
         path = os.path.join(snapshot, shard)
-        with open(path, "rb") as stream:
-            n = struct.unpack("<Q", stream.read(8))[0]
-            header = json.loads(stream.read(n))
+        header = _read_safetensors_header(path)
         for key, meta in header.items():
             if key.startswith("mtp."):
                 headers[key] = dict(meta, shard=shard)
     return headers
-
-
-_FP32_KEYS = ("attn_sink", "hc_", "gate.bias")
 
 
 def quantize_state(state: Dict[str, torch.Tensor], headers: Dict[str, dict]) -> Dict[str, torch.Tensor]:
@@ -201,6 +196,9 @@ _LINK_FILES = (
 
 
 def bundle(draft_source: str, output_dir: str, snapshot: str) -> None:
+    if os.path.realpath(output_dir) == os.path.realpath(snapshot):
+        raise ValueError("bundle output directory must differ from the target snapshot")
+
     headers = _official_headers(snapshot)
     logger.info(f"loading trained drafter state from {draft_source} ...")
     state = _normalize_head_keys(load_draft_state(draft_source))
@@ -227,9 +225,13 @@ def bundle(draft_source: str, output_dir: str, snapshot: str) -> None:
     def _link(src: str, dst: str) -> None:
         # HF snapshots are symlink farms into blobs/; link the real file so
         # the bundle stands alone (a linked relative symlink would dangle).
+        source = os.path.realpath(src)
+        if os.path.exists(dst) and os.path.samefile(source, dst):
+            if os.path.islink(dst):
+                raise ValueError(f"bundle symlink points to the source file: {dst}")
+            return
         if os.path.lexists(dst):
             os.remove(dst)
-        source = os.path.realpath(src)
         try:
             os.link(source, dst)
         except OSError as exc:

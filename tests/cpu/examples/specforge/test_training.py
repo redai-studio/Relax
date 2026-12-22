@@ -24,6 +24,16 @@ from examples.specforge.training.worker import train_rank
 from examples.specforge.workflow import run_workflow
 
 
+@pytest.mark.parametrize("layers", [[42, 41, 40], [40, 40, 42]])
+def test_dspark_rejects_ambiguous_capture_order(offline_recipe, layers):
+    from examples.specforge.training.draft_config import validate_draft_config
+
+    draft = json.loads(Path(offline_recipe("deepseek-v4-dspark")["draft"]["config_path"]).read_text())
+    draft["dflash_config"]["target_layer_ids"] = layers
+    with pytest.raises(ValueError, match="target_layer_ids"):
+        validate_draft_config(draft)
+
+
 @pytest.mark.parametrize("raw_data", [False, True])
 def test_driver_trains_only_after_its_features_are_ready(offline_recipe, raw_data):
     workflow = offline_recipe("deepseek-v4-dspark")

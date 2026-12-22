@@ -273,7 +273,7 @@ def capture_records(
         from transformers import AutoTokenizer
 
         tokenizer = AutoTokenizer.from_pretrained(
-            args.target_model_path, trust_remote_code=True, local_files_only=True
+            args.target_model_path, trust_remote_code=args.trust_remote_code, local_files_only=True
         )
     text_config = target_config.get("text_config") or target_config
     hidden_size = text_config["hidden_size"]

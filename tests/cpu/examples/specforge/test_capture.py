@@ -14,6 +14,39 @@ from examples.specforge.data.capture.patch import write_capture_chunks
 from examples.specforge.data.capture.preflight import validate_preformatted
 
 
+def test_dspark_prefill_captures_packed_auxiliary_layers(tmp_path, monkeypatch):
+    from sglang.srt import distributed, models
+
+    from examples.specforge.data.capture import chunks, patch
+
+    hidden = torch.tensor([[1, 2], [3, 4]], dtype=torch.bfloat16)
+    packed = torch.cat([hidden + 10, hidden + 20], dim=1)
+
+    class Model:
+        def forward(self, *args):
+            return (hidden, None), packed
+
+    # Only the model forward and TP rank are external to the scheduler hook.
+    model = SimpleNamespace(DeepseekV4Model=Model, DeepseekV4ForCausalLM=type("Outer", (Model,), {}))
+    monkeypatch.setattr(models, "deepseek_v4", model, raising=False)
+    monkeypatch.setattr(distributed, "get_tp_group", lambda: SimpleNamespace(rank_in_group=0))
+    monkeypatch.setattr(patch, "_installed", False)
+    monkeypatch.setenv(patch.ENV_LAYER_IDS, "2,4")
+    monkeypatch.setenv(patch.ENV_OUTPUT_DIR, str(tmp_path))
+    patch.install()
+    rid = chunks.register(tmp_path, 2, aux_layer_ids=[2, 4])
+    batch = SimpleNamespace(
+        rids=[rid],
+        forward_mode=SimpleNamespace(is_extend=lambda: True),
+        extend_seq_lens_cpu=[2],
+        extend_prefix_lens_cpu=[0],
+    )
+    Model().forward(torch.arange(2), None, batch)
+    record = chunks.collect(tmp_path, rid, 1, chunks.CaptureStats())
+    torch.testing.assert_close(record["hidden_states"][0], packed)
+    torch.testing.assert_close(record["target_last_hidden_states"][0], hidden)
+
+
 @pytest.fixture
 def captured(request, tmp_path, tokenizer, offline_recipe):
     kimi = request.param == "kimi_k3"

@@ -10,6 +10,7 @@ from collections.abc import Iterator
 from examples.specforge.data.io import fingerprint
 from examples.specforge.data.regen.config import GenerationConfig
 from examples.specforge.relax_adapter.corpus import validate_canonical_row
+from examples.specforge.relax_adapter.rendering import validate_supervision
 
 
 def source_identity(row: dict) -> str:
@@ -38,9 +39,10 @@ def generation_events(row: dict, config: GenerationConfig, run_id: str) -> Itera
     """Yield one independent target for every originally supervised
     assistant."""
     source_key = source_identity(row)
+    validate_supervision(row["messages"])
     count = 0
     for index, target in enumerate(row["messages"]):
-        if target["role"] not in ("assistant", "function_call") or not target["learn"]:
+        if not target["learn"]:
             continue
         count += 1
         event_id = fingerprint([run_id, source_key, index, 0])

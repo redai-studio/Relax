@@ -48,9 +48,17 @@ def validate_draft_config(config: dict[str, Any]) -> None:
     dflash = config.get("dflash_config")
     if not isinstance(dflash, dict):
         raise ValueError("draft config dflash_config must be an object with target_layer_ids")
-    layers = dflash.get("target_layer_ids")
-    if not isinstance(layers, list) or not layers or any(type(layer) is not int or layer < 0 for layer in layers):
-        raise ValueError("draft config target_layer_ids must be a nonempty list of nonnegative integers")
+    validate_target_layer_ids(dflash.get("target_layer_ids"))
+
+
+def validate_target_layer_ids(layers: list[int]) -> None:
+    if (
+        not isinstance(layers, list)
+        or not layers
+        or any(type(layer) is not int or layer < 0 for layer in layers)
+        or layers != sorted(set(layers))
+    ):
+        raise ValueError("target_layer_ids must be nonempty, nonnegative, strictly increasing integers")
 
 
 def validate_dflash_config(config: dict[str, Any]) -> None:
@@ -90,13 +98,9 @@ def validate_dflash_config(config: dict[str, Any]) -> None:
     if method.get("projector_type", "dflash") != "dflash":
         raise ValueError("DFlash config must not select a different projector_type")
     layers = method.get("target_layer_ids")
-    if (
-        not isinstance(layers, list)
-        or not layers
-        or any(type(i) is not int or not 0 <= i < config["num_target_layers"] - 1 for i in layers)
-        or layers != sorted(set(layers))
-    ):
-        raise ValueError("DFlash target_layer_ids must be increasing, unique and below the target's final layer")
+    validate_target_layer_ids(layers)
+    if layers[-1] >= config["num_target_layers"] - 1:
+        raise ValueError("DFlash target_layer_ids must be below the target's final layer")
     mask = method.get("mask_token_id")
     if type(mask) is not int or not 0 <= mask < config["vocab_size"]:
         raise ValueError("DFlash config must define a valid dflash_config.mask_token_id")

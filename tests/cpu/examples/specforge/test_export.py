@@ -10,7 +10,14 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
-from examples.specforge.training.dspark_v4.bundle import bundle
+from examples.specforge.training.dspark_v4.bundle import bundle, quant_fp4_packed
+
+
+def test_fp4_packed_rounds_midpoints_to_even():
+    # A maximum of 6 fixes the scale at 1. The first value occupies the low nibble.
+    values = torch.tensor([[0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, 6.0]], dtype=torch.bfloat16)
+    packed, _ = quant_fp4_packed(values.repeat(1, 4))
+    assert packed[0, :4].tolist() == [0x20, 0x42, 0x64, 0x76]
 
 
 @pytest.fixture
@@ -35,6 +42,23 @@ def official_bundle_inputs(tmp_path):
     (snapshot / "model.safetensors.index.json").write_text(json.dumps(index))
     save_file(trained, draft / "model.safetensors")
     return snapshot, draft, target, trained
+
+
+def test_official_bundle_rejects_snapshot_alias(official_bundle_inputs, tmp_path):
+    snapshot, draft, _, _ = official_bundle_inputs
+    output = tmp_path / "bundle"
+    output.symlink_to(snapshot, target_is_directory=True)
+    before = {path: path.read_bytes() for path in snapshot.iterdir()}
+    with pytest.raises(ValueError, match="snapshot"):
+        bundle(str(draft), str(output), str(snapshot))
+    assert {path: path.read_bytes() for path in snapshot.iterdir()} == before
+
+
+def test_official_bundle_preserves_source_shard_in_output(official_bundle_inputs):
+    snapshot, draft, target, _ = official_bundle_inputs
+    shard = (snapshot / "target.safetensors").resolve()
+    bundle(str(draft), str(shard.parent), str(snapshot))
+    torch.testing.assert_close(load_file(shard)["embed.weight"], target)
 
 
 @pytest.mark.parametrize("cross_device", [False, True])

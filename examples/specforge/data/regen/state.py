@@ -144,15 +144,24 @@ class RunState:
 
                         row = session_event(row, path.name, index, self.run_id)
                         key = row["metadata"]["specforge_regen"]["source_key"]
+                        # Ignore the synthetic row_index when matching a stable source ID.
+                        digest = fingerprint(row["envelope"])
                     else:
                         key = source_identity(row)
-                    digest = fingerprint(row)
+                        digest = fingerprint(row)
                     try:
                         self.db.execute("INSERT INTO seen VALUES (?)", (key,))
                     except sqlite3.IntegrityError as error:
                         raise ValueError(f"Duplicate source identity: {row['id']!r}") from error
                     if initialized:
                         saved = self.db.execute("SELECT digest FROM sources WHERE key=?", (key,)).fetchone()
+                        if config.agentspark and saved and saved[0] != digest:
+                            # Older ledgers hashed the entire event, including its original row index.
+                            event = self.db.execute("SELECT event FROM events WHERE id=?", (row["id"],)).fetchone()
+                            old = json.loads(event[0]) if event else None
+                            if old and fingerprint(old) == saved[0] and fingerprint(old["envelope"]) == digest:
+                                self.db.execute("UPDATE sources SET digest=? WHERE key=?", (digest, key))
+                                continue
                         if saved is None or saved[0] != digest:
                             raise ValueError(f"Source changed since initial run: {row['id']!r}")
                         continue

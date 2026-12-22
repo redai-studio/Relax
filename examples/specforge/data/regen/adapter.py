@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from examples.specforge.data.io import fingerprint
-from examples.specforge.data.regen.config import GenerationConfig
+from examples.specforge.data.regen.config import GenerationConfig, RejectedCompletion
 from examples.specforge.relax_adapter.corpus import validate_canonical_row
 from examples.specforge.relax_adapter.deepseek_v4 import DeepSeekV4Encoder
 from examples.specforge.relax_adapter.rendering import (
@@ -20,10 +20,6 @@ from examples.specforge.relax_adapter.rendering import (
     tokenizer_digest,
 )
 from relax.utils.data.kimi_k3 import is_kimi_k3_tokenizer, make_kimi_k3_sft_request
-
-
-class RejectedCompletion(ValueError):
-    """A completed request that cannot enter the training corpus."""
 
 
 class ModelAdapter:
@@ -39,6 +35,8 @@ class ModelAdapter:
             self.template_kwargs = {"thinking": config.reasoning == "save", "thinking_effort": config.reasoning_effort}
             self.eos = "<|end_of_msg|>"
         elif config.profile == "deepseek-v4-dspark":
+            if not config.trust_remote_code:
+                raise ValueError("DeepSeek-V4 regeneration requires target.trust_remote_code=true for its encoder")
             self.renderer = DeepSeekV4Encoder(
                 encoding_path or str(Path(config.target_model_path) / "encoding" / "encoding_dsv4.py"),
                 thinking_mode="thinking" if config.reasoning == "save" else "chat",
@@ -93,10 +91,6 @@ class ModelAdapter:
             text = self.renderer.render_prompt(event)
         if not self.kimi:
             ids = self.tokenizer(text, add_special_tokens=False)["input_ids"]
-        try:
-            self.config.generation_budget(len(ids))
-        except ValueError as error:
-            raise RejectedCompletion(str(error)) from error
         return text, ids
 
     def parse(self, prompt: str, text: str) -> dict:

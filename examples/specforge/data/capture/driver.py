@@ -94,7 +94,7 @@ def capture_features(
         server,
         len(shards) * options.batch_size,
         threading.Event(),
-        overrides={**overrides, "watchdog_timeout": 3600},
+        overrides={**overrides, "watchdog_timeout": 3600, "trust_remote_code": config.target.trust_remote_code},
         scheduler_entrypoint=run_scheduler_process_with_capture,
         env_vars={
             "RELAX_DSPARK_CAPTURE_DIR": str(inflight),
@@ -114,6 +114,7 @@ def capture_features(
             parts.append(part)
             args = Namespace(
                 target_model_path=config.target.model_path,
+                trust_remote_code=config.target.trust_remote_code,
                 draft_model_config=config.draft.config_path,
                 data_path=str(path),
                 output_path=str(part),

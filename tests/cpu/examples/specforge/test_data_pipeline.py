@@ -5,7 +5,7 @@ import copy
 import gzip
 import json
 from collections import Counter
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -13,13 +13,14 @@ import httpx
 import pytest
 import torch
 
+from examples.specforge.config import AgentSparkConfig
 from examples.specforge.data.capture import driver as capture
 from examples.specforge.data.capture.feature_store import feature_metadata
 from examples.specforge.data.capture.preflight import validate_preformatted
 from examples.specforge.data.pipeline import prepare_features
 from examples.specforge.data.regen import runner
 from examples.specforge.data.regen.adapter import ModelAdapter
-from examples.specforge.data.regen.config import GenerationConfig
+from examples.specforge.data.regen.config import GenerationConfig, RejectedCompletion
 from examples.specforge.data.regen.managed import GenerationServerError, ServerConfig
 from examples.specforge.prepare_data import main as prepare_cli
 
@@ -212,6 +213,39 @@ def test_feature_publication_retry_cache_and_provenance(offline_recipe, tmp_path
         prepare_features(workflow)
 
 
+def test_dspark_regeneration_respects_disabled_remote_code(offline_recipe, tmp_path, tokenizer):
+    workflow = offline_recipe("deepseek-v4-dspark")
+    target, source = tmp_path / "target", tmp_path / "prepared.jsonl"
+    tokenizer.save_pretrained(target)
+    (target / "config.json").write_text('{"model_type":"deepseek_v4"}')
+    (target / "encoding").mkdir()
+    (target / "encoding/encoding_dsv4.py").write_text('raise AssertionError("executed untrusted encoder")')
+    source.touch()
+    workflow["target"]["trust_remote_code"] = False
+    workflow["data_preparation"] = {
+        "source": str(source),
+        "target_revision": "v1",
+        "regen": {"server": {"tp_size": 1}},
+    }
+    with pytest.raises(ValueError, match="trust_remote_code"):
+        prepare_features(workflow)
+
+
+async def test_managed_target_builds_sglang_args_without_remote_code(monkeypatch):
+    from examples.specforge.relax_adapter.target_pool import TargetEnginePool
+    from relax.backends.sglang.sglang_engine import _compute_server_args
+
+    monkeypatch.setattr(TargetEnginePool, "start", lambda self: "http://target")
+    config = GenerationConfig("qwen-dflash", "target", "v1", trust_remote_code=False)
+    async with runner.ManagedGeneration(config, ServerConfig(tp_size=1), 1) as server:
+        pool = server.manager
+        options, _ = _compute_server_args(
+            pool.args, 0, "localhost:20002", 20001, "localhost", 20000, sglang_overrides=pool.overrides
+        )
+        assert options["model_path"] == "target"
+        assert options["trust_remote_code"] is False
+
+
 def test_dspark_reference_encoding_supervises_the_generated_suffix(tmp_path, tokenizer):
     import importlib.util
     import os
@@ -275,7 +309,6 @@ def kimi_tokenizer():
 
 @pytest.mark.parametrize("reasoning", ["disable", "save"])
 def test_kimi_k3_regeneration_preserves_native_tokens_and_supervises_only_the_reply(reasoning, kimi_tokenizer):
-    from examples.specforge.data.regen.adapter import RejectedCompletion
     from examples.specforge.data.regen.events import generation_events
     from examples.specforge.relax_adapter.corpus import normalize_row
 
@@ -312,10 +345,56 @@ def test_kimi_k3_regeneration_preserves_native_tokens_and_supervises_only_the_re
     assert rendered["supervised_tokens"] == len(partial)
 
 
+def test_regeneration_rejects_supervised_history_before_splitting():
+    from examples.specforge.data.regen.events import generation_events
+
+    row = {
+        "id": "bad",
+        "metadata": {"source_dataset": "chat", "row_index": 0},
+        "messages": [
+            {"role": "user", "content": "question", "learn": True},
+            {"role": "assistant", "content": "reply", "learn": True},
+        ],
+    }
+    with pytest.raises(ValueError, match="learn=true"):
+        next(generation_events(row, GenerationConfig("qwen-dflash", "target", "v1"), "run"))
+
+
+def test_agentspark_callback_limit_precedes_context_check():
+    config = GenerationConfig("kimi-k3-dflash", "target", "v1", max_length=4096, max_new_tokens=2048)
+    params = config.sampling_params("12345678", prompt_tokens=2500, limit=1024)
+    assert params["max_new_tokens"] == 1024
+    with pytest.raises(RejectedCompletion, match="context_budget"):
+        config.sampling_params("12345678", prompt_tokens=2500, limit=1589)
+
+
+def test_agentspark_resume_accepts_reordering_but_rejects_edited_input(tmp_path):
+    from examples.specforge.data.regen.state import RunState
+
+    session = AgentSparkConfig(base_url="http://agent", callback_host="127.0.0.1")
+    config = GenerationConfig("kimi-k3-dflash", "target", "v1", agentspark=session)
+    envelope = {
+        "schema_version": 1,
+        "inputs": [{"type": "TEXT"}],
+        "tools": ["calendar"],
+        "prompt_spec": {"system_prompt": "Hi"},
+    }
+    rows = [{"id": sid, "metadata": {"agentspark": envelope}} for sid in ("one", "two")]
+    source = tmp_path / "input.jsonl"
+    source.write_text("\n".join(map(json.dumps, rows)))
+    with closing(RunState(tmp_path / "run", {}, resume=False)) as state:
+        state.import_sources(source, config)
+    with closing(RunState(tmp_path / "run", {}, resume=True)) as state:
+        source.write_text("\n".join(map(json.dumps, reversed(rows))))
+        state.import_sources(source, config)
+        envelope["tools"] = ["search"]
+        source.write_text("\n".join(map(json.dumps, rows)))
+        with pytest.raises(ValueError, match="Source changed"):
+            state.import_sources(source, config)
+
+
 async def test_kimi_agentspark_regen_commits_two_turns_only_after_stream_end(tmp_path, kimi_tokenizer, managed_target):
     from aiohttp import web
-
-    from examples.specforge.config import AgentSparkConfig
 
     tokenizer = kimi_tokenizer
     tool = {"type": "function", "function": {"name": "calendar", "parameters": {"type": "object"}}}
@@ -347,7 +426,9 @@ async def test_kimi_agentspark_regen_commits_two_turns_only_after_stream_end(tmp
         if request.method == "GET":
             return httpx.Response(200, json={"model_path": tokenizer.name_or_path})
         prefix, full = turns[len(calls) % 2]
-        calls.append(json.loads(request.content)["input_ids"])
+        payload = json.loads(request.content)
+        assert payload["sampling_params"]["max_new_tokens"] == 256
+        calls.append(payload["input_ids"])
         output = full[len(prefix) :]
         meta = {"finish_reason": {"type": "stop"}, "prompt_tokens": len(prefix), "completion_tokens": len(output)}
         return httpx.Response(200, json={"meta_info": meta, "output_ids": output})
@@ -360,7 +441,13 @@ async def test_kimi_agentspark_regen_commits_two_turns_only_after_stream_end(tmp
         config = body["llm_config"]
         url = config["base_url"] + config["endpoint_path"]
         async with httpx.AsyncClient(trust_env=False) as client:
-            payload = {"model": config["model"], "tools": [tool], "messages": [user], "stream": True}
+            payload = {
+                "model": config["model"],
+                "tools": [tool],
+                "messages": [user],
+                "stream": True,
+                "max_completion_tokens": 256,
+            }
             assert (await client.post(url, json=payload)).status_code == 401
             client.headers["Authorization"] = "Bearer " + config["api_key"]
             response = await client.post(url, json=payload)
@@ -388,7 +475,9 @@ async def test_kimi_agentspark_regen_commits_two_turns_only_after_stream_end(tmp
         await web.TCPSite(remote, "127.0.0.1", 0).start()
         base_url = f"http://127.0.0.1:{remote.addresses[0][1]}"
         session = AgentSparkConfig(base_url=base_url, callback_host="127.0.0.1", session_timeout=15)
-        config = GenerationConfig("kimi-k3-dflash", tokenizer.name_or_path, "test", agentspark=session)
+        config = GenerationConfig(
+            "kimi-k3-dflash", tokenizer.name_or_path, "test", agentspark=session, max_length=4096, max_new_tokens=4095
+        )
         envelope = {
             "schema_version": 1,
             "tools": ["calendar"],
