@@ -215,7 +215,7 @@ class GenerateState(metaclass=SingletonMeta):
         docs/{zh,en}/guide/customize-training.md.
         """
         _ensure_not_holding_session_lock()
-        return self.permit_manager.permit(abort_check=lambda: self.aborted)
+        return self.permit_manager.permit(abort_check=lambda: self.aborted and not _dispatch_evaluation.get())
 
     async def post_generate(self, url: str, payload: dict, headers: dict | None = None) -> dict:
         """Acquire a per-request permit, honor abort, then POST to the engine.

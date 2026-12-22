@@ -22,7 +22,7 @@ from typing import Any, Deque, List, Optional, Tuple, cast
 
 from tqdm import tqdm
 
-from relax.agentic import format_agentic_event, overlaps_agentic_eval
+from relax.agentic import format_agentic_event, has_agentic_eval, overlaps_agentic_eval
 from relax.agentic.pipeline import (
     GroupExport,
     GroupInput,
@@ -1616,17 +1616,13 @@ async def _eval_rollout(
 def generate_rollout(args, rollout_id, data_source, data_system_client=None, evaluation=False):
     """Run one rollout through the synchronous rollout function contract."""
 
-    overlap = overlaps_agentic_eval(args)
-    if evaluation and overlap:
-        # Eval owns a separate RuntimeDomain, but shares loop-bound reward
-        # permits and HTTP clients with training. run_coroutine_threadsafe
-        # captures the caller's context, including deferred eval rewards.
-        with _EVAL_ENTRY_LOCK:
+    if evaluation:
+        # Serial and concurrent eval both share loop-bound reward permits
+        # and HTTP clients with training. Only the entry lock differs.
+        with _EVAL_ENTRY_LOCK if overlaps_agentic_eval(args) else _RESIDENT_ENTRY_LOCK:
             return _run_on_resident_async_loop(eval_rollout(args, rollout_id))
 
     with _RESIDENT_ENTRY_LOCK:
-        if evaluation:
-            return asyncio.run(eval_rollout(args, rollout_id))
         pipeline = get_agentic_resident_pipeline()
         finalize_pipeline = False
         try:
@@ -1645,5 +1641,5 @@ def generate_rollout(args, rollout_id, data_source, data_system_client=None, eva
                 finally:
                     # A final evaluation can arrive after training has returned.
                     # Keep its reward loop alive until RolloutManager disposal.
-                    if not overlap:
+                    if not has_agentic_eval(args):
                         _shutdown_resident_async_loop()

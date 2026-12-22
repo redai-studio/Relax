@@ -362,12 +362,53 @@ async def test_new_judge_failure_reaches_drain_while_another_generation_is_pendi
         await asyncio.gather(*rollout._eval_handlers)
 
 
+@pytest.mark.parametrize(
+    ("mode", "ratio", "steps"),
+    [({"fully_async": True}, 1.0, 2), ({"colocate": True, "train_backend": "fsdp"}, 0.5, None)],
+)
+def test_eval_ratio_rejects_unsupported_mode_before_step_resolution(mode, ratio, steps):
+    from relax.engine.rollout.eval_overlap import eval_rollout_start_ratio, requires_eval_barrier
+
+    args = SimpleNamespace(**mode, eval_interval=1, num_rollout=steps, eval_rollout_start_ratio=ratio)
+    with pytest.raises(ValueError, match="--eval-rollout-start-ratio"):
+        eval_rollout_start_ratio(args)
+    args.eval_rollout_start_ratio = None
+    assert not requires_eval_barrier(args)
+
+
+@pytest.mark.asyncio
+async def test_hybrid_eval_uses_interval_when_dataset_is_smaller_than_batch():
+    from relax.engine.rollout.eval_overlap import wait_for_scheduled_eval
+
+    score = AsyncMock()
+    rollout = _component(score, Mock())
+    rollout.num_rollout_per_epoch = 0
+    rollout.config = SimpleNamespace(
+        hybrid=True,
+        eval_interval=2,
+        eval_prompt_data=["eval"],
+        num_rollout=3,
+        num_rollout_per_epoch=0,
+        eval_rollout_start_ratio=1.0,
+    )
+    rollout._scheduled_eval = asyncio.Event()
+    for step in (0, 1):
+        assert wait_for_scheduled_eval(rollout.config, step) == (step == 1)
+        await rollout.evaluate(step)
+        await rollout._wait_for_evaluations()
+    score.assert_awaited_once_with(1)
+
+
 @pytest.mark.asyncio
 async def test_hybrid_serial_rollout_waits_for_actor_to_schedule_and_finish_eval():
     first_batch = asyncio.Event()
+    eval_started = asyncio.Event()
+    eval_release = asyncio.Event()
     calls = []
 
     async def evaluate(rollout_id):
+        eval_started.set()
+        await eval_release.wait()
         calls.append(("eval", rollout_id))
 
     async def generate(rollout_id, *, trace_headers):
@@ -402,9 +443,14 @@ async def test_hybrid_serial_rollout_waits_for_actor_to_schedule_and_finish_eval
         async with asyncio.timeout(5):
             await first_batch.wait()
             await rollout.evaluate(0)
+            await eval_started.wait()
+            done, _ = await asyncio.wait([task], timeout=0.1)
+            assert not done and calls == [("train", 0)]
+            eval_release.set()
             await task
         assert calls == [("train", 0), ("eval", 0), ("train", 1)]
     finally:
+        eval_release.set()
         task.cancel()
         await asyncio.gather(task, *rollout._eval_handlers, return_exceptions=True)
 
@@ -561,8 +607,8 @@ async def test_initial_and_periodic_eval_share_generation_but_not_offload(hybrid
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("hybrid", [True, False])
-async def test_agentic_eval_shares_training_reward_permits_and_preserves_deferred_judges(monkeypatch, hybrid):
+@pytest.mark.parametrize(("hybrid", "ratio"), [(True, None), (False, None), (True, 1.0)])
+async def test_agentic_eval_shares_training_reward_permits_and_preserves_deferred_judges(monkeypatch, hybrid, ratio):
     import threading
 
     from relax.agentic import rollout as agentic
@@ -597,6 +643,7 @@ async def test_agentic_eval_shares_training_reward_permits_and_preserves_deferre
     args = SimpleNamespace(
         use_agentic_rollout=True,
         eval_interval=1,
+        eval_rollout_start_ratio=ratio,
         hybrid=hybrid,
         colocate=not hybrid,
         fully_async=hybrid,
@@ -616,6 +663,9 @@ async def test_agentic_eval_shares_training_reward_permits_and_preserves_deferre
     try:
         async with asyncio.timeout(15):
             assert await asyncio.to_thread(training.wait, 5)
+            if ratio == 1:
+                release.set()
+                await task
             _, pending = await asyncio.to_thread(
                 call_eval_with_deferred_rewards, agentic.generate_rollout, args, 0, None
             )

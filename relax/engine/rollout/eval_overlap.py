@@ -17,12 +17,11 @@ def eval_rollout_start_ratio(args: Any) -> float:
     """Keep serial evaluation for ordinary RL unless explicitly enabled."""
     ratio = getattr(args, "eval_rollout_start_ratio", None)
     agentic = getattr(args, "use_agentic_rollout", False)
-    if ratio is None:
-        ratio = 0.0 if agentic else 1.0
-    if not 0 <= ratio <= 1:
-        raise ValueError("--eval-rollout-start-ratio must be in [0, 1]")
-    if ratio == 1 or getattr(args, "eval_interval", None) is None or not getattr(args, "num_rollout", 0):
+    if ratio is None and not agentic:
         return 1.0
+    if ratio is not None and not 0 <= ratio <= 1:
+        raise ValueError(f"--eval-rollout-start-ratio must be in [0, 1], got {ratio}")
+    # Validate explicit ratios even before an epoch-based run resolves its step count.
     # Only these modes publish through the same-policy evaluation barrier.
     supported = (
         getattr(args, "train_backend", "megatron") == "megatron"
@@ -39,12 +38,15 @@ def eval_rollout_start_ratio(args: Any) -> float:
         )
     )
     if not supported:
-        if getattr(args, "eval_rollout_start_ratio", None) is not None:
+        if ratio is not None:
             raise ValueError(
-                "--eval-rollout-start-ratio < 1 requires Megatron Colocate or Hybrid with built-in RL or Agentic rollout"
+                f"--eval-rollout-start-ratio={ratio} requires Megatron Colocate or Hybrid "
+                "with built-in RL or Agentic rollout"
             )
         return 1.0
-    return ratio
+    if getattr(args, "eval_interval", None) is None or not getattr(args, "num_rollout", None):
+        return 1.0
+    return 0.0 if ratio is None else ratio
 
 
 def overlaps_eval(args: Any) -> bool:
@@ -54,12 +56,14 @@ def overlaps_eval(args: Any) -> bool:
 def requires_eval_barrier(args: Any) -> bool:
     """An explicit serial gate also depends on successful Actor publication."""
     return overlaps_eval(args) or (
-        getattr(args, "eval_rollout_start_ratio", None) == 1 and getattr(args, "eval_interval", None) is not None
+        getattr(args, "eval_rollout_start_ratio", None) == 1
+        and getattr(args, "eval_interval", None) is not None
+        and bool(getattr(args, "num_rollout", None))
     )
 
 
 def wait_for_scheduled_eval(args: Any, rollout_id: int) -> bool:
-    """Prevent Hybrid prefetch from crossing an explicitly gated eval boundary."""
+    """Stop Hybrid prefetch at gated evaluation steps."""
     if not (
         getattr(args, "hybrid", False)
         and getattr(args, "eval_rollout_start_ratio", None)

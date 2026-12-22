@@ -31,6 +31,11 @@ def format_agentic_status(message: str) -> str:
     return f"{format_badge('AGENTIC')} {_ANSI_EVENT}{message}{_ANSI_RESET}"
 
 
+def has_agentic_eval(args: Any) -> bool:
+    """Keep the reward loop alive through the final Agentic evaluation."""
+    return bool(getattr(args, "use_agentic_rollout", False) and getattr(args, "eval_interval", None) is not None)
+
+
 def overlaps_agentic_eval(args: Any) -> bool:
     """Share one policy version between Agentic evaluation and rollout
     generation."""
