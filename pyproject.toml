@@ -16,7 +16,7 @@ indent-width = 4
 
 [tool.ruff.lint]
 ignore = ["C408", "C420", "C901", "E501", "E731", "E741", "W605"]
-select = ["C", "E", "F", "I", "W", "UP033"]
+select = ["C", "E", "F", "I", "W", "UP033", "UP011"]
 
 [tool.ruff.lint.isort]
 lines-after-imports = 2
