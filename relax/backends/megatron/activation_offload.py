@@ -225,6 +225,9 @@ class _Candidate:
     prepared: Future[_Save] | None = None
 
 
+_Packed = tuple[torch.Tensor, int | None] | _Candidate | _RowSlice
+
+
 @dataclass(eq=False)
 class _LayerSaves:
     """Track live autograd saves without extending their lifetime."""
@@ -246,7 +249,7 @@ class _LayerSaves:
         return self.choice is not None and self.saved is None
 
     @torch.compiler.disable
-    def pack(self, t: torch.Tensor) -> tuple[torch.Tensor, int | None] | _Candidate | _RowSlice:
+    def pack(self, t: torch.Tensor) -> _Packed:
         if (
             type(t) is not torch.Tensor
             or t.device.type != "cuda"
@@ -342,7 +345,7 @@ class _LayerSaves:
             uploads.prefetch_lock.release()
 
     @torch.compiler.disable
-    def unpack(self, packed: tuple[torch.Tensor, int | None] | _Candidate | _RowSlice) -> torch.Tensor:
+    def unpack(self, packed: _Packed) -> torch.Tensor:
         if isinstance(packed, _RowSlice):
             return packed.unpack()
         if isinstance(packed, _Candidate):
@@ -357,24 +360,19 @@ class _LayerSaves:
         return value
 
 
+@dataclass(eq=False)
 class _CheckpointOutputs:
     """Save operator outputs for one checkpoint invocation."""
 
-    def __init__(
-        self,
-        rt: _Runtime,
-        module: torch.nn.Module,
-        number: int,
-        kind: str,
-        previous: _CheckpointOutputs | None,
-        forward: _Window,
-        backward: _Window,
-        last: bool,
-    ) -> None:
-        self.rt, self.module, self.number, self.kind = rt, module, number, kind
-        self.previous = weakref.ref(previous) if previous is not None else None
-        self.forward, self.backward, self.last = forward, backward, last
-        self.entries: list[tuple[_LayerSaves, _Candidate | _RowSlice | tuple[torch.Tensor, int | None]]] = []
+    rt: _Runtime
+    module: torch.nn.Module
+    number: int
+    kind: str
+    previous: weakref.ReferenceType[_CheckpointOutputs] | None
+    forward: _Window
+    backward: _Window
+    last: bool
+    entries: list[tuple[_LayerSaves, _Packed]] = field(default_factory=list, init=False)
 
     @property
     def recorded(self) -> bool:
@@ -416,12 +414,22 @@ class _CheckpointOutputs:
 _Saves = _LayerSaves | _CheckpointOutputs
 
 
-def _offer_window(saves: _Saves, forward: _Window, backward: _Window) -> None:
-    issued = perf_counter_ns()
-    tail = forward.observe(saves.rt)
-    if forward.available and backward.available:
-        deadline = issued + _PROBE_NS // 2
-        saves.offload(lambda: perf_counter_ns() < deadline and not tail.query())
+def _offer_window(saves: _Saves, forward: _Window | None, backward: _Window) -> None:
+    if forward is None:
+        # An intervening layer can offer work already queued before its MLP.
+        if not backward.available or not saves.pending:
+            return
+        tail = torch.cuda.current_stream(saves.rt.device).record_event()
+        issued = perf_counter_ns()
+    else:
+        # Keep sampling the next selected module even while backward warms up.
+        issued = perf_counter_ns()
+        tail = forward.observe(saves.rt)
+        if not forward.available or not backward.available:
+            return
+    # Recheck after allocation and any higher-priority transfers on the worker.
+    deadline = issued + _PROBE_NS // 2
+    saves.offload(lambda: perf_counter_ns() < deadline and not tail.query())
 
 
 def _offer_intermediate_window(
@@ -436,17 +444,8 @@ def _offer_intermediate_window(
 
     def offer(_module: torch.nn.Module, _args: tuple, _output: Any) -> None:
         batch = batches.get()
-        if not batch or not backward.available:
-            return
-        saves = batch[-1]
-        if not saves.pending:
-            return
-        # A layer's elapsed time includes gaps between launches. Use the tail
-        # of work actually queued on this stream, including on the worker's
-        # final admission check after any higher-priority transfers.
-        tail = torch.cuda.current_stream(saves.rt.device).record_event()
-        deadline = perf_counter_ns() + _PROBE_NS // 2
-        saves.offload(lambda: perf_counter_ns() < deadline and not tail.query())
+        if batch:
+            _offer_window(batch[-1], None, backward)
 
     # The decoder context excludes backward replay even for no-grad checkpoints.
     boundary.register_forward_hook(offer)
@@ -568,11 +567,9 @@ def install(
         replay = enable_output_replay(decoder, [target for _, target, _, _ in targets])
 
     def wrap_module(target: torch.nn.Module, number: int, kind: str, preceding: list[torch.nn.Module]) -> None:
-        original = target.forward
         fwd_window, bwd_window = _Window(), _Window()
         for layer in preceding:
             _offer_intermediate_window(layer, batches, bwd_window)
-        used: set[int] = set()
         last = target is targets[-1][1]
 
         if replay:
@@ -581,7 +578,8 @@ def install(
                 batch = batches.get()
                 if batch is None:
                     return None
-                previous = batch.pop() if batch else None
+                # A later checkpoint must not keep the previous graph alive.
+                previous = weakref.ref(batch.pop()) if batch else None
                 outputs = _CheckpointOutputs(
                     get_runtime(), target.core_attention, number, kind, previous, fwd_window, bwd_window, last
                 )
@@ -591,6 +589,9 @@ def install(
 
             target.core_attention._relax_activation_outputs = new_outputs
             return
+
+        original = target.forward
+        used: set[int] = set()
 
         @wraps(original)
         def forward(*args: Any, **kwargs: Any) -> Any:

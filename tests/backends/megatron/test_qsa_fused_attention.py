@@ -257,18 +257,16 @@ def test_qsa_checkpoint_reuses_sparse_output_after_two_whole_tensor_transfers(mo
         assert sent[-1].nbytes == q.nbytes
         sent[-1].done.result(timeout=15).synchronize()
     del state
-    actual.backward(grad, retain_graph=True)
-    assert calls == ["fwd", "dq", "dkv"]
-    assert owner._relax_activation_outputs() is not None
-    for x, dx in zip(inputs, reference, strict=True):
-        torch.testing.assert_close(x.grad, dx, atol=0, rtol=0)
-        x.grad = None
-    actual.backward(grad)
-    assert calls == ["fwd", "dq", "dkv", "dq", "dkv"]
-    # Keep the checkpoint output alive to model delayed graph collection.
-    assert owner._relax_activation_outputs() is None
-    for x, dx in zip(inputs, reference, strict=True):
-        torch.testing.assert_close(x.grad, dx, atol=0, rtol=0)
+    assert calls == ["fwd"]
+    for retain_graph in (True, False):
+        calls.clear()
+        actual.backward(grad, retain_graph=retain_graph)
+        assert calls == ["dq", "dkv"]
+        # The final backward must free the cache even while the output lives.
+        assert (owner._relax_activation_outputs() is not None) is retain_graph
+        for x, dx in zip(inputs, reference, strict=True):
+            torch.testing.assert_close(x.grad, dx, atol=0, rtol=0)
+            x.grad = None
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="The shared dS kernel requires CUDA")
