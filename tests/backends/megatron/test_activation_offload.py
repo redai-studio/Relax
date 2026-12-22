@@ -52,6 +52,33 @@ def test_activation_offload_restores_saved_values_and_gradients_on_consumer_stre
     assert saved.ready is not saved.done
 
 
+def test_activation_save_releases_wide_projection_and_restores_slice_for_backward() -> None:
+    from torch.multiprocessing.reductions import StorageWeakRef
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    saves = offload._LayerSaves(offload._Runtime(device, 1), torch.nn.Module(), 1, set())
+    x = torch.randn(4096, 512, device=device, requires_grad=True)
+    fused = torch.cat([x] * 5, dim=-1)
+    storage = StorageWeakRef(fused.untyped_storage())
+    with torch.autograd.graph.saved_tensors_hooks(saves.pack, saves.unpack):
+        loss = fused[:, 512:1024].square().sum()
+    del fused
+    assert storage.expired()
+    torch.testing.assert_close(torch.autograd.grad(loss, x)[0], 2 * x)
+
+    # A compiled consumer may depend on the original pitch and a sibling
+    # view may still bump the projection's version after the save.
+    parent = torch.randn(4096, 2560, device=device)
+    view = parent[:, 512:1024]
+    packed = saves.pack(view)
+    restored = saves.unpack(packed)
+    torch.testing.assert_close(restored, view, check_stride=True)
+    assert restored.storage_offset() == view.storage_offset()
+    parent[:, :512].zero_()
+    with pytest.raises(RuntimeError, match="modified in-place"):
+        saves.unpack(packed)
+
+
 def test_activation_restore_during_priority_reuses_queued_source_without_upload():
     device = torch.device("cuda", torch.cuda.current_device())
     rt = offload._Runtime(device, 1)

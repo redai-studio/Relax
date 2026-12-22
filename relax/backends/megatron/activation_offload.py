@@ -90,6 +90,23 @@ def _resident(t: torch.Tensor) -> tuple[torch.Tensor, int | None]:
     return t.detach(), None if t.is_inference() else t._version
 
 
+class _RowSlice:
+    """Save narrow row slices without retaining the full projection."""
+
+    def __init__(self, t: torch.Tensor) -> None:
+        self.version = t._version
+        self.witness = _version_witness(t)
+        self.stride, self.offset = t.stride(), t.storage_offset()
+        self.rows = t.detach().contiguous()
+
+    def unpack(self) -> torch.Tensor:
+        if self.witness._version != self.version:
+            raise RuntimeError("A saved activation was modified in-place")
+        # Compiled backward kernels can specialize on the original row pitch.
+        backing = self.rows.new_empty((self.rows.size(0), self.stride[0]))
+        return backing.as_strided(self.rows.shape, self.stride, self.offset).copy_(self.rows)
+
+
 class _Runtime:
     def __init__(self, device: torch.device, local_ranks: int):
         self.device = device
@@ -223,18 +240,30 @@ class _LayerSaves:
     next_slot: int = 0
 
     @torch.compiler.disable
-    def pack(self, t: torch.Tensor) -> tuple[torch.Tensor, int | None] | _Candidate:
+    def pack(self, t: torch.Tensor) -> tuple[torch.Tensor, int | None] | _Candidate | _RowSlice:
         if (
             type(t) is not torch.Tensor
             or t.device.type != "cuda"
             or t.device != self.rt.device
             or t.layout != torch.strided
-            or not _MIN_BYTES <= t.nbytes <= _MAX_BYTES
+            or t.nbytes < _MIN_BYTES
             or t.is_inference()
             or t.is_neg()
             or t.is_conj()
+        ):
+            return _resident(t)
+        storage = t.untyped_storage()
+        compact = (
+            storage.nbytes() >= max(4 * t.nbytes, t.nbytes + _MAX_BYTES)
+            and t.ndim >= 2
+            and t.size(0) > 1
+            and t.stride(0) * t.size(0) * t.element_size() == storage.nbytes()
+            and t.select(0, 0).is_contiguous()
+        )
+        if not compact and (
+            t.nbytes > _MAX_BYTES
             or t.storage_offset() != 0
-            or t.untyped_storage().nbytes() != t.nbytes
+            or storage.nbytes() != t.nbytes
             or not torch.ops.aten.is_non_overlapping_and_dense.default(t)
         ):
             return _resident(t)
@@ -242,10 +271,12 @@ class _LayerSaves:
         if previous is not None and previous.origin() is t and previous.version == t._version:
             return previous
         # FSDP can publish a new weight view inside a submodule pre-hook.
-        ptr = t.untyped_storage().data_ptr()
+        ptr = storage.data_ptr()
         for tensors in (self.module.parameters(), self.module.buffers()):
             if any(p.device == t.device and p.untyped_storage().data_ptr() == ptr for p in tensors):
                 return _resident(t)
+        if compact:
+            return _RowSlice(t)
         candidate = _Candidate(self.next_slot, weakref.ref(t), t._version, t.detach())
         self.next_slot += 1
         self.candidates[id(t)] = candidate
@@ -309,7 +340,9 @@ class _LayerSaves:
             uploads.prefetch_lock.release()
 
     @torch.compiler.disable
-    def unpack(self, packed: tuple[torch.Tensor, int | None] | _Candidate) -> torch.Tensor:
+    def unpack(self, packed: tuple[torch.Tensor, int | None] | _Candidate | _RowSlice) -> torch.Tensor:
+        if isinstance(packed, _RowSlice):
+            return packed.unpack()
         if isinstance(packed, _Candidate):
             self.used.add(packed.slot)
             value, version = packed.value, packed.version
@@ -470,17 +503,14 @@ def install(
             if not torch.is_grad_enabled():
                 raise RuntimeError(f"{kind} L{number} is still enclosed by a reentrant checkpoint")
             previous = batch.pop() if batch else None
-            if last:
+            if runtime is None:
+                runtime = _Runtime(torch.device("cuda", torch.cuda.current_device()), local_ranks)
+            saves = _LayerSaves(runtime, target, number, used, kind)
+            with torch.autograd.graph.saved_tensors_hooks(saves.pack, saves.unpack):
                 result = original(*args, **kwargs)
-            else:
-                if runtime is None:
-                    runtime = _Runtime(torch.device("cuda", torch.cuda.current_device()), local_ranks)
-                saves = _LayerSaves(runtime, target, number, used, kind)
-                with torch.autograd.graph.saved_tensors_hooks(saves.pack, saves.unpack):
-                    result = original(*args, **kwargs)
-                if saves.candidates:
-                    saves.prepare()
-                    batch.append(saves)
+            if not last and saves.candidates:
+                saves.prepare()
+                batch.append(saves)
             if previous is not None:
                 hidden = args[0] if args else kwargs.get("hidden_states")
                 if isinstance(hidden, torch.Tensor) and hidden.requires_grad:
