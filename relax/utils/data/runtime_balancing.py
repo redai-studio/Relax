@@ -33,6 +33,7 @@ class CostBucketKey:
     tp_size: int = 1
     pp_size: int = 1
     cp_size: int = 1
+    ep_size: int = 1
     precision: str = "bf16"
     phase: str = "train"
 
@@ -310,6 +311,9 @@ class MicrobatchRuntimeCostModel:
     def is_bucket_ready(self, bucket: CostBucketKey) -> bool:
         return bool(self._holdout_passed.get(bucket, False) and bucket in self._fitted_beta)
 
+    def observation_count(self, bucket: CostBucketKey) -> int:
+        return len(self._observations.get(bucket, ()))
+
     def get_beta(self, bucket: CostBucketKey) -> tuple[float, ...]:
         return self._fitted_beta.get(bucket, self.prior_beta)
 
@@ -351,7 +355,7 @@ class MicrobatchTimingCollector:
         self.warmup_steps = max(0, warmup_steps)
         self.max_pending = max_pending
         self._step_count = 0
-        self._pending: list[tuple[CostBucketKey, tuple[float, ...], Any, Any, bool]] = []
+        self._pending: list[tuple[CostBucketKey, tuple[float, ...], Any, Any, bool, float]] = []
 
     def record_cpu_timing(
         self,
@@ -361,18 +365,22 @@ class MicrobatchTimingCollector:
         duration_ms: float,
         *,
         is_anomalous: bool = False,
-    ) -> None:
+        divisor: float = 1.0,
+    ) -> MicrobatchObservation | None:
         is_warmup = self._step_count < self.warmup_steps
         self._step_count += 1
-        model.record(
-            bucket,
-            MicrobatchObservation(
-                features=features,
-                duration_ms=duration_ms,
-                is_warmup=is_warmup,
-                is_anomalous=is_anomalous,
-            ),
+        scale = float(divisor) if divisor > 0.0 and math.isfinite(divisor) else 1.0
+        scaled_ms = float(duration_ms) / scale
+        obs = MicrobatchObservation(
+            features=features,
+            duration_ms=scaled_ms,
+            is_warmup=is_warmup,
+            is_anomalous=is_anomalous,
         )
+        model.record(bucket, obs)
+        if obs.is_warmup or obs.is_anomalous or not math.isfinite(obs.duration_ms) or obs.duration_ms <= 0.0:
+            return None
+        return obs
 
     def start_cuda_microbatch(
         self,
@@ -380,6 +388,7 @@ class MicrobatchTimingCollector:
         features: tuple[float, ...],
         *,
         is_anomalous: bool = False,
+        divisor: float = 1.0,
     ) -> Any:
         """Record start CUDA event on current stream; returns opaque handle."""
         import torch
@@ -389,33 +398,55 @@ class MicrobatchTimingCollector:
         start_ev = torch.cuda.Event(enable_timing=True)
         end_ev = torch.cuda.Event(enable_timing=True)
         start_ev.record()
-        return (bucket, features, start_ev, end_ev, is_anomalous)
+        scale = float(divisor) if divisor > 0.0 and math.isfinite(divisor) else 1.0
+        return (bucket, features, start_ev, end_ev, is_anomalous, scale)
 
     def end_cuda_microbatch(self, handle: Any) -> None:
         if handle is None:
             return
-        _, _, _, end_ev, _ = handle
+        if len(handle) == 5:
+            bucket, features, start_ev, end_ev, is_anomalous = handle
+            handle = (bucket, features, start_ev, end_ev, is_anomalous, 1.0)
+        else:
+            _, _, _, end_ev, _, _ = handle
         end_ev.record()
         self._pending.append(handle)
         if len(self._pending) > self.max_pending:
             del self._pending[: len(self._pending) - self.max_pending]
 
-    def flush_cuda_events(self, model: MicrobatchRuntimeCostModel) -> int:
-        """Harvest completed CUDA events without stalling active kernels."""
+    def flush_cuda_observations(self, model: MicrobatchRuntimeCostModel) -> list[MicrobatchObservation]:
+        """Harvest completed CUDA events without stalling active kernels.
+
+        Returns the list of newly accepted (non-warmup, non-anomalous)
+        observations recorded into ``model`` during this flush.
+        """
         if not self._pending:
-            return 0
-        harvested = 0
+            return []
+        accepted: list[MicrobatchObservation] = []
         remaining = []
         for item in self._pending:
-            bucket, features, start_ev, end_ev, is_anomalous = item
+            bucket, features, start_ev, end_ev, is_anomalous, divisor = item
             if end_ev.query():
                 elapsed_ms = float(start_ev.elapsed_time(end_ev))
-                self.record_cpu_timing(model, bucket, features, elapsed_ms, is_anomalous=is_anomalous)
-                harvested += 1
+                obs = self.record_cpu_timing(
+                    model,
+                    bucket,
+                    features,
+                    elapsed_ms,
+                    is_anomalous=is_anomalous,
+                    divisor=divisor,
+                )
+                if obs is not None:
+                    accepted.append(obs)
             else:
                 remaining.append(item)
         self._pending = remaining
-        return harvested
+        return accepted
+
+    def flush_cuda_events(self, model: MicrobatchRuntimeCostModel) -> int:
+        """Harvest completed CUDA events and return accepted observation
+        count."""
+        return len(self.flush_cuda_observations(model))
 
 
 @dataclass(frozen=True)
@@ -726,3 +757,10 @@ def validate_runtime_balancing_args(args: Any) -> None:
         raise ValueError(f"--runtime-balance-prior-reg must be >= 0, got {prior_reg}")
     if min_samples < 4:
         raise ValueError(f"--runtime-balance-min-samples must be >= 4, got {min_samples}")
+    if not getattr(args, "use_dynamic_batch_size", False):
+        raise ValueError("--use-runtime-aware-balancing requires --use-dynamic-batch-size")
+    if getattr(args, "fully_async", False) or getattr(args, "hybrid", False):
+        raise ValueError(
+            "--use-runtime-aware-balancing currently supports synchronous Megatron dynamic-batch training only "
+            "(not --fully-async or --hybrid)"
+        )

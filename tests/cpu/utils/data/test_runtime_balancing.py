@@ -293,16 +293,50 @@ class TestRuntimeBalancing(unittest.TestCase):
         collector = MicrobatchTimingCollector(warmup_steps=0, max_pending=2)
         for dur in (10.0, 20.0, 30.0, 40.0, 50.0):
             collector.end_cuda_microbatch(
-                (bucket, (1.0, 1.0, 0.0, 0.0, 0.0, 0.0), _DummyEv(0.0), _DummyEv(dur), False)
+                (bucket, (1.0, 1.0, 0.0, 0.0, 0.0, 0.0), _DummyEv(0.0), _DummyEv(dur), False, 1.0)
             )
-        harvested = collector.flush_cuda_events(cap_model)
-        self.assertEqual(harvested, 2)
+        new_obs = collector.flush_cuda_observations(cap_model)
+        self.assertEqual(len(new_obs), 2)
+        self.assertEqual(cap_model.observation_count(bucket), 2)
         # Only the 2 latest durations (40ms, 50ms) survived eviction.
-        self.assertEqual([o.duration_ms for o in cap_model._observations[bucket]], [40.0, 50.0])
+        self.assertEqual([o.duration_ms for o in new_obs], [40.0, 50.0])
 
-        bad_args = type("Args", (), {"runtime_balance_huber_delta": -1.0})()
+        # Verify per-handle divisor is preserved across steps, warmup does not mutate
+        # existing observations, and max_history saturation still yields new observations.
+        ep_bucket = CostBucketKey(model_type="moe", tp_size=2, cp_size=1, pp_size=2, ep_size=4)
+        sat_model = MicrobatchRuntimeCostModel(min_fit_samples=4, max_history=3)
+        sat_model.record(
+            ep_bucket,
+            MicrobatchObservation(features=(1.0, 1.0, 0.0, 0.0, 0.0, 0.0), duration_ms=20.0),
+        )
+        warm_collector = MicrobatchTimingCollector(warmup_steps=1, max_pending=8)
+        # First event is warmup (must be dropped without rescaling existing 20.0 ms observation).
+        warm_collector.end_cuda_microbatch(
+            (ep_bucket, (1.0, 1.0, 0.0, 0.0, 0.0, 0.0), _DummyEv(0.0), _DummyEv(999.0), False, 4.0)
+        )
+        self.assertEqual(warm_collector.flush_cuda_observations(sat_model), [])
+        self.assertEqual(sat_model.observation_count(ep_bucket), 1)
+        # Events carry their own divisor (100/2=50, 120/4=30, 80/2=40, 100/5=20) even past max_history=3.
+        for raw_ms, div in ((100.0, 2.0), (120.0, 4.0), (80.0, 2.0), (100.0, 5.0)):
+            warm_collector.end_cuda_microbatch(
+                (ep_bucket, (1.0, 1.0, 0.0, 0.0, 0.0, 0.0), _DummyEv(0.0), _DummyEv(raw_ms), False, div)
+            )
+            emitted = warm_collector.flush_cuda_observations(sat_model)
+            self.assertEqual(len(emitted), 1)
+            self.assertAlmostEqual(emitted[0].duration_ms, raw_ms / div, places=6)
+        self.assertEqual(sat_model.observation_count(ep_bucket), 3)
+
+        bad_args = type("Args", (), {"runtime_balance_huber_delta": -1.0, "use_dynamic_batch_size": True})()
         with self.assertRaises(ValueError):
             validate_runtime_balancing_args(bad_args)
+        no_dbs_args = type("Args", (), {"use_dynamic_batch_size": False})()
+        with self.assertRaises(ValueError):
+            validate_runtime_balancing_args(no_dbs_args)
+        async_args = type("Args", (), {"use_dynamic_batch_size": True, "fully_async": True})()
+        with self.assertRaises(ValueError):
+            validate_runtime_balancing_args(async_args)
+        valid_args = type("Args", (), {"use_dynamic_batch_size": True, "fully_async": False, "hybrid": False})()
+        validate_runtime_balancing_args(valid_args)
 
 
 if __name__ == "__main__":

@@ -2214,9 +2214,12 @@ class MegatronTrainRayActor(TrainRayActor):
                 ]
 
         # Create data iterator for actor forward + routing replay + train.
-        if self._runtime_cost_model is not None:
-            rollout_data["_runtime_cost_model"] = self._runtime_cost_model
-            rollout_data["_runtime_cost_bucket"] = self._runtime_cost_bucket
+        runtime_cost_model = getattr(self, "_runtime_cost_model", None)
+        runtime_timing_collector = getattr(self, "_runtime_timing_collector", None)
+        runtime_cost_bucket = getattr(self, "_runtime_cost_bucket", None)
+        if runtime_cost_model is not None:
+            rollout_data["_runtime_cost_model"] = runtime_cost_model
+            rollout_data["_runtime_cost_bucket"] = runtime_cost_bucket
         uses_prepared_sft_window = prepared_data_iterator is not None and prepared_num_microbatches is not None
         if not uses_prepared_sft_window:
             data_iterator, num_microbatches = get_data_iterator(self.args, self.model, rollout_data)
@@ -2355,9 +2358,9 @@ class MegatronTrainRayActor(TrainRayActor):
             runtime_timing_handle = None
             runtime_total_mbs = sum(num_microbatches) if isinstance(num_microbatches, (list, tuple)) else 0
             if (
-                self._runtime_cost_model is not None
-                and self._runtime_timing_collector is not None
-                and self._runtime_cost_bucket is not None
+                runtime_cost_model is not None
+                and runtime_timing_collector is not None
+                and runtime_cost_bucket is not None
                 and runtime_total_mbs > 0
                 and "total_lengths" in rollout_data
             ):
@@ -2370,13 +2373,15 @@ class MegatronTrainRayActor(TrainRayActor):
                     SampleCostSpec(sample_idx=i, seq_len=int(length), vision_patches=int(vision_patches[i]))
                     for i, length in enumerate(total_lengths)
                 ]
-                sum_feats = extract_microbatch_features(step_specs, layer_mix=self._runtime_cost_model.layer_mix)
+                sum_feats = extract_microbatch_features(step_specs, layer_mix=runtime_cost_model.layer_mix)
                 avg_feats = (
                     1.0,
                     *(v / runtime_total_mbs for v in sum_feats[1:]),
                 )
-                runtime_timing_handle = self._runtime_timing_collector.start_cuda_microbatch(
-                    self._runtime_cost_bucket, avg_feats
+                runtime_timing_handle = runtime_timing_collector.start_cuda_microbatch(
+                    runtime_cost_bucket,
+                    avg_feats,
+                    divisor=float(runtime_total_mbs),
                 )
             with timer("actor_train"):
                 try:
@@ -2391,52 +2396,45 @@ class MegatronTrainRayActor(TrainRayActor):
                     )
                     self._resident_sft_params_pending = resident_overlap and rollout_id + 1 < self.args.num_rollout
                 finally:
-                    if runtime_timing_handle is not None and self._runtime_timing_collector is not None:
-                        self._runtime_timing_collector.end_cuda_microbatch(runtime_timing_handle)
+                    if runtime_timing_handle is not None and runtime_timing_collector is not None:
+                        runtime_timing_collector.end_cuda_microbatch(runtime_timing_handle)
                     for iterator in data_iterator:
                         close = getattr(iterator, "close", None)
                         if close is not None:
                             close()
 
             if (
-                self._runtime_cost_model is not None
-                and self._runtime_timing_collector is not None
-                and self._runtime_cost_bucket is not None
+                runtime_cost_model is not None
+                and runtime_timing_collector is not None
+                and runtime_cost_bucket is not None
+                and dist.is_initialized()
             ):
-                prev_hist_len = len(self._runtime_cost_model._observations.get(self._runtime_cost_bucket, ()))
-                harvested = self._runtime_timing_collector.flush_cuda_events(self._runtime_cost_model)
-                local_new_obs = []
-                if harvested > 0:
-                    hist = self._runtime_cost_model._observations.get(self._runtime_cost_bucket, [])
-                    # Scale step elapsed_ms by 1 / runtime_total_mbs so observation stays on per-MB scale.
-                    if runtime_total_mbs > 1:
-                        from relax.utils.data.runtime_balancing import MicrobatchObservation
-
-                        for idx in range(max(0, len(hist) - harvested), len(hist)):
-                            obs = hist[idx]
-                            hist[idx] = MicrobatchObservation(
-                                features=obs.features,
-                                duration_ms=obs.duration_ms / runtime_total_mbs,
-                                is_warmup=obs.is_warmup,
-                                is_anomalous=obs.is_anomalous,
-                            )
-                    local_new_obs = hist[prev_hist_len:]
-                dp_group = mpu.get_data_parallel_group(with_context_parallel=False)
-                dp_size = dist.get_world_size(group=dp_group)
-                dp_rank = dist.get_rank(group=dp_group)
-                gathered_obs: list[Any] = [None] * dp_size
-                dist.all_gather_object(gathered_obs, local_new_obs, group=dp_group)
+                local_new_obs = runtime_timing_collector.flush_cuda_observations(runtime_cost_model)
+                # Report observations only from model-parallel rank 0 of each DP replica
+                # (PP stage 0 has full multimodal input metadata), then synchronize ONE
+                # fitted state across ALL training ranks via the global Gloo group so
+                # TP/PP/CP peers never diverge in packing order.
+                is_mp_lead = (
+                    mpu.get_tensor_model_parallel_rank() == 0
+                    and mpu.get_pipeline_model_parallel_rank() == 0
+                    and mpu.get_context_parallel_rank() == 0
+                )
+                reported_obs = local_new_obs if is_mp_lead else []
+                gloo_group = get_gloo_group()
+                world_size = dist.get_world_size(group=gloo_group)
+                global_rank = dist.get_rank(group=gloo_group)
+                gathered_obs: list[Any] = [None] * world_size
+                dist.all_gather_object(gathered_obs, reported_obs, group=gloo_group)
                 state_box: list[dict[str, Any] | None] = [None]
-                if dp_rank == 0:
+                if global_rank == 0:
                     for peer_rank, peer_obs in enumerate(gathered_obs):
                         if peer_rank != 0 and peer_obs:
-                            self._runtime_cost_model.merge_observations(self._runtime_cost_bucket, peer_obs)
-                    self._runtime_cost_model.fit(self._runtime_cost_bucket)
-                    state_box[0] = self._runtime_cost_model.export_state()
-                src_rank = dist.get_global_rank(dp_group, 0)
-                dist.broadcast_object_list(state_box, src=src_rank, group=dp_group)
-                if dp_rank != 0 and state_box[0] is not None:
-                    self._runtime_cost_model.import_state(state_box[0])
+                            runtime_cost_model.merge_observations(runtime_cost_bucket, peer_obs)
+                    runtime_cost_model.fit(runtime_cost_bucket)
+                    state_box[0] = runtime_cost_model.export_state()
+                dist.broadcast_object_list(state_box, src=0, group=gloo_group)
+                if global_rank != 0 and state_box[0] is not None:
+                    runtime_cost_model.import_state(state_box[0])
 
             self.prof.step(rollout_id=rollout_id)
 

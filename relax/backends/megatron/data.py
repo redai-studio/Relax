@@ -1850,6 +1850,24 @@ def get_data_iterator(
             micro_batch_indices.extend([[idx + start for idx in partition] for partition in partitions])
             dummy_micro_batch_offsets.update(base_offset + offset for offset in local_dummy_offsets)
 
+        if runtime_cost_model is not None and dist.is_initialized():
+            # Guarantee identical microbatch ordering across TP/PP/CP peers of the
+            # same model replica (even when multimodal_train_inputs is absent on PP > 0).
+            if mpu.get_pipeline_model_parallel_world_size() > 1:
+                pp_group = mpu.get_pipeline_model_parallel_group()
+                pp_src = dist.get_global_rank(pp_group, 0)
+                plan_box = [micro_batch_indices, sorted(dummy_micro_batch_offsets)]
+                dist.broadcast_object_list(plan_box, src=pp_src, group=pp_group)
+                micro_batch_indices = plan_box[0]
+                dummy_micro_batch_offsets = set(plan_box[1])
+            tcp_group = mpu.get_tensor_and_context_parallel_group()
+            if dist.get_world_size(group=tcp_group) > 1:
+                tcp_src = dist.get_global_rank(tcp_group, 0)
+                plan_box = [micro_batch_indices, sorted(dummy_micro_batch_offsets)]
+                dist.broadcast_object_list(plan_box, src=tcp_src, group=tcp_group)
+                micro_batch_indices = plan_box[0]
+                dummy_micro_batch_offsets = set(plan_box[1])
+
         if getattr(args, "dynamic_context_parallel", False):
             # Dynamic CP: within each step, order micro-batches by their longest
             # packed sub-sequence, ascending (shortest first).
