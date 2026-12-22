@@ -33,6 +33,7 @@ from relax.agentic.pipeline.reward import RewardDomain
 from relax.agentic.pipeline.runtime import (
     RuntimeDomain,
     RuntimeGroupStream,
+    TaskCpuCleanupFailures,
     agentic_eval_concurrency_from_args,
     finish_before_cancellation,
     load_agentic_compiler_resources,
@@ -72,6 +73,7 @@ _RESIDENT_ENTRY_LOCK = threading.Lock()
 _RESIDENT_ASYNC_LOCK = threading.Lock()
 _RESIDENT_ASYNC_LOOP: asyncio.AbstractEventLoop | None = None
 _RESIDENT_ASYNC_THREAD: threading.Thread | None = None
+_RESIDENT_TASK_CPU_FAILURE: TaskCpuCleanupFailures | None = None
 _METADATA_METRIC_SKIP = {TRACE_KEY, "id", "index", "sample_index", "group_index", "start_rollout_id", "rollout_turns"}
 logger = get_logger(__name__)
 _IDLE_HEARTBEAT_INTERVAL_S = 30.0
@@ -1090,6 +1092,11 @@ class AgenticResidentPipeline:
                 raise outcome
 
 
+def _resident_task_cpu_failure() -> TaskCpuCleanupFailures | None:
+    # Standalone Eval may run on a separate event loop and cannot share asyncio.Event.
+    return _RESIDENT_TASK_CPU_FAILURE if asyncio.get_running_loop() is _RESIDENT_ASYNC_LOOP else None
+
+
 async def _init_agentic_resident_pipeline_async(
     args: Namespace,
     data_source: Any,
@@ -1119,7 +1126,12 @@ async def _init_agentic_resident_pipeline_async(
         reward_domain = RewardDomain(args, "train", group_filter)
         transfer_domain = TransferDomain(args=args)
         concurrency = args.agentic_concurrency
-        runtime_domain = await RuntimeDomain.connect(args, "train", concurrency)
+        runtime_domain = await RuntimeDomain.connect(
+            args,
+            "train",
+            concurrency,
+            task_cpu_failure=_resident_task_cpu_failure(),
+        )
         prepare_domain = PrepareDomain(
             "train",
             data_source,
@@ -1255,7 +1267,7 @@ def _run_on_resident_async_loop(coro):
     alive between calls instead of recreating it with asyncio.run().
     """
 
-    global _RESIDENT_ASYNC_LOOP, _RESIDENT_ASYNC_THREAD
+    global _RESIDENT_ASYNC_LOOP, _RESIDENT_ASYNC_THREAD, _RESIDENT_TASK_CPU_FAILURE
     with _RESIDENT_ASYNC_LOCK:
         loop = _RESIDENT_ASYNC_LOOP
         if loop is None or loop.is_closed():
@@ -1272,6 +1284,7 @@ def _run_on_resident_async_loop(coro):
             )
             thread.start()
             _RESIDENT_ASYNC_LOOP = loop
+            _RESIDENT_TASK_CPU_FAILURE = TaskCpuCleanupFailures()
             _RESIDENT_ASYNC_THREAD = thread
         elif threading.current_thread() is _RESIDENT_ASYNC_THREAD:
             raise RuntimeError("Agentic resident loop cannot synchronously wait on itself.")
@@ -1281,11 +1294,12 @@ def _run_on_resident_async_loop(coro):
 
 
 def _shutdown_resident_async_loop() -> None:
-    global _RESIDENT_ASYNC_LOOP, _RESIDENT_ASYNC_THREAD
+    global _RESIDENT_ASYNC_LOOP, _RESIDENT_ASYNC_THREAD, _RESIDENT_TASK_CPU_FAILURE
     with _RESIDENT_ASYNC_LOCK:
         loop = _RESIDENT_ASYNC_LOOP
         thread = _RESIDENT_ASYNC_THREAD
         _RESIDENT_ASYNC_LOOP = None
+        _RESIDENT_TASK_CPU_FAILURE = None
         _RESIDENT_ASYNC_THREAD = None
     if loop is None:
         return
@@ -1525,7 +1539,12 @@ async def _eval_rollout(
             grouped_samples.setdefault(cast(int, sample.group_index), []).append(sample)
         eval_group_size = dataset_cfg.n_samples_per_eval_prompt
         eval_concurrency = _agentic_eval_runtime_concurrency(args, eval_group_size)
-        runtime_domain = await RuntimeDomain.connect(args, "eval", eval_concurrency)
+        runtime_domain = await RuntimeDomain.connect(
+            args,
+            "eval",
+            eval_concurrency,
+            task_cpu_failure=_resident_task_cpu_failure(),
+        )
         try:
             scored_groups = await _eval_groups(
                 eval_id=rollout_id,

@@ -387,6 +387,7 @@ class SessionInput:
     rollout_mode: str
     group_id: str
     input_payload: dict[str, Any] = field(default_factory=dict)
+    task_cpu_pool: str | None = None
 
     def to_agent_payload(self) -> dict[str, Any]:
         return copy.deepcopy(self.input_payload)
@@ -409,6 +410,7 @@ class ManagedAgentProcess:
         self._launcher = launcher
         self._spec = spec
         self._session_id = session_input.session_id
+        self._task_cpu_pool = session_input.task_cpu_pool
         self._group_id = session_input.group_id
         self._rollout_mode = session_input.rollout_mode
         self._remaining_timeout = spec.timeout_s
@@ -588,6 +590,8 @@ class ManagedAgentProcess:
                     "resource_release_v1" if self._require_resource_release else "default"
                 ),
             }
+            if self._task_cpu_pool is not None:
+                env["RELAX_TASK_CPU_POOL"] = self._task_cpu_pool
             self._startup_ready_path = session_path / "startup-phase.json"
             env.update(
                 RELAX_AGENT_STARTUP_READY_PATH=str(self._startup_ready_path),
