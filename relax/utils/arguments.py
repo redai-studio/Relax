@@ -1727,8 +1727,9 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 action="store_true",
                 default=False,
                 help=(
-                    "Enable runtime-aware local dynamic-microbatch packing (non-negative Huber regression "
-                    "with FLOPs prior) in synchronous Megatron training, with automatic fallback to KK/first-fit."
+                    "Enable runtime-aware microbatch packing and cross-DP TransferQueue balancing "
+                    "(non-negative Huber regression with FLOPs prior) on megatron and fsdp_turbo backends, "
+                    "with automatic fallback to KK/first-fit."
                 ),
             )
             parser.add_argument(

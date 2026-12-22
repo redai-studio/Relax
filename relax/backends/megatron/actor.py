@@ -589,9 +589,9 @@ class MegatronTrainRayActor(TrainRayActor):
         self._runtime_cost_bucket = None
         if role == "actor" and getattr(args, "use_runtime_aware_balancing", False):
             from relax.utils.data.runtime_balancing import (
-                CostBucketKey,
                 MicrobatchRuntimeCostModel,
                 MicrobatchTimingCollector,
+                build_runtime_cost_bucket,
             )
 
             self._runtime_cost_model = MicrobatchRuntimeCostModel(
@@ -600,13 +600,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 min_fit_samples=int(getattr(args, "runtime_balance_min_samples", 16)),
             )
             self._runtime_timing_collector = MicrobatchTimingCollector()
-            self._runtime_cost_bucket = CostBucketKey(
-                model_type=str(getattr(args, "hf_checkpoint", "default") or "default"),
-                tp_size=int(getattr(args, "tensor_model_parallel_size", 1) or 1),
-                cp_size=int(getattr(args, "context_parallel_size", 1) or 1),
-                pp_size=int(getattr(args, "pipeline_model_parallel_size", 1) or 1),
-                ep_size=int(getattr(args, "expert_model_parallel_size", 1) or 1),
-            )
+            self._runtime_cost_bucket = build_runtime_cost_bucket(args, backend="megatron")
 
         if is_lora_enabled(args) and dist.get_rank() == 0:
             self._log_lora_checkpoint_state()
@@ -2383,6 +2377,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     avg_feats,
                     divisor=float(runtime_total_mbs),
                 )
+            train_completed = False
             with timer("actor_train"):
                 try:
                     train(
@@ -2394,9 +2389,10 @@ class MegatronTrainRayActor(TrainRayActor):
                         num_microbatches,
                         consumed_weight_version=self._consumed_weight_version(),
                     )
+                    train_completed = True
                     self._resident_sft_params_pending = resident_overlap and rollout_id + 1 < self.args.num_rollout
                 finally:
-                    if runtime_timing_handle is not None and runtime_timing_collector is not None:
+                    if train_completed and runtime_timing_handle is not None and runtime_timing_collector is not None:
                         runtime_timing_collector.end_cuda_microbatch(runtime_timing_handle)
                     for iterator in data_iterator:
                         close = getattr(iterator, "close", None)
@@ -2692,6 +2688,7 @@ class MegatronTrainRayActor(TrainRayActor):
             dp_rank=dp_rank,
             dp_size=dp_size,
             task_name=task_name,
+            cost_weights_fn=self._runtime_cost_weights,
         )
         if routing_replay:
             region = replay_data_manager.region(f"train_{rollout_id}")
@@ -3647,6 +3644,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     window_quota=plan.mini_global_samples,
                     rollout_mini_index=mini_idx,
                     start_batch_index=mini_idx * batch_index_stride,
+                    cost_weights_fn=self._runtime_cost_weights,
                 )
                 for mini_idx in range(plan.num_rollout_minis)
             ]
@@ -3674,6 +3672,8 @@ class MegatronTrainRayActor(TrainRayActor):
             "dp_size": dp_size,
             "task_name": task_name,
         }
+        if (cost_weights := self._runtime_cost_weights()) is not None:
+            sampling_config["cost_weights"] = cost_weights
 
         mbs: List[tuple] = []
         batch_index = 0
@@ -3767,6 +3767,8 @@ class MegatronTrainRayActor(TrainRayActor):
             "dp_rank": mpu.get_data_parallel_rank(with_context_parallel=False),
             "task_name": task_name,
         }
+        if (cost_weights := self._runtime_cost_weights()) is not None:
+            sampling_config["cost_weights"] = cost_weights
         cancel_event = Event()
         self._sft_train_prefetch_cancel = cancel_event
         self._sft_train_prefetch_rollout_id = next_rollout_id
@@ -3868,6 +3870,14 @@ class MegatronTrainRayActor(TrainRayActor):
         if image_prefetch is not None:
             image_prefetch.close()
 
+    def _runtime_cost_weights(self) -> list[float] | None:
+        model = getattr(self, "_runtime_cost_model", None)
+        bucket = getattr(self, "_runtime_cost_bucket", None)
+        if model is None or bucket is None:
+            return None
+        weights = model.export_cost_weights(bucket)
+        return list(weights) if weights is not None else None
+
     def _get_data_from_transfer_queue(
         self,
         task_name,
@@ -3883,7 +3893,7 @@ class MegatronTrainRayActor(TrainRayActor):
         # Both first pp stage and the last pp stage will recieve the data.
         if partition_id is None:
             partition_id = sft_partition_id(self.args, rollout_id)
-        sampling_config = {
+        sampling_config: dict[str, Any] = {
             # CP partners share one logical DP slot: they must present the same
             # dp_rank to the TQ sampler so its (partition_id, task_name, dp_rank,
             # batch_index) cache deduplicates their fetches. Otherwise CP=2 turns
@@ -3892,6 +3902,8 @@ class MegatronTrainRayActor(TrainRayActor):
             "dp_rank": mpu.get_data_parallel_rank(with_context_parallel=False),
             "task_name": task_name,
         }
+        if (cost_weights := self._runtime_cost_weights()) is not None:
+            sampling_config["cost_weights"] = cost_weights
         # Skip the PP broadcast when PP world size is 1: it's a self-broadcast
         # but still pays the full pickle cost on every TP rank-0 fetcher
         # (multimodal pixel_values can be hundreds of MB → seconds per call).

@@ -1572,6 +1572,7 @@ class StreamingTQIterator:
         max_empty_sleep: float = 2.0,
         max_stream_stall_s: float = 3600.0,
         per_round_dummy: bool = False,
+        cost_weights_fn: Optional[Callable[[], Any]] = None,
     ) -> None:
         if window_quota is not None and window_quota <= 0:
             raise ValueError(f"window_quota must be positive when set, got {window_quota}")
@@ -1591,6 +1592,7 @@ class StreamingTQIterator:
         # by call order). The forward-only path keeps this False and uses the
         # legacy end-phase dummy-pad (a dummy there would corrupt put-back data).
         self.per_round_dummy = per_round_dummy
+        self._cost_weights_fn = cost_weights_fn
         self.dp_rank = dp_rank
         self.dp_size = dp_size
         self.task_name = task_name
@@ -1645,7 +1647,7 @@ class StreamingTQIterator:
             self._prefetch_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stream-tq-prefetch")
 
     def _sampling_config(self, batch_index: int) -> Dict[str, Any]:
-        return {
+        config: Dict[str, Any] = {
             "dp_rank": self.dp_rank,
             "dp_size": self.dp_size,
             "task_name": self.task_name,
@@ -1658,6 +1660,11 @@ class StreamingTQIterator:
             # all DPs; None on the fwd/logprob path → no cap.
             "window_quota": self.window_quota,
         }
+        if self._cost_weights_fn is not None:
+            weights = self._cost_weights_fn()
+            if weights is not None:
+                config["cost_weights"] = list(weights)
+        return config
 
     @staticmethod
     def _num_samples(data: Dict[str, Any]) -> int:

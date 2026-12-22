@@ -310,21 +310,10 @@ def _split_to_count(
 
 
 def _extract_sample_vision_patches(rollout_data: dict[str, Any], num_samples: int) -> list[int]:
-    """Best-effort per-sample visual patch count extraction via shared grid
-    helper."""
-    mm_inputs = rollout_data.get("multimodal_train_inputs")
-    if not isinstance(mm_inputs, Sequence) or len(mm_inputs) != num_samples:
-        return [0] * num_samples
-    from relax.utils.utils import _extract_image_grids
+    """Best-effort per-sample visual patch count extraction via shared helper."""
+    from relax.utils.data.runtime_balancing import extract_sample_vision_patches
 
-    counts: list[int] = []
-    for entry in mm_inputs:
-        if entry is None:
-            counts.append(0)
-            continue
-        grids = _extract_image_grids(entry)
-        counts.append(sum(t * h * w for t, h, w in grids))
-    return counts
+    return extract_sample_vision_patches(rollout_data, num_samples)
 
 
 def plan_step_runtime_balanced_dp(

@@ -405,12 +405,18 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
 
 
 def build_rollout_custom_meta(rollout_batch: Any) -> list[dict[str, int]]:
-    return [
-        {"total_lengths": int(total_length), "sample_index": int(sample_index)}
-        for total_length, sample_index in zip(
-            rollout_batch["total_lengths"], rollout_batch["sample_indices"], strict=True
-        )
-    ]
+    total_lengths = rollout_batch["total_lengths"]
+    sample_indices = rollout_batch["sample_indices"]
+    from relax.utils.data.runtime_balancing import extract_sample_vision_patches
+
+    vision_patches = extract_sample_vision_patches(rollout_batch, len(total_lengths))
+    meta_list: list[dict[str, int]] = []
+    for total_length, sample_index, vp in zip(total_lengths, sample_indices, vision_patches, strict=True):
+        entry = {"total_lengths": int(total_length), "sample_index": int(sample_index)}
+        if vp > 0:
+            entry["vision_patches"] = int(vp)
+        meta_list.append(entry)
+    return meta_list
 
 
 def post_process_rewards(args: Any, samples: list[Sample] | list[list[Sample]]):

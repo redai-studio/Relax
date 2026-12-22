@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -13,6 +14,7 @@ except ImportError as e:
         "Use a Relax training image with the pinned TransferQueue revision."
     ) from e
 
+from relax.utils.data.runtime_balancing import compute_sample_runtime_weight
 from relax.utils.data.seqlen_balancing import get_seqlen_balanced_partitions
 
 
@@ -129,14 +131,19 @@ class IdentityWindowSampler(StreamingTokenBudgetSampler):
                 **kwargs,
             )
 
-        result = super().sample(
-            ready_indexes,
-            batch_size,
-            *args,
-            task_name=task_name,
-            partition_id=partition_id,
-            **kwargs,
-        )
+        prev_cost_weights = getattr(self, "_active_cost_weights", None)
+        self._active_cost_weights = kwargs.get("cost_weights")
+        try:
+            result = super().sample(
+                ready_indexes,
+                batch_size,
+                *args,
+                task_name=task_name,
+                partition_id=partition_id,
+                **kwargs,
+            )
+        finally:
+            self._active_cost_weights = prev_cost_weights
         dp_rank = kwargs.get("dp_rank")
         batch_index = kwargs.get("batch_index")
         if dp_rank is not None and batch_index is not None:
@@ -212,8 +219,15 @@ class IdentityWindowSampler(StreamingTokenBudgetSampler):
         window.admission_closed = True
 
         selected_rows = [index for identity in selected_identities for index in rows_by_identity[identity]]
-        lengths = {index: int(custom_meta[index]["total_lengths"]) for index in selected_rows}
-        rank_rows = _BalancedRowPlacement.place(selected_rows, lengths, self.dp_size)
+        cost_weights = kwargs.get("cost_weights")
+        if cost_weights is None:
+            weights = {index: int(custom_meta[index]["total_lengths"]) for index in selected_rows}
+        else:
+            weights = {
+                index: compute_sample_runtime_weight(custom_meta[index], cost_weights=cost_weights)
+                for index in selected_rows
+            }
+        rank_rows = _BalancedRowPlacement.place(selected_rows, weights, self.dp_size)
 
         for rank, rows in enumerate(rank_rows):
             self._cache_result(partition_id, task_name, rank, batch_index, (rows, rows.copy()))
@@ -239,6 +253,7 @@ class IdentityWindowSampler(StreamingTokenBudgetSampler):
         production_done: bool = False,
         window_id: int | None = None,
         window_quota: int | None = None,
+        cost_weights: Sequence[float] | None = None,
     ) -> None:
         del allow_underfill
         if all(self._cached_result(partition_id, task_name, rank, batch_index) is not None for rank in range(dp_size)):
@@ -299,9 +314,20 @@ class IdentityWindowSampler(StreamingTokenBudgetSampler):
                 identity_offset += len(selected_identities)
                 new_lengths = {index: int(custom_meta[index]["total_lengths"]) for index in selected_rows}
                 resolved_lengths.update(new_lengths)
+                effective_cost_weights = (
+                    cost_weights if cost_weights is not None else getattr(self, "_active_cost_weights", None)
+                )
+                placement_weights = (
+                    new_lengths
+                    if effective_cost_weights is None
+                    else {
+                        index: compute_sample_runtime_weight(custom_meta[index], cost_weights=effective_cost_weights)
+                        for index in selected_rows
+                    }
+                )
                 _StreamingRowPlacement.place(
                     selected_rows,
-                    new_lengths,
+                    placement_weights,
                     buckets,
                     dp_size,
                     [

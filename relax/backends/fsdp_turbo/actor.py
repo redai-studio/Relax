@@ -209,6 +209,41 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             raise ValueError("global_batch_size must be divisible by the Turbo data group size")
         self._build_same_data_group()
 
+        self._runtime_cost_model = None
+        self._runtime_timing_collector = None
+        self._runtime_cost_bucket = None
+        if getattr(args, "use_runtime_aware_balancing", False):
+            from relax.utils.data.runtime_balancing import (
+                MicrobatchRuntimeCostModel,
+                MicrobatchTimingCollector,
+                build_runtime_cost_bucket,
+            )
+
+            cp_size = (
+                int(self.parallel_state.get_group_size("cp"))
+                if hasattr(self.parallel_state, "has_group") and self.parallel_state.has_group("cp")
+                else int(getattr(args, "context_parallel_size", 1) or 1)
+            )
+            ep_size = (
+                int(self.parallel_state.get_group_size("ep"))
+                if hasattr(self.parallel_state, "has_group") and self.parallel_state.has_group("ep")
+                else int(getattr(args, "expert_model_parallel_size", 1) or 1)
+            )
+            self._runtime_cost_model = MicrobatchRuntimeCostModel(
+                huber_delta=float(getattr(args, "runtime_balance_huber_delta", 5.0)),
+                prior_reg=float(getattr(args, "runtime_balance_prior_reg", 0.1)),
+                min_fit_samples=int(getattr(args, "runtime_balance_min_samples", 16)),
+            )
+            self._runtime_timing_collector = MicrobatchTimingCollector()
+            self._runtime_cost_bucket = build_runtime_cost_bucket(
+                args,
+                backend="fsdp_turbo",
+                tp_size=self._tp_size,
+                pp_size=1,
+                cp_size=cp_size,
+                ep_size=ep_size,
+            )
+
         self.weight_updater = FSDPTurboUpdateWeight(args, self.turbo)
 
         from relax.utils.training.flops_counter import FlopsCounter
@@ -359,6 +394,14 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=get_gloo_group() if all_data else self._same_data_group)
         return bool(flag.item())
 
+    def _runtime_cost_weights(self) -> list[float] | None:
+        model = getattr(self, "_runtime_cost_model", None)
+        bucket = getattr(self, "_runtime_cost_bucket", None)
+        if model is None or bucket is None:
+            return None
+        weights = model.export_cost_weights(bucket)
+        return list(weights) if weights is not None else None
+
     def _fetch_batch_with_agreement(
         self,
         task_name: str,
@@ -376,7 +419,9 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         """
         from .data_parallel import fetch_with_agreement
 
-        sampling_config = {"dp_rank": self._dp_rank, "task_name": task_name}
+        sampling_config: dict[str, Any] = {"dp_rank": self._dp_rank, "task_name": task_name}
+        if (cost_weights := self._runtime_cost_weights()) is not None:
+            sampling_config["cost_weights"] = cost_weights
         agreement_group = get_gloo_group() if all_data else self._same_data_group
 
         def fetch() -> dict | None:
@@ -476,11 +521,61 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         rollout_data = _concat_rollout_batches(fetched) if len(fetched) > 1 else fetched[0]
         self._train_actor(rollout_id, rollout_data)
 
-    def _aligned_microbatches(self, lengths: list[int], max_tokens: int | None) -> list[list[int]]:
+    def _aligned_microbatches(
+        self, lengths: list[int], max_tokens: int | None, rollout_data: dict | None = None
+    ) -> list[list[int]]:
         from .data_parallel import align_microbatches
 
         micro_batch_size = self.args.micro_batch_size if is_sft_mode(self.args) or not max_tokens else None
-        microbatches = build_microbatches(lengths, max_tokens, micro_batch_size)
+        microbatches: list[list[int]] | None = None
+        runtime_cost_model = getattr(self, "_runtime_cost_model", None)
+        runtime_cost_bucket = getattr(self, "_runtime_cost_bucket", None)
+        if (
+            runtime_cost_model is not None
+            and runtime_cost_bucket is not None
+            and micro_batch_size is None
+            and max_tokens
+            and not getattr(self, "_has_trainable_visual", False)
+            and runtime_cost_model.is_bucket_ready(runtime_cost_bucket)
+        ):
+            from relax.utils.data.runtime_balancing import (
+                SampleCostSpec,
+                extract_sample_vision_patches,
+                pack_padded_runtime_balanced_microbatches,
+            )
+
+            vision_patches = (
+                extract_sample_vision_patches(rollout_data, len(lengths))
+                if rollout_data is not None
+                else [0] * len(lengths)
+            )
+            specs = [
+                SampleCostSpec(sample_idx=i, seq_len=int(length), vision_patches=int(vision_patches[i]))
+                for i, length in enumerate(lengths)
+            ]
+            try:
+                microbatches = pack_padded_runtime_balanced_microbatches(
+                    specs,
+                    max_tokens_per_gpu=int(max_tokens),
+                    cost_model=runtime_cost_model,
+                    bucket=runtime_cost_bucket,
+                )
+            except (ValueError, RuntimeError):
+                microbatches = None
+
+        if microbatches is None:
+            microbatches = build_microbatches(lengths, max_tokens, micro_batch_size)
+        same_data_group = getattr(self, "_same_data_group", None)
+        same_data_ranks = getattr(self, "_same_data_ranks", None)
+        if (
+            runtime_cost_model is not None
+            and same_data_group is not None
+            and same_data_ranks
+            and len(same_data_ranks) > 1
+        ):
+            plan_box = [microbatches]
+            dist.broadcast_object_list(plan_box, src=same_data_ranks[0], group=same_data_group)
+            microbatches = plan_box[0]
         counts = [None] * dist.get_world_size()
         dist.all_gather_object(counts, (len(microbatches), len(lengths)), group=get_gloo_group())
         return align_microbatches(microbatches, counts)
@@ -528,7 +623,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
 
         device = make_current_torch_device()
         max_tokens = self.args.max_tokens_per_gpu
-        microbatches = self._aligned_microbatches(rollout_data["total_lengths"], max_tokens)
+        microbatches = self._aligned_microbatches(rollout_data["total_lengths"], max_tokens, rollout_data=rollout_data)
         # Token counts for the perf logger (perf/actor_train_tokens, tok_per_s).
         Timer().seq_lens = [int(length) for length in rollout_data["total_lengths"]]
 
@@ -543,18 +638,90 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             if has_images:
                 raise ValueError("fsdp_turbo image GRPO is not supported")
         skip_optimizer_step = False
-        if is_sft_mode(self.args):
-            metrics, skip_optimizer_step = self._train_sft(
-                rollout_id, rollout_data, microbatches, device, mean_step_samples
+        runtime_cost_model = getattr(self, "_runtime_cost_model", None)
+        runtime_timing_collector = getattr(self, "_runtime_timing_collector", None)
+        runtime_cost_bucket = getattr(self, "_runtime_cost_bucket", None)
+        runtime_timing_handle = None
+        if (
+            runtime_cost_model is not None
+            and runtime_timing_collector is not None
+            and runtime_cost_bucket is not None
+            and microbatches
+        ):
+            from relax.utils.data.runtime_balancing import (
+                SampleCostSpec,
+                extract_microbatch_features,
+                extract_sample_vision_patches,
             )
-        else:
-            mean_tokens = self._mean_data_count(sum(float(mask.sum()) for mask in rollout_data["loss_masks"]), device)
-            skip_optimizer_step = mean_tokens <= 0
-            metrics = (
-                {}
-                if skip_optimizer_step
-                else self._train_rl(rollout_id, rollout_data, microbatches, device, mean_step_samples)
+
+            total_lengths = rollout_data["total_lengths"]
+            vision_patches = extract_sample_vision_patches(rollout_data, len(total_lengths))
+            total_pad = sum(
+                len(mb) * max(int(total_lengths[i]) for i in mb) - sum(int(total_lengths[i]) for i in mb)
+                for mb in microbatches
+                if mb
             )
+            step_specs = [
+                SampleCostSpec(sample_idx=i, seq_len=int(length), vision_patches=int(vision_patches[i]))
+                for i, length in enumerate(total_lengths)
+            ]
+            sum_feats = extract_microbatch_features(
+                step_specs, layer_mix=runtime_cost_model.layer_mix, extra_padding_tokens=total_pad
+            )
+            n_mbs = float(len(microbatches))
+            avg_feats = (1.0, *(v / n_mbs for v in sum_feats[1:]))
+            runtime_timing_handle = runtime_timing_collector.start_cuda_microbatch(
+                runtime_cost_bucket,
+                avg_feats,
+                divisor=n_mbs,
+            )
+        train_completed = False
+        try:
+            if is_sft_mode(self.args):
+                metrics, skip_optimizer_step = self._train_sft(
+                    rollout_id, rollout_data, microbatches, device, mean_step_samples
+                )
+            else:
+                mean_tokens = self._mean_data_count(
+                    sum(float(mask.sum()) for mask in rollout_data["loss_masks"]), device
+                )
+                skip_optimizer_step = mean_tokens <= 0
+                metrics = (
+                    {}
+                    if skip_optimizer_step
+                    else self._train_rl(rollout_id, rollout_data, microbatches, device, mean_step_samples)
+                )
+            train_completed = not skip_optimizer_step
+        finally:
+            if train_completed and runtime_timing_handle is not None and runtime_timing_collector is not None:
+                runtime_timing_collector.end_cuda_microbatch(runtime_timing_handle)
+
+        if (
+            runtime_cost_model is not None
+            and runtime_timing_collector is not None
+            and runtime_cost_bucket is not None
+            and not skip_optimizer_step
+            and dist.is_initialized()
+        ):
+            local_new_obs = runtime_timing_collector.flush_cuda_observations(runtime_cost_model)
+            same_data_ranks = getattr(self, "_same_data_ranks", None)
+            is_slot_lead = not same_data_ranks or dist.get_rank() == same_data_ranks[0]
+            reported_obs = local_new_obs if is_slot_lead else []
+            gloo_group = get_gloo_group()
+            world_size = dist.get_world_size(group=gloo_group)
+            global_rank = dist.get_rank(group=gloo_group)
+            gathered_obs: list[Any] = [None] * world_size
+            dist.all_gather_object(gathered_obs, reported_obs, group=gloo_group)
+            state_box: list[dict[str, Any] | None] = [None]
+            if global_rank == 0:
+                for peer_rank, peer_obs in enumerate(gathered_obs):
+                    if peer_rank != 0 and peer_obs:
+                        runtime_cost_model.merge_observations(runtime_cost_bucket, peer_obs)
+                runtime_cost_model.fit(runtime_cost_bucket)
+                state_box[0] = runtime_cost_model.export_state()
+            dist.broadcast_object_list(state_box, src=0, group=gloo_group)
+            if global_rank != 0 and state_box[0] is not None:
+                runtime_cost_model.import_state(state_box[0])
 
         if skip_optimizer_step:
             # Clear stale gradients and leave optimizer and LR state untouched.

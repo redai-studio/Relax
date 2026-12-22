@@ -30,6 +30,7 @@ class CostBucketKey:
 
     model_type: str = "default"
     hardware: str = "default"
+    backend: str = "megatron"
     tp_size: int = 1
     pp_size: int = 1
     cp_size: int = 1
@@ -310,6 +311,13 @@ class MicrobatchRuntimeCostModel:
 
     def is_bucket_ready(self, bucket: CostBucketKey) -> bool:
         return bool(self._holdout_passed.get(bucket, False) and bucket in self._fitted_beta)
+
+    def export_cost_weights(self, bucket: CostBucketKey) -> tuple[float, ...] | None:
+        """Return validated 6-element cost weights for cross-DP TransferQueue
+        samplers, or ``None`` while cold-starting / falling back."""
+        if not self.is_bucket_ready(bucket):
+            return None
+        return self._fitted_beta[bucket]
 
     def observation_count(self, bucket: CostBucketKey) -> int:
         return len(self._observations.get(bucket, ()))
@@ -746,6 +754,181 @@ def pack_local_runtime_balanced_microbatches(
     return [[s.sample_idx for s in p] for p in packs], dummy_offsets
 
 
+def pack_padded_runtime_balanced_microbatches(
+    samples: Sequence[SampleCostSpec],
+    *,
+    max_tokens_per_gpu: int,
+    cost_model: MicrobatchRuntimeCostModel,
+    bucket: CostBucketKey = CostBucketKey(),
+) -> list[list[int]]:
+    """Pack samples for padded-tensor backends (e.g. ``fsdp_turbo``) under
+    ``len(mb) * max(seq_len) <= max_tokens_per_gpu``.
+
+    Groups similar sequence lengths while minimizing marginal predicted
+    microbatch runtime (accounting for padding waste and visual patches).
+    Single over-budget samples stay in their own 1-sample microbatch.
+    """
+    if not samples:
+        return []
+    if max_tokens_per_gpu <= 0:
+        raise ValueError(f"max_tokens_per_gpu must be positive, got {max_tokens_per_gpu}")
+
+    ordered = sorted(
+        samples,
+        key=lambda s: (
+            s.seq_len,
+            cost_model.predict_sample_marginal_ms(s, bucket=bucket),
+            -s.sample_idx,
+        ),
+        reverse=True,
+    )
+    bins: list[list[SampleCostSpec]] = []
+    bin_max_lens: list[int] = []
+    bin_sum_lens: list[int] = []
+    bin_costs: list[float] = []
+
+    for spec in ordered:
+        best_bin = -1
+        best_score: tuple[float, float] | None = None
+        for idx, cur_bin in enumerate(bins):
+            new_max = max(bin_max_lens[idx], spec.seq_len)
+            new_count = len(cur_bin) + 1
+            if new_count * new_max > max_tokens_per_gpu:
+                continue
+            new_sum = bin_sum_lens[idx] + spec.seq_len
+            new_pad = new_count * new_max - new_sum
+            new_cost = cost_model.predict_microbatch_ms([*cur_bin, spec], bucket=bucket, extra_padding_tokens=new_pad)
+            delta_cost = new_cost - bin_costs[idx]
+            score = (delta_cost, new_cost)
+            if best_score is None or score < best_score:
+                best_score = score
+                best_bin = idx
+
+        if best_bin >= 0:
+            bins[best_bin].append(spec)
+            bin_max_lens[best_bin] = max(bin_max_lens[best_bin], spec.seq_len)
+            bin_sum_lens[best_bin] += spec.seq_len
+            new_pad = len(bins[best_bin]) * bin_max_lens[best_bin] - bin_sum_lens[best_bin]
+            bin_costs[best_bin] = cost_model.predict_microbatch_ms(
+                bins[best_bin], bucket=bucket, extra_padding_tokens=new_pad
+            )
+        else:
+            bins.append([spec])
+            bin_max_lens.append(spec.seq_len)
+            bin_sum_lens.append(spec.seq_len)
+            bin_costs.append(cost_model.predict_microbatch_ms([spec], bucket=bucket, extra_padding_tokens=0))
+
+    return [[s.sample_idx for s in cur_bin] for cur_bin in bins]
+
+
+def compute_sample_runtime_weight(
+    meta: dict[str, Any] | None,
+    *,
+    cost_weights: Sequence[float] | None = None,
+    default_length: int = 1,
+    scale_factor: int = 1000,
+) -> int:
+    """Compute a positive integer cross-DP balancing weight for one sample.
+
+    Delegates to ``transfer_queue.sampler.runtime_cost.compute_sample_runtime_weight``
+    when the upstream TransferQueue support is installed, and otherwise uses
+    the identical pure-Python formula so Relax remains compatible with older
+    pinned TransferQueue revisions.
+    """
+    try:
+        from transfer_queue.sampler.runtime_cost import (
+            compute_sample_runtime_weight as _tq_compute_sample_runtime_weight,
+        )
+    except ImportError:
+        _tq_compute_sample_runtime_weight = None
+
+    if _tq_compute_sample_runtime_weight is not None:
+        return _tq_compute_sample_runtime_weight(
+            meta,
+            cost_weights=cost_weights,
+            default_length=default_length,
+            scale_factor=scale_factor,
+        )
+
+    info = meta if isinstance(meta, dict) else {}
+    raw_cost = info.get("runtime_cost")
+    if raw_cost is not None:
+        cost_val = float(raw_cost)
+        if math.isfinite(cost_val) and cost_val > 0.0:
+            return max(1, int(round(cost_val * scale_factor)))
+
+    total_len = int(info.get("total_lengths", default_length))
+    if cost_weights is None:
+        return max(1, total_len)
+
+    weights = tuple(float(w) for w in cost_weights)
+    if len(weights) != len(FEATURE_SCALES):
+        raise ValueError(f"cost_weights must have length {len(FEATURE_SCALES)}, got {len(weights)}")
+    if any(not math.isfinite(w) or w < 0.0 for w in weights):
+        raise ValueError("cost_weights entries must be finite and non-negative")
+
+    dense_frac = float(info.get("dense_attn_fraction", 1.0))
+    sparse_frac = float(info.get("sparse_attn_fraction", 0.0))
+    sparse_budget = int(info.get("sparse_budget", 0) or 0)
+    vision_patches = int(info.get("vision_patches", 0) or 0)
+    padding_tokens = int(info.get("padding_tokens", 0) or 0)
+
+    raw_features = (
+        1.0,
+        float(total_len),
+        float(total_len * total_len) * max(0.0, dense_frac),
+        float(total_len * sparse_budget) * max(0.0, sparse_frac),
+        float(vision_patches),
+        float(padding_tokens),
+    )
+    scaled_features = (val / scale for val, scale in zip(raw_features, FEATURE_SCALES, strict=True))
+    predicted_ms = math.fsum(f * w for f, w in zip(scaled_features, weights, strict=True))
+    if not math.isfinite(predicted_ms) or predicted_ms <= 0.0:
+        return max(1, total_len)
+    return max(1, int(round(predicted_ms * scale_factor)))
+
+
+def extract_sample_vision_patches(rollout_data: Any, num_samples: int) -> list[int]:
+    """Best-effort per-sample visual patch count extraction via shared grid
+    helper (works for both dict and TensorDict payloads across backends)."""
+    mm_inputs = rollout_data.get("multimodal_train_inputs", None) if hasattr(rollout_data, "get") else None
+    if not isinstance(mm_inputs, Sequence) or len(mm_inputs) != num_samples:
+        return [0] * num_samples
+    from relax.utils.utils import _extract_image_grids
+
+    counts: list[int] = []
+    for entry in mm_inputs:
+        if entry is None:
+            counts.append(0)
+            continue
+        grids = _extract_image_grids(entry)
+        counts.append(sum(t * h * w for t, h, w in grids))
+    return counts
+
+
+def build_runtime_cost_bucket(
+    args: Any,
+    *,
+    backend: str | None = None,
+    tp_size: int | None = None,
+    pp_size: int | None = None,
+    cp_size: int | None = None,
+    ep_size: int | None = None,
+    phase: str = "train",
+) -> CostBucketKey:
+    """Build a consistent :class:`CostBucketKey` across training backends."""
+    resolved_backend = str(backend or getattr(args, "train_backend", "megatron") or "megatron")
+    return CostBucketKey(
+        model_type=str(getattr(args, "hf_checkpoint", "default") or "default"),
+        backend=resolved_backend,
+        tp_size=int(tp_size if tp_size is not None else (getattr(args, "tensor_model_parallel_size", 1) or 1)),
+        pp_size=int(pp_size if pp_size is not None else (getattr(args, "pipeline_model_parallel_size", 1) or 1)),
+        cp_size=int(cp_size if cp_size is not None else (getattr(args, "context_parallel_size", 1) or 1)),
+        ep_size=int(ep_size if ep_size is not None else (getattr(args, "expert_model_parallel_size", 1) or 1)),
+        phase=phase,
+    )
+
+
 def validate_runtime_balancing_args(args: Any) -> None:
     """Validate runtime-aware balancing CLI flags at startup."""
     huber_delta = float(getattr(args, "runtime_balance_huber_delta", 5.0))
@@ -757,10 +940,16 @@ def validate_runtime_balancing_args(args: Any) -> None:
         raise ValueError(f"--runtime-balance-prior-reg must be >= 0, got {prior_reg}")
     if min_samples < 4:
         raise ValueError(f"--runtime-balance-min-samples must be >= 4, got {min_samples}")
-    if not getattr(args, "use_dynamic_batch_size", False):
-        raise ValueError("--use-runtime-aware-balancing requires --use-dynamic-batch-size")
-    if getattr(args, "fully_async", False) or getattr(args, "hybrid", False):
+    backend = str(getattr(args, "train_backend", "megatron") or "megatron")
+    if backend not in ("megatron", "fsdp_turbo"):
         raise ValueError(
-            "--use-runtime-aware-balancing currently supports synchronous Megatron dynamic-batch training only "
-            "(not --fully-async or --hybrid)"
+            f"--use-runtime-aware-balancing supports train_backend in ('megatron', 'fsdp_turbo'), got {backend!r}"
         )
+    if backend == "megatron" and not getattr(args, "use_dynamic_batch_size", False):
+        raise ValueError("--use-runtime-aware-balancing requires --use-dynamic-batch-size on megatron")
+    if backend == "fsdp_turbo":
+        max_tokens = getattr(args, "max_tokens_per_gpu", None)
+        if not getattr(args, "use_dynamic_batch_size", False) and not (max_tokens and int(max_tokens) > 0):
+            raise ValueError(
+                "--use-runtime-aware-balancing on fsdp_turbo requires --max-tokens-per-gpu or --use-dynamic-batch-size"
+            )
