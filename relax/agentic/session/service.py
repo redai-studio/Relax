@@ -2016,7 +2016,6 @@ class AgenticSessionShard:
                         group_id=group_id,
                         rollout_mode=group.rollout_mode,
                         input_payload=session_spec.input_payload,
-                        task_cpu_pool=session_spec.task_cpu_pool,
                     ),
                     require_resource_release=session_spec.require_resource_release,
                 )
@@ -4354,7 +4353,6 @@ class AgenticSessionShard:
                         group_id=group.group_id,
                         rollout_mode=group.rollout_mode,
                         input_payload=spec.input_payload,
-                        task_cpu_pool=spec.task_cpu_pool,
                     ),
                     require_resource_release=spec.require_resource_release,
                 )

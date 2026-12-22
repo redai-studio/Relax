@@ -16,7 +16,6 @@ import ray
 from prometheus_client.parser import text_string_to_metric_families
 
 from relax.agentic.session.admission import AdmissionAction, AdmissionReason, BudgetState, GrantResult, WorkerSnapshot
-from relax.agentic.session.task_budget import TaskCpuBudget
 from relax.utils.http_utils import router_worker_base_urls
 
 
@@ -151,10 +150,6 @@ class AdmissionCoordinator:
     Shards."""
 
     def __init__(self, args: Any) -> None:
-        self._task_cpu_budget = TaskCpuBudget(
-            getattr(args, "agentic_task_cpu_budget", 0), getattr(args, "agentic_task_cpu_pools", None)
-        )
-        self._task_cpu_changed = asyncio.Event()
         self._program_admission = bool(args.agentic_program_admission)
         self._router_ip = args.sglang_router_ip
         self._router_port = args.sglang_router_port
@@ -201,32 +196,6 @@ class AdmissionCoordinator:
             raise RuntimeError("Cannot replace an admission router within its lifecycle")
         self._router_ip, self._router_port = router_ip, router_port
         await self.start()
-
-    async def acquire_task_cpus(self, group_id: str, costs: dict[str, int]) -> str:
-        """One wait per Group, woken by ledger changes."""
-        while True:
-            changed = self._task_cpu_changed
-            status = self._task_cpu_budget.reserve(group_id, costs)
-            if status.get("cancelled"):
-                raise RuntimeError(f"Task CPU admission cancelled for {group_id}")
-            if status["granted"]:
-                pool = status["pool"]
-                self._notify_task_cpu_change()
-                return pool
-            await changed.wait()
-
-    async def release_task_cpus(self, session_ids: tuple[str, ...], *, cancelled: bool = False) -> None:
-        for session_id in session_ids:
-            self._task_cpu_budget.release(session_id, cancelled=cancelled)
-        self._notify_task_cpu_change()
-
-    async def mark_task_cpus_unconfirmed(self, session_ids: tuple[str, ...]) -> None:
-        self._task_cpu_budget.mark_unconfirmed(session_ids)
-        self._notify_task_cpu_change()
-
-    def _notify_task_cpu_change(self) -> None:
-        self._task_cpu_changed.set()
-        self._task_cpu_changed = asyncio.Event()
 
     def _free_permit(self, permit_id: str) -> None:
         if isinstance(self._request_permits, RankAwarePermits):

@@ -1917,18 +1917,6 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
-                "--agentic-task-cpu-budget",
-                type=_nonnegative_int,
-                default=0,
-                help="Shared train/eval CPU limit for external tasks. Requires metadata.task_cpus and cleanup receipts.",
-            )
-            parser.add_argument(
-                "--agentic-task-cpu-pools",
-                type=json.loads,
-                default=None,
-                help="Optional JSON object mapping pool names to CPU capacities that sum to the task CPU budget.",
-            )
-            parser.add_argument(
                 "--agentic-program-admission",
                 action="store_true",
                 default=False,
@@ -3907,12 +3895,6 @@ def _validate_agentic_rollout_args(args) -> None:
         raise ValueError("--agent-cwd is required when --use-agentic-rollout is set.")
     if not os.path.isdir(os.path.expanduser(args.agent_cwd)):
         raise ValueError(f"--agent-cwd must point to an existing directory, got {args.agent_cwd!r}.")
-    if getattr(args, "agentic_task_cpu_pools", None) is not None:
-        from relax.agentic.session.task_budget import TaskCpuBudget
-
-        if not isinstance(args.agentic_task_cpu_pools, dict) or not args.agentic_task_cpu_pools:
-            raise ValueError("--agentic-task-cpu-pools must be a nonempty JSON object.")
-        TaskCpuBudget(args.agentic_task_cpu_budget, args.agentic_task_cpu_pools)
     if args.agent_timeout <= 0:
         raise ValueError("--agent-timeout must be > 0.")
     if not isinstance(args.agent_env, list) or not all(isinstance(item, str) for item in args.agent_env):
