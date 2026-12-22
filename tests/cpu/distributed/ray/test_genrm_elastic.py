@@ -204,14 +204,13 @@ def test_failed_scale_in_retains_ownership_until_forced_release(pool, expanded):
     ],
 )
 async def test_genrm_generate_response_and_lease(monkeypatch, case, reply):
-    from inspect import unwrap
-
     from fastapi import HTTPException
 
     from relax.components.genrm import GenerateRequest, GenRM
 
     monkeypatch.setenv("GENRM_ENGINE_RETRY_ATTEMPTS", "2")
-    judge = object.__new__(unwrap(GenRM.func_or_class))
+    # Use the component directly. Ray Serve owns the async ingress lifecycle.
+    judge = object.__new__(GenRM.func_or_class.__mro__[1])
     judge._elastic = case != "fixed-malformed"
     judge._logger_instance = Mock()
     judge._pick_engine = Mock(return_value=("judge", 0, *EXTRA))
