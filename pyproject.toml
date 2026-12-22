@@ -13,10 +13,246 @@ tracing = [
 target-version = "py310"
 line-length = 119
 indent-width = 4
+extend-exclude = ["versioneer.py"]
 
 [tool.ruff.lint]
-ignore = ["C408", "C420", "C901", "E501", "E731", "E741", "W605"]
-select = ["C", "E", "F", "I", "W", "UP033", "UP011", "UP024"]
+select = [
+    # Pycodestyle
+    "E",
+    "W",
+
+    # Pyflakes
+    "F",
+
+    # Isort
+    "I",
+
+    # Comprehensions
+    "C4",
+
+    # Pydocstyle
+    # "D200",
+    # "D202",
+    # "D212",
+    "D214",
+    # "D301",
+    "D402",
+    # "D404",
+    "D405",
+    # "D410",
+    # "D411",
+    "D412",
+    "D414",
+    # "D416",
+    # "D417",
+    "D418",
+    "D419",
+
+    # Debugger
+    "T100",
+
+    # Pyupgrade
+    "UP001",
+    "UP003",
+    "UP004",
+    "UP005",
+    # "UP006",
+    # "UP007",
+    "UP008",
+    "UP009",
+    "UP010",
+    "UP011",
+    # "UP012",
+    "UP013",
+    "UP014",
+    "UP017",
+    "UP018",
+    "UP019",
+    "UP020",
+    "UP021",
+    "UP022",
+    "UP023",
+    "UP024",
+    "UP025",
+    "UP026",
+    # "UP028",
+    "UP029",
+    "UP030",
+    # "UP031",
+    "UP032",
+    "UP033",
+    "UP034",
+    # "UP035",
+    "UP036",
+    # "UP037",
+    "UP039",
+    "UP040",
+    "UP041",
+    "UP042",
+    "UP043",
+    "UP044",
+    # "UP045",
+    "UP046",
+    "UP047",
+    "UP049",
+    "UP050",
+
+    # Flake8-pyi
+    "PYI001",
+    "PYI002",
+    "PYI003",
+    "PYI004",
+    "PYI005",
+    "PYI006",
+    "PYI007",
+    "PYI008",
+    "PYI009",
+    "PYI010",
+    "PYI011",
+    "PYI012",
+    "PYI013",
+    "PYI014",
+    "PYI015",
+    "PYI016",
+    "PYI017",
+    "PYI018",
+    "PYI019",
+    "PYI020",
+    "PYI021",
+    "PYI025",
+    "PYI026",
+    "PYI029",
+    "PYI030",
+    "PYI032",
+    "PYI033",
+    # "PYI034",
+    "PYI035",
+    # "PYI036",
+    # "PYI041",
+    "PYI042",
+    "PYI043",
+    "PYI044",
+    "PYI045",
+    "PYI046",
+    "PYI047",
+    "PYI048",
+    "PYI049",
+    "PYI050",
+    "PYI051",
+    "PYI052",
+    "PYI053",
+    "PYI054",
+    "PYI055",
+    "PYI056",
+    # "PYI057",
+    "PYI058",
+    "PYI059",
+    "PYI061",
+    "PYI062",
+    "PYI063",
+    "PYI064",
+    "PYI066",
+
+    # NumPy-specific rules
+    "NPY001",
+    "NPY003",
+    "NPY201",
+
+    # Bugbear
+    "B002",
+    "B003",
+    "B004",
+    "B005",
+    # "B009",
+    # "B010",
+    # "B011",
+    "B012",
+    "B013",
+    "B014",
+    "B015",
+    "B016",
+    # "B017",
+    # "B018",
+    # "B019",
+    # "B020",
+    "B021",
+    "B022",
+    "B025",
+    "B029",
+    "B032",
+
+    # Pylint
+    "PLE",
+    "PLC3002",
+    "PLR0206",
+    # "PLR0402",
+    # "PLR1711",
+    "PLR1722",
+    # "PLW3301",
+
+    # Flake8-simplify
+    "SIM101",
+    # "SIM117",
+
+    # Pygrep-hooks
+    # "PGH004",
+
+    # Flake8-type-checking
+    # "TC001",
+    # "TC002",
+    # "TC003",
+    "TC004",
+    "TC005",
+    # "TC006",
+    "TC007",
+    "TC010",
+
+    # Ruff-specific rules
+    # "RUF005",
+    "RUF008",
+    "RUF009",
+    # "RUF010",
+    # "RUF013",
+    # "RUF015",
+    "RUF016",
+    # "RUF017",
+    "RUF018",
+    "RUF019",
+    "RUF020",
+    "RUF024",
+    "RUF026",
+    # "RUF100",
+
+    # Flake8-raise
+    # "RSE",
+
+    # Refurb
+    "FURB105",
+    "FURB116",
+    # "FURB122",
+    "FURB129",
+    "FURB132",
+    # "FURB136",
+    "FURB157",
+    "FURB161",
+    "FURB162",
+    "FURB163",
+    "FURB164",
+    "FURB166",
+    # "FURB167",
+    "FURB168",
+    "FURB169",
+    "FURB177",
+    "FURB181",
+    "FURB187",
+    # "FURB188",
+    # "FURB192",
+
+    # Flake8-future-annotations
+    "FA",
+]
+ignore = ["C408", "C420", "E501", "E731", "E741"]
+unfixable = ["NPY001"]
 
 [tool.ruff.lint.isort]
 lines-after-imports = 2
@@ -35,6 +271,9 @@ known-third-party = [
     "transformers",
     "trl"
 ]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
 
 [tool.ruff.format]
 exclude = ["*.md"]
