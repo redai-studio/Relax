@@ -59,6 +59,53 @@ def host_copy_queue(monkeypatch):
     return create
 
 
+def test_intermediate_copy_waits_for_compute_and_declines_if_priority_outlasts_it(host_copy_queue, monkeypatch):
+    import weakref
+    from concurrent.futures import ThreadPoolExecutor
+    from contextvars import ContextVar
+    from threading import Event
+
+    from relax.utils.activation_transfer import Transfer
+
+    # Control only CUDA completion and the clock. The hook, staging, priority
+    # queue and fallback all use the real policy.
+    busy = Event()
+    stream = SimpleNamespace(record_event=lambda: SimpleNamespace(query=lambda: not busy.is_set()))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: stream)
+    monkeypatch.setattr(offload, "perf_counter_ns", lambda: 0)
+    value = torch.arange(8)
+    pool = offload._Pool(value.nbytes)
+    block = pool.take(value.nbytes)
+    block.buffer = torch.zeros(value.nbytes, dtype=torch.uint8)
+    unused = Transfer()
+    unused.set_result(stream.record_event())
+    pool.put(block, unused)
+    queue = host_copy_queue(stream.record_event)
+    with ThreadPoolExecutor(max_workers=1) as probes:
+        rt = SimpleNamespace(device=value.device, pool=pool, downloads=queue, probes=probes)
+        saves = offload._LayerSaves(rt, torch.nn.Module(), 1, {0})
+        slot = offload._Candidate(0, weakref.ref(value), value._version, value)
+        saves.candidates[id(value)] = slot
+        saves.prepare()
+        slot.prepared.result(timeout=5)
+        layer = torch.nn.Module()
+        layer.self_attention = torch.nn.Identity()
+        layer.pre_mlp_layernorm = torch.nn.Identity()
+        batch = ContextVar("batch")
+        batch.set([saves])
+        offload._offer_intermediate_window(layer, batch, SimpleNamespace(available=True))
+        with queue.priority():
+            layer.self_attention(value)
+            assert saves.saved is None
+            busy.set()
+            layer.pre_mlp_layernorm(value)
+            assert saves.saved is not None
+            busy.clear()
+        slot.value.done.result(timeout=5)
+        assert slot.value.value.data_ptr() == value.data_ptr()
+        assert not block.buffer.any()
+
+
 def test_activation_prefetch_budget_counts_ready_saves_until_release(host_copy_queue, monkeypatch):
     import weakref
 
@@ -80,7 +127,8 @@ def test_activation_prefetch_budget_counts_ready_saves_until_release(host_copy_q
     def save(layer, value):
         buf = rt.pool.take(value.nbytes)
         buf.buffer = torch.empty(value.nbytes, dtype=torch.uint8)
-        item = offload._Save(value, buf, rt, "test/D2H", producer=stream.record_event(), window_open=lambda: True)
+        item = offload._Save(value)
+        item.submit(buf, rt, "test/D2H", producer=stream.record_event(), window_open=lambda: True)
         layer.saved = weakref.ref(item)
         item.done.result(timeout=5)
         return item

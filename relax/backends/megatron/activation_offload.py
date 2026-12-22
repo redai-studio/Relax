@@ -127,25 +127,28 @@ class _Window:
 class _Save:
     """One whole tensor selected for a round trip."""
 
-    def __init__(
+    def __init__(self, value: torch.Tensor) -> None:
+        self.version = value._version
+        self.witness = _version_witness(value)
+        self.shape, self.stride = value.shape, value.stride()
+        self.device, self.dtype, self.nbytes = value.device, value.dtype, value.nbytes
+        self.value: torch.Tensor | None = value.detach().as_strided((value.numel(),), (1,))
+        self.host: _PinnedBlock | None = None
+        self.ready: Transfer | None = None
+        self.lock = RLock()
+
+    def submit(
         self,
-        value: torch.Tensor,
         buf: _PinnedBlock,
         rt: _Runtime,
         label: str,
         *,
         producer: torch.cuda.Event,
         window_open: Callable[[], bool],
-    ):
-        self.version = value._version
-        self.witness = _version_witness(value)
-        self.shape, self.stride = value.shape, value.stride()
-        self.device, self.dtype, self.nbytes = value.device, value.dtype, value.nbytes
-        self.value: torch.Tensor | None = None
-        self.host: _PinnedBlock | None = buf
-        self.ready: Transfer | None = None
-        self.lock = RLock()
-        source = value.detach().as_strided((value.numel(),), (1,))
+    ) -> None:
+        source, self.value = self.value, None
+        assert source is not None
+        self.host = buf
         allocate = partial(buf.allocate, self.nbytes, self.dtype)
 
         def admit() -> bool:
@@ -201,6 +204,7 @@ class _Candidate:
     origin: weakref.ReferenceType[torch.Tensor]
     version: int
     value: torch.Tensor | _Save
+    prepared: Future[_Save] | None = None
 
 
 @dataclass(eq=False)
@@ -214,7 +218,7 @@ class _LayerSaves:
     kind: str = "activation"
     producer: torch.cuda.Event | None = None
     saved: weakref.ReferenceType[_Save] | None = None
-    window_start: torch.cuda.Event | None = None
+    choice: weakref.ReferenceType[_Candidate] | None = None
     candidates: weakref.WeakValueDictionary[int, _Candidate] = field(default_factory=weakref.WeakValueDictionary)
     next_slot: int = 0
 
@@ -247,6 +251,19 @@ class _LayerSaves:
         self.candidates[id(t)] = candidate
         return candidate
 
+    def prepare(self) -> None:
+        if not self.used:
+            return
+        live = (entry for entry in self.candidates.values() if entry.slot in self.used)
+        candidate = max(live, key=lambda entry: entry.value.nbytes, default=None)
+        if candidate is None or isinstance(candidate.value, _Save):
+            return
+        self.producer = torch.cuda.current_stream(self.rt.device).record_event()
+        # Only the autograd slot owns the prepared views. Dropping the graph
+        # must release them even when no subsequent layer offers a window.
+        self.choice = weakref.ref(candidate)
+        candidate.prepared = self.rt.probes.submit(_Save, candidate.value)
+
     def schedule(self, hidden: torch.Tensor, forward: _Window, backward: _Window) -> None:
         # Even an early save is prefetched at the next selected module.
         def restore(_grad: torch.Tensor) -> None:
@@ -261,26 +278,18 @@ class _LayerSaves:
             self.offload(lambda: perf_counter_ns() < deadline and not tail.query())
 
     def offload(self, window_open: Callable[[], bool]) -> None:
-        if self.saved is not None or not self.used or self.producer is None or not self.producer.query():
+        candidate = self.choice() if self.choice is not None else None
+        if candidate is None or candidate.prepared is None or not candidate.prepared.done():
             return
-        candidates = (entry for entry in self.candidates.values() if entry.slot in self.used)
-        candidate = max(candidates, key=lambda entry: entry.value.nbytes, default=None)
-        if candidate is None or isinstance(candidate.value, _Save):
+        saved = candidate.prepared.result()
+        if saved.witness._version != candidate.version or not window_open():
             return
-        value = candidate.value
-        if value._version != candidate.version or not window_open():
-            return
-        buf = self.rt.pool.take(value.nbytes)
+        buf = self.rt.pool.take(saved.nbytes)
         if buf is None:
             return
-        saved = _Save(
-            value,
-            buf,
-            self.rt,
-            f"{self.kind}/D2H/L{self.number}",
-            producer=self.producer,
-            window_open=window_open,
-        )
+        assert self.producer is not None
+        saved.submit(buf, self.rt, f"{self.kind}/D2H/L{self.number}", producer=self.producer, window_open=window_open)
+        candidate.prepared = None
         candidate.value = saved
         self.saved = weakref.ref(saved)
 
@@ -316,42 +325,29 @@ class _LayerSaves:
 def _offer_intermediate_window(
     layer: torch.nn.Module, batches: ContextVar[list[_LayerSaves] | None], backward: _Window
 ) -> None:
-    """Offer a D2H window without changing this layer's checkpoint."""
-    attention = getattr(layer, "self_attention", None)
-    if not isinstance(attention, torch.nn.Module):
+    """Offer D2H only after the pre-MLP compute has been submitted."""
+    boundary = getattr(layer, "mlp_hyper_connection", None)
+    if not isinstance(boundary, torch.nn.Module):
+        boundary = getattr(layer, "pre_mlp_layernorm", None)
+    if not isinstance(boundary, torch.nn.Module):
         return
-    sample: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
 
-    def begin(_module: torch.nn.Module, _args: tuple, _output: Any) -> None:
+    def offer(_module: torch.nn.Module, _args: tuple, _output: Any) -> None:
         batch = batches.get()
-        if not batch or batch[-1].saved is not None or not batch[-1].used:
+        if not batch or not backward.available:
             return
         saves = batch[-1]
+        if saves.choice is None or saves.saved is not None:
+            return
+        # A layer's elapsed time includes gaps between launches. Use the tail
+        # of work actually queued on this stream, including on the worker's
+        # final admission check after any higher-priority transfers.
+        tail = torch.cuda.current_stream(saves.rt.device).record_event()
         deadline = perf_counter_ns() + _PROBE_NS // 2
-        stream = torch.cuda.current_stream(saves.rt.device)
-        marker = saves.window_start = stream.record_event(torch.cuda.Event(enable_timing=True))
-        # A completed sample estimates the remaining layer work. Never wait
-        # for a sample or enqueue fresh work once this window has closed.
-        if backward.available and sample is not None:
-            start, end = sample
-            if end.query() and start.query() and start.elapsed_time(end) * 1e6 >= _PROBE_NS:
-                saves.offload(lambda: saves.window_start is marker and perf_counter_ns() < deadline)
+        saves.offload(lambda: perf_counter_ns() < deadline and not tail.query())
 
-    def end_layer(_module: torch.nn.Module, _args: tuple, _output: Any) -> None:
-        nonlocal sample
-        batch = batches.get()
-        if not batch:
-            return
-        saves = batch[-1]
-        start, saves.window_start = saves.window_start, None
-        if start is not None:
-            stream = torch.cuda.current_stream(saves.rt.device)
-            sample = start, stream.record_event(torch.cuda.Event(enable_timing=True))
-
-    # Reentrant checkpoint forwards run under no_grad. The decoder context,
-    # not grad mode, distinguishes the original pass from backward replay.
-    attention.register_forward_hook(begin)
-    layer.register_forward_hook(end_layer)
+    # The decoder context excludes backward replay even for no-grad checkpoints.
+    boundary.register_forward_hook(offer)
 
 
 def checkpoint_ranges(layers: torch.nn.ModuleList, start: int, end: int) -> Iterator[tuple[int, int, bool]]:
@@ -483,7 +479,7 @@ def install(
                 with torch.autograd.graph.saved_tensors_hooks(saves.pack, saves.unpack):
                     result = original(*args, **kwargs)
                 if saves.candidates:
-                    saves.producer = torch.cuda.current_stream(runtime.device).record_event()
+                    saves.prepare()
                     batch.append(saves)
             if previous is not None:
                 hidden = args[0] if args else kwargs.get("hidden_states")

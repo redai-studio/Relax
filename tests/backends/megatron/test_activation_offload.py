@@ -12,8 +12,10 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires 
 def _offer_window(layer):
     # Force a ready producer and an open window. Real allocation, DMA and consumer
     # ordering are exercised without relying on the speed of a particular GPU.
-    layer.producer = torch.cuda.current_stream().record_event()
-    layer.producer.synchronize()
+    layer.prepare()
+    if layer.producer is not None:
+        layer.producer.synchronize()
+        layer.choice().prepared.result(timeout=15)
     layer.offload(lambda: True)
 
 
@@ -181,8 +183,8 @@ def test_activation_offload_rechecks_window_after_priority_copy(expire: bool) ->
     allowed = Event()
     allowed.set()
     with rt.downloads.priority():
-        save = offload._Save(
-            value,
+        save = offload._Save(value)
+        save.submit(
             buf,
             rt,
             "test/window",
