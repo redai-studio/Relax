@@ -1,8 +1,17 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 import torch
+
+
+@dataclass(frozen=True)
+class HostImagePatches:
+    """Keep image views on the host until the vision worker for each grid is
+    known."""
+
+    images: tuple[torch.Tensor, ...]
 
 
 def pack_image_inputs(
@@ -40,11 +49,18 @@ def pack_image_inputs(
                 if value.shape[0] != num_patches:
                     raise ValueError("DeepSeek V4.1 patch count disagrees with the per-image grids")
                 if num_patches:
-                    pixels.append(value)
+                    if value.device.type == "cpu" and len(grid) > 1:
+                        pixels.extend(value.split([h * w for h, w in grids[-len(grid) :]]))
+                    else:
+                        pixels.append(value)
         offset += length
     if not spans:
         return {}
     result = {"image_grid_hws": tuple(grids), "image_spans": tuple(spans)}
-    if pixels:
+    if len(grids) > 1 and pixels and all(x.device.type == "cpu" for x in pixels):
+        # The generic batch mover recursively transfers tensors and lists.
+        # Keep sample storage alive without concatenating the whole CP batch.
+        result["pixel_values"] = HostImagePatches(tuple(pixels))
+    elif pixels:
         result["pixel_values"] = pixels[0] if len(pixels) == 1 else torch.cat(pixels)
     return result

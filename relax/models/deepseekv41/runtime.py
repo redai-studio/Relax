@@ -51,6 +51,21 @@ def v41_aggregate(hidden: torch.Tensor, pre: torch.Tensor | None, n: int) -> tor
     streams = hidden.view(s, b, n, width // n)
     if pre is None:
         return streams[:, :, 0].to(hidden.dtype)
+    if (
+        n == 4
+        and width == 4 * 5120
+        and 0 < hidden.numel() < 2**31
+        and hidden.is_cuda
+        and hidden.device == pre.device
+        and hidden.get_device() == torch.cuda.current_device()
+        and hidden.dtype == torch.bfloat16
+        and pre.dtype == torch.float32
+        and pre.shape == (s, b, n)
+        and hidden.is_contiguous()
+    ):
+        from .ops.kernels.mhc import PreMix
+
+        return PreMix.apply(hidden, pre.contiguous())
     return (pre.float().unsqueeze(-1) * streams.float()).sum(dim=2).to(hidden.dtype)
 
 

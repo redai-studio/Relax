@@ -26,6 +26,7 @@ from relax.models.deepseekv41.runtime import (  # noqa: E402
     v41_unpack_carry,
 )
 from relax.models.deepseekv41.thd.layout import ThdLayout  # noqa: E402
+from relax.models.deepseekv41.thd.runtime import StageCarry  # noqa: E402
 
 
 @pytest.fixture
@@ -128,8 +129,9 @@ def test_runtime_encoded_int32_extremes_are_bit_exact(runtime_config) -> None:
 
 
 @pytest.mark.parametrize("tp,cp,rank,local_length", [(1, 2, 0, 3), (2, 2, 1, 4), (2, 3, 2, 4)])
+@pytest.mark.parametrize("local_carry", [False, True])
 def test_runtime_thd_carry_uses_segment_compression_and_preserves_gradients(
-    runtime_config, tp, cp, rank, local_length
+    runtime_config, tp, cp, rank, local_length, local_carry
 ) -> None:
     runtime_config.sequence_parallel = tp > 1
     runtime_config.tensor_model_parallel_size = tp
@@ -148,7 +150,14 @@ def test_runtime_thd_carry_uses_segment_compression_and_preserves_gradients(
     original = _populate(plan, s, 1, gradients=True, layout=layout)
     hidden = torch.randn(s, 1, plan.base_cols, dtype=torch.bfloat16, requires_grad=True)
     restored = V41Runtime(thd_layout=layout, latent={99: torch.ones(1)})
-    result = v41_unpack_carry(v41_pack_carry(hidden, original, plan), restored, plan)
+    if local_carry:
+        stage = StageCarry(runtime_config.num_residual_streams)
+        packed, latent = stage.save(2, hidden, original, plan)
+        assert latent is original.latent[1]
+        assert packed.shape[-1] == plan.base_cols + 2 * runtime_config.num_residual_streams
+        result = stage.restore(2, packed, latent, restored)
+    else:
+        result = v41_unpack_carry(v41_pack_carry(hidden, original, plan), restored, plan)
     assert torch.equal(result, hidden)
     _assert_state_equal(original, restored)
     # Two length-three samples have two compressed keys, never floor(6/2).

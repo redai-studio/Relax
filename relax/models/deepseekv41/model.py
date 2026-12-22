@@ -32,6 +32,7 @@ from .runtime import (
     v41_pack_carry,
     v41_unpack_carry,
 )
+from .thd.images import HostImagePatches
 
 
 def _uses_carry(config: TransformerConfig) -> bool:
@@ -67,7 +68,18 @@ class V41HyperConnection(HyperConnectionModule):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         s, b, _ = hidden_states.shape
         mappings, aggregate, residual = BroadcastTensorFused.apply(hidden_states, self._fused_add_3_op)
-        projection, norm = self._projection_and_get_norm(mappings)
+        if (
+            self.config.recompute_granularity == "full"
+            and self.config.recompute_num_layers == 1
+            and torch.is_grad_enabled()
+            and getattr(self.config, "v41_qkv_format", None) == "thd"
+        ):
+            # A full layer is replayed immediately before backward. Avoid
+            # checkpointing this FP32 projection a second time inside it.
+            projection, norm = self._proj_rms_op(mappings.flatten(0, 1), self.mapping_proj.weight, self.norm_eps)
+            projection, norm = projection.view(s, b, -1), norm.view(s, b, 1)
+        else:
+            projection, norm = self._projection_and_get_norm(mappings)
         next_pre, post, residual_logits = self._compute_h(projection, norm)
         mixing = self._sinkhorn_op(
             residual_logits.view(s, b, self.n, self.n), self.sinkhorn_iterations, self.sinkhorn_eps
@@ -137,6 +149,9 @@ class V41TransformerLayer(HyperConnectionTransformerLayer):
                 config, layer_id, self.pg_collection.tp, getattr(self.pg_collection, "cp", None)
             )
         self.v41_is_last = self.layer_number == config.num_layers
+        stage_layers = config.num_layers // config.pipeline_model_parallel_size
+        self.v41_stage_first = layer_id % stage_layers == 0
+        self.v41_stage_last = self.layer_number % stage_layers == 0
         self.v41_carry = _uses_carry(config)
         self.v41_input_plan = V41CarryPlan(config, layer_id - 1) if self.v41_carry else None
         self.v41_output_plan = V41CarryPlan(config, layer_id) if self.v41_carry and not self.v41_is_last else None
@@ -160,7 +175,14 @@ class V41TransformerLayer(HyperConnectionTransformerLayer):
             self.v41_runtime.thd_layout = bind_layout(
                 packed_seq_params, getattr(self.pg_collection, "cp", None), local_length
             )
-        if self.v41_input_plan is not None:
+        stage = getattr(packed_seq_params, "v41_stage", None)
+        if stage is not None and not self.v41_stage_first:
+            # The decoder has no cross-attention. Core checkpoints its second
+            # tensor argument alongside hidden_states, preserving KV gradients.
+            hidden_states = stage.restore(
+                self.layer_number - 1, hidden_states, kwargs.pop("context"), self.v41_runtime
+            )
+        elif self.v41_input_plan is not None:
             hidden_states = v41_unpack_carry(hidden_states, self.v41_runtime, self.v41_input_plan)
         if self.v41_engram is not None:
             if self.v41_runtime.thd_layout is None:
@@ -175,6 +197,8 @@ class V41TransformerLayer(HyperConnectionTransformerLayer):
         output, context = super().forward(hidden_states, *args, **kwargs)
         if self.v41_is_last:
             output = v41_aggregate(output, self.v41_runtime.pre, self.config.num_residual_streams)
+        elif stage is not None and not self.v41_stage_last:
+            return stage.save(self.layer_number, output, self.v41_runtime, self.v41_output_plan)
         elif self.v41_output_plan is not None:
             output = v41_pack_carry(output, self.v41_runtime, self.v41_output_plan)
         return output, context
@@ -195,6 +219,11 @@ class V41TransformerBlock(TransformerBlock):
         self.v41_runtime = runtime
         self.v41_initial_plan = V41IdsOnlyPlan(config) if _uses_carry(config) else None
         super().__init__(config=config, spec=spec, **kwargs)
+        # The extra checkpoint tensor can carry one live KV. Activation
+        # sharding requires a viewless input, so keep its original packing.
+        self.v41_local_carry = not getattr(config, "distribute_saved_activations", False) and all(
+            layer.v41_output_plan is None or len(layer.v41_output_plan.latent_keys) <= 1 for layer in self.layers
+        )
 
     def _build_hyper_connection_output_head(self) -> None:
         # The last layer already contracts using the preceding sublayer's pre.
@@ -340,7 +369,7 @@ class DeepSeekV41GPTModel(GPTModel):
         padding_mask: torch.Tensor | None = None,
         output_processor: Any = None,
         output_processor_context: Any = None,
-        pixel_values: torch.Tensor | None = None,
+        pixel_values: torch.Tensor | HostImagePatches | None = None,
         image_grid_hws: Sequence[tuple[int, int]] = (),
         image_spans: Sequence[tuple[int, int]] = (),
     ) -> torch.Tensor:
@@ -375,6 +404,10 @@ class DeepSeekV41GPTModel(GPTModel):
                     input_ids.shape[-1] if input_ids is not None else None,
                 )
                 packed_seq_params.v41_thd_layout = layout
+                if self.training and self.config.recompute_granularity == "full" and self.decoder.v41_local_carry:
+                    from .thd.runtime import StageCarry
+
+                    packed_seq_params.v41_stage = StageCarry(self.config.num_residual_streams)
                 self.v41_runtime.thd_layout = layout
                 packed_seq_params.v41_has_images = bool(image_spans)
                 if image_spans and self.pre_process:
@@ -396,11 +429,15 @@ class DeepSeekV41GPTModel(GPTModel):
                             ).contiguous()
                     vision_group = None
                     if getattr(self.config, "vision_dp_when_tp", False):
-                        if not self.config.sequence_parallel:
-                            raise ValueError("DeepSeek V4.1 --vision-dp-when-tp requires --sequence-parallel.")
-                        vision_group = getattr(self.pg_collection, "tp_cp", None)
-                        group_size = layout.cp_size * self.pg_collection.tp.size()
-                        if vision_group is None or vision_group.size() != group_size:
+                        tp_size = self.pg_collection.tp.size()
+                        if tp_size > 1 and not self.config.sequence_parallel:
+                            raise ValueError("DeepSeek V4.1 vision DP with TP > 1 requires --sequence-parallel.")
+                        # TP1 already has one disjoint embedding shard per CP rank.
+                        vision_group = (
+                            self.v41_cp_group if tp_size == 1 else getattr(self.pg_collection, "tp_cp", None)
+                        )
+                        group_size = layout.cp_size * tp_size
+                        if group_size > 1 and (vision_group is None or vision_group.size() != group_size):
                             raise ValueError("DeepSeek V4.1 vision DP requires the full TP x CP group.")
                     decoder_input = self.v41_frozen_vision.merge(
                         decoder_input, pixel_values, image_grid_hws, image_spans, global_start, group=vision_group

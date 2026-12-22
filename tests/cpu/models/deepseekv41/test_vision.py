@@ -9,7 +9,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
-from relax.models.deepseekv41.thd.images import pack_image_inputs
+from relax.models.deepseekv41.thd.images import HostImagePatches, pack_image_inputs
 from relax.models.deepseekv41.vision import FrozenVisionInput, VisionAttention, VisionConfig, VisionInput
 
 
@@ -87,6 +87,15 @@ def test_frozen_image_span_preserves_row_order_and_text_gradients_across_shards(
     expected_grad[2:10] = 0
     torch.testing.assert_close(text.grad, expected_grad)
     assert all(not param.requires_grad and param.grad is None for param in frozen.module.parameters())
+    # Multiple images retain independent views until their worker is known.
+    sample = {"pixel_values": patches, "image_grid_hws": torch.tensor([[4, 5]]), "image_spans": torch.tensor([[2, 8]])}
+    first = {**sample, "pixel_values": -patches}
+    packed = pack_image_inputs([first, None, sample], [12, 2, 12], qkv_format="thd", is_pipeline_first_stage=True)
+    pixels = packed["pixel_values"]
+    assert isinstance(pixels, HostImagePatches)
+    assert pixels.images[1].data_ptr() == patches.data_ptr()
+    other = frozen.merge(text, pixels, packed["image_grid_hws"], packed["image_spans"], 14)
+    torch.testing.assert_close(other, actual)
     frozen.release()
     torch.testing.assert_close(frozen.merge(text, patches, [(4, 5)], [(2, 8)], 0), actual)
 

@@ -190,6 +190,24 @@ def test_four_stream_post_mix_matches_fp32_equation_and_gradients() -> None:
             )
 
 
+def test_mhc_pre_mix_matches_four_stream_aggregation_and_gradients() -> None:
+    from relax.models.deepseekv41.runtime import v41_aggregate
+
+    torch.manual_seed(41)
+    hidden = torch.randn(37, 1, 4 * 5120, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    pre = torch.randn(37, 1, 4, device="cuda", requires_grad=True)
+    actual = v41_aggregate(hidden, pre, 4)
+    expected = (hidden.float().view(37, 1, 4, 5120) * pre.unsqueeze(-1)).sum(2).bfloat16()
+    grad = torch.randn_like(actual)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual, (hidden, pre), grad),
+        torch.autograd.grad(expected, (hidden, pre), grad),
+        atol=0,
+        rtol=0,
+    )
+
+
 def _gate_reference(x: torch.Tensor, kv: torch.Tensor, q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
     streams, width = x.shape[-2:]
     key = kv[..., : streams * width].float().reshape(*x.shape)

@@ -19,6 +19,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from .thd.images import HostImagePatches
+
 
 @lru_cache(maxsize=4)
 def _weight_map(checkpoint: str) -> dict[str, str]:
@@ -283,7 +285,7 @@ class FrozenVisionInput:
     def merge(
         self,
         embeddings: torch.Tensor,
-        pixel_values: torch.Tensor,
+        pixel_values: torch.Tensor | HostImagePatches,
         grids: Sequence[tuple[int, int]],
         spans: Sequence[tuple[int, int]],
         global_start: int,
@@ -292,7 +294,12 @@ class FrozenVisionInput:
         if embeddings.ndim != 3 or embeddings.shape[1] != 1 or len(spans) != len(grids):
             raise ValueError("DeepSeek V4.1 image spans require packed singleton-batch embeddings and one grid each.")
         expected_shape = (sum(h * w for h, w in grids), 3, self.config.patch_size, self.config.patch_size)
-        if tuple(pixel_values.shape) != expected_shape:
+        if isinstance(pixel_values, HostImagePatches):
+            if len(pixel_values.images) != len(grids) or any(
+                x.shape != (h * w, *expected_shape[1:]) for x, (h, w) in zip(pixel_values.images, grids, strict=True)
+            ):
+                raise ValueError("DeepSeek V4.1 host patches must match each image grid.")
+        elif tuple(pixel_values.shape) != expected_shape:
             raise ValueError(f"DeepSeek V4.1 image grids require patches of shape {expected_shape}.")
         previous_end = 0
         for (start, length), (height, width) in zip(spans, grids, strict=True):
@@ -323,7 +330,11 @@ class FrozenVisionInput:
                     else nullcontext()
                 )
                 with scope:
-                    features = module(pixel_values[patch_start : patch_start + height * width], height, width)
+                    if isinstance(pixel_values, HostImagePatches):
+                        patches = pixel_values.images[i].to(embeddings.device, non_blocking=True)
+                    else:
+                        patches = pixel_values[patch_start : patch_start + height * width]
+                    features = module(patches, height, width)
                 images[i] = features[:, None].to(embeddings.dtype)
             patch_start += height * width
 
