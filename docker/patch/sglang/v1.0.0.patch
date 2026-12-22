@@ -6305,54 +6305,43 @@ index 152a104..f72f8ae 100644
 +
          # Use FA3 for SM90 (Hopper/H200)
 diff --git a/python/sglang/srt/layers/attention/linear/gdn_backend.py b/python/sglang/srt/layers/attention/linear/gdn_backend.py
-index 24fd722..7476dac 100644
+index 24fd722..9c86c40 100644
 --- a/python/sglang/srt/layers/attention/linear/gdn_backend.py
 +++ b/python/sglang/srt/layers/attention/linear/gdn_backend.py
 @@ -1 +1,2 @@
 +import os
  import time
-@@ -21,2 +22,4 @@ from sglang.kernels.ops.mamba.gdn_prefill_track import (
+@@ -21,2 +22,3 @@ from sglang.kernels.ops.mamba.gdn_prefill_track import (
  )
 +from sglang.kernels.ops.mamba.kda_prefill_track import kda_track_ssm_state
-+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
  from sglang.srt.configs.hybrid_arch import hybrid_gdn_config
-@@ -37,2 +40,5 @@ from sglang.srt.layers.attention.linear.kda_prefill_graph import (
- from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
-+from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
-+    LinearAttnKernelBase,
-+)
- from sglang.srt.layers.attention.linear.kernels.state_pool_io import (
-@@ -300,2 +306,5 @@ def flashinfer_gdn_prefill_default(model_runner: ModelRunner) -> Optional[str]:
+@@ -300,2 +302,5 @@ def flashinfer_gdn_prefill_default(model_runner: ModelRunner) -> Optional[str]:
          or get_exec().mamba.linear_attn_backend != "triton"
 +        # Do not auto-select a backend that skips the requested Triton prefill.
 +        or os.environ.get("RELAX_GDN_PREFILL_FULLCORE") == "1"
 +        or os.environ.get("RELAX_GDN_PREFILL_BETA_BF16") == "1"
          or get_exec().deterministic.enable_deterministic_inference
-@@ -372,2 +381,9 @@ def _validate_gdn_target_verify_layout(model_runner: ModelRunner) -> None:
-
-+def use_track_state_snapshot(kernel: LinearAttnKernelBase) -> bool:
-+    """Take prefix-cache checkpoints from the kernel's fp32 snapshot. It costs an fp32
-+    buffer per tracked request in every GDN layer, so only batch-invariant mode uses it:
-+    checkpoints rounded to bf16 change the results after a prefix-cache hit."""
-+    return kernel.supports_track_state_snapshot and is_batch_invariant_mode_enabled()
-+
-+
- class GDNKernelDispatcher:
-@@ -1391,2 +1407,13 @@ class GDNAttnBackend(MambaAttnBackendBase):
+@@ -695,2 +700,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
+         self.kernel_dispatcher = self._create_kernel_dispatcher(backends)
++        # The per-chunk states h are already rounded to the activation dtype.
++        self.use_fp32_snapshots = (
++            self.state_pool.mamba_cache.temporal.dtype == torch.float32
++            and self.kernel_dispatcher.extend_kernel.supports_track_state_snapshot
++        )
+         # Sized past the pool for attn_tp-padded warmup/MLP-sync batches (see helper).
+@@ -1391,2 +1401,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
          g, beta = self._prefill_gates(layer, a, b)
 +        # As in eager forward_extend: a snapshot-capable kernel writes each tracked
 +        # row's FP32 chunk-boundary state, not the per-chunk states h.
 +        h_track = None
-+        if meta.track and use_track_state_snapshot(
-+            self.kernel_dispatcher.extend_kernel
-+        ):
++        if meta.track and self.use_fp32_snapshots:
 +            h_track = torch.empty(
 +                (meta.max_seqs, *ssm_states.shape[1:]),
 +                dtype=torch.float32,
 +                device=ssm_states.device,
 +            )
          core_attn_out, _, h = self.kernel_dispatcher.extend(
-@@ -1402,4 +1429,14 @@ class GDNAttnBackend(MambaAttnBackendBase):
+@@ -1402,4 +1421,14 @@ class GDNAttnBackend(MambaAttnBackendBase):
              chunk_offsets=meta.chunk_offsets,
 +            track_state=h_track,
 +            track_chunk_idx=meta.track_chunk_idx if h_track is not None else None,
@@ -6368,10 +6357,10 @@ index 24fd722..7476dac 100644
 +            )
 +        elif meta.track:
              gdn_track_ssm_state(
-@@ -1634,3 +1671,3 @@ class GDNAttnBackend(MambaAttnBackendBase):
+@@ -1634,3 +1663,3 @@ class GDNAttnBackend(MambaAttnBackendBase):
                  and forward_metadata.track_ssm_h_src.numel() > 0
 -                and self.kernel_dispatcher.extend_kernel.supports_track_state_snapshot
-+                and use_track_state_snapshot(self.kernel_dispatcher.extend_kernel)
++                and self.use_fp32_snapshots
              ):
 diff --git a/python/sglang/srt/layers/attention/linear/gdn_prefill_graph.py b/python/sglang/srt/layers/attention/linear/gdn_prefill_graph.py
 index 17bd633..5be2efd 100644
