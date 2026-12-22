@@ -28,7 +28,8 @@ from relax.engine.sft.runtime import is_sft_mode
 from relax.utils.device import make_current_torch_device
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
-from relax.utils.training.ppo_utils import compute_policy_loss
+from relax.utils.misc import load_function
+from relax.utils.training.ppo_utils import compute_policy_loss, vanilla_tis_function
 
 
 logger = get_logger(__name__)
@@ -947,8 +948,11 @@ def grpo_microbatch_loss(
                     "Install the LM-head capture via install_entropy_head_capture."
                 )
 
+    tis_active = bool(getattr(args, "use_tis", False))
     train_side_log_probs = rollout_data.get("log_probs")
     rollout_log_probs = rollout_data.get("rollout_log_probs")
+    if tis_active and rollout_log_probs is None:
+        raise ValueError("--use-tis requires rollout_log_probs from the rollout engine")
     train_side: list[torch.Tensor] = []
     rollout_side: list[torch.Tensor] = []
     consistency_masks: list[torch.Tensor] = []
@@ -957,6 +961,10 @@ def grpo_microbatch_loss(
     sampled_nlls: list[torch.Tensor] = []
     sampled_entropies: list[torch.Tensor] = []
     sampled_entropy_sums: list[torch.Tensor] = []
+    tis_loss_tokens: list[torch.Tensor] = []
+    tis_clipped: list[torch.Tensor] = []
+    tis_new_logps: list[torch.Tensor] = []
+    tis_old_logps: list[torch.Tensor] = []
     for row, sample_index in enumerate(microbatch):
         total_length = int(total_lengths[sample_index])
         response_length = int(response_lengths[sample_index])
@@ -1009,11 +1017,73 @@ def grpo_microbatch_loss(
             high,
             args.eps_clip_c,
         )
-        with torch.no_grad():
-            ratio_clipped_frac += ((clipped * mask).sum() / mask.sum().clamp(min=1.0)).item() / len(microbatch)
-            sampled_nlls.append((-new_logp * mask).sum() / mask.sum().clamp(min=1.0))
+        if tis_active:
+            # The TIS pass reweights the per-token loss after the loop; the
+            # masked aggregates then follow the loss-effective (possibly
+            # TIS-modified) masks once the reweight lands.
+            tis_loss_tokens.append(loss_per_token)
+            tis_clipped.append(clipped)
+            tis_new_logps.append(new_logp)
+            tis_old_logps.append(old_logp)
+        else:
+            with torch.no_grad():
+                ratio_clipped_frac += ((clipped * mask).sum() / mask.sum().clamp(min=1.0)).item() / len(microbatch)
+                sampled_nlls.append((-new_logp * mask).sum() / mask.sum().clamp(min=1.0))
 
-        pg_losses.append((loss_per_token * mask).sum() / mask.sum().clamp(min=1.0))
+            pg_losses.append((loss_per_token * mask).sum() / mask.sum().clamp(min=1.0))
+
+    # Off-policy TIS correction: the reweight happens on the concatenated
+    # per-token losses; modified masks (rejection sampling) drive the loss
+    # reduction while the TIS/mismatch diagnostics below keep the original
+    # pre-correction masks (Megatron parity).
+    eff_masks: list[torch.Tensor] | None = None
+    tis_metrics: dict[str, torch.Tensor] = {}
+    if tis_active:
+        custom_tis = getattr(args, "custom_tis_function_path", None) is not None
+        if custom_tis:
+            tis_func = load_function(args.custom_tis_function_path)
+        else:
+            tis_func = vanilla_tis_function
+        response_sizes = [int(response_lengths[i]) for i in microbatch]
+        # Snapshot the train-side ratio before the callback: a custom TIS/RS
+        # function may rewrite its inputs in place (Megatron contract), and
+        # the ois / consistency diagnostics below must stay pre-correction.
+        ois = [(new - old).detach().exp() for new, old in zip(tis_new_logps, tis_old_logps, strict=True)]
+        if custom_tis:
+            # Isolate the callback inputs so in-place rewrites cannot leak
+            # into the diagnostics or the caller's rollout_data tensors.
+            callback_train = [t.clone() for t in train_side]
+            callback_rollout = [t.clone() for t in rollout_side]
+            callback_masks = [m.clone() for m in consistency_masks]
+        else:
+            callback_train = train_side
+            callback_rollout = rollout_side
+            callback_masks = consistency_masks
+        pg_loss_cat, modified_masks, tis_metrics = tis_func(
+            args=args,
+            pg_loss=torch.cat(tis_loss_tokens),
+            train_log_probs=callback_train,
+            rollout_log_probs=callback_rollout,
+            loss_masks=callback_masks,
+            total_lengths=[int(total_lengths[i]) for i in microbatch],
+            response_lengths=response_sizes,
+        )
+        if not isinstance(modified_masks, list) or len(modified_masks) != len(microbatch):
+            raise ValueError("the TIS function must return one modified mask per microbatch sample")
+        if pg_loss_cat.numel() != sum(response_sizes):
+            raise ValueError(
+                f"the TIS function returned {pg_loss_cat.numel()} loss values for {sum(response_sizes)} response tokens"
+            )
+        eff_masks = [m.to(device=device, dtype=torch.float32) for m in modified_masks]
+        pg_losses = [
+            (lp * m).sum() / m.sum().clamp(min=1.0) for lp, m in zip(pg_loss_cat.split(response_sizes), eff_masks)
+        ]
+        with torch.no_grad():
+            ratio_clipped_frac = sum(
+                ((clipped * m).sum() / m.sum().clamp(min=1.0)).item() / len(microbatch)
+                for clipped, m in zip(tis_clipped, eff_masks)
+            )
+            sampled_nlls = [(-logp * m).sum() / m.sum().clamp(min=1.0) for logp, m in zip(tis_new_logps, eff_masks)]
 
     from relax.algorithms import get_algorithm
 
@@ -1024,12 +1094,11 @@ def grpo_microbatch_loss(
         if local_total is None:
             local_total = sum(float(torch.as_tensor(mask).sum()) for mask in loss_masks)
         local_total = float(local_total) if local_total > 0 else 1.0
-        weighted = torch.stack(
-            [
-                pg_loss * float(loss_masks[sample_index].to(torch.float32).sum())
-                for pg_loss, sample_index in zip(pg_losses, microbatch)
-            ]
-        ).sum()
+        if tis_active:
+            token_counts = [float(mask.sum()) for mask in eff_masks]
+        else:
+            token_counts = [float(loss_masks[i].to(torch.float32).sum()) for i in microbatch]
+        weighted = torch.stack([pg_loss * count for pg_loss, count in zip(pg_losses, token_counts)]).sum()
         loss = weighted / local_total
     else:
         sample_count = step_sample_count if step_sample_count is not None else len(tokens)
@@ -1062,6 +1131,18 @@ def grpo_microbatch_loss(
             metrics["entropy_loss"] = float(torch.stack(sampled_entropy_sums).sum().item() / local_total)
         else:
             metrics["entropy_loss"] = float(torch.stack(sampled_entropies).mean().item())
+    if tis_active:
+
+        def _masked_sample_mean(values: list[torch.Tensor], masks: list[torch.Tensor]) -> float:
+            per_sample = [(v * m).sum() / m.sum().clamp(min=1.0) for v, m in zip(values, masks, strict=True)]
+            return float(torch.stack(per_sample).mean().item())
+
+        with torch.no_grad():
+            # Megatron parity: the TIS/mismatch diagnostics aggregate over the
+            # original pre-correction masks.
+            for metric_key, metric_value in tis_metrics.items():
+                metrics[metric_key] = _masked_sample_mean(list(metric_value.split(response_sizes)), consistency_masks)
+            metrics["ois"] = _masked_sample_mean(ois, consistency_masks)
     if args.get_mismatch_metrics:
         with torch.no_grad():
             metrics.update(

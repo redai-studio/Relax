@@ -10,7 +10,7 @@ import string
 import uuid
 from argparse import Namespace
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -1668,9 +1668,12 @@ def train_one_step(
         consumer = replay_data_manager.register_consumer(kinds)
         bind_routing_replay = consumer.streaming_binding(args, model, f"train_{rollout_id}")
 
-    use_indexer_replay = args.use_rollout_indexer_replay
-    if use_indexer_replay:
+    if args.use_rollout_indexer_replay:
         from relax.utils.training.indexer_replay import IndexerReplay
+
+        replay_stage = IndexerReplay.forward_stage
+    else:
+        replay_stage = nullcontext
 
     # Trajectory-replay capture: open a per-step accumulator (no-op unless
     # capture is enabled and this step is selected).
@@ -1785,8 +1788,6 @@ def train_one_step(
         if args.ci_test and args.enable_mtp_training:
             main_loss_has_tokens = main_loss_has_tokens or _main_loss_has_tokens(batch)
 
-        # set in the SFT branch below; left as None for return_schedule_plan or
-        # the non-SFT path so the original loss_function is used.
         lm_head_forward = None
         if return_schedule_plan:
             assert not args.enable_mtp_training, "MTP training should not be enabled when using combined 1f1b"
@@ -1795,18 +1796,7 @@ def train_one_step(
             # chunked-logits incompatibility is enforced as a hard assert in
             # arguments.py.relax_validate_args, so bypass mode is guaranteed
             # False here — no runtime fallback or advisory needed.
-            if use_indexer_replay:
-                with IndexerReplay.forward_stage():
-                    output_tensor = model.build_schedule_plan(
-                        input_ids=batch["tokens"],
-                        position_ids=None,
-                        attention_mask=None,
-                        labels=None,
-                        packed_seq_params=batch["packed_seq_params"],
-                        loss_mask=batch["full_loss_masks"],
-                        padding_mask=batch.get("padding_mask"),
-                    )
-            else:
+            with replay_stage():
                 output_tensor = model.build_schedule_plan(
                     input_ids=batch["tokens"],
                     position_ids=None,
@@ -1866,48 +1856,30 @@ def train_one_step(
                     inner = inner.module
                 inner.pg_collection.cp = mpu.get_dynamic_data_context_parallel_groups(group_size=dynamic_cp_size)
 
-            # SFT chunking defers the main lm_head into the loss. MTP-only
-            # bypasses that main head entirely while preserving the preceding
-            # MTP head calls that build the auxiliary-loss autograd graph.
+            # Choose when to project. The batch's row plan only affects the deferred loss.
             if response_head or grpo_response_head:
-                with _bypass_output_layer(
-                    model, recompute_chunks=True, grpo_response_head=grpo_response_head
-                ) as lm_head_forward:
-                    if use_indexer_replay:
-                        with IndexerReplay.forward_stage():
-                            output_tensor = model(**forward_kwargs)
-                    else:
-                        output_tensor = model(**forward_kwargs)
+                head = _bypass_output_layer(model, recompute_chunks=True, grpo_response_head=grpo_response_head)
             elif should_bypass_main_output_layer(args):
-                mtp_enabled = args.enable_mtp_training
                 head_config = get_model_config(model)
                 fused_linear = (
                     head_config.cross_entropy_loss_fusion and head_config.cross_entropy_fusion_impl == "linear"
                 )
-                mtp_output_layer_calls = _native_mtp_output_calls(args, model)
-                # Chunked SFT returns hidden states. Keep the full sequence in
-                # model precision; the loss upcasts each bounded logits chunk.
+                recompute_loss = getattr(args, "recompute_loss_function", False)
                 if args.sft_chunked_logits and (args.fp16 or args.bf16):
                     forward_kwargs["fp32_output"] = False
-                with _bypass_output_layer(
+                head = _bypass_output_layer(
                     model,
-                    mtp_output_layer_calls=mtp_output_layer_calls,
+                    mtp_output_layer_calls=_native_mtp_output_calls(args, model),
                     gather_passthrough=not mtp_only,
-                    unfused_head_wgrad=(not mtp_enabled and getattr(args, "recompute_loss_function", False)),
-                    recompute_chunks=not mtp_only and getattr(args, "recompute_loss_function", False),
+                    unfused_head_wgrad=not args.enable_mtp_training and recompute_loss,
+                    recompute_chunks=not mtp_only and recompute_loss,
                     fused_linear_ce=bool(args.sft_chunked_logits and (Envs.RELAX_SFT_FUSED_LINEAR_CE or fused_linear)),
-                ) as lm_head_forward:
-                    if use_indexer_replay:
-                        with IndexerReplay.forward_stage():
-                            output_tensor = model(**forward_kwargs)
-                    else:
-                        output_tensor = model(**forward_kwargs)
+                )
             else:
-                if use_indexer_replay:
-                    with IndexerReplay.forward_stage():
-                        output_tensor = model(**forward_kwargs)
-                else:
-                    output_tensor = model(**forward_kwargs)
+                head = nullcontext()
+
+            with head as lm_head_forward, replay_stage():
+                output_tensor = model(**forward_kwargs)
 
         output_tensor = _unwrap_single_sequence_cp_output(output_tensor, batch)
 

@@ -363,7 +363,10 @@ def validate_fsdp_turbo_args(args) -> None:
             )
         if args.advantage_estimator != "grpo":
             problems.append("only --advantage-estimator grpo is implemented for fsdp_turbo RL")
-        for name in ("normalize_advantages", "use_tis", "use_opd", "use_opsm", "custom_pg_loss_reducer_function_path"):
+        # use_tis is implemented in grpo_microbatch_loss (vanilla TIS plus
+        # --custom-tis-function-path); use_rollout_logprobs + use_tis is
+        # rejected globally in relax_validate_args.
+        for name in ("normalize_advantages", "use_opd", "use_opsm", "custom_pg_loss_reducer_function_path"):
             if getattr(args, name):
                 problems.append(f"--{name.replace('_', '-')} is not implemented for fsdp_turbo RL")
         if args.entropy_coef != 0:

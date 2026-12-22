@@ -22,6 +22,8 @@ def main() -> None:
     if args.profile == "cu12":
         expected.pop("numpy")
         expected.pop("nvidia-nccl-cu13")
+    else:
+        expected["nvidia-cublas"] = "13.4.3.11"
     for package, version in expected.items():
         if md.version(package) != version:
             raise ValueError(f"{package}: expected {version}, got {md.version(package)}")
