@@ -210,10 +210,12 @@ def test_chunked_grpo_main_bypass_preserves_detached_mtp_calls(monkeypatch):
     torch.testing.assert_close(main_logits, head(hidden[:2])[0], rtol=0, atol=0)
 
 
-def test_grpo_non_last_pipeline_stage_keeps_hidden_states(monkeypatch):
+@pytest.mark.parametrize("last_pp_rank", [False, True])
+def test_grpo_non_output_chunk_keeps_hidden_states(monkeypatch, last_pp_rank):
     training = pytest.importorskip("relax.backends.megatron.model", exc_type=ImportError)
-    monkeypatch.setattr(training.mpu, "is_pipeline_last_stage", lambda: False)
+    monkeypatch.setattr(training.mpu, "is_pipeline_last_stage", lambda: last_pp_rank)
     stage = torch.nn.Module()
+    stage.post_process = False  # An earlier VPP chunk can live on the last physical rank.
     stage.output_layer = torch.nn.Identity()
     hidden = torch.randn(4, 1, 8, requires_grad=True)
     with training._bypass_output_layer(stage, grpo_response_head=True) as project:
