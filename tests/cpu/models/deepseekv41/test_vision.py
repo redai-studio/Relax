@@ -10,7 +10,13 @@ import torch
 from safetensors.torch import save_file
 
 from relax.models.deepseekv41.thd.images import HostImagePatches, pack_image_inputs
-from relax.models.deepseekv41.vision import FrozenVisionInput, VisionAttention, VisionConfig, VisionInput
+from relax.models.deepseekv41.vision import (
+    FrozenVisionInput,
+    VisionAttention,
+    VisionConfig,
+    VisionInput,
+    plan_vision_batches,
+)
 
 
 def test_bshd_accepts_text_only_batches_and_rejects_image_inputs() -> None:
@@ -98,6 +104,46 @@ def test_frozen_image_span_preserves_row_order_and_text_gradients_across_shards(
     torch.testing.assert_close(other, actual)
     frozen.release()
     torch.testing.assert_close(frozen.merge(text, patches, [(4, 5)], [(2, 8)], 0), actual)
+
+
+def test_vision_lookahead_keeps_same_grid_images_separate_across_microbatches() -> None:
+    config = VisionConfig(16, 2, 20, 1, 2, 10000.0, 3)
+    frozen = FrozenVisionInput("", asdict(config), language_width=12)
+    frozen.module = VisionInput(config, language_width=12).eval().requires_grad_(False)
+    for marker in (frozen.module.image_start, frozen.module.image_end, frozen.module.image_newline):
+        marker.zero_()
+
+    # The two images have the same shape but distinct pixels and reside on different shards.
+    patches = torch.randn(20, 3, 2, 2)
+    grid = torch.tensor([[4, 5]])
+    samples = [
+        None,
+        {"image_grid_hws": grid, "image_spans": torch.tensor([[2, 8]]), "pixel_values": -patches},
+        {"image_grid_hws": grid, "image_spans": torch.tensor([[14, 8]]), "pixel_values": patches},
+    ]
+    data = SimpleNamespace(
+        offset=1,
+        max_tokens_per_gpu=12,
+        micro_batch_indices=[[0], [0], [1], [2]],
+        dummy_micro_batch_offsets=set(),
+        rollout_data={"total_lengths": [4, 24, 24], "multimodal_train_inputs": samples},
+    )
+    group = SimpleNamespace(size=lambda: 2, rank=lambda: 1)
+    assert not plan_vision_batches(data, 3, group, pp_size=1, patch_size=2)
+    plans = plan_vision_batches(data, 3, group, pp_size=2, patch_size=2)
+    assert data.offset == 1 and set(plans) == {2, 3}
+    data.max_tokens_per_gpu = 7
+    assert not plan_vision_batches(data, 3, group, pp_size=2, patch_size=2)
+    text = torch.randn(12, 1, 12, requires_grad=True)
+    expected = frozen.merge(text, patches, [(4, 5)], [(14, 8)], 12)
+    first = frozen.merge(text, -patches, [(4, 5)], [(2, 8)], 12, group, plans.pop(2))
+    assert first is text and plans[3].local
+    actual = frozen.merge(text, patches, [(4, 5)], [(14, 8)], 12, group, plans.pop(3))
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    actual.sum().backward()
+    expected_grad = torch.ones_like(text)
+    expected_grad[2:10] = 0
+    torch.testing.assert_close(text.grad, expected_grad)
 
 
 def test_vision_replay_captures_actual_text_and_image_experts(monkeypatch):

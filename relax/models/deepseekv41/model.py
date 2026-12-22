@@ -339,6 +339,31 @@ class DeepSeekV41GPTModel(GPTModel):
     def _get_transformer_block_class(self) -> type[TransformerBlock]:
         return V41TransformerBlock
 
+    def _vision_group(self) -> torch.distributed.ProcessGroup | None:
+        vision_group = None
+        if getattr(self.config, "vision_dp_when_tp", False):
+            tp_size = self.pg_collection.tp.size()
+            if tp_size > 1 and not self.config.sequence_parallel:
+                raise ValueError("DeepSeek V4.1 vision DP with TP > 1 requires --sequence-parallel.")
+            # TP1 already has one disjoint embedding shard per CP rank.
+            vision_group = self.v41_cp_group if tp_size == 1 else getattr(self.pg_collection, "tp_cp", None)
+            group_size = (self.v41_cp_group.size() if self.v41_cp_group is not None else 1) * tp_size
+            if group_size > 1 and (vision_group is None or vision_group.size() != group_size):
+                raise ValueError("DeepSeek V4.1 vision DP requires the full TP x CP group.")
+        return vision_group
+
+    def prepare_vision_batches(self, data: Any, count: int) -> dict[int, Any]:
+        if self.v41_frozen_vision is None or not any(data.rollout_data.get("multimodal_train_inputs") or ()):
+            return {}
+        group = self._vision_group()
+        if group is None or group.size() <= 1:
+            return {}
+        from .vision import plan_vision_batches
+
+        return plan_vision_batches(
+            data, count, group, self.config.pipeline_model_parallel_size, self.v41_frozen_vision.config.patch_size
+        )
+
     def _release_transient_state(self, *, for_offload: bool = True) -> None:
         """Drop microbatch activation references, retaining frozen host-backed
         Engram tables."""
@@ -372,6 +397,7 @@ class DeepSeekV41GPTModel(GPTModel):
         pixel_values: torch.Tensor | HostImagePatches | None = None,
         image_grid_hws: Sequence[tuple[int, int]] = (),
         image_spans: Sequence[tuple[int, int]] = (),
+        vision_batch: Any = None,
     ) -> torch.Tensor:
         qkv_format = getattr(getattr(self, "config", None), "v41_qkv_format", "bshd")
         if (packed_seq_params is not None) != (qkv_format == "thd"):
@@ -427,20 +453,14 @@ class DeepSeekV41GPTModel(GPTModel):
                             padding_mask = padding_mask.narrow(
                                 1, self.pg_collection.tp.rank() * decoder_input.shape[0], decoder_input.shape[0]
                             ).contiguous()
-                    vision_group = None
-                    if getattr(self.config, "vision_dp_when_tp", False):
-                        tp_size = self.pg_collection.tp.size()
-                        if tp_size > 1 and not self.config.sequence_parallel:
-                            raise ValueError("DeepSeek V4.1 vision DP with TP > 1 requires --sequence-parallel.")
-                        # TP1 already has one disjoint embedding shard per CP rank.
-                        vision_group = (
-                            self.v41_cp_group if tp_size == 1 else getattr(self.pg_collection, "tp_cp", None)
-                        )
-                        group_size = layout.cp_size * tp_size
-                        if group_size > 1 and (vision_group is None or vision_group.size() != group_size):
-                            raise ValueError("DeepSeek V4.1 vision DP requires the full TP x CP group.")
                     decoder_input = self.v41_frozen_vision.merge(
-                        decoder_input, pixel_values, image_grid_hws, image_spans, global_start, group=vision_group
+                        decoder_input,
+                        pixel_values,
+                        image_grid_hws,
+                        image_spans,
+                        global_start,
+                        group=self._vision_group(),
+                        plan=vision_batch,
                     )
             return super().forward(
                 input_ids=input_ids,

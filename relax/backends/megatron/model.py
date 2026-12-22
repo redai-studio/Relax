@@ -1607,6 +1607,18 @@ def train_one_step(
     # the native schedule needs the fixed accumulation count.
     data_iterator, num_microbatches = _prepare_mtp_training_window(args, data_iterator, num_microbatches, model)
 
+    vision_batches = {}
+    if (
+        getattr(args, "vision_dp_when_tp", False)
+        and args.loss_type == "sft"
+        and not getattr(args, "dynamic_context_parallel", False)
+        and len(model) == 1
+        and isinstance(data_iterator[0], DataIterator)
+    ):
+        prepare_vision = getattr(unwrap_model(model[0]), "prepare_vision_batches", None)
+        if prepare_vision is not None:
+            vision_batches = prepare_vision(data_iterator[0], num_microbatches)
+
     main_loss_has_tokens = False
     packing_metrics = PackingMetrics()
 
@@ -1746,6 +1758,8 @@ def train_one_step(
             mm_inputs = batch.get("multimodal_train_inputs")
             if is_vl_model and mm_inputs:
                 forward_kwargs.update(mm_inputs)
+                if vision_batches:
+                    forward_kwargs["vision_batch"] = vision_batches.pop(data_iterator.offset - 1, None)
 
             # Score Centering upcasts response blocks internally.
             if (
