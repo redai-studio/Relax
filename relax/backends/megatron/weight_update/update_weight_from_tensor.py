@@ -48,6 +48,7 @@ from .utils import (
     drain_ipc_refs,
     raise_if_any_rank_failed,
     run_with_distributed_error_check,
+    validate_colocate_ipc_completion,
     validate_sglang_weight_sync_support,
 )
 
@@ -96,6 +97,19 @@ class UpdateWeightFromTensor:
                 lora_enabled=self.lora_enabled,
                 quantization_config=quantization_config,
             )
+            if dist.is_initialized():
+                # Synchronize local admission across Actor ranks before deriving
+                # `actor_weight_retention_requested`, `_route_experts`, and
+                # `_auto_route_candidate` so per-rank probe differences never
+                # diverge downstream collectives or retention checks.
+                try:
+                    gloo_group = get_gloo_group()
+                except RuntimeError:
+                    gloo_group = dist.group.WORLD
+                reasons: list[str | None] = [None] * dist.get_world_size(gloo_group)
+                dist.all_gather_object(reasons, shard_p2p_reject_reason, group=gloo_group)
+                if any(r is not None for r in reasons):
+                    shard_p2p_reject_reason = next(r for r in reasons if r is not None)
         self._use_shard_p2p = shard_p2p_reject_reason is None
         if args.use_shard_p2p_weight_sync and shard_p2p_reject_reason is not None:
             if not dist.is_initialized() or dist.get_rank() == 0:
@@ -123,6 +137,7 @@ class UpdateWeightFromTensor:
         self.actor_weight_retention_fallback_reason = "Actor GPU weight retention has not been validated"
         self._ipc_allocator_version: int | None = None
         self._ipc_bucket_allocator: IpcBucketAllocator | None = None
+        self._colocate_ipc_reclaim = False
 
         # Adapter-mode incremental-sync state (base-once + adapter-delta protocol) lives in the
         # shared LoraAdapterSync helper; the backend keeps only its in-memory transport below.
@@ -205,6 +220,7 @@ class UpdateWeightFromTensor:
         Global source rank (DP=TP=PP=0) creates NCCL for distributed. Map ranks
         to colocated IPC engines.
         """
+        self._colocate_ipc_reclaim = False
         if list(rollout_engines) != getattr(self, "rollout_engines", []):
             self._hf_weight_iterator.param_filter.reset()
         self.rollout_engines = rollout_engines
@@ -315,6 +331,8 @@ class UpdateWeightFromTensor:
         self._colocate_gpu_counts = tuple(colocate_gpu_counts)
         prev_sync_pgs = getattr(self, "process_groups_for_update", None)
         shard_p2p_disabled = False
+        sp2p_layouts: list[dict] | None = None
+        sp2p_err: str | None = None
         if self.use_distribute and getattr(self, "_shard_p2p_driver", None) is not None:
             from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import (
                 retire_rollout_engines,
@@ -341,6 +359,24 @@ class UpdateWeightFromTensor:
             self._shard_p2p_driver = None
             self._shard_p2p_bound_engines = ()
             self._shard_p2p_bound_gpu_counts = ()
+        if not self.use_distribute and self.rollout_engines:
+            # Defensive cross-rank guard in case `_use_shard_p2p` diverged after
+            # __init__ before conditional collectives (e.g. _query_receiver_layouts
+            # or expert routing).
+            sp2p_flags = [None] * dist.get_world_size(group)
+            dist.all_gather_object(sp2p_flags, bool(getattr(self, "_use_shard_p2p", False)), group=group)
+            if not all(sp2p_flags):
+                if getattr(self, "_shard_p2p_driver", None) is not None:
+                    self._shard_p2p_driver.close()
+                    self._shard_p2p_driver = None
+                    self._shard_p2p_bound_engines = ()
+                    self._shard_p2p_bound_gpu_counts = ()
+                if any(sp2p_flags):
+                    self._auto_route_candidate = False
+                    self._route_experts = False
+                if getattr(self, "_use_shard_p2p", False):
+                    self._use_shard_p2p = False
+                    shard_p2p_disabled = True
         if getattr(self, "_use_shard_p2p", False) and not self.use_distribute and self.rollout_engines:
             from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import (
                 retire_rollout_engines,
@@ -416,8 +452,19 @@ class UpdateWeightFromTensor:
                 timeout_minutes=self.args.distributed_timeout_minutes,
                 process_groups=None,
             )
+        cached_layouts = (
+            receiver_layouts
+            if not self.use_distribute and isinstance(receiver_layouts, list) and receiver_layouts
+            else None
+        )
+        if cached_layouts is None and sp2p_err is None and isinstance(sp2p_layouts, list) and sp2p_layouts:
+            cached_layouts = sp2p_layouts
         if getattr(self, "_auto_route_candidate", False) and explicit_placement and not self.use_distribute:
-            self._configure_auto_expert_routing(colocate_gpu_counts, colocate_gpu_offsets)
+            auto_layouts = self._configure_auto_expert_routing(
+                colocate_gpu_counts, colocate_gpu_offsets, receiver_layouts=cached_layouts
+            )
+            if cached_layouts is None and isinstance(auto_layouts, list) and auto_layouts:
+                cached_layouts = auto_layouts
 
         if self._route_experts and not getattr(self, "_auto_expert_routing", False):
             placement = (tuple(colocate_gpu_offsets), tuple(colocate_gpu_counts))
@@ -448,9 +495,9 @@ class UpdateWeightFromTensor:
             self._expert_routing_placement = placement
 
         if not getattr(self, "_use_shard_p2p", False):
-            self._configure_direct_experts(
-                colocate_gpu_counts, receiver_layouts=receiver_layouts if self.actor_weight_retention_enabled else None
-            )
+            direct_layouts = self._configure_direct_experts(colocate_gpu_counts, receiver_layouts=cached_layouts)
+            if cached_layouts is None and isinstance(direct_layouts, list) and direct_layouts:
+                cached_layouts = direct_layouts
 
         # Create IPC Gloo gather groups (only on first call; partitioning is
         # fixed across reconnects).
@@ -472,6 +519,62 @@ class UpdateWeightFromTensor:
             end = start + colocate_gpu_counts[i]
             if start <= dist.get_rank() < end:
                 self._ipc_engine = engine
+
+        self._configure_colocate_ipc_reclaim(
+            gathered_actor_node_ids,
+            engine_node_ids,
+            colocate_gpu_counts,
+            colocate_gpu_offsets,
+            receiver_layouts=cached_layouts,
+        )
+
+    def _configure_colocate_ipc_reclaim(
+        self,
+        actor_nodes: Sequence[str],
+        engine_nodes: Sequence[str],
+        counts: Sequence[int],
+        offsets: Sequence[int],
+        *,
+        receiver_layouts: list[dict] | None = None,
+    ) -> None:
+        """Agree on standard CUDA IPC completion support once per
+        connection."""
+        self._colocate_ipc_reclaim = False
+        if (
+            not self.args.colocate
+            or self.use_distribute
+            or getattr(self, "_use_shard_p2p", False)
+            or self._route_experts
+            or self.actor_weight_retention_enabled
+            or (self.lora_enabled and self.lora_adapter_mode)
+            or not self.rollout_engines
+        ):
+            return
+        group = get_gloo_group()
+        ready = torch.tensor(
+            [
+                int(
+                    torch.cuda.is_available()
+                    and device_utils.get_accelerator_type() == device_utils.AcceleratorType.CUDA
+                )
+            ],
+            dtype=torch.int32,
+            device="cpu",
+        )
+        # Placeholder ranks must take the same fence/error collectives as senders.
+        dist.all_reduce(ready, op=dist.ReduceOp.MIN, group=group)
+        if not ready.item():
+            return
+        reason = None
+        if not receiver_layouts:
+            receiver_layouts, reason = _query_receiver_layouts(self.rollout_engines, group)
+        if reason is None:
+            reason = validate_colocate_ipc_completion(
+                actor_nodes, engine_nodes, counts, offsets, receiver_layouts, self.args.rollout_num_gpus_per_engine
+            )
+        self._colocate_ipc_reclaim = reason is None
+        if reason is not None and dist.get_rank(group=group) == 0:
+            logger.info("Standard colocate IPC reclamation unavailable: %s", reason)
 
     def _retain_shard_p2p_fallback_groups(
         self, *, required_group_kinds: frozenset[str] = frozenset({"tp", "pp"})
@@ -591,14 +694,20 @@ class UpdateWeightFromTensor:
                 else f"retain {len(self.process_groups_for_update)} PP/EP/TP/ETP groups",
             )
 
-    def _configure_auto_expert_routing(self, gpu_counts: Sequence[int], gpu_offsets: Sequence[int]) -> None:
+    def _configure_auto_expert_routing(
+        self,
+        gpu_counts: Sequence[int],
+        gpu_offsets: Sequence[int],
+        *,
+        receiver_layouts: list[dict] | None = None,
+    ) -> list[dict] | None:
         """Negotiate BF16 routing before changing any receiver weights."""
         group = get_gloo_group()
         if self.actor_weight_retention_enabled:
             # Routed updates can resume generation before the Actor releases its GPU source.
             if dist.get_rank(group=group) == 0:
                 logger.info("Automatic BF16 expert routing disabled for retained Actor weights")
-            return
+            return None
         configure = getattr(self._hf_weight_iterator, "configure_expert_routing", None)
         ready = torch.tensor(
             [
@@ -619,8 +728,11 @@ class UpdateWeightFromTensor:
         )
         dist.all_reduce(ready, op=dist.ReduceOp.MIN, group=group)
         if not ready.item():
-            return
-        receivers, reason = _query_receiver_layouts(self.rollout_engines, group)
+            return None
+        receivers, reason = (
+            _query_receiver_layouts(self.rollout_engines, group) if not receiver_layouts else (receiver_layouts, None)
+        )
+        queried_layouts = receivers if reason is None and receivers else None
         layout = None
         try:
             if reason is not None or not receivers or len(receivers) != len(gpu_counts):
@@ -642,10 +754,11 @@ class UpdateWeightFromTensor:
             configure(None)
         if dist.get_rank(group=group) == 0:
             logger.info("Weight sync BF16 expert routing: %s", layout if agreed.item() else reason or "peer rejected")
+        return queried_layouts
 
     def _configure_direct_experts(
         self, gpu_counts: Sequence[int], *, receiver_layouts: list[dict] | None = None
-    ) -> None:
+    ) -> list[dict] | None:
         """Negotiate one fast path using actual training and receiver
         capabilities."""
         configure = getattr(self._hf_weight_iterator, "configure_direct_experts", None)
@@ -659,7 +772,7 @@ class UpdateWeightFromTensor:
         ):
             if configure is not None:
                 configure(None)
-            return
+            return None
         group = get_gloo_group()
         ready = torch.tensor(
             [int(configure is not None and bool(getattr(self._hf_weight_iterator, "_bf16_expert_buckets", None)))],
@@ -670,12 +783,11 @@ class UpdateWeightFromTensor:
         if not ready.item():
             if configure is not None:
                 configure(None)
-            return
+            return None
         receivers, reason = (
-            _query_receiver_layouts(self.rollout_engines, group)
-            if receiver_layouts is None
-            else (receiver_layouts, None)
+            _query_receiver_layouts(self.rollout_engines, group) if not receiver_layouts else (receiver_layouts, None)
         )
+        queried_layouts = receivers if reason is None and receivers else None
         layout = None
         if reason is None:
             try:
@@ -710,6 +822,7 @@ class UpdateWeightFromTensor:
                 "packed BF16 direct" if self._direct_expert_layout else "standard HF",
                 self._direct_expert_layout or reason or "source expert mapping/geometry requires HF loading",
             )
+        return queried_layouts
 
     @torch.no_grad()
     @tracing.traced(tracing.stages.actor_publish_weights)
@@ -756,7 +869,8 @@ class UpdateWeightFromTensor:
         # otherwise NCCL-path engines see torn reads and stale radix-KV cache.
         all_engines = list(self.rollout_engines) + list(self.distributed_rollout_engines)
 
-        rank = dist.get_rank()
+        rank = dist.get_rank(group=get_gloo_group())
+        reclaim_ipc = not retained and not self._route_experts and self._colocate_ipc_reclaim
 
         def call_engines(method: str, **kwargs) -> None:
             if self._route_experts or retained:
@@ -812,6 +926,7 @@ class UpdateWeightFromTensor:
         prev_long_lived_tensors = None
         current_refs: list[ObjectRef] = []
         long_lived_tensors = None
+        hf_named_tensors = None
         try:
             with export_ctx:
                 hf_chunks = (
@@ -852,6 +967,9 @@ class UpdateWeightFromTensor:
             # waits occur on the successful pipelined path.
             drain_ipc_refs(prev_refs + current_refs)
             del prev_long_lived_tensors, long_lived_tensors
+        if reclaim_ipc:
+            # The final exported chunk may otherwise survive until this method returns.
+            del hf_named_tensors, hf_chunks
 
         # All ranks must finish sending before rank 0 triggers Marlin repack,
         # otherwise engines in slower gather groups may still be processing
@@ -862,17 +980,26 @@ class UpdateWeightFromTensor:
         defer_generation = (
             getattr(self.args, "inference_recovery", False) and self.args.colocate and not self.args.hybrid
         )
-        if retained and not self._route_experts:
+        if (retained and not self._route_experts) or reclaim_ipc:
             # Fence receiver reads before repacking or releasing the Actor GPU source.
             serialized_empty = [
                 MultiprocessingSerializer.serialize([], output_str=True)
             ] * self.args.rollout_num_gpus_per_engine
-            call_engines(
-                "update_weights_from_tensor",
+            fence_kwargs = dict(
                 serialized_named_tensors=serialized_empty,
                 load_format=NATIVE_SYNC_FENCE_LOADER,
                 flush_cache=False,
             )
+            if reclaim_ipc:
+                self._call_engines_and_wait(self.rollout_engines, "update_weights_from_tensor", **fence_kwargs)
+
+                def reclaim_colocate_ipc() -> None:
+                    if self._ipc_engine is not None:
+                        torch.cuda.ipc_collect()
+
+                run_with_distributed_error_check(reclaim_colocate_ipc, get_gloo_group())
+            else:
+                call_engines("update_weights_from_tensor", **fence_kwargs)
         if postprocess_weights:
             call_engines("post_process_weights", restore_weights_before_load=False, post_process_quantization=True)
         if not explicit_expert_routing:
@@ -922,8 +1049,18 @@ class UpdateWeightFromTensor:
         self._hf_weight_iterator.param_filter.begin(("rollout",), gloo_group)
 
         all_engines = list(self.rollout_engines)
+        is_compressed_tensors = bool(
+            self.quantization_config and self.quantization_config.get("quant_method") == "compressed-tensors"
+        )
         self._call_engines_and_wait(all_engines, "pause_generation")
         self._call_engines_and_wait(all_engines, "flush_cache")
+        if is_compressed_tensors:
+            self._call_engines_and_wait(
+                all_engines,
+                "post_process_weights",
+                restore_weights_before_load=True,
+                post_process_quantization=False,
+            )
         self._call_engines_and_wait(all_engines, "begin_weight_update")
         dist.barrier(group=gloo_group)
 
@@ -975,7 +1112,18 @@ class UpdateWeightFromTensor:
                 baseline_log_suffix="; released non-fallback NCCL PGs",
             )
 
-        if self._shard_p2p_driver is None or self._shard_p2p_bound_engines != tuple(all_engines):
+        need_bind = self._shard_p2p_driver is None or self._shard_p2p_bound_engines != tuple(all_engines)
+        if not need_bind and self._shard_p2p_driver is not None:
+            need_bind = self._shard_p2p_driver.check_eplb_layout_changed(
+                rollout_engines=all_engines,
+                async_rpc_launcher=_launch_shard_p2p_rpc,
+                rpc_waiter=ray.get,
+            )
+        if need_bind:
+            # Invalidate prior bound state up-front so any failure during planning,
+            # fallback finalization, or PG retention never leaves stale bound markers.
+            self._shard_p2p_bound_engines = ()
+            self._shard_p2p_bound_gpu_counts = ()
             slot_bytes = max(1, int(self.args.shard_p2p_staging_buffer_size)) * 1024 * 1024
             try:
                 prep_err: str | None = None
@@ -1017,25 +1165,27 @@ class UpdateWeightFromTensor:
                     async_rpc_launcher=_launch_shard_p2p_rpc,
                     rpc_waiter=ray.get,
                     engine_gpu_counts=gpu_counts,
-                    replica_total_bytes=logical_total_bytes if logical_total_bytes > 0 else None,
+                    replica_total_bytes=None
+                    if self.quantization_config
+                    else (logical_total_bytes if logical_total_bytes > 0 else None),
                 )
+                direct_megatron, fallback_bytes = self._shard_p2p_source.finalize_fallback_plan(
+                    rank=rank,
+                    world_size=world_size,
+                    gloo_group=gloo_group,
+                    local_megatron_to_logical=m2l,
+                    direct_logical_params=schedule.direct_logical_params,
+                    parallel_coords=self._shard_p2p_parallel_coords,
+                )
+                required_pg_kinds = self._shard_p2p_source.required_fallback_group_kinds
+                if required_pg_kinds != self._shard_p2p_fallback_group_kinds:
+                    self._retain_shard_p2p_fallback_groups(required_group_kinds=required_pg_kinds)
             except Exception:
                 self._shard_p2p_bound_engines = ()
                 self._shard_p2p_bound_gpu_counts = ()
                 raise
-            direct_megatron, fallback_bytes = self._shard_p2p_source.finalize_fallback_plan(
-                rank=rank,
-                world_size=world_size,
-                gloo_group=gloo_group,
-                local_megatron_to_logical=m2l,
-                direct_logical_params=schedule.direct_logical_params,
-                parallel_coords=self._shard_p2p_parallel_coords,
-            )
             self._shard_p2p_bound_engines = tuple(all_engines)
             self._shard_p2p_bound_gpu_counts = tuple(gpu_counts)
-            required_pg_kinds = self._shard_p2p_source.required_fallback_group_kinds
-            if required_pg_kinds != self._shard_p2p_fallback_group_kinds:
-                self._retain_shard_p2p_fallback_groups(required_group_kinds=required_pg_kinds)
             if rank == 0:
                 total_model_bytes = self._shard_p2p_source.last_total_model_bytes
                 if total_model_bytes > 0:
@@ -1071,6 +1221,7 @@ class UpdateWeightFromTensor:
             self._shard_p2p_bound_engines = ()
             self._shard_p2p_bound_gpu_counts = ()
 
+        quant_recipes = getattr(self._shard_p2p_source, "quant_recipes", None) or None
         if audit is not None:
             # 3) Run Direct P2P in Triton VERIFY=True mode bit-for-bit against live native weights,
             # 4) then zero all SGLang parameters on GPU (~0.02s) so any unwritten param is caught loudly.
@@ -1081,6 +1232,7 @@ class UpdateWeightFromTensor:
                 source_tensors=source_tensors,
                 sync_rpc_launcher=_launch_shard_p2p_rpc,
                 on_error=_reset_bound_engines,
+                quant_recipes=quant_recipes,
             )
 
         t_direct0 = monotonic()
@@ -1092,6 +1244,7 @@ class UpdateWeightFromTensor:
                 rollout_engines=all_engines,
                 async_rpc_launcher=_launch_shard_p2p_rpc,
                 rpc_waiter=ray.get,
+                quant_recipes=quant_recipes,
             )
         except Exception:
             self._shard_p2p_bound_engines = ()
@@ -1136,6 +1289,13 @@ class UpdateWeightFromTensor:
         defer_generation = (
             getattr(self.args, "inference_recovery", False) and self.args.colocate and not self.args.hybrid
         )
+        if is_compressed_tensors:
+            self._call_engines_and_wait(
+                all_engines,
+                "post_process_weights",
+                restore_weights_before_load=False,
+                post_process_quantization=True,
+            )
         self._call_engines_and_wait(all_engines, "end_weight_update")
         self._call_engines_and_wait(all_engines, "update_weight_version", weight_version=str(self.weight_version))
         if not defer_generation:

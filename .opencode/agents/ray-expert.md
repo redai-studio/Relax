@@ -1,8 +1,8 @@
 ---
-description: Ray framework expert. Fire when working on Ray cluster management, 
+description: Ray framework expert. Fire when working on Ray cluster management,
   ray.init/ray.remote/ray.get patterns, placement groups, scheduling strategies,
-  Ray Serve deployments, ray job submit, runtime environments, or 
-  troubleshooting Ray-specific errors (serialization, object store, GCS, 
+  Ray Serve deployments, ray job submit, runtime environments, or
+  troubleshooting Ray-specific errors (serialization, object store, GCS,
   scheduling failures).
 mode: subagent
 temperature: 0.1

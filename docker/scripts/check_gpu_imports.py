@@ -34,6 +34,19 @@ def main() -> None:
 
     assert torch.cuda.is_available(), "GPU/driver unavailable"
     import_module("transformer_engine.pytorch")
+    if torch.version.cuda.startswith("13."):
+        import transformer_engine_torch as tex
+
+        version = tex.get_cublasLt_version()
+        assert version == 130403, f"Unexpected cuBLASLt version: {version}"
+        root = Path(md.distribution("nvidia-cublas").locate_file("nvidia/cu13/lib"))
+        expected = {(root / name).resolve() for name in ("libcublas.so.13", "libcublasLt.so.13")}
+        mapped = {
+            Path(line.split()[-1]).resolve()
+            for line in Path("/proc/self/maps").read_text().splitlines()
+            if "/libcublas" in line
+        }
+        assert mapped == expected, f"Expected cuBLAS libraries {expected}, got {mapped}"
     import_module("sgl_kernel")
     expected_sglang = os.environ.get("RELAX_SGLANG_VERSION")
     if expected_sglang:

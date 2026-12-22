@@ -290,6 +290,7 @@ class DeviceDirectBackend(CommBackend):
         self._shard_p2p_bound_signature: Optional[frozenset] = None
         self._shard_p2p_active_topology_signature: Optional[frozenset] = None
         self._shard_p2p_direct_megatron_params: frozenset[str] = frozenset()
+        self._shard_p2p_quant_recipes: dict[str, Any] = {}
         self._shard_p2p_has_fallback_non_experts: bool = False
         self._shard_p2p_has_fallback_experts: bool = False
         self._shard_p2p_sync_seq: int = 0
@@ -421,6 +422,7 @@ class DeviceDirectBackend(CommBackend):
         self._shard_p2p_bound_signature = None
         self._shard_p2p_active_topology_signature = None
         self._shard_p2p_direct_megatron_params = frozenset()
+        self._shard_p2p_quant_recipes = {}
         self._shard_p2p_has_fallback_non_experts = False
         self._shard_p2p_has_fallback_experts = False
 
@@ -768,6 +770,11 @@ class DeviceDirectBackend(CommBackend):
             if outcome[0] is not None:
                 raise RuntimeError(f"Rollout weight group PP{source['pp_rank']} rebuild failed: {outcome[0]}")
 
+        sp2p_flags = [None] * dist.get_world_size(group)
+        dist.all_gather_object(sp2p_flags, bool(getattr(self, "_use_shard_p2p", False)), group=group)
+        if not all(sp2p_flags):
+            self._use_shard_p2p = False
+            self._close_shard_p2p()
         if getattr(self, "_use_shard_p2p", False):
             self._validate_shard_p2p_receivers(group, health_source)
 
@@ -1210,11 +1217,7 @@ class DeviceDirectBackend(CommBackend):
         # non expert params
         pbar = tqdm(desc=f"[{self._group_name}] Update weights") if self._is_pp_src_rank else None
         use_shard_p2p_step = (
-            getattr(self, "_use_shard_p2p", False)
-            and not actor_fwd_only
-            and not self._lora_enabled
-            and not self.quantization_config
-            and not managed
+            getattr(self, "_use_shard_p2p", False) and not actor_fwd_only and not self._lora_enabled and not managed
         )
         if use_shard_p2p_step:
             self._rollout_version_updated_by_bucket = False
@@ -1566,7 +1569,17 @@ class DeviceDirectBackend(CommBackend):
             self._shard_p2p_driver is None
             or self._shard_p2p_bound_signature != self._shard_p2p_active_topology_signature
         )
+        if not need_bind and self._shard_p2p_driver is not None:
+            need_bind = self._shard_p2p_driver.check_eplb_layout_changed(
+                rollout_engines=ordered_engines,
+                async_rpc_launcher=_launch_shard_p2p_rpc,
+                rpc_waiter=ray.get,
+            )
         if need_bind:
+            # Invalidate prior bound state up-front so any failure during rebind
+            # leaves bound signature cleared and forces clean rebind on retry.
+            self._shard_p2p_bound_signature = None
+            self._shard_p2p_quant_recipes = {}
             slot_bytes = max(1, int(getattr(self.args, "shard_p2p_staging_buffer_size", 128))) * 1024 * 1024
             try:
                 prep_err: str | None = None
@@ -1575,6 +1588,7 @@ class DeviceDirectBackend(CommBackend):
                 m2l: dict[str, set[str]] = {}
                 candidate_specs: dict[str, dict[str, Any]] = {}
                 source_tensors: dict[str, torch.Tensor] = {}
+                quant_recipes: dict[str, Any] = {}
                 try:
                     if self._shard_p2p_driver is None or self._shard_p2p_driver.slot_bytes != slot_bytes:
                         if self._shard_p2p_driver is not None:
@@ -1594,6 +1608,8 @@ class DeviceDirectBackend(CommBackend):
                         bridge_converter=self._bridge_converter,
                         args=self.args,
                         parallel_coords=self._shard_p2p_parallel_coords,
+                        quantization_config=self.quantization_config,
+                        out_quant_recipes=quant_recipes,
                     )
                 except Exception as exc:
                     prep_err = str(exc) or type(exc).__name__
@@ -1620,28 +1636,32 @@ class DeviceDirectBackend(CommBackend):
                     rpc_waiter=ray.get,
                     engine_gpu_counts=ordered_gpu_counts,
                     source_is_live_gpu=source_is_live_gpu,
-                    replica_total_bytes=logical_total_bytes if logical_total_bytes > 0 else None,
+                    replica_total_bytes=None
+                    if (self.quantization_config or quant_recipes)
+                    else (logical_total_bytes if logical_total_bytes > 0 else None),
                 )
+                direct_megatron = resolve_direct_megatron_params(
+                    rank=rank,
+                    world_size=world_size,
+                    gloo_group=gloo_group,
+                    local_megatron_to_logical=m2l,
+                    direct_logical_params=schedule.direct_logical_params,
+                    local_weights=local_weights,
+                    parallel_coords=self._shard_p2p_parallel_coords,
+                )
+                local_fb_non_exp = any(
+                    ".experts." not in name and name not in direct_megatron for name, _ in local_weights
+                )
+                local_fb_exp = any(".experts." in name and name not in direct_megatron for name, _ in local_weights)
+                fb_flags = torch.tensor([int(local_fb_non_exp), int(local_fb_exp)], dtype=torch.int32, device="cpu")
+                dist.all_reduce(fb_flags, op=dist.ReduceOp.MAX, group=gloo_group)
             except Exception:
                 self._shard_p2p_bound_signature = None
+                self._shard_p2p_quant_recipes = {}
                 raise
-            direct_megatron = resolve_direct_megatron_params(
-                rank=rank,
-                world_size=world_size,
-                gloo_group=gloo_group,
-                local_megatron_to_logical=m2l,
-                direct_logical_params=schedule.direct_logical_params,
-                local_weights=local_weights,
-                parallel_coords=self._shard_p2p_parallel_coords,
-            )
-            local_fb_non_exp = any(
-                ".experts." not in name and name not in direct_megatron for name, _ in local_weights
-            )
-            local_fb_exp = any(".experts." in name and name not in direct_megatron for name, _ in local_weights)
-            fb_flags = torch.tensor([int(local_fb_non_exp), int(local_fb_exp)], dtype=torch.int32, device="cpu")
-            dist.all_reduce(fb_flags, op=dist.ReduceOp.MAX, group=gloo_group)
 
             self._shard_p2p_direct_megatron_params = direct_megatron
+            self._shard_p2p_quant_recipes = quant_recipes
             self._shard_p2p_has_fallback_non_experts = bool(fb_flags[0].item())
             self._shard_p2p_has_fallback_experts = bool(fb_flags[1].item())
             self._shard_p2p_bound_signature = self._shard_p2p_active_topology_signature
@@ -1671,7 +1691,12 @@ class DeviceDirectBackend(CommBackend):
         else:
             assert self._shard_p2p_driver is not None and self._shard_p2p_driver.schedule is not None
             my_slots = self._shard_p2p_driver.schedule.slots_by_src.get(rank, ())
-            needed_params = {pname for slot in my_slots for pname, _, _, _ in slot.source_chunk.param_slices}
+            q_recipes = self._shard_p2p_quant_recipes
+            needed_params = {
+                (q_recipes[pname].base_param if pname in q_recipes else pname)
+                for slot in my_slots
+                for pname, _, _, _ in slot.source_chunk.param_slices
+            }
             source_tensors = {
                 name: tensor.detach() for name, tensor in self._iter_shard_p2p_local_weights() if name in needed_params
             }
@@ -1687,6 +1712,7 @@ class DeviceDirectBackend(CommBackend):
             timeout_s=max(360.0, 120.0 * num_waves + 120.0),
         )
 
+        active_quant_recipes = self._shard_p2p_quant_recipes or None
         if audit is not None:
             self._shard_p2p_sync_seq += 1
             audit.run_pre_sync_verify(
@@ -1695,6 +1721,7 @@ class DeviceDirectBackend(CommBackend):
                 source_tensors=source_tensors,
                 sync_rpc_launcher=_launch_sync_rpc,
                 on_error=_reset_bound_signature,
+                quant_recipes=active_quant_recipes,
             )
 
         t_direct0 = time.monotonic()
@@ -1706,6 +1733,7 @@ class DeviceDirectBackend(CommBackend):
                 rollout_engines=ordered_engines,
                 async_rpc_launcher=_launch_sync_rpc,
                 rpc_waiter=ray.get,
+                quant_recipes=active_quant_recipes,
             )
         except Exception:
             # Force clean rebind on the next recovery step after any mid-sync failure.
@@ -1755,7 +1783,9 @@ class DeviceDirectBackend(CommBackend):
         Returns the synchronized updated buffer size in bytes on every rank in
         the PP stage.
         """
-        if self._use_bridge and name.endswith(".per_layer_embedding.ple_embedding.ngram_embedding.weight"):
+        from relax.backends.megatron.weight_update.qwen_ple_filter import is_bridge_ple_table
+
+        if self._use_bridge and is_bridge_ple_table(name):
             return self._update_ple_weight_from_distributed(
                 name,
                 param,
@@ -1832,7 +1862,7 @@ class DeviceDirectBackend(CommBackend):
         skip_rollout: bool = False,
         src_err_box: list[Exception | None] | None = None,
     ) -> int:
-        """Keep every TP rank in Bridge's shard collectives; only src sends."""
+        """Assemble shards on all row owners and send from the source."""
 
         def send_from_source(action: Callable[[], Any]) -> Any:
             return self._sync_pp_src_action(action, context=f"PLE update {name}")
@@ -1860,7 +1890,7 @@ class DeviceDirectBackend(CommBackend):
 
         export_hf = not actor_fwd_only and not self._lora_skip_rollout_base and not skip_rollout
         if export_hf and getattr(self.args, "use_megatron_fsdp", False):
-            # Bridge streams TP-local rows. Undo only DP sharding, once for both consumers.
+            # Bridge streams local rows. Undo only DP sharding, once for both consumers.
             local_rows = self._megatron.fsdp_gather_local_param(local_rows, name)
 
         if not rollout_only:
@@ -1880,7 +1910,7 @@ class DeviceDirectBackend(CommBackend):
             return flush_rollout_bucket()
 
         if export_hf:
-            # PLE mappings expect TP-local rows and perform an all-reduce per
+            # PLE mappings expect local rows and perform an all-reduce per
             # HF shard. Neither gather the full table nor filter non-src ranks.
             with closing(self._bridge_converter.iter_ple_shards(name, local_rows)) as shards:
                 for converted in shards:
@@ -2480,7 +2510,7 @@ class RolloutEngine:
         self._hicache_weight_namespace = None
         self._api_request_kwargs = {"headers": {"Authorization": f"Bearer {api_key}"}} if api_key else {}
         self._admin_request_kwargs = {"headers": admin_headers} if admin_headers else {}
-        if node_info.get("metadata", {}).get("weight_versioned_hicache"):
+        if (node_info.get("metadata") or {}).get("weight_versioned_hicache"):
             from relax.backends.sglang.hicache_weight_namespace import HiCacheWeightNamespace, load_hicache_admin_key
 
             admin_key = load_hicache_admin_key()

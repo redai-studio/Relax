@@ -115,7 +115,16 @@ def _mirror_teacher_sglang_server_args(parser: Any) -> None:
                 final_kwargs["dest"] = f"{TEACHER_SGLANG_PREFIX}{original_dest}"
         final_kwargs["default"] = argparse.SUPPRESS
 
-        old_add_argument(*final_name_or_flags, **final_kwargs)
+        try:
+            old_add_argument(*final_name_or_flags, **final_kwargs)
+        except TypeError as exc:
+            # SGLang's deprecated-action classes set their own
+            # default=SUPPRESS inside __init__; forwarding another default
+            # raises "multiple values for keyword argument 'default'".
+            if "multiple values for keyword argument 'default'" not in str(exc):
+                raise
+            final_kwargs.pop("default", None)
+            old_add_argument(*final_name_or_flags, **final_kwargs)
 
     parser.add_argument = new_add_argument_wrapper
     try:
@@ -171,6 +180,11 @@ def build_teacher_engine_args(args: Any, overrides: dict[str, object]) -> Any:
     teacher_args.use_rollout_routing_replay = False
     teacher_args.use_rollout_indexer_replay = False
     teacher_args.use_rollout_mm_embedding_replay = False
+    # Memory-history dumps fan out through the rollout router, which the
+    # standalone teacher never joins: recording would only carry the
+    # stacks="all" overhead to the end of the job. GenRM gets the same
+    # treatment in GenRMEngine.init().
+    teacher_args.record_memory_history = False
     for key, value in overrides.items():
         setattr(teacher_args, f"sglang_{key}", value)
     return teacher_args

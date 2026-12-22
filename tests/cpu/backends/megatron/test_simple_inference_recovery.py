@@ -30,12 +30,9 @@ def _actor(backend, **args):
     return SimpleNamespace(args=SimpleNamespace(**args))
 
 
-@pytest.mark.parametrize("failed_updates", [0, 2], ids=["successful_sync", "retry_failed_sync"])
-def test_train_async_metrics_include_the_component_owned_tail(backend, monkeypatch, failed_updates):
-    from relax.distributed.ray import inference_sync
-    from relax.distributed.ray.actor_group import RayTrainGroup
+@pytest.fixture
+def step_clock(monkeypatch):
     from relax.utils import timer as timing
-    from relax.utils.training import train_metric_utils
 
     clock = [0.0]
     timing_state = timing.Timer()
@@ -48,6 +45,54 @@ def test_train_async_metrics_include_the_component_owned_tail(backend, monkeypat
 
     def advance(seconds):
         clock[0] += seconds
+
+    return timing_state, advance
+
+
+def test_checkpoint_save_is_excluded_from_next_step_wait(backend, monkeypatch, step_clock):
+    from relax.utils import timer as timing
+    from relax.utils.training import train_metric_utils
+
+    state, advance = step_clock
+    monkeypatch.setattr(state, "seq_lens", [], raising=False)
+    monkeypatch.setattr(train_metric_utils, "tracking_utils", Mock())
+    monkeypatch.setattr(backend, "save", lambda *args, **kwargs: advance(17))
+    monkeypatch.setattr(backend, "rotate_ckpt", Mock())
+    worker = object.__new__(backend.MegatronTrainRayActor)
+    worker.args = SimpleNamespace(
+        debug_rollout_only=False,
+        offload_train=False,
+        async_save=False,
+        save_hf=None,
+        save_lora_only=False,
+        wandb_always_use_train_step=False,
+        loss_type="policy_loss",
+    )
+    worker.role = "actor"
+    worker.model, worker.optimizer, worker.opt_param_scheduler = object(), object(), object()
+
+    # The previous step has logged its metrics. Real waiting on both sides of the save still counts.
+    state.start("train_wait")
+    advance(2)
+    worker.save_model(0)
+    advance(3)
+    with timing.inverse_timer("train_wait"), timing.timer("train"):
+        advance(7)
+    train_metric_utils.log_perf_data_raw(1, worker.args, is_primary_rank=True)
+    metrics = train_metric_utils.tracking_utils.log.call_args.args[1]
+    assert metrics["perf/save_model_time"] == 17
+    assert metrics["perf/train_wait_time"] == 5
+    assert metrics["perf/step_time"] == 12
+    assert metrics["perf/wait_time_ratio"] == 5 / 12
+
+
+@pytest.mark.parametrize("failed_updates", [0, 2], ids=["successful_sync", "retry_failed_sync"])
+def test_train_async_metrics_include_the_component_owned_tail(backend, monkeypatch, failed_updates, step_clock):
+    from relax.distributed.ray import inference_sync
+    from relax.distributed.ray.actor_group import RayTrainGroup
+    from relax.utils.training import train_metric_utils
+
+    timing_state, advance = step_clock
 
     def update_weights(step, **kwargs):
         advance(2)
@@ -146,8 +191,9 @@ def test_train_async_metrics_include_the_component_owned_tail(backend, monkeypat
     assert backend.train.call_args.args[1:4] == (worker.model, worker.optimizer, worker.opt_param_scheduler)
 
 
+@pytest.mark.parametrize("ultraep", [False, True])
 @pytest.mark.parametrize("mode", ["success", "export_error", "cleanup_error"])
-def test_colocate_cpu_export_preserves_training_state(backend, monkeypatch, mode):
+def test_colocate_cpu_export_preserves_training_state(backend, monkeypatch, mode, ultraep):
     events = []
     pool_alive = False
 
@@ -194,6 +240,7 @@ def test_colocate_cpu_export_preserves_training_state(backend, monkeypatch, mode
         fully_async=False,
         offload_train=True,
         enable_weights_backuper=True,
+        moe_enable_ultraep=ultraep,
         offload_rollout=True,
         distributed_timeout_minutes=1,
     )
@@ -213,15 +260,16 @@ def test_colocate_cpu_export_preserves_training_state(backend, monkeypatch, mode
     monkeypatch.setattr(backend, "destroy_process_groups", lambda: events.append("destroy"))
     monkeypatch.setattr(backend, "clear_memory", clear)
     monkeypatch.setattr(backend, "device_module", Mock())
+    teardown = ["clear", "exit"] + ([] if ultraep else ["destroy"])
     if mode != "success":
         with pytest.raises(RuntimeError, match="export failed|cleanup failed"):
             backend.MegatronTrainRayActor.recovery_update_weights_colocate(worker, ["new"], "lock", [1], [0])
-        assert events == ["enter"] + (["export"] if mode == "cleanup_error" else []) + ["clear", "exit", "destroy"]
+        assert events == ["enter"] + (["export"] if mode == "cleanup_error" else []) + teardown
         manager.onload_kv.remote.assert_not_called()
         manager.clear_num_new_engines.remote.assert_not_called()
     else:
         backend.MegatronTrainRayActor.recovery_update_weights_colocate(worker, ["new"], "lock", [1], [0])
-        assert events == ["enter", "export", "clear", "exit", "destroy"]
+        assert events == ["enter", "export"] + teardown
         manager.clear_num_new_engines.remote.assert_not_called()
     assert (worker.model, worker.optimizer, worker.opt_param_scheduler) == identities
     assert updater.weights_getter is getter
@@ -232,3 +280,29 @@ def test_colocate_cpu_export_preserves_training_state(backend, monkeypatch, mode
     worker.wake_up.assert_not_called()
     worker._train_state_offloader.reload.assert_not_called()
     backend.dist.destroy_process_group.assert_called_once_with("old_sender")
+
+
+@pytest.mark.parametrize("ultraep", [False, True])
+def test_checkpoint_preserves_ultraep_process_groups(backend, monkeypatch, ultraep):
+    worker = _actor(
+        backend,
+        debug_rollout_only=False,
+        offload_train=True,
+        moe_enable_ultraep=ultraep,
+        async_save=False,
+        save_lora_only=False,
+        save_hf=None,
+    )
+    worker.role = "actor"
+    worker._per_step_rollout = True
+    worker._flush_resident_sft_parameters = Mock()
+    worker._is_standard_dpo = Mock(return_value=False)
+    worker.model, worker.optimizer, worker.opt_param_scheduler = object(), object(), object()
+    for name in ("reload_process_groups", "save", "rotate_ckpt", "destroy_process_groups"):
+        monkeypatch.setattr(backend, name, Mock())
+
+    backend.MegatronTrainRayActor.save_model.__wrapped__(worker, 7)
+
+    backend.reload_process_groups.assert_called_once_with()
+    backend.save.assert_called_once()
+    assert backend.destroy_process_groups.call_count == (0 if ultraep else 1)

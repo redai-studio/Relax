@@ -1,9 +1,9 @@
 ---
 name: creating-skills
-description: Guide for creating Claude Code skills following Anthropic's 
-  official best practices. Use when user wants to create a new skill, build a 
-  skill, write SKILL.md, update an existing skill, or needs skill creation 
-  guidelines. Provides structure, frontmatter fields, naming conventions, and 
+description: Guide for creating Claude Code skills following Anthropic's
+  official best practices. Use when user wants to create a new skill, build a
+  skill, write SKILL.md, update an existing skill, or needs skill creation
+  guidelines. Provides structure, frontmatter fields, naming conventions, and
   new features like dynamic context injection and subagent execution.
 ---
 

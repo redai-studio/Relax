@@ -47,6 +47,7 @@ from .expert_gather import Bf16ExpertGather, PackedExpertGather, bucket_expert_p
 from .expert_layout import DirectExpertLayout
 from .expert_routing import ExpertLayout, ExpertRouter
 from .hf_weight_iterator_base import HfWeightIteratorBase
+from .qwen_ple_filter import is_bridge_ple_table
 
 
 logger = get_logger(__name__)
@@ -75,7 +76,6 @@ _FUSED_PAIR_FRAGMENTS = (
     (".compressor.wkv.", ".compressor.wgate."),
 )
 _PAIR_SENTINEL = "\x00"
-_QWEN4EXP_PLE_TABLE_SUFFIX = ".per_layer_embedding.ple_embedding.ngram_embedding.weight"
 
 
 def _is_lm_head(name: str) -> bool:
@@ -573,14 +573,14 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
                         [
                             (info, param)
                             for info, param in zip(bucket_infos, params, strict=True)
-                            if not info.name.endswith(_QWEN4EXP_PLE_TABLE_SUFFIX)
+                            if not is_bridge_ple_table(info.name)
                         ],
                         gdn_split_sizes=self._gdn_split_sizes,
                     )
                 )
                 t_gather_total += time.monotonic() - t_g0
             for info, param in zip(bucket_infos, params, strict=True):
-                if info.name.endswith(_QWEN4EXP_PLE_TABLE_SUFFIX):
+                if is_bridge_ple_table(info.name):
                     # Bridge's PLE mapping assembles one HF shard per TP collective.
                     # A full TP gather here would materialize the entire n-gram
                     # table (and convert() would retain all its shard views).
