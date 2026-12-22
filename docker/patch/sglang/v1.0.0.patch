@@ -8,7 +8,7 @@ index 10c2d89..89cec9e 100755
 +  "transformers==5.23.0",
    "uvicorn>=0.51",
 diff --git a/python/sglang/kernels/ops/attention/fla/chunk.py b/python/sglang/kernels/ops/attention/fla/chunk.py
-index eebaf7c..f0934cf 100644
+index eebaf7c..466fd98 100644
 --- a/python/sglang/kernels/ops/attention/fla/chunk.py
 +++ b/python/sglang/kernels/ops/attention/fla/chunk.py
 @@ -4,2 +4,3 @@
@@ -48,7 +48,7 @@ index eebaf7c..f0934cf 100644
 +        track_chunk_idx (Optional[torch.Tensor]):
 +            Per-sequence chunk index of that boundary; passed together with `track_state`.
 
-@@ -248,2 +264,47 @@ def chunk_gated_delta_rule(
+@@ -248,2 +264,46 @@ def chunk_gated_delta_rule(
      """
 +    fullcore = os.environ.get("RELAX_GDN_PREFILL_FULLCORE", "0")
 +    beta_bf16 = os.environ.get("RELAX_GDN_PREFILL_BETA_BF16", "0")
@@ -60,7 +60,7 @@ index eebaf7c..f0934cf 100644
 +        if q.dtype != torch.bfloat16 or beta.dtype not in (torch.float32, torch.bfloat16):
 +            raise RuntimeError("BF16 beta carrier requires BF16 QKV and FP32/BF16 beta")
 +        beta = beta.to(torch.bfloat16)
-+    # Graph tables, mapped outputs and FP32 snapshots require the native kernel.
++    # Target-version graph tables and mapped outputs belong to the native kernel.
 +    if (
 +        fullcore == "1"
 +        and q.is_cuda
@@ -72,7 +72,6 @@ index eebaf7c..f0934cf 100644
 +        and initial_state.dtype == torch.float32
 +        and initial_state_indices is not None
 +        and cu_seqlens is not None
-+        and track_state is None
 +        and all(
 +            value is None
 +            for value in (chunk_indices, chunk_offsets, out, output_indices)
@@ -96,7 +95,7 @@ index eebaf7c..f0934cf 100644
 +        )
 +
      assert q.dtype == k.dtype == v.dtype
-@@ -328,2 +389,4 @@ def chunk_gated_delta_rule(
+@@ -328,2 +388,4 @@ def chunk_gated_delta_rule(
          output_indices,
 +        track_state,
 +        track_chunk_idx,
@@ -6305,7 +6304,7 @@ index 152a104..f72f8ae 100644
 +
          # Use FA3 for SM90 (Hopper/H200)
 diff --git a/python/sglang/srt/layers/attention/linear/gdn_backend.py b/python/sglang/srt/layers/attention/linear/gdn_backend.py
-index 24fd722..9c86c40 100644
+index 24fd722..a4e131d 100644
 --- a/python/sglang/srt/layers/attention/linear/gdn_backend.py
 +++ b/python/sglang/srt/layers/attention/linear/gdn_backend.py
 @@ -1 +1,2 @@
@@ -6321,27 +6320,28 @@ index 24fd722..9c86c40 100644
 +        or os.environ.get("RELAX_GDN_PREFILL_FULLCORE") == "1"
 +        or os.environ.get("RELAX_GDN_PREFILL_BETA_BF16") == "1"
          or get_exec().deterministic.enable_deterministic_inference
-@@ -695,2 +700,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
-         self.kernel_dispatcher = self._create_kernel_dispatcher(backends)
-+        # The per-chunk states h are already rounded to the activation dtype.
-+        self.use_fp32_snapshots = (
-+            self.state_pool.mamba_cache.temporal.dtype == torch.float32
+@@ -1350,2 +1355,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
+
++    def _use_fp32_snapshots(self, ssm_states: torch.Tensor) -> bool:
++        return (
++            ssm_states.dtype == torch.float32
 +            and self.kernel_dispatcher.extend_kernel.supports_track_state_snapshot
 +        )
-         # Sized past the pool for attn_tp-padded warmup/MLP-sync batches (see helper).
-@@ -1391,2 +1401,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
++
+     def _forward_extend_in_graph(
+@@ -1391,2 +1402,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
          g, beta = self._prefill_gates(layer, a, b)
 +        # As in eager forward_extend: a snapshot-capable kernel writes each tracked
 +        # row's FP32 chunk-boundary state, not the per-chunk states h.
 +        h_track = None
-+        if meta.track and self.use_fp32_snapshots:
++        if meta.track and self._use_fp32_snapshots(ssm_states):
 +            h_track = torch.empty(
 +                (meta.max_seqs, *ssm_states.shape[1:]),
 +                dtype=torch.float32,
 +                device=ssm_states.device,
 +            )
          core_attn_out, _, h = self.kernel_dispatcher.extend(
-@@ -1402,4 +1421,14 @@ class GDNAttnBackend(MambaAttnBackendBase):
+@@ -1402,4 +1422,14 @@ class GDNAttnBackend(MambaAttnBackendBase):
              chunk_offsets=meta.chunk_offsets,
 +            track_state=h_track,
 +            track_chunk_idx=meta.track_chunk_idx if h_track is not None else None,
@@ -6357,10 +6357,12 @@ index 24fd722..9c86c40 100644
 +            )
 +        elif meta.track:
              gdn_track_ssm_state(
-@@ -1634,3 +1663,3 @@ class GDNAttnBackend(MambaAttnBackendBase):
+@@ -1634,3 +1664,5 @@ class GDNAttnBackend(MambaAttnBackendBase):
                  and forward_metadata.track_ssm_h_src.numel() > 0
 -                and self.kernel_dispatcher.extend_kernel.supports_track_state_snapshot
-+                and self.use_fp32_snapshots
++                and self._use_fp32_snapshots(ssm_states)
++                # Fullcore eager prefill returns h and cannot write a snapshot buffer.
++                and os.environ.get("RELAX_GDN_PREFILL_FULLCORE") != "1"
              ):
 diff --git a/python/sglang/srt/layers/attention/linear/gdn_prefill_graph.py b/python/sglang/srt/layers/attention/linear/gdn_prefill_graph.py
 index 17bd633..5be2efd 100644
