@@ -1,7 +1,7 @@
 #!/bin/bash
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-# Shared Ray submission for text, OpenSearch-VL and packed multimodal SFT.
+# Recipes: text (default), opensearch, peak (short documents + LPT), 256k and 1m (long trajectories).
 set -eo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 : "${MODEL_DIR:?Set MODEL_DIR to the parent of Hy4-flash-base}"
@@ -9,7 +9,6 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 : "${TRAIN_FILE:?Set TRAIN_FILE to a messages JSONL relative to DATA_DIR}"
 : "${SAVE_DIR:?Set SAVE_DIR to the output root}"
 HF_CHECKPOINT="${MODEL_DIR}/${MODEL_NAME:-Hy4-flash-base}"
-EXP_NAME="${EXP_NAME:-hy4-flash-base-sft-32gpu}"
 if [[ ! -s "${DATA_DIR}/${TRAIN_FILE}" || ! -s "${HF_CHECKPOINT}/model.safetensors.index.json" ]]; then
     echo "Missing Hy4 data or HF index" >&2
     exit 1
@@ -21,6 +20,11 @@ source "${SCRIPT_DIR}/../../models/hy4-flash-base.sh"
 
 recipe="${1:-text}"
 if (( $# )); then shift; fi
+if [[ "$recipe" == peak ]]; then
+    : "${EXP_NAME:?Set a unique EXP_NAME for calibration}"
+fi
+EXP_NAME="${EXP_NAME:-hy4-flash-base-sft-32gpu}"
+oversize=skip
 cp_size=1
 chunk=1024
 workers=8
@@ -41,36 +45,56 @@ case "$recipe" in
         keep=1
         extra+=(--tool-key tools --eval-prompt-data opensearch_val "$DATA_DIR/val.jsonl" --eval-interval "${EVAL_INTERVAL:-100}")
         ;;
-    packed)
-        SEQ_LENGTH="${SEQ_LENGTH:-262144}"
-        GLOBAL_BATCH_SIZE="${GLOBAL_BATCH_SIZE:-800}"
+    peak|256k|1m|packed)
         cp_size=16
-        chunk=2048
-        workers=6
-        prefetch=32
+        # Keep the original packed entry point for custom lengths.
+        case "$recipe" in
+            peak|256k) SEQ_LENGTH=262144 ;;
+            1m) SEQ_LENGTH=1048576 ;;
+            packed) SEQ_LENGTH="${SEQ_LENGTH:-262144}" ;;
+        esac
+        if [[ "$recipe" == peak ]]; then
+            GLOBAL_BATCH_SIZE="${GLOBAL_BATCH_SIZE:-800}"
+            NUM_ROLLOUT="${NUM_ROLLOUT:-7}"
+            chunk=4096
+            workers=12
+        else
+            NUM_ROLLOUT="${NUM_ROLLOUT:-12}"
+            chunk=2048
+            workers=6
+            prefetch=32
+            if [[ "$SEQ_LENGTH" == 1048576 ]]; then
+                GLOBAL_BATCH_SIZE="${GLOBAL_BATCH_SIZE:-8}"
+                oversize=keep
+            else
+                GLOBAL_BATCH_SIZE="${GLOBAL_BATCH_SIZE:-64}"
+            fi
+        fi
         in_flight=3
         extra+=(
+            --actor-num-nodes 4 --actor-num-gpus-per-node 8 --bf16 --micro-batch-size 1
+            --sft-packing-strategy balanced --sft-invalid-multimodal-strategy error
             --moe-token-dispatcher-type flex --moe-flex-dispatcher-backend deepepv2
             --moe-flex-dispatcher-num-sms 96 --manual-gc --manual-gc-interval 10
             --train-env-vars '{"NCCL_CUMEM_ENABLE":"1"}'
         )
         ;;
-    *) echo "Expected text, opensearch or packed" >&2; exit 2 ;;
+    *) echo "Expected text, opensearch, peak, 256k, 1m or packed" >&2; exit 2 ;;
 esac
 if (( GLOBAL_BATCH_SIZE < 1 || (cp_size == 1 && GLOBAL_BATCH_SIZE % 16 != 0) )); then
     echo "GBS must be positive and divisible by 16 for CP1" >&2
     exit 1
 fi
-if [[ "$recipe" != packed ]]; then
-    extra+=(--rollout-shuffle --save "$SAVE_DIR/$EXP_NAME" --save-interval "${SAVE_INTERVAL:-50}" --max-actor-ckpt-to-keep "$keep")
+if (( cp_size == 1 )); then
+    extra+=(--load "$SAVE_DIR/$EXP_NAME" --rollout-shuffle --save "$SAVE_DIR/$EXP_NAME" --save-interval "${SAVE_INTERVAL:-50}" --max-actor-ckpt-to-keep "$keep")
 fi
 if [[ "$recipe" != text ]]; then
-    RUNTIME_ENV_JSON="$(python3 - "$recipe" <<'PY'
+    RUNTIME_ENV_JSON="$(python3 - "$cp_size" <<'PY'
 import json, os, sys
 env = json.loads(os.environ["RUNTIME_ENV_JSON"])
 settings = env["env_vars"]
 settings.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-if sys.argv[1] == "packed":
+if int(sys.argv[1]) > 1:
     settings.update(RELAX_FUSED_LOGPROB_ENTROPY="1", EP_DISABLE_GIN="1")
 print(json.dumps(env))
 PY
@@ -84,25 +108,67 @@ PY
         --sft-max-in-flight-steps "$in_flight" --sft-train-data-prefetch
     )
 fi
-length=(--num-epoch "${NUM_EPOCH:-1}")
-if [[ -n "${NUM_ROLLOUT:-}" ]]; then length=(--num-rollout "$NUM_ROLLOUT"); fi
-ray job submit ${RAY_NO_WAIT:+--no-wait} \
-    --address="${RAY_JOBS_ADDRESS:-http://127.0.0.1:8265}" \
-    ${WORKING_DIR:+--working-dir "${WORKING_DIR}"} \
-    --runtime-env-json="$RUNTIME_ENV_JSON" \
-    -- python3 -m relax.entrypoints.train \
-    --resource '{"actor":[1,32],"sft":[1,0]}' --num-data-storage-units 1 \
-    "${MODEL_ARGS[@]}" "${length[@]}" \
-    --hf-checkpoint "$HF_CHECKPOINT" --megatron-to-hf-mode bridge --load "$SAVE_DIR/$EXP_NAME" \
-    --loss-type sft --prompt-data "$DATA_DIR/$TRAIN_FILE" --input-key messages \
-    --global-batch-size "$GLOBAL_BATCH_SIZE" --rollout-batch-size "$GLOBAL_BATCH_SIZE" \
-    --seq-length "$SEQ_LENGTH" --max-tokens-per-gpu "$((SEQ_LENGTH / cp_size))" \
-    --sft-oversize-strategy skip --use-dynamic-batch-size --calculate-per-token-loss --balance-data --per-rank-fetch \
-    --tensor-model-parallel-size 1 --pipeline-model-parallel-size 2 --context-parallel-size "$cp_size" \
-    --expert-model-parallel-size 8 --expert-tensor-parallel-size 1 \
-    --recompute-granularity full --recompute-method uniform --recompute-num-layers 1 \
-    --use-distributed-optimizer --accumulate-allreduce-grads-in-fp32 --attention-softmax-in-fp32 \
-    --attention-dropout 0 --hidden-dropout 0 --colocate --no-offload-train \
-    --optimizer adam --lr-decay-style cosine --adam-beta1 0.9 --adam-eps 1e-8 --clip-grad 1.0 "${optimizer[@]}" \
-    --use-clearml --use-metrics-service --tb-project-name "${PROJECT_NAME:-Relax/sft/hy4}" \
-    --tb-experiment-name "$EXP_NAME-$(date +%Y%m%d-%H%M%S)" "${extra[@]}" "$@"
+submit() {
+    local length
+    length=(--num-epoch "${NUM_EPOCH:-1}")
+    if [[ -n "${NUM_ROLLOUT:-}" ]]; then length=(--num-rollout "$NUM_ROLLOUT"); fi
+    ray job submit ${RAY_NO_WAIT:+--no-wait} \
+        --address="${RAY_JOBS_ADDRESS:-http://127.0.0.1:8265}" \
+        ${WORKING_DIR:+--working-dir "${WORKING_DIR}"} \
+        --runtime-env-json="$RUNTIME_ENV_JSON" \
+        -- python3 -m relax.entrypoints.train \
+        --resource '{"actor":[1,32],"sft":[1,0]}' --num-data-storage-units 1 \
+        "${MODEL_ARGS[@]}" "${length[@]}" \
+        --hf-checkpoint "$HF_CHECKPOINT" --megatron-to-hf-mode bridge \
+        --loss-type sft --prompt-data "$DATA_DIR/$TRAIN_FILE" --input-key messages \
+        --global-batch-size "$GLOBAL_BATCH_SIZE" --rollout-batch-size "$GLOBAL_BATCH_SIZE" \
+        --seq-length "$SEQ_LENGTH" --max-tokens-per-gpu "$((SEQ_LENGTH / cp_size))" \
+        --sft-oversize-strategy "$oversize" --use-dynamic-batch-size --calculate-per-token-loss --balance-data --per-rank-fetch \
+        --tensor-model-parallel-size 1 --pipeline-model-parallel-size 2 --context-parallel-size "$cp_size" \
+        --expert-model-parallel-size 8 --expert-tensor-parallel-size 1 \
+        --recompute-granularity full --recompute-method uniform --recompute-num-layers 1 \
+        --use-distributed-optimizer --accumulate-allreduce-grads-in-fp32 --attention-softmax-in-fp32 \
+        --attention-dropout 0 --hidden-dropout 0 --colocate --no-offload-train \
+        --optimizer adam --lr-decay-style cosine --adam-beta1 0.9 --adam-eps 1e-8 --clip-grad 1.0 "${optimizer[@]}" \
+        --use-clearml --use-metrics-service --tb-project-name "${PROJECT_NAME:-Relax/sft/hy4}" \
+        --tb-experiment-name "$EXP_NAME-$(date +%Y%m%d-%H%M%S)" "${extra[@]}" "$@"
+}
+
+if [[ "$recipe" != peak ]]; then
+    submit "$@"
+    exit 0
+fi
+
+# Calibration and training are separate synchronous jobs, both from the HF base.
+loads=""
+overlap=(--overlap-grad-reduce)
+while (( $# )); do
+    case "$1" in
+        --expert-loads) loads="${2:?Expected a routing profile}"; shift 2 ;;
+        --no-overlap-grad-reduce) overlap=(); shift ;;
+        *) echo "Unexpected peak option $1" >&2; exit 2 ;;
+    esac
+done
+if [[ -n "$loads" && ! -s "$loads" ]]; then
+    echo "Missing routing profile: $loads" >&2
+    exit 1
+fi
+mkdir -p "$SAVE_DIR"
+profile="$(cd "$SAVE_DIR" && pwd)/$EXP_NAME-calibration"
+if [[ -e "$SAVE_DIR/$EXP_NAME" || -e "$SAVE_DIR/$EXP_NAME-fit" || -e "$profile" ]]; then
+    echo "Use a new experiment name" >&2
+    exit 1
+fi
+mkdir "$profile"
+write_config() {
+    python3 -c 'import json, sys; print(json.dumps({sys.argv[1]: sys.argv[2]}))' "$1" "$2" > "$3"
+}
+RAY_NO_WAIT=""
+if [[ -z "$loads" ]]; then
+    write_config hy4_record_routes "$profile" "$profile/fit.json"
+    EXP_NAME="$EXP_NAME-fit" NUM_ROLLOUT=1 submit "${overlap[@]}" --custom-config-path "$profile/fit.json"
+    python3 "$SCRIPT_DIR/../../../relax/models/hy_v4_flash/route_profile.py" "$profile"
+    loads="$profile/loads.json"
+fi
+write_config hy4_expert_loads "$(realpath "$loads")" "$profile/train.json"
+submit "${overlap[@]}" --custom-config-path "$profile/train.json"

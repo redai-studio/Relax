@@ -48,30 +48,32 @@ bash scripts/entrypoint/ray-job.sh "$SCRIPT" relax
 
 按 [OpenSearch-VL 的 HY4 示例](../../opensearch_vl/README.md#hy4-flash-base) 导出最后一步，导出时传入 `--native-template` 保留基座原生模板。使用支持 HY4 的处理器和推理服务，参照 [V\*Bench 评测说明](../../opensearch_vl/evaluation.md) 设置数据目录、去重索引、模型来源、服务和客户端共用模板。官方处理器参考 [Transformers PR 50903](https://github.com/huggingface/transformers/pull/50903)，在隔离的评测环境中安装。服务使用基座原生模板，评测端的 `preserve_history_template` 将 `no_user_assistant_token` 设为 `true`，关闭额外的用户与助手角色分隔符。先将 `HF_CHECKPOINT` 指向原始基座并运行 `bash "$SCRIPT" benchmark vstar base`，再切换到本次导出权重及其来源记录并运行 `bash "$SCRIPT" benchmark vstar relax`。最后执行 `bash "$SCRIPT" compare`，只接收同协议两组各 191 题的完整结果。每图预算包含合并网格的行末标记。
 
-## 256K 图文 packing 性能验证
+## 256K / 1M 图文 packing 性能验证
 
-先按 OpenSearch-VL 流程核验模型精度。性能脚本沿用上面的模型、数据和输出目录变量，训练文件须包含真实图片和对应的对话。每轮使用新的实验名，脚本不保存断点。
+使用 4 台 8 卡 SM10x 机器，每台机器的 8 张卡在同一个 NVLink 域内。镜像需要 [FA4](../../../docker/blackwell-runtime.md) 和 DeepEP v2。长轨迹还需要 TileLang，支持 FlashMLA 和 FlashInfer 加速。沿用上面的模型、数据和输出目录变量，所有节点须能以相同路径访问这些目录。训练文件须包含图片和对应的对话。
+
+同一脚本提供三档性能配置。每次选择一档，切换时同步更换训练数据和实验名。三档都从原始 HF 基座启动，不保存断点。
+
+| 参数   | 输入           |  上下文 | GBS | 每卡 token 上限 | 正式步数 | 专家均衡 |
+| ------ | -------------- | ------: | --: | --------------: | -------: | -------- |
+| `peak` | 多篇短文档拼包 |  262144 | 800 |           16384 |        7 | LPT      |
+| `256k` | 多图长轨迹     |  262144 |  64 |           16384 |       12 | 原始顺序 |
+| `1m`   | 多图长轨迹     | 1048576 |   8 |           65536 |       12 | 原始顺序 |
 
 ```bash
-export EXP_NAME=hy4-packed-run1
 export TRAIN_FILE=multimodal.jsonl
-bash scripts/entrypoint/ray-job.sh scripts/training/sft/run-hy4-multimodal-256k-peak.sh
+export EXP_NAME=hy4-packed-run1
+SCRIPT=scripts/training/sft/run-hy4-flash-base-32xgpu.sh
+bash scripts/entrypoint/ray-job.sh "$SCRIPT" peak
 ```
 
-使用 4 台 8 卡 SM10x 机器，要求每台机器的 8 张卡在同一个 NVLink 域内，并使用带 [FA4](../../../docker/blackwell-runtime.md) 和 DeepEP v2 的镜像。默认 TP1、PP2、CP16、EP8、GBS 800。训练文件、基座和 `SAVE_DIR` 须在所有节点以相同路径可见。
+长轨迹将最后一个参数换成 `256k` 或 `1m`。三档均使用 TP1、PP2、CP16、EP8。可以用 `GLOBAL_BATCH_SIZE` 和 `NUM_ROLLOUT` 覆盖批量和步数。自定义上下文仍用 `packed` 配合 `SEQ_LENGTH`。256K 对图像展开后超长的样本整条跳过，1M 沿用长轨迹测试的 `keep` 策略，超长样本可能导致显存不足，启动前先核对长度分布。
 
-脚本先从 HF 基座跑 1 步，按层汇总各专家的路由次数。校准成功后从原始基座重新开始，按 LPT 分配专家，同时重排门控权重、校正偏置和两组专家权重。统计文件保存在 `$SAVE_DIR/$EXP_NAME-calibration/loads.json`。同一基座和相近数据分布可在命令末尾加 `--expert-loads /path/to/loads.json` 跳过校准。专家重排可能改变并列分数的选取和浮点归约顺序。
+`peak` 默认开启梯度归约重叠，可用 `--no-overlap-grad-reduce` 关闭。脚本先校准 1 步，按层汇总各专家的路由次数。校准成功后从原始基座重新开始，按 LPT 分配专家，同时重排门控权重、校正偏置和两组专家权重。统计文件保存在 `$SAVE_DIR/$EXP_NAME-calibration/loads.json`。同一基座和相近数据分布可在 `peak` 后加 `--expert-loads /path/to/loads.json` 跳过校准。专家重排可能改变并列分数的选取和浮点归约顺序。
 
 每张图最多 256 个合并网格 token，另计行末标记。CP16 下，如果一个包少于 16 篇文档，或有文档对齐后超过 17408 个位置，各卡按前后对称的片段切分每篇文档，保留文档内的位置、图像边界和 Engram 历史。其他包继续按整篇文档做长度均衡。任一卡的本地总长度超过 17408，或 EP 组跨越多个 CP 组时，同一 EP 组的专家通信统一回退到 NCCL。
 
-校准后的性能脚本默认运行 7 步，前 2 步预热。长轨迹可直接使用下方命令，跳过专家校准和重排。换数据后按实际长度、可用显存和每步微批数调整批量。
-
-```bash
-EXP_NAME=hy4-long-256k SEQ_LENGTH=262144 GLOBAL_BATCH_SIZE=16 NUM_ROLLOUT=12 \
-    bash scripts/entrypoint/ray-job.sh scripts/training/sft/run-hy4-flash-base-32xgpu.sh packed
-```
-
-长轨迹路径使用 TileLang，支持 FlashMLA 和 FlashInfer 加速。图像展开后超过 `SEQ_LENGTH` 的样本整条跳过，启动前先核对样本覆盖率。测试 1M 时可从 `SEQ_LENGTH=1048576 GLOBAL_BATCH_SIZE=8` 开始，同时更换实验名和数据，先检查长样本是否实际进入训练及显存峰值。
+整篇分配时首段各卡只编码分到的图片。镜像切分时首段各 CP 卡会先编码整包图片，再取对应片段。视觉塔和图像投影保持冻结。
 
 整步 MFU 用 `perf/mfu/step` 按步时加权，包含取数等待，训练阶段另看 `perf/mfu/actor_train`。两者均排除重算、通信和填充，冻结视觉塔和压缩索引只计前向。比较时固定数据顺序、全局批量、学习率与精度。
 
