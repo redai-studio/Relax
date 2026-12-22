@@ -225,13 +225,15 @@ Kimi K3 supports colocated GRPO with native MXFP4 rollout weights. Training keep
 
 The SGLang v1.0.0 patch shipped in this repository must be installed on **every rollout node**. Its reload hooks preserve captured runtime storage while refreshing MXFP4 repacks, fused decode buffers, MLA projections and AttnRes caches. The router supports worker removal and re-registration without applying stale requests or health checks to a replacement worker. PP weight conversion broadcasts cleaned configuration copies and avoids repeating TP/EP collectives after weights have already been gathered.
 
-| Recipe                                                                             | Layout                                                             | Purpose                                                                      |
-| ---------------------------------------------------------------------------------- | ------------------------------------------------------------------ | ---------------------------------------------------------------------------- |
-| `scripts/training/text/run-kimi-k3-5l-8xgpu-grpo.sh`                               | Training TP2/EP4/ETP1, rollout TP8; 8 GPUs                         | Reduced 5-layer/128-expert checkpoint, text-only DAPO math smoke run         |
-| `examples/models/kimi-k3/scripts/run-kimi-k3-openr1mm-128xblackwell-grpo.sh`       | Training TP2/PP4\[23,24,24,22\]/CP4/EP32(128G) or EP64(256G); ETP1 | Full-parameter multimodal Kimi K3 OpenR1-MM GRPO (128 or 256 Blackwell GPUs) |
-| `examples/models/kimi-k3/scripts/run-kimi-k3.1-pro-openr1mm-128xblackwell-grpo.sh` | Training TP2/PP4\[23,24,24,22\]/CP4/EP32(128G) or EP64(256G); ETP1 | Full-parameter Kimi K3.1 Pro GRPO with TileLang DSA reuse and fused indexer  |
+| Recipe                                                                             | Layout                                                             | Purpose                                                                     |
+| ---------------------------------------------------------------------------------- | ------------------------------------------------------------------ | --------------------------------------------------------------------------- |
+| `scripts/training/text/run-kimi-k3-5l-8xgpu-grpo.sh`                               | Training TP2/EP4/ETP1, rollout TP8; 8 GPUs                         | Reduced 5-layer/128-expert checkpoint, text-only DAPO math smoke run        |
+| `examples/models/kimi-k3/scripts/run-kimi-k3-openr1mm-128xblackwell-grpo.sh`       | Training TP4/PP4/CP2/EP32/ETP1; 128×280G Blackwell                 | Full-parameter multimodal OpenR1-MM GRPO, including vision                  |
+| `examples/models/kimi-k3/scripts/run-kimi-k3.1-pro-openr1mm-128xblackwell-grpo.sh` | Training TP2/PP4\[23,24,24,22\]/CP4/EP32(128G) or EP64(256G); ETP1 | Full-parameter Kimi K3.1 Pro GRPO with TileLang DSA reuse and fused indexer |
 
-The full GRPO recipes use balanced PP layer counts `23/24/24/22`, `TP2/CP4` (`TP*CP=8` intra-node NVLink), auto `EP` (`32` on 128 GPUs or `64` on 256 GPUs via `NUM_GPUS=256`), 16-GPU rollout engines (`8` on 128 GPUs or `16` on 256 GPUs with attention `TP8/DP2` and MoE `EP16`), chunked GPU-AdamW optimizer offload (`OPTIMIZER_OFFLOAD_MODE=chunked`, fraction `0.6`, `--store-param-remainders`, BF16 Adam states, `--empty-unused-memory-level 0`), overlapped grad-reduce / param-gather / experts-wgrad with `--moe-router-fusion`, `--keep-train-process-groups`, inline old log-probs (`RELAX_INLINE_OLD_LOG_PROBS=1`), and fast logprob normalization (`RELAX_LOGPROB_FAST_PATH=1`). Set `OPTIMIZER_OFFLOAD_MODE=cpu` for legacy CPU offload, `USE_KL_LOSS=1` to load a reference model for KL regularization, and `ROLLOUT_MAX_CONTEXT_LEN=131072` (with `MAX_TOKENS_PER_GPU=32768`) for 128K long-context RL. It clears inherited allocator settings (`PYTORCH_CUDA_ALLOC_CONF=""`) for colocated Torch Memory Saver compatibility, limits compiler threads and keeps Ray Serve probes responsive during weight synchronization. Defaults are 200 training rollouts and a save every 200 rollouts, retaining one checkpoint (`SAVE_OPTIMIZER=1` by default for K3.1 Pro; `0` for K3). Model-only checkpoints do **not** restore optimizer state.
+The Kimi K3 full recipe uses PP layer counts 21/24/24/24, eight 16-GPU rollout engines with attention TP8/DP2 and MoE EP16, CPU optimizer offload (default fraction 0.9), dummy rollout initialization followed by a full weight push, and no reference model. It clears inherited allocator settings, limits compiler threads and keeps Ray Serve probes responsive during weight synchronization. Defaults are 200 training rollouts and a model-only save every 200 rollouts, retaining one checkpoint. It initializes from HF unless `LOAD_DIR` is set. Model-only checkpoints do **not** restore optimizer state.
+
+The standalone Kimi K3.1 Pro GRPO recipe (`run-kimi-k3.1-pro-openr1mm-128xblackwell-grpo.sh`) scales cleanly across 128 GPUs (`EP32`, 8 rollout engines) and 256 GPUs (`NUM_GPUS=256`, auto `EP64`, 16 rollout engines) with balanced PP layers `23/24/24/22`, `TP2/CP4` (`TP*CP=8` intra-node NVLink), chunked GPU-AdamW optimizer offload (`OPTIMIZER_OFFLOAD_MODE=chunked`, fraction `0.6`, `--store-param-remainders`, BF16 Adam states, `--empty-unused-memory-level 0`), overlapped grad-reduce / param-gather / experts-wgrad with `--moe-router-fusion`, `--keep-train-process-groups`, inline old log-probs (`RELAX_INLINE_OLD_LOG_PROBS=1`), fast logprob normalization (`RELAX_LOGPROB_FAST_PATH=1`), and TileLang DSA selection reuse + fused indexer. Set `OPTIMIZER_OFFLOAD_MODE=cpu` for legacy CPU offload, `USE_KL_LOSS=1` to load a reference model for KL regularization, and `ROLLOUT_MAX_CONTEXT_LEN=131072` (with `MAX_TOKENS_PER_GPU=32768`) for 128K long-context RL.
 
 ```bash
 export MODEL_DIR=/shared/models/Kimi-K3.1-Pro
@@ -240,12 +242,12 @@ export SAVE_DIR=/shared/checkpoints
 export HF_CHECKPOINT="${MODEL_DIR}"
 export PROMPT_SET="${DATA_DIR}/train.parquet"
 
-# 128-GPU (EP32, 8 rollout engines):
+# Kimi K3.1 Pro 128-GPU (EP32, 8 rollout engines):
 DRY_RUN=1 bash examples/models/kimi-k3/scripts/run-kimi-k3.1-pro-openr1mm-128xblackwell-grpo.sh
 bash scripts/entrypoint/ray-job.sh \
   examples/models/kimi-k3/scripts/run-kimi-k3.1-pro-openr1mm-128xblackwell-grpo.sh
 
-# 256-GPU long-context KL-regularized RL (EP64, 16 rollout engines):
+# Kimi K3.1 Pro 256-GPU long-context KL-regularized RL (EP64, 16 rollout engines):
 NUM_GPUS=256 USE_KL_LOSS=1 ROLLOUT_MAX_CONTEXT_LEN=131072 MAX_TOKENS_PER_GPU=32768 \
   bash scripts/entrypoint/ray-job.sh \
   examples/models/kimi-k3/scripts/run-kimi-k3.1-pro-openr1mm-128xblackwell-grpo.sh

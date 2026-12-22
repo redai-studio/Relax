@@ -2,14 +2,15 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 # GPU profile: 280G Blackwell per GPU.
 #
-# Full-parameter Kimi K3/K3.1 GRPO on 128 or 256 x 280G Blackwell GPUs, actor/rollout colocated.
-# Training default: TP2/PP4 (23+24+24+22)/CP4/ETP1 with auto EP (32 on 128 GPUs, 64 on 256 GPUs),
-# keeping TP*CP=8 intra-node NVLink and chunked GPU-AdamW optimizer offload.
-# Rollout: 16-GPU engines (8 on 128 GPUs, 16 on 256 GPUs) with attention TP8/DP2 and MoE EP16.
+# Full-parameter Kimi K3 GRPO, 16 x 8 GPUs (280G Blackwell each), actor/rollout colocated.
+# Training: TP4/PP4 (21+24+24+24)/CP2/EP32/ETP1, including vision.
+# Rollout: 8 engines with attention TP8/DP2 and MoE EP16, two nodes per engine.
 # Requires the current SGLang MXFP4 reload patch on EVERY node.
+# CPU optimizer offload matches the SFT recipe; measure load/repack/train peaks.
 # Source env.sh, then submit through scripts/entrypoint/ray-job.sh.
 # DRY_RUN=1 bash <this-script> prints arguments without touching Ray.
 # Defaults: 200 training rollouts, saving every 200 rollouts.
+# Saves weights only, matching the SFT recipe.
 # Initialize from HF_CHECKPOINT by default; LOAD_DIR enables checkpoint recovery.
 
 set -eo pipefail
@@ -18,26 +19,10 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
 RELAX_ROOT="$(cd -- "${SCRIPT_DIR}/../../../.." &>/dev/null && pwd)"
 MODEL_CONFIG_DIR="${MODEL_CONFIG_DIR:-${RELAX_ROOT}/scripts/models}"
 source "${MODEL_CONFIG_DIR}/${KIMI_MODEL_CONFIG:-kimi-k3}.sh"
-NUM_GPUS="${NUM_GPUS:-128}"
-TP_SIZE="${TP_SIZE:-2}"
-PP_SIZE="${PP_SIZE:-4}"
-PP_FIRST_LAYERS="${PP_FIRST_LAYERS:-23}"
-PP_LAST_LAYERS="${PP_LAST_LAYERS:-22}"
-CP_SIZE="${CP_SIZE:-4}"
-ETP_SIZE="${ETP_SIZE:-1}"
-EP_SIZE="${EP_SIZE:-$((NUM_GPUS / (PP_SIZE * ETP_SIZE)))}"
-if (( NUM_GPUS % (TP_SIZE * PP_SIZE * CP_SIZE) != 0 )); then
-    echo "Invalid parallelism: NUM_GPUS=${NUM_GPUS} must be divisible by TP*PP*CP=$((TP_SIZE * PP_SIZE * CP_SIZE))" >&2
-    exit 1
-fi
-if (( EP_SIZE < 1 || NUM_GPUS % (ETP_SIZE * EP_SIZE * PP_SIZE) != 0 )); then
-    echo "Invalid expert parallelism: NUM_GPUS=${NUM_GPUS} must be divisible by ETP*EP*PP=$((ETP_SIZE * EP_SIZE * PP_SIZE))" >&2
-    exit 1
-fi
 HF_CHECKPOINT="${HF_CHECKPOINT:-${MODEL_DIR:?Set MODEL_DIR to the HF model directory}/${KIMI_MODEL_SUBDIR:-Kimi-K3}}"
 PROMPT_SET="${PROMPT_SET:-${DATA_DIR:?Set DATA_DIR to the prepared dataset directory}/multimodal-open-r1-8k-verified/data/train-00000-of-00001_converted_noextract.parquet}"
 now=$(date '+%Y-%m-%d-%H-%M-%S')
-EXP_NAME="${EXP_NAME:-kimi-k3-openr1mm-grpo-${NUM_GPUS}xblackwell}"
+EXP_NAME="${EXP_NAME:-kimi-k3-openr1mm-grpo-128xblackwell}"
 PROJECT_NAME="${PROJECT_NAME:-Relax/rl/kimi-k3-openr1mm}"
 CHECKPOINT_DIR="${CHECKPOINT_DIR:-${SAVE_DIR:?Set SAVE_DIR to a persistent checkpoint root}/${EXP_NAME}}"
 SYSTEM_PROMPT="A conversation between User and Assistant. The user asks a question, and the Assistant solves it. The assistant first thinks about the reasoning process in the mind and then provides the user with the answer. The reasoning process and answer are enclosed within <think> </think> and <answer> </answer> tags, respectively, i.e., <think> reasoning process here </think><answer> answer here </answer>"
@@ -55,12 +40,6 @@ if [ "${SAVE_OPTIMIZER:-0}" = "0" ]; then
 fi
 if [ -n "${LOAD_DIR:-}" ]; then
     CKPT_ARGS+=(--load "${LOAD_DIR}")
-    if [ "${SAVE_OPTIMIZER:-0}" != "0" ]; then
-        CKPT_ARGS+=(--use-checkpoint-opt-param-scheduler)
-    fi
-fi
-if [ "${USE_KL_LOSS:-0}" = "1" ]; then
-    CKPT_ARGS+=(--ref-load "${REF_LOAD:-${HF_CHECKPOINT}}")
 fi
 # Routed weight updates are enabled by default; set to 0 to use broadcast.
 if [ "${COLOCATE_EXPERT_WEIGHT_ROUTING:-1}" = "1" ]; then
@@ -91,134 +70,49 @@ ROLLOUT_ARGS=(
     --image-max-token-num "${IMAGE_MAX_TOKEN_NUM:-1024}"
     --rollout-health-check-timeout 120
 )
-OPTIMIZER_OFFLOAD_MODE="${OPTIMIZER_OFFLOAD_MODE:-chunked}"
-if [ "${OPTIMIZER_OFFLOAD_MODE}" = "chunked" ]; then
-    OFFLOAD_ARGS=(
-        --chunked-optimizer-state-offload
-        --optimizer-state-offload-fraction "${OPTIMIZER_STATE_OFFLOAD_FRACTION:-${OPTIMIZER_OFFLOAD_FRACTION:-0.6}}"
-        --optimizer-state-offload-chunk-size-mb "${OPTIMIZER_STATE_OFFLOAD_CHUNK_SIZE_MB:-2048}"
-        --selective-offload
-        --use-precision-aware-optimizer
-        --store-param-remainders
-        --main-grads-dtype "${MAIN_GRADS_DTYPE:-bf16}"
-        --exp-avg-dtype "${EXP_AVG_DTYPE:-bf16}"
-        --exp-avg-sq-dtype "${EXP_AVG_SQ_DTYPE:-bf16}"
-    )
-elif [ "${OPTIMIZER_OFFLOAD_MODE}" = "cpu" ]; then
-    OFFLOAD_ARGS=(
-        --optimizer-cpu-offload
-        --optimizer-offload-fraction "${OPTIMIZER_OFFLOAD_FRACTION:-0.9}"
-        --selective-offload
-        --overlap-cpu-optimizer-d2h-h2d
-        --use-precision-aware-optimizer
-        --main-grads-dtype "${MAIN_GRADS_DTYPE:-bf16}"
-        --no-pin-cpu-grads
-        --no-pin-cpu-params
-    )
-else
-    echo "Unsupported OPTIMIZER_OFFLOAD_MODE=${OPTIMIZER_OFFLOAD_MODE} (expected chunked or cpu)" >&2
-    exit 1
-fi
-
-MODEL_SPECIFIC_PERF_ARGS=()
-if [ "${KIMI_MODEL_CONFIG:-kimi-k3}" = "kimi-k3.1-pro" ]; then
-    MODEL_SPECIFIC_PERF_ARGS+=(--dsa-kernel-backend tilelang)
-fi
-
-CONTEXT_ARGS=()
-if [ -n "${ROLLOUT_MAX_CONTEXT_LEN:-}" ]; then
-    ROLLOUT_ARGS+=(--rollout-max-context-len "${ROLLOUT_MAX_CONTEXT_LEN}")
-    CONTEXT_ARGS+=(--seq-length "${SEQ_LENGTH:-${ROLLOUT_MAX_CONTEXT_LEN}}")
-fi
-
-export TRAIN_ENV_VARS
-TRAIN_ENV_VARS=$(python3 - <<'PYENV'
-import json, os
-values = {
-    "FLA_TILELANG": "0",
-    "OPEN_TRAINING_MXFP4_FAKE_QAT_FLAG": "1",
-    "TORCHINDUCTOR_COMPILE_THREADS": "1",
-    # Empty allocator settings override inherited expandable segments under TMS.
-    "PYTORCH_ALLOC_CONF": "",
-    "PYTORCH_CUDA_ALLOC_CONF": "",
-    "RELAX_KIMI_K3_FUSED_SITU": "1",
-    "RELAX_KIMI_K3_FUSED_ATTN_RES": "1",
-    "RELAX_KIMI_K3_EXPERT_SPLIT": "1",
-    "RELAX_PIN_HOST_MEMORY": "0",
-    "RELAX_LOGPROB_FAST_PATH": "1",
-    "RELAX_INLINE_OLD_LOG_PROBS": "1",
-    "TORCH_NCCL_AVOID_RECORD_STREAMS": "1",
-    "NVTE_FWD_LAYERNORM_SM_MARGIN": "16",
-    "NVTE_BWD_LAYERNORM_SM_MARGIN": "16",
-}
-if os.environ.get("KIMI_MODEL_CONFIG") == "kimi-k3.1-pro":
-    values.update({
-        "RELAX_KIMI_K31_DSA_SELECTION_REUSE": "1",
-        "RELAX_KIMI_K31_DSA_FUSED_INDEXER": "1",
-        "RELAX_KIMI_K31_DSA_QUERY_CHUNK_SIZE": "8192",
-    })
-values = {key: os.environ.get(key, default) for key, default in values.items()}
-values.update(json.loads(os.environ.get("TRAIN_ENV_VARS") or "{}"))
-print(json.dumps(values))
-PYENV
-)
-
 PERF_ARGS=(
-    --tensor-model-parallel-size "${TP_SIZE}"
+    --tensor-model-parallel-size 4
     --sequence-parallel
-    --pipeline-model-parallel-size "${PP_SIZE}"
-    --decoder-first-pipeline-num-layers "${PP_FIRST_LAYERS}"
-    --decoder-last-pipeline-num-layers "${PP_LAST_LAYERS}"
-    --context-parallel-size "${CP_SIZE}"
-    --linear-cp-mode headwise
-    --cp-partition-mode zigzag
-    --expert-model-parallel-size "${EP_SIZE}"
-    --expert-tensor-parallel-size "${ETP_SIZE}"
-    --overlap-grad-reduce
-    --overlap-param-gather
-    --overlap-dispatch-backward-with-experts-wgrad
-    --moe-router-fusion
+    --pipeline-model-parallel-size 4
+    --decoder-first-pipeline-num-layers 21
+    --decoder-last-pipeline-num-layers 24
+    --context-parallel-size 2
+    --expert-model-parallel-size 32
+    --expert-tensor-parallel-size 1
     --calculate-per-token-loss
     --recompute-granularity full
     --recompute-method uniform
     --recompute-num-layers 1
     --use-dynamic-batch-size
     --max-tokens-per-gpu "${MAX_TOKENS_PER_GPU:-16384}"
-    --log-probs-max-tokens-per-gpu "${LOG_PROBS_MAX_TOKENS_PER_GPU:-${MAX_TOKENS_PER_GPU:-16384}}"
-    --data-pad-size-multiplier "${DATA_PAD_SIZE_MULTIPLIER:-1024}"
-    # Retain plain alltoall path without DeepEP/NVSHMEM.
+    --log-probs-max-tokens-per-gpu "${LOG_PROBS_MAX_TOKENS_PER_GPU:-16384}"
+    # TP4 * 1024 fits the per-GPU token budget.
+    --data-pad-size-multiplier 1024
+    # EFA: retain the K3 alltoall path, without DeepEP/NVSHMEM.
     --moe-token-dispatcher-type alltoall
-    "${OFFLOAD_ARGS[@]}"
-    # Colocated sleep() clears HBM between steps; level 0 avoids per-microbatch cache flushes.
-    --empty-unused-memory-level "${EMPTY_UNUSED_MEMORY_LEVEL:-0}"
+    --optimizer-cpu-offload
+    --optimizer-offload-fraction "${OPTIMIZER_OFFLOAD_FRACTION:-0.9}"
+    --selective-offload
+    --overlap-cpu-optimizer-d2h-h2d
+    --use-precision-aware-optimizer
+    --main-grads-dtype bf16
+    --no-pin-cpu-grads
+    --no-pin-cpu-params
+    --empty-unused-memory-level "${EMPTY_UNUSED_MEMORY_LEVEL:-1}"
     --disable-weights-backuper
-    --keep-train-process-groups
-    "${MODEL_SPECIFIC_PERF_ARGS[@]}"
-    "${CONTEXT_ARGS[@]}"
-    --train-env-vars "${TRAIN_ENV_VARS}"
+    # Empty allocator settings override inherited expandable segments under TMS.
+    --train-env-vars '{"FLA_TILELANG":"0","OPEN_TRAINING_MXFP4_FAKE_QAT_FLAG":"1","TORCHINDUCTOR_COMPILE_THREADS":"1","PYTORCH_ALLOC_CONF":"","PYTORCH_CUDA_ALLOC_CONF":""}'
 )
 GRPO_ARGS=(
     --advantage-estimator grpo
+    # Do not enable use-kl-loss: even a zero coefficient would load a reference.
     --kl-coef 0.0
-    --kl-loss-coef "${KL_LOSS_COEF:-0.0}"
+    --kl-loss-coef 0.0
     --entropy-coef 0.0
     --eps-clip 0.2
     --eps-clip-high 0.28
     --use-tis
 )
-if [ "${USE_KL_LOSS:-0}" = "1" ]; then
-    GRPO_ARGS=(
-        --advantage-estimator grpo
-        --use-kl-loss
-        --kl-coef 0.0
-        --kl-loss-coef "${KL_LOSS_COEF:-0.003}"
-        --kl-loss-type "${KL_LOSS_TYPE:-low_var_kl}"
-        --entropy-coef 0.0
-        --eps-clip 0.2
-        --eps-clip-high 0.28
-        --use-tis
-    )
-fi
 OPTIMIZER_ARGS=(
     --optimizer adam
     --lr "${LR:-1e-6}"
@@ -242,9 +136,6 @@ SGLANG_ARGS=(
     --sglang-server-concurrency "${SGLANG_SERVER_CONCURRENCY:-256}"
     --sglang-watchdog-timeout 3600
 )
-if [ -n "${ROLLOUT_MAX_CONTEXT_LEN:-}" ]; then
-    SGLANG_ARGS+=(--sglang-context-length "${SGLANG_CONTEXT_LENGTH:-${ROLLOUT_MAX_CONTEXT_LEN}}")
-fi
 METRICS_ARGS=(
     --use-tensorboard
     --use-metrics-service
@@ -255,7 +146,7 @@ if [ "${USE_CLEARML:-1}" = 1 ]; then
     METRICS_ARGS+=(--use-clearml)
 fi
 TRAIN_ARGS=(
-    --resource "{\"actor\": [1, ${NUM_GPUS}], \"rollout\": [1, ${NUM_GPUS}]}"
+    --resource '{"actor": [1, 128], "rollout": [1, 128]}'
     --num-gpus-per-node 8
     --colocate
     --max-staleness 0
