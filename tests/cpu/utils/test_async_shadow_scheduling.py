@@ -322,6 +322,177 @@ class TestAsyncShadowScheduling(unittest.TestCase):
         self.assertEqual(dec.action, ShadowAction.STATIC_FALLBACK)
         self.assertIn("missing_same_version_drift_evidence", dec.reason)
 
+    def test_online_cpu_telemetry_extraction_guards_and_arg_validation(self) -> None:
+        from relax.utils.async_scheduling import (
+            attach_weight_sync_delay,
+            build_drift_summary_from_rollout_data,
+            build_shadow_telemetry_snapshot,
+            extract_sample_behavior_version,
+            validate_async_shadow_scheduling_args,
+        )
+
+        # 1. Verify CUDA-like tensors are skipped without calling .cpu() / .tolist().
+        class _CudaGuardTensor:
+            is_cuda = True
+
+            def detach(self):
+                raise AssertionError("CUDA tensor must never be detached/copied on hot path")
+
+            def tolist(self):
+                raise AssertionError("CUDA tensor must never be copied to host on hot path")
+
+        cuda_data = {
+            "log_probs": [_CudaGuardTensor()],
+            "rollout_log_probs": [[-1.0, -1.0]],
+            "loss_masks": [[1, 1]],
+            "behavior_versions": [5],
+        }
+        self.assertIsNone(build_drift_summary_from_rollout_data(cuda_data, consumer_version=5))
+
+        # 2. Verify zero-lag same-version identity (behavior_version == consumer_version)
+        # populates same-version evidence and separates engine mismatch from policy drift.
+        cpu_data = {
+            "log_probs": [[-1.02, -1.02, -1.02, -1.02] for _ in range(4)],
+            "rollout_log_probs": [[-1.0, -1.0, -1.0, -1.0] for _ in range(4)],
+            "loss_masks": [[1, 1, 1, 1] for _ in range(4)],
+            "behavior_versions": [7, 7, 7, 7],
+        }
+        snap = build_shadow_telemetry_snapshot(
+            step=7,
+            rollout_data=cpu_data,
+            consumer_version="7",
+            measured_actor_wait_s=None,
+        )
+        self.assertIsNotNone(snap.drift)
+        assert snap.drift is not None
+        self.assertTrue(snap.drift.has_same_version_evidence)
+        self.assertEqual(snap.drift.same_version_trajectories, 4)
+        self.assertAlmostEqual(snap.drift.engine_mismatch_p90 or 0.0, 0.02, places=6)
+        self.assertAlmostEqual(snap.drift.policy_drift_p90 or 0.0, 0.0, places=6)
+        # Unmeasured wait must remain None (never fabricated as actor_wait_s=0.0).
+        self.assertIsNone(snap.wait_breakdown)
+
+        # Attaching measured weight_sync_s builds a clean WEIGHT_SYNC wait breakdown.
+        snap_sync = attach_weight_sync_delay(snap, step=7, weight_sync_s=1.25)
+        self.assertIsNotNone(snap_sync)
+        assert snap_sync is not None and snap_sync.wait_breakdown is not None
+        self.assertAlmostEqual(snap_sync.wait_breakdown.weight_sync_s, 1.25, places=6)
+        self.assertEqual(snap_sync.wait_breakdown.dominant_bottleneck(), PartitionWaitBottleneck.WEIGHT_SYNC)
+
+        # Sample behavior version extraction handles strings, lists, and missing versions.
+        sample_ok = type("Sample", (), {"weight_versions": ["3", "4"]})()
+        sample_empty = type("Sample", (), {"weight_versions": []})()
+        self.assertEqual(extract_sample_behavior_version(sample_ok), 4)
+        self.assertEqual(extract_sample_behavior_version(sample_empty), -1)
+
+        # CLI arg validation requires --fully-async or --hybrid and valid thresholds.
+        sync_args = type("Args", (), {"fully_async": False, "hybrid": False, "max_staleness": 2})()
+        with self.assertRaises(ValueError):
+            validate_async_shadow_scheduling_args(sync_args)
+        bad_thr_args = type(
+            "Args",
+            (),
+            {
+                "fully_async": True,
+                "max_staleness": 2,
+                "async_shadow_drift_high": 0.05,
+                "async_shadow_drift_low": 0.1,
+            },
+        )()
+        with self.assertRaises(ValueError):
+            validate_async_shadow_scheduling_args(bad_thr_args)
+        good_args = type(
+            "Args",
+            (),
+            {
+                "fully_async": True,
+                "max_staleness": 3,
+                "async_shadow_drift_high": 0.25,
+                "async_shadow_drift_low": 0.08,
+                "async_shadow_engine_mismatch_threshold": 0.15,
+                "async_shadow_streak": 3,
+                "async_shadow_cooldown": 5,
+            },
+        )()
+        validate_async_shadow_scheduling_args(good_args)
+
+    def test_online_async_observer_fetches_actor_telemetry_and_respects_backfill_and_recovery(self) -> None:
+        import asyncio
+
+        from relax.utils.async_scheduling import ShadowTelemetrySnapshot, observe_shadow_window_async
+
+        high_drift = _make_drift_summary(engine_diff=0.02, policy_diff=0.35)
+        snap = ShadowTelemetrySnapshot(step=10, partition_id="train_10", drift=high_drift, wait_breakdown=None)
+
+        class _FakeRemoteMethod:
+            def __init__(self, payload: object) -> None:
+                self._payload = payload
+
+            def remote(self):
+                async def _coro():
+                    return self._payload
+
+                return _coro()
+
+        class _FakeActorHandle:
+            def __init__(self, payload: object) -> None:
+                self.get_latest_shadow_telemetry = _FakeRemoteMethod(payload)
+
+        ctrl = ShadowSchedulingController(
+            ShadowSchedulerConfig(user_max_staleness=3, min_staleness=1, tighten_streak=2, cooldown_windows=2)
+        )
+        source = _FakeActorHandle(snap)
+
+        # Backfill debt (partition_complete=False) forces static fallback even under high drift.
+        dec_debt = asyncio.run(
+            observe_shadow_window_async(
+                ctrl,
+                telemetry_source=source,
+                local_step=10,
+                partition_list=["train_8", "train_9"],
+                partition_complete=False,
+            )
+        )
+        self.assertEqual(dec_debt.action, ShadowAction.STATIC_FALLBACK)
+        self.assertIn("backfill_debt", dec_debt.reason)
+
+        # Recovery forces static fallback.
+        dec_rec = asyncio.run(
+            observe_shadow_window_async(
+                ctrl,
+                telemetry_source=source,
+                local_step=11,
+                partition_list=["train_9", "train_10"],
+                partition_complete=True,
+                is_recovering=True,
+            )
+        )
+        self.assertEqual(dec_rec.action, ShadowAction.STATIC_FALLBACK)
+        self.assertIn("recovery", dec_rec.reason)
+
+        # Two consecutive clean high-drift windows recommend tightening 3 -> 2.
+        dec1 = asyncio.run(
+            observe_shadow_window_async(
+                ctrl,
+                telemetry_source=source,
+                local_step=12,
+                partition_list=["train_10", "train_11"],
+                partition_complete=True,
+            )
+        )
+        dec2 = asyncio.run(
+            observe_shadow_window_async(
+                ctrl,
+                telemetry_source=source,
+                local_step=13,
+                partition_list=["train_11", "train_12"],
+                partition_complete=True,
+            )
+        )
+        self.assertEqual(dec1.action, ShadowAction.HOLD)
+        self.assertEqual(dec2.action, ShadowAction.TIGHTEN)
+        self.assertEqual(dec2.recommended_effective_staleness, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

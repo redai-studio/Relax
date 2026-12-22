@@ -124,6 +124,8 @@ class Actor(Base):
         # stay ``None`` and every barrier-guarded site short-circuits.
         self._rollout_barrier: Optional[RolloutOffloadBarrier] = None
         self._peer_barrier: Optional[PeerStepBarrier] = None
+        self._latest_shadow_telemetry: Any = None
+        self._last_weight_sync_s: float | None = None
 
     def set_rollout_manager(self, rollout_manager: Any) -> None:
         """Set the rollout manager and initialize weights."""
@@ -284,12 +286,37 @@ class Actor(Base):
         if self.step < self.config.num_rollout:
             raise RuntimeError("Actor stopped before all training steps finished")
 
+    def get_latest_shadow_telemetry(self) -> Any:
+        """Return the latest CPU-only shadow scheduling snapshot captured after
+        training (non-blocking read for Rollout observer)."""
+        with self._lock:
+            return self._latest_shadow_telemetry
+
+    def _refresh_shadow_telemetry(self, local_step: int, weight_sync_s: float | None) -> None:
+        if not getattr(self.config, "enable_async_shadow_scheduling", False):
+            return
+        try:
+            from relax.utils.async_scheduling import attach_weight_sync_delay
+
+            refs = self.actor_model.async_inference_call("get_latest_shadow_telemetry")
+            results = ray.get(refs, timeout=2.0)
+            snapshot = next((item for item in results if item is not None), None)
+            snapshot = attach_weight_sync_delay(snapshot, step=local_step, weight_sync_s=weight_sync_s)
+            if snapshot is not None:
+                with self._lock:
+                    self._latest_shadow_telemetry = snapshot
+        except Exception as exc:
+            self._logger.debug("Shadow telemetry refresh skipped at step %s: %s", local_step, exc)
+
     @tracing.traced(tracing.stages.actor_step, step="local_step")
     def _run_training_step(self, local_step: int) -> None:
         """Train and clear consumed data before committing the next step."""
         self._logger.info(f"Actor training step {local_step}/{self.config.num_rollout}")
+        self._last_weight_sync_s = None
         did_train = self._execute_training()
         self._logger.info(f"Actor training completed step {local_step}/{self.config.num_rollout}")
+        if did_train:
+            self._refresh_shadow_telemetry(local_step, self._last_weight_sync_s)
         self._finish_sft_clear()
         if did_train and overlaps_sft_step_tail(self.config):
             self._pending_sft_clear = asyncio.run_coroutine_threadsafe(
@@ -417,6 +444,7 @@ class Actor(Base):
                 refs = self.actor_model.async_train(self.step, **trace_options)
             self._recovery.wait(refs)
         if self.config.train_backend == "megatron":
+            sync_start = time.perf_counter()
             synchronized = self._recovery.synchronize(
                 lambda: complete_inference_step(
                     self.config,
@@ -427,6 +455,8 @@ class Actor(Base):
                     settle=self._recovery.wait,
                 )
             )
+            if synchronized and getattr(self.config, "enable_async_shadow_scheduling", False):
+                self._last_weight_sync_s = max(0.0, time.perf_counter() - sync_start)
             if not synchronized:
                 self._recovery.wait(
                     self.actor_model.async_inference_call("finish_training_after_skipped_sync", self.step)

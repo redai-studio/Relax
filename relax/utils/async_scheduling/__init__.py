@@ -18,6 +18,15 @@ from .shadow_scheduler import (
     replay_async_trace,
     summarize_drift_batch,
 )
+from .telemetry import (
+    ShadowTelemetrySnapshot,
+    attach_weight_sync_delay,
+    build_drift_summary_from_rollout_data,
+    build_shadow_telemetry_snapshot,
+    extract_sample_behavior_version,
+    observe_shadow_window_async,
+    validate_async_shadow_scheduling_args,
+)
 
 
 __all__ = [
@@ -29,10 +38,17 @@ __all__ = [
     "ShadowDecision",
     "ShadowSchedulerConfig",
     "ShadowSchedulingController",
+    "ShadowTelemetrySnapshot",
     "ShadowWindowObservation",
     "TrajectoryDriftSample",
+    "attach_weight_sync_delay",
+    "build_drift_summary_from_rollout_data",
+    "build_shadow_telemetry_snapshot",
     "compute_normalized_ess",
     "compute_robust_drift_score",
+    "extract_sample_behavior_version",
+    "observe_shadow_window_async",
     "replay_async_trace",
     "summarize_drift_batch",
+    "validate_async_shadow_scheduling_args",
 ]

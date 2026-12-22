@@ -1668,6 +1668,15 @@ class Controller:
                             )
                         await self.serve_dict[ROLES.actor].set_barriers(**actor_set_kwargs)
 
+                if (
+                    getattr(self.config, "enable_async_shadow_scheduling", False)
+                    and ROLES.actor in self.serve_dict
+                    and ROLES.rollout in self.serve_dict
+                ):
+                    await self.serve_dict[ROLES.rollout].set_shadow_telemetry_source(
+                        self.serve_dict[ROLES.actor].handle
+                    )
+
                 if self.config.fully_async and not self.config.hybrid and ROLES.actor in self.serve_dict:
                     # Pure fully_async: actor sends weights to separate actor_fwd/reference services
                     # via checkpoint engine. Hybrid mode skips this because the actor handles

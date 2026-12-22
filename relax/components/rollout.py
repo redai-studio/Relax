@@ -400,6 +400,10 @@ class Rollout(Base):
         # peers (actor, critic, ...) to finish round N (sleep GPU) before
         # waking SGLang for round N+1. Stays ``None`` in fully_async.
         self._peer_barrier: Optional[PeerStepBarrier] = None
+        # Wired by controller when --enable-async-shadow-scheduling is active:
+        # read-only handle to Actor service exposing get_latest_shadow_telemetry().
+        self._shadow_telemetry_source: Any = None
+        self._shadow_scheduler: Any = None
 
     def _should_eval(self, local_step):
         if self.config.eval_interval is None or self.config.eval_prompt_data is None:
@@ -472,6 +476,57 @@ class Rollout(Base):
         del rollout
         self._peer_barrier = peers
 
+    def set_shadow_telemetry_source(self, source: Any) -> None:
+        """Attach controller-owned Actor handle for non-blocking shadow
+        telemetry polling."""
+        self._shadow_telemetry_source = source
+
+    async def _observe_shadow_scheduling(
+        self,
+        *,
+        local_step: int,
+        partition_list: Optional[List[str]],
+        partition_complete: Any,
+        is_recovering: bool,
+        is_final_backfill: bool,
+    ) -> Any:
+        """Evaluate read-only shadow scheduling recommendations without
+        mutating live rollout admission or blocking the Serve event loop."""
+        if not getattr(self.config, "enable_async_shadow_scheduling", False):
+            return None
+        from relax.utils.async_scheduling import (
+            ShadowSchedulerConfig,
+            ShadowSchedulingController,
+            observe_shadow_window_async,
+        )
+
+        shadow_ctrl = self._shadow_scheduler
+        if shadow_ctrl is None:
+            shadow_ctrl = ShadowSchedulingController(ShadowSchedulerConfig.from_args(self.config))
+            self._shadow_scheduler = shadow_ctrl
+
+        decision = await observe_shadow_window_async(
+            shadow_ctrl,
+            telemetry_source=getattr(self, "_shadow_telemetry_source", None),
+            local_step=local_step,
+            partition_list=partition_list,
+            partition_complete=partition_complete,
+            is_recovering=is_recovering,
+            is_final_backfill=is_final_backfill,
+        )
+        self._logger.info(
+            "Rollout %s shadow scheduling: action=%s recommended_staleness=%s live_admitted=%s "
+            "shadow_admitted=%s bottleneck=%s reason=%s",
+            local_step,
+            decision.action.value,
+            decision.recommended_effective_staleness,
+            decision.live_admitted,
+            decision.shadow_admitted,
+            decision.dominant_bottleneck.value,
+            decision.reason,
+        )
+        return decision
+
     def _start_eval(self, rollout_id: int) -> asyncio.Future:
         ref = self.rollout_manager.eval.remote(rollout_id=rollout_id)
         task = asyncio.ensure_future(ref)
@@ -497,6 +552,7 @@ class Rollout(Base):
             if self.config.eval_interval is not None and self.step == 0 and not self.config.skip_eval_before_train:
                 await asyncio.shield(self._start_eval(rollout_id=0))
             partition_complete = None
+            last_observed_recovery_generation = self._recovery_gate.generation
             while True:
                 local_step = self.step
 
@@ -617,6 +673,15 @@ class Rollout(Base):
 
                     if restart_window:
                         continue
+                    is_recovering_step = generation != last_observed_recovery_generation
+                    last_observed_recovery_generation = generation
+                    await self._observe_shadow_scheduling(
+                        local_step=local_step,
+                        partition_list=partition_list,
+                        partition_complete=partition_complete,
+                        is_recovering=is_recovering_step,
+                        is_final_backfill=is_final_backfill_step,
+                    )
                     await self._maybe_save_data(local_step)
                     self.step += 1
                     if is_final_backfill_step:

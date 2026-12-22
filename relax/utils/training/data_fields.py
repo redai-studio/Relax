@@ -36,6 +36,8 @@ def base_rollout_fields(args: Namespace) -> list[str]:
     ]
     if args.multimodal_keys is not None:
         fields.append("multimodal_train_inputs")
+    if getattr(args, "enable_async_shadow_scheduling", False):
+        fields.append("behavior_versions")
     fields.extend(observation_data_fields(args))
     return fields
 

@@ -298,6 +298,45 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help="Max staleness for TransferQueue data system (0=on-policy).",
             )
             parser.add_argument(
+                "--enable-async-shadow-scheduling",
+                action="store_true",
+                default=False,
+                help=(
+                    "Enable read-only online shadow scheduling telemetry and staleness recommendations "
+                    "in --fully-async / --hybrid mode without altering live rollout admission."
+                ),
+            )
+            parser.add_argument(
+                "--async-shadow-drift-high",
+                type=float,
+                default=0.25,
+                help="High policy-drift P90 threshold (nats) for shadow tightening recommendations.",
+            )
+            parser.add_argument(
+                "--async-shadow-drift-low",
+                type=float,
+                default=0.08,
+                help="Low policy-drift P90 threshold (nats) for shadow relaxing recommendations.",
+            )
+            parser.add_argument(
+                "--async-shadow-engine-mismatch-threshold",
+                type=float,
+                default=0.15,
+                help="Engine mismatch P90 threshold (nats) triggering shadow static fallback.",
+            )
+            parser.add_argument(
+                "--async-shadow-streak",
+                type=int,
+                default=3,
+                help="Consecutive qualifying windows required before shadow recommends a staleness change.",
+            )
+            parser.add_argument(
+                "--async-shadow-cooldown",
+                type=int,
+                default=5,
+                help="Cooldown windows between shadow recommendation adjustments.",
+            )
+            parser.add_argument(
                 "--polling-mode",
                 type=bool,
                 default=True,
@@ -4584,6 +4623,11 @@ def relax_validate_args(args):
             "'use_rollout_routing_replay' addresses mismatch problem between training and inference, "
             "whereas 'partial_rollout' introduces partial off-policy behavior. These two features are mutually exclusive."
         )
+
+    if getattr(args, "enable_async_shadow_scheduling", False):
+        from relax.utils.async_scheduling import validate_async_shadow_scheduling_args
+
+        validate_async_shadow_scheduling_args(args)
 
     if args.use_rollout_mm_embedding_replay:
         from relax.distributed.replay_manager.core import enable_reference_replay

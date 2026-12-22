@@ -621,6 +621,19 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         Timer().end("train")
         Timer().start("train_wait")
 
+        if is_primary and getattr(self.args, "enable_async_shadow_scheduling", False) and not is_sft_mode(self.args):
+            try:
+                from relax.utils.async_scheduling import build_shadow_telemetry_snapshot
+
+                self._latest_shadow_telemetry = build_shadow_telemetry_snapshot(
+                    rollout_id,
+                    rollout_data,
+                    consumer_version=getattr(self.weight_updater, "weight_version", None),
+                    measured_actor_wait_s=None,
+                )
+            except Exception as exc:
+                logger.debug("[fsdp_turbo] Failed to build async shadow telemetry at step %s: %s", rollout_id, exc)
+
         self._log_rollout_and_perf(rollout_id, rollout_data, is_primary)
         # Rank 0 waits for the final eval only after every rank finished the
         # perf collectives above: the final generation can outlive
