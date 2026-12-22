@@ -39,6 +39,12 @@ class Qwen4SharedVisionModel(Qwen3VLVisionModel):
         self.patch_embed = Qwen4SharedVisionPatchEmbed(transformer_config)
         self.merger.activation_func = F.gelu
 
+        # Fix the order of FlashAttention's blockwise dQ reductions only in the shared vision tower.
+        for layer in self.decoder.layers:
+            flash = getattr(layer.self_attention.core_attention, "flash_attention", None)
+            if flash is not None:
+                flash.deterministic = True
+
     @property
     def device(self) -> torch.device:
         return self.patch_embed.proj.weight.device
