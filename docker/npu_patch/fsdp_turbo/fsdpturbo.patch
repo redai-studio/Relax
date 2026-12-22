@@ -169,7 +169,7 @@ index 97bf035..b111929 100644
      return model
 
 diff --git a/fsdp_turbo/distributed/vocab_parallel/vp_dispatcher.py b/fsdp_turbo/distributed/vocab_parallel/vp_dispatcher.py
-index 6a807c2..bd2148a 100644
+index 6a807c2..812c80a 100644
 --- a/fsdp_turbo/distributed/vocab_parallel/vp_dispatcher.py
 +++ b/fsdp_turbo/distributed/vocab_parallel/vp_dispatcher.py
 @@ -65,6 +65,10 @@ def _prepare_lookup(
@@ -177,8 +177,8 @@ index 6a807c2..bd2148a 100644
      vp_size = 1 if vp_group is None else dist.get_world_size(vp_group)
      chunk_rows = (module.num_embeddings + vp_size - 1) // vp_size
 +    local_weight = _local_tensor(module.weight)
-+    # DTensor metadata may disagree with the shard device required by collectives.
-+    if input_ids.device != local_weight.device:
++    # Host-backed VP keeps routing on the input device until host_row_lookup.
++    if plan is None and input_ids.device != local_weight.device:
 +        input_ids = input_ids.to(local_weight.device)
      flat_ids = input_ids.reshape(-1).long()
      owners = torch.div(flat_ids, chunk_rows, rounding_mode="floor")

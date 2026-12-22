@@ -134,6 +134,11 @@ def configure_model(config, text_config):
         if quantization_plan is not None and (quantization_plan.converters or quantization_plan.quant_recipe):
             raise ValueError("MegaMoE does not support the quantization plan")
         distributed.ep_plan.dispatcher = "custom_megamoe_forward"
+    cp_plan = getattr(distributed, "cp_plan", None)
+    for name in ("qsa_sparse_gather", "qsa_cp_query_chunk_size"):
+        value = getattr(cp_plan, name, None)
+        if value is not None:
+            setattr(text_config, name, value)
     text_config.skip_gdn_recompute = options.skip_gdn_recompute
     if options.attention_implementation == "npu":
         import torch_npu  # noqa: F401
