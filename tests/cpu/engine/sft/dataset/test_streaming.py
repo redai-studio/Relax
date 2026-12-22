@@ -89,7 +89,7 @@ def test_archived_recipe_key_map_preserves_legacy_supervision_and_explicit_flags
         {"role": "tool_call", "content": '{"name":"lookup","arguments":{}}', "step_loss_mask": 0, "loss": True},
     ]
     original = deepcopy(raw)
-    mapped = streaming_module._apply_conversation_key_map(
+    mapped = streaming_module.apply_conversation_key_map(
         raw, {"tool_call": "assistant", "step_loss_mask": "legacy_step_loss_mask"}
     )
     messages = _canonicalize_messages(mapped, require_response=True)
@@ -2276,7 +2276,7 @@ def test_tool_json_normalization_reaches_chat_template_without_mutating_row(enco
         ],
     }
     original = deepcopy(row)
-    sample = streaming_module._build_canonical_sample_from_row(
+    sample = streaming_module.build_canonical_sample_from_row(
         row,
         row_index=0,
         prompt_key="messages",

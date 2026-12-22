@@ -42,7 +42,7 @@ def test_streaming_flattened_tool_calls_with_multimodal_messages():
         "images": ["image.jpg"],
     }
     original = json.dumps(row)
-    sample = streaming_module._build_canonical_sample_from_row(
+    sample = streaming_module.build_canonical_sample_from_row(
         row,
         row_index=0,
         prompt_key="messages",
@@ -67,3 +67,49 @@ def test_streaming_flattened_tool_calls_with_multimodal_messages():
 def test_canonicalize_messages_rejects_invalid_flattened_tool_call(content):
     with pytest.raises(ValueError):
         _canonicalize_messages([{"role": "tool_call", "content": content}], require_response=True)
+
+
+@pytest.mark.parametrize("id_field", ["id", "tool_call_id"])
+def test_flattened_call_preserves_id_reasoning_and_result_metadata(id_field):
+    raw = [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": "before"},
+        {
+            "role": "tool_call",
+            id_field: "call-1",
+            "content": '{"name":"search","arguments":"{}"}',
+            "reasoning_content": "why",
+            "learn": True,
+        },
+        {"role": "tool_response", "content": "result", "tool_call_id": "call-1", "name": "search", "learn": False},
+    ]
+    original = json.dumps(raw)
+    messages = _canonicalize_messages(raw, require_response=True)
+    assert len(messages) == 4  # Reasoning cannot disappear into the previous assistant.
+    assert messages[2].reasoning_content == "why"
+    assert messages[2].tool_calls[0]["id"] == "call-1"
+    assert messages[2].tool_calls[0]["function"]["arguments"] == {}
+    assert messages[3].tool_call_id == "call-1" and messages[3].name == "search"
+    assert json.dumps(raw) == original
+
+
+@pytest.mark.parametrize("content", [None, "missing"])
+def test_openai_call_only_assistant_may_omit_content(content):
+    raw = {
+        "role": "assistant",
+        "tool_calls": [{"id": "c", "type": "function", "function": {"name": "f", "arguments": {}}}],
+        "learn": False,
+    }
+    if content is None:
+        raw["content"] = None
+    message = _canonicalize_messages([raw], require_response=False)[0]
+    assert message.content == "" and message.learn is False and message.tool_calls == raw["tool_calls"]
+
+
+def test_sft_uses_explicit_learn_and_ignores_external_weight():
+    raw = [
+        {"role": "assistant", "content": "context", "learn": None},
+        {"role": "assistant", "content": "answer", "weight": 0},
+    ]
+    messages = _canonicalize_messages(raw, require_response=True)
+    assert [m.learn for m in messages] == [False, True]

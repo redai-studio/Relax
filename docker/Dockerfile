@@ -130,7 +130,7 @@ WORKDIR /root
 COPY relax/backends/megatron/kernels/int4_qat /tmp/int4_qat
 RUN if [ -z "${PREBUILD_CACHE_TAR_URL}" ]; then \
         cd /tmp/int4_qat && \
-    pip install . --no-build-isolation --no-cache-dir && \
+    CUDA_VISIBLE_DEVICES="" pip install . --no-build-isolation --no-cache-dir && \
     rm -rf /tmp/int4_qat; \
     else rm -rf /tmp/int4_qat; fi
 
@@ -194,7 +194,7 @@ WORKDIR /root
 ARG PATCH_VERSION=latest
 ARG ENABLE_SGLANG_PATCH=1
 ARG HYBRID_EP_COMMIT
-ENV RELAX_HYBRID_EP_COMMIT=${HYBRID_EP_COMMIT}
+ENV RELAX_GPU_ARCH=hopper RELAX_HYBRID_EP_COMMIT=${HYBRID_EP_COMMIT}
 
 ARG MEGATRON_BRIDGE_COMMIT=137121984ab50b00c7ee5ba38af9086b0ed2faab
 ENV MEGATRON_BRIDGE_COMMIT=${MEGATRON_BRIDGE_COMMIT} \
@@ -254,7 +254,6 @@ RUN python -m pip install --no-cache-dir --force-reinstall --no-deps /tmp/router
         assert sglang_router.__version__ == b['version'] == '0.3.2+slime.dpaware'; \
         assert b['source_commit'] == '9daabcd801c861088d93b8ce8a2a831490ce4bee'; print(b)" && \
     rm -rf /tmp/router-wheels
-
 
 # The complete CUDA patch retains its provenance in the final image.
 COPY docker/patch/${PATCH_VERSION}/megatron.patch /root/Megatron-LM/megatron.patch
@@ -333,8 +332,7 @@ RUN python -c 'import importlib.metadata as m; print("\n".join("{}=={}".format(d
 # Match the Blackwell Muon wheel while keeping the CUDA 12 runtime stack pinned.
 RUN printf '%s\n' 'emerging-optimizers==0.3.0 --hash=sha256:e993682a8b93b6953b3056b0d4e2714e3a3182b0c85f456bcc78d76cd7b47429' | \
         python -m pip install --no-cache-dir --only-binary=:all: --no-deps --require-hashes -r /dev/stdin && \
-    python -c "from megatron.core import optimizer; assert optimizer.HAVE_EMERGING_OPTIMIZERS and 'muon' in optimizer._EMERGING_OPTIMIZERS" && \
-    python /opt/relax/validate_final_runtime.py --profile cu12
+    python -c "from megatron.core import optimizer; assert optimizer.HAVE_EMERGING_OPTIMIZERS and 'muon' in optimizer._EMERGING_OPTIMIZERS"
 
 RUN TMS_LIB_DIR="$(python -c 'from pathlib import Path; import torch_memory_saver; print(Path(torch_memory_saver.__file__).parent.parent)')" && \
     test -f "${TMS_LIB_DIR}/torch_memory_saver_hook_mode_preload_cu12.abi3.so" && \
@@ -344,3 +342,8 @@ RUN TMS_LIB_DIR="$(python -c 'from pathlib import Path; import torch_memory_save
 RUN python -c 'from sglang.srt.mem_cache.rust_tree_core.extension import bindings; \
     assert all(hasattr(cls, method) for cls in (bindings.RustUnifiedTreeCoreBinding, bindings.RustBigramUnifiedTreeCoreBinding) \
     for method in ("begin_insert", "resume_insert", "end_insert", "has_ongoing_insert"))'
+
+RUN --mount=type=bind,source=docker/scripts/install_specforge.sh,target=/tmp/install_specforge.sh \
+    --mount=type=bind,source=docker/patch/specforge,target=/tmp/specforge-patches \
+    bash /tmp/install_specforge.sh /tmp/specforge-patches /opt/relax && \
+    python /opt/relax/validate_final_runtime.py --profile cu12

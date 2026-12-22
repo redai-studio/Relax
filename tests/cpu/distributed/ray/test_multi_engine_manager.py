@@ -12,6 +12,8 @@ and OPD teacher recovery/offload-onload.
 from __future__ import annotations
 
 import sys
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -102,10 +104,11 @@ def _patch_ray(monkeypatch):
     created: list[_FakeEngine] = []
     killed: list[_FakeEngine] = []
     state = SimpleNamespace(created=created, killed=killed, fail_create_rank=None, init_timeouts=[])
+    original_remote = mem.ray.remote
 
-    def fake_remote(cls):
-        if cls is not _FakeEngineActorCls:
-            return cls  # pass through decorators applied to real classes elsewhere
+    def fake_remote(*args, **kwargs):
+        if args != (_FakeEngineActorCls,):
+            return original_remote(*args, **kwargs)
 
         class _Options:
             @staticmethod
@@ -116,6 +119,7 @@ def _patch_ray(monkeypatch):
                         if rank == state.fail_create_rank:
                             raise RuntimeError("actor creation failed")
                         engine = _FakeEngine(f"engine-{rank}")
+                        engine.ctor_kwargs = ctor_kwargs
                         created.append(engine)
                         return engine
 
@@ -143,6 +147,18 @@ def _patch_ray(monkeypatch):
     monkeypatch.setattr(mem.ray.exceptions, "RayActorError", RuntimeError, raising=False)
 
     yield state
+
+
+@pytest.mark.parametrize("override", [None, 123.0])
+def test_manager_bounds_engine_health_wait_and_preserves_explicit_budget(_patch_ray, monkeypatch, override):
+    if override is not None:
+        monkeypatch.setattr(
+            _FakeManager, "_build_engine_ctor_kwargs", lambda self, rank: {"startup_timeout": override}
+        )
+    manager = _FakeManager(num_slots=2)
+    assert [engine.ctor_kwargs["startup_timeout"] for engine in manager.all_engines] == [
+        1800 if override is None else override
+    ] * 2
 
 
 def test_fanout_isolates_one_dead_engine_from_the_rest(_patch_ray):
@@ -221,6 +237,7 @@ def test_recover_rebuilds_only_the_dead_slot(_patch_ray):
 
     assert rebuilt == {0}
     assert _patch_ray.init_timeouts == [1800, 900]  # cold start, then recovery
+    assert manager.all_engines[0].ctor_kwargs["startup_timeout"] == 900
     assert manager.all_engines[0] is not None
     assert manager.all_engines[0] is not original_engine_1
     assert manager.all_engines[1] is original_engine_1  # untouched
@@ -374,3 +391,215 @@ def test_multinode_recovery_failure_cleans_group_and_preserves_healthy_engine(_p
     assert manager.all_engines == [None, None, *healthy_engines]
     assert set(manager._engine_placements) == {2, 3}
     assert all(engine not in _patch_ray.killed for engine in healthy_engines)
+
+
+@pytest.mark.parametrize("stage", ["placement", "construction", "ports", "submission", "wait", "interrupt"])
+def test_initialization_rolls_back_every_acquired_slot(_patch_ray, monkeypatch, stage):
+
+    removed = []
+    monkeypatch.setattr(sys.modules["ray.util.placement_group"], "remove_placement_group", removed.append)
+    manager = object.__new__(_FakeManager)
+    placement = _FakeManager._resolve_placement
+
+    def resolve(self, rank):
+        if stage == "placement" and rank == 1:
+            raise RuntimeError("injected")
+        return placement(self, rank)
+
+    def resources(self, rank):
+        if stage == "construction" and rank == 1:
+            raise RuntimeError("injected")
+        return {}
+
+    def ports(self, *, new_engines):
+        if stage == "ports":
+            raise RuntimeError("injected")
+        return {rank: {} for rank, _ in new_engines}
+
+    def init_kwargs(self, rank, addresses):
+        if stage == "submission" and rank == 1:
+            raise RuntimeError("injected")
+        return addresses
+
+    def wait(self, handles, timeout_s):
+        if stage == "interrupt":
+            raise KeyboardInterrupt("injected")
+        raise TimeoutError("injected")
+
+    monkeypatch.setattr(_FakeManager, "_resolve_placement", resolve)
+    monkeypatch.setattr(_FakeManager, "_ray_resource_kwargs", resources)
+    monkeypatch.setattr(_FakeManager, "_allocate_engine_addr_and_ports", ports)
+    monkeypatch.setattr(_FakeManager, "_build_engine_init_kwargs", init_kwargs)
+    monkeypatch.setattr(_FakeManager, "_wait_for_initialization", wait)
+    with pytest.raises((RuntimeError, TimeoutError, KeyboardInterrupt), match="injected"):
+        manager.__init__(2, owns_pg=True)
+    assert manager.all_engines == [None, None]
+    assert set(_patch_ray.killed) == set(_patch_ray.created)
+    assert all("shutdown" in engine.calls for engine in _patch_ray.created)
+    assert removed == (["pg-0"] if stage == "placement" else ["pg-0", "pg-1"])
+    manager.shutdown()
+    assert len(_patch_ray.killed) == len(_patch_ray.created)
+
+
+def test_shutdown_closes_followers_and_submits_all_before_waiting(_patch_ray, monkeypatch):
+    import relax.distributed.ray.multi_engine_manager as mem
+
+    manager = _FakeManager(num_slots=4, nodes_per_engine=2)
+    engines = list(manager.all_engines)
+    events = []
+    original_remote = _RemoteCall.remote
+    original_get = mem.ray.get
+
+    def submit(call, **kwargs):
+        events.append(("submit", call._engine))
+        return original_remote(call, **kwargs)
+
+    def wait(handle, timeout=None):
+        events.append(("wait", handle[0]))
+        return original_get(handle, timeout=timeout)
+
+    monkeypatch.setattr(_RemoteCall, "remote", submit)
+    monkeypatch.setattr(mem.ray, "get", wait)
+    manager.shutdown()
+
+    assert events == [("submit", engine) for engine in engines] + [("wait", engine) for engine in engines]
+    assert set(_patch_ray.killed) == set(engines)
+    assert all(engine.calls[-1] == "shutdown" for engine in engines)
+    assert manager.all_engines == [None] * 4
+
+
+def test_multi_engine_manager_shutdown_shares_deadline_including_submission(_patch_ray, monkeypatch):
+    import relax.distributed.ray.multi_engine_manager as mem
+
+    manager = _FakeManager(num_slots=4, nodes_per_engine=2)
+    manager._engine_shutdown_timeout = 5
+    engines = list(manager.all_engines)
+    clock = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    original_remote = _RemoteCall.remote
+
+    def submit(call, **kwargs):
+        clock[0] += 0.5
+        return original_remote(call, **kwargs)
+
+    timeouts = []
+    failures = []
+
+    def wait(handle, timeout=None):
+        timeouts.append(timeout)
+        clock[0] += timeout
+        error = TimeoutError("engine shutdown timed out")
+        failures.append(error)
+        raise error
+
+    monkeypatch.setattr(_RemoteCall, "remote", submit)
+    monkeypatch.setattr(mem.ray, "get", wait)
+    errors = manager._shutdown_slots(list(range(4)))
+
+    assert timeouts == [3, 0, 0, 0]
+    assert clock[0] == 105
+    assert errors == failures
+    assert _patch_ray.killed == engines
+    assert manager.all_engines == [None] * 4
+    assert manager._engine_placements == {}
+    manager.shutdown()
+    assert manager._engine_addr_and_ports == {}
+
+
+@pytest.mark.parametrize("stage", ["submission", "wait", "kill", "placement"])
+def test_multi_engine_manager_shutdown_returns_errors_after_attempting_all_cleanup(_patch_ray, monkeypatch, stage):
+    import relax.distributed.ray.multi_engine_manager as mem
+
+    manager = _FakeManager(num_slots=2, owns_pg=True)
+    engines = list(manager.all_engines)
+    failure = RuntimeError(f"{stage} failed")
+    original_remote = _RemoteCall.remote
+    original_get = mem.ray.get
+    submitted, waited, killed, removed = [], [], [], []
+
+    def submit(call, **kwargs):
+        submitted.append(call._engine)
+        if stage == "submission" and call._engine is engines[0]:
+            raise failure
+        return original_remote(call, **kwargs)
+
+    def wait(handle, timeout=None):
+        waited.append(handle[0])
+        if stage == "wait" and handle[0] is engines[0]:
+            raise failure
+        return original_get(handle, timeout=timeout)
+
+    def kill(engine):
+        killed.append(engine)
+        if stage == "kill" and engine is engines[0]:
+            raise failure
+
+    def remove(pg):
+        removed.append(pg)
+        if stage == "placement" and pg == "pg-0":
+            raise failure
+
+    monkeypatch.setattr(_RemoteCall, "remote", submit)
+    monkeypatch.setattr(mem.ray, "get", wait)
+    monkeypatch.setattr(mem.ray, "kill", kill)
+    monkeypatch.setattr(sys.modules["ray.util.placement_group"], "remove_placement_group", remove)
+
+    assert manager._shutdown_slots([0, 1]) == [failure]
+    assert submitted == killed == engines
+    assert waited == (engines[1:] if stage == "submission" else engines)
+    assert removed == ["pg-0", "pg-1"]
+    assert manager.all_engines == [None, None]
+    assert manager._engine_placements == {}
+    manager.shutdown()
+    assert manager._engine_addr_and_ports == {}
+    assert killed == engines
+    assert removed == ["pg-0", "pg-1"]
+
+
+def test_target_engine_pool_close_reports_earlier_cleanup_errors_after_releasing_shared_placement(
+    _patch_ray, monkeypatch
+):
+    from examples.specforge.config import GenerationServerError, ServerConfig
+    from examples.specforge.relax_adapter import target_pool
+
+    pool = target_pool.TargetEnginePool(
+        "unused", 0, ServerConfig(tp_size=2, nnodes=2), 1, threading.Event(), overrides={}
+    )
+    engines = [_FakeEngine("head"), _FakeEngine("follower")]
+    pool.all_engines = engines.copy()
+    pool.pg = pg = object()
+    pool._engine_placements = {rank: ((pg, [rank], [0]), False) for rank in range(2)}
+    failure = RuntimeError("server cleanup failed")
+    original_get = target_pool.ray.get
+
+    def wait(handle, timeout=None):
+        if handle[0] is engines[0]:
+            raise failure
+        return original_get(handle, timeout=timeout)
+
+    removed, released = [], []
+
+    def release(group):
+        released.append(group)
+        assert _patch_ray.killed == engines
+        raise TimeoutError("placement release timed out")
+
+    monkeypatch.setattr(target_pool.ray, "get", wait)
+    monkeypatch.setattr(sys.modules["ray.util.placement_group"], "remove_placement_group", removed.append)
+    monkeypatch.setattr(target_pool, "release_placement", release)
+    # Startup rollback can run before close(); its errors must survive until
+    # the pool has also stopped the remaining slots and released its own PG.
+    pool._shutdown_slots([0])
+    with pytest.raises(GenerationServerError, match="placement release timed out") as exc_info:
+        pool.close()
+
+    assert exc_info.value.__cause__ is failure
+    assert "server cleanup failed" in str(exc_info.value)
+    assert removed == []  # Slot placement is borrowed from the pool owner.
+    assert released == [pg]
+    assert pool.pg is None
+    assert pool.all_engines == [None, None]
+    assert pool._engine_placements == {}
+    pool.close()
+    assert _patch_ray.killed == engines
+    assert released == [pg]

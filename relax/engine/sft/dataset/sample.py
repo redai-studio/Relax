@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 
-VALID_ROLES = {"system", "user", "assistant", "tool", "function_call"}
+VALID_ROLES = {"system", "developer", "user", "assistant", "tool", "function_call"}
 
 
 @dataclass
@@ -25,6 +25,8 @@ class CanonicalMessage:
     # the matching assistant tool call when the input only carries an id.
     tool_call_id: str | None = None
     name: str | None = None
+    tools: list[dict] | None = None
+    response_format: dict | None = None
 
     def __post_init__(self) -> None:
         if self.role not in VALID_ROLES:

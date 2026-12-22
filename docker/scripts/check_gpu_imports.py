@@ -1,8 +1,10 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 """Check GPU imports inside the built image on a host with a GPU driver."""
 
+import argparse
 import itertools
 import os
+import runpy
 import subprocess
 import sys
 from importlib import import_module
@@ -29,8 +31,41 @@ torch.cuda.synchronize()
         subprocess.run([sys.executable, "-c", code, *order], check=True, timeout=180)
 
 
+def check_specforge() -> None:
+    import torch
+
+    arch = os.environ["RELAX_GPU_ARCH"]
+    capability = torch.cuda.get_device_capability()
+    supported = {"hopper": {(9, 0)}, "blackwell": {(10, 0), (10, 3)}}
+    if capability not in supported[arch]:
+        raise RuntimeError(f"{arch} image, found {torch.cuda.get_device_name()} with SM {capability}")
+
+    from sgl_kernel import rmsnorm
+
+    values = torch.randn(8, 128, device="cuda", dtype=torch.bfloat16)
+    weight = torch.ones_like(values[0])
+    expected = values.float() * torch.rsqrt(values.float().square().mean(dim=-1, keepdim=True) + 1e-6)
+    torch.testing.assert_close(rmsnorm(values, weight), expected.to(values.dtype), rtol=0.016, atol=0.001)
+
+    checks = Path(__file__).resolve().parent / "specforge-checks"
+    dspark = runpy.run_path(str(checks / "test_dspark_v4.py"))
+    dflash2 = runpy.run_path(str(checks / "test_dflash2.py"))
+    with torch.device("cuda"):
+        dspark["TestDSparkV4Model"]().test_forward_and_backward()
+        dflash2["DFlash2ArchitectureTest"]().test_backward_reaches_convolution_parameters()
+    subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "tests/test_runtime/test_dspark_offline_launch.py"],
+        cwd=checks,
+        check=True,
+    )
+
+
 def main() -> None:
     import torch
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--specforge", action="store_true", help="Also run SpecForge GPU training checks")
+    args = parser.parse_args()
 
     assert torch.cuda.is_available(), "GPU/driver unavailable"
     import_module("transformer_engine.pytorch")
@@ -85,6 +120,8 @@ def main() -> None:
                 if "libnccl.so" in line
             }
             assert mapped_nccl == {expected_nccl}, f"Unexpected NCCL libraries: {mapped_nccl}"
+    if args.specforge:
+        check_specforge()
     sys.stdout.write(f"GPU imports OK: {torch.cuda.get_device_name()} {torch.cuda.get_device_capability()}\n")
 
 

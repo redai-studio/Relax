@@ -272,7 +272,7 @@ def _normalize_tool_calls(value: Any) -> list[dict] | None:
     return calls
 
 
-def _apply_conversation_key_map(messages: list[Any], key_map: dict[str, str]) -> list[dict]:
+def apply_conversation_key_map(messages: list[Any], key_map: dict[str, str]) -> list[dict]:
     """Rewrite non-OpenAI message dicts into the ``{role, content}`` shape.
 
     A single flat ``key_map`` covers two distinct renames:
@@ -306,7 +306,6 @@ def _apply_conversation_key_map(messages: list[Any], key_map: dict[str, str]) ->
 
 def _canonicalize_messages(raw_messages: list[dict], *, require_response: bool) -> list[CanonicalMessage]:
     messages: list[CanonicalMessage] = []
-    has_learn = False
     tool_names_by_id = {}
     for raw in raw_messages:
         for tool_call in raw.get("tool_calls") or []:
@@ -338,39 +337,48 @@ def _canonicalize_messages(raw_messages: list[dict], *, require_response: bool) 
                 "type": "function",
                 "function": {"name": call["name"], "arguments": call.get("arguments", {})},
             }
-            normalized_tool_calls = _normalize_tool_calls([tool_call])
-            assert normalized_tool_calls is not None
-            tool_call = normalized_tool_calls[0]
-            learn = _resolve_learn_flag(raw, "assistant")
-            has_learn = has_learn or learn
-            if messages and messages[-1].role == "assistant" and messages[-1].learn == learn:
-                previous = messages[-1]
-                previous.tool_calls = [*(previous.tool_calls or []), tool_call]
-            else:
-                messages.append(CanonicalMessage(role="assistant", content="", learn=learn, tool_calls=[tool_call]))
-            continue
+            call_id = call.get("id", raw.get("tool_call_id", raw.get("id")))
+            if call_id is not None:
+                tool_call["id"] = call_id
+                tool_names_by_id[call_id] = call["name"]
+            raw = {**raw, "tool_call_id": None, "tool_calls": [tool_call]}
+            role, content = "assistant", ""
         if role == "tool_response":
             role = "tool"
         learn = _resolve_learn_flag(raw, role)
-        has_learn = has_learn or learn
+        tool_calls = _normalize_tool_calls(raw.get("tool_calls"))
+        # Do not merge away reasoning or other metadata on a separate call.
+        if (
+            raw["role"] == "tool_call"
+            and messages
+            and messages[-1].role == "assistant"
+            and messages[-1].learn == learn
+            and all(raw.get(key) is None for key in ("reasoning_content", "name", "tools", "response_format"))
+        ):
+            assert tool_calls is not None
+            previous = messages[-1]
+            previous.tool_calls = [*(previous.tool_calls or []), *tool_calls]
+            continue
         tool_call_id = raw.get("tool_call_id")
         messages.append(
             CanonicalMessage(
                 role=role,
                 content=content,
                 learn=learn,
-                tool_calls=_normalize_tool_calls(raw.get("tool_calls")),
+                tool_calls=tool_calls,
                 tool_call_id=tool_call_id,
                 name=raw.get("name") or tool_names_by_id.get(tool_call_id),
                 reasoning_content=raw.get("reasoning_content"),
+                tools=raw.get("tools"),
+                response_format=raw.get("response_format"),
             )
         )
-    if require_response and not has_learn:
+    if require_response and not any(message.learn for message in messages):
         raise ValueError("SFT training row has no assistant/function_call response tokens.")
     return messages
 
 
-def _build_canonical_sample_from_row(
+def build_canonical_sample_from_row(
     row: dict[str, Any],
     *,
     row_index: int,
@@ -386,6 +394,8 @@ def _build_canonical_sample_from_row(
     conversation_key_map: dict[str, str] | None = None,
     assistant_media_tags_as_text: bool = False,
 ) -> CanonicalSample:
+    """Convert one prompt/label or chat row using the SFT dataset's message
+    semantics."""
     prompt = row.get(prompt_key)
     if prompt is None:
         raise ValueError(f"SFT row missing prompt key {prompt_key!r}: available keys={list(row.keys())}")
@@ -402,7 +412,7 @@ def _build_canonical_sample_from_row(
             # (build_messages, _canonicalize_messages) hits the hard-coded
             # OpenAI-format requirements. Shallow-copy the row so we don't
             # mutate the reader's cache.
-            prompt = _apply_conversation_key_map(prompt, conversation_key_map)
+            prompt = apply_conversation_key_map(prompt, conversation_key_map)
             row = {**row, prompt_key: prompt}
         if "message_loss_mask" in row:
             message_mask = row["message_loss_mask"]
@@ -443,7 +453,7 @@ def _build_canonical_sample_from_row(
                 f"{label_key!r}: available keys={list(row.keys())}"
             )
         if isinstance(prompt, list) and conversation_key_map:
-            prompt = _apply_conversation_key_map(prompt, conversation_key_map)
+            prompt = apply_conversation_key_map(prompt, conversation_key_map)
             row = {**row, prompt_key: prompt}
         _validate_multimodal_contract(
             row,
@@ -859,7 +869,7 @@ class SFTStreamingDataset:
             row = self.reader[idx]
         if self.training_mode == "cpt" and self.cpt_template != "multimodal":
             return build_cpt_sample(row, prompt_key=self.prompt_key, source_name=self.source_name, row_index=idx)
-        return _build_canonical_sample_from_row(
+        return build_canonical_sample_from_row(
             row,
             row_index=idx,
             prompt_key=self.prompt_key,

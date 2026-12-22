@@ -186,27 +186,24 @@ def test_engine_shutdown_confirms_entire_captured_process_tree(monkeypatch, sgla
         process.status.return_value = psutil.STATUS_RUNNING
     monkeypatch.setattr(psutil, "Process", Mock(return_value=root))
     events = []
-    kill = Mock(side_effect=lambda _pid: events.append("kill"))
-    monkeypatch.setattr(sglang_engine_module, "kill_process_tree", kill)
-    engine = SimpleNamespace(
-        args=SimpleNamespace(rollout_external=False),
-        process=Mock(pid=100),
-        server_host="engine",
-        server_port=1,
-        unregister_from_router=Mock(side_effect=lambda **_kwargs: events.append("unregister")),
-    )
-    engine.shutdown = lambda: sglang_engine_module.SGLangEngine.shutdown(engine)
+    stop = Mock(side_effect=lambda process, *, timeout: events.append("stop"))
+    monkeypatch.setattr(sglang_engine_module, "stop_server_process", stop)
+    engine = sglang_engine_module.SGLangEngine(SimpleNamespace(rollout_external=False), rank=0)
+    engine.node_rank = 0
+    process = engine.process = Mock(pid=100)
+    engine.unregister_from_router = Mock(side_effect=lambda **_kwargs: events.append("unregister"))
 
     def wait_procs(processes, timeout):
         assert processes == [root, child] and timeout == 7
-        assert events == ["unregister", "kill"]
+        assert events == ["unregister", "stop"]
         return processes, []
 
     monkeypatch.setattr(psutil, "wait_procs", wait_procs)
-    sglang_engine_module.SGLangEngine.shutdown_for_recovery(engine, timeout=7)
+    engine.shutdown_for_recovery(timeout=7)
     root.children.assert_called_once_with(recursive=True)
     engine.unregister_from_router.assert_called_once_with(timeout=5.0)
-    kill.assert_called_once_with(engine.process.pid)
+    stop.assert_called_once_with(process, timeout=engine.shutdown_timeout)
+    assert engine.process is None
 
 
 def test_engine_shutdown_rejects_surviving_child(monkeypatch, sglang_engine_module):
