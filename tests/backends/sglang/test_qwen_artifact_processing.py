@@ -26,8 +26,11 @@ def test_cached_public_miss_recovers_real_gpu_oom_then_reuses_cpu_artifact(cache
     processor = cached_qwen_processor
     # Use the ordinary CUDA allocator, as CUDA IPC tokenizer preprocessing does.
     # The cache still mandates CPU features, so no transport proxy is needed.
-    processor.mm_feature_transport = "cuda_ipc"
-    image = Image.new("RGB", (4096, 4096), (32, 96, 180))
+    from sglang.srt.multimodal.transport.feature_transport import MultimodalFeatureTransport
+
+    processor._feature_transport = MultimodalFeatureTransport("cuda_ipc", base_gpu_id=0, skip_mm_pool=True)
+    # Stay under v1’s GPU preprocessing budget so this exercises the allocator and CPU retry.
+    image = Image.new("RGB", (3072, 3072), (32, 96, 180))
     expected = cpu_image_reference(processor, image)
     assert expected["pixel_values"].numel() * expected["pixel_values"].element_size() < 16 * 1024**2
     initial = processor.mm_preprocess_cache.stats()

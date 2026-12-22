@@ -5,11 +5,24 @@ import logging
 
 from relax.utils.env import Envs
 
+from .compat import load_megatron_adaptor
+
 
 try:
-    import mindspeed.megatron_adaptor  # noqa
+    # torch_npu aliases torch.cuda onto the NPU, so after the Megatron adaptor
+    # is imported triton 3.6 reports both its CUDA and Ascend drivers as active
+    # and `driver.active` raises instead of picking one. Pin Ascend first --
+    # fla caches the backend it sees at import time, and the adaptor imports it.
+    import torch_npu  # noqa: F401
+    import triton
+    from triton.backends.ascend.driver import NPUDriver
+
+    triton.runtime.driver.set_active(NPUDriver())
 except ImportError:
     pass
+
+# Install NPU stand-ins before a config Namespace is unpickled.
+legacy_repatch = load_megatron_adaptor()
 
 try:
     import relax.models  # noqa

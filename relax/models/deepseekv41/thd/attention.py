@@ -9,6 +9,7 @@ implementation. Only retrieval is split by segment; attention executes once
 over the packed queries and the shared, sequence-major KV stream.
 """
 
+from contextlib import nullcontext
 from typing import Any
 
 import torch
@@ -91,8 +92,28 @@ def _gather_compressed(value: torch.Tensor, counts: tuple[int, ...], capacity: i
     return torch.cat([value[:, rank * capacity : rank * capacity + count] for rank, count in enumerate(counts)], dim=1)
 
 
-def _window_indices(layout: ThdLayout, positions: torch.Tensor, valid: torch.Tensor, window: int) -> torch.Tensor:
-    physical = torch.arange(layout.local_length, device=positions.device) + layout.global_start
+def _window_kv(kv: torch.Tensor, layout: ThdLayout, window: int, cp_group: Any) -> tuple[torch.Tensor, int]:
+    """Return raw KV and the row of the first local token in that table."""
+    halo = window - 1
+    if layout.cp_size == 1 or halo == 0:
+        return kv, 0
+    if layout.local_length <= halo:
+        # A window can span several shards, or exchanging tails would save nothing.
+        return all_gather_cp(kv, dim=1, cp_group=cp_group), layout.global_start
+
+    tails = all_gather_cp(kv[:, -halo:].contiguous(), dim=1, cp_group=cp_group)
+    start = layout.cp_rank * halo
+    left = tails[:, start - halo : start] if start else torch.zeros_like(kv[:, :halo])
+    # Route local and remote uses of each tail through the same reduce-scatter,
+    # including on rank zero and ranks with only padding.
+    local_tail = tails[:, start : start + halo]
+    return torch.cat((left, kv[:, :-halo], local_tail), dim=1), halo
+
+
+def _window_indices(
+    layout: ThdLayout, positions: torch.Tensor, valid: torch.Tensor, window: int, local_start: int
+) -> torch.Tensor:
+    physical = torch.arange(layout.local_length, device=positions.device) + local_start
     start = torch.maximum(physical - window + 1, physical - positions)
     keys = start[:, None] + torch.arange(min(window, layout.total_tokens), device=positions.device)
     return torch.where(valid[:, None] & (keys <= physical[:, None]), keys, -1).int().unsqueeze(0)
@@ -112,8 +133,9 @@ def _retrieve(
     """Select within each segment, then convert top-k to canonical packed
     rows."""
     topk = torch.full((1, layout.local_length, indexer.topk), -1, device=x.device, dtype=torch.int64)
-    width = layout.candidate_width(ratio)
+    size = indexer.candidate_block_size
     if indexer.candidate_source:
+        width = (layout.candidate_width(ratio) + size - 1) // size
         candidates = torch.zeros((1, layout.local_length, width), device=x.device, dtype=torch.bool)
     elif indexer.uses_candidates and candidates is None:
         raise RuntimeError("DeepSeek V4.1 candidate source must run before this indexer.")
@@ -125,17 +147,15 @@ def _retrieve(
             continue
         begin, end = span.local_start, span.local_end
         lengths = (torch.arange(end - begin, device=x.device) + span.position_start + 1) // ratio
-        segment_candidates = None
-        if indexer.uses_candidates:
-            # Candidate columns are relative to each sample, independent of its
-            # offset in the shared packed compressed-key stream.
-            segment_candidates = candidates[:, begin:end, : last - first]
+        # Blocks are sample-local, including the final partial block.
+        blocks = (last - first + size - 1) // size if indexer.candidate_source or indexer.uses_candidates else 0
+        segment_candidates = candidates[:, begin:end, :blocks] if indexer.uses_candidates else None
         indices, selected = indexer.select(
-            q[:, begin:end], keys[:, first:last], weights[:, begin:end], lengths, segment_candidates
+            q[:, begin:end], keys[:, first:last], weights[:, begin:end], lengths, segment_candidates, block_mask=True
         )
         topk[:, begin:end] = torch.where(indices >= 0, indices + first, -1)
         if indexer.candidate_source:
-            candidates[:, begin:end, : last - first] = selected
+            candidates[:, begin:end, :blocks] = selected
     return topk, candidates
 
 
@@ -166,9 +186,9 @@ def forward_attention(self: Any, hidden_states: torch.Tensor, packed_seq_params:
     q = self.linear_q_up_proj(qr)[0].unflatten(-1, (self.n_local_heads, self.head_dim)).clone()
     apply_rotary_emb(q[..., -rd:], freqs)
     kv = kv_norm_rope_fp8(self.linear_kv_proj(x)[0], self.kv_layernorm.weight, self.eps, freqs, rd)
-    topk = _window_indices(layout, positions, valid, self.window_size)
-    if self.cp_size > 1:
-        kv = all_gather_cp(kv, dim=1, cp_group=self.cp_group)
+    kv, local_start = _window_kv(kv, layout, self.window_size, self.cp_group)
+    topk = _window_indices(layout, positions, valid, self.window_size, local_start)
+    spans = layout.spans()
     if ratio:
         if self.is_kv_source:
             compact, compressed_positions, counts, capacity = _compressed_inputs(
@@ -196,9 +216,9 @@ def forward_attention(self: Any, hidden_states: torch.Tensor, packed_seq_params:
             )
         if rt.topk is None:
             raise RuntimeError(f"DeepSeek V4.1 layer {self.layer_id} has no preceding index source.")
-        compressed_indices = torch.where(rt.topk >= 0, rt.topk + layout.total_tokens, -1).int()
+        compressed_indices = torch.where(rt.topk >= 0, rt.topk + kv.size(1), -1).int()
         topk = F.pad(topk, (0, compressed_indices.shape[-1]), value=-1)
-        for span in layout.spans():
+        for span in spans:
             # Match each sample's BSHD sparse reduction blocks. Putting every
             # compressed list after 128 window slots moves short samples' keys
             # between online-softmax blocks; BF16 probability rounding then
@@ -209,9 +229,25 @@ def forward_attention(self: Any, hidden_states: torch.Tensor, packed_seq_params:
             )
         kv = torch.cat((kv, rt.latent[self.kv_source_layer]), dim=1)
     kv = copy_to_tensor_model_parallel_region(kv, group=self.tp_group, all_reduce_grad_fp32=True)
-    output = sparse_attention(
-        q, kv.unsqueeze(2), topk.unsqueeze(2), self.softmax_scale, attn_sink=self.core_attention.attn_sink
+    # Skip trailing padding only. Keep one masked query on empty ranks so
+    # backward still reaches every KV collective. Interior gaps stay masked.
+    rows = spans[-1].local_end if spans else 0
+    query_rows = max(1, rows)
+    scope = (
+        torch.profiler.record_function(f"relax/sparse/rows={rows}/{layout.local_length}")
+        if torch.autograd._profiler_enabled()
+        else nullcontext()
     )
+    with scope:
+        output = sparse_attention(
+            q[:, :query_rows],
+            kv.unsqueeze(2),
+            topk[:, :query_rows].unsqueeze(2),
+            self.softmax_scale,
+            attn_sink=self.core_attention.attn_sink,
+        )
+    if query_rows < layout.local_length:
+        output = F.pad(output, (0, 0, 0, 0, 0, layout.local_length - query_rows))
     output = torch.cat((output[..., :-rd], apply_rotary_emb(output[..., -rd:].clone(), freqs, inverse=True)), dim=-1)
     output = output.view(1, layout.local_length, self.n_local_groups, -1)
     weights = self.linear_o_group_proj.view(self.n_local_groups, self.o_lora_rank, -1)

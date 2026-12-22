@@ -54,7 +54,11 @@ from relax.utils.agentic_obs import agentic_obs_enabled, collect_agentic_observa
 from relax.utils.genrm_metrics import GenRMMetrics, collect_genrm_metrics
 from relax.utils.logging_utils import get_logger
 from relax.utils.metrics.metric_utils import compute_rollout_step, finalize_rollout_explicit_metric_values
-from relax.utils.profile_utils import start_sglang_profile, stop_sglang_profile
+from relax.utils.profile_utils import (
+    dump_sglang_memory_snapshots,
+    start_sglang_profile,
+    stop_sglang_profile,
+)
 from relax.utils.tq.lifecycle import clear_training_partition, training_partition_steps
 from relax.utils.tracing.decorators import trace_filter_function
 from relax.utils.training.eval_config import EvalDatasetConfig
@@ -435,6 +439,11 @@ class AgenticResidentPipeline:
                 self._finish_step_progress(context)
             if not profile_stopped:
                 await stop_sglang_profile(self.args, rollout_id)
+            # Dump the SGLang engines' memory snapshots once the requested
+            # number of rollout steps has finished (no-op without
+            # --record-memory-history); also lands on the failure path, where
+            # the engine-side memory state is exactly what needs diagnosing.
+            await dump_sglang_memory_snapshots(self.args, rollout_id)
         self._active_step = None
         return output
 

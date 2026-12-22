@@ -205,6 +205,10 @@ class QwenImageAdapter:
             latent_shape = sampling.get("init_noise_latent_shape")
             if latent_shape is None:
                 latent_shape = [LATENT_CHANNELS, *latent_grid(height, width)]
+            # SGLang v1 packs raw Qwen-Image noise only when it matches
+            # [B, F, C, H, W]. Keep the single frame explicit on the wire.
+            if len(latent_shape) == 3:
+                latent_shape = [1, *latent_shape]
             sample_index = getattr(sample, "index", None)
             sample_id = str(
                 sampling.get("_sample_id") or f"sample:{sample_index if sample_index is not None else seed}"

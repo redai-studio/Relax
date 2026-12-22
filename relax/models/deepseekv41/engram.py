@@ -4,6 +4,7 @@
 """Frozen CPU-mapped Engram tables and the trainable V4.1 retrieval gate."""
 
 import json
+import mmap
 import os
 import struct
 import warnings
@@ -23,6 +24,8 @@ from megatron.core.tensor_parallel.mappings import (
 )
 from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from megatron.core.transformer.transformer_config import TransformerConfig
+
+from relax.utils.env import Envs, validate_engram_table_mode
 
 from .thd.layout import ThdLayout
 
@@ -91,6 +94,27 @@ def compute_hash_multipliers(layer_ids: tuple[int, ...], max_ngram_size: int, vo
     return torch.stack(rows)
 
 
+def _prepare_table_pages(mapped: np.memmap, mode: str) -> None:
+    """Prefault this TP shard in the shared file cache, optionally keeping it
+    resident."""
+    # Safetensors offsets need not be page aligned, so also touch the trailing page.
+    data = mapped.reshape(-1)
+    _ = data[:: mmap.PAGESIZE].sum(), data[-1]
+    if mode == "mlock":
+        # The kernel releases the lock when this mapping is unmapped. This is a
+        # CPU residency guarantee only, not a CUDA host registration.
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.mlock(ctypes.c_void_p(mapped.ctypes.data), ctypes.c_size_t(mapped.nbytes)) != 0:
+            error = ctypes.get_errno()
+            raise OSError(
+                error,
+                f"Engram mlock failed for {mapped.nbytes} bytes: {os.strerror(error)}. "
+                "Check available RAM and the memlock limit, or set RELAX_DSV41_ENGRAM_TABLE_MODE to preload or mmap.",
+            )
+
+
 def _mmap_rows(
     path: str,
     name: str,
@@ -100,6 +124,7 @@ def _mmap_rows(
     *,
     expected_rows: int,
     expected_dtypes: tuple[str, ...],
+    table_mode: str,
 ) -> torch.Tensor:
     """Read-only byte view of a safetensors row shard, without materializing
     the table.
@@ -140,6 +165,8 @@ def _mmap_rows(
         return torch.empty(0, row_bytes, dtype=torch.uint8)
     offset = 8 + header_len + begin + row_start * row_bytes
     mapped = np.memmap(path, dtype=np.uint8, mode="r", offset=offset, shape=(n_rows, row_bytes))
+    if table_mode != "mmap":
+        _prepare_table_pages(mapped, table_mode)
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message="The given NumPy array is not writable")
         return torch.from_numpy(mapped)
@@ -343,6 +370,9 @@ class DeepSeekV41Engram(MegatronModule):
         self._load_table()
 
     def _load_table(self) -> None:
+        table_mode = validate_engram_table_mode(
+            getattr(self.config, "v41_engram_table_mode", Envs.RELAX_DSV41_ENGRAM_TABLE_MODE)
+        )
         checkpoint = self.config.v41_hf_checkpoint
         with open(os.path.join(checkpoint, "model.safetensors.index.json")) as source:
             weight_map = json.load(source)["weight_map"]
@@ -360,6 +390,7 @@ class DeepSeekV41Engram(MegatronModule):
             self.head_dim,
             expected_rows=self.rows,
             expected_dtypes=("F8_E4M3", "U8"),
+            table_mode=table_mode,
         )
         scale = _mmap_rows(
             os.path.join(checkpoint, weight_map[scale_name]),
@@ -369,6 +400,7 @@ class DeepSeekV41Engram(MegatronModule):
             self.head_dim // 32,
             expected_rows=self.rows,
             expected_dtypes=("F8_E8M0", "U8"),
+            table_mode=table_mode,
         )
         self.table, self.table_scale = table, scale
 

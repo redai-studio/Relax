@@ -183,16 +183,13 @@ RUN wget -q https://github.com/apptainer/apptainer/releases/download/v1.4.1/appt
 # versions are kept, as Dockerfile.cu13 rewrites the same pins for its CUDA 13 base.
 COPY requirements.txt /tmp/requirements.txt
 COPY docker/rocm-runtime-requirements.txt /opt/relax/rocm-runtime-requirements.txt
-RUN --mount=type=bind,source=docker/patch/transferqueue/9784ad0-assignment-transform.patch,target=/tmp/tq-assignment.patch \
-    python -c 'import importlib.metadata as m; keep = ("torch", "torchvision", "torchaudio", "triton", "numpy", "sglang", "sglang-router", "transformer-engine", "apex", "flash-attn", "aiter"); print("\n".join("{}=={}".format(d.metadata["Name"], d.version) for d in m.distributions() if d.metadata["Name"].lower().replace("_", "-") in keep))' > /tmp/rocm-constraints.txt && \
+RUN python -c 'import importlib.metadata as m; keep = ("torch", "torchvision", "torchaudio", "triton", "numpy", "sglang", "sglang-router", "transformer-engine", "apex", "flash-attn", "aiter"); print("\n".join("{}=={}".format(d.metadata["Name"], d.version) for d in m.distributions() if d.metadata["Name"].lower().replace("_", "-") in keep))' > /tmp/rocm-constraints.txt && \
     sed -i -e '/^numpy</d' -e '/^pyarrow==/d' -e '/^huggingface_hub==/d' -e '/^av==/d' /tmp/requirements.txt && \
     pip install --no-cache-dir -c "$PIP_CONSTRAINT" -c /tmp/rocm-constraints.txt \
         -r /tmp/requirements.txt -r /opt/relax/rocm-runtime-requirements.txt && \
     rm /tmp/requirements.txt && \
     pip install --no-cache-dir --no-deps tensordict==0.10.0 pyvers==0.1.0 && \
-    pip install --no-cache-dir --no-deps "transferqueue @ git+https://github.com/redai-studio/TransferQueue.git@9784ad0d8a5f0db93ff8326379ab2a6d06e640a0" && \
-    TQ_SITE="$(python -c 'import importlib.util; from pathlib import Path; print(Path(importlib.util.find_spec("transfer_queue").origin).parent.parent)')" && \
-    patch --batch --forward --fuzz=0 -d "$TQ_SITE" -p1 < /tmp/tq-assignment.patch && \
+    pip install --no-cache-dir --no-deps --force-reinstall "transferqueue @ git+https://github.com/redai-studio/TransferQueue.git@806f2167578cc4572df631bcc77a1c3b50bfc9d9" && \
     rm /tmp/rocm-constraints.txt
 
 # Install the R3 + PD DP-aware router after requirements.

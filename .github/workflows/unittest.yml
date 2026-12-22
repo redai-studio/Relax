@@ -50,9 +50,6 @@ jobs:
             pytest-args: tests/gpux4
     env:
       CI_CONTAINER_NAME: relax-unittest-${{ matrix.suite }}-${{ github.run_id }}-${{ github.run_attempt }}
-      HOST_UV_CACHE_DIR: /home/relax-ci/.cache/uv
-      UV_CACHE_DIR: /uv-cache
-      UV_LINK_MODE: copy
       ARTIFACT_NAME: unittest-${{ matrix.suite }}-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Checkout
@@ -85,20 +82,17 @@ jobs:
           CI_IMAGE: ${{ steps.image.outputs.image-id }}
           CI_DEVICES: ${{ steps.devices.outputs.devices }}
           GPU_COUNT: ${{ matrix.gpus }}
+          UV_CACHE_DIR: /uv-cache
+          UV_LINK_MODE: copy
           ARTIFACT_DIR: ${{ runner.temp }}/${{ env.ARTIFACT_NAME }}
         run: |
           set -euo pipefail
-          mkdir -p "$HOST_UV_CACHE_DIR" "$ARTIFACT_DIR"
+          HOST_UV_CACHE_DIR="$HOME/.cache/uv"
+          HOST_JIT_CACHE_DIR="$HOME/.cache/jit"
+          mkdir -p "$HOST_UV_CACHE_DIR" "$HOST_JIT_CACHE_DIR" "$ARTIFACT_DIR"
+
           if (( GPU_COUNT > 0 )); then
-            jit_cache_dir="$HOME/.cache/jit"
-            mkdir -p "$jit_cache_dir"
-            runtime_args=(
-              --gpus "\"device=${CI_DEVICES:?Missing device allocation}\""
-              -v "$jit_cache_dir:/jit-cache"
-              --env TILELANG_CACHE_DIR=/jit-cache/tilelang
-              --env TRITON_CACHE_DIR=/jit-cache/triton
-              --env TORCHINDUCTOR_CACHE_DIR=/jit-cache/inductor
-            )
+            runtime_args=(--gpus "\"device=${CI_DEVICES:?Missing device allocation}\"")
           else
             runtime_args=(
               --env CUDA_VISIBLE_DEVICES= --env NVIDIA_VISIBLE_DEVICES=void
@@ -114,9 +108,13 @@ jobs:
             -v "$GITHUB_WORKSPACE:/source:ro" \
             -v "$ARTIFACT_DIR:/artifacts" \
             -v "$HOST_UV_CACHE_DIR:$UV_CACHE_DIR" \
+            -v "$HOST_JIT_CACHE_DIR:/jit-cache" \
             --workdir /workspace/Relax \
             --env UV_CACHE_DIR \
             --env UV_LINK_MODE \
+            --env TILELANG_CACHE_DIR=/jit-cache/tilelang \
+            --env TRITON_CACHE_DIR=/jit-cache/triton \
+            --env TORCHINDUCTOR_CACHE_DIR=/jit-cache/inductor \
             --env http_proxy \
             --env https_proxy \
             --env no_proxy \

@@ -10,6 +10,8 @@ from typing import Any, ClassVar
 from megatron.bridge.models.mla_provider import MLAModelProvider
 from megatron.core.models.gpt import GPTModel
 
+from relax.utils.env import Envs
+
 from .configuration import ARCHITECTURE_KEYS, configure_runtime
 
 
@@ -30,6 +32,7 @@ class DeepSeekV41ModelProvider(MLAModelProvider):
     v41_candidate_topk_blocks: int = 0
     v41_candidate_block_size: int = 0
     v41_engram_layer_ids: tuple[int, ...] = ()
+    v41_engram_table_mode: str = field(default_factory=lambda: Envs.RELAX_DSV41_ENGRAM_TABLE_MODE)
     v41_engram_num_embeddings: tuple[int, ...] = ()
     v41_engram_max_ngram_size: int = 0
     v41_engram_vocab_size: int = 0
@@ -41,6 +44,7 @@ class DeepSeekV41ModelProvider(MLAModelProvider):
     v41_hf_checkpoint: str | None = None
     v41_qkv_format: str = "bshd"
     v41_allgather_cp: bool = False
+    vision_dp_when_tp: bool = False
 
     @property
     def relax_is_multimodal(self) -> bool:

@@ -304,13 +304,13 @@ def triton_mix(
     norm_weight: torch.Tensor,
     down_weight: torch.Tensor,
     up_weight: torch.Tensor,
-    inject_weight: torch.Tensor,
+    inject_weight: torch.Tensor | None,
     n: int,
     eps: float,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     normed = grouped_rms_norm(x, norm_weight, x.shape[-1] // n, eps)
     down = hc_scale_silu(F.linear(normed, down_weight), 1.0 / n)
     block_input = hc_mix_and_reduce(F.linear(down, up_weight), normed, n)
     # The write gate is consumed in FP32 by Relax's residual combine.
-    inject = 2.0 * torch.sigmoid(F.linear(normed, inject_weight).float() / n)
+    inject = None if inject_weight is None else 2.0 * torch.sigmoid(F.linear(normed, inject_weight).float() / n)
     return block_input, inject

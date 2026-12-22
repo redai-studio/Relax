@@ -11,13 +11,18 @@ This package provides a distributed checkpoint engine with:
 - Production-grade fault tolerance
 """
 
+from typing import TYPE_CHECKING
+
 from relax._version import get_versions
-from relax.distributed.checkpoint_service.backends import CommBackend, DeviceDirectBackend
-from relax.distributed.checkpoint_service.client import CheckpointEngineClient
+from relax.distributed.checkpoint_service.backends.base import CommBackend
 from relax.distributed.checkpoint_service.config import BackendType, DCSConfig, RoleInfo
-from relax.distributed.checkpoint_service.coordinator import DCSCoordinator
 from relax.distributed.checkpoint_service.metrics import MetricsCollector
 
+
+if TYPE_CHECKING:
+    from relax.distributed.checkpoint_service.backends.device_direct import DeviceDirectBackend
+    from relax.distributed.checkpoint_service.client import CheckpointEngineClient
+    from relax.distributed.checkpoint_service.coordinator import DCSCoordinator
 
 __version__ = get_versions()["version"]
 del get_versions
@@ -32,3 +37,22 @@ __all__ = [
     "CheckpointEngineClient",
     "MetricsCollector",
 ]
+
+
+def __getattr__(name: str):
+    if name == "DeviceDirectBackend":
+        from relax.distributed.checkpoint_service.backends.device_direct import DeviceDirectBackend
+
+        globals()[name] = DeviceDirectBackend
+        return DeviceDirectBackend
+    if name == "CheckpointEngineClient":
+        from relax.distributed.checkpoint_service.client import CheckpointEngineClient
+
+        globals()[name] = CheckpointEngineClient
+        return CheckpointEngineClient
+    if name == "DCSCoordinator":
+        from relax.distributed.checkpoint_service.coordinator import DCSCoordinator
+
+        globals()[name] = DCSCoordinator
+        return DCSCoordinator
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

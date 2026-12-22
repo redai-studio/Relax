@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import inspect
 import json
 import os
@@ -36,19 +35,11 @@ _FULL_ITEMS: ContextVar[Sequence[Any]] = ContextVar("relax_mm_full_items", defau
 
 
 def media_description(item: Any) -> tuple[str, tuple[int, int, int], str]:
-    """Use the engine's image hash as the authoritative deduplication key."""
+    """Use SGLang's full cache identity, since distinct images may share a
+    scalar hash."""
     import torch
 
-    value = item.hash
-    if value is None:
-        raise ValueError("MM replay requires a media hash")
-    digest = (
-        value.lower()
-        if isinstance(value, str) and len(value) == 64
-        else hashlib.sha256(str(value).encode()).hexdigest()
-    )
-    if any(char not in "0123456789abcdef" for char in digest):
-        raise ValueError("MM replay requires a hexadecimal media hash")
+    digest = item.cache_key.hex()
     modality = item.modality.name.lower()
     if modality not in ("image", "video"):
         raise ValueError("MM replay supports images and videos only")
@@ -351,10 +342,9 @@ def validate_capture_api() -> None:
     root = Path(spec.origin).parent / "srt" / "managers"
     required = {
         "mm_schedule.py": {
-            "_batch_encode_per_image_misses",
+            "_slice_item_chunk",
             "_get_precomputed_embedding",
             "_get_chunked_embedding_full",
-            "_get_chunked_embedding_by_item",
             "get_embedding_chunk",
         },
         "mm_utils.py": {"general_mm_embed_routine"},
@@ -480,75 +470,18 @@ def install_capture_patch(manager: Any) -> None:
         if module is not None and getattr(module, "general_mm_embed_routine", None) is original_general:
             module.general_mm_embed_routine = general
 
-    original_batch = schedule._batch_encode_per_image_misses
+    # Both batched and per-request schedulers pass the complete image here,
+    # including cache hits whose slots may already have been evicted.
+    original_slice = schedule._slice_item_chunk
 
-    @wraps(original_batch)
-    def batch_misses(data_embedding_func: Any, requests: Any, device: Any) -> Any:
-        result = original_batch(data_embedding_func, requests, device)
+    @wraps(original_slice)
+    def slice_item(emb: Any, item: Any, chunk_start: int, chunk_len: int) -> Any:
         capture = _CAPTURE.get()
         if capture is not None:
-            for request in requests:
-                for _, item, start, end in request.overlapping:
-                    capture.capture(item, result[(item.hash, end - start + 1)])
-        return result
+            capture.capture(item, emb.reshape(-1, emb.shape[-1]))
+        return original_slice(emb, item, chunk_start, chunk_len)
 
-    schedule._batch_encode_per_image_misses = batch_misses
-
-    original_by_item = schedule._get_chunked_embedding_by_item
-
-    @wraps(original_by_item)
-    def by_item(
-        data_embedding_func: Any,
-        embedding_items_per_req: Any,
-        items_offset: Any,
-        extend_prefix_len: int,
-        extend_seq_len: int,
-        device: Any,
-    ) -> Any:
-        capture = _CAPTURE.get()
-        if capture is not None and extend_seq_len > 0:
-            # HIP uses per-request encoding instead of the CUDA batch hook.
-            # Capture cache hits before native misses can evict their bodies.
-            for item, (start, end) in zip(embedding_items_per_req, items_offset, strict=True):
-                if end < extend_prefix_len or start >= extend_prefix_len + extend_seq_len:
-                    continue
-                cached = schedule.embedding_cache.get_single(item.hash)
-                if cached is not None:
-                    embedding = cached.embedding.reshape(-1, cached.embedding.shape[-1])
-                    if embedding.shape[0] == end - start + 1:
-                        capture.capture(item, embedding)
-
-            original_encode = data_embedding_func
-
-            @wraps(original_encode)
-            def encode(items: Any) -> Any:
-                result = original_encode(items)
-                embeddings = result if isinstance(result, list) else result.reshape(-1, result.shape[-1])
-                offset = 0
-                for index, item in enumerate(items):
-                    _, grid, _ = media_description(item)
-                    rows = grid[0] * grid[1] * grid[2] // 4
-                    embedding = (
-                        embeddings[index] if isinstance(embeddings, list) else embeddings[offset : offset + rows]
-                    )
-                    capture.capture(item, embedding.reshape(-1, embedding.shape[-1]))
-                    offset += rows
-                return result
-
-            # Native scheduling uses the bound encoder identity to decide
-            # whether it may defer feature H2D to the encoder itself.
-            encode.__self__ = getattr(original_encode, "__self__", None)
-            data_embedding_func = encode
-        return original_by_item(
-            data_embedding_func,
-            embedding_items_per_req,
-            items_offset,
-            extend_prefix_len,
-            extend_seq_len,
-            device,
-        )
-
-    schedule._get_chunked_embedding_by_item = by_item
+    schedule._slice_item_chunk = slice_item
 
     original_precomputed = schedule._get_precomputed_embedding
 

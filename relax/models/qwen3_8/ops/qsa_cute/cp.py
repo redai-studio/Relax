@@ -116,8 +116,8 @@ def forward(
     select_impl = "auto" if selector_backend == "radix" else selector_backend
     ordinal = selector_backend == "dosa" and Envs.RELAX_QSA_EXACT_FRESH_MODE == "ordinal-full"
     if selector_backend == "dosa" and os.environ.get("QWEN38_DOSA_VARIANT") == "boundary":
-        # CuTe builds canonical membership metadata. Checkpoint replay reuses
-        # the frozen selection and has no dependency on its score order.
+        # CuTe/Grouped CP build canonical membership metadata. Checkpoint replay
+        # reuses the frozen selection and has no dependency on its score order.
         select_impl = "dosa-set"
     if self.config.sequence_parallel and dist.get_world_size(tp) > 1:
         hidden_states = gather_from_sequence_parallel_region(
@@ -228,7 +228,7 @@ def forward(
 
 
 def core_forward(self: Any, query: Tensor, key: Tensor, value: Tensor, selection: Any, packed: Any) -> Tensor:
-    from relax.models.qwen3_8.ops.qsa_cute.adapter import sparse_attention
+    from relax.utils.env import Envs
 
     group = self.pg_collection.cp
     if group is None or dist.get_world_size(group) <= 1:
@@ -240,15 +240,35 @@ def core_forward(self: Any, query: Tensor, key: Tensor, value: Tensor, selection
     with profile_range("attention/kv_gather"):
         kv = gather_sequence(torch.cat((k[0], v[0]), dim=-2), group, selection._relax_qsa_key_reorder)
     k, v = kv.split(k.shape[-2], dim=-2)
-    output = sparse_attention(
-        q,
-        k[None],
-        v[None],
-        selection.selected_ids[None],
-        selection._relax_qsa_mixed_bounds,
-        self.softmax_scale,
-        selection._relax_qsa_query_positions,
-        replay_owner=self,
-    )[0]
+    if Envs.RELAX_QWEN38_QSA_MIXED_LONG_BACKEND == "grouped_cp":
+        from relax.models.qwen3_8.ops.qsa_mixed_ops.geometry import validate_geometry
+        from relax.models.qwen3_8.ops.qsa_mixed_ops.grouped import attention as grouped_tf32
+        from relax.models.qwen3_8.ops.qsa_mixed_ops.grouped import attention_bf16 as grouped_bf16
+        from relax.models.qwen3_8.ops.qsa_mixed_ops.routes import token_routes
+
+        if not q.is_cuda:
+            raise ValueError("Grouped CP requires CUDA tensors")
+        validate_geometry("grouped", q.shape[2], k.shape[1], q.shape[3], k.shape[2])
+        with profile_range("attention/grouped_cp_routes"):
+            indices = token_routes(selection, 1, q.shape[1], query_positions=selection._relax_qsa_query_positions)
+        with profile_range("attention/grouped_cp"):
+            # The differentiable KV gather already sums and scatters gradients.
+            if Envs.RELAX_QWEN38_QSA_GROUPED_CP_BF16:
+                output = grouped_bf16(q[0], k, v, indices[0], self.softmax_scale, block_k=64, gradient_group=None)
+            else:
+                output = grouped_tf32(q[0], k, v, indices[0], self.softmax_scale)
+    else:
+        from relax.models.qwen3_8.ops.qsa_cute.adapter import sparse_attention
+
+        output = sparse_attention(
+            q,
+            k[None],
+            v[None],
+            selection.selected_ids[None],
+            selection._relax_qsa_mixed_bounds,
+            self.softmax_scale,
+            selection._relax_qsa_query_positions,
+            replay_owner=self,
+        )[0]
     output = output.reshape(query.shape[0], -1)
     return output if is_thd else output[:, None]

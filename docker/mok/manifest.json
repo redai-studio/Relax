@@ -44,7 +44,7 @@
   },
   "validated_environment": {
     "python_major_minor": [3, 12],
-    "torch": "2.13.0+cu130",
+    "torch": "2.14.1+cu130",
     "torch_cuda": "13.0",
     "nvcc_release": "13.0",
     "arch": "SM103"

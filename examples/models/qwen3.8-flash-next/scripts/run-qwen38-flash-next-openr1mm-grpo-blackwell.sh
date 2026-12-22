@@ -76,8 +76,7 @@ case "${WORLD_SIZE}" in
         export NCCL_P2P_PXN_LEVEL=0
         ROLLOUT_TOPOLOGY_ARGS=(
             --rollout-num-gpus-per-engine 16
-            --sglang-enable-dp-attention
-            --sglang-dp-size 2
+            --sglang-attn-dp-size 2
             --sglang-ep-size 16
         )
         ;;

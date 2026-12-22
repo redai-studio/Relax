@@ -197,8 +197,8 @@ Instance-dependent bindings remain for attention/GDN kernels, grouped MLP,
 projection overlap, rotary and expert recomputation. They validate topology before
 installation; no AST/exec replacement, source-tree overlay or startup pip install
 is used. `/etc/relax-qwen35-runtime.json` records source hashes and native versions.
-Build checks allow only the base image's documented Torch/NCCL metadata conflict;
-other missing or incompatible dependencies fail the build.
+Torch 2.14.1 and DeepEP both require NCCL 2.30.7 in the CUDA 13 image.
+Any missing or incompatible dependency reported by `pip check` fails the build.
 Copied FA4 sources have no pip distribution metadata, so the build also checks
 their pinned `pyproject.toml` requirements explicitly. GPU import validation
 loads legacy HybridEP, isolated DeepEP v2, FA4 and FlashQLA and verifies the

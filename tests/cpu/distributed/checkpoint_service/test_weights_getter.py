@@ -93,7 +93,11 @@ def test_bridge_snapshot_names_are_initialized_before_first_sync(monkeypatch):
     monkeypatch.setattr(
         device_direct,
         "_load_megatron_dependencies",
-        lambda: SimpleNamespace(named_params_and_buffers=named_params, get_dcs_bucket_splitter=lambda *a, **kw: None),
+        lambda: SimpleNamespace(
+            named_params_and_buffers=named_params,
+            get_dcs_bucket_splitter=lambda *a, **kw: None,
+            WeightSyncFilter=WeightSyncFilter,
+        ),
     )
     monkeypatch.setitem(
         sys.modules,

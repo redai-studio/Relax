@@ -159,6 +159,8 @@ def _graceful_shutdown(sig=None, frame=None, exit_code: int | None = None):
 
 
 def main(args):
+    from relax.backends.sglang.admin_auth import prepare_rollout_admin_key
+
     global _ctrl, _fault_runtime, _kernel_cache_heartbeat, _run_recorder, _training_completed, _unhandled_exit_code
 
     # Startup failures need the same cleanup as failures in the training loop.
@@ -214,6 +216,8 @@ def main(args):
         # Serve for the /metrics endpoint) and before Controller() (wandb primary
         # writes wandb_run_id into args, which then propagates to remote actors).
         init_tracking(args)
+        if getattr(args, "rollout_num_gpus_per_engine", None):
+            prepare_rollout_admin_key(args, share=True)
 
         maybe_pin_baseline_to_stable(args)
 

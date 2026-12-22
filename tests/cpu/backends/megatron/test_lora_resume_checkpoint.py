@@ -255,6 +255,7 @@ def test_lightweight_resume_loads_hf_base_before_lora_dcp(
         hidden_size=1024,
         use_precision_aware_optimizer=False,
     )
+    monkeypatch.setattr(checkpoint, "_refill_frozen_ple_tables", lambda model: None)
     marker = {"format_version": 1}
     common = {
         "args": SimpleNamespace(

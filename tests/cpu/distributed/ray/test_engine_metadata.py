@@ -96,6 +96,7 @@ def make_manager(engines, refs):
         use_fault_tolerance=False,
         scale_weight_sync_precheck=True,
         rollout_engine_class_path=None,
+        train_backend="megatron",
     )
     return manager, group
 
@@ -743,7 +744,12 @@ def test_native_finalizer_keeps_existing_init_record_identity():
 def prepare_sglang_init(monkeypatch, *, external=False, node_rank=0):
     from relax.backends.sglang import sglang_engine
 
-    args = SimpleNamespace(sglang_router_ip="127.0.0.1", sglang_router_port=3000, rollout_external=external)
+    args = SimpleNamespace(
+        sglang_router_ip="127.0.0.1",
+        sglang_router_port=3000,
+        rollout_external=external,
+        train_backend="megatron",
+    )
     engine = sglang_engine.SGLangEngine(args, rank=node_rank)
     events = []
 

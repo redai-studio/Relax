@@ -24,7 +24,7 @@ pytestmark = pytest.mark.usefixtures("sglang_cuda")
 
 def test_cancel_during_thread_preprocessing_reclaims_late_ipc_lease(manager_pool: tuple[Any, Any]) -> None:
     from sglang.srt.managers.io_struct import GenerateReqInput
-    from sglang.srt.managers.schedule_batch import (
+    from sglang.srt.managers.req_types import (
         Modality,
         MultimodalDataItem,
         MultimodalProcessorOutput,
@@ -36,6 +36,7 @@ def test_cancel_during_thread_preprocessing_reclaims_late_ipc_lease(manager_pool
         MultimodalSpecialTokens,
     )
     from sglang.srt.multimodal.processors.executor import MultimodalProcessorExecutor
+    from sglang.srt.multimodal.transport.feature_transport import MultimodalFeatureTransport
     from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
 
     started = threading.Event()
@@ -49,11 +50,12 @@ def test_cancel_during_thread_preprocessing_reclaims_late_ipc_lease(manager_pool
         real."""
 
         def __init__(self, pool: Any) -> None:
+            self.processor_fingerprint = "sha256:" + "a" * 64
             self._processor = SimpleNamespace(tokenizer=SimpleNamespace())
             self._tokenizer = self._processor.tokenizer
-            self.cudaipc_mmfeature_pool = pool
-            self.use_cuda_ipc = True
-            self.use_ipc_pool_handle_cache = True
+            self._feature_transport = MultimodalFeatureTransport("cuda_ipc", base_gpu_id=0, skip_mm_pool=True)
+            self._feature_transport.cudaipc_mmfeature_pool = pool
+            self._feature_transport.use_ipc_pool_handle_cache = True
             self.precompute_hash_before_cpu_transfer = False
             self.mm_processor_executor = MultimodalProcessorExecutor(lambda: self._processor, max_workers=2)
 

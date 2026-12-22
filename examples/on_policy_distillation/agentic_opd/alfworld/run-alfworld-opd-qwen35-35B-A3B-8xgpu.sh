@@ -166,7 +166,8 @@ OPD_ARGS=(
    --teacher-num-gpus-per-engine 4
    # Pin teacher admission independently of the student PD batch capacity.
    --teacher-sglang-max-running-requests ${TEACHER_MAX_RUNNING_REQUESTS:-64}
-   --teacher-sglang-disable-cuda-graph
+   --teacher-sglang-disable-decode-cuda-graph
+   --teacher-sglang-disable-prefill-cuda-graph
 
    --opd-kl-coef ${OPD_KL_COEF}
    --opd-loss-coef ${OPD_LOSS_COEF}

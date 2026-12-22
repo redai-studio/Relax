@@ -153,12 +153,12 @@ def compute_reward(
 ) -> float:
     """
     Compute the reward score for a generated response.
-    
+
     Args:
         response: Model's generated response
         ground_truth: Ground truth data
         reward_type: Type of reward to compute
-        
+
     Returns:
         Reward score between 0 and 1
     """
@@ -185,10 +185,10 @@ from relax.utils.metrics.client import MetricsClient
 def test_metrics_client_log_metric():
     """Test logging metrics."""
     client = MetricsClient(service_url="http://localhost:8000/metrics")
-    
+
     # Log metric
     client.log_metric(step=1, metric_name="test/metric", metric_value=0.5)
-    
+
     # Verify buffered metrics
     assert client.get_buffered_metrics_count(step=1) == 1
 ```

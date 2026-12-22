@@ -79,6 +79,26 @@ def test_param_filter_bootstraps_each_consumer(arguments_module, monkeypatch, wr
     assert not policy.should_skip(name)
 
 
+def test_fsdp_turbo_skips_only_initialized_frozen_ple_tables(monkeypatch):
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
+    model = torch.nn.Module()
+    model.ple = torch.nn.Module()
+    model.ple.ple_embedding = torch.nn.Module()
+    model.ple.ple_embedding.ngram_embedding = torch.nn.Embedding(2, 2).requires_grad_(False)
+    args = Namespace(train_backend="fsdp_turbo", qwen_ple_skip_frozen_sync=True)
+    policy = WeightSyncFilter(args, [model])
+    name = "model.layers.0.ple.ple_embedding.ngram_embedding.weight"
+    policy.begin(("rollout",), object())
+    assert not policy.should_skip(name)
+    policy.complete(("rollout",))
+    policy.begin(("rollout",), object())
+    assert policy.should_skip(name)
+    assert not policy.should_skip("model.layers.0.ple.projection.weight")
+    policy.reset()
+    policy.begin(("rollout",), object())
+    assert not policy.should_skip(name)
+
+
 def test_default_filter_needs_no_extra_collectives(monkeypatch):
     def unexpected(*args, **kwargs):
         pytest.fail("the default synchronization path must not add a collective")

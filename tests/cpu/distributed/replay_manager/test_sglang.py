@@ -267,6 +267,71 @@ def test_reference_response_waits_for_publication_and_drains_on_empty_input(monk
     assert not scheduler._relax_replay_pending
 
 
+@pytest.mark.parametrize("verify_lengths", [None, [8] * 4], ids=["no-cpu-mirror", "with-drafts"])
+def test_decode_publishes_only_accepted_routes(monkeypatch, verify_lengths) -> None:
+    from copy import copy
+
+    import torch
+
+    from relax.distributed.replay_manager.ref_data import token_digest
+    from tests.cpu.distributed.replay_manager.test_pd_incremental import pd_scheduler
+
+    state = pd_scheduler(monkeypatch, prompt=32, cached_prefix=0, chunk_rows=1)
+    state.scheduler.disaggregation_mode = None
+    processor = state.scheduler.batch_result_processor
+    pool = state.scheduler.req_to_token_pool
+    pool.req_to_token = pool.req_to_token.view(4, 8)
+    reqs = [copy(state.req) for _ in range(4)]
+    for i, req in enumerate(reqs):
+        req.rid, req.req_pool_idx = f"decode-{i}", i
+        req.origin_input_ids, req.output_ids = [10, 11, 12], []
+
+    @contextmanager
+    def stable_rows(start, stops, *, first_req=0):
+        rows = np.concatenate([i * 8 + np.arange(start, stop) for i, stop in enumerate(stops, first_req)])
+        slots = state.slots[rows]
+        state.values[slots] = torch.from_numpy(state.expected[rows])
+        yield
+        state.values[slots] = -999
+
+    # Device lengths must never be indexed or copied back, even without the CPU mirror.
+    batch = SimpleNamespace(reqs=reqs, seq_lens=object(), seq_lens_cpu=[2] * 4)
+    try:
+        with stable_rows(0, [1] * 4):
+            processor.process_batch_result_prefill(batch, SimpleNamespace())
+
+        for req in reqs:
+            req.output_ids.append(13)
+        batch.seq_lens_cpu = [4] * 4
+        with stable_rows(1, [3] * 4):
+            processor.process_batch_result_decode(batch, SimpleNamespace())
+
+        # Previous verify accepted all drafts, some, only the bonus, or no new tokens.
+        for req, ids in zip(reqs, ([14, 15, 16], [14, 15], [14], []), strict=True):
+            req.output_ids.extend(ids)
+        batch.seq_lens_cpu = verify_lengths
+        with stable_rows(3, [6, 5, 4, 3]):
+            processor.process_batch_result_decode(batch, SimpleNamespace())
+
+        for i, (req, count) in enumerate(zip(reqs, (7, 6, 5, 4), strict=True)):
+            req.output_ids.extend([2, 99])  # EOS followed by a discarded token
+            req.output_ids_through_stop = req.output_ids[:-1]
+            req.finished_reason = SimpleNamespace()
+            with stable_rows(count - 1, [count], first_req=i):
+                processor._maybe_collect_routed_experts(req)
+            ref = req._relax_replay_finish["moe"].result(timeout=5)
+            assert ref.rows == count
+            assert ref.tokens == token_digest(req.origin_input_ids + req.output_ids_through_stop)
+            rows = np.arange(count)
+            actual = np.empty((count, 2), dtype=np.int32)
+            with state.store.reader([ref]) as reader:
+                for layer in range(2):
+                    reader.read_into(0, layer, rows, actual, rows)
+                    np.testing.assert_array_equal(actual, state.expected[i * 8 : i * 8 + count, layer])
+    finally:
+        state.store.close_run()
+
+
 @pytest.mark.parametrize("abort_mode", ["running", "suffix", "waiting", "error"])
 def test_agentic_reference_abort_seals_only_active_moe_routes(monkeypatch, abort_mode):
     import torch

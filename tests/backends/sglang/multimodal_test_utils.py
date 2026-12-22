@@ -28,7 +28,7 @@ def image_bytes(mode: str = "RGB", size: tuple[int, int] = (128, 128)) -> bytes:
 
 def make_request(manager: Any, pool: Any, rid: str = "ipc", proxy: Any = None) -> tuple[Any, Any, Any]:
     from sglang.srt.managers.io_struct import GenerateReqInput, TokenizedGenerateReqInput
-    from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem, MultimodalProcessorOutput
+    from sglang.srt.managers.req_types import Modality, MultimodalDataItem, MultimodalProcessorOutput
     from sglang.srt.managers.tokenizer_manager import ReqState
     from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
     from sglang.srt.sampling.sampling_params import SamplingParams

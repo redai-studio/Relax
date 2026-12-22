@@ -285,7 +285,11 @@ def test_checkpoint_failure_annotation_covers_write_and_async_finalization(monke
     )
     method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "save_model")
     # Keep the actual observability decorator; isolate the unrelated timer.
-    method.decorator_list = [node for node in method.decorator_list if isinstance(node, ast.Call)]
+    method.decorator_list = [
+        node
+        for node in method.decorator_list
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "annotate_failure_stage"
+    ]
     error = OSError("Disk quota exceeded")
     finalizations = []
 

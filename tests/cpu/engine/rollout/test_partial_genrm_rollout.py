@@ -43,6 +43,7 @@ async def test_partial_genrm_rollout_resumes_reward_without_regenerating_policy(
     args = Namespace(
         partial_rollout=True,
         mask_offpolicy_in_partial_rollout=True,
+        train_backend="megatron",
         group_rm=False,
         custom_rm_path=f"{module.__name__}.reward",
         genrm_model_path="judge",
@@ -173,6 +174,7 @@ async def test_partial_genrm_abort_does_not_wait_for_generation_transport(monkey
         reward_max_concurrency=1,
         reward_num_workers=4,
         partial_rollout=True,
+        train_backend="megatron",
         sglang_router_ip="127.0.0.1",
         sglang_router_port=port,
         defer_reward_to_post_process=False,

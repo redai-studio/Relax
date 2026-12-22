@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import asyncio
 import logging
 import pickle
 import time
@@ -740,6 +741,49 @@ def _tensor_to_python_values(value: torch.Tensor) -> list[Any]:
     return dense.tolist()
 
 
+async def fetch_sft_shards(
+    client: Any,
+    task_name: str,
+    data_fields: list[str],
+    partition_ids: list[str],
+    shard_batch_size: int,
+    dp_rank: int,
+    *,
+    variable_rows: bool,
+) -> list[list] | None:
+    """Fetch ready SFT shards concurrently, preserving sampler-assigned row
+    counts."""
+    requests = [
+        client.async_get_meta(
+            data_fields=data_fields,
+            batch_size=shard_batch_size,
+            partition_id=partition_id,
+            task_name=task_name,
+            sampling_config={
+                "dp_rank": dp_rank,
+                "task_name": task_name,
+                "batch_index": 0,
+                "partition_id": partition_id,
+            },
+        )
+        for partition_id in partition_ids
+    ]
+    shard_metas = await asyncio.gather(*requests)
+    if any(meta.size == 0 for meta in shard_metas):
+        # The balanced sampler replays the same partition/rank/batch index
+        # on retry, including metadata already returned for ready shards.
+        return None
+    if not variable_rows and any(meta.size != shard_batch_size for meta in shard_metas):
+        raise RuntimeError(f"Partial SFT shard returned for {partition_ids}")
+    try:
+        batch_metas = [type(shard_metas[0]).concat(shard_metas)]
+    except ValueError:
+        # Custom datasets may use different field schemas across shards.
+        batch_metas = shard_metas
+    batches = await asyncio.gather(*(client.async_get_data(meta) for meta in batch_metas))
+    return [[batch, meta] for batch, meta in zip(batches, batch_metas, strict=True)]
+
+
 def fetch_data_from_transfer_queue(
     tq_client,
     data_fields,
@@ -1259,6 +1303,12 @@ def get_data_from_transfer_queue(
             {key: value for key, value in sample.items() if key not in first_stage_only} if sample else None
             for sample in rollout_data["multimodal_train_inputs"]
         ]
+
+    if task_name == "sft_train" and getattr(args, "sft_dp_balance_strategy", "kk") == "lpt":
+        # The request is GBS / DP, but the sampler owns the actual local row count.
+        rows = batch_meta.size
+        if rows <= 0 or any(len(rollout_data[key]) != rows for key in ("tokens", "loss_masks", "total_lengths")):
+            raise RuntimeError(f"LPT payload does not match the {rows} rows assigned for {partition_id}")
 
     if post_process:
         post_process_rollout_data(args, rollout_data)

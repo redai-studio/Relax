@@ -6,8 +6,10 @@
 from __future__ import annotations
 
 import json
+import math
 from collections import defaultdict
 from collections.abc import Collection, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -92,11 +94,18 @@ class VisionAttention(nn.Module):
         q = self._rotary(q, cos, sin).transpose(0, 1)
         k = self._rotary(k, cos, sin).transpose(0, 1)
         v = v.transpose(0, 1)
-        # Keep the reference's 3D math SDPA precision. Each query still attends to
-        # the entire image. Tiling queries bounds the FP32 softmax workspace when
-        # the processor supplies up to ~9k ViT patches for a single image.
         if len(x) <= 512:
             output = F.scaled_dot_product_attention(q, k, v)
+        elif q.is_cuda and q.dtype == torch.bfloat16:
+            # Match 3D math SDPA's split scaling and FP32 accumulation. All
+            # patches are visible, so reuse K/V and tile only the query axis.
+            with torch.autocast("cuda", enabled=False):
+                scale = math.sqrt(1.0 / math.sqrt(q.size(-1)))
+                keys = (k.float() * scale).transpose(1, 2)
+                values = v.float()
+                queries = (q.float() * scale).split(1024, dim=1)
+                blocks = [torch.bmm(torch.bmm(rows, keys).softmax(-1), values) for rows in queries]
+                output = torch.cat(blocks, dim=1).to(q.dtype)
         else:
             output = torch.cat([F.scaled_dot_product_attention(rows, k, v) for rows in q.split(512, dim=1)], dim=1)
         return self.wo(output.transpose(0, 1).reshape_as(x))
@@ -181,6 +190,73 @@ class VisionInput(nn.Module):
         return torch.cat((self.image_start[None], rows.flatten(0, 1), self.image_end[None]), dim=0)
 
 
+def _vision_workers(
+    grids: Sequence[tuple[int, int]], spans: Sequence[tuple[int, int]], rows: int, size: int
+) -> list[int]:
+    """Schedule whole images using host metadata shared by all TP x CP
+    ranks."""
+    # Linear projections plus quadratic attention. On the frozen BF16 tower
+    # the measured costs of these terms are similar at about 1K patches.
+    patches = [h * w for h, w in grids]
+    loads = [0] * size
+    workers = [0] * len(grids)
+    for i in sorted(range(len(grids)), key=patches.__getitem__, reverse=True):
+        start, length = spans[i]
+        owner = (start + length // 2) // rows
+        worker = min(range(size), key=lambda rank: (loads[rank], rank != owner))
+        workers[i] = worker
+        loads[worker] += patches[i] * (patches[i] + 1024)
+    return workers
+
+
+def _exchange_image_rows(
+    group: torch.distributed.ProcessGroup,
+    embeddings: torch.Tensor,
+    spans: Sequence[tuple[int, int]],
+    workers: Sequence[int],
+    images: dict[int, torch.Tensor],
+) -> dict[int, torch.Tensor]:
+    """Send only the projected rows each sequence shard consumes, in span
+    order."""
+    rank, size, rows = group.rank(), group.size(), len(embeddings)
+    outgoing: list[list[torch.Tensor]] = [[] for _ in range(size)]
+    incoming: list[list[tuple[int, int]]] = [[] for _ in range(size)]
+    local = {}
+    exchange = False
+    for i, ((start, length), src) in enumerate(zip(spans, workers, strict=True)):
+        end = start + length
+        for dst in range(start // rows, (end - 1) // rows + 1):
+            lo, hi = max(start, dst * rows), min(end, (dst + 1) * rows)
+            if src == dst:
+                if rank == src:
+                    local[i] = images[i][lo - start : hi - start]
+                continue
+            exchange = True
+            if rank == src:
+                outgoing[dst].append(images[i][lo - start : hi - start])
+            if rank == dst:
+                incoming[src].append((i, hi - lo))
+
+    # Every rank computes this predicate from the full plan, including ranks
+    # with no local sends or receives. No GPU count exchange is needed.
+    if exchange:
+        send_sizes = [sum(map(len, pieces)) for pieces in outgoing]
+        recv_sizes = [sum(n for _, n in pieces) for pieces in incoming]
+        send = (
+            torch.cat([x for pieces in outgoing for x in pieces])
+            if sum(send_sizes)
+            else embeddings.new_empty((0, *embeddings.shape[1:]))
+        )
+        recv = embeddings.new_empty((sum(recv_sizes), *embeddings.shape[1:]))
+        torch.distributed.all_to_all_single(recv, send, recv_sizes, send_sizes, group=group)
+        offset = 0
+        for pieces in incoming:
+            for i, n in pieces:
+                local[i] = recv[offset : offset + n]
+                offset += n
+    return local
+
+
 class FrozenVisionInput:
     """Read-only base assets, independent of the trainable module and its
     optimizer/DCP state."""
@@ -211,28 +287,56 @@ class FrozenVisionInput:
         grids: Sequence[tuple[int, int]],
         spans: Sequence[tuple[int, int]],
         global_start: int,
+        group: torch.distributed.ProcessGroup | None = None,
     ) -> torch.Tensor:
         if embeddings.ndim != 3 or embeddings.shape[1] != 1 or len(spans) != len(grids):
             raise ValueError("DeepSeek V4.1 image spans require packed singleton-batch embeddings and one grid each.")
         expected_shape = (sum(h * w for h, w in grids), 3, self.config.patch_size, self.config.patch_size)
         if tuple(pixel_values.shape) != expected_shape:
             raise ValueError(f"DeepSeek V4.1 image grids require patches of shape {expected_shape}.")
-        parts = []
-        patch_start = previous_end = local_pos = 0
+        previous_end = 0
         for (start, length), (height, width) in zip(spans, grids, strict=True):
             ratio = self.config.downsample_ratio
             expected_length = -(-height // ratio) * (-(-width // ratio) + 1) + 2
             if min(height, width) <= 0 or start < previous_end or length != expected_length:
                 raise ValueError("DeepSeek V4.1 image spans must be ordered and match the downsampled grids.")
             previous_end = start + length
-            low, high = max(global_start, start), min(global_start + len(embeddings), previous_end)
-            if low < high:
+        rank = 0
+        workers = None
+        if group is not None and group.size() > 1:
+            rank = group.rank()
+            if global_start != rank * len(embeddings) or previous_end > group.size() * len(embeddings):
+                raise ValueError("DeepSeek V4.1 vision DP needs contiguous TP x CP embedding shards in rank order.")
+            workers = _vision_workers(grids, spans, len(embeddings), group.size())
+
+        images = {}
+        patch_start = 0
+        global_end = global_start + len(embeddings)
+        for i, ((start, length), (height, width)) in enumerate(zip(spans, grids, strict=True)):
+            overlaps = start < global_end and start + length > global_start
+            encode = workers[i] == rank if workers is not None else overlaps
+            if encode:
                 module = self._on_device(embeddings.device)
-                features = module(pixel_values[patch_start : patch_start + height * width], height, width)
-                replacement = features[low - start : high - start, None].to(embeddings.dtype)
+                scope = (
+                    torch.profiler.record_function(f"relax/vision/patches={height * width}")
+                    if torch.autograd._profiler_enabled()
+                    else nullcontext()
+                )
+                with scope:
+                    features = module(pixel_values[patch_start : patch_start + height * width], height, width)
+                images[i] = features[:, None].to(embeddings.dtype)
+            patch_start += height * width
+
+        if workers is not None:
+            images = _exchange_image_rows(group, embeddings, spans, workers, images)
+        if not images:
+            return embeddings
+        parts = []
+        local_pos = 0
+        for i, (start, length) in enumerate(spans):
+            if i in images:
+                low, high = max(global_start, start), min(global_end, start + length)
+                replacement = images[i] if workers is not None else images[i][low - start : high - start]
                 parts.extend((embeddings[local_pos : low - global_start], replacement))
                 local_pos = high - global_start
-            patch_start += height * width
-        if not parts:
-            return embeddings
         return torch.cat((*parts, embeddings[local_pos:]), dim=0)

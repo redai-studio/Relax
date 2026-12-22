@@ -111,7 +111,8 @@ OPD_ARGS=(
    --teacher-sglang-mem-fraction-static "${TEACHER_MEM_FRACTION:-0.5}"
    --teacher-sglang-chunked-prefill-size "${TEACHER_CHUNKED_PREFILL_SIZE:-16384}"
    --teacher-sglang-max-running-requests "${TEACHER_MAX_RUNNING_REQUESTS:-128}"
-   --teacher-sglang-disable-cuda-graph
+   --teacher-sglang-disable-decode-cuda-graph
+   --teacher-sglang-disable-prefill-cuda-graph
    --opd-log-prob-min-clamp -10.0
    --opd-teacher-timeout-s "${OPD_TEACHER_TIMEOUT_S:-1200}"
    --opd-teacher-image-key images

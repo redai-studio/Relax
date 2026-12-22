@@ -88,8 +88,17 @@ def test_build_rollout_request_t2i():
     assert req["num_outputs_per_prompt"] == 1
     assert req["true_cfg_scale"] == 1.0
     assert req["extra_sampling_params"]["sigmas"] == list(qwen_image_sigmas(12, 384, 384)[:-1])
-    assert req["extra_sampling_params"]["initial_noise_latent_shape"] == [16, *latent_grid(384, 384)]
+    assert req["extra_sampling_params"]["initial_noise_latent_shape"] == [1, 16, *latent_grid(384, 384)]
     assert "image_path" not in req
+
+
+@pytest.mark.parametrize("shape", [[16, 16, 24], [1, 16, 16, 24]])
+def test_driver_noise_has_one_frame_for_rectangular_image(shape):
+    adapter = QwenImageAdapter()
+    sample = SimpleNamespace(prompt="a cat", metadata={}, index=1)
+    sampling = {"eta": 0.7, "height": 128, "width": 192, "init_noise_latent_shape": shape}
+    req = adapter.build_rollout_request(sample, sampling, seed=5)
+    assert req["extra_sampling_params"]["initial_noise_latent_shape"] == [1, 16, 16, 24]
 
 
 def test_build_rollout_request_rejects_cfg():

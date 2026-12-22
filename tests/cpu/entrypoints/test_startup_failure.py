@@ -297,6 +297,8 @@ def test_train_signal_preserves_known_run_outcome(tmp_path, sig, recorded):
             dump_agentic_obs=str(tmp_path),
             agentic_obs_run_id="run_test",
             dump_agentic_obs_media=False,
+            n_samples_per_prompt=1,
+            advantage_estimator="grpo",
         )
     )
     recorder.start()
@@ -392,7 +394,7 @@ import signal
 from types import SimpleNamespace
 from relax.utils.agentic_obs.run_hooks import RunRecorder
 ns = runpy.run_path({str(Path(__file__).resolve())!r})['_train_namespace']()
-recorder = RunRecorder(SimpleNamespace(dump_agentic_obs={str(tmp_path)!r}, agentic_obs_run_id='run_test', dump_agentic_obs_media=False))
+recorder = RunRecorder(SimpleNamespace(dump_agentic_obs={str(tmp_path)!r}, agentic_obs_run_id='run_test', dump_agentic_obs_media=False, n_samples_per_prompt=1, advantage_estimator='grpo'))
 recorder.start()
 recorder.set_phase('training')
 ns['_run_recorder'] = recorder
@@ -416,7 +418,7 @@ import threading
 from types import SimpleNamespace
 from relax.utils.agentic_obs.run_hooks import RunRecorder
 ns = runpy.run_path({str(Path(__file__).resolve())!r})["_train_namespace"]()
-recorder = RunRecorder(SimpleNamespace(dump_agentic_obs={str(tmp_path)!r}, agentic_obs_run_id='run_test', dump_agentic_obs_media=False))
+recorder = RunRecorder(SimpleNamespace(dump_agentic_obs={str(tmp_path)!r}, agentic_obs_run_id='run_test', dump_agentic_obs_media=False, n_samples_per_prompt=1, advantage_estimator='grpo'))
 recorder.start()
 recorder.record_outcome('completed' if {exit_code} == 0 else 'failed')
 ns['_run_recorder'] = recorder

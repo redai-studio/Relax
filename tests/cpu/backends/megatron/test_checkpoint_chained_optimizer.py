@@ -33,6 +33,12 @@ from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
 from relax.backends.megatron import checkpoint, checkpoint_metadata
 
 
+@pytest.fixture(autouse=True)
+def _skip_ple_refill(monkeypatch):
+    """This test uses Namespace placeholders, not PLE model chunks."""
+    monkeypatch.setattr(checkpoint, "_refill_frozen_ple_tables", lambda model: None)
+
+
 class _CPUSaveStrategy(TorchDistSaveShardedStrategy):
     def save(self, sharded_state_dict, checkpoint_dir):
         shards, _, _ = _replace_state_dict_keys_with_sharded_keys(sharded_state_dict, True)

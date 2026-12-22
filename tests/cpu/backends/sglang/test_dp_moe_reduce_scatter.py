@@ -134,6 +134,7 @@ def _combine(rank: int, dp_size: int, dtype, *, variable: bool = False):
         tp.pynccl_comm = SimpleNamespace(
             disabled=False, change_state=lambda **_: nullcontext(), reduce_scatter=reduce_scatterv
         )
+        tp.require_pynccl_comm = lambda operation: tp.pynccl_comm
         tp.reduce_scatterv = MethodType(_load_reduce_scatterv(), tp)
     attn = SimpleNamespace(all_gather_into_tensor=all_gather)
 
@@ -156,9 +157,8 @@ def _combine(rank: int, dp_size: int, dtype, *, variable: bool = False):
         "use_symmetric_memory": symmetric_memory,
         "is_dp_max_padding": lambda: True,
     }
-    namespace["_note_dp_gather_in_prefill_graph"] = lambda: None
     namespace["get_parallel"] = lambda: SimpleNamespace(
-        tp_size=tp_size, tp_rank=rank, attn_dp_size=dp_size, tp_group=tp, attn_tp_group=attn
+        tp_size=tp_size, tp_rank=rank, attn_dp_size=dp_size, attn_cp_size=1, tp_group=tp, attn_tp_group=attn
     )
     path = sglang_source_path("srt/layers/dp_attention.py")
     function = next(
@@ -262,7 +262,9 @@ def test_reduce_scatterv_preserves_owner_values_and_buffers(
 
     comm.change_state = change_state
     comm.reduce_scatter = reduce_scatter
-    group = SimpleNamespace(world_size=4, rank_in_group=rank, pynccl_comm=comm)
+    group = SimpleNamespace(
+        world_size=4, rank_in_group=rank, pynccl_comm=comm, require_pynccl_comm=lambda operation: comm
+    )
     result = _load_reduce_scatterv()(group, source, output=output, sizes=sizes)
     expected = (row_values + 1.5).to(dtype).narrow(0, offset, count)
     assert calls == [True] and comm.disabled

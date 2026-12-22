@@ -2,8 +2,9 @@
 
 """Run the installed SGLang per-image scheduler with CPU vision outputs.
 
-The native HIP branch, cache, chunk slicing and Relax publication are real.
-Only the vision encoder, scheduler process and response transport are isolated.
+The native per-request and batched paths, cache, slicing and publication are
+real. Only the vision encoder, scheduler process and response transport are
+isolated.
 """
 
 import sys
@@ -14,46 +15,57 @@ import torch
 
 from relax.distributed.replay_manager.backend import mm_sglang, sglang
 from relax.distributed.replay_manager.mm_embedding import read_mm_embedding, release_media_entries
-from tests.cpu.distributed.replay_manager.test_mm_sglang import capture, finish, item  # noqa: F401
+from tests.cpu.distributed.replay_manager.test_mm_sglang import capture, finish  # noqa: F401
 
 
-@pytest.mark.parametrize("case", ["cold-tensor", "cold-list", "cache-hit", "eviction"])
-def test_hip_per_item_capture_publishes_complete_embeddings_before_chunking(monkeypatch, capture, case):  # noqa: F811
+@pytest.mark.parametrize(
+    "case,batched",
+    [("cold-tensor", False), ("cold-list", False), ("cache-hit", False), ("eviction", False), ("eviction", True)],
+)
+def test_per_item_capture_publishes_complete_embeddings_before_chunking(monkeypatch, capture, case, batched):  # noqa: F811
     schedule = pytest.importorskip("sglang.srt.managers.mm_schedule")
     context = pytest.importorskip("sglang.srt.runtime_context")
     runtime, store, _ = capture
     # Restore every native function that install_capture_patch replaces.
     for name in (
-        "_batch_encode_per_image_misses",
-        "_get_chunked_embedding_by_item",
+        "_slice_item_chunk",
         "_get_precomputed_embedding",
         "_get_chunked_embedding_full",
         "get_embedding_chunk",
     ):
         monkeypatch.setattr(schedule, name, getattr(schedule, name))
-    monkeypatch.setattr(schedule, "_is_hip", True)
+    monkeypatch.setattr(schedule, "_is_hip", not batched)
     monkeypatch.setattr(schedule, "embedding_cache", schedule.MultiModalStaticCache(max_size=4 * 2560 * 2))
     if case.startswith("cold"):
         schedule.embedding_cache.max_size = 0
     monkeypatch.setattr(context, "get_parallel", lambda: SimpleNamespace(attn_tp_rank=0, tp_size=1))
-    monkeypatch.setattr(schedule, "get_parallel", context.get_parallel)
 
-    images = [item(12)] + ([item(13, 4)] if case == "eviction" else [])
+    from sglang.srt.managers.req_types import Modality, MultimodalDataItem
+
+    images = []
     expected = {}
-    for index, image in enumerate(images):
-        image.feature = torch.zeros(1)
-        image.model_specific_data = {}
-        image.acknowledge_deferred_cuda_ipc_feature = lambda _: None
-        expected[image.hash] = (torch.arange(4 * 2560).reshape(4, 2560) + index * 20000).bfloat16()
+    for index in range(2 if case == "eviction" else 1):
+        image = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            offsets=[(4 * index, 4 * index + 3)],
+            feature=torch.zeros(1),
+            model_specific_data={"image_grid_thw": torch.tensor([[1, 4, 4]])},
+        )
+        # Identical first eight bytes give both images the same legacy hash.
+        image.set_identity((12 + index).to_bytes(32, "big"))
+        images.append(image)
+        expected[image.cache_key] = (torch.arange(4 * 2560).reshape(4, 2560) + index * 20000).bfloat16()
     if case in {"cache-hit", "eviction"}:
-        schedule.embedding_cache.set(images[0].hash, schedule.EmbeddingResult(embedding=expected[images[0].hash]))
+        schedule.embedding_cache.set(
+            images[0].cache_key, schedule.EmbeddingResult(embedding=expected[images[0].cache_key])
+        )
 
     encoded = []
 
     class Qwen3_5MoeForConditionalGeneration:
         def get_image_feature(self, items):
-            encoded.extend(image.hash for image in items)
-            values = [expected[image.hash] for image in items]
+            encoded.extend(image.cache_key for image in items)
+            values = [expected[image.cache_key] for image in items]
             return values if case == "cold-list" else torch.cat(values)
 
     encoder = Qwen3_5MoeForConditionalGeneration()
@@ -110,8 +122,8 @@ def test_hip_per_item_capture_publishes_complete_embeddings_before_chunking(monk
         assert len(entries) == len(images)
         for image, entry in zip(images, entries, strict=True):
             restored = read_mm_embedding(store, entry)
-            torch.testing.assert_close(restored.view(torch.uint8), expected[image.hash].view(torch.uint8))
-        assert encoded == {"cold-tensor": [12], "cold-list": [12], "cache-hit": [], "eviction": [13]}[case]
+            torch.testing.assert_close(restored.view(torch.uint8), expected[image.cache_key].view(torch.uint8))
+        assert encoded == ([] if case == "cache-hit" else [images[-1].cache_key])
         assert mm_sglang._CAPTURE.get() is None
     finally:
         release_media_entries(store, entries)

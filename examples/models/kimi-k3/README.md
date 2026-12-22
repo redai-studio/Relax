@@ -131,7 +131,7 @@ The training path uses Core's TileLang sparse attention, padding head tiles when
 
 The pinned Megatron-Bridge already supplies the reusable K3 backbone. Neither Bridge `v0.7.0` nor main at `20874c8db` includes K3.1; upgrading Bridge alone does not enable it. This integration keeps the existing dependency pins. See the [official model config](https://huggingface.co/moonshotai/Kimi-K3.1-Pro/blob/main/config.json) and [Bridge comparison](https://github.com/NVIDIA-NeMo/Megatron-Bridge/compare/6862ee170a2569607e8ebc5dde91f119779093ca...20874c8dbf87af6eafa8c93c0f44586ddc47fe5a).
 
-For RL rollout or serving, the repository's SGLang `v0.5.21` base is insufficient. Use a runtime containing [SGLang #48415](https://github.com/sgl-project/sglang/pull/48415) (`61a3c7f2`, K3.1 support) with Relax's weight-reload patches ported and validated. This change does not upgrade or validate that inference runtime. The K3-specific offline export/streaming LoRA tools below have not been extended to K3.1. GPU numerics, distributed checkpointing and online rollout reload still require validation in the target training image and cluster.
+For K3.1 RL rollout or serving, build the CUDA image with SGLang `v1.0.0` and `docker/patch/sglang/v1.0.0.patch`. This combines [K3.1 support](https://github.com/sgl-project/sglang/pull/48415) with Relax's online weight reload changes. The K3-specific offline export and streaming LoRA tools below have not been extended to K3.1. GPU numerics, distributed checkpointing and online rollout reload still require validation in the target training image and cluster.
 
 ## Training
 
@@ -221,7 +221,7 @@ Its built-in checks are text-only. Use `scripts/tools/eval_openr1mm.py` for imag
 
 Kimi K3 supports colocated GRPO with native MXFP4 rollout weights. Training keeps BF16 expert parameters; after each update, Bridge converts routed experts into paired `weight_packed` / E8M0 `weight_scale` tensors. Dense, shared-expert and vision weights retain their configured unquantized format. Quantization configuration is read from either the top level or `text_config`.
 
-The SGLang v0.5.17 patch shipped in this repository must be installed on **every rollout node**. Its reload hooks preserve captured runtime storage while refreshing MXFP4 repacks, fused decode buffers, MLA projections and AttnRes caches. The router supports worker removal and re-registration without applying stale requests or health checks to a replacement worker. PP weight conversion broadcasts cleaned configuration copies and avoids repeating TP/EP collectives after weights have already been gathered.
+The SGLang v1.0.0 patch shipped in this repository must be installed on **every rollout node**. Its reload hooks preserve captured runtime storage while refreshing MXFP4 repacks, fused decode buffers, MLA projections and AttnRes caches. The router supports worker removal and re-registration without applying stale requests or health checks to a replacement worker. PP weight conversion broadcasts cleaned configuration copies and avoids repeating TP/EP collectives after weights have already been gathered.
 
 | Recipe                                                                       | Layout                                             | Purpose                                                              |
 | ---------------------------------------------------------------------------- | -------------------------------------------------- | -------------------------------------------------------------------- |

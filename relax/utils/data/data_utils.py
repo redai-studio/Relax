@@ -38,7 +38,7 @@ try:
 except ImportError:
     pq = None
 
-from relax.utils.chat_template import merge_chat_template_kwargs
+from relax.utils.chat_template import merge_chat_template_kwargs, native_generation_prompt
 from relax.utils.data.qwen4 import qwen4_chat_encoder
 from relax.utils.multimodal.config import MultimodalConfig
 from relax.utils.opd.opd_utils import build_opd_teacher_sample_fields
@@ -421,13 +421,18 @@ def process_raw_sample(
         assert isinstance(tools, list), f"tools must be a list, got {type(tools)} instead"
         metadata["tools"] = tools
 
+    native_prompt = None
     if apply_chat_template:
         per_sample_kwargs = metadata.get("apply_chat_template_kwargs") if isinstance(metadata, dict) else None
         merged_chat_template_kwargs = merge_chat_template_kwargs(
             apply_chat_template_kwargs, per_sample_kwargs, tokenizer=tokenizer, tools=tools
         )
+        native_prompt = native_generation_prompt(tokenizer, prompt, tools=tools, **merged_chat_template_kwargs)
     prompt_token_ids = None
-    if (
+    if native_prompt is not None:
+        # Rendering to plain text loses the distinction between literal and template control tokens.
+        output_prompt, prompt_token_ids, image_order = native_prompt
+    elif (
         apply_chat_template
         and qwen4_chat_encoder(tokenizer) is not None
         and not multimodal_keys
@@ -469,6 +474,13 @@ def process_raw_sample(
         multimodal_inputs = process_vision_info(
             prompt, processor, use_audio_in_video=use_audio_in_video, config=multimodal_config
         )
+        if native_prompt is not None:
+            # Parallel tool results may have been reordered by the checkpoint renderer.
+            images = multimodal_inputs.get("images") or []
+            if sorted(image_order) != list(range(len(images))):
+                raise ValueError("Rendered image references do not match the prompt images")
+            if image_order:
+                multimodal_inputs["images"] = [images[i] for i in image_order]
     else:
         multimodal_inputs = None
 

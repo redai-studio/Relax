@@ -38,6 +38,21 @@ def arguments_module(monkeypatch):
     sys.modules.pop("relax.utils.arguments", None)
 
 
+@pytest.mark.parametrize("megatron_registers_flag", [False, True])
+def test_transpose_cache_opt_out_survives_partial_cli_parsing(arguments_module, megatron_registers_flag):
+    parser = argparse.ArgumentParser()
+    flag = "--disable-parameter-transpose-cache"
+    if megatron_registers_flag:
+        parser.add_argument(flag, action="store_true")
+    arguments_module.RouterArgs = SimpleNamespace(add_cli_args=lambda parser, **_kwargs: parser)
+    arguments_module.get_slime_extra_args_provider()(parser)
+
+    args, unknown = parser.parse_known_args([flag, "--sglang-disable-overlap-schedule"])
+    assert unknown == ["--sglang-disable-overlap-schedule"]
+    assert args.disable_parameter_transpose_cache
+    assert not parser.parse_args([]).disable_parameter_transpose_cache
+
+
 @pytest.mark.parametrize(
     ("argv", "expected"),
     [
@@ -88,6 +103,7 @@ def _opd_args() -> SimpleNamespace:
         custom_rm_path=None,
         ref_update_interval=None,
         loss_type="grpo",
+        calculate_per_token_loss=False,
         lora_rank=0,
         lora_target_modules=None,
         lora_scope="all",
@@ -164,6 +180,8 @@ def _opd_args() -> SimpleNamespace:
         sft_ignore_empty_think=False,
         sft_loss_last_turn_only=False,
         sft_mask_reasoning=False,
+        sft_dp_balance_strategy="kk",
+        sft_wholepack=False,
         system_prompt=None,
         train_env_vars={},
         use_unbiased_kl=False,

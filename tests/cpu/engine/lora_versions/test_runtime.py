@@ -44,6 +44,31 @@ async def test_runtime_routes_only_live_fixed_bindings():
         await host.route(key, bound)
 
 
+async def test_runtime_status_reports_the_ledger_snapshot():
+    """One commit, then a status read per reply mode.
+
+    The reply is the ledger state at one point totally ordered against every
+    commit — no wall clock travels with it, so a boundary sampled from it
+    shares the publications' sortable edge without any cross-process clock
+    comparison.
+    """
+
+    host, manager = host_with_version()
+    host._publisher = SimpleNamespace(
+        manager=LoRAVersionManager(ENGINES, max_versions=3), reconcile=host._publisher.reconcile
+    )
+    manager = host._publisher.manager
+    publish(manager, 1)
+    plain = await host.status()
+    assert plain["default_version"] == 1
+    assert "default_committed_at" not in plain
+    assert "default_in_force_as_of" not in plain
+    # A second commit moves the next snapshot forward: the reply always
+    # reflects the ledger as of this read.
+    publish(manager, 2)
+    assert (await host.status())["default_version"] == 2
+
+
 async def test_runtime_does_not_reclaim_a_timed_out_shard():
     host, manager = host_with_version()
     key = SessionKey("s", "boot", 0)

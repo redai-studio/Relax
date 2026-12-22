@@ -141,6 +141,55 @@ def test_mhc_gpu_previous_pre_sinkhorn_and_gradients(dtype: torch.dtype, scale: 
         _close(result, reference, "mhc/residual_gradient", atol=2e-6, rtol=2e-5)
 
 
+def test_four_stream_post_mix_matches_fp32_equation_and_gradients() -> None:
+    """The small module fixture uses the eager fallback.
+
+    Exercise the BF16 kernel with a strided gradient.
+    """
+    from relax.models.deepseekv41.ops.kernels.mhc import PostMix
+
+    width = 5120
+    matrix = torch.randn(7, 2, 4, 4, device="cuda").softmax(-1).requires_grad_()
+    weights = torch.rand(7, 2, 4, device="cuda", requires_grad=True)
+    residual = torch.randn(7, 2, 4 * width, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    branch = torch.randn(7, 2, width, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    inputs = matrix, residual, weights, branch
+    result = PostMix.apply(*inputs)
+    grad = torch.randn(7, 2, 4 * width + 32, device="cuda", dtype=torch.bfloat16)[..., : 4 * width]
+
+    def reference(values: tuple[torch.Tensor, ...], dy: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        # Keep the independent eager equation and its gradients in FP32 until comparison.
+        m, x, w, b = (value.detach().float().requires_grad_() for value in values)
+        mixed = torch.einsum("sbij,sbid->sbjd", m, x.unflatten(-1, (4, width)))
+        out = (mixed + w.unsqueeze(-1) * b.unsqueeze(2)).flatten(-2)
+        return (out.detach(), *torch.autograd.grad(out, (m, x, w, b), dy.float()))
+
+    actual = (result, *torch.autograd.grad(result, inputs, grad))
+    expected = reference(inputs, grad)
+    # With absolute inputs the same equation gives the sum of absolute products,
+    # even where cancellation makes the signed result close to zero.
+    scales = reference(tuple(value.detach().abs() for value in inputs), grad.abs())
+    names = ("output", "grad_matrix", "grad_residual", "grad_weights", "grad_branch")
+    for name, value, target, scale in zip(names, actual, expected, scales, strict=True):
+        if name in ("grad_matrix", "grad_weights"):
+            _close(value, target, name, atol=2e-6, rtol=2e-5)
+            continue
+        # Each path has at most five FP32 roundings per term. With unit roundoff
+        # u = eps/2, the combined error factor 2 * (5u / (1 - 5u)) is below 6 eps.
+        error = 6 * torch.finfo(torch.float32).eps * scale
+        lower, upper = (target - error).bfloat16(), (target + error).bfloat16()
+        assert value.dtype == torch.bfloat16 and value.shape == target.shape, name
+        outside = ~((value >= lower) & (value <= upper))
+        if outside.any():
+            indices = outside.nonzero()
+            index = tuple(indices[0].tolist())
+            raise AssertionError(
+                f"{name}: {indices.size(0)} values outside the BF16 rounding interval. "
+                f"First at {index}: actual={value[index].item()}, "
+                f"interval=[{lower[index].item()}, {upper[index].item()}], fp32_target={target[index].item()}"
+            )
+
+
 def _gate_reference(x: torch.Tensor, kv: torch.Tensor, q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
     streams, width = x.shape[-2:]
     key = kv[..., : streams * width].float().reshape(*x.shape)

@@ -23,6 +23,7 @@ def make_args(**overrides):
         train_backend="megatron",
         max_staleness=1,
         per_rank_fetch=False,
+        sft_dp_balance_strategy="kk",
         sft_async_prepack=False,
         sft_train_data_prefetch=False,
         sft_wholepack=False,
@@ -45,6 +46,7 @@ def make_args(**overrides):
     "overrides,prepack,prefetch,image",
     [
         ({}, True, False, False),
+        ({"sft_dp_balance_strategy": "lpt"}, True, False, False),
         ({"loss_type": "dpo"}, False, True, False),
         ({"loss_type": "rm"}, False, True, False),
         ({"loss_type": "dpo", "max_staleness": 0}, False, False, False),

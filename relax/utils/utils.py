@@ -116,27 +116,39 @@ def _extract_audio_seqlens(multimodal_train_inputs) -> list[int]:
 
 
 def record_batch_perf_metadata(
-    rollout_data: RolloutBatch, dp_group: torch.distributed.ProcessGroup, *, include_response_lens: bool
+    rollout_data: RolloutBatch,
+    dp_group: torch.distributed.ProcessGroup,
+    *,
+    include_response_lens: bool,
+    unique_data: bool = True,
 ) -> None:
     """Gather original sample lengths and CPU modality metadata once per DP
-    group."""
-    mm_inputs = rollout_data.get("multimodal_train_inputs") or []
-    response_lens = []
-    if include_response_lens:
-        # SFT already counted supervised tokens on CPU before moving its loss masks.
-        if "learn_lengths" in rollout_data:
-            response_lens = rollout_data["learn_lengths"]
-        else:
-            counts = [torch.as_tensor(mask).sum() for mask in rollout_data["loss_masks"]]
-            if counts:
-                response_lens = torch.stack(counts).to(device="cpu", dtype=torch.long).tolist()
-    local_metadata = (
-        rollout_data["total_lengths"],
-        response_lens,
-        _has_image_inputs(mm_inputs),
-        _extract_image_grids(mm_inputs),
-        _extract_audio_seqlens(mm_inputs),
-    )
+    group.
+
+    ``unique_data=False`` marks TP/CP partners that replay an identical
+    shard: they skip extraction and contribute empty metadata so each sample
+    is counted once while every rank still joins the collective.
+    """
+    if unique_data:
+        mm_inputs = rollout_data.get("multimodal_train_inputs") or []
+        response_lens = []
+        if include_response_lens:
+            # SFT already counted supervised tokens on CPU before moving its loss masks.
+            if "learn_lengths" in rollout_data:
+                response_lens = rollout_data["learn_lengths"]
+            else:
+                counts = [torch.as_tensor(mask).sum() for mask in rollout_data["loss_masks"]]
+                if counts:
+                    response_lens = torch.stack(counts).to(device="cpu", dtype=torch.long).tolist()
+        local_metadata = (
+            rollout_data["total_lengths"],
+            response_lens,
+            _has_image_inputs(mm_inputs),
+            _extract_image_grids(mm_inputs),
+            _extract_audio_seqlens(mm_inputs),
+        )
+    else:
+        local_metadata = ([], [], False, [], [])
     # Text-only ranks also participate when another DP shard contains images.
     gathered = [None] * torch.distributed.get_world_size(dp_group)
     torch.distributed.all_gather_object(gathered, local_metadata, group=dp_group)
@@ -712,7 +724,9 @@ def merge_dict_list(dict_list):
     return merged
 
 
-def get_debug_data(args, rollout_id: int, batch_size, dp_rank: int) -> Dict[str, Any]:
+def get_debug_data(
+    args, rollout_id: int, batch_size, dp_rank: int, *, rl_packing=None, dp_size=None
+) -> Dict[str, Any]:
     """Fetch debug data for a given rollout_id from the data system.
 
     Parameters:
@@ -748,6 +762,37 @@ def get_debug_data(args, rollout_id: int, batch_size, dp_rank: int) -> Dict[str,
     for sample in data:
         rows_by_sample_index.setdefault(sample.index, []).append(sample)
     sample_indices = list(rows_by_sample_index)
+    if rl_packing is not None:
+        from relax.utils.data.packed_length_rounds import PLAN_KEY, packed_assignments
+
+        # Preserve the original debug shards for reward conversion. Reorder complete
+        # rows only after rewards and per-identity weights have been computed.
+        shards = []
+        locations = []
+        lengths = {}
+        for rank in range(dp_size):
+            identities = sample_indices[rank * batch_size : (rank + 1) * batch_size]
+            rows = [row for identity in identities for row in rows_by_sample_index[identity]]
+            if rows:
+                shard = convert_samples_to_train_data(args, rows)
+                for j, length in enumerate(shard["total_lengths"]):
+                    lengths[len(locations)] = int(length)
+                    locations.append((len(shards), j))
+                shards.append(shard)
+        assignments, updates = packed_assignments(
+            lengths, dp_size=dp_size, identity_count=batch_size * dp_size, **rl_packing, greedy=True, sort_rounds=True
+        )
+        ids = assignments[dp_rank]
+        columns = set().union(*(shard.keys() for shard in shards))
+        result = {key: [] for key in columns}
+        for i in ids:
+            source, j = locations[i]
+            for key in columns:
+                column = shards[source].get(key)
+                result[key].append(None if column is None else column[j])
+        result[PLAN_KEY] = [{"ids": ids, "metadata": [updates[i] for i in ids]}]
+        return result
+
     selected_sample_indices = sample_indices[dp_rank * batch_size : (dp_rank + 1) * batch_size]
     selected_rows = [
         sample for sample_index in selected_sample_indices for sample in rows_by_sample_index[sample_index]

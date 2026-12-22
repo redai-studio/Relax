@@ -170,7 +170,8 @@ class TestStreamingFp8Writer:
         for module in shared:
             shape = (128, 640) if module.endswith("down_proj") else (640, 128)
             state[module + ".weight"] = torch.ones(shape, dtype=torch.bfloat16)
-        source_keys = [*state, expert + "_scale_inv", ple + ".weight_scale"]
+        skipped = "model.language_model.layers.1.ple.key_proj.weight"
+        source_keys = [*state, expert + "_scale_inv", ple + ".weight_scale", skipped]
         writer = checkpoint_mod.StreamingFP8Writer(
             dict.fromkeys(source_keys, "model.safetensors"),
             strategy="block",
@@ -179,13 +180,15 @@ class TestStreamingFp8Writer:
             max_shard_size=32768,
             source_config={"model_type": model_type, "quantization_config": {"quant_method": "fp8"}},
         )
-        writer.save_generator(
+        saved = writer.save_generator(
             iter(state.items()),
             tmp_path,
+            ignored_source_keys=(skipped,),
             ignored_source_key_prefixes=(ple + ".weight_scale",),
             ignored_source_key_suffixes=None,
         )
         index = json.loads((tmp_path / "model.safetensors.index.json").read_text())
+        assert saved == {*index["weight_map"].values(), "model.safetensors.index.json"}
         actual = {}
         for shard in set(index["weight_map"].values()):
             actual.update(safetensors.torch.load_file(tmp_path / shard))

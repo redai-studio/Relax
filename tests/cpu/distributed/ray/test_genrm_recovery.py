@@ -169,3 +169,38 @@ def test_genrm_sleep_comm_uses_instance_env_before_graph_default(monkeypatch):
     assert manager._build_engine_env_vars()["SGLANG_MEMORY_SAVER_CUDA_GRAPH"] == "false"
     manager.args.genrm_engine_config["env_vars"]["SGLANG_MEMORY_SAVER_CUDA_GRAPH"] = "true"
     assert manager._build_engine_env_vars()["SGLANG_MEMORY_SAVER_CUDA_GRAPH"] == "true"
+
+
+def test_genrm_extra_env_vars_scoped_to_genrm_engines(monkeypatch):
+    monkeypatch.delenv("SGLANG_MEMORY_SAVER_CUDA_GRAPH", raising=False)
+    monkeypatch.setenv("SGLANG_NPU_SLEEP_COMM", "0")
+    # Whitespace around the separator is tolerated, like the rollout parser.
+    monkeypatch.setenv("RELAX_GENRM_EXTRA_ENV_VARS", "SGLANG_NPU_SLEEP_COMM=1, SGLANG_MEMORY_SAVER_CUDA_GRAPH=0")
+    manager = object.__new__(GenRMManager.__ray_metadata__.modified_class)
+    manager.args = SimpleNamespace(fp16=False, genrm_engine_config={})
+    env = manager._build_engine_env_vars()
+    assert env["SGLANG_NPU_SLEEP_COMM"] == "1"
+    # SLEEP_COMM makes finalize_engine_env default the graph saver off; the
+    # explicit pair above must still win (the comm tag owns the graph
+    # lifecycle under SLEEP_COMM).
+    assert env["SGLANG_MEMORY_SAVER_CUDA_GRAPH"] == "0"
+
+
+def test_genrm_extra_env_vars_do_not_shadow_engine_config(monkeypatch):
+    monkeypatch.setenv("RELAX_GENRM_EXTRA_ENV_VARS", "SGLANG_NPU_SLEEP_COMM=1")
+    manager = object.__new__(GenRMManager.__ray_metadata__.modified_class)
+    manager.args = SimpleNamespace(fp16=False, genrm_engine_config={"env_vars": {"SGLANG_NPU_SLEEP_COMM": "0"}})
+    # The per-instance config is the more specific intent; the env baseline
+    # only fills in knobs the config does not set.
+    assert manager._build_engine_env_vars()["SGLANG_NPU_SLEEP_COMM"] == "0"
+
+
+def test_genrm_extra_env_vars_unset_leaves_engine_env_alone(monkeypatch):
+    monkeypatch.delenv("RELAX_GENRM_EXTRA_ENV_VARS", raising=False)
+    monkeypatch.delenv("SGLANG_MEMORY_SAVER_CUDA_GRAPH", raising=False)
+    monkeypatch.delenv("SGLANG_NPU_SLEEP_COMM", raising=False)
+    manager = object.__new__(GenRMManager.__ray_metadata__.modified_class)
+    manager.args = SimpleNamespace(fp16=False, genrm_engine_config={})
+    env = manager._build_engine_env_vars()
+    assert "SGLANG_NPU_SLEEP_COMM" not in env
+    assert env["SGLANG_MEMORY_SAVER_CUDA_GRAPH"] == "true"

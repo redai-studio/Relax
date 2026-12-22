@@ -15,6 +15,8 @@ from relax.utils import s3_model_loader as m
 
 def _make_s3_args(*, s3_model_download_workers: int = 20, enable_mtp_training: bool = False, **fields):
     fields.setdefault("disable_s3_model_cleanup", False)
+    fields.setdefault("hf_checkpoint", None)
+    fields.setdefault("s3_model_shm_root", "/dev/shm")
     return SimpleNamespace(
         s3_model_download_workers=s3_model_download_workers,
         enable_mtp_training=enable_mtp_training,
@@ -1319,7 +1321,7 @@ def test_resolve_shm_root_requires_existing_directory(tmp_path):
         m._resolve_shm_root(FileRoot())
 
     class C:
-        pass  # no such attribute -> getattr fallback to /dev/shm
+        s3_model_shm_root = None  # unset CLI default -> /dev/shm
 
     assert m._resolve_shm_root(C()) == "/dev/shm"
 

@@ -368,7 +368,7 @@ VAL_ARGS=(
 --sglang-mem-fraction-static 0.8
 # Enables dynamic batching. When enabled, --micro-batch-size is ignored.
 --use-dynamic-batch-size
-# Maximum number of tokens processed per GPU. 
+# Maximum number of tokens processed per GPU.
 # When dynamic batching (use_dynamic_batch_size) is enabled, the system intelligently packs samples of varying lengths
 # so that each micro-batch's total token count approaches this limit, improving training efficiency.
 # If a single sample exceeds this value, it will form its own batch.

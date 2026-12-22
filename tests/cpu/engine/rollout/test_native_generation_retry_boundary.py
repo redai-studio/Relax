@@ -1,11 +1,15 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Native generation uses one wire attempt after dispatch uncertainty."""
+"""Native generation recovery boundaries for pre- and post-dispatch
+failures."""
 
 import asyncio
+import json
 from argparse import Namespace
+from contextlib import asynccontextmanager
 from functools import partial
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -64,3 +68,146 @@ async def test_native_generation_retains_recovery_after_explicit_predispatch_no_
             False,
         )
     assert result["text"] == "one generation" and len(sent) == 2
+
+
+@asynccontextmanager
+async def _mock_router(monkeypatch, transport):
+    monkeypatch.setattr(httpx, "AsyncClient", partial(httpx.AsyncClient, transport=httpx.MockTransport(transport)))
+    async with httpx.AsyncClient() as client:
+        monkeypatch.setattr(http_utils, "_http_client", client)
+        monkeypatch.setattr(http_utils, "_distributed_post_enabled", False)
+        yield
+
+
+_UPSTREAM_ERROR = {"error": {"code": "call_upstream_request_error"}}
+
+
+def _replay_request(monkeypatch):
+    from relax.distributed.replay_manager.config import ReplayConfig
+    from relax.distributed.replay_manager.core import ReplayInventory, ReplayManager
+    from relax.distributed.replay_manager.storage import TQReplayStorage
+    from relax.engine.rollout import sglang_rollout as rollout
+
+    config = ReplayConfig(delivery="reference", run_id="a")
+    inventory = ReplayInventory(config, lambda _: None)
+    store = TQReplayStorage(config, inventory=inventory)
+    manager = ReplayManager(config=config, store_factory=lambda: store)
+    monkeypatch.setattr(rollout, "replay_data_manager", manager)
+    return manager.register_producer({"moe"}).request_options(), inventory
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replay,evaluation", [(False, False), (True, False), (False, True)])
+async def test_resample_cancels_wire_rid_before_opening_new_attempt(monkeypatch, replay, evaluation):
+    from relax.engine.rollout import sglang_rollout as rollout
+
+    state = SimpleNamespace(abort_event=asyncio.Event())
+    if evaluation:
+        state.abort_event.set()  # A training abort must not cancel evaluation.
+    payload = {"input_ids": [1], "sampling_params": {"temperature": 0.8}}
+    if replay:
+        options, _ = _replay_request(monkeypatch)
+        payload.update(options)
+
+    sent, aborted = [], []
+
+    async def transport(request):
+        if request.url.path == "/workers":
+            assert "authorization" not in request.headers
+            return httpx.Response(
+                200,
+                json={
+                    "workers": [
+                        {"url": "http://a:80@0"},
+                        {"url": "http://a:80@1"},
+                        {"url": "http://b:80", "healthy": False},
+                    ]
+                },
+            )
+        data = json.loads(request.content)
+        if request.url.path == "/abort_request":
+            assert request.headers["authorization"] == "Bearer test"
+            assert data == {"rid": sent[-1]["rid"]}
+            aborted.append(request.url.host)
+            return httpx.Response(200)
+        assert request.url.path == "/generate"
+        sent.append(data)
+        if replay and len(sent) == 1:
+            return httpx.Response(503, json={"error": {"code": "no_available_workers"}})
+        if len(sent) == 1 + int(replay):
+            return httpx.Response(500, json=_UPSTREAM_ERROR)
+        assert sorted(aborted) == ["a", "b"]
+        return httpx.Response(200, json={"meta_info": {}, "text": "success"})
+
+    async with _mock_router(monkeypatch, transport):
+        args = Namespace(
+            fully_async=replay,
+            prefill_num_servers=None,
+            router_cb_timeout_duration_secs=0,
+            sglang_admin_api_key="test",
+        )
+        result = await rollout._post_generation(args, state, "http://router/generate", payload, None, evaluation)
+    assert result["text"] == "success"
+    assert len(sent) == len({data["rid"] for data in sent}) == 2 + int(replay)
+    if replay:
+        assert sent[0]["rid"] == payload["rid"]
+        assert all(data["rid"].startswith("relax-r3-attempt-") for data in sent)
+    assert all(data == {**payload, "rid": data["rid"]} for data in sent)
+
+
+@pytest.mark.asyncio
+async def test_resample_preserves_upstream_error_when_replay_cleanup_fails(monkeypatch):
+    from relax.engine.rollout import sglang_rollout as rollout
+
+    payload, inventory = _replay_request(monkeypatch)
+    close = Mock(side_effect=OSError("Replay registry unavailable"))
+    monkeypatch.setattr(inventory, "finish_response_attempt", close)
+    requests = []
+    upstream = httpx.Response(500, json=_UPSTREAM_ERROR)
+
+    async def transport(request):
+        requests.append(request.url.path)
+        return upstream
+
+    async with _mock_router(monkeypatch, transport):
+        with pytest.raises(httpx.HTTPStatusError) as exc:
+            await rollout._post_generation(
+                Namespace(fully_async=False), None, "http://router/generate", payload, None, False
+            )
+    close.assert_called_with(payload["rid"])
+    assert exc.value.response is upstream
+    assert requests == ["/generate"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["disabled", "pd", "other-500", "missing-ack", "cancelled", "exhausted"])
+async def test_resample_fails_closed(monkeypatch, case):
+    from relax.engine.rollout import sglang_rollout as rollout
+
+    state = SimpleNamespace(abort_event=asyncio.Event())
+    args = Namespace(
+        fully_async=False,
+        prefill_num_servers=1 if case == "pd" else None,
+        rollout_max_resamples=0 if case == "disabled" else 1,
+        sglang_admin_api_key="test",
+    )
+    sent, aborted = [], []
+
+    async def transport(request):
+        if request.url.path == "/workers":
+            return httpx.Response(200, json={"workers": [{"url": "http://a:80"}]})
+        rid = json.loads(request.content)["rid"]
+        if request.url.path == "/abort_request":
+            aborted.append(rid)
+            if case == "cancelled":
+                state.abort_event.set()
+            return httpx.Response(200, json={"success": case != "missing-ack"})
+        sent.append(rid)
+        body = {"error": {"code": "worker_error"}} if case == "other-500" else _UPSTREAM_ERROR
+        return httpx.Response(500, json=body)
+
+    async with _mock_router(monkeypatch, transport):
+        with pytest.raises(rollout.GenerationAborted if case == "cancelled" else httpx.HTTPStatusError):
+            await rollout._post_generation(args, state, "http://router/generate", {}, None, False)
+    assert len(sent) == (2 if case == "exhausted" else 1)
+    assert aborted == (sent[:1] if case in {"missing-ack", "cancelled", "exhausted"} else [])

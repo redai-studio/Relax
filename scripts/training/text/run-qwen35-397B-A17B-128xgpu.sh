@@ -134,8 +134,7 @@ SGLANG_ARGS=(
    --rollout-num-gpus-per-engine 32
    --sglang-mem-fraction-static 0.7
    # dp attention
-   --sglang-enable-dp-attention
-   --sglang-dp-size 32
+   --sglang-attn-dp-size 32
    --sglang-moe-dense-tp-size 1
    --sglang-enable-dp-lm-head
    --sglang-ep-size 32
@@ -144,7 +143,6 @@ SGLANG_ARGS=(
    --sglang-cuda-graph-max-bs 8
    --sglang-server-concurrency 1024
    --sglang-watchdog-timeout 3600
-   --sglang-enable-nan-detection
 )
 
 WANDB_ARGS=(
@@ -170,6 +168,7 @@ d.setdefault("env_vars", {}).update({
     "TORCH_NCCL_BLOCKING_WAIT": "0",
     "TORCH_NCCL_ASYNC_ERROR_HANDLING": "1",
     "TORCH_DISTRIBUTED_DEFAULT_TIMEOUT": "3600",
+    "SGLANG_ENABLE_NAN_LOGITS_CHECK": "1",
     "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "256",
 })
 print(json.dumps(d))

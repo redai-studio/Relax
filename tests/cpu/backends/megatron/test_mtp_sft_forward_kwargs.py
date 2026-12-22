@@ -146,6 +146,8 @@ def test_hybrid_sft_keeps_mtp_supervision_separate_from_main_labels(monkeypatch,
 
     args = Namespace(enable_mtp_training=True, sft_chunked_logits=True, sft_logits_chunk_size=2, mtp_num_layers=1)
     monkeypatch.setattr(global_vars, "get_args", lambda: args)
+    # Keep single-depth CE accumulators local to this forward pass.
+    monkeypatch.setattr(native.MTPLossLoggingHelper, "tracker", {})
     monkeypatch.setattr(native.MTPLossLoggingHelper, "should_collect_acceptance", lambda: False)
     monkeypatch.setattr(native.MTPLossAutoScaler, "main_loss_backward_scale", torch.tensor(1.0))
     metric_group = object()

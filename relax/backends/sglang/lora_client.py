@@ -7,22 +7,27 @@ from typing import Any
 
 import httpx
 
+from relax.backends.sglang.admin_auth import admin_request_headers
 from relax.engine.lora_versions.artifact import AdapterArtifact
 from relax.engine.lora_versions.identity import AdapterSnapshot
 
 
 class SGLangLoRAClient:
-    def __init__(self, http: httpx.AsyncClient) -> None:
+    def __init__(
+        self, http: httpx.AsyncClient, *, admin_api_key: str | None = None, api_key: str | None = None
+    ) -> None:
         """The caller owns an HTTP client with the engine base_url and timeout.
 
         Keep this object alive until reconciliation confirms fenced absence. A
         timed-out load may still be reading shared memory on the engine.
         """
         self.http = http
+        self._api_headers = admin_request_headers(api_key) if api_key else None
+        self._admin_headers = admin_request_headers(admin_api_key) if admin_api_key else self._api_headers
         self._payloads: dict[tuple[str, str, int], tuple[dict, str]] = {}
 
     async def inventory(self) -> dict[str, Any]:
-        response = await self.http.get("/relax/lora/inventory")
+        response = await self.http.get("/relax/lora/inventory", headers=self._admin_headers)
         response.raise_for_status()
         return response.json()
 
@@ -51,6 +56,7 @@ class SGLangLoRAClient:
             source = {"serialized_named_tensors": [self._payloads[key][1]] * inventory["tp_size"]}
         response = await self.http.post(
             "/relax/lora/load",
+            headers=self._admin_headers,
             json={
                 "lora_name": snapshot.identity.lora_name,
                 "config_dict": snapshot.config,
@@ -68,6 +74,7 @@ class SGLangLoRAClient:
     async def probe(self, lora_name: str, input_ids: list[int]) -> None:
         response = await self.http.post(
             "/generate",
+            headers=self._api_headers,
             json={
                 "input_ids": input_ids,
                 "lora_path": lora_name,
@@ -87,6 +94,7 @@ class SGLangLoRAClient:
     ) -> dict[str, Any]:
         response = await self.http.post(
             "/relax/lora/control",
+            headers=self._admin_headers,
             json={
                 "action": action,
                 "instance_id": instance_id,

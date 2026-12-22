@@ -31,7 +31,7 @@ def control(monkeypatch):
         spec.loader.exec_module(module)
         modules.append(module)
     module = modules[-1]
-    monkeypatch.setattr(module, "get_parallel", lambda: SimpleNamespace(dp_size=2))
+    monkeypatch.setattr(module, "get_parallel", lambda: SimpleNamespace(dp_size=2, num_dp_ranks=2))
     return module
 
 

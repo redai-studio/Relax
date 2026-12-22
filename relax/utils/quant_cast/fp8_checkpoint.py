@@ -93,7 +93,8 @@ class StreamingHFWriter:
         save_every_n_ranks: int = 1,
         ignored_source_key_prefixes: Iterable[str] | None = None,
         ignored_source_key_suffixes: Iterable[str] | None = None,
-    ) -> None:
+        ignored_source_keys: Iterable[str] | None = None,
+    ) -> set[str]:
         del save_every_n_ranks
         if distributed_save:
             raise ValueError("Streaming conversion does not support Bridge distributed_save")
@@ -102,7 +103,7 @@ class StreamingHFWriter:
         ignored_suffixes = tuple(ignored_source_key_suffixes or ())
         expected_names = {
             name
-            for name in self.expected_names
+            for name in self.expected_names.difference(ignored_source_keys or ())
             if not name.startswith(ignored_prefixes) and not name.endswith(ignored_suffixes)
         }
 
@@ -111,7 +112,7 @@ class StreamingHFWriter:
         if rank != 0:
             for _ in generator:
                 pass
-            return
+            return set()
 
         output_path = Path(output_path)
         output_path.mkdir(parents=True, exist_ok=True)
@@ -232,6 +233,7 @@ class StreamingHFWriter:
         finally:
             if cleanup_temporary_dir:
                 shutil.rmtree(temporary_dir, ignore_errors=True)
+        return {*self.result.weight_map.values(), "model.safetensors.index.json"}
 
 
 class StreamingFP8Writer(StreamingHFWriter):

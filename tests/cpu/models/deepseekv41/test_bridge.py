@@ -279,7 +279,7 @@ def test_provider_rejects_expert_parallel_overlap_at_pp1(checkpoint_config: dict
     provider.pipeline_model_parallel_size = 1
     provider.expert_model_parallel_size = 2
     with pytest.raises(ValueError, match="overlap_moe_expert_parallel_comm"):
-        provider.configure_runtime(Namespace(overlap_moe_expert_parallel_comm=True))
+        provider.configure_runtime(Namespace(overlap_moe_expert_parallel_comm=True, mtp_num_layers=None))
 
 
 def test_provider_finalizes_relax_thd_cp_without_core_packing_scheduler() -> None:

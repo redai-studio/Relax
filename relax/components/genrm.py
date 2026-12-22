@@ -27,6 +27,7 @@ from ray.serve.schema import LoggingConfig
 from relax.components.base import Base
 from relax.components.rollout_judge_backend import JudgeGenerationError, RolloutJudgeBackend
 from relax.distributed.ray.placement_group import create_genrm_managers
+from relax.utils.chat_template import encode_generation_ids
 from relax.utils.data.processing_utils import load_tokenizer
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
@@ -334,31 +335,8 @@ class GenRM(Base):
         return key, idx, host, port
 
     async def _encode_text_messages(self, key: str, messages: list[dict], chat_template_kwargs: dict) -> list[int]:
-        # ensure plain list — some tokenizers return BatchEncoding which is not JSON-serializable
-        # Tokenization (chat-template render + encode) is synchronous CPU work; run it in a
-        # worker thread so it does not block this replica's event loop. Fast (Rust) tokenizers
-        # release the GIL during encode, so concurrent requests tokenize in parallel instead of
-        # serializing — without this a single replica throttles dispatch and starves the engines.
-        # Forward chat_template_kwargs from the instance's sampling_config through to
-        # the jinja template — e.g. `{"enable_thinking": false}` for Qwen3+ to
-        # suppress the default <think> block. Keys unused by the template are
-        # silently dropped by transformers, so this is safe across model families.
-        input_ids = await asyncio.to_thread(
-            self.tokenizers[key].apply_chat_template,
-            messages,
-            tokenize=True,
-            add_generation_prompt=True,
-            **chat_template_kwargs,
-        )
-
-        if not isinstance(input_ids, list):
-            input_ids = (
-                input_ids["input_ids"]
-                if hasattr(input_ids, "__getitem__") and "input_ids" in input_ids
-                else list(input_ids)
-            )
-
-        return input_ids
+        # Keep synchronous template rendering and tokenization off the replica's event loop.
+        return await asyncio.to_thread(encode_generation_ids, self.tokenizers[key], messages, **chat_template_kwargs)
 
     async def _call_engine(
         self, route_key: Optional[str], messages: list[dict], sampling_params: Optional[dict] = None

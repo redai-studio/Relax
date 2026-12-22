@@ -212,7 +212,7 @@ FP8 配方额外需要一个支持 FP8 blockwise scaling 的 TransformerEngine �
 
    ```bash
    bash scripts/training/text/run-qwen3-30B-A3B-fp8-8xgpu.sh
-   ``` 
+   ```
 
 ### INT4 低精度训练
 

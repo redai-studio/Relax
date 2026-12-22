@@ -39,7 +39,9 @@ from .topology import (
 
 
 DEFAULT_SLOT_BYTES = 128 * 1024 * 1024  # Locked in by Phase 0 16xH20 microbench
-DEFAULT_MIN_LANE_BYTES = 8 * 1024 * 1024  # Target minimum adaptive RX lane size before grouping waves
+DEFAULT_MIN_LANE_BYTES = (
+    16 * 1024 * 1024
+)  # Target minimum adaptive RX lane size (>= 8 MiB FP8 expert tiles) before grouping waves
 _WRITE_STRIDE_INTS = 11  # (dst_rank, src_p, dst_p, src_off, dst_off, rows, row_b, src_s, dst_s, itemsize, quant)
 
 
@@ -78,15 +80,24 @@ def _align_up(offset: int, align: int) -> int:
     return ((offset + align - 1) // align) * align if align > 1 else offset
 
 
-def _aligned_tx_total(
-    peer_rx: Mapping[int, int],
-    peer_align: Mapping[int, int],
+def _dedup_aligned_tx_bytes(
+    cur_sigs: Mapping[int, int],
+    trial_rx: Mapping[int, int],
+    trial_align: Mapping[int, int],
+    added_by_relay: Mapping[int, Sequence[tuple[int, int, int, int, int, int, int]]],
     peer_rank_pos: Mapping[int, int],
 ) -> int:
+    """Compute exact aligned TX bytes after multicast deduplication across
+    relays, matching `flush_slot()` ordering."""
     n_pos = len(peer_rank_pos)
     cursor = 0
-    for rr in sorted(peer_rx, key=lambda r: (peer_rank_pos.get(r, n_pos), r)):
-        cursor = _align_up(cursor, peer_align[rr]) + peer_rx[rr]
+    seen_sigs: set[tuple[int, tuple[tuple[int, int, int, int, int, int, int], ...]]] = set()
+    for rr in sorted(trial_rx.keys(), key=lambda r: (peer_rank_pos.get(r, n_pos), r)):
+        added = added_by_relay.get(rr)
+        nsig = (cur_sigs.get(rr, 0), tuple(added) if added else ())
+        if nsig not in seen_sigs:
+            seen_sigs.add(nsig)
+            cursor = _align_up(cursor, trial_align.get(rr, 1)) + trial_rx[rr]
     return cursor
 
 
@@ -450,79 +461,112 @@ def _group_source_blocks(
     else:
         annotated.sort(key=lambda item: (item[0], item[1], item[2][0], item[2][1]))
 
+    eff_peer_pos = peer_rank_pos or {}
+
+    # Group adjacent identical source-rect writes so multicast writes across
+    # remote relays transition their TX dedup signature atomically.
+    batches: list[tuple[int, int, list[_WriteRec]]] = []
+    for lo, hi, w in annotated:
+        if hi - lo > max_bytes:
+            raise ValueError(f"Source write span ({hi - lo} B) exceeds slot_bytes ({max_bytes} B)")
+        if (
+            batches
+            and batches[-1][0] == lo
+            and batches[-1][1] == hi
+            and batches[-1][2][0][2] == w[2]
+            and batches[-1][2][0][4] == w[4]
+            and batches[-1][2][0][5] == w[5]
+            and batches[-1][2][0][6] == w[6]
+            and batches[-1][2][0][8] == w[8]
+        ):
+            batches[-1][2].append(w)
+        else:
+            batches.append((lo, hi, [w]))
+
     blocks: list[tuple[int, int, list[_WriteRec]]] = []
     cur_lo = -1
     cur_hi = -1
     cur_ws: list[_WriteRec] = []
-    cur_remote_bytes = 0
     cur_peer_rx: dict[int, int] = {}
     cur_peer_align: dict[int, int] = {}
-    cur_max_align = 1
     cur_seen_relay_rects: set[tuple[int, int, int, int, int, int]] = set()
-    eff_peer_pos = peer_rank_pos or {}
+    cur_relay_sig: dict[int, int] = {}
+    sig_table: dict[tuple[int, tuple[tuple[int, int, int, int, int, int, int], ...]], int] = {}
 
-    for lo, hi, w in annotated:
-        if hi - lo > max_bytes:
-            raise ValueError(f"Source write span ({hi - lo} B) exceeds slot_bytes ({max_bytes} B)")
-        dst_rank = w[0]
-        relay_r = dst_to_relay.get(dst_rank)
-        is_remote = relay_r is not None
-        payload = w[4] * w[5]
-        itemsize = w[8]
-        rect_key = (relay_r, w[2], w[4], w[5], w[6], itemsize) if is_remote else None
-        if cur_ws:
-            eff_payload = 0 if (not is_remote or rect_key in cur_seen_relay_rects) else payload
-            fits_h2d = max(cur_hi, hi) - cur_lo <= max_bytes
-            fits_tx = True
-            fits_lane = True
-            next_rx = 0
-            next_align = 1
-            delta_rx = 0
-            next_max_align = cur_max_align
-            if is_remote and eff_payload > 0:
-                assert relay_r is not None
+    for lo, hi, batch_ws in batches:
+        w0 = batch_ws[0]
+        itemsize = w0[8]
+        payload = w0[4] * w0[5]
+        added_rx: dict[int, int] = {}
+        added_align: dict[int, int] = {}
+        added_by_relay: dict[int, tuple[tuple[int, int, int, int, int, int, int], ...]] = {}
+        new_rect_keys: list[tuple[int, int, int, int, int, int]] = []
+        for w in batch_ws:
+            relay_r = dst_to_relay.get(w[0])
+            if relay_r is None:
+                continue
+            rkey = (relay_r, w[2], w[4], w[5], w[6], itemsize)
+            if rkey not in cur_seen_relay_rects and relay_r not in added_rx:
                 prev_rx = cur_peer_rx.get(relay_r, 0)
-                next_rx = _align_up(prev_rx, itemsize) + eff_payload
-                next_align = math.lcm(cur_peer_align.get(relay_r, 1), itemsize)
-                delta_rx = next_rx - prev_rx
-                next_max_align = max(cur_max_align, next_align)
-                fits_lane = next_rx <= peer_rx_lane[relay_r][1]
-                if fits_h2d and fits_lane:
-                    if cur_remote_bytes + delta_rx + len(cur_peer_rx) * (next_max_align - 1) <= max_bytes:
-                        fits_tx = True
-                    else:
-                        trial_rx = {**cur_peer_rx, relay_r: next_rx}
-                        trial_align = {**cur_peer_align, relay_r: next_align}
-                        fits_tx = _aligned_tx_total(trial_rx, trial_align, eff_peer_pos) <= max_bytes
+                rx_rel_off = _align_up(prev_rx, itemsize)
+                added_rx[relay_r] = rx_rel_off + payload
+                added_align[relay_r] = math.lcm(cur_peer_align.get(relay_r, 1), itemsize)
+                added_by_relay[relay_r] = ((rx_rel_off, w0[2], w0[4], w0[5], w0[6], itemsize, payload),)
+                new_rect_keys.append(rkey)
+
+        if cur_ws:
+            fits_h2d = max(cur_hi, hi) - cur_lo <= max_bytes
+            fits_lane = all(end <= peer_rx_lane[rr][1] for rr, end in added_rx.items())
+            fits_tx = True
+            if added_rx and fits_h2d and fits_lane:
+                trial_rx = {**cur_peer_rx, **added_rx}
+                trial_align = {**cur_peer_align, **added_align}
+                fits_tx = (
+                    _dedup_aligned_tx_bytes(cur_relay_sig, trial_rx, trial_align, added_by_relay, eff_peer_pos)
+                    <= max_bytes
+                )
             if fits_h2d and fits_tx and fits_lane:
                 if hi > cur_hi:
                     cur_hi = hi
-                cur_ws.append(w)
-                if is_remote and eff_payload > 0:
-                    assert rect_key is not None and relay_r is not None
-                    cur_seen_relay_rects.add(rect_key)
-                    cur_remote_bytes += delta_rx
-                    cur_peer_rx[relay_r] = next_rx
-                    cur_peer_align[relay_r] = next_align
-                    cur_max_align = next_max_align
+                cur_ws.extend(batch_ws)
+                if added_rx:
+                    cur_seen_relay_rects.update(new_rect_keys)
+                    for rr, end_rx in added_rx.items():
+                        cur_peer_rx[rr] = end_rx
+                        cur_peer_align[rr] = added_align[rr]
+                        nsig_key = (cur_relay_sig.get(rr, 0), added_by_relay[rr])
+                        sid = sig_table.get(nsig_key)
+                        if sid is None:
+                            sid = len(sig_table) + 1
+                            sig_table[nsig_key] = sid
+                        cur_relay_sig[rr] = sid
                 continue
             blocks.append((cur_lo, cur_hi, cur_ws))
+
         cur_lo = lo
         cur_hi = hi
-        cur_ws = [w]
-        if is_remote:
-            assert rect_key is not None and relay_r is not None
-            cur_remote_bytes = payload
-            cur_peer_rx = {relay_r: payload}
-            cur_peer_align = {relay_r: itemsize}
-            cur_max_align = itemsize
-            cur_seen_relay_rects = {rect_key}
-        else:
-            cur_remote_bytes = 0
-            cur_peer_rx = {}
-            cur_peer_align = {}
-            cur_max_align = 1
-            cur_seen_relay_rects = set()
+        cur_ws = list(batch_ws)
+        cur_peer_rx = {}
+        cur_peer_align = {}
+        cur_seen_relay_rects = set()
+        cur_relay_sig = {}
+        sig_table = {}
+        init_item_desc = (0, w0[2], w0[4], w0[5], w0[6], itemsize, payload)
+        for w in batch_ws:
+            relay_r = dst_to_relay.get(w[0])
+            if relay_r is None:
+                continue
+            rkey = (relay_r, w[2], w[4], w[5], w[6], itemsize)
+            if rkey not in cur_seen_relay_rects:
+                cur_seen_relay_rects.add(rkey)
+                cur_peer_rx[relay_r] = payload
+                cur_peer_align[relay_r] = itemsize
+                nsig_key = (0, (init_item_desc,))
+                sid = sig_table.get(nsig_key)
+                if sid is None:
+                    sid = len(sig_table) + 1
+                    sig_table[nsig_key] = sid
+                cur_relay_sig[relay_r] = sid
     if cur_ws:
         blocks.append((cur_lo, cur_hi, cur_ws))
     return blocks
@@ -564,6 +608,11 @@ def _uniform_2d_cover(rects: Sequence[tuple[int, int, int, int]], max_r: int, ma
     max_c)` with zero gaps and uniform positive multiplicity."""
     if max_r <= 0 or max_c <= 0 or not rects:
         return False
+    full = (0, 0, max_r, max_c)
+    if len(rects) == 1:
+        return rects[0] == full
+    if all(r == full for r in rects):
+        return True
     if all(c0 == 0 and c1 == max_c for _, c0, _, c1 in rects):
         return _uniform_1d_cover([(r0, r1) for r0, _, r1, _ in rects], max_r)
     if all(r0 == 0 and r1 == max_r for r0, _, r1, _ in rects):
@@ -614,7 +663,7 @@ def _engine_logical_coverage_ok(
     if set(per_rep_rects.keys()) != all_replica_ids:
         return False
     is_expert = ".experts." in lp
-    allow_row_clip = ("embed" in lp) or ("lm_head" in lp)
+    allow_row_clip = ("embed" in lp) or ("lm_head" in lp) or (lp == "head.weight")
     for rep_id in all_replica_ids:
         if not is_expert:
             for (r_id, pp_r), seen_ranks in per_rep_pp_ranks.items():
@@ -831,12 +880,43 @@ def plan_global_writes(
 
         is_covered = False
         if probe_writes:
-            layout = {target_param: {"nbytes": nbytes, "dtype": dtype}}
-            try:
-                covered = validate_coverage(probe_writes, layout, source_world_size=1)
-                is_covered = target_param in covered
-            except ValueError:
-                is_covered = False
+            # Fast exact check when every write is a contiguous byte strip (`dst_stride == row_bytes`);
+            # falls back to general 2D `validate_coverage` for any strided/non-contiguous layout.
+            fast_ok = nbytes > 0
+            intervals: list[tuple[int, int]] = []
+            if fast_ok:
+                for w in probe_writes:
+                    rb = w["row_bytes"]
+                    rows_w = w["rows"]
+                    if rows_w <= 0 or rb <= 0 or w["dst_stride"] != rb:
+                        fast_ok = False
+                        break
+                    lo = w["dst_offset"]
+                    hi = lo + rows_w * rb
+                    if lo < 0 or hi > nbytes:
+                        fast_ok = False
+                        break
+                    intervals.append((lo, hi))
+            if fast_ok:
+                if len(intervals) == 1:
+                    is_covered = intervals[0] == (0, nbytes)
+                else:
+                    intervals.sort()
+                    cur = 0
+                    exact = True
+                    for lo, hi in intervals:
+                        if lo != cur:
+                            exact = False
+                            break
+                        cur = hi
+                    is_covered = exact and cur == nbytes
+            else:
+                layout = {target_param: {"nbytes": nbytes, "dtype": dtype}}
+                try:
+                    covered = validate_coverage(probe_writes, layout, source_world_size=1)
+                    is_covered = target_param in covered
+                except ValueError:
+                    is_covered = False
         geom_covered.append(is_covered)
         geom_templates.append(tuple(tmpl_entries) if is_covered else ())
 
@@ -928,11 +1008,17 @@ def plan_global_writes(
     src_write_lists: dict[int, list[int]] = {r: [] for r in sorted_actor_ranks}
     src_local_bytes_est: dict[int, int] = defaultdict(int)
     remote_dsts_by_src_host: dict[tuple[int, HostKey], set[int]] = defaultdict(set)
+    remote_dst_bytes: dict[tuple[int, int], int] = defaultdict(int)
     # Per-(src_r, dst_host_key) deduplicated demand (when relay on) or per-(src_r, dst_rank) demand (relay off)
     remote_demand_keyed: dict[tuple[int, Any], int] = defaultdict(int)
     remote_min_unit_keyed: dict[tuple[int, Any], int] = defaultdict(int)
 
     host_groups_cache: dict[tuple[int, ...], tuple[tuple[str, str, HostKey, tuple[int, ...]], ...]] = {}
+    remote_scope_cache: dict[
+        tuple[tuple[int, ...], tuple[HostKey, ...]],
+        tuple[tuple[tuple[str, HostKey], ...], dict[tuple[str, HostKey], int]],
+    ] = {}
+    pool_affinity_cache: dict[tuple[tuple[int, ...], tuple[tuple[str, HostKey], ...]], tuple[int, int]] = {}
     blake2b = hashlib.blake2b
     for gid in accepted_geoms:
         target_param = geom_target_param[gid]
@@ -964,14 +1050,40 @@ def plan_global_writes(
                 pool = local_pool if is_local_pool else sg.ordered_entries
                 pool_len = len(pool)
 
-                # Host-batched fast path shares one source owner across all replicas on this host;
-                # otherwise select owner per dst_rank (same-host DP balance or relay disabled).
+                # Host-affine replica assignment: when cross-host relay is active, assign each
+                # remote destination host the minimal subset of replicas (k = ceil(pool_len / n_remote_hosts))
+                # rotated deterministically across replica pools. Keeps 100% of Actor replicas equally
+                # balanced while cutting cross-host fan-in, relay links, and RX lane fragmentation by up to pool_len x.
                 if pool_len == 1 or (enable_host_ipc_relay and not is_local_pool):
                     if pool_len == 1:
                         chosen0, src_p_idx0 = pool[0]
                     else:
-                        digest = blake2b(f"{sg.key_str}:{dst_scope}".encode(), digest_size=8).digest()
-                        chosen0, src_p_idx0 = pool[int.from_bytes(digest, "little") % pool_len]
+                        sg_hosts_key = tuple(sorted(sg.by_host_key))
+                        rc_key = (dsts_key, sg_hosts_key)
+                        rc_entry = remote_scope_cache.get(rc_key)
+                        if rc_entry is None:
+                            rem_scopes = tuple(
+                                sorted((sc, hk) for bt, sc, hk, _ in host_groups if not (bt and hk in sg.by_host_key))
+                            )
+                            rc_entry = (rem_scopes, {k: idx for idx, k in enumerate(rem_scopes)})
+                            remote_scope_cache[rc_key] = rc_entry
+                        rem_scopes, rem_idx_map = rc_entry
+                        pool_ranks = tuple(s.source_rank for s, _ in pool)
+                        aff_key = (pool_ranks, rem_scopes)
+                        aff = pool_affinity_cache.get(aff_key)
+                        if aff is None:
+                            pool_offset = len(pool_affinity_cache) % pool_len
+                            n_remote_scopes = max(1, len(rem_scopes))
+                            k = max(1, math.ceil(pool_len / n_remote_scopes))
+                            aff = (pool_offset, k)
+                            pool_affinity_cache[aff_key] = aff
+                        pool_offset, k = aff
+                        s_idx = rem_idx_map[(dst_scope, dst_hkey)]
+                        if k == 1:
+                            chosen0, src_p_idx0 = pool[(s_idx + pool_offset) % pool_len]
+                        else:
+                            sub = int.from_bytes(blake2b(sg.key_str.encode(), digest_size=8).digest(), "little") % k
+                            chosen0, src_p_idx0 = pool[(s_idx * k + sub + pool_offset) % pool_len]
                     owner_batches: Any = ((chosen0, src_p_idx0, host_dsts),)
                 else:
                     owner_batches = [
@@ -1006,6 +1118,8 @@ def plan_global_writes(
                         src_local_bytes_est[src_r] += nbytes
                     else:
                         remote_dsts_by_src_host[(src_r, dst_hkey)].update(target_dsts)
+                        for dr in target_dsts:
+                            remote_dst_bytes[(src_r, dr)] += nbytes
                         unit = (
                             itemsize if (c_rows == 1 and c_src_stride == c_row_bytes == c_dst_stride) else c_row_bytes
                         )
@@ -1051,7 +1165,7 @@ def plan_global_writes(
     src_write_arrays: dict[int, array] = {r: array("q", src_write_lists[r]) for r in sorted_actor_ranks}
     del src_write_lists
 
-    # 6. Optional host-level cross-node RDMA deduplication + balanced 1-to-1 relay election
+    # 6. Optional host-level cross-node RDMA deduplication + demand-weighted balanced relay election
     remote_relay_for: dict[tuple[int, HostKey], int] = {}
     if enable_host_ipc_relay:
         relay_load: dict[int, int] = defaultdict(int)
@@ -1060,7 +1174,12 @@ def plan_global_writes(
             key=lambda item: (len(item[1]), item[0][1], item[0][0]),
         )
         for (src_r, host_key), dsts in ordered_pairs:
-            chosen_relay = min(sorted(dsts), key=lambda r: (relay_load[r], r))
+            # Prefer GPUs on this host that consume the dominant payload (e.g. EP expert owner)
+            # to eliminate unnecessary intra-host NVLink relay of non-replicated shards, while
+            # load-balancing evenly among equally-demanding consumers (e.g. replicated attention).
+            max_demand = max(remote_dst_bytes[(src_r, r)] for r in dsts)
+            top_dsts = [r for r in sorted(dsts) if remote_dst_bytes[(src_r, r)] * 10 >= max_demand * 9]
+            chosen_relay = min(top_dsts, key=lambda r: (relay_load[r], -remote_dst_bytes[(src_r, r)], r))
             relay_load[chosen_relay] += 1
             remote_relay_for[(src_r, host_key)] = chosen_relay
 
@@ -1383,6 +1502,8 @@ def pack_source_slots(
         cur_h2d_used = 0
         cur_peer_rx_used: dict[int, int] = {}
         cur_peer_align: dict[int, int] = {}
+        cur_relay_sig: dict[int, int] = {}
+        slot_sig_table: dict[tuple[int, tuple[tuple[int, int, int, int, int, int, int], ...]], int] = {}
         cur_quant: str | None = None
         cur_local: dict[int, list[RectOp]] = defaultdict(list)
         # relay_rank -> list of deduplicated (rx_rel_off, rel_src_off, rows, row_bytes, src_stride, itemsize, nbytes)
@@ -1395,7 +1516,8 @@ def pack_source_slots(
         cur_relay_dedup: dict[int, dict[tuple[str, int, int, int, int, int], int]] = defaultdict(dict)
 
         def flush_slot(cur_wave: int = wave_id) -> None:
-            nonlocal slot_id, cur_chunks, cur_h2d_used, cur_peer_rx_used, cur_peer_align, cur_quant
+            nonlocal slot_id, cur_chunks, cur_h2d_used, cur_peer_rx_used, cur_peer_align
+            nonlocal cur_relay_sig, slot_sig_table, cur_quant
             nonlocal cur_local, cur_remote_packs_by_relay, cur_remote_scatters_by_relay, cur_relay_dedup
             nonlocal total_local_bytes, total_remote_bytes
             if not cur_local and not cur_remote_packs_by_relay:
@@ -1407,6 +1529,10 @@ def pack_source_slots(
             relay_followers: dict[int, tuple[int, ...]] = {}
             relay_sources: dict[int, int] = {}
             tx_cursor = 0
+            # Multicast TX dedup: RDMA WRITE only reads tx_buf, so remote relays with identical
+            # packed byte streams share a single packed copy in tx_buf (saving up to M x pack BW
+            # and M x tx_buf capacity when replicating across M hosts).
+            packed_tx_off: dict[tuple[tuple[int, int, int, int, int, int, int], ...], int] = {}
 
             ordered_relays = sorted(
                 cur_remote_packs_by_relay.keys(),
@@ -1414,29 +1540,32 @@ def pack_source_slots(
             )
             for relay_rank in ordered_relays:
                 pack_items = cur_remote_packs_by_relay[relay_rank]
-                peer_start = _align_up(tx_cursor, cur_peer_align[relay_rank])
+                pack_key = tuple(pack_items)
                 lane_base, lane_cap = peer_rx_lane[relay_rank]
-                rx_cursor = 0
-                for rx_rel_off, rel_src_off, rows, row_bytes, src_stride, itemsize, nbytes in pack_items:
-                    remote_packs.append(
-                        RectOp(
-                            src_key="h2d_buf",
-                            dst_key="tx_buf",
-                            src_offset=rel_src_off,
-                            dst_offset=peer_start + rx_rel_off,
-                            rows=rows,
-                            row_bytes=row_bytes,
-                            src_stride=src_stride,
-                            dst_stride=row_bytes,
-                            itemsize=itemsize,
-                        )
-                    )
-                    rx_cursor = rx_rel_off + nbytes
+                rx_cursor = cur_peer_rx_used[relay_rank]
                 if rx_cursor > lane_cap:
                     raise RuntimeError(f"Peer RX lane overflow: {rx_cursor} > {lane_cap}")
-                tx_cursor = peer_start + rx_cursor
-                if tx_cursor > slot_bytes:
-                    raise RuntimeError(f"TX staging buffer overflow: {tx_cursor} > {slot_bytes}")
+                peer_start = packed_tx_off.get(pack_key)
+                if peer_start is None:
+                    peer_start = _align_up(tx_cursor, cur_peer_align[relay_rank])
+                    for rx_rel_off, rel_src_off, rows, row_bytes, src_stride, itemsize, _nbytes in pack_items:
+                        remote_packs.append(
+                            RectOp(
+                                src_key="h2d_buf",
+                                dst_key="tx_buf",
+                                src_offset=rel_src_off,
+                                dst_offset=peer_start + rx_rel_off,
+                                rows=rows,
+                                row_bytes=row_bytes,
+                                src_stride=src_stride,
+                                dst_stride=row_bytes,
+                                itemsize=itemsize,
+                            )
+                        )
+                    tx_cursor = peer_start + rx_cursor
+                    if tx_cursor > slot_bytes:
+                        raise RuntimeError(f"TX staging buffer overflow: {tx_cursor} > {slot_bytes}")
+                    packed_tx_off[pack_key] = peer_start
                 remote_writes.append(
                     PeerWriteOp(
                         src_rank=src_rank,
@@ -1501,16 +1630,24 @@ def pack_source_slots(
             cur_h2d_used = 0
             cur_peer_rx_used = {}
             cur_peer_align = {}
+            cur_relay_sig = {}
+            slot_sig_table = {}
             cur_quant = None
             cur_local = defaultdict(list)
             cur_remote_packs_by_relay = defaultdict(list)
             cur_remote_scatters_by_relay = defaultdict(lambda: defaultdict(list))
             cur_relay_dedup = defaultdict(dict)
 
-        ordered_groups = sorted(
-            by_src_param.items(),
-            key=lambda kv: (src_param_table[kv[0][0]], "" if quant_table[kv[0][1]] is None else quant_table[kv[0][1]]),
-        )
+        # Group by (quant_mode, target_relays, src_param) so non-quantized and quantized
+        # params do not interleave/flush slots prematurely, and params multicasting to the
+        # same set of remote relays co-pack into identical TX streams (1x tx_buf copy).
+        def _group_sort_key(kv: tuple[tuple[int, int], list[_WriteRec]]) -> tuple[str, tuple[int, ...], str]:
+            (sp_idx, qi), ws = kv
+            q_str = "" if quant_table[qi] is None else quant_table[qi]
+            relays = tuple(sorted({rr for w in ws if (rr := eff_dst_to_relay.get(w[0])) is not None}))
+            return (q_str, relays, src_param_table[sp_idx])
+
+        ordered_groups = sorted(by_src_param.items(), key=_group_sort_key)
 
         for (src_p_idx, q_idx), group_writes in ordered_groups:
             source_param = src_param_table[src_p_idx]
@@ -1523,6 +1660,7 @@ def pack_source_slots(
                 aligned_h2d = _align_up(cur_h2d_used, block_align)
                 sim_peer_rx: dict[int, int] = {}
                 sim_peer_align: dict[int, int] = {}
+                block_items_by_relay: dict[int, list[tuple[int, int, int, int, int, int, int]]] = defaultdict(list)
                 block_seen: set[tuple[int, str, int, int, int, int, int]] = set()
                 for w in block_ws:
                     relay_r = eff_dst_to_relay.get(w[0])
@@ -1532,17 +1670,27 @@ def pack_source_slots(
                         if rkey not in cur_relay_dedup[relay_r] and full_k not in block_seen:
                             block_seen.add(full_k)
                             w_itemsize = w[8]
+                            nbytes = w[4] * w[5]
                             base_rx = sim_peer_rx.get(relay_r, cur_peer_rx_used.get(relay_r, 0))
-                            sim_peer_rx[relay_r] = _align_up(base_rx, w_itemsize) + w[4] * w[5]
+                            rx_rel_off = _align_up(base_rx, w_itemsize)
+                            sim_peer_rx[relay_r] = rx_rel_off + nbytes
                             base_align = sim_peer_align.get(relay_r, cur_peer_align.get(relay_r, 1))
                             sim_peer_align[relay_r] = math.lcm(base_align, w_itemsize)
+                            block_items_by_relay[relay_r].append(
+                                (rx_rel_off, aligned_h2d + (w[2] - block_lo), w[4], w[5], w[6], w_itemsize, nbytes)
+                            )
 
                 lane_overflow = any(end > peer_rx_lane[rr][1] for rr, end in sim_peer_rx.items())
                 tx_overflow = False
                 if sim_peer_rx and not lane_overflow:
                     trial_rx = {**cur_peer_rx_used, **sim_peer_rx}
                     trial_align = {**cur_peer_align, **sim_peer_align}
-                    tx_overflow = _aligned_tx_total(trial_rx, trial_align, peer_rank_pos) > slot_bytes
+                    tx_overflow = (
+                        _dedup_aligned_tx_bytes(
+                            cur_relay_sig, trial_rx, trial_align, block_items_by_relay, peer_rank_pos
+                        )
+                        > slot_bytes
+                    )
                 if (cur_local or cur_remote_packs_by_relay) and (
                     cur_quant != quant_mode or aligned_h2d + block_bytes > slot_bytes or tx_overflow or lane_overflow
                 ):
@@ -1553,6 +1701,7 @@ def pack_source_slots(
                 buf_off = aligned_h2d
                 cur_chunks.append((source_param, block_lo, buf_off, block_bytes))
                 cur_h2d_used = buf_off + block_bytes
+                added_actual_by_relay: dict[int, list[tuple[int, int, int, int, int, int, int]]] = defaultdict(list)
 
                 for (
                     dst_rank,
@@ -1589,14 +1738,22 @@ def pack_source_slots(
                             rx_rel_off = _align_up(cur_peer_rx_used.get(relay_r, 0), itemsize)
                             cur_relay_dedup[relay_r][dedup_k] = rx_rel_off
                             nbytes = rows * row_bytes
-                            cur_remote_packs_by_relay[relay_r].append(
-                                (rx_rel_off, rel_src_off, rows, row_bytes, src_stride, itemsize, nbytes)
-                            )
+                            item_tup = (rx_rel_off, rel_src_off, rows, row_bytes, src_stride, itemsize, nbytes)
+                            cur_remote_packs_by_relay[relay_r].append(item_tup)
+                            added_actual_by_relay[relay_r].append(item_tup)
                             cur_peer_rx_used[relay_r] = rx_rel_off + nbytes
                             cur_peer_align[relay_r] = math.lcm(cur_peer_align.get(relay_r, 1), itemsize)
                         cur_remote_scatters_by_relay[relay_r][dst_rank].append(
                             (dst_param, rx_rel_off, dst_off, rows, row_bytes, dst_stride, itemsize)
                         )
+
+                for rr, items_added in added_actual_by_relay.items():
+                    nsig_key = (cur_relay_sig.get(rr, 0), tuple(items_added))
+                    sid = slot_sig_table.get(nsig_key)
+                    if sid is None:
+                        sid = len(slot_sig_table) + 1
+                        slot_sig_table[nsig_key] = sid
+                    cur_relay_sig[rr] = sid
 
         flush_slot()
 

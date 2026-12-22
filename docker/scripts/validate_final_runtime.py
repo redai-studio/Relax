@@ -1,6 +1,5 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""Validate the final image after every install, including the NCCL
-override."""
+"""Validate the final image after all dependency installs."""
 
 import argparse
 import hashlib
@@ -41,10 +40,7 @@ def main() -> None:
         raise ValueError(f"HybridEP revision mismatch: {hybrid}")
     expected["relax-hybrid-ep"] = hybrid
     check = subprocess.run([sys.executable, "-m", "pip", "check"], capture_output=True, text=True)
-    if args.profile == "cu13":
-        validate_pip_check(check)
-    elif check.returncode:
-        raise ValueError(check.stdout + check.stderr)
+    validate_pip_check(check)
     if args.profile == "cu12":
         from packaging.version import Version
 

@@ -5,13 +5,23 @@
 
 from __future__ import annotations
 
+import torch
 from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
 from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
 from megatron.bridge.models.conversion.param_mapping import AutoMapping, GatedMLPMapping, ReplicatedMapping
-from megatron.bridge.models.mimo_v2_flash.mimo_v2_flash_bridge import MiMoV2FlashBridge
+from megatron.bridge.models.mimo_v2_flash.mimo_v2_flash_bridge import MiMoV2FlashBridge, MiMoV2FlashQKVMapping
 from megatron.core.models.gpt.gpt_model import GPTModel
 
 from .provider import MiMoV2ModelProvider
+
+
+class MiMoV2QKVMapping(MiMoV2FlashQKVMapping):
+    def _get_config(self, module: torch.nn.Module) -> MiMoV2ModelProvider:
+        config = super()._get_config(module)
+        # During a rollout push a PP rank can convert a remote layer using
+        # another decoder layer's config. Use the resolved global HF name.
+        layer = int(self.hf_param["q"].split(".")[2])
+        return config.get_config_for_layer(layer + 1)
 
 
 @MegatronModelBridge.register_bridge(
@@ -81,7 +91,9 @@ class MiMoV2Bridge(MegatronModelBridge):
     def mapping_registry(self) -> MegatronMappingRegistry:
         # This provider disables MTP. Reuse the upstream backbone mappings only.
         backbone = [
-            mapping
+            MiMoV2QKVMapping(mapping.megatron_param, **mapping.hf_param)
+            if isinstance(mapping, MiMoV2FlashQKVMapping)
+            else mapping
             for mapping in MiMoV2FlashBridge().mapping_registry()
             if not mapping.megatron_param.startswith("mtp.")
         ]
