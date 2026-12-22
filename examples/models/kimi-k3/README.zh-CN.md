@@ -27,7 +27,7 @@ TRAIN_FILE=train.parquet NUM_ROLLOUT=1000 LR_DECAY_STEPS=1000 EXP_NAME=k31-lora 
 TRAIN_FILE=train.absolute-images.jsonl GLOBAL_BATCH_SIZE=128 MAX_TOKENS_PER_GPU=16384 NUM_ROLLOUT=241 LR_DECAY_STEPS=241 EXP_NAME=k31-aim bash scripts/entrypoint/ray-job.sh examples/models/kimi-k3/scripts/run-kimi-k3.1-pro-sft.sh
 ```
 
-DSA 复用及融合为显式实验开关：`RELAX_KIMI_K31_DSA_SELECTION_REUSE=1`、`RELAX_KIMI_K31_DSA_FUSED_INDEXER=1`，默认关闭。完整训练严格数值一致性尚未验收。模型权重单独保存（`SAVE_OPTIMIZER=0`）不能精确恢复 Adam 状态。
+全参 SFT 默认使用分块 GPU-AdamW 优化器卸载（`OPTIMIZER_OFFLOAD_MODE=chunked`、比例 `0.7`、`--store-param-remainders`），如需切回 CPU 优化器卸载（LoRA 默认）可设置 `OPTIMIZER_OFFLOAD_MODE=cpu`。`run-kimi-k3.1-pro-sft.sh` 默认开启 DSA 复用及融合索引器（`RELAX_KIMI_K31_DSA_SELECTION_REUSE=1`、`RELAX_KIMI_K31_DSA_FUSED_INDEXER=1`），如需严格基线对照可显式置 `0`。模型权重单独保存（`SAVE_OPTIMIZER=0`）不能精确恢复 Adam 状态。
 
 ## 概述
 

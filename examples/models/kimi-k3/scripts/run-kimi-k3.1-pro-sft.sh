@@ -135,6 +135,32 @@ if [ "${FREEZE_VISION_PROJECTION:-${RAW_TEXT}}" = 1 ]; then
     VISION_ARGS+=(--freeze-vision-projection)
 fi
 
+# Optimizer offload: full SFT defaults to chunked GPU-AdamW offload with bit-exact
+# FP32 param remainders to avoid host-RAM OOM on 2.8 TiB nodes; LoRA keeps CPU offload.
+OPTIMIZER_OFFLOAD_MODE="${OPTIMIZER_OFFLOAD_MODE:-$([ "${KIMI_LORA:-0}" = 1 ] && echo cpu || echo chunked)}"
+if [ "${OPTIMIZER_OFFLOAD_MODE}" = "chunked" ]; then
+    OFFLOAD_ARGS=(
+        --chunked-optimizer-state-offload
+        --optimizer-state-offload-fraction "${OPTIMIZER_STATE_OFFLOAD_FRACTION:-${OPTIMIZER_OFFLOAD_FRACTION:-0.7}}"
+        --optimizer-state-offload-chunk-size-mb "${OPTIMIZER_STATE_OFFLOAD_CHUNK_SIZE_MB:-2048}"
+        --use-precision-aware-optimizer
+        --store-param-remainders
+        --main-grads-dtype "${MAIN_GRADS_DTYPE:-bf16}"
+        --empty-unused-memory-level "${EMPTY_UNUSED_MEMORY_LEVEL:-1}"
+    )
+elif [ "${OPTIMIZER_OFFLOAD_MODE}" = "cpu" ]; then
+    OFFLOAD_ARGS=(
+        --optimizer-cpu-offload
+        --overlap-cpu-optimizer-d2h-h2d
+        --use-precision-aware-optimizer
+        --main-grads-dtype "${MAIN_GRADS_DTYPE:-bf16}"
+        --optimizer-offload-fraction "${OPTIMIZER_OFFLOAD_FRACTION:-0.8}"
+    )
+else
+    echo "Unsupported OPTIMIZER_OFFLOAD_MODE=${OPTIMIZER_OFFLOAD_MODE} (expected chunked or cpu)" >&2
+    exit 1
+fi
+
 PERF_ARGS=(
     --tensor-model-parallel-size "${TP_SIZE:-4}"
     --sequence-parallel
@@ -156,11 +182,7 @@ PERF_ARGS=(
     --recompute-method uniform
     --recompute-num-layers 1
 
-    --optimizer-cpu-offload
-    --overlap-cpu-optimizer-d2h-h2d
-    --use-precision-aware-optimizer
-    --main-grads-dtype "${MAIN_GRADS_DTYPE:-bf16}"
-    --optimizer-offload-fraction "${OPTIMIZER_OFFLOAD_FRACTION:-0.8}"
+    "${OFFLOAD_ARGS[@]}"
 
     --disable-weights-backuper
     --cross-entropy-loss-fusion
@@ -210,8 +232,10 @@ import json, os
 values = {
     "FLA_TILELANG": "0", "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
     "RELAX_KIMI_K31_EXPANDED_DSA_BACKEND": "core", "MEGATRON_SYNC_SAVE_BOUNDED_STAGING": "1",
+    "MEGATRON_SYNC_SAVE_STAGE_BYTES": "1073741824",
+    "RELAX_PIN_HOST_MEMORY": "0", "TORCHINDUCTOR_COMPILE_THREADS": "1",
     "RELAX_KIMI_K3_FUSED_SITU": "1", "RELAX_KIMI_K3_FUSED_ATTN_RES": "1",
-    "RELAX_KIMI_K31_DSA_SELECTION_REUSE": "0", "RELAX_KIMI_K31_DSA_FUSED_INDEXER": "0",
+    "RELAX_KIMI_K31_DSA_SELECTION_REUSE": "1", "RELAX_KIMI_K31_DSA_FUSED_INDEXER": "1",
     "RELAX_KIMI_K31_DSA_QUERY_CHUNK_SIZE": "8192", "RELAX_KIMI_K3_EXPERT_SPLIT": "1",
 }
 values = {key: os.environ.get(key, default) for key, default in values.items()}

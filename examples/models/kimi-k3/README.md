@@ -27,7 +27,7 @@ TRAIN_FILE=train.parquet NUM_ROLLOUT=1000 LR_DECAY_STEPS=1000 EXP_NAME=k31-lora 
 TRAIN_FILE=train.absolute-images.jsonl GLOBAL_BATCH_SIZE=128 MAX_TOKENS_PER_GPU=16384 NUM_ROLLOUT=241 LR_DECAY_STEPS=241 EXP_NAME=k31-aim bash scripts/entrypoint/ray-job.sh examples/models/kimi-k3/scripts/run-kimi-k3.1-pro-sft.sh
 ```
 
-DSA selection reuse and fused indexer are opt-in experiments: `RELAX_KIMI_K31_DSA_SELECTION_REUSE=1` and `RELAX_KIMI_K31_DSA_FUSED_INDEXER=1`, both off by default. Strict full-training numerical equivalence remains unverified. Model-only checkpoints (`SAVE_OPTIMIZER=0`) cannot restore Adam state exactly.
+Full SFT defaults to chunked GPU-AdamW optimizer offload (`OPTIMIZER_OFFLOAD_MODE=chunked`, fraction `0.7`, `--store-param-remainders`); set `OPTIMIZER_OFFLOAD_MODE=cpu` to use legacy CPU offload (default for LoRA). DSA selection reuse and fused indexer (`RELAX_KIMI_K31_DSA_SELECTION_REUSE=1`, `RELAX_KIMI_K31_DSA_FUSED_INDEXER=1`) are enabled by default in `run-kimi-k3.1-pro-sft.sh`; set either to `0` if strict baseline equivalence is required. Model-only checkpoints (`SAVE_OPTIMIZER=0`) cannot restore Adam state exactly.
 
 ## Overview
 
