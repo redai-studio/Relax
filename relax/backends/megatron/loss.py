@@ -45,6 +45,7 @@ from relax.utils.training.ppo_utils import (
     compute_approx_kl,
     compute_gspo_kl,
     compute_opsm_mask,
+    vanilla_tis_function,
 )
 from relax.utils.training.preference_utils import (
     build_preference_pair_indices,
@@ -1110,37 +1111,6 @@ def _compute_advantages_and_returns(
     rollout_data["advantages"] = advantages
     rollout_data["returns"] = returns
     return padded_total_lengths
-
-
-def vanilla_tis_function(
-    args,
-    *,
-    pg_loss: torch.Tensor,
-    train_log_probs: list[torch.Tensor],
-    rollout_log_probs: list[torch.Tensor],
-    loss_masks: list[torch.Tensor],
-    **kwargs: Any,
-) -> tuple[torch.Tensor, list[torch.Tensor], dict[str, torch.Tensor]]:
-    rollout_log_probs = torch.cat(rollout_log_probs, dim=0)
-    old_log_probs = torch.cat(train_log_probs, dim=0)
-
-    log_ratio = old_log_probs - rollout_log_probs
-    tis = torch.exp(log_ratio)
-    tis_abs = (tis - 1).abs()
-    tis_weights = torch.clamp(tis, min=args.tis_clip_low, max=args.tis_clip)
-    tis_clipfrac = (tis_weights != tis).float()
-    # K3 KL ≈ E[exp(log_ratio) - log_ratio - 1]; direct KL = E[log π_rollout - log π_train].
-    mismatch_k3_kl = tis - log_ratio - 1
-    mismatch_kl = -log_ratio
-    metrics = {
-        "tis": tis.clone().detach(),
-        "tis_clipfrac": tis_clipfrac.clone().detach(),
-        "tis_abs": tis_abs.clone().detach(),
-        "mismatch_kl": mismatch_kl.clone().detach(),
-        "mismatch_k3_kl": mismatch_k3_kl.clone().detach(),
-    }
-    pg_loss = pg_loss * tis_weights
-    return pg_loss, loss_masks, metrics
 
 
 def icepop_function(
