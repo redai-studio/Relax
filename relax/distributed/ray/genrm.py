@@ -9,7 +9,6 @@ onload/offload) with GenRM-specific placement and engine wiring.
 
 import copy
 import logging
-import time
 from collections.abc import Callable
 from functools import partial
 from threading import Event, Thread
@@ -399,14 +398,7 @@ class GenRMManager(_GenRMEnginePool):
         self._elastic.execute(request_id, self._bring_up_elastic)
 
     def _bring_up_elastic(self, replica: ElasticReplica, deadline: float) -> None:
-        def poll():
-            if self._elastic.stopping():
-                raise RuntimeError("GenRM scale-out stopped")
-            if self._elastic.needs_cleanup():
-                # A retiring replica may hold the GPUs the candidate needs.
-                self._elastic.retry_cleanup(deadline=min(deadline, time.monotonic() + 15))
-
-        wait = partial(wait_for_replica, poll=poll)
+        wait = partial(wait_for_replica, poll=partial(self._elastic.poll_scale_out, deadline))
         elastic_config = self.args.genrm_elastic_config
         width = elastic_config["num_gpus_per_engine"]
         binding = allocate_replica(

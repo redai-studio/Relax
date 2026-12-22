@@ -346,6 +346,13 @@ def create_genrm_managers(args, pg, runtime_env=None):
     from .multi_instance_orchestrator import start_multi_instance_managers
 
     instance_specs = args._genrm_instances_resolved
+    # Check every route before starting any of the managers.
+    for name, spec in instance_specs.items():
+        if spec.get("elastic_config") is not None:
+            from relax.backends.sglang.sglang_engine import validate_genrm_elastic_topology
+
+            validate_genrm_elastic_topology(args, name, spec["elastic_config"])
+
     if list(instance_specs.keys()) == ["__default__"]:
         instance_args = copy.copy(args)
         instance_args.genrm_elastic_config = instance_specs["__default__"].get("elastic_config")

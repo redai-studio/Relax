@@ -2625,6 +2625,31 @@ def _server_parallel_args(args, gpus_per_engine, overrides, *, genrm=False):
     return parallel
 
 
+def validate_genrm_elastic_topology(args, name: str, config: dict) -> None:
+    """Check the resolved judge topology before acquiring elastic GPUs."""
+    width = config["num_gpus_per_engine"]
+    engine = config["engine_config"]
+    parallel = _server_parallel_args(args, width, engine, genrm=True)
+    # EP and attention DP belong to the judge. Only the remaining dimensions
+    # inherit rollout defaults in _compute_genrm_server_args.
+    inherit = genrm_inherits_rollout_config(engine)
+    attn_cp = engine.get("attn_cp_size", getattr(args, "sglang_attn_cp_size", 1) if inherit else 1)
+    moe_dp = engine.get("moe_dp_size", getattr(args, "sglang_moe_dp_size", 1) if inherit else 1)
+    ep = parallel["ep_size"]
+    for key, size in (("ep_size", ep), ("attn_cp_size", attn_cp), ("moe_dp_size", moe_dp)):
+        if type(size) is not int or size <= 0 or width % size:
+            raise ValueError(f"Elastic GenRM {name}: {key} must be a positive divisor of TP size {width}.")
+    if width % (parallel["attn_dp_size"] * attn_cp):
+        raise ValueError(f"Elastic GenRM {name}: attn_dp_size * attn_cp_size must divide TP size {width}.")
+    if moe_dp > 1:
+        if ep > 1 and ep * moe_dp != width:
+            raise ValueError(
+                f"Elastic GenRM {name}: ep_size * moe_dp_size must equal TP size {width} when both exceed 1."
+            )
+        if attn_cp != moe_dp:
+            raise ValueError(f"Elastic GenRM {name}: moe_dp_size must match attn_cp_size when moe_dp_size exceeds 1.")
+
+
 def _compute_genrm_server_args(
     args,
     rank,

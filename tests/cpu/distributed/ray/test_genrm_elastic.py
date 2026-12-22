@@ -33,16 +33,10 @@ def pool():
 
 @pytest.fixture
 def expanded(pool):
-    backends = {}
-
-    def allocate(replica, deadline):
-        start(replica, deadline)
-        backends[replica.rank] = replica.pool
-
     _, op = pool.reserve("out", 2, 10)
-    pool.execute(op, allocate)
+    pool.execute(op, start)
     assert pool.status("out", op)["status"] == "ACTIVE"
-    return backends[1]
+    return pool._extra[1].pool
 
 
 def admit_extra(pool, rid):
@@ -97,9 +91,11 @@ def test_shrink_timeout_only_restores_healthy_routes(pool, expanded, evicted):
     assert pool.status("in", op)["status"] == "FAILED"
     assert pool.describe()["current_replicas"] == (1 if evicted else 2)
     assert not pool.needs_cleanup()
-    pool.finish("busy")
+    expanded.recover_elastic.return_value = True
+    pool.finish("busy", uncertain=True)
     pool.retry_cleanup()
     assert expanded.retire_elastic.called == evicted
+    assert pool.describe()["current_replicas"] == (1 if evicted else 2)
 
 
 @pytest.mark.parametrize("keep_partial", [False, True])
@@ -145,6 +141,22 @@ def test_cancel_during_startup_blocks_new_scale_until_cleanup(pool):
     pool.retry_cleanup()
     assert pool.status("out", op)["status"] == "CANCELLED"
     assert pool.reserve("out", 2, 10)[1] is not None
+
+
+@pytest.mark.parametrize("before_reserve", [True, False])
+def test_force_shrink_includes_quarantined_replicas(pool, expanded, before_reserve):
+    admit_extra(pool, "lost")
+    admit_extra(pool, "busy")
+    if before_reserve:
+        pool.finish("lost", uncertain=True)
+    _, op = pool.reserve("in", 1, 10, force=True)
+    assert op
+    if not before_reserve:
+        pool.finish("lost", uncertain=True)
+    pool.execute(op, start)
+    assert pool.status("in", op)["removed_engines"] == ["engine_1"]
+    assert pool.finish("busy") and expanded.retire_elastic.call_args.kwargs["force"]
+    assert pool.describe()["draining_replicas"] == 0
 
 
 def test_force_shrink_targets_only_the_selected_replica(pool, expanded):
@@ -279,32 +291,51 @@ def test_shutdown_during_probe_prevents_reopening(pool, expanded):
     assert expanded.retire_elastic.call_args.kwargs["fence"]
 
 
-@pytest.mark.parametrize("phase", ["before_shrink", "noop_shrink", "during_expand", "after_expand"])
-def test_recovery_cannot_exceed_absolute_replica_target(pool, expanded, phase):
+@pytest.mark.parametrize("before_reserve", [True, False])
+def test_recovery_respects_shrink_target(pool, expanded, before_reserve):
     expanded.recover_elastic.return_value = True
     admit_extra(pool, "lost")
-    if phase == "before_shrink":
-        _, shrink = pool.reserve("in", 1, 30)
+    if not before_reserve:
+        _, op = pool.reserve("in", 1, 30)
     pool.finish("lost", uncertain=True)
-    if phase == "noop_shrink":
+    if before_reserve:
         assert pool.reserve("in", 1, 30)[0]["status"] == "NOOP"
-    if phase in {"before_shrink", "noop_shrink"}:
-        if phase == "before_shrink":
-            pool.execute(shrink, start)
-        pool.retry_cleanup()
-        assert pool.describe()["current_replicas"] == 1 and expanded.retire_elastic.called
-        return
-
-    def replace(replica, deadline):
-        if phase == "during_expand":
-            pool.retry_cleanup()
-        start(replica, deadline)
-
-    _, op = pool.reserve("out", 2, 30)
-    pool.execute(op, replace)
+    else:
+        pool.execute(op, start)
     pool.retry_cleanup()
-    assert pool.describe()["current_replicas"] == 2
-    assert pool.status("out", op)["status"] == "ACTIVE"
+    assert pool.describe()["current_replicas"] == 1 and expanded.retire_elastic.called
+
+
+@pytest.mark.parametrize("phase,target", [("before", 2), ("during", 2), ("during", 3), ("last", 3), ("after", 2)])
+def test_recovery_during_expansion_stops_redundant_allocation(pool, expanded, phase, target):
+    expanded.recover_elastic.return_value = True
+    admit_extra(pool, "lost")
+    admit_extra(pool, "busy")
+    pool.finish("lost", uncertain=True)
+    attempted, started = [], []
+    if phase == "before":
+        pool.finish("busy")
+
+    def allocate(replica, deadline):
+        attempted.append(replica.rank)
+        if phase == "during" or (phase == "last" and replica.rank == 3):
+            pool.finish("busy")
+            pool.poll_scale_out(deadline)
+        if replica.rank > 2:
+            raise TimeoutError("no more GPUs")
+        start(replica, deadline)
+        started.append(replica.rank)
+
+    _, op = pool.reserve("out", target, 30)
+    pool.execute(op, allocate)
+    if phase == "after":
+        pool.finish("busy")
+    pool.retry_cleanup()
+    result = pool.status("out", op)
+    assert result["status"] == "ACTIVE" and not result["failed_engines"]
+    assert attempted == {"before": [], "last": [2, 3]}.get(phase, [2])
+    assert started == ([2] if target == 3 or phase == "after" else [])
+    assert pool.describe()["current_replicas"] == target
     assert pool.describe()["draining_replicas"] == 0
 
 
@@ -344,6 +375,25 @@ async def test_genrm_fence_rejects_a_delayed_post_even_after_reopening():
 
 
 @pytest.mark.parametrize(
+    "engine,rollout,error",
+    [
+        ({"ep_size": 4}, {}, "ep_size"),
+        ({"attn_dp_size": 2}, {"sglang_attn_cp_size": 2}, "attn_cp_size"),
+        ({"ep_size": 2, "attn_cp_size": 2}, {"sglang_moe_dp_size": 2}, "moe_dp_size"),
+        ({"moe_dp_size": 4}, {}, "moe_dp_size"),
+    ],
+)
+def test_invalid_elastic_topology_fails_before_manager_creation(engine, rollout, error, monkeypatch):
+    from relax.distributed.ray.placement_group import create_genrm_managers
+
+    config = {"num_gpus_per_engine": 2, "engine_config": engine}
+    args = SimpleNamespace(_genrm_instances_resolved={"__default__": {"elastic_config": config}}, **rollout)
+    monkeypatch.setattr("relax.distributed.ray.placement_group.create_genrm_manager", Mock())
+    with pytest.raises(ValueError, match=error):
+        create_genrm_managers(args, None)
+
+
+@pytest.mark.parametrize(
     ("elastic_config", "expected_width", "expected_memory_fraction"),
     [
         (None, 4, 0.35),
@@ -352,7 +402,7 @@ async def test_genrm_fence_rejects_a_delayed_post_even_after_reopening():
     ids=["inherit-fixed-spec", "elastic-spec"],
 )
 def test_genrm_scale_out_uses_same_width_for_placement_and_engine(
-    monkeypatch, elastic_config, expected_width, expected_memory_fraction
+    monkeypatch, pool, elastic_config, expected_width, expected_memory_fraction
 ):
     from relax.backends.sglang.sglang_engine import _compute_genrm_server_args
     from relax.distributed.ray import genrm as genrm_module
@@ -382,12 +432,12 @@ def test_genrm_scale_out_uses_same_width_for_placement_and_engine(
         seed=42,
     )
     args._genrm_instances_resolved = _resolve_genrm_instances(args)
-    manager_actor = Mock()
-    monkeypatch.setattr(genrm_module, "GenRMManager", manager_actor)
+    monkeypatch.setattr(genrm_module, "GenRMManager", Mock())
     create_genrm_managers(args, "fixed-pg")
     manager = object.__new__(GenRMManager.__ray_metadata__.modified_class)
-    manager.args = manager_actor.options.return_value.remote.call_args.args[0]
+    manager.args = genrm_module.GenRMManager.options.return_value.remote.call_args.args[0]
     manager.port_window_index = 0
+    manager._elastic = pool
 
     # The new PG occupies different GPUs from the fixed engine.
     allocate = Mock(return_value=("extra-pg", list(range(expected_width)), list(range(4, 4 + expected_width))))
