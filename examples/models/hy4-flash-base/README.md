@@ -46,7 +46,7 @@ bash scripts/entrypoint/ray-job.sh "$SCRIPT" relax
 
 默认 1 个 epoch、全局批量 32、上下文 32768、每 100 步做验证、每 200 步及最后一步保存分布式断点。超长轨迹整条跳过，不截断图片。务必记录最终的样本覆盖率和训练步数。此路径会产生较大的含优化器断点，启动前检查存储空间。训练内 loss 和 PPL 不能替代生成评测。
 
-按下节导出最后一步后，使用支持 HY4 的处理器和推理服务，参照 [V\*Bench 评测说明](../../opensearch_vl/evaluation.md) 设置数据目录、去重索引、模型来源、服务和客户端共用模板。官方处理器参考 [Transformers PR 50903](https://github.com/huggingface/transformers/pull/50903)，在隔离的评测环境中安装。服务和评测端都使用 `preserve_history_template` 启用角色分隔符，保持原生工具输出。先将 `HF_CHECKPOINT` 指向原始基座并运行 `bash "$SCRIPT" benchmark vstar base`，再切换到本次导出权重及其来源记录并运行 `bash "$SCRIPT" benchmark vstar relax`。最后执行 `bash "$SCRIPT" compare`，只接收同协议两组各 191 题的完整结果。每图预算包含合并网格的行末标记。
+按 [OpenSearch-VL 的 HY4 示例](../../opensearch_vl/README.md#hy4-flash-base) 导出最后一步，导出时传入 `--native-template` 保留基座原生模板。使用支持 HY4 的处理器和推理服务，参照 [V\*Bench 评测说明](../../opensearch_vl/evaluation.md) 设置数据目录、去重索引、模型来源、服务和客户端共用模板。官方处理器参考 [Transformers PR 50903](https://github.com/huggingface/transformers/pull/50903)，在隔离的评测环境中安装。服务使用基座原生模板，评测端的 `preserve_history_template` 将 `no_user_assistant_token` 设为 `true`，关闭额外的用户与助手角色分隔符。先将 `HF_CHECKPOINT` 指向原始基座并运行 `bash "$SCRIPT" benchmark vstar base`，再切换到本次导出权重及其来源记录并运行 `bash "$SCRIPT" benchmark vstar relax`。最后执行 `bash "$SCRIPT" compare`，只接收同协议两组各 191 题的完整结果。每图预算包含合并网格的行末标记。
 
 ## 256K 图文 packing 性能验证
 
@@ -62,9 +62,9 @@ bash scripts/entrypoint/ray-job.sh scripts/training/sft/run-hy4-multimodal-256k-
 
 脚本先从 HF 基座跑 1 步，按层汇总各专家的路由次数。校准成功后从原始基座重新开始，按 LPT 分配专家，同时重排门控权重、校正偏置和两组专家权重。统计文件保存在 `$SAVE_DIR/$EXP_NAME-calibration/loads.json`。同一基座和相近数据分布可在命令末尾加 `--expert-loads /path/to/loads.json` 跳过校准。专家重排可能改变并列分数的选取和浮点归约顺序。
 
-每张图最多 256 个合并网格 token，另计行末标记。CP16 下，如果一个包少于 16 篇文档，或有文档对齐后超过 17408 个位置，各卡按前后对称的片段切分每篇文档，保留文档内的位置、图像边界和 Engram 历史。其他包继续按整篇文档做长度均衡。任一卡的本地总长度超过 17408 时，整个包的专家通信回退到 NCCL。
+每张图最多 256 个合并网格 token，另计行末标记。CP16 下，如果一个包少于 16 篇文档，或有文档对齐后超过 17408 个位置，各卡按前后对称的片段切分每篇文档，保留文档内的位置、图像边界和 Engram 历史。其他包继续按整篇文档做长度均衡。任一卡的本地总长度超过 17408，或 EP 组跨越多个 CP 组时，同一 EP 组的专家通信统一回退到 NCCL。
 
-校准后的性能脚本默认运行 7 步，前 2 步预热。长轨迹可直接使用下方命令，跳过专家校准和重排。示例用 192 条多图轨迹跑 12 步，GBS 为 16，平均长度 131072，最长 262144。换数据后按实际长度、可用显存和每步微批数调整批量。
+校准后的性能脚本默认运行 7 步，前 2 步预热。长轨迹可直接使用下方命令，跳过专家校准和重排。换数据后按实际长度、可用显存和每步微批数调整批量。
 
 ```bash
 EXP_NAME=hy4-long-256k SEQ_LENGTH=262144 GLOBAL_BATCH_SIZE=16 NUM_ROLLOUT=12 \
@@ -86,7 +86,7 @@ RELAX_RUN_BLACKWELL_GPU_TESTS=1 python -m pytest -q tests/gpux4/models/test_hy4_
 
 ## 断点与导出
 
-冻结压缩索引和 Engram 大表，训练 Engram 投影、归一化及其他语言参数。四个表按所属流水段的数据并行组分行加载。断点只记录原始基座身份和模型训练状态，恢复时需保留原始基座。新版记录校验冻结分片大小和 safetensors 文件头，无法检测仅修改张量数据的情况。旧版记录还需保留文件修改时间。以相同的 `SAVE_DIR`、`EXP_NAME` 和模型继续训练。显式使用新实验名可避免意外恢复旧断点。
+冻结压缩索引和 Engram 大表，训练 Engram 投影、归一化及其他语言参数。四个表在常规训练中按所属流水段的数据并行组分行加载，packed 配方按 EP 组分行加载。EP 组完全位于一个 CP 组内时，packed 训练根据各卡的文档长度和哈希头范围预先计算 Engram 通信量。普通 NCCL 可变长度路由仍需在主机读取收发计数。断点只记录原始基座身份和模型训练状态，恢复时需保留原始基座。新版记录校验图像预处理配置（如有）、冻结分片大小和 safetensors 文件头，无法检测仅修改张量数据的情况。旧记录不含图像预处理指纹，恢复时需自行核对该文件。无版本号的记录还需保留分片修改时间。以相同的 `SAVE_DIR`、`EXP_NAME` 和模型继续训练。显式使用新实验名可避免意外恢复旧断点。
 
 离线导出指定迭代的 torch_dist 目录，输出目录必须不存在。保留原始视觉权重、词表映射和冻结大表，逐分片重建语言权重。需为完整 HF 副本预留磁盘空间。
 

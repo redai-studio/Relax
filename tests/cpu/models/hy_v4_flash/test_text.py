@@ -171,6 +171,13 @@ def _distributed(rank: int, init: str) -> None:
         streams = torch.randn(rank + 3, 4, 8)
         pos = torch.arange(len(streams))
         torch.testing.assert_close(owner(streams, pos + 1, pos), full(streams, pos + 1, pos))
+        # Head [12, 23) straddles row 18. Exercise both owners and unequal CP lengths.
+        rows = torch.tensor([[1, 6, 12, 23], [4, 9, 22, 35], [0, 5, 18, 24]])[: rank + 2]
+        torch.testing.assert_close(owner._packed_lookup(rows, [2, 3]), table[rows], rtol=0, atol=0)
+        replay = {"owner_tokens": [3, 4]}
+        expected = full(streams, pos + 1, pos)
+        for _ in range(2):
+            torch.testing.assert_close(owner(streams, pos + 1, pos, replay), expected)
         _check_split_document(rank)
     finally:
         dist.destroy_process_group()
@@ -509,3 +516,47 @@ def test_route_profile_counts_physical_assignments_and_rejects_missing_peer(tmp_
     write_counts(str(tmp_path), {str(i): ids for i in range(1, 21)}, cp, 512)
     with pytest.raises(ValueError, match="disagree"):
         aggregate(tmp_path)
+
+
+def test_route_profile_uses_configured_sequence_length(tmp_path):
+    import json
+
+    from relax.models.hy_v4_flash.route_profile import aggregate
+
+    counts = [262176 * 16] + [0] * 511
+    for first, stop in [(1, 21), (21, 42)]:
+        (tmp_path / f"stage-{first}.jsonl").write_text(json.dumps({str(i): counts for i in range(first, stop)}))
+    assert aggregate(tmp_path, 1048576)["1"] == counts
+    with pytest.raises(ValueError, match="pack size"):
+        aggregate(tmp_path)
+
+
+def test_vision_processor_identity_and_legacy_records(tmp_path):
+    import json
+
+    from relax.models.hy_v4_flash.assets import RECORD, check_base
+
+    base, ckpt = tmp_path / "base", tmp_path / "iteration"
+    base.mkdir()
+    ckpt.mkdir()
+    for name in ("config.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
+        (base / name).write_text("{}")
+    (base / "model.safetensors.index.json").write_text('{"weight_map": {}}')
+    processor = base / "preprocessor_config.json"
+    processor.write_text('{"patch_size":16}')
+    check_base(ckpt, base, record=True)
+    check_base(ckpt, base)
+    processor.write_text('{"patch_size":32}')
+    with pytest.raises(ValueError, match="differs"):
+        check_base(ckpt, base)
+    processor.unlink()
+    with pytest.raises(ValueError, match="differs"):
+        check_base(ckpt, base)
+    record = ckpt / RECORD
+    legacy = json.loads(record.read_text())
+    legacy.pop(processor.name)
+    legacy["schema"] = "safetensors-header-v2"
+    record.write_text(json.dumps(legacy))
+    processor.write_text("{}")
+    check_base(ckpt, base)
+    assert json.loads(record.read_text()) == legacy

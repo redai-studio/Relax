@@ -281,13 +281,15 @@ def test_hy4_shared_template_and_image_budget(benchmark, monkeypatch):
 
     processor = type("HYV4FlashProcessor", (), {})()
     processor.tokenizer = SimpleNamespace()
-    processor.chat_template = "{% set no_user_assistant_token = true %}"
-    assert not benchmark.inference_chat_kwargs(processor)
-    patched = benchmark.preserve_history_template(processor)
-    assert patched == processor.tokenizer.chat_template == benchmark.preserve_history_template(processor)
-    assert "no_user_assistant_token = true" in patched
-    processor.chat_template = "{% set no_user_assistant_token = false %}"
-    assert benchmark.preserve_history_template(processor) == patched
+    body = "{% for msg in messages %}{{ msg.content }}{% endfor %}"
+    expected = "{% set no_user_assistant_token = true %}" + body
+    for value in ("false", "true"):
+        processor.chat_template = "{% set no_user_assistant_token = " + value + " %}" + body
+        processor.tokenizer.chat_template = None
+        assert not benchmark.inference_chat_kwargs(processor)
+        assert benchmark.preserve_history_template(processor) == expected
+        assert processor.chat_template == processor.tokenizer.chat_template == expected
+        assert benchmark.preserve_history_template(processor) == expected
     monkeypatch.syspath_prepend(str(TOOLS))
     from vstar_benchmark import display_image
 

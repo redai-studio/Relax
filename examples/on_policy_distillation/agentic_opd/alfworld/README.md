@@ -19,7 +19,7 @@ conda activate relax-opd-alfworld
 pip3 install gymnasium==0.29.1
 pip3 install stable-baselines3==2.6.0
 pip3 install alfworld
-pip3 install pyarrow pyyaml openai httpx   
+pip3 install pyarrow pyyaml openai httpx
 ```
 
 ## 2. 下载 & 准备数据
@@ -47,7 +47,7 @@ python examples/on_policy_distillation/agentic_opd/alfworld/prepare_data.py \
 
 ```bash
 # 模型放在 $EXP_DIR/Qwen3.5-35B-A3B/；数据 & 语料默认在本地 /root 下。
-conda deactivate 
+conda deactivate
 hf download Qwen/Qwen3.5-35B-A3B --local-dir ${EXP_DIR}/Qwen3.5-35B-A3B
 EXP_DIR=/path/to/your/exp_dir bash examples/on_policy_distillation/agentic_opd/alfworld/run-alfworld-grpo-qwen35-35B-A3B-8xgpu.sh
 ```
@@ -55,7 +55,7 @@ EXP_DIR=/path/to/your/exp_dir bash examples/on_policy_distillation/agentic_opd/a
 ## 4. opd
 
 ```bash
-conda deactivate 
+conda deactivate
 hf download Qwen/Qwen3.5-35B-A3B --local-dir ${EXP_DIR}/Qwen3.5-35B-A3B
 EXP_DIR=/path/to/your/exp_dir bash examples/on_policy_distillation/agentic_opd/alfworld/run-alfworld-opd-qwen35-35B-A3B-8xgpu-sampled-kl.sh
 ```

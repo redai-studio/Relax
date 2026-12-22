@@ -19,7 +19,26 @@ def _worker(rank: int, path: str) -> None:
     try:
         from megatron.core.transformer.moe.fused_a2a import get_elastic_buffer
 
-        from relax.models.hy_v4_flash.routing import Experts
+        from relax.models.hy_v4_flash.routing import Engram, Experts
+
+        # Four unequal inputs, with three heads straddling owner boundaries
+        # and a short final shard. The table has an exact reference per rank.
+        cfg = SimpleNamespace(
+            engram_layer_head_vocab_sizes={"2": [[5, 7], [11, 14]]},
+            engram_n_embed_per_ngram=8,
+            engram_n_head_per_ngram=2,
+            engram_pad_id=0,
+            engram_seed=0,
+            engram_max_ngram_size=3,
+            hidden_size=8,
+            hc_mult=4,
+        )
+        owner = Engram(cfg, 2, dist.group.WORLD)
+        table = torch.arange(37 * 4, device="cuda", dtype=torch.bfloat16).view(37, 4)
+        owner.bind(torch.arange(21, device="cuda"), table.chunk(4)[rank])
+        rows = torch.tensor([[0, 5, 12, 23], [4, 11, 22, 36], [1, 10, 20, 30], [2, 9, 19, 29]], device="cuda")
+        rows = rows[: rank + 1]
+        torch.testing.assert_close(owner._packed_lookup(rows, [1, 2, 3, 4]), table[rows], rtol=0, atol=0)
 
         torch.manual_seed(31 + rank)
         cfg = SimpleNamespace(

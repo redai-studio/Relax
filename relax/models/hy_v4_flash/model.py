@@ -283,7 +283,7 @@ class Stage(nn.Module):
         split = restore is not None and restore.bins is None
         history = None
         if split:
-            from .sequence_cp import local_rows
+            from .sequence_cp import local_image_features, local_rows
 
             cp = restore.cp
             rows = local_rows(lengths, cp, ids.device)
@@ -294,9 +294,9 @@ class Stage(nn.Module):
             if coordinates is not None:
                 coordinates = coordinates[rows]
                 if indices is not None and image_features is not None:
-                    offsets = torch.searchsorted(indices, rows)
-                    indices = torch.where(ids == image_id)[0]
-                    image_features = image_features[offsets[indices]]
+                    if len(image_features) != len(indices):
+                        raise ValueError("Misaligned HY4 image features")
+                    indices, image_features = local_image_features(lengths, image_layout, cp, image_features)
             lengths = tuple(n // cp.size() for n in lengths)
         if hasattr(self.model, "embed_tokens"):
             embedded = self.model.embed_tokens(ids)
@@ -315,11 +315,13 @@ class Stage(nn.Module):
         elif self.dispatch_sms is not None and x.is_cuda and restore is not None:
             cu = torch.tensor(list(accumulate(lengths, initial=0)), dtype=torch.int32, device=x.device)
             packing = pos, cu, max(lengths)
-        buffer = None
+        buffer = owner_tokens = None
         if packing is not None and recompute and self.training:
             # Decide on *all* CP lengths before switching collectives. In
             # particular, a single oversized rank must fall back with its peers.
-            if x.is_cuda and self.dispatch_sms is not None and restore.max_tokens <= PACKED_TOKEN_LIMIT:
+            if x.is_cuda and self.dispatch_sms is not None:
+                owner_tokens = restore.owner_tokens(self.ep)
+            if owner_tokens is not None and restore.max_tokens <= PACKED_TOKEN_LIMIT:
                 from megatron.core.transformer.moe.fused_a2a import get_elastic_buffer
 
                 sms = self.dispatch_sms
@@ -335,6 +337,8 @@ class Stage(nn.Module):
                 # Reentrant checkpointing keeps the first pass free of autograd
                 # hooks. It requires a differentiable input and backward().
                 replay = {} if packing is not None and x.requires_grad else None
+                if owner_tokens is not None and replay is not None and hasattr(layer, "engram_layer"):
+                    replay["owner_tokens"] = owner_tokens
                 if buffer is not None and replay is not None:
                     replay["ep_buffer"] = buffer
                     replay["cache_dispatch"] = not profile

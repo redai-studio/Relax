@@ -56,7 +56,14 @@ def check_base(directory: Path, base: Path, *, record: bool = False) -> None:
     }
     identity["frozen_shards"] = hashlib.sha256(json.dumps(stats).encode()).hexdigest()
     if not legacy:
-        identity["schema"] = "safetensors-header-v2"
+        # Older records predate the vision processor fingerprint.
+        if saved is not None and saved.get("schema") == "safetensors-header-v2":
+            identity["schema"] = "safetensors-header-v2"
+        else:
+            identity["schema"] = "safetensors-header-v3"
+            processor = base / "preprocessor_config.json"
+            if processor.is_file():
+                identity[processor.name] = hashlib.sha256(processor.read_bytes()).hexdigest()
     if saved is not None:
         if saved != identity:
             raise ValueError("Frozen Hy4 base differs from the training checkpoint")

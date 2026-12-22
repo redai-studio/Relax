@@ -24,6 +24,7 @@ from relax.distributed.ray.rollout import _log_rollout_data
 from relax.distributed.replay_manager import references_enabled, replay_data_manager, rollout_kinds
 from relax.distributed.replay_manager.backend.sglang import (
     discard_failed_generation,
+    generation_retry_payload,
     post_generation_request,
     track_custom_replay_outputs,
 )
@@ -63,10 +64,13 @@ from relax.utils.data.processor_pool import ProcessorPool, prepare_mm_inputs_for
 from relax.utils.genrm_metrics import GenRMMetrics, collect_genrm_metrics
 from relax.utils.http_utils import (
     get_router_worker_urls,
+    is_abort_acknowledged,
     is_expected_sglang_499,
     is_router_no_available_workers,
+    is_router_upstream_failure,
     post,
     router_routing_policies,
+    router_uses_pd_disaggregation,
 )
 from relax.utils.logging_utils import get_logger
 from relax.utils.misc import SingletonMeta, load_function
@@ -382,42 +386,106 @@ def _decode_rollout_indexer_topk(meta_info: dict[str, Any], num_rows: int) -> np
     return values.reshape(num_rows, values.size // num_rows)
 
 
+async def _abort_for_resample(args: Namespace, url: str, rid: str) -> None:
+    # Use a separate control connection even when all generation slots are busy.
+    async with httpx.AsyncClient(trust_env=False) as client:
+        workers = await get_router_worker_urls(url.removesuffix("/generate"), client=client)
+        if not workers:
+            raise RuntimeError(f"No SGLang workers to confirm abort for {rid}")
+        # Resolving a shared admin key may block on ray.get or file I/O.
+        headers = await asyncio.to_thread(get_engine_admin_headers, args)
+        replies = await asyncio.gather(
+            *(
+                post(f"{worker}/abort_request", {"rid": rid}, headers=headers, client=client, max_retries=1)
+                for worker in workers
+            ),
+            return_exceptions=True,
+        )
+        for worker, reply in zip(workers, replies, strict=True):
+            if isinstance(reply, BaseException):
+                raise reply
+            if not is_abort_acknowledged(reply):
+                raise RuntimeError(f"SGLang worker {worker} did not acknowledge the abort for {rid}")
+
+
 async def _post_generation(
     args: Namespace, state: "GenerateState", url: str, payload: dict, headers: dict | None, evaluation: bool
 ) -> Any:
-    # The router matches native 499 aborts against the request ID. Replay owns its own attempt IDs.
     if "rid" not in payload:
         payload = {**payload, "rid": uuid.uuid4().hex}
     headers = tracing.inject_context(headers)
     router_recovery_enabled = not evaluation and args.fully_async
-    for attempt in range(2):
-        if attempt and state.abort_event.is_set():
+    max_resamples = getattr(args, "rollout_max_resamples", 1)
+    resamples = 0
+    waited_for_workers = False
+    abort_event = getattr(state, "abort_event", None)
+    cancelling = getattr(asyncio.current_task(), "cancelling", None)
+
+    def check_cancelled() -> None:
+        if cancelling is not None and cancelling():
+            raise asyncio.CancelledError
+        if not evaluation and abort_event is not None and abort_event.is_set():
             raise GenerationAborted
+
+    async def send(url, payload, **kwargs):
+        # Opening a Replay attempt may have yielded to a weight sync.
+        if resamples or waited_for_workers:
+            check_cancelled()
+        return await post(url, payload, **kwargs)
+
+    while True:
         try:
             return await post_generation_request(
                 replay_data_manager,
-                post,
+                send,
                 url,
                 payload,
                 headers=headers,
                 fail_fast_no_workers=router_recovery_enabled,
-                retry_after_no_workers=bool(attempt),
             )
         except httpx.HTTPStatusError as error:
             if not evaluation and is_expected_sglang_499(error):
                 raise GenerationAborted from error
-            if not router_recovery_enabled or not is_router_no_available_workers(error):
+            if is_router_upstream_failure(error):
+                rid = payload["rid"]
+                if (
+                    resamples >= max_resamples
+                    or not rid
+                    or router_uses_pd_disaggregation(args)
+                    or getattr(error, "__notes__", ())
+                ):
+                    # A failed Replay close leaves a note on the original HTTP error.
+                    raise
+                check_cancelled()
+                try:
+                    await asyncio.wait_for(_abort_for_resample(args, url, rid), timeout=10.0)
+                except Exception as cleanup:
+                    if hasattr(error, "add_note"):
+                        error.add_note(f"Cannot confirm SGLang abort for {rid}: {cleanup!r}")
+                    raise error from cleanup
+                check_cancelled()
+                payload = generation_retry_payload(payload, after_no_workers=False)
+                resamples += 1
+                logger.warning(
+                    "SGLang upstream send failed, resampling %d/%d after abort: %s -> %s",
+                    resamples,
+                    max_resamples,
+                    rid,
+                    payload["rid"],
+                )
+                continue
+            if not router_recovery_enabled or abort_event is None or not is_router_no_available_workers(error):
                 raise
-            if state.abort_event.is_set():
-                raise GenerationAborted from error
-            if attempt:
+            check_cancelled()
+            if waited_for_workers:
                 raise RuntimeError("SGLang router still has no available workers after recovery wait") from error
             wait_s = float(getattr(args, "router_cb_timeout_duration_secs", 60)) + 2
             logger.warning("SGLang router has no available workers; retrying generation once after %.1fs", wait_s)
             try:
-                await asyncio.wait_for(state.abort_event.wait(), timeout=wait_s)
+                await asyncio.wait_for(abort_event.wait(), timeout=wait_s)
             except asyncio.TimeoutError:
-                pass
+                waited_for_workers = True
+                payload = generation_retry_payload(payload, after_no_workers=True)
             else:
                 raise GenerationAborted from error
 

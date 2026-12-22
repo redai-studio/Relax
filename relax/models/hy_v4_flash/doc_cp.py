@@ -19,6 +19,17 @@ class ContextPlan(NamedTuple):
     bins: list[list[int]] | None
     cp: dist.ProcessGroup
 
+    def owner_tokens(self, ep: dist.ProcessGroup) -> list[int] | None:
+        """Lengths in EP rank order, only when all peers share the same CP
+        plan."""
+        ranks = dist.get_process_group_ranks(self.cp)
+        owners = dist.get_process_group_ranks(ep)
+        if not set(owners).issubset(ranks):
+            return None
+        if self.bins is None:
+            return [sum(self.lengths) // self.cp.size()] * len(owners)
+        return [sum(self.lengths[j] for j in self.bins[ranks.index(r)]) for r in owners]
+
     @property
     def max_tokens(self) -> int:
         if self.bins is None:

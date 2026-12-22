@@ -5468,6 +5468,31 @@ index d99ea74..5aacfce 100644
 +                else "Aborted by decode-side abort notification.",
 +            )
 
+diff --git a/python/sglang/srt/disaggregation/mori/conn.py b/python/sglang/srt/disaggregation/mori/conn.py
+index ec1921d..6d24913 100644
+--- a/python/sglang/srt/disaggregation/mori/conn.py
++++ b/python/sglang/srt/disaggregation/mori/conn.py
+@@ -1998,2 +1998,20 @@ class MoriKVManager(CommonKVManager):
+             )
++        if state_type == StateType.QSA_PENDING:
++            # Each peer sizes its ring from its own speculative width, and both
++            # offsets use the source item length: reject a mismatch before any
++            # entry can overwrite another request's rows.
++            if len(src_state_item_lens) != n_src or len(dst_state_item_lens) != n_dst:
++                raise RuntimeError(
++                    f"{state_type.upper()} item-length metadata is inconsistent"
++                )
++            mismatches = [
++                (i, j, src_state_item_lens[i], dst_state_item_lens[j])
++                for i, j in pairs
++                if src_state_item_lens[i] != dst_state_item_lens[j]
++            ]
++            if mismatches:
++                raise RuntimeError(
++                    f"{state_type.upper()} layout differs between mapped "
++                    f"prefill and decode entries: {mismatches}"
++                )
+         for i, j in pairs:
 diff --git a/python/sglang/srt/disaggregation/nixl/conn.py b/python/sglang/srt/disaggregation/nixl/conn.py
 index e88c52d..204a50d 100644
 --- a/python/sglang/srt/disaggregation/nixl/conn.py
@@ -6253,6 +6278,49 @@ index 24fd722..7214e69 100644
 +        or os.environ.get("RELAX_GDN_PREFILL_FULLCORE") == "1"
 +        or os.environ.get("RELAX_GDN_PREFILL_BETA_BF16") == "1"
          or get_exec().deterministic.enable_deterministic_inference
+diff --git a/python/sglang/srt/layers/attention/qsa/graph_metadata.py b/python/sglang/srt/layers/attention/qsa/graph_metadata.py
+index 3ac793f..96c3ce4 100644
+--- a/python/sglang/srt/layers/attention/qsa/graph_metadata.py
++++ b/python/sglang/srt/layers/attention/qsa/graph_metadata.py
+@@ -85,2 +85,3 @@ def _qsa_graph_row_metadata_kernel(
+     RATIO: tl.constexpr,
++    RING: tl.constexpr,
+     FULL_PAGE: tl.constexpr,  # full-KV tokens per page
+@@ -130,3 +131,3 @@ def _qsa_graph_row_metadata_kernel(
+         tl.store(logical_positions_ptr + row, current)
+-        tl.store(state_slots_ptr + row, req * RATIO + (current % RATIO).to(tl.int64))
++        tl.store(state_slots_ptr + row, req * RING + (current % RING).to(tl.int64))
+         ring_base = row.to(tl.int64) * RATIO
+@@ -134,3 +135,3 @@ def _qsa_graph_row_metadata_kernel(
+             member = tl.maximum(current - (RATIO - 1 - k), 0)
+-            slot = req * RATIO + (member % RATIO).to(tl.int64)
++            slot = req * RING + (member % RING).to(tl.int64)
+             tl.store(ring_locs_ptr + ring_base + k, slot.to(tl.int32))
+@@ -209,2 +210,3 @@ def launch_graph_metadata(
+         RATIO=indexer.compress_ratio,
++        RING=pool.qsa_ring_size,
+         FULL_PAGE=pool.qsa_compressed_page_size * indexer.compress_ratio,
+@@ -234,2 +236,3 @@ def _qsa_draft_graph_metadata_kernel(
+     RATIO: tl.constexpr,
++    RING: tl.constexpr,
+     FULL_PAGE: tl.constexpr,
+@@ -252,2 +255,3 @@ def _qsa_draft_graph_metadata_kernel(
+                 RATIO,
++                RING,
+                 FULL_PAGE,
+@@ -286,2 +290,3 @@ def prepare_draft_graph_metadata(metadata, req_to_token, pool):
+         pool.qsa_compress_ratio,
++        pool.qsa_ring_size,
+         pool.qsa_compressed_page_size * pool.qsa_compress_ratio,
+@@ -291,3 +296,3 @@ def prepare_draft_graph_metadata(metadata, req_to_token, pool):
+ def launch_draft_graph_metadata(args, seq_lens, req_pool_indices, bs, num_padding):
+-    buffers, req_to_token, row_stride, max_pages, ratio, full_page = args
++    buffers, req_to_token, row_stride, max_pages, ratio, ring, full_page = args
+     if bs == 0:
+@@ -304,2 +309,3 @@ def launch_draft_graph_metadata(args, seq_lens, req_pool_indices, bs, num_paddin
+         ratio,
++        ring,
+         full_page,
 diff --git a/python/sglang/srt/layers/attention/qsa/kernel.py b/python/sglang/srt/layers/attention/qsa/kernel.py
 index 82c63d4..efe69bc 100644
 --- a/python/sglang/srt/layers/attention/qsa/kernel.py
@@ -6268,20 +6336,134 @@ index 82c63d4..efe69bc 100644
 +            is_batch_invariant_mode_enabled() or envs.SGLANG_QSA_DETERMINISTIC_TOPK.get()
 +        ) and not is_hip():
              from flashinfer import TopKTieBreak, top_k_ragged_transform
+diff --git a/python/sglang/srt/layers/attention/qsa/metadata.py b/python/sglang/srt/layers/attention/qsa/metadata.py
+index 2efd099..9346d02 100644
+--- a/python/sglang/srt/layers/attention/qsa/metadata.py
++++ b/python/sglang/srt/layers/attention/qsa/metadata.py
+@@ -249,6 +249,7 @@ def build_pending_ring_slots(
+     compress_ratio: int,
++    ring_size: int,
+     is_extend: bool,
+ ) -> torch.Tensor:
+-    """Pending-ring slot ``req_pool_idx * ratio + position % ratio`` per token.
+-    On extend, tokens before the pending tail dump into rows [0, ratio),
++    """Pending-ring slot ``req_pool_idx * ring_size + position % ring_size`` per token.
++    On extend, tokens before the pending tail dump into rows [0, ring_size),
+     which no request owns (request slot 0 is never allocated); CUDA-graph safe."""
+@@ -257,3 +258,3 @@ def build_pending_ring_slots(
+     positions = logical_positions.long()
+-    slots = requests * compress_ratio + positions % compress_ratio
++    slots = requests * ring_size + positions % ring_size
+     if is_extend:
+@@ -261,3 +262,3 @@ def build_pending_ring_slots(
+         pending = positions >= (lengths // compress_ratio) * compress_ratio
+-        slots = torch.where(pending, slots, positions % compress_ratio)
++        slots = torch.where(pending, slots, positions % ring_size)
+     return slots
+@@ -271,2 +272,3 @@ def build_group_ring_slots(
+     compress_ratio: int,
++    ring_size: int,
+ ) -> torch.Tensor:
+@@ -282,3 +284,3 @@ def build_group_ring_slots(
+     positions = (group_end_positions[:, None] - offsets[None, :]).clamp_min(0)
+-    return requests[:, None] * compress_ratio + positions % compress_ratio
++    return requests[:, None] * ring_size + positions % ring_size
+
 diff --git a/python/sglang/srt/layers/attention/qsa/qsa_indexer.py b/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
-index f9e2d49..ffb0d55 100644
+index f9e2d49..be5a2bd 100644
 --- a/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
 +++ b/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
 @@ -9,2 +9,3 @@ import torch
  from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 +from sglang.srt.environ import envs
  from sglang.srt.layers.attention.qsa.kernel import (
-@@ -543,2 +544,3 @@ class QSAIndexer(MultiPlatformOp):
+@@ -275,2 +276,3 @@ class QSAIndexer(MultiPlatformOp):
+             compress_ratio=self.compress_ratio,
++            ring_size=metadata.token_to_kv_pool.qsa_ring_size,
+             is_extend=is_extend,
+@@ -286,2 +288,3 @@ class QSAIndexer(MultiPlatformOp):
+             compress_ratio=self.compress_ratio,
++            ring_size=metadata.token_to_kv_pool.qsa_ring_size,
+         )
+@@ -342,3 +345,3 @@ class QSAIndexer(MultiPlatformOp):
+             # Paged eager rows (speculative fallback) complete at most one
+-            # group each; its members are exactly the pending ring window.
++            # group each; the pending ring still holds all of its members.
+             group_locs = metadata.compress_group_ring_locs
+@@ -543,2 +546,3 @@ class QSAIndexer(MultiPlatformOp):
              and not is_batch_invariant_mode_enabled()
 +            and not envs.SGLANG_QSA_DETERMINISTIC_TOPK.get()
          )
+diff --git a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+index a39dd4a..241fd0b 100644
+--- a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
++++ b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+@@ -278,3 +278,3 @@ class QSAPoolView(msgspec.Struct, frozen=True):
+     key_state: Tuple[torch.Tensor, ...]  # pending raw-key ring
+-    rope_positions: torch.Tensor  # [request slots * ratio, 3] of the pending keys
++    rope_positions: torch.Tensor  # [request slots * ring, 3] of the pending keys
+     compress_ratio: int
+@@ -358,16 +358,22 @@ class QwenSparseAttnBackend(AttentionBackend):
+     def _require_chain_speculation(self, forward_mode, spec_info) -> None:
+-        if forward_mode is None or not forward_mode.is_target_verify():
++        if forward_mode is None:
+             return
+-        if int(getattr(spec_info, "topk", 1) or 1) != 1:
+-            raise NotImplementedError(
+-                "Qwen QSA target verification supports only speculative_eagle_topk=1"
+-            )
+-        draft_tokens = int(getattr(spec_info, "draft_token_num", 0) or 0)
+-        if draft_tokens > self.compress_ratio:
+-            # The pending-group ring keys state by position % ratio; a verify
+-            # window wider than the ratio would collide within one forward.
++        if forward_mode.is_target_verify():
++            if int(getattr(spec_info, "topk", 1) or 1) != 1:
++                raise NotImplementedError(
++                    "Qwen QSA target verification supports only speculative_eagle_topk=1"
++                )
++            rows = int(getattr(spec_info, "draft_token_num", 0) or 0)
++        elif forward_mode.is_draft_extend_v2():
++            rows = int(getattr(spec_info, "num_tokens_per_req", 0) or 0)
++        else:
++            return
++        ring_size = self.token_to_kv_pool.qsa_ring_size
++        # Ring must fit max uncompressed tokens (compress_ratio - 1) + draft rows.
++        if self.compress_ratio + rows - 1 > ring_size:
+             raise NotImplementedError(
+-                "Qwen QSA requires speculative_num_draft_tokens <= the QSA "
+-                f"compress ratio ({self.compress_ratio}): the pending "
+-                f"index-key ring holds one group; got {draft_tokens}"
++                f"Qwen QSA {forward_mode.name} of {rows} rows per request needs "
++                "a pending index-key ring of at least "
++                f"{self.compress_ratio + rows - 1} slots, but it has {ring_size} "
++                "(sized at startup from --speculative-num-draft-tokens)"
+             )
+@@ -809,2 +815,3 @@ class QwenSparseAttnBackend(AttentionBackend):
+                 compress_ratio=self.compress_ratio,
++                ring_size=self.token_to_kv_pool.qsa_ring_size,
+                 is_extend=group_member_rows is not None,
+@@ -827,2 +834,3 @@ class QwenSparseAttnBackend(AttentionBackend):
+                         compress_ratio=self.compress_ratio,
++                        ring_size=self.token_to_kv_pool.qsa_ring_size,
+                     )
+@@ -1007,3 +1015,2 @@ class QwenSparseAttnBackend(AttentionBackend):
+     ) -> None:
+-        self._require_chain_speculation(forward_mode, spec_info)
+         if self.token_to_kv_pool is None:
+@@ -1019,2 +1026,3 @@ class QwenSparseAttnBackend(AttentionBackend):
+             raise RuntimeError("QSA CUDA graph state is not initialized")
++        self._require_chain_speculation(forward_mode, spec_info)
+         pool = self.token_to_kv_pool
+@@ -1269,2 +1277,3 @@ class QwenSparseAttnBackend(AttentionBackend):
+                 compress_ratio=ratio,
++                ring_size=pool.qsa_ring_size,
+                 is_extend=False,
+@@ -1278,2 +1287,3 @@ class QwenSparseAttnBackend(AttentionBackend):
+                 compress_ratio=ratio,
++                ring_size=pool.qsa_ring_size,
+             ).to(torch.int32)
 diff --git a/python/sglang/srt/layers/attention/qsa/sparse_attn.py b/python/sglang/srt/layers/attention/qsa/sparse_attn.py
-index 07ad1ae..8f81bc6 100644
+index 07ad1ae..a6c3e0d 100644
 --- a/python/sglang/srt/layers/attention/qsa/sparse_attn.py
 +++ b/python/sglang/srt/layers/attention/qsa/sparse_attn.py
 @@ -2,2 +2,3 @@
@@ -6350,6 +6532,287 @@ index 07ad1ae..8f81bc6 100644
          HEAD_DIM=head_dim,
 +        MATCH_TRAINING_SCALE=os.environ.get("RELAX_QSA_MATCH_TRAINING_SCALE") == "1",
          SLOT_INDICES=True,
+@@ -602,3 +622,3 @@ def sparse_gqa_paged_prefill_triton(
+ @triton.jit
+-def _fa2_valid_counts(
++def _topk_valid_counts(
+     seq_lens,
+@@ -637,3 +657,3 @@ def qwen_sparse_fa2_cu_seqlens_triton(
+     # which [next_pow2(topk), next_pow2(batch)] exceeds at topk=2051, batch=512.
+-    _fa2_valid_counts[(batch,)](
++    _topk_valid_counts[(batch,)](
+         seq_lens,
+@@ -729,3 +749,3 @@ def qwen_sparse_valid_counts_triton(seq_lens, indices, counts, batch, topk):
+     """Valid-count pass alone, without the packed cu_seqlens prefix sum."""
+-    _fa2_valid_counts[(batch,)](
++    _topk_valid_counts[(batch,)](
+         seq_lens,
+@@ -797,2 +817,80 @@ def qwen_sparse_kv_extraction_compact_triton(
+
++@triton.jit
++def _fa3_page_table(
++    req_to_token,
++    req_indices,
++    indices,
++    seq_lens,
++    page_table,
++    cache_seqlens,
++    topk,
++    width,
++    req_stride,
++    idx_stride,
++    table_stride,
++    BLOCK: tl.constexpr,
++):
++    row = tl.program_id(0)
++    cols = tl.arange(0, BLOCK)
++    length = tl.load(seq_lens + row)
++    req = tl.load(req_indices + row).to(tl.int64)
++    positions = tl.load(
++        indices + row.to(tl.int64) * idx_stride + cols, mask=cols < topk, other=-1
++    )
++    valid = (positions >= 0) & (positions < length)
++    valid_i32 = valid.to(tl.int32)
++    count = tl.sum(valid_i32, axis=0)
++    slots = tl.load(
++        req_to_token + req * req_stride + tl.where(valid, positions, 0),
++        mask=valid,
++        other=0,
++    )
++    table_row = page_table + row.to(tl.int64) * table_stride
++    tl.store(table_row + tl.cumsum(valid_i32, axis=0) - 1, slots, mask=valid)
++    tl.store(
++        table_row + cols, tl.zeros_like(slots), mask=(cols >= count) & (cols < width)
++    )
++    tl.store(cache_seqlens + row, count)
++
++
++def qwen_sparse_fa3_page_table_triton(
++    req_to_token: torch.Tensor,
++    req_indices: torch.Tensor,
++    indices: torch.Tensor,
++    seq_lens: torch.Tensor,
++    page_table: torch.Tensor,
++    cache_seqlens: torch.Tensor,
++) -> None:
++    """Page table for FA3 paged attention with page size 1 over the KV pool.
++
++    ``indices`` int32 ``[rows, topk]`` holds request-relative positions; entry
++    ``p`` of row ``r`` is valid when ``0 <= p < seq_lens[r]``. Row ``r`` of
++    ``page_table`` (int32 ``[rows, width >= topk]``) receives the pool slots
++    ``req_to_token[req_indices[r], p]`` of its valid entries, compacted in order,
++    then zeros up to ``width``; ``cache_seqlens[r]`` (int32) receives the count.
++    Unlike the packed path, valid entries need not be contiguous: MTP draft
++    decode rows hold a ``-1``-padded selection followed by drafted positions.
++    """
++    rows, topk = indices.shape
++    width = page_table.shape[1]
++    assert width >= topk and page_table.stride(1) == 1 and indices.stride(1) == 1
++    if rows == 0:
++        return
++    _fa3_page_table[(rows,)](
++        req_to_token,
++        req_indices,
++        indices,
++        seq_lens,
++        page_table,
++        cache_seqlens,
++        topk,
++        width,
++        req_to_token.stride(0),
++        indices.stride(0),
++        page_table.stride(0),
++        BLOCK=triton.next_power_of_2(width),
++        num_warps=8,
++    )
++
++
+ __all__ = [
+@@ -800,2 +898,3 @@ __all__ = [
+     "qwen_sparse_fa2_cu_seqlens_triton",
++    "qwen_sparse_fa3_page_table_triton",
+     "qwen_sparse_valid_counts_triton",
+diff --git a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+index a39dd4a..51c36a9 100644
+--- a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
++++ b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+@@ -18,2 +18,3 @@ import torch.nn.functional as F
+
++from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+ from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+@@ -39,2 +40,3 @@ from sglang.srt.layers.attention.qsa.sparse_attn import (
+     qwen_sparse_fa2_cu_seqlens_triton,
++    qwen_sparse_fa3_page_table_triton,
+     qwen_sparse_kv_extraction_compact_triton,
+@@ -58,3 +60,3 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
+ from sglang.srt.runtime_context import get_spec, get_stream
+-from sglang.srt.utils import is_hip, is_npu, is_sm100_supported, is_sm120
++from sglang.srt.utils import is_hip, is_npu, is_sm90_supported, is_sm100_supported, is_sm120
+
+@@ -65,2 +67,5 @@ _is_npu = is_npu()
+ _TRTLLM_SPARSE_PAGE_SIZE = 64
++# FA3 page-table rows are padded to a multiple of this many slots. Any value
++# works: FA3 only needs a contiguous last dim.
++_FA3_PAGE_TABLE_ALIGN = 64
+
+@@ -116,2 +121,20 @@ def _resolve_trtllm_sparse_decode():
+
++@lru_cache(maxsize=1)
++def _resolve_fa3_sparse_decode():
++    """FA3 paged decode (page size 1) reading the selected rows in place, for SM90;
++    the varlen fallback packs every selected K/V row into a scratch first."""
++    if not is_sm90_supported():
++        return None
++    try:
++        # sgl-fa3 ships x86_64 wheels only; an SM90 aarch64 host keeps the fallback.
++        import sgl_fa3  # noqa: F401
++
++        from sglang.kernels.ops.attention.flash_attention_v3 import (
++            flash_attn_with_kvcache,
++        )
++    except ImportError:
++        return None
++    return flash_attn_with_kvcache
++
++
+ @lru_cache(maxsize=1)
+@@ -191,3 +214,3 @@ class QwenSparseAttnMetadata(msgspec.Struct, frozen=True):
+     is_cuda_graph: bool = False
+-    fa2_valid_counts: Optional[torch.Tensor] = None
++    topk_valid_counts: Optional[torch.Tensor] = None
+     fa2_cu_seqlens_k: Optional[torch.Tensor] = None
+@@ -285,3 +308,4 @@ class QSAPoolView(msgspec.Struct, frozen=True):
+ class QwenSparseAttnBackend(AttentionBackend):
+-    """QSA backend using trtllm-gen decode with a packed FA2/FA4 fallback."""
++    """QSA backend using trtllm-gen decode (SM100/SM120), FA3 paged decode over the
++    pool (SM90, bf16 KV), and a packed FA2/FA4 fallback."""
+
+@@ -331,3 +355,3 @@ class QwenSparseAttnBackend(AttentionBackend):
+         self._graph_cu_seqlens_q = None
+-        self._graph_fa2_valid_counts = None
++        self._graph_topk_valid_counts = None
+         self._graph_fa2_cu_seqlens_k = None
+@@ -344,2 +368,4 @@ class QwenSparseAttnBackend(AttentionBackend):
+         self._trtllm_counters = {}
++        # FA3 page tables by row width; graphs keep raw pointers to them.
++        self._fa3_page_tables: Dict[int, torch.Tensor] = {}
+         self._graph_extend_lens = None
+@@ -949,3 +975,3 @@ class QwenSparseAttnBackend(AttentionBackend):
+         )
+-        self._graph_fa2_valid_counts = torch.zeros(
++        self._graph_topk_valid_counts = torch.zeros(
+             max_num_tokens, dtype=torch.int32, device=self.device
+@@ -1079,3 +1105,3 @@ class QwenSparseAttnBackend(AttentionBackend):
+             is_cuda_graph=True,
+-            fa2_valid_counts=self._graph_fa2_valid_counts[:metadata_rows],
++            topk_valid_counts=self._graph_topk_valid_counts[:metadata_rows],
+             fa2_cu_seqlens_k=self._graph_fa2_cu_seqlens_k[: metadata_rows + 1],
+@@ -1926,3 +1952,3 @@ class QwenSparseAttnBackend(AttentionBackend):
+         if metadata.is_cuda_graph:
+-            valid_counts = metadata.fa2_valid_counts
++            valid_counts = metadata.topk_valid_counts
+             if valid_counts is None:
+@@ -2090,2 +2116,3 @@ class QwenSparseAttnBackend(AttentionBackend):
+         if trtllm_decode is not None:
++            logger.info_once("QSA sparse decode runs on trtllm-gen paged decode")
+             return self._forward_trtllm_sparse(
+@@ -2101,2 +2128,24 @@ class QwenSparseAttnBackend(AttentionBackend):
+
++        fa3_decode = _resolve_fa3_sparse_decode()
++        if (
++            fa3_decode is not None
++            and k_buffer.dtype == torch.bfloat16
++            and q.dtype == torch.bfloat16
++            and q.shape[0] == topk_indices.shape[0]
++        ):
++            logger.info_once(
++                "QSA sparse decode runs on FA3 paged decode over the KV pool"
++            )
++            return self._forward_fa3_paged(
++                fa3_decode,
++                q,
++                k_buffer,
++                v_buffer,
++                layer,
++                forward_batch,
++                metadata,
++                topk_indices,
++            )
++
++        logger.info_once("QSA sparse decode runs on the packed K/V fallback")
+         batch, topk = topk_indices.shape
+@@ -2104,3 +2153,3 @@ class QwenSparseAttnBackend(AttentionBackend):
+         if metadata.is_cuda_graph:
+-            valid_counts = metadata.fa2_valid_counts
++            valid_counts = metadata.topk_valid_counts
+             cu_seqlens_k = metadata.fa2_cu_seqlens_k
+@@ -2183,2 +2232,66 @@ class QwenSparseAttnBackend(AttentionBackend):
+
++    def _get_fa3_page_table(self, rows: int, topk: int, device) -> torch.Tensor:
++        # The cached table covers the largest CUDA-graph batch, whose replays keep
++        # its pointer; a larger batch gets a per-call table.
++        width = -(-topk // _FA3_PAGE_TABLE_ALIGN) * _FA3_PAGE_TABLE_ALIGN
++        table = self._fa3_page_tables.get(width)
++        if table is None:
++            # No zero fill: the page-table kernel writes every column of its rows.
++            table = torch.empty(
++                (max(self._cuda_graph_max_tokens, rows), width),
++                dtype=torch.int32,
++                device=device,
++            )
++            self._fa3_page_tables[width] = table
++        if table.shape[0] < rows:
++            return torch.empty((rows, width), dtype=torch.int32, device=device)
++        return table[:rows]
++
++    def _forward_fa3_paged(
++        self,
++        fa3_decode,
++        q: torch.Tensor,
++        k_buffer: torch.Tensor,
++        v_buffer: torch.Tensor,
++        layer,
++        forward_batch,
++        metadata,
++        topk_indices: torch.Tensor,
++    ) -> torch.Tensor:
++        """Every top-k row is a one-query FA3 sequence whose page table (page
++        size 1) lists the pool slots of its valid entries."""
++        rows, topk = topk_indices.shape
++        if metadata.is_cuda_graph:
++            if metadata.topk_valid_counts is None:
++                raise RuntimeError("QSA CUDA graph FA3 metadata is incomplete")
++            cache_seqlens = metadata.topk_valid_counts[:rows]
++        else:
++            cache_seqlens = torch.empty(rows, dtype=torch.int32, device=q.device)
++        page_table = self._get_fa3_page_table(rows, topk, q.device)
++        qwen_sparse_fa3_page_table_triton(
++            req_to_token=self.req_to_token_pool.req_to_token,
++            req_indices=(
++                metadata.row_req_pool_indices
++                if metadata.row_req_pool_indices is not None
++                else forward_batch.req_pool_indices
++            ),
++            indices=topk_indices,
++            seq_lens=metadata.sequence_lengths,
++            page_table=page_table,
++            cache_seqlens=cache_seqlens,
++        )
++        num_kv_heads = k_buffer.shape[1]
++        output = fa3_decode(
++            q=q.reshape(rows, 1, layer.tp_q_head_num, layer.head_dim),
++            k_cache=k_buffer.view(-1, 1, num_kv_heads, k_buffer.shape[2]),
++            v_cache=v_buffer.view(-1, 1, num_kv_heads, v_buffer.shape[2]),
++            page_table=page_table,
++            cache_seqlens=cache_seqlens,
++            softmax_scale=layer.scaling,
++            causal=False,
++            # The split heuristic follows the batch size; one split keeps rows batch-invariant.
++            num_splits=1 if is_batch_invariant_mode_enabled() else 0,
++        )
++        return output.reshape(q.shape[0], -1)
++
+
 diff --git a/python/sglang/srt/layers/dp_attention.py b/python/sglang/srt/layers/dp_attention.py
 index 284d5ef..13de18a 100644
 --- a/python/sglang/srt/layers/dp_attention.py
@@ -9926,6 +10389,14 @@ index 428e37a..50d8ebb 100644
          self._checkpoint_extra_buffers = ()
 +        self._checkpoint_extra_names = ()
          self.mamba_layer_ids = layer_ids
+diff --git a/python/sglang/srt/mem_cache/kv_cache_configurator.py b/python/sglang/srt/mem_cache/kv_cache_configurator.py
+index 0bf2d69..7936bd3 100644
+--- a/python/sglang/srt/mem_cache/kv_cache_configurator.py
++++ b/python/sglang/srt/mem_cache/kv_cache_configurator.py
+@@ -2917,2 +2917,3 @@ class KVCacheConfigurator:
+                 qsa_indexer_dtype=resolve_qsa_indexer_dtype(qsa_indexer_dtype),
++                qsa_max_rows_per_request=max_speculative_num_draft_tokens() or 1,
+             )
 diff --git a/python/sglang/srt/mem_cache/memory_pool.py b/python/sglang/srt/mem_cache/memory_pool.py
 index f325a52..6d565cb 100644
 --- a/python/sglang/srt/mem_cache/memory_pool.py
@@ -10005,14 +10476,44 @@ index 0418a3c..af88ef6 100644
 +                element_size_list.append(row.nbytes)
          return ptr_list, element_size_list
 diff --git a/python/sglang/srt/mem_cache/qsa_kv_pool.py b/python/sglang/srt/mem_cache/qsa_kv_pool.py
-index d38506c..cfe5b44 100644
+index d38506c..39b9a8c 100644
 --- a/python/sglang/srt/mem_cache/qsa_kv_pool.py
 +++ b/python/sglang/srt/mem_cache/qsa_kv_pool.py
 @@ -25,2 +25,3 @@ from sglang.srt.mem_cache.memory_pool import GB, HybridLinearKVPool, MambaPool
  from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 +from sglang.srt.platforms import current_platform
 
-@@ -257,2 +258,67 @@ class QSATokenToKVPool(HybridLinearKVPool):
+@@ -54,2 +55,7 @@ def resolve_qsa_indexer_dtype(name: str) -> torch.dtype:
+
++def qsa_pending_ring_size(compress_ratio: int, max_rows_per_request: int = 1) -> int:
++    span = int(compress_ratio) + max(int(max_rows_per_request), 1) - 1
++    return 1 << (span - 1).bit_length()
++
++
+ class QSATokenToKVPool(HybridLinearKVPool):
+@@ -120,2 +126,3 @@ class QSATokenToKVPool(HybridLinearKVPool):
+         qsa_indexer_dtype: torch.dtype = torch.bfloat16,
++        qsa_max_rows_per_request: int = 1,
+     ):
+@@ -194,5 +201,6 @@ class QSATokenToKVPool(HybridLinearKVPool):
+         # Pre-compression index-K state is a per-request ring, not a per-token cache:
+-        # only the pending group's ``ratio`` members must survive a forward,
+-        # addressed as ``req_pool_idx * ratio + position % ratio``.
+-        # Request slot 0 is never allocated, so rows [0, ratio) are the inert dump.
++        # only the members of groups still to be compressed must survive a
++        # forward, addressed as ``req_pool_idx * ring + position % ring``
++        # (qsa_pending_ring_size). Request slot 0 is never allocated, so rows
++        # [0, ring) are the inert dump.
+         if num_request_slots <= 0:
+@@ -202,3 +210,6 @@ class QSATokenToKVPool(HybridLinearKVPool):
+         self.qsa_num_request_slots = int(num_request_slots)
+-        ring_slots = self.qsa_num_request_slots * self.qsa_compress_ratio
++        self.qsa_ring_size = qsa_pending_ring_size(
++            self.qsa_compress_ratio, qsa_max_rows_per_request
++        )
++        ring_slots = self.qsa_num_request_slots * self.qsa_ring_size
+         # These buffers participate in Mooncake PD transfer just like the base
+@@ -257,2 +268,67 @@ class QSATokenToKVPool(HybridLinearKVPool):
 
 +    def _qsa_ring_rows(self, req_pool_index) -> torch.Tensor:
 +        # Include every pending key and its MRoPE coordinates.
@@ -10080,6 +10581,11 @@ index d38506c..cfe5b44 100644
 +        current_platform.synchronize()
 +
      def get_qsa_key_state_buffer(self, layer_id: int) -> torch.Tensor:
+@@ -315,3 +391,3 @@ class QSATokenToKVPool(HybridLinearKVPool):
+             tensors,
+-            self.qsa_compress_ratio,
++            self.qsa_ring_size,
+         )
 diff --git a/python/sglang/srt/mem_cache/radix_cache.py b/python/sglang/srt/mem_cache/radix_cache.py
 index 7693660..00c9606 100644
 --- a/python/sglang/srt/mem_cache/radix_cache.py
@@ -10091,6 +10597,19 @@ index 7693660..00c9606 100644
 -                )
 +                break
              node = node.parent
+diff --git a/python/sglang/srt/mem_cache/static_kv_storage.py b/python/sglang/srt/mem_cache/static_kv_storage.py
+index f61111b..3ec1bc3 100644
+--- a/python/sglang/srt/mem_cache/static_kv_storage.py
++++ b/python/sglang/srt/mem_cache/static_kv_storage.py
+@@ -772,3 +772,7 @@ class StaticKVStorage:
+     def entry_wire_key(self, entry: WireEntry) -> Optional[str]:
+-        """See `KVStorage.entry_wire_key`: none for a static pool's entries."""
++        """PD peers must agree on the per-request stride of the pending QSA ring."""
++        from sglang.srt.disaggregation.base.conn import StateType
++
++        if entry.state_type == StateType.QSA_PENDING:
++            return f"qsa_ring_size={self._allocator.get_kvcache().qsa_ring_size}"
+         return None
 diff --git a/python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.py b/python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.py
 index ed4db5b..d503e23 100644
 --- a/python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.py

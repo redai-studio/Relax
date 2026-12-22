@@ -5918,10 +5918,10 @@ index c28f28d..ca8f22d 100644
                  indexer_topk_idxs_for_loss = indexer_topk_idxs.masked_fill(
 diff --git a/megatron/core/transformer/experimental_attention_variant/qsa.py b/megatron/core/transformer/experimental_attention_variant/qsa.py
 new file mode 100644
-index 0000000..282b065
+index 0000000..6532363
 --- /dev/null
 +++ b/megatron/core/transformer/experimental_attention_variant/qsa.py
-@@ -0,0 +1,1494 @@
+@@ -0,0 +1,1474 @@
 +# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +
 +"""Qwen Sparse Attention (QSA) of Qwen4-Exp / Qwen3.8-Flash-Next.
@@ -6278,30 +6278,10 @@ index 0000000..282b065
 +            ``(pooled [n_docs, n_blocks_max, D], block_positions [n_docs, n_blocks_max],
 +            block_valid [n_docs, n_blocks_max])``. Only complete blocks are valid.
 +        """
-+        R = self.compress_ratio
++        from relax.models.qwen3_8.qsa_pool import pool_complete_blocks
++
 +        n_docs = int(doc_ids.max().item()) + 1
-+        n_blocks_max = max_doc_len // R
-+        D = raw_keys.shape[-1]
-+        block_of_token = positions.long() // R
-+        in_block = block_of_token < n_blocks_max  # tokens of the incomplete tail are dropped
-+        # A block is complete when its document has >= (block+1)*R tokens.
-+        doc_lens = torch.zeros(n_docs, dtype=torch.long, device=raw_keys.device)
-+        doc_lens.scatter_add_(0, doc_ids.long(), torch.ones_like(doc_ids, dtype=torch.long))
-+        blocks_per_doc = doc_lens // R
-+        block_valid = torch.arange(n_blocks_max, device=raw_keys.device).unsqueeze(
-+            0
-+        ) < blocks_per_doc.unsqueeze(1)
-+        flat_index = (doc_ids.long() * n_blocks_max + block_of_token)[in_block]
-+        pooled = torch.zeros(n_docs * n_blocks_max, D, dtype=torch.float32, device=raw_keys.device)
-+        pooled.index_add_(0, flat_index, raw_keys[in_block].float())
-+        pooled = (pooled / R).to(raw_keys.dtype).view(n_docs, n_blocks_max, D)
-+        pooled = pooled * block_valid.unsqueeze(-1).to(pooled.dtype)
-+        block_positions = (
-+            (torch.arange(n_blocks_max, device=raw_keys.device, dtype=torch.long) * R)
-+            .unsqueeze(0)
-+            .expand(n_docs, -1)
-+        )
-+        return pooled, block_positions, block_valid
++        return pool_complete_blocks(raw_keys, doc_ids, n_docs, max_doc_len, self.compress_ratio)
 +
 +    def _select_mixed_packed_ids(
 +        self,

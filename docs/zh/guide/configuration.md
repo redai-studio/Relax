@@ -59,7 +59,28 @@ SFT 使用可训练视觉塔时，各 rank 每个 microbatch 必须进入相同�
 
 优化器和学习率以 Turbo YAML/JSON 的 `optimizer` 为准，Megatron CLI 优化器参数不会覆盖它。显式 `warmup_steps`（包括 `0`）优先于 `warmup_ratio`。batch size 和数据路径仍通过 CLI 设置。
 
-Qwen4 Exp SFT 支持同时启用 MTP 和分块损失（`memory.chunk_loss: true`）。分块损失要求 TP=1、`memory.chunk_batch: false`，并使用 CP=1 或 Ulysses CP（仅支持 SFT）。`memory.chunk_loss_size` 指定每块的行数，取正整数。
+以下 `relax_performance` 选项控制 Qwen4 Exp 注意力和门控残差。AscendC QHC 和分组 QSA 需要 #928 的 Turbo 镜像提供的 NPU 训练算子。
+
+| 选项 | 默认值 | 其他可选值 |
+| --- | --- | --- |
+| `qhc_implementation` | `native` | `triton`、`ascendc` 均包含分组 RMSNorm，需保持 `grouped_rmsnorm_implementation` 为 `native`。 |
+| `qsa_indexer_implementation` | `triton` | `ascendc` 选择 LightningIndexer。 |
+| `qsa_id2mask_implementation` | `eager` | `triton` 要求使用 AscendC 索引器。分组 QSA 直接使用块编号。 |
+| `attention_implementation` | `native` | `npu`、`ascendc_grouped`。分组 QSA 要求 TP=1、每次前向一行输入（单篇文档或一个文档包）、使用 AscendC 索引器并设置 `skip_flash_attn_recompute: false`。上下文并行仅支持 Ulysses。训练需要梯度时，前向算子会为反向保存 FP32 输出，因此 Q/K/V 必须为 BF16。 |
+
+对于任意序列长度，分组 QSA 的 `token_budget` 必须是 4 的正整数倍且不超过 2048。每个 rank 上，每个 KV 头最多对应 16 个 Q 头。
+
+未装包时，分组 QSA 仅支持单条无填充的因果序列，即使关闭前缀校验也会检查掩码。CP1 要求形状为 [1, 1, S, S] 的完整因果掩码。Ulysses 要求 cp_sequence_length 范围内的所有 token 有效，只裁掉 CP 对齐产生的尾部填充。
+
+Qwen4 Exp SFT 支持同时启用 MTP 和分块损失。GRPO 在 CP=1 时支持分块损失，开启 `relax_performance.use_packing: true` 后还支持 Ulysses CP 和 MTP。设置 TP=1、`memory.chunk_loss: true`、`memory.chunk_batch: false`，并将 `memory.chunk_loss_size` 设为正整数。
+
+本地 SFT 装包要求 MBS=1、正数 token 预算和逐 token loss。长度分轮允许每个微批包含多个包。每篇文档保留独立的注意力和监督边界。
+
+`sft_length_sorted_rounds` 开启同步长度分轮，装包时可同时用 `sft_greedy_packing` 启用全局贪心分配。Qwen4 Exp RL 在具备 chunk loss 时，可通过 `use_packing` 启用按身份窗口生成的全局装包计划。响应 log-prob 按各自的文档边界计算。非 1.0 的 rollout temperature 依赖支持温度参数的 Turbo chunk-loss head。
+
+装包 GRPO 每个逻辑样本对应一行文本，每个 rollout 对应一个全局优化器批次。Ulysses CP 大于 1 时，SFT 和 GRPO 取 `max_tokens_per_gpu` 与本批次内最长文档经 CP 补齐后的长度两者中的较小值作为单包容量，控制装包后的序列长度不超过单文档峰值。因此，即使 token 预算较大，长度相近的文档也可能全部单独执行。
+
+SFT 和 GRPO 的单文档微批默认使用原生 chunk loss 前向。GRPO 在采集熵或回放路由的前向中，即使只有一篇文档也走装包路径。路由回放要求 `ulysses_parallel_size: 1`。含 PLE 的模型装包时需使用复制的词表，移除 `vp_plan` 并将 `vocab_parallel_size` 设为 1。多文档微批将 `gdn_implementation` 和 `causal_conv1d_implementation` 同时设为 `ascendc`，并设置 `skip_gdn_recompute: false` 后，GDN 按文档边界执行分段扫描。启用 `attention_implementation: ascendc_grouped`、`qsa_indexer_implementation: ascendc` 和 `skip_flash_attn_recompute: false` 可按文档边界批量执行 QSA。其他后端继续逐文档计算。使用配套的 Turbo chunk loss 输出头时，装包训练支持 MTP。
 
 全层 128-NPU SFT 脚本为 `scripts/training/sft/run-qwen3.8-flash-next-sft-fsdp-turbo-128xnpu.sh`，使用 `configs/turbo_config/qwen3_8_flash_next.yaml`。通过 `HF_CHECKPOINT` 指定模型目录、`DATA_DIR` 指定训练 parquet 所在目录；`LOAD_PATH` 用于续训，`SAVE_INTERVAL` 可覆盖默认的 5000 步保存间隔。始终开启 per-token loss。
 

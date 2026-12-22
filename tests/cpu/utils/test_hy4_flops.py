@@ -59,8 +59,8 @@ def test_hy4_document_boundaries_and_frozen_indexer(counter, kind):
     # MLA 88 sliding + 56 indexed. Five projected rows in a seven-word vocabulary.
     # Sliding causal widths [1,2] and [1,2,2,2,2,2,2]. Indexed widths [1,2] and [1,2,3,4,3,4,3].
     trained = 9 * 428 + 5 * 28 + 16 * 12 + 23 * 6
-    # Only the long document uses indexer projections. Nine previous-group comparisons.
-    frozen = 6 * 16 + 7 * 8 + 9 * 3
+    # Only the long document uses indexer projections. Rows 4, 5, 6 score 2, 2, 3 groups.
+    frozen = 6 * 16 + 7 * 8 + (2 + 2 + 3) * 3
     for forward, factor in [(False, 6), (True, 2)]:
         got, _ = counter.estimate([2, 7], 2, lm_head_tokens=5, forward_only=forward)
         assert got * 2e12 == pytest.approx(factor * trained + 2 * frozen)

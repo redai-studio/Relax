@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from itertools import accumulate
 
 import torch
 from cann_ops_transformer.ops import lightning_indexer, lightning_indexer_metadata
@@ -175,7 +176,7 @@ def qsa_lightning_selected_token_mask(
     raw_keys: torch.Tensor,
     full_cos: torch.Tensor,
     full_sin: torch.Tensor,
-    attention_mask: torch.Tensor,
+    attention_mask: torch.Tensor | None,
     k_norm: Callable[[torch.Tensor], torch.Tensor],
     *,
     token_budget: int,
@@ -192,6 +193,8 @@ def qsa_lightning_selected_token_mask(
     When ``return_block_ids`` is true, dense-prefix rows are omitted; the
     attention adapter restores them with ``complete_block_ids``.
     """
+    if attention_mask is None and not (return_token_ids or return_block_ids):
+        raise ValueError("An attention mask is required for dense mask output")
     if return_token_ids and return_block_ids:
         raise ValueError("return_token_ids and return_block_ids are mutually exclusive")
     if id2mask_implementation not in ("eager", "triton"):
@@ -368,21 +371,100 @@ def qsa_lightning_selected_token_mask(
     )
 
 
+def _packed_block_starts(indexer, query, keys, cos, sin, lengths):
+    """Build pack-space block starts without a quadratic causal mask."""
+    block, budget = indexer.compress_ratio, indexer.token_budget
+    if block != 4 or budget <= 0 or budget % block or query.size(-1) != 128:
+        raise ValueError("Packed LightningIndexer requires block=4, aligned budget and head_dim=128")
+    if query.shape[:2] != (1, sum(lengths)):
+        raise ValueError("Packed indexer lengths do not match the query")
+    device = query.device
+    topk = budget // block
+    offsets = tuple(accumulate(lengths, initial=0))
+    starts = torch.tensor(offsets[:-1], device=device, dtype=torch.int32)
+    origins = torch.repeat_interleave(starts, torch.tensor(lengths, device=device), output_size=offsets[-1])
+    pos = torch.arange(offsets[-1], device=device, dtype=torch.int32) - origins
+    slots = torch.arange(topk + 1, device=device, dtype=torch.int32)
+    carrier = torch.where(slots <= (pos // block)[:, None], origins[:, None] + slots * block, -1)
+
+    # Short documents have only dense rows. The sparse suffix is right-aligned
+    # to its own KV interval, including that document's incomplete tail.
+    prefix = budget + block - 1
+    sparse = [(start, n) for start, n in zip(offsets, lengths) if n > prefix]
+    if not sparse:
+        return carrier
+    q_lengths = [n - prefix for _, n in sparse]
+    k_lengths = [n // block for _, n in sparse]
+
+    def rows(counts, shift, stride):
+        cu = torch.tensor(tuple(accumulate(counts, initial=0)), device=device, dtype=torch.int32)
+        base = torch.tensor([start + shift for start, _ in sparse], device=device)
+        count = sum(counts)
+        base = torch.repeat_interleave(base - cu[:-1].long() * stride, cu.diff().long(), output_size=count)
+        return cu, base + torch.arange(count, device=device) * stride
+
+    cu_q, q_rows = rows(q_lengths, prefix, 1)
+    cu_k, k_rows = rows(k_lengths, 0, block)
+    tokens = (k_rows[:, None] + torch.arange(block, device=device)).flatten()
+    pooled = keys[0].index_select(0, tokens).view(-1, block, keys.size(-1)).float().mean(1).to(keys.dtype)
+    compressed = apply_rotary_pos_emb(
+        indexer.k_layernorm(pooled.unsqueeze(0)).unsqueeze(2),
+        cos=cos.index_select(1, k_rows),
+        sin=sin.index_select(1, k_rows),
+    )[0]
+    q = query[0].index_select(0, q_rows)
+    common = dict(
+        cu_seqlens_q=cu_q,
+        cu_seqlens_k=cu_k,
+        cmp_residual_k=torch.tensor([n % block for _, n in sparse], device=device, dtype=torch.int32),
+        layout_q="TND",
+        layout_k="TND",
+        mask_mode=3,
+        cmp_ratio=block,
+    )
+    metadata = lightning_indexer_metadata(
+        num_heads_q=q.size(1),
+        num_heads_k=1,
+        head_dim=q.size(2),
+        topk=topk,
+        batch_size=len(sparse),
+        max_seqlen_q=max(q_lengths),
+        max_seqlen_k=max(k_lengths),
+        **common,
+    )
+    weights = torch.full(q.shape[:2], q.size(2) ** -0.5, dtype=torch.float32, device=device)
+    selected, _ = lightning_indexer(
+        q.contiguous(),
+        compressed.contiguous(),
+        weights,
+        topk,
+        metadata=metadata,
+        max_seqlen_q=-1,
+        return_value=0,
+        **common,
+    )
+    visible = pos.index_select(0, q_rows) + 1
+    tail = torch.where(visible % block != 0, visible // block, -1)
+    ids = torch.cat((selected.reshape(-1, topk).int(), tail[:, None]), dim=1)
+    starts = origins.index_select(0, q_rows)[:, None] + ids * block
+    return carrier.index_copy_(0, q_rows, torch.where(ids >= 0, starts, -1))
+
+
 @torch.no_grad()
 def qwen4_exp_qsa_indexer_forward_lightning(
     self,
     hidden_states: torch.Tensor,
     position_embeddings: tuple[torch.Tensor, torch.Tensor],
-    attention_mask: torch.Tensor,
+    attention_mask: torch.Tensor | None,
     past_key_values=None,
     return_block_ids: bool = False,
+    packed_lengths: tuple[int, ...] | None = None,
 ) -> torch.Tensor:
     """Drop-in frozen Qwen4ExpTextQSAIndexer forward using CANN V2."""
     batch, sequence, _ = hidden_states.shape
     full_cos, full_sin = position_embeddings
-    if return_block_ids:
-        raise NotImplementedError("Block-ID attention is not supported by this adapter")
-    if self.qsa_triton_validate_prefix_mask:
+    # Grouped adapters already enforce a stricter, unpadded causal mask.
+    if packed_lengths is None and self.qsa_triton_validate_prefix_mask and not return_block_ids:
         from ..performance import validate_lightning_mask
 
         validate_lightning_mask(attention_mask, sequence, full_cos.shape[1])
@@ -396,6 +478,10 @@ def qwen4_exp_qsa_indexer_forward_lightning(
     query = query.view(batch, sequence, self.index_n_heads, self.index_head_dim)
     raw_keys = raw_keys.view(batch, sequence, self.index_head_dim)
     query = apply_rotary_pos_emb(self.q_layernorm(query), cos=current_cos, sin=current_sin)
+    if packed_lengths is not None:
+        if past_key_values is not None:
+            raise ValueError("Packed QSA does not support a KV cache")
+        return _packed_block_starts(self, query, raw_keys, full_cos, full_sin, packed_lengths)
     if past_key_values is not None:
         raw_keys = past_key_values.update_indexer(raw_keys, self.layer_idx)
     result = qsa_lightning_selected_token_mask(

@@ -16,17 +16,45 @@ from .attention import PACKED_TOKEN_LIMIT, Attention, Indexer, join_rows, rotate
 from .routing import _Exchange
 
 
+def _spans(n: int, cp: dist.ProcessGroup) -> tuple[tuple[int, int], tuple[int, int]]:
+    if n % (2 * cp.size()):
+        raise ValueError("Unaligned HY4 CP input")
+    w = n // (2 * cp.size())
+    a = w * cp.rank()
+    return (a, a + w), (n - a - w, n - a)
+
+
 def local_rows(lengths: tuple[int, ...], cp: dist.ProcessGroup, device: torch.device) -> Tensor:
     base, rows = 0, []
     for n in lengths:
-        if n % (2 * cp.size()):
-            raise ValueError("Unaligned HY4 CP input")
-        w = n // (2 * cp.size())
-        a = w * cp.rank()
-        r = torch.arange(w, device=device) + base
-        rows.extend((r + a, r + n - a - w))
+        for lo, hi in _spans(n, cp):
+            rows.append(torch.arange(base + lo, base + hi, device=device))
         base += n
     return torch.cat(rows)
+
+
+def local_image_features(
+    lengths: tuple[int, ...], layout: tuple, cp: dist.ProcessGroup, features: Tensor
+) -> tuple[Tensor, Tensor]:
+    """Intersect image spans (including row separators) with both local CP
+    slices on the host."""
+    rows, parts = [], []
+    local = offset = 0
+    for n, images in zip(lengths, layout, strict=False):
+        spans = _spans(n, cp)
+        for start, h, w in images:
+            size = h // 2 * (w // 2 + 1)
+            for half, (lo, hi) in enumerate(spans):
+                a, b = max(start, lo), min(start + size, hi)
+                if a < b:
+                    row = local + half * (hi - lo) + a - lo
+                    rows.append(torch.arange(row, row + b - a, device=features.device))
+                    parts.append(features[offset + a - start : offset + b - start])
+            offset += size
+        local += n // cp.size()
+    if not rows:
+        return features.new_empty(0, dtype=torch.long), features[:0]
+    return torch.cat(rows), torch.cat(parts)
 
 
 def restore_order(shards: Tensor) -> Tensor:

@@ -17,14 +17,6 @@ import ray
 import torch
 import torch.distributed as dist
 from megatron.core import mpu
-
-
-try:
-    # NPU patch
-    from mindspeed.megatron_adaptor import repatch
-except ImportError:
-    repatch = None
-
 from tensordict import TensorDict
 from transformers import AutoTokenizer
 
@@ -120,7 +112,7 @@ from relax.utils.utils import (
 from ...utils.profile_utils import TrainProfiler
 from ...utils.straggler import install_straggler_profiler
 from ...utils.training.tensor_backuper import TensorBackuper
-from . import telemetry, tracing_utils
+from . import legacy_repatch, telemetry, tracing_utils
 from .async_checkpoint import is_installed as checkpoint_snapshot_installed
 from .checkpoint import _checkpoint_iteration_dir, is_megatron_checkpoint, load_checkpoint
 from .collective_utils import _agree_drained
@@ -488,8 +480,8 @@ class MegatronTrainRayActor(TrainRayActor):
 
         self.genrm_manager = None
 
-        if repatch is not None:
-            repatch(args)
+        if legacy_repatch is not None:
+            legacy_repatch(args)
         init(args)
         try:
             if tracing.enabled():
@@ -1021,7 +1013,9 @@ class MegatronTrainRayActor(TrainRayActor):
                 for module in model_chunk.modules():
                     if isinstance(module, MoKMegakernel):
                         module.invalidate_storage_cache()
-        if not keep_process_groups:
+        # UltraEP's symmetric replica buffers belong to the original EP group,
+        # including across the initial sleep before the first rollout.
+        if not keep_process_groups and not getattr(self.args, "moe_enable_ultraep", False):
             if getattr(getattr(self, "weight_updater", None), "_use_shard_p2p", False):
                 destroy_process_groups(defer_delay=True)
             else:
@@ -2915,6 +2909,8 @@ class MegatronTrainRayActor(TrainRayActor):
     def record_inference_wait(self, elapsed_seconds: float) -> None:
         Timer().add("wait update_weights_fully_async", elapsed_seconds)
 
+    # The next step is already timing its wait. Keep checkpoint time separate.
+    @inverse_timer("train_wait")
     @timer
     @annotate_failure_stage("checkpoint")
     def save_model(self, rollout_id: int, force_sync: bool = False) -> None:
@@ -2985,7 +2981,7 @@ class MegatronTrainRayActor(TrainRayActor):
 
             save_hf_model(self.args, rollout_id, self.model, force_sync=force_sync)
 
-        if self.args.offload_train and self._per_step_rollout:
+        if self.args.offload_train and self._per_step_rollout and not getattr(self.args, "moe_enable_ultraep", False):
             destroy_process_groups()
 
     def _advance_keep_old_actor_queue(self) -> None:
@@ -3046,7 +3042,8 @@ class MegatronTrainRayActor(TrainRayActor):
                 finally:
                     clear_memory()
         finally:
-            destroy_process_groups()
+            if not getattr(self.args, "moe_enable_ultraep", False):
+                destroy_process_groups()
 
     @timer
     @tracing.traced(tracing.stages.weight_sync, step="trace_step", parent_headers="trace_headers")
@@ -3202,6 +3199,14 @@ class MegatronTrainRayActor(TrainRayActor):
             self._training_state_parked = True
 
         if self.args.offload_rollout:
+            # Weight-update scratch buffers stay in the training allocator's cache
+            # after update_weights(). SGLang's resume_memory_occupation remaps its
+            # whole KV pool with aclrtMallocPhysical, so cached blocks can leave it
+            # just short at high --sglang-mem-fraction-static. The TMS path owns its
+            # allocations in a dedicated pool; only the NPU selective path needs
+            # this. CUDA already clears in print_memory(clear_before_print=...).
+            if device_utils.is_npu_available and not self._train_state_offloader.uses_tms:
+                clear_memory()
             # Wait for every trainer to release update buffers before restoring KV/GenRM.
             dist.barrier(group=get_gloo_group())
 

@@ -150,8 +150,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         prepare_model_maybe_update_args(args)
         turbo_config = load_turbo_config(args.turbo_config)
         self.hf_config = AutoConfig.from_pretrained(args.hf_checkpoint, trust_remote_code=True)
-        # CP is SFT-only because GRPO logprob/advantage handling is not CP-aware;
-        # qwen4_exp shards fused sequences natively in its consolidated modeling.
+        # Qwen4-Exp supports Ulysses CP for SFT and packed GRPO.
         validate_turbo_config(turbo_config, allow_cp=is_sft_mode(args), native_cp=_is_qwen4_exp(self.hf_config))
 
         tq.init(args.tq_config)
@@ -160,6 +159,16 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         self.tokenizer = AutoTokenizer.from_pretrained(args.hf_checkpoint, trust_remote_code=True)
 
         self.turbo = build_turbo_model(args, turbo_config, self.hf_config)
+        self._use_document_packing = turbo_config.relax_performance.use_packing
+        if self._use_document_packing:
+            if not is_sft_mode(args) and args.rollout_temperature != 1.0:
+                import inspect
+
+                if "temperature" not in inspect.signature(self.turbo.model.lm_head.forward).parameters:
+                    raise ValueError("Packed RL with non-unit temperature requires the temperature-aware Turbo head")
+            from .packed_model import install_packing
+
+            install_packing(self.turbo, args)
         self._has_trainable_visual = any(
             param.requires_grad and "visual" in name.split(".") for name, param in self.turbo.named_parameters()
         )
@@ -173,6 +182,13 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             from .routing_replay import install_router_replay
 
             self._routing_replay = install_router_replay(self.turbo, args)
+
+        if getattr(args, "use_rollout_entropy", False):
+            # RL entropy metric: bind the chunked LM head to stash per-token
+            # policy entropy while the GRPO loss forwards run.
+            from .model_utils import install_entropy_head_capture
+
+            install_entropy_head_capture(self.turbo.model)
 
         # MTP (Qwen3.8/qwen4_exp multi-token prediction): scaling applied to
         # the MTP loss stashed by the patched forward; None disables it.
@@ -191,7 +207,17 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         )
         self._model_backup = HostBackups()
         self._optimizer_backup = HostBackups()
-        self._init_optimizer(args, turbo_config)
+        scheduler_steps, warmup_steps = self._init_optimizer(args, turbo_config)
+        from .memory_snapshot import TurboTrainMemorySnapshot
+        from .profiling import TurboTrainProfiler
+
+        self._turbo_profiler = TurboTrainProfiler(turbo_config.run.profile)
+        self._manual_gc = None
+        interval = getattr(turbo_config.run, "manual_gc_interval", 0)
+        if interval:
+            from fsdp_turbo.training.manual_gc import ManualGarbageCollection
+
+            self._manual_gc = ManualGarbageCollection(interval)
 
         from fsdp_turbo.distributed.parallel_state import get_parallel_state
 
@@ -205,6 +231,19 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             )
         self._fsdp_size = int(self.parallel_state.get_group_size("fsdp"))
         self._tp_size = int(self.parallel_state.get_group_size("tp"))
+        self._rl_train_packing = None
+        if self._use_document_packing and not is_sft_mode(args):
+            cp = int(turbo_config.distributed.ulysses_parallel_size)
+            ep = int(self.parallel_state.get_group_size("ep"))
+            self._rl_train_packing = dict(
+                ep_width=max(ep // (cp * self._tp_size), 1),
+                mbs=1,
+                limit=args.max_tokens_per_gpu,
+                cp=cp,
+                ratio=int(self.turbo.model.config.text_config.indexer_compress_ratio),
+            )
+            if not args.max_tokens_per_gpu or args.max_tokens_per_gpu <= 0:
+                raise ValueError("RL document packing requires a positive max_tokens_per_gpu")
         if args.global_batch_size % self._dp_size:
             raise ValueError("global_batch_size must be divisible by the Turbo data group size")
         self._build_same_data_group()
@@ -224,13 +263,9 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             # Same for PLE: the non-VP build force-freezes the n-gram lookup
             # table, which the freeze regexes do not describe.
             self.flops_counter.ple_freeze_state = ple_freeze_state
-        # Turbo builds its MTP depth from the YAML alone (mtp_num_layers +
-        # mtp_loss_scaling_factor); the shared MFU logger must score the
-        # recipe the built model actually applies — MTP only runs when the
-        # SFT forward receives labels, and detach switches live on the built
-        # text config — not the default Megatron-side args flags.
+        # SFT and packed GRPO training pass labels to the configured MTP head.
         self.flops_counter.mtp_state = _resolved_mtp_estimation_state(
-            self.turbo.model, is_sft_mode(args), self._mtp_loss_scaling
+            self.turbo.model, is_sft_mode(args), self._mtp_loss_scaling, packed_rl=self._rl_train_packing is not None
         )
 
         # Initialize the metrics adapter on the primary rank.
@@ -251,6 +286,17 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             resumed_rollout_id = load_checkpoint(
                 args, self.turbo, self.optimizer, self.hf_config, self.tokenizer, self.lr_scheduler
             )
+        # A resumed run may have already passed the absolute snapshot boundary.
+        first_step = (
+            args.start_rollout_id if getattr(args, "_start_rollout_id_explicit", False) else resumed_rollout_id
+        )
+        self._turbo_memory_snapshot = TurboTrainMemorySnapshot(
+            turbo_config.run.memory_snapshot, turbo_config.checkpoint.output_dir, args=args, first_step=first_step
+        )
+        if self._rank == 0:
+            from .runtime_config import log_runtime_config
+
+            log_runtime_config(self, scheduler_steps, warmup_steps)
 
         logger.info(
             f"[fsdp_turbo] actor initialized: dp={self._dp_size} fsdp={self._fsdp_size} tp={self._tp_size} "
@@ -260,7 +306,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         Timer().start("train_wait")
         return resumed_rollout_id
 
-    def _init_optimizer(self, args: Namespace, turbo_config) -> None:
+    def _init_optimizer(self, args: Namespace, turbo_config) -> tuple[int, float]:
         """Initialize the optimizer and its learning-rate schedule."""
         from fsdp_turbo.quantization.cache import hook_optimizer_step
         from fsdp_turbo.training.factories import OptimizerFactory, SchedulerFactory
@@ -282,6 +328,26 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             eps=optimizer_config.adam_epsilon,
             **optimizer_options(turbo_config),
         )
+        self._prefetch_window = None
+        self._prefetch_module = None
+        pattern = getattr(optimizer_config, "prefetch_states_at_backward", None)
+        if pattern and callable(getattr(self.optimizer, "prefetch_states_to_device", None)):
+            from fsdp_turbo.utils.str_match import module_name_match
+
+            for name, module in self.turbo.model.named_modules():
+                if not module_name_match(pattern, name):
+                    continue
+                if self._prefetch_module is not None:
+                    logger.warning(
+                        f"Optimizer prefetch pattern {pattern!r} matches multiple modules. "
+                        f"Only {self._prefetch_module!r} will trigger prefetch. "
+                        "Use a unique module name to control backward overlap."
+                    )
+                    break
+                module.register_full_backward_pre_hook(self._prefetch_optimizer_states)
+                self._prefetch_module = name
+            if self._prefetch_module is None:
+                logger.warning(f"Optimizer state prefetch trigger did not match {pattern!r}")
         hook_optimizer_step(self.turbo, self.optimizer)
         total_steps = (
             int(turbo_config.run.max_steps) if int(turbo_config.run.max_steps) > 0 else max(int(args.num_rollout), 1)
@@ -326,6 +392,8 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 f"to {optimizer_config.min_lr} over {decay_span:g} steps (megatron WarmupDecayLR parity)"
             )
 
+        return total_steps, warmup_span
+
     def _build_same_data_group(self) -> None:
         """Build a Gloo group for ranks sharing one logical DP slot.
 
@@ -337,6 +405,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         coordinates = [None] * dist.get_world_size()
         dist.all_gather_object(coordinates, self._dp_rank, group=get_gloo_group())
         self._same_data_group = None
+        self._same_data_ranks = []
         for data_rank in range(self._dp_size):
             ranks = [rank for rank, coordinate in enumerate(coordinates) if coordinate == data_rank]
             group = dist.new_group(ranks=ranks, backend="gloo")
@@ -377,10 +446,12 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         from .data_parallel import fetch_with_agreement
 
         sampling_config = {"dp_rank": self._dp_rank, "task_name": task_name}
+        if task_name == "train" and self._rl_train_packing is not None:
+            sampling_config["rl_train_packing"] = self._rl_train_packing
         agreement_group = get_gloo_group() if all_data else self._same_data_group
 
         def fetch() -> dict | None:
-            rollout_data, _batch_meta = get_data_from_transfer_queue(
+            rollout_data, batch_meta = get_data_from_transfer_queue(
                 self.args,
                 self.data_system_client,
                 data_fields,
@@ -393,6 +464,18 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 per_rank_fetch=True,
                 synchronize_per_rank_fetch=False,
             )
+            if (
+                rollout_data is not None
+                and self._use_document_packing
+                and (self.turbo.config.relax_performance.uses_global_sft_plan or "rl_train_packing" in sampling_config)
+            ):
+                from relax.utils.data.packed_length_rounds import PLAN_KEY
+
+                try:
+                    envelope = {"ids": list(batch_meta.global_indexes), "metadata": batch_meta.get_all_custom_meta()}
+                except Exception as error:
+                    envelope = {"error": str(error)}
+                rollout_data[PLAN_KEY] = [envelope]
             return rollout_data
 
         def readiness(ready: bool, error: str | None) -> tuple[int, int]:
@@ -420,6 +503,30 @@ class FSDPTurboTrainRayActor(TrainRayActor):
     # ------------------------------------------------------------------
 
     def train(self, rollout_id: int, **_: Any) -> None:
+        completed = False
+        try:
+            if self._manual_gc is not None:
+                self._manual_gc.start()
+            self._train_rollout(rollout_id)
+            self._turbo_memory_snapshot.finish_rollout(rollout_id)
+            completed = True
+        except BaseException as error:
+            # DCP's CheckpointException derives directly from BaseException.
+            if not isinstance(error, (KeyboardInterrupt, SystemExit)):
+                self._turbo_memory_snapshot.on_error(rollout_id, error)
+            raise
+        finally:
+            if not completed or rollout_id + 1 == self.args.num_rollout:
+                try:
+                    if self._manual_gc is not None:
+                        self._manual_gc.close()
+                finally:
+                    try:
+                        self._turbo_memory_snapshot.close()
+                    finally:
+                        self._turbo_profiler.close()
+
+    def _train_rollout(self, rollout_id: int) -> None:
         if self.args.offload_rollout and self.genrm_manager is not None:
             # Offload is idempotent (MultiEngineManager skips when already
             # offloaded), so this also covers the deferred-reward flow where a
@@ -440,7 +547,12 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         if self.args.debug_train_only:
             logger.info(f"[fsdp_turbo] debug train only: rollout_id={rollout_id}")
             rollout_data = get_debug_data(
-                self.args, rollout_id, self.args.global_batch_size // self._dp_size, dp_rank=self._dp_rank
+                self.args,
+                rollout_id,
+                self.args.global_batch_size // self._dp_size,
+                dp_rank=self._dp_rank,
+                rl_packing=self._rl_train_packing,
+                dp_size=self._dp_size,
             )
             post_process_rollout_data(self.args, rollout_data)
             self._train_actor(rollout_id, rollout_data)
@@ -476,14 +588,105 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         rollout_data = _concat_rollout_batches(fetched) if len(fetched) > 1 else fetched[0]
         self._train_actor(rollout_id, rollout_data)
 
-    def _aligned_microbatches(self, lengths: list[int], max_tokens: int | None) -> list[list[int]]:
+    def _aligned_microbatches(
+        self,
+        lengths: list[int],
+        max_tokens: int | None,
+        *,
+        local_batch_size: int | None = None,
+        packed_metadata: list[dict] | None = None,
+    ) -> list[list[int]]:
         from .data_parallel import align_microbatches
 
         micro_batch_size = self.args.micro_batch_size if is_sft_mode(self.args) or not max_tokens else None
-        microbatches = build_microbatches(lengths, max_tokens, micro_batch_size)
+        use_packing = self.turbo.config.relax_performance.use_packing
+        packing_error = None
+        if self._rl_train_packing is not None:
+            micro_batch_size = self._rl_train_packing["mbs"]
+        if use_packing and (
+            self._rl_train_packing is not None or self.turbo.config.relax_performance.uses_global_sft_plan
+        ):
+            from relax.utils.data.packed_length_rounds import packed_microbatches, restore_packed_plans
+
+            plans, error = [], None
+            try:
+                plans = restore_packed_plans(
+                    lengths,
+                    packed_metadata or [],
+                    self._dp_rank,
+                    micro_batch_size,
+                    max_tokens,
+                    int(self.turbo.config.distributed.ulysses_parallel_size),
+                    int(self.turbo.model.config.text_config.indexer_compress_ratio),
+                )
+                if self._rl_train_packing is not None and len(plans) != 1:
+                    raise ValueError("Turbo RL requires one optimizer batch per rollout")
+                if local_batch_size is None and any(p["global_count"] != self.args.global_batch_size for p in plans):
+                    raise ValueError("Packed plan does not match configured GBS")
+            except Exception as exc:
+                error = str(exc)
+            gathered = [None] * dist.get_world_size()
+            dist.all_gather_object(gathered, {"plans": plans, "error": error}, group=get_gloo_group())
+            if any(p["error"] is not None for p in gathered):
+                raise ValueError(f"Invalid packed length-round plan: {[p['error'] for p in gathered]}")
+            microbatches = packed_microbatches([p["plans"] for p in gathered], micro_batch_size, self._dp_size)[
+                self._rank
+            ]
+        elif use_packing:
+            from relax.utils.data.document_packing import document_packs
+
+            try:
+                if not max_tokens:
+                    raise ValueError("Document packing requires a positive token budget")
+                cp = int(self.turbo.config.distributed.ulysses_parallel_size)
+                ratio = int(self.turbo.model.config.text_config.indexer_compress_ratio)
+                microbatches = document_packs(lengths, max_tokens, cp, ratio)
+            except ValueError as error:
+                packing_error = str(error)
+                microbatches = []
+        elif self.turbo.config.relax_performance.sft_length_sorted_rounds:
+            from relax.utils.data.length_sorted_rounds import round_microbatches
+
+            rank_lengths = [None] * dist.get_world_size()
+            dist.all_gather_object(rank_lengths, lengths, group=get_gloo_group())
+            microbatches = round_microbatches(
+                rank_lengths,
+                micro_batch_size,
+                local_batch_size or self.args.global_batch_size // self._dp_size,
+                max_tokens,
+            )
+        else:
+            microbatches = build_microbatches(lengths, max_tokens, micro_batch_size)
         counts = [None] * dist.get_world_size()
-        dist.all_gather_object(counts, (len(microbatches), len(lengths)), group=get_gloo_group())
-        return align_microbatches(microbatches, counts)
+        dist.all_gather_object(counts, packing_error or (len(microbatches), len(lengths)), group=get_gloo_group())
+        if use_packing:
+            for rank, result in enumerate(counts):
+                if isinstance(result, str):
+                    raise ValueError(f"Document packing failed on rank {rank}: {result}")
+        aligned = align_microbatches(microbatches, counts)
+        if self.turbo.config.relax_performance.sft_length_sorted_rounds:
+            logger.info(
+                "[sft_length_rounds] rank=%s data_rank=%s document_lengths=%s groups=%s",
+                self._rank,
+                self._dp_rank,
+                lengths,
+                aligned,
+            )
+        if use_packing or self.turbo.config.relax_performance.sft_length_sorted_rounds:
+            plan = (tuple(lengths), tuple(tuple(batch) for batch in aligned))
+            plans = [None] * len(self._same_data_ranks)
+            dist.all_gather_object(plans, plan, group=self._same_data_group)
+            mismatch = torch.tensor([int(any(other != plan for other in plans))], dtype=torch.int32)
+            dist.all_reduce(mismatch, op=dist.ReduceOp.MAX, group=get_gloo_group())
+            if mismatch.item():
+                raise ValueError("Microbatch plans differ between ranks sharing a CP/TP data slot")
+        if use_packing:
+            logger.info(
+                f"[doc_packing] rank={self._rank} samples={len(lengths)} microbatches={len(aligned)} "
+                f"packed_microbatches={sum(len(batch) > 1 for batch in aligned)} groups={aligned} "
+                f"document_lengths={lengths}"
+            )
+        return aligned
 
     def _mean_data_count(self, local_count: float, device: torch.device) -> float:
         """Use a global count / data_size to offset FSDP gradient averaging."""
@@ -525,10 +728,16 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         if "actor_train" in Timer().start_time:
             Timer().end("actor_train")
         Timer().start("actor_train")
+        self._turbo_profiler.start_step()
+        self._turbo_memory_snapshot.start_step(rollout_id)
 
         device = make_current_torch_device()
+        from relax.utils.data.packed_length_rounds import PLAN_KEY
+
         max_tokens = self.args.max_tokens_per_gpu
-        microbatches = self._aligned_microbatches(rollout_data["total_lengths"], max_tokens)
+        microbatches = self._aligned_microbatches(
+            rollout_data["total_lengths"], max_tokens, packed_metadata=rollout_data.get(PLAN_KEY)
+        )
         # Token counts for the perf logger (perf/actor_train_tokens, tok_per_s).
         Timer().seq_lens = [int(length) for length in rollout_data["total_lengths"]]
 
@@ -541,7 +750,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 device,
             )
             if has_images:
-                raise ValueError("fsdp_turbo image GRPO is not supported")
+                raise ValueError("fsdp_turbo supports text GRPO only; multimodal rollout payloads are unsupported")
         skip_optimizer_step = False
         if is_sft_mode(self.args):
             metrics, skip_optimizer_step = self._train_sft(
@@ -553,7 +762,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             metrics = (
                 {}
                 if skip_optimizer_step
-                else self._train_rl(rollout_id, rollout_data, microbatches, device, mean_step_samples)
+                else self._train_rl(rollout_id, rollout_data, microbatches, device, mean_step_samples, mean_tokens)
             )
 
         if skip_optimizer_step:
@@ -587,6 +796,9 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         # Exclude checkpoint, weight sync, and eval from actor_train.
         Timer().end("actor_train")
 
+        is_train_done = (rollout_id + 1) == self.args.num_rollout
+        self._turbo_profiler.finish_step(last_step=is_train_done)
+
         # Token-mean SFT loss has already been reduced across unique data ranks.
         is_primary = (not dist.is_initialized()) or dist.get_rank() == 0
         if is_primary:
@@ -603,7 +815,6 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             tracking_utils.log(self.args, log_dict, step_key="train/step")
             logger.info(f"step {rollout_id}: {log_dict}")
 
-        is_train_done = (rollout_id + 1) == self.args.num_rollout
         if should_save_checkpoint(self.args, rollout_id + 1):
             self.save_model(rollout_id, force_sync=is_train_done)
 
@@ -611,11 +822,16 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             with timer("update_weights"):
                 self.update_weights()
 
+        # Keep synchronous checkpoint and weight-sync OOMs inside the snapshot window.
+        self._turbo_memory_snapshot.finish_step(rollout_id)
         evaluation_step = evaluation_step_for_rollout(self.args, rollout_id)
         if is_sft_mode(self.args) and should_run_sft_eval(self.args, evaluation_step):
             self._run_sft_eval(rollout_id, evaluation_step)
         if not is_sft_mode(self.args):
             self._run_step_evaluation(rollout_id)
+
+        if self._manual_gc is not None:
+            self._manual_gc.step(rollout_id + 1)
 
         # Close full-step train before the perf logger resets timers, then reopen train_wait.
         Timer().end("train")
@@ -627,6 +843,26 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         # --distributed-timeout-minutes, and the other ranks must not block
         # in the Gloo gather while it runs.
         self._await_final_evaluation(rollout_id)
+
+    def _prefetch_optimizer_states(self, module, grad_output) -> None:
+        window = self._prefetch_window
+        if window is None:
+            return
+        self._prefetch_window = None
+        self.optimizer.prefetch_states_to_device()
+        if self._rank == 0:
+            step, index, total = window
+            logger.info(f"AdamWSwap backward prefetch rollout={step} microbatch={index}/{total}")
+
+    def _backward_microbatch(self, loss, rollout_id: int, mb_idx: int, total: int) -> None:
+        if self._prefetch_module is None or mb_idx + 1 != total:
+            loss.backward()
+            return
+        self._prefetch_window = (rollout_id, mb_idx + 1, total)
+        try:
+            loss.backward()
+        finally:
+            self._prefetch_window = None
 
     def _train_sft(
         self,
@@ -668,7 +904,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 metrics["loss"] = 0.0
         if not skip_optimizer_step:
             self._validate_visual_microbatches(rollout_data, microbatches)
-        for microbatch in microbatches:
+        for mb_idx, microbatch in enumerate(microbatches):
             if skip_optimizer_step:
                 break
             loss, micro_metrics = sft_microbatch_loss(
@@ -681,7 +917,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 per_token_loss=per_token_loss,
                 step_token_count=step_token_count,
             )
-            loss.backward()
+            self._backward_microbatch(loss, rollout_id, mb_idx, len(microbatches))
             for key, value in micro_metrics.items():
                 if key in ("nll_sum", "token_count", "mtp_numerator", "mtp_denominator"):
                     # Preserve raw sums for the exact step token-mean below.
@@ -718,19 +954,19 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         microbatches: list[list[int]],
         device: torch.device,
         mean_step_samples: float,
+        mean_step_tokens: float,
     ) -> dict[str, float]:
         """Accumulate GRPO gradients and metrics for one optimizer batch."""
         metrics: dict[str, float] = defaultdict(float)
+        report_mtp = self._rl_train_packing is not None and self._mtp_loss_scaling
+        if report_mtp:
+            # Keep the reduction order identical even for empty responses.
+            metrics.update(mtp_numerator=0.0, mtp_denominator=0.0)
         if self._routing_replay is not None:
             self._routing_replay.clear()
         from relax.algorithms import get_algorithm
 
         token_global = get_algorithm(self.args.advantage_estimator).advantage_normalization == "token_global"
-        mean_step_tokens = None
-        if token_global or self.args.calculate_per_token_loss:
-            mean_step_tokens = self._mean_data_count(
-                sum(float(mask.sum()) for mask in rollout_data["loss_masks"]), device
-            )
         # Recompute old-policy log-probs unless rollout log-probs are trusted.
         # Mismatch metrics need both sides on hand before the microbatch loop to
         # center the Pearson accumulators on the data-group means.
@@ -771,7 +1007,9 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         rollout_data["returns"] = returns
 
         # RELAX_PROFILE_MB=N profiles the first N GRPO microbatches on the primary rank.
-        profile_mb_count = int(os.environ.get("RELAX_PROFILE_MB", "0") or 0)
+        profile_mb_count = 0
+        if not self._turbo_profiler.enabled:
+            profile_mb_count = int(os.environ.get("RELAX_PROFILE_MB", "0") or 0)
         profile_is_primary = (not dist.is_initialized()) or dist.get_rank() == 0
         log_micro_metrics = os.environ.get("RELAX_LOG_MICRO_METRICS", "1") == "1"
         for mb_idx, microbatch in enumerate(microbatches):
@@ -794,11 +1032,12 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 device,
                 step_sample_count=mean_step_samples,
                 step_token_count=mean_step_tokens,
+                mtp_loss_scaling=self._mtp_loss_scaling if self._rl_train_packing is not None else None,
                 routing_replay=self._routing_replay,
                 rollout_id=rollout_id,
                 consistency_shifts=consistency_shifts,
             )
-            loss.backward()
+            self._backward_microbatch(loss, rollout_id, mb_idx, len(microbatches))
             if self._routing_replay is not None:
                 # Replay rows must stay installed through backward so Turbo's
                 # activation recomputation sees the same expert ids.
@@ -847,7 +1086,15 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                     # them unscaled so the ratio and the n >= 2 check stay valid.
                     metrics[key] += value
                 else:
-                    weight = 1.0 if key == "pg_loss" else len(microbatch) / mean_step_samples
+                    if key in ("pg_loss", "mtp_numerator", "mtp_denominator") or (
+                        key == "entropy_loss" and (token_global or self.args.calculate_per_token_loss)
+                    ):
+                        # Per-token aggregates already carry their share of the
+                        # global token count; sample-mean metrics are weighted
+                        # by this microbatch's sample share instead.
+                        weight = 1.0
+                    else:
+                        weight = len(microbatch) / mean_step_samples
                     metrics[key] += value * weight
         # Global max keys and the max-over-microbatches p99 keys use MAX; the
         # rest are sums scaled by metric_scale and averaged over the data group.
@@ -867,6 +1114,11 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             )
             for key, value in zip(max_keys, reduced_max.tolist()):
                 metrics[key] = value
+        if report_mtp:
+            # Both sums share the same DP divisor, which cancels in the ratio.
+            numerator = metrics.pop("mtp_numerator")
+            denominator = metrics.pop("mtp_denominator")
+            metrics["mtp_loss"] = numerator / denominator if denominator > 0 else 0.0
         finalize_consistency_metrics(metrics)
         metrics.update(self._advantage_return_metrics(rollout_data, advantages, returns, device))
 
@@ -1093,7 +1345,14 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                         time.sleep(0.25)
                         continue
                     batch_index += 1
-                    microbatches = self._aligned_microbatches(eval_data["total_lengths"], max_tokens)
+                    from relax.utils.data.packed_length_rounds import PLAN_KEY
+
+                    microbatches = self._aligned_microbatches(
+                        eval_data["total_lengths"],
+                        max_tokens,
+                        local_batch_size=batch_size,
+                        packed_metadata=eval_data.get(PLAN_KEY),
+                    )
                     self._validate_visual_microbatches(eval_data, microbatches)
                     for microbatch in microbatches:
                         nll, count = sft_microbatch_nll_stats(self.turbo, eval_data, microbatch, device)

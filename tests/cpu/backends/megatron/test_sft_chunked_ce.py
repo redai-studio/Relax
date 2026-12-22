@@ -317,18 +317,42 @@ def test_bypass_restores_sequence_parallel_flag_after_chunked_call():
 # ---------------------------------------------------------------------------
 
 
-def test_bypass_sp_gather_passes_output_grad_false(monkeypatch):
-    """With SP-on, ``_passthrough`` must call
-    ``gather_from_sequence_parallel_region`` with
-    ``tensor_parallel_output_grad=False``.
+@pytest.mark.parametrize(
+    ("head_kind", "expected"),
+    [("mcore", True), ("fused_ce", False), ("adapter", False), ("self_reducing", False)],
+)
+def test_bypass_sp_gather_matches_tp_grad_owner(monkeypatch, head_kind, expected):
+    """Only a native head with suppressible dgrad can delegate TP reduction to
+    the gather."""
 
-    Default ``True`` triggers reduce-scatter backward which double-counts the
-    chunked matmul's input-grad AllReduce, scaling every gradient by TP_size
-    (observed as ~2× grad_norm on TP=2 — the 2026-06-17 bug). Functional check:
-    monkeypatch the gather function with a kwarg-capturing spy and assert.
-    """
-    head = _FakeLmHead(in_features=4, out_features=8)
-    head.sequence_parallel = True  # flip SP on so the gather branch fires
+    class _MCoreHead(_FakeLmHead):
+        disable_grad_reduce = False
+        allreduce_dgrad = False
+
+        def forward(self, *args, **kwargs):
+            assert self.disable_grad_reduce is expected
+            assert not self.allreduce_dgrad
+            return super().forward(*args, **kwargs)
+
+    monkeypatch.setattr("megatron.core.tensor_parallel.layers.ColumnParallelLinear", _MCoreHead)
+    base_head = _FakeLmHead() if head_kind == "self_reducing" else _MCoreHead()
+    base_head.sequence_parallel = True
+
+    if head_kind == "adapter":
+
+        class _AdapterHead(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.to_wrap = base_head
+
+            def forward(self, input_, weight=None, runtime_gather_output=None):
+                return base_head(input_, weight=weight, runtime_gather_output=runtime_gather_output)
+
+        head = _AdapterHead()
+        head.sequence_parallel = base_head.sequence_parallel
+        head.tp_group = base_head.tp_group
+    else:
+        head = base_head
 
     class M(torch.nn.Module):
         def __init__(self):
@@ -351,12 +375,21 @@ def test_bypass_sp_gather_passes_output_grad_false(monkeypatch):
 
     m = M()
     x = torch.randn(3, 4)
-    with _bypass_output_layer(m):
-        m.output_layer(x)  # routes to patched _passthrough → spy_gather
+    with _bypass_output_layer(m, fused_linear_ce=head_kind == "fused_ce") as chunked_head:
+        hidden, _ = m.output_layer(x)
+        if head_kind != "adapter":
+            chunked_head(hidden)
+            assert head.sequence_parallel
+            if head_kind == "self_reducing":
+                # TE MXFP8 heads reduce dx internally and do not expose MCore's switches.
+                assert not hasattr(head, "disable_grad_reduce")
+                assert not hasattr(head, "allreduce_dgrad")
+            else:
+                assert not head.disable_grad_reduce
+                assert not head.allreduce_dgrad
 
-    assert captured_kwargs.get("tensor_parallel_output_grad") is False, (
-        f"_passthrough must pass tensor_parallel_output_grad=False — got "
-        f"kwargs={captured_kwargs}. Default True scales backward grads by TP_size."
+    assert captured_kwargs.get("tensor_parallel_output_grad") is expected, (
+        f"_passthrough must pass tensor_parallel_output_grad={expected} — got kwargs={captured_kwargs}."
     )
 
 

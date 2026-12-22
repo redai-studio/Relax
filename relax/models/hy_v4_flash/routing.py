@@ -5,6 +5,8 @@
 All ranks participate, including empty owners.
 """
 
+from bisect import bisect_left, bisect_right
+from itertools import accumulate
 from typing import Any
 
 import numpy as np
@@ -66,6 +68,7 @@ class Engram(nn.Module):
         self.cfg, self.layer, self.group = cfg, layer, group
         sizes = [s for order in cfg.engram_layer_head_vocab_sizes[str(layer)] for s in order]
         self.rows = sum(sizes)
+        self.boundaries = list(accumulate(sizes, initial=0))
         self.register_buffer("moduli", torch.tensor(sizes, device="cpu"), persistent=False)
         self.register_buffer("offsets", self.moduli.cumsum(0) - self.moduli, persistent=False)
         dim = cfg.engram_n_embed_per_ngram // cfg.engram_n_head_per_ngram
@@ -89,6 +92,18 @@ class Engram(nn.Module):
             self.lookup_per_head_norms[0].weight.numel(),
         ):
             raise ValueError("Invalid Engram owner slice")
+        # A hash head occupies a fixed interval. Only heads that cross a
+        # shard boundary need a duplicate request to another owner.
+        self.head_slices = []
+        offsets = []
+        width = 0
+        for i in range(size):
+            start = bisect_right(self.boundaries, i * self.block) - 1
+            stop = bisect_left(self.boundaries, min((i + 1) * self.block, self.rows))
+            self.head_slices.append(slice(start, stop))
+            offsets.append(width - start)
+            width += stop - start
+        self.head_offsets = torch.tensor(offsets, device=weights.device)
         self.lookup, self.table = lookup.long(), weights.detach()
         self.moduli = self.moduli.to(weights.device)
         self.offsets = self.offsets.to(weights.device)
@@ -116,10 +131,29 @@ class Engram(nn.Module):
         weights = torch.stack([n.weight for n in norms])
         return (F.rms_norm(x.float(), (x.size(-1),)) * weights.float()).to(x.dtype)
 
-    def _lookup(self, ids: Tensor, pos: Tensor, dtype: torch.dtype) -> Tensor:
+    def _packed_lookup(self, rows: Tensor, lengths: list[int]) -> Tensor:
+        """Exchange fixed head spans using host CP lengths, without reading
+        CUDA counts."""
+        widths = [s.stop - s.start for s in self.head_slices]
+        send = [len(rows) * w for w in widths]
+        rank = self.group.rank()
+        recv = [n * widths[rank] for n in lengths]
+        requests = torch.cat([rows[:, s].T.flatten() for s in self.head_slices])
+        local = _Exchange.apply(requests, send, recv, self.group) - rank * self.block
+        # The duplicate from a boundary head can be outside the local table.
+        values = self.table[local.clamp_(0, len(self.table) - 1)]
+        values = _Exchange.apply(values, recv, send, self.group)
+        # Select the true owner on device. No reduction or capacity truncation.
+        index = self.head_offsets[rows // self.block] + torch.arange(rows.size(1), device=rows.device)
+        return values[index * len(rows) + torch.arange(len(rows), device=rows.device)[:, None]]
+
+    def _lookup(self, ids: Tensor, pos: Tensor, dtype: torch.dtype, owner_tokens: list[int] | None = None) -> Tensor:
         rows = self.hash_ids(ids, pos)
-        route = Dispatch(rows.flatten(), self.block, self.group)
-        emb = route.combine(self.table[route.local]).view(*rows.shape, -1).to(dtype)
+        if owner_tokens is not None and len(owner_tokens) > 1:
+            emb = self._packed_lookup(rows, owner_tokens).to(dtype)
+        else:
+            route = Dispatch(rows.flatten(), self.block, self.group)
+            emb = route.combine(self.table[route.local]).view(*rows.shape, -1).to(dtype)
         if self.cfg.engram_fp8_embedding:
             limit = torch.finfo(torch.float8_e4m3fn).max
             scale = emb.abs().amax(-1, keepdim=True).clamp_min(1e-12) / limit
@@ -132,7 +166,7 @@ class Engram(nn.Module):
         if replay is not None and "engram" in replay:
             emb = replay.pop("engram")
         else:
-            emb = self._lookup(ids, pos, streams.dtype)
+            emb = self._lookup(ids, pos, streams.dtype, replay.get("owner_tokens") if replay is not None else None)
             if replay is not None:
                 replay["engram"] = emb
         x = self.norm(emb, self.lookup_per_head_norms).flatten(-2)

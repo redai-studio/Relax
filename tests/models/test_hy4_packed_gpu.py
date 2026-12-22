@@ -252,3 +252,28 @@ def test_sequence_index_preserves_causal_topk_and_exact_ties():
     expected.masked_fill_(cols[None] >= visible[:, None], -torch.inf)
     ids = expected.argsort(dim=-1, descending=True, stable=True)[:, :511]
     torch.testing.assert_close(got.long().sort(1).values, ids.sort(1).values)
+
+
+@pytest.mark.skipif(os.getenv("RELAX_RUN_BLACKWELL_GPU_TESTS") != "1", reason="Requires a large GPU allocation")
+def test_stream_offsets_beyond_signed_int32():
+    from relax.models.hy_v4_flash.streams import StreamMix, StreamProjection
+
+    # Place the entire final token beyond the last signed 32-bit element.
+    n = (1 << 31) // 12288 + 2
+    x = torch.zeros((n, 4, 3072), device="cuda", dtype=torch.bfloat16)
+    x[-1].normal_()
+    x.requires_grad_()
+    gate = torch.ones((n, 4), device="cuda")
+    mixed = StreamMix.apply(x, gate, None)
+    torch.testing.assert_close(mixed[-1], x[-1].float().sum(0).bfloat16())
+    dx = torch.autograd.grad(mixed[-1].float().sum(), x)[0]
+    torch.testing.assert_close(dx[-1], torch.ones_like(dx[-1]))
+    del mixed, dx
+
+    w = torch.randn((4, 12288), device="cuda")
+    last = x[-1:].detach().clone().requires_grad_()
+    expected = StreamProjection.apply(last, w, 1e-6)
+    actual = StreamProjection.apply(x, w, 1e-6)[-1:]
+    torch.testing.assert_close(actual, expected, atol=2e-3, rtol=1e-4)
+    dx = torch.autograd.grad(actual.sum(), x)[0]
+    torch.testing.assert_close(dx[-1:], torch.autograd.grad(expected.sum(), last)[0])

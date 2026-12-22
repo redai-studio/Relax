@@ -37,7 +37,8 @@ def _indexed_work(cfg: Any, lengths: Sequence[int]) -> tuple[int, int]:
         # Pool complete groups, then score only previous groups. The decoder
         # bypasses the frozen indexer entirely when the whole document fits.
         full, rem = divmod(n, group)
-        closed = group * full * (full - 1) // 2 + rem * full
+        # The first limit groups keep every closed group without scoring.
+        closed = group * (full * (full - 1) - limit * (limit - 1)) // 2 + rem * full
         frozen += full * group * (h * d + 2 * d * d)
         frozen += n * heads * (cfg.q_lora_rank * d + h) + closed * heads * (d + 1)
     return pairs, frozen

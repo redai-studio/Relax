@@ -6,6 +6,7 @@ The launcher only needs Python.
 """
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -25,7 +26,7 @@ def write_counts(root: str, routes: dict, cp, width: int) -> None:
             print(json.dumps(dict(zip(routes, counts.tolist(), strict=True))), file=out)
 
 
-def aggregate(root: Path) -> dict[str, list[int]]:
+def aggregate(root: Path, max_tokens: int = 262144) -> dict[str, list[int]]:
     result = {}
     batches = set()
     for first, stop in ((1, 21), (21, 42)):
@@ -39,7 +40,7 @@ def aggregate(root: Path) -> dict[str, list[int]]:
             for key, counts in part.items():
                 if len(counts) != 512 or any(type(x) is not int or x < 0 for x in counts):
                     raise ValueError("Invalid HY4 routing counts")
-                if sum(counts) <= 0 or sum(counts) > 262144 * 16:
+                if not 0 < sum(counts) <= max_tokens * 16:
                     raise ValueError("Invalid HY4 pack size")
                 total = result.setdefault(key, [0] * 512)
                 result[key] = [a + b for a, b in zip(total, counts, strict=True)]
@@ -50,6 +51,6 @@ def aggregate(root: Path) -> dict[str, list[int]]:
 
 if __name__ == "__main__":
     directory = Path(sys.argv[1])
-    data = aggregate(directory)
+    data = aggregate(directory, int(os.environ.get("SEQ_LENGTH", "262144")))
     with (directory / "loads.json").open("x") as f:
         json.dump(data, f)

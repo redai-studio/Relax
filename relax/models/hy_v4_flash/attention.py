@@ -245,7 +245,7 @@ class Attention(nn.Module):
         out = self._flash(q, k, v, cu, longest, cache)
         return self._gated_output(x, out.flatten(1), cache)
 
-    def indexed_packed(self, x, lengths, coordinates, packing, replay, cache=None):
+    def indexed_packed(self, x, lengths, coordinates, packing, cache=None):
         from .fa4 import Flash4
 
         pos, _, _ = packing
@@ -262,12 +262,12 @@ class Attention(nn.Module):
             else:
                 sl = slice(base, base + n)
                 name = ("index", j)
-                if replay is not None and name in replay:
-                    mask = replay[name]
+                if cache is not None and name in cache:
+                    mask = cache.pop(name)
                 else:
                     mask = sparse(x[sl], latent[sl], angles[sl])
-                    if replay is not None:
-                        replay[name] = mask
+                    if cache is not None:
+                        cache[name] = mask
                 blocks.append(
                     Flash4.apply(q[sl], k[sl], v[sl], self.learnable_sink_param, None, n, None, mask, cache, j)
                 )
@@ -305,7 +305,7 @@ class Attention(nn.Module):
             pos, cu, longest = packing
             if self.window or longest <= self.compressed_indexer.limit * self.compressed_indexer.group:
                 return self.packed(x, pos, cu, longest, coordinates, cache)
-            return self.indexed_packed(x, lengths, coordinates, packing, replay, cache)
+            return self.indexed_packed(x, lengths, coordinates, packing, cache)
         positions = coordinates.split(lengths) if coordinates is not None else (None,) * len(lengths)
         return join_rows(
             [self.document(doc, pos) for doc, pos in zip(x.split(lengths), positions, strict=True) if len(doc)]

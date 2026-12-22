@@ -87,3 +87,39 @@ def test_packed_runtime_uses_native_dispatcher_settings():
     args.moe_token_dispatcher_type = "alltoall"
     provider.configure_runtime(args)
     assert provider.dispatch_sms is None and not args.pack_sft_head
+
+
+@pytest.mark.parametrize("rank", [0, 1, 2, 3])
+def test_split_image_features_follow_mirrored_rows(rank):
+    from relax.models.hy_v4_flash.doc_cp import ContextPlan
+
+    cfg = SimpleNamespace(num_hidden_layers=2, hidden_size=3, hc_mult=4, vocab_size=12, image_token_id=9)
+    stage = Stage(cfg, 0, 0)
+    lengths = (16, 8)
+    layout = (((5, 4, 4),), ((1, 2, 4),))
+    ids = torch.ones(1, 24, dtype=torch.long)
+    ids[:, 5:11] = ids[:, 17:20] = 9
+    features = torch.arange(27).float().reshape(9, 3)
+    # The first image crosses the center, and rank 0 owns no image rows.
+    rows = ([0, 1, 14, 15, 16, 23], [2, 3, 12, 13, 17, 22], [4, 5, 10, 11, 18, 21], [6, 7, 8, 9, 19, 20])
+    cp = SimpleNamespace(size=lambda: 4, rank=lambda: rank)
+    full = stage(ids, lengths, image_layout=layout, image_features=features)
+    actual = stage(ids, lengths, image_layout=layout, image_features=features, restore=ContextPlan(lengths, None, cp))
+    torch.testing.assert_close(actual, full[rows[rank]])
+
+
+def test_deepep_fallback_uniform_across_context_replicas(monkeypatch):
+    from relax.models.hy_v4_flash.doc_cp import ContextPlan
+
+    monkeypatch.setattr(torch.distributed, "get_process_group_ranks", lambda group: list(group.ranks))
+    ep = SimpleNamespace(ranks=range(8))
+    for ranks, first in [(range(4), 32768), (range(4, 8), 81920)]:
+        cp = SimpleNamespace(ranks=ranks, size=lambda: 4)
+        plan = ContextPlan((first, 1024, 1024, 1024), None, cp)
+        assert plan.owner_tokens(ep) is None
+    shared = SimpleNamespace(ranks=range(16), size=lambda: 16)
+    assert ContextPlan((262144,), None, shared).owner_tokens(ep) == [16384] * 8
+    assert ContextPlan((1048576,), None, shared).owner_tokens(ep) == [65536] * 8
+    bins = [[i] for i in reversed(range(16))]
+    plan = ContextPlan(tuple(range(1, 17)), bins, shared)
+    assert plan.owner_tokens(SimpleNamespace(ranks=[13, 9])) == [3, 7]
