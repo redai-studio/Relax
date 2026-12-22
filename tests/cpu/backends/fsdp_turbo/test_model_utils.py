@@ -118,10 +118,13 @@ def test_resolved_mtp_estimation_state_defaults_without_detach_flags():
     }
 
 
-def test_resolved_mtp_estimation_state_skips_mtp_without_sft_labels():
-    # RL forwards never pass MTP labels, so the MTP head does not run at all;
-    # an RL actor reusing an MTP-enabled YAML must not count the MTP layer.
+def test_resolved_mtp_estimation_state_counts_only_packed_rl_with_labels():
     model = _MtpModel({"mtp_num_layers": 1, "mtp_detach_lm_head": True})
+    assert _resolved_mtp_estimation_state(model, sft_mode=False, mtp_loss_scaling=0.2, packed_rl=True) == {
+        "enable_mtp_training": True,
+        "mtp_num_layers": 1,
+        "mtp_detach_paths": ("lm-head",),
+    }
     assert _resolved_mtp_estimation_state(model, sft_mode=False, mtp_loss_scaling=0.2) == {
         "enable_mtp_training": False,
         "mtp_num_layers": 0,

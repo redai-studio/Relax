@@ -8,6 +8,60 @@ import pytest
 import torch
 
 
+def test_selective_offload_keeps_chunked_optimizer_state_owned_by_megatron(monkeypatch):
+    optimizer_module = pytest.importorskip("megatron.core.optimizer", exc_type=ImportError)
+    from relax.backends.megatron.weight_update import train_offload
+
+    managed, resident, legacy = [torch.nn.Parameter(torch.ones(3)) for _ in range(3)]
+    flat = torch.arange(3, dtype=torch.float32)
+    model = SimpleNamespace(buffers=[SimpleNamespace(param_data=flat, grad_data=torch.zeros_like(flat))])
+    events = []
+
+    class State(dict):
+        def __init__(self, owner, **values):
+            super().__init__(values)
+            self.owner = owner
+
+        def __setitem__(self, name, value):
+            events.append((self.owner, name))
+            super().__setitem__(name, value)
+
+    managed_state = State("managed", exp_avg=torch.ones(3), exp_avg_sq=torch.full((3,), 2.0))
+    resident_state = State("resident", exp_avg=torch.ones(3), master_param=torch.full((3,), 3.0))
+    legacy_state = State("legacy", exp_avg_sq=torch.full((3,), 4.0))
+    managed_before = dict(managed_state)
+    flat_before = flat.clone()
+
+    def finish_native_copies():
+        assert flat.untyped_storage().nbytes() > 0
+        events.append("native")
+
+    chunked = SimpleNamespace(
+        optimizer=SimpleNamespace(state={managed: managed_state, resident: resident_state}),
+        _optimizer_state_offloader=SimpleNamespace(is_param_offloaded=lambda param: param is managed),
+        synchronize_optimizer_state_for_checkpoint=finish_native_copies,
+    )
+    ordinary = SimpleNamespace(optimizer=SimpleNamespace(state={legacy: legacy_state}))
+    optimizer = object.__new__(optimizer_module.ChainedOptimizer)
+    optimizer.chained_optimizers = [chunked, ordinary]
+    monkeypatch.setattr(train_offload.device_utils, "make_current_torch_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(train_offload, "_PIN_MEMORY", False)
+    monkeypatch.setattr(train_offload, "_NON_BLOCKING", False)
+    strategy = train_offload._SelectiveOffloadStrategy([model], optimizer, SimpleNamespace())
+
+    strategy.offload()
+    assert flat.untyped_storage().nbytes() == 0
+    assert events[0] == "native"
+    strategy.reload()
+
+    torch.testing.assert_close(flat, flat_before)
+    assert events.count("native") == 1
+    assert events.count(("resident", "exp_avg")) == events.count(("resident", "master_param")) == 2
+    assert events.count(("legacy", "exp_avg_sq")) == 2
+    assert not any(isinstance(event, tuple) and event[0] == "managed" for event in events)
+    assert all(managed_state[name] is value for name, value in managed_before.items())
+
+
 @pytest.mark.parametrize("kind", ["frozen_ple", "trainable_ple", "other_cpu_weight"])
 def test_retained_weight_backup_borrows_only_frozen_host_ple(monkeypatch, kind):
     from relax.backends.megatron.weight_update import train_offload as module
