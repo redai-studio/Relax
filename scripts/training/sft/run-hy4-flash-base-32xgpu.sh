@@ -3,12 +3,14 @@
 
 # Recipes: text (default), opensearch, peak (short documents + LPT), 256k and 1m (long trajectories).
 set -eo pipefail
+
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 : "${MODEL_DIR:?Set MODEL_DIR to the parent of Hy4-flash-base}"
 : "${DATA_DIR:?Set DATA_DIR to the dataset root}"
 : "${TRAIN_FILE:?Set TRAIN_FILE to a messages JSONL relative to DATA_DIR}"
 : "${SAVE_DIR:?Set SAVE_DIR to the output root}"
 HF_CHECKPOINT="${MODEL_DIR}/${MODEL_NAME:-Hy4-flash-base}"
+
 if [[ ! -s "${DATA_DIR}/${TRAIN_FILE}" || ! -s "${HF_CHECKPOINT}/model.safetensors.index.json" ]]; then
     echo "Missing Hy4 data or HF index" >&2
     exit 1
@@ -18,8 +20,11 @@ if [[ -z "${RELAX_ENTRYPOINT_MODE:-}" ]]; then
 fi
 source "${SCRIPT_DIR}/../../models/hy4-flash-base.sh"
 
+# Recipe defaults
 recipe="${1:-text}"
-if (( $# )); then shift; fi
+if (( $# )); then
+    shift
+fi
 if [[ "$recipe" == peak ]]; then
     : "${EXP_NAME:?Set a unique EXP_NAME for calibration}"
 fi
@@ -31,19 +36,27 @@ workers=8
 prefetch=128
 in_flight=4
 keep=2
-extra=()
+EVAL_ARGS=()
+PACKED_ARGS=()
+
 case "$recipe" in
     text)
         SEQ_LENGTH="${SEQ_LENGTH:-4096}"
         GLOBAL_BATCH_SIZE="${GLOBAL_BATCH_SIZE:-64}"
-        optimizer=(--lr "${LEARNING_RATE:-1e-5}" --min-lr 1e-6 --lr-warmup-fraction 0.05 --weight-decay 0.1 --adam-beta2 0.95)
         ;;
     opensearch)
-        test -s "$DATA_DIR/val.jsonl" || { echo "Missing OpenSearch-VL validation split" >&2; exit 1; }
+        if [[ ! -s "$DATA_DIR/val.jsonl" ]]; then
+            echo "Missing OpenSearch-VL validation split" >&2
+            exit 1
+        fi
         SEQ_LENGTH="${SEQ_LENGTH:-32768}"
         GLOBAL_BATCH_SIZE="${GLOBAL_BATCH_SIZE:-32}"
         keep=1
-        extra+=(--tool-key tools --eval-prompt-data opensearch_val "$DATA_DIR/val.jsonl" --eval-interval "${EVAL_INTERVAL:-100}")
+        EVAL_ARGS=(
+            --tool-key tools
+            --eval-prompt-data opensearch_val "$DATA_DIR/val.jsonl"
+            --eval-interval "${EVAL_INTERVAL:-100}"
+        )
         ;;
     peak|256k|1m|packed)
         cp_size=16
@@ -71,23 +84,112 @@ case "$recipe" in
             fi
         fi
         in_flight=3
-        extra+=(
-            --actor-num-nodes 4 --actor-num-gpus-per-node 8 --bf16 --micro-batch-size 1
-            --sft-packing-strategy balanced --sft-invalid-multimodal-strategy error
-            --moe-token-dispatcher-type flex --moe-flex-dispatcher-backend deepepv2
-            --moe-flex-dispatcher-num-sms 96 --manual-gc --manual-gc-interval 10
+        PACKED_ARGS=(
+            --actor-num-nodes 4
+            --actor-num-gpus-per-node 8
+            --bf16
+            --micro-batch-size 1
+            --sft-packing-strategy balanced
+            --sft-invalid-multimodal-strategy error
+            --moe-token-dispatcher-type flex
+            --moe-flex-dispatcher-backend deepepv2
+            --moe-flex-dispatcher-num-sms 96
+            --manual-gc
+            --manual-gc-interval 10
             --train-env-vars '{"NCCL_CUMEM_ENABLE":"1"}'
         )
         ;;
-    *) echo "Expected text, opensearch, peak, 256k, 1m or packed" >&2; exit 2 ;;
+    *)
+        echo "Expected text, opensearch, peak, 256k, 1m or packed" >&2
+        exit 2
+        ;;
 esac
+
 if (( GLOBAL_BATCH_SIZE < 1 || (cp_size == 1 && GLOBAL_BATCH_SIZE % 16 != 0) )); then
     echo "GBS must be positive and divisible by 16 for CP1" >&2
     exit 1
 fi
-if (( cp_size == 1 )); then
-    extra+=(--load "$SAVE_DIR/$EXP_NAME" --rollout-shuffle --save "$SAVE_DIR/$EXP_NAME" --save-interval "${SAVE_INTERVAL:-50}" --max-actor-ckpt-to-keep "$keep")
+
+RESOURCE_ARGS=(
+    --resource '{"actor":[1,32],"sft":[1,0]}'
+    --num-data-storage-units 1
+)
+
+CKPT_ARGS=(
+    --hf-checkpoint "$HF_CHECKPOINT"
+    --megatron-to-hf-mode bridge
+)
+
+SFT_ARGS=(
+    --loss-type sft
+    --prompt-data "$DATA_DIR/$TRAIN_FILE"
+    --input-key messages
+    --global-batch-size "$GLOBAL_BATCH_SIZE"
+    --rollout-batch-size "$GLOBAL_BATCH_SIZE"
+    --seq-length "$SEQ_LENGTH"
+    --max-tokens-per-gpu "$((SEQ_LENGTH / cp_size))"
+    --sft-oversize-strategy "$oversize"
+    --use-dynamic-batch-size
+    --calculate-per-token-loss
+    --balance-data
+    --per-rank-fetch
+)
+
+PERF_ARGS=(
+    --tensor-model-parallel-size 1
+    --pipeline-model-parallel-size 2
+    --context-parallel-size "$cp_size"
+    --expert-model-parallel-size 8
+    --expert-tensor-parallel-size 1
+    --recompute-granularity full
+    --recompute-method uniform
+    --recompute-num-layers 1
+    --use-distributed-optimizer
+    --accumulate-allreduce-grads-in-fp32
+    --attention-softmax-in-fp32
+    --attention-dropout 0
+    --hidden-dropout 0
+    --colocate
+    --no-offload-train
+)
+
+OPTIMIZER_ARGS=(
+    --optimizer adam
+    --lr-decay-style cosine
+    --adam-beta1 0.9
+    --adam-eps 1e-8
+    --clip-grad 1.0
+)
+if [[ "$recipe" == text ]]; then
+    OPTIMIZER_ARGS+=(
+        --lr "${LEARNING_RATE:-1e-5}"
+        --min-lr 1e-6
+        --lr-warmup-fraction 0.05
+        --weight-decay 0.1
+        --adam-beta2 0.95
+    )
+else
+    OPTIMIZER_ARGS+=(
+        --lr "${LEARNING_RATE:-5e-6}"
+        --min-lr 0
+        --lr-warmup-fraction 0.1
+        --weight-decay 0
+        --adam-beta2 0.999
+    )
 fi
+
+SAVE_ARGS=()
+if (( cp_size == 1 )); then
+    SAVE_ARGS=(
+        --load "$SAVE_DIR/$EXP_NAME"
+        --rollout-shuffle
+        --save "$SAVE_DIR/$EXP_NAME"
+        --save-interval "${SAVE_INTERVAL:-50}"
+        --max-actor-ckpt-to-keep "$keep"
+    )
+fi
+
+MULTIMODAL_ARGS=()
 if [[ "$recipe" != text ]]; then
     RUNTIME_ENV_JSON="$(python3 - "$cp_size" <<'PY'
 import json, os, sys
@@ -99,39 +201,53 @@ if int(sys.argv[1]) > 1:
 print(json.dumps(env))
 PY
 )"
-    optimizer=(--lr "${LEARNING_RATE:-5e-6}" --min-lr 0 --lr-warmup-fraction 0.1 --weight-decay 0 --adam-beta2 0.999)
-    extra+=(
-        --sft-chunked-logits --sft-logits-chunk-size "$chunk" --recompute-loss-function
+    MULTIMODAL_ARGS=(
+        --sft-chunked-logits
+        --sft-logits-chunk-size "$chunk"
+        --recompute-loss-function
         --apply-chat-template-kwargs '{"preserve_thinking":true,"hy4_opensearch_vl":true}'
-        --seed 42 --multimodal-keys '{"image":"images"}' --image-max-token-num 256 --image-min-token-num 1
-        --sft-prefetch-num-workers "$workers" --sft-prefetch-buffer-size "$prefetch"
-        --sft-max-in-flight-steps "$in_flight" --sft-train-data-prefetch
+        --seed 42
+        --multimodal-keys '{"image":"images"}'
+        --image-max-token-num 256
+        --image-min-token-num 1
+        --sft-prefetch-num-workers "$workers"
+        --sft-prefetch-buffer-size "$prefetch"
+        --sft-max-in-flight-steps "$in_flight"
+        --sft-train-data-prefetch
     )
 fi
+
 submit() {
-    local length
-    length=(--num-epoch "${NUM_EPOCH:-1}")
-    if [[ -n "${NUM_ROLLOUT:-}" ]]; then length=(--num-rollout "$NUM_ROLLOUT"); fi
+    # Calibration overrides both the run length and the experiment name.
+    local -a TRAIN_LENGTH_ARGS=(--num-epoch "${NUM_EPOCH:-1}")
+    if [[ -n "${NUM_ROLLOUT:-}" ]]; then
+        TRAIN_LENGTH_ARGS=(--num-rollout "$NUM_ROLLOUT")
+    fi
+    local -a METRICS_ARGS=(
+        --use-clearml
+        --use-metrics-service
+        --tb-project-name "${PROJECT_NAME:-Relax/sft/hy4}"
+        --tb-experiment-name "$EXP_NAME-$(date +%Y%m%d-%H%M%S)"
+    )
+
     ray job submit ${RAY_NO_WAIT:+--no-wait} \
         --address="${RAY_JOBS_ADDRESS:-http://127.0.0.1:8265}" \
         ${WORKING_DIR:+--working-dir "${WORKING_DIR}"} \
         --runtime-env-json="$RUNTIME_ENV_JSON" \
         -- python3 -m relax.entrypoints.train \
-        --resource '{"actor":[1,32],"sft":[1,0]}' --num-data-storage-units 1 \
-        "${MODEL_ARGS[@]}" "${length[@]}" \
-        --hf-checkpoint "$HF_CHECKPOINT" --megatron-to-hf-mode bridge \
-        --loss-type sft --prompt-data "$DATA_DIR/$TRAIN_FILE" --input-key messages \
-        --global-batch-size "$GLOBAL_BATCH_SIZE" --rollout-batch-size "$GLOBAL_BATCH_SIZE" \
-        --seq-length "$SEQ_LENGTH" --max-tokens-per-gpu "$((SEQ_LENGTH / cp_size))" \
-        --sft-oversize-strategy "$oversize" --use-dynamic-batch-size --calculate-per-token-loss --balance-data --per-rank-fetch \
-        --tensor-model-parallel-size 1 --pipeline-model-parallel-size 2 --context-parallel-size "$cp_size" \
-        --expert-model-parallel-size 8 --expert-tensor-parallel-size 1 \
-        --recompute-granularity full --recompute-method uniform --recompute-num-layers 1 \
-        --use-distributed-optimizer --accumulate-allreduce-grads-in-fp32 --attention-softmax-in-fp32 \
-        --attention-dropout 0 --hidden-dropout 0 --colocate --no-offload-train \
-        --optimizer adam --lr-decay-style cosine --adam-beta1 0.9 --adam-eps 1e-8 --clip-grad 1.0 "${optimizer[@]}" \
-        --use-clearml --use-metrics-service --tb-project-name "${PROJECT_NAME:-Relax/sft/hy4}" \
-        --tb-experiment-name "$EXP_NAME-$(date +%Y%m%d-%H%M%S)" "${extra[@]}" "$@"
+        "${RESOURCE_ARGS[@]}" \
+        "${MODEL_ARGS[@]}" \
+        "${TRAIN_LENGTH_ARGS[@]}" \
+        "${CKPT_ARGS[@]}" \
+        "${SFT_ARGS[@]}" \
+        "${PERF_ARGS[@]}" \
+        "${OPTIMIZER_ARGS[@]}" \
+        "${METRICS_ARGS[@]}" \
+        "${EVAL_ARGS[@]}" \
+        "${PACKED_ARGS[@]}" \
+        "${SAVE_ARGS[@]}" \
+        "${MULTIMODAL_ARGS[@]}" \
+        "$@"
 }
 
 if [[ "$recipe" != peak ]]; then
@@ -144,11 +260,21 @@ loads=""
 overlap=(--overlap-grad-reduce)
 while (( $# )); do
     case "$1" in
-        --expert-loads) loads="${2:?Expected a routing profile}"; shift 2 ;;
-        --no-overlap-grad-reduce) overlap=(); shift ;;
-        *) echo "Unexpected peak option $1" >&2; exit 2 ;;
+        --expert-loads)
+            loads="${2:?Expected a routing profile}"
+            shift 2
+            ;;
+        --no-overlap-grad-reduce)
+            overlap=()
+            shift
+            ;;
+        *)
+            echo "Unexpected peak option $1" >&2
+            exit 2
+            ;;
     esac
 done
+
 if [[ -n "$loads" && ! -s "$loads" ]]; then
     echo "Missing routing profile: $loads" >&2
     exit 1
@@ -160,9 +286,11 @@ if [[ -e "$SAVE_DIR/$EXP_NAME" || -e "$SAVE_DIR/$EXP_NAME-fit" || -e "$profile" 
     exit 1
 fi
 mkdir "$profile"
+
 write_config() {
     python3 -c 'import json, sys; print(json.dumps({sys.argv[1]: sys.argv[2]}))' "$1" "$2" > "$3"
 }
+
 RAY_NO_WAIT=""
 if [[ -z "$loads" ]]; then
     write_config hy4_record_routes "$profile" "$profile/fit.json"
