@@ -5916,6 +5916,21 @@ index c28f28d..ca8f22d 100644
              indexer_topk_idxs_for_loss = indexer_topk_idxs
              if q_padding_mask is not None:
                  indexer_topk_idxs_for_loss = indexer_topk_idxs.masked_fill(
+diff --git a/megatron/core/transformer/experimental_attention_variant/ops/tilelang_sparse_mla_fwd.py b/megatron/core/transformer/experimental_attention_variant/ops/tilelang_sparse_mla_fwd.py
+index 707c453..f6ce944 100644
+--- a/megatron/core/transformer/experimental_attention_variant/ops/tilelang_sparse_mla_fwd.py
++++ b/megatron/core/transformer/experimental_attention_variant/ops/tilelang_sparse_mla_fwd.py
+@@ -116,6 +116,10 @@ def sparse_mla_fwd(  # pragma: no cover
+         )
+     BI = block_I
+     NI = tilelang.cdiv(topk, block_I)
++    # TileLang 0.1.12 can alias the reduction workspace with S_shared when
++    # the pipeline is fully unrolled. Keep at least two iterations in the loop.
++    if NI >= 2:
++        num_stages = min(num_stages, NI - 2)
+     D = dim
+     D_tail = tail_dim
+
 diff --git a/megatron/core/transformer/experimental_attention_variant/qsa.py b/megatron/core/transformer/experimental_attention_variant/qsa.py
 new file mode 100644
 index 0000000..6532363
