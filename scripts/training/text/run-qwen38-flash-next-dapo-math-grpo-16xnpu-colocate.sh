@@ -216,9 +216,8 @@ SGLANG_ARGS=(
     --sglang-attention-backend ascend
     --sglang-pp-size 1
     --sglang-dp-size 1
+    --sglang-attn-dp-size 1
     --sglang-ep-size 1
-    --sglang-enable-dp-attention
-    --sglang-enable-dp-lm-head
     --sglang-disable-radix-cache
     --sglang-mem-fraction-static "${SGLANG_MEM_FRACTION_STATIC:-0.45}"
     --sglang-max-running-requests 64
@@ -312,7 +311,9 @@ import sys
 
 job_env = json.loads(sys.argv[1] or "{}").get("env_vars") or {}
 defaults = {
-    "QWEN38_MEGA_MOE": "1",
+    # Qwen3.8 RL cannot export packed MegaMoE experts. Keep MegaMoE disabled.
+    "QWEN38_MEGA_MOE": "0",
+    "SGL_KERNEL_NPU_SKIP_STANDARD_OPP": "1",
     "QWEN38_HC_IMPL": "npu",
     "QWEN38_QSA_GROUP": "1",
     "QWEN38_QSA_INDEXER_IMPL": "auto",
