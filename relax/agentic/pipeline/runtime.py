@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import os
+import threading
 import time
 import uuid
 from argparse import Namespace
@@ -1218,6 +1219,7 @@ class RuntimeGroupStream:
     recoverable_infra_failed: bool = False
     task_cpu_sessions: set[str] | None = None
     pending_cpu_receipts: set[str] = field(default_factory=set)
+    missing_cpu_receipts: set[str] = field(default_factory=set)
     cpu_release_task: asyncio.Future[None] | None = None
 
 
@@ -1231,22 +1233,40 @@ def agentic_eval_concurrency_from_args(args: Namespace, eval_group_size: int) ->
 
 
 class TaskCpuCleanupFailures:
-    """Track failed groups across every Runtime on one resident loop."""
+    """Wake CPU waiters across resident training and standalone Eval loops."""
 
     def __init__(self) -> None:
-        self.event = asyncio.Event()
+        self._lock = threading.Lock()
+        self._waiters: dict[asyncio.Event, asyncio.AbstractEventLoop] = {}
         # Unstarted groups have no registered stream. Their unique session
         # IDs identify a withdrawal even if the group is later requeued.
         self._groups: set[RuntimeGroupStream | tuple[str, ...]] = set()
 
+    def is_set(self) -> bool:
+        with self._lock:
+            return bool(self._groups)
+
+    async def wait(self) -> None:
+        ready = asyncio.Event()
+        with self._lock:
+            if self._groups:
+                return
+            self._waiters[ready] = asyncio.get_running_loop()
+        try:
+            await ready.wait()
+        finally:
+            with self._lock:
+                del self._waiters[ready]
+
     def record(self, owner: RuntimeGroupStream | tuple[str, ...]) -> None:
-        self._groups.add(owner)
-        self.event.set()
+        with self._lock:
+            self._groups.add(owner)
+            for ready, loop in self._waiters.items():
+                loop.call_soon_threadsafe(ready.set)
 
     def resolve(self, owner: RuntimeGroupStream | tuple[str, ...]) -> None:
-        self._groups.discard(owner)
-        if not self._groups:
-            self.event.clear()
+        with self._lock:
+            self._groups.discard(owner)
 
 
 class RuntimeDomain:
@@ -1698,7 +1718,7 @@ class RuntimeDomain:
         granted = False
         try:
             while not acquire.done() and (observer is None or not observer.done()):
-                failed = asyncio.create_task(self._task_cpu_failures.event.wait())
+                failed = asyncio.create_task(self._task_cpu_failures.wait())
                 waiters = [acquire, failed]
                 if observer is not None:
                     waiters.append(observer)
@@ -1791,7 +1811,7 @@ class RuntimeDomain:
                     )
                     return
                 pending.difference_update(receipt)
-                if not pending and not stream.closing:
+                if not pending and not stream.closing and not stream.missing_cpu_receipts:
                     self._task_cpu_failures.resolve(stream)
                 break
 
@@ -1807,7 +1827,7 @@ class RuntimeDomain:
     def _raise_capacity_cleanup_error(self) -> None:
         if self._capacity_cleanup_error is not None:
             raise self._capacity_cleanup_error
-        if self._task_cpu_failures.event.is_set():
+        if self._task_cpu_failures.is_set():
             raise RuntimeGroupError("Task CPU cleanup failed in a concurrent rollout")
 
     def session_capacity_snapshot(self) -> dict[str, Any] | None:
@@ -1897,6 +1917,15 @@ class RuntimeDomain:
                     for group in progress.groups:
                         stream = shard.group_streams.get(group.group_id)
                         if stream is not None and stream.task_cpu_sessions and not stream.closing:
+                            missing = stream.task_cpu_sessions.intersection(group.resource_release_failed_session_ids)
+                            if missing - stream.missing_cpu_receipts:
+                                stream.missing_cpu_receipts.update(missing)
+                                self._task_cpu_failures.record(stream)
+                                self._state_changed.set()
+                                self._schedule_cleanup(
+                                    self._mark_unconfirmed_task_cpus(tuple(missing)),
+                                    f"missing-task-cpus:{stream.group_id}",
+                                )
                             released = stream.task_cpu_sessions.intersection(group.resource_released_session_ids)
                             if released:
                                 stream.pending_cpu_receipts.update(released)
@@ -2146,6 +2175,8 @@ class RuntimeDomain:
                 tasks = (stream.preparation_task, ref) if stream.preparation_task is not None else (ref,)
                 outcomes = await asyncio.gather(*tasks, return_exceptions=True)
                 receipt = outcomes[-1]
+                if isinstance(receipt, (MissingSessionResourceReceipt, UnconfirmedSessionResources)):
+                    await self._release_task_cpus(stream, receipt.released_session_ids)
                 if isinstance(receipt, BaseException):
                     raise receipt
                 if stream.task_cpu_sessions is not None:

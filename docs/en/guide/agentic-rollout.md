@@ -632,8 +632,7 @@ requests wait. Partial rollout, fully async, and dynamic global batch size retai
 
 ### External task CPU budget
 
-Use the existing `--custom-config-path` YAML file to set a shared budget for train and Eval.
-Omit `task_cpu_budget` or set it to zero to disable reservations. Named pools are optional.
+Use the existing `--custom-config-path` YAML file to set a shared budget for train and Eval. Omit `task_cpu_budget` or set it to zero to disable reservations. Named pools are optional.
 
 ```yaml
 agentic:
@@ -643,8 +642,7 @@ agentic:
     b: 16
 ```
 
-Pool capacities must be positive integers and add up to the budget. Set a positive integer
-`metadata.task_cpus` for each training and evaluation sample. Each Group must fit in a single pool. The coordinator admits the earliest queued Group that fits. If cleanup retries exhaust without a receipt, the affected CPUs remain reserved. Training and Eval share the cleanup failure signal so pending Groups fail without waiting for paused training tasks to release their CPUs. The executor reads `RELAX_TASK_CPU_POOL` and enforces physical allocation. Leave enough room for Eval while paused training tasks hold resources.
+Pool capacities must be positive integers and add up to the budget. Set a positive integer `metadata.task_cpus` for each training and evaluation sample. Each Group must fit in a single pool. The coordinator admits the earliest queued Group that fits. If cleanup retries exhaust without a receipt, the affected CPUs remain reserved. Training and Eval share the cleanup failure signal so pending Groups fail without waiting for paused training tasks to release their CPUs. The executor reads `RELAX_TASK_CPU_POOL` and enforces physical allocation. Leave enough room for Eval while paused training tasks hold resources.
 
 With the budget enabled, the agent must write a JSON receipt to `RELAX_RESOURCE_RELEASE_PATH` after cleanup. Set `schema` to 1 and `status` to `released`. Copy `RELAX_SESSION_ID` into `session_id` and `RELAX_RESOURCE_RELEASE_NONCE` into `nonce`. The runtime returns each reservation after confirming process exit and the receipt.
 

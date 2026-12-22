@@ -1092,11 +1092,6 @@ class AgenticResidentPipeline:
                 raise outcome
 
 
-def _resident_task_cpu_failure() -> TaskCpuCleanupFailures | None:
-    # Standalone Eval may run on a separate event loop and cannot share asyncio.Event.
-    return _RESIDENT_TASK_CPU_FAILURE if asyncio.get_running_loop() is _RESIDENT_ASYNC_LOOP else None
-
-
 async def _init_agentic_resident_pipeline_async(
     args: Namespace,
     data_source: Any,
@@ -1130,7 +1125,7 @@ async def _init_agentic_resident_pipeline_async(
             args,
             "train",
             concurrency,
-            task_cpu_failure=_resident_task_cpu_failure(),
+            task_cpu_failure=_RESIDENT_TASK_CPU_FAILURE,
         )
         prepare_domain = PrepareDomain(
             "train",
@@ -1543,7 +1538,7 @@ async def _eval_rollout(
             args,
             "eval",
             eval_concurrency,
-            task_cpu_failure=_resident_task_cpu_failure(),
+            task_cpu_failure=_RESIDENT_TASK_CPU_FAILURE,
         )
         try:
             scored_groups = await _eval_groups(

@@ -601,8 +601,7 @@ batch size 保留原有模式约束。
 
 ### 外部任务 CPU 预算
 
-在已有的 `--custom-config-path` YAML 文件中配置训练和评测共用的 CPU 预算。
-省略 `task_cpu_budget` 或设为 0 即关闭限制。资源池可选。
+在已有的 `--custom-config-path` YAML 文件中配置训练和评测共用的 CPU 预算。省略 `task_cpu_budget` 或设为 0 即关闭限制。资源池可选。
 
 ```yaml
 agentic:
@@ -612,8 +611,7 @@ agentic:
     b: 16
 ```
 
-各池容量须为正整数，总和须等于预算。每个训练和评测样本须在 `metadata.task_cpus` 中指定正整数。
-整组任务必须能放入同一个池。调度器按排队顺序选择当前能放入池中的第一组。若清理重试后仍缺少回执，对应配额继续扣留。训练和评测共享清理失败通知，等待中的组会报错退出，避免等待已暂停的训练组释放资源。执行器通过 `RELAX_TASK_CPU_POOL` 获取池名并负责实际资源分配。为并行评测留足资源，避免已暂停的训练任务占满所有池。
+各池容量须为正整数，总和须等于预算。每个训练和评测样本须在 `metadata.task_cpus` 中指定正整数。整组任务必须能放入同一个池。调度器按排队顺序选择当前能放入池中的第一组。若清理重试后仍缺少回执，对应配额继续扣留。训练和评测共享清理失败通知，等待中的组会报错退出，避免等待已暂停的训练组释放资源。执行器通过 `RELAX_TASK_CPU_POOL` 获取池名并负责实际资源分配。为并行评测留足资源，避免已暂停的训练任务占满所有池。
 
 开启预算后，外部任务须在清理资源后向 `RELAX_RESOURCE_RELEASE_PATH` 写入 JSON 回执。设置 `schema` 为 1、`status` 为 `released`，并分别从 `RELAX_SESSION_ID` 和 `RELAX_RESOURCE_RELEASE_NONCE` 读取 `session_id` 和 `nonce`。框架确认进程退出和回执后才归还对应配额。
 

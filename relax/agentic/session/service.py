@@ -1525,6 +1525,7 @@ class ResidentGroup:
     result_cells: Dict[str, _SessionResultCell]
     sessions: list["_SessionRecord"]
     resource_released_session_ids: set[str] = field(default_factory=set)
+    resource_release_failed_session_ids: set[str] = field(default_factory=set)
     requires_resource_release: bool = False
     resource_cleanup_tasks: set[asyncio.Task[None]] = field(default_factory=set)
     ownership: GroupOwnership = GroupOwnership.PREPARE
@@ -1850,6 +1851,7 @@ class AgenticSessionShard:
                     interrupted=group.interrupted,
                     protected=group.protected,
                     resource_released_session_ids=tuple(sorted(group.resource_released_session_ids)),
+                    resource_release_failed_session_ids=tuple(sorted(group.resource_release_failed_session_ids)),
                     all_first_ir_arrived=group.all_first_ir_arrived,
                 )
                 for group in groups
@@ -2385,16 +2387,17 @@ class AgenticSessionShard:
                 pending += 1
             elif not task.cancelled() and (error := task.exception()) is not None:
                 raise error
+        receipt = tuple(sorted(group.resource_released_session_ids))
         if pending:
             raise UnconfirmedSessionResources(
                 f"Unconfirmed task resources for {group.group_id}: {len(missing)} Session(s), "
-                f"{pending} cleanup task(s) pending"
+                f"{pending} cleanup task(s) pending",
+                receipt,
             )
         if missing:
             raise MissingSessionResourceReceipt(
-                f"Cleanup ended without release receipts for {group.group_id}: {sorted(missing)}"
+                f"Cleanup ended without release receipts for {group.group_id}: {sorted(missing)}", receipt
             )
-        receipt = tuple(sorted(group.resource_released_session_ids))
         self._resource_release_receipts[group.group_id] = receipt
         return receipt
 
@@ -4479,19 +4482,21 @@ class AgenticSessionShard:
         async def cleanup_process() -> None:
             try:
                 await resources.process.terminate_and_join()
-                if (
-                    not group.requires_resource_release
-                    or getattr(resources.process, "resource_released", False) is True
-                ):
+                if not group.requires_resource_release:
                     session.process_released.set()
             finally:
                 if session.observation is not None:
                     session.observation.finish_process(resources.process)
-                # A retry keeps this member's credit until its replacement exits.
-                if group.requires_resource_release and getattr(resources.process, "resource_released", False) is True:
-                    session.process_released.set()
+                if group.requires_resource_release:
+                    released = getattr(resources.process, "resource_released", False) is True
+                    if released:
+                        session.process_released.set()
+                    # A retry keeps this member's credit until its replacement exits.
                     if not session.retrying:
-                        group.resource_released_session_ids.add(session.result_session_id)
+                        if released:
+                            group.resource_released_session_ids.add(session.result_session_id)
+                        else:
+                            group.resource_release_failed_session_ids.add(session.result_session_id)
                         self._notify_state_change(group)
 
         operations = [asyncio.create_task(cleanup_backend(), name=f"backend-cleanup:{session.session_id}")]

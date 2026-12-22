@@ -29,12 +29,15 @@ class TaskCpuBudget:
         self.pool_used = dict.fromkeys(self.pools, 0)
         self.session_pools: dict[str, str] = {}
         self.capacity = capacity
-        self.used = 0
         self.peak = 0
         self.reserved: dict[str, int] = {}
         self.waiting: dict[str, dict[str, int]] = {}
         self.closed: set[str] = set()
         self.unconfirmed: set[str] = set()
+
+    @property
+    def used(self) -> int:
+        return sum(self.pool_used.values())
 
     def reserve(self, group_id: str, costs: dict[str, int]) -> dict[str, Any]:
         if not self.capacity:
@@ -72,7 +75,6 @@ class TaskCpuBudget:
             self.reserved.update(costs)
             self.session_pools.update(dict.fromkeys(costs, pool))
             self.pool_used[pool] += sum(costs.values())
-            self.used += sum(costs.values())
             self.peak = max(self.peak, self.used)
         return self.snapshot() | {"granted": granted, "pool": pool if granted else None}
 
@@ -86,7 +88,6 @@ class TaskCpuBudget:
             self.closed.add(session_id)
         self.unconfirmed.discard(session_id)
         cpus = self.reserved.pop(session_id, 0)
-        self.used -= cpus
         if pool := self.session_pools.pop(session_id, None):
             self.pool_used[pool] -= cpus
         for group_id, costs in list(self.waiting.items()):

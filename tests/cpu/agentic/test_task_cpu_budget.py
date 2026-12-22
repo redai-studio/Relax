@@ -1,12 +1,17 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import asyncio
+from contextlib import AsyncExitStack
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
 from relax.agentic.session.task_budget import TaskCpuBudget
+
+
+def _runtime_args(budget: int, **kwargs) -> SimpleNamespace:
+    return SimpleNamespace(agentic={"task_cpu_budget": budget}, agent_env=[], use_opd=False, **kwargs)
 
 
 def test_disabled_and_validation():
@@ -94,7 +99,6 @@ async def test_coordinator_wakes_waiting_group_when_capacity_is_released():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["start", "cancel", "defer"])
 async def test_runtime_acquires_once_before_starting_group(outcome):
-    from argparse import Namespace
     from unittest.mock import Mock
 
     from relax.agentic.pipeline import GroupInput
@@ -121,7 +125,7 @@ async def test_runtime_acquires_once_before_starting_group(outcome):
     )
     binding = _SessionShardBinding("shard", SimpleNamespace(start_group=SimpleNamespace(remote=launch)))
     runtime = RuntimeDomain(
-        Namespace(rollout_global_dataset=True, agentic={"task_cpu_budget": 80}, agent_env=[], use_opd=False),
+        _runtime_args(80, rollout_global_dataset=True),
         "train",
         [binding],
         concurrency=1,
@@ -201,43 +205,14 @@ def test_pending_train_group_cannot_block_eval_that_fits(pools):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("infra_failed", [False, True])
-async def test_missing_cpu_receipt_wakes_local_and_shared_waiters(infra_failed):
-    from relax.agentic.pipeline.runtime import (
-        RuntimeDomain,
-        RuntimeGroupError,
-        RuntimeGroupStream,
-        _SessionShardBinding,
-    )
-    from relax.agentic.session.admission_coordinator import AdmissionCoordinator
+async def test_missing_cpu_receipt_wakes_local_and_shared_waiters(cleanup_pair, infra_failed):
+    from relax.agentic.pipeline import RuntimeGroupError
 
-    owner = object.__new__(AdmissionCoordinator.__ray_metadata__.modified_class)
-    owner._task_cpu_budget = TaskCpuBudget(4)
-    owner._task_cpu_changed = asyncio.Event()
-    await owner.acquire_task_cpus("first", {"running": 2})
+    owner, create = cleanup_pair
+    runtime, stream = create("train", "running", concurrency=2)
+    stream.recoverable_infra_failed = infra_failed
+    await owner.acquire_task_cpus(stream.group_id, {"running": 2})
     await owner.acquire_task_cpus("tail", {"paused": 2})
-    coordinator = SimpleNamespace(
-        acquire_task_cpus=SimpleNamespace(remote=owner.acquire_task_cpus),
-        release_task_cpus=SimpleNamespace(remote=owner.release_task_cpus),
-        mark_task_cpus_unconfirmed=SimpleNamespace(remote=owner.mark_task_cpus_unconfirmed),
-    )
-    shard = _SessionShardBinding(
-        "shard", SimpleNamespace(release_group=SimpleNamespace(remote=AsyncMock(return_value=())))
-    )
-    runtime = RuntimeDomain(
-        SimpleNamespace(agentic={"task_cpu_budget": 4}, agent_env=[], use_opd=False),
-        "train",
-        [shard],
-        concurrency=2,
-        admission_coordinator=coordinator,
-    )
-    stream = RuntimeGroupStream(
-        "first",
-        shard,
-        asyncio.get_running_loop().create_future(),
-        (),
-        task_cpu_sessions={"running"},
-        recoverable_infra_failed=infra_failed,
-    )
     local = asyncio.create_task(runtime._acquire_task_cpus("train", {"t": 1}, None))
     shared = asyncio.create_task(owner.acquire_task_cpus("eval", {"e": 1}))
     async with asyncio.timeout(3):
@@ -302,7 +277,7 @@ async def test_eval_withdraws_when_train_cannot_report_missing_receipt(failures)
         "shard", SimpleNamespace(release_group=SimpleNamespace(remote=AsyncMock(return_value=())))
     )
     failure = TaskCpuCleanupFailures()
-    args = SimpleNamespace(agentic={"task_cpu_budget": 4}, agent_env=[], use_opd=False)
+    args = _runtime_args(4)
     train = RuntimeDomain(args, "train", [shard], 2, coordinator, task_cpu_failure=failure)
     evaluation = RuntimeDomain(args, "eval", [shard], 1, coordinator, task_cpu_failure=failure)
     stream = RuntimeGroupStream(
@@ -346,7 +321,7 @@ def cleanup_pair():
         mark_task_cpus_unconfirmed=SimpleNamespace(remote=owner.mark_task_cpus_unconfirmed),
     )
     failure = TaskCpuCleanupFailures()
-    args = SimpleNamespace(agentic={"task_cpu_budget": 4}, agent_env=[], use_opd=False)
+    args = _runtime_args(4)
 
     def create(mode, sid, concurrency=1, *, shared=True):
         handle = SimpleNamespace(
@@ -508,6 +483,7 @@ async def test_early_release_failure_keeps_observing_the_next_group(cleanup_pair
             protected=False,
             all_first_ir_arrived=True,
             takeable_session_ids=receipts[group_id],
+            resource_release_failed_session_ids=(),
             resource_released_session_ids=receipts[group_id],
         )
         return SimpleNamespace(revision=revision + 1, groups=(group,))
@@ -606,6 +582,7 @@ async def test_paused_group_retries_cpu_receipt_without_another_revision(cleanup
             protected=False,
             all_first_ir_arrived=True,
             takeable_session_ids=(),
+            resource_release_failed_session_ids=(),
             resource_released_session_ids=("done",),
         )
         return SimpleNamespace(revision=revision + 1, groups=(group,))
@@ -637,7 +614,7 @@ async def test_paused_group_retries_cpu_receipt_without_another_revision(cleanup
             assert owner._task_cpu_budget.unconfirmed == {"done"}
             # A later confirmed receipt must recover this group alone.
             await progress.put(None)
-            while train._task_cpu_failures.event.is_set():
+            while train._task_cpu_failures.is_set():
                 await asyncio.sleep(0)
             assert not owner._task_cpu_budget.unconfirmed
         else:
@@ -678,6 +655,7 @@ async def test_paused_group_receipt_arriving_during_last_lost_ack(cleanup_pair, 
             protected=False,
             all_first_ir_arrived=True,
             takeable_session_ids=(),
+            resource_release_failed_session_ids=(),
             resource_released_session_ids=await progress.get(),
         )
         return SimpleNamespace(revision=revision + 1, groups=(group,))
@@ -705,16 +683,104 @@ async def test_paused_group_receipt_arriving_during_last_lost_ack(cleanup_pair, 
         await progress.put(("a",))
         if recover:
             assert await waiting == "default"
-            assert not train._task_cpu_failures.event.is_set()
+            assert not train._task_cpu_failures.is_set()
             assert not stream.pending_cpu_receipts
             await owner.release_task_cpus(("e",))
         else:
             with pytest.raises(RuntimeError, match="Unconfirmed task CPU"):
                 await waiting
             assert owner._task_cpu_budget.unconfirmed == {"b"}
-            assert train._task_cpu_failures.event.is_set()
+            assert train._task_cpu_failures.is_set()
         assert calls == [{"a"}] * 3 + [{"a", "b"}] * 3
         shard.handle.drop_group = SimpleNamespace(remote=AsyncMock(return_value=("a", "b", "paused")))
         await train.shutdown()
-    assert not train._task_cpu_failures.event.is_set()
+    assert not train._task_cpu_failures.is_set()
     assert owner._task_cpu_budget.used == 0
+
+
+@pytest.mark.asyncio
+async def test_eval_cpu_waiter_on_separate_loop_observes_train_failure(cleanup_pair):
+    from relax.agentic.pipeline import RuntimeGroupError
+
+    _, create = cleanup_pair
+    train, stream = create("train", "t")
+    evaluation, _ = create("eval", "e")
+    loop = asyncio.get_running_loop()
+    waiting = asyncio.Event()
+
+    async def acquire(*args):
+        # The failure waiter is already scheduled. Notify training on
+        # the next loop turn, once the wait is registered.
+        asyncio.get_running_loop().call_soon(loop.call_soon_threadsafe, waiting.set)
+        await asyncio.Event().wait()
+
+    async def admit():
+        async with asyncio.timeout(2):
+            await evaluation._acquire_task_cpus("eval", {"e": 1}, None)
+
+    evaluation._admission_coordinator.acquire_task_cpus.remote = acquire
+    evaluation._admission_coordinator.release_task_cpus.remote = AsyncMock()
+    pending = asyncio.create_task(asyncio.to_thread(asyncio.run, admit(), debug=False))
+    await asyncio.wait_for(waiting.wait(), 2)
+    train._task_cpu_failures.record(stream)
+    with pytest.raises(RuntimeGroupError, match="cleanup failed"):
+        await asyncio.wait_for(pending, 1)
+    evaluation._admission_coordinator.release_task_cpus.remote.assert_awaited_once_with(("e",), cancelled=True)
+
+
+@pytest.mark.asyncio
+async def test_missing_receipt_wakes_eval_before_paused_sibling_finishes(cleanup_pair):
+    from relax.agentic.pipeline import GroupInput, RuntimeGroupError
+    from relax.utils.types import Sample
+    from tests.cpu.agentic.test_eager_session_generation import eventually, harness
+
+    owner, create = cleanup_pair
+    evaluation, _ = create("eval", "e", shared=False)
+    async with asyncio.timeout(5), AsyncExitStack() as stack:
+        h = await stack.enter_async_context(harness(agentic={"task_cpu_budget": 4}, partial_rollout=True))
+        try:
+            h.runtime._admission_coordinator = evaluation._admission_coordinator
+            h.shard._resource_release_receipts = {}
+            group = GroupInput("g", [Sample(prompt="p", index=i, metadata={"task_cpus": 2}) for i in range(2)])
+            stream = await h.runtime.prepare_group(group)
+            done, paused = h.shard._groups[stream.group_id].sessions
+            h.processes[paused.session_id].resource_released = True
+            pending = asyncio.create_task(evaluation._acquire_task_cpus("eval", {"e": 2}, None))
+            await eventually(lambda: bool(owner._task_cpu_budget.waiting))
+            await h.shard._finish_session(done, None)
+            with pytest.raises(RuntimeError, match="Unconfirmed task CPU"):
+                await asyncio.wait_for(pending, 2)
+            assert owner._task_cpu_budget.unconfirmed == {done.session_id}
+            assert owner._task_cpu_budget.used == 4
+            assert not paused.process_released.is_set()
+        finally:
+            with pytest.raises(RuntimeGroupError, match="shutdown has unconfirmed task CPU"):
+                await stack.aclose()
+        assert owner._task_cpu_budget.reserved == {done.session_id: 2}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pending", [False, True])
+async def test_partial_cleanup_receipt_releases_only_confirmed_members(cleanup_pair, monkeypatch, pending):
+    from relax.agentic.session import service
+
+    owner, create = cleanup_pair
+    train, stream = create("train", "lost")
+    stream.task_cpu_sessions.add("done")
+    await owner.acquire_task_cpus("train", {"done": 2, "lost": 2})
+    shard = object.__new__(service.AgenticSessionShard.__ray_metadata__.modified_class)
+    cells = {sid: service._SessionResultCell() for sid in ("done", "lost")}
+    group = service.ResidentGroup("train", "train", cells, [], requires_resource_release=True)
+    group.resource_released_session_ids.add("done")
+    monkeypatch.setattr(service, "_RESOURCE_CLEANUP_TIMEOUT_S", 0)
+    if pending:
+        group.resource_cleanup_tasks.add(asyncio.get_running_loop().create_future())
+
+    async def close(group_id):
+        return await shard._collect_resource_release(group)
+
+    stream.shard.handle.release_group.remote.side_effect = close
+    await asyncio.wait_for(train._cleanup_group_rpc(stream, drop=False), 2)
+    assert owner._task_cpu_budget.reserved == {"lost": 2}
+    assert owner._task_cpu_budget.unconfirmed == {"lost"}
+    assert stream.task_cpu_sessions == {"lost"}

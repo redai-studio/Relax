@@ -27,11 +27,19 @@ class RuntimeGroupError(RuntimeError):
     """Failure of one actor-local resident Group."""
 
 
-class UnconfirmedSessionResources(RuntimeGroupError):
+class _ResourceReleaseError(RuntimeGroupError):
+    """Preserve confirmed member receipts when a sibling cannot be released."""
+
+    def __init__(self, message: str, released_session_ids: Tuple[str, ...] = ()) -> None:
+        super().__init__(message)
+        self.released_session_ids = released_session_ids
+
+
+class UnconfirmedSessionResources(_ResourceReleaseError):
     """Physical cleanup is still running and can produce a receipt."""
 
 
-class MissingSessionResourceReceipt(RuntimeGroupError):
+class MissingSessionResourceReceipt(_ResourceReleaseError):
     """Physical cleanup ended without proof of release."""
 
 
@@ -55,6 +63,7 @@ class SessionGroupProgress:
     protected: bool
     resource_released_session_ids: Tuple[str, ...] = ()
     all_first_ir_arrived: bool = False
+    resource_release_failed_session_ids: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
