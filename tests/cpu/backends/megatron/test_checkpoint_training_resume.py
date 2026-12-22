@@ -66,6 +66,52 @@ def _native_checkpoint_runtime(tmp_path, monkeypatch, *, num_layers, hidden_size
         dist.destroy_process_group()
 
 
+@pytest.mark.parametrize("optimizer_kind", ["regular", "stub", "none"])
+def test_torch_dist_resume_with_no_save_optim(optimizer_kind: str) -> None:
+    """Future saves may omit state that a resume still needs."""
+    from types import SimpleNamespace
+
+    pytest.importorskip("megatron.training.state")
+    from megatron.training.checkpointing import generate_state_dict
+
+    model = _Model(2, 1)
+    adam = torch.optim.AdamW(model.parameters())
+    scheduler = torch.optim.lr_scheduler.StepLR(adam, step_size=2)
+    args = SimpleNamespace(ckpt_format="torch_dist", no_save_optim=True, no_save_rng=True)
+
+    # Only the sharding adapters are needed here. Avoid process group discovery.
+    shard = SimpleNamespace(sharded_state_dict=lambda **kwargs: model.state_dict())
+    optimizer = None
+    if optimizer_kind != "none":
+        optimizer = SimpleNamespace(
+            is_stub_optimizer=optimizer_kind == "stub",
+            sharded_state_dict=lambda model_state, **kwargs: adam.state_dict(),
+        )
+
+    def state(*, loading: bool) -> dict:
+        return generate_state_dict(
+            args,
+            [shard],
+            optimizer,
+            scheduler,
+            None,
+            model_sd_kwargs={"metadata": {}},
+            optim_sd_kwargs={"metadata": {}, "is_loading": loading},
+        )
+
+    request = state(loading=True)
+    if optimizer_kind == "regular":
+        assert request["optimizer"] == adam.state_dict()
+    else:
+        assert "optimizer" not in request
+    assert request["opt_param_scheduler"] == scheduler.state_dict()
+
+    saved = state(loading=False)
+    assert "optimizer" not in saved
+    assert "opt_param_scheduler" not in saved
+    assert args.no_save_optim is True
+
+
 def test_checkpoint_restores_scheduler_samples_independently_of_iteration(tmp_path, monkeypatch):
     state_module = pytest.importorskip("megatron.training.state")
     from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
