@@ -475,3 +475,27 @@ def test_preparation_error_exchange_raises_when_any_rank_failed(monkeypatch):
     with pytest.raises(RuntimeError, match="Weight payload preparation failed.*pin memory alloc failed"):
         wu.raise_if_any_rank_failed(None, group, "Weight payload preparation failed")
     assert gathers == [None]
+
+
+def test_kimi_expert_export_round_trip(tmp_path):
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    from relax.backends.fsdp_turbo import model_utils as mu
+
+    stem = "language_model.model.layers.1.block_sparse_moe.experts"
+    keys = {
+        f"{stem}.7.{key}.weight": torch.randn(shape) for key, shape in (("w1", (6, 4)), ("w3", (6, 4)), ("w2", (4, 6)))
+    }
+    save_file(keys, tmp_path / "model.safetensors")
+    with safe_open(tmp_path / "model.safetensors", framework="pt") as reader:
+        for kind, shape in (("gate_up_proj", (1, 4, 12)), ("down_proj", (1, 6, 4))):
+            name = f"{stem}.{kind}"
+            assert wu._is_fused_expert_param(name)
+            fused = torch.empty(shape)
+            for shard_id, piece in enumerate(fused.chunk(2, dim=1)):
+                mu._copy_kimi_experts(name, piece, (7, shard_id * piece.size(1), 0), shape[1], reader.get_slice, keys)
+            output = dict(wu._export_expert_row(name, 7, fused[0]))
+            assert len(output) == (2 if kind == "gate_up_proj" else 1)
+            for k, value in output.items():
+                torch.testing.assert_close(value, keys[k])

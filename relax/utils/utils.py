@@ -175,8 +175,17 @@ def _has_multimodal_payload(value: Any) -> bool:
     return bool(value)
 
 
-def _validate_turbo_rollout_payload(args: Any, train_data: Any) -> None:
+def _requires_text_only_turbo_rollouts(args: Any) -> bool:
     if args.train_backend != "fsdp_turbo" or getattr(args, "loss_type", None) == "sft":
+        return False
+    from relax.utils.model_assets import get_local_model_assets
+
+    _, config = get_local_model_assets(getattr(args, "hf_checkpoint", None))
+    return config.get("model_type") not in ("kimi_k31", "kimi_k31_pro")
+
+
+def _validate_turbo_rollout_payload(args: Any, train_data: Any) -> None:
+    if not _requires_text_only_turbo_rollouts(args):
         return
     get_field = train_data.get_non_tensor if isinstance(train_data, TensorDictBase) else train_data.get
     if any(_has_multimodal_payload(get_field(key, None)) for key in ("multimodal_inputs", *MULTIMODAL_PAYLOAD_FIELDS)):
@@ -191,7 +200,7 @@ def _flat_sc_tensor(values: np.ndarray) -> torch.Tensor:
 
 def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[Sample]]):
     """Convert inference generated samples to training data."""
-    if args.train_backend == "fsdp_turbo" and getattr(args, "loss_type", None) != "sft":
+    if _requires_text_only_turbo_rollouts(args):
         for item in samples:
             for sample in item if isinstance(item, list) else [item]:
                 if _has_multimodal_payload(sample.multimodal_inputs) or _has_multimodal_payload(

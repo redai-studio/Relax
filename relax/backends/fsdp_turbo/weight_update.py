@@ -71,12 +71,22 @@ _PLE_TABLE_SUFFIX = ".ple.ple_embedding.ngram_embedding.weight"
 # FSDPTurbo stores a layer's routed experts fused in one tensor
 # (``gate_up_proj``: [E, 2I, H], ``down_proj``: [E, H, I]). MTP layers are
 # excluded: SGLang's NEXTN draft loading is a separate path.
-_FUSED_EXPERT_MARKERS = (".mlp.experts.gate_up_proj", ".mlp.experts.down_proj")
+_FUSED_EXPERT_MARKERS = (
+    ".mlp.experts.gate_up_proj",
+    ".mlp.experts.down_proj",
+    ".block_sparse_moe.experts.gate_up_proj",
+    ".block_sparse_moe.experts.down_proj",
+)
+# Non-parameter persistent buffers required by SGLang MoE routing.
+_SYNCABLE_BUFFER_SUFFIXES = (".e_score_correction_bias",)
 # Per-expert buckets stay small: bucket_bytes only bounds the chunking
 # granularity. The stream's peak resident weight memory is the larger of
 # one layer's gathered contiguous copy for this rank's EP group and
 # bucket_bytes.
 _LOCAL_EXPERT_BUCKET_BYTES = 256 * 1024**2
+_REPLICATED_EXPERT_BUCKET_BYTES = (
+    int(os.environ.get("FSDPTURBO_SYNC_REPLICATED_EXPERT_BUCKET_MB", "600") or 600) * 1024**2
+)
 
 # NPU IPC handles can fault during engine weight loads. FSDPTURBO_SYNC_CPU_SHM=1
 # instead sends host tensors via /dev/shm and lets the engine copy them to device.
@@ -150,6 +160,10 @@ def _wait_engine_memory_settle(timeout_s: float, poll_s: float = 0.5) -> float:
 
 def _strip_turbo_param_prefix(name: str) -> str:
     return name[len(_TURBO_PARAM_PREFIX) :] if name.startswith(_TURBO_PARAM_PREFIX) else name
+
+
+def _is_syncable_buffer(name: str) -> bool:
+    return name.endswith(_SYNCABLE_BUFFER_SUFFIXES)
 
 
 def _is_fused_expert_param(name: str) -> bool:
@@ -369,6 +383,7 @@ def _iter_weight_chunks(
     target_dtype: torch.dtype | None = None,
     skip_frozen: bool = False,
     skip_experts: bool = False,
+    preserve_fp32_predicate: Callable[[str], bool] | None = None,
 ):
     """Yield full-tensor chunks bounded by ``buffer_size_bytes``.
 
@@ -391,10 +406,15 @@ def _iter_weight_chunks(
             continue
         if skip_experts and _is_fused_expert_param(name) and isinstance(param.detach(), DTensor):
             continue
-        if skip_frozen and not param.requires_grad:
+        if skip_frozen and not param.requires_grad and not _is_syncable_buffer(name):
             continue
         tensor = param.detach()
-        cast = target_dtype is not None and tensor.is_floating_point() and tensor.dtype != target_dtype
+        keep_fp32 = (
+            preserve_fp32_predicate is not None and tensor.dtype == torch.float32 and preserve_fp32_predicate(name)
+        )
+        cast = (
+            target_dtype is not None and tensor.is_floating_point() and tensor.dtype != target_dtype and not keep_fp32
+        )
         if isinstance(tensor, DTensor):
             local = tensor.to_local()
             if local.device != device or cast:
@@ -420,6 +440,28 @@ def _iter_weight_chunks(
         chunk_bytes += item_bytes
     if chunk:
         yield chunk
+
+
+def _kimi_fp32_sync_param(name: str) -> bool:
+    return name.endswith((".A_log", ".dt_bias", ".e_score_correction_bias"))
+
+
+def _export_expert_row(name: str, gid: int, row: torch.Tensor) -> tuple[tuple[str, torch.Tensor], ...]:
+    """Invert the grouped matmul layout after gathering E-FSDP input slices."""
+    if not _is_fused_expert_param(name):
+        raise RuntimeError(f"unexpected fused expert parameter name: {name}")
+    stem, kind = name.rsplit(".", 1)
+    kimi = stem.endswith(".block_sparse_moe.experts")
+    if kimi:
+        row = row.transpose(0, 1)
+    if kind == "gate_up_proj":
+        projections = ("w1", "w3") if kimi else ("gate_proj", "up_proj")
+    else:
+        projections = ("w2",) if kimi else ("down_proj",)
+    pieces = row.chunk(len(projections), dim=0)
+    return tuple(
+        (f"{stem}.{gid}.{proj}.weight", part.contiguous()) for proj, part in zip(projections, pieces, strict=True)
+    )
 
 
 def _iter_local_expert_chunks(
@@ -501,24 +543,8 @@ def _iter_local_expert_chunks(
             gathered = tensor.full_tensor().contiguous()
             start = block_id * block
             expert_rows = ((gid, gid) for gid in range(start, start + block))
-        # Layout contract: fused gate_up_proj is [E, 2I, H] with [gate; up]
-        # concatenated along dim 1 (not interleaved); FSDPTurbo's fused
-        # expert construction is the source of truth. A wrong contract would
-        # fail silently, so synced expert values must be compared against the
-        # train-side reference during on-hardware validation.
-        is_gate_up = name.endswith(".mlp.experts.gate_up_proj")
-        if not is_gate_up and not name.endswith(".mlp.experts.down_proj"):
-            raise RuntimeError(f"unexpected fused expert parameter name: {name}")
-        intermediate = gathered.shape[1] // 2 if is_gate_up else None
-        stem = name.removesuffix(".gate_up_proj" if is_gate_up else ".down_proj")
         for gid, row in expert_rows:
-            if is_gate_up:
-                items = (
-                    (f"{stem}.{gid}.gate_proj.weight", gathered[row, :intermediate]),
-                    (f"{stem}.{gid}.up_proj.weight", gathered[row, intermediate:]),
-                )
-            else:
-                items = ((f"{stem}.{gid}.down_proj.weight", gathered[row]),)
+            items = _export_expert_row(name, gid, gathered[row])
             for item_name, view in items:
                 item_bytes = view.numel() * view.element_size()
                 if chunk and chunk_bytes + item_bytes > bucket_bytes:
@@ -627,6 +653,7 @@ class FSDPTurboUpdateWeight:
         self.rollout_engines: list[ActorHandle] = []
         self._expert_sync_mode_local: bool | None = None
         self._expert_partition: tuple[int, int] | None = None
+        self._expert_sync_replicated_ep: bool = False
 
     # ------------------------------------------------------------------
     # Engine connection
@@ -648,6 +675,9 @@ class FSDPTurboUpdateWeight:
         self.rollout_engines = list(rollout_engines)
         self._ple_tables_initialized = False
         self._frozen_params_synced = False
+        self._expert_sync_mode_local = None
+        self._expert_partition = None
+        self._expert_sync_replicated_ep = False
 
         if engine_gpu_counts is None:
             engine_gpu_counts = [self.args.rollout_num_gpus_per_engine] * len(rollout_engines)
@@ -742,6 +772,11 @@ class FSDPTurboUpdateWeight:
         for name, tensor in self.model.named_parameters():
             if not self.param_filter.should_skip(name):
                 yield name, tensor
+        named_buffers = getattr(self.model, "named_buffers", None)
+        if callable(named_buffers):
+            for name, tensor in named_buffers():
+                if _is_syncable_buffer(name) and not self.param_filter.should_skip(name):
+                    yield name, tensor
 
     def _skip_frozen_params(self) -> bool:
         """Whether the steady-state dense/expert streams may omit frozen
@@ -852,6 +887,7 @@ class FSDPTurboUpdateWeight:
                 expert_count = expert_param.shape[0] if expert_param is not None else 0
                 if not moe_tp or expert_count % engine_ep:
                     partition_ok = 0
+            ep_geometry_ok = feasible
             if feasible and not uncovered and moe_tp != 1:
                 # The EFS gather delivers each rank's EP-group experts to one
                 # engine slot; that covers every worker only when the engine
@@ -861,10 +897,17 @@ class FSDPTurboUpdateWeight:
                     f"the engine's expert parallel size {engine_ep} does not span its {group_size}-rank "
                     "gather group, so the per-rank EFS blocks cannot cover the engine workers"
                 )
-            # Negotiate all three bits on every rank: a failing rank must
+            # When the engine is TP-only (ep_size=1) on a single node and its
+            # gather group coincides with one training EP group, every rank can
+            # EFS-gather only its own local experts (~1/EP peak device memory),
+            # move them to host memory, and take turns streaming replicated
+            # /dev/shm buckets to all TP workers instead of materializing the
+            # entire routed expert table via full_tensor() on device.
+            replicated_ep_ok = True if uncovered else (ep_geometry_ok and self._ipc_same_node and engine_ep == 1)
+            # Negotiate all four bits on every rank: a failing rank must
             # raise everywhere at once — ranks that raised alone would leave
             # the rest waiting forever in the next mesh-wide collective.
-            flags = torch.tensor([int(feasible), partition_ok, static_ok], dtype=torch.int64)
+            flags = torch.tensor([int(feasible), partition_ok, static_ok, int(replicated_ep_ok)], dtype=torch.int64)
             dist.all_reduce(flags, op=dist.ReduceOp.MIN, group=get_gloo_group())
             if not flags[2].item():
                 raise ValueError(
@@ -872,6 +915,7 @@ class FSDPTurboUpdateWeight:
                     + (reason if not static_ok else "a non-static layout was detected on another rank")
                 )
             feasible = bool(flags[0].item())
+            replicated_ep = bool(flags[3].item())
             if not flags[1].item():
                 if partition_ok == 0:
                     if not moe_tp:
@@ -901,6 +945,9 @@ class FSDPTurboUpdateWeight:
                         dist.get_rank(group=self._ipc_gather_group) // moe_tp,
                         engine_ep,
                     )
+            self._expert_sync_replicated_ep = (not feasible) and replicated_ep
+        else:
+            self._expert_sync_replicated_ep = False
         self._expert_sync_mode_local = has_expert_stream
         self._expert_partition = partition
         if dist.get_rank() == 0:
@@ -908,6 +955,11 @@ class FSDPTurboUpdateWeight:
                 detail = "no DTensor fused experts; dense stream only"
             elif partition is None:
                 detail = "per-expert stream with EFS-dim gather"
+            elif self._expert_sync_replicated_ep:
+                detail = (
+                    "per-expert EFS-gather + owner-slot replicated /dev/shm stream "
+                    f"(avoids full_tensor OOM on TP-only engine; {reason})"
+                )
             else:
                 detail = (
                     "per-expert stream with full-coverage partition: each moe_tp sub-group streams "
@@ -977,6 +1029,114 @@ class FSDPTurboUpdateWeight:
                 self._check_errors(pending_error or error)
         return num_chunks
 
+    def _sync_replicated_ep_expert_chunks(
+        self,
+        device: torch.device,
+        buffer_size_bytes: int,
+        timings: dict[str, float] | None = None,
+    ) -> int:
+        """Stream TP-only engine experts via EFS-dim gather + owner-slot
+        replicated ``/dev/shm`` buckets.
+
+        Each rank EFS-gathers only its own EP block (``1/EP`` of the routed
+        expert table), copies it to pinned host memory so device HBM returns to
+        baseline immediately, and each slot ``0 .. group_size-1`` takes turns
+        publishing its experts to all TP workers through one shared
+        ``/dev/shm`` bucket per chunk.
+        """
+        bucket_bytes = min(buffer_size_bytes, _REPLICATED_EXPERT_BUCKET_BYTES)
+        target_dtype = _sglang_param_dtype(self.args)
+        skip_frozen = self._skip_frozen_params()
+        group = self._ipc_gather_group
+        group_size = dist.get_world_size(group=group) if group is not None else 0
+        group_rank = dist.get_rank(group=group) if group is not None else -1
+        num_chunks = 0
+        error = None
+
+        for raw_name, param in self._named_weights():
+            name = _strip_turbo_param_prefix(raw_name)
+            tensor = param.detach()
+            if not (_is_fused_expert_param(name) and isinstance(tensor, DTensor)):
+                continue
+            if skip_frozen and not param.requires_grad:
+                continue
+            cast = target_dtype is not None and tensor.is_floating_point() and tensor.dtype != target_dtype
+            local = tensor.to_local()
+            if local.device != device or cast:
+                local = local.to(device=device, dtype=(target_dtype if cast else local.dtype)).contiguous()
+                tensor = DTensor.from_local(
+                    local,
+                    tensor.device_mesh,
+                    tensor.placements,
+                    shape=tensor.shape,
+                    stride=tensor.stride(),
+                    run_check=False,
+                )
+            info = _expert_shard_info(tensor)
+            if info is None:
+                raise RuntimeError(f"expert parameter {name} lost its EP shard layout during replicated EP sync")
+            gathered = _unshard_expert_group(tensor).contiguous()
+            if gathered.device.type != "cpu":
+                with _wsync_stage(timings, "expert_cpu_s"):
+                    host = torch.empty(gathered.shape, dtype=gathered.dtype, pin_memory=True)
+                    host.copy_(gathered)
+                del gathered
+            else:
+                host = gathered
+            if group is None:
+                del host
+                continue
+
+            local_chunks: list[list[tuple[str, torch.Tensor]]] = []
+            cur_chunk: list[tuple[str, torch.Tensor]] = []
+            cur_bytes = 0
+            for row in range(info.num_local):
+                gid = info.gid_start + row
+                items = _export_expert_row(name, gid, host[row])
+                for item_name, view in items:
+                    item_bytes = view.numel() * view.element_size()
+                    if cur_chunk and cur_bytes + item_bytes > bucket_bytes:
+                        local_chunks.append(cur_chunk)
+                        cur_chunk = []
+                        cur_bytes = 0
+                    cur_chunk.append((item_name, view))
+                    cur_bytes += item_bytes
+            if cur_chunk:
+                local_chunks.append(cur_chunk)
+
+            num_local_chunks = len(local_chunks)
+            for owner_slot in range(group_size):
+                for chunk_idx in range(num_local_chunks):
+                    chunk_items = local_chunks[chunk_idx] if group_rank == owner_slot else []
+                    try:
+                        packets, payloads = self._prepare_chunk_for_engine(
+                            chunk_items,
+                            device,
+                            replicated=True,
+                            replicated_src_slot=owner_slot,
+                            timings=timings,
+                            stage="expert",
+                        )
+                    except Exception as exc:
+                        packets, payloads = [], []
+                        error = (
+                            error or f"replicated expert chunk {num_chunks}: {exc}; {getattr(exc, '__notes__', [])}"
+                        )
+                    try:
+                        with _wsync_stage(timings, "expert_ack_s"):
+                            error = error or self._wait_chunk_refs(self._submit_chunk_to_engine(packets))
+                    except Exception as exc:
+                        error = (
+                            error or f"replicated expert chunk {num_chunks}: {exc}; {getattr(exc, '__notes__', [])}"
+                        )
+                    with _wsync_stage(timings, "expert_ack_s"):
+                        dist.barrier(group=group)
+                    num_chunks += 1
+                    del packets, payloads
+            del local_chunks, host
+        self._check_errors(error)
+        return num_chunks
+
     def _sync_local_expert_chunks(
         self,
         device: torch.device,
@@ -996,6 +1156,8 @@ class FSDPTurboUpdateWeight:
         and a failed chunk never breaks out early — the per-parameter gathers
         inside the iterator must run to completion on every rank.
         """
+        if self._expert_sync_replicated_ep and (device.type != "cpu" or _SYNC_CPU_SHM):
+            return self._sync_replicated_ep_expert_chunks(device, buffer_size_bytes, timings)
         num_chunks = 0
         error = None
         for chunk in _iter_local_expert_chunks(
@@ -1075,9 +1237,11 @@ class FSDPTurboUpdateWeight:
                 f"[fsdp_turbo] dense sync bucket capped to {dense_bucket_bytes >> 20}MB "
                 f"(update_weight_buffer_size={buffer_size_bytes >> 20}MB)"
             )
-        hf_config = getattr(getattr(self.model, "model", self.model), "config", None)
+        inner_model = getattr(self.model, "model", self.model)
+        hf_config = getattr(inner_model, "config", None)
         text_config = getattr(hf_config, "text_config", hf_config)
         num_ple_shards = int(getattr(text_config, "split_ngram_parts", getattr(hf_config, "split_ngram_parts", 512)))
+        preserve_fp32_predicate = _kimi_fp32_sync_param if getattr(inner_model, "_relax_kimi_sft", False) else None
         group_rank = dist.get_rank(group=self._ipc_gather_group) if self._ipc_gather_group is not None else -1
         load_frozen_ple_from_hf = getattr(self.args, "rollout_load_frozen_ple_from_hf", False)
         self._maybe_log_ple_intro(rank, num_ple_shards, load_frozen_ple_from_hf)
@@ -1102,6 +1266,7 @@ class FSDPTurboUpdateWeight:
                     _sglang_param_dtype(self.args),
                     skip_frozen=self._skip_frozen_params(),
                     skip_experts=expert_stream,
+                    preserve_fp32_predicate=preserve_fp32_predicate,
                 )
                 for chunk in dense_iter:
                     # Materialize, serialize and gather the next window while the
@@ -1240,6 +1405,7 @@ class FSDPTurboUpdateWeight:
         hf_named_tensors: list[tuple[str, torch.Tensor]],
         device: torch.device,
         replicated: bool = False,
+        replicated_src_slot: int | None = None,
         timings: dict[str, float] | None = None,
         stage: str = "dense",
     ) -> tuple[list[list[str]], list[dict]]:
@@ -1265,7 +1431,10 @@ class FSDPTurboUpdateWeight:
             return [], []
 
         gather_src = self._ipc_gather_src
-        is_src = gather_src == dist.get_rank()
+        if replicated and replicated_src_slot is not None:
+            is_src = dist.get_rank(group=self._ipc_gather_group) == replicated_src_slot
+        else:
+            is_src = gather_src == dist.get_rank()
 
         serialized_tensors = []
         # Serialized handles reference this memory; keep it alive until the
@@ -1291,7 +1460,7 @@ class FSDPTurboUpdateWeight:
                     with _wsync_stage(timings, f"{stage}_flatten_s"):
                         bucket = FlattenedTensorBucket(named_tensors=named_tensors)
                         flat = bucket.get_flattened_tensor()
-                    if replicated or _SYNC_CPU_SHM:
+                    if (replicated or _SYNC_CPU_SHM) and flat.device.type != "cpu":
                         # Replicated packets hand one serialization to every engine
                         # slot, and a NPU IPC handle opened by multiple slots never
                         # releases the sender's storage (rank 0 accumulates

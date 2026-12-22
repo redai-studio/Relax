@@ -486,6 +486,20 @@ def _run_scheduler_with_shard_p2p(
     return scheduler_entrypoint(*args, **kwargs)
 
 
+def _run_scheduler_with_npu_conv_cache_refresh(
+    *args: Any, scheduler_entrypoint: Callable[..., Any] | None = None, **kwargs: Any
+) -> Any:
+    """Refresh NPU KDA/GDN ``_conv_weights_t`` caches after weight updates."""
+    from relax.backends.sglang.npu_linear_attn_patch import apply_patch
+
+    apply_patch()
+    if scheduler_entrypoint is None:
+        from sglang.srt.managers.scheduler import run_scheduler_process
+
+        scheduler_entrypoint = run_scheduler_process
+    return scheduler_entrypoint(*args, **kwargs)
+
+
 def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, reference_publication: bool = False):
     """Launch the server with the capture hooks configured by its engine.
 
@@ -550,6 +564,11 @@ def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, refere
                 _run_scheduler_with_shard_p2p,
                 scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
             )
+    if getattr(server_args, "device", None) == "npu":
+        launch_kwargs["run_scheduler_process_func"] = functools.partial(
+            _run_scheduler_with_npu_conv_cache_refresh,
+            scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
+        )
     endpoint = os.environ.get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
     if endpoint and getattr(server_args, "enable_trace", False):
         server_args.otlp_traces_endpoint = endpoint
