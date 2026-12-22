@@ -2476,7 +2476,10 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 "--mm-replay-preprocess-version",
                 type=str,
                 default="v1",
-                help="Preprocessing version tag included in scoped MM replay cache keys.",
+                help=(
+                    "Preprocessing version tag included in actor-side pre-projector vision cache keys "
+                    "(used with --mm-replay-allow-trainable-projector)."
+                ),
             )
             parser.add_argument(
                 "--mm-replay-max-cache-bytes",

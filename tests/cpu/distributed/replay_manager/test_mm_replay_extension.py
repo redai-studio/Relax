@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import unittest
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -183,10 +184,22 @@ class TestMMReplayExtension(unittest.TestCase):
 
         with patch.object(misc_mod, "get_hf_config", return_value=q4_moe):
             with self.assertRaises(ValueError):
-                validate_mm_embedding_replay_args(_make_online_args(mm_replay_max_cache_bytes=0), is_offline=False)
+                validate_mm_embedding_replay_args(
+                    _make_online_args(
+                        freeze_vision_projection=False,
+                        mm_replay_allow_trainable_projector=True,
+                        mm_replay_max_cache_bytes=0,
+                    ),
+                    is_offline=False,
+                )
             with self.assertRaises(ValueError):
                 validate_mm_embedding_replay_args(
-                    _make_online_args(mm_replay_preprocess_version=" "), is_offline=False
+                    _make_online_args(
+                        freeze_vision_projection=False,
+                        mm_replay_allow_trainable_projector=True,
+                        mm_replay_preprocess_version=" ",
+                    ),
+                    is_offline=False,
                 )
 
         with patch.object(misc_mod, "get_hf_config", return_value=q3vl_ds):
@@ -403,6 +416,87 @@ class TestMMReplayExtension(unittest.TestCase):
         # Step 0 runs backbone ONCE for deduplicated (A, B); step 1 runs backbone ZERO times (100% cache hit).
         self.assertEqual(cached_model.vision_model.backbone_calls, 1)
         self.assertEqual(cache.stats()["hits"], 3)
+
+    def test_pre_projector_host_metadata_avoids_hot_path_hashing(self) -> None:
+        torch = pytest.importorskip("torch")
+        from relax.distributed.replay_manager.backend import mm_megatron
+
+        class _ToyVision(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.backbone = torch.nn.Linear(8, 16)
+                self.merger = torch.nn.Linear(16, 12)
+
+            def forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tensor) -> tuple[torch.Tensor, list]:
+                h = torch.relu(self.backbone(hidden_states)).view(-1, 4, 16).mean(dim=1)
+                return self.merger(h), []
+
+        class _ToyModel(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.vision_model = _ToyVision()
+                self.vision_transformer_config = SimpleNamespace(deepstack_visual_indexes=None)
+
+            def forward(self, pixel_values: torch.Tensor, image_grid_thw: torch.Tensor, **_kw: Any) -> torch.Tensor:
+                out, _ = self.vision_model(pixel_values, image_grid_thw)
+                return out
+
+        model = _ToyModel()
+        for p in model.vision_model.backbone.parameters():
+            p.requires_grad_(False)
+
+        args = _make_online_args(
+            freeze_vision_model=True,
+            freeze_vision_projection=False,
+            mm_replay_allow_trainable_projector=True,
+        )
+        mm_megatron.install_pre_projector_vision_cache(model, args)
+
+        pix = torch.randn(16, 8)
+        grid = torch.tensor([[1, 4, 4]], dtype=torch.long)
+        mm_data: dict[str, Any] = {"pixel_values": pix, "image_grid_thw": grid}
+        mm_megatron.prepare_pre_projector_host_metadata(mm_data)
+        self.assertIn(mm_megatron._PRE_PROJECTOR_META_KEY, mm_data)
+
+        with patch.object(mm_megatron, "_hash_pixel_tensor", side_effect=AssertionError("hot-path hash called")):
+            out = model(**mm_data)
+        self.assertEqual(tuple(out.shape), (4, 12))
+
+    def test_sglang_model_hidden_size_falls_back_to_sglang_get_config_for_qwen4_moe(self) -> None:
+        import sys
+        import types
+
+        mm_sglang = pytest.importorskip(
+            "relax.distributed.replay_manager.backend.mm_sglang", exc_type=ModuleNotFoundError
+        )
+
+        fake_server_args = SimpleNamespace(model_path="/models/qwen4_moe", trust_remote_code=True, revision="main")
+        fake_runtime_ctx = types.ModuleType("sglang.srt.runtime_context")
+        fake_runtime_ctx.get_server_args = lambda: fake_server_args
+        fake_hf_cfg = types.ModuleType("sglang.srt.hf_transformers.config")
+        called: list[tuple[str, bool, str | None]] = []
+
+        def fake_get_config(model_path: str, *, trust_remote_code: bool = True, revision: str | None = None):
+            called.append((model_path, trust_remote_code, revision))
+            return SimpleNamespace(text_config=SimpleNamespace(hidden_size=2048))
+
+        fake_hf_cfg.get_config = fake_get_config
+        fake_misc = types.ModuleType("relax.utils.misc")
+        fake_misc.get_hf_config = lambda _path: (_ for _ in ()).throw(
+            ValueError("model type 'qwen4_moe' not recognized by Transformers")
+        )
+
+        modules = {
+            "sglang": types.ModuleType("sglang"),
+            "sglang.srt": types.ModuleType("sglang.srt"),
+            "sglang.srt.runtime_context": fake_runtime_ctx,
+            "sglang.srt.hf_transformers": types.ModuleType("sglang.srt.hf_transformers"),
+            "sglang.srt.hf_transformers.config": fake_hf_cfg,
+            "relax.utils.misc": fake_misc,
+        }
+        with patch.dict(sys.modules, modules):
+            self.assertEqual(mm_sglang.model_hidden_size(), 2048)
+        self.assertEqual(called, [("/models/qwen4_moe", True, "main")])
 
 
 if __name__ == "__main__":

@@ -29,7 +29,11 @@ from ..ref_data import ReplayRef, validate_mm_envelope
 _active_reader: ContextVar[Any] = ContextVar("mm_embedding_replay_reader", default=None)
 _vision_input: ContextVar[Any] = ContextVar("mm_embedding_replay_input", default=None)
 _native_vision: ContextVar[bool] = ContextVar("native_vision_forward", default=False)
+_pre_projector_host_meta: ContextVar[dict[str, tuple[list[tuple[int, int, int]], list[str]]] | None] = ContextVar(
+    "mm_pre_projector_host_meta", default=None
+)
 _INPUT_KEY = "_relax_mm_embedding_replay"
+_PRE_PROJECTOR_META_KEY = "_relax_pre_projector_host_meta"
 
 
 def uses_native_vision() -> bool:
@@ -126,6 +130,72 @@ def _hash_pixel_tensor(tensor: torch.Tensor) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def prepare_pre_projector_host_metadata(
+    multimodal_data: dict[str, Any],
+) -> dict[str, tuple[list[tuple[int, int, int]], list[str]]]:
+    """Precompute CPU grid tuples and pixel SHA-256 hashes before H2D copy.
+
+    Called in ``relax/backends/megatron/data.py`` prior to
+    ``move_tensors_to_device`` so ``cached_vision_forward`` avoids hot-path
+    GPU-to-CPU synchronization and full pixel D2H transfers.
+    """
+    meta: dict[str, tuple[list[tuple[int, int, int]], list[str]]] = {}
+    for modality, pix_key, grid_key in (
+        ("image", "pixel_values", "image_grid_thw"),
+        ("video", "pixel_values_videos", "video_grid_thw"),
+    ):
+        pix = multimodal_data.get(pix_key)
+        grid = multimodal_data.get(grid_key)
+        if (
+            not isinstance(pix, torch.Tensor)
+            or not isinstance(grid, torch.Tensor)
+            or pix.device.type != "cpu"
+            or grid.device.type != "cpu"
+            or grid.ndim != 2
+            or grid.shape[1] != 3
+            or grid.shape[0] == 0
+        ):
+            continue
+        grids = [(int(r[0]), int(r[1]), int(r[2])) for r in grid.tolist()]
+        patch_counts = [t * h * w for t, h, w in grids]
+        if sum(patch_counts) != pix.shape[0]:
+            continue
+        hashes: list[str] = []
+        offset = 0
+        for cnt in patch_counts:
+            hashes.append(_hash_pixel_tensor(pix[offset : offset + cnt]))
+            offset += cnt
+        meta[modality] = (grids, hashes)
+    if meta:
+        multimodal_data[_PRE_PROJECTOR_META_KEY] = meta
+    return meta
+
+
+def _resolve_precomputed_host_meta(
+    hidden_states: torch.Tensor,
+    grid_thw: torch.Tensor,
+) -> tuple[list[tuple[int, int, int]], list[str]] | None:
+    meta = _pre_projector_host_meta.get()
+    if not meta:
+        return None
+    expected_items = int(grid_thw.shape[0])
+    expected_patches = int(hidden_states.shape[0])
+    for grids, hashes in meta.values():
+        if len(grids) == expected_items and sum(t * h * w for t, h, w in grids) == expected_patches:
+            return grids, hashes
+    return None
+
+
+def _copy_to_pinned_cpu(tensor: torch.Tensor) -> torch.Tensor:
+    detached = tensor.detach().contiguous()
+    if detached.device.type == "cpu":
+        return detached
+    use_pinned = torch.cuda.is_available()
+    host = torch.empty(detached.shape, dtype=detached.dtype, pin_memory=use_pinned)
+    host.copy_(detached, non_blocking=use_pinned)
+    return host
+
+
 def install_pre_projector_vision_cache(
     models_or_model: Any,
     args: Any,
@@ -172,8 +242,18 @@ def install_pre_projector_vision_cache(
             )
 
         cache = PreProjectorEmbeddingCache(max_bytes=max_cache_bytes)
+        original_model_forward = model.forward
         original_vision = vision.forward
         returns_tuple_box: list[bool | None] = [None]
+
+        @wraps(original_model_forward)
+        def model_forward_with_host_meta(_model: Any, *m_args: Any, **m_kwargs: Any) -> Any:
+            host_meta = m_kwargs.pop(_PRE_PROJECTOR_META_KEY, None)
+            token = _pre_projector_host_meta.set(host_meta)
+            try:
+                return original_model_forward(*m_args, **m_kwargs)
+            finally:
+                _pre_projector_host_meta.reset(token)
 
         @wraps(original_vision)
         def cached_vision_forward(_vision: Any, *f_args: Any, **f_kwargs: Any) -> Any:
@@ -193,7 +273,13 @@ def install_pre_projector_vision_cache(
             ):
                 return original_vision(*f_args, **f_kwargs)
 
-            grids = [(int(r[0]), int(r[1]), int(r[2])) for r in grid_thw.detach().cpu().tolist()]
+            precomputed = _resolve_precomputed_host_meta(hidden_states, grid_thw)
+            if precomputed is not None:
+                grids, precomputed_hashes = precomputed
+            else:
+                grids = [(int(r[0]), int(r[1]), int(r[2])) for r in grid_thw.detach().cpu().tolist()]
+                precomputed_hashes = None
+
             patch_counts = [t * h * w for t, h, w in grids]
             if sum(patch_counts) != hidden_states.shape[0]:
                 return original_vision(*f_args, **f_kwargs)
@@ -212,8 +298,10 @@ def install_pre_projector_vision_cache(
             miss_to_unique_hash: dict[int, str] = {}
 
             try:
+                from ..mm_cache_policy import build_scoped_media_key
+
                 for idx, (grid, pix) in enumerate(zip(grids, item_slices, strict=True)):
-                    media_hash = _hash_pixel_tensor(pix)
+                    media_hash = precomputed_hashes[idx] if precomputed_hashes is not None else _hash_pixel_tensor(pix)
                     spec = MMCacheKeySpec(
                         media_hash=media_hash,
                         modality="video" if grid[0] > 1 else "image",
@@ -226,9 +314,6 @@ def install_pre_projector_vision_cache(
                     hit = cache.acquire(spec, lease_id)
                     if hit is not None:
                         ordered_pre[idx] = hit
-                        # Track key for lease release via build_scoped_media_key.
-                        from ..mm_cache_policy import build_scoped_media_key
-
                         acquired_keys.append(build_scoped_media_key(spec))
                     else:
                         miss_order.append(idx)
@@ -275,13 +360,15 @@ def install_pre_projector_vision_cache(
                         unique_entries, miss_patch_counts, strict=True
                     ):
                         item_rows = (pre_rows * cnt) // total_miss_patches
-                        feat_cpu = pre_cat[row_off : row_off + item_rows].detach().contiguous().cpu()
+                        feat_dev = pre_cat[row_off : row_off + item_rows].detach()
                         row_off += item_rows
-                        computed_by_hash[dedup_id] = feat_cpu
-                        nbytes = int(feat_cpu.numel() * feat_cpu.element_size())
-                        if nbytes > 0 and nbytes <= cache.max_bytes:
+                        # Keep newly computed slices directly on the active device for this forward pass.
+                        computed_by_hash[dedup_id] = feat_dev
+                        nbytes = int(feat_dev.numel() * feat_dev.element_size())
+                        if 0 < nbytes <= cache.max_bytes:
+                            feat_host = _copy_to_pinned_cpu(feat_dev)
                             try:
-                                key = cache.put_and_acquire(spec, feat_cpu, nbytes=nbytes, lease_id=lease_id)
+                                key = cache.put_and_acquire(spec, feat_host, nbytes=nbytes, lease_id=lease_id)
                                 acquired_keys.append(key)
                             except MemoryError:
                                 pass
@@ -290,7 +377,11 @@ def install_pre_projector_vision_cache(
                         ordered_pre[idx] = computed_by_hash[miss_to_unique_hash[idx]]
 
                 pre_full = torch.cat(
-                    [t.to(device=hidden_states.device, non_blocking=True) for t in ordered_pre if t is not None],
+                    [
+                        t if t.device == hidden_states.device else t.to(device=hidden_states.device, non_blocking=True)
+                        for t in ordered_pre
+                        if t is not None
+                    ],
                     dim=0,
                 )
                 merged = merger(pre_full)
@@ -301,6 +392,7 @@ def install_pre_projector_vision_cache(
                 for key in acquired_keys:
                     cache.release(key, lease_id)
 
+        model.forward = MethodType(model_forward_with_host_meta, model)
         vision.forward = MethodType(cached_vision_forward, vision)
         model._relax_pre_projector_cache = cache
         model._relax_pre_projector_cache_installed = True

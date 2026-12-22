@@ -4,8 +4,8 @@
 replay (V4 P1-G).
 
 Extends Relax's existing frozen visual-embedding replay (`mm_embedding.py`) to:
-1. Centralize supported visual-encoder profiles (Qwen3.5/3.8, Qwen3-VL, Qwen3-Omni,
-   Keye-VL2) instead of hardcoding widths across validation / publisher / ref_data.
+1. Centralize supported visual-encoder profiles (Qwen3.5/3.8, Qwen4, non-DeepStack
+   Qwen3-VL) instead of hardcoding widths across validation / publisher / ref_data.
 2. Support "frozen ViT + trainable projector" via pre-projector feature caching
    while keeping projector forward/backward and gradients intact.
 3. Build deterministic 64-hex SHA-256 scoped cache keys incorporating media hash,
