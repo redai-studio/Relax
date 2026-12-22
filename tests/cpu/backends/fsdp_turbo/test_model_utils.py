@@ -10,6 +10,7 @@ from relax.backends.fsdp_turbo.model_utils import (
     _resolved_mtp_estimation_state,
     _resolved_ple_freeze_state,
     _resolved_vision_freeze_state,
+    compute_rollout_log_probs,
 )
 
 
@@ -189,3 +190,38 @@ def test_resolved_vision_freeze_state_merger_only_freeze():
     model = _VisionModel()
     _apply_param_freeze(model, _freeze_args(r"^model\.visual\.(?:merger|deepstack_merger_list)\."))
     assert _resolved_vision_freeze_state(model) == (False, True)
+
+
+class _RecordingModel(torch.nn.Module):
+    def __init__(self, vocab=16):
+        super().__init__()
+        self.forward_calls: list[dict] = []
+        self.vocab = vocab
+
+    def forward(self, input_ids, attention_mask, **kwargs):
+        self.forward_calls.append(kwargs)
+        return SimpleNamespace(logits=torch.randn(input_ids.shape[0], input_ids.shape[1], self.vocab))
+
+
+def test_padded_recompute_forwards_multimodal_payloads():
+    # The padded (non-packing) log-prob recompute must forward the collated
+    # vision inputs alongside the token ids: dropping them would train the
+    # visual tower on bare image placeholder tokens without any error.
+    model = _RecordingModel()
+    rollout_data = {
+        "tokens": [torch.tensor([5, 6, 7, 8]), torch.tensor([5, 6, 7])],
+        "total_lengths": [4, 3],
+        "response_lengths": [2, 2],
+        "multimodal_train_inputs": [
+            {"pixel_values": torch.ones(2, 3), "image_grid_thw": torch.tensor([[1, 2, 2]])},
+            None,
+        ],
+    }
+
+    log_probs = compute_rollout_log_probs(model, rollout_data, [[0, 1]], torch.device("cpu"))
+
+    assert [tuple(lp.shape) for lp in log_probs] == [(2,), (2,)]
+    (kwargs,) = model.forward_calls
+    assert torch.equal(kwargs["pixel_values"], torch.ones(2, 3))
+    assert torch.equal(kwargs["image_grid_thw"], torch.tensor([[1, 2, 2]]))
+    assert kwargs["use_cache"] is False

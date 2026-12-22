@@ -504,6 +504,7 @@ def compute_rollout_log_probs(
     tokens = rollout_data["tokens"]
     total_lengths = rollout_data["total_lengths"]
     response_lengths = rollout_data["response_lengths"]
+    mm_inputs = rollout_data.get("multimodal_train_inputs")
     _, _, ulysses_size = _ulysses_cp_context()
     log_probs: list[torch.Tensor | None] = [None] * len(tokens)
     # Retained eval graphs can exhaust HBM and hang the NPU at the next HCCL collective.
@@ -530,6 +531,15 @@ def compute_rollout_log_probs(
                     log_probs[sample_index] = sample_log_probs.clone()
                 continue
             input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], device)
+            # Multimodal batches forward per-sample vision inputs alongside the
+            # token ids (SFT parity): without them the visual tower would see
+            # bare image placeholder tokens and train on wrong log-probs.
+            mm_kwargs = _collate_multimodal_inputs(
+                mm_inputs,
+                microbatch,
+                device,
+                preserve_vision_metadata=getattr(getattr(model, "model", model), "_relax_vision_metadata", False),
+            )
             if routing_replay is not None:
                 routing_replay.begin_padded(
                     rollout_data,
@@ -540,7 +550,9 @@ def compute_rollout_log_probs(
                     cp_size=ulysses_size,
                 )
             try:
-                token_log_probs = _forward_token_log_probs(model, input_ids, attention_mask, temperature=temperature)
+                token_log_probs = _forward_token_log_probs(
+                    model, input_ids, attention_mask, temperature=temperature, **mm_kwargs
+                )
             finally:
                 if routing_replay is not None:
                     routing_replay.clear()
@@ -921,6 +933,14 @@ def grpo_microbatch_loss(
         )
     else:
         input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], device)
+        # Multimodal batches forward per-sample vision inputs alongside the
+        # token ids (SFT parity); text-only rollouts produce no multimodal_train_inputs.
+        mm_kwargs = _collate_multimodal_inputs(
+            rollout_data.get("multimodal_train_inputs"),
+            microbatch,
+            device,
+            preserve_vision_metadata=getattr(getattr(model, "model", model), "_relax_vision_metadata", False),
+        )
         if routing_replay is not None:
             _, _, ulysses_size = _ulysses_cp_context()
             routing_replay.begin_padded(
@@ -938,6 +958,7 @@ def grpo_microbatch_loss(
             attention_mask,
             temperature=float(args.rollout_temperature),
             entropy_stash=entropy_stash,
+            **mm_kwargs,
         )
         position_entropy = None
         if entropy_stash is not None:

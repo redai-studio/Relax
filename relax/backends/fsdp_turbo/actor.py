@@ -957,6 +957,13 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             metrics.update(mtp_numerator=0.0, mtp_denominator=0.0)
         if self._routing_replay is not None:
             self._routing_replay.clear()
+        # Without vision balancing the packed visual forward skips text-only
+        # ranks; with a trainable visual tower that desynchronizes the FSDP
+        # collectives and hangs. Vision balancing redistributes the vision
+        # frames so every rank participates (SFT parity: _train_sft validates
+        # unconditionally).
+        if not self.turbo.config.relax_performance.vision_load_balance:
+            self._validate_visual_microbatches(rollout_data, microbatches)
         from relax.algorithms import get_algorithm
 
         token_global = get_algorithm(self.args.advantage_estimator).advantage_normalization == "token_global"

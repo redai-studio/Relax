@@ -525,6 +525,15 @@ def install_router_replay(model: torch.nn.Module, args: Any) -> RouterReplayCont
     patch must already be installed; without it the router forward ignores the
     controller and the replay would silently do nothing.
     """
+    distributed = getattr(getattr(model, "config", None), "distributed", None)
+    performance = getattr(getattr(model, "config", None), "relax_performance", None)
+    if int(getattr(distributed, "ulysses_parallel_size", 1) or 1) > 1 and not getattr(
+        performance, "use_packing", False
+    ):
+        raise ValueError(
+            "--use-rollout-routing-replay with distributed.ulysses_parallel_size>1 requires use_packing: "
+            "only the packed path shards replay rows through the document layout"
+        )
     if not Envs.RELAX_SFT_ROUTER_FP32:
         raise RuntimeError(
             "fsdp_turbo routing replay requires RELAX_SFT_ROUTER_FP32=1 "

@@ -248,8 +248,7 @@ SGLANG_ARGS=(
     # Sticky group routing with the native manual policy: all samples of one
     # GRPO group share the X-SMG-Routing-Key header, which pins them to one
     # worker (engine + attn-DP rank) so the shared prompt prefix is prefilled
-    # once per group. The removed --use-slime-router stack offered the same
-    # guarantee through the Python SlimeRouter.
+    # once per group.
     --sglang-router-policy manual --router-assignment-mode min_load --router-max-idle-secs 600
     --sglang-pre-warm-nccl
     "${MTP_ARGS[@]}" "${SGLANG_RADIX_ARGS[@]}"
@@ -261,6 +260,9 @@ if [[ "${USE_CLEARML:-1}" == 1 ]]; then
 fi
 mkdir -p "${LOG_DIR}" "$(dirname -- "${LOG_FILE}")"
 
+# RUNTIME_ENV_JSON carries SGLANG_ADMIN_API_KEY / CLEARML_* secrets from the
+# entrypoint: keep them out of the xtrace stream from here to job submission.
+{ set +x; } 2>/dev/null
 export RUNTIME_ENV_JSON
 RUNTIME_ENV_JSON=$(python3 - <<'ENVJSON'
 import json
@@ -269,7 +271,7 @@ import os
 # Merge into the entrypoint-provided runtime env (local-npu-multinode.sh /
 # ray-job-npu.sh pre-write SGLANG_ADMIN_API_KEY, PYTORCH_NPU_ALLOC_CONF,
 # RAY_DEBUG, ...) instead of overwriting it wholesale.
-runtime = json.loads(os.environ.get("RUNTIME_ENV_JSON", "{}"))
+runtime = json.loads(os.environ.get("RUNTIME_ENV_JSON") or "{}")
 env = runtime.setdefault("env_vars", {})
 keys = (
     "PYTHONPATH", "PYTHONUNBUFFERED", "CUDA_DEVICE_MAX_CONNECTIONS", "MASTER_ADDR",
