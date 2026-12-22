@@ -729,15 +729,20 @@ async def test_eval_cpu_waiter_on_separate_loop_observes_train_failure(cleanup_p
 
 
 @pytest.mark.asyncio
-async def test_missing_receipt_wakes_eval_before_paused_sibling_finishes(cleanup_pair):
-    from relax.agentic.pipeline import GroupInput, RuntimeGroupError
+@pytest.mark.parametrize("retry", [False, True], ids=["partial", "fully-async-retry"])
+async def test_missing_receipt_wakes_eval_before_paused_sibling_finishes(cleanup_pair, retry, monkeypatch):
+    from relax.agentic.pipeline import GroupInput, RuntimeGroupError, UnconfirmedPrefillTransport
+    from relax.agentic.session import service
     from relax.utils.types import Sample
     from tests.cpu.agentic.test_eager_session_generation import eventually, harness
 
     owner, create = cleanup_pair
     evaluation, _ = create("eval", "e", shared=False)
-    async with asyncio.timeout(5), AsyncExitStack() as stack:
-        h = await stack.enter_async_context(harness(agentic={"task_cpu_budget": 4}, partial_rollout=True))
+    monkeypatch.setattr(service, "_RESOURCE_CLEANUP_TIMEOUT_S", 3)
+    async with asyncio.timeout(6), AsyncExitStack() as stack:
+        h = await stack.enter_async_context(
+            harness(agentic={"task_cpu_budget": 4}, fully_async=retry, partial_rollout=not retry)
+        )
         try:
             h.runtime._admission_coordinator = evaluation._admission_coordinator
             h.shard._resource_release_receipts = {}
@@ -747,22 +752,36 @@ async def test_missing_receipt_wakes_eval_before_paused_sibling_finishes(cleanup
             h.processes[paused.session_id].resource_released = True
             pending = asyncio.create_task(evaluation._acquire_task_cpus("eval", {"e": 2}, None))
             await eventually(lambda: bool(owner._task_cpu_budget.waiting))
-            await h.shard._finish_session(done, None)
+            outcome = UnconfirmedPrefillTransport("send failed") if retry else None
+            await asyncio.wait_for(h.shard._finish_session(done, outcome), 1)
+            assert not done.process_released.is_set()
+            assert len(h.processes) == 2
             with pytest.raises(RuntimeError, match="Unconfirmed task CPU"):
                 await asyncio.wait_for(pending, 2)
-            assert owner._task_cpu_budget.unconfirmed == {done.session_id}
-            assert owner._task_cpu_budget.used == 4
+            with pytest.raises(RuntimeError, match="Unconfirmed task CPU"):
+                await owner.acquire_task_cpus("blocked", {"blocked": 1})
             assert not paused.process_released.is_set()
         finally:
             with pytest.raises(RuntimeGroupError, match="shutdown has unconfirmed task CPU"):
                 await stack.aclose()
-        assert owner._task_cpu_budget.reserved == {done.session_id: 2}
+        await _check_partial_release(owner, done.session_id)
+
+
+async def _check_partial_release(owner, missing: str) -> None:
+    async with asyncio.timeout(2):
+        assert await owner.acquire_task_cpus("ready", {"ready": 2}) == "default"
+        with pytest.raises(RuntimeError, match="Unconfirmed task CPU"):
+            await owner.acquire_task_cpus("blocked", {"blocked": 1})
+        await owner.release_task_cpus((missing,))
+        assert await owner.acquire_task_cpus("recovered", {"recovered": 2}) == "default"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("pending", [False, True])
-async def test_partial_cleanup_receipt_releases_only_confirmed_members(cleanup_pair, monkeypatch, pending):
+@pytest.mark.parametrize("failure", ["missing", "pending", "join-error", "backend-error"])
+async def test_partial_cleanup_receipt_releases_only_confirmed_members(cleanup_pair, monkeypatch, failure):
+    from relax.agentic.pipeline import GroupInput
     from relax.agentic.session import service
+    from relax.utils.types import Sample
 
     owner, create = cleanup_pair
     train, stream = create("train", "lost")
@@ -773,14 +792,23 @@ async def test_partial_cleanup_receipt_releases_only_confirmed_members(cleanup_p
     group = service.ResidentGroup("train", "train", cells, [], requires_resource_release=True)
     group.resource_released_session_ids.add("done")
     monkeypatch.setattr(service, "_RESOURCE_CLEANUP_TIMEOUT_S", 0)
-    if pending:
-        group.resource_cleanup_tasks.add(asyncio.get_running_loop().create_future())
+    if failure != "missing":
+        task = asyncio.get_running_loop().create_future()
+        group.resource_cleanup_tasks.add(task)
+        if failure == "join-error":
+            task.set_exception(TimeoutError("join failed"))
+        elif failure == "backend-error":
+            group.resource_released_session_ids.add("lost")
+            task.set_exception(service.RuntimeGroupError("backend failed"))
 
     async def close(group_id):
         return await shard._collect_resource_release(group)
 
     stream.shard.handle.release_group.remote.side_effect = close
     await asyncio.wait_for(train._cleanup_group_rpc(stream, drop=False), 2)
-    assert owner._task_cpu_budget.reserved == {"lost": 2}
-    assert owner._task_cpu_budget.unconfirmed == {"lost"}
-    assert stream.task_cpu_sessions == {"lost"}
+    with pytest.raises(service.RuntimeGroupError, match="resource cleanup failed"):
+        await train.prepare_group(GroupInput("next", [Sample(prompt="p", metadata={"task_cpus": 1})]))
+    if failure == "backend-error":
+        assert await asyncio.wait_for(owner.acquire_task_cpus("all", {"all": 4}), 2) == "default"
+    else:
+        await _check_partial_release(owner, "lost")

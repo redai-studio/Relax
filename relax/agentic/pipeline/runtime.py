@@ -1928,6 +1928,7 @@ class RuntimeDomain:
                                 )
                             released = stream.task_cpu_sessions.intersection(group.resource_released_session_ids)
                             if released:
+                                stream.missing_cpu_receipts.difference_update(released)
                                 stream.pending_cpu_receipts.update(released)
                                 if stream.cpu_release_task is None or stream.cpu_release_task.done():
                                     stream.cpu_release_task = self._schedule_cleanup(
@@ -2175,9 +2176,9 @@ class RuntimeDomain:
                 tasks = (stream.preparation_task, ref) if stream.preparation_task is not None else (ref,)
                 outcomes = await asyncio.gather(*tasks, return_exceptions=True)
                 receipt = outcomes[-1]
-                if isinstance(receipt, (MissingSessionResourceReceipt, UnconfirmedSessionResources)):
-                    await self._release_task_cpus(stream, receipt.released_session_ids)
                 if isinstance(receipt, BaseException):
+                    if stream.task_cpu_sessions:
+                        await self._release_task_cpus(stream, getattr(receipt, "released_session_ids", ()))
                     raise receipt
                 if stream.task_cpu_sessions is not None:
                     await self._release_task_cpus(stream, receipt or ())
