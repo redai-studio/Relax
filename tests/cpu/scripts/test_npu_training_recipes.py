@@ -14,7 +14,7 @@ import pytest
 
 
 ROOT = Path(__file__).resolve().parents[3]
-TOOLS = ROOT / "skills/create-npu-training-script/scripts"
+TOOLS = ROOT / "skills/easy-npu/scripts"
 RL = "text/run-qwen35-35B-A3B-{}xnpu-dapo-colocate.sh"
 SFT = "sft/run-qwen35-35B-A3B-8xnpu-text-sft.sh"
 ASYNC = "text/run-qwen35-35B-A3B-16xnpu-dapo-async.sh"
@@ -101,6 +101,20 @@ def test_turbo_sft_checks_config_and_data_group():
     assert result.returncode == 0, result.stderr
     assert "data group size 4" in check(argv + ["--global-batch-size", "2"], 8, "fsdp_turbo").stderr
     assert "expected --train-backend" in check(argv, 8).stderr
+
+
+def test_turbo_expert_mesh_is_independent_of_dense_sharding():
+    # A 32-rank run can shard dense layers over all ranks while using two
+    # shards per 16-way expert group. Four shards would require 64 ranks.
+    argv = ["--train-backend", "fsdp_turbo", "--colocate", "--loss-type", "sft"]
+    argv += ["--resource", '{"actor": [1, 32], "sft": [1, 0]}', "--max-tokens-per-gpu", "2048", "--turbo-config"]
+    mesh = {"fully_shard_parallel_size": 32, "expert_parallel_size": 16, "expert_fully_shard_parallel_size": 2}
+    valid = check([*argv, json.dumps({"distributed": mesh})], 32, "fsdp_turbo")
+    assert valid.returncode == 0, valid.stderr
+    mesh["expert_fully_shard_parallel_size"] = 4
+    invalid = check([*argv, json.dumps({"distributed": mesh})], 32, "fsdp_turbo")
+    assert invalid.returncode != 0
+    assert "EP×EFSDP=64" in invalid.stderr
 
 
 def test_smoke_examples_match_and_never_overwrite(tmp_path):

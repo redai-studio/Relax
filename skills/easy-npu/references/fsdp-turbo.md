@@ -29,7 +29,7 @@
 
 ## 3. 验证分片、显存与恢复
 
-1. 令 W 为 actor 逻辑设备数，F、T、U 分别为 YAML 的 `fully_shard_parallel_size`、`tensor_parallel_size`、`ulysses_parallel_size`。按 `get_turbo_dp_size`，W 必须同时被 F × T 和 U × T 整除。输入数据组大小为 W / (U × T)，GBS 必须是其整数倍。专家组和词表分片按实际模型与后端另验，不重复乘到 W 上。
+1. 令 W 为 actor 逻辑设备数，F、T、U 分别为 YAML 的 `fully_shard_parallel_size`、`tensor_parallel_size`、`ulysses_parallel_size`。按 `get_turbo_dp_size`，W 必须同时被 F × T 和 U × T 整除。输入数据组大小为 W / (U × T)，GBS 必须是其整数倍。专家组独立分片，W 还必须能被 `expert_parallel_size × expert_fully_shard_parallel_size` 整除。例如 32 张逻辑卡可用 EP=16、专家分片数=2，改为 4 份则需要 64 张逻辑卡的整数倍。词表分片与专家数量仍须按实际模型另验。
 2. 128 NPU 示例中 F=128、T=1、U=4，输入数据组大小为 32，GBS=32 可整除。若改为 64 NPU，原 F=128 已不成立，要派生配置并复核专家布局、预取和显存。校验器只核对部分必要条件，无法证明模型构建或拓扑一定可用。
 3. SFT 显式设置正的 `--max-tokens-per-gpu`。参考 [Turbo 组批](../../../relax/backends/fsdp_turbo/data_parallel.py)，预算约束的是 padding 后的位置数，单个超长样本仍可能独立成批。保留最长样本语义，按显存指南复算。
 4. 使用独立稳定的 Turbo 保存目录。HF 初始化只加载模型，不能当成恢复优化器或训练进度。完整恢复按 [Turbo checkpoint](../../../relax/backends/fsdp_turbo/checkpoint.py) 核对格式、MTP 深度、优化器、调度与步数。用户要求续训但只有 Megatron 训练分片时，先查证兼容的转换与恢复路径，不能静默重启。

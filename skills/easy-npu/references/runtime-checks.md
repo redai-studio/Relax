@@ -11,7 +11,7 @@
     source scripts/entrypoint/runtime-env-npu.sh
     setup_910c_env
     SCRIPT=scripts/training/text/run-qwen35-35B-A3B-16xnpu-dapo-colocate.sh
-    DRY_RUN=1 bash "$SCRIPT" | python3 skills/create-npu-training-script/scripts/check_runtime.py 16 --expect-backend megatron --optimizer-patch docker/npu_patch/megatron.patch
+    DRY_RUN=1 bash "$SCRIPT" | python3 skills/easy-npu/scripts/check_runtime.py 16 --expect-backend megatron --optimizer-patch docker/npu_patch/megatron.patch
 )
 ```
 
@@ -33,7 +33,7 @@ Qwen3.5-35B-A3B 的 [8 卡](../../../scripts/training/text/run-qwen35-35B-A3B-8x
 对于上面同时使用 Megatron 分布式优化器、CPU 卸载和 GDN 的示例，在相同环境中将预检命令换成下面的形式。前一项失败时先修正该问题，再重新检查后续环节。两个探测都需要一次性进程，勿在运行中的 Ray worker 内执行。
 
 ```bash
-DRY_RUN=1 bash "$SCRIPT" | python3 skills/create-npu-training-script/scripts/check_runtime.py 16 --expect-backend megatron --optimizer-patch docker/npu_patch/megatron.patch --probe-optimizer --probe-gdn-prefill
+DRY_RUN=1 bash "$SCRIPT" | python3 skills/easy-npu/scripts/check_runtime.py 16 --expect-backend megatron --optimizer-patch docker/npu_patch/megatron.patch --probe-optimizer --probe-gdn-prefill
 ```
 
 ## 实跑判定
@@ -116,12 +116,12 @@ export PYTHONPATH="$sgl_root/python${PYTHONPATH:+:$PYTHONPATH}"
     export EXP_NAME="$(basename "$SCRIPT" .sh)-$(date -u +%Y%m%dT%H%M%SZ)-$$"
     export DATA_DIR="$SAVE_DIR/$EXP_NAME-input"
     [[ ! -e "$SAVE_DIR/$EXP_NAME-smoke" ]]
-    python3 skills/create-npu-training-script/scripts/make_smoke_data.py "$DATA_DIR"
-    DRY_RUN=1 bash "$SCRIPT" | python3 skills/create-npu-training-script/scripts/check_argv.py "$TOTAL" --expect-backend megatron
+    python3 skills/easy-npu/scripts/make_smoke_data.py "$DATA_DIR"
+    DRY_RUN=1 bash "$SCRIPT" | python3 skills/easy-npu/scripts/check_argv.py "$TOTAL" --expect-backend megatron
     printf 'EXP_NAME=%s DATA_DIR=%s\n' "$EXP_NAME" "$DATA_DIR"
     LOG="$SAVE_DIR/$EXP_NAME.log"
     bash "$SCRIPT" 2>&1 | tee "$LOG"
-    python3 skills/create-npu-training-script/scripts/check_smoke.py grpo "$LOG" "$SAVE_DIR/$EXP_NAME-smoke" --response-limit 128
+    python3 skills/easy-npu/scripts/check_smoke.py grpo "$LOG" "$SAVE_DIR/$EXP_NAME-smoke" --response-limit 128
 )
 ```
 

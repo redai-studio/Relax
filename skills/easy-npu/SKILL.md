@@ -1,9 +1,9 @@
 ---
-name: create-npu-training-script
+name: easy-npu
 description: 根据 GPU 启动脚本、训练命令或粗略配置检索 Relax 昇腾 NPU 模板。同模型命中则复用生成训练脚本，未命中则提示提需并停止。用于 GPU 转 NPU、Ascend/910C 适配、从模型和卡数新建 SFT 或 RL 任务，支持 Megatron 同后端迁移和指定 FSDP Turbo（fsdp_turbo）的跨后端迁移，覆盖显存预算、并行规划、Ray 入口、SGLang 和目标镜像兼容性检查。
 ---
 
-# 生成 Relax NPU 训练脚本
+# easy-npu · 生成 Relax NPU 训练脚本
 
 确认同模型和目标后端可用后，交付独立的 Bash 脚本、所需后端配置、启动命令和验证记录。先读 [通用训练脚本约定](../create-training-script/SKILL.md)，沿用其位置、命名、日志、保存恢复与阻塞提交规范。硬件入口以当前分支的 NPU 实现为准。保留原 GPU 文件，禁止依赖生成时的本地绝对路径或本 Skill 才能运行训练。
 
@@ -98,7 +98,7 @@ fi
 ```bash
 set -eo pipefail
 bash -n "$SCRIPT"
-DRY_RUN=1 bash "$SCRIPT" | python3 skills/create-npu-training-script/scripts/check_argv.py 4 --expect-backend megatron
+DRY_RUN=1 bash "$SCRIPT" | python3 skills/easy-npu/scripts/check_argv.py 4 --expect-backend megatron
 ```
 
 [离线校验器](scripts/check_argv.py) 检查常规资源布局、动态组批的 token 对齐、显式上下文长度等约束。Turbo 分支还会读取 `--turbo-config` 指向的 YAML 或内联 JSON，核对分片和输入数据组。混合共享、特殊后端或非标准入口按源码手工核算。若脚本自行拼接 Ray runtime env，额外离线检查未提供和显式提供 `RUNTIME_ENV_JSON` 两种情况，确认 JSON 可解析、已有配置保留且密钥不进入日志。

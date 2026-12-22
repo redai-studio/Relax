@@ -47,6 +47,10 @@ def turbo_data_size(source: str | None, actor: int, sft: bool) -> int:
         raise ValueError("fsdp_turbo RL requires data, tensor and Ulysses parallel sizes of 1")
     if actor % (shards * tp) or actor % (cp * tp):
         raise ValueError(f"actor={actor} must be divisible by Turbo FSDP×TP={shards * tp} and Ulysses×TP={cp * tp}")
+    # Turbo builds the expert mesh independently of the dense FSDP mesh.
+    expert_group = axis("expert") * axis("expert_fully_shard")
+    if actor % expert_group:
+        raise ValueError(f"actor={actor} must be divisible by Turbo EP×EFSDP={expert_group}")
     return actor // (cp * tp)
 
 
