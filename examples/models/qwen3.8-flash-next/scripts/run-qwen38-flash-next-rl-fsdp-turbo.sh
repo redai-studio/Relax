@@ -3,7 +3,7 @@ set -ex
 set -o pipefail
 ulimit -l unlimited
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
-source /usr/local/Ascend/nnal/atb/set_env.sh
+source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi="${ATB_CXX_ABI:-1}"
 source "$(command -v hyper_multicore_set_env.bash)"
 source /opt/fused-ops/env.sh
 unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
@@ -19,6 +19,10 @@ export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-${HCCL_SOCKET_IFNAME}}"
 export TP_SOCKET_IFNAME="${TP_SOCKET_IFNAME:-${HCCL_SOCKET_IFNAME}}"
 export RAY_TMPDIR="${RAY_TMPDIR:-/tmp}" RAY_NO_WAIT="${RAY_NO_WAIT:-}"
 export USE_CLEARML="${USE_CLEARML:-0}" NUM_ROLLOUT="${NUM_ROLLOUT:-10000}"
+# ENABLE_MTP toggles the inference side only: NEXTN speculative decoding, the
+# mamba radix strategy and the -mtp experiment suffix. The training side keeps
+# building and training the MTP head (mtp_num_layers /
+# mtp_loss_scaling_factor in the turbo config) regardless of this switch.
 ENABLE_MTP="${ENABLE_MTP:-1}"
 case "${ENABLE_MTP}" in
     0|1) ;;
@@ -33,6 +37,14 @@ export SAVE_DIR="${SAVE_DIR:?Set SAVE_DIR to a shared checkpoint root visible fr
 export LOG_DIR="${LOG_DIR:-${RELAX}/log/turbo}"
 export MASTER_ADDR="${MASTER_ADDR:?Set MASTER_ADDR to the Ray head address}"
 export RAY_OVERRIDE_JOB_RUNTIME_ENV=1 WORLD_SIZE=16 NUM_NPUS=16
+# Direct multinode launches elect a submitter; explicit entrypoints already selected one.
+# Without this, every node of an existing cluster would submit its own job.
+if [ -z "${RELAX_ENTRYPOINT_MODE:-}" ] && [ -n "${RAY_ADDRESS:-}" ] && timeout 5 ray status >/dev/null 2>&1; then
+    if [ "${MASTER_ADDR:?Set MASTER_ADDR}" != "${POD_NAME:?Set POD_NAME}" ]; then
+        echo "Existing Ray cluster: worker skips training submission."
+        exit 0
+    fi
+fi
 if [[ -z "${RELAX_ENTRYPOINT_MODE:-}" ]]; then
     source "${SCRIPT_DIR}/../../../../scripts/entrypoint/local-npu-multinode.sh"
 fi
@@ -49,28 +61,22 @@ for required in "${HF_CHECKPOINT}/config.json" "${PROMPT_SET}" "${TURBO_CONFIG}"
     [[ -f "${required}" ]] || { echo "Missing file: ${required}" >&2; exit 1; }
 done
 
-MODEL_OVERRIDE=$(python3 - "${HF_CHECKPOINT}/config.json" "${TURBO_CONFIG}" <<'PY'
-import json
+# Single source of truth: get_turbo_sglang_model_override is the helper
+# sglang_engine.py also applies to policy engines at startup. The previous
+# inline copy could drift from it (it lacked the number_of_conv_states=1
+# fallback for ple_layer_ids=[]); the checkpoint-type guard stays local.
+MODEL_OVERRIDE=$(python3 - "${TURBO_CONFIG}" "${HF_CHECKPOINT}" <<'PY'
 import sys
 
-import yaml
+from transformers import PretrainedConfig
 
-with open(sys.argv[1], encoding="utf-8") as f:
-    config = json.load(f)
-text = config.get("text_config", config)
-if config.get("model_type") != "qwen4_exp":
+source, model_path = sys.argv[1], sys.argv[2]
+if PretrainedConfig.get_config_dict(model_path)[0].get("model_type") != "qwen4_exp":
     raise ValueError("Expected a Qwen3.8-Flash-Next qwen4_exp checkpoint")
-with open(sys.argv[2], encoding="utf-8") as f:
-    model = yaml.safe_load(f)["model"]
-layers = int(model["num_hidden_layers"] or text["num_hidden_layers"])
-if text["num_hidden_layers"] < layers:
-    raise ValueError("Checkpoint has fewer language layers than the Turbo config")
 
-override = dict(num_hidden_layers=layers, ple_layer_ids=model["ple_layer_ids"],
-                mtp_num_layers=model["mtp_num_layers"])
-if text.get("layer_types") is not None:
-    override["layer_types"] = text["layer_types"][:layers]
-print(json.dumps({"text_config": override} if "text_config" in config else override))
+from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_sglang_model_override
+
+print(get_turbo_sglang_model_override(source, model_path))
 PY
 )
 
@@ -131,11 +137,19 @@ ROLLOUT_EXTRA_ENV=(
 export RELAX_ROLLOUT_EXTRA_ENV_VARS="${RELAX_ROLLOUT_EXTRA_ENV_VARS:-$(IFS=,; echo "${ROLLOUT_EXTRA_ENV[*]}")}"
 export RELAX_GENRM_EXTRA_ENV_VARS="${RELAX_GENRM_EXTRA_ENV_VARS:-SGLANG_NPU_SLEEP_COMM=0,SGLANG_MEMORY_SAVER_CUDA_GRAPH=0}"
 
+# Plain single-quoted patterns without shell metacharacters: the old
+# "'...(|)...'" form leaned on ray==2.55.1's list2cmdline stripping the inner
+# quotes, which shlex.join (ray>=2.56) preserves — the freeze regexes would
+# silently mismatch and leave the visual tower trainable. FSDP parameter
+# names always carry a layer prefix, so the leading (^|\.) alternation is
+# covered by the plain "\." form.
+FREEZE_PARITY_ARGS=()
 [ "${FREEZE_INDEXER_VISUAL:-1}" != "0" ] && FREEZE_PARITY_ARGS=(
-    --freeze-params-name-list \
-    "'(^|\.)self_attn\.(compressor\.)?indexer\.'" \
-    "'(^|\.)visual\.'" \
-    "'(^|\.)(ple|ngram_embedding)\.'"
+    --freeze-params-name-list
+    '\.self_attn\.(compressor\.)?indexer\.'
+    '\.visual\.'
+    '\.ple\.'
+    '\.ngram_embedding\.'
 )
 BACKEND_ARGS=(
     --train-backend fsdp_turbo --turbo-config "${TURBO_CONFIG}"
@@ -254,7 +268,7 @@ SGLANG_ARGS=(
     "${MTP_ARGS[@]}" "${SGLANG_RADIX_ARGS[@]}"
 )
 WANDB_ARGS=()
-if [[ "${USE_CLEARML:-1}" == 1 ]]; then
+if [[ "${USE_CLEARML}" == 1 ]]; then
     WANDB_ARGS=(--use-clearml --use-metrics-service
         --tb-project-name "${PROJECT_NAME}" --tb-experiment-name "${EXP_NAME}-${now}")
 fi
@@ -274,7 +288,7 @@ import os
 runtime = json.loads(os.environ.get("RUNTIME_ENV_JSON") or "{}")
 env = runtime.setdefault("env_vars", {})
 keys = (
-    "PYTHONPATH", "PYTHONUNBUFFERED", "CUDA_DEVICE_MAX_CONNECTIONS", "MASTER_ADDR",
+    "PYTHONPATH", "PYTHONUNBUFFERED", "CUDA_DEVICE_MAX_CONNECTIONS",
     "RAY_DEDUP_LOGS", "HCCL_CONNECT_TIMEOUT", "HCCL_SOCKET_IFNAME", "GLOO_SOCKET_IFNAME",
     "HCCL_HOST_SOCKET_PORT_RANGE", "HCCL_NPU_SOCKET_PORT_RANGE", "TP_SOCKET_IFNAME",
     "ASCEND_COREDUMP_SIGNAL", "ACLNN_CACHE_LIMIT",
@@ -287,6 +301,9 @@ keys = (
     "FSDPTURBO_ADMIN_KEY_FILE"
 )
 env.update({key: os.environ[key] for key in keys if key in os.environ})
+# local-npu-multinode.sh resolves MASTER_ADDR to the head's HOST_IP inside the
+# runtime env while the outer shell still carries the pod name; never overwrite it.
+env.setdefault("MASTER_ADDR", os.environ["MASTER_ADDR"])
 for key in list(os.environ):
     if key.startswith("CLEARML_"):
         env[key] = os.environ[key]

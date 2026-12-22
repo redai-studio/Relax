@@ -2695,6 +2695,10 @@ def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
     from .performance import attention_recompute_policy, configure_model, install_model_optimizations
 
     performance_options = configure_model(turbo_config, text_cfg)
+    if not is_sft_mode(args) and (
+        performance_options.token_chunk_size or performance_options.moe_implementation == "megamoe"
+    ):
+        raise ValueError("Token chunks and MegaMoE currently support SFT only")
 
     # Build only the meta skeleton here.  Materializing a complete model in
     # every rank before FSDP wrapping causes a ranks x full-model host-memory

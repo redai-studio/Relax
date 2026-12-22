@@ -11,6 +11,7 @@ from relax.backends.fsdp_turbo.model_utils import (
     _resolved_ple_freeze_state,
     _resolved_vision_freeze_state,
     compute_rollout_log_probs,
+    grpo_microbatch_loss,
 )
 
 
@@ -225,3 +226,45 @@ def test_padded_recompute_forwards_multimodal_payloads():
     assert torch.equal(kwargs["pixel_values"], torch.ones(2, 3))
     assert torch.equal(kwargs["image_grid_thw"], torch.tensor([[1, 2, 2]]))
     assert kwargs["use_cache"] is False
+
+
+def test_padded_grpo_loss_forwards_multimodal_payloads(monkeypatch):
+    # Same contract on the loss forward: the padded (non-packing) GRPO loss
+    # must forward the collated vision inputs alongside the token ids, or the
+    # visual tower trains on bare image placeholder tokens without any error.
+    from relax.backends.fsdp_turbo import model_utils
+
+    # This host has no working Inductor toolchain; run the shared clipped
+    # surrogate in its eager form (same object the NPU branch uses).
+    monkeypatch.setattr(model_utils, "compute_policy_loss", model_utils.compute_policy_loss._torchdynamo_orig_callable)
+    model = _RecordingModel()
+    rollout_data = {
+        "tokens": [torch.tensor([5, 6, 7, 8]), torch.tensor([5, 6, 7])],
+        "total_lengths": [4, 3],
+        "response_lengths": [2, 2],
+        "loss_masks": [torch.tensor([1.0, 1.0]), torch.tensor([1.0, 1.0])],
+        "advantages": [torch.tensor(0.3), torch.tensor(-0.2)],
+        "log_probs": [torch.tensor([-0.5, -0.7]), torch.tensor([-0.4])],
+        "multimodal_train_inputs": [
+            {"pixel_values": torch.ones(2, 3), "image_grid_thw": torch.tensor([[1, 2, 2]])},
+            None,
+        ],
+    }
+    args = SimpleNamespace(
+        use_rollout_logprobs=False,
+        rollout_temperature=1.0,
+        eps_clip=0.2,
+        eps_clip_high=None,
+        eps_clip_c=None,
+        advantage_estimator="grpo",
+        calculate_per_token_loss=False,
+        get_mismatch_metrics=False,
+    )
+
+    loss, metrics = grpo_microbatch_loss(model, args, rollout_data, [0, 1], torch.device("cpu"))
+
+    assert torch.isfinite(loss)
+    assert metrics["pg_loss"] == loss.item()
+    (kwargs,) = model.forward_calls
+    assert torch.equal(kwargs["pixel_values"], torch.ones(2, 3))
+    assert torch.equal(kwargs["image_grid_thw"], torch.tensor([[1, 2, 2]]))

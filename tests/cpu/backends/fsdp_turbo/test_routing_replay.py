@@ -242,13 +242,17 @@ def _recorded_rows(lengths, *, num_layers=3, num_experts=4):
     return rows
 
 
+@pytest.mark.parametrize("compress_ratio,expected_local", [(1, (2, 3)), (4, (4, 4))], ids=["ratio1", "ratio4"])
 @pytest.mark.parametrize("rank", [0, 1])
-def test_packed_replay_shards_rows_to_the_ulysses_cp_slice(rank: int) -> None:
+def test_packed_replay_shards_rows_to_the_ulysses_cp_slice(rank: int, compress_ratio: int, expected_local) -> None:
     lengths = (4, 5)
     # compress_ratio 1 pads to cp_size multiples, so the documents become
-    # (4, 6) across the two ranks.
-    layout = DocumentLayout(lengths, cp_size=2, cp_rank=rank, compress_ratio=1)
-    assert layout.local_lengths == (2, 3)
+    # (4, 6) across the two ranks. Ratio 4 is Qwen3.8's indexer_compress_ratio:
+    # every document pads to a cp_size*4 multiple ((8, 8) here), so the length-4
+    # document hands its placeholder row to rank 0 and fills rank 1 with pure
+    # shard padding while the length-5 document keeps real rows on both ranks.
+    layout = DocumentLayout(lengths, cp_size=2, cp_rank=rank, compress_ratio=compress_ratio)
+    assert layout.local_lengths == expected_local
     recorded = _recorded_rows(lengths)
     controller = _strict_controller()
 
