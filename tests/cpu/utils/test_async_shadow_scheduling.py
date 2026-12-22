@@ -13,15 +13,11 @@ from relax.utils.async_scheduling import (
     ShadowAction,
     ShadowSchedulerConfig,
     ShadowSchedulingController,
-    ShadowTelemetryBridge,
-    ShadowTelemetrySnapshot,
     ShadowWindowObservation,
     TrajectoryDriftSample,
-    build_drift_summary_from_rollout_data,
     compute_normalized_ess,
     compute_robust_drift_score,
     replay_async_trace,
-    shadow_telemetry_name,
     summarize_drift_batch,
 )
 
@@ -261,36 +257,6 @@ class TestAsyncShadowScheduling(unittest.TestCase):
         dec = ctrl.observe(ShadowWindowObservation(0, 10, [9], _make_drift_summary(engine_diff=0.01, policy_diff=0.4)))
         self.assertEqual(dec.action, ShadowAction.TIGHTEN)
         self.assertEqual(dec.recommended_effective_staleness, 3)
-
-    def test_telemetry_bridge_roundtrip_from_rollout_data(self) -> None:
-        args = type("Args", (), {"exp_name": "unit_test_shadow_bridge"})()
-        channel = shadow_telemetry_name(args)
-        ShadowTelemetryBridge.clear(channel)
-        try:
-            rollout_data = {
-                "log_probs": [[-1.0, -1.2, -0.8] for _ in range(4)],
-                "rollout_log_probs": [[-1.02, -1.21, -0.79] for _ in range(4)],
-                "train_behavior_log_probs": [[-1.01, -1.20, -0.80] for _ in range(4)],
-                "loss_masks": [[1, 1, 1] for _ in range(4)],
-                "behavior_versions": [5, 5, 5, 5],
-            }
-            drift = build_drift_summary_from_rollout_data(rollout_data, consumer_version="7")
-            self.assertIsNotNone(drift)
-            self.assertTrue(drift.has_same_version_evidence)
-            self.assertEqual(drift.version_lag_max, 2)
-            wait = PartitionDelayBreakdown(partition_id="train_7", actor_wait_s=1.5, unknown_s=1.5)
-            ShadowTelemetryBridge.publish(
-                channel,
-                ShadowTelemetrySnapshot(step=7, partition_id="train_7", drift=drift, wait_breakdown=wait),
-            )
-            fetched = ShadowTelemetryBridge.fetch_latest(channel)
-            self.assertIsNotNone(fetched)
-            self.assertEqual(fetched.step, 7)
-            self.assertEqual(fetched.wait_breakdown.actor_wait_s, 1.5)
-            self.assertEqual(fetched.wait_breakdown.dominant_bottleneck(), PartitionWaitBottleneck.UNKNOWN)
-            self.assertFalse(fetched.wait_breakdown.actionable_by_admission_window())
-        finally:
-            ShadowTelemetryBridge.clear(channel)
 
     def test_offline_replay_passes_all_safety_invariants(self) -> None:
         cfg = ShadowSchedulerConfig(
