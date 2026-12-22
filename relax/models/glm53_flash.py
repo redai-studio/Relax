@@ -52,9 +52,9 @@ def configure_runtime(provider: Any, args: Namespace) -> None:
 def _configure_sft_optimizations(provider: Any, args: Namespace) -> None:
     """Apply explicit GLM Flash training options."""
     selector = Envs.RELAX_GLM53_DSA_SELECTOR_BACKEND
-    if selector not in ("native", "dosa"):
-        raise ValueError("RELAX_GLM53_DSA_SELECTOR_BACKEND must be native or dosa")
-    provider._relax_dosa = selector == "dosa"
+    if selector not in ("native", "dosa", "mixed", "mixed_dosa"):
+        raise ValueError("RELAX_GLM53_DSA_SELECTOR_BACKEND must be native, dosa, mixed or mixed_dosa")
+    provider._relax_dsa_selector = selector
     provider._relax_tp_weight_gather = Envs.RELAX_GLM53_TP_WEIGHT_GATHER
     provider._relax_kda_overlap = Envs.RELAX_GLM53_KDA_OVERLAP
     provider._relax_retain_activations = Envs.RELAX_GLM53_RETAIN_ACTIVATIONS

@@ -13383,7 +13383,41 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/dsa.py b/m
  import copy
  import functools
  import logging
-@@ -876,6 +877,9 @@
+@@ -157,6 +158,7 @@
+     key_positions: Optional[torch.Tensor],
+     topk_length: Optional[torch.Tensor] = None,
+     all_topk_rows_nonempty: bool = False,
++    mixed=None,
+ ) -> torch.Tensor:
+     """Run sparse attention for absorbed and non-absorbed MLA paths."""
+     if absorbed_mla:
+@@ -174,8 +176,15 @@
+                 "Absorbed DSAttention expects value=None (latent path). "
+                 "Received absorbed layout with explicit value tensor."
+             )
++        if mixed is not None:
++            full_query = query
++            query = query.index_select(0, mixed.sparse_rows)
++            varlen_starts = varlen_starts.index_select(0, mixed.sparse_rows)
++            varlen_ends = varlen_ends.index_select(0, mixed.sparse_rows)
+         output = None
+-        if dsa_kernels.use_fused_dsa_kernels(config):
++        if mixed is not None and query.size(0) == 0:
++            output = query
++        elif dsa_kernels.use_fused_dsa_kernels(config):
+             output = dsa_kernels.run_fused_absorbed_sparse_attention(
+                 config,
+                 query,
+@@ -201,6 +210,8 @@
+                 key_positions=key_positions,
+             )
+         assert output is not None
++        if mixed is not None:
++            output = mixed.combine(full_query, key, output, softmax_scale)
+         output = torch.einsum("sbhc,hdc->sbhd", output, up_v_weight).contiguous()
+         output = output.view(output.size(0), output.size(1), -1)
+         return output
+@@ -876,6 +887,9 @@
      pool_token_base: torch.Tensor,
      sk: int,
      use_relu: bool,
@@ -13393,7 +13427,7 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/dsa.py b/m
  ) -> torch.Tensor:
      """Compute KPool scores and selection in query chunks.
 
-@@ -885,7 +889,12 @@
+@@ -885,7 +899,12 @@
      sq, batch, n_heads, _ = q.shape
      num_pools = k_pooled.size(0)
      budget = index_topk // pool_size
@@ -13407,7 +13441,7 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/dsa.py b/m
      if sq == 0 or budget == 0 or num_pools == 0:
          return pool_topk
 
-@@ -895,26 +904,62 @@
+@@ -895,26 +914,62 @@
      k_fp32 = k_pooled.float()
      pool_exists_mask = pool_exists.view(1, 1, -1) if pool_exists is not None else None
 
@@ -13485,7 +13519,7 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/dsa.py b/m
 
          topk_scores, topk_indices = score_chunk.topk(select_k, dim=-1)
          topk_indices.masked_fill_(topk_scores == float('-inf'), -1)
-@@ -955,6 +1000,9 @@
+@@ -955,6 +1010,9 @@
      fp8_indexer: bool = False,
      rotate_activation_enabled: bool = False,
      return_index_scores: bool = True,
@@ -13495,7 +13529,7 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/dsa.py b/m
  ):
      """Select complete causal pools and append each query's incomplete tail.
 
-@@ -1048,6 +1096,9 @@
+@@ -1048,6 +1106,9 @@
              pool_token_base=pool_token_base,
              sk=sk,
              use_relu=use_relu,
@@ -13505,7 +13539,7 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/dsa.py b/m
          )
 
      # Expand [batch * queries, pools] to a fixed token budget.
-@@ -2161,8 +2212,13 @@
+@@ -2161,8 +2222,13 @@
          return x
 
      def forward_before_topk(
@@ -13521,7 +13555,7 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/dsa.py b/m
          """All computations before topk."""
          packed_seq = packed_seq_params is not None and packed_seq_params.qkv_format == "thd"
 
-@@ -2205,7 +2261,8 @@
+@@ -2205,7 +2271,8 @@
          # =========================================
          if self.config.sequence_parallel and self.pg_collection.tp.size() > 1:
              x = gather_from_sequence_parallel_region(x, group=self.pg_collection.tp)
@@ -13531,7 +13565,7 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/dsa.py b/m
 
          # =========================================
          # Get sequence length and batch size
-@@ -2220,7 +2277,7 @@
+@@ -2220,7 +2287,7 @@
              q, _ = self.linear_wq_b(qr)
          # [seqlen, batch, index_n_heads * index_head_dim]
          #   -> [seqlen, batch, index_n_heads, index_head_dim]
@@ -13540,7 +13574,7 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/dsa.py b/m
          q = self._apply_rope(
              q,
              rotary_pos_emb,
-@@ -2281,8 +2338,11 @@
+@@ -2281,8 +2348,11 @@
          # Prepare weights for index scores.
          # =========================================
          # [seqlen, batch, hidden_size] -> [seqlen, batch, index_n_heads]
@@ -13552,7 +13586,7 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/dsa.py b/m
 
          # Save token-aligned compression scores for the subsequent pool selection.
          if self.index_kpool > 1 and self.index_kpool_compress_gate is not None:
-@@ -2686,6 +2746,7 @@
+@@ -2686,6 +2756,7 @@
          attention_bias: torch.Tensor = None,
          packed_seq_params: PackedSeqParams = None,
          up_v_weight: Optional[torch.Tensor] = None,
@@ -13560,7 +13594,7 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/dsa.py b/m
      ):
          """
          Forward pass for Sparse Attention.
-@@ -2725,7 +2786,8 @@
+@@ -2725,7 +2796,8 @@
              latent_v_channels > 0
              and expected_absorbed_dim > 0
              and key.size(2) == 1
@@ -13570,7 +13604,7 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/dsa.py b/m
          )
          if value is None and not absorbed_mla:
              raise RuntimeError(
-@@ -2748,6 +2810,12 @@
+@@ -2748,6 +2820,12 @@
          cp_rank = cp_group.rank() if cp_group is not None else 0
          tp_group = getattr(self.pg_collection, "tp", None)
          tp_size = get_pg_size(tp_group)
@@ -13583,8 +13617,43 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/dsa.py b/m
          sequence_parallel_tp = self.config.sequence_parallel and tp_size > 1
          sequence_parallel_tp_row_start = 0
          sequence_parallel_tp_full_rows = sq
-@@ -3115,7 +3183,12 @@
-         else:
+@@ -3096,6 +3174,29 @@
+             local_packed_cp_query_start = sequence_parallel_tp_row_start
+             local_packed_cp_query_len = sequence_parallel_tp_full_rows
+
++        selector = getattr(self.config, "_relax_dsa_selector", "native")
++        mixed = None
++        if (
++            selector in ("mixed", "mixed_dosa")
++            and _is_kpool
++            and use_local_indexer_varlen
++            and self.indexer.index_kpool_always_select_tail
++            and absorbed_mla
++            and not qk_pos_dim
++            and cp_size == 1
++            and sq == skv
++        ):
++            from relax.models.glm53_mixed import split_documents
++
++            bounds = getattr(packed_seq_params, "cu_seqlens_q_cpu", None)
++            if bounds is not None and bounds[-1] == sq:
++                offset = query_rows.start if query_rows is not None else 0
++                pool = self.indexer.index_kpool
++                mixed = self._memoized(
++                    layout_cache, ("mixed", self.index_topk, pool, offset, query.size(0)),
++                    lambda: split_documents(bounds, self.index_topk, pool, offset, query.size(0), query.device),
++                )
++
+         if self.skip_topk:
+             assert topk_holder is not None
+             if self.source_layer not in topk_holder:
+@@ -3112,10 +3213,16 @@
+             topk_indices = topk_holder[self.source_layer]
+             if topk_length_holder is not None:
+                 topk_length = topk_length_holder.get(self.source_layer)
+-        else:
++        elif mixed is None or not mixed.all_dense:
++            # Skip the indexer's TP collectives only when the entire pack is dense.
              assert self.indexer is not None
              with torch.enable_grad() if use_indexer_loss else torch.no_grad():
 -                q, k, weights = self.indexer.forward_before_topk(x, qr, packed_seq_params)
@@ -13597,7 +13666,7 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/dsa.py b/m
                  if cp_size > 1 and k.size(0) in local_cp_kv_lens:
                      if kv_reorder_idx is None:
                          kv_reorder_idx = _build_kv_reorder_idx(k.size(0))
-@@ -3134,7 +3207,7 @@
+@@ -3134,7 +3241,7 @@
                          gate = gather_from_sequence_parallel_region(gate, group=cp_group)
                          gate = gate.index_select(0, kv_reorder_idx)
                          self.indexer._kpool_gate_score = gate
@@ -13606,38 +13675,65 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/dsa.py b/m
                      if (
                          q.size(0) != sequence_parallel_tp_full_rows
                          or weights.size(0) != sequence_parallel_tp_full_rows
-@@ -3333,6 +3406,9 @@
+@@ -3155,6 +3262,10 @@
+                     q = q[row_start:row_end].contiguous()
+                     weights = weights[row_start:row_end].contiguous()
+
++        if computes_topk and mixed is not None and not mixed.sparse_rows.numel():
++            self.indexer._kpool_gate_score = None
++            topk_indices = query.new_empty((1, 0, 0), dtype=torch.long)
++
+         def compute_indexer_loss_with_reference_path():
+             key_for_loss = key.detach()
+             if absorbed_mla and key_for_loss.size(2) == 1 and query.size(2) > 1:
+@@ -3237,7 +3348,7 @@
+             return _normalize_dsattention_output_rank(output, x.ndim)
+
+         fused_bounds = None
+-        if use_fused_kernels and computes_topk:
++        if use_fused_kernels and computes_topk and topk_indices is None:
+             assert q is not None
+             fused_bounds = dsa_masking.build_fused_indexer_varlen_bounds(
+                 sq=sq,
+@@ -3333,6 +3444,16 @@
              if _is_kpool:
                  # KPool selection is discrete and does not need an autograd graph.
                  with torch.no_grad():
 +                    if query_rows is not None:
 +                        assert float_mask is None and varlen_starts is not None and varlen_ends is not None
 +                        assert q.size(0) == local_sequence_rows and q.size(1) == 1
++                    starts, ends = varlen_starts, varlen_ends
++                    if query_rows is not None:
++                        starts, ends = starts[query_rows], ends[query_rows]
++                    if mixed is not None:
++                        rows = mixed.sparse_rows
++                        q, weights = q.index_select(0, rows), weights.index_select(0, rows)
++                        starts, ends = starts.index_select(0, rows), ends.index_select(0, rows)
                      _index_scores, topk_indices = fused_qk_topk_kpool(
                          q,
                          k,
-@@ -3342,8 +3418,8 @@
+@@ -3342,8 +3463,8 @@
                          self.indexer._kpool_gate_score,
                          self.indexer.index_kpool_compress_ape,
                          mask=float_mask,
 -                        varlen_starts=varlen_starts,
 -                        varlen_ends=varlen_ends,
-+                        varlen_starts=varlen_starts[query_rows] if query_rows is not None else varlen_starts,
-+                        varlen_ends=varlen_ends[query_rows] if query_rows is not None else varlen_ends,
++                        varlen_starts=starts,
++                        varlen_ends=ends,
                          key_positions=key_positions,
                          cu_seqlens_kv=cu_seqlens_kv if packed_thd else None,
                          use_relu=self.config.dsa_indexer_scoring_relu,
-@@ -3351,6 +3427,9 @@
+@@ -3351,6 +3472,9 @@
                          fp8_indexer=self.indexer.index_kpool_use_quantization,
                          rotate_activation_enabled=self.config.dsa_indexer_rotate_activation,
                          return_index_scores=False,
 +                        cu_seqlens_cpu=getattr(packed_seq_params, "cu_seqlens_q_cpu", None),
-+                        row_start=query_rows.start if query_rows is not None else None,
-+                        dosa=getattr(self.config, "_relax_dosa", False),
++                        row_start=query_rows.start if query_rows is not None and mixed is None else None,
++                        dosa=selector in ("dosa", "mixed_dosa"),
                      )
                      del _index_scores
                      self.indexer._kpool_gate_score = None
-@@ -3416,6 +3495,21 @@
+@@ -3416,6 +3540,21 @@
              varlen_ends=varlen_ends,
              key_positions=key_positions,
          )
@@ -13650,7 +13746,7 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/dsa.py b/m
 +            local_q = query.squeeze(1)
 +            k_up = gather_from_sequence_parallel_region(deferred_k_up.contiguous(), group=tp_group)
 +            query = torch.einsum("snh,nhr->snr", local_q, k_up).contiguous().unsqueeze(1)
-+            assert topk_indices.size(1) == local_sequence_rows
++            assert topk_indices.size(1) == (mixed.sparse_rows.numel() if mixed is not None else local_sequence_rows)
 +            if varlen_starts is not None:
 +                varlen_starts, varlen_ends = varlen_starts[query_rows], varlen_ends[query_rows]
 +            elif float_mask is not None:
@@ -13659,6 +13755,14 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/dsa.py b/m
          output = _run_sparse_attention(
              absorbed_mla=absorbed_mla,
              query=query,
+@@ -3431,6 +3570,7 @@
+             varlen_ends=varlen_ends,
+             key_positions=key_positions,
+             all_topk_rows_nonempty=all_topk_rows_nonempty,
++            mixed=mixed,
+         )
+
+         if use_indexer_loss:
 diff --git a/megatron/core/transformer/experimental_attention_variant/dsa_cudnn_kernels.py b/megatron/core/transformer/experimental_attention_variant/dsa_cudnn_kernels.py
 --- a/megatron/core/transformer/experimental_attention_variant/dsa_cudnn_kernels.py
 +++ b/megatron/core/transformer/experimental_attention_variant/dsa_cudnn_kernels.py

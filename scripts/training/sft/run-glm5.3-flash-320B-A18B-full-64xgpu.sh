@@ -59,6 +59,7 @@ fi
 # Opt in on training actors only. Set a boolean to 0 to disable the corresponding group.
 # RETAIN_ACTIVATIONS keeps attention, mHC and pipeline outputs. MOE_REUSE also caches replicas with UltraEP.
 # P2P_SHAPES accepts plan, check (compare with native exchange), or an empty value to disable.
+# DSA_SELECTOR_BACKEND defaults to native. mixed and mixed_dosa use dense SDPA for fully covered documents.
 TRAIN_ENV_VARS=$(cat <<EOF
 {
     "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
