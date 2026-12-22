@@ -70,7 +70,7 @@ def synthetic_sample() -> tuple[Image.Image, str, dict[str, Any]]:
     draw.rectangle((180, 180, 332, 332), fill="red", outline="black", width=3)
     try:
         font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 24)
-    except (OSError, IOError):
+    except OSError:
         font = ImageFont.load_default()
     draw.text((220, 240), "42", fill="white", font=font)
 
