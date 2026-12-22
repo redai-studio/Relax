@@ -38,11 +38,6 @@ def validate_mm_embedding_replay_args(args: Any, *, is_offline: bool) -> None:
     asynchronous = args.fully_async or args.hybrid
     if is_offline or args.train_backend != "megatron" or not (args.colocate or asynchronous):
         unsupported.append("requires online Megatron training")
-    if asynchronous and (
-        getattr(args, "pipeline_model_parallel_size", 1) != 1
-        or getattr(args, "virtual_pipeline_model_parallel_size", None) not in (None, 1)
-    ):
-        unsupported.append("asynchronous MM replay requires PP1 without interleaving")
     if args.fully_async and not args.hybrid:
         if not args.use_dynamic_batch_size:
             unsupported.append("fully-async MM replay requires dynamic token batching")
@@ -53,8 +48,8 @@ def validate_mm_embedding_replay_args(args: Any, *, is_offline: bool) -> None:
             unsupported.append("fully-async MM replay requires inline actor log-probabilities")
         if args.kl_coef != 0 or args.use_kl_loss:
             unsupported.append("fully-async MM replay does not support a separate reference policy")
-    if getattr(args, "context_parallel_size", 1) != 1 or getattr(args, "dynamic_context_parallel", False):
-        unsupported.append("requires CP1 without dynamic CP")
+    if getattr(args, "mimo_local_image_cp", False):
+        unsupported.append("does not support mimo_local_image_cp")
     if not getattr(args, "bf16", True):
         unsupported.append("requires BF16 visual embeddings")
     if args.multimodal_keys is None:

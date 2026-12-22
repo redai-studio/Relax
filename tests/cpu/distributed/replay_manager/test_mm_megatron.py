@@ -165,7 +165,7 @@ def test_reference_forward_uses_its_own_visual_weights(monkeypatch):
     [
         ("freeze_vision_model", False, "frozen vision"),
         ("freeze_vision_projection", False, "frozen vision"),
-        ("context_parallel_size", 2, "CP1"),
+        ("mimo_local_image_cp", True, "mimo_local_image_cp"),
     ],
 )
 def test_mm_validation_rejects_unsupported_training_and_capture(monkeypatch, field, value, reason):
@@ -403,8 +403,10 @@ def test_qwen35_media_validation_accepts_agentic_pp1_and_rejects_unwired_async(m
             validate_mm_embedding_replay_args(args, is_offline=False)
         args.global_batch_size = 128
     args.pipeline_model_parallel_size = 2
-    with pytest.raises(ValueError, match="PP1"):
-        validate_mm_embedding_replay_args(args, is_offline=False)
+    args.virtual_pipeline_model_parallel_size = 2
+    args.context_parallel_size = 2
+    args.dynamic_context_parallel = True
+    validate_mm_embedding_replay_args(args, is_offline=False)
 
 
 def _mm_control_bootstrap_worker(rank, rendezvous):

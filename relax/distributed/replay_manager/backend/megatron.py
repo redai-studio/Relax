@@ -101,9 +101,13 @@ class MegatronConsumer(Consumer):
 
         region = self.manager.region(partition)
         if has_media:
-            from .mm_megatron import bind_mm_replay_batch
+            from .mm_megatron import _model_module, bind_mm_replay_batch
 
             def bind_media(model: Any, batch: dict) -> None:
+                # Non-input PP/VPP chunks do not own the vision module; skip so we
+                # never close or recreate the input chunk's active MMReplayReader.
+                if not getattr(_model_module(model), "pre_process", False):
+                    return
                 self.bind_batch_inputs(models, batch, region)
                 bind_mm_replay_batch(batch, model)
 

@@ -76,8 +76,8 @@ def install_vision_replay(model: Any) -> None:
     if config is None or getattr(config, "deepstack_visual_indexes", None):
         raise ValueError("Qwen3.8 MM replay requires a vision config without DeepStack outputs")
     supported_widths = supported_mm_embedding_widths(stage=MMReplayStage.POST_PROJECTOR)
-    if model.config.hidden_size not in supported_widths or model.config.context_parallel_size != 1:
-        raise ValueError(f"MM replay requires supported visual width {sorted(supported_widths)} and CP1")
+    if model.config.hidden_size not in supported_widths:
+        raise ValueError(f"MM replay requires supported visual width {sorted(supported_widths)}")
 
     import importlib
 
@@ -130,14 +130,77 @@ def _hash_pixel_tensor(tensor: torch.Tensor) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def _extract_ordered_mixed_media_meta(
+    input_ids: torch.Tensor | None,
+    image_token_id: int | None,
+    video_token_id: int | None,
+    img_meta: tuple[list[tuple[int, int, int]], list[str]],
+    vid_meta: tuple[list[tuple[int, int, int]], list[str]],
+    spatial_merge_size: int = 2,
+) -> tuple[list[tuple[int, int, int]], list[str]] | None:
+    """Merge image and video host metadata in ``reorganize_inputs`` placeholder
+    order."""
+    if input_ids is None or image_token_id is None or video_token_id is None:
+        return None
+    if input_ids.device.type != "cpu":
+        return None
+    merge_area = max(1, spatial_merge_size * spatial_merge_size)
+    img_grids, img_hashes = img_meta
+    vid_grids, vid_hashes = vid_meta
+    img_idx = 0
+    vid_idx = 0
+    merged_grids: list[tuple[int, int, int]] = []
+    merged_hashes: list[str] = []
+
+    flat = input_ids.reshape(-1).tolist()
+    pos = 0
+    n_tok = len(flat)
+    while pos < n_tok:
+        tok = flat[pos]
+        if tok == image_token_id:
+            if img_idx >= len(img_grids):
+                return None
+            g = img_grids[img_idx]
+            span = (g[0] * g[1] * g[2]) // merge_area
+            if span <= 0 or pos + span > n_tok or any(flat[k] != image_token_id for k in range(pos, pos + span)):
+                return None
+            merged_grids.append(g)
+            merged_hashes.append(img_hashes[img_idx])
+            img_idx += 1
+            pos += span
+        elif tok == video_token_id:
+            if vid_idx >= len(vid_grids):
+                return None
+            g = vid_grids[vid_idx]
+            span = (g[0] * g[1] * g[2]) // merge_area
+            if span <= 0 or pos + span > n_tok or any(flat[k] != video_token_id for k in range(pos, pos + span)):
+                return None
+            merged_grids.append(g)
+            merged_hashes.append(vid_hashes[vid_idx])
+            vid_idx += 1
+            pos += span
+        else:
+            pos += 1
+
+    if img_idx != len(img_grids) or vid_idx != len(vid_grids):
+        return None
+    return merged_grids, merged_hashes
+
+
 def prepare_pre_projector_host_metadata(
     multimodal_data: dict[str, Any],
+    *,
+    input_ids: torch.Tensor | None = None,
+    image_token_id: int | None = None,
+    video_token_id: int | None = None,
+    spatial_merge_size: int = 2,
 ) -> dict[str, tuple[list[tuple[int, int, int]], list[str]]]:
     """Precompute CPU grid tuples and pixel SHA-256 hashes before H2D copy.
 
     Called in ``relax/backends/megatron/data.py`` prior to
     ``move_tensors_to_device`` so ``cached_vision_forward`` avoids hot-path
-    GPU-to-CPU synchronization and full pixel D2H transfers.
+    GPU-to-CPU synchronization and full pixel D2H transfers. Supports single-
+    modality and mixed image+video batches.
     """
     meta: dict[str, tuple[list[tuple[int, int, int]], list[str]]] = {}
     for modality, pix_key, grid_key in (
@@ -166,9 +229,49 @@ def prepare_pre_projector_host_metadata(
             hashes.append(_hash_pixel_tensor(pix[offset : offset + cnt]))
             offset += cnt
         meta[modality] = (grids, hashes)
+    if "image" in meta and "video" in meta:
+        mixed = _extract_ordered_mixed_media_meta(
+            input_ids,
+            image_token_id,
+            video_token_id,
+            meta["image"],
+            meta["video"],
+            spatial_merge_size=spatial_merge_size,
+        )
+        if mixed is not None:
+            meta["mixed"] = mixed
     if meta:
         multimodal_data[_PRE_PROJECTOR_META_KEY] = meta
     return meta
+
+
+def bind_pre_projector_host_metadata(batch: dict[str, Any], model_chunk: Any) -> None:
+    """Attach CPU pre-projector host metadata only on chunks hosting the cache.
+
+    Non-input PP/VPP chunks (``vision_model is None``) do not install the
+    forward wrapper, so skipping metadata injection prevents unexpected-kwarg
+    ``TypeError`` and avoids redundant CPU pixel hashing.
+    """
+    if model_chunk is None or uses_native_vision():
+        return
+    module = _model_module(model_chunk)
+    if not getattr(module, "_relax_pre_projector_cache_installed", False):
+        return
+    multimodal_data = batch.get("multimodal_train_inputs")
+    if not isinstance(multimodal_data, dict):
+        return
+    input_ids = batch.get("unsplit_tokens")
+    if input_ids is None:
+        input_ids = batch.get("tokens")
+    vision = getattr(module, "vision_model", None)
+    merge_size = int(getattr(vision, "spatial_merge_size", 2) or 2)
+    prepare_pre_projector_host_metadata(
+        multimodal_data,
+        input_ids=input_ids if isinstance(input_ids, torch.Tensor) else None,
+        image_token_id=getattr(module, "image_token_id", None),
+        video_token_id=getattr(module, "video_token_id", None),
+        spatial_merge_size=merge_size,
+    )
 
 
 def _resolve_precomputed_host_meta(
@@ -180,7 +283,11 @@ def _resolve_precomputed_host_meta(
         return None
     expected_items = int(grid_thw.shape[0])
     expected_patches = int(hidden_states.shape[0])
-    for grids, hashes in meta.values():
+    for key in ("mixed", "image", "video"):
+        entry = meta.get(key)
+        if entry is None:
+            continue
+        grids, hashes = entry
         if len(grids) == expected_items and sum(t * h * w for t, h, w in grids) == expected_patches:
             return grids, hashes
     return None
@@ -276,8 +383,12 @@ def install_pre_projector_vision_cache(
             precomputed = _resolve_precomputed_host_meta(hidden_states, grid_thw)
             if precomputed is not None:
                 grids, precomputed_hashes = precomputed
+            elif hidden_states.device.type != "cpu" or grid_thw.device.type != "cpu":
+                # Avoid synchronous CUDA-to-CPU grid/pixel transfers on unannotated
+                # device calls (e.g. conditional_branch_sync dummy vision forwards).
+                return original_vision(*f_args, **f_kwargs)
             else:
-                grids = [(int(r[0]), int(r[1]), int(r[2])) for r in grid_thw.detach().cpu().tolist()]
+                grids = [(int(r[0]), int(r[1]), int(r[2])) for r in grid_thw.detach().tolist()]
                 precomputed_hashes = None
 
             patch_counts = [t * h * w for t, h, w in grids]

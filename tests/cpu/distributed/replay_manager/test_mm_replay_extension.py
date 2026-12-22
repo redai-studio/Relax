@@ -183,6 +183,24 @@ class TestMMReplayExtension(unittest.TestCase):
                 )
 
         with patch.object(misc_mod, "get_hf_config", return_value=q4_moe):
+            # CP > 1, dynamic CP, and PP > 1 / VPP > 1 are supported for Qwen-VL unsplit forward.
+            validate_mm_embedding_replay_args(
+                _make_online_args(
+                    context_parallel_size=2,
+                    dynamic_context_parallel=True,
+                    pipeline_model_parallel_size=2,
+                    virtual_pipeline_model_parallel_size=2,
+                    colocate=False,
+                    fully_async=True,
+                    use_dynamic_batch_size=True,
+                    true_on_policy_mode=True,
+                    kl_coef=0.0,
+                    use_kl_loss=False,
+                ),
+                is_offline=False,
+            )
+            with self.assertRaises(ValueError):
+                validate_mm_embedding_replay_args(_make_online_args(mimo_local_image_cp=True), is_offline=False)
             with self.assertRaises(ValueError):
                 validate_mm_embedding_replay_args(
                     _make_online_args(
@@ -454,13 +472,67 @@ class TestMMReplayExtension(unittest.TestCase):
 
         pix = torch.randn(16, 8)
         grid = torch.tensor([[1, 4, 4]], dtype=torch.long)
-        mm_data: dict[str, Any] = {"pixel_values": pix, "image_grid_thw": grid}
-        mm_megatron.prepare_pre_projector_host_metadata(mm_data)
-        self.assertIn(mm_megatron._PRE_PROJECTOR_META_KEY, mm_data)
+        batch: dict[str, Any] = {
+            "tokens": torch.tensor([1, 2, 3, 4], dtype=torch.long),
+            "multimodal_train_inputs": {"pixel_values": pix, "image_grid_thw": grid},
+        }
+        mm_megatron.bind_pre_projector_host_metadata(batch, model)
 
         with patch.object(mm_megatron, "_hash_pixel_tensor", side_effect=AssertionError("hot-path hash called")):
-            out = model(**mm_data)
+            out = model(**batch["multimodal_train_inputs"])
         self.assertEqual(tuple(out.shape), (4, 12))
+
+        # Non-input PP/VPP decoder-only chunk (no vision_model, fixed forward args) must
+        # never receive unexpected pre-projector metadata kwargs.
+        class _DecoderOnlyChunk(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.pre_process = False
+                self.vision_model = None
+
+            def forward(self, pixel_values: torch.Tensor, image_grid_thw: torch.Tensor) -> torch.Tensor:
+                return pixel_values.sum() + image_grid_thw.sum()
+
+        decoder_chunk = _DecoderOnlyChunk()
+        mm_megatron.install_pre_projector_vision_cache(decoder_chunk, args)
+        decoder_batch: dict[str, Any] = {
+            "tokens": torch.tensor([1, 2, 3, 4], dtype=torch.long),
+            "multimodal_train_inputs": {"pixel_values": pix, "image_grid_thw": grid},
+        }
+        mm_megatron.bind_pre_projector_host_metadata(decoder_batch, decoder_chunk)
+        # Strict fixed-signature forward succeeds without TypeError.
+        _ = decoder_chunk(**decoder_batch["multimodal_train_inputs"])
+
+        # Mixed image + video batch ordered by input_ids placeholders must avoid hot-path hashing.
+        model.image_token_id = 100
+        model.video_token_id = 200
+        vid_pix = torch.randn(32, 8)  # grid (2, 4, 4) -> 32 patches -> 8 merged tokens
+        vid_grid = torch.tensor([[2, 4, 4]], dtype=torch.long)
+        mixed_tokens = torch.tensor([1] + [200] * 8 + [2] + [100] * 4 + [3], dtype=torch.long)
+        mixed_batch: dict[str, Any] = {
+            "unsplit_tokens": mixed_tokens,
+            "multimodal_train_inputs": {
+                "pixel_values": pix,
+                "image_grid_thw": grid,
+                "pixel_values_videos": vid_pix,
+                "video_grid_thw": vid_grid,
+            },
+        }
+        mm_megatron.bind_pre_projector_host_metadata(mixed_batch, model)
+        merged_pix = torch.cat([vid_pix, pix], dim=0)
+        merged_grid = torch.cat([vid_grid, grid], dim=0)
+        call_kwargs = {
+            "pixel_values": merged_pix,
+            "image_grid_thw": merged_grid,
+            **{
+                k: v
+                for k, v in mixed_batch["multimodal_train_inputs"].items()
+                if k not in ("pixel_values", "image_grid_thw", "pixel_values_videos", "video_grid_thw")
+            },
+        }
+        with patch.object(mm_megatron, "_hash_pixel_tensor", side_effect=AssertionError("mixed hot-path hash called")):
+            mixed_out = model(**call_kwargs)
+        self.assertEqual(tuple(mixed_out.shape), (12, 12))
 
     def test_sglang_model_hidden_size_falls_back_to_sglang_get_config_for_qwen4_moe(self) -> None:
         import sys

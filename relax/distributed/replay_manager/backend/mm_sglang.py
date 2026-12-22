@@ -400,6 +400,8 @@ def model_hidden_size() -> int:
         config = get_hf_config(server_args.model_path)
     except ValueError:
         # SGLang supports native configs (e.g. qwen4_moe) absent from Transformers' registry.
+        # Keep the legacy sglang.srt.utils.hf_transformers_utils fallback while ROCm images
+        # still ship SGLang 0.5.21 (predating the v1 module move); remove once all images upgrade.
         try:
             from sglang.srt.hf_transformers.config import get_config as get_sglang_config
         except ModuleNotFoundError as exc:
