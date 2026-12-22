@@ -13,6 +13,7 @@ tracing = [
 target-version = "py310"
 line-length = 119
 indent-width = 4
+extend-exclude = ["versioneer.py"]
 
 [tool.ruff.lint]
 select = [
