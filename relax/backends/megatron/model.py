@@ -219,7 +219,8 @@ def _bypass_output_layer(
     assert mtp_output_layer_calls >= 0, f"{mtp_output_layer_calls=}"
     output_layer = _find_lm_output_layer(model)
     if output_layer is None:
-        if grpo_response_head and mpu.is_pipeline_last_stage():
+        # Only the final virtual chunk on the last PP rank owns the head.
+        if grpo_response_head and unwrap_model(model).post_process:
             raise ValueError("Chunked GRPO could not find the main LM head")
         yield None
         return
@@ -1184,11 +1185,18 @@ def _use_rl_selective_logits(args: Namespace) -> bool:
     if algorithm not in ("grpo", "score_centering"):
         return False
 
-    incompatible = ("overlap_moe_expert_parallel_comm", "use_rollout_sampling_replay", "fp8", "fp4")
+    incompatible = (
+        "overlap_moe_expert_parallel_comm",
+        "use_rollout_sampling_replay",
+        "use_megatron_fsdp",
+        "use_torch_fsdp2",
+        "fp8",
+        "fp4",
+    )
     if algorithm == "score_centering":
         incompatible += ("overlap_grad_reduce", "enable_mtp_training")
     else:
-        incompatible += ("allgather_cp", "dynamic_context_parallel", "use_megatron_fsdp", "use_torch_fsdp2")
+        incompatible += ("allgather_cp", "dynamic_context_parallel")
         if not use_response_only_fp32_logits(args) or args.qkv_format != "thd":
             raise ValueError("Chunked GRPO head requires packed GRPO with response-only FP32 logits")
         if not args.untie_embeddings_and_output_weights or getattr(args, "cuda_graph_impl", "none") != "none":

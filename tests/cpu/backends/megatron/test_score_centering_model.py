@@ -25,6 +25,8 @@ def _args(**overrides):
     [
         "overlap_grad_reduce",
         "overlap_moe_expert_parallel_comm",
+        "use_megatron_fsdp",
+        "use_torch_fsdp2",
         "enable_mtp_training",
         "fp8",
         "fp4",
@@ -36,13 +38,8 @@ def test_sc_response_head_rejects_incompatible_schedule(monkeypatch, option):
         _use_rl_selective_logits(_args(**{option: True}))
 
 
-def test_sc_response_head_is_opt_in_and_leaves_other_algorithms_unchanged(monkeypatch):
-    monkeypatch.delenv("RELAX_RL_SELECTIVE_LOGITS", raising=False)
-    assert not _use_rl_selective_logits(_args())
-    monkeypatch.setenv("RELAX_RL_SELECTIVE_LOGITS", "0")
-    assert not _use_rl_selective_logits(_args())
+def test_rl_selective_logits_leaves_other_algorithms_unchanged(monkeypatch):
     monkeypatch.setenv("RELAX_RL_SELECTIVE_LOGITS", "1")
-    assert _use_rl_selective_logits(_args())
     assert not _use_rl_selective_logits(_args(advantage_estimator="gspo"))
     assert not _use_rl_selective_logits(_args(loss_type="sft"))
 
@@ -63,14 +60,18 @@ def test_combined_schedule_is_rejected_at_train_entry_before_mutation(monkeypatc
 
 
 @pytest.mark.parametrize("algorithm", ["score_centering", "grpo"])
-def test_response_head_obeys_native_model_forward_signature(monkeypatch, algorithm):
+@pytest.mark.parametrize("switch", [None, "0", "1"])
+def test_forward_only_projects_with_native_or_deferred_head(monkeypatch, algorithm, switch):
     from types import SimpleNamespace
 
     import torch
 
     from relax.backends.megatron import model as module
 
-    monkeypatch.setenv("RELAX_RL_SELECTIVE_LOGITS", "1")
+    if switch is None:
+        monkeypatch.delenv("RELAX_RL_SELECTIVE_LOGITS", raising=False)
+    else:
+        monkeypatch.setenv("RELAX_RL_SELECTIVE_LOGITS", switch)
     args = _args(
         advantage_estimator=algorithm,
         task_type="causal_lm",
@@ -122,9 +123,12 @@ def test_response_head_obeys_native_model_forward_signature(monkeypatch, algorit
         def reset(self):
             pass
 
-    def score(hidden, *, lm_head_forward, **kwargs):
-        logits, _ = lm_head_forward(hidden.transpose(0, 1))
-        return torch.empty(0), {"head_sum": [logits.sum().reshape(1)]}
+    def score(output, **kwargs):
+        if switch == "1":
+            output, _ = kwargs["lm_head_forward"](output.transpose(0, 1))
+        else:
+            assert "lm_head_forward" not in kwargs
+        return torch.empty(0), {"head_sum": [output.sum().reshape(1)]}
 
     model = NativeSignatureModel()
     iterator = Iterator()
