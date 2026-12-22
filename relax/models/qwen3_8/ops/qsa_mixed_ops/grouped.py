@@ -144,7 +144,7 @@ class _Grouped(torch.autograd.Function):
             BF16_PRODUCTS=bf16_products,
         )
         launch = dict(num_warps=4, num_stages=1 if bf16_products else 3)
-        replay = Envs.RELAX_QWEN38_QSA_RECOMPUTE_REPLAY
+        replay = Envs.RELAX_QWEN38_QSA_CP and Envs.RELAX_QWEN38_QSA_RECOMPUTE_REPLAY
 
         def attention_stats() -> tuple[torch.Tensor, torch.Tensor]:
             out = torch.empty(q.shape, device=q.device, dtype=torch.float32)

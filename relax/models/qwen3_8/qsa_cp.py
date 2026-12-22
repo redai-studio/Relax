@@ -33,6 +33,7 @@ logger = get_logger(__name__)
 @dataclass
 class _ReplayTape:
     entries: list[tuple[tuple[str, int], Any]] = field(default_factory=list)
+    offloaded: list[_HostReplay] = field(default_factory=list)
     cursor: int = 0
     replay: bool = False
 
@@ -98,7 +99,7 @@ def replay_output(kind: str, owner: object, build: Callable[[], tuple[Tensor, ..
     if tape.replay:
         return tape.get(key, build).consume()
     outputs = build()
-    tape.get(key, lambda: _HostReplay(*outputs))
+    tape.offloaded.append(tape.get(key, lambda: _HostReplay(*outputs)))
     return outputs
 
 
@@ -111,9 +112,8 @@ def _with_replay(function: Callable) -> Callable:
         token = _active_tape.set(tape)
         try:
             if tape.replay:
-                for _, entry in tape.entries:
-                    if isinstance(entry, _HostReplay):
-                        entry.prefetch()
+                for entry in tape.offloaded:
+                    entry.prefetch()
             result = function(*args, **kwargs)
             if tape.replay and tape.cursor != len(tape.entries):
                 raise RuntimeError("QSA checkpoint replay did not consume all forward entries")
