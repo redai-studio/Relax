@@ -1740,6 +1740,33 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                     "flag is accepted but has no additional effect there."
                 ),
             )
+            parser.add_argument(
+                "--use-runtime-aware-balancing",
+                action="store_true",
+                default=False,
+                help=(
+                    "Enable runtime-aware local dynamic-microbatch packing (non-negative Huber regression "
+                    "with FLOPs prior) in synchronous Megatron training, with automatic fallback to KK/first-fit."
+                ),
+            )
+            parser.add_argument(
+                "--runtime-balance-huber-delta",
+                type=float,
+                default=5.0,
+                help="Huber transition delta (ms) for robust microbatch runtime fitting.",
+            )
+            parser.add_argument(
+                "--runtime-balance-prior-reg",
+                type=float,
+                default=0.1,
+                help="L2 regularization weight toward analytical FLOPs prior beta_0.",
+            )
+            parser.add_argument(
+                "--runtime-balance-min-samples",
+                type=int,
+                default=16,
+                help="Minimum non-warmup microbatch observations before exiting cold-start fallback.",
+            )
 
             parser.add_argument(
                 "--use-dynamic-batch-size",
@@ -4605,6 +4632,11 @@ def relax_validate_args(args):
             "'use_rollout_routing_replay' addresses mismatch problem between training and inference, "
             "whereas 'partial_rollout' introduces partial off-policy behavior. These two features are mutually exclusive."
         )
+
+    if getattr(args, "use_runtime_aware_balancing", False):
+        from relax.utils.data.runtime_balancing import validate_runtime_balancing_args
+
+        validate_runtime_balancing_args(args)
 
     if args.use_rollout_mm_embedding_replay:
         from relax.distributed.replay_manager.core import enable_reference_replay

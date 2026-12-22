@@ -320,6 +320,65 @@ def _split_to_count(
         partition_token_counts.append(sample_length)
 
 
+def _extract_sample_vision_patches(rollout_data: dict[str, Any], num_samples: int) -> list[int]:
+    """Best-effort per-sample visual patch count extraction via shared grid
+    helper."""
+    mm_inputs = rollout_data.get("multimodal_train_inputs")
+    if not isinstance(mm_inputs, Sequence) or len(mm_inputs) != num_samples:
+        return [0] * num_samples
+    from relax.utils.utils import _extract_image_grids
+
+    counts: list[int] = []
+    for entry in mm_inputs:
+        if entry is None:
+            counts.append(0)
+            continue
+        grids = _extract_image_grids(entry)
+        counts.append(sum(t * h * w for t, h, w in grids))
+    return counts
+
+
+def plan_step_runtime_balanced_dp(
+    total_lengths: Sequence[int],
+    *,
+    dp_size: int,
+    token_capacity: int,
+    cost_model: Any,
+    bucket: Any = None,
+    vision_patches: Sequence[int] | None = None,
+    sparse_budgets: Sequence[int] | None = None,
+    vpp_group_size: int = 1,
+) -> Any:
+    """Build a capacity-safe, VPP-aligned cross-DP runtime-balanced plan.
+
+    Automatically falls back to seqlen-based LPT when ``cost_model`` has not
+    passed chronological holdout validation for ``bucket``.
+    """
+    from relax.utils.data.runtime_balancing import (
+        CostBucketKey,
+        SampleCostSpec,
+        plan_dp_runtime_balanced_partitions,
+    )
+
+    specs = [
+        SampleCostSpec(
+            sample_idx=idx,
+            seq_len=int(length),
+            vision_patches=int(vision_patches[idx]) if vision_patches is not None else 0,
+            sparse_budget=int(sparse_budgets[idx]) if sparse_budgets is not None else 0,
+        )
+        for idx, length in enumerate(total_lengths)
+    ]
+    return plan_dp_runtime_balanced_partitions(
+        specs,
+        dp_size=dp_size,
+        token_capacity=token_capacity,
+        cost_model=cost_model,
+        bucket=bucket if bucket is not None else CostBucketKey(),
+        vpp_group_size=vpp_group_size,
+    )
+
+
 def _get_seqlen_partitions_with_dummy_padding(
     seqlens: list[int],
     num_partitions: int,
@@ -1706,6 +1765,13 @@ def get_data_iterator(
         if check_moe:
             min_rows = -num_microbatches.pop()
 
+        use_runtime_balancing = bool(getattr(args, "use_runtime_aware_balancing", False))
+        runtime_cost_model = rollout_data.get("_runtime_cost_model") if use_runtime_balancing else None
+        runtime_bucket = rollout_data.get("_runtime_cost_bucket") if use_runtime_balancing else None
+        sample_vision_patches = (
+            _extract_sample_vision_patches(rollout_data, len(samples)) if runtime_cost_model is not None else None
+        )
+
         # Prefer Karmarkar-Karp balancing when it respects capacity. If it
         # overflows, first-fit reconstructs the schedule used to derive the
         # local K, keeping indivisible oversized samples isolated, then
@@ -1716,16 +1782,69 @@ def get_data_iterator(
             start = step_offsets[i]
             end = step_offsets[i + 1]
             step_samples = samples[start:end]
-            partitions, local_dummy_offsets = _get_seqlen_partitions_with_dummy_padding(
-                step_samples,
-                num_mbs,
-                micro_batch_token_capacity,
-                packing_strategy=packing_strategy,
-                lpt=lpt,
-            )
+            partitions = None
+            local_dummy_offsets: set[int] = set()
+            if runtime_cost_model is not None:
+                from relax.utils.data.runtime_balancing import (
+                    CostBucketKey,
+                    SampleCostSpec,
+                    pack_local_runtime_balanced_microbatches,
+                )
+
+                bucket = runtime_bucket if runtime_bucket is not None else CostBucketKey()
+                if runtime_cost_model.is_bucket_ready(bucket):
+                    step_specs = [
+                        SampleCostSpec(
+                            sample_idx=local_idx,
+                            seq_len=int(length),
+                            vision_patches=(
+                                int(sample_vision_patches[start + local_idx])
+                                if sample_vision_patches is not None
+                                else 0
+                            ),
+                        )
+                        for local_idx, length in enumerate(step_samples)
+                    ]
+                    try:
+                        partitions, local_dummy_offsets = pack_local_runtime_balanced_microbatches(
+                            step_specs,
+                            num_microbatches=num_mbs,
+                            token_capacity=micro_batch_token_capacity,
+                            cost_model=runtime_cost_model,
+                            bucket=bucket,
+                        )
+                    except (ValueError, RuntimeError):
+                        partitions = None
+
+            if partitions is None:
+                partitions, local_dummy_offsets = _get_seqlen_partitions_with_dummy_padding(
+                    step_samples,
+                    num_mbs,
+                    micro_batch_token_capacity,
+                    packing_strategy=packing_strategy,
+                    lpt=lpt,
+                )
             base_offset = len(micro_batch_indices)
             micro_batch_indices.extend([[idx + start for idx in partition] for partition in partitions])
             dummy_micro_batch_offsets.update(base_offset + offset for offset in local_dummy_offsets)
+
+        if runtime_cost_model is not None and dist.is_initialized():
+            # Guarantee identical microbatch ordering across TP/PP/CP peers of the
+            # same model replica (even when multimodal_train_inputs is absent on PP > 0).
+            if mpu.get_pipeline_model_parallel_world_size() > 1:
+                pp_group = mpu.get_pipeline_model_parallel_group()
+                pp_src = dist.get_global_rank(pp_group, 0)
+                plan_box = [micro_batch_indices, sorted(dummy_micro_batch_offsets)]
+                dist.broadcast_object_list(plan_box, src=pp_src, group=pp_group)
+                micro_batch_indices = plan_box[0]
+                dummy_micro_batch_offsets = set(plan_box[1])
+            tcp_group = mpu.get_tensor_and_context_parallel_group()
+            if dist.get_world_size(group=tcp_group) > 1:
+                tcp_src = dist.get_global_rank(tcp_group, 0)
+                plan_box = [micro_batch_indices, sorted(dummy_micro_batch_offsets)]
+                dist.broadcast_object_list(plan_box, src=tcp_src, group=tcp_group)
+                micro_batch_indices = plan_box[0]
+                dummy_micro_batch_offsets = set(plan_box[1])
 
         if getattr(args, "dynamic_context_parallel", False):
             # Dynamic CP: within each step, order micro-batches by their longest
