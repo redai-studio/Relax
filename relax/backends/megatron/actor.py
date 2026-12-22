@@ -2313,6 +2313,7 @@ class MegatronTrainRayActor(TrainRayActor):
             if self.rollout_data_postprocess is not None:
                 self.rollout_data_postprocess(self.args)
 
+            self._record_shadow_telemetry(rollout_id, rollout_data, measured_actor_wait_s=None)
             log_rollout_data(rollout_id, self.args, rollout_data)
 
             # Train
@@ -2751,6 +2752,7 @@ class MegatronTrainRayActor(TrainRayActor):
             if self.rollout_data_postprocess is not None:
                 self.rollout_data_postprocess(self.args)
 
+            self._record_shadow_telemetry(rollout_id, rollout_data, measured_actor_wait_s=None)
             log_rollout_data(rollout_id, self.args, rollout_data)
 
             # ── Phase 3: Train on the full merged batch ──
@@ -2849,8 +2851,10 @@ class MegatronTrainRayActor(TrainRayActor):
             # [perf] Time actor spent waiting for TQ data (starvation).
             # Unlike tgd_fetch (per-RPC duration), this is the full wait window per mb.
             _stream_iters = [it for it in self.data_iterator if isinstance(it, StreamingTQIterator)]
+            measured_stream_wait_s: float | None = None
             if _stream_iters:
-                Timer().add("actor_train_stream_wait", sum(sum(it.tq_wait_times) for it in _stream_iters))
+                measured_stream_wait_s = float(sum(sum(it.tq_wait_times) for it in _stream_iters))
+                Timer().add("actor_train_stream_wait", measured_stream_wait_s)
             if len(self.data_iterator) > 1 and all(
                 isinstance(iterator, StreamingTQIterator) for iterator in self.data_iterator
             ):
@@ -2860,6 +2864,7 @@ class MegatronTrainRayActor(TrainRayActor):
             else:
                 data_for_log = self.data_iterator[0].get_buffer()
             rollout_data = merge_dict_list(data_for_log)
+            self._record_shadow_telemetry(rollout_id, rollout_data, measured_actor_wait_s=measured_stream_wait_s)
             log_rollout_data(rollout_id, self.args, rollout_data)
             train_dump_utils.save_debug_train_data(
                 self.args, rollout_id=rollout_id, rollout_data=rollout_data, tokenizer=self.tokenizer
@@ -2869,6 +2874,31 @@ class MegatronTrainRayActor(TrainRayActor):
                 RoutingReplay.clear_all()
 
         self._pending_training_metrics = rollout_data
+
+    def _record_shadow_telemetry(
+        self,
+        rollout_id: int,
+        rollout_data: dict,
+        *,
+        measured_actor_wait_s: float | None = None,
+    ) -> None:
+        """Record CPU-only shadow scheduling telemetry on the main rank without
+        device-to-host sync or remote RPCs."""
+        if not getattr(self.args, "enable_async_shadow_scheduling", False):
+            return
+        if not is_megatron_main_rank():
+            return
+        try:
+            from relax.utils.async_scheduling import build_shadow_telemetry_snapshot
+
+            self._latest_shadow_telemetry = build_shadow_telemetry_snapshot(
+                rollout_id,
+                rollout_data,
+                consumer_version=self._consumed_weight_version(),
+                measured_actor_wait_s=measured_actor_wait_s,
+            )
+        except Exception as exc:
+            logger.debug("Failed to build async shadow telemetry at step %s: %s", rollout_id, exc)
 
     def _log_async_training_perf(self, rollout_id: int, rollout_data: dict) -> None:
         record_batch_perf_metadata(

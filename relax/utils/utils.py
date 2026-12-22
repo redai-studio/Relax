@@ -336,6 +336,11 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
     if samples[0].rollout_log_probs is not None:
         train_data["rollout_log_probs"] = [sample.rollout_log_probs for sample in samples]
 
+    if getattr(args, "enable_async_shadow_scheduling", False):
+        from relax.utils.async_scheduling import extract_sample_behavior_version
+
+        train_data["behavior_versions"] = [extract_sample_behavior_version(sample) for sample in samples]
+
     if args.advantage_estimator == "score_centering":
         from relax.utils.score_centering import (
             SCORE_CENTERING_FIELDS,

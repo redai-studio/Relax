@@ -145,3 +145,7 @@ class TrainRayActor(RayActor):
         """Set the managed OPD teacher manager for coordinated
         offload/onload."""
         self.teacher_manager = teacher_manager
+
+    def get_latest_shadow_telemetry(self):
+        """Return the latest CPU-only shadow scheduling snapshot, if any."""
+        return getattr(self, "_latest_shadow_telemetry", None)
