@@ -30,7 +30,7 @@ def tp_forward(self, *args, **kwargs):
 
 
 def replay_forward(self, *args, **kwargs):
-    if Envs.RELAX_QWEN38_QSA_RECOMPUTE_REPLAY:
+    if Envs.RELAX_QWEN38_QSA_RECOMPUTE_REPLAY or getattr(self, "_relax_replay_selection", False):
         from .qsa_cp import _indexer_forward
 
         return _indexer_forward(self, *args, **kwargs)

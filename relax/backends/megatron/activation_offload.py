@@ -20,6 +20,7 @@ from relax.utils.activation_transfer import Transfer, TransferQueue
 
 _MIN_BYTES = 1 << 20
 _MAX_BYTES = 32 << 20
+_MAX_REPLAY_BYTES = 64 << 20
 _PROBE_NS = 2_500_000
 _PREFETCH_BYTES = 4 << 30
 
@@ -238,6 +239,11 @@ class _LayerSaves:
     choice: weakref.ReferenceType[_Candidate] | None = None
     candidates: weakref.WeakValueDictionary[int, _Candidate] = field(default_factory=weakref.WeakValueDictionary)
     next_slot: int = 0
+    max_bytes: int = _MAX_BYTES
+
+    @property
+    def pending(self) -> bool:
+        return self.choice is not None and self.saved is None
 
     @torch.compiler.disable
     def pack(self, t: torch.Tensor) -> tuple[torch.Tensor, int | None] | _Candidate | _RowSlice:
@@ -261,7 +267,7 @@ class _LayerSaves:
             and t.select(0, 0).is_contiguous()
         )
         if not compact and (
-            t.nbytes > _MAX_BYTES
+            t.nbytes > self.max_bytes
             or t.storage_offset() != 0
             or storage.nbytes() != t.nbytes
             or not torch.ops.aten.is_non_overlapping_and_dense.default(t)
@@ -302,11 +308,7 @@ class _LayerSaves:
             self.prefetch()
 
         hidden.register_hook(restore)
-        issued = perf_counter_ns()
-        tail = forward.observe(self.rt)
-        if forward.available and backward.available:
-            deadline = issued + _PROBE_NS // 2
-            self.offload(lambda: perf_counter_ns() < deadline and not tail.query())
+        _offer_window(self, forward, backward)
 
     def offload(self, window_open: Callable[[], bool]) -> None:
         candidate = self.choice() if self.choice is not None else None
@@ -355,8 +357,75 @@ class _LayerSaves:
         return value
 
 
+class _CheckpointOutputs:
+    """Save operator outputs for one checkpoint invocation."""
+
+    def __init__(
+        self,
+        rt: _Runtime,
+        module: torch.nn.Module,
+        number: int,
+        kind: str,
+        previous: _CheckpointOutputs | None,
+        forward: _Window,
+        backward: _Window,
+        last: bool,
+    ) -> None:
+        self.rt, self.module, self.number, self.kind = rt, module, number, kind
+        self.previous = weakref.ref(previous) if previous is not None else None
+        self.forward, self.backward, self.last = forward, backward, last
+        self.entries: list[tuple[_LayerSaves, _Candidate | _RowSlice | tuple[torch.Tensor, int | None]]] = []
+
+    @property
+    def recorded(self) -> bool:
+        return bool(self.entries)
+
+    @property
+    def pending(self) -> bool:
+        return any(slot.pending for slot, _ in self.entries)
+
+    def offload(self, window_open: Callable[[], bool]) -> None:
+        # One independent admission per whole tensor, even for a multi-output op.
+        for slot, _ in self.entries:
+            if slot.pending:
+                slot.offload(window_open)
+                break
+
+    def save(self, *values: torch.Tensor) -> None:
+        for value in values:
+            slot = _LayerSaves(self.rt, self.module, self.number, {0}, self.kind, max_bytes=_MAX_REPLAY_BYTES)
+            self.entries.append((slot, slot.pack(value)))
+            if not self.last:
+                slot.prepare()
+        previous = self.previous() if self.previous else None
+        if previous is not None:
+            _offer_window(previous, self.forward, self.backward)
+
+    def load(self) -> tuple[torch.Tensor, ...]:
+        # A new autograd Function will own these views. Keep the tape detached
+        # so repeated backward cannot retain the graph of a previous replay.
+        values = tuple(slot.unpack(value).detach() for slot, value in self.entries)
+        previous = self.previous() if self.previous else None
+        if previous is not None:
+            self.backward.observe(self.rt)
+            for slot, _ in previous.entries:
+                slot.prefetch()
+        return values
+
+
+_Saves = _LayerSaves | _CheckpointOutputs
+
+
+def _offer_window(saves: _Saves, forward: _Window, backward: _Window) -> None:
+    issued = perf_counter_ns()
+    tail = forward.observe(saves.rt)
+    if forward.available and backward.available:
+        deadline = issued + _PROBE_NS // 2
+        saves.offload(lambda: perf_counter_ns() < deadline and not tail.query())
+
+
 def _offer_intermediate_window(
-    layer: torch.nn.Module, batches: ContextVar[list[_LayerSaves] | None], backward: _Window
+    layer: torch.nn.Module, batches: ContextVar[list[_Saves] | None], backward: _Window
 ) -> None:
     """Offer D2H only after the pre-MLP compute has been submitted."""
     boundary = getattr(layer, "mlp_hyper_connection", None)
@@ -370,7 +439,7 @@ def _offer_intermediate_window(
         if not batch or not backward.available:
             return
         saves = batch[-1]
-        if saves.choice is None or saves.saved is not None:
+        if not saves.pending:
             return
         # A layer's elapsed time includes gaps between launches. Use the tail
         # of work actually queued on this stream, including on the worker's
@@ -396,7 +465,7 @@ def checkpoint_ranges(layers: torch.nn.ModuleList, start: int, end: int) -> Iter
         yield pending, end, True
 
 
-def _checkpoint_attention_input(layer: torch.nn.Module, batches: ContextVar[list[_LayerSaves] | None]) -> None:
+def _checkpoint_attention_input(layer: torch.nn.Module, batches: ContextVar[list[_Saves] | None]) -> None:
     """Replay wide residuals while preserving tuple and optional outputs."""
     mix = getattr(layer, "self_attention_hyper_connection", None)
     if mix is None:
@@ -483,8 +552,20 @@ def install(
         raise ValueError("Selective activation offload requires the matching Relax Megatron checkpoint patch")
 
     decoder._relax_activation_checkpoint_ranges = partial(checkpoint_ranges, decoder.layers)
-    batches: ContextVar[list[_LayerSaves] | None] = ContextVar("decoder_activation_saves", default=None)
+    batches: ContextVar[list[_Saves] | None] = ContextVar("decoder_activation_saves", default=None)
     runtime: _Runtime | None = None
+
+    def get_runtime() -> _Runtime:
+        nonlocal runtime
+        if runtime is None:
+            runtime = _Runtime(torch.device("cuda", torch.cuda.current_device()), local_ranks)
+        return runtime
+
+    replay = False
+    if getattr(native, "supports_activation_replay", False) and all(kind == "QSA" for _, _, kind, _ in targets):
+        from relax.models.qwen3_8.qsa_fused import enable_output_replay
+
+        replay = enable_output_replay(decoder, [target for _, target, _, _ in targets])
 
     def wrap_module(target: torch.nn.Module, number: int, kind: str, preceding: list[torch.nn.Module]) -> None:
         original = target.forward
@@ -494,18 +575,32 @@ def install(
         used: set[int] = set()
         last = target is targets[-1][1]
 
+        if replay:
+
+            def new_outputs() -> _CheckpointOutputs | None:
+                batch = batches.get()
+                if batch is None:
+                    return None
+                previous = batch.pop() if batch else None
+                outputs = _CheckpointOutputs(
+                    get_runtime(), target.core_attention, number, kind, previous, fwd_window, bwd_window, last
+                )
+                if not last:
+                    batch.append(outputs)
+                return outputs
+
+            target.core_attention._relax_activation_outputs = new_outputs
+            return
+
         @wraps(original)
         def forward(*args: Any, **kwargs: Any) -> Any:
-            nonlocal runtime
             batch = batches.get()
             if batch is None:
                 return original(*args, **kwargs)
             if not torch.is_grad_enabled():
                 raise RuntimeError(f"{kind} L{number} is still enclosed by a reentrant checkpoint")
             previous = batch.pop() if batch else None
-            if runtime is None:
-                runtime = _Runtime(torch.device("cuda", torch.cuda.current_device()), local_ranks)
-            saves = _LayerSaves(runtime, target, number, used, kind)
+            saves = _LayerSaves(get_runtime(), target, number, used, kind)
             with torch.autograd.graph.saved_tensors_hooks(saves.pack, saves.unpack):
                 result = original(*args, **kwargs)
             if not last and saves.candidates:
@@ -520,12 +615,14 @@ def install(
         target.forward = forward
 
     for layer, target, kind, preceding in targets:
+        wrap_module(target, layer.layer_number, kind, preceding)
+        if replay:
+            continue
         layer._relax_qsa_attention_retained = True  # Native Megatron retained-layer checkpoint hook.
         if target is layer:
             layer._relax_qsa_full_layer_retained = True
         else:
             _checkpoint_attention_input(layer, batches)
-        wrap_module(target, layer.layer_number, kind, preceding)
 
     original = decoder.forward
 

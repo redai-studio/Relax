@@ -3,8 +3,8 @@
 """Opt-in local-query QSA and invocation-local MCore checkpoint replay.
 
 The replay tape belongs to a CheckpointFunction invocation, never to a layer.
-Only frozen indexer metadata and BlockMasks are retained; K/V stays
-differentiable.
+It can retain frozen routing and optional sparse operator outputs. Q/K/V are
+regenerated on the differentiable replay.
 """
 
 from __future__ import annotations

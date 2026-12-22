@@ -209,6 +209,57 @@ def test_fused_attention_recompute_preserves_forward_and_saves_residual_only_for
     assert residual.requires_grad is False
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires Triton QSA and CUDA transfers")
+def test_qsa_checkpoint_reuses_sparse_output_after_two_whole_tensor_transfers(monkeypatch) -> None:
+    from torch.utils.checkpoint import checkpoint
+
+    from relax.backends.megatron import activation_offload as offload
+    from relax.models.qwen3_8 import qsa_cp, qsa_fused
+    from relax.models.qwen3_8.ops import qsa_triton_v2 as fused
+
+    monkeypatch.setenv("RELAX_QWEN38_QSA_FUSED_ATTENTION", "triton_v2")
+    device = torch.device("cuda", torch.cuda.current_device())
+    runtime = offload._Runtime(device, 1)
+    owner = torch.nn.Module()
+    owner.sparse_backend, owner.softmax_scale = "flex", 256**-0.5
+    selection = _selection((713, 311), "sparse")
+    q, k, v = inputs = tuple(
+        torch.randn(1024, heads, 256, device=device, dtype=torch.bfloat16, requires_grad=True) for heads in (4, 1, 1)
+    )
+
+    def run(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        return qsa_fused._fused_flex_forward(owner, q, k, v, selection, True)
+
+    expected = run(*inputs)
+    grad = torch.randn_like(expected)
+    reference = torch.autograd.grad(expected, inputs, grad)
+    calls = []
+    launch = fused.launch
+
+    def observe(pass_name, *args, **kwargs):
+        calls.append(pass_name)
+        return launch(pass_name, *args, **kwargs)
+
+    monkeypatch.setattr(fused, "launch", observe)
+    state = offload._CheckpointOutputs(runtime, owner, 4, "QSA", None, offload._Window(), offload._Window(), False)
+    owner._relax_activation_outputs = lambda: state
+    actual = checkpoint(qsa_cp._with_replay(run), *inputs, use_reentrant=True)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    for slot, _ in state.entries:
+        if slot.pending:
+            slot.choice().prepared.result(timeout=15)
+    for count in (1, 2):
+        state.offload(lambda: True)
+        sent = [slot.saved() for slot, _ in state.entries if slot.saved is not None]
+        assert len(sent) == count
+        assert sent[-1].nbytes == q.nbytes
+        sent[-1].done.result(timeout=15).synchronize()
+    actual.backward(grad)
+    assert calls == ["fwd", "dq", "dkv"]
+    for x, dx in zip(inputs, reference, strict=True):
+        torch.testing.assert_close(x.grad, dx, atol=0, rtol=0)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="The shared dS kernel requires CUDA")
 @pytest.mark.parametrize("capacity_bytes", [0, 64 * 2**20])
 def test_v3_shared_ds_fit_and_overflow_match_original_backward(monkeypatch, capacity_bytes):
