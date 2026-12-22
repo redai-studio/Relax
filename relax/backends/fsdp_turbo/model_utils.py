@@ -2296,6 +2296,24 @@ def _resolved_ple_freeze_state(model: torch.nn.Module) -> tuple[bool | None, boo
     return (_bucket_freeze_state(lookup_seen, lookup_frozen), _bucket_freeze_state(projection_seen, projection_frozen))
 
 
+def _apply_mtp_detach_paths(text_cfg: Any, turbo_config: Any, *, sft_mode: bool) -> None:
+    """Forward MTP detach flags onto the built text config.
+
+    RL forces Megatron's default ``--mtp-detach-paths`` (embedding, backbone,
+    lm-head): the draft head trains on its own, so the MTP loss leaves the
+    policy gradient untouched when ``mtp_loss_scaling_factor`` pulls it in. SFT
+    keeps the model default, and explicit ``turbo_config.model`` flags override
+    both modes.
+    """
+    if not sft_mode:
+        text_cfg.mtp_detach_embedding = True
+        text_cfg.mtp_detach_backbone = True
+        text_cfg.mtp_detach_lm_head = True
+    for _flag in ("mtp_detach_embedding", "mtp_detach_backbone", "mtp_detach_lm_head"):
+        if hasattr(turbo_config.model, _flag):
+            setattr(text_cfg, _flag, bool(getattr(turbo_config.model, _flag)))
+
+
 def _resolved_mtp_estimation_state(
     model: torch.nn.Module, sft_mode: bool, mtp_loss_scaling: float | None, *, packed_rl: bool = False
 ) -> dict:
@@ -2688,9 +2706,7 @@ def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
     text_cfg.enable_ep_balance = False
     text_cfg.max_dup_experts_num = 2
     text_cfg.mtp_num_layers = int(getattr(turbo_config.model, "mtp_num_layers", 0) or 0)
-    for _flag in ("mtp_detach_embedding", "mtp_detach_backbone", "mtp_detach_lm_head"):
-        if hasattr(turbo_config.model, _flag):
-            setattr(text_cfg, _flag, bool(getattr(turbo_config.model, _flag)))
+    _apply_mtp_detach_paths(text_cfg, turbo_config, sft_mode=is_sft_mode(args))
 
     from .performance import attention_recompute_policy, configure_model, install_model_optimizations
 
