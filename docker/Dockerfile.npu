@@ -261,6 +261,7 @@ RUN git clone https://github.com/fishAndShrimp/sglang.git /root/sglang && \
     git apply /root/Relax/docker/npu_patch/sglang-npu.patch && \
     git apply /root/Relax/docker/npu_patch/sglang-npu-kv-offload.patch && \
     git apply /root/Relax/docker/npu_patch/sglang-npu-fix-acc-9b4f4d02.patch && \
+    git apply /root/Relax/docker/npu_patch/sglang-npu-genrm.patch && \
     mv python/pyproject_npu.toml python/pyproject.toml && \
     touch python/sglang/srt/__init__.py && \
     printf '%s\n' 'torch==2.10.0' 'protobuf==6.33.6' > /tmp/constraint.txt && \
