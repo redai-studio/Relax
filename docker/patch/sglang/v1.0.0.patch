@@ -1428,7 +1428,7 @@ index ffc3133..723ff52 100644
 +        **_gdn_gate_flags(a),
      )
 diff --git a/python/sglang/kernels/ops/attention/linear/fused_sigmoid_gating_recurrent.py b/python/sglang/kernels/ops/attention/linear/fused_sigmoid_gating_recurrent.py
-index cfbb695..cd8a001 100644
+index cfbb695..8c19fec 100644
 --- a/python/sglang/kernels/ops/attention/linear/fused_sigmoid_gating_recurrent.py
 +++ b/python/sglang/kernels/ops/attention/linear/fused_sigmoid_gating_recurrent.py
 @@ -8,2 +8,6 @@ import triton.language as tl
@@ -1438,12 +1438,14 @@ index cfbb695..cd8a001 100644
 +    _gdn_log_decay,
 +)
  from sglang.srt.environ import envs
-@@ -253,2 +257,4 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
+@@ -253,3 +257,6 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
      MATCH_CUTEDSL_DECODE: tl.constexpr = False,
 +    GDN_BF16_EXP: tl.constexpr = False,
 +    STABLE_LOG1P: tl.constexpr = False,
      ROUND_STATE_TO_BF16: tl.constexpr = False,
-@@ -409,11 +415,5 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
++    ROUND_BETA_TO_INPUT_DTYPE: tl.constexpr = False,
+ ):
+@@ -409,11 +416,5 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
              else:
 -                # Compute g = -exp(A_log) * softplus(a + dt_bias)
 -                beta_x = softplus_beta * x
@@ -1457,19 +1459,27 @@ index cfbb695..cd8a001 100644
                  )
 -                b_g = -tl.exp(b_A_log) * softplus_x
 
-@@ -422,2 +422,5 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
+@@ -422,2 +423,5 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
              b_beta = b_b
-+        elif CACHE_INTERMEDIATE_STATES and not IS_KDA:
++        elif ROUND_BETA_TO_INPUT_DTYPE:
 +            # Match packed GDN decode: round beta before the FP32 state update.
 +            b_beta = tl.sigmoid(b_b).to(b.dtype.element_ty).to(tl.float32)
          else:
-@@ -806,2 +809,6 @@ def fused_sigmoid_gating_delta_rule_update(
+@@ -635,2 +639,3 @@ def fused_sigmoid_gating_delta_rule_update(
+     match_cutedsl_decode: bool = False,
++    round_beta_to_input_dtype: bool = False,
+ ):
+@@ -806,2 +811,6 @@ def fused_sigmoid_gating_delta_rule_update(
          USE_LOWER_BOUND=lower_bound is not None,
 +        **_gdn_gate_flags(
 +            None if is_kda else a,
 +            stable=T == 1 and not cache_ring and intermediate_states_buffer is None and retrieve_parent_token is None,
 +        ),
          DISABLE_STATE_UPDATE=disable_state_update,
+@@ -826,2 +835,3 @@ def fused_sigmoid_gating_delta_rule_update(
+         ROUND_STATE_TO_BF16=round_state_to_bf16,
++        ROUND_BETA_TO_INPUT_DTYPE=round_beta_to_input_dtype,
+         num_warps=num_warps,
 diff --git a/python/sglang/kernels/ops/attention/triton_gdn_fused_proj.py b/python/sglang/kernels/ops/attention/triton_gdn_fused_proj.py
 index 643cb93..9be4a48 100644
 --- a/python/sglang/kernels/ops/attention/triton_gdn_fused_proj.py
@@ -6247,7 +6257,7 @@ index 152a104..f72f8ae 100644
 +
          # Use FA3 for SM90 (Hopper/H200)
 diff --git a/python/sglang/srt/layers/attention/linear/gdn_backend.py b/python/sglang/srt/layers/attention/linear/gdn_backend.py
-index 24fd722..7214e69 100644
+index 24fd722..8a5a79a 100644
 --- a/python/sglang/srt/layers/attention/linear/gdn_backend.py
 +++ b/python/sglang/srt/layers/attention/linear/gdn_backend.py
 @@ -1 +1,2 @@
@@ -6259,6 +6269,27 @@ index 24fd722..7214e69 100644
 +        or os.environ.get("RELAX_GDN_PREFILL_FULLCORE") == "1"
 +        or os.environ.get("RELAX_GDN_PREFILL_BETA_BF16") == "1"
          or get_exec().deterministic.enable_deterministic_inference
+@@ -381,3 +385,3 @@ class GDNKernelDispatcher:
+     ):
+-        triton_kernel = TritonGDNKernel()
++        triton_kernel = TritonGDNKernel(match_packed_decode=decode_backend.is_triton())
+         self.tree_verify_kernel = triton_kernel
+diff --git a/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py b/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py
+index 90709c9..cde56a0 100644
+--- a/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py
++++ b/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py
+@@ -49,2 +49,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
+
++    def __init__(self, *, match_packed_decode: bool = False):
++        self._verify_kwargs = {}
++        if match_packed_decode and self.supports_packed_decode and not is_xpu():
++            self._verify_kwargs["round_beta_to_input_dtype"] = True
++
+     def packed_decode(
+@@ -281,2 +286,3 @@ class TritonGDNKernel(LinearAttnKernelBase):
+             retrieve_parent_token=retrieve_parent_token,
++            **self._verify_kwargs,
+         )
 diff --git a/python/sglang/srt/layers/attention/qsa/kernel.py b/python/sglang/srt/layers/attention/qsa/kernel.py
 index 82c63d4..efe69bc 100644
 --- a/python/sglang/srt/layers/attention/qsa/kernel.py
