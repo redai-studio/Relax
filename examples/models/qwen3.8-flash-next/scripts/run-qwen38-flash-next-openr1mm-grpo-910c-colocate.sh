@@ -6,6 +6,8 @@
 # On the head of an existing Ray cluster: NNODES=4 bash run-qwen38-flash-next-openr1mm-grpo-910c-colocate.sh submit
 # On every pod of a new TorchJob: NNODES=4 bash run-qwen38-flash-next-openr1mm-grpo-910c-colocate.sh multinode
 # DRY_RUN=1 prints the training arguments without starting Ray. RAY_NO_WAIT=1 submits asynchronously.
+# ROLLOUT_LOAD_FROZEN_PLE_FROM_HF=1 reuses the frozen HF table on rollout.
+# Qwen3.8 RL cannot export packed MegaMoE experts. Keep QWEN38_MEGA_MOE=0.
 # SAVE_DIR is a shared checkpoint root. Reuse EXP_NAME to resume, change it for a new run.
 set -eo pipefail
 mode=${1:-submit}
@@ -120,7 +122,7 @@ PERF_ARGS=(
     --attention-output-gate
     --moe-shared-expert-gate
     --no-gradient-accumulation-fusion
-    --train-env-vars '{"HCCL_BUFFSIZE":"256"}'
+    --train-env-vars '{"HCCL_BUFFSIZE":"256","SGL_KERNEL_NPU_SKIP_STANDARD_OPP":"1"}'
 )
 
 OPTIMIZER_ARGS=(
@@ -191,6 +193,9 @@ if [[ ${ENABLE_MTP:-0} == 1 ]]; then
                  --mtp-detach-paths embedding backbone lm-head)
 fi
 if [[ $USE_ROLLOUT_ROUTING_REPLAY == 1 ]]; then EXTRA_ARGS+=(--use-rollout-routing-replay); fi
+if [[ ${ROLLOUT_LOAD_FROZEN_PLE_FROM_HF:-0} == 1 ]]; then
+    EXTRA_ARGS+=(--rollout-load-frozen-ple-from-hf --sglang-load-format auto)
+fi
 
 if [[ ${USE_CLEARML:-0} == 1 ]]; then
     EXTRA_ARGS+=(--use-metrics-service --use-clearml --tb-project-name "${PROJECT_NAME:-Relax/rl/openr1mm}" --tb-experiment-name "$EXP_NAME")
@@ -206,7 +211,15 @@ TRAIN_ARGS=(
     "${SGLANG_ARGS[@]}" "${MISC_ARGS[@]}" "${EXTRA_ARGS[@]}"
 )
 
+# Keep rollout extensions separate from training extensions.
+runtime=${RUNTIME_ENV_JSON:-'{}'}
+rollout_ext=$(jq -r --arg path "${TORCH_EXTENSIONS_DIR:-$RELAX/torch_extensions}" '.env_vars.TORCH_EXTENSIONS_DIR // $path' <<< "$runtime")
+rollout_ext=${rollout_ext%/}
+[[ $rollout_ext == *_sgl_rollout ]] || rollout_ext+=_sgl_rollout
+export RELAX_ROLLOUT_EXTRA_ENV_VARS="TORCH_EXTENSIONS_DIR=$rollout_ext${RELAX_ROLLOUT_EXTRA_ENV_VARS:+,$RELAX_ROLLOUT_EXTRA_ENV_VARS}"
+
 extra_env=(
+    RELAX_ROLLOUT_EXTRA_ENV_VARS
     RAY_prestart_worker_first_driver RAY_enable_worker_prestart HCCL_BUFFSIZE MCORE_QSA_SPARSE_BACKEND
     OMP_NUM_THREADS QWEN38_PLE_CPU_OFFLOAD QWEN4_EXP_MHC_TEXT_GATED_RESIDUAL QWEN4_EXP_MTP_INPUT_MASK
     QWEN4_EXP_PLE_TABLE_IN_DCP RELAX_MEGA_MOE RELAX_QSA_INDEXER_LOSS_COEFF RELAX_QSA_MATCH_TRAINING_SCALE
