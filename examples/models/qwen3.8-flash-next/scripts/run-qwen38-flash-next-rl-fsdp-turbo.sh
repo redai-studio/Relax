@@ -29,7 +29,7 @@ if [ "${ENABLE_MTP}" = 1 ]; then
     DEFAULT_EXP_NAME+="-mtp"
 fi
 export EXP_NAME="${EXP_NAME:-${DEFAULT_EXP_NAME}}"
-export SAVE_DIR="${SAVE_DIR:-${RELAX}/checkpoints}"
+export SAVE_DIR="${SAVE_DIR:?Set SAVE_DIR to a shared checkpoint root visible from every node}"
 export LOG_DIR="${LOG_DIR:-${RELAX}/log/turbo}"
 export MASTER_ADDR="${MASTER_ADDR:?Set MASTER_ADDR to the Ray head address}"
 export RAY_OVERRIDE_JOB_RUNTIME_ENV=1 WORLD_SIZE=16 NUM_NPUS=16
@@ -76,15 +76,15 @@ PY
 
 # ---- Shared CANN/HCCL runtime knobs (training actors + rollout engines) ----
 export HCCL_CONNECT_TIMEOUT="${HCCL_CONNECT_TIMEOUT:-7200}"
-export HCCL_HOST_SOCKET_PORT_RANGE="auto"
-export HCCL_NPU_SOCKET_PORT_RANGE="auto"
-export ASCEND_COREDUMP_SIGNAL=none
-export ACLNN_CACHE_LIMIT=100000
+export HCCL_HOST_SOCKET_PORT_RANGE="${HCCL_HOST_SOCKET_PORT_RANGE:-auto}"
+export HCCL_NPU_SOCKET_PORT_RANGE="${HCCL_NPU_SOCKET_PORT_RANGE:-auto}"
+export ASCEND_COREDUMP_SIGNAL="${ASCEND_COREDUMP_SIGNAL:-none}"
+export ACLNN_CACHE_LIMIT="${ACLNN_CACHE_LIMIT:-100000}"
 
-export CPU_AFFINITY_CONF="1,npu_affine:0"
-export MULTI_STREAM_MEMORY_REUSE=2
-export HCCL_OP_EXPANSION_MODE="AIV"
-export RAY_DEDUP_LOGS=0
+export CPU_AFFINITY_CONF="${CPU_AFFINITY_CONF:-1,npu_affine:0}"
+export MULTI_STREAM_MEMORY_REUSE="${MULTI_STREAM_MEMORY_REUSE:-2}"
+export HCCL_OP_EXPANSION_MODE="${HCCL_OP_EXPANSION_MODE:-AIV}"
+export RAY_DEDUP_LOGS="${RAY_DEDUP_LOGS:-0}"
 export TASK_QUEUE_ENABLE="${TASK_QUEUE_ENABLE:-1}"
 
 # ---- Training-side (fsdp_turbo) knobs ----
@@ -155,9 +155,14 @@ if [ "${RECORD_MEMORY_HISTORY:-0}" = 1 ]; then
 fi
 CKPT_ARGS=(
     --hf-checkpoint "${HF_CHECKPOINT}"
-    --load "${SAVE_DIR}/${EXP_NAME}" --save "${SAVE_DIR}/${EXP_NAME}"
+    --save "${SAVE_DIR}/${EXP_NAME}"
     --save-interval "${SAVE_INTERVAL:-10000}" --max-actor-ckpt-to-keep 2
 )
+# fsdp_turbo has no cold-start fallback for --load: an empty or missing
+# checkpoint directory aborts actor init, so only resume when asked to.
+if [[ -n "${LOAD_PATH:-}" ]]; then
+    CKPT_ARGS+=(--load "${LOAD_PATH}")
+fi
 SYSTEM_PROMPT="A conversation between User and Assistant. The user asks a question, and the Assistant solves it. The assistant first thinks about the reasoning process in the mind and then provides the user with the answer. The reasoning process and answer are enclosed within <think> </think> and <answer> </answer> tags, respectively, i.e., <think> reasoning process here </think><answer> answer here </answer>"
 
 ROLLOUT_ARGS=(
@@ -236,11 +241,16 @@ SGLANG_ARGS=(
     --sglang-max-running-requests 96 --sglang-context-length "${SGLANG_CONTEXT_LENGTH}"
     --sglang-cuda-graph-bs-decode 1 2 4 8 16 24 32 40 48
     --sglang-chunked-prefill-size 8192 --sglang-max-prefill-tokens 52000
-    --sglang-tp-size 16 --sglang-attn-dp-size 2 --sglang-ep-size 16
+    --sglang-attn-dp-size 2 --sglang-ep-size 16
     --sglang-moe-a2a-backend ascend_ops
     --sglang-moe-ascend-ops-config '{"prefill":"allgather","decode":"low_latency"}'
     --sglang-mm-enable-dp-encoder
-    --use-slime-router --slime-router-sticky
+    # Sticky group routing with the native manual policy: all samples of one
+    # GRPO group share the X-SMG-Routing-Key header, which pins them to one
+    # worker (engine + attn-DP rank) so the shared prompt prefix is prefilled
+    # once per group. The removed --use-slime-router stack offered the same
+    # guarantee through the Python SlimeRouter.
+    --sglang-router-policy manual --router-assignment-mode min_load --router-max-idle-secs 600
     --sglang-pre-warm-nccl
     "${MTP_ARGS[@]}" "${SGLANG_RADIX_ARGS[@]}"
 )
@@ -256,6 +266,11 @@ RUNTIME_ENV_JSON=$(python3 - <<'ENVJSON'
 import json
 import os
 
+# Merge into the entrypoint-provided runtime env (local-npu-multinode.sh /
+# ray-job-npu.sh pre-write SGLANG_ADMIN_API_KEY, PYTORCH_NPU_ALLOC_CONF,
+# RAY_DEBUG, ...) instead of overwriting it wholesale.
+runtime = json.loads(os.environ.get("RUNTIME_ENV_JSON", "{}"))
+env = runtime.setdefault("env_vars", {})
 keys = (
     "PYTHONPATH", "PYTHONUNBUFFERED", "CUDA_DEVICE_MAX_CONNECTIONS", "MASTER_ADDR",
     "RAY_DEDUP_LOGS", "HCCL_CONNECT_TIMEOUT", "HCCL_SOCKET_IFNAME", "GLOO_SOCKET_IFNAME",
@@ -266,12 +281,16 @@ keys = (
     "HCCL_OP_EXPANSION_MODE", "CPU_AFFINITY_CONF", "MULTI_STREAM_MEMORY_REUSE",
     "RELAX_FSDPTURBO_WEIGHT_SWITCH_TIMING", "RELAX_FSDPTURBO_WEIGHT_SWITCH_MEMORY",
     "RELAX_PROFILE_RANKS", "FSDPTURBO_SYNC_DENSE_BUCKET_MB",
-    "TASK_QUEUE_ENABLE", "RELAX_ROLLOUT_EXTRA_ENV_VARS", "RELAX_GENRM_EXTRA_ENV_VARS"
+    "TASK_QUEUE_ENABLE", "RELAX_ROLLOUT_EXTRA_ENV_VARS", "RELAX_GENRM_EXTRA_ENV_VARS",
+    "FSDPTURBO_ADMIN_KEY_FILE"
 )
-env = {key: os.environ[key] for key in keys if key in os.environ}
+env.update({key: os.environ[key] for key in keys if key in os.environ})
+for key in list(os.environ):
+    if key.startswith("CLEARML_"):
+        env[key] = os.environ[key]
 env["RAY_OVERRIDE_JOB_RUNTIME_ENV"] = "1"
 env["RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES"] = "1"
-print(json.dumps({"env_vars": env}))
+print(json.dumps(runtime))
 ENVJSON
 )
 cd "$RELAX"
@@ -283,10 +302,11 @@ ray job submit ${RAY_NO_WAIT:+--no-wait} --address="${RAY_API_SERVER_ADDRESS}" \
     --runtime-env-json="${RUNTIME_ENV_JSON}" \
     -- python3 -m relax.entrypoints.train \
     --resource '{"actor": [1, 256], "rollout": [1, 256]}' \
-    --nnodes 16 --num-gpus-per-node 16 --colocate --max-staleness 0 \
+    --num-gpus-per-node 16 --colocate --max-staleness 0 \
     --skip-eval-before-train \
     "${BACKEND_ARGS[@]}" "${MEMORY_SNAPSHOT_ARGS[@]}" "${CKPT_ARGS[@]}" "${ROLLOUT_ARGS[@]}" \
     "${GRPO_ARGS[@]}" "${ROUTING_REPLAY_ARGS[@]}" "${SGLANG_ARGS[@]}" "${WANDB_ARGS[@]}" \
+    "$@" \
     2>&1 | tee "${LOG_FILE}"
 if [[ -n "${RAY_NO_WAIT}" ]]; then
     nohup ray job logs --address="${RAY_API_SERVER_ADDRESS}" --follow "${SUBMISSION_ID}" \
