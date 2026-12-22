@@ -536,6 +536,9 @@ class Envs(metaclass=_EnvsMeta):
     # Comma-separated rollout ids (e.g. "0,1"). Unset = all.
     RELAX_REPLAY_CAPTURE_ROLLOUTS = EnvProperty("RELAX_REPLAY_CAPTURE_ROLLOUTS", str, None)
 
+    # Let one request populate the image prefix cache before submitting its siblings.
+    RELAX_ROLLOUT_MM_PREFIX = EnvProperty("RELAX_ROLLOUT_MM_PREFIX", bool, False, propagate=True)
+
     # ------------- SGLang Speculative Decoding & External Packages -----------
     SGLANG_ENABLE_SPEC_V2 = EnvProperty("SGLANG_ENABLE_SPEC_V2", str, "")
     SGLANG_EXTERNAL_MODEL_PACKAGE = EnvProperty("SGLANG_EXTERNAL_MODEL_PACKAGE", str, None)

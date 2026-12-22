@@ -170,26 +170,52 @@ OPTIMIZER_ARGS=(
     --main-grads-dtype bf16
 )
 
-# Two TP16 rollout engines keep one CUDA IPC handle per global TP rank.
+# The actor supplies merged BF16 weights after the two TP16 engines start.
 SGLANG_ARGS=(
     --rollout-num-gpus-per-engine 16
-    --sglang-pp-size 1
     --sglang-load-format dummy
+    --sglang-server-concurrency 256
+    --sglang-pp-size 1
     --sglang-dtype bfloat16
-    --sglang-mem-fraction-static "${SGLANG_MEM_FRACTION_STATIC:-0.82}"
+    --sglang-kv-cache-dtype bfloat16
+    --sglang-mem-fraction-static 0.82
     --sglang-attention-backend dsa
     --sglang-dsa-prefill-backend tilelang
     --sglang-dsa-decode-backend tilelang
-    --sglang-kv-cache-dtype bfloat16
-    --sglang-page-size 64
     --sglang-context-length "${SGLANG_CONTEXT_LEN}"
     --sglang-chunked-prefill-size 2048
-    --sglang-max-running-requests 16
-    --sglang-disable-decode-cuda-graph
+    --sglang-max-running-requests 128
+    --sglang-mm-feature-transport cpu
+    --sglang-mm-preprocess-cache-size-mb 6144
     --sglang-disable-prefill-cuda-graph
     --sglang-dist-timeout 1800
     --sglang-watchdog-timeout 3600
+    --sglang-cuda-graph-backend-decode full
+    --sglang-cuda-graph-max-bs-decode 16
 )
+
+# Ray Jobs sets the driver environment. Forward the engine settings through Relax.
+RUNTIME_ENV_JSON="$(python3 - <<'PYENV'
+import json
+import os
+
+runtime = json.loads(os.environ["RUNTIME_ENV_JSON"])
+env = runtime.setdefault("env_vars", {})
+sglang = {
+    "SGLANG_MM_TP_TRANSPORT": "dedup",
+    "SGLANG_MM_TP_CACHE_MB": "5120",
+    "SGLANG_MM_INLINE_IPC": "1",
+    "SGLANG_VLM_CACHE_SIZE_MB": "3072",
+    "SGLANG_SCHEDULER_MAX_RECV_PER_POLL": "8",
+}
+env.update(sglang)
+env["RELAX_ROLLOUT_MM_PREFIX"] = "1"
+key = "RELAX_PROPAGATE_ENV_VARS"
+names = [name.strip() for source in (os.environ, env) for name in source.get(key, "").split(",") if name.strip()]
+env[key] = ",".join(dict.fromkeys([*names, *sglang]))
+print(json.dumps(runtime))
+PYENV
+)"
 
 EVAL_ARGS=(
     --eval-prompt-data "${EVAL_NAME}" "${EVAL_FILE}"
