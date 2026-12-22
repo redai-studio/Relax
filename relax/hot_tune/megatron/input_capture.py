@@ -13,7 +13,7 @@ import torch
 import torch.distributed as dist
 from megatron.core.packed_seq_params import PackedSeqParams
 
-from relax.hot_tune.sft.state import publish_json, read_json, request_file
+from relax.hot_tune.state import publish_json, read_json, request_file
 from relax.utils.logging_utils import get_logger
 
 

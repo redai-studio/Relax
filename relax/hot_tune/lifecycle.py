@@ -12,7 +12,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
-from .sft.state import TOPOLOGY_TARGET
+from .megatron.state import TOPOLOGY_TARGET
 from .state import JobUpdateState, publish_json, read_json, request_file
 
 

@@ -36,12 +36,24 @@ DATA_PATH="$(realpath -- "${DATA_DIR}/opensearch_vl/32k")"
 EXPERIMENT="$(basename "${HOT_TUNE_CONFIG}" .yaml)"
 RUN_ID="${EXPERIMENT}-$(date -u +%Y%m%d-%H%M%S)-$$"
 ARTIFACT_DIR="$(realpath -m -- "${SAVE_DIR}/hot_tune/${RUN_ID}")"
-mkdir -p "${ARTIFACT_DIR}"
+mkdir -m 700 -p "${ARTIFACT_DIR}"
 cp -- "${HOT_TUNE_CONFIG}" "${ARTIFACT_DIR}/training-config.yaml"
-if [[ "${EXPERIMENT}" == qwen3.5-9b-opensearch-vl-runtime-* ]]; then
-    mkdir -m 700 "${ARTIFACT_DIR}/artifacts"
-fi
-printf "Run %s. HTTP job directory: %s/update-control\n" "${RUN_ID}" "${ARTIFACT_DIR}"
+python3 - "${ARTIFACT_DIR}/training-config.yaml" <<'PYCONFIG'
+import sys
+from pathlib import Path
+
+import yaml
+
+config = Path(sys.argv[1])
+settings = yaml.safe_load(config.read_text())["sft_updates"]
+if inbox := settings.get("trusted_artifact_inbox"):
+    directory = (config.parent / inbox).resolve()
+    if directory.is_relative_to(config.parent):
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    elif not directory.is_dir():
+        raise FileNotFoundError(f"Create the trusted inbox before launch: {directory}")
+sys.stdout.write(f"HTTP job directory: {(config.parent / settings['directory']).resolve()}\n")
+PYCONFIG
 
 export PYTHONPATH="${RELAX_ROOT}:${SCRIPT_DIR}${MEGATRON:+:${MEGATRON}}${PYTHONPATH:+:${PYTHONPATH}}"
 source "${RELAX_ROOT}/scripts/models/${MODEL_SCRIPT}"

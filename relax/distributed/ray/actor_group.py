@@ -12,7 +12,7 @@ from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from relax.core.node_group_affinity import with_control_plane_affinity
 from relax.distributed.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST, Lock
-from relax.hot_tune.sft.nsys import launch_options
+from relax.hot_tune.megatron.nsys import launch_options
 from relax.utils.agentic_obs.config import train_generation_args
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger

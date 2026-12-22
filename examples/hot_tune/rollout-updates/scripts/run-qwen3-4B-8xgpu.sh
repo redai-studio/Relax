@@ -35,7 +35,22 @@ for name in ("no_proxy", "NO_PROXY"):
 print(json.dumps(runtime))
 PYRUNTIME
 )"
-echo "Rollout update directory: ${run_dir}/update-control/rollout"
+python3 - "${run_dir}/training-config.yaml" <<'PYCONFIG'
+import sys
+from pathlib import Path
+
+import yaml
+
+config = Path(sys.argv[1])
+settings = yaml.safe_load(config.read_text())["hot_tune"]
+root = (config.parent / settings["directory"]).resolve()
+roles = settings.get("operator_roles", [])
+if "actor" in roles or "actor_fwd" in roles:
+    (root / "operators" / "actor" / "artifacts").mkdir(mode=0o700, parents=True)
+if "rollout" in roles:
+    (root / "rollout" / "artifacts").mkdir(mode=0o700, parents=True)
+sys.stdout.write(f"Rollout update directory: {root / 'rollout'}\n")
+PYCONFIG
 
 CKPT_ARGS=(
     --hf-checkpoint "${MODEL_DIR}/Qwen3-4B"

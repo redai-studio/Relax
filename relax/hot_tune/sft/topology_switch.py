@@ -12,7 +12,8 @@ from threading import Event
 from typing import Any
 
 from relax.distributed.ray.actor_group import TrainGroupCleanupError
-from relax.hot_tune.sft.state import JobUpdateState, publish_json, read_json, request_file, topology_source
+from relax.hot_tune.megatron.state import topology_source
+from relax.hot_tune.state import JobUpdateState, publish_json, read_json, request_file
 
 
 class SFTTopologySwitch:

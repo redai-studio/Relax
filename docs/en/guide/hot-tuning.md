@@ -46,7 +46,7 @@ In a Fully Async Qwen3-4B run on DAPO Math, four of the eight GPUs trained the m
 
 After a switch request, Relax waits for weight synchronization. In this example it then drains and replaces the old replicas in batches. The switch completes after the new replicas receive the expected weights, pass a generation probe and rejoin routing. The server measured **170.8 seconds** from accepting the TP2 switch to issuing the `applied` receipt. The rollback to TP1 took **123.8 seconds** on the same basis. Both measurements include the wait for synchronization and the time to return replicas to service. To compare generation speeds, measure comparable request workloads once each layout is stable. Changing only the request concurrency limit does not require replacing replicas.
 
-Synchronous Megatron jobs can also [move replicas between colocated Rollout and GenRM pools](https://github.com/redai-studio/Relax/blob/main/examples/hot_tune/rollout-updates/colocate.md). When only the replica counts change, new replicas can warm up during sampling and join at the next weight sync.
+Synchronous Megatron jobs can also [move replicas between colocated Rollout and GenRM pools](https://github.com/redai-studio/Relax/blob/main/examples/hot_tune/http-api.md#共卡模式下调整-rollout-和-genrm). When only the replica counts change, new replicas can warm up during sampling and join at the next weight sync.
 
 ## Hot-Tuning and role restarts {#role-lifecycle}
 
@@ -118,6 +118,6 @@ To compare inputs, send `{"step": 12, "digest_only": true}` to `POST /sft/captur
 
 ## Where to start
 
-- [Run the SFT cross-entropy example](https://github.com/redai-studio/Relax/tree/main/examples/hot_tune/sft-operator-updates) to compare the original operator, the candidate and the original again. In the same directory, `configuration.md` covers other call sites and layouts, and `results.md` lists the measurement windows, throughput and MFU.
-- [Run the rollout TP example](https://github.com/redai-studio/Relax/tree/main/examples/hot_tune/rollout-updates) to switch from TP1 to TP2 and back. Use one terminal for training and another for the client. Check the layout, revision and elapsed time in each receipt.
+- [Run the SFT cross-entropy example](https://github.com/redai-studio/Relax/blob/main/examples/hot_tune/quickstart.md#sft) to compare the original operator, the candidate and the original again. Use the commented options in the same YAML file to try other operators and layouts.
+- [Run the rollout TP example](https://github.com/redai-studio/Relax/blob/main/examples/hot_tune/quickstart.md#grpo) to switch from TP1 to TP2 and back. Use one terminal for training and another for the client. Check the layout, revision and elapsed time in each receipt.
 - [Browse the examples and HTTP reference](https://github.com/redai-studio/Relax/tree/main/examples/hot_tune) when writing your own client. The directory's `http-api.md` describes authentication, candidate fields and receipt states.

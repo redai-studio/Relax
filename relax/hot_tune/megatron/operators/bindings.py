@@ -15,7 +15,7 @@ from typing import Any
 import torch
 
 from relax.hot_tune.protocol import PreparedUpdate, UpdatePlan
-from relax.hot_tune.sft.state import read_json, request_file
+from relax.hot_tune.state import read_json, request_file
 from relax.utils.misc import load_function
 
 
@@ -105,7 +105,9 @@ def prepare_bindings(
     def rollback():
         for (owner, attr, _), value in zip(bindings, previous, strict=True):
             if value is _MISSING:
-                vars(owner).pop(attr, None)
+                # Remove the override so inherited methods resolve through the base class again.
+                if attr in vars(owner):
+                    delattr(owner, attr)
             else:
                 setattr(owner, attr, value)
 

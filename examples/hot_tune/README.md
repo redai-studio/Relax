@@ -1,6 +1,10 @@
 # 热调优（Hot-Tuning）示例
 
-本页实验使用 `hot_tune: {mode: benchmark}`，仅用于性能测量。训练结果和检查点可能不正确，选定参数后请从头启动正式训练。
+[快速开始](./quickstart.md) · [SFT 配置](./sft-operator-updates/benchmark.yaml) · [GRPO 配置](./rollout-updates/benchmark.yaml) · [HTTP API](./http-api.md)
+
+启动前在 YAML 里选定 `hot_tune.mode`。下面的能力矩阵列出 `benchmark` 可用的试验。该模式仅用于测量性能，训练结果和检查点可能不正确，选定参数后请从头启动正式训练。
+
+正式训练请选择 `runtime`。目前只允许在权重同步时调整 Rollout 请求并发，不能超过启动上限。无法保证训练正确且不中断的更新会返回 HTTP 409 和 `RUNTIME_GUARANTEE_UNAVAILABLE`。
 
 ## 热调优能力总表
 
@@ -37,23 +41,12 @@
 
 ## 跑通一次更新
 
-第一次运行可以先调每卡打包预算，再试算子或推理布局。三个 Tier 按变更时保留的运行状态划分，见[官网的三个驻留层级](../../docs/zh/guide/hot-tuning.md#三个驻留层级)。
+每种作业只需一份 YAML。先用默认配置启动，再用第二个终端提交请求。试验所需的可选配置和互斥条件写在 YAML 的注释里。
 
-下面的示例均使用单机八卡。请在空闲专用节点或进程隔离的容器里，从 Relax 仓库根目录运行命令。第一个终端启动训练，第二个终端在 Ray 头节点提交变更并查看回执。
+| 场景              | 示例                                                                                                             | 客户端                       |
+| ----------------- | ---------------------------------------------------------------------------------------------------------------- | ---------------------------- |
+| Tier 1 · 在线参数 | [SFT 打包预算](./quickstart.md#调整打包预算)或 [GRPO Rollout 并发](./quickstart.md#grpo)                         | `packing` 或 `--concurrency` |
+| Tier 2 · 固定布局 | [替换交叉熵算子](./quickstart.md#替换交叉熵算子)、[动态发现模块方法](./quickstart.md#替换实例方法)或切换原生融合 | `operator` 或 `fusion`       |
+| Tier 3 · 并行布局 | [切换训练组布局或常驻 CP、EP](./quickstart.md#切换并行布局)，或[调整 Rollout TP](./quickstart.md#grpo)           | `layout` 或 `--tp`           |
 
-| 示例                                                                                        | 准备材料                                            | 操作与预期结果                                                                                                                                                                                                                                                                           |
-| ------------------------------------------------------------------------------------------- | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Tier 1** · [调整打包预算](./sft-operator-updates/configuration.md#按实验编号运行固定对照) | 与下面的监督微调（SFT）算子示例使用同一份模型和数据 | 用[打包示例脚本](./sft-operator-updates/qwen3.5-9b-opensearch-vl-l0.sh)启动作业，再用[对照客户端](./sft-operator-updates/drive_fixed_trial.py)将每卡预算从 24,576 个 token 调到 32,768，再恢复原值。训练进程和算子不变。                                                                 |
-| **Tier 2** · [SFT 期间替换交叉熵算子](./sft-operator-updates/README.md)                     | Qwen3.5-9B 权重、预处理好的 OpenSearch-VL 32K 数据  | 用[在线算子配置](./sft-operator-updates/qwen3.5-9b-opensearch-vl-runtime-l1.yaml)运行 [SFT 启动脚本](./sft-operator-updates/run-qwen3.5-9b-opensearch-vl.sh)。[试验客户端](./sft-operator-updates/drive_operator_trial.py)在真实训练步测量候选算子，检查损失和梯度范数，随后恢复原算子。 |
-| **Tier 3** · [切换 Rollout 张量并行度并回退](./rollout-updates/README.md)                   | Qwen3-4B 权重、DAPO Math 的 JSONL 数据              | 启动[全异步训练作业](./rollout-updates/scripts/run-qwen3-4B-8xgpu.sh)，再运行 [TP 切换客户端](./rollout-updates/switch_tp.py)。查看回执，确认四个 TP1 副本切成两个 TP2 副本，回退后恢复为四个 TP1 副本。                                                                                 |
-
-文件名里的 `l0`、`l1` 是既有脚本和配置的编号。上表的打包脚本带 `l0`，对应 Tier 1。交叉熵配置带 `runtime-l1`，对应 Tier 2。运行命令时按表中路径使用原文件名。
-
-要试用方法替换、算子融合、重计算或其他并行布局，见 [SFT 配置示例](./sft-operator-updates/configuration.md)。编写自己的客户端时，可查 [HTTP 接口手册](./http-api.md)中的鉴权方式、候选字段、提交条件和回执状态。
-
-若要修改 Megatron 训练实现或 SGLang 引擎源码，可在符合条件的 GRPO 作业中[完整停止和重启角色](./http-api.md#完整停止和重启角色)。一次只重建目标角色，其他服务保留实例并暂停消费。开始前请查看[适用条件和样本丢弃风险](../../docs/zh/guide/inference-recovery.md#role-restart)。
-
-## 如何比较更新效果
-
-- [SFT 算子对照](./sft-operator-updates/results.md)在同一作业中交替运行原生和候选实现。比较吞吐前，先核对损失、梯度范数和各 rank 的执行回执，排除预热、切换和性能采集步。
-- [Rollout TP 切换](./rollout-updates/results.md)分别记录切换和回退的耗时。比较生成速度时，等新副本恢复服务后再计时。
+比较吞吐前，确认候选实现已执行，核对损失、梯度范数和各 rank 的回执。排除预热、切换和采集步，等布局稳定后再计时。三个层级保留的状态见[热调优指南](../../docs/zh/guide/hot-tuning.md#三个驻留层级)。

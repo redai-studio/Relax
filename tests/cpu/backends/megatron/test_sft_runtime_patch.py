@@ -16,7 +16,7 @@ import torch
     ],
 )
 def test_sft_control_rejects_retired_operator_configuration(tmp_path, settings, removed_key):
-    from relax.hot_tune.sft.state import control_directory
+    from relax.hot_tune.megatron.state import control_directory
 
     with pytest.raises(ValueError, match=removed_key):
         control_directory(Namespace(custom_config_path=str(tmp_path / "job.yaml"), **settings))
@@ -121,7 +121,7 @@ def test_method_patch_uses_native_forward_and_restores_previous_binding(tmp_path
                 "entry_point": "gdn_forward",
             },
         )
-    from relax.hot_tune.sft.state import publish_json
+    from relax.hot_tune.state import publish_json
 
     publish_json(tmp_path / "call-sites.json", {target.call_site: {"abi": target.abi}})
 
@@ -154,7 +154,7 @@ def test_method_patch_uses_native_forward_and_restores_previous_binding(tmp_path
 def test_chunked_ce_uses_shared_binding_and_restores_initial_implementation(tmp_path):
     from relax.hot_tune.megatron.operators.ce import RuntimeCrossEntropy
     from relax.hot_tune.sft.service import SFTControl
-    from relax.hot_tune.sft.state import publish_json
+    from relax.hot_tune.state import publish_json
 
     inbox = tmp_path / "artifacts"
     inbox.mkdir()
@@ -218,7 +218,7 @@ def test_measure_only_reports_resident_cutover_and_rolls_back(tmp_path):
     from relax.hot_tune.megatron.session import SFTUpdateSession
     from relax.hot_tune.megatron.trial_step import MeasuredStep
     from relax.hot_tune.sft.service import SFTControl
-    from relax.hot_tune.sft.state import publish_json
+    from relax.hot_tune.state import publish_json
 
     inbox = tmp_path / "artifacts"
     inbox.mkdir()
@@ -294,7 +294,7 @@ def test_registered_ce_artifact_runs_chunked_loss(tmp_path):
     from relax.backends.megatron.model import _bypass_output_layer
     from relax.hot_tune.megatron.operators.ce import RuntimeCrossEntropy
     from relax.hot_tune.sft.service import SFTControl
-    from relax.hot_tune.sft.state import publish_json
+    from relax.hot_tune.state import publish_json
 
     source = (
         b"import torch.nn.functional as F\n"

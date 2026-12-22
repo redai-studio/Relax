@@ -13,10 +13,10 @@ import torch.distributed as dist
 from relax.hot_tune.control import ArtifactControl
 from relax.hot_tune.grpo import create_session
 from relax.hot_tune.lifecycle import RoleLifecycle
+from relax.hot_tune.megatron.control import MegatronControl
+from relax.hot_tune.megatron.nsys import launch_options
 from relax.hot_tune.mode import configure_hot_tune
 from relax.hot_tune.operators import operator_boundary
-from relax.hot_tune.sft.nsys import launch_options
-from relax.hot_tune.sft.service import MegatronControl
 
 
 class Policy:

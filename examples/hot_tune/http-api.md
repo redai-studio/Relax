@@ -1,6 +1,6 @@
 # 热调优（Hot-Tuning）HTTP API
 
-向运行中的作业提交变更或查看回执时，可以在这里查请求字段和状态。第一次运行请先看 [监督微调（SFT）算子试验](./sft-operator-updates/README.md)或 [Rollout 张量并行（TP）切换](./rollout-updates/README.md)。
+向运行中的作业提交变更或查看回执时，可以在这里查请求字段和状态。第一次运行请先看 [监督微调（SFT）算子试验](./quickstart.md#sft)或 [Rollout 张量并行（TP）切换](./quickstart.md#grpo)。
 
 ## 作业模式
 
@@ -107,15 +107,15 @@ Hybrid 和全异步要求 Actor 常驻。仅重建训练组，Rollout 保留，�
 
 ## 发现并替换模块方法
 
-在 `benchmark` 模式的 `hot_tune` 下设置 `operator_roles: [actor, rollout]`，只保留需要的角色。`actor_fwd` 是 `actor` 的兼容别名。默认关闭。各角色从实际模型发现 `forward`、`forward_*` 和[后端专用调用点](./design/operators.md#注意力适配)。一个调用点匹配同一具体类型的所有实例。候选可以在作业运行中登记，无需预先列出类名。
+在 `benchmark` 模式的 `hot_tune` 下设置 `operator_roles: [actor, rollout]`，只保留需要的角色。`actor_fwd` 是 `actor` 的兼容别名。默认关闭。各角色从实际模型发现 `forward`、`forward_*` 和[后端专用调用点](#注意力适配)。一个调用点匹配同一具体类型的所有实例。候选可以在作业运行中登记，无需预先列出类名。
 
-| 执行端           | 启动要求                                                                                                                                                                                                                                                                        | 共享工件目录                         |
-| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------ |
-| Megatron SFT     | 选择 `actor`，沿用[实例方法试验](./sft-operator-updates/configuration.md#替换实例方法)的约束和可信目录，可省略 `runtime_method_patches`。显式登记的方法优先。                                                                                                                   | `sft_updates.trusted_artifact_inbox` |
-| Colocate GRPO    | 选择 `actor`。在训练状态加载后验证，卸载前完成全组表决。可同时启用 `rollout`，使用固定引擎布局，关闭 GenRM 副本调配。                                                                                                                                                           | `$CONTROL/operators/actor/artifacts` |
-| Hybrid GRPO      | 选择 `actor`。策略前向和训练共享实现，参考、教师和旧策略模型沿用原方法。                                                                                                                                                                                                        | `$CONTROL/operators/actor/artifacts` |
-| Fully Async GRPO | 选择 `actor`，只提交一次。独立 ActorFwd 在权重同步边界共同验证和回退。                                                                                                                                                                                                          | `$CONTROL/operators/actor/artifacts` |
-| SGLang           | 选择 `rollout`，按 [Rollout 示例](./rollout-updates/README.md)启用更新，保持当前引擎的 TP 不变。设置 `--sglang-cuda-graph-backend-prefill disabled`。decode 可启用 CUDA Graph，要求支持重捕获和回放观测的 SGLang 版本。单独使用此模式，关闭请求池预留、GDN 专项更新和路由灰度。 | `$CONTROL/rollout/artifacts`         |
+| 执行端           | 启动要求                                                                                                                                                                                                                                                                 | 共享工件目录                         |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------ |
+| Megatron SFT     | 选择 `actor`，沿用[实例方法试验](./quickstart.md#替换实例方法)的约束和可信目录，可省略 `runtime_method_patches`。显式登记的方法优先。                                                                                                                                    | `sft_updates.trusted_artifact_inbox` |
+| Colocate GRPO    | 选择 `actor`。在训练状态加载后验证，卸载前完成全组表决。可同时启用 `rollout`，使用固定引擎布局，关闭 GenRM 副本调配。                                                                                                                                                    | `$CONTROL/operators/actor/artifacts` |
+| Hybrid GRPO      | 选择 `actor`。策略前向和训练共享实现，参考、教师和旧策略模型沿用原方法。                                                                                                                                                                                                 | `$CONTROL/operators/actor/artifacts` |
+| Fully Async GRPO | 选择 `actor`，只提交一次。独立 ActorFwd 在权重同步边界共同验证和回退。                                                                                                                                                                                                   | `$CONTROL/operators/actor/artifacts` |
+| SGLang           | 选择 `rollout`，按 [Rollout 示例](./quickstart.md#grpo)启用更新，保持当前引擎的 TP 不变。设置 `--sglang-cuda-graph-backend-prefill disabled`。decode 可启用 CUDA Graph，要求支持重捕获和回放观测的 SGLang 版本。单独使用此模式，关闭请求池预留、GDN 专项更新和路由灰度。 | `$CONTROL/rollout/artifacts`         |
 
 GRPO 训练端要求 Megatron、固定并行组和即时执行。使用流水线并行时，算子目录汇总各级的调用点，只有持有目标算子的级执行替换和验收。所有级共同确认更新或回退。共卡允许训练卸载，Hybrid 和全异步要求训练常驻。配置 `hot_tune.directory` 和算子角色即可启动统一 HTTP 服务。每次启动使用新目录，各节点必须看到同一份文件。
 
@@ -177,7 +177,7 @@ curl -fsS -H "$AUTH" -H 'Content-Type: application/json' \
 
 ## 如何解读回执
 
-- **SFT** 更新提交后，版本号可能已经递增，而回执仍是 `awaiting_execution`。等真实训练步或试验完成后再看是否 `verified`。`trial_running` 表示还在采样。读到 `unverified`、`refused`、`conflict`、`failed` 或 `rolled_back` 时，请先查看回执详情。整组切换返回 `recovered`，表示目标训练组启动失败，作业恢复了原布局并完成了一个有效的优化器更新步。`in_doubt` 表示各 rank 未能确认恢复成功。算子回退会恢复原实现，已经提交的优化器步仍然有效。训练布局试验则会从固定初始权重比较不同布局，详见[并行布局配置](./sft-operator-updates/configuration.md#切换并行布局)。
+- **SFT** 更新提交后，版本号可能已经递增，而回执仍是 `awaiting_execution`。等真实训练步或试验完成后再看是否 `verified`。`trial_running` 表示还在采样。读到 `unverified`、`refused`、`conflict`、`failed` 或 `rolled_back` 时，请先查看回执详情。整组切换返回 `recovered`，表示目标训练组启动失败，作业恢复了原布局并完成了一个有效的优化器更新步。`in_doubt` 表示各 rank 未能确认恢复成功。算子回退会恢复原实现，已经提交的优化器步仍然有效。训练布局试验则会从固定初始权重比较不同布局，详见[并行布局配置](./quickstart.md#切换并行布局)。
 - **Rollout** 更新可能先进入 `switching` 再变为 `applied`。TP 切换要等相关引擎同步权重、重新接入路由后才完成。主动回退成功应读到 `rolled_back`。若收到 `refused`、`recovered` 或 `failed`，不能据此认定候选已经生效，下一次提交前请重新查询快照。
 
 ## 调优目标与候选配置
@@ -294,3 +294,80 @@ SFT 使用 `hot_tune.mode: benchmark`，在原有的 `sft_updates` 下设置 `ru
 ### 在同一步边界连续处理更新
 
 固定采样长度的 Megatron SFT 自定义 target 可设置正整数类属性 `window_steps`，例如设为 3 表示切换步加两步测量。使用每步轮询。计划成功后训练线程最多等 8 秒接收应用请求。从切入步起满指定步数时，训练线程最多等 8 秒接收回滚请求。回滚成功后可在同一边界继续处理下一次计划和应用，每次等待独立限时。客户端仍需主动提交回滚，超时不会自动恢复。普通 target 维持原有行为。每项操作保留原有版本、全 rank 一致性和执行检查。
+
+## 共卡模式下调整 Rollout 和 GenRM
+
+适用于同步 Megatron colocate、训练和推理都启用 offload、全量权重同步、单个独立配置的 GenRM。每个副本需要同一节点上的一段连续 GPU。两种角色的单副本卡数可以不同，调整副本数时按各自宽度计算总卡数，分时模式要求两种角色都能单独用满整个池。以下示例每个副本占 8 卡，用四个节点，其中一个节点用于 Rollout，其余三个用于 GenRM。
+
+| 变更                           | 发给 `sglang.colocate_pool` 的 candidate                       | 影响                                                                                                       |
+| ------------------------------ | -------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| 同一 prompt 的采样请求共享路由 | `{"router_policy":"manual"}`                                   | 原端口重启路由器，保留引擎。可切回 `round_robin`                                                           |
+| 将 1/3 副本调整为 2/2 副本     | `{"rollout_replicas":2,"genrm_replicas":2}`                    | 第二台机器上的 GenRM 退出后启动 Rollout，其余副本保留                                                      |
+| Rollout 开启 DP Attention      | `{"rollout_dp":2}`                                             | 重建 Rollout 引擎，启用 DP 感知路由                                                                        |
+| GenRM 开启 DP Attention        | `{"genrm_dp":2}`                                               | 重建 GenRM 引擎，刷新打分地址                                                                              |
+| 分时使用 32 卡                 | `{"genrm_defer":true,"rollout_replicas":4,"genrm_replicas":4}` | 所有组生成完成后卸载 Rollout，再唤醒 GenRM 并按原组打分。回切时同时指定 `genrm_defer=false` 和两边的副本数 |
+
+分时模式要求按组打分，关闭评估和动态过滤，且每批提交的 prompt 数等于目标批量。两种角色的引擎保留在同一批机器上，轮流使用 GPU 显存。
+
+DP 设为 1 即关闭。DP2 下每个引擎仍占 8 卡，Attention 使用 TP4。未指定的字段保持原值。切换 DP 时 Actor 等待引擎加载和权重同步，数据游标、优化器和训练进程保留。
+
+### 调用顺序
+
+以下路径相对于 `/hot-tune/roles/rollout/updates`，使用统一入口的令牌鉴权。
+
+1. GET 根路径，读取 `active_revision` 和 `layout`。
+2. POST `/plan`，请求体示例为 `{"target":"sglang.colocate_pool","candidate":{"router_policy":"manual"},"expected_revision":0}`。
+3. GET `/{id}` 查看计划。仅在 `phase=planned` 时 POST 根路径，提交 `{"plan_id":"上一步返回的 id","expected_revision":0}`。两个请求填同一个实际 revision。
+4. GET `/{apply_id}` 查看结果。下一次训练卸载后执行切换，新布局首次参与采样时写入 `applied` 和从零开始的 `first_rollout_id`。性能对比单独记录切换耗时，排除切换步和首次预热。
+5. 如需回退最新变更，POST `/{apply_id}/rollback`，请求体为 `{"expected_revision":1}`，填当前实际 revision。查询回退请求返回的 id，确认 `rolled_back`。
+
+候选引擎启动失败时尝试恢复旧配置。若无法确认原引擎退出或旧配置恢复失败，停止交接并报告错误，避免两个角色同时使用一组 GPU。
+
+### 提前一轮加载副本
+
+只改变副本数且两边独立占卡时，至少要留出过渡轮和新布局的首轮。提交后先释放要转交的节点。状态变为 `prewarming`。在下一轮采样期间，空出的节点启动新副本，新副本不进入路由或打分缓存。采样完成后等待它释放显存，再允许 Actor 开始训练。若加载失败，恢复原布局。若进程退出无法确认，禁止再次分配卡位。
+
+下一次权重同步时加入已准备好的副本，随后状态变为 `applied`。收据的 `timings` 记录 `transition_rollout_id`、`release_seconds`、`prewarm_seconds`、`sampling_seconds`、`wait_after_sampling_seconds`、`switch_seconds`。预热和采样同时发生，不能把两者相加。对比性能时单列过渡轮。DP、路由策略或分时模式的变更仍按原流程执行。
+
+## 执行边界
+
+| 角色                      | 切换点                                                                | 验证                                                                                   |
+| ------------------------- | --------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| Megatron SFT              | 固定并行布局的训练步                                                  | 复用原有训练试验及损失、梯度范数和性能门槛                                             |
+| GRPO Actor（含 ActorFwd） | 共卡在卸载前，Hybrid 在训练调用边界，Fully Async 双组在权重传输完成后 | 训练侧核对输出、输入和参数的向量雅可比积，前向侧核对输出。共同决定是否启用             |
+| SGLang Rollout            | 排空请求，逐个切换空闲引擎，TP 组内表决                               | 比较方法输出、生成结果和 logprob，检查各 rank 的进程及图执行证据，失败时恢复已切换副本 |
+
+共卡时，Actor 在唤醒后验证策略前向和训练，所有 rank 在卸载前完成表决。候选绑定到模块实例，下一次唤醒使用重新加载的参数。Rollout 等权重和 KV 都已恢复，在下一批生成前切换并验证 CUDA Graph。取消请求由引擎使用自身管理凭据执行。固定布局的算子更新与 GenRM 副本调配分开启用。
+
+完整重启或[切换训练布局](#grpo-的训练布局切换实验中)先回退 Actor 的活动算子，再按检查点重建训练组。训练组和 Rollout 独立注册，新训练组必须向原推理实例同步权重。TransferQueue 保留原实例，计数窗口按新训练组的逻辑 DP 宽度取样，TP 和 CP 组内共享相同的样本分配。
+
+## Actor 和 ActorFwd 共享一个版本
+
+- 两组使用同一个工件目录、计划、回执和版本，只有 Actor 的 rank 0 发布结果。调用点从 Actor 实例发现，ActorFwd 在计划阶段独立检查是否具有该方法。两组可以有不同的 rank 数。
+- 共卡和 Hybrid 的策略前向和训练共用模型，参考、教师和旧策略调用绕过候选。Fully Async 若使用 true on-policy，也只有一组执行者。
+- 首次执行只对照，真实训练仍消费原结果。下一次权重同步时合并两组证据。某一侧未命中、耗时超出上限或数值不符都会回退绑定。进程异常退出或通信超时需走作业恢复流程。启动或停服期间冻结更新，恢复后旧版本的计划失效。
+- 打包沿用实际数据迭代器。重计算仅训练侧执行。Hybrid 可选融合与优化器试验沿用 SFT 的步级度量，在合并后的训练批次上运行，拒绝时恢复原实现。已提交的训练步不会撤销。流式消费的 Fully Async 数据不能直接重放。
+
+## 注意力适配
+
+| 路径 | 选择的内部调用点                                                                                         | 保留的原逻辑                                                                                                                                                                  |
+| ---- | -------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| QSA  | `QSACoreAttention._id_sparse_forward`、`_flex_forward`、`_dense_masked_forward`、`QSAIndexer._pool_keys` | 上下文并行通信、选块布局和辅助损失。对照时复制选择元数据及其张量                                                                                                              |
+| GDN  | `GatedDeltaNet.gated_delta_rule`、`_compute_gates`、`_apply_gated_norm`                                  | 外围投影、布局交换与权重存储。带通信上下文的递归不参与 GRPO 影子调用                                                                                                          |
+| DSA  | `megatron.dsa.sparse_attention`、`DSAIndexer._project_indexer_weights`、`_apply_rope`                    | 路由和索引共享由外层维护。稀疏注意力入口是进程内的 Megatron 模块函数，候选的 `layer` 参数是该 Python 模块。对照时临时使用确定性归约，避免 BF16 重复索引梯度的累加顺序影响判定 |
+
+根据运行版本和模型实际类型公布调用点。某些模型会绕过通用路径，只有命中当前路径的候选才能通过验证。
+
+## SGLang 图切换
+
+切换共享路径前，Rollout 排空请求并清空缓存。各 TP rank 确认绑定后，引擎重新捕获 decode 图，并通过生成探测确认新图已回放。仅替换预填充阶段的 QSA 选块方法时可以保留原图。若重录失败，引擎恢复原绑定并重建原图。无法确认恢复时，相关引擎保持停流。
+
+GRPO 的对照限于无副作用、无集合通信的确定性本地算子。通信协议、状态布局或图捕获改变需要单独适配。新算子首次接入要单独验证参数梯度和多步行为。性能数据用于比较观察窗口，不保证端到端提速。
+
+## 内核发现和验证
+
+按模型实例枚举模块类，沿 Python 函数的全局引用和模块属性定位 Triton JIT、PyTorch 自定义算子和扩展函数。SGLang 还检查注意力后端及混合后端中的全注意力实现。发现阶段不执行属性描述符。首次实际调用后记录输入元数据并移除观测函数，预热之前已捕获的路径可能需要重录才能看到命中。
+
+只修改 Python 启动绑定，Triton 保留原 JIT 对象及网格语义。受信任候选通过源码摘要校验后加载。Triton 使用已有的参数类型预编译，CUDA 扩展按工件摘要和设备架构命名。dispatcher 所有的入口不允许原地改写。验证失败时回退绑定，不尝试卸载动态库。
+
+直接启动内核可能把结果写入参数。首次校验复制可隔离的输入，分别运行原始和候选实现，比较返回值、参数和可求导输出对输入的梯度。拒绝无法隔离的对象和不同张量之间的存储别名。首次 GRPO 对照仍以原计算参与训练，表决后才启用候选。训练自定义反向需要另外做整步梯度对照。捕获期间不在请求上运行双份 KV 写入。

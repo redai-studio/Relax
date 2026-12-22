@@ -5,8 +5,8 @@ import time
 from contextlib import contextmanager
 from typing import Any
 
-from relax.hot_tune.sft.nsys import NsysCapture
-from relax.hot_tune.sft.state import publish_json, request_file
+from relax.hot_tune.megatron.nsys import NsysCapture
+from relax.hot_tune.state import publish_json, request_file
 
 
 class SFTProfile:

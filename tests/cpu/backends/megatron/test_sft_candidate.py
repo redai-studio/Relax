@@ -9,9 +9,9 @@ import torch
 import torch.distributed as dist
 from fastapi import HTTPException
 
+from relax.hot_tune.megatron.control import MegatronControl
 from relax.hot_tune.megatron.session import MegatronUpdateSession
 from relax.hot_tune.sft.candidate import CandidateTarget, before_step
-from relax.hot_tune.sft.service import MegatronControl
 
 
 SOURCE = b"""

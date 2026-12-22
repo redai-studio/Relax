@@ -12,7 +12,7 @@ from typing import Any
 import ray
 
 from relax.distributed.ray.placement_group import allocate_train_group
-from relax.hot_tune.sft.state import control_directory
+from relax.hot_tune.megatron.state import control_directory
 from relax.utils.logging_utils import get_logger
 
 

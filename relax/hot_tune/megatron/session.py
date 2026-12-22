@@ -15,21 +15,18 @@ import torch.distributed as dist
 from relax.engine.sft.runtime import is_sft_mode, resident_sft_param_overlap_enabled
 from relax.hot_tune.operators import describe_methods, discover_methods, enabled
 from relax.hot_tune.protocol import PreparedUpdate, Target, UpdatePlan
-from relax.hot_tune.sft.state import (
-    RESIDENT_CP_TARGET,
-    RESIDENT_EP_TARGET,
-    JobUpdateState,
-    artifact_inbox,
-    control_directory,
-    publish_json,
-    read_json,
-    request_file,
-    topology_source,
-)
+from relax.hot_tune.state import JobUpdateState, publish_json, read_json, request_file
 from relax.hot_tune.trial import evaluate_trial, validate_trial
 from relax.utils.misc import load_function
 from relax.utils.timer import timer
 
+from .state import (
+    RESIDENT_CP_TARGET,
+    RESIDENT_EP_TARGET,
+    artifact_inbox,
+    control_directory,
+    topology_source,
+)
 from .trial_step import MeasuredStep, run_measured_step
 
 

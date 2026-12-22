@@ -11,10 +11,12 @@ from fastapi.responses import FileResponse
 from ray import serve
 
 from relax.hot_tune.control import ArtifactControl, UpdateControl, load_or_create_token, require_benchmark
+from relax.hot_tune.megatron.control import MegatronControl
+from relax.hot_tune.megatron.state import TOPOLOGY_TARGET, control_directory
 from relax.hot_tune.mode import HotTuneConfig
-from relax.hot_tune.sft.service import MegatronControl, SFTControl
-from relax.hot_tune.sft.state import TOPOLOGY_TARGET
+from relax.hot_tune.sft.service import SFTControl
 from relax.hot_tune.state import read_json
+from relax.hot_tune.trial import validate_trial
 
 
 app = FastAPI()
@@ -49,8 +51,12 @@ class HotTuneControl:
         elif settings.actor_directory:
             root = settings.actor_directory
             if (sites := read_json(root / "call-sites.json")) is not None:
-                control_type = SFTControl if "megatron.optimizer" in sites else MegatronControl
-                control = control_type(root, mode=mode, inbox=root / "artifacts")
+                control = MegatronControl(
+                    root,
+                    mode=mode,
+                    inbox=root / "artifacts",
+                    trial_validator=validate_trial if "megatron.optimizer" in sites else None,
+                )
                 self.updates["actor"] = control
                 self.updates["actor_fwd"] = control
 
@@ -189,7 +195,6 @@ class HotTuneControl:
 
 def deploy_hot_tune(config: Any, roles: list[str], recovery: Any) -> None:
     from relax.core.node_group_affinity import with_control_plane_affinity
-    from relax.hot_tune.sft.state import control_directory
 
     deployment = HotTuneControl.options(ray_actor_options=with_control_plane_affinity(config, {"num_cpus": 0}))
     serve.run(

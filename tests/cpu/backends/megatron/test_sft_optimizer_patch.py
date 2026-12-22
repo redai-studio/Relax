@@ -16,7 +16,7 @@ def optimizer_target(tmp_path, monkeypatch):
 
     from relax.hot_tune.megatron.operators.optimizer import RuntimeOptimizerPatch
     from relax.hot_tune.sft.service import SFTControl
-    from relax.hot_tune.sft.state import publish_json
+    from relax.hot_tune.state import publish_json
 
     # Isolate the CUDA-only chained backend; do not replace optimizer math or
     # the product's artifact loading, bindings, witness, or rollback machinery.

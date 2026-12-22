@@ -1,4 +1,10 @@
+# 默认试验 Rollout TP。正式训练时改为 runtime，只允许调整请求并发。
 hot_tune:
   mode: benchmark
   directory: update-control
   rollout: {}
+
+  # 仅 benchmark。要采集 GRPO Actor，按需开启以下配置，选择实际训练 rank。
+  # operator_roles: [actor]
+  # diagnostics: true
+  # nsys_ranks: [0]

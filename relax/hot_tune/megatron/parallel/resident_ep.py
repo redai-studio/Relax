@@ -153,7 +153,7 @@ class ResidentExpertParallel:
             initial_path = [None]
             self.snapshot_dir = None
             if dist.get_rank(get_gloo_group()) == 0:
-                from relax.hot_tune.sft.state import control_directory
+                from relax.hot_tune.megatron.state import control_directory
 
                 self.snapshot_dir = tempfile.TemporaryDirectory(prefix="relax-sft-ep-", dir=control_directory(args))
                 initial_path[0] = self.snapshot_dir.name

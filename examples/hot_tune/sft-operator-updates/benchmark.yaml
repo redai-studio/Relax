@@ -1,0 +1,29 @@
+# 只做性能试验。默认演示打包预算和分块交叉熵的热更新。
+hot_tune:
+  mode: benchmark
+  # operator_roles: [actor]  # 在固定布局下自动发现模块方法
+sft_updates:
+  directory: update-control
+  initial_packing:
+    max_tokens_per_gpu: 24576
+    packing_strategy: balanced
+  trusted_artifact_inbox: artifacts
+
+  # 按需启用固定布局的算子或诊断。仅加载可信代码。
+  # runtime_linear_ce: true
+  # runtime_linear_ce_levels: [3, 4]
+  # runtime_swiglu_levels: [3, 4]
+  # rollback_depth: 2
+  # megatron_fusions: true
+  # unfused_bda_baseline: true  # 配合 megatron_fusions 测 BDA
+  # runtime_optimizer: true
+  # capture_model_inputs: true
+  # runtime_profiling: true
+  # nsys_ranks: [0]  # 需同时开启 runtime_profiling
+  # resident_reset: {steps: 6}  # 从固定 HF 权重重放，丢弃当前进度
+
+  # 试布局时注释掉上面的 initial_packing、trusted_artifact_inbox 和固定布局选项。
+  # 下面三种示例分别启动，所需训练参数见 quickstart.md。
+  # parallel_topology: {timeout: 300}
+  # resident_context_parallel: true
+  # resident_expert_parallel: {gpu_reshard: true, cache_layouts: true}

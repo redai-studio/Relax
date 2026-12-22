@@ -430,7 +430,7 @@ def test_gdn_direct_exchange_and_selective_recompute(tmp_path, monkeypatch):
     import hashlib
 
     from relax.hot_tune.sft.service import SFTControl
-    from relax.hot_tune.sft.state import publish_json
+    from relax.hot_tune.state import publish_json
 
     source = (
         Path(__file__).resolve().parents[4]

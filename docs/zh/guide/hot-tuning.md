@@ -46,7 +46,7 @@
 
 提交切换后，Relax 等待权重同步，在这个示例中分批排空旧副本并替换。新副本拿到预期权重、完成一次生成探测、重新接入路由后，切换才算完成。从服务端受理请求到生成回执，切至 TP2（`applied`）用了 **170.8 秒**，回退至 TP1（`rolled_back`）用了 **123.8 秒**。两次计时都包括等待同步和恢复服务的开销。如果要判断哪种布局生成得更快，还需要在两种布局稳定后，分别对相似的请求负载计时。只调整请求并发上限时，无需替换副本。
 
-同步 Megatron colocate 作业还支持[在 Rollout 和 GenRM 之间调配副本](https://github.com/redai-studio/Relax/blob/main/examples/hot_tune/rollout-updates/colocate.md)。只调整副本数时，可以在采样期间预热新副本，随后在权重同步时接入。
+同步 Megatron colocate 作业还支持[在 Rollout 和 GenRM 之间调配副本](https://github.com/redai-studio/Relax/blob/main/examples/hot_tune/http-api.md#共卡模式下调整-rollout-和-genrm)。只调整副本数时，可以在采样期间预热新副本，随后在权重同步时接入。
 
 ## 热调优与角色重启 {#role-lifecycle}
 
@@ -118,6 +118,6 @@ sft_updates:
 
 ## 从哪里开始
 
-- [运行 SFT 交叉熵示例](https://github.com/redai-studio/Relax/tree/main/examples/hot_tune/sft-operator-updates)。先跑一次原生 → 候选 → 原生的对照。同目录的 `configuration.md` 给出其他调用点和布局的配置，`results.md` 列出计时窗口、吞吐和 MFU。
-- [运行 Rollout TP 切换示例](https://github.com/redai-studio/Relax/tree/main/examples/hot_tune/rollout-updates)。用一个训练终端和一个客户端终端完成 TP1 → TP2 → TP1，在回执中核对布局、版本和耗时。
+- [运行 SFT 交叉熵示例](https://github.com/redai-studio/Relax/blob/main/examples/hot_tune/quickstart.md#sft)。先跑一次原生 → 候选 → 原生的对照。其他算子和并行布局沿用同一份 YAML，按注释选择要启用的选项。
+- [运行 Rollout TP 切换示例](https://github.com/redai-studio/Relax/blob/main/examples/hot_tune/quickstart.md#grpo)。用一个训练终端和一个客户端终端完成 TP1 → TP2 → TP1，在回执中核对布局、版本和耗时。
 - [示例总览与 HTTP 接口手册](https://github.com/redai-studio/Relax/tree/main/examples/hot_tune)。要接入自己的客户端，可从目录里的 `http-api.md` 查鉴权、候选字段和回执状态。

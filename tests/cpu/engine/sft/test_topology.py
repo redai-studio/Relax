@@ -5,10 +5,11 @@ from pathlib import Path
 
 import pytest
 
+from relax.hot_tune.megatron.state import TOPOLOGY_TARGET
 from relax.hot_tune.sft.service import SFTControl
-from relax.hot_tune.sft.state import TOPOLOGY_TARGET, publish_json, read_json
 from relax.hot_tune.sft.topology_sampler import SFTTopologySampler
 from relax.hot_tune.sft.topology_switch import SFTTopologySwitch
+from relax.hot_tune.state import publish_json, read_json
 
 
 def test_sampler_partitions_the_same_global_batch_after_dp_switch() -> None:

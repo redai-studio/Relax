@@ -9,8 +9,8 @@ from pathlib import Path
 
 from relax.utils.logging_utils import get_logger
 
+from .megatron.state import control_directory
 from .rollout.targets import GDN_TARGET, ROUTER_TARGET
-from .sft.state import control_directory
 
 
 logger = get_logger(__name__)
@@ -118,7 +118,7 @@ def configure_hot_tune(config: Namespace) -> None:
     sft = control_directory(config)
     nsys_ranks = ()
     if "nsys_ranks" in options:
-        from .sft.nsys import validate_ranks
+        from .megatron.nsys import validate_ranks
 
         if sft or not diagnostics or getattr(config, "advantage_estimator", None) != "grpo":
             raise ValueError("hot_tune.nsys_ranks requires GRPO Actor diagnostics. Use sft_updates.nsys_ranks for SFT")
