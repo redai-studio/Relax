@@ -13379,17 +13379,18 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/dsa.py b/m
  import copy
  import functools
  import logging
-@@ -876,6 +877,9 @@
+@@ -876,6 +877,10 @@
      pool_token_base: torch.Tensor,
      sk: int,
      use_relu: bool,
 +    split_group: Optional[torch.distributed.ProcessGroup] = None,
 +    cu_seqlens_cpu: Optional[list[int]] = None,
 +    local_rows: bool = False,
++    fp8_indexer: bool = False,
  ) -> torch.Tensor:
      """Compute KPool scores and selection in query chunks.
 
-@@ -885,7 +889,12 @@
+@@ -885,7 +890,12 @@
      sq, batch, n_heads, _ = q.shape
      num_pools = k_pooled.size(0)
      budget = index_topk // pool_size
@@ -13403,11 +13404,17 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/dsa.py b/m
      if sq == 0 or budget == 0 or num_pools == 0:
          return pool_topk
 
-@@ -895,14 +904,32 @@
+@@ -895,16 +905,52 @@
      k_fp32 = k_pooled.float()
      pool_exists_mask = pool_exists.view(1, 1, -1) if pool_exists is not None else None
 
 -    for start in range(0, sq, chunk_size):
++    allow_dosa = False
++    if local_rows and fp8_indexer and use_relu and q.is_cuda and q.shape[1:] == (1, 32, 128):
++        from relax.utils.env import Envs
++
++        allow_dosa = Envs.RELAX_GLM53_DSA_SELECTOR_BACKEND == "dosa"
++
 +    pool_starts = [0]
 +    if split_group is not None and cu_seqlens_cpu is not None:
 +        for a, b in zip(cu_seqlens_cpu, cu_seqlens_cpu[1:]):
@@ -13420,25 +13427,53 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/dsa.py b/m
 +    for start in starts:
          end = min(start + chunk_size, sq)
 -        scores = torch.einsum('sbhd,tbd->sbht', q[start:end].float(), k_fp32)
+-        if use_relu:
+-            scores.relu_()
+-        scores.mul_(weights[start:end].unsqueeze(-1))
+-        score_chunk = scores.sum(dim=2).transpose(0, 1)
+-        del scores
 +        lo, hi = 0, num_pools
 +        if len(pool_starts) > 1:
 +            # A chunk cannot see earlier documents or complete pools beyond its last query.
 +            left = pool_starts[bisect.bisect_right(cu_seqlens_cpu, start) - 1]
 +            lo = left // 128 * 128
 +            hi = min(num_pools, math.ceil(end / (128 * pool_size)) * 128)
-+        scores = torch.einsum('sbhd,tbd->sbht', q[start:end].float(), k_fp32[lo:hi])
-         if use_relu:
-             scores.relu_()
-         scores.mul_(weights[start:end].unsqueeze(-1))
-         score_chunk = scores.sum(dim=2).transpose(0, 1)
-         del scores
++        # Only long packed chunks amortize the second top-k and FP32 refinement.
++        use_dosa = allow_dosa and varlen_starts is not None and select_k == 512 and 2048 <= hi - lo <= 8192
++        if use_dosa:
++            from relax.models.glm53_dosa import kpool_scores
+
+-        if varlen_starts is not None:
++            valid = dsa_masking.build_valid_mask_from_starts_ends(
++                varlen_starts[start:end], varlen_ends[start:end], key_positions[lo:hi]
++            )
++            if pool_exists_mask is not None:
++                valid.logical_and_(pool_exists_mask[0, :, lo:hi])
++            score_chunk = kpool_scores(q[start:end], k_fp32[lo:hi], weights[start:end], valid, select_k)
++        else:
++            scores = torch.einsum('sbhd,tbd->sbht', q[start:end].float(), k_fp32[lo:hi])
++            if use_relu:
++                scores.relu_()
++            scores.mul_(weights[start:end].unsqueeze(-1))
++            score_chunk = scores.sum(dim=2).transpose(0, 1)
++            del scores
 +        if lo or hi < num_pools:
 +            # Keep the original top-k width and column ordering, including ties.
 +            score_chunk = torch.nn.functional.pad(score_chunk, (lo, num_pools - hi), value=-float("inf"))
-
-         if varlen_starts is not None:
++
++        if not use_dosa and varlen_starts is not None:
              valid = dsa_masking.build_valid_mask_from_starts_ends(
-@@ -920,6 +947,16 @@
+                 varlen_starts[start:end], varlen_ends[start:end], key_positions
+             )
+@@ -913,13 +959,23 @@
+             mask_chunk = mask[start:end] if mask.ndim == 2 else mask[:, start:end]
+             pool_valid = _pool_validity_from_token_mask(mask_chunk, pool_token_base, pool_size, sk)
+             score_chunk.masked_fill_(~pool_valid, float('-inf'))
+-        if pool_exists_mask is not None:
++        if not use_dosa and pool_exists_mask is not None:
+             score_chunk.masked_fill_(~pool_exists_mask, float('-inf'))
+
+         topk_scores, topk_indices = score_chunk.topk(select_k, dim=-1)
          topk_indices.masked_fill_(topk_scores == float('-inf'), -1)
          pool_topk[:, start:end, :select_k] = topk_indices
 
@@ -13455,7 +13490,7 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/dsa.py b/m
      return pool_topk
 
 
-@@ -955,6 +992,9 @@
+@@ -955,6 +1011,9 @@
      fp8_indexer: bool = False,
      rotate_activation_enabled: bool = False,
      return_index_scores: bool = True,
@@ -13465,12 +13500,13 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/dsa.py b/m
  ):
      """Select complete causal pools and append each query's incomplete tail.
 
-@@ -1048,8 +1088,17 @@
+@@ -1048,8 +1107,18 @@
              pool_token_base=pool_token_base,
              sk=sk,
              use_relu=use_relu,
 +            split_group=split_group,
 +            local_rows=local_rows,
++            fp8_indexer=fp8_indexer,
 +            cu_seqlens_cpu=cu_seqlens_cpu,
          )
 
@@ -13483,7 +13519,7 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/dsa.py b/m
      # Expand [batch * queries, pools] to a fixed token budget.
      rows = pool_topk.shape[0] * pool_topk.shape[1]
      pool_flat = pool_topk.reshape(rows, -1)
-@@ -2686,6 +2735,7 @@
+@@ -2686,6 +2755,7 @@
          attention_bias: torch.Tensor = None,
          packed_seq_params: PackedSeqParams = None,
          up_v_weight: Optional[torch.Tensor] = None,
@@ -13491,7 +13527,7 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/dsa.py b/m
      ):
          """
          Forward pass for Sparse Attention.
-@@ -2725,7 +2775,8 @@
+@@ -2725,7 +2795,8 @@
              latent_v_channels > 0
              and expected_absorbed_dim > 0
              and key.size(2) == 1
@@ -13501,7 +13537,7 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/dsa.py b/m
          )
          if value is None and not absorbed_mla:
              raise RuntimeError(
-@@ -2741,6 +2792,10 @@
+@@ -2741,6 +2812,10 @@
              )
 
          sq, b, _, _ = query.size()
@@ -13512,7 +13548,7 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/dsa.py b/m
          local_sequence_rows = x.size(0)
 
          cp_group = getattr(self.pg_collection, "cp", None)
-@@ -3351,6 +3406,9 @@
+@@ -3351,6 +3426,9 @@
                          fp8_indexer=self.indexer.index_kpool_use_quantization,
                          rotate_activation_enabled=self.config.dsa_indexer_rotate_activation,
                          return_index_scores=False,
@@ -13522,7 +13558,7 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/dsa.py b/m
                      )
                      del _index_scores
                      self.indexer._kpool_gate_score = None
-@@ -3416,6 +3474,21 @@
+@@ -3416,6 +3494,21 @@
              varlen_ends=varlen_ends,
              key_positions=key_positions,
          )
