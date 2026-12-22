@@ -48,6 +48,8 @@ def main() -> None:
         }
         assert mapped == expected, f"Expected cuBLAS libraries {expected}, got {mapped}"
     import_module("sgl_kernel")
+    tent = import_module("tent")
+    assert hasattr(tent, "TransferEngine")
     expected_sglang = os.environ.get("RELAX_SGLANG_VERSION")
     if expected_sglang:
         sglang = import_module("sglang")

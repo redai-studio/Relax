@@ -13,7 +13,9 @@ import random
 import threading
 import time
 import uuid
+from collections.abc import Mapping, Sequence
 from typing import Any, Optional
+from urllib.parse import quote
 
 import ray
 import requests
@@ -25,7 +27,12 @@ from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH, GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_WEIGHTS
 
 from relax.backends.sglang.admin_auth import get_engine_admin_headers, get_engine_admin_key, prepare_rollout_admin_key
-from relax.backends.sglang.sglang_engine import RouterWorkerCleanup, SGLangEngine, remove_dead_router_worker
+from relax.backends.sglang.sglang_engine import (
+    RouterWorkerCleanup,
+    SGLangEngine,
+    remove_dead_router_worker,
+    router_worker_base_url,
+)
 from relax.core.node_group_affinity import (
     elastic_rollout_enabled,
     get_scale_out_node_group,
@@ -588,6 +595,11 @@ class EngineGroup:
                     # OPD per-position token_ids logprob patch: default off, enabled
                     # via env (affects the student engine too, like the teacher).
                     "RELAX_OPD_PER_POS_TOKEN_IDS": "0",
+                    # Forward elastic rollout weight-sync backend & TENT transport
+                    # selection from the driver/manager to worker actors on already-
+                    # running Ray clusters.
+                    "RELAX_SCALE_WEIGHT_SYNC_BACKEND": "auto",
+                    "RELAX_SCALE_TENT_TRANSPORT": "auto",
                     # Native image OPD preserves sampled response IDs through
                     # SGLang's processor; returned IDs are checked per request.
                     "SGLANG_MM_AVOID_RETOKENIZE": "true",
@@ -1149,7 +1161,25 @@ class RolloutManager(ReloadableMixin):
         # Elastic scale-in tracking
         self._scale_in_requests: dict[str, ScaleInRequest] = {}
         self._training_weight_updating: bool = False
-        self._scale_out_weight_updating: bool = False
+        self._active_scale_out_weight_syncs: int = 0
+        # Failed scale-out engines whose DCS unregistration could not be
+        # confirmed yet: key = (rank, actor_id), value = engine_group (or None).
+        # While non-empty, set_weight_updating(True) retries Coordinator DELETE
+        # and defers Actor DCS publication until every failed target is purged.
+        self._pending_failed_dcs_revocations: dict[tuple[int, str], Any] = {}
+        # Failed external scale-out engines whose Router removal could not be
+        # confirmed yet: key = (router_url, worker_url), value = metadata dict.
+        # Because external SGLangEngine.shutdown() does not terminate the remote
+        # server process, we immediately pause generation on the worker URL and
+        # block new rollout traffic / retries until Router confirms removal.
+        self._pending_failed_router_removals: dict[tuple[str, str], dict[str, Any]] = {}
+        # Set of engine actor_id hex strings that completed the most recent
+        # Actor -> Rollout DCS weight publication (or were cloned from a
+        # current seed under _weight_sync_lock). None before the first Actor
+        # publication is reported.
+        self._last_synced_actor_ids: set[str] | None = None
+        self._last_synced_weight_version: str | None = None
+        self._synced_recipients_confirmed: bool = False
         # Distributed mutex shared with the Actor process to ensure DCS weight
         # sync (update_weights_fully_async) and sglang remote instance weight sync
         # (_sync_weights_from_seed_engine) never run concurrently.
@@ -1201,9 +1231,19 @@ class RolloutManager(ReloadableMixin):
             return self._training_weight_updating
 
     @property
+    def _scale_out_weight_updating(self) -> bool:
+        with self._engine_lifecycle_lock:
+            return self._active_scale_out_weight_syncs > 0
+
+    @_scale_out_weight_updating.setter
+    def _scale_out_weight_updating(self, value: bool) -> None:
+        with self._engine_lifecycle_lock:
+            self._active_scale_out_weight_syncs = 1 if value else 0
+
+    @property
     def _is_weight_updating(self) -> bool:
         with self._engine_lifecycle_lock:
-            return self._training_weight_updating or self._scale_out_weight_updating
+            return self._training_weight_updating or self._active_scale_out_weight_syncs > 0
 
     def _try_ci_fault_injection(self):
         """Try to inject fault during generate (when health monitor is
@@ -1434,6 +1474,15 @@ class RolloutManager(ReloadableMixin):
             await task
             self._kv_onload_task = None
         with self._engine_lifecycle_lock:
+            pending_router = getattr(self, "_pending_failed_router_removals", None)
+            if pending_router:
+                reconcile_router = getattr(self, "_reconcile_pending_failed_router_removals", None)
+                if not callable(reconcile_router) or not reconcile_router():
+                    pending_urls = [url for _, url in pending_router.keys()]
+                    raise RuntimeError(
+                        f"Cannot dispatch rollout generation while failed external scale-out workers remain in Router: "
+                        f"{pending_urls}"
+                    )
             if getattr(self, "_lora_configuring", False) or getattr(self, "_lora_configuration_failed", False):
                 raise RuntimeError("LoRA configuration is incomplete")
             if getattr(self, "_lora_training_config", None) is not None and self._lora_runtime is None:
@@ -1829,9 +1878,22 @@ class RolloutManager(ReloadableMixin):
         from relax.engine.rollout.sglang_rollout import _encode_multimodal_inputs
 
         self.health_monitoring_resume()
+        with self._engine_lifecycle_lock:
+            self._reconcile_pending_failed_router_removals()
+            quarantined_worker_urls = {
+                router_worker_base_url(w_url)
+                for _, w_url in getattr(self, "_pending_failed_router_removals", {}).keys()
+            }
 
         router_base = f"http://{self.args.sglang_router_ip}:{self.args.sglang_router_port}"
         worker_urls = await get_router_worker_urls(router_base)
+        if quarantined_worker_urls:
+            worker_urls = [u for u in worker_urls if router_worker_base_url(u) not in quarantined_worker_urls]
+            if not worker_urls:
+                raise RuntimeError(
+                    f"No healthy non-quarantined Router workers available; pending failed external removals: "
+                    f"{sorted(quarantined_worker_urls)}"
+                )
         if not worker_urls:
             worker_urls = [router_base]
 
@@ -2047,12 +2109,25 @@ class RolloutManager(ReloadableMixin):
         )
 
     @ray.method(concurrency_group="recover_rollout_engines")
-    def register_recovered_engines(self, synced_actor_ids: list[str]) -> None:
+    def register_recovered_engines(
+        self,
+        synced_actor_ids: list[str],
+        weight_version: str | int | None = None,
+    ) -> None:
         """Publish only current recovered generations that completed weight
         sync."""
         synced = set(synced_actor_ids)
         with self._engine_lifecycle_lock:
-            if not self._training_weight_updating:
+            self._last_synced_actor_ids = set(synced)
+            self._last_synced_weight_version = (
+                str(weight_version)
+                if weight_version is not None
+                and not isinstance(weight_version, bool)
+                and str(weight_version) != "default"
+                else None
+            )
+            self._synced_recipients_confirmed = True
+            if not self._training_weight_updating or not synced:
                 return
             for srv in self.servers.values():
                 for group in srv.engine_groups:
@@ -2424,32 +2499,35 @@ class RolloutManager(ReloadableMixin):
             if not engine_urls:
                 raise ValueError("engine_urls is required for external mode")
 
-            # Normalize input URLs once so that "http://host:port" and "host:port"
-            # are treated identically when compared against existing/in-flight addrs.
             normalized_input = [self._normalize_engine_addr(u) for u in engine_urls]
-
-            # Idempotency: filter out URLs already in the system or in-flight
-            # (_collect_existing/in_flight already return normalized addrs)
-            existing_urls = self._collect_existing_engine_addrs(srv)
-            in_flight_urls = self._collect_in_flight_engine_addrs(model_name)
-            already_known = existing_urls | in_flight_urls
-
-            new_urls = [url for url in normalized_input if url not in already_known]
+            existing_urls: set[str] = set()
+            in_flight_urls: set[str] = set()
+            for m_name, m_srv in self.servers.items():
+                existing_urls |= self._collect_existing_engine_addrs(m_srv)
+                in_flight_urls |= self._collect_in_flight_engine_addrs(m_name)
+            new_urls = [url for url in normalized_input if url not in (existing_urls | in_flight_urls)]
             if not new_urls:
-                logger.info(
-                    f"[ScaleOut] Idempotent no-op for external: all {len(engine_urls)} URLs "
-                    f"are already active or in-flight (existing={len(existing_urls)}, "
-                    f"in_flight={len(in_flight_urls)})"
-                )
                 return {
                     "request_id": str(uuid.uuid4()),
                     "status": "NOOP",
-                    "message": (f"All {len(engine_urls)} URLs are already active or in-flight; no new engines to add"),
+                    "message": f"All {len(engine_urls)} URLs are already active or in-flight; no new engines to add",
                 }
 
-            if len(new_urls) < len(normalized_input):
-                filtered = set(normalized_input) - set(new_urls)
-                logger.info(f"[ScaleOut] Idempotency filtered {len(filtered)} URLs already known: {filtered}")
+            with self._engine_lifecycle_lock:
+                pending_router = getattr(self, "_pending_failed_router_removals", None) or {}
+                if pending_router:
+                    self._reconcile_pending_failed_router_removals()
+                    quarantined_norms = {
+                        self._normalize_engine_addr(w_url)
+                        for _, w_url in (getattr(self, "_pending_failed_router_removals", None) or {}).keys()
+                    }
+                    blocked_urls = [u for u in new_urls if u in quarantined_norms]
+                    if blocked_urls:
+                        return {
+                            "request_id": str(uuid.uuid4()),
+                            "status": "CONFLICT",
+                            "message": f"Quarantined stale Router worker removal still pending for: {blocked_urls}",
+                        }
 
             request = ScaleOutRequest(
                 request_id=str(uuid.uuid4()),
@@ -2929,6 +3007,8 @@ class RolloutManager(ReloadableMixin):
             return
 
         new_pairs: list[tuple[Any, ray.ObjectRef]] = []
+        engine_ranks: dict[Any, int] = {}
+        engine_worker_urls: dict[Any, str] = {}
         failed_engine_actors = []
         failure_reasons: list[ScaleOutFailure] = []
         try:
@@ -2948,6 +3028,32 @@ class RolloutManager(ReloadableMixin):
                     logger.warning(f"Invalid address for external engine {addr}: {e}")
                     continue
 
+                assigned_rank = total_engines + i
+                worker_url = f"http://{_wrap_ipv6(host)}:{port}"
+                normalized_worker_url = router_worker_base_url(worker_url)
+                with self._engine_lifecycle_lock:
+                    pending_router = getattr(self, "_pending_failed_router_removals", None) or {}
+                    has_stale_router = any(
+                        router_worker_base_url(w_url) == normalized_worker_url for _, w_url in pending_router.keys()
+                    )
+                    if has_stale_router:
+                        self._reconcile_pending_failed_router_removals()
+                        has_stale_router = any(
+                            router_worker_base_url(w_url) == normalized_worker_url
+                            for _, w_url in (getattr(self, "_pending_failed_router_removals", None) or {}).keys()
+                        )
+                if has_stale_router:
+                    request.failed_engines.append(f"engine_{i}")
+                    failure_reasons.append(
+                        ScaleOutFailure(
+                            ScaleOutFailureCategory.ROUTER_REGISTRATION_FAILED,
+                            f"quarantined stale router worker removal still pending for {normalized_worker_url}",
+                        )
+                    )
+                    logger.warning(
+                        f"Refusing to admit external engine {addr} while stale Router worker removal remains pending"
+                    )
+                    continue
                 # Create SGLangEngine actor (connecting mode).
                 # No GPU needed: this actor is an RPC proxy to the external engine;
                 # NCCL weight sync is orchestrated via HTTP to the remote SGLang process.
@@ -2957,11 +3063,13 @@ class RolloutManager(ReloadableMixin):
                 engine_args._fsdp_turbo_policy_engine = srv is self.server
                 engine = RolloutRayActor.options(num_cpus=0.2, **accelerator_kwargs).remote(
                     engine_args,
-                    rank=total_engines + i,
+                    rank=assigned_rank,
                     worker_type="regular",
                     base_gpu_id=0,
                     num_gpus_per_engine=self.args.rollout_num_gpus_per_engine,
                 )
+                engine_ranks[engine] = assigned_rank
+                engine_worker_urls[engine] = worker_url
 
                 # Initialize connection (skip router registration until weight sync)
                 per_engine_timeout = min(request.timeout_secs, 300)
@@ -3046,6 +3154,8 @@ class RolloutManager(ReloadableMixin):
                 router_ip=router_ip,
                 router_port=router_port,
                 log_prefix="[ScaleOut] External:",
+                engine_ranks=engine_ranks,
+                engine_worker_urls=engine_worker_urls,
             )
 
             if result.success:
@@ -3093,6 +3203,8 @@ class RolloutManager(ReloadableMixin):
         router_port: int | None = None,
         replica_idx: int | None = None,
         log_prefix: str = "[ScaleOut]",
+        engine_ranks: Mapping[Any, int] | None = None,
+        engine_worker_urls: Mapping[Any, str] | None = None,
     ) -> EngineFinalizeResult:
         """Finalize engine group registration: health check → weight sync →
         DCS.
@@ -3134,56 +3246,127 @@ class RolloutManager(ReloadableMixin):
         # to DCS. A failed scale-out engine must never enter the actor's normal
         # DCS topology, otherwise the next full weight update can fail and
         # escalate an isolated scale-out failure into a global restart.
+        # Hold _weight_sync_lock across weight sync, DCS registration, and
+        # Router admission so no Actor DCS update can slip in between clone
+        # completion and DCS/Router registration.
         request.update_status(ScaleOutStatus.WEIGHT_SYNCING)
         logger.info(f"{log_prefix} {replica_str}: starting weight sync from seed engine...")
         sync_timeout = max(30.0, request.timeout_secs - (time.time() - request.created_at))
         sync_reasons: list[ScaleOutFailure] = []
-        sync_ok = await self._sync_weights_from_seed_engine(
-            engines,
-            timeout=sync_timeout,
-            model_name=request.model_name,
-            run_precheck=(engine_group is not None and self.args.scale_weight_sync_precheck),
-            reason_sink=sync_reasons,
-        )
-        if not sync_ok:
-            logger.error(f"{log_prefix} {replica_str}: weight sync failed")
-            return EngineFinalizeResult(
-                False,
-                reason=(
-                    sync_reasons[-1] if sync_reasons else ScaleOutFailure(ScaleOutFailureCategory.WEIGHT_SYNC_FAILED)
-                ),
-            )
-        logger.info(f"{log_prefix} {replica_str}: weight sync completed")
+        live_engines = [engine for engine in engines if engine is not None]
+        lock_lease: dict[str, bool] = {"owner_acquired": False, "lock_acquired": False}
 
-        # Step 3: Register to DCS coordinator only after weight sync succeeds.
-        logger.info(f"{log_prefix} {replica_str}: registering {len(engines)} engines to DCS...")
-        try:
-            register_handles = [engine.register_dcs.remote() for engine in engines if engine is not None]
-            if register_handles:
-                remaining_dcs = max(10.0, request.timeout_secs - (time.time() - request.created_at))
-                await asyncio.wait_for(asyncio.gather(*register_handles), timeout=remaining_dcs)
-            logger.info(f"{log_prefix} {replica_str}: DCS registration completed")
-        except Exception as e:
-            logger.error(f"{log_prefix} {replica_str}: DCS registration failed: {e}")
-            return EngineFinalizeResult(
-                False, reason=ScaleOutFailure(ScaleOutFailureCategory.DCS_REGISTRATION_FAILED, str(e))
+        async def _rollback_admission(
+            category: ScaleOutFailureCategory,
+            exc: Exception,
+            *,
+            router_engines: Sequence[Any],
+            unconfirmed_suffix: str,
+        ) -> EngineFinalizeResult:
+            rollback_ok = await self._confirm_partial_admission_rollback(
+                dcs_engines=live_engines,
+                router_engines=router_engines,
+                engine_group=engine_group,
+                rank_offset=rank_offset,
+                engine_ranks=engine_ranks,
+                engine_worker_urls=engine_worker_urls,
+                router_ip=router_ip or getattr(srv, "router_ip", None),
+                router_port=router_port or getattr(srv, "router_port", None),
+                external_mode=(engine_init_pairs is not None or bool(request.engine_urls)),
             )
+            detail = str(exc) if rollback_ok else f"{exc} ({unconfirmed_suffix})"
+            return EngineFinalizeResult(False, reason=ScaleOutFailure(category, detail))
 
-        # Step 4: Register to router (AFTER weight sync and DCS registration)
-        logger.info(f"{log_prefix} {replica_str}: registering to router...")
         try:
-            register_router_handles = [engine.register_to_router.remote() for engine in engines if engine is not None]
-            if register_router_handles:
-                register_results = await asyncio.wait_for(asyncio.gather(*register_router_handles), timeout=30)
-                if not all(result is True for result in register_results):
-                    rejected_count = sum(result is not True for result in register_results)
-                    raise RuntimeError(f"Router rejected {rejected_count} engine(s)")
-            logger.info(f"{log_prefix} {replica_str}: router registration completed")
-        except Exception as e:
-            logger.error(f"{log_prefix} {replica_str}: router registration failed: {e}")
-            return EngineFinalizeResult(
-                False, reason=ScaleOutFailure(ScaleOutFailureCategory.ROUTER_REGISTRATION_FAILED, str(e))
+            sync_ok = await self._sync_weights_from_seed_engine(
+                engines,
+                timeout=sync_timeout,
+                model_name=request.model_name,
+                run_precheck=(engine_group is not None and self.args.scale_weight_sync_precheck),
+                reason_sink=sync_reasons,
+                lock_lease=lock_lease,
+                allow_tent=(engine_init_pairs is None and not request.engine_urls),
             )
+            if not sync_ok:
+                logger.error(f"{log_prefix} {replica_str}: weight sync failed")
+                return EngineFinalizeResult(
+                    False,
+                    reason=(
+                        sync_reasons[-1]
+                        if sync_reasons
+                        else ScaleOutFailure(ScaleOutFailureCategory.WEIGHT_SYNC_FAILED)
+                    ),
+                )
+            logger.info(f"{log_prefix} {replica_str}: weight sync completed")
+
+            # Step 3: Register to DCS coordinator only after weight sync succeeds.
+            logger.info(f"{log_prefix} {replica_str}: registering {len(engines)} engines to DCS...")
+            try:
+                register_handles = [engine.register_dcs.remote() for engine in live_engines]
+                if register_handles:
+                    remaining_dcs = max(10.0, request.timeout_secs - (time.time() - request.created_at))
+                    dcs_results = await asyncio.wait_for(
+                        asyncio.gather(*register_handles, return_exceptions=True),
+                        timeout=remaining_dcs,
+                    )
+                    dcs_errors = [
+                        res
+                        for res in dcs_results
+                        if isinstance(res, Exception)
+                        or res is False
+                        or (isinstance(res, dict) and res.get("success") is False)
+                    ]
+                    if dcs_errors:
+                        first_err = dcs_errors[0]
+                        if isinstance(first_err, Exception):
+                            raise first_err
+                        raise RuntimeError(f"DCS registration failed for {len(dcs_errors)} engine(s): {first_err}")
+                logger.info(f"{log_prefix} {replica_str}: DCS registration completed")
+            except Exception as e:
+                logger.error(f"{log_prefix} {replica_str}: DCS registration failed: {e}")
+                return await _rollback_admission(
+                    ScaleOutFailureCategory.DCS_REGISTRATION_FAILED,
+                    e,
+                    router_engines=(),
+                    unconfirmed_suffix="dcs unregistration unconfirmed",
+                )
+
+            # Step 4: Register to router (AFTER weight sync and DCS registration)
+            logger.info(f"{log_prefix} {replica_str}: registering to router...")
+            try:
+                register_router_handles = [engine.register_to_router.remote() for engine in live_engines]
+                if register_router_handles:
+                    register_results = await asyncio.wait_for(
+                        asyncio.gather(*register_router_handles, return_exceptions=True),
+                        timeout=30,
+                    )
+                    router_errors = [res for res in register_results if isinstance(res, Exception) or res is not True]
+                    if router_errors:
+                        first_router_err = next((r for r in router_errors if isinstance(r, Exception)), None)
+                        if first_router_err is not None:
+                            raise first_router_err
+                        rejected_count = sum(res is not True for res in register_results)
+                        raise RuntimeError(f"Router rejected {rejected_count} engine(s)")
+                logger.info(f"{log_prefix} {replica_str}: router registration completed")
+            except Exception as e:
+                logger.error(f"{log_prefix} {replica_str}: router registration failed: {e}")
+                return await _rollback_admission(
+                    ScaleOutFailureCategory.ROUTER_REGISTRATION_FAILED,
+                    e,
+                    router_engines=live_engines,
+                    unconfirmed_suffix="router/dcs unregistration unconfirmed",
+                )
+
+            admitted_ids = [aid for e in live_engines if (aid := self._engine_actor_id_hex(e)) is not None]
+            with self._engine_lifecycle_lock:
+                if getattr(self, "_last_synced_actor_ids", None) is not None and admitted_ids:
+                    self._last_synced_actor_ids.update(admitted_ids)
+            logger.info(
+                f"[ScaleOut][Timeline] event=admitted_in_lock "
+                f"actor_ids={admitted_ids} mono_ms={time.monotonic() * 1e3:.2f}"
+            )
+        finally:
+            await self._release_scale_out_weight_sync_lock(lock_lease)
 
         # Step 5: Create or use existing EngineGroup
         if engine_group is None:
@@ -3192,7 +3375,16 @@ class RolloutManager(ReloadableMixin):
                 pg=None,  # External mode doesn't need placement group
                 is_policy_engine=srv is self.server,
                 all_engines=engines,
-                engine_init_records={i: _EngineInitRecord(ref) for i, (_, ref) in enumerate(engine_init_pairs or [])},
+                engine_init_records={
+                    i: _EngineInitRecord(
+                        ref,
+                        router_url=engine_worker_urls.get(eng),
+                        router_cleanup=RouterWorkerCleanup(aid)
+                        if (aid := self._engine_actor_id_hex(eng)) is not None
+                        else None,
+                    )
+                    for i, (eng, ref) in enumerate(engine_init_pairs or [])
+                },
                 num_gpus_per_engine=self.args.rollout_num_gpus_per_engine,
                 num_new_engines=len(engines),
                 worker_type="regular",
@@ -3307,25 +3499,60 @@ class RolloutManager(ReloadableMixin):
                             continue
         return None
 
+    @staticmethod
+    def _engine_actor_id_hex(engine: Any) -> str | None:
+        hex_fn = getattr(getattr(engine, "_actor_id", None), "hex", None)
+        val = hex_fn() if callable(hex_fn) else None
+        return val if isinstance(val, str) else None
+
+    @staticmethod
+    def _parse_version_rank(version: str) -> int | None:
+        stripped = str(version).strip().lstrip("vV")
+        return int(stripped) if stripped.isdigit() else None
+
+    @classmethod
+    def _versions_match(cls, v1: str | int | None, v2: str | int | None) -> bool:
+        if v1 is None or v2 is None:
+            return False
+        r1, r2 = cls._parse_version_rank(str(v1)), cls._parse_version_rank(str(v2))
+        return (r1 == r2) if (r1 is not None and r2 is not None) else (str(v1).strip() == str(v2).strip())
+
     def _get_healthy_seed_engines(self, model_name: str = "default") -> list:
-        """Return a list of healthy seed engines, preferring initial (non-
-        scaled-out) engines."""
+        """Return healthy seed engines preferring initial engines and filtering
+        out replicas that missed the latest confirmed DCS weight update."""
         srv = self._get_server(model_name)
-        if srv is None:
+        if srv is None or getattr(self, "_synced_recipients_confirmed", True) is False:
             return []
-        initial_candidates = []
-        scaled_candidates = []
+        last_synced = getattr(self, "_last_synced_actor_ids", None)
+        last_synced_ver = getattr(self, "_last_synced_weight_version", None)
+        all_versioned: list[tuple[Any, str, bool]] = []
         for group in srv.engine_groups:
-            target = initial_candidates if not group.is_scaled_out else scaled_candidates
+            is_initial = not group.is_scaled_out
             for engine in group.engines:
                 if engine is not None:
                     try:
                         version = ray.get(engine.get_weight_version.remote(), timeout=5)
                         if version is not None and version != "default":
-                            target.append(engine)
+                            all_versioned.append((engine, str(version), is_initial))
                     except Exception:
                         continue
-        return initial_candidates + scaled_candidates
+        if not all_versioned:
+            return []
+        numeric_ranks = [r for _, v, _ in all_versioned if (r := self._parse_version_rank(v)) is not None]
+        max_rank = max(numeric_ranks) if numeric_ranks else None
+        candidates: list[tuple[Any, bool]] = []
+        for engine, version, is_initial in all_versioned:
+            rank_val = self._parse_version_rank(version)
+            if max_rank is not None and rank_val is not None and rank_val != max_rank:
+                continue
+            if last_synced is not None:
+                actor_hex = self._engine_actor_id_hex(engine)
+                if (last_synced_ver is not None and not self._versions_match(version, last_synced_ver)) or (
+                    actor_hex not in last_synced
+                ):
+                    continue
+            candidates.append((engine, is_initial))
+        return [e for e, init in candidates if init] + [e for e, init in candidates if not init]
 
     def _get_healthy_seed_engine(self, model_name: str = "default"):
         candidates = self._get_healthy_seed_engines(model_name)
@@ -3747,6 +3974,735 @@ class RolloutManager(ReloadableMixin):
             logger.warning(f"[ScaleOut][WeightSync] Seed validation failed: {e}")
             return None
 
+    def _release_scale_out_lifecycle_owner(self) -> None:
+        with self._engine_lifecycle_lock:
+            self._active_scale_out_weight_syncs = max(0, self._active_scale_out_weight_syncs - 1)
+
+    async def _release_scale_out_weight_sync_lock(self, lock_lease: dict[str, bool] | None = None) -> None:
+        """Release the per-call scale-out lifecycle owner and distributed
+        _weight_sync_lock held across weight sync and DCS/Router admission."""
+        if not lock_lease:
+            return
+        try:
+            if lock_lease.get("owner_acquired"):
+                lock_lease["owner_acquired"] = False
+                self._release_scale_out_lifecycle_owner()
+        finally:
+            if lock_lease.get("lock_acquired"):
+                lock_lease["lock_acquired"] = False
+                ray.get(self._weight_sync_lock.release.remote())
+                logger.info(f"[ScaleOut][Timeline] event=lock_released mono_ms={time.monotonic() * 1e3:.2f}")
+
+    @staticmethod
+    def _delete_dcs_node_http(coord_url: str, rank: int, actor_id: str) -> bool:
+        try:
+            response = requests.delete(
+                f"{coord_url}/unregister",
+                params={"role": "rollout", "rank": rank, "actor_id": actor_id},
+                timeout=3.0,
+            )
+            if response.status_code != 404 or response.json() != {"detail": "Node not found"}:
+                response.raise_for_status()
+            return True
+        except Exception as error:
+            logger.warning(
+                "Failed to unregister rollout rank %s (actor_id=%s) from DCS (%s)",
+                rank,
+                actor_id,
+                type(error).__name__,
+            )
+            return False
+
+    def _unregister_dcs_by_actor_id(
+        self,
+        engine: Any,
+        *,
+        engine_group: EngineGroup | None = None,
+        fallback_rank: int | None = None,
+    ) -> bool | None:
+        """Directly confirm DCS removal by ``(role='rollout', rank,
+        actor_id)``."""
+        actor_id = self._engine_actor_id_hex(engine)
+        if engine_group is not None and actor_id:
+            for slot, record in (getattr(engine_group, "engine_init_records", None) or {}).items():
+                if getattr(getattr(record, "router_cleanup", None), "actor_id", None) == actor_id and callable(
+                    getattr(engine_group, "unregister_elastic_dcs", None)
+                ):
+                    return bool(engine_group.unregister_elastic_dcs(slot, record))
+        coord_url = str(getattr(getattr(self, "args", None), "coordinator_url", "") or "").rstrip("/")
+        if not coord_url or not actor_id or fallback_rank is None:
+            return None
+        return self._delete_dcs_node_http(coord_url, fallback_rank, actor_id)
+
+    def _reconcile_pending_failed_dcs_revocations(self) -> bool:
+        """Retry direct DCS unregistration for quarantined scale-out
+        failures."""
+        pending = getattr(self, "_pending_failed_dcs_revocations", None)
+        if not pending:
+            return True
+        coord_url = str(getattr(getattr(self, "args", None), "coordinator_url", "") or "").rstrip("/")
+        for (rank, actor_id), engine_group in list(pending.items()):
+            confirmed = False
+            if engine_group is not None:
+                for slot, record in (getattr(engine_group, "engine_init_records", None) or {}).items():
+                    if getattr(getattr(record, "router_cleanup", None), "actor_id", None) == actor_id and callable(
+                        getattr(engine_group, "unregister_elastic_dcs", None)
+                    ):
+                        confirmed = bool(engine_group.unregister_elastic_dcs(slot, record))
+                        break
+            if not confirmed and coord_url and actor_id:
+                confirmed = self._delete_dcs_node_http(coord_url, rank, actor_id)
+            if confirmed:
+                pending.pop((rank, actor_id), None)
+        return not pending
+
+    def _pause_external_worker_direct(self, worker_url: str, timeout: float = 3.0) -> bool:
+        """Pause generation directly on a remote SGLang HTTP server."""
+        if not worker_url:
+            return False
+        base = worker_url.rstrip("/")
+        headers = get_engine_admin_headers(getattr(self, "args", None))
+        paused = False
+        try:
+            resp = requests.post(f"{base}/pause_generation", json={}, headers=headers, timeout=timeout)
+            resp.raise_for_status()
+            paused = True
+        except Exception as exc:
+            logger.warning("Direct /pause_generation to external worker %s failed (%s)", base, type(exc).__name__)
+        try:
+            requests.post(f"{base}/abort_request", json={"abort_all": True}, headers=headers, timeout=timeout)
+        except Exception:
+            pass
+        return paused
+
+    @staticmethod
+    def _direct_unregister_worker_from_router(
+        router_url: str,
+        worker_url: str,
+        *,
+        actor_id: str | None = None,
+        timeout: float = 5.0,
+    ) -> bool:
+        """Remove ``worker_url`` directly from Router and confirm absence in
+        ``GET /workers``."""
+        if not router_url or not worker_url:
+            return True
+        router_base = router_url.rstrip("/")
+        normalized_url = router_worker_base_url(worker_url)
+        deadline = time.monotonic() + max(1.0, timeout)
+
+        def _matches_target(w: Any) -> bool:
+            if not isinstance(w, dict) or router_worker_base_url(str(w.get("url", ""))) != normalized_url:
+                return False
+            meta = w.get("metadata")
+            owner_id = meta.get("relax_actor_id") if isinstance(meta, dict) else None
+            return not (actor_id and owner_id and owner_id != actor_id)
+
+        try:
+            list_resp = requests.get(f"{router_base}/workers", timeout=min(3.0, max(1.0, deadline - time.monotonic())))
+            list_resp.raise_for_status()
+            matching = [w for w in list_resp.json().get("workers", []) if _matches_target(w)]
+            if not matching:
+                return True
+            for worker in matching:
+                worker_id = worker.get("id")
+                if worker_id is None or str(worker_id) == "":
+                    return False
+                del_resp = requests.delete(
+                    f"{router_base}/workers/{quote(str(worker_id), safe='')}",
+                    timeout=min(3.0, max(1.0, deadline - time.monotonic())),
+                )
+                if del_resp.status_code != 404:
+                    del_resp.raise_for_status()
+            while True:
+                verify_resp = requests.get(
+                    f"{router_base}/workers",
+                    timeout=min(3.0, max(0.5, deadline - time.monotonic())),
+                )
+                verify_resp.raise_for_status()
+                if not any(_matches_target(w) for w in verify_resp.json().get("workers", [])):
+                    return True
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.2)
+        except Exception as exc:
+            logger.warning(
+                "Direct Router worker removal for %s at %s failed (%s)",
+                normalized_url,
+                router_base,
+                type(exc).__name__,
+            )
+            return False
+
+    @staticmethod
+    def _record_worker_url(record: Any) -> str | None:
+        val = getattr(record, "value", None)
+        if isinstance(val, dict) and isinstance(val.get("url"), str) and val["url"]:
+            return val["url"]
+        for attr in ("router_url", "worker_url"):
+            url = getattr(record, attr, None)
+            if isinstance(url, str) and url:
+                return url
+        return None
+
+    def _active_admitted_worker_owners(self) -> dict[str, set[str | None]]:
+        owners: dict[str, set[str | None]] = {}
+        for srv in (getattr(self, "servers", None) or {}).values():
+            for grp in getattr(srv, "engine_groups", ()):
+                for record in (getattr(grp, "engine_init_records", None) or {}).values():
+                    url = self._record_worker_url(record)
+                    if url:
+                        aid = getattr(getattr(record, "router_cleanup", None), "actor_id", None)
+                        owners.setdefault(router_worker_base_url(url), set()).add(aid)
+                for eng in getattr(grp, "all_engines", ()):
+                    if (
+                        eng is not None
+                        and isinstance((url_attr := getattr(eng, "worker_url", None)), str)
+                        and url_attr
+                    ):
+                        owners.setdefault(router_worker_base_url(url_attr), set()).add(self._engine_actor_id_hex(eng))
+            if callable(getattr(self, "_collect_existing_engine_addrs", None)):
+                for addr in self._collect_existing_engine_addrs(srv):
+                    owners.setdefault(router_worker_base_url(f"http://{addr}"), set()).add(None)
+        return owners
+
+    def _reconcile_pending_failed_router_removals(self) -> bool:
+        """Retry direct Router unregistration for quarantined external scale-
+        out workers without pausing or deleting any URL currently owned by an
+        active admitted replica."""
+        pending = getattr(self, "_pending_failed_router_removals", None)
+        if not pending:
+            return True
+        active_owners = self._active_admitted_worker_owners()
+        for (router_url, worker_url), meta in list(pending.items()):
+            actor_id = meta.get("actor_id") if isinstance(meta, dict) else None
+            norm_url = router_worker_base_url(worker_url)
+            live_owner_ids = active_owners.get(norm_url, set())
+            if live_owner_ids and (
+                actor_id is None
+                or any(oid is not None and oid != actor_id for oid in live_owner_ids)
+                or live_owner_ids == {None}
+            ):
+                pending.pop((router_url, worker_url), None)
+                continue
+            self._pause_external_worker_direct(worker_url, timeout=2.0)
+            if self._direct_unregister_worker_from_router(
+                router_url,
+                worker_url,
+                actor_id=actor_id,
+                timeout=3.0,
+            ):
+                pending.pop((router_url, worker_url), None)
+        return not pending
+
+    def _resolve_engine_worker_url(
+        self,
+        engine: Any,
+        *,
+        engine_group: EngineGroup | None = None,
+        engine_worker_urls: Mapping[Any, str] | None = None,
+    ) -> str | None:
+        if engine_worker_urls and engine in engine_worker_urls:
+            return engine_worker_urls[engine]
+        actor_id = self._engine_actor_id_hex(engine)
+        if engine_group is not None:
+            for record in (getattr(engine_group, "engine_init_records", None) or {}).values():
+                cleanup = getattr(record, "router_cleanup", None)
+                if actor_id and getattr(cleanup, "actor_id", None) == actor_id:
+                    url = self._record_worker_url(record)
+                    if url:
+                        return url
+        return None
+
+    async def _confirm_partial_admission_rollback(
+        self,
+        *,
+        dcs_engines: Sequence[Any],
+        router_engines: Sequence[Any],
+        engine_group: EngineGroup | None = None,
+        rank_offset: int = 0,
+        engine_ranks: Mapping[Any, int] | None = None,
+        engine_worker_urls: Mapping[Any, str] | None = None,
+        router_ip: str | None = None,
+        router_port: int | None = None,
+        external_mode: bool = False,
+    ) -> bool:
+        """Unregister partially admitted targets from Router and DCS inside
+        ``_weight_sync_lock`` and quarantine any unconfirmed revocations."""
+        is_external = bool(external_mode or getattr(getattr(self, "args", None), "rollout_external", False))
+        eff_router_ip = (
+            router_ip
+            or getattr(engine_group, "router_ip", None)
+            or getattr(getattr(self, "args", None), "sglang_router_ip", None)
+        )
+        eff_router_port = (
+            router_port
+            or getattr(engine_group, "router_port", None)
+            or getattr(getattr(self, "args", None), "sglang_router_port", None)
+        )
+        router_url = (
+            f"http://{_wrap_ipv6(eff_router_ip)}:{eff_router_port}" if eff_router_ip and eff_router_port else ""
+        )
+
+        if is_external:
+            for engine in dict.fromkeys(e for e in (*router_engines, *dcs_engines) if e is not None):
+                pause_remote = getattr(getattr(engine, "pause_generation", None), "remote", None)
+                paused_via_actor = False
+                if callable(pause_remote):
+                    try:
+                        pref = pause_remote()
+                        if hasattr(pref, "__await__"):
+                            await asyncio.wait_for(pref, timeout=5)
+                        paused_via_actor = True
+                    except Exception as exc:
+                        logger.warning(f"[ScaleOut] External rollback pause_generation RPC failed: {exc}")
+                w_url = self._resolve_engine_worker_url(
+                    engine, engine_group=engine_group, engine_worker_urls=engine_worker_urls
+                )
+                if not paused_via_actor and w_url:
+                    self._pause_external_worker_direct(w_url, timeout=3.0)
+
+        all_confirmed = True
+        for engine in router_engines:
+            w_url = self._resolve_engine_worker_url(
+                engine, engine_group=engine_group, engine_worker_urls=engine_worker_urls
+            )
+            actor_id = self._engine_actor_id_hex(engine)
+            unreg_router_remote = getattr(getattr(engine, "unregister_from_router", None), "remote", None)
+            confirmed = False
+            if callable(unreg_router_remote):
+                for _ in range(2):
+                    try:
+                        try:
+                            ref = unreg_router_remote(wait_for_removal=True)
+                        except TypeError:
+                            ref = unreg_router_remote()
+                        res = await asyncio.wait_for(ref, timeout=15) if hasattr(ref, "__await__") else ref
+                        if res is True or (isinstance(res, dict) and res.get("success") is True):
+                            confirmed = True
+                            break
+                    except Exception as exc:
+                        logger.warning(f"[ScaleOut] Router rollback unregister attempt failed: {exc}")
+            elif not w_url or not router_url:
+                continue
+
+            if not confirmed and router_url and w_url:
+                confirmed = self._direct_unregister_worker_from_router(
+                    router_url, w_url, actor_id=actor_id, timeout=5.0
+                )
+            if not confirmed:
+                logger.error("[ScaleOut] Could not confirm Router unregistration during partial admission rollback")
+                all_confirmed = False
+                if is_external and w_url:
+                    self._pause_external_worker_direct(w_url, timeout=3.0)
+                    if router_url:
+                        with self._engine_lifecycle_lock:
+                            pending_router = getattr(self, "_pending_failed_router_removals", None)
+                            if pending_router is None:
+                                pending_router = {}
+                                self._pending_failed_router_removals = pending_router
+                            pending_router[(router_url, router_worker_base_url(w_url))] = {"actor_id": actor_id}
+
+        nodes_per_engine = max(1, getattr(engine_group, "nodes_per_engine", 1))
+        base_rank = getattr(engine_group, "rank_offset", rank_offset) if engine_group is not None else rank_offset
+        group_all_engines = list(getattr(engine_group, "all_engines", None) or ()) if engine_group is not None else []
+        for idx, engine in enumerate(dcs_engines):
+            if engine_ranks and engine in engine_ranks:
+                fallback_rank = int(engine_ranks[engine])
+            elif group_all_engines and engine in group_all_engines:
+                fallback_rank = base_rank + group_all_engines.index(engine)
+            else:
+                fallback_rank = base_rank + idx * nodes_per_engine
+            actor_id = self._engine_actor_id_hex(engine)
+            unreg_dcs_remote = getattr(getattr(engine, "unregister_dcs", None), "remote", None)
+
+            engine_stopped_registering = not callable(unreg_dcs_remote)
+            engine_unreg_ok = False
+            if callable(unreg_dcs_remote):
+                try:
+                    ref = unreg_dcs_remote()
+                    res = await asyncio.wait_for(ref, timeout=10) if hasattr(ref, "__await__") else ref
+                    engine_stopped_registering = True
+                    engine_unreg_ok = res is True or (
+                        res is not False
+                        and res is not None
+                        and not (isinstance(res, dict) and res.get("success") is False)
+                    )
+                except Exception as exc:
+                    logger.warning(f"[ScaleOut] Engine-side unregister_dcs failed on rank {fallback_rank}: {exc}")
+                    shutdown_fn = getattr(getattr(engine, "shutdown", None), "remote", None)
+                    if callable(shutdown_fn):
+                        try:
+                            sref = shutdown_fn()
+                            if hasattr(sref, "__await__"):
+                                await asyncio.wait_for(sref, timeout=5)
+                            engine_stopped_registering = True
+                        except Exception:
+                            pass
+                    if not engine_stopped_registering:
+                        try:
+                            ray.kill(engine)
+                            engine_stopped_registering = True
+                        except Exception:
+                            pass
+
+            direct_ok = self._unregister_dcs_by_actor_id(
+                engine, engine_group=engine_group, fallback_rank=fallback_rank
+            )
+            confirmed = (
+                engine_stopped_registering
+                if direct_ok is True
+                else bool(direct_ok is None and (engine_unreg_ok or not callable(unreg_dcs_remote)))
+            )
+            if not confirmed and engine_stopped_registering and callable(unreg_dcs_remote):
+                try:
+                    ref = unreg_dcs_remote()
+                    res = await asyncio.wait_for(ref, timeout=5) if hasattr(ref, "__await__") else ref
+                    confirmed = (
+                        res is True
+                        or self._unregister_dcs_by_actor_id(
+                            engine, engine_group=engine_group, fallback_rank=fallback_rank
+                        )
+                        is True
+                    )
+                except Exception:
+                    pass
+
+            if not confirmed:
+                logger.error(
+                    f"[ScaleOut] Could not confirm DCS unregistration for rank={fallback_rank} actor_id={actor_id}"
+                )
+                all_confirmed = False
+                try:
+                    ray.kill(engine)
+                except Exception:
+                    pass
+                with self._engine_lifecycle_lock:
+                    pending = getattr(self, "_pending_failed_dcs_revocations", None)
+                    if pending is None:
+                        pending = {}
+                        self._pending_failed_dcs_revocations = pending
+                    pending[(fallback_rank, actor_id or f"unknown_rank_{fallback_rank}")] = engine_group
+        return all_confirmed
+
+    async def _wait_for_active_weight_publication(self, timeout: float) -> None:
+        """Wait for an overlapping training weight publication to finish before
+        evaluating seed candidates."""
+        if not getattr(self, "_training_weight_updating", False):
+            return
+        deadline = time.monotonic() + max(1.0, timeout)
+        logger.info("[ScaleOut][SeedSelect] Waiting for active DCS weight publication to finish...")
+        while getattr(self, "_training_weight_updating", False) and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+
+    async def _select_and_precheck_seed_candidates(
+        self,
+        candidates: list[Any],
+        new_engines: list[Any],
+        *,
+        run_precheck: bool,
+        tp_size: int,
+        timeout: float,
+        reason_sink: list[ScaleOutFailure] | None = None,
+        prior_prechecked_seed: Any = None,
+    ) -> list[Any] | None:
+        """Select seed candidate(s) and run Stage-1/Stage-2 NCCL precheck when
+        enabled, reusing ``prior_prechecked_seed`` if it remains in
+        ``candidates``."""
+        if not run_precheck:
+            return candidates
+        if prior_prechecked_seed is not None and prior_prechecked_seed in candidates:
+            return [prior_prechecked_seed]
+        selected_seed = None
+        selected_address = None
+        for candidate in candidates:
+            validated = await self._validate_seed_engine(candidate)
+            if validated is not None:
+                _, selected_address = validated
+                selected_seed = candidate
+                break
+        if selected_seed is None or selected_address is None:
+            logger.error("[ScaleOut][Precheck] No valid seed available")
+            if reason_sink is not None:
+                reason_sink.append(
+                    ScaleOutFailure(ScaleOutFailureCategory.NCCL_PRECHECK_FAIL, "no valid seed available")
+                )
+            return None
+        precheck_result = await self._run_scale_weight_sync_precheck(
+            selected_seed,
+            new_engines,
+            master_address=selected_address,
+            tp_size=tp_size,
+            timeout=timeout,
+        )
+        if not precheck_result.success:
+            logger.error("[ScaleOut][Precheck] Failed; real direct sync will not run")
+            if reason_sink is not None:
+                reason_sink.append(
+                    precheck_result.reason or ScaleOutFailure(ScaleOutFailureCategory.NCCL_PRECHECK_FAIL)
+                )
+            return None
+        return [selected_seed]
+
+    async def _invoke_tent_control(
+        self,
+        engine: Any,
+        per_rank_commands: list[dict[str, Any]],
+        *,
+        flush_cache: bool = False,
+        weight_version: str | None = None,
+        timeout: float = 60.0,
+    ) -> dict[str, Any] | None:
+        """Invoke ``engine.tent_seed_sync_control.remote`` if supported and
+        awaitable, failing closed on in-flight timeouts or lost receipts."""
+        ctrl = getattr(engine, "tent_seed_sync_control", None)
+        remote_fn = getattr(ctrl, "remote", None)
+        if not callable(remote_fn):
+            return None
+        ref = remote_fn(
+            per_rank_commands,
+            flush_cache=flush_cache,
+            weight_version=weight_version,
+            timeout=timeout,
+        )
+        if not hasattr(ref, "__await__"):
+            return None
+        op = per_rank_commands[0].get("op") if per_rank_commands else ""
+        try:
+            res = await asyncio.wait_for(ref, timeout=timeout + 10.0)
+        except Exception as exc:
+            if op in ("transfer_push", "finalize_target", "refresh_post_load") or (
+                isinstance(exc, asyncio.TimeoutError) and op != "prepare_target"
+            ):
+                raise _WeightSyncTimeoutError(
+                    f"[ScaleOut][TENT] TENT control RPC timed out or failed during {op}: {exc}"
+                ) from exc
+            logger.warning(f"[ScaleOut][TENT] Control RPC failed ({op}): {exc}")
+            if op == "prepare_target":
+                return {
+                    "success": False,
+                    "phase": "in_flight_uncertain",
+                    "all_terminated_confirmed": False,
+                    "receipt_lost": True,
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "ranks": [],
+                }
+            return None
+        return res if isinstance(res, dict) else None
+
+    async def _retire_target_tent(self, new_engine: Any, tp_size: int, timeout: float = 30.0) -> bool:
+        """Best-effort retirement of target TENT memory regions; returns True
+        only on confirmed deregistration."""
+        try:
+            res = await self._invoke_tent_control(
+                new_engine,
+                [{"op": "retire_target"} for _ in range(tp_size)],
+                timeout=min(timeout, 30.0),
+            )
+            return bool(res and res.get("success") is True and res.get("all_terminated_confirmed", True))
+        except Exception as exc:
+            logger.warning(f"[ScaleOut][TENT] Failed to retire target TENT state: {exc}")
+            return False
+
+    async def _sync_single_engine_weights_tent(
+        self,
+        seed_engine: Any,
+        new_engine: Any,
+        engine_index: int,
+        total_engines: int,
+        master_address: str,
+        seed_weight_version: str,
+        tp_size: int,
+        timeout: float,
+        prepared_target_reply: dict[str, Any] | None,
+    ) -> tuple[str, str]:
+        """Attempt TENT one-sided weight clone from ``seed_engine`` to
+        ``new_engine``, returning
+        ``("tent_succeeded"|"fallback_nccl"|"layout_mismatch", detail)``."""
+        from relax.backends.sglang.tent_seed_sync import TentSeedSyncPhase
+
+        if prepared_target_reply is None or not prepared_target_reply.get("success"):
+            return "fallback_nccl", "target_tent_prep_unavailable"
+
+        async def _retire_or_raise(context: str) -> None:
+            if not await self._retire_target_tent(new_engine, tp_size, timeout):
+                raise _WeightSyncTimeoutError(
+                    f"[ScaleOut][TENT] Could not confirm target MR retirement after {context} "
+                    f"on engine {engine_index + 1}"
+                )
+
+        target_ranks = prepared_target_reply.get("ranks") or []
+        if len(target_ranks) != tp_size:
+            await _retire_or_raise("target tp_size mismatch")
+            return "layout_mismatch", f"target tp_size={len(target_ranks)} != expected {tp_size}"
+
+        transport_mode = str(getattr(Envs, "RELAX_SCALE_TENT_TRANSPORT", "auto") or "auto")
+        seed_export = await self._invoke_tent_control(
+            seed_engine,
+            [
+                {"op": "export_seed", "hostname": master_address, "transport_mode": transport_mode}
+                for _ in range(tp_size)
+            ],
+            timeout=min(timeout, 60.0),
+        )
+        if seed_export is None or not seed_export.get("success"):
+            await _retire_or_raise("seed export failure")
+            seed_err = str((seed_export or {}).get("error", "unavailable"))
+            if "Dynamic EPLB" in seed_err:
+                return "layout_mismatch", seed_err
+            return "fallback_nccl", f"seed_tent_export_failed:{seed_err}"
+
+        seed_ranks = seed_export.get("ranks") or []
+        if len(seed_ranks) != tp_size:
+            await _retire_or_raise("seed tp_size mismatch")
+            return "layout_mismatch", f"seed tp_size={len(seed_ranks)} != expected {tp_size}"
+
+        for r in range(tp_size):
+            s_digest = seed_ranks[r].get("layout_digest")
+            t_digest = target_ranks[r].get("layout_digest")
+            if not s_digest or s_digest != t_digest:
+                await _retire_or_raise("layout_digest mismatch")
+                return (
+                    "layout_mismatch",
+                    f"layout_digest mismatch on tp_rank={r} (seed={s_digest!r} != target={t_digest!r})",
+                )
+
+        t_clone0 = time.monotonic()
+        xfer_timeout_s = float(min(timeout, 300.0))
+        push_cmds = [
+            {
+                "op": "transfer_push",
+                "hostname": master_address,
+                "transport_mode": transport_mode,
+                "peer_rank_info": target_ranks[r],
+                "timeout_s": xfer_timeout_s,
+            }
+            for r in range(tp_size)
+        ]
+        push_reply = await self._invoke_tent_control(seed_engine, push_cmds, timeout=xfer_timeout_s)
+        if push_reply is None:
+            raise _WeightSyncTimeoutError(
+                f"[ScaleOut][TENT] Missing termination receipt for transfer_push on engine {engine_index + 1}"
+            )
+
+        if not push_reply.get("success"):
+            phase = push_reply.get("phase", TentSeedSyncPhase.IN_FLIGHT_UNCERTAIN)
+            terminated = bool(push_reply.get("all_terminated_confirmed", False))
+            err_msg = str(push_reply.get("error") or "TENT transfer failed")
+            failed_ranks = push_reply.get("failed_ranks") or []
+            if phase == TentSeedSyncPhase.LAYOUT_MISMATCH:
+                await _retire_or_raise("transfer layout mismatch")
+                return "layout_mismatch", err_msg
+            if not terminated or phase == TentSeedSyncPhase.IN_FLIGHT_UNCERTAIN:
+                raise _WeightSyncTimeoutError(
+                    f"[ScaleOut][TENT] In-flight transfer state uncertain on engine {engine_index + 1} "
+                    f"(failed_ranks={failed_ranks}): {err_msg}"
+                )
+            await _retire_or_raise(f"partial write (failed_ranks={failed_ranks})")
+            logger.warning(
+                f"[ScaleOut][TENT] Partial/pre-write failure on engine {engine_index + 1}/{total_engines} "
+                f"(phase={phase}, failed_ranks={failed_ranks}) confirmed terminated; falling back to in-place NCCL"
+            )
+            return "fallback_nccl", err_msg
+
+        fin_reply = await self._invoke_tent_control(
+            new_engine,
+            [{"op": "finalize_target"} for _ in range(tp_size)],
+            flush_cache=True,
+            weight_version=str(seed_weight_version),
+            timeout=min(timeout, 60.0),
+        )
+        fin_ranks = (fin_reply or {}).get("ranks") or []
+        if fin_reply is None or not fin_reply.get("success") or (fin_ranks and len(fin_ranks) != tp_size):
+            raise _WeightSyncTimeoutError(
+                f"[ScaleOut][TENT] Target finalization failed on engine {engine_index + 1}: "
+                f"{(fin_reply or {}).get('error', 'missing or incomplete per-rank finalization receipt')}"
+            )
+
+        # Target MRs are now deregistered. Retry the read-only version check
+        # once on timeout; if still unconfirmed, fail closed without letting a
+        # second seed push to the retired addresses.
+        post_target_ver = None
+        post_seed_ver = None
+        last_ver_err: Exception | None = None
+        for _ in range(2):
+            try:
+                post_target_ver = await asyncio.wait_for(new_engine.get_weight_version.remote(), timeout=10.0)
+                post_seed_ver = await asyncio.wait_for(seed_engine.get_weight_version.remote(), timeout=10.0)
+                last_ver_err = None
+                break
+            except Exception as exc:
+                last_ver_err = exc
+        if last_ver_err is not None:
+            raise _WeightSyncTimeoutError(
+                f"[ScaleOut][TENT] Could not confirm post-clone weight version on engine {engine_index + 1} "
+                f"after target finalization: {last_ver_err}"
+            ) from last_ver_err
+        if str(post_target_ver) != str(seed_weight_version) or str(post_seed_ver) != str(seed_weight_version):
+            raise _WeightSyncTimeoutError(
+                f"[ScaleOut][TENT] Post-clone version mismatch on engine {engine_index + 1}: "
+                f"expected={seed_weight_version}, seed={post_seed_ver}, target={post_target_ver}"
+            )
+        elapsed_ms = (time.monotonic() - t_clone0) * 1e3
+        logger.info(
+            f"[ScaleOut][Timeline] event=clone_done backend=tent engine={engine_index + 1}/{total_engines} "
+            f"actor={self._engine_actor_id_hex(new_engine)} weight_version={seed_weight_version} "
+            f"clone_ms={elapsed_ms:.2f} mono_ms={time.monotonic() * 1e3:.2f}"
+        )
+        return "tent_succeeded", ""
+
+    async def _sync_target_from_seed(
+        self,
+        *,
+        seed_engine: Any,
+        new_engine: Any,
+        engine_index: int,
+        total_engines: int,
+        master_address: str,
+        seed_weight_version: str,
+        tp_size: int,
+        timeout: float,
+        prepared_tent_targets: dict[int, dict[str, Any]],
+    ) -> tuple[bool, str, bool, str]:
+        """Install ``seed_weight_version`` from ``seed_engine`` onto
+        ``new_engine`` via TENT or in-place NCCL fallback."""
+        if engine_index in prepared_tent_targets:
+            prep_reply = prepared_tent_targets.get(engine_index)
+            tent_status, tent_detail = await self._sync_single_engine_weights_tent(
+                seed_engine=seed_engine,
+                new_engine=new_engine,
+                engine_index=engine_index,
+                total_engines=total_engines,
+                master_address=master_address,
+                seed_weight_version=seed_weight_version,
+                tp_size=tp_size,
+                timeout=timeout,
+                prepared_target_reply=prep_reply,
+            )
+            # In all terminal TENT outcomes (success, layout mismatch, or
+            # confirmed-retired fallback to NCCL), the prepared target MRs have
+            # been retired and must never be reused by another seed.
+            prepared_tent_targets.pop(engine_index, None)
+            if tent_status == "tent_succeeded":
+                return True, "tent", False, ""
+            if tent_status == "layout_mismatch":
+                logger.error(
+                    f"[ScaleOut][TENT] Layout mismatch on engine {engine_index + 1}: {tent_detail}; "
+                    "not falling back to NCCL"
+                )
+                return False, "tent", False, tent_detail
+
+        nccl_ok = await self._sync_single_engine_weights(
+            seed_engine=seed_engine,
+            new_engine=new_engine,
+            engine_index=engine_index,
+            total_engines=total_engines,
+            master_address=master_address,
+            tp_size=tp_size,
+            timeout=timeout,
+        )
+        return nccl_ok, "nccl", not nccl_ok, ""
+
     async def _sync_weights_from_seed_engine(
         self,
         new_engines: list,
@@ -3754,6 +4710,8 @@ class RolloutManager(ReloadableMixin):
         model_name: str = "default",
         run_precheck: bool = False,
         reason_sink: list[ScaleOutFailure] | None = None,
+        lock_lease: dict[str, bool] | None = None,
+        allow_tent: bool = True,
     ) -> bool:
         if not new_engines:
             logger.info("[ScaleOut][WeightSync] No new engines to sync")
@@ -3763,17 +4721,38 @@ class RolloutManager(ReloadableMixin):
             if reason_sink is not None:
                 reason_sink.append(failure)
 
-        logger.info(f"[ScaleOut][WeightSync] Starting weight sync for {len(new_engines)} engines")
+        logger.info(
+            f"[ScaleOut][Timeline] event=weight_sync_start engines={len(new_engines)} "
+            f"mono_ms={time.monotonic() * 1e3:.2f}"
+        )
 
+        await self._wait_for_active_weight_publication(timeout)
         seed_candidates = self._get_healthy_seed_engines(model_name)
         if not seed_candidates:
             logger.warning("[ScaleOut][WeightSync] No healthy seed engines found, weight sync failed")
             _record(ScaleOutFailure(ScaleOutFailureCategory.WEIGHT_SYNC_FAILED, "no healthy seed engine"))
             return False
 
+        pp_size = max(self.args.sglang_pp_size, 1)
+        rollout_gpus_per_engine = max(self.args.rollout_num_gpus_per_engine, 1)
+        tp_size = max(rollout_gpus_per_engine // pp_size, 1)
+
         sync_succeeded = False
         scale_out_owner_acquired = False
         weight_sync_lock_acquired = False
+        prepared_tent_targets: dict[int, dict[str, Any]] = {}
+        tent_synced_indices: set[int] = set()
+        nccl_synced_versions: dict[int, str] = {}
+
+        async def _engine_hostname(eng: Any) -> str:
+            from urllib.parse import urlparse
+
+            try:
+                url = await asyncio.wait_for(eng.get_url.remote(), timeout=5.0)
+                return (urlparse(url).hostname if url else None) or "127.0.0.1"
+            except Exception:
+                return "127.0.0.1"
+
         try:
             # Claim the lifecycle owner before taking the distributed lock.
             # Otherwise scale-out can hold that lock while waiting for a
@@ -3788,7 +4767,7 @@ class RolloutManager(ReloadableMixin):
                         for group in srv.engine_groups
                     )
                     if not has_draining_elastic_group:
-                        self._scale_out_weight_updating = True
+                        self._active_scale_out_weight_syncs += 1
                         scale_out_owner_acquired = True
                         break
                 if time.monotonic() >= owner_deadline:
@@ -3801,15 +4780,9 @@ class RolloutManager(ReloadableMixin):
                     return False
                 await asyncio.sleep(0.5)
 
-            # Prevent Actor-side DCS weight sync from overlapping with this
-            # remote instance sync. Both use the seed engine's NCCL stack.
-            while not weight_sync_lock_acquired:
-                weight_sync_lock_acquired = await asyncio.to_thread(ray.get, self._weight_sync_lock.acquire.remote())
-                if not weight_sync_lock_acquired:
-                    await asyncio.sleep(0.5)
-
-            # Pause generation on all new engines before weight sync
-            # This ensures no pending requests during flush_cache
+            # Pause generation on all new engines before taking _weight_sync_lock
+            # so out-of-lock precheck / TENT MR preparation never contends with
+            # Actor weight publication.
             logger.info("[ScaleOut][WeightSync] Pausing generation on new engines...")
             pause_refs = []
             for engine in new_engines:
@@ -3833,46 +4806,183 @@ class RolloutManager(ReloadableMixin):
                     _record(ScaleOutFailure(ScaleOutFailureCategory.WEIGHT_SYNC_FAILED, f"pause error: {e}"))
                     return False
 
-            pp_size = max(self.args.sglang_pp_size, 1)
-            rollout_gpus_per_engine = max(self.args.rollout_num_gpus_per_engine, 1)
-            tp_size = max(rollout_gpus_per_engine // pp_size, 1)
+            # Out-of-lock TENT target preparation (memory_snapshot segment registration).
+            from relax.backends.sglang.tent_seed_sync import resolve_scale_weight_sync_backend
 
-            if run_precheck:
-                precheck_seed = None
-                precheck_address = None
-                for candidate in seed_candidates:
-                    validated = await self._validate_seed_engine(candidate)
-                    if validated is not None:
-                        _, precheck_address = validated
-                        precheck_seed = candidate
-                        break
-                if precheck_seed is None or precheck_address is None:
-                    logger.error("[ScaleOut][Precheck] No valid seed available")
-                    _record(ScaleOutFailure(ScaleOutFailureCategory.NCCL_PRECHECK_FAIL, "no valid seed available"))
-                    return False
-                precheck_result = await self._run_scale_weight_sync_precheck(
-                    precheck_seed,
+            existing_admitted_engines = {
+                eng
+                for srv in (getattr(self, "servers", None) or {}).values()
+                for grp in getattr(srv, "engine_groups", ())
+                for eng in getattr(grp, "all_engines", ())
+                if eng is not None
+            }
+            is_new_admission = allow_tent and not any(
+                engine in existing_admitted_engines for engine in new_engines if engine is not None
+            )
+            scale_backend = (
+                resolve_scale_weight_sync_backend(getattr(self, "args", None)) if is_new_admission else "nccl"
+            )
+            transport_mode = str(getattr(Envs, "RELAX_SCALE_TENT_TRANSPORT", "auto") or "auto")
+            if scale_backend in ("auto", "tent"):
+                for idx, engine in enumerate(new_engines):
+                    if engine is None:
+                        continue
+                    target_host = await _engine_hostname(engine)
+                    prep_reply = await self._invoke_tent_control(
+                        engine,
+                        [
+                            {"op": "prepare_target", "hostname": target_host, "transport_mode": transport_mode}
+                            for _ in range(tp_size)
+                        ],
+                        timeout=min(timeout, 60.0),
+                    )
+                    if prep_reply is not None:
+                        if prep_reply.get("success") is True:
+                            prepared_tent_targets[idx] = prep_reply
+                        elif not prep_reply.get("loader_unavailable", False):
+                            prep_err = str(prep_reply.get("error") or "")
+                            if "Dynamic EPLB" in prep_err:
+                                await self._retire_target_tent(engine, tp_size, timeout)
+                                _record(
+                                    ScaleOutFailure(
+                                        ScaleOutFailureCategory.WEIGHT_SYNC_FAILED,
+                                        prep_err,
+                                    )
+                                )
+                                return False
+                            if not await self._retire_target_tent(engine, tp_size, timeout):
+                                logger.error(
+                                    f"[ScaleOut][TENT] Could not confirm target MR retirement after failed "
+                                    f"prepare_target on engine {idx + 1}"
+                                )
+                                _record(
+                                    ScaleOutFailure(
+                                        ScaleOutFailureCategory.WEIGHT_SYNC_FAILED,
+                                        "could not retire partially prepared target TENT state",
+                                    )
+                                )
+                                return False
+                if prepared_tent_targets and seed_candidates:
+                    warm_seed = seed_candidates[0]
+                    seed_host = await _engine_hostname(warm_seed)
+                    per_rank_peer_sids: list[list[str]] = [[] for _ in range(tp_size)]
+                    for prep in prepared_tent_targets.values():
+                        t_ranks = prep.get("ranks") or []
+                        if len(t_ranks) == tp_size:
+                            for r in range(tp_size):
+                                sid = t_ranks[r].get("session_id")
+                                if sid:
+                                    per_rank_peer_sids[r].append(sid)
+                    await self._invoke_tent_control(
+                        warm_seed,
+                        [
+                            {
+                                "op": "export_seed",
+                                "hostname": seed_host,
+                                "transport_mode": transport_mode,
+                                "warmup_peer_session_ids": per_rank_peer_sids[r],
+                            }
+                            for r in range(tp_size)
+                        ],
+                        timeout=min(timeout, 60.0),
+                    )
+                if prepared_tent_targets:
+                    logger.info(
+                        f"[ScaleOut][Timeline] event=tent_prep_done prepared={len(prepared_tent_targets)} "
+                        f"mono_ms={time.monotonic() * 1e3:.2f}"
+                    )
+
+            # When TENT targets are prepared, run Stage-1 + Stage-2 NCCL precheck
+            # before taking _weight_sync_lock so the probe subprocess does not
+            # block Actor weight publication.
+            out_of_lock_prechecked_seed = None
+            if run_precheck and prepared_tent_targets:
+                prechecked = await self._select_and_precheck_seed_candidates(
+                    seed_candidates,
                     new_engines,
-                    master_address=precheck_address,
+                    run_precheck=True,
                     tp_size=tp_size,
                     timeout=timeout,
+                    reason_sink=reason_sink,
                 )
-                if not precheck_result.success:
-                    logger.error("[ScaleOut][Precheck] Failed; real direct sync will not run")
-                    _record(precheck_result.reason or ScaleOutFailure(ScaleOutFailureCategory.NCCL_PRECHECK_FAIL))
+                if not prechecked:
                     return False
-                # The real sync must use the exact seed whose node and runtime
-                # were admitted by precheck.
-                seed_candidates = [precheck_seed]
+                seed_candidates = prechecked
+                out_of_lock_prechecked_seed = prechecked[0]
+
+            # Prevent Actor-side DCS weight sync from overlapping with this
+            # remote instance sync. If an Actor DCS publication has already set
+            # _training_weight_updating=True before reaching _weight_sync_lock,
+            # release _weight_sync_lock immediately, wait for the publication to
+            # finish, and re-acquire so Actor and scale-out never deadlock.
+            logger.info(f"[ScaleOut][Timeline] event=lock_wait_start mono_ms={time.monotonic() * 1e3:.2f}")
+            lock_deadline = time.monotonic() + max(1.0, timeout)
+            while True:
+                while not weight_sync_lock_acquired:
+                    weight_sync_lock_acquired = await asyncio.to_thread(
+                        ray.get, self._weight_sync_lock.acquire.remote()
+                    )
+                    if not weight_sync_lock_acquired:
+                        if time.monotonic() >= lock_deadline:
+                            _record(
+                                ScaleOutFailure(
+                                    ScaleOutFailureCategory.WEIGHT_SYNC_FAILED,
+                                    "timed out acquiring weight sync lock",
+                                )
+                            )
+                            return False
+                        await asyncio.sleep(0.5)
+                if not getattr(self, "_training_weight_updating", False):
+                    break
+                logger.info(
+                    "[ScaleOut][SeedSelect] Releasing weight sync lock to let active DCS weight publication finish..."
+                )
+                weight_sync_lock_acquired = False
+                await asyncio.to_thread(ray.get, self._weight_sync_lock.release.remote())
+                remaining_wait = max(0.0, lock_deadline - time.monotonic())
+                if remaining_wait <= 0.0:
+                    _record(
+                        ScaleOutFailure(
+                            ScaleOutFailureCategory.WEIGHT_SYNC_FAILED,
+                            "timed out waiting for active weight publication",
+                        )
+                    )
+                    return False
+                await self._wait_for_active_weight_publication(remaining_wait)
+                if getattr(self, "_training_weight_updating", False):
+                    _record(
+                        ScaleOutFailure(
+                            ScaleOutFailureCategory.WEIGHT_SYNC_FAILED,
+                            "timed out waiting for active weight publication",
+                        )
+                    )
+                    return False
+            logger.info(f"[ScaleOut][Timeline] event=lock_acquired mono_ms={time.monotonic() * 1e3:.2f}")
+
+            in_lock_candidates = self._get_healthy_seed_engines(model_name)
+            if not in_lock_candidates:
+                logger.error("[ScaleOut][WeightSync] No healthy seed engines available inside weight sync lock")
+                _record(ScaleOutFailure(ScaleOutFailureCategory.WEIGHT_SYNC_FAILED, "no healthy seed engine in lock"))
+                return False
+            checked_candidates = await self._select_and_precheck_seed_candidates(
+                in_lock_candidates,
+                new_engines,
+                run_precheck=run_precheck,
+                tp_size=tp_size,
+                timeout=timeout,
+                reason_sink=reason_sink,
+                prior_prechecked_seed=out_of_lock_prechecked_seed,
+            )
+            if not checked_candidates:
+                return False
+            seed_candidates = checked_candidates
 
             start_time = time.time()
             pending_engines = [(i, e) for i, e in enumerate(new_engines) if e is not None]
             synced_indices: set[int] = set()
+            layout_mismatch_details: dict[int, str] = {}
             total_live = len(pending_engines)
 
-            # Iterate over seed candidates with fallback: if the current seed
-            # fails (crash, network issue), retry remaining engines with the
-            # next candidate.
             for seed_idx, seed_engine in enumerate(seed_candidates):
                 if not pending_engines:
                     break
@@ -3891,22 +5001,37 @@ class RolloutManager(ReloadableMixin):
                     f"(version={seed_weight_version}) for {len(pending_engines)} engine(s)"
                 )
 
-                # Parallel sync with concurrency limit
                 max_concurrent = getattr(self.args, "scale_out_max_concurrent_weight_syncs", 4)
                 semaphore = asyncio.Semaphore(max_concurrent)
                 remaining = max(30.0, timeout - (time.time() - start_time))
 
-                async def _sync_one(idx, engine, _seed=seed_engine, _addr=master_address, _rem=remaining):
+                async def _sync_one(
+                    idx,
+                    engine,
+                    _seed=seed_engine,
+                    _addr=master_address,
+                    _ver=str(seed_weight_version),
+                    _rem=remaining,
+                ):
                     async with semaphore:
-                        return await self._sync_single_engine_weights(
+                        ok, backend_used, can_retry, detail = await self._sync_target_from_seed(
                             seed_engine=_seed,
                             new_engine=engine,
                             engine_index=idx,
                             total_engines=len(new_engines),
                             master_address=_addr,
+                            seed_weight_version=_ver,
                             tp_size=tp_size,
                             timeout=_rem,
+                            prepared_tent_targets=prepared_tent_targets,
                         )
+                        if ok and backend_used == "tent":
+                            tent_synced_indices.add(idx)
+                        elif ok and backend_used == "nccl":
+                            nccl_synced_versions[idx] = _ver
+                        elif not ok and not can_retry:
+                            layout_mismatch_details[idx] = detail
+                        return ok
 
                 try:
                     results = await asyncio.wait_for(
@@ -3933,10 +5058,17 @@ class RolloutManager(ReloadableMixin):
                 next_pending = []
                 for (i, e), result in zip(pending_engines, results):
                     if isinstance(result, Exception) or not result:
-                        next_pending.append((i, e))
+                        if i not in layout_mismatch_details:
+                            next_pending.append((i, e))
                     else:
                         synced_indices.add(i)
                 pending_engines = next_pending
+
+                if layout_mismatch_details:
+                    first_detail = next((d for d in layout_mismatch_details.values() if d), "")
+                    msg = f"layout_mismatch: {first_detail}" if first_detail else "layout_mismatch"
+                    _record(ScaleOutFailure(ScaleOutFailureCategory.WEIGHT_SYNC_FAILED, msg))
+                    break
 
                 if pending_engines:
                     logger.info(
@@ -3953,50 +5085,176 @@ class RolloutManager(ReloadableMixin):
                 )
                 return False
 
-            logger.info("[ScaleOut][WeightSync] Flushing cache on new engines")
-            flush_refs = []
-            for engine in new_engines:
-                if engine is not None:
-                    flush_refs.append(engine.flush_cache.remote())
-            if flush_refs:
-                try:
-                    await asyncio.wait_for(asyncio.gather(*flush_refs, return_exceptions=True), timeout=30)
-                except Exception:
-                    logger.warning("[ScaleOut][WeightSync] Some flush_cache calls timed out")
-
-            logger.info(f"[ScaleOut][WeightSync] Weight sync completed: {success_count}/{total_live} engines synced")
-            sync_succeeded = success_count == total_live
-            if not sync_succeeded:
+            if success_count != total_live:
                 _record(
                     ScaleOutFailure(
                         ScaleOutFailureCategory.WEIGHT_SYNC_FAILED, f"only {success_count}/{total_live} engines synced"
                     )
                 )
-            return sync_succeeded
+                return False
+
+            # Refresh post-load derived inference weights (e.g. MLA w_kc/w_vc),
+            # shared draft heads, CUDA graphs, KV cache flush, and weight_version
+            # commit on all NCCL-cloned targets via a single collective RPC when
+            # tent_seed_sync_loader is installed, falling back to separate
+            # flush_cache + update_weight_version RPCs only when unavailable.
+            nccl_refresh_targets = [
+                (idx, engine)
+                for idx, engine in enumerate(new_engines)
+                if engine is not None and idx not in tent_synced_indices
+            ]
+            fallback_flush_targets: list[tuple[int, Any]] = []
+            if nccl_refresh_targets:
+                refresh_cmds = [{"op": "refresh_post_load"} for _ in range(tp_size)]
+                refresh_results = await asyncio.gather(
+                    *[
+                        self._invoke_tent_control(
+                            engine,
+                            refresh_cmds,
+                            flush_cache=True,
+                            weight_version=nccl_synced_versions.get(idx),
+                            timeout=30.0,
+                        )
+                        for idx, engine in nccl_refresh_targets
+                    ],
+                    return_exceptions=True,
+                )
+                for (idx, engine), res in zip(nccl_refresh_targets, refresh_results):
+                    if isinstance(res, Exception):
+                        logger.warning(f"[ScaleOut][WeightSync] Post-load refresh raised on engine {idx}: {res}")
+                        _record(
+                            ScaleOutFailure(
+                                ScaleOutFailureCategory.WEIGHT_SYNC_FAILED,
+                                f"post_load_weights refresh failed: {res}",
+                            )
+                        )
+                        return False
+                    if isinstance(res, dict) and res.get("success") is True:
+                        continue
+                    if isinstance(res, dict) and res.get("success") is False and not res.get("loader_unavailable"):
+                        err = res.get("error") or "post_load_weights refresh failed"
+                        logger.warning(f"[ScaleOut][WeightSync] Post-load refresh failed on engine {idx}: {err}")
+                        _record(ScaleOutFailure(ScaleOutFailureCategory.WEIGHT_SYNC_FAILED, str(err)))
+                        return False
+                    fallback_flush_targets.append((idx, engine))
+
+            if fallback_flush_targets:
+                logger.info("[ScaleOut][WeightSync] Flushing cache on new engines")
+                try:
+                    flush_results = await asyncio.wait_for(
+                        asyncio.gather(
+                            *[engine.flush_cache.remote() for _, engine in fallback_flush_targets],
+                            return_exceptions=True,
+                        ),
+                        timeout=30,
+                    )
+                    flush_errors = [
+                        res
+                        for res in flush_results
+                        if isinstance(res, Exception)
+                        or res is False
+                        or (isinstance(res, dict) and res.get("success") is False)
+                    ]
+                    if flush_errors:
+                        logger.warning(
+                            f"[ScaleOut][WeightSync] Failed to flush cache on {len(flush_errors)} engine(s)"
+                        )
+                        _record(
+                            ScaleOutFailure(
+                                ScaleOutFailureCategory.WEIGHT_SYNC_FAILED,
+                                "failed to flush cache on new engines",
+                            )
+                        )
+                        return False
+                except Exception as e:
+                    logger.warning(f"[ScaleOut][WeightSync] Flush cache failed on new engines: {e}")
+                    _record(ScaleOutFailure(ScaleOutFailureCategory.WEIGHT_SYNC_FAILED, f"flush_cache error: {e}"))
+                    return False
+
+                for idx, engine in fallback_flush_targets:
+                    target_ver = nccl_synced_versions.get(idx)
+                    upd_remote = getattr(getattr(engine, "update_weight_version", None), "remote", None)
+                    if not target_ver or not callable(upd_remote):
+                        continue
+                    try:
+                        ver_ref = upd_remote(target_ver)
+                        if hasattr(ver_ref, "__await__"):
+                            ver_res = await asyncio.wait_for(ver_ref, timeout=30.0)
+                            if ver_res is False or (isinstance(ver_res, dict) and ver_res.get("success") is False):
+                                err = (
+                                    ver_res.get("message") or ver_res.get("error") or "update_weight_version failed"
+                                    if isinstance(ver_res, dict)
+                                    else "update_weight_version returned False"
+                                )
+                                raise RuntimeError(str(err))
+                    except Exception as e:
+                        logger.warning(f"[ScaleOut][WeightSync] Failed to commit weight_version on engine {idx}: {e}")
+                        _record(
+                            ScaleOutFailure(
+                                ScaleOutFailureCategory.WEIGHT_SYNC_FAILED,
+                                f"update_weight_version error: {e}",
+                            )
+                        )
+                        return False
+
+            logger.info(f"[ScaleOut][WeightSync] Weight sync completed: {success_count}/{total_live} engines synced")
+
+            # Resume generation inside _weight_sync_lock; when called from
+            # _finalize_engines (hold_lock_on_success=True), keep the lock held
+            # so _finalize_engines completes DCS and Router admission before release.
+            logger.info("[ScaleOut][WeightSync] Resuming generation on new engines...")
+            resume_refs = [engine.continue_generation.remote() for engine in new_engines if engine is not None]
+            if resume_refs:
+                try:
+                    resume_results = await asyncio.wait_for(
+                        asyncio.gather(*resume_refs, return_exceptions=True),
+                        timeout=30,
+                    )
+                    resume_errors = [
+                        res
+                        for res in resume_results
+                        if isinstance(res, Exception)
+                        or res is False
+                        or (isinstance(res, dict) and res.get("success") is False)
+                    ]
+                    if resume_errors:
+                        logger.warning(f"[ScaleOut][WeightSync] Failed to resume {len(resume_errors)} new engine(s)")
+                        _record(
+                            ScaleOutFailure(
+                                ScaleOutFailureCategory.WEIGHT_SYNC_FAILED,
+                                "could not resume new engines",
+                            )
+                        )
+                        return False
+                except Exception as e:
+                    logger.warning(f"[ScaleOut][WeightSync] Failed to resume new engines: {e}")
+                    _record(ScaleOutFailure(ScaleOutFailureCategory.WEIGHT_SYNC_FAILED, f"resume error: {e}"))
+                    return False
+            sync_succeeded = True
+
+            if lock_lease is not None:
+                lock_lease["owner_acquired"] = scale_out_owner_acquired
+                lock_lease["lock_acquired"] = weight_sync_lock_acquired
+                scale_out_owner_acquired = False
+                weight_sync_lock_acquired = False
+
+            return True
 
         finally:
-            # Failed engines remain paused until the caller rolls them back, so
-            # they cannot serve requests or participate in normal DCS updates.
-            if sync_succeeded:
-                logger.info("[ScaleOut][WeightSync] Resuming generation on new engines...")
-                resume_refs = []
-                for engine in new_engines:
-                    if engine is not None:
-                        resume_refs.append(engine.continue_generation.remote())
-                if resume_refs:
-                    try:
-                        await asyncio.wait_for(asyncio.gather(*resume_refs, return_exceptions=True), timeout=30)
-                    except Exception as e:
-                        logger.warning(f"[ScaleOut][WeightSync] Some continue_generation calls failed: {e}")
-            else:
-                logger.warning("[ScaleOut][WeightSync] Keeping failed new engines paused for rollback")
-            if scale_out_owner_acquired:
-                with self._engine_lifecycle_lock:
-                    self._scale_out_weight_updating = False
-            if weight_sync_lock_acquired:
-                # This is the SAME lock every training weight update acquires;
-                # retaining it would spin the next training update forever.
-                ray.get(self._weight_sync_lock.release.remote())
+            try:
+                for idx in list(prepared_tent_targets):
+                    if idx not in tent_synced_indices and idx < len(new_engines) and new_engines[idx] is not None:
+                        try:
+                            await self._retire_target_tent(new_engines[idx], tp_size, timeout=10.0)
+                        except Exception:
+                            pass
+                if not sync_succeeded:
+                    logger.warning("[ScaleOut][WeightSync] Keeping failed new engines paused for rollback")
+            finally:
+                if scale_out_owner_acquired:
+                    self._release_scale_out_lifecycle_owner()
+                if weight_sync_lock_acquired:
+                    await self._release_scale_out_weight_sync_lock({"lock_acquired": True})
 
     async def _health_check_engines(self, engines: list, timeout: float = 60.0) -> bool:
         """Check health of engines.
@@ -4024,21 +5282,20 @@ class RolloutManager(ReloadableMixin):
             logger.warning(f"[HealthCheck] Health check failed with exception: {e}")
             return False
 
-    async def _rollback_engines(self, engines_or_group) -> None:
+    async def _rollback_engines(self, engines_or_group, *, external_mode: bool = False) -> None:
         """Rollback failed engines.
 
         Steps:
         1. Unregister from DCS coordinator
-        2. Graceful shutdown (unregisters from router + kills sglang process)
-        3. Force-kill Ray actor only if shutdown fails
-
-        Args:
-            engines_or_group: List of engines or EngineGroup
+        2. In external mode, pause generation before dropping the proxy actor
+        3. Graceful shutdown (unregisters from router + kills sglang process)
+        4. Force-kill Ray actor if shutdown fails or in external mode
         """
         if isinstance(engines_or_group, EngineGroup):
             engines = engines_or_group.all_engines
         else:
             engines = engines_or_group
+        is_external = bool(external_mode or getattr(getattr(self, "args", None), "rollout_external", False))
 
         for engine in engines:
             if engine is None:
@@ -4048,6 +5305,15 @@ class RolloutManager(ReloadableMixin):
                 await asyncio.wait_for(engine.unregister_dcs.remote(), timeout=10)
             except Exception as e:
                 logger.warning(f"Failed to unregister DCS for engine during rollback: {e}")
+            if is_external:
+                pause_remote = getattr(getattr(engine, "pause_generation", None), "remote", None)
+                if callable(pause_remote):
+                    try:
+                        pref = pause_remote()
+                        if hasattr(pref, "__await__"):
+                            await asyncio.wait_for(pref, timeout=5)
+                    except Exception as e:
+                        logger.warning(f"Failed to pause external engine during rollback: {e}")
             shutdown_ok = False
             try:
                 # Graceful shutdown (unregisters from router + kills sglang process)
@@ -4055,9 +5321,9 @@ class RolloutManager(ReloadableMixin):
                 shutdown_ok = True
             except Exception as e:
                 logger.warning(f"Failed to shutdown engine during rollback: {e}")
-            # Force-kill Ray actor only as a last resort (if shutdown failed or
-            # we need to ensure the actor is fully cleaned up).
-            if not shutdown_ok:
+            # Force-kill Ray actor if shutdown failed, or in external mode where
+            # SGLangEngine.shutdown() leaves the proxy Ray actor alive.
+            if not shutdown_ok or is_external:
                 try:
                     ray.kill(engine)
                 except Exception as e:
@@ -4343,22 +5609,44 @@ class RolloutManager(ReloadableMixin):
 
         return result
 
+    def _reconcile_quarantined_topology(self) -> bool:
+        dcs_clean = self._reconcile_pending_failed_dcs_revocations()
+        router_clean = self._reconcile_pending_failed_router_removals()
+        if not dcs_clean:
+            logger.warning(
+                "Quarantined scale-out DCS registrations remain unconfirmed: "
+                f"{list(getattr(self, '_pending_failed_dcs_revocations', {}).keys())}"
+            )
+        if not router_clean:
+            logger.warning(
+                "Quarantined external scale-out Router workers remain unconfirmed: "
+                f"{list(getattr(self, '_pending_failed_router_removals', {}).keys())}"
+            )
+        return dcs_clean and router_clean
+
+    @ray.method(concurrency_group="scale_in")
+    def confirm_dcs_topology_clean(self) -> bool:
+        """Re-verify inside ``_weight_sync_lock`` that no quarantined failed
+        scale-out DCS registrations or external Router workers remain."""
+        with self._engine_lifecycle_lock:
+            return self._reconcile_quarantined_topology()
+
     @ray.method(concurrency_group="scale_in")
     def set_weight_updating(self, is_updating: bool) -> bool:
-        """Acquire or release the fully-async topology lease.
-
-        A DRAINING group owns the scale-in fence, so a new update must retry.
-        An update admitted first may finish; scale-in waits for this owner to
-        release instead of mutating the live NCCL topology underneath it.
-        """
+        """Acquire or release the fully-async topology lease."""
         with self._engine_lifecycle_lock:
-            if is_updating and any(
-                group.is_scaled_out and group.lifecycle_status is EngineGroupLifecycle.DRAINING
-                for srv in self.servers.values()
-                for group in srv.engine_groups
-            ):
-                return False
+            if is_updating:
+                if not self._reconcile_quarantined_topology():
+                    return False
+                if any(
+                    group.is_scaled_out and group.lifecycle_status is EngineGroupLifecycle.DRAINING
+                    for srv in self.servers.values()
+                    for group in srv.engine_groups
+                ):
+                    return False
             self._training_weight_updating = is_updating
+            if is_updating:
+                self._synced_recipients_confirmed = False
             return True
 
     @ray.method(concurrency_group="scale_in")
@@ -4421,6 +5709,7 @@ class RolloutManager(ReloadableMixin):
                 timeout=timeout,
                 model_name=model_name,
                 reason_sink=sync_reasons,
+                allow_tent=False,
             )
 
             if success:

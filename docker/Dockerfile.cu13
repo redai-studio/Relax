@@ -9,6 +9,7 @@ ARG SGLANG_COMMIT=168f85b3a1d85935da845cef2dd7fdd777329db1
 ARG TRAIN_IMAGE=train
 ARG HYBRID_EP_COMMIT=eb9cee7de5a24193bf09500668d3a619d3d3f3fb
 ARG DEEP_EP_V2_COMMIT=099d5f2bad488b9c534ea785062b12f2e91d1d41
+ARG MOONCAKE_COMMIT=df4fa10146799029ee4bbc30a12eb7dac7e82afb
 # GPU_ARCH: hopper (H20/H800, SM90) or blackwell (SM100/SM103, AWS EFA).
 ARG GPU_ARCH=blackwell
 FROM ${BASE_IMAGE} as base
@@ -249,6 +250,23 @@ RUN cd /sgl-workspace/sglang && \
     test "$(git rev-parse HEAD)" = "$SGLANG_COMMIT" && \
     python /tmp/build_sglang_tree_core.py build /sgl-workspace/sglang /opt/relax-tree-core
 
+# Build top-level Mooncake-TENT (USE_TENT=ON) from pinned community source.
+FROM ${TRAIN_IMAGE} as mooncake_tent_builder
+ARG MOONCAKE_COMMIT
+RUN DEBIAN_FRONTEND=noninteractive apt-get update && apt-get install -y --no-install-recommends \
+        build-essential ca-certificates cmake curl git patchelf pkg-config \
+        libasio-dev libcli11-dev libcurl4-openssl-dev libgflags-dev \
+        libgoogle-glog-dev libhiredis-dev libibverbs-dev libjsoncpp-dev \
+        libnuma-dev liburing-dev libxxhash-dev libyaml-cpp-dev libzstd-dev && \
+    rm -rf /var/lib/apt/lists/*
+RUN --mount=type=bind,source=docker/scripts/build_mooncake_tent.py,target=/tmp/build_mooncake_tent.py \
+    git clone https://github.com/kvcache-ai/Mooncake.git /tmp/Mooncake && \
+    cd /tmp/Mooncake && git checkout --detach "$MOONCAKE_COMMIT" && \
+    test "$(git rev-parse HEAD)" = "$MOONCAKE_COMMIT" && \
+    git submodule update --init --recursive && \
+    env -u LD_PRELOAD CUDA_VISIBLE_DEVICES="" python /tmp/build_mooncake_tent.py /opt/tent-wheels --source-dir /tmp/Mooncake && \
+    cd / && rm -rf /tmp/Mooncake
+
 FROM ${TRAIN_IMAGE} as relax_build
 
 WORKDIR /root
@@ -322,7 +340,10 @@ RUN --mount=type=bind,source=docker/patch/fla/0.5.2.patch,target=/tmp/fla.patch 
 RUN curl -fL --retry 5 --retry-all-errors --connect-timeout 20 --max-time 180 \
     -o apptainer_1.4.1_amd64.deb https://github.com/apptainer/apptainer/releases/download/v1.4.1/apptainer_1.4.1_amd64.deb \
     && apt-get update \
-    && apt-get install -y --no-install-recommends jq ./apptainer_1.4.1_amd64.deb \
+    && apt-get install -y --no-install-recommends \
+        jq libcurl4t64 libgflags2.2 libgoogle-glog0v6t64 libhiredis1.1.0 \
+        libibverbs1 libjsoncpp25 libnuma1 liburing2 libyaml-cpp0.8 \
+        ./apptainer_1.4.1_amd64.deb \
     && rm apptainer_1.4.1_amd64.deb \
     && rm -rf /var/lib/apt/lists/*
 
@@ -342,7 +363,8 @@ RUN --mount=type=bind,source=docker/patch/sglang/v1.0.0.patch,target=/tmp/sglang
     cd /root && python /tmp/build_sglang_tree_core.py install /tmp/relax-tree-core
 
 # Install runtime requirements and the router without retaining temporary inputs.
-RUN --mount=type=bind,source=requirements.txt,target=/tmp/requirements.in \
+RUN --mount=type=bind,from=mooncake_tent_builder,source=/opt/tent-wheels,target=/tmp/tent-wheels \
+    --mount=type=bind,source=requirements.txt,target=/tmp/requirements.in \
     --mount=type=bind,from=router_builder,source=/opt/router-wheels,target=/tmp/router-wheels \
     --mount=type=bind,source=docker/scripts/nvcc-without-preload.sh,target=/tmp/nvcc-without-preload.sh \
     cp /tmp/requirements.in /tmp/requirements.txt && \
@@ -358,6 +380,9 @@ RUN --mount=type=bind,source=requirements.txt,target=/tmp/requirements.in \
     pip install --no-cache-dir "compressed_tensors>=0.13.0" tensordict==0.10.0 pyvers==0.1.0 'nvidia-modelopt[hf]==0.44.0' --no-deps && \
     python -m pip install --no-cache-dir --no-deps --force-reinstall \
         "transferqueue @ git+https://github.com/redai-studio/TransferQueue.git@806f2167578cc4572df631bcc77a1c3b50bfc9d9" && \
+    python -m pip install --no-index --no-deps --force-reinstall \
+        /tmp/tent-wheels/mooncake_tent-0.3.12.post1+df4fa101-*.whl && \
+    python -c "import importlib.metadata as m, importlib.util as u, pathlib; assert m.version('mooncake-tent') == '0.3.12.post1+df4fa101'; spec = u.find_spec('tent'); assert spec and spec.origin and pathlib.Path(spec.origin).is_file()" && \
     NVCC_BIN=/usr/local/cuda/bin && \
     if [ -e "$NVCC_BIN/nvcc.real" ]; then \
         cmp /tmp/nvcc-without-preload.sh "$NVCC_BIN/nvcc"; \

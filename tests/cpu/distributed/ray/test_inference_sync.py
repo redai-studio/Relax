@@ -285,3 +285,162 @@ def test_offline_and_no_peer_training_never_enter_rl_sync(monkeypatch, mode):
         [("evaluate_after_training", 3)] if mode in {"sft", "dpo", "rm"} else []
     )
     request.assert_not_called()
+
+
+def test_complete_inference_step_skips_eval_and_ends_update_when_post_lock_quarantine_defers_weights(monkeypatch):
+    """F25: If async_update_weights_fully_async returns False because a
+    concurrent scale-out rollback quarantined a dirty DCS entry right before
+    releasing _weight_sync_lock, complete_inference_step must release the
+    rollout pause via /end_update_weight, skip /evaluate, and still record
+    finish_training_metrics."""
+    calls: list[str] = []
+
+    def _get(url, *args, **kwargs):
+        calls.append(url)
+        if url.endswith("/is_eval_done"):
+            return _Resp(payload={"done": True})
+        if url.endswith("/can_do_update_weight_for_async"):
+            return _Resp(payload=True)
+        return _Resp(payload=True)
+
+    monkeypatch.setattr(inference_sync, "get_serve_url", lambda *_a, **_k: "http://svc:0")
+    monkeypatch.setattr(inference_sync.requests, "get", _get)
+
+    args = SimpleNamespace(
+        loss_type="policy_loss",
+        qwen38_sft_mok_packing=False,
+        sft_async_prepack=False,
+        train_backend="megatron",
+        debug_train_only=False,
+        debug_rollout_only=False,
+        fully_async=True,
+        hybrid=False,
+        true_on_policy_mode=True,
+        rollout_http_timeout=10.0,
+        use_fault_tolerance=False,
+        inference_recovery=False,
+        num_rollout=10,
+    )
+    methods: list[tuple[str, object]] = []
+    group = SimpleNamespace(
+        async_inference_call=lambda method, val: methods.append((method, val)) or [None],
+        async_update_weights_fully_async=lambda *a, **kw: [False, False],
+    )
+    inference_sync.complete_inference_step(
+        args,
+        group,
+        4,
+        has_rollout=True,
+        managed=False,
+        settle=lambda refs: list(refs),
+    )
+
+    assert not any(u.endswith("/evaluate") for u in calls)
+    assert any(u.endswith("/end_update_weight") for u in calls)
+    assert [m for m, _ in methods] == ["record_inference_wait", "finish_training_metrics"]
+
+
+@pytest.mark.parametrize("true_on_policy_mode", [False, True])
+def test_complete_inference_step_skips_eval_when_handshake_degrades_to_actor_fwd_only(
+    monkeypatch, true_on_policy_mode
+):
+    """F25: When persistent DCS quarantine keeps /can_do_update_weight_for_async
+    returning 503 until timeout, check_services_health degrades to
+    actor_fwd_only=True. complete_inference_step must still update actor_fwd
+    (if present) so actor_fwd is not deadlocked, but MUST skip /evaluate on the
+    un-updated rollout weights and clean up via /end_update_weight."""
+    calls: list[str] = []
+
+    def _get(url, *args, **kwargs):
+        calls.append(url)
+        if url.endswith("/is_eval_done"):
+            return _Resp(payload={"done": True})
+        if url.endswith("/can_do_update_weight_for_async"):
+            raise requests.exceptions.Timeout("quarantine fence did not clear")
+        return _Resp(payload=True)
+
+    monkeypatch.setattr(inference_sync, "get_serve_url", lambda *_a, **_k: "http://svc:0")
+    monkeypatch.setattr(inference_sync.requests, "get", _get)
+
+    args = SimpleNamespace(
+        loss_type="policy_loss",
+        qwen38_sft_mok_packing=False,
+        sft_async_prepack=False,
+        train_backend="megatron",
+        debug_train_only=False,
+        debug_rollout_only=False,
+        fully_async=True,
+        hybrid=False,
+        true_on_policy_mode=true_on_policy_mode,
+        rollout_http_timeout=10.0,
+        use_fault_tolerance=False,
+        inference_recovery=False,
+        num_rollout=10,
+    )
+    methods: list[tuple[str, object]] = []
+    update_kwargs: list[dict[str, object]] = []
+
+    def _update_fully_async(step, **kw):
+        update_kwargs.append(kw)
+        return [None, None]
+
+    group = SimpleNamespace(
+        async_inference_call=lambda method, val: methods.append((method, val)) or [None],
+        async_update_weights_fully_async=_update_fully_async,
+    )
+    inference_sync.complete_inference_step(
+        args,
+        group,
+        5,
+        has_rollout=True,
+        managed=False,
+        settle=lambda refs: list(refs),
+    )
+
+    assert update_kwargs == [{"rollout_only": true_on_policy_mode, "actor_fwd_only": True}]
+    assert not any(u.endswith("/evaluate") for u in calls)
+    assert any(u.endswith("/end_update_weight") for u in calls)
+    assert [m for m, _ in methods] == ["record_inference_wait", "finish_training_metrics"]
+
+
+def test_offload_rollout_without_cpu_backup_fails_closed_on_quarantine_deferral(monkeypatch):
+    """F54: When offload_rollout=True without sglang_enable_weights_cpu_backup,
+    rollout weight pages are blank after resume_memory_occupation; both
+    actor_fwd_only degradation and post-lock quarantine deferral must raise
+    RuntimeError instead of releasing /end_update_weight on uninitialized pages."""
+    monkeypatch.setattr(inference_sync, "get_serve_url", lambda *_a, **_k: "http://svc:0")
+
+    def _timeout_can_do(url, *a, **kw):
+        if url.endswith("/can_do_update_weight_for_async"):
+            raise requests.exceptions.Timeout("quarantine fence stuck")
+        return _Resp(payload={"done": True})
+
+    monkeypatch.setattr(inference_sync.requests, "get", _timeout_can_do)
+    base_kw = dict(
+        loss_type="policy_loss",
+        qwen38_sft_mok_packing=False,
+        sft_async_prepack=False,
+        train_backend="megatron",
+        debug_train_only=False,
+        debug_rollout_only=False,
+        fully_async=False,
+        hybrid=True,
+        offload_rollout=True,
+        sglang_enable_weights_cpu_backup=False,
+        true_on_policy_mode=False,
+        rollout_http_timeout=5.0,
+        use_fault_tolerance=False,
+        inference_recovery=False,
+        num_rollout=10,
+    )
+    args = SimpleNamespace(**base_kw)
+    group = SimpleNamespace(
+        async_inference_call=lambda *_a: [None],
+        async_update_weights=lambda **_kw: [False],
+    )
+    with pytest.raises(RuntimeError, match="Cannot skip hybrid rollout weight sync"):
+        inference_sync.complete_inference_step(args, group, 1, has_rollout=True, managed=False, settle=list)
+
+    monkeypatch.setattr(inference_sync.requests, "get", lambda *_a, **_kw: _Resp(payload={"done": True}))
+    with pytest.raises(RuntimeError, match="Cannot resume offloaded rollout engines"):
+        inference_sync.complete_inference_step(args, group, 1, has_rollout=True, managed=False, settle=list)

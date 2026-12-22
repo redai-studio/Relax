@@ -1536,7 +1536,12 @@ class Controller:
             sends = [actor.handle.update_weights_fully_async.remote(**sync_options, sync_step=step)]
             if str(role) == "actor_fwd":
                 sends.append(failed.handle.recv_weight_fully_async.remote(sync_step=step))
-            await asyncio.gather(*sends)
+            sync_results = await asyncio.gather(*sends)
+            for res in sync_results:
+                if res is False or (isinstance(res, (list, tuple)) and any(item is False for item in res)):
+                    raise RuntimeError(
+                        "Replacement Rollout weight synchronization deferred due to quarantined DCS entries"
+                    )
         else:
             # Service lifecycle belongs here, not to the training rank or tensor updater.
             engines, lock, _, counts, offsets = await manager.get_rollout_engines_and_lock.remote()

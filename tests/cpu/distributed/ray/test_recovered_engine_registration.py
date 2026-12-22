@@ -173,15 +173,21 @@ def test_same_endpoint_replacement_invalidates_weight_group_cache():
 @pytest.mark.parametrize("fail,actor_fwd_only", [(False, False), (True, False), (False, True)])
 def test_actor_publishes_only_after_successful_rollout_update(monkeypatch, fail, actor_fwd_only):
     actor_module = pytest.importorskip("relax.backends.megatron.actor", exc_type=ModuleNotFoundError)
+    from relax.utils import distributed_utils
+
     events = []
     actor = object.__new__(actor_module.MegatronTrainRayActor)
     actor.checkpoint_engine_client = make_client(fail=fail)
     actor.rollout_manager = MagicMock()
-    actor.rollout_manager.register_recovered_engines.remote.side_effect = lambda ids: events.append(("publish", ids))
+    actor.rollout_manager.register_recovered_engines.remote.side_effect = lambda ids, **kw: events.append(
+        ("publish", ids)
+    )
     actor._weight_sync_lock = None
     monkeypatch.setattr(actor_module, "get_gloo_group", lambda: "gloo")
+    monkeypatch.setattr(distributed_utils, "get_gloo_group", lambda: "gloo")
     monkeypatch.setattr(actor_module.dist, "barrier", lambda **kwargs: None)
-    monkeypatch.setattr(actor_module.dist, "get_rank", lambda **kwargs: 0)
+    monkeypatch.setattr(actor_module.dist, "get_rank", lambda group=None, **kwargs: 0)
+    monkeypatch.setattr(actor_module.dist, "broadcast_object_list", lambda *args, **kwargs: None)
     monkeypatch.setattr(actor_module, "print_memory", lambda *args, **kwargs: None)
     monkeypatch.setattr(actor_module, "run", asyncio.run)
     monkeypatch.setattr(actor_module.ray, "get", lambda ref, **kwargs: ref)

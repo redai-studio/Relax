@@ -290,8 +290,8 @@ export RUNTIME_ENV_JSON="{
 
 relax_kernel_cache_inject_runtime_env
 
-if [[ -v RELAX_INITIAL_NODE_GROUP || -v RELAX_ELASTIC_NODE_GROUP ]]; then
-    for _node_group_var in RELAX_INITIAL_NODE_GROUP RELAX_ELASTIC_NODE_GROUP; do
+if [[ -v RELAX_INITIAL_NODE_GROUP || -v RELAX_ELASTIC_NODE_GROUP || -v RELAX_SCALE_WEIGHT_SYNC_BACKEND || -v RELAX_SCALE_TENT_TRANSPORT ]]; then
+    for _node_group_var in RELAX_INITIAL_NODE_GROUP RELAX_ELASTIC_NODE_GROUP RELAX_SCALE_WEIGHT_SYNC_BACKEND RELAX_SCALE_TENT_TRANSPORT; do
         if [[ -v $_node_group_var ]]; then
             export "$_node_group_var"
         fi
@@ -299,8 +299,14 @@ if [[ -v RELAX_INITIAL_NODE_GROUP || -v RELAX_ELASTIC_NODE_GROUP ]]; then
     RUNTIME_ENV_JSON="$(python3 - <<'PY'
 import json
 import os
+
 runtime_env = json.loads(os.environ["RUNTIME_ENV_JSON"])
-for name in ("RELAX_INITIAL_NODE_GROUP", "RELAX_ELASTIC_NODE_GROUP"):
+for name in (
+    "RELAX_INITIAL_NODE_GROUP",
+    "RELAX_ELASTIC_NODE_GROUP",
+    "RELAX_SCALE_WEIGHT_SYNC_BACKEND",
+    "RELAX_SCALE_TENT_TRANSPORT",
+):
     if name in os.environ:
         runtime_env["env_vars"][name] = os.environ[name]
 print(json.dumps(runtime_env))
