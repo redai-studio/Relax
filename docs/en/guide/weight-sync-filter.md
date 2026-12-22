@@ -4,7 +4,7 @@ Frozen PLE tables in Qwen3.8 and Qwen4 can still be staged, converted, and sent 
 
 Currently, enable this feature only for frozen CPU PLE tables in Megatron Qwen3.8 / Qwen4 models. CPU offload describes where weights are stored, not whether they can update; configure freezing as well. This guide does not establish omission support for arbitrary frozen modules, LoRA, or DeepSeek Engram.
 
-This feature is disabled by default. The first synchronization always sends complete weights, including to receivers loaded from an existing checkpoint. New or rebuilt receivers receive full weights again. Rollout and raw ActorFwd / Reference consumers track bootstrap independently; a failed synchronization does not mark the consumer initialized.
+This feature is disabled by default. New or rebuilt receivers get a full first sync even if they loaded a checkpoint. The exception is a Qwen4 Rollout receiver that preloads PLE as described below. Rollout and raw ActorFwd / Reference consumers track bootstrap independently; a failed synchronization does not mark the consumer initialized.
 
 ## Qwen3.8 frozen PLE template
 
@@ -47,7 +47,7 @@ This uses the same `--qwen-ple-skip-frozen-sync` option, table-name matching, an
 
 CPU offload still uses `QWEN38_PLE_CPU_OFFLOAD`, not `QWEN4_PLE_CPU_OFFLOAD`. `--train-env-vars` configures training workers; merge existing JSON fields instead of overwriting them with repeated declarations. Keep the model and dataset paths, parallelism, and resource allocation from the existing Qwen4 training configuration. The existing Qwen4 SFT script has no Rollout receivers and cannot validate weight synchronization omission.
 
-Qwen4 retains the initial full synchronization, full synchronization after receiver replacement, and backup requirements for inference weight offload. This option does not change model loading or weight mappings and does not automatically omit arbitrary frozen parameters.
+The colocated Qwen4 OpenR1MM recipe also sets `--sglang-load-format dummy`, `--sglang-ple-offload-embedding` and `--sglang-external-model-package` (`relax.models.qwen4.preload` or `relax.models.qwen4.verify_refit`). Each Rollout receiver reads the PLE shards directly from the HF checkpoint at startup, including after a rebuild. This skips the table even on the first sync and after reconnection. Raw ActorFwd / Reference consumers still require an initial full sync.
 
 ## Rollout weight offload
 

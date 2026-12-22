@@ -4,7 +4,7 @@ Qwen3.8 和 Qwen4 的冻结 PLE 大表仍可能在每次权重同步中被搬运
 
 目前仅建议在 Megatron Qwen3.8 / Qwen4 的 PLE 大表已冻结、且保存在 CPU 的场景开启。CPU offload 只描述存放位置，不代表权重不能更新；必须同时配置冻结。这里不承诺任意冻结模块、LoRA 或 DeepSeek Engram 的省传支持。
 
-这项功能默认关闭。首次同步始终发送完整权重，包括使用已有 checkpoint 加载的接收方；新建或重建接收方后重新全量同步。Rollout 和 raw ActorFwd / Reference 接收方分别记录初始化状态，同步失败不会将该接收方标记为初始化完成。
+这项功能默认关闭。除下文预加载 PLE 的 Qwen4 Rollout 外，接收方首次同步或重建后都要接收完整权重，即使已从 checkpoint 加载。Rollout 和 raw ActorFwd / Reference 接收方分别记录初始化状态，同步失败不会将该接收方标记为初始化完成。
 
 ## Qwen3.8 冻结 PLE 模板
 
@@ -47,7 +47,7 @@ export QWEN38_PLE_CPU_OFFLOAD=1
 
 CPU offload 仍使用 `QWEN38_PLE_CPU_OFFLOAD`，不是 `QWEN4_PLE_CPU_OFFLOAD`。`--train-env-vars` 将其配置到训练 worker；已有 JSON 字段应合并，避免重复声明覆盖其它配置。模型和数据路径、并行方式及资源分配沿用原 Qwen4 训练配置。现有 Qwen4 SFT 脚本没有 Rollout 接收方，不能用它验证权重同步省传。
 
-Qwen4 同样保留首次全量、接收方重建后重新全量以及推理权重卸载的备份要求。此选项不改变模型加载和权重映射，也不提供任意冻结参数的自动省传。
+Qwen4 OpenR1MM 共卡配方在上述配置下使用 `--sglang-load-format dummy` 和 `--sglang-ple-offload-embedding`，并将 `--sglang-external-model-package` 设为 `relax.models.qwen4.preload` 或 `relax.models.qwen4.verify_refit`。Rollout 接收方启动或重建时直接从 HF checkpoint 读取 PLE 分片，因此首次同步和重连后也不发送这张表。raw ActorFwd / Reference 仍需首次全量同步。
 
 ## 推理端权重卸载
 
