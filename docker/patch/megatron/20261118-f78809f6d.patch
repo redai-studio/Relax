@@ -14663,12 +14663,22 @@ diff --git a/megatron/core/ssm/gated_delta_net/kda.py b/megatron/core/ssm/gated_
          nvtx_range_pop(suffix="in_proj")
 
          qkvfg, thd_cp_a2a_inv = a2a_cp_to_hp(
-@@ -628,7 +653,23 @@
+@@ -583,6 +608,10 @@
+         nvtx_range_pop(suffix="pre_gated_delta_rule")
+
+         nvtx_range_push(suffix="gated_delta_rule")
++        saved = checkpoint_kda.get()
++        if saved is not None and torch.is_grad_enabled():
++            # During checkpoint replay these intermediates live only until the local backward.
++            kernel_inputs["disable_recompute"] = True
+         core_attn_out, _ = self.gated_delta_rule(
+             **kernel_inputs,
+             initial_state=None,
+@@ -628,7 +657,22 @@
 
          # Output projection.
          nvtx_range_push(suffix="out_proj")
 -        out, out_bias = self._proj(self.out_proj, norm_out)
-+        saved = checkpoint_kda.get()
 +        if saved is not None and torch.is_grad_enabled():
 +            out = _ReplayKDAOutput.apply(norm_out, self.out_proj.weight, self.tp_group, saved.popleft())
 +            out_bias = None
@@ -14688,7 +14698,7 @@ diff --git a/megatron/core/ssm/gated_delta_net/kda.py b/megatron/core/ssm/gated_
          nvtx_range_pop(suffix="out_proj")
 
          if self.recompute_norm_out and self.training:
-@@ -863,3 +904,79 @@
+@@ -863,3 +907,79 @@
              self.f_b_proj.backward_dw()
              self.g_a_proj.backward_dw()
              self.g_b_proj.backward_dw()
@@ -14756,7 +14766,7 @@ diff --git a/megatron/core/ssm/gated_delta_net/kda.py b/megatron/core/ssm/gated_
 +        dqkv = dqkv.contiguous().view(flat.size(0), -1)
 +        dbeta = dbeta.contiguous().view(flat.size(0), -1)
 +        grad = general_gemm(qkv, dqkv, out_dtype=flat.dtype, layout="NN", grad=True)[0]
-+        grad.add_(general_gemm(beta, dbeta, out_dtype=flat.dtype, layout="NN", grad=True)[0])
++        general_gemm(beta, dbeta, out_dtype=flat.dtype, layout="NN", grad=True, out=grad, accumulate=True)
 +        task = async_reduce_scatter_along_first_dim(grad, group=ctx.group)
 +        dw = []
 +        for weight, dy in ((qkv, dqkv), (beta, dbeta)):
