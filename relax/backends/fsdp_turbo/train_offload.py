@@ -76,7 +76,11 @@ class HostBackups:
         try:
             host = torch.empty(nbytes, dtype=torch.uint8, device="cpu", pin_memory=True).untyped_storage()
         except (RuntimeError, TypeError):
-            self._pin_retry_not_before = now + _PIN_RETRY_INTERVAL_S
+            # A failed multi-GiB pin can itself stall for a long time (host
+            # memory reclaim before the driver gives up); start the backoff
+            # window at the failure's return, not at the request, so a slow
+            # failure cannot burn through the cooldown.
+            self._pin_retry_not_before = time.monotonic() + _PIN_RETRY_INTERVAL_S
             self._pin_failed_min_bytes = min(self._pin_failed_min_bytes or nbytes, nbytes)
             logger.warning(
                 f"[fsdp_turbo] pin_memory failed for a {nbytes / 2**30:.2f} GiB host backup "
