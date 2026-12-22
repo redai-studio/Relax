@@ -93,6 +93,14 @@ def test_reject_invalid_layouts(tmp_path):
     assert "producer" in check(sft, 8).stderr
 
 
+def test_dry_run_rejects_commands_that_cannot_start_training(tmp_path):
+    argv = dry_run(tmp_path, SFT, False)
+    for command in ([*argv, "--help"], ["python3", "-m", "relax.entrypoints.typo", *argv[3:]]):
+        result = check(command, 8)
+        assert result.returncode != 0, result.stdout
+        assert "training" in result.stderr
+
+
 def test_turbo_sft_checks_config_and_data_group():
     argv = ["--train-backend", "fsdp_turbo", "--colocate", "--loss-type", "sft"]
     argv += ["--resource", '{"actor": [1, 8], "sft": [1, 0]}', "--max-tokens-per-gpu", "4096"]

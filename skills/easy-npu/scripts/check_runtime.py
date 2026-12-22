@@ -23,12 +23,6 @@ def parse_training_args(argv: list[str]) -> argparse.Namespace:
 
     Do not execute the supplied command.
     """
-    if argv[:3] in (["python3", "-m", "relax.entrypoints.train"], ["python", "-m", "relax.entrypoints.train"]):
-        argv = argv[3:]
-    if not argv or not argv[0].startswith("--"):
-        raise ValueError("expected training flags or python3 -m relax.entrypoints.train followed by flags")
-    if "--help" in argv or "-h" in argv:
-        raise ValueError("help is not a training configuration")
     original = sys.argv
     try:
         sys.argv = ["train.py", *argv]
@@ -222,8 +216,7 @@ def main() -> None:
     )
     opts = cli.parse_args()
     try:
-        argv = json.load(sys.stdin)["argv"]
-        check(argv, opts.total, opts.expect_backend, check_sglang=True)
+        argv = check(json.load(sys.stdin)["argv"], opts.total, opts.expect_backend, check_sglang=True)
         args = parse_training_args(argv)
         if args.train_backend != opts.expect_backend:
             raise ValueError(f"resolved backend {args.train_backend} differs from {opts.expect_backend}")

@@ -70,9 +70,17 @@ def check_sglang_args(argv: list[str]) -> None:
     print("Target SGLang parser accepted rollout options.")
 
 
-def check(argv: list[str], total: int, expected_backend: str | None = None, check_sglang: bool = False) -> None:
+def check(argv: list[str], total: int, expected_backend: str | None = None, check_sglang: bool = False) -> list[str]:
+    """Validate a dry run and return the flags for the optional target image
+    parser."""
     if not isinstance(argv, list) or not all(isinstance(item, str) for item in argv):
         raise ValueError("expected a string array in argv")
+    if argv[:3] in (["python3", "-m", "relax.entrypoints.train"], ["python", "-m", "relax.entrypoints.train"]):
+        argv = argv[3:]
+    if not argv or not argv[0].startswith("--"):
+        raise ValueError("expected training flags or python3 -m relax.entrypoints.train followed by flags")
+    if "--help" in argv or "-h" in argv:
+        raise ValueError("help is not a training configuration")
 
     def option(key: str, default: str | None = None) -> str | None:
         values = []
@@ -239,6 +247,7 @@ def check(argv: list[str], total: int, expected_backend: str | None = None, chec
         f"Static checks passed: backend={backend}, {used} logical NPUs, actor={actor}, rollout={rollout}, "
         f"shared_rollout={shared}. HBM unverified."
     )
+    return argv
 
 
 if __name__ == "__main__":
