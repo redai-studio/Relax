@@ -92,6 +92,12 @@ Use a distinct image tag for Turbo:
 docker build -f docker/Dockerfile.npu_turbo -t relax-turbo:cann92 .
 ```
 
+For Kimi K3.1 Pro, select the separate FSDPTurbo revision and its matching patch at build time. Use a different image tag to keep the default Qwen environment available. The image exposes the installed source tree through `FSDPTURBO_ROOT`.
+
+```bash
+docker build -f docker/Dockerfile.npu_turbo --build-arg FSDPTURBO_VARIANT=kimi-k31 -t relax-turbo:kimi-k31 .
+```
+
 If selecting this Dockerfile through Makefile, also specify a distinct `ASCEND_DEV_IMAGE` on the command line to avoid reusing the default NPU image tag.
 
 DCP and legacy resumes with `--load` require `lr_scheduler.pt`; older checkpoints without it fail explicitly. For fresh training, use a compatible HF model with `--hf-checkpoint`, not a DCP directory.
