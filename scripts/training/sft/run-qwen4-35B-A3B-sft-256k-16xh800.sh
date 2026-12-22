@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 # Qwen4 text SFT on 2 x 8 H800. Set MODEL_DIR, DATA_PATH (JSONL with messages) and optionally SAVE_DIR.
-# Both workers need DeepEP and the Megatron patch with TP1 sharded PLE support.
+# Experimental Hopper recipe for the b35a2c75 image, TP1/CP8 and one long sequence per microbatch.
+# Chunkwise GDN changes the order of state accumulation and can change expert routing.
 set -eo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -81,7 +82,7 @@ PARALLEL_ARGS=(
     --tensor-model-parallel-size 1
     --pipeline-model-parallel-size 2
     --context-parallel-size "$CP_SIZE"
-    --linear-cp-mode headwise
+    --linear-cp-mode chunkwise
     --expert-model-parallel-size 8
     --expert-tensor-parallel-size 1
     --overlap-grad-reduce
@@ -92,7 +93,7 @@ MOE_ARGS=(
     --moe-grouped-gemm
     --moe-token-dispatcher-type flex
     --moe-flex-dispatcher-backend deepep
-    --moe-flex-dispatcher-num-sms 48
+    --moe-flex-dispatcher-num-sms 96
     --moe-shared-expert-overlap
     # UltraEP reserves two slots per EP rank for replicas of hot experts.
     --moe-enable-ultraep
@@ -107,6 +108,7 @@ PERF_ARGS=(
     --recompute-granularity full
     --recompute-method uniform
     --recompute-num-layers 1
+    --empty-unused-memory-level 1
     --recompute-loss-function
     --sft-chunked-logits
     --sft-logits-chunk-size 2048
@@ -127,6 +129,35 @@ OPTIMIZER_ARGS=(
     --overlap-cpu-optimizer-d2h-h2d
 )
 
+# The image already has the Relax patches. Apply only the experiment deltas
+# to private copies shared by this job's driver and both workers.
+RUNTIME_ENV_JSON=$(python3 - <<'PY'
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+from importlib.util import find_spec
+from pathlib import Path
+
+repo = Path(os.environ["RELAX"]).resolve()
+patches = repo / "scripts/training/sft/qwen4-256k"
+runtime = Path(tempfile.mkdtemp(prefix="qwen4-runtime-", dir=repo.parent))
+sources = {
+    "megatron": Path(os.environ["MEGATRON"]) / "megatron/core",
+    "fla": Path(find_spec("fla").origin).parent,
+}
+for package, source in sources.items():
+    target = runtime / "megatron/core" if package == "megatron" else runtime / "fla"
+    shutil.copytree(source, target, ignore=shutil.ignore_patterns("__pycache__"))
+    subprocess.run(["git", "apply", "--no-index", patches / f"{package}.patch"], cwd=runtime, check=True)
+
+env = json.loads(os.environ["RUNTIME_ENV_JSON"])
+env["env_vars"]["PYTHONPATH"] = f"{runtime}:{env['env_vars']['PYTHONPATH']}"
+print(json.dumps(env))
+PY
+)
+
 train_env=$(python3 - <<'PY'
 import json
 import os
@@ -134,6 +165,7 @@ import os
 env = {
     "QWEN38_PLE_CPU_OFFLOAD": "1",
     "RELAX_QWEN38_PLE_SHARDED": "1",
+    "RELAX_SFT_FUSED_LINEAR_CE": "1",
     "INDEXER_ROPE_NEOX_STYLE": "0",
     # Hopper QSA: DoSA selection, grouped CP attention and CSR backward.
     "MCORE_QSA_SPARSE_BACKEND": "id_sparse",

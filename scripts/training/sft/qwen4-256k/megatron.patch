@@ -1,0 +1,121 @@
+--- a/megatron/core/ssm/gated_delta_net/gdn.py
++++ b/megatron/core/ssm/gated_delta_net/gdn.py
+@@ -5,7 +5,8 @@
+ # This source code is licensed under the Apache license found in the
+ # LICENSE file in the root directory of this source tree.
+
+-from functools import partial
++from copy import copy
++from functools import lru_cache, partial
+ from typing import Optional
+
+ import torch
+@@ -46,6 +47,32 @@
+ from megatron.core.utils import deprecate_inference_params, nvtx_range_pop, nvtx_range_push
+
+
++@lru_cache(maxsize=1024)
++def _gdn_alignment(n: int, group: torch.distributed.ProcessGroup, kernel: int, device: torch.device):
++    from fla.ops.cp import build_cp_context
++
++    size, rank = group.size(), group.rank()
++    half = n // 2
++    bounds = [(r * n + 63) // 64 * 64 for r in range(size)] + [n * size]
++
++    def rows(src: int, dst: int) -> int:
++        left, right = bounds[dst : dst + 2]
++        return sum(
++            max(0, min((i + 1) * half, right) - max(i * half, left))
++            for i in (src, 2 * size - src - 1)
++        )
++
++    send = [rows(rank, dst) for dst in range(size)]
++    recv = [rows(src, rank) for src in range(size)]
++    assert sum(recv) <= 32768
++    global_cpu = torch.tensor([0, n * size], dtype=torch.int32, device="cpu")
++    cu = global_cpu.to(device, non_blocking=True)
++    ctx = copy(build_cp_context(cu, group, conv1d_kernel_size=kernel, cu_seqlens_cpu=global_cpu))
++    ctx.cu_seqlens_cpu = torch.tensor([0, sum(recv)], dtype=torch.int32, device="cpu")
++    ctx.cu_seqlens = ctx.cu_seqlens_cpu.to(device, non_blocking=True)
++    return send, recv, cu, ctx
++
++
+ def get_parameter_local_cp_headwise(
+     param: torch.Tensor,
+     dim: int,
+@@ -602,6 +629,31 @@
+         cp_size_headwise = cp_group_headwise.size() if cp_group_headwise is not None else 1
+         cp_size_runtime = cp_group.size()
+         back_to_input_converter = None
++        if (
++            self.config.linear_cp_mode == "chunkwise"
++            and cp_size_runtime == 8
++            and not self.config.sequence_parallel
++            and packed_seq_params is not None
++            and packed_seq_params.cu_seqlens_q.numel() == 2
++        ):
++            from megatron.core.tensor_parallel.mappings import all_to_all
++
++            # Each rank owns two mirrored segments. Align the new boundaries
++            # before projection so the FLA recurrence gets complete 64-row chunks.
++            cp = cp_group_chunkwise
++            n = hidden_states.shape[0]
++            assert n % 2 == 0
++            send, recv, cu, ctx = _gdn_alignment(n, cp, self.conv_kernel_dim, hidden_states.device)
++            reverse = cp.rank() >= cp.size() // 2
++            sizes = [length for length in recv if length]
++            x = all_to_all(cp, hidden_states, recv, send)
++            if reverse:
++                x = torch.cat(x.split(sizes, dim=0)[::-1], dim=0)
++            y, bias = self._forward_compute(x, 1, x.size(0), 1, None, cp.size(), cp, cu, packed_seq_params, ctx)
++            if reverse:
++                y = torch.cat(y.split(sizes[::-1], dim=0)[::-1], dim=0)
++            return all_to_all(cp, y, send, recv), bias
++
+         if self.config.linear_cp_mode == "chunkwise":
+             hidden_states, back_to_input_converter = convert_module_input_tensors_cp_partition_mode(
+                 hidden_states=hidden_states,
+--- a/megatron/core/transformer/moe/fused_a2a.py
++++ b/megatron/core/transformer/moe/fused_a2a.py
+@@ -231,26 +231,26 @@
+     @staticmethod
+     def forward(ctx, x, group, handle, async_finish=False, allocate_on_comm_stream=False):
+         """Forward pass of fused combine."""
+-        previous_event = None
+-        if async_finish:
+-            previous_event = EventOverlap(EventHandle())
+-        buffer = get_buffer(group, get_hidden_bytes(x))
+-        combined_x, _, after_event = buffer.combine(
+-            x,
+-            handle=handle,
+-            async_finish=async_finish,
+-            previous_event=previous_event,
+-            allocate_on_comm_stream=allocate_on_comm_stream,
+-        )
+-        # Make sure current stream is synchronized
+-        if async_finish:
+-            after_event.current_stream_wait()
++        from relax.models.qwen3_8.qsa_cp import replay_output
+
+         ctx.handle = handle
+         ctx.group = group
+         ctx.async_finish = async_finish
+         ctx.allocate_on_comm_stream = allocate_on_comm_stream
+-        return combined_x, None
++
++        def combine() -> tuple[torch.Tensor]:
++            previous_event = EventOverlap(EventHandle()) if async_finish else None
++            buffer = get_buffer(group, get_hidden_bytes(x))
++            combined_x, _, after_event = buffer.combine(
++                x, handle=handle, async_finish=async_finish,
++                previous_event=previous_event, allocate_on_comm_stream=allocate_on_comm_stream,
++            )
++            if async_finish:
++                after_event.current_stream_wait()
++            return (combined_x.detach(),)
++
++        (output,) = replay_output("moe_combine", FusedCombine, combine)
++        return output.detach(), None
+
+     @staticmethod
+     def backward(ctx, grad_output, previous_event=None):

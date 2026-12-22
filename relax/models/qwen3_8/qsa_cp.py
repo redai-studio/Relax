@@ -3,8 +3,8 @@
 """Opt-in local-query QSA and invocation-local MCore checkpoint replay.
 
 The replay tape belongs to a CheckpointFunction invocation, never to a layer.
-Only frozen indexer metadata and BlockMasks are retained; K/V stays
-differentiable.
+Replay the grouped attention and MoE outputs inside their autograd functions.
+Backward still receives the recomputed inputs and communication handles.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from functools import wraps
+from functools import lru_cache, wraps
 from typing import Any
 
 import torch
@@ -56,6 +56,52 @@ def _cached(kind: str, owner: object, build: Callable[[], Any]) -> Any:
     return build() if tape is None else tape.get((kind, id(owner)), build)
 
 
+@lru_cache
+def _transfer_stream(device: torch.device) -> torch.cuda.Stream:
+    return torch.cuda.Stream(device=device)
+
+
+class _HostReplay:
+    """Offload the large output and keep its LSE on device."""
+
+    def __init__(self, value: Tensor, *metadata: Tensor) -> None:
+        self.metadata = metadata
+        self.stream = _transfer_stream(value.device)
+        self.stream.wait_stream(torch.cuda.current_stream(value.device))
+        value.record_stream(self.stream)
+        with torch.cuda.stream(self.stream):
+            self.host = torch.empty_like(value, device="cpu", pin_memory=True)
+            self.host.copy_(value, non_blocking=True)
+
+    def prefetch(self) -> None:
+        with torch.cuda.stream(self.stream):
+            self.value = self.host.to(self.stream.device, non_blocking=True)
+            self.ready = self.stream.record_event()
+
+    def consume(self) -> tuple[Tensor, ...]:
+        stream = torch.cuda.current_stream(self.value.device)
+        stream.wait_event(self.ready)
+        self.value.record_stream(stream)
+        return (self.value, *self.metadata)
+
+
+def replay_output(kind: str, owner: object, build: Callable[[], tuple[Tensor, ...]]) -> tuple[Tensor, ...]:
+    from megatron.core import parallel_state
+
+    tape = _active_tape.get()
+    if tape is None:
+        return build()
+    key = (kind, id(owner))
+    if not parallel_state.is_pipeline_first_stage():
+        return tape.get(key, build)
+    # PP0 keeps two microbatches in flight. Move its cached output off device.
+    if tape.replay:
+        return tape.get(key, build).consume()
+    outputs = build()
+    tape.get(key, lambda: _HostReplay(*outputs))
+    return outputs
+
+
 def _with_replay(function: Callable) -> Callable:
     tape = _ReplayTape()
 
@@ -64,6 +110,10 @@ def _with_replay(function: Callable) -> Callable:
         tape.cursor = 0
         token = _active_tape.set(tape)
         try:
+            if tape.replay:
+                for _, entry in tape.entries:
+                    if isinstance(entry, _HostReplay):
+                        entry.prefetch()
             result = function(*args, **kwargs)
             if tape.replay and tape.cursor != len(tape.entries):
                 raise RuntimeError("QSA checkpoint replay did not consume all forward entries")

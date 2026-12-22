@@ -1,0 +1,183 @@
+--- a/fla/ops/cp/chunk_delta_h.py
++++ b/fla/ops/cp/chunk_delta_h.py
+@@ -16,7 +16,7 @@
+
+ from fla.ops.cp.comm import all_gather_into_tensor
+ from fla.ops.utils.op import exp2
+-from fla.utils import autotune_cache_kwargs, check_shared_mem
++from fla.utils import autotune_cache_kwargs
+
+ if TYPE_CHECKING:
+     from fla.ops.cp.context import FLACPContext
+@@ -29,11 +29,7 @@
+     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
+ })
+ @triton.autotune(
+-    configs=[
+-        triton.Config({}, num_warps=num_warps, num_stages=num_stages)
+-        for num_warps in [2, 4]
+-        for num_stages in [2, 3, 4]
+-    ],
++    configs=[triton.Config({}, num_warps=8, num_stages=2)],
+     key=['H', 'HV', 'K', 'V', 'BT'],
+     **autotune_cache_kwargs,
+ )
+@@ -307,7 +303,7 @@
+                 # GDN/KDA mode: M = (diag - k^T @ w) @ M
+                 b_kw = tl.dot(tl.trans(b_k.to(b_w.dtype)), b_w)
+                 b_m_i = b_diag - b_kw
+-            b_m = tl.dot(b_m_i.to(tl.float32), b_m.to(tl.float32))
++            b_m = tl.dot(b_m_i.to(tl.float32), b_m.to(tl.float32), input_precision="tf32x3")
+
+         # Store m result
+         stride_hm_kv = K + V
+@@ -466,11 +462,7 @@
+     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
+ })
+ @triton.autotune(
+-    configs=[
+-        triton.Config({}, num_warps=num_warps, num_stages=num_stages)
+-        for num_warps in [2, 4]
+-        for num_stages in ([4, 3, 2] if check_shared_mem('ampere') else [1])
+-    ],
++    configs=[triton.Config({}, num_warps=8, num_stages=2)],
+     key=['H', 'HV', 'K', 'V', 'BT'],
+     **autotune_cache_kwargs,
+ )
+@@ -737,7 +729,7 @@
+                 # GDN/KDA mode: dM = (diag - w^T @ k) @ dM
+                 b_m_i = b_diag - b_kw
+             # Keep m chain in fp32 to avoid precision loss from repeated bf16 casting
+-            b_m = tl.dot(b_m_i.to(tl.float32), b_m.to(tl.float32))
++            b_m = tl.dot(b_m_i.to(tl.float32), b_m.to(tl.float32), input_precision="tf32x3")
+
+         # Store dm result
+         p_m = dhm + V + row[:, None] * (V + K) + col[None, :]
+--- a/fla/ops/gated_delta_rule/chunk.py
++++ b/fla/ops/gated_delta_rule/chunk.py
+@@ -23,7 +23,7 @@
+ )
+ from fla.ops.gated_delta_rule.chunk_fwd import chunk_gated_delta_rule_fwd_intra
+ from fla.ops.gated_delta_rule.gate import gdn_gate_bwd, gdn_gate_chunk_cumsum
+-from fla.ops.gated_delta_rule.wy_fast import prepare_wy_repr_bwd, recompute_w_u_fwd
++from fla.ops.gated_delta_rule.wy_fast import prepare_wy_repr_bwd
+ from fla.ops.utils import chunk_local_cumsum
+ from fla.ops.utils.constant import RCP_LN2
+ from fla.ops.utils.index import prepare_chunk_indices
+@@ -80,16 +80,22 @@
+     )
+
+     if cp_context is not None:
+-        initial_state = chunk_gated_delta_rule_fwd_h_pre_process(
+-            k=k,
+-            w=w,
+-            u=u,
+-            g=g,
+-            cu_seqlens=cu_seqlens,
+-            initial_state=initial_state,
+-            context=cp_context,
+-            state_v_first=state_v_first,
+-            chunk_size=chunk_size,
++        from relax.models.qwen3_8.qsa_cp import _cached
++
++        initial_state = _cached(
++            "gdn_h0",
++            chunk_gated_delta_rule_fwd_h_pre_process,
++            lambda: chunk_gated_delta_rule_fwd_h_pre_process(
++                k=k,
++                w=w,
++                u=u,
++                g=g,
++                cu_seqlens=cu_seqlens,
++                initial_state=initial_state,
++                context=cp_context,
++                state_v_first=state_v_first,
++                chunk_size=chunk_size,
++            ),
+         )
+
+     h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
+@@ -120,7 +126,7 @@
+         state_v_first=state_v_first,
+         chunk_size=chunk_size,
+     )
+-    return g, o, A, final_state, initial_state, g_input
++    return g, o, A, final_state, initial_state, g_input, w, h, v_new
+
+
+ def chunk_gated_delta_rule_bwd(
+@@ -134,6 +140,9 @@
+     initial_state: torch.Tensor,
+     do: torch.Tensor,
+     dht: torch.Tensor,
++    w: torch.Tensor,
++    h: torch.Tensor,
++    v_new: torch.Tensor,
+     state_v_first: bool = False,
+     cu_seqlens: torch.LongTensor | None = None,
+     cp_context: FLACPContext | None = None,
+@@ -144,31 +153,9 @@
+     dt_bias: torch.Tensor | None = None,
+     chunk_size: int = 64,
+ ):
+-    w, u = recompute_w_u_fwd(
+-        k=k,
+-        v=v,
+-        beta=beta,
+-        A=A,
+-        g=g,
+-        cu_seqlens=cu_seqlens,
+-        chunk_indices=chunk_indices,
+-    )
+-
+     if cp_context is not None:
+         initial_state = expand_h0(initial_state, context=cp_context)
+
+-    h, v_new, _ = chunk_gated_delta_rule_fwd_h(
+-        k=k,
+-        w=w,
+-        u=u,
+-        g=g,
+-        initial_state=initial_state,
+-        output_final_state=False,
+-        cu_seqlens=cu_seqlens,
+-        chunk_indices=chunk_indices,
+-        state_v_first=state_v_first,
+-        chunk_size=chunk_size,
+-    )
+     dv = chunk_bwd_dv_local(
+         q=q,
+         k=k,
+@@ -289,7 +276,7 @@
+         chunk_indices = None
+         if cu_seqlens is not None:
+             chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
+-        g, o, A, final_state, initial_state, g_input = chunk_gated_delta_rule_fwd(
++        g, o, A, final_state, initial_state, g_input, w, h, v_new = chunk_gated_delta_rule_fwd(
+             q=q,
+             k=k,
+             v=v,
+@@ -323,6 +310,7 @@
+             g_input,
+             A_log,
+             dt_bias,
++            w, h, v_new,
+         )
+         ctx.scale = scale
+         ctx.chunk_size = chunk_size
+@@ -358,6 +346,7 @@
+             g_input,
+             A_log,
+             dt_bias,
++            w, h, v_new,
+         ) = ctx.saved_tensors
+         dq, dk, dv, db, dg, dh0, dA_log, ddt_bias = chunk_gated_delta_rule_bwd(
+             q=q,
+@@ -370,6 +359,7 @@
+             initial_state=initial_state,
+             do=do,
+             dht=dht,
++            w=w, h=h, v_new=v_new,
+             cu_seqlens=cu_seqlens,
+             cp_context=ctx.cp_context,
+             chunk_indices=chunk_indices,
