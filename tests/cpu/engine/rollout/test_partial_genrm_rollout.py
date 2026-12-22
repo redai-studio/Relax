@@ -23,7 +23,8 @@ sglang_rollout = pytest.importorskip("relax.engine.rollout.sglang_rollout", exc_
 
 
 @pytest.mark.asyncio
-async def test_partial_genrm_rollout_resumes_reward_without_regenerating_policy(monkeypatch):
+@pytest.mark.parametrize("disconnect", [False, True])
+async def test_partial_genrm_rollout_resumes_reward_without_regenerating_policy(monkeypatch, disconnect):
     reward_calls = []
     module = ModuleType("partial_genrm_test_reward")
 
@@ -47,6 +48,7 @@ async def test_partial_genrm_rollout_resumes_reward_without_regenerating_policy(
         group_rm=False,
         custom_rm_path=f"{module.__name__}.reward",
         genrm_model_path="judge",
+        genrm_elastic=disconnect,
         genrm_sampling_config={"max_response_len": 5},
         defer_reward_to_post_process=False,
         reward_max_concurrency=64,
@@ -74,19 +76,27 @@ async def test_partial_genrm_rollout_resumes_reward_without_regenerating_policy(
         sample.status = Sample.Status.COMPLETED
         return sample
 
+    if disconnect:
+        state.partial_genrm.managers["__default__"] = SimpleNamespace(
+            admit_genrm_request=SimpleNamespace(remote=AsyncMock(return_value=("judge", 8000))),
+            finish_genrm_request=SimpleNamespace(remote=AsyncMock(side_effect=[False, True, False])),
+        )
     dispatch = AsyncMock(side_effect=policy)
     monkeypatch.setattr(sglang_rollout, "_dispatch_generate", dispatch)
     post = AsyncMock(
         side_effect=[
             {"text": "pre", "output_ids": [1], "meta_info": {"finish_reason": {"type": "abort"}}},
+            *([httpx.ReadError("forced removal")] if disconnect else []),
             {"text": "fix", "output_ids": [2], "meta_info": {"finish_reason": {"type": "stop"}}},
         ]
     )
     monkeypatch.setattr(partial_genrm, "_post", post)
     sample = Sample()
-    assert await sglang_rollout.generate_and_rm(args, sample, {}) is sample
-    assert sample.status == Sample.Status.ABORTED
-    assert sample.reward is None
+    attempts = 3 if disconnect else 2
+    for _ in range(attempts - 1):
+        assert await sglang_rollout.generate_and_rm(args, sample, {}) is sample
+        assert sample.status == Sample.Status.ABORTED
+        assert sample.reward is None
     assert await sglang_rollout.generate_and_rm(args, sample, {}) is sample
     assert sample.status == Sample.Status.COMPLETED
     assert sample.reward == 6
@@ -94,14 +104,15 @@ async def test_partial_genrm_rollout_resumes_reward_without_regenerating_policy(
     assert sample.loss_mask == [0, 0]
     assert not state.partial_genrm.restore(sample)
     assert dispatch.await_count == 1
-    assert reward_calls == [True, True]
+    assert reward_calls == [True] * attempts
+    assert [call.args[2]["input_ids"] for call in post.await_args_list] == [[10]] + [[10, 1]] * (attempts - 1)
 
     # Eval uses the business fallback even if the training abort flag is set.
     state.abort_event.set()
     evaluated = await sglang_rollout.generate_and_rm(args, Sample(), {}, evaluation=True)
     assert evaluated.reward == 2
-    assert reward_calls == [True, True, False]
-    assert post.await_count == 2
+    assert reward_calls == [True] * attempts + [False]
+    assert post.await_count == attempts
     await state.partial_genrm.aclose()
 
 

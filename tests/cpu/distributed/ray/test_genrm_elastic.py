@@ -192,6 +192,59 @@ def test_failed_scale_in_retains_ownership_until_forced_release(pool, expanded):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case,reply",
+    [
+        ("abort", httpx.Response(200, json={"meta_info": {"finish_reason": {"type": "abort"}}})),
+        ("499", httpx.Response(499, json={"error": {"message": "Request abc was aborted"}})),
+        ("forced", httpx.ReadError("forced removal")),
+        ("malformed", httpx.Response(200, content=b"{")),
+        ("fixed-malformed", httpx.Response(200, content=b"{")),
+        ("image", httpx.Response(200, json={"choices": [{"message": {"content": "yes"}, "finish_reason": "stop"}]})),
+    ],
+)
+async def test_genrm_generate_response_and_lease(monkeypatch, case, reply):
+    from inspect import unwrap
+
+    from fastapi import HTTPException
+
+    from relax.components.genrm import GenerateRequest, GenRM
+
+    monkeypatch.setenv("GENRM_ENGINE_RETRY_ATTEMPTS", "2")
+    judge = object.__new__(unwrap(GenRM.func_or_class))
+    judge._elastic = case != "fixed-malformed"
+    judge._logger_instance = Mock()
+    judge._pick_engine = Mock(return_value=("judge", 0, *EXTRA))
+    judge.instance_specs = {"judge": {"sampling_config": {}}}
+    judge.tokenizers = {"judge": Mock(apply_chat_template=Mock(return_value=[1]))}
+    manager = Mock()
+    manager.admit_genrm_request.remote = AsyncMock(return_value=EXTRA)
+    manager.finish_genrm_request.remote = AsyncMock(return_value=case == "forced")
+    judge.genrm_managers = {"judge": manager}
+    content = [{"type": "image_url", "image_url": {}}] if case == "image" else "score"
+    request = GenerateRequest(messages=[{"role": "user", "content": content}], route_key="judge")
+    engine = Mock(side_effect=[reply])
+    async with httpx.AsyncClient(transport=httpx.MockTransport(engine)) as judge._http_client:
+        if case == "image":
+            assert (await judge.generate(request)).response == "yes"
+            assert engine.call_args.args[0].url.path == "/v1/chat/completions"
+        elif case.endswith("malformed"):
+            with pytest.raises(json.JSONDecodeError):
+                await judge.generate(request)
+        else:
+            with pytest.raises(HTTPException) as error:
+                await judge.generate(request)
+            assert error.value.status_code == 503 and error.value.headers["Retry-After"] == "1"
+    assert engine.call_count == 1
+    if judge._elastic:
+        sent = engine.call_args.args[0]
+        rid = sent.headers["x-relax-genrm-rid"]
+        assert json.loads(sent.content)["rid"] == rid
+        manager.admit_genrm_request.remote.assert_awaited_once_with(rid)
+        manager.finish_genrm_request.remote.assert_awaited_once_with(rid, case in {"malformed", "forced"})
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("error", [httpx.PoolTimeout, httpx.ConnectTimeout, httpx.ConnectError, httpx.ReadError])
 async def test_transport_fences_only_uncertain_delivery(pool, expanded, error):
     from relax.engine.rollout.partial_genrm import PartialGenRM
