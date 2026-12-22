@@ -214,6 +214,7 @@ class _LayerSaves:
     kind: str = "activation"
     producer: torch.cuda.Event | None = None
     saved: weakref.ReferenceType[_Save] | None = None
+    window_start: torch.cuda.Event | None = None
     candidates: weakref.WeakValueDictionary[int, _Candidate] = field(default_factory=weakref.WeakValueDictionary)
     next_slot: int = 0
 
@@ -247,8 +248,7 @@ class _LayerSaves:
         return candidate
 
     def schedule(self, hidden: torch.Tensor, forward: _Window, backward: _Window) -> None:
-        # Both windows belong to the next selected module. Its input gradient
-        # is published after the backward kernels have been submitted.
+        # Even an early save is prefetched at the next selected module.
         def restore(_grad: torch.Tensor) -> None:
             backward.observe(self.rt)
             self.prefetch()
@@ -261,7 +261,7 @@ class _LayerSaves:
             self.offload(lambda: perf_counter_ns() < deadline and not tail.query())
 
     def offload(self, window_open: Callable[[], bool]) -> None:
-        if not self.used or self.producer is None or not self.producer.query():
+        if self.saved is not None or not self.used or self.producer is None or not self.producer.query():
             return
         candidates = (entry for entry in self.candidates.values() if entry.slot in self.used)
         candidate = max(candidates, key=lambda entry: entry.value.nbytes, default=None)
@@ -311,6 +311,47 @@ class _LayerSaves:
         if version is not None and value._version != version:
             raise RuntimeError("A saved activation was modified in-place")
         return value
+
+
+def _offer_intermediate_window(
+    layer: torch.nn.Module, batches: ContextVar[list[_LayerSaves] | None], backward: _Window
+) -> None:
+    """Offer a D2H window without changing this layer's checkpoint."""
+    attention = getattr(layer, "self_attention", None)
+    if not isinstance(attention, torch.nn.Module):
+        return
+    sample: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
+
+    def begin(_module: torch.nn.Module, _args: tuple, _output: Any) -> None:
+        batch = batches.get()
+        if not batch or batch[-1].saved is not None or not batch[-1].used:
+            return
+        saves = batch[-1]
+        deadline = perf_counter_ns() + _PROBE_NS // 2
+        stream = torch.cuda.current_stream(saves.rt.device)
+        marker = saves.window_start = stream.record_event(torch.cuda.Event(enable_timing=True))
+        # A completed sample estimates the remaining layer work. Never wait
+        # for a sample or enqueue fresh work once this window has closed.
+        if backward.available and sample is not None:
+            start, end = sample
+            if end.query() and start.query() and start.elapsed_time(end) * 1e6 >= _PROBE_NS:
+                saves.offload(lambda: saves.window_start is marker and perf_counter_ns() < deadline)
+
+    def end_layer(_module: torch.nn.Module, _args: tuple, _output: Any) -> None:
+        nonlocal sample
+        batch = batches.get()
+        if not batch:
+            return
+        saves = batch[-1]
+        start, saves.window_start = saves.window_start, None
+        if start is not None:
+            stream = torch.cuda.current_stream(saves.rt.device)
+            sample = start, stream.record_event(torch.cuda.Event(enable_timing=True))
+
+    # Reentrant checkpoint forwards run under no_grad. The decoder context,
+    # not grad mode, distinguishes the original pass from backward replay.
+    attention.register_forward_hook(begin)
+    layer.register_forward_hook(end_layer)
 
 
 def checkpoint_ranges(layers: torch.nn.ModuleList, start: int, end: int) -> Iterator[tuple[int, int, bool]]:
@@ -376,6 +417,7 @@ def install(
 
     matched = set()
     targets = []
+    between = []
     for layer in decoder.layers:
         attention = getattr(layer, "self_attention", None)
         whole = matches(layer, "layer")
@@ -387,7 +429,10 @@ def install(
             target = layer if whole else attention
             name = type(target).__name__
             label = next((alias.upper() for alias, cls in aliases.items() if cls == name), name)
-            targets.append((layer, target, label))
+            targets.append((layer, target, label, between))
+            between = []
+        elif targets:
+            between.append(layer)
 
     if cfg.pipeline_model_parallel_size > 1:
         from megatron.core import parallel_state
@@ -412,9 +457,11 @@ def install(
     batches: ContextVar[list[_LayerSaves] | None] = ContextVar("decoder_activation_saves", default=None)
     runtime: _Runtime | None = None
 
-    def wrap_module(target: torch.nn.Module, number: int, kind: str) -> None:
+    def wrap_module(target: torch.nn.Module, number: int, kind: str, preceding: list[torch.nn.Module]) -> None:
         original = target.forward
         fwd_window, bwd_window = _Window(), _Window()
+        for layer in preceding:
+            _offer_intermediate_window(layer, batches, bwd_window)
         used: set[int] = set()
         last = target is targets[-1][1]
 
@@ -446,13 +493,13 @@ def install(
 
         target.forward = forward
 
-    for layer, target, kind in targets:
+    for layer, target, kind, preceding in targets:
         layer._relax_qsa_attention_retained = True  # Native Megatron retained-layer checkpoint hook.
         if target is layer:
             layer._relax_qsa_full_layer_retained = True
         else:
             _checkpoint_attention_input(layer, batches)
-        wrap_module(target, layer.layer_number, kind)
+        wrap_module(target, layer.layer_number, kind, preceding)
 
     original = decoder.forward
 
