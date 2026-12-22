@@ -3,11 +3,13 @@
 from argparse import Namespace
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from relax.backends.fsdp_turbo.model_utils import (
     _apply_mtp_detach_paths,
     _apply_param_freeze,
+    _patch_router_precision,
     _resolved_mtp_estimation_state,
     _resolved_ple_freeze_state,
     _resolved_vision_freeze_state,
@@ -161,6 +163,18 @@ def test_apply_mtp_detach_paths_sft_keeps_model_default():
     assert getattr(text_cfg, "mtp_detach_embedding", False) is False
     assert getattr(text_cfg, "mtp_detach_backbone", False) is False
     assert getattr(text_cfg, "mtp_detach_lm_head", False) is False
+
+
+def test_patch_router_precision_follows_env_switch(monkeypatch):
+    # The env stays the off switch in every training mode (RL included): enabled, the real
+    # patcher runs and a router-less model raises, proving the patch path executes;
+    # disabled, the build skips the patch. The resolver takes no mode input on purpose —
+    # SFT, RL and routing-replay builds share one router precision.
+    monkeypatch.setenv("RELAX_SFT_ROUTER_FP32", "1")
+    with pytest.raises(RuntimeError, match="no Qwen4ExpTextTopKRouter"):
+        _patch_router_precision(torch.nn.Module())
+    monkeypatch.setenv("RELAX_SFT_ROUTER_FP32", "0")
+    assert _patch_router_precision(torch.nn.Module()) == 0
 
 
 class _VisualTree(torch.nn.Module):

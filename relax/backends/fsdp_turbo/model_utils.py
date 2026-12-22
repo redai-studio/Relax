@@ -2296,6 +2296,22 @@ def _resolved_ple_freeze_state(model: torch.nn.Module) -> tuple[bool | None, boo
     return (_bucket_freeze_state(lookup_seen, lookup_frozen), _bucket_freeze_state(projection_seen, projection_frozen))
 
 
+def _patch_router_precision(model: torch.nn.Module) -> int:
+    """Patch the Qwen4 Exp routers to FP32 in every training mode.
+
+    Megatron trains an FP32 router, and a BF16 one flips near-tie top-k expert
+    routing, which spikes the GRPO recompute-vs-rollout ratios. The choice is
+    mode-independent on purpose: an SFT-trained checkpoint must not change
+    routing behavior when RL continues from it, and enabling routing replay
+    must not change the router precision either. ``RELAX_SFT_ROUTER_FP32`` (the
+    name predates the RL use; routing replay already requires it) stays the off
+    switch. Returns the number of patched routers.
+    """
+    if not Envs.RELAX_SFT_ROUTER_FP32:
+        return 0
+    return enable_qwen4_router_fp32(model)
+
+
 def _apply_mtp_detach_paths(text_cfg: Any, turbo_config: Any, *, sft_mode: bool) -> None:
     """Forward MTP detach flags onto the built text config.
 
@@ -2721,12 +2737,8 @@ def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
     # peak, especially with fp32 master weights.
     with torch.device("meta"):
         model = Qwen4ExpForConditionalGeneration(model_config)
-    # GRPO needs the patched FP32 router when rollout routing replay feeds the
-    # controller into the router forward; SFT already uses it for parity.
-    if is_sft_mode(args) or getattr(args, "use_rollout_routing_replay", False):
-        router_fp32 = Envs.RELAX_SFT_ROUTER_FP32
-        patched_routers = enable_qwen4_router_fp32(model) if router_fp32 else 0
-        logger.info(f"[qwen4_exp] router precision: fp32={router_fp32} patched_modules={patched_routers}")
+    patched_routers = _patch_router_precision(model)
+    logger.info(f"[qwen4_exp] router precision: fp32={Envs.RELAX_SFT_ROUTER_FP32} patched_modules={patched_routers}")
     install_model_optimizations(model, turbo_config, performance_options)
     if turbo_config.relax_performance.use_packing:
         from .packed_model import prepare_packing
