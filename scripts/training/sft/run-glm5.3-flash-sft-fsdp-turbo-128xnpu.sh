@@ -171,8 +171,15 @@ export no_proxy="${no_proxy:+$no_proxy,}127.0.0.1,localhost"
 export NO_PROXY="${NO_PROXY:+$NO_PROXY,}127.0.0.1,localhost"
 # Avoid spawning hundreds of idle Ray workers on high-core-count 910C hosts during driver connect.
 export RAY_prestart_worker_first_driver="${RAY_prestart_worker_first_driver:-0}"
-if [[ -z "${RELAX_ENTRYPOINT_MODE:-}" || ( -z "${MASTER_ADDR:-}" && -z "${RAY_ADDRESS:-}" ) ]]; then
-    echo "ERROR: Full 45-layer 128-die training (NNODES=$NNODES) requires an externally managed Ray cluster with RELAX_ENTRYPOINT_MODE and MASTER_ADDR (or RAY_ADDRESS) set." >&2
+case "${RELAX_ENTRYPOINT_MODE:-}" in
+    external|ray-job|spmd-multinode|npu-multinode) ;;
+    *)
+        echo "ERROR: Full 45-layer 128-die training (NNODES=$NNODES) requires an externally managed Ray cluster with RELAX_ENTRYPOINT_MODE set to external|ray-job|spmd-multinode|npu-multinode (got '${RELAX_ENTRYPOINT_MODE:-}')." >&2
+        exit 1
+        ;;
+esac
+if [[ -z "${MASTER_ADDR:-}" && -z "${RAY_ADDRESS:-}" ]]; then
+    echo "ERROR: Full 45-layer 128-die training (NNODES=$NNODES) requires MASTER_ADDR or RAY_ADDRESS to be set." >&2
     exit 1
 fi
 if [[ -n "${MASTER_ADDR:-}" && ",$no_proxy," != *",$MASTER_ADDR,"* ]]; then
@@ -221,8 +228,17 @@ for opt_key in (
 print(json.dumps(runtime))
 PY
 )
-ray job submit ${RAY_NO_WAIT:+--no-wait} ${SUBMISSION_ID:+--submission-id "${SUBMISSION_ID}"} \
-    --address="${RAY_ADDRESS:-http://${MASTER_ADDR}:8265}" \
-    ${WORKING_DIR:+--working-dir "${WORKING_DIR}"} \
-    --runtime-env-json="$RUNTIME_ENV_JSON" \
-    -- python3 -m relax.entrypoints.train "${args[@]}"
+submit_args=(
+    --address="${RAY_ADDRESS:-http://${MASTER_ADDR}:8265}"
+    --runtime-env-json="$RUNTIME_ENV_JSON"
+)
+if [[ "${RAY_NO_WAIT:-0}" == 1 ]]; then
+    submit_args+=(--no-wait)
+fi
+if [[ -n "${SUBMISSION_ID:-}" ]]; then
+    submit_args+=(--submission-id "$SUBMISSION_ID")
+fi
+if [[ -n "${WORKING_DIR:-}" ]]; then
+    submit_args+=(--working-dir "$WORKING_DIR")
+fi
+ray job submit "${submit_args[@]}" -- python3 -m relax.entrypoints.train "${args[@]}"

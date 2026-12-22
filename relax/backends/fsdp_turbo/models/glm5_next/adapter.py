@@ -248,27 +248,20 @@ def _restore_glm5_next_buffers(
             inv_freq = 1.0 / (module.theta ** (torch.arange(0, module.dim, 2, dtype=torch.float32) / module.dim))
             module.inv_freq = torch.nn.Buffer(inv_freq.to(device=device, dtype=torch.float32), persistent=False)
 
+    for name, buf in turbo.model.named_buffers():
+        if name.endswith("inv_freq") or name.endswith("e_score_correction_bias"):
+            buf.data = buf.data.to(device=device, dtype=torch.float32)
+        elif buf.is_floating_point():
+            buf.data = buf.data.to(device=device, dtype=compute_dtype)
+        else:
+            buf.data = buf.data.to(device=device)
+
     visual = getattr(getattr(turbo.model, "model", None), "visual", None)
     if visual_excluded and visual is not None:
         for param in visual.parameters():
             param.data = param.data.to(device=device, dtype=compute_dtype)
             param.requires_grad_(False)
-        for name, buf in visual.named_buffers():
-            if name.endswith("inv_freq"):
-                buf.data = buf.data.to(device=device, dtype=torch.float32)
-            elif buf.is_floating_point():
-                buf.data = buf.data.to(device=device, dtype=compute_dtype)
-            else:
-                buf.data = buf.data.to(device=device)
         visual.eval()
-
-    language_model = getattr(getattr(turbo.model, "model", None), "language_model", None)
-    if language_model is not None:
-        for name, buf in language_model.named_buffers():
-            if name.endswith("e_score_correction_bias"):
-                buf.data = buf.data.to(device=device, dtype=torch.float32)
-            else:
-                buf.data = buf.data.to(device=device)
 
 
 def build_glm5_next_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> torch.nn.Module:

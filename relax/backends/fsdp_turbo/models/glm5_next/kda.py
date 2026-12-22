@@ -19,6 +19,7 @@ logger = get_logger(__name__)
 _RELAX_KDA_BACKEND_ATTR = "_relax_glm5_kda_backend"
 _RELAX_KDA_IMPL_ATTR = "_relax_glm5_kda_impl"
 _RELAX_KDA_PREFER_ATTR = "_relax_glm5_kda_prefer_ascendc"
+_MISSING = object()
 
 
 def _is_missing_ascendc_module(exc: ModuleNotFoundError) -> bool:
@@ -30,7 +31,19 @@ def _is_missing_ascendc_module(exc: ModuleNotFoundError) -> bool:
     )
 
 
-def _restore_modules(inserted: dict[str, types.ModuleType | None]) -> None:
+def _restore_modules(
+    inserted: dict[str, types.ModuleType | None],
+    inserted_attrs: list[tuple[types.ModuleType, str, Any]] | None = None,
+) -> None:
+    if inserted_attrs:
+        for parent, attr_name, previous_attr in reversed(inserted_attrs):
+            if previous_attr is _MISSING:
+                try:
+                    delattr(parent, attr_name)
+                except AttributeError:
+                    pass
+            else:
+                setattr(parent, attr_name, previous_attr)
     for module_name, previous in inserted.items():
         if previous is None:
             sys.modules.pop(module_name, None)
@@ -38,7 +51,9 @@ def _restore_modules(inserted: dict[str, types.ModuleType | None]) -> None:
             sys.modules[module_name] = previous
 
 
-def _ensure_triton_ascend_kernels_alias() -> dict[str, types.ModuleType | None]:
+def _ensure_triton_ascend_kernels_alias() -> tuple[
+    dict[str, types.ModuleType | None], list[tuple[types.ModuleType, str, Any]]
+]:
     """Alias ``triton_ascend_kernels.attention.fla.kda.*`` to
     ``fla.ops.kda.*``.
 
@@ -51,9 +66,9 @@ def _ensure_triton_ascend_kernels_alias() -> dict[str, types.ModuleType | None]:
     """
     existing = sys.modules.get("triton_ascend_kernels")
     if existing is not None:
-        return {}
+        return {}, []
     if importlib.util.find_spec("triton_ascend_kernels") is not None:
-        return {}
+        return {}, []
 
     fla_kda_chunk = importlib.import_module("fla.ops.kda.chunk")
     fla_kda_gate = importlib.import_module("fla.ops.kda.gate")
@@ -61,6 +76,17 @@ def _ensure_triton_ascend_kernels_alias() -> dict[str, types.ModuleType | None]:
     fla_ops_utils = importlib.import_module("fla.ops.utils")
 
     inserted: dict[str, types.ModuleType | None] = {}
+    inserted_attrs: list[tuple[types.ModuleType, str, Any]] = []
+
+    def _bind_parent_attr(module_name: str, module: types.ModuleType) -> None:
+        if "." not in module_name:
+            return
+        parent_name, child_name = module_name.rsplit(".", 1)
+        parent = sys.modules.get(parent_name)
+        if parent is not None and not hasattr(parent, child_name):
+            inserted_attrs.append((parent, child_name, _MISSING))
+            setattr(parent, child_name, module)
+
     try:
         for module_name in (
             "triton_ascend_kernels",
@@ -74,6 +100,7 @@ def _ensure_triton_ascend_kernels_alias() -> dict[str, types.ModuleType | None]:
                 pkg.__spec__ = importlib.machinery.ModuleSpec(module_name, loader=None, is_package=True)
                 inserted[module_name] = None
                 sys.modules[module_name] = pkg
+            _bind_parent_attr(module_name, sys.modules[module_name])
         bindings = {
             "triton_ascend_kernels.attention.fla.kda.chunk": fla_kda_chunk,
             "triton_ascend_kernels.attention.fla.kda.gate": fla_kda_gate,
@@ -84,10 +111,11 @@ def _ensure_triton_ascend_kernels_alias() -> dict[str, types.ModuleType | None]:
             if module_name not in sys.modules:
                 inserted[module_name] = None
                 sys.modules[module_name] = target
+            _bind_parent_attr(module_name, sys.modules[module_name])
     except Exception:
-        _restore_modules(inserted)
+        _restore_modules(inserted, inserted_attrs)
         raise
-    return inserted
+    return inserted, inserted_attrs
 
 
 def _make_kda_wrapper(impl: Callable[..., Any], *, map_skip_recompute: bool) -> Callable[..., Any]:
@@ -129,7 +157,7 @@ def ensure_glm5_kda_backend(*, prefer_ascendc: bool = True) -> str:
         ):
             return installed_backend
 
-    inserted = _ensure_triton_ascend_kernels_alias()
+    inserted, inserted_attrs = _ensure_triton_ascend_kernels_alias()
     try:
         ft_npu_kda = importlib.import_module("fsdp_turbo.ops.npu.chunk_kda")
 
@@ -159,5 +187,5 @@ def ensure_glm5_kda_backend(*, prefer_ascendc: bool = True) -> str:
         setattr(ft_npu_kda, _RELAX_KDA_PREFER_ATTR, prefer_ascendc)
         return "fla_triton_ascend"
     except Exception:
-        _restore_modules(inserted)
+        _restore_modules(inserted, inserted_attrs)
         raise

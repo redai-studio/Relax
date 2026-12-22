@@ -355,9 +355,12 @@ def test_glm5_next_loads_expert_and_efsdp_shards(tmp_path: Path) -> None:
 
 def test_glm5_next_optimizer_param_groups_matches_megatron_semantics() -> None:
     assert is_megatron_no_decay_param("layers.0.input_layernorm.weight", (4096,))
+    assert is_megatron_no_decay_param("layers.0.attn_hc.scale", (3,))
     assert is_megatron_no_decay_param("layers.0.self_attn.forget_gate.A_log", (64,))
     assert is_megatron_no_decay_param("layers.0.self_attn.indexer.k_norm.bias", (128,))
     assert is_megatron_no_decay_param("layers.0.custom.bias", (2, 4))
+    assert is_megatron_no_decay_param("layers.0.scalar.bias", ())
+    assert not is_megatron_no_decay_param("layers.0.scalar_gain", ())
     assert not is_megatron_no_decay_param("layers.0.mlp.gate.weight", (288, 4096))
     assert not is_megatron_no_decay_param("layers.0.mlp.experts.gate_up_proj", (288, 4096, 4096))
 
@@ -369,6 +372,7 @@ def test_glm5_next_optimizer_param_groups_matches_megatron_semantics() -> None:
     inner.ln.register_parameter("weight", nn.Parameter(torch.ones(4), requires_grad=True))
     inner.ln.register_parameter("bias", nn.Parameter(torch.ones(4), requires_grad=True))
     inner.proj = nn.Linear(4, 4, bias=True)
+    inner.register_parameter("scalar_gain", nn.Parameter(torch.tensor(1.0), requires_grad=True))
     inner.experts = nn.Module()
     inner.experts.register_parameter("gate_up_proj", nn.Parameter(torch.ones(2, 4, 4), requires_grad=True))
     # Simulate an FSDP wrapper whose outer module is `turbo.model = inner` and where
@@ -382,6 +386,7 @@ def test_glm5_next_optimizer_param_groups_matches_megatron_semantics() -> None:
         "ln.bias": (4,),
         "proj.weight": (4, 4),
         "proj.bias": (4,),
+        "scalar_gain": (),
         "experts.gate_up_proj": (2, 4, 4),
         "sharded_2d_as_1d": (2, 4),
     }
@@ -390,13 +395,18 @@ def test_glm5_next_optimizer_param_groups_matches_megatron_semantics() -> None:
     turbo_wrapper.model = inner
     groups, stats = build_megatron_decay_param_groups(turbo_wrapper, weight_decay=0.01)
 
-    assert stats == {"decay": 3, "no_decay": 3, "excluded_frozen": 2}
+    assert stats == {"decay": 4, "no_decay": 3, "excluded_frozen": 2}
     assert len(groups) == 2
     assert groups[0]["weight_decay"] == pytest.approx(0.01)
     assert groups[1]["weight_decay"] == 0.0
     decay_ids = {id(p) for p in groups[0]["params"]}
     no_decay_ids = {id(p) for p in groups[1]["params"]}
-    assert decay_ids == {id(inner.proj.weight), id(inner.experts.gate_up_proj), id(inner.sharded_2d_as_1d)}
+    assert decay_ids == {
+        id(inner.proj.weight),
+        id(inner.scalar_gain),
+        id(inner.experts.gate_up_proj),
+        id(inner.sharded_2d_as_1d),
+    }
     assert no_decay_ids == {id(inner.ln.weight), id(inner.ln.bias), id(inner.proj.bias)}
     assert id(inner.visual.weight) not in decay_ids | no_decay_ids
     assert id(inner.visual.bias) not in decay_ids | no_decay_ids
@@ -1067,12 +1077,15 @@ def test_glm5_next_kda_backend_idempotent_fallback_and_arg_forwarding(monkeypatc
         monkeypatch.setitem(sys.modules, "fsdp_turbo.ops.npu.chunk_kda_ascendc", ascendc_mod)
         monkeypatch.setitem(sys.modules, "fla_npu", types.ModuleType("fla_npu"))
 
-        # Repeated calls must be idempotent and never raise `triton_ascend_kernels.__spec__ is None`.
+        # Repeated calls must be idempotent, wire parent attributes, and set valid ModuleSpec.
         assert ensure_glm5_kda_backend(prefer_ascendc=True) == "ascendc"
         ascendc_wrapper = npu_kda_mod._chunk_kda_impl
         assert ensure_glm5_kda_backend(prefer_ascendc=True) == "ascendc"
         assert npu_kda_mod._chunk_kda_impl is ascendc_wrapper
-        assert sys.modules["triton_ascend_kernels"].__spec__ is not None
+        root_alias = sys.modules["triton_ascend_kernels"]
+        assert root_alias.__spec__ is not None
+        assert root_alias.attention.fla.kda.chunk is sys.modules["fla.ops.kda.chunk"]
+        assert root_alias.attention.fla.kda.cumsum_kda is sys.modules["fla.ops.utils"]
 
         # Forwarding a 6th positional arg and bf16 A_log/dt_bias + skip_recompute must work cleanly.
         res = npu_kda_mod._chunk_kda_impl(
@@ -1265,3 +1278,128 @@ def test_actor_set_train_mode_respects_frozen_visual_eval_option() -> None:
     plain_frozen, vis_plain = _make(frozen_visual_eval=False, has_trainable_visual=False)
     plain_frozen._set_train_mode()
     assert vis_plain.training is True
+
+
+def test_restore_glm5_next_buffers_migrates_all_buffers_when_visual_unfrozen() -> None:
+    class _VisionRoPE(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.theta = 10000.0
+            self.dim = 4
+            self.register_buffer("inv_freq", torch.zeros(2, dtype=torch.bfloat16), persistent=False)
+
+    def _build_turbo() -> nn.Module:
+        visual = nn.Module()
+        visual.rope = _VisionRoPE()
+        visual.register_buffer("mean", torch.ones(2, dtype=torch.float32))
+        visual.register_buffer("index_table", torch.tensor([1, 2], dtype=torch.int64))
+        visual.proj = nn.Linear(2, 2, bias=False)
+
+        lm = nn.Module()
+        lm.register_buffer("e_score_correction_bias", torch.ones(4, dtype=torch.bfloat16))
+        lm.register_buffer("scale_buf", torch.ones(2, dtype=torch.float32))
+
+        backbone = nn.Module()
+        backbone.visual = visual
+        backbone.language_model = lm
+
+        inner = nn.Module()
+        inner.model = backbone
+        inner.register_buffer("top_level_buf", torch.ones(2, dtype=torch.float32))
+        turbo = nn.Module()
+        turbo.model = inner
+        return turbo
+
+    # Unfrozen visual (visual_excluded=False): all buffers across visual, language_model,
+    # and top-level must still be migrated/cast while visual remains in train mode.
+    turbo_unfrozen = _build_turbo()
+    glm5_next_adapter._restore_glm5_next_buffers(
+        turbo_unfrozen,
+        device=torch.device("cpu"),
+        compute_dtype=torch.bfloat16,
+        visual_excluded=False,
+        vision_rope_cls=_VisionRoPE,
+    )
+    inner_u = turbo_unfrozen.model
+    assert inner_u.model.visual.training is True
+    assert inner_u.model.visual.proj.weight.requires_grad is True
+    assert inner_u.model.visual.proj.weight.dtype == torch.float32
+    assert inner_u.model.visual.rope.inv_freq.dtype == torch.float32
+    assert inner_u.model.visual.mean.dtype == torch.bfloat16
+    assert inner_u.model.visual.index_table.dtype == torch.int64
+    assert inner_u.model.language_model.e_score_correction_bias.dtype == torch.float32
+    assert inner_u.model.language_model.scale_buf.dtype == torch.bfloat16
+    assert inner_u.top_level_buf.dtype == torch.bfloat16
+
+    # Frozen visual (visual_excluded=True): visual params are frozen/cast and visual enters eval().
+    turbo_frozen = _build_turbo()
+    glm5_next_adapter._restore_glm5_next_buffers(
+        turbo_frozen,
+        device=torch.device("cpu"),
+        compute_dtype=torch.bfloat16,
+        visual_excluded=True,
+        vision_rope_cls=_VisionRoPE,
+    )
+    inner_f = turbo_frozen.model
+    assert inner_f.model.visual.training is False
+    assert inner_f.model.visual.proj.weight.requires_grad is False
+    assert inner_f.model.visual.proj.weight.dtype == torch.bfloat16
+    assert inner_f.model.visual.mean.dtype == torch.bfloat16
+
+
+def test_load_turbo_config_preserves_glm5_model_flags_on_inline_json_and_yaml(monkeypatch, tmp_path: Path) -> None:
+    import sys
+    import types
+
+    from relax.backends.fsdp_turbo.turbo_config_utils import load_turbo_config
+
+    class _StrictModelConfig:
+        def __init__(self, num_hidden_layers: int | None = None) -> None:
+            self.num_hidden_layers = num_hidden_layers
+
+    class _FakeTurboConfig:
+        def __init__(self, model: _StrictModelConfig) -> None:
+            self.model = model
+            self.optimizer = SimpleNamespace()
+
+    def _drop_unknown_dict_to_dc(_cls, payload: dict[str, Any]) -> _FakeTurboConfig:
+        model_cfg = payload.get("model") or {}
+        return _FakeTurboConfig(_StrictModelConfig(num_hidden_layers=model_cfg.get("num_hidden_layers")))
+
+    fake_cfg_mod = types.ModuleType("fsdp_turbo.fsdp_turbo_config")
+    fake_cfg_mod.FSDPTurboConfig = _FakeTurboConfig
+    fake_cfg_mod._dict_to_dataclass = _drop_unknown_dict_to_dc
+    fake_cfg_mod.load_config_from_yaml = lambda _path: _FakeTurboConfig(_StrictModelConfig(num_hidden_layers=45))
+    monkeypatch.setitem(sys.modules, "fsdp_turbo", types.ModuleType("fsdp_turbo"))
+    monkeypatch.setitem(sys.modules, "fsdp_turbo.fsdp_turbo_config", fake_cfg_mod)
+
+    payload = {
+        "model": {
+            "num_hidden_layers": 45,
+            "dsa_implementation": "sfa",
+            "indexer_implementation": "triton",
+            "npu_fused_attention": 1,
+            "use_fused_clipped_swiglu": True,
+        }
+    }
+    json_cfg = load_turbo_config(json.dumps(payload))
+    assert json_cfg.model.dsa_implementation == "sfa"
+    assert json_cfg.model.indexer_implementation == "triton"
+    assert json_cfg.model.npu_fused_attention is True
+    assert json_cfg.model.use_fused_clipped_swiglu is True
+
+    yaml_path = tmp_path / "glm5.yaml"
+    yaml_path.write_text(
+        "model:\n"
+        "  num_hidden_layers: 45\n"
+        "  dsa_implementation: sfa\n"
+        "  indexer_implementation: triton\n"
+        "  npu_fused_attention: 0\n"
+        "  use_fused_clipped_swiglu: false\n",
+        encoding="utf-8",
+    )
+    yaml_cfg = load_turbo_config(str(yaml_path))
+    assert yaml_cfg.model.dsa_implementation == "sfa"
+    assert yaml_cfg.model.indexer_implementation == "triton"
+    assert yaml_cfg.model.npu_fused_attention is False
+    assert yaml_cfg.model.use_fused_clipped_swiglu is False
