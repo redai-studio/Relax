@@ -247,8 +247,8 @@ def test_sglang_engine_shutdown_for_recovery_counts_only_running_processes(sglan
         process.close()
 
 
-@pytest.mark.parametrize("node_rank", [0, 1])
-def test_launch_server_process_returns_owned_process_and_only_head_waits(monkeypatch, sglang_engine_module, node_rank):
+@pytest.mark.parametrize("node_rank,gated", [(0, False), (1, False), (0, True)])
+def test_launch_server_process_only_waits_for_ungated_head(monkeypatch, sglang_engine_module, node_rank, gated):
     module = sglang_engine_module
     events = []
 
@@ -265,14 +265,15 @@ def test_launch_server_process_returns_owned_process_and_only_head_waits(monkeyp
     monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
     server_args = SimpleNamespace(node_rank=node_rank, url=lambda: "http://worker:8000", api_key="api_key")
 
-    assert module.launch_server_process(server_args) is process
+    gate = Mock() if gated else None
+    assert module.launch_server_process(server_args, launch_gate=gate) is process
 
     multiprocessing.set_start_method.assert_called_once_with("spawn", force=True)
     multiprocessing.Process.assert_called_once_with(
-        target=module._launch_server_with_patches, args=(server_args, 123, False, None)
+        target=module._launch_server_with_patches, args=(server_args, 123, False, gate)
     )
     process.start.assert_called_once_with()
-    if node_rank == 0:
+    if node_rank == 0 and not gated:
         assert events == ["start", "wait"]
         wait.assert_called_once()
         assert wait.call_args.kwargs["base_url"] == "http://worker:8000"
@@ -282,6 +283,53 @@ def test_launch_server_process_returns_owned_process_and_only_head_waits(monkeyp
     else:
         assert events == ["start"]
         wait.assert_not_called()
+
+
+@pytest.mark.parametrize("nodes,ip,expected", [(1, "", ""), (2, "", "192.0.2.2"), (2, "192.0.2.3", "192.0.2.3")])
+def test_genrm_child_waits_for_ownership_before_launch(monkeypatch, sglang_engine_module, nodes, ip, expected):
+    module = sglang_engine_module
+    events = []
+    monkeypatch.setenv("HOST_IP", "192.0.2.1")
+    monkeypatch.setenv("SGLANG_HOST_IP", ip)
+    monkeypatch.setattr(module, "get_host_info", lambda: ("worker", "192.0.2.2"))
+    monkeypatch.setattr(module, "multiprocessing", Mock())
+    monkeypatch.setattr(module.os, "setsid", lambda: events.append("session"))
+    monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", False, raising=False)
+    monkeypatch.setattr(sys.modules["sglang.srt.utils"], "kill_itself_when_parent_died", lambda: None, raising=False)
+    server = ModuleType("sglang.srt.entrypoints.http_server")
+    server.launch_server = lambda *args, **kwargs: events.append(("launch", os.environ["SGLANG_HOST_IP"]))
+    monkeypatch.setitem(sys.modules, server.__name__, server)
+    gate = SimpleNamespace(acquire=lambda: events.append("gate"))
+    module._launch_server_with_patches(SimpleNamespace(nnodes=nodes), os.getppid(), launch_gate=gate)
+    assert events == ["session", "gate", ("launch", expected)]
+
+
+def test_genrm_shutdown_requires_session_exit_within_deadline(monkeypatch, sglang_engine_module):
+    engine = object.__new__(sglang_engine_module.GenRMEngine)
+    engine.process = Mock(pid=123, exitcode=None)
+    clock = Mock()
+    clock.monotonic.return_value = 0
+
+    def advance(delay):
+        clock.monotonic.return_value += delay
+
+    clock.sleep.side_effect = advance
+    monkeypatch.setattr(sglang_engine_module, "time", clock)
+    process = Mock()
+    process.children.return_value = []
+    process.is_running.side_effect = lambda: clock.monotonic() < 35
+    monkeypatch.setattr("psutil.Process", lambda pid: process)
+    confirm = Mock(side_effect=[False, True])
+    monkeypatch.setattr("relax.utils.process_utils.server_session_exited", confirm)
+    with pytest.raises(TimeoutError):
+        engine.shutdown_elastic(timeout=5)
+    assert clock.monotonic() == pytest.approx(5)
+    confirm.assert_not_called()
+    with pytest.raises(TimeoutError):
+        engine.shutdown_elastic(timeout=60)
+    confirm.assert_called_once_with(123, timeout=pytest.approx(30, abs=0.2))
+    engine.shutdown_elastic(timeout=5)
+    assert engine._elastic_exit_confirmed and process.kill.called
 
 
 def test_launch_server_process_uses_env_admin_key_for_health_flush(monkeypatch, sglang_engine_module):
