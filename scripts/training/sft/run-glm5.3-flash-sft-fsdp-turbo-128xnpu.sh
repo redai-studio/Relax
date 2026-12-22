@@ -59,35 +59,72 @@ else
     CHAT_TEMPLATE_KWARGS='{"reasoning_effort":"high","clear_thinking":false,"enable_thinking":true}'
 fi
 
-args=(
+CLUSTER_ARGS=(
     --resource "{\"sft\":[1,0],\"actor\":[1,${TOTAL_DEVICES}]}"
-    --nnodes "$NNODES" --num-gpus-per-node "$NUM_GPUS_PER_NODE" --colocate
-    --train-backend fsdp_turbo --turbo-config "$TURBO_CONFIG"
-    --hf-checkpoint "$HF_CHECKPOINT"
-    --loss-type sft --num-epoch "${NUM_EPOCH:-1}"
-    --rollout-batch-size "$GLOBAL_BATCH_SIZE" --global-batch-size "$GLOBAL_BATCH_SIZE" --micro-batch-size 1
-    --max-tokens-per-gpu 32768 --seq-length 32768 --rollout-max-context-len 32768
-    --calculate-per-token-loss --use-dynamic-batch-size
-    --sft-max-in-flight-steps 1 --num-data-storage-units 1
-    --prompt-data "$DATA_PATH" --input-key messages --tool-key tools
-    --apply-chat-template-kwargs "$CHAT_TEMPLATE_KWARGS"
-    --multimodal-keys '{"image":"images"}' --image-max-token-num 1024
-    --sft-ignore-empty-think --sft-invalid-multimodal-strategy skip --sft-oversize-strategy skip
-    --seed "${SEED:-42}" --balance-data
-    --sft-prefetch-num-workers 16 --sft-prefetch-buffer-size 256 --sft-tq-timeout-minutes 120
+    --nnodes "$NNODES"
+    --num-gpus-per-node "$NUM_GPUS_PER_NODE"
+    --colocate
     --distributed-timeout-minutes 120
+)
+
+BACKEND_ARGS=(
+    --train-backend fsdp_turbo
+    --turbo-config "$TURBO_CONFIG"
+    --hf-checkpoint "$HF_CHECKPOINT"
     --freeze-params-name-list '^model[.]visual[.]'
 )
+
+TRAIN_ARGS=(
+    --loss-type sft
+    --num-epoch "${NUM_EPOCH:-1}"
+    --rollout-batch-size "$GLOBAL_BATCH_SIZE"
+    --global-batch-size "$GLOBAL_BATCH_SIZE"
+    --micro-batch-size 1
+    --max-tokens-per-gpu 32768
+    --seq-length 32768
+    --rollout-max-context-len 32768
+    --calculate-per-token-loss
+    --use-dynamic-batch-size
+    --seed "${SEED:-42}"
+    --balance-data
+)
 if [[ -n "${NUM_STEPS:-}" ]]; then
-    args+=(--num-rollout "$NUM_STEPS")
+    TRAIN_ARGS+=(--num-rollout "$NUM_STEPS")
 fi
 if [[ -n "${SFT_LOGITS_CHUNK_SIZE:-}" ]]; then
-    args+=(--sft-chunked-logits --sft-logits-chunk-size "$SFT_LOGITS_CHUNK_SIZE")
+    TRAIN_ARGS+=(
+        --sft-chunked-logits
+        --sft-logits-chunk-size "$SFT_LOGITS_CHUNK_SIZE"
+    )
 fi
+
+DATA_ARGS=(
+    --prompt-data "$DATA_PATH"
+    --input-key messages
+    --tool-key tools
+    --apply-chat-template-kwargs "$CHAT_TEMPLATE_KWARGS"
+    --multimodal-keys '{"image":"images"}'
+    --image-max-token-num 1024
+    --sft-ignore-empty-think
+    --sft-invalid-multimodal-strategy skip
+    --sft-oversize-strategy skip
+    --sft-max-in-flight-steps 1
+    --num-data-storage-units 1
+    --sft-prefetch-num-workers 16
+    --sft-prefetch-buffer-size 256
+    --sft-tq-timeout-minutes 120
+)
 if [[ -n "${DATA_PAD_SIZE_MULTIPLIER:-}" ]]; then
-    args+=(--data-pad-size-multiplier "$DATA_PAD_SIZE_MULTIPLIER")
+    DATA_ARGS+=(--data-pad-size-multiplier "$DATA_PAD_SIZE_MULTIPLIER")
 fi
-args+=("$@")
+
+args=(
+    "${CLUSTER_ARGS[@]}"
+    "${BACKEND_ARGS[@]}"
+    "${TRAIN_ARGS[@]}"
+    "${DATA_ARGS[@]}"
+    "$@"
+)
 if [[ "${DRY_RUN:-0}" == 1 ]]; then
     printf '%q ' python3 -m relax.entrypoints.train "${args[@]}"
     printf '\n'
