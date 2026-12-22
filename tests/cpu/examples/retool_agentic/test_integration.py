@@ -341,6 +341,7 @@ def test_chunked_draws_and_checkpoint_resume_match_original(tokenizer, tmp_path)
         save=str(tmp_path / "save"),
         load=None,
         reward_key=None,
+        advantage_estimator="grpo",
         agentic_custom_advantage_path=None,
         dump_agentic_obs_media=False,
     )

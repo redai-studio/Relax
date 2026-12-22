@@ -4,7 +4,7 @@
 
 当前脚本直接加载官方 `qwen4_moe` checkpoint，训练与 rollout 均使用 **BF16 KV**。它不等价于 Miles 默认的 FP4 KV 训练，不能把 smoke 成功报告为已经复现其 95 步效果。原生接入沿用 [Relax #894](https://github.com/redai-studio/Relax/pull/894) 的模型注册和 tokenizer 适配思路，保留本实验的 BF16 数值路径。
 
-Megatron 原生模型注册复用 main 中的 `relax/models/qwen4/bridge.py`（[#892](https://github.com/redai-studio/Relax/pull/892)），本 recipe 不再增加 Megatron 注册补丁。Rollout 仍需要镜像包含本 PR 的 SGLang `v0.5.21.patch` 适配；只更新 Relax Python 代码不足以让旧版 SGLang 识别原生模型。CUDA 12 / CUDA 13 使用同一适配，无需修改源 checkpoint 的 `config.json`。
+Megatron 原生模型注册复用 main 中的 `relax/models/qwen4/bridge.py`（[#892](https://github.com/redai-studio/Relax/pull/892)），本 recipe 不再增加 Megatron 注册补丁。Rollout 仍需要镜像包含本 PR 的 SGLang `v1.0.0.patch` 适配；只更新 Relax Python 代码不足以让旧版 SGLang 识别原生模型。CUDA 12 / CUDA 13 使用同一适配，无需修改源 checkpoint 的 `config.json`。
 
 ## 配置与对照
 

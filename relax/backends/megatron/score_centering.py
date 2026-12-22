@@ -191,9 +191,18 @@ class _ScoreCenteringLogProbs(torch.autograd.Function):
         return grad_logits, None, None, None, None, None, None, None, None, None
 
 
-def score_centering_logits(logits, ids, spans, process_group, *, args, with_entropy, topk_k=0):
+def score_centering_logits(
+    logits: torch.Tensor,
+    ids: torch.Tensor,
+    spans: list[tuple[int, int]],
+    process_group: Any,
+    *,
+    args: Namespace,
+    with_entropy: bool,
+    topk_k: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Normalize sampled and candidate scores over the unpadded vocabulary."""
-    vocab_size = args.score_centering_vocab_size
+    vocab_size = getattr(args, "score_centering_vocab_size", None)
     if vocab_size is None or vocab_size <= 0:
         raise ValueError("Score centering requires the model's unpadded vocabulary size.")
     return _ScoreCenteringLogProbs.apply(

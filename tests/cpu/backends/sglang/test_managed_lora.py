@@ -12,6 +12,7 @@ import dataclasses
 import io
 import json
 import pickle
+import runpy
 import sys
 import typing
 import uuid
@@ -59,32 +60,39 @@ def runtime(monkeypatch):
         dataclass=dataclasses.dataclass,
     )
     definitions("srt/utils/aio_rwlock.py", ["RWLock", "_ReaderLock", "_WriterLock"], ns)
-    definitions("srt/utils/common.py", ["ConcurrentCounter"], ns)
+    # v1 keeps the counter in the registry and splits serialization out of common.
+    serialization = sglang_source_path("srt/utils/common.py").with_name("serialization.py")
+    counter = "srt/lora/lora_registry.py" if serialization.is_file() else "srt/utils/common.py"
+    definitions(counter, ["ConcurrentCounter"], ns)
     definitions("srt/lora/lora_registry.py", ["LoRARef", "LoRARegistry", "LoRARequestLease"], ns)
     registry = ModuleType("sglang.srt.lora.lora_registry")
     registry.__dict__.update(ns)
     monkeypatch.setitem(sys.modules, registry.__name__, registry)
 
     utils = ModuleType("sglang.srt.utils")
-    ns.update(
-        io=io,
-        ForkingPickler=ForkingPickler,
-        pybase64=base64,
-        pickle=pickle,
-        binascii=binascii,
-        SerializedTensorPayload=typing.Union[str, bytes, bytearray, memoryview],
-    )
-    definitions(
-        "srt/utils/common.py",
-        [
-            "MultiprocessingSerializer",
-            "SafeUnpickler",
-            "_looks_like_pickle_payload",
-            "normalize_serialized_named_tensor_payload",
-            "normalize_serialized_named_tensor_payloads",
-        ],
-        ns,
-    )
+    if serialization.is_file():
+        helpers = runpy.run_path(str(serialization))
+        ns.update({name: helpers[name] for name in helpers["__all__"]})
+    else:
+        ns.update(
+            io=io,
+            ForkingPickler=ForkingPickler,
+            pybase64=base64,
+            pickle=pickle,
+            binascii=binascii,
+            SerializedTensorPayload=typing.Union[str, bytes, bytearray, memoryview],
+        )
+        definitions(
+            "srt/utils/common.py",
+            [
+                "MultiprocessingSerializer",
+                "SafeUnpickler",
+                "_looks_like_pickle_payload",
+                "normalize_serialized_named_tensor_payload",
+                "normalize_serialized_named_tensor_payloads",
+            ],
+            ns,
+        )
     utils.MultiprocessingSerializer = ns["MultiprocessingSerializer"]
     utils.normalize_serialized_named_tensor_payloads = ns["normalize_serialized_named_tensor_payloads"]
     monkeypatch.setitem(sys.modules, utils.__name__, utils)
@@ -302,6 +310,7 @@ class Engine:
             enable_lora=True,
             tp_size=1,
             dp_size=1,
+            attn_dp_size=1,
             pp_size=1,
             disaggregation_mode="null",
             speculative_algorithm=None,
@@ -755,6 +764,7 @@ def tokenizer_methods(runtime):
         "_wait_for_request_unpaused",
         "_raise_if_request_aborted",
         "_handle_batch_request",
+        "_dispatch_batch_requests",
         "_collect_batch_responses",
         "_init_req_state",
         "_register_child_rid",
@@ -882,6 +892,7 @@ async def test_request_failure_releases_only_after_scheduler_terminal(runtime, d
         max_thinking_tokens=None,
         routed_dp_rank=None,
         return_prompt_token_ids=False,
+        return_routed_experts=False,
         return_logprob=False,
         stream=False,
         normalize_batch_and_arguments=lambda: None,
@@ -933,7 +944,9 @@ async def test_request_failure_releases_only_after_scheduler_terminal(runtime, d
         await manager.generate_request(obj).__anext__()
     if dispatched:
         assert manager.lora_registry.request_count(ref.lora_id) == 1
-        terminal = SimpleNamespace(rid=obj.rid, abort_message=None, finished_reason=None, weight_versions=None)
+        terminal = SimpleNamespace(
+            rid=obj.rid, abort_message=None, finished_reason=None, weight_versions=None, prefill_weight_versions=None
+        )
         manager._handle_abort_req(terminal)
         manager._handle_abort_req(terminal)
     await asyncio.gather(*manager._lora_release_tasks)
@@ -963,13 +976,22 @@ async def test_parallel_batch_keeps_lease_through_prefix_and_all_children(runtim
         Counter=Counter,
         IntEnum=IntEnum,
         total_ordering=total_ordering,
+        envs=SimpleNamespace(SGLANG_MAX_BATCH_REQS_PER_HTTP_REQ=SimpleNamespace(get=lambda: 32)),
     )
     monkeypatch.setitem(sys.modules, module.__name__, module)
     helpers = []
-    for source, name in (
-        ("srt/model_executor/forward_batch_info.py", "CaptureHiddenMode"),
-        ("srt/managers/schedule_batch.py", "get_return_hidden_states_mode"),
-    ):
+    if path.with_name("req_types.py").is_file():
+        sources = (
+            ("srt/sampling/sampling_params.py", "validate_n"),
+            ("srt/model_executor/forward_mode.py", "CaptureHiddenMode"),
+            ("srt/managers/req_types.py", "get_return_hidden_states_mode"),
+        )
+    else:
+        sources = (
+            ("srt/model_executor/forward_batch_info.py", "CaptureHiddenMode"),
+            ("srt/managers/schedule_batch.py", "get_return_hidden_states_mode"),
+        )
+    for source, name in sources:
         helpers.extend(
             node
             for node in ast.parse(sglang_source_path(source).read_text()).body
@@ -1015,7 +1037,8 @@ async def test_parallel_batch_keeps_lease_through_prefix_and_all_children(runtim
         assert len(manager.rid_to_state) == 2
         assert {name: manager.lora_registry.request_count(ref.lora_id) for name, ref in refs.items()} == expected
         assert prompt.lora_id == (refs[prompt.lora_path].lora_id if prompt.lora_path else None)
-        return SimpleNamespace(rid=prompt.rid, sampling_params=SimpleNamespace(), stream=False)
+        sampling = SimpleNamespace(for_sample=lambda index: SimpleNamespace())
+        return SimpleNamespace(rid=prompt.rid, sampling_params=sampling, stream=False)
 
     manager._tokenize_one_request = tokenize
     dispatched = []

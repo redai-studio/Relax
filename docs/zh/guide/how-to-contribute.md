@@ -153,7 +153,7 @@ def compute_reward(
 ) -> float:
     """
     计算生成响应的奖励分数。
-    
+
     Args:
         response: 模型生成的响应
         ground_truth: 真实数据

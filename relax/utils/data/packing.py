@@ -6,6 +6,25 @@ from argparse import Namespace
 from math import lcm
 
 
+def needs_unsplit_forward(args: Namespace, has_mm_inputs: bool = False) -> bool:
+    """Whether the model packs its own VL inputs and splits them across CP
+    ranks."""
+    if getattr(args, "mimo_local_image_cp", False):
+        return False
+    return not getattr(args, "multimodal_input_packer_path", None) and (
+        has_mm_inputs or getattr(args, "is_vl_model", False) or getattr(args, "uses_unsplit_forward", False)
+    )
+
+
+def padded_token_budget(max_tokens: int, pad_size: int) -> int:
+    if pad_size <= 0 or max_tokens < pad_size:
+        raise ValueError(
+            "CP padding must fit within max_tokens_per_gpu: "
+            f"max_tokens_per_gpu={max_tokens}, local_pad_size={pad_size}"
+        )
+    return (max_tokens // pad_size) * pad_size
+
+
 def vl_cp_document_alignment(args: Namespace, tp_size: int, cp_size: int) -> int:
     # The Qwen3.8 SFT recipes need a complete MXFP8 tile per local shard.
     local_rows = 32 if args.qwen38_sft_mok_packing else 2

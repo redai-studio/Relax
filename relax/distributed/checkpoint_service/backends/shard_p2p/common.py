@@ -108,7 +108,29 @@ def endpoint_identity_dict(device: torch.device, generation: str = "shard-p2p") 
     return result
 
 
-IPC_DTYPES = {str(dtype): dtype for dtype in (torch.bfloat16, torch.uint8, torch.float8_e4m3fn, torch.float32)}
+IPC_DTYPES = {
+    str(dtype): dtype for dtype in (torch.bfloat16, torch.float16, torch.uint8, torch.float8_e4m3fn, torch.float32)
+}
+
+
+def shard_p2p_quantization_supported(args: Any, quantization_config: Any) -> bool:
+    """Return True when online quantized Shard P2P direct sync supports
+    ``quantization_config`` on the current runtime."""
+    if not quantization_config:
+        return True
+    if not isinstance(quantization_config, dict):
+        return False
+    quant_method = quantization_config.get("quant_method")
+    if quant_method == "compressed-tensors":
+        return quantization_config.get("format") == "mxfp4-pack-quantized"
+    if quant_method == "fp8":
+        from relax.backends.megatron.weight_conversion.processors.quantizer_fp8 import resolve_fp8_block_quant_policy
+
+        try:
+            return resolve_fp8_block_quant_policy(args, quantization_config) is not None
+        except Exception:
+            return False
+    return False
 
 
 def shard_p2p_admission_reason(
@@ -120,11 +142,10 @@ def shard_p2p_admission_reason(
 ) -> str | None:
     """Return None when Shard P2P weight sync is admitted, else a short
     rejection reason."""
-    if not getattr(args, "use_shard_p2p_weight_sync", False):
+    if not args.use_shard_p2p_weight_sync:
         return "disabled"
-    train_backend = getattr(args, "train_backend", None)
-    if train_backend is not None and train_backend != "megatron":
-        return f"unsupported train_backend={train_backend!r}"
+    if args.train_backend != "megatron":
+        return f"unsupported train_backend={args.train_backend!r}"
     if accelerator_type is None:
         from relax.utils import device as device_utils
 
@@ -145,8 +166,13 @@ def shard_p2p_admission_reason(
         return "LoRA enabled"
     if quantization_config is None:
         quantization_config = getattr(args, "quantization_config", None)
-    if quantization_config:
-        return "quantized weight sync enabled"
+    if quantization_config and not shard_p2p_quantization_supported(args, quantization_config):
+        qmethod = (
+            quantization_config.get("quant_method")
+            if isinstance(quantization_config, dict)
+            else type(quantization_config).__name__
+        )
+        return f"unsupported quantized weight sync ({qmethod!r})"
     if getattr(args, "use_megatron_fsdp", False):
         return "Megatron FSDP enabled"
     if getattr(args, "sglang_speculative_algorithm", None):
@@ -155,8 +181,13 @@ def shard_p2p_admission_reason(
         int(getattr(args, "sglang_dp_size", 1) or 1),
         int(getattr(args, "sglang_data_parallel_size", 1) or 1),
     )
-    enable_dp_attn = bool(getattr(args, "sglang_enable_dp_attention", False))
-    if sglang_dp > 1 and not enable_dp_attn:
+    # v1 counts replicas and attention groups separately. Legacy DP attention
+    # uses the same dp_size for both, so only consult its flag on older engines.
+    attn_dp = getattr(args, "sglang_attn_dp_size", None)
+    enable_dp_attn = (
+        int(attn_dp) > 1 if attn_dp is not None else bool(getattr(args, "sglang_enable_dp_attention", False))
+    )
+    if sglang_dp > 1 and (attn_dp is not None or not enable_dp_attn):
         return f"data parallelism without DP attention enabled (dp_size={sglang_dp})"
     sglang_pp = max(
         int(getattr(args, "sglang_pp_size", 1) or 1),

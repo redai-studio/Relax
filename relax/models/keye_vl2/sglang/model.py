@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Keye on SGLang 0.5.21, with paged sparse decode and eager prefill.
+"""Keye on SGLang with paged sparse decode and eager prefill.
 
 The index cache participates in SGLang's existing KV memory saver region.
 Overlap scheduling and speculative decoding are unsupported.
@@ -22,7 +22,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_req_to_token_pool, get_token_to_kv_pool
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.qwen3_moe import Qwen3MoeAttention, Qwen3MoeForCausalLM, Qwen3MoeModel
-from sglang.srt.runtime_context import get_model, get_parallel
+from sglang.srt.runtime_context import get_model, get_parallel, process_model_config
 
 from relax.models.keye_vl2.indexer import KeyeIndexer, indexer_scores
 from relax.models.keye_vl2.norm import RMSNorm as StableRMSNorm
@@ -31,16 +31,6 @@ from relax.models.keye_vl2.topk import dsa_topk_indices
 from relax.models.keye_vl2.vision import build_vision, image_features
 
 from .ops import expert_forward, paged_decode, paged_scores, rope
-
-
-try:
-    from sglang.srt.runtime_context import process_model_config
-except ImportError:
-    # SGLang 0.5.17 keeps the resolved ModelConfig on ServerArgs.
-    from sglang.srt.runtime_context import get_server_args
-
-    def process_model_config() -> Any:
-        return get_server_args().get_model_config()
 
 
 def padded_linear(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
@@ -144,7 +134,7 @@ class KeyeAttention(Qwen3MoeAttention):
         iq = hadamard_transform(rope(iq, rope_positions, self.rope_theta), scale=0.125)
         ik = hadamard_transform(rope(ik, rope_positions, self.rope_theta), scale=0.125)
         pool = get_token_to_kv_pool()
-        pool.set_kv_buffer(self.attn, KVWriteLoc(forward_batch.out_cache_loc, None), k, v)
+        pool.set_kv_buffer(self.attn, KVWriteLoc.for_batch(forward_batch), k, v)
         if not hasattr(pool, "keye_index_cache"):
             pool.keye_index_cache = {}
         layer_id = self.attn.layer_id

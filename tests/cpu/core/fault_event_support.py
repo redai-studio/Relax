@@ -258,5 +258,6 @@ def config(**kwargs):
         loss_type=None,
         autoscaler_config=None,
         enable_affinity=True,
+        train_backend="megatron",
     )
     return Namespace(**{**values, **kwargs})

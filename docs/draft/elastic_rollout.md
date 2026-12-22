@@ -146,7 +146,7 @@ class ScaleOutRequest:
     created_at: float                  # 创建时间戳
     updated_at: float                  # 最后更新时间戳
     timeout_secs: float                # 超时时间
-    
+
     # 追踪信息
     engine_ids: list[str]              # 已创建/连接的引擎 ID 列表
     failed_engines: list[str]          # 失败的引擎 ID
@@ -166,16 +166,16 @@ Content-Type: application/json
 
 {
   "mode": "ray_native",  // 必填: "ray_native" | "external"
-  
+
   // ray_native 模式参数
   "num_replicas": 6,           // 目标副本总数（绝对值，幂等：重复调用结果一致）
-  
+
   // external 模式参数
   "external_engine_addrs": [   // 外部引擎地址列表
     "192.168.1.100:8000",
     "198.51.100.101:8000"
   ],
-  
+
   // 通用参数
   "timeout_secs": 300.0,      // (可选) 超时时间，默认 300s
   "model_name": "default"     // (可选) 目标模型名，默认 "default"
@@ -281,7 +281,7 @@ GET /rollout/engines
 async def scale_out_ray_native(request: ScaleOutRequest) -> None:
     # 1. 资源申请阶段
     request.status = "CREATING"
-    
+
     # 1.1 创建新的 EngineGroup
     # 注意：skip_dcs_registration=True，scaled-out 引擎不注册到 DCS
     new_group = EngineGroup(
@@ -297,10 +297,10 @@ async def scale_out_ray_native(request: ScaleOutRequest) -> None:
         is_scaled_out=True,
         skip_dcs_registration=True,  # 跳过 DCS 注册
     )
-    
+
     # 1.2 启动引擎 (非阻塞，返回 Ray ObjectRef)
     init_handles, port_cursors = new_group.start_engines()
-    
+
     # 1.3 等待引擎启动 (带超时)
     try:
         ray.get(init_handles, timeout=request.timeout_secs)
@@ -309,7 +309,7 @@ async def scale_out_ray_native(request: ScaleOutRequest) -> None:
         request.error_message = "Engine startup timeout"
         await self._rollback_engines(new_group)
         return
-    
+
     # 2. 健康检查阶段
     request.status = "HEALTH_CHECKING"
     for engine in new_group.engines:
@@ -318,14 +318,14 @@ async def scale_out_ray_native(request: ScaleOutRequest) -> None:
             request.error_message = f"Health check failed for engine {engine}"
             await self._rollback_engines(new_group)
             return
-    
+
     # 3. 权重同步延迟到 Actor 的 DCS 同步完成后
     # 注意：不在扩容时同步权重，而是等待 Actor 调用 sync_weights_for_scaled_out_engines()
     # 这样可以避免 DCS 拓扑管理的复杂性
-    
+
     # 4. Router 注册
     await self._register_engines_to_router(new_group.engines)
-    
+
     # 5. 加入活跃引擎池
     self.server.engine_groups.append(new_group)
     request.status = "READY"
@@ -345,11 +345,11 @@ async def scale_out_ray_native(request: ScaleOutRequest) -> None:
 async def scale_out_external(request: ScaleOutRequest) -> None:
     # 1. 连接阶段
     request.status = "CONNECTING"
-    
+
     new_engines = []
     for addr in request.external_engine_addrs:
         host, port = addr.split(":")
-        
+
         # 1.1 创建 SGLangEngine actor (连接模式)
         # 注意：skip_dcs_registration=True，外部引擎不注册到 DCS
         engine = SGLangEngine.options(
@@ -361,7 +361,7 @@ async def scale_out_external(request: ScaleOutRequest) -> None:
             worker_type="regular",
             skip_dcs_registration=True,  # 跳过 DCS 注册
         )
-        
+
         # 1.2 初始化连接
         try:
             ray.get(engine.init.remote(
@@ -377,20 +377,20 @@ async def scale_out_external(request: ScaleOutRequest) -> None:
             request.error_message = f"Failed to connect to {addr}: {e}"
             await self._rollback_engines(new_engines)
             return
-        
+
         new_engines.append(engine)
-    
+
     # 2. 健康检查
     request.status = "HEALTH_CHECKING"
     # ... 同 ray_native
-    
+
     # 3. 权重同步延迟到 Actor 的 DCS 同步完成后
     # 注意：不在扩容时同步权重，而是等待 Actor 调用 sync_weights_for_scaled_out_engines()
-    
+
     # 4. Router 注册 (如果使用本地 router)
     if not request.external_router_addr:
         await self._register_engines_to_router(new_engines)
-    
+
     # 5. 创建 EngineGroup 并加入
     new_group = EngineGroup(
         args=self.args,
@@ -420,19 +420,19 @@ async def _register_engines_to_router(self, engines: list[SGLangEngine]) -> None
     for engine in engines:
         if engine.node_rank != 0:
             continue
-        
+
         payload = {
             "url": f"http://{engine.server_host}:{engine.server_port}",
             "worker_type": engine.worker_type,
         }
-        
+
         response = requests.post(
             f"http://{self.router_ip}:{self.router_port}/workers",
             json=payload,
             timeout=30,
         )
         response.raise_for_status()
-        
+
         # Router 返回 worker_id
         worker_info = response.json()
         engine.router_worker_id = worker_info.get("id")
@@ -447,7 +447,7 @@ async def _register_engines_to_router(self, engines: list[SGLangEngine]) -> None
 async def sync_weights_for_scaled_out_engines(self, model_name: str = "default") -> dict:
     """
     为 scaled-out 引擎同步权重。
-    
+
     在 Actor 的 update_weights_fully_async() 完成后调用。
     使用 P2P Direct Sync 从 seed engine 同步权重。
     """
@@ -458,17 +458,17 @@ async def sync_weights_for_scaled_out_engines(self, model_name: str = "default")
             for engine in group.engines:
                 if engine is not None:
                     scaled_out_engines.append(engine)
-    
+
     if not scaled_out_engines:
         return {"success": True, "synced_count": 0}
-    
+
     # 使用 Direct Sync 从 seed engine 同步
     success = await self._sync_weights_from_seed_engine(
         scaled_out_engines,
         timeout=180.0,
         model_name=model_name,
     )
-    
+
     return {
         "success": success,
         "synced_count": len(scaled_out_engines) if success else 0,
@@ -490,7 +490,7 @@ async def sync_weights_for_scaled_out_engines(self, model_name: str = "default")
 async def _rollback_engines(self, engines: list[SGLangEngine] | EngineGroup) -> None:
     """
     清理失败的引擎。
-    
+
     步骤：
     1. 从 Router 注销
     2. 从 DCS coordinator 注销
@@ -500,21 +500,21 @@ async def _rollback_engines(self, engines: list[SGLangEngine] | EngineGroup) -> 
     """
     if isinstance(engines, EngineGroup):
         engines = engines.all_engines
-    
+
     for engine in engines:
         if engine is None:
             continue
-        
+
         try:
             # 1. 从 Router 注销
             await engine.shutdown.remote()  # 内部会调用 Router API
-            
+
             # 2. 从 DCS coordinator 注销
             await engine.unregister_dcs.remote()
-            
+
             # 3. Kill Ray actor
             ray.kill(engine)
-            
+
         except Exception as e:
             logger.warning(f"Failed to rollback engine {engine}: {e}")
 ```
@@ -661,13 +661,13 @@ Content-Type: application/json
 {
   // 二选一，num_replicas > 0 时优先使用，忽略 target_engines
   "num_replicas": 4,          // 预期缩容到的目标副本数（幂等：重复调用结果一致）
-  
+
   // 仅当 num_replicas = 0 时生效
   "target_engines": [         // 待移除引擎的地址或 ID 列表
     "192.168.1.100:8000",
     "engine_uuid_xxxx"
   ],
-  
+
   // 通用参数
   "force": false,             // 是否强制缩容（跳过等待在途请求，直接 kill）
   "timeout_secs": 120.0,      // (可选) 总体超时时间，默认 120s
@@ -756,12 +756,12 @@ GET /rollout/scale_in/{request_id}
 ```python
 async def _scale_in(self, request: ScaleInRequest) -> None:
     """缩容主流程，在 RolloutManager 中执行。"""
-    
+
     # 1. 引擎选择阶段
     srv = self._get_rollout_server()
     selected = self._select_engines_for_removal(request, srv)
     # selected 是 list[tuple[EngineGroup, int]] —— (group, node0_idx)
-    
+
     if not selected:
         if request.num_replicas > 0:
             # 幂等：已达到或低于目标副本数，直接完成
@@ -769,29 +769,29 @@ async def _scale_in(self, request: ScaleInRequest) -> None:
             return
         request.update_status(ScaleInStatus.FAILED, "No engines selected for removal")
         return
-    
+
     # dry-run 模式：仅返回预览
     if request.dry_run:
         request.selected_engines = [f"group_{g.rank_offset}_engine_{idx}" for g, idx in selected]
         request.update_status(ScaleInStatus.COMPLETED)
         return
-    
+
     # 2. Drain 阶段：隔离流量 + 处理在途请求
     request.update_status(ScaleInStatus.DRAINING)
-    
+
     # 通知 HealthMonitor 不要恢复这些引擎（传入 node0_idx 作为 engine id）
     for group, node0_idx in selected:
         self.health_monitor.mark_intentionally_removed(node0_idx)
-    
+
     await self._drain_engines(
         engine_infos=selected,
         timeout=request.timeout_secs * 0.4,  # Drain 占总超时的 40%
         force=request.force,
     )
-    
+
     # 3. 移除阶段：清理资源
     request.update_status(ScaleInStatus.REMOVING)
-    
+
     for group, node0_idx in selected:
         engine_id = f"group_{group.rank_offset}_engine_{node0_idx}"
         try:
@@ -800,10 +800,10 @@ async def _scale_in(self, request: ScaleInRequest) -> None:
         except Exception as e:
             logger.warning(f"Failed to remove engine {engine_id}: {e}")
             request.failed_engines.append(engine_id)
-    
+
     # 4. 清理 EngineGroup 引用
     self._cleanup_engine_groups(srv)
-    
+
     # 5. 更新状态
     if request.failed_engines and not request.removed_engines:
         request.update_status(ScaleInStatus.FAILED, f"All {len(request.failed_engines)} engines failed to remove")
@@ -821,11 +821,11 @@ def _select_engines_for_removal(self, request: ScaleInRequest, srv) -> list:
     缩容优先级：
     1. LIFO: 优先缩减最后加入的 EngineGroup (最近扩容的)
     2. 在同一 EngineGroup 内从后往前选 node0_idx
-    
+
     行为由请求参数决定（无需 mode 字段）：
     - num_replicas > 0: 按数量缩容，num_replicas 是目标副本数（绝对值）
     - num_replicas = 0 + target_engines: 按目标缩容
-    
+
     返回: list[tuple[EngineGroup, int]]  —— (group, node0_idx)
     """
     candidates = []
@@ -874,11 +874,11 @@ async def _drain_engines(self, engine_infos: list, timeout: float, force: bool) 
                 )
             except Exception as e:
                 logger.warning(f"Failed to mark engine unhealthy in router: {e}")
-    
+
     if force:
         # 强制模式：直接跳过等待
         return
-    
+
     # 2. 等待在途请求完成（带超时）
     start_time = time.time()
     while time.time() - start_time < timeout:
@@ -894,7 +894,7 @@ async def _drain_engines(self, engine_infos: list, timeout: float, force: bool) 
 async def _remove_engine(self, group: EngineGroup, node0_idx: int, shutdown_timeout: float) -> None:
     """
     移除单个引擎（含多节点 tensor parallel 切片）。
-    
+
     步骤：
     1. 从 DCS Coordinator 注销（仅对注册了 DCS 的引擎有效，scaled-out 引擎跳过）
     2. 关闭 SGLang 进程（内部会调用 unregister_from_router，释放 GPU 显存和端口）
@@ -903,24 +903,24 @@ async def _remove_engine(self, group: EngineGroup, node0_idx: int, shutdown_time
     nodes_per_engine = max(1, self.args.rollout_num_gpus_per_engine // self.args.num_gpus_per_node)
     physical_start = node0_idx * nodes_per_engine
     physical_end = (node0_idx + 1) * nodes_per_engine
-    
+
     for phys_idx in range(physical_start, physical_end):
         engine = group.all_engines[phys_idx]
         if engine is None:
             continue
-        
+
         try:
             # 1. 从 DCS coordinator 注销（scaled-out 引擎的 checkpoint_engine_client 为 None，跳过）
             await engine.unregister_dcs.remote()
         except Exception as e:
             logger.warning(f"Failed to unregister DCS for engine at phys_idx={phys_idx}: {e}")
-        
+
         try:
             # 2. 关闭 SGLang 进程（内部调用 unregister_from_router）
             ray.get(engine.shutdown.remote(), timeout=shutdown_timeout)
         except Exception:
             pass  # shutdown 失败时由下面的 ray.kill 兜底
-        
+
         # 3. Kill Ray actor
         ray.kill(engine)
         group.all_engines[phys_idx] = None
@@ -929,18 +929,18 @@ async def _remove_engine(self, group: EngineGroup, node0_idx: int, shutdown_time
 def _cleanup_engine_groups(self, srv) -> None:
     """
     清理空的 EngineGroup。
-    
+
     - 如果某个 EngineGroup 的所有引擎都被移除（all_engines 全为 None），移除整个 group
     - group.pg 是元组 (placement_group, bundle_indices, gpu_ids)，释放时取 pg[0]
     """
     empty_groups = []
-    
+
     for group in srv.engine_groups:
         if all(e is None for e in group.all_engines):
             empty_groups.append(group)
             if group.pg is not None:
                 ray.util.remove_placement_group(group.pg[0])
-    
+
     for group in empty_groups:
         srv.engine_groups.remove(group)
 ```
