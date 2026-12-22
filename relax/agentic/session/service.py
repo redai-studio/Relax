@@ -4468,7 +4468,7 @@ class AgenticSessionShard:
                     await self._generation_backend.release_routing_key(
                         session.session_id, timeout_s=_BACKEND_CONTROL_TIMEOUT_S
                     )
-                except Exception:
+                except Exception as error:
                     self._observe_session(
                         session,
                         "cleanup",
@@ -4477,7 +4477,11 @@ class AgenticSessionShard:
                         category="infra",
                         reason="router binding release was not confirmed",
                     )
-                    raise
+                    # HTTPStatusError cannot be reconstructed by Ray. Preserve
+                    # the routing failure and the group's confirmed CPU releases.
+                    raise RuntimeGroupError(
+                        f"Router binding release failed for {session.session_id}: {error}"
+                    ) from error
             release_error = await self._release_lora_session(session)
             if release_error is not None:
                 raise RuntimeGroupError(f"LoRA session release failed for {session.session_id}: {release_error}")

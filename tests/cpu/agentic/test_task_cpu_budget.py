@@ -812,3 +812,32 @@ async def test_partial_cleanup_receipt_releases_only_confirmed_members(cleanup_p
         assert await asyncio.wait_for(owner.acquire_task_cpus("all", {"all": 4}), 2) == "default"
     else:
         await _check_partial_release(owner, "lost")
+
+
+@pytest.mark.asyncio
+async def test_router_cleanup_failure_preserves_cpu_receipts_across_ray():
+    import httpx
+    from ray.exceptions import RayError, RayTaskError
+
+    from relax.agentic.pipeline import RuntimeGroupError
+    from tests.cpu.agentic.test_eager_session_generation import harness
+
+    async with harness(agent_env=["AGENT_REQUIRE_RESOURCE_RELEASE=1"], router_decode_policy="session_least_load") as h:
+        stream = await h.prepare()
+        h.shard._resource_release_receipts = {}
+        h.shard._closed = True
+        for process in h.processes.values():
+            process.resource_released = True
+        request = httpx.Request("POST", "http://router/session_routes/close")
+        response = httpx.Response(503, request=request)
+
+        async def fail_seal(session_id, *, timeout_s):
+            response.raise_for_status()
+
+        h.shard._generation_backend.release_routing_key = fail_seal
+        with pytest.raises((httpx.HTTPStatusError, RuntimeGroupError)) as raised:
+            await h.shard.drop_group(stream.group_id)
+        envelope = RayTaskError("drop_group", "trace", raised.value)
+        restored = RayError.from_bytes(envelope.to_bytes()).as_instanceof_cause()
+        assert isinstance(restored, RuntimeGroupError)
+        assert set(restored.released_session_ids) == set(h.processes)
