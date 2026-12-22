@@ -1,5 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import weakref
+
 import pytest
 import torch
 
@@ -242,7 +244,7 @@ def test_qsa_checkpoint_reuses_sparse_output_after_two_whole_tensor_transfers(mo
 
     monkeypatch.setattr(fused, "launch", observe)
     state = offload._CheckpointOutputs(runtime, owner, 4, "QSA", None, offload._Window(), offload._Window(), False)
-    owner._relax_activation_outputs = lambda: state
+    owner._relax_activation_outputs = weakref.ref(state)
     actual = checkpoint(qsa_cp._with_replay(run), *inputs, use_reentrant=True)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
     for slot, _ in state.entries:
@@ -254,8 +256,17 @@ def test_qsa_checkpoint_reuses_sparse_output_after_two_whole_tensor_transfers(mo
         assert len(sent) == count
         assert sent[-1].nbytes == q.nbytes
         sent[-1].done.result(timeout=15).synchronize()
-    actual.backward(grad)
+    del state
+    actual.backward(grad, retain_graph=True)
     assert calls == ["fwd", "dq", "dkv"]
+    assert owner._relax_activation_outputs() is not None
+    for x, dx in zip(inputs, reference, strict=True):
+        torch.testing.assert_close(x.grad, dx, atol=0, rtol=0)
+        x.grad = None
+    actual.backward(grad)
+    assert calls == ["fwd", "dq", "dkv", "dq", "dkv"]
+    # Keep the checkpoint output alive to model delayed graph collection.
+    assert owner._relax_activation_outputs() is None
     for x, dx in zip(inputs, reference, strict=True):
         torch.testing.assert_close(x.grad, dx, atol=0, rtol=0)
 
