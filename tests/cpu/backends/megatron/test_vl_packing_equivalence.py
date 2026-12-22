@@ -91,15 +91,18 @@ def test_vl_packing_matches_independent_samples_logits_and_gradients(monkeypatch
 
 
 @pytest.mark.parametrize(
-    "expected_rows",
+    "expected_rows, expected_predictors",
     [
-        ([0, 5, 6, 7], [1, 2, 3, 4, 8]),
-        ([6], [0, 5, 7], [1, 4, 8], [2, 3]),
+        # Document rows 6 and 2 predict the first text tokens after the images.
+        # Each predictor is (CP rank, local row) in document order.
+        (([0, 5, 6, 7], [1, 2, 3, 4, 8]), ((0, 2), (1, 0))),
+        (([6], [0, 5, 7], [1, 4, 8], [2, 3]), ((1, 1), (2, 0))),
         # At CP8 the last rank sees only text and padding across both documents.
-        ([6], [0, 7], [1, 8], [2], [3], [4], [5], []),
+        (([6], [0, 7], [1, 8], [2], [3], [4], [5], []), ((6, 0), (2, 0))),
     ],
+    ids=["cp2", "cp4", "cp8"],
 )
-def test_cp_image_rows_match_each_packed_document(monkeypatch, expected_rows):
+def test_cp_image_rows_match_each_packed_document(monkeypatch, expected_rows, expected_predictors):
     data = _load_data_module(monkeypatch)
     cp_size = len(expected_rows)
     # The first image crosses ranks; the second document needs padding.
@@ -136,6 +139,5 @@ def test_cp_image_rows_match_each_packed_document(monkeypatch, expected_rows):
         mm = batch["multimodal_train_inputs"]
         assert mm["image_feature_indices"].tolist() == expected
         assert mm["image_slot_count"] == 9
-        # Only the first text token after each image is supervised.
-        # Its predictor belongs to the rank holding the last image row.
-        assert [rows.numel() for _, rows in batch["selective_logit_rows"]] == [int(5 in expected), int(8 in expected)]
+        selected = [rows.tolist() for _, rows in batch["selective_logit_rows"]]
+        assert selected == [[row] if rank == owner else [] for owner, row in expected_predictors]
