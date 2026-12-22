@@ -20,7 +20,7 @@ from tests.cpu.backends.megatron.test_score_centering_loss import _args, _backen
 )
 def test_response_head_matches_dense_values_and_all_gradients(monkeypatch, dtype, entropy_coef, frozen_trunk):
     loss, _ = _backend(monkeypatch)
-    args = _args(log_probs_chunk_size=2, entropy_coef=entropy_coef)
+    args = _args(log_probs_chunk_size=4, entropy_coef=entropy_coef)
     _, tokens, ids = _score_inputs()
     torch.manual_seed(817)
     hidden = torch.randn(1, 8, 4, dtype=dtype).requires_grad_(not frozen_trunk)
@@ -60,7 +60,7 @@ def test_response_head_matches_dense_values_and_all_gradients(monkeypatch, dtype
         torch.testing.assert_close(hidden.grad, expected_hidden.grad, rtol=rtol, atol=atol)
         assert not torch.count_nonzero(hidden.grad[:, :1])
         assert not torch.count_nonzero(hidden.grad[:, 7:])
-    assert projected_rows and max(projected_rows) <= 2
+    assert projected_rows and max(projected_rows) <= args.log_probs_chunk_size
     assert sum(projected_rows) == 12  # six response rows, forward and checkpoint replay
     if entropy_coef == 0:
         assert not actual[2].requires_grad
@@ -87,14 +87,15 @@ def test_reference_head_without_candidates_excludes_padded_vocab(monkeypatch):
 
 
 @pytest.mark.parametrize("entropy_coef", [0.0, 0.1])
-def test_response_head_policy_loss_keeps_host_batch_and_current_metrics(monkeypatch, entropy_coef):
+@pytest.mark.parametrize("recompute", [False, True])
+def test_response_head_policy_loss_keeps_host_batch_and_current_metrics(monkeypatch, entropy_coef, recompute):
     loss, _ = _backend(monkeypatch)
     monkeypatch.setattr(loss, "compute_policy_opd_loss", lambda **kwargs: (None, {}))
     _, tokens, ids = _score_inputs()
     args = _args(
         entropy_coef=entropy_coef,
         log_probs_chunk_size=2,
-        recompute_loss_function=True,
+        recompute_loss_function=recompute,
         recompute_loss_function_use_reentrant=False,
     )
     batch = {

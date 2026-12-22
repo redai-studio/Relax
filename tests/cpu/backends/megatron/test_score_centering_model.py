@@ -13,8 +13,8 @@ def _args(**overrides):
     values = dict(
         loss_type="policy_loss",
         advantage_estimator="score_centering",
-        recompute_loss_function=True,
-        recompute_loss_function_use_reentrant=True,
+        recompute_loss_function=False,
+        recompute_loss_function_use_reentrant=False,
     )
     values.update(overrides)
     return Namespace(**values)
@@ -24,7 +24,6 @@ def _args(**overrides):
     "option",
     [
         "overlap_grad_reduce",
-        "defer_embedding_wgrad_compute",
         "overlap_moe_expert_parallel_comm",
         "enable_mtp_training",
         "fp8",
@@ -32,36 +31,26 @@ def _args(**overrides):
     ],
 )
 def test_sc_response_head_rejects_incompatible_schedule(monkeypatch, option):
-    monkeypatch.setenv("RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD", "1")
+    monkeypatch.setenv("RELAX_RL_SELECTIVE_LOGITS", "1")
     with pytest.raises(ValueError, match=option):
         _use_rl_selective_logits(_args(**{option: True}))
 
 
-@pytest.mark.parametrize("option", ["recompute_loss_function", "recompute_loss_function_use_reentrant"])
-def test_sc_response_head_requires_reentrant_checkpoint(monkeypatch, option):
-    monkeypatch.setenv("RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD", "1")
-    with pytest.raises(ValueError, match="reentrant loss recomputation"):
-        _use_rl_selective_logits(_args(**{option: False}))
-
-
 def test_sc_response_head_is_opt_in_and_leaves_other_algorithms_unchanged(monkeypatch):
     monkeypatch.delenv("RELAX_RL_SELECTIVE_LOGITS", raising=False)
-    monkeypatch.delenv("RELAX_GRPO_CHUNKED_LM_HEAD", raising=False)
-    monkeypatch.delenv("RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD", raising=False)
     assert not _use_rl_selective_logits(_args())
-    monkeypatch.setenv("RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD", "1")
-    assert _use_rl_selective_logits(_args())
-    assert not _use_rl_selective_logits(_args(advantage_estimator="grpo"))
     monkeypatch.setenv("RELAX_RL_SELECTIVE_LOGITS", "0")
     assert not _use_rl_selective_logits(_args())
     monkeypatch.setenv("RELAX_RL_SELECTIVE_LOGITS", "1")
+    assert _use_rl_selective_logits(_args())
+    assert not _use_rl_selective_logits(_args(advantage_estimator="gspo"))
     assert not _use_rl_selective_logits(_args(loss_type="sft"))
 
 
 def test_combined_schedule_is_rejected_at_train_entry_before_mutation(monkeypatch):
     from relax.backends.megatron import model as module
 
-    monkeypatch.setenv("RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD", "1")
+    monkeypatch.setenv("RELAX_RL_SELECTIVE_LOGITS", "1")
     args = _args(overlap_moe_expert_parallel_comm=True)
     monkeypatch.setattr(module, "get_args", lambda: args)
 

@@ -50,7 +50,7 @@ def test_policy_loss_and_accumulated_gradients_match_dense(monkeypatch, cp_size,
         eps_clip=0.2,
         eps_clip_high=0.2,
         entropy_coef=entropy_coef,
-        sft_logits_chunk_size=3,
+        log_probs_chunk_size=3,
         calculate_per_token_loss=True,
         global_batch_size=4,
         recompute_loss_function=False,
@@ -128,7 +128,7 @@ def test_policy_loss_and_accumulated_gradients_match_dense(monkeypatch, cp_size,
                     assert projected_rows == ([1, 1] if response_only else [])
                 elif response_only:
                     assert projected_rows
-                    assert all(0 < n <= args.sft_logits_chunk_size for n in projected_rows)
+                    assert all(0 < n <= args.log_probs_chunk_size for n in projected_rows)
                 losses.append(loss.detach())
                 metrics.append(log["values"])
                 normalizers.append(normalizer)

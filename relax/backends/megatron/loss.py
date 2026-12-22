@@ -365,24 +365,23 @@ def _chunked_log_probs(
     unfused_wgrad: bool = False,
     with_entropy: bool = False,
     with_entropy_grad: bool = False,
-    allow_fused_ce: bool = True,
-    log_probs_chunk_size: int = -1,
-    preserve_rng_state: bool = True,
+    rl_algorithm: str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Project bounded blocks. SFT and GRPO pass one target per row.
 
     Score Centering passes [sampled, *candidates] even when only the sampled
     token is requested, since its normalization excludes vocabulary padding.
     """
+    allow_fused_ce = rl_algorithm is None and not with_entropy
 
     def project_and_score(hidden: torch.Tensor, targets: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
         chunk_logits, _ = lm_head_forward(hidden)
-        if targets.ndim == 2:
+        if rl_algorithm == "score_centering":
             values, entropy, _ = score_centering_logits(
                 chunk_logits[:, 0], targets, [(0, targets.size(0))], tp_group, args=args, with_entropy=with_entropy
             )
             return values, entropy
-        if allow_fused_ce and not with_entropy and ce_implementation("LOGPROB") == "te":
+        if allow_fused_ce and ce_implementation("LOGPROB") == "te":
             if args.rollout_temperature != 1.0:
                 raise ValueError("TE logprob CE requires rollout_temperature=1")
             return -te_cross_entropy(chunk_logits, targets.unsqueeze(1), tp_group).squeeze(1), None
@@ -395,7 +394,6 @@ def _chunked_log_probs(
             tp_group,
             with_entropy=with_entropy,
             with_entropy_grad=with_entropy_grad,
-            chunk_size=log_probs_chunk_size,
         )
         return chunk_log_prob.squeeze(-1), entropy
 
@@ -415,7 +413,7 @@ def _chunked_log_probs(
         hidden = hidden_states[start:stop].unsqueeze(1)
 
         fused_ce = getattr(lm_head_forward, "_relax_fused_linear_ce", None)
-        if allow_fused_ce and not with_entropy and fused_ce is not None and Envs.RELAX_SFT_FUSED_LINEAR_CE:
+        if allow_fused_ce and fused_ce is not None and Envs.RELAX_SFT_FUSED_LINEAR_CE:
             fused_losses = fused_ce(hidden, targets[start:stop], args.rollout_temperature)
             if fused_losses is not None:
                 # The fused Function retains no vocab activations and already
@@ -437,7 +435,7 @@ def _chunked_log_probs(
                 hidden,
                 labels,
                 use_reentrant=use_reentrant,
-                preserve_rng_state=preserve_rng_state,
+                preserve_rng_state=rl_algorithm != "grpo",
             )
         else:
             log_prob, entropy = project_and_score(hidden, labels)
@@ -460,7 +458,6 @@ def _score_policy_responses(
     candidate_ids: list[torch.Tensor] | None,
 ) -> dict[str, list[torch.Tensor]]:
     """Score the response slices already assigned to this CP rank."""
-    chunk_size = args.log_probs_chunk_size if is_score_centering else args.sft_logits_chunk_size
     if (
         torch.is_grad_enabled()
         and getattr(args, "overlap_grad_reduce", False)
@@ -468,21 +465,17 @@ def _score_policy_responses(
     ):
         raise RuntimeError("Chunked GRPO head requires deferred DDP head-bucket gradient sync")
 
-    def score(block: torch.Tensor, labels: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
-        return _chunked_log_probs(
-            block,
-            labels,
-            args=args,
-            lm_head_forward=lm_head_forward,
-            tp_group=tp_group,
-            chunk_size=chunk_size if chunk_size > 0 else 1024,
-            recompute=True,
-            with_entropy=with_entropy,
-            with_entropy_grad=with_entropy_grad,
-            allow_fused_ce=False,
-            log_probs_chunk_size=args.log_probs_chunk_size,
-            preserve_rng_state=is_score_centering,
-        )
+    score = partial(
+        _chunked_log_probs,
+        args=args,
+        lm_head_forward=lm_head_forward,
+        tp_group=tp_group,
+        chunk_size=args.log_probs_chunk_size if args.log_probs_chunk_size > 0 else 1024,
+        recompute=True,
+        with_entropy=with_entropy,
+        with_entropy_grad=with_entropy_grad,
+        rl_algorithm=args.advantage_estimator,
+    )
 
     result: dict[str, list[torch.Tensor]] = {"log_probs": []}
     if with_entropy:
@@ -638,13 +631,10 @@ def get_log_probs_and_entropy(
             rollout candidates. SC also aligns candidate rows to contiguous
             allgather-CP logits before scoring.
         non_loss_data: Unused; kept for API compatibility.
-        lm_head_forward: If set, ``logits`` is actually hidden_states; we defer
-            the lm_head into this loss path and chunk the matmul at
-            ``args.sft_logits_chunk_size`` so the full ``[B, S, V/TP]`` logits
-            never materialize. SFT requires ``with_entropy=False`` and
-            ``with_topk=False``. Score centering uses ``args.log_probs_chunk_size``
-            and supports entropy plus scoring saved candidate IDs; collecting
-            new per-rank top-k indices is unsupported.
+        lm_head_forward: If set, ``logits`` contains hidden states. RL projects
+            response rows in blocks of ``args.log_probs_chunk_size``. Score
+            Centering can also score saved candidate IDs. SFT uses
+            ``args.sft_logits_chunk_size`` without entropy or top-k collection.
 
     Returns:
         Tuple of:

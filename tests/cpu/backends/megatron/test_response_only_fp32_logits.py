@@ -94,7 +94,7 @@ def test_chunked_grpo_main_head_loss_and_gradients(monkeypatch, cp_size, cp_rank
         opd_token_selection=None,
         eps_clip=0.2,
         eps_clip_high=0.2,
-        sft_logits_chunk_size=3,
+        log_probs_chunk_size=3,
         entropy_coef=entropy_coef,
         overlap_grad_reduce=True,
         recompute_loss_function=False,
@@ -162,7 +162,7 @@ def test_chunked_grpo_main_head_loss_and_gradients(monkeypatch, cp_size, cp_rank
     )
     torch.testing.assert_close(got_loss, want_loss, rtol=0, atol=0)
     torch.testing.assert_close(got_metrics, want_metrics, rtol=0, atol=0)
-    assert max(call_sizes) <= args.sft_logits_chunk_size
+    assert max(call_sizes) <= args.log_probs_chunk_size
     assert sum(call_sizes) == max(1, token_count)
     got_loss.backward()
     want_loss.backward()
@@ -183,9 +183,8 @@ def test_chunked_grpo_main_bypass_preserves_detached_mtp_calls(monkeypatch):
         untie_embeddings_and_output_weights=True,
     )
     monkeypatch.delenv("RELAX_RL_SELECTIVE_LOGITS", raising=False)
-    monkeypatch.delenv("RELAX_GRPO_CHUNKED_LM_HEAD", raising=False)
     assert not use_head(args)
-    monkeypatch.setenv("RELAX_GRPO_CHUNKED_LM_HEAD", "1")
+    monkeypatch.setenv("RELAX_RL_SELECTIVE_LOGITS", "1")
     assert use_head(args)
     with pytest.raises(ValueError, match="detach"):
         use_head(_args(**(vars(args) | {"mtp_detach_paths": ()})))
@@ -378,7 +377,7 @@ def test_chunked_mtp_lora_sp_guard_covers_grpo_only_opt_in(monkeypatch):
         mtp_only_training=False,
         cross_entropy_loss_fusion=False,
     )
-    monkeypatch.delenv("RELAX_GRPO_CHUNKED_LM_HEAD", raising=False)
+    monkeypatch.delenv("RELAX_RL_SELECTIVE_LOGITS", raising=False)
     monkeypatch.delenv("RELAX_GRPO_CHUNKED_MTP_LOSS", raising=False)
     training._validate_chunked_mtp_lora_head(args, [chunk])
 
