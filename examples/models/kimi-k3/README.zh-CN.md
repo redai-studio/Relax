@@ -10,7 +10,9 @@ K3.1 只保留 `scripts/run-kimi-k3.1-pro-sft.sh`（全参）和 `scripts/run-ki
 
 | Variable                                                   | Full SFT             | LoRA                |
 | ---------------------------------------------------------- | -------------------- | ------------------- |
-| `NUM_GPUS` / `TP_SIZE` / `PP_SIZE` / `CP_SIZE` / `EP_SIZE` | 128 / 4 / 4 / 8 / 32 | 64 / 4 / 4 / 4 / 16 |
+| `NUM_GPUS` / `TP_SIZE` / `PP_SIZE` / `CP_SIZE` / `EP_SIZE` | 128 / 2 / 4 / 4 / 32 | 64 / 4 / 4 / 4 / 16 |
+| `PP_FIRST_LAYERS` / `PP_LAST_LAYERS`                       | 23 / 22              | 23 / 22             |
+| `MAX_TOKENS_PER_GPU`                                       | 8192                 | 1024                |
 | `NUM_ROLLOUT`                                              | 1000                 | 200                 |
 | `GLOBAL_BATCH_SIZE`                                        | 512                  | 128                 |
 | `TRAIN_FILE` / `RAW_TEXT`                                  | train.parquet / 0    | train.parquet / 0   |
@@ -27,7 +29,7 @@ TRAIN_FILE=train.parquet NUM_ROLLOUT=1000 LR_DECAY_STEPS=1000 EXP_NAME=k31-lora 
 TRAIN_FILE=train.absolute-images.jsonl GLOBAL_BATCH_SIZE=128 MAX_TOKENS_PER_GPU=16384 NUM_ROLLOUT=241 LR_DECAY_STEPS=241 EXP_NAME=k31-aim bash scripts/entrypoint/ray-job.sh examples/models/kimi-k3/scripts/run-kimi-k3.1-pro-sft.sh
 ```
 
-全参 SFT 默认使用分块 GPU-AdamW 优化器卸载（`OPTIMIZER_OFFLOAD_MODE=chunked`、比例 `0.7`、`--store-param-remainders`），如需切回 CPU 优化器卸载（LoRA 默认）可设置 `OPTIMIZER_OFFLOAD_MODE=cpu`。`run-kimi-k3.1-pro-sft.sh` 默认开启 DSA 复用及融合索引器（`RELAX_KIMI_K31_DSA_SELECTION_REUSE=1`、`RELAX_KIMI_K31_DSA_FUSED_INDEXER=1`），如需严格基线对照可显式置 `0`。模型权重单独保存（`SAVE_OPTIMIZER=0`）不能精确恢复 Adam 状态。
+全参 SFT 默认采用 `TP2/PP4[23,24,24,22]/CP4/EP32`（`TP*CP=8` 保持机内 NVLink）、`MAX_TOKENS_PER_GPU=8192`、LPT DP 均衡与 `binpack`（`SFT_DP_BALANCE_STRATEGY=lpt`、`SFT_PACKING_STRATEGY=binpack`）、分块 GPU-AdamW 优化器卸载（`OPTIMIZER_OFFLOAD_MODE=chunked`、比例 `0.65`、`--store-param-remainders`、`--empty-unused-memory-level 0`）、梯度归约/参数聚合/专家 wgrad 通信重叠与 `--moe-router-fusion`、`RELAX_SFT_SELECTIVE_LOGITS=1` 以及 DSA 选点复用和融合索引器（`RELAX_KIMI_K31_DSA_SELECTION_REUSE=1`、`RELAX_KIMI_K31_DSA_FUSED_INDEXER=1`）。如需切回 CPU 优化器卸载（LoRA 默认）可设置 `OPTIMIZER_OFFLOAD_MODE=cpu`，其余参数均支持环境变量覆盖。模型权重单独保存（`SAVE_OPTIMIZER=0`）不能精确恢复 Adam 状态。
 
 ## 概述
 
@@ -223,23 +225,30 @@ Kimi K3 支持共卡 GRPO，rollout 使用原生 MXFP4 权重。训练保留 BF1
 
 **所有 rollout 节点**都必须安装仓库提供的 SGLang v1.0.0 patch。重载钩子在更新 MXFP4 重打包、融合 decode buffer、MLA 投影和 AttnRes 缓存时保持已捕获的运行时存储地址。Router 支持注销和重新注册 worker，旧请求和健康检查不会影响同 URL 的新 worker。PP 权重转换广播清理后的配置副本，避免权重已收集后再次执行 TP/EP 集合通信。
 
-| 脚本                                                                         | 布局                                           | 用途                                                    |
-| ---------------------------------------------------------------------------- | ---------------------------------------------- | ------------------------------------------------------- |
-| `scripts/training/text/run-kimi-k3-5l-8xgpu-grpo.sh`                         | 训练 TP2/EP4/ETP1，rollout TP8；8 卡           | 5 层/128 专家减配 checkpoint，纯文本 DAPO math 冒烟验证 |
-| `examples/models/kimi-k3/scripts/run-kimi-k3-openr1mm-128xblackwell-grpo.sh` | 训练 TP4/PP4/CP2/EP32/ETP1；128×280G Blackwell | 包含视觉联合训练的全参多模 OpenR1-MM GRPO               |
+| 脚本                                                                               | 布局                                                               | 用途                                                           |
+| ---------------------------------------------------------------------------------- | ------------------------------------------------------------------ | -------------------------------------------------------------- |
+| `scripts/training/text/run-kimi-k3-5l-8xgpu-grpo.sh`                               | 训练 TP2/EP4/ETP1，rollout TP8；8 卡                               | 5 层/128 专家减配 checkpoint，纯文本 DAPO math 冒烟验证        |
+| `examples/models/kimi-k3/scripts/run-kimi-k3-openr1mm-128xblackwell-grpo.sh`       | 训练 TP2/PP4\[23,24,24,22\]/CP4/EP32(128 卡) 或 EP64(256 卡)；ETP1 | 全参多模 Kimi K3 OpenR1-MM GRPO（支持 128 / 256 卡 Blackwell） |
+| `examples/models/kimi-k3/scripts/run-kimi-k3.1-pro-openr1mm-128xblackwell-grpo.sh` | 训练 TP2/PP4\[23,24,24,22\]/CP4/EP32(128 卡) 或 EP64(256 卡)；ETP1 | 全参 Kimi K3.1 Pro GRPO（含 TileLang DSA 复用与融合索引器）    |
 
-全参脚本使用 PP 层数 21/24/24/24、8 个各占 16 卡的 rollout engine（attention TP8/DP2、MoE EP16）、CPU optimizer offload（默认比例 0.9），通过 dummy 初始化 rollout 后完整推送权重，不加载参考模型。它清空继承的 allocator 设置、限制编译线程，并在权重同步时保持 Ray Serve 探针可响应。默认训练 200 个 rollout，每 200 个 rollout 保存一次 model-only checkpoint，只保留一份。未设置 `LOAD_DIR` 时从 HF 初始化；仅模型 checkpoint **不能恢复 optimizer 状态**。
+全参 GRPO 脚本采用均衡 PP 分层 `23/24/24/22`、`TP2/CP4`（`TP*CP=8` 保持机内 NVLink）、按 `NUM_GPUS` 自动推导 `EP`（128 卡 `EP32` / 设置 `NUM_GPUS=256` 自动 `EP64`）、16 卡 rollout engine（128 卡 8 引擎 / 256 卡 16 引擎，attention `TP8/DP2`、MoE `EP16`）、分块 GPU-AdamW 优化器卸载（`OPTIMIZER_OFFLOAD_MODE=chunked`、比例 `0.6`、`--store-param-remainders`、BF16 Adam 状态、`--empty-unused-memory-level 0`）、梯度归约/参数聚合/专家 wgrad 重叠与 `--moe-router-fusion`、`--keep-train-process-groups`、内联旧 logprob（`RELAX_INLINE_OLD_LOG_PROBS=1`）及快速 logprob 归一化（`RELAX_LOGPROB_FAST_PATH=1`）。设置 `OPTIMIZER_OFFLOAD_MODE=cpu` 可回退 CPU 卸载，设置 `USE_KL_LOSS=1` 可加载参考模型做 KL 约束，设置 `ROLLOUT_MAX_CONTEXT_LEN=131072`（配合 `MAX_TOKENS_PER_GPU=32768`）可跑 128K 长上下文 RL。脚本清空继承的 allocator 设置（`PYTORCH_CUDA_ALLOC_CONF=""`）以兼容共卡 Torch Memory Saver，限制编译线程并在权重同步期间保持 Ray Serve 探针响应。默认训练 200 个 rollout，每 200 个 rollout 保存一次并保留 1 份（K3.1 Pro 默认 `SAVE_OPTIMIZER=1`，K3 默认 `0`）；仅模型 checkpoint **不能恢复 optimizer 状态**。
 
 ```bash
-export MODEL_DIR=/shared/models/Kimi-K3
+export MODEL_DIR=/shared/models/Kimi-K3.1-Pro
 export DATA_DIR=/shared/data/openr1mm
 export SAVE_DIR=/shared/checkpoints
-export EXP_NAME=kimi-k3-openr1mm-grpo
 export HF_CHECKPOINT="${MODEL_DIR}"
 export PROMPT_SET="${DATA_DIR}/train.parquet"
-DRY_RUN=1 bash examples/models/kimi-k3/scripts/run-kimi-k3-openr1mm-128xblackwell-grpo.sh
+
+# 128 卡（EP32，8 个 rollout 引擎）：
+DRY_RUN=1 bash examples/models/kimi-k3/scripts/run-kimi-k3.1-pro-openr1mm-128xblackwell-grpo.sh
 bash scripts/entrypoint/ray-job.sh \
-  examples/models/kimi-k3/scripts/run-kimi-k3-openr1mm-128xblackwell-grpo.sh
+  examples/models/kimi-k3/scripts/run-kimi-k3.1-pro-openr1mm-128xblackwell-grpo.sh
+
+# 256 卡长上下文 KL 约束 RL（EP64，16 个 rollout 引擎）：
+NUM_GPUS=256 USE_KL_LOSS=1 ROLLOUT_MAX_CONTEXT_LEN=131072 MAX_TOKENS_PER_GPU=32768 \
+  bash scripts/entrypoint/ray-job.sh \
+  examples/models/kimi-k3/scripts/run-kimi-k3.1-pro-openr1mm-128xblackwell-grpo.sh
 ```
 
 全参脚本默认从 `${MODEL_DIR}/Kimi-K3` 读取模型，从 `${DATA_DIR}/multimodal-open-r1-8k-verified/data/train-00000-of-00001_converted_noextract.parquet` 读取数据，字段为 `prompt`、`label` 和 `image`。上例显式设置 `HF_CHECKPOINT` 和 `PROMPT_SET`，以复用 SFT 的目录布局。减配脚本读取 `DATA_DIR` 下的 `dapo-math-17k.jsonl`，`MODEL_DIR` 直接指向减配 checkpoint。其 entropy 系数 0.01 用于在未经重训的冒烟模型 reward 为零时保持梯度，并不构成效果基线。减配脚本可选设置 `SAVE_DIR` 启用完整状态保存和恢复。实验名与 checkpoint 路径固定，时间戳仅用于日志和任务名。ClearML 沿用现有运行环境配置。

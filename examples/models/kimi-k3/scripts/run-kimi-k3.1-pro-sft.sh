@@ -18,11 +18,24 @@ PROMPT_DATA="${PROMPT_DATA:-${DATA_DIR}/${TRAIN_FILE:-train.parquet}}"
 PROJECT_NAME="${PROJECT_NAME:-Relax/sft/kimi-k3.1-pro}"
 EXP_NAME="${EXP_NAME:-kimi-k3.1-pro-sft}"
 NUM_STEPS="${NUM_ROLLOUT-${NUM_STEPS-1000}}"
-MAX_TOKENS_PER_GPU="${MAX_TOKENS_PER_GPU:-1024}"
+MAX_TOKENS_PER_GPU="${MAX_TOKENS_PER_GPU:-8192}"
 FREEZE_VISION_TOWER="${FREEZE_VISION_TOWER:-1}"
 EVAL_INTERVAL="${EVAL_INTERVAL:-0}"
 export RAW_TEXT="${RAW_TEXT:-0}"
 NUM_GPUS="${NUM_GPUS:-128}"
+TP_SIZE="${TP_SIZE:-2}"
+PP_SIZE="${PP_SIZE:-4}"
+CP_SIZE="${CP_SIZE:-4}"
+ETP_SIZE="${ETP_SIZE:-1}"
+EP_SIZE="${EP_SIZE:-$((NUM_GPUS / (PP_SIZE * ETP_SIZE)))}"
+if (( NUM_GPUS % (TP_SIZE * PP_SIZE * CP_SIZE) != 0 )); then
+    echo "Invalid parallelism: NUM_GPUS=${NUM_GPUS} must be divisible by TP*PP*CP=$((TP_SIZE * PP_SIZE * CP_SIZE))" >&2
+    exit 1
+fi
+if (( EP_SIZE < 1 || NUM_GPUS % (ETP_SIZE * EP_SIZE * PP_SIZE) != 0 )); then
+    echo "Invalid expert parallelism: NUM_GPUS=${NUM_GPUS} must be divisible by ETP*EP*PP=$((ETP_SIZE * EP_SIZE * PP_SIZE))" >&2
+    exit 1
+fi
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 export MKL_NUM_THREADS="${MKL_NUM_THREADS:-4}"
 export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-4}"
@@ -73,11 +86,16 @@ SFT_ARGS=(
     --sft-oversize-strategy skip
     --sft-invalid-multimodal-strategy "${INVALID_MULTIMODAL_STRATEGY:-error}"
     --balance-data
+    --sft-packing-strategy "${SFT_PACKING_STRATEGY:-binpack}"
     --per-rank-fetch
     --sft-prefetch-num-workers 16
-    --sft-prefetch-buffer-size 256
+    --sft-prefetch-buffer-size "${SFT_PREFETCH_BUFFER_SIZE:-512}"
     --sft-tq-timeout-minutes 60
 )
+SFT_DP_BALANCE_STRATEGY="${SFT_DP_BALANCE_STRATEGY-lpt}"
+if [ -n "${SFT_DP_BALANCE_STRATEGY}" ]; then
+    SFT_ARGS+=(--sft-dp-balance-strategy "${SFT_DP_BALANCE_STRATEGY}")
+fi
 
 if [ "${RAW_TEXT}" != 1 ]; then
     if [ -z "${MULTIMODAL_KEYS:-}" ]; then
@@ -136,17 +154,18 @@ if [ "${FREEZE_VISION_PROJECTION:-${RAW_TEXT}}" = 1 ]; then
 fi
 
 # Optimizer offload: full SFT defaults to chunked GPU-AdamW offload with bit-exact
-# FP32 param remainders to avoid host-RAM OOM on 2.8 TiB nodes; LoRA keeps CPU offload.
+# FP32 param remainders to keep peak VRAM below the allocator retry cliff while leaving
+# ~1 TiB host RAM free; LoRA keeps CPU offload.
 OPTIMIZER_OFFLOAD_MODE="${OPTIMIZER_OFFLOAD_MODE:-$([ "${KIMI_LORA:-0}" = 1 ] && echo cpu || echo chunked)}"
 if [ "${OPTIMIZER_OFFLOAD_MODE}" = "chunked" ]; then
     OFFLOAD_ARGS=(
         --chunked-optimizer-state-offload
-        --optimizer-state-offload-fraction "${OPTIMIZER_STATE_OFFLOAD_FRACTION:-${OPTIMIZER_OFFLOAD_FRACTION:-0.7}}"
+        --optimizer-state-offload-fraction "${OPTIMIZER_STATE_OFFLOAD_FRACTION:-${OPTIMIZER_OFFLOAD_FRACTION:-0.65}}"
         --optimizer-state-offload-chunk-size-mb "${OPTIMIZER_STATE_OFFLOAD_CHUNK_SIZE_MB:-2048}"
         --use-precision-aware-optimizer
         --store-param-remainders
         --main-grads-dtype "${MAIN_GRADS_DTYPE:-bf16}"
-        --empty-unused-memory-level "${EMPTY_UNUSED_MEMORY_LEVEL:-1}"
+        --empty-unused-memory-level "${EMPTY_UNUSED_MEMORY_LEVEL:-0}"
     )
 elif [ "${OPTIMIZER_OFFLOAD_MODE}" = "cpu" ]; then
     OFFLOAD_ARGS=(
@@ -161,22 +180,34 @@ else
     exit 1
 fi
 
+OVERLAP_ARGS=()
+if [ "${ENABLE_COMM_OVERLAP:-$([ "${KIMI_LORA:-0}" = 1 ] && echo 0 || echo 1)}" = 1 ]; then
+    OVERLAP_ARGS=(
+        --overlap-grad-reduce
+        --overlap-param-gather
+        --overlap-dispatch-backward-with-experts-wgrad
+        --moe-router-fusion
+    )
+fi
+
 PERF_ARGS=(
-    --tensor-model-parallel-size "${TP_SIZE:-4}"
+    --tensor-model-parallel-size "${TP_SIZE}"
     --sequence-parallel
     "${VISION_ARGS[@]}"
-    --pipeline-model-parallel-size "${PP_SIZE:-4}"
-    --decoder-first-pipeline-num-layers "${PP_FIRST_LAYERS:-21}"
-    --decoder-last-pipeline-num-layers "${PP_LAST_LAYERS:-24}"
-    # Reuse the K3 128-GPU layout; validate K3.1 DSA on the target cluster.
-    --context-parallel-size "${CP_SIZE:-8}"
+    --pipeline-model-parallel-size "${PP_SIZE}"
+    --decoder-first-pipeline-num-layers "${PP_FIRST_LAYERS:-23}"
+    --decoder-last-pipeline-num-layers "${PP_LAST_LAYERS:-22}"
+    # Keep TP*CP=8 intra-node NVLink (TP2*CP4 on 128 GPUs -> DP4, EP32).
+    --context-parallel-size "${CP_SIZE}"
     --linear-cp-mode headwise
     --cp-partition-mode zigzag
     --data-pad-size-multiplier 128
     --calculate-per-token-loss
-    # 32 GPUs per PP stage (TP4*CP8*DP1) -> EP32, 896/32 = 28 experts/rank.
-    --expert-model-parallel-size "${EP_SIZE:-32}"
-    --expert-tensor-parallel-size "${ETP_SIZE:-1}"
+    # 32 GPUs per PP stage (TP2*CP4*DP4) -> EP32, 896/32 = 28 experts/rank.
+    --expert-model-parallel-size "${EP_SIZE}"
+    --expert-tensor-parallel-size "${ETP_SIZE}"
+
+    "${OVERLAP_ARGS[@]}"
 
     --recompute-granularity full
     --recompute-method uniform
@@ -187,7 +218,7 @@ PERF_ARGS=(
     --disable-weights-backuper
     --cross-entropy-loss-fusion
     --sft-chunked-logits
-    --sft-logits-chunk-size "${SFT_LOGITS_CHUNK_SIZE:-256}"
+    --sft-logits-chunk-size "${SFT_LOGITS_CHUNK_SIZE:-2048}"
 
     "${DISPATCHER_ARGS[@]}"
 )
@@ -234,10 +265,15 @@ values = {
     "RELAX_KIMI_K31_EXPANDED_DSA_BACKEND": "core", "MEGATRON_SYNC_SAVE_BOUNDED_STAGING": "1",
     "MEGATRON_SYNC_SAVE_STAGE_BYTES": "1073741824",
     "RELAX_PIN_HOST_MEMORY": "0", "TORCHINDUCTOR_COMPILE_THREADS": "1",
+    "TORCH_NCCL_AVOID_RECORD_STREAMS": "1",
+    "NVTE_FWD_LAYERNORM_SM_MARGIN": "16", "NVTE_BWD_LAYERNORM_SM_MARGIN": "16",
+    "RELAX_SFT_SELECTIVE_LOGITS": "1",
     "RELAX_KIMI_K3_FUSED_SITU": "1", "RELAX_KIMI_K3_FUSED_ATTN_RES": "1",
     "RELAX_KIMI_K31_DSA_SELECTION_REUSE": "1", "RELAX_KIMI_K31_DSA_FUSED_INDEXER": "1",
     "RELAX_KIMI_K31_DSA_QUERY_CHUNK_SIZE": "8192", "RELAX_KIMI_K3_EXPERT_SPLIT": "1",
 }
+if os.environ.get("RAW_TEXT") == "1":
+    values["RELAX_DISABLE_VISION_BRANCH_SYNC"] = "1"
 values = {key: os.environ.get(key, default) for key, default in values.items()}
 values.update(json.loads(os.environ.get("TRAIN_ENV_VARS") or "{}"))
 if os.environ.get("KIMI_LORA") == "1":
@@ -249,8 +285,8 @@ PYENV
 TRAIN_ARGS=(
     --train-env-vars "${TRAIN_ENV_VARS}"
     --resource "{\"sft\": [1, 0], \"actor\": [1, ${NUM_GPUS}]}"
-    --sft-max-in-flight-steps 1
-    --num-data-storage-units 16
+    --sft-max-in-flight-steps "${SFT_MAX_IN_FLIGHT_STEPS:-2}"
+    --num-data-storage-units "${NUM_DATA_STORAGE_UNITS:-32}"
     "${MODEL_ARGS[@]}"
     "${CKPT_ARGS[@]}"
     "${LORA_ARGS[@]}"

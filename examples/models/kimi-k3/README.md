@@ -10,7 +10,9 @@ Set `MODEL_DIR` to the original HF base, `DATA_DIR` to the dataset, and `SAVE_DI
 
 | Variable                                                   | Full SFT             | LoRA                |
 | ---------------------------------------------------------- | -------------------- | ------------------- |
-| `NUM_GPUS` / `TP_SIZE` / `PP_SIZE` / `CP_SIZE` / `EP_SIZE` | 128 / 4 / 4 / 8 / 32 | 64 / 4 / 4 / 4 / 16 |
+| `NUM_GPUS` / `TP_SIZE` / `PP_SIZE` / `CP_SIZE` / `EP_SIZE` | 128 / 2 / 4 / 4 / 32 | 64 / 4 / 4 / 4 / 16 |
+| `PP_FIRST_LAYERS` / `PP_LAST_LAYERS`                       | 23 / 22              | 23 / 22             |
+| `MAX_TOKENS_PER_GPU`                                       | 8192                 | 1024                |
 | `NUM_ROLLOUT`                                              | 1000                 | 200                 |
 | `GLOBAL_BATCH_SIZE`                                        | 512                  | 128                 |
 | `TRAIN_FILE` / `RAW_TEXT`                                  | train.parquet / 0    | train.parquet / 0   |
@@ -27,7 +29,7 @@ TRAIN_FILE=train.parquet NUM_ROLLOUT=1000 LR_DECAY_STEPS=1000 EXP_NAME=k31-lora 
 TRAIN_FILE=train.absolute-images.jsonl GLOBAL_BATCH_SIZE=128 MAX_TOKENS_PER_GPU=16384 NUM_ROLLOUT=241 LR_DECAY_STEPS=241 EXP_NAME=k31-aim bash scripts/entrypoint/ray-job.sh examples/models/kimi-k3/scripts/run-kimi-k3.1-pro-sft.sh
 ```
 
-Full SFT defaults to chunked GPU-AdamW optimizer offload (`OPTIMIZER_OFFLOAD_MODE=chunked`, fraction `0.7`, `--store-param-remainders`); set `OPTIMIZER_OFFLOAD_MODE=cpu` to use legacy CPU offload (default for LoRA). DSA selection reuse and fused indexer (`RELAX_KIMI_K31_DSA_SELECTION_REUSE=1`, `RELAX_KIMI_K31_DSA_FUSED_INDEXER=1`) are enabled by default in `run-kimi-k3.1-pro-sft.sh`; set either to `0` if strict baseline equivalence is required. Model-only checkpoints (`SAVE_OPTIMIZER=0`) cannot restore Adam state exactly.
+Full SFT defaults to `TP2/PP4[23,24,24,22]/CP4/EP32` (keeping `TP*CP=8` intra-node NVLink), `MAX_TOKENS_PER_GPU=8192`, LPT DP balancing with `binpack` (`SFT_DP_BALANCE_STRATEGY=lpt`, `SFT_PACKING_STRATEGY=binpack`), chunked GPU-AdamW optimizer offload (`OPTIMIZER_OFFLOAD_MODE=chunked`, fraction `0.65`, `--store-param-remainders`, `--empty-unused-memory-level 0`), overlapped grad-reduce / param-gather / experts-wgrad with `--moe-router-fusion`, `RELAX_SFT_SELECTIVE_LOGITS=1`, and DSA selection reuse + fused indexer (`RELAX_KIMI_K31_DSA_SELECTION_REUSE=1`, `RELAX_KIMI_K31_DSA_FUSED_INDEXER=1`). Set `OPTIMIZER_OFFLOAD_MODE=cpu` for legacy CPU offload (default for LoRA) or override any env knob as needed. Model-only checkpoints (`SAVE_OPTIMIZER=0`) cannot restore Adam state exactly.
 
 ## Overview
 
@@ -223,23 +225,30 @@ Kimi K3 supports colocated GRPO with native MXFP4 rollout weights. Training keep
 
 The SGLang v1.0.0 patch shipped in this repository must be installed on **every rollout node**. Its reload hooks preserve captured runtime storage while refreshing MXFP4 repacks, fused decode buffers, MLA projections and AttnRes caches. The router supports worker removal and re-registration without applying stale requests or health checks to a replacement worker. PP weight conversion broadcasts cleaned configuration copies and avoids repeating TP/EP collectives after weights have already been gathered.
 
-| Recipe                                                                       | Layout                                             | Purpose                                                              |
-| ---------------------------------------------------------------------------- | -------------------------------------------------- | -------------------------------------------------------------------- |
-| `scripts/training/text/run-kimi-k3-5l-8xgpu-grpo.sh`                         | Training TP2/EP4/ETP1, rollout TP8; 8 GPUs         | Reduced 5-layer/128-expert checkpoint, text-only DAPO math smoke run |
-| `examples/models/kimi-k3/scripts/run-kimi-k3-openr1mm-128xblackwell-grpo.sh` | Training TP4/PP4/CP2/EP32/ETP1; 128×280G Blackwell | Full-parameter multimodal OpenR1-MM GRPO, including vision           |
+| Recipe                                                                             | Layout                                                             | Purpose                                                                      |
+| ---------------------------------------------------------------------------------- | ------------------------------------------------------------------ | ---------------------------------------------------------------------------- |
+| `scripts/training/text/run-kimi-k3-5l-8xgpu-grpo.sh`                               | Training TP2/EP4/ETP1, rollout TP8; 8 GPUs                         | Reduced 5-layer/128-expert checkpoint, text-only DAPO math smoke run         |
+| `examples/models/kimi-k3/scripts/run-kimi-k3-openr1mm-128xblackwell-grpo.sh`       | Training TP2/PP4\[23,24,24,22\]/CP4/EP32(128G) or EP64(256G); ETP1 | Full-parameter multimodal Kimi K3 OpenR1-MM GRPO (128 or 256 Blackwell GPUs) |
+| `examples/models/kimi-k3/scripts/run-kimi-k3.1-pro-openr1mm-128xblackwell-grpo.sh` | Training TP2/PP4\[23,24,24,22\]/CP4/EP32(128G) or EP64(256G); ETP1 | Full-parameter Kimi K3.1 Pro GRPO with TileLang DSA reuse and fused indexer  |
 
-The full recipe uses PP layer counts 21/24/24/24, eight 16-GPU rollout engines with attention TP8/DP2 and MoE EP16, CPU optimizer offload (default fraction 0.9), dummy rollout initialization followed by a full weight push, and no reference model. It clears inherited allocator settings, limits compiler threads and keeps Ray Serve probes responsive during weight synchronization. Defaults are 200 training rollouts and a model-only save every 200 rollouts, retaining one checkpoint. It initializes from HF unless `LOAD_DIR` is set. Model-only checkpoints do **not** restore optimizer state.
+The full GRPO recipes use balanced PP layer counts `23/24/24/22`, `TP2/CP4` (`TP*CP=8` intra-node NVLink), auto `EP` (`32` on 128 GPUs or `64` on 256 GPUs via `NUM_GPUS=256`), 16-GPU rollout engines (`8` on 128 GPUs or `16` on 256 GPUs with attention `TP8/DP2` and MoE `EP16`), chunked GPU-AdamW optimizer offload (`OPTIMIZER_OFFLOAD_MODE=chunked`, fraction `0.6`, `--store-param-remainders`, BF16 Adam states, `--empty-unused-memory-level 0`), overlapped grad-reduce / param-gather / experts-wgrad with `--moe-router-fusion`, `--keep-train-process-groups`, inline old log-probs (`RELAX_INLINE_OLD_LOG_PROBS=1`), and fast logprob normalization (`RELAX_LOGPROB_FAST_PATH=1`). Set `OPTIMIZER_OFFLOAD_MODE=cpu` for legacy CPU offload, `USE_KL_LOSS=1` to load a reference model for KL regularization, and `ROLLOUT_MAX_CONTEXT_LEN=131072` (with `MAX_TOKENS_PER_GPU=32768`) for 128K long-context RL. It clears inherited allocator settings (`PYTORCH_CUDA_ALLOC_CONF=""`) for colocated Torch Memory Saver compatibility, limits compiler threads and keeps Ray Serve probes responsive during weight synchronization. Defaults are 200 training rollouts and a save every 200 rollouts, retaining one checkpoint (`SAVE_OPTIMIZER=1` by default for K3.1 Pro; `0` for K3). Model-only checkpoints do **not** restore optimizer state.
 
 ```bash
-export MODEL_DIR=/shared/models/Kimi-K3
+export MODEL_DIR=/shared/models/Kimi-K3.1-Pro
 export DATA_DIR=/shared/data/openr1mm
 export SAVE_DIR=/shared/checkpoints
-export EXP_NAME=kimi-k3-openr1mm-grpo
 export HF_CHECKPOINT="${MODEL_DIR}"
 export PROMPT_SET="${DATA_DIR}/train.parquet"
-DRY_RUN=1 bash examples/models/kimi-k3/scripts/run-kimi-k3-openr1mm-128xblackwell-grpo.sh
+
+# 128-GPU (EP32, 8 rollout engines):
+DRY_RUN=1 bash examples/models/kimi-k3/scripts/run-kimi-k3.1-pro-openr1mm-128xblackwell-grpo.sh
 bash scripts/entrypoint/ray-job.sh \
-  examples/models/kimi-k3/scripts/run-kimi-k3-openr1mm-128xblackwell-grpo.sh
+  examples/models/kimi-k3/scripts/run-kimi-k3.1-pro-openr1mm-128xblackwell-grpo.sh
+
+# 256-GPU long-context KL-regularized RL (EP64, 16 rollout engines):
+NUM_GPUS=256 USE_KL_LOSS=1 ROLLOUT_MAX_CONTEXT_LEN=131072 MAX_TOKENS_PER_GPU=32768 \
+  bash scripts/entrypoint/ray-job.sh \
+  examples/models/kimi-k3/scripts/run-kimi-k3.1-pro-openr1mm-128xblackwell-grpo.sh
 ```
 
 The full recipe defaults to `${MODEL_DIR}/Kimi-K3` for model weights and `${DATA_DIR}/multimodal-open-r1-8k-verified/data/train-00000-of-00001_converted_noextract.parquet` for data with `prompt`, `label` and `image` fields. The example above sets `HF_CHECKPOINT` and `PROMPT_SET` explicitly to reuse the SFT directory layout. The reduced recipe expects `dapo-math-17k.jsonl` under `DATA_DIR` and the reduced checkpoint directly under `MODEL_DIR`. Its entropy coefficient 0.01 keeps gradients nonzero when the unretrained smoke checkpoint receives zero rewards; it is not a quality baseline. Optional `SAVE_DIR` enables full-state saves and resume for this reduced recipe. Experiment names and checkpoint paths are stable; timestamps appear only in log/task names. ClearML uses existing runtime configuration.
