@@ -57,7 +57,7 @@ def test_sgd_selective_offload_rejected_including_tms_fallback(
     )
     cls = module.MegatronTrainStateOffloader
     monkeypatch.setattr(cls, "_init_torch_memory_saver", staticmethod(lambda args: usable))
-    args = SimpleNamespace(offload_train=enabled, selective_offload=selective, optimizer=optimizer)
+    args = SimpleNamespace(offload_train=enabled, selective_offload=selective, optimizer=optimizer, fp8=None)
     if rejected:
         with pytest.raises(ValueError, match="SGD.*selective"):
             cls([], None, args)

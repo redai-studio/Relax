@@ -1144,6 +1144,7 @@ def test_bridge_provider_configures_overrides_before_finalize(monkeypatch, distr
         "fp8": "hybrid",
         "fp8_recipe": "blockwise",
         "fp8_quantizer_factory": "custom.quantizer",
+        "disable_parameter_transpose_cache": True,
         "pipeline_model_parallel_layout": "Et|t|t|tL",
         "cp_partition_mode": "zigzag",
         "sequence_packing_scheduler": "dynamic",

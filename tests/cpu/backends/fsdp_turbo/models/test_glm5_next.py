@@ -993,7 +993,7 @@ def test_actor_train_step_calls_swap_manager_step_end(monkeypatch) -> None:
         actor.rollout_manager = None
         actor._log_rollout_and_perf = lambda *a, **k: None
         actor._sft_options = SFTModelOptions()
-        actor._aligned_microbatches = lambda lengths, max_t: [[0]]
+        actor._aligned_microbatches = lambda lengths, max_t, **_k: [[0]]
         actor._mean_data_count = lambda count, dev: float(count)
         actor._train_sft = lambda *a, _s=skip_step, **k: ({"loss": 1.0}, _s)
         actor.optimizer = _FakeOpt()

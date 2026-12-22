@@ -424,6 +424,14 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 default="thd",
                 help="The qkv layout for Megatron backend.",
             )
+            # Pinned Megatron-LM parsers exclude this TransformerConfig field from CLI generation;
+            # drop this registration once all supported CUDA/ROCm/NPU pins expose it natively.
+            reset_arg(
+                parser,
+                "--disable-parameter-transpose-cache",
+                action="store_true",
+                help="Recompute low-precision weight transposes instead of caching them across microbatches.",
+            )
             qsa_coeff_option = "--qsa-indexer-loss-coeff"
             if qsa_coeff_option in parser._option_string_actions:
                 # Megatron registers TransformerConfig fields on newer revisions.
