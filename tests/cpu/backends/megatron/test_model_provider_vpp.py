@@ -340,7 +340,7 @@ def test_glm53_flash_sft_preserves_bridge_layout_and_omits_draft_block(monkeypat
 
 
 def test_glm53_flash_rejects_lora_weight_gather(monkeypatch):
-    monkeypatch.setenv("RELAX_GLM53_SHARED_WEIGHT_GATHER", "1")
+    monkeypatch.setenv("RELAX_GLM53_TP_WEIGHT_GATHER", "1")
 
     class GLM53FlashModelProvider(_FakeProvider):
         vision_dp_when_tp = False

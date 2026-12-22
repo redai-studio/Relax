@@ -13340,7 +13340,7 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/absorbed_m
 +        # Selective attention checkpoints expect Q with the K projection already absorbed.
 +        return (
 +            self.training
-+            and getattr(self.config, "_relax_dsa_tp_split", False)
++            and getattr(self.config, "_relax_tp_weight_gather", False)
 +            and get_pg_size(self.tp_group) > 1
 +            and self.config.dsa_indexer_kpool > 1
 +            and self.config.q_lora_rank is not None
@@ -13926,7 +13926,7 @@ diff --git a/megatron/core/transformer/hyper_connection.py b/megatron/core/trans
              self._h_aggregate_into_op = native_h_aggregate_into
              self._h_post_bda_op = native_h_post_bda
 +            if (
-+                getattr(config, "_relax_mhc", False)
++                getattr(config, "_relax_retain_activations", False)
 +                and config.bf16
 +                and config.mhc_keep_mappings_in_fp32
 +                and config.mhc_norm_eps_inside_sqrt
@@ -14291,19 +14291,23 @@ diff --git a/megatron/core/transformer/moe/shared_experts.py b/megatron/core/tra
  from megatron.core.tensor_parallel.mappings import (
      copy_to_tensor_model_parallel_region,
      gather_from_sequence_parallel_region,
-@@ -140,6 +141,11 @@
+@@ -140,6 +141,15 @@
              pg_collection=pg_collection,
          )
 
-+        self.local_tokens = getattr(config, "_relax_shared_weight_gather", False) and self.tp_group.size() > 1
++        self.local_tokens = (
++            getattr(config, "_relax_tp_weight_gather", False)
++            and config.moe_shared_expert_overlap
++            and self.tp_group.size() > 1
++        )
 +        if self.local_tokens:
-+            assert config.sequence_parallel and config.moe_shared_expert_overlap
++            assert config.sequence_parallel
 +            assert not gate and not config.add_bias_linear and config.gradient_accumulation_fusion
 +            assert not config.use_grouped_gemm_for_shared_expert and config.moe_shared_expert_glu_interleave_size is None
          self.use_shared_expert_gate = gate
          if self.use_shared_expert_gate:
              # TODO: Add support for GPU initialization, which requires updating the golden values.
-@@ -265,7 +271,9 @@
+@@ -265,7 +275,9 @@
              if self.use_shared_expert_gate:
                  logits = torch.nn.functional.linear(input, self.gate_weight)
                  self.gate_score = torch.nn.functional.sigmoid(logits)
@@ -14314,7 +14318,7 @@ diff --git a/megatron/core/transformer/moe/shared_experts.py b/megatron/core/tra
                  self.cached_fc1_input = gather_from_sequence_parallel_region(
                      input, tensor_parallel_output_grad=True, group=self.tp_group
                  )
-@@ -286,9 +294,15 @@
+@@ -286,9 +298,15 @@
          """
          with torch.cuda.stream(self.stream):
              # [s, b, 4 * h/p]
@@ -14333,7 +14337,7 @@ diff --git a/megatron/core/transformer/moe/shared_experts.py b/megatron/core/tra
              self.cached_fc1_input = None
 
              if self.config.use_te_activation_func:
-@@ -379,7 +393,12 @@
+@@ -379,7 +397,12 @@
          assert self.cached_fc2_input is not None
          with torch.cuda.stream(self.stream):
              # [s, b, h]
@@ -14347,7 +14351,7 @@ diff --git a/megatron/core/transformer/moe/shared_experts.py b/megatron/core/tra
              self.cached_fc2_input = None
 
      @overlap_state_check(
-@@ -392,7 +411,9 @@
+@@ -392,7 +415,9 @@
          It is only useful when --moe-shared-expert-overlap is set and may be changed.
          """
          with torch.cuda.stream(self.stream):
@@ -14538,7 +14542,7 @@ diff --git a/megatron/core/ssm/gated_delta_net/kda.py b/megatron/core/ssm/gated_
 +            )
 +        return task.wait().view(-1, *full.shape[1:]), *dw, None
 diff --git a/megatron/core/recompute.py b/megatron/core/recompute.py
-index 94956f7..362d8b6 100644
+index 94956f7..e821339 100644
 --- a/megatron/core/recompute.py
 +++ b/megatron/core/recompute.py
 @@ -1,8 +1,10 @@
@@ -14557,20 +14561,20 @@ index 94956f7..362d8b6 100644
  from megatron.core.utils import make_viewless_tensor
 
 
-+def _with_attention_outputs(forward, *, reuse, cudnn_bwd, keep_mla):
++def _with_attention_outputs(forward, *, keep_mla):
 +    """Keep ordered outputs local to this checkpoint and its replay."""
 +    from megatron.core.ssm.gated_delta_net.kda import checkpoint_kda
 +    from megatron.core.transformer.experimental_attention_variant.ops.sparse_mla import checkpoint_mla
 +
-+    kda = deque() if reuse else None
-+    mla = deque() if reuse and cudnn_bwd and keep_mla else None
++    kda = deque()
++    mla = deque() if keep_mla else None
 +
 +    @wraps(forward)
 +    def run(*args, **kwargs):
 +        # Capture grad mode outside SparseMLA.forward, which always runs under no_grad.
 +        kda_token = checkpoint_kda.set(kda)
 +        # NoPE backward is independent of whether this stage retains MLA outputs.
-+        mla_token = checkpoint_mla.set((mla, is_grad_enabled()) if cudnn_bwd else None)
++        mla_token = checkpoint_mla.set((mla, is_grad_enabled()))
 +        try:
 +            return forward(*args, **kwargs)
 +        finally:
@@ -14583,20 +14587,20 @@ index 94956f7..362d8b6 100644
  def checkpointed_forward(
      self: MegatronModule,
      hidden_states: Tensor,
-@@ -225,10 +250,25 @@ def checkpointed_forward(
+@@ -225,10 +250,23 @@ def checkpointed_forward(
              input_ids,
          )
          if use_checkpoint:
-+            reuse = getattr(self.config, "_relax_attention_reuse", False)
-+            cudnn_bwd = getattr(self.config, "_relax_dsa_cudnn_bwd", False)
-+            if reuse or cudnn_bwd:
++            retain_activations = getattr(self.config, "_relax_retain_activations", False)
++            reuse_moe = getattr(self.config, "_relax_moe_reuse", False)
++            if retain_activations:
 +                keep_mla = not self.pre_process or self.config.pipeline_model_parallel_size == 1
-+                cf = _with_attention_outputs(cf, reuse=reuse, cudnn_bwd=cudnn_bwd, keep_mla=keep_mla)
-+            if getattr(self.config, "_relax_combine_reuse", False):
++                cf = _with_attention_outputs(cf, keep_mla=keep_mla)
++            if reuse_moe:
 +                from megatron.core.transformer.moe.fused_a2a import with_checkpoint_combine
 +
 +                cf = with_checkpoint_combine(cf)
-+            if getattr(self.config, "_relax_mhc", False):
++            if retain_activations:
 +                from megatron.core.transformer.hyper_connection import with_mhc_projection_cache
 +
 +                cf = with_mhc_projection_cache(cf)
@@ -14604,9 +14608,7 @@ index 94956f7..362d8b6 100644
                  from megatron.core.transformer.moe.ultra_ep import with_checkpoint_placements
 
 -                cf = with_checkpoint_placements(cf)
-+                cf = with_checkpoint_placements(
-+                    cf, reuse_weights=getattr(self.config, "_relax_ultraep_weight_reuse", False)
-+                )
++                cf = with_checkpoint_placements(cf, reuse_weights=reuse_moe)
              with checkpoint_offload_context(self, hidden_states, prefetch_state):
                  hidden_states, context = precision_aware_checkpoint(
                      cf,
@@ -14732,7 +14734,7 @@ diff --git a/megatron/core/transformer/moe/experts.py b/megatron/core/transforme
          # offload group must not hold such a tensor. The commit still happens after fc2 (below).
 -        output, output_bias = apply_module(self.linear_fc2)(bias_act_output, tokens_per_expert)
 +        scope = None
-+        if getattr(self.config, "_relax_combine_reuse", False) and bias_act_output.numel():
++        if getattr(self.config, "_relax_moe_reuse", False) and bias_act_output.numel():
 +            from megatron.core.transformer.moe.fused_a2a import _combine_scope
 +
 +            scope = _combine_scope.get()
@@ -14780,7 +14782,7 @@ diff --git a/megatron/core/transformer/moe/token_dispatcher.py b/megatron/core/t
          return hidden_states, permuted_probs
 
      def get_restored_hidden_states_by_experts(self, hidden_states: torch.Tensor) -> torch.Tensor:
-+        if getattr(self.config, "_relax_combine_reuse", False) and hidden_states.numel():
++        if getattr(self.config, "_relax_moe_reuse", False) and hidden_states.numel():
 +            from megatron.core.transformer.moe.fused_a2a import _combine_scope
 +
 +            scope = _combine_scope.get()

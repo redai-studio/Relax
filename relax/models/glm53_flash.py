@@ -51,26 +51,21 @@ def configure_runtime(provider: Any, args: Namespace) -> None:
 
 def _configure_sft_optimizations(provider: Any, args: Namespace) -> None:
     """Apply explicit GLM Flash training options."""
-    provider._relax_dsa_tp_split = Envs.RELAX_GLM53_DSA_TP_SPLIT
-    provider._relax_dsa_cudnn_bwd = Envs.RELAX_GLM53_DSA_CUDNN_BWD
+    provider._relax_tp_weight_gather = Envs.RELAX_GLM53_TP_WEIGHT_GATHER
     provider._relax_kda_overlap = Envs.RELAX_GLM53_KDA_OVERLAP
-    provider._relax_attention_reuse = Envs.RELAX_GLM53_ATTENTION_REUSE
-    provider._relax_mhc = Envs.RELAX_GLM53_MHC
-    provider._relax_shared_weight_gather = Envs.RELAX_GLM53_SHARED_WEIGHT_GATHER
-    provider._relax_combine_reuse = Envs.RELAX_GLM53_COMBINE_REUSE
+    provider._relax_retain_activations = Envs.RELAX_GLM53_RETAIN_ACTIVATIONS
+    provider._relax_moe_reuse = Envs.RELAX_GLM53_MOE_REUSE
     provider._relax_p2p_shapes = Envs.RELAX_GLM53_P2P_SHAPES
     provider._relax_pipeline_adam = Envs.RELAX_GLM53_PIPELINE_ADAM
-    provider._relax_ultraep_weight_reuse = Envs.RELAX_GLM53_ULTRAEP_WEIGHT_REUSE
-    if Envs.RELAX_GLM53_RETAIN_PP_OUTPUTS:
+    if provider._relax_retain_activations:
         provider.deallocate_pipeline_outputs = False
 
     # These projections bypass the module forward and accumulate into DDP's main_grad.
     if (
-        provider._relax_dsa_tp_split
-        or provider._relax_shared_weight_gather
+        provider._relax_tp_weight_gather
         or provider._relax_kda_overlap
-        or provider._relax_attention_reuse
-        or provider._relax_combine_reuse
+        or provider._relax_retain_activations
+        or provider._relax_moe_reuse
     ):
         if args.lora_rank or args.use_megatron_fsdp or args.use_torch_fsdp2:
             raise ValueError("GLM Flash fused projections require local DDP weights without LoRA or FSDP")
@@ -85,25 +80,19 @@ def _configure_sft_optimizations(provider: Any, args: Namespace) -> None:
         if args.main_grads_dtype != torch.float32 or not args.bf16 or args.fp8 or args.fp4:
             raise ValueError("GLM Flash fused projections require BF16 weights and FP32 main gradients")
 
-    if (
-        provider._relax_attention_reuse
-        or provider._relax_dsa_cudnn_bwd
-        or provider._relax_mhc
-        or provider._relax_combine_reuse
-        or provider._relax_pipeline_adam
-    ):
+    if provider._relax_retain_activations or provider._relax_moe_reuse or provider._relax_pipeline_adam:
         if args.recompute_granularity != "full" or args.recompute_method != "uniform":
             raise ValueError("GLM Flash replay and pipelined Adam require full uniform recomputation")
 
-    if provider._relax_dsa_tp_split:
+    if provider._relax_tp_weight_gather:
         if provider.dsa_kernel_backend != "tilelang" or provider.dsa_indexer_loss_coeff:
             raise ValueError("GLM Flash DSA TP split requires TileLang without an indexer loss")
-    if provider._relax_dsa_tp_split or provider._relax_kda_overlap or provider._relax_attention_reuse:
+    if provider._relax_tp_weight_gather or provider._relax_kda_overlap or provider._relax_retain_activations:
         if provider.context_parallel_size != 1 or (
             provider.tensor_model_parallel_size > 1 and not provider.sequence_parallel
         ):
             raise ValueError("GLM Flash attention optimizations require CP1 and sequence parallelism for TP > 1")
-    if provider._relax_combine_reuse:
+    if provider._relax_moe_reuse:
         if args.moe_token_dispatcher_type != "flex" or args.moe_flex_dispatcher_backend != "deepep":
             raise ValueError("GLM Flash combine reuse requires the DeepEP flex dispatcher")
         if not args.moe_grouped_gemm or not args.moe_permute_fusion:

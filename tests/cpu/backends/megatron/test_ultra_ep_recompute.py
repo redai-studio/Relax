@@ -189,7 +189,7 @@ def test_full_recompute_reuses_placements_and_restores_each_layers_replicas(monk
             recompute_granularity="full",
             recompute_method="uniform",
             recompute_num_layers=group_size,
-            _relax_ultraep_weight_reuse=group_size > 2,
+            _relax_moe_reuse=group_size > 2,
         ),
         layers=layers,
         pg_collection=SimpleNamespace(tp=None),
