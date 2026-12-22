@@ -200,20 +200,21 @@ Fire the appropriate **expert subagent** or **load a skill** based on what you'r
 
 修改或审查 Dockerfile、镜像构建及依赖补丁时，先读 [`relax-dockerfile`](skills/relax-dockerfile/SKILL.md)。
 
-| Working on...                                     | Fire subagent                          | Load skill              |
-| ------------------------------------------------- | -------------------------------------- | ----------------------- |
-| Framework architecture, responsibility & layering | `arch-expert`                          | --                      |
-| Megatron backend (TP/PP/CP/EP)                    | `megatron-expert`                      |                         |
-| RL algorithms (GRPO/PPO/DAPO/GSPO/SAPO)           | `algorithm-expert`                     |                         |
-| Task Launch & service deployment                  | `launcher-expert`                      |                         |
-| Ray framework (Core, Serve, Jobs, placement)      | `ray-expert`                           |                         |
-| Development & code changes                        | `ray-expert`                           | `dev`                   |
-| Agentic rollout integration, runtime & hangs      | `agentic-expert`                       | `agentic-rollout`       |
-| Distributed training hang debugging               | `ray-expert`                           | `debug-hang`            |
-| Code review of git changes                        | `arch-expert` for architecture changes | `code-review`           |
-| Creating new skills                               | --                                     | `creating-skills`       |
-| Git commits                                       | --                                     | `git-commit`            |
-| GitHub contribution, PRs & review follow-up       | --                                     | `relax-github-workflow` |
-| GitHub required checks & CI operations            | --                                     | `relax-github-ci`       |
+| Working on...                                     | Fire subagent                          | Load skill                   |
+| ------------------------------------------------- | -------------------------------------- | ---------------------------- |
+| Framework architecture, responsibility & layering | `arch-expert`                          | --                           |
+| Megatron backend (TP/PP/CP/EP)                    | `megatron-expert`                      |                              |
+| RL algorithms (GRPO/PPO/DAPO/GSPO/SAPO)           | `algorithm-expert`                     |                              |
+| Task Launch & service deployment                  | `launcher-expert`                      |                              |
+| Ray framework (Core, Serve, Jobs, placement)      | `ray-expert`                           |                              |
+| Development & code changes                        | `ray-expert`                           | `dev`                        |
+| Agentic rollout integration, runtime & hangs      | `agentic-expert`                       | `agentic-rollout`            |
+| Distributed training hang debugging               | `ray-expert`                           | `debug-hang`                 |
+| Code review of git changes                        | `arch-expert` for architecture changes | `code-review`                |
+| GPU to Ascend migration or NPU training scripts   | --                                     | `create-npu-training-script` |
+| Creating new skills                               | --                                     | `creating-skills`            |
+| Git commits                                       | --                                     | `git-commit`                 |
+| GitHub contribution, PRs & review follow-up       | --                                     | `relax-github-workflow`      |
+| GitHub required checks & CI operations            | --                                     | `relax-github-ci`            |
 
 **How to fire an expert**: task(subagent_type="megatron-expert", load_skills=\[\], run_in_background=true, prompt="...")
