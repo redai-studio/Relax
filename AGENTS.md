@@ -2,7 +2,7 @@
 
 Relax 是一个基于 Ray Serve 的大模型强化学习训练框架，支持 Megatron 训练后端、SGLang 推理引擎、以及 GRPO/PPO/DAPO 等算法族。
 
-**Tech stack**: Python 3.8+ · PyTorch · Megatron · SGLang · Ray / Ray Serve
+**Tech stack**: Python 3.10+ · PyTorch · Megatron · SGLang · Ray / Ray Serve
 
 ## Project Structure
 
