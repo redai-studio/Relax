@@ -1,7 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 """Stage local training storages on the host between colocated RL phases."""
 
-import os
 import time
 from itertools import chain
 
@@ -9,18 +8,11 @@ import torch
 from torch.distributed.tensor import DTensor
 from torch.utils._pytree import tree_leaves
 
+from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 
 
 logger = get_logger(__name__)
-
-# Reuse pinned host buffers across offload/restore cycles: pinned sources and
-# destinations enable DMA copies in both directions, and skipping fresh
-# allocations removes the allocator from the weight-switch critical path.
-# Pinned pages are unswappable, so the resident budget (model + optimizer
-# bytes per rank) is env-gated: set RELAX_FSDPTURBO_HOST_POOL=0 to fall back
-# to fresh pageable copies on hosts without spare RAM.
-_HOST_POOL_ENABLED = os.environ.get("RELAX_FSDPTURBO_HOST_POOL", "1").lower() not in ("0", "false", "off")
 
 # Pinning can fail transiently during colocate weight switches (host memory
 # pressure from inference-engine backups). A failure must only downgrade the
@@ -53,41 +45,46 @@ def _storages(tensors):
 class HostBackups:
     def __init__(self):
         self.copies = {}
-        self._host_pool = {} if _HOST_POOL_ENABLED else None
+        self._host_pool = {} if Envs.RELAX_FSDPTURBO_HOST_POOL else None
         self._pinned_bytes = 0
         self._pinned_bytes_logged = False
         # Storages whose pooled backup is pageable (pin failed when it was
         # allocated); retried for re-pinning once the backoff window expires.
         self._pageable_keys = set()
         self._pin_retry_not_before = 0.0
+        # Smallest allocation that failed pinning inside the current backoff
+        # window: only requests at least this large are skipped while the
+        # window is open, so one oversized storage cannot starve smaller ones
+        # that would still fit in pinned memory.
+        self._pin_failed_min_bytes = 0
 
     def _try_pinned(self, nbytes):
         """Fresh pinned host storage when pooling is active; pinned pages make
         both the D2H offload and the H2D restore DMA transfers.
 
-        Returns None while pinning is unavailable (no pin allocator, or a
-        failure inside the retry backoff window) so the caller falls back to
-        pageable without losing pool reuse.
+        Returns None while pinning is unavailable (pool disabled, or an
+        allocation of at least this size failed inside the retry backoff
+        window) so the caller falls back to pageable without losing pool reuse.
         """
-        if self._host_pool is None or time.monotonic() < self._pin_retry_not_before:
+        if self._host_pool is None:
+            return None
+        now = time.monotonic()
+        if now >= self._pin_retry_not_before:
+            self._pin_failed_min_bytes = 0
+        elif nbytes >= self._pin_failed_min_bytes:
             return None
         try:
             host = torch.empty(nbytes, dtype=torch.uint8, device="cpu", pin_memory=True).untyped_storage()
         except (RuntimeError, TypeError):
-            self._pin_retry_not_before = time.monotonic() + _PIN_RETRY_INTERVAL_S
+            self._pin_retry_not_before = now + _PIN_RETRY_INTERVAL_S
+            self._pin_failed_min_bytes = min(self._pin_failed_min_bytes or nbytes, nbytes)
             logger.warning(
                 f"[fsdp_turbo] pin_memory failed for a {nbytes / 2**30:.2f} GiB host backup "
-                f"({self._pinned_bytes / 2**30:.2f} GiB pinned so far); using pageable and "
-                f"retrying pinned in {_PIN_RETRY_INTERVAL_S:.0f}s"
+                f"({self._pinned_bytes / 2**30:.2f} GiB pinned so far); using pageable and skipping "
+                f"pin attempts >= {self._pin_failed_min_bytes} B for {_PIN_RETRY_INTERVAL_S:.0f}s"
             )
             return None
         self._pinned_bytes += nbytes
-        if not self._pinned_bytes_logged:
-            self._pinned_bytes_logged = True
-            logger.info(
-                f"[fsdp_turbo] host backup pool pinned {self._pinned_bytes / 2**30:.2f} GiB "
-                "(set RELAX_FSDPTURBO_HOST_POOL=0 to disable)"
-            )
         return host
 
     def _repin_if_due(self, storage, host):
@@ -98,8 +95,6 @@ class HostBackups:
         stale pageable bytes do not need to be carried over.
         """
         if storage not in self._pageable_keys:
-            return host
-        if self._host_pool is None or time.monotonic() < self._pin_retry_not_before:
             return host
         repinned = self._try_pinned(host.nbytes())
         if repinned is None:
@@ -127,6 +122,14 @@ class HostBackups:
             host.copy_(storage)
             self.copies[storage] = host
             storage.resize_(0)
+        # The offload walks many storages (norm/bias to expert shards); logging
+        # inside _try_pinned would only report the first one it pinned.
+        if not self._pinned_bytes_logged and self._pinned_bytes:
+            self._pinned_bytes_logged = True
+            logger.info(
+                f"[fsdp_turbo] host backup pool pinned {self._pinned_bytes / 2**30:.2f} GiB "
+                "(set RELAX_FSDPTURBO_HOST_POOL=0 to disable)"
+            )
 
     def restore(self):
         for storage in list(self.copies):
