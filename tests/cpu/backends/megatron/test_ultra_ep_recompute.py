@@ -158,7 +158,9 @@ def test_flex_shared_expert_overlap_preserves_ultra_ep_restore_backward():
 
 
 @pytest.mark.parametrize(
-    "bridge,group_size", [(False, 2), (False, 4), (True, 1)], ids=["mcore", "four", "native-vl-bridge"]
+    "bridge,group_size",
+    [(False, 2), (False, 3), (False, 4), (True, 1)],
+    ids=["mcore", "partial", "four", "native-vl-bridge"],
 )
 def test_full_recompute_reuses_placements_and_restores_each_layers_replicas(monkeypatch, bridge, group_size):
     ultra_ep = pytest.importorskip("megatron.core.transformer.moe.ultra_ep", exc_type=ImportError)
@@ -174,8 +176,8 @@ def test_full_recompute_reuses_placements_and_restores_each_layers_replicas(monk
     first, first_linears = _layer(ultra_ep.ExpertBalance, manager, 1, weights[0])
     second, second_linears = _layer(ultra_ep.ExpertBalance, manager, 2, weights[1])
     layers = [first, second]
-    if group_size == 4:
-        # Two more layers overwrite both replica buffers before backward reaches the first pair.
+    if group_size > 2:
+        # Group size three leaves a partial checkpoint after the first shared-buffer overwrite.
         layers.extend(_layer(ultra_ep.ExpertBalance, manager, i, ((1, 1), (1, 1)))[0] for i in (3, 4))
     block = SimpleNamespace(
         config=SimpleNamespace(
@@ -187,7 +189,7 @@ def test_full_recompute_reuses_placements_and_restores_each_layers_replicas(monk
             recompute_granularity="full",
             recompute_method="uniform",
             recompute_num_layers=group_size,
-            _relax_ultraep_weight_reuse=group_size == 4,
+            _relax_ultraep_weight_reuse=group_size > 2,
         ),
         layers=layers,
         pg_collection=SimpleNamespace(tp=None),
@@ -239,7 +241,7 @@ def test_full_recompute_reuses_placements_and_restores_each_layers_replicas(monk
     )
     torch.testing.assert_close(torch.cat([value.grad for value in inputs]), torch.tensor([858.0, 11305.0, 858.0]))
     assert manager.plan_calls == 3 * len(layers)
-    if group_size == 4:
+    if group_size > 2:
         # Only original forwards transfer weights. Replay and backward reuse those snapshots.
         assert manager.weight_sync_calls == manager.plan_calls
     expected_grads = (((2574, -6783), (1716, -4845)), ((468, -1995), (396, -1785)))

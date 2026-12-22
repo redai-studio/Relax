@@ -1709,11 +1709,19 @@ def train_one_step(
     data_iterator, num_microbatches = _prepare_mtp_training_window(args, data_iterator, num_microbatches, model)
 
     config = getattr(model[0], "config", None)
+    use_streaming = (
+        args.use_dynamic_batch_size
+        and args.fully_async
+        and mpu.get_virtual_pipeline_model_parallel_world_size() is None
+        and isinstance(data_iterator[0], StreamingTQIterator)
+    )
     pipeline_adam = None
     if (
         getattr(config, "_relax_pipeline_adam", False)
-        and len(model) == 2
+        and config.pipeline_model_parallel_size > 1
         and num_microbatches >= 2
+        and not use_streaming
+        and not config.overlap_moe_expert_parallel_comm
         and args.use_precision_aware_optimizer
         and callable(config.finalize_model_grads_func)
         and getattr(optimizer_config, "chunked_optimizer_state_offload", False)
@@ -1722,7 +1730,6 @@ def train_one_step(
         from relax.backends.megatron.pipeline_adam import PipelineAdamState
 
         pipeline_adam = PipelineAdamState.create(model, optimizer, num_microbatches)
-        prefetch_chunk = model[0] if mpu.get_pipeline_model_parallel_rank() == 0 else None
 
     main_loss_has_tokens = False
     packing_metrics = PackingMetrics()
@@ -1917,7 +1924,7 @@ def train_one_step(
                 loss.register_hook(lambda _grad: model.module.pre_backward(skip_backward_hook=False))
             return loss, num_tokens, metrics
 
-        if pipeline_adam is not None and model is prefetch_chunk:
+        if pipeline_adam is not None and model is pipeline_adam.prefetch_chunk:
             pipeline_adam.attach(output_tensor)
         return output_tensor, loss_callback_with_packing_metrics
 
@@ -1931,12 +1938,6 @@ def train_one_step(
         _dcp_orig_cp_group = inner.pg_collection.cp
 
     # Forward pass.
-    use_streaming = (
-        args.use_dynamic_batch_size
-        and args.fully_async
-        and mpu.get_virtual_pipeline_model_parallel_world_size() is None
-        and isinstance(data_iterator[0], StreamingTQIterator)
-    )
     if use_streaming:
         pp_size = mpu.get_pipeline_model_parallel_world_size()
         if pp_size <= 1:
@@ -1976,11 +1977,13 @@ def train_one_step(
         scoped_aten_no_fill(),
     ):
         if pipeline_adam is not None:
-            # Wait for two attention/FFN pairs, since a virtual stage can start with MLA before KDA.
+            # Start each transfer after the first local recompute group.
             for chunk in model:
                 decoder = unwrap_model(chunk).language_model.decoder
-                hooks.enter_context(decoder.layers[4].register_forward_pre_hook(pipeline_adam.offload))
-            if prefetch_chunk is None:
+                layers = decoder.layers
+                trigger = layers[min(config.recompute_num_layers, len(layers)) - 1] if layers else decoder
+                hooks.enter_context(trigger.register_forward_hook(pipeline_adam.offload_part))
+            if pipeline_adam.prefetch_chunk is None:
                 # Drain one part while waiting for the first pipeline input.
                 pipeline_adam.offload_part()
                 # Downstream stages can use the wait for PP0 after sending their last input gradient.

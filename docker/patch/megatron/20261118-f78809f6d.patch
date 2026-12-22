@@ -13156,9 +13156,9 @@ index 3e5ff2f..534ac01 100644
 +                    "selective MoE recomputation or non-dense MTP"
 +                )
 +            if self.recompute_granularity == "full" and (
-+                self.recompute_method != "uniform" or self.recompute_num_layers not in (1, 2, 4)
++                self.recompute_method != "uniform" or not isinstance(self.recompute_num_layers, int) or self.recompute_num_layers < 1
 +            ):
-+                raise ValueError("UltraEP full recomputation requires uniform groups of one, two or four layers")
++                raise ValueError("UltraEP full recomputation requires a positive uniform group size")
 +
          if self.moe_single_grouped_weight or self.moe_single_grouped_bias:
              if not self.moe_grouped_gemm:
@@ -13319,20 +13319,19 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/absorbed_m
  from megatron.core.tensor_parallel.mappings import (
      gather_from_sequence_parallel_region,
      gather_from_tensor_model_parallel_region,
-@@ -658,6 +658,12 @@
+@@ -658,6 +658,11 @@
              otherwise, they maintain the unpacked shape [s, b, ...]. In subsequent code comments,
              we uniformly use [num_tokens, ...] to denote [s, b, ...] or [t, ...] for two cases.
              """
 +            if self._gather_qo:
 +                assert self.linear_gate is None and not self.recompute_up_proj and self.config.sequence_parallel
 +                assert self.config.gradient_accumulation_fusion and not self.config.add_bias_linear
-+                assert self.num_attention_heads_per_partition == 16 and self.tp_group.size() == 4
 +                q = GatheredWeightLinear.apply(q_compressed, self.linear_q_up_proj.weight, self.tp_group, "column")
-+                return q.view(-1, 1, 64, 256), kv_compressed.unsqueeze(-2).clone()
++                return q.view(q.size(0), 1, -1, self.q_head_dim), kv_compressed.unsqueeze(-2).clone()
              if self.config.q_lora_rank is not None:
                  # q_compressed: [num_tokens, q_lora_rank]
                  # q: [num_tokens, n * (qk_head_dim + qk_pos_emb_head_dim)]
-@@ -808,6 +814,16 @@
+@@ -808,6 +813,18 @@
 
          return q_absorbed, kv_compressed, q_compressed
 
@@ -13342,6 +13341,8 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/absorbed_m
 +        return (
 +            self.training
 +            and getattr(self.config, "_relax_dsa_tp_split", False)
++            and get_pg_size(self.tp_group) > 1
++            and not self.config.qk_pos_emb_head_dim
 +            and not self.checkpoint_core_attention
 +            and not self.recompute_up_proj
 +        )
@@ -13349,7 +13350,7 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/absorbed_m
      def _get_v_up_weight(self) -> torch.Tensor:
          """Return V up-projection weight in per-head layout."""
          _, v_up_weight = self._get_kv_up_weights()
-@@ -1057,11 +1073,19 @@
+@@ -1057,11 +1074,19 @@
                  position_ids=position_ids,
                  packed_seq_params=packed_seq_params,
                  attn_mask_type=self.attn_mask_type,
@@ -13361,7 +13362,7 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/absorbed_m
          # ==================================
 +        if self._gather_qo:
 +            assert self.core_attention.consumes_absorbed_v_up_projection
-+            assert core_attn_out.shape == (*hidden_states.shape[:-1], 64 * 256)
++            assert core_attn_out.shape == (*hidden_states.shape[:-1], self.query_projection_size)
 +            output = GatheredWeightLinear.apply(core_attn_out, self.linear_proj.weight, self.tp_group, "row")
 +            self.pg_collection.cp = _orig_cp_group
 +            return output, None
@@ -13558,20 +13559,22 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/dsa.py b/m
                      )
                      del _index_scores
                      self.indexer._kpool_gate_score = None
-@@ -3416,6 +3494,21 @@
+@@ -3416,6 +3494,23 @@
              varlen_ends=varlen_ends,
              key_positions=key_positions,
          )
 +        if local_rows:
-+            assert packed_thd and sq % 4 == 0 and not use_indexer_loss and topk_length is None
-+            assert key.shape == (sq, 1, 1, 512)
-+            assert query.shape == (sq // 4, 1, 64, 256)
++            assert packed_thd and not use_indexer_loss and topk_length is None
++            assert sq == local_sequence_rows * tp_size
++            local_heads, qk_dim, latent_dim = deferred_k_up.shape
++            assert key.shape == (sq, 1, 1, latent_dim)
++            assert query.shape == (local_sequence_rows, 1, local_heads * tp_size, qk_dim)
 +            local_q = query.squeeze(1)
 +            k_up = gather_from_sequence_parallel_region(deferred_k_up.contiguous(), group=tp_group)
 +            query = torch.einsum("snh,nhr->snr", local_q, k_up).contiguous().unsqueeze(1)
-+            start = tp_group.rank() * (sq // 4)
-+            rows = slice(start, start + sq // 4)
-+            assert topk_indices.size(1) == sq // 4
++            start = tp_group.rank() * local_sequence_rows
++            rows = slice(start, start + local_sequence_rows)
++            assert topk_indices.size(1) == local_sequence_rows
 +            if varlen_starts is not None:
 +                varlen_starts, varlen_ends = varlen_starts[rows], varlen_ends[rows]
 +            elif float_mask is not None:
@@ -13891,11 +13894,11 @@ diff --git a/megatron/core/transformer/hyper_connection.py b/megatron/core/trans
          # Full recompute forwards run under no_grad and replay with gradients. Use the
          # same FP32 arithmetic in both passes; compiling only one changes norm reductions.
          self._proj_rms_op = partial(_proj_rms_impl, eps_inside_sqrt=config.mhc_norm_eps_inside_sqrt)
-+        self._checkpoint_proj = True
++        self._reuse_projection = False
 
          if config.use_fused_mhc:
              if config.mhc_norm_eps_inside_sqrt or config.mhc_keep_mappings_in_fp32:
-@@ -364,6 +389,20 @@
+@@ -364,6 +389,17 @@
              self._h_aggregate_op = native_h_aggregate
              self._h_aggregate_into_op = native_h_aggregate_into
              self._h_post_bda_op = native_h_post_bda
@@ -13903,29 +13906,17 @@ diff --git a/megatron/core/transformer/hyper_connection.py b/megatron/core/trans
 +                getattr(config, "_relax_mhc", False)
 +                and config.bf16
 +                and config.mhc_keep_mappings_in_fp32
-+                and self.n == 4
-+                and self.hidden_size == 4096
++                and config.mhc_norm_eps_inside_sqrt
 +            ):
-+                from megatron.core.fusions.fused_mhc_kernels import fused_h_post_bda
++                from megatron.core.fusions.fused_mhc_kernels import fused_h_post_bda, is_triton_available
 +
-+                self._h_post_bda_op = partial(fused_h_post_bda, backend="triton")
-+            if getattr(config, "_relax_mhc", False):
-+                # Replay consumes the saved projection instead of checkpointing its FP32 input.
-+                self._proj_rms_op = partial(native_proj_rms, eps_inside_sqrt=True)
-+                self._checkpoint_proj = False
++                self._reuse_projection = is_triton_available()
++                if self._reuse_projection:
++                    self._h_post_bda_op = partial(fused_h_post_bda, backend="triton", mixed=True)
              self._proj_rms_compute_h_op = None
 
          self._init_weights()
-@@ -398,7 +437,7 @@
-         # projection. This avoids retaining a full FP32 copy of the residual stream.
-         x_2d = x.reshape(s * b, nC)
-         weight = self.mapping_proj.weight
--        if torch.is_grad_enabled() and (x_2d.requires_grad or weight.requires_grad):
-+        if self._checkpoint_proj and torch.is_grad_enabled() and (x_2d.requires_grad or weight.requires_grad):
-             proj, r = checkpoint(
-                 self._proj_rms_op,
-                 x_2d,
-@@ -445,7 +484,7 @@
+@@ -445,7 +481,7 @@
          return h_pre, h_post, h_res
 
      @nvtx_decorator(message="HyperConnection::compute_mappings")
@@ -13934,7 +13925,7 @@ diff --git a/megatron/core/transformer/hyper_connection.py b/megatron/core/trans
          """
          Compute mHC mappings from input hidden states.
 
-@@ -482,7 +521,7 @@
+@@ -482,7 +518,7 @@
          else:
              # Native path: separate proj_rms + _compute_h
              with torch.cuda.nvtx.range("HyperConnection::projection_and_get_norm"):
@@ -13943,7 +13934,7 @@ diff --git a/megatron/core/transformer/hyper_connection.py b/megatron/core/trans
              with torch.cuda.nvtx.range("HyperConnection::compute_h"):
                  h_pre, h_post, h_res = self._compute_h(proj, r)
              h_res = h_res.view(s, b, self.n, self.n)
-@@ -679,13 +718,41 @@
+@@ -679,13 +715,39 @@
              h_post: [s, b, n] - expansion weights
              residual: [s, b, n*C] - residual view for fused_h_res_h_post_bda
          """
@@ -13954,60 +13945,53 @@ diff --git a/megatron/core/transformer/hyper_connection.py b/megatron/core/trans
 -
 -        # Compute mappings
 -        h_pre, h_post, h_res = self.compute_mappings(hs_for_mappings)
-+        scope = _projection_scope.get()
-+        projection = None
-+        if scope is not None and scope[1]:
-+            from megatron.core.fusions.glm53_mhc_projection import ReplayMHCProjection
++        scope = _projection_scope.get() if self._reuse_projection else None
++        if scope is not None:
++            weight = self.mapping_proj.weight
++            if (
++                not hidden_states.is_cuda or hidden_states.dtype != torch.bfloat16
++                or weight.dtype != torch.float32 or not weight.is_contiguous()
++            ):
++                scope = None
 +
-+            module, cache = scope[0].popleft()
-+            if module is not self:
-+                raise RuntimeError("mHC projection replay order changed")
-+            s, b, n = hidden_states.shape
-+            x = hidden_states.reshape(s * b, n).contiguous()
-+            proj, inv, aggregate, residual = ReplayMHCProjection.apply(x, self.mapping_proj.weight, cache)
-+            hs_for_aggregate = aggregate.view(s, b, n)
-+            hs_for_residual = residual.view(s, b, n)
-+            projection = proj.view(s, b, 24), inv.view(s, b, 1)
-+            hs_for_mappings = hidden_states
-+        else:
++        if scope is None:
 +            hs_for_mappings, hs_for_aggregate, hs_for_residual = BroadcastTensorFused.apply(
 +                hidden_states, self._fused_add_3_op
 +            )
-+            if scope is not None:
-+                weight = self.mapping_proj.weight
-+                if (
-+                    self.config.use_fused_mhc or not self.config.mhc_norm_eps_inside_sqrt
-+                    or not self.config.mhc_keep_mappings_in_fp32
-+                    or (self.n, self.hidden_size) != (4, 4096) or hidden_states.dtype != torch.bfloat16
-+                    or weight.shape != (24, 16384) or weight.dtype != torch.float32 or not weight.is_contiguous()
-+                ):
-+                    raise ValueError("mHC projection reuse requires native four-stream GLM Flash with FP32 mappings")
-+                projection = self._projection_and_get_norm(hs_for_mappings)
-+                proj, inv = projection
-+                scope[0].append((self, (proj.reshape(-1, 24), inv.reshape(-1, 1).contiguous())))
-+        if projection is None:
 +            h_pre, h_post, h_res = self.compute_mappings(hs_for_mappings)
 +        else:
-+            h_pre, h_post, h_res = self.compute_mappings(hs_for_mappings, projection)
++            saved, replay = scope
++            s, b, width = hidden_states.shape
++            x = hidden_states.reshape(s * b, width)
++            if replay:
++                from megatron.core.fusions.glm53_mhc_projection import ReplayMHCProjection
++
++                module, cache = saved.popleft()
++                if module is not self:
++                    raise RuntimeError("mHC projection replay order changed")
++                proj, inv, aggregate, residual = ReplayMHCProjection.apply(x.contiguous(), weight, cache)
++                hs_for_aggregate = aggregate.view_as(hidden_states)
++                hs_for_residual = residual.view_as(hidden_states)
++            else:
++                proj, inv = native_proj_rms(x, weight, self.norm_eps, eps_inside_sqrt=True)
++                saved.append((self, (proj, inv.contiguous())))
++                hs_for_aggregate = hs_for_residual = hidden_states
++            projection = proj.view(s, b, -1), inv.view(s, b, 1)
++            h_pre, h_post, h_res = self.compute_mappings(hidden_states, projection)
 
          # Aggregate for layer input
          with torch.cuda.nvtx.range("HyperConnection::aggregate"):
 diff --git a/megatron/core/fusions/fused_mhc_kernels.py b/megatron/core/fusions/fused_mhc_kernels.py
 --- a/megatron/core/fusions/fused_mhc_kernels.py
 +++ b/megatron/core/fusions/fused_mhc_kernels.py
-@@ -520,6 +520,20 @@
+@@ -520,6 +520,15 @@
      # H_post BDA
      # ============================================================================
 
-+    def _mixed_mhc(mapping, residual, n, c):
-+        return n == 4 and c == 4096 and mapping.dtype == torch.float32 and residual.dtype == torch.bfloat16
-+
 +    def _hpb_tuning(block_c: int, block_s: int, warps: int) -> dict:
-+        # Keep the original search outside the measured GLM Flash shape.
++        # Only the explicit mixed-precision path uses the pre-tuned launch parameters.
 +        def prune(configs, args, **kwargs):
-+            mapping = args.get("hr_ptr", args.get("g_hr_ptr"))
-+            residual = args.get("orig_ptr", args.get("go_ptr"))
-+            if _mixed_mhc(mapping, residual, args["N"], args["C"]):
++            if kwargs["MIXED"]:
 +                return [triton.Config({"BLOCK_C": block_c, "BLOCK_S": block_s}, num_warps=warps)]
 +            return configs
 +
@@ -14016,15 +14000,17 @@ diff --git a/megatron/core/fusions/fused_mhc_kernels.py b/megatron/core/fusions/
      @triton.autotune(
          configs=[
              triton.Config({"BLOCK_C": bc, "BLOCK_S": bs}, num_warps=nw)
-@@ -528,6 +542,7 @@
+@@ -527,7 +536,8 @@
+             for bs in (1, 2, 4, 8)
              for nw in (2, 4, 8)
          ],
-         key=["C", "N"],
+-        key=["C", "N"],
++        key=["C", "N", "MIXED"],
 +        prune_configs_by=_hpb_tuning(512, 4, 8),
      )
      @triton.jit
      def _triton_hpb_fwd_kernel(
-@@ -550,6 +565,7 @@
+@@ -550,6 +560,7 @@
          stride_out_n,
          stride_out_c,
          HAS_BIAS: tl.constexpr,
@@ -14032,7 +14018,7 @@ diff --git a/megatron/core/fusions/fused_mhc_kernels.py b/megatron/core/fusions/
          BLOCK_C: tl.constexpr,
          BLOCK_S: tl.constexpr,
      ):
-@@ -571,7 +587,11 @@
+@@ -571,7 +582,11 @@
 
          for i in tl.static_range(N):
              hp_i = tl.load(hp_ptr + offs_s * N + i, mask=mask_s, other=0.0).to(tl.float32)
@@ -14045,7 +14031,7 @@ diff --git a/megatron/core/fusions/fused_mhc_kernels.py b/megatron/core/fusions/
 
              for j in tl.static_range(N):
                  hr_ji = tl.load(
-@@ -588,6 +608,8 @@
+@@ -588,6 +603,8 @@
                      other=0.0,
                  ).to(tl.float32)
                  out_i += hr_ji[:, None] * orig_j
@@ -14054,18 +14040,28 @@ diff --git a/megatron/core/fusions/fused_mhc_kernels.py b/megatron/core/fusions/
 
              tl.store(
                  out_ptr + offs_s[:, None] * stride_out_s + i * stride_out_n + offs_c[None, :],
-@@ -601,7 +623,9 @@
+@@ -596,12 +613,18 @@
+             )
+
+     def _triton_h_post_bda_fwd(
+-        h_res: Tensor, original_residual: Tensor, h_post: Tensor, x: Tensor, bias: Optional[Tensor]
++        h_res: Tensor,
++        original_residual: Tensor,
++        h_post: Tensor,
++        x: Tensor,
++        bias: Optional[Tensor],
++        mixed: bool = False,
+     ) -> Tensor:
          s, b, n, C = original_residual.shape
          sb = s * b
          dev = h_res.device
 -        out = torch.empty(sb, n, C, dtype=h_res.dtype, device=dev)
-+        mixed = _mixed_mhc(h_res, original_residual, n, C)
 +        out_dtype = original_residual.dtype if mixed else h_res.dtype
 +        out = torch.empty(sb, n, C, dtype=out_dtype, device=dev)
          hr_flat = h_res.contiguous().view(sb, n, n)
          orig_flat = original_residual.contiguous().view(sb, n, C)
          hp_flat = h_post.contiguous().view(sb, n)
-@@ -628,6 +652,7 @@
+@@ -628,6 +651,7 @@
              out.stride(1),
              out.stride(2),
              HAS_BIAS=(bias is not None),
@@ -14073,41 +14069,159 @@ diff --git a/megatron/core/fusions/fused_mhc_kernels.py b/megatron/core/fusions/
          )
          return out.view(s, b, n, C)
 
-@@ -639,6 +664,7 @@
+@@ -638,7 +662,8 @@
+             for bs in (1, 2, 4, 8)
              for nw in (2, 4, 8)
          ],
-         key=["C", "N"],
+-        key=["C", "N"],
++        key=["C", "N", "MIXED"],
 +        prune_configs_by=_hpb_tuning(512, 2, 8),
      )
      @triton.jit
      def _triton_hpb_bwd_g_x_orig_kernel(
-@@ -714,6 +740,7 @@
+@@ -659,6 +684,7 @@
+         stride_orig_s,
+         stride_orig_n,
+         stride_orig_c,
++        MIXED: tl.constexpr,
+         BLOCK_C: tl.constexpr,
+         BLOCK_S: tl.constexpr,
+     ):
+@@ -713,7 +739,8 @@
+             for bs in (1, 2, 4, 8)
              for nw in (2, 4, 8)
          ],
-         key=["C", "N"],
+-        key=["C", "N"],
++        key=["C", "N", "MIXED"],
 +        prune_configs_by=_hpb_tuning(256, 2, 2),
      )
      @triton.jit
      def _triton_hpb_bwd_g_hp_hr_kernel(
+@@ -736,6 +763,7 @@
+         stride_hr_i,
+         stride_hr_j,
+         HAS_BIAS: tl.constexpr,
++        MIXED: tl.constexpr,
+         BLOCK_C: tl.constexpr,
+         BLOCK_S: tl.constexpr,
+     ):
+@@ -813,6 +841,7 @@
+         h_post: Tensor,
+         x: Tensor,
+         bias: Optional[Tensor],
++        mixed: bool = False,
+     ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Optional[Tensor]]:
+         s, b, n, C = original_residual.shape
+         sb = s * b
+@@ -848,6 +877,7 @@
+             g_res.stride(0),
+             g_res.stride(1),
+             g_res.stride(2),
++            MIXED=mixed,
+         )
+
+         grid_b = lambda META: (triton.cdiv(sb, META["BLOCK_S"]),)
+@@ -871,6 +901,7 @@
+             g_hr.stride(1),
+             g_hr.stride(2),
+             HAS_BIAS=(bias is not None),
++            MIXED=mixed,
+         )
+
+         g_bias = g_x.sum(dim=0).to(dtype=bias.dtype) if bias is not None else None
+@@ -3083,11 +3114,12 @@
+         x: Tensor,
+         bias: Optional[Tensor],
+         backend: MHCBackend,
++        mixed: bool = False,
+     ):
+         """Run h_post_bda forward using the best available backend."""
+         triton_fwd = _get_triton_h_post_bda_fwd(backend)
+         if triton_fwd is not None:
+-            output = triton_fwd(h_res, original_residual, h_post, x, bias)
++            output = triton_fwd(h_res, original_residual, h_post, x, bias, mixed)
+         elif _backend_uses_cutile(backend):
+             output = _cutile_h_post_bda_fwd(h_res, original_residual, h_post, x, bias)
+         else:
+@@ -3099,6 +3131,7 @@
+             ctx.save_for_backward(h_res, original_residual, h_post, x)
+             ctx.has_bias = False
+         ctx.backend = backend
++        ctx.mixed = mixed
+         return output
+
+     @staticmethod
+@@ -3112,12 +3145,12 @@
+
+         triton_bwd = _get_triton_h_post_bda_bwd(ctx.backend)
+         if triton_bwd is not None:
+-            grads = triton_bwd(grad_output, h_res, orig_res, h_post, x, bias)
++            grads = triton_bwd(grad_output, h_res, orig_res, h_post, x, bias, ctx.mixed)
+         elif _backend_uses_cutile(ctx.backend):
+             grads = _cutile_h_post_bda_bwd(grad_output, h_res, orig_res, h_post, x, bias)
+         else:
+             grads = _torch_h_post_bda_bwd(grad_output, h_res, orig_res, h_post, x, bias)
+-        return (*grads, None)
++        return (*grads, None, None)
+
+
+ def fused_sinkhorn(
+@@ -3161,11 +3194,27 @@
+     bias: Optional[Tensor],
+     *,
+     backend: MHCBackend = "auto",
++    mixed: bool = False,
+ ) -> Tensor:
+-    """Compute H_res.T @ residual + H_post * (x + bias) using the backend policy."""
++    """Compute H_res.T @ residual + H_post * (x + bias) using the backend policy.
++
++    Mixed mode accumulates the residual in FP32 first and rounds the output to BF16.
++    """
+     _validate_mhc_backend(backend)
++    if mixed:
++        n = original_residual.shape[2]
++        # The Triton backward uses tl.arange(0, n) and tl.arange(0, n * n).
++        if (
++            n & (n - 1)
++            or not _backend_uses_triton(backend)
++            or not original_residual.is_cuda
++            or original_residual.dtype != torch.bfloat16
++            or h_res.dtype != torch.float32
++            or h_post.dtype != torch.float32
++        ):
++            return native_h_post_bda(h_res, original_residual, h_post, x, bias)
+     if _backend_uses_triton(backend) or _backend_uses_cutile(backend):
+-        return FusedHPostBDA.apply(h_res, original_residual, h_post, x, bias, backend)
++        return FusedHPostBDA.apply(h_res, original_residual, h_post, x, bias, backend, mixed)
+     return native_h_post_bda(h_res, original_residual, h_post, x, bias)
+
+
 diff --git a/megatron/core/tensor_parallel/layers.py b/megatron/core/tensor_parallel/layers.py
 --- a/megatron/core/tensor_parallel/layers.py
 +++ b/megatron/core/tensor_parallel/layers.py
-@@ -556,6 +556,51 @@
+@@ -37,6 +37,7 @@
+ from ..dist_checkpointing.mapping import ShardedStateDict
+ from ..transformer.utils import make_sharded_tensors_for_checkpoint
+ from .mappings import (
++    async_reduce_scatter_along_first_dim,
+     copy_to_tensor_model_parallel_region,
+     gather_from_sequence_parallel_region,
+     gather_from_tensor_model_parallel_region,
+@@ -556,6 +557,49 @@
          }
 
 
 +class GatheredWeightLinear(torch.autograd.Function):
-+    """GLM TP4 sequence-local projection. Gather the weight along its partitioned axis, then sum its FP32 gradient."""
++    """Project local tokens with a gathered TP weight and reduce-scatter its FP32 gradient."""
 +
 +    @staticmethod
 +    def forward(ctx, x, w, group, layout):
 +        world = group.size()
-+        assert world == 4 and w.dtype == x.dtype == torch.bfloat16
++        assert w.dtype == x.dtype == torch.bfloat16
 +        main_grad = getattr(w, "main_grad", None)
 +        if not w.requires_grad or main_grad is None or main_grad.dtype != torch.float32:
 +            raise ValueError("GLM Flash weight gather requires trainable DDP weights with FP32 main_grad")
-+        packed = w.new_empty((world * w.size(0), w.size(1)))
-+        torch.distributed.all_gather_into_tensor(packed, w, group=group)
++        packed = gather_from_sequence_parallel_region(w, group=group)
 +        rows, cols = w.shape
 +        if layout == "gated":
 +            # Each rank stores its own [gate, up] slice.
@@ -14128,15 +14242,14 @@ diff --git a/megatron/core/tensor_parallel/layers.py b/megatron/core/tensor_para
 +        grad = dy.reshape(-1, dy.size(-1))
 +        dw = torch.mm(grad.T, x.reshape(-1, x.size(-1)), out_dtype=torch.float32)
 +        rows, cols = w.shape
++        world = ctx.group.size()
 +        if ctx.layout == "gated":
-+            dw = dw.view(2, 4, rows // 2, cols).transpose(0, 1).reshape(-1, cols)
++            dw = dw.view(2, world, rows // 2, cols).transpose(0, 1).reshape(-1, cols)
 +        elif ctx.layout == "row":
-+            dw = dw.view(rows, 4, cols).transpose(0, 1).reshape(-1, cols)
-+        part = torch.empty_like(w.main_grad)
-+        task = torch.distributed.reduce_scatter_tensor(part, dw, group=ctx.group, async_op=True)
++            dw = dw.view(rows, world, cols).transpose(0, 1).reshape(-1, cols)
++        task = async_reduce_scatter_along_first_dim(dw, group=ctx.group)
 +        dx = torch.mm(grad, full).view_as(x)
-+        task.wait()
-+        w.main_grad.add_(part)
++        w.main_grad.add_(task.wait())
 +        w.grad_added_to_main_grad = True
 +        return dx, None, None, None
 +
@@ -14159,9 +14272,9 @@ diff --git a/megatron/core/transformer/moe/shared_experts.py b/megatron/core/tra
              pg_collection=pg_collection,
          )
 
-+        self.local_tokens = getattr(config, "_relax_shared_weight_gather", False)
++        self.local_tokens = getattr(config, "_relax_shared_weight_gather", False) and self.tp_group.size() > 1
 +        if self.local_tokens:
-+            assert config.sequence_parallel and config.moe_shared_expert_overlap and self.tp_group.size() == 4
++            assert config.sequence_parallel and config.moe_shared_expert_overlap
 +            assert not gate and not config.add_bias_linear and config.gradient_accumulation_fusion
 +            assert not config.use_grouped_gemm_for_shared_expert and config.moe_shared_expert_glu_interleave_size is None
          self.use_shared_expert_gate = gate
@@ -14233,7 +14346,15 @@ diff --git a/megatron/core/ssm/gated_delta_net/kda.py b/megatron/core/ssm/gated_
  from dataclasses import dataclass
  from functools import partial
  from typing import Optional
-@@ -48,6 +49,9 @@
+@@ -30,6 +31,7 @@
+     get_parameter_local_cp,
+ )
+ from megatron.core.ssm.kda_layer_config import KDALayerConfig
++from megatron.core.tensor_parallel.mappings import async_reduce_scatter_along_first_dim
+ from megatron.core.transformer.attention_output_gate import apply_attention_output_gate
+ from megatron.core.transformer.identity_op import IdentityOp
+ from megatron.core.transformer.module import mark_keep_in_fp32
+@@ -48,6 +50,9 @@
      HAVE_FLA_KDA = False
 
 
@@ -14243,16 +14364,16 @@ diff --git a/megatron/core/ssm/gated_delta_net/kda.py b/megatron/core/ssm/gated_
  @dataclass
  class KimiDeltaAttentionSubmodules(GatedDeltaNetSubmodules):
      """Submodules used by Kimi Delta Attention."""
-@@ -131,6 +135,20 @@
+@@ -131,6 +136,20 @@
              name=(name + ".beta_proj") if name is not None else None,
          )
 
-+        self.overlap_input = getattr(config, "_relax_kda_overlap", False)
++        self.overlap_input = getattr(config, "_relax_kda_overlap", False) and self.tp_size > 1
 +        if self.overlap_input:
 +            from torch.distributed import _symmetric_memory
 +
-+            if not self.two_stage_gates or self.sp_size != 4 or config.params_dtype != torch.bfloat16:
-+                raise ValueError("GLM Flash KDA input gather requires two-stage BF16 gates and TP4 sequence parallelism")
++            if not self.two_stage_gates or not config.sequence_parallel or config.params_dtype != torch.bfloat16:
++                raise ValueError("GLM Flash KDA input gather requires two-stage BF16 gates and sequence parallelism")
 +            _symmetric_memory.enable_symm_mem_for_group(self.tp_group.group_name)
 +            # Keep TE's column-sharded weights. A single autograd gather handles both projections.
 +            for projection in (self.in_proj, self.beta_proj):
@@ -14264,7 +14385,7 @@ diff --git a/megatron/core/ssm/gated_delta_net/kda.py b/megatron/core/ssm/gated_
          # These kernel parameters participate in FP32 gate math and must remain
          # FP32 through model casting, optimizer construction, and checkpointing.
          mark_keep_in_fp32(self.dt_bias)
-@@ -269,6 +287,13 @@
+@@ -269,6 +288,13 @@
          gate = gate.reshape(-1, self.value_head_dim)
          return apply_attention_output_gate(x, gate, 'elementwise', cast_mode='none').to(x_dtype)
 
@@ -14278,7 +14399,7 @@ diff --git a/megatron/core/ssm/gated_delta_net/kda.py b/megatron/core/ssm/gated_
      def _proj(self, proj, x):
          """Apply a projection GEMM, forcing BF16 when kda_disable_fp8 is set.
 
-@@ -487,8 +512,7 @@
+@@ -487,8 +513,7 @@
 
          # Input projections. Beta intentionally remains a separate matrix.
          nvtx_range_push(suffix="in_proj")
@@ -14288,7 +14409,7 @@ diff --git a/megatron/core/ssm/gated_delta_net/kda.py b/megatron/core/ssm/gated_
          nvtx_range_pop(suffix="in_proj")
 
          qkvfg, thd_cp_a2a_inv = a2a_cp_to_hp(
-@@ -628,7 +652,23 @@
+@@ -628,7 +653,23 @@
 
          # Output projection.
          nvtx_range_push(suffix="out_proj")
@@ -14313,7 +14434,7 @@ diff --git a/megatron/core/ssm/gated_delta_net/kda.py b/megatron/core/ssm/gated_
          nvtx_range_pop(suffix="out_proj")
 
          if self.recompute_norm_out and self.training:
-@@ -863,3 +903,80 @@
+@@ -863,3 +904,79 @@
              self.f_b_proj.backward_dw()
              self.g_a_proj.backward_dw()
              self.g_b_proj.backward_dw()
@@ -14336,8 +14457,9 @@ diff --git a/megatron/core/ssm/gated_delta_net/kda.py b/megatron/core/ssm/gated_
 +        x, weight = ctx.saved_tensors
 +        if weight.main_grad.dtype != torch.float32 or getattr(weight, "overwrite_main_grad", False):
 +            raise ValueError("KDA output reuse requires FP32 weight gradient accumulation")
-+        grad = x.new_empty(x.numel() // weight.size(1), weight.size(0))
-+        torch.distributed.all_gather_into_tensor(grad, dy.contiguous().view(-1, grad.size(1)), group=ctx.group)
++        grad = tensor_parallel.gather_from_sequence_parallel_region(
++            dy.contiguous().view(-1, weight.size(0)), group=ctx.group
++        )
 +        dx = general_gemm(weight, grad, out_dtype=x.dtype, layout="NN", grad=True)[0]
 +        general_gemm(
 +            x.reshape(grad.size(0), -1),
@@ -14381,8 +14503,7 @@ diff --git a/megatron/core/ssm/gated_delta_net/kda.py b/megatron/core/ssm/gated_
 +        dbeta = dbeta.contiguous().view(flat.size(0), -1)
 +        grad = general_gemm(qkv, dqkv, out_dtype=flat.dtype, layout="NN", grad=True)[0]
 +        grad.add_(general_gemm(beta, dbeta, out_dtype=flat.dtype, layout="NN", grad=True)[0])
-+        dx = grad.new_empty(grad.size(0) // ctx.group.size(), grad.size(1))
-+        task = torch.distributed.reduce_scatter_tensor(dx, grad, group=ctx.group, async_op=True)
++        task = async_reduce_scatter_along_first_dim(grad, group=ctx.group)
 +        dw = []
 +        for weight, dy in ((qkv, dqkv), (beta, dbeta)):
 +            general_gemm(
@@ -14392,8 +14513,7 @@ diff --git a/megatron/core/ssm/gated_delta_net/kda.py b/megatron/core/ssm/gated_
 +            dw.append(
 +                get_dummy_wgrad(list(weight.shape), weight.dtype, zero=getattr(weight, "zero_out_wgrad", False))
 +            )
-+        task.wait()
-+        return dx.view(-1, *full.shape[1:]), *dw, None
++        return task.wait().view(-1, *full.shape[1:]), *dw, None
 diff --git a/megatron/core/recompute.py b/megatron/core/recompute.py
 index 94956f7..362d8b6 100644
 --- a/megatron/core/recompute.py
@@ -14652,10 +14772,10 @@ diff --git a/megatron/core/fusions/glm53_mhc_projection.py b/megatron/core/fusio
 new file mode 100644
 --- /dev/null
 +++ b/megatron/core/fusions/glm53_mhc_projection.py
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,57 @@
 +# Copyright (c) 2026 Relax Authors. All Rights Reserved.
 +
-+"""Backward for GLM Flash's four-stream mHC projection on checkpoint replay."""
++"""Backward for the mHC projection on checkpoint replay."""
 +
 +import torch
 +import triton
@@ -14663,23 +14783,29 @@ new file mode 100644
 +
 +
 +@triton.jit
-+def _projection_grad(X, W, R, DP, DR, A, B, DX, M, N: tl.constexpr, TM: tl.constexpr, TN: tl.constexpr):
++def _projection_grad(
++    X, W, R, DP, DR, A, B, DX, M, N: tl.constexpr, P: tl.constexpr, TM: tl.constexpr, TN: tl.constexpr
++):
 +    i = tl.program_id(0) * TM + tl.arange(0, TM)
 +    j = tl.program_id(1) * TN + tl.arange(0, TN)
-+    k = tl.arange(0, 32)
-+    dp = tl.load(DP + i[:, None] * 24 + k[None, :], (i[:, None] < M) & (k[None, :] < 24), 0.0)
-+    w = tl.load(W + k[:, None] * N + j[None, :], k[:, None] < 24, 0.0)
-+    dx = tl.dot(dp, w, input_precision="ieee")
++    mask = (i[:, None] < M) & (j[None, :] < N)
++    # P = streams * (streams + 2). Small projections fit in a single dot.
++    dx = tl.zeros((TM, TN), dtype=tl.float32)
++    for start in range(0, P, 32):
++        k = start + tl.arange(0, 32)
++        dp = tl.load(DP + i[:, None] * P + k[None, :], (i[:, None] < M) & (k[None, :] < P), 0.0)
++        w = tl.load(W + k[:, None] * N + j[None, :], (k[:, None] < P) & (j[None, :] < N), 0.0)
++        dx = tl.dot(dp, w, dx, input_precision="ieee")
 +    inv = tl.load(R + i, i < M, 0.0)
 +    dr = tl.load(DR + i, i < M, 0.0)
 +    off = i[:, None] * N + j[None, :]
-+    x = tl.load(X + off, i[:, None] < M, 0.0).to(tl.float32)
++    x = tl.load(X + off, mask, 0.0).to(tl.float32)
 +    result = dx - x * (dr * inv * inv * inv / N)[:, None]
 +    # Match the BF16 projection gradient before adding the two other branches.
-+    a = tl.load(A + off, i[:, None] < M, 0.0).to(tl.float32)
-+    b = tl.load(B + off, i[:, None] < M, 0.0).to(tl.float32)
++    a = tl.load(A + off, mask, 0.0).to(tl.float32)
++    b = tl.load(B + off, mask, 0.0).to(tl.float32)
 +    result = result.to(tl.bfloat16).to(tl.float32) + a + b
-+    tl.store(DX + off, result, i[:, None] < M)
++    tl.store(DX + off, result, mask)
 +
 +
 +class ReplayMHCProjection(torch.autograd.Function):
@@ -14699,9 +14825,9 @@ new file mode 100644
 +        with torch.autocast(device_type="cuda", enabled=False):
 +            dw = torch.mm(dp.t(), x.float())
 +        dx = torch.empty_like(x)
-+        _projection_grad[(triton.cdiv(m, 16), n // 128)](
++        _projection_grad[(triton.cdiv(m, 16), triton.cdiv(n, 128))](
 +            x, weight, inv, dp, dr.contiguous(), aggregate.contiguous(), residual.contiguous(), dx,
-+            m, n, 16, 128, num_warps=4,
++            m, n, weight.shape[0], 16, 128, num_warps=4,
 +        )
 +        return dx, dw, None
 diff --git a/megatron/core/models/hybrid/hybrid_layer_allocation.py b/megatron/core/models/hybrid/hybrid_layer_allocation.py
@@ -15677,9 +15803,9 @@ index ca6a720..7b697cf 100644
 +            if self.mtp_use_repeated_layer and (self.mtp_num_layers or 0) > 1 and not self.mtp_uses_dense_ffn:
 +                # A later depth would overwrite the layer's placement before backward.
 +                raise ValueError("UltraEP requires distinct routed MTP layers for multiple prediction depths")
-+            if self.moe_megakernel_backend == "mok" and self.recompute_granularity == "full" and self.recompute_num_layers == 4:
++            if self.moe_megakernel_backend == "mok" and self.recompute_granularity == "full" and self.recompute_num_layers not in (1, 2):
 +                raise ValueError("UltraEP with MoK supports uniform groups of one or two layers")
              if self.recompute_granularity == "full" and (
-                 self.recompute_method != "uniform" or self.recompute_num_layers not in (1, 2, 4)
+                 self.recompute_method != "uniform" or not isinstance(self.recompute_num_layers, int) or self.recompute_num_layers < 1
              ):
 # END blackwell

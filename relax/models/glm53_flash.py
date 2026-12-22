@@ -99,8 +99,10 @@ def _configure_sft_optimizations(provider: Any, args: Namespace) -> None:
         if provider.dsa_kernel_backend != "tilelang" or provider.dsa_indexer_loss_coeff:
             raise ValueError("GLM Flash DSA TP split requires TileLang without an indexer loss")
     if provider._relax_dsa_tp_split or provider._relax_kda_overlap or provider._relax_attention_reuse:
-        if provider.context_parallel_size != 1 or not provider.sequence_parallel:
-            raise ValueError("GLM Flash attention optimizations require CP1 and sequence parallelism")
+        if provider.context_parallel_size != 1 or (
+            provider.tensor_model_parallel_size > 1 and not provider.sequence_parallel
+        ):
+            raise ValueError("GLM Flash attention optimizations require CP1 and sequence parallelism for TP > 1")
     if provider._relax_combine_reuse:
         if args.moe_token_dispatcher_type != "flex" or args.moe_flex_dispatcher_backend != "deepep":
             raise ValueError("GLM Flash combine reuse requires the DeepEP flex dispatcher")

@@ -3,9 +3,11 @@
 from collections.abc import Sequence
 
 import torch
+from megatron.core import mpu
 from megatron.core.optimizer.cpu_offloading.chunked_optimizer_state_offload import ChunkedOptimizerStateOffloader
 from megatron.core.optimizer.optimizer import ChainedOptimizer
-from megatron.core.utils import unwrap_model
+from megatron.core.pipeline_parallel.schedules import get_pp_rank_microbatches, get_schedule_table
+from megatron.core.utils import get_model_config
 
 
 class PipelineAdamState:
@@ -16,26 +18,38 @@ class PipelineAdamState:
     def create(
         cls, model: Sequence[torch.nn.Module], optimizer: ChainedOptimizer, microbatches: int
     ) -> "PipelineAdamState | None":
-        if any(len(unwrap_model(chunk).language_model.decoder.layers) < 5 for chunk in model):
-            return None
         managers = [m for m in ChainedOptimizer._iter_optimizer_state_offloaders(optimizer) if m._resident_params]
         if not managers or not all(m._master_in_optimizer_state for m in managers):
             return None
-        return cls(managers, microbatches)
+        return cls(managers, model, microbatches)
 
-    def __init__(self, managers: Sequence[ChunkedOptimizerStateOffloader], microbatches: int) -> None:
+    def __init__(
+        self, managers: Sequence[ChunkedOptimizerStateOffloader], model: Sequence[torch.nn.Module], microbatches: int
+    ) -> None:
         self.managers = managers
-        self.remaining = microbatches - 1
-        self.prefetched = False
-        self.parts = min(6, self.remaining)
+        config = get_model_config(model[0])
+        group = config.microbatch_group_size_per_vp_stage
+        table = get_schedule_table(microbatches, len(model), group)
+        _, _, warmup, _ = get_pp_rank_microbatches(microbatches, len(model), group)
+        first = mpu.get_pipeline_model_parallel_rank() == 0
+
+        # Spread D2H over one physical pipeline round trip, finishing before the first backward.
+        # 1F1B starts with a forward. Downstream ranks also have the initial receive wait.
+        forwards = min(warmup + 1, len(table))
+        self.parts = min(2 * (config.pipeline_model_parallel_size - 1), forwards + int(not first))
         self.part = 0
 
-    def offload(self, _module: torch.nn.Module, _inputs: tuple) -> None:
-        # Reentrant checkpoint replay also visits this layer.
-        if not torch.is_grad_enabled() and self.part < self.parts:
-            self.offload_part()
+        # Backward reverses chunk IDs but preserves microbatch order. On PP0 overlap H2D with
+        # the last two backwards. Downstream ranks have time during gradient finalization.
+        batch, chunk = table[-2]
+        self.prefetch_chunk = model[len(model) - 1 - chunk] if first else None
+        self.remaining = batch + 1
+        self.prefetched = False
 
-    def offload_part(self) -> None:
+    def offload_part(self, *_: object) -> None:
+        # All slices have been queued by the time checkpoint replay visits this layer.
+        if self.part == self.parts:
+            return
         for manager in self.managers:
             manager._schedule_state_d2h(manager._resident_params[self.part :: self.parts])
         self.part += 1
