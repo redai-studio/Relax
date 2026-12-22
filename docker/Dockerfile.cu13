@@ -446,7 +446,8 @@ ENV RELAX_HYBRID_EP_COMMIT=${HYBRID_EP_COMMIT}
 RUN --mount=type=bind,from=hybridep_builder,source=/opt/ep-wheels,target=/tmp/ep-wheels \
     --mount=type=bind,from=ultra_ep_builder,source=/opt/ultra-ep-wheels,target=/tmp/ultra-ep-wheels \
     --mount=type=cache,target=/root/.cache/pip \
-    python -m pip install --no-deps --only-binary=:all: 'nvidia-cublas==13.4.3.11' && \
+    printf '%s\n' 'nvidia-cublas==13.4.3.11' >> "$PIP_CONSTRAINT" && \
+    python -m pip install --no-deps --only-binary=:all: nvidia-cublas && \
     pip install --no-deps "nvidia-nvshmem-cu13==3.4.5" "pynvml==13.0.1" "nvidia-ml-py>=12.570" && \
     pip install --force-reinstall --no-deps /tmp/ep-wheels/*.whl /tmp/ultra-ep-wheels/*.whl && \
     python /opt/relax/validate_hybridep_install.py && \
