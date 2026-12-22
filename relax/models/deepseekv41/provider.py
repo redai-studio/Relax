@@ -43,6 +43,7 @@ class DeepSeekV41ModelProvider(MLAModelProvider):
     v41_hc_eps: float = 1e-6
     v41_hf_checkpoint: str | None = None
     v41_qkv_format: str = "bshd"
+    v41_reuse_deepep_combine: bool = False
     v41_allgather_cp: bool = False
     vision_dp_when_tp: bool = False
 

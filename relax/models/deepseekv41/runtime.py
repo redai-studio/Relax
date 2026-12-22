@@ -19,6 +19,7 @@ import torch.nn.functional as F
 
 if TYPE_CHECKING:
     from .thd.layout import ThdLayout
+    from .thd.runtime import StageCarry
 
 
 @dataclass(slots=True)
@@ -33,6 +34,7 @@ class V41Runtime:
     topk: torch.Tensor | None = None
     candidates: torch.Tensor | None = None
     thd_layout: ThdLayout | None = None
+    stage: StageCarry | None = None
 
     def reset(self) -> None:
         self.pre = None
@@ -42,6 +44,7 @@ class V41Runtime:
         self.topk = None
         self.candidates = None
         self.thd_layout = None
+        self.stage = None
 
 
 def v41_aggregate(hidden: torch.Tensor, pre: torch.Tensor | None, n: int) -> torch.Tensor:

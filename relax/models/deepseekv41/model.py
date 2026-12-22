@@ -18,6 +18,7 @@ from megatron.core.models.gpt.experimental_attention_variant_module_specs import
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.hyper_connection import BroadcastTensorFused, HyperConnectionModule
+from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_block import TransformerBlock, TransformerBlockSubmodules
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -68,7 +69,26 @@ class V41HyperConnection(HyperConnectionModule):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         s, b, _ = hidden_states.shape
         mappings, aggregate, residual = BroadcastTensorFused.apply(hidden_states, self._fused_add_3_op)
+        stage = self.v41_runtime.stage
+        cache = stage.mhc_projections if stage is not None else None
+        weight = self.mapping_proj.weight
         if (
+            cache is not None
+            and (not torch.is_grad_enabled() or id(self) in cache)
+            and not self.config.mhc_norm_eps_inside_sqrt
+            and mappings.is_cuda
+            and mappings.get_device() == torch.cuda.current_device()
+            and mappings.dtype == torch.bfloat16
+            and weight.dtype == torch.float32
+            and mappings.is_contiguous()
+            and mappings.shape[-1] % 1024 == 0
+            and 0 < mappings.numel() < 2**31
+        ):
+            from .ops.kernels.mhc import checkpoint_projection
+
+            projection, norm = checkpoint_projection(mappings.flatten(0, 1), weight, self.norm_eps, cache, id(self))
+            projection, norm = projection.view(s, b, -1), norm.view(s, b, 1)
+        elif (
             self.config.recompute_granularity == "full"
             and self.config.recompute_num_layers == 1
             and torch.is_grad_enabled()
@@ -129,6 +149,56 @@ class V41HyperConnection(HyperConnectionModule):
         mixed = torch.einsum("sbij,sbid->sbjd", h_res.float(), residual)
         output = h_post.float().unsqueeze(-1) * output.float().unsqueeze(2) + mixed
         return output.view(s, b, self.n * self.hidden_size).to(original_residual.dtype)
+
+
+class _ReplayCombine(torch.autograd.Function):
+    """Use the original routed output but differentiate the current expert
+    computation."""
+
+    @staticmethod
+    def forward(ctx: Any, output, saved, group, handle):
+        ctx.group, ctx.handle = group, handle
+        ctx.async_finish = ctx.allocate_on_comm_stream = True
+        return saved
+
+    @staticmethod
+    def backward(ctx: Any, grad):
+        from megatron.core.transformer.moe.fused_a2a import FusedCombine
+
+        return FusedCombine.backward(ctx, grad)[0], None, None, None
+
+
+class V41MoELayer(MoELayer):
+    """Skip only the redundant DeepEP combine during single-layer THD
+    recomputation."""
+
+    def __init__(self, *args: Any, runtime: V41Runtime, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        from megatron.core.transformer.moe.token_dispatcher import _DeepepManager
+
+        if type(self.token_dispatcher._comm_manager) is not _DeepepManager:
+            raise ValueError("V4.1 combine replay requires the original DeepEP dispatcher.")
+        self.v41_runtime = runtime
+
+    def combine(self, output: torch.Tensor) -> torch.Tensor:
+        stage = self.v41_runtime.stage
+        # A checkpoint wrapper can keep eager activations without a no-grad pass.
+        if stage is None or (torch.is_grad_enabled() and id(self) not in stage.combined):
+            return super().combine(output)
+        if not torch.is_grad_enabled():
+            result = super().combine(output)
+            stage.combined[id(self)] = result.detach().clone()
+            return result
+
+        # Match MoEFlexTokenDispatcher.token_combine and _DeepepManager.combine.
+        # Dispatch is recomputed, so backward must consume its fresh handle.
+        dispatcher = self.token_dispatcher
+        if dispatcher.shared_experts is not None:
+            dispatcher.shared_experts.wait_current_stream()
+        manager = dispatcher._comm_manager
+        result = _ReplayCombine.apply(output, stage.combined.pop(id(self)), manager.group, manager.handle)
+        manager.handle = manager.dispatched_indices = manager.dispatched_probs = None
+        return result
 
 
 class V41TransformerLayer(HyperConnectionTransformerLayer):
@@ -194,7 +264,12 @@ class V41TransformerLayer(HyperConnectionTransformerLayer):
         if getattr(packed_seq_params, "v41_has_images", False):
             # Core slices batch-first token metadata alongside the router activations.
             kwargs["input_ids"] = self.v41_runtime.input_ids
-        output, context = super().forward(hidden_states, *args, **kwargs)
+        # Each checkpoint closure owns its StageCarry, even with multiple microbatches in flight.
+        self.v41_runtime.stage = stage
+        try:
+            output, context = super().forward(hidden_states, *args, **kwargs)
+        finally:
+            self.v41_runtime.stage = None
         if self.v41_is_last:
             output = v41_aggregate(output, self.v41_runtime.pre, self.config.num_residual_streams)
         elif stage is not None and not self.v41_stage_last:
@@ -259,6 +334,11 @@ def get_v41_spec(
             mlp = layer_spec.submodules.mlp
             submodules = replace(mlp.keywords["submodules"], router=V41VisionRouter)
             layer_spec.submodules.mlp = partial(mlp, submodules=submodules)
+        if getattr(config, "v41_reuse_deepep_combine", False):
+            mlp = layer_spec.submodules.mlp
+            if not isinstance(mlp, partial) or mlp.func is not MoELayer:
+                raise ValueError("V4.1 combine replay requires a Megatron MoE layer.")
+            layer_spec.submodules.mlp = partial(V41MoELayer, *mlp.args, runtime=runtime, **mlp.keywords)
         layer_spec.module = V41TransformerLayer
         layer_spec.params = {**layer_spec.params, "runtime": runtime}
         layer_spec.submodules.self_attention = ModuleSpec(

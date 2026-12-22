@@ -190,6 +190,38 @@ def test_four_stream_post_mix_matches_fp32_equation_and_gradients() -> None:
             )
 
 
+def test_mhc_checkpoint_projection_replays_each_microbatch_with_exact_gradients() -> None:
+    from megatron.core.transformer.hyper_connection import _proj_rms_impl
+
+    from relax.models.deepseekv41.ops.kernels.mhc import checkpoint_projection
+
+    torch.manual_seed(41)
+    weight = torch.randn(24, 20480, device="cuda", requires_grad=True)
+    # In-flight microbatches share the module, but each has its own checkpoint closure.
+    pending = []
+    for rows in (37, 64):
+        x = torch.randn(rows, 20480, device="cuda", dtype=torch.bfloat16)
+        x[0].zero_()
+        cache = {}
+        with torch.no_grad():
+            saved = checkpoint_projection(x, weight, 1e-6, cache, 0)
+        pending.append((x.requires_grad_(), saved, cache))
+
+    for x, saved, cache in reversed(pending):
+        expected = _proj_rms_impl(x, weight, 1e-6)
+        replay = checkpoint_projection(x, weight, 1e-6, cache, 0)
+        assert not cache
+        grads = tuple(torch.randn_like(t) for t in expected)
+        torch.testing.assert_close(saved, expected, atol=0, rtol=0)
+        torch.testing.assert_close(replay, expected, atol=0, rtol=0)
+        torch.testing.assert_close(
+            torch.autograd.grad(replay, (x, weight), grads),
+            torch.autograd.grad(expected, (x, weight), grads),
+            atol=0,
+            rtol=0,
+        )
+
+
 def test_mhc_pre_mix_matches_four_stream_aggregation_and_gradients() -> None:
     from relax.models.deepseekv41.runtime import v41_aggregate
 

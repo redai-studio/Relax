@@ -68,8 +68,7 @@ def _validate_runtime_layout(provider: Any) -> None:
 
 
 def configure_execution_runtime(provider: Any, args: Namespace) -> None:
-    """Carry the existing runtime options into the model without adding CLI
-    arguments.
+    """Carry runtime options into the model.
 
     Kernel dimensions and the final dtype are checked at model construction,
     after Relax's generic provider overrides. Configuration-only Bridge
@@ -79,6 +78,7 @@ def configure_execution_runtime(provider: Any, args: Namespace) -> None:
         ("hf_checkpoint", "v41_hf_checkpoint", None),
         ("v41_engram_table_mode", "v41_engram_table_mode", Envs.RELAX_DSV41_ENGRAM_TABLE_MODE),
         ("qkv_format", "v41_qkv_format", "bshd"),
+        ("v41_reuse_deepep_combine", "v41_reuse_deepep_combine", False),
         ("allgather_cp", "v41_allgather_cp", False),
         ("use_rollout_indexer_replay", "v41_indexer_replay", False),
     ):
@@ -97,6 +97,15 @@ def validate_execution_config(provider: Any) -> None:
     """Reject unsupported execution paths before allocating model weights or
     launching kernels."""
     _validate_runtime_layout(provider)
+    if getattr(provider, "v41_reuse_deepep_combine", False) and not (
+        provider.v41_qkv_format == "thd"
+        and provider.recompute_granularity == "full"
+        and not provider.distribute_saved_activations
+        and provider.moe_token_dispatcher_type == "flex"
+        and provider.moe_flex_dispatcher_backend == "deepep"
+        and provider.moe_enable_ultraep
+    ):
+        raise ValueError("--v41-reuse-deepep-combine requires local THD full recomputation, DeepEP and UltraEP.")
     dtype = str(provider.params_dtype).removeprefix("torch.")
     if dtype != "bfloat16" or getattr(provider, "fp8", None) or getattr(provider, "fp4", None):
         raise ValueError("DeepSeek V4.1 requires BF16 training; FP16/FP32/FP8/FP4 compute is unsupported.")

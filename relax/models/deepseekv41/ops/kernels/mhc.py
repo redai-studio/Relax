@@ -3,11 +3,58 @@
 """FP32 pre-aggregation and post-mixing for the four residual streams of
 DeepSeek V4.1."""
 
+import math
 from typing import Any
 
 import torch
 import triton
 import triton.language as tl
+
+
+@triton.jit
+def _projection_grad_kernel(X, L2, DL2, DPROJ_X, DX, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    idx = row * WIDTH + tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(X + idx).to(tl.float32)
+    norm = tl.load(L2 + row)
+    grad = tl.load(DL2 + row)
+    linear = tl.load(DPROJ_X + idx)
+    # Match vector_norm backward, including zero rows, then round once to BF16.
+    unit = tl.where(norm == 0.0, 0.0, tl.div_rn(x, norm))
+    tl.store(DX + idx, linear + unit * grad)
+
+
+class _ReplayProjection(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx: Any, x, weight, proj, l2):
+        ctx.save_for_backward(x, weight, l2)
+        return proj, l2
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx: Any, grad_proj, grad_l2):
+        x, weight, l2 = ctx.saved_tensors
+        with torch.autocast(device_type="cuda", enabled=False):
+            dw = grad_proj.t() @ x.float()
+            linear = grad_proj @ weight
+        dx = torch.empty_like(x)
+        width = x.shape[1]
+        _projection_grad_kernel[(len(x), width // 1024)](
+            x, l2, grad_l2.contiguous(), linear, dx, width, 1024, enable_fp_fusion=False
+        )
+        return dx, dw, None, None
+
+
+def checkpoint_projection(x: torch.Tensor, weight: torch.Tensor, eps: float, cache: dict, key: int):
+    """Cache only the small FP32 projection and L2 norm for this microbatch."""
+    with torch.autocast(device_type="cuda", enabled=False):
+        if torch.is_grad_enabled():
+            proj, l2 = _ReplayProjection.apply(x, weight, *cache.pop(key))
+        else:
+            xf = x.float()
+            proj, l2 = xf @ weight.t(), xf.norm(dim=-1, keepdim=True)
+            cache[key] = (proj, l2)
+        return proj, 1.0 / (l2 / math.sqrt(x.shape[-1]) + eps)
 
 
 @triton.jit
@@ -58,6 +105,36 @@ def _mix(
     return result
 
 
+@triton.jit
+def _mix_dot_kernel(streams, branch, result, weights, dx, WIDTH: tl.constexpr):
+    # One warp per (token, stream). Match vectorized FP32 sum: four
+    # accumulators per lane, then a left fold and a warp reduction.
+    row = tl.program_id(0)
+    col = tl.arange(0, 128)
+    acc = tl.full((128,), 0.0, tl.float32)
+    if dx is not None:
+        weight = tl.load(weights + row)
+    for tile in tl.range(0, WIDTH // 128, loop_unroll_factor=4):
+        offset = tile * 128 + col
+        x = tl.load(streams + row * WIDTH + offset).to(tl.float32)
+        y = tl.load(branch + (row // 4) * WIDTH + offset).to(tl.float32)
+        acc += x * y
+        if dx is not None:
+            tl.store(dx + row * WIDTH + offset, y * weight)
+    even, odd = tl.split(tl.reshape(acc, (32, 2, 2)))
+    a, c = tl.split(even)
+    b, d = tl.split(odd)
+    tl.store(result + row, tl.sum(a + b + c + d, 0))
+
+
+def _mix_dot(streams, branch, weights, dx=None):
+    grad = torch.empty_like(weights)
+    _mix_dot_kernel[(grad.numel(),)](
+        streams, branch, grad, weights, dx, branch.shape[-1], num_warps=1, enable_fp_fusion=False
+    )
+    return grad
+
+
 class PostMix(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -74,12 +151,15 @@ class PostMix(torch.autograd.Function):
         grad_branch = torch.empty_like(branch)
         grad_residual = _mix(matrix, grad, weights, grad_branch, True)
 
-        # Use PyTorch's original FP32 reductions for the coefficient gradients.
+        # Keep the original FP32 batched GEMM for the mixing matrix.
         width = branch.size(-1)
         dy = grad.view(-1, 4, width).float()
         x = residual.view(-1, 4, width).float()
         grad_matrix = torch.bmm(dy, x.transpose(1, 2)).transpose(1, 2).view_as(matrix)
-        grad_weights = (dy * branch.view(-1, 1, width).float()).sum(-1).view_as(weights)
+        if width == 5120 and weights.numel() >= 16:
+            grad_weights = _mix_dot(grad, branch, weights)
+        else:
+            grad_weights = (dy * branch.view(-1, 1, width).float()).sum(-1).view_as(weights)
         return grad_matrix, grad_residual, grad_weights, grad_branch
 
 
@@ -124,6 +204,8 @@ class PreMix(torch.autograd.Function):
     def backward(ctx: Any, grad: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         streams, weights = ctx.saved_tensors
         dx = torch.empty_like(streams)
+        if grad.shape[-1] == 5120 and weights.numel() >= 16:
+            return dx, _mix_dot(streams, grad.contiguous(), weights, dx)
         products = torch.empty_like(streams, dtype=torch.float32)
         _pre_mix_kernel[ctx.grid](streams, weights, grad.contiguous(), dx, products, grad.shape[-1], 512, True)
         # Match the native reduction order across the hidden dimension.

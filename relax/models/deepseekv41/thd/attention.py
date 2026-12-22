@@ -269,7 +269,10 @@ def forward_attention(self: Any, hidden_states: torch.Tensor, packed_seq_params:
         )
     if query_rows < layout.local_length:
         output = F.pad(output, (0, 0, 0, 0, 0, layout.local_length - query_rows))
-    output = torch.cat((output[..., :-rd], apply_rotary_emb(output[..., -rd:].clone(), freqs, inverse=True)), dim=-1)
+    # Sparse backward saves the unrotated output. Rotate a private copy
+    # instead of splitting and concatenating every attention head.
+    output = output.clone(memory_format=torch.contiguous_format)
+    apply_rotary_emb(output[..., -rd:], freqs, inverse=True)
     output = output.view(1, layout.local_length, self.n_local_groups, -1)
     weights = self.linear_o_group_proj.view(self.n_local_groups, self.o_lora_rank, -1)
     output = torch.einsum("bsgd,grd->bsgr", output, weights)

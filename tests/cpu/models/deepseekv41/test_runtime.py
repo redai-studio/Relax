@@ -215,6 +215,48 @@ def _fake_layer_forward(self, hidden_states, *args, **kwargs):
     return hidden_states * 2, kwargs.get("context")
 
 
+def test_combine_replay_uses_each_microbatch_output_and_fresh_dispatch_handle(monkeypatch) -> None:
+    from megatron.core.transformer.moe import fused_a2a
+
+    from relax.models.deepseekv41.model import V41MoELayer
+
+    layer = V41MoELayer.__new__(V41MoELayer)
+    torch.nn.Module.__init__(layer)
+    layer.v41_runtime = V41Runtime()
+    manager = SimpleNamespace(group=object())
+    calls = []
+
+    def combine(x):
+        calls.append(x.item())
+        return x * 3
+
+    def backward(ctx, grad):
+        assert ctx.group is manager.group and ctx.handle is handle
+        assert ctx.async_finish and ctx.allocate_on_comm_stream
+        return (grad * 3,)
+
+    layer.token_dispatcher = SimpleNamespace(token_combine=combine, shared_experts=None, _comm_manager=manager)
+    monkeypatch.setattr(fused_a2a.FusedCombine, "backward", staticmethod(backward))
+    stages = [StageCarry(4), StageCarry(4)]
+    with torch.no_grad():
+        for i, stage in enumerate(stages):
+            layer.v41_runtime.stage = stage
+            layer.combine(torch.tensor(float(i))).add_(10)
+    for i in (1, 0):
+        layer.v41_runtime.stage = stages[i]
+        manager.handle = handle = object()
+        manager.dispatched_indices = manager.dispatched_probs = object()
+        x = torch.tensor(float(i), requires_grad=True)
+        y = layer.combine(x)
+        assert y.item() == 3 * i
+        y.backward()
+        assert x.grad.item() == 3
+        assert not stages[i].combined
+        assert manager.handle is manager.dispatched_indices is manager.dispatched_probs is None
+    assert layer.combine(torch.tensor(2.0)).item() == 6
+    assert calls == [0.0, 1.0, 2.0]
+
+
 @pytest.mark.parametrize("qkv_format", ["bshd", "thd"])
 def test_model_layer_recompute_restores_state_after_another_microbatch(model_config, monkeypatch, qkv_format) -> None:
     import torch.utils.checkpoint

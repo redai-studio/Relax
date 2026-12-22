@@ -69,6 +69,8 @@ class StageCarry:
     def __init__(self, streams: int) -> None:
         self.streams = streams
         self.frozen: dict[int, _FrozenState] = {}
+        self.mhc_projections: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        self.combined: dict[int, torch.Tensor] = {}
 
     def save(
         self, boundary: int, hidden: torch.Tensor, rt: V41Runtime, plan: V41CarryPlan
