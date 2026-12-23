@@ -860,3 +860,39 @@ diff --git a/fla/modules/conv/triton/ops.py b/fla/modules/conv/triton/ops.py
          stride_x_n=stride_x_n,
          stride_x_t=stride_x_t,
          stride_x_d=stride_x_d,
+diff --git a/fla/ops/gated_delta_rule/chunk.py b/fla/ops/gated_delta_rule/chunk.py
+index 576278e..2476e5a 100644
+--- a/fla/ops/gated_delta_rule/chunk.py
++++ b/fla/ops/gated_delta_rule/chunk.py
+@@ -80,17 +80,20 @@ def chunk_gated_delta_rule_fwd(
+     )
+
+     if cp_context is not None:
+-        initial_state = chunk_gated_delta_rule_fwd_h_pre_process(
+-            k=k,
+-            w=w,
+-            u=u,
+-            g=g,
+-            cu_seqlens=cu_seqlens,
+-            initial_state=initial_state,
+-            context=cp_context,
+-            state_v_first=state_v_first,
+-            chunk_size=chunk_size,
+-        )
++        def compute_h0():
++            return chunk_gated_delta_rule_fwd_h_pre_process(
++                k=k,
++                w=w,
++                u=u,
++                g=g,
++                cu_seqlens=cu_seqlens,
++                initial_state=initial_state,
++                context=cp_context,
++                state_v_first=state_v_first,
++                chunk_size=chunk_size,
++            )
++
++        initial_state = compute_h0()
+
+     h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
+         k=k,
