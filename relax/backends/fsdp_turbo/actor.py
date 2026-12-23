@@ -620,7 +620,11 @@ class FSDPTurboTrainRayActor(TrainRayActor):
     ) -> list[list[int]]:
         from .data_parallel import align_microbatches
 
-        micro_batch_size = self.args.micro_batch_size if is_sft_mode(self.args) or not max_tokens else None
+        micro_batch_size = (
+            self.args.micro_batch_size
+            if is_sft_mode(self.args) or self._sft_options.force_micro_batch_size_in_rl or not max_tokens
+            else None
+        )
         use_packing = self.turbo.config.relax_performance.use_packing
         packing_error = None
         if self._rl_train_packing is not None:
@@ -1008,6 +1012,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 routing_replay=self._routing_replay,
                 rollout_id=rollout_id,
             )
+            self._set_train_mode()
             logger.info(f"[fsdp_turbo] rollout={rollout_id}: old log-probs done")
 
         consistency_shifts = None
@@ -1511,12 +1516,18 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             self._offload_optimizer()
             dist.barrier(group=get_gloo_group())
         if self.args.offload_rollout:
-            # Colocate: return idle training segments to the device before the
-            # engine onloads rollout weights. The caching allocator otherwise
-            # keeps the training peak (~20 GiB reserved vs ~3 GiB allocated)
-            # cached through the sync window, and the engine's expert NZ
-            # format cast during weight load can run out of device memory.
-            get_torch_device_module().empty_cache()
+            # Colocate: drain in-flight training kernels and return idle
+            # training segments to the device on EVERY rank before rank 0
+            # triggers rollout weight onload. Without the barrier, rank 0 can
+            # resume SGLang on a peer node whose Actor still holds ~20 GiB
+            # cached in the allocator, causing TMS aclrtMallocPhysical OOM
+            # during /resume_memory_occupation.
+            dev_mod = get_torch_device_module()
+            sync_fn = getattr(dev_mod, "synchronize", None)
+            if callable(sync_fn):
+                sync_fn()
+            dev_mod.empty_cache()
+            dist.barrier(group=get_gloo_group())
         if self.args.offload_rollout or self.args.use_fault_tolerance:
             recovery_error = [None]
             if dist.get_rank() == 0:

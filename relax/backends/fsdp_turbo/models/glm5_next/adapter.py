@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""GLM-5.3-Flash multimodal SFT on native FSDPTurbo."""
+"""GLM-5.3-Flash multimodal SFT and RL on native FSDPTurbo."""
 
 import importlib
 from argparse import Namespace
@@ -23,12 +23,12 @@ _KNOWN_GLM5_LAYER_TYPES = frozenset(
 
 
 def resolve_glm5_ce_chunk_rows(args: Any) -> int:
-    """Return supervised-token FP32 CE chunk size, keeping 4096 unless opted
-    in.
+    """Return supervised/response-token FP32 CE chunk size, keeping 4096 unless
+    opted in.
 
     Note: ``--sft-logits-chunk-size`` defaults to 1024 in the argument parser even
     when omitted, so we honor it only when ``--sft-chunked-logits`` is explicitly
-    enabled.
+    enabled. For RL runs, a positive ``--log-probs-chunk-size`` is honored as well.
     """
     if bool(getattr(args, "sft_chunked_logits", False)):
         raw = getattr(args, "sft_logits_chunk_size", None)
@@ -39,6 +39,9 @@ def resolve_glm5_ce_chunk_rows(args: Any) -> int:
                     f"GLM-5.3-Flash --sft-logits-chunk-size must be positive when --sft-chunked-logits is set, got {raw}"
                 )
             return chunk_rows
+    rl_chunk = getattr(args, "log_probs_chunk_size", None)
+    if rl_chunk is not None and int(rl_chunk) > 0:
+        return int(rl_chunk)
     return _CE_CHUNK_ROWS
 
 
@@ -65,12 +68,14 @@ def glm5_next_token_nll(
     targets: torch.Tensor,
     multimodal: dict[str, Any],
     device: torch.device,
+    temperature: float = 1.0,
 ) -> torch.Tensor:
-    """Run Glm5Next forward while projecting only supervised positions through
-    lm_head.
+    """Run Glm5Next forward while projecting only supervised/response positions
+    through lm_head.
 
-    Note: All supervised positions in the microbatch are projected in one
-    ``lm_head`` call, then FP32 cross-entropy is chunked by ``ce_chunk_rows``.
+    Note: All supervised/response positions in the microbatch are projected in
+    one ``lm_head`` call, then FP32 cross-entropy is chunked by
+    ``ce_chunk_rows``.
     """
     inner = model.model if hasattr(getattr(model, "model", None), "lm_head") else model
     options = get_sft_model_options(inner)
@@ -154,11 +159,17 @@ def glm5_next_token_nll(
     if ce_chunk_rows <= 0:
         raise ValueError(f"GLM-5.3-Flash ce_chunk_rows must be positive, got {ce_chunk_rows}")
     selected_logits = logits[0]
+
+    def _chunk_ce(logits_chunk: torch.Tensor, labels_chunk: torch.Tensor) -> torch.Tensor:
+        if temperature != 1.0:
+            return _fp32_token_cross_entropy(logits_chunk, labels_chunk, temperature)
+        return _fp32_token_cross_entropy(logits_chunk, labels_chunk)
+
     if selected_logits.shape[0] <= ce_chunk_rows:
-        losses = _fp32_token_cross_entropy(selected_logits, labels)
+        losses = _chunk_ce(selected_logits, labels)
     else:
         chunks = [
-            _fp32_token_cross_entropy(
+            _chunk_ce(
                 selected_logits[start : start + ce_chunk_rows],
                 labels[start : start + ce_chunk_rows],
             )
@@ -170,16 +181,13 @@ def glm5_next_token_nll(
 
 
 def _validate_glm5_next_config(args: Namespace, config: Any) -> int:
-    from relax.engine.sft.runtime import is_sft_mode
-
+    del args
     parallel = config.distributed
-    if not is_sft_mode(args):
-        raise ValueError("GLM-5.3-Flash on FSDPTurbo currently supports SFT only")
     if parallel.ulysses_parallel_size != 1 or parallel.tensor_parallel_size != 1:
         raise ValueError("GLM-5.3-Flash on FSDPTurbo requires CP=TP=1")
     options = config.model
     if options.skip_weight_load or getattr(options, "mtp_num_layers", 0):
-        raise ValueError("GLM-5.3-Flash SFT requires pretrained weights and MTP disabled")
+        raise ValueError("GLM-5.3-Flash requires pretrained weights and MTP disabled")
 
     efsdp = parallel.expert_fully_shard_parallel_size
     if efsdp < 1:
@@ -394,6 +402,8 @@ def build_glm5_next_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> t
             use_supervised_projection=True,
             ce_chunk_rows=ce_chunk_rows,
             visual_dtype=compute_dtype if visual_excluded else None,
+            force_micro_batch_size_in_rl=True,
+            omit_mm_token_type_ids=True,
         ),
     )
     logger.info(
