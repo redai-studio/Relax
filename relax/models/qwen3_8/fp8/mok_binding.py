@@ -31,7 +31,7 @@ def _routed_forward(module: MoKMegakernel, x: Tensor, prob: Tensor, top: Tensor,
     return RoutedHybrid.apply(module, x, prob, top, torch.is_grad_enabled(), *params)
 
 
-def configure_mok(model: Module, args: Namespace) -> None:
+def configure_mok(model: Module, args: Namespace, *, post_process: bool | None = None) -> None:
     """Keep native routing, padding, shared experts and MFSDP parameter
     ownership."""
     options = args.moe_megakernel_backend_config or {}
@@ -54,7 +54,7 @@ def configure_mok(model: Module, args: Namespace) -> None:
         raise ValueError("FP8 routed experts require a Bridge language model with decoder.layers")
     layers = list(decoder_layers)
     predictions = getattr(getattr(language, "mtp", None), "layers", ())
-    expected = local_mtp_layer_count(args)
+    expected = local_mtp_layer_count(args, post_process=post_process)
     if len(predictions) != expected:
         raise ValueError(f"Expected {expected} local MTP layers, found {len(predictions)}")
     for prediction in predictions:
@@ -86,7 +86,7 @@ def configure_mok(model: Module, args: Namespace) -> None:
             isinstance(module, MoKMegakernel)
             and module.fsdp_bf16
             and module.ultra_ep is None
-            and getattr(mlp, "shared_experts", None) is not None
+            and (not getattr(mlp, "use_shared_expert", False) or getattr(mlp, "shared_experts", None) is not None)
             and not mlp.megakernel_fuses_shared_expert
             and all(p.dtype == torch.bfloat16 for p in module.autograd_routed_parameters)
         ):

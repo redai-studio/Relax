@@ -59,3 +59,70 @@ def test_qwen38_fp8_projections_preserve_logical_order(
         atol=0,
     )
     torch.testing.assert_close(actual_grad.dequantize(), reference_grad.dequantize(), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires one CUDA GPU for Transformer Engine linears")
+def test_fp8_attention_across_shared_virtual_pipeline_config() -> None:
+    from argparse import Namespace
+
+    from megatron.core.extensions.transformer_engine import TELinear
+    from megatron.core.quantization.utils import get_quant_config_or_none
+    from megatron.core.transformer.transformer_config import TransformerConfig
+    from torch import nn
+
+    from relax.models.qwen3_8.fp8.precision import configure_projections
+
+    config = TransformerConfig(
+        num_layers=4,
+        hidden_size=128,
+        num_attention_heads=4,
+        pipeline_model_parallel_size=2,
+        pipeline_dtype=torch.bfloat16,
+        virtual_pipeline_model_parallel_size=2,
+        params_dtype=torch.bfloat16,
+        bf16=True,
+    )
+
+    def attention_layer(*names: str) -> nn.Module:
+        layer = nn.Module()
+        layer.self_attention = nn.Module()
+        for name in names:
+            projection = TELinear(
+                128,
+                128,
+                parallel_mode=None,
+                config=config,
+                init_method=nn.init.normal_,
+                bias=False,
+                skip_bias_add=False,
+                skip_weight_param_allocation=False,
+            )
+            layer.self_attention.add_module(name, projection)
+        return layer
+
+    args = Namespace(bf16=True, enable_mtp_training=True, mtp_num_layers=2, mtp_use_repeated_layer=True)
+    pending = []
+    first = nn.Module()
+    first.config = config
+    first.decoder = nn.Module()
+    first.decoder.layers = nn.ModuleList([attention_layer("in_proj", "out_proj")])
+    configure_projections(first, args, packed=False, post_process=False, projection_chunks=pending)
+    assert config.quant_recipe is None
+
+    last = nn.Module()
+    last.config = config
+    last.decoder = nn.Module()
+    last.decoder.layers = nn.ModuleList([attention_layer("linear_qkv", "linear_proj")])
+    last.mtp = nn.Module()
+    last.mtp.layers = nn.ModuleList([nn.Module()])
+    last.mtp.layers[0].mtp_model_layer = attention_layer("linear_qkv", "linear_proj")
+    configure_projections(last, args, packed=False, post_process=True, projection_chunks=pending)
+
+    # Bridge finalizes each chunk against its own local names before MFSDP wrapping.
+    for chunk in (first, last):
+        for name, module in chunk.named_modules():
+            if isinstance(module, TELinear):
+                assert module.will_execute_quantized(False)
+                module.finish_init(get_quant_config_or_none(name, config.quant_recipe))
+                assert module.will_execute_quantized(False)
+    assert get_quant_config_or_none("decoder.layers.0.mlp.linear_fc1", config.quant_recipe) is None

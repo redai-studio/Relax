@@ -548,6 +548,7 @@ def _configure_bridge_model(
     args: argparse.Namespace,
     role: str,
     post_process: bool,
+    projection_chunks: list | None = None,
 ) -> None:
     """Set detach paths and task heads before PEFT, freezing or distributed
     wrapping."""
@@ -557,15 +558,17 @@ def _configure_bridge_model(
         if "attention" in targets:
             from relax.models.qwen3_8.fp8.precision import configure_projections
 
-            configure_projections(model, args, packed=qwen38)
+            configure_projections(
+                model, args, packed=qwen38, post_process=post_process, projection_chunks=projection_chunks
+            )
         if "routed-experts" in targets:
             from relax.models.qwen3_8.fp8.mok_binding import configure_mok
 
-            configure_mok(model, args)
+            configure_mok(model, args, post_process=post_process)
     elif qwen38:
         from relax.models.qwen3_8.precision import configure_fp8
 
-        configure_fp8(model, args)
+        configure_fp8(model, args, post_process=post_process, projection_chunks=projection_chunks)
     if qwen38 and Envs.RELAX_QWEN38_PLE_COMPACT_GRAD and provider.ple_layer_ids:
         from relax.models.qwen3_8.ops.ple_row_grad import configure as configure_ple_row_grad
 
@@ -853,6 +856,7 @@ def get_model_provider_func(
         provider = _configure_bridge_provider(args, provider)
         is_glm53_flash = type(provider).__name__ == "GLM53FlashModelProvider"
         original_provide = provider.provide
+        projection_chunks = []
 
         def provide_with_cp_probe(*p_args, **p_kwargs):
             # Bridge providers are their own TransformerConfig. MCore's config
@@ -864,7 +868,7 @@ def get_model_provider_func(
                 provider._pg_collection = pg_collection
             model = _call_model_provider(original_provide, *p_args, **p_kwargs)
             post_process = p_kwargs.get("post_process", p_args[1] if len(p_args) > 1 else True)
-            _configure_bridge_model(provider, model, args, role, post_process)
+            _configure_bridge_model(provider, model, args, role, post_process, projection_chunks)
             _maybe_mark_unsplit_forward(args, model)
             install_conditional_branch_sync(args, model)
             _install_cp_probe(model)
@@ -1156,15 +1160,18 @@ def get_bridge_distributed_model(
         )
 
     sends_pipeline_output = []
+    projection_chunks = []
 
     def relax_pre_wrap_hook(model_chunks: list[torch.nn.Module]) -> list[torch.nn.Module]:
         for model_chunk in model_chunks:
             post_process = bool(getattr(model_chunk, "post_process", False))
             sends_pipeline_output.append(not post_process)
-            _configure_bridge_model(provider, model_chunk, args, role, post_process)
+            _configure_bridge_model(provider, model_chunk, args, role, post_process, projection_chunks)
             freeze_model_params(model_chunk, args)
             ensure_sequence_classification_head_trainable(model_chunk, args, role, post_process)
             install_conditional_branch_sync(args, model_chunk)
+        if projection_chunks:
+            raise ValueError("Incomplete set of FP8 virtual pipeline chunks before FSDP wrapping")
         _maybe_mark_unsplit_forward(args, model_chunks)
         _install_cp_probe(model_chunks)
         return model_chunks

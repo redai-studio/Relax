@@ -17,6 +17,7 @@ from . import local_mtp_layer_count
 
 if TYPE_CHECKING:
     from megatron.core.quantization.quant_config import RecipeConfig
+    from megatron.core.transformer.transformer_config import TransformerConfig
     from torch.nn import Module
 
 
@@ -85,7 +86,14 @@ def _recipe(names: list[str]) -> RecipeConfig:
     )
 
 
-def configure_projections(model: Module, args: Namespace, *, packed: bool = True) -> dict[str, str]:
+def configure_projections(
+    model: Module,
+    args: Namespace,
+    *,
+    packed: bool = True,
+    post_process: bool | None = None,
+    projection_chunks: list[tuple[list[TransformerConfig], dict[str, Module]]] | None = None,
+) -> dict[str, str]:
     """Select only decoder and optional MTP attention projections before
     wrapping."""
     _validate(args, packed=packed)
@@ -98,6 +106,9 @@ def configure_projections(model: Module, args: Namespace, *, packed: bool = True
     layers = getattr(getattr(language, "decoder", None), "layers", None)
     if layers is None:
         raise ValueError("FP8 attention requires a Bridge language model with decoder.layers")
+    vp_size = getattr(model.config, "virtual_pipeline_model_parallel_size", None) or 1
+    if vp_size > 1 and projection_chunks is None:
+        raise ValueError("FP8 attention requires a shared collection for virtual pipeline chunks")
     modules = dict(model.named_modules())
     targets = _attention_projections(modules)
     counts = Counter(name.rsplit(".", 1)[-1] for name in targets)
@@ -116,28 +127,43 @@ def configure_projections(model: Module, args: Namespace, *, packed: bool = True
             raise ValueError(f"Expected an unused, 16-aligned BF16 projection at {name}")
         configs.append(layer.config)
 
-    gdn = sum(layer.layer_number % 4 != 0 for layer in layers) if packed else 0
-    qkv = len(layers) - gdn + local_mtp_layer_count(args)
+    if packed:
+        gdn = sum(layer.layer_number % 4 != 0 for layer in layers)
+    else:
+        gdn = 0
+        for layer in layers:
+            attention = getattr(layer, "self_attention", None)
+            if hasattr(attention, "in_proj") and hasattr(attention, "out_proj"):
+                gdn += 1
+            elif not (hasattr(attention, "linear_qkv") and hasattr(attention, "linear_proj")):
+                raise ValueError("Expected a complete GDN or QKV projection pair in each decoder layer")
+    qkv = len(layers) - gdn + local_mtp_layer_count(args, post_process=post_process)
     expected = Counter(in_proj=gdn, out_proj=gdn, linear_qkv=qkv, linear_proj=qkv)
     if not targets or counts != expected:
         raise ValueError(f"Unexpected FP8 attention projection counts {counts}, expected {expected}")
     if any(getattr(config, "quant_recipe", None) is not None or getattr(config, "fp8", None) for config in configs):
         raise ValueError("Cannot override an existing quantization recipe")
 
-    recipe = _recipe(list(targets))
     if getattr(args, "qwen38_fp8_mok", False):
         from .mok_binding import configure_mok
 
-        configure_mok(model, args)
+        configure_mok(model, args, post_process=post_process)
     if packed:
         from .projection_join import install
 
         install(modules, targets)
-    # Megatron resets TE's first-microbatch flag only for a quantized config. Keep the
-    # recipe on the root too, so optimizer updates invalidate the FP8 weight cache.
-    for config in configs:
-        config.quant_recipe = recipe
-    for name, layer in targets.items():
-        layer.finish_init(get_quant_config_or_none(name, recipe))
+    # VPP chunks share the provider config. Publishing a recipe earlier would change
+    # construction of the next chunk. Bridge also re-resolves every local path before FSDP.
+    chunks = projection_chunks if projection_chunks is not None else []
+    chunks.append((configs, targets))
+    if len(chunks) == vp_size:
+        recipe = _recipe(list(dict.fromkeys(name for _, chunk in chunks for name in chunk)))
+        for chunk_configs, chunk in chunks:
+            # The root recipe also enables first-microbatch resets of TE weight caches.
+            for config in chunk_configs:
+                config.quant_recipe = recipe
+            for name, layer in chunk.items():
+                layer.finish_init(get_quant_config_or_none(name, recipe))
+        chunks.clear()
     logger.info("FP8 HYBRID attention projections on this stage: %s, packed=%s", dict(counts), packed)
     return dict.fromkeys(targets, "fp8_tensorwise_hybrid")

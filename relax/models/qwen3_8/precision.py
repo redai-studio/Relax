@@ -98,7 +98,13 @@ def _store_mxfp8_weights(module: torch.nn.Module) -> None:
         module.register_parameter(name, quantized)
 
 
-def configure_fp8(model: torch.nn.Module, args: Namespace) -> dict[str, str]:
+def configure_fp8(
+    model: torch.nn.Module,
+    args: Namespace,
+    *,
+    post_process: bool | None = None,
+    projection_chunks: list | None = None,
+) -> dict[str, str]:
     """Configure TE layers before DDP; optionally replace expert weight
     storage."""
     # Custom YAML fields bypass argparse. Reject ambiguous precision before the BF16 early return.
@@ -121,7 +127,7 @@ def configure_fp8(model: torch.nn.Module, args: Namespace) -> dict[str, str]:
     if projections:
         from .fp8.precision import configure_projections
 
-        return configure_projections(model, args)
+        return configure_projections(model, args, post_process=post_process, projection_chunks=projection_chunks)
     if not getattr(args, "fp8", None):
         return {}
     if not getattr(args, "bf16", False):
