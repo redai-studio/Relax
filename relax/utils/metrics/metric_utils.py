@@ -73,9 +73,7 @@ def _estimate_pass_at_k(num_samples, num_correct, k):
     """Estimates pass@k of each problem and returns them in an array."""
 
     def estimator(n, c, k):
-        """
-        Calculates 1 - comb(n - c, k) / comb(n, k).
-        """
+        """Calculates 1 - comb(n - c, k) / comb(n, k)."""
         if n - c < k:
             return 1.0
         return 1.0 - np.prod(1.0 - k / np.arange(n - c + 1, n + 1))

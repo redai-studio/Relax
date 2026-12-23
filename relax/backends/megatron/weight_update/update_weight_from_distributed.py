@@ -205,9 +205,7 @@ class UpdateWeightFromDistributed:
         buffer_size: int,
         pbar: tqdm | None = None,
     ) -> int:
-        """
-        Expert: gather TP → rm pad → buffer. EP gather + HF deferred. Threshold × EP size.
-        """
+        """Expert: gather TP → rm pad → buffer. EP gather + HF deferred. Threshold × EP size."""
         param = all_gather_param(self.args, name, param)
 
         param_size = param.numel() * param.element_size()
