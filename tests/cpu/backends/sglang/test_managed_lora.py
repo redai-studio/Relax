@@ -936,7 +936,7 @@ async def test_request_failure_releases_only_after_scheduler_terminal(runtime, d
 
     def dispatch(_):
         state.dispatched = True
-        raise asyncio.CancelledError()
+        raise asyncio.CancelledError
 
     manager._tokenize_one_request = tokenize
     manager._send_one_request = AsyncMock(side_effect=dispatch) if manager._test_async_send else dispatch

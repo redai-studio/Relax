@@ -100,7 +100,7 @@ async def _prepared(*_args, **_kwargs):
 
 
 def _raise_dead(*_args, **_kwargs):
-    raise RayActorError()
+    raise RayActorError
 
 
 class _ManagerStub:

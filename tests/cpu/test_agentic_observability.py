@@ -1633,7 +1633,7 @@ def test_transfer_failure_distinguishes_rejection_from_unknown(
         if put_started:
             kwargs["on_put_started"]()
         if cancelled:
-            raise asyncio.CancelledError()
+            raise asyncio.CancelledError
         raise RuntimeError("transfer unavailable")
 
     monkeypatch.setattr(rollout_module, "_transfer_batch_to_data_system", transfer)
