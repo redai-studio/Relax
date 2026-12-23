@@ -12,7 +12,7 @@ import os
 import signal
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
@@ -25,6 +25,10 @@ from .protocol import (
     stable_request_id,
 )
 from .result import to_relax_output, write_relax_output
+
+
+if TYPE_CHECKING:
+    from typing_extensions import Self
 
 
 class GatewayRequestError(RuntimeError):
@@ -75,7 +79,7 @@ class GatewayClient:
             trust_env=False,
         )
 
-    async def __aenter__(self) -> "GatewayClient":
+    async def __aenter__(self) -> Self:
         return self
 
     async def __aexit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:

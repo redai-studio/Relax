@@ -18,9 +18,8 @@ import sys
 import pytest
 import torch
 
-if torch.cuda.is_available():
-    torch.cuda.init()
-cuda_initialized = torch.cuda.is_initialized()
+torch.cuda.init()
+assert torch.cuda.is_initialized(), "parent CUDA failed to initialize"
 torch.distributed.init_process_group("gloo", init_method=sys.argv[2], rank=0, world_size=1)
 group = torch.distributed.group.WORLD
 try:
@@ -28,7 +27,7 @@ try:
     assert torch.distributed.is_initialized(), "CPU tests changed the parent process group"
     assert torch.distributed.group.WORLD is group, "CPU tests replaced the parent process group"
     torch.distributed.all_reduce(torch.ones(1), group=group)
-    assert torch.cuda.is_initialized() == cuda_initialized, "CPU tests changed the parent CUDA state"
+    assert torch.cuda.is_initialized(), "CPU tests changed the parent CUDA state"
 finally:
     torch.distributed.destroy_process_group()
 sys.exit(result)
