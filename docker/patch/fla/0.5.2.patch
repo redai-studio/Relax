@@ -861,7 +861,7 @@ diff --git a/fla/modules/conv/triton/ops.py b/fla/modules/conv/triton/ops.py
          stride_x_t=stride_x_t,
          stride_x_d=stride_x_d,
 diff --git a/fla/ops/gated_delta_rule/chunk.py b/fla/ops/gated_delta_rule/chunk.py
-index 576278e..066fdbd 100644
+index 576278e..04e60c0 100644
 --- a/fla/ops/gated_delta_rule/chunk.py
 +++ b/fla/ops/gated_delta_rule/chunk.py
 @@ -12,7 +12,7 @@ import torch
@@ -881,7 +881,7 @@ index 576278e..066fdbd 100644
  ):
      g_input = g if use_gate_in_kernel else None
      if use_gate_in_kernel:
-@@ -80,17 +81,25 @@ def chunk_gated_delta_rule_fwd(
+@@ -80,17 +81,33 @@ def chunk_gated_delta_rule_fwd(
      )
 
      if cp_context is not None:
@@ -914,11 +914,28 @@ index 576278e..066fdbd 100644
 +        else:
 +            from relax.models.qwen3_8.qsa_cp import _cached
 +
-+            initial_state = _cached("gdn_h0", chunk_gated_delta_rule_fwd_h_pre_process, compute_h0)
++            def cache_h0():
++                nonlocal initial_state
++                initial_state = compute_h0()
++                return compress_h0(initial_state, context=cp_context)
++
++            # Only replay needs to expand the cached state. Forward already has the full tensor.
++            packed_h0 = _cached("gdn_h0", chunk_gated_delta_rule_fwd_h_pre_process, cache_h0)
++            if initial_state is None:
++                initial_state = expand_h0(packed_h0, context=cp_context)
 
      h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
          k=k,
-@@ -120,7 +129,8 @@ def chunk_gated_delta_rule_fwd(
+@@ -106,7 +123,7 @@ def chunk_gated_delta_rule_fwd(
+     )
+
+     if cp_context is not None:
+-        initial_state = compress_h0(initial_state, context=cp_context)
++        initial_state = packed_h0 if reuse_state else compress_h0(initial_state, context=cp_context)
+
+     o = chunk_fwd_o(
+         q=q,
+@@ -120,7 +137,8 @@ def chunk_gated_delta_rule_fwd(
          state_v_first=state_v_first,
          chunk_size=chunk_size,
      )
@@ -928,7 +945,7 @@ index 576278e..066fdbd 100644
 
 
  def chunk_gated_delta_rule_bwd(
-@@ -143,32 +153,36 @@ def chunk_gated_delta_rule_bwd(
+@@ -143,32 +161,35 @@ def chunk_gated_delta_rule_bwd(
      A_log: torch.Tensor | None = None,
      dt_bias: torch.Tensor | None = None,
      chunk_size: int = 64,
@@ -944,8 +961,22 @@ index 576278e..066fdbd 100644
 -        chunk_indices=chunk_indices,
 -    )
 -
-     if cp_context is not None:
-         initial_state = expand_h0(initial_state, context=cp_context)
+-    if cp_context is not None:
+-        initial_state = expand_h0(initial_state, context=cp_context)
++    if saved_state:
++        w, h, v_new = saved_state
++    else:
++        if cp_context is not None:
++            initial_state = expand_h0(initial_state, context=cp_context)
++        w, u = recompute_w_u_fwd(
++            k=k,
++            v=v,
++            beta=beta,
++            A=A,
++            g=g,
++            cu_seqlens=cu_seqlens,
++            chunk_indices=chunk_indices,
++        )
 
 -    h, v_new, _ = chunk_gated_delta_rule_fwd_h(
 -        k=k,
@@ -959,19 +990,6 @@ index 576278e..066fdbd 100644
 -        state_v_first=state_v_first,
 -        chunk_size=chunk_size,
 -    )
-+    if saved_state:
-+        w, h, v_new = saved_state
-+    else:
-+        w, u = recompute_w_u_fwd(
-+            k=k,
-+            v=v,
-+            beta=beta,
-+            A=A,
-+            g=g,
-+            cu_seqlens=cu_seqlens,
-+            chunk_indices=chunk_indices,
-+        )
-+
 +        h, v_new, _ = chunk_gated_delta_rule_fwd_h(
 +            k=k,
 +            w=w,
@@ -987,7 +1005,7 @@ index 576278e..066fdbd 100644
      dv = chunk_bwd_dv_local(
          q=q,
          k=k,
-@@ -289,7 +303,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
+@@ -289,7 +310,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
          chunk_indices = None
          if cu_seqlens is not None:
              chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
@@ -996,7 +1014,7 @@ index 576278e..066fdbd 100644
              q=q,
              k=k,
              v=v,
-@@ -306,6 +320,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
+@@ -306,6 +327,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
              A_log=A_log,
              dt_bias=dt_bias,
              chunk_size=chunk_size,
@@ -1004,7 +1022,7 @@ index 576278e..066fdbd 100644
          )
          ctx.save_for_backward(
              q,
-@@ -323,6 +338,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
+@@ -323,6 +345,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
              g_input,
              A_log,
              dt_bias,
@@ -1012,7 +1030,7 @@ index 576278e..066fdbd 100644
          )
          ctx.scale = scale
          ctx.chunk_size = chunk_size
-@@ -358,6 +374,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
+@@ -358,6 +381,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
              g_input,
              A_log,
              dt_bias,
@@ -1020,7 +1038,7 @@ index 576278e..066fdbd 100644
          ) = ctx.saved_tensors
          dq, dk, dv, db, dg, dh0, dA_log, ddt_bias = chunk_gated_delta_rule_bwd(
              q=q,
-@@ -379,6 +396,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
+@@ -379,6 +403,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
              A_log=A_log,
              dt_bias=dt_bias,
              chunk_size=ctx.chunk_size,

@@ -7,7 +7,9 @@ import pytest
 import torch
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="FLA requires CUDA")
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None, reason="FLA state reuse requires CUDA"
+)
 def test_gdn_state_reuse_preserves_gradients(monkeypatch: pytest.MonkeyPatch) -> None:
     chunk = import_module("fla.ops.gated_delta_rule.chunk")
     q, k, v = [torch.randn(1, 192, 2, 64, device="cuda", dtype=torch.bfloat16) for _ in range(3)]
