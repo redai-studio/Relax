@@ -94,8 +94,6 @@ if [[ ${DYNAMIC_FILTER:-0} == 1 ]]; then
     ROLLOUT_ARGS+=(--dynamic-sampling-filter-path relax.engine.filters.dynamic_sampling_filters.check_reward_nonzero_std)
 fi
 
-train_env=$(jq -cn --arg keep_hccl "${RELAX_NPU_KEEP_PROCESS_GROUPS:-1}" \
-    '{HCCL_BUFFSIZE:"256",SGL_KERNEL_NPU_SKIP_STANDARD_OPP:"1",RELAX_NPU_KEEP_PROCESS_GROUPS:$keep_hccl}')
 PERF_ARGS=(
     --tensor-model-parallel-size 4
     --pipeline-model-parallel-size 1
@@ -124,7 +122,7 @@ PERF_ARGS=(
     --attention-output-gate
     --moe-shared-expert-gate
     --no-gradient-accumulation-fusion
-    --train-env-vars "$train_env"
+    --train-env-vars '{"HCCL_BUFFSIZE":"256","SGL_KERNEL_NPU_SKIP_STANDARD_OPP":"1"}'
 )
 
 OPTIMIZER_ARGS=(
@@ -190,6 +188,7 @@ MISC_ARGS=(
 
 # ENABLE_MTP controls the training head only on 910C.
 EXTRA_ARGS=()
+if [[ ${KEEP_TRAIN_PROCESS_GROUPS:-1} == 1 ]]; then EXTRA_ARGS+=(--keep-train-process-groups); fi
 if [[ ${ENABLE_MTP:-0} == 1 ]]; then
     EXTRA_ARGS+=(--enable-mtp-training --mtp-num-layers 1 --mtp-loss-scaling-factor 0.2
                  --mtp-detach-paths embedding backbone lm-head)

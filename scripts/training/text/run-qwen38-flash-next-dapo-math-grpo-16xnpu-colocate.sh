@@ -313,8 +313,6 @@ defaults = {
     # Qwen3.8 RL cannot export packed MegaMoE experts. Keep MegaMoE disabled.
     "QWEN38_MEGA_MOE": "0",
     "SGL_KERNEL_NPU_SKIP_STANDARD_OPP": "1",
-    # Only effective with selective offload.
-    "RELAX_NPU_KEEP_PROCESS_GROUPS": "0",
     "QWEN38_HC_IMPL": "npu",
     "QWEN38_QSA_GROUP": "1",
     "QWEN38_QSA_INDEXER_IMPL": "auto",
