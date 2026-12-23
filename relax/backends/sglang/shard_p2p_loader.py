@@ -271,8 +271,10 @@ def _find_aliased_params(
 def inspect_unsafe_npu_format_params(model: torch.nn.Module) -> list[str]:
     """Return any NPU `FusedMoE` weight parameters in non-ND / `FRACTAL_NZ`
     format whose native loader does not declare safe NZ reload."""
-    unsafe: list[str] = []
     params = dict(model.named_parameters(remove_duplicate=False))
+    if not any(param.device.type == "npu" for param in params.values()):
+        return []
+    unsafe: list[str] = []
     modules = dict(model.named_modules(remove_duplicate=False))
     layout = static_expert_layout()
     fused_moe_cls = layout[0] if layout is not None else None
