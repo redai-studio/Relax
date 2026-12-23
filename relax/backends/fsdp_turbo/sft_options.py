@@ -19,7 +19,6 @@ class SFTModelOptions:
     ce_chunk_rows: int | None = None
     visual_dtype: torch.dtype | None = None
     force_micro_batch_size_in_rl: bool = False
-    omit_mm_token_type_ids: bool = False
 
 
 _DEFAULT_SFT_MODEL_OPTIONS = SFTModelOptions()

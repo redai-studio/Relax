@@ -61,7 +61,7 @@ Full-parameter 45-layer GLM-5.3-Flash multimodal colocate GRPO runs on the same 
 ```bash
 export HF_CHECKPOINT=/path/to/GLM-5.3-Flash-BF16
 export DATA_PATH=/path/to/openr1mm/train.parquet
-export RELAX_ENTRYPOINT_MODE=ray
+export RELAX_ENTRYPOINT_MODE=external
 export MASTER_ADDR="${MASTER_ADDR:?Set MASTER_ADDR to the Ray head node IP}"
 export NIC="${NIC:?Set NIC to your host inter-node interface name}"
 export HCCL_SOCKET_IFNAME="$NIC" GLOO_SOCKET_IFNAME="$NIC" TP_SOCKET_IFNAME="$NIC"

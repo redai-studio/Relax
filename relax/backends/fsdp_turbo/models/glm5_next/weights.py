@@ -333,7 +333,7 @@ class Glm5NextExportSpec:
 
 
 def resolve_glm5_split_sizes(model: torch.nn.Module) -> dict[str, tuple[int, ...]]:
-    inner = getattr(model, "model", model)
+    inner = model.model if hasattr(getattr(model, "model", None), "lm_head") else model
     merged = _infer_split_sizes_from_model(inner)
     merged.update(getattr(inner, "_relax_glm5_split_sizes", None) or {})
     return merged

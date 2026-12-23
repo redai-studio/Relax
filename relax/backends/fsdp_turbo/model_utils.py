@@ -454,9 +454,6 @@ def _ensure_mm_token_type_ids(model: torch.nn.Module, input_ids: torch.Tensor, m
     ``input_ids`` shape. Existing values are discarded to avoid stale
     collation.
     """
-    if get_sft_model_options(model).omit_mm_token_type_ids:
-        mm_kwargs.pop("mm_token_type_ids", None)
-        return
     if "image_grid_thw" not in mm_kwargs and "video_grid_thw" not in mm_kwargs:
         return
     # Rebuild this per-token field instead of collating it with per-image fields.
@@ -1020,6 +1017,7 @@ def grpo_microbatch_loss(
                 mm_kwargs,
                 device,
                 temperature=float(args.rollout_temperature),
+                entropy_stash=entropy_stash,
             )
         else:
             token_log_probs = _forward_token_log_probs(
@@ -1031,7 +1029,7 @@ def grpo_microbatch_loss(
                 **mm_kwargs,
             )
         position_entropy = None
-        if entropy_stash is not None and not use_supervised_projection:
+        if entropy_stash is not None:
             position_entropy = entropy_stash.get("entropy")
             if position_entropy is None:
                 raise RuntimeError(

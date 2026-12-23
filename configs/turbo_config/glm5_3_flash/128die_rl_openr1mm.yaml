@@ -1,7 +1,7 @@
 # GLM-5.3-Flash (full 45L) Multimodal OpenR1MM Colocate GRPO on 8x 910C hosts (64 cards / 128 dies).
 # Optimizer hyperparams follow Relax CE 35B colocate OpenR1MM (lr=1e-6 constant, wd=0.1, betas=(0.9, 0.98)).
-# EP=16 stays 100% intra-node (16 dies/host over HCCS), matching 16-die SGLang engines (ep_size=16)
-# for EFS-dim per-expert weight sync and single-node /dev/shm replicated dense weight sync.
+# EP=16 stays 100% intra-node (16 dies/host over HCCS), matching 16-die SGLang engines (TP=16, ep_size=1)
+# for EFS-dim + owner-slot replicated /dev/shm expert weight sync and single-node /dev/shm replicated dense weight sync.
 relax_performance:
   adamw_fused: true
 model:

@@ -457,8 +457,8 @@ def _iter_weight_chunks(
             if pk is None or pk not in active_mla_pairs:
                 continue
         tensor = param.detach()
-        keep_fp32 = (
-            preserve_fp32_predicate is not None and tensor.dtype == torch.float32 and preserve_fp32_predicate(name)
+        keep_fp32 = tensor.dtype == torch.float32 and (
+            _is_syncable_buffer(name) or (preserve_fp32_predicate is not None and preserve_fp32_predicate(name))
         )
         cast = (
             target_dtype is not None and tensor.is_floating_point() and tensor.dtype != target_dtype and not keep_fp32
@@ -832,11 +832,9 @@ class FSDPTurboUpdateWeight:
         for name, tensor in self.model.named_parameters():
             if not self.param_filter.should_skip(name):
                 yield name, tensor
-        named_buffers = getattr(self.model, "named_buffers", None)
-        if callable(named_buffers):
-            for name, tensor in named_buffers():
-                if _is_syncable_buffer(name) and not self.param_filter.should_skip(name):
-                    yield name, tensor
+        for name, tensor in self.model.named_buffers():
+            if _is_syncable_buffer(name) and not self.param_filter.should_skip(name):
+                yield name, tensor
 
     def _skip_frozen_params(self) -> bool:
         """Whether the steady-state dense/expert streams may omit frozen
@@ -963,7 +961,10 @@ class FSDPTurboUpdateWeight:
             # move them to host memory, and take turns streaming replicated
             # /dev/shm buckets to all TP workers instead of materializing the
             # entire routed expert table via full_tensor() on device.
-            replicated_ep_ok = True if uncovered else (ep_geometry_ok and self._ipc_same_node and engine_ep == 1)
+            replicated_ep_supported = make_current_torch_device().type != "cpu" or _SYNC_CPU_SHM
+            replicated_ep_ok = replicated_ep_supported and (
+                True if uncovered else (ep_geometry_ok and self._ipc_same_node and engine_ep == 1)
+            )
             # Negotiate all four bits on every rank: a failing rank must
             # raise everywhere at once — ranks that raised alone would leave
             # the rest waiting forever in the next mesh-wide collective.
@@ -1105,6 +1106,7 @@ class FSDPTurboUpdateWeight:
         group_rank = dist.get_rank(group=group) if group is not None else -1
         num_chunks = 0
         error = None
+        group_failed = False
 
         for raw_name, param in self._named_weights():
             name = _strip_turbo_param_prefix(raw_name)
@@ -1120,16 +1122,32 @@ class FSDPTurboUpdateWeight:
             gathered = _materialize_dtensor_for_sync(
                 tensor, device, target_dtype, cast=cast, unshard_expert_group=True
             )
-            if gathered.device.type != "cpu":
-                with _wsync_stage(timings, "expert_cpu_s"):
-                    host = torch.empty(gathered.shape, dtype=gathered.dtype, pin_memory=True)
-                    host.copy_(gathered)
+            if group is None or group_failed:
                 del gathered
-            else:
-                host = gathered
-            if group is None:
+                continue
+
+            local_copy_failed = False
+            host: torch.Tensor | None = None
+            try:
+                if gathered.device.type != "cpu":
+                    with _wsync_stage(timings, "expert_cpu_s"):
+                        host = torch.empty(gathered.shape, dtype=gathered.dtype, pin_memory=True)
+                        host.copy_(gathered)
+                else:
+                    host = gathered
+            except Exception as exc:
+                local_copy_failed = True
+                error = error or f"replicated expert host copy {name}: {exc}; {getattr(exc, '__notes__', [])}"
+            finally:
+                del gathered
+
+            copy_flag = torch.tensor([int(local_copy_failed)], dtype=torch.int32)
+            dist.all_reduce(copy_flag, op=dist.ReduceOp.MAX, group=group)
+            if copy_flag.item():
+                group_failed = True
                 del host
                 continue
+            assert host is not None
 
             is_gate_up = name.endswith(".mlp.experts.gate_up_proj")
             if not is_gate_up and not name.endswith(".mlp.experts.down_proj"):
@@ -1162,8 +1180,11 @@ class FSDPTurboUpdateWeight:
 
             num_local_chunks = len(local_chunks)
             for owner_slot in range(group_size):
+                if group_failed:
+                    break
                 for chunk_idx in range(num_local_chunks):
                     chunk_items = local_chunks[chunk_idx] if group_rank == owner_slot else []
+                    chunk_failed = False
                     try:
                         packets, payloads = self._prepare_chunk_for_engine(
                             chunk_items,
@@ -1175,20 +1196,31 @@ class FSDPTurboUpdateWeight:
                         )
                     except Exception as exc:
                         packets, payloads = [], []
+                        chunk_failed = True
                         error = (
                             error or f"replicated expert chunk {num_chunks}: {exc}; {getattr(exc, '__notes__', [])}"
                         )
-                    try:
-                        with _wsync_stage(timings, "expert_ack_s"):
-                            error = error or self._wait_chunk_refs(self._submit_chunk_to_engine(packets))
-                    except Exception as exc:
-                        error = (
-                            error or f"replicated expert chunk {num_chunks}: {exc}; {getattr(exc, '__notes__', [])}"
-                        )
+                    if not chunk_failed:
+                        try:
+                            with _wsync_stage(timings, "expert_ack_s"):
+                                ack_error = self._wait_chunk_refs(self._submit_chunk_to_engine(packets))
+                            if ack_error:
+                                chunk_failed = True
+                                error = error or ack_error
+                        except Exception as exc:
+                            chunk_failed = True
+                            error = (
+                                error
+                                or f"replicated expert chunk {num_chunks}: {exc}; {getattr(exc, '__notes__', [])}"
+                            )
                     with _wsync_stage(timings, "expert_ack_s"):
-                        dist.barrier(group=group)
+                        fail_flag = torch.tensor([int(chunk_failed)], dtype=torch.int32)
+                        dist.all_reduce(fail_flag, op=dist.ReduceOp.MAX, group=group)
                     num_chunks += 1
                     del packets, payloads
+                    if fail_flag.item():
+                        group_failed = True
+                        break
             del local_chunks, host
         self._check_errors(error)
         return num_chunks
@@ -1212,7 +1244,7 @@ class FSDPTurboUpdateWeight:
         and a failed chunk never breaks out early — the per-parameter gathers
         inside the iterator must run to completion on every rank.
         """
-        if self._expert_sync_replicated_ep and (device.type != "cpu" or _SYNC_CPU_SHM):
+        if self._expert_sync_replicated_ep:
             return self._sync_replicated_ep_expert_chunks(device, buffer_size_bytes, timings)
         num_chunks = 0
         error = None

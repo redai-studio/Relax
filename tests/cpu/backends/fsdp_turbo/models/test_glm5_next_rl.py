@@ -21,6 +21,7 @@ from relax.backends.fsdp_turbo.models.glm5_next import (
     is_glm5_next_fp32_sync_param,
     load_glm5_next_shards,
     resolve_glm5_ce_chunk_rows,
+    resolve_glm5_split_sizes,
 )
 from relax.backends.fsdp_turbo.sft_options import SFTModelOptions, set_sft_model_options
 from relax.utils.types import Sample
@@ -260,7 +261,6 @@ class _TinyGlm5MultimodalRLStub(nn.Module):
                 ce_chunk_rows=2,
                 visual_dtype=torch.bfloat16,
                 force_micro_batch_size_in_rl=True,
-                omit_mm_token_type_ids=True,
             ),
         )
         self.forbid_mm_token_type_ids = True
@@ -377,12 +377,15 @@ def test_glm5_next_multimodal_grpo_log_probs_loss_parity_and_visual_eval(tempera
     # Frozen visual must remain in eval mode even after compute_rollout_log_probs calls model.train()!
     assert stub.model.visual.training is False
     assert stub.seen_calls[-1]["pixel_dtype"] == torch.bfloat16
+    expected_grid = torch.cat(grids, dim=0)
+    assert torch.equal(stub.seen_calls[-1]["image_grid_thw"], expected_grid)
     # Only 3 + 4 = 7 response positions projected through lm_head (not 2 * 6 = 12).
     assert stub.head_input_shapes[-1] == (1, 7, 6)
 
     rollout_data["log_probs"] = recomputed
     args = SimpleNamespace(
         use_rollout_logprobs=False,
+        use_rollout_entropy=True,
         rollout_temperature=temperature,
         eps_clip=0.2,
         eps_clip_high=0.28,
@@ -405,16 +408,18 @@ def test_glm5_next_multimodal_grpo_log_probs_loss_parity_and_visual_eval(tempera
     assert stub.lm_head.weight.grad is not None
     assert stub.embed.weight.grad is not None
     assert "train_rollout_prob_abs_max" in metrics
+    assert "entropy_loss" in metrics
+    assert torch.equal(stub.seen_calls[-1]["image_grid_thw"], expected_grid)
     assert stub.model.visual.training is False
 
-    # Compare gradients against dense forward without selective lm_head.
+    # Compare gradients and entropy_loss against dense forward without selective lm_head.
     grad_head_selective = stub.lm_head.weight.grad.detach().clone()
     grad_embed_selective = stub.embed.weight.grad.detach().clone()
 
     set_sft_model_options(stub, SFTModelOptions())
     stub.forbid_mm_token_type_ids = False
     wrapped.zero_grad()
-    dense_loss, _ = grpo_microbatch_loss(
+    dense_loss, dense_metrics = grpo_microbatch_loss(
         wrapped,
         args,
         rollout_data,
@@ -425,6 +430,12 @@ def test_glm5_next_multimodal_grpo_log_probs_loss_parity_and_visual_eval(tempera
     )
     dense_loss.backward()
     torch.testing.assert_close(loss.detach(), dense_loss.detach(), atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(
+        torch.tensor(metrics["entropy_loss"]),
+        torch.tensor(dense_metrics["entropy_loss"]),
+        atol=1e-5,
+        rtol=1e-5,
+    )
     torch.testing.assert_close(grad_head_selective, stub.lm_head.weight.grad, atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(grad_embed_selective, stub.embed.weight.grad, atol=1e-5, rtol=1e-5)
 
@@ -500,7 +511,7 @@ def test_glm5_rl_chunk_rows_and_microbatch_cap(monkeypatch) -> None:
     try:
         from relax.backends.fsdp_turbo.actor import FSDPTurboTrainRayActor
     except ModuleNotFoundError as exc:
-        if exc.name and exc.name.split(".")[0] in ("ray", "sglang", "megatron", "fsdp_turbo"):
+        if exc.name and exc.name.split(".")[0] in ("ray", "sglang", "megatron", "fsdp_turbo", "transfer_queue"):
             pytest.skip(f"Real actor import requires optional external runtime dependency: {exc.name}")
         raise
 
@@ -520,3 +531,141 @@ def test_glm5_rl_chunk_rows_and_microbatch_cap(monkeypatch) -> None:
     # Even with max_tokens=4096, GLM-5.3-Flash honors micro_batch_size=1 so each microbatch stays B=1.
     mbs = actor._aligned_microbatches([512, 512, 512], max_tokens=4096)
     assert mbs == [[0], [1], [2]]
+
+
+def test_resolve_glm5_split_sizes_unwrapped_and_non_glm_router_bias_fp32() -> None:
+    # Unwrapped Glm5Next model (with .lm_head and .model) must not over-unwrap into model.model.
+    model = _build_asymmetric_glm5_model()
+    model._relax_glm5_split_sizes = {"model.language_model.layers.0.self_attn.conv1d.weight": (4, 4, 6)}
+    splits = resolve_glm5_split_sizes(model)
+    assert splits["model.language_model.layers.0.self_attn.qkv_proj.weight"] == (4, 4, 6)
+    assert splits["model.language_model.layers.0.self_attn.conv1d.weight"] == (4, 4, 6)
+
+    # Non-GLM models syncing .e_score_correction_bias (preserve_fp32_predicate=None) keep FP32.
+    wu = _load_weight_update_module()
+    params = [
+        ("model.model.layers.0.mlp.gate.e_score_correction_bias", torch.ones(4, dtype=torch.float32)),
+        ("model.model.layers.0.mlp.gate.weight", torch.ones(4, 4, dtype=torch.float32)),
+    ]
+    chunks = list(
+        wu._iter_weight_chunks(
+            lambda: iter(params),
+            buffer_size_bytes=1 << 20,
+            device=torch.device("cpu"),
+            target_dtype=torch.bfloat16,
+            preserve_fp32_predicate=None,
+        )
+    )
+    exported = dict(chunks[0])
+    assert exported["model.layers.0.mlp.gate.e_score_correction_bias"].dtype == torch.float32
+    assert exported["model.layers.0.mlp.gate.weight"].dtype == torch.bfloat16
+
+
+def _replicated_ep_and_partial_worker(rank: int, world_size: int, init_file: str, mode: str) -> None:
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import DTensor
+    from torch.distributed.tensor.placement_types import Partial, Shard
+
+    dist.init_process_group(backend="gloo", init_method=f"file://{init_file}", rank=rank, world_size=world_size)
+    try:
+        wu = _load_weight_update_module()
+        mesh = init_device_mesh("cpu", (world_size,), mesh_dim_names=("ep",))
+
+        if mode == "partial":
+            # 1024.0 + 0.25 and -1024.0 + 0.25 lose 0.25 if cast to bf16 before reduction,
+            # but preserve exact 0.5 when reduced in FP32 before casting to bf16.
+            local = torch.full((4,), 1024.25 if rank == 0 else -1023.75, dtype=torch.float32)
+            dt = DTensor.from_local(local, mesh, (Partial(),), shape=(4,), stride=(1,), run_check=False)
+            out = wu._materialize_dtensor_for_sync(dt, torch.device("cpu"), torch.bfloat16, cast=True)
+            assert out.dtype == torch.bfloat16
+            torch.testing.assert_close(out, torch.full((4,), 0.5, dtype=torch.bfloat16))
+            return
+
+        # Build a 2-layer fused MoE model with EP=2 (2 experts/rank -> 4 global experts/layer)
+        model = nn.Module()
+        layers = nn.ModuleList()
+        for layer_idx in range(2):
+            lay = nn.Module()
+            lay.mlp = nn.Module()
+            lay.mlp.experts = nn.Module()
+            local_down = torch.full((2, 2, 2), float(layer_idx * 10 + rank + 1), dtype=torch.bfloat16)
+            dt = DTensor.from_local(local_down, mesh, (Shard(0),), shape=(4, 2, 2), stride=(4, 2, 1), run_check=False)
+            lay.mlp.experts.register_parameter("down_proj", nn.Parameter(dt))
+            layers.append(lay)
+        model.layers = layers
+
+        args = SimpleNamespace(
+            train_backend="fsdp_turbo",
+            qwen_ple_skip_frozen_sync=False,
+            sglang_dtype="bf16",
+            sglang_enable_weights_cpu_backup=True,
+        )
+        upd = wu.FSDPTurboUpdateWeight(args, model)
+        ipc_group = dist.new_group(ranks=list(range(world_size)))
+        upd._ipc_gather_group = None if mode == "uncovered" else ipc_group
+        upd._ipc_gather_src = 0
+        upd._ipc_same_node = True
+        upd._expert_sync_replicated_ep = True
+        wu.get_gloo_group = lambda: dist.group.WORLD
+
+        seen_owners: list[tuple[int, list[str]]] = []
+        prepare_calls = [0]
+
+        def _fake_prepare(chunk_items, _device, *, replicated=False, replicated_src_slot=None, **_k):
+            prepare_calls[0] += 1
+            assert replicated is True
+            if rank == replicated_src_slot:
+                seen_owners.append((replicated_src_slot, [n for n, _ in chunk_items]))
+            return [["pkt"]], [{"keep": True}]
+
+        upd._prepare_chunk_for_engine = _fake_prepare
+        upd._submit_chunk_to_engine = lambda pkts: ["ref"] if pkts else []
+        if mode == "submit_fail":
+            upd._wait_chunk_refs = lambda _refs: "engine submit failed" if rank == 0 else None
+        else:
+            upd._wait_chunk_refs = lambda _refs: None
+
+        if mode == "copy_fail":
+            # Force non-cpu-like copy path failure on rank 1 only.
+            orig_mat = wu._materialize_dtensor_for_sync
+
+            def _fake_mat(*a, **k):
+                t = orig_mat(*a, **k)
+                if rank == 1:
+                    return SimpleNamespace(
+                        device=SimpleNamespace(type="npu"), shape=t.shape, dtype=t.dtype
+                    )  # triggers torch.empty(pin_memory=True) / copy_ failure
+                return t
+
+            wu._materialize_dtensor_for_sync = _fake_mat
+
+        if mode in ("submit_fail", "copy_fail"):
+            with pytest.raises(RuntimeError):
+                upd._sync_replicated_ep_expert_chunks(torch.device("cpu"), buffer_size_bytes=1 << 20)
+            if mode == "submit_fail":
+                # Stopped preparing after the very first failing chunk (no /dev/shm leak across later chunks/layers).
+                assert prepare_calls[0] == 1
+            else:
+                assert prepare_calls[0] == 0
+        elif mode == "uncovered":
+            assert upd._sync_replicated_ep_expert_chunks(torch.device("cpu"), buffer_size_bytes=1 << 20) == 0
+            assert prepare_calls[0] == 0
+        else:
+            n_chunks = upd._sync_replicated_ep_expert_chunks(torch.device("cpu"), buffer_size_bytes=1 << 20)
+            assert n_chunks == 4
+            expected_gids = [rank * 2, rank * 2 + 1]
+            assert seen_owners == [
+                (rank, [f"layers.0.mlp.experts.{g}.down_proj.weight" for g in expected_gids]),
+                (rank, [f"layers.1.mlp.experts.{g}.down_proj.weight" for g in expected_gids]),
+            ]
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("mode", ["partial", "ok", "uncovered", "copy_fail", "submit_fail"])
+def test_partial_dtensor_and_replicated_ep_sync_distributed(tmp_path: Path, mode: str) -> None:
+    import torch.multiprocessing as mp
+
+    init_file = str(tmp_path / f"gloo_{mode}")
+    mp.spawn(_replicated_ep_and_partial_worker, args=(2, init_file, mode), nprocs=2, join=True)

@@ -25,13 +25,14 @@ session completes.
 
 from __future__ import annotations
 
-import logging
 from typing import Any
 
 import torch
 
+from relax.utils.logging_utils import get_logger
 
-logger = logging.getLogger(__name__)
+
+logger = get_logger(__name__)
 
 _PATCH_MARKER = "_relax_npu_conv_cache_patched"
 

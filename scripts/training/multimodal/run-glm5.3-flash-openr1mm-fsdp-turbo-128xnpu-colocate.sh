@@ -126,9 +126,6 @@ args=(
 if [[ -n "${SGLANG_MOE_A2A_BACKEND}" ]]; then
     args+=(--sglang-moe-a2a-backend "$SGLANG_MOE_A2A_BACKEND")
 fi
-if [[ "${USE_SHARD_P2P_WEIGHT_SYNC:-0}" == 1 ]]; then
-    args+=(--use-shard-p2p-weight-sync)
-fi
 if [[ "${USE_CLEARML:-0}" == 1 ]]; then
     args+=(--use-clearml --use-metrics-service --tb-project-name "$PROJECT_NAME" --tb-experiment-name "${EXP_NAME}-${now}")
 fi
@@ -204,10 +201,9 @@ export SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT="${SGLANG_NPU_DISABLE_ACL_FORMAT_WEI
 export FSDPTURBO_SYNC_CPU_SHM="${FSDPTURBO_SYNC_CPU_SHM:-1}"
 export RELAX_FSDPTURBO_WEIGHT_SWITCH_TIMING="${RELAX_FSDPTURBO_WEIGHT_SWITCH_TIMING:-1}"
 export RELAX_FSDPTURBO_WEIGHT_SWITCH_MEMORY="${RELAX_FSDPTURBO_WEIGHT_SWITCH_MEMORY:-1}"
-export FSDPTURBO_ADMIN_KEY_FILE="${FSDPTURBO_ADMIN_KEY_FILE:-/root/.sglang_admin_key}"
 # Propagate NPU/SGLang runtime knobs through Relax's post_process_env so Ray Serve
 # replicas and SGLangEngine actors always receive them even when reusing a live ServeController.
-_REQUIRED_PROPAGATE_VARS="SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT,SGLANG_OPT_FUSE_MHC_POST_PRE,SGLANG_NPU_SLEEP_COMM,SGLANG_MEMORY_SAVER_CUDA_GRAPH,TMS_HOOK_MODE,PYTORCH_NPU_ALLOC_CONF,FSDPTURBO_SYNC_CPU_SHM,FSDPTURBO_ADMIN_KEY_FILE,TASK_QUEUE_ENABLE,ASCEND_USE_FIA,HCCL_OP_EXPANSION_MODE,STREAMS_PER_DEVICE,SGLANG_SET_CPU_AFFINITY,SGLANG_NPU_FUSED_MOE_MODE,TORCH_NPU_DEVICE_CAPABILITY,FSDPTURBO_SHARD_P2P_MODE,RELAX_SHARD_P2P_TRANSPORT,RELAX_SHARD_P2P_HIXL_FABRIC_MEM,RELAX_SHARD_P2P_SCATTER_BACKEND,RELAX_SHARD_P2P_REPLICA_COLLECTIVE,RELAX_SHARD_P2P_COLLECTIVE_BUCKET_MB,RELAX_FSDPTURBO_SHARD_P2P_VERIFY,RELAX_FSDPTURBO_WEIGHT_SWITCH_TIMING,RELAX_FSDPTURBO_WEIGHT_SWITCH_MEMORY"
+_REQUIRED_PROPAGATE_VARS="SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT,SGLANG_OPT_FUSE_MHC_POST_PRE,SGLANG_NPU_SLEEP_COMM,SGLANG_MEMORY_SAVER_CUDA_GRAPH,TMS_HOOK_MODE,PYTORCH_NPU_ALLOC_CONF,FSDPTURBO_SYNC_CPU_SHM,FSDPTURBO_ADMIN_KEY_FILE,TASK_QUEUE_ENABLE,ASCEND_USE_FIA,HCCL_OP_EXPANSION_MODE,STREAMS_PER_DEVICE,SGLANG_SET_CPU_AFFINITY,SGLANG_NPU_FUSED_MOE_MODE,TORCH_NPU_DEVICE_CAPABILITY,RELAX_FSDPTURBO_WEIGHT_SWITCH_TIMING,RELAX_FSDPTURBO_WEIGHT_SWITCH_MEMORY"
 export RELAX_PROPAGATE_ENV_VARS="${RELAX_PROPAGATE_ENV_VARS:+$RELAX_PROPAGATE_ENV_VARS,}$_REQUIRED_PROPAGATE_VARS"
 export FSDPTURBO_ROOT MEGATRON MEGATRON_BRIDGE_SRC MINDSPEED
 
@@ -235,8 +231,15 @@ export PYTHONPATH
 export no_proxy="${no_proxy:+$no_proxy,}127.0.0.1,localhost"
 export NO_PROXY="${NO_PROXY:+$NO_PROXY,}127.0.0.1,localhost"
 export RAY_prestart_worker_first_driver="${RAY_prestart_worker_first_driver:-0}"
-if [[ -z "${RELAX_ENTRYPOINT_MODE:-}" || ( -z "${MASTER_ADDR:-}" && -z "${RAY_ADDRESS:-}" ) ]]; then
-    echo "ERROR: GLM-5.3-Flash RL (NNODES=$NNODES) requires an externally managed Ray cluster with RELAX_ENTRYPOINT_MODE and MASTER_ADDR (or RAY_ADDRESS) set." >&2
+case "${RELAX_ENTRYPOINT_MODE:-}" in
+    external|ray-job|spmd-multinode|npu-multinode) ;;
+    *)
+        echo "ERROR: GLM-5.3-Flash RL (NNODES=$NNODES) requires an externally managed Ray cluster with RELAX_ENTRYPOINT_MODE set to external|ray-job|spmd-multinode|npu-multinode (got '${RELAX_ENTRYPOINT_MODE:-}')." >&2
+        exit 1
+        ;;
+esac
+if [[ -z "${MASTER_ADDR:-}" && -z "${RAY_ADDRESS:-}" ]]; then
+    echo "ERROR: GLM-5.3-Flash RL (NNODES=$NNODES) requires MASTER_ADDR or RAY_ADDRESS to be set." >&2
     exit 1
 fi
 if [[ -n "${MASTER_ADDR:-}" && ",$no_proxy," != *",$MASTER_ADDR,"* ]]; then
@@ -292,12 +295,11 @@ for key in (
     "FSDPTURBO_SYNC_CPU_SHM",
     "RELAX_FSDPTURBO_WEIGHT_SWITCH_TIMING",
     "RELAX_FSDPTURBO_WEIGHT_SWITCH_MEMORY",
-    "FSDPTURBO_ADMIN_KEY_FILE",
     "RELAX_PROPAGATE_ENV_VARS",
     "no_proxy",
     "NO_PROXY",
 ):
-    env[key] = os.environ[key]
+    env.setdefault(key, os.environ[key])
 for opt_key in (
     "HCCL_SOCKET_IFNAME",
     "GLOO_SOCKET_IFNAME",
@@ -305,27 +307,28 @@ for opt_key in (
     "HCCL_HOST_SOCKET_PORT_RANGE",
     "HCCL_BUFFSIZE",
     "ASCEND_RT_VISIBLE_DEVICES",
+    "FSDPTURBO_ADMIN_KEY_FILE",
     "FSDPTURBO_SYNC_DENSE_BUCKET_MB",
     "FSDPTURBO_SYNC_REPLICATED_EXPERT_BUCKET_MB",
     "FSDPTURBO_SYNC_SETTLE_TIMEOUT_S",
-    "FSDPTURBO_SHARD_P2P_MODE",
-    "RELAX_SHARD_P2P_TRANSPORT",
-    "RELAX_SHARD_P2P_HIXL_FABRIC_MEM",
-    "RELAX_SHARD_P2P_SCATTER_BACKEND",
-    "RELAX_SHARD_P2P_REPLICA_COLLECTIVE",
-    "RELAX_SHARD_P2P_COLLECTIVE_BUCKET_MB",
-    "RELAX_SHARD_P2P_CPU_CAST_CACHE_MB",
-    "RELAX_SHARD_P2P_MAX_INFLIGHT_WRITES",
-    "RELAX_FSDPTURBO_SHARD_P2P_VERIFY",
 ):
     if os.environ.get(opt_key):
-        env[opt_key] = os.environ[opt_key]
+        env.setdefault(opt_key, os.environ[opt_key])
 print(json.dumps(runtime))
 PY
 )
 
-ray job submit ${RAY_NO_WAIT:+--no-wait} ${SUBMISSION_ID:+--submission-id "${SUBMISSION_ID}"} \
-    --address="${RAY_ADDRESS:-http://${MASTER_ADDR}:8265}" \
-    ${WORKING_DIR:+--working-dir "${WORKING_DIR}"} \
-    --runtime-env-json="$RUNTIME_ENV_JSON" \
-    -- python3 -m relax.entrypoints.train "${args[@]}"
+submit_args=(
+    --address="${RAY_ADDRESS:-http://${MASTER_ADDR}:8265}"
+    --runtime-env-json="$RUNTIME_ENV_JSON"
+)
+if [[ "${RAY_NO_WAIT:-0}" == 1 ]]; then
+    submit_args+=(--no-wait)
+fi
+if [[ -n "${SUBMISSION_ID:-}" ]]; then
+    submit_args+=(--submission-id "$SUBMISSION_ID")
+fi
+if [[ -n "${WORKING_DIR:-}" ]]; then
+    submit_args+=(--working-dir "$WORKING_DIR")
+fi
+ray job submit "${submit_args[@]}" -- python3 -m relax.entrypoints.train "${args[@]}"

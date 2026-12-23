@@ -69,6 +69,7 @@ def glm5_next_token_nll(
     multimodal: dict[str, Any],
     device: torch.device,
     temperature: float = 1.0,
+    entropy_stash: dict[str, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Run Glm5Next forward while projecting only supervised/response positions
     through lm_head.
@@ -151,9 +152,15 @@ def glm5_next_token_nll(
         )
 
     if not has_supervised:
+        if entropy_stash is not None:
+            entropy_stash["entropy"] = torch.zeros(targets.shape, dtype=torch.float32, device=logits.device)
         return (logits.float().sum() * 0.0).expand(targets.shape)
 
-    from relax.backends.fsdp_turbo.model_utils import _fp32_token_cross_entropy
+    from relax.backends.fsdp_turbo.model_utils import (
+        _ENTROPY_CHUNK_ROWS,
+        _fp32_token_cross_entropy,
+        _logits_entropy,
+    )
 
     ce_chunk_rows = options.ce_chunk_rows if options.ce_chunk_rows is not None else _CE_CHUNK_ROWS
     if ce_chunk_rows <= 0:
@@ -176,12 +183,23 @@ def glm5_next_token_nll(
             for start in range(0, selected_logits.shape[0], ce_chunk_rows)
         ]
         losses = torch.cat(chunks, dim=0)
+    if entropy_stash is not None:
+        with torch.no_grad():
+            ent_chunks = []
+            for start in range(0, selected_logits.shape[0], _ENTROPY_CHUNK_ROWS):
+                chunk_logits = selected_logits[start : start + _ENTROPY_CHUNK_ROWS].float()
+                if temperature != 1.0:
+                    chunk_logits = chunk_logits / temperature
+                ent_chunks.append(_logits_entropy(chunk_logits))
+            selected_ent = torch.cat(ent_chunks, dim=0)
+            flat_ent = torch.zeros(flat_targets.numel(), dtype=torch.float32, device=selected_logits.device)
+            flat_ent.index_copy_(0, select_positions, selected_ent)
+            entropy_stash["entropy"] = flat_ent.reshape(targets.shape)
     flat_nll = losses.new_zeros(flat_targets.shape).index_copy(0, select_positions, losses)
     return flat_nll.reshape(targets.shape)
 
 
-def _validate_glm5_next_config(args: Namespace, config: Any) -> int:
-    del args
+def _validate_glm5_next_config(config: Any) -> int:
     parallel = config.distributed
     if parallel.ulysses_parallel_size != 1 or parallel.tensor_parallel_size != 1:
         raise ValueError("GLM-5.3-Flash on FSDPTurbo requires CP=TP=1")
@@ -273,7 +291,7 @@ def _restore_glm5_next_buffers(
 
 
 def build_glm5_next_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> torch.nn.Module:
-    efsdp = _validate_glm5_next_config(args, config)
+    efsdp = _validate_glm5_next_config(config)
     parallel = config.distributed
     options = config.model
     ce_chunk_rows = resolve_glm5_ce_chunk_rows(args)
@@ -403,7 +421,6 @@ def build_glm5_next_turbo(args: Namespace, config: Any, dtype: torch.dtype) -> t
             ce_chunk_rows=ce_chunk_rows,
             visual_dtype=compute_dtype if visual_excluded else None,
             force_micro_batch_size_in_rl=True,
-            omit_mm_token_type_ids=True,
         ),
     )
     logger.info(
