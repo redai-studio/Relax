@@ -8,7 +8,7 @@ index 10c2d89..89cec9e 100755
 +  "transformers==5.23.0",
    "uvicorn>=0.51",
 diff --git a/python/sglang/kernels/ops/attention/fla/chunk.py b/python/sglang/kernels/ops/attention/fla/chunk.py
-index eebaf7c..466fd98 100644
+index eebaf7c..228cdea 100644
 --- a/python/sglang/kernels/ops/attention/fla/chunk.py
 +++ b/python/sglang/kernels/ops/attention/fla/chunk.py
 @@ -4,2 +4,3 @@
@@ -74,7 +74,7 @@ index eebaf7c..466fd98 100644
 +        and cu_seqlens is not None
 +        and all(
 +            value is None
-+            for value in (chunk_indices, chunk_offsets, out, output_indices)
++            for value in (chunk_indices, chunk_offsets, out, output_indices, track_state, track_chunk_idx)
 +        )
 +    ):
 +        from .relax_fullcore.chunk import chunk_gated_delta_rule as fullcore_prefill
