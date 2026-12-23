@@ -168,7 +168,8 @@ def test_csr_grouped_backward_triton_cuda_masks_inactive_v_nan(monkeypatch: pyte
     assert torch.count_nonzero(k.grad[4:]) == 0 and torch.count_nonzero(v.grad[4:]) == 0
 
 
-def test_grouped_replay_preserves_backward(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("csr_backward", ["0", "1"])
+def test_grouped_replay_preserves_backward(monkeypatch: pytest.MonkeyPatch, csr_backward: str) -> None:
     from unittest.mock import patch
 
     from torch.utils.checkpoint import checkpoint
@@ -176,6 +177,7 @@ def test_grouped_replay_preserves_backward(monkeypatch: pytest.MonkeyPatch) -> N
     from relax.models.qwen3_8.qsa_cp import _with_replay
 
     monkeypatch.setenv("RELAX_QWEN38_QSA_CP", "1")
+    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_CSR_BACKWARD", csr_backward)
     # Disjoint neighborhoods make the KV gradient accumulation deterministic.
     indices = torch.arange(512, device="cuda", dtype=torch.int32).view(4, 128)
     inputs = [
