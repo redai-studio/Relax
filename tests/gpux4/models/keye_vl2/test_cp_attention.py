@@ -1,5 +1,10 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+from __future__ import annotations
+
+import time
+from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -8,15 +13,16 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 
-def _cp_worker(rank: int, init_method: str) -> None:
+_DEFAULT_SCENARIOS = ("cp2_cross_rank", "text_cp_padding")
+_WORKER_TIMEOUT_S = 180.0
+
+
+def _run_cp2_cross_rank(rank: int, group: dist.ProcessGroup) -> None:
     from megatron.core.transformer.experimental_attention_variant.dsa import DSAIndexerLossAutoScaler
 
     from relax.backends.megatron.cp_utils import gdn_cp_slice
     from relax.models.keye_vl2.attention import KeyeCoreAttention
 
-    torch.cuda.set_device(rank)
-    dist.init_process_group("nccl", rank=rank, world_size=2, init_method=init_method)
-    group = dist.new_group([0, 1])
     torch.manual_seed(42)
     DSAIndexerLossAutoScaler.set_loss_scale(torch.ones((), device="cuda"))
 
@@ -33,6 +39,7 @@ def _cp_worker(rank: int, init_method: str) -> None:
     base = KeyeCoreAttention(config(1), 1).cuda().bfloat16()
     shard = KeyeCoreAttention(config(2), 1, pg_collection=SimpleNamespace(cp=group)).cuda().bfloat16()
     shard.load_state_dict(base.state_dict())
+    # Keep last=2240 (>2048 for flashinfer.top_k and >1024 chunking).
     last = 2240
     cu = [0, 64, last]
     pos = torch.cat([torch.arange(64), torch.arange(last - 64)]).cuda()
@@ -55,28 +62,18 @@ def _cp_worker(rank: int, init_method: str) -> None:
     (local_out * gdn_cp_slice(weight, cu, 2, rank)).float().sum().backward()
     for i in range(3):
         torch.testing.assert_close(local[i].grad, gdn_cp_slice(full[i].grad, cu, 2, rank), atol=0.06, rtol=0.08)
-    for (name, p), (_, bp) in zip(shard.named_parameters(), base.named_parameters()):
+    for (_, p), (_, bp) in zip(shard.named_parameters(), base.named_parameters()):
         dist.all_reduce(p.grad, group=group)
         torch.testing.assert_close(p.grad, bp.grad, atol=0.02, rtol=0.1)
 
-    dist.destroy_process_group()
 
-
-@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Keye CP gradient regression needs two CUDA devices")
-def test_keye_cp2_matches_cp1_outputs_and_cross_rank_gradients(tmp_path):
-    mp.spawn(_cp_worker, args=(f"file://{tmp_path / 'cp-init'}",), nprocs=2, join=True)
-
-
-def _text_cp_worker(rank: int, init_method: str) -> None:
+def _run_text_cp_padding(rank: int, group: dist.ProcessGroup) -> None:
     from megatron.core.transformer.experimental_attention_variant.dsa import DSAIndexerLossAutoScaler
 
     from relax.backends.megatron import data
     from relax.backends.megatron.cp_utils import gdn_cp_slice
     from relax.models.keye_vl2.attention import KeyeCoreAttention
 
-    torch.cuda.set_device(rank)
-    dist.init_process_group("nccl", rank=rank, world_size=2, init_method=init_method)
-    group = dist.new_group([0, 1])
     torch.manual_seed(83)
     lengths = [5, 9]
     pad_multiplier = 16
@@ -133,9 +130,73 @@ def _text_cp_worker(rank: int, init_method: str) -> None:
     for parameter, reference_parameter in zip(shard.parameters(), base.parameters()):
         dist.all_reduce(parameter.grad, group=group)
         torch.testing.assert_close(parameter.grad, reference_parameter.grad, atol=0.02, rtol=0.1)
-    dist.destroy_process_group()
 
 
-@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Keye text CP regression needs two CUDA devices")
-def test_keye_text_cp_padding_matches_unpadded_outputs_and_gradients(tmp_path):
-    mp.spawn(_text_cp_worker, args=(f"file://{tmp_path / 'text-cp-init'}",), nprocs=2, join=True)
+_SCENARIOS = {
+    "cp2_cross_rank": _run_cp2_cross_rank,
+    "text_cp_padding": _run_text_cp_padding,
+}
+
+
+def _cp_suite_worker(rank: int, init_method: str, scenarios: tuple[str, ...]) -> None:
+    torch.cuda.set_device(rank)
+    dist.init_process_group(
+        "nccl",
+        rank=rank,
+        world_size=2,
+        init_method=init_method,
+        timeout=timedelta(seconds=120),
+    )
+    try:
+        for scenario in scenarios:
+            group = dist.new_group([0, 1])
+            try:
+                _SCENARIOS[scenario](rank, group)
+                torch.cuda.synchronize()
+                dist.barrier()
+            finally:
+                dist.destroy_process_group(group)
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def _terminate_workers(ctx: mp.ProcessContext) -> None:
+    for process in ctx.processes:
+        if process.is_alive():
+            process.terminate()
+    for process in ctx.processes:
+        process.join(timeout=5)
+        if process.is_alive():
+            process.kill()
+            process.join(timeout=5)
+
+
+def _run_two_rank_scenarios(
+    tmp_path: Path,
+    scenarios: tuple[str, ...] = _DEFAULT_SCENARIOS,
+    timeout_s: float = _WORKER_TIMEOUT_S,
+) -> None:
+    init_file = tmp_path / f"cp-init-{'-'.join(scenarios)}"
+    ctx = mp.spawn(
+        _cp_suite_worker,
+        args=(f"file://{init_file}", scenarios),
+        nprocs=2,
+        join=False,
+    )
+    deadline = time.monotonic() + timeout_s
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"Keye CP 2-rank worker timed out after {timeout_s:.0f}s for {scenarios}")
+            if ctx.join(timeout=min(1.0, remaining)):
+                return
+    except BaseException:
+        _terminate_workers(ctx)
+        raise
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Keye CP gradient regression needs two CUDA devices")
+def test_keye_cp2_and_text_padding_share_nccl_world(tmp_path: Path) -> None:
+    _run_two_rank_scenarios(tmp_path, _DEFAULT_SCENARIOS)
