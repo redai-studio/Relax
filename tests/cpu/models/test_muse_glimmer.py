@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -145,6 +146,10 @@ def test_bilinear_pos_encoding_ij_vs_xy():
     idx_xy, w_xy = bilinear_indices_and_weights(grid_thw, 32, use_ij_pos_encoding=False)
     assert idx_ij.shape == (4, 32)
     assert w_ij.shape == (4, 32)
+    # Hand-calculated first patch (h_grid[0]=3.5, w_grid[0]=1.5) on side=32:
+    # ij top-left = 3 * 32 + 1 = 97; xy top-left = 1 * 32 + 3 = 35.
+    assert idx_ij[0, 0].item() == 97
+    assert idx_xy[0, 0].item() == 35
     # Non-square grid must differ between 1.5 (ij) and 1.0 (xy) order.
     assert not torch.equal(idx_ij, idx_xy)
     # Swapping H and W on xy reproduces ij identically.
@@ -153,13 +158,6 @@ def test_bilinear_pos_encoding_ij_vs_xy():
     )
     assert torch.equal(idx_ij, idx_xy_swapped)
     assert torch.allclose(w_ij, w_xy_swapped)
-
-
-def test_vision_rope_keeps_fp32_inv_freq_after_bf16_cast():
-    cfg = MuseGlimmerVisionConfig(hidden_size=128, num_attention_heads=4, use_ij_pos_encoding=True)
-    rope = MuseGlimmerVisionRotaryEmbedding(cfg)
-    rope.to(dtype=torch.bfloat16)
-    assert rope.inv_freq.dtype == torch.float32
 
 
 def test_atem_chat_template_normalization():
@@ -192,6 +190,7 @@ def test_atem_chat_template_normalization():
 
 def test_muse_glimmer_media_token_wrapper_alignment():
     class DummyTok:
+        chat_template = "<|start|>assistant to=self<|message|>"
         unk_token_id = 0
         vocab = {"<|patch|>": 200092, "<|image_start|>": 200093, "<|image_end|>": 200094}
 
@@ -222,17 +221,44 @@ def test_muse_glimmer_flops_estimator():
     tflops_fwd = estimate_muse_glimmer_flops(
         hf_cfg, tokens_sum=4096, batch_seqlens=[4096], delta_time=1.0, forward_only=True
     )
-    assert tflops_train > 500.0
-    assert math.isclose(tflops_train, 3.0 * tflops_fwd, rel_tol=1e-6)
+    tflops_frozen = estimate_muse_glimmer_flops(
+        hf_cfg, tokens_sum=4096, batch_seqlens=[4096], delta_time=1.0, freeze_language_model=True
+    )
+    # Exact hand calculation for _make_muse_15_hf_config (52L = 39 SWA + 13 full, H=6656, I=19968, V=202048)
+    tc = hf_cfg.text_config
+    q_dim, kv_dim = tc.num_attention_heads * tc.head_dim, tc.num_key_value_heads * tc.head_dim
+    layer_params = tc.hidden_size * (3 * q_dim + 2 * kv_dim + 3 * tc.intermediate_size)
+    dense = 6 * 4096 * (tc.num_hidden_layers * layer_params + tc.hidden_size * tc.vocab_size)
+    swa_pairs = 2048 * 2048 + (4096 - 2048) * 2 * 2048
+    attn = 6 * q_dim * (13 * 4096 * 4096 + 39 * swa_pairs)
+    expected_tflops = (dense + attn) / 1e12
+    assert math.isclose(tflops_train, expected_tflops, rel_tol=1e-9)
+    assert math.isclose(tflops_train, 3.0 * tflops_fwd, rel_tol=1e-9)
+    assert math.isclose(tflops_frozen, tflops_fwd, rel_tol=1e-9)
+
+    # Selective lm_head_tokens reduces LM-head FLOPs and head_dim=None falls back cleanly.
+    tflops_sel = estimate_muse_glimmer_flops(
+        hf_cfg, tokens_sum=4096, batch_seqlens=[4096], delta_time=1.0, lm_head_tokens=256
+    )
+    assert tflops_sel < tflops_train
+    cfg_no_hd = SimpleNamespace(
+        hidden_size=tc.hidden_size,
+        intermediate_size=tc.intermediate_size,
+        num_hidden_layers=tc.num_hidden_layers,
+        num_attention_heads=tc.num_attention_heads,
+        num_key_value_heads=tc.num_key_value_heads,
+        head_dim=None,
+        vocab_size=tc.vocab_size,
+        sliding_window=tc.sliding_window,
+        layer_types=tc.layer_types,
+    )
+    assert estimate_muse_glimmer_flops(cfg_no_hd, tokens_sum=1024, batch_seqlens=[1024], delta_time=1.0) > 0.0
 
 
 def test_vision_rotary_inv_freq_exact_fp32_after_bf16_cast():
     import torch
 
-    from relax.models.muse_glimmer.config import MuseGlimmerVisionConfig
-    from relax.models.muse_glimmer.model import MuseGlimmerVisionRotaryEmbedding
-
-    rotary = MuseGlimmerVisionRotaryEmbedding(MuseGlimmerVisionConfig())
+    rotary = MuseGlimmerVisionRotaryEmbedding(MuseGlimmerVisionConfig(use_ij_pos_encoding=True))
     orig = rotary.inv_freq.clone()
     rotary.to(dtype=torch.bfloat16)
     assert rotary.inv_freq.dtype == torch.float32
@@ -278,6 +304,7 @@ def test_muse_glimmer_video_alignment_with_timestamps():
     )
 
     class _DummyTok:
+        chat_template = "<|start|>assistant to=self<|message|>"
         unk_token_id = 0
         _map = {
             "<|patch|>": 200080,
@@ -293,7 +320,7 @@ def test_muse_glimmer_video_alignment_with_timestamps():
 
     pad_ids = frozenset({200080, 200091})
     wrappers = _muse_glimmer_media_token_wrappers(_DummyTok(), pad_ids)
-    assert wrappers == {200080: (200084, 200085), 200091: (200082, 200083)}
+    assert wrappers == {200080: (200084, 200085), 200091: (200082, 200083, True)}
 
     # short: [10, <|video|>, 20, 30, 40]  (mask: [0, 0, 0, 1, 1])
     short_ids = torch.tensor([10, 200091, 20, 30, 40])
@@ -308,3 +335,95 @@ def test_muse_glimmer_video_alignment_with_timestamps():
         media_token_wrappers=wrappers,
     )
     assert mask.tolist() == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1]
+
+
+def test_flops_counter_independent_of_megatron_bridge():
+    """FlopsCounter must import cleanly without Megatron-Bridge installed."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys; "
+        "sys.modules['megatron'] = None; "
+        "sys.modules['megatron.bridge'] = None; "
+        "from relax.utils.training.flops_counter import FlopsCounter; "
+        "from relax.utils.training.muse_glimmer_flops import estimate_muse_glimmer_flops; "
+        "assert FlopsCounter is not None and callable(estimate_muse_glimmer_flops)"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"stderr: {proc.stderr}"
+
+
+def test_weight_update_recognizes_muse_vision_modules():
+    """Megatron weight-update gather must treat Muse vision modules as non-TP multimodal."""
+    src_common = Path("relax/backends/megatron/weight_update/common.py").read_text()
+    for part in ('".vision_tower."', '".vision_adapter."', '".vision_projection."'):
+        assert part in src_common
+
+
+def test_muse_glimmer_vision_attention_precomputed_max_seqlen():
+    """MuseGlimmerVisionModel._forward_chunk precomputes max_seqlen once outside the layer loop."""
+    src_model = Path("relax/models/muse_glimmer/model.py").read_text()
+    assert "full_max_seqlen = int((full_cu_seqlens_cpu[1:] - full_cu_seqlens_cpu[:-1]).max().item())" in src_model
+    assert (
+        "window_max_seqlen = int((window_cu_seqlens_cpu[1:] - window_cu_seqlens_cpu[:-1]).max().item())" in src_model
+    )
+    assert "max_seqlen: int | None = None" in src_model
+
+
+def test_atem_chat_template_normalization_multimodal_list_content():
+    """Multimodal list[dict] assistant content must still extract <think> and <tool_call>."""
+    msgs = [
+        {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "Inspect"}]},
+        {
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "text",
+                    "text": '<think>Zoom in.</think><tool_call>{"name":"crop","arguments":{"x":1}}</tool_call>',
+                }
+            ],
+        },
+        {"role": "tool", "content": [{"type": "image"}, {"type": "text", "text": "ok"}]},
+        {"role": "assistant", "content": [{"type": "text", "text": "<think>Done.</think><response>B</response>"}]},
+    ]
+    norm = _normalize_muse_glimmer_messages(msgs)
+    assert norm[1]["reasoning_content"] == "Zoom in."
+    assert norm[1]["tool_calls"] == [{"type": "function", "function": {"name": "crop", "arguments": {"x": 1}}}]
+    assert norm[2]["name"] == "crop"
+    assert norm[3]["reasoning_content"] == "Done."
+    assert norm[3]["content"] == [{"type": "text", "text": "<response>B</response>"}]
+
+
+def test_muse_glimmer_media_wrappers_gated_by_chat_template():
+    class _NonMuseTok:
+        chat_template = "<|im_start|>user\n"
+        unk_token_id = 0
+
+        def convert_tokens_to_ids(self, tok: str):
+            return {"<|patch|>": 10, "<|image_start|>": 11, "<|image_end|>": 12}.get(tok)
+
+    assert _muse_glimmer_media_token_wrappers(_NonMuseTok(), frozenset({10})) == {}
+
+
+def test_opensearch_extract_calls_rejects_malformed_atem_and_to_tool_call():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("osvl_common", "examples/opensearch_vl/tools/common.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # Valid ATEM call succeeds
+    ok = mod.extract_calls(
+        '<atem:function_calls><atem:invoke name="crop"><atem:parameter name="x">5</atem:parameter></atem:invoke></atem:function_calls>'
+    )
+    assert ok == [{"name": "crop", "arguments": {"x": 5}}]
+
+    # Malformed / unclosed ATEM raises ValueError instead of silently returning []
+    with pytest.raises(ValueError, match="ATEM"):
+        mod.extract_calls('<atem:function_calls><atem:invoke name="crop"><response>A</response>')
+
+    # Malformed assistant to=tool_call raises ValueError
+    with pytest.raises(ValueError):
+        mod.extract_calls("<|start|>assistant to=tool_call<|message|>not-json<response>A</response>")

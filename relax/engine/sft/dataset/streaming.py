@@ -15,6 +15,7 @@ from typing import Any, Callable, Iterable, Optional
 import torch
 
 from relax.engine.sft.dataset.chat_template import (
+    _is_muse_glimmer_chat_template,
     _merge_per_sample_kwargs,
     align_glm_sft_media,
     qwen4_chat_messages,
@@ -1542,15 +1543,16 @@ def _to_long_tensor(ids: Any) -> torch.Tensor:
 
 def _muse_glimmer_media_token_wrappers(
     tokenizer: Any, pad_token_ids: frozenset[int]
-) -> dict[int, tuple[int, int]]:
-    if not hasattr(tokenizer, "convert_tokens_to_ids"):
+) -> dict[int, tuple[int, int] | tuple[int, int, bool]]:
+    template = getattr(tokenizer, "chat_template", None)
+    if not _is_muse_glimmer_chat_template(template) or not hasattr(tokenizer, "convert_tokens_to_ids"):
         return {}
     unk_id = getattr(tokenizer, "unk_token_id", None)
 
     def _valid(tid: Any) -> bool:
         return tid is not None and (unk_id is None or tid != unk_id)
 
-    wrappers: dict[int, tuple[int, int]] = {}
+    wrappers: dict[int, tuple[int, int] | tuple[int, int, bool]] = {}
     image_id = tokenizer.convert_tokens_to_ids("<|patch|>")
     img_start = tokenizer.convert_tokens_to_ids("<|image_start|>")
     img_end = tokenizer.convert_tokens_to_ids("<|image_end|>")
@@ -1561,7 +1563,8 @@ def _muse_glimmer_media_token_wrappers(
     vid_start = tokenizer.convert_tokens_to_ids("<|vid_start|>")
     vid_end = tokenizer.convert_tokens_to_ids("<|vid_end|>")
     if video_id in pad_token_ids and all(_valid(t) for t in (video_id, vid_start, vid_end)):
-        wrappers[video_id] = (vid_start, vid_end)
+        # Muse Glimmer interleaves frame timestamp text between <|vid_start|> and <|vid_end|>.
+        wrappers[video_id] = (vid_start, vid_end, True)
 
     return wrappers
 
@@ -1586,7 +1589,7 @@ def _expand_loss_mask_via_alignment(
     short_mask: torch.Tensor,
     expanded_ids: torch.Tensor,
     pad_token_ids: frozenset[int],
-    media_token_wrappers: dict[int, tuple[int, int]] | None = None,
+    media_token_wrappers: dict[int, tuple[int, int] | tuple[int, int, bool]] | None = None,
     require_media_wrappers: bool = False,
 ) -> torch.Tensor:
     if short_ids.dim() != 1 or short_mask.dim() != 1 or expanded_ids.dim() != 1:
@@ -1606,14 +1609,22 @@ def _expand_loss_mask_via_alignment(
         e_tok = e[j]
         wrapper = (media_token_wrappers or {}).get(s_tok)
         if wrapper is not None and e_tok == wrapper[0]:
+            allow_interleaved = len(wrapper) >= 3 and bool(wrapper[2])
             j += 1
-            saw_media_tok = False
-            while j < n_long and e[j] != wrapper[1]:
-                if e[j] == s_tok:
-                    saw_media_tok = True
-                j += 1
-            if not saw_media_tok or j >= n_long or e[j] != wrapper[1]:
-                raise ValueError("SFT media alignment requires a nonempty media run and matching end token")
+            if allow_interleaved:
+                saw_media_tok = False
+                while j < n_long and e[j] != wrapper[1]:
+                    if e[j] == s_tok:
+                        saw_media_tok = True
+                    j += 1
+                if not saw_media_tok or j >= n_long or e[j] != wrapper[1]:
+                    raise ValueError("SFT media alignment requires a nonempty media run and matching end token")
+            else:
+                run_start = j
+                while j < n_long and e[j] == s_tok:
+                    j += 1
+                if j == run_start or j >= n_long or e[j] != wrapper[1]:
+                    raise ValueError("SFT media alignment requires a nonempty image run and matching end token")
             j += 1
             i += 1
             continue

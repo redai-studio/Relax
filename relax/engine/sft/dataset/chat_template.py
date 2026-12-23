@@ -136,6 +136,35 @@ def _normalize_muse_glimmer_messages(messages: list[dict[str, Any]]) -> list[dic
                     if parsed_calls:
                         msg["tool_calls"] = parsed_calls
                 msg["content"] = content
+            elif isinstance(content, list):
+                new_parts: list[Any] = []
+                extracted_calls: list[dict[str, Any]] = []
+                seen_first_text = False
+                for part in content:
+                    if (
+                        not isinstance(part, dict)
+                        or part.get("type") != "text"
+                        or not isinstance(part.get("text"), str)
+                    ):
+                        new_parts.append(part)
+                        continue
+                    text = part["text"]
+                    if not seen_first_text:
+                        seen_first_text = True
+                        if reasoning is None and text.lstrip().startswith(_THINK_OPEN_TAG):
+                            extracted_reasoning, rest = split_embedded_thinking(text.lstrip())
+                            if extracted_reasoning is not None:
+                                reasoning = extracted_reasoning
+                                text = rest
+                    if not msg.get("tool_calls") and "<tool_call>" in text:
+                        text, parsed_calls = _parse_embedded_tool_calls(text)
+                        if parsed_calls:
+                            extracted_calls.extend(parsed_calls)
+                    if text or len(content) == 1:
+                        new_parts.append({**part, "text": text})
+                if extracted_calls and not msg.get("tool_calls"):
+                    msg["tool_calls"] = extracted_calls
+                msg["content"] = new_parts
             if reasoning is not None:
                 msg["reasoning_content"] = reasoning
             if msg.get("tool_calls"):

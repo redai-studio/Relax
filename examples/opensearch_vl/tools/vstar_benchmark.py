@@ -101,7 +101,8 @@ def prepare(data: Path) -> dict:
 
             if not path.exists() or not valid(path.read_bytes()):
                 response = requests.get(
-                    f"{os.environ.get('HF_ENDPOINT', 'https://huggingface.co').rstrip('/')}/datasets/{DATASET}/resolve/{REVISION}/{name}", timeout=120
+                    f"{os.environ.get('HF_ENDPOINT', 'https://huggingface.co').rstrip('/')}/datasets/{DATASET}/resolve/{REVISION}/{name}",
+                    timeout=120,
                 )
                 response.raise_for_status()
                 if not valid(response.content):

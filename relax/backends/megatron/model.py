@@ -2872,8 +2872,9 @@ def save_hf_model(args, rollout_id: int, model: Sequence[DDP], *, force_sync: bo
         model_has_mtp = bool(args.mtp_num_layers)
         allow_missing_mtp_keys = reference_expects_mtp(export_reference) and not model_has_mtp
         # Short-circuits: a reference without vision weights can never be missing them.
-        vision_absent_from_model = reference_expects_vision(export_reference) and not hasattr(
-            get_model_config(model[0]), "vision_config"
+        vision_absent_from_model = reference_expects_vision(export_reference) and not (
+            hasattr(get_model_config(model[0]), "vision_config")
+            or hasattr(getattr(model[0], "model_config", None), "vision")
         )
 
         fp8_writer = None

@@ -15,12 +15,7 @@ from megatron.bridge.models.muse_glimmer.modeling_muse_glimmer import (
     MuseGlimmerVisionAttention as _BaseMuseGlimmerVisionAttention,
 )
 from megatron.bridge.models.muse_glimmer.modeling_muse_glimmer import (
-    MuseGlimmerVisionEncoderLayer,
-    _rotate_half,
-    _vision_cu_seqlens,
-    _vision_position_ids,
-    _vision_window_index,
-    get_muse_glimmer_hybrid_stack_spec,
+    MuseGlimmerVisionEncoderLayer as _BaseMuseGlimmerVisionEncoderLayer,
 )
 from megatron.bridge.models.muse_glimmer.modeling_muse_glimmer import (
     MuseGlimmerVisionModel as _BaseMuseGlimmerVisionModel,
@@ -30,6 +25,13 @@ from megatron.bridge.models.muse_glimmer.modeling_muse_glimmer import (
 )
 from megatron.bridge.models.muse_glimmer.modeling_muse_glimmer import (
     MuseGlimmerVisionRotaryEmbedding as _BaseMuseGlimmerVisionRotaryEmbedding,
+)
+from megatron.bridge.models.muse_glimmer.modeling_muse_glimmer import (
+    _rotate_half,
+    _vision_cu_seqlens,
+    _vision_position_ids,
+    _vision_window_index,
+    get_muse_glimmer_hybrid_stack_spec,
 )
 from megatron.bridge.utils.common_utils import (
     hook_hf_module_setattr_for_tp_grad_sync,
@@ -49,15 +51,35 @@ if TYPE_CHECKING:
     from megatron.core.inference.contexts import BaseInferenceContext
     from megatron.core.packed_seq_params import PackedSeqParams
 
-try:
-    from flash_attn_interface import flash_attn_varlen_func as flash_attn_varlen_func_v3
-except ImportError:
-    flash_attn_varlen_func_v3 = None
+_VISION_FA_CACHE: dict[tuple[int, int], tuple[Any, bool]] = {}
 
-try:
-    from flash_attn import flash_attn_varlen_func
-except ImportError:
-    flash_attn_varlen_func = None
+
+def _resolve_vision_flash_attn(device: torch.device) -> tuple[Any, bool]:
+    """Lazily resolve FlashAttention varlen kernel (FA3 on Hopper SM90, FA2 fallback)."""
+    capability = torch.cuda.get_device_capability(device)
+    cached = _VISION_FA_CACHE.get(capability)
+    if cached is not None:
+        return cached
+
+    if capability == (9, 0):
+        for module_name in ("flash_attn_3.flash_attn_interface", "flash_attn_interface"):
+            try:
+                mod = __import__(module_name, fromlist=["flash_attn_varlen_func"])
+                fn = getattr(mod, "flash_attn_varlen_func", None)
+                if fn is not None:
+                    _VISION_FA_CACHE[capability] = (fn, True)
+                    return fn, True
+            except ImportError:
+                continue
+
+    try:
+        from flash_attn import flash_attn_varlen_func
+
+        _VISION_FA_CACHE[capability] = (flash_attn_varlen_func, False)
+        return flash_attn_varlen_func, False
+    except ImportError:
+        _VISION_FA_CACHE[capability] = (None, False)
+        return None, False
 
 
 def bilinear_indices_and_weights(
@@ -170,6 +192,7 @@ class MuseGlimmerVisionAttention(_BaseMuseGlimmerVisionAttention):
         hidden_states: Tensor,
         cu_seqlens: Tensor,
         position_embeddings: tuple[Tensor, Tensor],
+        max_seqlen: int | None = None,
     ) -> Tensor:
         sequence_length = hidden_states.shape[0]
         query = self.q_proj(hidden_states).reshape(sequence_length, self.num_heads, self.head_dim)
@@ -182,41 +205,45 @@ class MuseGlimmerVisionAttention(_BaseMuseGlimmerVisionAttention):
         query = ((query.float() * cosine) + (_rotate_half(query.float()) * sine)).to(query_dtype)
         key = ((key.float() * cosine) + (_rotate_half(key.float()) * sine)).to(key_dtype)
 
-        if (
-            (flash_attn_varlen_func_v3 is not None or flash_attn_varlen_func is not None)
-            and query.is_cuda
-            and query.dtype in (torch.bfloat16, torch.float16)
-        ):
-            cu = cu_seqlens.to(device=query.device, dtype=torch.int32)
-            max_seqlen = int((cu[1:] - cu[:-1]).max().item())
-            if flash_attn_varlen_func_v3 is not None:
-                attn_out = flash_attn_varlen_func_v3(
-                    query,
-                    key,
-                    value,
-                    cu,
-                    cu,
-                    max_seqlen,
-                    max_seqlen,
-                    softmax_scale=self.scaling,
-                    causal=False,
+        if query.is_cuda and query.dtype in (torch.bfloat16, torch.float16):
+            fa_fn, is_v3 = _resolve_vision_flash_attn(query.device)
+            if fa_fn is not None:
+                if max_seqlen is None:
+                    cu_cpu = cu_seqlens.detach().cpu() if cu_seqlens.is_cuda else cu_seqlens
+                    max_seqlen = int((cu_cpu[1:] - cu_cpu[:-1]).max().item())
+                cu = (
+                    cu_seqlens
+                    if cu_seqlens.device == query.device and cu_seqlens.dtype == torch.int32
+                    else cu_seqlens.to(device=query.device, dtype=torch.int32)
                 )
-                if isinstance(attn_out, tuple):
-                    attn_out = attn_out[0]
-            else:
-                attn_out = flash_attn_varlen_func(
-                    query,
-                    key,
-                    value,
-                    cu_seqlens_q=cu,
-                    cu_seqlens_k=cu,
-                    max_seqlen_q=max_seqlen,
-                    max_seqlen_k=max_seqlen,
-                    dropout_p=0.0,
-                    softmax_scale=self.scaling,
-                    causal=False,
-                )
-            return self.proj(attn_out.reshape(sequence_length, -1))
+                if is_v3:
+                    attn_out = fa_fn(
+                        query,
+                        key,
+                        value,
+                        cu,
+                        cu,
+                        max_seqlen,
+                        max_seqlen,
+                        softmax_scale=self.scaling,
+                        causal=False,
+                    )
+                    if isinstance(attn_out, tuple):
+                        attn_out = attn_out[0]
+                else:
+                    attn_out = fa_fn(
+                        query,
+                        key,
+                        value,
+                        cu_seqlens_q=cu,
+                        cu_seqlens_k=cu,
+                        max_seqlen_q=max_seqlen,
+                        max_seqlen_k=max_seqlen,
+                        dropout_p=0.0,
+                        softmax_scale=self.scaling,
+                        causal=False,
+                    )
+                return self.proj(attn_out.reshape(sequence_length, -1))
 
         outputs = []
         boundaries = cu_seqlens.tolist()
@@ -231,8 +258,26 @@ class MuseGlimmerVisionAttention(_BaseMuseGlimmerVisionAttention):
         return self.proj(torch.cat(outputs, dim=0).reshape(sequence_length, -1))
 
 
+class MuseGlimmerVisionEncoderLayer(_BaseMuseGlimmerVisionEncoderLayer):
+    """Vision encoder layer forwarding precomputed ``max_seqlen`` into FlashAttention."""
+
+    def forward(
+        self,
+        hidden_states: Tensor,
+        cu_seqlens: Tensor,
+        position_embeddings: tuple[Tensor, Tensor],
+        max_seqlen: int | None = None,
+    ) -> Tensor:
+        if isinstance(self.attn, MuseGlimmerVisionAttention):
+            attn_out = self.attn(self.norm1(hidden_states), cu_seqlens, position_embeddings, max_seqlen=max_seqlen)
+        else:
+            attn_out = self.attn(self.norm1(hidden_states), cu_seqlens, position_embeddings)
+        hidden_states = hidden_states + attn_out
+        return hidden_states + self.mlp(self.norm2(hidden_states))
+
+
 class MuseGlimmerVisionModel(_BaseMuseGlimmerVisionModel):
-    """Muse vision tower with 1.5 ij-pos, video compression pooling, FP32 RoPE, and FlashAttention."""
+    """Muse vision tower with 1.5 ij-pos, FP32 RoPE, and zero-sync FlashAttention."""
 
     def __init__(
         self,
@@ -244,8 +289,9 @@ class MuseGlimmerVisionModel(_BaseMuseGlimmerVisionModel):
         super().__init__(config, transformer_config, recompute_layers=recompute_layers)
         self.patch_embedder = MuseGlimmerVisionPatchEmbedder(config)
         self.rotary_emb = MuseGlimmerVisionRotaryEmbedding(config)
-        for layer in self.layers:
-            if isinstance(layer, MuseGlimmerVisionEncoderLayer):
+        for idx, layer in enumerate(self.layers):
+            if isinstance(layer, _BaseMuseGlimmerVisionEncoderLayer):
+                layer.__class__ = MuseGlimmerVisionEncoderLayer
                 layer.attn = MuseGlimmerVisionAttention(config)
 
     def _forward_chunk(
@@ -253,30 +299,42 @@ class MuseGlimmerVisionModel(_BaseMuseGlimmerVisionModel):
         pixel_values: Tensor,
         grid_thw: Tensor,
     ) -> Tensor:
-        full_cu_seqlens = _vision_cu_seqlens(grid_thw)
-        window_index, window_cu_seqlens = _vision_window_index(
-            grid_thw,
+        grid_thw_cpu = grid_thw.detach().cpu() if grid_thw.is_cuda else grid_thw
+        full_cu_seqlens_cpu = _vision_cu_seqlens(grid_thw_cpu)
+        window_index, window_cu_seqlens_cpu = _vision_window_index(
+            grid_thw_cpu,
             window_size=self.config.pos_emb_height,
         )
+        full_max_seqlen = int((full_cu_seqlens_cpu[1:] - full_cu_seqlens_cpu[:-1]).max().item())
+        window_max_seqlen = int((window_cu_seqlens_cpu[1:] - window_cu_seqlens_cpu[:-1]).max().item())
+
         hidden_states = self.ln_pre(self.patch_embedder(pixel_values, grid_thw))
-        hidden_states = hidden_states[window_index]
-        position_ids = _vision_position_ids(grid_thw)[window_index]
+        window_index_dev = window_index.to(device=hidden_states.device)
+        full_cu_seqlens = full_cu_seqlens_cpu.to(device=hidden_states.device, dtype=torch.int32)
+        window_cu_seqlens = window_cu_seqlens_cpu.to(device=hidden_states.device, dtype=torch.int32)
+
+        hidden_states = hidden_states[window_index_dev]
+        position_ids = _vision_position_ids(grid_thw_cpu)[window_index].to(device=hidden_states.device)
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
         for layer_type, layer in zip(self.config.layer_types, self.layers):
-            cu_seqlens = full_cu_seqlens if layer_type == "full_attention" else window_cu_seqlens
+            if layer_type == "full_attention":
+                cu_seqlens, max_seqlen = full_cu_seqlens, full_max_seqlen
+            else:
+                cu_seqlens, max_seqlen = window_cu_seqlens, window_max_seqlen
             if self.recompute_layers and self.training:
                 hidden_states = torch_checkpoint(
                     layer,
                     hidden_states,
                     cu_seqlens,
                     position_embeddings,
+                    max_seqlen,
                     use_reentrant=False,
                 )
             else:
-                hidden_states = layer(hidden_states, cu_seqlens, position_embeddings)
-        hidden_states = hidden_states[torch.argsort(window_index)]
+                hidden_states = layer(hidden_states, cu_seqlens, position_embeddings, max_seqlen)
+        hidden_states = hidden_states[torch.argsort(window_index_dev)]
         hidden_states = self.ln_post(hidden_states)
-        return self._pixel_shuffle(hidden_states, grid_thw)
+        return self._pixel_shuffle(hidden_states, grid_thw_cpu)
 
     def forward(
         self,
@@ -316,6 +374,8 @@ class MuseGlimmerModel(_BaseMuseGlimmerModel):
             post_process=post_process,
             vp_stage=vp_stage,
         )
+        # Expose vision_config on self.config so save_hf_model recognizes the built-in vision tower.
+        self.config.vision_config = config.vision
         if pre_process:
             self.vision_tower = MuseGlimmerVisionModel(
                 config.vision,

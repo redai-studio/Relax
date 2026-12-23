@@ -225,7 +225,17 @@ def _gather_tp_weights(named_params, *, split_sizes, async_op):
             partition_dim, stride = 0, 1
         else:
             if not hasattr(param, "tensor_model_parallel"):
-                multimodal = any(part in name for part in (".audio_model.", ".vision_model.", ".video_model."))
+                multimodal = any(
+                    part in name
+                    for part in (
+                        ".audio_model.",
+                        ".vision_model.",
+                        ".video_model.",
+                        ".vision_tower.",
+                        ".vision_adapter.",
+                        ".vision_projection.",
+                    )
+                )
                 assert multimodal or not isinstance(param, torch.nn.Parameter), f"{name} lacks TP metadata"
                 tasks.append((name, param, None, None))
                 continue

@@ -8,13 +8,13 @@ import math
 from collections.abc import Callable
 from functools import cache
 
-from relax.models.muse_glimmer.flops import estimate_muse_glimmer_flops
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 from relax.utils.model_assets import iter_model_assets, load_model_assets
 from relax.utils.training.gemma4_flops import estimate_gemma4_flops
 from relax.utils.training.kimi_k3_flops import estimate_kimi_k3_flops
 from relax.utils.training.minimax_m3_flops import estimate_minimax_m3_flops
+from relax.utils.training.muse_glimmer_flops import estimate_muse_glimmer_flops
 from relax.utils.training.qwen38_flops import _estimate_qwen38_flops
 
 

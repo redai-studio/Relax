@@ -25,6 +25,7 @@ def main() -> None:
     from relax.utils.data.processing_utils import load_processor
     from relax.utils.data.processor_pool import ProcessorPool
     from relax.utils.multimodal.config import MultimodalConfig
+
     processor = load_processor(str(args.model), local_files_only=True)
     tokenizer = processor.tokenizer
     pad_token_ids = _resolve_pad_token_ids_from_config(str(args.model)) or frozenset(

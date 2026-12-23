@@ -210,6 +210,7 @@ class MuseGlimmerModelProvider(ModelProviderMixin[MuseGlimmerModel], MuseGlimmer
             transformer.output_layer_init_method = self.output_layer_init_method or scaled_init_method_normal(
                 transformer.init_method_std, transformer.num_layers
             )
+        transformer.finalize()
         return MuseGlimmerModelConfig(
             transformer=transformer,
             vocab_size=self.vocab_size,
@@ -285,7 +286,7 @@ class MuseGlimmerModelProvider(ModelProviderMixin[MuseGlimmerModel], MuseGlimmer
             self.init_method = init_method_normal(self.init_method_std)
         if self.output_layer_init_method is None:
             self.output_layer_init_method = scaled_init_method_normal(self.init_method_std, self.num_layers)
-        self.__post_init__()
+        super().finalize()
 
     def provide(
         self,
