@@ -8573,14 +8573,25 @@ index 5f74aed..bcc53c3 100644
 +) = UpdateLoRAFromDistributedReqOutput = LoRAUpdateOutput
 
 diff --git a/python/sglang/srt/managers/schedule_batch.py b/python/sglang/srt/managers/schedule_batch.py
-index 0a285fd..8697fb7 100644
+index 0a285fd..3f5b643 100644
 --- a/python/sglang/srt/managers/schedule_batch.py
 +++ b/python/sglang/srt/managers/schedule_batch.py
-@@ -789,2 +789,3 @@ class Req(ReqDllmMixin):
+@@ -727,2 +727,3 @@ class Req(ReqDllmMixin):
+         self.routed_experts_start_len = routed_experts_start_len
++        self.routed_experts_history: tuple[torch.Tensor, ...] = ()
+         self.routed_experts: Optional[torch.Tensor] = (
+@@ -789,2 +790,3 @@ class Req(ReqDllmMixin):
              self.time_stats = SchedulerReqTimeStats.new_from_obj(time_stats)
 +            self.time_stats.disagg_mode = disagg_mode
          else:
-@@ -2596,3 +2597,20 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+@@ -1498,2 +1500,6 @@ class Req(ReqDllmMixin):
+
++    @property
++    def next_routed_experts_row(self) -> int:
++        return self.routed_experts_start_len + sum(map(len, self.routed_experts_history))
++
+     def reset_for_retract(self):
+@@ -2596,3 +2602,20 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
              self.top_logprobs_nums = [r.logprob.top_logprobs_num for r in reqs]
 -            self.token_ids_logprobs = [r.logprob.token_ids_logprob for r in reqs]
 +            self.token_ids_logprobs = []
@@ -8602,20 +8613,20 @@ index 0a285fd..8697fb7 100644
 +                    [ids[j * opd_k : (j + 1) * opd_k] for j in range(first, first + rows)]
 +                )
 
-@@ -2956,2 +2974,5 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+@@ -2956,2 +2979,5 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
          first_iter = True
 +        num_minimum_reqs = (
 +            0 if get_disagg().disaggregation_mode == "decode" else 1
 +        )
          while first_iter or (
-@@ -2959,4 +2980,4 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+@@ -2959,4 +2985,4 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
          ):
 -            if len(sorted_indices) == 1:
 -                # Always keep at least one request
 +            if len(sorted_indices) <= num_minimum_reqs:
 +                # Unified mode keeps one request; decode disaggregation may retract all.
                  break
-@@ -3009,3 +3030,3 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+@@ -3009,3 +3035,3 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
 -        if len(sorted_indices) <= 1 and not self.check_decode_mem(
 +        if len(sorted_indices) <= num_minimum_reqs and not self.check_decode_mem(
@@ -8778,13 +8789,26 @@ index 7239a84..0b9a89a 100644
 +        return results[0]
 
 diff --git a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
-index 6e1330e..c335b48 100644
+index 6e1330e..a1cdaff 100644
 --- a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
 +++ b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
 @@ -188,2 +188,3 @@ class SchedulerBatchResultProcessor:
              if req.finished():
 +                self._maybe_collect_routed_experts(req)
                  req.time_stats.set_quick_finish_time()
+@@ -224,3 +225,3 @@ class SchedulerBatchResultProcessor:
+             req_to_token_pool=self.req_to_token_pool,
+-            start_len=start_len,
++            start_len=req.next_routed_experts_row,
+         )
+@@ -228,2 +229,7 @@ class SchedulerBatchResultProcessor:
+         expected_rows = max(0, seqlen - 1 - start_len)
++        if req.routed_experts_history:
++            req.routed_experts = torch.cat(
++                (*req.routed_experts_history, req.routed_experts)
++            )[:expected_rows]
++            req.routed_experts_history = ()
+         if (
 diff --git a/python/sglang/srt/managers/scheduler_components/internal_state.py b/python/sglang/srt/managers/scheduler_components/internal_state.py
 index a9f6b74..4054536 100644
 --- a/python/sglang/srt/managers/scheduler_components/internal_state.py
@@ -8810,6 +8834,37 @@ index dcad49d..37f7ac1 100644
 -            elif batch.forward_mode.is_decode():
 +            elif batch.forward_mode.is_decode() or batch.forward_mode.is_prebuilt():
                  if self.profiler_decode_ct == 0:
+diff --git a/python/sglang/srt/managers/scheduler_components/request_retirer.py b/python/sglang/srt/managers/scheduler_components/request_retirer.py
+index e9cfe21..6b3e9d2 100644
+--- a/python/sglang/srt/managers/scheduler_components/request_retirer.py
++++ b/python/sglang/srt/managers/scheduler_components/request_retirer.py
+@@ -16,2 +16,3 @@ from sglang.srt.mem_cache.common import (
+ from sglang.srt.runtime_context import get_disagg
++from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
+
+@@ -127,2 +128,22 @@ class RequestRetirer:
+             resumable = req.resumable_by_rebootstrap
++        # Re-prefill rewrites the slot cache. Preserve only predictors of accepted
++        # tokens, just like the logprobs that survive retraction.
++        if (
++            resumable
++            and req.return_routed_experts
++            and req.output_ids
++            and req.input_embeds is None
++            and req.kv.holds_kv
++            and req.next_routed_experts_row < req.seqlen - 1
++        ):
++            capturer = get_global_experts_capturer()
++            if capturer is not None and capturer.has_host_cache:
++                rows = capturer.get_topk(
++                    req_pool_idx=req.kv.req_pool_idx,
++                    seqlen=req.seqlen,
++                    req_to_token_pool=self.tree_cache.req_to_token_pool,
++                    start_len=req.next_routed_experts_row,
++                )
++                req.routed_experts_history += (rows,)
++
+         # TODO (csy): for preempted requests, we may want to insert into the tree
 diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b/python/sglang/srt/managers/scheduler_components/weight_updater.py
 index 5338ede..a74ba1e 100644
 --- a/python/sglang/srt/managers/scheduler_components/weight_updater.py
