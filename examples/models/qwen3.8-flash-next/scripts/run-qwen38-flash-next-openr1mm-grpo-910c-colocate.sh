@@ -94,6 +94,8 @@ if [[ ${DYNAMIC_FILTER:-0} == 1 ]]; then
     ROLLOUT_ARGS+=(--dynamic-sampling-filter-path relax.engine.filters.dynamic_sampling_filters.check_reward_nonzero_std)
 fi
 
+train_env=$(jq -cn --arg keep_hccl "${RELAX_NPU_KEEP_PROCESS_GROUPS:-1}" \
+    '{HCCL_BUFFSIZE:"256",SGL_KERNEL_NPU_SKIP_STANDARD_OPP:"1",RELAX_NPU_KEEP_PROCESS_GROUPS:$keep_hccl}')
 PERF_ARGS=(
     --tensor-model-parallel-size 4
     --pipeline-model-parallel-size 1
@@ -122,7 +124,7 @@ PERF_ARGS=(
     --attention-output-gate
     --moe-shared-expert-gate
     --no-gradient-accumulation-fusion
-    --train-env-vars '{"HCCL_BUFFSIZE":"256","SGL_KERNEL_NPU_SKIP_STANDARD_OPP":"1"}'
+    --train-env-vars "$train_env"
 )
 
 OPTIMIZER_ARGS=(
