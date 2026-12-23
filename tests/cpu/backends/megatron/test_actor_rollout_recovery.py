@@ -7,10 +7,7 @@ import pytest
 
 
 pytest.importorskip("megatron.core")
-try:
-    from relax.backends.megatron import actor as actor_module
-except (ImportError, AssertionError) as error:
-    pytest.skip(f"Megatron actor dependencies unavailable: {error}", allow_module_level=True)
+from relax.backends.megatron import actor as actor_module
 
 
 @pytest.mark.parametrize("fails", [False, True])
