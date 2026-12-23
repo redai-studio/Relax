@@ -494,7 +494,7 @@ def _context_length_error_result(
 
 def _context_length_error(*, max_context_len: int, prompt_tokens: int) -> AgenticChatRequestError:
     error = cast(
-        dict[str, Any],
+        "dict[str, Any]",
         _context_length_error_result(
             max_context_len=max_context_len,
             prompt_tokens=prompt_tokens,
@@ -691,7 +691,7 @@ def _responses_input_messages(request_input: Any, instructions: Any) -> list[dic
             return ""
         if not has_image:
             separator = "\n\n" if role == "system" else ""
-            return separator.join(cast(str, part["text"]) for part in canonical_parts)
+            return separator.join(cast("str", part["text"]) for part in canonical_parts)
         return canonical_parts
 
     def reasoning_text(item: dict[str, Any]) -> str:
@@ -752,7 +752,7 @@ def _responses_input_messages(request_input: Any, instructions: Any) -> list[dic
         item_type = item.get("type")
         role = item.get("role")
         if item_type in (None, "message") and role in {"user", "assistant", "system", "developer"}:
-            canonical_role = "system" if role == "developer" else cast(str, role)
+            canonical_role = "system" if role == "developer" else cast("str", role)
             if canonical_role != "assistant":
                 flush_assistant()
             content = message_content(
@@ -763,7 +763,7 @@ def _responses_input_messages(request_input: Any, instructions: Any) -> list[dic
             if canonical_role == "assistant":
                 pending_assistant_field = field
                 if content:
-                    pending_text.append(cast(str, content))
+                    pending_text.append(cast("str", content))
             else:
                 messages.append({"role": canonical_role, "content": content})
         elif item_type == "reasoning":
@@ -897,7 +897,7 @@ def _anthropic_input_messages(raw_messages: Any, system: Any) -> list[dict[str, 
             if not pending_user_parts:
                 return
             if all(part["type"] == "text" for part in pending_user_parts):
-                user_content: Any = "".join(cast(str, part["text"]) for part in pending_user_parts)
+                user_content: Any = "".join(cast("str", part["text"]) for part in pending_user_parts)
             else:
                 user_content = copy.deepcopy(pending_user_parts)
             messages.append({"role": "user", "content": user_content})
@@ -1121,7 +1121,7 @@ def _chat_sse_payload(
     tool_calls = message.get("tool_calls")
     if tool_calls:
         message["tool_calls"] = [
-            {**cast(dict[str, Any], tool_call), "index": index} for index, tool_call in enumerate(tool_calls)
+            {**cast("dict[str, Any]", tool_call), "index": index} for index, tool_call in enumerate(tool_calls)
         ]
     chunk: dict[str, Any] = {
         "id": _new_api_id("chatcmpl"),
@@ -1142,7 +1142,7 @@ def _chat_sse_payload(
 
 
 def _responses_output_items(result: dict[str, Any]) -> list[dict[str, Any]]:
-    message = cast(dict[str, Any], result["message"])
+    message = cast("dict[str, Any]", result["message"])
     output: list[dict[str, Any]] = []
     reasoning_content = message.get("reasoning_content")
     if reasoning_content:
@@ -1174,7 +1174,7 @@ def _responses_output_items(result: dict[str, Any]) -> list[dict[str, Any]]:
     tool_calls = message.get("tool_calls")
     if tool_calls:
         for tool_call in tool_calls:
-            function = cast(dict[str, Any], tool_call["function"])
+            function = cast("dict[str, Any]", tool_call["function"])
             output.append(
                 {
                     "id": _new_api_id("fc"),
@@ -1209,7 +1209,7 @@ def _responses_response_payload(
     elif incomplete:
         response["incomplete_details"] = {"reason": "max_output_tokens"}
     if not failed:
-        usage = cast(dict[str, Any], result["usage"])
+        usage = cast("dict[str, Any]", result["usage"])
         response["usage"] = {
             "input_tokens": usage["prompt_tokens"],
             "output_tokens": usage["completion_tokens"],
@@ -1295,7 +1295,7 @@ def _anthropic_content_blocks(message: dict[str, Any]) -> list[dict[str, Any]]:
     tool_calls = message.get("tool_calls")
     if tool_calls:
         for tool_call in tool_calls:
-            function = cast(dict[str, Any], tool_call["function"])
+            function = cast("dict[str, Any]", tool_call["function"])
             arguments = json.loads(function["arguments"])
             blocks.append(
                 {
@@ -1312,13 +1312,13 @@ def _anthropic_message_payload(
     result: dict[str, Any],
     payload: dict[str, Any],
 ) -> dict[str, Any]:
-    usage = cast(dict[str, Any], result["usage"])
+    usage = cast("dict[str, Any]", result["usage"])
     return {
         "id": _new_api_id("msg"),
         "type": "message",
         "role": "assistant",
         "model": payload.get("model"),
-        "content": _anthropic_content_blocks(cast(dict[str, Any], result["message"])),
+        "content": _anthropic_content_blocks(cast("dict[str, Any]", result["message"])),
         "stop_reason": _ANTHROPIC_STOP_REASONS[result["finish_reason"]],
         "stop_sequence": None,
         "usage": {
@@ -1335,7 +1335,7 @@ def _anthropic_sse_payload(
     if result.get("error"):
         return _sse_event("error", _anthropic_error_payload(result))
     message = _anthropic_message_payload(result, payload)
-    usage = cast(dict[str, Any], message["usage"])
+    usage = cast("dict[str, Any]", message["usage"])
     start_message = {
         **message,
         "content": [],
@@ -1502,7 +1502,7 @@ class _SessionResultCell:
         if self.payload is _DROPPED:
             self.payload = _DROPPED_TAKEN
             return None
-        result = cast(_SessionResultPayload, self.payload)
+        result = cast("_SessionResultPayload", self.payload)
         self.payload = _TAKEN
         return result
 
@@ -2768,7 +2768,7 @@ class AgenticSessionShard:
             chat_lock_acquired_at = time.time()
             if session.phase is not SessionPhase.ACTIVE:
                 raise _session_discarded_error(session.session_id)
-            forest = cast(SessionForest, session.forest)
+            forest = cast("SessionForest", session.forest)
             try:
                 chat_template_kwargs = self._resolve_chat_template_kwargs(
                     forest, chat_template_kwargs, tools, reasoning
@@ -3575,7 +3575,7 @@ class AgenticSessionShard:
                 protected_abort_count_threshold = (
                     self.args.partial_rollout_max_aborted_count if self.args.partial_rollout else None
                 )
-                ir.kind = cast(SessionForest, session.forest).resolve_request_kind(
+                ir.kind = cast("SessionForest", session.forest).resolve_request_kind(
                     abort_count=ir.abort_count,
                     resumed=True,
                 )
@@ -3727,7 +3727,7 @@ class AgenticSessionShard:
                 "base_state_hash": ir.parent_state_hash,
             }
         )
-        forest = cast(SessionForest, session.forest)
+        forest = cast("SessionForest", session.forest)
         parser_diagnostics: dict[str, Any] = {}
         response_messages, has_tool_calls = _decode_response_payload(
             args=self.args,
@@ -3958,7 +3958,7 @@ class AgenticSessionShard:
             if session.finish_task is not None or session not in session.group.sessions:
                 return
             try:
-                output = cast(SessionResources, session.resources).process.output
+                output = cast("SessionResources", session.resources).process.output
                 # The completion stamp rides with the finalize timestamps: both
                 # land in the trajectory trace's ``events`` mapping via
                 # ``_build_sample``, and ``None`` (unknown boundary) writes
@@ -4061,7 +4061,7 @@ class AgenticSessionShard:
         output_records: tuple[dict[str, Any], ...],
         finalize_events: dict[str, float],
     ) -> SessionExportTransport:
-        forest = cast(SessionForest, session.forest)
+        forest = cast("SessionForest", session.forest)
         export_started_at = time.time()
         prepared: list[tuple[str, dict[str, Any]]] = []
         if output_records:
@@ -4274,7 +4274,7 @@ class AgenticSessionShard:
         host credit."""
 
         group = session.group
-        spec = cast(SessionSpec, session.restart_spec)
+        spec = cast("SessionSpec", session.restart_spec)
         session.restart_spec = None
         session.retrying = True
         session.protected_until_finalize = False

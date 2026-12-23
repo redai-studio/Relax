@@ -188,7 +188,7 @@ class TransferDomain:
         """Append DP-aligned completed refs, then finalize a dynamic
         partition."""
 
-        partition = cast(_Partition, self._current_partition)
+        partition = cast("_Partition", self._current_partition)
         partition.target_groups += len(surplus)
         for group in surplus:
             self.accept(group)

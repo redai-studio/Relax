@@ -853,7 +853,7 @@ class AgenticResidentPipeline:
 
         for stream, teacher_id, response_keys in self.prepare_domain.take_ready(self._runtime_group_gap(context)):
             for key in response_keys:
-                self._opd_manager.response_stats.admit(key, cast(str, teacher_id))
+                self._opd_manager.response_stats.admit(key, cast("str", teacher_id))
             await self.runtime_domain.lease_group(stream, context.rollout_id)
             observation = (
                 _GroupObservation(stream, observed_rollout_id=context.rollout_id)
@@ -1546,7 +1546,7 @@ async def _eval_rollout(
         progress = tqdm(total=len(samples), desc=f"Eval {dataset_cfg.name}", unit="sample")
         grouped_samples: dict[int, list[Sample]] = {}
         for sample in samples:
-            grouped_samples.setdefault(cast(int, sample.group_index), []).append(sample)
+            grouped_samples.setdefault(cast("int", sample.group_index), []).append(sample)
         eval_group_size = dataset_cfg.n_samples_per_eval_prompt
         eval_concurrency = _agentic_eval_runtime_concurrency(args, eval_group_size)
         runtime_domain = await RuntimeDomain.connect(args, "eval", eval_concurrency)
