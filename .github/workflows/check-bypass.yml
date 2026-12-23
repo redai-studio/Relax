@@ -11,11 +11,15 @@ on:
       can-skip:
         description: Whether an authorized CI team member exempted this workflow
         value: ${{ jobs.check-bypass.outputs.can-skip }}
+      use-all-runners:
+        description: Whether tests can use the entire runner pool
+        value: ${{ jobs.check-bypass.outputs.use-all-runners }}
 
 permissions:
   contents: read
   issues: read
   pull-requests: read
+  statuses: read
 
 jobs:
   check-bypass:
@@ -23,10 +27,22 @@ jobs:
     timeout-minutes: 3
     outputs:
       can-skip: ${{ steps.check-bypass.outputs.can-skip }}
+      use-all-runners: ${{ steps.pool.outputs.result }}
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
           persist-credentials: false
+      - id: pool
+        if: inputs.target != 'ci'
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const path = `${process.env.GITHUB_WORKSPACE}/.github/ci/contributors.mjs`;
+            // The classifier starts running once it lands on the base branch.
+            if (!context.payload.pull_request || !require('node:fs').existsSync(path)) return true;
+            const { useAllRunners } = await import(path);
+            return await useAllRunners({ github, context, core });
       - id: config
         uses: actions/github-script@v8
         env:

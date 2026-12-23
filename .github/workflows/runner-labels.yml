@@ -1,0 +1,60 @@
+name: Sync external runner labels
+
+on:
+  schedule:
+    - cron: "3,13,23,33,43,53 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: sync-external-runner-labels
+
+jobs:
+  sync:
+    if: github.repository == 'redai-studio/Relax' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment:
+      name: ci-runners
+      deployment: false
+    timeout-minutes: 5
+    steps:
+      - name: Reconcile external capacity
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.CI_RUNNER_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$GH_TOKEN" && "$GITHUB_EVENT_NAME" == schedule ]]; then
+            echo "CI_RUNNER_TOKEN is not configured. Skipping runner synchronization."
+            exit 0
+          fi
+          : "${GH_TOKEN:?Set CI_RUNNER_TOKEN to manage runner labels}"
+
+          # Use the actual start time so a delayed run cannot restore yesterday's policy.
+          hour=$(TZ=Asia/Shanghai date +%-H)
+          night=false
+          if (( hour >= 23 || hour < 8 )); then
+            night=true
+          fi
+
+          runners="repos/$GITHUB_REPOSITORY/actions/runners"
+          gh api --paginate "$runners?per_page=100" \
+            --jq '.runners[] | [.id, .name, any(.labels[]; .name == "external")] | @tsv' |
+          while IFS=$'\t' read -r id name labeled; do
+            case "$name" in
+              GPU-H20-M01-*|NPU-910C-M01-R0[12]) desired=true ;;
+              GPU-H20-M02-*|NPU-910C-M01-R0[34]) desired=$night ;;
+              *) continue ;;
+            esac
+
+            if [[ "$labeled" == "$desired" ]]; then
+              continue
+            fi
+            echo "$name external=$desired"
+            if [[ "$desired" == true ]]; then
+              gh api --silent --method POST "$runners/$id/labels" -f 'labels[]=external'
+            else
+              gh api --silent --method DELETE "$runners/$id/labels/external"
+            fi
+          done

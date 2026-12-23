@@ -43,6 +43,15 @@ CI uses GraphQL status-check contexts and GitHub's `isRequired(pullRequestNumber
 
 The comment shows the contribution guide first, CI commands second and merge requirements last. The greeting mentions the PR author; reviewer usernames in merge requirements are inline code without mentions. CI is summarized without listing individual checks. The merge block contains GitHub's overall state and the requirement table without footer links. Other rules, including latest-push approval, are represented only by the overall state; no push-history, commit-comparison or review-thread queries are made. Fetching all active rules does not provide a complete GitHub merge-eligibility verdict: the status renderer interprets the three supported categories, while GitHub decides the final status and bypass eligibility.
 
+## Contributor labels and shared runners
+
+1. Configure the `ci-runners` environment to allow only the `main` branch. Set its `CI_RUNNER_TOKEN` secret to a fine-grained PAT scoped to this repository with [Administration write access](https://docs.github.com/en/rest/actions/self-hosted-runners#add-custom-labels-to-a-self-hosted-runner-for-a-repository). Run **Sync external runner labels** on `main` and verify that both hardware pools have runners labeled `external` before enabling routing.
+2. Set the repository Actions secret `CI_CONTRIBUTORS` to JSON such as `{"members":["alice"],"partners":{"Ascend":["bob"],"AMD":[]},"agents":["example-bot"]}`. Login matching ignores case. Members and agents receive no contributor label. Partners receive their configured label. All three groups can use every compatible runner. Other PR authors receive `External Contributor` and their tests require the additional `external` runner label. An unset secret leaves routing disabled. The roster does not grant CI bypass permissions.
+
+**Classify PR contributor** runs on `pull_request_target` using default-branch code. It publishes only the pool decision as a commit status scoped to the PR number and head SHA. The `pull_request` test workflows wait up to about a minute for this decision, then default to the external pool. After changing the roster, rerun classification for the current head before rerunning the whole test workflow. Pushes and manual dispatches use all compatible runners.
+
+The scheduled workflow reconciles labels every ten minutes using the current time in Asia/Shanghai. H20 M01 and 910C R01–R02 always accept external jobs. H20 M02 and 910C R03–R04 also accept them from 23:00 until 08:00. Changes take effect on reconciliation and do not preempt assigned work. Runner labels control scheduling only. The 910C runners share a device pool.
+
 ## Validation
 
 Use Node.js 24 for ESM checks and run `pre-commit run --all-files`. Validate changed workflows and render the welcome template after editing it. The oxfmt hook uses `ShigureLab/oxfmt-pre-commit-mirror`; its version and file scope are configured in `.pre-commit-config.yaml`.

@@ -21,6 +21,7 @@ jobs:
       contents: read
       issues: read
       pull-requests: read
+      statuses: read
     uses: ./.github/workflows/check-bypass.yml
     with:
       target: integration
@@ -30,7 +31,10 @@ jobs:
     # A failed gate must run the tests, never grant an exemption.
     if: ${{ !cancelled() && (needs.bypass.result != 'success' || needs.bypass.outputs.can-skip != 'true') }}
     name: ${{ matrix.case }}
-    runs-on: [self-hosted, linux, x64, h20, gpu]
+    runs-on: >-
+      ${{ fromJSON(needs.bypass.outputs.use-all-runners == 'true'
+          && '["self-hosted", "linux", "x64", "h20", "gpu"]'
+          || '["self-hosted", "linux", "x64", "h20", "gpu", "external"]') }}
     # Allow 120 minutes for image preparation plus the existing 65-minute test job budget.
     timeout-minutes: 185
     strategy:
@@ -164,7 +168,10 @@ jobs:
     # A failed gate must run the tests, never grant an exemption.
     if: ${{ !cancelled() && (needs.bypass.result != 'success' || needs.bypass.outputs.can-skip != 'true') }}
     name: Qwen3.5-4B-4xnpu-async
-    runs-on: [self-hosted, linux, ARM64, 910c, npu]
+    runs-on: >-
+      ${{ fromJSON(needs.bypass.outputs.use-all-runners == 'true'
+          && '["self-hosted", "linux", "ARM64", "910c", "npu"]'
+          || '["self-hosted", "linux", "ARM64", "910c", "npu", "external"]') }}
     timeout-minutes: 185
     env:
       CI_CONTAINER_NAME: relax-npu-integration-${{ github.run_id }}-${{ github.run_attempt }}

@@ -18,6 +18,7 @@ jobs:
       contents: read
       issues: read
       pull-requests: read
+      statuses: read
     uses: ./.github/workflows/check-bypass.yml
     with:
       target: ci

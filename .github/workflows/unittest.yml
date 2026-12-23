@@ -21,6 +21,7 @@ jobs:
       contents: read
       issues: read
       pull-requests: read
+      statuses: read
     uses: ./.github/workflows/check-bypass.yml
     with:
       target: gpu-unit
@@ -30,7 +31,10 @@ jobs:
     # A failed gate must run the tests, never grant an exemption.
     if: ${{ !cancelled() && (needs.bypass.result != 'success' || needs.bypass.outputs.can-skip != 'true') }}
     name: ${{ matrix.name }}
-    runs-on: [self-hosted, linux, x64, h20, gpu]
+    runs-on: >-
+      ${{ fromJSON(needs.bypass.outputs.use-all-runners == 'true'
+          && '["self-hosted", "linux", "x64", "h20", "gpu"]'
+          || '["self-hosted", "linux", "x64", "h20", "gpu", "external"]') }}
     timeout-minutes: 190
     strategy:
       fail-fast: false
@@ -175,7 +179,10 @@ jobs:
     needs: bypass
     if: ${{ !cancelled() && (needs.bypass.result != 'success' || needs.bypass.outputs.can-skip != 'true') }}
     name: Unit Tests (910C, 2 NPUs)
-    runs-on: [self-hosted, linux, ARM64, 910c, npu]
+    runs-on: >-
+      ${{ fromJSON(needs.bypass.outputs.use-all-runners == 'true'
+          && '["self-hosted", "linux", "ARM64", "910c", "npu"]'
+          || '["self-hosted", "linux", "ARM64", "910c", "npu", "external"]') }}
     timeout-minutes: 190
     env:
       CI_CONTAINER_NAME: relax-unittest-npu-${{ github.run_id }}-${{ github.run_attempt }}
