@@ -660,10 +660,11 @@ class TestSetWeightUpdating:
         manager.set_weight_updating(False)
         assert manager._is_weight_updating is False
 
-    def test_skips_dead_engines(self, patch_ray_get):
-        g = make_engine_group(engines=[None, make_mock_engine()])
+    def test_rejects_update_while_scaled_out_group_is_draining(self, patch_ray_get):
+        g = make_engine_group(engines=[make_mock_engine()], is_scaled_out=True)
+        g.lifecycle_status = EngineGroupLifecycle.DRAINING
         srv = make_rollout_server(engine_groups=[g])
         manager = create_test_manager(servers={"default": srv})
 
-        # Should not raise
-        manager.set_weight_updating(True)
+        assert manager.set_weight_updating(True) is False
+        assert manager._training_weight_updating is False
