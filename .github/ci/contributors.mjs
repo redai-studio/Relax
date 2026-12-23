@@ -52,9 +52,8 @@ export async function classifyPullRequest({ github, context, roster }) {
     description: label === external ? 'external' : 'all',
   })
 
-  // Only label the initial opening. Preserve manual changes on later events and reruns.
-  if (!label || context.payload.action !== 'opened' || process.env.GITHUB_RUN_ATTEMPT !== '1')
-    return
+  if (!label || context.payload.action !== 'opened') return
+
   const labels = await github.paginate(github.rest.issues.listLabelsForRepo, {
     ...context.repo,
     per_page: 100,
