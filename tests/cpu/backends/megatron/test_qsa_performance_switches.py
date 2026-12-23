@@ -151,3 +151,135 @@ def test_selector_rejects_geometry_before_compiled_kernel(monkeypatch, selector_
     monkeypatch.setattr(selector, "compiled_score_topk", forbidden)
     with pytest.raises(NotImplementedError, match="4Q/1KV/D128"):
         selector.forward(model, hidden, freqs, output_format="ids")
+
+
+def test_grouped_forward_bf16_out_strided_kv_and_launch_defaults(monkeypatch):
+    """Verify unset new env vars keep FP32 out and contiguous KV, while opt-in
+    flags allocate BF16 out and keep strided split KV views."""
+    from relax.models.qwen3_8.ops.qsa_mixed_ops import grouped
+
+    calls = []
+
+    class _Kernel:
+        def __getitem__(self, grid):
+            def invoke(*args, **kwargs):
+                calls.append((grid, args, kwargs))
+                args[4].zero_()
+                args[5].zero_()
+
+            return invoke
+
+    monkeypatch.setattr(grouped, "_forward", _Kernel())
+    for key in (
+        "RELAX_QWEN38_QSA_GROUPED_FORWARD_BLOCK_K",
+        "RELAX_QWEN38_QSA_GROUPED_FORWARD_WARPS",
+        "RELAX_QWEN38_QSA_GROUPED_FORWARD_STAGES",
+        "RELAX_QWEN38_QSA_GROUPED_BF16_OUT",
+        "RELAX_QWEN38_QSA_GROUPED_STRIDED_KV",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    q = torch.zeros(4, 16, 256, dtype=torch.bfloat16)
+    kv = torch.zeros(8, 4, 256, dtype=torch.bfloat16)
+    k, v = kv.split(2, dim=-2)
+    assert not k.is_contiguous()
+    indices = torch.full((4, 16), -1, dtype=torch.int32)
+
+    ctx_default = SimpleNamespace(needs_input_grad=(True, True, True, False, False, False, False, False))
+    ctx_default.save_for_backward = lambda *values: setattr(ctx_default, "saved_tensors", values)
+    grouped._Grouped.forward(ctx_default, q, k, v, indices, 0.0625, True, 64, None)
+    _, args_default, kw_default = calls[-1]
+    assert kw_default["BF16_OUT"] is False
+    assert args_default[4].dtype == torch.float32
+    assert kw_default["K_STRIDE_T"] == 2 * 256
+    assert args_default[1].data_ptr() != k.data_ptr()
+    assert (kw_default["BK"], kw_default["num_warps"], kw_default["num_stages"]) == (64, 4, 1)
+
+    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_BF16_OUT", "1")
+    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_STRIDED_KV", "1")
+    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_FORWARD_BLOCK_K", "32")
+    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_FORWARD_WARPS", "8")
+    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_FORWARD_STAGES", "2")
+    ctx_opt = SimpleNamespace(needs_input_grad=(True, True, True, False, False, False, False, False))
+    ctx_opt.save_for_backward = lambda *values: setattr(ctx_opt, "saved_tensors", values)
+    grouped._Grouped.forward(ctx_opt, q, k, v, indices, 0.0625, True, 64, None)
+    _, args_opt, kw_opt = calls[-1]
+    assert kw_opt["BF16_OUT"] is True
+    assert args_opt[4].dtype == torch.bfloat16
+    assert kw_opt["K_STRIDE_T"] == int(k.stride(0))
+    assert args_opt[1].data_ptr() == k.data_ptr()
+    assert (kw_opt["BK"], kw_opt["num_warps"], kw_opt["num_stages"]) == (32, 8, 2)
+
+
+@pytest.mark.parametrize(
+    ("fwd_bq", "s_blk", "expect_bq"),
+    [
+        (None, 16, False),
+        ("2", 16, True),
+        ("2", 12, False),
+        ("4", 24, False),
+    ],
+    ids=["default_off", "bq2_pow2", "bq2_non_pow2_fallback", "bq4_non_pow2_fallback"],
+)
+def test_cp_core_forward_bq_dispatch_and_non_pow2_fallback(monkeypatch, fwd_bq, s_blk, expect_bq):
+    """Verify cp.core_forward respects default BQ=1, routes power-of-2
+    block_topk to attention_bq_from_selection with replay_owner=self, and falls
+    back cleanly on non-power-of-2 block_topk (e.g. token_budget=1536)."""
+    from relax.models.qwen3_8.ops.qsa_cute import cp
+    from relax.models.qwen3_8.ops.qsa_mixed_ops import grouped, grouped_bq, routes
+
+    monkeypatch.setenv("RELAX_QWEN38_QSA_MIXED_LONG_BACKEND", "grouped_cp")
+    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_CSR_BACKWARD", "1")
+    monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_CP_BF16", "1")
+    if fwd_bq is None:
+        monkeypatch.delenv("RELAX_QWEN38_QSA_GROUPED_FORWARD_BQ", raising=False)
+    else:
+        monkeypatch.setenv("RELAX_QWEN38_QSA_GROUPED_FORWARD_BQ", fwd_bq)
+
+    monkeypatch.setattr(cp.dist, "get_world_size", lambda group: 2)
+    monkeypatch.setattr(cp, "gather_sequence", lambda tensor, group, reorder: tensor)
+
+    seen_bq: list[dict] = []
+    seen_grouped: list[tuple] = []
+
+    def _fake_bq(q, k, v, selection, q_pos, scale, **kwargs):
+        seen_bq.append(kwargs)
+        return torch.zeros_like(q)
+
+    def _fake_routes(selection, batch, t_q, query_positions=None):
+        return torch.full((batch, t_q, 4), -1, dtype=torch.int32)
+
+    def _fake_grouped_bf16(q, k, v, indices, scale, **kwargs):
+        seen_grouped.append((q.shape, kwargs))
+        return torch.zeros_like(q)
+
+    monkeypatch.setattr(grouped_bq, "attention_bq_from_selection", _fake_bq)
+    monkeypatch.setattr(routes, "token_routes", _fake_routes)
+    monkeypatch.setattr(grouped, "attention_bf16", _fake_grouped_bf16)
+
+    t_q, hq, hk, d = 8, 16, 2, 256
+    q = torch.zeros(t_q, hq, d, dtype=torch.bfloat16).as_subclass(_PretendCudaTensor)
+    k = torch.zeros(t_q, hk, d, dtype=torch.bfloat16).as_subclass(_PretendCudaTensor)
+    v = torch.zeros(t_q, hk, d, dtype=torch.bfloat16).as_subclass(_PretendCudaTensor)
+    selection = SimpleNamespace(
+        compress_ratio=4,
+        selected_ids=torch.full((t_q, s_blk), -1, dtype=torch.int32),
+        positions=torch.arange(t_q, dtype=torch.int32).unsqueeze(0),
+        _relax_qsa_mixed_bounds=(0, 16),
+        _relax_qsa_query_positions=torch.arange(t_q, dtype=torch.int32),
+        _relax_qsa_key_reorder=None,
+    )
+    packed = SimpleNamespace(qkv_format="thd")
+    module = SimpleNamespace(pg_collection=SimpleNamespace(cp=object()), softmax_scale=d**-0.5)
+
+    out = cp.core_forward(module, q, k, v, selection, packed)
+    assert out.shape == (t_q, hq * d)
+    if expect_bq:
+        assert len(seen_bq) == 1
+        assert seen_bq[0]["bq"] == int(fwd_bq)
+        assert seen_bq[0]["bounds_aligned_4"] is True
+        assert seen_bq[0]["replay_owner"] is module
+        assert not seen_grouped
+    else:
+        assert not seen_bq
+        assert len(seen_grouped) == 1

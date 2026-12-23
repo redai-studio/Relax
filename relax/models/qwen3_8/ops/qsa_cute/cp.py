@@ -250,11 +250,14 @@ def core_forward(self: Any, query: Tensor, key: Tensor, value: Tensor, selection
             raise ValueError("Grouped CP requires CUDA tensors")
         validate_geometry("grouped", q.shape[2], k.shape[1], q.shape[3], k.shape[2])
         fwd_bq = Envs.RELAX_QWEN38_QSA_GROUPED_FORWARD_BQ
+        s_blk = selection.selected_ids.shape[-1] if selection.selected_ids is not None else 0
         use_bq = (
             fwd_bq in (2, 4)
             and Envs.RELAX_QWEN38_QSA_GROUPED_CSR_BACKWARD
             and selection.compress_ratio == 4
             and (q.shape[2] // k.shape[1]) == 8
+            and s_blk > 0
+            and (s_blk & (s_blk - 1)) == 0
         )
         if use_bq:
             from relax.models.qwen3_8.ops.qsa_mixed_ops.grouped_bq import attention_bq_from_selection
@@ -272,6 +275,7 @@ def core_forward(self: Any, query: Tensor, key: Tensor, value: Tensor, selection
                     bq=fwd_bq,
                     bf16_products=bool(Envs.RELAX_QWEN38_QSA_GROUPED_CP_BF16),
                     bounds_aligned_4=bounds_aligned_4,
+                    replay_owner=self,
                 )
         else:
             with profile_range("attention/grouped_cp_routes"):
