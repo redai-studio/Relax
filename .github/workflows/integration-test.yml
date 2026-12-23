@@ -15,22 +15,21 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  bypass:
-    name: Check CI bypass
+  runners:
+    name: Select runners
     permissions:
       contents: read
-      issues: read
-      pull-requests: read
-    uses: ./.github/workflows/check-bypass.yml
-    with:
-      target: integration
+      statuses: read
+    uses: ./.github/workflows/select-runners.yml
 
   integration:
-    needs: bypass
-    # A failed gate must run the tests, never grant an exemption.
-    if: ${{ !cancelled() && (needs.bypass.result != 'success' || needs.bypass.outputs.can-skip != 'true') }}
+    needs: runners
+    if: ${{ !cancelled() }}
     name: ${{ matrix.case }}
-    runs-on: [self-hosted, linux, x64, h20, gpu]
+    runs-on: >-
+      ${{ fromJSON(needs.runners.outputs.use-all-runners == 'true'
+          && '["self-hosted", "linux", "x64", "h20", "gpu"]'
+          || '["self-hosted", "linux", "x64", "h20", "gpu", "external"]') }}
     # Allow 120 minutes for image preparation plus the existing 65-minute test job budget.
     timeout-minutes: 185
     strategy:
@@ -147,7 +146,7 @@ jobs:
         if: always()
         run: |
           if docker inspect "$CI_CONTAINER_NAME" >/dev/null 2>&1; then
-            docker rm --force "$CI_CONTAINER_NAME"
+            flock -w 60 /tmp/relax-ci-container-cleanup.lock docker rm --force "$CI_CONTAINER_NAME"
           fi
 
       - name: Upload test results
@@ -160,11 +159,13 @@ jobs:
           retention-days: 14
 
   npu-integration:
-    needs: bypass
-    # A failed gate must run the tests, never grant an exemption.
-    if: ${{ !cancelled() && (needs.bypass.result != 'success' || needs.bypass.outputs.can-skip != 'true') }}
+    needs: runners
+    if: ${{ !cancelled() }}
     name: Qwen3.5-4B-4xnpu-async
-    runs-on: [self-hosted, linux, ARM64, 910c, npu]
+    runs-on: >-
+      ${{ fromJSON(needs.runners.outputs.use-all-runners == 'true'
+          && '["self-hosted", "linux", "ARM64", "910c", "npu"]'
+          || '["self-hosted", "linux", "ARM64", "910c", "npu", "external"]') }}
     timeout-minutes: 185
     env:
       CI_CONTAINER_NAME: relax-npu-integration-${{ github.run_id }}-${{ github.run_attempt }}
