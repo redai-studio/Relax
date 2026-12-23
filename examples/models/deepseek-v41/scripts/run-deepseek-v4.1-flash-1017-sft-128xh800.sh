@@ -80,8 +80,11 @@ PERF_ARGS=(
     --log-probs-chunk-size 4096
     --moe-token-dispatcher-type flex
     --moe-flex-dispatcher-backend deepep
+    --moe-enable-ultraep
+    --moe-num-redundant-experts-per-rank 2
+    # Reuse the routed BF16 output during full layer recomputation.
+    --v41-reuse-deepep-combine
     --moe-shared-expert-overlap
-    --overlap-dispatch-backward-with-experts-wgrad
     --moe-permute-fusion
     --overlap-grad-reduce
     --overlap-param-gather
@@ -103,8 +106,9 @@ OPTIMIZER_ARGS=(
     --adam-beta2 0.98
     --adam-eps 1e-8
     --clip-grad 1.0
-    --optimizer-cpu-offload
-    --overlap-cpu-optimizer-d2h-h2d
+    --chunked-optimizer-state-offload
+    --optimizer-state-offload-chunk-size-mb 512
+    --optimizer-state-offload-fraction 1.0
     --use-precision-aware-optimizer
 )
 
@@ -151,7 +155,7 @@ env = runtime.setdefault("env_vars", {})
 env.update(OMP_NUM_THREADS="4", MKL_NUM_THREADS="4", OPENBLAS_NUM_THREADS="2")
 # Engram supports mmap (framework default), preload and mlock (script default).
 for key, default in (("RELAX_DSV41_ENGRAM_TABLE_MODE", "mlock"),
-                     ("NCCL_NVLS_ENABLE", "0"), ("RELAX_PROCESSOR_POOL_SIZE", "8"),
+                     ("RELAX_PROCESSOR_POOL_SIZE", "8"),
                      ("MEGATRON_SYNC_SAVE_BOUNDED_STAGING", "1"), ("MEGATRON_SYNC_SAVE_STAGE_BYTES", "0")):
     env[key] = os.environ.get(key, env.get(key, default))
 # Forward both switches to detached Serve actors as well as the training workers.
