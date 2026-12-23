@@ -938,7 +938,7 @@ def launch_static_rects(
 
         for key, cpu_desc in cpu_groups.items():
             elems, cols, it = key
-            total, tpr = cpu_desc.shape[0], check_slots_per_rect(static_meta.device, elems, cols)
+            total, tpr = cpu_desc.shape[0], check_slots_per_rect(static_meta.device, elems)
             for start in range(0, total, max_rows):
                 cnt = min(max_rows, total - start)
                 view = static_meta[:cnt]
@@ -1163,14 +1163,21 @@ class StagingPool:
             and self.device.type == "npu"
             and resolve_hixl_fabric_mem(self.device, hixl_mod=self._hixl_mod)
         ):
-            prev_conf = os.environ.get("PYTORCH_NPU_ALLOC_CONF", "expandable_segments:False")
+            prev_conf = os.environ.get("PYTORCH_NPU_ALLOC_CONF", "").strip()
+            conf_tokens = [tok.strip() for tok in prev_conf.split(",") if tok.strip()]
+            has_exp = any(tok.split(":", 1)[0].strip() == "expandable_segments" for tok in conf_tokens)
+            restore_conf = (
+                prev_conf
+                if has_exp
+                else (f"{prev_conf},expandable_segments:False" if prev_conf else "expandable_segments:False")
+            )
             mem_pool = torch.npu.MemPool()
             torch.npu.memory._set_allocator_settings("expandable_segments:True")
             try:
                 with torch.npu.use_mem_pool(mem_pool):
                     buf = torch.empty(shape, dtype=torch.uint8, device=self.device)
             finally:
-                torch.npu.memory._set_allocator_settings(prev_conf)
+                torch.npu.memory._set_allocator_settings(restore_conf)
             self._vmm_mem_pools.append(mem_pool)
             return buf
         return torch.empty(shape, dtype=torch.uint8, device=self.device)
@@ -1181,9 +1188,7 @@ class StagingPool:
         if self.transport_kind == "nixl" and self.device.type == "cuda":
             self.transport = NixlUcxTransport(self.device, agent_prefix=prefix)
         elif self.transport_kind == "hixl" and (self.device.type == "npu" or self._hixl_mod is not None):
-            self.transport = HixlTransport(
-                self.device, agent_prefix=prefix, hixl_mod=self._hixl_mod, host_ip=self._hixl_host_ip
-            )
+            self.transport = HixlTransport(self.device, hixl_mod=self._hixl_mod, host_ip=self._hixl_host_ip)
 
     def _quarantine_buffers(self) -> tuple[torch.Tensor, ...]:
         return tuple(

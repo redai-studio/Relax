@@ -308,7 +308,9 @@ def _fused_partition_count(module, param) -> int | None:
 def _mla_fused_target(model, name: str) -> tuple[bool, tuple[str, slice] | None]:
     """Layer-level MLA fused input projection adapter (`fused_qkv_a_proj_with_mqa`
     and `wqkv_a`), verified by introspecting the parent attention submodule."""
-    for orig, fused, is_q, flag, attr_a, attr_b_names in (
+    packed = _packed_modules_mapping(model)
+    lang = getattr(model, "language_model", None)
+    for orig, fused, is_q, flag, attr_a, attr_b_names, expected_pair in (
         (
             ".q_a_proj.",
             ".fused_qkv_a_proj_with_mqa.",
@@ -316,6 +318,7 @@ def _mla_fused_target(model, name: str) -> tuple[bool, tuple[str, slice] | None]
             "fuse_qkv_a_proj",
             "q_lora_rank",
             ("kv_lora_rank", "qk_rope_head_dim"),
+            ("q_a_proj", "kv_a_proj_with_mqa"),
         ),
         (
             ".kv_a_proj_with_mqa.",
@@ -324,9 +327,10 @@ def _mla_fused_target(model, name: str) -> tuple[bool, tuple[str, slice] | None]
             "fuse_qkv_a_proj",
             "q_lora_rank",
             ("kv_lora_rank", "qk_rope_head_dim"),
+            ("q_a_proj", "kv_a_proj_with_mqa"),
         ),
-        (".wq_a.", ".wqkv_a.", True, "fuse_wqa_wkv", "q_lora_rank", ("head_dim",)),
-        (".wkv.", ".wqkv_a.", False, "fuse_wqa_wkv", "q_lora_rank", ("head_dim",)),
+        (".wq_a.", ".wqkv_a.", True, "fuse_wqa_wkv", "q_lora_rank", ("head_dim",), ("wq_a", "wkv")),
+        (".wkv.", ".wqkv_a.", False, "fuse_wqa_wkv", "q_lora_rank", ("head_dim",), ("wq_a", "wkv")),
     ):
         if orig not in name:
             continue
@@ -334,15 +338,29 @@ def _mla_fused_target(model, name: str) -> tuple[bool, tuple[str, slice] | None]
         pair = _resolve_module_and_param(model, cand)
         if pair is None:
             return False, None
+        fused_leaf = fused.strip(".")
+        declared_ok = False
+        if packed is not None and fused_leaf in packed:
+            declared = packed[fused_leaf]
+            if declared is _PACKED_CONFLICT or not (
+                isinstance(declared, (list, tuple)) and tuple(declared) == expected_pair
+            ):
+                return True, None
+            declared_ok = True
         apath = cand.rpartition(".")[0].rpartition(".")[0]
         try:
             amod = model.get_submodule(apath) if apath else None
         except AttributeError:
             amod = None
+        fused_flag = (
+            declared_ok
+            or any(getattr(obj, flag, False) for obj in (amod, model, lang) if obj is not None)
+            or (fused_leaf == "fused_qkv_a_proj_with_mqa" and bool(getattr(amod, "has_fused_proj", False)))
+        )
         first_rows = getattr(amod, attr_a, None)
         rest_vals = tuple((attr, getattr(amod, attr, None)) for attr in attr_b_names)
         if (
-            getattr(amod, flag, False)
+            fused_flag
             and type(first_rows) is int
             and first_rows > 0
             and all(type(v) is int and (v >= 0 if attr == "qk_rope_head_dim" else v > 0) for attr, v in rest_vals)

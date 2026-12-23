@@ -671,21 +671,29 @@ class FSDPTurboUpdateWeight:
     def _close_unified_shard_p2p(self, *, retire_engines: bool = False) -> None:
         driver = self._shard_p2p_unified_driver
         launcher = self._shard_p2p_unified_rpc_launcher
-        if driver is not None:
-            try:
-                if retire_engines and self.rollout_engines and launcher is not None:
-                    driver.retire_rollout_engines(
-                        self.rollout_engines,
-                        async_rpc_launcher=launcher,
+        try:
+            if driver is not None:
+                retire = bool(retire_engines and self.rollout_engines and launcher is not None)
+                try:
+                    driver.close(
+                        retire_engines=retire,
+                        rollout_engines=self.rollout_engines if retire else None,
+                        rpc_launcher=launcher,
                         rpc_waiter=lambda refs: ray.get(list(refs)),
                     )
-            finally:
-                driver.close()
-        self._shard_p2p_unified_driver = None
-        self._shard_p2p_unified_source = None
-        self._shard_p2p_unified_rpc_launcher = None
-        self._shard_p2p_unified_has_fallback_experts = True
-        self._shard_p2p_mode_decision = None
+                except Exception as exc:
+                    if not retire:
+                        raise
+                    logger.warning(
+                        "[fsdp_turbo] Unified Shard P2P retire failed during reconnect (proceeding with fresh engines): %s",
+                        exc,
+                    )
+        finally:
+            self._shard_p2p_unified_driver = None
+            self._shard_p2p_unified_source = None
+            self._shard_p2p_unified_rpc_launcher = None
+            self._shard_p2p_unified_has_fallback_experts = True
+            self._shard_p2p_mode_decision = None
 
     # ------------------------------------------------------------------
     # Engine connection
@@ -996,8 +1004,7 @@ class FSDPTurboUpdateWeight:
         if isinstance(queried, tuple) and len(queried) == 2:
             self._engine_server_infos = list(queried[1])
 
-    def _select_shard_p2p_mode(self, *, expert_stream: bool) -> str:
-        del expert_stream
+    def _select_shard_p2p_mode(self) -> str:
         if not getattr(self.args, "use_shard_p2p_weight_sync", False) or not self.rollout_engines:
             return "native"
         if self._shard_p2p_mode_decision is not None:
@@ -1040,14 +1047,26 @@ class FSDPTurboUpdateWeight:
 
         world_group, rank, world_size = get_gloo_group(), dist.get_rank(), dist.get_world_size()
         rpc_waiter = lambda refs: ray.get(list(refs))
-        if self._shard_p2p_unified_driver is not None and getattr(self._shard_p2p_unified_driver, "poisoned", False):
+        existing_driver = self._shard_p2p_unified_driver
+        local_poisoned = int(
+            existing_driver is not None
+            and (
+                getattr(existing_driver, "poisoned", False)
+                or (existing_driver.pool is not None and existing_driver.pool.poisoned)
+            )
+        )
+        if dist.is_initialized():
+            pf = torch.tensor([local_poisoned], dtype=torch.int32, device="cpu")
+            dist.all_reduce(pf, op=dist.ReduceOp.MAX, group=world_group)
+            local_poisoned = int(pf.item())
+        if local_poisoned:
             raise RuntimeError("Unified Shard P2P driver is poisoned; rollout engines must be restarted.")
         if (
-            self._shard_p2p_unified_driver is None
+            existing_driver is None
             or self._shard_p2p_unified_source is None
-            or not getattr(self._shard_p2p_unified_driver, "bound", True)
+            or not getattr(existing_driver, "bound", True)
         ):
-            self._shard_p2p_unified_driver = self._shard_p2p_unified_source = None
+            self._shard_p2p_unified_source = None
             rpc_launcher = _make_shard_p2p_rpc_launcher(self.rollout_engines, self._engine_gpu_counts)
             source = UnifiedFSDPTurboSource(
                 self.model,
@@ -1063,14 +1082,19 @@ class FSDPTurboUpdateWeight:
             )
             bres = source.build(skip_frozen=False)
             slot_bytes = max(1, int(getattr(self.args, "shard_p2p_staging_buffer_size", 128))) * 1024 * 1024
-            driver = ShardP2PDriver(
-                rank=rank,
-                local_rank=device.index if device.index is not None else 0,
-                world_size=world_size,
-                slot_bytes=slot_bytes,
-                gloo_group=world_group,
-                device=device,
-            )
+            if existing_driver is not None and getattr(existing_driver, "slot_bytes", None) == slot_bytes:
+                driver = existing_driver
+            else:
+                if existing_driver is not None:
+                    existing_driver.close()
+                driver = ShardP2PDriver(
+                    rank=rank,
+                    local_rank=device.index if device.index is not None else 0,
+                    world_size=world_size,
+                    slot_bytes=slot_bytes,
+                    gloo_group=world_group,
+                    device=device,
+                )
             self._shard_p2p_unified_driver, self._shard_p2p_unified_rpc_launcher = driver, rpc_launcher
             with _wsync_stage(timings, "unified_bind_s"):
                 try:
@@ -1088,7 +1112,8 @@ class FSDPTurboUpdateWeight:
                         has_cast_specs=bool(bres.cast_specs),
                     )
                 except Exception:
-                    if not driver.poisoned:
+                    if not (driver.poisoned or (driver.pool is not None and driver.pool.poisoned)):
+                        driver.close()
                         self._shard_p2p_unified_driver = self._shard_p2p_unified_rpc_launcher = None
                     raise
             source.bind_direct_schedule(sched)
@@ -1274,7 +1299,7 @@ class FSDPTurboUpdateWeight:
         # after pause/begin would strand them inside an open session.
         expert_stream = self._resolve_expert_sync_mode()
         self.param_filter.begin(("rollout",), get_gloo_group())
-        sp2p_mode = self._select_shard_p2p_mode(expert_stream=expert_stream)
+        sp2p_mode = self._select_shard_p2p_mode()
         rank = dist.get_rank()
         timings: dict[str, float] | None = {} if _WSYNC_TIMING else None
 

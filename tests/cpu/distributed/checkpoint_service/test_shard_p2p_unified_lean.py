@@ -573,9 +573,18 @@ def test_weight_update_mode_skip_and_param_caps(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(wu.dist, "is_initialized", lambda: False)
 
     monkeypatch.setenv("FSDPTURBO_SHARD_P2P_MODE", "auto")
-    assert upd._select_shard_p2p_mode(expert_stream=True) == "unified"
+    assert upd._select_shard_p2p_mode() == "unified"
     upd._shard_p2p_mode_decision, upd._engine_server_infos = None, [{}]
-    assert upd._select_shard_p2p_mode(expert_stream=True) == "native"
+    assert upd._select_shard_p2p_mode() == "native"
+
+    # Regression: _close_unified_shard_p2p(retire_engines=True) delegates to driver.close() and resets state
+    close_calls: list[dict[str, Any]] = []
+    upd._shard_p2p_unified_driver = SimpleNamespace(close=lambda **kw: close_calls.append(kw))
+    upd._shard_p2p_unified_source = object()
+    upd._shard_p2p_unified_rpc_launcher = lambda _e, _c: None
+    upd._close_unified_shard_p2p(retire_engines=True)
+    assert len(close_calls) == 1 and close_calls[0]["retire_engines"] is True
+    assert upd._shard_p2p_unified_driver is None and upd._shard_p2p_unified_source is None
 
     p_w = torch.arange(12, dtype=torch.bfloat16).view(4, 3)
     step = sc.ReplicaCollectiveStep(0, 0, 24, (sc.RectOp("coll_buf", "w", 0, 0, 4, 6, 6, 6, 2),))
@@ -623,7 +632,6 @@ def test_layer_level_kda_gdn_mla_adapters() -> None:
     )
     l1 = _mod(
         self_attn=_mod(
-            fuse_qkv_a_proj=True,
             q_lora_rank=8,
             kv_lora_rank=8,
             qk_rope_head_dim=0,
@@ -634,6 +642,7 @@ def test_layer_level_kda_gdn_mla_adapters() -> None:
     l2 = _mod(linear_attn=_mod(in_proj_qkvz=_lin(16, 8, n_parts=4), in_proj_ba=_lin(8, 8, n_parts=2)))
     m = _mod(
         model_cls,
+        fuse_qkv_a_proj=True,
         model=_mod(layers=torch.nn.ModuleList([l0, l1, l2])),
         visual=_mod(blocks=torch.nn.ModuleList([_mod(attn=_mod(proj=_lin()))]), merger=_mod(proj=_lin())),
     )

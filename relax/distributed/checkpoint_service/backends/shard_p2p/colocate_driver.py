@@ -480,6 +480,33 @@ def _resolve_replica_collective(
     return num_replicas >= 2 and can_parallel_bind and rollout_collective_supported
 
 
+def _resolve_collective_store_host_ip(override: str | None = None) -> str:
+    """Resolve TCPStore master IP supporting IPv4, IPv6, SLIME_HOST_IP, and Ray."""
+    if override and override.strip():
+        return override.strip()
+    slime_ip = str(getattr(Envs, "SLIME_HOST_IP", "") or "").strip()
+    if slime_ip:
+        return slime_ip
+    try:
+        import ray
+
+        if ray.is_initialized():
+            ray_ip = str(ray._private.services.get_node_ip_address() or "").strip()
+            if ray_ip:
+                return ray_ip
+    except Exception:
+        pass
+    try:
+        from relax.utils.http_utils import get_host_info
+
+        _, host_ip = get_host_info()
+        if host_ip and str(host_ip).strip():
+            return str(host_ip).strip()
+    except Exception:
+        pass
+    return _resolve_hixl_host_ip()
+
+
 def _create_collective_tcp_store(host_ip: str, *, timeout_s: float = 300.0) -> tuple[Any, int]:
     td = timedelta(seconds=max(30.0, float(timeout_s)))
     try:
@@ -1181,7 +1208,7 @@ class ShardP2PDriver:
                 replica_coll_by_dst: dict[str, dict[str, Any]] = {}
                 expected_coll_receipts: dict[int, tuple[str, int, str]] = {}
                 if replica_collective_groups:
-                    cmip = _resolve_hixl_host_ip(self._hixl_host_ip)
+                    cmip = _resolve_collective_store_host_ip(self._hixl_host_ip)
                     new_collective_store, cmport = _create_collective_tcp_store(cmip, timeout_s=180.0)
                     ctag = uuid.uuid4().hex[:12]
                     for cg in replica_collective_groups:

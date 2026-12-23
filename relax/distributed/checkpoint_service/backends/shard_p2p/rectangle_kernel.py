@@ -12,9 +12,8 @@ NPU_NUM_PROGRAMS = 48
 _ELEMENT_TYPES = {1: tl.uint8, 2: tl.uint16, 4: tl.uint32, 8: tl.uint64}
 
 
-def check_slots_per_rect(device, elements: int, columns: int) -> int:
+def check_slots_per_rect(device, elements: int) -> int:
     """Number of per-rectangle `int32` check sentinels required by `launch(..., checks=...)`."""
-    del columns
     return 1 if getattr(device, "type", None) == "npu" else (elements + BLOCK_SIZE - 1) // BLOCK_SIZE
 
 

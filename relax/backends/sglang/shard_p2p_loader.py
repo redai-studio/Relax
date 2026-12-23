@@ -908,6 +908,22 @@ def _handle_prepare_rx_and_relay(model: torch.nn.Module, cmd: Mapping[str, Any])
     }
 
 
+def _sync_collective_peer_status(
+    coll_store: Any, key_prefix: str, group_rank: int, world_size: int, local_err: str | None
+) -> str | None:
+    """Exchange per-member readiness/errors via the shared collective TCPStore
+    before entering a blocking HCCL/NCCL collective."""
+    if coll_store is None or world_size <= 1:
+        return local_err
+    coll_store.set(f"{key_prefix}:{group_rank}", "ok" if local_err is None else f"err:{local_err[:240]}")
+    peer_err: str | None = None
+    for peer_rank in range(world_size):
+        raw = coll_store.get(f"{key_prefix}:{peer_rank}").decode("utf-8", errors="replace")
+        if raw.startswith("err:") and peer_err is None:
+            peer_err = f"replica collective peer rank={peer_rank} failed: {raw[4:]}"
+    return local_err or peer_err
+
+
 def _handle_bind_schedule(model: torch.nn.Module, cmd: Mapping[str, Any], tp_rank: int) -> dict[str, Any]:
     state: _ShardP2PReceiverState = model._relax_shard_p2p_state
     if state.pool.poisoned or state.collective_poisoned:
@@ -993,16 +1009,22 @@ def _handle_bind_schedule(model: torch.nn.Module, cmd: Mapping[str, Any], tp_ran
     state.allgather_params = tuple(cmd.get("allgather_params", ()))
     live_params = {n: p.detach() for n, p in model.named_parameters(remove_duplicate=False)}
     state.slot_param_caps = {}
-    if state.slots:
-        validate_slot_rects_against_params(
-            state.slots,
-            state.rollout_rank,
-            live_params,
-            expected_device=state.pool.device,
-            param_caps_out=state.slot_param_caps,
-        )
-
     coll_cfg = (cmd.get("replica_collective_by_dst") or {}).get(my_key)
+    prep_err: str | None = None
+    try:
+        if state.slots:
+            validate_slot_rects_against_params(
+                state.slots,
+                state.rollout_rank,
+                live_params,
+                expected_device=state.pool.device,
+                param_caps_out=state.slot_param_caps,
+            )
+    except Exception as exc:
+        if not coll_cfg:
+            raise
+        prep_err = str(exc) or type(exc).__name__
+
     if coll_cfg:
         mip = str(coll_cfg["master_ip"])
         mport = int(coll_cfg["master_port"])
@@ -1010,26 +1032,33 @@ def _handle_bind_schedule(model: torch.nn.Module, cmd: Mapping[str, Any], tp_ran
         grank = int(coll_cfg["group_rank"])
         wsize = int(coll_cfg["world_size"])
         bbytes = int(coll_cfg["bucket_bytes"])
-        coll_steps = decode_collective_steps_binary(
-            str(coll_cfg.get("steps_bin", "")),
-            param_table,
-            bucket_bytes=bbytes,
-            world_size=wsize,
-            require_non_empty=True,
-        )
         device = state.pool.device
+        coll_steps: tuple[Any, ...] = ()
         param_caps: dict[str, ParamCap] = {}
-        validate_collective_rects_against_params(
-            coll_steps,
-            live_params,
-            bucket_bytes=bbytes,
-            expected_device=device,
-            param_caps_out=param_caps,
-        )
-        pack_rects = tuple(
-            _invert_collective_rects(s.unpack_rects) if s.owner_group_rank == grank else () for s in coll_steps
-        )
-        coll_digest = collective_steps_digest(gname, grank, wsize, bbytes, coll_steps)
+        pack_rects: tuple[Any, ...] = ()
+        coll_digest = ""
+        if prep_err is None:
+            try:
+                coll_steps = decode_collective_steps_binary(
+                    str(coll_cfg.get("steps_bin", "")),
+                    param_table,
+                    bucket_bytes=bbytes,
+                    world_size=wsize,
+                    require_non_empty=True,
+                )
+                validate_collective_rects_against_params(
+                    coll_steps,
+                    live_params,
+                    bucket_bytes=bbytes,
+                    expected_device=device,
+                    param_caps_out=param_caps,
+                )
+                pack_rects = tuple(
+                    _invert_collective_rects(s.unpack_rects) if s.owner_group_rank == grank else () for s in coll_steps
+                )
+                coll_digest = collective_steps_digest(gname, grank, wsize, bbytes, coll_steps)
+            except Exception as exc:
+                prep_err = str(exc) or type(exc).__name__
         coll_backend = "hccl" if device.type == "npu" else ("nccl" if device.type == "cuda" else "gloo")
         coll_pg, buf0, buf1 = None, None, None
         coll_streams: tuple[Any, Any] | None = None
@@ -1038,6 +1067,9 @@ def _handle_bind_schedule(model: torch.nn.Module, cmd: Mapping[str, Any], tp_ran
             coll_store = dist.TCPStore(
                 host_name=mip, port=mport, is_master=False, wait_for_workers=False, timeout=timedelta(seconds=120)
             )
+            gate_err = _sync_collective_peer_status(coll_store, f"{gname}:bind", grank, wsize, prep_err)
+            if gate_err is not None:
+                raise RuntimeError(gate_err)
             with _tms_disable_ctx():
                 if _is_accel_device(device):
                     dev_mod = _accel_module(device)
@@ -1132,84 +1164,104 @@ def _run_native_post_load_refresh(model: torch.nn.Module) -> None:
 
 def _handle_execute_sync(model: torch.nn.Module, cmd: Mapping[str, Any]) -> dict[str, Any]:
     state: _ShardP2PReceiverState = model._relax_shard_p2p_state
-    if state.pool.poisoned or state.collective_poisoned:
-        raise RuntimeError(f"Rollout rank={state.rollout_rank} StagingPool is poisoned; worker restart required")
-    if state.eplb_dynamic or state.bound_eplb_fingerprint:
-        live_eplb_fp = expert_location_fingerprint()
-        if not state.bound_eplb_fingerprint or not live_eplb_fp or live_eplb_fp != state.bound_eplb_fingerprint:
-            raise RuntimeError(
-                f"EPLB expert layout changed or unavailable after bind_schedule "
-                f"(bound={state.bound_eplb_fingerprint[:12]}, live={live_eplb_fp[:12]}); rebind required"
-            )
     version = int(cmd["version"])
     timeout_s = float(cmd.get("timeout_s", 120.0))
     verify = bool(cmd.get("verify", False))
     t_recv0 = time.monotonic()
     recv_profile: dict[str, Any] = {}
-    live_params = {name: p.detach() for name, p in model.named_parameters(remove_duplicate=False)}
-    if state.slot_param_caps:
-        validate_param_caps(state.slot_param_caps, live_params, expected_device=state.pool.device)
+    has_coll = bool(state.coll is not None and state.coll.steps and state.coll.pg is not None)
+    live_params: dict[str, torch.Tensor] = {}
     coll_param_ptrs: dict[str, int] | None = None
     coll_buf_ptrs: list[int] | None = None
-    if state.coll is not None and state.coll.steps and state.coll.param_caps:
-        coll_param_ptrs, coll_buf_ptrs = validate_collective_param_caps(
-            state.coll.param_caps,
-            live_params,
-            bucket_bytes=state.coll.bucket_bytes,
-            coll_bufs=state.coll.bufs,
-            expected_device=state.pool.device,
+    stage1_err: str | None = None
+    try:
+        if state.pool.poisoned or state.collective_poisoned:
+            raise RuntimeError(f"Rollout rank={state.rollout_rank} StagingPool is poisoned; worker restart required")
+        if state.eplb_dynamic or state.bound_eplb_fingerprint:
+            live_eplb_fp = expert_location_fingerprint()
+            if not state.bound_eplb_fingerprint or not live_eplb_fp or live_eplb_fp != state.bound_eplb_fingerprint:
+                raise RuntimeError(
+                    f"EPLB expert layout changed or unavailable after bind_schedule "
+                    f"(bound={state.bound_eplb_fingerprint[:12]}, live={live_eplb_fp[:12]}); rebind required"
+                )
+        live_params = {name: p.detach() for name, p in model.named_parameters(remove_duplicate=False)}
+        if state.slot_param_caps:
+            validate_param_caps(state.slot_param_caps, live_params, expected_device=state.pool.device)
+        if state.coll is not None and state.coll.steps and state.coll.param_caps:
+            coll_param_ptrs, coll_buf_ptrs = validate_collective_param_caps(
+                state.coll.param_caps,
+                live_params,
+                bucket_bytes=state.coll.bucket_bytes,
+                coll_bufs=state.coll.bufs,
+                expected_device=state.pool.device,
+            )
+        if state.slots:
+            local_channels = state.local_channels
+            relay_out = state.relay_out_channels
+            relay_in = state.relay_in_channels
+
+            def poll_local_signals() -> list[tuple[int, int, int]]:
+                return [(src_r, ver, sid) for src_r, ch in local_channels.items() for ver, sid in ch.poll_ready()]
+
+            def send_local_ack(src_r: int, _dst_r: int, ver: int, slot_id: int) -> None:
+                local_channels[src_r].signal_ack(ver, slot_id)
+
+            def send_relay_signal(src_r: int, ver: int, slot_id: int, followers: Sequence[int]) -> None:
+                for follower_r in followers:
+                    relay_out[follower_r].signal_ready(src_r, ver, slot_id)
+
+            def poll_relay_acks() -> list[tuple[int, int, int, int]]:
+                return [
+                    (src_r, follower_r, ver, sid)
+                    for follower_r, ch in relay_out.items()
+                    for src_r, ver, sid in ch.poll_ack()
+                ]
+
+            def poll_relay_in_signals() -> list[tuple[int, int, int, int]]:
+                return [
+                    (src_r, relay_r, ver, sid)
+                    for relay_r, ch in relay_in.items()
+                    for src_r, ver, sid in ch.poll_ready()
+                ]
+
+            def send_relay_in_ack(src_r: int, relay_r: int, ver: int, slot_id: int) -> None:
+                relay_in[relay_r].signal_ack(src_r, ver, slot_id)
+
+            run_receiver_slots_gpu(
+                state.pool,
+                state.slots,
+                state.rollout_rank,
+                live_params,
+                version=version,
+                local_signal_poll=poll_local_signals if local_channels else None,
+                local_ack_send=send_local_ack if local_channels else None,
+                relay_signal_send=send_relay_signal if relay_out else None,
+                relay_ack_poll=poll_relay_acks if relay_out else None,
+                relay_in_signal_poll=poll_relay_in_signals if relay_in else None,
+                relay_in_ack_send=send_relay_in_ack if relay_in else None,
+                scatter_backend=state.scatter_backend,
+                timeout_s=timeout_s,
+                verify=verify,
+                profile_out=recv_profile,
+                scatter_stream=state.scatter_stream,
+                referenced_dst_keys=state.slot_dst_keys or None,
+            )
+    except Exception as exc:
+        if not has_coll:
+            raise
+        stage1_err = str(exc) or type(exc).__name__
+
+    if has_coll:
+        assert state.coll is not None and state.coll.pg is not None
+        gate_err = _sync_collective_peer_status(
+            state.coll.store,
+            f"{state.coll.group_name}:v{version}",
+            state.coll.group_rank,
+            state.coll.world_size,
+            stage1_err,
         )
-    if state.slots:
-        local_channels = state.local_channels
-        relay_out = state.relay_out_channels
-        relay_in = state.relay_in_channels
-
-        def poll_local_signals() -> list[tuple[int, int, int]]:
-            return [(src_r, ver, sid) for src_r, ch in local_channels.items() for ver, sid in ch.poll_ready()]
-
-        def send_local_ack(src_r: int, _dst_r: int, ver: int, slot_id: int) -> None:
-            local_channels[src_r].signal_ack(ver, slot_id)
-
-        def send_relay_signal(src_r: int, ver: int, slot_id: int, followers: Sequence[int]) -> None:
-            for follower_r in followers:
-                relay_out[follower_r].signal_ready(src_r, ver, slot_id)
-
-        def poll_relay_acks() -> list[tuple[int, int, int, int]]:
-            return [
-                (src_r, follower_r, ver, sid)
-                for follower_r, ch in relay_out.items()
-                for src_r, ver, sid in ch.poll_ack()
-            ]
-
-        def poll_relay_in_signals() -> list[tuple[int, int, int, int]]:
-            return [
-                (src_r, relay_r, ver, sid) for relay_r, ch in relay_in.items() for src_r, ver, sid in ch.poll_ready()
-            ]
-
-        def send_relay_in_ack(src_r: int, relay_r: int, ver: int, slot_id: int) -> None:
-            relay_in[relay_r].signal_ack(src_r, ver, slot_id)
-
-        run_receiver_slots_gpu(
-            state.pool,
-            state.slots,
-            state.rollout_rank,
-            live_params,
-            version=version,
-            local_signal_poll=poll_local_signals if local_channels else None,
-            local_ack_send=send_local_ack if local_channels else None,
-            relay_signal_send=send_relay_signal if relay_out else None,
-            relay_ack_poll=poll_relay_acks if relay_out else None,
-            relay_in_signal_poll=poll_relay_in_signals if relay_in else None,
-            relay_in_ack_send=send_relay_in_ack if relay_in else None,
-            scatter_backend=state.scatter_backend,
-            timeout_s=timeout_s,
-            verify=verify,
-            profile_out=recv_profile,
-            scatter_stream=state.scatter_stream,
-            referenced_dst_keys=state.slot_dst_keys or None,
-        )
-
-    if state.coll is not None and state.coll.steps and state.coll.pg is not None:
+        if gate_err is not None:
+            raise RuntimeError(gate_err)
         try:
             run_replica_collective_gpu(
                 state.pool,
@@ -1369,12 +1421,17 @@ def control(model: torch.nn.Module, weights: Sequence[tuple[str, torch.Tensor]])
         elif op == "retire":
             state = getattr(model, "_relax_shard_p2p_state", None)
             if state is not None:
+                was_poisoned = bool(state.pool.poisoned or state.collective_poisoned)
                 state.close_replica_collective(raise_on_error=True)
                 for ch_map in (state.local_channels, state.relay_out_channels, state.relay_in_channels):
                     for ch in ch_map.values():
                         ch.close()
                     ch_map.clear()
                 state.pool.close()
+                if was_poisoned or state.pool.poisoned or state.collective_poisoned:
+                    raise RuntimeError(
+                        f"Rollout rank={state.rollout_rank} Shard P2P state is poisoned after close; worker restart required"
+                    )
                 model.__dict__.pop("_relax_shard_p2p_state", None)
             reply = {"rollout_rank": local_rank, "retired": True}
         else:

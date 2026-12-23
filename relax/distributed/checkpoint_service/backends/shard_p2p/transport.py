@@ -263,7 +263,10 @@ class NixlUcxTransport(_BaseTransport):
     def close(self, *, quarantine_buffers: Sequence[torch.Tensor] = ()) -> None:
         if self._unreleased_handles:
             self._poisoned = True
-        if self._poisoned or not all(self.disconnect_peer(r) for r in list(self._peer_names)):
+        disconnect_ok = all(self.disconnect_peer(r) for r in list(self._peer_names))
+        if not disconnect_ok:
+            self._poisoned = True
+        if self._poisoned:
             if quarantine_buffers:
                 _QUARANTINED_RESOURCES.append((self, tuple(quarantine_buffers)))
             return
@@ -303,7 +306,11 @@ def _resolve_hixl_host_ip(override: str | None = None) -> str:
 
 
 def _pick_free_tcp_port(host_ip: str) -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+    try:
+        family = socket.AF_INET6 if ipaddress.ip_address(host_ip).version == 6 else socket.AF_INET
+    except ValueError:
+        family = socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as s:
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         s.bind((host_ip, 0))
         return int(s.getsockname()[1])
@@ -327,12 +334,10 @@ class HixlTransport(_BaseTransport):
         self,
         device: torch.device,
         *,
-        agent_prefix: str = "sp2p",
         hixl_mod: Any | None = None,
         host_ip: str | None = None,
         use_fabric_mem: bool | None = None,
     ) -> None:
-        del agent_prefix
         super().__init__(device)
         if hixl_mod is None:
             import hixl as hixl_mod
