@@ -214,7 +214,7 @@ index a0bfdee..d300241 100644
          if self.debug_mode:
              assert len(torch.unique(out_indices)) == len(out_indices)
 diff --git a/python/sglang/srt/hardware_backend/npu/attention/ascend_backend.py b/python/sglang/srt/hardware_backend/npu/attention/ascend_backend.py
-index 74545f7..8ff5cdf 100644
+index 74545f7..20618a7 100644
 --- a/python/sglang/srt/hardware_backend/npu/attention/ascend_backend.py
 +++ b/python/sglang/srt/hardware_backend/npu/attention/ascend_backend.py
 @@ -1,6 +1,6 @@
@@ -285,9 +285,9 @@ index 74545f7..8ff5cdf 100644
 +                        num_query_heads=8, num_key_value_heads=1,
 +                        input_layout="BSND", block_size=self.page_size,
 +                        block_table=block_tables[:1], actual_seq_qlen=[lengths[0]],
-+                        actual_seq_kvlen=self.forward_metadata.get_genrm_kv_lens(forward_batch.seq_lens),
++                        actual_seq_kvlen=self.forward_metadata.get_genrm_kv_lens(forward_batch.seq_lens)[:1],
 +                        atten_mask=self.fia_mask.unsqueeze(0), sparse_mode=4,
-+                        softmax_scale=0.125, pre_tokens=126, next_tokens=0,
++                        softmax_scale=0.125, pre_tokens=layer.sliding_window_size, next_tokens=0,
 +                        learnable_sink=sinks,
 +                    )
 +                    if not getattr(self, "_long_sliding_fia_observed", False):
@@ -543,10 +543,10 @@ index bcb3d6c..b0b305d 100644
          self, spec_info: SpecInput, cuda_graph_bs: Optional[int]
 diff --git a/python/sglang/srt/hardware_backend/npu/attention/genrm_decode_split.py b/python/sglang/srt/hardware_backend/npu/attention/genrm_decode_split.py
 new file mode 100644
-index 0000000..66347e2
+index 0000000..f76a5f2
 --- /dev/null
 +++ b/python/sglang/srt/hardware_backend/npu/attention/genrm_decode_split.py
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,78 @@
 +"""Four-way paged BF16 decode for GenRM attention with learned sinks."""
 +import torch
 +import triton
@@ -555,7 +555,7 @@ index 0000000..66347e2
 +
 +@triton.jit
 +def _partials(q, keys, values, sinks, table, lengths, maxima, weights, numerators,
-+              stride_table: tl.constexpr, scale: tl.constexpr, heads: tl.constexpr,
++              stride_table: tl.constexpr, table_width: tl.constexpr, scale: tl.constexpr, heads: tl.constexpr,
 +              dim: tl.constexpr, page: tl.constexpr, splits: tl.constexpr):
 +    seq = tl.program_id(0)
 +    part = tl.program_id(1)
@@ -563,7 +563,7 @@ index 0000000..66347e2
 +    cols = tl.arange(0, dim)
 +    offsets = tl.arange(0, page)
 +    length = tl.load(lengths + seq)
-+    pages = tl.minimum(tl.cdiv(length, page), stride_table)
++    pages = tl.minimum(tl.cdiv(length, page), table_width)
 +    span = tl.cdiv(pages, splits)
 +    hi = tl.minimum((part + 1) * span, pages)
 +    sink = tl.load(sinks + rows).to(tl.float32)
@@ -572,7 +572,7 @@ index 0000000..66347e2
 +    acc = tl.full((heads, dim), 0., tl.float32)
 +    q_tile = tl.load(q + (seq * heads + rows[:, None]) * dim + cols[None, :]).to(tl.float32)
 +    for p in range(part * span, hi):
-+        physical = tl.load(table + seq * stride_table + p)
++        physical = tl.load(table + seq.to(tl.int64) * stride_table + p).to(tl.int64)
 +        live = p * page + offsets < length
 +        kv = (physical * page + offsets[:, None]) * dim + cols[None, :]
 +        k = tl.load(keys + kv, mask=live[:, None], other=0.).to(tl.float32)
@@ -608,6 +608,8 @@ index 0000000..66347e2
 +
 +
 +def decode(q, k, v, sinks, table, lens):
++    if table.ndim != 2 or table.stride(1) != 1:
++        raise ValueError("Expected a 2D block table with contiguous columns")
 +    batch = q.size(0)
 +    page = k.size(1)
 +    assert q.dtype == torch.bfloat16 and k.shape[2:] == (1, 64) and q.size(1) == 512
@@ -619,22 +621,25 @@ index 0000000..66347e2
 +    out = torch.empty_like(q)
 +    _partials[(batch, splits)](
 +        q, k, v, sinks, table, lens, peaks, mass, nums,
-+        table.stride(0), dim**-0.5, heads, dim, page, splits,
++        table.stride(0), table.size(1), dim**-0.5, heads, dim, page, splits,
 +    )
 +    _combine[(batch * heads,)](sinks, peaks, mass, nums, out, dim, heads, splits)
 +    return out
 diff --git a/python/sglang/srt/hardware_backend/npu/attention/genrm_tile_prefill.py b/python/sglang/srt/hardware_backend/npu/attention/genrm_tile_prefill.py
 new file mode 100644
-index 0000000..ff730be
+index 0000000..699454f
 --- /dev/null
 +++ b/python/sglang/srt/hardware_backend/npu/attention/genrm_tile_prefill.py
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,169 @@
 +import logging
 +import torch
 +import triton
 +import triton.language as tl
 +
-+@triton.jit(do_not_specialize=["table_width"], do_not_specialize_on_alignment=["table_width"])
++@triton.jit(
++    do_not_specialize=["table_width", "table_stride"],
++    do_not_specialize_on_alignment=["table_width", "table_stride"],
++)
 +def attention_sinks_prefill_kernel(
 +    query,
 +    k_cache,
@@ -651,6 +656,7 @@ index 0000000..ff730be
 +    D: tl.constexpr,
 +    PAGE_SIZE: tl.constexpr,
 +    table_width,
++    table_stride,
 +):
 +    i_b, i_qh = tl.program_id(0), tl.program_id(1)
 +    i_kvh = i_qh // (q_head_num // k_head_num)
@@ -665,23 +671,24 @@ index 0000000..ff730be
 +
 +    i_s = q_start_offset + tl.program_id(2) * Br
 +    if i_s < q_end_offset:
-+        kv_seq_len = tl.load(kv_seq_lens + i_b) + i_s - q_end_offset + 1
-+
-+        page_num = tl.cdiv(kv_seq_len + Br, PAGE_SIZE)
-+        page_num = min(page_num, table_width)
++        total_kv_len = tl.load(kv_seq_lens + i_b)
++        kv_seq_len = total_kv_len + i_s - q_end_offset + 1
++        # The final query tile may have fewer than Br rows.
++        kv_end = tl.minimum(kv_seq_len + Br - 1, total_kv_len)
++        page_num = tl.minimum(tl.cdiv(kv_end, PAGE_SIZE), table_width)
 +
 +        kv_seq_len_block = kv_seq_len + tl.arange(0, Br)
++
++        start_kv_len = 0
 +        start_kv_len_block = tl.zeros([Br], dtype=tl.int32)
-+
-+        start_page_num = 0
 +        if sliding_window_size != -1:
-+            start_kv_len = max((kv_seq_len - sliding_window_size).to(tl.int32), 0)
-+            start_page_num = start_kv_len // PAGE_SIZE
-+            start_kv_len_block = max(
-+                (kv_seq_len_block - sliding_window_size).to(tl.int32), 0
-+            )
++            # SGLang passes the number of prior tokens, excluding the query.
++            width = sliding_window_size + 1
++            start_kv_len = tl.maximum((kv_seq_len - width).to(tl.int32), 0)
++            start_kv_len_block = tl.maximum((kv_seq_len_block - width).to(tl.int32), 0)
++        start_page_num = start_kv_len // PAGE_SIZE
 +
-+        cur_page_start = i_b * table_width
++        cur_page_start = i_b.to(tl.int64) * table_stride
 +        offset_page = tl.arange(0, PAGE_SIZE)
 +        offset_d = tl.arange(0, D)
 +
@@ -698,7 +705,7 @@ index 0000000..ff730be
 +        ).to(tl.float32)
 +
 +        for page_idx in range(start_page_num, page_num):
-+            block_idx = tl.load(block_tables + cur_page_start + page_idx)
++            block_idx = tl.load(block_tables + cur_page_start + page_idx).to(tl.int64)
 +            cur_offset_page = page_idx * PAGE_SIZE + offset_page
 +            mask_page = (cur_offset_page[None, :] < kv_seq_len_block[:, None]) & (
 +                cur_offset_page[None, :] >= start_kv_len_block[:, None]
@@ -710,8 +717,10 @@ index 0000000..ff730be
 +                + i_kvh * D
 +                + offset_d[None, :]
 +            )
-+            k = tl.load(k_cache + offset_k).to(tl.float32)
-+            v = tl.load(v_cache + offset_k).to(tl.float32)
++            # Even zero attention weights propagate NaNs from unused values.
++            live = (cur_offset_page >= start_kv_len) & (cur_offset_page < kv_end)
++            k = tl.load(k_cache + offset_k, mask=live[:, None], other=0.).to(tl.float32)
++            v = tl.load(v_cache + offset_k, mask=live[:, None], other=0.).to(tl.float32)
 +
 +            k = tl.trans(k, (1, 0))
 +            qk = tl.dot(q, k)
@@ -755,6 +764,8 @@ index 0000000..ff730be
 +    if not getattr(attention_sinks_prefill, "_announced", False):
 +        logging.getLogger(__name__).info("GenRM tile-parallel BF16 prefill active")
 +        attention_sinks_prefill._announced = True
++    if block_tables.ndim != 2 or block_tables.stride(1) != 1:
++        raise ValueError("Expected a 2D block table with contiguous columns")
 +    S = query.shape[0]
 +    D = query.shape[-1] // q_head_num
 +    PAGE_SIZE = k_cache.shape[1]
@@ -768,7 +779,7 @@ index 0000000..ff730be
 +    cum_seq_lens = torch.cumsum(seq_lens, dim=0)
 +    B = seq_lens.shape[0]
 +
-+    grid = [B, q_head_num, triton.cdiv(max_query_length, 16)]
++    grid = (B, q_head_num, triton.cdiv(max_query_length, 16))
 +    attention_sinks_prefill_kernel[grid](
 +        query,
 +        k_cache,
@@ -784,6 +795,7 @@ index 0000000..ff730be
 +        k_head_num,
 +        D,
 +        PAGE_SIZE,
++        block_tables.size(1),
 +        block_tables.stride(0),
 +    )
 +
@@ -1078,10 +1090,10 @@ index 7743d2d..9eb0a9f 100644
              raise ValueError("group_list_type must be cumulative (0) or counts (1)")
 diff --git a/python/sglang/srt/hardware_backend/npu/moe/clipped_swiglu.py b/python/sglang/srt/hardware_backend/npu/moe/clipped_swiglu.py
 new file mode 100644
-index 0000000..1692318
+index 0000000..aca4531
 --- /dev/null
 +++ b/python/sglang/srt/hardware_backend/npu/moe/clipped_swiglu.py
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,84 @@
 +"""A3 clipped SwiGLU with FP32 dynamic INT8 quantization and expert padding masks."""
 +
 +import torch
@@ -1116,8 +1128,9 @@ index 0000000..1692318
 +            valid = row % ROWS_PER_EXPERT < take
 +        else:
 +            valid = row < valid_n
++        row_offset = row.to(tl.int64) * WIDTH
 +        if valid:
-+            off = row * (WIDTH * 2) + cols
++            off = row_offset * 2 + cols
 +            g = tl.load(X + off).to(tl.float32)
 +            u = tl.load(X + off + WIDTH).to(tl.float32)
 +            g = tl.minimum(g, LIMIT)
@@ -1126,10 +1139,10 @@ index 0000000..1692318
 +            scale = tl.maximum(tl.max(tl.abs(v), 0) / 127.0, 1e-30)
 +            y = tl.floor(v / scale + 0.5)
 +            y = tl.maximum(tl.minimum(y, 127.0), -128.0)
-+            tl.store(Q + row * WIDTH + cols, y.to(tl.int8))
++            tl.store(Q + row_offset + cols, y.to(tl.int8))
 +            tl.store(S + row, scale)
 +        else:
-+            tl.store(Q + row * WIDTH + cols, tl.full((WIDTH,), 0, tl.int8))
++            tl.store(Q + row_offset + cols, tl.full((WIDTH,), 0, tl.int8))
 +            tl.store(S + row, 1e-30)
 +
 +
