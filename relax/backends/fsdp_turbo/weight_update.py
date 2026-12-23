@@ -149,7 +149,7 @@ def _wait_engine_memory_settle(timeout_s: float, poll_s: float = 0.5) -> float:
 
 
 def _strip_turbo_param_prefix(name: str) -> str:
-    return name[len(_TURBO_PARAM_PREFIX) :] if name.startswith(_TURBO_PARAM_PREFIX) else name
+    return name.removeprefix(_TURBO_PARAM_PREFIX)
 
 
 def _is_fused_expert_param(name: str) -> bool:

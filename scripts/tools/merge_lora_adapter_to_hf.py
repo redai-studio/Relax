@@ -195,7 +195,7 @@ def _strip_suffix(key: str, suffixes) -> str:
     for suffix in suffixes:
         if key.endswith(suffix):
             prefix = key[: -len(suffix)]
-            return prefix[len(_PEFT_KEY_PREFIX) :] if prefix.startswith(_PEFT_KEY_PREFIX) else prefix
+            return prefix.removeprefix(_PEFT_KEY_PREFIX)
     return ""
 
 
