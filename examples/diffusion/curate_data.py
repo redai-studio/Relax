@@ -131,8 +131,7 @@ def _read_jsonl(path: str) -> Iterable[Dict[str, Any]]:
 def _write_jsonl(records: List[Dict[str, Any]], path: str) -> None:
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
-        for rec in records:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        f.writelines(json.dumps(rec, ensure_ascii=False) + "\n" for rec in records)
 
 
 def main() -> None:
