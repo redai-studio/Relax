@@ -1166,7 +1166,7 @@ def _sync_loaded_mxfp8_params(optimizer: MegatronOptimizer) -> None:
 
 def _restore_micro_batch_output_order(values: list, micro_batch_indices: list[list[int]]) -> list:
     """Restore per-sample outputs from packed micro-batch order."""
-    origin_indices = sum(micro_batch_indices, [])
+    origin_indices = [idx for indices in micro_batch_indices for idx in indices]
     if len(values) != len(origin_indices):
         return values
     if sorted(origin_indices) != list(range(len(origin_indices))):

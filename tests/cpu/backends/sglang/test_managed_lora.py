@@ -80,7 +80,7 @@ def runtime(monkeypatch):
             pybase64=base64,
             pickle=pickle,
             binascii=binascii,
-            SerializedTensorPayload=typing.Union[str, bytes, bytearray, memoryview],
+            SerializedTensorPayload=str | bytes | bytearray | memoryview,
         )
         definitions(
             "srt/utils/common.py",
