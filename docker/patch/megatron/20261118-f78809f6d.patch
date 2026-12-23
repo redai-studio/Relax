@@ -7580,10 +7580,10 @@ index 0000000..5277b11
 +    return out
 diff --git a/megatron/core/transformer/experimental_attention_variant/qsa_id_sparse.py b/megatron/core/transformer/experimental_attention_variant/qsa_id_sparse.py
 new file mode 100644
-index 0000000..e76e706
+index 0000000..f053f74
 --- /dev/null
 +++ b/megatron/core/transformer/experimental_attention_variant/qsa_id_sparse.py
-@@ -0,0 +1,277 @@
+@@ -0,0 +1,289 @@
 +# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +
 +"""Experimental selected-ID QSA GQA kernel; opt-in QSA backend in an isolated prototype.
@@ -7702,6 +7702,8 @@ index 0000000..e76e706
 +    DQ,
 +    DK,
 +    DV,
++    Dest,
++    start,
 +    seq_len: tl.constexpr,
 +    hq: tl.constexpr,
 +    hk: tl.constexpr,
@@ -7711,7 +7713,7 @@ index 0000000..e76e706
 +    scale: tl.constexpr,
 +    block_n: tl.constexpr,
 +):
-+    row = tl.program_id(0)
++    row = start + tl.program_id(0)
 +    h = tl.program_id(1)
 +    b = row // seq_len
 +    q = row % seq_len
@@ -7735,8 +7737,18 @@ index 0000000..e76e706
 +        dp = tl.sum(values * do[None, :], 1)
 +        ds = p * (dp - delta) * scale
 +        dq += tl.sum(ds[:, None] * keys, 0)
-+        tl.atomic_add(DK + kv_ptr, ds[:, None] * q_vec[None, :], valid[:, None], sem="relaxed")
-+        tl.atomic_add(DV + kv_ptr, p[:, None] * do[None, :], valid[:, None], sem="relaxed")
++        if Dest is not None:
++            slots = chunk * block_n + tl.arange(0, block_n)
++            slots_per_head = (topk + 1) * ratio
++            idx = (tl.program_id(0) * hq + h) * slots_per_head + slots
++            dest = (b * hk + kh) * seq_len + kv_idx
++            tl.store(Dest + idx, tl.where(valid, dest, idx % (hk * seq_len)), slots < slots_per_head)
++            ptr = idx[:, None].to(tl.int64) * dim + dims[None, :]
++            tl.store(DK + ptr, ds[:, None] * q_vec[None, :], slots[:, None] < slots_per_head)
++            tl.store(DV + ptr, p[:, None] * do[None, :], slots[:, None] < slots_per_head)
++        else:
++            tl.atomic_add(DK + kv_ptr, ds[:, None] * q_vec[None, :], valid[:, None], sem="relaxed")
++            tl.atomic_add(DV + kv_ptr, p[:, None] * do[None, :], valid[:, None], sem="relaxed")
 +    tl.store(DQ + q_ptr, dq)
 +
 +
@@ -7781,28 +7793,28 @@ index 0000000..e76e706
 +        dq = torch.empty_like(query)
 +        dk = torch.zeros_like(key, dtype=torch.float32)
 +        dv = torch.zeros_like(value, dtype=torch.float32)
-+        _qsa_id_bwd[(b * seq_len, hq)](
-+            query,
-+            key,
-+            value,
-+            block_ids,
-+            positions,
-+            output,
-+            lse,
-+            grad_output.contiguous(),
-+            dq,
-+            dk,
-+            dv,
-+            seq_len,
-+            hq,
-+            hk,
-+            dim,
-+            topk,
-+            ctx.ratio,
-+            ctx.scale,
-+            32,
-+            num_warps=4,
-+        )
++        deterministic = torch.are_deterministic_algorithms_enabled()
++        slots_per_row = hq * (topk + 1) * ctx.ratio
++        rows = b * seq_len
++        # Bound scratch space for ordered reduction of per-query K/V contributions.
++        chunk = max(1, (64 << 20) // (slots_per_row * (2 * dim + 1) * dk.element_size())) if deterministic else rows
++        grad_output = grad_output.contiguous()
++        for start in range(0, rows, chunk):
++            count = min(chunk, rows - start)
++            dest = None
++            keys, values = dk, dv
++            if deterministic:
++                dest = torch.empty(count * slots_per_row, device=query.device, dtype=torch.int32)
++                keys = dk.new_empty((count * slots_per_row, dim))
++                values = torch.empty_like(keys)
++            _qsa_id_bwd[(count, hq)](
++                query, key, value, block_ids, positions, output, lse, grad_output,
++                dq, keys, values, dest, start, seq_len, hq, hk, dim, topk, ctx.ratio,
++                ctx.scale, 32, num_warps=4,
++            )
++            if deterministic:
++                dk.view(-1, dim).index_add_(0, dest, keys)
++                dv.view(-1, dim).index_add_(0, dest, values)
 +        return dq, dk.to(key.dtype), dv.to(value.dtype), None, None, None, None
 +
 +
@@ -13052,6 +13064,150 @@ index 3e5ff2f..ca6a720 100644
          if self.moe_single_grouped_weight or self.moe_single_grouped_bias:
              if not self.moe_grouped_gemm:
                  raise ValueError(
+diff --git a/megatron/core/transformer/experimental_attention_variant/ops/tilelang_sparse_mla_bwd.py b/megatron/core/transformer/experimental_attention_variant/ops/tilelang_sparse_mla_bwd.py
+index 1cccec8..39688fe 100644
+--- a/megatron/core/transformer/experimental_attention_variant/ops/tilelang_sparse_mla_bwd.py
++++ b/megatron/core/transformer/experimental_attention_variant/ops/tilelang_sparse_mla_bwd.py
+@@ -48,12 +48,14 @@ def _get_bwd_kernel(
+     H: int, D: int, D_tail: int, topk: int, kv_group: int, sm_scale, max_block_h: int
+ ):
+     max_block_h = _normalize_block_h(max_block_h)
+-    key = (H, D, D_tail, topk, kv_group, _normalize_sm_scale(sm_scale), max_block_h)
++    deterministic = torch.are_deterministic_algorithms_enabled()
++    key = (H, D, D_tail, topk, kv_group, _normalize_sm_scale(sm_scale), max_block_h, deterministic)
+     return _get_cached_kernel(
+         _tilelang_sparse_mla_bwd_kernel_cache,
+         _tilelang_sparse_mla_bwd_cache_lock,
+         key,
+-        lambda: bwd(H, D, D_tail, topk, kv_group, sm_scale, max_block_h=max_block_h),
++        lambda: bwd(H, D, D_tail, topk, kv_group, sm_scale, max_block_h=max_block_h,
++                    deterministic=deterministic),
+     )
+
+
+@@ -180,6 +182,7 @@ def bwd(  # pragma: no cover
+     max_block_h=32,
+     num_stages=2,
+     threads=128,
++    deterministic=False,
+     indices_dtype=T.int32 if HAVE_TILELANG else None,
+     dtype=T.bfloat16 if HAVE_TILELANG else None,
+     accum_dtype=T.float32 if HAVE_TILELANG else None,
+@@ -221,6 +224,7 @@ def bwd(  # pragma: no cover
+     NS = tilelang.cdiv(topk, block_size)
+
+     split_store = 2
++    grad_shape = [batch, seq_len, kv_group * NH, topk, D + D_tail] if deterministic else k_shape
+
+     @T.prim_func
+     def sparse_mla_bwd_kernel(
+@@ -231,7 +235,7 @@ def bwd(  # pragma: no cover
+         Lse: T.Tensor(lse_shape, accum_dtype),
+         Delta: T.Tensor(delta_shape, accum_dtype),
+         dQ: T.Tensor(q_shape, dtype),
+-        dKV: T.Tensor(k_shape, accum_dtype),
++        dKV: T.Tensor(grad_shape, accum_dtype),
+     ):
+         with T.Kernel(seq_len, batch, kv_group * NH, threads=threads) as (s_i, by, bz):
+             Q_shared = T.alloc_shared([block_H, D], dtype)
+@@ -348,32 +352,39 @@ def bwd(  # pragma: no cover
+                     policy=T.GemmWarpPolicy.FullCol,
+                 )
+
+-                for s in range(split_store):
++                if deterministic:
++                    # Each query and head block owns disjoint contributions.
+                     for bi_i, d_i in T.Parallel(BS, D):
+-                        if bi_i < BS // split_store:
+-                            acc_dkv_shared[bi_i, d_i] = acc_dkv[bi_i + s * (BS // split_store), d_i]
+-
++                        dKV[by, s_i, bz, i_i * BS + bi_i, d_i] = acc_dkv[bi_i, d_i]
+                     for bi_i, d_i in T.Parallel(BS, D_tail):
+-                        if bi_i < BS // split_store:
+-                            acc_dkv_tail_shared[bi_i, d_i] = acc_dkv_tail[
+-                                bi_i + s * (BS // split_store), d_i
+-                            ]
+-
+-                    for bi_i, d_i in T.Parallel(BS // split_store, D // 4):
+-                        idx = Indices[by, s_i, bz // NH, i_i * BS + bi_i + s * (BS // split_store)]
+-                        if idx >= 0:
+-                            T.atomic_addx4(
+-                                dKV[by, idx, bz // NH, d_i * 4], acc_dkv_shared[bi_i, d_i * 4]
+-                            )
+-
+-                    # Atomically update dKV, dKV_tail tensors
+-                    for bi_i, d_i in T.Parallel(BS // split_store, D_tail // 4):
+-                        idx = Indices[by, s_i, bz // NH, i_i * BS + bi_i + s * (BS // split_store)]
+-                        if idx >= 0:
+-                            T.atomic_addx4(
+-                                dKV[by, idx, bz // NH, D + d_i * 4],
+-                                acc_dkv_tail_shared[bi_i, d_i * 4],
+-                            )
++                        dKV[by, s_i, bz, i_i * BS + bi_i, D + d_i] = acc_dkv_tail[bi_i, d_i]
++                else:
++                    for s in range(split_store):
++                        for bi_i, d_i in T.Parallel(BS, D):
++                            if bi_i < BS // split_store:
++                                acc_dkv_shared[bi_i, d_i] = acc_dkv[bi_i + s * (BS // split_store), d_i]
++
++                        for bi_i, d_i in T.Parallel(BS, D_tail):
++                            if bi_i < BS // split_store:
++                                acc_dkv_tail_shared[bi_i, d_i] = acc_dkv_tail[
++                                    bi_i + s * (BS // split_store), d_i
++                                ]
++
++                        for bi_i, d_i in T.Parallel(BS // split_store, D // 4):
++                            idx = Indices[by, s_i, bz // NH, i_i * BS + bi_i + s * (BS // split_store)]
++                            if idx >= 0:
++                                T.atomic_addx4(
++                                    dKV[by, idx, bz // NH, d_i * 4], acc_dkv_shared[bi_i, d_i * 4]
++                                )
++
++                        # Atomically update dKV, dKV_tail tensors
++                        for bi_i, d_i in T.Parallel(BS // split_store, D_tail // 4):
++                            idx = Indices[by, s_i, bz // NH, i_i * BS + bi_i + s * (BS // split_store)]
++                            if idx >= 0:
++                                T.atomic_addx4(
++                                    dKV[by, idx, bz // NH, D + d_i * 4],
++                                    acc_dkv_tail_shared[bi_i, d_i * 4],
++                                )
+
+             # Store the accumulated dQ
+             T.copy(acc_dq, dQ_shared)
+@@ -516,7 +527,32 @@ def sparse_mla_bwd(q, kv, o, do, indices, lse, sm_scale=None, delta=None):  # pr
+             raise ValueError("sparse_mla_bwd requires either output tensor o or precomputed delta")
+         delta = _sparse_mla_delta_batched(o, do)
+     dkv = torch.zeros_like(kv, dtype=torch.float32)
+-    dq = bwd_kernel(q, kv, do, indices, lse, delta, dkv)
++    if torch.are_deterministic_algorithms_enabled():
++        # Limit the FP32 reduction workspace to a chunk of queries. index_add_
++        # uses a deterministic implementation under PyTorch deterministic mode.
++        blocks = tilelang.cdiv(tilelang.math.next_power_of_2(H // kv_group), _normalize_block_h(max_block_h))
++        groups = kv_group * blocks
++        row_bytes = B * groups * topk_bucketed * dim_plus_tail_dim * dkv.element_size()
++        chunk = max(1, (64 << 20) // row_bytes)
++        dq = torch.empty_like(q)
++        base = torch.arange(B, device=q.device)[:, None, None, None] * seq_kv_bucketed
++        group_ids = torch.arange(kv_group, device=q.device)[None, None, :, None]
++        for start in range(0, seq_bucketed, chunk):
++            rows = slice(start, start + chunk)
++            ids = indices[:, rows].contiguous()
++            parts = dkv.new_empty((B, ids.size(1), groups, topk_bucketed, dim_plus_tail_dim))
++            dq[:, rows] = bwd_kernel(
++                q[:, rows].contiguous(), kv, do[:, rows].contiguous(), ids,
++                lse[:, rows].contiguous(), delta[:, rows].contiguous(), parts,
++            )
++            destinations = (base + ids.clamp_min(0)) * kv_group + group_ids
++            parts = parts.view(B, ids.size(1), kv_group, blocks, topk_bucketed, dim_plus_tail_dim)
++            parts = parts.sum(dim=3) if blocks > 1 else parts.squeeze(3)
++            parts.masked_fill_((ids < 0).unsqueeze(-1), 0)
++            dkv.flatten(0, 2).index_add_(0, destinations.flatten(), parts.flatten(0, 3))
++            del parts
++    else:
++        dq = bwd_kernel(q, kv, do, indices, lse, delta, dkv)
+     dkv = postprocess_kernel(dkv)
+
+     dq = dq[:, :S].contiguous()
 # END common
 # BEGIN cu13
 diff --git a/megatron/core/optimizer/distrib_optimizer.py b/megatron/core/optimizer/distrib_optimizer.py
