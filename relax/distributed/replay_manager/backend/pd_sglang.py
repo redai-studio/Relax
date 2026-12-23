@@ -157,7 +157,7 @@ class PDPublication:
             raise errors[0]
 
     def advance(self, processor, req, target, capturer, manager, *, final, engine_publisher, prefill_slots=None):
-        from .sglang import _snapshot_layer
+        from .sglang import _append_route_chunks
 
         prompt = self.prompt
         if prefill_slots is not None:
@@ -199,35 +199,13 @@ class PDPublication:
             end = rows if final else rows // publication.chunk_rows * publication.chunk_rows
             if end <= publication.rows:
                 continue
-            flush = getattr(capturer, "_flush_pending_scatter", None)
-            if flush is not None:
-                flush()
-            first = publication.rows
-            kv = getattr(req, "kv", req)
+            first = start + publication.rows
+            cpu_slots = None
             if self._cpu_slots is not None and self._cpu_slot_stop >= start + end:
-                slots = self._cpu_slots[start + first - self.start : start + end - self.start]
-            else:
-                slots = (
-                    processor.req_to_token_pool.req_to_token[kv.req_pool_idx][start + first : start + end]
-                    .cpu()
-                    .numpy()
-                )
-            if len(slots) != end - first or np.any(slots < 0) or np.any(slots >= len(buffer)):
-                raise ValueError("P/D replay capture slot range is invalid")
-            cache = buffer.numpy()
-            while publication.rows < end:
-                offset = publication.rows
-                tail = min(offset + publication.chunk_rows, end)
-                chunk_slots = slots[offset - first : tail - first]
-                # Encoded captures are indexed by absolute sequence position, including the P prefix.
-                absolute_stop = start + tail
-                publication.append(
-                    tail - offset,
-                    (lambda layer: capturer.snapshot_layer(chunk_slots, layer, absolute_stop))
-                    if codec is not None
-                    else (lambda layer: _snapshot_layer(cache, chunk_slots, layer)),
-                    encoded_width=capturer.encoded_width(absolute_stop) if codec is not None else None,
-                )
+                cpu_slots = self._cpu_slots[first - self.start : start + end - self.start]
+            _append_route_chunks(
+                processor, req, publication, capturer, buffer, first, start + end, cpu_slots=cpu_slots
+            )
         if not final:
             return None
         prompt_ids = req.origin_input_ids
