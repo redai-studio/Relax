@@ -103,6 +103,9 @@ def kpool_scores(
     head weights can have either sign. Use the DoSA FP32 interval margin on the
     absolute weighted norm bound for the two dot products and reductions.
     """
+    # TODO(agent): For longer contexts, benchmark passing E4M3 Q/K and scales to avoid full FP32 temporaries.
+    # Compare on-chip BF16 dequantization with direct FP8 scoring. Keep FP32 boundary refinement,
+    # recheck the error bound and verify top-k membership and tie-breaking against the target inference backend.
     rows, cols = len(q), len(k)
     q, k, weights = q.contiguous(), k.contiguous(), weights.float().contiguous()
     scores = q.new_empty((rows, cols))
