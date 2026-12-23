@@ -253,17 +253,12 @@ COPY docker/scripts/build_sglang_router.sh /tmp/build_sglang_router.sh
 RUN bash /tmp/build_sglang_router.sh /tmp/router-patch /opt/router-wheels
 
 FROM train as relax
-# Install the pinned SGLang NPU package with the image and RL patches.
+# Install the pinned SGLang NPU package.
 ARG SGLANG_COMMIT=9b4f4d02a0b67e3ae2752395c1e9f55ee4f3f8c8
 ARG SGL_KERNEL_NPU_COMMIT=2415c348f5b1dbbd603acc07a42e19c150e2175b
 RUN git clone https://github.com/fishAndShrimp/sglang.git /root/sglang && \
     cd /root/sglang && git checkout --detach "$SGLANG_COMMIT" && \
     git apply /root/Relax/docker/npu_patch/sglang-npu.patch && \
-    git apply /root/Relax/docker/npu_patch/sglang-npu-kv-offload.patch && \
-    git apply /root/Relax/docker/npu_patch/sglang-npu-fix-acc-9b4f4d02.patch && \
-    git apply /root/Relax/docker/npu_patch/sglang-npu-genrm.patch && \
-    git apply /root/Relax/docker/npu_patch/sglang-npu-dsv41-a3.patch && \
-    git apply /root/Relax/docker/npu_patch/sglang-runtime-io.patch && \
     mv python/pyproject_npu.toml python/pyproject.toml && \
     touch python/sglang/srt/__init__.py && \
     printf '%s\n' 'torch==2.10.0' 'protobuf==6.33.6' > /tmp/constraint.txt && \
@@ -278,7 +273,6 @@ RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     git clone https://github.com/sgl-project/sgl-kernel-npu.git /root/sgl-kernel-npu && \
     cd /root/sgl-kernel-npu && git fetch --depth 1 origin "${SGL_KERNEL_NPU_COMMIT}" && git checkout --detach "${SGL_KERNEL_NPU_COMMIT}" && \
     git apply /root/Relax/docker/npu_patch/sgl-kernel-npu.patch && \
-    git apply /root/Relax/docker/npu_patch/sgl-kernel-npu-deepep-9392.patch && \
     git submodule update --init third_party/catlass third_party/pto-isa && \
     dep=csrc/deepep/ops/third_party/catlass && \
     git clone --no-checkout https://gitcode.com/cann/catlass.git "$dep" && \

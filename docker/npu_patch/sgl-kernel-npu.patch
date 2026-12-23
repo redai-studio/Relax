@@ -1,26 +1,38 @@
-From 4d70b90e53d04e6870382f5c99188f6795f2d550 Mon Sep 17 00:00:00 2001
-From: Relax <relax@example.com>
-Date: Tue, 24 Nov 2026 16:08:42 +0800
-Subject: [PATCH] fix(npu): handle paused TMS frees and isolate the standard operator vendor
+diff --git a/build.sh b/build.sh
+index b5e84e3..e4c4a21 100755
+--- a/build.sh
++++ b/build.sh
+@@ -56,7 +56,7 @@ TARGET:
 
-SGLang's NPU graph backend passes auto_dispatch_capture through
-TorchMemorySaver.cuda_graph. Accept and forward extra kwargs to
-torch.npu.graph so graph capture works, and release the pool's device
-memory with empty_cache() after _npu_releasePool.
-
-Set SGL_KERNEL_NPU_SKIP_STANDARD_OPP=1 on training workers to prefer the
-CANN Lightning Indexer. Keep specialized vendors and leave the default
-search paths intact for inference workers.
-
-Clear the physical handle after pause so evicting cached blocks while
-training is offloaded does not unmap them twice. Skip redundant state
-transitions and check the result of remapping memory on resume.
----
- contrib/torch_memory_saver/csrc/core.cpp           |   22 +++++++++++++++-----
- .../python/torch_memory_saver/entrypoint.py        |    9 +++++++-
- python/sgl_kernel_npu/sgl_kernel_npu/__init__.py   |   12 +++++++++++
- 3 files changed, 37 insertions(+), 6 deletions(-)
-
+ SOC_VERSION:
+     Ascend910B1         A2 chip. Valid for deepep/deepep2/kernels.
+-    Ascend910_9382      A3 chip. Valid for all/deepep/kernels.
++    Ascend910_9382 / Ascend910_9392  A3 chip. Valid for all/deepep/kernels.
+     Ascend950           Ascend 950 family alias. Valid for deepep/kernels.
+     Ascend950PR_9599    Concrete Ascend 950 compiler target. Valid for kernels.
+     (omitted)           all/deepep/kernels: auto-detect via npu-smi,
+@@ -284,11 +284,11 @@ function configure_soc_version()
+                 Ascend910B1 )
+                     DEEPEP_VARIANT="deepep2"
+                     ;;
+-                Ascend910_9382 | Ascend950 )
++                Ascend910_9382 | Ascend910_9392 | Ascend950 )
+                     DEEPEP_VARIANT="deepep"
+                     ;;
+                 * )
+-                    die "Target '$BUILD_TARGET' supports only Ascend910B1 (A2), Ascend910_9382 (A3), or Ascend950 (A5)."
++                    die "Target '$BUILD_TARGET' supports only Ascend910B1 (A2), Ascend910_9382/Ascend910_9392 (A3), or Ascend950 (A5)."
+                     ;;
+             esac
+             ;;
+@@ -302,6 +302,7 @@ function configure_soc_version()
+     case "$BUILD_TARGET" in
+         deepep | deepep2 )
+             CMAKE_SOC_VERSION="Ascend910_9382"
++            if [[ "$SOC_VERSION" == Ascend910_9392 ]]; then CMAKE_SOC_VERSION="$SOC_VERSION"; fi
+             ;;
+         all )
+             if [[ "$SOC_VERSION" == "Ascend950" ]]; then
 diff --git a/contrib/torch_memory_saver/csrc/core.cpp b/contrib/torch_memory_saver/csrc/core.cpp
 index 4551b8d..5db6786 100644
 --- a/contrib/torch_memory_saver/csrc/core.cpp
@@ -79,7 +91,7 @@ index 4551b8d..5db6786 100644
      if (metadata.enable_cpu_backup) {
        SIMPLE_CHECK(metadata.cpu_backup != nullptr,
 diff --git a/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py b/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py
-index b14c561..4116363 100644
+index b14c561..249d0bb 100644
 --- a/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py
 +++ b/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py
 @@ -36,6 +36,7 @@ class TorchMemorySaver:
@@ -97,7 +109,7 @@ index b14c561..4116363 100644
 +            **kwargs,
          ):
              yield
- 
+
 @@ -115,12 +117,17 @@ class _TorchMemorySaverImpl:
          capture_error_mode,
          tag: str,
@@ -118,6 +130,7 @@ index b14c561..4116363 100644
              with self._with_region_config(tag=tag, enable_cpu_backup=enable_cpu_backup):
                  yield
 diff --git a/python/sgl_kernel_npu/sgl_kernel_npu/__init__.py b/python/sgl_kernel_npu/sgl_kernel_npu/__init__.py
+index 01d497f..a13a822 100644
 --- a/python/sgl_kernel_npu/sgl_kernel_npu/__init__.py
 +++ b/python/sgl_kernel_npu/sgl_kernel_npu/__init__.py
 @@ -22,8 +22,12 @@ if (pathlib.Path(__file__).parent / "_cann").is_dir():
