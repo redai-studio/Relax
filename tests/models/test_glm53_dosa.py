@@ -9,7 +9,7 @@ import torch
     reason="GLM-5.3 DoSA requires Ampere or newer CUDA GPUs",
 )
 def test_glm53_dosa_preserves_weighted_kpool_membership() -> None:
-    from relax.models.glm53_dosa import kpool_scores
+    from relax.models.glm53.ops.dosa import kpool_scores
 
     generator = torch.Generator(device="cuda").manual_seed(193)
     q = torch.randn(37, 1, 32, 128, device="cuda", generator=generator).to(torch.float8_e4m3fn).float()
