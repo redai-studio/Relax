@@ -92,7 +92,7 @@ PERF_ARGS=(
    --use-distributed-optimizer
    --use-dynamic-batch-size
 
-   --data-pad-size-multiplier 4096
+   --data-pad-size-multiplier 2048
    --max-tokens-per-gpu 8192
    --log-probs-max-tokens-per-gpu 8192
    --no-rope-fusion
