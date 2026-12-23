@@ -23,7 +23,7 @@ class HfWeightIteratorBase(ABC):
         self.model = model
         self.model_name = model_name
         self.quantization_config = quantization_config
-        preloaded_ple = args.qwen_ple_skip_frozen_sync and args.sglang_external_model_package in (
+        preloaded_ple = args.qwen_ple_skip_frozen_sync and getattr(args, "sglang_external_model_package", None) in (
             "relax.models.qwen4.preload",
             "relax.models.qwen4.verify_refit",
         )
