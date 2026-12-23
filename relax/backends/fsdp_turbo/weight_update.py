@@ -193,7 +193,7 @@ def _engine_retains_weights_across_offload(args: Namespace) -> bool:
 
 
 class _ExpertShardInfo(NamedTuple):
-    """This rank's slice of the expert dimension."""
+    """Local rank's slice of the expert dimension."""
 
     ep_dim: int  # mesh dimension holding the Shard(dim=0) placement
     num_local: int  # experts owned per EP group
