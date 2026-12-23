@@ -75,7 +75,7 @@ if _existing_rollout_module is None:
     _rollout_module_stub.get_local_rollout_manager = lambda: SimpleNamespace(training_weight_updating=False)
     sys.modules[_rollout_module_name] = _rollout_module_stub
 try:
-    from relax.agentic.rollout import AgenticResidentPipeline, _StepContext  # noqa: E402
+    from relax.agentic.rollout import AgenticResidentPipeline, _StepContext
 finally:
     if _existing_rollout_module is None:
         sys.modules.pop(_rollout_module_name, None)

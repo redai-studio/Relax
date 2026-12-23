@@ -27,7 +27,7 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("safetensors")
 
 try:
-    from relax.backends.megatron import model as model_mod  # noqa: E402
+    from relax.backends.megatron import model as model_mod
 except (ImportError, AssertionError) as _exc:
     pytest.skip(f"relax.backends.megatron.model unavailable: {_exc}", allow_module_level=True)
 
