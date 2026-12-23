@@ -98,14 +98,16 @@ jobs:
           if (( GPU_COUNT > 0 )); then
             runtime_args=(--gpus "\"device=${CI_DEVICES:?Missing device allocation}\"")
           else
-            runtime_args=(--env CUDA_VISIBLE_DEVICES= --env NVIDIA_VISIBLE_DEVICES=void)
+            runtime_args=(
+              --env CUDA_VISIBLE_DEVICES= --env NVIDIA_VISIBLE_DEVICES=void
+              --env OMP_NUM_THREADS=1 --env MKL_NUM_THREADS=1 --env OPENBLAS_NUM_THREADS=1
+            )
           fi
 
           # Keep network, IPC and /tmp private for parallel Ray/NCCL tests.
           docker create --pull never --rm --init \
             --name "$CI_CONTAINER_NAME" \
             "${runtime_args[@]}" \
-            --env OMP_NUM_THREADS=1 --env MKL_NUM_THREADS=1 --env OPENBLAS_NUM_THREADS=1 \
             --shm-size=32g \
             -v "$GITHUB_WORKSPACE:/source:ro" \
             -v "$ARTIFACT_DIR:/artifacts" \
