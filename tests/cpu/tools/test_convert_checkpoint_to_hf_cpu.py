@@ -1151,3 +1151,51 @@ def test_cpu_checkpoint_resolves_selected_iteration(tmp_path: Path) -> None:
     assert resolve_checkpoint(checkpoint) == checkpoint
     with pytest.raises(FileNotFoundError):
         resolve_checkpoint(checkpoint.parent)
+
+
+@_cpu_only
+def test_fsdp_turbo_export_reconstructs_hf_shards_and_requires_frozen_base_opt_in(tmp_path: Path) -> None:
+    base, step, output = tmp_path / "base", tmp_path / "dcp", tmp_path / "hf"
+    base.mkdir()
+    (base / "config.json").write_text(json.dumps({"model_type": "qwen4_exp"}))
+    name = "model.language_model.layers.0.ple.ple_embedding.ngram_embedding"
+    first, second = (f"{name}.shard_{i}.weight" for i in range(2))
+    frozen = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"
+    table = torch.arange(15, dtype=torch.float32).reshape(5, 3)
+    ref = {first: torch.zeros(2, 3), second: torch.zeros(3, 3), frozen: torch.ones(1, 3)}
+    save_file(ref, base / "model.safetensors")
+    dcp.save({"app": {"model": {"model." + name + ".weight": table}, "optim": {"ignored": table}}}, checkpoint_id=step)
+    with pytest.raises(ValueError, match="Missing"):
+        export_checkpoint(step, base, output)
+    export_checkpoint(step, base, output, allow_base_fallback=("ple",), output_dtype="bf16")
+    actual = {}
+    for file in output.glob("*.safetensors"):
+        with safe_open(file, framework="pt") as data:
+            actual.update({key: data.get_tensor(key) for key in data.keys()})
+    torch.testing.assert_close(
+        actual, {first: table[:2].bfloat16(), second: table[2:].bfloat16(), frozen: ref[frozen]}
+    )
+
+
+@_cpu_only
+def test_turbo_export_only_trims_layers_confirmed_by_checkpoint_config(tmp_path: Path) -> None:
+    base, step, output = tmp_path / "base", tmp_path / "dcp", tmp_path / "hf"
+    base.mkdir()
+    config = {
+        "model_type": "qwen4_exp",
+        "text_config": {"num_hidden_layers": 2, "layer_types": ["linear_attention", "full_attention"]},
+    }
+    (base / "config.json").write_text(json.dumps(config))
+    keys = [f"model.language_model.layers.{i}.norm.weight" for i in range(2)]
+    save_file({key: torch.zeros(8) for key in keys}, base / "model.safetensors")
+    dcp.save({"app": {"model": {"model." + keys[0]: torch.ones(8)}}}, checkpoint_id=step)
+    with pytest.raises(ValueError, match="Missing"):
+        export_checkpoint(step, base, output)
+    config["text_config"]["num_hidden_layers"] = 1
+    (step / "config.json").write_text(json.dumps(config))
+    export_checkpoint(step, base, output)
+    config["text_config"]["layer_types"] = ["linear_attention"]
+    assert json.loads((output / "config.json").read_text()) == config
+    with safe_open(next(output.glob("*.safetensors")), framework="pt") as data:
+        assert data.keys() == keys[:1]
+        torch.testing.assert_close(data.get_tensor(keys[0]), torch.ones(8))
