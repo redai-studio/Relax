@@ -188,7 +188,7 @@ select = [
     # "PLR0402",
     # "PLR1711",
     "PLR1722",
-    # "PLW3301",
+    "PLW3301",
 
     # Flake8-simplify
     "SIM101",
