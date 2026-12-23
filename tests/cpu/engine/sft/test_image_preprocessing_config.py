@@ -94,7 +94,7 @@ def test_complete_image_payload_with_rebuild_marker_builds_descriptor():
     retained, descriptor = transport.split(mm_inputs, _rendered_sample(), "test")
     assert "pixel_values" not in retained
     assert SFT_HF_IMAGE_REBUILD_SUPPORTED not in retained
-    assert retained["image_grid_thw"] is grid
+    assert torch.equal(retained["image_grid_thw"], grid)
     assert descriptor == {
         "version": SFT_IMAGE_REF_DESCRIPTOR_VERSION,
         "kind": HF_PROCESSOR_IMAGE_DESCRIPTOR_KIND,
