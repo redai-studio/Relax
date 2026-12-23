@@ -2665,6 +2665,8 @@ def save(
         args.head_type = "causal_lm_v1"
     if should_disable_forward_pre_hook(args):
         disable_forward_pre_hook(model)
+    if optimizer is not None and getattr(args, "no_save_optim", False):
+        _maybe_offload_optimizer_state_for_forward(args, optimizer)
     # Checkpoint planning can initialize NCCL communicators outside PyTorch's
     # allocator. Return unused training cache before those CUDA allocations.
     memory_before = available_memory()

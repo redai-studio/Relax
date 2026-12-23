@@ -213,3 +213,33 @@ def test_initialize_model_and_optimizer_offloads_after_mxfp8_sync(
         ("offload", expected_offload_master),
         "clear_memory",
     ]
+
+
+@pytest.mark.parametrize("no_save_optim", [True, False])
+def test_save_offloads_optimizer_state_when_no_save_optim_enabled(monkeypatch, no_save_optim):
+    from relax.backends.megatron import model as module
+
+    events = []
+    args = Namespace(
+        task_type="causal_lm",
+        no_save_optim=no_save_optim,
+        reuse_grad_buf_for_mxfp8_param_ag=True,
+        overlap_param_gather=False,
+    )
+    model_chunk = SimpleNamespace(role="actor")
+    optimizer = SimpleNamespace(
+        config=SimpleNamespace(chunked_optimizer_state_offload=True, optimizer_state_offload_fraction=1.0),
+        optimizer_state_offload_requires_pre_forward_param_sync=lambda: False,
+        offload_optimizer_state_for_forward=lambda *, offload_master: events.append(("offload", offload_master)),
+    )
+    monkeypatch.setattr(module, "validate_checkpoint_model", lambda *_: None)
+    monkeypatch.setattr(module, "get_args", lambda: args)
+    monkeypatch.setattr(module, "is_rm_mode", lambda *_: False)
+    monkeypatch.setattr(module, "should_disable_forward_pre_hook", lambda *_: False)
+    monkeypatch.setattr(module, "available_memory", lambda: {})
+    monkeypatch.setattr(module, "clear_memory", lambda: events.append("clear_memory"))
+    monkeypatch.setattr(module, "save_checkpoint", lambda *_, **__: events.append("save_checkpoint"))
+
+    module.save(99, [model_chunk], optimizer, None)
+    expected = ([("offload", True)] if no_save_optim else []) + ["clear_memory", "save_checkpoint"]
+    assert events == expected
