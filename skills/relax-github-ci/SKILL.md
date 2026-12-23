@@ -1,6 +1,6 @@
 ---
 name: relax-github-ci
-description: Inspect and operate Relax GitHub PR CI. Use when checking required checks, retrying failed jobs, cancelling workflows, applying authorized exemptions, or maintaining CI automation.
+description: Inspect and operate Relax GitHub PR CI. Use when checking required checks, retrying failed jobs, cancelling workflows, or maintaining CI automation.
 ---
 
 # Relax GitHub CI
@@ -29,8 +29,6 @@ Track retries of the same failure on the same PR head. If more than three reruns
 Prefer `gh run` or the REST API when the authenticated credential has Actions write access. See [rerun operations](references/rerun.md) for retrying failed jobs, workflows or individual jobs. To cancel a workflow, use `gh run cancel <RUN_ID> --repo redai-studio/Relax` or `POST repos/redai-studio/Relax/actions/runs/<RUN_ID>/cancel`.
 
 Use the narrowest scope that addresses the request. A job rerun includes dependent jobs; workflow cancellation includes sibling matrix jobs. Refresh the PR head immediately before a write and reassess if it changed.
-
-For an explicitly requested exemption, read [bypass and CI maintenance](references/maintenance.md). CI team membership and an authorized exemption request are both required.
 
 ## PR comment interface
 

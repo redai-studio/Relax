@@ -3,38 +3,21 @@
 """Exercise the installed MTP loss chain instead of assuming an obsolete GPT
 roll."""
 
-import ast
 import inspect
 from argparse import Namespace
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
+from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.transformer import multi_token_prediction as mtp
 
+from relax.backends.megatron.model import _attach_mtp_forward_kwargs
+from relax.models.common import chunked_mtp_loss as patch
 
-try:
-    from megatron.core.packed_seq_params import PackedSeqParams
-    from megatron.core.transformer import multi_token_prediction as mtp
-
-    from relax.models.common import chunked_mtp_loss as patch
-except (ImportError, AssertionError) as exc:
-    pytest.skip(f"MCore unavailable: {exc}", allow_module_level=True)
 
 if "tensors" not in inspect.signature(mtp.roll_tensor).parameters:
     pytest.skip("Requires the image's packed list-based MTP roll API", allow_module_level=True)
-
-
-def _attach():
-    path = Path(__file__).resolve().parents[4] / "relax/backends/megatron/model.py"
-    node = next(
-        n
-        for n in ast.parse(path.read_text()).body
-        if isinstance(n, ast.FunctionDef) and n.name == "_attach_mtp_forward_kwargs"
-    )
-    scope = {"Namespace": Namespace, "torch": torch}
-    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), scope)
-    return scope[node.name]
 
 
 @pytest.mark.parametrize("chunked", [False, True])
@@ -48,7 +31,7 @@ def test_mtp_predicts_two_tokens_ahead_without_crossing_documents(monkeypatch, c
         "packed_seq_params": packed,
     }
     kwargs = {"loss_mask": None}
-    _attach()(Namespace(enable_mtp_training=True), batch, kwargs)
+    _attach_mtp_forward_kwargs(Namespace(enable_mtp_training=True), batch, kwargs)
     # GPT's labels_are_shifted=False contract performs the initial next-token
     # roll before process_mtp_loss advances to the second future token.
     labels = kwargs["mtp_kwargs"]["mtp_labels"]

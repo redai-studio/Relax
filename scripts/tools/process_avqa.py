@@ -14,7 +14,7 @@ def build_prompt(problem: str, options: list[str]) -> str:
 def convert_jsonl(
     src_jsonl: str,
     dst_jsonl: str,
-    md_path: str = None,
+    md_path: str | None = None,
 ):
     with open(src_jsonl, "r", encoding="utf-8") as fin:
         data = json.load(fin)
