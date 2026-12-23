@@ -83,7 +83,7 @@ def get_resize_height_width(
     - max_pixels: Maximum allowed total pixels (height * width) after resize.
     - min_pixels: Minimum required total pixels after resize.
 
-    Returns
+    Returns:
     - Tuple `(new_height, new_width)` of integers that satisfy the constraints.
     """
     if max_ratio is not None:
@@ -138,7 +138,7 @@ def image_smart_resize(
     - image_min_pixels, image_max_pixels: Optional pixel bounds; if omitted,
     - max_ratio: Optional maximum allowed aspect ratio.
 
-    Returns
+    Returns:
     - A resized `PIL.Image`.
     """
     image_max_pixels = (
@@ -172,7 +172,7 @@ def load_image_from_path(image: str, **kwargs: Any) -> Image.Image:
     - image: Local filesystem path, `file://` URI, HTTP(S) URL, or `wdm-bundle://` URI.
     - **kwargs: Ignored, present for forward compatibility.
 
-    Returns
+    Returns:
     - A `PIL.Image` instance opened from the provided path/URL.
     """
     if image.startswith("data:image/"):
@@ -242,7 +242,7 @@ def load_image_from_bytes(image: bytes, **kwargs: Any) -> Image.Image:
     - image: Raw image bytes (e.g. PNG/JPEG file contents).
     - **kwargs: Ignored, present for forward compatibility.
 
-    Returns
+    Returns:
     - A `PIL.Image` instance.
     """
     # Fully decode before the backing buffer goes out of scope. `Image.open`
@@ -282,7 +282,7 @@ def load_image(image: ImageInput, **kwargs: Any) -> Image.Image:
         - `dict`: with one of `bytes`, `base64`, or `path` fields
           (HF `datasets` / OpenAI-style payloads).
 
-    Returns
+    Returns:
     - A `PIL.Image` instance.
     """
     if isinstance(image, Image.Image):
@@ -321,7 +321,7 @@ def fetch_image(
       `resized_height`, `resized_width`, `min_pixels`, `max_pixels`.
     - image_patch_size: Base patch size used to compute alignment and pixel limits.
 
-    Returns
+    Returns:
     - A resized `PIL.Image` in `RGB` mode.
     """
     if "image" in info:

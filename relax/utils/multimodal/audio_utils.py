@@ -24,7 +24,7 @@ def load_audio_from_bytes(audio_bytes: bytes, config: MultimodalConfig = None, *
     - audio_bytes: Raw audio file bytes (for example WAV data).
     - config: MultimodalConfig object.
 
-    Returns
+    Returns:
     - 1-D numpy array with audio samples.
     """
     sample_rate = get_audio_sample_rate(config)
@@ -82,7 +82,7 @@ def load_audio(audio: AudioInput, config: MultimodalConfig = None, **kwargs: Any
         - `dict`: with one of `bytes`, `base64`, or `path` fields.
     - config: MultimodalConfig object
 
-    Returns
+    Returns:
     - 1-D numpy array with audio samples.
     """
     from relax.utils.multimodal.image_utils import decode_data_uri
@@ -120,7 +120,7 @@ def fetch_audio(info: dict, config: MultimodalConfig = None, **kwargs: Any) -> n
         `AudioInput` (see `load_audio`).
     - config: Optional MultimodalConfig object for audio processing parameters.
 
-    Returns
+    Returns:
     - 1-D numpy array with audio samples.
     """
     audio_info = info["audio"]
