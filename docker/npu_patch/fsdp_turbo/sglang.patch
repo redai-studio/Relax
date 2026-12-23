@@ -117,6 +117,8 @@
 # static engines. Explicit routed_dp_rank values take precedence.
 # DeepSeek V4.1 on Ascend 910C uses AscendOps for vision routing, byte
 # lookups for FP8 Engram rows and graph-compatible RoPE and mHC kernels.
+# Online updates reload EP-local BF16 experts from host buckets and drain
+# outstanding NPU work before the memory saver unmaps KV or weights.
 # Apply from the repository root with git apply -p1.
 # QSA uses the public SGL kernel API for paired CANN 9.3 metadata and compute.
 diff --git a/python/sglang/srt/distributed/parallel_state.py b/python/sglang/srt/distributed/parallel_state.py
@@ -2139,6 +2141,103 @@ index 15bf0c7..103705e 100644
                  rotary_mode="interleave",
                  partial_slice=[qk_nope_dim, qk_nope_dim + rope_dim],
              )
+diff --git a/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_weight_update.py b/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_weight_update.py
+new file mode 100644
+index 0000000..f6d75bb
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_weight_update.py
+@@ -0,0 +1,91 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Load one complete local DeepSeek V4.1 expert projection for NPU replay."""
++
++from collections.abc import Callable
++
++import torch
++
++
++def pack_expert_projection(
++    weights: list[tuple[str, torch.Tensor]],
++    layer: int,
++    target: torch.Tensor,
++    parts: tuple[str, ...],
++    local_expert_id: Callable[[int], int],
++) -> torch.Tensor:
++    """Validate every row and reconstruct the engine's local storage order."""
++    rows = [None] * (target.size(0) * len(parts))
++    expected = (target.size(1) // len(parts), target.size(2))
++    for name, tensor in weights:
++        fields = name.split(".")
++        if (
++            len(fields) != 7
++            or fields[:4] != ["layers", str(layer), "mlp", "experts"]
++            or not fields[4].isdigit()
++            or fields[5] not in parts
++            or fields[6] != "weight"
++            or tensor.dtype != target.dtype
++            or tuple(tensor.shape) != expected
++        ):
++            raise ValueError(f"Unexpected V4.1 projection row: {name}, {tensor.shape}")
++        local = local_expert_id(int(fields[4]))
++        slot = local * len(parts) + parts.index(fields[5])
++        if not 0 <= slot < len(rows) or rows[slot] is not None:
++            raise ValueError(f"Duplicate or nonlocal V4.1 projection row: {name}")
++        rows[slot] = tensor
++    if any(row is None for row in rows):
++        raise ValueError(f"Incomplete V4.1 projection at layer {layer}")
++
++    # FlattenedTensorBucket typically supplies consecutive views into one
++    # shared allocation. Other layouts (including up-first) require a copy.
++    first = rows[0]
++    if first.device.type == "cpu" and first.is_shared():
++        offset = first.storage_offset()
++        count = first.numel()
++        base = first.untyped_storage().data_ptr()
++        if all(
++            row.is_contiguous()
++            and row.device == first.device
++            and row.untyped_storage().data_ptr() == base
++            and row.storage_offset() == offset + i * count
++            for i, row in enumerate(rows)
++        ):
++            flat = first.as_strided((count * len(rows),), (1,), storage_offset=offset)
++            return flat.view(target.shape)
++    return torch.stack(rows).view(target.shape)
++
++
++@torch.no_grad()
++def load_expert_projection(model, weights: list[tuple[str, torch.Tensor]]) -> None:
++    """Repack in place to preserve both the memory saver and graph addresses."""
++    import torch_npu
++
++    from sglang.srt.hardware_backend.npu.utils import NPUACLFormat
++
++    fields = weights[0][0].split(".")
++    if len(fields) != 7 or fields[0] != "layers" or not fields[1].isdigit():
++        raise ValueError(f"Invalid expert update: {weights[0][0]}")
++    layer = int(fields[1])
++    experts = model.model.layers[layer].mlp.experts
++    down = fields[-2] == "down_proj"
++    target = experts.w2_weight if down else experts.w13_weight
++    if (
++        model.num_fused_shared_experts
++        or experts.moe_tp_size != 1
++        or target.dtype != torch.bfloat16
++        or torch_npu.get_npu_format(target) != NPUACLFormat.ACL_FORMAT_FRACTAL_NZ
++    ):
++        raise ValueError("V4.1 expert updates require EP-only BF16 NZ weights")
++
++    parts = ("down_proj",) if down else ("gate_proj", "up_proj")
++    if not down and getattr(experts.quant_method, "load_up_proj_weight_first", False):
++        parts = parts[::-1]
++    dense = pack_expert_projection(
++        weights, layer, target, parts, experts._map_global_expert_id_to_local_expert_id
++    )
++    # Partial NZ writes may corrupt the other projection. Validate and
++    # convert the entire local tensor before writing through the original.
++    packed = torch_npu.npu_format_cast(
++        dense.to(target.device), NPUACLFormat.ACL_FORMAT_FRACTAL_NZ
++    )
++    target.copy_(packed)
 diff --git a/python/sglang/srt/layers/engram.py b/python/sglang/srt/layers/engram.py
 index aa59ce4..309a8fe 100644
 --- a/python/sglang/srt/layers/engram.py
@@ -2205,6 +2304,30 @@ index aa59ce4..309a8fe 100644
              elif _needs_fp8_byte_view():
                  # A5 has neither an fp8 index nor an e8m0 cast, so both tables are
                  # read as bytes and the scale's float bits are built directly.
+diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b/python/sglang/srt/managers/scheduler_components/weight_updater.py
+index 24af387..3a71dc1 100644
+--- a/python/sglang/srt/managers/scheduler_components/weight_updater.py
++++ b/python/sglang/srt/managers/scheduler_components/weight_updater.py
+@@ -615,6 +615,9 @@ class SchedulerWeightUpdaterManager:
+             # unmap-paused is unsafe on NPU (kept from the earlier NPU hunk).
+             if not self.flush_cache(empty_cache=False):
+                 return "Cache flush failed"
++            # TMS unmaps storage immediately. Drain cache resets first.
++            if self.tp_worker.model_runner.device == "npu":
++                torch.get_device_module("npu").synchronize()
+             self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
+             # Cannot be refused: its idle gate is the check at the top.
+             applied.add(GPU_MEMORY_TYPE_KV_CACHE)
+@@ -625,6 +628,9 @@ class SchedulerWeightUpdaterManager:
+                 self.tp_worker.model_runner.model
+             )
+             control_request_barrier()
++            # TMS unmaps storage immediately. Drain static-state clones first.
++            if self.tp_worker.model_runner.device == "npu":
++                torch.get_device_module("npu").synchronize()
+             self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_WEIGHTS)
+             applied.add(GPU_MEMORY_TYPE_WEIGHTS)
+
 diff --git a/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py b/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py
 index 75cb780..9ba28b9 100644
 --- a/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py
@@ -2225,6 +2348,25 @@ index 75cb780..9ba28b9 100644
                  wait_all_ranks=True,
              )
          except RuntimeError:
+diff --git a/python/sglang/srt/model_executor/model_runner_components/weight_updater.py b/python/sglang/srt/model_executor/model_runner_components/weight_updater.py
+index e3fa8f4..708d013 100644
+--- a/python/sglang/srt/model_executor/model_runner_components/weight_updater.py
++++ b/python/sglang/srt/model_executor/model_runner_components/weight_updater.py
+@@ -462,8 +462,12 @@ class WeightUpdater:
+         )
+         reconstructed_tensors = bucket.reconstruct_tensors()
+
+-        # Load the reconstructed tensors using the standard method
+-        self.get_model().load_weights(reconstructed_tensors)
++        model = self.get_model()
++        if self.device == "npu" and flattened_tensor.device.type == "cpu":
++            load = getattr(model, "load_npu_weight_bucket", model.load_weights)
++        else:
++            load = model.load_weights
++        load(reconstructed_tensors)
+
+         return True, "Success"
+
 diff --git a/python/sglang/srt/models/deepseek_v2.py b/python/sglang/srt/models/deepseek_v2.py
 index c74961f..763f55e 100644
 --- a/python/sglang/srt/models/deepseek_v2.py
@@ -2256,7 +2398,7 @@ index c74961f..763f55e 100644
              topk_output = self.topk.empty_topk_output(
                  hidden_states.device,
 diff --git a/python/sglang/srt/models/deepseek_v4.py b/python/sglang/srt/models/deepseek_v4.py
-index 1f665d6..ac9b4ac 100644
+index 1f665d6..58ad780 100644
 --- a/python/sglang/srt/models/deepseek_v4.py
 +++ b/python/sglang/srt/models/deepseek_v4.py
 @@ -4845,7 +4845,11 @@ def _is_quark_checkpoint(config: DeepSeekV4Config) -> bool:
@@ -2281,6 +2423,57 @@ index 1f665d6..ac9b4ac 100644
                  )
 
              args = SimpleNamespace(**vars(config), dim=config.hidden_size)
+@@ -5616,7 +5620,22 @@ class DeepseekV4ForCausalLM(
+             time.perf_counter() - tic - compile_secs,
+         )
+
+-    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn=False):
++    def load_npu_weight_bucket(self, weights: Iterable[Tuple[str, torch.Tensor]]):
++        """Accept partial online updates without weakening checkpoint validation."""
++        if getattr(self.config, "model_type", None) != "deepseek_v41":
++            return self.load_weights(weights)
++        weights = list(weights)
++        if weights and ".mlp.experts." in weights[0][0]:
++            from sglang.srt.hardware_backend.npu.dsv4.dsv4_weight_update import (
++                load_expert_projection,
++            )
++
++            return load_expert_projection(self, weights)
++        return self.load_weights(weights, partial=True)
++
++    def load_weights(
++        self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn=False, *, partial=False
++    ):
+         params_dict = dict(self.named_parameters())
+         loaded_params: Set[str] = set()
+
+@@ -5832,6 +5851,8 @@ class DeepseekV4ForCausalLM(
+                             break
+                         else:
+                             if skip_unmaterialized_expert_param:
++                                if partial:
++                                    raise KeyError(f"Unmapped V4.1 expert update: {name}")
+                                 continue
+                             if name.endswith(".bias") and name not in params_dict:
+                                 continue
+@@ -5944,6 +5965,8 @@ class DeepseekV4ForCausalLM(
+                                             )
+                                             break
+                                 if name not in params_dict:
++                                    if partial:
++                                        raise KeyError(f"Unmapped V4.1 update: {name}")
+                                     if not name.startswith("mtp"):
+                                         logger.warning(
+                                             f"{name} not found in params_dict."
+@@ -5997,7 +6020,7 @@ class DeepseekV4ForCausalLM(
+                 for skipped_checking_pattern in skipped_checking_patterns
+             )
+         }
+-        if unloaded_params:
++        if unloaded_params and not partial:
+             logger.warning(
+                 f"Some weights are not initialized from checkpoints: {unloaded_params}"
+             )
 diff --git a/python/sglang/srt/models/deepseek_v4_mhc.py b/python/sglang/srt/models/deepseek_v4_mhc.py
 index 65d945a..a647a29 100644
 --- a/python/sglang/srt/models/deepseek_v4_mhc.py
@@ -2294,6 +2487,21 @@ index 65d945a..a647a29 100644
          pre_mix=apply_pre,
          return_pre=True,
      )
+diff --git a/python/sglang/srt/models/deepseek_v4_platform_stage.py b/python/sglang/srt/models/deepseek_v4_platform_stage.py
+index 1499372..50c054e 100644
+--- a/python/sglang/srt/models/deepseek_v4_platform_stage.py
++++ b/python/sglang/srt/models/deepseek_v4_platform_stage.py
+@@ -115,7 +115,9 @@ class NonCudaDecoderMixin:
+             return
+         self._next_layer = None
+         if isinstance(next_layer, NonCudaDecoderMixin) and next_layer.engram is None:
+-            self._next_layer = next_layer
++            # This is a non-owning execution edge. Registering the next layer
++            # as a child would rename its parameters for every later update.
++            object.__setattr__(self, "_next_layer", next_layer)
+
+     def refresh_mhc_norm_weight_cache(self):
+         super().refresh_mhc_norm_weight_cache()
 diff --git a/python/sglang/srt/hardware_backend/npu/attention/qsa.py b/python/sglang/srt/hardware_backend/npu/attention/qsa.py
 index 499766d..18cbdab 100644
 --- a/python/sglang/srt/hardware_backend/npu/attention/qsa.py
