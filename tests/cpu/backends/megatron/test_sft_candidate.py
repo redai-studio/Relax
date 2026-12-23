@@ -2,7 +2,9 @@
 
 import hashlib
 import os
+import time
 from argparse import Namespace
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import torch
@@ -209,6 +211,27 @@ def replay_job(job):
     return reset, control
 
 
+def _apply_at_boundary(control, plan, revision, boundary):
+    body = dict(plan_id=plan["id"], expected_revision=revision)
+
+    def apply():
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if control.status(plan["id"])["phase"] == "planned":
+                return control.apply(body, str(revision))
+            time.sleep(0.005)
+        pytest.fail("Reset plan did not complete")
+
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(apply)
+        boundary()
+        request = future.result()
+    assert control.status(request["id"])["phase"] != "queued"
+    assert control.status(request["id"])["step"] == control.status(plan["id"])["step"]
+    assert control.apply(body, str(revision)) == request
+    return request
+
+
 def test_resident_reset_repeats_adam_update_and_preserves_live_batch(replay_job):
     from relax.hot_tune.megatron.trial_step import MeasuredStep
 
@@ -250,11 +273,7 @@ def test_resident_reset_repeats_adam_update_and_preserves_live_batch(replay_job)
         plan = control.plan(
             dict(target="sft.resident_reset", expected_revision=rev, candidate=dict(steps=1, digest=None)), None
         )
-        reset.session.before_step(1)
-        body = dict(plan_id=plan["id"], expected_revision=rev)
-        request = control.apply(body, str(rev))
-        reset.run(1, {"tokens": torch.tensor([5.0])}, train)
-        assert control.apply(body, str(rev)) == request
+        request = _apply_at_boundary(control, plan, rev, lambda: reset.run(1, {"tokens": torch.tensor([5.0])}, train))
         receipt = control.status(request["id"])
         assert receipt["phase"] == "completed" and receipt["active_revision"] == rev + 2
         assert observed[-2] == observed[0]
@@ -274,9 +293,7 @@ def test_resident_reset_cancellation_reverts_candidate_before_live_step(replay_j
         ),
         None,
     )
-    reset.session.before_step(1)
-    request = control.apply(dict(plan_id=plan["id"], expected_revision=0), None)
-    reset.session.before_step(2)
+    request = _apply_at_boundary(control, plan, 0, lambda: reset.session.before_step(1))
     value = torch.ones(1)
     assert actor.model[0](value) == 2 * actor.model[0].weight
     with pytest.raises(HTTPException) as error:
@@ -321,9 +338,7 @@ def test_resident_reset_profiles_only_selected_segment_step(replay_job, monkeypa
     )
     body = dict(target="sft.resident_reset", expected_revision=0, candidate=candidate)
     plan = control.plan(body, None)
-    session.before_step(2)
-    request = control.apply(dict(plan_id=plan["id"], expected_revision=0), None)
-    reset.run(3, batches[-1], train)
+    request = _apply_at_boundary(control, plan, 0, lambda: reset.run(3, batches[-1], train))
     receipt = control.status(request["id"])
     assert receipt["phase"] == ("completed" if match else "rejected")
     assert receipt["profile"]["phase"] == ("completed" if match else "failed")

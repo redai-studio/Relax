@@ -441,10 +441,14 @@ class MegatronUpdateSession:
                 if self.window_end is None or self.revision == previous:
                     return
                 self.window_end = None
-            elif request["id"] not in self.plans or not getattr(
-                self.targets.get(request["target"]), "window_steps", 0
-            ):
-                return
+            else:
+                planned = self.plans.get(request["id"])
+                if planned is None or not planned[2].supported:
+                    return
+                # Replay owns its own window. Wait for apply here, before consuming another live batch.
+                target = self.targets.get(request["target"])
+                if target is None or (target is not self.resident_reset and not getattr(target, "window_steps", 0)):
+                    return
             if index == 2:
                 return
             followup = [None, None]
