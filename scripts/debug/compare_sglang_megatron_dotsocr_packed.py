@@ -56,7 +56,7 @@ import torch.distributed as dist
 
 # Reuse single-GPU helpers verbatim.
 sys.path.insert(0, str(Path(__file__).parent))
-from compare_sglang_megatron_dotsocr import (  # noqa: E402
+from compare_sglang_megatron_dotsocr import (
     DEFAULT_SYSTEM_PROMPT,
     DTYPE_MAP,
     DumpRecord,

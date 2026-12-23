@@ -400,7 +400,7 @@ class NCCLTestActor:
     def teardown(self) -> bool:
         try:
             dist.destroy_process_group()
-        except Exception:  # noqa: BLE001 — best-effort cleanup
+        except Exception:
             pass
         return True
 

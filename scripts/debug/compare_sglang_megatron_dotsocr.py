@@ -645,7 +645,7 @@ def _print_provider_vs_hf_config(provider, hf_config) -> None:
         hf_n, pv_n = _norm(hf_v), _norm(pv_v)
         annot = isinstance(hf_n, str) and (hf_n.startswith("N/A") or "(" in hf_n)
         ok = "✓" if annot else ("✓" if hf_n == pv_n else "✗ MISMATCH")
-        print(f"  {name:<28} {str(hf_n):<35} {str(pv_n):<35} {ok}")
+        print(f"  {name:<28} {hf_n!s:<35} {pv_n!s:<35} {ok}")
     print()
 
 
@@ -703,13 +703,13 @@ def _check_megatron_weights_vs_hf(args: argparse.Namespace, bridge, model) -> No
     print(f"\n  --- layer 0 weights ({len(layer0)} tensors) ---")
     print(f"  {'name':<55} {'shape_mg':<20} {'shape_hf':<20} {'cos':>10} {'|Δ|mean':>10} {'|Δ|max':>10}")
     for name, smg, shf, cos, dm, dx in sorted(layer0, key=lambda r: r[0]):
-        print(f"  {name:<55} {str(smg):<20} {str(shf):<20} {cos:>10.6f} {dm:>10.6f} {dx:>10.6f}")
+        print(f"  {name:<55} {smg!s:<20} {shf!s:<20} {cos:>10.6f} {dm:>10.6f} {dx:>10.6f}")
 
     bad = [r for r in rows if (not (r[3] != r[3])) and (r[3] < 0.999 or r[5] > 0.01)]
     bad.sort(key=lambda r: (r[3], -r[5]))
     print(f"\n  --- worst {min(30, len(bad))} weights across full model (cos<0.999 or |Δ|max>0.01) ---")
     for name, smg, shf, cos, dm, dx in bad[:30]:
-        print(f"  {name:<55} {str(smg):<20} {str(shf):<20} {cos:>10.6f} {dm:>10.6f} {dx:>10.6f}")
+        print(f"  {name:<55} {smg!s:<20} {shf!s:<20} {cos:>10.6f} {dm:>10.6f} {dx:>10.6f}")
     if not bad:
         print("  (none — all loaded weights round-trip cleanly to HF format)")
     print()
@@ -1398,7 +1398,7 @@ def _compare_megatron_qkv_split_vs_hf(mg_dict: dict, hf_dict: dict, aligned_n: i
         a, b = _trim_to_aligned_prefix(mg_t, hf_t, aligned_n)
         s = _stats_one_tensor(a, b)
         print(
-            f"  {label:<10} {str(tuple(mg_t.shape)):<20} {str(tuple(hf_t.shape)):<20} "
+            f"  {label:<10} {tuple(mg_t.shape)!s:<20} {tuple(hf_t.shape)!s:<20} "
             f"{s['cos']:>10.6f} {s['abs_mean']:>10.4f} {s['abs_max']:>10.4f}"
         )
     print()
@@ -1444,7 +1444,7 @@ def compare_intermediates(dump_dir: Path, aligned_n: int) -> None:
         if s["cos"] <= 0.999 and first_bad is None:
             first_bad = name
         print(
-            f"{name:<14} {str(s['shape_a']):<22} {str(s['shape_b']):<22} "
+            f"{name:<14} {s['shape_a']!s:<22} {s['shape_b']!s:<22} "
             f"{s['cos']:>10.6f} {s['abs_mean']:>10.4f} {s['abs_max']:>10.4f} {s['rel_mean']:>10.4f}{marker}"
         )
     if first_bad:
