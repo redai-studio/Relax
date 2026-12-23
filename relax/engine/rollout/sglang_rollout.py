@@ -781,14 +781,7 @@ async def _generate(
     )
 
     if args.use_rollout_indexer_replay and not evaluation:
-        setattr(
-            sample,
-            "rollout_indexer_topk",
-            _decode_rollout_indexer_topk(
-                output["meta_info"],
-                len(sample.tokens) - 1,
-            ),
-        )
+        sample.rollout_indexer_topk = _decode_rollout_indexer_topk(output["meta_info"], len(sample.tokens) - 1)
 
     sample.update_from_meta_info(args, output["meta_info"])
     _t_post_generate = monotonic() - _t_post_generate_start

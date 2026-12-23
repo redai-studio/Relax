@@ -74,7 +74,7 @@ def test_indexer_replay_disabled_does_not_change_sample_serialization():
 def test_indexer_replay_dynamic_sample_field_round_trips_when_enabled():
     sample = Sample(tokens=[1, 2])
     replay = np.array([[7, 8]], dtype=np.int32)
-    setattr(sample, "rollout_indexer_topk", replay)
+    sample.rollout_indexer_topk = replay
 
     restored = Sample.from_dict(sample.to_dict())
 
