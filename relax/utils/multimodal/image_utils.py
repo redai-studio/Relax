@@ -6,7 +6,7 @@ import math
 import time
 import urllib.parse
 from io import BytesIO
-from typing import Any, ByteString, Dict, Optional, Tuple, Union
+from typing import Any, Dict, Optional, Tuple, Union
 
 import numpy as np
 import requests
@@ -35,7 +35,8 @@ ImageFile.LOAD_TRUNCATED_IMAGES = True
 ImageInput = Union[
     Image.Image,
     np.ndarray,
-    ByteString,
+    bytes,
+    bytearray,
     str,
 ]
 
