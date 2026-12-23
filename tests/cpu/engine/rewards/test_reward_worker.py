@@ -109,9 +109,11 @@ class TestOpenR1MMSymbolicVerification:
 
     def test_boxed_answer_correct(self):
         assert get_openr1mm_rule_based_reward("The answer is \\boxed{7}", "7") == 1.0
+        assert get_openr1mm_rule_based_reward("\\boxed{7}", "7") == 1.0
 
     def test_boxed_answer_wrong(self):
         assert get_openr1mm_rule_based_reward("The answer is \\boxed{8}", "7") == 0.0
+        assert get_openr1mm_rule_based_reward("\\boxed{8}", "7") == 0.0
 
     def test_fraction_equivalence(self):
         assert get_openr1mm_rule_based_reward("\\frac{1}{2}", "0.5") == 1.0
@@ -136,6 +138,7 @@ class TestOpenR1MMStringMatching:
 
     def test_answer_tag_in_response_only(self):
         assert get_openr1mm_rule_based_reward("<answer>hello</answer>", "hello") == 1.0
+        assert get_openr1mm_rule_based_reward("<answer>Paris</answer>", "Paris") == 1.0
 
     def test_plain_text_exact_match(self):
         assert get_openr1mm_rule_based_reward("Paris", "Paris") == 1.0
@@ -219,18 +222,6 @@ class TestRewardWorkerDirect:
         self.worker = RewardWorker.remote()
         yield
         ray.kill(self.worker)
-
-    def test_openr1mm_correct(self):
-        result = ray.get(self.worker.compute.remote("openr1mm", "\\boxed{7}", "7"))
-        assert result == 1.0
-
-    def test_openr1mm_wrong(self):
-        result = ray.get(self.worker.compute.remote("openr1mm", "\\boxed{8}", "7"))
-        assert result == 0.0
-
-    def test_openr1mm_string_match(self):
-        result = ray.get(self.worker.compute.remote("openr1mm", "<answer>Paris</answer>", "Paris"))
-        assert result == 1.0
 
     def test_openr1mm_fraction(self):
         result = ray.get(self.worker.compute.remote("openr1mm", "\\frac{1}{2}", "0.5"))
