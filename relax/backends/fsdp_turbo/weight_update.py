@@ -667,26 +667,40 @@ class FSDPTurboUpdateWeight:
         self._shard_p2p_mode_decision: str | None = None
         self._shard_p2p_sync_seq: int = 0
 
-    def _close_unified_shard_p2p(self, *, retire_engines: bool = False) -> None:
+    def _close_unified_shard_p2p(
+        self,
+        *,
+        retire_engines: bool = False,
+        new_rollout_engines: Sequence[ActorHandle] | None = None,
+    ) -> None:
         driver = self._shard_p2p_unified_driver
         launcher = self._shard_p2p_unified_rpc_launcher
         try:
             if driver is not None:
-                retire = bool(retire_engines and self.rollout_engines and launcher is not None)
-                try:
-                    driver.close(
-                        retire_engines=retire,
-                        rollout_engines=self.rollout_engines if retire else None,
-                        rpc_launcher=launcher,
-                        rpc_waiter=lambda refs: ray.get(list(refs)),
-                    )
-                except Exception as exc:
-                    if not retire:
-                        raise
-                    logger.warning(
-                        "[fsdp_turbo] Unified Shard P2P retire failed during reconnect (proceeding with fresh engines): %s",
-                        exc,
-                    )
+                engines_to_retire: list[ActorHandle] = []
+                exp_counts: list[int] | None = None
+                if retire_engines and self.rollout_engines and launcher is not None:
+                    if new_rollout_engines is not None:
+                        surviving = [
+                            (eng, self._engine_gpu_counts[i] if i < len(self._engine_gpu_counts) else None)
+                            for i, eng in enumerate(self.rollout_engines)
+                            if any(eng == new_eng for new_eng in new_rollout_engines)
+                        ]
+                        engines_to_retire = [eng for eng, _ in surviving]
+                        if surviving and all(cnt is not None for _, cnt in surviving):
+                            exp_counts = [int(cnt) for _, cnt in surviving if cnt is not None]
+                    else:
+                        engines_to_retire = list(self.rollout_engines)
+                        if len(self._engine_gpu_counts) == len(engines_to_retire):
+                            exp_counts = list(self._engine_gpu_counts)
+                retire = bool(engines_to_retire)
+                driver.close(
+                    retire_engines=retire,
+                    rollout_engines=engines_to_retire if retire else None,
+                    expected_gpu_counts=exp_counts if retire else None,
+                    rpc_launcher=launcher,
+                    rpc_waiter=lambda refs: ray.get(list(refs)),
+                )
         finally:
             self._shard_p2p_unified_driver = None
             self._shard_p2p_unified_source = None
@@ -709,7 +723,10 @@ class FSDPTurboUpdateWeight:
 
         Every engine must share a Ray node with a training actor.
         """
-        self._close_unified_shard_p2p(retire_engines=bool(self.rollout_engines))
+        self._close_unified_shard_p2p(
+            retire_engines=bool(self.rollout_engines),
+            new_rollout_engines=rollout_engines,
+        )
         if list(rollout_engines) != self.rollout_engines:
             self.param_filter.reset()
         self.rollout_engines = list(rollout_engines)
@@ -1028,7 +1045,7 @@ class FSDPTurboUpdateWeight:
         self,
         *,
         device: torch.device,
-        verify: bool,
+        audit: Any | None = None,
         timings: dict[str, float] | None = None,
         export_descriptor: Callable[[str, tuple[int, ...]], Any] | None = None,
         preserve_fp32_predicate: Callable[[str], bool] | None = None,
@@ -1103,7 +1120,12 @@ class FSDPTurboUpdateWeight:
                         has_cast_specs=bool(bres.cast_specs),
                     )
                 except Exception:
-                    if not (driver.poisoned or (driver.pool is not None and driver.pool.poisoned)):
+                    any_poisoned = int(driver.poisoned or (driver.pool is not None and driver.pool.poisoned))
+                    if dist.is_initialized():
+                        pf = torch.tensor([any_poisoned], dtype=torch.int32, device="cpu")
+                        dist.all_reduce(pf, op=dist.ReduceOp.MAX, group=world_group)
+                        any_poisoned = int(pf.item())
+                    if not any_poisoned:
                         driver.close()
                         self._shard_p2p_unified_driver = self._shard_p2p_unified_rpc_launcher = None
                     raise
@@ -1128,8 +1150,22 @@ class FSDPTurboUpdateWeight:
         except Exception as exc:
             refresh_err = str(exc) or type(exc).__name__
 
-        self._shard_p2p_sync_seq += 1
+        def _clear_schedule() -> None:
+            self._shard_p2p_unified_driver.schedule = None
+
         with _wsync_stage(timings, "unified_direct_s"):
+            if audit is not None:
+                self._shard_p2p_sync_seq += 1
+                audit.run_pre_sync_verify(
+                    self._shard_p2p_unified_driver,
+                    version=self._shard_p2p_sync_seq,
+                    source_tensors=src_tensors,
+                    sync_rpc_launcher=self._shard_p2p_unified_rpc_launcher,
+                    on_error=_clear_schedule,
+                    cast_specs=self._shard_p2p_unified_source.cast_specs,
+                    preflight_error=refresh_err,
+                )
+            self._shard_p2p_sync_seq += 1
             try:
                 self._shard_p2p_unified_driver.sync_direct_weights(
                     version=self._shard_p2p_sync_seq,
@@ -1139,21 +1175,10 @@ class FSDPTurboUpdateWeight:
                     rpc_waiter=rpc_waiter,
                     verify=False,
                     cast_specs=self._shard_p2p_unified_source.cast_specs,
-                    preflight_error=refresh_err,
+                    preflight_error=None if audit is not None else refresh_err,
                 )
-                if verify:
-                    self._shard_p2p_sync_seq += 1
-                    self._shard_p2p_unified_driver.sync_direct_weights(
-                        version=self._shard_p2p_sync_seq,
-                        source_tensors=src_tensors,
-                        rollout_engines=self.rollout_engines,
-                        async_rpc_launcher=self._shard_p2p_unified_rpc_launcher,
-                        rpc_waiter=rpc_waiter,
-                        verify=True,
-                        cast_specs=self._shard_p2p_unified_source.cast_specs,
-                    )
             except Exception:
-                self._shard_p2p_unified_driver.schedule = None
+                _clear_schedule()
                 raise
         ds = self._shard_p2p_unified_source.direct_raw_params
         return frozenset(rn for rn, _ in self._named_weights() if _strip_turbo_param_prefix(rn) in ds)
@@ -1336,8 +1361,143 @@ class FSDPTurboUpdateWeight:
             logger.info(
                 "[fsdp_turbo] rollout offload without a weights CPU backup: re-sending frozen weights every round"
             )
-        num_chunks = 0
-        verify_sp2p = bool(getattr(self.args, "check_shard_p2p_weight_consistency", False))
+
+        def _stream_native_weights(
+            skip_raw: frozenset[str] | None, *, skip_experts_if_all_direct: bool, settled: bool
+        ) -> int:
+            streamed = 0
+            pending: tuple[list[ObjectRef], list[dict]] | None = None
+            pending_error = None
+            settle_confirmed = bool(settled)
+            with _wsync_stage(timings, "dense_stream_s"):
+                try:
+                    dense_iter = _iter_weight_chunks(
+                        self._named_weights,
+                        dense_bucket_bytes,
+                        device,
+                        _sglang_param_dtype(self.args),
+                        skip_frozen=self._skip_frozen_params(),
+                        skip_experts=expert_stream,
+                        skip_raw_params=skip_raw,
+                    )
+                    for chunk in dense_iter:
+                        # Materialize, serialize and gather the next window while the
+                        # engine loads the previous one. Submit only after its ACK.
+                        preparation_error = None
+                        with _wsync_stage(timings, "dense_serialize_gather_s"):
+                            try:
+                                # Dense full-tensor chunks are identical on every
+                                # rank; only the gather source serializes one copy
+                                # — but only when the gather group shares one
+                                # node: the replicated path's /dev/shm handles are
+                                # local to the source node, so a multi-node
+                                # engine's other workers could never open them.
+                                packets, payloads = self._prepare_chunk_for_engine(
+                                    chunk, device, replicated=self._ipc_same_node, timings=timings, stage="dense"
+                                )
+                            except Exception as exc:
+                                packets, payloads = [], []
+                                preparation_error = f"chunk {streamed}: {exc}; {getattr(exc, '__notes__', [])}"
+                        chunk_bytes = sum(t.numel() * t.element_size() for _, t in chunk)
+                        if (
+                            not settle_confirmed
+                            and self.args.offload_rollout
+                            and self._ipc_gather_group is not None
+                            and rank == self._ipc_gather_src
+                            and not (skip_raw and chunk_bytes <= 64 * 1024 * 1024)
+                        ):
+                            # The gather source posts the chunks; give the engine's
+                            # background weight swap-in (TMS DMA) a last bounded
+                            # chance to drain before the draft expert load's
+                            # param-sized temporaries hit the device floor. Only
+                            # the offload_rollout mode swaps weights through TMS,
+                            # so without it this poll always burns its full
+                            # timeout for an event that never lands.
+                            try:
+                                with _wsync_stage(timings, "engine_memory_settle_s"):
+                                    settled_s = _wait_engine_memory_settle(_SETTLE_TIMEOUT_S)
+                                settle_confirmed = True
+                                if settled_s > 1.0:
+                                    logger.info(
+                                        f"[fsdp_turbo] waited {settled_s:.1f}s for engine memory settle before chunk {streamed}"
+                                    )
+                            except Exception as exc:
+                                preparation_error = preparation_error or f"engine memory settle: {exc}"
+                        if pending is not None:
+                            with _wsync_stage(timings, "dense_ack_s"):
+                                error = self._finish_chunk(pending)
+                            pending = None
+                            self._check_errors(pending_error or error)
+                        pending_error = preparation_error
+                        if pending_error is not None:
+                            pending = ([], payloads)
+                        else:
+                            try:
+                                pending = (self._submit_chunk_to_engine(packets), payloads)
+                            except Exception as exc:
+                                pending = ([], payloads)
+                                pending_error = f"chunk {streamed}: {exc}; {getattr(exc, '__notes__', [])}"
+                        del payloads
+                        streamed += 1
+                        del chunk
+                finally:
+                    if pending is not None:
+                        with _wsync_stage(timings, "dense_ack_s"):
+                            error = self._finish_chunk(pending)
+                        self._check_errors(pending_error or error)
+
+            with _wsync_stage(timings, "ple_stream_s"):
+                streamed += self._sync_ple_chunks(
+                    device,
+                    buffer_size_bytes,
+                    group_rank,
+                    num_ple_shards,
+                    load_frozen_ple_from_hf,
+                    timings,
+                )
+
+            if expert_stream and not (
+                skip_experts_if_all_direct
+                and skip_raw
+                and not getattr(self, "_shard_p2p_unified_has_fallback_experts", True)
+            ):
+                # Dense-stream collectives (full_tensor over the whole mesh) must
+                # finish on every rank before the expert stream issues its EFS-dim
+                # or full-tensor expert gathers, or a rank still unsharding a
+                # dense tensor deadlocks against one already waiting inside an
+                # expert collective.
+                with _wsync_stage(timings, "stream_barrier_s"):
+                    dist.barrier(group=get_gloo_group())
+                with _wsync_stage(timings, "expert_stream_s"):
+                    streamed += self._sync_local_expert_chunks(
+                        device,
+                        buffer_size_bytes,
+                        timings,
+                        skip_raw_params=skip_raw,
+                    )
+            return streamed
+
+        audit: Any | None = None
+        if (
+            sp2p_mode == "unified"
+            and getattr(self.args, "check_shard_p2p_weight_consistency", False)
+            and self.weight_version == 1
+        ):
+            from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import ConsistencyAuditSession
+
+            audit = ConsistencyAuditSession.capture_native_baseline(
+                engines=self.rollout_engines,
+                rank=rank,
+                gloo_group=get_gloo_group(),
+                rpc_launcher=_make_shard_p2p_rpc_launcher(self.rollout_engines, self._engine_gpu_counts),
+                rpc_waiter=lambda refs: ray.get(list(refs)),
+                label="FSDPTurbo Shard P2P",
+                run_native_sync=lambda: (
+                    _stream_native_weights(None, skip_experts_if_all_direct=False, settled=False),
+                    dist.barrier(group=get_gloo_group()),
+                ),
+            )
+
         direct_raw_params: frozenset[str] = frozenset()
         direct_settled = False
         if sp2p_mode == "unified":
@@ -1355,7 +1515,7 @@ class FSDPTurboUpdateWeight:
                     return None
 
             free_before, t_direct0 = (_probe_free() if settle_probe else None), time.monotonic()
-            direct_raw_params = self._run_unified_shard_p2p_direct(device=device, verify=verify_sp2p, timings=timings)
+            direct_raw_params = self._run_unified_shard_p2p_direct(device=device, audit=audit, timings=timings)
             with _wsync_stage(timings, "stream_barrier_s"):
                 dist.barrier(group=get_gloo_group())
             free_after = _probe_free() if (settle_probe and direct_raw_params and free_before is not None) else None
@@ -1364,118 +1524,17 @@ class FSDPTurboUpdateWeight:
                 and (time.monotonic() - t_direct0) >= 0.5
                 and abs(free_after - free_before) <= _SETTLE_SLACK_BYTES
             )
-        pending: tuple[list[ObjectRef], list[dict]] | None = None
-        pending_error = None
-        settle_confirmed = bool(sp2p_mode == "unified" and direct_raw_params and direct_settled)
-        with _wsync_stage(timings, "dense_stream_s"):
-            try:
-                dense_iter = _iter_weight_chunks(
-                    self._named_weights,
-                    dense_bucket_bytes,
-                    device,
-                    _sglang_param_dtype(self.args),
-                    skip_frozen=self._skip_frozen_params(),
-                    skip_experts=expert_stream,
-                    skip_raw_params=direct_raw_params or None,
-                )
-                for chunk in dense_iter:
-                    # Materialize, serialize and gather the next window while the
-                    # engine loads the previous one. Submit only after its ACK.
-                    preparation_error = None
-                    with _wsync_stage(timings, "dense_serialize_gather_s"):
-                        try:
-                            # Dense full-tensor chunks are identical on every
-                            # rank; only the gather source serializes one copy
-                            # — but only when the gather group shares one
-                            # node: the replicated path's /dev/shm handles are
-                            # local to the source node, so a multi-node
-                            # engine's other workers could never open them.
-                            packets, payloads = self._prepare_chunk_for_engine(
-                                chunk, device, replicated=self._ipc_same_node, timings=timings, stage="dense"
-                            )
-                        except Exception as exc:
-                            packets, payloads = [], []
-                            preparation_error = f"chunk {num_chunks}: {exc}; {getattr(exc, '__notes__', [])}"
-                    chunk_bytes = sum(t.numel() * t.element_size() for _, t in chunk)
-                    if (
-                        not settle_confirmed
-                        and self.args.offload_rollout
-                        and self._ipc_gather_group is not None
-                        and rank == self._ipc_gather_src
-                        and not (sp2p_mode == "unified" and direct_raw_params and chunk_bytes <= 64 * 1024 * 1024)
-                    ):
-                        # The gather source posts the chunks; give the engine's
-                        # background weight swap-in (TMS DMA) a last bounded
-                        # chance to drain before the draft expert load's
-                        # param-sized temporaries hit the device floor. Only
-                        # the offload_rollout mode swaps weights through TMS,
-                        # so without it this poll always burns its full
-                        # timeout for an event that never lands.
-                        try:
-                            with _wsync_stage(timings, "engine_memory_settle_s"):
-                                settled = _wait_engine_memory_settle(_SETTLE_TIMEOUT_S)
-                            settle_confirmed = True
-                            if settled > 1.0:
-                                logger.info(
-                                    f"[fsdp_turbo] waited {settled:.1f}s for engine memory settle before chunk {num_chunks}"
-                                )
-                        except Exception as exc:
-                            preparation_error = preparation_error or f"engine memory settle: {exc}"
-                    if pending is not None:
-                        with _wsync_stage(timings, "dense_ack_s"):
-                            error = self._finish_chunk(pending)
-                        pending = None
-                        self._check_errors(pending_error or error)
-                    pending_error = preparation_error
-                    if pending_error is not None:
-                        pending = ([], payloads)
-                    else:
-                        try:
-                            pending = (self._submit_chunk_to_engine(packets), payloads)
-                        except Exception as exc:
-                            pending = ([], payloads)
-                            pending_error = f"chunk {num_chunks}: {exc}; {getattr(exc, '__notes__', [])}"
-                    del payloads
-                    num_chunks += 1
-                    del chunk
-            finally:
-                if pending is not None:
-                    with _wsync_stage(timings, "dense_ack_s"):
-                        error = self._finish_chunk(pending)
-                    self._check_errors(pending_error or error)
 
-        with _wsync_stage(timings, "ple_stream_s"):
-            num_chunks += self._sync_ple_chunks(
-                device,
-                buffer_size_bytes,
-                group_rank,
-                num_ple_shards,
-                load_frozen_ple_from_hf,
-                timings,
-            )
-
-        if expert_stream and not (
-            sp2p_mode == "unified"
-            and direct_raw_params
-            and not getattr(self, "_shard_p2p_unified_has_fallback_experts", True)
-        ):
-            # Dense-stream collectives (full_tensor over the whole mesh) must
-            # finish on every rank before the expert stream issues its EFS-dim
-            # or full-tensor expert gathers, or a rank still unsharding a
-            # dense tensor deadlocks against one already waiting inside an
-            # expert collective.
-            with _wsync_stage(timings, "stream_barrier_s"):
-                dist.barrier(group=get_gloo_group())
-            with _wsync_stage(timings, "expert_stream_s"):
-                num_chunks += self._sync_local_expert_chunks(
-                    device,
-                    buffer_size_bytes,
-                    timings,
-                    skip_raw_params=direct_raw_params or None,
-                )
+        num_chunks = _stream_native_weights(
+            direct_raw_params or None,
+            skip_experts_if_all_direct=(sp2p_mode == "unified"),
+            settled=bool(sp2p_mode == "unified" and direct_raw_params and direct_settled),
+        )
 
         with _wsync_stage(timings, "final_barrier_s"):
             dist.barrier(group=get_gloo_group())
+        if audit is not None:
+            audit.verify_final()
         # The engine publishes its weight version only here: chunks carry no
         # inline version (the engine would publish the first successfully
         # applied chunk's version immediately, so a mid-stream failure would

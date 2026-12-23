@@ -906,109 +906,150 @@ def _handle_prepare_rx_and_relay(model: torch.nn.Module, cmd: Mapping[str, Any])
 
 
 def _sync_collective_peer_status(
-    coll_store: Any, key_prefix: str, group_rank: int, world_size: int, local_err: str | None
+    coll_store: Any,
+    key_prefix: str,
+    group_rank: int,
+    world_size: int,
+    local_err: str | None,
+    *,
+    timeout_s: float = 120.0,
 ) -> str | None:
-    """Exchange per-member readiness/errors via the shared collective TCPStore
-    before entering a blocking HCCL/NCCL collective."""
+    """Atomic shared-decision barrier via TCPStore before HCCL/NCCL collectives.
+
+    Transitions ``<key_prefix>:decision`` exactly once from empty to either
+    ``commit`` (when all ``world_size`` healthy members arrive before any abort)
+    or ``abort:<reason>`` (when any member fails locally or times out). Every
+    member — including a latecomer arriving after a peer timed out — observes
+    the same final decision and never enters a blocking collective alone.
+    """
     if coll_store is None or world_size <= 1:
         return local_err
-    coll_store.set(f"{key_prefix}:{group_rank}", "ok" if local_err is None else f"err:{local_err[:240]}")
-    peer_err: str | None = None
-    for peer_rank in range(world_size):
-        raw = coll_store.get(f"{key_prefix}:{peer_rank}").decode("utf-8", errors="replace")
-        if raw.startswith("err:") and peer_err is None:
-            peer_err = f"replica collective peer rank={peer_rank} failed: {raw[4:]}"
-    return local_err or peer_err
+    dec_key = f"{key_prefix}:decision"
+    ready_key = f"{key_prefix}:ready"
+
+    def _decode(raw: Any) -> str:
+        return raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+
+    if local_err is not None:
+        try:
+            coll_store.compare_set(dec_key, "", f"abort:rank={group_rank}: {local_err[:200]}")
+        except Exception:
+            pass
+        return local_err
+    cnt = int(coll_store.add(ready_key, 1))
+    if cnt >= world_size:
+        dec = _decode(coll_store.compare_set(dec_key, "", "commit"))
+    else:
+        try:
+            coll_store.wait([dec_key], timedelta(seconds=max(0.05, float(timeout_s))))
+            dec = _decode(coll_store.get(dec_key))
+        except Exception:
+            dec = _decode(
+                coll_store.compare_set(
+                    dec_key, "", f"abort:rank={group_rank} timed out waiting for peers ({timeout_s:.1f}s)"
+                )
+            )
+    if dec == "commit":
+        return None
+    return f"replica collective aborted: {dec[6:] if dec.startswith('abort:') else dec}"
 
 
 def _handle_bind_schedule(model: torch.nn.Module, cmd: Mapping[str, Any], tp_rank: int) -> dict[str, Any]:
     state: _ShardP2PReceiverState = model._relax_shard_p2p_state
-    if state.pool.poisoned or state.collective_poisoned:
-        raise RuntimeError(f"Rollout rank={state.rollout_rank} StagingPool is poisoned; worker restart required")
-    state.close_replica_collective()
     my_key = str(state.rollout_rank)
-    ipc_handles = cmd.get("ipc_handles_by_dst", {}).get(my_key, {})
-    active_ipc_srcs = {int(s) for s in ipc_handles}
-    for stale_src in sorted(set(state.pool.imported_ipc_bufs) - active_ipc_srcs):
-        state.pool.release_source_ipc(stale_src)
-    for src_rank_str, ipc_payload in ipc_handles.items():
-        state.pool.import_source_ipc(int(src_rank_str), ipc_payload)
-    for ch in state.local_channels.values():
-        ch.close()
-    state.local_channels.clear()
-    for src_rank_str, shm_name in cmd.get("ipc_signal_names_by_dst", {}).get(my_key, {}).items():
-        state.local_channels[int(src_rank_str)] = LocalIpcSignalChannel(str(shm_name), create=False)
-
-    active_relay_leaders = cmd.get("active_relay_leaders")
-    should_clear_relay_out = bool(cmd.get("clear_relay_out", False)) or (
-        active_relay_leaders is not None and state.rollout_rank not in {int(r) for r in active_relay_leaders}
-    )
-    if should_clear_relay_out:
-        for ch in state.relay_out_channels.values():
-            ch.close()
-        state.relay_out_channels.clear()
-    relay_ipc_handles = cmd.get("relay_ipc_handles_by_dst", {}).get(my_key, {})
-    active_relay_srcs = {int(r) for r in relay_ipc_handles}
-    for stale_relay in sorted(set(state.pool.imported_relay_ipc_bufs) - active_relay_srcs):
-        state.pool.release_relay_ipc(stale_relay)
-    for relay_rank_str, ipc_payload in relay_ipc_handles.items():
-        state.pool.import_relay_ipc(int(relay_rank_str), ipc_payload)
-    for ch in state.relay_in_channels.values():
-        ch.close()
-    state.relay_in_channels.clear()
-    for item in cmd.get("relay_in_signals_by_dst", {}).get(my_key, ()):
-        relay_r = int(item["relay_rank"])
-        raw_srcs = item.get("src_ranks")
-        src_ranks = [int(s) for s in raw_srcs] if raw_srcs is not None else [int(item["src_rank"])]
-        state.relay_in_channels[relay_r] = MultiplexedIpcSignalChannel(
-            str(item["shm_name"]), create=False, src_ranks=src_ranks
-        )
-
-    actor_endpoints = cmd.get("actor_endpoints", {})
-    remote_srcs_by_dst = cmd.get("remote_srcs_by_dst")
-    if remote_srcs_by_dst is not None:
-        needed_srcs = {str(s) for s in remote_srcs_by_dst.get(my_key, ())}
-        actor_endpoints = {k: v for k, v in actor_endpoints.items() if k in needed_srcs}
-    peer_map = {int(src_rank_str): peer_meta for src_rank_str, peer_meta in actor_endpoints.items()}
-    sorted_peers = sorted(peer_map)
-    rot = state.rollout_rank % len(sorted_peers) if len(sorted_peers) > 1 else 0
-    state.pool.sync_peers(peer_map, peer_order=sorted_peers[rot:] + sorted_peers[:rot])
-    state.pool.clear_live_pack_cache()
-    slots_bin_by_dst = cmd.get("slots_bin_by_dst") or {}
-    param_table = cmd.get("param_table") or ()
-    state.slots = decode_dst_scatters_binary(slots_bin_by_dst.get(my_key, ""), state.rollout_rank, param_table)
-    state.slot_dst_keys = tuple(
-        dict.fromkeys(
-            op.dst_key
-            for s in state.slots
-            for rects in (
-                s.local_ipc_scatters.get(state.rollout_rank, ()),
-                s.remote_scatters.get(state.rollout_rank, ()),
-            )
-            for op in rects
-        )
-    )
-    if _is_accel_device(state.pool.device) and state.scatter_stream is None:
-        with _tms_disable_ctx():
-            _accel_module(state.pool.device).set_device(state.pool.device)
-            state.scatter_stream = _accel_module(state.pool.device).Stream(device=state.pool.device)
-    state.scatter_backend = resolve_scatter_backend(state.pool.device, cmd.get("scatter_backend"))
-    state.topology_fingerprint = str(cmd.get("topology_fingerprint", ""))
-    state.eplb_dynamic = bool(cmd.get("eplb_dynamic", False)) or is_eplb_dynamic()
-    eplb_fps_map = cmd.get("eplb_fingerprints_by_dst")
-    if isinstance(eplb_fps_map, Mapping) and my_key in eplb_fps_map:
-        state.bound_eplb_fingerprint = str(eplb_fps_map[my_key])
-    else:
-        state.bound_eplb_fingerprint = expert_location_fingerprint()
-    if state.eplb_dynamic and not state.bound_eplb_fingerprint:
-        raise RuntimeError("Dynamic EPLB bind_schedule requires a non-empty expert_location_fingerprint")
-    state.allgather_leader_rank = int(cmd.get("rank_to_leader", {}).get(my_key, state.rollout_rank))
-    state.allgather_params = tuple(cmd.get("allgather_params", ()))
-    live_params = {n: p.detach() for n, p in model.named_parameters(remove_duplicate=False)}
-    state.slot_param_caps = {}
     coll_cfg = (cmd.get("replica_collective_by_dst") or {}).get(my_key)
     prep_err: str | None = None
+    coll_steps: tuple[Any, ...] = ()
+    param_caps: dict[str, ParamCap] = {}
+    pack_rects: tuple[Any, ...] = ()
+    coll_digest = ""
+    buf0: torch.Tensor | None = None
+    buf1: torch.Tensor | None = None
+    coll_streams: tuple[Any, Any] | None = None
+    coll_events: tuple[Any, ...] | None = None
     try:
+        if state.pool.poisoned or state.collective_poisoned:
+            raise RuntimeError(f"Rollout rank={state.rollout_rank} StagingPool is poisoned; worker restart required")
+        state.close_replica_collective()
+        ipc_handles = cmd.get("ipc_handles_by_dst", {}).get(my_key, {})
+        active_ipc_srcs = {int(s) for s in ipc_handles}
+        for stale_src in sorted(set(state.pool.imported_ipc_bufs) - active_ipc_srcs):
+            state.pool.release_source_ipc(stale_src)
+        for src_rank_str, ipc_payload in ipc_handles.items():
+            state.pool.import_source_ipc(int(src_rank_str), ipc_payload)
+        for ch in state.local_channels.values():
+            ch.close()
+        state.local_channels.clear()
+        for src_rank_str, shm_name in cmd.get("ipc_signal_names_by_dst", {}).get(my_key, {}).items():
+            state.local_channels[int(src_rank_str)] = LocalIpcSignalChannel(str(shm_name), create=False)
+
+        active_relay_leaders = cmd.get("active_relay_leaders")
+        should_clear_relay_out = bool(cmd.get("clear_relay_out", False)) or (
+            active_relay_leaders is not None and state.rollout_rank not in {int(r) for r in active_relay_leaders}
+        )
+        if should_clear_relay_out:
+            for ch in state.relay_out_channels.values():
+                ch.close()
+            state.relay_out_channels.clear()
+        relay_ipc_handles = cmd.get("relay_ipc_handles_by_dst", {}).get(my_key, {})
+        active_relay_srcs = {int(r) for r in relay_ipc_handles}
+        for stale_relay in sorted(set(state.pool.imported_relay_ipc_bufs) - active_relay_srcs):
+            state.pool.release_relay_ipc(stale_relay)
+        for relay_rank_str, ipc_payload in relay_ipc_handles.items():
+            state.pool.import_relay_ipc(int(relay_rank_str), ipc_payload)
+        for ch in state.relay_in_channels.values():
+            ch.close()
+        state.relay_in_channels.clear()
+        for item in cmd.get("relay_in_signals_by_dst", {}).get(my_key, ()):
+            relay_r = int(item["relay_rank"])
+            raw_srcs = item.get("src_ranks")
+            src_ranks = [int(s) for s in raw_srcs] if raw_srcs is not None else [int(item["src_rank"])]
+            state.relay_in_channels[relay_r] = MultiplexedIpcSignalChannel(
+                str(item["shm_name"]), create=False, src_ranks=src_ranks
+            )
+
+        actor_endpoints = cmd.get("actor_endpoints", {})
+        remote_srcs_by_dst = cmd.get("remote_srcs_by_dst")
+        if remote_srcs_by_dst is not None:
+            needed_srcs = {str(s) for s in remote_srcs_by_dst.get(my_key, ())}
+            actor_endpoints = {k: v for k, v in actor_endpoints.items() if k in needed_srcs}
+        peer_map = {int(src_rank_str): peer_meta for src_rank_str, peer_meta in actor_endpoints.items()}
+        sorted_peers = sorted(peer_map)
+        rot = state.rollout_rank % len(sorted_peers) if len(sorted_peers) > 1 else 0
+        state.pool.sync_peers(peer_map, peer_order=sorted_peers[rot:] + sorted_peers[:rot])
+        state.pool.clear_live_pack_cache()
+        slots_bin_by_dst = cmd.get("slots_bin_by_dst") or {}
+        param_table = cmd.get("param_table") or ()
+        state.slots = decode_dst_scatters_binary(slots_bin_by_dst.get(my_key, ""), state.rollout_rank, param_table)
+        state.slot_dst_keys = tuple(
+            dict.fromkeys(
+                op.dst_key
+                for s in state.slots
+                for rects in (
+                    s.local_ipc_scatters.get(state.rollout_rank, ()),
+                    s.remote_scatters.get(state.rollout_rank, ()),
+                )
+                for op in rects
+            )
+        )
+        if _is_accel_device(state.pool.device) and state.scatter_stream is None:
+            with _tms_disable_ctx():
+                _accel_module(state.pool.device).set_device(state.pool.device)
+                state.scatter_stream = _accel_module(state.pool.device).Stream(device=state.pool.device)
+        state.scatter_backend = resolve_scatter_backend(state.pool.device, cmd.get("scatter_backend"))
+        state.topology_fingerprint = str(cmd.get("topology_fingerprint", ""))
+        state.eplb_dynamic = bool(cmd.get("eplb_dynamic", False)) or is_eplb_dynamic()
+        eplb_fps_map = cmd.get("eplb_fingerprints_by_dst")
+        if isinstance(eplb_fps_map, Mapping) and my_key in eplb_fps_map:
+            state.bound_eplb_fingerprint = str(eplb_fps_map[my_key])
+        else:
+            state.bound_eplb_fingerprint = expert_location_fingerprint()
+        if state.eplb_dynamic and not state.bound_eplb_fingerprint:
+            raise RuntimeError("Dynamic EPLB bind_schedule requires a non-empty expert_location_fingerprint")
+        state.allgather_leader_rank = int(cmd.get("rank_to_leader", {}).get(my_key, state.rollout_rank))
+        state.allgather_params = tuple(cmd.get("allgather_params", ()))
+        live_params = {n: p.detach() for n, p in model.named_parameters(remove_duplicate=False)}
+        state.slot_param_caps = {}
         if state.slots:
             validate_slot_rects_against_params(
                 state.slots,
@@ -1017,56 +1058,30 @@ def _handle_bind_schedule(model: torch.nn.Module, cmd: Mapping[str, Any], tp_ran
                 expected_device=state.pool.device,
                 param_caps_out=state.slot_param_caps,
             )
-    except Exception as exc:
-        if not coll_cfg:
-            raise
-        prep_err = str(exc) or type(exc).__name__
-
-    if coll_cfg:
-        mip = str(coll_cfg["master_ip"])
-        mport = int(coll_cfg["master_port"])
-        gname = str(coll_cfg["group_name"])
-        grank = int(coll_cfg["group_rank"])
-        wsize = int(coll_cfg["world_size"])
-        bbytes = int(coll_cfg["bucket_bytes"])
-        device = state.pool.device
-        coll_steps: tuple[Any, ...] = ()
-        param_caps: dict[str, ParamCap] = {}
-        pack_rects: tuple[Any, ...] = ()
-        coll_digest = ""
-        if prep_err is None:
-            try:
-                coll_steps = decode_collective_steps_binary(
-                    str(coll_cfg.get("steps_bin", "")),
-                    param_table,
-                    bucket_bytes=bbytes,
-                    world_size=wsize,
-                    require_non_empty=True,
-                )
-                validate_collective_rects_against_params(
-                    coll_steps,
-                    live_params,
-                    bucket_bytes=bbytes,
-                    expected_device=device,
-                    param_caps_out=param_caps,
-                )
-                pack_rects = tuple(
-                    _invert_collective_rects(s.unpack_rects) if s.owner_group_rank == grank else () for s in coll_steps
-                )
-                coll_digest = collective_steps_digest(gname, grank, wsize, bbytes, coll_steps)
-            except Exception as exc:
-                prep_err = str(exc) or type(exc).__name__
-        coll_backend = "hccl" if device.type == "npu" else ("nccl" if device.type == "cuda" else "gloo")
-        coll_pg, buf0, buf1 = None, None, None
-        coll_streams: tuple[Any, Any] | None = None
-        coll_events: tuple[Any, ...] | None = None
-        try:
-            coll_store = dist.TCPStore(
-                host_name=mip, port=mport, is_master=False, wait_for_workers=False, timeout=timedelta(seconds=120)
+        if coll_cfg:
+            gname = str(coll_cfg["group_name"])
+            grank = int(coll_cfg["group_rank"])
+            wsize = int(coll_cfg["world_size"])
+            bbytes = int(coll_cfg["bucket_bytes"])
+            device = state.pool.device
+            coll_steps = decode_collective_steps_binary(
+                str(coll_cfg.get("steps_bin", "")),
+                param_table,
+                bucket_bytes=bbytes,
+                world_size=wsize,
+                require_non_empty=True,
             )
-            gate_err = _sync_collective_peer_status(coll_store, f"{gname}:bind", grank, wsize, prep_err)
-            if gate_err is not None:
-                raise RuntimeError(gate_err)
+            validate_collective_rects_against_params(
+                coll_steps,
+                live_params,
+                bucket_bytes=bbytes,
+                expected_device=device,
+                param_caps_out=param_caps,
+            )
+            pack_rects = tuple(
+                _invert_collective_rects(s.unpack_rects) if s.owner_group_rank == grank else () for s in coll_steps
+            )
+            coll_digest = collective_steps_digest(gname, grank, wsize, bbytes, coll_steps)
             with _tms_disable_ctx():
                 if _is_accel_device(device):
                     dev_mod = _accel_module(device)
@@ -1080,6 +1095,30 @@ def _handle_bind_schedule(model: torch.nn.Module, cmd: Mapping[str, Any], tp_ran
                     torch.zeros(bbytes, dtype=torch.uint8, device=device),
                     torch.zeros(bbytes, dtype=torch.uint8, device=device),
                 )
+    except Exception as exc:
+        if not coll_cfg:
+            raise
+        prep_err = str(exc) or type(exc).__name__
+
+    if coll_cfg:
+        mip = str(coll_cfg["master_ip"])
+        mport = int(coll_cfg["master_port"])
+        gname = str(coll_cfg["group_name"])
+        grank = int(coll_cfg["group_rank"])
+        wsize = int(coll_cfg["world_size"])
+        bbytes = int(coll_cfg["bucket_bytes"])
+        device = state.pool.device
+        coll_backend = "hccl" if device.type == "npu" else ("nccl" if device.type == "cuda" else "gloo")
+        coll_pg = None
+        try:
+            coll_store = dist.TCPStore(
+                host_name=mip, port=mport, is_master=False, wait_for_workers=False, timeout=timedelta(seconds=120)
+            )
+            gate_err = _sync_collective_peer_status(coll_store, f"{gname}:bind", grank, wsize, prep_err)
+            if gate_err is not None:
+                raise RuntimeError(gate_err)
+            assert buf0 is not None and buf1 is not None
+            with _tms_disable_ctx():
                 coll_pg = init_process_group(
                     backend=coll_backend,
                     store=PrefixStore(gname, coll_store),
@@ -1256,6 +1295,7 @@ def _handle_execute_sync(model: torch.nn.Module, cmd: Mapping[str, Any]) -> dict
             state.coll.group_rank,
             state.coll.world_size,
             stage1_err,
+            timeout_s=max(120.0, float(timeout_s)),
         )
         if gate_err is not None:
             raise RuntimeError(gate_err)

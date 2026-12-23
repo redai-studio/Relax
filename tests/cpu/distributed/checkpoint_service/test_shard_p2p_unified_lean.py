@@ -29,9 +29,7 @@ from relax.distributed.checkpoint_service.backends.shard_p2p import transport as
 from relax.distributed.checkpoint_service.backends.shard_p2p.layout import MatrixShard, TensorRegion
 
 
-# ---------------------------------------------------------------------------
 # Helpers & fakes
-# ---------------------------------------------------------------------------
 
 
 class _FakeHixlEngine:
@@ -141,9 +139,7 @@ def _load_weight_update():
             sys.modules.pop(k, None) if v is None else sys.modules.__setitem__(k, v)
 
 
-# ---------------------------------------------------------------------------
 # 1. Transport (HIXL FabricMem + NIXL)
-# ---------------------------------------------------------------------------
 
 
 def test_transport_hixl_and_nixl_lifecycle() -> None:
@@ -472,9 +468,7 @@ def test_staging_h2d_cast_cache_ipc_and_collective_gpu(monkeypatch: pytest.Monke
     assert len(bad) == 1 and torch.equal(dst_t, src_t)
 
 
-# ---------------------------------------------------------------------------
 # 6. ColocateDriver NPU validation, FRACTAL_NZ gate, and retire
-# ---------------------------------------------------------------------------
 
 
 def test_colocate_driver_npu_gates_and_retire() -> None:
@@ -576,14 +570,32 @@ def test_weight_update_mode_skip_and_param_caps(monkeypatch: pytest.MonkeyPatch)
     upd._shard_p2p_mode_decision, upd._engine_server_infos = None, [{}]
     assert upd._select_shard_p2p_mode() == "native"
 
-    # Regression: _close_unified_shard_p2p(retire_engines=True) delegates to driver.close() and resets state
+    # Regression: retire only surviving old engines and propagate surviving retire failure
     close_calls: list[dict[str, Any]] = []
+    dead_e, live_e, fresh_e = object(), object(), object()
+    upd.rollout_engines, upd._engine_gpu_counts = [dead_e, live_e], [8, 8]
     upd._shard_p2p_unified_driver = SimpleNamespace(close=lambda **kw: close_calls.append(kw))
-    upd._shard_p2p_unified_source = object()
-    upd._shard_p2p_unified_rpc_launcher = lambda _e, _c: None
-    upd._close_unified_shard_p2p(retire_engines=True)
-    assert len(close_calls) == 1 and close_calls[0]["retire_engines"] is True
+    upd._shard_p2p_unified_source, upd._shard_p2p_unified_rpc_launcher = object(), lambda _e, _c: None
+    upd._close_unified_shard_p2p(retire_engines=True, new_rollout_engines=[fresh_e, live_e])
+    assert close_calls[-1]["rollout_engines"] == [live_e] and close_calls[-1]["expected_gpu_counts"] == [8]
     assert upd._shard_p2p_unified_driver is None and upd._shard_p2p_unified_source is None
+    upd._shard_p2p_unified_driver = SimpleNamespace(
+        close=lambda **_kw: (_ for _ in ()).throw(RuntimeError("poisoned"))
+    )
+    upd._shard_p2p_unified_rpc_launcher = lambda _e, _c: None
+    with pytest.raises(RuntimeError, match="poisoned"):
+        upd._close_unified_shard_p2p(retire_engines=True, new_rollout_engines=[live_e])
+
+    # Atomic TCPStore collective gate: timeout aborts latecomer; commit requires all healthy peers
+    cstore, _ = cd._create_collective_tcp_store("127.0.0.1", timeout_s=5.0)
+    assert "aborted" in (ldr._sync_collective_peer_status(cstore, "g:t", 1, 2, None, timeout_s=0.05) or "")
+    assert "aborted" in (ldr._sync_collective_peer_status(cstore, "g:t", 0, 2, None, timeout_s=0.05) or "")
+    assert "boom" in (ldr._sync_collective_peer_status(cstore, "g:e", 0, 2, "boom", timeout_s=0.5) or "")
+    assert "boom" in (ldr._sync_collective_peer_status(cstore, "g:e", 1, 2, None, timeout_s=0.5) or "")
+    cstore.add("g:ok:ready", 1)
+    assert ldr._sync_collective_peer_status(cstore, "g:ok", 1, 2, None, timeout_s=0.5) is None
+    monkeypatch.setenv("SLIME_HOST_IP", "192.0.2.99")
+    assert cd._resolve_collective_store_host_ip() != "192.0.2.99"
 
     p_w = torch.arange(12, dtype=torch.bfloat16).view(4, 3)
     step = sc.ReplicaCollectiveStep(0, 0, 24, (sc.RectOp("coll_buf", "w", 0, 0, 4, 6, 6, 6, 2),))
@@ -602,9 +614,7 @@ def test_weight_update_mode_skip_and_param_caps(monkeypatch: pytest.MonkeyPatch)
         st.validate_collective_param_caps(caps, {"w": torch.zeros(4, 3, dtype=torch.float16)}, bucket_bytes=64)
 
 
-# ---------------------------------------------------------------------------
 # 8. Model-agnostic layer-level KDA / GDN / MLA / Vision adapters
-# ---------------------------------------------------------------------------
 
 
 def test_layer_level_kda_gdn_mla_adapters() -> None:

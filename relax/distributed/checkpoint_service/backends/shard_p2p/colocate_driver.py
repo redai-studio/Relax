@@ -19,7 +19,6 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
-from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 
 from .common import SHARD_P2P_LOADER, endpoint_identity_dict
@@ -394,6 +393,8 @@ class ConsistencyAuditSession:
         sync_rpc_launcher: Callable[[Any, list[tuple[str, torch.Tensor]]], Any],
         on_error: Callable[[], None] | None = None,
         quant_recipes: Mapping[str, Any] | None = None,
+        cast_specs: Mapping[str, tuple[torch.dtype, torch.dtype]] | None = None,
+        preflight_error: str | None = None,
     ) -> None:
         try:
             driver.sync_direct_weights(
@@ -404,6 +405,8 @@ class ConsistencyAuditSession:
                 rpc_waiter=self.rpc_waiter,
                 verify=True,
                 quant_recipes=quant_recipes,
+                cast_specs=cast_specs,
+                preflight_error=preflight_error,
             )
         except Exception:
             if on_error is not None:
@@ -478,10 +481,11 @@ def _resolve_replica_collective(
 
 
 def _resolve_collective_store_host_ip() -> str:
-    """Resolve TCPStore master IP supporting IPv4, IPv6, SLIME_HOST_IP, and Ray."""
-    slime_ip = str(getattr(Envs, "SLIME_HOST_IP", "") or "").strip()
-    if slime_ip:
-        return slime_ip
+    """Resolve local worker IP for the Stage-2 collective TCPStore (IPv4/IPv6).
+
+    Prefer the local Ray node IP (matching ``update_weight_from_distributed``),
+    then local host interface detection, rather than cluster head ``SLIME_HOST_IP``.
+    """
     try:
         import ray
 
@@ -1534,6 +1538,7 @@ class ShardP2PDriver:
         *,
         retire_engines: bool = False,
         rollout_engines: Sequence[Any] | None = None,
+        expected_gpu_counts: Sequence[int] | None = None,
         rpc_launcher: Callable[[Any, list[tuple[str, torch.Tensor]]], Any] | None = None,
         rpc_waiter: Callable[[Sequence[Any]], Any] | None = None,
         timeout_s: float = 15.0,
@@ -1542,9 +1547,16 @@ class ShardP2PDriver:
         engines = tuple(rollout_engines) if rollout_engines is not None else self._bound_engines
         if retire_engines and engines and rpc_launcher is not None and rpc_waiter is not None:
             exp = (
-                self._bound_engine_gpu_counts
-                if (self._bound_engine_gpu_counts is not None and len(self._bound_engine_gpu_counts) == len(engines))
-                else None
+                tuple(int(c) for c in expected_gpu_counts)
+                if expected_gpu_counts is not None and len(expected_gpu_counts) == len(engines)
+                else (
+                    self._bound_engine_gpu_counts
+                    if (
+                        self._bound_engine_gpu_counts is not None
+                        and len(self._bound_engine_gpu_counts) == len(engines)
+                    )
+                    else None
+                )
             )
             try:
                 retire_rollout_engines(
