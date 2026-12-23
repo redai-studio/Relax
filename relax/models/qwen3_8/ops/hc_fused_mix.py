@@ -163,7 +163,36 @@ def _log_mfsdp_mix(has_inject: bool) -> None:
     get_logger(__name__).info("MFSDP fused HC mix active (injection projection=%s)", has_inject)
 
 
-def fused_mix(self: Any, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+def _is_triton_shape(self: Any, hidden_states: torch.Tensor) -> bool:
+    """Check whether `self` and `hidden_states` satisfy Triton HC mix geometry
+    without running parameter publication hooks or cloning weights."""
+    if self.n != 4 or hidden_states.ndim != 3 or hidden_states.shape[1] != 1:
+        return False
+    width = hidden_states.shape[-1]
+    if width <= 0 or width % self.n != 0 or width // self.n > 4096:
+        return False
+    norm_w = getattr(getattr(self, "hc_norm", None), "weight", None)
+    down_w = getattr(getattr(self, "input_mix_weight_down", None), "weight", None)
+    up_w = getattr(getattr(self, "input_mix_weight_up", None), "weight", None)
+    if norm_w is None or down_w is None or up_w is None or down_w.ndim != 2 or up_w.ndim != 2:
+        return False
+    rank = down_w.shape[0]
+    if rank <= 0:
+        return False
+    inject_mod = getattr(self, "block_inject_weight", None)
+    inject_w = getattr(inject_mod, "weight", None) if inject_mod is not None else None
+    if inject_mod is not None and inject_w is None:
+        return False
+    return (
+        norm_w.shape == (width,)
+        and down_w.shape == (rank, width)
+        and up_w.shape == (width, rank)
+        and (inject_w is None or inject_w.shape == (self.n, width))
+    )
+
+
+def _prepare_mix_weights(self: Any) -> list[torch.Tensor]:
+    """Publish and 16-byte-align HC mix weights for DDP or Megatron-FSDP."""
     from megatron.core import utils as mcore_utils
 
     ensure_ready = getattr(mcore_utils, "ensure_params_ready", None)
@@ -191,7 +220,13 @@ def fused_mix(self: Any, hidden_states: torch.Tensor) -> tuple[torch.Tensor, tor
         weights = [weight.view_as(weight) for weight in weights]
     else:
         weights = [weight.detach() for weight in weights]
-    weights = [weight.clone() if weight.data_ptr() % 16 else weight for weight in weights]
+    return [weight.clone() if weight.data_ptr() % 16 else weight for weight in weights]
+
+
+def fused_mix(self: Any, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+    from megatron.core import utils as mcore_utils
+
+    weights = _prepare_mix_weights(self)
     inject = weights[3] if len(weights) == 4 else None
     fixed_width = (
         hidden_states.shape[1:] == (1, 10240)
@@ -203,20 +238,7 @@ def fused_mix(self: Any, hidden_states: torch.Tensor) -> tuple[torch.Tensor, tor
     # The Triton reductions are masked by per-stream width, independent of
     # model names and projection rank. Bound the reduction block to the range
     # covered by this path; larger widths retain the compiled fallback.
-    width = hidden_states.shape[-1]
-    rank = weights[1].shape[0]
-    triton_shape = (
-        self.n == 4
-        and hidden_states.shape[1] == 1
-        and width > 0
-        and width % self.n == 0
-        and width // self.n <= 4096
-        and rank > 0
-        and weights[0].shape == (width,)
-        and weights[1].shape == (rank, width)
-        and weights[2].shape == (width, rank)
-        and (inject is None or inject.shape == (self.n, width))
-    )
+    triton_shape = _is_triton_shape(self, hidden_states)
     if triton_shape and Envs.RELAX_QWEN38_HC_TRITON_MIX:
         from relax.models.qwen3_8.ops.hc_triton_mix import triton_mix
 
@@ -262,47 +284,19 @@ def fused_mix_with_residual(
     backward residual-add.
 
     Returns ``None`` when the input does not match the fast Triton path so the
-    caller falls back to the standard forward path.
+    caller falls back to the standard forward path without running duplicate
+    parameter hooks or clones.
     """
-    if os.environ.get("RELAX_QWEN38_HC_RECOMPUTE", "0") == "1":
+    if (
+        os.environ.get("RELAX_QWEN38_HC_RECOMPUTE", "0") == "1"
+        or not Envs.RELAX_QWEN38_HC_FUSED_MIX
+        or not Envs.RELAX_QWEN38_HC_TRITON_MIX
+        or not Envs.RELAX_QWEN38_HC_TRITON_FUSED_AUTOGRAD
+        or not _is_triton_shape(self, hidden_states)
+    ):
         return None
-    from megatron.core import utils as mcore_utils
-
-    ensure_ready = getattr(mcore_utils, "ensure_params_ready", None)
-    from relax.backends.megatron.fused_linear_ce import _is_mfsdp_hook
-
-    weights = []
-    for module in (self.hc_norm, self.input_mix_weight_down, self.input_mix_weight_up, self.block_inject_weight):
-        if module is None:
-            continue
-        for hook in module._forward_pre_hooks.values():
-            if _is_mfsdp_hook(hook, "_pre_forward_param_unshard"):
-                hook(module, (), {})
-        weights.append(module.weight)
-    if ensure_ready is not None:
-        ensure_ready(weights)
-    if torch.is_grad_enabled():
-        weights = [weight.view_as(weight) for weight in weights]
-    else:
-        weights = [weight.detach() for weight in weights]
-    weights = [weight.clone() if weight.data_ptr() % 16 else weight for weight in weights]
+    weights = _prepare_mix_weights(self)
     inject = weights[3] if len(weights) == 4 else None
-    width = hidden_states.shape[-1]
-    rank = weights[1].shape[0]
-    triton_shape = (
-        self.n == 4
-        and hidden_states.shape[1] == 1
-        and width > 0
-        and width % self.n == 0
-        and width // self.n <= 4096
-        and rank > 0
-        and weights[0].shape == (width,)
-        and weights[1].shape == (rank, width)
-        and weights[2].shape == (width, rank)
-        and (inject is None or inject.shape == (self.n, width))
-    )
-    if not (triton_shape and Envs.RELAX_QWEN38_HC_TRITON_MIX and Envs.RELAX_QWEN38_HC_TRITON_FUSED_AUTOGRAD):
-        return None
     from relax.models.qwen3_8.ops.hc_triton_mix import triton_mix_with_residual
 
     return triton_mix_with_residual(hidden_states, *weights[:3], inject, self.n, self.norm_eps)

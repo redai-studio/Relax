@@ -399,6 +399,226 @@ def _pad_rows_to_8(weight: torch.Tensor) -> tuple[torch.Tensor, int]:
     return torch.cat((weight, weight.new_zeros((pad, weight.shape[1]))), dim=0), pad
 
 
+def _fused_triton_mix_forward_impl(
+    ctx,
+    x: torch.Tensor,
+    norm_weight: torch.Tensor,
+    down_weight: torch.Tensor,
+    up_weight: torch.Tensor,
+    inject_weight: torch.Tensor | None,
+    n: int,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    dim = norm_weight.numel()
+    c = dim // n
+    x_2d = x.reshape(-1, dim).contiguous()
+    w_1d = norm_weight.reshape(dim).contiguous()
+    m = x_2d.shape[0]
+    block = triton.next_power_of_2(c)
+    norm_warps = 2 if block <= 256 else (4 if block <= 1024 else 8)
+    mix_warps = 4 if block <= 1024 else 8
+    prefused = consume_prefused_norm(x, norm_weight, float(eps))
+    if prefused is not None and m > 0:
+        normed, rstd = prefused
+    else:
+        normed = torch.empty((m, dim), dtype=x.dtype, device=x.device)
+        rstd = torch.empty((m, n), dtype=torch.float32, device=x.device)
+        if m > 0:
+            _grouped_rms_norm_fwd[(m, n)](
+                x_2d,
+                w_1d,
+                normed,
+                rstd,
+                x_2d.stride(0),
+                float(eps),
+                G=n,
+                C=c,
+                BLOCK=block,
+                ZERO_CENTERED=True,
+                num_warps=norm_warps,
+            )
+
+    r_dim = down_weight.shape[0]
+    if inject_weight is not None:
+        w_cat, _ = _pad_rows_to_8(torch.cat((down_weight, inject_weight), dim=0))
+        proj_all = F.linear(normed, w_cat)
+        down_lin = proj_all[:, :r_dim].contiguous()
+        inj_lin = proj_all[:, r_dim : r_dim + n].contiguous()
+        inject = 2.0 * torch.sigmoid(inj_lin.float() * (1.0 / n))
+    else:
+        down_lin = F.linear(normed, down_weight).contiguous()
+        inj_lin = None
+        inject = None
+
+    down = torch.empty_like(down_lin)
+    n_el = down_lin.numel()
+    if n_el > 0:
+        _hc_scale_silu_fwd[(triton.cdiv(n_el, 1024),)](down_lin, down, 1.0 / n, n_el, BLOCK=1024, num_warps=4)
+
+    up_out = F.linear(down, up_weight).contiguous()
+    y = torch.empty((m, c), dtype=x.dtype, device=x.device)
+    if m > 0:
+        _hc_mix_and_reduce_fwd[(m,)](up_out, normed, y, N=n, C=c, BLOCK=block, num_warps=mix_warps)
+
+    ctx.save_for_backward(
+        x_2d,
+        w_1d,
+        rstd,
+        normed,
+        down_lin,
+        down,
+        up_out,
+        down_weight,
+        up_weight,
+        inject_weight,
+        inj_lin,
+    )
+    ctx.n = n
+    ctx.c = c
+    ctx.x_shape = x.shape
+    ctx.w_shape = norm_weight.shape
+    out_y = y.reshape(*x.shape[:-1], c)
+    out_inj = None if inject is None else inject.reshape(*x.shape[:-1], n)
+    return out_y, out_inj
+
+
+def _fused_triton_mix_backward_impl(
+    ctx,
+    grad_y: torch.Tensor | None,
+    grad_inj: torch.Tensor | None,
+    grad_res: torch.Tensor | None = None,
+):
+    (
+        x_2d,
+        w_1d,
+        rstd,
+        normed,
+        down_lin,
+        down,
+        up_out,
+        down_weight,
+        up_weight,
+        inject_weight,
+        inj_lin,
+    ) = ctx.saved_tensors
+    n = ctx.n
+    c = ctx.c
+    m, dim = normed.shape
+    block = triton.next_power_of_2(c)
+    norm_warps = 2 if block <= 256 else (4 if block <= 1024 else 8)
+    mix_warps = 4 if block <= 1024 else 8
+
+    need_x, need_nw, need_dw, need_uw, need_iw = ctx.needs_input_grad[:5]
+    need_dnorm = need_x or need_nw
+
+    if grad_y is not None and m > 0:
+        dy_2d = grad_y.reshape(m, c).contiguous()
+        dup = torch.empty_like(up_out)
+        dnorm = torch.empty_like(normed)
+        _hc_mix_and_reduce_bwd[(m,)](up_out, normed, dy_2d, dup, dnorm, N=n, C=c, BLOCK=block, num_warps=mix_warps)
+        d_down = torch.matmul(dup, up_weight)
+        d_up_weight = torch.matmul(dup.T, down) if need_uw else None
+        d_down_lin = torch.empty_like(down_lin)
+        n_el = down_lin.numel()
+        if n_el > 0:
+            _hc_scale_silu_bwd[(triton.cdiv(n_el, 1024),)](
+                down_lin, d_down, d_down_lin, 1.0 / n, n_el, BLOCK=1024, num_warps=4
+            )
+    else:
+        dnorm = torch.zeros_like(normed) if need_dnorm else None
+        d_up_weight = torch.zeros_like(up_weight) if need_uw else None
+        d_down_lin = torch.zeros_like(down_lin) if (need_dnorm or need_dw) else None
+
+    has_inj_grad = inject_weight is not None and grad_inj is not None and m > 0
+    if has_inj_grad:
+        sig = torch.sigmoid(inj_lin.float() * (1.0 / n))
+        d_inj_lin = (grad_inj.reshape(m, n).float() * (2.0 / n) * sig * (1.0 - sig)).to(normed.dtype)
+        r_dim = down_weight.shape[0]
+        pad = (-(r_dim + n)) % 8
+        if pad > 0:
+            d_proj_all = torch.cat((d_down_lin, d_inj_lin, d_inj_lin.new_zeros((m, pad))), dim=1)
+            w_cat = torch.cat((down_weight, inject_weight, inject_weight.new_zeros((pad, dim))), dim=0)
+        else:
+            d_proj_all = torch.cat((d_down_lin, d_inj_lin), dim=1)
+            w_cat = torch.cat((down_weight, inject_weight), dim=0)
+        if need_dnorm:
+            torch.addmm(dnorm, d_proj_all, w_cat, out=dnorm)
+        if need_dw or need_iw:
+            d_w_cat = torch.matmul(d_proj_all.T, normed)
+            d_down_weight = d_w_cat[:r_dim] if need_dw else None
+            d_inject_weight = d_w_cat[r_dim : r_dim + n] if need_iw else None
+        else:
+            d_down_weight = None
+            d_inject_weight = None
+    else:
+        if need_dnorm and m > 0 and d_down_lin is not None:
+            torch.addmm(dnorm, d_down_lin, down_weight, out=dnorm)
+        d_down_weight = (
+            (torch.matmul(d_down_lin.T, normed) if m > 0 else torch.zeros_like(down_weight)) if need_dw else None
+        )
+        d_inject_weight = torch.zeros_like(inject_weight) if (inject_weight is not None and need_iw) else None
+
+    if need_dnorm:
+        if m > 0:
+            dx = torch.empty_like(x_2d)
+            nsplit = min(m, 512 if n == 1 else 256)
+            dw_part = torch.empty((nsplit, dim), dtype=torch.float32, device=x_2d.device)
+            if grad_res is not None and need_x:
+                gr_2d = grad_res.reshape(m, dim).contiguous()
+                _grouped_rms_norm_bwd_add[(nsplit, n)](
+                    x_2d,
+                    w_1d,
+                    dnorm,
+                    rstd,
+                    gr_2d,
+                    dx,
+                    dw_part,
+                    x_2d.stride(0),
+                    m,
+                    NSPLIT=nsplit,
+                    G=n,
+                    C=c,
+                    BLOCK=block,
+                    ZERO_CENTERED=True,
+                    num_warps=norm_warps,
+                )
+            else:
+                _grouped_rms_norm_bwd[(nsplit, n)](
+                    x_2d,
+                    w_1d,
+                    dnorm,
+                    rstd,
+                    dx,
+                    dw_part,
+                    x_2d.stride(0),
+                    m,
+                    NSPLIT=nsplit,
+                    G=n,
+                    C=c,
+                    BLOCK=block,
+                    ZERO_CENTERED=True,
+                    num_warps=norm_warps,
+                )
+            d_norm_weight = dw_part.sum(dim=0).to(w_1d.dtype).reshape(ctx.w_shape) if need_nw else None
+            dx_out = dx.reshape(ctx.x_shape) if need_x else None
+        else:
+            dx_out = (
+                (
+                    grad_res.reshape(ctx.x_shape)
+                    if grad_res is not None
+                    else torch.empty_like(x_2d).reshape(ctx.x_shape)
+                )
+                if need_x
+                else None
+            )
+            d_norm_weight = torch.zeros(ctx.w_shape, dtype=w_1d.dtype, device=w_1d.device) if need_nw else None
+    else:
+        dx_out = grad_res.reshape(ctx.x_shape) if (need_x and grad_res is not None) else None
+        d_norm_weight = None
+
+    return dx_out, d_norm_weight, d_down_weight, d_up_weight, d_inject_weight, None, None
+
+
 class _FusedTritonMix(torch.autograd.Function):
     """Single-autograd HC mix fusing ``[down_weight; inject_weight]`` and
     accumulating ``dnorm`` in-place via ``torch.addmm`` to eliminate redundant
@@ -419,181 +639,12 @@ class _FusedTritonMix(torch.autograd.Function):
         if not _FUSED_TRITON_MIX_LOGGED:
             _FUSED_TRITON_MIX_LOGGED = True
             logger.info("Fused HC Triton mix autograd active (RELAX_QWEN38_HC_TRITON_FUSED_AUTOGRAD=1).")
-        dim = norm_weight.numel()
-        c = dim // n
-        x_2d = x.reshape(-1, dim).contiguous()
-        w_1d = norm_weight.reshape(dim).contiguous()
-        m = x_2d.shape[0]
-        block = triton.next_power_of_2(c)
-        norm_warps = 2 if block <= 256 else (4 if block <= 1024 else 8)
-        mix_warps = 4 if block <= 1024 else 8
-        prefused = consume_prefused_norm(x, norm_weight, float(eps))
-        if prefused is not None and m > 0:
-            normed, rstd = prefused
-        else:
-            normed = torch.empty((m, dim), dtype=x.dtype, device=x.device)
-            rstd = torch.empty((m, n), dtype=torch.float32, device=x.device)
-            if m > 0:
-                _grouped_rms_norm_fwd[(m, n)](
-                    x_2d,
-                    w_1d,
-                    normed,
-                    rstd,
-                    x_2d.stride(0),
-                    float(eps),
-                    G=n,
-                    C=c,
-                    BLOCK=block,
-                    ZERO_CENTERED=True,
-                    num_warps=norm_warps,
-                )
-
-        r_dim = down_weight.shape[0]
-        if inject_weight is not None:
-            w_cat, _ = _pad_rows_to_8(torch.cat((down_weight, inject_weight), dim=0))
-            proj_all = F.linear(normed, w_cat)
-            down_lin = proj_all[:, :r_dim].contiguous()
-            inj_lin = proj_all[:, r_dim : r_dim + n].contiguous()
-            inject = 2.0 * torch.sigmoid(inj_lin.float() * (1.0 / n))
-        else:
-            down_lin = F.linear(normed, down_weight).contiguous()
-            inj_lin = None
-            inject = None
-
-        down = torch.empty_like(down_lin)
-        n_el = down_lin.numel()
-        if n_el > 0:
-            _hc_scale_silu_fwd[(triton.cdiv(n_el, 1024),)](down_lin, down, 1.0 / n, n_el, BLOCK=1024, num_warps=4)
-
-        up_out = F.linear(down, up_weight).contiguous()
-        y = torch.empty((m, c), dtype=x.dtype, device=x.device)
-        if m > 0:
-            _hc_mix_and_reduce_fwd[(m,)](up_out, normed, y, N=n, C=c, BLOCK=block, num_warps=mix_warps)
-
-        ctx.save_for_backward(
-            x_2d,
-            w_1d,
-            rstd,
-            normed,
-            down_lin,
-            down,
-            up_out,
-            down_weight,
-            up_weight,
-            inject_weight,
-            inj_lin,
-        )
-        ctx.n = n
-        ctx.c = c
-        ctx.x_shape = x.shape
-        ctx.w_shape = norm_weight.shape
-        out_y = y.reshape(*x.shape[:-1], c)
-        out_inj = None if inject is None else inject.reshape(*x.shape[:-1], n)
-        return out_y, out_inj
+        return _fused_triton_mix_forward_impl(ctx, x, norm_weight, down_weight, up_weight, inject_weight, n, eps)
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_y: torch.Tensor | None, grad_inj: torch.Tensor | None):
-        (
-            x_2d,
-            w_1d,
-            rstd,
-            normed,
-            down_lin,
-            down,
-            up_out,
-            down_weight,
-            up_weight,
-            inject_weight,
-            inj_lin,
-        ) = ctx.saved_tensors
-        n = ctx.n
-        c = ctx.c
-        m, dim = normed.shape
-        block = triton.next_power_of_2(c)
-        norm_warps = 2 if block <= 256 else (4 if block <= 1024 else 8)
-        mix_warps = 4 if block <= 1024 else 8
-
-        need_x, need_nw, need_dw, need_uw, need_iw = ctx.needs_input_grad[:5]
-        need_dnorm = need_x or need_nw
-
-        if grad_y is not None and m > 0:
-            dy_2d = grad_y.reshape(m, c).contiguous()
-            dup = torch.empty_like(up_out)
-            dnorm = torch.empty_like(normed)
-            _hc_mix_and_reduce_bwd[(m,)](up_out, normed, dy_2d, dup, dnorm, N=n, C=c, BLOCK=block, num_warps=mix_warps)
-            d_down = torch.matmul(dup, up_weight)
-            d_up_weight = torch.matmul(dup.T, down) if need_uw else None
-            d_down_lin = torch.empty_like(down_lin)
-            n_el = down_lin.numel()
-            if n_el > 0:
-                _hc_scale_silu_bwd[(triton.cdiv(n_el, 1024),)](
-                    down_lin, d_down, d_down_lin, 1.0 / n, n_el, BLOCK=1024, num_warps=4
-                )
-        else:
-            dnorm = torch.zeros_like(normed) if need_dnorm else None
-            d_up_weight = torch.zeros_like(up_weight) if need_uw else None
-            d_down_lin = torch.zeros_like(down_lin) if (need_dnorm or need_dw) else None
-
-        has_inj_grad = inject_weight is not None and grad_inj is not None and m > 0
-        if has_inj_grad:
-            sig = torch.sigmoid(inj_lin.float() * (1.0 / n))
-            d_inj_lin = (grad_inj.reshape(m, n).float() * (2.0 / n) * sig * (1.0 - sig)).to(normed.dtype)
-            r_dim = down_weight.shape[0]
-            pad = (-(r_dim + n)) % 8
-            if pad > 0:
-                d_proj_all = torch.cat((d_down_lin, d_inj_lin, d_inj_lin.new_zeros((m, pad))), dim=1)
-                w_cat = torch.cat((down_weight, inject_weight, inject_weight.new_zeros((pad, dim))), dim=0)
-            else:
-                d_proj_all = torch.cat((d_down_lin, d_inj_lin), dim=1)
-                w_cat = torch.cat((down_weight, inject_weight), dim=0)
-            if need_dnorm:
-                torch.addmm(dnorm, d_proj_all, w_cat, out=dnorm)
-            if need_dw or need_iw:
-                d_w_cat = torch.matmul(d_proj_all.T, normed)
-                d_down_weight = d_w_cat[:r_dim] if need_dw else None
-                d_inject_weight = d_w_cat[r_dim : r_dim + n] if need_iw else None
-            else:
-                d_down_weight = None
-                d_inject_weight = None
-        else:
-            if need_dnorm and m > 0 and d_down_lin is not None:
-                torch.addmm(dnorm, d_down_lin, down_weight, out=dnorm)
-            d_down_weight = (
-                (torch.matmul(d_down_lin.T, normed) if m > 0 else torch.zeros_like(down_weight)) if need_dw else None
-            )
-            d_inject_weight = torch.zeros_like(inject_weight) if (inject_weight is not None and need_iw) else None
-
-        if need_dnorm:
-            dx = torch.empty_like(x_2d)
-            if m > 0:
-                nsplit = min(m, 512 if n == 1 else 256)
-                dw_part = torch.empty((nsplit, dim), dtype=torch.float32, device=x_2d.device)
-                _grouped_rms_norm_bwd[(nsplit, n)](
-                    x_2d,
-                    w_1d,
-                    dnorm,
-                    rstd,
-                    dx,
-                    dw_part,
-                    x_2d.stride(0),
-                    m,
-                    NSPLIT=nsplit,
-                    G=n,
-                    C=c,
-                    BLOCK=block,
-                    ZERO_CENTERED=True,
-                    num_warps=norm_warps,
-                )
-                d_norm_weight = dw_part.sum(dim=0).to(w_1d.dtype).reshape(ctx.w_shape) if need_nw else None
-            else:
-                d_norm_weight = torch.zeros(ctx.w_shape, dtype=w_1d.dtype, device=w_1d.device) if need_nw else None
-            dx_out = dx.reshape(ctx.x_shape) if need_x else None
-        else:
-            dx_out = None
-            d_norm_weight = None
-
-        return dx_out, d_norm_weight, d_down_weight, d_up_weight, d_inject_weight, None, None
+        return _fused_triton_mix_backward_impl(ctx, grad_y, grad_inj, grad_res=None)
 
 
 def triton_mix(
@@ -635,210 +686,15 @@ class _FusedTritonMixWithResidual(torch.autograd.Function):
         if not _FUSED_RESIDUAL_ADD_LOGGED:
             _FUSED_RESIDUAL_ADD_LOGGED = True
             logger.info("Fused HC residual-add backward active (RELAX_QWEN38_HC_FUSED_RESIDUAL_ADD=1).")
-        dim = norm_weight.numel()
-        c = dim // n
-        x_2d = x.reshape(-1, dim).contiguous()
-        w_1d = norm_weight.reshape(dim).contiguous()
-        m = x_2d.shape[0]
-        block = triton.next_power_of_2(c)
-        norm_warps = 2 if block <= 256 else (4 if block <= 1024 else 8)
-        mix_warps = 4 if block <= 1024 else 8
-        prefused = consume_prefused_norm(x, norm_weight, float(eps))
-        if prefused is not None and m > 0:
-            normed, rstd = prefused
-        else:
-            normed = torch.empty((m, dim), dtype=x.dtype, device=x.device)
-            rstd = torch.empty((m, n), dtype=torch.float32, device=x.device)
-            if m > 0:
-                _grouped_rms_norm_fwd[(m, n)](
-                    x_2d,
-                    w_1d,
-                    normed,
-                    rstd,
-                    x_2d.stride(0),
-                    float(eps),
-                    G=n,
-                    C=c,
-                    BLOCK=block,
-                    ZERO_CENTERED=True,
-                    num_warps=norm_warps,
-                )
-
-        r_dim = down_weight.shape[0]
-        if inject_weight is not None:
-            w_cat, _ = _pad_rows_to_8(torch.cat((down_weight, inject_weight), dim=0))
-            proj_all = F.linear(normed, w_cat)
-            down_lin = proj_all[:, :r_dim].contiguous()
-            inj_lin = proj_all[:, r_dim : r_dim + n].contiguous()
-            inject = 2.0 * torch.sigmoid(inj_lin.float() * (1.0 / n))
-        else:
-            down_lin = F.linear(normed, down_weight).contiguous()
-            inj_lin = None
-            inject = None
-
-        down = torch.empty_like(down_lin)
-        n_el = down_lin.numel()
-        if n_el > 0:
-            _hc_scale_silu_fwd[(triton.cdiv(n_el, 1024),)](down_lin, down, 1.0 / n, n_el, BLOCK=1024, num_warps=4)
-
-        up_out = F.linear(down, up_weight).contiguous()
-        y = torch.empty((m, c), dtype=x.dtype, device=x.device)
-        if m > 0:
-            _hc_mix_and_reduce_fwd[(m,)](up_out, normed, y, N=n, C=c, BLOCK=block, num_warps=mix_warps)
-
-        ctx.save_for_backward(
-            x_2d,
-            w_1d,
-            rstd,
-            normed,
-            down_lin,
-            down,
-            up_out,
-            down_weight,
-            up_weight,
-            inject_weight,
-            inj_lin,
+        out_y, out_inj = _fused_triton_mix_forward_impl(
+            ctx, x, norm_weight, down_weight, up_weight, inject_weight, n, eps
         )
-        ctx.n = n
-        ctx.c = c
-        ctx.x_shape = x.shape
-        ctx.w_shape = norm_weight.shape
-        out_y = y.reshape(*x.shape[:-1], c)
-        out_inj = None if inject is None else inject.reshape(*x.shape[:-1], n)
         return out_y, out_inj, x.view_as(x)
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_y: torch.Tensor | None, grad_inj: torch.Tensor | None, grad_res: torch.Tensor | None):
-        (
-            x_2d,
-            w_1d,
-            rstd,
-            normed,
-            down_lin,
-            down,
-            up_out,
-            down_weight,
-            up_weight,
-            inject_weight,
-            inj_lin,
-        ) = ctx.saved_tensors
-        n = ctx.n
-        c = ctx.c
-        m, dim = normed.shape
-        block = triton.next_power_of_2(c)
-        norm_warps = 2 if block <= 256 else (4 if block <= 1024 else 8)
-        mix_warps = 4 if block <= 1024 else 8
-
-        need_x, need_nw, need_dw, need_uw, need_iw = ctx.needs_input_grad[:5]
-        need_dnorm = need_x or need_nw
-
-        if grad_y is not None and m > 0:
-            dy_2d = grad_y.reshape(m, c).contiguous()
-            dup = torch.empty_like(up_out)
-            dnorm = torch.empty_like(normed)
-            _hc_mix_and_reduce_bwd[(m,)](up_out, normed, dy_2d, dup, dnorm, N=n, C=c, BLOCK=block, num_warps=mix_warps)
-            d_down = torch.matmul(dup, up_weight)
-            d_up_weight = torch.matmul(dup.T, down) if need_uw else None
-            d_down_lin = torch.empty_like(down_lin)
-            n_el = down_lin.numel()
-            if n_el > 0:
-                _hc_scale_silu_bwd[(triton.cdiv(n_el, 1024),)](
-                    down_lin, d_down, d_down_lin, 1.0 / n, n_el, BLOCK=1024, num_warps=4
-                )
-        else:
-            dnorm = torch.zeros_like(normed) if need_dnorm else None
-            d_up_weight = torch.zeros_like(up_weight) if need_uw else None
-            d_down_lin = torch.zeros_like(down_lin) if (need_dnorm or need_dw) else None
-
-        has_inj_grad = inject_weight is not None and grad_inj is not None and m > 0
-        if has_inj_grad:
-            sig = torch.sigmoid(inj_lin.float() * (1.0 / n))
-            d_inj_lin = (grad_inj.reshape(m, n).float() * (2.0 / n) * sig * (1.0 - sig)).to(normed.dtype)
-            r_dim = down_weight.shape[0]
-            pad = (-(r_dim + n)) % 8
-            if pad > 0:
-                d_proj_all = torch.cat((d_down_lin, d_inj_lin, d_inj_lin.new_zeros((m, pad))), dim=1)
-                w_cat = torch.cat((down_weight, inject_weight, inject_weight.new_zeros((pad, dim))), dim=0)
-            else:
-                d_proj_all = torch.cat((d_down_lin, d_inj_lin), dim=1)
-                w_cat = torch.cat((down_weight, inject_weight), dim=0)
-            if need_dnorm:
-                torch.addmm(dnorm, d_proj_all, w_cat, out=dnorm)
-            if need_dw or need_iw:
-                d_w_cat = torch.matmul(d_proj_all.T, normed)
-                d_down_weight = d_w_cat[:r_dim] if need_dw else None
-                d_inject_weight = d_w_cat[r_dim : r_dim + n] if need_iw else None
-            else:
-                d_down_weight = None
-                d_inject_weight = None
-        else:
-            if need_dnorm and m > 0 and d_down_lin is not None:
-                torch.addmm(dnorm, d_down_lin, down_weight, out=dnorm)
-            d_down_weight = (
-                (torch.matmul(d_down_lin.T, normed) if m > 0 else torch.zeros_like(down_weight)) if need_dw else None
-            )
-            d_inject_weight = torch.zeros_like(inject_weight) if (inject_weight is not None and need_iw) else None
-
-        if need_dnorm:
-            if m > 0:
-                dx = torch.empty_like(x_2d)
-                nsplit = min(m, 512 if n == 1 else 256)
-                dw_part = torch.empty((nsplit, dim), dtype=torch.float32, device=x_2d.device)
-                if grad_res is not None and need_x:
-                    gr_2d = grad_res.reshape(m, dim).contiguous()
-                    _grouped_rms_norm_bwd_add[(nsplit, n)](
-                        x_2d,
-                        w_1d,
-                        dnorm,
-                        rstd,
-                        gr_2d,
-                        dx,
-                        dw_part,
-                        x_2d.stride(0),
-                        m,
-                        NSPLIT=nsplit,
-                        G=n,
-                        C=c,
-                        BLOCK=block,
-                        ZERO_CENTERED=True,
-                        num_warps=norm_warps,
-                    )
-                else:
-                    _grouped_rms_norm_bwd[(nsplit, n)](
-                        x_2d,
-                        w_1d,
-                        dnorm,
-                        rstd,
-                        dx,
-                        dw_part,
-                        x_2d.stride(0),
-                        m,
-                        NSPLIT=nsplit,
-                        G=n,
-                        C=c,
-                        BLOCK=block,
-                        ZERO_CENTERED=True,
-                        num_warps=norm_warps,
-                    )
-                d_norm_weight = dw_part.sum(dim=0).to(w_1d.dtype).reshape(ctx.w_shape) if need_nw else None
-                dx_out = dx.reshape(ctx.x_shape) if need_x else None
-            else:
-                dx_out = (
-                    (
-                        grad_res.reshape(ctx.x_shape)
-                        if grad_res is not None
-                        else torch.empty_like(x_2d).reshape(ctx.x_shape)
-                    )
-                    if need_x
-                    else None
-                )
-                d_norm_weight = torch.zeros(ctx.w_shape, dtype=w_1d.dtype, device=w_1d.device) if need_nw else None
-        else:
-            dx_out = grad_res.reshape(ctx.x_shape) if (need_x and grad_res is not None) else None
-            d_norm_weight = None
-
-        return dx_out, d_norm_weight, d_down_weight, d_up_weight, d_inject_weight, None, None
+        return _fused_triton_mix_backward_impl(ctx, grad_y, grad_inj, grad_res=grad_res)
 
 
 def triton_mix_with_residual(
@@ -884,6 +740,7 @@ def install_qwen38_hc_fusions(model: Any) -> int:
                 return_residual
                 and output_slot is None
                 and torch.is_grad_enabled()
+                and Envs.RELAX_QWEN38_HC_FUSED_MIX
                 and Envs.RELAX_QWEN38_HC_FUSED_RESIDUAL_ADD
                 and Envs.RELAX_QWEN38_HC_TRITON_MIX
                 and Envs.RELAX_QWEN38_HC_TRITON_FUSED_AUTOGRAD
@@ -925,8 +782,8 @@ def install_qwen38_hc_fusions(model: Any) -> int:
                         and getattr(mlp_hc, "hc_norm", None) is not None
                     ):
                         # Wrap in a 1-tuple so nn.Module.__setattr__ never registers
-                        # the sibling norm as a submodule / duplicate state_dict param.
-                        attn_hc._relax_next_hc_norm_ref = (mlp_hc.hc_norm,)
+                        # the sibling HC module as a submodule / duplicate state_dict param.
+                        attn_hc._relax_next_hc_ref = (mlp_hc,)
                         linked += 1
                     if idx + 1 < len(layers):
                         nxt = layers[idx + 1]
@@ -938,7 +795,7 @@ def install_qwen38_hc_fusions(model: Any) -> int:
                             and isinstance(nxt_attn_hc, GatedResidualHyperConnection)
                             and getattr(nxt_attn_hc, "hc_norm", None) is not None
                         ):
-                            mlp_hc._relax_next_hc_norm_nograd_ref = (nxt_attn_hc.hc_norm,)
+                            mlp_hc._relax_next_hc_nograd_ref = (nxt_attn_hc,)
                             linked += 1
 
         if not getattr(GatedResidualHyperConnection.fused_h_res_h_post_bda, "_relax_hc_fused_comb_norm", False):
@@ -961,41 +818,51 @@ def install_qwen38_hc_fusions(model: Any) -> int:
                 if (
                     Envs.RELAX_QWEN38_HC_FUSED_COMBINE_NORM
                     and Envs.RELAX_QWEN38_HC_FUSED_COMBINE
+                    and Envs.RELAX_QWEN38_HC_FUSED_MIX
                     and Envs.RELAX_QWEN38_HC_TRITON_MIX
                     and Envs.RELAX_QWEN38_HC_TRITON_FUSED_AUTOGRAD
                     and (dropout_prob == 0.0 or not training)
                     and bias is None
+                    and self.n == 4
+                    and original_residual.dtype == torch.bfloat16
+                    and original_residual.ndim == 3
+                    and original_residual.shape[1] == 1
                     and hc_fused_combine.supported(original_residual, h_post, x, bias, self.n)
                 ):
-                    next_norm_ref = getattr(self, "_relax_next_hc_norm_ref", None)
-                    if next_norm_ref is None and not torch.is_grad_enabled():
-                        next_norm_ref = getattr(self, "_relax_next_hc_norm_nograd_ref", None)
-                    next_norm = next_norm_ref[0] if next_norm_ref is not None else None
+                    next_hc_ref = getattr(self, "_relax_next_hc_ref", None)
+                    if next_hc_ref is None and not torch.is_grad_enabled():
+                        next_hc_ref = getattr(self, "_relax_next_hc_nograd_ref", None)
+                    next_hc = next_hc_ref[0] if next_hc_ref is not None else None
+                    next_norm = getattr(next_hc, "hc_norm", None) if next_hc is not None else None
+                    next_w = getattr(next_norm, "weight", None) if next_norm is not None else None
                     if (
-                        next_norm is not None
-                        and getattr(next_norm, "weight", None) is not None
-                        and next_norm.weight.is_cuda
-                        and next_norm.weight.dtype == original_residual.dtype
-                        and next_norm.weight.numel() == original_residual.shape[-1]
-                        and next_norm.weight.data_ptr() % 16 == 0
+                        next_hc is not None
+                        and next_w is not None
+                        and getattr(next_w, "_megatron_fsdp_model", None) is None
+                        and hc_fused_mix.supported(next_hc, original_residual)
+                        and hc_fused_mix._is_triton_shape(next_hc, original_residual)
+                        and next_w.is_cuda
+                        and next_w.dtype == original_residual.dtype
+                        and next_w.numel() == original_residual.shape[-1]
                     ):
                         if ensure_ready is not None:
-                            ensure_ready([next_norm.weight])
-                        if not _FUSED_COMBINE_NORM_LOGGED:
-                            _FUSED_COMBINE_NORM_LOGGED = True
-                            logger.info(
-                                "Bit-exact HC Combine+NextRMSNorm forward fusion active (n=%d, width=%d).",
+                            ensure_ready([next_w])
+                        if next_w.untyped_storage().nbytes() > 0 and next_w.data_ptr() % 16 == 0:
+                            if not _FUSED_COMBINE_NORM_LOGGED:
+                                _FUSED_COMBINE_NORM_LOGGED = True
+                                logger.info(
+                                    "Bit-exact HC Combine+NextRMSNorm forward fusion active (n=%d, width=%d).",
+                                    self.n,
+                                    original_residual.shape[-1],
+                                )
+                            return hc_combine.combine_with_next_norm(
+                                original_residual,
+                                x,
+                                h_post,
+                                next_w,
                                 self.n,
-                                original_residual.shape[-1],
+                                getattr(next_norm, "eps", self.norm_eps),
                             )
-                        return hc_combine.combine_with_next_norm(
-                            original_residual,
-                            x,
-                            h_post,
-                            next_norm.weight,
-                            self.n,
-                            getattr(next_norm, "eps", self.norm_eps),
-                        )
                 return orig_bda(
                     self,
                     h_res,
