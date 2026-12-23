@@ -541,11 +541,12 @@ def _turbo_layers(text: dict, trained: dict, schema: dict) -> dict:
         if "ple_layer_ids" in text and "ple_layer_ids" not in trained:
             raise ValueError("Reduced FSDPTurbo config must include ple_layer_ids")
 
+    # PLE config IDs are one-based, while HF weight keys use zero-based indices.
     ids = trained.get("ple_layer_ids")
     if "ple_layer_ids" in trained:
         if (
             not isinstance(ids, list)
-            or any(type(i) is not int or count is None or not 0 <= i < count for i in ids)
+            or any(type(i) is not int or count is None or not 1 <= i <= count for i in ids)
             or len(set(ids)) != len(ids)
         ):
             raise ValueError(f"Invalid FSDPTurbo ple_layer_ids: {ids}")
@@ -561,7 +562,7 @@ def _turbo_layers(text: dict, trained: dict, schema: dict) -> dict:
     for name in list(schema):
         if match := layer.match(name):
             index = int(match[1])
-            if (reduced and index >= count) or (match[2] and ids is not None and index not in ids):
+            if (reduced and index >= count) or (match[2] and ids is not None and index + 1 not in ids):
                 del schema[name]
     return schema
 
@@ -596,6 +597,7 @@ def _turbo_schema(checkpoint: Path, config: dict, schema: dict, tensors: dict) -
     if depth and not any(name.startswith("mtp.") for name in schema):
         if type(depth) is not int or depth < 1:
             raise ValueError(f"Invalid FSDPTurbo mtp_num_layers: {depth}")
+        mtp_layers: set[int] = set()
         for key, meta in tensors.items():
             if not key.startswith(prefix + "mtp."):
                 continue
@@ -604,6 +606,7 @@ def _turbo_schema(checkpoint: Path, config: dict, schema: dict, tensors: dict) -
                 match = re.fullmatch(r"mtp\.layers\.(\d+)\..+", name)
                 if not match or int(match[1]) >= depth:
                     raise ValueError(f"Invalid FSDPTurbo MTP layer: {name}")
+                mtp_layers.add(int(match[1]))
             elif not name.startswith(("mtp.hyper_connection_mixer.", "mtp.norm.")) and name not in {
                 "mtp.fc.weight",
                 "mtp.fc_embedding.weight",
@@ -614,6 +617,11 @@ def _turbo_schema(checkpoint: Path, config: dict, schema: dict, tensors: dict) -
                 continue  # Leave unknown keys to the strict conversion planner.
             schema[name] = {"shape": list(meta.size), "dtype": _dtype_name(meta.properties.dtype)}
             text["mtp_num_layers"] = depth
+        if mtp_layers:
+            # Bridge consumes physical layers. Turbo can reuse one layer across prediction steps.
+            if max(mtp_layers) + 1 != len(mtp_layers):
+                raise ValueError(f"Non-contiguous FSDPTurbo MTP layers: {sorted(mtp_layers)}")
+            text["mtp_num_hidden_layers"] = len(mtp_layers)
     return schema
 
 

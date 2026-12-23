@@ -1202,17 +1202,17 @@ def test_turbo_export_only_trims_layers_confirmed_by_checkpoint_config(tmp_path:
         torch.testing.assert_close(data.get_tensor(keys[0]), torch.ones(8))
 
 
-@pytest.mark.parametrize(("depth", "active"), [(2, []), (1, []), (2, [1])])
+@pytest.mark.parametrize(("depth", "active"), [(3, []), (1, []), (3, [2]), (2, [2]), (1, [1])])
 @_cpu_only
 def test_turbo_export_ple_override(tmp_path: Path, depth: int, active: list[int]) -> None:
     base, step, output = tmp_path / "base", tmp_path / "dcp", tmp_path / "hf"
     base.mkdir()
-    text = {"num_hidden_layers": 2, "ple_layer_ids": [0, 1], "number_of_conv_states": 3}
+    text = {"num_hidden_layers": 3, "ple_layer_ids": [1, 2], "number_of_conv_states": 3}
     (base / "config.json").write_text(json.dumps({"model_type": "qwen4_exp", "text_config": text}))
     norm = "model.language_model.layers.0.norm.weight"
     ple = [f"model.language_model.layers.{i}.ple.key_proj.weight" for i in range(2)]
     save_file({k: torch.zeros(2) for k in [norm, *ple]}, base / "model.safetensors")
-    keys = [norm, *(ple[i] for i in active)]
+    keys = [norm, *(ple[i - 1] for i in active)]
     dcp.save({"app": {"model": {"model." + k: torch.ones(2) for k in keys}}}, checkpoint_id=step)
     trained = {"num_hidden_layers": depth, "ple_layer_ids": active}
     (step / "config.json").write_text(json.dumps({"text_config": trained}))
@@ -1225,12 +1225,21 @@ def test_turbo_export_ple_override(tmp_path: Path, depth: int, active: list[int]
         assert set(data.keys()) == set(keys)
 
 
-@pytest.mark.parametrize("qwen4", [False, True])
+@pytest.mark.parametrize("ids", [[0], [3], [1, 1]])
+def test_turbo_rejects_invalid_ple_ids(ids: list[int]) -> None:
+    with pytest.raises(ValueError, match="Invalid FSDPTurbo ple_layer_ids"):
+        exporter._turbo_layers({"num_hidden_layers": 2}, {"ple_layer_ids": ids}, {})
+
+
+@pytest.mark.parametrize("mtp_steps", [0, 1, 3])
 @_cpu_only
-def test_turbo_export_extra_head_and_mtp(tmp_path: Path, qwen4: bool) -> None:
+def test_turbo_export_extra_head_and_mtp(tmp_path: Path, mtp_steps: int) -> None:
+    qwen4 = mtp_steps > 0
     base, step, output = tmp_path / "base", tmp_path / "dcp", tmp_path / "hf"
     base.mkdir()
     config = {"model_type": "qwen4_exp", "text_config": {}} if qwen4 else {"model_type": "qwen3"}
+    if mtp_steps > 1:
+        config["text_config"]["mtp_num_hidden_layers"] = 0
     config["tie_word_embeddings"] = True
     (base / "config.json").write_text(json.dumps(config))
     embed = "model.language_model.embed_tokens.weight" if qwen4 else "model.embed_tokens.weight"
@@ -1243,27 +1252,29 @@ def test_turbo_export_extra_head_and_mtp(tmp_path: Path, qwen4: bool) -> None:
     if qwen4:
         with pytest.raises(ValueError, match=r"Unexpected FSDPTurbo .*\.mtp\."):
             export_checkpoint(step, base, output)
-        (step / "config.json").write_text(json.dumps({"text_config": {"mtp_num_layers": 1}}))
+        (step / "config.json").write_text(json.dumps({"text_config": {"mtp_num_layers": mtp_steps}}))
     export_checkpoint(step, base, output)
     result = json.loads((output / "config.json").read_text())
     assert result["tie_word_embeddings"] is False
     if qwen4:
-        assert result["text_config"]["mtp_num_layers"] == 1
+        assert result["text_config"]["mtp_num_layers"] == mtp_steps
+        assert result["text_config"]["mtp_num_hidden_layers"] == 1
     with safe_open(next(output.glob("*.safetensors")), framework="pt") as data:
         torch.testing.assert_close({k: data.get_tensor(k) for k in data.keys()}, state)
 
 
 @pytest.mark.parametrize(
-    ("name", "error"),
+    ("name", "depth", "error"),
     [
-        ("lm_head.weight", "shape mismatch"),
-        ("mtp.layers.1.norm.weight", "Invalid FSDPTurbo MTP layer"),
-        ("mtp.unknown.weight", "Unexpected FSDPTurbo"),
-        ("model.unknown.weight", "Unexpected FSDPTurbo"),
+        ("lm_head.weight", 1, "shape mismatch"),
+        ("mtp.layers.1.norm.weight", 1, "Invalid FSDPTurbo MTP layer"),
+        ("mtp.layers.1.input_layernorm.weight", 2, "Non-contiguous FSDPTurbo MTP layers"),
+        ("mtp.unknown.weight", 1, "Unexpected FSDPTurbo"),
+        ("model.unknown.weight", 1, "Unexpected FSDPTurbo"),
     ],
 )
 @_cpu_only
-def test_turbo_export_rejects_invalid_extra_weights(tmp_path: Path, name: str, error: str) -> None:
+def test_turbo_export_rejects_invalid_extra_weights(tmp_path: Path, name: str, depth: int, error: str) -> None:
     base, step = tmp_path / "base", tmp_path / "dcp"
     base.mkdir()
     (base / "config.json").write_text(json.dumps({"model_type": "qwen4_exp"}))
@@ -1271,6 +1282,6 @@ def test_turbo_export_rejects_invalid_extra_weights(tmp_path: Path, name: str, e
     save_file({embed: torch.zeros(4, 2)}, base / "model.safetensors")
     state = {"model." + embed: torch.ones(4, 2), "model." + name: torch.ones(2)}
     dcp.save({"app": {"model": state}}, checkpoint_id=step)
-    (step / "config.json").write_text(json.dumps({"mtp_num_layers": 1}))
+    (step / "config.json").write_text(json.dumps({"mtp_num_layers": depth}))
     with pytest.raises(ValueError, match=error):
         export_checkpoint(step, base, tmp_path / "hf")
