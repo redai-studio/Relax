@@ -43,7 +43,11 @@ jobs:
           - suite: gpux1
             name: Unit Tests (H20, 1 GPU)
             gpus: 1
-            pytest-args: tests/ examples/chunkflow/test/gpu --ignore=tests/cpu --ignore=tests/gpux4 --ignore=tests/npu -n 3 --dist loadfile --max-worker-restart=0
+            pytest-args: tests/ examples/chunkflow/test/gpu --ignore=tests/cpu --ignore=tests/gpux2 --ignore=tests/gpux4 --ignore=tests/npu -n 3 --dist loadfile --max-worker-restart=0
+          - suite: gpux2
+            name: Unit Tests (H20, 2 GPUs)
+            gpus: 2
+            pytest-args: tests/gpux2
           - suite: gpux4
             name: Unit Tests (H20, 4 GPUs)
             gpus: 4
