@@ -4377,7 +4377,7 @@ index 2e0ff0f..d3e818c 100644
 
  def _gtp_pad_zero_count(param: torch.Tensor, grad: torch.Tensor) -> int:
 diff --git a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py b/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
-index 307883f..8b8070e 100644
+index 307883f..a3ea133 100644
 --- a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
 +++ b/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
 @@ -1,10 +1,15 @@
@@ -4397,7 +4397,7 @@ index 307883f..8b8070e 100644
  def _param_generator(cpu_optimizer):
      for group in cpu_optimizer.param_groups:
          for param in group["params"]:
-@@ -76,10 +81,52 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
+@@ -76,10 +81,54 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
          self.overlap_cpu_optimizer_d2h_h2d = overlap_cpu_optimizer_d2h_h2d
          self.param_update_in_fp32 = param_update_in_fp32
          self.sub_optimizer_kwargs = kwargs
@@ -4422,6 +4422,8 @@ index 307883f..8b8070e 100644
 +            or cpu.dtype != torch.float32
 +            or gpu.dtype != torch.bfloat16
 +            or cpu.numel() * cpu.element_size() <= _DUMMY_COPY_BYTES
++            # Keep a single copy with --no-pin-cpu-grads (D2H) or --no-pin-cpu-params
++            # (H2D). Chunking pageable transfers can add host waits per slice.
 +            or not (self.pin_cpu_grads if to_cpu else self.pin_cpu_params)
 +        ):
 +            dst.copy_(src, non_blocking=True)
@@ -4441,16 +4443,16 @@ index 307883f..8b8070e 100644
 +            dst.copy_(src, non_blocking=True)
 +            return
 +
-+        chunk = _DUMMY_COPY_BYTES // cpu.element_size()
++        chunk_elements = _DUMMY_COPY_BYTES // cpu.element_size()
 +        dst, src = dst.view(-1), src.view(-1)
-+        for start in range(0, cpu.numel(), chunk):
-+            end = start + chunk
++        for start in range(0, cpu.numel(), chunk_elements):
++            end = start + chunk_elements
 +            dst[start:end].copy_(src[start:end], non_blocking=True)
 +
      def _set_sub_optimizer_grads(self):
          if self.param_update_in_fp32:
              for param in self.param_to_fp32_param:
-@@ -113,7 +160,7 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
+@@ -113,7 +162,7 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
                      )
 
                  param.grad = self.cpu_copy_map_grad[param]
@@ -4459,7 +4461,7 @@ index 307883f..8b8070e 100644
              self._cpu_optimizer_map_data_event[optimizer] = self._d2h_stream.record_event()
 
      def _register_param_copy_back_gpu_hook(self):
-@@ -123,7 +170,11 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
+@@ -123,7 +172,11 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
                  with torch.cuda.stream(self._h2d_stream):
                      for param in _param_generator(optimizer):
                          gpu_param = self.cpu_copys_map_gpu_param[param]
@@ -4472,7 +4474,7 @@ index 307883f..8b8070e 100644
                  self._h2d_stream.record_event().wait(torch.cuda.current_stream())
 
              return param_copy_back_gpu_hook
-@@ -227,8 +278,8 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
+@@ -227,8 +280,8 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
 
      @staticmethod
      def build_cpu_optimizer_list(cpu_optimizer_cls, cpu_param_groups):
@@ -4483,7 +4485,7 @@ index 307883f..8b8070e 100644
 
          Args:
              cpu_optimizer_cls (Type[torch.optim.Optimizer]): A torch optimizer class
-@@ -244,13 +295,23 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
+@@ -244,13 +297,23 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
              params = group_defaults.pop("params")
              if isinstance(params, torch.Tensor):
                  params = [params]
@@ -4509,7 +4511,7 @@ index 307883f..8b8070e 100644
          params = []
          for group in self.param_groups:
              params.extend(group["params"])
-@@ -374,11 +435,11 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
+@@ -374,11 +437,11 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
          if not self.param_update_in_fp32:
              return
          for param, v in self.state.items():
@@ -4526,7 +4528,7 @@ index 307883f..8b8070e 100644
 
      @torch.no_grad()
      def update_fp32_param_by_new_param(self):
-@@ -472,7 +533,11 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
+@@ -472,7 +535,11 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
          for group in self.param_groups:
              for param in group["params"]:
                  param.grad = torch.randn_like(param)

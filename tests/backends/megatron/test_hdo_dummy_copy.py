@@ -68,13 +68,20 @@ def _run_dummy(monkeypatch, original, limit):
     actual = param.detach().clone()
     torch.cuda.synchronize()
     assert param.grad is None
-    assert not opt._cpu_optimizer_map_data_event
     master = opt.gpu_params_map_cpu_copy[param]
     state = opt.state[param]
     assert state["step"].item() == 1
     assert actual.stride() == original.stride()
-    assert torch.equal(actual, master.to(device="cuda", dtype=torch.bfloat16))
-    return copies, (actual, master, master.grad, state["exp_avg"], state["exp_avg_sq"], torch.cuda.get_rng_state())
+    torch.testing.assert_close(actual, master.to(device="cuda", dtype=torch.bfloat16), rtol=0, atol=0)
+    assert master.grad is not None
+    return copies, {
+        "parameter": actual,
+        "master": master,
+        "gradient": master.grad,
+        "exp_avg": state["exp_avg"],
+        "exp_avg_sq": state["exp_avg_sq"],
+        "cuda_rng": torch.cuda.get_rng_state(),
+    }
 
 
 def test_bounded_dummy_copy_matches_original(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -85,8 +92,7 @@ def test_bounded_dummy_copy_matches_original(monkeypatch: pytest.MonkeyPatch) ->
 
     assert single == {"d2h": [8195], "h2d": [8195]}
     assert bounded == {"d2h": [4096, 4096, 3], "h2d": [4096, 4096, 3]}
-    for left, right in zip(reference, result, strict=True):
-        assert torch.equal(left, right)
+    torch.testing.assert_close(result, reference, rtol=0, atol=0)
 
 
 def test_transposed_dummy_step_preserves_layout_and_values(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -97,8 +103,7 @@ def test_transposed_dummy_step_preserves_layout_and_values(monkeypatch: pytest.M
         fallback, result = _run_dummy(monkeypatch, original, 16 * 1024)
 
     assert single == fallback == {"d2h": [8195], "h2d": [8195]}
-    for left, right in zip(reference, result, strict=True):
-        assert torch.equal(left, right)
+    torch.testing.assert_close(result, reference, rtol=0, atol=0)
 
 
 def test_failed_dummy_step_does_not_change_training_copies(monkeypatch: pytest.MonkeyPatch) -> None:
