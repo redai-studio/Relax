@@ -1,6 +1,8 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import json
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 import torch
@@ -83,3 +85,49 @@ def test_nsys_training_failure_releases_range(actor):
         raise RuntimeError("training failed")
     assert ranges == ["open", "close"]
     assert client.get("/sft/profiles/" + receipt).json()["phase"] == "failed"
+
+
+def _mixed_profile(rank, directory):
+    dist.init_process_group(
+        "gloo", init_method=(directory / "init").as_uri(), rank=rank, world_size=2, timeout=timedelta(seconds=30)
+    )
+    try:
+        session = MegatronUpdateSession(directory, dist.group.WORLD, {}, 1)
+        session.profile = SFTProfile(session, 8, ["torch"], [0])
+        if rank == 0:
+            token = load_or_create_token(directory, "benchmark")
+            client = TestClient(create_app(directory), headers={"Authorization": f"Bearer {token}"})
+            nsys = dict(profiler="nsys", ranks=[0])
+            kineto = dict(profiler="torch", ranks=[1], options={"record_shapes": True})
+            body = dict(num_steps=1, start_step=2, profiles=[kineto, nsys])
+            url = "/sft/profiles"
+            assert client.post(url, json=dict(body, profiles=[kineto, kineto])).status_code == 409
+            assert client.post(url, json=dict(body, profiles=[nsys, dict(kineto, ranks=[0])])).status_code == 409
+            identifier = client.post(url, json=body).json()["id"]
+            assert client.post(url, json=body).status_code == 409
+        ranges = []
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(torch.cuda.nvtx, "range_start", lambda name: ranges.append("open") or 1)
+            patch.setattr(torch.cuda.nvtx, "range_end", lambda handle: ranges.append("close"))
+            for step in (1, 2, 3):
+                session.before_step(step)
+                with session.profile.capture(step) as captured:
+                    assert captured == (step == 2)
+                    with torch.profiler.record_function(f"batch-{step}"):
+                        torch.ones(2).sum()
+        assert ranges == (["open", "close"] if rank == 0 else [])
+        if rank == 0:
+            status = client.get(f"{url}/{identifier}").json()
+            assert status["phase"] == "completed"
+            (record,) = status["steps"]
+            assert record["step"] == 2
+            ns, pt = record["ranks"]
+            assert ns["value"]["stopped_by"] == "step_end" and not ns["value"]["report_available"]
+            events = json.loads(Path(pt["value"]).read_text())["traceEvents"]
+            assert [e["name"] for e in events if e["name"].startswith("batch-")] == ["batch-2"]
+    finally:
+        dist.destroy_process_group()
+
+
+def test_nsys_and_torch_capture_same_step_on_disjoint_ranks(tmp_path):
+    torch.multiprocessing.spawn(_mixed_profile, args=(tmp_path,), nprocs=2)

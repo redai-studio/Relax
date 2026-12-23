@@ -287,3 +287,49 @@ def test_resident_reset_cancellation_reverts_candidate_before_live_step(replay_j
     assert control.status(undo["id"])["phase"] == "rolled_back"
     assert control.status(request["id"])["completed_steps"] == 0
     assert actor.model[0](value) == actor.model[0].weight
+
+
+@pytest.mark.parametrize("match", [True, False])
+def test_resident_reset_profiles_only_selected_segment_step(replay_job, monkeypatch, match):
+    from relax.hot_tune.megatron.profile import SFTProfile
+    from relax.hot_tune.megatron.trial_step import MeasuredStep
+
+    reset, control = replay_job
+    session = reset.session
+    session.profile = SFTProfile(session, 8, ["torch"], [0])
+    reset.limit = 2
+    batches = [{"tokens": torch.tensor([i])} for i in range(3)]
+    ranges = []
+    monkeypatch.setattr(torch.cuda.nvtx, "range_start", lambda name: ranges.append(reset.index) or 1)
+    monkeypatch.setattr(torch.cuda.nvtx, "range_end", lambda handle: None)
+
+    def train(step, batch, *_):
+        with session.profile.capture(step):
+            torch.eye(2) @ torch.eye(2)
+        if reset.recording:
+            reset.inputs = []
+            reset.capture(batch, {})
+            reset.observe(step, MeasuredStep(0.1, True, 1.0, 0.5))
+
+    for step, batch in enumerate(batches[:2]):
+        reset._cache(batch)
+        reset.recording = True
+        train(step, batch)
+    options = {"operator": "aten.mm.default" if match else "aten.bmm.default"}
+    candidate = dict(
+        steps=2, digest=None, segment_step=1, profiles=[dict(profiler="nsys", ranks=[0], options=options)]
+    )
+    body = dict(target="sft.resident_reset", expected_revision=0, candidate=candidate)
+    plan = control.plan(body, None)
+    session.before_step(2)
+    request = control.apply(dict(plan_id=plan["id"], expected_revision=0), None)
+    reset.run(3, batches[-1], train)
+    receipt = control.status(request["id"])
+    assert receipt["phase"] == ("completed" if match else "rejected")
+    assert receipt["profile"]["phase"] == ("completed" if match else "failed")
+    first, second = receipt["steps"]
+    assert not first.get("profiled") and second["profiled"] and not second["scoreable"]
+    assert ranges == ([1] if match else [])
+    assert not reset.active and session.profile.active is None
+    if match:
+        assert not receipt["profile"]["steps"][0]["ranks"][0]["value"]["report_available"]

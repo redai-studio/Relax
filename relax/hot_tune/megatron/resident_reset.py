@@ -17,6 +17,7 @@ from relax.hot_tune.state import publish_json
 from relax.utils.logging_utils import get_logger
 
 from .initial_state import InitialState
+from .profile import profile_specs
 
 
 logger = get_logger(__name__)
@@ -133,11 +134,23 @@ class ResidentReset:
             return refuse(self.unavailable)
         if self.active or self.session.history or self.session.trial or self.session.verifying:
             return refuse("Busy: roll back the active update before replay")
-        if not isinstance(candidate, dict) or set(candidate) != {"steps", "digest"}:
-            raise ValueError("Expected steps and digest (null for native)")
+        if not isinstance(candidate, dict) or set(candidate) not in (
+            {"steps", "digest"},
+            {"steps", "digest", "profiles", "segment_step"},
+        ):
+            raise ValueError("Expected steps and digest (null for native), optionally profiles and segment_step")
         steps, key = candidate["steps"], candidate["digest"]
         if type(steps) is not int or not 1 <= steps <= self.limit:
             raise ValueError("Invalid resident replay budget")
+        if "profiles" in candidate:
+            index = candidate["segment_step"]
+            if type(index) is not int or not 0 <= index < steps:
+                raise ValueError("segment_step must be inside the replay budget")
+            if self.session.profile is None:
+                return refuse("Runtime profiling is disabled for this job")
+            if self.session.profile.active is not None:
+                return refuse("A profile request is already in flight")
+            profile_specs(candidate["profiles"], self.session.profile.capabilities)
         if steps > len(self.prefix):
             return refuse("Not enough cached training steps")
         if key is not None:
@@ -220,6 +233,16 @@ class ResidentReset:
         self.session.window_end = None
         receipt["seconds"]["ready"] = (time.time_ns() - submitted) / 1e9
         receipt["installed_revision"] = self.session.revision + 1
+        if "profiles" in candidate:
+            receipt["profile"] = dict(
+                id=receipt["id"],
+                profiles=profile_specs(candidate["profiles"], self.session.profile.capabilities),
+                segment_step=candidate["segment_step"],
+                start_step=candidate["segment_step"],
+                num_steps=1,
+                phase="queued",
+                steps=[],
+            )
         self.session._commit_revision(receipt, "ready")
 
     def _finish(self, reason: str, request: dict | None = None) -> None:
@@ -232,6 +255,9 @@ class ResidentReset:
         self.active = None
         self.first = None
         self.session.baseline.clear()
+        profile = self.receipt.get("profile")
+        if profile and profile["phase"] == "queued":
+            profile["phase"] = "cancelled"
         self.receipt.update(reason=reason, completed_steps=self.index)
         self.receipt["seconds"]["total"] = (time.time_ns() - self.receipt["submitted_ns"]) / 1e9
         self.session._commit_revision(
@@ -377,11 +403,15 @@ class ResidentReset:
             if self.session.publisher:
                 publish_json(self.session.directory / f"initial-step-{local}.json", row)
             return
+        profile = self.receipt.get("profile")
+        profiled = profile is not None and profile["segment_step"] == local
+        if profiled:
+            row.update(profiled=True, scoreable=False)
         self.receipt["steps"].append(row)
-        self.invalid = False
+        self.invalid = profiled and profile["phase"] != "completed"
         if local == 0:
             self.receipt["execution_ranks"] = [dict(r, value=r["value"]["witness"]) for r in reports]
-            self.invalid = not self.session._verified(self.receipt["execution_ranks"])
+            self.invalid = self.invalid or not self.session._verified(self.receipt["execution_ranks"])
             if not self.invalid:
                 self.receipt["seconds"]["first_valid_result"] = (time.time_ns() - self.receipt["submitted_ns"]) / 1e9
         self.session._receipt(self.receipt, "replaying")

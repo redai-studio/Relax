@@ -3,7 +3,6 @@
 """Profile and input capture requests for Megatron training workers."""
 
 import fcntl
-import re
 import uuid
 from pathlib import Path
 from typing import Any
@@ -14,7 +13,8 @@ from fastapi.responses import FileResponse
 from relax.hot_tune.control import ArtifactControl, require_benchmark
 from relax.hot_tune.state import publish_json, read_json, request_file
 
-from .nsys import report_available, valid_options
+from .nsys import report_available
+from .profile import ProfileConflict, profile_specs
 
 
 class MegatronControl(ArtifactControl):
@@ -28,44 +28,24 @@ class MegatronControl(ArtifactControl):
         capabilities = read_json(directory / "capabilities.json")
         if capabilities is None:
             raise HTTPException(404, "Runtime profiling is disabled for this job")
-        profiler = body.get("profiler")
-        options = body.get("options", {})
-        ranks = body.get("ranks")
         count = body.get("num_steps")
         step = body.get("start_step")
-        output = body.get("output_subdir", profiler)
-        allowed_options = (
-            {"record_shapes", "with_stack", "profile_memory", "with_flops"} if profiler == "torch" else {"modules"}
-        )
-        if (
-            set(body) - {"profiler", "options", "ranks", "num_steps", "start_step", "output_subdir"}
-            or profiler not in capabilities["profilers"]
-            or type(count) is not int
-            or count < 1
-            or ("start_step" in body and (type(step) is not int or step < 0))
-            or not isinstance(output, str)
-            or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", output)
-            or not isinstance(options, dict)
-        ):
-            raise HTTPException(422, "Invalid profiler, step range, output subdirectory or options")
-        if ranks is not None and (
-            not isinstance(ranks, list)
-            or not ranks
-            or any(type(rank) is not int or not 0 <= rank < capabilities["world_size"] for rank in ranks)
-            or len(set(ranks)) != len(ranks)
-        ):
-            raise HTTPException(422, "ranks must contain distinct training ranks")
-        attached = capabilities.get("nsys_ranks", [])
-        if profiler == "nsys":
-            ranks = ranks or attached
-            if not ranks or not set(ranks) <= set(attached) or output != "nsys" or not valid_options(options):
-                raise HTTPException(422, "Invalid Nsight options or rank without a preloaded collector")
-        elif set(options) - allowed_options or any(type(value) is not bool for value in options.values()):
-            raise HTTPException(422, "Invalid profiler options")
-        elif profiler == "torch" and attached and (ranks is None or set(ranks).intersection(attached)):
-            raise HTTPException(409, "PyTorch CUDA profiling conflicts with preloaded Nsight Systems on this rank")
+        if type(count) is not int or count < 1 or ("start_step" in body and (type(step) is not int or step < 0)):
+            raise HTTPException(422, "Invalid profile step range")
+        fields = {k: v for k, v in body.items() if k not in ("num_steps", "start_step")}
+        try:
+            if "profiles" in fields:
+                if len(fields) != 1:
+                    raise ValueError("Specify profiles or a single profiler")
+                spec = {"profiles": profile_specs(fields["profiles"], capabilities)}
+            else:
+                (spec,) = profile_specs([fields], capabilities)
+        except ProfileConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
         identifier = uuid.uuid4().hex
-        request = dict(body, id=identifier, output_subdir=output, options=options, ranks=ranks)
+        request = dict(body, id=identifier, **spec)
         with (directory / "lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             state = self.job_state.read()
@@ -94,12 +74,21 @@ class MegatronControl(ArtifactControl):
         state = self.job_state.read()
         if state and state.get("closed") and receipt["phase"] in ("queued", "running"):
             receipt.update(phase="failed", error="Job ended before capture completed")
-        if request["profiler"] == "nsys":
-            for step in receipt["steps"]:
-                for rank in step["ranks"]:
-                    value = rank["value"]
-                    if value:
-                        value["report_available"] = report_available(Path(value["report"]))
+        self._report_availability(receipt)
+        return receipt
+
+    @staticmethod
+    def _report_availability(profile: dict) -> None:
+        for step in profile["steps"]:
+            for rank in step["ranks"]:
+                value = rank["value"]
+                if isinstance(value, dict) and "report" in value:
+                    value["report_available"] = report_available(Path(value["report"]))
+
+    def status(self, identifier: str) -> dict[str, Any]:
+        receipt = super().status(identifier)
+        if "profile" in receipt:
+            self._report_availability(receipt["profile"])
         return receipt
 
     def cancel_profile(self, identifier: str) -> dict[str, Any]:

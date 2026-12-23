@@ -1,12 +1,66 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import os
+import re
 import time
 from contextlib import contextmanager
+from functools import partial
 from typing import Any
 
-from relax.hot_tune.megatron.nsys import NsysCapture
+from relax.hot_tune.megatron.nsys import NsysCapture, valid_options
 from relax.hot_tune.state import publish_json, request_file
+
+
+class ProfileConflict(ValueError):
+    """A rank cannot run two collectors."""
+
+
+def profile_specs(profiles: list[dict], capabilities: dict) -> list[dict]:
+    if not isinstance(profiles, list) or not profiles:
+        raise ValueError("Expected a nonempty list of profiles")
+    attached = capabilities.get("nsys_ranks", [])
+    world_size = capabilities["world_size"]
+    selected = set()
+    specs = []
+    for spec in profiles:
+        if not isinstance(spec, dict) or spec.keys() - {"profiler", "ranks", "options", "output_subdir"}:
+            raise ValueError("Invalid profile fields")
+        profiler = spec.get("profiler")
+        options = spec.get("options", {})
+        ranks = spec.get("ranks")
+        output = spec.get("output_subdir", profiler)
+        if (
+            profiler not in capabilities["profilers"]
+            or not isinstance(output, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", output)
+            or not isinstance(options, dict)
+        ):
+            raise ValueError("Invalid profiler, output subdirectory or options")
+        if ranks is not None and (
+            not isinstance(ranks, list)
+            or not ranks
+            or any(type(rank) is not int or not 0 <= rank < world_size for rank in ranks)
+            or len(set(ranks)) != len(ranks)
+        ):
+            raise ValueError("ranks must contain distinct training ranks")
+        if profiler == "nsys":
+            ranks = ranks or attached
+            if not ranks or not set(ranks) <= set(attached) or output != "nsys" or not valid_options(options):
+                raise ValueError("Invalid Nsight options or rank without a preloaded collector")
+        else:
+            allowed = (
+                {"record_shapes", "with_stack", "profile_memory", "with_flops"} if profiler == "torch" else {"modules"}
+            )
+            if set(options) - allowed or any(type(value) is not bool for value in options.values()):
+                raise ValueError("Invalid profiler options")
+            if profiler == "torch" and attached and (ranks is None or set(ranks).intersection(attached)):
+                raise ProfileConflict("PyTorch CUDA profiling conflicts with preloaded Nsight Systems on this rank")
+        targets = range(world_size) if ranks is None else ranks
+        if selected.intersection(targets):
+            raise ProfileConflict("Each training rank can run only one profiler per step")
+        selected.update(targets)
+        specs.append(dict(profiler=profiler, ranks=ranks, options=options, output_subdir=output))
+    return specs
 
 
 class SFTProfile:
@@ -22,12 +76,13 @@ class SFTProfile:
         self.active: dict[str, Any] | None = None
         self.seen: str | None = None
         self.handle = None
+        self.local: dict | None = None
+        self.capabilities = {"profilers": capabilities, "world_size": session.world_size}
+        if nsys_ranks:
+            self.capabilities.update(profilers=[*capabilities, "nsys"], nsys_ranks=nsys_ranks)
         if session.rank == 0:
             self.directory.mkdir(mode=0o700, exist_ok=True)
-            info = {"profilers": capabilities, "world_size": session.world_size}
-            if nsys_ranks:
-                info.update(profilers=[*capabilities, "nsys"], nsys_ranks=nsys_ranks)
-            publish_json(self.directory / "capabilities.json", info)
+            publish_json(self.directory / "capabilities.json", self.capabilities)
 
     def prepare(self, command: dict | None, step: int) -> None:
         if command is None:
@@ -48,7 +103,7 @@ class SFTProfile:
             self.finish("failed", error="Capture window is outside the remaining training steps")
 
     def write(self, receipt: dict) -> None:
-        if self.session.rank == 0:
+        if self.session.rank == 0 and "segment_step" not in receipt:
             publish_json(request_file(self.directory, receipt["id"], "receipt"), receipt)
 
     def finish(self, phase: str, **fields: Any) -> None:
@@ -58,6 +113,15 @@ class SFTProfile:
 
     @contextmanager
     def capture(self, step: int):
+        reset = self.session.resident_reset
+        if reset is not None and reset.active:
+            # Replay shares one outer training step. Leave live requests for the live batch.
+            step = reset.index
+            replay = reset.receipt.get("profile")
+            if replay is None or step != replay["segment_step"]:
+                yield False
+                return
+            self.active = replay
         if self.active is not None and self.session.trial is not None and step >= self.active["start_step"]:
             self.finish("failed", error="Cannot profile during an operator performance trial")
         attempted = self.active is not None and step >= self.active["start_step"]
@@ -79,18 +143,22 @@ class SFTProfile:
             return False
         active["phase"] = "running"
         self.write(active)
-        _, reports = self.session._collect(self._start_local)
-        if self.session._failed(reports):
-            self.session._collect(lambda: self._stop_local(step, export=False))
-            self.finish("failed", ranks=reports)
-            return False
+        specs = active.get("profiles", [active])
+        self.local = next((s for s in specs if s["ranks"] is None or self.session.rank in s["ranks"]), None)
+        # Finish Kineto initialization before opening a time-limited NVTX range.
+        for nsys in sorted({spec["profiler"] == "nsys" for spec in specs}):
+            _, reports = self.session._collect(partial(self._start_local, nsys=nsys))
+            if self.session._failed(reports):
+                self.session._collect(lambda: self._stop_local(step, export=False))
+                self.finish("failed", ranks=reports)
+                return False
         return True
 
-    def _start_local(self) -> None:
-        active = self.active
-        if active["ranks"] is not None and self.session.rank not in active["ranks"]:
+    def _start_local(self, *, nsys: bool) -> None:
+        active = self.local
+        if active is None or (active["profiler"] == "nsys") != nsys:
             return
-        if active["profiler"] == "nsys":
+        if nsys:
             name = f"rank-{self.session.rank}-{os.getpid()}.{self.nsys_index + 1}.nsys-rep"
             self.handle = NsysCapture(active["options"], self.directory / "nsys" / name)
             self.handle.start()
@@ -116,8 +184,8 @@ class SFTProfile:
             result = handle.finish()
             self.nsys_index += 1
             return result if export else None
-        active = self.active
-        directory = self.directory / active["output_subdir"] / active["id"]
+        active = self.local
+        directory = self.directory / active["output_subdir"] / self.active["id"]
         straggler = active["profiler"] == "straggler"
         if straggler:
             trace = handle()

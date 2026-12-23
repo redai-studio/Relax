@@ -219,7 +219,7 @@ Rollout 并发更新按实际副本数量计算。切换 TP 时使用[全异步]
 | `/actor/sft` 下的可选接口                                       | 用途                                                                                                               |
 | --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
 | `GET /artifacts/{id}`                                           | 查看工件注册信息。                                                                                                 |
-| `POST /profiles`、`GET /profiles/{id}`、`DELETE /profiles/{id}` | 安排、查询或取消性能分析。必填 `profiler` 和 `num_steps`，可选 `ranks`、`start_step`、`options`、`output_subdir`。 |
+| `POST /profiles`、`GET /profiles/{id}`、`DELETE /profiles/{id}` | 安排、查询或取消性能分析。必填 `num_steps`，可选 `start_step`。单项用 `profiler`，同一步分 rank 采集用 `profiles`。 |
 | `POST /captures`、`GET /captures/{id}`                          | 安排和查询某个未来训练步（`step`）的输入采集，可用 `ranks`、`max_microbatches` 限定范围。                          |
 | `GET /captures/{id}/ranks/{rank}`                               | 指定 rank 完成采集后下载张量文件。若文件含训练数据，请限制访问权限。                                               |
 
@@ -290,6 +290,42 @@ SFT 使用 `hot_tune.mode: benchmark`，在原有的 `sft_updates` 下设置 `ru
 - `operator` 使用 PyTorch dispatcher 的完整算子名，包含重载名。只匹配实际经过 dispatcher 的调用，无法匹配任意 CUDA kernel 或图内融合算子。`phase` 可用 `forward`、`backward` 或默认的 `both`，按是否在 autograd 节点内执行区分，反向重算也属于反向。`calls` 默认 1，最多 10000。不指定算子时省略 `phase` 和 `calls`，从步开始按时长采集。共卡时步首可能在搬运数据，过短的窗口可能只记录到内存拷贝。要观察特定计算，优先指定算子。
 - `GET /hot-tune/roles/actor/profiles/{id}` 查询。检查 `steps[].ranks[].value` 中的实际调用次数、时长、停止原因和报告路径。无命中时检查该 rank 的 `error`。`completed` 表示采集已结束，等 `report_available` 为真再读取异步导出的 `.nsys-rep`。检查报告中的 GPU 时间线，超时截断可能遗漏尚未执行的 kernel。可以再次 POST，无需重启模型。`DELETE` 同一路径会在下一步边界取消后续采集。
 - NVTX 标注每次命中，报告也包含连续窗口内并发的其他工作。采集步会引入测量开销，不能用于性能晋级。Relax 内置算子试验期间拒绝采集，外部计分脚本应另选无采集的窗口。
+
+### 同一步分 rank 采集 NSys 和 Torch Profiler
+
+向 `POST /hot-tune/roles/actor/profiles` 提交一份组合请求。以下示例在 rank 0 采集 NSys，在 rank 1、2 采集 Torch。按实际 Actor 组调整 `ranks`，各项不能重叠，Torch 需显式列出未预挂 NSys 的目标 rank。各项可分别指定 `options` 和 `output_subdir`，NSys 的输出子目录固定为 `nsys`。
+
+```json
+{
+  "num_steps": 1,
+  "profiles": [
+    {"profiler": "nsys", "ranks": [0]},
+    {"profiler": "torch", "ranks": [1, 2], "options": {"record_shapes": true}}
+  ]
+}
+```
+
+所有采样器共用请求 ID 和训练步。按 `steps[].ranks[].rank` 区分结果，Torch 的 `value` 是 trace 路径，NSys 的 `value` 包含报告路径和 `report_available`。未参与的 rank 返回空值。任一采样器失败，整个请求标为 `failed`。
+
+如需在 SFT 重置后采集，向 `POST /actor/sft/updates/plan` 提交以下请求，再按常规流程 apply。将 `expected_revision` 换成当前版本。`segment_step` 从 0 开始，必须小于 `steps`。下例只在回放的第 2 步采一次，无需另发 `/profiles` 请求。
+
+```json
+{
+  "target": "sft.resident_reset",
+  "candidate": {
+    "digest": null,
+    "steps": 3,
+    "segment_step": 1,
+    "profiles": [
+      {"profiler": "nsys", "ranks": [0]},
+      {"profiler": "torch", "ranks": [1, 2]}
+    ]
+  },
+  "expected_revision": 0
+}
+```
+
+用 `GET /actor/sft/updates/{apply_id}` 查看回执中的 `profile`，等 NSys 的 `report_available` 为真再读取报告。回放的 `steps[]` 中，采样步标记为 `profiled: true` 和 `scoreable: false`，外部计分须排除该步。采集失败会中止回放并回滚，整段标为 `rejected`。
 
 ### 在同一步边界连续处理更新
 
