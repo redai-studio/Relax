@@ -147,7 +147,7 @@ jobs:
         if: always()
         run: |
           if docker inspect "$CI_CONTAINER_NAME" >/dev/null 2>&1; then
-            docker rm --force "$CI_CONTAINER_NAME"
+            flock -w 60 /tmp/relax-ci-container-cleanup.lock docker rm --force "$CI_CONTAINER_NAME"
           fi
 
       - name: Upload test results
