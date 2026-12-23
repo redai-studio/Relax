@@ -29,13 +29,16 @@ def model_mod():
 
 
 def _assert_logged_exception(caplog, context, path, error):
-    assert any(
-        record.levelno == logging.ERROR
-        and context in record.getMessage()
-        and path in record.getMessage()
-        and record.exc_info
-        and record.exc_info[1] is error
-        for record in caplog.records
+    captured = []
+    for record in caplog.records:
+        message = record.getMessage()
+        exception = record.exc_info[1] if record.exc_info else None
+        if record.levelno == logging.ERROR and context in message and path in message and exception is error:
+            return
+        captured.append(f"{record.levelname} {message!r}, exception={exception!r}, same_object={exception is error}")
+
+    pytest.fail(
+        f"Expected an ERROR log containing {context!r} and {path!r} with the original {error!r}. Captured: {captured}"
     )
 
 
@@ -90,6 +93,7 @@ class TestInvokeSaveHfPostHook:
         path = _install_fake_hook_module(monkeypatch, calls, raise_exc=error)
         args = SimpleNamespace(save_hf_post_hook_path=path, save_hf_dtype="bf16")
 
+        caplog.set_level(logging.ERROR, logger=model_mod.logger.name)
         # Must not raise; caller (save_hf_model) relies on this.
         model_mod._invoke_save_hf_post_hook(args, "/tmp/hf", 2, is_lora=False)
         assert len(calls) == 1
@@ -182,6 +186,7 @@ class TestFlushOnFinalSave:
         monkeypatch.setitem(sys.modules, module_name, module)
 
         args = SimpleNamespace(save_hf_post_hook_path=f"{module_name}.hook", save_hf_dtype="bf16")
+        caplog.set_level(logging.ERROR, logger=model_mod.logger.name)
         # Must not propagate the flush error.
         model_mod._invoke_save_hf_post_hook(args, "/tmp/hf", 9, is_lora=False, force_sync=True)
         assert calls == [9, "flush"]
