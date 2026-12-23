@@ -9,11 +9,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-
-try:
-    from relax.models.common import chunked_mtp_loss as patch
-except ImportError as exc:
-    pytest.skip(f"Megatron unavailable: {exc}", allow_module_level=True)
+from relax.models.common import chunked_mtp_loss as patch
 
 
 class Head(torch.nn.Module):

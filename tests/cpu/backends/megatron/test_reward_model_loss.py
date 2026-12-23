@@ -7,15 +7,10 @@ from argparse import Namespace
 import pytest
 import torch
 
+from relax.backends.megatron import data as data_module
+from relax.backends.megatron.loss import loss_function, reward_model_loss_function
+from relax.backends.megatron.model import _restore_micro_batch_output_order
 from relax.engine.sft.eval.preference import compute_reward_model_eval_step
-
-
-try:
-    from relax.backends.megatron import data as data_module
-    from relax.backends.megatron.loss import loss_function, reward_model_loss_function
-    from relax.backends.megatron.model import _restore_micro_batch_output_order
-except Exception as exc:
-    pytest.skip(f"Megatron reward-model loss unavailable: {exc}", allow_module_level=True)
 
 
 def test_preference_outputs_restore_original_order_without_dynamic_batch_flag():

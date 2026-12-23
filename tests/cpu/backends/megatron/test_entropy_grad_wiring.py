@@ -8,11 +8,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-
-try:
-    from relax.backends.megatron import loss as loss_module
-except Exception as exc:
-    pytest.skip(f"relax.backends.megatron unavailable: {exc}", allow_module_level=True)
+from relax.backends.megatron import loss as loss_module
 
 
 @pytest.mark.parametrize(

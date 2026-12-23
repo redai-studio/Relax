@@ -4,15 +4,10 @@
 
 from argparse import Namespace
 
-import pytest
 import torch
 import torch.nn.functional as F
 
-
-try:
-    from relax.backends.megatron import loss as loss_module
-except Exception as exc:
-    pytest.skip(f"relax.backends.megatron.loss unavailable: {exc}", allow_module_level=True)
+from relax.backends.megatron import loss as loss_module
 
 
 def test_single_label_loss_and_gradient_match_torch_reference(monkeypatch):
