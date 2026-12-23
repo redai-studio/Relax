@@ -57,7 +57,7 @@ def _write_atomic_latest(root: str, rollout_id: int) -> None:
 
 def _strip_turbo_prefix(state_dict: dict[str, Any]) -> dict[str, Any]:
     """``FSDPTurbo.model.<HF name>`` -> ``<HF name>``."""
-    return {name.removeprefix(_TURBO_PREFIX): tensor for name, tensor in state_dict.items()}
+    return {_strip_param_prefix(name): tensor for name, tensor in state_dict.items()}
 
 
 @contextmanager
@@ -913,7 +913,7 @@ def load_checkpoint(
     skeleton = get_model_state_dict(model)
     aligned = {}
     for name, tensor in skeleton.items():
-        stripped = name.removeprefix(_TURBO_PREFIX)
+        stripped = _strip_param_prefix(name)
         if stripped in model_state:
             value = model_state[stripped]
             if tuple(value.shape) != tuple(tensor.shape):
