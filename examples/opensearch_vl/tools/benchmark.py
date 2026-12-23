@@ -29,6 +29,8 @@ def image_hash(payload: bytes) -> str:
 
 def inference_chat_kwargs(processor) -> dict[str, bool]:
     template = processor.chat_template
+    if type(processor).__name__ == "MuseGlimmerProcessor":
+        return {}
     if type(processor).__name__ == "Qwen3VLProcessor" and isinstance(template, str):
         if not any(marker in template for marker in ("<think>", "enable_thinking", "reasoning_content")):
             return {}

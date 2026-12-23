@@ -11,6 +11,7 @@ Two paths (spec §7.5):
 """
 
 import hashlib
+import json
 import os
 import re
 import threading
@@ -68,6 +69,103 @@ _CHAT_TEMPLATE_PATCHERS = (
 _FALLBACK_WARNED: set[int] = set()  # tokenizer id → warned once
 _EMPTY_THINK_UNSUPPORTED_WARNED: set[int] = set()  # tokenizer id → warned once
 _TEMPLATE_LOGGED: set[tuple[int, int, str]] = set()  # tokenizer id + template hash + preserve mode
+
+
+def _is_muse_glimmer_chat_template(template: str | None) -> bool:
+    if not isinstance(template, str):
+        return False
+    return "<|start|>assistant to=" in template or "<atem:function_calls>" in template
+
+
+def _parse_embedded_tool_calls(text: str) -> tuple[str, list[dict[str, Any]]]:
+    calls: list[dict[str, Any]] = []
+    if "<tool_call>" not in text:
+        return text, calls
+
+    def _collect(match: re.Match[str]) -> str:
+        raw = match.group(1).strip()
+        raw = re.sub(r"^(?:\\n|\\r|\\t)+|(?:\\n|\\r|\\t)+$", "", raw)
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError:
+            return match.group(0)
+        if not isinstance(obj, dict) or not isinstance(obj.get("name"), str):
+            return match.group(0)
+        args = obj.get("arguments", obj.get("parameters", {}))
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except json.JSONDecodeError:
+                return match.group(0)
+        if not isinstance(args, dict):
+            return match.group(0)
+        calls.append({"type": "function", "function": {"name": obj["name"], "arguments": args}})
+        return ""
+
+    remaining = re.sub(r"<tool_call>\s*(.*?)\s*</tool_call>", _collect, text, flags=re.DOTALL)
+    return remaining.strip(), calls
+
+
+def _normalize_muse_glimmer_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Normalize chat messages for Muse Glimmer's ATEM chat template.
+
+    - Splits embedded ``<think>...</think>`` into ``reasoning_content``.
+    - Converts embedded ``<tool_call>{...}</tool_call>`` into structured ``tool_calls``
+      with dict ``arguments`` (and parses JSON-string ``arguments`` to dicts).
+    - Populates missing ``tool`` message ``name`` from the preceding assistant tool calls.
+    """
+    normalized: list[dict[str, Any]] = []
+    pending_tool_names: list[str] = []
+    last_tool_name: str | None = None
+
+    for raw in messages:
+        msg = dict(raw)
+        role = msg.get("role")
+        if role == "assistant":
+            pending_tool_names = []
+            content = msg.get("content")
+            reasoning = msg.get("reasoning_content") or msg.get("reasoning")
+            if isinstance(content, str):
+                if reasoning is None and content.lstrip().startswith(_THINK_OPEN_TAG):
+                    extracted_reasoning, rest = split_embedded_thinking(content.lstrip())
+                    if extracted_reasoning is not None:
+                        reasoning = extracted_reasoning
+                        content = rest
+                if not msg.get("tool_calls") and "<tool_call>" in content:
+                    content, parsed_calls = _parse_embedded_tool_calls(content)
+                    if parsed_calls:
+                        msg["tool_calls"] = parsed_calls
+                msg["content"] = content
+            if reasoning is not None:
+                msg["reasoning_content"] = reasoning
+            if msg.get("tool_calls"):
+                fixed_calls = []
+                for tc in msg["tool_calls"]:
+                    tc_copy = dict(tc)
+                    fn = dict(tc_copy.get("function") or {})
+                    args = fn.get("arguments", {})
+                    if isinstance(args, str):
+                        try:
+                            args = json.loads(args)
+                        except json.JSONDecodeError:
+                            args = {"raw": args}
+                    if not isinstance(args, dict):
+                        args = {"value": args}
+                    fn["arguments"] = args
+                    tc_copy["function"] = fn
+                    fixed_calls.append(tc_copy)
+                    if isinstance(fn.get("name"), str) and fn["name"]:
+                        pending_tool_names.append(fn["name"])
+                        last_tool_name = fn["name"]
+                msg["tool_calls"] = fixed_calls
+        elif role == "tool":
+            if not msg.get("name") and not msg.get("tool_call_id"):
+                if pending_tool_names:
+                    msg["name"] = pending_tool_names.pop(0)
+                else:
+                    msg["name"] = last_tool_name or "tool"
+        normalized.append(msg)
+    return normalized
 
 
 def _is_mimo_chat_template(template: str | None) -> bool:
@@ -250,6 +348,7 @@ def _render_with_assistant_mask(
         normalize_deepseek_reasoning=normalize_deepseek_reasoning,
         normalize_qwen38_reasoning=normalize_qwen38_reasoning,
         normalize_mimo_reasoning=_is_mimo_chat_template(effective_template),
+        normalize_muse_glimmer=_is_muse_glimmer_chat_template(effective_template),
         mask_reasoning=mask_reasoning,
     )
     result = tokenizer.apply_chat_template(
@@ -793,6 +892,7 @@ def _prepare_chat_messages(
     normalize_deepseek_reasoning: bool = False,
     normalize_qwen38_reasoning: bool = False,
     normalize_mimo_reasoning: bool = False,
+    normalize_muse_glimmer: bool = False,
     mask_reasoning: bool = False,
 ) -> tuple[list[dict[str, Any]], dict]:
     """Prepare template input, including the ms-swift non-thinking prefix.
@@ -814,6 +914,8 @@ def _prepare_chat_messages(
         normalize_mimo_reasoning=normalize_mimo_reasoning,
         mask_reasoning=mask_reasoning,
     )
+    if normalize_muse_glimmer:
+        messages = _normalize_muse_glimmer_messages(messages)
     if _ASSISTANT_LEARN in template_kwargs:
         # MiniMax renders only assistant turns, including legacy function calls.
         for message in messages:
@@ -1628,6 +1730,7 @@ def _prepare_sft_chat(
         normalize_deepseek_reasoning=_EMBEDDED_THINK_INDICES_KEY in patch_result.kwargs,
         normalize_qwen38_reasoning=is_qwen38_chat_template(patch_result.template),
         normalize_mimo_reasoning=_is_mimo_chat_template(patch_result.template),
+        normalize_muse_glimmer=_is_muse_glimmer_chat_template(patch_result.template),
     )
 
 

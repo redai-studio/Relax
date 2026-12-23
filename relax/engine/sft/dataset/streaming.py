@@ -1267,6 +1267,13 @@ class SFTStreamingDataset:
                         "return_tensors": "pt",
                         "add_special_tokens": False,
                     }
+                elif _muse_glimmer_media_token_wrappers(self.tokenizer, self._pad_token_ids):
+                    # Muse Glimmer's chat template already emits BOS; suppress duplicate
+                    # special tokens when expanding <|patch|> inside the processor.
+                    processor_kwargs = {
+                        "return_tensors": "pt",
+                        "add_special_tokens": False,
+                    }
         image_refs, image_fallback = self._image_transport.capture(sample.images, idx, self.source_name)
         return _RenderedSample(
             idx=idx,
@@ -1382,7 +1389,8 @@ class SFTStreamingDataset:
                 expanded_ids=tokens,
                 pad_token_ids=self._pad_token_ids,
                 media_token_wrappers=self._minimax_image_wrappers
-                or _gemma4_media_token_wrappers(self.tokenizer, self._pad_token_ids),
+                or _gemma4_media_token_wrappers(self.tokenizer, self._pad_token_ids)
+                or _muse_glimmer_media_token_wrappers(self.tokenizer, self._pad_token_ids),
                 require_media_wrappers=bool(self._minimax_image_wrappers),
             )
         if self.require_response and self.task_type == "causal_lm" and not raw_text_concat_enabled():
@@ -1532,6 +1540,32 @@ def _to_long_tensor(ids: Any) -> torch.Tensor:
     return t.long()
 
 
+def _muse_glimmer_media_token_wrappers(
+    tokenizer: Any, pad_token_ids: frozenset[int]
+) -> dict[int, tuple[int, int]]:
+    if not hasattr(tokenizer, "convert_tokens_to_ids"):
+        return {}
+    unk_id = getattr(tokenizer, "unk_token_id", None)
+
+    def _valid(tid: Any) -> bool:
+        return tid is not None and (unk_id is None or tid != unk_id)
+
+    wrappers: dict[int, tuple[int, int]] = {}
+    image_id = tokenizer.convert_tokens_to_ids("<|patch|>")
+    img_start = tokenizer.convert_tokens_to_ids("<|image_start|>")
+    img_end = tokenizer.convert_tokens_to_ids("<|image_end|>")
+    if image_id in pad_token_ids and all(_valid(t) for t in (image_id, img_start, img_end)):
+        wrappers[image_id] = (img_start, img_end)
+
+    video_id = tokenizer.convert_tokens_to_ids("<|video|>")
+    vid_start = tokenizer.convert_tokens_to_ids("<|vid_start|>")
+    vid_end = tokenizer.convert_tokens_to_ids("<|vid_end|>")
+    if video_id in pad_token_ids and all(_valid(t) for t in (video_id, vid_start, vid_end)):
+        wrappers[video_id] = (vid_start, vid_end)
+
+    return wrappers
+
+
 def _gemma4_media_token_wrappers(tokenizer: Any, pad_token_ids: frozenset[int]) -> dict[int, tuple[int, int]]:
     template = getattr(tokenizer, "chat_template", "") or ""
     if "<|turn>" not in template or not hasattr(tokenizer, "convert_tokens_to_ids"):
@@ -1573,11 +1607,13 @@ def _expand_loss_mask_via_alignment(
         wrapper = (media_token_wrappers or {}).get(s_tok)
         if wrapper is not None and e_tok == wrapper[0]:
             j += 1
-            media_start = j
-            while j < n_long and e[j] == s_tok:
+            saw_media_tok = False
+            while j < n_long and e[j] != wrapper[1]:
+                if e[j] == s_tok:
+                    saw_media_tok = True
                 j += 1
-            if j == media_start or j >= n_long or e[j] != wrapper[1]:
-                raise ValueError("SFT media alignment requires a nonempty image run and matching end token")
+            if not saw_media_tok or j >= n_long or e[j] != wrapper[1]:
+                raise ValueError("SFT media alignment requires a nonempty media run and matching end token")
             j += 1
             i += 1
             continue

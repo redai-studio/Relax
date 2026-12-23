@@ -20,13 +20,16 @@ def main() -> None:
     args = parser.parse_args()
     if args.max_samples_per_split < 0:
         parser.error("--max-samples-per-split must be nonnegative")
+    from relax.components.sft import _resolve_pad_token_ids_from_config
     from relax.engine.sft.dataset.streaming import SFTStreamingDataset
     from relax.utils.data.processing_utils import load_processor
     from relax.utils.data.processor_pool import ProcessorPool
     from relax.utils.multimodal.config import MultimodalConfig
-
     processor = load_processor(str(args.model), local_files_only=True)
     tokenizer = processor.tokenizer
+    pad_token_ids = _resolve_pad_token_ids_from_config(str(args.model)) or frozenset(
+        tid for tid in (tokenizer.convert_tokens_to_ids("<|image_pad|>"),) if tid is not None
+    )
     reports = []
     pool = ProcessorPool(
         str(args.model),
@@ -43,7 +46,7 @@ def main() -> None:
                 tool_key="tools",
                 multimodal_keys={"image": "images"},
                 prefetch_max_cached=0,
-                pad_token_ids=[tokenizer.convert_tokens_to_ids("<|image_pad|>")],
+                pad_token_ids=list(pad_token_ids),
                 apply_chat_template_kwargs={"preserve_thinking": True},
             )
             indices = list(range(len(dataset)))

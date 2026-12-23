@@ -47,8 +47,48 @@ def parse_tools(value: str | list) -> list[dict]:
     return value
 
 
+def _parse_atem_param_value(raw: str) -> Any:
+    stripped = raw.strip()
+    if stripped in ("true", "false", "null") or (
+        stripped and stripped[0] in "[{\"-0123456789"
+    ):
+        try:
+            return json.loads(stripped)
+        except json.JSONDecodeError:
+            pass
+    return raw
+
+
 def extract_calls(text: str) -> list[dict]:
     calls = []
+    if "<atem:function_calls>" in text or "<atem:invoke" in text:
+        import html
+        for invoke_name, body in re.findall(
+            r"<atem:invoke\s+name=\"([^\"]+)\">(.*?)</atem:invoke>", text, re.DOTALL
+        ):
+            args: dict[str, Any] = {}
+            for pname, pval in re.findall(
+                r"<atem:parameter\s+name=\"([^\"]+)\">(.*?)</atem:parameter>", body, re.DOTALL
+            ):
+                args[html.unescape(pname)] = _parse_atem_param_value(html.unescape(pval))
+            calls.append({"name": html.unescape(invoke_name), "arguments": args})
+        if calls:
+            return calls
+    if "<|start|>assistant to=tool_call<|message|>" in text:
+        for block in re.findall(
+            r"<\|start\|>assistant to=tool_call<\|message\|>\s*(\{.*?\})(?=<\|end\|>|<\|start\|>|$)",
+            text,
+            re.DOTALL,
+        ):
+            call = json.loads(block.strip())
+            if isinstance(call, dict) and isinstance(call.get("name"), str):
+                args = call.get("arguments", call.get("parameters", {}))
+                if isinstance(args, str):
+                    args = json.loads(args)
+                if isinstance(args, dict):
+                    calls.append({"name": call["name"], "arguments": args})
+        if calls:
+            return calls
     for block in re.findall(r"<tool_call>\s*(.*?)\s*</tool_call>", text, re.DOTALL):
         block = re.sub(r"^(?:\\n|\\r|\\t)+|(?:\\n|\\r|\\t)+$", "", block.strip())
         call = json.loads(block)
