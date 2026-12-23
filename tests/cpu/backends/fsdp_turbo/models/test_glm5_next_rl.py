@@ -570,9 +570,9 @@ def _replicated_ep_and_partial_worker(rank: int, world_size: int, init_file: str
     dist.init_process_group(backend="gloo", init_method=f"file://{init_file}", rank=rank, world_size=world_size)
     try:
         wu = _load_weight_update_module()
-        mesh = init_device_mesh("cpu", (world_size,), mesh_dim_names=("ep",))
 
         if mode == "partial":
+            mesh = init_device_mesh("cpu", (world_size,), mesh_dim_names=("ep",))
             # 1024.0 + 0.25 and -1024.0 + 0.25 lose 0.25 if cast to bf16 before reduction,
             # but preserve exact 0.5 when reduced in FP32 before casting to bf16.
             local = torch.full((4,), 1024.25 if rank == 0 else -1023.75, dtype=torch.float32)
@@ -582,16 +582,43 @@ def _replicated_ep_and_partial_worker(rank: int, world_size: int, init_file: str
             torch.testing.assert_close(out, torch.full((4,), 0.5, dtype=torch.bfloat16))
             return
 
-        # Build a 2-layer fused MoE model with EP=2 (2 experts/rank -> 4 global experts/layer)
+        # 2x2 (efsdp, ep) mesh: 2 EFS groups ([0,1] and [2,3]), EP=2 (2 experts/rank -> 4 global experts/layer).
+        # EFS shards dim 1 across efsdp ranks so every layer requires a cross-group EFS all-gather before slicing.
+        mesh = init_device_mesh("cpu", (2, 2), mesh_dim_names=("efsdp", "ep"))
+        efsdp_rank, ep_rank = rank // 2, rank % 2
+        expected_tensors: dict[str, torch.Tensor] = {}
+
         model = nn.Module()
         layers = nn.ModuleList()
         for layer_idx in range(2):
             lay = nn.Module()
             lay.mlp = nn.Module()
             lay.mlp.experts = nn.Module()
-            local_down = torch.full((2, 2, 2), float(layer_idx * 10 + rank + 1), dtype=torch.bfloat16)
-            dt = DTensor.from_local(local_down, mesh, (Shard(0),), shape=(4, 2, 2), stride=(4, 2, 1), run_check=False)
-            lay.mlp.experts.register_parameter("down_proj", nn.Parameter(dt))
+
+            global_gu = torch.empty((4, 4, 2), dtype=torch.bfloat16)
+            global_down = torch.empty((4, 2, 2), dtype=torch.bfloat16)
+            for gid in range(4):
+                base = float(layer_idx * 100 + gid * 10)
+                global_gu[gid, :2, :].fill_(base + 1.0)
+                global_gu[gid, 2:, :].fill_(base + 2.0)
+                global_down[gid, 0, :].fill_(base + 3.0)
+                global_down[gid, 1, :].fill_(base + 4.0)
+                expected_tensors[f"layers.{layer_idx}.mlp.experts.{gid}.gate_proj.weight"] = global_gu[gid, :2, :]
+                expected_tensors[f"layers.{layer_idx}.mlp.experts.{gid}.up_proj.weight"] = global_gu[gid, 2:, :]
+                expected_tensors[f"layers.{layer_idx}.mlp.experts.{gid}.down_proj.weight"] = global_down[gid]
+
+            local_gu = global_gu[
+                ep_rank * 2 : (ep_rank + 1) * 2, efsdp_rank * 2 : (efsdp_rank + 1) * 2, :
+            ].contiguous()
+            local_down = global_down[ep_rank * 2 : (ep_rank + 1) * 2, efsdp_rank : efsdp_rank + 1, :].contiguous()
+            dt_gu = DTensor.from_local(
+                local_gu, mesh, (Shard(1), Shard(0)), shape=(4, 4, 2), stride=(8, 2, 1), run_check=False
+            )
+            dt_down = DTensor.from_local(
+                local_down, mesh, (Shard(1), Shard(0)), shape=(4, 2, 2), stride=(4, 2, 1), run_check=False
+            )
+            lay.mlp.experts.register_parameter("gate_up_proj", nn.Parameter(dt_gu))
+            lay.mlp.experts.register_parameter("down_proj", nn.Parameter(dt_down))
             layers.append(lay)
         model.layers = layers
 
@@ -602,32 +629,36 @@ def _replicated_ep_and_partial_worker(rank: int, world_size: int, init_file: str
             sglang_enable_weights_cpu_backup=True,
         )
         upd = wu.FSDPTurboUpdateWeight(args, model)
-        ipc_group = dist.new_group(ranks=list(range(world_size)))
-        upd._ipc_gather_group = None if mode == "uncovered" else ipc_group
-        upd._ipc_gather_src = 0
+        group0 = dist.new_group(ranks=[0, 1])
+        group1 = dist.new_group(ranks=[2, 3])
+        my_group = group0 if efsdp_rank == 0 else group1
+        upd._ipc_gather_group = None if (mode == "mixed_uncovered" and efsdp_rank == 0) else my_group
+        upd._ipc_gather_src = 0 if efsdp_rank == 0 else 2
         upd._ipc_same_node = True
         upd._expert_sync_replicated_ep = True
         wu.get_gloo_group = lambda: dist.group.WORLD
 
-        seen_owners: list[tuple[int, list[str]]] = []
+        captured_by_owner: dict[str, torch.Tensor] = {}
         prepare_calls = [0]
 
         def _fake_prepare(chunk_items, _device, *, replicated=False, replicated_src_slot=None, **_k):
             prepare_calls[0] += 1
             assert replicated is True
-            if rank == replicated_src_slot:
-                seen_owners.append((replicated_src_slot, [n for n, _ in chunk_items]))
+            if ep_rank == replicated_src_slot:
+                for item_name, tensor in chunk_items:
+                    captured_by_owner[item_name] = tensor.detach().cpu().clone()
             return [["pkt"]], [{"keep": True}]
 
         upd._prepare_chunk_for_engine = _fake_prepare
         upd._submit_chunk_to_engine = lambda pkts: ["ref"] if pkts else []
-        if mode == "submit_fail":
+        if mode == "mixed_submit_fail":
+            # Only group0's rank 0 fails on its first submitted chunk; group1 stays healthy across both layers.
             upd._wait_chunk_refs = lambda _refs: "engine submit failed" if rank == 0 else None
         else:
             upd._wait_chunk_refs = lambda _refs: None
 
-        if mode == "copy_fail":
-            # Force non-cpu-like copy path failure on rank 1 only.
+        if mode == "mixed_copy_fail":
+            # Force host-copy failure on group0's rank 1 only; group1 remains healthy and keeps EFS-gathering.
             orig_mat = wu._materialize_dtensor_for_sync
 
             def _fake_mat(*a, **k):
@@ -640,32 +671,43 @@ def _replicated_ep_and_partial_worker(rank: int, world_size: int, init_file: str
 
             wu._materialize_dtensor_for_sync = _fake_mat
 
-        if mode in ("submit_fail", "copy_fail"):
+        if mode in ("mixed_submit_fail", "mixed_copy_fail"):
             with pytest.raises(RuntimeError):
                 upd._sync_replicated_ep_expert_chunks(torch.device("cpu"), buffer_size_bytes=1 << 20)
-            if mode == "submit_fail":
-                # Stopped preparing after the very first failing chunk (no /dev/shm leak across later chunks/layers).
-                assert prepare_calls[0] == 1
+            if efsdp_rank == 0:
+                # Failing group halted without leaking /dev/shm on later chunks/layers, while still participating
+                # in EFS all-gather for the healthy peer group (group1).
+                assert prepare_calls[0] == (1 if mode == "mixed_submit_fail" else 0)
             else:
-                assert prepare_calls[0] == 0
-        elif mode == "uncovered":
-            assert upd._sync_replicated_ep_expert_chunks(torch.device("cpu"), buffer_size_bytes=1 << 20) == 0
-            assert prepare_calls[0] == 0
+                # Healthy peer group completed all 2 layers * 2 params * 2 EP slots = 8 chunks cleanly.
+                assert prepare_calls[0] == 8
+        elif mode == "mixed_uncovered":
+            n_chunks = upd._sync_replicated_ep_expert_chunks(torch.device("cpu"), buffer_size_bytes=1 << 20)
+            if efsdp_rank == 0:
+                assert n_chunks == 0 and prepare_calls[0] == 0
+            else:
+                assert n_chunks == 8 and prepare_calls[0] == 8
         else:
             n_chunks = upd._sync_replicated_ep_expert_chunks(torch.device("cpu"), buffer_size_bytes=1 << 20)
-            assert n_chunks == 4
-            expected_gids = [rank * 2, rank * 2 + 1]
-            assert seen_owners == [
-                (rank, [f"layers.0.mlp.experts.{g}.down_proj.weight" for g in expected_gids]),
-                (rank, [f"layers.1.mlp.experts.{g}.down_proj.weight" for g in expected_gids]),
-            ]
+            assert n_chunks == 8
+            expected_gids = [ep_rank * 2, ep_rank * 2 + 1]
+            expected_names = {
+                f"layers.{layer_idx}.mlp.experts.{gid}.{proj}.weight"
+                for layer_idx in range(2)
+                for gid in expected_gids
+                for proj in ("gate_proj", "up_proj", "down_proj")
+            }
+            assert set(captured_by_owner) == expected_names
+            for item_name in expected_names:
+                torch.testing.assert_close(captured_by_owner[item_name], expected_tensors[item_name])
     finally:
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("mode", ["partial", "ok", "uncovered", "copy_fail", "submit_fail"])
+@pytest.mark.parametrize("mode", ["partial", "ok", "mixed_uncovered", "mixed_copy_fail", "mixed_submit_fail"])
 def test_partial_dtensor_and_replicated_ep_sync_distributed(tmp_path: Path, mode: str) -> None:
     import torch.multiprocessing as mp
 
     init_file = str(tmp_path / f"gloo_{mode}")
-    mp.spawn(_replicated_ep_and_partial_worker, args=(2, init_file, mode), nprocs=2, join=True)
+    nprocs = 2 if mode == "partial" else 4
+    mp.spawn(_replicated_ep_and_partial_worker, args=(nprocs, init_file, mode), nprocs=nprocs, join=True)

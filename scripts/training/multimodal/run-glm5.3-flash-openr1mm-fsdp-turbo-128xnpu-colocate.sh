@@ -295,11 +295,16 @@ for key in (
     "FSDPTURBO_SYNC_CPU_SHM",
     "RELAX_FSDPTURBO_WEIGHT_SWITCH_TIMING",
     "RELAX_FSDPTURBO_WEIGHT_SWITCH_MEMORY",
-    "RELAX_PROPAGATE_ENV_VARS",
-    "no_proxy",
-    "NO_PROXY",
 ):
     env.setdefault(key, os.environ[key])
+for list_key in ("RELAX_PROPAGATE_ENV_VARS", "no_proxy", "NO_PROXY"):
+    merged = [
+        item.strip()
+        for part in (env.get(list_key, ""), os.environ.get(list_key, ""))
+        for item in part.split(",")
+        if item.strip()
+    ]
+    env[list_key] = ",".join(dict.fromkeys(merged))
 for opt_key in (
     "HCCL_SOCKET_IFNAME",
     "GLOO_SOCKET_IFNAME",
