@@ -29,7 +29,7 @@ function classify({ members, partners, agents }, author) {
   const matches = (logins) => logins.some((login) => login.toLowerCase() === author.toLowerCase())
   if (matches(members) || matches(agents)) return null
   for (const [partner, logins] of Object.entries(partners)) {
-    if (matches(logins)) return partner
+    if (matches(logins)) return `partner: ${partner}`
   }
   return external
 }
