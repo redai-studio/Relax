@@ -20,6 +20,17 @@ _ARCHITECTURES = ("LlamaForCausalLMEagle3",)
 _SUPPORTED_ACTIVATIONS = frozenset({"silu"})
 
 
+def _resolve_rope_theta(config: dict[str, Any], default: float = 1_000_000.0) -> float:
+    value = config.get("rope_theta")
+    if value is None:
+        for nested_key in ("rope_parameters", "rope_scaling"):
+            nested = config.get(nested_key)
+            if isinstance(nested, dict) and nested.get("rope_theta") is not None:
+                value = nested["rope_theta"]
+                break
+    return float(value) if value is not None else default
+
+
 def _positive(name: str, value: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ValueError(f"Eagle3DraftConfig.{name} must be a positive int, got {value!r}")
@@ -51,13 +62,21 @@ def validate_target_layer_ids(layer_ids: tuple[int, ...], num_layers: int | None
         raise ValueError("target_layer_ids must contain at least one layer")
     for layer_id in layer_ids:
         # ``layer_id`` is 0-based and must not include the final layer: EAGLE-3
-        # captures intermediate hidden states, while the final hidden state is
-        # the teacher target handled separately.
+        # captures intermediate hidden states, while HuggingFace exposes the
+        # final-normed LM-head input as ``hidden_states[-1]`` and SGLang only
+        # captures layers ``0 .. num_layers - 2``.
         _non_negative("target_layer_ids", layer_id)
-        if num_layers is not None and layer_id >= num_layers:
-            raise ValueError(f"target_layer_ids contains {layer_id}, but target has {num_layers} layers")
+        if num_layers is not None and layer_id >= num_layers - 1:
+            raise ValueError(
+                f"target_layer_ids contains {layer_id}, but intermediate capture layers must be "
+                f"< {num_layers - 1} for a target with {num_layers} layers"
+            )
     if len(set(layer_ids)) != len(layer_ids):
         raise ValueError(f"target_layer_ids must be unique, got {layer_ids!r}")
+    if any(second <= first for first, second in zip(layer_ids, layer_ids[1:], strict=False)):
+        raise ValueError(
+            f"target_layer_ids must be strictly increasing to match SGLang capture order, got {layer_ids!r}"
+        )
 
 
 @dataclass(frozen=True)
@@ -132,6 +151,11 @@ class Eagle3DraftConfig:
                 "len(target_layer_ids) must equal num_aux_hidden_states, "
                 f"got {len(self.target_layer_ids)} and {self.num_aux_hidden_states}"
             )
+        if self.num_aux_hidden_states * self.target_hidden_size == self.hidden_size:
+            raise NotImplementedError(
+                "EAGLE-3 draft requires the auxiliary feature width to differ from hidden_size; "
+                "SGLang's loader otherwise skips fc when aux feature dim equals token embedding dim"
+            )
         draft_vocab_size = self.vocab_size if self.draft_vocab_size is None else self.draft_vocab_size
         _positive("draft_vocab_size", draft_vocab_size)
         if draft_vocab_size != self.vocab_size:
@@ -183,7 +207,7 @@ class Eagle3DraftConfig:
             num_hidden_layers=int(data.get("num_hidden_layers", 1)),
             max_position_embeddings=int(data.get("max_position_embeddings", 40960)),
             rms_norm_eps=float(data.get("rms_norm_eps", 1e-6)),
-            rope_theta=float(data.get("rope_theta", 1_000_000.0)),
+            rope_theta=_resolve_rope_theta(data),
             pad_token_id=(int(data["pad_token_id"]) if data.get("pad_token_id") is not None else 0),
             draft_vocab_size=(int(data["draft_vocab_size"]) if data.get("draft_vocab_size") is not None else None),
             fc_norm=bool(data.get("fc_norm", False)),
@@ -236,7 +260,7 @@ class Eagle3DraftConfig:
             "vocab_size": int(config["vocab_size"]),
             "max_position_embeddings": int(config.get("max_position_embeddings", 40960)),
             "rms_norm_eps": float(config.get("rms_norm_eps", 1e-6)),
-            "rope_theta": float(config.get("rope_theta", 1_000_000.0)),
+            "rope_theta": _resolve_rope_theta(config),
             "pad_token_id": int(pad_token_id) if pad_token_id is not None else 0,
             "hidden_act": str(config.get("hidden_act", "silu")),
             "tie_word_embeddings": False,
@@ -265,6 +289,10 @@ class Eagle3DraftConfig:
             "num_aux_hidden_states": self.num_aux_hidden_states,
             "num_target_layers": self.num_aux_hidden_states,
             "target_num_hidden_layers": self.target_num_hidden_layers,
+            "eagle_config": {
+                "use_aux_hidden_state": True,
+                "eagle_aux_hidden_state_layer_ids": list(self.target_layer_ids),
+            },
             "max_position_embeddings": self.max_position_embeddings,
             "rms_norm_eps": self.rms_norm_eps,
             "rope_theta": self.rope_theta,
