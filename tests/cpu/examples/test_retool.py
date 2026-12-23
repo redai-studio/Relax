@@ -202,7 +202,7 @@ def test_retool_http_client_uses_actual_response():
             pass
 
     with HTTPServer(("127.0.0.1", 0), Handler) as server:
-        thread = Thread(target=server.serve_forever)
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
         thread.start()
         try:
             result = asyncio.run(SandboxClient(f"http://127.0.0.1:{server.server_port}/run_code").execute("print(2)"))
