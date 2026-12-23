@@ -10,7 +10,7 @@ import pytest
 
 
 try:
-    from relax.distributed.ray.rollout import ScaleOutStatus, _WeightSyncTimeoutError  # noqa
+    from relax.distributed.ray.rollout import ScaleOutStatus, _WeightSyncTimeoutError  # noqa: F401
 
     HAS_DEPS = True
 except ImportError:
