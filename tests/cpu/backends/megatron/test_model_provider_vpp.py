@@ -303,7 +303,10 @@ def test_bridge_swiglu_fusion(monkeypatch, provider_overrides, fusion_flag, expe
     assert provider.bias_activation_fusion is expected
 
 
-def test_glm53_flash_sft_preserves_bridge_layout_and_omits_draft_block(monkeypatch):
+@pytest.mark.parametrize("selection_reuse", ["0", "1"])
+def test_glm53_flash_sft_preserves_bridge_layout_and_omits_draft_block(monkeypatch, selection_reuse):
+    monkeypatch.setenv("RELAX_GLM53_DSA_SELECTION_REUSE", selection_reuse)
+
     class GLM53FlashModelProvider(_FakeProvider):
         vision_dp_when_tp = False
 
@@ -334,6 +337,25 @@ def test_glm53_flash_sft_preserves_bridge_layout_and_omits_draft_block(monkeypat
     assert provider.mtp_num_layers is None
     assert provider.mtp_hybrid_override_pattern is None
     assert not provider.mtp_use_repeated_layer
+
+
+def test_glm53_flash_rejects_lora_weight_gather(monkeypatch):
+    monkeypatch.setenv("RELAX_GLM53_TP_WEIGHT_GATHER", "1")
+
+    class GLM53FlashModelProvider(_FakeProvider):
+        vision_dp_when_tp = False
+
+    module, _ = _load_model_provider(monkeypatch, GLM53FlashModelProvider())
+    args = _bridge_args(
+        loss_type="sft",
+        lora_rank=8,
+        qkv_format="thd",
+        hybrid_layer_pattern=None,
+        dynamic_context_parallel=False,
+        enable_mtp_training=False,
+    )
+    with pytest.raises(ValueError, match="LoRA"):
+        module.get_model_provider_func(args)
 
 
 @pytest.mark.parametrize("inherited_backend", ["none", "cudnn"])
