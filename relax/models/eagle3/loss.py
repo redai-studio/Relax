@@ -30,6 +30,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from relax.models.eagle3.fused_loss import (
+    fused_eagle3_loss_token_stats,
+    is_fused_eagle3_loss_available,
+)
 from relax.models.eagle3.model import Eagle3DraftModel
 
 
@@ -74,6 +78,102 @@ def _rms_norm_for_loss(hidden_states: torch.Tensor, weight: torch.Tensor, eps: f
     return (hidden_f32 * rstd).to(hidden_states.dtype) * weight
 
 
+def _select_target_argmax(
+    target_argmax: torch.Tensor | None,
+    mask: torch.Tensor,
+    valid: torch.Tensor,
+) -> torch.Tensor | None:
+    if target_argmax is None:
+        return None
+    target_argmax = target_argmax.to(device=mask.device)
+    if target_argmax.shape == mask.shape:
+        return target_argmax.reshape(-1).index_select(0, valid)
+    if target_argmax.numel() == valid.numel():
+        return target_argmax.reshape(-1)
+    if target_argmax.shape[0] == mask.numel():
+        return target_argmax.reshape(-1).index_select(0, valid)
+    raise ValueError(
+        f"target_argmax shape {tuple(target_argmax.shape)} does not match mask shape {tuple(mask.shape)} "
+        f"or {valid.numel()} valid positions"
+    )
+
+
+def _fused_loss_token_stats(
+    hidden_states: torch.Tensor,
+    mask: torch.Tensor,
+    valid: torch.Tensor,
+    *,
+    norm_weight: torch.Tensor,
+    lm_head_weight: torch.Tensor,
+    norm_eps: float,
+    loss_type: str,
+    lk_eta: float,
+    teacher_hidden_states: torch.Tensor | None,
+    target_logits: torch.Tensor | None,
+    target_log_probs: torch.Tensor | None,
+    target_lm_head_weight: torch.Tensor | None,
+    target_argmax: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    selected_hidden = hidden_states.reshape(-1, hidden_states.shape[-1]).index_select(0, valid)
+    norm_hidden = _rms_norm_for_loss(selected_hidden, norm_weight, norm_eps)
+    draft_logits = F.linear(norm_hidden, lm_head_weight.to(norm_hidden.dtype))
+    mask_shape = tuple(mask.shape)
+    if target_log_probs is not None:
+        if target_log_probs.ndim == 3 and target_log_probs.shape[:2] == mask_shape:
+            target, valid_idx, indexed = target_log_probs, valid, True
+        elif target_log_probs.ndim == 2 and target_log_probs.shape[0] == mask.numel():
+            target, valid_idx, indexed = target_log_probs, valid, True
+        elif target_log_probs.ndim == 2 and target_log_probs.shape[0] == valid.numel():
+            target, valid_idx, indexed = target_log_probs, None, False
+        else:
+            target = target_log_probs.reshape(-1, target_log_probs.shape[-1]).index_select(0, valid)
+            valid_idx, indexed = None, False
+        targmax = _select_target_argmax(target_argmax, mask, valid)
+        return fused_eagle3_loss_token_stats(
+            draft_logits,
+            target.detach(),
+            loss_type=loss_type,
+            lk_eta=lk_eta,
+            valid_idx=valid_idx,
+            target_argmax=targmax,
+            mask_shape=mask_shape if indexed else None,
+            target_is_logprobs=True,
+        )
+    if target_logits is None:
+        assert teacher_hidden_states is not None
+        assert target_lm_head_weight is not None
+        teacher_flat = teacher_hidden_states.reshape(-1, teacher_hidden_states.shape[-1]).index_select(0, valid)
+        with torch.no_grad():
+            target = F.linear(teacher_flat, target_lm_head_weight.to(teacher_flat.dtype)).detach()
+        return fused_eagle3_loss_token_stats(
+            draft_logits,
+            target,
+            loss_type=loss_type,
+            lk_eta=lk_eta,
+            target_argmax=None,
+        )
+    if target_logits.ndim == 3 and target_logits.shape[:2] == mask_shape:
+        target, valid_idx, indexed = target_logits, valid, True
+    elif target_logits.ndim == 2 and target_logits.shape[0] == mask.numel():
+        target, valid_idx, indexed = target_logits, valid, True
+    elif target_logits.ndim == 2 and target_logits.shape[0] == valid.numel():
+        target, valid_idx, indexed = target_logits, None, False
+    else:
+        target = target_logits.reshape(-1, target_logits.shape[-1]).index_select(0, valid)
+        valid_idx, indexed = None, False
+    targmax = _select_target_argmax(target_argmax, mask, valid)
+    return fused_eagle3_loss_token_stats(
+        draft_logits,
+        target.detach(),
+        loss_type=loss_type,
+        lk_eta=lk_eta,
+        valid_idx=valid_idx,
+        target_argmax=targmax,
+        mask_shape=mask_shape if indexed else None,
+        target_is_logprobs=False,
+    )
+
+
 def loss_token_stats(
     hidden_states: torch.Tensor,
     mask: torch.Tensor,
@@ -85,14 +185,18 @@ def loss_token_stats(
     lk_eta: float = 3.0,
     teacher_hidden_states: torch.Tensor | None = None,
     target_logits: torch.Tensor | None = None,
+    target_log_probs: torch.Tensor | None = None,
     target_lm_head_weight: torch.Tensor | None = None,
+    target_argmax: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Return ``(loss_sum, correct_sum, count, alpha_sum)`` for one TTT depth.
 
-    ``target_logits`` (cached teacher logits) and ``teacher_hidden_states`` +
-    ``target_lm_head_weight`` are mutually exclusive. ``alpha_sum`` is the
+    Exactly one of ``target_logits`` (cached teacher logits), ``target_log_probs``
+    (precomputed teacher log-probabilities) or ``teacher_hidden_states`` +
+    ``target_lm_head_weight`` must be provided. ``alpha_sum`` is the
     acceptance-rate numerator for LK losses and a detached zero for
-    ``forward_kl``.
+    ``forward_kl``. On CUDA the Triton fused kernel consumes the pending
+    target tensors; the eager implementation stays as the CPU reference.
     """
 
     if loss_type not in _SUPPORTED_LOSS_TYPES:
@@ -105,8 +209,9 @@ def loss_token_stats(
         )
     has_teacher = teacher_hidden_states is not None
     has_logits = target_logits is not None
-    if has_teacher == has_logits:
-        raise ValueError("Provide exactly one of teacher_hidden_states or target_logits")
+    has_log_probs = target_log_probs is not None
+    if int(has_teacher) + int(has_logits) + int(has_log_probs) != 1:
+        raise ValueError("Provide exactly one of teacher_hidden_states, target_logits or target_log_probs")
     if has_teacher and target_lm_head_weight is None:
         raise ValueError("target_lm_head_weight is required with teacher_hidden_states")
 
@@ -116,20 +221,56 @@ def loss_token_stats(
         detached = zero.detach()
         return zero, detached, detached, detached
 
-    selected_hidden = hidden_states.reshape(-1, hidden_states.shape[-1]).index_select(0, valid)
-    if has_logits:
-        target_logits_flat = target_logits.reshape(-1, target_logits.shape[-1]).index_select(0, valid).detach()
-    else:
-        teacher_flat = teacher_hidden_states.reshape(-1, teacher_hidden_states.shape[-1]).index_select(0, valid)
-        target_logits_flat = F.linear(teacher_flat, target_lm_head_weight.to(teacher_flat.dtype)).detach()
+    target_tensor = target_logits if has_logits else target_log_probs
+    if has_teacher:
+        target_tensor = teacher_hidden_states
+    can_fuse = is_fused_eagle3_loss_available(
+        hidden_states,
+        norm_weight,
+        lm_head_weight,
+        target_tensor,
+        target_lm_head_weight if has_teacher else None,
+    )
+    if can_fuse:
+        return _fused_loss_token_stats(
+            hidden_states,
+            mask,
+            valid,
+            norm_weight=norm_weight,
+            lm_head_weight=lm_head_weight,
+            norm_eps=norm_eps,
+            loss_type=loss_type,
+            lk_eta=lk_eta,
+            teacher_hidden_states=teacher_hidden_states,
+            target_logits=target_logits,
+            target_log_probs=target_log_probs,
+            target_lm_head_weight=target_lm_head_weight,
+            target_argmax=target_argmax,
+        )
 
-    target_logits_f32 = target_logits_flat.to(torch.float32)
-    target_log_probs = target_logits_f32 - torch.logsumexp(target_logits_f32, dim=-1, keepdim=True)
-    target_probs = torch.exp(target_log_probs)
+    selected_hidden = hidden_states.reshape(-1, hidden_states.shape[-1]).index_select(0, valid)
+    if has_log_probs:
+        target_log_probs_f32 = (
+            target_log_probs.reshape(-1, target_log_probs.shape[-1]).index_select(0, valid).detach().to(torch.float32)
+        )
+        target_probs = torch.exp(target_log_probs_f32)
+        target_argmax_vals = _select_target_argmax(target_argmax, mask, valid)
+        if target_argmax_vals is None:
+            target_argmax_vals = target_log_probs_f32.argmax(dim=-1)
+    else:
+        if has_logits:
+            target_logits_flat = target_logits.reshape(-1, target_logits.shape[-1]).index_select(0, valid).detach()
+        else:
+            teacher_flat = teacher_hidden_states.reshape(-1, teacher_hidden_states.shape[-1]).index_select(0, valid)
+            target_logits_flat = F.linear(teacher_flat, target_lm_head_weight.to(teacher_flat.dtype)).detach()
+        target_logits_f32 = target_logits_flat.to(torch.float32)
+        target_log_probs_f32 = target_logits_f32 - torch.logsumexp(target_logits_f32, dim=-1, keepdim=True)
+        target_probs = torch.exp(target_log_probs_f32)
+        target_argmax_vals = target_logits_f32.argmax(dim=-1)
 
     norm_hidden = _rms_norm_for_loss(selected_hidden, norm_weight, norm_eps)
     draft_logits = F.linear(norm_hidden, lm_head_weight.to(norm_hidden.dtype)).to(torch.float32)
-    correct = (draft_logits.argmax(dim=-1) == target_logits_f32.argmax(dim=-1)).to(torch.float32)
+    correct = (draft_logits.argmax(dim=-1) == target_argmax_vals).to(torch.float32)
     count_tensor = torch.ones(draft_logits.shape[0], dtype=torch.float32, device=draft_logits.device)
     count_sum = count_tensor.sum()
 
@@ -147,7 +288,14 @@ def loss_token_stats(
         alpha = torch.min(target_probs, draft_probs).sum(dim=-1)
         mean_alpha = alpha.detach().mean()
         lam = torch.exp(-lk_eta * mean_alpha)
-        kl = F.kl_div(log_draft_probs, target_probs, reduction="none").sum(dim=-1)
+        if has_log_probs:
+            kl = torch.where(
+                target_probs > 0,
+                target_probs * (target_log_probs_f32 - log_draft_probs),
+                torch.zeros_like(target_probs),
+            ).sum(dim=-1)
+        else:
+            kl = F.kl_div(log_draft_probs, target_probs, reduction="none").sum(dim=-1)
         tv = 0.5 * (target_probs - draft_probs).abs().sum(dim=-1)
         token_loss = lam * kl + (1.0 - lam) * tv
         alpha_sum = alpha.sum()
@@ -270,12 +418,6 @@ class Eagle3TTTModel(nn.Module):
 
         step_ids = left_shift_sequences(input_ids)
         teacher_padded = F.pad(left_shift_sequences(teacher_hidden), (0, 0, 0, self.ttt_length))
-        if self.target_cache == "logits":
-            with torch.no_grad():
-                target_logits_padded: torch.Tensor | None = F.linear(teacher_padded, target_head.to(compute_dtype))
-        else:
-            target_logits_padded = None
-
         hidden_states = self.draft_model.project_hidden_states(aux_hidden_states.to(compute_dtype))
         position_ids = torch.arange(seq_len, dtype=torch.long, device=device).unsqueeze(0)
         additive_mask = _build_additive_attention_mask(
@@ -286,6 +428,19 @@ class Eagle3TTTModel(nn.Module):
             device,
         )
         norm_weight, lm_head_weight, norm_eps = self.draft_model.get_lm_head_params()
+
+        target_logits_padded: torch.Tensor | None = None
+        target_log_probs_padded: torch.Tensor | None = None
+        target_argmax_padded: torch.Tensor | None = None
+        if self.target_cache == "logits":
+            with torch.no_grad():
+                target_logits_padded = F.linear(teacher_padded, target_head.to(compute_dtype))
+                if is_fused_eagle3_loss_available(
+                    teacher_padded, target_head, hidden_states, norm_weight, lm_head_weight
+                ):
+                    target_log_probs_padded = F.log_softmax(target_logits_padded.float(), dim=-1)
+                    target_argmax_padded = target_logits_padded.argmax(dim=-1)
+                    target_logits_padded = None
 
         step_mask = left_shift_sequences(left_shift_sequences(loss_mask))
         cache_keys: torch.Tensor | None = None
@@ -311,7 +466,15 @@ class Eagle3TTTModel(nn.Module):
                 "loss_type": self.loss_type,
                 "lk_eta": self.lk_eta,
             }
-            if target_logits_padded is not None:
+            if target_log_probs_padded is not None:
+                loss_sum, correct_sum, count, alpha_sum = loss_token_stats(
+                    hidden_out,
+                    step_mask,
+                    target_log_probs=target_log_probs_padded[:, depth : depth + seq_len, :],
+                    target_argmax=target_argmax_padded[:, depth : depth + seq_len],
+                    **common,
+                )
+            elif target_logits_padded is not None:
                 loss_sum, correct_sum, count, alpha_sum = loss_token_stats(
                     hidden_out,
                     step_mask,

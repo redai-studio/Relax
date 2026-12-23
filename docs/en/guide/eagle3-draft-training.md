@@ -82,6 +82,7 @@ python -m relax.entrypoints.eval_eagle3_draft \
 - Draft position `t` combines the projected target aux feature `aux_hidden_states[t]` with the embedding of token `t + 1`; depth `k` predicts the teacher distribution of token `t + k + 2`. `loss_mask` is a token-level mask shifted by `k + 2`, which keeps dataset padding and sequence-tail positions unsupervised.
 - Supported objectives: `forward_kl`, `lk_alpha` (`-log(acceptance_rate)`), `lk_lambda` (`lambda * KL + (1 - lambda) * TV` with `lambda = exp(-eta * mean_alpha)`).
 - Per-depth losses are weighted by `--eagle3-ploss-weights`.
+- On CUDA with Triton available, training uses a fused loss kernel (`relax/models/eagle3/fused_loss.py`) that computes `forward_kl` in one pass over draft/target logits and the LK losses in two passes without materializing full-vocabulary probability or intermediate loss tensors. With `--eagle3-target-cache logits`, target log-probabilities and argmax are precomputed once per forward and sliced across TTT depths. CPU runs use the eager PyTorch reference path.
 - The draft token embedding is always copied from the target checkpoint and frozen. `--draft-freeze-lm-head` also seeds and freezes the draft LM head from the target; otherwise the LM head is trained from scratch.
 
 ### Export and acceptance evaluation
@@ -115,4 +116,5 @@ python -m relax.entrypoints.eval_eagle3_draft \
 
 ```bash
 pytest tests/cpu/engine/draft tests/cpu/models/eagle3 tests/cpu/utils/test_arguments_draft_main.py
+pytest tests/models/test_eagle3_fused_loss_cuda.py   # requires CUDA and Triton
 ```

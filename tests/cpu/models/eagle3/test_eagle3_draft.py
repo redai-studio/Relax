@@ -406,3 +406,55 @@ def test_eagle3_ttt_zero_mask_is_connected_zero_and_invalid_inputs_fail():
         Eagle3TTTModel(Eagle3DraftModel(_tiny_config()), ttt_length=3, ploss_weights=(1.0, 0.5))
     with pytest.raises(ValueError, match="target_cache"):
         Eagle3TTTModel(Eagle3DraftModel(_tiny_config()), target_cache="probs")
+
+
+@pytest.mark.parametrize("loss_type", ["forward_kl", "lk_alpha", "lk_lambda"])
+def test_loss_token_stats_accepts_precomputed_target_log_probs(loss_type):
+    torch.manual_seed(21)
+    hidden = torch.randn(2, 3, 8, requires_grad=True)
+    teacher = torch.randn(2, 3, 8)
+    target_head = torch.randn(5, 8)
+    norm_weight = torch.rand(8) + 0.5
+    lm_head = torch.randn(5, 8)
+    mask = torch.tensor([[1, 0, 1], [0, 1, 1]], dtype=torch.float32)
+    target_logits = F.linear(teacher, target_head)
+
+    ref_hidden = hidden.detach().clone().requires_grad_(True)
+    ref = loss_token_stats(
+        ref_hidden,
+        mask,
+        norm_weight=norm_weight,
+        lm_head_weight=lm_head,
+        norm_eps=1e-6,
+        loss_type=loss_type,
+        teacher_hidden_states=teacher,
+        target_lm_head_weight=target_head,
+    )
+    ref[0].backward()
+
+    target_log_probs = F.log_softmax(target_logits, dim=-1)
+    actual = loss_token_stats(
+        hidden,
+        mask,
+        norm_weight=norm_weight,
+        lm_head_weight=lm_head,
+        norm_eps=1e-6,
+        loss_type=loss_type,
+        target_log_probs=target_log_probs,
+        target_argmax=target_logits.argmax(dim=-1),
+    )
+    actual[0].backward()
+    for actual_value, expected_value in zip(actual, ref, strict=True):
+        torch.testing.assert_close(actual_value, expected_value, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(hidden.grad, ref_hidden.grad, atol=1e-5, rtol=1e-5)
+
+    with pytest.raises(ValueError, match="exactly one"):
+        loss_token_stats(
+            hidden.detach(),
+            mask,
+            norm_weight=norm_weight,
+            lm_head_weight=lm_head,
+            norm_eps=1e-6,
+            target_logits=target_logits,
+            target_log_probs=target_log_probs,
+        )

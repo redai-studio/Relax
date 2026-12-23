@@ -82,6 +82,7 @@ python -m relax.entrypoints.eval_eagle3_draft \
 - Draft 位置 `t` 融合投影后的 target aux 特征 `aux_hidden_states[t]` 与 token `t + 1` 的 embedding；第 `k` 深度预测 token `t + k + 2` 的 teacher 分布。`loss_mask` 为 token 级掩码，按 `k + 2` 位移以保持 padding 与序列尾部不被监督。
 - 支持 `forward_kl`、`lk_alpha`（`-log(acceptance_rate)`）、`lk_lambda`（`lambda * KL + (1 - lambda) * TV`，`lambda = exp(-eta * mean_alpha)`）。
 - 各深度损失按 `--eagle3-ploss-weights` 加权。
+- 在 CUDA 且可用 Triton 时，训练使用融合损失算子（`relax/models/eagle3/fused_loss.py`）：`forward_kl` 对 draft/target logits 单遍完成，LK 损失两遍完成，不物化全词表概率或中间损失张量。`--eagle3-target-cache logits` 会在每次前向预计算一次 target log-prob 与 argmax，再按 TTT 深度切片复用。CPU 运行走 eager PyTorch 参考路径。
 - draft token embedding 始终从 target checkpoint 复制并冻结；`--draft-freeze-lm-head` 会额外注入并冻结 draft LM head，否则 LM head 从零训练。
 
 ### 导出与接受率评估
@@ -115,4 +116,5 @@ python -m relax.entrypoints.eval_eagle3_draft \
 
 ```bash
 pytest tests/cpu/engine/draft tests/cpu/models/eagle3 tests/cpu/utils/test_arguments_draft_main.py
+pytest tests/models/test_eagle3_fused_loss_cuda.py   # 需要 CUDA 与 Triton
 ```
