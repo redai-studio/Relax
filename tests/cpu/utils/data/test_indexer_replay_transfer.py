@@ -78,7 +78,7 @@ def test_indexer_replay_dynamic_sample_field_round_trips_when_enabled():
 
     restored = Sample.from_dict(sample.to_dict())
 
-    assert np.array_equal(getattr(restored, "rollout_indexer_topk"), replay)
+    assert np.array_equal(restored.rollout_indexer_topk, replay)
 
 
 def test_indexer_replay_field_is_absent_when_flag_is_false():
