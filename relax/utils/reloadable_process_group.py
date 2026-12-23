@@ -49,7 +49,7 @@ def monkey_patch_torch_dist(args: Namespace | None = None):
         use_reloadable_groups
         and getattr(args, "colocate", False)
         and getattr(args, "selective_offload", False)
-        and os.getenv("RELAX_NPU_KEEP_PROCESS_GROUPS", "1") == "1"
+        and os.getenv("RELAX_NPU_KEEP_PROCESS_GROUPS", "0") == "1"
         and device_utils.is_npu_available
         and device_utils.get_dist_backend() == "hccl"
     )
