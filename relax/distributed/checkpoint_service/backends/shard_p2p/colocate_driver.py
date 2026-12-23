@@ -48,7 +48,6 @@ from .staging import (
     StagingPool,
     _accel_module,
     _is_accel_device,
-    _resolve_max_inflight_writes,
     build_cpu_cast_cache,
     make_shm_name,
     release_unconsumed_ipc_buffer,
@@ -440,10 +439,6 @@ class ConsistencyAuditSession:
         )
 
 
-def _first_non_none(*vals: Any) -> Any:
-    return next((v for v in vals if v is not None), None)
-
-
 def _strict_int(val: Any) -> int | None:
     return val if isinstance(val, int) and not isinstance(val, bool) else None
 
@@ -465,25 +460,25 @@ def _rollout_supports_device_ipc(reply: Mapping[str, Any] | None) -> bool:
 
 
 def _resolve_replica_collective(
-    *, coll_mode: str, can_parallel_bind: bool, num_replicas: int, rollout_collective_supported: bool
+    *,
+    enable_replica_collective: bool | None,
+    can_parallel_bind: bool,
+    num_replicas: int,
+    rollout_collective_supported: bool,
 ) -> bool:
-    if coll_mode in ("0", "false", "no", "off"):
+    if enable_replica_collective is False:
         return False
-    if coll_mode in ("1", "true", "yes", "on"):
+    if enable_replica_collective is True:
         if num_replicas >= 2 and (not can_parallel_bind or not rollout_collective_supported):
             raise RuntimeError(
-                "RELAX_SHARD_P2P_REPLICA_COLLECTIVE=1 requires async_rpc_launcher + rpc_waiter and Rollout collective capability"
+                "enable_replica_collective=True requires async_rpc_launcher + rpc_waiter and Rollout collective capability"
             )
         return num_replicas >= 2
-    if coll_mode != "auto":
-        raise ValueError(f"Unsupported RELAX_SHARD_P2P_REPLICA_COLLECTIVE={coll_mode!r}")
     return num_replicas >= 2 and can_parallel_bind and rollout_collective_supported
 
 
-def _resolve_collective_store_host_ip(override: str | None = None) -> str:
+def _resolve_collective_store_host_ip() -> str:
     """Resolve TCPStore master IP supporting IPv4, IPv6, SLIME_HOST_IP, and Ray."""
-    if override and override.strip():
-        return override.strip()
     slime_ip = str(getattr(Envs, "SLIME_HOST_IP", "") or "").strip()
     if slime_ip:
         return slime_ip
@@ -531,13 +526,6 @@ class ShardP2PDriver:
         gloo_group: Any,
         slot_bytes: int = DEFAULT_SLOT_BYTES,
         device: torch.device | None = None,
-        transport_kind: str | None = None,
-        scatter_backend: str | None = None,
-        max_inflight_writes: int | None = None,
-        replica_collective: str | bool | None = None,
-        collective_bucket_bytes: int | None = None,
-        hixl_mod: Any | None = None,
-        hixl_host_ip: str | None = None,
     ) -> None:
         self.rank = rank
         self.world_size = world_size
@@ -550,16 +538,8 @@ class ShardP2PDriver:
             self.local_rank = self.device.index if self.device.index is not None else dev_mod.current_device()
         else:
             self.local_rank = local_rank
-        self._transport_override = transport_kind
-        self.transport_kind = resolve_transport_kind(self.device, transport_kind)
-        self._scatter_backend_override = scatter_backend
+        self.transport_kind = resolve_transport_kind(self.device)
         self.scatter_backend = "auto"
-        self._max_inflight_override = max_inflight_writes
-        self._max_inflight_writes: int | None = max_inflight_writes
-        self._replica_collective_override = replica_collective
-        self._collective_bucket_override = collective_bucket_bytes
-        self._hixl_mod = hixl_mod
-        self._hixl_host_ip = hixl_host_ip
         self.pool: StagingPool | None = None
         self.schedule: SlotSchedule | None = None
         self.poisoned = False
@@ -593,22 +573,17 @@ class ShardP2PDriver:
                         self.pool.poison("Failed to release unconsumed IPC export")
         payloads.clear()
 
-    def ensure_pool(self, *, need_h2d: bool, need_tx: bool, transport_kind: str | None = None) -> StagingPool:
+    def ensure_pool(self, *, need_h2d: bool, need_tx: bool) -> StagingPool:
         if self.poisoned or (self.pool is not None and self.pool.poisoned):
             raise RuntimeError(f"ShardP2PDriver rank={self.rank} is poisoned; worker restart required")
-        eff_transport = resolve_transport_kind(self.device, transport_kind or self.transport_kind)
         if self.pool is not None:
-            if self.pool.transport_kind != eff_transport:
-                self.pool.close()
-                self.pool = None
-            else:
-                if need_h2d and self.pool.h2d_buf is None:
-                    self.pool.ensure_h2d_allocated()
-                if need_tx and not self.pool.tx_bufs:
-                    self.pool.ensure_tx_allocated(
-                        agent_prefix=f"actor-sp2p-r{self.rank}", transport_kind=eff_transport
-                    )
-                return self.pool
+            if need_h2d and self.pool.h2d_buf is None:
+                self.pool.ensure_h2d_allocated()
+            if need_tx and not self.pool.tx_bufs:
+                self.pool.ensure_tx_allocated(
+                    agent_prefix=f"actor-sp2p-r{self.rank}", transport_kind=self.transport_kind
+                )
+            return self.pool
         self.pool = StagingPool(
             self.device,
             slot_bytes=self.slot_bytes,
@@ -616,9 +591,7 @@ class ShardP2PDriver:
             allocate_tx=need_tx,
             allocate_rx=False,
             agent_prefix=f"actor-sp2p-r{self.rank}",
-            transport_kind=eff_transport,
-            hixl_mod=self._hixl_mod,
-            hixl_host_ip=self._hixl_host_ip,
+            transport_kind=self.transport_kind,
         )
         return self.pool
 
@@ -633,7 +606,7 @@ class ShardP2PDriver:
         candidate_specs: Mapping[str, Mapping[str, Any]] | None = None,
         enable_replica_allgather: bool = False,
         enable_host_ipc_relay: bool | None = None,
-        enable_replica_collective: str | bool | None = None,
+        enable_replica_collective: bool | None = None,
         collective_bucket_bytes: int | None = None,
         min_lane_bytes: int | None = None,
         async_rpc_launcher: Callable[[Any, list[tuple[str, torch.Tensor]]], Any] | None = None,
@@ -643,9 +616,6 @@ class ShardP2PDriver:
         has_cast_specs: bool = False,
         replica_total_bytes: int | None = None,
         wave_strategy: str | None = None,
-        transport_kind: str | None = None,
-        scatter_backend: str | None = None,
-        max_inflight_writes: int | None = None,
         atomic_source_groups: Mapping[str, frozenset[str] | Sequence[str]] | None = None,
         source_rejected_logical_params: Sequence[str] | frozenset[str] = (),
     ) -> SlotSchedule:
@@ -657,34 +627,11 @@ class ShardP2PDriver:
         if self.poisoned or (self.pool is not None and self.pool.poisoned):
             raise RuntimeError(f"ShardP2PDriver rank={self.rank} is poisoned; worker restart required")
         use_dist = self.gloo_group is not None and dist.is_initialized()
-        eff_transport = resolve_transport_kind(self.device, _first_non_none(transport_kind, self._transport_override))
-        scatter_override = _first_non_none(scatter_backend, self._scatter_backend_override)
-        req_scatter_raw = (
-            str(_first_non_none(scatter_override, Envs.RELAX_SHARD_P2P_SCATTER_BACKEND, "auto")).strip().lower()
-        )
-        my_scatter_backend = resolve_scatter_backend(self.device, scatter_override)
-        my_fabric_mem = (
-            resolve_hixl_fabric_mem(self.device, hixl_mod=self._hixl_mod) if eff_transport == "hixl" else False
-        )
-        eff_inflight = _resolve_max_inflight_writes(
-            _first_non_none(max_inflight_writes, self._max_inflight_override), transport_kind=eff_transport
-        )
-        raw_coll = _first_non_none(
-            enable_replica_collective,
-            self._replica_collective_override,
-            Envs.RELAX_SHARD_P2P_REPLICA_COLLECTIVE,
-            "auto",
-        )
-        coll_mode = ("1" if raw_coll else "0") if isinstance(raw_coll, bool) else str(raw_coll).strip().lower()
-        env_cb = (
-            int(Envs.RELAX_SHARD_P2P_COLLECTIVE_BUCKET_MB) * 1024 * 1024
-            if Envs.RELAX_SHARD_P2P_COLLECTIVE_BUCKET_MB is not None
-            else None
-        )
-        eff_coll_bucket = int(
-            _first_non_none(
-                collective_bucket_bytes, self._collective_bucket_override, env_cb, DEFAULT_COLLECTIVE_BUCKET_BYTES
-            )
+        eff_transport = self.transport_kind
+        my_scatter_backend = resolve_scatter_backend(self.device)
+        my_fabric_mem = resolve_hixl_fabric_mem(self.device) if eff_transport == "hixl" else False
+        eff_coll_bucket = (
+            int(collective_bucket_bytes) if collective_bucket_bytes is not None else DEFAULT_COLLECTIVE_BUCKET_BYTES
         )
 
         # 1. Gather Actor identities, SourceRegionSpecs, candidate_specs, and capabilities to rank 0
@@ -888,7 +835,7 @@ class ShardP2PDriver:
                     int(_reply_caps(r).get("replica_collective_version", 0)) >= 1 for r in rollout_replies
                 )
                 use_replica_collective = _resolve_replica_collective(
-                    coll_mode=coll_mode,
+                    enable_replica_collective=enable_replica_collective,
                     can_parallel_bind=async_rpc_launcher is not None and rpc_waiter is not None,
                     num_replicas=len(rollout_engines),
                     rollout_collective_supported=rollout_coll_ok,
@@ -932,27 +879,24 @@ class ShardP2PDriver:
                     if miss := sorted(dr for dr in local_dsts if not _rollout_supports_device_ipc(r_by_rk.get(dr))):
                         raise RuntimeError(f"Rollout ranks {miss[:8]} do not advertise 'device_ipc' capability")
 
-                if req_scatter_raw == "auto":
-                    all_r_triton = all(
-                        (_reply_caps(r).get("scatter_backend") == "triton")
-                        if _reply_caps(r).get("scatter_backend") is not None
-                        else (self.device.type == "cuda")
-                        for r in rollout_replies
-                    )
-                    eff_scatter_backend = (
-                        "triton"
-                        if (all(sb == "triton" for sb in actor_scatter_backends) and all_r_triton)
-                        else "torch_view"
-                    )
-                else:
-                    eff_scatter_backend = my_scatter_backend
+                all_r_triton = all(
+                    (_reply_caps(r).get("scatter_backend") == "triton")
+                    if _reply_caps(r).get("scatter_backend") is not None
+                    else (self.device.type == "cuda")
+                    for r in rollout_replies
+                )
+                eff_scatter_backend = (
+                    "triton"
+                    if (all(sb == "triton" for sb in actor_scatter_backends) and all_r_triton)
+                    else "torch_view"
+                )
 
                 reply_endpoint_by_rank = {int(r["rollout_rank"]): r["endpoint"] for r in rollout_replies}
                 replica_by_rank = {ep.rank: ep.replica_id for ep in rollout_eps}
 
                 t_prep0 = time.monotonic()
                 remote_rx_ranks = {relay_r for lanes in global_plan.peer_rx_lanes_by_src.values() for relay_r in lanes}
-                needs_remote_meta = _is_accel_device(self.device) or self._hixl_mod is not None
+                needs_remote_meta = _is_accel_device(self.device)
                 ranks_needing_rx = {
                     r
                     for r in remote_rx_ranks
@@ -1102,7 +1046,7 @@ class ShardP2PDriver:
             has_local_ipc = any(bool(slot.local_ipc_scatters) for slot in my_slots)
             need_h2d = bool(my_slots) and (not source_is_live_gpu or has_local_ipc or has_cast_specs)
             need_tx = any(bool(slot.remote_writes) for slot in my_slots)
-            pool = self.ensure_pool(need_h2d=need_h2d, need_tx=need_tx, transport_kind=eff_transport)
+            pool = self.ensure_pool(need_h2d=need_h2d, need_tx=need_tx)
             pool.clear_live_pack_cache()
 
             my_remote_dsts = tuple(sorted({pw.dst_rank for slot in my_slots for pw in slot.remote_writes}))
@@ -1208,7 +1152,7 @@ class ShardP2PDriver:
                 replica_coll_by_dst: dict[str, dict[str, Any]] = {}
                 expected_coll_receipts: dict[int, tuple[str, int, str]] = {}
                 if replica_collective_groups:
-                    cmip = _resolve_collective_store_host_ip(self._hixl_host_ip)
+                    cmip = _resolve_collective_store_host_ip()
                     new_collective_store, cmport = _create_collective_tcp_store(cmip, timeout_s=180.0)
                     ctag = uuid.uuid4().hex[:12]
                     for cg in replica_collective_groups:
@@ -1360,9 +1304,7 @@ class ShardP2PDriver:
             total_replica_bytes=total_replica_bytes,
             replica_collective_groups=replica_collective_groups if self.rank == 0 else (),
         )
-        self.transport_kind = eff_transport
         self.scatter_backend = eff_scatter_backend
-        self._max_inflight_writes = eff_inflight
         self.schedule = schedule
         self._bound_engines = tuple(rollout_engines)
         self._bound_engine_gpu_counts = (
@@ -1521,7 +1463,6 @@ class ShardP2PDriver:
                         local_signal_send=send_local_signal if local_channels else None,
                         local_ack_poll=poll_local_acks if local_channels else None,
                         timeout_s=timeout_s,
-                        max_inflight_writes=self._max_inflight_writes,
                         quant_recipes=quant_recipes,
                         cast_specs=cast_specs,
                         scatter_backend=self.scatter_backend,

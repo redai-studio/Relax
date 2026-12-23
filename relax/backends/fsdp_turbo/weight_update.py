@@ -59,7 +59,6 @@ from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
 from relax.backends.megatron.weight_update.utils import raise_if_any_rank_failed
 from relax.utils.device import device_module, make_current_torch_device
 from relax.utils.distributed_utils import get_gloo_group
-from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 from relax.utils.memory_utils import print_memory
 
@@ -1009,28 +1008,20 @@ class FSDPTurboUpdateWeight:
             return "native"
         if self._shard_p2p_mode_decision is not None:
             return self._shard_p2p_mode_decision
-        raw_mode = str(Envs.FSDPTURBO_SHARD_P2P_MODE or "auto").strip().lower()
-        if raw_mode not in ("auto", "unified", "native"):
-            raise ValueError(f"Unsupported FSDPTURBO_SHARD_P2P_MODE={raw_mode!r}")
-        if raw_mode == "native":
-            chosen, note = "native", "explicit native mode"
-        else:
-            self._ensure_engine_server_infos()
-            from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import (
-                validate_shard_p2p_server_infos,
-            )
+        self._ensure_engine_server_infos()
+        from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import (
+            validate_shard_p2p_server_infos,
+        )
 
-            u_rej = (
-                validate_shard_p2p_server_infos(self._engine_server_infos)
-                if self._engine_server_infos
-                else "rollout server_infos unavailable"
-            )
-            chosen, note = ("unified", "") if u_rej is None else ("native", f"unified ineligible ({u_rej})")
+        u_rej = (
+            validate_shard_p2p_server_infos(self._engine_server_infos)
+            if self._engine_server_infos
+            else "rollout server_infos unavailable"
+        )
+        chosen, note = ("unified", "") if u_rej is None else ("native", f"unified ineligible ({u_rej})")
         self._shard_p2p_mode_decision = chosen
         if dist.get_rank() == 0:
-            logger.info(
-                "[fsdp_turbo] Shard P2P mode=%s (requested=%s%s)", chosen, raw_mode, f"; {note}" if note else ""
-            )
+            logger.info("[fsdp_turbo] Shard P2P mode=%s%s", chosen, f" ({note})" if note else "")
         return chosen
 
     def _run_unified_shard_p2p_direct(
@@ -1346,7 +1337,7 @@ class FSDPTurboUpdateWeight:
                 "[fsdp_turbo] rollout offload without a weights CPU backup: re-sending frozen weights every round"
             )
         num_chunks = 0
-        verify_sp2p = bool(Envs.RELAX_FSDPTURBO_SHARD_P2P_VERIFY)
+        verify_sp2p = bool(getattr(self.args, "check_shard_p2p_weight_consistency", False))
         direct_raw_params: frozenset[str] = frozenset()
         direct_settled = False
         if sp2p_mode == "unified":

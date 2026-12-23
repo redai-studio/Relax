@@ -268,9 +268,6 @@ def _find_aliased_params(
     return aliased
 
 
-_is_npu_fractal_nz = is_npu_fractal_nz
-
-
 def inspect_unsafe_npu_format_params(model: torch.nn.Module) -> list[str]:
     """Return any NPU `FusedMoE` weight parameters in non-ND / `FRACTAL_NZ`
     format whose native loader does not declare safe NZ reload."""
@@ -287,7 +284,7 @@ def inspect_unsafe_npu_format_params(model: torch.nn.Module) -> list[str]:
         for suffix in ("w13_weight", "w2_weight"):
             pname = f"{mod_name}.{suffix}" if mod_name else suffix
             param = params.get(pname)
-            if param is not None and param.device.type == "npu" and _is_npu_fractal_nz(param):
+            if param is not None and param.device.type == "npu" and is_npu_fractal_nz(param):
                 unsafe.append(pname)
     return sorted(unsafe)
 
@@ -474,7 +471,7 @@ def _fused_moe_targets(
             or getattr(param, "format_ue8m0", False)
             or getattr(param, "weight_padded", False)
             or getattr(param, "_sglang_require_global_experts", False)
-            or _is_npu_fractal_nz(param)
+            or is_npu_fractal_nz(param)
         ):
             res = (False, "", "", False, None)
             param_info_cache[key] = res

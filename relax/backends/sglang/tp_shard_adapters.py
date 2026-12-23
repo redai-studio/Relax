@@ -243,12 +243,6 @@ _FUSED_LINEAR_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("fused_bfg_a_proj", ("b_proj", "f_a_proj", "g_a_proj")),
     ("fused_fg_b_proj", ("f_b_proj", "g_b_proj")),
 )
-_GDN_FUSED_RULES: tuple[tuple[str, str, int | tuple[int, ...], int], ...] = (
-    ("in_proj_qkv", "in_proj_qkvz", (0, 1, 2), 4),
-    ("in_proj_z", "in_proj_qkvz", 3, 4),
-    ("in_proj_b", "in_proj_ba", 0, 2),
-    ("in_proj_a", "in_proj_ba", 1, 2),
-)
 _KNOWN_LINEAR_OR_EMBED_STEMS = (
     ".q_proj",
     ".k_proj",
@@ -279,7 +273,6 @@ _KNOWN_LINEAR_OR_EMBED_STEMS = (
     ".g_b_proj",
     ".g_proj",
 )
-_MLA_REFRESH_GATED_STEMS = (".kv_b_proj", ".wkv_b")
 _KNOWN_POST_LOAD_REFRESH_MODS = (
     "sglang.srt.models.glm5_next",
     "sglang.srt.models.glm_moe_dsa",

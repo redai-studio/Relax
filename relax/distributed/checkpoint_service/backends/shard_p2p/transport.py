@@ -16,30 +16,23 @@ from typing import Any
 
 import torch
 
-from relax.utils.env import Envs
-
 
 logger = logging.getLogger(__name__)
 _QUARANTINED_RESOURCES: list[tuple[Any, tuple[torch.Tensor, ...]]] = []
 
 
 def resolve_transport_kind(device: torch.device, override: str | None = None) -> str:
-    raw = str(override if override is not None else (Envs.RELAX_SHARD_P2P_TRANSPORT or "auto")).strip().lower()
+    raw = str(override if override is not None else "auto").strip().lower()
     if raw not in ("auto", "nixl", "hixl"):
-        raise ValueError(f"Unsupported RELAX_SHARD_P2P_TRANSPORT={raw!r}; expected 'auto', 'nixl', or 'hixl'")
+        raise ValueError(f"Unsupported transport_kind={raw!r}; expected 'auto', 'nixl', or 'hixl'")
     return ("hixl" if device.type == "npu" else "nixl") if raw == "auto" else raw
 
 
 def resolve_hixl_fabric_mem(
-    device: torch.device, override: bool | str | None = None, *, hixl_mod: Any | None = None
+    device: torch.device, override: bool | None = None, *, hixl_mod: Any | None = None
 ) -> bool:
-    if isinstance(override, bool):
-        return override
-    raw = str(override if override is not None else (Envs.RELAX_SHARD_P2P_HIXL_FABRIC_MEM or "auto")).strip().lower()
-    if raw in ("1", "true", "yes", "on", "0", "false", "no", "off"):
-        return raw in ("1", "true", "yes", "on")
-    if raw != "auto":
-        raise ValueError(f"Unsupported RELAX_SHARD_P2P_HIXL_FABRIC_MEM={raw!r}")
+    if override is not None:
+        return bool(override)
     if device.type != "npu":
         return False
     if hixl_mod is None:

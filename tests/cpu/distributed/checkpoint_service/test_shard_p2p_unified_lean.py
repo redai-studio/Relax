@@ -149,8 +149,8 @@ def _load_weight_update():
 def test_transport_hixl_and_nixl_lifecycle() -> None:
     assert tr.resolve_transport_kind(torch.device("cuda"), "auto") == "nixl"
     assert tr.resolve_transport_kind(SimpleNamespace(type="npu", index=0), "auto") == "hixl"
-    assert tr.resolve_hixl_fabric_mem(torch.device("cpu"), "1") is True
-    assert tr.resolve_hixl_fabric_mem(torch.device("cpu"), "0") is False
+    assert tr.resolve_hixl_fabric_mem(torch.device("cpu"), True) is True
+    assert tr.resolve_hixl_fabric_mem(torch.device("cpu"), False) is False
 
     mod = _FakeHixlMod()
     tx = tr.HixlTransport(torch.device("cpu"), hixl_mod=mod, host_ip="127.0.0.1", use_fabric_mem=True)
@@ -572,7 +572,6 @@ def test_weight_update_mode_skip_and_param_caps(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(wu.dist, "all_gather_object", lambda out, obj, group=None: out.__setitem__(0, obj))
     monkeypatch.setattr(wu.dist, "is_initialized", lambda: False)
 
-    monkeypatch.setenv("FSDPTURBO_SHARD_P2P_MODE", "auto")
     assert upd._select_shard_p2p_mode() == "unified"
     upd._shard_p2p_mode_decision, upd._engine_server_infos = None, [{}]
     assert upd._select_shard_p2p_mode() == "native"

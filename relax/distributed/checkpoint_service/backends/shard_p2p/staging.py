@@ -36,8 +36,6 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing.reductions as _torch_reductions
 
-from relax.utils.env import Envs
-
 from .common import IPC_DTYPES
 from .schedule import DEFAULT_SLOT_BYTES, RectOp, ReplicaCollectiveGroup, ReplicaCollectiveStep, TransferSlot
 from .transport import (
@@ -140,9 +138,9 @@ def _probe_npu_triton_scatter(device: torch.device) -> bool:
 
 
 def resolve_scatter_backend(device: torch.device, override: str | None = None) -> str:
-    raw = str(override if override is not None else (Envs.RELAX_SHARD_P2P_SCATTER_BACKEND or "auto")).strip().lower()
+    raw = str(override if override is not None else "auto").strip().lower()
     if raw not in ("auto", "triton", "torch_view"):
-        raise ValueError(f"Unsupported RELAX_SHARD_P2P_SCATTER_BACKEND={raw!r}")
+        raise ValueError(f"Unsupported scatter_backend={raw!r}")
     if raw == "auto":
         return (
             "triton"
@@ -1092,12 +1090,6 @@ def _resolve_max_inflight_writes(max_inflight_writes: int | None, *, transport_k
         if val < 0:
             raise ValueError(f"max_inflight_writes must be >= 0, got {val}")
         return val
-    raw = str(Envs.RELAX_SHARD_P2P_MAX_INFLIGHT_WRITES or "auto").strip().lower()
-    if raw and raw != "auto":
-        val = int(raw)
-        if val < 0:
-            raise ValueError(f"RELAX_SHARD_P2P_MAX_INFLIGHT_WRITES must be >= 0, got {val}")
-        return val
     return DEFAULT_MAX_INFLIGHT_HIXL_WRITES if transport_kind == "hixl" else DEFAULT_MAX_INFLIGHT_RDMA_WRITES
 
 
@@ -1117,16 +1109,12 @@ class StagingPool:
         max_static_rects: int = _DEFAULT_MAX_STATIC_RECTS,
         agent_prefix: str = "relax-sp2p",
         transport_kind: str | None = None,
-        hixl_mod: Any | None = None,
-        hixl_host_ip: str | None = None,
     ) -> None:
         self.device = device
         self.slot_bytes = slot_bytes
         self._max_static_rects = max_static_rects
         self._agent_prefix = agent_prefix
         self.transport_kind = resolve_transport_kind(device, transport_kind)
-        self._hixl_mod = hixl_mod
-        self._hixl_host_ip = hixl_host_ip
         self.h2d_buf: torch.Tensor | None = None
         self._tx_storage: torch.Tensor | None = None
         self._rx_storage: torch.Tensor | None = None
@@ -1158,11 +1146,7 @@ class StagingPool:
         return self.transport._peer_names if self.transport is not None else {}
 
     def _alloc_transport_storage(self, shape: tuple[int, ...]) -> torch.Tensor:
-        if (
-            self.transport_kind == "hixl"
-            and self.device.type == "npu"
-            and resolve_hixl_fabric_mem(self.device, hixl_mod=self._hixl_mod)
-        ):
+        if self.transport_kind == "hixl" and self.device.type == "npu" and resolve_hixl_fabric_mem(self.device):
             prev_conf = os.environ.get("PYTORCH_NPU_ALLOC_CONF", "").strip()
             conf_tokens = [tok.strip() for tok in prev_conf.split(",") if tok.strip()]
             has_exp = any(tok.split(":", 1)[0].strip() == "expandable_segments" for tok in conf_tokens)
@@ -1187,8 +1171,8 @@ class StagingPool:
             return
         if self.transport_kind == "nixl" and self.device.type == "cuda":
             self.transport = NixlUcxTransport(self.device, agent_prefix=prefix)
-        elif self.transport_kind == "hixl" and (self.device.type == "npu" or self._hixl_mod is not None):
-            self.transport = HixlTransport(self.device, hixl_mod=self._hixl_mod, host_ip=self._hixl_host_ip)
+        elif self.transport_kind == "hixl" and self.device.type == "npu":
+            self.transport = HixlTransport(self.device)
 
     def _quarantine_buffers(self) -> tuple[torch.Tensor, ...]:
         return tuple(
@@ -1519,14 +1503,6 @@ class _BoundedQuantCache:
 
 
 def _resolve_cpu_cast_cache_budget(device: torch.device) -> int:
-    raw = str(Envs.RELAX_SHARD_P2P_CPU_CAST_CACHE_MB or "auto").strip().lower()
-    if raw in ("0", "false", "off", "none"):
-        return 0
-    if raw != "auto":
-        mb = int(raw)
-        if mb < 0:
-            raise ValueError(f"RELAX_SHARD_P2P_CPU_CAST_CACHE_MB must be >= 0, got {mb}")
-        return mb * 1024 * 1024
     try:
         with open("/proc/meminfo", encoding="utf-8") as fp:
             kb = next((int(ln.split()[1]) for ln in fp if ln.startswith("MemAvailable:")), 0)
