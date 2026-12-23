@@ -6,10 +6,12 @@ the installed Megatron backend. Both modes use placeholder checkpoint shards.
 """
 
 import ast
+import importlib
 import inspect
 import os
 import re
 import string
+import sys
 from argparse import Namespace
 from contextlib import nullcontext
 from pathlib import Path
@@ -32,14 +34,56 @@ def _load_functions(filename, names):
     return module
 
 
+def _load_isolated_checkpoint(monkeypatch):
+    """Import checkpoint.py through the normal importer without Megatron installed."""
+    from torch.distributed._shard.sharded_tensor import ShardedTensor
+    from torch.distributed._shard.sharding_spec.api import EnumerableShardingSpec
+
+    from relax.utils.model_assets import checkpoint_base_requirements
+
+    root = Path(__file__).resolve().parents[4]
+    prefix = "relax.backends.megatron"
+    cached = [name for name in sys.modules if name == prefix or name.startswith(prefix + ".")]
+
+    def stub(name, path=None, **attributes):
+        module = ModuleType(name)
+        module.__path__ = [] if path is None else [str(path)]
+        module.__dict__.update(attributes)
+        monkeypatch.setitem(sys.modules, name, module)
+        return module
+
+    stub("megatron")
+    stub("megatron.training")
+    stub("megatron.training.checkpointing", load_checkpoint=lambda: None, save_checkpoint=lambda: None)
+    stub("megatron.training.global_vars", get_args=lambda: None)
+    stub("relax.backends.megatron", root / "relax/backends/megatron")
+    for name in cached:
+        if name != prefix:
+            monkeypatch.delitem(sys.modules, name)
+    stub(
+        "relax.models",
+        root / "relax/models",
+        CHECKPOINT_BASE_REQUIREMENTS=checkpoint_base_requirements(),
+    )
+
+    # Undo the module's existing global PyTorch patches when the test finishes.
+    monkeypatch.setattr(EnumerableShardingSpec, "__post_init__", EnumerableShardingSpec.__dict__["__post_init__"])
+    name = "_init_from_local_shards_and_global_metadata"
+    monkeypatch.setattr(ShardedTensor, name, ShardedTensor.__dict__[name])
+    try:
+        return importlib.import_module(f"{prefix}.checkpoint")
+    finally:
+        for name in list(sys.modules):
+            if name.startswith(prefix + "."):
+                del sys.modules[name]
+
+
 @pytest.fixture(params=["isolated", "module"])
 def checkpoint(request, monkeypatch):
     if request.param == "module":
         pytest.importorskip("megatron.training.checkpointing", exc_type=ImportError)
         from relax.backends.megatron import checkpoint as module
     else:
-        from tests.cpu.backends.megatron.test_qwen38_fp8_hf_import import _load_isolated_checkpoint
-
         module = _load_isolated_checkpoint(monkeypatch)
     monkeypatch.setattr(module, "_collective_checkpoint_probe", lambda probe: probe(), raising=False)
     # These format-routing fixtures have placeholder metadata, not loadable

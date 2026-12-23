@@ -1,8 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Run patched Bridge imports with real CPU tensors, without CUDA/TE imports.
+"""Run the installed Qwen3.8 Bridge with real CPU tensors.
 
-Set QWEN38_FP8_MEGATRON_SOURCE to override the image-built Megatron source.
 Only optional model construction and transport boundaries are stubbed. The
 loader, safetensors reader, dequantization, mappings and capture execute
 intact, including the VL registry's packed/per-expert MTP layout selection.
@@ -10,13 +9,9 @@ Small GPU fixtures use a reduced registry and miss that selection. These
 fixtures add no GPU or multi-process CI cost.
 """
 
-import importlib.util
 import json
-import os
-import sys
 from contextlib import nullcontext
-from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -24,153 +19,22 @@ import torch
 from safetensors.torch import save_file
 
 
-ROOT = Path(__file__).resolve().parents[4]
-
-
-@pytest.fixture(scope="module")
-def patched_source():
-    source = os.environ.get("QWEN38_FP8_MEGATRON_SOURCE")
-    if source:
-        return Path(source) / "megatron"
-    spec = importlib.util.find_spec("megatron")
-    locations = spec.submodule_search_locations if spec else None
-    for path in locations or ():
-        if (Path(path) / "bridge/models/qwen/qwen4_exp_bridge.py").is_file():
-            return Path(path)
-    pytest.skip("Requires the image-built Qwen3.8 Megatron Bridge")
-
-
 @pytest.fixture
-def api(monkeypatch, patched_source):
-    owned = {}
+def api():
+    import megatron.bridge.models.conversion.model_bridge as bridge
+    import megatron.bridge.models.conversion.param_mapping as mapping
+    import megatron.bridge.models.hf_pretrained.state as state
+    import megatron.bridge.models.qwen.qwen4_exp_bridge as qwen
+    import megatron.bridge.models.qwen.qwen4_exp_vl_bridge as qwen_vl
+    from megatron.core import parallel_state
 
-    def install(name, **attributes):
-        if name not in owned:
-            module = ModuleType(name)
-            module.__path__ = []
-            owned[name] = module
-            monkeypatch.setitem(sys.modules, name, module)
-            if "." in name:
-                parent, child = name.rsplit(".", 1)
-                setattr(install(parent), child, module)
-        owned[name].__dict__.update(attributes)
-        return owned[name]
-
-    def placeholder(name):
-        return type(name, (), {})
-
-    def load(relative):
-        name = "megatron." + relative.replace("/", ".").removesuffix(".py")
-        parent, child = name.rsplit(".", 1)
-        parent_module = install(parent)
-        spec = importlib.util.spec_from_file_location(name, patched_source / relative)
-        module = importlib.util.module_from_spec(spec)
-        owned[name] = module
-        monkeypatch.setitem(sys.modules, name, module)
-        setattr(parent_module, child, module)
-        spec.loader.exec_module(module)
-        return module
-
-    parallel = SimpleNamespace(is_initialized=lambda: False)
-    install("megatron.core", mpu=parallel, parallel_state=parallel, DistributedDataParallel=torch.nn.Module)
-    install("megatron.core.fp8_utils", FP8_TENSOR_CLASS=(), HAVE_TE_FP8_TENSOR_CLASS=False)
-    install("megatron.core.transformer.module", MegatronModule=torch.nn.Module, Float16Module=torch.nn.Module)
-    install(
-        "megatron.core.transformer.transformer_config",
-        TransformerConfig=placeholder("TransformerConfig"),
-        MLATransformerConfig=placeholder("MLATransformerConfig"),
+    return SimpleNamespace(
+        state=state, mapping=mapping, bridge=bridge, qwen=qwen, qwen_vl=qwen_vl, parallel=parallel_state
     )
-    install(
-        "megatron.core.utils",
-        get_pg_rank=lambda group: 0 if group is None else group.rank(),
-        get_pg_size=lambda group: 1 if group is None else group.size(),
-        get_batch_on_this_cp_rank=lambda batch: batch,
-    )
-    install("megatron.core.pipeline_parallel.utils", is_pp_first_stage=lambda: True, is_pp_last_stage=lambda: True)
-    install("megatron.training.models.base", ModelConfig=placeholder("ModelConfig"))
-    install("transformers.configuration_utils", PretrainedConfig=placeholder("PretrainedConfig"))
-    install("transformers.modeling_utils", PreTrainedModel=torch.nn.Module)
-    install("megatron.bridge.models.common", ModelConfigOverrideMixin=placeholder("ModelConfigOverrideMixin"))
-    install("megatron.core._rank_utils", safe_get_world_size=lambda: 1)
-    install("megatron.core._slurm_utils", resolve_slurm_rank=lambda: None)
-    install("megatron.training.utils.common_utils", get_local_rank_preinit=lambda: 0)
-    install("megatron.bridge.training.utils.packed_seq_utils", get_packed_seq_cp_partition_indices=lambda *args: None)
-    install(
-        "megatron.bridge.utils.slurm_utils",
-        resolve_slurm_master_addr=lambda: None,
-        resolve_slurm_master_port=lambda: None,
-    )
-    common = load("bridge/utils/common_utils.py")
-    monkeypatch.setattr(common, "print_rank_0", lambda *args: None)
-    install(
-        "megatron.bridge.models.conversion.peft_bridge",
-        **{name: placeholder(name) for name in ("AdapterWeight", "AdapterWeightConversionTask", "MegatronPeftBridge")},
-    )
-    install("megatron.bridge.models.conversion.quant_bridge", MegatronQuantizationBridge=placeholder("QuantBridge"))
-    install(
-        "megatron.bridge.models.conversion.transformers_compat",
-        rope_theta_from_hf=lambda config: None,
-        partial_rotary_factor_from_hf=lambda config: None,
-    )
-    install("megatron.bridge.models.decorators.dispatch", dispatch=lambda function: function)
-    install("megatron.bridge.models.gpt.model_config", BridgeGPTModelConfig=placeholder("BridgeGPTModelConfig"))
-    install("megatron.bridge.models.model_provider", ModelProviderMixin=placeholder("ModelProviderMixin"))
-    install("megatron.bridge.models.transformer_config", TransformerConfig=placeholder("BridgeTransformerConfig"))
-    install("megatron.bridge.utils", fusions=SimpleNamespace())
-    install("megatron.bridge.utils.activation_map", ACTIVATION_FUNC_MAP={})
-    install("megatron.bridge.models.hf_pretrained.causal_lm", PreTrainedCausalLM=placeholder("PreTrainedCausalLM"))
-    state = load("bridge/models/hf_pretrained/state.py")
-    utils = load("bridge/models/conversion/utils.py")
-    load("bridge/models/conversion/quantization_utils.py")
-    # These modules are available with the CUDA image's newer Bridge pin.
-    for relative in ("bridge/models/conversion/gtp.py", "bridge/models/conversion/fp8_export.py"):
-        if (patched_source / relative).is_file():
-            load(relative)
-    mapping = load("bridge/models/conversion/param_mapping.py")
-    load("bridge/models/conversion/quant_mapping.py")
-    load("bridge/models/conversion/mapping_registry.py")
-    bridge = load("bridge/models/conversion/model_bridge.py")
-    # Registration/model construction and DDP wrappers require CUDA libraries.
-    monkeypatch.setattr(
-        bridge.MegatronModelBridge, "register_bridge", classmethod(lambda cls, **kw: lambda target: target)
-    )
-    monkeypatch.setattr(utils, "unwrap_model", lambda model, *args, **kw: model)
-    monkeypatch.setattr(bridge, "unwrap_model", lambda model: model)
-    monkeypatch.setattr(mapping, "is_modelopt_dynamic_module", lambda module: False)
-    install(
-        "megatron.core.models.gpt.experimental_attention_variant_module_specs",
-        get_transformer_block_with_experimental_attention_variant_spec=lambda *args, **kw: None,
-    )
-    install("megatron.core.models.gpt.gpt_model", GPTModel=torch.nn.Module)
-    install(
-        "megatron.bridge.models.gpt_provider",
-        GPTModelProvider=placeholder("GPTModelProvider"),
-        mtp_block_spec=lambda *args, **kw: None,
-    )
-    install("megatron.bridge.models.qwen.qwen35_bridge", _moe_routed_expert_mappings=lambda *args, **kw: [])
-    qwen = load("bridge/models/qwen/qwen4_exp_bridge.py")
-    install("megatron.core.extensions.transformer_engine", TEColumnParallelLinear=torch.nn.Linear)
-    install("megatron.core.models.hybrid.hybrid_block", HybridStackSubmodules=placeholder("HybridStackSubmodules"))
-    install(
-        "megatron.core.transformer.hyper_connection",
-        GatedResidualMTPHiddenNorm=torch.nn.Module,
-        GatedResidualOutputMixer=torch.nn.Module,
-    )
-    install("megatron.core.transformer.spec_utils", ModuleSpec=placeholder("ModuleSpec"))
-    install(
-        "megatron.core.transformer.transformer_block",
-        TransformerBlockSubmodules=placeholder("TransformerBlockSubmodules"),
-    )
-    install("megatron.bridge.models.qwen_vl.modelling_qwen3_vl.model", Qwen3VLModel=torch.nn.Module)
-    install("megatron.bridge.models.qwen_vl.qwen35_vl_bridge", _get_vision_mappings=lambda: [])
-    install("megatron.bridge.models.qwen_vl.qwen35_vl_provider", Qwen35VLMoEModelProvider=placeholder("VLProvider"))
-    qwen_vl = load("bridge/models/qwen/qwen4_exp_vl_bridge.py")
-    return SimpleNamespace(state=state, mapping=mapping, bridge=bridge, qwen=qwen, qwen_vl=qwen_vl, parallel=parallel)
 
 
 @pytest.fixture(scope="module")
-def qwen38_text_config(patched_source):
-    # Load the real Transformers config before the Bridge fixture isolates model construction.
+def qwen38_text_config():
     from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
 
     return Qwen4ExpTextConfig(num_hidden_layers=2, layer_types=["linear_attention", "full_attention"])
@@ -346,6 +210,10 @@ def test_fp32_products_survive_tp_mapping_and_master_capture(api, monkeypatch, t
     )
     source = api.state.StateDict(api.state.SafeTensorsStateSource(tmp_path))
     sent = []
+    # The fake TP group is not a torch.distributed process group; let the
+    # Bridge mapping helpers read its rank and size.
+    monkeypatch.setattr(api.mapping, "get_pg_rank", lambda group: 0 if group is None else group.rank())
+    monkeypatch.setattr(api.mapping, "get_pg_size", lambda group: 1 if group is None else group.size())
 
     def load_rank(rank, expected):
         module = torch.nn.Module()
@@ -452,8 +320,8 @@ def test_ple_rank_local_import_preserves_fp32_and_final_partial_shard(api, monke
     shards, state, scale_name = _ple_state()
     mapping = api.qwen.PLENGramEmbeddingMapping("weight", shards)
     monkeypatch.setattr(api.parallel, "is_initialized", lambda: True)
-    monkeypatch.setattr(api.parallel, "get_tensor_model_parallel_rank", lambda: rank, raising=False)
-    monkeypatch.setattr(api.parallel, "get_tensor_model_parallel_world_size", lambda: 2, raising=False)
+    monkeypatch.setattr(api.parallel, "get_tensor_model_parallel_rank", lambda: rank)
+    monkeypatch.setattr(api.parallel, "get_tensor_model_parallel_world_size", lambda: 2)
     bridge = _bridge(api)
     rows = bridge.maybe_modify_loaded_hf_weight(shards, state)
     expected = torch.cat([state[name].float() for name in shards.values()]) * state[scale_name].float()
@@ -477,11 +345,10 @@ def test_ple_invalid_scale_fails_before_model_copy(api, invalid):
         _bridge(api).maybe_modify_loaded_hf_weight(shards, state)
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def precision():
-    spec = importlib.util.spec_from_file_location("qwen38_precision_cpu", ROOT / "relax/models/qwen3_8/precision.py")
-    precision = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(precision)
+    from relax.models.qwen3_8 import precision
+
     return precision
 
 
@@ -558,43 +425,12 @@ def test_fp8_master_guard_rejects_optimizers_that_ignore_captured_values(precisi
             precision.validate_fp8_hf_import(bridge, optimizer)
 
 
-def _load_isolated_checkpoint(monkeypatch):
-    from relax.utils.model_assets import checkpoint_base_requirements
-
-    def stub(name, path=None, **attributes):
-        module = ModuleType(name)
-        module.__path__ = [] if path is None else [str(path)]
-        module.__dict__.update(attributes)
-        monkeypatch.setitem(sys.modules, name, module)
-        return module
-
-    stub("megatron")
-    stub("megatron.training")
-    stub("megatron.training.checkpointing", load_checkpoint=lambda: None, save_checkpoint=lambda: None)
-    stub("megatron.training.global_vars", get_args=lambda: None)
-    stub("relax.backends.megatron", ROOT / "relax/backends/megatron")
-    stub("relax.models", ROOT / "relax/models", CHECKPOINT_BASE_REQUIREMENTS=checkpoint_base_requirements())
-    from torch.distributed._shard.sharded_tensor import ShardedTensor
-    from torch.distributed._shard.sharding_spec.api import EnumerableShardingSpec
-
-    # Undo the module's existing global PyTorch patches when the test finishes.
-    monkeypatch.setattr(EnumerableShardingSpec, "__post_init__", EnumerableShardingSpec.__dict__["__post_init__"])
-    name = "_init_from_local_shards_and_global_metadata"
-    monkeypatch.setattr(ShardedTensor, name, ShardedTensor.__dict__[name])
-    spec = importlib.util.spec_from_file_location(
-        "relax.backends.megatron.checkpoint_cpu_test", ROOT / "relax/backends/megatron/checkpoint.py"
-    )
-    module = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, spec.name, module)
-    spec.loader.exec_module(module)
-    return module
-
-
 @pytest.fixture
 def checkpoint_api(monkeypatch):
-    module = _load_isolated_checkpoint(monkeypatch)
-    monkeypatch.setattr(module.megatron_bridge_utils, "patch_megatron_model", lambda model: nullcontext())
-    return module
+    from relax.backends.megatron import checkpoint
+
+    monkeypatch.setattr(checkpoint.megatron_bridge_utils, "patch_megatron_model", lambda model: nullcontext())
+    return checkpoint
 
 
 @pytest.mark.parametrize(
@@ -655,9 +491,10 @@ def test_hf_loader_passes_original_values_to_optimizer_and_releases_capture(chec
         bridge.unquantized_state_dict = captured if want_capture and case != "capture_missing" else None
 
     bridge.load_hf_weights = load_hf_weights
-    module = ModuleType("megatron.bridge")
-    module.AutoBridge = SimpleNamespace(from_hf_pretrained=lambda *args, **kw: bridge)
-    monkeypatch.setitem(sys.modules, "megatron.bridge", module)
+    from megatron.bridge import AutoBridge
+
+    # Avoid loading a real HF checkpoint; return the fake bridge instead.
+    monkeypatch.setattr(AutoBridge, "from_hf_pretrained", classmethod(lambda cls, *args, **kwargs: bridge))
     optimizer = SimpleNamespace(
         config=SimpleNamespace(
             use_distributed_optimizer=True,
