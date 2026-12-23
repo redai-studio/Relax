@@ -308,7 +308,7 @@ if _HAS_DCP:
                 logger.info(
                     f"[fsdp_turbo] save_checkpoint: excluded {len(dropped)} frozen n-gram table(s) from "
                     "the DCP save (e.g. "
-                    f"'{sorted(dropped)[0]}'); they are re-materialized from the HF dir on resume"
+                    f"'{min(dropped)}'); they are re-materialized from the HF dir on resume"
                 )
             state = {"model": model_sd, "rollout_id": self.rollout_id}
             if self.optimizer is not None:
