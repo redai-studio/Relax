@@ -104,7 +104,7 @@ def local_rank_meta() -> RankMeta:
 
 
 def _cpu_events(start: float, end: float) -> list[dict[str, Any]]:
-    """This process's finished ``Timer`` events that overlap the wall-clock
+    """Current process's finished ``Timer`` events that overlap the wall-clock
     span ``[start, end]``, without their call stacks; timers still running when
     the step ended are not among them."""
     events = []
