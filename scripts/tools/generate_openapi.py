@@ -141,12 +141,12 @@ def _strip_self(endpoint):
     if inspect.iscoroutinefunction(endpoint):
 
         @functools.wraps(endpoint)
-        async def wrapper(*args, **kw):  # noqa: ARG001
+        async def wrapper(*args, **kw):
             return {}
     else:
 
         @functools.wraps(endpoint)
-        def wrapper(*args, **kw):  # noqa: ARG001
+        def wrapper(*args, **kw):
             return {}
 
     wrapper.__signature__ = new_sig
