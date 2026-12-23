@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Verify pinned BF16/FP32 transfers in HDO's state-initialization step."""
+"""Verify pinned and pageable BF16/FP32 transfers during HDO initialization."""
 
 import pytest
 import torch
@@ -12,7 +12,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _optimizer(param):
+def _optimizer(param, *, pin_cpu_grads: bool = True, pin_cpu_params: bool = True):
     from megatron.core.optimizer.cpu_offloading.hybrid_optimizer import HybridDeviceOptimizer
 
     return HybridDeviceOptimizer(
@@ -21,8 +21,8 @@ def _optimizer(param):
         gpu_optimizer_cls=torch.optim.AdamW,
         param_update_in_fp32=True,
         offload_fraction=1.0,
-        pin_cpu_grads=True,
-        pin_cpu_params=True,
+        pin_cpu_grads=pin_cpu_grads,
+        pin_cpu_params=pin_cpu_params,
         overlap_cpu_optimizer_d2h_h2d=True,
         lr=0.01,
         foreach=False,
@@ -39,7 +39,8 @@ def _record_copies(monkeypatch, optimizer, step, *, transposed=None):
         if dst.is_cuda != src.is_cuda and {dst.dtype, src.dtype} == {torch.float32, torch.bfloat16}:
             cpu, gpu = (src, dst) if dst.is_cuda else (dst, src)
             stream = optimizer._h2d_stream if dst.is_cuda else optimizer._d2h_stream
-            assert cpu.is_pinned() and non_blocking
+            assert non_blocking
+            assert cpu.is_pinned() == (optimizer.pin_cpu_params if dst.is_cuda else optimizer.pin_cpu_grads)
             assert torch.cuda.current_stream(gpu.device) == stream
             if transposed is not None:
                 master = optimizer.gpu_params_map_cpu_copy[transposed]
@@ -55,11 +56,11 @@ def _record_copies(monkeypatch, optimizer, step, *, transposed=None):
     return copies
 
 
-def _run_dummy(monkeypatch, original, limit):
+def _run_dummy(monkeypatch, original, limit, *, pin_cpu_grads: bool = True, pin_cpu_params: bool = True):
     from megatron.core.optimizer.cpu_offloading import hybrid_optimizer as hdo
 
     param = torch.nn.Parameter(original.clone())
-    opt = _optimizer(param)
+    opt = _optimizer(param, pin_cpu_grads=pin_cpu_grads, pin_cpu_params=pin_cpu_params)
     # On an old image the dummy step still runs, exposing the full-size copy.
     monkeypatch.setattr(hdo, "_DUMMY_COPY_BYTES", limit, raising=False)
     torch.cuda.manual_seed(107)
@@ -74,6 +75,8 @@ def _run_dummy(monkeypatch, original, limit):
     assert actual.stride() == original.stride()
     torch.testing.assert_close(actual, master.to(device="cuda", dtype=torch.bfloat16), rtol=0, atol=0)
     assert master.grad is not None
+    assert master.grad.is_pinned() == pin_cpu_grads
+    assert master.is_pinned() == pin_cpu_params
     return copies, {
         "parameter": actual,
         "master": master,
@@ -84,11 +87,16 @@ def _run_dummy(monkeypatch, original, limit):
     }
 
 
-def test_bounded_dummy_copy_matches_original(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("pin_cpu_grads", [True, False], ids=["pinned-grads", "pageable-grads"])
+@pytest.mark.parametrize("pin_cpu_params", [True, False], ids=["pinned-params", "pageable-params"])
+def test_bounded_dummy_copy_matches_original(
+    monkeypatch: pytest.MonkeyPatch, pin_cpu_grads: bool, pin_cpu_params: bool
+) -> None:
+    pinning = {"pin_cpu_grads": pin_cpu_grads, "pin_cpu_params": pin_cpu_params}
     with torch.random.fork_rng(devices=[torch.cuda.current_device()]), torch.cuda.stream(torch.cuda.Stream()):
         original = torch.linspace(-0.5, 0.5, 8195, device="cuda", dtype=torch.bfloat16).reshape(5, -1)
-        single, reference = _run_dummy(monkeypatch, original, 512 * 1024**2)
-        bounded, result = _run_dummy(monkeypatch, original, 16 * 1024)
+        single, reference = _run_dummy(monkeypatch, original, 512 * 1024**2, **pinning)
+        bounded, result = _run_dummy(monkeypatch, original, 16 * 1024, **pinning)
 
     assert single == {"d2h": [8195], "h2d": [8195]}
     assert bounded == {"d2h": [4096, 4096, 3], "h2d": [4096, 4096, 3]}
