@@ -275,6 +275,34 @@ def _load_empty_optimizer_state(model: torch.nn.Module, optimizer: torch.optim.O
 
 if _HAS_DCP:
 
+    def _uses_local_swap(optimizer) -> bool:
+        return getattr(optimizer, "_backend", False) is None and hasattr(optimizer, "param_to_cpu_states_map")
+
+    @contextmanager
+    def _checkpoint_swap_states(optimizer):
+        """Expose local CPU moments to DCP without replacing live swap buffers."""
+        from torch.distributed.tensor import DTensor
+
+        # The last step may still be copying moments to pinned memory.
+        if torch.accelerator.is_available():
+            torch.accelerator.synchronize()
+        originals = []
+        try:
+            for param, state in optimizer.state.items():
+                for key, host in optimizer.param_to_cpu_states_map.get(param, {}).items():
+                    if host is None:
+                        continue
+                    value = state[key]
+                    originals.append((state, key, value))
+                    # Preserve global shape and sharding even for uneven local shards.
+                    state[key] = (
+                        DTensor(host, value._spec, requires_grad=False) if isinstance(value, DTensor) else host
+                    )
+            yield
+        finally:
+            for state, key, value in originals:
+                state[key] = value
+
     class _AppState(Stateful):
         """Wrap model, optimizer and resume id for one DCP operation.
 
@@ -298,6 +326,11 @@ if _HAS_DCP:
 
                 model_sd = get_model_state_dict(self.model)
                 optim_sd = self.optimizer.state_dict() if self.optimizer is not None else None
+            elif _uses_local_swap(self.optimizer):
+                with _checkpoint_swap_states(self.optimizer):
+                    model_sd, optim_sd = get_state_dict(self.model, self.optimizer)
+                    # Optimizer.state_dict may return references to live state dictionaries.
+                    optim_sd["state"] = {name: dict(state) for name, state in optim_sd["state"].items()}
             else:
                 model_sd, optim_sd = get_state_dict(self.model, self.optimizer)
             # Frozen replicated tables are rebuilt from HF and need no checkpoint copy.
@@ -358,7 +391,12 @@ if _HAS_DCP:
                     f"signature after the DCP load ({e}); values were already landed in place "
                     "by the DCP reader itself"
                 )
-            if self.optimizer is not None:
+            if _uses_local_swap(self.optimizer):
+                # DCP populated the original host and resident buffers in place. Rebinding
+                # state would disconnect the maps used by the next optimizer step.
+                for group, saved in zip(self.optimizer.param_groups, optim_sd["param_groups"], strict=True):
+                    group.update({key: value for key, value in saved.items() if key != "params"})
+            elif self.optimizer is not None:
                 set_optimizer_state_dict(self.model, self.optimizer, optim_sd, options=StateDictOptions(strict=False))
             self.rollout_id = int(state_dict.get("rollout_id", 0))
 
@@ -429,6 +467,11 @@ if _HAS_DCP:
             path[3] for path in metadata.planner_data.values() if path[:3] == ("app", "optim", "state")
         }
         app.initialize_optimizer = bool(app.saved_optimizer_keys)
+        if _uses_local_swap(optimizer):
+            # AdamWSwap creates a group step only on its first update.
+            for index, group in enumerate(optimizer.param_groups):
+                if f"app.optim.param_groups.{index}.step" in metadata.state_dict_metadata:
+                    group.setdefault("step", torch.zeros((), dtype=torch.int64))
         dcp.load(
             {"app": app},
             checkpoint_id=load_dir,
