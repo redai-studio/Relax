@@ -48,7 +48,10 @@ def configure_mok(model: Module, args: Namespace) -> None:
     from megatron.core.transformer.moe.megakernel.mok.backend import MoKMegakernel
 
     language = getattr(model, "language_model", model)
-    layers = list(language.decoder.layers)
+    decoder_layers = getattr(getattr(language, "decoder", None), "layers", None)
+    if decoder_layers is None:
+        raise ValueError("FP8 routed experts require a Bridge language model with decoder.layers")
+    layers = list(decoder_layers)
     predictions = getattr(getattr(language, "mtp", None), "layers", ())
     expected = args.mtp_num_layers if args.enable_mtp_training and parallel_state.is_pipeline_last_stage() else 0
     if len(predictions) != expected:
@@ -59,12 +62,14 @@ def configure_mok(model: Module, args: Namespace) -> None:
         (layer,) = getattr(block, "layers", (block,))
         layers.append(layer)
 
-    transport = getattr(args, "qwen38_fp8_mok_transport", "bf16")
+    # Existing YAML recipes use qwen38_fp8_mok_* for these same kernel options.
+    prefix = "qwen38_fp8_mok" if getattr(args, "qwen38_fp8_mok", False) else "mok_fp8"
+    transport = getattr(args, f"{prefix}_transport", "bf16")
     if transport not in ("bf16", "dispatch", "combine", "both"):
         raise ValueError("Expected bf16, dispatch, combine, or both for MoK FP8 transport")
-    direct = getattr(args, "qwen38_fp8_mok_direct", False)
-    fuse_fc1 = getattr(args, "qwen38_fp8_mok_fuse_fc1", False)
-    overlap = getattr(args, "qwen38_fp8_mok_overlap_dx_dw", False)
+    direct = getattr(args, f"{prefix}_direct", False)
+    fuse_fc1 = getattr(args, f"{prefix}_fuse_fc1", False)
+    overlap = getattr(args, f"{prefix}_overlap_dx_dw", False)
     if direct and transport not in ("dispatch", "both"):
         raise ValueError("Direct expert packing requires FP8 dispatch")
     if overlap and (
@@ -74,7 +79,7 @@ def configure_mok(model: Module, args: Namespace) -> None:
 
     targets = []
     for index, layer in enumerate(layers):
-        mlp = layer.mlp
+        mlp = getattr(layer, "mlp", None)
         module = getattr(mlp, "megakernel_experts", None)
         if not (
             isinstance(module, MoKMegakernel)
@@ -103,9 +108,10 @@ def configure_mok(model: Module, args: Namespace) -> None:
         module._hybrid_combine = transport in ("combine", "both")
         module._hybrid_direct = direct
         module._hybrid_fuse_fc1 = fuse_fc1
+        module._hybrid_overlap_dx_dw = overlap
         module._hybrid_dx_stream = None
         module._relax_routed_forward = _routed_forward
     logger.info(
         "MoK HYBRID transport=%s direct=%s fuse_forward_fc1=%s overlap_dx_dw=%s", transport, direct, fuse_fc1, overlap
     )
-    logger.info("Qwen3.8 FP8 HYBRID MoK on %d local layers including %d MTP", len(targets), len(predictions))
+    logger.info("FP8 HYBRID MoK on %d local layers including %d MTP", len(targets), len(predictions))

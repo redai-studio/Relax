@@ -34,6 +34,37 @@ def test_mok_fsdp_accepts_native_bf16_gradient_accumulation():
     _config()
 
 
+def test_mok_targeted_fp8_keeps_bf16_storage_and_binds_weight_refresh() -> None:
+    import argparse
+
+    from megatron.training.arguments import add_megatron_arguments
+
+    from relax.utils.arguments import _resolve_fp8_targets, get_slime_extra_args_provider
+
+    parser = get_slime_extra_args_provider()(add_megatron_arguments(argparse.ArgumentParser(allow_abbrev=False)))
+    options = "--bf16 --fp8-format hybrid --fp8-recipe tensorwise --megatron-to-hf-mode bridge".split()
+    mok = "--moe-megakernel-backend mok --use-megatron-fsdp".split()
+    args = parser.parse_args(
+        options + mok + ["--fp8-target-modules", "routed-experts"],
+        namespace=argparse.Namespace(train_backend="megatron"),
+    )
+    _resolve_fp8_targets(args)
+    # A global FP8 autocast would make MCore reject the split BF16 MoK parameters.
+    config = _config(fp8=args.fp8, fp8_recipe=args.fp8_recipe)
+    assert config.fp8 is None and args.fp8_target_format == "hybrid"
+    assert args.custom_megatron_before_train_step_hook_path == "relax.models.qwen3_8.fp8.mok_hybrid.before_step"
+
+    attention = parser.parse_args(
+        options + ["--fp8-target-modules", "attention"], namespace=argparse.Namespace(train_backend="megatron")
+    )
+    _resolve_fp8_targets(attention)
+    assert attention.fp8 is None and attention.custom_megatron_before_train_step_hook_path is None
+
+    global_fp8 = parser.parse_args(options)
+    _resolve_fp8_targets(global_fp8)
+    assert global_fp8.fp8 == "hybrid"
+
+
 def test_mok_ordinary_ddp_still_requires_fused_accumulation():
     with pytest.raises(ValueError, match="gradient_accumulation_fusion=True"):
         _config(moe_megakernel_backend_config={"shared_expert_mode": "native"})

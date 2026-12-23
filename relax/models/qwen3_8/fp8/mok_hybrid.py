@@ -44,7 +44,7 @@ def before_step(
                 sorted({tuple(m._hybrid_stats) for m in targets}),
             )
             targets[0]._hybrid_reported = True
-    if getattr(args, "qwen38_fp8_mok_overlap_dx_dw", False) and targets[0]._hybrid_dx_stream is None:
+    if targets[0]._hybrid_overlap_dx_dw and targets[0]._hybrid_dx_stream is None:
         side = torch.cuda.Stream()
         for module in targets:
             module._hybrid_dx_stream = side

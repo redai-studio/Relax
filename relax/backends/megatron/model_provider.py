@@ -551,14 +551,25 @@ def _configure_bridge_model(
 ) -> None:
     """Set detach paths and task heads before PEFT, freezing or distributed
     wrapping."""
-    if _is_qwen38_provider(provider):
+    qwen38 = _is_qwen38_provider(provider)
+    targets = getattr(args, "fp8_target_modules", None)
+    if targets:
+        if "attention" in targets:
+            from relax.models.qwen3_8.fp8.precision import configure_projections
+
+            configure_projections(model, args, packed=qwen38)
+        if "routed-experts" in targets:
+            from relax.models.qwen3_8.fp8.mok_binding import configure_mok
+
+            configure_mok(model, args)
+    elif qwen38:
         from relax.models.qwen3_8.precision import configure_fp8
 
         configure_fp8(model, args)
-        if Envs.RELAX_QWEN38_PLE_COMPACT_GRAD and provider.ple_layer_ids:
-            from relax.models.qwen3_8.ops.ple_row_grad import configure as configure_ple_row_grad
+    if qwen38 and Envs.RELAX_QWEN38_PLE_COMPACT_GRAD and provider.ple_layer_ids:
+        from relax.models.qwen3_8.ops.ple_row_grad import configure as configure_ple_row_grad
 
-            configure_ple_row_grad(model, args)
+        configure_ple_row_grad(model, args)
     configure_model_fp32(model)
     configure_gdn_a_log_fp32(model)
     configure_mtp_detach_paths(args, model)

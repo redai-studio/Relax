@@ -188,15 +188,15 @@ RUNTIME_ENV_JSON=${runtime_json%%$'\n'*}
 TRAIN_ENV_JSON=${runtime_json#*$'\n'}
 
 # Keep the shared experts in BF16 and enable FP8 only for projections and routed experts.
-FP8_POLICY='qwen38_fp8_projections: true
-qwen38_fp8_mok: true
-custom_megatron_before_train_step_hook_path: relax.models.qwen3_8.fp8.mok_hybrid.before_step
-qwen38_fp8_mok_transport: both
-qwen38_fp8_mok_direct: true
-qwen38_fp8_mok_fuse_fc1: true
-qwen38_fp8_mok_overlap_dx_dw: true'
 PRECISION_ARGS=(
-    --custom-config-path /dev/fd/3
+    --bf16
+    --fp8-format hybrid
+    --fp8-recipe tensorwise
+    --fp8-target-modules attention routed-experts
+    --mok-fp8-transport both
+    --mok-fp8-direct
+    --mok-fp8-fuse-fc1
+    --mok-fp8-overlap-dx-dw
 )
 
 PARALLEL_ARGS=(
@@ -295,7 +295,6 @@ OPTIMIZER_ARGS=(
 
 MISC_ARGS=(
     --seed 1234
-    --bf16
     --attention-dropout 0.0
     --hidden-dropout 0.0
     --attention-softmax-in-fp32
@@ -327,7 +326,8 @@ if [[ "$PROFILE" == 1 ]]; then
     )
 fi
 
-TRAIN_ARGS=(
+TRAIN_CMD=(
+    python -m relax.entrypoints.train
     --resource '{"sft":[1,0],"actor":[1,32]}'
     --actor-num-nodes 4
     --actor-num-gpus-per-node 8
@@ -341,13 +341,6 @@ TRAIN_ARGS=(
     "${OPTIMIZER_ARGS[@]}"
     "${MISC_ARGS[@]}"
     "${METRICS_ARGS[@]}"
-)
-
-# Open the inline policy on the Ray driver so detached jobs need no shared YAML file.
-TRAIN_CMD=(
-    bash -c 'exec "${@:2}" 3<<<"$1"' qwen38-fp8 "$FP8_POLICY"
-    python -m relax.entrypoints.train
-    "${TRAIN_ARGS[@]}"
 )
 
 if [[ "$DRY_RUN" == 1 ]]; then

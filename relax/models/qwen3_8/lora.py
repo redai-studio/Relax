@@ -99,7 +99,8 @@ def validate_qwen38_lora(models: Sequence[torch.nn.Module], args: Namespace) -> 
     Called once after all VP chunks are built. World validation must not run in
     the provider, whose invocation count can differ between pipeline stages.
     """
-    packed_fp8 = getattr(args, "qwen38_fp8_projections", False) and getattr(args, "lora_rank", 0) > 0
+    projected = "attention" in (getattr(args, "fp8_target_modules", None) or ())
+    packed_fp8 = (projected or getattr(args, "qwen38_fp8_projections", False)) and getattr(args, "lora_rank", 0) > 0
     if not packed_fp8 and not any(hasattr(model, "_relax_qwen38_lora_targets") for model in models):
         return
 
