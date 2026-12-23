@@ -1206,7 +1206,7 @@ def test_gpu_fixture_derives_identity_and_reproducible_adapters(tmp_path, monkey
     from tokenizers.pre_tokenizers import ByteLevel
     from transformers import PreTrainedTokenizerFast
 
-    from tests.gpux4.backends.sglang.test_managed_lora_gpu import lora_fixture
+    from tests.gpux2.backends.sglang.test_managed_lora_gpu import lora_fixture
 
     # Only fixture preparation runs here: no server, CUDA allocation or inference.
     config = {
@@ -1254,7 +1254,7 @@ def test_gpu_fixture_derives_identity_and_reproducible_adapters(tmp_path, monkey
 
 @pytest.mark.asyncio
 async def test_gpu_fault_injection_changes_wire_manifest():
-    from tests.gpux4.backends.sglang.test_managed_lora_gpu import corrupt_lora_manifest
+    from tests.gpux2.backends.sglang.test_managed_lora_gpu import corrupt_lora_manifest
 
     async def receiver(scope, receive, send):
         wire = b""

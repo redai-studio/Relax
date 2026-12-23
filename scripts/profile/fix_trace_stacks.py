@@ -106,7 +106,7 @@ def read_layout(source: Path) -> dict:
     return {"processes": selected, "labels": labels, "threads": threads}
 
 
-def fixed_chunks(source: Path, counts: dict, layout: dict = None) -> Iterator[str]:
+def fixed_chunks(source: Path, counts: dict, layout: dict | None = None) -> Iterator[str]:
     if layout is None:
         layout = read_layout(source)
     stacks, last_start = {}, {}
@@ -167,7 +167,7 @@ def write_gzip(output: Path, chunks: Iterator[str]) -> None:
             os.unlink(temporary)
 
 
-def fix(source: Path, output: Path = None) -> Path:
+def fix(source: Path, output: Path | None = None) -> Path:
     suffix = ".trace.json.gz"
     if not source.name.endswith(suffix):
         raise ValueError(f"Expected a {suffix} file: {source}")
@@ -367,7 +367,11 @@ def flow_key(event: dict) -> tuple:
 
 
 def trim_merged(
-    source: Path, output: Path, options: argparse.Namespace, window: tuple = None, origin: Path = None
+    source: Path,
+    output: Path,
+    options: argparse.Namespace,
+    window: tuple | None = None,
+    origin: Path | None = None,
 ) -> None:
     """Stream a cropped copy, preserving linked launches, flows and referenced
     stack frames."""
