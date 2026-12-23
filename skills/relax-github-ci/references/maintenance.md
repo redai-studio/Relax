@@ -1,37 +1,19 @@
-# Bypass and CI maintenance
-
-## Exemptions
-
-Read `ciTeam` in [config.json](../../../.github/ci/config.json) and confirm the authenticated actor is a listed member. CI team membership does not itself authorize an exemption: the user's request must cover the affected workflow and code.
-
-Prefer a workflow label for authorized maintenance operations:
-
-```bash
-gh pr edit <PR> --repo redai-studio/Relax --add-label 'ci-bypass: gpu-unit'
-```
-
-Workflow targets are entries without a `job` in `config.json`: `ci`, `gpu-unit`, and `integration`. Job targets such as `integration/gpu-async` are not valid bypass targets. Use `ci-bypass: <workflow>` or `ci-bypass: all`; create needed labels in repository settings before use. ShigureLab/ci-bypass checks the label actor against the configured team.
-
-A comment alternative is `/bypass <workflow>` or `/bypass all`, with an optional reason after the target. The gate reads comments directly; this command creates no status reply, label or automatic rerun. The current pattern accepts the command at the start of the comment, a target followed by whitespace or end of input, and optional trailing text.
-
-After adding an exemption, rerun the whole affected workflow using `gh run rerun <RUN_ID> --repo redai-studio/Relax` so the gate is reevaluated. A job-only rerun can reuse the old gate result. Wait for an active workflow or cancel it only within the authorized scope.
-
-The independent synchronize workflow removes `ci-bypass:` labels after new commits. Historical bypass comments remain eligible under ci-bypass's comment rules. To withdraw an exemption, remove its label or edit/delete its comment, then rerun the workflow.
+# CI maintenance
 
 ## Implementation and configuration
 
 | Location / setting | Responsibility |
 | --- | --- |
-| `.github/ci/config.json` | CI team and workflow/job mappings |
+| `.github/ci/config.json` | Workflow and job mappings for rerun and cancel commands |
 | `.github/actions/ci-commands/` | Comment commands using workflow `GITHUB_TOKEN` |
-| `.github/workflows/check-bypass.yml` | Reusable `ShigureLab/ci-bypass@v2` gate |
-| `.github/workflows/remove-ci-bypass-labels.yml` | Independent label cleanup on synchronize |
+| `.github/workflows/classify-pr.yml` | Classify PR authors and update contributor labels |
+| `.github/workflows/select-runners.yml` | Choose the runner pool for unit and integration tests |
 | `.github/actions/pr-welcome/` | Welcome publisher, live merge requirements and bilingual Markdown template |
 | `.github/workflows/review-signal.yml` | Unprivileged review event relay; consumers subscribe to `Review Signal` via `workflow_run` |
 | Secret `WELCOME_BOT_TOKEN` | Credential belonging to the welcome bot, with permission to write PR comments and read team membership (`read:org`, or organization Members read for a fine-grained token) |
 | Variable `WELCOME_BOT_LOGIN` | Required welcome account login; must match the token owner |
 
-Keep `ciTeam` nonempty and use exact GitHub login spelling because ci-bypass compares usernames case-sensitively. Verify workflow filenames and job names when changing targets. Only welcome publishing needs the bot secret; the action verifies its account before posting.
+Verify workflow filenames and job names when changing targets. Only welcome publishing needs the bot secret; the action verifies its account before posting.
 
 Comment commands and welcome publishing load trusted default-branch code. Configure Nyanpasu's `/review` wake word separately. For a native GitHub stack, `pull_request.branches` matches the stack base; manually chaining PR base branches has different trigger semantics.
 
@@ -46,16 +28,16 @@ The comment shows the contribution guide first, CI commands second and merge req
 ## Contributor labels and shared runners
 
 1. In repository **Settings → Actions → Runners**, add the permanent `external` label to the six runners on H20 M01 and to 910C R01–R02. Verify that both hardware pools have online runners with this label after replacing or re-registering runners. The workflows need no runner administration credentials.
-2. Set the repository Actions variable `CI_CONTRIBUTORS` to JSON such as `{"members":["alice"],"partners":{"Ascend":["bob"],"AMD":[]},"agents":["example-bot"]}`. Login matching ignores case. Members and agents receive no contributor label. Partners receive their configured label. All three groups can use every compatible runner. Other PR authors receive `External Contributor`. An unset variable leaves routing disabled. Only include public GitHub logins and partner names, as the variable can appear in workflow logs. The roster does not grant CI bypass permissions.
+2. Set the repository Actions variable `CI_CONTRIBUTORS` to JSON such as `{"members":["alice"],"partners":{"Ascend":["bob"],"AMD":[]},"agents":["example-bot"]}`. Login matching ignores case. Members and agents receive no contributor label. Partners receive their configured label. All three groups can use every compatible runner. Other PR authors receive `External Contributor`. An unset variable leaves routing disabled. Only include public GitHub logins and partner names, as the variable can appear in workflow logs.
 
 **Classify PR contributor** reads the variable on `pull_request_target` using default-branch code so fork tests do not depend on access to upstream variables. It publishes the author's pool as a commit status scoped to the PR number and head SHA. After changing the roster, rerun classification for the current head before rerunning the whole test workflow.
 
-Each unit or integration test workflow selects its runner pool once in **Check CI bypass** using Beijing time (UTC+8). From 08:00 until 23:00, the gate waits up to about a minute for the status. External PRs and PRs with a missing decision require the additional `external` runner label. From 23:00 until 08:00, the gate skips the status lookup and opens all compatible runners to every PR. Pushes and manual dispatches always use all compatible runners.
+Each unit or integration test workflow selects its runner pool once in **Select runners** using Beijing time (UTC+8). From 08:00 until 23:00, the selector waits up to about a minute for the status. External PRs and PRs with a missing decision require the additional `external` runner label. From 23:00 until 08:00, the selector skips the status lookup and opens all compatible runners to every PR. Pushes and manual dispatches always use all compatible runners.
 
-Queued jobs keep their original runner requirements across both time boundaries. A full workflow rerun reevaluates the time. Rerunning a single job can reuse the previous gate result. Runner labels control scheduling only. The 910C runners share a device pool.
+Queued jobs keep their original runner requirements across both time boundaries. A full workflow rerun reevaluates the time. Rerunning a single job can reuse the previous runner selection. Runner labels control scheduling only. The 910C runners share a device pool.
 
 ## Validation
 
 Use Node.js 24 for ESM checks and run `pre-commit run --all-files`. Validate changed workflows and render the welcome template after editing it. The oxfmt hook uses `ShigureLab/oxfmt-pre-commit-mirror`; its version and file scope are configured in `.pre-commit-config.yaml`.
 
-After deploying to the default branch, verify welcome publishing, command permissions, rerun/cancel, bypass and label cleanup on a disposable draft PR. Local checks do not establish live token permissions or GPU/NPU execution.
+After deploying to the default branch, verify welcome publishing, command permissions, rerun/cancel, contributor labels and runner selection on a disposable draft PR. Local checks do not establish live token permissions or GPU/NPU execution.
