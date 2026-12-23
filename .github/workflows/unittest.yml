@@ -11,8 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  # Keep the three ongoing GPU rounds running while comparing CPU worker counts.
-  group: unittest-cpu-trials-${{ github.ref }}
+  group: unittest-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -31,24 +30,16 @@ jobs:
     # A failed gate must run the tests, never grant an exemption.
     if: ${{ !cancelled() && (needs.bypass.result != 'success' || needs.bypass.outputs.can-skip != 'true') }}
     name: ${{ matrix.name }}
-    runs-on: [self-hosted, linux, x64, h20-test, gpu]
+    runs-on: [self-hosted, linux, x64, h20, gpu]
     timeout-minutes: 190
     strategy:
       fail-fast: false
       matrix:
         include:
-          - suite: cpu8
+          - suite: cpu
             name: Unit Tests (CPU)
             gpus: 0
-            pytest-args: tests/cpu examples/chunkflow/test/cpu -n 8 --dist loadfile --max-worker-restart=0
-          - suite: cpu12
-            name: Unit Tests (CPU, 12 workers)
-            gpus: 0
             pytest-args: tests/cpu examples/chunkflow/test/cpu -n 12 --dist loadfile --max-worker-restart=0
-          - suite: cpu16
-            name: Unit Tests (CPU, 16 workers)
-            gpus: 0
-            pytest-args: tests/cpu examples/chunkflow/test/cpu -n 16 --dist loadfile --max-worker-restart=0
           - suite: gpux1
             name: Unit Tests (H20, 1 GPU)
             gpus: 1
