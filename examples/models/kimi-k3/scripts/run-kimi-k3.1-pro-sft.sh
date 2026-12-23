@@ -36,6 +36,16 @@ if (( EP_SIZE < 1 || NUM_GPUS % (ETP_SIZE * EP_SIZE * PP_SIZE) != 0 )); then
     echo "Invalid expert parallelism: NUM_GPUS=${NUM_GPUS} must be divisible by ETP*EP*PP=$((ETP_SIZE * EP_SIZE * PP_SIZE))" >&2
     exit 1
 fi
+# Preserve recipe/caller setting before ray-job.sh forces CUDA_DEVICE_MAX_CONNECTIONS=1.
+DEFAULT_CUDA_DEVICE_MAX_CONNECTIONS="$( [ "${TP_SIZE}" = 1 ] && echo 8 || echo 1 )"
+if [ -n "${KIMI_CUDA_DEVICE_MAX_CONNECTIONS:-}" ]; then
+    TARGET_CUDA_DEVICE_MAX_CONNECTIONS="${KIMI_CUDA_DEVICE_MAX_CONNECTIONS}"
+elif [ -z "${RELAX_ENTRYPOINT_MODE:-}" ] && [ -n "${CUDA_DEVICE_MAX_CONNECTIONS:-}" ]; then
+    TARGET_CUDA_DEVICE_MAX_CONNECTIONS="${CUDA_DEVICE_MAX_CONNECTIONS}"
+else
+    TARGET_CUDA_DEVICE_MAX_CONNECTIONS="${DEFAULT_CUDA_DEVICE_MAX_CONNECTIONS}"
+fi
+export KIMI_CUDA_DEVICE_MAX_CONNECTIONS="${TARGET_CUDA_DEVICE_MAX_CONNECTIONS}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 export MKL_NUM_THREADS="${MKL_NUM_THREADS:-4}"
 export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-4}"
@@ -288,8 +298,6 @@ values = {
     "RELAX_KIMI_K31_DSA_FUSED_INDEXER": "0",
     "RELAX_KIMI_K31_DSA_QUERY_CHUNK_SIZE": "8192", "RELAX_KIMI_K3_EXPERT_SPLIT": "1",
 }
-if os.environ.get("RAW_TEXT") == "1":
-    values["RELAX_DISABLE_VISION_BRANCH_SYNC"] = "1"
 values = {key: os.environ.get(key, default) for key, default in values.items()}
 values.update(json.loads(os.environ.get("TRAIN_ENV_VARS") or "{}"))
 if os.environ.get("KIMI_LORA") == "1":
@@ -331,7 +339,7 @@ source "${RELAX_ROOT}/examples/models/kimi-k3/tools/configure_kernel_cache.sh" "
 # Propagate the selected ClearML config and CPU thread limits to detached workers.
 # Keep multimodal rendering enabled throughout the worker hierarchy.
 if [ -n "${RUNTIME_ENV_JSON:-}" ]; then
-    RUNTIME_ENV_JSON=$(TP_SIZE="${TP_SIZE}" python3 - <<'PY'
+    RUNTIME_ENV_JSON=$(python3 - <<'PY'
 import json
 import os
 
@@ -343,28 +351,25 @@ else:
     env.pop("RELAX_SFT_RAW_TEXT_CONCAT", None)
 if os.environ.get("KIMI_LORA") == "1":
     env["RELAX_LORA_SHARE_EXPERT_ADAPTERS"] = "false"
+env["CUDA_DEVICE_MAX_CONNECTIONS"] = os.environ["KIMI_CUDA_DEVICE_MAX_CONNECTIONS"]
 env["NVIDIA_TF32_OVERRIDE"] = os.environ.get("NVIDIA_TF32_OVERRIDE", "1")
-if "CUDA_DEVICE_MAX_CONNECTIONS" in os.environ:
-    env["CUDA_DEVICE_MAX_CONNECTIONS"] = os.environ["CUDA_DEVICE_MAX_CONNECTIONS"]
-elif os.environ.get("TP_SIZE") == "1":
-    env["CUDA_DEVICE_MAX_CONNECTIONS"] = "8"
-worker_vars = (
+passthrough_vars = (
     "OMP_NUM_THREADS",
     "MKL_NUM_THREADS",
     "OPENBLAS_NUM_THREADS",
     "CLEARML_CONFIG_FILE",
     "NVIDIA_TF32_OVERRIDE",
-    "CUDA_DEVICE_MAX_CONNECTIONS",
     "RELAX_SFT_RAW_TEXT_CONCAT",
     "RELAX_LORA_SHARE_EXPERT_ADAPTERS",
 )
-for name in worker_vars:
+for name in passthrough_vars:
     if name in os.environ:
         env[name] = os.environ[name]
+propagate_vars = ("CUDA_DEVICE_MAX_CONNECTIONS", *passthrough_vars)
 propagate = env.get("RELAX_PROPAGATE_ENV_VARS", "").split(",")
 env["RELAX_PROPAGATE_ENV_VARS"] = ",".join(
     dict.fromkeys(
-        name for name in [*propagate, *worker_vars] if name and (name != "RELAX_SFT_RAW_TEXT_CONCAT" or os.environ.get("RAW_TEXT") == "1")
+        name for name in [*propagate, *propagate_vars] if name and (name != "RELAX_SFT_RAW_TEXT_CONCAT" or os.environ.get("RAW_TEXT") == "1")
     )
 )
 print(json.dumps(runtime))

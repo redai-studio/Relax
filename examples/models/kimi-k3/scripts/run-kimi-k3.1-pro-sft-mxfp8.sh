@@ -40,6 +40,19 @@ if (( EP_SIZE < 1 || NUM_GPUS % (ETP_SIZE * EP_SIZE * PP_SIZE) != 0 )); then
     echo "Invalid expert parallelism: NUM_GPUS=${NUM_GPUS} must be divisible by ETP*EP*PP=$((ETP_SIZE * EP_SIZE * PP_SIZE))" >&2
     exit 1
 fi
+if [ -n "${OPTIMIZER_OFFLOAD_MODE:-}" ] && [ "${OPTIMIZER_OFFLOAD_MODE}" != "chunked" ]; then
+    echo "Unsupported OPTIMIZER_OFFLOAD_MODE=${OPTIMIZER_OFFLOAD_MODE} for MXFP8 SFT (only chunked is supported with --fp8-param-gather)" >&2
+    exit 1
+fi
+# Preserve recipe/caller setting before ray-job.sh forces CUDA_DEVICE_MAX_CONNECTIONS=1.
+if [ -n "${KIMI_CUDA_DEVICE_MAX_CONNECTIONS:-}" ]; then
+    TARGET_CUDA_DEVICE_MAX_CONNECTIONS="${KIMI_CUDA_DEVICE_MAX_CONNECTIONS}"
+elif [ -z "${RELAX_ENTRYPOINT_MODE:-}" ] && [ -n "${CUDA_DEVICE_MAX_CONNECTIONS:-}" ]; then
+    TARGET_CUDA_DEVICE_MAX_CONNECTIONS="${CUDA_DEVICE_MAX_CONNECTIONS}"
+else
+    TARGET_CUDA_DEVICE_MAX_CONNECTIONS="8"
+fi
+export KIMI_CUDA_DEVICE_MAX_CONNECTIONS="${TARGET_CUDA_DEVICE_MAX_CONNECTIONS}"
 
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 export MKL_NUM_THREADS="${MKL_NUM_THREADS:-4}"
@@ -69,6 +82,9 @@ if [ -n "${NUM_STEPS}" ]; then
 fi
 if [ "${SAVE_OPTIMIZER:-0}" != 1 ]; then
     CKPT_ARGS+=(--no-save-optim)
+    if [ -z "${LOAD_DIR:-}" ]; then
+        CKPT_ARGS+=(--no-load-optim)
+    fi
 fi
 
 SFT_ARGS=(
@@ -199,15 +215,12 @@ values = {
     "RELAX_KIMI_K31_DSA_QUERY_CHUNK_SIZE": "8192",
     "RELAX_KIMI_K3_EXPERT_SPLIT": "1",
     "TORCH_NCCL_AVOID_RECORD_STREAMS": "1",
-    "RELAX_SFT_SELECTIVE_LOGITS": "1",
     "NVTE_FWD_LAYERNORM_SM_MARGIN": "16",
     "NVTE_BWD_LAYERNORM_SM_MARGIN": "16",
     "TORCHINDUCTOR_COMPILE_THREADS": "1",
     "MEGATRON_SYNC_SAVE_BOUNDED_STAGING": "1",
     "MEGATRON_SYNC_SAVE_STAGE_BYTES": "1073741824",
 }
-if os.environ.get("RAW_TEXT") == "1":
-    values["RELAX_DISABLE_VISION_BRANCH_SYNC"] = "1"
 values = {key: os.environ.get(key, default) for key, default in values.items()}
 values.update(json.loads(os.environ.get("TRAIN_ENV_VARS") or "{}"))
 print(json.dumps(values))
@@ -253,10 +266,9 @@ if os.environ.get("RAW_TEXT") == "1":
     env["RELAX_SFT_RAW_TEXT_CONCAT"] = "1"
 else:
     env.pop("RELAX_SFT_RAW_TEXT_CONCAT", None)
-env["CUDA_DEVICE_MAX_CONNECTIONS"] = os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS", "8")
+env["CUDA_DEVICE_MAX_CONNECTIONS"] = os.environ["KIMI_CUDA_DEVICE_MAX_CONNECTIONS"]
 env["NVIDIA_TF32_OVERRIDE"] = os.environ.get("NVIDIA_TF32_OVERRIDE", "1")
-worker_vars = (
-    "CUDA_DEVICE_MAX_CONNECTIONS",
+passthrough_vars = (
     "NVIDIA_TF32_OVERRIDE",
     "OMP_NUM_THREADS",
     "MKL_NUM_THREADS",
@@ -264,13 +276,14 @@ worker_vars = (
     "CLEARML_CONFIG_FILE",
     "RELAX_SFT_RAW_TEXT_CONCAT",
 )
-for name in worker_vars:
+for name in passthrough_vars:
     if name in os.environ:
         env[name] = os.environ[name]
+propagate_vars = ("CUDA_DEVICE_MAX_CONNECTIONS", *passthrough_vars)
 propagate = env.get("RELAX_PROPAGATE_ENV_VARS", "").split(",")
 env["RELAX_PROPAGATE_ENV_VARS"] = ",".join(
     dict.fromkeys(
-        name for name in [*propagate, *worker_vars] if name and (name != "RELAX_SFT_RAW_TEXT_CONCAT" or os.environ.get("RAW_TEXT") == "1")
+        name for name in [*propagate, *propagate_vars] if name and (name != "RELAX_SFT_RAW_TEXT_CONCAT" or os.environ.get("RAW_TEXT") == "1")
     )
 )
 print(json.dumps(runtime))
