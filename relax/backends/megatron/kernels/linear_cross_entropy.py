@@ -1137,9 +1137,10 @@ try:
                 mma_pipeline.consumer_wait(mma_consumer_state)
 
                 block_vocab_left_idx: cutlass.Int64 = split_idx * self.vocab_per_split + pidn * self.epi_tile[1]
+                split_vocab_right_idx: cutlass.Int64 = min((split_idx + 1) * self.vocab_per_split, problem_mnk[1])
                 block_vocab_right_idx: cutlass.Int64 = min(
                     split_idx * self.vocab_per_split + (pidn + 1) * self.epi_tile[1],
-                    min((split_idx + 1) * self.vocab_per_split, problem_mnk[1]),
+                    split_vocab_right_idx,
                 )
                 num_n_subtiles: cutlass.Int64 = cute.ceil_div(
                     (block_vocab_right_idx - block_vocab_left_idx),
