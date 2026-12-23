@@ -16,7 +16,6 @@ from torch.utils.checkpoint import checkpoint
 
 
 ROOT = Path(__file__).resolve().parents[2]
-requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="Expert split checks require CUDA")
 
 
 def load_split():
@@ -74,7 +73,7 @@ def splits_for(kind):
     return [0 if i % 7 == 0 or i == 55 else (i * 13) % 31 + 1 for i in range(56)]
 
 
-@requires_cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Expert split checks require CUDA")
 @pytest.mark.parametrize("input_is_parallel", [False, True])
 @pytest.mark.parametrize("backend", ["grouped", "per_expert"])
 @pytest.mark.parametrize(
@@ -165,7 +164,7 @@ def test_expert_split_gradients_and_optimizer(input_is_parallel, backend, case, 
             torch.testing.assert_close(opts[0].state[a][key], opts[1].state[b][key], rtol=0, atol=0)
 
 
-@requires_cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Expert split checks require CUDA")
 @pytest.mark.parametrize("backend,expected_split_backward", [("grouped", 0), ("per_expert", 1)])
 def test_expert_split_removes_full_input_slice_backward(backend, expected_split_backward):
     original = make_adapter(True)
