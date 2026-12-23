@@ -753,23 +753,34 @@ def _install_abort_patch() -> None:
     Scheduler.abort_request = abort
 
 
-def _snapshot_layer(buffer: Any, slots: Any, layer: int, prefix: list[np.ndarray]) -> np.ndarray:
-    """Copy the saved prefix and live suffix into one owned layer chunk.
+def _first_live_row(req: Any, base: int, start: int, end: int) -> int:
+    """Skip saved routes before copying slot IDs. Both bounds are relative to base."""
+    saved = getattr(req, "next_routed_experts_row", 0) - base
+    return min(end, max(start, saved))
+
+
+def _snapshot_layer(buffer: Any, slots: Any, layer: int, req: Any, rows: range) -> np.ndarray:
+    """Gather bounded stable rows into one owned chunk before yielding
+    scheduler.
 
     Flattening a contiguous cache is a view: gather only this layer's rows
     directly into owned output. Strided caches retain the basic-slice path.
     Background I/O never dereferences a live/recyclable SGLang KV slot.
     """
-    count = sum(map(len, prefix), len(slots))
-    output = np.empty((count, buffer.shape[2]), dtype=np.int32)
+    output = np.empty((len(rows), buffer.shape[2]), dtype=np.int32)
+    # Only the suffix has live slots. The saved prefix can span multiple retractions.
     live = output
-    for rows in prefix:
-        live[: len(rows)] = rows[:, layer]
-        live = live[len(rows) :]
-    if not len(slots):
-        return output
+    if len(slots) < len(rows):
+        skip = rows.start - req.routed_experts_start_len
+        for segment in req.routed_experts_history:
+            saved = segment[skip : skip + len(live), layer].numpy()
+            live[: len(saved)] = saved
+            live = live[len(saved) :]
+            if not len(live):
+                return output
+            skip = max(0, skip - len(segment))
     if buffer.flags.c_contiguous:
-        # _append_route_chunks already validates slots. clip avoids take's
+        # _advance_publication already validates slots. clip avoids take's
         # extra output buffer in raise mode; no invalid slot is clamped here.
         indices = np.asarray(slots, dtype=np.intp) * buffer.shape[1] + layer
         np.take(buffer.reshape(-1, buffer.shape[2]), indices, axis=0, out=live, mode="clip")
@@ -779,59 +790,6 @@ def _snapshot_layer(buffer: Any, slots: Any, layer: int, prefix: list[np.ndarray
         src = int(slots[start])
         np.copyto(live[start:end], buffer[src : src + int(end - start), layer], casting="no")
     return output
-
-
-def _append_route_chunks(
-    processor: Any,
-    req: Any,
-    publication: Any,
-    capturer: Any,
-    buffer: Any,
-    start: int,
-    stop: int,
-    *,
-    cpu_slots: np.ndarray | None = None,
-) -> None:
-    """Publish [start, stop) in absolute token coordinates, even for a P/D segment."""
-    history = getattr(req, "routed_experts_history", ())
-    live_start = min(stop, max(start, req.next_routed_experts_row)) if history else start
-    # Older async D2H captures defer the scatter until the legacy getter, which streaming bypasses.
-    flush = getattr(capturer, "_flush_pending_scatter", None)
-    if flush is not None:
-        flush()
-    # Transfer slots only for new rows. Re-prefill may already have overwritten the prefix.
-    if live_start == stop:
-        slots = np.empty(0, dtype=np.int64)
-    elif cpu_slots is not None:
-        slots = cpu_slots[live_start - start :]
-    else:
-        kv = getattr(req, "kv", req)
-        slots = processor.req_to_token_pool.req_to_token[kv.req_pool_idx][live_start:stop].cpu().numpy()
-    if len(slots) != stop - live_start or np.any(slots < 0) or np.any(slots >= len(buffer)):
-        raise ValueError("Replay capture slot range is invalid")
-
-    cache = buffer.numpy()
-    codec = getattr(capturer, "publication_codec", None)
-    for first in range(start, stop, publication.chunk_rows):
-        end = min(first + publication.chunk_rows, stop)
-        prefix = []
-        if first < live_start:
-            offset = req.routed_experts_start_len
-            for rows in history:
-                if offset >= end:
-                    break
-                left, right = max(first, offset), min(end, offset + len(rows))
-                if left < right:
-                    prefix.append(rows[left - offset : right - offset].numpy())
-                offset += len(rows)
-        chunk_slots = slots[max(0, first - live_start) : max(0, end - live_start)]
-        publication.append(
-            end - first,
-            (lambda layer: capturer.snapshot_layer(chunk_slots, layer, end))
-            if codec is not None
-            else (lambda layer: _snapshot_layer(cache, chunk_slots, layer, prefix)),
-            encoded_width=capturer.encoded_width(end) if codec is not None else None,
-        )
 
 
 def _advance_publication(
@@ -914,8 +872,34 @@ def _advance_publication(
                 raise RuntimeError("Finalized token range overlaps already published replay chunks")
             end = captured_rows if final else captured_rows // publication.chunk_rows * publication.chunk_rows
             if end > publication.rows:
-                _append_route_chunks(
-                    processor, req, publication, capturer, buffer, start_row + publication.rows, start_row + end
+                # Relax's older async D2H patch defers the CPU slot scatter until
+                # the legacy getter. Streaming bypasses that getter, so drain it here.
+                flush = getattr(capturer, "_flush_pending_scatter", None)
+                if flush is not None:
+                    flush()
+                first = _first_live_row(req, start_row, publication.rows, end)
+                # Transfer the lightweight stable slot range once. Body copies
+                # remain chunked and admitted by the writer before KV reuse.
+                kv = getattr(req, "kv", req)
+                slots = (
+                    processor.req_to_token_pool.req_to_token[kv.req_pool_idx][first + start_row : end + start_row]
+                    .cpu()
+                    .numpy()
+                )
+                if len(slots) != end - first or np.any(slots < 0) or np.any(slots >= len(buffer)):
+                    raise ValueError("Replay capture slot range is invalid")
+                cache = buffer.numpy()
+            while publication.rows < end:
+                start = publication.rows
+                stop = min(start + publication.chunk_rows, end)
+                chunk = range(start_row + start, start_row + stop)
+                chunk_slots = slots[max(0, start - first) : max(0, stop - first)]
+                publication.append(
+                    len(chunk),
+                    (lambda layer: capturer.snapshot_layer(chunk_slots, layer, stop))
+                    if codec is not None
+                    else (lambda layer: _snapshot_layer(cache, chunk_slots, layer, req, chunk)),
+                    encoded_width=capturer.encoded_width(stop) if codec is not None else None,
                 )
         if not final:
             return {}

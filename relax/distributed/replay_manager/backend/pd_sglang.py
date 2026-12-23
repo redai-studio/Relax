@@ -157,7 +157,7 @@ class PDPublication:
             raise errors[0]
 
     def advance(self, processor, req, target, capturer, manager, *, final, engine_publisher, prefill_slots=None):
-        from .sglang import _append_route_chunks
+        from .sglang import _first_live_row, _snapshot_layer
 
         prompt = self.prompt
         if prefill_slots is not None:
@@ -199,13 +199,35 @@ class PDPublication:
             end = rows if final else rows // publication.chunk_rows * publication.chunk_rows
             if end <= publication.rows:
                 continue
-            first = start + publication.rows
-            cpu_slots = None
+            flush = getattr(capturer, "_flush_pending_scatter", None)
+            if flush is not None:
+                flush()
+            first = _first_live_row(req, start, publication.rows, end)
+            kv = getattr(req, "kv", req)
             if self._cpu_slots is not None and self._cpu_slot_stop >= start + end:
-                cpu_slots = self._cpu_slots[first - self.start : start + end - self.start]
-            _append_route_chunks(
-                processor, req, publication, capturer, buffer, first, start + end, cpu_slots=cpu_slots
-            )
+                slots = self._cpu_slots[start + first - self.start : start + end - self.start]
+            else:
+                slots = (
+                    processor.req_to_token_pool.req_to_token[kv.req_pool_idx][start + first : start + end]
+                    .cpu()
+                    .numpy()
+                )
+            if len(slots) != end - first or np.any(slots < 0) or np.any(slots >= len(buffer)):
+                raise ValueError("P/D replay capture slot range is invalid")
+            cache = buffer.numpy()
+            while publication.rows < end:
+                offset = publication.rows
+                tail = min(offset + publication.chunk_rows, end)
+                chunk_slots = slots[max(0, offset - first) : max(0, tail - first)]
+                # Encoded captures are indexed by absolute sequence position, including the P prefix.
+                chunk = range(start + offset, start + tail)
+                publication.append(
+                    len(chunk),
+                    (lambda layer: capturer.snapshot_layer(chunk_slots, layer, chunk.stop))
+                    if codec is not None
+                    else (lambda layer: _snapshot_layer(cache, chunk_slots, layer, req, chunk)),
+                    encoded_width=capturer.encoded_width(chunk.stop) if codec is not None else None,
+                )
         if not final:
             return None
         prompt_ids = req.origin_input_ids

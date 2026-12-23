@@ -345,12 +345,13 @@ def test_replay_preserves_routes_across_retraction(monkeypatch, phase):
         batch = SimpleNamespace(reqs=[req], seq_lens_cpu=None)
         processor.process_batch_result_decode(batch, SimpleNamespace())
 
-        # SGLang saves five predictors before releasing KV. Re-prefill writes different experts.
-        req.routed_experts_history = (state.values[state.slots[:5]],)
+        # Reusing slots must not change the saved routes, even across chunk boundaries.
+        req.routed_experts_history = (state.values[state.slots[:3]], state.values[state.slots[3:5]])
         req.next_routed_experts_row = 5
         req.reset_for_retract()
         req.is_retracted = False
         state.values[state.slots[:5]] += 100
+        state.scheduler.req_to_token_pool.req_to_token[0, :5] = -1
         processor.process_batch_result_prefill(batch, SimpleNamespace())
         req.output_ids.append(16)
         result = state.finish()
