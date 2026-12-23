@@ -50,7 +50,7 @@ def _write_cuda_memory_snapshot(rank_dir: Path, name: str) -> None:
 def _export_profile_artifact(rank_dir: Path, name: str, export_fn) -> None:
     try:
         export_fn()
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         _write_text(rank_dir / f"{name}.error.txt", repr(exc))
 
 
