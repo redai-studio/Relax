@@ -1,14 +1,11 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""Run in the training image; select a free CUDA device before enabling GPU
-tests.
+"""DeepSeek-V4 quantization and optimizer tests for the training image.
 
-RUN_DSV4_GPU_TESTS=1 enables CUDA/TE/HDO checks. DSV4_BRIDGE_SOURCE points to
-Bridge's native MXFP4 source. Optimizer hooks run in an isolated subprocess.
+CUDA tests require one SM90 or newer GPU. Optimizer hooks run in an isolated subprocess.
 """
 
 from __future__ import annotations
 
-import ast
 import importlib.util
 import json
 import os
@@ -23,11 +20,6 @@ from typing import Any
 import pytest
 
 
-_GPU = pytest.mark.skipif(
-    os.environ.get("RUN_DSV4_GPU_TESTS") != "1", reason="requires RUN_DSV4_GPU_TESTS=1 and a selected free GPU"
-)
-
-
 def _require_cuda() -> None:
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9:
@@ -37,40 +29,16 @@ def _require_cuda() -> None:
             pytest.skip(f"requires {dependency} from the training image")
 
 
-def _bridge_reference() -> dict[str, Any]:
-    import torch
-
-    source = os.environ.get("DSV4_BRIDGE_SOURCE")
-    if not source:
-        pytest.skip("set DSV4_BRIDGE_SOURCE to the installed Bridge native MXFP4 source file")
-    functions = {
-        "is_float8_e8m0_dtype",
-        "scale_from_amax",
-        "dequantize_mxfp4_e2m1_packed",
-        "quantize_mxfp4_e2m1_like_scale",
-    }
-    constants = {"FP4_E2M1_MAX", "MXFP4_BLOCK_SIZE", "_FP4_E2M1_TABLE_VALUES"}
-    nodes = []
-    for node in ast.parse(Path(source).read_text()).body:
-        if isinstance(node, ast.FunctionDef) and node.name in functions:
-            nodes.append(node)
-        elif isinstance(node, ast.Assign) and any(
-            isinstance(target, ast.Name) and target.id in constants for target in node.targets
-        ):
-            nodes.append(node)
-    namespace = {"torch": torch}
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), source, "exec"), namespace)
-    return namespace
-
-
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=_GPU)])
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_qdq_matches_native_bridge_and_preserves_master(device: str) -> None:
     torch = pytest.importorskip("torch")
     if not hasattr(torch, "float8_e8m0fnu"):
         pytest.skip("requires the training image PyTorch with E8M0 support")
     if device == "cuda":
         _require_cuda()
-    bridge = _bridge_reference()
+
+    from megatron.bridge.models.conversion import quantization_utils
+
     from relax.models.deepseek_v4.quantization import mxfp4_qdq
 
     # Exact midpoints, neighboring FP32 values, zero, tiny scales, and random blocks.
@@ -88,8 +56,8 @@ def test_qdq_matches_native_bridge_and_preserves_master(device: str) -> None:
             torch.randn((64, 32), generator=torch.Generator().manual_seed(731)),
         ]
     )
-    quantize = bridge["quantize_mxfp4_e2m1_like_scale"]
-    dequantize = bridge["dequantize_mxfp4_e2m1_packed"]
+    quantize = quantization_utils.quantize_mxfp4_e2m1_like_scale
+    dequantize = quantization_utils.dequantize_mxfp4_e2m1_packed
     template = torch.ones((sample.shape[0], 1)).to(torch.float8_e8m0fnu)
     for dtype in (torch.bfloat16, torch.float32):
         original = sample.to(dtype)
@@ -131,7 +99,6 @@ def test_qdq_matches_native_bridge_and_preserves_master(device: str) -> None:
                 assert torch.equal(gpu_master.detach().cpu().view(torch.uint8), before_bytes)
 
 
-@_GPU
 @pytest.mark.parametrize("compute", ["bf16", "fp8", "stock_fp8"])
 def test_expert_gradients_and_full_optimizer_resume(tmp_path: Path, compute: str) -> None:
     _require_cuda()
@@ -171,7 +138,6 @@ def test_expert_gradients_and_full_optimizer_resume(tmp_path: Path, compute: str
     assert report["status"] == "PASS" and report["expert_compute"] == compute
 
 
-@_GPU
 @pytest.mark.parametrize("layer", ["Linear", "LayerNormLinear", "GroupedLinear"])
 def test_weight_quantizer_cache_rebuilds_and_refreshes_layouts(layer: str) -> None:
     _require_cuda()
