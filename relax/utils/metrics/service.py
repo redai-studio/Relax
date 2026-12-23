@@ -6,7 +6,7 @@ import threading
 from argparse import Namespace
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional
 
 import wandb
 from fastapi import FastAPI, Request
@@ -49,13 +49,13 @@ TIMELINE_EVENTS_KEY = "__timeline_events__"
 class LogMetricRequest(BaseModel):
     step: int
     metric_name: str
-    metric_value: Union[float, int, str, dict, list[dict]]
+    metric_value: float | int | str | dict | list[dict]
     tags: Optional[Dict[str, str]] = None
 
 
 class LogMetricsBatchRequest(BaseModel):
     step: int
-    metrics: Dict[str, Union[float, int, str, dict, List[dict]]]
+    metrics: Dict[str, float | int | str | dict | List[dict]]
     tags: Optional[Dict[str, str]] = None
 
 
