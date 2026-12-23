@@ -255,8 +255,7 @@ def _sample_to_summary_record(sample, rollout_id: int, idx: int, dataset_name: s
 def _write_summary_jsonl(path: Path, records: list[dict]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
-        for record in records:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        f.writelines(json.dumps(record, ensure_ascii=False) + "\n" for record in records)
 
 
 def save_rollout_result_jsonl(args, rollout_id: int, samples: list) -> None:

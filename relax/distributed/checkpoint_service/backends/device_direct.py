@@ -2050,7 +2050,7 @@ class DeviceDirectBackend(CommBackend):
         named_tensors.clear()
 
         def _send_expert_bucket() -> None:
-            flattened = sum(all_gathered_params, [])
+            flattened = [pair for rank_params in all_gathered_params for pair in rank_params]
             if not rollout_only:
                 self._update_bucket_weights_from_distributed_for_actor_fwd_ref(flattened)
             if not actor_fwd_only:
