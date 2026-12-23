@@ -10,6 +10,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+
+pytest.importorskip("megatron.core")
 from relax.backends.megatron import cp_utils, data
 from relax.backends.megatron import loss as loss_module
 from relax.backends.megatron.selective_logits import prepare_selective_logits_zigzag

@@ -8,6 +8,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+
+pytest.importorskip("megatron.core")
 from relax.backends.megatron import loss as loss_module
 
 
