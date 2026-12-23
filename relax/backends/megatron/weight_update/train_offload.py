@@ -166,20 +166,27 @@ class _SelectiveOffloadStrategy:
 
     @staticmethod
     def _iter_optimizer_master_params(optimizer) -> Iterator[torch.Tensor]:
+        manager = getattr(optimizer, "_optimizer_state_offloader", None)
         for group in getattr(optimizer, "shard_fp32_from_float16_groups", ()) or ():
             params = group if isinstance(group, list) else (group,)
             for param in params:
-                if param is not None:
+                if param is not None and (manager is None or not manager.is_param_offloaded(param)):
                     yield param
 
     @staticmethod
-    def _iter_adam_moments(optimizer) -> Iterator[tuple[dict, str]]:
+    def _iter_adam_state(optimizer) -> Iterator[tuple[dict, str]]:
         inner = getattr(optimizer, "optimizer", None)
         if inner is None:
             return
-        for state in inner.state.values():
-            for name in ("exp_avg", "exp_avg_sq"):
-                if name in state:
+        # Chunk selection is per optimizer parameter, even within a single Adam group.
+        # Precision-aware Adam may keep its master in state instead of the FP32 shard list.
+        manager = getattr(optimizer, "_optimizer_state_offloader", None)
+        names = ("exp_avg", "exp_avg_sq", "master_param") if manager is not None else ("exp_avg", "exp_avg_sq")
+        for param, state in inner.state.items():
+            if manager is not None and manager.is_param_offloaded(param):
+                continue
+            for name in names:
+                if state.get(name) is not None:
                     yield state, name
 
     def _iter_ddp_buffers(self) -> Iterator:
@@ -286,8 +293,15 @@ class _SelectiveOffloadStrategy:
                     _clear_on(getattr(dispatcher, "_comm_manager", None))
 
     def _offload_training_state(self, *, retain_parameters: bool = False) -> None:
-        """Offload each buffer before the optimizer, optionally retaining GPU
-        parameters for sync."""
+        """Offload training state, optionally retaining GPU parameters for
+        sync."""
+        if not self._skip_optimizer:
+            for opt in self._iter_optimizers():
+                if getattr(opt, "_optimizer_state_offloader", None) is not None:
+                    # Drain pending transfers and park selected masters in Megatron's
+                    # pinned buffers before releasing training storage.
+                    opt.synchronize_optimizer_state_for_checkpoint()
+
         for buffer in self._iter_ddp_buffers():
             if not retain_parameters:
                 self._copy_parameter_buffer_to_cpu(buffer, non_blocking=False)
@@ -355,9 +369,9 @@ class _SelectiveOffloadStrategy:
                     if param.device.type != "cpu":
                         param.data = param.data.to("cpu", non_blocking=False)
 
-            # 3. Optimizer Adam state (exp_avg, exp_avg_sq) — lazily allocated, not recomputable.
+            # 3. Adam state not managed by chunked offload.
             for opt in self._iter_optimizers():
-                for state, name in self._iter_adam_moments(opt):
+                for state, name in self._iter_adam_state(opt):
                     state[name] = state[name].to("cpu", non_blocking=False)
 
     def validate_optimizer_storage_aliases(self) -> str | None:
@@ -378,7 +392,7 @@ class _SelectiveOffloadStrategy:
         }
         for opt in self._iter_optimizers():
             tensors = list(self._iter_optimizer_master_params(opt))
-            tensors.extend(state[name] for state, name in self._iter_adam_moments(opt))
+            tensors.extend(state[name] for state, name in self._iter_adam_state(opt))
             if any(
                 isinstance(tensor, torch.Tensor)
                 and (tensor.device, tensor.untyped_storage().data_ptr()) in model_storages
@@ -579,15 +593,17 @@ class _SelectiveOffloadStrategy:
             device_module.synchronize()
 
         if not self._skip_optimizer:
-            # 2. Optimizer fp32 master params.
+            # Leave selected state on CPU until Megatron prefetches it for the update.
             for opt in self._iter_optimizers():
+                if getattr(opt, "_optimizer_state_offloader", None) is not None:
+                    opt.ensure_master_weights_for_pre_forward_param_sync()
                 for param in self._iter_optimizer_master_params(opt):
                     if param.device.type == "cpu":
                         param.data = param.data.to(device, non_blocking=False)
 
             # 3. Optimizer Adam state.
             for opt in self._iter_optimizers():
-                for state, name in self._iter_adam_moments(opt):
+                for state, name in self._iter_adam_state(opt):
                     state[name] = state[name].to(device, non_blocking=False)
 
         gc.collect()
