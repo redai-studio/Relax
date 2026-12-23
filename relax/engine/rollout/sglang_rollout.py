@@ -38,6 +38,7 @@ from relax.engine.rewards.async_eval import (
 )
 from relax.engine.rollout import on_policy_distillation as opd
 from relax.engine.rollout.base_types import RolloutFnEvalOutput, RolloutFnTrainOutput, request_slots
+from relax.engine.rollout.eval_overlap import eval_progress, overlaps_eval, wait_for_scheduled_eval
 from relax.engine.rollout.partial_genrm import PartialGenRM, PartialGenRMAborted
 from relax.engine.rollout.request_permit import GenerationAborted, InferencePermitManager
 from relax.engine.rollout.transfer_tasks import _await_with_transfers, _cancel_after_error, _settle_after_error
@@ -164,6 +165,7 @@ class GenerateState(metaclass=SingletonMeta):
                     logger.warning(f"Failed to create ProcessorPool, falling back to ThreadPoolExecutor: {e}")
 
         capacity = args.sglang_server_concurrency * args.rollout_num_gpus // args.rollout_num_gpus_per_engine
+        self.eval_abort_lock = asyncio.Lock()
         self.permit_manager = InferencePermitManager(capacity)
         # Backward-compatible alias: same underlying semaphore, so the session-level
         # lock path behaves exactly as before. Custom multi-turn rollouts should use
@@ -213,7 +215,7 @@ class GenerateState(metaclass=SingletonMeta):
         docs/{zh,en}/guide/customize-training.md.
         """
         _ensure_not_holding_session_lock()
-        return self.permit_manager.permit(abort_check=lambda: self.aborted)
+        return self.permit_manager.permit(abort_check=lambda: self.aborted and not _dispatch_evaluation.get())
 
     async def post_generate(self, url: str, payload: dict, headers: dict | None = None) -> dict:
         """Acquire a per-request permit, honor abort, then POST to the engine.
@@ -824,7 +826,7 @@ async def _dispatch_generate(
     manages_permit = bool(getattr(custom_generate_func, "manages_inference_permit", False))
 
     async def _run() -> Sample | list[Sample]:
-        if state.aborted:
+        if state.aborted and not evaluation:
             sample.status = Sample.Status.ABORTED
             return sample
         with state.dp_rank_context() as _:
@@ -1256,7 +1258,8 @@ async def _generate_rollout_async(
     carry_across_steps = args.fully_async or args.partial_rollout
 
     is_final_backfill = args.fully_async and rollout_id >= args.num_rollout
-    strict_fill_current = args.fully_async and args.max_staleness == 0
+    # An eval boundary cannot borrow the next rollout to finish this batch.
+    strict_fill_current = args.fully_async and (args.max_staleness == 0 or wait_for_scheduled_eval(args, rollout_id))
 
     # target_data_size = how many groups this step COMMITS to the transfer queue:
     # current-partition target (rollout_batch_size) + previous-partition backfill
@@ -1556,7 +1559,12 @@ async def _generate_rollout_async(
 
     # there are still some unfinished requests, abort them
     # abort() returns (aborted_samples, completed_protected_samples)
-    new_aborted, completed_protected = await abort(args, rollout_id)
+    if overlaps_eval(args):
+        # abort_all affects every request on the worker, including eval.
+        async with state.eval_abort_lock:
+            new_aborted, completed_protected = await abort(args, rollout_id)
+    else:
+        new_aborted, completed_protected = await abort(args, rollout_id)
     for group in new_aborted + completed_protected:
         if not carry_across_steps:
             await replay_data_manager.discard_async(group)
@@ -1678,6 +1686,15 @@ EVAL_PROMPT_DATASET = {}
 
 async def eval_rollout(args: Namespace, rollout_id: int) -> tuple[RolloutFnEvalOutput, list[list[Sample]]]:
     state = GenerateState(args)
+    if overlaps_eval(args):
+        async with state.eval_abort_lock:
+            return await _eval_datasets(args, rollout_id, state)
+    return await _eval_datasets(args, rollout_id, state)
+
+
+async def _eval_datasets(
+    args: Namespace, rollout_id: int, state: GenerateState
+) -> tuple[RolloutFnEvalOutput, list[list[Sample]]]:
     # Increment evaluating counter so that abort() knows to wait for eval to finish.
     # This prevents abort_all from killing in-flight eval requests on SGLang workers.
     state.evaluating += 1
@@ -1728,6 +1745,9 @@ async def eval_rollout_single_dataset(
             system_prompt=args.system_prompt,
         )
     dataset = EVAL_PROMPT_DATASET[cache_key]
+    admission = eval_progress.get()
+    if admission is not None:
+        admission.register(len(dataset.samples) * dataset_cfg.n_samples_per_eval_prompt)
 
     base_sampling_params = dict(
         temperature=dataset_cfg.temperature,
@@ -1770,6 +1790,8 @@ async def eval_rollout_single_dataset(
         pbar = tqdm(total=len(tasks), desc=f"Eval {dataset_cfg.name}", disable=not do_print)
         for coro in asyncio.as_completed(tasks):
             group = await coro
+            if admission is not None:
+                admission.advance(dataset_cfg.n_samples_per_eval_prompt)
             pbar.update(1)
             if do_print and group:
                 sample = group[0]
@@ -1806,6 +1828,8 @@ async def eval_rollout_single_dataset(
         pbar = tqdm(total=len(tasks), desc=f"Eval {dataset_cfg.name}", disable=not do_print)
         for coro in asyncio.as_completed(tasks):
             sample = await coro
+            if admission is not None:
+                admission.advance()
             if do_print:
                 logger.info(
                     "eval_rollout_single_dataset example data: "

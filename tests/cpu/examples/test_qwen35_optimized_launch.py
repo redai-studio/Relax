@@ -37,7 +37,9 @@ def test_optimized_launcher_uses_stable_checkpoints_and_image_dependencies():
         assert json.loads(argv[argv.index("--train-env-vars") + 1]) == worker_env
         assert "RELAX_SFT_WHOLEPACK" not in worker_env
         assert worker_env["EP_DISABLE_GIN"] == "1"
-        assert worker_env["LD_PRELOAD"].startswith("/opt/relax/cublas13.3/nvidia/cu13/lib/libcublasLt.so.13:")
+        preloads = worker_env["LD_PRELOAD"].split(":")
+        assert Path(preloads[0]).name == "libnccl.so.2"
+        assert not any(Path(path).name.startswith("libcublas") for path in preloads)
 
 
 def test_optimized_shell_preserves_worker_environment_and_argument_overrides():

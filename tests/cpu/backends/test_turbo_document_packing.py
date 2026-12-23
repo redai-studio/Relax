@@ -308,9 +308,46 @@ def test_packing_rejects_vp_ple_before_binding(vp):
 def test_routing_replay_rejects_ulysses_at_install():
     from relax.backends.fsdp_turbo.routing_replay import install_router_replay
 
+    # Without packing there is no document layout to shard the replay rows,
+    # so Ulysses CP>1 must stay rejected at install time.
     model = SimpleNamespace(config=SimpleNamespace(distributed=SimpleNamespace(ulysses_parallel_size=2)))
-    with pytest.raises(ValueError, match="ulysses_parallel_size=1"):
+    with pytest.raises(ValueError, match="requires use_packing"):
         install_router_replay(model, SimpleNamespace())
+
+
+def test_routing_replay_installs_under_packed_ulysses(monkeypatch):
+    from relax.backends.fsdp_turbo.routing_replay import install_router_replay
+
+    class Qwen4ExpTextTopKRouter(torch.nn.Module):
+        # install_router_replay matches either the real transformers class or
+        # this module-name twin, so the stub drives the full attach path.
+        def __init__(self):
+            super().__init__()
+            self.top_k = 2
+
+    monkeypatch.setenv("RELAX_SFT_ROUTER_FP32", "1")
+    backbone = torch.nn.Module()
+    backbone.add_module("layers", torch.nn.Module())
+    first_layer = torch.nn.Module()
+    backbone.layers.add_module("0", first_layer)
+    router = Qwen4ExpTextTopKRouter()
+    first_layer.add_module("router", router)
+    config = SimpleNamespace(
+        distributed=SimpleNamespace(ulysses_parallel_size=2),
+        relax_performance=PerformanceConfig(use_packing=True),
+    )
+    model = SimpleNamespace(config=config, model=backbone)
+    args = SimpleNamespace(
+        routing_replay_allow_mismatch=False,
+        routing_replay_log_steps=0,
+        routing_replay_dump_dir=None,
+    )
+
+    controller = install_router_replay(model, args)
+
+    # The packed topology passes the Ulysses gate and the router is attached.
+    assert sorted(controller.routers) == [0]
+    assert router._routing_replay_controller is controller
 
 
 def test_mtp_uses_main_token_weight_not_mtp_token_weight():

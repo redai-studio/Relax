@@ -234,10 +234,12 @@ def test_yaml_cannot_change_the_training_mode(arguments_module, tmp_path, initia
 
 
 def test_no_yaml_is_a_no_op(arguments_module):
-    args = _args("grpo", reward_key=None)
-    args.loss_type = "policy_loss"
+    args = _args("ppo", reward_key=None)
+    args.loss_type = "sft"
     args.custom_config_path = None
     arguments_module.apply_custom_config_overrides(args)
+    assert args.advantage_estimator == "ppo"
+    assert args.loss_type == "sft"
 
 
 @pytest.mark.parametrize("loss_type", ["sft", "dpo", "rm"])

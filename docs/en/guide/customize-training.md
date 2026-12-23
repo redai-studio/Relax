@@ -426,7 +426,7 @@ Suitable when the Ray cluster is already managed by an external platform (e.g., 
 - The script automatically obtains `MASTER_ADDR` from the Ray cluster
 
 ```bash
-bash scripts/entrypoint/ray-job.sh scripts/training/multimodal/run-qwen35-9B-8xgpu-async.sh
+bash scripts/entrypoint/ray-job.sh scripts/training/multimodal/run-qwen35-9B-8xgpu-openr1mm-async.sh
 ```
 
 #### Comparison of the Two Methods

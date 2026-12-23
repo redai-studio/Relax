@@ -532,7 +532,7 @@ def _download_one(cli, bucket, key, prefix, dest, buffer_size=8 * 1024 * 1024):
             body.close()
         actual = os.path.getsize(tmp)
         if actual != size:
-            raise IOError(f"size mismatch {key}: {actual} != {size}")
+            raise OSError(f"size mismatch {key}: {actual} != {size}")
         os.replace(tmp, local)  # Publish the completed file atomically.
     except BaseException:
         # Remove partial files after stream, validation, or publish failures.
