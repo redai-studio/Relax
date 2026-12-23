@@ -17,6 +17,13 @@ class WeightSyncFilter:
         self._frozen_qwen_ple = args.qwen_ple_skip_frozen_sync
         self._hf_ple = getattr(args, "rollout_load_frozen_ple_from_hf", False)
         self._same_hf_source = getattr(args, "_rollout_ple_matches_hf", False)
+        if self._same_hf_source:
+            from ..checkpoint import is_megatron_checkpoint
+
+            # Recovery can change the actor's load path after HF validation.
+            load = getattr(args, "load", None)
+            if getattr(args, "ckpt_step", None) or (load and is_megatron_checkpoint(load)):
+                self._same_hf_source = False
         self._model = model
         self._fsdp_turbo = args.train_backend == "fsdp_turbo"
         self.completed: set[str] = set()

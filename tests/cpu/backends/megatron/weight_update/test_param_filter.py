@@ -8,6 +8,7 @@ import torch
 
 from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
 from relax.backends.megatron.weight_update.qwen_ple_filter import frozen_qwen_ple_skip_pattern
+from relax.utils.utils import recovery_load_path
 from tests.cpu.utils.test_arguments_opd_teacher_colocate import arguments_module as _arguments_module_fixture
 
 
@@ -109,15 +110,32 @@ def test_default_filter_needs_no_extra_collectives(monkeypatch):
     assert not policy.should_skip("anything")
 
 
-@pytest.mark.parametrize("resume", [False, True])
-def test_frozen_ple_bootstraps_only_a_matching_hf_rollout(arguments_module, monkeypatch, resume):
+@pytest.mark.parametrize("source", ["hf", "native", "explicit_step", "recovery"])
+def test_frozen_ple_bootstraps_only_a_matching_hf_rollout(arguments_module, monkeypatch, tmp_path, source):
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
     arguments_module.RouterArgs = SimpleNamespace(add_cli_args=lambda parser, **kwargs: parser)
     parser = ArgumentParser()
     arguments_module.get_slime_extra_args_provider()(parser)
-    args = parser.parse_args(["--rollout-load-frozen-ple-from-hf"])
+    args = parser.parse_args(["--rollout-load-frozen-ple-from-hf", "--colocate", "--megatron-to-hf-mode", "bridge"])
     args.train_backend = "megatron"
-    args._rollout_ple_matches_hf = not resume
+    args.train_env_vars = {"QWEN38_PLE_CPU_OFFLOAD": "0", "QWEN4_EXP_PLE_CPU_OFFLOAD": "0"}
+
+    hf, saved = tmp_path / "hf", tmp_path / "saved"
+    hf.mkdir()
+    (hf / "config.json").write_text("{}")
+    (saved / "iter_0000007").mkdir(parents=True)
+    if source in ("native", "recovery"):
+        (saved / "latest_checkpointed_iteration.txt").write_text("7\n")
+    args.hf_checkpoint, args.ref_load = str(hf), None
+    args.load = str(saved if source in ("native", "explicit_step") else hf)
+    args.ckpt_step = 7 if source == "explicit_step" else None
+    arguments_module._validate_rollout_ple_from_hf(args)
+    if source == "recovery":
+        args.save = str(saved)
+        args.no_save_optim = args.no_save_rng = False
+        recovery_load_path(args)
+        assert args.load == str(saved)
+    resume = source != "hf"
 
     model = torch.nn.Module()
     model.ple = torch.nn.Module()
