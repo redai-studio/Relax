@@ -12,6 +12,8 @@ from typing import TYPE_CHECKING
 
 from relax.utils.logging_utils import get_logger
 
+from . import local_mtp_layer_count
+
 
 if TYPE_CHECKING:
     from megatron.core.quantization.quant_config import RecipeConfig
@@ -115,12 +117,7 @@ def configure_projections(model: Module, args: Namespace, *, packed: bool = True
         configs.append(layer.config)
 
     gdn = sum(layer.layer_number % 4 != 0 for layer in layers) if packed else 0
-    qkv = len(layers) - gdn
-    if getattr(args, "enable_mtp_training", False):
-        from megatron.core import parallel_state
-
-        if parallel_state.is_pipeline_last_stage():
-            qkv += args.mtp_num_layers
+    qkv = len(layers) - gdn + local_mtp_layer_count(args)
     expected = Counter(in_proj=gdn, out_proj=gdn, linear_qkv=qkv, linear_proj=qkv)
     if not targets or counts != expected:
         raise ValueError(f"Unexpected FP8 attention projection counts {counts}, expected {expected}")

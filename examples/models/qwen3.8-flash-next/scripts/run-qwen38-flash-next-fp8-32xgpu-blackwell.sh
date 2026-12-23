@@ -32,16 +32,24 @@ if [[ "$#" != 0 || ! "$EXP_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ||
     echo "Expected no arguments, a stable EXP_NAME, positive TRAIN_STEPS, SAVE_INTERVAL>=0 and 0/1 switches." >&2
     exit 2
 fi
-if [[ "$PROFILE" == 1 ]]; then
-    # The tracker stores the last zero-based rollout ID. PROFILE_UPDATE is a one-based global update.
-    completed_updates=0
-    tracker="${SAVE_DIR}/${EXP_NAME}/latest_checkpointed_iteration.txt"
-    if [[ -f "$tracker" ]]; then
-        iteration=$(<"$tracker")
-        if [[ "$iteration" == release ]]; then iteration=0; fi  # Megatron loads release weights at iteration 0.
-        [[ "$iteration" =~ ^[0-9]+$ ]] || { echo "Invalid checkpoint iteration in $tracker." >&2; exit 2; }
+
+# The tracker stores the last zero-based rollout ID. PROFILE_UPDATE is a one-based global update.
+completed_updates=0
+resume_scheduler=0
+tracker="${SAVE_DIR}/${EXP_NAME}/latest_checkpointed_iteration.txt"
+if [[ -f "$tracker" ]]; then
+    iteration=$(<"$tracker")
+    if [[ "$iteration" == release ]]; then
+        completed_updates=1  # Megatron loads weights only and returns iteration 0.
+    elif [[ "$iteration" =~ ^[0-9]+$ ]]; then
         completed_updates=$((10#$iteration + 1))
+        resume_scheduler=1
+    else
+        echo "Invalid checkpoint iteration in $tracker." >&2
+        exit 2
     fi
+fi
+if [[ "$PROFILE" == 1 ]]; then
     if [[ ! "$PROFILE_UPDATE" =~ ^[1-9][0-9]*$ ]] ||
         (( PROFILE_UPDATE <= completed_updates || PROFILE_UPDATE > TRAIN_STEPS )); then
         echo "Expected $completed_updates < PROFILE_UPDATE <= $TRAIN_STEPS (global update)." >&2
@@ -236,6 +244,8 @@ CKPT_ARGS=(
     --load "${SAVE_DIR}/${EXP_NAME}"
     --num-rollout "${TRAIN_STEPS}"
 )
+# Extending TRAIN_STEPS changes the inferred weight-decay horizon. Keep the saved schedule.
+if (( resume_scheduler )); then CKPT_ARGS+=(--use-checkpoint-opt_param-scheduler); fi
 if [[ "$SAVE_INTERVAL" != 0 ]]; then
     CKPT_ARGS+=(
         --save "${SAVE_DIR}/${EXP_NAME}"

@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING
 
 from relax.utils.logging_utils import get_logger
 
+from . import local_mtp_layer_count
+
 
 if TYPE_CHECKING:
     from megatron.core.transformer.moe.megakernel.mok.backend import MoKMegakernel
@@ -44,7 +46,6 @@ def configure_mok(model: Module, args: Namespace) -> None:
         raise ValueError("FP8 MoK requires BF16 MFSDP with native shared experts and UltraEP disabled")
 
     import torch
-    from megatron.core import parallel_state
     from megatron.core.transformer.moe.megakernel.mok.backend import MoKMegakernel
 
     language = getattr(model, "language_model", model)
@@ -53,7 +54,7 @@ def configure_mok(model: Module, args: Namespace) -> None:
         raise ValueError("FP8 routed experts require a Bridge language model with decoder.layers")
     layers = list(decoder_layers)
     predictions = getattr(getattr(language, "mtp", None), "layers", ())
-    expected = args.mtp_num_layers if args.enable_mtp_training and parallel_state.is_pipeline_last_stage() else 0
+    expected = local_mtp_layer_count(args)
     if len(predictions) != expected:
         raise ValueError(f"Expected {expected} local MTP layers, found {len(predictions)}")
     for prediction in predictions:

@@ -65,6 +65,21 @@ def test_mok_targeted_fp8_keeps_bf16_storage_and_binds_weight_refresh() -> None:
     assert global_fp8.fp8 == "hybrid"
 
 
+@pytest.mark.parametrize("last_stage,shared,expected", [(True, True, 1), (True, False, 2), (False, True, 0)])
+def test_fp8_counts_physical_mtp_layers_on_each_stage(
+    monkeypatch: pytest.MonkeyPatch, last_stage: bool, shared: bool, expected: int
+) -> None:
+    from argparse import Namespace
+
+    from megatron.core import parallel_state
+
+    from relax.models.qwen3_8.fp8 import local_mtp_layer_count
+
+    monkeypatch.setattr(parallel_state, "is_pipeline_last_stage", lambda: last_stage)
+    args = Namespace(enable_mtp_training=True, mtp_num_layers=2, mtp_use_repeated_layer=shared)
+    assert local_mtp_layer_count(args) == expected
+
+
 def test_mok_ordinary_ddp_still_requires_fused_accumulation():
     with pytest.raises(ValueError, match="gradient_accumulation_fusion=True"):
         _config(moe_megakernel_backend_config={"shared_expert_mode": "native"})
