@@ -20,7 +20,7 @@ from torch.utils._pytree import tree_flatten, tree_map
 from relax.hot_tune.megatron.operators.bindings import RuntimeMethodPatch
 from relax.hot_tune.megatron.session import MegatronUpdateSession
 from relax.hot_tune.megatron.targets import PackingTarget, outer_artifact_level
-from relax.hot_tune.operators import describe_methods, discover_methods
+from relax.hot_tune.operators import describe_methods, discover_methods, hybrid_trials_enabled
 from relax.hot_tune.protocol import PreparedUpdate, UpdatePlan
 from relax.hot_tune.rollout import shares_rollout_gpus
 from relax.hot_tune.state import publish_json, read_json, request_file
@@ -390,24 +390,15 @@ def create_session(actor: Any, group: Any) -> ActorUpdateSession:
         session.profile = SFTProfile(session, args.num_rollout, capabilities, list(args._hot_tune.nsys_ranks))
         session.capture = SFTInputCapture(directory, group, args.num_rollout)
     sites = describe_methods(methods)
-    if role == "actor" and args.hybrid and args._hot_tune.mode == "benchmark":
+    optimizer = getattr(actor, "optimizer", None)
+    if getattr(optimizer, "_relax_nonfinite_guard_installed", False) and hybrid_trials_enabled(args, role):
         from megatron.core.optimizer.optimizer import ChainedOptimizer
 
         from .megatron.operators.fusions import OPTIONS
         from .megatron.operators.fusions import TARGET as FUSIONS
         from .megatron.operators.optimizer import RuntimeOptimizerPatch
 
-        if (
-            type(getattr(actor, "optimizer", None)) is ChainedOptimizer
-            and args.bf16
-            and args.context_parallel_size == 1
-            and not args.use_routing_replay
-            and not getattr(args, "use_rollout_indexer_replay", False)
-            and not args.reset_optimizer_states
-            and not args.overlap_param_gather
-            and not args.enable_mtp_training
-            and not args.custom_megatron_before_train_step_hook_path
-        ):
+        if type(optimizer) is ChainedOptimizer:
             session.runtime_artifacts = True
             session.fusions = TrainingFusions(actor.model)
             targets[FUSIONS] = session.fusions

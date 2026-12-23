@@ -27,6 +27,39 @@ def enabled(args: Any, role: str) -> bool:
     return settings is not None and ("actor" if role == "actor_fwd" else role) in settings.operator_roles
 
 
+def hybrid_trials_enabled(args: Any, role: str) -> bool:
+    """Use the same trial requirements before DDP setup and during Actor
+    registration."""
+    from relax.engine.sft.runtime import is_offline_mode
+    from relax.utils.training.nonfinite_grad import validate_nonfinite_guard
+
+    if not (
+        role == "actor"
+        and enabled(args, role)
+        and args._hot_tune.mode == "benchmark"
+        and not is_offline_mode(args)
+        and args.hybrid
+        and args.advantage_estimator == "grpo"
+        and getattr(args, "bf16", False)
+        and args.context_parallel_size == 1
+        and not args.use_routing_replay
+        and not getattr(args, "use_rollout_indexer_replay", False)
+        and not args.reset_optimizer_states
+        and not args.overlap_param_gather
+        and not args.enable_mtp_training
+        and not args.custom_megatron_before_train_step_hook_path
+    ):
+        return False
+    try:
+        validate_nonfinite_guard(args)
+    except ValueError as error:
+        from relax.utils.logging_utils import get_logger
+
+        get_logger(__name__).warning("Hybrid optimizer and fusion trials unavailable: %s", error)
+        return False
+    return True
+
+
 # Only pure computation inside attention is eligible. Leave CP collectives, routing caches and loss hooks intact.
 _ATTENTION = "megatron.core.transformer.experimental_attention_variant"
 _KERNEL_METHODS = {

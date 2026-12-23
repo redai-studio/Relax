@@ -11,6 +11,20 @@ RESIDENT_CP_TARGET = "megatron.resident_context_parallel"
 RESIDENT_EP_TARGET = "megatron.resident_expert_parallel"
 
 
+def prepare_profile_restart(directory: Path, *, plan: bool = False) -> bool:
+    """Under the job lock, retire only completed commands before replacing
+    workers."""
+    profiles = directory / "profiles"
+    pending = profiles / "pending.json"
+    if profile := read_json(pending):
+        receipt = read_json(request_file(profiles, profile["id"], "receipt"))
+        if not receipt or receipt["phase"] in ("queued", "running"):
+            return False
+        if not plan:
+            pending.unlink()
+    return True
+
+
 def topology_source(directory: Path, request: dict[str, Any]) -> dict[str, Any] | None:
     """Return the topology plan request associated with a queued operation."""
     action = request["action"]

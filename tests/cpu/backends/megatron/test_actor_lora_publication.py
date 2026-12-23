@@ -111,9 +111,13 @@ def test_managed_weight_sync_releases_topology_lease_on_all_exit_paths(monkeypat
     assert lock.release.remote.call_count == (0 if failure == "acquire" else 1)
 
 
-def test_rollout_judge_publishes_weights_for_named_policy_model(monkeypatch):
+@pytest.mark.parametrize(
+    ("replace_engine", "recipient"), [(False, "policy-engine"), (True, "replacement"), (False, "stale")]
+)
+def test_rollout_judge_publishes_weights_for_named_policy_model(monkeypatch, tmp_path, replace_engine, recipient):
     from relax.distributed.ray import judge_weight_state
     from relax.distributed.ray.rollout import RolloutManager
+    from relax.hot_tune.rollout import sync
 
     ranks = ThreadRanks(monkeypatch)
     monkeypatch.setattr(actor_module, "get_gloo_group", lambda: ranks)
@@ -138,13 +142,26 @@ def test_rollout_judge_publishes_weights_for_named_policy_model(monkeypatch):
     )
     monkeypatch.setattr(judge_weight_state, "get_judge_weight_state", lambda name: state_handle)
 
+    def replace_policy():
+        assert not state.snapshot()["ready"]
+        manager.servers["actor"].engines = [SimpleNamespace(_actor_id=SimpleNamespace(hex=lambda: "replacement"))]
+        return True
+
+    if replace_engine:
+        state.publish(state.begin_update(), "16", {"policy-engine"}, ["policy-engine"])
+        monkeypatch.setattr(sync, "run", asyncio.run)
+        rollout_manager.prepare_rollout_update = SimpleNamespace(remote=replace_policy)
+        rollout_manager.publish_rollout_update = SimpleNamespace(remote=lambda version, ids: True)
     actors = []
     for rank in range(2):
         actor = object.__new__(actor_module.MegatronTrainRayActor)
         actor.args = SimpleNamespace(_genrm_rollout_state_name="job", rollout_http_timeout=10)
+        if replace_engine:
+            actor.args._hot_tune = SimpleNamespace(rollout=tmp_path)
         actor.rollout_manager = rollout_manager
         actor.checkpoint_engine_client = SimpleNamespace(
-            update_weights_for_rollout=AsyncMock(return_value=["policy-engine"] if rank == 0 else []),
+            update_weights_for_rollout=AsyncMock(return_value=[recipient] if rank == 0 else []),
+            backend=SimpleNamespace(weight_version="17"),
             rollout_weight_version="17",
         )
         actors.append(actor)
@@ -154,8 +171,12 @@ def test_rollout_judge_publishes_weights_for_named_policy_model(monkeypatch):
             actors[rank], 1, rollout_only=True
         )
     )
-    assert result == [None, None]
     snapshot = state.snapshot()
+    if recipient == "stale":
+        assert_rank_errors(result, "did not reach every policy engine")
+        assert not snapshot["ready"]
+        return
+    assert result == [None, None]
     assert snapshot["ready"] and snapshot["version"] == "17"
 
 

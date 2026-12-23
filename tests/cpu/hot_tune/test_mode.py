@@ -78,6 +78,23 @@ async def test_mode_rejects_maintenance_before_draining(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_mode_rejects_benchmark_requests_without_actor_control(tmp_path):
+    from relax.hot_tune.api import HotTuneControl
+
+    config = Namespace(hot_tune={"mode": "runtime", "directory": str(tmp_path), "rollout": {}})
+    configure_hot_tune(config)
+    api = HotTuneControl.func_or_class.__mro__[1](config._hot_tune, [], None, None)
+    auth = f"Bearer {load_or_create_token(tmp_path, 'runtime')}"
+    with pytest.raises(HTTPException) as error:
+        await api.plan("actor", {"target": "megatron.parallel_topology"}, auth, None)
+    assert error.value.status_code == 409 and error.value.detail["code"] == "RUNTIME_GUARANTEE_UNAVAILABLE"
+    for request in (api.profile, api.capture, lambda body, auth: api.register_operator("actor", body, auth)):
+        with pytest.raises(HTTPException) as error:
+            request({}, auth)
+        assert error.value.status_code == 409 and error.value.detail["code"] == "RUNTIME_GUARANTEE_UNAVAILABLE"
+
+
+@pytest.mark.asyncio
 async def test_mode_only_resizes_dispatch_within_startup_limit(tmp_path):
     from relax.engine.rollout.dispatch import RolloutDispatchGate
     from relax.hot_tune.rollout.session import RolloutUpdateSession

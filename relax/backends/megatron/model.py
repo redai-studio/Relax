@@ -46,6 +46,7 @@ from relax.backends.megatron.telemetry import observe_step, span
 from relax.engine.sft.runtime import is_rm_mode, resident_sft_param_overlap_enabled, should_bypass_main_output_layer
 from relax.hot_tune.megatron.optimizer import optimizer_init_context, training_model_provider
 from relax.hot_tune.megatron.parallel.state import init_timings
+from relax.hot_tune.operators import hybrid_trials_enabled
 from relax.hot_tune.trial import SFTTrialRejected
 from relax.models.common.lora import finalize_lora_models
 from relax.models.common.mtp_metrics import mtp_metric_scales
@@ -344,7 +345,7 @@ def _bypass_output_layer(
                 temperature=temperature,
                 accumulate=output_layer.gradient_accumulation_fusion,
             )
-        if not supported(output_layer, input_, weight, enabled=getattr(get_args(), "_sft_live_linear_ce", None)):
+        if not supported(output_layer, input_, weight):
             return None
         loss, _ = linear_cross_entropy(
             input_,
@@ -692,7 +693,7 @@ def _build_model_for_training(args: Namespace, role: str) -> tuple[list[DDP], bo
     runtime_artifacts = role == "actor" and bool(
         update_settings.get("trusted_artifact_inbox") or update_settings.get("megatron_fusions")
     )
-    skip_nonfinite = configure_nonfinite_guard(args, enabled=runtime_artifacts)
+    skip_nonfinite = configure_nonfinite_guard(args, enabled=runtime_artifacts or hybrid_trials_enabled(args, role))
 
     timings = init_timings(args)
     started = time.monotonic()

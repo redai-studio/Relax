@@ -37,11 +37,7 @@ def _validate_chunked_offload(config: object) -> None:
         )
 
 
-def configure_nonfinite_guard(args: object, *, enabled: bool = False) -> bool:
-    """Select step-level handling before DDP constructs its gradient
-    buckets."""
-    if not (enabled or skip_nonfinite_enabled()) or getattr(args, "only_load_weight", False):
-        return False
+def validate_nonfinite_guard(args: object) -> None:
     if not getattr(args, "bf16", False) or getattr(args, "fp16", False):
         raise ValueError("Nonfinite step skipping currently requires BF16 (no dynamic loss scaler)")
     _validate_chunked_offload(args)
@@ -55,6 +51,14 @@ def configure_nonfinite_guard(args: object, *, enabled: bool = False) -> bool:
     ):
         if getattr(args, name, False):
             raise ValueError(f"Nonfinite step skipping has not validated {name}")
+
+
+def configure_nonfinite_guard(args: object, *, enabled: bool = False) -> bool:
+    """Select step-level handling before DDP constructs its gradient
+    buckets."""
+    if not (enabled or skip_nonfinite_enabled()) or getattr(args, "only_load_weight", False):
+        return False
+    validate_nonfinite_guard(args)
     # A per-bucket exception can strand other ranks in collectives. Let gradient
     # communication finish, then make one shared decision before any update.
     args.check_for_nan_in_loss_and_grad = False

@@ -46,11 +46,10 @@ class MegatronControl(ArtifactControl):
             raise HTTPException(422, str(exc)) from exc
         identifier = uuid.uuid4().hex
         request = dict(body, id=identifier, **spec)
-        with (directory / "lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with self.job_state.locked():
             state = self.job_state.read()
-            if not state or state.get("closed") or state.get("switching"):
-                raise HTTPException(409, "Training update session is closed")
+            if not state or state.get("closed") or state.get("switching") or state.get("maintenance"):
+                raise HTTPException(409, "Training update session is unavailable")
             pending = read_json(directory / "pending.json")
             if pending and self.profile_status(pending["id"])["phase"] in ("queued", "running"):
                 raise HTTPException(409, "A profile request is already in flight")
@@ -94,8 +93,7 @@ class MegatronControl(ArtifactControl):
     def cancel_profile(self, identifier: str) -> dict[str, Any]:
         if not self.profile_directory.is_dir():
             raise HTTPException(404, "Runtime profiling is disabled for this job")
-        with (self.profile_directory / "lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with self.job_state.locked():
             receipt = self.profile_status(identifier)
             if receipt["phase"] in ("queued", "running"):
                 publish_json(self.profile_directory / "pending.json", {"id": identifier, "cancel": True})

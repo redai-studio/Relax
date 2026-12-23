@@ -1,18 +1,16 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-import fcntl
 import math
 import time
 import uuid
 from argparse import Namespace
 from collections.abc import Callable
-from contextlib import nullcontext
 from pathlib import Path
 from threading import Event
 from typing import Any
 
 from relax.distributed.ray.actor_group import TrainGroupCleanupError
-from relax.hot_tune.megatron.state import topology_source
+from relax.hot_tune.megatron.state import prepare_profile_restart, topology_source
 from relax.hot_tune.state import JobUpdateState, publish_json, read_json, request_file
 
 
@@ -157,18 +155,11 @@ class SFTTopologySwitch:
                 self._refused(request, state, step, exc)
                 return args
             revision = state["active_revision"]
-            profiles = self.directory / "profiles"
-            with (profiles / "lock").open("a") if profiles.is_dir() else nullcontext() as guard:
-                if profiles.is_dir():
-                    fcntl.flock(guard, fcntl.LOCK_EX)
-                    if profile := read_json(profiles / "pending.json"):
-                        record = read_json(request_file(profiles, profile["id"], "receipt"))
-                        if not record or record["phase"] in ("queued", "running"):
-                            self._write(dict(receipt, phase="refused", error="A profile is in flight"))
-                            return args
-                    (profiles / "pending.json").unlink(missing_ok=True)
-                self._write(dict(receipt, phase="switching"))
-                self.job_state.begin_switch(state)
+            if not prepare_profile_restart(self.directory):
+                self._write(dict(receipt, phase="refused", error="A profile is in flight"))
+                return args
+            self._write(dict(receipt, phase="switching"))
+            self.job_state.begin_switch(state)
 
         started = time.monotonic()
         submitted_ns = request["submitted_ns"]

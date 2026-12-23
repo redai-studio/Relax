@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.distributed as dist
+from fastapi import HTTPException
 
 from relax.hot_tune.control import ArtifactControl
 from relax.hot_tune.grpo import create_session
@@ -81,6 +82,109 @@ def test_operator_updates_grpo_profiles_only_actor_at_training_boundary(job, mon
     report = result["steps"][0]["ranks"][0]["value"]["report"]
     output = launch_options(policy.args, 1, {})[0]["runtime_env"]["_nsight"]["o"]
     assert report == output.replace("%p", str(os.getpid())) + ".1.nsys-rep"
+
+    lifecycle = RoleLifecycle()
+    lifecycle.training = root
+    lifecycle.begin("actor", "stop", None, 0)
+    lifecycle.finish("actor", "stopped")
+    with pytest.raises(HTTPException) as error:
+        control.schedule_profile({"profiler": "nsys", "num_steps": 1})
+    assert error.value.status_code == 409
+    lifecycle.begin("actor", "start", None, 1)
+    restarted = Policy("actor", policy.model[0], root, group=dist.group.WORLD, diagnostics=True)
+    lifecycle.finish("actor", "running")
+    restarted.step(1, torch.ones(1, 1))
+    assert control.profile_status(request["id"]) == result
+    assert ranges == ["open", "close"]
+
+
+def test_operator_updates_exclude_profiles_during_actor_maintenance(job):
+    root = job / "operators" / "actor"
+    (root / "artifacts").mkdir(parents=True)
+    Policy("actor", torch.nn.Identity(), root, diagnostics=True)
+    control = MegatronControl(root, mode="benchmark")
+    lifecycle = RoleLifecycle()
+    lifecycle.training = root
+    body = {"profiler": "nsys", "num_steps": 1}
+    lifecycle.reserve("actor", "stop", plan=True)
+    control.schedule_profile(body)
+    with pytest.raises(RuntimeError, match="profile"):
+        lifecycle.reserve("actor", "stop")
+
+
+@pytest.fixture
+def hybrid_policy(job):
+    from megatron.core.optimizer.optimizer import ChainedOptimizer
+
+    root = job / "operators" / "actor"
+    (root / "artifacts").mkdir(parents=True)
+    policy = Policy("actor", torch.nn.Identity(), root)
+    vars(policy.args).update(
+        bf16=True,
+        context_parallel_size=1,
+        use_routing_replay=False,
+        reset_optimizer_states=False,
+        overlap_param_gather=False,
+        enable_mtp_training=False,
+        custom_megatron_before_train_step_hook_path=None,
+    )
+    policy.optimizer = ChainedOptimizer([])
+    return policy
+
+
+@pytest.mark.parametrize("fp8", [None, "hybrid"])
+def test_operator_updates_select_guard_before_ddp(hybrid_policy, monkeypatch, fp8):
+    from relax.backends.megatron import model
+
+    args = hybrid_policy.args
+    vars(args).update(moe_use_upcycling=False, load="checkpoint", check_for_nan_in_loss_and_grad=True, fp8=fp8)
+    monkeypatch.delenv("RELAX_SKIP_NONFINITE_GRAD", raising=False)
+
+    def stop_before_build(args, role):
+        raise RuntimeError("reached model construction")
+
+    monkeypatch.setattr(model, "get_model_provider_func", stop_before_build)
+    with pytest.raises(RuntimeError, match="reached model construction"):
+        model.setup_model_and_optimizer(args)
+    assert args.check_for_nan_in_loss_and_grad is (fp8 is not None)
+
+
+@pytest.mark.asyncio
+async def test_operator_updates_admit_guarded_trials_after_actor_replacement(job, hybrid_policy):
+    from relax.hot_tune.api import HotTuneControl
+    from relax.hot_tune.control import load_or_create_token
+    from relax.utils.training.nonfinite_grad import install_nonfinite_guard
+
+    policy = hybrid_policy
+    settings = policy.args._hot_tune
+    root = settings.actor_directory
+    api = HotTuneControl.func_or_class.__mro__[1](settings, [], None, None)
+    auth = f"Bearer {load_or_create_token(job, settings.mode)}"
+    lifecycle = RoleLifecycle()
+    lifecycle.training = root
+    lifecycle.begin("actor", "stop", None, 0)
+    lifecycle.finish("actor", "stopped")
+    lifecycle.begin("actor", "start", None, 1)
+    create_session(policy, dist.group.WORLD)
+    sites = (await api.snapshot("actor", auth))["targets"]
+    assert not {"megatron.fusions", "megatron.optimizer"}.intersection(sites)
+    policy.model[0].ddp_config = SimpleNamespace(check_for_nan_in_grad=False)
+    install_nonfinite_guard(policy.optimizer, policy.model, process_group=dist.group.WORLD)
+    session = create_session(policy, dist.group.WORLD)
+    lifecycle.finish("actor", "running")
+    sites = (await api.snapshot("actor", auth))["targets"]
+    source = b"def step(original, optimizer, args, kwargs): return original(optimizer, *args, **kwargs)"
+    digest = hashlib.sha256(source).hexdigest()
+    (root / "artifacts" / f"{digest}.py").write_bytes(source)
+    target = "megatron.optimizer"
+    artifact = api.register_operator("actor", dict(call_site=target, abi=sites[target]["abi"], sha256=digest), auth)
+    body = dict(target=target, candidate={"artifact_id": artifact["id"]}, expected_revision=2)
+    plan = await api.plan("actor", body, auth, None)
+    session.before_step(1)
+    assert (await api.status("actor", plan["id"], auth))["phase"] == "planned"
+    trial = dict(steps=2, loss_bounds=[0, 1], grad_norm_bounds=[0, 1], measure_only=True, artifact_sha256=digest)
+    update = await api.apply("actor", dict(plan_id=plan["id"], expected_revision=2, trial=trial), auth, None)
+    assert (await api.status("actor", update["id"], auth))["phase"] == "queued"
 
 
 @pytest.mark.parametrize("colocate", [False, True], ids=["hybrid", "colocate"])

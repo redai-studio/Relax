@@ -50,13 +50,9 @@ class HotTuneControl:
             self.updates["actor"] = SFTControl(sft, mode=mode, inbox=Path(metadata["directory"]) if metadata else None)
         elif settings.actor_directory:
             root = settings.actor_directory
-            if (sites := read_json(root / "call-sites.json")) is not None:
-                control = MegatronControl(
-                    root,
-                    mode=mode,
-                    inbox=root / "artifacts",
-                    trial_validator=validate_trial if "megatron.optimizer" in sites else None,
-                )
+            if (root / "call-sites.json").is_file():
+                # The replacement Actor decides which current targets require a trial.
+                control = MegatronControl(root, mode=mode, inbox=root / "artifacts", trial_validator=validate_trial)
                 self.updates["actor"] = control
                 self.updates["actor_fwd"] = control
 
@@ -110,6 +106,7 @@ class HotTuneControl:
 
     def _training(self, authorization: str | None) -> MegatronControl:
         self.auth.authorize(authorization)
+        require_benchmark(self.auth.mode)
         return self._control("actor")
 
     @app.post("/roles/actor/profiles", status_code=202)
@@ -139,6 +136,7 @@ class HotTuneControl:
     @app.post("/roles/{role}/operators/artifacts")
     def register_operator(self, role: str, body: dict, authorization: str | None = Header(None)) -> dict:
         self.auth.authorize(authorization)
+        require_benchmark(self.auth.mode)
         return self._control(role).register_artifact(body)
 
     @app.post("/roles/{role}/updates/plan", status_code=202)
@@ -150,7 +148,10 @@ class HotTuneControl:
         idempotency_key: str | None = Header(None),
     ) -> dict:
         self.auth.authorize(authorization)
-        if body.get("target") == "role.lifecycle" or (role in self.roles and body.get("target") == TOPOLOGY_TARGET):
+        target = body.get("target")
+        if target == TOPOLOGY_TARGET:
+            require_benchmark(self.auth.mode)
+        if target == "role.lifecycle" or (role in self.roles and target == TOPOLOGY_TARGET):
             return await self._lifecycle(role, "plan", body, idempotency_key)
         response = self._control(role).plan(body, idempotency_key)
         if role == "rollout":

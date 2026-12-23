@@ -3442,24 +3442,14 @@ class MegatronTrainRayActor(TrainRayActor):
             state_name = getattr(self.args, "_genrm_rollout_state_name", None)
             judge_epoch = None
             judge_state = None
-            judge_recipients = set()
             if state_name is not None and not actor_fwd_only:
                 from relax.distributed.ray.judge_weight_state import get_judge_weight_state
                 from relax.engine.lora_versions.training import run_on_training_rank_zero
 
                 def begin_judge_publication() -> int:
-                    nonlocal judge_state, judge_recipients
+                    nonlocal judge_state
                     judge_state = get_judge_weight_state(state_name)
-                    timeout = self.args.rollout_http_timeout
-                    epoch = ray.get(judge_state.begin_update.remote(), timeout=timeout)
-                    engines, *_ = ray.get(
-                        self.rollout_manager.get_rollout_engines_and_lock.remote(),
-                        timeout=timeout,
-                    )
-                    if not engines or any(engine is None for engine in engines):
-                        raise RuntimeError("Rollout Judge requires a complete policy engine set")
-                    judge_recipients = {engine._actor_id.hex() for engine in engines}
-                    return epoch
+                    return ray.get(judge_state.begin_update.remote(), timeout=self.args.rollout_http_timeout)
 
                 judge_epoch = run_on_training_rank_zero(begin_judge_publication, phase="Rollout Judge pause")
             if not rollout_only:
@@ -3502,6 +3492,14 @@ class MegatronTrainRayActor(TrainRayActor):
 
                 def finish_judge_publication() -> None:
                     timeout = self.args.rollout_http_timeout
+                    # A topology change or its rollback can replace the policy engines during sync.
+                    engines, *_ = ray.get(
+                        self.rollout_manager.get_rollout_engines_and_lock.remote(),
+                        timeout=timeout,
+                    )
+                    if not engines or any(engine is None for engine in engines):
+                        raise RuntimeError("Rollout Judge requires a complete policy engine set")
+                    judge_recipients = {engine._actor_id.hex() for engine in engines}
                     if synced_actor_ids:
                         ray.get(
                             self.rollout_manager.register_recovered_engines.remote(synced_actor_ids), timeout=timeout

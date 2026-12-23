@@ -12,7 +12,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
-from .megatron.state import TOPOLOGY_TARGET
+from .megatron.state import TOPOLOGY_TARGET, prepare_profile_restart
 from .state import JobUpdateState, publish_json, read_json, request_file
 
 
@@ -191,6 +191,8 @@ class RoleLifecycle:
                     replay_settings(session.directory)
                 if owner != "rollout" and state.get("active_update"):
                     raise RuntimeError("Roll back the active operator before stopping its role")
+                if owner == "actor" and not prepare_profile_restart(session.directory, plan=plan):
+                    raise RuntimeError("A profile is in flight")
             if action == "stop" and not plan:
                 for session in sessions.values():
                     publish_json(session.path, dict(session.read(), maintenance=role))

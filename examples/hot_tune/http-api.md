@@ -171,9 +171,11 @@ curl -fsS -H "$AUTH" -H 'Content-Type: application/json' \
 | `megatron.fusions`   | `{"bias_swiglu_fusion":true}` | 仅 Hybrid 训练试验。一次启用一个原生选项，另可选择 `apply_rope_fusion` 或 `bias_dropout_fusion`                  |
 | `megatron.optimizer` | `{"artifact_id":"<id>"}`      | 仅 Hybrid 训练试验。使用快照公布的 ABI，工件定义 `step(original, optimizer, args, kwargs)`                       |
 
-符合条件的 Hybrid GRPO 作业选择 `actor` 后可使用融合和优化器试验。要求常驻 BF16、CP1、Megatron ChainedOptimizer、每轮一次可重放的优化器更新，关闭路由回放、参数收集重叠和 MTP。先采集至少三个可比训练步，提交时沿用 SFT 的 `trial`，按实际 GRPO 基线设置损失与梯度范围。优化器候选需附带工件摘要。回退恢复实现，已更新的参数继续保留。
+符合条件的 Hybrid GRPO 作业选择 `actor` 后可使用融合和优化器试验。要求常驻 BF16、CP1、Megatron ChainedOptimizer、每轮一次可重放的优化器更新，关闭路由回放、参数收集重叠和 MTP。训练端会在构建 DDP 前启用跨 rank 的非有限梯度检查。只有优化器已安装这项保护时，快照才会列出这两个试验目标。切换布局后请重新查询快照。先采集至少三个可比训练步，提交时沿用 SFT 的 `trial`，按实际 GRPO 基线设置损失与梯度范围。优化器候选需附带工件摘要。回退恢复实现，已更新的参数继续保留。
 
 如需诊断，选择 `actor` 并在 `hot_tune` 下设置 `diagnostics: true`。在 `$R/profiles` 提交例如 `{"profiler":"torch","num_steps":1,"ranks":[0]}`，在 `$R/captures` 提交例如 `{"step":8,"ranks":[0],"max_microbatches":1}`，指定尚未开始的训练步。使用 `GET $R/profiles/<id>` 或 `GET $R/captures/<id>` 查询，使用 `GET $R/captures/<id>/ranks/0` 获取输入。采集可能包含训练数据，仅限可信环境。
+
+性能分析正在排队或执行时，不能停止 Actor 或切换其并行布局。请等采集结束或取消生效后再操作。Actor 维护期间不接受新的性能分析请求。重启后可继续查询之前的回执。
 
 ## 如何解读回执
 
@@ -216,12 +218,12 @@ Rollout 并发更新按实际副本数量计算。切换 TP 时使用[全异步]
 
 启用性能分析需配置 `sft_updates.runtime_profiling`。可用 `straggler` 定位落后的训练进程。若启动时没有启用 PyTorch profiler，也可选 `torch` 记录算子耗时。输入采集需配置 `sft_updates.capture_model_inputs`，并使用静态上下文并行和流水线并行度 1。
 
-| `/actor/sft` 下的可选接口                                       | 用途                                                                                                               |
-| --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| `GET /artifacts/{id}`                                           | 查看工件注册信息。                                                                                                 |
+| `/actor/sft` 下的可选接口                                       | 用途                                                                                                                |
+| --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `GET /artifacts/{id}`                                           | 查看工件注册信息。                                                                                                  |
 | `POST /profiles`、`GET /profiles/{id}`、`DELETE /profiles/{id}` | 安排、查询或取消性能分析。必填 `num_steps`，可选 `start_step`。单项用 `profiler`，同一步分 rank 采集用 `profiles`。 |
-| `POST /captures`、`GET /captures/{id}`                          | 安排和查询某个未来训练步（`step`）的输入采集，可用 `ranks`、`max_microbatches` 限定范围。                          |
-| `GET /captures/{id}/ranks/{rank}`                               | 指定 rank 完成采集后下载张量文件。若文件含训练数据，请限制访问权限。                                               |
+| `POST /captures`、`GET /captures/{id}`                          | 安排和查询某个未来训练步（`step`）的输入采集，可用 `ranks`、`max_microbatches` 限定范围。                           |
+| `GET /captures/{id}/ranks/{rank}`                               | 指定 rank 完成采集后下载张量文件。若文件含训练数据，请限制访问权限。                                                |
 
 ### 同布局 SFT 从初态复验
 
