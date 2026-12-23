@@ -63,6 +63,11 @@ def _load_actor():
             module = sys.modules.get(name)
             if isinstance(module, MagicMock) or name.startswith("relax."):
                 del sys.modules[name]
+                # "from package import child" can still find the old module on a preloaded package.
+                parent_name, _, child = name.rpartition(".")
+                parent = saved_mods.get(parent_name)
+                if parent is not None and vars(parent).get(child) is module:
+                    delattr(parent, child)
 
 
 actor = _load_actor()
