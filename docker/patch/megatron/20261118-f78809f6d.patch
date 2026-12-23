@@ -13529,7 +13529,7 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/dsa.py b/m
 +            hi = min(num_pools, math.ceil((row_start + end) / (128 * pool_size)) * 128)
 +        use_dosa = allow_dosa and 2048 <= hi - lo <= 8192
 +        if use_dosa:
-+            from relax.models.glm53.ops.dosa import kpool_scores
++            from relax.models.glm53.ops.dosa_indexer import kpool_scores
 
 -        if varlen_starts is not None:
              valid = dsa_masking.build_valid_mask_from_starts_ends(
