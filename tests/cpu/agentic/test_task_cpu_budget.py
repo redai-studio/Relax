@@ -108,7 +108,7 @@ async def test_runtime_acquires_once_before_starting_group(outcome):
     requested = asyncio.Event()
     allow_grant = asyncio.Event()
 
-    async def acquire(group_id, costs):
+    async def acquire(group_id, costs, *, mode):
         requested.set()
         await allow_grant.wait()
         return "secondary"
@@ -118,7 +118,7 @@ async def test_runtime_acquires_once_before_starting_group(outcome):
         binding.group_streams[group_id].first_request_barrier.set_result(True)
 
     acquire_group = AsyncMock(side_effect=acquire)
-    release = AsyncMock()
+    release = AsyncMock(return_value=False)
     launch = AsyncMock(side_effect=start)
     coordinator = SimpleNamespace(
         acquire_task_cpus=SimpleNamespace(remote=acquire_group), release_task_cpus=SimpleNamespace(remote=release)
@@ -258,7 +258,7 @@ async def test_eval_withdraws_when_train_cannot_report_missing_receipt(failures)
 
     waiting = asyncio.Event()
 
-    async def acquire(group_id, costs):
+    async def acquire(group_id, costs, *, mode):
         waiting.set()
         await asyncio.Event().wait()
 
@@ -267,7 +267,7 @@ async def test_eval_withdraws_when_train_cannot_report_missing_receipt(failures)
             raise ActorUnavailableError("connection reset", None)
 
     notify = AsyncMock(side_effect=report)
-    release = AsyncMock()
+    release = AsyncMock(return_value=False)
     coordinator = SimpleNamespace(
         acquire_task_cpus=SimpleNamespace(remote=acquire),
         release_task_cpus=SimpleNamespace(remote=release),
@@ -319,11 +319,12 @@ def cleanup_pair():
         acquire_task_cpus=SimpleNamespace(remote=owner.acquire_task_cpus),
         release_task_cpus=SimpleNamespace(remote=owner.release_task_cpus),
         mark_task_cpus_unconfirmed=SimpleNamespace(remote=owner.mark_task_cpus_unconfirmed),
+        mark_task_cpus_leased=SimpleNamespace(remote=owner.mark_task_cpus_leased),
+        confirm_task_cpu_withdrawal=SimpleNamespace(remote=owner.confirm_task_cpu_withdrawal),
     )
     failure = TaskCpuCleanupFailures()
-    args = _runtime_args(4)
 
-    def create(mode, sid, concurrency=1, *, shared=True):
+    def create(mode, sid, concurrency=1, *, shared=True, **overrides):
         handle = SimpleNamespace(
             release_group=SimpleNamespace(remote=AsyncMock(return_value=())),
             forget_resource_receipt=SimpleNamespace(remote=AsyncMock()),
@@ -331,6 +332,7 @@ def cleanup_pair():
             retire_first_request_metrics=SimpleNamespace(remote=AsyncMock()),
         )
         shard = _SessionShardBinding("shard", handle)
+        args = _runtime_args(4, **overrides)
         runtime = RuntimeDomain(
             args, mode, [shard], concurrency, coordinator, task_cpu_failure=failure if shared else None
         )
@@ -340,6 +342,123 @@ def cleanup_pair():
         return runtime, stream
 
     return owner, create
+
+
+@pytest.mark.asyncio
+async def test_prelaunch_blocks_serial_eval_only_until_lease(cleanup_pair):
+    from relax.agentic.pipeline import GroupInput
+    from relax.agentic.pipeline.prepare import PrepareDomain
+    from relax.utils.types import Sample
+    from tests.cpu.agentic.test_eager_session_generation import eventually
+
+    owner, create = cleanup_pair
+    owner._task_cpu_budget = TaskCpuBudget(8, {"a": 4, "b": 4})
+    train, stream = create(
+        "train",
+        "unused",
+        concurrency=2,
+        agentic_prelaunch=True,
+        agentic_runtime_groups=None,
+        rollout_global_dataset=False,
+    )
+    evaluation, _ = create("eval", "unused")
+    handle = stream.shard.handle
+    handle.start_group = SimpleNamespace(remote=AsyncMock())
+    handle.lease_group = SimpleNamespace(remote=AsyncMock())
+    handle.wait_for_state_change = SimpleNamespace(remote=lambda revision: asyncio.Event().wait())
+    prepare = PrepareDomain("train", None, train)
+    prepare.open_step(prelaunch_next_step=True)
+    async with asyncio.timeout(4):
+        try:
+            for gid in ("b", "c"):
+                prepare._start_prepare(GroupInput(gid, [Sample(prompt="p", metadata={"task_cpus": 2})]))
+            await eventually(lambda: prepare.ready_group_count == 2)
+            prepare.collect()
+            prepare.close_step()
+            # Even after all other work finishes neither pool has room.
+            with pytest.raises(RuntimeError, match="prelaunch"):
+                await asyncio.wait_for(evaluation._acquire_task_cpus("eval", {"e": 4}, None), 1)
+            assert await evaluation._acquire_task_cpus("small", {"s": 2}, None) in {"a", "b"}
+            await owner.release_task_cpus(("s",))
+
+            # A leased group can make progress. Eval must wait for its actual receipt.
+            leased = prepare.take_ready(1)[0][0]
+            await train.lease_group(leased, 1)
+            waiting = asyncio.create_task(evaluation._acquire_task_cpus("retry", {"r": 4}, None))
+            await eventually(lambda: "retry" in owner._task_cpu_budget.waiting or waiting.done())
+            assert not waiting.done()
+            await train._release_task_cpus(leased, tuple(leased.task_cpu_sessions))
+            assert await waiting in {"a", "b"}
+            await owner.release_task_cpus(("r",))
+        finally:
+            for group in stream.shard.group_streams.values():
+                await train._release_task_cpus(group, tuple(group.task_cpu_sessions))
+            handle.drop_group = SimpleNamespace(remote=AsyncMock(return_value=()))
+            await train.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delayed", [False, True])
+async def test_task_cpu_withdrawal_retires_ids_after_acquire_settles(cleanup_pair, delayed):
+    from tests.cpu.agentic.test_eager_session_generation import eventually
+
+    owner, create = cleanup_pair
+    train, _ = create("train", "unused")
+    coordinator = train._admission_coordinator
+    withdrawn = asyncio.Event()
+    rejected = asyncio.Event()
+    started = asyncio.Event()
+
+    async def acquire(*args, **kwargs):
+        started.set()
+        if delayed:
+            await withdrawn.wait()
+        try:
+            return await owner.acquire_task_cpus(*args, **kwargs)
+        except RuntimeError as error:
+            if "cancelled" in str(error):
+                rejected.set()
+            raise
+
+    async def release(*args, **kwargs):
+        result = await owner.release_task_cpus(*args, **kwargs)
+        withdrawn.set()
+        return result
+
+    coordinator.acquire_task_cpus.remote = acquire
+    coordinator.release_task_cpus.remote = release
+    async with asyncio.timeout(3):
+        if not delayed:
+            await owner.acquire_task_cpus("running", {"busy": 4})
+        decision = asyncio.get_running_loop().create_future()
+        request = asyncio.create_task(train._acquire_task_cpus("g", {"x": 1, "y": 1}, decision))
+        await started.wait()
+        if not delayed:
+            await eventually(lambda: "g" in owner._task_cpu_budget.waiting)
+        decision.set_result(False)
+        assert await request is None
+        assert not owner._task_cpu_budget.closed
+        assert rejected.is_set()
+        await owner.release_task_cpus(("busy",))
+        assert await owner.acquire_task_cpus("g", {"fresh": 4}) == "default"
+
+
+@pytest.mark.asyncio
+async def test_task_cpu_transport_error_does_not_allow_delayed_grant(cleanup_pair):
+    from ray.exceptions import ActorUnavailableError
+
+    owner, create = cleanup_pair
+    train, _ = create("train", "unused")
+    train._admission_coordinator.acquire_task_cpus.remote = AsyncMock(
+        side_effect=ActorUnavailableError("connection reset", None)
+    )
+    with pytest.raises(ActorUnavailableError):
+        await train._acquire_task_cpus("g", {"old": 4}, None)
+    async with asyncio.timeout(2):
+        with pytest.raises(RuntimeError, match="cancelled"):
+            await owner.acquire_task_cpus("g", {"old": 4})
+        assert not owner._task_cpu_budget.closed
+        assert await owner.acquire_task_cpus("g", {"fresh": 4}) == "default"
 
 
 @pytest.mark.asyncio
@@ -418,7 +537,7 @@ async def test_stalled_withdrawal_blocks_admission_until_shutdown_replay(cleanup
     granted = asyncio.Event()
     withdrawing = asyncio.Event()
 
-    async def lost_reply(group, costs):
+    async def lost_reply(group, costs, *, mode):
         await owner.acquire_task_cpus(group, costs)
         granted.set()
         await asyncio.Event().wait()
@@ -595,7 +714,7 @@ async def test_paused_group_retries_cpu_receipt_without_another_revision(cleanup
                 await asyncio.Event().wait()
             if persistent and attempts <= 3:
                 raise ActorUnavailableError("connection reset", None)
-        await owner.release_task_cpus(session_ids, **kwargs)
+        return await owner.release_task_cpus(session_ids, **kwargs)
 
     shard.handle.wait_for_state_change = SimpleNamespace(remote=observe)
     train._admission_coordinator.release_task_cpus.remote = release
@@ -708,7 +827,7 @@ async def test_eval_cpu_waiter_on_separate_loop_observes_train_failure(cleanup_p
     loop = asyncio.get_running_loop()
     waiting = asyncio.Event()
 
-    async def acquire(*args):
+    async def acquire(*args, **kwargs):
         # The failure waiter is already scheduled. Notify training on
         # the next loop turn, once the wait is registered.
         asyncio.get_running_loop().call_soon(loop.call_soon_threadsafe, waiting.set)
@@ -719,7 +838,7 @@ async def test_eval_cpu_waiter_on_separate_loop_observes_train_failure(cleanup_p
             await evaluation._acquire_task_cpus("eval", {"e": 1}, None)
 
     evaluation._admission_coordinator.acquire_task_cpus.remote = acquire
-    evaluation._admission_coordinator.release_task_cpus.remote = AsyncMock()
+    evaluation._admission_coordinator.release_task_cpus.remote = AsyncMock(return_value=False)
     pending = asyncio.create_task(asyncio.to_thread(asyncio.run, admit(), debug=False))
     await asyncio.wait_for(waiting.wait(), 2)
     train._task_cpu_failures.record(stream)

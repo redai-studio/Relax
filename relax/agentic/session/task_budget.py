@@ -33,18 +33,20 @@ class TaskCpuBudget:
         self.reserved: dict[str, int] = {}
         self.waiting: dict[str, dict[str, int]] = {}
         self.closed: set[str] = set()
+        self.prelaunched: set[str] = set()
         self.unconfirmed: set[str] = set()
 
     @property
     def used(self) -> int:
         return sum(self.pool_used.values())
 
-    def reserve(self, group_id: str, costs: dict[str, int]) -> dict[str, Any]:
+    def reserve(self, group_id: str, costs: dict[str, int], *, mode: str = "train") -> dict[str, Any]:
         if not self.capacity:
             return self.snapshot() | {"granted": True}
         if not costs or any(type(cpu) is not int or cpu <= 0 for cpu in costs.values()):
             raise ValueError("Each task must request a positive integer CPU count")
-        if sum(costs.values()) > max(self.pools.values()):
+        required = sum(costs.values())
+        if required > max(self.pools.values()):
             raise ValueError("The whole group's CPU request exceeds every task CPU pool")
         if self.closed.intersection(costs):
             return self.snapshot() | {"granted": False, "cancelled": True}
@@ -61,9 +63,21 @@ class TaskCpuBudget:
         pool = max(available, key=available.get)
         # Other reservations may belong to paused training groups that
         # cannot finish until this evaluation returns.
-        if self.unconfirmed and sum(costs.values()) > available[pool]:
+        if self.unconfirmed and required > available[pool]:
             self.waiting.pop(group_id, None)
             raise RuntimeError(f"Unconfirmed task CPU releases prevent admission of {group_id}")
+        if mode == "eval" and self.prelaunched and required > available[pool]:
+            # Serial Eval holds the rollout entry lock. Unleased training
+            # groups cannot start generating until that lock is released.
+            potential = self.pools.copy()
+            for sid in self.prelaunched:
+                potential[self.session_pools[sid]] -= self.reserved[sid]
+            if required > max(potential.values()):
+                del self.waiting[group_id]
+                raise RuntimeError(
+                    f"Eval group {group_id} needs {required} CPUs in one pool, but prelaunched "
+                    f"training groups leave at most {potential}. Reduce prelaunch concurrency or increase pool capacity."
+                )
         # A paused training group may not release its CPUs until evaluation
         # finishes. Preserve arrival order among groups that actually fit.
         first_fit = next(
@@ -73,8 +87,10 @@ class TaskCpuBudget:
         if granted:
             del self.waiting[group_id]
             self.reserved.update(costs)
+            if mode == "prelaunch":
+                self.prelaunched.update(costs)
             self.session_pools.update(dict.fromkeys(costs, pool))
-            self.pool_used[pool] += sum(costs.values())
+            self.pool_used[pool] += required
             self.peak = max(self.peak, self.used)
         return self.snapshot() | {"granted": granted, "pool": pool if granted else None}
 
@@ -84,8 +100,9 @@ class TaskCpuBudget:
     def release(self, session_id: str, *, cancelled: bool = False) -> dict[str, Any]:
         # Only a cancelled submit can race a delayed acquire RPC. Do not
         # retain the identities of completed sessions for the entire run.
-        if cancelled:
+        if cancelled and session_id not in self.reserved:
             self.closed.add(session_id)
+        self.prelaunched.discard(session_id)
         self.unconfirmed.discard(session_id)
         cpus = self.reserved.pop(session_id, 0)
         if pool := self.session_pools.pop(session_id, None):

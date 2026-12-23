@@ -1294,6 +1294,9 @@ class RuntimeDomain:
                     raise ValueError("AGENT_REQUIRE_RESOURCE_RELEASE must be 0 or 1")
                 release_intent = value
         self._budget_task_cpus = bool(AgenticConfig.from_args(args).task_cpu_budget)
+        self._task_cpu_mode = (
+            "prelaunch" if rollout_mode == "train" and getattr(args, "agentic_prelaunch", False) else rollout_mode
+        )
         self._require_resource_release = release_intent == "1" or self._budget_task_cpus
         self.rollout_mode = rollout_mode
         self._startup_metrics_scope = f"{rollout_mode}:{uuid.uuid4().hex}"
@@ -1344,7 +1347,7 @@ class RuntimeDomain:
         # cleanup error must wake the other side even if the coordinator
         # cannot be reached, including between training steps.
         self._task_cpu_failures = task_cpu_failure or TaskCpuCleanupFailures()
-        self._pending_cpu_withdrawals: set[tuple[str, ...]] = set()
+        self._pending_cpu_withdrawals: dict[tuple[str, ...], asyncio.Future[str]] = {}
 
     def set_progress_callback(self, callback: Callable[[], None]) -> None:
         """Connect actor-local changes to the resident control loop."""
@@ -1714,7 +1717,9 @@ class RuntimeDomain:
         if launch_decision is not None and launch_decision.done() and not launch_decision.result():
             return None
         self._raise_capacity_cleanup_error()
-        acquire = asyncio.ensure_future(self._admission_coordinator.acquire_task_cpus.remote(group_id, costs))
+        acquire = asyncio.ensure_future(
+            self._admission_coordinator.acquire_task_cpus.remote(group_id, costs, mode=self._task_cpu_mode)
+        )
         granted = False
         try:
             while not acquire.done() and (observer is None or not observer.done()):
@@ -1745,28 +1750,39 @@ class RuntimeDomain:
         finally:
             if not granted:
                 # No process started. Retire even a grant whose reply was lost.
-                if acquire.done() and not acquire.cancelled():
-                    acquire.exception()  # A cleanup failure may have raced the RPC error.
-                else:
-                    acquire.cancel()
                 await finish_before_cancellation(
-                    self._withdraw_task_cpus(tuple(costs)),
+                    self._withdraw_task_cpus(tuple(costs), acquire),
                     f"cancel-task-cpus:{group_id}",
                 )
 
-    async def _withdraw_task_cpus(self, session_ids: tuple[str, ...]) -> None:
-        # Bound the RPC inside the cancellation shield. Until the coordinator
-        # acknowledges withdrawal, a delayed acquire may still hold a grant.
+    async def _withdraw_task_cpus(self, session_ids: tuple[str, ...], acquire: asyncio.Future[str]) -> None:
+        # Cancelling a local ObjectRef waiter cannot prove a delayed RPC
+        # will never run. Withdraw first, then join the single acquire RPC
+        # before retiring its cancellation record.
         try:
             async with asyncio.timeout(_CLEANUP_GRACE_S):
-                await self._admission_coordinator.release_task_cpus.remote(session_ids, cancelled=True)
+                pending = await self._admission_coordinator.release_task_cpus.remote(session_ids, cancelled=True)
+                if pending:
+                    await asyncio.wait([acquire])
+                    # A transport error can precede execution on the actor.
+                    # In that case only the actor can retire the guard.
+                    if not acquire.cancelled():
+                        error = acquire.exception()
+                        if not isinstance(error, ray.exceptions.RayError) or isinstance(
+                            error, ray.exceptions.RayTaskError
+                        ):
+                            await self._admission_coordinator.confirm_task_cpu_withdrawal.remote(session_ids)
         except Exception as error:
-            self._pending_cpu_withdrawals.add(session_ids)
+            self._pending_cpu_withdrawals[session_ids] = acquire
             self._task_cpu_failures.record(session_ids)
             self._state_changed.set()
             self._progress_callback()
             raise RuntimeGroupError("Task CPU cleanup failed to confirm admission withdrawal") from error
-        self._pending_cpu_withdrawals.discard(session_ids)
+        if not acquire.done():
+            acquire.cancel()
+        elif not acquire.cancelled():
+            acquire.exception()
+        self._pending_cpu_withdrawals.pop(session_ids, None)
         self._task_cpu_failures.resolve(session_ids)
 
     async def _release_task_cpus(self, stream: RuntimeGroupStream, receipt: tuple[str, ...]) -> None:
@@ -1843,6 +1859,8 @@ class RuntimeDomain:
                 if stream.preparation_task is not None and stream.preparation_task.done():
                     stream.preparation_task.result()
             await stream.shard.handle.lease_group.remote(stream.group_id, rollout_id)
+            if stream.task_cpu_sessions and self._task_cpu_mode == "prelaunch":
+                await self._admission_coordinator.mark_task_cpus_leased.remote(tuple(stream.task_cpu_sessions))
             stream.runtime_admitted = True
             self._progress_callback()
         except BaseException:
@@ -2374,7 +2392,8 @@ class RuntimeDomain:
             # Cancelled prepare tasks have no shard receipt to replay. Retry
             # their idempotent withdrawals concurrently within one grace period.
             outcomes = await asyncio.gather(
-                *(self._withdraw_task_cpus(ids) for ids in self._pending_cpu_withdrawals), return_exceptions=True
+                *(self._withdraw_task_cpus(ids, rpc) for ids, rpc in self._pending_cpu_withdrawals.items()),
+                return_exceptions=True,
             )
             for outcome in outcomes:
                 if isinstance(outcome, BaseException):

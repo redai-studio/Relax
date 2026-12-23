@@ -115,12 +115,15 @@ class AdmissionCoordinator:
         self._client = httpx.AsyncClient(timeout=httpx.Timeout(_METRICS_TIMEOUT_S), trust_env=False)
         self._poll_task: asyncio.Task[None] | None = None
 
-    async def acquire_task_cpus(self, group_id: str, costs: dict[str, int]) -> str:
+    async def acquire_task_cpus(self, group_id: str, costs: dict[str, int], *, mode: str = "train") -> str:
         """One wait per Group, woken by ledger changes."""
         while True:
             changed = self._task_cpu_changed
-            status = self._task_cpu_budget.reserve(group_id, costs)
+            status = self._task_cpu_budget.reserve(group_id, costs, mode=mode)
             if status.get("cancelled"):
+                # A single acquire RPC owns these unique Session IDs. Even
+                # if its reply is lost, it can no longer claim a reservation.
+                self._task_cpu_budget.closed.difference_update(costs)
                 raise RuntimeError(f"Task CPU admission cancelled for {group_id}")
             if status["granted"]:
                 pool = status["pool"]
@@ -128,10 +131,18 @@ class AdmissionCoordinator:
                 return pool
             await changed.wait()
 
-    async def release_task_cpus(self, session_ids: tuple[str, ...], *, cancelled: bool = False) -> None:
+    async def mark_task_cpus_leased(self, session_ids: tuple[str, ...]) -> None:
+        self._task_cpu_budget.prelaunched.difference_update(session_ids)
+
+    async def release_task_cpus(self, session_ids: tuple[str, ...], *, cancelled: bool = False) -> bool:
+        """Return whether withdrawal still needs the outstanding acquire to settle."""
         for session_id in session_ids:
             self._task_cpu_budget.release(session_id, cancelled=cancelled)
         self._notify_task_cpu_change()
+        return cancelled and not self._task_cpu_budget.closed.isdisjoint(session_ids)
+
+    async def confirm_task_cpu_withdrawal(self, session_ids: tuple[str, ...]) -> None:
+        self._task_cpu_budget.closed.difference_update(session_ids)
 
     async def mark_task_cpus_unconfirmed(self, session_ids: tuple[str, ...]) -> None:
         self._task_cpu_budget.mark_unconfirmed(session_ids)
