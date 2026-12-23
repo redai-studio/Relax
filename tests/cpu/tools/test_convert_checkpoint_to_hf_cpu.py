@@ -989,7 +989,7 @@ def test_cpu_export_streams_frozen_payloads_without_materializing(
         def __enter__(self) -> "TrackedSource":
             return self
 
-        def __exit__(self, *args: Any) -> Any:
+        def __exit__(self, *args: object) -> Any:
             return self.handle.__exit__(*args)
 
         def __getattr__(self, name: str) -> Any:
@@ -1029,7 +1029,7 @@ def test_cpu_export_streams_frozen_payloads_without_materializing(
             self.handle.__enter__()
             return self
 
-        def __exit__(self, *args: Any) -> Any:
+        def __exit__(self, *args: object) -> Any:
             return self.handle.__exit__(*args)
 
         def get_tensor(self, name: str) -> torch.Tensor:

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 from contextlib import AbstractContextManager, nullcontext
+from types import TracebackType
 from typing import Any, Callable, TypeVar
 
 
@@ -45,7 +46,12 @@ class _Span:
     def __enter__(self) -> _Span:
         return self
 
-    def __exit__(self, exc_type: Any, error: Any, traceback: Any) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        error: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
         pass
 
     def freeze_end(self, end_time: int | None = None) -> int:
