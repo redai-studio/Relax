@@ -422,31 +422,32 @@ class _FusedEagle3Loss(torch.autograd.Function):
             target_argmax = target_argmax.reshape(-1).contiguous()
 
         block_v, num_warps = _select_block_v(vocab_size)
-        fwd_kernel[(n_rows,)](
-            draft_logits,
-            target,
-            target_argmax if has_target_argmax else dummy_argmax,
-            valid_idx if indexed else dummy_idx,
-            row_loss,
-            row_aux,
-            row_alpha,
-            row_select,
-            row_tv_sign,
-            row_correct,
-            lse_draft,
-            lse_target,
-            vocab_size,
-            draft_logits.stride(0),
-            stride_b,
-            stride_s,
-            target_seq,
-            target_is_3d=indexed,
-            target_is_logprobs=target_is_logprobs,
-            has_target_argmax=has_target_argmax,
-            LOSS_TYPE=loss_code,
-            BLOCK_V=block_v,
-            num_warps=num_warps,
-        )
+        with torch.cuda.device(device):
+            fwd_kernel[(n_rows,)](
+                draft_logits,
+                target,
+                target_argmax if has_target_argmax else dummy_argmax,
+                valid_idx if indexed else dummy_idx,
+                row_loss,
+                row_aux,
+                row_alpha,
+                row_select,
+                row_tv_sign,
+                row_correct,
+                lse_draft,
+                lse_target,
+                vocab_size,
+                draft_logits.stride(0),
+                stride_b,
+                stride_s,
+                target_seq,
+                target_is_3d=indexed,
+                target_is_logprobs=target_is_logprobs,
+                has_target_argmax=has_target_argmax,
+                LOSS_TYPE=loss_code,
+                BLOCK_V=block_v,
+                num_warps=num_warps,
+            )
 
         count = torch.full((), float(n_rows), dtype=torch.float32, device=device)
         correct_sum = row_correct.sum()
@@ -525,33 +526,34 @@ class _FusedEagle3Loss(torch.autograd.Function):
             else torch.zeros((), dtype=torch.float32, device=device)
         )
         block_v, num_warps = _select_block_v(vocab_size)
-        bwd_kernel[(n_rows,)](
-            draft_logits,
-            target,
-            valid_idx,
-            lse_draft,
-            lse_target,
-            alpha_row,
-            row_select,
-            row_tv_sign,
-            loss_grad,
-            alpha_grad,
-            lam.contiguous(),
-            grad_in,
-            vocab_size,
-            draft_logits.stride(0),
-            grad_in.stride(0),
-            ctx.stride_b,
-            ctx.stride_s,
-            ctx.target_seq,
-            target_is_3d=ctx.target_is_3d,
-            target_is_logprobs=ctx.target_is_logprobs,
-            HAS_LOSS_GRAD=has_loss_grad,
-            WITH_ALPHA_GRAD=with_alpha_grad,
-            LOSS_TYPE=ctx.loss_code,
-            BLOCK_V=block_v,
-            num_warps=num_warps,
-        )
+        with torch.cuda.device(device):
+            bwd_kernel[(n_rows,)](
+                draft_logits,
+                target,
+                valid_idx,
+                lse_draft,
+                lse_target,
+                alpha_row,
+                row_select,
+                row_tv_sign,
+                loss_grad,
+                alpha_grad,
+                lam.contiguous(),
+                grad_in,
+                vocab_size,
+                draft_logits.stride(0),
+                grad_in.stride(0),
+                ctx.stride_b,
+                ctx.stride_s,
+                ctx.target_seq,
+                target_is_3d=ctx.target_is_3d,
+                target_is_logprobs=ctx.target_is_logprobs,
+                HAS_LOSS_GRAD=has_loss_grad,
+                WITH_ALPHA_GRAD=with_alpha_grad,
+                LOSS_TYPE=ctx.loss_code,
+                BLOCK_V=block_v,
+                num_warps=num_warps,
+            )
         return grad_in, None, None, None, None, None, None, None
 
 

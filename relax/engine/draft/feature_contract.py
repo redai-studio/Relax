@@ -18,15 +18,57 @@ from typing import Any
 
 FEATURE_SCHEMA_VERSION = 1
 SUPPORTED_FEATURE_DTYPES = ("float32", "float16")
+_PAYLOAD_SAMPLE_BYTES = 32
+_RAW_PAYLOAD_SAMPLE_BYTES = 4096
+
+
+def _hash_payload_samples(
+    digest: Any,
+    stream: Any,
+    file_size: int,
+    *,
+    payload_start: int,
+    tensor_name: str,
+    data_start: int,
+    data_end: int,
+) -> None:
+    absolute_start = payload_start + data_start
+    absolute_end = min(payload_start + data_end, file_size)
+    length = absolute_end - absolute_start
+    if length <= 0:
+        return
+    digest.update(b"\0tensor\0")
+    digest.update(tensor_name.encode("utf-8"))
+    digest.update(b"\0offsets\0")
+    digest.update(f"{data_start}:{data_end}".encode("ascii"))
+    sample_length = min(_PAYLOAD_SAMPLE_BYTES, length)
+    positions = {0}
+    if length > sample_length:
+        positions.add((length - sample_length) // 2)
+        positions.add(length - sample_length)
+    for position in sorted(positions):
+        stream.seek(absolute_start + position)
+        digest.update(stream.read(sample_length))
+
+
+def _hash_raw_samples(digest: Any, stream: Any, file_size: int) -> None:
+    sample_length = min(_RAW_PAYLOAD_SAMPLE_BYTES, file_size)
+    if sample_length <= 0:
+        return
+    positions = {0, max(0, (file_size - sample_length) // 2), max(0, file_size - sample_length)}
+    for position in sorted(positions):
+        stream.seek(position)
+        digest.update(stream.read(sample_length))
 
 
 def hash_target_checkpoint(checkpoint_dir: str | Path) -> str:
-    """Hash a target checkpoint identity cheaply.
+    """Hash a target checkpoint identity.
 
-    The digest covers ``config.json`` and each weight shard's safetensors
-    header (dtype/shape/offset metadata) plus file size. It intentionally does
-    not read tensor payloads so hashing a 10TB checkpoint stays fast while any
-    re-shard or config change still changes the identity.
+    The digest covers ``config.json``, each weight shard's safetensors header
+    (dtype/shape/offset metadata), file size, and sampled payload bytes from
+    every tensor (first/middle/last windows). Sampling keeps hashing a huge
+    checkpoint cheap while distinguishing same-shape fine-tuned or RL
+    checkpoints whose headers are identical.
     """
 
     root = Path(checkpoint_dir)
@@ -42,15 +84,53 @@ def hash_target_checkpoint(checkpoint_dir: str | Path) -> str:
     digest.update(b"config.json\0")
     digest.update(config_path.read_bytes())
     for path in weight_files:
+        file_size = path.stat().st_size
         digest.update(b"\0file\0")
         digest.update(path.name.encode("utf-8"))
         digest.update(b"\0size\0")
-        digest.update(str(path.stat().st_size).encode("ascii"))
+        digest.update(str(file_size).encode("ascii"))
         if path.suffix == ".safetensors":
             with path.open("rb") as stream:
-                header_length = int.from_bytes(stream.read(8), "little")
-                if 0 < header_length <= 100 * 1024 * 1024:
-                    digest.update(stream.read(header_length))
+                header_length_bytes = stream.read(8)
+                header_length = int.from_bytes(header_length_bytes, "little") if len(header_length_bytes) == 8 else 0
+                if 0 < header_length <= 100 * 1024 * 1024 and 8 + header_length <= file_size:
+                    header_bytes = stream.read(header_length)
+                    digest.update(header_bytes)
+                    try:
+                        header = json.loads(header_bytes.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        header = None
+                    if isinstance(header, dict):
+                        payload_start = 8 + header_length
+                        for name in sorted(header):
+                            info = header[name]
+                            if not isinstance(info, dict):
+                                continue
+                            offsets = info.get("data_offsets")
+                            if not isinstance(offsets, list) or len(offsets) != 2:
+                                continue
+                            try:
+                                data_start, data_end = int(offsets[0]), int(offsets[1])
+                            except (TypeError, ValueError):
+                                continue
+                            if data_start < 0 or data_end < data_start:
+                                continue
+                            _hash_payload_samples(
+                                digest,
+                                stream,
+                                file_size,
+                                payload_start=payload_start,
+                                tensor_name=name,
+                                data_start=data_start,
+                                data_end=data_end,
+                            )
+                    else:
+                        _hash_raw_samples(digest, stream, file_size)
+                else:
+                    _hash_raw_samples(digest, stream, file_size)
+        else:
+            with path.open("rb") as stream:
+                _hash_raw_samples(digest, stream, file_size)
     return digest.hexdigest()
 
 
@@ -77,6 +157,8 @@ class FeatureContract:
             raise ValueError(f"target_layer_ids must be unique, got {layer_ids!r}")
         if any(layer_id < 0 for layer_id in layer_ids):
             raise ValueError(f"target_layer_ids must be non-negative, got {layer_ids!r}")
+        if any(second <= first for first, second in zip(layer_ids, layer_ids[1:], strict=False)):
+            raise ValueError(f"target_layer_ids must be strictly increasing, got {layer_ids!r}")
         if self.num_aux_hidden_states != len(layer_ids):
             raise ValueError(
                 f"num_aux_hidden_states={self.num_aux_hidden_states} does not match "
@@ -88,6 +170,8 @@ class FeatureContract:
             raise ValueError(
                 f"Unsupported feature dtype={self.dtype!r}; expected one of {list(SUPPORTED_FEATURE_DTYPES)}"
             )
+        if not isinstance(self.teacher_hidden_normed, bool):
+            raise ValueError(f"teacher_hidden_normed must be a bool, got {self.teacher_hidden_normed!r}")
         if not self.teacher_hidden_normed:
             raise NotImplementedError(
                 "Feature fixtures must store LM-head-ready teacher hidden states (teacher_hidden_normed=true)"
@@ -116,6 +200,7 @@ class FeatureContract:
             "target_hidden_size",
             "num_aux_hidden_states",
             "dtype",
+            "teacher_hidden_normed",
         )
         missing = [key for key in required if key not in data]
         if missing:
@@ -126,7 +211,7 @@ class FeatureContract:
             target_hidden_size=int(data["target_hidden_size"]),
             num_aux_hidden_states=int(data["num_aux_hidden_states"]),
             dtype=str(data["dtype"]),
-            teacher_hidden_normed=bool(data.get("teacher_hidden_normed", True)),
+            teacher_hidden_normed=data["teacher_hidden_normed"],
             tokenizer_name=data.get("tokenizer_name"),
             sglang_version=data.get("sglang_version"),
         )

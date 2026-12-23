@@ -79,6 +79,10 @@ def test_eagle3_config_from_target_checkpoint_and_roundtrip(tmp_path):
     exported = config.to_dict()
     assert exported["architectures"] == ["LlamaForCausalLMEagle3"]
     assert exported["target_layer_ids"] == [1, 3, 4]
+    assert exported["eagle_config"] == {
+        "use_aux_hidden_state": True,
+        "eagle_aux_hidden_state_layer_ids": [1, 3, 4],
+    }
     assert Eagle3DraftConfig.from_dict(exported) == config
 
     explicit = Eagle3DraftConfig.from_target_checkpoint(tmp_path / "target", target_layer_ids=(1, 2, 3))
@@ -88,6 +92,13 @@ def test_eagle3_config_from_target_checkpoint_and_roundtrip(tmp_path):
     _write_target_config(nested, {"text_config": target_config, "pad_token_id": 7})
     nested_config = Eagle3DraftConfig.from_target_checkpoint(nested)
     assert nested_config.pad_token_id == 7
+
+    rope_nested = tmp_path / "rope-nested"
+    rope_config = dict(target_config)
+    rope_config.pop("rope_theta")
+    rope_config["rope_parameters"] = {"rope_type": "default", "rope_theta": 500000.0}
+    _write_target_config(rope_nested, rope_config)
+    assert Eagle3DraftConfig.from_target_checkpoint(rope_nested).rope_theta == 500000.0
 
     with pytest.raises(FileNotFoundError):
         Eagle3DraftConfig.from_target_checkpoint(tmp_path / "missing")
@@ -111,6 +122,20 @@ def test_eagle3_config_rejects_unsupported_variants():
         Eagle3DraftConfig.from_dict({**base, "num_hidden_layers": 2})
     with pytest.raises(ValueError, match="num_aux_hidden_states"):
         Eagle3DraftConfig.from_dict({**base, "num_aux_hidden_states": 2})
+    with pytest.raises(ValueError, match="intermediate capture layers"):
+        Eagle3DraftConfig.from_dict({**base, "target_layer_ids": [1, 3, 7], "target_num_hidden_layers": 8})
+    with pytest.raises(ValueError, match="strictly increasing"):
+        Eagle3DraftConfig.from_dict({**base, "target_layer_ids": [5, 3, 1]})
+    with pytest.raises(NotImplementedError, match="auxiliary feature width"):
+        Eagle3DraftConfig.from_dict(
+            {
+                **base,
+                "hidden_size": _HIDDEN,
+                "target_hidden_size": _HIDDEN,
+                "target_layer_ids": [1],
+                "num_aux_hidden_states": 1,
+            }
+        )
 
 
 def test_left_shift_sequences_shifts_and_zero_fills_tail():
@@ -377,6 +402,69 @@ def test_eagle3_ttt_handles_left_padded_attention_mask_without_nan():
     assert all(torch.isfinite(ploss) for ploss in output["plosses"])
     output["loss"].backward()
     assert torch.isfinite(draft.fc.weight.grad).all()
+
+
+def test_eagle3_attention_zeroes_fully_masked_queries():
+    torch.manual_seed(4)
+    model = Eagle3DraftModel(_tiny_config())
+    attn = model.midlayer.self_attn
+    seq_len = 4
+    hidden = torch.randn(1, seq_len, 2 * _HIDDEN)
+    position_ids = torch.arange(seq_len).unsqueeze(0)
+    additive = torch.zeros(seq_len, seq_len)
+    additive[torch.triu(torch.ones(seq_len, seq_len), diagonal=1).bool()] = torch.finfo(torch.float32).min
+    additive[0, :] = torch.finfo(torch.float32).min
+    out, _, _ = attn(hidden, position_ids, additive[None, None])
+    torch.testing.assert_close(out[:, 0], torch.zeros_like(out[:, 0]), atol=0, rtol=0)
+
+
+def test_eagle3_ttt_left_padding_matches_unpadded_real_tokens():
+    torch.manual_seed(9)
+    base = Eagle3DraftModel(_tiny_config())
+    unpadded = Eagle3TTTModel(
+        copy.deepcopy(base),
+        ttt_length=3,
+        ploss_weights=(1.0, 0.8, 0.64),
+        loss_type="forward_kl",
+        target_cache="lazy",
+    )
+    padded = Eagle3TTTModel(
+        copy.deepcopy(base),
+        ttt_length=3,
+        ploss_weights=(1.0, 0.8, 0.64),
+        loss_type="forward_kl",
+        target_cache="lazy",
+    )
+    real_len = 6
+    pad = 2
+    input_ids = torch.randint(1, _VOCAB, (1, real_len))
+    aux = torch.randn(1, real_len, _HIDDEN * _AUX_LAYERS)
+    teacher = torch.randn(1, real_len, _HIDDEN)
+    loss_mask = torch.tensor([[0.0, 0.0, 1.0, 1.0, 1.0, 1.0]])
+    target_head = torch.randn(_VOCAB, _HIDDEN)
+    unpadded_inputs = (input_ids, aux, teacher, loss_mask, target_head, torch.ones(1, real_len, dtype=torch.bool))
+    padded_inputs = (
+        torch.cat([torch.zeros(1, pad, dtype=torch.long), input_ids], dim=1),
+        torch.cat([torch.zeros(1, pad, _HIDDEN * _AUX_LAYERS), aux], dim=1),
+        torch.cat([torch.zeros(1, pad, _HIDDEN), teacher], dim=1),
+        torch.cat([torch.zeros(1, pad), loss_mask], dim=1),
+        target_head,
+        torch.cat([torch.zeros(1, pad, dtype=torch.bool), torch.ones(1, real_len, dtype=torch.bool)], dim=1),
+    )
+    out_unpadded = unpadded(*unpadded_inputs)
+    out_unpadded["loss"].backward()
+    out_padded = padded(*padded_inputs)
+    out_padded["loss"].backward()
+    torch.testing.assert_close(out_padded["loss"], out_unpadded["loss"], atol=1e-4, rtol=1e-4)
+    for padded_loss, unpadded_loss in zip(out_padded["plosses"], out_unpadded["plosses"], strict=True):
+        torch.testing.assert_close(padded_loss, unpadded_loss, atol=1e-4, rtol=1e-4)
+    for key in ("acc", "counts", "alpha"):
+        torch.testing.assert_close(out_padded[key], out_unpadded[key], atol=1e-5, rtol=1e-5)
+    unpadded_params = dict(unpadded.named_parameters())
+    for name, parameter in padded.named_parameters():
+        expected = unpadded_params[name].grad
+        assert parameter.grad is not None and expected is not None, name
+        torch.testing.assert_close(parameter.grad, expected, atol=2e-4, rtol=2e-4)
 
 
 def test_eagle3_ttt_zero_mask_is_connected_zero_and_invalid_inputs_fail():

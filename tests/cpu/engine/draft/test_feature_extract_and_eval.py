@@ -9,12 +9,13 @@ from tokenizers import Tokenizer, decoders, models, pre_tokenizers
 from transformers import AutoTokenizer, LlamaConfig, LlamaForCausalLM, PreTrainedTokenizerFast
 
 from relax.engine.draft.dataset import DebugFeatureDataset
-from relax.engine.draft.evaluate import evaluate_eagle3_draft, propose_eagle3_tokens
+from relax.engine.draft.evaluate import _accept_draft_round, evaluate_eagle3_draft, propose_eagle3_tokens
 from relax.engine.draft.export import load_draft_asset
 from relax.engine.draft.feature_contract import hash_target_checkpoint
 from relax.engine.draft.feature_extract import (
     extract_eagle3_features,
     load_jsonl_samples,
+    load_target_model,
     resolve_target_aux_layers,
 )
 from relax.engine.draft.target_weights import load_target_lm_head
@@ -71,6 +72,8 @@ def _write_tiny_target(directory):
         pad_token_id=0,
     )
     model = LlamaForCausalLM(config)
+    with torch.no_grad():
+        model.model.norm.weight.copy_(torch.linspace(0.5, 1.5, _HIDDEN))
     model.save_pretrained(directory, safe_serialization=True)
     return model
 
@@ -119,6 +122,24 @@ def test_extract_eagle3_features_writes_valid_fixture_and_loads_target_lm_head(t
     assert sample["loss_mask"].tolist() == [0.0] * len(prompt_ids) + [1.0] * len(response_ids)
     assert sample["aux_hidden_states"].shape == (len(prompt_ids) + len(response_ids), _HIDDEN * len(_LAYER_IDS))
     assert sample["teacher_hidden_states"].shape == (len(prompt_ids) + len(response_ids), _HIDDEN)
+
+    with torch.no_grad():
+        target_outputs = model(
+            input_ids=torch.tensor([sample["input_ids"].tolist()], dtype=torch.long),
+            output_hidden_states=True,
+            use_cache=False,
+            return_dict=True,
+        )
+    np.testing.assert_allclose(
+        sample["teacher_hidden_states"],
+        target_outputs.hidden_states[-1][0].numpy(),
+        atol=1e-5,
+        rtol=1e-5,
+    )
+    projected_teacher = torch.nn.functional.linear(
+        torch.from_numpy(sample["teacher_hidden_states"]), model.lm_head.weight.detach().float()
+    )
+    torch.testing.assert_close(projected_teacher, target_outputs.logits[0], atol=1e-4, rtol=1e-4)
 
     head = load_target_lm_head(target_dir)
     assert head.shape == (_VOCAB, _HIDDEN)
@@ -288,3 +309,77 @@ def test_train_and_evaluate_entrypoints_run_on_extracted_features(tmp_path):
     assert direct_metrics.samples == 1
     assert direct_metrics.drafted_tokens > 0
     assert direct_metrics.completion_tokens <= 2
+
+
+def test_load_target_model_only_falls_back_on_dtype_keyword_error(tmp_path, monkeypatch):
+    import transformers
+
+    class _FakeTokenizer:
+        name_or_path = "fake"
+
+    class _FakeModel(torch.nn.Module):
+        def __init__(self, parameter):
+            super().__init__()
+            self.parameter = torch.nn.Parameter(parameter, requires_grad=True)
+
+    monkeypatch.setattr(
+        transformers.AutoTokenizer, "from_pretrained", staticmethod(lambda *args, **kwargs: _FakeTokenizer())
+    )
+    calls = []
+
+    def fake_from_pretrained(*args, **kwargs):
+        calls.append(dict(kwargs))
+        if "dtype" in kwargs:
+            raise TypeError("from_pretrained() got an unexpected keyword argument 'dtype'")
+        return _FakeModel(torch.zeros(1))
+
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", staticmethod(fake_from_pretrained))
+    model, tokenizer = load_target_model(tmp_path, device="cpu", torch_dtype=torch.float16)
+    assert isinstance(tokenizer, _FakeTokenizer)
+    assert not model.parameter.requires_grad
+    assert calls[0]["dtype"] is torch.float16
+    assert calls[1]["torch_dtype"] is torch.float16
+
+    calls.clear()
+
+    def unrelated_error(*args, **kwargs):
+        calls.append(dict(kwargs))
+        raise TypeError("unrelated initialization failure")
+
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", staticmethod(unrelated_error))
+    with pytest.raises(TypeError, match="unrelated initialization failure"):
+        load_target_model(tmp_path, device="cpu", torch_dtype=torch.float16)
+    assert len(calls) == 1
+
+
+def test_accept_draft_round_stops_at_eos_without_bonus_token():
+    eos = 2
+    new_tokens, accepted, finished = _accept_draft_round([eos, 5], [eos, 7], eos_token_id=eos, budget=4)
+    assert new_tokens == [eos]
+    assert accepted == 1
+    assert finished is True
+
+    new_tokens, accepted, finished = _accept_draft_round([5, eos, 6], [5, eos, 9], eos_token_id=eos, budget=4)
+    assert new_tokens == [5, eos]
+    assert accepted == 2
+    assert finished is True
+
+    new_tokens, accepted, finished = _accept_draft_round([5], [5, eos], eos_token_id=eos, budget=4)
+    assert new_tokens == [5, eos]
+    assert accepted == 1
+    assert finished is True
+
+    new_tokens, accepted, finished = _accept_draft_round([5], [5, 7], eos_token_id=eos, budget=4)
+    assert new_tokens == [5, 7]
+    assert accepted == 1
+    assert finished is False
+
+    new_tokens, accepted, finished = _accept_draft_round([5, 6], [7, 8], eos_token_id=eos, budget=4)
+    assert new_tokens == [7]
+    assert accepted == 0
+    assert finished is False
+
+    new_tokens, accepted, finished = _accept_draft_round([5], [5, 7], eos_token_id=eos, budget=1)
+    assert new_tokens == [5]
+    assert accepted == 1
+    assert finished is False

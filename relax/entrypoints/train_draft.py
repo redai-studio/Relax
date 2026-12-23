@@ -14,7 +14,7 @@ import argparse
 
 import torch
 
-from relax.engine.draft.arguments import add_draft_training_arguments, normalize_draft_training_args
+from relax.engine.draft.arguments import add_draft_training_arguments, normalize_draft_training_args, positive_int
 from relax.engine.draft.dataset import DebugFeatureDataset
 from relax.engine.draft.export import export_draft_asset
 from relax.engine.draft.feature_contract import FeatureContract, hash_target_checkpoint
@@ -30,13 +30,6 @@ from relax.utils.logging_utils import get_logger
 logger = get_logger(__name__)
 
 
-def _positive_int(value: str) -> int:
-    parsed = int(value)
-    if parsed <= 0:
-        raise argparse.ArgumentTypeError(f"expected a positive integer, got {value!r}")
-    return parsed
-
-
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Relax standalone EAGLE-3 draft training")
     add_draft_training_arguments(parser)
@@ -47,10 +40,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional draft config JSON; derived from --draft-target-checkpoint when omitted.",
     )
     parser.add_argument("--output-dir", type=str, required=True, help="Directory for the exported draft asset.")
-    parser.add_argument("--num-steps", type=_positive_int, default=1, help="Optimizer steps to run.")
-    parser.add_argument("--batch-size", type=_positive_int, default=1, help="Feature samples per optimizer step.")
+    parser.add_argument("--num-steps", type=positive_int, default=1, help="Optimizer steps to run.")
+    parser.add_argument("--batch-size", type=positive_int, default=1, help="Feature samples per optimizer step.")
     parser.add_argument("--learning-rate", type=float, default=1e-4, help="AdamW learning rate.")
-    parser.add_argument("--log-interval", type=_positive_int, default=1, help="Steps between metric logs.")
+    parser.add_argument("--log-interval", type=positive_int, default=1, help="Steps between metric logs.")
     parser.add_argument("--seed", type=int, default=42, help="Torch RNG seed.")
     parser.add_argument("--device", type=str, default="cpu", help="Torch device for local draft training.")
     return parser
@@ -103,6 +96,7 @@ def main(argv: list[str] | None = None) -> int:
         raise ValueError(f"target_lm_head shape {tuple(target_lm_head.shape)} != expected {expected_head_shape}")
 
     device = torch.device(args.device)
+    torch.manual_seed(args.seed)
     draft_model = Eagle3DraftModel(config)
     seed_result = seed_draft_model_from_target(
         draft_model,

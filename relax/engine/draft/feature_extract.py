@@ -69,22 +69,6 @@ def resolve_target_aux_layers(
     return config.target_layer_ids, config.target_hidden_size, config.vocab_size
 
 
-def resolve_final_norm(model: torch.nn.Module) -> torch.nn.Module:
-    """Locate the target's final norm module for teacher hidden states."""
-
-    for attribute_path in ("model.norm", "transformer.ln_f", "model.final_layernorm", "norm"):
-        module: Any = model
-        for attribute in attribute_path.split("."):
-            module = getattr(module, attribute, None)
-            if module is None:
-                break
-        if module is not None:
-            return module
-    raise ValueError(
-        "Cannot locate target final norm layer; expected model.norm, transformer.ln_f or model.final_layernorm"
-    )
-
-
 def load_target_model(
     target_checkpoint: str | Path,
     *,
@@ -101,7 +85,10 @@ def load_target_model(
             dtype=torch_dtype,
             trust_remote_code=False,
         )
-    except TypeError:
+    except TypeError as error:
+        # transformers < 4.56 accepts torch_dtype= instead of dtype=.
+        if "unexpected keyword argument 'dtype'" not in str(error):
+            raise
         model = AutoModelForCausalLM.from_pretrained(
             checkpoint,
             torch_dtype=torch_dtype,
@@ -198,7 +185,6 @@ def extract_eagle3_features(
         raise ValueError(f"Debug feature fixtures support float32/float16, got {contract_dtype!r}")
     layer_ids, hidden_size, _ = resolve_target_aux_layers(target_checkpoint, aux_layer_ids)
     model, tokenizer = load_target_model(target_checkpoint, device=device, torch_dtype=model_dtype)
-    final_norm = resolve_final_norm(model)
     samples_in = load_jsonl_samples(data_path)
     feature_dtype = np.dtype(contract_dtype)
     extracted: list[dict[str, Any]] = []
@@ -226,12 +212,13 @@ def extract_eagle3_features(
         hidden_states = outputs.hidden_states
         if hidden_states is None:
             raise RuntimeError("Target model did not return hidden states")
-        if max(layer_ids) + 1 >= len(hidden_states):
+        if max(layer_ids) + 1 >= len(hidden_states) - 1:
             raise ValueError(
-                f"target_layer_ids={layer_ids} exceed available hidden_states length {len(hidden_states)}"
+                f"target_layer_ids={layer_ids} exceed intermediate hidden states available in {len(hidden_states)} entries"
             )
         aux = torch.cat([hidden_states[layer_id + 1] for layer_id in layer_ids], dim=-1)[0]
-        teacher = final_norm(hidden_states[-1][0])
+        # HuggingFace CausalLM models return the final-normed LM-head input as hidden_states[-1].
+        teacher = hidden_states[-1][0]
         seq_len = len(input_ids)
         if aux.shape[0] != seq_len or teacher.shape[0] != seq_len:
             raise RuntimeError(

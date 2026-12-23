@@ -10,6 +10,7 @@ from pathlib import Path
 
 import torch
 
+from relax.engine.draft.arguments import positive_int
 from relax.engine.draft.evaluate import evaluate_eagle3_draft
 from relax.engine.draft.feature_extract import resolve_torch_dtype
 from relax.utils.logging_utils import get_logger
@@ -18,21 +19,14 @@ from relax.utils.logging_utils import get_logger
 logger = get_logger(__name__)
 
 
-def _positive_int(value: str) -> int:
-    parsed = int(value)
-    if parsed <= 0:
-        raise argparse.ArgumentTypeError(f"expected a positive integer, got {value!r}")
-    return parsed
-
-
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Evaluate EAGLE-3 draft acceptance against a target HF checkpoint")
     parser.add_argument("--target-checkpoint", type=str, required=True, help="Target HF checkpoint directory.")
     parser.add_argument("--draft-asset", type=str, required=True, help="Exported draft asset directory.")
     parser.add_argument("--data-path", type=str, required=True, help="JSONL prompts with prompt or text fields.")
-    parser.add_argument("--ttt-length", type=_positive_int, default=3, help="Draft proposal depth per round.")
-    parser.add_argument("--max-new-tokens", type=_positive_int, default=16, help="Generated tokens per prompt.")
-    parser.add_argument("--max-samples", type=_positive_int, default=None, help="Maximum prompts to evaluate.")
+    parser.add_argument("--ttt-length", type=positive_int, default=3, help="Draft proposal depth per round.")
+    parser.add_argument("--max-new-tokens", type=positive_int, default=16, help="Generated tokens per prompt.")
+    parser.add_argument("--max-samples", type=positive_int, default=None, help="Maximum prompts to evaluate.")
     parser.add_argument(
         "--model-dtype",
         choices=("float32", "float16", "bfloat16"),

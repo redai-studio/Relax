@@ -25,14 +25,14 @@ DEFAULT_STREAM_PARTITION = "eagle3_features"
 DEFAULT_PREFETCH_DEPTH = 1
 
 
-def _positive_int(value: str) -> int:
+def positive_int(value: str) -> int:
     parsed = int(value)
     if parsed <= 0:
         raise argparse.ArgumentTypeError(f"expected a positive integer, got {value!r}")
     return parsed
 
 
-def _nonnegative_int(value: str) -> int:
+def nonnegative_int(value: str) -> int:
     parsed = int(value)
     if parsed < 0:
         raise argparse.ArgumentTypeError(f"expected a non-negative integer, got {value!r}")
@@ -92,32 +92,32 @@ def add_draft_training_arguments(parser: argparse.ArgumentParser) -> argparse.Ar
     )
     parser.add_argument(
         "--eagle3-prefetch-depth",
-        type=_positive_int,
+        type=positive_int,
         default=DEFAULT_PREFETCH_DEPTH,
         help="Number of feature batches to prefetch from the online stream.",
     )
     parser.add_argument(
         "--eagle3-buffer-samples",
-        type=_positive_int,
+        type=positive_int,
         default=None,
         help="In-flight feature buffer size in samples; defaults to a budget derived from the buffer formula.",
     )
     parser.add_argument(
         "--eagle3-materialize-debug",
-        type=_nonnegative_int,
+        type=nonnegative_int,
         default=0,
         help="Additionally dump N samples as a local debug fixture while streaming online features.",
     )
     parser.add_argument(
         "--eagle3-aux-layer-ids",
         nargs="+",
-        type=_nonnegative_int,
+        type=nonnegative_int,
         default=None,
         help="Target layer ids captured for EAGLE-3. Defaults to [1, L//2-1, L-4] derived from the target config.",
     )
     parser.add_argument(
         "--eagle3-ttt-length",
-        type=_positive_int,
+        type=positive_int,
         default=DEFAULT_TTT_LENGTH,
         help="Number of recurrent TTT prediction depths.",
     )
@@ -148,7 +148,7 @@ def add_draft_training_arguments(parser: argparse.ArgumentParser) -> argparse.Ar
     )
     parser.add_argument(
         "--draft-vocab-size",
-        type=_positive_int,
+        type=positive_int,
         default=None,
         help="Draft vocabulary size; must currently equal the target vocabulary.",
     )

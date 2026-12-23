@@ -36,7 +36,12 @@ _SUPPORTED_FIXTURE_DTYPES = ("float32", "float16")
 _REQUIRED_SAMPLE_KEYS = ("input_ids", "loss_mask", "aux_hidden_states", "teacher_hidden_states")
 
 
-def _validate_sample(contract: FeatureContract, sample: dict[str, Any]) -> dict[str, np.ndarray]:
+def _validate_sample(
+    contract: FeatureContract,
+    sample: dict[str, Any],
+    *,
+    require_stored_dtype: bool = False,
+) -> dict[str, np.ndarray]:
     sample_id = sample.get("id")
     if not isinstance(sample_id, str) or not sample_id:
         raise ValueError(f"Feature sample id must be a non-empty string, got {sample_id!r}")
@@ -59,13 +64,28 @@ def _validate_sample(contract: FeatureContract, sample: dict[str, Any]) -> dict[
     else:
         attention_mask = np.ones(seq_len, dtype=np.uint8)
     feature_dtype = np.dtype(contract.dtype)
-    aux_hidden_states = np.asarray(sample["aux_hidden_states"], dtype=feature_dtype)
+    aux_raw = np.asarray(sample["aux_hidden_states"])
+    teacher_raw = np.asarray(sample["teacher_hidden_states"])
+    if require_stored_dtype:
+        if aux_raw.dtype != feature_dtype:
+            raise ValueError(
+                f"Feature sample {sample_id!r} aux_hidden_states dtype {aux_raw.dtype} != contract dtype {feature_dtype}"
+            )
+        if teacher_raw.dtype != feature_dtype:
+            raise ValueError(
+                f"Feature sample {sample_id!r} teacher_hidden_states dtype {teacher_raw.dtype} "
+                f"!= contract dtype {feature_dtype}"
+            )
+        aux_hidden_states = aux_raw
+        teacher_hidden_states = teacher_raw
+    else:
+        aux_hidden_states = aux_raw.astype(feature_dtype, copy=False)
+        teacher_hidden_states = teacher_raw.astype(feature_dtype, copy=False)
     expected_aux_shape = (seq_len, contract.target_hidden_size * contract.num_aux_hidden_states)
     if aux_hidden_states.shape != expected_aux_shape:
         raise ValueError(
             f"Feature sample {sample_id!r} aux_hidden_states shape {aux_hidden_states.shape} != {expected_aux_shape}"
         )
-    teacher_hidden_states = np.asarray(sample["teacher_hidden_states"], dtype=feature_dtype)
     expected_teacher_shape = (seq_len, contract.target_hidden_size)
     if teacher_hidden_states.shape != expected_teacher_shape:
         raise ValueError(
@@ -267,7 +287,7 @@ class DebugFeatureDataset:
             result["attention_mask"] = shard[attention_key].astype(bool)
         else:
             result["attention_mask"] = np.ones(entry["length"], dtype=bool)
-        validated = _validate_sample(self.contract, result)
+        validated = _validate_sample(self.contract, result, require_stored_dtype=True)
         if validated["input_ids"].shape[0] != entry["length"]:
             raise ValueError(
                 f"Feature sample {sample_id!r} length {validated['input_ids'].shape[0]} "

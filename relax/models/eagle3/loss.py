@@ -419,7 +419,6 @@ class Eagle3TTTModel(nn.Module):
         step_ids = left_shift_sequences(input_ids)
         teacher_padded = F.pad(left_shift_sequences(teacher_hidden), (0, 0, 0, self.ttt_length))
         hidden_states = self.draft_model.project_hidden_states(aux_hidden_states.to(compute_dtype))
-        position_ids = torch.arange(seq_len, dtype=torch.long, device=device).unsqueeze(0)
         additive_mask = _build_additive_attention_mask(
             attention_mask,
             seq_len,
@@ -427,6 +426,12 @@ class Eagle3TTTModel(nn.Module):
             hidden_states.dtype,
             device,
         )
+        valid_token_mask: torch.Tensor | None = None
+        if attention_mask is None:
+            position_ids = torch.arange(seq_len, dtype=torch.long, device=device).unsqueeze(0)
+        else:
+            valid_token_mask = attention_mask.to(device=device, dtype=torch.bool)
+            position_ids = (valid_token_mask.long().cumsum(dim=1) - 1).clamp_min(0)
         norm_weight, lm_head_weight, norm_eps = self.draft_model.get_lm_head_params()
 
         target_logits_padded: torch.Tensor | None = None
@@ -442,7 +447,16 @@ class Eagle3TTTModel(nn.Module):
                     target_argmax_padded = target_logits_padded.argmax(dim=-1)
                     target_logits_padded = None
 
-        step_mask = left_shift_sequences(left_shift_sequences(loss_mask))
+        if valid_token_mask is None:
+            step_mask = left_shift_sequences(left_shift_sequences(loss_mask))
+            valid_float: torch.Tensor | None = None
+            shifted_loss: torch.Tensor | None = None
+            shifted_valid: torch.Tensor | None = None
+        else:
+            valid_float = valid_token_mask.to(dtype=loss_mask.dtype)
+            shifted_loss = left_shift_sequences(left_shift_sequences(loss_mask))
+            shifted_valid = left_shift_sequences(left_shift_sequences(valid_float))
+            step_mask = shifted_loss * valid_float * shifted_valid
         cache_keys: torch.Tensor | None = None
         cache_values: torch.Tensor | None = None
         plosses: list[torch.Tensor] = []
@@ -497,7 +511,12 @@ class Eagle3TTTModel(nn.Module):
             hidden_states = self.draft_model.next_depth_hidden(hidden_out)
             if depth < self.ttt_length - 1:
                 step_ids = left_shift_sequences(step_ids)
-                step_mask = left_shift_sequences(step_mask)
+                if valid_token_mask is None:
+                    step_mask = left_shift_sequences(step_mask)
+                else:
+                    shifted_loss = left_shift_sequences(shifted_loss)
+                    shifted_valid = left_shift_sequences(shifted_valid)
+                    step_mask = shifted_loss * valid_float * shifted_valid
 
         weighted_loss = sum(weight * loss for weight, loss in zip(self.ploss_weights, plosses, strict=True))
         return {

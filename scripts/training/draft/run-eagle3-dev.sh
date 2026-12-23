@@ -14,6 +14,8 @@
 #     bash scripts/training/draft/run-eagle3-dev.sh
 #
 # Set PYTHON to an interpreter with torch/transformers/safetensors installed.
+# Set REUSE_FEATURES=1 to reuse an existing FEATURE_DIR fixture; otherwise a
+# pre-existing index.json is rejected rather than silently reused.
 
 set -ex
 set -o pipefail
@@ -37,6 +39,7 @@ MAX_SEQ_LENGTH="${MAX_SEQ_LENGTH:-256}"
 MODEL_DTYPE="${MODEL_DTYPE:-bfloat16}"
 CONTRACT_DTYPE="${CONTRACT_DTYPE:-float16}"
 FEATURE_DIR="${FEATURE_DIR:-${SAVE_DIR}/eagle3-features}"
+REUSE_FEATURES="${REUSE_FEATURES:-0}"
 DRAFT_DIR="${DRAFT_DIR:-${SAVE_DIR}/eagle3-draft}"
 METRICS_PATH="${METRICS_PATH:-${SAVE_DIR}/eagle3-metrics.json}"
 EXTRACT_AUX_ARGS=()
@@ -46,7 +49,7 @@ if [ "${TTT_LENGTH}" = 3 ]; then
 else
     PLOSS_WEIGHTS=(1.0)
     for ((i = 1; i < TTT_LENGTH; i++)); do
-        PLOSS_WEIGHTS+=("$(awk "BEGIN {print 0.8 ** ${i}}")")
+        PLOSS_WEIGHTS+=("$(awk "BEGIN {print 0.8 ^ ${i}}")")
     done
 fi
 if [ -n "${AUX_LAYER_IDS:-}" ]; then
@@ -56,7 +59,15 @@ if [ -n "${AUX_LAYER_IDS:-}" ]; then
     TRAIN_AUX_ARGS+=(--eagle3-aux-layer-ids ${AUX_LAYER_IDS})
 fi
 
-if [ ! -f "${FEATURE_DIR}/index.json" ]; then
+if [ -f "${FEATURE_DIR}/index.json" ]; then
+    if [ "${REUSE_FEATURES}" = "1" ]; then
+        echo "Reusing existing feature fixture at ${FEATURE_DIR}"
+    else
+        echo "Feature fixture already exists at ${FEATURE_DIR}; set REUSE_FEATURES=1 to reuse it," >&2
+        echo "or choose a new SAVE_DIR / remove the stale fixture before extracting again." >&2
+        exit 1
+    fi
+else
     CUDA_VISIBLE_DEVICES="${GPU_EXTRACT}" "${PYTHON}" -m relax.entrypoints.extract_eagle3_features \
         --target-checkpoint "${MODEL_DIR}" \
         --data-path "${DATA_DIR}/train.jsonl" \
@@ -66,8 +77,6 @@ if [ ! -f "${FEATURE_DIR}/index.json" ]; then
         --model-dtype "${MODEL_DTYPE}" \
         --device cuda \
         "${EXTRACT_AUX_ARGS[@]}"
-else
-    echo "Reusing existing feature fixture at ${FEATURE_DIR}"
 fi
 
 CUDA_VISIBLE_DEVICES="${GPU_TRAIN}" "${PYTHON}" -m relax.entrypoints.train_draft \

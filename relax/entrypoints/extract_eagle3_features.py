@@ -8,25 +8,12 @@ import argparse
 
 import torch
 
+from relax.engine.draft.arguments import nonnegative_int, positive_int
 from relax.engine.draft.feature_extract import extract_eagle3_features, resolve_torch_dtype
 from relax.utils.logging_utils import get_logger
 
 
 logger = get_logger(__name__)
-
-
-def _positive_int(value: str) -> int:
-    parsed = int(value)
-    if parsed <= 0:
-        raise argparse.ArgumentTypeError(f"expected a positive integer, got {value!r}")
-    return parsed
-
-
-def _nonnegative_int(value: str) -> int:
-    parsed = int(value)
-    if parsed < 0:
-        raise argparse.ArgumentTypeError(f"expected a non-negative integer, got {value!r}")
-    return parsed
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -37,12 +24,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--aux-layer-ids",
         nargs="+",
-        type=_nonnegative_int,
+        type=nonnegative_int,
         default=None,
         help="Target layer ids to capture; defaults to [1, L//2-1, L-4].",
     )
-    parser.add_argument("--max-seq-length", type=_positive_int, default=1024, help="Maximum sequence length.")
-    parser.add_argument("--max-samples", type=_positive_int, default=None, help="Maximum usable samples to extract.")
+    parser.add_argument("--max-seq-length", type=positive_int, default=1024, help="Maximum sequence length.")
+    parser.add_argument("--max-samples", type=positive_int, default=None, help="Maximum usable samples to extract.")
     parser.add_argument(
         "--contract-dtype",
         choices=("float32", "float16"),
@@ -59,7 +46,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--device", type=str, default=None, help="Torch device; defaults to cuda when available.")
     parser.add_argument(
         "--shard-max-samples",
-        type=_positive_int,
+        type=positive_int,
         default=64,
         help="Maximum samples per safetensors shard.",
     )

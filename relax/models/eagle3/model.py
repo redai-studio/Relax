@@ -142,6 +142,7 @@ class Eagle3Attention(nn.Module):
         base_values = cache_values[:, :, 0]
         scale = 1.0 / math.sqrt(self.head_dim)
         scores = torch.matmul(query_states, base_keys.transpose(2, 3)) * scale
+        row_has_valid: torch.Tensor | None = None
         if attention_mask is None:
             causal = torch.full(
                 (seq_len, seq_len),
@@ -151,13 +152,18 @@ class Eagle3Attention(nn.Module):
             ).triu(1)
             scores = scores + causal[None, None, :, :]
         else:
-            scores = scores + attention_mask.to(dtype=scores.dtype)
+            additive = attention_mask.to(dtype=scores.dtype)
+            scores = scores + additive
+            allowed = additive > (torch.finfo(additive.dtype).min / 2)
+            row_has_valid = allowed.any(dim=-1, keepdim=True)
         for depth in range(1, cache_depths):
             depth_keys = cache_keys[:, :, depth]
             extra_score = (query_states * depth_keys).sum(-1, keepdim=True) * scale
             scores = torch.cat((scores, extra_score), dim=-1)
 
         weights = torch.softmax(scores.float(), dim=-1).to(query_states.dtype)
+        if row_has_valid is not None:
+            weights = weights * row_has_valid.to(dtype=weights.dtype)
         attn_output = torch.matmul(weights[..., :seq_len], base_values)
         for depth in range(1, cache_depths):
             depth_weight = weights[..., seq_len + depth - 1]

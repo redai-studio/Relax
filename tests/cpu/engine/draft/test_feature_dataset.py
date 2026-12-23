@@ -11,7 +11,7 @@ from relax.engine.draft.dataset import (
     collate_debug_samples,
     save_debug_feature_dataset,
 )
-from relax.engine.draft.feature_contract import FeatureContract
+from relax.engine.draft.feature_contract import FeatureContract, hash_target_checkpoint
 
 
 _HIDDEN = 8
@@ -138,3 +138,50 @@ def test_collate_debug_samples_pads_variable_lengths():
         [True, True, True, False],
     ]
     np.testing.assert_array_equal(batch["input_ids"][0, 2:], [0, 0])
+
+
+def test_hash_target_checkpoint_distinguishes_same_header_payloads(tmp_path):
+    import torch
+    from safetensors.numpy import load_file, save_file
+    from safetensors.torch import save_file as save_torch_safetensors
+
+    def write_checkpoint(name, value):
+        directory = tmp_path / name
+        directory.mkdir()
+        (directory / "config.json").write_text('{"hidden_size": 4}', encoding="utf-8")
+        save_torch_safetensors(
+            {"model.embed_tokens.weight": torch.full((4, 4), value)},
+            str(directory / "model.safetensors"),
+        )
+        return directory
+
+    zeros_dir = write_checkpoint("zeros", 0.0)
+    ones_dir = write_checkpoint("ones", 1.0)
+    assert hash_target_checkpoint(zeros_dir) != hash_target_checkpoint(ones_dir)
+
+    fixture = tmp_path / "fixture"
+    save_debug_feature_dataset(fixture, _contract(), [_sample("a", 2)])
+    shard_path = fixture / "shard-00000.safetensors"
+    shard = load_file(str(shard_path))
+    shard["a.aux_hidden_states"] = shard["a.aux_hidden_states"].astype(np.float16)
+    save_file(shard, str(shard_path))
+    dataset = DebugFeatureDataset(fixture)
+    with pytest.raises(ValueError, match="dtype"):
+        dataset[0]
+
+
+def test_feature_contract_requires_boolean_teacher_norm_flag():
+    export = _contract().to_dict()
+    for bad_value in ("false", 0, None):
+        bad = dict(export)
+        bad["teacher_hidden_normed"] = bad_value
+        with pytest.raises(ValueError, match="teacher_hidden_normed must be a bool"):
+            FeatureContract.from_dict(bad)
+    missing = dict(export)
+    missing.pop("teacher_hidden_normed")
+    with pytest.raises(ValueError, match="missing fields"):
+        FeatureContract.from_dict(missing)
+    unsorted = _contract().to_dict()
+    unsorted["target_layer_ids"] = [5, 3, 1]
+    with pytest.raises(ValueError, match="strictly increasing"):
+        FeatureContract.from_dict(unsorted)

@@ -33,9 +33,9 @@ export SAVE_DIR=/path/to/output
 bash scripts/training/draft/run-eagle3-dev.sh
 ```
 
-dev 配方默认使用 GPU 0 提取特征、GPU 1 训练与评估；可设置 `GPU_EXTRACT` / `GPU_TRAIN`（单卡时均设为 `0`）。依次执行：
+dev 配方默认使用 GPU 0 提取特征、GPU 1 训练与评估；可设置 `GPU_EXTRACT` / `GPU_TRAIN`（单卡时均设为 `0`）。已有的特征夹具默认会被拒绝，需显式设置 `REUSE_FEATURES=1` 才复用。依次执行：
 
-1. **提取特征**（`relax.entrypoints.extract_eagle3_features`）：对冻结 target 前向，捕获选定中间层 hidden states（默认 `[1, L // 2 - 1, L - 4]`），应用 target final norm 得到 teacher hidden states，写入 debug 特征夹具。
+1. **提取特征**（`relax.entrypoints.extract_eagle3_features`）：对冻结 target 前向，捕获选定中间层 hidden states（默认 `[1, L // 2 - 1, L - 4]`），使用模型最终的归一化 hidden states 作为 teacher hidden states，写入 debug 特征夹具。
 2. **训练 draft**（`relax.entrypoints.train_draft`）：从 target 注入并冻结 draft token embedding（可选冻结 LM head），执行递推式 TTT 蒸馏损失，导出 draft asset。
 3. **评估接受率**（`relax.entrypoints.eval_eagle3_draft`）：贪心 draft proposal 经 target 验证，输出 micro 接受指标。
 
@@ -74,7 +74,7 @@ python -m relax.entrypoints.eval_eagle3_draft \
 ### Target 特征提取
 
 - `--aux-layer-ids` 为 0-based decoder 层号，默认启发式为 `[1, L // 2 - 1, L - 4]`；从 HuggingFace `outputs.hidden_states[layer_id + 1]` 读取并按特征维拼接。
-- Teacher hidden states 为 `final_norm(outputs.hidden_states[-1])`，即已对齐 target LM head 的输入；特征契约记录 `teacher_hidden_normed=true`。
+- Teacher hidden states 为 HuggingFace `outputs.hidden_states[-1]`，其本身已是经过最终归一化、可直接输入 target LM head 的隐藏状态，请勿再施加一次 target final norm；特征契约记录 `teacher_hidden_normed=true`。
 - 夹具包含 `index.json`、`safetensors` 分片和特征身份契约（`target_checkpoint_hash`、`target_layer_ids`、hidden size、aux 层数、dtype）。默认不重复保存 target LM head；训练时从 target checkpoint 加载（`lm_head.weight`，缺失时回退到 tied token embedding）。
 
 ### Draft 训练与 TTT 对齐

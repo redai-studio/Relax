@@ -5,7 +5,7 @@
 Proposal recursion mirrors the training alignment exactly: at each draft depth
 the full draft sequence is shifted left, the depth cache is reused, and the
 last-position logits propose the next token. The target then verifies the
-proposal and contributes one bonus token per round.
+proposal and contributes one bonus token per round unless EOS ends generation.
 """
 
 from __future__ import annotations
@@ -47,6 +47,33 @@ class AcceptanceMetrics:
         result["micro_accept_rate"] = self.micro_accept_rate
         result["micro_accept_length"] = self.micro_accept_length
         return result
+
+
+def _accept_draft_round(
+    proposals: list[int],
+    target_tokens: list[int],
+    *,
+    eos_token_id: int | None,
+    budget: int,
+) -> tuple[list[int], int, bool]:
+    """Return ``(new_tokens, accepted_count, finished)`` for one verify round."""
+
+    accepted = 0
+    hit_eos = False
+    for offset, proposal in enumerate(proposals):
+        if proposal != target_tokens[offset]:
+            break
+        accepted += 1
+        if eos_token_id is not None and proposal == eos_token_id:
+            hit_eos = True
+            break
+    new_tokens = proposals[:accepted]
+    if not hit_eos:
+        bonus_token = int(target_tokens[accepted])
+        new_tokens.append(bonus_token)
+        if eos_token_id is not None and bonus_token == eos_token_id:
+            hit_eos = True
+    return new_tokens[:budget], accepted, hit_eos
 
 
 @torch.no_grad()
@@ -178,9 +205,10 @@ def evaluate_eagle3_draft(
             hidden_states = target_output.hidden_states
             if hidden_states is None:
                 raise RuntimeError("Target model did not return hidden states during evaluation")
-            if max(layer_ids) + 1 >= len(hidden_states):
+            if max(layer_ids) + 1 >= len(hidden_states) - 1:
                 raise ValueError(
-                    f"draft target_layer_ids={layer_ids} exceed target hidden_states length {len(hidden_states)}"
+                    f"draft target_layer_ids={layer_ids} exceed intermediate hidden states available in "
+                    f"{len(hidden_states)} entries"
                 )
             if target_output.logits.shape[-1] != draft_config.vocab_size:
                 raise ValueError(
@@ -198,21 +226,19 @@ def evaluate_eagle3_draft(
             )
             verify_logits = verify_output.logits
             target_tokens = verify_logits[0, prefix_len - 1 : prefix_len + steps, :].argmax(dim=-1).tolist()
-            accepted_this_round = 0
-            for offset in range(steps):
-                if proposals[offset] == target_tokens[offset]:
-                    accepted_this_round += 1
-                else:
-                    break
-            bonus_token = int(target_tokens[accepted_this_round])
             budget = max_new_tokens - completion
-            new_tokens = (proposals[:accepted_this_round] + [bonus_token])[:budget]
+            new_tokens, accepted_this_round, finished = _accept_draft_round(
+                proposals,
+                target_tokens,
+                eos_token_id=tokenizer.eos_token_id,
+                budget=budget,
+            )
             tokens.extend(new_tokens)
             drafted += steps
             accepted += accepted_this_round
             completion += len(new_tokens)
             rounds += 1
-            if tokenizer.eos_token_id is not None and tokenizer.eos_token_id in new_tokens:
+            if finished:
                 break
         total_samples += 1
         total_drafted += drafted

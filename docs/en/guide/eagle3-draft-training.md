@@ -33,9 +33,9 @@ export SAVE_DIR=/path/to/output
 bash scripts/training/draft/run-eagle3-dev.sh
 ```
 
-The dev recipe uses GPU 0 for feature extraction and GPU 1 for training/evaluation; set `GPU_EXTRACT` and `GPU_TRAIN` when using different devices (for a single GPU set both to `0`). It runs:
+The dev recipe uses GPU 0 for feature extraction and GPU 1 for training/evaluation; set `GPU_EXTRACT` and `GPU_TRAIN` when using different devices (for a single GPU set both to `0`). A pre-existing feature fixture is rejected unless `REUSE_FEATURES=1` is set explicitly. It runs:
 
-1. **Extract features** (`relax.entrypoints.extract_eagle3_features`): runs the frozen target forward pass, captures the selected intermediate layer hidden states (default `[1, L // 2 - 1, L - 4]`), applies the target final norm to obtain teacher hidden states, and writes a debug feature fixture.
+1. **Extract features** (`relax.entrypoints.extract_eagle3_features`): runs the frozen target forward pass, captures the selected intermediate layer hidden states (default `[1, L // 2 - 1, L - 4]`), uses the model's final-normalized hidden states as teacher hidden states, and writes a debug feature fixture.
 2. **Train draft** (`relax.entrypoints.train_draft`): seeds the frozen draft token embedding from the target (and optionally the frozen LM head), runs the recurrent TTT distillation loss, and exports the draft asset.
 3. **Evaluate acceptance** (`relax.entrypoints.eval_eagle3_draft`): runs greedy draft proposals verified by the target and reports micro acceptance metrics.
 
@@ -74,7 +74,7 @@ python -m relax.entrypoints.eval_eagle3_draft \
 ### Target feature extraction
 
 - `--aux-layer-ids` selects 0-based decoder layers; the default heuristic is `[1, L // 2 - 1, L - 4]`. Hidden states are read from HuggingFace `outputs.hidden_states[layer_id + 1]` and concatenated along the feature dimension.
-- Teacher hidden states are `final_norm(outputs.hidden_states[-1])`, i.e. ready for the target LM head. The feature contract records `teacher_hidden_normed=true`.
+- Teacher hidden states are HuggingFace `outputs.hidden_states[-1]`, which is already the final-normalized LM-head input; do not apply the target final norm again. The feature contract records `teacher_hidden_normed=true`.
 - The fixture contains `index.json`, `safetensors` shards, and a feature identity contract (`target_checkpoint_hash`, `target_layer_ids`, hidden size, aux layer count, dtype). The target LM head is not duplicated by default; training loads it from the target checkpoint (`lm_head.weight`, falling back to tied token embeddings).
 
 ### Draft training and TTT alignment

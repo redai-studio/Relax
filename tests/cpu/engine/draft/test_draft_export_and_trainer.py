@@ -290,3 +290,85 @@ def test_train_draft_entrypoint_rejects_feature_contract_mismatch(tmp_path):
                 str(tmp_path / "exported-draft-bad"),
             ]
         )
+
+
+def test_load_target_weights_prefers_exact_keys_over_suffix_matches(tmp_path):
+    mixed_dir = tmp_path / "mixed"
+    mixed_dir.mkdir()
+    language_embedding = torch.randn(_VOCAB, _HIDDEN, generator=torch.Generator().manual_seed(1))
+    audio_embedding = torch.randn(_VOCAB, _HIDDEN, generator=torch.Generator().manual_seed(2))
+    mlp_output = torch.randn(_HIDDEN, _VOCAB, generator=torch.Generator().manual_seed(3))
+    save_torch_safetensors(
+        {
+            "model.language_model.embed_tokens.weight": language_embedding,
+            "audio.embed_tokens.weight": audio_embedding,
+            "model.layers.0.mlp.output.weight": mlp_output,
+        },
+        str(mixed_dir / "model.safetensors"),
+    )
+    torch.testing.assert_close(load_target_embedding(mixed_dir), language_embedding, atol=0, rtol=0)
+    torch.testing.assert_close(load_target_lm_head_tensor(mixed_dir), language_embedding, atol=0, rtol=0)
+
+    ambiguous_dir = tmp_path / "ambiguous"
+    ambiguous_dir.mkdir()
+    save_torch_safetensors(
+        {
+            "audio.embed_tokens.weight": audio_embedding,
+            "vision.embed_tokens.weight": torch.zeros(_VOCAB, _HIDDEN),
+        },
+        str(ambiguous_dir / "model.safetensors"),
+    )
+    with pytest.raises(ValueError, match="ambiguous"):
+        load_target_embedding(ambiguous_dir)
+
+
+def test_train_draft_entrypoint_seed_controls_model_initialization(tmp_path):
+    target_dir = tmp_path / "target"
+    _write_target_checkpoint(target_dir)
+    feature_dir = tmp_path / "features-seeded"
+    save_debug_feature_dataset(
+        feature_dir,
+        _contract(hash_target_checkpoint(target_dir)),
+        _fixture_samples(),
+        target_lm_head=np.random.default_rng(9).standard_normal((_VOCAB, _HIDDEN)).astype(np.float32),
+    )
+    outputs = []
+    for run_index in range(2):
+        output_dir = tmp_path / f"seeded-draft-{run_index}"
+        exit_code = train_draft.main(
+            [
+                "--draft-algorithm",
+                "eagle3",
+                "--draft-target-checkpoint",
+                str(target_dir),
+                "--eagle3-feature-source",
+                "debug",
+                "--eagle3-debug-feature-dir",
+                str(feature_dir),
+                "--eagle3-aux-layer-ids",
+                "1",
+                "3",
+                "5",
+                "--eagle3-ttt-length",
+                "2",
+                "--eagle3-ploss-weights",
+                "1.0",
+                "0.5",
+                "--num-steps",
+                "1",
+                "--batch-size",
+                "1",
+                "--output-dir",
+                str(output_dir),
+                "--device",
+                "cpu",
+                "--seed",
+                "7",
+            ]
+        )
+        assert exit_code == 0
+        outputs.append(load_draft_asset(output_dir)[0])
+    first_state = outputs[0].state_dict()
+    second_state = outputs[1].state_dict()
+    for name, expected in first_state.items():
+        torch.testing.assert_close(second_state[name], expected, atol=0, rtol=0)
