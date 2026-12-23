@@ -43,7 +43,7 @@ jobs:
           - suite: gpux1
             name: Unit Tests (H20, 1 GPU)
             gpus: 1
-            pytest-args: tests/ examples/chunkflow/test/gpu --ignore=tests/cpu --ignore=tests/gpux4 -n 3 --dist loadfile --max-worker-restart=0
+            pytest-args: tests/ examples/chunkflow/test/gpu --ignore=tests/cpu --ignore=tests/gpux4 --ignore=tests/npu -n 3 --dist loadfile --max-worker-restart=0
           - suite: gpux4
             name: Unit Tests (H20, 4 GPUs)
             gpus: 4
@@ -159,6 +159,87 @@ jobs:
         run: |
           if docker inspect "$CI_CONTAINER_NAME" >/dev/null 2>&1; then
             docker logs "$CI_CONTAINER_NAME" > "$ARTIFACT_DIR/container.log" 2>&1 || true
+            docker rm --force "$CI_CONTAINER_NAME"
+          fi
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: ${{ runner.temp }}/${{ env.ARTIFACT_NAME }}/
+          if-no-files-found: warn
+          retention-days: 14
+
+  npu-unittest:
+    needs: bypass
+    if: ${{ !cancelled() && (needs.bypass.result != 'success' || needs.bypass.outputs.can-skip != 'true') }}
+    name: Unit Tests (910C, 2 NPUs)
+    runs-on: [self-hosted, linux, ARM64, 910c, npu]
+    timeout-minutes: 190
+    env:
+      CI_CONTAINER_NAME: relax-unittest-npu-${{ github.run_id }}-${{ github.run_attempt }}
+      ARTIFACT_NAME: unittest-npu-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Prepare local test image
+        id: image
+        uses: ./.github/actions/prepare-image
+        timeout-minutes: 120
+        with:
+          dockerfile: docker/Dockerfile.npu_turbo
+          platform: linux/arm64
+          build-args: |
+            NO_PROXY=localhost,127.0.0.1,::1,mirrors.tuna.tsinghua.edu.cn
+            SOC_VERSION=ascend910_9392
+            SOC_VERSION_FOR_SGL_BUILD=Ascend910_9392
+          hash-key: ${{ hashFiles('docker/Dockerfile.npu_turbo', '.dockerignore', 'requirements.txt', 'docker/npu_patch/fsdp_turbo/**', 'docker/patch/sglang-router/**', 'docker/scripts/build_sglang_router.sh', '.github/actions/prepare-image/action.yml') }}
+
+      - name: Acquire test devices
+        id: devices
+        uses: ./.github/actions/acquire-devices
+        timeout-minutes: 35
+        with:
+          backend: ascend
+          count: 2
+          timeout: 1800
+
+      - name: Run unit tests
+        timeout-minutes: 20
+        env:
+          CI_IMAGE: ${{ steps.image.outputs.image-id }}
+          CI_DEVICES: ${{ steps.devices.outputs.devices }}
+          ARTIFACT_DIR: ${{ runner.temp }}/${{ env.ARTIFACT_NAME }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$ARTIFACT_DIR"
+          # Keep the Turbo entrypoint so pytest inherits the CANN and fused operator environments.
+          docker run --pull never --rm --init \
+            --name "$CI_CONTAINER_NAME" \
+            --runtime ascend \
+            --shm-size=32g \
+            -v "$GITHUB_WORKSPACE:/source:ro" \
+            -v "$ARTIFACT_DIR:/artifacts" \
+            --workdir /workspace/Relax \
+            --env "ASCEND_VISIBLE_DEVICES=${CI_DEVICES:?Missing device allocation}" \
+            --env ASCEND_RT_VISIBLE_DEVICES=0,1 \
+            "$CI_IMAGE" bash -eo pipefail -c '
+              cp -a --no-preserve=ownership /source/. /workspace/Relax/
+              export LD_LIBRARY_PATH=/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common:${LD_LIBRARY_PATH:-}
+              npu-smi info
+              python3 -c "import torch, torch_npu; assert torch.npu.device_count() == 2, torch.npu.device_count()"
+              python3 -m pytest tests/npu -v -ra --tb=short --durations=50 --junitxml=/artifacts/junit.xml \
+                2>&1 | tee /artifacts/pytest.log
+            '
+
+      - name: Stop test container
+        if: always()
+        run: |
+          if docker inspect "$CI_CONTAINER_NAME" >/dev/null 2>&1; then
             docker rm --force "$CI_CONTAINER_NAME"
           fi
 
