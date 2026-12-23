@@ -149,7 +149,7 @@ class HotTuneControl:
     ) -> dict:
         self.auth.authorize(authorization)
         target = body.get("target")
-        if target == TOPOLOGY_TARGET:
+        if role in ("actor", "actor_fwd") or target == TOPOLOGY_TARGET:
             require_benchmark(self.auth.mode)
         if target == "role.lifecycle" or (role in self.roles and target == TOPOLOGY_TARGET):
             return await self._lifecycle(role, "plan", body, idempotency_key)
