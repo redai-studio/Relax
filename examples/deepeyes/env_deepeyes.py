@@ -244,7 +244,7 @@ class DeepeyesEnv(BaseInteractionEnv):
             obs = self._build_obs_text(text="<image>", image=self.current_image)
             return obs, False, info
         except Exception as exc:
-            obs = self._build_obs_text(text=f"Error: {str(exc)}")
+            obs = self._build_obs_text(text=f"Error: {exc!s}")
             info["tool_executed"] = False
             info["error"] = str(exc)
             info["status"] = "failed"
