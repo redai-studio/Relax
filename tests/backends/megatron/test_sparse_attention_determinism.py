@@ -83,6 +83,29 @@ def test_dsa_tilelang_gradients_across_head_blocks(cuda_rng: torch.Generator) ->
     _check_gradients(run, torch.autograd.grad(expected, (ref_q, ref_kv), grad.float()))
 
 
+def test_dsa_nope_replay_preserves_deterministic_gradients(cuda_rng: torch.Generator) -> None:
+    from megatron.core.recompute import _with_attention_outputs
+    from megatron.core.transformer.experimental_attention_variant.ops.tilelang_dsa import fused_sparse_mla_absorbed
+    from torch.utils.checkpoint import checkpoint
+
+    def tensor(heads: int) -> torch.Tensor:
+        return torch.randn(256, 1, heads, 512, device="cuda", dtype=torch.bfloat16, generator=cuda_rng)
+
+    q, kv = tensor(64).requires_grad_(), tensor(1).requires_grad_()
+    grad = tensor(64)
+    rows = torch.arange(256, device="cuda", dtype=torch.int32)
+    ids = torch.where(rows[:, None] >= rows, rows, -1).unsqueeze(0)
+
+    def attention(query: torch.Tensor, key: torch.Tensor) -> torch.Tensor:
+        return fused_sparse_mla_absorbed(query, key, ids, 512**-0.5, v_channels=512)
+
+    torch.use_deterministic_algorithms(True)
+    expected = torch.autograd.grad(attention(q, kv), (q, kv), grad)
+    replay = _with_attention_outputs(attention, keep_mla=True)
+    checkpoint(replay, q, kv, use_reentrant=True).backward(grad)
+    torch.testing.assert_close((q.grad, kv.grad), expected, rtol=0, atol=0)
+
+
 def test_dsa_tilelang_masked_padding_preserves_output_and_gradients(cuda_rng: torch.Generator) -> None:
     from megatron.core.transformer.experimental_attention_variant.ops.sparse_mla import SparseMLA
 
