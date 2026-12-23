@@ -46,6 +46,11 @@ def test_streaming_parquet_batch_respects_file_slice(tmp_path, monkeypatch, lazy
     with pytest.raises(IndexError):
         list(reader.iter_batch([2]))
 
+    empty = StreamingReader(f"{path}@[:0]", with_source=True)
+    assert len(empty) == 0
+    with pytest.raises(IndexError):
+        list(empty.iter_batch([0]))
+
 
 def test_streaming_parquet_lazy_keeps_shard_and_row_identity(tmp_path, monkeypatch):
     pa = pytest.importorskip("pyarrow")

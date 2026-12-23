@@ -160,10 +160,8 @@ class StreamingReader:
 
         # Apply row slice if specified
         if self.row_slice is not None:
-            start = self.row_slice.start or 0
-            stop = self.row_slice.stop or len(self._line_offsets)
-            self._line_offsets = self._line_offsets[start:stop]
-            self._source_row_ids = self._source_row_ids[start:stop]
+            self._line_offsets = self._line_offsets[self.row_slice]
+            self._source_row_ids = self._source_row_ids[self.row_slice]
 
         self._total_lines = len(self._line_offsets)
         logger.info(f"Index built: {self._total_lines} lines")
@@ -187,7 +185,7 @@ class StreamingReader:
         # (including a stride) belongs to CompositeStreamingReader.
         rows = range(total)
         if self.row_slice is not None:
-            rows = rows[self.row_slice.start or 0 : self.row_slice.stop or total]
+            rows = rows[self.row_slice]
         self._parquet_row_start = rows.start
         self._total_lines = len(rows)
 
@@ -235,9 +233,7 @@ class StreamingReader:
         # Apply row slice if specified
         if self.row_slice is not None:
             self._parquet_row_start = self.row_slice.indices(len(self._parquet_data))[0]
-            start = self.row_slice.start or 0
-            stop = self.row_slice.stop or len(self._parquet_data)
-            self._parquet_data = self._parquet_data[start:stop]
+            self._parquet_data = self._parquet_data[self.row_slice]
 
         self._total_lines = len(self._parquet_data)
         logger.info(f"Parquet loaded: {self._total_lines} rows")

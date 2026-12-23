@@ -161,6 +161,11 @@ class TestStreamingReader:
         assert reader[0] == data[1]
         assert reader[1] == data[2]
 
+        empty = StreamingReader(f"{filepath}@[:0]", with_source=True)
+        assert len(empty) == 0
+        with pytest.raises(IndexError):
+            empty[0]
+
     @pytest.fixture
     def multi_jsonl_files(self):
         data1 = [
