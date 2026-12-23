@@ -5,7 +5,6 @@ function parseRoster(roster) {
   try {
     config = JSON.parse(roster)
   } catch {
-    // JSON.parse errors may contain parts of the secret.
     throw new Error('CI_CONTRIBUTORS must be a JSON object.')
   }
   const { members, partners, agents } = config

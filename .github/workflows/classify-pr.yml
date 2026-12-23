@@ -26,7 +26,7 @@ jobs:
           sparse-checkout: .github/ci
       - uses: actions/github-script@v8
         env:
-          CI_CONTRIBUTORS: ${{ secrets.CI_CONTRIBUTORS }}
+          CI_CONTRIBUTORS: ${{ vars.CI_CONTRIBUTORS }}
         with:
           script: |
             const { classifyPullRequest } = await import(`${process.env.GITHUB_WORKSPACE}/.github/ci/contributors.mjs`);
