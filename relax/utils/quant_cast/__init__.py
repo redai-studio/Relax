@@ -51,8 +51,6 @@ def resolve_push_quantization_config(args: Namespace, hf_config: Any = None) -> 
                     )
                 )
 
-    if not recipients:
-        return None
     return resolve_receiver_quantization_config(args, hf_config, recipients, engine_overrides=engine_overrides)
 
 
