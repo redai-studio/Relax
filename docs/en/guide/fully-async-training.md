@@ -496,7 +496,7 @@ ______________________________________________________________________
 | `--num-data-storage-units`     | `1`     | Number of TransferQueue SimpleStorageUnit actors                                  |
 | `--num-iters-per-train-update` | `1`     | Number of training iterations per global batch                                    |
 | `--checkpoint-engine-backend`  | `nccl`  | DCS communication backend (`nccl` or `gloo`)                                      |
-| `--polling-mode`               | `true`  | TransferQueue Controller uses polling for metadata                                |
+| `--polling-mode`               | `true`  | Poll TransferQueue for metadata. Use `--no-polling-mode` to disable polling.      |
 | `--ref-update-interval`        | `None`  | Reference model update period (None=no update)                                    |
 | `--use-dynamic-batch-size`     | `false` | Stream-pack micro-batches by token budget (see "Dynamic Batch Size")             |
 | `--max-tokens-per-gpu`         | `None`  | Per-GPU token budget per micro-batch (required when dynamic batch is enabled)     |

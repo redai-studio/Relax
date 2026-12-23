@@ -33,7 +33,7 @@ For common configuration usage and examples, see the [Quick Start Guide](./quick
 | `--num-data-storage-units` | int | 1 | Number of TransferQueue SimpleStorageUnit actors |
 | `--per-rank-fetch` (RL compatibility; automatic for SFT) | flag | RL: False / Megatron SFT: True | Let every TP/PP rank pull its own copy from TransferQueue in parallel instead of paying one rank-0 pickle + one TP/PP broadcast. Cross-rank consistency relies on the TQ sampler's `(partition_id, task_name, dp_rank, batch_index)` cache, which is PP/TP-invariant. Auto-disabled when `rollout_routed_experts` is in `data_fields` (jagged NestedTensor broadcast path is incompatible). Recommended for multi-GPU training together with `--num-data-storage-units >= TP world size`. Wins when pickle dominates `tgd_bcast_tp_time`. |
 | `--max-staleness` | int | 0 | Maximum staleness for TransferQueue data system (0=on-policy) |
-| `--polling-mode` | bool | True | Whether to use polling mode when fetching metadata |
+| `--polling-mode` | flag | True | Poll TransferQueue for metadata. Use `--no-polling-mode` to disable polling. |
 | `--num-iters-per-train-update` | int | 1 | Number of iterations per global batch in fully async pipeline |
 
 ---
