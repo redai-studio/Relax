@@ -1,5 +1,4 @@
 {
-  "ciTeam": ["SigureMo", "NINGBENZHE", "Yangruipis"],
   "targets": {
     "ci": {
       "workflow": "ci.yml"
