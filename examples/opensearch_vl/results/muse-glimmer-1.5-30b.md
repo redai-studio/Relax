@@ -15,6 +15,8 @@
 
 ## OpenSearch-VL 32K SFT 与 V\*Bench 191 题正式评测
 
+![Muse-Glimmer-1.5-30B OpenSearch-VL 32K SFT Loss & V*Bench](assets/muse-glimmer-1.5-30b-opensearch-vl-curve.png)
+
 采用共用 V\*Bench 191 题本地 crop 协议（`temperature=0`, `32K`, `max_turns=10`, `image_tokens=1024`, `smoke=false`，Base 与 SFT 协议哈希完全一致）：
 
 | 阶段 | 题数 | 正确数 | Pass@1（%） | 去重 Pass@1（%） | 工具调用成功 / 总数 | 失败数 |
