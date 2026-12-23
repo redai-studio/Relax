@@ -144,13 +144,21 @@ class _Grouped(torch.autograd.Function):
             BF16_PRODUCTS=bf16_products,
         )
 
+        replay = bf16_products and Envs.RELAX_QWEN38_QSA_CP and Envs.RELAX_QWEN38_QSA_GROUPED_REPLAY
+        stages = 1 if bf16_products else 3
+
         def attention_stats() -> tuple[torch.Tensor, torch.Tensor]:
             out = torch.empty(q.shape, device=q.device, dtype=torch.float32)
             lse = torch.empty((t, hq), device=q.device, dtype=torch.float32)
-            _forward[(t, hk)](q, k, v, indices, out, lse, **params, num_warps=4, num_stages=1 if bf16_products else 3)
+            _forward[(t, hk)](q, k, v, indices, out, lse, **params, num_warps=4, num_stages=2 if replay else stages)
             return out, lse
 
-        out, lse = attention_stats()
+        if replay:
+            from relax.models.qwen3_8.qsa_cp import _cached
+
+            out, lse = _cached("grouped_attention", _Grouped, attention_stats)
+        else:
+            out, lse = attention_stats()
         ctx.save_for_backward(q, k, v, indices, out, lse)
         ctx.gradient_group = gradient_group
         backward_block_k = int(os.environ.get("RELAX_QWEN38_QSA_GROUPED_BACKWARD_BLOCK_K", str(block_k)))
