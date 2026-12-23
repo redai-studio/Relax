@@ -76,7 +76,7 @@ def video_smart_resize(
     - video_min_pixels, video_max_pixels: Optional pixel bounds.
     - max_ratio: Optional maximum allowed aspect ratio.
 
-    Returns
+    Returns:
     - Resized video as a `torch.Tensor` (float dtype).
     """
     video_max_pixels = (
@@ -142,7 +142,7 @@ def smart_audio_nframes(
     - audio: 1-D numpy array or None.
     - audio_meta: Metadata mapping with at least `fps` and `total_num_frames` keys.
 
-    Returns
+    Returns:
     - Tuple `(audio, meta)` where `audio` is the resampled numpy array (or None)
       and `meta` contains fps/sample counts or None if input audio is None.
     """
@@ -410,7 +410,7 @@ def fetch_video(
     - image_patch_size: Base patch size used to compute alignment and pixel limits.
     - use_audio_in_video: Whether to extract audio from the video track.
 
-    Returns
+    Returns:
     - Tuple `(processed_video, processed_video_meta, processed_audio, processed_audio_meta)`.
     """
     video_info = info["video"]
