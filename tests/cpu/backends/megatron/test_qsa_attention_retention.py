@@ -421,12 +421,9 @@ def test_subclass_native_super_call_is_checkpointed_once(retention, monkeypatch)
     assert retention._active_retained_mlp.get() == frozenset()
 
 
-def test_split_recompute_preserves_token_metadata_and_hybrid_interfaces():
-    import ast
-    from contextlib import nullcontext
+def test_split_recompute_preserves_token_metadata_and_hybrid_interfaces(monkeypatch):
+    from relax.models.qwen3_8 import qsa_split_recompute
 
-    path = ROOT / "relax/models/qwen3_8/qsa_split_recompute.py"
-    function = next(node for node in ast.parse(path.read_text()).body if isinstance(node, ast.FunctionDef))
     calls = []
     checkpoint_calls = []
 
@@ -453,13 +450,8 @@ def test_split_recompute_preserves_token_metadata_and_hybrid_interfaces():
         checkpoint_calls.append(fn)
         return fn(*args)
 
-    scope = dict(
-        TransformerLayer=TransformerLayer,
-        nullcontext=nullcontext,
-        tensor_parallel=SimpleNamespace(checkpoint=checkpoint),
-    )
-    module = ast.Module(body=ast.parse("from __future__ import annotations").body + [function], type_ignores=[])
-    exec(compile(module, str(path), "exec"), scope)
+    monkeypatch.setattr(qsa_split_recompute, "TransformerLayer", TransformerLayer)
+    monkeypatch.setattr(qsa_split_recompute, "tensor_parallel", SimpleNamespace(checkpoint=checkpoint))
     stack = SimpleNamespace(
         layers=[TransformerLayer(), HybridLayer(), NarrowLayer()],
         num_layers_per_pipeline_rank=3,
@@ -472,7 +464,7 @@ def test_split_recompute_preserves_token_metadata_and_hybrid_interfaces():
         ),
     )
     assert (
-        scope[function.name](
+        qsa_split_recompute.qsa_split_checkpointed_forward(
             stack,
             "hidden",
             "mask",
