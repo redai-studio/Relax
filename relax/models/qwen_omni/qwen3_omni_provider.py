@@ -8,7 +8,7 @@ Reference: https://huggingface.co/Qwen/Qwen3-VL-30B-A3B-Instruct
 """
 
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import List
 
 from megatron.bridge.models.conversion.transformers_compat import rope_theta_from_hf
 from megatron.bridge.models.qwen_vl.qwen3_vl_provider import Qwen3VLMoEModelProvider
@@ -46,7 +46,7 @@ class Qwen3OmniModelProvider(Qwen3VLMoEModelProvider):
 
     audio_config: Qwen3OmniMoeAudioEncoderConfig = field(default_factory=lambda: Qwen3OmniMoeAudioEncoderConfig())
     vision_config: Qwen3OmniMoeVisionEncoderConfig = field(default_factory=lambda: Qwen3OmniMoeVisionEncoderConfig())
-    hf_text_config: Optional[Qwen3OmniMoeTextConfig] = None
+    hf_text_config: Qwen3OmniMoeTextConfig | None = None
 
     pretrained_model_name: str = "Qwen/Qwen3-Omni-30B-A3B-Instruct"
 
