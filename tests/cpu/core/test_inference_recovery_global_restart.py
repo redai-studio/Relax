@@ -9,13 +9,10 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
+from relax.core import controller as controller_module
 
-try:
-    from relax.core import controller as controller_module
 
-    Controller = controller_module.Controller
-except (ImportError, AssertionError) as exc:
-    pytest.skip(f"relax.core.controller requires the full runtime environment: {exc}", allow_module_level=True)
+Controller = controller_module.Controller
 
 
 def _controller_shell():
