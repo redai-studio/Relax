@@ -261,7 +261,7 @@ class DenseRetriever(BaseRetriever):
             batch_idxs = batch_idxs.tolist()
 
             # load_docs is not vectorized, but is a python list approach
-            flat_idxs = sum(batch_idxs, [])
+            flat_idxs = [idx for row in batch_idxs for idx in row]
             batch_results = load_docs(self.corpus, flat_idxs)
             # chunk them back
             batch_results = [batch_results[i * num : (i + 1) * num] for i in range(len(batch_idxs))]
