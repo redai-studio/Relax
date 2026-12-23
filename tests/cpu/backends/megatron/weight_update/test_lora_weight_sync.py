@@ -228,8 +228,8 @@ class TestCheckpointModeDetection:
 
 
 def _make_sync(tmp_path, model_type="qwen3", save="/data/run"):
-    # The helper imports relax.backends.megatron.misc_utils; skip if unavailable.
-    lora_adapter_sync = pytest.importorskip("relax.backends.megatron.weight_update.lora_adapter_sync")
+    from relax.backends.megatron.weight_update import lora_adapter_sync
+
     (tmp_path / "config.json").write_text(json.dumps({"model_type": model_type}))
     args = SimpleNamespace(
         lora_rank=8,
@@ -738,7 +738,7 @@ def test_lora_engine_effective_topology(adapter_server_args, overrides, adapter_
 def _colocate_delta_updater(monkeypatch, *, unchanged):
     """An adapter-mode updater whose delta decision is controlled by the
     caller."""
-    sync_module = pytest.importorskip("relax.backends.megatron.weight_update.update_weight_from_tensor")
+    from relax.backends.megatron.weight_update import update_weight_from_tensor as sync_module
 
     updater = object.__new__(sync_module.UpdateWeightFromTensor)
     updater.weight_version = 3
@@ -813,8 +813,9 @@ def test_colocate_adapter_stamp_failure_keeps_every_rank_on_the_old_ordinal(monk
     the next sync. The stamp verdict is all-reduced before any rank adopts the
     ordinal.
     """
+    from relax.backends.megatron.weight_update import update_weight_from_tensor as sync_module
+
     updater, calls = _colocate_delta_updater(monkeypatch, unchanged=False)
-    sync_module = pytest.importorskip("relax.backends.megatron.weight_update.update_weight_from_tensor")
 
     def fail_stamps(refs):
         if isinstance(refs, list) and refs and getattr(refs[0], "stamp", False):

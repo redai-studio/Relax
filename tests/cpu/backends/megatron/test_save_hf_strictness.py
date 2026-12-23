@@ -14,6 +14,7 @@ the tower leaves nothing missing, so those exports keep strict on.
 from __future__ import annotations
 
 import json
+from importlib import import_module
 from types import SimpleNamespace
 
 import pytest
@@ -192,7 +193,8 @@ def test_glm_fp8_reference_exports_bf16_weights_and_preserves_fp32_router_bias(m
 
     if not hasattr(MegatronModelBridge, "_iter_export_weights"):
         pytest.skip("Requires the pinned Bridge with per-tensor export dtype handling")
-    pytest.importorskip("relax.models.glm_moe_dsa.glm5_bridge", exc_type=ImportError)
+    # Import for its AutoBridge registration before resolving the model below.
+    import_module("relax.models.glm_moe_dsa.glm5_bridge")
     source = tmp_path / "source"
     source.mkdir()
     config = GlmMoeDsaConfig(

@@ -34,8 +34,9 @@ class _FakeModel:
 @pytest.mark.parametrize("memory_level", [0, 1, 2])
 def test_forward_only_does_not_merge_dynamic_cp_aggregate_outputs(monkeypatch, memory_level):
     """Per-microbatch aggregates must not enter per-sample CP collectives."""
-    model_module = pytest.importorskip("relax.backends.megatron.model")
-    cp_utils = pytest.importorskip("relax.backends.megatron.cp_utils")
+    from relax.backends.megatron import cp_utils
+    from relax.backends.megatron import model as model_module
+
     events = []
     monkeypatch.setattr(
         model_module,

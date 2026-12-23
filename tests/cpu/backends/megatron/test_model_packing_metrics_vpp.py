@@ -49,7 +49,7 @@ class _FakeScheduler:
 def test_train_one_step_counts_each_logical_microbatch_once(
     monkeypatch, num_model_chunks, chunked, bf16, replay, score_centering, expected_dtype
 ):
-    model_module = pytest.importorskip("relax.backends.megatron.model")
+    from relax.backends.megatron import model as model_module
 
     args = Namespace(
         recompute_loss_function=False,

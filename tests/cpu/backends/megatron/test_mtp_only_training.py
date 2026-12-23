@@ -226,7 +226,7 @@ def _actor_args(**overrides) -> Namespace:
 
 @pytest.mark.parametrize("prepacked", [False, True])
 def test_mtp_only_sft_reaches_train_without_weight_backuper(monkeypatch, prepacked):
-    actor_module = pytest.importorskip("relax.backends.megatron.actor", exc_type=ImportError)
+    from relax.backends.megatron import actor as actor_module
 
     class ReachedTrain(BaseException):
         pass

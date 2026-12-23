@@ -9,7 +9,8 @@ import torch
 
 @pytest.fixture
 def common(monkeypatch):
-    module = pytest.importorskip("relax.backends.megatron.weight_update.common")
+    from relax.backends.megatron.weight_update import common as module
+
     monkeypatch.setattr(module.mpu, "get_expert_model_parallel_world_size", lambda: 8)
     # MTP indices must remain local to the MTP stack, even on the last PP stage.
     monkeypatch.setattr(module, "get_transformer_layer_offset", lambda config, vp_stage: 32)
