@@ -8835,36 +8835,43 @@ index dcad49d..37f7ac1 100644
 +            elif batch.forward_mode.is_decode() or batch.forward_mode.is_prebuilt():
                  if self.profiler_decode_ct == 0:
 diff --git a/python/sglang/srt/managers/scheduler_components/request_retirer.py b/python/sglang/srt/managers/scheduler_components/request_retirer.py
-index e9cfe21..6b3e9d2 100644
+index e9cfe21..62c8ce1 100644
 --- a/python/sglang/srt/managers/scheduler_components/request_retirer.py
 +++ b/python/sglang/srt/managers/scheduler_components/request_retirer.py
 @@ -16,2 +16,3 @@ from sglang.srt.mem_cache.common import (
  from sglang.srt.runtime_context import get_disagg
 +from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 
-@@ -127,2 +128,22 @@ class RequestRetirer:
+@@ -127,2 +128,4 @@ class RequestRetirer:
              resumable = req.resumable_by_rebootstrap
-+        # Re-prefill rewrites the slot cache. Preserve only predictors of accepted
-+        # tokens, just like the logprobs that survive retraction.
-+        if (
-+            resumable
-+            and req.return_routed_experts
-+            and req.output_ids
-+            and req.input_embeds is None
-+            and req.kv.holds_kv
-+            and req.next_routed_experts_row < req.seqlen - 1
-+        ):
-+            capturer = get_global_experts_capturer()
-+            if capturer is not None and capturer.has_host_cache:
-+                rows = capturer.get_topk(
-+                    req_pool_idx=req.kv.req_pool_idx,
-+                    seqlen=req.seqlen,
-+                    req_to_token_pool=self.tree_cache.req_to_token_pool,
-+                    start_len=req.next_routed_experts_row,
-+                )
-+                req.routed_experts_history += (rows,)
-+
++        if resumable and req.kv.retraction_backup is None:
++            self._save_routed_experts(req)
          # TODO (csy): for preempted requests, we may want to insert into the tree
+@@ -132,2 +135,24 @@ class RequestRetirer:
+
++    def _save_routed_experts(self, req: Req) -> None:
++        """Preserve the original predictors before re-prefill rewrites their slots."""
++        if not req.return_routed_experts or not req.kv.holds_kv:
++            return
++        # Requests with input embeddings discard their outputs on retraction.
++        if not req.output_ids or req.input_embeds is not None:
++            return
++
++        capturer = get_global_experts_capturer()
++        if capturer is None or not capturer.has_host_cache:
++            return
++
++        start = req.next_routed_experts_row
++        if start < req.seqlen - 1:
++            rows = capturer.get_topk(
++                req_pool_idx=req.kv.req_pool_idx,
++                seqlen=req.seqlen,
++                req_to_token_pool=self.tree_cache.req_to_token_pool,
++                start_len=start,
++            )
++            req.routed_experts_history += (rows,)
++
+     def abort_retracted(self, req: Req, *, reason: FINISH_ABORT) -> None:
 diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b/python/sglang/srt/managers/scheduler_components/weight_updater.py
 index 5338ede..a74ba1e 100644
 --- a/python/sglang/srt/managers/scheduler_components/weight_updater.py

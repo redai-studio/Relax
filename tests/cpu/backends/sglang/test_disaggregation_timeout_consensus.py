@@ -316,6 +316,8 @@ def test_prefill_success_collects_routes_before_releasing_slots(return_routes):
         return_routed_experts=return_routes,
         routed_experts=None,
         routed_experts_start_len=0,
+        next_routed_experts_row=0,
+        routed_experts_history=(),
         origin_input_ids=[1, 2, 3],
         output_ids_through_stop=[4],
         req_pool_idx=0,

@@ -332,6 +332,42 @@ def test_decode_publishes_only_accepted_routes(monkeypatch, verify_lengths) -> N
         state.store.close_run()
 
 
+@pytest.mark.parametrize("phase", [None, "decode"], ids=["regular", "pd-decode"])
+def test_replay_preserves_routes_across_retraction(monkeypatch, phase):
+    from tests.cpu.distributed.replay_manager.test_pd_incremental import pd_scheduler
+
+    state = pd_scheduler(monkeypatch, prompt=7, cached_prefix=7, chunk_rows=2)
+    try:
+        state.scheduler.disaggregation_mode = phase
+        processor = state.scheduler.batch_result_processor
+        req = state.req
+        req.origin_input_ids, req.output_ids = [10, 11, 12], [13, 14, 15]
+        batch = SimpleNamespace(reqs=[req], seq_lens_cpu=None)
+        processor.process_batch_result_decode(batch, SimpleNamespace())
+
+        # SGLang saves five predictors before releasing KV. Re-prefill writes different experts.
+        req.routed_experts_history = (state.values[state.slots[:5]],)
+        req.next_routed_experts_row = 5
+        req.reset_for_retract()
+        req.is_retracted = False
+        state.values[state.slots[:5]] += 100
+        processor.process_batch_result_prefill(batch, SimpleNamespace())
+        req.output_ids.append(16)
+        result = state.finish()
+
+        ref = result.segments[0].ref if phase else result
+        expected = state.expected[3:] if phase else state.expected
+        rows = np.arange(len(expected))
+        actual = np.empty((len(rows), 2), dtype=np.int32)
+        with state.store.reader([ref]) as reader:
+            for layer in range(2):
+                reader.read_into(0, layer, rows, actual, rows)
+                np.testing.assert_array_equal(actual, expected[:, layer])
+        assert not req.routed_experts_history
+    finally:
+        state.store.close_run()
+
+
 @pytest.mark.parametrize("abort_mode", ["running", "suffix", "waiting", "error"])
 def test_agentic_reference_abort_seals_only_active_moe_routes(monkeypatch, abort_mode):
     import torch
