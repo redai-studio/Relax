@@ -143,10 +143,10 @@ class BaseRetriever:
     def _batch_search(self, query_list: List[str], num: int, return_score: bool):
         raise NotImplementedError
 
-    def search(self, query: str, num: int = None, return_score: bool = False):
+    def search(self, query: str, num: int | None = None, return_score: bool = False):
         return self._search(query, num, return_score)
 
-    def batch_search(self, query_list: List[str], num: int = None, return_score: bool = False):
+    def batch_search(self, query_list: List[str], num: int | None = None, return_score: bool = False):
         return self._batch_search(query_list, num, return_score)
 
 
@@ -164,7 +164,7 @@ class BM25Retriever(BaseRetriever):
     def _check_contain_doc(self):
         return self.searcher.doc(0).raw() is not None
 
-    def _search(self, query: str, num: int = None, return_score: bool = False):
+    def _search(self, query: str, num: int | None = None, return_score: bool = False):
         if num is None:
             num = self.topk
         hits = self.searcher.search(query, num)
@@ -197,7 +197,7 @@ class BM25Retriever(BaseRetriever):
         else:
             return results
 
-    def _batch_search(self, query_list: List[str], num: int = None, return_score: bool = False):
+    def _batch_search(self, query_list: List[str], num: int | None = None, return_score: bool = False):
         results = []
         scores = []
         for query in query_list:
@@ -232,7 +232,7 @@ class DenseRetriever(BaseRetriever):
         self.topk = config.retrieval_topk
         self.batch_size = config.retrieval_batch_size
 
-    def _search(self, query: str, num: int = None, return_score: bool = False):
+    def _search(self, query: str, num: int | None = None, return_score: bool = False):
         if num is None:
             num = self.topk
         query_emb = self.encoder.encode(query)
@@ -245,7 +245,7 @@ class DenseRetriever(BaseRetriever):
         else:
             return results
 
-    def _batch_search(self, query_list: List[str], num: int = None, return_score: bool = False):
+    def _batch_search(self, query_list: List[str], num: int | None = None, return_score: bool = False):
         if isinstance(query_list, str):
             query_list = [query_list]
         if num is None:
@@ -261,7 +261,7 @@ class DenseRetriever(BaseRetriever):
             batch_idxs = batch_idxs.tolist()
 
             # load_docs is not vectorized, but is a python list approach
-            flat_idxs = sum(batch_idxs, [])
+            flat_idxs = [idx for row in batch_idxs for idx in row]
             batch_results = load_docs(self.corpus, flat_idxs)
             # chunk them back
             batch_results = [batch_results[i * num : (i + 1) * num] for i in range(len(batch_idxs))]
