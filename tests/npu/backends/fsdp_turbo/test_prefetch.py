@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
 from contextlib import nullcontext
 from types import SimpleNamespace
 
@@ -9,7 +10,6 @@ from relax.backends.fsdp_turbo.model_utils import _qwen4_exp_fsdp_order
 
 
 def test_qwen_prefetch_follows_text_and_expert_order(monkeypatch):
-    pytest.importorskip("fsdp_turbo")
     from fsdp_turbo.distributed.fully_shard_parallel import fully_shard_parallel as fsp
     from fsdp_turbo.fsdp_turbo_config import FSDPPlanConfig
 
@@ -73,7 +73,6 @@ def test_qwen_prefetch_follows_text_and_expert_order(monkeypatch):
 
 @pytest.mark.parametrize("forward_depth", [0, 1])
 def test_moe_backward_prefetch_uses_nearest_sharded_layer(monkeypatch, forward_depth):
-    pytest.importorskip("fsdp_turbo")
     from fsdp_turbo.distributed.fully_shard_parallel import fully_shard_parallel as fsp
     from fsdp_turbo.fsdp_turbo_config import FSDPPlanConfig
 

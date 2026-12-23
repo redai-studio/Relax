@@ -26,9 +26,9 @@ def reference(q, k, v, dout, lengths, used):
     return output.detach(), lse, grads
 
 
+@pytest.mark.skipif(not hasattr(torch, "npu") or not torch.npu.is_available(), reason="Requires an Ascend NPU")
 @pytest.mark.parametrize("lengths,used", [([8, 4], [4, 4]), ([5], [5])])
 def test_grouped_backward_storage_and_tail(lengths, used):
-    pytest.importorskip("torch_npu")
     from qwen38_fused_train_ops.grouped_qsa import binding
 
     ops = binding()
