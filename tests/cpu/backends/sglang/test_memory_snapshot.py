@@ -170,16 +170,12 @@ def test_poller_dumps_once_on_request_counter_then_stops(monkeypatch, tmp_path):
     trigger = tmp_path / "dump_request_t"
     trigger.write_text(str(time.time_ns()))
 
-    deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline and not device_memory.dump_paths:
-        time.sleep(0.01)
+    recorder._poller.join(timeout=5.0)
+    assert not recorder._poller.is_alive()
     assert len(device_memory.dump_paths) == 1
     assert "requested" in device_memory.dump_paths[0]
     assert not recorder.recording
     assert {"enabled": None} in device_memory.record_calls
-
-    recorder._poller.join(timeout=5.0)
-    assert not recorder._poller.is_alive()
 
 
 def test_poller_forwards_requested_step_to_dump_filename(monkeypatch, tmp_path):
