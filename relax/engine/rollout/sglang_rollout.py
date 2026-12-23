@@ -364,10 +364,10 @@ class _GroupImageInputs:
 def _prepare_group_images(args: Namespace, group: list[Sample], processor: Any) -> _GroupImageInputs | None:
     """Reuse preprocessing only for fresh samples with identical image inputs
     and prompts."""
-    if len(group) < 2:
+    if processor is None or len(group) < 2:
         return None
     first = group[0]
-    media = getattr(first, "multimodal_inputs", None)
+    media = first.multimodal_inputs
     if (
         not media
         or not media.get("images")
@@ -382,7 +382,7 @@ def _prepare_group_images(args: Namespace, group: list[Sample], processor: Any) 
         sample.multimodal_inputs is not media
         or sample.prompt != first.prompt
         or sample.prompt_token_ids is not None
-        or getattr(sample, "generate_function_path", None)
+        or sample.generate_function_path
         or sample.status != Sample.Status.PENDING
         or sample.response_length
         for sample in group
@@ -410,12 +410,12 @@ _group_image_inputs: contextvars.ContextVar[_GroupImageInputs | None] = contextv
 
 
 @contextmanager
-def _group_image_scope(args: Namespace, group: list[Sample], processor: Any, *, enabled: bool):
+def _group_image_scope(args: Namespace, group: list[Sample], processor: Any):
     """Child tasks inherit the group's images.
 
     Restore the caller before scoring or cleanup.
     """
-    images = _prepare_group_images(args, group, processor) if enabled else None
+    images = _prepare_group_images(args, group, processor)
     token = _group_image_inputs.set(images)
     try:
         yield
@@ -1125,7 +1125,8 @@ async def generate_and_rm_group(
     tasks = []
     generate_sample = observe_eval_task(generate_and_rm) if evaluation else generate_and_rm
     try:
-        with _group_image_scope(args, group, state.processor, enabled=not evaluation and not teacher_routing_enabled):
+        processor = None if evaluation or teacher_routing_enabled else getattr(state, "processor", None)
+        with _group_image_scope(args, group, processor):
             for slot, sample in zip(request_slots(group), group, strict=True):
                 params = sampling_params.copy()
                 if args.sglang_enable_deterministic_inference:

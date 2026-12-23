@@ -178,7 +178,7 @@ SGLANG_ARGS=(
     --sglang-pp-size 1
     --sglang-dtype bfloat16
     --sglang-kv-cache-dtype bfloat16
-    --sglang-mem-fraction-static 0.82
+    --sglang-mem-fraction-static "${SGLANG_MEM_FRACTION_STATIC:-0.82}"
     --sglang-attention-backend dsa
     --sglang-dsa-prefill-backend tilelang
     --sglang-dsa-decode-backend tilelang

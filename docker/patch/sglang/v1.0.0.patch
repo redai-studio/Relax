@@ -11622,10 +11622,10 @@ index f209d0f..577ac12 100644
              for missed, entry, artifact in zip(
 diff --git a/python/sglang/srt/multimodal/media_artifacts/image_patches.py b/python/sglang/srt/multimodal/media_artifacts/image_patches.py
 new file mode 100644
-index 0000000..445f625
+index 0000000..87cd6ed
 --- /dev/null
 +++ b/python/sglang/srt/multimodal/media_artifacts/image_patches.py
-@@ -0,0 +1,86 @@
+@@ -0,0 +1,89 @@
 +# Copyright (c) 2026 Relax Authors. All Rights Reserved.
 +"""Prompt-independent, eagerly processed image patches and grid metadata."""
 +
@@ -11664,6 +11664,9 @@ index 0000000..445f625
 +        metadata: dict,
 +    ):
 +        feature = feature.detach().cpu().contiguous()
++        # A contiguous split can still pin the whole batch in each cache entry.
++        if feature.untyped_storage().nbytes() > feature.nbytes:
++            feature = feature.clone()
 +        return cls(
 +            entry.content_digest,
 +            entry.artifact_key,
@@ -12292,7 +12295,7 @@ index 7225ac6..27bab08 100644
 +            _release_preprocess_cache(self._fast_image_processor_device(self._processor))
              return composed
 diff --git a/python/sglang/srt/multimodal/transport/feature_transport.py b/python/sglang/srt/multimodal/transport/feature_transport.py
-index 546af98..aadeda6 100644
+index 546af98..d0c2f48 100644
 --- a/python/sglang/srt/multimodal/transport/feature_transport.py
 +++ b/python/sglang/srt/multimodal/transport/feature_transport.py
 @@ -2,2 +2,3 @@
@@ -12302,9 +12305,9 @@ index 546af98..aadeda6 100644
 @@ -15,3 +16,3 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
  from sglang.srt.multimodal.transport.memory_pool import get_mm_feature_consumer_count
 -from sglang.srt.runtime_context import get_serving
-+from sglang.srt.runtime_context import get_disagg, get_serving
++from sglang.srt.runtime_context import get_device, get_disagg, get_serving
  from sglang.srt.utils import envs, logger
-@@ -63,2 +64,17 @@ class MultimodalFeatureTransport:
+@@ -63,2 +64,19 @@ class MultimodalFeatureTransport:
 
 +    async def prepare_image_artifacts_for_cache(self, artifacts, budget: int):
 +        """Promote eligible CPU features before publishing a cache miss."""
@@ -12313,6 +12316,8 @@ index 546af98..aadeda6 100644
 +            or self.mm_feature_transport != "cpu"
 +            or not envs.SGLANG_MM_INLINE_IPC.get()
 +            or not envs.SGLANG_USE_PICKLE_IPC.get()
++            # Native Ray schedulers do not inherit the tokenizer's DupFd authkey.
++            or get_device().use_ray
 +            or get_serving().tokenizer_worker_num != 1
 +            or get_disagg().language_only
 +        ):
@@ -12322,7 +12327,7 @@ index 546af98..aadeda6 100644
 +        return await asyncio.to_thread(share_artifacts, artifacts, budget)
 +
      def prepare_mm_items_for_transport(
-@@ -66,3 +82,8 @@ class MultimodalFeatureTransport:
+@@ -66,3 +84,8 @@ class MultimodalFeatureTransport:
      ) -> List[MultimodalDataItem]:
 -        """Wrap final GPU features, rolling back every lease if one wrap fails."""
 +        """Give consumers independent CPU mappings or acquire GPU leases."""
