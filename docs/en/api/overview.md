@@ -54,7 +54,7 @@ from relax.distributed.checkpoint_service.client.engine import CheckpointEngineC
 
 client = CheckpointEngineClient(
     args=args,
-    coordinator_url="http://localhost:8000",
+    coordinator_url="http://localhost:8000/dcs_coordinator",
     role="actor",
     rank=0,
 )
@@ -130,11 +130,11 @@ args = parse_args()
 Relax uses type hints throughout the codebase:
 
 ```python
-from relax.components.actor import Actor
+from relax.core.service import Service
 from relax.utils.types import Sample
 
 def train_actor(
-    actor: Actor,
+    actor: Service,
     samples: list[Sample],
     learning_rate: float = 1e-5,
 ) -> dict[str, float]:
