@@ -2321,7 +2321,6 @@ class DeviceDirectBackend(CommBackend):
         broadcasts. This function blocks until all broadcasts and remote
         updates complete.
         """
-
         while not ray.get(self.lock.acquire.remote()):
             time.sleep(0.1)
         completed = False
