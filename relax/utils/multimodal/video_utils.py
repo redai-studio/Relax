@@ -3,7 +3,7 @@
 import math
 import os
 from io import BytesIO
-from typing import Any, ByteString, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import av
 import librosa
@@ -48,7 +48,8 @@ VideoInput = Union[
     List["Image.Image"],
     Dict[str, "np.ndarray"],
     List[bytes],
-    ByteString,
+    bytes,
+    bytearray,
     str,
 ]
 
