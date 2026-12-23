@@ -522,32 +522,99 @@ def _copy_assets(source: Path, output: Path) -> None:
         shutil.copytree(source / "chat_templates", output / "chat_templates")
 
 
-def _turbo_schema(checkpoint: Path, config: dict, schema: dict) -> dict:
-    """Respect a reduced-depth Qwen run only when the saved config confirms it."""
+def _turbo_layers(text: dict, trained: dict, schema: dict) -> dict:
+    """Apply checkpoint depth and PLE overrides independently."""
+    depth = text.get("num_hidden_layers")
+    count = trained.get("num_hidden_layers", depth)
+    reduced = count != depth
+    if reduced:
+        if type(count) is not int or depth is None or not 0 < count < depth:
+            raise ValueError(f"Invalid FSDPTurbo layer count: {count}")
+        text["num_hidden_layers"] = count
+        # Transformers normalizes full_attention to indexed_attention on load.
+        # Keep the raw HF names used by the inference decoder registry.
+        layer_types = text.get("layer_types", trained.get("layer_types"))
+        if layer_types is not None:
+            if len(layer_types) < count:
+                raise ValueError("Not enough layer types for the FSDPTurbo checkpoint")
+            text["layer_types"] = layer_types[:count]
+        if "ple_layer_ids" in text and "ple_layer_ids" not in trained:
+            raise ValueError("Reduced FSDPTurbo config must include ple_layer_ids")
+
+    ids = trained.get("ple_layer_ids")
+    if "ple_layer_ids" in trained:
+        if (
+            not isinstance(ids, list)
+            or any(type(i) is not int or count is None or not 0 <= i < count for i in ids)
+            or len(set(ids)) != len(ids)
+        ):
+            raise ValueError(f"Invalid FSDPTurbo ple_layer_ids: {ids}")
+        text["ple_layer_ids"] = ids
+        if not ids:
+            text["number_of_conv_states"] = 1
+        elif "number_of_conv_states" in trained:
+            text["number_of_conv_states"] = trained["number_of_conv_states"]
+    if not reduced and ids is None:
+        return schema
+
+    layer = re.compile(r"model\.language_model\.layers\.(\d+)\.(ple\.)?")
+    for name in list(schema):
+        if match := layer.match(name):
+            index = int(match[1])
+            if (reduced and index >= count) or (match[2] and ids is not None and index not in ids):
+                del schema[name]
+    return schema
+
+
+def _turbo_schema(checkpoint: Path, config: dict, schema: dict, tensors: dict) -> dict:
+    """Reconcile the HF base with the trained FSDPTurbo architecture."""
+    text = config.get("text_config", config)
+    prefix = "app.model.model."
+    head = "lm_head.weight"
+    qwen4 = config.get("model_type") == "qwen4_exp"
+    if (
+        prefix + head in tensors
+        and head not in schema
+        and (qwen4 or text.get("tie_word_embeddings") or config.get("tie_word_embeddings"))
+    ):
+        # A head initialized from embeddings may have trained independently.
+        # Reuse the embedding schema for shape validation, not its values.
+        embed = "model.language_model.embed_tokens.weight" if qwen4 else "model.embed_tokens.weight"
+        if embed in schema:
+            schema[head] = schema[embed]
+            config["tie_word_embeddings"] = False
+            text["tie_word_embeddings"] = False
+
     saved = checkpoint / "config.json"
-    if not saved.is_file() or config.get("model_type") != "qwen4_exp":
+    if not saved.is_file() or not qwen4:
         return schema
     source = json.loads(saved.read_text())
-    text = config.get("text_config", config)
     trained = source.get("text_config", source)
-    count = trained.get("num_hidden_layers")
-    if count is None or count == text.get("num_hidden_layers"):
-        return schema
-    if not 0 < count < text["num_hidden_layers"]:
-        raise ValueError(f"Invalid FSDPTurbo layer count: {count}")
-    text["num_hidden_layers"] = count
-    # Training may override depth without shrinking the original layer type list.
-    layer_types = trained.get("layer_types", text.get("layer_types"))
-    if layer_types is not None:
-        if len(layer_types) < count:
-            raise ValueError("Not enough layer types for the FSDPTurbo checkpoint")
-        text["layer_types"] = layer_types[:count]
-    if "ple_layer_ids" in trained:
-        text["ple_layer_ids"] = trained["ple_layer_ids"]
-    elif "ple_layer_ids" in text:
-        raise ValueError("Reduced FSDPTurbo config must include ple_layer_ids")
-    layer = re.compile(r"model\.language_model\.layers\.(\d+)\.")
-    return {key: entry for key, entry in schema.items() if not (m := layer.match(key)) or int(m[1]) < count}
+    schema = _turbo_layers(text, trained, schema)
+    # Training may initialize MTP from scratch when the HF base has no MTP.
+    depth = trained.get("mtp_num_layers") or 0
+    if depth and not any(name.startswith("mtp.") for name in schema):
+        if type(depth) is not int or depth < 1:
+            raise ValueError(f"Invalid FSDPTurbo mtp_num_layers: {depth}")
+        for key, meta in tensors.items():
+            if not key.startswith(prefix + "mtp."):
+                continue
+            name = key.removeprefix(prefix)
+            if name.startswith("mtp.layers."):
+                match = re.fullmatch(r"mtp\.layers\.(\d+)\..+", name)
+                if not match or int(match[1]) >= depth:
+                    raise ValueError(f"Invalid FSDPTurbo MTP layer: {name}")
+            elif not name.startswith(("mtp.hyper_connection_mixer.", "mtp.norm.")) and name not in {
+                "mtp.fc.weight",
+                "mtp.fc_embedding.weight",
+                "mtp.fc_hidden.weight",
+                "mtp.pre_fc_norm_embedding.weight",
+                "mtp.pre_fc_norm_hidden.weight",
+            }:
+                continue  # Leave unknown keys to the strict conversion planner.
+            schema[name] = {"shape": list(meta.size), "dtype": _dtype_name(meta.properties.dtype)}
+            text["mtp_num_layers"] = depth
+    return schema
 
 
 def export_checkpoint(
@@ -629,7 +696,7 @@ def export_checkpoint(
         scales.update(name.rsplit(".shard_", 1)[0] + ".weight_scale" for name in ple_shards)
         schema = {name: entry for name, entry in schema.items() if name not in scales}
     if turbo:
-        schema = _turbo_schema(checkpoint, config, schema)
+        schema = _turbo_schema(checkpoint, config, schema, tensors)
         jobs = build_fsdp_turbo_conversions(tensors, schema)
     elif has_lora:
         jobs = build_lora_conversions(tensors, config, schema, read_lora_args(checkpoint, reader))

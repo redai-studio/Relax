@@ -1183,7 +1183,7 @@ def test_turbo_export_only_trims_layers_confirmed_by_checkpoint_config(tmp_path:
     base.mkdir()
     config = {
         "model_type": "qwen4_exp",
-        "text_config": {"num_hidden_layers": 2, "layer_types": ["linear_attention", "full_attention"]},
+        "text_config": {"num_hidden_layers": 2, "layer_types": ["full_attention", "linear_attention"]},
     }
     (base / "config.json").write_text(json.dumps(config))
     keys = [f"model.language_model.layers.{i}.norm.weight" for i in range(2)]
@@ -1192,10 +1192,85 @@ def test_turbo_export_only_trims_layers_confirmed_by_checkpoint_config(tmp_path:
     with pytest.raises(ValueError, match="Missing"):
         export_checkpoint(step, base, output)
     config["text_config"]["num_hidden_layers"] = 1
+    config["text_config"]["layer_types"] = ["indexed_attention"]
     (step / "config.json").write_text(json.dumps(config))
     export_checkpoint(step, base, output)
-    config["text_config"]["layer_types"] = ["linear_attention"]
+    config["text_config"]["layer_types"] = ["full_attention"]
     assert json.loads((output / "config.json").read_text()) == config
     with safe_open(next(output.glob("*.safetensors")), framework="pt") as data:
         assert data.keys() == keys[:1]
         torch.testing.assert_close(data.get_tensor(keys[0]), torch.ones(8))
+
+
+@pytest.mark.parametrize(("depth", "active"), [(2, []), (1, []), (2, [1])])
+@_cpu_only
+def test_turbo_export_ple_override(tmp_path: Path, depth: int, active: list[int]) -> None:
+    base, step, output = tmp_path / "base", tmp_path / "dcp", tmp_path / "hf"
+    base.mkdir()
+    text = {"num_hidden_layers": 2, "ple_layer_ids": [0, 1], "number_of_conv_states": 3}
+    (base / "config.json").write_text(json.dumps({"model_type": "qwen4_exp", "text_config": text}))
+    norm = "model.language_model.layers.0.norm.weight"
+    ple = [f"model.language_model.layers.{i}.ple.key_proj.weight" for i in range(2)]
+    save_file({k: torch.zeros(2) for k in [norm, *ple]}, base / "model.safetensors")
+    keys = [norm, *(ple[i] for i in active)]
+    dcp.save({"app": {"model": {"model." + k: torch.ones(2) for k in keys}}}, checkpoint_id=step)
+    trained = {"num_hidden_layers": depth, "ple_layer_ids": active}
+    (step / "config.json").write_text(json.dumps({"text_config": trained}))
+    export_checkpoint(step, base, output)
+    assert json.loads((output / "config.json").read_text())["text_config"] == {
+        **trained,
+        "number_of_conv_states": 3 if active else 1,
+    }
+    with safe_open(next(output.glob("*.safetensors")), framework="pt") as data:
+        assert set(data.keys()) == set(keys)
+
+
+@pytest.mark.parametrize("qwen4", [False, True])
+@_cpu_only
+def test_turbo_export_extra_head_and_mtp(tmp_path: Path, qwen4: bool) -> None:
+    base, step, output = tmp_path / "base", tmp_path / "dcp", tmp_path / "hf"
+    base.mkdir()
+    config = {"model_type": "qwen4_exp", "text_config": {}} if qwen4 else {"model_type": "qwen3"}
+    config["tie_word_embeddings"] = True
+    (base / "config.json").write_text(json.dumps(config))
+    embed = "model.language_model.embed_tokens.weight" if qwen4 else "model.embed_tokens.weight"
+    save_file({embed: torch.zeros(4, 2)}, base / "model.safetensors")
+    state = {embed: torch.ones(4, 2), "lm_head.weight": torch.full((4, 2), 2.0)}
+    if qwen4:
+        state["mtp.layers.0.input_layernorm.weight"] = torch.ones(2)
+        state["mtp.fc_hidden.weight"] = torch.eye(2)
+    dcp.save({"app": {"model": {"model." + k: v for k, v in state.items()}}}, checkpoint_id=step)
+    if qwen4:
+        with pytest.raises(ValueError, match=r"Unexpected FSDPTurbo .*\.mtp\."):
+            export_checkpoint(step, base, output)
+        (step / "config.json").write_text(json.dumps({"text_config": {"mtp_num_layers": 1}}))
+    export_checkpoint(step, base, output)
+    result = json.loads((output / "config.json").read_text())
+    assert result["tie_word_embeddings"] is False
+    if qwen4:
+        assert result["text_config"]["mtp_num_layers"] == 1
+    with safe_open(next(output.glob("*.safetensors")), framework="pt") as data:
+        torch.testing.assert_close({k: data.get_tensor(k) for k in data.keys()}, state)
+
+
+@pytest.mark.parametrize(
+    ("name", "error"),
+    [
+        ("lm_head.weight", "shape mismatch"),
+        ("mtp.layers.1.norm.weight", "Invalid FSDPTurbo MTP layer"),
+        ("mtp.unknown.weight", "Unexpected FSDPTurbo"),
+        ("model.unknown.weight", "Unexpected FSDPTurbo"),
+    ],
+)
+@_cpu_only
+def test_turbo_export_rejects_invalid_extra_weights(tmp_path: Path, name: str, error: str) -> None:
+    base, step = tmp_path / "base", tmp_path / "dcp"
+    base.mkdir()
+    (base / "config.json").write_text(json.dumps({"model_type": "qwen4_exp"}))
+    embed = "model.language_model.embed_tokens.weight"
+    save_file({embed: torch.zeros(4, 2)}, base / "model.safetensors")
+    state = {"model." + embed: torch.ones(4, 2), "model." + name: torch.ones(2)}
+    dcp.save({"app": {"model": state}}, checkpoint_id=step)
+    (step / "config.json").write_text(json.dumps({"mtp_num_layers": 1}))
+    with pytest.raises(ValueError, match=error):
+        export_checkpoint(step, base, tmp_path / "hf")

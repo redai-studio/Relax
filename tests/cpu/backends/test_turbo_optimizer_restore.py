@@ -57,8 +57,8 @@ def test_local_swap_dcp_restores_moments_without_replacing_buffers(tmp_path, mon
     model = torch.nn.Linear(3, 2, bias=False)
     param = model.weight
 
-    def make_optimizer():
-        opt = torch.optim.AdamW([param], lr=0.02)
+    def make_optimizer(lr: float):
+        opt = torch.optim.AdamW([param], lr=lr)
         opt._backend = None
         opt.param_to_cpu_states_map = {param: {"exp_avg": torch.zeros_like(param), "exp_avg_sq": None}}
         opt.state[param]["exp_avg"] = torch.empty_like(param)
@@ -66,17 +66,18 @@ def test_local_swap_dcp_restores_moments_without_replacing_buffers(tmp_path, mon
         opt.state[param]["exp_avg_sq"] = torch.zeros_like(param)
         return opt
 
-    old = make_optimizer()
+    old = make_optimizer(lr=0.02)
     old.param_groups[0]["step"] = torch.tensor(11)
     old.param_to_cpu_states_map[param]["exp_avg"].fill_(3)
     old.state[param]["exp_avg_sq"].fill_(7)
     released = old.state[param]["exp_avg"]
     dcp.save({"app": checkpoint._AppState(model, old, 10)}, checkpoint_id=tmp_path)
     assert old.state[param]["exp_avg"] is released
-    new = make_optimizer()
+    new = make_optimizer(lr=0.05)
     host = new.param_to_cpu_states_map[param]["exp_avg"]
     resident = new.state[param]["exp_avg_sq"]
     assert checkpoint._load_dcp(str(tmp_path), model, new) == 11
+    assert new.param_groups[0]["lr"] == 0.02
     assert new.param_groups[0]["step"].item() == 11
     assert new.state[param]["exp_avg"].untyped_storage().nbytes() == 0
     assert new.state[param]["exp_avg_sq"] is resident
