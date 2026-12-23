@@ -73,7 +73,7 @@ def _final_answer(text: str, *, allow_plain: bool = False) -> str | None:
     # is eligible; arbitrary prose with an embedded box is not.
     if "\n" in text:
         return None
-    if re.match(r"^(?:the\s+)?(?:final\s+)?answer\s*(?:is\s+|:\s*)", text, re.I):
+    if re.match(r"^(?:the\s+)?(?:final\s+)?answer\s*(?:is\s+|:\s*)", text, re.IGNORECASE):
         return text or None
     residue = re.sub(r"\\[a-zA-Z]+", "", text)
     if re.fullmatch(r"[\d\s.{}()\[\]+*/^=_%$\\-]+", residue) or re.fullmatch(r"[\w -]+", text):
@@ -91,11 +91,11 @@ def _boxed_answer(text: str) -> str | None:
         depth += (text[index] == "{") - (text[index] == "}")
         if depth == 0:
             # A box in a rejected calculation is not the final answer.
-            if re.search(r"\b(?:not|incorrect|wrong)\b", text, re.I):
+            if re.search(r"\b(?:not|incorrect|wrong)\b", text, re.IGNORECASE):
                 return None
             suffix = text[index + 1 :].strip().strip(".$ ")
             suffix = re.sub(r"^\\[)\]]\s*", "", suffix)
-            if suffix and not re.fullmatch(_UNITS, suffix, re.I):
+            if suffix and not re.fullmatch(_UNITS, suffix, re.IGNORECASE):
                 return None
             return text[start:index]
     return None
@@ -116,7 +116,7 @@ def _canonical_answer(text: str) -> tuple[str, str]:
             # in "the answer is a square" would become choice A.
             r"\(?((?-i:[A-Z])|(?-i:[a-z])(?=[.,:;)]|$))\)?(?=[\s.,:;)]|$)",
             text,
-            re.I,
+            re.IGNORECASE,
         )
     ]
     leading = re.match(
@@ -131,13 +131,13 @@ def _canonical_answer(text: str) -> tuple[str, str]:
     if choices:
         choices.extend(re.findall(r"\b(?:or|and)\s+\(?([A-Z])\)?\b", text))
         choices.extend(choice.upper() for choice in re.findall(r"\b(?:or|and)\s+\(?([a-z])\)?(?=[.,;)]|$)", text))
-    if choices and len(set(choices)) == 1 and not re.search(r"\b(?:not|incorrect|wrong)\b", text, re.I):
+    if choices and len(set(choices)) == 1 and not re.search(r"\b(?:not|incorrect|wrong)\b", text, re.IGNORECASE):
         # A trailing "option B" is affirmative only in explicit answer wording.
         if leading or re.search(
             r"\b(?:corresponds to (?:option|choice)|answer\s*(?:is|:)(?:\s+option)?)\s+[A-Z]\b"
             r"|\((?:option|choice)\s+[A-Z]\)\.?$|^(?:option|choice)\s+[A-Z]\.?$",
             text,
-            re.I,
+            re.IGNORECASE,
         ):
             return "choice", choices[0]
     if choices:
@@ -155,14 +155,14 @@ def _canonical_answer(text: str) -> tuple[str, str]:
         r"(?:(?:(?:correct|final)\s+)?answer|total(?:\s+number(?:\s+of\s+[A-Za-z\s]+)?)?)"
         r"\s*(?:is\s+|:\s*)(.+)$",
         text,
-        re.I,
+        re.IGNORECASE,
     )
     if conclusion:
         return _canonical_answer(conclusion[1])
     # A final displayed expression or an explicit final quantity statement
     # is also a conclusion; intermediate equations remain outside scoring.
     display = re.search(r"(?:\$\$([^$]*)\$\$|\\\[((?:(?!\\\]).)*)\\\])\.?$", text)
-    if display and not re.search(r"\b(?:not|incorrect|wrong)\b", text, re.I):
+    if display and not re.search(r"\b(?:not|incorrect|wrong)\b", text, re.IGNORECASE):
         # Restrict to the last display, rather than spanning earlier blocks.
         expression = next(part for part in display.groups() if part is not None)
         if "$" not in expression and r"\]" not in expression:
@@ -172,12 +172,14 @@ def _canonical_answer(text: str) -> tuple[str, str]:
     count = re.match(
         r"^There (?:are|is|will be) (\d+|" + "|".join(_COUNTS.values()) + r")\b(?!\.\d)([^.!?:]*)(?:[.!?:]|$)",
         text,
-        re.I,
+        re.IGNORECASE,
     )
     if (
         count
-        and not re.search(r"\d|\b(?:and|or|not)\b", count[2], re.I)
-        and not re.search(r"\b(?:there (?:are|is|will be)|total is|actually|instead)\b", text[count.end() :], re.I)
+        and not re.search(r"\d|\b(?:and|or|not)\b", count[2], re.IGNORECASE)
+        and not re.search(
+            r"\b(?:there (?:are|is|will be)|total is|actually|instead)\b", text[count.end() :], re.IGNORECASE
+        )
     ):
         value = count[1].lower()
         return "math", str(next((n for n, word in _COUNTS.items() if word == value), value))
@@ -185,14 +187,14 @@ def _canonical_answer(text: str) -> tuple[str, str]:
         r"(?:^|[.!?]\s+)(?:The\s+)?(?:length|area|volume|measure|value)"
         r"(?:\s+of)?\s+[A-Za-z\s]+\s+is\s+([^.!?]+)\.?$",
         text,
-        re.I,
+        re.IGNORECASE,
     )
     if quantity:
         kind, value = _canonical_answer(quantity[1])
         if kind == "math":
             return kind, value
     text = re.sub(
-        r"^(?:Therefore,?\s*)?(?:the\s+)?(?:correct\s+)?answer\s*(?:is\s+|:\s*)", "", text, flags=re.I
+        r"^(?:Therefore,?\s*)?(?:the\s+)?(?:correct\s+)?answer\s*(?:is\s+|:\s*)", "", text, flags=re.IGNORECASE
     ).rstrip(".")
     if (text.startswith(r"\(") and text.endswith(r"\)")) or (text.startswith(r"\[") and text.endswith(r"\]")):
         text = text[2:-2].strip()
@@ -201,8 +203,8 @@ def _canonical_answer(text: str) -> tuple[str, str]:
     text = text.replace("−", "-").replace("π", r"\pi")
     text = re.sub(r"\\[,;! ]", "", text)
     text = re.sub(r"\^\s*\{?\\circ\}?", "°", text)
-    text = re.sub(r"\\(?:text|mathrm)\{\s*(" + _UNITS + r")\s*\}", r"\1", text, flags=re.I)
-    text = re.sub(r"(?<=[\d}])\s*" + _UNITS + r"(?:\^?\{?[23]\}?)?$", "", text, flags=re.I).strip()
+    text = re.sub(r"\\(?:text|mathrm)\{\s*(" + _UNITS + r")\s*\}", r"\1", text, flags=re.IGNORECASE)
+    text = re.sub(r"(?<=[\d}])\s*" + _UNITS + r"(?:\^?\{?[23]\}?)?$", "", text, flags=re.IGNORECASE).strip()
     text = re.sub(r"^(?:\\angle\s*)?(?:[A-Z]{1,3}|[a-z])\s*=\s*", "", text)
     # Let math_verify interpret LaTeX commands, while rejecting surrounding prose.
     residue = re.sub(r"\\[a-zA-Z]+|\bpi\b", " ", text)

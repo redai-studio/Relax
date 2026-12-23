@@ -3,7 +3,7 @@
 import re
 
 
-ANS_TAG = re.compile(r"<answer>\s*(.*?)\s*</answer>", re.S)
+ANS_TAG = re.compile(r"<answer>\s*(.*?)\s*</answer>", re.DOTALL)
 
 
 def extract_answer(text: str) -> str:

@@ -180,7 +180,7 @@ def _accuracy_think_prefix(s: str) -> str:
 def _benchmark_final_answer(response: str) -> str | None:
     text = response.replace("<|im_end|>", "").strip()
     if text.count("<answer>") == text.count("</answer>") == 1:
-        match = re.search(r"<answer>(.*?)</answer>\s*$", text, re.S)
+        match = re.search(r"<answer>(.*?)</answer>\s*$", text, re.DOTALL)
         return match[1].strip() if match else None
     if "<answer>" in text or "</answer>" in text:
         return None
@@ -220,7 +220,7 @@ def get_openr1mm_benchmark_accuracy(response: str, spec: dict[str, Any]) -> floa
         match = re.fullmatch(r"(?:[Tt]he answer is\s+|[Oo]ption\s+)?\(?([A-Z])\)?[.]?", answer)
         if match:
             return float(ord(match[1]) - ord("A") == spec["correct_index"])
-        match = re.fullmatch(r"\(?([A-Z])\)?[.:：、)]\s*(.+)", answer, re.S)
+        match = re.fullmatch(r"\(?([A-Z])\)?[.:：、)]\s*(.+)", answer, re.DOTALL)
         if match:
             index = ord(match[1]) - ord("A")
             return float(

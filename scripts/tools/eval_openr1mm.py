@@ -54,7 +54,9 @@ def canonical_answer(text: str) -> tuple[str, str]:
     leading = re.match(r"^([A-Z])(?:[.:]\s|$)", text)
     if leading:
         return "letter", leading[1]
-    text = re.sub(r"^(?:Therefore,?\s*)?(?:So\s+)?(?:the\s+)?(?:correct\s+)?answer\s+is\s+", "", text, flags=re.I)
+    text = re.sub(
+        r"^(?:Therefore,?\s*)?(?:So\s+)?(?:the\s+)?(?:correct\s+)?answer\s+is\s+", "", text, flags=re.IGNORECASE
+    )
     text = text.rstrip(".")
     text = text.replace("\\\\", "\\")
     latex = re.findall(r"\\\((.*?)\\\)|\$(.*?)\$", text)
@@ -63,7 +65,7 @@ def canonical_answer(text: str) -> tuple[str, str]:
         outside = re.sub(r"\\\(.*?\\\)|\$.*?\$", "", text)
         if (re.search(r"\d|\\pi", expr) and not re.search(r"\d", outside)) or not outside.strip():
             return "math", expr
-    text = re.sub(r"(?<=\d)\s*(?:°|degrees?|cm|km|mm|meters?|metres?|units?)$", "", text, flags=re.I)
+    text = re.sub(r"(?<=\d)\s*(?:°|degrees?|cm|km|mm|meters?|metres?|units?)$", "", text, flags=re.IGNORECASE)
     # Do not feed arbitrary prose to math_verify: it can extract an unrelated number.
     residue = re.sub(r"\\(?:frac|sqrt|pi|times|cdot|left|right|boxed)|\bpi\b", "", text)
     if re.search(r"\d|π|\\pi", text) and re.fullmatch(r"[\d\s.{}()\[\]+*/^=_%\\π√−-]+", residue or " "):
