@@ -48,7 +48,7 @@ def test_worker_capability_controls_hf_reference_transport(monkeypatch, processo
     )
     retained, descriptor = transport.split(inputs, rendered, "test")
     assert SFT_HF_IMAGE_REBUILD_SUPPORTED not in retained
-    assert retained["image_grid_thw"] is grid
+    assert torch.equal(retained["image_grid_thw"], grid)
     if supported:
         assert "pixel_values" not in retained
         assert descriptor["kind"] == HF_PROCESSOR_IMAGE_DESCRIPTOR_KIND
