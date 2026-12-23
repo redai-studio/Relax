@@ -197,4 +197,4 @@ ray job submit ${RAY_NO_WAIT:+--no-wait} \
     "${SFT_ARGS[@]}" \
     "${PERF_ARGS[@]}" \
     "${OPTIMIZER_ARGS[@]}" \
-    "${METRICS_ARGS[@]}" 2>&1 | tee "${SCRIPT_DIR}/log/${EXP_NAME}-${now}.log"
+    "${METRICS_ARGS[@]}" "$@" 2>&1 | tee "${SCRIPT_DIR}/log/${EXP_NAME}-${now}.log"
