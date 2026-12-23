@@ -278,7 +278,7 @@ def _micro_batch_id_for(record: CaptureRecord) -> str | None:
     if record.actor_step_id is None:
         return None
     if record.captured_micro_batch_ids:
-        return sorted(record.captured_micro_batch_ids)[0]
+        return min(record.captured_micro_batch_ids)
     return format_micro_batch_id(0)
 
 
