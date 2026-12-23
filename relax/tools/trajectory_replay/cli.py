@@ -147,7 +147,7 @@ def _select_matching_bundle(hits: list[Path], selector: str) -> Path:
         needs_complete = len(hits) > 1 or cohort_expected_ranks(parent) is not None
         if needs_complete and not _cohort_complete(parent):
             raise ValueError(f"cohort {parent} is incomplete (missing COMPLETE) for {selector}")
-        return sorted(hits, key=lambda path: path.name)[0]
+        return min(hits, key=lambda path: path.name)
     if len(hits) == 1:
         return hits[0]
     names = ", ".join(path.name for path in hits)

@@ -659,7 +659,7 @@ def _cjk_torn_tail() -> bytes:
     # iteration would raise from the line iterator and bypass the json guard.
     row = dict(TRAJECTORY_ROW, sample_export_id="2001", label="中文")
     encoded = json.dumps(row, ensure_ascii=False).encode("utf-8")
-    char_start = encoded.index("中".encode("utf-8"))
+    char_start = encoded.index("中".encode())
     return encoded[: char_start + 2]  # keep only the first 2 of the 3 bytes
 
 

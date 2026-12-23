@@ -15,22 +15,21 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  bypass:
-    name: Check CI bypass
+  runners:
+    name: Select runners
     permissions:
       contents: read
-      issues: read
-      pull-requests: read
-    uses: ./.github/workflows/check-bypass.yml
-    with:
-      target: gpu-unit
+      statuses: read
+    uses: ./.github/workflows/select-runners.yml
 
   unittest:
-    needs: bypass
-    # A failed gate must run the tests, never grant an exemption.
-    if: ${{ !cancelled() && (needs.bypass.result != 'success' || needs.bypass.outputs.can-skip != 'true') }}
+    needs: runners
+    if: ${{ !cancelled() }}
     name: ${{ matrix.name }}
-    runs-on: [self-hosted, linux, x64, h20, gpu]
+    runs-on: >-
+      ${{ fromJSON(needs.runners.outputs.use-all-runners == 'true'
+          && '["self-hosted", "linux", "x64", "h20", "gpu"]'
+          || '["self-hosted", "linux", "x64", "h20", "gpu", "external"]') }}
     timeout-minutes: 190
     strategy:
       fail-fast: false
@@ -39,15 +38,19 @@ jobs:
           - suite: cpu
             name: Unit Tests (CPU)
             gpus: 0
-            pytest-args: tests/cpu examples/chunkflow/test/cpu -n 6 --dist loadfile --max-worker-restart=0
+            pytest-args: tests/cpu examples/chunkflow/test/cpu -n 12 --dist loadfile --max-worker-restart=0
           - suite: gpux1
             name: Unit Tests (H20, 1 GPU)
             gpus: 1
-            pytest-args: tests/ examples/chunkflow/test/gpu --ignore=tests/cpu --ignore=tests/gpux4 -n 3 --dist loadfile --max-worker-restart=0
+            pytest-args: tests/ examples/chunkflow/test/gpu --ignore=tests/cpu --ignore=tests/gpux2 --ignore=tests/gpux4 --ignore=tests/npu -n 12 --dist loadfile --max-worker-restart=0
+          - suite: gpux2
+            name: Unit Tests (H20, 2 GPUs)
+            gpus: 2
+            pytest-args: tests/gpux2 -n 8 --dist loadfile --max-worker-restart=0
           - suite: gpux4
             name: Unit Tests (H20, 4 GPUs)
             gpus: 4
-            pytest-args: tests/gpux4
+            pytest-args: tests/gpux4 -n 8 --dist loadfile --max-worker-restart=0
     env:
       CI_CONTAINER_NAME: relax-unittest-${{ matrix.suite }}-${{ github.run_id }}-${{ github.run_attempt }}
       ARTIFACT_NAME: unittest-${{ matrix.suite }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -94,16 +97,14 @@ jobs:
           if (( GPU_COUNT > 0 )); then
             runtime_args=(--gpus "\"device=${CI_DEVICES:?Missing device allocation}\"")
           else
-            runtime_args=(
-              --env CUDA_VISIBLE_DEVICES= --env NVIDIA_VISIBLE_DEVICES=void
-              --env OMP_NUM_THREADS=1 --env MKL_NUM_THREADS=1 --env OPENBLAS_NUM_THREADS=1
-            )
+            runtime_args=(--env CUDA_VISIBLE_DEVICES= --env NVIDIA_VISIBLE_DEVICES=void)
           fi
 
           # Keep network, IPC and /tmp private for parallel Ray/NCCL tests.
           docker create --pull never --rm --init \
             --name "$CI_CONTAINER_NAME" \
             "${runtime_args[@]}" \
+            --env OMP_NUM_THREADS=1 --env MKL_NUM_THREADS=1 --env OPENBLAS_NUM_THREADS=1 \
             --shm-size=32g \
             -v "$GITHUB_WORKSPACE:/source:ro" \
             -v "$ARTIFACT_DIR:/artifacts" \
@@ -159,6 +160,90 @@ jobs:
         run: |
           if docker inspect "$CI_CONTAINER_NAME" >/dev/null 2>&1; then
             docker logs "$CI_CONTAINER_NAME" > "$ARTIFACT_DIR/container.log" 2>&1 || true
+            flock -w 60 /tmp/relax-ci-container-cleanup.lock docker rm --force "$CI_CONTAINER_NAME"
+          fi
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: ${{ runner.temp }}/${{ env.ARTIFACT_NAME }}/
+          if-no-files-found: warn
+          retention-days: 14
+
+  npu-unittest:
+    needs: runners
+    if: ${{ !cancelled() }}
+    name: Unit Tests (910C, 2 NPUs)
+    runs-on: >-
+      ${{ fromJSON(needs.runners.outputs.use-all-runners == 'true'
+          && '["self-hosted", "linux", "ARM64", "910c", "npu"]'
+          || '["self-hosted", "linux", "ARM64", "910c", "npu", "external"]') }}
+    timeout-minutes: 190
+    env:
+      CI_CONTAINER_NAME: relax-unittest-npu-${{ github.run_id }}-${{ github.run_attempt }}
+      ARTIFACT_NAME: unittest-npu-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Prepare local test image
+        id: image
+        uses: ./.github/actions/prepare-image
+        timeout-minutes: 120
+        with:
+          dockerfile: docker/Dockerfile.npu_turbo
+          platform: linux/arm64
+          build-args: |
+            NO_PROXY=localhost,127.0.0.1,::1,mirrors.tuna.tsinghua.edu.cn
+            SOC_VERSION=ascend910_9392
+            SOC_VERSION_FOR_SGL_BUILD=Ascend910_9392
+          hash-key: ${{ hashFiles('docker/Dockerfile.npu_turbo', '.dockerignore', 'requirements.txt', 'docker/npu_patch/fsdp_turbo/**', 'docker/patch/sglang-router/**', 'docker/scripts/build_sglang_router.sh', '.github/actions/prepare-image/action.yml') }}
+
+      - name: Acquire test devices
+        id: devices
+        uses: ./.github/actions/acquire-devices
+        timeout-minutes: 35
+        with:
+          backend: ascend
+          count: 2
+          timeout: 1800
+
+      - name: Run unit tests
+        timeout-minutes: 20
+        env:
+          CI_IMAGE: ${{ steps.image.outputs.image-id }}
+          CI_DEVICES: ${{ steps.devices.outputs.devices }}
+          ARTIFACT_DIR: ${{ runner.temp }}/${{ env.ARTIFACT_NAME }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$ARTIFACT_DIR"
+          # Keep the Turbo entrypoint so pytest inherits the CANN and fused operator environments.
+          docker run --pull never --rm --init \
+            --name "$CI_CONTAINER_NAME" \
+            --runtime ascend \
+            --shm-size=32g \
+            -v "$GITHUB_WORKSPACE:/source:ro" \
+            -v "$ARTIFACT_DIR:/artifacts" \
+            --workdir /workspace/Relax \
+            --env "ASCEND_VISIBLE_DEVICES=${CI_DEVICES:?Missing device allocation}" \
+            --env ASCEND_RT_VISIBLE_DEVICES=0,1 \
+            "$CI_IMAGE" bash -eo pipefail -c '
+              cp -a --no-preserve=ownership /source/. /workspace/Relax/
+              export LD_LIBRARY_PATH=/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common:${LD_LIBRARY_PATH:-}
+              npu-smi info
+              python3 -c "import torch, torch_npu; assert torch.npu.device_count() == 2, torch.npu.device_count()"
+              python3 -m pytest tests/npu -v -ra --tb=short --durations=50 --junitxml=/artifacts/junit.xml \
+                2>&1 | tee /artifacts/pytest.log
+            '
+
+      - name: Stop test container
+        if: always()
+        run: |
+          if docker inspect "$CI_CONTAINER_NAME" >/dev/null 2>&1; then
             docker rm --force "$CI_CONTAINER_NAME"
           fi
 

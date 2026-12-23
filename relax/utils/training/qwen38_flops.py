@@ -159,8 +159,8 @@ def _estimate_qwen38_flops(
         # frozen weights' backward work.
         if resolved_ple_freeze[0] is None or resolved_ple_freeze[1] is None:
             logger.warning(
-                "Qwen3.8 MFU cannot score partially frozen PLE buckets (lookup=%s, projections=%s); "
-                "refusing the estimate." % (resolved_ple_freeze[0], resolved_ple_freeze[1])
+                f"Qwen3.8 MFU cannot score partially frozen PLE buckets (lookup={resolved_ple_freeze[0]}, projections={resolved_ple_freeze[1]}); "
+                "refusing the estimate."
             )
             return 0.0
         frozen_ple = [bool(resolved_ple_freeze[0])] + [bool(resolved_ple_freeze[1])] * (len(ple_parameters) - 1)
@@ -238,7 +238,7 @@ def _estimate_qwen38_flops(
                 # config; assuming full attention would bypass the recipe
                 # check below and could mis-score the MTP block.
                 logger.warning(
-                    "Qwen3.8 MFU requires mtp.layer_types to score MTP on backend %r; refusing the estimate." % backend
+                    f"Qwen3.8 MFU requires mtp.layer_types to score MTP on backend {backend!r}; refusing the estimate."
                 )
                 return 0.0
         detach_paths = kwargs.get("mtp_detach_paths", ("embedding", "backbone", "lm-head"))
