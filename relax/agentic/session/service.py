@@ -67,7 +67,7 @@ from relax.agentic.runner import (
     load_agent_app_spec_from_args,
 )
 from relax.agentic.session.admission import compute_reservation_tokens
-from relax.agentic.session.admission_coordinator import AdmissionCoordinator, RayAdmissionClient
+from relax.agentic.session.admission_coordinator import AdmissionCoordinator, RankHint, RayAdmissionClient
 from relax.agentic.session.replay import ReplayHoldings, validate_reference_exports
 from relax.agentic.session.state import (
     InflightRequest,
@@ -1602,6 +1602,7 @@ class _SessionRecord:
     result_cell: _SessionResultCell
     rollout_id: int = 0
     next_ir_sequence: int = 0
+    last_dp_rank: RankHint | None = None
     forest: Optional[SessionForest] = None
     phase: SessionPhase = SessionPhase.ACTIVE
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -3178,26 +3179,34 @@ class AgenticSessionShard:
                 )
 
     @asynccontextmanager
-    async def _sglang_request_permit(self):
+    async def _sglang_request_permit(self, hint: RankHint | None = None):
         """Hold one fleet request permit around backend execution."""
 
-        permit_id = uuid4().hex
-        acquire_ref = self._sglang_request_limiter.acquire_request_permit.remote(permit_id)
-        try:
-            acquired = await asyncio.shield(acquire_ref)
-        except asyncio.CancelledError:
-            cleanup_task = asyncio.create_task(
-                self._release_sglang_request_permit_after_cancel(acquire_ref, permit_id),
-                name="sglang-permit-cancel",
-            )
-            self._permit_cleanup_tasks.add(cleanup_task)
-            cleanup_task.add_done_callback(self._discard_successful_permit_cleanup)
-            raise
-        except Exception as error:
-            if _is_ray_task_cancelled(error):
-                raise asyncio.CancelledError() from error
-            await self._cancel_sglang_request_permit(permit_id)
-            raise RuntimeGroupError(f"SGLang permit acquire failed: {type(error).__name__}: {error}") from error
+        for attempt in range(2):
+            permit_id = uuid4().hex
+            acquire = self._sglang_request_limiter.acquire_request_permit.remote
+            acquire_ref = acquire(permit_id) if hint is None else acquire(permit_id, hint)
+            try:
+                acquired = await asyncio.shield(acquire_ref)
+                break
+            except asyncio.CancelledError:
+                cleanup_task = asyncio.create_task(
+                    self._release_sglang_request_permit_after_cancel(acquire_ref, permit_id),
+                    name="sglang-permit-cancel",
+                )
+                self._permit_cleanup_tasks.add(cleanup_task)
+                cleanup_task.add_done_callback(self._discard_successful_permit_cleanup)
+                raise
+            except Exception as error:
+                if _is_ray_task_cancelled(error):
+                    raise asyncio.CancelledError() from error
+                await self._cancel_sglang_request_permit(permit_id)
+                # A lost RPC reply may hide an active permit. Only retry after
+                # confirmed cancellation, with a fresh ID for the new attempt.
+                if attempt == 0 and isinstance(error, ray.exceptions.ActorUnavailableError):
+                    logger.warning("Retrying SGLang permit after transient coordinator failure: %s", error)
+                    continue
+                raise RuntimeGroupError(f"SGLang permit acquire failed: {type(error).__name__}: {error}") from error
         if not acquired:
             raise asyncio.CancelledError()
         try:
@@ -3265,7 +3274,7 @@ class AgenticSessionShard:
             for recovery_attempt in range(2):
                 router_unavailable = False
                 async with self._admission_lease(session, ir):
-                    async with self._sglang_request_permit():
+                    async with self._sglang_request_permit(session.last_dp_rank):
                         managed_kwargs = {}
                         if session.lora_key is not None:
                             async with session.lock:
@@ -3360,6 +3369,19 @@ class AgenticSessionShard:
                                 # the engine's own label is kept for diagnostics only.
                                 result.meta_info["engine_weight_version"] = result.meta_info.get("weight_version")
                                 result.meta_info["weight_version"] = None
+                            rank = result.meta_info.get("dp_rank")
+                            engine = result.meta_info.get("dp_engine_id")
+                            # Standard SGLang reports a local rank. It is unambiguous
+                            # without an engine identity only on a single engine.
+                            if (
+                                rank is not None
+                                and engine is None
+                                and self.args.rollout_num_gpus == self.args.rollout_num_gpus_per_engine
+                            ):
+                                engine = "single"
+                            session.last_dp_rank = (
+                                (engine, rank) if isinstance(engine, str) and isinstance(rank, int) else None
+                            )
                             if observation is not None:
                                 # Count each returned delta before cleanup or a
                                 # superseding generation gate can discard it.

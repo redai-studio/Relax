@@ -11,7 +11,9 @@ def dataclass_cli(func, env_var_prefix: str = "SLIME_SCRIPT_"):
 
     # The dataclass type is the first argument of the function.
     sig = inspect.signature(func)
-    param = list(sig.parameters.values())[0]
+    if not sig.parameters:
+        raise IndexError("dataclass_cli requires a function with at least one parameter")
+    param = next(iter(sig.parameters.values()))
     dataclass_cls = param.annotation
     assert dataclasses.is_dataclass(dataclass_cls)
 

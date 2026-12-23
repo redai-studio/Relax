@@ -63,6 +63,10 @@ def sparse_mla_fwd(
 
     BI = block_I
     NI = tilelang.cdiv(topk, block_I)
+    # TileLang 0.1.12 can alias the reduction workspace with S_shared when
+    # the pipeline is fully unrolled. Keep at least two iterations in the loop.
+    if NI >= 2:
+        num_stages = min(num_stages, NI - 2)
     D = dim
     D_tail = tail_dim
 

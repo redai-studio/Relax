@@ -248,10 +248,10 @@ RUN python -m pip install --no-cache-dir --no-deps \
 
 COPY docker/npu_patch/fsdp_turbo/fsdpturbo.patch /root/Relax/docker/npu_patch/fsdp_turbo/
 
-# Patch base: 86c476bde97f657e0a0a70fd2a093ffbdb61e0cb.
+# Patch base: 9d92ebbf973b7145d3e35477c5da24b1c4ffd43d.
 RUN git clone https://gitcode.com/Ascend/FSDPTurbo.git /root/FSDPTurbo && \
     cd /root/FSDPTurbo && \
-    git checkout 86c476bde97f657e0a0a70fd2a093ffbdb61e0cb && \
+    git checkout 9d92ebbf973b7145d3e35477c5da24b1c4ffd43d && \
     git apply --check /root/Relax/docker/npu_patch/fsdp_turbo/fsdpturbo.patch && \
     git apply /root/Relax/docker/npu_patch/fsdp_turbo/fsdpturbo.patch && \
     pip install -e . --no-deps --no-build-isolation

@@ -400,6 +400,11 @@ class Envs(metaclass=_EnvsMeta):
     # Optional HF export for external consumers; rank-0 gather is expensive and resume never reads it.
     RELAX_FSDPTURBO_CKPT_EXPORT_HF = EnvProperty("RELAX_FSDPTURBO_CKPT_EXPORT_HF", bool, False)
 
+    # ------------- FSDPTurbo colocated RL offload -------------
+    # Reuse pinned host backup buffers across offload/restore cycles; set to "0"
+    # on hosts without spare RAM for the unswappable pinned budget.
+    RELAX_FSDPTURBO_HOST_POOL = EnvProperty("RELAX_FSDPTURBO_HOST_POOL", bool, True, propagate=True)
+
     # ------------- Compiled kernel cache -------------
     # Carry the launcher session through detached Serve replicas to TrainGroup.
     # actor_group.py sets compiler-specific paths only on training actors.

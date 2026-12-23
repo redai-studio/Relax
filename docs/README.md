@@ -59,7 +59,7 @@ docs/
 │   ├── design.md
 │   ├── metrics_service_usage.md
 │   └── ...
-└── index.md                # Root homepage (defaults to Chinese)
+└── index.md                # Root homepage (defaults to English)
 ```
 
 ## Adding New Pages

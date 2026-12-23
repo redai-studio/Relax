@@ -155,12 +155,15 @@ def test_unknown_fields_and_objects_are_not_serialized_or_echoed():
     class Trap:
         def __str__(self):
             pytest.fail("unknown object string conversion")
+            return "<Trap object>"
 
         def __repr__(self):
             pytest.fail("unknown object representation")
+            return "<Trap object>"
 
         def __hash__(self):
             pytest.fail("unknown object hashing")
+            return hash("<Trap object>")
 
     draft = event(new_id())
     for field in ("role", "event_type", "reason_code", "run_id", "recovery_mode", "expected_evidence"):

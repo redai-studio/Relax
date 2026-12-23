@@ -112,6 +112,9 @@
 # comm tag degrades to a log line and release/resume falls back to the
 # memory-saver-only behavior. Set SGLANG_NPU_SLEEP_COMM=1 before rollout
 # startup to enable the comm tag.
+# SGLANG_ENABLE_SMG_GROUP_DP_ROUTING=1 pins numeric X-SMG-Routing-Key
+# values to local attention DP ranks for single-prompt generation on
+# static engines. Explicit routed_dp_rank values take precedence.
 # Apply from the repository root with git apply -p1.
 diff --git a/python/sglang/srt/distributed/parallel_state.py b/python/sglang/srt/distributed/parallel_state.py
 index a824c25..9b52fbb 100644
@@ -159,6 +162,19 @@ diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/en
      freeze_key = get_serving().admin_api_key or get_serving().api_key
      freeze_headers = {}
      if freeze_key:
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 26906fe..e0ecd3a 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -399,6 +399,8 @@ class Envs:
+     SGLANG_ENABLE_REQUEST_DECOMPRESSION = EnvBool(False)
+     # Override parsed request fields from headers.
+     SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES = EnvBool(False)
++    # Trust numeric X-SMG-Routing-Key headers as rollout group IDs.
++    SGLANG_ENABLE_SMG_GROUP_DP_ROUTING = EnvBool(False)
+     # Name prefix of the usage accounting response headers on the kimi_k3 chat
+     # surface (<prefix>-Prompt-Tokens, <prefix>-Cached-Tokens). Empty: not sent.
+     SGLANG_USAGE_HEADER_PREFIX = EnvStr("")
 diff --git a/python/sglang/srt/hardware_backend/npu/attention/ascend_hybrid_linear_attn_backend.py b/python/sglang/srt/hardware_backend/npu/attention/ascend_hybrid_linear_attn_backend.py
 index bcb3d6cf..b0b305df 100644
 --- a/python/sglang/srt/hardware_backend/npu/attention/ascend_hybrid_linear_attn_backend.py
@@ -1446,6 +1462,64 @@ index 75602c090e..6b207cdea9 100644
  
      def check_weights(self, recv_req: CheckWeightsReqInput):
          try:
+diff --git a/python/sglang/srt/managers/tokenizer_manager.py b/python/sglang/srt/managers/tokenizer_manager.py
+index bae4a98..655918a 100644
+--- a/python/sglang/srt/managers/tokenizer_manager.py
++++ b/python/sglang/srt/managers/tokenizer_manager.py
+@@ -1116,6 +1116,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+                 "--enable-strict-thinking"
+             )
+
++        if envs.SGLANG_ENABLE_SMG_GROUP_DP_ROUTING.get():
++            self._maybe_route_smg_group(obj, request)
+         self._validate_routed_dp_rank(obj)
+
+         self._init_req_state(obj, request)
+@@ -2303,6 +2305,44 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+                         except InactivePoolLeaseError:
+                             continue
+
++    def _maybe_route_smg_group(
++        self,
++        obj: Union[GenerateReqInput, EmbeddingReqInput],
++        request: Optional[fastapi.Request],
++    ) -> None:
++        """Pin a single prompt to one local attention DP rank behind legacy SMG."""
++        if (
++            request is None
++            or not isinstance(obj, GenerateReqInput)
++            or obj.routed_dp_rank is not None
++            or obj.batch_size != 1
++            or self.disaggregation_mode != DisaggregationMode.NULL
++        ):
++            return
++
++        # Relax sends a decimal group_index, or a session ID for other traffic.
++        key = request.headers.get("x-smg-routing-key")
++        if not (
++            isinstance(key, str)
++            and 1 <= len(key) <= 20
++            and key.isascii()
++            and key.isdecimal()
++        ):
++            return
++
++        parallel = get_parallel()
++        if (
++            parallel.dp_size != 1
++            or parallel.attn_dp_size <= 1
++            or parallel.elastic_ep_initial_size is not None
++            or get_exec().moe.elastic_ep_backend is not None
++            or self.elastic_worker_count != parallel.attn_dp_size
++        ):
++            return
++
++        # Use the raw group ID to avoid reusing the host hash's low bits.
++        obj.routed_dp_rank = int(key) % parallel.attn_dp_size
++
+     def _validate_routed_dp_rank(self, obj) -> None:
+         """Check an explicit DP pin against the width that is live right now."""
+         if not isinstance(obj, GenerateReqInput) or obj.routed_dp_rank is None:
 diff --git a/python/sglang/srt/mem_cache/memory_pool.py b/python/sglang/srt/mem_cache/memory_pool.py
 index 0346c15a..63d96ecf 100644
 --- a/python/sglang/srt/mem_cache/memory_pool.py

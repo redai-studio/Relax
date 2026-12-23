@@ -570,6 +570,7 @@ SFT also uses the general dataset flags from [Data Configuration](#data-configur
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `--eval-interval` | int | None | Evaluation interval in rollout rounds for online RL, or completed optimizer steps for offline training. |
+| `--eval-rollout-start-ratio` | float [0, 1] | None | For built-in RL and Agentic rollout with Megatron Colocate or Hybrid. Defaults to 1 for ordinary RL and 0 for supported Agentic runs. Use 0 for immediate overlap, 1 to wait for evaluation, or 0.5 to start training generation after at least half the samples across all evaluation datasets finish. Counts include repeats after filtering. Groups count together. Background judging runs independently. An explicit positive value prevents Hybrid from starting the next batch across an evaluation boundary. |
 | `--eval-prompt-data` | str (list) | None | Evaluation datasets in format: `dataset_name /path/to/data.jsonl`. Can specify multiple pairs |
 | `--eval-config` | str | None | Online RL evaluation config in OmegaConf YAML/JSON format; overrides `--eval-prompt-data`. Offline training uses `--eval-prompt-data` or `--eval-size` instead. |
 | `--eval-function-path` | str | None | Evaluation generation function path. When None, uses `--rollout-function-path` |

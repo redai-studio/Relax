@@ -10,6 +10,7 @@ from typing import Any, Callable
 import requests
 
 from relax.distributed.settlement import wait_all
+from relax.engine.rollout.eval_overlap import requires_eval_barrier
 from relax.engine.sft.runtime import is_offline_mode, overlaps_sft_step_tail
 from relax.utils import tracing
 from relax.utils.logging_utils import get_logger
@@ -63,7 +64,7 @@ def check_services_health(args: Namespace, *, managed: bool = False) -> tuple[bo
             else:
                 time.sleep(1)
     except Exception as e:
-        if component_recovery:
+        if component_recovery or requires_eval_barrier(args):
             raise
         logger.warning(
             f"Error checking rollout service: {e}, maybe caused by rollout server failure. "
@@ -94,26 +95,33 @@ def check_services_health(args: Namespace, *, managed: bool = False) -> tuple[bo
     return rollout_only, actor_fwd_only
 
 
-def wait_for_previous_eval(max_wait_seconds: int = 1800) -> None:
+def wait_for_previous_eval(max_wait_seconds: int | None) -> None:
     """Wait for the existing Rollout evaluation before swapping its weights."""
     try:
         rollout_serve_url = get_serve_url("rollout")
         start_time = time.monotonic()
+        # Bound each long poll so a dead peer is still detected.
+        params = {"wait_seconds": 5}
         while True:
-            response = requests.get(f"{rollout_serve_url}/is_eval_done", timeout=10)
+            response = requests.get(f"{rollout_serve_url}/is_eval_done", params=params, timeout=10)
             response.raise_for_status()
-            if response.json().get("done", True):
+            status = response.json()
+            done = status.get("done", True) if max_wait_seconds is not None else status.get("done")
+            if max_wait_seconds is None and not isinstance(done, bool):
+                raise ValueError("Invalid evaluation status")
+            if done:
                 break
             elapsed = time.monotonic() - start_time
-            if elapsed >= max_wait_seconds:
+            if max_wait_seconds is not None and elapsed >= max_wait_seconds:
                 logger.warning(
                     f"Timed out waiting for previous evaluation after {elapsed:.1f}s "
                     f"(max_wait_seconds={max_wait_seconds}), proceeding with weight update."
                 )
                 break
             logger.info("Waiting for previous evaluation to finish before updating weights...")
-            time.sleep(10)
     except Exception as e:
+        if max_wait_seconds is None:
+            raise
         logger.warning(f"Error checking eval status: {e}, proceeding with weight update.")
 
 
@@ -124,7 +132,7 @@ def _end_rollout_update(config: Namespace, step: int, *, managed: bool) -> None:
         response = requests.get(f"{get_serve_url('rollout')}/end_update_weight", timeout=config.rollout_http_timeout)
         response.raise_for_status()
     except Exception as exc:
-        if getattr(config, "inference_recovery", False):
+        if getattr(config, "inference_recovery", False) or requires_eval_barrier(config):
             raise
         logger.warning(f"Error ending update weight for rollout_id {step}: {exc}")
 
@@ -137,6 +145,8 @@ def _evaluate_rollout(config: Namespace, step: int, *, asynchronous: bool, manag
             response = requests.get(f"{rollout_url}/evaluate", params={"train_step": step})
             response.raise_for_status()
         except Exception as exc:
+            if requires_eval_barrier(config):
+                raise
             logger.warning(f"Error during actor post-train evaluation for rollout_id {step}: {exc}")
     finally:
         if asynchronous:
@@ -162,8 +172,14 @@ def complete_inference_step(
         settle(train_group.async_inference_call("finish_training_metrics", step))
         return
     asynchronous = config.fully_async or config.hybrid
+    # Never swap the model underneath an overlapping evaluation.
+    strict_eval = requires_eval_barrier(config)
+    eval_timeout = None if strict_eval else 1800
+    # Without offload the Actor can consume the partition before Rollout
+    # finishes its own evaluation barrier.
+    if asynchronous or (strict_eval and not config.offload_rollout):
+        wait_for_previous_eval(eval_timeout)
     if asynchronous:
-        wait_for_previous_eval()
         started = time.monotonic()
         rollout_only, actor_fwd_only = check_services_health(config, managed=managed)
         settle(train_group.async_inference_call("record_inference_wait", time.monotonic() - started))
@@ -186,6 +202,6 @@ def complete_inference_step(
         settle(train_group.async_inference_call("finish_training_metrics", step))
     _evaluate_rollout(config, step, asynchronous=asynchronous, managed=managed)
     if step + 1 == config.num_rollout:
-        wait_for_previous_eval()
+        wait_for_previous_eval(eval_timeout)
     if asynchronous:
         settle(train_group.async_inference_call("finish_training_metrics", step))

@@ -148,6 +148,21 @@ def maybe_padded_total_lengths(
     return [padded_document_length(t, align) for t in total_lengths]
 
 
+def contiguous_response_slices(
+    seq_end: int, response_length: int, cp_rank: int, shard_length: int
+) -> tuple[slice, slice]:
+    """Return matching slices of rank-local predictor rows and response
+    tokens."""
+    # The rank holding row t - 1 predicts token t, even across a CP boundary.
+    predictor_start = seq_end - response_length - 1
+    shard_start = cp_rank * shard_length
+    start = max(predictor_start, shard_start)
+    stop = min(seq_end - 1, shard_start + shard_length)
+    if stop <= start:
+        return slice(0, 0), slice(0, 0)
+    return slice(start - shard_start, stop - shard_start), slice(start - predictor_start, stop - predictor_start)
+
+
 def zigzag_cp_bounds(length: int, cp_size: int, cp_rank: int) -> tuple[int, tuple[int, int], tuple[int, int]]:
     """Return the padded chunk size and the two half-open ranges owned by this
     rank."""

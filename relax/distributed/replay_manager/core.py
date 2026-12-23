@@ -462,8 +462,8 @@ class ReplayManager:
                 if not refs:
                     raise RuntimeError("Reference mode: missing replay manifest")
                 validate_sample(refs, sample.tokens, sample.response_length if "sampling" in refs else None)
-                for kind, field in FIELDS.items():
-                    if field in required_fields and kind not in refs:
+                for kind, field_name in FIELDS.items():
+                    if field_name in required_fields and kind not in refs:
                         raise RuntimeError(f"Reference mode is missing {kind} replay")
                 values.append(refs)
             return {REFERENCE_FIELD: values}

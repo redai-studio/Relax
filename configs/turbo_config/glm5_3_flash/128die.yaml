@@ -1,0 +1,92 @@
+# GLM-5.3-Flash (full 45L), 8x 910C hosts = 64 physical cards / 128 logical dies.
+# EP=16 stays 100% intra-node (16 dies/host over HCCS) while E-FSDP=8 shards experts across 8 hosts.
+# Paths and step count come from Relax CLI flags.
+# FP32 offloaded optimizer parameters and BF16 FSDP compute.
+relax_performance:
+  adamw_fused: true
+model:
+  num_hidden_layers: 45
+  torch_dtype: fp32
+  attn_implementation: eager
+  dsa_implementation: sfa
+  indexer_implementation: triton
+  npu_fused_attention: 1
+  use_fused_clipped_swiglu: true
+optimizer:
+  optimizer_type: AdamW
+  weight_decay: 0.01
+  adam_beta1: 0.9
+  adam_beta2: 0.999
+  adam_epsilon: 1.0e-8
+  lr: 1.0e-5
+  warmup_ratio: 0.0
+  lr_scheduler_type: CosineAnnealingLR
+  min_lr: 1.0e-5
+  clip_grad: 1.0
+  clip_grad_norm_type: 2.0
+run:
+  seed: 42
+  max_steps: -1  # Relax drives the step count (T_max = --num-rollout or epoch steps for SFT).
+  logging_steps: 1
+data:
+  batch_size: 1
+  is_multimodal: true
+  max_seq_length: 32768
+distributed:
+  data_parallel_size: 1
+  fully_shard_parallel_size: 128
+  tensor_parallel_size: 1
+  ulysses_parallel_size: 1
+  kcp_parallel_size: 1
+  kv_allgather_parallel_size: 1
+  expert_parallel_size: 16
+  expert_fully_shard_parallel_size: 8
+  expert_data_parallel_size: 1
+  fsdp_plan:
+    # Populated dynamically by _exclude_frozen_visual_from_fsdp when model.visual is fully frozen.
+    ignored_modules: []
+    apply_modules:
+      model.language_model.embed_tokens: {}
+      model.language_model.layers.{*}: {}
+      lm_head: {}
+    hook_modules:
+      - model.language_model.layers.{*}
+    num_to_forward_prefetch: 1
+    num_to_backward_prefetch: 1
+    param_dtype: bf16
+    reduce_dtype: fp32
+    output_dtype: bf16
+    cast_forward_inputs: true
+    cpu_offload: true
+    fsdp_implementation: native
+    pin_memory: false
+  ep_plan:
+    apply_modules:
+      - model.language_model.layers.{*}.mlp.experts
+    dispatcher: custom_ep_forward_fused
+    fixed_router: false
+  cp_plan:
+    ulysses_function_patches: []
+    kcp_function_patches: []
+    kv_allgather_function_patches: []
+    loss_function_patches: []
+module_patches: []
+memory:
+  chunk_loss: false
+  recompute: true
+  recompute_plan:
+    use_reentrant: false
+    flatten_inputs: true
+    swap_inputs: true
+    apply_modules:
+      - model.language_model.layers.{*}
+  swap_plan:
+    capacity_mb: 1024
+    keep_rate: 0.0
+    enable_prefetch: false
+    eviction_policy: fifo
+    cpu_arena_slab_size_mb: null
+    cpu_arena_pool_policy: none
+    pin_memory: false
+quantization:
+  quantization_plan: null
