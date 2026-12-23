@@ -1,10 +1,14 @@
-# DeepSeek V4.1 Flash-1017 多模态权重转换
+# DeepSeek V4.1 Flash 多模态权重转换（1017 和 1214）
 
 [English](./README.en.md)
 
-DeepSeek-V4.1-Flash-1017 的视觉头（包括视觉编码器 ViT 和对齐层 aligner）在 Relax 中默认冻结，目前不支持训练视觉头。
+**Relax 已支持 DeepSeek-V4.1-Flash-1214。** 1214 与 1017 的权重转换流程、训练启动方式以及 SFT 和 OpenR1 GRPO 训练配置均一致。
 
-两个 128 卡示例均在 Hopper / CUDA 13 上使用完整的 1017 多模态模型进行 BF16 训练，OpenR1 GRPO 的 rollout 也使用 BF16。若单独部署官方 1017 作为 GenRM，可将 judge 的 `model_path` 指向原始混合精度 HF 快照。[Hopper 镜像](../../../../docker/README.md) · [SFT](../scripts/run-deepseek-v4.1-flash-1017-sft-128xh800.sh) · [OpenR1 GRPO](../scripts/run-deepseek-v4.1-flash-1017-openr1mm-128xh800.sh)
+下文以 1017 为例。使用 1214 时，将模型目录名中的 `1017` 替换为 `1214`，启动训练前设置 `export HF_CKPT="$MODEL_DIR/DeepSeek-V4.1-Flash-1214-bf16-vision"`。两个启动脚本的文件名仍保留 `1017`。切换版本时，请使用新的 `EXP_NAME` 或 `SAVE_DIR`，避免从旧版本的 checkpoint 续训。
+
+两个版本的视觉头（包括视觉编码器 ViT 和对齐层 aligner）在 Relax 中默认冻结，目前不支持训练视觉头。
+
+两个 128 卡示例均在 Hopper / CUDA 13 上使用完整的多模态模型进行 BF16 训练，OpenR1 GRPO 的 rollout 也使用 BF16。若单独部署官方 1017 作为 GenRM，可将 judge 的 `model_path` 指向原始混合精度 HF 快照。[Hopper 镜像](../../../../docker/README.md) · [SFT](../scripts/run-deepseek-v4.1-flash-1017-sft-128xh800.sh) · [OpenR1 GRPO](../scripts/run-deepseek-v4.1-flash-1017-openr1mm-128xh800.sh)
 
 SFT 的 `PROMPT_DATA` 和可选的 `VAL_DATA` 指向多模态 JSONL，使用 `messages` 和 `images` 字段，工具定义放在可选的 `tools` 中。OpenR1 原始数据先转换为含 `prompt`、`image`、`label` 的 Parquet，再拆成互不重叠的训练集和验证集，分别传给 `PROMPT_DATA` 和 `EVAL_DATA`。[OpenSearch-VL 数据准备](../../../opensearch_vl/data-preparation.md) · [OpenR1 格式转换](../../../../scripts/tools/process_openr1.py)
 

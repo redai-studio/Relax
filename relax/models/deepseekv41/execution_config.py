@@ -78,6 +78,7 @@ def configure_execution_runtime(provider: Any, args: Namespace) -> None:
         ("hf_checkpoint", "v41_hf_checkpoint", None),
         ("v41_engram_table_mode", "v41_engram_table_mode", Envs.RELAX_DSV41_ENGRAM_TABLE_MODE),
         ("qkv_format", "v41_qkv_format", "bshd"),
+        ("v41_freeze_router", "v41_freeze_router", False),
         ("v41_reuse_deepep_combine", "v41_reuse_deepep_combine", False),
         ("allgather_cp", "v41_allgather_cp", False),
         ("use_rollout_indexer_replay", "v41_indexer_replay", False),

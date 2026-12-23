@@ -79,6 +79,8 @@ def log_perf_data_raw(
                 only_train_params_name_list=args.only_train_params_name_list,
                 qsa_indexer_loss_coeff=getattr(args, "qsa_indexer_loss_coeff", 0.0),
             )
+            if getattr(args, "v41_freeze_router", False):
+                estimate_kwargs["v41_freeze_router"] = True
             for name in ("enable_mtp_training", "mtp_num_layers", "mtp_detach_paths", "mtp_only_training"):
                 if hasattr(args, name):
                     estimate_kwargs[name] = getattr(args, name)

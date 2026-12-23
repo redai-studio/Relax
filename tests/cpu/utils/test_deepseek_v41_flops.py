@@ -51,19 +51,20 @@ def flops(cfg, lengths=(3, 5), **kwargs):
     return FlopsCounter(cfg).estimate(list(lengths), 1.0, **kwargs)[0] * 1e12
 
 
-@pytest.mark.parametrize("forward_only, expected", [(True, 5216), (False, 15456)])
-def test_v41_counts_concrete_gemm_shapes_and_frozen_router(forward_only, expected):
+@pytest.mark.parametrize("forward_only, expected, frozen", [(True, 5216, 5216), (False, 15648, 15456)])
+def test_v41_counts_concrete_gemm_shapes_and_router_gradients(forward_only, expected, frozen):
     # Eight tokens: attention/expert/HC/head weights = 40+72+128+28=268.
     # SWA has 5+9=14 valid pairs -> 224 FLOPs; HC mixing -> 512 FLOPs.
-    # Trainable forward=5024, frozen-router forward=192 (still needs dX).
+    # Router [8, 4] @ [4, 3] adds 192 FLOPs each for forward, dX and (unless frozen) dW.
     cfg = config()
     assert flops(cfg, forward_only=forward_only) == pytest.approx(expected)
+    assert flops(cfg, forward_only=forward_only, v41_freeze_router=True) == pytest.approx(frozen)
 
 
 def test_v41_selective_logits_only_discount_head_gemms():
     cfg = config()
     # Of eight backbone tokens only three run [4, 7] forward, dX and dW GEMMs.
-    assert flops(cfg, lm_head_tokens=3.0) == pytest.approx(15456 - 5 * 6 * 4 * 7)
+    assert flops(cfg, lm_head_tokens=3.0) == pytest.approx(15648 - 5 * 6 * 4 * 7)
 
 
 @pytest.mark.parametrize("forward_only, expected_extra", [(True, 1748), (False, 3348)])
@@ -97,7 +98,8 @@ def vision_config():
     return SimpleNamespace(model_type="deepseek_v41", text_config=config(), vision_config=vision)
 
 
-def test_v41_image_batch_logs_frozen_vision_flops_and_mfu(monkeypatch, vision_config):
+@pytest.mark.parametrize("freeze_router", [False, True])
+def test_v41_image_batch_logs_frozen_vision_flops_and_mfu(monkeypatch, vision_config, freeze_router):
     from relax.utils import utils
     from relax.utils.training import train_metric_utils
 
@@ -132,6 +134,7 @@ def test_v41_image_batch_logs_frozen_vision_flops_and_mfu(monkeypatch, vision_co
         SimpleNamespace(
             wandb_always_use_train_step=False,
             freeze_language_model=False,
+            v41_freeze_router=freeze_router,
             freeze_vision_model=False,
             freeze_vision_projection=False,
             lora_rank=0,
@@ -148,8 +151,8 @@ def test_v41_image_batch_logs_frozen_vision_flops_and_mfu(monkeypatch, vision_co
     vision_forward = 75_392 + 31_296
     # Lengths 11 and 9 give 20 tokens and 21 + 17 sliding-window attention pairs.
     text_trainable = 20 * (2 * 268 + 64) + 38 * 16  # projections, mHC mixing, attention
-    text_router = 20 * 2 * 4 * 3  # frozen router computes forward and dX
-    train = 3 * text_trainable + 2 * text_router + vision_forward
+    text_router = 20 * 2 * 4 * 3
+    train = 3 * text_trainable + (2 if freeze_router else 3) * text_router + vision_forward
     forward = text_trainable + text_router + vision_forward
     for rate_key, mfu_key, expected in (
         ("actor_train_tflops", "actor_train", train / 2 / 2),

@@ -450,7 +450,8 @@ class DeepSeekV41GPTModel(GPTModel):
             self.v41_frozen_vision = FrozenVisionInput(
                 config.v41_hf_checkpoint, config.v41_hf_config["vision_config"], config.hidden_size
             )
-        _freeze_routers(self)
+        if getattr(config, "v41_freeze_router", False):
+            _freeze_routers(self)
 
     def _get_transformer_block_class(self) -> type[TransformerBlock]:
         return V41TransformerBlock
