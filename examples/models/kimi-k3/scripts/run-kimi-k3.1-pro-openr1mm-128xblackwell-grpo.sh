@@ -131,10 +131,13 @@ else
     exit 1
 fi
 
+DSA_KERNEL_BACKEND="${DSA_KERNEL_BACKEND:-tilelang}"
 export TRAIN_ENV_VARS
-TRAIN_ENV_VARS=$(python3 - <<'PYENV'
+TRAIN_ENV_VARS=$(DSA_KERNEL_BACKEND="${DSA_KERNEL_BACKEND}" python3 - <<'PYENV'
 import json, os
+use_tilelang = os.environ.get("DSA_KERNEL_BACKEND", "tilelang") == "tilelang"
 values = {
+    "FLA_CACHE_RESULTS": "1",
     "FLA_TILELANG": "0",
     "OPEN_TRAINING_MXFP4_FAKE_QAT_FLAG": "1",
     "TORCHINDUCTOR_COMPILE_THREADS": "1",
@@ -144,8 +147,8 @@ values = {
     "RELAX_KIMI_K3_FUSED_SITU": "1",
     "RELAX_KIMI_K3_FUSED_ATTN_RES": "1",
     "RELAX_KIMI_K3_EXPERT_SPLIT": "1",
-    "RELAX_KIMI_K31_DSA_SELECTION_REUSE": "1",
-    "RELAX_KIMI_K31_DSA_FUSED_INDEXER": "1",
+    "RELAX_KIMI_K31_DSA_SELECTION_REUSE": "1" if use_tilelang else "0",
+    "RELAX_KIMI_K31_DSA_FUSED_INDEXER": "1" if use_tilelang else "0",
     "RELAX_KIMI_K31_DSA_QUERY_CHUNK_SIZE": "8192",
     "RELAX_PIN_HOST_MEMORY": "0",
     "RELAX_LOGPROB_FAST_PATH": "1",
@@ -190,7 +193,7 @@ PERF_ARGS=(
     --empty-unused-memory-level "${EMPTY_UNUSED_MEMORY_LEVEL:-0}"
     --disable-weights-backuper
     --keep-train-process-groups
-    --dsa-kernel-backend tilelang
+    --dsa-kernel-backend "${DSA_KERNEL_BACKEND}"
     "${CONTEXT_ARGS[@]}"
     --train-env-vars "${TRAIN_ENV_VARS}"
 )
@@ -298,6 +301,7 @@ runtime.setdefault('env_vars', {}).update({
     'PYTORCH_ALLOC_CONF': '',
     'PYTORCH_CUDA_ALLOC_CONF': '',
     'TORCHINDUCTOR_COMPILE_THREADS': '1',
+    'NVIDIA_TF32_OVERRIDE': os.environ.get('NVIDIA_TF32_OVERRIDE', '1'),
     # Explicitly enable bounded model-save staging for this RL recipe.
     'MEGATRON_SYNC_SAVE_BOUNDED_STAGING': os.environ.get('MEGATRON_SYNC_SAVE_BOUNDED_STAGING', '1'),
     'MEGATRON_SYNC_SAVE_STAGE_BYTES': os.environ.get('MEGATRON_SYNC_SAVE_STAGE_BYTES', '1073741824'),
@@ -308,7 +312,7 @@ runtime.setdefault('env_vars', {}).update({
 env = runtime['env_vars']
 propagate = env.get('RELAX_PROPAGATE_ENV_VARS', '').split(',')
 env['RELAX_PROPAGATE_ENV_VARS'] = ','.join(dict.fromkeys(
-    name for name in [*propagate, 'MEGATRON_SYNC_SAVE_BOUNDED_STAGING', 'MEGATRON_SYNC_SAVE_STAGE_BYTES'] if name
+    name for name in [*propagate, 'NVIDIA_TF32_OVERRIDE', 'MEGATRON_SYNC_SAVE_BOUNDED_STAGING', 'MEGATRON_SYNC_SAVE_STAGE_BYTES'] if name
 ))
 print(json.dumps(runtime))
 PY

@@ -169,3 +169,47 @@ def test_train_one_step_offloads_between_updates_before_forward(monkeypatch, mod
         assert module.train_one_step(args, 1, step_id, [], [model], optimizer, scheduler, 1, 8) == ({}, 2.0)
     assert offload_call.call_count == (0 if offload_master is None else 2)
     assert scheduler.step.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("overlap_param_gather", "expected_offload_master"),
+    [
+        (False, True),
+        (True, False),
+    ],
+)
+def test_initialize_model_and_optimizer_offloads_after_mxfp8_sync(
+    monkeypatch, overlap_param_gather, expected_offload_master
+):
+    from relax.backends.megatron import model as module
+
+    events = []
+    args = Namespace(
+        task_type="causal_lm",
+        fp8_param_gather=True,
+        reuse_grad_buf_for_mxfp8_param_ag=True,
+        overlap_param_gather=overlap_param_gather,
+    )
+    model_chunk = SimpleNamespace()
+    optimizer = SimpleNamespace(
+        config=SimpleNamespace(chunked_optimizer_state_offload=True, optimizer_state_offload_fraction=1.0),
+        optimizer_state_offload_requires_pre_forward_param_sync=lambda: False,
+        offload_optimizer_state_for_forward=lambda *, offload_master: events.append(("offload", offload_master)),
+    )
+    scheduler = SimpleNamespace()
+    monkeypatch.setattr(module.torch.version, "hip", None)
+    monkeypatch.setattr(module, "setup_model_and_optimizer", lambda *_: ([model_chunk], optimizer, scheduler))
+    monkeypatch.setattr(module, "is_rm_mode", lambda *_: False)
+    monkeypatch.setattr(module, "clear_memory", lambda: events.append("clear_memory"))
+    monkeypatch.setattr(module, "load_checkpoint", lambda *_, **__: (events.append("load_checkpoint") or 0, 0))
+    monkeypatch.setattr(module, "_sync_loaded_mxfp8_params", lambda *_: events.append("sync_mxfp8"))
+
+    out_model, out_opt, out_sched, iteration = module.initialize_model_and_optimizer(args, role="actor")
+    assert (out_model, out_opt, out_sched, iteration) == ([model_chunk], optimizer, scheduler, 0)
+    assert events == [
+        "clear_memory",
+        "load_checkpoint",
+        "sync_mxfp8",
+        ("offload", expected_offload_master),
+        "clear_memory",
+    ]

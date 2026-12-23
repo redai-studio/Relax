@@ -26,8 +26,13 @@ def padded_token_budget(max_tokens: int, pad_size: int) -> int:
 
 
 def vl_cp_document_alignment(args: Namespace, tp_size: int, cp_size: int) -> int:
-    # The Qwen3.8 SFT recipes need a complete MXFP8 tile per local shard.
-    local_rows = 32 if args.qwen38_sft_mok_packing else 2
+    # MXFP8 block scaling requires 32-row local shards; standard FP8 requires 16.
+    if args.qwen38_sft_mok_packing or getattr(args, "fp8_recipe", None) == "mxfp8":
+        local_rows = 32
+    elif getattr(args, "fp8", None):
+        local_rows = 16
+    else:
+        local_rows = 2
     # Model-provided alignment applies to the full local shard.
     unsplit_alignment = getattr(args, "unsplit_token_alignment", 1)
     alignment = tp_size * cp_size * local_rows

@@ -1620,6 +1620,23 @@ def _prepare_mtp_training_window(
     return [MicroBatchListIterator(microbatches, loss_scale=stream.loss_scale * num_microbatches)], num_microbatches
 
 
+def _maybe_offload_optimizer_state_for_forward(args: Namespace, optimizer: Any) -> None:
+    """Offload chunked optimizer state (and FP32 masters when safe) before
+    forward."""
+    optimizer_config = getattr(optimizer, "config", None)
+    if getattr(optimizer_config, "chunked_optimizer_state_offload", False) and (
+        getattr(optimizer_config, "optimizer_state_offload_fraction", 1.0) > 0.0
+    ):
+        # Adam creates master weights on the first update (or checkpoint load).
+        # Release them before forward; prepare_grads restores them for the
+        # update. Keep masters resident when FP8 parameter staging still
+        # consumes them.
+        needs_master_for_param_sync = optimizer.optimizer_state_offload_requires_pre_forward_param_sync() or (
+            getattr(args, "reuse_grad_buf_for_mxfp8_param_ag", False) and getattr(args, "overlap_param_gather", False)
+        )
+        optimizer.offload_optimizer_state_for_forward(offload_master=not needs_master_for_param_sync)
+
+
 def train_one_step(
     args: Namespace,
     rollout_id: int,
@@ -1677,17 +1694,7 @@ def train_one_step(
     # capture is enabled and this step is selected).
     capture_hooks.begin_step_for(args, rollout_id, step_id)
 
-    optimizer_config = getattr(optimizer, "config", None)
-    if getattr(optimizer_config, "chunked_optimizer_state_offload", False) and (
-        getattr(optimizer_config, "optimizer_state_offload_fraction", 1.0) > 0.0
-    ):
-        # Adam creates master weights on the first update. Release them at every
-        # optimizer-to-forward boundary; prepare_grads restores them for the update.
-        # Keep masters resident when FP8 parameter staging still consumes them.
-        needs_master_for_param_sync = optimizer.optimizer_state_offload_requires_pre_forward_param_sync() or (
-            getattr(args, "reuse_grad_buf_for_mxfp8_param_ag", False) and getattr(args, "overlap_param_gather", False)
-        )
-        optimizer.offload_optimizer_state_for_forward(offload_master=not needs_master_for_param_sync)
+    _maybe_offload_optimizer_state_for_forward(args, optimizer)
 
     # Set grad to zero.
     for model_chunk in model:
@@ -3099,6 +3106,8 @@ def initialize_model_and_optimizer(
         assert loaded_classification_head_param_ids == classification_head_param_ids, (
             "sequence classification head parameter identities changed during checkpoint loading"
         )
+    if optimizer is not None:
+        _maybe_offload_optimizer_state_for_forward(args, optimizer)
     clear_memory()
 
     return model, optimizer, opt_param_scheduler, iteration

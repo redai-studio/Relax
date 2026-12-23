@@ -404,8 +404,13 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
     if (
         getattr(args, "moe_megakernel_backend", None) == "mok"
         and getattr(args, "fp8_recipe", None) == "mxfp8"
-        and getattr(args, "optimizer", None) == "muon"
-        and getattr(args, "use_layer_wise_distributed_optimizer", False)
+        and (
+            (
+                getattr(args, "optimizer", None) == "muon"
+                and getattr(args, "use_layer_wise_distributed_optimizer", False)
+            )
+            or getattr(args, "use_distributed_optimizer", False)
+        )
     ):
         provider.fp8_param = bool(args.fp8_param_gather)
 

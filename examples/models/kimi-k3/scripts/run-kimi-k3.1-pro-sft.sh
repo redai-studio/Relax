@@ -186,8 +186,10 @@ if [ "${ENABLE_COMM_OVERLAP:-$([ "${KIMI_LORA:-0}" = 1 ] && echo 0 || echo 1)}" 
         --overlap-grad-reduce
         --overlap-param-gather
         --overlap-dispatch-backward-with-experts-wgrad
-        --moe-router-fusion
     )
+    if [ "${ENABLE_MOE_ROUTER_FUSION:-1}" = 1 ]; then
+        OVERLAP_ARGS+=(--moe-router-fusion)
+    fi
 fi
 
 PERF_ARGS=(
@@ -247,20 +249,23 @@ METRICS_ARGS=(
     --tb-experiment-name "${EXP_NAME}-${now}"
 )
 
+DSA_KERNEL_BACKEND="${DSA_KERNEL_BACKEND:-tilelang}"
 MISC_ARGS=(
     --attention-dropout 0.0
     --hidden-dropout 0.0
     --attention-backend "${ATTENTION_BACKEND:-flash}"
-    --dsa-kernel-backend tilelang
+    --dsa-kernel-backend "${DSA_KERNEL_BACKEND}"
     # rng.seed: 1234 in the recipe.
     --seed "${SEED:-1234}"
 )
 
 # Merge recipe defaults without discarding caller-provided worker settings.
 export TRAIN_ENV_VARS
-TRAIN_ENV_VARS=$(python3 - <<'PYENV'
+TRAIN_ENV_VARS=$(DSA_KERNEL_BACKEND="${DSA_KERNEL_BACKEND}" python3 - <<'PYENV'
 import json, os
+use_tilelang = os.environ.get("DSA_KERNEL_BACKEND", "tilelang") == "tilelang"
 values = {
+    "FLA_CACHE_RESULTS": "1",
     "FLA_TILELANG": "0", "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
     "RELAX_KIMI_K31_EXPANDED_DSA_BACKEND": "core", "MEGATRON_SYNC_SAVE_BOUNDED_STAGING": "1",
     "MEGATRON_SYNC_SAVE_STAGE_BYTES": "1073741824",
@@ -269,7 +274,8 @@ values = {
     "NVTE_FWD_LAYERNORM_SM_MARGIN": "16", "NVTE_BWD_LAYERNORM_SM_MARGIN": "16",
     "RELAX_SFT_SELECTIVE_LOGITS": "1",
     "RELAX_KIMI_K3_FUSED_SITU": "1", "RELAX_KIMI_K3_FUSED_ATTN_RES": "1",
-    "RELAX_KIMI_K31_DSA_SELECTION_REUSE": "1", "RELAX_KIMI_K31_DSA_FUSED_INDEXER": "1",
+    "RELAX_KIMI_K31_DSA_SELECTION_REUSE": "1" if use_tilelang else "0",
+    "RELAX_KIMI_K31_DSA_FUSED_INDEXER": "1" if use_tilelang else "0",
     "RELAX_KIMI_K31_DSA_QUERY_CHUNK_SIZE": "8192", "RELAX_KIMI_K3_EXPERT_SPLIT": "1",
 }
 if os.environ.get("RAW_TEXT") == "1":
@@ -315,7 +321,7 @@ source "${RELAX_ROOT}/examples/models/kimi-k3/tools/configure_kernel_cache.sh" "
 # Propagate the selected ClearML config and CPU thread limits to detached workers.
 # Keep multimodal rendering enabled throughout the worker hierarchy.
 if [ -n "${RUNTIME_ENV_JSON:-}" ]; then
-    RUNTIME_ENV_JSON=$(python3 - <<'PY'
+    RUNTIME_ENV_JSON=$(TP_SIZE="${TP_SIZE}" python3 - <<'PY'
 import json
 import os
 
@@ -327,8 +333,20 @@ else:
     env.pop("RELAX_SFT_RAW_TEXT_CONCAT", None)
 if os.environ.get("KIMI_LORA") == "1":
     env["RELAX_LORA_SHARE_EXPERT_ADAPTERS"] = "false"
+env["NVIDIA_TF32_OVERRIDE"] = os.environ.get("NVIDIA_TF32_OVERRIDE", "1")
+if "CUDA_DEVICE_MAX_CONNECTIONS" in os.environ:
+    env["CUDA_DEVICE_MAX_CONNECTIONS"] = os.environ["CUDA_DEVICE_MAX_CONNECTIONS"]
+elif os.environ.get("TP_SIZE") == "1":
+    env["CUDA_DEVICE_MAX_CONNECTIONS"] = "8"
 worker_vars = (
-    "OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "CLEARML_CONFIG_FILE", "RELAX_SFT_RAW_TEXT_CONCAT", "RELAX_LORA_SHARE_EXPERT_ADAPTERS"
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "CLEARML_CONFIG_FILE",
+    "NVIDIA_TF32_OVERRIDE",
+    "CUDA_DEVICE_MAX_CONNECTIONS",
+    "RELAX_SFT_RAW_TEXT_CONCAT",
+    "RELAX_LORA_SHARE_EXPERT_ADAPTERS",
 )
 for name in worker_vars:
     if name in os.environ:

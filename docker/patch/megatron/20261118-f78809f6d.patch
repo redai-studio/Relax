@@ -897,6 +897,16 @@ index 4b15202..04bc5a8 100644
      def _forward_mla(
          self,
          hidden_states: torch.Tensor,
+@@ -434,7 +622,8 @@ class KimiK3MoELayer(MoELayer):
+         shared_expert_output: torch.Tensor | None,
+     ) -> torch.Tensor:
+         """Normalize the combined routed-expert output before projecting up."""
+-        output = self.token_dispatcher.combine_postprocess(output)
++        if self.token_dispatcher is not None:
++            output = self.token_dispatcher.combine_postprocess(output)
+         output = self.routed_expert_norm(output)
+         output, _ = self.fc2_latent_proj(output)
+ 
 diff --git a/megatron/bridge/models/kimi/kimi_k3_ops.py b/megatron/bridge/models/kimi/kimi_k3_ops.py
 index 9ba0116..80d510d 100644
 --- a/megatron/bridge/models/kimi/kimi_k3_ops.py

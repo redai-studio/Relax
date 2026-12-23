@@ -61,3 +61,15 @@ def _check_rank_agreement(rank, rendezvous):
 
 def test_packing_alignment_and_fusion_boundaries_agree_across_ranks(tmp_path):
     mp.spawn(_check_rank_agreement, args=(str(tmp_path / "rendezvous"),), nprocs=2)
+
+
+def test_vl_cp_document_alignment_respects_fp8_and_mxfp8_tiles():
+    from relax.utils.data.packing import vl_cp_document_alignment
+
+    mxfp8_args = Namespace(qwen38_sft_mok_packing=False, fp8="e4m3", fp8_recipe="mxfp8")
+    fp8_args = Namespace(qwen38_sft_mok_packing=False, fp8="e4m3", fp8_recipe="delayed")
+    bf16_args = Namespace(qwen38_sft_mok_packing=False, fp8=None, fp8_recipe=None)
+
+    assert vl_cp_document_alignment(mxfp8_args, tp_size=1, cp_size=4) == 128
+    assert vl_cp_document_alignment(fp8_args, tp_size=1, cp_size=4) == 64
+    assert vl_cp_document_alignment(bf16_args, tp_size=1, cp_size=4) == 8
