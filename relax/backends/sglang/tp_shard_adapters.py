@@ -8,6 +8,13 @@ import sys
 
 _LAYER_INDEX_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 
+_MUSE_GLIMMER_OFFSET_NORM_SUFFIXES = (
+    "input_layernorm.weight",
+    "post_attn_norm.weight",
+    "post_attention_layernorm.weight",
+    "post_ffn_norm.weight",
+)
+
 
 def _default_weight_loader():
     mod = sys.modules.get("sglang.srt.model_loader.weight_utils")
@@ -330,6 +337,16 @@ def target_parameter(
         and "kimi_k3" in model_mod
     ):
         return _kimi_k3_target(model, name)
+    if model_name in ("MuseGlimmerForCausalLM", "MuseGlimmerForConditionalGeneration") and "muse_glimmer" in model_mod:
+        resolved = _native_copy_name(model, name)
+        if not getattr(model, "checkpoint_norms_are_absolute", False) and resolved.endswith(
+            _MUSE_GLIMMER_OFFSET_NORM_SUFFIXES
+        ):
+            # MuseGlimmerForCausalLM.load_weights folds a +1.0 offset into these
+            # four per-layer RMSNorm weights; keep them on the native fallback path.
+            return None
+        if ".self_attn.gate_proj." in name:
+            return (resolved, None) if _has_parameter(model, resolved) else None
 
     qwen = (
         model_name.startswith("Qwen3")
@@ -438,5 +455,12 @@ def needs_native_refresh(model) -> bool:
         "KimiK31ForConditionalGeneration",
         "KimiK3LinearForCausalLM",
     ):
+        return True
+    if mod.startswith("sglang.srt.models.muse_glimmer") and name in (
+        "MuseGlimmerForCausalLM",
+        "MuseGlimmerForConditionalGeneration",
+    ):
+        # Restore has_weight=False RMSNorm unit scales (embed_norm, qk_norm, perception_emb_norm)
+        # via load_weights([]) after torch_memory_saver resume in colocated RL.
         return True
     return False

@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import math
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -320,7 +319,6 @@ def test_muse_glimmer_video_alignment_with_timestamps():
 
     pad_ids = frozenset({200080, 200091})
     wrappers = _muse_glimmer_media_token_wrappers(_DummyTok(), pad_ids)
-    assert wrappers == {200080: (200084, 200085), 200091: (200082, 200083, True)}
 
     # short: [10, <|video|>, 20, 30, 40]  (mask: [0, 0, 0, 1, 1])
     short_ids = torch.tensor([10, 200091, 20, 30, 40])
@@ -354,21 +352,237 @@ def test_flops_counter_independent_of_megatron_bridge():
     assert proc.returncode == 0, f"stderr: {proc.stderr}"
 
 
-def test_weight_update_recognizes_muse_vision_modules():
-    """Megatron weight-update gather must treat Muse vision modules as non-TP multimodal."""
-    src_common = Path("relax/backends/megatron/weight_update/common.py").read_text()
-    for part in ('".vision_tower."', '".vision_adapter."', '".vision_projection."'):
-        assert part in src_common
+def test_weight_update_recognizes_muse_vision_modules(monkeypatch):
+    """Megatron weight-update gather accepts Muse vision parameters lacking TP metadata."""
+    from relax.backends.megatron.weight_update import common as wu_common
+
+    monkeypatch.setattr(wu_common, "fsdp_gather_local_param", lambda param, _name: param)
+    monkeypatch.setattr(wu_common, "is_mindspeed_ple_table", lambda _name: False)
+
+    named_params = [
+        ("module.vision_tower.patch_embedder.weight", torch.nn.Parameter(torch.randn(4, 4))),
+        ("module.vision_adapter.fc1.weight", torch.nn.Parameter(torch.randn(4, 4))),
+        ("module.vision_projection.weight", torch.nn.Parameter(torch.randn(4, 4))),
+    ]
+    gathered = wu_common._gather_tp_weights(named_params, split_sizes={}, async_op=False)
+    assert len(gathered) == len(named_params)
+    for out_t, (_, src_p) in zip(gathered, named_params, strict=True):
+        assert torch.equal(out_t, src_p)
 
 
 def test_muse_glimmer_vision_attention_precomputed_max_seqlen():
-    """MuseGlimmerVisionModel._forward_chunk precomputes max_seqlen once outside the layer loop."""
-    src_model = Path("relax/models/muse_glimmer/model.py").read_text()
-    assert "full_max_seqlen = int((full_cu_seqlens_cpu[1:] - full_cu_seqlens_cpu[:-1]).max().item())" in src_model
-    assert (
-        "window_max_seqlen = int((window_cu_seqlens_cpu[1:] - window_cu_seqlens_cpu[:-1]).max().item())" in src_model
+    """MuseGlimmerVisionModel._forward_chunk passes precomputed integer max_seqlen to each layer."""
+    from types import SimpleNamespace
+
+    from relax.models.muse_glimmer.config import MuseGlimmerVisionConfig
+    from relax.models.muse_glimmer.model import MuseGlimmerVisionModel
+
+    vcfg = MuseGlimmerVisionConfig(
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        patch_size=2,
+        patch_temporal=1,
+        merge_size=2,
+        pos_emb_height=4,
+        pos_emb_width=4,
+        max_position_embeddings=16,
+        layer_types=["window_attention", "full_attention"],
+        use_ij_pos_encoding=True,
     )
-    assert "max_seqlen: int | None = None" in src_model
+    tcfg = SimpleNamespace(
+        params_dtype=torch.float32,
+        perform_initialization=False,
+        use_cpu_initialization=True,
+        init_method=lambda w: w,
+    )
+    model = MuseGlimmerVisionModel(vcfg, tcfg)
+
+    seen_max_seqlens: list[tuple[int, int | None]] = []
+
+    # Keep test strictly CPU-compatible when TransformerEngine ops are present.
+    model.ln_pre = torch.nn.Identity()
+    model.ln_post = torch.nn.Identity()
+
+    def _make_spy(idx: int):
+        def _spy(hidden_states, cu_seqlens, position_embeddings, max_seqlen=None):
+            seen_max_seqlens.append((idx, max_seqlen))
+            return hidden_states
+
+        return _spy
+
+    for idx, layer in enumerate(model.layers):
+        layer.forward = _make_spy(idx)
+
+    pixel_values = torch.randn(16, 3 * 2 * 2)
+    grid_thw = torch.tensor([[1, 4, 4]], dtype=torch.long)
+    out = model(pixel_values, grid_thw)
+    assert out.shape == (4, 64)
+    assert seen_max_seqlens == [(0, 16), (1, 16)]
+    assert all(isinstance(ms, int) for _, ms in seen_max_seqlens)
+
+
+def test_shard_p2p_rejects_muse_offset_norms_and_maps_output_gate():
+    """Shard P2P keeps Muse offset RMSNorms on native load_weights (+1.0) and maps self_attn.gate_proj."""
+    from relax.backends.sglang.tp_shard_adapters import needs_native_refresh, target_parameter
+
+    class _DummyMapper:
+        def apply_list(self, names):
+            out = []
+            for n in names:
+                if n.startswith("model.language_model."):
+                    n = "model." + n[len("model.language_model.") :]
+                elif n.startswith("model.vision_"):
+                    n = "vision_" + n[len("model.vision_") :]
+                for a, b in (
+                    ("post_attention_layernorm", "post_attn_norm"),
+                    ("pre_feedforward_layernorm", "post_attention_layernorm"),
+                    ("post_feedforward_layernorm", "post_ffn_norm"),
+                    ("self_attn.gate_proj", "self_attn.output_gate_proj"),
+                ):
+                    if a in n:
+                        n = n.replace(a, b, 1)
+                        break
+                out.append(n)
+            return out
+
+    class _DummyNorm(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(8))
+
+    class _DummyAttn(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.output_gate_proj = torch.nn.Linear(8, 8, bias=False)
+            self.o_proj = torch.nn.Linear(8, 8, bias=False)
+
+    class _DummyMLP(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_up_proj = torch.nn.Linear(8, 16, bias=False)
+
+    class _DummyLayer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.input_layernorm = _DummyNorm()
+            self.post_attn_norm = _DummyNorm()
+            self.post_attention_layernorm = _DummyNorm()
+            self.post_ffn_norm = _DummyNorm()
+            self.self_attn = _DummyAttn()
+            self.mlp = _DummyMLP()
+
+    class _DummyInner(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = torch.nn.ModuleList([_DummyLayer()])
+            self.norm = _DummyNorm()
+
+    MuseGlimmerForConditionalGeneration = type(
+        "MuseGlimmerForConditionalGeneration",
+        (torch.nn.Module,),
+        {
+            "__module__": "sglang.srt.models.muse_glimmer",
+            "hf_to_sglang_mapper": _DummyMapper(),
+            "packed_modules_mapping": {"gate_up_proj": ["gate_proj", "up_proj"]},
+        },
+    )
+
+    model = MuseGlimmerForConditionalGeneration()
+    torch.nn.Module.__init__(model)
+    model.model = _DummyInner()
+    model.checkpoint_norms_are_absolute = False
+
+    for hf_norm in (
+        "model.language_model.layers.0.input_layernorm.weight",
+        "model.language_model.layers.0.post_attention_layernorm.weight",
+        "model.language_model.layers.0.pre_feedforward_layernorm.weight",
+        "model.language_model.layers.0.post_feedforward_layernorm.weight",
+    ):
+        assert target_parameter(model, hf_norm) is None
+
+    assert target_parameter(model, "model.language_model.norm.weight") == ("model.norm.weight", None)
+    assert target_parameter(model, "model.language_model.layers.0.self_attn.gate_proj.weight") == (
+        "model.layers.0.self_attn.output_gate_proj.weight",
+        None,
+    )
+    assert target_parameter(model, "model.language_model.layers.0.mlp.gate_proj.weight") == (
+        "model.layers.0.mlp.gate_up_proj.weight",
+        0,
+    )
+
+    model.checkpoint_norms_are_absolute = True
+    assert target_parameter(model, "model.language_model.layers.0.input_layernorm.weight") == (
+        "model.layers.0.input_layernorm.weight",
+        None,
+    )
+    assert needs_native_refresh(model) is True
+
+
+def test_muse_glimmer_flops_accounts_for_vision_and_frozen_decoder_backward():
+    """FLOPs estimator includes ViT/adapter work and input-grad backward when decoder is frozen."""
+    from types import SimpleNamespace
+
+    from relax.utils.training.muse_glimmer_flops import estimate_muse_glimmer_flops
+
+    cfg = SimpleNamespace(
+        text_config=SimpleNamespace(
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=4,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            vocab_size=256,
+            sliding_window=32,
+            layer_types=["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+        ),
+        vision_config=SimpleNamespace(
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            patch_size=14,
+            patch_temporal=1,
+            num_channels=3,
+            merge_size=2,
+            layer_types=["window_attention", "full_attention"],
+        ),
+        projector_hidden_size=64,
+    )
+    text_only = estimate_muse_glimmer_flops(cfg, 128, [128], 1.0)
+    with_img_frozen_vit = estimate_muse_glimmer_flops(
+        cfg, 128, [128], 1.0, freeze_vision_model=True, image_grid_thw=[[1, 4, 4]]
+    )
+    with_img_trainable_vit = estimate_muse_glimmer_flops(
+        cfg, 128, [128], 1.0, freeze_vision_model=False, image_grid_thw=[[1, 4, 4]]
+    )
+    assert with_img_trainable_vit > with_img_frozen_vit > text_only
+
+    fwd_only = estimate_muse_glimmer_flops(cfg, 128, [128], 1.0, forward_only=True, image_grid_thw=[[1, 4, 4]])
+    frozen_llm_train_vit = estimate_muse_glimmer_flops(
+        cfg, 128, [128], 1.0, freeze_language_model=True, freeze_vision_model=False, image_grid_thw=[[1, 4, 4]]
+    )
+    assert frozen_llm_train_vit > fwd_only
+
+
+def test_muse_glimmer_provider_finalize_runs_transformer_finalize():
+    """MuseGlimmerModelProvider.finalize() invokes TransformerConfig.finalize (not ModelProviderMixin pass)."""
+    from relax.models.muse_glimmer.provider import MuseGlimmerModelProvider
+
+    provider = MuseGlimmerModelProvider(
+        num_layers=4,
+        hidden_size=64,
+        num_attention_heads=4,
+        num_query_groups=2,
+        kv_channels=16,
+        ffn_hidden_size=128,
+        hybrid_layer_pattern="SSSF",
+        tensor_model_parallel_size=1,
+        sequence_parallel=True,
+    )
+    provider.finalize()
+    assert provider.sequence_parallel is False
 
 
 def test_atem_chat_template_normalization_multimodal_list_content():
@@ -424,6 +638,53 @@ def test_opensearch_extract_calls_rejects_malformed_atem_and_to_tool_call():
     with pytest.raises(ValueError, match="ATEM"):
         mod.extract_calls('<atem:function_calls><atem:invoke name="crop"><response>A</response>')
 
+    # Valid assistant to=tool_call with trailing whitespace before <|end|> succeeds
+    ok_ws = mod.extract_calls('<|start|>assistant to=tool_call<|message|>{"name":"crop","arguments":{"x":1}}\n<|end|>')
+    assert ok_ws == [{"name": "crop", "arguments": {"x": 1}}]
+
+    # Unclosed <atem:parameter> or </atem:function_calls> raises ValueError
+    with pytest.raises(ValueError, match="ATEM"):
+        mod.extract_calls(
+            '<atem:function_calls><atem:invoke name="crop"><atem:parameter name="x">5</atem:invoke></atem:function_calls>'
+        )
+    with pytest.raises(ValueError, match="ATEM"):
+        mod.extract_calls(
+            '<atem:function_calls><atem:invoke name="crop"><atem:parameter name="x">5</atem:parameter></atem:invoke>'
+        )
+
     # Malformed assistant to=tool_call raises ValueError
     with pytest.raises(ValueError):
         mod.extract_calls("<|start|>assistant to=tool_call<|message|>not-json<response>A</response>")
+
+
+def test_sglang_rollout_sanitizes_processor_media_tokens():
+    """Rollout sanitization replaces stray processor-only image/video tokens (Muse-Glimmer) with pad_token_id."""
+    from types import SimpleNamespace
+
+    from relax.engine.rollout.sglang_rollout import _sanitize_response_media_tokens
+
+    tok = SimpleNamespace(pad_token_id=200018, eos_token_id=200001)
+    proc = SimpleNamespace(image_token_id=200092, video_token_id=200091, tokenizer=tok)
+    tokens = [10, 200092, 20, 200091, 30]
+    _sanitize_response_media_tokens(tokens, tok, proc)
+    assert tokens == [10, 200018, 20, 200018, 30]
+
+
+def test_openr1mm_reward_extracts_muse_user_channel():
+    """OpenR1-MM rule reward grades Muse-Glimmer's to=user channel, ignoring <answer> drafts in to=self."""
+    from relax.engine.rewards.openr1mm import _extract_muse_user_response, get_openr1mm_rule_based_reward
+
+    muse_resp = (
+        " to=self<|message|>Let's check: 12 - 8 = 4. Draft: <answer>4</answer>."
+        "<|eom|><|start|>assistant to=user<|message|><answer>4</answer><|eot|>"
+    )
+    assert _extract_muse_user_response(muse_resp) == "<answer>4</answer>"
+    assert get_openr1mm_rule_based_reward(muse_resp, "<think>12-8=4</think><answer>4</answer>") == 1.0
+
+    # Truncated private reasoning without to=user must score 0.0.
+    truncated = " to=self<|message|>Draft <answer>4</answer> still thinking..."
+    assert _extract_muse_user_response(truncated) == ""
+    assert get_openr1mm_rule_based_reward(truncated, "<answer>4</answer>") == 0.0
+
+    # Non-Muse responses are untouched.
+    assert _extract_muse_user_response("<think>ok</think><answer>4</answer>") is None

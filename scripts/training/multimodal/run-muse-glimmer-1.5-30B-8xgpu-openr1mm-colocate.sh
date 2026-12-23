@@ -4,7 +4,7 @@
 #
 # Muse-Glimmer-1.5-30B 8xGPU colocate (sync) GRPO RL script on OpenR1-MM.
 # Layout: actor & rollout time-share all 8 GPUs.
-#   Actor:   TP=2, PP=2 (23 + 29 layers = 52), DP=2 (num_query_groups=2 => TP<=2).
+#   Actor:   TP=2, PP=2 (26 + 26 layers = 52), DP=2 (num_query_groups=2 => TP<=2).
 #   Rollout: 4 x TP=2 SGLang engines across 8 GPUs.
 # The Ray cluster is managed externally — do NOT kill ray or start a new cluster.
 #
@@ -71,8 +71,8 @@ PERF_ARGS=(
    --tensor-model-parallel-size 2
    --sequence-parallel
    --pipeline-model-parallel-size 2
-   --decoder-first-pipeline-num-layers 23
-   --decoder-last-pipeline-num-layers 29
+   --decoder-first-pipeline-num-layers 26
+   --decoder-last-pipeline-num-layers 26
    --context-parallel-size 1
    --expert-model-parallel-size 1
    --expert-tensor-parallel-size 1
@@ -83,7 +83,7 @@ PERF_ARGS=(
 
    --calculate-per-token-loss
    --use-dynamic-batch-size
-   --max-tokens-per-gpu 12288
+   --max-tokens-per-gpu 8192
    --no-rope-fusion
 )
 

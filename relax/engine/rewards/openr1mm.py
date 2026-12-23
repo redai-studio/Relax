@@ -12,10 +12,30 @@ from relax.utils.logging_utils import get_logger
 logger = get_logger(__name__)
 
 _ANSWER = re.compile(r"<answer>(.*?)</answer>", re.DOTALL)
+_MUSE_USER_MARKER = "<|start|>assistant to=user<|message|>"
+_MUSE_SELF_PREFIX = " to=self<|message|>"
+
+
+def _extract_muse_user_response(response: str) -> str | None:
+    """Extract the user-facing message for Muse-Glimmer recipient-channel outputs."""
+    if _MUSE_USER_MARKER in response:
+        user_msg = response.rsplit(_MUSE_USER_MARKER, 1)[1]
+        for end_tok in ("<|eot|>", "<|eom|>", "<|end|>"):
+            if end_tok in user_msg:
+                user_msg = user_msg.split(end_tok, 1)[0]
+        return user_msg.strip()
+    if response.startswith(_MUSE_SELF_PREFIX) or "<|start|>assistant to=self<|message|>" in response:
+        return ""
+    return None
 
 
 def get_openr1mm_rule_based_reward(response: str, label: str) -> float:
     """Preserve the original symbolic verification and XML string fallback."""
+    muse_user = _extract_muse_user_response(response)
+    if muse_user is not None:
+        if not muse_user:
+            return 0.0
+        response = muse_user
     if response.count("</think>") > 1 or response.count("<answer>") > 1 or response.count("</answer>") > 1:
         return 0.0
 

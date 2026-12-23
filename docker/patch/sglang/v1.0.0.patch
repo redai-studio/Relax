@@ -12735,7 +12735,7 @@ index 433d35c..9df4c7f 100644
 +            pass
 +    return video_processor_config
 diff --git a/python/sglang/srt/models/muse_glimmer.py b/python/sglang/srt/models/muse_glimmer.py
-index 1673a60..697529e 100644
+index 1673a60..7ebf664 100644
 --- a/python/sglang/srt/models/muse_glimmer.py
 +++ b/python/sglang/srt/models/muse_glimmer.py
 @@ -431,7 +431,9 @@ class MuseGlimmerModel(nn.Module):
@@ -12831,7 +12831,30 @@ index 1673a60..697529e 100644
  
  class MuseGlimmerVisionAdapter(nn.Module):
      """Two-layer projector between the shuffled ViT output and the decoder width."""
-@@ -1007,6 +1046,17 @@ class MuseGlimmerForConditionalGeneration(MuseGlimmerForCausalLM):
+@@ -881,6 +920,14 @@ class MuseGlimmerForCausalLM(nn.Module):
+         self.capture_aux_hidden_states = True
+         self.model.layers_to_capture = list(layer_ids)
+ 
++    def _restore_weightless_norms(self) -> None:
++        """Restore has_weight=False RMSNorm unit scales after TMS resume."""
++        for mod in self.modules():
++            if isinstance(mod, RMSNorm) and not getattr(mod, "has_weight", True):
++                weight = getattr(mod, "weight", None)
++                if isinstance(weight, torch.Tensor):
++                    weight.fill_(1.0)
++
+     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+         stacked_params_mapping = [
+             # (param_name, shard_name, shard_id)
+@@ -941,6 +988,7 @@ class MuseGlimmerForCausalLM(nn.Module):
+                 weight_loader(param, loaded_weight)
+                 loaded += 1
+ 
++        self._restore_weightless_norms()
+         logger.info("Muse Glimmer: loaded %d weight tensors", loaded)
+ 
+ 
+@@ -1007,6 +1055,17 @@ class MuseGlimmerForConditionalGeneration(MuseGlimmerForCausalLM):
          features, _ = self.vision_projection(features)
          return self.perception_emb_norm(features)
  

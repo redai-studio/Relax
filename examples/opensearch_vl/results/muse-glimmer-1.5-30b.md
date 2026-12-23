@@ -1,40 +1,65 @@
-# Muse-Glimmer-1.5-30B Benchmark
+# Muse-Glimmer-1.5-30B Verification Report (SFT, Video & RL)
 
-[汇总](../README.md) · [共用评测协议](../evaluation.md) · [模型脚本](../scripts/run-muse-glimmer-1.5-30B-8xgpu.sh)
+End-to-end validation of **Meta Muse-Glimmer-1.5-30B** (30B hybrid 3:1 SWA + global NoPE gated-attention decoder + 50-layer ViT-G/14 with 1.5 `ij`-indexed bilinear position embeddings and 4x temporal video compression) in Relax across **precision parity**, **image tool-use SFT (OpenSearch-VL / V\*Bench)**, **multi-node 16xH800 throughput**, **real video SFT (LLaVA-Video-178K / Video-MME)**, **SFT chat-template alignment**, and **multimodal colocate GRPO RL (OpenR1-MM)**.
 
-## 数值精度验证（HF 原生 vs Relax Megatron）
+## 1. Precision Parity & 50-Layer ViT-G/14 Backward Audit
 
-| 验证项                                    | 精度 / 并行                        | 实测指标                                                            | 结论 |
-| ----------------------------------------- | ---------------------------------- | ------------------------------------------------------------------- | ---- |
-| 50L 1.8B ViT-G/14 图像前向                | FP32（HF vs Relax）                | `cos = 1.00000000`, `mean = 1e-6`, `p99 = 1e-5`, `max = 1.93e-3`    | PASS |
-| 50L 1.8B ViT-G/14 真实视频前向            | FP32（HF vs Relax，Video-MME MP4） | `cos = 1.00000000`, `mean = 5.09e-7`, `max = 2.65e-4`               | PASS |
-| 50L ViT-G/14 相对 FP32 真值               | BF16（Relax vs HF）                | Relax-BF16 `cos = 0.99065`（HF-BF16 `0.98926`）                     | PASS |
-| ViT Attention（FA3 vs FA2）               | Hopper BF16                        | `max_abs_diff = 0.000000`                                           | PASS |
-| 52L Decoder 全栈前向                      | BF16（`TP=2`, TE）                 | `cos = 0.9999427`, `top1_match = 97.11%`, `last_token_top1 = Exact` | PASS |
-| 双向权重往返（`HF → Megatron TP=2 → HF`） | BF16 全量 1,436 张量               | 1,435/1,436 bit-exact `0.0`，余 1 项 RMSNorm 为 1 BF16 ULP          | PASS |
+| Verification Check                                                        | Metric / Result                                                                                               | Status |
+| ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- | ------ |
+| Full VLM Forward Parity (HF vs Relax Megatron, Image + Text)              | `cos = 0.9999997` (BF16), `max_abs < 3.1e-3`                                                                  | PASS   |
+| Full VLM Forward Parity (HF vs Relax Megatron, Video + Timestamps)        | `cos = 1.0000000` (FP32)                                                                                      | PASS   |
+| 50L ViT-G/14 FP32 Backward Parity (all 806 ViT params, HF vs Relax)       | Forward `cos = 0.99999994`, `d_pixel_values cos = 0.99999940`, worst param grad `cos = 0.99999189` (`0` NaNs) | PASS   |
+| SGLang Online Weight Sync Parity (`--check-shard-p2p-weight-consistency`) | `8,640 / 8,640` tensor checksums matched (`0` mismatches, `direct_triton_verify = PASS`)                      | PASS   |
+| SGLang WeightChecker (`action="compare"`, HF vs Synced SGLang)            | `1,435 / 1,436` bit-exact; `model.norm.weight` `mean_abs_err = 0.00247` (BF16 `(x-1)+1` rounding)             | PASS   |
+| SFT Chat-Template Alignment Audit (Real Checkpoint, 7 Test Cases)         | `bos=1`, `mm_leaks=0`, `exact_prefix=True`, all `<\|eom\|>`/`<\|eot\|>` supervised                            | PASS   |
 
-## OpenSearch-VL 32K SFT 与 V\*Bench 191 题正式评测
+## 2. OpenSearch-VL 32K SFT & Official 191-Case V\*Bench (Controlled ViT Ablation)
 
-![Muse-Glimmer-1.5-30B OpenSearch-VL 32K SFT Loss & V*Bench](assets/muse-glimmer-1.5-30b-opensearch-vl-curve.png)
+To verify unfrozen vision-tower training (`FREEZE_VISION_MODEL=0`) has zero implementation defects, we ran a controlled 40-step (`GBS=32`, 32K packing, `LR=5e-6`) comparison on OpenSearch-VL and evaluated all checkpoints on the official 191-case V\*Bench (`smoke=false`, identical protocol hashes):
 
-采用共用 V\*Bench 191 题本地 crop 协议（`temperature=0`, `32K`, `max_turns=10`, `image_tokens=1024`, `smoke=false`，Base 与 SFT 协议哈希完全一致）：
+![Muse-Glimmer-1.5-30B OpenSearch-VL SFT & Controlled ViT Ablation](assets/muse-glimmer-1.5-30b-opensearch-vl-curve.png)
 
-| 阶段                                                         |    题数 |  正确数 | Pass@1（%） | 去重 Pass@1（%） |     工具调用成功 / 总数 |                                                  失败数 |
-| ------------------------------------------------------------ | ------: | ------: | ----------: | ---------------: | ----------------------: | ------------------------------------------------------: |
-| Base（`Muse-Glimmer-1.5-30B`）                               |     191 |     114 |     `59.69` |          `59.69` |             `174 / 176` |                     `76`（57 格式转义 + 19 工具格式错） |
-| 全参 SFT 50 步（`lr=2e-5`，未冻结 ViT）                      |     191 |      57 |     `29.84` |          `29.84` |             `571 / 586` | `124`（99 `\boxed{文本}` 覆写选项格式 + 23 turn_limit） |
-| **冻结 ViT SFT 40 步（`--freeze-vision-model`, `lr=5e-6`）** | **191** | **158** | **`82.72`** |      **`82.72`** | **`374 / 374`（100%）** |           **`10`**（2 格式 + 7 turn_limit + 1 context） |
+| Run (8xH800, 32K Packing, GBS=32)                               | Train Loss (Start -> End) | Official V\*Bench (191 Cases) | Delta vs Base  | Tool Successes     | `invalid_final_option` | Throughput / MFU             |
+| --------------------------------------------------------------- | ------------------------- | ----------------------------- | -------------- | ------------------ | ---------------------- | ---------------------------- |
+| Base (Zero-Shot)                                                | —                         | **59.69%** (114/191)          | —              | 145/164            | 57                     | —                            |
+| Full-Param (`LR=2e-5`, 50 steps — LR overfit)                   | 0.662 -> 0.443            | 29.84% (57/191)               | -29.84 pts     | —                  | 99                     | 10,842 tok/s                 |
+| **Unfrozen-ViT (`FREEZE_VISION_MODEL=0`, `LR=5e-6`, 40 steps)** | **0.6616 -> 0.4612**      | **82.20%** (157/191)          | **+22.51 pts** | **368/368 (100%)** | **1**                  | **11,847 tok/s (24.9% MFU)** |
+| **Freeze-ViT (`FREEZE_VISION_MODEL=1`, `LR=5e-6`, 40 steps)**   | **0.6616 -> 0.4574**      | **82.72%** (158/191)          | **+23.04 pts** | **374/374 (100%)** | **2**                  | **12,729 tok/s (26.4% MFU)** |
 
-- 冻结视觉主干（`--freeze-vision-model`）+ `lr=5e-6` 相比 Base 提高 **`+23.04` 个百分点**，工具调用成功率 `374/374 (100%)`，无基础设施错误。
-- 默认启动脚本 `examples/opensearch_vl/scripts/run-muse-glimmer-1.5-30B-8xgpu.sh` 已默认开启 `FREEZE_VISION_MODEL=1`、`LR=5e-6`、`TP=2, PP=2 (23|29)`、`SELECTIVE_LOGITS=1` 与 `ATTENTION_BACKEND=flash`。
+> **Key conclusion**: The earlier accuracy drop at `LR=2e-5` was pure learning-rate overfitting on the small OpenSearch-VL split (producing `99` format errors). At `LR=5e-6`, **Unfrozen-ViT achieves 82.20% (+22.51 pts, 100% tool success)** — within 1 question of Freeze-ViT (**82.72%**) — confirming end-to-end ViT backward and weight-export correctness.
 
-## 32K Packed SFT 训练性能
+## 3. Multi-Node 16xH800 SFT Performance Scaling (32K Packing)
 
-| 硬件规模          | 并行与优化配置                                                       | 重算 / Offload      | 稳态步时 |           吞吐（tok/s） | 单卡算力（TFLOPS/GPU） |                   Actor MFU |    峰值显存 |
-| ----------------- | -------------------------------------------------------------------- | ------------------- | -------- | ----------------------: | ---------------------: | --------------------------: | ----------: |
-| 1×8 H800 80GB     | `TP=2, PP=4 (13\|13\|13\|13)`, `GBS=32`（基线）                      | `full` / `1.0`      | `30.31s` |                `10,947` |                `227.2` |                    `22.97%` |   `~68 GiB` |
-| 1×8 H800 80GB     | `TP=2, PP=2 (23\|29), DP=2`, `SELECTIVE_LOGITS=1`, `flash`+FA3 ViT   | `full` / `1.0`      | `28.33s` | `11,292`（峰 `11,860`） |  `234.2`（峰 `246.8`） |     `23.69%`（峰 `24.96%`） |  `60.6 GiB` |
-| 1×8 H800 80GB     | 同上 + `FREEZE_VISION_MODEL=1`（ViT `no_grad`）                      | `full` / `1.0`      | `27.28s` | `11,724`（峰 `11,984`） |  `243.3`（峰 `249.4`） | `24.60%`（峰 **`25.22%`**） |  `55.1 GiB` |
-| 2×8 275GB (SM103) | `TP=2, PP=1, DP=8`, `GBS=32`, `SELECTIVE_LOGITS=1`                   | `full` / `0.0`      | `7.60s`  | `47,887`（峰 `55,654`） |  `496.8`（峰 `579.1`） |     `22.08%`（峰 `25.74%`） | `124.4 GiB` |
-| 2×8 275GB (SM103) | `TP=1, PP=1, DP=16`, `overlap`, `GBS=64`                             | `full` / `0.0`      | `16.89s` | `44,561`（峰 `63,062`） |  `462.6`（峰 `653.9`） |     `20.56%`（峰 `29.06%`） | `239.6 GiB` |
-| 2×8 275GB (SM103) | `TP=2, PP=1, DP=8`, `selective (core_attn+mlp)`, `overlap`, `GBS=64` | `selective` / `0.0` | `15.32s` | `51,865`（峰 `64,505`） |  `538.5`（峰 `668.9`） | `23.93%`（峰 **`29.73%`**） | `212.0 GiB` |
+| Topology (16xH800, 2 Nodes)   | TP / PP / CP / DP             | Global Throughput | Per-GPU Throughput | Steady MFU                 |
+| ----------------------------- | ----------------------------- | ----------------- | ------------------ | -------------------------- |
+| Single-Node Baseline (8xH800) | TP=2, PP=2 (23\|29), DP=2     | 12,729 tok/s      | 1,591 tok/s        | 26.4%                      |
+| **2-Node Optimal (16xH800)**  | **TP=2, PP=2 (23\|29), DP=4** | **26,419 tok/s**  | **1,651 tok/s**    | **27.9% (103.8% scaling)** |
+
+## 4. Real Video SFT (LLaVA-Video-178K) & Official 180-Q Video-MME
+
+Trained 1 full epoch (**47 steps**, `GBS=32`, 32K packing, `LR=5e-6`, `FREEZE_VISION_MODEL=1`) on `1,514` unique real 0–30s `.mp4` videos from LLaVA-Video-178K (`avg_assistant_chars = 710.6`, `learn_lengths/mean ≈ 173.5` tokens, `multimodal_token_count/mean ≈ 5,230` tokens) with `61` disjoint held-out validation videos, then evaluated on official 180-Q Video-MME (60 videos, 6 domains, 1:1 HF-aligned SGLang):
+
+![Muse-Glimmer-1.5-30B LLaVA-Video-178K SFT & Official 180-Q Video-MME](assets/muse-glimmer-1.5-30b-video-curve.png)
+
+| Video Benchmark Metric                              | Base (Zero-Shot)     | LLaVA-Video-178K SFT (47 Steps, 1 Epoch)              | Delta                          |
+| --------------------------------------------------- | -------------------- | ----------------------------------------------------- | ------------------------------ |
+| Train Loss / Held-Out Val Loss (61 disjoint videos) | —                    | **1.2205 -> 0.5869** / **Val Loss 0.6775 (PPL 1.97)** | Steady 21.1% MFU, 10,102 tok/s |
+| **Official 180-Q Video-MME Overall**                | **75.00%** (135/180) | **73.89%** (133/180; 75.14% on 177 valid)             | -1.11 pts                      |
+| Sports Competition (33 Qs)                          | 51.5% (17/33)        | **72.7%** (24/33)                                     | **+21.2 pts**                  |
+| Multilingual (15 Qs)                                | 60.0% (9/15)         | **73.3%** (11/15)                                     | **+13.3 pts**                  |
+| `invalid_option` Format Failures                    | 34                   | **0**                                                 | **-34 (100% eliminated)**      |
+| End-to-End Eval Latency (4xTP=2 SGLang)             | 327.6 s              | **166.3 s**                                           | **1.97x faster**               |
+
+## 5. Multimodal Colocate GRPO RL Baseline (OpenR1-MM, 8xH800)
+
+Validated full colocated GRPO RL (`scripts/training/multimodal/run-muse-glimmer-1.5-30B-8xgpu-openr1mm-colocate.sh`) on `multimodal-open-r1-8k-verified` (`15` rollouts x `16` prompts x `8` samples = `1,920` multimodal trajectories, `TP=2, PP=2 (26|26), DP=2`, `4xTP=2` SGLang, `LR=1e-6`, `max_response_len=3072`, Shard P2P online weight sync):
+
+![Muse-Glimmer-1.5-30B OpenR1-MM Colocate GRPO RL](assets/muse-glimmer-1.5-30b-openr1mm-rl-curve.png)
+
+| OpenR1-MM GRPO RL Metric (8xH800 Colocate)     | Early (First 5 Rollouts) | Late (Last 5 Rollouts)  | Peak / Steady Value                                 |
+| ---------------------------------------------- | ------------------------ | ----------------------- | --------------------------------------------------- |
+| **Mean Rule Reward (`rollout/raw_reward`)**    | **0.3000**               | **0.3688 (+6.88 pts)**  | **Peak 0.5625 (Step 11)**                           |
+| **Mean Response Length (tokens)**              | 1,724.2                  | **1,397.8 (-18.9%)**    | 1,993.5 -> 1,532.6                                  |
+| **Truncation Rate at 3072 tok**                | 28.75%                   | **14.69% (-14.06 pts)** | Cut in half                                         |
+| **Train–Rollout Parity (`train/mismatch_kl`)** | —                        | —                       | **Mean 0.0220** (max 0.0244), `tis = 0.9998`        |
+| **Shard P2P Weight Sync Latency (30B VLM)**    | 4.24 s (step v=1)        | —                       | **1.82 s steady mean** (79.0% direct, 0 mismatches) |

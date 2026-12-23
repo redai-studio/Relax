@@ -500,6 +500,40 @@ async def generate(
         return await _generate(args, sample, sampling_params, evaluation or _dispatch_evaluation.get(), response_scope)
 
 
+def _sanitize_response_media_tokens(new_response_tokens: list[int], tokenizer: Any, processor: Any) -> None:
+    """Replace stray sampled media placeholder tokens (tokenizer or processor IDs) with pad_token_id."""
+    pad_token_id = (
+        tokenizer.pad_token_id
+        if getattr(tokenizer, "pad_token_id", None) is not None
+        else getattr(tokenizer, "eos_token_id", None)
+    )
+    if pad_token_id is None:
+        return
+    for media_label, attr in (("Image", "image_token_id"), ("Audio", "audio_token_id"), ("Video", "video_token_id")):
+        media_token_ids = {
+            tok_id
+            for tok_id in (
+                getattr(tokenizer, attr, None),
+                getattr(processor, attr, None),
+            )
+            if isinstance(tok_id, int)
+        }
+        if attr == "image_token_id":
+            img_tok_id = get_image_token_id(processor, tokenizer)
+            if isinstance(img_tok_id, int):
+                media_token_ids.add(img_tok_id)
+        for media_token_id in sorted(media_token_ids):
+            if media_token_id == pad_token_id:
+                continue
+            while media_token_id in new_response_tokens:
+                index = new_response_tokens.index(media_token_id)
+                new_response_tokens[index] = pad_token_id
+                logger.warning(
+                    f"{media_label} token found in output tokens, replaced with pad_token_id. "
+                    f"Consider updating the model's stop condition to stop at {attr} if you want to avoid this."
+                )
+
+
 async def _generate(
     args: Namespace, sample: Sample, sampling_params: dict[str, Any], evaluation: bool, response_scope: ExitStack
 ) -> Sample:
@@ -707,26 +741,7 @@ async def _generate(
         sample.tokens, new_response_tokens, state.tokenizer, state.processor, evaluation=evaluation
     )
 
-    while hasattr(state.tokenizer, "image_token_id") and state.tokenizer.image_token_id in new_response_tokens:
-        index = new_response_tokens.index(state.tokenizer.image_token_id)
-        new_response_tokens[index] = state.tokenizer.pad_token_id
-        logger.warning(
-            "Image token found in output tokens, replaced with pad_token_id. Consider updating the model's stop condition to stop at image_token_id if you want to avoid this."
-        )
-
-    while hasattr(state.tokenizer, "audio_token_id") and state.tokenizer.audio_token_id in new_response_tokens:
-        index = new_response_tokens.index(state.tokenizer.audio_token_id)
-        new_response_tokens[index] = state.tokenizer.pad_token_id
-        logger.warning(
-            "Audio token found in output tokens, replaced with pad_token_id. Consider updating the model's stop condition to stop at audio_token_id if you want to avoid this."
-        )
-
-    while hasattr(state.tokenizer, "video_token_id") and state.tokenizer.video_token_id in new_response_tokens:
-        index = new_response_tokens.index(state.tokenizer.video_token_id)
-        new_response_tokens[index] = state.tokenizer.pad_token_id
-        logger.warning(
-            "Video token found in output tokens, replaced with pad_token_id. Consider updating the model's stop condition to stop at video_token_id if you want to avoid this."
-        )
+    _sanitize_response_media_tokens(new_response_tokens, state.tokenizer, state.processor)
 
     # K2.x tokenizers don't expose image_token_id but reserve <|media_pad|>
     # for vision input slots. A hallucinated <|media_pad|> in the response

@@ -62,13 +62,18 @@ def extract_calls(text: str) -> list[dict]:
     if "<atem:function_calls>" in text or "<atem:invoke" in text:
         import html
 
+        if text.count("<atem:function_calls>") != text.count("</atem:function_calls>"):
+            raise ValueError("Malformed or unclosed ATEM function_calls block")
         open_invokes = len(re.findall(r"<atem:invoke\b", text))
         close_invokes = text.count("</atem:invoke>")
-        for invoke_name, body in re.findall(r"<atem:invoke\s+name=\"([^\"]+)\">(.*?)</atem:invoke>", text, re.DOTALL):
+        for invoke_name, body in re.findall(r'<atem:invoke\s+name="([^"]+)">(.*?)</atem:invoke>', text, re.DOTALL):
+            open_params = len(re.findall(r"<atem:parameter\b", body))
+            close_params = body.count("</atem:parameter>")
+            param_matches = re.findall(r'<atem:parameter\s+name="([^"]+)">(.*?)</atem:parameter>', body, re.DOTALL)
+            if open_params != close_params or len(param_matches) != open_params:
+                raise ValueError("Malformed or unclosed ATEM parameter")
             args: dict[str, Any] = {}
-            for pname, pval in re.findall(
-                r"<atem:parameter\s+name=\"([^\"]+)\">(.*?)</atem:parameter>", body, re.DOTALL
-            ):
+            for pname, pval in param_matches:
                 args[html.unescape(pname)] = _parse_atem_param_value(html.unescape(pval))
             calls.append({"name": html.unescape(invoke_name), "arguments": args})
         if not calls or open_invokes != close_invokes or len(calls) != open_invokes:
@@ -78,7 +83,7 @@ def extract_calls(text: str) -> list[dict]:
         marker = "<|start|>assistant to=tool_call<|message|>"
         expected_blocks = text.count(marker)
         for block in re.findall(
-            r"<\|start\|>assistant to=tool_call<\|message\|>\s*(\{.*?\})(?=<\|end\|>|<\|eot\|>|<\|eom\|>|<\|start\|>|$)",
+            r"<\|start\|>assistant to=tool_call<\|message\|>\s*(\{.*?\})\s*(?=<\|end\|>|<\|eot\|>|<\|eom\|>|<\|start\|>|$)",
             text,
             re.DOTALL,
         ):
