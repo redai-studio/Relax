@@ -30,16 +30,12 @@ jobs:
     # A failed gate must run the tests, never grant an exemption.
     if: ${{ !cancelled() && (needs.bypass.result != 'success' || needs.bypass.outputs.can-skip != 'true') }}
     name: ${{ matrix.name }}
-    runs-on: [self-hosted, linux, x64, h20, gpu]
+    runs-on: &h20 [self-hosted, linux, x64, h20-test, gpu]
     timeout-minutes: 190
-    strategy:
+    strategy: &gpu-matrix
       fail-fast: false
       matrix:
         include:
-          - suite: cpu
-            name: Unit Tests (CPU)
-            gpus: 0
-            pytest-args: tests/cpu examples/chunkflow/test/cpu -n 6 --dist loadfile --max-worker-restart=0
           - suite: gpux1
             name: Unit Tests (H20, 1 GPU)
             gpus: 1
@@ -52,10 +48,10 @@ jobs:
             name: Unit Tests (H20, 4 GPUs)
             gpus: 4
             pytest-args: tests/gpux4 -n 8 --dist loadfile --max-worker-restart=0
-    env:
+    env: &unit-env
       CI_CONTAINER_NAME: relax-unittest-${{ matrix.suite }}-${{ github.run_id }}-${{ github.run_attempt }}
       ARTIFACT_NAME: unittest-${{ matrix.suite }}-${{ github.run_id }}-${{ github.run_attempt }}
-    steps:
+    steps: &unit-steps
       - name: Checkout
         uses: actions/checkout@v7
         with:
@@ -172,6 +168,46 @@ jobs:
           path: ${{ runner.temp }}/${{ env.ARTIFACT_NAME }}/
           if-no-files-found: warn
           retention-days: 14
+
+  cpu-unittest:
+    needs: bypass
+    if: ${{ !cancelled() && (needs.bypass.result != 'success' || needs.bypass.outputs.can-skip != 'true') }}
+    name: ${{ matrix.name }}
+    runs-on: *h20
+    timeout-minutes: 190
+    strategy:
+      matrix:
+        include:
+          - suite: cpu
+            name: Unit Tests (CPU)
+            gpus: 0
+            pytest-args: tests/cpu examples/chunkflow/test/cpu -n 6 --dist loadfile --max-worker-restart=0
+    env: *unit-env
+    steps: *unit-steps
+
+  unittest-2:
+    needs: [bypass, unittest]
+    if: ${{ !cancelled() && (needs.bypass.result != 'success' || needs.bypass.outputs.can-skip != 'true') }}
+    name: ${{ matrix.name }} (trial 2)
+    runs-on: *h20
+    timeout-minutes: 190
+    strategy: *gpu-matrix
+    env:
+      CI_CONTAINER_NAME: relax-unittest-${{ matrix.suite }}-${{ github.run_id }}-${{ github.run_attempt }}-trial2
+      ARTIFACT_NAME: unittest-${{ matrix.suite }}-${{ github.run_id }}-${{ github.run_attempt }}-trial2
+    steps: *unit-steps
+
+  unittest-3:
+    needs: [bypass, unittest-2]
+    if: ${{ !cancelled() && (needs.bypass.result != 'success' || needs.bypass.outputs.can-skip != 'true') }}
+    name: ${{ matrix.name }} (trial 3)
+    runs-on: *h20
+    timeout-minutes: 190
+    strategy: *gpu-matrix
+    env:
+      CI_CONTAINER_NAME: relax-unittest-${{ matrix.suite }}-${{ github.run_id }}-${{ github.run_attempt }}-trial3
+      ARTIFACT_NAME: unittest-${{ matrix.suite }}-${{ github.run_id }}-${{ github.run_attempt }}-trial3
+    steps: *unit-steps
 
   npu-unittest:
     needs: bypass
