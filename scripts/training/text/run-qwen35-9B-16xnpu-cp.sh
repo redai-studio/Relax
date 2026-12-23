@@ -139,8 +139,7 @@ SGLANG_ARGS=(
    --sglang-disable-radix-cache
    --sglang-chunked-prefill-size 8192
    --sglang-max-prefill-tokens 8192
-   --sglang-enable-dp-attention
-   --sglang-enable-dp-lm-head
+   --sglang-attn-dp-size 1
    --sglang-attention-backend ascend
 )
 

@@ -163,7 +163,6 @@ SGLANG_ARGS=(
   --sglang-cuda-graph-bs 4 8 16 24 32 40 48 64 128
   --sglang-device npu
   --sglang-disable-radix-cache
-  # --sglang-mamba-scheduler-strategy extra_buffer
   --sglang-chunked-prefill-size 8192
   --sglang-max-prefill-tokens 8192
   --sglang-attention-backend ascend
