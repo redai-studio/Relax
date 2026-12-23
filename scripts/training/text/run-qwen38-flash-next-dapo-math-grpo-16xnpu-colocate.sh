@@ -59,8 +59,7 @@ export QWEN38_PLE_CPU_OFFLOAD=0
 # The QSA indexer is frozen in this RL recipe.
 export RELAX_QSA_INDEXER_LOSS_COEFF=0
 
-# In a built image SGLang is installed at the pinned eef42710 revision. For a
-# local source checkout, place it ahead of the editable install.
+# SGLANG_SOURCE overrides the SGLang version pinned by Dockerfile.npu.
 if [ -n "${SGLANG_SOURCE:-}" ]; then
     export PYTHONPATH="${SGLANG_SOURCE}:${PYTHONPATH:-}"
 fi

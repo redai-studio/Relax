@@ -19,6 +19,8 @@ The image applies one patch to [SGLang at 9b4f4d02](https://github.com/fishAndSh
 
 The SGLang patch includes the paged prefill mask fix and the optional GPT-OSS inference paths. To use the CANN Lightning Indexer, set `SGL_KERNEL_NPU_SKIP_STANDARD_OPP=1` in `--train-env-vars`. This keeps specialized vendors available to training and leaves inference workers on their default search paths.
 
+Keep `QWEN38_MEGA_MOE=0` for Qwen3.8 RL. Weight synchronization cannot export packed MegaMoE experts to rollout engines.
+
 MindSpeed-Bridge is pinned to `91a7a616` for Qwen4Exp. After checkout, `mindspeed-bridge-qwen3-vl-gdn-backend.patch` selects the Qwen3-VL GDN backend from `MINDSPEED_BRIDGE_GDN_BACKEND` when set, and otherwise uses the Bridge configuration. The same patch updates the checkout's `requirements.txt` to the image's `transformers==5.16.1` pin before the editable install.
 
 The `fsdp_turbo/` subdirectory contains the patches for `docker/Dockerfile.npu_turbo` (Megatron Core v0.16.1, Megatron-Bridge v0.3.1, MindSpeed-Ops `7ccec744`). Keep these patches separate from those used by the 26.2 image. The 26.2 NPU stack omits `mindspeed-bridge.patch`, `mindspeed-bridge-qwen4-exp.patch` and `torch-memory-saver.patch`.
