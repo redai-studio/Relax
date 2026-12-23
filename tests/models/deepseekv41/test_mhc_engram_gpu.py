@@ -135,10 +135,10 @@ def test_mhc_gpu_previous_pre_sinkhorn_and_gradients(dtype: torch.dtype, scale: 
     _close(mixed, reference, "mhc/residual_orientation", atol=0, rtol=0)
     mix_inputs = (hidden, mixing, post, output)
     cotangent = torch.randn_like(mixed)
-    for result, reference in zip(
+    for result, reference_grad in zip(
         torch.autograd.grad(mixed, mix_inputs, cotangent), torch.autograd.grad(reference, mix_inputs, cotangent)
     ):
-        _close(result, reference, "mhc/residual_gradient", atol=2e-6, rtol=2e-5)
+        _close(result, reference_grad, "mhc/residual_gradient", atol=2e-6, rtol=2e-5)
 
 
 def test_four_stream_post_mix_matches_fp32_equation_and_gradients() -> None:
