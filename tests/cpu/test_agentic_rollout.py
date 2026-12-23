@@ -519,7 +519,7 @@ class _RecordingTransferQueue:
 def _submit_batches(
     sink: _RecordingTransferQueue,
     *batches: TransferBatch,
-) -> list["asyncio.Task[None]"]:
+) -> list[asyncio.Task[None]]:
     return [
         asyncio.create_task(sink.async_put(data=groups, partition_id=partition_id, is_last=is_last))
         for partition_id, groups, is_last in batches
