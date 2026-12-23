@@ -259,7 +259,7 @@ class StragglerCollector:
             self._reset_window()
 
     def _control_code(self) -> float:
-        """This window's ``control`` field: the level the operator asks for,
+        """Current window's ``control`` field: the level the operator asks for,
         plus one, on the primary rank; 0 everywhere else or without a
         request."""
         if not self.is_primary:
