@@ -48,40 +48,46 @@ def _dense_sparse_oracle(q: Tensor, kv: Tensor, indices: Tensor, sink: Tensor) -
 
 
 @pytest.mark.skipif(cuda_capability[0] < 8, reason="Requires CUDA BF16")
+@pytest.mark.parametrize("width,heads", [(32, 2), (1024, 16)])
 @torch.no_grad()
-def test_vision_bf16_query_tiles_match_full_attention() -> None:
+def test_vision_bf16_query_tiles_match_full_attention(width: int, heads: int) -> None:
     from relax.models.deepseekv41.vision import VisionAttention, VisionConfig
 
     torch.manual_seed(317)
-    config = VisionConfig(32, 2, 64, 1, 2, 10000.0, 2)
+    config = VisionConfig(width, heads, 64, 1, 2, 10000.0, 2)
     attention = VisionAttention(config).cuda().bfloat16().eval()
     # The last 32 patches must attend to the first 1024 patches and vice versa.
-    x = torch.randn(1056, 32, device="cuda", dtype=torch.bfloat16)
-    cos = torch.ones(len(x), 1, 8, device=x.device)
+    x = torch.randn(1056, width, device="cuda", dtype=torch.bfloat16)
+    cos = torch.ones(len(x), 1, width // heads // 2, device=x.device)
     actual = attention(x, cos, torch.zeros_like(cos))
 
     # Identity rotation lets us use one full, unchunked FP32 SDPA as the oracle.
-    q, k, v = attention.wqkv(x).view(len(x), 3, 2, 16).permute(1, 2, 0, 3).float()
+    q, k, v = attention.wqkv(x).view(len(x), 3, heads, width // heads).permute(1, 2, 0, 3).float()
     full = torch.nn.functional.scaled_dot_product_attention(q, k, v)
     expected = attention.wo(full.transpose(0, 1).reshape_as(x).bfloat16())
     torch.testing.assert_close(actual, expected, atol=1e-3, rtol=1e-2)
 
 
-@pytest.mark.parametrize("backend", ["tilelang", "flash_mla"])
-def test_sparse_attention_matches_dense_formula(backend: str) -> None:
+@pytest.mark.parametrize("backend,heads,topk", [("tilelang", 8, 65), ("flash_mla", 8, 65), ("flash_mla", 64, 640)])
+def test_sparse_attention_matches_dense_formula(backend: str, heads: int, topk: int) -> None:
     from relax.models.deepseekv41.ops.sparse_attention import SparseAttentionConfig, sparse_attention
 
     if backend == "flash_mla" and cuda_capability[0] not in (9, 10):
         pytest.skip("FlashMLA sparse prefill requires SM9x or SM10x")
 
-    seq, topk, batch, heads = 37, 65, 2, 8
+    seq, batch = 37, 2
     torch.manual_seed(271)
     q = (torch.randn(batch, seq, heads, 512, device="cuda") * 0.5).bfloat16().requires_grad_()
-    kv = (torch.randn(batch, seq + 7, 1, 512, device="cuda") * 0.5).bfloat16().requires_grad_()
+    kv = (torch.randn(batch, seq + topk, 1, 512, device="cuda") * 0.5).bfloat16().requires_grad_()
     sink = torch.randn(heads, device="cuda", requires_grad=True)
     positions = torch.arange(seq, device="cuda")[:, None]
-    selected = (positions - topk + 1).clamp_min(0) + torch.arange(topk, device="cuda")
-    selected = torch.where(selected <= positions, selected, -1).int()
+    # Exercise all prefetched tiles, including invalid positions within a tile.
+    if topk == 640:
+        selected = positions + torch.arange(topk, device="cuda")
+        selected = torch.where(selected % 17 != 0, selected, -1).int()
+    else:
+        selected = torch.arange(topk, device="cuda")
+        selected = torch.where(selected <= positions, selected, -1).int()
     indices = selected[None, :, None].expand(batch, -1, 1, -1).contiguous()
     dout = torch.randn_like(q) * 0.03
     leaves = [value.detach().float().requires_grad_() for value in (q, kv, sink)]

@@ -264,6 +264,42 @@ def engram_gate(
     clamp_value: float,
     chunk: int = 4096,
 ) -> torch.Tensor:
+    if (
+        chunk == 4096
+        and x.ndim == 4
+        and x.shape[-2:] == (4, 5120)
+        and kv.shape == (*x.shape[:2], 25600)
+        and q_weight.shape == k_weight.shape == (4, 5120)
+        and x.dtype == kv.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and kv.is_contiguous()
+        and x.is_cuda
+        and torch.cuda.get_device_capability(x.device) == (9, 0)
+        and len(x) >= 4
+        and 0 < min(len(x), chunk) * x.size(1) <= (2**31 - 1) // 25600
+        and x.device == kv.device == q_weight.device == k_weight.device
+        and x.device.index == torch.cuda.current_device()
+    ):
+        from .ops.kernels.engram import EngramGate
+
+        # Keep the original chunk boundaries for the FP32 weight gradients.
+        # Very short tails use a different CUDA reduction tree.
+        q32, k32 = q_weight.float(), k_weight.float()
+
+        def fused(a, b):
+            if len(a) < 4:
+                return _engram_gate(a, b, q32, k32, eps, clamp_value)
+            return EngramGate.apply(a, b, (q32 * k32).contiguous(), eps, clamp_value)
+
+        if len(x) <= chunk:
+            return fused(x, kv)
+        blocks = zip(x.split(chunk), kv.split(chunk))
+        if torch.is_grad_enabled():
+            return torch.cat([fused(a, b) for a, b in blocks])
+        output = torch.empty_like(x)
+        for dst, (a, b) in zip(output.split(chunk), blocks):
+            dst.copy_(fused(a, b))
+        return output
     if chunk <= 0 or x.shape[0] <= chunk:
         return _engram_gate(x, kv, q_weight, k_weight, eps, clamp_value)
     if not torch.is_grad_enabled():

@@ -20,6 +20,8 @@ from typing import Any, Literal, cast
 
 import torch
 
+from .position import apply_rotary_emb
+
 
 _UNINITIALIZED = object()
 flash_mla_sparse_fwd: object = _UNINITIALIZED
@@ -140,7 +142,13 @@ class _SparseAttention(torch.autograd.Function):
         sm_scale: float,
         d_v: int,
         config: SparseAttentionConfig,
+        q_freqs: torch.Tensor | None,
     ) -> torch.Tensor:
+        if q_freqs is not None:
+            # Rotate only the queries entering attention. Keep the projection
+            # untouched, and avoid the slice copy in the RoPE backward.
+            q = q.clone(memory_format=torch.contiguous_format)
+            apply_rotary_emb(q[..., -2 * q_freqs.size(-1) :], q_freqs)
         q, kv, indices = q.contiguous(), kv.contiguous(), _pad_topk_block(indices, _TILELANG_TOPK_MULTIPLE)
         kv_indices = indices.clamp(min=0)
         if config.forward_backend == "flash_mla":
@@ -159,7 +167,7 @@ class _SparseAttention(torch.autograd.Function):
                 sm_scale=sm_scale,
                 threads=config.forward_threads,
             )
-        ctx.save_for_backward(q, kv, indices, kv_indices, attn_sink, out, lse)
+        ctx.save_for_backward(q, kv, indices, kv_indices, attn_sink, out, lse, q_freqs)
         ctx.sm_scale = sm_scale
         ctx.d_v = d_v
         ctx.config = config
@@ -167,7 +175,7 @@ class _SparseAttention(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[Any, ...]:
-        q, kv, indices, kv_indices, attn_sink, out, lse = ctx.saved_tensors
+        q, kv, indices, kv_indices, attn_sink, out, lse, q_freqs = ctx.saved_tensors
         from .kernels.sparse_attention_bwd import sparse_attention_bwd
 
         dq, dkv, delta = sparse_attention_bwd(
@@ -187,7 +195,10 @@ class _SparseAttention(torch.autograd.Function):
         if attn_sink is not None:
             p_sink = torch.exp2(attn_sink.float() * _LOG2_E - lse)
             d_sink = -(delta * p_sink).sum(dim=(0, 1))
-        return dq, dkv, None, d_sink, None, None, None
+        if q_freqs is not None:
+            # The sparse backward allocated dq, so its tail can be updated in place.
+            apply_rotary_emb(dq[..., -2 * q_freqs.size(-1) :], q_freqs, inverse=True)
+        return dq, dkv, None, d_sink, None, None, None, None
 
 
 def sparse_attention(
@@ -198,14 +209,16 @@ def sparse_attention(
     d_v: int | None = None,
     attn_sink: torch.Tensor | None = None,
     config: SparseAttentionConfig | None = None,
+    q_freqs: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Returns out [B, S, H, d_v] bf16.
 
     ``d_v`` defaults to the full head dim (no RoPE tail). ``config`` defaults
-    to the measured row for this arch and shape.
+    to the measured row for this arch and shape. Pass ``q_freqs`` only for
+    unrotated queries with a shared [S, rotary_dim / 2] frequency table.
     """
     if d_v is None:
         d_v = q.shape[-1]
     if config is None:
         config = _default_config(q, kv, d_v)
-    return _SparseAttention.apply(q, kv, indices, attn_sink, sm_scale, d_v, config)
+    return _SparseAttention.apply(q, kv, indices, attn_sink, sm_scale, d_v, config, q_freqs)

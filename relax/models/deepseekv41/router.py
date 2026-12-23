@@ -11,6 +11,8 @@ import torch
 from megatron.core.transformer.module import mark_keep_in_fp32
 from megatron.core.transformer.moe.router import TopKRouter
 
+from relax.utils.env import Envs
+
 from .vision import load_frozen_weights
 
 
@@ -41,6 +43,22 @@ class V41VisionRouter(TopKRouter):
             raise ValueError(f"Image router bias {name} must be an FP32 vector matching the text expert bias.")
         self.register_buffer("vision_bias", mark_keep_in_fp32(bias), persistent=False)
         self._vision_bias_layer = layer_number
+
+    def gating(self, input: torch.Tensor) -> torch.Tensor:
+        # Core's custom backward computes dW even for a frozen router.
+        if (
+            torch.is_grad_enabled()
+            and not self.weight.requires_grad
+            and self.bias is None
+            and self.config.moe_router_dtype == "fp32"
+            and input.is_cuda
+            and self.weight.device == input.device
+            and not torch.is_autocast_enabled()
+            and not Envs.RELAX_QWEN38_ROUTER_SORTED_REPLAY
+        ):
+            logits = torch.mm(input.view(-1, input.size(-1)).float(), self.weight.float().t())
+            return logits.view(*input.shape[:-1], self.weight.size(0))
+        return super().gating(input)
 
     def _routing_expert_bias(self, logits: torch.Tensor, input_ids: torch.Tensor | None) -> torch.Tensor:
         if input_ids is None:

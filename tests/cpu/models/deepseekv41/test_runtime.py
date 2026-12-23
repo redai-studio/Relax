@@ -128,15 +128,18 @@ def test_runtime_encoded_int32_extremes_are_bit_exact(runtime_config) -> None:
     assert torch.equal(restored.input_ids, ids)
 
 
-@pytest.mark.parametrize("tp,cp,rank,local_length", [(1, 2, 0, 3), (2, 2, 1, 4), (2, 3, 2, 4)])
+@pytest.mark.parametrize(
+    "tp,cp,rank,local_length,expected_rows", [(1, 2, 0, 3, 1), (2, 2, 1, 4, 1), (2, 3, 2, 4, 0), (1, 6, 0, 1, 0)]
+)
 @pytest.mark.parametrize("local_carry", [False, True])
 def test_runtime_thd_carry_uses_segment_compression_and_preserves_gradients(
-    runtime_config, tp, cp, rank, local_length, local_carry
+    runtime_config, tp, cp, rank, local_length, expected_rows, local_carry
 ) -> None:
     runtime_config.sequence_parallel = tp > 1
     runtime_config.tensor_model_parallel_size = tp
     runtime_config.context_parallel_size = cp
     runtime_config.v41_candidate_source_layer_id = 1
+    runtime_config.v41_index_source_layer_ids = (1, 3, 4, 6)
     metadata = SimpleNamespace(
         qkv_format="thd",
         cu_seqlens_q_cpu=(0, 3, 6),
@@ -160,11 +163,13 @@ def test_runtime_thd_carry_uses_segment_compression_and_preserves_gradients(
         result = v41_unpack_carry(v41_pack_carry(hidden, original, plan), restored, plan)
     assert torch.equal(result, hidden)
     _assert_state_equal(original, restored)
-    # Two length-three samples have two compressed keys, never floor(6/2).
-    assert restored.latent[1].shape == (1, 2, runtime_config.kv_lora_rank)
+    # A rank with no queries or no completed groups does not need compressed rows.
+    assert layout.compressed_count(2) == 2
+    assert restored.latent[1].shape == (1, expected_rows, runtime_config.kv_lora_rank)
+    assert restored.index_k[1].shape == (1, expected_rows, runtime_config.dsa_indexer_head_dim)
     assert restored.input_ids.shape == (1, local_length)
     assert restored.topk.shape == (1, local_length, runtime_config.dsa_indexer_topk)
-    assert restored.candidates.shape == (1, local_length, 0 if rank == 2 else 1)
+    assert restored.candidates.shape == (1, local_length, expected_rows)
     assert 99 not in restored.latent
     (result.float().sum() + 3 * restored.pre.sum() + 2 * restored.latent[1].float().sum()).backward()
     assert torch.equal(hidden.grad, torch.ones_like(hidden))
@@ -213,6 +218,29 @@ def _fake_layer_forward(self, hidden_states, *args, **kwargs):
         *hidden_states.shape[:2], self.config.num_residual_streams
     )
     return hidden_states * 2, kwargs.get("context")
+
+
+def test_ultraep_skips_restore_only_for_a_single_matching_replay_slot() -> None:
+    from weakref import WeakMethod
+
+    from relax.models.deepseekv41.model import _finish_ultraep
+
+    ultra_ep = pytest.importorskip("megatron.core.transformer.moe.ultra_ep")
+    balance = ultra_ep.ExpertBalance.__new__(ultra_ep.ExpertBalance)
+    restores = []
+    balance.manager = SimpleNamespace(weight_sync=lambda slot, async_finish: restores.append(slot))
+    finish = WeakMethod(balance.finish)
+    record = (balance, 3, object())
+    for replay, slots in ((True, [record]), (True, [record, record]), (False, [record]), (True, [(balance, 4, None)])):
+        state = ultra_ep._checkpoint_placement
+        token = state.set(SimpleNamespace(replay=replay, slots=slots))
+        try:
+            x = torch.tensor(1.0, requires_grad=True)
+            _finish_ultraep(finish, 3, x).backward()
+            assert x.grad.item() == 1.0
+        finally:
+            state.reset(token)
+    assert restores == [3, 3, 3]
 
 
 def test_combine_replay_uses_each_microbatch_output_and_fresh_dispatch_handle(monkeypatch) -> None:
@@ -323,6 +351,7 @@ def _params(**overrides: object) -> SimpleNamespace:
 def test_cp_layout_keeps_real_sample_boundaries_separate_from_physical_tail() -> None:
     layouts = [ThdLayout.from_packed_seq_params(_params(), cp_rank=rank, cp_size=4) for rank in range(4)]
     assert [(layout.global_start, layout.local_length) for layout in layouts] == [(0, 4), (4, 4), (8, 4), (12, 4)]
+    assert [layout.candidate_width(1) for layout in layouts] == [3, 4, 5, 0]
     assert [layout.candidate_width(2) for layout in layouts] == [1, 2, 2, 0]
     assert [
         (span.seq_index, span.local_start, span.local_end, span.position_start) for span in layouts[2].spans()

@@ -95,6 +95,7 @@ def _sparse_attention_bwd_kernel(
     num_stages,
     split_store,
     block_size=32,
+    prefetch=False,
     indices_dtype=T.int32,
     dtype=T.bfloat16,
     accum_dtype=T.float32,
@@ -173,6 +174,14 @@ def _sparse_attention_bwd_kernel(
                 T.copy(Q[by, s_i, bz * block_H : (bz + 1) * block_H, D:], Q_tail_shared)
                 T.clear(acc_dq_tail)
 
+            # Stage the first tile in the existing shared buffer.
+            if prefetch:
+                for bi_i, d_i in T.Parallel(
+                    BS, D, prefer_async=True, annotations={"parallel_async_without_async_commit_wait": True}
+                ):
+                    KV_shared[bi_i, d_i] = KV[by, T.max(Indices[by, s_i, bz // NH, bi_i], 0), bz // NH, d_i]
+                T.ptx_commit_group()
+
             # Process each block of indices
             for i_i in T.Pipelined(NS, num_stages=num_stages):
                 # Check which indices are valid
@@ -183,9 +192,12 @@ def _sparse_attention_bwd_kernel(
                 for h_i, bi_i in T.Parallel(block_H, BS):
                     acc_p[h_i, bi_i] = T.if_then_else(mask[bi_i], 0, -T.infinity(acc_p.dtype))
 
-                # Load KV, V for this block of indices
-                for bi_i, d_i in T.Parallel(BS, D):
-                    KV_shared[bi_i, d_i] = KV[by, KVIndices[by, s_i, bz // NH, i_i * BS + bi_i], bz // NH, d_i]
+                if prefetch:
+                    T.ptx_wait_group(0)
+                    T.sync_threads()
+                else:
+                    for bi_i, d_i in T.Parallel(BS, D):
+                        KV_shared[bi_i, d_i] = KV[by, KVIndices[by, s_i, bz // NH, i_i * BS + bi_i], bz // NH, d_i]
 
                 T.gemm(Q_shared, KV_shared, acc_p, transpose_B=True, policy=T.GemmWarpPolicy.FullCol)
 
@@ -216,6 +228,17 @@ def _sparse_attention_bwd_kernel(
                 T.gemm(dP_shared_cast, KV_shared, acc_dq, policy=T.GemmWarpPolicy.FullCol)
                 if D_tail > 0:
                     T.gemm(dP_shared_cast, KV_tail_shared, acc_dq_tail, policy=T.GemmWarpPolicy.FullCol)
+
+                if prefetch:
+                    # All warps have consumed KV for dQ. Overlap the next load with dKV.
+                    T.sync_threads()
+                    if i_i + 1 < NS:
+                        for bi_i, d_i in T.Parallel(
+                            BS, D, prefer_async=True, annotations={"parallel_async_without_async_commit_wait": True}
+                        ):
+                            key = T.max(Indices[by, s_i, bz // NH, (i_i + 1) * BS + bi_i], 0)
+                            KV_shared[bi_i, d_i] = KV[by, key, bz // NH, d_i]
+                        T.ptx_commit_group()
 
                 T.gemm(
                     dP_shared_cast,
@@ -286,8 +309,18 @@ def sparse_attention_bwd(q, kv, o, do, indices, kv_indices, lse, d_v, *, sm_scal
 
     delta = _bwd_preprocess_kernel(H, d_v)(o, do)
     dkv = torch.zeros_like(kv, dtype=torch.float32)
+    prefetch = (
+        H == 64
+        and kv_group == 1
+        and d_v == 512
+        and D_tail == 0
+        and num_stages == 0
+        and split_store == 4
+        and topk >= 640
+        and torch.cuda.get_device_capability(q.device) == (9, 0)
+    )
     dq = _sparse_attention_bwd_kernel(
-        H, d_v, D_tail, topk, kv_group, sm_scale, num_stages=num_stages, split_store=split_store
+        H, d_v, D_tail, topk, kv_group, sm_scale, num_stages=num_stages, split_store=split_store, prefetch=prefetch
     )(q, kv, do, indices, kv_indices, lse, delta, dkv)
     dkv = _bwd_postprocess_kernel(d_v, D_tail, kv_group)(dkv)
     return dq, dkv, delta

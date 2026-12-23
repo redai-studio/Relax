@@ -12,6 +12,23 @@ import triton.language as tl
 
 
 @triton.jit
+def _cast_norm_kernel(x, xf, l2):
+    # Match the vectorized CUDA norm reduction (512 threads x four lanes).
+    row = tl.program_id(0)
+    col = tl.arange(0, 2048)
+    acc = tl.full((2048,), 0.0, tl.float32)
+    for block in tl.range(10, loop_unroll_factor=2):
+        idx = row * 20480 + block * 2048 + col
+        value = tl.load(x + idx).to(tl.float32)
+        tl.store(xf + idx, value)
+        acc += value * value
+    even, odd = tl.split(tl.reshape(acc, (512, 2, 2)))
+    a, c = tl.split(even)
+    b, d = tl.split(odd)
+    tl.store(l2 + row, tl.sqrt_rn(tl.sum(a + b + c + d, 0)))
+
+
+@triton.jit
 def _projection_grad_kernel(X, L2, DL2, DPROJ_X, DX, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
     row = tl.program_id(0)
     idx = row * WIDTH + tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
@@ -24,6 +41,52 @@ def _projection_grad_kernel(X, L2, DL2, DPROJ_X, DX, WIDTH: tl.constexpr, BLOCK:
     tl.store(DX + idx, linear + unit * grad)
 
 
+@triton.jit
+def _projection_dx_kernel(x, l2, dl2, grad, weight, result):
+    # K=24. Accumulate in the FP32 GEMM order and add the norm term
+    # before the only BF16 store, without materializing a full FP32 dX.
+    m = tl.program_id(1) * 64 + tl.arange(0, 64)
+    n = tl.program_id(0) * 64 + tl.arange(0, 64)
+    idx = m[:, None] * 20480 + n[None, :]
+    acc = tl.full((64, 64), 0.0, tl.float32)
+    for j in tl.static_range(24):
+        g = tl.load(grad + m * 24 + j)
+        w = tl.load(weight + j * 20480 + n)
+        acc = tl.fma(g[:, None], w[None, :], acc)
+    values = tl.load(x + idx).to(tl.float32)
+    norm = tl.load(l2 + m)[:, None]
+    scale = tl.load(dl2 + m)[:, None]
+    unit = tl.where(norm == 0.0, 0.0, tl.div_rn(values, norm))
+    tl.store(result + idx, acc + unit * scale)
+
+
+@triton.jit
+def _projection_dw_kernel(x, grad, partial, rows):
+    # Reproduce the SM90 FP32 GEMM split-K reduction. Seven partial
+    # products consume interleaved groups of eight rows, in order.
+    col = tl.program_id(0) * 128 + tl.arange(0, 128)
+    out = tl.arange(0, 32)
+    lane = tl.arange(0, 32)
+    part = tl.program_id(1)
+    acc = tl.full((128, 32), 0.0, tl.float32)
+    for block in range(tl.cdiv(rows, 7 * 32)):
+        k = (block * 4 + lane // 8) * 56 + part * 8 + lane % 8
+        a = tl.load(x + k[None, :] * 20480 + col[:, None], k[None, :] < rows, 0.0).to(tl.float32)
+        b = tl.load(grad + k[:, None] * 24 + out[None, :], (out[None, :] < 24) & (k[:, None] < rows), 0.0)
+        acc = tl.dot(a, b, acc, input_precision="ieee")
+    idx = (part * 24 + out[None, :]) * 20480 + col[:, None]
+    tl.store(partial + idx, acc, out[None, :] < 24)
+
+
+@triton.jit
+def _projection_dw_reduce(partial, result):
+    idx = tl.program_id(0) * 512 + tl.arange(0, 512)
+    total = tl.load(partial + idx)
+    for j in tl.static_range(1, 7):
+        total += tl.load(partial + j * 24 * 20480 + idx)
+    tl.store(result + idx, total)
+
+
 class _ReplayProjection(torch.autograd.Function):
     @staticmethod
     def forward(ctx: Any, x, weight, proj, l2):
@@ -34,11 +97,32 @@ class _ReplayProjection(torch.autograd.Function):
     @torch.autograd.function.once_differentiable
     def backward(ctx: Any, grad_proj, grad_l2):
         x, weight, l2 = ctx.saved_tensors
+        rows, width = x.shape
+        dx = torch.empty_like(x)
+        # Use the validated SM90 GEMM layout. Short or unaligned inputs can
+        # use a different split-K strategy and must retain the library path.
+        if (
+            width == 20480
+            and weight.shape == (24, width)
+            and weight.is_contiguous()
+            and grad_proj.is_contiguous()
+            and rows % 64 == 0
+            and 4096 <= rows <= 32768
+            and torch.cuda.get_device_capability(x.device) == (9, 0)
+            and torch.cuda.get_device_properties(x.device).multi_processor_count == 132
+            and not torch.backends.cuda.matmul.allow_tf32
+        ):
+            partial = weight.new_empty((7, 24, 20480))
+            dw = torch.empty_like(weight)
+            _projection_dw_kernel[(20480 // 128, 7)](x, grad_proj, partial, rows)
+            _projection_dw_reduce[(dw.numel() // 512,)](partial, dw)
+            _projection_dx_kernel[(20480 // 64, rows // 64)](
+                x, l2, grad_l2.contiguous(), grad_proj, weight, dx, enable_fp_fusion=False
+            )
+            return dx, dw, None, None
         with torch.autocast(device_type="cuda", enabled=False):
             dw = grad_proj.t() @ x.float()
             linear = grad_proj @ weight
-        dx = torch.empty_like(x)
-        width = x.shape[1]
         _projection_grad_kernel[(len(x), width // 1024)](
             x, l2, grad_l2.contiguous(), linear, dx, width, 1024, enable_fp_fusion=False
         )
@@ -51,8 +135,14 @@ def checkpoint_projection(x: torch.Tensor, weight: torch.Tensor, eps: float, cac
         if torch.is_grad_enabled():
             proj, l2 = _ReplayProjection.apply(x, weight, *cache.pop(key))
         else:
-            xf = x.float()
-            proj, l2 = xf @ weight.t(), xf.norm(dim=-1, keepdim=True)
+            if x.size(1) == 20480 and x.size(0) >= 1024 and torch.cuda.get_device_capability(x.device) == (9, 0):
+                xf = torch.empty_like(x, dtype=torch.float32)
+                l2 = xf.new_empty((len(x), 1))
+                _cast_norm_kernel[(len(x),)](x, xf, l2, num_warps=16, enable_fp_fusion=False)
+                proj = xf @ weight.t()
+            else:
+                xf = x.float()
+                proj, l2 = xf @ weight.t(), xf.norm(dim=-1, keepdim=True)
             cache[key] = (proj, l2)
         return proj, 1.0 / (l2 / math.sqrt(x.shape[-1]) + eps)
 
@@ -135,6 +225,38 @@ def _mix_dot(streams, branch, weights, dx=None):
     return grad
 
 
+@triton.jit
+def _mix_matrix_grad_kernel(dy, x, result):
+    row = tl.program_id(0) // 2
+    src = tl.arange(0, 4)
+    dst = tl.program_id(0) % 2 * 2 + tl.arange(0, 2)
+    lane = tl.arange(0, 16)
+    # Match the FP32 4x4 strided batch GEMM: accumulate each lane within
+    # 256-wide tiles, then across tiles, finally fold lanes in order.
+    acc = tl.full((2, 4, 16), 0.0, tl.float32)
+    for tile in tl.range(20):
+        part = tl.full((2, 4, 16), 0.0, tl.float32)
+        for j in tl.static_range(16):
+            pos = row * 20480 + tile * 256 + j * 16 + lane
+            a = tl.load(dy + dst[:, None] * 5120 + pos[None, :]).to(tl.float32)
+            b = tl.load(x + src[:, None] * 5120 + pos[None, :]).to(tl.float32)
+            part += a[:, None, :] * b[None, :, :]
+        acc += part
+    values = (acc,)
+    for i in tl.static_range(4):
+        even = ()
+        odd = ()
+        for k in tl.static_range(1 << i):
+            e, o = tl.split(tl.reshape(values[k], (2, 4, 8 >> i, 2)))
+            even += (e,)
+            odd += (o,)
+        values = even + odd
+    total = tl.reshape(values[0], (2, 4))
+    for i in tl.static_range(1, 16):
+        total += tl.reshape(values[i], (2, 4))
+    tl.store(result + row * 16 + dst[:, None] * 4 + src[None, :], total)
+
+
 class PostMix(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -151,15 +273,28 @@ class PostMix(torch.autograd.Function):
         grad_branch = torch.empty_like(branch)
         grad_residual = _mix(matrix, grad, weights, grad_branch, True)
 
-        # Keep the original FP32 batched GEMM for the mixing matrix.
         width = branch.size(-1)
-        dy = grad.view(-1, 4, width).float()
-        x = residual.view(-1, 4, width).float()
-        grad_matrix = torch.bmm(dy, x.transpose(1, 2)).transpose(1, 2).view_as(matrix)
+        rows = weights.numel() // 4
+        # Other devices and short batches may use a different cuBLAS reduction tree.
+        if (
+            width == 5120
+            and 64 <= rows <= 32768
+            and torch.cuda.get_device_capability(grad.device) == (9, 0)
+            and torch.cuda.get_device_properties(grad.device).multi_processor_count == 132
+            and not torch.backends.cuda.matmul.allow_tf32
+        ):
+            product = matrix.new_empty((rows, 4, 4))
+            _mix_matrix_grad_kernel[(2 * rows,)](grad, residual, product, num_warps=1, enable_fp_fusion=False)
+        else:
+            dy = grad.view(-1, 4, width).float()
+            x = residual.view(-1, 4, width).float()
+            product = torch.bmm(dy, x.transpose(1, 2))
+        grad_matrix = product.transpose(1, 2).view_as(matrix)
         if width == 5120 and weights.numel() >= 16:
             grad_weights = _mix_dot(grad, branch, weights)
         else:
-            grad_weights = (dy * branch.view(-1, 1, width).float()).sum(-1).view_as(weights)
+            branches = branch.view(-1, 1, width).float()
+            grad_weights = (grad.view(-1, 4, width).float() * branches).sum(-1).view_as(weights)
         return grad_matrix, grad_residual, grad_weights, grad_branch
 
 

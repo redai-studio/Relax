@@ -60,12 +60,28 @@ class VisionConfig:
         return cls(**{key: config[key] for key in cls.__dataclass_fields__})
 
 
+def _can_fuse_vision(x: torch.Tensor) -> bool:
+    return (
+        not torch.is_grad_enabled()
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and x.ndim == 2
+        and 16 <= len(x) <= 65536
+        and x.is_contiguous()
+        and torch.cuda.get_device_capability(x.device) == (9, 0)
+    )
+
+
 class VisionRMSNorm(nn.Module):
     def __init__(self, width: int) -> None:
         super().__init__()
         self.weight = nn.Parameter(torch.ones(width))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.size(-1) == 1024 and self.weight.is_contiguous() and _can_fuse_vision(x):
+            from .ops.kernels.vision import rms_norm
+
+            return rms_norm(x, self.weight)
         x32 = x.float()
         return (self.weight.float() * (x32 * torch.rsqrt(x32.square().mean(-1, keepdim=True) + 1e-6))).to(x.dtype)
 
@@ -92,22 +108,38 @@ class VisionAttention(nn.Module):
         return torch.cat((first * cos - second * sin, second * cos + first * sin), dim=-1).to(x.dtype)
 
     def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-        q, k, v = (t.reshape(len(x), self.heads, -1) for t in self.wqkv(x).chunk(3, dim=-1))
-        q = self._rotary(q, cos, sin).transpose(0, 1)
-        k = self._rotary(k, cos, sin).transpose(0, 1)
-        v = v.transpose(0, 1)
+        qkv = self.wqkv(x)
+        fused = (
+            self.heads == 16
+            and len(x) > 512
+            and qkv.shape == (len(x), 3072)
+            and cos.shape == sin.shape == (len(x), 1, 32)
+            and cos.dtype == sin.dtype == torch.float32
+            and cos.is_contiguous()
+            and sin.is_contiguous()
+            and _can_fuse_vision(qkv)
+        )
+        if fused:
+            from .ops.kernels.vision import scaled_qkv
+
+            q, k, v = scaled_qkv(qkv, cos, sin)
+        else:
+            q, k, v = (t.reshape(len(x), self.heads, -1) for t in qkv.chunk(3, dim=-1))
+            q = self._rotary(q, cos, sin).transpose(0, 1)
+            k = self._rotary(k, cos, sin).transpose(0, 1)
+            v = v.transpose(0, 1)
         if len(x) <= 512:
             output = F.scaled_dot_product_attention(q, k, v)
-        elif q.is_cuda and q.dtype == torch.bfloat16:
+        elif qkv.is_cuda and qkv.dtype == torch.bfloat16:
             # Match 3D math SDPA's split scaling and FP32 accumulation. All
             # patches are visible, so reuse K/V and tile only the query axis.
             with torch.autocast("cuda", enabled=False):
-                scale = math.sqrt(1.0 / math.sqrt(q.size(-1)))
-                keys = (k.float() * scale).transpose(1, 2)
-                values = v.float()
-                queries = (q.float() * scale).split(1024, dim=1)
-                blocks = [torch.bmm(torch.bmm(rows, keys).softmax(-1), values) for rows in queries]
-                output = torch.cat(blocks, dim=1).to(q.dtype)
+                if not fused:
+                    scale = math.sqrt(1.0 / math.sqrt(q.size(-1)))
+                    q, k, v = q.float() * scale, k.float() * scale, v.float()
+                keys = k.transpose(1, 2)
+                blocks = [torch.bmm(torch.bmm(rows, keys).softmax(-1), v) for rows in q.split(1024, dim=1)]
+                output = torch.cat(blocks, dim=1).to(qkv.dtype)
         else:
             output = torch.cat([F.scaled_dot_product_attention(rows, k, v) for rows in q.split(512, dim=1)], dim=1)
         return self.wo(output.transpose(0, 1).reshape_as(x))

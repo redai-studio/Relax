@@ -10,6 +10,7 @@ from copy import copy
 from dataclasses import replace
 from functools import partial
 from typing import Any
+from weakref import WeakMethod
 
 import torch
 from megatron.core.models.gpt.experimental_attention_variant_module_specs import (
@@ -201,6 +202,31 @@ class V41MoELayer(MoELayer):
         return result
 
 
+def _finish_ultraep(finish_ref: WeakMethod, slot: int, output: torch.Tensor) -> torch.Tensor:
+    """Avoid a second replica sync between single-layer replay and its
+    backward."""
+    from megatron.core.transformer.moe import ultra_ep
+
+    original = finish_ref()
+    if original is None:
+        raise RuntimeError("UltraEP layer was released before finishing its forward pass.")
+    placement = getattr(ultra_ep, "_checkpoint_placement", None)
+    replay = placement.get() if placement is not None else None
+    # A reentrant checkpoint immediately backpropagates the replayed layer.
+    # Its dispatch already waited for these replicas. Any other MoE in this
+    # checkpoint could overwrite them, so keep the original restore there.
+    slots = getattr(replay, "slots", ())
+    if (
+        getattr(replay, "replay", False)
+        and len(slots) == 1
+        and original.__func__ is ultra_ep.ExpertBalance.finish
+        and slots[0][0] is original.__self__
+        and slots[0][1] == slot
+    ):
+        return output
+    return original(slot, output)
+
+
 class V41TransformerLayer(HyperConnectionTransformerLayer):
     def __init__(
         self,
@@ -212,6 +238,16 @@ class V41TransformerLayer(HyperConnectionTransformerLayer):
     ) -> None:
         super().__init__(config, submodules, layer_number=layer_number, **kwargs)
         self.v41_runtime = runtime
+        balance = getattr(getattr(self, "mlp", None), "ultra_ep", None)
+        if (
+            hasattr(getattr(balance, "finish", None), "__func__")
+            and config.recompute_granularity == "full"
+            and config.recompute_method == "uniform"
+            and config.recompute_num_layers == 1
+            and getattr(config, "v41_qkv_format", None) == "thd"
+        ):
+            # Scope the optimization to this layer, independently of combine replay.
+            balance.finish = partial(_finish_ultraep, WeakMethod(balance.finish))
         layer_id = self.layer_number - 1
         self.v41_engram = None
         if layer_id in config.v41_engram_layer_ids:
