@@ -60,7 +60,7 @@ from relax.utils.device import get_torch_device_module, make_current_torch_devic
 from relax.utils.distributed_utils import get_gloo_group
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
-from relax.utils.memory_utils import collect_manual_gc, manual_gc_eval, manual_gc_training, print_memory
+from relax.utils.memory_utils import clear_memory, collect_manual_gc, manual_gc_eval, manual_gc_training, print_memory
 from relax.utils.s3_model_loader import prepare_model_maybe_update_args
 from relax.utils.timer import Timer, timer
 from relax.utils.training.data_fields import build_data_fields
@@ -1535,6 +1535,19 @@ class FSDPTurboTrainRayActor(TrainRayActor):
     # Weight sync / checkpointing / lifecycle
     # ------------------------------------------------------------------
 
+    def _release_training_cache(self) -> None:
+        """Drain the training allocator on every rank before the engines resume."""
+        clear_memory()
+        device = get_torch_device_module()
+        # Rank zero starts onload for the whole engine. The reduction reports
+        # the tightest rank and ensures all workers have released their cache.
+        free, _ = device.mem_get_info(device.current_device())
+        minimum = torch.tensor(free, dtype=torch.int64, device="cpu")
+        group = get_gloo_group()
+        dist.reduce(minimum, dst=0, op=dist.ReduceOp.MIN, group=group)
+        if dist.get_rank(group) == 0:
+            logger.info("[fsdp_turbo] minimum free memory before rollout onload: %.2f GiB", int(minimum) / 2**30)
+
     @torch.no_grad()
     def update_weights(self) -> None:
         if self.args.debug_train_only or self.args.debug_rollout_only:
@@ -1543,13 +1556,19 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             self._model_backup.restore()
             self._offload_optimizer()
             dist.barrier(group=get_gloo_group())
+        release_training_cache = (
+            self.args.offload_rollout and getattr(self.turbo, "forward_policy_log_probs", None) is not None
+        )
         if self.args.offload_rollout:
             # Colocate: return idle training segments to the device before the
             # engine onloads rollout weights. The caching allocator otherwise
             # keeps the training peak (~20 GiB reserved vs ~3 GiB allocated)
             # cached through the sync window, and the engine's expert NZ
             # format cast during weight load can run out of device memory.
-            get_torch_device_module().empty_cache()
+            if release_training_cache:
+                self._release_training_cache()
+            else:
+                get_torch_device_module().empty_cache()
         if self.args.offload_rollout or self.args.use_fault_tolerance:
             recovery_error = [None]
             if dist.get_rank() == 0:
@@ -1583,6 +1602,9 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         if self._phase_offload:
             self.sleep()
             dist.barrier(group=get_gloo_group())
+        elif release_training_cache:
+            # CPU-offloaded training still stages expert gathers on the NPU.
+            self._release_training_cache()
         # Warm KV and graph regions for the next generate round.
         if self.args.offload_rollout:
             # The KV onload itself stays fire-and-forget: it drains in the

@@ -13,6 +13,7 @@ from safetensors.torch import save_file
 
 from relax.backends.fsdp_turbo import checkpoint
 from relax.backends.fsdp_turbo.deepseek_v41 import PAD_MULTIPLE, forward_nll
+from relax.backends.fsdp_turbo.deepseek_v41.adapter import _policy_token_log_probs
 from relax.backends.fsdp_turbo.deepseek_v41.weights import Checkpoint
 from relax.backends.fsdp_turbo.model_utils import build_turbo_model, sft_microbatch_loss, sft_microbatch_nll_stats
 from relax.backends.fsdp_turbo.performance_config import PerformanceConfig
@@ -96,6 +97,26 @@ def test_deepseek_v41_rejects_trainable_host_engram_even_without_a_checkpoint(lo
     model.weight._engram_host_offload = True
     with pytest.raises(ValueError, match="freeze-params"):
         checkpoint.validate_engram_checkpoint(SimpleNamespace(load=load, save=None), model)
+
+
+def test_deepseek_v41_policy_log_probs_shift_targets_and_mask_gradients() -> None:
+    # Sequence two ends after the first prediction. A shift after masking the
+    # source positions would score a padding token in both rows.
+    ids = torch.tensor([[1, 0, 2, 1, 0], [0, 2, 0, 0, 0]])
+    mask = torch.tensor([[1, 1, 1, 1, 0], [1, 1, 0, 0, 0]])
+    logits = torch.arange(30, dtype=torch.float32).remainder(5).reshape(2, 5, 3).requires_grad_()
+    scores = _policy_token_log_probs(logits, ids, mask, None, temperature=0.5)
+
+    expected = torch.zeros(2, 4)
+    grad = torch.zeros_like(logits)
+    for row, pos, label in [(0, 0, 0), (0, 1, 2), (0, 2, 1), (1, 0, 2)]:
+        probs = (logits.detach()[row, pos] * 2).softmax(-1)
+        expected[row, pos] = probs[label].log()
+        grad[row, pos] = -2 * probs
+        grad[row, pos, label] += 2
+    torch.testing.assert_close(scores, expected)
+    scores.sum().backward()
+    torch.testing.assert_close(logits.grad, grad)
 
 
 class _NativeHead(torch.nn.Module):

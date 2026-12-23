@@ -388,6 +388,7 @@ def test_update_weights_onloads_genrm_with_rollout_kv(monkeypatch):
         use_fault_tolerance=False,
         defer_reward_to_post_process=False,
     )
+    trainer.turbo = SimpleNamespace(forward_policy_log_probs=None)
     trainer._phase_offload = False
     trainer.genrm_manager = [_FakeGenrmManager(calls)]
     trainer.rollout_manager = _FakeRolloutManager(calls)
@@ -426,6 +427,7 @@ def test_update_weights_deferred_reward_keeps_genrm_offloaded(monkeypatch):
         use_fault_tolerance=False,
         defer_reward_to_post_process=True,
     )
+    trainer.turbo = SimpleNamespace(forward_policy_log_probs=None)
     trainer._phase_offload = False
     trainer.genrm_manager = [_FakeGenrmManager(calls)]
     trainer.rollout_manager = _FakeRolloutManager(calls)

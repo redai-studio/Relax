@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""Build DeepSeek V4.1 Flash and compute multimodal SFT loss with native KV parallelism."""
+"""DeepSeek V4.1 Flash multimodal SFT and policy scoring with native KV parallelism."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import torch
+import torch.distributed as dist
 
 
 PAD_MULTIPLE = 128
@@ -138,27 +139,120 @@ def _images(mm: Mapping[str, torch.Tensor], length: int, types: torch.Tensor, ra
     return images
 
 
-def forward_nll(
+def _prepare_batch(
     model: torch.nn.Module, data: Mapping[str, Any], microbatch: Sequence[int], device: torch.device
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Recover the microbatch NLL sum from the native CP token mean."""
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[list[Any]]]:
+    """Keep image spans and padding identical for SFT and policy scoring."""
     from relax.backends.fsdp_turbo.model_utils import _pad_batch
 
     args = model.model.model_args
     lengths = [int(data["total_lengths"][i]) for i in microbatch]
     tokens = [data["tokens"][i][:length] for i, length in zip(microbatch, lengths, strict=True)]
     ids, attention_mask = _pad_batch(tokens, device, args.engram_pad_id, pad_multiple=PAD_MULTIPLE)
-    labels = torch.full_like(ids, -100)
     types = torch.full_like(ids, -1)
     inputs = data.get("multimodal_train_inputs")
     images = []
     for row, (index, length) in enumerate(zip(microbatch, lengths, strict=True)):
-        mask = data["loss_masks"][index][:length].to(device=device, dtype=torch.bool)
-        labels[row, :length] = ids[row, :length].masked_fill(~mask, -100)
         mm = inputs[index] if inputs else None
         images.append(_images(mm, length, types[row], args.vision_downsample_ratio) if mm else [])
+    return ids, attention_mask, types, images
+
+
+def forward_nll(
+    model: torch.nn.Module, data: Mapping[str, Any], microbatch: Sequence[int], device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Recover the microbatch NLL sum from the native CP token mean."""
+    ids, attention_mask, types, images = _prepare_batch(model, data, microbatch, device)
+    labels = torch.full_like(ids, -100)
+    for row, index in enumerate(microbatch):
+        length = int(data["total_lengths"][index])
+        mask = data["loss_masks"][index][:length].to(device=device, dtype=torch.bool)
+        labels[row, :length] = ids[row, :length].masked_fill(~mask, -100)
 
     # Text-only ranks must also enter the adapter's dummy vision forward.
     result = model(input_ids=ids, labels=labels, attention_mask=attention_mask, token_types=types, images=images)
     count = labels[:, 1:].ne(-100).sum(dtype=torch.float32).reshape(1)
     return result.loss.float().reshape(1) * count, count
+
+
+def _policy_token_log_probs(
+    logits: torch.Tensor, ids: torch.Tensor, mask: torch.Tensor, group: Any | None, temperature: float
+) -> torch.Tensor:
+    """Shift targets before KV partitioning and exchange only the scalar
+    scores."""
+    from relax.backends.fsdp_turbo.model_utils import _NLL_CHUNK_ROWS, _fp32_token_cross_entropy
+
+    size = dist.get_world_size(group) if group is not None else 1
+    rank = dist.get_rank(group) if group is not None else 0
+    batch, width, vocab = logits.shape
+    if ids.shape != (batch, size * width):
+        raise ValueError("DeepSeek V4.1 logits must cover one contiguous KV shard of each padded sequence")
+    start = rank * width
+    targets = torch.nn.functional.pad(ids[:, 1:].masked_fill(~mask[:, 1:].bool(), -100), (0, 1), value=-100)
+    local = targets[:, start : start + width].reshape(-1)
+    scores = torch.cat(
+        [
+            -_fp32_token_cross_entropy(x, y, temperature)
+            for x, y in zip(
+                logits.reshape(-1, vocab).split(_NLL_CHUNK_ROWS), local.split(_NLL_CHUNK_ROWS), strict=True
+            )
+        ]
+    ).reshape(batch, width)
+    if size > 1:
+        from fsdp_turbo.distributed.context_parallel.loss import cp_all_reduce_forward_backward
+
+        # The policy loss is evaluated on the full response on every KV partner.
+        # The native backward compensates for FSDP averaging those partners.
+        scores = torch.nn.functional.pad(scores, (start, ids.shape[1] - start - width))
+        scores = cp_all_reduce_forward_backward(scores, group)
+    return scores[:, :-1]
+
+
+def forward_policy_log_probs(
+    model: torch.nn.Module,
+    data: Mapping[str, Any],
+    microbatch: Sequence[int],
+    device: torch.device,
+    temperature: float,
+    routing_replay: Any | None,
+    rollout_id: int | None,
+    entropy_stash: dict | None,
+) -> torch.Tensor:
+    """Score full multimodal sequences with the native V4.1 adapter."""
+    if entropy_stash is not None:
+        raise ValueError("DeepSeek V4.1 policy scoring does not support --use-rollout-entropy")
+    ids, mask, types, images = _prepare_batch(model, data, microbatch, device)
+    group = model.model._kv_cp_group
+    if routing_replay is not None:
+        routing_replay.begin_padded(data, microbatch, ids.shape[1], device, rollout_id=rollout_id, kv_cp_group=group)
+    result = model(input_ids=ids, attention_mask=mask, token_types=types, images=images)
+    return _policy_token_log_probs(result.logits, ids, mask, group, temperature)
+
+
+def install_policy_replay(model: torch.nn.Module, controller: Any) -> None:
+    """Replay logical expert ids while keeping V4.1's FP32 gate weights
+    differentiable."""
+    from types import MethodType
+
+    def replay_forward(
+        gate: torch.nn.Module, x: torch.Tensor, image_mask: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        indices = controller.get(gate._relax_layer_idx, x.shape[0])
+        if indices is None:
+            return gate._relax_original_forward(x, image_mask)
+        # The text and image biases only choose experts. Once replay fixes the
+        # ids, the dispatch weights are normalized from the original scores.
+        scores = torch.nn.functional.linear(x.float(), gate.weight.float()) / gate.gate_temp
+        weights = torch.nn.functional.softplus(scores.gather(1, indices)).sqrt()
+        if gate.norm_topk_prob and gate.topk > 1:
+            weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
+        return weights * gate.route_scale, indices
+
+    for layer_idx, block in enumerate(model.model.model.layers):
+        gate = block.ffn.gate
+        if gate.score_func != "sqrtsoftplus":
+            raise ValueError(f"Unexpected V4.1 score function for routing replay: {gate.score_func}")
+        controller.register(layer_idx, gate)
+        gate._relax_layer_idx = layer_idx
+        gate._relax_original_forward = gate.forward
+        gate.forward = MethodType(replay_forward, gate)

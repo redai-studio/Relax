@@ -309,6 +309,24 @@ def _dense_round(updater) -> list:
     )
 
 
+def test_v41_sync_requires_restorable_frozen_tables_and_maps_trainable_experts() -> None:
+    model = torch.nn.Module()
+    model.forward_policy_log_probs = torch.nn.Identity()
+    model.model = _SyncModel()
+    expert = torch.nn.Module()
+    expert.experts = torch.nn.Module()
+    expert.experts.gate_up_proj = torch.nn.Parameter(torch.ones(2, 4, 3))
+    model.model.model.layers.ffn = expert
+    args = _retention_args(train_backend="fsdp_turbo", offload_rollout=True)
+    updater = wu.FSDPTurboUpdateWeight(args, model)
+    with pytest.raises(ValueError, match="enable-weights-cpu-backup"):
+        list(updater._named_weights())
+    args.sglang_enable_weights_cpu_backup = True
+    sent = dict(updater._named_weights())
+    assert set(sent) == {"model.layers.self_attn.q_proj.weight", "model.layers.mlp.experts.gate_up_proj"}
+    assert sent["model.layers.mlp.experts.gate_up_proj"] is expert.experts.gate_up_proj
+
+
 def test_dense_rounds_restore_frozen_weights_after_unbacked_offload():
     # Two-round regression: offload without a weights CPU backup frees the
     # engine's copy after round 1, so the steady-state skip must stay off
