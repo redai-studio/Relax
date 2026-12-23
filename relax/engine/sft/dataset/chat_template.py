@@ -540,10 +540,12 @@ class _GLMDialect:
     _delimiter_pattern = "|".join(map(re.escape, _delimiters))
     _tagged_delimiters = re.compile(f"({re.escape(_boundary_marker)})?({_delimiter_pattern})")
 
-    def _mark_delimiters(self, text: str) -> str:
-        return re.sub(self._delimiter_pattern, lambda match: self._boundary_marker + match[0], text)
+    @classmethod
+    def _mark_delimiters(cls, text: str) -> str:
+        return re.sub(cls._delimiter_pattern, lambda match: cls._boundary_marker + match[0], text)
 
-    def _mark_output_expression(self, environment, tokens: list[tuple[str, str]]) -> str:
+    @classmethod
+    def _mark_output_expression(cls, environment, tokens: list[tuple[str, str]]) -> str:
         from jinja2 import nodes
 
         # Tag candidate literals in an AST-only probe. Walk expressions that
@@ -551,7 +553,7 @@ class _GLMDialect:
         literals = {
             index: f"\x00{index}\x00"
             for index, (kind, value) in enumerate(tokens)
-            if kind == "string" and (value[1:-1] == "<|" or re.search(self._delimiter_pattern, value))
+            if kind == "string" and (value[1:-1] == "<|" or re.search(cls._delimiter_pattern, value))
         }
         if not literals:
             return "".join(value for _, value in tokens)
@@ -596,31 +598,14 @@ class _GLMDialect:
         for index, (_, value) in enumerate(tokens):
             literal = literals.get(index)
             if literal in dynamic_starts:
-                value = value[:1] + self._boundary_marker + value[1:]
+                value = value[:1] + cls._boundary_marker + value[1:]
             elif literal is not None and any(text.startswith(literal) for text in emitted):
-                value = self._mark_delimiters(value)
+                value = cls._mark_delimiters(value)
             marked.append(value)
         return "".join(marked)
 
-    @lru_cache(maxsize=128)
     def marked_template(self, template: str) -> str:
-        from jinja2 import Environment
-
-        environment = Environment(keep_trailing_newline=True)
-        rendered = []
-        expression = None
-        for _, kind, value in environment.lex(template):
-            if kind == "variable_begin":
-                rendered.append(value)
-                expression = []
-            elif kind == "variable_end":
-                rendered.extend((self._mark_output_expression(environment, expression), value))
-                expression = None
-            elif expression is not None:
-                expression.append((kind, value))
-            else:
-                rendered.append(self._mark_delimiters(value) if kind == "data" else value)
-        return "".join(rendered)
+        return _mark_glm_template(template)
 
     def mask_text(self, marked_text: str) -> str:
         # Keep only delimiters emitted by the template. Payload positions
@@ -712,6 +697,27 @@ class _GLMDialect:
             if (msg.tool_calls or msg.content) and text.startswith(handoff, end):
                 learn_end += len(handoff)
         return _MsgSpan(start, learn_end, end)
+
+
+@lru_cache(maxsize=128)
+def _mark_glm_template(template: str) -> str:
+    from jinja2 import Environment
+
+    environment = Environment(keep_trailing_newline=True)
+    rendered = []
+    expression = None
+    for _, kind, value in environment.lex(template):
+        if kind == "variable_begin":
+            rendered.append(value)
+            expression = []
+        elif kind == "variable_end":
+            rendered.extend((_GLMDialect._mark_output_expression(environment, expression), value))
+            expression = None
+        elif expression is not None:
+            expression.append((kind, value))
+        else:
+            rendered.append(_GLMDialect._mark_delimiters(value) if kind == "data" else value)
+    return "".join(rendered)
 
 
 # ChatML is the implicit default: unknown non-ChatML templates degrade to it
