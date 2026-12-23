@@ -165,8 +165,8 @@ fi
 SKIP_NONFINITE_ENABLED=$(python3 - <<'PYSKIP'
 import json, os
 env_map = json.loads(os.environ.get("TRAIN_ENV_VARS") or "{}")
-val = str(env_map.get("RELAX_SKIP_NONFINITE_GRAD", os.environ.get("RELAX_SKIP_NONFINITE_GRAD", "0"))).strip().lower()
-print("1" if val in ("1", "true", "yes", "on") else "0")
+val = str(env_map.get("RELAX_SKIP_NONFINITE_GRAD", os.environ.get("RELAX_SKIP_NONFINITE_GRAD", "0")))
+print("1" if val == "1" else "0")
 PYSKIP
 )
 if [ -z "${OPTIMIZER_OFFLOAD_MODE:-}" ]; then
@@ -299,6 +299,8 @@ values = {
     "RELAX_KIMI_K31_DSA_QUERY_CHUNK_SIZE": "8192", "RELAX_KIMI_K3_EXPERT_SPLIT": "1",
 }
 values = {key: os.environ.get(key, default) for key, default in values.items()}
+if "RELAX_SKIP_NONFINITE_GRAD" in os.environ:
+    values["RELAX_SKIP_NONFINITE_GRAD"] = os.environ["RELAX_SKIP_NONFINITE_GRAD"]
 values.update(json.loads(os.environ.get("TRAIN_ENV_VARS") or "{}"))
 if os.environ.get("KIMI_LORA") == "1":
     values["RELAX_LORA_SHARE_EXPERT_ADAPTERS"] = "false"

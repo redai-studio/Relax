@@ -73,6 +73,7 @@ if [ -n "${DUMP_DETAILS:-}" ]; then
     CKPT_ARGS+=(--dump-details "${DUMP_DETAILS}")
 fi
 
+EFFECTIVE_MAX_RESPONSE_LEN="${MAX_RESPONSE_LEN:-8192}"
 ROLLOUT_ARGS=(
     --prompt-data "${PROMPT_SET}"
     --input-key prompt
@@ -89,14 +90,21 @@ ROLLOUT_ARGS=(
     --rollout-batch-size "${ROLLOUT_BATCH_SIZE:-64}"
     --n-samples-per-prompt "${N_SAMPLES_PER_PROMPT:-8}"
     --global-batch-size "${GLOBAL_BATCH_SIZE:-512}"
-    --rollout-max-response-len "${MAX_RESPONSE_LEN:-8192}"
+    --rollout-max-response-len "${EFFECTIVE_MAX_RESPONSE_LEN}"
     --rollout-temperature 1.0
     --image-max-token-num "${IMAGE_MAX_TOKEN_NUM:-1024}"
     --rollout-health-check-timeout 120
 )
-if [ -n "${MAX_PROMPT_LEN+x}" ]; then
+if [ -n "${MAX_PROMPT_LEN:-}" ]; then
     ROLLOUT_ARGS+=(--rollout-max-prompt-len "${MAX_PROMPT_LEN}")
-elif [ -z "${ROLLOUT_MAX_CONTEXT_LEN:-}" ]; then
+elif [ -n "${ROLLOUT_MAX_CONTEXT_LEN:-}" ]; then
+    DERIVED_MAX_PROMPT_LEN=$((ROLLOUT_MAX_CONTEXT_LEN - EFFECTIVE_MAX_RESPONSE_LEN))
+    if (( DERIVED_MAX_PROMPT_LEN <= 0 )); then
+        echo "Invalid context budget: ROLLOUT_MAX_CONTEXT_LEN=${ROLLOUT_MAX_CONTEXT_LEN} must exceed MAX_RESPONSE_LEN=${EFFECTIVE_MAX_RESPONSE_LEN}" >&2
+        exit 1
+    fi
+    ROLLOUT_ARGS+=(--rollout-max-prompt-len "${DERIVED_MAX_PROMPT_LEN}")
+else
     ROLLOUT_ARGS+=(--rollout-max-prompt-len 2048)
 fi
 
@@ -164,6 +172,8 @@ values = {
 }
 no_inherit = {"PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF"}
 values = {key: (default if key in no_inherit else os.environ.get(key, default)) for key, default in values.items()}
+if os.environ.get("RELAX_INLINE_OLD_LOG_PROBS"):
+    values["RELAX_INLINE_OLD_LOG_PROBS"] = os.environ["RELAX_INLINE_OLD_LOG_PROBS"]
 values.update(json.loads(os.environ.get("TRAIN_ENV_VARS") or "{}"))
 print(json.dumps(values))
 PYENV
