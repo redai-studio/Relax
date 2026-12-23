@@ -765,7 +765,7 @@ def _ensure_receiver_state(
         raise RuntimeError(f"Rollout rank={state.rollout_rank} StagingPool is poisoned; worker restart required")
     if state is None or state.pool.slot_bytes != slot_bytes or state.transport_kind != eff_transport:
         if state is not None:
-            state.close_replica_collective()
+            state.close_replica_collective(raise_on_error=True)
             state.pool.close()
         pool = StagingPool(
             device,
@@ -970,7 +970,7 @@ def _handle_bind_schedule(model: torch.nn.Module, cmd: Mapping[str, Any], tp_ran
     try:
         if state.pool.poisoned or state.collective_poisoned:
             raise RuntimeError(f"Rollout rank={state.rollout_rank} StagingPool is poisoned; worker restart required")
-        state.close_replica_collective()
+        state.close_replica_collective(raise_on_error=True)
         ipc_handles = cmd.get("ipc_handles_by_dst", {}).get(my_key, {})
         active_ipc_srcs = {int(s) for s in ipc_handles}
         for stale_src in sorted(set(state.pool.imported_ipc_bufs) - active_ipc_srcs):
