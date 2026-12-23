@@ -3,13 +3,18 @@
 from argparse import Namespace
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from relax.backends.fsdp_turbo.model_utils import (
+    _apply_mtp_detach_paths,
     _apply_param_freeze,
+    _patch_router_precision,
     _resolved_mtp_estimation_state,
     _resolved_ple_freeze_state,
     _resolved_vision_freeze_state,
+    compute_rollout_log_probs,
+    grpo_microbatch_loss,
 )
 
 
@@ -132,6 +137,46 @@ def test_resolved_mtp_estimation_state_counts_only_packed_rl_with_labels():
     }
 
 
+def test_apply_mtp_detach_paths_forces_megatron_default_in_rl():
+    # Megatron trains the MTP draft head detached by default; an RL build that leaves
+    # the paths attached silently mixes the MTP loss's gradient into the policy gradient.
+    text_cfg = SimpleNamespace()
+    turbo_config = SimpleNamespace(model=SimpleNamespace())
+    _apply_mtp_detach_paths(text_cfg, turbo_config, sft_mode=False)
+    flags = (text_cfg.mtp_detach_embedding, text_cfg.mtp_detach_backbone, text_cfg.mtp_detach_lm_head)
+    assert flags == (True, True, True)
+
+
+def test_apply_mtp_detach_paths_explicit_flags_override_rl_default():
+    text_cfg = SimpleNamespace()
+    turbo_config = SimpleNamespace(model=SimpleNamespace(mtp_detach_backbone=False))
+    _apply_mtp_detach_paths(text_cfg, turbo_config, sft_mode=False)
+    assert text_cfg.mtp_detach_backbone is False
+    assert text_cfg.mtp_detach_embedding is True
+    assert text_cfg.mtp_detach_lm_head is True
+
+
+def test_apply_mtp_detach_paths_sft_keeps_model_default():
+    text_cfg = SimpleNamespace()
+    turbo_config = SimpleNamespace(model=SimpleNamespace())
+    _apply_mtp_detach_paths(text_cfg, turbo_config, sft_mode=True)
+    assert getattr(text_cfg, "mtp_detach_embedding", False) is False
+    assert getattr(text_cfg, "mtp_detach_backbone", False) is False
+    assert getattr(text_cfg, "mtp_detach_lm_head", False) is False
+
+
+def test_patch_router_precision_follows_env_switch(monkeypatch):
+    # The env stays the off switch in every training mode (RL included): enabled, the real
+    # patcher runs and a router-less model raises, proving the patch path executes;
+    # disabled, the build skips the patch. The resolver takes no mode input on purpose —
+    # SFT, RL and routing-replay builds share one router precision.
+    monkeypatch.setenv("RELAX_SFT_ROUTER_FP32", "1")
+    with pytest.raises(RuntimeError, match="no Qwen4ExpTextTopKRouter"):
+        _patch_router_precision(torch.nn.Module())
+    monkeypatch.setenv("RELAX_SFT_ROUTER_FP32", "0")
+    assert _patch_router_precision(torch.nn.Module()) == 0
+
+
 class _VisualTree(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -189,3 +234,80 @@ def test_resolved_vision_freeze_state_merger_only_freeze():
     model = _VisionModel()
     _apply_param_freeze(model, _freeze_args(r"^model\.visual\.(?:merger|deepstack_merger_list)\."))
     assert _resolved_vision_freeze_state(model) == (False, True)
+
+
+class _RecordingModel(torch.nn.Module):
+    def __init__(self, vocab=16):
+        super().__init__()
+        self.forward_calls: list[dict] = []
+        self.vocab = vocab
+
+    def forward(self, input_ids, attention_mask, **kwargs):
+        self.forward_calls.append(kwargs)
+        return SimpleNamespace(logits=torch.randn(input_ids.shape[0], input_ids.shape[1], self.vocab))
+
+
+def test_padded_recompute_forwards_multimodal_payloads():
+    # The padded (non-packing) log-prob recompute must forward the collated
+    # vision inputs alongside the token ids: dropping them would train the
+    # visual tower on bare image placeholder tokens without any error.
+    model = _RecordingModel()
+    rollout_data = {
+        "tokens": [torch.tensor([5, 6, 7, 8]), torch.tensor([5, 6, 7])],
+        "total_lengths": [4, 3],
+        "response_lengths": [2, 2],
+        "multimodal_train_inputs": [
+            {"pixel_values": torch.ones(2, 3), "image_grid_thw": torch.tensor([[1, 2, 2]])},
+            None,
+        ],
+    }
+
+    log_probs = compute_rollout_log_probs(model, rollout_data, [[0, 1]], torch.device("cpu"))
+
+    assert [tuple(lp.shape) for lp in log_probs] == [(2,), (2,)]
+    (kwargs,) = model.forward_calls
+    assert torch.equal(kwargs["pixel_values"], torch.ones(2, 3))
+    assert torch.equal(kwargs["image_grid_thw"], torch.tensor([[1, 2, 2]]))
+    assert kwargs["use_cache"] is False
+
+
+def test_padded_grpo_loss_forwards_multimodal_payloads(monkeypatch):
+    # Same contract on the loss forward: the padded (non-packing) GRPO loss
+    # must forward the collated vision inputs alongside the token ids, or the
+    # visual tower trains on bare image placeholder tokens without any error.
+    from relax.backends.fsdp_turbo import model_utils
+
+    # This host has no working Inductor toolchain; run the shared clipped
+    # surrogate in its eager form (same object the NPU branch uses).
+    monkeypatch.setattr(model_utils, "compute_policy_loss", model_utils.compute_policy_loss._torchdynamo_orig_callable)
+    model = _RecordingModel()
+    rollout_data = {
+        "tokens": [torch.tensor([5, 6, 7, 8]), torch.tensor([5, 6, 7])],
+        "total_lengths": [4, 3],
+        "response_lengths": [2, 2],
+        "loss_masks": [torch.tensor([1.0, 1.0]), torch.tensor([1.0, 1.0])],
+        "advantages": [torch.tensor(0.3), torch.tensor(-0.2)],
+        "log_probs": [torch.tensor([-0.5, -0.7]), torch.tensor([-0.4])],
+        "multimodal_train_inputs": [
+            {"pixel_values": torch.ones(2, 3), "image_grid_thw": torch.tensor([[1, 2, 2]])},
+            None,
+        ],
+    }
+    args = SimpleNamespace(
+        use_rollout_logprobs=False,
+        rollout_temperature=1.0,
+        eps_clip=0.2,
+        eps_clip_high=None,
+        eps_clip_c=None,
+        advantage_estimator="grpo",
+        calculate_per_token_loss=False,
+        get_mismatch_metrics=False,
+    )
+
+    loss, metrics = grpo_microbatch_loss(model, args, rollout_data, [0, 1], torch.device("cpu"))
+
+    assert torch.isfinite(loss)
+    assert metrics["pg_loss"] == loss.item()
+    (kwargs,) = model.forward_calls
+    assert torch.equal(kwargs["pixel_values"], torch.ones(2, 3))
+    assert torch.equal(kwargs["image_grid_thw"], torch.tensor([[1, 2, 2]]))
