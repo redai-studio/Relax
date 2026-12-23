@@ -13,7 +13,7 @@ tracing = [
 target-version = "py310"
 line-length = 119
 indent-width = 4
-extend-exclude = ["versioneer.py"]
+extend-exclude = ["versioneer.py", "relax/_version.py"]
 
 [tool.ruff.lint]
 select = [
@@ -78,7 +78,7 @@ select = [
     # "UP028",
     "UP029",
     "UP030",
-    # "UP031",
+    "UP031",
     "UP032",
     "UP033",
     "UP034",
