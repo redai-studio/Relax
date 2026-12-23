@@ -9,6 +9,7 @@ from typing import Any
 import torch
 
 from relax.engine.sft.runtime import is_sft_mode
+from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 
 
@@ -45,6 +46,67 @@ def configure_runtime(provider: Any, args: Namespace) -> None:
         provider.mtp_num_layers = None
         provider.mtp_hybrid_override_pattern = None
         provider.mtp_use_repeated_layer = False
+        _configure_sft_optimizations(provider, args)
+
+
+def _configure_sft_optimizations(provider: Any, args: Namespace) -> None:
+    """Apply explicit GLM Flash training options."""
+    selector = Envs.RELAX_GLM53_DSA_SELECTOR_BACKEND
+    if selector not in ("native", "dosa", "mixed", "mixed_dosa"):
+        raise ValueError("RELAX_GLM53_DSA_SELECTOR_BACKEND must be native, dosa, mixed or mixed_dosa")
+    provider._relax_dsa_selector = selector
+    provider._relax_tp_weight_gather = Envs.RELAX_GLM53_TP_WEIGHT_GATHER
+    provider._relax_kda_overlap = Envs.RELAX_GLM53_KDA_OVERLAP
+    provider._relax_retain_activations = Envs.RELAX_GLM53_RETAIN_ACTIVATIONS
+    provider._relax_moe_reuse = Envs.RELAX_GLM53_MOE_REUSE
+    provider._relax_p2p_shapes = Envs.RELAX_GLM53_P2P_SHAPES
+    provider._relax_pipeline_adam = Envs.RELAX_GLM53_PIPELINE_ADAM
+    if provider._relax_retain_activations:
+        provider.deallocate_pipeline_outputs = False
+
+    # These projections bypass the module forward and accumulate into DDP's main_grad.
+    if (
+        provider._relax_tp_weight_gather
+        or provider._relax_kda_overlap
+        or provider._relax_retain_activations
+        or provider._relax_moe_reuse
+    ):
+        if args.lora_rank or args.use_megatron_fsdp or args.use_torch_fsdp2:
+            raise ValueError("GLM Flash fused projections require local DDP weights without LoRA or FSDP")
+        if args.overlap_grad_reduce or args.overlap_param_gather or args.tp_comm_overlap:
+            raise ValueError("GLM Flash fused projections require DDP and TP communication overlap to be disabled")
+        if (
+            args.transformer_impl != "transformer_engine"
+            or args.add_bias_linear
+            or not args.gradient_accumulation_fusion
+        ):
+            raise ValueError("GLM Flash fused projections require bias-free TE with fused gradient accumulation")
+        if args.main_grads_dtype != torch.float32 or not args.bf16 or args.fp8 or args.fp4:
+            raise ValueError("GLM Flash fused projections require BF16 weights and FP32 main gradients")
+
+    if provider._relax_retain_activations or provider._relax_moe_reuse or provider._relax_pipeline_adam:
+        if args.recompute_granularity != "full" or args.recompute_method != "uniform":
+            raise ValueError("GLM Flash replay and pipelined Adam require full uniform recomputation")
+
+    if provider._relax_tp_weight_gather:
+        if provider.dsa_kernel_backend != "tilelang" or provider.dsa_indexer_loss_coeff:
+            raise ValueError("GLM Flash DSA TP split requires TileLang without an indexer loss")
+    if provider._relax_tp_weight_gather or provider._relax_kda_overlap or provider._relax_retain_activations:
+        if provider.context_parallel_size != 1 or (
+            provider.tensor_model_parallel_size > 1 and not provider.sequence_parallel
+        ):
+            raise ValueError("GLM Flash attention optimizations require CP1 and sequence parallelism for TP > 1")
+    if provider._relax_moe_reuse:
+        if args.moe_token_dispatcher_type != "flex" or args.moe_flex_dispatcher_backend != "deepep":
+            raise ValueError("GLM Flash combine reuse requires the DeepEP flex dispatcher")
+        if not args.moe_grouped_gemm or not args.moe_permute_fusion:
+            raise ValueError("GLM Flash combine reuse requires grouped GEMM and fused permutation")
+        if (
+            args.moe_use_grouped_tensor
+            or args.moe_virtual_expert_load_balance
+            or provider.expert_tensor_parallel_size != 1
+        ):
+            raise ValueError("GLM Flash combine reuse requires standard TE grouped experts with ETP1")
 
 
 def supplement_draft_weights(
