@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from relax.backends.fsdp_turbo import train_offload
 from relax.backends.fsdp_turbo.train_offload import HostBackups
 
 
@@ -20,6 +21,158 @@ def test_shared_storage_survives_two_rollouts():
         torch.testing.assert_close(base, expected)
         torch.testing.assert_close(view, expected[3:9])
         view.add_(1)
+
+
+def test_pin_failure_keeps_pool_reusing_pageable_backups(monkeypatch):
+    """A pin failure downgrades only that allocation; the pool must keep
+    reusing it."""
+    monkeypatch.setenv("RELAX_FSDPTURBO_HOST_POOL", "1")
+    real_empty = torch.empty
+
+    def fail_pin(*args, **kwargs):
+        if kwargs.get("pin_memory"):
+            raise RuntimeError("simulated pin_memory failure")
+        return real_empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", fail_pin)
+
+    real_storage = torch.UntypedStorage
+    pageable_allocations = []
+
+    def count_pageable(*args, **kwargs):
+        pageable_allocations.append(args)
+        return real_storage(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "UntypedStorage", count_pageable)
+
+    backups = HostBackups()
+    base = torch.arange(16)
+    view = base[3:9]
+    storage = view.untyped_storage()
+    for _ in range(3):
+        expected = base.clone()
+        backups.offload([storage, base.untyped_storage()])
+        assert storage.nbytes() == 0
+        backups.restore()
+        torch.testing.assert_close(base, expected)
+        view.add_(1)
+    assert len(pageable_allocations) == 1
+
+
+def test_pooled_pageable_backup_repins_once_pinning_recovers(monkeypatch):
+    """Once pinning works again, the pooled pageable backup is swapped back for
+    a pinned one and the new buffer is reused by the next cycle."""
+    monkeypatch.setenv("RELAX_FSDPTURBO_HOST_POOL", "1")
+    # Let the retry backoff window expire immediately so the next offload retries.
+    monkeypatch.setattr(train_offload, "_PIN_RETRY_INTERVAL_S", 0.0)
+    real_empty = torch.empty
+    pin_ok = False
+    pinned_buffers = []
+
+    def flaky_pin(*args, **kwargs):
+        if kwargs.get("pin_memory"):
+            if not pin_ok:
+                raise RuntimeError("simulated pin_memory failure")
+            # A real pin needs an accelerator-backed allocator; simulate the
+            # pinned buffer with a pageable one so the swap stays observable
+            # on hosts without a pin allocator.
+            pinned_buffers.append(real_empty(*args, **{**kwargs, "pin_memory": False}))
+            return pinned_buffers[-1]
+        return real_empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", flaky_pin)
+
+    backups = HostBackups()
+    base = torch.arange(16)
+    storage = base.untyped_storage()
+
+    expected = base.clone()
+    backups.offload([storage])  # pin fails -> pageable backup
+    backups.restore()
+    torch.testing.assert_close(base, expected)
+
+    base.add_(1)  # next step's parameter update
+    expected = base.clone()
+    pin_ok = True  # host memory pressure is gone
+    backups.offload([storage])
+    assert len(pinned_buffers) == 1  # the pooled pageable backup was swapped for a pinned one
+    torch.testing.assert_close(pinned_buffers[0].view(base.dtype), expected)  # the swap target got the bytes
+    backups.restore()
+
+    base.add_(2)
+    expected = base.clone()
+    backups.offload([storage])
+    assert len(pinned_buffers) == 1  # the pinned buffer is reused, not reallocated
+    torch.testing.assert_close(pinned_buffers[0].view(base.dtype), expected)  # and it carries the latest bytes
+    backups.restore()
+    torch.testing.assert_close(base, expected)
+
+
+def test_pin_backoff_does_not_starve_smaller_storages(monkeypatch):
+    """One oversized storage failing to pin must not block smaller ones (the
+    window only skips allocations at least as large as the failed one), and a
+    slow failure must not burn through the window: the cooldown starts at the
+    failure's return, so a full interval separates it from the retry."""
+    monkeypatch.setenv("RELAX_FSDPTURBO_HOST_POOL", "1")
+    clock = {"now": 0.0}
+    monkeypatch.setattr(train_offload, "time", SimpleNamespace(monotonic=lambda: clock["now"]))
+    real_empty = torch.empty
+    pinned_buffers = []
+    pin_attempts = []
+
+    def fail_oversized(*args, **kwargs):
+        if kwargs.get("pin_memory"):
+            pin_attempts.append(args[0])
+            if args[0] >= 128:
+                # A failed multi-GiB pin stalls for a long time before raising;
+                # the stall advances the clock (host memory reclaim).
+                clock["now"] += 61.0
+                raise RuntimeError("simulated pin_memory failure")
+            pinned_buffers.append(real_empty(*args, **{**kwargs, "pin_memory": False}))
+            return pinned_buffers[-1]
+        return real_empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", fail_oversized)
+
+    backups = HostBackups()
+    big = torch.arange(16)  # 128 B storage
+    small = torch.arange(4)  # 32 B storage
+
+    expected_big, expected_small = big.clone(), small.clone()
+    backups.offload([big.untyped_storage(), small.untyped_storage()])
+    # The oversized storage went pageable (after a 61 s stall), the smaller
+    # one still pinned in the same round.
+    assert pin_attempts == [128, 32]
+    assert len(pinned_buffers) == 1
+    backups.restore()
+    torch.testing.assert_close(big, expected_big)
+    torch.testing.assert_close(small, expected_small)
+
+    clock["now"] = 70.0  # only 9 s after the failure returned: inside the window
+    big.add_(10)
+    small.add_(10)
+    expected_big, expected_small = big.clone(), small.clone()
+    backups.offload([big.untyped_storage(), small.untyped_storage()])
+    # The window starts at the failure's return (t=61), so t=70 stays inside
+    # it: the big storage reuses its pooled pageable buffer without a retry,
+    # the small one reuses its pinned buffer.
+    assert pin_attempts == [128, 32]
+    assert len(pinned_buffers) == 1
+    backups.restore()
+    torch.testing.assert_close(big, expected_big)
+    torch.testing.assert_close(small, expected_small)
+
+    clock["now"] = 200.0  # past the 61 s failure + 60 s cooldown: retry due
+    big.add_(1)
+    expected_big = big.clone()
+    backups.offload([big.untyped_storage(), small.untyped_storage()])
+    # The expired window retries the oversized allocation (and fails again);
+    # the small one keeps its pinned buffer.
+    assert pin_attempts == [128, 32, 128]
+    assert len(pinned_buffers) == 1
+    backups.restore()
+    torch.testing.assert_close(big, expected_big)
+    torch.testing.assert_close(small, expected_small)
 
 
 class _RpcHandle:
