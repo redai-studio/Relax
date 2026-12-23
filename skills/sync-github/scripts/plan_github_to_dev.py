@@ -35,8 +35,7 @@ def git(args: list[str], *, input_text: str | None = None) -> str:
         ["git", *args],
         input=input_text,
         text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        capture_output=True,
         check=True,
     )
     return result.stdout.strip()

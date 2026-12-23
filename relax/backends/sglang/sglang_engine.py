@@ -2414,7 +2414,7 @@ def _enable_draft_weights_cpu_backup(args, sglang_overrides: dict | None = None)
     return speculative_algorithm is not None
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _sglang_has_weight_update_session() -> bool:
     """Probe lazily: this module is imported by every process that parses args,
     and importing ``io_struct`` there can pull torch_npu's torchair

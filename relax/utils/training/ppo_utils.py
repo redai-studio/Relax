@@ -8,6 +8,7 @@ import math
 import os
 from argparse import Namespace
 from pathlib import Path
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -398,6 +399,47 @@ def compute_policy_loss(
         pg_losses = clip_pg_losses1
 
     return pg_losses, clipfrac
+
+
+def vanilla_tis_function(
+    args,
+    *,
+    pg_loss: torch.Tensor,
+    train_log_probs: list[torch.Tensor],
+    rollout_log_probs: list[torch.Tensor],
+    loss_masks: list[torch.Tensor],
+    **kwargs: Any,
+) -> tuple[torch.Tensor, list[torch.Tensor], dict[str, torch.Tensor]]:
+    """Truncated Importance Sampling (TIS) reweighting shared by the training
+    backends.
+
+    Weights are ``clamp(exp(train_logp - rollout_logp), tis_clip_low, tis_clip)`` applied to the
+    per-token policy loss; masks are returned unchanged. Custom TIS/rejection-sampling functions
+    loaded via ``--custom-tis-function-path`` share this call signature and may return modified
+    masks (rejection sampling) and rewrite their inputs in place; the caller keeps aggregating
+    diagnostics over the original masks and hands the callback isolated tensor copies.
+    """
+    rollout_log_probs = torch.cat(rollout_log_probs, dim=0)
+    train_log_probs = torch.cat(train_log_probs, dim=0)
+
+    log_ratio = train_log_probs - rollout_log_probs
+    tis = torch.exp(log_ratio)
+    tis_abs = (tis - 1).abs()
+    tis_weights = torch.clamp(
+        tis, min=float(getattr(args, "tis_clip_low", 0.0)), max=float(getattr(args, "tis_clip", 2.0))
+    )
+    tis_clipfrac = (tis_weights != tis).float()
+    # K3 KL ≈ E[exp(log_ratio) - log_ratio - 1]; direct KL = E[log π_rollout - log π_train].
+    mismatch_k3_kl = tis - log_ratio - 1
+    mismatch_kl = -log_ratio
+    metrics = {
+        "tis": tis.clone().detach(),
+        "tis_clipfrac": tis_clipfrac.clone().detach(),
+        "tis_abs": tis_abs.clone().detach(),
+        "mismatch_kl": mismatch_kl.clone().detach(),
+        "mismatch_k3_kl": mismatch_k3_kl.clone().detach(),
+    }
+    return pg_loss * tis_weights, loss_masks, metrics
 
 
 # ── M2PO: Second-Moment Trust Policy Optimization ──────────────────────────

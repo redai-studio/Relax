@@ -23,12 +23,15 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional
 
+from relax.backends.fsdp_turbo.models.glm5_next import build_glm5_next_turbo, glm5_next_token_nll, is_glm5_next
 from relax.backends.fsdp_turbo.router_precision import enable_qwen4_router_fp32
+from relax.backends.fsdp_turbo.sft_options import get_sft_model_options
 from relax.engine.sft.runtime import is_sft_mode
 from relax.utils.device import make_current_torch_device
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
-from relax.utils.training.ppo_utils import compute_policy_loss
+from relax.utils.misc import load_function
+from relax.utils.training.ppo_utils import compute_policy_loss, vanilla_tis_function
 
 
 logger = get_logger(__name__)
@@ -140,6 +143,41 @@ def _cp_shard_targets(targets: torch.Tensor, group, local_positions: int) -> tor
         )
     targets = torch.nn.functional.pad(targets, (0, padded_length - targets.size(1)), value=-100)
     return split_tensor_to_group(targets, group, dim=1)
+
+
+def _gather_fragments(local_flat: torch.Tensor, sizes_per_rank: list[list[int]], group) -> list[torch.Tensor]:
+    """All-gather per-rank flat response fragments across the CP group.
+
+    ``sizes_per_rank[r]`` lists rank ``r``'s per-document fragment lengths;
+    every rank computes the same list locally from the shared batch geometry,
+    so no size exchange is needed. Returns the unpadded flat fragment of each
+    rank, in rank order; callers re-split with ``sizes_per_rank[r]``.
+
+    Uses ``torch.distributed.nn.functional.all_gather`` — the same
+    torch.distributed.nn autograd family the SFT ulysses all-to-all relies on
+    (validated on NPU/HCCL with ulysses_parallel_size>1). Its backward
+    reduce-scatters (SUMs) every CP replica's loss-copy gradient per fragment,
+    which is exactly the undivided full-loss gradient the CP=1 path produces.
+    ``torch.distributed._functional_collectives.all_gather_tensor_autograd``
+    was tried first but its autograd registration is missing on the training
+    image's torch/torch_npu build: the gathered tensors come back detached,
+    which trips the no-grad diagnostics in ``grpo_microbatch_loss``.
+    """
+    from torch.distributed.nn.functional import all_gather
+
+    world_size = len(sizes_per_rank)
+    if world_size == 1:
+        return [local_flat]
+    totals = [sum(sizes) for sizes in sizes_per_rank]
+    max_size = max(totals)
+    if max_size == 0:
+        # All ranks can skip the empty gather while keeping local backward attached.
+        return [local_flat] * world_size
+    padded = local_flat
+    if local_flat.numel() < max_size:
+        padded = torch.nn.functional.pad(local_flat, (0, max_size - local_flat.numel()))
+    gathered = all_gather(padded.contiguous(), group=group)
+    return [tensor[:total] for tensor, total in zip(gathered, totals)]
 
 
 # Active only around RL loss forwards that request the entropy metric
@@ -371,7 +409,7 @@ def _forward_token_log_probs(
     ``entropy_stash`` mirrors ``_forward_token_nll``: filled with the matching
     per-position policy entropy when requested (``--use-rollout-entropy``).
     """
-    targets = input_ids[:, 1:] if getattr(model.model, "sft_chunk_rows", 0) else None
+    targets = input_ids[:, 1:] if getattr(getattr(model, "model", model), "sft_chunk_rows", 0) else None
     return -_forward_token_nll(
         model, input_ids, attention_mask, sft_targets=targets, entropy_stash=entropy_stash, **model_kwargs
     )
@@ -468,12 +506,42 @@ def compute_rollout_log_probs(
     tokens = rollout_data["tokens"]
     total_lengths = rollout_data["total_lengths"]
     response_lengths = rollout_data["response_lengths"]
+    mm_inputs = rollout_data.get("multimodal_train_inputs")
     _, _, ulysses_size = _ulysses_cp_context()
     log_probs: list[torch.Tensor | None] = [None] * len(tokens)
     # Retained eval graphs can exhaust HBM and hang the NPU at the next HCCL collective.
     with torch.no_grad():
         for microbatch in microbatches:
+            performance = getattr(getattr(model, "config", None), "relax_performance", None)
+            if getattr(performance, "use_packing", False):
+                from .packed_rl import packed_response_log_probs
+
+                try:
+                    packed, _ = packed_response_log_probs(
+                        model,
+                        rollout_data,
+                        microbatch,
+                        device,
+                        temperature=temperature,
+                        routing_replay=routing_replay,
+                        rollout_id=rollout_id,
+                    )
+                finally:
+                    if routing_replay is not None:
+                        routing_replay.clear()
+                for sample_index, sample_log_probs in zip(microbatch, packed):
+                    log_probs[sample_index] = sample_log_probs.clone()
+                continue
             input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], device)
+            # Multimodal batches forward per-sample vision inputs alongside the
+            # token ids (SFT parity): without them the visual tower would see
+            # bare image placeholder tokens and train on wrong log-probs.
+            mm_kwargs = _collate_multimodal_inputs(
+                mm_inputs,
+                microbatch,
+                device,
+                preserve_vision_metadata=getattr(getattr(model, "model", model), "_relax_vision_metadata", False),
+            )
             if routing_replay is not None:
                 routing_replay.begin_padded(
                     rollout_data,
@@ -484,7 +552,9 @@ def compute_rollout_log_probs(
                     cp_size=ulysses_size,
                 )
             try:
-                token_log_probs = _forward_token_log_probs(model, input_ids, attention_mask, temperature=temperature)
+                token_log_probs = _forward_token_log_probs(
+                    model, input_ids, attention_mask, temperature=temperature, **mm_kwargs
+                )
             finally:
                 if routing_replay is not None:
                     routing_replay.clear()
@@ -817,6 +887,7 @@ def grpo_microbatch_loss(
     *,
     step_sample_count: float | None = None,
     step_token_count: float | None = None,
+    mtp_loss_scaling: float | None = None,
     routing_replay: Any | None = None,
     rollout_id: int | None = None,
     consistency_shifts: Mapping[str, float] | None = None,
@@ -846,36 +917,65 @@ def grpo_microbatch_loss(
         # installs the current one. The actor clears it again after backward.
         routing_replay.clear()
 
-    input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], device)
-    if routing_replay is not None:
-        _, _, ulysses_size = _ulysses_cp_context()
-        routing_replay.begin_padded(
+    packed_log_probs = packed_entropy = position_entropy = None
+    performance = getattr(getattr(model, "config", None), "relax_performance", None)
+    if getattr(performance, "use_packing", False):
+        from .packed_rl import packed_response_log_probs
+
+        packed_log_probs, packed_entropy = packed_response_log_probs(
+            model,
             rollout_data,
             microbatch,
-            input_ids.shape[1],
             device,
+            temperature=float(args.rollout_temperature),
+            with_mtp=bool(mtp_loss_scaling),
+            with_entropy=getattr(args, "use_rollout_entropy", False),
+            routing_replay=routing_replay,
             rollout_id=rollout_id,
-            cp_size=ulysses_size,
         )
-    entropy_stash = {} if getattr(args, "use_rollout_entropy", False) else None
-    token_log_probs = _forward_token_log_probs(
-        model,
-        input_ids,
-        attention_mask,
-        temperature=float(args.rollout_temperature),
-        entropy_stash=entropy_stash,
-    )
-    position_entropy = None
-    if entropy_stash is not None:
-        position_entropy = entropy_stash.get("entropy")
-        if position_entropy is None:
-            raise RuntimeError(
-                "use_rollout_entropy requested but the fused forward produced no token entropy. "
-                "Install the LM-head capture via install_entropy_head_capture."
+    else:
+        input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], device)
+        # Multimodal batches forward per-sample vision inputs alongside the
+        # token ids (SFT parity); text-only rollouts produce no multimodal_train_inputs.
+        mm_kwargs = _collate_multimodal_inputs(
+            rollout_data.get("multimodal_train_inputs"),
+            microbatch,
+            device,
+            preserve_vision_metadata=getattr(getattr(model, "model", model), "_relax_vision_metadata", False),
+        )
+        if routing_replay is not None:
+            _, _, ulysses_size = _ulysses_cp_context()
+            routing_replay.begin_padded(
+                rollout_data,
+                microbatch,
+                input_ids.shape[1],
+                device,
+                rollout_id=rollout_id,
+                cp_size=ulysses_size,
             )
+        entropy_stash = {} if getattr(args, "use_rollout_entropy", False) else None
+        token_log_probs = _forward_token_log_probs(
+            model,
+            input_ids,
+            attention_mask,
+            temperature=float(args.rollout_temperature),
+            entropy_stash=entropy_stash,
+            **mm_kwargs,
+        )
+        position_entropy = None
+        if entropy_stash is not None:
+            position_entropy = entropy_stash.get("entropy")
+            if position_entropy is None:
+                raise RuntimeError(
+                    "use_rollout_entropy requested but the fused forward produced no token entropy. "
+                    "Install the LM-head capture via install_entropy_head_capture."
+                )
 
+    tis_active = bool(getattr(args, "use_tis", False))
     train_side_log_probs = rollout_data.get("log_probs")
     rollout_log_probs = rollout_data.get("rollout_log_probs")
+    if tis_active and rollout_log_probs is None:
+        raise ValueError("--use-tis requires rollout_log_probs from the rollout engine")
     train_side: list[torch.Tensor] = []
     rollout_side: list[torch.Tensor] = []
     consistency_masks: list[torch.Tensor] = []
@@ -884,16 +984,28 @@ def grpo_microbatch_loss(
     sampled_nlls: list[torch.Tensor] = []
     sampled_entropies: list[torch.Tensor] = []
     sampled_entropy_sums: list[torch.Tensor] = []
+    tis_loss_tokens: list[torch.Tensor] = []
+    tis_clipped: list[torch.Tensor] = []
+    tis_new_logps: list[torch.Tensor] = []
+    tis_old_logps: list[torch.Tensor] = []
     for row, sample_index in enumerate(microbatch):
         total_length = int(total_lengths[sample_index])
         response_length = int(response_lengths[sample_index])
-        new_logp = _slice_response_log_probs(token_log_probs, row, total_length, response_length)
+        new_logp = (
+            packed_log_probs[row]
+            if packed_log_probs is not None
+            else _slice_response_log_probs(token_log_probs, row, total_length, response_length)
+        )
         old_logp = old_log_probs[sample_index].to(device=new_logp.device, dtype=new_logp.dtype)
         adv = advantages[sample_index].to(device=new_logp.device, dtype=torch.float32)
         mask = loss_masks[sample_index].to(device=new_logp.device, dtype=torch.float32)
 
-        if position_entropy is not None:
-            response_entropy = _slice_response_log_probs(position_entropy, row, total_length, response_length)
+        if packed_entropy is not None or position_entropy is not None:
+            response_entropy = (
+                packed_entropy[row]
+                if packed_entropy is not None
+                else _slice_response_log_probs(position_entropy, row, total_length, response_length)
+            )
             sampled_entropies.append((response_entropy * mask).sum() / mask.sum().clamp(min=1.0))
             sampled_entropy_sums.append((response_entropy * mask).detach().sum())
 
@@ -928,11 +1040,73 @@ def grpo_microbatch_loss(
             high,
             args.eps_clip_c,
         )
-        with torch.no_grad():
-            ratio_clipped_frac += ((clipped * mask).sum() / mask.sum().clamp(min=1.0)).item() / len(microbatch)
-            sampled_nlls.append((-new_logp * mask).sum() / mask.sum().clamp(min=1.0))
+        if tis_active:
+            # The TIS pass reweights the per-token loss after the loop; the
+            # masked aggregates then follow the loss-effective (possibly
+            # TIS-modified) masks once the reweight lands.
+            tis_loss_tokens.append(loss_per_token)
+            tis_clipped.append(clipped)
+            tis_new_logps.append(new_logp)
+            tis_old_logps.append(old_logp)
+        else:
+            with torch.no_grad():
+                ratio_clipped_frac += ((clipped * mask).sum() / mask.sum().clamp(min=1.0)).item() / len(microbatch)
+                sampled_nlls.append((-new_logp * mask).sum() / mask.sum().clamp(min=1.0))
 
-        pg_losses.append((loss_per_token * mask).sum() / mask.sum().clamp(min=1.0))
+            pg_losses.append((loss_per_token * mask).sum() / mask.sum().clamp(min=1.0))
+
+    # Off-policy TIS correction: the reweight happens on the concatenated
+    # per-token losses; modified masks (rejection sampling) drive the loss
+    # reduction while the TIS/mismatch diagnostics below keep the original
+    # pre-correction masks (Megatron parity).
+    eff_masks: list[torch.Tensor] | None = None
+    tis_metrics: dict[str, torch.Tensor] = {}
+    if tis_active:
+        custom_tis = getattr(args, "custom_tis_function_path", None) is not None
+        if custom_tis:
+            tis_func = load_function(args.custom_tis_function_path)
+        else:
+            tis_func = vanilla_tis_function
+        response_sizes = [int(response_lengths[i]) for i in microbatch]
+        # Snapshot the train-side ratio before the callback: a custom TIS/RS
+        # function may rewrite its inputs in place (Megatron contract), and
+        # the ois / consistency diagnostics below must stay pre-correction.
+        ois = [(new - old).detach().exp() for new, old in zip(tis_new_logps, tis_old_logps, strict=True)]
+        if custom_tis:
+            # Isolate the callback inputs so in-place rewrites cannot leak
+            # into the diagnostics or the caller's rollout_data tensors.
+            callback_train = [t.clone() for t in train_side]
+            callback_rollout = [t.clone() for t in rollout_side]
+            callback_masks = [m.clone() for m in consistency_masks]
+        else:
+            callback_train = train_side
+            callback_rollout = rollout_side
+            callback_masks = consistency_masks
+        pg_loss_cat, modified_masks, tis_metrics = tis_func(
+            args=args,
+            pg_loss=torch.cat(tis_loss_tokens),
+            train_log_probs=callback_train,
+            rollout_log_probs=callback_rollout,
+            loss_masks=callback_masks,
+            total_lengths=[int(total_lengths[i]) for i in microbatch],
+            response_lengths=response_sizes,
+        )
+        if not isinstance(modified_masks, list) or len(modified_masks) != len(microbatch):
+            raise ValueError("the TIS function must return one modified mask per microbatch sample")
+        if pg_loss_cat.numel() != sum(response_sizes):
+            raise ValueError(
+                f"the TIS function returned {pg_loss_cat.numel()} loss values for {sum(response_sizes)} response tokens"
+            )
+        eff_masks = [m.to(device=device, dtype=torch.float32) for m in modified_masks]
+        pg_losses = [
+            (lp * m).sum() / m.sum().clamp(min=1.0) for lp, m in zip(pg_loss_cat.split(response_sizes), eff_masks)
+        ]
+        with torch.no_grad():
+            ratio_clipped_frac = sum(
+                ((clipped * m).sum() / m.sum().clamp(min=1.0)).item() / len(microbatch)
+                for clipped, m in zip(tis_clipped, eff_masks)
+            )
+            sampled_nlls = [(-logp * m).sum() / m.sum().clamp(min=1.0) for logp, m in zip(tis_new_logps, eff_masks)]
 
     from relax.algorithms import get_algorithm
 
@@ -943,12 +1117,11 @@ def grpo_microbatch_loss(
         if local_total is None:
             local_total = sum(float(torch.as_tensor(mask).sum()) for mask in loss_masks)
         local_total = float(local_total) if local_total > 0 else 1.0
-        weighted = torch.stack(
-            [
-                pg_loss * float(loss_masks[sample_index].to(torch.float32).sum())
-                for pg_loss, sample_index in zip(pg_losses, microbatch)
-            ]
-        ).sum()
+        if tis_active:
+            token_counts = [float(mask.sum()) for mask in eff_masks]
+        else:
+            token_counts = [float(loss_masks[i].to(torch.float32).sum()) for i in microbatch]
+        weighted = torch.stack([pg_loss * count for pg_loss, count in zip(pg_losses, token_counts)]).sum()
         loss = weighted / local_total
     else:
         sample_count = step_sample_count if step_sample_count is not None else len(tokens)
@@ -959,6 +1132,16 @@ def grpo_microbatch_loss(
         "ratio_clipped_frac": ratio_clipped_frac,
         "sampled_nll": float(torch.stack(sampled_nlls).mean().item()),
     }
+    if packed_log_probs is not None and mtp_loss_scaling:
+        mtp_loss = _take_mtp_loss(model)
+        if mtp_loss is not None:
+            mb_weight = sum(float(loss_masks[i].sum()) for i in microbatch)
+            denominator = (
+                step_token_count if step_token_count is not None else sum(float(mask.sum()) for mask in loss_masks)
+            )
+            loss = loss + mtp_loss_scaling * mtp_loss * (mb_weight / (denominator if denominator > 0 else 1.0))
+            metrics["mtp_numerator"] = float(mtp_loss.detach().item()) * mb_weight
+            metrics["mtp_denominator"] = mb_weight
     # Megatron parity for --use-rollout-entropy: the policy entropy joins the
     # metrics (train/entropy_loss) over the supervised response masks; the
     # entropy bonus itself stays unimplemented (entropy_coef must be 0).
@@ -971,6 +1154,18 @@ def grpo_microbatch_loss(
             metrics["entropy_loss"] = float(torch.stack(sampled_entropy_sums).sum().item() / local_total)
         else:
             metrics["entropy_loss"] = float(torch.stack(sampled_entropies).mean().item())
+    if tis_active:
+
+        def _masked_sample_mean(values: list[torch.Tensor], masks: list[torch.Tensor]) -> float:
+            per_sample = [(v * m).sum() / m.sum().clamp(min=1.0) for v, m in zip(values, masks, strict=True)]
+            return float(torch.stack(per_sample).mean().item())
+
+        with torch.no_grad():
+            # Megatron parity: the TIS/mismatch diagnostics aggregate over the
+            # original pre-correction masks.
+            for metric_key, metric_value in tis_metrics.items():
+                metrics[metric_key] = _masked_sample_mean(list(metric_value.split(response_sizes)), consistency_masks)
+            metrics["ois"] = _masked_sample_mean(ois, consistency_masks)
     if args.get_mismatch_metrics:
         with torch.no_grad():
             metrics.update(
@@ -997,10 +1192,12 @@ def _supervised_mask(loss_mask: torch.Tensor, total_length: int, device: torch.d
     return aligned[: total_length - 1].to(device=device)
 
 
-def _chunked_sft_targets(
+def _sft_projection_targets(
     model: torch.nn.Module, input_ids: torch.Tensor, rollout_data: Mapping[str, Any], microbatch: Sequence[int]
 ) -> torch.Tensor | None:
-    if not getattr(getattr(model, "model", model), "sft_chunk_rows", 0):
+    inner = getattr(model, "model", model)
+    options = get_sft_model_options(inner)
+    if not getattr(inner, "sft_chunk_rows", 0) and not options.use_supervised_projection:
         return None
 
     targets = torch.full_like(input_ids[:, 1:], -100)
@@ -1027,6 +1224,65 @@ def sft_step_supervised_tokens(rollout_data: Mapping[str, Any]) -> int:
     return total
 
 
+def _sft_token_nll(
+    model: torch.nn.Module,
+    rollout_data: Mapping[str, Any],
+    microbatch: Sequence[int],
+    device: torch.device,
+    mtp_loss_scaling: float | None = None,
+    *,
+    pad_with_eos: bool = True,
+) -> torch.Tensor:
+    inner = getattr(model, "model", model)
+    options = get_sft_model_options(inner)
+    tokens = rollout_data["tokens"]
+    total_lengths = rollout_data["total_lengths"]
+    mm_kwargs = _collate_multimodal_inputs(
+        rollout_data.get("multimodal_train_inputs"),
+        microbatch,
+        device,
+        preserve_vision_metadata=getattr(inner, "_relax_vision_metadata", False),
+    )
+
+    eos_token_id = None
+    if pad_with_eos:
+        for candidate in (model, getattr(model, "model", None)):  # unwrap FSDPTurbo
+            config = getattr(candidate, "config", None)
+            for token_config in (getattr(config, "text_config", None), config):
+                eos_token_id = getattr(token_config, "eos_token_id", None)
+                if isinstance(eos_token_id, (list, tuple)):
+                    eos_token_id = eos_token_id[0] if eos_token_id else None
+                if eos_token_id is not None:
+                    break
+            if eos_token_id is not None:
+                break
+        input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], device, pad_id_token=eos_token_id)
+    else:
+        input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], device)
+    mtp_labels = None
+    mtp_loss_mask = None
+    if mtp_loss_scaling:
+        mtp_labels = input_ids.masked_fill(~attention_mask.bool(), -100)
+        mtp_loss_mask = torch.zeros_like(input_ids, dtype=torch.bool)
+        for row, sample_index in enumerate(microbatch):
+            total_length = int(total_lengths[sample_index])
+            supervised = rollout_data["loss_masks"][sample_index].to(device=device, dtype=torch.bool)
+            # Position i supervises token i+1, matching Megatron's full_loss_masks.
+            mtp_loss_mask[row, : total_length - 1] = supervised[1:total_length]
+    targets = _sft_projection_targets(model, input_ids, rollout_data, microbatch)
+    if options.use_supervised_projection:
+        return glm5_next_token_nll(model, input_ids, attention_mask, targets, mm_kwargs, device)
+    return _forward_token_nll(
+        model,
+        input_ids,
+        attention_mask,
+        labels=mtp_labels,
+        mtp_loss_mask=mtp_loss_mask,
+        sft_targets=targets,
+        **mm_kwargs,
+    )
+
+
 def sft_microbatch_loss(
     model: torch.nn.Module,
     rollout_data: Mapping[str, Any],
@@ -1051,47 +1307,15 @@ def sft_microbatch_loss(
     Positive ``mtp_loss_scaling`` adds the CP-aware MTP loss stashed by the
     patched forward.
     """
-    tokens = rollout_data["tokens"]
-    total_lengths = rollout_data["total_lengths"]
-    mm_kwargs = _collate_multimodal_inputs(
-        rollout_data.get("multimodal_train_inputs"),
-        microbatch,
-        device,
-        preserve_vision_metadata=getattr(getattr(model, "model", model), "_relax_vision_metadata", False),
-    )
+    performance = getattr(getattr(model, "config", None), "relax_performance", None)
+    if len(microbatch) > 1 and getattr(performance, "use_packing", False):
+        from .packed_sft import packed_sft_loss
 
-    eos_token_id = None
-    for candidate in (model, getattr(model, "model", None)):  # unwrap FSDPTurbo
-        config = getattr(candidate, "config", None)
-        for token_config in (getattr(config, "text_config", None), config):
-            eos_token_id = getattr(token_config, "eos_token_id", None)
-            if isinstance(eos_token_id, (list, tuple)):
-                eos_token_id = eos_token_id[0] if eos_token_id else None
-            if eos_token_id is not None:
-                break
-        if eos_token_id is not None:
-            break
-    input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], device, pad_id_token=eos_token_id)
-    mtp_labels = None
-    mtp_loss_mask = None
-    if mtp_loss_scaling:
-        mtp_labels = input_ids.masked_fill(~attention_mask.bool(), -100)
-        mtp_loss_mask = torch.zeros_like(input_ids, dtype=torch.bool)
-        for row, sample_index in enumerate(microbatch):
-            total_length = int(total_lengths[sample_index])
-            supervised = rollout_data["loss_masks"][sample_index].to(device=device, dtype=torch.bool)
-            # Position i supervises token i+1, matching Megatron's full_loss_masks.
-            mtp_loss_mask[row, : total_length - 1] = supervised[1:total_length]
-    targets = _chunked_sft_targets(model, input_ids, rollout_data, microbatch)
-    token_nll = _forward_token_nll(
-        model,
-        input_ids,
-        attention_mask,
-        labels=mtp_labels,
-        mtp_loss_mask=mtp_loss_mask,
-        sft_targets=targets,
-        **mm_kwargs,
-    )
+        return packed_sft_loss(
+            model, rollout_data, microbatch, device, mtp_loss_scaling, per_token_loss, step_token_count
+        )
+    total_lengths = rollout_data["total_lengths"]
+    token_nll = _sft_token_nll(model, rollout_data, microbatch, device, mtp_loss_scaling)
 
     ulysses_group, _ulysses_rank, ulysses_size = _ulysses_cp_context()
     nll_sums: list[torch.Tensor] = []
@@ -1168,18 +1392,15 @@ def sft_microbatch_nll_stats(
     PPL is ``exp(sum / count)`` after the DP-wide sum. Ulysses CP statistics
     are already CP-reduced; the actor's later deduplication counts tokens once.
     """
-    tokens = rollout_data["tokens"]
-    total_lengths = rollout_data["total_lengths"]
-    mm_kwargs = _collate_multimodal_inputs(
-        rollout_data.get("multimodal_train_inputs"),
-        microbatch,
-        device,
-        preserve_vision_metadata=getattr(getattr(model, "model", model), "_relax_vision_metadata", False),
-    )
+    performance = getattr(getattr(model, "config", None), "relax_performance", None)
+    if len(microbatch) > 1 and getattr(performance, "use_packing", False):
+        from .packed_sft import packed_sft_nll_stats
 
-    input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], device)
-    targets = _chunked_sft_targets(model, input_ids, rollout_data, microbatch)
-    token_nll = _forward_token_nll(model, input_ids, attention_mask, sft_targets=targets, **mm_kwargs)
+        nll_sum, count = packed_sft_nll_stats(model, rollout_data, microbatch, device)
+        return float(nll_sum.item()), int(count.item())
+
+    total_lengths = rollout_data["total_lengths"]
+    token_nll = _sft_token_nll(model, rollout_data, microbatch, device, pad_with_eos=False)
 
     ulysses_group, _ulysses_rank, ulysses_size = _ulysses_cp_context()
     nll_sums: list[torch.Tensor] = []
@@ -2089,15 +2310,49 @@ def _resolved_ple_freeze_state(model: torch.nn.Module) -> tuple[bool | None, boo
     return (_bucket_freeze_state(lookup_seen, lookup_frozen), _bucket_freeze_state(projection_seen, projection_frozen))
 
 
-def _resolved_mtp_estimation_state(model: torch.nn.Module, sft_mode: bool, mtp_loss_scaling: float | None) -> dict:
+def _patch_router_precision(model: torch.nn.Module) -> int:
+    """Patch the Qwen4 Exp routers to FP32 in every training mode.
+
+    Megatron trains an FP32 router, and a BF16 one flips near-tie top-k expert
+    routing, which spikes the GRPO recompute-vs-rollout ratios. The choice is
+    mode-independent on purpose: an SFT-trained checkpoint must not change
+    routing behavior when RL continues from it, and enabling routing replay
+    must not change the router precision either. ``RELAX_SFT_ROUTER_FP32`` (the
+    name predates the RL use; routing replay already requires it) stays the off
+    switch. Returns the number of patched routers.
+    """
+    if not Envs.RELAX_SFT_ROUTER_FP32:
+        return 0
+    return enable_qwen4_router_fp32(model)
+
+
+def _apply_mtp_detach_paths(text_cfg: Any, turbo_config: Any, *, sft_mode: bool) -> None:
+    """Forward MTP detach flags onto the built text config.
+
+    RL forces Megatron's default ``--mtp-detach-paths`` (embedding, backbone,
+    lm-head): the draft head trains on its own, so the MTP loss leaves the
+    policy gradient untouched when ``mtp_loss_scaling_factor`` pulls it in. SFT
+    keeps the model default, and explicit ``turbo_config.model`` flags override
+    both modes.
+    """
+    if not sft_mode:
+        text_cfg.mtp_detach_embedding = True
+        text_cfg.mtp_detach_backbone = True
+        text_cfg.mtp_detach_lm_head = True
+    for _flag in ("mtp_detach_embedding", "mtp_detach_backbone", "mtp_detach_lm_head"):
+        if hasattr(turbo_config.model, _flag):
+            setattr(text_cfg, _flag, bool(getattr(turbo_config.model, _flag)))
+
+
+def _resolved_mtp_estimation_state(
+    model: torch.nn.Module, sft_mode: bool, mtp_loss_scaling: float | None, *, packed_rl: bool = False
+) -> dict:
     """Build the MFU estimator's MTP recipe from the actual training mode.
 
-    The MTP loss — and with it the MTP head's forward — only runs when the SFT
-    forward receives labels; the patched qwen4_exp forward returns before the
-    MTP head when labels is None, so an RL actor reusing an MTP-enabled YAML
-    must not count the MTP layer. Detach switches are read from the built text
-    config (fsdp_turbo forwards ``turbo_config.model.mtp_detach_*`` there),
-    matching the detach behavior the built model actually applies.
+    SFT and packed GRPO training supply labels to the MTP head. Unpacked GRPO
+    omits labels. Detach switches are read from the built text config
+    (fsdp_turbo forwards ``turbo_config.model.mtp_detach_*`` there), matching
+    the detach behavior the built model actually applies.
     """
     config = getattr(model, "config", None)
     text_cfg = getattr(config, "text_config", None) or config
@@ -2111,7 +2366,7 @@ def _resolved_mtp_estimation_state(model: torch.nn.Module, sft_mode: bool, mtp_l
         )
         if getattr(text_cfg, flag, False)
     )
-    enable = depth > 0 and bool(mtp_loss_scaling) and sft_mode
+    enable = depth > 0 and bool(mtp_loss_scaling) and (sft_mode or packed_rl)
     return {
         "enable_mtp_training": enable,
         "mtp_num_layers": depth if enable else 0,
@@ -2481,33 +2736,28 @@ def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
     text_cfg.enable_ep_balance = False
     text_cfg.max_dup_experts_num = 2
     text_cfg.mtp_num_layers = int(getattr(turbo_config.model, "mtp_num_layers", 0) or 0)
-    for _flag in ("mtp_detach_embedding", "mtp_detach_backbone", "mtp_detach_lm_head"):
-        if hasattr(turbo_config.model, _flag):
-            setattr(text_cfg, _flag, bool(getattr(turbo_config.model, _flag)))
+    _apply_mtp_detach_paths(text_cfg, turbo_config, sft_mode=is_sft_mode(args))
 
     from .performance import attention_recompute_policy, configure_model, install_model_optimizations
 
     performance_options = configure_model(turbo_config, text_cfg)
     if not is_sft_mode(args) and (
-        performance_options.vision_load_balance
-        or performance_options.vision_frame_chunk_size
-        or performance_options.token_chunk_size
-        or performance_options.moe_implementation == "megamoe"
+        performance_options.token_chunk_size or performance_options.moe_implementation == "megamoe"
     ):
-        raise ValueError("Vision balancing, token chunks and MegaMoE currently support SFT only")
+        raise ValueError("Token chunks and MegaMoE currently support SFT only")
 
     # Build only the meta skeleton here.  Materializing a complete model in
     # every rank before FSDP wrapping causes a ranks x full-model host-memory
     # peak, especially with fp32 master weights.
     with torch.device("meta"):
         model = Qwen4ExpForConditionalGeneration(model_config)
-    # GRPO needs the patched FP32 router when rollout routing replay feeds the
-    # controller into the router forward; SFT already uses it for parity.
-    if is_sft_mode(args) or getattr(args, "use_rollout_routing_replay", False):
-        router_fp32 = Envs.RELAX_SFT_ROUTER_FP32
-        patched_routers = enable_qwen4_router_fp32(model) if router_fp32 else 0
-        logger.info(f"[qwen4_exp] router precision: fp32={router_fp32} patched_modules={patched_routers}")
+    patched_routers = _patch_router_precision(model)
+    logger.info(f"[qwen4_exp] router precision: fp32={Envs.RELAX_SFT_ROUTER_FP32} patched_modules={patched_routers}")
     install_model_optimizations(model, turbo_config, performance_options)
+    if turbo_config.relax_performance.use_packing:
+        from .packed_model import prepare_packing
+
+        prepare_packing(model)
     convert_model_dtype(model, turbo_config.model.torch_dtype)
 
     from fsdp_turbo.models.qwen.modeling_qwen4_exp import restore_ngram_integer_buffers
@@ -2611,7 +2861,9 @@ def build_turbo_model(args: Namespace, turbo_config, hf_config) -> torch.nn.Modu
         }
         torch_dtype = dtype_map.get(str(raw_dtype).lower(), torch.bfloat16)
     logger.info(f"[fsdp_turbo] model.torch_dtype={raw_dtype!r} -> master dtype {torch_dtype}")
-    if _is_qwen4_exp(hf_config):
+    if is_glm5_next(hf_config):
+        turbo = build_glm5_next_turbo(args, turbo_config, torch_dtype)
+    elif _is_qwen4_exp(hf_config):
         turbo = _build_qwen4_exp_turbo(args, turbo_config, torch_dtype)
     elif _is_deepseek_v4(hf_config):
         # 5L/256E ≈ 67 GiB BF16 — larger than one 61 GiB NPU — so the full

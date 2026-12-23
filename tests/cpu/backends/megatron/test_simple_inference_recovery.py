@@ -30,12 +30,9 @@ def _actor(backend, **args):
     return SimpleNamespace(args=SimpleNamespace(**args))
 
 
-@pytest.mark.parametrize("failed_updates", [0, 2], ids=["successful_sync", "retry_failed_sync"])
-def test_train_async_metrics_include_the_component_owned_tail(backend, monkeypatch, failed_updates):
-    from relax.distributed.ray import inference_sync
-    from relax.distributed.ray.actor_group import RayTrainGroup
+@pytest.fixture
+def step_clock(monkeypatch):
     from relax.utils import timer as timing
-    from relax.utils.training import train_metric_utils
 
     clock = [0.0]
     timing_state = timing.Timer()
@@ -48,6 +45,54 @@ def test_train_async_metrics_include_the_component_owned_tail(backend, monkeypat
 
     def advance(seconds):
         clock[0] += seconds
+
+    return timing_state, advance
+
+
+def test_checkpoint_save_is_excluded_from_next_step_wait(backend, monkeypatch, step_clock):
+    from relax.utils import timer as timing
+    from relax.utils.training import train_metric_utils
+
+    state, advance = step_clock
+    monkeypatch.setattr(state, "seq_lens", [], raising=False)
+    monkeypatch.setattr(train_metric_utils, "tracking_utils", Mock())
+    monkeypatch.setattr(backend, "save", lambda *args, **kwargs: advance(17))
+    monkeypatch.setattr(backend, "rotate_ckpt", Mock())
+    worker = object.__new__(backend.MegatronTrainRayActor)
+    worker.args = SimpleNamespace(
+        debug_rollout_only=False,
+        offload_train=False,
+        async_save=False,
+        save_hf=None,
+        save_lora_only=False,
+        wandb_always_use_train_step=False,
+        loss_type="policy_loss",
+    )
+    worker.role = "actor"
+    worker.model, worker.optimizer, worker.opt_param_scheduler = object(), object(), object()
+
+    # The previous step has logged its metrics. Real waiting on both sides of the save still counts.
+    state.start("train_wait")
+    advance(2)
+    worker.save_model(0)
+    advance(3)
+    with timing.inverse_timer("train_wait"), timing.timer("train"):
+        advance(7)
+    train_metric_utils.log_perf_data_raw(1, worker.args, is_primary_rank=True)
+    metrics = train_metric_utils.tracking_utils.log.call_args.args[1]
+    assert metrics["perf/save_model_time"] == 17
+    assert metrics["perf/train_wait_time"] == 5
+    assert metrics["perf/step_time"] == 12
+    assert metrics["perf/wait_time_ratio"] == 5 / 12
+
+
+@pytest.mark.parametrize("failed_updates", [0, 2], ids=["successful_sync", "retry_failed_sync"])
+def test_train_async_metrics_include_the_component_owned_tail(backend, monkeypatch, failed_updates, step_clock):
+    from relax.distributed.ray import inference_sync
+    from relax.distributed.ray.actor_group import RayTrainGroup
+    from relax.utils.training import train_metric_utils
+
+    timing_state, advance = step_clock
 
     def update_weights(step, **kwargs):
         advance(2)

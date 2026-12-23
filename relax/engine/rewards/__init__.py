@@ -83,7 +83,7 @@ def _is_async_callable(function: Callable[..., Any]) -> bool:
     if inspect.iscoroutinefunction(unwrapped):
         return True
 
-    call = getattr(unwrapped, "__call__", None)
+    call = getattr(unwrapped, "__call__", None)  # noqa: B004
     if call is None:
         return False
     try:

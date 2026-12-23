@@ -6,7 +6,11 @@ from __future__ import annotations
 
 import os
 from contextlib import AbstractContextManager, nullcontext
-from typing import Any, Callable, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, TypeVar
+
+
+if TYPE_CHECKING:
+    from typing_extensions import Self
 
 
 _T = TypeVar("_T")
@@ -42,7 +46,7 @@ class _Span:
         self.name = name
         self._end_time: int | None = None
 
-    def __enter__(self) -> _Span:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, exc_type: Any, error: Any, traceback: Any) -> None:

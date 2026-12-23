@@ -133,3 +133,14 @@ def test_stage2_and_missing_metadata_fall_back_and_context_resets(modules):
     packed.cu_seqlens_q = packed.cu_seqlens_q.clone()
     patch._enabled.set(True)
     assert patch._sequence_layout(1, 12, packed, "cpu") == "fallback"
+
+
+def test_complete_block_cannot_pick_up_rounding_noise_or_the_next_document(modules):
+    metadata, patch = modules
+    packed, _ = _packed(metadata, (5, 4))
+    keys = torch.tensor([1.0, 2**-26, -1.0, 2**-26, float("nan"), 4, 8, 12, 16]).view(-1, 1)
+    model = SimpleNamespace(compress_ratio=4)
+    patch._enabled.set(True)
+    docs, positions, maximum = patch._sequence_layout(1, keys.size(0), packed, keys.device)
+    pooled, _, _ = patch._pool_keys(model, keys, docs.flatten(), positions.flatten(), maximum)
+    assert torch.equal(pooled.flatten(), torch.tensor([0.0, 10.0]))
