@@ -13856,7 +13856,7 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/dsa_cudnn_
 diff --git a/megatron/core/transformer/experimental_attention_variant/ops/tilelang_dsa.py b/megatron/core/transformer/experimental_attention_variant/ops/tilelang_dsa.py
 --- a/megatron/core/transformer/experimental_attention_variant/ops/tilelang_dsa.py
 +++ b/megatron/core/transformer/experimental_attention_variant/ops/tilelang_dsa.py
-@@ -793,10 +793,12 @@
+@@ -793,10 +793,17 @@
      if not _is_supported_sparse_mla_head_count(kernel_heads, kv_group=key.size(2)):
          return None
      if query.size(-1) == 512:
@@ -13866,8 +13866,13 @@ diff --git a/megatron/core/transformer/experimental_attention_variant/ops/tilela
 -        key = torch.nn.functional.pad(key, (0, 64))
 +        from megatron.core.transformer.experimental_attention_variant.ops.sparse_mla import checkpoint_mla
 +
-+        # Only the GLM Flash replay path supplies the matching NoPE backward.
-+        if checkpoint_mla.get() is None or query.size(1) != 1 or query_heads != 64:
++        # The unpadded NoPE backward uses cuDNN atomics. Keep deterministic dKV on TileLang.
++        if (
++            checkpoint_mla.get() is None
++            or query.size(1) != 1
++            or query_heads != 64
++            or torch.are_deterministic_algorithms_enabled()
++        ):
 +            query = torch.nn.functional.pad(query, (0, 64))
 +            key = torch.nn.functional.pad(key, (0, 64))
      topk_width = topk_indices.size(-1)
