@@ -27,7 +27,7 @@ from relax.backends.fsdp_turbo.checkpoint_publication import checkpoint_saving_e
 from relax.backends.fsdp_turbo.data_parallel import build_microbatches
 from relax.backends.fsdp_turbo.lr_scheduler import MegatronParityWarmupCosineScheduler
 from relax.backends.fsdp_turbo.model_utils import (
-    _is_qwen4_exp,
+    _is_kimi_sft,
     _resolved_mtp_estimation_state,
     build_turbo_model,
     compute_rollout_log_probs,
@@ -37,6 +37,8 @@ from relax.backends.fsdp_turbo.model_utils import (
     sft_microbatch_loss,
     sft_microbatch_nll_stats,
     sft_step_supervised_tokens,
+    training_options,
+    uses_native_cp,
 )
 from relax.backends.fsdp_turbo.optimizer import build_megatron_decay_param_groups
 from relax.backends.fsdp_turbo.sft_options import get_sft_model_options
@@ -152,8 +154,11 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         prepare_model_maybe_update_args(args)
         turbo_config = load_turbo_config(args.turbo_config)
         self.hf_config = AutoConfig.from_pretrained(args.hf_checkpoint, trust_remote_code=True)
-        # Qwen4-Exp supports Ulysses CP for SFT and packed GRPO.
-        validate_turbo_config(turbo_config, allow_cp=is_sft_mode(args), native_cp=_is_qwen4_exp(self.hf_config))
+        validate_turbo_config(
+            turbo_config,
+            allow_cp=is_sft_mode(args),
+            native_cp=uses_native_cp(self.hf_config),
+        )
 
         tq.init(args.tq_config)
         self.data_system_client = tq.get_client()
@@ -161,7 +166,6 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         self.tokenizer = AutoTokenizer.from_pretrained(args.hf_checkpoint, trust_remote_code=True)
 
         self.turbo = build_turbo_model(args, turbo_config, self.hf_config)
-        self._sft_options = get_sft_model_options(self.turbo.model)
         self._use_document_packing = turbo_config.relax_performance.use_packing
         if self._use_document_packing:
             if not is_sft_mode(args) and args.rollout_temperature != 1.0:
@@ -201,10 +205,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             if mtp_depth > 0
             else None
         )
-        # Enable HF activation checkpointing unless the model builder relies on FSDPTurbo's own recompute plan.
-        if self._sft_options.enable_hf_checkpointing and hasattr(self.turbo.model, "gradient_checkpointing_enable"):
-            self.turbo.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-        self._set_train_mode()
+        self._prepare_model_for_training()
         self._phase_offload = (
             args.offload_train and not is_sft_mode(args) and not turbo_config.distributed.fsdp_plan.cpu_offload
         )
@@ -309,8 +310,22 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         Timer().start("train_wait")
         return resumed_rollout_id
 
+    def _prepare_model_for_training(self) -> None:
+        self._sft_options = get_sft_model_options(self.turbo.model)
+        self._training_options = training_options(self.turbo)
+        if (
+            self._sft_options.enable_hf_checkpointing
+            and self._training_options.hf_checkpointing
+            and hasattr(self.turbo.model, "gradient_checkpointing_enable")
+        ):
+            self.turbo.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        self._set_train_mode()
+
     def _set_train_mode(self) -> None:
         self.turbo.train()
+        vision = getattr(self.turbo.model, "vision_tower", None)
+        if vision is not None and not any(p.requires_grad for p in vision.parameters()):
+            vision.eval()
         if self._sft_options.frozen_visual_eval and not self._has_trainable_visual:
             visual = getattr(getattr(self.turbo.model, "model", None), "visual", None)
             if visual is not None:
@@ -321,38 +336,57 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         from fsdp_turbo.quantization.cache import hook_optimizer_step
         from fsdp_turbo.training.factories import OptimizerFactory, SchedulerFactory
 
-        optimizer_config = turbo_config.optimizer
         from .performance_config import optimizer_options
 
-        if self._sft_options.megatron_weight_decay:
-            optimizer_params, group_stats = build_megatron_decay_param_groups(
-                self.turbo,
-                weight_decay=optimizer_config.weight_decay,
-            )
-            logger.info(
-                "[fsdp_turbo] Megatron-aligned optimizer param groups: "
-                f"decay={group_stats['decay']} (wd={optimizer_config.weight_decay}) "
-                f"no_decay={group_stats['no_decay']} (wd=0.0) "
-                f"excluded_frozen={group_stats['excluded_frozen']}"
-            )
-        elif optimizer_config.optimizer_type == "AdamWSwap":
-            # AdamWSwap allocates state eagerly, including for frozen CPU embeddings.
-            optimizer_params = [param for param in self.turbo.parameters() if param.requires_grad]
-        else:
-            optimizer_params = self.turbo.parameters()
+        optimizer_config = turbo_config.optimizer
+        if _is_kimi_sft(self.turbo) and self._training_options.configured_swap:
+            from fsdp_turbo.training.factories.optimizer_factory import create_optimizer
 
-        self.optimizer = OptimizerFactory.create(
-            optimizer_config.optimizer_type,
-            optimizer_params,
-            lr=optimizer_config.lr,
-            weight_decay=optimizer_config.weight_decay,
-            betas=(optimizer_config.adam_beta1, optimizer_config.adam_beta2),
-            eps=optimizer_config.adam_epsilon,
-            **optimizer_options(turbo_config),
-        )
+            # The config-aware factory owns swap budgets, state placement and the fused kernel.
+            if turbo_config.relax_performance.adamw_foreach:
+                raise ValueError("AdamWSwap does not support adamw_foreach")
+            if optimizer_config.prefetch_states_at_backward:
+                raise ValueError("Configured AdamWSwap requires prefetch_states_at_backward: null")
+            self.optimizer = create_optimizer(
+                self.turbo,
+                config=optimizer_config,
+                ep_size=turbo_config.distributed.expert_parallel_size,
+                dram_pool=turbo_config.dram_pool,
+            )
+        else:
+            if self._sft_options.megatron_weight_decay:
+                optimizer_params, group_stats = build_megatron_decay_param_groups(
+                    self.turbo,
+                    weight_decay=optimizer_config.weight_decay,
+                )
+                logger.info(
+                    "[fsdp_turbo] Megatron-aligned optimizer param groups: "
+                    f"decay={group_stats['decay']} (wd={optimizer_config.weight_decay}) "
+                    f"no_decay={group_stats['no_decay']} (wd=0.0) "
+                    f"excluded_frozen={group_stats['excluded_frozen']}"
+                )
+            elif optimizer_config.optimizer_type == "AdamWSwap":
+                # AdamWSwap allocates state eagerly, including for frozen CPU embeddings.
+                optimizer_params = [param for param in self.turbo.parameters() if param.requires_grad]
+            else:
+                optimizer_params = self.turbo.parameters()
+
+            self.optimizer = OptimizerFactory.create(
+                optimizer_config.optimizer_type,
+                optimizer_params,
+                lr=optimizer_config.lr,
+                weight_decay=optimizer_config.weight_decay,
+                betas=(optimizer_config.adam_beta1, optimizer_config.adam_beta2),
+                eps=optimizer_config.adam_epsilon,
+                **optimizer_options(turbo_config),
+            )
         self._prefetch_window = None
         self._prefetch_module = None
-        pattern = getattr(optimizer_config, "prefetch_states_at_backward", None)
+        pattern = (
+            None
+            if _is_kimi_sft(self.turbo) and self._training_options.configured_swap
+            else getattr(optimizer_config, "prefetch_states_at_backward", None)
+        )
         if pattern and callable(getattr(self.optimizer, "prefetch_states_to_device", None)):
             from fsdp_turbo.utils.str_match import module_name_match
 
@@ -484,6 +518,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 batch_index,
                 broadcast_pp=False,
                 per_rank_fetch=True,
+                post_process=self._training_options.post_process,
                 synchronize_per_rank_fetch=False,
             )
             if (
@@ -576,7 +611,12 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 rl_packing=self._rl_train_packing,
                 dp_size=self._dp_size,
             )
-            post_process_rollout_data(self.args, rollout_data)
+            if self._training_options.post_process:
+                post_process_rollout_data(self.args, rollout_data)
+            else:
+                # Debug samples bypass the queue's tensor conversion. Keep ragged rows on CPU.
+                for key, dtype in (("tokens", torch.long), ("loss_masks", torch.int)):
+                    rollout_data[key] = [torch.as_tensor(row, dtype=dtype, device="cpu") for row in rollout_data[key]]
             self._train_actor(rollout_id, rollout_data)
             return
 
@@ -620,7 +660,11 @@ class FSDPTurboTrainRayActor(TrainRayActor):
     ) -> list[list[int]]:
         from .data_parallel import align_microbatches
 
-        micro_batch_size = self.args.micro_batch_size if is_sft_mode(self.args) or not max_tokens else None
+        micro_batch_size = (
+            self.args.micro_batch_size
+            if is_sft_mode(self.args) or _is_kimi_sft(self.turbo) or not max_tokens
+            else None
+        )
         use_packing = self.turbo.config.relax_performance.use_packing
         packing_error = None
         if self._rl_train_packing is not None:
@@ -717,7 +761,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         return float(count.item()) / self._dp_size
 
     def _validate_visual_microbatches(self, rollout_data: dict, microbatches: list[list[int]]) -> None:
-        if not self._has_trainable_visual:
+        if not self._training_options.requires_visual_alignment:
             return
         inputs = rollout_data.get("multimodal_train_inputs") or []
         schedule = [
@@ -766,7 +810,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         mean_step_samples = self._mean_data_count(len(rollout_data["total_lengths"]), device)
         if not is_sft_mode(self.args) and round(mean_step_samples * self._dp_size) > self.args.global_batch_size:
             raise ValueError("fsdp_turbo RL supports only one global optimizer batch per rollout")
-        if not is_sft_mode(self.args):
+        if not is_sft_mode(self.args) and not _is_kimi_sft(self.turbo):
             has_images = self._mean_data_count(
                 any(item is not None and bool(item) for item in (rollout_data.get("multimodal_train_inputs") or [])),
                 device,
@@ -795,11 +839,19 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         else:
             from fsdp_turbo.training.clip_grads import clip_grad_norm
 
+            if _is_kimi_sft(self.turbo) and self._phase_offload and self._training_options.configured_swap:
+                # Release transient FSDP buffers before Ascend loads the norm
+                # kernel and stages offloaded gradients for clipping.
+                get_torch_device_module().empty_cache()
+            clip_options = {}
+            if _is_kimi_sft(self.turbo) and self._training_options.configured_swap:
+                clip_options["keep_on_device"] = self.turbo.config.optimizer.clip_grad_keep_on_device
             grad_norm = clip_grad_norm(
                 self.turbo,
                 max_norm=self.turbo.config.optimizer.clip_grad or None,
                 norm_type=self.turbo.config.optimizer.clip_grad_norm_type,
                 group=None,
+                **clip_options,
             )
             grad_norm_value = float(grad_norm) if grad_norm is not None else 0.0
             finite = torch.tensor([int(math.isfinite(grad_norm_value))], dtype=torch.int32)
@@ -813,9 +865,14 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             self.optimizer.zero_grad()
             metrics["grad_norm"] = grad_norm_value
             metrics["optimizer_step_skipped"] = float(not bool(finite.item()))
-        swap_manager = getattr(getattr(self, "turbo", None), "swap_manager", None)
-        if swap_manager is not None:
-            swap_manager.step_end()
+        # Newer runtimes clear replay and activation swap caches once per step.
+        on_step_end = getattr(self.turbo, "on_step_end", None)
+        if callable(on_step_end):
+            on_step_end()
+        else:
+            swap_manager = getattr(getattr(self, "turbo", None), "swap_manager", None)
+            if swap_manager is not None:
+                swap_manager.step_end()
         metrics["lr"] = float(self.optimizer.param_groups[0]["lr"])
 
         # Exclude checkpoint, weight sync, and eval from actor_train.
@@ -992,6 +1049,8 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         from relax.algorithms import get_algorithm
 
         token_global = get_algorithm(self.args.advantage_estimator).advantage_normalization == "token_global"
+        if _is_kimi_sft(self.turbo):
+            self._validate_visual_microbatches(rollout_data, microbatches)
         # Recompute old-policy log-probs unless rollout log-probs are trusted.
         # Mismatch metrics need both sides on hand before the microbatch loop to
         # center the Pearson accumulators on the data-group means.

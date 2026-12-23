@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""Validated, opt-in Qwen4-Exp performance options owned by Relax."""
+"""Validated, opt-in FSDPTurbo performance options owned by Relax."""
 
 from dataclasses import dataclass, fields
 
@@ -20,6 +20,8 @@ class PerformanceConfig:
     skip_gdn_recompute: bool = True
     qsa_triton_validate_prefix_mask: bool = True
     qsa_triton_query_chunk_size: int = 0
+    kimi_offload_expert_layers: int = 0
+    kimi_pairwise_fsdp: bool = False
     adamw_fused: bool = False
     adamw_foreach: bool | None = None
     moe_implementation: str = "native"
@@ -67,6 +69,7 @@ class PerformanceConfig:
             "use_packing",
             "sft_length_sorted_rounds",
             "sft_greedy_packing",
+            "kimi_pairwise_fsdp",
             "vision_load_balance",
             "gdn_grouped_qk",
         ):
@@ -74,7 +77,12 @@ class PerformanceConfig:
                 raise ValueError(f"{name} must be a boolean")
         if options.adamw_foreach is not None and type(options.adamw_foreach) is not bool:
             raise ValueError("adamw_foreach must be null or a boolean")
-        for name in ("qsa_triton_query_chunk_size", "token_chunk_size", "vision_frame_chunk_size"):
+        for name in (
+            "qsa_triton_query_chunk_size",
+            "token_chunk_size",
+            "vision_frame_chunk_size",
+            "kimi_offload_expert_layers",
+        ):
             if type(getattr(options, name)) is not int or getattr(options, name) < 0:
                 raise ValueError(f"{name} must be a nonnegative integer")
         if options.qsa_id2mask_implementation == "triton" and options.qsa_indexer_implementation != "ascendc":
