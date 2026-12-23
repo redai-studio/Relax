@@ -13,6 +13,49 @@ from relax.utils.logging_utils import get_logger
 logger = get_logger(__name__)
 
 
+def resolve_push_quantization_config(args: Namespace, hf_config: Any = None) -> dict | None:
+    """Resolve the quantization format shared by training and rollout weight updates."""
+    from relax.engine.sft.runtime import is_offline_mode
+
+    if args.debug_train_only or (is_offline_mode(args) and args.sft_predict_interval is None):
+        return None
+    if getattr(args, "resource", None) is not None and "rollout" not in args.resource:
+        return None
+
+    default_path = args.sglang_hf_checkpoint or args.hf_checkpoint
+    global_overrides = getattr(args, "sglang_json_model_override_args", None)
+    global_quantization = getattr(args, "sglang_quantization", None)
+    recipients = [("default", default_path, global_overrides, global_quantization)]
+    engine_overrides = {}
+    if getattr(args, "sglang_config", None) is not None:
+        from relax.distributed.ray.rollout import SglangConfig
+
+        config = SglangConfig.from_yaml(args.sglang_config)
+        # Tensor updates target the first model. DCS registers every YAML
+        # model's engines under the shared rollout role.
+        models = config.models if args.fully_async or args.hybrid else config.models[:1]
+        recipients = []
+        for model in models:
+            model.resolve(args)
+            for index, group in enumerate(model.engine_groups):
+                if group.worker_type == "placeholder":
+                    continue
+                name = f"{model.name}/{index}:{group.worker_type}"
+                engine_overrides[name] = group.overrides
+                recipients.append(
+                    (
+                        name,
+                        group.overrides["model_path"],
+                        group.overrides.get("json_model_override_args", global_overrides),
+                        group.overrides.get("quantization", global_quantization),
+                    )
+                )
+
+    if not recipients:
+        return None
+    return resolve_receiver_quantization_config(args, hf_config, recipients, engine_overrides=engine_overrides)
+
+
 def resolve_receiver_quantization_config(
     args: Namespace,
     hf_config: Any,
@@ -35,7 +78,7 @@ def resolve_receiver_quantization_config(
         if os.path.isfile(config_path):
             with open(config_path) as f:
                 config_values = json.load(f)
-        elif model_path == args.hf_checkpoint:
+        elif model_path == args.hf_checkpoint and hf_config is not None:
             config_values = hf_config.to_dict() if hasattr(hf_config, "to_dict") else vars(hf_config)
         else:
             from transformers import PretrainedConfig

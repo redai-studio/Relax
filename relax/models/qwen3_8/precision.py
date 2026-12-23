@@ -9,7 +9,6 @@ The global recipe stays enabled for expert padding and activation
 recomputation.
 """
 
-import json
 from argparse import Namespace
 from collections.abc import Callable
 from typing import Any
@@ -17,8 +16,8 @@ from typing import Any
 import torch
 
 from relax.utils.logging_utils import get_logger
-from relax.utils.quant_cast import get_hf_quantization_config
-from relax.utils.quant_cast.routed_fp8 import is_routed_blockwise_fp8, is_routed_expert_projection
+from relax.utils.quant_cast import get_hf_quantization_config, resolve_push_quantization_config
+from relax.utils.quant_cast.routed_fp8 import is_decoder_layer, is_routed_blockwise_fp8, is_routed_expert_projection
 
 
 logger = get_logger(__name__)
@@ -161,10 +160,7 @@ def configure_fp8(model: torch.nn.Module, args: Namespace) -> dict[str, str]:
     from megatron.core.quantization.quant_config import MatchContext, QuantizationConfig
     from transformer_engine import pytorch as te
 
-    overrides = getattr(args, "sglang_json_model_override_args", None)
-    routed_only = recipe == "blockwise" and is_routed_blockwise_fp8(
-        get_hf_quantization_config(json.loads(overrides or "{}")) or {}
-    )
+    routed_only = recipe == "blockwise" and is_routed_blockwise_fp8(resolve_push_quantization_config(args) or {})
     if routed_only:
         _validate_blockwise_recipe(model.config)
 
@@ -210,7 +206,7 @@ def configure_fp8(model: torch.nn.Module, args: Namespace) -> dict[str, str]:
         pending.append((module, quant_config, expert))
 
     expert_count = sum(value == recipe for value in plan.values())
-    if routed_only and not expert_count:
+    if routed_only and not expert_count and any(is_decoder_layer(name) for name, _ in model.named_modules()):
         raise ValueError("routed_experts_only matched no grouped expert projections. Enable --moe-grouped-gemm.")
 
     # Validate the whole stage before applying any overrides.
