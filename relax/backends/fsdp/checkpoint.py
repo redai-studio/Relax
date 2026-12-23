@@ -673,7 +673,6 @@ def export_hf(
 
     Returns ``output_dir``.
     """
-
     ckpt_dir = os.path.join(_task_root(save_dir, task), iter_dir_name(iteration))
     if not _is_committed(ckpt_dir):
         raise FileNotFoundError(f"Refusing to export uncommitted checkpoint: {ckpt_dir}")

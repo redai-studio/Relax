@@ -1139,7 +1139,6 @@ class SGLangEngine(RayActor):
         Raises:
             requests.RequestException: If the request fails for any reason, including timeout.
         """
-
         if self.node_rank != 0:
             return True
 
@@ -2198,7 +2197,6 @@ class SGLangEngine(RayActor):
         Note: The model should be on GPUs rather than CPU for this functionality to work properly.
         If you encounter issues, ensure your model is loaded on GPU devices rather than CPU.
         """
-
         return self._make_request(
             "post_process_weights",
             {
