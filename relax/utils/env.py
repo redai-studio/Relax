@@ -405,6 +405,21 @@ class Envs(metaclass=_EnvsMeta):
     # on hosts without spare RAM for the unswappable pinned budget.
     RELAX_FSDPTURBO_HOST_POOL = EnvProperty("RELAX_FSDPTURBO_HOST_POOL", bool, True, propagate=True)
 
+    # ------------- Shard P2P weight sync -------------
+    RELAX_SHARD_P2P_TRANSPORT = EnvProperty("RELAX_SHARD_P2P_TRANSPORT", str, "auto", propagate=True)
+    RELAX_SHARD_P2P_HIXL_FABRIC_MEM = EnvProperty("RELAX_SHARD_P2P_HIXL_FABRIC_MEM", str, "auto", propagate=True)
+    RELAX_SHARD_P2P_SCATTER_BACKEND = EnvProperty("RELAX_SHARD_P2P_SCATTER_BACKEND", str, "auto", propagate=True)
+    RELAX_SHARD_P2P_REPLICA_COLLECTIVE = EnvProperty("RELAX_SHARD_P2P_REPLICA_COLLECTIVE", str, "auto", propagate=True)
+    RELAX_SHARD_P2P_COLLECTIVE_BUCKET_MB = EnvProperty(
+        "RELAX_SHARD_P2P_COLLECTIVE_BUCKET_MB", int, 128, propagate=True
+    )
+    RELAX_SHARD_P2P_CPU_CAST_CACHE_MB = EnvProperty("RELAX_SHARD_P2P_CPU_CAST_CACHE_MB", str, "auto", propagate=True)
+    RELAX_SHARD_P2P_MAX_INFLIGHT_WRITES = EnvProperty(
+        "RELAX_SHARD_P2P_MAX_INFLIGHT_WRITES", str, "auto", propagate=True
+    )
+    FSDPTURBO_SHARD_P2P_MODE = EnvProperty("FSDPTURBO_SHARD_P2P_MODE", str, "auto", propagate=True)
+    RELAX_FSDPTURBO_SHARD_P2P_VERIFY = EnvProperty("RELAX_FSDPTURBO_SHARD_P2P_VERIFY", bool, False, propagate=True)
+
     # ------------- Compiled kernel cache -------------
     # Carry the launcher session through detached Serve replicas to TrainGroup.
     # actor_group.py sets compiler-specific paths only on training actors.

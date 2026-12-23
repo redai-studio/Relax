@@ -5,6 +5,7 @@ deserialization, and bitwise fingerprint verification for Shard P2P."""
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import struct
 import sys
@@ -19,11 +20,12 @@ import torch
 
 from .common import IPC_DTYPES, SHARD_P2P_LOADER
 from .layout import TensorRegion
-from .schedule import RectOp, SourceChunkSpec, TargetRegionSpec, TransferSlot
+from .schedule import RectOp, ReplicaCollectiveStep, SourceChunkSpec, TargetRegionSpec, TransferSlot
 
 
 _CMD_PREFIX = "relax.shard_p2p:"
 _SCATTER_BIN_STRUCT = struct.Struct("<11q")
+_COLL_STEP_STRUCT = struct.Struct("<10q")
 _CHUNK_HDR_STRUCT = struct.Struct("<II")
 # Record kinds inside flat little-endian `<11q` binary scatter buffers:
 #   0 = local_ipc_scatter RectOp
@@ -37,10 +39,14 @@ _BIN_KIND_RELAY_SOURCE = 3
 
 __all__ = [
     "SHARD_P2P_LOADER",
+    "collective_steps_body_digest",
+    "collective_steps_digest",
     "compare_weight_fingerprints",
+    "decode_collective_steps_binary",
     "decode_command",
     "decode_dst_scatters_binary",
     "deserialize_target_regions",
+    "encode_collective_steps_binary",
     "encode_command",
     "encode_src_dst_scatters_binary",
     "encode_target_regions_blob",
@@ -239,6 +245,115 @@ def decode_dst_scatters_binary(b64_blob: str, dst_rank: int, param_table: Sequen
             )
         )
     return tuple(slots)
+
+
+def encode_collective_steps_binary(steps: Sequence[ReplicaCollectiveStep], dst_param_index: Mapping[str, int]) -> str:
+    """Pack a ReplicaCollectiveGroup's steps into a zlib+base64 ``<10q`` blob."""
+    buf = array(
+        "q",
+        (
+            v
+            for s in steps
+            for op in s.unpack_rects
+            for v in (
+                s.step_id,
+                s.owner_group_rank,
+                s.total_bytes,
+                dst_param_index[op.dst_key],
+                op.src_offset,
+                op.dst_offset,
+                op.rows,
+                op.row_bytes,
+                op.dst_stride,
+                op.itemsize,
+            )
+        ),
+    )
+    if not buf:
+        return ""
+    if sys.byteorder != "little":
+        buf.byteswap()
+    return base64.b64encode(zlib.compress(buf.tobytes(), level=1)).decode("ascii")
+
+
+def collective_steps_body_digest(steps: Sequence[ReplicaCollectiveStep]) -> str:
+    h = hashlib.sha256(f"{len(steps)}|".encode())
+    for s in steps:
+        h.update(f"S:{s.step_id}:{s.owner_group_rank}:{s.total_bytes}:{len(s.unpack_rects)};".encode())
+        for op in s.unpack_rects:
+            h.update(
+                f"R:{len(op.dst_key)}:{op.dst_key}:{op.src_offset}:{op.dst_offset}:{op.rows}:{op.row_bytes}:{op.dst_stride}:{op.itemsize};".encode()
+            )
+    return h.hexdigest()
+
+
+def collective_steps_digest(
+    group_name: str,
+    group_rank: int,
+    world_size: int,
+    bucket_bytes: int,
+    steps: Sequence[ReplicaCollectiveStep],
+    *,
+    steps_body_digest: str | None = None,
+) -> str:
+    body = steps_body_digest if steps_body_digest is not None else collective_steps_body_digest(steps)
+    return hashlib.sha256(f"{group_name}|{group_rank}|{world_size}|{bucket_bytes}|{body}".encode()).hexdigest()[:16]
+
+
+def decode_collective_steps_binary(
+    b64_blob: str,
+    param_table: Sequence[str],
+    *,
+    bucket_bytes: int | None = None,
+    world_size: int | None = None,
+    require_non_empty: bool = False,
+) -> tuple[ReplicaCollectiveStep, ...]:
+    """Decode and validate a zlib+base64 ``<10q`` collective step blob."""
+    raw = zlib.decompress(base64.b64decode(b64_blob)) if b64_blob else b""
+    if not raw:
+        if require_non_empty:
+            raise ValueError("Empty binary collective payload for active collective group")
+        return ()
+    if len(raw) % _COLL_STEP_STRUCT.size != 0:
+        raise ValueError(f"Corrupted binary collective payload ({len(raw)} bytes)")
+    rects_by_step, meta_by_step, spans_by_step = {}, {}, {}
+    for sid, owner, total, pidx, boff, poff, rows, rbytes, pstride, isz in _COLL_STEP_STRUCT.iter_unpack(raw):
+        if (
+            sid < 0
+            or owner < 0
+            or total <= 0
+            or (world_size is not None and owner >= world_size)
+            or (bucket_bytes is not None and total > bucket_bytes)
+            or not (0 <= pidx < len(param_table))
+            or isz not in (1, 2, 4, 8)
+            or rows <= 0
+            or rbytes <= 0
+            or boff < 0
+            or poff < 0
+            or pstride < 0
+            or (rows > 1 and pstride < rbytes)
+            or (boff | poff | rbytes | pstride) % isz != 0
+            or boff + rows * rbytes > total
+        ):
+            raise ValueError(f"Invalid collective rect/header in step {sid}")
+        prev = meta_by_step.setdefault(sid, (owner, total))
+        if prev != (owner, total):
+            raise ValueError(f"Conflicting metadata for collective step {sid}: {prev} != {(owner, total)}")
+        spans_by_step.setdefault(sid, []).append((boff, boff + rows * rbytes))
+        rects_by_step.setdefault(sid, []).append(
+            RectOp("coll_buf", param_table[pidx], boff, poff, rows, rbytes, rbytes, pstride, isz)
+        )
+    ordered_ids = sorted(meta_by_step)
+    if ordered_ids != list(range(len(ordered_ids))):
+        raise ValueError(f"Non-contiguous collective step ids: {ordered_ids[:16]}")
+    for sid in ordered_ids:
+        spans = sorted(spans_by_step[sid])
+        if any(spans[i][0] < spans[i - 1][1] for i in range(1, len(spans))):
+            raise ValueError(f"Overlapping coll_buf spans in collective step {sid}")
+    return tuple(
+        ReplicaCollectiveStep(sid, meta_by_step[sid][0], meta_by_step[sid][1], tuple(rects_by_step[sid]))
+        for sid in ordered_ids
+    )
 
 
 def encode_target_regions_blob(target_regions: Sequence[Mapping[str, Any]]) -> str:

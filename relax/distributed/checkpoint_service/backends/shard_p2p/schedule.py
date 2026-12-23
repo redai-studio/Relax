@@ -42,6 +42,7 @@ DEFAULT_SLOT_BYTES = 128 * 1024 * 1024  # Locked in by Phase 0 16xH20 microbench
 DEFAULT_MIN_LANE_BYTES = (
     16 * 1024 * 1024
 )  # Target minimum adaptive RX lane size (>= 8 MiB FP8 expert tiles) before grouping waves
+DEFAULT_COLLECTIVE_BUCKET_BYTES = 128 * 1024 * 1024  # Stage-2 cross-replica broadcast bucket size
 _WRITE_STRIDE_INTS = 11  # (dst_rank, src_p, dst_p, src_off, dst_off, rows, row_b, src_s, dst_s, itemsize, quant)
 
 
@@ -257,13 +258,38 @@ class RectOp:
 
 @dataclass(frozen=True, slots=True)
 class PeerWriteOp:
-    """One contiguous cross-node NIXL RDMA write within a slot."""
+    """One contiguous cross-node NIXL/HIXL RDMA write within a slot."""
 
     src_rank: int
     dst_rank: int
     tx_offset: int
     rx_offset: int
     nbytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class ReplicaCollectiveStep:
+    """One bounded (<= bucket_bytes) cross-replica broadcast step in Stage 2."""
+
+    step_id: int
+    owner_group_rank: int
+    total_bytes: int
+    unpack_rects: tuple[RectOp, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ReplicaCollectiveGroup:
+    """Homogeneous multi-replica Rollout collective group sharing an exact
+    `(pp_rank, tp_rank, accepted_geom_sig)` layout across distinct physical
+    devices."""
+
+    group_id: int
+    pp_rank: int
+    tp_rank: int
+    member_ranks: tuple[int, ...]  # sorted rollout_ranks; index i == group_rank i
+    bucket_bytes: int
+    steps: tuple[ReplicaCollectiveStep, ...]
+    total_bytes: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -304,6 +330,7 @@ class SlotSchedule:
     num_waves: int = 1
     direct_replica_bytes: int = 0
     total_replica_bytes: int = 0
+    replica_collective_groups: tuple[ReplicaCollectiveGroup, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -334,6 +361,7 @@ class GlobalWritePlan:
     num_waves: int
     direct_replica_bytes: int
     total_replica_bytes: int
+    replica_collective_groups: tuple[ReplicaCollectiveGroup, ...] = ()
 
     def encode_src_payload(
         self, src_rank: int
@@ -578,51 +606,17 @@ def _geom_entry_key(t: TargetRegionSpec) -> tuple:
     return (t.logical_param, s.offset, s.shape, s.storage_offset, r.row_stride, r.itemsize, r.storage_offset)
 
 
-def _uniform_1d_cover(intervals: Sequence[tuple[int, int]], span: int) -> bool:
-    """Return True iff `intervals` tile `[0, span)` with zero gaps and uniform
-    positive multiplicity."""
-    if span <= 0 or not intervals:
-        return False
-    delta: dict[int, int] = defaultdict(int)
-    for lo, hi in intervals:
-        if lo < 0 or hi > span or hi <= lo:
-            return False
-        delta[lo] += 1
-        delta[hi] -= 1
-    pts = sorted(delta.keys() | {0, span})
-    cur = 0
-    expected: int | None = None
-    for i in range(len(pts) - 1):
-        cur += delta.get(pts[i], 0)
-        if cur <= 0:
-            return False
-        if expected is None:
-            expected = cur
-        elif cur != expected:
-            return False
-    return True
-
-
 def _uniform_2d_cover(rects: Sequence[tuple[int, int, int, int]], max_r: int, max_c: int) -> bool:
-    """Return True iff `rects` `(r0, c0, r1, c1)` cover `[0, max_r) x [0,
-    max_c)` with zero gaps and uniform positive multiplicity."""
+    """Return True iff `rects` cover `[0, max_r) x [0, max_c)` with zero gaps and uniform multiplicity."""
     if max_r <= 0 or max_c <= 0 or not rects:
         return False
     full = (0, 0, max_r, max_c)
-    if len(rects) == 1:
+    if len(rects) == 1 or all(r == full for r in rects):
         return rects[0] == full
-    if all(r == full for r in rects):
-        return True
-    if all(c0 == 0 and c1 == max_c for _, c0, _, c1 in rects):
-        return _uniform_1d_cover([(r0, r1) for r0, _, r1, _ in rects], max_r)
-    if all(r0 == 0 and r1 == max_r for r0, _, r1, _ in rects):
-        return _uniform_1d_cover([(c0, c1) for _, c0, _, c1 in rects], max_c)
     rs = sorted({0, max_r, *(r0 for r0, _, _, _ in rects), *(r1 for _, _, r1, _ in rects)})
     cs = sorted({0, max_c, *(c0 for _, c0, _, _ in rects), *(c1 for _, _, _, c1 in rects)})
-    r_idx = {v: i for i, v in enumerate(rs)}
-    c_idx = {v: i for i, v in enumerate(cs)}
-    nr, nc = len(rs) - 1, len(cs) - 1
-    grid = [[0] * nc for _ in range(nr)]
+    r_idx, c_idx = {v: i for i, v in enumerate(rs)}, {v: i for i, v in enumerate(cs)}
+    grid = [[0] * (len(cs) - 1) for _ in range(len(rs) - 1)]
     for r0, c0, r1, c1 in rects:
         if r0 < 0 or c0 < 0 or r1 > max_r or c1 > max_c or r1 <= r0 or c1 <= c0:
             return False
@@ -631,9 +625,7 @@ def _uniform_2d_cover(rects: Sequence[tuple[int, int, int, int]], max_r: int, ma
             for ci in range(c_idx[c0], c_idx[c1]):
                 row[ci] += 1
     expected = grid[0][0]
-    if expected <= 0:
-        return False
-    return all(cell == expected for row in grid for cell in row)
+    return expected > 0 and all(cell == expected for row in grid for cell in row)
 
 
 def _engine_logical_coverage_ok(
@@ -684,6 +676,79 @@ def _engine_logical_coverage_ok(
     return True
 
 
+def _build_replica_collective_steps(
+    group_id: int,
+    num_members: int,
+    rects_by_owner: Mapping[int, Sequence[tuple[int, int, int, int, int, int]]],
+    dst_param_table: Sequence[str],
+    bucket_bytes: int,
+) -> tuple[tuple[ReplicaCollectiveStep, ...], int]:
+    """Coalesce and bucket each collective owner's target rects into `<= bucket_bytes` steps."""
+    if num_members < 2 or bucket_bytes <= 0:
+        return (), 0
+    buckets_by_owner: list[list[tuple[int, tuple[RectOp, ...]]]] = [[] for _ in range(num_members)]
+    for owner in range(num_members):
+        raw_rects = rects_by_owner.get(owner)
+        if not raw_rects:
+            continue
+        merged: list[tuple[int, int, int, int, int, int]] = []
+        for p, o, r, rb, ds, it in sorted(
+            ((p, o, 1, r * rb, r * rb, it) if (r == 1 or ds == rb) else (p, o, r, rb, ds, it))
+            for p, o, r, rb, ds, it in raw_rects
+        ):
+            if (
+                merged
+                and r == 1
+                and ds == rb
+                and merged[-1][0] == p
+                and merged[-1][2] == 1
+                and merged[-1][3] == merged[-1][4]
+                and merged[-1][5] == it
+                and merged[-1][1] + merged[-1][3] == o
+            ):
+                nrb = merged[-1][3] + rb
+                merged[-1] = (p, merged[-1][1], 1, nrb, nrb, it)
+            else:
+                merged.append((p, o, r, rb, ds, it))
+        chunked: list[tuple[int, int, int, int, int, int]] = []
+        for p, o, r, rb, ds, it in merged:
+            if r * rb <= bucket_bytes:
+                chunked.append((p, o, r, rb, ds, it))
+            elif r == 1 and ds == rb:
+                step_b = (bucket_bytes // it) * it
+                if step_b <= 0:
+                    raise ValueError(f"collective_bucket_bytes ({bucket_bytes}) < itemsize ({it})")
+                chunked.extend(
+                    (p, o + off, 1, min(step_b, rb - off), min(step_b, rb - off), it) for off in range(0, rb, step_b)
+                )
+            else:
+                if rb > bucket_bytes:
+                    raise ValueError(f"Strided collective row_bytes ({rb}) > bucket ({bucket_bytes})")
+                max_r = max(1, bucket_bytes // rb)
+                chunked.extend((p, o + ro * ds, min(max_r, r - ro), rb, ds, it) for ro in range(0, r, max_r))
+        cur_rects, cur_used = [], 0
+        for p, o, r, rb, ds, it in sorted(chunked, key=lambda x: (-x[5], x[0], x[1], x[2], x[3], x[4])):
+            aligned = _align_up(cur_used, it)
+            if cur_rects and aligned + r * rb > bucket_bytes:
+                buckets_by_owner[owner].append((cur_used, tuple(cur_rects)))
+                cur_rects, cur_used, aligned = [], 0, 0
+            cur_rects.append(RectOp("coll_buf", dst_param_table[p], aligned, o, r, rb, rb, ds, it))
+            cur_used = aligned + r * rb
+        if cur_rects:
+            buckets_by_owner[owner].append((cur_used, tuple(cur_rects)))
+
+    steps: list[ReplicaCollectiveStep] = []
+    total_bytes, rot = 0, group_id % num_members
+    order = [(rot + i) % num_members for i in range(num_members)]
+    for idx in range(max((len(b) for b in buckets_by_owner), default=0)):
+        for owner in order:
+            if idx < len(buckets_by_owner[owner]):
+                sb, rects = buckets_by_owner[owner][idx]
+                steps.append(ReplicaCollectiveStep(len(steps), owner, sb, rects))
+                total_bytes += sb
+    return tuple(steps), total_bytes
+
+
 def plan_global_writes(
     actor_endpoints: Sequence[EndpointIdentity],
     rollout_endpoints: Sequence[EndpointIdentity],
@@ -694,18 +759,28 @@ def plan_global_writes(
     all_logical_params: Sequence[str] | None = None,
     enable_replica_allgather: bool = False,
     enable_host_ipc_relay: bool = True,
+    enable_replica_collective: bool = False,
+    collective_bucket_bytes: int | None = None,
     rejected_logical_params: Sequence[str] | frozenset[str] = (),
     min_lane_bytes: int | None = None,
     replica_total_bytes: int | None = None,
     source_is_live_gpu: bool = False,
     wave_strategy: str | None = None,
+    atomic_source_groups: Mapping[str, frozenset[str] | Sequence[str]] | None = None,
 ) -> GlobalWritePlan:
     """Phase 1 (runs once on rank 0): deduplicated geometry matching, exact
-    coverage proof, topology-aware owner assignment, host-level relay election,
-    grouped wave + adaptive RX lane planning, and compact int64 partitioning by
-    `src_rank`."""
+    coverage proof, topology-aware owner assignment, optional striped
+    multi-replica collective planning, host-level relay election, grouped wave
+    + adaptive RX lane planning, and compact int64 partitioning by `src_rank`."""
     if slot_bytes <= 0:
         raise ValueError("slot_bytes must be positive")
+    if enable_replica_collective and enable_replica_allgather:
+        raise ValueError("enable_replica_collective and enable_replica_allgather are mutually exclusive")
+    eff_coll_bucket = (
+        int(collective_bucket_bytes) if collective_bucket_bytes is not None else DEFAULT_COLLECTIVE_BUCKET_BYTES
+    )
+    if enable_replica_collective and eff_coll_bucket <= 0:
+        raise ValueError(f"collective_bucket_bytes must be positive, got {eff_coll_bucket}")
 
     actor_by_rank = {ep.rank: ep for ep in actor_endpoints}
     rollout_by_rank = {ep.rank: ep for ep in rollout_endpoints}
@@ -920,7 +995,22 @@ def plan_global_writes(
         geom_covered.append(is_covered)
         geom_templates.append(tuple(tmpl_entries) if is_covered else ())
 
-    # 4. Connected-component atomic fallback check over `(logical_param <-> geom_id)`
+    # 4. Connected-component atomic fallback check over `(atomic_source_group <-> logical_param <-> geom_id)`
+    normalized_atomic_groups: dict[str, frozenset[str]] = {}
+    if atomic_source_groups:
+        for raw_key, children in atomic_source_groups.items():
+            child_set = frozenset(str(c) for c in children)
+            if not child_set:
+                continue
+            rg_key = str(raw_key)
+            normalized_atomic_groups[rg_key] = child_set
+            rg_node = ("raw_group", rg_key)
+            rg_adj = graph[rg_node]
+            for lp in child_set:
+                l_node = ("logical", lp)
+                rg_adj.add(l_node)
+                graph[l_node].add(rg_node)
+
     rejected_set = frozenset(rejected_logical_params)
     all_replica_ids = {rollout_by_rank[r].replica_id for r in leader_ranks}
     expected_workers_by_rep_pp: dict[tuple[int, int], set[int]] = defaultdict(set)
@@ -951,7 +1041,7 @@ def plan_global_writes(
             visited.add(node)
             if node[0] == "logical":
                 comp_logical.append(node[1])
-            else:
+            elif node[0] == "geom":
                 comp_geoms.append(node[1])
             for nb in graph[node]:
                 if nb not in visited:
@@ -963,9 +1053,10 @@ def plan_global_writes(
         if not all(geom_covered[gid] for gid in comp_geoms):
             continue
         if any(
-            not _engine_logical_coverage_ok(
+            not (lp_geoms := [nb[1] for nb in graph[("logical", lp)] if nb[0] == "geom"])
+            or not _engine_logical_coverage_ok(
                 lp,
-                [nb[1] for nb in graph[("logical", lp)]],
+                lp_geoms,
                 dst_ranks_by_geom,
                 geom_lp_rects,
                 rollout_by_rank,
@@ -979,7 +1070,22 @@ def plan_global_writes(
         direct_logical.update(comp_logical)
         accepted_geoms.extend(sorted(comp_geoms))
 
-    universe = set(all_logical_params) if all_logical_params is not None else seen_logical_targets
+    for raw_key, child_set in normalized_atomic_groups.items():
+        in_direct = child_set & direct_logical
+        if in_direct and len(in_direct) != len(child_set):
+            raise AssertionError(
+                f"Atomic source group {raw_key!r} split across direct/fallback: "
+                f"direct={sorted(in_direct)}, missing={sorted(child_set - in_direct)}"
+            )
+
+    if all_logical_params is not None:
+        universe = set(all_logical_params)
+    elif normalized_atomic_groups:
+        universe = set(seen_logical_targets)
+        for child_set in normalized_atomic_groups.values():
+            universe.update(child_set)
+    else:
+        universe = set(seen_logical_targets)
     fallback_logical = frozenset(universe - direct_logical)
 
     # Single-replica logical direct / total bytes for consistent coverage reporting
@@ -1000,16 +1106,58 @@ def plan_global_writes(
     if total_replica_bytes > 0 and direct_replica_bytes > total_replica_bytes:
         direct_replica_bytes = total_replica_bytes
 
+    # 4.5 Optional homogeneous multi-replica collective group discovery.
+    coll_group_members: list[tuple[int, ...]] = []
+    coll_group_pp_tp: list[tuple[int, int]] = []
+    rank_to_coll_group: dict[int, tuple[int, int]] = {}
+    if enable_replica_collective and len(all_replica_ids) >= 2 and accepted_geoms:
+        phys_dev = {
+            ep.rank: ((ep.boot_id, ep.gpu_uuid) if (ep.boot_id and ep.gpu_uuid) else None) for ep in rollout_endpoints
+        }
+        dev_cnt = defaultdict(int)
+        for pdk in phys_dev.values():
+            if pdk is not None:
+                dev_cnt[pdk] += 1
+        geom_coll_ok = {
+            gid: all(
+                it in (1, 2, 4, 8) and it <= eff_coll_bucket and not (rows > 1 and ds != rb and rb > eff_coll_bucket)
+                for _, _, _, _, _, ds, rows, rb, it, _ in geom_templates[gid]
+            )
+            for gid in accepted_geoms
+        }
+        gids_by_rank: dict[int, list[int]] = defaultdict(list)
+        for gid in accepted_geoms:
+            for dr in dst_ranks_by_geom[gid]:
+                gids_by_rank[dr].append(gid)
+        by_coll_sig: dict[tuple[int, int, tuple[int, ...]], list[int]] = defaultdict(list)
+        for dr in sorted(leader_ranks):
+            pdk, r_gids = phys_dev.get(dr), tuple(sorted(gids_by_rank.get(dr, ())))
+            if pdk is not None and dev_cnt[pdk] == 1 and r_gids and all(geom_coll_ok[g] for g in r_gids):
+                by_coll_sig[(rollout_by_rank[dr].pp_rank, rollout_by_rank[dr].tp_rank, r_gids)].append(dr)
+        for (pp_r, tp_r, _), raw_m in sorted(by_coll_sig.items()):
+            members = tuple(sorted(raw_m))
+            if len(members) >= 2 and len({rollout_by_rank[r].replica_id for r in members}) == len(members):
+                cg_id = len(coll_group_members)
+                coll_group_members.append(members)
+                coll_group_pp_tp.append((pp_r, tp_r))
+                for gr, r in enumerate(members):
+                    rank_to_coll_group[r] = (cg_id, gr)
+
+    coll_owner_bytes: list[list[int]] = [[0] * len(m) for m in coll_group_members]
+    coll_rects_by_group_owner: list[dict[int, list[tuple[int, int, int, int, int, int]]]] = [
+        defaultdict(list) for _ in coll_group_members
+    ]
+    all_rollout_scopes = sorted({(rollout_host_scope_by_rank[r], rollout_host_key_by_rank[r]) for r in leader_ranks})
+    rollout_scope_idx = {sc: idx for idx, sc in enumerate(all_rollout_scopes)}
+    n_all_rollout_scopes = max(1, len(all_rollout_scopes))
+
     # 5. Materialize compact per-src_rank int64 write arrays & gather remote topology stats.
-    #    Group target ranks by destination host so cross-host relay planning resolves owner
-    #    hashes and deduplicated RDMA demand ONCE per (geom, host) instead of per replica rank.
     dst_param_index: dict[str, int] = {}
     dst_param_table: list[str] = []
     src_write_lists: dict[int, list[int]] = {r: [] for r in sorted_actor_ranks}
     src_local_bytes_est: dict[int, int] = defaultdict(int)
     remote_dsts_by_src_host: dict[tuple[int, HostKey], set[int]] = defaultdict(set)
     remote_dst_bytes: dict[tuple[int, int], int] = defaultdict(int)
-    # Per-(src_r, dst_host_key) deduplicated demand (when relay on) or per-(src_r, dst_rank) demand (relay off)
     remote_demand_keyed: dict[tuple[int, Any], int] = defaultdict(int)
     remote_min_unit_keyed: dict[tuple[int, Any], int] = defaultdict(int)
 
@@ -1020,6 +1168,90 @@ def plan_global_writes(
     ] = {}
     pool_affinity_cache: dict[tuple[tuple[int, ...], tuple[tuple[str, HostKey], ...]], tuple[int, int]] = {}
     blake2b = hashlib.blake2b
+
+    def _hmod(key: str, n: int) -> int:
+        return int.from_bytes(blake2b(key.encode(), digest_size=8).digest(), "little") % n
+
+    def _emit_stage1_write(
+        chosen: SourceRegionSpec,
+        src_p_idx: int,
+        dst_p_idx: int,
+        target_dsts: tuple[int, ...],
+        dst_boot: str,
+        dst_hkey: HostKey,
+        sg: _ShardReplicaGroup,
+        t_spec: TargetRegionSpec,
+        src_off: int,
+        src_stride: int,
+        dst_off: int,
+        dst_stride: int,
+        rows: int,
+        row_bytes: int,
+        itemsize: int,
+        q_idx: int,
+        seen_gid_remote: set[tuple[int, Any, int, int, int, int, int, int]] | None,
+    ) -> tuple[int, int, int, int] | None:
+        if not sg.uniform_region and chosen.region != sg.rep0.region:
+            w = region_write(chosen.region, t_spec.region)
+            if w is None:
+                return None
+            c_src_off, c_src_stride = w["src_offset"], w["src_stride"]
+            c_dst_off, c_dst_stride = w["dst_offset"], w["dst_stride"]
+            c_rows, c_row_bytes = w["rows"], w["row_bytes"]
+        else:
+            c_src_off, c_src_stride = src_off, src_stride
+            c_dst_off, c_dst_stride = dst_off, dst_stride
+            c_rows, c_row_bytes = rows, row_bytes
+
+        src_r = chosen.source_rank
+        nbytes = c_rows * c_row_bytes
+        if bool(dst_boot) and actor_host_key_by_rank[src_r] == dst_hkey:
+            src_local_bytes_est[src_r] += nbytes
+        else:
+            remote_dsts_by_src_host[(src_r, dst_hkey)].update(target_dsts)
+            for dr in target_dsts:
+                remote_dst_bytes[(src_r, dr)] += nbytes
+            unit = itemsize if (c_rows == 1 and c_src_stride == c_row_bytes == c_dst_stride) else c_row_bytes
+            d_targets: Sequence[Any] = (dst_hkey,) if enable_host_ipc_relay else target_dsts
+            for d_target in d_targets:
+                if seen_gid_remote is None:
+                    remote_demand_keyed[(src_r, d_target)] += nbytes
+                else:
+                    d_rect = (
+                        src_r,
+                        d_target,
+                        src_p_idx,
+                        c_src_off,
+                        c_rows,
+                        c_row_bytes,
+                        c_src_stride,
+                        itemsize,
+                    )
+                    if d_rect not in seen_gid_remote:
+                        seen_gid_remote.add(d_rect)
+                        remote_demand_keyed[(src_r, d_target)] += nbytes
+                if unit > remote_min_unit_keyed[(src_r, d_target)]:
+                    remote_min_unit_keyed[(src_r, d_target)] = unit
+
+        w_list = src_write_lists[src_r]
+        for dst_rank in target_dsts:
+            w_list.extend(
+                (
+                    dst_rank,
+                    src_p_idx,
+                    dst_p_idx,
+                    c_src_off,
+                    c_dst_off,
+                    c_rows,
+                    c_row_bytes,
+                    c_src_stride,
+                    c_dst_stride,
+                    itemsize,
+                    q_idx,
+                )
+            )
+        return (c_dst_off, c_rows, c_row_bytes, c_dst_stride)
+
     for gid in accepted_geoms:
         target_param = geom_target_param[gid]
         dst_p_idx = dst_param_index.get(target_param)
@@ -1029,7 +1261,88 @@ def plan_global_writes(
             dst_param_table.append(target_param)
 
         raw_dsts = dst_ranks_by_geom[gid]
-        dsts_key = tuple(sorted(raw_dsts))
+        if rank_to_coll_group:
+            direct_dsts_list: list[int] = []
+            coll_gid_counts: dict[int, int] = defaultdict(int)
+            for dr in raw_dsts:
+                cg_info = rank_to_coll_group.get(dr)
+                if cg_info is None:
+                    direct_dsts_list.append(dr)
+                else:
+                    coll_gid_counts[cg_info[0]] += 1
+            for cg_id, cnt in coll_gid_counts.items():
+                if cnt != len(coll_group_members[cg_id]):
+                    raise AssertionError(
+                        f"Collective group {cg_id} partially overlaps geom {gid}: {cnt} != {len(coll_group_members[cg_id])}"
+                    )
+            coll_gids_for_geom = sorted(coll_gid_counts)
+        else:
+            direct_dsts_list = raw_dsts
+            coll_gids_for_geom = []
+
+        tmpl_entries = geom_templates[gid]
+        has_dup_sg = len(tmpl_entries) > 1 and len({id(e[0]) for e in tmpl_entries}) < len(tmpl_entries)
+        seen_gid_remote: set[tuple[int, Any, int, int, int, int, int, int]] | None = set() if has_dup_sg else None
+
+        # 5a. Striped locality-first Stage-1 owner assignment for collective groups
+        for cg_id in coll_gids_for_geom:
+            members, ob_vec, orects = (
+                coll_group_members[cg_id],
+                coll_owner_bytes[cg_id],
+                coll_rects_by_group_owner[cg_id],
+            )
+            for tmpl in tmpl_entries:
+                sg = tmpl[0]
+                local_cands = [
+                    i
+                    for i, mr in enumerate(members)
+                    if rollout_boot_by_rank[mr] and rollout_host_key_by_rank[mr] in sg.by_host_key
+                ]
+                og = min(local_cands or range(len(members)), key=lambda i: (ob_vec[i], i))
+                owner_r = members[og]
+                dst_boot, dst_scope, dst_hkey = (
+                    rollout_boot_by_rank[owner_r],
+                    rollout_host_scope_by_rank[owner_r],
+                    rollout_host_key_by_rank[owner_r],
+                )
+                local_pool = sg.by_host_key.get(dst_hkey) if dst_boot else None
+                pool = local_pool or sg.ordered_entries
+                plen = len(pool)
+                if plen == 1:
+                    chosen, src_p_idx = pool[0]
+                elif local_pool:
+                    r_ep = rollout_by_rank[owner_r]
+                    matched = next(
+                        (
+                            (cs, ci)
+                            for cs, ci in pool
+                            if (r_ep.gpu_uuid and actor_by_rank[cs.source_rank].gpu_uuid == r_ep.gpu_uuid)
+                            or (not r_ep.gpu_uuid and actor_by_rank[cs.source_rank].local_rank == r_ep.local_rank)
+                        ),
+                        None,
+                    )
+                    chosen, src_p_idx = (
+                        matched if matched is not None else pool[_hmod(f"{sg.key_str}:{owner_r}", plen)]
+                    )
+                elif enable_host_ipc_relay:
+                    k = max(1, math.ceil(plen / n_all_rollout_scopes))
+                    poff = _hmod(repr(tuple(s.source_rank for s, _ in pool)), plen)
+                    sub = 0 if k == 1 else _hmod(sg.key_str, k)
+                    chosen, src_p_idx = pool[(rollout_scope_idx[(dst_scope, dst_hkey)] * k + sub + poff) % plen]
+                else:
+                    chosen, src_p_idx = pool[_hmod(f"{sg.key_str}:{owner_r}", plen)]
+                emitted_dst = _emit_stage1_write(
+                    chosen, src_p_idx, dst_p_idx, (owner_r,), dst_boot, dst_hkey, *tmpl, seen_gid_remote
+                )
+                if emitted_dst is not None:
+                    e_off, e_r, e_rb, e_ds = emitted_dst
+                    ob_vec[og] += e_r * e_rb
+                    orects[og].append((dst_p_idx, e_off, e_r, e_rb, e_ds, tmpl[8]))
+
+        if not direct_dsts_list:
+            continue
+
+        dsts_key = tuple(sorted(direct_dsts_list))
         host_groups = host_groups_cache.get(dsts_key)
         if host_groups is None:
             by_host: dict[tuple[str, str, HostKey], list[int]] = {}
@@ -1039,21 +1352,14 @@ def plan_global_writes(
             host_groups = tuple((*k, tuple(v)) for k, v in by_host.items())
             host_groups_cache[dsts_key] = host_groups
 
-        tmpl_entries = geom_templates[gid]
-        has_dup_sg = len(tmpl_entries) > 1 and len({id(e[0]) for e in tmpl_entries}) < len(tmpl_entries)
-        seen_gid_remote: set[tuple[int, Any, int, int, int, int, int, int]] | None = set() if has_dup_sg else None
-
         for dst_boot, dst_scope, dst_hkey, host_dsts in host_groups:
-            for sg, t_spec, src_off, src_stride, dst_off, dst_stride, rows, row_bytes, itemsize, q_idx in tmpl_entries:
+            for tmpl in tmpl_entries:
+                sg = tmpl[0]
                 local_pool = sg.by_host_key.get(dst_hkey) if dst_boot else None
                 is_local_pool = bool(local_pool)
                 pool = local_pool if is_local_pool else sg.ordered_entries
                 pool_len = len(pool)
 
-                # Host-affine replica assignment: when cross-host relay is active, assign each
-                # remote destination host the minimal subset of replicas (k = ceil(pool_len / n_remote_hosts))
-                # rotated deterministically across replica pools. Keeps 100% of Actor replicas equally
-                # balanced while cutting cross-host fan-in, relay links, and RX lane fragmentation by up to pool_len x.
                 if pool_len == 1 or (enable_host_ipc_relay and not is_local_pool):
                     if pool_len == 1:
                         chosen0, src_p_idx0 = pool[0]
@@ -1082,88 +1388,32 @@ def plan_global_writes(
                         if k == 1:
                             chosen0, src_p_idx0 = pool[(s_idx + pool_offset) % pool_len]
                         else:
-                            sub = int.from_bytes(blake2b(sg.key_str.encode(), digest_size=8).digest(), "little") % k
-                            chosen0, src_p_idx0 = pool[(s_idx * k + sub + pool_offset) % pool_len]
+                            chosen0, src_p_idx0 = pool[(s_idx * k + _hmod(sg.key_str, k) + pool_offset) % pool_len]
                     owner_batches: Any = ((chosen0, src_p_idx0, host_dsts),)
                 else:
-                    owner_batches = [
-                        (
-                            *pool[
-                                int.from_bytes(
-                                    blake2b(f"{sg.key_str}:{dr}".encode(), digest_size=8).digest(), "little"
-                                )
-                                % pool_len
-                            ],
-                            (dr,),
-                        )
-                        for dr in host_dsts
-                    ]
+                    owner_batches = [(*pool[_hmod(f"{sg.key_str}:{dr}", pool_len)], (dr,)) for dr in host_dsts]
 
                 for chosen, src_p_idx, target_dsts in owner_batches:
-                    if not sg.uniform_region and chosen.region != sg.rep0.region:
-                        w = region_write(chosen.region, t_spec.region)
-                        if w is None:
-                            continue
-                        c_src_off, c_src_stride = w["src_offset"], w["src_stride"]
-                        c_dst_off, c_dst_stride = w["dst_offset"], w["dst_stride"]
-                        c_rows, c_row_bytes = w["rows"], w["row_bytes"]
-                    else:
-                        c_src_off, c_src_stride = src_off, src_stride
-                        c_dst_off, c_dst_stride = dst_off, dst_stride
-                        c_rows, c_row_bytes = rows, row_bytes
-
-                    src_r = chosen.source_rank
-                    nbytes = c_rows * c_row_bytes
-                    if bool(dst_boot) and actor_host_key_by_rank[src_r] == dst_hkey:
-                        src_local_bytes_est[src_r] += nbytes
-                    else:
-                        remote_dsts_by_src_host[(src_r, dst_hkey)].update(target_dsts)
-                        for dr in target_dsts:
-                            remote_dst_bytes[(src_r, dr)] += nbytes
-                        unit = (
-                            itemsize if (c_rows == 1 and c_src_stride == c_row_bytes == c_dst_stride) else c_row_bytes
-                        )
-                        d_targets: Sequence[Any] = (dst_hkey,) if enable_host_ipc_relay else target_dsts
-                        for d_target in d_targets:
-                            if seen_gid_remote is None:
-                                remote_demand_keyed[(src_r, d_target)] += nbytes
-                            else:
-                                d_rect = (
-                                    src_r,
-                                    d_target,
-                                    src_p_idx,
-                                    c_src_off,
-                                    c_rows,
-                                    c_row_bytes,
-                                    c_src_stride,
-                                    itemsize,
-                                )
-                                if d_rect not in seen_gid_remote:
-                                    seen_gid_remote.add(d_rect)
-                                    remote_demand_keyed[(src_r, d_target)] += nbytes
-                            if unit > remote_min_unit_keyed[(src_r, d_target)]:
-                                remote_min_unit_keyed[(src_r, d_target)] = unit
-
-                    w_list = src_write_lists[src_r]
-                    for dst_rank in target_dsts:
-                        w_list.extend(
-                            (
-                                dst_rank,
-                                src_p_idx,
-                                dst_p_idx,
-                                c_src_off,
-                                c_dst_off,
-                                c_rows,
-                                c_row_bytes,
-                                c_src_stride,
-                                c_dst_stride,
-                                itemsize,
-                                q_idx,
-                            )
-                        )
+                    _emit_stage1_write(
+                        chosen, src_p_idx, dst_p_idx, target_dsts, dst_boot, dst_hkey, *tmpl, seen_gid_remote
+                    )
 
     src_write_arrays: dict[int, array] = {r: array("q", src_write_lists[r]) for r in sorted_actor_ranks}
-    del src_write_lists
+    src_write_lists.clear()
+
+    # 5b. Materialize Stage-2 bucketed cross-replica collective steps
+    replica_collective_groups = tuple(
+        ReplicaCollectiveGroup(
+            cg_id, coll_group_pp_tp[cg_id][0], coll_group_pp_tp[cg_id][1], members, eff_coll_bucket, steps, gbytes
+        )
+        for cg_id, members in enumerate(coll_group_members)
+        for steps, gbytes in (
+            _build_replica_collective_steps(
+                cg_id, len(members), coll_rects_by_group_owner[cg_id], dst_param_table, eff_coll_bucket
+            ),
+        )
+        if steps
+    )
 
     # 6. Optional host-level cross-node RDMA deduplication + demand-weighted balanced relay election
     remote_relay_for: dict[tuple[int, HostKey], int] = {}
@@ -1369,14 +1619,43 @@ def plan_global_writes(
             )
         )
 
+    coll_plan_fp_summary = [
+        (
+            g.group_id,
+            g.pp_rank,
+            g.tp_rank,
+            g.member_ranks,
+            g.bucket_bytes,
+            g.total_bytes,
+            [
+                (
+                    s.step_id,
+                    s.owner_group_rank,
+                    s.total_bytes,
+                    [
+                        (op.dst_key, op.src_offset, op.dst_offset, op.rows, op.row_bytes, op.dst_stride, op.itemsize)
+                        for op in s.unpack_rects
+                    ],
+                )
+                for s in g.steps
+            ],
+        )
+        for g in replica_collective_groups
+    ]
     fp = fingerprint(
         {
             "slot_bytes": slot_bytes,
             "enable_host_ipc_relay": enable_host_ipc_relay,
+            "enable_replica_collective": enable_replica_collective,
+            "collective_bucket_bytes": eff_coll_bucket if enable_replica_collective else 0,
+            "replica_collective_plan": coll_plan_fp_summary,
             "num_waves": num_waves,
-            "actors": [(ep.rank, ep.host_key, ep.local_rank) for ep in sorted(actor_endpoints, key=lambda e: e.rank)],
+            "actors": [
+                (ep.rank, ep.host_key, ep.local_rank, ep.boot_id, ep.gpu_uuid)
+                for ep in sorted(actor_endpoints, key=lambda e: e.rank)
+            ],
             "rollouts": [
-                (ep.rank, ep.host_key, ep.local_rank, ep.replica_id, ep.pp_rank, ep.tp_rank)
+                (ep.rank, ep.host_key, ep.local_rank, ep.boot_id, ep.gpu_uuid, ep.replica_id, ep.pp_rank, ep.tp_rank)
                 for ep in sorted(rollout_endpoints, key=lambda e: e.rank)
             ],
             "direct": sorted(direct_logical),
@@ -1405,6 +1684,7 @@ def plan_global_writes(
         num_waves=num_waves,
         direct_replica_bytes=direct_replica_bytes,
         total_replica_bytes=total_replica_bytes,
+        replica_collective_groups=replica_collective_groups,
     )
 
 
@@ -1770,11 +2050,14 @@ def build_slot_schedule(
     all_logical_params: Sequence[str] | None = None,
     enable_replica_allgather: bool = False,
     enable_host_ipc_relay: bool = True,
+    enable_replica_collective: bool = False,
+    collective_bucket_bytes: int | None = None,
     rejected_logical_params: Sequence[str] | frozenset[str] = (),
     min_lane_bytes: int | None = None,
     replica_total_bytes: int | None = None,
     source_is_live_gpu: bool = False,
     wave_strategy: str | None = None,
+    atomic_source_groups: Mapping[str, frozenset[str] | Sequence[str]] | None = None,
 ) -> SlotSchedule:
     """Build a verified, bounded-slot static transfer schedule in-process.
 
@@ -1791,11 +2074,14 @@ def build_slot_schedule(
         all_logical_params=all_logical_params,
         enable_replica_allgather=enable_replica_allgather,
         enable_host_ipc_relay=enable_host_ipc_relay,
+        enable_replica_collective=enable_replica_collective,
+        collective_bucket_bytes=collective_bucket_bytes,
         rejected_logical_params=rejected_logical_params,
         min_lane_bytes=min_lane_bytes,
         replica_total_bytes=replica_total_bytes,
         source_is_live_gpu=source_is_live_gpu,
         wave_strategy=wave_strategy,
+        atomic_source_groups=atomic_source_groups,
     )
     slots_by_src: dict[int, tuple[TransferSlot, ...]] = {}
     slots_by_dst_lists: dict[int, list[TransferSlot]] = {
@@ -1840,4 +2126,5 @@ def build_slot_schedule(
         num_waves=global_plan.num_waves,
         direct_replica_bytes=global_plan.direct_replica_bytes,
         total_replica_bytes=global_plan.total_replica_bytes,
+        replica_collective_groups=global_plan.replica_collective_groups,
     )
