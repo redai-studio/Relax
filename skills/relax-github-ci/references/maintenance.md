@@ -6,7 +6,7 @@
 | --- | --- |
 | `.github/ci/config.json` | Workflow and job mappings for rerun and cancel commands |
 | `.github/actions/ci-commands/` | Comment commands using workflow `GITHUB_TOKEN` |
-| `.github/workflows/classify-pr.yml` | Classify PR authors and update contributor labels |
+| `.github/workflows/pr-welcome.yml` | Resolve PRs, publish runner pool decisions and label new PRs |
 | `.github/workflows/select-runners.yml` | Choose the runner pool for unit and integration tests |
 | `.github/actions/pr-welcome/` | Welcome publisher, live merge requirements and bilingual Markdown template |
 | `.github/workflows/review-signal.yml` | Unprivileged review event relay; consumers subscribe to `Review Signal` via `workflow_run` |
@@ -30,7 +30,9 @@ The comment shows the contribution guide first, CI commands second and merge req
 1. In repository **Settings → Actions → Runners**, add the permanent `external` label to the six runners on H20 M01 and to 910C R01–R02. Verify that both hardware pools have online runners with this label after replacing or re-registering runners. The workflows need no runner administration credentials.
 2. Set the repository Actions variable `CI_CONTRIBUTORS` to JSON such as `{"members":["alice"],"partners":{"Ascend":["bob"],"AMD":[]},"agents":["example-bot"]}`. Login matching ignores case. Members and agents receive no contributor label. Partners receive their configured label. All three groups can use every compatible runner. Other PR authors receive `External Contributor`. An unset variable leaves routing disabled. Only include public GitHub logins and partner names, as the variable can appear in workflow logs.
 
-**Classify PR contributor** reads the variable on `pull_request_target` using default-branch code so fork tests do not depend on access to upstream variables. It publishes the author's pool as a commit status scoped to the PR number and head SHA. After changing the roster, rerun classification for the current head before rerunning the whole test workflow.
+**Welcome Contributors** reads the variable from trusted default-branch code on `pull_request_target`. Its `resolve` job uses `GITHUB_TOKEN` to publish the author's runner pool as a commit status for the PR number and head SHA on `opened`, `reopened` and `synchronize`. It adds a contributor label only on the first run of `opened`. Later events and reruns leave labels untouched. Review and CI completion events only refresh the welcome comment.
+
+After changing the roster, rerun **Welcome Contributors** for the current head's opening, reopening or push event before rerunning the whole test workflow. Update any existing PR labels manually.
 
 Each unit or integration test workflow selects its runner pool once in **Select runners** using Beijing time (UTC+8). From 08:00 until 23:00, the selector waits up to about a minute for the status. External PRs and PRs with a missing decision require the additional `external` runner label. From 23:00 until 08:00, the selector skips the status lookup and opens all compatible runners to every PR. Pushes and manual dispatches always use all compatible runners.
 

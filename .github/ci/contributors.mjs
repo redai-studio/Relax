@@ -52,30 +52,22 @@ export async function classifyPullRequest({ github, context, roster }) {
     description: label === external ? 'external' : 'all',
   })
 
-  if (!config) return
-  const managed = new Set([external, ...Object.keys(config.partners)])
-  const issue = { ...context.repo, issue_number: pr.number }
-  const current = await github.paginate(github.rest.issues.listLabelsOnIssue, issue)
-  if (label && !current.some((item) => item.name === label)) {
-    const labels = await github.paginate(github.rest.issues.listLabelsForRepo, {
-      ...context.repo,
-      per_page: 100,
-    })
-    if (!labels.some((item) => item.name === label)) {
-      try {
-        await github.rest.issues.createLabel({ ...context.repo, name: label })
-      } catch (error) {
-        // Two PRs can introduce the same label concurrently.
-        if (!error.response?.data?.errors?.some((item) => item.code === 'already_exists'))
-          throw error
-      }
+  // Only label the initial opening. Preserve manual changes on later events and reruns.
+  if (!label || context.payload.action !== 'opened' || process.env.GITHUB_RUN_ATTEMPT !== '1')
+    return
+  const labels = await github.paginate(github.rest.issues.listLabelsForRepo, {
+    ...context.repo,
+    per_page: 100,
+  })
+  if (!labels.some((item) => item.name === label)) {
+    try {
+      await github.rest.issues.createLabel({ ...context.repo, name: label })
+    } catch (error) {
+      // Two PRs can introduce the same label concurrently.
+      if (!error.response?.data?.errors?.some((item) => item.code === 'already_exists')) throw error
     }
-    await github.rest.issues.addLabels({ ...issue, labels: [label] })
   }
-  for (const { name } of current) {
-    if (managed.has(name) && name !== label)
-      await github.rest.issues.removeLabel({ ...issue, name })
-  }
+  await github.rest.issues.addLabels({ ...context.repo, issue_number: pr.number, labels: [label] })
 }
 
 export async function useAllRunners({ github, context, core }) {
