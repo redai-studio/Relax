@@ -229,7 +229,7 @@ select = [
     # Refurb
     "FURB105",
     "FURB116",
-    # "FURB122",
+    "FURB122",
     "FURB129",
     "FURB132",
     # "FURB136",
