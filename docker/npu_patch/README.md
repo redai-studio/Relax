@@ -13,6 +13,8 @@ Target versions and commit pins are the `ARG *_COMMIT` values in `Dockerfile.npu
 | `sgl-kernel-npu.patch`             | sgl-kernel-npu `2415c348`                 | Forward graph arguments, handle paused TorchMemorySaver allocations, isolate the standard operator vendor for training and build DeepEP for Ascend910_9392.                                                                                             |
 | `hyper-multicore-ready-init.patch` | hyper-multicore `1065f23`                 | ready-state initialization race fix                                                                                                                                                                                                                     |
 
+The Megatron patch supports `nvidia-resiliency-ext` 0.4.1 builds without `__version__`. Remove the NVRx fallback once all supported builds expose that attribute.
+
 The NPU image installs `megatron-energon==7.2.2` and `multi-storage-client==0.25.0` with MindSpeed-Bridge. These releases support `psutil==6.0.0` and `filelock==3.32.7` without changes to package metadata.
 
 The image applies one patch to [SGLang at 9b4f4d02](https://github.com/fishAndShrimp/sglang/tree/9b4f4d02a0b67e3ae2752395c1e9f55ee4f3f8c8) before selecting the NPU project file and one patch to [sgl-kernel-npu at 2415c348](https://github.com/sgl-project/sgl-kernel-npu/tree/2415c348f5b1dbbd603acc07a42e19c150e2175b) before initializing its submodules.
