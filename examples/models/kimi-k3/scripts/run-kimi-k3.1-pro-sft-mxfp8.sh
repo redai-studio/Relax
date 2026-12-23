@@ -88,10 +88,6 @@ SFT_ARGS=(
     --sft-prefetch-buffer-size "${SFT_PREFETCH_BUFFER_SIZE:-512}"
     --sft-tq-timeout-minutes 60
 )
-SFT_DP_BALANCE_STRATEGY="${SFT_DP_BALANCE_STRATEGY-lpt}"
-if [ -n "${SFT_DP_BALANCE_STRATEGY}" ]; then
-    SFT_ARGS+=(--sft-dp-balance-strategy "${SFT_DP_BALANCE_STRATEGY}")
-fi
 
 if [ "${RAW_TEXT}" != 1 ]; then
     if [ -z "${MULTIMODAL_KEYS:-}" ]; then
@@ -202,7 +198,6 @@ values = {
     "RELAX_KIMI_K31_DSA_FUSED_INDEXER": "0",
     "RELAX_KIMI_K31_DSA_QUERY_CHUNK_SIZE": "8192",
     "RELAX_KIMI_K3_EXPERT_SPLIT": "1",
-    "RELAX_PIN_HOST_MEMORY": "0",
     "TORCH_NCCL_AVOID_RECORD_STREAMS": "1",
     "RELAX_SFT_SELECTIVE_LOGITS": "1",
     "NVTE_FWD_LAYERNORM_SM_MARGIN": "16",

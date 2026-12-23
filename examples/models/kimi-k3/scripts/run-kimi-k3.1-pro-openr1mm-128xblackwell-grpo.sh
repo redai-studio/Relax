@@ -4,7 +4,7 @@
 #
 # Full-parameter Kimi-K3.1-Pro GRPO on 128 or 256 x 280G Blackwell GPUs, actor/rollout colocated.
 # Training default: TP2/PP4 (23+24+24+22)/CP4/ETP1 with auto EP (32 on 128 GPUs, 64 on 256 GPUs),
-# keeping TP*CP=8 intra-node NVLink, chunked GPU-AdamW optimizer offload, and TileLang DSA reuse.
+# keeping TP*CP=8 intra-node NVLink, CPU optimizer offload (chunked opt-in), and TileLang DSA reuse.
 # Rollout: 16-GPU SGLang v1.0.0 engines (8 on 128 GPUs, 16 on 256 GPUs) with attention TP8/DP2 and MoE EP16.
 # Requires the current SGLang MXFP4 reload patch on EVERY node.
 # Source env.sh, then submit through scripts/entrypoint/ray-job.sh.
@@ -90,11 +90,15 @@ ROLLOUT_ARGS=(
     --n-samples-per-prompt "${N_SAMPLES_PER_PROMPT:-8}"
     --global-batch-size "${GLOBAL_BATCH_SIZE:-512}"
     --rollout-max-response-len "${MAX_RESPONSE_LEN:-8192}"
-    --rollout-max-prompt-len "${MAX_PROMPT_LEN:-2048}"
     --rollout-temperature 1.0
     --image-max-token-num "${IMAGE_MAX_TOKEN_NUM:-1024}"
     --rollout-health-check-timeout 120
 )
+if [ -n "${MAX_PROMPT_LEN+x}" ]; then
+    ROLLOUT_ARGS+=(--rollout-max-prompt-len "${MAX_PROMPT_LEN}")
+elif [ -z "${ROLLOUT_MAX_CONTEXT_LEN:-}" ]; then
+    ROLLOUT_ARGS+=(--rollout-max-prompt-len 2048)
+fi
 
 CONTEXT_ARGS=()
 if [ -n "${ROLLOUT_MAX_CONTEXT_LEN:-}" ]; then
@@ -102,7 +106,8 @@ if [ -n "${ROLLOUT_MAX_CONTEXT_LEN:-}" ]; then
     CONTEXT_ARGS+=(--seq-length "${SEQ_LENGTH:-${ROLLOUT_MAX_CONTEXT_LEN}}")
 fi
 
-OPTIMIZER_OFFLOAD_MODE="${OPTIMIZER_OFFLOAD_MODE:-chunked}"
+# Keep CPU offload default for colocated --selective-offload safety; chunked offload is opt-in.
+OPTIMIZER_OFFLOAD_MODE="${OPTIMIZER_OFFLOAD_MODE:-cpu}"
 if [ "${OPTIMIZER_OFFLOAD_MODE}" = "chunked" ]; then
     OFFLOAD_ARGS=(
         --chunked-optimizer-state-offload
@@ -131,6 +136,8 @@ else
     exit 1
 fi
 
+# Clear inherited allocator settings before constructing TRAIN_ENV_VARS and RUNTIME_ENV_JSON.
+unset PYTORCH_ALLOC_CONF PYTORCH_CUDA_ALLOC_CONF
 DSA_KERNEL_BACKEND="${DSA_KERNEL_BACKEND:-tilelang}"
 export TRAIN_ENV_VARS
 TRAIN_ENV_VARS=$(DSA_KERNEL_BACKEND="${DSA_KERNEL_BACKEND}" python3 - <<'PYENV'
@@ -150,14 +157,13 @@ values = {
     "RELAX_KIMI_K31_DSA_SELECTION_REUSE": "1" if use_tilelang else "0",
     "RELAX_KIMI_K31_DSA_FUSED_INDEXER": "1" if use_tilelang else "0",
     "RELAX_KIMI_K31_DSA_QUERY_CHUNK_SIZE": "8192",
-    "RELAX_PIN_HOST_MEMORY": "0",
     "RELAX_LOGPROB_FAST_PATH": "1",
-    "RELAX_INLINE_OLD_LOG_PROBS": "1",
     "TORCH_NCCL_AVOID_RECORD_STREAMS": "1",
     "NVTE_FWD_LAYERNORM_SM_MARGIN": "16",
     "NVTE_BWD_LAYERNORM_SM_MARGIN": "16",
 }
-values = {key: os.environ.get(key, default) for key, default in values.items()}
+no_inherit = {"PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF"}
+values = {key: (default if key in no_inherit else os.environ.get(key, default)) for key, default in values.items()}
 values.update(json.loads(os.environ.get("TRAIN_ENV_VARS") or "{}"))
 print(json.dumps(values))
 PYENV
@@ -191,12 +197,14 @@ PERF_ARGS=(
     "${OFFLOAD_ARGS[@]}"
     # Colocated sleep() clears HBM between steps; level 0 avoids per-microbatch cache flushes.
     --empty-unused-memory-level "${EMPTY_UNUSED_MEMORY_LEVEL:-0}"
-    --disable-weights-backuper
     --keep-train-process-groups
     --dsa-kernel-backend "${DSA_KERNEL_BACKEND}"
     "${CONTEXT_ARGS[@]}"
     --train-env-vars "${TRAIN_ENV_VARS}"
 )
+if [ "${USE_KL_LOSS:-0}" != "1" ]; then
+    PERF_ARGS+=(--disable-weights-backuper)
+fi
 
 GRPO_ARGS=(
     --advantage-estimator grpo

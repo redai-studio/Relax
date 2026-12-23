@@ -345,10 +345,10 @@ def test_glm53_sglang_launch_adapter_and_kpool_cap(tmp_path: Path, monkeypatch: 
     if parent is not None:
         monkeypatch.setattr(parent, "dsa", dsa, raising=False)
     limit_indexer_workspace()
-    assert getattr(dsa, "_KPOOL_SCORE_CHUNK_BYTES") == 128 * 1024**2
+    assert dsa._KPOOL_SCORE_CHUNK_BYTES == 128 * 1024**2
     monkeypatch.setattr(dsa, "_KPOOL_SCORE_CHUNK_BYTES", 16 * 1024**2, raising=False)
     limit_indexer_workspace()
-    assert getattr(dsa, "_KPOOL_SCORE_CHUNK_BYTES") == 16 * 1024**2
+    assert dsa._KPOOL_SCORE_CHUNK_BYTES == 16 * 1024**2
 
 
 def test_glm53_vision_checkpointing_preserves_gradients() -> None:

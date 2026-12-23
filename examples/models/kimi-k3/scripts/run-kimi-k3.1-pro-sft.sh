@@ -92,10 +92,6 @@ SFT_ARGS=(
     --sft-prefetch-buffer-size "${SFT_PREFETCH_BUFFER_SIZE:-512}"
     --sft-tq-timeout-minutes 60
 )
-SFT_DP_BALANCE_STRATEGY="${SFT_DP_BALANCE_STRATEGY-lpt}"
-if [ -n "${SFT_DP_BALANCE_STRATEGY}" ]; then
-    SFT_ARGS+=(--sft-dp-balance-strategy "${SFT_DP_BALANCE_STRATEGY}")
-fi
 
 if [ "${RAW_TEXT}" != 1 ]; then
     if [ -z "${MULTIMODAL_KEYS:-}" ]; then
@@ -155,8 +151,21 @@ fi
 
 # Optimizer offload: full SFT defaults to chunked GPU-AdamW offload with bit-exact
 # FP32 param remainders to keep peak VRAM below the allocator retry cliff while leaving
-# ~1 TiB host RAM free; LoRA keeps CPU offload.
-OPTIMIZER_OFFLOAD_MODE="${OPTIMIZER_OFFLOAD_MODE:-$([ "${KIMI_LORA:-0}" = 1 ] && echo cpu || echo chunked)}"
+# ~1 TiB host RAM free; LoRA and RELAX_SKIP_NONFINITE_GRAD=1 runs fall back to CPU offload.
+SKIP_NONFINITE_ENABLED=$(python3 - <<'PYSKIP'
+import json, os
+env_map = json.loads(os.environ.get("TRAIN_ENV_VARS") or "{}")
+val = str(env_map.get("RELAX_SKIP_NONFINITE_GRAD", os.environ.get("RELAX_SKIP_NONFINITE_GRAD", "0"))).strip().lower()
+print("1" if val in ("1", "true", "yes", "on") else "0")
+PYSKIP
+)
+if [ -z "${OPTIMIZER_OFFLOAD_MODE:-}" ]; then
+    if [ "${KIMI_LORA:-0}" = 1 ] || [ "${SKIP_NONFINITE_ENABLED}" = 1 ]; then
+        OPTIMIZER_OFFLOAD_MODE="cpu"
+    else
+        OPTIMIZER_OFFLOAD_MODE="chunked"
+    fi
+fi
 if [ "${OPTIMIZER_OFFLOAD_MODE}" = "chunked" ]; then
     OFFLOAD_ARGS=(
         --chunked-optimizer-state-offload
@@ -269,13 +278,14 @@ values = {
     "FLA_TILELANG": "0", "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
     "RELAX_KIMI_K31_EXPANDED_DSA_BACKEND": "core", "MEGATRON_SYNC_SAVE_BOUNDED_STAGING": "1",
     "MEGATRON_SYNC_SAVE_STAGE_BYTES": "1073741824",
-    "RELAX_PIN_HOST_MEMORY": "0", "TORCHINDUCTOR_COMPILE_THREADS": "1",
+    "TORCHINDUCTOR_COMPILE_THREADS": "1",
     "TORCH_NCCL_AVOID_RECORD_STREAMS": "1",
     "NVTE_FWD_LAYERNORM_SM_MARGIN": "16", "NVTE_BWD_LAYERNORM_SM_MARGIN": "16",
     "RELAX_SFT_SELECTIVE_LOGITS": "1",
     "RELAX_KIMI_K3_FUSED_SITU": "1", "RELAX_KIMI_K3_FUSED_ATTN_RES": "1",
     "RELAX_KIMI_K31_DSA_SELECTION_REUSE": "1" if use_tilelang else "0",
-    "RELAX_KIMI_K31_DSA_FUSED_INDEXER": "1" if use_tilelang else "0",
+    # Fused indexer is validated on Blackwell (SM10) only; keep opt-in on this generic entrypoint.
+    "RELAX_KIMI_K31_DSA_FUSED_INDEXER": "0",
     "RELAX_KIMI_K31_DSA_QUERY_CHUNK_SIZE": "8192", "RELAX_KIMI_K3_EXPERT_SPLIT": "1",
 }
 if os.environ.get("RAW_TEXT") == "1":
