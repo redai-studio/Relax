@@ -49,14 +49,16 @@ def _triton_available() -> bool:
     return True
 
 
-def _dkv_tile_geometry(group_size: int) -> tuple[int, int, bool]:
+def _dkv_tile_geometry(group_size: int, target_bm: int = 0) -> tuple[int, int, bool]:
     """Choose ``(bq_entries, bm_rows, exact_group)`` for
     ``_dkv_backward_kernel``.
 
-    Targeting ``BM=32`` (with 4 warps) keeps the Hopper/Ampere register file
-    spill-free (``<=254`` regs, ``~68 KB`` smem) while still issuing full
-    32-row MMA tiles across GQA groups.
+    Defaults to ``BM=32`` (4 warps) for general portability; setting
+    ``target_bm=64`` (paired with ``dkv_warps=4`` on Hopper SM90) doubles the
+    MMA M-dimension while remaining register-spill-free.
     """
+    if target_bm == 64 and group_size <= 64 and 64 % group_size == 0:
+        return 64 // group_size, 64, True
     if group_size <= 32 and 32 % group_size == 0:
         return 32 // group_size, 32, True
     if group_size <= 64 and 64 % group_size == 0:
@@ -225,9 +227,13 @@ def _load_triton_kernels():
         BK: tl.constexpr,
         SCALE: tl.constexpr,
         BF16_PRODUCTS: tl.constexpr,
+        K_STRIDE_T: tl.constexpr = 0,
+        V_STRIDE_T: tl.constexpr = 0,
     ):
         t = tl.program_id(0).to(tl.int64)
         kh = tl.program_id(1).to(tl.int64)
+        k_stride_t = HK * D if K_STRIDE_T == 0 else K_STRIDE_T
+        v_stride_t = HK * D if V_STRIDE_T == 0 else V_STRIDE_T
         h = tl.arange(0, BH)
         d = tl.arange(0, D)
         b = tl.arange(0, BK)
@@ -237,7 +243,7 @@ def _load_triton_kernels():
         do = tl.load(DO + qptr, h[:, None] < G, other=0)
         out = tl.load(O + qptr, h[:, None] < G, other=0)
         lse = tl.load(L + t * HQ + kh * G + h, h < G, other=-float("inf"))
-        delta = tl.sum(do.to(tl.float32) * out, 1)
+        delta = tl.sum(do.to(tl.float32) * out.to(tl.float32), 1)
         tl.store(DELTA + t * HQ + kh * G + h, delta, h < G)
 
         dq = tl.zeros((BH, D), tl.float32)
@@ -246,9 +252,9 @@ def _load_triton_kernels():
             offset = start * BK + b
             ids = tl.load(I + t * S + offset, offset < S, other=-1).to(tl.int64)
             valid = ids >= 0
-            ptr = (tl.maximum(ids, 0)[:, None] * HK + kh) * D + d[None, :]
-            k = tl.load(K + ptr, valid[:, None], other=0)
-            v = tl.load(V + ptr, valid[:, None], other=0)
+            safe_ids = tl.maximum(ids, 0)[:, None]
+            k = tl.load(K + safe_ids * k_stride_t + kh * D + d[None, :], valid[:, None], other=0)
+            v = tl.load(V + safe_ids * v_stride_t + kh * D + d[None, :], valid[:, None], other=0)
             scores = tl.dot(q, tl.trans(k)) * SCALE
             p = tl.exp(scores - safe_lse[:, None])
             p = tl.where(valid[None, :] & (h[:, None] < G) & (lse[:, None] != -float("inf")), p, 0.0)
@@ -285,10 +291,17 @@ def _load_triton_kernels():
         EXACT_G: tl.constexpr,
         SCALE: tl.constexpr,
         BF16_PRODUCTS: tl.constexpr,
+        K_STRIDE_T: tl.constexpr = 0,
+        V_STRIDE_T: tl.constexpr = 0,
     ):
-        tile_id = tl.program_id(0).to(tl.int64)
+        # Schedule all splits of hot early sink tiles (tile_id=0,1,...) at t=0
+        # instead of letting split_id>0 straggle in the final wave.
+        linear = tl.program_id(0).to(tl.int64)
+        tile_id = linear // NUM_SPLITS
+        split_id = linear % NUM_SPLITS
         kh = tl.program_id(1).to(tl.int64)
-        split_id = tl.program_id(2).to(tl.int64)
+        k_stride_t = HK * D if K_STRIDE_T == 0 else K_STRIDE_T
+        v_stride_t = HK * D if V_STRIDE_T == 0 else V_STRIDE_T
 
         t_start = tl.load(TILE_OFFSETS + tile_id)
         t_end = tl.load(TILE_OFFSETS + tile_id + 1)
@@ -315,9 +328,11 @@ def _load_triton_kernels():
         kv_valid = kv_idx < T_KV
         d = tl.arange(0, D)
 
+        k_ptr = kv_idx[:, None] * k_stride_t + kh * D + d[None, :]
+        v_ptr = kv_idx[:, None] * v_stride_t + kh * D + d[None, :]
         kv_ptr = (kv_idx[:, None] * HK + kh) * D + d[None, :]
-        k_tile = tl.load(K + kv_ptr, mask=kv_valid[:, None], other=0)
-        v_tile = tl.load(V + kv_ptr, mask=kv_valid[:, None], other=0)
+        k_tile = tl.load(K + k_ptr, mask=kv_valid[:, None], other=0)
+        v_tile = tl.load(V + v_ptr, mask=kv_valid[:, None], other=0)
 
         dk_acc = tl.zeros((32, D), dtype=tl.float32)
         dv_acc = tl.zeros((32, D), dtype=tl.float32)
@@ -343,8 +358,8 @@ def _load_triton_kernels():
 
             active = row_valid[:, None] & kv_valid[None, :] & (((mask_u32[:, None] >> kv_bits[None, :]) & 1) != 0)
             q_ptr = (q_id[:, None] * HQ + q_head[:, None]) * D + d[None, :]
-            q_blk = tl.load(Q + q_ptr, mask=row_valid[:, None], other=0)
-            do_blk = tl.load(DO + q_ptr, mask=row_valid[:, None], other=0)
+            q_blk = tl.load(Q + q_ptr, mask=row_valid[:, None], other=0, eviction_policy="evict_first")
+            do_blk = tl.load(DO + q_ptr, mask=row_valid[:, None], other=0, eviction_policy="evict_first")
             lse_blk = tl.load(L + q_id * HQ + q_head, mask=row_valid, other=-float("inf"))
             delta_blk = tl.load(DELTA + q_id * HQ + q_head, mask=row_valid, other=0.0)
 
@@ -414,7 +429,7 @@ def build_token_kv_tile_csr(indices: torch.Tensor, num_kv_tokens: int) -> TokenK
     )
 
     tile_offsets = torch.empty(n_tiles + 1, dtype=torch.int64, device=device)
-    tile_offsets[0] = 0
+    tile_offsets[:1].zero_()
     torch.cumsum(tile_counts.to(torch.int64), dim=0, out=tile_offsets[1:])
 
     write_ptrs = tile_offsets[:-1].clone()
@@ -574,6 +589,10 @@ def csr_grouped_backward(
     dq_num_stages: int = 1,
     split_threshold: int = 1024,
     num_splits: int = 8,
+    dkv_bm: int = 0,
+    dkv_warps: int = 0,
+    precomputed_dq_delta: tuple[torch.Tensor, torch.Tensor] | None = None,
+    precomputed_csr: TokenKVTileCSR | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run atomic-free KV-tile CSR backward returning FP32 ``(dq, dk, dv)``."""
     global _CSR_BWD_LOGGED
@@ -616,43 +635,55 @@ def csr_grouped_backward(
     g = hq // hk
     bh = max(16, triton.next_power_of_2(g))
 
-    dq = torch.empty_like(q, dtype=torch.float32)
-    delta = torch.empty((t_q, hq), dtype=torch.float32, device=q.device)
+    if k.stride(1) != d or k.stride(2) != 1:
+        k = k.contiguous()
+    if v.stride(1) != d or v.stride(2) != 1:
+        v = v.contiguous()
+    k_stride_t = int(k.stride(0))
+    v_stride_t = int(v.stride(0))
+
     grad_c = grad.contiguous()
 
-    dq_kernel[(t_q, hk)](
-        q,
-        k,
-        v,
-        indices,
-        out,
-        lse,
-        grad_c,
-        dq,
-        delta,
-        HQ=hq,
-        HK=hk,
-        D=d,
-        S=s,
-        G=g,
-        BH=bh,
-        BK=dq_block_k,
-        SCALE=scale,
-        BF16_PRODUCTS=bf16_products,
-        num_warps=dq_num_warps,
-        num_stages=dq_num_stages,
-    )
+    if precomputed_dq_delta is not None:
+        dq, delta = precomputed_dq_delta
+    else:
+        dq = torch.empty(q.shape, dtype=torch.float32, device=q.device)
+        delta = torch.empty((t_q, hq), dtype=torch.float32, device=q.device)
+        dq_kernel[(t_q, hk)](
+            q,
+            k,
+            v,
+            indices,
+            out,
+            lse,
+            grad_c,
+            dq,
+            delta,
+            HQ=hq,
+            HK=hk,
+            D=d,
+            S=s,
+            G=g,
+            BH=bh,
+            BK=dq_block_k,
+            SCALE=scale,
+            BF16_PRODUCTS=bf16_products,
+            K_STRIDE_T=k_stride_t,
+            V_STRIDE_T=v_stride_t,
+            num_warps=dq_num_warps,
+            num_stages=dq_num_stages,
+        )
 
-    csr = build_token_kv_tile_csr(indices, t_kv)
-    dk = torch.zeros_like(k, dtype=torch.float32)
-    dv = torch.zeros_like(v, dtype=torch.float32)
+    csr = precomputed_csr if precomputed_csr is not None else build_token_kv_tile_csr(indices, t_kv)
+    dk = torch.zeros(k.shape, dtype=torch.float32, device=k.device)
+    dv = torch.zeros(v.shape, dtype=torch.float32, device=v.device)
 
-    bq, bm, exact_g = _dkv_tile_geometry(g)
+    bq, bm, exact_g = _dkv_tile_geometry(g, target_bm=dkv_bm)
     effective_splits = max(1, int(num_splits))
     effective_threshold = max(1, int(split_threshold))
-    dkv_warps = 8 if bm >= 64 else 4
+    effective_dkv_warps = int(dkv_warps) if int(dkv_warps) in (4, 8) else (8 if bm >= 64 else 4)
 
-    dkv_kernel[(csr.n_tiles, hk, effective_splits)](
+    dkv_kernel[(csr.n_tiles * effective_splits, hk)](
         q,
         k,
         v,
@@ -676,7 +707,9 @@ def csr_grouped_backward(
         EXACT_G=exact_g,
         SCALE=scale,
         BF16_PRODUCTS=bf16_products,
-        num_warps=dkv_warps,
+        K_STRIDE_T=k_stride_t,
+        V_STRIDE_T=v_stride_t,
+        num_warps=effective_dkv_warps,
         num_stages=2 if bf16_products else 1,
     )
     return dq, dk, dv
