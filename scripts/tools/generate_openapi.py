@@ -229,7 +229,7 @@ def main() -> None:
     for module_path, name, title, description in SERVICES:
         # Import the module – this triggers class definition & route registration
         mod = importlib.import_module(module_path)
-        app: FastAPI = getattr(mod, "app")
+        app: FastAPI = mod.app
 
         # Inject metadata (the source code typically uses bare FastAPI())
         app.title = title

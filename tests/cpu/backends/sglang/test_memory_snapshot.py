@@ -436,7 +436,7 @@ def test_route_carries_admin_optional_auth_level(monkeypatch):
     auth = _install_fake_auth(monkeypatch, decorator=True)
     assert memory_snapshot.install_dump_memory_snapshot_route() is True
     endpoint = add_api_route.call_args.args[1]
-    assert getattr(endpoint, "_auth_level") is auth.AuthLevel.ADMIN_OPTIONAL
+    assert endpoint._auth_level is auth.AuthLevel.ADMIN_OPTIONAL
 
 
 def test_route_registers_admin_optional_on_v1_auth_registry(monkeypatch):
