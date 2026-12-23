@@ -64,8 +64,7 @@ def gdn_hf_to_mca(config, weights):
 
 
 def gdn_mca_to_hf(config, weight):
-    """
-    Args:
+    """Args:
         args: 包含 hf_checkpoint 路径的参数
         weight: hf_to_mca 输出的拼接张量，shape=(qk_dim*2 + v_dim + v_dim + num_v_heads*2, hidden_size)
 

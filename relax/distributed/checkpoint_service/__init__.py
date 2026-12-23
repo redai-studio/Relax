@@ -1,7 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""
-Distributed Checkpoint Service (DCS) - A high-performance checkpoint engine.
+"""Distributed Checkpoint Service (DCS) - A high-performance checkpoint engine.
 
 This package provides a distributed checkpoint engine with:
 - Control plane / Data plane separation

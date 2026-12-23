@@ -1,7 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""
-Metrics Collector - Observability for DCS.
+"""Metrics Collector - Observability for DCS.
 
 Provides:
 - Performance metrics (latency, throughput)

@@ -105,8 +105,7 @@ class DeepeyesEnv(BaseInteractionEnv):
             return False
 
     def _maybe_resize_bbox(self, bbox_2d: list[float]) -> Optional[list[float]]:
-        """
-        # Clamp, validate, and resize the bounding box if needed.
+        """# Clamp, validate, and resize the bounding box if needed.
         #
         # This function ensures the bounding box stays within image bounds and meets minimum size requirements.
         # If the box is too small, it will be expanded from the center while staying within image boundaries.

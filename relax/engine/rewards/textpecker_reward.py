@@ -214,8 +214,7 @@ Output in the following JSON format:
 
 
 def tokenize_text(text: str) -> List[str]:
-    """
-    分词函数 - 为图像模型输出设计
+    """分词函数 - 为图像模型输出设计
 
     策略：保留所有非空白字符，不丢弃任何信息（包括可能的乱码）
     这样可以：

@@ -1,7 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""
-Topology Manager - Manages the distributed topology for DCS.
+"""Topology Manager - Manages the distributed topology for DCS.
 
 Responsibilities:
 - Maintain role-to-rank mappings
