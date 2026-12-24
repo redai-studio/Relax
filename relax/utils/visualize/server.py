@@ -27,7 +27,7 @@ from collections import OrderedDict
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Optional
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query
@@ -123,7 +123,7 @@ class LRUDataCache:
         gc.collect()
         logger.info("Cache cleared and garbage collected")
 
-    def get_stats(self) -> Dict[str, Any]:
+    def get_stats(self) -> dict[str, Any]:
         with self._lock:
             return {
                 "entries": len(self._cache),
@@ -135,7 +135,7 @@ class LRUDataCache:
             }
 
 
-def _discover_subdirs(data_path: Path) -> Dict[str, Path]:
+def _discover_subdirs(data_path: Path) -> dict[str, Path]:
     """Discover JSONL buckets under ``data_path``.
 
     Returns a mapping ``{name: directory}``. If ``train/`` and/or ``eval/``
@@ -198,9 +198,9 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"Subdir not found: {subdir}")
         return buckets[subdir]
 
-    def _get_steps(subdir: str) -> List[Dict[str, Any]]:
+    def _get_steps(subdir: str) -> list[dict[str, Any]]:
         directory = _resolve_subdir(subdir)
-        steps: List[Dict[str, Any]] = []
+        steps: list[dict[str, Any]] = []
         pattern = re.compile(r"^(\d+)\.jsonl$")
         for f in sorted(directory.iterdir()):
             if f.is_file() and f.suffix == ".jsonl":
@@ -216,7 +216,7 @@ def create_app(
         steps.sort(key=lambda x: x["step"])
         return steps
 
-    def _load_jsonl_file(subdir: str, filename: str) -> Dict[str, Any]:
+    def _load_jsonl_file(subdir: str, filename: str) -> dict[str, Any]:
         directory = _resolve_subdir(subdir)
         file_path = directory / filename
         if not file_path.exists():

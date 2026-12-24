@@ -995,6 +995,28 @@ def test_bridge_sets_layerwise_muon_fp8_param_before_construction(monkeypatch, t
         assert build(pre_process=True, post_process=True) is provider.model
 
 
+def test_bridge_sets_distributed_optimizer_mok_mxfp8_fp8_param(monkeypatch):
+    provider = _FakeProvider()
+    provider.fp8_param = False
+    module, provider = _load_model_provider(monkeypatch, provider=provider)
+    args = _bridge_args(
+        moe_megakernel_backend="mok",
+        tensor_model_parallel_size=1,
+        bf16=True,
+        fp8="e4m3",
+        fp8_recipe="mxfp8",
+        fp8_param_gather=True,
+        overlap_param_gather=False,
+        optimizer="adam",
+        use_distributed_optimizer=True,
+        use_layer_wise_distributed_optimizer=False,
+        reuse_grad_buf_for_mxfp8_param_ag=True,
+    )
+    build = module.get_model_provider_func(args)
+    assert provider.finalized and provider.fp8_param
+    assert build(pre_process=True, post_process=True) is provider.model
+
+
 @pytest.mark.parametrize("distributed", [False, True], ids=["ddp", "mfsdp"])
 def test_bridge_provider_preserves_native_offload_policy(monkeypatch, distributed):
     policy = {
