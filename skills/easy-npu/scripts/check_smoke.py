@@ -76,9 +76,10 @@ def check_rewards(root: Path, step: int, response_limit: int | None, fully_async
 def check_step(log: Path, step: int, task: str) -> dict:
     batch = 32 if task == "grpo" else 8
     record = None
+    step_pattern = re.compile(rf"(?:^|\s|=>\s*)step {step}:\s")
     with log.open(encoding="utf-8", errors="replace") as lines:
         for line in lines:
-            if f"=> step {step}: " in line and "'train/grad_norm'" in line:
+            if step_pattern.search(line) and "'train/grad_norm'" in line:
                 record = line
     if not record:
         raise ValueError(f"no actor metrics for step {step}")
@@ -113,6 +114,7 @@ def check_sft_resume(log: Path) -> None:
     """Verify the one-step to two-step extension on the 64-example SFT smoke
     dataset."""
     loaded = restored = advanced = False
+    step0_pattern = re.compile(r"(?:^|\s|=>\s*)step 0:\s")
     with log.open(encoding="utf-8", errors="replace") as lines:
         for line in lines:
             if "successfully loaded checkpoint" in line and re.search(r"at iteration\s+0\b", line):
@@ -121,7 +123,7 @@ def check_sft_resume(log: Path) -> None:
                 restored = True
             if "Saved SFT data boundary next_step=2 epoch=0 position=16" in line:
                 advanced = True
-            if "=> step 0:" in line and "'train/grad_norm'" in line:
+            if step0_pattern.search(line) and "'train/grad_norm'" in line:
                 raise ValueError("the resume log includes a repeated first step")
     if not (loaded and restored and advanced):
         raise ValueError("missing checkpoint restore or SFT data positions 8 → 16")

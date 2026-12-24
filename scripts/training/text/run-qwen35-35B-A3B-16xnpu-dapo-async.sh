@@ -210,8 +210,20 @@ TRAIN_ARGS=(
    "${MISC_ARGS[@]}"
 )
 
+RECIPE_ENV_DEFAULTS=(
+   HCCL_HOST_SOCKET_PORT_RANGE=63000-63150
+   HCCL_NPU_SOCKET_PORT_RANGE=64000-64150
+   TMS_HOOK_MODE=preload
+   ASCEND_COREDUMP_SIGNAL=none
+   HYDRA_FULL_ERROR=1
+   MINDSPEED_BRIDGE_GDN_BACKEND=ascendc
+   MINDSPEED_BRIDGE_GDN_USE_TORCH_CONV=1
+   GDN_ATTN_BACKEND_TRITON=0
+)
+source "$RELAX/scripts/entrypoint/runtime-env-npu.sh"
 if [[ ${DRY_RUN:-0} == 1 ]]; then
-   python3 -c 'import json,sys; print(json.dumps({"argv": sys.argv[1:]}))' python3 -m relax.entrypoints.train "${TRAIN_ARGS[@]}"
+   RUNTIME_ENV_JSON=$(merge_910c_recipe_runtime_env 1 "${RECIPE_ENV_DEFAULTS[@]}")
+   emit_910c_dry_run_json "$RUNTIME_ENV_JSON" python3 -m relax.entrypoints.train "${TRAIN_ARGS[@]}"
    exit 0
 fi
 
@@ -232,25 +244,15 @@ if [[ -e $SAVE_DIR/$EXP_NAME ]]; then
    }
 fi
 { set +x; } 2>/dev/null
-source "$RELAX/scripts/entrypoint/runtime-env-npu.sh"
 if [[ -z ${RELAX_ENTRYPOINT_MODE:-} ]]; then
    setup_910c_env
 fi
-export HCCL_HOST_SOCKET_PORT_RANGE="${HCCL_HOST_SOCKET_PORT_RANGE:-63000-63150}"
-export HCCL_NPU_SOCKET_PORT_RANGE="${HCCL_NPU_SOCKET_PORT_RANGE:-64000-64150}"
-export TMS_HOOK_MODE="${TMS_HOOK_MODE:-preload}"
-export ASCEND_COREDUMP_SIGNAL="${ASCEND_COREDUMP_SIGNAL:-none}"
-export HYDRA_FULL_ERROR=1
-export MINDSPEED_BRIDGE_GDN_BACKEND="${MINDSPEED_BRIDGE_GDN_BACKEND:-ascendc}"
-export MINDSPEED_BRIDGE_GDN_USE_TORCH_CONV="${MINDSPEED_BRIDGE_GDN_USE_TORCH_CONV:-1}"
-export GDN_ATTN_BACKEND_TRITON="${GDN_ATTN_BACKEND_TRITON:-0}"
 fla_vendor=/usr/local/python3.12.15/lib/python3.12/site-packages/fla_npu/opp/vendors/fla_npu_transformer
 if [[ -d $fla_vendor ]]; then
    export ASCEND_CUSTOM_OPP_PATH="$fla_vendor${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
 fi
-# Ray owns the allocation. Do not replace the scheduler's visible device list with fixed IDs.
-base_runtime=${RUNTIME_ENV_JSON:-'{}'}
-RUNTIME_ENV_JSON=$(build_910c_runtime_env HYDRA_FULL_ERROR GDN_ATTN_BACKEND_TRITON CLEARML_OFFLINE_MODE <<< "$base_runtime")
+# Ray owns the allocation. Preserve explicit RUNTIME_ENV_JSON overrides over recipe defaults.
+RUNTIME_ENV_JSON=$(merge_910c_recipe_runtime_env 0 "${RECIPE_ENV_DEFAULTS[@]}")
 source "$RELAX/scripts/entrypoint/ray-status.sh"
 dashboard="${RAY_DASHBOARD_ADDRESS:-http://127.0.0.1:8265}"
 ray job list --address="$dashboard" >/dev/null

@@ -64,7 +64,7 @@
 
 ### Qwen3.5-35B-A3B 在 910C 上的 BF16 推理缓存
 
-2026-12-22 用 [16 逻辑 NPU DAPO 共卡脚本](../../../scripts/training/text/run-qwen35-35B-A3B-16xnpu-dapo-colocate.sh)和 Relax `998ecfcd` 测试。镜像标签为 `relax-qwen38-megatron-dqa-dev-hdk26_1_3-12211700`，Megatron 使用带 FP32 保留和优化器分片修复的独立副本，见[镜像预检](runtime-checks.md)。单机 8 张物理卡，每个逻辑设备 64 GiB。训练 TP4、PP2、CP1、EP8，动态组批 10240，优化器 CPU 卸载。推理使用两个 8 卡引擎、静态内存比例 0.6、BF16 SSM 缓存，训练侧 GDN 的 `A_log` 保留 FP32。
+2026-12-22 用 [16 逻辑 NPU DAPO 共卡脚本](../../../scripts/training/text/run-qwen35-35B-A3B-16xnpu-dapo-colocate.sh)和 Relax `998ecfcd` 在匹配本仓 `docker/Dockerfile.npu` 与 `megatron.patch`（含 FP32 保留和优化器分片修复）的 910C Megatron 镜像中测试，见[镜像预检](runtime-checks.md)。单机 8 张物理卡，每个逻辑设备 64 GiB。训练 TP4、PP2、CP1、EP8，动态组批 10240，优化器 CPU 卸载。推理使用两个 8 卡引擎、静态内存比例 0.6、BF16 SSM 缓存，训练侧 GDN 的 `A_log` 保留 FP32。
 
 用 `npu-smi info` 每 30 秒采样。初始最重设备已用 3180 MiB。训练前 AIME 评测开始解码时，两个引擎分别有 119 和 121 条在途请求，单设备最高观测值为 51843 MiB（50.6 GiB）。该次采样剩余 13.4 GiB，尚未扣除预留。这是评测初期的观测值，不能用于推断完整训练峰值或 8 逻辑卡配置的余量。
 

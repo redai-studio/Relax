@@ -10,7 +10,7 @@
 
 - 必须传 `--train-backend fsdp_turbo`、`--turbo-config` 和 `--colocate`。不支持全异步、hybrid、LoRA、reference KL。遇到冲突保留用户要求并说明原因，不能为通过检查删除训练能力。
 - SFT 使用 `--loss-type sft` 和 causal_lm。保留 sft 控制服务和 actor，不创建 rollout 引擎，不启用 SFT predict。即使是纯 SFT 也保留 `--colocate`。
-- RL 的后端校验仅接受满足限制的共卡 GRPO。核实本地 policy 引擎、无 critic、无熵正则、无 OPD、引擎 PP/DP 为 1、训练端 data/tensor/Ulysses 并行度为 1、每轮 prompt 数 × 每 prompt 采样数 = GBS 等条件。还要确认模型级 NPU 推理、权重同步和奖励链路。不能把 SFT 的 Ulysses 配置照搬给 RL。
+- RL 的后端校验仅接受满足限制的共卡 GRPO。核实本地 policy 引擎、无 critic、无熵正则（`--entropy-coef 0`）、无 OPD、引擎 PP/DP 为 1、训练端 data/tensor 并行度为 1、每轮 prompt 数 × 每 prompt 采样数 = GBS 等条件。unpacked GRPO 要求 `ulysses_parallel_size=1`；开启 `relax_performance.use_packing: true` 的 packed GRPO（如 `configs/turbo_config/qwen3_8_flash_next_rl.yaml`）允许 `ulysses_parallel_size > 1`。还要确认模型级 NPU 推理、权重同步和奖励链路。不能把 SFT 的 Ulysses 配置直接照搬给 unpacked RL。
 
 ## 2. 生成可一起使用的脚本与配置
 

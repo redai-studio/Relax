@@ -179,3 +179,314 @@ def test_async_backfill_requires_complete_groups_and_valid_reward_variation(tmp_
     path.write_text("".join(json.dumps(item) + "\n" for item in rows))
     with pytest.raises(ValueError, match="groups of 4"):
         check_rewards(tmp_path, 1, 128, True)
+
+
+def test_reject_gpu_only_flags_multinode_sglang_pp_and_runtime_env(tmp_path):
+    argv = dry_run(tmp_path, RL.format(8), False)
+    assert "DeepEP" in check(argv + ["--moe-flex-dispatcher-backend", "deepep"], 8).stderr
+    assert "duplicate --moe-token-dispatcher-type" in check(argv + ["--moe-token-dispatcher-type", "flex"], 8).stderr
+    flex_only = [arg if arg != "alltoall" else "flex" for arg in argv]
+    assert "flex" in check(flex_only, 8).stderr
+    assert "Shard P2P" in check(argv + ["--use-shard-p2p-weight-sync"], 8).stderr
+    bad_sglang = [arg if arg != "ascend" else "fa3" for arg in argv]
+    assert "ascend" in check(bad_sglang, 8).stderr
+    assert "cluster layout" in check(argv + ["--nnodes", "4", "--num-gpus-per-node", "16"], 8).stderr
+    assert "SGLang PP" in check(argv + ["--sglang-pp-size", "3"], 8).stderr
+    assert "SGLang PP" in check(argv + ["--sglang-pipeline-parallel-size", "3"], 8).stderr
+
+    # Async must include advantages producer.
+    async_argv = dry_run(tmp_path, ASYNC, False)
+    no_adv = list(async_argv)
+    no_adv[no_adv.index("--resource") + 1] = '{"actor": [1, 8], "rollout": [1, 8]}'
+    assert "advantages" in check(no_adv, 16).stderr
+
+    # Explicit RUNTIME_ENV_JSON overrides must survive merge, and secrets must be redacted in dry run.
+    env = {
+        "PATH": os.environ["PATH"],
+        "MODEL_DIR": str(tmp_path / "models"),
+        "SAVE_DIR": str(tmp_path / "checkpoints"),
+        "DATA_DIR": str(tmp_path / "input data"),
+        "DRY_RUN": "1",
+        "RUNTIME_ENV_JSON": json.dumps(
+            {
+                "env_vars": {
+                    "HCCL_HOST_SOCKET_PORT_RANGE": "62000-62100",
+                    "SGLANG_ADMIN_API_KEY": "secret-token",
+                }
+            }
+        ),
+    }
+    res = subprocess.run(
+        ["bash", ROOT / "scripts/training" / ASYNC],
+        env=env,
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    payload = json.loads(res.stdout)
+    assert payload["runtime_env"]["env_vars"]["HCCL_HOST_SOCKET_PORT_RANGE"] == "62000-62100"
+    assert payload["runtime_env"]["env_vars"]["SGLANG_ADMIN_API_KEY"] == "***"
+    rt_ok = subprocess.run(
+        [sys.executable, TOOLS / "check_argv.py", "16", "--expect-backend", "megatron"],
+        input=res.stdout,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert rt_ok.returncode == 0, rt_ok.stderr
+    leaked = json.dumps({"argv": argv, "runtime_env": {"env_vars": {"SGLANG_ADMIN_API_KEY": "raw-secret"}}})
+    rt_bad = subprocess.run(
+        [sys.executable, TOOLS / "check_argv.py", "8", "--expect-backend", "megatron"],
+        input=leaked,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert rt_bad.returncode != 0 and "redacted" in rt_bad.stderr
+
+
+def test_turbo_packed_rl_and_backend_validation_parity(tmp_path):
+    # Packed GRPO YAML with Ulysses=4 (e.g. qwen3_8_flash_next_rl.yaml) is valid; unpacked is rejected.
+    packed_rl = [
+        "--train-backend",
+        "fsdp_turbo",
+        "--colocate",
+        "--resource",
+        '{"actor": [1, 256], "rollout": [1, 256]}',
+        "--rollout-num-gpus-per-engine",
+        "16",
+        "--sglang-device",
+        "npu",
+        "--sglang-attention-backend",
+        "ascend",
+        "--rollout-batch-size",
+        "16",
+        "--n-samples-per-prompt",
+        "8",
+        "--global-batch-size",
+        "128",
+        "--turbo-config",
+        str(ROOT / "configs/turbo_config/qwen3_8_flash_next_rl.yaml"),
+    ]
+    ok = check(packed_rl, 256, "fsdp_turbo")
+    assert ok.returncode == 0, ok.stderr
+    assert "data group size: 64" in ok.stdout
+    # Shared backend validate_fsdp_turbo_args catches --entropy-coef != 0.
+    assert "entropy-coef" in check(packed_rl + ["--entropy-coef", "0.01"], 256, "fsdp_turbo").stderr
+
+    # Unpacked RL with Ulysses=4 is rejected.
+    unpacked_cfg = json.dumps({"distributed": {"fully_shard_parallel_size": 16, "ulysses_parallel_size": 4}})
+    unpacked_rl = [
+        "--train-backend",
+        "fsdp_turbo",
+        "--colocate",
+        "--resource",
+        '{"actor": [1, 16], "rollout": [1, 16]}',
+        "--rollout-num-gpus-per-engine",
+        "8",
+        "--sglang-device",
+        "npu",
+        "--sglang-attention-backend",
+        "ascend",
+        "--rollout-batch-size",
+        "2",
+        "--n-samples-per-prompt",
+        "8",
+        "--global-batch-size",
+        "16",
+        "--turbo-config",
+        unpacked_cfg,
+    ]
+    assert "unpacked RL" in check(unpacked_rl, 16, "fsdp_turbo").stderr
+
+    turbo_yaml = tmp_path / "missing-optim.yaml"
+    turbo_yaml.write_text("distributed:\n  fully_shard_parallel_size: 8\n", encoding="utf-8")
+    turbo_argv = [
+        "--train-backend",
+        "fsdp_turbo",
+        "--colocate",
+        "--loss-type",
+        "sft",
+        "--resource",
+        '{"actor": [1, 8], "sft": [1, 0]}',
+        "--max-tokens-per-gpu",
+        "4096",
+        "--global-batch-size",
+        "8",
+        "--turbo-config",
+        str(turbo_yaml),
+    ]
+    assert "optimizer section" in check(turbo_argv, 8, "fsdp_turbo").stderr
+
+
+def test_megatron_sft_static_default_actor_derivation_and_hbm_edge_cases(tmp_path):
+    # Static SFT with thd (without --use-dynamic-batch-size) must be rejected; valid static BSHD passes.
+    sft = dry_run(tmp_path, SFT, False)
+    sft_no_dyn = [arg for arg in sft if arg != "--use-dynamic-batch-size"]
+    assert "use-dynamic-batch-size" in check(sft_no_dyn, 8).stderr
+    sft_bshd = [arg if arg != "thd" else "bshd" for arg in sft_no_dyn] + [
+        "--micro-batch-size",
+        "1",
+        "--sft-oversize-strategy",
+        "skip",
+    ]
+    assert check(sft_bshd, 8).returncode == 0
+
+    # Default 1x8 actor derivation with actor=12 on 8-per-node nodes mismatches world size.
+    bad_derive = [
+        "--train-backend",
+        "megatron",
+        "--resource",
+        '{"actor": [1, 12], "rollout": [1, 4]}',
+        "--num-gpus-per-node",
+        "8",
+        "--tensor-model-parallel-size",
+        "2",
+        "--pipeline-model-parallel-size",
+        "3",
+        "--context-parallel-size",
+        "2",
+        "--rollout-num-gpus-per-engine",
+        "4",
+        "--sglang-device",
+        "npu",
+        "--sglang-attention-backend",
+        "ascend",
+    ]
+    assert "default Megatron actor layout" in check(bad_derive, 16).stderr
+
+    # --moe-layer-freq expression '[0]*1+[1]*46' counts all 46 MoE layers and catches 2-die OOM.
+    glm_base = [
+        "--train-backend",
+        "megatron",
+        "--loss-type",
+        "sft",
+        "--resource",
+        '{"sft": [1, 0], "actor": [1, 2]}',
+        "--actor-num-nodes",
+        "1",
+        "--actor-num-gpus-per-node",
+        "2",
+        "--num-layers",
+        "47",
+        "--hidden-size",
+        "2048",
+        "--ffn-hidden-size",
+        "6144",
+        "--moe-ffn-hidden-size",
+        "1536",
+        "--num-experts",
+        "64",
+        "--moe-layer-freq",
+        "[0]*1+[1]*46",
+        "--swiglu",
+        "--num-attention-heads",
+        "32",
+        "--tensor-model-parallel-size",
+        "2",
+        "--expert-model-parallel-size",
+        "2",
+        "--expert-tensor-parallel-size",
+        "1",
+        "--use-dynamic-batch-size",
+        "--max-tokens-per-gpu",
+        "4096",
+        "--accumulate-allreduce-grads-in-fp32",
+        "--optimizer-cpu-offload",
+    ]
+    assert "exceeds usable" in check(glm_base, 2).stderr
+
+    # Parameter freezing avoids false full-gradient OOM on weights-only lower bound.
+    frozen = glm_base + ["--freeze-params-name-list", "experts"]
+    frozen_res = check(frozen, 2)
+    assert frozen_res.returncode == 0, frozen_res.stderr
+    assert "weights_only=" in frozen_res.stdout
+
+    # Non-uniform PP split (93 layers across PP=4 with first stage 21) and Adam default dist_opt.
+    non_uniform = [
+        "--train-backend",
+        "megatron",
+        "--loss-type",
+        "sft",
+        "--resource",
+        '{"sft": [1, 0], "actor": [1, 8]}',
+        "--num-layers",
+        "93",
+        "--decoder-first-pipeline-num-layers",
+        "21",
+        "--hidden-size",
+        "4096",
+        "--ffn-hidden-size",
+        "12288",
+        "--swiglu",
+        "--num-attention-heads",
+        "32",
+        "--tensor-model-parallel-size",
+        "2",
+        "--pipeline-model-parallel-size",
+        "4",
+        "--use-dynamic-batch-size",
+        "--max-tokens-per-gpu",
+        "4096",
+        "--accumulate-allreduce-grads-in-fp32",
+        "--optimizer-cpu-offload",
+    ]
+    nu_res = check(non_uniform, 8)
+    assert nu_res.returncode == 0, nu_res.stderr
+
+    # Adam defaults to DistributedOptimizer=True even without explicit --use-distributed-optimizer.
+    qwen8b = [
+        "--train-backend",
+        "megatron",
+        "--loss-type",
+        "sft",
+        "--resource",
+        '{"sft": [1, 0], "actor": [1, 8]}',
+        "--num-layers",
+        "36",
+        "--hidden-size",
+        "4096",
+        "--ffn-hidden-size",
+        "12288",
+        "--swiglu",
+        "--vocab-size",
+        "151936",
+        "--untie-embeddings-and-output-weights",
+        "--num-attention-heads",
+        "32",
+        "--num-query-groups",
+        "8",
+        "--kv-channels",
+        "128",
+        "--tensor-model-parallel-size",
+        "2",
+        "--use-dynamic-batch-size",
+        "--max-tokens-per-gpu",
+        "4096",
+        "--accumulate-allreduce-grads-in-fp32",
+    ]
+    q8_res = check(qwen8b, 8)
+    assert q8_res.returncode == 0, q8_res.stderr
+    assert "dist_opt=on" in q8_res.stdout
+
+
+def test_check_smoke_accepts_current_actor_log_prefix(tmp_path):
+    mod = runpy.run_path(str(TOOLS / "check_smoke.py"))
+    log = tmp_path / "train.log"
+    log.write_text(
+        "INFO model.py:2588 step 0: {'train/loss': 1.2, 'train/grad_norm': 0.5, 'train/global_batch_size': 8}\n",
+        encoding="utf-8",
+    )
+    metrics = mod["check_step"](log, 0, "sft")
+    assert metrics["grad_norm"] == 0.5
+    resume_log = tmp_path / "resume.log"
+    resume_log.write_text(
+        "successfully loaded checkpoint at iteration 0\n"
+        "Restored SFT data boundary step=1 epoch=0 position=8\n"
+        "INFO model.py:2588 step 1: {'train/loss': 1.1, 'train/grad_norm': 0.4, 'train/global_batch_size': 8}\n"
+        "Saved SFT data boundary next_step=2 epoch=0 position=16\n",
+        encoding="utf-8",
+    )
+    mod["check_sft_resume"](resume_log)

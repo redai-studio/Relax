@@ -1,33 +1,42 @@
 ---
 name: easy-npu
-description: 根据 GPU 启动脚本、训练命令或粗略配置检索 Relax 昇腾 NPU 模板。同模型命中则复用生成训练脚本，交付前自动执行离线 dry run，修正问题后复验。未命中则提示提需并停止。用于 GPU 转 NPU、Ascend/910C 适配、从模型和卡数新建 SFT 或 RL 任务，支持 Megatron 同后端迁移和指定 FSDP Turbo（fsdp_turbo）的跨后端迁移，覆盖显存预算、并行规划、Ray 入口、SGLang 和目标镜像兼容性检查。
+description: 将 Relax GPU 启动脚本、训练命令或粗略配置迁移为昇腾 NPU（910C 等）训练脚本。优先命中同模型 NPU 模板；无同模型模板时，只要仓库有该模型配置或用户提供 GPU 脚本，即结合 NPU 显存指南与开关对照按目标卡型 HBM 预估并行与卸载、规范改好开关，同样强制通过离线 dry run 后交付候选脚本与用户自验证提示清单。仅在缺少模型定义、后端能力硬冲突或显存下界超限时停止并提示提需。数据格式默认支持。
 ---
 
 # easy-npu · 生成 Relax NPU 训练脚本
 
-确认同模型和目标后端可用后，交付独立的 Bash 脚本、所需后端配置、启动命令和验证记录。先读 [通用训练脚本约定](../create-training-script/SKILL.md)，沿用其位置、命名、日志、保存恢复与阻塞提交规范。硬件入口以当前分支的 NPU 实现为准。保留原 GPU 文件，禁止依赖生成时的本地绝对路径或本 Skill 才能运行训练。
+本 Skill 聚焦**脚本转换与离线 dry run**：确认迁移路径可行后，交付通过离线 dry run 的独立 Bash 脚本、所需后端配置、启动命令、参数变更说明和用户自验证提示清单。默认源任务数据格式已兼容 Relax，不额外做数据转换或数据审计；实机显存、目标镜像兼容、首步训练、精度对齐与性能调优不作为默认交付阻塞项，由用户按提示自验证，遇到问题再针对性调整。先读 [通用训练脚本约定](../create-training-script/SKILL.md)，沿用其位置、命名、日志、保存恢复与阻塞提交规范。硬件入口以当前分支的 NPU 实现为准。保留原 GPU 文件，禁止依赖生成时的本地绝对路径或本 Skill 才能运行训练。
 
-## 1. 先匹配模型，再决定是否生成
+## 1. 判断迁移路径（命中模板 vs 显存预估迁移）
 
-从用户描述、GPU 脚本引用的模型配置或 checkpoint 的 config.json 确定模型全名。型号不明确时只问缺失的型号信息，例如 Qwen3.5 是 9B 还是 35B-A3B。此时无需收集卡数、路径或训练参数。
+从用户描述、GPU 脚本引用的模型配置或 checkpoint 的 `config.json` 确定模型全名。型号不明确时只问缺失的型号信息，例如 Qwen3.5 是 9B 还是 35B-A3B。
 
-在当前分支检索 `scripts/training/` 和 `examples/`，同时查文件名和脚本内容。搜索正文时使用设备入口和完整参数，单搜 `npu` 会误中 `input`。核对实际模型配置、权重名称和 NPU 入口。允许已确认的别名（如 qwen35-9B 与 Qwen3.5-9B），要求代际、规模和变体一致。同系列、同架构、仅有 GPU 脚本或仅有模型配置均不算命中。下表仅为示例，新增模型有模板即可命中。
+先在当前分支检索 `scripts/training/` 和 `examples/` 中的同模型 NPU 模板（搜索正文用设备入口和完整参数，单搜 `npu` 会误中 `input`），再检查 `scripts/models/`、GPU 脚本或用户提供的模型结构配置：
 
 ```bash
 rg --files scripts/training examples | rg -i '(npu|ascend|910[bc]).*[.]sh$'
 rg -il -g '*.sh' 'local-npu|ray-job-npu|runtime-env-npu|ASCEND_RT_VISIBLE_DEVICES|sglang-device[ =]+npu' scripts/training examples
+rg --files scripts/models configs/turbo_config
 ```
 
-- **命中同模型**：进入第 2 步，记录模型与模板路径，确认目标后端。
-- **未命中同模型**：立即输出下方提需提示并结束。禁止借用其他模型生成脚本、草稿或启动命令，不自动提交工单。只填用户已提供的信息，未知项省略。
+按以下三档决策，不再“无同模型 NPU 模板即一刀切停止”：
 
-> 当前 Relax 分支未找到「{模型全名}」的 NPU 后训练模板，已停止生成。请向 Relax 团队提需，建议附上原 GPU 脚本或训练参数。
+- **路径 A · 命中同模型 NPU 模板（优先）**：复用同模型 NPU 模板，参考 [NPU 显存指南](references/npu-memory-guide.md) 与 [NPU 开关对照](references/npu-switches.md) 按第 2～6 步调整参数并通过离线 dry run。
+- **路径 B · 无同模型 NPU 模板，但有仓内模型配置（`scripts/models/<model>.sh`）或用户提供 GPU 脚本**：**允许直接迁移为候选脚本**。按 [NPU 显存指南](references/npu-memory-guide.md) 结合目标卡型单 die 显存（910C 默认 `64 GiB/die`）估算常驻权重、梯度与推理静态池下界并规划 TP/PP/EP/CP 与 CPU 卸载，按 [NPU 开关对照](references/npu-switches.md) 逐项替换 910C 入口、环境变量和训练/推理开关，**同样强制通过第 6 步离线 dry run**（含 `check_argv.py` 的单 die HBM 估算与禁用开关拦截）。交付时醒目标注「无同模型 NPU 模板 · 基于卡型显存预估与 910C 开关基线生成」，并提示用户上机核对镜像算子支持与首步显存。
+- **路径 C · 触发硬阻塞时才停止并输出提需文案**（不编造参数、不交付必 OOM 或后端不支持的脚本）：
+  1. 仓库既无该模型配置（`scripts/models/` / `configs/turbo_config/`），用户也未提供 GPU 脚本或架构参数；
+  2. 目标后端存在明确架构不支持的能力冲突（如指定 `fsdp_turbo` 但任务要求 `--fully-async`、`--hybrid`、LoRA 或 reference KL）；
+  3. 按目标卡型单 die HBM 预估，给定 die 数连模型常驻权重+梯度下界都装不下（即使开启全重计算与 `--optimizer-cpu-offload`），且无法通过调整并行或扩容解决。
+
+触发路径 C 停止时输出下方提需模板（未知项省略）：
+
+> 当前无法直接生成「{模型全名}」的 NPU 迁移脚本，阻塞原因：{缺少模型配置 / 后端能力不支持 / 单 die 显存下界超限}。建议向 Relax 团队提需并附上原 GPU 脚本或训练参数。
 >
 > 提需标题：新增 {模型全名} 的 NPU 后训练支持
 >
 > 训练需求：{任务、训练模式、后端、关键特性}
 >
-> 目标资源：{NPU 型号、节点数、每节点逻辑 NPU 数}
+> 目标资源：{NPU 型号、单 die 显存、节点数、每节点逻辑 NPU 数}
 
 ## 2. 确定目标后端，再复用模板
 
@@ -62,7 +71,7 @@ rg -il -g '*.sh' 'local-npu|ray-job-npu|runtime-env-npu|ASCEND_RT_VISIBLE_DEVICE
 1. 画出每个服务的 [1, 总逻辑卡数]。共卡 actor 和 rollout 只算一次，全异步独立相加，另算 reference、actor_fwd 等独占角色。SFT 核对 sft 控制服务和 actor，不添加 rollout。检查每节点放置、每个 engine 能否落位以及所有角色独立配置。
 2. Megatron 常规布局下 DP = actor 卡数 / (TP × PP × CP)，MoE 另验 actor 卡数可整除 ETP × EP × PP，专家数可整除 EP。不要重复乘 EP。核对层切分、注意力头、GQA、序列并行和 CP 长度约束。FSDP Turbo 按目标配置的 mesh 和输入数据组验算。
 3. 固定 microbatch 时核对 GBS / (DP × microbatch) 为正整数；动态 batch 按 token 上限和实际调度检查。RL 另验 prompt 数、每 prompt 样本数、每轮更新次数与过滤策略。
-4. 全异步时核对每个训练更新的传输次数。每批至少要能传输一组完整提示。检查是否需要 reference 和 actor_fwd，缺少生产者会使训练一直等待。按源脚本保留 partial rollout 及其超采样策略。
+4. 全异步时核对每个训练更新的传输次数。每批至少要能传输一组完整提示。纯全异步 RL 必须在 `--resource` 中包含 `advantages` 生产者（通常为 `"advantages": [1, 0]`），缺失会导致 Actor 首步一直等待；另按需检查 `reference` 和 `actor_fwd`。按源脚本保留 partial rollout 及其超采样策略。
 5. 例如 4 卡全异步可按上述 CI 模板为 actor、rollout、reference、actor_fwd 各分 1 卡，advantages 为 0。不能沿用 4 卡共卡脚本的 actor TP=4。不要根据卡数比例自动缩放学习率。
 
 ## 4. 核算每个逻辑 NPU 的显存
@@ -107,19 +116,19 @@ fi
 )
 ```
 
-[离线校验器](scripts/check_argv.py) 检查训练入口、目标后端、资源分配、并行、组批和 token 预算约束。Turbo 还会读取 YAML 或内联 JSON，核对分片和输入数据组。核对最终 argv 与用户目标，尤其是任务、长度、有效 batch、精度、重复参数、数组展开和恢复路径。混合共享等未覆盖的布局按源码手工核算。若脚本自行拼接 Ray runtime env，额外离线检查未提供和显式提供 `RUNTIME_ENV_JSON` 两种情况，确认 JSON 可解析、已有配置保留且密钥不进入日志。
+[离线校验器](scripts/check_argv.py) 检查训练入口、目标后端、资源分配、多机 `--nnodes × --num-gpus-per-node` 与默认 actor 布局推导、并行与头数/层数（含首尾非均匀 PP 切分）/专家数整除、SGLang 单 engine 与 PP 整除、全异步 `advantages`/`reference`/`actor_fwd` 生产者、SFT 静态/动态组批与 token 预算约束、按目标卡型单 die HBM（默认 910C `--device-hbm-gib 64`）估算 Megatron 常驻显存下界（兼容 Adam 默认分布式优化器与参数冻结/LoRA），以及 910C 禁用项（自动拦截残留 DeepEP/`flex` dispatcher、重复 `--moe-token-dispatcher-type`、CUDA Shard P2P 开关、非 `ascend` 的 `--sglang-attention-backend`）。Turbo 直接复用后端 `validate_fsdp_turbo_args` 并读取 YAML 或内联 JSON，核对分片（含 packed GRPO 的 Ulysses 并行）、输入数据组及 YAML 中的 `optimizer` 配置；若干跑 JSON 同时包含 `runtime_env`，自动校验其结构与敏感 key 脱敏。路径 A（有模板）与路径 B（无模板显存预估）**必须执行完全相同的离线 dry run**。核对最终 argv 与用户目标，尤其是任务、长度、有效 batch、精度、重复参数、数组展开和恢复路径。混合共享等未覆盖的布局按源码手工核算。若脚本自行拼接 Ray runtime env，额外离线检查未提供和显式提供 `RUNTIME_ENV_JSON` 两种情况，确认 JSON 可解析、显式覆盖优先保留且密钥不进入日志。
 
 - 仅当语法、脚本展开、校验器均成功且关键参数符合目标时，标注 **dry run 通过**。列出模型、训练后端、卡数(die数)、复现命令、修正项和未验证项。占位路径不证明文件可用，token 预算检查不证明显存足够。
 - 检查失败时，根据首个错误自动修正生成的脚本或配置，从 `bash -n` 开始重新执行整套检查。不能只修改校验输入、放宽检查、改变目标资源或训练语义。无法安全执行、缺少必要依赖、必须改变用户约束或同一错误没有新的修复依据时，停止并说明阻塞、失败步骤和最小修复条件。未通过的文件只标为草稿，不给出直接提交命令。
 
-## 7. 按条件追加验证并交付
+## 7. 交付与用户自验证提示（按需追加实跑）
 
-精度对齐和性能调优独立开展，不作为脚本交付条件。分别报告离线检查、镜像预检和真机短测的状态，未执行的环节标为未验证。
+默认交付以**离线 dry run 通过**为完成标准。精度对齐、性能调优、镜像实测与真机短测不作为默认交付条件；仅在用户明确要求上机排查或短测时，再按 [镜像预检与实跑排查](references/runtime-checks.md)（`check_runtime.py`、`make_smoke_data.py`、`check_smoke.py`）执行。
 
-用户要求常驻测试时，先检查已有分配、Ray 设备数和运行中的作业，复用空闲的测试节点。将 Ray 主进程与单次训练分开管理，每次记录独立的日志、退出码和检查点。单次训练结束后保留节点，遵守平台回收规则。分别报告平台状态和实际训练进度，不能将容器运行中视为训练成功。
-
-有目标镜像时，按[镜像预检与实跑排查](references/runtime-checks.md)使用[运行时检查器](scripts/check_runtime.py)验证实际解析器和适用的精度要求。记录镜像、代码版本和实际导入路径。若模板命中但镜像不兼容，列出缺失接口与修复条件，不能误报模型不支持。用户要求实跑时再在授权环境用独立保存目录短跑，分别核对设备、模型加载、RL 采样与权重同步、首个有效训练步、保存和恢复。
-
-需要在现有 910C Ray 节点上短测 Qwen3.5-35B-A3B 时，按[短测与恢复](references/runtime-checks.md#短测与恢复)使用[算术数据生成器](scripts/make_smoke_data.py)和显式开关 `NPU_SMOKE_TEST=1`。先确认测试的输出与正式训练路径隔离。阻塞提交成功后，用[结果检查器](scripts/check_smoke.py)核对本组短测的采样、训练指标和分片。短测只验证选定的训练链路，不能替代正式长度的显存测量、完整评测或收敛验证。
-
-交付时写明源设备与后端 → 目标设备与后端。逐项对照源参数与目标生效配置，列出变化、假设与待确认项。通过离线检查后，给出脚本路径、环境变量、启动位置、完整命令、恢复方式及验证进度。标清已经通过的环节与未验证项，尤其是峰值 HBM 和完整训练。若仅在临时依赖副本上验证通过，说明副本的差异和复现条件，避免声称原镜像可直接运行。
+交付时必须写明：
+1. **迁移对照与启动方式**：标注迁移路径（同模型模板 / 无模板显存预估）、源设备与后端 → 目标设备与后端、关键参数与开关变更表、假设与待确认项、脚本路径、环境变量、启动命令及续训方式；标明离线 dry run 通过及单 die 显存下界估算结果。
+2. **用户自验证提示清单**（供用户上机后自行核对，遇问题再针对性回溯调整）：
+   - **镜像与补丁核对**：按目标镜像确认 SGLang（`--sglang-cuda-graph-bs-decode`、`--sglang-attn-dp-size`、全异步 `sglang-npu.patch`）、Megatron（`mark_keep_in_fp32`、`megatron.patch` 优化器卸载修复）或 FSDP Turbo 定制算子版本是否匹配；路径 B（无模板）额外核对目标镜像支持该模型架构与算子。
+   - **显存与首步训练**：Dry run 不证明含激活与 KV 缓存后的总显存足够，上机先跑 1–2 步并用 `npu-smi info` 与日志 `Step-Memory-Peak` 核对正式长度下的最重 die 峰值 HBM 与余量。
+   - **RL 专项核对（仅 RL 任务）**：若开启 `--sglang-mamba-ssm-dtype bfloat16`，自检首轮采样输出与训推数值稳定性；若使用外部 HTTP Judge 或 Tool 服务，检查 `setup_910c_env` 中 `unset http_proxy` 是否影响连通；确认首轮采样与权重同步成功。
+   - **路径、续训与多机环境**：确认 `MODEL_DIR` / `DATA_DIR` / `SAVE_DIR` 可访问且 `EXP_NAME` 独立不覆盖原 GPU 实验；多机场景核对网卡（`HCCL_SOCKET_IFNAME`）、端口范围及 Ray Jobs 地址可达。
