@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import math
 from functools import lru_cache
-from typing import Any, Dict, List, Mapping, Tuple
+from typing import Any, Mapping
 
 import torch
 
@@ -43,13 +43,13 @@ QWEN_MAX_IMAGE_SEQ_LEN = 8192
 QWEN_SHIFT_TERMINAL = 0.02
 
 
-def latent_grid(height: int, width: int) -> Tuple[int, int]:
+def latent_grid(height: int, width: int) -> tuple[int, int]:
     """Latent grid ``(latent_h, latent_w) = (2*(H//16), 2*(W//16))`` — always even."""
     return 2 * (height // (VAE_SCALE_FACTOR * 2)), 2 * (width // (VAE_SCALE_FACTOR * 2))
 
 
 @lru_cache(maxsize=64)
-def qwen_image_sigmas(num_inference_steps: int, height: int, width: int) -> Tuple[float, ...]:
+def qwen_image_sigmas(num_inference_steps: int, height: int, width: int) -> tuple[float, ...]:
     """Qwen-Image dynamic FlowMatch sigma schedule, terminal zero included."""
     steps = int(num_inference_steps)
     if steps <= 0:
@@ -99,7 +99,7 @@ class QwenImageAdapter:
     """Adapter for Qwen-Image (T2I)."""
 
     family = "qwen_image"
-    supported_tasks: Tuple[str, ...] = ("t2i",)
+    supported_tasks: tuple[str, ...] = ("t2i",)
 
     # Default LoRA targets (--fsdp-trainable-mode lora): the eight attention
     # projections of ``QwenImageTransformerBlock.attn`` -- image stream
@@ -109,7 +109,7 @@ class QwenImageAdapter:
     # ``attn.to_out.0`` indexes the Linear inside diffusers' ``to_out``
     # ModuleList; bare ``attn.to_out`` would match the ModuleList itself, which
     # PEFT cannot wrap.
-    lora_target_modules: Tuple[str, ...] = (
+    lora_target_modules: tuple[str, ...] = (
         "attn.to_q",
         "attn.to_k",
         "attn.to_v",
@@ -133,7 +133,7 @@ class QwenImageAdapter:
         from diffusers import QwenImageTransformer2DModel
 
         dtype = torch.bfloat16 if getattr(config, "fsdp_param_dtype", "bf16") == "bf16" else torch.float32
-        load_kwargs: Dict[str, Any] = {"subfolder": "transformer", "torch_dtype": dtype}
+        load_kwargs: dict[str, Any] = {"subfolder": "transformer", "torch_dtype": dtype}
         revision = getattr(config, "model_revision", None)
         if revision:
             load_kwargs["revision"] = str(revision)
@@ -142,7 +142,7 @@ class QwenImageAdapter:
 
     # -- rollout request / response ------------------------------------------
 
-    def build_rollout_request(self, sample, sampling: Mapping[str, Any], seed: int) -> Dict[str, Any]:
+    def build_rollout_request(self, sample, sampling: Mapping[str, Any], seed: int) -> dict[str, Any]:
         """Build a SGLang ``RolloutRequest`` dict (see SGLang io_struct).
 
         One request == one candidate. Asking the server for a whole group in one
@@ -175,7 +175,7 @@ class QwenImageAdapter:
                 "policy than it sampled from. Two-forward CFG replay is not implemented; set "
                 "sampling_config.guidance_scale to 1.0."
             )
-        req: Dict[str, Any] = {
+        req: dict[str, Any] = {
             "prompt": sample.prompt,
             "seed": int(seed),
             "height": height,
@@ -239,7 +239,7 @@ class QwenImageAdapter:
 
     # -- trajectory packing ---------------------------------------------------
 
-    def pack_trajectory(self, response: Mapping[str, Any]) -> Dict[str, torch.Tensor]:
+    def pack_trajectory(self, response: Mapping[str, Any]) -> dict[str, torch.Tensor]:
         """Pack one candidate's (engine-mapped) response into sidecar tensors.
 
         Consumes the dict produced by ``SGLangNativeGenerationEngine._map_response``:
@@ -267,7 +267,7 @@ class QwenImageAdapter:
 
         x_t = torch.stack([traj[i] for i in idx], dim=0)  # [S, seq, 64] (packed)
         x_next = torch.stack([traj[i + 1] for i in idx], dim=0)
-        packed: Dict[str, torch.Tensor] = {
+        packed: dict[str, torch.Tensor] = {
             "image_x_t": x_t,
             "image_x_next": x_next,
             "sigmas": sigmas,
@@ -346,7 +346,7 @@ class QwenImageAdapter:
         return out
 
     @staticmethod
-    def _patch_grid(image_grid: torch.Tensor, seq: int) -> Tuple[int, int]:
+    def _patch_grid(image_grid: torch.Tensor, seq: int) -> tuple[int, int]:
         """``(gh, gw)`` of the packed DiT sequence from the stored latent grid.
 
         ``image_grid`` is packed per candidate, so it arrives as ``[B, 2]``
@@ -363,7 +363,7 @@ class QwenImageAdapter:
 
     # -- artifacts + weight map ----------------------------------------------
 
-    def artifact_tracks(self, response: Mapping[str, Any]) -> List[ArtifactTrack]:
+    def artifact_tracks(self, response: Mapping[str, Any]) -> list[ArtifactTrack]:
         out = response.get("output", {})
         return [
             ArtifactTrack(

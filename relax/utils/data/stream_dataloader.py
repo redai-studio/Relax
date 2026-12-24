@@ -240,7 +240,6 @@ def create_stream_dataloader(
         pipeline stage) and the second element is a list with the number of
         microbatches for each step in the rollout.
     """
-
     data_fields = replay_data_manager.register_consumer().fields(data_fields)
 
     # Choose the appropriate fetch function based on fully_async mode
@@ -369,7 +368,6 @@ def split_dict(data_dict: Dict[str, Any], batch_meta, micro_batch_size: int) -> 
     Raises:
         ValueError: If `micro_batch_size` is not positive.
     """
-
     if micro_batch_size <= 0:
         raise ValueError("micro_batch_size must be positive")
 

@@ -8,6 +8,7 @@ import uuid
 from argparse import Namespace
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager, ExitStack, contextmanager
+from enum import Enum
 from itertools import groupby
 from time import monotonic
 from typing import Any
@@ -298,6 +299,7 @@ async def _run_image_processor(
         from relax.utils.data.processing_utils import (
             adapt_processor_kwargs,
             expand_kimi_k25_placeholders,
+            extract_processor_input_ids,
             remap_mm_train_inputs,
         )
 
@@ -311,11 +313,7 @@ async def _run_image_processor(
                 },
             )
             processor_output = state.processor(text=prompt, **adapted)
-            prompt_ids = processor_output["input_ids"][0]
-            # K2.x adapt_processor_kwargs forces return_tensors="pt", so
-            # input_ids is a 1D Tensor; downstream sample.tokens contract is list[int].
-            if isinstance(prompt_ids, torch.Tensor):
-                prompt_ids = prompt_ids.tolist()
+            prompt_ids = extract_processor_input_ids(processor_output)
             train_inputs = {
                 k: (torch.from_numpy(v) if isinstance(v, np.ndarray) else v)
                 for k, v in processor_output.items()
@@ -388,6 +386,16 @@ def _decode_rollout_indexer_topk(meta_info: dict[str, Any], num_rows: int) -> np
     return values.reshape(num_rows, values.size // num_rows)
 
 
+class _RetryableNetworkError(Enum):
+    """Response failures that require aborting the old RID before resampling."""
+
+    READ = httpx.ReadError
+    REMOTE_PROTOCOL = httpx.RemoteProtocolError
+
+
+_RETRYABLE_NETWORK_ERRORS = tuple(error.value for error in _RetryableNetworkError)
+
+
 async def _abort_for_resample(args: Namespace, url: str, rid: str) -> None:
     # Use a separate control connection even when all generation slots are busy.
     async with httpx.AsyncClient(trust_env=False) as client:
@@ -445,10 +453,10 @@ async def _post_generation(
                 headers=headers,
                 fail_fast_no_workers=router_recovery_enabled,
             )
-        except httpx.HTTPStatusError as error:
-            if not evaluation and is_expected_sglang_499(error):
+        except (httpx.HTTPStatusError, *_RETRYABLE_NETWORK_ERRORS) as error:
+            if isinstance(error, httpx.HTTPStatusError) and not evaluation and is_expected_sglang_499(error):
                 raise GenerationAborted from error
-            if is_router_upstream_failure(error):
+            if isinstance(error, _RETRYABLE_NETWORK_ERRORS) or is_router_upstream_failure(error):
                 rid = payload["rid"]
                 if (
                     resamples >= max_resamples
@@ -469,7 +477,8 @@ async def _post_generation(
                 payload = generation_retry_payload(payload, after_no_workers=False)
                 resamples += 1
                 logger.warning(
-                    "SGLang upstream send failed, resampling %d/%d after abort: %s -> %s",
+                    "SGLang generation failed (%s), resampling %d/%d after abort: %s -> %s",
+                    type(error).__name__,
                     resamples,
                     max_resamples,
                     rid,
@@ -534,18 +543,16 @@ async def _generate(
     verify_image_prefix = (opd_enabled and _has_media) or image_policy
     if verify_image_prefix:
         image_inputs(sample.multimodal_inputs)
-    from relax.utils.data.kimi_k3 import encode_kimi_k3_rollout_prompt, is_kimi_k3_tokenizer
+    from relax.utils.data.processing_utils import encode_rollout_prompt
 
     if sample.prompt_token_ids is not None:
         tokenizer_prompt_ids = sample.prompt_token_ids.copy()
     elif preencoded_prompt_ids is not None:
         tokenizer_prompt_ids = preencoded_prompt_ids
-    elif is_kimi_k3_tokenizer(state.tokenizer):
-        tokenizer_prompt_ids = encode_kimi_k3_rollout_prompt(
+    else:
+        tokenizer_prompt_ids = encode_rollout_prompt(
             state.tokenizer, sample.prompt, len((sample.multimodal_inputs or {}).get("images") or [])
         )
-    else:
-        tokenizer_prompt_ids = state.tokenizer.encode(sample.prompt, add_special_tokens=False)
     if state.processor and _has_media:
         text, inputs = sample.prompt, sample.multimodal_inputs
         if sample.prompt_token_ids is not None:

@@ -103,10 +103,7 @@ export.
 
 ## Reasoning and tool-call parser contract
 
-Determine parser requirements from the exact model output and chat template. `--agentic-reasoning-parser` parses the
-decoded response first; `--agentic-tool-call-parser` then parses the remaining text and runs only when the request's
-lineage contains `tools`. Verify that both parser names exist in the installed SGLang version. A parser name from a
-different model recipe is not compatibility evidence.
+Determine parser requirements from the exact model output and chat template. `--agentic-reasoning-parser` parses the decoded response first; `--agentic-tool-call-parser` then parses the remaining text and runs only when the request's lineage contains `tools`. Verify that both parser names exist in the installed SGLang version. A parser name from a different model recipe is not compatibility evidence. Launchers may read optional `AGENTIC_DEFAULT_*` fallbacks via `relax.utils.model_assets.get_local_model_assets`, and any model-specific template, boundary, SGLang launch, or response-span behavior must be registered in Relax rather than inside the harness (see [model-dispatch.md](model-dispatch.md)).
 
 Relax commits this parsed canonical assistant message to SessionForest, then renders it in the request protocol:
 

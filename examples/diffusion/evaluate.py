@@ -30,12 +30,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from typing import Any, Dict, Iterable, List, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 
-def read_records(path: str) -> List[Dict[str, Any]]:
+def read_records(path: str) -> list[dict[str, Any]]:
     """Read a jsonl artifact file into records."""
-    records: List[Dict[str, Any]] = []
+    records: list[dict[str, Any]] = []
     with open(path, encoding="utf-8") as handle:
         for line in handle:
             line = line.strip()
@@ -44,7 +44,7 @@ def read_records(path: str) -> List[Dict[str, Any]]:
     return records
 
 
-def record_to_request(record: Mapping[str, Any]) -> Dict[str, Any]:
+def record_to_request(record: Mapping[str, Any]) -> dict[str, Any]:
     """Normalize one artifact record into a scorer ``RewardRequest`` payload.
 
     Accepts either a manifest-style ``outputs`` list or a flat ``image`` /
@@ -63,9 +63,9 @@ def record_to_request(record: Mapping[str, Any]) -> Dict[str, Any]:
     }
 
 
-def summarize(component_rewards: Mapping[str, Sequence[float]], num_records: int) -> Dict[str, Any]:
+def summarize(component_rewards: Mapping[str, Sequence[float]], num_records: int) -> dict[str, Any]:
     """Build the summary dict: count + per-component mean/min/max/std."""
-    summary: Dict[str, Any] = {"num_records": int(num_records), "components": {}}
+    summary: dict[str, Any] = {"num_records": int(num_records), "components": {}}
     for name, values in component_rewards.items():
         vals = [float(v) for v in values]
         if not vals:
@@ -82,7 +82,7 @@ def summarize(component_rewards: Mapping[str, Sequence[float]], num_records: int
     return summary
 
 
-def score_records(args, records: Iterable[Mapping[str, Any]]) -> Dict[str, List[float]]:
+def score_records(args, records: Iterable[Mapping[str, Any]]) -> dict[str, list[float]]:
     """Score records with the configured scorer (lazy import — needs torch)."""
     from relax.distributed.ray.generative_reward import GenerativeRewardManager
 
@@ -104,7 +104,7 @@ def build_scorer_args(parsed: argparse.Namespace) -> argparse.Namespace:
     )
 
 
-def parse_args(argv: List[str] | None = None) -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Offline scoring for generative RL artifacts.")
     parser.add_argument("--artifacts", required=True, help="Path to a jsonl of generated artifact records.")
     parser.add_argument("--reward-scorer-path", required=True, help="Dotpath to a GenerativeRewardScorer.")
@@ -115,7 +115,7 @@ def parse_args(argv: List[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: List[str] | None = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     parsed = parse_args(argv)
     records = read_records(parsed.artifacts)
     if not records:

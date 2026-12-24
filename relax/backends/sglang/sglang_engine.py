@@ -17,7 +17,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
-from typing import Any, Optional
+from typing import Any
 from urllib.parse import quote, urlsplit
 
 import ray
@@ -471,14 +471,30 @@ def _run_scheduler_with_model_loading_timeout(
     return scheduler_entrypoint(*args, **kwargs)
 
 
-def _run_scheduler_with_shard_p2p(
-    *args: Any, scheduler_entrypoint: Callable[..., Any] | None = None, **kwargs: Any
-) -> Any:
-    """Install the lightweight Shard P2P reply forwarder inside the scheduler
-    subprocess."""
-    from relax.backends.sglang.shard_p2p_loader import install_reply_forwarder
+def _delta_sync_requested(
+    args: Any,
+    is_policy_engine: bool,
+    sglang_overrides: dict[str, Any] | None = None,
+) -> bool:
+    if not is_policy_engine:
+        return False
+    from relax.distributed.delta_weight_sync.config import delta_sync_static_eligible
 
-    install_reply_forwarder()
+    attn_dp = (sglang_overrides or {}).get("attn_dp_size", getattr(args, "sglang_attn_dp_size", 1))
+    return delta_sync_static_eligible(args) and int(attn_dp or 1) == 1
+
+
+def _run_scheduler_with_reply_forwarder(
+    *args: Any,
+    forwarder_module: str,
+    scheduler_entrypoint: Callable[..., Any] | None = None,
+    **kwargs: Any,
+) -> Any:
+    """Install a lightweight control-reply forwarder inside the scheduler
+    subprocess."""
+    import importlib
+
+    importlib.import_module(forwarder_module).install_reply_forwarder()
     if scheduler_entrypoint is None:
         from sglang.srt.managers.scheduler import run_scheduler_process
 
@@ -542,14 +558,19 @@ def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, refere
             scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
         )
     custom_loaders = getattr(server_args, "custom_weight_loader", None) or ()
-    if any(isinstance(loader, str) and loader.endswith("shard_p2p_loader.control") for loader in custom_loaders):
-        from relax.backends.sglang.shard_p2p_loader import SHARD_P2P_LOADER
+    for suffix, mod_name, loader_attr in (
+        ("shard_p2p_loader.control", "relax.backends.sglang.shard_p2p_loader", "SHARD_P2P_LOADER"),
+        ("delta_loader.control", "relax.backends.sglang.delta_weight_sync.delta_loader", "DELTA_LOADER"),
+    ):
+        if any(isinstance(loader, str) and loader.endswith(suffix) for loader in custom_loaders):
+            import importlib
 
-        if SHARD_P2P_LOADER in custom_loaders:
-            launch_kwargs["run_scheduler_process_func"] = functools.partial(
-                _run_scheduler_with_shard_p2p,
-                scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
-            )
+            if getattr(importlib.import_module(mod_name), loader_attr) in custom_loaders:
+                launch_kwargs["run_scheduler_process_func"] = functools.partial(
+                    _run_scheduler_with_reply_forwarder,
+                    forwarder_module=mod_name,
+                    scheduler_entrypoint=launch_kwargs.get("run_scheduler_process_func"),
+                )
     endpoint = os.environ.get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
     if endpoint and getattr(server_args, "enable_trace", False):
         server_args.otlp_traces_endpoint = endpoint
@@ -770,7 +791,7 @@ class SGLangEngine(RayActor):
         disaggregation_bootstrap_port=None,
         router_ip=None,
         router_port=None,
-        init_external_kwargs: Optional[dict] = None,
+        init_external_kwargs: dict | None = None,
         skip_dcs_registration: bool = False,
         skip_router_registration: bool = False,
         require_router_registration: bool = False,
@@ -1083,6 +1104,15 @@ class SGLangEngine(RayActor):
             from relax.utils.hf_page_cache import warm_hf_checkpoint_page_cache
 
             warm_hf_checkpoint_page_cache(server_args_dict.get("model_path"))
+
+        if _delta_sync_requested(
+            self.args, getattr(self, "is_policy_engine", True), getattr(self, "sglang_overrides", None)
+        ):
+            # Align NCCL_CUMEM_ENABLE with Actor training workers before spawning SGLang.
+            os.environ.setdefault(
+                "NCCL_CUMEM_ENABLE",
+                str(getattr(self.args, "train_env_vars", {}).get("NCCL_CUMEM_ENABLE", Envs.NCCL_CUMEM_ENABLE)),
+            )
 
         server_args_dict = {**server_args_dict, "host": server_args_dict["host"].strip("[]")}
 
@@ -1825,7 +1855,7 @@ class SGLangEngine(RayActor):
         """Return the engine rank assigned during __init__."""
         return self.rank
 
-    def get_weight_version(self) -> Optional[str]:
+    def get_weight_version(self) -> str | None:
         if self.node_rank != 0:
             return
         return self._get_engine_info("model_info")["weight_version"]
@@ -2778,6 +2808,11 @@ def _compute_server_args(
                 and SHARD_P2P_LOADER not in loaders
             ):
                 loaders.append(SHARD_P2P_LOADER)
+        if _delta_sync_requested(args, is_policy_engine, sglang_overrides):
+            from relax.backends.sglang.delta_weight_sync.delta_loader import DELTA_LOADER
+
+            if DELTA_LOADER not in loaders:
+                loaders.append(DELTA_LOADER)
         kwargs["custom_weight_loader"] = loaders
     if (
         "cuda_graph_backend_prefill" in server_arg_fields

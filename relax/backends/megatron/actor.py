@@ -99,7 +99,10 @@ from relax.utils.tracing.train import trace_log_probs, trace_train_rank
 from relax.utils.tracking_utils import init_tracking
 from relax.utils.training import train_dump_utils
 from relax.utils.training.data_fields import base_rollout_fields, build_async_train_data_fields, build_data_fields
-from relax.utils.training.inline_log_probs import can_reuse_colocate_log_probs
+from relax.utils.training.inline_log_probs import (
+    can_reuse_colocate_log_probs,
+    colocate_custom_loss_inline_log_probs_blockers,
+)
 from relax.utils.training.intervals import should_save_checkpoint
 from relax.utils.types import RolloutBatch
 from relax.utils.utils import (
@@ -2196,6 +2199,23 @@ class MegatronTrainRayActor(TrainRayActor):
             backup_tags=self.weights_backuper.backup_tags,
             rollout_data_postprocess=self.rollout_data_postprocess,
         )
+        if not is_offline_mode(self.args) and not inline_old_log_probs and Envs.RELAX_INLINE_OLD_LOG_PROBS:
+            inline_blockers = (
+                colocate_custom_loss_inline_log_probs_blockers(
+                    self.args,
+                    num_microbatches,
+                    backup_tags=self.weights_backuper.backup_tags,
+                    rollout_data_postprocess=self.rollout_data_postprocess,
+                )
+                if hasattr(self, "weights_backuper")
+                else ["missing_weights_backuper"]
+            )
+            inline_old_log_probs = not inline_blockers
+            if rollout_id == 0 and is_megatron_main_rank():
+                logger.info(
+                    f"RELAX_INLINE_OLD_LOG_PROBS=1 -> inline_old_log_probs={inline_old_log_probs} "
+                    f"blockers={inline_blockers}"
+                )
         # Create a separate iterator with a larger token budget for ref/teacher log-probs
         if (
             not is_offline_mode(self.args)
@@ -3320,44 +3340,53 @@ class MegatronTrainRayActor(TrainRayActor):
                     return epoch
 
                 judge_epoch = run_on_training_rank_zero(begin_judge_publication, phase="Rollout Judge pause")
-            if not rollout_only:
-                run(self.checkpoint_engine_client.init_process_groups_for_actor_fwd_ref(rollout_id))
-            sync_options = {}
-            if expected_rollout_actor_ids is not None:
-                sync_options["expected_rollout_actor_ids"] = expected_rollout_actor_ids
-            synced_actor_ids = run(
-                self.checkpoint_engine_client.update_weights_for_rollout(rollout_only, actor_fwd_only, **sync_options)
+            delta_exporter = (
+                None
+                if actor_fwd_only
+                else getattr(getattr(self.checkpoint_engine_client, "backend", None), "delta_exporter", None)
             )
-            if (
-                judge_epoch is None
-                and not actor_fwd_only
-                and dist.get_rank(group=get_gloo_group()) == 0
-                and synced_actor_ids
-            ):
+
+            def _confirm_recovered_registration(synced_ids: list[str], *, suppress_errors: bool) -> None:
+                if not synced_ids:
+                    return
                 try:
-                    ray.get(
-                        self.rollout_manager.register_recovered_engines.remote(synced_actor_ids),
+                    registered = ray.get(
+                        self.rollout_manager.register_recovered_engines.remote(synced_ids),
                         timeout=self.args.rollout_http_timeout,
                     )
+                    if registered is False and delta_exporter is not None:
+                        delta_exporter.mark_recipients_unconfirmed()
                 except Exception:
-                    # Publication is unconfirmed; retry after the next successful
-                    # sync without stranding other ranks at their barrier.
+                    if not suppress_errors:
+                        raise
+                    if delta_exporter is not None:
+                        delta_exporter.mark_recipients_unconfirmed()
                     logger.exception("Recovered engine Router publication failed; will retry after weight sync")
-            if judge_epoch is not None:
 
-                def finish_judge_publication() -> None:
-                    timeout = self.args.rollout_http_timeout
-                    if synced_actor_ids:
-                        ray.get(
-                            self.rollout_manager.register_recovered_engines.remote(synced_actor_ids), timeout=timeout
-                        )
-                    version = self.checkpoint_engine_client.rollout_weight_version
-                    ray.get(
-                        judge_state.publish.remote(judge_epoch, version, judge_recipients, synced_actor_ids),
-                        timeout=timeout,
+            with delta_exporter.publication(get_gloo_group()) if delta_exporter is not None else nullcontext():
+                if not rollout_only:
+                    run(self.checkpoint_engine_client.init_process_groups_for_actor_fwd_ref(rollout_id))
+                sync_options = {}
+                if expected_rollout_actor_ids is not None:
+                    sync_options["expected_rollout_actor_ids"] = expected_rollout_actor_ids
+                synced_actor_ids = run(
+                    self.checkpoint_engine_client.update_weights_for_rollout(
+                        rollout_only, actor_fwd_only, **sync_options
                     )
+                )
+                if judge_epoch is None and not actor_fwd_only and dist.get_rank(group=get_gloo_group()) == 0:
+                    _confirm_recovered_registration(synced_actor_ids, suppress_errors=True)
+                if judge_epoch is not None:
 
-                run_on_training_rank_zero(finish_judge_publication, phase="Rollout Judge weight publication")
+                    def finish_judge_publication() -> None:
+                        _confirm_recovered_registration(synced_actor_ids, suppress_errors=False)
+                        version = self.checkpoint_engine_client.rollout_weight_version
+                        ray.get(
+                            judge_state.publish.remote(judge_epoch, version, judge_recipients, synced_actor_ids),
+                            timeout=self.args.rollout_http_timeout,
+                        )
+
+                    run_on_training_rank_zero(finish_judge_publication, phase="Rollout Judge weight publication")
         finally:
             if managed:
 

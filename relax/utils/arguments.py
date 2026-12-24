@@ -989,8 +989,9 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 type=_nonnegative_int,
                 default=1,
                 help=(
-                    "Maximum additional attempts per native, non-PD generation after a router "
-                    "call_upstream_request_error. Requires worker acknowledgment of the previous RID's abort. "
+                    "Maximum additional attempts per native, non-PD generation, shared across router "
+                    "call_upstream_request_error, httpx.ReadError, and httpx.RemoteProtocolError. "
+                    "Requires worker acknowledgment of the previous RID's abort. "
                     "Defaults to 1. Set to 0 to disable resampling."
                 ),
             )
