@@ -7,7 +7,7 @@ import signal
 import subprocess
 import sys
 import time
-from typing import Any, List, Optional
+from typing import Any, Optional
 
 import ray
 from loguru import logger
@@ -219,7 +219,7 @@ def indent_text(text: str, spaces: int = 4) -> str:
     return "\n".join(indent + line for line in text.split("\n"))
 
 
-def list_ray_nodes() -> List[dict[str, Any]]:
+def list_ray_nodes() -> list[dict[str, Any]]:
     """List all nodes in the Ray cluster with their information."""
     if not ray.is_initialized():
         ray.init()
@@ -258,7 +258,7 @@ def list_ray_nodes() -> List[dict[str, Any]]:
     return gpu_nodes
 
 
-def find_node_by_id(nodes: List[dict[str, Any]], node_id: str) -> Optional[dict[str, Any]]:
+def find_node_by_id(nodes: list[dict[str, Any]], node_id: str) -> Optional[dict[str, Any]]:
     """Find a node by NodeID or NodeManagerAddress (IP).
 
     Args:
