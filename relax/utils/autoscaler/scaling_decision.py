@@ -245,8 +245,7 @@ class ScalingDecisionEngine:
                 triggered_out = self._evaluate_scale_out_conditions(aggregated_metrics)
 
                 if triggered_out:
-                    required = self.config.scale_out_policy.condition_duration_secs
-                    sustained_out = [name for name in triggered_out if self._sustained("scale_out", name, required)]
+                    sustained_out = [name for name in triggered_out if self.is_scale_out_sustained(name)]
                     if sustained_out:
                         delta = self._calculate_scale_out_delta(aggregated_metrics, current_engines)
                         if delta > 0:
@@ -354,6 +353,9 @@ class ScalingDecisionEngine:
         if st is None or not st["satisfied"]:
             return False
         return st["elapsed"] >= required_secs
+
+    def is_scale_out_sustained(self, condition: str) -> bool:
+        return self._sustained("scale_out", condition, self.config.scale_out_policy.condition_duration_secs)
 
     def is_scale_in_sustained(self) -> bool:
         """Return True if ALL scale-in conditions are currently sustained.

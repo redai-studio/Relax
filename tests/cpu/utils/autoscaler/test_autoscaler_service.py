@@ -935,17 +935,25 @@ def test_genrm_offloaded_capacity_must_account_for_missing_engines():
     assert not asyncio.run(svc._fetch_engines())[1]["complete"]
 
 
-@pytest.mark.asyncio
-async def test_shared_scale_out_waits_for_acceptance_and_rechecks_live_load():
-    from relax.utils.autoscaler.metrics_collector import EngineMetrics
-
+def _shared_genrm_service():
     svc = _genrm_service(2)
     svc.config.shared_genrm_policy = "reward"
     svc.config.scale_out_policy.condition_duration_secs = 0
     svc._state.enabled = True
     svc._shared_scale_out = Mock()
+    svc._bid = None
     svc.decision_engine = ScalingDecisionEngine(svc.config)
     svc.metrics_collector = MetricsCollector(svc.config)
+    return svc
+
+
+@pytest.mark.asyncio
+async def test_shared_scale_out_waits_for_acceptance_and_rechecks_live_load():
+    from relax.utils.autoscaler.autoscaler_service import ConfigUpdateRequest
+    from relax.utils.autoscaler.metrics_collector import EngineMetrics
+
+    svc = _shared_genrm_service()
+    await svc.update_config(ConfigUpdateRequest(scale_out_request_timeout_secs=45))
     # Only HTTP I/O is replaced. Collection, coverage, decision and pending state are real.
     depths = iter([40, 40, 0, 0, 21, 21])
 
@@ -961,10 +969,40 @@ async def test_shared_scale_out_waits_for_acceptance_and_rechecks_live_load():
     assert await svc.refresh_scale_out() is None
 
     fresh = await svc.refresh_scale_out()
-    assert fresh.pressure == 2.1
+    assert fresh.pressure == 2.1 and fresh.timeout == 45
     assert len(svc.metrics_collector.get_history()) == 1
     await svc.record_shared_scale_out(fresh, {"request_id": "grant", "status": "PENDING"})
     (pending,) = svc._state.pending_requests
     assert pending["request_id"] == "grant" and pending["to_engines"] == 3
     assert svc._state.last_scale_action == ScalingAction.SCALE_OUT
+    assert await svc.refresh_scale_out() is None
+
+
+@pytest.mark.asyncio
+async def test_shared_scale_out_recheck_during_periodic_evaluation_and_after_discovery_failure():
+    from relax.utils.autoscaler.metrics_collector import EngineMetrics
+
+    svc = _shared_genrm_service()
+    started, resume = asyncio.Event(), asyncio.Event()
+
+    async def sample(url, name):
+        if hold_refresh:
+            started.set()
+            await resume.wait()
+        return EngineMetrics(url, name, time.time(), num_queue_reqs=40)
+
+    svc.metrics_collector.collect_from_engine = sample
+    hold_refresh = False
+    await svc._evaluate_and_scale()
+    hold_refresh = True
+    refresh = asyncio.create_task(svc.refresh_scale_out())
+    await asyncio.wait_for(started.wait(), 2)
+    hold_refresh = False
+    await svc._evaluate_and_scale()
+    resume.set()
+    assert (await asyncio.wait_for(refresh, 2)).pressure == 4
+
+    svc._http_session._get_status = 503
+    await svc._evaluate_and_scale()
+    svc._http_session._get_status = 200
     assert await svc.refresh_scale_out() is None

@@ -50,6 +50,7 @@ async def test_colocate_scale_out_consumes_granted_pg_once(pool, monkeypatch, ca
     from relax.distributed.ray import placement_group, rollout
 
     manager, _, _ = pool
+    manager.servers["actor"] = manager.servers.pop("default")
     pg = SimpleNamespace(id=b"grant", ready=lambda: AwaitableValue(None))
     actor = Mock()
     monkeypatch.setattr(rollout.ray, "get_runtime_context", lambda: SimpleNamespace(current_actor=actor))
@@ -70,7 +71,7 @@ async def test_colocate_scale_out_consumes_granted_pg_once(pool, monkeypatch, ca
     assert submit() == receipt
     if cancel_before_start:
         assert manager.cancel_scale_out(pg.id.hex())["status"] == "CANCELLED"
-        assert manager.create_scale_out_request(num_replicas=2)["status"] == "CONFLICT"
+        assert manager.create_scale_out_request(model_name="actor", num_replicas=2)["status"] == "CONFLICT"
 
     dispatch = actor.execute_scale_out.remote
     await asyncio.wait_for(manager.execute_scale_out(*dispatch.call_args.args), timeout=2)
@@ -84,7 +85,7 @@ async def test_colocate_scale_out_consumes_granted_pg_once(pool, monkeypatch, ca
     else:
         probe.assert_called_once_with(pg, manager.args.rollout_num_gpus_per_engine)
     remove.assert_called_once_with(pg)
-    assert manager.create_scale_out_request(num_replicas=2)["status"] == "PENDING"
+    assert manager.create_scale_out_request(model_name="actor", num_replicas=2)["status"] == "PENDING"
 
 
 @pytest.mark.asyncio

@@ -363,9 +363,12 @@ class AutoscalerService(Base):
         # An intent is not an outstanding engine. Only an accepted PG starts cooldown.
         if self.config.shared_genrm_policy:
             if decision.action == ScalingAction.SCALE_OUT and self._state.enabled:
-                self._bid = demand(allocated_engines, aggregated, decision, self.config)
+                previous = self._bid
+                self._bid = bid = demand(allocated_engines, aggregated, decision, self.config)
                 self._bid_at = time.monotonic()
-                self._shared_scale_out.update.remote(self._target_role(), self._bid)
+                if previous and bid and previous.allocated == allocated_engines:
+                    bid = replace(bid, pressure=min(previous.pressure, bid.pressure))
+                self._shared_scale_out.update.remote(self._target_role(), bid)
                 return
             self._withdraw()
             if not self._state.enabled:
@@ -394,23 +397,30 @@ class AutoscalerService(Base):
 
     async def refresh_scale_out(self) -> Demand | None:
         """Recheck the last sustained triggers, without advancing timers or recording a second sample."""
-        bid = self._bid
-        if bid is None or not self._state.enabled or self._state.pending_requests:
+        if self._bid is None or not self._state.enabled or self._state.pending_requests:
             return None
         engines, observation = await self._fetch_engines()
         if not observation["complete"] or not engines:
             raise RuntimeError("Engine capacity unavailable during shared scale-out")
         allocated = observation.get("allocated_replicas", len(engines))
-        if allocated != bid.allocated or allocated >= self.config.max_engines:
-            return None
         snapshot = await self.metrics_collector.collect_all(engines)
         metrics = self.metrics_collector.aggregate_snapshot(snapshot, len(engines))
         if metrics.coverage < self.config.min_coverage_scale_out:
             raise RuntimeError("Insufficient metrics coverage during shared scale-out")
-        if self._bid is not bid or time.monotonic() - self._bid_at > 2 * self.config.evaluation_interval_secs:
+        # A normal evaluation can finish during HTTP collection. Recheck its latest intent.
+        bid = self._bid
+        if (
+            bid is None
+            or allocated != bid.allocated
+            or allocated >= self.config.max_engines
+            or time.monotonic() - self._bid_at > 2 * self.config.evaluation_interval_secs
+        ):
             return None
         triggers = [
-            key for key in bid.decision.triggered_conditions if self.decision_engine.scale_out_conditions[key](metrics)
+            key
+            for key in bid.decision.triggered_conditions
+            if self.decision_engine.is_scale_out_sustained(key)
+            and self.decision_engine.scale_out_conditions[key](metrics)
         ]
         if not triggers:
             return None

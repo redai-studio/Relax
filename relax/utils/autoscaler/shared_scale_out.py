@@ -50,8 +50,7 @@ def start_shared_scale_out(args: Namespace, policies: dict[str, AutoscalerConfig
             name,
             genrm.genrm_model,
             [gpu_bundle(node_group) for _ in range(width)],
-            rollout.scale_out_request_timeout_secs or args.scale_out_timeout,
-            genrm.scale_out_request_timeout_secs or args.scale_out_timeout,
+            args.scale_out_timeout,
             max(rollout.evaluation_interval_secs, genrm.evaluation_interval_secs),
         )
     )
@@ -60,23 +59,21 @@ def start_shared_scale_out(args: Namespace, policies: dict[str, AutoscalerConfig
 class SharedScaleOut:
     """Serialize PG creation and handoff without blocking policy updates while Ray schedules."""
 
-    def __init__(
-        self, name: str, model: str, bundles: list[dict], rollout_timeout: float, genrm_timeout: float, interval: float
-    ) -> None:
+    def __init__(self, name: str, model: str, bundles: list[dict], timeout: float, interval: float) -> None:
         self.apps = {"rollout": "autoscaler", "genrm": name}
         self.model = model
         self.bundles = bundles
-        self.timeouts = {"rollout": rollout_timeout, "genrm": genrm_timeout}
+        self.timeout = timeout
         self.bids: dict[str, Demand] = {}
         self.since: dict[str, float] = {}
         self.last: str | None = None
         self.task: asyncio.Task | None = None
         self.waiting = False
-        self.stopped = False
+        self.stopped = asyncio.Event()
         self.interval = interval
 
     async def update(self, role: str, bid: Demand | None) -> None:
-        if self.stopped:
+        if self.stopped.is_set():
             return
         if bid is None:
             self.bids.pop(role, None)
@@ -90,7 +87,7 @@ class SharedScaleOut:
             self.task = asyncio.create_task(self._allocate())
 
     async def stop(self) -> None:
-        self.stopped = True
+        self.stopped.set()
         if self.task:
             if self.waiting:
                 self.task.cancel()
@@ -118,14 +115,14 @@ class SharedScaleOut:
                     logger.warning("Failed to refresh %s demand: %s", role, result)
                 elif result[1] and role in self.bids:
                     policies[role], fresh[role] = result
-            if fresh or not missing or attempt or self.stopped:
+            if fresh or not missing or attempt or self.stopped.is_set():
                 break
             # Baseline engines can be offloaded during Actor training.
             await asyncio.sleep(self.interval)
         return fresh, policies
 
     async def _allocate(self) -> None:
-        if not self.bids or self.stopped:
+        if not self.bids or self.stopped.is_set():
             return
         preferred, reason = choose(self.bids, self.since, self.last, [])
         pg = None
@@ -133,7 +130,7 @@ class SharedScaleOut:
             pg = ray.util.placement_group(self.bundles, strategy="STRICT_PACK")
             logger.info("Shared PG %s requested, preferred=%s (%s)", pg.id.hex(), preferred, reason)
             self.waiting = True
-            await asyncio.wait_for(pg.ready(), timeout=max(self.timeouts.values()))
+            await asyncio.wait_for(pg.ready(), timeout=max(bid.timeout or self.timeout for bid in self.bids.values()))
             fresh, policies = await self._candidates()
             self.waiting = False
             steps = []
@@ -143,14 +140,14 @@ class SharedScaleOut:
                     steps = await manager.get_recent_rollout_metrics.remote()
                 except Exception:
                     logger.warning("Step metrics unavailable, using live queues only", exc_info=True)
-            while fresh and not self.stopped:
+            while fresh and not self.stopped.is_set():
                 bids = {role: bid for role, bid in fresh.items() if role in self.bids}
                 if not bids:
                     break
                 role, reason = choose(bids, self.since, self.last, steps)
                 bid = fresh.pop(role)
                 manager = await self._manager(role)
-                if role not in self.bids or self.stopped:
+                if role not in self.bids or self.stopped.is_set():
                     continue
                 logger.info(
                     "Shared PG %s ready, selected=%s (%s), pressure=%s",
@@ -161,7 +158,7 @@ class SharedScaleOut:
                 )
                 # While the reply is unknown neither a retry on another role nor removal is safe.
                 offered, pg = pg, None
-                receipt = await self._offer(manager, role, offered, bid.allocated + 1)
+                receipt = await self._offer(manager, role, offered, bid)
                 if receipt["status"] in ("NOOP", "CONFLICT", "INVALID"):
                     pg = offered
                     continue
@@ -177,21 +174,35 @@ class SharedScaleOut:
             if pg is not None:
                 ray.util.remove_placement_group(pg)
 
-    async def _offer(self, manager: Any, role: str, pg: Any, target: int) -> dict:
-        timeout = self.timeouts[role]
+    async def _offer(self, manager: Any, role: str, pg: Any, bid: Demand) -> dict:
+        target = bid.allocated + 1
+        timeout = bid.timeout or self.timeout
         try:
             if role == "rollout":
                 return await manager.create_scale_out_request.remote(
                     num_replicas=target, timeout_secs=timeout, preallocated_pg=pg
                 )
             return await manager.request_scale.remote("out", target, timeout, preallocated_pg=pg)
-        except ray.exceptions.RayError:
+        except ray.exceptions.RayError as error:
+            # Keep the single slot occupied until the original manager confirms ownership.
             key = pg.id.hex()
             logger.warning("Checking lost %s scale-out receipt for PG %s", role, key)
-            if role == "rollout":
-                receipt = await manager.get_scale_out_status.remote(key)
-            else:
-                receipt = await manager.get_scale_status.remote("out", key)
-            if receipt is None:
+            while True:
+                try:
+                    if role == "rollout":
+                        receipt = await manager.get_scale_out_status.remote(key)
+                    else:
+                        receipt = await manager.get_scale_status.remote("out", key)
+                    if receipt is not None:
+                        return receipt
+                    if isinstance(error, ray.exceptions.RayTaskError):
+                        # The method completed with an exception before registering the request.
+                        return {"status": "CONFLICT"}
+                except ray.exceptions.RayError:
+                    logger.warning("Awaiting %s ownership confirmation for PG %s", role, key)
+                try:
+                    await asyncio.wait_for(self.stopped.wait(), timeout=self.interval)
+                except asyncio.TimeoutError:
+                    continue
+                # Never remove an ambiguous grant before the job shuts down its managers.
                 raise
-            return receipt

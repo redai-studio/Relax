@@ -15,6 +15,7 @@ class Demand:
     pressure: float
     latency_threshold: float
     decision: ScalingDecision
+    timeout: float | None = None
 
 
 def demand(
@@ -26,7 +27,9 @@ def demand(
     pressure = 0.0
     if "queue_backlog" in decision.triggered_conditions:
         pressure = metrics.total_queue_reqs / (metrics.num_engines * max(1, policy.queue_depth_per_engine))
-    return Demand(allocated, pressure, policy.queue_time_p95_threshold, decision)
+    return Demand(
+        allocated, pressure, policy.queue_time_p95_threshold, decision, config.scale_out_request_timeout_secs
+    )
 
 
 def _step_hint(metrics: dict, bids: dict[str, Demand]) -> str | None:

@@ -2564,6 +2564,9 @@ class RolloutManager(ReloadableMixin):
                 ),
             }
 
+        if preallocated_pg is not None:
+            # Colocate admission above guarantees one model, which can have a custom name.
+            model_name = next(iter(self.servers))
         srv = self._get_server(model_name)
         if srv is None:
             raise ValueError(f"Model '{model_name}' not found")
