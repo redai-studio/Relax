@@ -90,7 +90,7 @@ if (( NUM_NODES > 1 || ACTOR_GPUS > 8 )) && [[ -z "${RELAX_ENTRYPOINT_MODE:-}" ]
         exit 1
     fi
     export RELAX_SKIP_CLUSTER_CLEANUP="${RELAX_SKIP_CLUSTER_CLEANUP:-1}"
-    exec bash "${RELAX_ROOT}/scripts/entrypoint/ray-job.sh" "${BASH_SOURCE[0]}" "$@"
+    exec bash "${RELAX_ROOT}/scripts/entrypoint/ray-job.sh" "${SCRIPT_DIR}/$(basename -- "${BASH_SOURCE[0]}")" "$@"
 fi
 if (( NUM_NODES > 1 || ACTOR_GPUS > 8 )) && [[ "${RELAX_ENTRYPOINT_MODE:-}" == local ]]; then
     echo "ERROR: Multi-node Muse-Glimmer SFT (NUM_NODES=${NUM_NODES}, ACTOR_GPUS=${ACTOR_GPUS}) cannot run under RELAX_ENTRYPOINT_MODE=local." >&2
@@ -267,7 +267,12 @@ if [[ "${FREEZE_VISION_MODEL:-1}" == 1 ]]; then
     MISC_ARGS+=(--freeze-vision-model)
 fi
 
-ray job submit ${RAY_NO_WAIT:+--no-wait} --address="${RAY_JOBS_ADDRESS:-${RAY_DASHBOARD_ADDRESS:-http://127.0.0.1:8265}}" \
+if [[ -n "${RAY_JOBS_ADDRESS:-}" ]]; then
+    export RAY_API_SERVER_ADDRESS="${RAY_JOBS_ADDRESS}"
+elif [[ -z "${RAY_API_SERVER_ADDRESS:-}" && -n "${RAY_DASHBOARD_ADDRESS:-}" ]]; then
+    export RAY_API_SERVER_ADDRESS="${RAY_DASHBOARD_ADDRESS}"
+fi
+ray job submit ${RAY_NO_WAIT:+--no-wait} --address="${RAY_API_SERVER_ADDRESS:-http://127.0.0.1:8265}" \
     --submission-id "${SUBMISSION_ID:-${EXP_NAME}-relax-${now}}" \
     ${WORKING_DIR:+--working-dir "${WORKING_DIR}"} \
     --runtime-env-json="${RUNTIME_ENV_JSON}" \
