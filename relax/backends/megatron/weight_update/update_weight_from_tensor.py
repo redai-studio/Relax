@@ -565,13 +565,14 @@ class UpdateWeightFromTensor:
             if start <= dist.get_rank() < end:
                 self._ipc_engine = engine
 
-        self._configure_colocate_ipc_reclaim(
-            gathered_actor_node_ids,
-            engine_node_ids,
-            colocate_gpu_counts,
-            colocate_gpu_offsets,
-            receiver_layouts=cached_layouts,
-        )
+        if shared_engine_count is None:
+            self._configure_colocate_ipc_reclaim(
+                gathered_actor_node_ids,
+                engine_node_ids,
+                colocate_gpu_counts,
+                colocate_gpu_offsets,
+                receiver_layouts=cached_layouts,
+            )
 
     def _configure_colocate_ipc_reclaim(
         self,
