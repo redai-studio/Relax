@@ -71,6 +71,7 @@ _LEVEL2_NAMES = {
 class _Bracket:
     segment: int
     phase: int
+    name: int
     micro_batch: int
     tokens: int
     start: float
@@ -86,8 +87,8 @@ def _brackets(trace: RankTrace) -> list[_Bracket]:
     rows = (values[i : i + RECORD_WIDTH] for i in range(0, len(values), RECORD_WIDTH))
     return sorted(
         (
-            _Bracket(int(seg), int(phase), int(mb), int(tokens), start, end)
-            for seg, phase, mb, tokens, start, end in rows
+            _Bracket(int(seg), int(phase), int(name), int(mb), int(tokens), start, end)
+            for seg, phase, name, mb, tokens, start, end in rows
         ),
         key=lambda bracket: bracket.start,
     )
@@ -103,6 +104,14 @@ def _micro_batch_args(bracket: _Bracket) -> dict[str, Any]:
     if bracket.phase >= 0:
         args["model_chunk"] = bracket.phase
     return args
+
+
+def _add_timer_name_args(args: dict[str, Any], name: int, timer_names: Sequence[str]) -> None:
+    if name < 0:
+        return
+    args["name_index"] = name
+    if name < len(timer_names):
+        args["name"] = timer_names[name]
 
 
 def _name(bracket: _Bracket, sync_names: Sequence[str]) -> str:
@@ -146,7 +155,7 @@ def _slice(
 
 
 def _rank_events(
-    brackets: list[_Bracket], pid: int, wall_us: float, sync_names: Sequence[str]
+    brackets: list[_Bracket], pid: int, wall_us: float, sync_names: Sequence[str], timer_names: Sequence[str]
 ) -> list[dict[str, Any]]:
     """Level-1 busy runs, waits and untimed gaps, with the level-2 brackets of
     each busy run."""
@@ -161,7 +170,8 @@ def _rank_events(
             runs.append((bracket.start, bracket.end, [] if bracket.is_wait else [bracket]))
             if bracket.is_wait:
                 phase = _PHASE_NAMES.get(bracket.phase)
-                args = {"waits_for": _WAITS_FOR[phase]} if phase else None
+                args: dict[str, Any] = {"waits_for": _WAITS_FOR[phase]} if phase else {}
+                _add_timer_name_args(args, bracket.name, timer_names)
                 events.append(_slice(_name(bracket, sync_names), pid, wall_us, bracket.start, bracket.end, args))
     previous_end = None
     for start, end, members in runs:
@@ -173,6 +183,7 @@ def _rank_events(
         events.append(_slice("busy", pid, wall_us, start, end))
         for bracket in members:
             args = _micro_batch_args(bracket)
+            _add_timer_name_args(args, bracket.name, timer_names)
             if bracket.tokens >= 0:
                 args["tokens"] = bracket.tokens
             events.append(_slice(_name(bracket, sync_names), pid, wall_us, bracket.start, bracket.end, args))
@@ -310,6 +321,7 @@ def build_trace(
     meta: Sequence[RankMeta],
     sync_names: Sequence[str] = (),
     module_names: Sequence[str] = (),
+    timer_names: Sequence[str] = (),
 ) -> tuple[dict[str, Any], dict[str, float]]:
     """The Chrome trace of one sampled step and its ``straggler/trace/*``
     scalars; ``traces[i]`` belongs to ``meta[i]`` (``None`` when that rank has
@@ -324,6 +336,7 @@ def build_trace(
     ``sync_names`` names the gradient syncs by phase slot and ``module_names``
     the blocks by index (the adapter's ``GRAD_SYNC_TIMERS`` and
     ``MODULE_NAMES``); a slot or index beyond them gets a numbered name.
+    ``timer_names`` resolves the original timer for the slice's ``args``.
     """
     stages = 1 + max((m.pp for m in meta), default=0)
     events: list[dict[str, Any]] = []
@@ -358,7 +371,7 @@ def build_trace(
             {"ph": "M", "name": "process_sort_index", "pid": pid, "args": {"sort_index": sort_index}},
             {"ph": "M", "name": "thread_name", "pid": pid, "tid": 0, "args": {"name": "GPU compute stream"}},
         ]
-        events += _rank_events(brackets, pid, wall_us, sync_names)
+        events += _rank_events(brackets, pid, wall_us, sync_names, timer_names)
         events += _module_events(modules, brackets, pid, wall_us, module_names)
         sync_end = _dp_sync_end(brackets)
         if sync_end is not None and not trace.lost:
@@ -396,11 +409,12 @@ def write_window_trace(
     first_rollout: int,
     sync_names: Sequence[str] = (),
     module_names: Sequence[str] = (),
+    timer_names: Sequence[str] = (),
 ) -> dict[str, float]:
     """Write the sampled step of the window starting at ``first_rollout`` and
     keep the newest ``keep`` (at least one) trace files; returns the trace
     scalars (names as in ``build_trace``)."""
-    trace, metrics = build_trace(traces, meta, sync_names, module_names)
+    trace, metrics = build_trace(traces, meta, sync_names, module_names, timer_names)
     if not metrics["straggler/trace/ranks"]:
         return metrics
     os.makedirs(trace_dir, exist_ok=True)

@@ -125,15 +125,14 @@ class EventRecorder:
         self.modules_on = False
         self._pool = EventPool(pool_size, event_factory)
         self._max_pending = max_pending
-        # Window brackets: (segment, PP phase field or -1, start event, end event, CPU ms, micro-batch or -1,
-        # tokens or -1); tokens only for a training forward.
-        self._pending: deque[tuple[int, int, Any, Any, float, int, float]] = deque()
+        # Window brackets: (segment, phase, name, start event, end event, CPU ms, micro-batch, tokens).
+        self._pending: deque[tuple[int, int, int, Any, Any, float, int, float]] = deque()
         # Window pairs ever pushed and ever popped (folded or dropped): the sequence number of the queue head.
         self._pushed = 0
         self._popped = 0
-        # Module brackets of the sampled step: (segment, layer, start event, end event). They share
+        # Module brackets of the sampled step: (segment, layer, name, start event, end event). They share
         # ``max_pending`` with the window brackets, take at most half of it and exist only while a sample is read out.
-        self._modules: deque[tuple[int, int, Any, Any]] = deque()
+        self._modules: deque[tuple[int, int, int, Any, Any]] = deque()
         # Brackets of each numbered segment pushed in this step, and the token
         # count reported for the training forward bracket that is open (-1 when none was).
         self._step_numbers = dict.fromkeys(_NUMBERED, 0)
@@ -213,7 +212,15 @@ class EventRecorder:
         ``ProfilerHealth.mark_degraded``)."""
         self._health.mark_degraded(reason)
 
-    def push(self, segment_index: int, phase_index: int, start_event: Any, end_event: Any, cpu_ms: float) -> None:
+    def push(
+        self,
+        segment_index: int,
+        phase_index: int,
+        name_index: int,
+        start_event: Any,
+        end_event: Any,
+        cpu_ms: float,
+    ) -> None:
         """Queue one bracket for ``drain``; when the queue is full drop the
         oldest pair, so a rank that stops draining cannot grow without bound.
 
@@ -233,18 +240,18 @@ class EventRecorder:
         full = len(self._pending) + len(self._modules) >= self._max_pending
         if segment_index >= NUM_FIELDS:
             if trace is not None and not full and 2 * len(self._modules) < self._max_pending:
-                self._modules.append((segment_index, phase_index, start_event, end_event))
+                self._modules.append((segment_index, phase_index, name_index, start_event, end_event))
                 return
             self._pool.release(start_event, end_event)
             if trace is not None:
                 trace.lost += 1
             return
         if full and trace is not None and self._modules:
-            _, _, old_start, old_end = self._modules.popleft()
+            _, _, _, old_start, old_end = self._modules.popleft()
             self._pool.release(old_start, old_end)
             trace.lost += 1
         elif full:
-            _, _, old_start, old_end, _, _, _ = self._pending.popleft()
+            _, _, _, old_start, old_end, _, _, _ = self._pending.popleft()
             self._pool.release(old_start, old_end)
             self.window.add_index(_DROPPED_INDEX, 1.0)
             if trace is not None and trace.covers(self._popped):
@@ -259,7 +266,9 @@ class EventRecorder:
             if self._interleaved:
                 # The phase slot of a micro-batch bracket holds its model chunk.
                 micro_batch, phase_index = self._scheduled(segment_index, micro_batch)
-        self._pending.append((segment_index, phase_index, start_event, end_event, cpu_ms, micro_batch, tokens))
+        self._pending.append(
+            (segment_index, phase_index, name_index, start_event, end_event, cpu_ms, micro_batch, tokens)
+        )
         self._pushed += 1
 
     def note_schedule(self, build_table: Callable[[], Sequence[tuple[int, int]]], forward_only: bool) -> None:
@@ -355,7 +364,7 @@ class EventRecorder:
         window = self.window
         trace = self._trace
         while pending:
-            segment_index, phase_index, start_event, end_event, cpu_ms, micro_batch, tokens = pending[0]
+            segment_index, phase_index, name_index, start_event, end_event, cpu_ms, micro_batch, tokens = pending[0]
             if not (end_event.query() and start_event.query()):
                 break
             ms = start_event.elapsed_time(end_event)
@@ -383,7 +392,7 @@ class EventRecorder:
                 window.min_index(_MB_BWD_MIN_INDEX, ms)
             if traced:
                 if len(trace.records) // RECORD_WIDTH - trace.modules < self._max_trace_brackets:
-                    trace.records.extend((segment_index, phase_index, micro_batch, tokens, *offsets))
+                    trace.records.extend((segment_index, phase_index, name_index, micro_batch, tokens, *offsets))
                 else:
                     trace.lost += 1
             pending.popleft()
@@ -392,13 +401,13 @@ class EventRecorder:
             folded += 1
         modules = self._modules
         while modules and trace is not None:
-            segment_index, layer, start_event, end_event = modules[0]
+            segment_index, layer, name_index, start_event, end_event = modules[0]
             if not (end_event.query() and start_event.query()):
                 break
             offsets = (trace.anchor.elapsed_time(start_event), trace.anchor.elapsed_time(end_event))
             if trace.modules < self._max_module_brackets:
                 # The phase slot holds the layer number.
-                trace.records.extend((segment_index, layer, -1, -1.0, *offsets))
+                trace.records.extend((segment_index, layer, name_index, -1, -1.0, *offsets))
                 trace.modules += 1
             else:
                 trace.lost += 1
@@ -490,5 +499,5 @@ class EventRecorder:
     def _release_all(self, queue: deque) -> None:
         """Empty ``queue`` and return its events to the pool."""
         while queue:
-            _, _, start_event, end_event, *_ = queue.popleft()
+            _, _, _, start_event, end_event, *_ = queue.popleft()
             self._pool.release(start_event, end_event)

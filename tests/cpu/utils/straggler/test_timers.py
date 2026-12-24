@@ -46,8 +46,8 @@ class _FakeSink:
         self.discarded.append(event)
         self.pool.release(event)
 
-    def push(self, segment_index, phase_index, start_event, end_event, cpu_ms):
-        self.pushed.append((segment_index, phase_index, start_event, end_event, cpu_ms))
+    def push(self, segment_index, phase_index, name_index, start_event, end_event, cpu_ms):
+        self.pushed.append((segment_index, phase_index, name_index, start_event, end_event, cpu_ms))
 
 
 def test_event_pool_reuses_released_events_and_grows_when_empty():
@@ -75,9 +75,10 @@ def test_segment_timer_start_stop_pushes_pair_with_segment_index():
     timers("backward-compute").start(barrier=True)
     timers("backward-compute").stop(barrier=True)
     assert len(sink.pushed) == 1
-    segment_index, phase_index, start, end, cpu_ms = sink.pushed[0]
+    segment_index, phase_index, name_index, start, end, cpu_ms = sink.pushed[0]
     assert segment_index == FIELD_INDEX["bwd"]
     assert phase_index == -1
+    assert name_index == -1
     assert start.elapsed_time(end) == 1.0
     assert cpu_ms >= 0.0
 

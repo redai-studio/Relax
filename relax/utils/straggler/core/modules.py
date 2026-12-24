@@ -243,7 +243,7 @@ def _close(sink: EventSink, segment: int, layer: int, start: Any) -> bool:
     try:
         end = sink.record_event()
         if end is not None:
-            sink.push(segment, layer, start, end, 0.0)
+            sink.push(segment, layer, -1, start, end, 0.0)
             return True
         sink.discard_event(start)
     except Exception as exc:

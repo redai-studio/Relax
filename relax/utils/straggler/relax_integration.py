@@ -22,13 +22,14 @@ import torch
 import torch.distributed as dist
 
 from relax.utils import device
-from relax.utils.env import Envs
+from relax.utils.env import Envs, mask_if_sensitive
 from relax.utils.logging_utils import get_logger
 from relax.utils.metrics.metric_utils import compute_rollout_step
 from relax.utils.straggler import megatron_adapter
 from relax.utils.straggler.analysis.control import LevelPoller
 from relax.utils.straggler.analysis.detector import DetectorConfig, WindowReport
 from relax.utils.straggler.analysis.report import (
+    TraceSink,
     WindowAnalyzer,
     log_window,
     reported_scalars,
@@ -44,7 +45,7 @@ from relax.utils.straggler.collectives import (
     init_straggler_gather_group,
 )
 from relax.utils.straggler.core.collector import StragglerCollector
-from relax.utils.straggler.core.stats import LEVELS, RankMeta
+from relax.utils.straggler.core.stats import LEVELS, RankMeta, RankTrace
 from relax.utils.straggler.core.timers import StragglerTimers
 from relax.utils.timer import TimelineEvent, Timer
 
@@ -94,12 +95,23 @@ def device_synchronize() -> Callable[[], None]:
 
 
 def local_rank_meta() -> RankMeta:
+    index = device.device_module.current_device() if device.is_available() else -1
+    gpu_uuid = ""
+    if index >= 0 and device.get_device_name() == "cuda":
+        try:
+            props = device.device_module.get_device_properties(index)
+            gpu_uuid = str(getattr(props, "uuid", None) or "")
+        except (AttributeError, RuntimeError) as exc:
+            logger.warning("Straggler profiler could not read the GPU UUID: %s", exc)
+    names = (name.strip() for name in Envs.RELAX_STRAGGLER_RANK_META_ENV_VARS.split(","))
     return RankMeta(
         # Indexes the gathered table: the straggler group spans every global rank.
         rank=dist.get_rank(),
         **megatron_adapter.parallel_ranks(),
         host=socket.gethostname(),
-        device=device.device_module.current_device() if device.is_available() else -1,
+        device=index,
+        gpu_uuid=gpu_uuid,
+        envs={name: mask_if_sensitive(name, os.environ[name]) for name in names if name and name in os.environ},
     )
 
 
@@ -123,10 +135,47 @@ def _cpu_events(start: float, end: float) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
-def window_analyzer(args: Any, traces_to: str) -> WindowAnalyzer:
-    """What becomes of the primary rank's closed windows: the detector with the
-    ``Envs`` thresholds, the sampled-step trace files under ``traces_to`` (none
-    when it is empty) and the window's log lines."""
+def _trace_sink(traces_to: str, sink_path: str) -> TraceSink | None:
+    file_sink = None
+    if traces_to:
+        file_sink = partial(
+            write_window_trace,
+            traces_to,
+            Envs.RELAX_STRAGGLER_TRACE_KEEP,
+            sync_names=megatron_adapter.GRAD_SYNC_TIMERS,
+            module_names=megatron_adapter.MODULE_NAMES,
+            timer_names=tuple(megatron_adapter.MEGATRON_TIMER_INDICES),
+        )
+    if not sink_path:
+        return file_sink
+
+    try:
+        from relax.utils.misc import load_function
+
+        custom_sink: TraceSink = load_function(sink_path)
+        if not callable(custom_sink):
+            raise TypeError("Trace sink must be callable")
+    except Exception:
+        logger.exception("Failed to load straggler trace sink %s", sink_path)
+        return file_sink
+
+    def emit(traces: list[RankTrace | None], meta: list[RankMeta], first_rollout: int) -> dict[str, float]:
+        metrics: dict[str, float] = {}
+        try:
+            metrics.update(custom_sink(traces, meta, first_rollout))
+        except Exception:
+            logger.exception("Custom straggler trace sink failed for rollout %d", first_rollout)
+        if file_sink is not None:
+            # Preserve the built-in trace metrics and the profiler's existing file error handling.
+            metrics.update(file_sink(traces, meta, first_rollout))
+        return metrics
+
+    return emit
+
+
+def window_analyzer(args: Any, traces_to: str, *, sink_path: str = "") -> WindowAnalyzer:
+    """The primary rank's detector, sampled-step trace outputs and window
+    log."""
     return WindowAnalyzer(
         DetectorConfig(
             z_threshold=Envs.RELAX_STRAGGLER_Z_THRESHOLD,
@@ -134,15 +183,7 @@ def window_analyzer(args: Any, traces_to: str) -> WindowAnalyzer:
             persist_windows=Envs.RELAX_STRAGGLER_PERSIST_WINDOWS,
             recover_windows=Envs.RELAX_STRAGGLER_RECOVER_WINDOWS,
         ),
-        trace_sink=partial(
-            write_window_trace,
-            traces_to,
-            Envs.RELAX_STRAGGLER_TRACE_KEEP,
-            sync_names=megatron_adapter.GRAD_SYNC_TIMERS,
-            module_names=megatron_adapter.MODULE_NAMES,
-        )
-        if traces_to
-        else None,
+        trace_sink=_trace_sink(traces_to, sink_path),
         on_report=partial(log_straggler_window, args),
     )
 
@@ -165,7 +206,7 @@ def log_straggler_window(args: Any, report: WindowReport) -> None:
 
 
 def trace_dir(args: Any) -> str:
-    """Where the primary rank writes sampled-step traces (empty: no tracing).
+    """Where the primary rank writes sampled-step traces (empty: no files).
 
     ``RELAX_STRAGGLER_TRACE_DIR``, else ``straggler/`` under the timeline dump
     directory.
@@ -296,8 +337,10 @@ def install_straggler_profiler(role: str, args: Any) -> StragglerProfiler | None
     # on every other rank.
     is_primary = megatron_adapter.is_metrics_primary_rank()
     traces_to = trace_dir(args)
-    # Only a tracing run gathers samples; every rank takes this branch alike, so the all-reduce is collective.
-    primary_rank = gloo_primary_rank(is_primary) if traces_to else None
+    sink_path = Envs.RELAX_STRAGGLER_TRACE_SINK_PATH.strip()
+    # All ranks agree on collectives from configuration, even if the primary fails to load the sink.
+    trace_on = bool(traces_to or sink_path)
+    primary_rank = gloo_primary_rank(is_primary) if trace_on else None
     poller: LevelPoller | None = None
     collector = StragglerCollector(
         rank_meta=replace(local_rank_meta(), primary=is_primary),
@@ -307,13 +350,13 @@ def install_straggler_profiler(role: str, args: Any) -> StragglerProfiler | None
         gather=gloo_all_gather,
         gather_objects=gloo_all_gather_objects,
         is_capturing=stream_capture_check(),
-        analyze=window_analyzer(args, traces_to),
-        trace=bool(traces_to),
+        analyze=window_analyzer(args, traces_to, sink_path=sink_path if is_primary else ""),
+        trace=trace_on,
         synchronize=device_synchronize(),
         gather_to=gloo_gather_objects_to,
         primary_rank=primary_rank,
         cpu_events=_cpu_events,
-        level=initial_level(bool(traces_to), dist.get_world_size()),
+        level=initial_level(trace_on, dist.get_world_size()),
         # Read at window closes; the poller is created below, once there is a collector to report.
         level_request=lambda: poller.requested if poller is not None else None,
         interleaved=(getattr(args, "virtual_pipeline_model_parallel_size", None) or 1) > 1,

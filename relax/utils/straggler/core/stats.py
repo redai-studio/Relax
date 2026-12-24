@@ -164,6 +164,8 @@ class RankMeta:
     device: int = -1
     # The rank that logs metrics and receives the sampled-step traces.
     primary: bool = False
+    gpu_uuid: str = ""
+    envs: dict[str, str] = field(default_factory=dict, repr=False, hash=False)
 
     @property
     def tag(self) -> str:
@@ -171,9 +173,10 @@ class RankMeta:
 
 
 # One bracket of a sampled step: segment, phase slot (see ``EventSink.push``; -1
-# if none), micro-batch (-1), tokens (-1), start and end in ms after the rank's
-# anchor event.
-RECORD_WIDTH = 6
+# if none), name, micro-batch (-1), tokens (-1), start and end in ms after the
+# rank's anchor event.
+RECORD_FIELDS: tuple[str, ...] = ("segment", "phase", "name", "micro_batch", "tokens", "start_ms", "end_ms")
+RECORD_WIDTH = len(RECORD_FIELDS)
 
 
 @dataclass

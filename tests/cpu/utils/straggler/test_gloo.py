@@ -145,11 +145,11 @@ def _trace_worker(rank, world_size, init_file, out_dir, failure):
 @pytest.mark.parametrize(
     ("failure", "sunk", "errors"),
     [
-        (None, [[None, None], [6, 6], [6, 6], [6, 6]], [0, 0]),
+        (None, [[None, None], [7, 7], [7, 7], [7, 7]], [0, 0]),
         # Rank 0 loses the second window's table after the collective; rank 1 still analyses that window.
-        ("readout", [[None, None], [6, 6], [6, 6], [6, 6]], [1, 0]),
+        ("readout", [[None, None], [7, 7], [7, 7], [7, 7]], [1, 0]),
         # Rank 0 cannot send its second row; both ranks skip that window.
-        ("pack", [[None, None], [6, 6], [6, 6]], [1, 0]),
+        ("pack", [[None, None], [7, 7], [7, 7]], [1, 0]),
     ],
 )
 def test_every_rank_hands_its_sample_to_the_primary_rank_in_the_same_window(tmp_path, failure, sunk, errors):

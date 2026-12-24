@@ -4,6 +4,7 @@ training code's calls hand it, and the per-step reporting."""
 
 import ast
 import itertools
+import json
 import sys
 from argparse import Namespace
 from pathlib import Path
@@ -126,6 +127,26 @@ def _use_backend(monkeypatch, backend, available=True):
     monkeypatch.setattr(device, "device_module", backend)
     monkeypatch.setattr(device, "is_available", lambda: available)
     monkeypatch.setattr(device, "get_device_name", lambda: "npu")
+
+
+def test_local_rank_meta_captures_only_selected_worker_env_and_current_gpu(monkeypatch):
+    devices = [SimpleNamespace(uuid="gpu-a"), SimpleNamespace(uuid="gpu-b")]
+    _use_backend(monkeypatch, SimpleNamespace(current_device=lambda: 1, get_device_properties=devices.__getitem__))
+    monkeypatch.setattr(integration.device, "get_device_name", lambda: "cuda")
+    monkeypatch.setattr(integration.dist, "get_rank", lambda: 7)
+    monkeypatch.setattr(megatron_adapter, "parallel_ranks", lambda: {"dp": 1, "tp": 0, "pp": 3})
+    monkeypatch.setenv("POD_NAME", "worker-7")
+    monkeypatch.setenv("POD_UID", "unselected")
+    monkeypatch.setenv("TEST_TOKEN", "hidden")
+    monkeypatch.delenv("MISSING_NAME", raising=False)
+    monkeypatch.delenv("RELAX_STRAGGLER_RANK_META_ENV_VARS", raising=False)
+    assert integration.local_rank_meta().envs == {}
+
+    monkeypatch.setenv("RELAX_STRAGGLER_RANK_META_ENV_VARS", " POD_NAME, MISSING_NAME, TEST_TOKEN, POD_NAME, ")
+    rank = integration.local_rank_meta()
+    assert (rank.device, rank.gpu_uuid) == (1, "gpu-b")
+    assert rank.envs == {"POD_NAME": "worker-7", "TEST_TOKEN": "***"}
+    assert "worker-7" not in repr(rank)
 
 
 def test_timing_events_come_from_the_active_accelerator(monkeypatch):
@@ -322,10 +343,7 @@ def test_a_window_superseded_at_the_last_step_is_not_an_error(monkeypatch):
     assert profiler.collector.health.errors_total == 0
 
 
-@pytest.mark.parametrize(("primary", "vpp"), [(True, None), (False, 2)])
-def test_install_uses_the_metrics_primary_rank_and_names_brackets_by_schedule_only_under_vpp(
-    monkeypatch, primary, vpp
-):
+def _mock_install_boundaries(monkeypatch, primary):
     monkeypatch.setenv("RELAX_STRAGGLER_PROFILER", "1")
     monkeypatch.setattr(megatron_adapter, "is_metrics_primary_rank", lambda: primary)
     monkeypatch.setattr(integration, "local_rank_meta", lambda: meta(1)[0])
@@ -335,6 +353,13 @@ def test_install_uses_the_metrics_primary_rank_and_names_brackets_by_schedule_on
     # The gather group is a collective; its creation is covered separately.
     monkeypatch.setattr(integration, "init_straggler_gather_group", lambda timeout_s: None)
     monkeypatch.setattr(integration, "_PROFILER", None)
+
+
+@pytest.mark.parametrize(("primary", "vpp"), [(True, None), (False, 2)])
+def test_install_uses_the_metrics_primary_rank_and_names_brackets_by_schedule_only_under_vpp(
+    monkeypatch, primary, vpp
+):
+    _mock_install_boundaries(monkeypatch, primary)
     args = _args()
     args.virtual_pipeline_model_parallel_size = vpp
     profiler = install_straggler_profiler("actor", args)
@@ -344,6 +369,59 @@ def test_install_uses_the_metrics_primary_rank_and_names_brackets_by_schedule_on
         assert profiler.collector.recorder._interleaved is (vpp is not None)
     finally:
         profiler.collector.close()
+
+
+@pytest.mark.parametrize("write_files", [False, True])
+def test_custom_trace_sink_receives_gathered_samples_and_cannot_suppress_files(monkeypatch, tmp_path, write_files):
+    received = []
+
+    def sink(traces, ranks, first_rollout):
+        received.append((first_rollout, ranks[0].rank, traces[0]))
+        if write_files:
+            raise RuntimeError("external sink unavailable")
+        return {"custom/received": float(len(received))}
+
+    _mock_install_boundaries(monkeypatch, primary=True)
+    monkeypatch.setitem(sys.modules, "trace_plugin", SimpleNamespace(export=sink))
+    monkeypatch.setenv("RELAX_STRAGGLER_TRACE_SINK_PATH", "trace_plugin.export")
+    monkeypatch.setenv("RELAX_STRAGGLER_REPORT_INTERVAL", "2")
+    monkeypatch.setenv("RELAX_STRAGGLER_TRACE_DIR", str(tmp_path) if write_files else "")
+    monkeypatch.delenv("RELAX_STRAGGLER_LEVEL", raising=False)
+    monkeypatch.setattr(integration, "device_synchronize", lambda: lambda: None)
+    monkeypatch.setattr(integration, "gloo_primary_rank", lambda primary: 0)
+    monkeypatch.setattr(integration, "gloo_all_gather_objects", lambda rank: [rank])
+    monkeypatch.setattr(integration, "gloo_all_gather", lambda row: [list(row)])
+    monkeypatch.setattr(integration, "gloo_gather_objects_to", lambda sample, dst: [sample])
+    profiler = install_straggler_profiler("actor", _args(num_rollout=4))
+    names = [
+        "forward-send",
+        "forward-compute",
+        "forward-send-forward-recv",
+        "optimizer-copy-to-main-grad",
+        "optimizer-inner-step",
+    ]
+    try:
+        for step in range(4):
+            bracket(profiler.collector, names[0], phase="forward_only")
+            for name in names[1:]:
+                bracket(profiler.collector, name)
+            profiler.rollout_end(step)
+        assert profiler.collector.health.errors_total == 0
+    finally:
+        profiler.collector.close()
+    warmup, sampled = received
+    assert warmup == (0, 0, None)
+    assert sampled[:2] == (2, 0) and sampled[2].records
+    # The two optim timers share their segment and phase. Forward-only uses the same indices as training.
+    indices = [megatron_adapter.MEGATRON_TIMER_INDICES[name] for name in names]
+    assert list(sampled[2].records[2::7]) == indices
+    path = tmp_path / "straggler_trace_rollout000002.json"
+    assert list(tmp_path.iterdir()) == ([path] if write_files else [])
+    if write_files:
+        events = json.loads(path.read_text())["traceEvents"]
+        timers = [e["args"] for e in sorted(events, key=lambda e: e.get("ts", 0)) if "name_index" in e.get("args", {})]
+        assert [a["name"] for a in timers] == names
+        assert [a["name_index"] for a in timers] == indices
 
 
 # Megatron's schedule table for 4 micro-batches over 2 model chunks, in groups of 2.

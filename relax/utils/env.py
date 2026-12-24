@@ -373,11 +373,13 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_STRAGGLER_PERSIST_WINDOWS = EnvProperty("RELAX_STRAGGLER_PERSIST_WINDOWS", int, 3)
     RELAX_STRAGGLER_RECOVER_WINDOWS = EnvProperty("RELAX_STRAGGLER_RECOVER_WINDOWS", int, 2)
     RELAX_STRAGGLER_GATHER_TIMEOUT_S = EnvProperty("RELAX_STRAGGLER_GATHER_TIMEOUT_S", float, 60.0)
-    # Sampled-step traces: written by the primary rank (default: straggler/ under --timeline-dump-dir,
-    # off without either), newest TRACE_KEEP files kept.
+    # Forward only the list of names. Each rank reads the values from its own environment.
+    RELAX_STRAGGLER_RANK_META_ENV_VARS = EnvProperty("RELAX_STRAGGLER_RANK_META_ENV_VARS", str, "", propagate=True)
+    # The primary can write sampled steps to files, a custom TraceSink, or both.
     RELAX_STRAGGLER_TRACE_DIR = EnvProperty("RELAX_STRAGGLER_TRACE_DIR", str, "")
     RELAX_STRAGGLER_TRACE_KEEP = EnvProperty("RELAX_STRAGGLER_TRACE_KEEP", int, 50)
-    # Level at start (0 paused, 1 coarse, 2 detail, 3 modules; -1: detail with a trace directory, else
+    RELAX_STRAGGLER_TRACE_SINK_PATH = EnvProperty("RELAX_STRAGGLER_TRACE_SINK_PATH", str, "")
+    # Level at start (0 paused, 1 coarse, 2 detail, 3 modules; -1: detail with a trace output, else
     # coarse), and how often the primary rank polls the metrics service for a level change.
     RELAX_STRAGGLER_LEVEL = EnvProperty("RELAX_STRAGGLER_LEVEL", int, -1)
     RELAX_STRAGGLER_CONTROL_POLL_S = EnvProperty("RELAX_STRAGGLER_CONTROL_POLL_S", float, 5.0)

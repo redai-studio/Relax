@@ -31,9 +31,10 @@ class _Sink:
         self.clock += 1
         return self.clock
 
-    def push(self, segment, layer, start, end, cpu_ms):
-        name, backward = module_block(MODULE_NAMES, segment)
-        self.pushed.append((f"{name}_{'bwd' if backward else 'fwd'}", layer, start, end))
+    def push(self, segment, layer, name, start, end, cpu_ms):
+        assert name == -1
+        block, backward = module_block(MODULE_NAMES, segment)
+        self.pushed.append((f"{block}_{'bwd' if backward else 'fwd'}", layer, start, end))
 
     def discard_event(self, event):
         self.discarded.append(event)

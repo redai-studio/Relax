@@ -33,9 +33,11 @@ env_vars:
 | `RELAX_STRAGGLER_PERSIST_WINDOWS` | int | 3 | 连续多少个窗口异常才告警，用来过滤一次性抖动；必须 ≥ 1。 |
 | `RELAX_STRAGGLER_RECOVER_WINDOWS` | int | 2 | 连续多少个正常窗口才解除告警；「不确定」的窗口不算正常；必须 ≥ 1。 |
 | `RELAX_STRAGGLER_GATHER_TIMEOUT_S` | float | 60.0 | 分析器专用 Gloo 组的超时（秒），只决定某个 rank 进程消失时其余 rank 最多等多久。 |
-| `RELAX_STRAGGLER_TRACE_DIR` | str | 空 | 采样步 trace 的输出目录；不设时用 `--timeline-dump-dir` 下的 `straggler/`，两者都没有就不写 trace。 |
+| `RELAX_STRAGGLER_TRACE_DIR` | str | 空 | 采样步 trace 文件目录。默认使用 `--timeline-dump-dir` 下的 `straggler/`，均未设置时不写文件。 |
+| `RELAX_STRAGGLER_TRACE_SINK_PATH` | str | 空 | `TraceSink` 函数路径，如 `my_plugin.export`。可单独使用，也可与文件同时启用。 |
+| `RELAX_STRAGGLER_RANK_META_ENV_VARS` | str | 空 | 逗号分隔的变量名，如 `POD_NAME,HOST_IP`。只向 Ray 传递名单，每个 rank 初始化时从本进程读取，写入 `RankMeta.envs`。跳过未设置的变量，按 Relax 的敏感名称规则脱敏。请勿指定凭据。 |
 | `RELAX_STRAGGLER_TRACE_KEEP` | int | 50 | 保留最新的多少个 trace 文件。 |
-| `RELAX_STRAGGLER_LEVEL` | int | −1 | 启动级别（见「级别」）；−1 表示有 trace 目录且不超过 256 个 rank 时为 2，否则为 1。 |
+| `RELAX_STRAGGLER_LEVEL` | int | −1 | 启动级别（见「级别」）。−1 表示配置了 trace 目录或自定义 sink 且不超过 256 个 rank 时为 2，否则为 1。 |
 | `RELAX_STRAGGLER_CONTROL_POLL_S` | float | 5.0 | primary 向 metrics service 查询级别的间隔（秒）。 |
 
 `REPORT_INTERVAL` 是告警时延和开销之间的取舍。告警要连续 `PERSIST_WINDOWS` 个窗口，默认 10 时约 21–30 个 rollout，设为 1 时 3–4 个（Qwen3-0.6B DP8 两次运行，40 个 rollout 的正常运行没有误报）。每个窗口有一笔固定开销：一次统计 gather（8 卡约 1 ms，两机 16 卡 1.3–6.5 ms），开 trace 时再加一次设备同步（约 1 ms）、采样步的 gather 和一个 trace 文件，合计约 3 ms，摊到每个 rollout 是 3 ms / `REPORT_INTERVAL`。
@@ -45,7 +47,9 @@ env_vars:
 
 默认值不会按 rollout 时长自动调整，运行中也不能改：各 rank 必须在同一个 rollout 参加 gather，而各 rank 本地测到的时长可能不同。
 
-开启后，每个 actor 进程启动时打印一行 `Straggler profiler enabled: report_interval=… primary=… level=… control=… trace_dir=… meta=RankMeta(…)`，`trace_dir=-` 表示不写 trace。critic、reference 和 `actor_fwd` 不跑训练步，不做分析。
+开启后，每个 actor 进程启动时打印一行 `Straggler profiler enabled: report_interval=… primary=… level=… control=… trace_dir=… meta=RankMeta(…)`，`trace_dir=-` 表示不写 trace 文件。critic、reference 和 `actor_fwd` 不跑训练步，不做分析。
+
+自定义 `TraceSink` 收到的 `RankMeta.gpu_uuid` 是当前 CUDA 设备的 UUID，无法获取时为空字符串。`RankMeta.envs` 默认是空字典，启动日志不打印其中的内容。
 
 ## 级别
 
@@ -53,10 +57,10 @@ env_vars:
 | --- | --- |
 | 0 `paused` | 不计时、不判定，告警的连续计数冻结；标量只有 `straggler/control/level` |
 | 1 `coarse` | 窗口统计和判定 |
-| 2 `detail` | 再加采样步 trace；需要 trace 目录，没有时按 `coarse` 运行 |
-| 3 `modules` | 再加模块计时：只在采样步进行，只写进 trace，不进窗口统计和判定；需要 trace 目录，只能显式设置 |
+| 2 `detail` | 再加采样步 trace |
+| 3 `modules` | 再加模块计时，只在采样步进行，只写进 trace，不进窗口统计和判定。需显式设置 |
 
-有 trace 目录时启动级别就是 `detail`，可以一直开着（开销见「开销」）；`modules` 开销更高，只在排查问题时临时打开。
+`detail` 和 `modules` 需要 trace 目录或自定义 sink，否则按 `coarse` 运行。`detail` 可以一直开着（开销见「开销」）。`modules` 开销更高，只在排查问题时临时打开。
 
 启动级别由 `RELAX_STRAGGLER_LEVEL` 决定。开启 `--use-metrics-service` 时，把 `HEAD_NODE` 设为 head 节点的可访问地址；训练中可以在浏览器打开 `http://${HEAD_NODE}:8000/metrics/straggler` 点按钮切换，也可以直接发请求：
 
@@ -160,6 +164,10 @@ closed; their time lands in the next window
 | `trace/{ranks,module_brackets,align_spread_ms,clock_offset_ms_max,unaligned_hosts,bubble_excess_ms_max,bubble_excess_rank}` | 采样步 trace 的统计，见下节 |
 
 ### 采样步 trace（Perfetto）
+
+primary 在初始化时加载一次自定义 sink 函数。后台分析线程在每个采样窗口结束后调用 `sink(traces, meta, first_rollout)`。前两个列表按全局 rank 对齐，缺失的样本为 `None`，预热窗口所有样本均为 `None`。请只读输入并尽快返回标量字典（可为空），耗时 I/O 交给 sink 自己的后台线程。双写时，同名指标以文件输出为准。
+
+`RankTrace.records` 每条记录包含 7 个 float32，依次为 `segment`、`phase`、`name`、`micro_batch`、`tokens`、`start_ms`、`end_ms`。
 
 有 trace 目录时，从第二个窗口起，每个窗口的第一个 rollout（采样步）写成一个 `straggler_trace_rollout{N}.json`，用 [ui.perfetto.dev](https://ui.perfetto.dev) 打开；不需要 metrics service。
 
