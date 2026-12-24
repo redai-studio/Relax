@@ -16,8 +16,6 @@ import torch
 def mixed_dispatcher(monkeypatch):
     """Import the dispatcher on CPU-only hosts without importing Triton
     kernels."""
-    from relax.utils.env import Envs
-
     monkeypatch.delenv("RELAX_QWEN38_QSA_MIXED_FLASH_MAX_LEN", raising=False)
     monkeypatch.setenv("RELAX_QWEN38_QSA_MIXED_LONG_BACKEND", "grouped")
     prefix = "relax.models.qwen3_8.ops.qsa_mixed_ops"
@@ -37,7 +35,6 @@ def mixed_dispatcher(monkeypatch):
         imports.setitem(sys.modules, geometry_spec.name, geometry)
         geometry_spec.loader.exec_module(geometry)
         spec.loader.exec_module(mixed)
-    assert mixed.Envs is Envs
     return mixed
 
 
@@ -70,15 +67,17 @@ def test_grouped_long_geometry_contract(monkeypatch, mixed_dispatcher, q_heads, 
 
 
 @pytest.mark.parametrize(
-    "length,expected",
+    "width,length,expected",
     [
-        (2051, "auto"),
-        (2052, "grouped"),
-        (16384, "grouped"),
-        (16385, "grouped"),
+        (12, 11, "auto"),
+        (12, 12, "grouped"),
+        (2052, 2051, "auto"),
+        (2052, 2052, "grouped"),
+        (2052, 16384, "grouped"),
+        (2052, 16385, "grouped"),
     ],
 )
-def test_mixed_threshold_keeps_dense_short_and_routes_sparse(monkeypatch, mixed_dispatcher, length, expected):
+def test_mixed_threshold_keeps_dense_short_and_routes_sparse(monkeypatch, mixed_dispatcher, width, length, expected):
     mixed = mixed_dispatcher
     seen = []
 
@@ -93,7 +92,7 @@ def test_mixed_threshold_keeps_dense_short_and_routes_sparse(monkeypatch, mixed_
     monkeypatch.setattr(mixed, "long_attention", call("grouped"))
     q = torch.empty(length, 12, 256, device="meta")
     kv = torch.empty(length, 1, 256, device="meta")
-    indices = torch.empty(length, 2052, dtype=torch.int32, device="meta")
+    indices = torch.empty(length, width, dtype=torch.int32, device="meta")
     assert mixed.attention(q, kv, kv, indices, 256**-0.5) is q
     assert seen == [expected]
 

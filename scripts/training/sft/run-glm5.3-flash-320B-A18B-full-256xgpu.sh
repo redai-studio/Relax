@@ -144,7 +144,7 @@ PERF_ARGS=(
     --disable-weights-backuper
     # GLM Flash DSA selection reuse currently requires LoRA SFT.
     # Disable the async Inductor process pool to avoid fork deadlocks during cold compilation.
-    --train-env-vars "{\"PYTORCH_CUDA_ALLOC_CONF\":\"expandable_segments:True\",\"CUDA_MODULE_LOADING\":\"${CUDA_MODULE_LOADING:-EAGER}\",\"TORCHINDUCTOR_COMPILE_THREADS\":\"${TORCHINDUCTOR_COMPILE_THREADS:-1}\",\"RELAX_SFT_SELECTIVE_LOGITS\":\"${RELAX_SFT_SELECTIVE_LOGITS:-1}\",\"RELAX_GLM53_DSA_SELECTION_REUSE\":\"0\",\"RELAX_SFT_FUSED_LINEAR_CE\":\"${RELAX_SFT_FUSED_LINEAR_CE:-0}\"}"
+    --train-env-vars "{\"PYTORCH_CUDA_ALLOC_CONF\":\"expandable_segments:True\",\"CUDA_MODULE_LOADING\":\"${CUDA_MODULE_LOADING:-EAGER}\",\"TORCHINDUCTOR_COMPILE_THREADS\":\"${TORCHINDUCTOR_COMPILE_THREADS:-1}\",\"RELAX_SFT_SELECTIVE_LOGITS\":\"${RELAX_SFT_SELECTIVE_LOGITS:-1}\",\"RELAX_GLM53_DSA_SELECTION_REUSE\":\"0\",\"RELAX_SFT_FUSED_LINEAR_CE\":\"${RELAX_SFT_FUSED_LINEAR_CE:-0}\",\"RELAX_QWEN38_FLA_CONV_CACHE_REUSE\":\"${RELAX_QWEN38_FLA_CONV_CACHE_REUSE:-1}\"}"
     --calculate-per-token-loss
     --empty-unused-memory-level "${EMPTY_UNUSED_MEMORY_LEVEL:-1}"
     --attention-backend flash

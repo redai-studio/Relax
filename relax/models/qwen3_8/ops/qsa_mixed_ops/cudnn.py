@@ -18,7 +18,7 @@ from relax.models.qwen3_8.ops.qsa_mixed_ops.geometry import validate_geometry
 from relax.utils.env import Envs
 
 
-def document_groups(bounds: tuple[int, ...], total: int) -> tuple[tuple, tuple]:
+def document_groups(bounds: tuple[int, ...], total: int, dense_limit: int = 2051) -> tuple[tuple, tuple]:
     """Use the same dense causal boundary as the original mixed0 backend."""
     if (
         not isinstance(bounds, tuple)
@@ -28,11 +28,11 @@ def document_groups(bounds: tuple[int, ...], total: int) -> tuple[tuple, tuple]:
         or any(type(value) is not int for value in bounds)
         or any(left > right for left, right in zip(bounds, bounds[1:]))
     ):
-        raise ValueError("Flash/cuDNN mixed attention requires exact producer CPU boundaries")
+        raise ValueError("Mixed QSA requires exact producer CPU boundaries")
     flash_max_len = Envs.RELAX_QWEN38_QSA_MIXED_FLASH_MAX_LEN
     if flash_max_len == -1:
-        flash_max_len = 2051
-    if not 0 <= flash_max_len <= 2051:
+        flash_max_len = dense_limit
+    if not 0 <= flash_max_len <= dense_limit:
         raise ValueError("Mixed QSA Flash maximum length exceeds the dense selector budget")
     short, long = [], []
     for start, end in zip(bounds, bounds[1:]):
