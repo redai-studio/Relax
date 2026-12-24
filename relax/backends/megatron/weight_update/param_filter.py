@@ -16,14 +16,6 @@ class WeightSyncFilter:
         self.patterns: list[re.Pattern[str]] = []
         self._frozen_qwen_ple = args.qwen_ple_skip_frozen_sync
         self._hf_ple = getattr(args, "rollout_load_frozen_ple_from_hf", False)
-        self._same_hf_source = getattr(args, "_rollout_ple_matches_hf", False)
-        if self._same_hf_source:
-            from ..checkpoint import is_megatron_checkpoint
-
-            # Recovery can change the actor's load path after HF validation.
-            load = getattr(args, "load", None)
-            if getattr(args, "ckpt_step", None) or (load and is_megatron_checkpoint(load)):
-                self._same_hf_source = False
         self._model = model
         self._fsdp_turbo = args.train_backend == "fsdp_turbo"
         self.completed: set[str] = set()
@@ -37,10 +29,6 @@ class WeightSyncFilter:
             from .qwen_ple_filter import frozen_hf_ple_skip_pattern
 
             self.patterns.append(re.compile(frozen_hf_ple_skip_pattern(self._model, process_group)))
-            # Seed only the original policy. A later reset or a different
-            # consumer must still complete a full synchronization.
-            if self._same_hf_source:
-                self.completed.add("rollout")
             self._hf_ple = False
         if self._frozen_qwen_ple:
             from .qwen_ple_filter import frozen_qwen_ple_skip_pattern

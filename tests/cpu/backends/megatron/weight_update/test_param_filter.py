@@ -110,8 +110,8 @@ def test_default_filter_needs_no_extra_collectives(monkeypatch):
     assert not policy.should_skip("anything")
 
 
-@pytest.mark.parametrize("source", ["hf", "native", "explicit_step", "recovery"])
-def test_frozen_ple_bootstraps_only_a_matching_hf_rollout(arguments_module, monkeypatch, tmp_path, source):
+@pytest.mark.parametrize("source", ["hf", "worker_hf", "native", "explicit_step", "recovery"])
+def test_frozen_ple_requires_first_successful_sync(arguments_module, monkeypatch, tmp_path, source):
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
     arguments_module.RouterArgs = SimpleNamespace(add_cli_args=lambda parser, **kwargs: parser)
     parser = ArgumentParser()
@@ -129,13 +129,25 @@ def test_frozen_ple_bootstraps_only_a_matching_hf_rollout(arguments_module, monk
     args.hf_checkpoint, args.ref_load = str(hf), None
     args.load = str(saved if source in ("native", "explicit_step") else hf)
     args.ckpt_step = 7 if source == "explicit_step" else None
+    if source == "explicit_step":
+        ref = tmp_path / "ref"
+        ref.mkdir()
+        (ref / "config.json").write_text("{}")
+        args.ref_load = str(ref)
+    worker_hf = tmp_path / "worker_hf"
+    if source == "worker_hf":
+        args.load = str(worker_hf)
+
     arguments_module._validate_rollout_ple_from_hf(args)
+    if source == "worker_hf":
+        # Only the training worker can see this HF checkpoint.
+        worker_hf.mkdir()
+        (worker_hf / "config.json").write_text("{}")
     if source == "recovery":
         args.save = str(saved)
         args.no_save_optim = args.no_save_rng = False
         recovery_load_path(args)
         assert args.load == str(saved)
-    resume = source != "hf"
 
     model = torch.nn.Module()
     model.ple = torch.nn.Module()
@@ -143,15 +155,14 @@ def test_frozen_ple_bootstraps_only_a_matching_hf_rollout(arguments_module, monk
     policy = WeightSyncFilter(args, [model])
     name = "language_model.decoder.layers.1.ple.ple_embedding.weight"
     policy.begin(("rollout",), object())
-    assert policy.should_skip(name) is (not resume)
-    assert not policy.should_skip("language_model.decoder.layers.1.ple.projection.weight")
-    if resume:
-        # A failed first attempt must not authorize skipping the next transfer.
-        policy.begin(("rollout",), object())
-        assert not policy.should_skip(name)
+    assert not policy.should_skip(name)
+    # A failed first attempt must not authorize skipping the next transfer.
+    policy.begin(("rollout",), object())
+    assert not policy.should_skip(name)
     policy.complete(("rollout",))
     policy.begin(("rollout",), object())
     assert policy.should_skip(name)
+    assert not policy.should_skip("language_model.decoder.layers.1.ple.projection.weight")
     policy.reset("rollout")
     policy.begin(("rollout",), object())
     assert not policy.should_skip(name)

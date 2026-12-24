@@ -1207,8 +1207,8 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             parser.add_argument(
                 "--rollout-load-frozen-ple-from-hf",
                 action="store_true",
-                help="Load frozen Qwen PLE tables from the same HF checkpoint on the actor and rollout. "
-                "A native checkpoint resume or a replacement consumer requires a full sync first.",
+                help="Load frozen Qwen PLE tables from the HF checkpoint on rollout. "
+                "Skip them only after the first successful full sync to each rollout engine.",
             )
             parser.add_argument(
                 "--qwen-ple-skip-frozen-sync",
@@ -3496,16 +3496,13 @@ def _validate_rollout_ple_from_hf(args: argparse.Namespace) -> None:
 
     from relax.backends.megatron.checkpoint import _is_hf_checkpoint, _select_hf_load_source, is_megatron_checkpoint
 
-    # The actor may restore PLE from DCP even when the driver environment says
-    # it is absent. Only a verified HF start can skip the initial rollout sync.
-    args._rollout_ple_matches_hf = False
-    if args.load and is_megatron_checkpoint(args.load):
+    # An explicit Megatron step does not require a latest-iteration tracker.
+    if getattr(args, "ckpt_step", None) or (args.load and is_megatron_checkpoint(args.load)):
         return
     load_path = args.load if args.load and _is_hf_checkpoint(args.load) else None
     actor_source = _select_hf_load_source(args, load_path)
     if os.path.realpath(actor_source) != os.path.realpath(args.hf_checkpoint):
         raise ValueError(f"{option} requires the actor to load --hf-checkpoint")
-    args._rollout_ple_matches_hf = _is_hf_checkpoint(actor_source)
 
 
 def _resolve_eval_datasets(args) -> list[EvalDatasetConfig]:
