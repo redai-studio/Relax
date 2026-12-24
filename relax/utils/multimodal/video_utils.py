@@ -114,7 +114,7 @@ def smart_video_nframes(
     total_frames = video_meta["total_num_frames"]
 
     nframes = info.get("nframes", total_frames / video_fps * fps)
-    nframes = min(min(max(nframes, min_frames), max_frames), total_frames)
+    nframes = min(max(nframes, min_frames), max_frames, total_frames)
     nframes = round(nframes / frame_factor) * frame_factor
 
     if not (frame_factor <= nframes and nframes <= total_frames):
