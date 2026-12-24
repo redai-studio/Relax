@@ -8,10 +8,8 @@ from unittest.mock import Mock
 
 import pytest
 
-import relax.core.controller as controller_module
-
-
-Controller = controller_module.Controller
+from relax.core import controller as controller_module
+from relax.core.controller import Controller
 
 
 @pytest.mark.parametrize("restarting, fail_finish", [(False, False), (False, True), (True, False)])
