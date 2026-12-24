@@ -85,7 +85,6 @@ def test_explicit_env_value_is_preserved(clean_env, tmp_path):
 def _affinity_parser():
     import argparse
 
-    pytest.importorskip("sglang.srt.server_args")
     from relax.utils.arguments import get_slime_extra_args_provider
 
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
