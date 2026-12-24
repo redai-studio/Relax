@@ -181,7 +181,6 @@ class MetricsService:
         rank/group), MetricsService is a single Ray Serve replica that only
         needs basic project and run name configuration.
         """
-
         if config.wandb_mode:
             os.environ["WANDB_MODE"] = config.wandb_mode
 

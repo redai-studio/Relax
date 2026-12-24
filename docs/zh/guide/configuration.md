@@ -570,6 +570,7 @@ SFT 还会用到通用的[数据配置](#数据配置)参数，特别是 `--inpu
 | 参数 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
 | `--eval-interval` | int | None | 在线 RL 按 rollout 轮数计算评估间隔，离线训练按已完成的优化器 step 数计算。 |
+| `--eval-rollout-start-ratio` | float [0, 1] | None | Megatron Colocate / Hybrid 的内置普通 RL 和 Agentic 采样。普通 RL 默认 1，支持并行的 Agentic 默认 0。0 立即并行，1 等评测结束。设为 0.5 时，本轮所有评测集共计完成至少一半样本才开始训练采样。按过滤后的样本数计入重复采样，按组返回时整组计数，不等待后台打分。显式设置正数时，Hybrid 不跨评测轮提前启动下一批。 |
 | `--eval-prompt-data` | str (列表) | None | 评估数据集，格式：`dataset_name /path/to/data.jsonl`，可指定多对 |
 | `--eval-config` | str | None | 在线 RL 的 OmegaConf YAML/JSON 评估配置，设置时覆盖 `--eval-prompt-data`。离线训练使用 `--eval-prompt-data` 或 `--eval-size`。 |
 | `--eval-function-path` | str | None | 评估生成函数路径。None 时使用 `--rollout-function-path` |

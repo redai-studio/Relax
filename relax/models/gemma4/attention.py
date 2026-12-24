@@ -21,7 +21,7 @@ Dispatch, CP == 1 only:
 
 import re
 from functools import lru_cache
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Callable
 
 import torch
 import torch.nn as nn
@@ -112,13 +112,13 @@ def _causal_block_mask(
 _GEMMA4_LAYER_INDEX_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 
 
-def gemma4_layer_index(param_name: str) -> Optional[int]:
+def gemma4_layer_index(param_name: str) -> int | None:
     """Extract the 0-based layer index from a Gemma-4 HF parameter name."""
     match = _GEMMA4_LAYER_INDEX_RE.search(param_name)
     return int(match.group(1)) if match is not None else None
 
 
-def gemma4_is_sliding_layer(config, layer_index: int) -> Optional[bool]:
+def gemma4_is_sliding_layer(config, layer_index: int) -> bool | None:
     """Return whether 0-based ``layer_index`` is a sliding-window layer.
 
     MoE providers encode the pattern in ``interleaved_attn_pattern`` (either a
@@ -155,7 +155,7 @@ def gemma4_is_sliding_layer(config, layer_index: int) -> Optional[bool]:
     return None
 
 
-def gemma4_omits_v_proj(mapping, megatron_module) -> Optional[bool]:
+def gemma4_omits_v_proj(mapping, megatron_module) -> bool | None:
     """Return whether a Gemma-4 QKV mapping omits ``v_proj``
     (``attention_k_eq_v`` on a non-sliding layer), ``False`` when V is
     independent or not Gemma-4 QKV, or ``None`` if Gemma-4 ``attention_k_eq_v``
@@ -279,8 +279,8 @@ class Gemma4CoreAttention(nn.Module):
         layer_number: int,
         attn_mask_type=None,
         attention_type: str = "self",
-        attention_dropout: Optional[float] = None,
-        softmax_scale: Optional[float] = None,
+        attention_dropout: float | None = None,
+        softmax_scale: float | None = None,
         **kwargs,
     ):
         super().__init__()

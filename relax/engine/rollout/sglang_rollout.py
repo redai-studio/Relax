@@ -8,6 +8,7 @@ import uuid
 from argparse import Namespace
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager, ExitStack, contextmanager
+from enum import Enum
 from itertools import groupby
 from time import monotonic
 from typing import Any
@@ -38,6 +39,7 @@ from relax.engine.rewards.async_eval import (
 )
 from relax.engine.rollout import on_policy_distillation as opd
 from relax.engine.rollout.base_types import RolloutFnEvalOutput, RolloutFnTrainOutput, request_slots
+from relax.engine.rollout.eval_overlap import eval_progress, overlaps_eval, wait_for_scheduled_eval
 from relax.engine.rollout.partial_genrm import PartialGenRM, PartialGenRMAborted
 from relax.engine.rollout.request_permit import GenerationAborted, InferencePermitManager
 from relax.engine.rollout.transfer_tasks import _await_with_transfers, _cancel_after_error, _settle_after_error
@@ -164,6 +166,7 @@ class GenerateState(metaclass=SingletonMeta):
                     logger.warning(f"Failed to create ProcessorPool, falling back to ThreadPoolExecutor: {e}")
 
         capacity = args.sglang_server_concurrency * args.rollout_num_gpus // args.rollout_num_gpus_per_engine
+        self.eval_abort_lock = asyncio.Lock()
         self.permit_manager = InferencePermitManager(capacity)
         # Backward-compatible alias: same underlying semaphore, so the session-level
         # lock path behaves exactly as before. Custom multi-turn rollouts should use
@@ -213,7 +216,7 @@ class GenerateState(metaclass=SingletonMeta):
         docs/{zh,en}/guide/customize-training.md.
         """
         _ensure_not_holding_session_lock()
-        return self.permit_manager.permit(abort_check=lambda: self.aborted)
+        return self.permit_manager.permit(abort_check=lambda: self.aborted and not _dispatch_evaluation.get())
 
     async def post_generate(self, url: str, payload: dict, headers: dict | None = None) -> dict:
         """Acquire a per-request permit, honor abort, then POST to the engine.
@@ -296,6 +299,7 @@ async def _run_image_processor(
         from relax.utils.data.processing_utils import (
             adapt_processor_kwargs,
             expand_kimi_k25_placeholders,
+            extract_processor_input_ids,
             remap_mm_train_inputs,
         )
 
@@ -309,11 +313,7 @@ async def _run_image_processor(
                 },
             )
             processor_output = state.processor(text=prompt, **adapted)
-            prompt_ids = processor_output["input_ids"][0]
-            # K2.x adapt_processor_kwargs forces return_tensors="pt", so
-            # input_ids is a 1D Tensor; downstream sample.tokens contract is list[int].
-            if isinstance(prompt_ids, torch.Tensor):
-                prompt_ids = prompt_ids.tolist()
+            prompt_ids = extract_processor_input_ids(processor_output)
             train_inputs = {
                 k: (torch.from_numpy(v) if isinstance(v, np.ndarray) else v)
                 for k, v in processor_output.items()
@@ -386,6 +386,16 @@ def _decode_rollout_indexer_topk(meta_info: dict[str, Any], num_rows: int) -> np
     return values.reshape(num_rows, values.size // num_rows)
 
 
+class _RetryableNetworkError(Enum):
+    """Response failures that require aborting the old RID before resampling."""
+
+    READ = httpx.ReadError
+    REMOTE_PROTOCOL = httpx.RemoteProtocolError
+
+
+_RETRYABLE_NETWORK_ERRORS = tuple(error.value for error in _RetryableNetworkError)
+
+
 async def _abort_for_resample(args: Namespace, url: str, rid: str) -> None:
     # Use a separate control connection even when all generation slots are busy.
     async with httpx.AsyncClient(trust_env=False) as client:
@@ -443,10 +453,10 @@ async def _post_generation(
                 headers=headers,
                 fail_fast_no_workers=router_recovery_enabled,
             )
-        except httpx.HTTPStatusError as error:
-            if not evaluation and is_expected_sglang_499(error):
+        except (httpx.HTTPStatusError, *_RETRYABLE_NETWORK_ERRORS) as error:
+            if isinstance(error, httpx.HTTPStatusError) and not evaluation and is_expected_sglang_499(error):
                 raise GenerationAborted from error
-            if is_router_upstream_failure(error):
+            if isinstance(error, _RETRYABLE_NETWORK_ERRORS) or is_router_upstream_failure(error):
                 rid = payload["rid"]
                 if (
                     resamples >= max_resamples
@@ -467,7 +477,8 @@ async def _post_generation(
                 payload = generation_retry_payload(payload, after_no_workers=False)
                 resamples += 1
                 logger.warning(
-                    "SGLang upstream send failed, resampling %d/%d after abort: %s -> %s",
+                    "SGLang generation failed (%s), resampling %d/%d after abort: %s -> %s",
+                    type(error).__name__,
                     resamples,
                     max_resamples,
                     rid,
@@ -532,18 +543,16 @@ async def _generate(
     verify_image_prefix = (opd_enabled and _has_media) or image_policy
     if verify_image_prefix:
         image_inputs(sample.multimodal_inputs)
-    from relax.utils.data.kimi_k3 import encode_kimi_k3_rollout_prompt, is_kimi_k3_tokenizer
+    from relax.utils.data.processing_utils import encode_rollout_prompt
 
     if sample.prompt_token_ids is not None:
         tokenizer_prompt_ids = sample.prompt_token_ids.copy()
     elif preencoded_prompt_ids is not None:
         tokenizer_prompt_ids = preencoded_prompt_ids
-    elif is_kimi_k3_tokenizer(state.tokenizer):
-        tokenizer_prompt_ids = encode_kimi_k3_rollout_prompt(
+    else:
+        tokenizer_prompt_ids = encode_rollout_prompt(
             state.tokenizer, sample.prompt, len((sample.multimodal_inputs or {}).get("images") or [])
         )
-    else:
-        tokenizer_prompt_ids = state.tokenizer.encode(sample.prompt, add_special_tokens=False)
     if state.processor and _has_media:
         text, inputs = sample.prompt, sample.multimodal_inputs
         if sample.prompt_token_ids is not None:
@@ -824,7 +833,7 @@ async def _dispatch_generate(
     manages_permit = bool(getattr(custom_generate_func, "manages_inference_permit", False))
 
     async def _run() -> Sample | list[Sample]:
-        if state.aborted:
+        if state.aborted and not evaluation:
             sample.status = Sample.Status.ABORTED
             return sample
         with state.dp_rank_context() as _:
@@ -1256,7 +1265,8 @@ async def _generate_rollout_async(
     carry_across_steps = args.fully_async or args.partial_rollout
 
     is_final_backfill = args.fully_async and rollout_id >= args.num_rollout
-    strict_fill_current = args.fully_async and args.max_staleness == 0
+    # An eval boundary cannot borrow the next rollout to finish this batch.
+    strict_fill_current = args.fully_async and (args.max_staleness == 0 or wait_for_scheduled_eval(args, rollout_id))
 
     # target_data_size = how many groups this step COMMITS to the transfer queue:
     # current-partition target (rollout_batch_size) + previous-partition backfill
@@ -1556,7 +1566,12 @@ async def _generate_rollout_async(
 
     # there are still some unfinished requests, abort them
     # abort() returns (aborted_samples, completed_protected_samples)
-    new_aborted, completed_protected = await abort(args, rollout_id)
+    if overlaps_eval(args):
+        # abort_all affects every request on the worker, including eval.
+        async with state.eval_abort_lock:
+            new_aborted, completed_protected = await abort(args, rollout_id)
+    else:
+        new_aborted, completed_protected = await abort(args, rollout_id)
     for group in new_aborted + completed_protected:
         if not carry_across_steps:
             await replay_data_manager.discard_async(group)
@@ -1678,6 +1693,15 @@ EVAL_PROMPT_DATASET = {}
 
 async def eval_rollout(args: Namespace, rollout_id: int) -> tuple[RolloutFnEvalOutput, list[list[Sample]]]:
     state = GenerateState(args)
+    if overlaps_eval(args):
+        async with state.eval_abort_lock:
+            return await _eval_datasets(args, rollout_id, state)
+    return await _eval_datasets(args, rollout_id, state)
+
+
+async def _eval_datasets(
+    args: Namespace, rollout_id: int, state: GenerateState
+) -> tuple[RolloutFnEvalOutput, list[list[Sample]]]:
     # Increment evaluating counter so that abort() knows to wait for eval to finish.
     # This prevents abort_all from killing in-flight eval requests on SGLang workers.
     state.evaluating += 1
@@ -1728,6 +1752,9 @@ async def eval_rollout_single_dataset(
             system_prompt=args.system_prompt,
         )
     dataset = EVAL_PROMPT_DATASET[cache_key]
+    admission = eval_progress.get()
+    if admission is not None:
+        admission.register(len(dataset.samples) * dataset_cfg.n_samples_per_eval_prompt)
 
     base_sampling_params = dict(
         temperature=dataset_cfg.temperature,
@@ -1770,6 +1797,8 @@ async def eval_rollout_single_dataset(
         pbar = tqdm(total=len(tasks), desc=f"Eval {dataset_cfg.name}", disable=not do_print)
         for coro in asyncio.as_completed(tasks):
             group = await coro
+            if admission is not None:
+                admission.advance(dataset_cfg.n_samples_per_eval_prompt)
             pbar.update(1)
             if do_print and group:
                 sample = group[0]
@@ -1806,6 +1835,8 @@ async def eval_rollout_single_dataset(
         pbar = tqdm(total=len(tasks), desc=f"Eval {dataset_cfg.name}", disable=not do_print)
         for coro in asyncio.as_completed(tasks):
             sample = await coro
+            if admission is not None:
+                admission.advance()
             if do_print:
                 logger.info(
                     "eval_rollout_single_dataset example data: "
