@@ -10,10 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from relax.engine.sft.data_pipeline_config import configure_sft_data_pipeline
-from tests.cpu.utils.test_arguments_opd_teacher_colocate import arguments_module as _arguments_module_fixture
-
-
-arguments_module = _arguments_module_fixture
+from tests.cpu.utils.test_arguments_opd_teacher_colocate import arguments_module as arguments_module
 
 
 def make_args(**overrides):
