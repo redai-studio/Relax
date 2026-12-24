@@ -848,7 +848,7 @@ async def transfer_batch_to_data_system(
         )
         # Flatten nested groups of samples into a single list
         while isinstance(batch_samples[0], list):
-            batch_samples = sum(batch_samples, [])
+            batch_samples = [sample for group in batch_samples for sample in group]
         global CURRENT_ROLLOUT_BATCH
         CURRENT_ROLLOUT_BATCH.extend(batch_samples)
         handoff = PendingSampleWrite(replay_data_manager, batch_samples)
@@ -979,7 +979,7 @@ def compute_dp_size(config) -> int:
     return dp_size
 
 
-def get_ray_accelerator_kwargs(num_accelerator: int | float) -> Dict:
+def get_ray_accelerator_kwargs(num_accelerator: float) -> Dict:
     accelerator_kwargs = {}
     accelerator_name = get_ray_accelerator_name()
     if accelerator_name == "GPU":

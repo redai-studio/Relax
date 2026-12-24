@@ -1,9 +1,5 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-import os
-from pathlib import Path
-from typing import Any
-
 import pytest
 from PIL import Image
 
@@ -11,102 +7,63 @@ from relax.utils.data.data_utils import check_sample_length
 from relax.utils.types import Sample
 
 
-@pytest.fixture(scope="module")
-def qwen3_tokenizer():
-    model_path = os.environ.get("RELAX_TEST_QWEN3_4B")
-    if not model_path or not Path(model_path).is_dir():
-        pytest.skip("Qwen3-4B is unavailable; set RELAX_TEST_QWEN3_4B to its local directory")
-    try:
-        from transformers import AutoTokenizer
-    except ImportError as exc:
-        pytest.skip(f"transformers AutoTokenizer unavailable: {exc}")
-    return AutoTokenizer.from_pretrained(model_path, local_files_only=True, trust_remote_code=True)
+IMAGE_PROMPT = "<|vision_start|><|image_pad|><|vision_end|> Describe"
 
 
 @pytest.fixture(scope="module")
-def qwen3_vl_processor():
-    model_path = os.environ.get("RELAX_TEST_QWEN3_VL_4B")
-    if not model_path or not Path(model_path).is_dir():
-        pytest.skip("Qwen3-VL-4B-Instruct is unavailable; set RELAX_TEST_QWEN3_VL_4B to its local directory")
-    try:
-        from transformers import AutoProcessor
-    except ImportError as exc:
-        pytest.skip(f"transformers AutoProcessor unavailable: {exc}")
-    return AutoProcessor.from_pretrained(model_path, local_files_only=True, trust_remote_code=True)
+def tokenizer():
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import WhitespaceSplit
+    from transformers import PreTrainedTokenizerFast
 
-
-def _render_image_prompt(processor: Any, image: Image.Image) -> str:
-    messages = [
-        {
-            "role": "user",
-            "content": [
-                {"type": "image", "image": image},
-                {"type": "text", "text": "Describe the image."},
-            ],
-        }
-    ]
-    prompt = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-    assert isinstance(prompt, str)
-    return prompt
-
-
-def _multimodal_token_count(processor: Any, prompt: str, image: Image.Image) -> int:
-    return len(processor(text=prompt, images=[image])["input_ids"][0])
-
-
-def test_multimodal_processor_expands_image_tokens(qwen3_vl_processor):
-    image = Image.new("RGB", (224, 224), (32, 96, 160))
-    prompt = _render_image_prompt(qwen3_vl_processor, image)
-
-    text_token_count = len(qwen3_vl_processor.tokenizer(prompt, add_special_tokens=False)["input_ids"])
-    multimodal_token_count = _multimodal_token_count(qwen3_vl_processor, prompt, image)
-
-    assert multimodal_token_count > text_token_count
-
-
-def test_multimodal_length_boundary_is_inclusive(qwen3_vl_processor):
-    image = Image.new("RGB", (224, 224), (32, 96, 160))
-    prompt = _render_image_prompt(qwen3_vl_processor, image)
-    sample = Sample(prompt=prompt, multimodal_inputs={"images": [image]})
-    actual_length = _multimodal_token_count(qwen3_vl_processor, prompt, image)
-
-    assert check_sample_length(
-        sample,
-        qwen3_vl_processor.tokenizer,
-        qwen3_vl_processor,
-        max_length=actual_length,
-    )
-    assert not check_sample_length(
-        sample,
-        qwen3_vl_processor.tokenizer,
-        qwen3_vl_processor,
-        max_length=actual_length - 1,
+    backend = Tokenizer(WordLevel({"<unk>": 0, "Describe": 1, "this": 2, "image": 3}, unk_token="<unk>"))
+    backend.pre_tokenizer = WhitespaceSplit()
+    return PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        unk_token="<unk>",
+        additional_special_tokens=["<|image_pad|>", "<|video_pad|>", "<|vision_start|>", "<|vision_end|>"],
     )
 
 
-def test_larger_image_resolution_produces_more_tokens(qwen3_vl_processor):
-    small_image = Image.new("RGB", (224, 224), (32, 96, 160))
-    large_image = Image.new("RGB", (448, 448), (32, 96, 160))
-    prompt = _render_image_prompt(qwen3_vl_processor, small_image)
+@pytest.fixture(scope="module")
+def qwen3_vl_processor(tokenizer):
+    from transformers import Qwen2VLImageProcessor, Qwen3VLProcessor, Qwen3VLVideoProcessor
 
-    small_length = _multimodal_token_count(qwen3_vl_processor, prompt, small_image)
-    large_length = _multimodal_token_count(qwen3_vl_processor, prompt, large_image)
-
-    assert large_length > small_length
-
-    sample = Sample(prompt=prompt, multimodal_inputs={"images": [large_image]})
-    assert not check_sample_length(
-        sample,
-        qwen3_vl_processor.tokenizer,
-        qwen3_vl_processor,
-        max_length=small_length,
+    return Qwen3VLProcessor(
+        image_processor=Qwen2VLImageProcessor(patch_size=16, merge_size=2),
+        tokenizer=tokenizer,
+        video_processor=Qwen3VLVideoProcessor(),
     )
 
 
-def test_text_prompt_length_boundary_without_processor(qwen3_tokenizer):
-    prompt = "Compare two integers and explain the answer. " * 8
-    sample = Sample(prompt=prompt)
-    actual_length = len(qwen3_tokenizer(prompt, add_special_tokens=False)["input_ids"])
+def _image_sample(side: int) -> Sample:
+    image = Image.new("RGB", (side, side), (32, 96, 160))
+    return Sample(prompt=IMAGE_PROMPT, multimodal_inputs={"images": [image]})
 
-    assert check_sample_length(sample, qwen3_tokenizer, processor=None, max_length=actual_length)
-    assert not check_sample_length(sample, qwen3_tokenizer, processor=None, max_length=actual_length - 1)
+
+def test_multimodal_processor_expands_image_tokens(tokenizer, qwen3_vl_processor):
+    sample = _image_sample(224)
+    text_length = len(tokenizer(sample.prompt, add_special_tokens=False)["input_ids"])
+    assert check_sample_length(sample, tokenizer, processor=None, max_length=text_length)
+    assert not check_sample_length(sample, tokenizer, qwen3_vl_processor, max_length=text_length)
+
+
+def test_multimodal_length_boundary_is_inclusive(tokenizer, qwen3_vl_processor):
+    sample = _image_sample(224)
+    # 16px patches merged in 2x2 groups give 7x7 image tokens, plus two vision delimiters and one word.
+    length = 7 * 7 + 3
+    assert check_sample_length(sample, tokenizer, qwen3_vl_processor, max_length=length)
+    assert not check_sample_length(sample, tokenizer, qwen3_vl_processor, max_length=length - 1)
+
+
+def test_larger_image_resolution_produces_more_tokens(tokenizer, qwen3_vl_processor):
+    # The same prompt fits with a 7x7 image grid but not with a 14x14 grid.
+    assert check_sample_length(_image_sample(224), tokenizer, qwen3_vl_processor, max_length=100)
+    assert not check_sample_length(_image_sample(448), tokenizer, qwen3_vl_processor, max_length=100)
+
+
+def test_text_prompt_length_boundary_without_processor(tokenizer):
+    sample = Sample(prompt="Describe this image")
+    assert check_sample_length(sample, tokenizer, processor=None, max_length=3)
+    assert not check_sample_length(sample, tokenizer, processor=None, max_length=2)
