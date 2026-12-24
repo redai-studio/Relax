@@ -28,7 +28,7 @@
 
 import os
 from contextlib import nullcontext
-from typing import Any, ContextManager, Iterator, List, Optional, Protocol, Tuple
+from typing import Any, ContextManager, Iterator, Optional, Protocol
 
 import torch
 
@@ -142,7 +142,7 @@ class _SelectiveOffloadStrategy:
     """Selective, application-level CPU offload of the live Megatron train
     state."""
 
-    def __init__(self, model: Optional[List], optimizer, args) -> None:
+    def __init__(self, model: Optional[list], optimizer, args) -> None:
         self.model = model
         self.optimizer = optimizer
         self._actor_weights_pending_release = False
@@ -207,7 +207,7 @@ class _SelectiveOffloadStrategy:
                 for buffer in buffers:
                     yield buffer
 
-    def _iter_fsdp_buffers(self) -> Iterator[Tuple[object, bool]]:
+    def _iter_fsdp_buffers(self) -> Iterator[tuple[object, bool]]:
         """Yield Megatron-FSDP persistent buffers and whether their data must
         survive.
 
@@ -235,7 +235,7 @@ class _SelectiveOffloadStrategy:
                 if grad_buffer is not None:
                     yield grad_buffer, False
 
-    def _iter_unique_fsdp_storages(self) -> Iterator[Tuple[object, bool]]:
+    def _iter_unique_fsdp_storages(self) -> Iterator[tuple[object, bool]]:
         """Yield one representative for each live FSDP storage allocation.
 
         Megatron-FSDP packs several gradient buffers into one dtype-level
@@ -639,7 +639,7 @@ class MegatronTrainStateOffloader:
     is a no-op.
     """
 
-    def __init__(self, model: Optional[List], optimizer, args) -> None:
+    def __init__(self, model: Optional[list], optimizer, args) -> None:
         self.enabled: bool = bool(args.offload_train)
         self.uses_tms: bool = False
 
