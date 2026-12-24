@@ -299,6 +299,7 @@ values = {
     "RELAX_KIMI_K31_DSA_QUERY_CHUNK_SIZE": "8192", "RELAX_KIMI_K3_EXPERT_SPLIT": "1",
 }
 values = {key: os.environ.get(key, default) for key, default in values.items()}
+values["CUDA_DEVICE_MAX_CONNECTIONS"] = os.environ["KIMI_CUDA_DEVICE_MAX_CONNECTIONS"]
 if "RELAX_SKIP_NONFINITE_GRAD" in os.environ:
     values["RELAX_SKIP_NONFINITE_GRAD"] = os.environ["RELAX_SKIP_NONFINITE_GRAD"]
 values.update(json.loads(os.environ.get("TRAIN_ENV_VARS") or "{}"))

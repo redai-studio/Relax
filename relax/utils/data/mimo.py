@@ -47,8 +47,15 @@ def visible_content_token_spans(
     if (chat_template_kwargs or {}).get("enable_thinking") is False and not prefilled_open:
         prefilled_closed = True
 
+    first_tool = token_ids.index(tool, 0, end) if tool in token_ids[:end] else end
     if prefilled_closed:
-        start = 0
+        if open_id is not None and open_id in token_ids[:first_tool]:
+            open_idx = token_ids.index(open_id, 0, first_tool)
+            if close not in token_ids[open_idx + 1 : first_tool]:
+                return []
+            start = token_ids.index(close, open_idx + 1, first_tool) + 1
+        else:
+            start = 0
     elif close in token_ids[:end]:
         start = token_ids.index(close, 0, end) + 1
     elif generation_prompt is not None and not prefilled_open and (open_id is None or open_id not in token_ids[:end]):

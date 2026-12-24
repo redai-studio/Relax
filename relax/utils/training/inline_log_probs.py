@@ -81,6 +81,10 @@ def can_reuse_colocate_log_probs(
         invalid.append("moe_router_load_balancing_type")
     if set(backup_tags) - {"actor"}:
         invalid.append("reference, teacher, or old-actor weights")
+    if getattr(args, "use_rollout_entropy", False):
+        invalid.append("use_rollout_entropy")
+    if (getattr(args, "lora_rank", 0) or 0) > 0 and (getattr(args, "lora_dropout", 0.0) or 0.0) != 0.0:
+        invalid.append("lora_dropout")
     if rollout_data_postprocess is not None:
         invalid.append("rollout_data_postprocess")
     return not invalid
@@ -112,6 +116,7 @@ def colocate_custom_loss_inline_log_probs_blockers(
         "not_use_critic": not getattr(args, "use_critic", False),
         "not_use_opd": not getattr(args, "use_opd", False),
         "not_use_rollout_logprobs": not getattr(args, "use_rollout_logprobs", False),
+        "not_use_rollout_entropy": not getattr(args, "use_rollout_entropy", False),
         "not_partial_rollout": not getattr(args, "partial_rollout", False),
         "not_dynamic_cp": not getattr(args, "dynamic_context_parallel", False),
         "not_dynamic_gbs": not getattr(args, "use_dynamic_global_batch_size", False),
@@ -128,6 +133,8 @@ def colocate_custom_loss_inline_log_probs_blockers(
         "steps_per_rollout_1": getattr(args, "num_steps_per_rollout", None) in (None, 1),
         "hidden_dropout_0": getattr(args, "hidden_dropout", None) == 0.0,
         "attn_dropout_0": getattr(args, "attention_dropout", None) == 0.0,
+        "no_lora_dropout": (getattr(args, "lora_rank", 0) or 0) <= 0
+        or (getattr(args, "lora_dropout", 0.0) or 0.0) == 0.0,
         "no_moe_input_jitter": getattr(args, "moe_input_jitter_eps", None) is None,
         "no_forced_load_balancing": not getattr(args, "moe_router_force_load_balancing", False),
         "no_forced_biased_routing": getattr(args, "moe_router_force_biased", None) is None,

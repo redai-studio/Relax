@@ -300,6 +300,7 @@ def test_custom_loss_opt_in_allows_pp_cp_and_ref_backup(monkeypatch):
         ("fully_async", True, "not_fully_async"),
         ("use_routing_replay", True, "not_routing_replay"),
         ("use_rollout_logprobs", True, "not_use_rollout_logprobs"),
+        ("use_rollout_entropy", True, "not_use_rollout_entropy"),
         ("custom_megatron_before_train_step_hook_path", "pkg.mutate", "no_before_train_step_hook"),
         ("loss_type", "policy_loss", "custom_loss"),
         ("kl_coef", 0.01, "kl_coef_0"),
@@ -327,6 +328,27 @@ def test_custom_loss_opt_in_rejects_unsafe_configs(name, value, expected):
 
 
 def test_custom_loss_opt_in_rejects_multi_step_extra_backups_and_postprocess():
+    actor = _custom_loss_actor()
+    actor.args.lora_rank = 16
+    actor.args.lora_dropout = 0.1
+    assert colocate_custom_loss_inline_log_probs_blockers(
+        actor.args, [28], backup_tags=["actor", "ref"], rollout_data_postprocess=None
+    ) == ["no_lora_dropout"]
+    actor.args.lora_dropout = 0.0
+    assert (
+        colocate_custom_loss_inline_log_probs_blockers(
+            actor.args, [28], backup_tags=["actor", "ref"], rollout_data_postprocess=None
+        )
+        == []
+    )
+    actor.args.lora_rank = 0
+    actor.args.lora_dropout = 0.1
+    assert (
+        colocate_custom_loss_inline_log_probs_blockers(
+            actor.args, [28], backup_tags=["actor", "ref"], rollout_data_postprocess=None
+        )
+        == []
+    )
     actor = _custom_loss_actor()
     assert colocate_custom_loss_inline_log_probs_blockers(
         actor.args, [14, 14], backup_tags=["actor", "ref"], rollout_data_postprocess=None

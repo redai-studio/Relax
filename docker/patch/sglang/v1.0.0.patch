@@ -11996,7 +11996,7 @@ diff --git a/python/sglang/srt/multimodal/processors/glm4v.py b/python/sglang/sr
 index d4545e2..116db23 100644
 --- a/python/sglang/srt/multimodal/processors/glm4v.py
 +++ b/python/sglang/srt/multimodal/processors/glm4v.py
-@@ -586,2 +586,23 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
+@@ -586,2 +586,52 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
 
 +    def get_mm_data(self, prompt, embeddings, img_grid_thw=None, **kwargs):
 +        if isinstance(embeddings, torch.Tensor):
@@ -12018,6 +12018,35 @@ index d4545e2..116db23 100644
 +        output.mrope_positions = positions.squeeze(1)
 +        output.mrope_position_delta = delta
 +        return output
++
++    async def process_and_combine_mm_data_async(self, base_output, mm_tokens, **kwargs):
++        items, ids, features = await super().process_and_combine_mm_data_async(
++            base_output, mm_tokens, **kwargs
++        )
++        if getattr(self.hf_config, "model_type", None) != "glm5_next":
++            return items, ids, features
++        from sglang.srt.environ import envs
++
++        mask = getattr(features, "attention_mask", None)
++        if (
++            envs.SGLANG_MM_AVOID_RETOKENIZE.get()
++            and not self.preserve_processor_input_ids
++            and isinstance(base_output.input_ids, list)
++            and base_output.images
++            and not base_output.videos
++            and not base_output.audios
++            and mask is not None
++            and mask.ndim == 2
++            and mask.shape[0] == 1
++            and ids.ndim == 1
++            and mask.shape[1] != ids.numel()
++        ):
++            # SGLang expanded the original token IDs but kept the HF
++            # retokenization mask. This serving path handles one unpadded prompt.
++            if not bool((mask == 1).all()):
++                raise ValueError("GLM image prompt has a misaligned padded attention mask")
++            features["attention_mask"] = mask.new_ones((1, ids.numel()))
++        return items, ids, features
 +
      def compute_mrope_positions(self, input_ids, mm_items):
 diff --git a/python/sglang/srt/multimodal/processors/qwen_vl.py b/python/sglang/srt/multimodal/processors/qwen_vl.py

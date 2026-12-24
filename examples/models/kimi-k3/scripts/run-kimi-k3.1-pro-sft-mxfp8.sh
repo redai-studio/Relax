@@ -222,6 +222,7 @@ values = {
     "MEGATRON_SYNC_SAVE_STAGE_BYTES": "1073741824",
 }
 values = {key: os.environ.get(key, default) for key, default in values.items()}
+values["CUDA_DEVICE_MAX_CONNECTIONS"] = os.environ["KIMI_CUDA_DEVICE_MAX_CONNECTIONS"]
 values.update(json.loads(os.environ.get("TRAIN_ENV_VARS") or "{}"))
 print(json.dumps(values))
 PYENV

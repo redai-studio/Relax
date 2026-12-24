@@ -8,12 +8,10 @@ import asyncio
 import base64
 import io
 import json
-import os
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import AsyncMock
 
 import pytest
 import torch
@@ -24,8 +22,6 @@ from transformers import PreTrainedTokenizerFast
 from relax.agentic.pipeline.runtime import SGLangMessageCompiler
 from relax.agentic.session.service import _decode_response_payload
 from relax.agentic.session.state import SessionForest, _multimodal_inputs_from_messages
-from relax.backends.sglang import model_launch_adapters
-from relax.backends.sglang.glm53_flash import launch as glm53_launch
 from relax.models.glm53_flash import limit_indexer_workspace
 from relax.utils.data import glm53, kimi_k3, mimo, minimax
 from relax.utils.data.processing_utils import extract_processor_input_ids, order_tool_result_messages
@@ -58,7 +54,6 @@ def test_model_assets_dispatch_registry() -> None:
     glm_assets = get_model_assets("glm5_next")
     assert glm_assets is not None
     assert glm_assets.AGENTIC_CHAT_TEMPLATE is glm53
-    assert glm_assets.SGLANG_LAUNCH_ADAPTER == "relax.backends.sglang.glm53_flash.launch"
     assert glm_assets.AGENTIC_DEFAULT_CHAT_TEMPLATE_KWARGS == {"reasoning_effort": "low"}
     assert glm_assets.AGENTIC_DEFAULT_REASONING_PARSER == "glm45"
     assert glm_assets.AGENTIC_DEFAULT_TOOL_CALL_PARSER == "glm47"
@@ -310,34 +305,7 @@ def test_order_tool_result_messages_and_glm53_helpers(monkeypatch: pytest.Monkey
     assert "force_reasoning" not in seen_kwargs[1]
 
 
-def test_glm53_sglang_launch_adapter_and_kpool_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    (tmp_path / "config.json").write_text(json.dumps({"model_type": "glm5_next"}))
-    assert model_launch_adapters(str(tmp_path), hook="configure_policy") == (glm53_launch,)
-    assert isinstance(glm53_launch.POLICY_ENV_VARS, tuple)
-    assert isinstance(glm53_launch.MODEL_CONFIG_FIELDS, tuple)
-
-    monkeypatch.delenv("SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE", raising=False)
-    args = SimpleNamespace(sglang_external_model_package=None)
-    glm53_launch.configure_policy(args, {})
-    assert os.environ["SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"] == glm53_launch.PROCESSOR_PACKAGE
-    env = {"SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE": glm53_launch.PROCESSOR_PACKAGE}
-    glm53_launch.clear_policy_settings(args, env, keep_model_package=True)
-    assert "SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE" in env
-    glm53_launch.clear_policy_settings(args, env, keep_model_package=False)
-    assert "SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE" not in env
-
-    custom_env = {"SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE": "custom.pkg"}
-    glm53_launch.clear_policy_settings(args, custom_env, keep_model_package=False)
-    assert custom_env["SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"] == "custom.pkg"
-
-    monkeypatch.delenv("SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE", raising=False)
-    glm53_launch.configure_policy(SimpleNamespace(sglang_external_model_package="user.ext"), {})
-    assert "SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE" not in os.environ
-
-    monkeypatch.setenv("SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE", "user.mm.pkg")
-    glm53_launch.configure_policy(args, {})
-    assert os.environ["SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"] == "user.mm.pkg"
-
+def test_glm53_kpool_workspace_cap(monkeypatch: pytest.MonkeyPatch) -> None:
     dsa = ModuleType("megatron.core.transformer.experimental_attention_variant.dsa")
     monkeypatch.setattr(dsa, "_KPOOL_SCORE_CHUNK_BYTES", 2 * 1024**3, raising=False)
     monkeypatch.setitem(sys.modules, "megatron.core.transformer.experimental_attention_variant.dsa", dsa)
@@ -388,48 +356,6 @@ def test_glm53_vision_checkpointing_preserves_gradients() -> None:
         actual_grad = dict(tower.named_parameters())[name].grad
         assert actual_grad is not None
         torch.testing.assert_close(actual_grad, grad)
-
-
-@pytest.mark.parametrize("length_offset", [-1, 0, 1])
-def test_glm53_sglang_processor_aligns_attention_mask(monkeypatch: pytest.MonkeyPatch, length_offset: int) -> None:
-    glm5_next_mod = pytest.importorskip("sglang.srt.models.glm5_next")
-    target_model = glm5_next_mod.Glm5NextForConditionalGeneration
-    from sglang.srt.managers import multimodal_processor as registry
-    from sglang.srt.multimodal.processors.glm4v import Glm4vImageProcessor
-    from transformers.feature_extraction_utils import BatchFeature
-
-    from relax.backends.sglang.glm53_flash.processors.glm53 import Glm53ImageProcessor
-
-    monkeypatch.setattr(
-        registry, "PROCESSOR_MAPPING", {model: Glm4vImageProcessor for model in Glm4vImageProcessor.models}
-    )
-    registry.import_processors(glm53_launch.PROCESSOR_PACKAGE, overwrite=True)
-    assert registry.PROCESSOR_MAPPING[target_model] is Glm53ImageProcessor
-    for model in Glm4vImageProcessor.models:
-        expected = Glm53ImageProcessor if model is target_model else Glm4vImageProcessor
-        assert registry.PROCESSOR_MAPPING[model] is expected
-
-    monkeypatch.setenv("SGLANG_MM_AVOID_RETOKENIZE", "1")
-    ids = torch.tensor([5, 99, 99, 99, 99, 6])
-    mask = torch.ones(1, ids.numel() + length_offset, dtype=torch.long)
-    features = BatchFeature({"attention_mask": mask})
-    items = [object()]
-    monkeypatch.setattr(
-        Glm4vImageProcessor,
-        "process_and_combine_mm_data_async",
-        AsyncMock(return_value=(items, ids, features)),
-    )
-    base = SimpleNamespace(input_ids=[5, 99, 6], images=[object()], videos=[], audios=[])
-    processor = Glm53ImageProcessor.__new__(Glm53ImageProcessor)
-    processor.preserve_processor_input_ids = False
-    actual_items, actual_ids, actual_features = asyncio.run(processor.process_and_combine_mm_data_async(base, None))
-    assert actual_items is items and actual_ids is ids
-    assert tuple(actual_features.attention_mask.shape) == (1, ids.numel())
-    if length_offset:
-        mask[0, 0] = 0
-        features["attention_mask"] = mask
-        with pytest.raises(ValueError, match="misaligned padded"):
-            asyncio.run(processor.process_and_combine_mm_data_async(base, None))
 
 
 def test_visible_content_token_spans_and_trace_export() -> None:
@@ -582,6 +508,27 @@ def test_visible_content_token_spans_and_trace_export() -> None:
         )
         == []
     )
+    assert mimo.visible_content_token_spans(
+        mimo_tok,
+        mimo_tok.convert_tokens_to_ids(["<think>", "same", "</think>", "answer", "<|im_end|>"]),
+        chat_template_kwargs={"enable_thinking": False},
+        generation_prompt="assistant\n<think></think>",
+    ) == [(3, 4)]
+    assert (
+        mimo.visible_content_token_spans(
+            mimo_tok,
+            mimo_tok.convert_tokens_to_ids(["<think>", "same", "<|im_end|>"]),
+            chat_template_kwargs={"enable_thinking": False},
+            generation_prompt="assistant\n<think></think>",
+        )
+        == []
+    )
+    assert mimo.visible_content_token_spans(
+        mimo_tok,
+        mimo_tok.convert_tokens_to_ids(["answer", "<tool_call>", "<think>", "same", "<|im_end|>"]),
+        chat_template_kwargs={"enable_thinking": False},
+        generation_prompt="assistant\n<think></think>",
+    ) == [(0, 1)]
 
     mm_tok = _make_word_tokenizer(
         ["prefix", "answer", "tool", "after", " "],

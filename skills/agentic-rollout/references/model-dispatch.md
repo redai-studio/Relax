@@ -32,7 +32,7 @@ Keep `assets.py` fast and safe to import in CPU-only launcher and test processes
 | `MODEL_TYPES` | Yes | `tuple[str, ...]` matching HF `config.json["model_type"]` (for example `("kimi_k3", "kimi_k31")`) | `relax.utils.model_assets` |
 | `AGENTIC_CHAT_TEMPLATE` | No | Module (typically `relax.utils.data.<model>`) implementing one or more optional hooks below | `SGLangMessageCompiler`, `AgenticSessionShard` |
 | `AGENTIC_TOOL_PARSER` | No | `(model_dir, module_name)` tuple loaded via `load_model_assets(*tool_parser)` when a model needs a custom tool-parser helper | `SGLangMessageCompiler`, `_decode_response_payload` |
-| `SGLANG_LAUNCH_ADAPTER` | No | Dotted module path (for example `"relax.backends.sglang.glm53_flash.launch"`) | `relax.backends.sglang.model_launch_adapters` |
+| `SGLANG_LAUNCH_ADAPTER` | No | Dotted module path (for example `"relax.backends.sglang.deepseekv41.launch"`) | `relax.backends.sglang.model_launch_adapters` |
 | `AGENTIC_DEFAULT_CHAT_TEMPLATE_KWARGS` | No | `dict[str, Any]` advisory default template kwargs for launchers/recipes | Optional launcher metadata (does not alter `relax/utils/arguments.py` defaults or override explicit flags) |
 | `AGENTIC_DEFAULT_REASONING_PARSER` | No | `str` advisory default `--agentic-reasoning-parser` name | Optional launcher metadata (same caveat as above) |
 | `AGENTIC_DEFAULT_TOOL_CALL_PARSER` | No | `str` advisory default `--agentic-tool-call-parser` name | Optional launcher metadata (same caveat as above) |
@@ -68,7 +68,7 @@ Every hook on `AGENTIC_CHAT_TEMPLATE` is optional and resolved via `getattr` / `
 
 ## `SGLANG_LAUNCH_ADAPTER` contract
 
-When a model needs SGLang engine environment variables, extra config fields, or an external multimodal processor without modifying Docker SGLang patches, place the adapter under `relax/backends/sglang/<model>/launch.py` (modeled on `relax/backends/sglang/deepseekv41/launch.py` and `relax/backends/sglang/glm53_flash/launch.py`):
+When a model needs SGLang engine environment variables, extra config fields, or an external multimodal processor without modifying Docker SGLang patches, place the adapter under `relax/backends/sglang/<model>/launch.py` (modeled on `relax/backends/sglang/deepseekv41/launch.py`):
 
 - Define `POLICY_ENV_VARS: tuple[str, ...]` and `MODEL_CONFIG_FIELDS: tuple[str, ...]` (empty tuples when unused).
 - Implement `configure_policy(args, kwargs) -> None` to apply policy-engine settings. Respect explicit user overrides (for example check `args.sglang_external_model_package` and an already-set `SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE` before setting your package).
@@ -97,4 +97,4 @@ External harnesses and launch toolchains should stay model-agnostic:
 2. Guard only genuinely unavailable upstream `transformers` / `sglang` model imports with `pytest.importorskip`; do not mock away the contract being tested.
 3. Confirm `relax/agentic/` contains no new references to the model name or `model_type`.
 
-Source anchors: `relax/utils/model_assets.py`, `relax/utils/data/processing_utils.py`, `relax/agentic/pipeline/chat_template.py`, `relax/agentic/pipeline/runtime.py`, `relax/agentic/session/service.py`, `relax/agentic/session/state.py`, `relax/backends/sglang/__init__.py`, `relax/models/kimi_k3/assets.py`, `relax/models/glm53_flash/assets.py`, `relax/backends/sglang/glm53_flash/launch.py`, and `tests/cpu/agentic/test_model_asset_dispatch.py`.
+Source anchors: `relax/utils/model_assets.py`, `relax/utils/data/processing_utils.py`, `relax/agentic/pipeline/chat_template.py`, `relax/agentic/pipeline/runtime.py`, `relax/agentic/session/service.py`, `relax/agentic/session/state.py`, `relax/backends/sglang/__init__.py`, `relax/models/kimi_k3/assets.py`, `relax/models/glm53_flash/assets.py`, `relax/backends/sglang/deepseekv41/launch.py`, and `tests/cpu/agentic/test_model_asset_dispatch.py`.

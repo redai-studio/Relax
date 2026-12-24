@@ -177,7 +177,7 @@ FSDP 后端直接使用 HuggingFace 模型，权重名就是 HF 原生名称，*
 - **SGLang 启动与多模态 processor**（`relax/backends/sglang/<model>/launch.py` 与隔离的 `processors/` 子包）：实现 `POLICY_ENV_VARS`、`MODEL_CONFIG_FIELDS`、`configure_policy`、`clear_policy_settings`，尊重用户显式覆盖且不导入训练运行时模块。
 - **训练后端钩子**（如 workspace 限制、vision tower gradient checkpointing）：放在 `relax/models/<model>/` 并从 `relax/backends/megatron/` 等后端入口调用，不暴露给外部 agent 工具链。
 
-完整字段签名、外部 harness 消费方式与单测验收见 [model-dispatch.md](../agentic-rollout/references/model-dispatch.md)（参考实现：`relax/models/kimi_k3/assets.py`、`relax/models/glm53_flash/assets.py`、`relax/backends/sglang/glm53_flash/launch.py`）。
+完整字段签名、外部 harness 消费方式与单测验收见 [model-dispatch.md](../agentic-rollout/references/model-dispatch.md)（参考实现：`relax/models/kimi_k3/assets.py`、`relax/models/glm53_flash/assets.py`、`relax/backends/sglang/deepseekv41/launch.py`）。
 
 ## Common Pitfalls
 
