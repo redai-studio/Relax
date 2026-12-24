@@ -960,3 +960,18 @@ index 18cb5ef..0e15d79 100644
 +            args.async_strategy = "mcore"
 
      # Inference args
+diff --git a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py b/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
+index c87ccd5ff..4a0203033 100644
+--- a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
++++ b/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
+@@ -379,6 +379,10 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
+         """
+         for param, fp32_param in self.param_to_fp32_param.items():
+             fp32_param.data.copy_(param)
++        # Native FP32 parameters also have independent CPU copies after offload.
++        for param, cpu_param in self.gpu_params_map_cpu_copy.items():
++            if param not in self.param_to_fp32_param:
++                cpu_param.data.copy_(param)
+
+     def _register_load_state_dict_hooks(self):
+         def pre_load_state_dict_hook(self, state_dict):
