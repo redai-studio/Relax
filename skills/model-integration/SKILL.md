@@ -1,6 +1,6 @@
 ---
 name: model-integration
-description: Guide for integrating a new model into Relax. Use when adding a model architecture, validating SFT chat templates, tool boundaries or loss masks, writing weight converters, adapting TP sharding, or debugging weight synchronization. Covers Megatron bridge and raw modes and the FSDP backend.
+description: Guide for integrating a new model into Relax. Use when adding a model architecture, validating SFT chat templates, tool boundaries or loss masks, writing weight converters, adapting TP sharding, enabling FSDPTurbo Shard P2P weight sync, or debugging weight synchronization. Covers Megatron bridge and raw modes, FSDP, and FSDPTurbo backends.
 ---
 
 # Model Integration Guide
@@ -14,7 +14,8 @@ Relax 支持两种训练后端和两种执行模式，新模型接入需根据�
 |              | Colocate (共卡)                             | Fully-Async (全异步)                            |
 |--------------|---------------------------------------------|-------------------------------------------------|
 | **Megatron** | Bridge 自动转换；Actor/Rollout 时分共享 GPU | Bridge 或 raw 转换；独立 GPU 集群，DCS 权重同步 |
-| **FSDP**     | HF 原生权重名，DTensor 自动 redistribute    | 暂不支持                                        |
+| **FSDP**      | HF 原生权重名，DTensor 自动 redistribute                                                              | 暂不支持                                        |
+| **FSDPTurbo** | DTensor 分片；支持 Shard P2P 直传（私有融合/改名见 [FSDPTurbo Shard P2P](references/fsdp-turbo-shard-p2p.md)） | 暂不支持                                        |
 
 ### 决策树
 
@@ -246,3 +247,4 @@ convert_to_global_name=args.megatron_to_hf_mode == "raw"
 
 - `references/examples.md` — 完整代码样例：简单/复杂转换器、自定义 TP 逻辑、注册、脚本模板
 - `references/sft-chat-alignment.md` — 对话和工具轨迹的模板、训练标签与推理前缀验收
+- `references/fsdp-turbo-shard-p2p.md` — FSDPTurbo 模型开启 Shard P2P 权重同步的导出描述符适配、910C 关键配置、覆盖率优化与验收清单

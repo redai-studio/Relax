@@ -295,6 +295,45 @@ def test_sglang_npu_format_guard_and_post_load_refresh(monkeypatch: pytest.Monke
 
     dm = _DummyModel()
     assert ldr.inspect_unsafe_npu_format_params(dm) == ["experts.w2_weight"]
+
+    # Patched SGLang Turbo image: BF16, gated, non-padded, moe_tp_size=1 NZ experts
+    # marked with `_sglang_npu_fractal_nz` safely fall back to native NZ reload, while
+    # unsupported layouts (moe_tp_size > 1, padded) remain rejected.
+    UnquantMethod = type("UnquantizedFusedMoEMethod", (), {})
+
+    class _PatchedNzModel(torch.nn.Module):
+        def __init__(self, *, moe_tp_size: int = 1, padded: bool = False) -> None:
+            super().__init__()
+            exp = type("_FakeFusedMoE", (torch.nn.Module,), {})()
+            exp.quant_method = UnquantMethod()
+            exp.moe_runner_config = SimpleNamespace(is_gated=True)
+            exp.use_padded_loading = padded
+            exp.use_presharded_weights = False
+            exp.moe_tp_size = moe_tp_size
+            self.experts = exp
+
+        def named_parameters(self, prefix: str = "", recurse: bool = True, remove_duplicate: bool = True):
+            del prefix, recurse, remove_duplicate
+            nz_bf16 = SimpleNamespace(
+                device=SimpleNamespace(type="npu"),
+                dtype=torch.bfloat16,
+                ndim=3,
+                _sglang_npu_fractal_nz=True,
+                _fake_nz=True,
+            )
+            yield "experts.w13_weight", nz_bf16
+            yield "experts.w2_weight", nz_bf16
+
+    assert ldr.inspect_unsafe_npu_format_params(_PatchedNzModel(moe_tp_size=1, padded=False)) == []
+    assert ldr.inspect_unsafe_npu_format_params(_PatchedNzModel(moe_tp_size=2, padded=False)) == [
+        "experts.w13_weight",
+        "experts.w2_weight",
+    ]
+    assert ldr.inspect_unsafe_npu_format_params(_PatchedNzModel(moe_tp_size=1, padded=True)) == [
+        "experts.w13_weight",
+        "experts.w2_weight",
+    ]
+
     ldr._run_native_post_load_refresh(dm)
     assert calls == ["post_load_weights"]
 
@@ -523,25 +562,31 @@ def test_colocate_driver_npu_gates_and_retire() -> None:
 def test_weight_update_mode_skip_and_param_caps(monkeypatch: pytest.MonkeyPatch) -> None:
     wu = _load_weight_update()
 
+    # Regression: skipping a direct-synced param shifts chunk boundaries, yet fallback
+    # MLA q_a_proj + kv_a_proj_with_mqa halves must still land in the same RPC chunk.
     params = [
+        ("model.model.layers.0.mlp.a", torch.nn.Parameter(torch.ones(4, 4, dtype=torch.bfloat16))),
+        ("model.model.layers.0.mlp.b_direct", torch.nn.Parameter(torch.ones(4, 4, dtype=torch.bfloat16))),
         ("model.model.layers.0.self_attn.q_a_proj.weight", torch.nn.Parameter(torch.ones(4, 4, dtype=torch.bfloat16))),
         (
             "model.model.layers.0.self_attn.kv_a_proj_with_mqa.weight",
             torch.nn.Parameter(torch.ones(4, 4, dtype=torch.bfloat16)),
         ),
-        ("model.model.layers.0.mlp.w", torch.nn.Parameter(torch.ones(4, 4, dtype=torch.bfloat16))),
     ]
     chunks = list(
         wu._iter_weight_chunks(
             lambda: iter(params),
-            buffer_size_bytes=1024,
+            buffer_size_bytes=64,
             device=torch.device("cpu"),
-            skip_raw_params=frozenset({"model.model.layers.0.mlp.w"}),
+            skip_raw_params=frozenset({"model.model.layers.0.mlp.b_direct"}),
         )
     )
-    assert len(chunks) == 1 and [n for n, _ in chunks[0]] == [
-        "model.layers.0.self_attn.q_a_proj.weight",
-        "model.layers.0.self_attn.kv_a_proj_with_mqa.weight",
+    assert [[n for n, _ in c] for c in chunks] == [
+        ["model.layers.0.mlp.a"],
+        [
+            "model.layers.0.self_attn.q_a_proj.weight",
+            "model.layers.0.self_attn.kv_a_proj_with_mqa.weight",
+        ],
     ]
 
     args = SimpleNamespace(

@@ -409,8 +409,11 @@ def _iter_weight_chunks(
     DTensor fused expert tensors to the separate per-expert stream; a fused
     expert that somehow never became a DTensor stays here as a plain tensor.
     """
+    from relax.distributed.checkpoint_service.backends.shard_p2p.fsdp_turbo_source import _mla_a_proj_pair_key
+
     chunk: list[tuple[str, torch.Tensor]] = []
     chunk_bytes = 0
+    pending_mla: dict[str, tuple[str, torch.Tensor, int]] = {}
     for raw_name, param in named_params_getter():
         if skip_raw_params and raw_name in skip_raw_params:
             continue
@@ -440,12 +443,31 @@ def _iter_weight_chunks(
             tensor = tensor.to(device=device, dtype=(target_dtype if cast else tensor.dtype))
         tensor = tensor.contiguous()
         item_bytes = tensor.numel() * tensor.element_size()
-        if chunk and chunk_bytes + item_bytes > buffer_size_bytes:
+        pair_key = _mla_a_proj_pair_key(name)
+        if pair_key is not None:
+            partner = pending_mla.pop(pair_key, None)
+            if partner is None:
+                pending_mla[pair_key] = (name, tensor, item_bytes)
+                continue
+            p_name, p_tensor, p_bytes = partner
+            items = [(p_name, p_tensor), (name, tensor)]
+            group_bytes = p_bytes + item_bytes
+        else:
+            items = [(name, tensor)]
+            group_bytes = item_bytes
+        if chunk and chunk_bytes + group_bytes > buffer_size_bytes:
             yield chunk
             chunk = []
             chunk_bytes = 0
-        chunk.append((name, tensor))
-        chunk_bytes += item_bytes
+        chunk.extend(items)
+        chunk_bytes += group_bytes
+    for p_name, p_tensor, p_bytes in pending_mla.values():
+        if chunk and chunk_bytes + p_bytes > buffer_size_bytes:
+            yield chunk
+            chunk = []
+            chunk_bytes = 0
+        chunk.append((p_name, p_tensor))
+        chunk_bytes += p_bytes
     if chunk:
         yield chunk
 

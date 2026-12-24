@@ -268,9 +268,30 @@ def _find_aliased_params(
     return aliased
 
 
+def _supports_native_nz_reload(mod: torch.nn.Module, param: torch.Tensor) -> bool:
+    """Return True when SGLang's native FusedMoE loader safely hot-reloads
+    this NPU ``FRACTAL_NZ`` weight in place without corrupting its layout."""
+    method = getattr(mod, "quant_method", None)
+    if getattr(method, "supports_nz_weight_reload", False):
+        return True
+    # Relax's patched SGLang Turbo image stamps `_sglang_npu_fractal_nz` and
+    # unpacks/repacks BF16, gated, non-padded, non-presharded, moe_tp_size=1
+    # UnquantizedFusedMoEMethod experts in place during native hot-reload.
+    return (
+        bool(getattr(param, "_sglang_npu_fractal_nz", False))
+        and type(method).__name__ == "UnquantizedFusedMoEMethod"
+        and getattr(param, "dtype", None) == torch.bfloat16
+        and getattr(param, "ndim", None) == 3
+        and getattr(getattr(mod, "moe_runner_config", None), "is_gated", False) is True
+        and not getattr(mod, "use_padded_loading", False)
+        and not getattr(mod, "use_presharded_weights", False)
+        and getattr(mod, "moe_tp_size", None) == 1
+    )
+
+
 def inspect_unsafe_npu_format_params(model: torch.nn.Module) -> list[str]:
     """Return any NPU `FusedMoE` weight parameters in non-ND / `FRACTAL_NZ`
-    format whose native loader does not declare safe NZ reload."""
+    format whose native loader does not support safe NZ hot-reload."""
     params = dict(model.named_parameters(remove_duplicate=False))
     if not any(param.device.type == "npu" for param in params.values()):
         return []
@@ -281,12 +302,15 @@ def inspect_unsafe_npu_format_params(model: torch.nn.Module) -> list[str]:
     for mod_name, mod in modules.items():
         if not (isinstance(mod, fused_moe_cls) if fused_moe_cls is not None else ("FusedMoE" in type(mod).__name__)):
             continue
-        if getattr(getattr(mod, "quant_method", None), "supports_nz_weight_reload", False):
-            continue
         for suffix in ("w13_weight", "w2_weight"):
             pname = f"{mod_name}.{suffix}" if mod_name else suffix
             param = params.get(pname)
-            if param is not None and param.device.type == "npu" and is_npu_fractal_nz(param):
+            if (
+                param is not None
+                and param.device.type == "npu"
+                and is_npu_fractal_nz(param)
+                and not _supports_native_nz_reload(mod, param)
+            ):
                 unsafe.append(pname)
     return sorted(unsafe)
 
