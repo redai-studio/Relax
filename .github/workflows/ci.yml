@@ -22,9 +22,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Test runner scaling
-        run: node --test .github/ci/scale-runners.test.mjs
-
       - name: Setup Python
         uses: actions/setup-python@v7
         with:

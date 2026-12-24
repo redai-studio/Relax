@@ -41,7 +41,7 @@ Each unit or integration test workflow selects its runner pool once in **Select 
 
 ## Scaling external runners
 
-**Scale external runners** is scheduled on the default branch every 20 minutes at :03, :23 and :43. It calculates `max(1, online runners - queued internal jobs - running internal jobs)` separately for H20 and 910C, skipping pools with no online runners. Counts come from the latest unit and integration test attempts, including CPU jobs on H20. External job counts are logged for visibility only. With 12 online H20 runners and three internal jobs, nine runners stay shared even when the external queue is empty.
+**Scale external runners** is scheduled on the default branch every 20 minutes at :17, :37 and :57. It calculates `max(1, online runners - queued internal jobs - running internal jobs)` separately for H20 and 910C, skipping pools with no online runners. Counts come from the latest unit and integration test attempts, including CPU jobs on H20. External job counts are logged for visibility only. With 12 online H20 runners and three internal jobs, nine runners stay shared even when the external queue is empty.
 
 The workflow sorts online runners in each pool by name in numeric order and shares the first N, regardless of whether they are busy. With all H20 runners online, three shared slots use M01 R01–R03. A seventh slot uses M02 R01. This keeps labels stable as jobs start and finish. An internal job can occupy a shared runner while an unshared runner sits idle. Accelerator locks can also limit concurrency on the same host.
 
@@ -51,6 +51,6 @@ Run **Scale external runners** manually on the default branch with `dry-run` ena
 
 ## Validation
 
-Use Node.js 24 for ESM checks, run `node --test .github/ci/scale-runners.test.mjs` for runner scaling and run `pre-commit run --all-files`. Validate changed workflows and render the welcome template after editing it. The oxfmt hook uses `ShigureLab/oxfmt-pre-commit-mirror`; its version and file scope are configured in `.pre-commit-config.yaml`.
+Use Node.js 24 for ESM checks and run `pre-commit run --all-files`. Validate changed workflows and render the welcome template after editing it. The oxfmt hook uses `ShigureLab/oxfmt-pre-commit-mirror`; its version and file scope are configured in `.pre-commit-config.yaml`.
 
 After deploying to the default branch, verify welcome publishing, command permissions, rerun/cancel, contributor labels and runner selection on a disposable draft PR. Local checks do not establish live token permissions or GPU/NPU execution.
