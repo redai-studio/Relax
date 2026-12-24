@@ -1999,6 +1999,21 @@ def mtp_only_loss_function(
     return loss, {"loss": loss.detach()}
 
 
+def _has_mtp_targets(batch: RolloutBatch) -> torch.Tensor:
+    """Check first-depth target availability on the unsliced per-document masks."""
+    # Full SFT masks already index next-token predictors. Response-only masks
+    # start at prompt_length - 1. Predictor zero has no preceding MTP row,
+    # and deeper predictions can only drop more targets at the document start.
+    masks = [
+        mask[1:] if total - response <= 1 else mask
+        for mask, total, response in zip(
+            batch["loss_masks"], batch["total_lengths"], batch["response_lengths"], strict=True
+        )
+    ]
+    # A CP shard boundary inside a document must not discard another target.
+    return (masks[0] if len(masks) == 1 else torch.cat(masks)).any()
+
+
 def _compute_loss_and_metrics(
     args: Namespace,
     batch: RolloutBatch,
@@ -2094,7 +2109,8 @@ def loss_function(
           denominator is the effective count for per-token loss or sequence
           classification, and zero otherwise. "num_tokens" separately carries
           the effective signal count used to detect no-signal steps
-          (pairs for embedding, tokens otherwise).
+          (pairs for embedding, tokens otherwise). An MTP-only microbatch
+          without draft targets contributes zero to this signal.
     """
     is_embedding = is_embedding_sft_mode(args)
     if is_embedding:
@@ -2193,4 +2209,9 @@ def loss_function(
         log_values = torch.zeros_like(log_values)
 
     normalizer = effective_num_tokens if args.calculate_per_token_loss else torch.tensor(1, device=logits.device)
-    return loss, normalizer, {"keys": list(log.keys()), "values": log_values, "num_tokens": effective_num_tokens}
+    # MCore scales its auxiliary loss relative to the original next-token
+    # count. Only the optimizer skip signal should depend on draft targets.
+    step_tokens = effective_num_tokens
+    if args.mtp_only_training and not is_dummy:
+        step_tokens = effective_num_tokens * _has_mtp_targets(batch)
+    return loss, normalizer, {"keys": list(log.keys()), "values": log_values, "num_tokens": step_tokens}

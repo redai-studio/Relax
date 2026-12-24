@@ -2033,12 +2033,19 @@ def train_one_step(
     if mpu.is_pipeline_last_stage(ignore_virtual=True):
         metric_keys, metric_values, global_num_tokens = _reduce_loss_metrics(losses_reduced, args)
 
-    # CI check: verify only MTP parameters have non-zero gradients when truncation happens
-    # This check must happen before optimizer.step() as gradients may be modified during step
+    zero_token_step = _is_global_zero_token_step(global_num_tokens)
     if args.ci_test and args.enable_mtp_training:
         from relax.backends.megatron.ci_utils import check_mtp_only_grad
 
-        check_mtp_only_grad(model, step_id, require_non_mtp_zero=not main_loss_has_tokens)
+        # A next-token mask can be nonempty even when no draft target survives.
+        # Still reject non-MTP gradients before skipping the optimizer.
+        empty_mtp_only = args.mtp_only_training and zero_token_step
+        check_mtp_only_grad(
+            model,
+            step_id,
+            require_non_mtp_zero=empty_mtp_only or not main_loss_has_tokens,
+            require_mtp_nonzero=not empty_mtp_only,
+        )
 
     critic_value_head_snapshot = None
     if args.ci_test and rollout_id == 0 and step_id == 0 and role == "critic":
@@ -2062,7 +2069,7 @@ def train_one_step(
     valid_step = True
     skipped_nonfinite_grad = False
     wait_for_checkpoint_copy(optimizer)
-    if _is_global_zero_token_step(global_num_tokens):
+    if zero_token_step:
         # No effective loss tokens anywhere in the global batch. Gradients are
         # exactly zero (the loss is zero-connected), so skip both the parameter
         # and LR scheduler updates; momentum / weight decay must not move the
