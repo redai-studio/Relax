@@ -80,6 +80,42 @@ def test_fp8_counts_physical_mtp_layers_on_each_stage(
     assert local_mtp_layer_count(args) == expected
 
 
+def test_fp8_loss_only_stage_skips_projection_and_mok_work() -> None:
+    from argparse import Namespace
+
+    from torch import nn
+
+    from relax.models.qwen3_8.fp8.mok_binding import configure_mok
+    from relax.models.qwen3_8.fp8.mok_hybrid import before_step
+    from relax.models.qwen3_8.fp8.precision import configure_projections
+
+    # In Et*2|t*2m|L the loss stage owns neither decoder nor MTP layers.
+    model = nn.Module()
+    model.config = _config()
+    model.decoder = nn.Module()
+    model.decoder.layers = nn.ModuleList()
+    model.mtp_process = False
+    args = Namespace(
+        bf16=True,
+        enable_mtp_training=True,
+        mtp_num_layers=1,
+        use_megatron_fsdp=True,
+        moe_megakernel_backend="mok",
+        moe_megakernel_backend_config=model.config.moe_megakernel_backend_config,
+    )
+    assert configure_projections(model, args, packed=False, post_process=True) == {}
+    assert model.config.quant_recipe is None
+    configure_mok(model, args, post_process=True)
+    wrapped = nn.Module()
+    wrapped.module = model
+    before_step(args, 0, 0, [wrapped], None, None)
+
+    # Conversely, a standalone MTP stage must still reject a missing MTP layer.
+    model.mtp_process = True
+    with pytest.raises(ValueError, match="Expected 1 local MTP"):
+        configure_mok(model, args, post_process=False)
+
+
 def test_mok_ordinary_ddp_still_requires_fused_accumulation():
     with pytest.raises(ValueError, match="gradient_accumulation_fusion=True"):
         _config(moe_megakernel_backend_config={"shared_expert_mode": "native"})

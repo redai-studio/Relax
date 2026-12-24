@@ -54,7 +54,7 @@ def configure_mok(model: Module, args: Namespace, *, post_process: bool | None =
         raise ValueError("FP8 routed experts require a Bridge language model with decoder.layers")
     layers = list(decoder_layers)
     predictions = getattr(getattr(language, "mtp", None), "layers", ())
-    expected = local_mtp_layer_count(args, post_process=post_process)
+    expected = local_mtp_layer_count(args, language, post_process=post_process)
     if len(predictions) != expected:
         raise ValueError(f"Expected {expected} local MTP layers, found {len(predictions)}")
     for prediction in predictions:
@@ -102,7 +102,7 @@ def configure_mok(model: Module, args: Namespace, *, post_process: bool | None =
         targets.append(module)
 
     # The MTP stack can reuse decoder layer numbers. Each layer needs its own cache.
-    if not targets or len(set(targets)) != len(layers):
+    if len(set(targets)) != len(layers):
         raise ValueError("FP8 MoK requires one distinct routed module per decoder and MTP layer")
     for module in targets:
         module._hybrid_dispatch = transport in ("dispatch", "both")
@@ -112,6 +112,7 @@ def configure_mok(model: Module, args: Namespace, *, post_process: bool | None =
         module._hybrid_overlap_dx_dw = overlap
         module._hybrid_dx_stream = None
         module._relax_routed_forward = _routed_forward
+    model._relax_fp8_mok_count = len(targets)
     logger.info(
         "MoK HYBRID transport=%s direct=%s fuse_forward_fc1=%s overlap_dx_dw=%s", transport, direct, fuse_fc1, overlap
     )

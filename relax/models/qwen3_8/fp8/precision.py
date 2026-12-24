@@ -137,9 +137,9 @@ def configure_projections(
                 gdn += 1
             elif not (hasattr(attention, "linear_qkv") and hasattr(attention, "linear_proj")):
                 raise ValueError("Expected a complete GDN or QKV projection pair in each decoder layer")
-    qkv = len(layers) - gdn + local_mtp_layer_count(args, post_process=post_process)
+    qkv = len(layers) - gdn + local_mtp_layer_count(args, language, post_process=post_process)
     expected = Counter(in_proj=gdn, out_proj=gdn, linear_qkv=qkv, linear_proj=qkv)
-    if not targets or counts != expected:
+    if counts != expected:
         raise ValueError(f"Unexpected FP8 attention projection counts {counts}, expected {expected}")
     if any(getattr(config, "quant_recipe", None) is not None or getattr(config, "fp8", None) for config in configs):
         raise ValueError("Cannot override an existing quantization recipe")
@@ -148,7 +148,7 @@ def configure_projections(
         from .mok_binding import configure_mok
 
         configure_mok(model, args, post_process=post_process)
-    if packed:
+    if packed and targets:
         from .projection_join import install
 
         install(modules, targets)
@@ -157,7 +157,11 @@ def configure_projections(
     chunks = projection_chunks if projection_chunks is not None else []
     chunks.append((configs, targets))
     if len(chunks) == vp_size:
-        recipe = _recipe(list(dict.fromkeys(name for _, chunk in chunks for name in chunk)))
+        names = list(dict.fromkeys(name for _, chunk in chunks for name in chunk))
+        if not names:
+            chunks.clear()
+            return {}
+        recipe = _recipe(names)
         for chunk_configs, chunk in chunks:
             # The root recipe also enables first-microbatch resets of TE weight caches.
             for config in chunk_configs:

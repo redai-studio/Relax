@@ -62,7 +62,8 @@ def test_qwen38_fp8_projections_preserve_logical_order(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires one CUDA GPU for Transformer Engine linears")
-def test_fp8_attention_across_shared_virtual_pipeline_config() -> None:
+@pytest.mark.parametrize("last_chunk", ["tmL", "tm", "L"])
+def test_fp8_attention_across_shared_virtual_pipeline_config(last_chunk: str) -> None:
     from argparse import Namespace
 
     from megatron.core.extensions.transformer_engine import TELinear
@@ -112,11 +113,16 @@ def test_fp8_attention_across_shared_virtual_pipeline_config() -> None:
     last = nn.Module()
     last.config = config
     last.decoder = nn.Module()
-    last.decoder.layers = nn.ModuleList([attention_layer("linear_qkv", "linear_proj")])
-    last.mtp = nn.Module()
-    last.mtp.layers = nn.ModuleList([nn.Module()])
-    last.mtp.layers[0].mtp_model_layer = attention_layer("linear_qkv", "linear_proj")
-    configure_projections(last, args, packed=False, post_process=True, projection_chunks=pending)
+    last.decoder.layers = nn.ModuleList()
+    # Keep the standard layout as coverage for providers without mtp_process.
+    if last_chunk != "tmL":
+        last.mtp_process = "m" in last_chunk
+    if "t" in last_chunk:
+        last.decoder.layers.append(attention_layer("linear_qkv", "linear_proj"))
+        last.mtp = nn.Module()
+        last.mtp.layers = nn.ModuleList([nn.Module()])
+        last.mtp.layers[0].mtp_model_layer = attention_layer("linear_qkv", "linear_proj")
+    configure_projections(last, args, packed=False, post_process="L" in last_chunk, projection_chunks=pending)
 
     # Bridge finalizes each chunk against its own local names before MFSDP wrapping.
     for chunk in (first, last):

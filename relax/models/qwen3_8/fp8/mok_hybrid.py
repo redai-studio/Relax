@@ -24,15 +24,17 @@ def before_step(
     """Start a fresh cache window after each update, including resumed
     training."""
     from megatron.core.transformer.moe.megakernel.mok.backend import MoKMegakernel
+    from megatron.core.utils import get_attr_wrapped_model
 
-    targets = [
-        m
-        for chunk in model
-        for m in chunk.modules()
-        if isinstance(m, MoKMegakernel) and m._relax_routed_forward is not None
-    ]
+    targets = []
+    for chunk in model:
+        expected = get_attr_wrapped_model(chunk, "_relax_fp8_mok_count")
+        bound = [m for m in chunk.modules() if isinstance(m, MoKMegakernel) and m._relax_routed_forward is not None]
+        if len(bound) != expected:
+            raise RuntimeError(f"Expected {expected} bound HYBRID MoK layers after MFSDP wrapping, found {len(bound)}")
+        targets.extend(bound)
     if not targets:
-        raise RuntimeError("No bound HYBRID MoK layers were found after MFSDP wrapping")
+        return
     if hasattr(targets[0], "_hybrid_stats"):
         if any(m._hybrid_stats[0] != 1 or not m._hybrid_stats[2] for m in targets):
             raise RuntimeError("Expected one weight conversion and at least one HYBRID backward per layer and update")
