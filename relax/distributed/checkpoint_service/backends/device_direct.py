@@ -1793,12 +1793,15 @@ class DeviceDirectBackend(CommBackend):
 
         audit: ConsistencyAuditSession | None = None
         if getattr(self.args, "check_shard_p2p_weight_consistency", False) and self.weight_version == 1:
-            topo = getattr(self, "rollout_topology", {}) or {}
-            all_sync_draft = bool(topo) and all(
-                bool((info.get("metadata") or {}).get("sync_nextn_draft"))
-                for info in topo.values()
-                if isinstance(info, Mapping)
-            )
+            zero_draft: bool | list[bool] = False
+            if rank == 0 and getattr(self.args, "enable_mtp_training", False):
+                topo = getattr(self, "rollout_topology", {}) or {}
+                zero_draft = [
+                    bool((info.get("metadata") or {}).get("sync_nextn_draft"))
+                    if isinstance(info := topo.get(r, topo.get(str(r))), Mapping)
+                    else False
+                    for r in sorted(self.rollout_engines.keys())
+                ]
             audit = ConsistencyAuditSession.capture_native_baseline(
                 engines=ordered_engines,
                 rank=rank,
@@ -1810,7 +1813,7 @@ class DeviceDirectBackend(CommBackend):
                     rollout_only=True, actor_fwd_only=False, pbar=pbar
                 ),
                 post_baseline=device_module.empty_cache,
-                zero_draft=bool(getattr(self.args, "enable_mtp_training", False)) and all_sync_draft,
+                zero_draft=zero_draft,
             )
 
         need_bind = (

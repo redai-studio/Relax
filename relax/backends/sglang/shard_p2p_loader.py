@@ -1155,15 +1155,9 @@ def control(model: torch.nn.Module, weights: Sequence[tuple[str, torch.Tensor]])
 def _resolve_target_and_draft_models(manager: Any) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
     selector = getattr(manager, "_select_runners", None)
     if callable(selector):
-        targets: list[Any] = []
-        drafts: list[Any] = []
-        for role, runner in selector("all"):
-            model = runner.weight_updater.get_model()
-            if role == "draft":
-                drafts.append(model)
-            else:
-                targets.append(model)
-        return tuple(targets), tuple(drafts)
+        targets = tuple(runner.weight_updater.get_model() for _, runner in selector("target"))
+        drafts = tuple(runner.weight_updater.get_model() for _, runner in selector("draft"))
+        return targets, drafts
     targets = (
         [manager.tp_worker.model_runner.model]
         if hasattr(manager, "tp_worker") and hasattr(manager.tp_worker, "model_runner")

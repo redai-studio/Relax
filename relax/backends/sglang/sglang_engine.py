@@ -1251,6 +1251,7 @@ class SGLangEngine(RayActor):
                 break
         keys = (
             "model_path",
+            "revision",
             "device",
             "tp_size",
             "ep_size",
@@ -1264,6 +1265,7 @@ class SGLangEngine(RayActor):
             "elastic_ep_backend",
             "speculative_algorithm",
             "speculative_draft_model_path",
+            "speculative_draft_model_revision",
             "moe_runner_backend",
             "moe_a2a_backend",
             "json_model_override_args",

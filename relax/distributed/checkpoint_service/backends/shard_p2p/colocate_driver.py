@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import pickle
 import time
 import uuid
@@ -249,9 +250,30 @@ def _parse_control_reply(response: Mapping[str, Any] | None) -> list[dict[str, A
     return list(decoded.get("replies", []))
 
 
-def dispatch_control_all(
-    engines: Sequence[Any],
-    cmd: list[tuple[str, torch.Tensor]],
+def _norm_ckpt_path(path: Any) -> str | None:
+    if not isinstance(path, str) or not path:
+        return None
+    return path.rstrip("/") if "://" in path else os.path.normpath(path)
+
+
+def layout_uses_target_checkpoint_for_draft(layout: Mapping[str, Any] | None) -> bool:
+    """Return True when a live receiver layout loads its draft runner from the
+    same checkpoint and revision as the target model (fail-closed)."""
+    if not isinstance(layout, Mapping) or "model_path" not in layout or "speculative_draft_model_path" not in layout:
+        return False
+    model_path = _norm_ckpt_path(layout.get("model_path"))
+    if model_path is None:
+        return False
+    draft_path = _norm_ckpt_path(layout.get("speculative_draft_model_path"))
+    draft_rev = layout.get("speculative_draft_model_revision") or "main"
+    target_rev = layout.get("revision") or "main"
+    if draft_path is None:
+        return not layout.get("speculative_draft_model_revision") or draft_rev == target_rev
+    return draft_path == model_path and draft_rev == target_rev
+
+
+def _dispatch_control_items(
+    items: Sequence[tuple[Any, list[tuple[str, torch.Tensor]]]],
     *,
     rank: int,
     gloo_group: Any,
@@ -264,7 +286,7 @@ def dispatch_control_all(
     ctrl_err: str | None = None
     if rank == 0:
         replies, ctrl_err = _dispatch_control_rpcs(
-            [(eng, cmd) for eng in engines],
+            list(items),
             rpc_caller=lambda eng, payload: rpc_waiter([rpc_launcher(eng, payload)])[0],
             async_rpc_launcher=rpc_launcher,
             rpc_waiter=rpc_waiter,
@@ -272,6 +294,28 @@ def dispatch_control_all(
         )
     _raise_if_any_rank_failed(ctrl_err, gloo_group, context)
     return replies
+
+
+def dispatch_control_all(
+    engines: Sequence[Any],
+    cmd: list[tuple[str, torch.Tensor]],
+    *,
+    rank: int,
+    gloo_group: Any,
+    rpc_launcher: Callable[[Any, list[tuple[str, torch.Tensor]]], Any],
+    rpc_waiter: Callable[[Sequence[Any]], list[Mapping[str, Any]]],
+    context: str,
+    timeout_s: float | None = 300.0,
+) -> list[list[dict[str, Any]]]:
+    return _dispatch_control_items(
+        [(eng, cmd) for eng in engines] if rank == 0 else (),
+        rank=rank,
+        gloo_group=gloo_group,
+        rpc_launcher=rpc_launcher,
+        rpc_waiter=rpc_waiter,
+        context=context,
+        timeout_s=timeout_s,
+    )
 
 
 def verify_consistency_fingerprints(
@@ -313,7 +357,7 @@ class ConsistencyAuditSession:
     rpc_launcher: Callable[[Any, list[tuple[str, torch.Tensor]]], Any]
     rpc_waiter: Callable[[Sequence[Any]], list[Mapping[str, Any]]]
     label: str
-    zero_cmd: list[tuple[str, torch.Tensor]]
+    zero_cmds: tuple[list[tuple[str, torch.Tensor]], ...]
     native_fps: list[list[dict[str, Any]]]
     t_audit0: float
 
@@ -330,13 +374,26 @@ class ConsistencyAuditSession:
         run_native_sync: Callable[[], None],
         post_baseline: Callable[[], None] | None = None,
         baseline_log_suffix: str = "",
-        zero_draft: bool = False,
+        zero_draft: bool | Sequence[bool] = False,
     ) -> ConsistencyAuditSession:
         t_audit0 = time.monotonic()
-        zero_cmd = encode_command("zero_params", {"zero_draft": True}) if zero_draft else encode_command("zero_params")
-        dispatch_control_all(
-            engines,
-            zero_cmd,
+        zero_cmds: tuple[list[tuple[str, torch.Tensor]], ...] = ()
+        init_err: str | None = None
+        if rank == 0:
+            if isinstance(zero_draft, bool):
+                flags = [zero_draft] * len(engines)
+            elif len(zero_draft) != len(engines):
+                init_err = f"zero_draft length ({len(zero_draft)}) != engines length ({len(engines)})"
+                flags = []
+            else:
+                flags = [bool(flag) for flag in zero_draft]
+            if init_err is None:
+                zero_target = encode_command("zero_params")
+                zero_both = encode_command("zero_params", {"zero_draft": True})
+                zero_cmds = tuple(zero_both if flag else zero_target for flag in flags)
+        _raise_if_any_rank_failed(init_err, gloo_group, f"{label} consistency audit invalid zero_draft")
+        _dispatch_control_items(
+            list(zip(engines, zero_cmds, strict=True)) if rank == 0 else (),
             rank=rank,
             gloo_group=gloo_group,
             rpc_launcher=rpc_launcher,
@@ -371,7 +428,7 @@ class ConsistencyAuditSession:
             rpc_launcher=rpc_launcher,
             rpc_waiter=rpc_waiter,
             label=label,
-            zero_cmd=zero_cmd,
+            zero_cmds=zero_cmds,
             native_fps=native_fps,
             t_audit0=t_audit0,
         )
@@ -400,9 +457,8 @@ class ConsistencyAuditSession:
             if on_error is not None:
                 on_error()
             raise
-        dispatch_control_all(
-            self.engines,
-            self.zero_cmd,
+        _dispatch_control_items(
+            list(zip(self.engines, self.zero_cmds, strict=True)) if self.rank == 0 else (),
             rank=self.rank,
             gloo_group=self.gloo_group,
             rpc_launcher=self.rpc_launcher,

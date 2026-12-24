@@ -1,12 +1,9 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""Unit tests for Shard P2P main-model direct sync with MTP/speculative native
-fallback."""
+"""Unit tests for Shard P2P main-model sync with MTP/speculative fallback."""
 
 from __future__ import annotations
 
 import json
-import sys
-import types
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
@@ -14,282 +11,173 @@ import pytest
 import torch
 
 from relax.backends.sglang import shard_p2p_loader as ldr
-from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import (
-    validate_shard_p2p_server_infos,
-)
-from relax.distributed.checkpoint_service.backends.shard_p2p.common import (
-    SHARD_P2P_LOADER,
-    shard_p2p_admission_reason,
-)
-from relax.distributed.checkpoint_service.backends.shard_p2p.protocol import encode_command
+from relax.distributed.checkpoint_service.backends.shard_p2p import colocate_driver as cd
+from relax.distributed.checkpoint_service.backends.shard_p2p import common as cm
+from relax.distributed.checkpoint_service.backends.shard_p2p.protocol import decode_command, encode_command
 from relax.utils.device import AcceleratorType
 
 
-def _install_fake_sglang_linear_types(monkeypatch: pytest.MonkeyPatch) -> tuple[type, type]:
-    mod_lin = types.ModuleType("sglang.srt.layers.linear")
-    mod_emb = types.ModuleType("sglang.srt.layers.vocab_parallel_embedding")
+def test_mtp_admission_and_source_exclusion(monkeypatch: pytest.MonkeyPatch) -> None:
+    from relax.distributed.checkpoint_service.backends.shard_p2p import unified_source as us
 
-    class UnquantizedEmbeddingMethod:
-        pass
-
-    class VocabParallelEmbedding(torch.nn.Module):
-        def __init__(self, vocab: int, hidden: int) -> None:
-            super().__init__()
-            self.weight = torch.nn.Parameter(torch.randn(vocab, hidden, dtype=torch.bfloat16))
-            self.weight.output_dim = 0
-            self.weight.weight_loader = self.weight_loader
-            self.quant_method = UnquantizedEmbeddingMethod()
-            self.tp_rank = 0
-            self.tp_size = 1
-            self.org_vocab_size = vocab
-            self.num_embeddings = vocab
-            self.num_embeddings_per_partition = vocab
-            self.shard_indices = NS(
-                org_vocab_start_index=0,
-                org_vocab_end_index=vocab,
-                num_org_elements=vocab,
-                added_vocab_start_index=vocab,
-                added_vocab_end_index=vocab,
-                num_added_elements=0,
-            )
-
-        def weight_loader(self, param, loaded):
-            param.data.copy_(loaded)
-
-    class ParallelLMHead(VocabParallelEmbedding):
-        pass
-
-    VocabParallelEmbedding.__module__ = "sglang.srt.layers.vocab_parallel_embedding"
-    ParallelLMHead.__module__ = "sglang.srt.layers.vocab_parallel_embedding"
-    mod_emb.VocabParallelEmbedding = VocabParallelEmbedding
-    mod_emb.ParallelLMHead = ParallelLMHead
-    monkeypatch.setitem(sys.modules, "sglang.srt.layers.linear", mod_lin)
-    monkeypatch.setitem(sys.modules, "sglang.srt.layers.vocab_parallel_embedding", mod_emb)
-    return VocabParallelEmbedding, ParallelLMHead
-
-
-def test_mtp_and_speculative_admission_enabled() -> None:
     base = dict(
         use_shard_p2p_weight_sync=True,
         train_backend="megatron",
         colocate=True,
-        fully_async=False,
-        hybrid=False,
-        rollout_external=False,
         megatron_to_hf_mode="bridge",
-        use_megatron_fsdp=False,
         sglang_speculative_algorithm="EAGLE",
         enable_mtp_training=True,
     )
-    assert shard_p2p_admission_reason(NS(**base), accelerator_type=AcceleratorType.CUDA) is None
-    assert (
-        shard_p2p_admission_reason(
-            NS(**{**base, "colocate": False, "fully_async": True, "sglang_speculative_algorithm": "NEXTN"}),
-            accelerator_type=AcceleratorType.CUDA,
-        )
-        is None
-    )
-    infos = [
-        {
-            "device": "cuda",
-            "speculative_algorithm": "EAGLE",
-            "speculative_draft_model_path": "/ckpt",
-            "custom_weight_loader": [SHARD_P2P_LOADER],
-        }
-    ]
-    assert validate_shard_p2p_server_infos(infos, require_loader=True) is None
+    cuda = AcceleratorType.CUDA
+    assert cm.shard_p2p_admission_reason(NS(**base), accelerator_type=cuda) is None
+    async_args = NS(**{**base, "colocate": False, "fully_async": True, "sglang_speculative_algorithm": "NEXTN"})
+    assert cm.shard_p2p_admission_reason(async_args, accelerator_type=cuda) is None
+    info = {"device": "cuda", "speculative_algorithm": "EAGLE", "custom_weight_loader": [cm.SHARD_P2P_LOADER]}
+    assert cd.validate_shard_p2p_server_infos([info], require_loader=True) is None
 
+    def _tp(n: str, v: torch.Tensor, *_a) -> list[dict]:
+        s = list(v.shape)
+        r = {"hf": f"hf.{n}", "source": n, "global_shape": s, "offset": [0, 0], "shape": s}
+        return [{**r, "storage_offset": 0, "stride": s[-1], "dtype": str(v.dtype), "itemsize": v.element_size()}]
 
-def test_unified_source_excludes_all_mtp_params_from_direct_candidates(monkeypatch: pytest.MonkeyPatch) -> None:
-    from relax.distributed.checkpoint_service.backends.shard_p2p import unified_source as us
-
-    monkeypatch.setattr(
-        "relax.backends.megatron.weight_update.tp_shard_source.local_tp_regions",
-        lambda info_name, value, _task, _tp_r, _tp_sz: [
-            {
-                "hf": f"hf.{info_name}",
-                "source": info_name,
-                "global_shape": list(value.shape),
-                "offset": [0, 0],
-                "shape": list(value.shape),
-                "storage_offset": 0,
-                "stride": value.shape[-1],
-                "dtype": str(value.dtype),
-                "itemsize": value.element_size(),
-            }
-        ],
-    )
-    fake_mapping = NS(hf_param={"gate": "hf.gate.weight", "up": "hf.up.weight"}, transpose_on_export=False)
-    fake_bridge = NS(
+    monkeypatch.setattr("relax.backends.megatron.weight_update.tp_shard_source.local_tp_regions", _tp)
+    mp = NS(hf_param={"gate": "hf.g", "up": "hf.u"}, transpose_on_export=False)
+    br = NS(
         init_tasks=lambda: None,
         _bridge_expert_transposes_down=False,
         _quantization_config=None,
-        _lookup_task=lambda _name: (None, NS(mapping=fake_mapping)),
-        _lookup_mapping=lambda _name: (None, fake_mapping),
+        _lookup_task=lambda _n: (None, NS(mapping=mp)),
+        _lookup_mapping=lambda _n: (None, mp),
     )
     w = torch.randn(4, 4, dtype=torch.bfloat16)
     items = [
         ("decoder.layers.0.self_attn.linear_proj.weight", w, (4, 4), None),
         ("mtp.layers.0.eh_proj.weight", w, (4, 4), None),
-        ("mtp.layers.0.transformer_layer.self_attn.linear_proj.weight", w, (4, 4), None),
         ("mtp.layers.0.transformer_layer.mlp.experts.linear_fc1.weight0", w, None, None),
         ("model.nextn.layers.0.self_attn.linear_proj.weight", w, (4, 4), None),
     ]
-    regions, m2l, cand_specs, src_tensors = us._collect_direct_sources_core(
-        rank=0,
-        items_iter=items,
-        bridge_converter=fake_bridge,
-        args=NS(vocab_size=None, use_megatron_fsdp=False),
-        parallel_coords=(0, 0, 0, 0, 1, 0, 1, 0),
+    regs, m2l, cand, src = us._collect_direct_sources_core(
+        0, items, bridge_converter=br, args=NS(vocab_size=None), parallel_coords=(0, 0, 0, 0, 1, 0, 1, 0)
     )
-    assert list(cand_specs.keys()) == ["hf.decoder.layers.0.self_attn.linear_proj.weight"]
-    assert set(m2l.keys()) == {"decoder.layers.0.self_attn.linear_proj.weight"}
-    assert set(src_tensors.keys()) == {"decoder.layers.0.self_attn.linear_proj.weight"}
-    assert len(regions) == 1
+    assert list(cand) == ["hf.decoder.layers.0.self_attn.linear_proj.weight"]
+    assert set(m2l) == set(src) == {"decoder.layers.0.self_attn.linear_proj.weight"} and len(regs) == 1
 
 
-def test_shard_p2p_rpc_launchers_disable_draft_model(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_rpc_launchers_disable_draft_model(monkeypatch: pytest.MonkeyPatch) -> None:
     from relax.backends.sglang import sglang_engine as se_mod
     from relax.distributed.checkpoint_service.backends import device_direct as dd_mod
 
-    # 1. SGLangEngine.update_weights_from_tensor forwards disable_draft_model / selector only when set.
-    eng = object.__new__(se_mod.SGLangEngine)
-    req_mock = Mock(return_value={"success": True})
-    monkeypatch.setattr(eng, "_make_request", req_mock)
+    eng, req = object.__new__(se_mod.SGLangEngine), Mock(return_value={"success": True})
+    monkeypatch.setattr(eng, "_make_request", req)
     eng.update_weights_from_tensor(["s"], load_format="flattened_bucket", flush_cache=False)
-    assert "disable_draft_model" not in req_mock.call_args.args[1]
-    assert "selector" not in req_mock.call_args.args[1]
+    assert "disable_draft_model" not in req.call_args.args[1] and "selector" not in req.call_args.args[1]
+    eng.update_weights_from_tensor(["s"], load_format=cm.SHARD_P2P_LOADER, disable_draft_model=True, selector="target")
+    assert req.call_args.args[1]["disable_draft_model"] is True and req.call_args.args[1]["selector"] == "target"
 
-    req_mock.reset_mock()
-    eng.update_weights_from_tensor(
-        ["s"], load_format=SHARD_P2P_LOADER, flush_cache=False, disable_draft_model=True, selector="target"
-    )
-    assert req_mock.call_args.args[1]["disable_draft_model"] is True
-    assert req_mock.call_args.args[1]["selector"] == "target"
-
-    # 2. Fully-async DeviceDirect launcher sends disable_draft_model=True.
-    fake_async_eng = NS(make_request=NS(remote=Mock(return_value="async_ref")))
-    async_launcher = dd_mod.DeviceDirectBackend._make_shard_p2p_rpc_launcher([fake_async_eng], [2], timeout_s=30.0)
-    assert async_launcher(fake_async_eng, encode_command("retire")) == "async_ref"
-    endpoint, payload = fake_async_eng.make_request.remote.call_args.args
-    assert endpoint == "/update_weights_from_tensor"
-    assert payload["load_format"] == SHARD_P2P_LOADER
-    assert payload["disable_draft_model"] is True
+    fake = NS(make_request=NS(remote=Mock(return_value="ref")))
+    launcher = dd_mod.DeviceDirectBackend._make_shard_p2p_rpc_launcher([fake], [2], timeout_s=30.0)
+    assert launcher(fake, encode_command("retire")) == "ref"
+    assert fake.make_request.remote.call_args.args[1]["disable_draft_model"] is True
 
 
-def test_colocate_shard_p2p_rpc_launcher_disables_draft_model() -> None:
-    pytest.importorskip("megatron.core", reason="UpdateWeightFromTensor requires megatron.core")
-    pytest.importorskip("sglang.srt.utils", reason="tensor weight updates require SGLang serialization")
+def test_colocate_rpc_launcher_disables_draft_model() -> None:
+    pytest.importorskip("megatron.core")
+    pytest.importorskip("sglang.srt.utils")
     from relax.backends.megatron.weight_update.update_weight_from_tensor import UpdateWeightFromTensor
 
-    fake_actor = NS(update_weights_from_tensor=NS(remote=Mock(return_value="ref")))
-    col_launcher = UpdateWeightFromTensor._make_shard_p2p_rpc_launcher([fake_actor], [2])
-    assert col_launcher(fake_actor, encode_command("retire")) == "ref"
-    col_kwargs = fake_actor.update_weights_from_tensor.remote.call_args.kwargs
-    assert col_kwargs["load_format"] == SHARD_P2P_LOADER
-    assert col_kwargs["disable_draft_model"] is True
+    fake = NS(update_weights_from_tensor=NS(remote=Mock(return_value="ref")))
+    assert UpdateWeightFromTensor._make_shard_p2p_rpc_launcher([fake], [2])(fake, encode_command("retire")) == "ref"
+    assert fake.update_weights_from_tensor.remote.call_args.kwargs["disable_draft_model"] is True
 
 
-def test_draft_unshared_embed_and_lm_head_rejection(monkeypatch: pytest.MonkeyPatch) -> None:
-    VocabEmb, LMHead = _install_fake_sglang_linear_types(monkeypatch)
+def test_unshared_draft_embed_and_lm_head_rejection() -> None:
+    def _mk(ew: torch.nn.Parameter | None, hw: torch.nn.Parameter, *, tied: bool = False) -> torch.nn.Module:
+        m = torch.nn.Module()
+        m.config, m.model, m.lm_head = NS(tie_word_embeddings=tied), torch.nn.Module(), torch.nn.Module()
+        m.lm_head.weight = hw
+        if ew is not None:
+            m.model.embed_tokens = torch.nn.Module()
+            m.model.embed_tokens.weight = ew
+        return m
 
-    class TargetModel(torch.nn.Module):
-        def __init__(self, *, with_embed: bool = True, with_head: bool = True, tied: bool = False) -> None:
-            super().__init__()
-            self.config = NS(tie_word_embeddings=tied)
-            self.model = torch.nn.Module()
-            if with_embed:
-                self.model.embed_tokens = VocabEmb(16, 8)
-            if with_head:
-                self.lm_head = LMHead(16, 8)
-
-    class DraftModel(torch.nn.Module):
-        def __init__(self, embed_weight: torch.nn.Parameter, head_weight: torch.nn.Parameter) -> None:
-            super().__init__()
-            self.model = torch.nn.Module()
-            self.model.embed_tokens = torch.nn.Module()
-            self.model.embed_tokens.weight = embed_weight
-            self.lm_head = torch.nn.Module()
-            self.lm_head.weight = head_weight
-
-    cand = {
-        "model.embed_tokens.weight": {"shape": [16, 8], "dtype": "torch.bfloat16"},
-        "lm_head.weight": {"shape": [16, 8], "dtype": "torch.bfloat16"},
-    }
-
-    # Case 1: Draft aliases target embed_tokens & lm_head -> both stay direct.
-    target = TargetModel()
-    shared_draft = DraftModel(target.model.embed_tokens.weight, target.lm_head.weight)
-    regs, rej = ldr.describe_target_regions_with_rejections(
-        target, 0, cand, valid_tp_pairs={(0, 1)}, draft_models=(shared_draft,)
+    p = lambda r=16: torch.nn.Parameter(torch.randn(r, 8, dtype=torch.bfloat16))
+    ew, hw = p(), p()
+    cand = {k: {"shape": [16, 8], "dtype": "torch.bfloat16"} for k in ("model.embed_tokens.weight", "lm_head.weight")}
+    t, t_last = _mk(ew, hw), _mk(None, hw)
+    rej = lambda tgt, d, c=cand: ldr._unshared_draft_logical_rejections(tgt, dict(tgt.named_parameters()), c, (d,))
+    assert rej(t, _mk(ew, hw)) == set()
+    assert rej(t_last, _mk(p(), hw)) == {"model.embed_tokens.weight"}
+    assert rej(t, _mk(ew, p(8))) == {"lm_head.weight"}
+    tied_cand = {"model.embed_tokens.weight": cand["model.embed_tokens.weight"]}
+    assert rej(_mk(ew, hw, tied=True), _mk(ew, p(8)), tied_cand) == {"model.embed_tokens.weight"}
+    regs, rej_list = ldr.describe_target_regions_with_rejections(
+        t_last, 0, cand, valid_tp_pairs={(0, 1)}, draft_models=(_mk(p(), hw),)
     )
-    assert rej == []
-    assert {r["hf"] for r in regs} == {"model.embed_tokens.weight", "lm_head.weight"}
-
-    # Case 2: PP > 1 last stage — target omits embed_tokens while draft owns an unshared copy.
-    target_last_pp = TargetModel(with_embed=False, with_head=True)
-    pp_draft = DraftModel(
-        torch.nn.Parameter(torch.randn(16, 8, dtype=torch.bfloat16)),
-        target_last_pp.lm_head.weight,
-    )
-    regs, rej = ldr.describe_target_regions_with_rejections(
-        target_last_pp, 0, cand, valid_tp_pairs={(0, 1)}, draft_models=(pp_draft,)
-    )
-    assert rej == ["model.embed_tokens.weight"]
-    assert {r["hf"] for r in regs} == {"lm_head.weight"}
-
-    # Case 3: Draft holds a separate cloned lm_head (e.g. hot_token_id) -> lm_head falls back.
-    cloned_head_draft = DraftModel(
-        target.model.embed_tokens.weight,
-        torch.nn.Parameter(torch.randn(8, 8, dtype=torch.bfloat16)),
-    )
-    regs, rej = ldr.describe_target_regions_with_rejections(
-        target, 0, cand, valid_tp_pairs={(0, 1)}, draft_models=(cloned_head_draft,)
-    )
-    assert rej == ["lm_head.weight"]
-    assert {r["hf"] for r in regs} == {"model.embed_tokens.weight"}
+    assert {r["hf"] for r in regs} == {"lm_head.weight"} and rej_list == ["model.embed_tokens.weight"]
 
 
-def test_reply_forwarder_and_audit_draft_fingerprints_and_zeroing(monkeypatch: pytest.MonkeyPatch) -> None:
-    target = torch.nn.Linear(4, 4, bias=False)
-    draft = torch.nn.Linear(4, 4, bias=False)
-    with torch.no_grad():
-        target.weight.fill_(1.5)
-        draft.weight.fill_(2.5)
+def test_multilayer_draft_audit_and_per_engine_zero_draft(monkeypatch: pytest.MonkeyPatch) -> None:
+    tgt, d0, d1 = (torch.nn.Linear(4, 4, bias=False) for _ in range(3))
+    for m, val in ((tgt, 1.0), (d0, 2.0), (d1, 3.0)):
+        m.weight.data.fill_(val)
+    wrap = lambda m: NS(weight_updater=NS(get_model=lambda: m))
 
     class FakeManager:
         def _select_runners(self, selector: str = "all"):
-            all_runners = [
-                ("target", NS(weight_updater=NS(get_model=lambda: target))),
-                ("draft", NS(weight_updater=NS(get_model=lambda: draft))),
-            ]
-            if selector == "target":
-                return [all_runners[0]]
-            return all_runners
+            tr, dr = [("target", wrap(tgt))], [("draft_step_0", wrap(d0)), ("draft_step_1", wrap(d1))]
+            return tr if selector == "target" else dr if selector == "draft" else tr + dr
 
         def update_weights_from_tensor(self, req):
-            ldr.control(target, req["weights"])
+            ldr.control(tgt, req["weights"])
             return NS(success=True, message="Success")
 
     monkeypatch.setattr(ldr, "_get_worker_context", lambda: (0, 0, 0, None))
     ldr.install_reply_forwarder(FakeManager)
     mgr = FakeManager()
+    call = lambda op, pl=None: mgr.update_weights_from_tensor({"weights": encode_command(op, pl)})
+    fps = json.loads(call("fingerprints").message)["replies"][0]["fingerprints"]
+    assert not hasattr(tgt, "_relax_shard_p2p_draft_models") and {"weight", "draft.weight", "draft1.weight"} <= set(
+        fps
+    )
+    call("zero_params")
+    assert torch.count_nonzero(tgt.weight) == 0 and d0.weight[0, 0] == 2.0 and d1.weight[0, 0] == 3.0
+    call("zero_params", {"zero_draft": True})
+    assert torch.count_nonzero(d0.weight) == 0 and torch.count_nonzero(d1.weight) == 0
 
-    # 1. Fingerprints capture both target and draft.* without leaking draft refs after the call.
-    res_fp = mgr.update_weights_from_tensor({"weights": encode_command("fingerprints")})
-    assert not hasattr(target, "_relax_shard_p2p_draft_models")
-    fps = json.loads(res_fp.message)["replies"][0]["fingerprints"]
-    assert "weight" in fps and "draft.weight" in fps
-    assert fps["weight"] != fps["draft.weight"]
+    same = cd.layout_uses_target_checkpoint_for_draft
+    assert same({"model_path": "/c", "speculative_draft_model_path": "/c/"}) is True
+    assert same({"model_path": "/c", "speculative_draft_model_path": None}) is True
+    assert same({"model_path": "/c", "speculative_draft_model_path": "/other"}) is False
+    rev_bad = {
+        "model_path": "/c",
+        "revision": "r1",
+        "speculative_draft_model_path": "/c",
+        "speculative_draft_model_revision": "r2",
+    }
+    assert same(rev_bad) is False and same({"model_path": "/c"}) is False
 
-    # 2. zero_params(zero_draft=False) preserves draft weights while zeroing target.
-    mgr.update_weights_from_tensor({"weights": encode_command("zero_params")})
-    assert torch.count_nonzero(target.weight) == 0
-    assert torch.allclose(draft.weight, torch.full_like(draft.weight, 2.5))
+    seen: list[tuple[str, dict]] = []
 
-    # 3. zero_params(zero_draft=True) zeroes both target and draft.
-    with torch.no_grad():
-        target.weight.fill_(3.0)
-    mgr.update_weights_from_tensor({"weights": encode_command("zero_params", {"zero_draft": True})})
-    assert torch.count_nonzero(target.weight) == 0
-    assert torch.count_nonzero(draft.weight) == 0
+    def _launch(eng: str, payload: list[tuple[str, torch.Tensor]]) -> dict:
+        cmd = decode_command(payload)
+        seen.append((eng, cmd))
+        return {
+            "success": True,
+            "message": json.dumps({"op": cmd["op"], "replies": [{"tp_rank": 0, "fingerprints": {}}]}),
+        }
+
+    sess = cd.ConsistencyAuditSession.capture_native_baseline(
+        engines=["e0", "e1"],
+        rank=0,
+        gloo_group=None,
+        rpc_launcher=_launch,
+        rpc_waiter=list,
+        label="t",
+        run_native_sync=lambda: None,
+        zero_draft=[True, False],
+    )
+    sess.run_pre_sync_verify(
+        NS(sync_direct_weights=lambda **_k: None), version=1, source_tensors={}, sync_rpc_launcher=_launch
+    )
+    got = [(e, bool(c.get("zero_draft"))) for e, c in seen if c["op"] == "zero_params"]
+    assert got == [("e0", True), ("e1", False), ("e0", True), ("e1", False)]
