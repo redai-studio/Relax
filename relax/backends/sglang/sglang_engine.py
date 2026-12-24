@@ -1835,7 +1835,7 @@ class SGLangEngine(RayActor):
         self.flush_cache()
         return self._make_request("release_memory_occupation")
 
-    def resume_memory_occupation(self, tags: list[str] = None):
+    def resume_memory_occupation(self, tags: list[str] | None = None):
         """Available tags for multi-stage resume: weights, kv_cache."""
         return self._make_request(
             "resume_memory_occupation",
@@ -2371,7 +2371,7 @@ class GenRMEngine(SGLangEngine):
                 time.sleep(1)
         return self._make_request("release_memory_occupation", timeout=_GENRM_OFFLOAD_RELEASE_TIMEOUT_S)
 
-    def resume_memory_occupation(self, tags: list[str] = None):
+    def resume_memory_occupation(self, tags: list[str] | None = None):
         result = super().resume_memory_occupation(tags=tags)
         # Re-open admission that release_memory_occupation closed via
         # /pause_generation. Only after a full resume (weights + KV cache back):
