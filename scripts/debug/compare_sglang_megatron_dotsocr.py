@@ -45,7 +45,6 @@ import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
 
 import torch
 
@@ -65,7 +64,7 @@ class DumpRecord:
     input_ids: list[int]  # post-image-expansion token sequence (length T)
     # logprobs[i] = log P(input_ids[i] | input_ids[:i]), length T;
     # entry 0 is None (no conditioning available).
-    logprobs: list[Optional[float]]
+    logprobs: list[float | None]
     meta: dict
 
 
@@ -863,7 +862,7 @@ def run_megatron(args: argparse.Namespace) -> DumpRecord:
 
     logprobs_all = F.log_softmax(logits.float(), dim=-1)  # (1, T, V)
     ids = input_ids[0].tolist()
-    per_token: list[Optional[float]] = [None]
+    per_token: list[float | None] = [None]
     for t in range(1, len(ids)):
         per_token.append(float(logprobs_all[0, t - 1, ids[t]].item()))
 
@@ -981,7 +980,7 @@ def run_hf(args: argparse.Namespace) -> DumpRecord:
 
     logprobs_all = F.log_softmax(logits.float(), dim=-1)
     ids = input_ids[0].tolist()
-    per_token: list[Optional[float]] = [None]
+    per_token: list[float | None] = [None]
     for t in range(1, len(ids)):
         per_token.append(float(logprobs_all[0, t - 1, ids[t]].item()))
 
@@ -1067,7 +1066,7 @@ def run_sglang(args: argparse.Namespace) -> DumpRecord:
     meta = out["meta_info"]
     raw = meta["input_token_logprobs"]
     sglang_ids = [int(item[1]) for item in raw]
-    per_token: list[Optional[float]] = [(None if item[0] is None else float(item[0])) for item in raw]
+    per_token: list[float | None] = [(None if item[0] is None else float(item[0])) for item in raw]
 
     if sglang_ids != expected_ids:
         # Not fatal — image-token expansion can differ depending on processor
@@ -1435,7 +1434,7 @@ def compare_intermediates(dump_dir: Path, aligned_n: int) -> None:
             return (1, idx, sub)
         return order.get(name, (4, 0, 0))
 
-    first_bad: Optional[str] = None
+    first_bad: str | None = None
     for name in sorted(common, key=sort_key):
         a, b = mg[name], hf[name]
         a, b = _trim_to_aligned_prefix(a, b, aligned_n)
