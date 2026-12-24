@@ -13,12 +13,46 @@ import enum
 import os
 import signal
 import subprocess
+from typing import Any
 
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 
 
 logger = get_logger(__name__)
+
+
+# Ray assigns the devices and endpoints of an independent colocate rollout replica.
+ROLLOUT_PG_FIELDS = {
+    "base_gpu_id",
+    "gpu_id_step",
+    "nnodes",
+    "node_rank",
+    "tp_size",
+    "host",
+    "port",
+    "nccl_port",
+    "dist_init_addr",
+}
+
+
+def is_sync_colocate(args: Any) -> bool:
+    return (
+        getattr(args, "colocate", False)
+        and not getattr(args, "hybrid", False)
+        and not getattr(args, "fully_async", False)
+    )
+
+
+def supports_colocate_replica_width(args: Any, template: dict) -> bool:
+    """Check the effective SGLang parallelism after inheriting the baseline
+    overrides."""
+    config = getattr(args, "rollout_elastic_config", None) or {}
+    width = config.get("num_gpus_per_engine", args.rollout_num_gpus_per_engine)
+    overrides = template | config.get("engine_config", {})
+    ep = overrides.get("ep_size", getattr(args, "sglang_ep_size", 1))
+    attention_dp = overrides.get("attn_dp_size", getattr(args, "sglang_attn_dp_size", 1))
+    return attention_dp == 1 and type(ep) is int and ep > 0 and width % ep == 0
 
 
 # Scale-out failure classification: producers emit a structured ``ScaleOutFailure``

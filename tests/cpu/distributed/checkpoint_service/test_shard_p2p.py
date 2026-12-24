@@ -2211,6 +2211,7 @@ def _make_connect_rollout_engines_harness(monkeypatch, uw, *, offload_train: boo
     )
     updater.quantization_config = None
     updater.use_distribute = False
+    updater._model_update_groups = None
     updater.lora_enabled = False
     updater.lora_adapter_mode = False
     updater.actor_weight_retention_requested = False

@@ -139,9 +139,10 @@ def test_deepseek_v41_disables_cached_projections_for_local_weight_updates(
     assert os.environ["SGLANG_OPT_DEEPGEMM_HC_PRENORM"] == expected
 
 
-def _shutdown_process_case(module, zombie):
+def _shutdown_process_case(module, case):
     import psutil
 
+    zombie = case == "exited-zombie"
     # A separate subreaper owns adopted descendants; pytest and PID 1 never
     # acquire the deliberately unreaped zombie used by this regression.
     assert ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) == 0  # PR_SET_CHILD_SUBREAPER
@@ -170,8 +171,11 @@ def _shutdown_process_case(module, zombie):
         assert receiver.poll(2), "Server did not publish its child"
         child = psutil.Process(receiver.recv())
 
-        def terminate_owned_tree(pid):
+        def terminate_owned_tree(pid, wait_timeout=None):
             assert pid == process.pid
+            if not process.is_alive():
+                return
+
             if zombie:
                 child.kill()
             process.kill()
@@ -183,6 +187,8 @@ def _shutdown_process_case(module, zombie):
                 assert time.monotonic() < deadline, "Descendant was not adopted in the expected state"
                 time.sleep(0.01)
             assert child.is_running()  # psutil also reports this for real zombies.
+            if wait_timeout is not None:
+                raise RuntimeError("tree exit timed out")
 
         engine = module.SGLangEngine.__new__(module.SGLangEngine)
         engine.args = SimpleNamespace(rollout_external=False)
@@ -193,7 +199,14 @@ def _shutdown_process_case(module, zombie):
         # process discovery, status, wait_procs and the product method are real.
         module.kill_process_tree = terminate_owned_tree
         try:
-            if zombie:
+            if case == "retry-after-timeout":
+                with pytest.raises(RuntimeError, match="tree exit timed out"):
+                    engine.shutdown(wait_for_exit=0.1)
+                with pytest.raises(RuntimeError, match="SGLang server processes did not exit"):
+                    engine.shutdown(wait_for_exit=0.1)
+                child.kill()
+                engine.shutdown(wait_for_exit=1.0)
+            elif zombie:
                 engine.shutdown_for_recovery(timeout=0.1)
             else:
                 with pytest.raises(RuntimeError, match="SGLang server processes did not exit"):
@@ -230,10 +243,10 @@ def _shutdown_process_case(module, zombie):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux child subreaper and fork")
-@pytest.mark.parametrize("zombie", [True, False], ids=["exited-zombie", "live-orphan"])
-def test_sglang_engine_shutdown_for_recovery_counts_only_running_processes(sglang_engine_module, zombie):
+@pytest.mark.parametrize("case", ["exited-zombie", "live-orphan", "retry-after-timeout"])
+def test_sglang_engine_shutdown_counts_only_running_processes(sglang_engine_module, case):
     process = multiprocessing.get_context("fork").Process(
-        target=_shutdown_process_case, args=(sglang_engine_module, zombie)
+        target=_shutdown_process_case, args=(sglang_engine_module, case)
     )
     process.start()
     try:
@@ -245,6 +258,35 @@ def test_sglang_engine_shutdown_for_recovery_counts_only_running_processes(sglan
             process.terminate()
             process.join(timeout=3)
         process.close()
+
+
+def test_colocate_shutdown_owns_server_during_health_wait(monkeypatch, sglang_engine_module):
+    module = sglang_engine_module
+    args = SimpleNamespace(colocate=True, rollout_external=False)
+    monkeypatch.setattr(module.SGLangEngine, "_register_sigterm_handler", Mock())
+    engine = module.SGLangEngine(args, rank=1, register_sigterm_handler=True)
+    process = Mock(pid=123)
+    kill = Mock()
+    monkeypatch.setattr(
+        module, "multiprocessing", SimpleNamespace(set_start_method=Mock(), Process=Mock(return_value=process))
+    )
+    monkeypatch.setattr(module, "kill_process_tree", kill)
+    monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", False, raising=False)
+    monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
+
+    def stop_during_wait(*, is_process_alive, **kwargs):
+        process.is_alive.return_value = True
+        assert is_process_alive()
+        engine.shutdown(wait_for_exit=2)
+        assert not is_process_alive()
+
+    monkeypatch.setattr(module, "_wait_server_healthy", stop_during_wait)
+
+    module.launch_server_process(Mock(node_rank=0), start_process=engine._start_colocate_process)
+
+    process.start.assert_called_once()
+    kill.assert_called_once_with(123, wait_timeout=2)
+    assert engine.process is None
 
 
 @pytest.mark.parametrize("node_rank,gated", [(0, False), (1, False), (0, True)])
@@ -1305,7 +1347,7 @@ def test_distributed_update_selects_same_checkpoint_nextn_runners(
     }
     if selector is not None:
         payload["selector"] = selector
-    request.assert_called_once_with("update_weights_from_distributed", payload)
+    request.assert_called_once_with("update_weights_from_distributed", payload, timeout=None)
 
 
 def test_expert_sync_version_commit_does_not_abort_again(monkeypatch, sglang_engine_module):
