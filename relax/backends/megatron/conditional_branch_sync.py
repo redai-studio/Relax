@@ -48,8 +48,11 @@ def _rank0_log_info(message: str) -> None:
         logger.info(message)
 
 
-def _should_enable(args: argparse.Namespace) -> bool:
-    return any(bool(getattr(args, name, False)) for name in ("overlap_param_gather", "overlap_grad_reduce"))
+def _uses_full_param_sharding(args: argparse.Namespace) -> bool:
+    return (
+        getattr(args, "use_megatron_fsdp", False)
+        and getattr(args, "data_parallel_sharding_strategy", None) == "optim_grads_params"
+    )
 
 
 def _vision_branch_sync_disabled() -> bool:
@@ -200,7 +203,10 @@ def _attach_zero_dependency(
 def install_conditional_branch_sync(args: argparse.Namespace, model: torch.nn.Module) -> None:
     if getattr(model, "_relax_conditional_branch_sync_installed", False):
         return
-    if not _should_enable(args) or not _is_qwen3vl_with_conditional_vision(model):
+    full_shard = _uses_full_param_sharding(args)
+    if not (full_shard or getattr(args, "overlap_param_gather", False) or getattr(args, "overlap_grad_reduce", False)):
+        return
+    if not _is_qwen3vl_with_conditional_vision(model):
         return
     if _vision_branch_sync_disabled():
         _rank0_log_info(
@@ -219,8 +225,10 @@ def install_conditional_branch_sync(args: argparse.Namespace, model: torch.nn.Mo
         local_active = _has_local_vision_input(forward_args, forward_kwargs)
         # Overlapped gradient reduction learns hook counts in the first batch,
         # so every rank must run vision even when the whole batch is text.
-        needs_vision = getattr(args, "overlap_grad_reduce", False) or _dp_any(
-            local_active, self.pg_collection.dp, device
+        needs_vision = (
+            full_shard
+            or getattr(args, "overlap_grad_reduce", False)
+            or _dp_any(local_active, self.pg_collection.dp, device)
         )
         dependency = _run_dummy_vision(self, device) if needs_vision and not local_active else None
 
@@ -232,6 +240,7 @@ def install_conditional_branch_sync(args: argparse.Namespace, model: torch.nn.Mo
     model._relax_conditional_branch_sync_original_forward = original_forward
     model._relax_conditional_branch_sync_specs = ("qwen3vl_vision",)
     model._relax_conditional_branch_sync_installed = True
+    model._relax_vision_params_sharded = full_shard
     model._relax_conditional_branch_sync_active = True
     model.forward = types.MethodType(wrapped_forward, model)
 
@@ -248,6 +257,9 @@ def disable_frozen_conditional_branch_sync(model: torch.nn.Module) -> None:
     if not getattr(model, "_relax_conditional_branch_sync_installed", False):
         return
     if getattr(model, "_relax_conditional_branch_sync_specs", ()) != ("qwen3vl_vision",):
+        return
+    # Frozen parameters still participate in pre-forward all-gathers under full sharding.
+    if getattr(model, "_relax_vision_params_sharded", False):
         return
     vision = getattr(model, "vision_model", None)
     if vision is not None and not any(param.requires_grad for param in vision.parameters()):

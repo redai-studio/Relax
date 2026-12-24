@@ -59,3 +59,38 @@ def test_frozen_vision_does_not_disable_unknown_adapter():
     model._relax_conditional_branch_sync_specs = ("other_branch",)
     _MODULE.disable_frozen_conditional_branch_sync(model)
     assert model._relax_conditional_branch_sync_active
+
+
+@pytest.mark.parametrize("overlap_grad_reduce", [False, True])
+@pytest.mark.parametrize("has_image", [False, True])
+def test_frozen_full_shard_keeps_vision_before_text(monkeypatch, overlap_grad_reduce, has_image):
+    order = []
+
+    class Model(_Model):
+        def forward(self, input_ids, pixel_values=None):
+            if pixel_values is not None:
+                order.append("vision")
+                self.vision_model["encoder"](pixel_values)
+            order.append("text")
+            return input_ids + 1
+
+    model = Model()
+    args = SimpleNamespace(
+        use_megatron_fsdp=True,
+        data_parallel_sharding_strategy="optim_grads_params",
+        overlap_grad_reduce=overlap_grad_reduce,
+        overlap_param_gather=False,
+    )
+    monkeypatch.delenv("RELAX_DISABLE_VISION_BRANCH_SYNC", raising=False)
+    monkeypatch.setattr(_MODULE, "_is_qwen3vl_with_conditional_vision", lambda _: True)
+    monkeypatch.setattr(_MODULE, "_run_dummy_vision", lambda model, device: order.append("dummy") or torch.tensor(1.0))
+    _MODULE.install_conditional_branch_sync(args, model)
+    model.vision_model.requires_grad_(False)
+    _MODULE.disable_frozen_conditional_branch_sync(model)
+
+    inputs = torch.randn(2, 3, requires_grad=True)
+    output = model(inputs, pixel_values=inputs.detach() if has_image else None)
+    assert order == ["vision" if has_image else "dummy", "text"]
+    torch.testing.assert_close(output, inputs + 1)
+    output.sum().backward()
+    torch.testing.assert_close(inputs.grad, torch.ones_like(inputs))
