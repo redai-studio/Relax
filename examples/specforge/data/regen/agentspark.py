@@ -164,7 +164,8 @@ class _Session:
             payload = json.loads(body)
             return await self.complete(payload)
         except Exception as exc:
-            self.error = self.error or exc
+            if self.error is None or isinstance(exc, GenerationServerError):
+                self.error = exc
             return web.json_response({"error": {"message": "generation failed"}}, status=400)
         finally:
             self.active = False

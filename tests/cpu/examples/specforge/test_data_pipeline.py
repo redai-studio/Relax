@@ -368,6 +368,37 @@ def test_agentspark_callback_limit_precedes_context_check():
         config.sampling_params("12345678", prompt_tokens=2500, limit=1589)
 
 
+async def test_agentspark_overlapping_callback_preserves_target_failure(tokenizer):
+    from types import SimpleNamespace
+
+    from aiohttp import web
+
+    from examples.specforge.data.regen.agentspark import _Session
+
+    settings = AgentSparkConfig(base_url="http://agent", callback_host="127.0.0.1")
+    config = GenerationConfig("kimi-k3-dflash", "target", "v1", agentspark=settings)
+    adapter = SimpleNamespace(
+        config=config, tokenizer=tokenizer, template_kwargs={}, prepare_event=lambda event: event
+    )
+    event = {"id": "s", "metadata": {"source_dataset": "test", "row_index": 0, "specforge_regen": {}}}
+    failure = GenerationServerError("target unavailable")
+
+    async def generate(*args):
+        # Trigger a retry while the original callback is still awaiting the target.
+        with pytest.raises(web.HTTPConflict):
+            await session.chat(request)
+        raise failure
+
+    session = _Session(adapter, event, generate)
+    payload = {"model": settings.model, "messages": [{"role": "user", "content": "hello"}]}
+    request = SimpleNamespace(
+        headers={"Authorization": f"Bearer {session.secret}"},
+        read=AsyncMock(return_value=json.dumps(payload).encode()),
+    )
+    assert (await session.chat(request)).status == 400
+    assert session.error is failure
+
+
 def test_agentspark_resume_accepts_reordering_but_rejects_edited_input(tmp_path):
     from examples.specforge.data.regen.state import RunState
 
