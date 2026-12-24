@@ -14,11 +14,9 @@ import numpy as np
 import pybase64
 import pytest
 
+from relax.engine.rollout import sglang_rollout
+from relax.engine.rollout.sglang_rollout import _post_generation
 from relax.utils.types import Sample
-
-
-sglang_rollout = pytest.importorskip("relax.engine.rollout.sglang_rollout", exc_type=ModuleNotFoundError)
-_post_generation = sglang_rollout._post_generation
 
 
 @pytest.mark.parametrize("finish_reason", ["abort", "stop"])

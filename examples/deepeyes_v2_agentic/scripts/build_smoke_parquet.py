@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""Generate a tiny synthetic smoke parquet for DeepEyes V2 local debug.
+r"""Generate a tiny synthetic smoke parquet for DeepEyes V2 local debug.
 
 Writes 4 rows matching the post-convert V2 schema:
   prompt        list<struct<role: str, content: str>>
@@ -16,11 +16,11 @@ The 4 rows cover all four data_source values the reward router knows:
 Each image is generated programmatically (PIL only), no external assets.
 
 Usage:
-    python examples/deepeyes_v2_agentic/scripts/build_smoke_parquet.py \\
+    python examples/deepeyes_v2_agentic/scripts/build_smoke_parquet.py \
         --output /tmp/smoke.parquet
 
 The output file can be fed directly to:
-    python examples/deepeyes_v2_agentic/scripts/run_single_session.py \\
+    python examples/deepeyes_v2_agentic/scripts/run_single_session.py \
         --parquet /tmp/smoke.parquet --row 0
 """
 

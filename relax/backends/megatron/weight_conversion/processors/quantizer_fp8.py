@@ -181,8 +181,7 @@ def _megatron_name_matches_fp8_allowlist(megatron_name: str) -> bool:
     else:
         _, rest = match.groups()
 
-    if rest.startswith("inner_layer."):
-        rest = rest[len("inner_layer.") :]
+    rest = rest.removeprefix("inner_layer.")
 
     if re.fullmatch(r"mlp\.experts\.linear_fc[12]\.weight\d+", rest):
         return True
@@ -263,7 +262,7 @@ def quantize_params_fp8(args, megatron_name, converted_named_params, quantizatio
 
 
 def _checkpoint_module_name(hf_name):
-    module = hf_name[: -len(".weight")] if hf_name.endswith(".weight") else hf_name
+    module = hf_name.removesuffix(".weight")
     match = re.match(r"(.*\.experts)\.\d+\.(gate_proj|up_proj|down_proj)$", module)
     if match:
         base, proj = match.groups()

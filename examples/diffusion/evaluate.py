@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""Offline evaluation for native generative RL checkpoints.
+r"""Offline evaluation for native generative RL checkpoints.
 
 Scores an already-generated artifact set (the eval-summary jsonl the training
 loop writes, or any jsonl of ``{prompt, image}`` records) with the same reward
@@ -15,10 +15,10 @@ the output of your own generation pass.
 
 Usage::
 
-    python3 examples/diffusion/evaluate.py \\
-        --artifacts /path/to/eval_records.jsonl \\
-        --reward-scorer-path relax.engine.rewards.pickscore.PickScoreScorer \\
-        --reward-model-path /models/PickScore_v1 \\
+    python3 examples/diffusion/evaluate.py \
+        --artifacts /path/to/eval_records.jsonl \
+        --reward-scorer-path relax.engine.rewards.pickscore.PickScoreScorer \
+        --reward-model-path /models/PickScore_v1 \
         --output /path/to/summary.json
 
 Each artifact record must carry a ``prompt`` and at least one image URI, either
