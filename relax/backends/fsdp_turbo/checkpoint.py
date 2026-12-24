@@ -37,6 +37,7 @@ _TURBO_PREFIX = "model."
 try:
     import torch.distributed.checkpoint as dcp
     from torch.distributed.checkpoint.default_planner import DefaultLoadPlanner
+    from torch.distributed.checkpoint.metadata import TensorStorageMetadata
     from torch.distributed.checkpoint.stateful import Stateful
 
     _HAS_DCP = True
@@ -468,10 +469,25 @@ if _HAS_DCP:
         }
         app.initialize_optimizer = bool(app.saved_optimizer_keys)
         if _uses_local_swap(optimizer):
+            # The load template cannot see extra checkpoint groups. Check both
+            # directions before DCP writes into live model or optimizer buffers.
+            saved_groups = {
+                path[3] for path in metadata.planner_data.values() if path[:3] == ("app", "optim", "param_groups")
+            }
+            if saved_groups != set(range(len(optimizer.param_groups))):
+                raise ValueError(
+                    f"AdamWSwap parameter group count mismatch: checkpoint has {len(saved_groups)}, "
+                    f"optimizer has {len(optimizer.param_groups)}"
+                )
             # AdamWSwap creates a group step only on its first update.
             for index, group in enumerate(optimizer.param_groups):
-                if f"app.optim.param_groups.{index}.step" in metadata.state_dict_metadata:
-                    group.setdefault("step", torch.zeros((), dtype=torch.int64))
+                step = metadata.state_dict_metadata.get(f"app.optim.param_groups.{index}.step")
+                if step is not None and "step" not in group:
+                    group["step"] = (
+                        torch.zeros(step.size, dtype=step.properties.dtype)
+                        if isinstance(step, TensorStorageMetadata)
+                        else 0
+                    )
         dcp.load(
             {"app": app},
             checkpoint_id=load_dir,

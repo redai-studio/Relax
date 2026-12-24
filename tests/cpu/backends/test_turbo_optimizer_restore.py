@@ -52,7 +52,8 @@ def test_empty_state_does_not_hide_missing_trainable_parameters():
         checkpoint._AppState(model, new).load_state_dict(checkpoint._AppState(model, old).state_dict())
 
 
-def test_local_swap_dcp_restores_moments_without_replacing_buffers(tmp_path, monkeypatch):
+@pytest.mark.parametrize("step", [torch.tensor(11), torch.tensor([11.0]), 11])
+def test_local_swap_dcp_restores_moments_without_replacing_buffers(tmp_path, monkeypatch, step):
     monkeypatch.setattr(checkpoint, "get_gloo_group", lambda: None)
     model = torch.nn.Linear(3, 2, bias=False)
     param = model.weight
@@ -67,7 +68,7 @@ def test_local_swap_dcp_restores_moments_without_replacing_buffers(tmp_path, mon
         return opt
 
     old = make_optimizer(lr=0.02)
-    old.param_groups[0]["step"] = torch.tensor(11)
+    old.param_groups[0]["step"] = step
     old.param_to_cpu_states_map[param]["exp_avg"].fill_(3)
     old.state[param]["exp_avg_sq"].fill_(7)
     released = old.state[param]["exp_avg"]
@@ -78,8 +79,59 @@ def test_local_swap_dcp_restores_moments_without_replacing_buffers(tmp_path, mon
     resident = new.state[param]["exp_avg_sq"]
     assert checkpoint._load_dcp(str(tmp_path), model, new) == 11
     assert new.param_groups[0]["lr"] == 0.02
-    assert new.param_groups[0]["step"].item() == 11
+    restored = new.param_groups[0]["step"]
+    assert type(restored) is type(step)
+    torch.testing.assert_close(restored, step)
     assert new.state[param]["exp_avg"].untyped_storage().nbytes() == 0
     assert new.state[param]["exp_avg_sq"] is resident
     torch.testing.assert_close(host, torch.full_like(param, 3))
     torch.testing.assert_close(resident, torch.full_like(param, 7))
+
+
+@pytest.mark.parametrize(("saved", "current"), [(1, 2), (2, 1)])
+def test_local_swap_rejects_group_count_mismatch_before_loading(tmp_path, monkeypatch, saved, current):
+    monkeypatch.setattr(checkpoint, "get_gloo_group", lambda: None)
+    model = torch.nn.Linear(3, 2)
+
+    def make_optimizer(count):
+        groups = [{"params": [p]} for p in model.parameters()] if count == 2 else model.parameters()
+        opt = torch.optim.AdamW(groups)
+        opt._backend = None
+        opt.param_to_cpu_states_map = {}
+        for param in model.parameters():
+            opt.state[param]["exp_avg"] = torch.zeros_like(param)
+        return opt
+
+    dcp.save({"app": checkpoint._AppState(model, make_optimizer(saved))}, checkpoint_id=tmp_path)
+    with torch.no_grad():
+        model.weight.fill_(42)
+    with pytest.raises(ValueError, match="parameter group count"):
+        checkpoint._load_dcp(str(tmp_path), model, make_optimizer(current))
+    torch.testing.assert_close(model.weight, torch.full_like(model.weight, 42))
+
+
+def test_swap_checkpoint_preserves_uneven_dtensor_spec_and_host_storage():
+    from unittest.mock import Mock
+
+    from torch.distributed.device_mesh import DeviceMesh
+    from torch.distributed.tensor import DTensor, Shard
+    from torch.distributed.tensor._dtensor_spec import DTensorSpec, TensorMeta
+
+    # Model the shorter shard of a five-row tensor split across two ranks.
+    mesh = Mock(spec=DeviceMesh, ndim=1, device_type="cpu")
+    mesh.size.return_value = 2
+    spec = DTensorSpec(mesh, (Shard(0),), tensor_meta=TensorMeta(torch.Size((5, 2)), (2, 1), torch.float32))
+    param = torch.nn.Parameter(torch.zeros(2, 2))
+    opt = torch.optim.AdamW([param])
+    original = DTensor(torch.zeros_like(param), spec, requires_grad=False)
+    opt.state[param]["exp_avg"] = original
+    host = torch.zeros_like(param)
+    opt.param_to_cpu_states_map = {param: {"exp_avg": host}}
+    with checkpoint._checkpoint_swap_states(opt):
+        wrapped = opt.state[param]["exp_avg"]
+        assert isinstance(wrapped, DTensor)
+        assert wrapped._spec is original._spec
+        assert wrapped.shape == (5, 2)
+        wrapped.to_local().fill_(3)
+    assert opt.state[param]["exp_avg"] is original
+    torch.testing.assert_close(host, torch.full_like(host, 3))

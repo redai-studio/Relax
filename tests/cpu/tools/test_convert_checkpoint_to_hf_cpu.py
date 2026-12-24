@@ -1231,32 +1231,36 @@ def test_turbo_rejects_invalid_ple_ids(ids: list[int]) -> None:
         exporter._turbo_layers({"num_hidden_layers": 2}, {"ple_layer_ids": ids}, {})
 
 
-@pytest.mark.parametrize("mtp_steps", [0, 1, 3])
+@pytest.mark.parametrize(
+    ("model_type", "mtp_steps"), [("qwen3", 0), ("qwen3_vl", 0), ("qwen4_exp", 1), ("qwen4_exp", 3)]
+)
 @_cpu_only
-def test_turbo_export_extra_head_and_mtp(tmp_path: Path, mtp_steps: int) -> None:
-    qwen4 = mtp_steps > 0
+def test_turbo_export_extra_head_and_mtp(tmp_path: Path, model_type: str, mtp_steps: int) -> None:
+    multimodal = model_type != "qwen3"
     base, step, output = tmp_path / "base", tmp_path / "dcp", tmp_path / "hf"
     base.mkdir()
-    config = {"model_type": "qwen4_exp", "text_config": {}} if qwen4 else {"model_type": "qwen3"}
+    config = {"model_type": model_type}
+    if multimodal:
+        config["text_config"] = {}
     if mtp_steps > 1:
         config["text_config"]["mtp_num_hidden_layers"] = 0
     config["tie_word_embeddings"] = True
     (base / "config.json").write_text(json.dumps(config))
-    embed = "model.language_model.embed_tokens.weight" if qwen4 else "model.embed_tokens.weight"
+    embed = "model.language_model.embed_tokens.weight" if multimodal else "model.embed_tokens.weight"
     save_file({embed: torch.zeros(4, 2)}, base / "model.safetensors")
     state = {embed: torch.ones(4, 2), "lm_head.weight": torch.full((4, 2), 2.0)}
-    if qwen4:
+    if mtp_steps:
         state["mtp.layers.0.input_layernorm.weight"] = torch.ones(2)
         state["mtp.fc_hidden.weight"] = torch.eye(2)
     dcp.save({"app": {"model": {"model." + k: v for k, v in state.items()}}}, checkpoint_id=step)
-    if qwen4:
+    if mtp_steps:
         with pytest.raises(ValueError, match=r"Unexpected FSDPTurbo .*\.mtp\."):
             export_checkpoint(step, base, output)
         (step / "config.json").write_text(json.dumps({"text_config": {"mtp_num_layers": mtp_steps}}))
     export_checkpoint(step, base, output)
     result = json.loads((output / "config.json").read_text())
     assert result["tie_word_embeddings"] is False
-    if qwen4:
+    if mtp_steps:
         assert result["text_config"]["mtp_num_layers"] == mtp_steps
         assert result["text_config"]["mtp_num_hidden_layers"] == 1
     with safe_open(next(output.glob("*.safetensors")), framework="pt") as data:
@@ -1285,3 +1289,17 @@ def test_turbo_export_rejects_invalid_extra_weights(tmp_path: Path, name: str, d
     (step / "config.json").write_text(json.dumps({"mtp_num_layers": depth}))
     with pytest.raises(ValueError, match=error):
         export_checkpoint(step, base, tmp_path / "hf")
+
+
+@_cpu_only
+def test_turbo_bf16_reports_unsupported_input_dtype(tmp_path: Path) -> None:
+    base, step = tmp_path / "base", tmp_path / "dcp"
+    base.mkdir()
+    (base / "config.json").write_text(json.dumps({"model_type": "qwen3"}))
+    name = "model.embed_tokens.weight"
+    save_file({name: torch.ones(2, 2)}, base / "model.safetensors")
+    dcp.save({"app": {"model": {"model." + name: torch.ones(2, 2, dtype=torch.float64)}}}, checkpoint_id=step)
+    with pytest.raises(ValueError, match="--output-dtype bf16.*torch.float64") as exc:
+        export_checkpoint(step, base, tmp_path / "hf", output_dtype="bf16")
+    assert name in str(exc.value)
+    assert "FP8" not in str(exc.value)

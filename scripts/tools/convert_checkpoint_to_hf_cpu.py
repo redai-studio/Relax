@@ -580,7 +580,11 @@ def _turbo_schema(checkpoint: Path, config: dict, schema: dict, tensors: dict) -
     ):
         # A head initialized from embeddings may have trained independently.
         # Reuse the embedding schema for shape validation, not its values.
-        embed = "model.language_model.embed_tokens.weight" if qwen4 else "model.embed_tokens.weight"
+        embed = (
+            "model.language_model.embed_tokens.weight"
+            if qwen4 or "text_config" in config
+            else "model.embed_tokens.weight"
+        )
         if embed in schema:
             schema[head] = schema[embed]
             config["tie_word_embeddings"] = False
@@ -757,7 +761,8 @@ def export_checkpoint(
             target_dtype = tensor.dtype
             if name in bf16_targets or (cast_bf16 and tensor.is_floating_point()):
                 if tensor.dtype not in (torch.float32, torch.float16, torch.bfloat16):
-                    raise ValueError(f"Expected unquantized DCP values for FP8 reference tensor: {name}")
+                    context = "FP8 reference tensor" if name in bf16_targets else "--output-dtype bf16"
+                    raise ValueError(f"{context} requires FP32, FP16 or BF16 input for {name}, got {tensor.dtype}")
                 target_dtype = torch.bfloat16
                 if tensor.dtype != target_dtype:
                     extra_bytes[-1] += 2 * tensor.numel()
