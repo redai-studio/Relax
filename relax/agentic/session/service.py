@@ -2141,25 +2141,24 @@ class AgenticSessionShard:
     async def _activate_eager_session(self, session: "_SessionRecord") -> None:
         """Only a leased member with a real first IR can start active time."""
         group = session.group
-        async with self._eager_gate_lock:
-            async with session.lock:
-                if (
-                    self._groups.get(group.group_id) is not group
-                    or group.ownership is not GroupOwnership.RUNTIME
-                    or group.leased_rollout_id != 0
-                    or not self._group_generation_open(group)
-                    or session.result_session_id not in group.first_ir_seen_session_ids
-                    or session.phase is not SessionPhase.ACTIVE
-                    or session.result_cell.terminal
-                ):
-                    return
-                if session.resources is None:
-                    raise RuntimeGroupError("Eager member has an IR without its process owner")
-                if not session.eager_timeout_active:
-                    await session.resources.process.set_timeout_active(True)
-                    session.eager_timeout_active = True
-                if self._group_generation_open(group) and session.phase is SessionPhase.ACTIVE:
-                    self._dispatch_queued_irs_locked(session)
+        async with self._eager_gate_lock, session.lock:
+            if (
+                self._groups.get(group.group_id) is not group
+                or group.ownership is not GroupOwnership.RUNTIME
+                or group.leased_rollout_id != 0
+                or not self._group_generation_open(group)
+                or session.result_session_id not in group.first_ir_seen_session_ids
+                or session.phase is not SessionPhase.ACTIVE
+                or session.result_cell.terminal
+            ):
+                return
+            if session.resources is None:
+                raise RuntimeGroupError("Eager member has an IR without its process owner")
+            if not session.eager_timeout_active:
+                await session.resources.process.set_timeout_active(True)
+                session.eager_timeout_active = True
+            if self._group_generation_open(group) and session.phase is SessionPhase.ACTIVE:
+                self._dispatch_queued_irs_locked(session)
 
     def _max_context_len(self, group: ResidentGroup) -> Optional[int]:
         return self.args.eval_max_context_len if group.rollout_mode == "eval" else self.args.rollout_max_context_len
@@ -2188,21 +2187,20 @@ class AgenticSessionShard:
         """Activate one leased member after its first IR, under the step
         gate."""
 
-        async with self._generation_gate_lock:
-            async with session.lock:
-                group = session.group
-                if (
-                    session.phase is not SessionPhase.ACTIVE
-                    or group.ownership is not GroupOwnership.RUNTIME
-                    or group.dropped
-                    or group.first_error() is not None
-                    or session.result_session_id not in group.first_ir_seen_session_ids
-                    or (not self._group_generation_open(group) and not session.protected_until_finalize)
-                ):
-                    return
-                if session.resources is not None:
-                    await session.resources.process.set_timeout_active(True)
-                self._dispatch_queued_irs_locked(session)
+        async with self._generation_gate_lock, session.lock:
+            group = session.group
+            if (
+                session.phase is not SessionPhase.ACTIVE
+                or group.ownership is not GroupOwnership.RUNTIME
+                or group.dropped
+                or group.first_error() is not None
+                or session.result_session_id not in group.first_ir_seen_session_ids
+                or (not self._group_generation_open(group) and not session.protected_until_finalize)
+            ):
+                return
+            if session.resources is not None:
+                await session.resources.process.set_timeout_active(True)
+            self._dispatch_queued_irs_locked(session)
 
     async def pause_generation(self) -> int:
         """Gate train generation and park requests actually aborted."""
@@ -3284,23 +3282,9 @@ class AgenticSessionShard:
         try:
             for recovery_attempt in range(2):
                 router_unavailable = False
-                async with self._admission_lease(session, ir):
-                    async with self._sglang_request_permit(session.last_dp_rank):
-                        managed_kwargs = {}
-                        if session.lora_key is not None:
-                            async with session.lock:
-                                if not is_current():
-                                    return
-                                if not self._group_generation_open(group) and not session.protected_until_finalize:
-                                    ir.runner_task = None
-                                    session.queued_irs.appendleft(ir)
-                                    self._notify_state_change(group)
-                                    return
-                            # A shared, shielded task survives pause/cancel and
-                            # is joined by finalization before releasing its key.
-                            binding = await self._bind_lora_session(session)
-                            endpoint = await self._lora_runtime.route.remote(session.lora_key, binding)
-                            managed_kwargs = {"lora_path": binding.lora_name, "engine_url": endpoint}
+                async with self._admission_lease(session, ir), self._sglang_request_permit(session.last_dp_rank):
+                    managed_kwargs = {}
+                    if session.lora_key is not None:
                         async with session.lock:
                             if not is_current():
                                 return
@@ -3309,166 +3293,175 @@ class AgenticSessionShard:
                                 session.queued_irs.appendleft(ir)
                                 self._notify_state_change(group)
                                 return
-                            backend_request_id = _backend_request_id(ir)
-                            ir.backend_abort_task = None
-                            ir.backend_started = True
-                            remaining_tokens = int(ir.sampling_params["max_new_tokens"]) - len(ir.pending_token_delta)
-                            mark_agentic_event(
-                                agentic_trace_events(ir.pending_export_metadata_patch),
-                                "generation_start_at",
-                            )
+                        # A shared, shielded task survives pause/cancel and
+                        # is joined by finalization before releasing its key.
+                        binding = await self._bind_lora_session(session)
+                        endpoint = await self._lora_runtime.route.remote(session.lora_key, binding)
+                        managed_kwargs = {"lora_path": binding.lora_name, "engine_url": endpoint}
+                    async with session.lock:
+                        if not is_current():
+                            return
+                        if not self._group_generation_open(group) and not session.protected_until_finalize:
+                            ir.runner_task = None
+                            session.queued_irs.appendleft(ir)
+                            self._notify_state_change(group)
+                            return
+                        backend_request_id = _backend_request_id(ir)
+                        ir.backend_abort_task = None
+                        ir.backend_started = True
+                        remaining_tokens = int(ir.sampling_params["max_new_tokens"]) - len(ir.pending_token_delta)
+                        mark_agentic_event(
+                            agentic_trace_events(ir.pending_export_metadata_patch),
+                            "generation_start_at",
+                        )
 
-                        observation = session.observation
-                        http_observation = PostObservation() if observation is not None else None
-                        observation_token = (
-                            post_observation.set(http_observation) if http_observation is not None else None
+                    observation = session.observation
+                    http_observation = PostObservation() if observation is not None else None
+                    observation_token = (
+                        post_observation.set(http_observation) if http_observation is not None else None
+                    )
+                    observation_attempt = (
+                        observation.begin_attempt(ir.request_id, ir.rollout_id, backend_request_id=backend_request_id)
+                        if observation
+                        else None
+                    )
+                    # Allocate the span ordinal before dispatch, at the same
+                    # point the observation timeline numbers this attempt.
+                    # A router 503 retry then yields timeline [(0, failed),
+                    # (1, completed)] for the same request, and the committed
+                    # span must say attempt 1 — reading a post-result counter
+                    # would attribute the kept tokens to the failed attempt.
+                    attempt_seq = ir.weight_version_attempt_count
+                    ir.weight_version_attempt_count += 1
+                    generation_complete = False
+                    try:
+                        result = await self._generation_backend.generate(
+                            headers=ir.trace_headers,
+                            input_ids=ir.history_rollout_token_prefix + ir.pending_token_delta,
+                            sampling_params={**ir.sampling_params, "max_new_tokens": remaining_tokens},
+                            session_id=session.session_id,
+                            request_id=backend_request_id,
+                            image_data=ir.history_backend_image_data,
+                            audio_data=ir.history_backend_audio_data,
+                            video_data=ir.history_backend_video_data,
+                            return_logprob=group.rollout_mode == "train" or ir.logprobs,
+                            collect_score_centering=group.rollout_mode == "train",
+                            evaluation=group.rollout_mode == "eval",
+                            routed_experts_start_len=ir.referenced_route_rows,
+                            fail_fast_no_workers=router_recovery_enabled,
+                            can_resample=can_resample,
+                            **managed_kwargs,
                         )
-                        observation_attempt = (
-                            observation.begin_attempt(
-                                ir.request_id, ir.rollout_id, backend_request_id=backend_request_id
-                            )
-                            if observation
-                            else None
+                        generation_complete = True
+                        # Capture ownership before releasing the generate permit,
+                        # which can await while a Session is being finalized.
+                        if group.rollout_mode == "train" and not await session.replay.adopt_response(
+                            self.args,
+                            session.session_id,
+                            result.meta_info,
+                            is_current,
+                            cleanup_timeout=_AGENT_CLEANUP_TIMEOUT_S,
+                        ):
+                            return
+                        if session.lora_binding is not None:
+                            result.meta_info["engine_weight_version"] = result.meta_info.get("weight_version")
+                            result.meta_info["weight_version"] = str(session.lora_binding.version_id)
+                        elif is_lora_adapter_mode(self.args):
+                            # Traditional adapter mode sends no ``lora_path``, so
+                            # SGLang 0.5.21 serves the frozen base for this request
+                            # while the engine's counter still advances with every
+                            # adapter publish. That counter cannot prove this request
+                            # used the adapter, so the span version must stay unknown;
+                            # the engine's own label is kept for diagnostics only.
+                            result.meta_info["engine_weight_version"] = result.meta_info.get("weight_version")
+                            result.meta_info["weight_version"] = None
+                        rank = result.meta_info.get("dp_rank")
+                        engine = result.meta_info.get("dp_engine_id")
+                        # Standard SGLang reports a local rank. It is unambiguous
+                        # without an engine identity only on a single engine.
+                        if (
+                            rank is not None
+                            and engine is None
+                            and self.args.rollout_num_gpus == self.args.rollout_num_gpus_per_engine
+                        ):
+                            engine = "single"
+                        session.last_dp_rank = (
+                            (engine, rank) if isinstance(engine, str) and isinstance(rank, int) else None
                         )
-                        # Allocate the span ordinal before dispatch, at the same
-                        # point the observation timeline numbers this attempt.
-                        # A router 503 retry then yields timeline [(0, failed),
-                        # (1, completed)] for the same request, and the committed
-                        # span must say attempt 1 — reading a post-result counter
-                        # would attribute the kept tokens to the failed attempt.
-                        attempt_seq = ir.weight_version_attempt_count
-                        ir.weight_version_attempt_count += 1
-                        generation_complete = False
-                        try:
-                            result = await self._generation_backend.generate(
-                                headers=ir.trace_headers,
-                                input_ids=ir.history_rollout_token_prefix + ir.pending_token_delta,
-                                sampling_params={**ir.sampling_params, "max_new_tokens": remaining_tokens},
-                                session_id=session.session_id,
-                                request_id=backend_request_id,
-                                image_data=ir.history_backend_image_data,
-                                audio_data=ir.history_backend_audio_data,
-                                video_data=ir.history_backend_video_data,
-                                return_logprob=group.rollout_mode == "train" or ir.logprobs,
-                                collect_score_centering=group.rollout_mode == "train",
-                                evaluation=group.rollout_mode == "eval",
-                                routed_experts_start_len=ir.referenced_route_rows,
-                                fail_fast_no_workers=router_recovery_enabled,
-                                can_resample=can_resample,
-                                **managed_kwargs,
+                        if observation is not None:
+                            # Count each returned delta before cleanup or a
+                            # superseding generation gate can discard it.
+                            observation.record_backend_timing(observation_attempt, result.meta_info)
+                            observation.generated_tokens += len(result.new_tokens)
+                            observation_attempt.update(
+                                status="aborted" if result.finish_type == "abort" else "completed",
+                                generated_tokens=len(result.new_tokens),
+                                finish_reason=result.finish_type,
                             )
-                            generation_complete = True
-                            # Capture ownership before releasing the generate permit,
-                            # which can await while a Session is being finalized.
-                            if group.rollout_mode == "train" and not await session.replay.adopt_response(
-                                self.args,
+                    except BaseException as error:
+                        if isinstance(error, httpx.HTTPStatusError):
+                            logger.warning(
+                                "Agentic HTTP request failed group_id=%s session_id=%s logical_request_id=%s "
+                                "backend_request_id=%s http_status=%s error_type=%s",
+                                group.group_id,
                                 session.session_id,
-                                result.meta_info,
-                                is_current,
-                                cleanup_timeout=_AGENT_CLEANUP_TIMEOUT_S,
-                            ):
-                                return
-                            if session.lora_binding is not None:
-                                result.meta_info["engine_weight_version"] = result.meta_info.get("weight_version")
-                                result.meta_info["weight_version"] = str(session.lora_binding.version_id)
-                            elif is_lora_adapter_mode(self.args):
-                                # Traditional adapter mode sends no ``lora_path``, so
-                                # SGLang 0.5.21 serves the frozen base for this request
-                                # while the engine's counter still advances with every
-                                # adapter publish. That counter cannot prove this request
-                                # used the adapter, so the span version must stay unknown;
-                                # the engine's own label is kept for diagnostics only.
-                                result.meta_info["engine_weight_version"] = result.meta_info.get("weight_version")
-                                result.meta_info["weight_version"] = None
-                            rank = result.meta_info.get("dp_rank")
-                            engine = result.meta_info.get("dp_engine_id")
-                            # Standard SGLang reports a local rank. It is unambiguous
-                            # without an engine identity only on a single engine.
+                                ir.request_id,
+                                backend_request_id,
+                                error.response.status_code,
+                                type(error).__name__,
+                            )
+                        router_unavailable = (
+                            not managed_kwargs
+                            and router_recovery_enabled
+                            and isinstance(error, httpx.HTTPStatusError)
+                            and is_router_no_available_workers(error)
+                        )
+                        before_dispatch = router_unavailable or isinstance(error, BackendRequestConflictError)
+                        if before_dispatch:
+                            # This IR has no worker to abort. A conflicting ID
+                            # still belongs to the earlier attempt.
+                            ir.backend_started = False
+                        if observation is not None:
+                            # A pre-dispatch rejection cannot hide generated tokens.
+                            if not before_dispatch:
+                                observation.token_count_complete = False
+                            observation_attempt.update(
+                                status="cancelled" if isinstance(error, asyncio.CancelledError) else "failed",
+                                reason_code=type(error).__name__,
+                            )
+                        if not router_unavailable:
                             if (
-                                rank is not None
-                                and engine is None
-                                and self.args.rollout_num_gpus == self.args.rollout_num_gpus_per_engine
-                            ):
-                                engine = "single"
-                            session.last_dp_rank = (
-                                (engine, rank) if isinstance(engine, str) and isinstance(rank, int) else None
-                            )
-                            if observation is not None:
-                                # Count each returned delta before cleanup or a
-                                # superseding generation gate can discard it.
-                                observation.record_backend_timing(observation_attempt, result.meta_info)
-                                observation.generated_tokens += len(result.new_tokens)
-                                observation_attempt.update(
-                                    status="aborted" if result.finish_type == "abort" else "completed",
-                                    generated_tokens=len(result.new_tokens),
-                                    finish_reason=result.finish_type,
-                                )
-                        except BaseException as error:
-                            if isinstance(error, httpx.HTTPStatusError):
-                                logger.warning(
-                                    "Agentic HTTP request failed group_id=%s session_id=%s logical_request_id=%s "
-                                    "backend_request_id=%s http_status=%s error_type=%s",
-                                    group.group_id,
-                                    session.session_id,
-                                    ir.request_id,
-                                    backend_request_id,
-                                    error.response.status_code,
-                                    type(error).__name__,
-                                )
-                            router_unavailable = (
-                                not managed_kwargs
-                                and router_recovery_enabled
+                                group.rollout_mode == "train"
+                                and self.args.fully_async
+                                and not managed_kwargs
                                 and isinstance(error, httpx.HTTPStatusError)
-                                and is_router_no_available_workers(error)
-                            )
-                            before_dispatch = router_unavailable or isinstance(error, BackendRequestConflictError)
-                            if before_dispatch:
-                                # This IR has no worker to abort. A conflicting ID
-                                # still belongs to the earlier attempt.
+                                and not generation_complete
+                                and is_unconfirmed_pd_transport(error)
+                            ):
+                                raise UnconfirmedPrefillTransport("Unconfirmed PD transport failure") from error
+                            # Contain a second backend failure at the generation boundary.
+                            # RuntimeGroupError and post-generation failures must propagate.
+                            if (
+                                session.retry_count
+                                and not generation_complete
+                                and (type(error) is RuntimeError or isinstance(error, httpx.TransportError))
+                            ):
+                                raise RecoverableSessionFailure(f"Replacement generation failed: {error}") from error
+                            if isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 400:
+                                # The backend rejected this submission. Any earlier
+                                # generation with the same RID has its own owner.
                                 ir.backend_started = False
-                            if observation is not None:
-                                # A pre-dispatch rejection cannot hide generated tokens.
-                                if not before_dispatch:
-                                    observation.token_count_complete = False
-                                observation_attempt.update(
-                                    status="cancelled" if isinstance(error, asyncio.CancelledError) else "failed",
-                                    reason_code=type(error).__name__,
-                                )
-                            if not router_unavailable:
-                                if (
-                                    group.rollout_mode == "train"
-                                    and self.args.fully_async
-                                    and not managed_kwargs
-                                    and isinstance(error, httpx.HTTPStatusError)
-                                    and not generation_complete
-                                    and is_unconfirmed_pd_transport(error)
-                                ):
-                                    raise UnconfirmedPrefillTransport("Unconfirmed PD transport failure") from error
-                                # Contain a second backend failure at the generation boundary.
-                                # RuntimeGroupError and post-generation failures must propagate.
-                                if (
-                                    session.retry_count
-                                    and not generation_complete
-                                    and (type(error) is RuntimeError or isinstance(error, httpx.TransportError))
-                                ):
-                                    raise RecoverableSessionFailure(
-                                        f"Replacement generation failed: {error}"
-                                    ) from error
-                                if isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 400:
-                                    # The backend rejected this submission. Any earlier
-                                    # generation with the same RID has its own owner.
-                                    ir.backend_started = False
-                                raise
-                        finally:
-                            if observation_attempt is not None:
-                                observation_attempt["finished_at"] = utc_now()
-                            if observation_token is not None:
-                                post_observation.reset(observation_token)
-                                observation.token_count_complete &= http_observation.token_count_complete
-                            mark_agentic_event(
-                                agentic_trace_events(ir.pending_export_metadata_patch),
-                                "generation_end_at",
-                            )
+                            raise
+                    finally:
+                        if observation_attempt is not None:
+                            observation_attempt["finished_at"] = utc_now()
+                        if observation_token is not None:
+                            post_observation.reset(observation_token)
+                            observation.token_count_complete &= http_observation.token_count_complete
+                        mark_agentic_event(
+                            agentic_trace_events(ir.pending_export_metadata_patch),
+                            "generation_end_at",
+                        )
                 if not router_unavailable:
                     break
                 async with session.lock:
