@@ -1,69 +1,33 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""CPU regression checks for K3 hooks in the installed SGLang source."""
+"""Exercise the installed Kimi K3 hooks that refresh weights between rollouts."""
 
 from __future__ import annotations
 
-import ast
-import sys
-from types import MethodType, SimpleNamespace
+from importlib.util import find_spec
+from types import SimpleNamespace
 
 import pytest
 
-from tests.backends.sglang.source_utils import sglang_source_path
-
 
 torch = pytest.importorskip("torch")
-
-
-@pytest.fixture(scope="module")
-def kimi_source():
-    # CI rebuilds the image when docker/patch changes; exercise that artifact.
-    return ast.parse(sglang_source_path("srt/models/kimi_k3.py").read_text())
-
-
-def _function(tree: ast.AST, name: str, namespace: dict):
-    node = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == name)
-    exec(compile(ast.Module(body=[node], type_ignores=[]), "<sglang-reload-hook>", "exec"), namespace)
-    return namespace[name]
-
-
-@pytest.fixture
-def hooks(kimi_source):
-    ns = {
-        "torch": torch,
-        "nn": torch.nn,
-        "ReplicatedLinear": object,
-        "RMSNorm": object,
-        "_is_npu": False,
-        "get_platform": lambda: SimpleNamespace(device_sm=90),
-        "_is_hip": False,
-    }
-    _function(ast.parse(sglang_source_path("srt/layers/attn_residual.py").read_text()), "get_cw", ns)
-    if any(isinstance(node, ast.FunctionDef) and node.name == "_get_k3_dense_weight" for node in kimi_source.body):
-        _function(kimi_source, "_get_k3_dense_weight", ns)
-    if any(getattr(node, "name", None) == "_check_dsa_indexer_loaded" for node in ast.walk(kimi_source)):
-        _function(kimi_source, "_check_dsa_indexer_loaded", ns)
-    if any(isinstance(node, ast.alias) and node.name == "bind_or_assign" for node in ast.walk(kimi_source)):
-        _function(ast.parse(sglang_source_path("srt/models/utils.py").read_text()), "bind_or_assign", ns)
-    for name in ("PPMissingLayer", "KimiK3MoE", "KimiK3DeltaAttention", "KimiK3MLAAttention"):
-        ns[name] = type(name, (), {})
-    return kimi_source, ns
+if find_spec("sglang") is None:
+    pytest.skip("SGLang is not installed", allow_module_level=True)
 
 
 @torch.no_grad()
 @pytest.mark.parametrize("padding", [1, 8])
-def test_k3_merged_reload_keeps_captured_storage(hooks, padding):
-    tree, ns = hooks
-    merge = _function(tree, "_merge_weights_as_views", ns)
+def test_k3_merged_reload_keeps_captured_storage(padding: int) -> None:
+    from sglang.srt.models.kimi_k3 import _merge_weights_as_views
+
     mods = [torch.nn.Linear(4, n, bias=False) for n in (3, 2)]
-    merged, _ = merge(mods, pad_rows_to=padding)
+    merged, _ = _merge_weights_as_views(mods, pad_rows_to=padding)
     captured = merged
     pointers = [mod.weight.data_ptr() for mod in mods]
     for value in (2.0, 5.0):
         for mod in mods:
             mod.weight.fill_(value)
-        merged, _ = merge(mods, padding, merged)
+        merged, _ = _merge_weights_as_views(mods, padding, merged)
         assert merged is captured
         assert [mod.weight.data_ptr() for mod in mods] == pointers
         torch.testing.assert_close(captured[:5], torch.full_like(captured[:5], value))
@@ -71,9 +35,9 @@ def test_k3_merged_reload_keeps_captured_storage(hooks, padding):
 
 
 @torch.no_grad()
-def test_k3_post_load_refreshes_mla_and_attn_residual_in_place(hooks):
-    tree, ns = hooks
-    post_load = _function(tree, "post_load_weights", ns)
+def test_k3_post_load_refreshes_mla_and_attn_residual_in_place() -> None:
+    from sglang.srt.models.kimi_k3 import KimiK3LinearForCausalLM
+
     attn = SimpleNamespace(
         kv_b_proj=torch.nn.Linear(4, 12, bias=False),
         qk_nope_head_dim=2,
@@ -96,7 +60,7 @@ def test_k3_post_load_refreshes_mla_and_attn_residual_in_place(hooks):
     model = SimpleNamespace(
         config=SimpleNamespace(full_attention_layer_ids=[0]), model=SimpleNamespace(kda_dwdp=None, layers=[layer])
     )
-    post_load(model)
+    KimiK3LinearForCausalLM.post_load_weights(model)
     captured = [attn.w_kc, attn.w_vc, *proj._attn_res_cw_cache.values()]
     pointers = [tensor.data_ptr() for tensor in captured]
     strides = [tensor.stride() for tensor in captured]
@@ -104,7 +68,7 @@ def test_k3_post_load_refreshes_mla_and_attn_residual_in_place(hooks):
         attn.kv_b_proj.weight.fill_(value)
         proj.weight.fill_(value)
         norm.weight.fill_(3.0)
-        post_load(model)
+        KimiK3LinearForCausalLM.post_load_weights(model)
         updated = [attn.w_kc, attn.w_vc, *proj._attn_res_cw_cache.values()]
         assert [tensor.data_ptr() for tensor in updated] == pointers
         assert [tensor.stride() for tensor in updated] == strides
@@ -115,15 +79,9 @@ def test_k3_post_load_refreshes_mla_and_attn_residual_in_place(hooks):
 
 
 @torch.no_grad()
-def test_k3_fused_decode_reload_refreshes_captured_inputs(hooks, monkeypatch):
-    monkeypatch.setitem(
-        sys.modules,
-        "sglang.kernels.ops.attention",
-        SimpleNamespace(kda_fused_decode=SimpleNamespace(SUPPORTED_HEADS={12})),
-    )
-    tree, ns = hooks
-    ns.update(_is_hip=False, rank0_log=lambda message: None)
-    prepare = _function(tree, "_prepare_fused_decode", ns)
+def test_k3_fused_decode_reload_refreshes_captured_inputs() -> None:
+    from sglang.srt.models.kimi_k3 import KimiK3DeltaAttention
+
     attn = SimpleNamespace(
         _k3_fused_decode_args=None,
         conv_weights=torch.ones(3 * 1536, 4),
@@ -132,13 +90,13 @@ def test_k3_fused_decode_reload_refreshes_captured_inputs(hooks, monkeypatch):
         dt_bias=torch.ones(1536),
     )
     model = SimpleNamespace(local_num_heads=12, attn=attn, o_norm=SimpleNamespace(weight=torch.ones(128), eps=1e-5))
-    prepare(model)
+    KimiK3DeltaAttention._prepare_fused_decode(model)
     captured = attn._k3_fused_decode_args
     pointers = [tensor.data_ptr() for tensor in captured[:-1]]
     for value in (2.0, 5.0):
         for tensor in (attn.conv_weights, attn.bias, attn.A_log, model.o_norm.weight):
             tensor.fill_(value)
-        prepare(model)
+        KimiK3DeltaAttention._prepare_fused_decode(model)
         assert attn._k3_fused_decode_args is captured
         assert [tensor.data_ptr() for tensor in captured[:-1]] == pointers
         for tensor in captured[:-1]:
@@ -146,48 +104,24 @@ def test_k3_fused_decode_reload_refreshes_captured_inputs(hooks, monkeypatch):
 
 
 @torch.no_grad()
-@pytest.mark.parametrize("hip", [False])
-def test_k3_gate_weight_keeps_checkpoint_name_after_fusion(hooks, hip, monkeypatch):
-    import re
-    from collections.abc import Iterable
+def test_k3_gate_weight_keeps_checkpoint_name_after_fusion() -> None:
+    from sglang.srt.models.kimi_k3 import KimiK3DeltaAttention, KimiK3LinearForCausalLM
 
-    tree, ns = hooks
-    ns.update(
-        _is_hip=hip,
-        Iterable=Iterable,
-        get_layer_id=lambda _: None,
-        _EXPERT_WEIGHT_NAME=re.compile(r"experts\.\d+\.\w+\."),
-        maybe_remap_kv_scale_name=lambda name, _: name,
-        _maybe_map_fp8_pb_scale_name=lambda name, _: name,
-        default_weight_loader=lambda param, value, **_: param.data.copy_(value),
-    )
-    merge = next(
-        node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "_merge_bfa_weights"
-    )
-    if not hip and not any(isinstance(node, ast.Attribute) and node.attr == "_bfa_f_b_w" for node in ast.walk(merge)):
-        pytest.skip("This SGLang version does not fuse the CUDA K3 gate projection")
-    _function(tree, "_merge_weights_as_views", ns)
-    attn = torch.nn.Module()
+    from tests.backends.sglang.weight_loading_utils import empty_module
+
+    attn = empty_module(KimiK3DeltaAttention)
     attn.f_a_proj = torch.nn.Linear(4, 3, bias=False)
     attn.b_proj = torch.nn.Linear(4, 1, bias=False)
     attn.f_b_proj = torch.nn.Linear(3, 4, bias=False)
-    monkeypatch.setitem(
-        sys.modules, "sglang.srt.layers.quantization.unquant", SimpleNamespace(get_bf16_gemm_backend=object)
-    )
     attn.use_full_rank_gate, attn._bfa_uses_block_fp8 = True, False
     attn._bfa_uses_mxfp8 = False
     attn._bfa_w = None
-    attn._merge_kda_inproj_weights_hip = lambda: True
-    attn._merge_bfa_weights = MethodType(_function(tree, "_merge_bfa_weights", ns), attn)
-    model = torch.nn.Module()
+    model = empty_module(KimiK3LinearForCausalLM)
     model.self_attn = attn
     model.config = SimpleNamespace(
         linear_attn_config={"use_full_rank_gate": True}, is_moe=False, num_hidden_layers=1, dsa_config=None
     )
-    if "_check_dsa_indexer_loaded" in ns:
-        model._check_dsa_indexer_loaded = MethodType(ns["_check_dsa_indexer_loaded"], model)
     model.post_load_weights = attn._merge_bfa_weights
-    model.load_weights = MethodType(_function(tree, "load_weights", ns), model)
     attn._merge_bfa_weights()
     captured = attn._bfa_f_b_w
     pointer = captured.data_ptr()
@@ -200,28 +134,23 @@ def test_k3_gate_weight_keeps_checkpoint_name_after_fusion(hooks, hip, monkeypat
     assert "self_attn._bfa_f_b_w" not in dict(model.named_parameters())
 
 
-def test_k3_weight_update_defers_post_load_until_successful_end(hooks):
-    from collections.abc import Iterable
+def test_k3_weight_update_defers_post_load_until_successful_end() -> None:
+    from sglang.srt.models.kimi_k3 import KimiK3LinearForCausalLM
 
-    tree, ns = hooks
-    ns["Iterable"] = Iterable
+    from tests.backends.sglang.weight_loading_utils import empty_module
+
     calls = []
-    model = SimpleNamespace(
-        config=SimpleNamespace(linear_attn_config=None, is_moe=False, num_hidden_layers=1, dsa_config=None),
-        named_parameters=lambda: [],
-        post_load_weights=lambda: calls.append("refresh"),
-    )
-    if "_check_dsa_indexer_loaded" in ns:
-        model._check_dsa_indexer_loaded = MethodType(ns["_check_dsa_indexer_loaded"], model)
-    for name in ("begin_weight_update", "end_weight_update", "load_weights"):
-        setattr(model, name, MethodType(_function(tree, name, ns), model))
+    model = empty_module(KimiK3LinearForCausalLM)
+    model.config = SimpleNamespace(linear_attn_config=None, is_moe=False, num_hidden_layers=1, dsa_config=None)
+    model.post_load_weights = lambda: calls.append("refresh")
     model.load_weights([])
     assert calls == ["refresh"]
     for _ in range(2):
         model.begin_weight_update()
+        before = len(calls)
         for _ in range(3):
             model.load_weights([])
-        before = len(calls)
+            assert len(calls) == before
         model.end_weight_update()
         assert len(calls) == before + 1
         assert not model._relax_defer_post_load
@@ -236,16 +165,15 @@ def test_k3_weight_update_defers_post_load_until_successful_end(hooks):
     assert model._relax_defer_post_load
 
 
-def test_k3_post_load_warms_kda_once_per_kernel_signature(hooks, monkeypatch):
-    tree, ns = hooks
+def test_k3_post_load_warms_kda_once_per_kernel_signature(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sglang.kernels.ops.attention.fla import kda
+    from sglang.srt.models.kimi_k3 import KimiK3DeltaAttention, KimiK3LinearForCausalLM
+
+    from tests.backends.sglang.weight_loading_utils import empty_module
+
     warmed, refreshed = [], []
-    monkeypatch.setitem(
-        sys.modules,
-        "sglang.kernels.ops.attention.fla.kda",
-        SimpleNamespace(precompile_k3_recompute_w_u_kernel=lambda **kwargs: warmed.append(kwargs) or True),
-    )
-    ns["rank0_log"] = lambda message: None
-    attn = ns["KimiK3DeltaAttention"]()
+    monkeypatch.setattr(kda, "precompile_k3_recompute_w_u_kernel", lambda **kwargs: warmed.append(kwargs) or True)
+    attn = empty_module(KimiK3DeltaAttention)
     attn.local_num_heads = 12
     attn.o_proj = SimpleNamespace(weight=torch.ones(1, dtype=torch.bfloat16))
     attn.dt_bias = torch.ones(1)
@@ -257,79 +185,45 @@ def test_k3_post_load_warms_kda_once_per_kernel_signature(hooks, monkeypatch):
             kda_dwdp=None, layers=[SimpleNamespace(self_attn=attn, mlp=object(), use_attn_residuals=False)]
         ),
     )
-    post_load = _function(tree, "post_load_weights", ns)
     for _ in range(3):
-        post_load(model)
+        KimiK3LinearForCausalLM.post_load_weights(model)
     assert len(warmed) == 1
-    assert len(refreshed) == 6
+    assert warmed[0]["num_heads"] == 12
+    assert refreshed == ["merge", "decode"] * 3
     attn.o_proj.weight = torch.ones(1, dtype=torch.float32)
-    post_load(model)
-    assert len(warmed) == 2
+    KimiK3LinearForCausalLM.post_load_weights(model)
+    assert [call["dtype"] for call in warmed] == [torch.bfloat16, torch.float32]
 
 
-def test_k3_runner_orders_refresh_and_repack_and_recovers_on_failure(monkeypatch):
-    from contextlib import nullcontext
+def test_k3_runner_orders_refresh_and_repack_and_recovers_on_failure() -> None:
+    from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
-    loader = SimpleNamespace(device_loading_context=lambda module, device: nullcontext())
-    monkeypatch.setitem(sys.modules, "sglang.srt.model_loader.loader", loader)
+    from tests.backends.sglang.weight_loading_utils import cpu_weight_runner
+
     calls = []
-    quant = SimpleNamespace(
-        restore_weights_before_loading=lambda module: calls.append("restore"),
-        process_weights_after_loading=lambda module: calls.append("repack"),
-    )
-    model = SimpleNamespace(
-        begin_weight_update=lambda: calls.append("begin"),
-        end_weight_update=lambda: calls.append("end"),
-        named_modules=lambda: [("expert", SimpleNamespace(quant_method=quant))],
-    )
-    runner = SimpleNamespace(device="cpu", model=model)
-    post_process = _function(
-        ast.parse(sglang_source_path("srt/model_executor/model_runner.py").read_text()),
-        "post_process_weights",
-        {"torch": torch},
-    )
-    # v1 refreshes derived weights from checkpoint layout before quantization.
-    # Exercise the actual updater and isolate the loader's device transitions.
-    uses_updater = "weight_updater" in post_process.__code__.co_names
-    if uses_updater:
-        updater_path = sglang_source_path("srt/model_executor/model_runner_components/weight_updater.py")
-        loader.DefaultModelLoader = SimpleNamespace(
-            restore_weights_before_loading=lambda m, device: quant.restore_weights_before_loading(m),
-            postprocess_weights=lambda m, device: quant.process_weights_after_loading(m),
-        )
-        updater = SimpleNamespace(get_model=lambda: model, device="cpu", _assert_weight_cache_inactive=lambda op: None)
-        updater.end_weight_update = MethodType(
-            _function(
-                ast.parse(updater_path.read_text()),
-                "end_weight_update",
-                {"torch": torch, "DefaultModelLoader": loader.DefaultModelLoader},
-            ),
-            updater,
-        )
-        runner.weight_updater = updater
-        monkeypatch.setitem(
-            sys.modules,
-            "sglang.srt.model_executor.model_runner_components.weight_updater",
-            SimpleNamespace(_unsupported_derived_weight_cache_error=lambda model: None),
-        )
-    assert post_process(runner, restore_weights_before_load=True)[0]
-    assert calls == ["begin", "restore"]
-    assert post_process(runner, post_process_quantization=True)[0]
-    expected = ["end", "repack"] if uses_updater else ["repack", "end"]
-    assert calls == ["begin", "restore", *expected]
+    model = torch.nn.Module()
+    model.begin_weight_update = lambda: calls.append("begin")
+    model.end_weight_update = lambda: calls.append("end")
+    quant = UnquantizedLinearMethod()
+    model.quant_method = quant
+    quant.restore_weights_before_loading = lambda module: calls.append("restore")
+    quant.process_weights_after_loading = lambda module: calls.append("repack")
 
     def fail(module):
         calls.append("failure")
         raise RuntimeError("repack failed")
 
-    repack = quant.process_weights_after_loading
-    quant.process_weights_after_loading = fail
-    with pytest.raises(RuntimeError, match="repack failed"):
-        post_process(runner, post_process_quantization=True)
-    if uses_updater:
+    with cpu_weight_runner(model) as runner:
+        assert runner.post_process_weights(restore_weights_before_load=True)[0]
+        assert calls == ["begin", "restore"]
+        assert runner.post_process_weights(post_process_quantization=True)[0]
+        assert calls == ["begin", "restore", "end", "repack"]
+
+        repack = quant.process_weights_after_loading
+        quant.process_weights_after_loading = fail
+        with pytest.raises(RuntimeError, match="repack failed"):
+            runner.post_process_weights(post_process_quantization=True)
         assert calls[-3:] == ["end", "failure", "begin"]
         quant.process_weights_after_loading = repack
-        assert post_process(runner, post_process_quantization=True)[0]
+        assert runner.post_process_weights(post_process_quantization=True)[0]
         assert calls[-2:] == ["end", "repack"]
-    else:
-        assert calls.count("end") == 1
