@@ -792,22 +792,10 @@ class AutoscalerService(Base):
         candidate = copy.deepcopy(self.config)
 
         if request.min_engines is not None:
-            if request.max_engines is not None and request.min_engines > request.max_engines:
-                raise ValueError(
-                    f"min_engines ({request.min_engines}) cannot be greater than max_engines ({request.max_engines})"
-                )
-            if request.max_engines is None and request.min_engines > candidate.max_engines:
-                raise ValueError(
-                    f"min_engines ({request.min_engines}) cannot be greater than current max_engines ({candidate.max_engines})"
-                )
             candidate.min_engines = request.min_engines
             updates_made.append(f"min_engines={request.min_engines}")
 
         if request.max_engines is not None:
-            if request.max_engines < candidate.min_engines:
-                raise ValueError(
-                    f"max_engines ({request.max_engines}) cannot be less than current min_engines ({candidate.min_engines})"
-                )
             candidate.max_engines = request.max_engines
             updates_made.append(f"max_engines={request.max_engines}")
 
@@ -905,8 +893,7 @@ class AutoscalerService(Base):
         candidate.validate()
 
         self.config = candidate
-        if getattr(self, "metrics_collector", None) is not None and hasattr(self.metrics_collector, "config"):
-            self.metrics_collector.config = self.config
+        self.metrics_collector.config = self.config
         self.decision_engine = ScalingDecisionEngine(self.config)
 
         message = f"Configuration updated: {', '.join(updates_made)}" if updates_made else "No changes applied"
