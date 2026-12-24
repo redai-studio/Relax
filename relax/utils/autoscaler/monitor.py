@@ -167,7 +167,7 @@ class AutoscalerSnapshot:
     last_refresh_ts: float | None = None
     last_error: str | None = None
 
-    def copy(self) -> "AutoscalerSnapshot":
+    def copy(self) -> AutoscalerSnapshot:
         import copy
 
         return AutoscalerSnapshot(
@@ -899,30 +899,27 @@ class AutoscalerMonitorApp:
             def compose(self) -> ComposeResult:
                 yield Header()
                 with Container(id="body"):
-                    with Container(id="top"):
-                        with Horizontal():
-                            with Vertical(id="status_panel", classes="panel"):
-                                yield Static(id="status_text")
-                            with Vertical(id="scale_out_panel", classes="panel"):
-                                yield Static(id="scale_out_text")
-                            with Vertical(id="scale_in_panel", classes="panel"):
-                                yield Static(id="scale_in_text")
-                    with Container(id="middle"):
-                        with Horizontal():
-                            with Vertical(id="metrics_panel", classes="panel"):
-                                yield DataTable(id="metrics_table")
-                            with Vertical(id="history_panel", classes="panel"):
-                                yield DataTable(id="history_table")
-                    with Container(id="bottom"):
-                        with Horizontal():
-                            with Vertical(id="chart_throughput", classes="panel"):
-                                yield Static(id="chart_throughput_text")
-                            with Vertical(id="chart_token", classes="panel"):
-                                yield Static(id="chart_token_text")
-                            with Vertical(id="chart_running", classes="panel"):
-                                yield Static(id="chart_running_text")
-                            with Vertical(id="chart_engines", classes="panel"):
-                                yield Static(id="chart_engines_text")
+                    with Container(id="top"), Horizontal():
+                        with Vertical(id="status_panel", classes="panel"):
+                            yield Static(id="status_text")
+                        with Vertical(id="scale_out_panel", classes="panel"):
+                            yield Static(id="scale_out_text")
+                        with Vertical(id="scale_in_panel", classes="panel"):
+                            yield Static(id="scale_in_text")
+                    with Container(id="middle"), Horizontal():
+                        with Vertical(id="metrics_panel", classes="panel"):
+                            yield DataTable(id="metrics_table")
+                        with Vertical(id="history_panel", classes="panel"):
+                            yield DataTable(id="history_table")
+                    with Container(id="bottom"), Horizontal():
+                        with Vertical(id="chart_throughput", classes="panel"):
+                            yield Static(id="chart_throughput_text")
+                        with Vertical(id="chart_token", classes="panel"):
+                            yield Static(id="chart_token_text")
+                        with Vertical(id="chart_running", classes="panel"):
+                            yield Static(id="chart_running_text")
+                        with Vertical(id="chart_engines", classes="panel"):
+                            yield Static(id="chart_engines_text")
                 yield Footer()
 
             async def on_mount(self) -> None:

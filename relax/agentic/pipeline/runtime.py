@@ -1190,10 +1190,10 @@ class _SessionShardBinding:
     actor_name: str
     handle: Any
     node_id: str = ""
-    group_streams: Dict[str, "RuntimeGroupStream"] = field(default_factory=dict)
+    group_streams: Dict[str, RuntimeGroupStream] = field(default_factory=dict)
     observed_revision: int = 0
     revision_changed: asyncio.Event = field(default_factory=asyncio.Event)
-    observer_task: Optional["asyncio.Task[None]"] = None
+    observer_task: Optional[asyncio.Task[None]] = None
     state_change_ref: Optional[Any] = None
     first_request_cursor: dict[str, Any] | None = None
 
@@ -1203,8 +1203,8 @@ class _SessionResultRef:
     """Driver-local completion ref addressed by the Session token."""
 
     session_id: str
-    completion: "asyncio.Future[SessionExport | None]"
-    take_task: Optional["asyncio.Task[None]"] = None
+    completion: asyncio.Future[SessionExport | None]
+    take_task: Optional[asyncio.Task[None]] = None
 
 
 @dataclass(eq=False)
@@ -1229,14 +1229,14 @@ class RuntimeGroupStream:
 
     group_id: str
     shard: _SessionShardBinding
-    first_request_barrier: "asyncio.Future[bool]"
+    first_request_barrier: asyncio.Future[bool]
     session_results: Tuple[_SessionResultRef, ...]
     interrupted: bool = False
     protected: bool = False
     dropping: bool = False
     stop_reason: tuple[str, str, str] | None = None
     eager_session_generation: bool = False
-    preparation_task: Optional["asyncio.Task[None]"] = None
+    preparation_task: Optional[asyncio.Task[None]] = None
     closing: bool = False
     runtime_admitted: bool = False
     recoverable_infra_failed: bool = False
@@ -1334,7 +1334,7 @@ class RuntimeDomain:
         concurrency: int,
         *,
         standalone_eager_session_generation: bool = False,
-    ) -> "RuntimeDomain":
+    ) -> RuntimeDomain:
         """Borrow Shard handles from the named Ray Serve deployment.
 
         Frequent control and terminal-data RPCs go directly to their Shard
@@ -1552,7 +1552,7 @@ class RuntimeDomain:
         preparation."""
         self._inventory.record_group(group_input.group_id, group_input.samples)
 
-    def _session_preparation_done(self, stream: RuntimeGroupStream, task: "asyncio.Task[None]") -> None:
+    def _session_preparation_done(self, stream: RuntimeGroupStream, task: asyncio.Task[None]) -> None:
         if task.cancelled():
             error = None if stream.closing else RuntimeGroupError("Session preparation cancelled without its owner")
         else:

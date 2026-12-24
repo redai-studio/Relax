@@ -15,7 +15,7 @@ import asyncio
 import time
 from argparse import Namespace
 from itertools import cycle
-from typing import Any, List, Optional
+from typing import Any, Optional
 
 import httpx
 import ray
@@ -87,7 +87,7 @@ class GenerateRequest(BaseModel):
     sampling_params.
     """
 
-    messages: List[Message] | List[dict]
+    messages: list[Message] | list[dict]
     sampling_params: Optional[dict] = None
     route_key: Optional[str] = None
 
@@ -185,6 +185,12 @@ class GenRM(Base):
         self.healthy = healthy
         self.role = role
 
+        # Large idle pools can stall the Serve loop during HTTP/1.1 connection assignment.
+        max_idle = Envs.GENRM_HTTP_MAX_KEEPALIVE_CONNECTIONS
+        if not 0 <= max_idle <= _GENRM_HTTP_MAX_CONNECTIONS:
+            raise ValueError(f"GENRM_HTTP_MAX_KEEPALIVE_CONNECTIONS must be in [0, {_GENRM_HTTP_MAX_CONNECTIONS}]")
+        self._logger.info("GenRM HTTP max idle connections = %d", max_idle)
+
         # Shared HTTP client for engine calls (avoids per-request connection overhead).
         # Raise pool limits well above httpx's default 100 so one replica can fan out
         # many concurrent engine requests; keepalive_expiry >> the default 5s so
@@ -194,7 +200,7 @@ class GenRM(Base):
             trust_env=False,
             limits=httpx.Limits(
                 max_connections=_GENRM_HTTP_MAX_CONNECTIONS,
-                max_keepalive_connections=_GENRM_HTTP_MAX_CONNECTIONS,
+                max_keepalive_connections=max_idle,
                 keepalive_expiry=600,
             ),
         )

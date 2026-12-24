@@ -4,9 +4,7 @@
 from __future__ import annotations
 
 import contextlib
-from argparse import Namespace
-from collections.abc import Callable
-from typing import Iterator, List, Optional
+from typing import TYPE_CHECKING, Iterator, List
 
 import torch
 from megatron.core import parallel_state
@@ -17,6 +15,11 @@ from examples.chunkflow.runtime import RECOMPUTE_ATTR, UNIT_ATTR, require_runtim
 from examples.chunkflow.scheduler import build_chunks
 from examples.chunkflow.unit_batch import slice_parent_batch
 from examples.chunkflow.units import build_micro_batches, completed_groups, gen_unit_ops, validate_schedule
+
+
+if TYPE_CHECKING:
+    from argparse import Namespace
+    from collections.abc import Callable
 
 
 _BATCH_KEYS = (
@@ -121,10 +124,10 @@ def chunkflow_forward_backward_no_pipelining(
     num_microbatches: int,
     seq_length: int,
     micro_batch_size: int,
-    decoder_seq_length: Optional[int] = None,
+    decoder_seq_length: int | None = None,
     forward_only: bool = False,
     collect_non_loss_data: bool = False,
-    first_val_step: Optional[bool] = None,
+    first_val_step: bool | None = None,
     **kwargs,
 ):
     del seq_length, micro_batch_size, decoder_seq_length, collect_non_loss_data

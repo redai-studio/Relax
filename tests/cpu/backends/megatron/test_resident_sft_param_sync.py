@@ -39,7 +39,7 @@ def _functions(path, names, namespace, *, class_method=False):
     functions = [node for node in nodes if isinstance(node, ast.FunctionDef) and node.name in names]
     assert {node.name for node in functions} == set(names)
     module = ast.Module(
-        body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)] + functions,
+        body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), *functions],
         type_ignores=[],
     )
     exec(compile(ast.fix_missing_locations(module), str(path), "exec"), namespace)

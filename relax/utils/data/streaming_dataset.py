@@ -32,7 +32,7 @@ import time
 from bisect import bisect_right
 from collections import OrderedDict
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from typing import Any, BinaryIO, Callable, Iterable, Iterator, Optional
+from typing import Any, BinaryIO, Callable, Iterable, Iterator
 from weakref import ref
 
 import numpy as np
@@ -59,6 +59,7 @@ logger = get_logger(__name__)
 
 # Keep one open JSONL file per worker thread, even with many input shards.
 _JSONL_READ_CACHE = threading.local()
+_PARQUET_READ_CACHE = threading.local()
 
 __all__ = [
     "StreamingDataset",
@@ -112,11 +113,12 @@ class StreamingReader:
         if not os.path.exists(self.path):
             raise FileNotFoundError(f"Dataset path '{self.path}' does not exist.")
 
-        self._line_offsets: Optional[list[int]] = None
-        self._total_lines: Optional[int] = None
+        self._line_offsets: list[int] | None = None
+        self._total_lines: int | None = None
         self._is_parquet = self.path.endswith(".parquet")
-        self._parquet_data: Optional[list] = None  # For parquet, we cache in memory
+        self._parquet_data: list | None = None  # For parquet, we cache in memory
         self._parquet_row_start = 0
+        self._parquet_group_ends: Optional[list[int]] = None
 
         # Validate file format
         if not self.path.endswith((".jsonl", ".parquet")):
@@ -158,10 +160,8 @@ class StreamingReader:
 
         # Apply row slice if specified
         if self.row_slice is not None:
-            start = self.row_slice.start or 0
-            stop = self.row_slice.stop or len(self._line_offsets)
-            self._line_offsets = self._line_offsets[start:stop]
-            self._source_row_ids = self._source_row_ids[start:stop]
+            self._line_offsets = self._line_offsets[self.row_slice]
+            self._source_row_ids = self._source_row_ids[self.row_slice]
 
         self._total_lines = len(self._line_offsets)
         logger.info(f"Index built: {self._total_lines} lines")
@@ -171,10 +171,53 @@ class StreamingReader:
             if ray.is_initialized():
                 self._line_offsets_cache[self._cache_key] = ray.put(self._line_offsets)
 
+    def _index_parquet(self) -> None:
+        """Index Parquet row groups without decoding samples."""
+        metadata = pq.read_metadata(self.path)
+        ends = []
+        total = 0
+        for i in range(metadata.num_row_groups):
+            total += metadata.row_group(i).num_rows
+            ends.append(total)
+
+        self._parquet_group_ends = ends
+        # Mirror _load_parquet's contiguous per-file slice. Any outer slice
+        # (including a stride) belongs to CompositeStreamingReader.
+        rows = range(total)
+        if self.row_slice is not None:
+            rows = rows[self.row_slice]
+        self._parquet_row_start = rows.start
+        self._total_lines = len(rows)
+
+    def _parquet_row(self, idx: int) -> dict:
+        ends = self._parquet_group_ends
+        if ends is None:
+            return self._parquet_data[idx]
+
+        # Batch reads must respect the same slice bounds as the eager list.
+        row = self._parquet_row_start + range(len(self))[idx]
+        group = bisect_right(ends, row)
+        offset = ends[group - 1] if group else 0
+        # Limit retained Arrow data to one row group across all shards per
+        # worker thread. Do not share file handles across threads or forks.
+        cached = getattr(_PARQUET_READ_CACHE, "entry", None)
+        pid = os.getpid()
+        if cached is None or cached[0]() is not self or cached[1] != pid or cached[2] != group:
+            with pq.ParquetFile(self.path) as pf:
+                table = pf.read_row_group(group)
+            _PARQUET_READ_CACHE.entry = (ref(self), pid, group, table)
+        else:
+            table = cached[3]
+        return table.slice(row - offset, 1).to_pylist()[0]
+
     def _load_parquet(self) -> None:
         """Load parquet file into memory."""
         if pq is None:
             raise ImportError("pyarrow is required for parquet support")
+
+        if Envs.RELAX_PARQUET_LAZY_READ:
+            self._index_parquet()
+            return
 
         logger.info(f"Loading parquet file {self.path}...")
         pf = pq.ParquetFile(self.path)
@@ -190,9 +233,7 @@ class StreamingReader:
         # Apply row slice if specified
         if self.row_slice is not None:
             self._parquet_row_start = self.row_slice.indices(len(self._parquet_data))[0]
-            start = self.row_slice.start or 0
-            stop = self.row_slice.stop or len(self._parquet_data)
-            self._parquet_data = self._parquet_data[start:stop]
+            self._parquet_data = self._parquet_data[self.row_slice]
 
         self._total_lines = len(self._parquet_data)
         logger.info(f"Parquet loaded: {self._total_lines} rows")
@@ -219,7 +260,7 @@ class StreamingReader:
             raise IndexError(f"Index {idx} out of range [0, {self._total_lines})")
 
         if self._is_parquet:
-            return self._with_source(self._parquet_data[idx], idx)
+            return self._with_source(self._parquet_row(idx), idx)
 
         # Each thread needs its own seek position. The PID check also reopens
         # a handle inherited through fork instead of sharing its seek position.
@@ -263,7 +304,7 @@ class StreamingReader:
 
         if self._is_parquet:
             for idx in indices:
-                yield idx, self._with_source(self._parquet_data[idx], idx)
+                yield idx, self._with_source(self._parquet_row(idx), idx)
             return
 
         # Sort indices for sequential reading (more efficient for HDD)
@@ -284,7 +325,7 @@ class CompositeStreamingReader:
     """Compose multiple single-file StreamingReader instances into one logical
     reader with optional slicing over the concatenated sample stream."""
 
-    def __init__(self, paths: list[str], row_slice: Optional[slice] = None, **reader_kwargs: Any):
+    def __init__(self, paths: list[str], row_slice: slice | None = None, **reader_kwargs: Any):
         if not paths:
             raise ValueError("paths must not be empty")
 
@@ -294,7 +335,7 @@ class CompositeStreamingReader:
         self._cumulative_lengths: list[int] = []
 
         # JSONL indexing only retains offsets and can overlap shared-filesystem
-        # I/O. Keep Parquet loading serial: it materializes full rows in memory.
+        # I/O. Keep Parquet serial for readers using the eager path.
         jsonl_readers = [reader for reader in self.readers if not reader._is_parquet and reader._line_offsets is None]
         if len(jsonl_readers) > 1:
             num_workers = Envs.RELAX_JSONL_INDEX_WORKERS
@@ -352,7 +393,7 @@ class CompositeStreamingReader:
             reader_idx, local_idx = self._locate_reader(global_idx)
             groups.setdefault(reader_idx, []).append((original_pos, idx, local_idx))
 
-        results: list[Optional[tuple[int, dict]]] = [None] * len(indices)
+        results: list[tuple[int, dict] | None] = [None] * len(indices)
         for reader_idx, entries in groups.items():
             local_indices = [local_idx for _, _, local_idx in entries]
             fetched = list(self.readers[reader_idx].iter_batch(local_indices))
@@ -381,7 +422,7 @@ class SampleBuffer:
         self._hits = 0
         self._misses = 0
 
-    def get(self, idx: int) -> Optional[Sample]:
+    def get(self, idx: int) -> Sample | None:
         """Get a cached sample.
 
         Args:
@@ -464,7 +505,7 @@ class IndexManager:
         if len(self.index_pool) != total_size:
             raise ValueError(f"index_pool length {len(self.index_pool)} does not match total_size {total_size}")
         self.current_epoch = -1
-        self.indices: Optional[list[int]] = None
+        self.indices: list[int] | None = None
         self.position = 0
 
     def shuffle(self, epoch_id: int) -> None:
@@ -618,7 +659,7 @@ class PrefetchBuffer:
         self._work_size = max(1, self._chunk_size // max(1, num_workers)) if process_batch_fn else 1
 
         # Thread-safe cache: idx -> Optional[Sample]
-        self._cache: dict[int, Optional[Sample]] = {}
+        self._cache: dict[int, Sample | None] = {}
         self._fallback_fetched_indices: set[int] = set()
         self._lock = threading.Lock()
         self._cache_updated = threading.Condition(self._lock)
@@ -638,7 +679,7 @@ class PrefetchBuffer:
 
         # Thread lifecycle
         self._stop = threading.Event()
-        self._thread: Optional[threading.Thread] = None
+        self._thread: threading.Thread | None = None
         self._finished = True
 
         logger.info(
@@ -681,7 +722,7 @@ class PrefetchBuffer:
         self._thread.start()
         logger.debug(f"PrefetchBuffer: started prefetching {len(indices)} samples")
 
-    def get(self, idx: int) -> Optional[Sample]:
+    def get(self, idx: int) -> Sample | None:
         """Return the sample for *idx*.
 
         Pops from the prefetch cache on hit.  On miss, performs a blocking
@@ -704,7 +745,7 @@ class PrefetchBuffer:
             logger.exception(f"Prefetch fallback failed for index {idx}")
             return None
 
-    def get_cached(self, idx: int, *, record_miss: bool = True) -> tuple[bool, Optional[Sample]]:
+    def get_cached(self, idx: int, *, record_miss: bool = True) -> tuple[bool, Sample | None]:
         """Pop a prefetched sample without synchronous fallback.
 
         Returns ``(available, sample)`` so callers can distinguish a missing
@@ -785,7 +826,7 @@ class PrefetchBuffer:
         pool: ThreadPoolExecutor | None = None
         retry_pool: ThreadPoolExecutor | None = None
 
-        def process(indices: tuple[int, ...]) -> list[Optional[Sample]]:
+        def process(indices: tuple[int, ...]) -> list[Sample | None]:
             with self._lock:
                 if stop_event is not self._stop or stop_event.is_set():
                     return [None] * len(indices)
@@ -794,7 +835,7 @@ class PrefetchBuffer:
                 return self._process_batch_fn(list(indices))
             return [self._process_fn(indices[0])]
 
-        def publish(idx: int, sample: Optional[Sample]) -> None:
+        def publish(idx: int, sample: Sample | None) -> None:
             # Called under the generation lock, including for skipped samples.
             if idx in self._fallback_fetched_indices:
                 self._fallback_fetched_indices.discard(idx)
@@ -961,17 +1002,17 @@ class StreamingDataset(BaseDataset):
         path: str,
         tokenizer: Any,
         processor: Any,
-        max_length: Optional[int],
+        max_length: int | None,
         *,
         prompt_key: str = "text",
-        multimodal_keys: Optional[dict] = None,
-        label_key: Optional[str] = None,
-        tool_key: Optional[str] = None,
+        multimodal_keys: dict | None = None,
+        label_key: str | None = None,
+        tool_key: str | None = None,
         metadata_key: str = "metadata",
-        system_prompt: Optional[str] = None,
+        system_prompt: str | None = None,
         seed: int = 42,
         apply_chat_template: bool = False,
-        apply_chat_template_kwargs: Optional[dict] = None,
+        apply_chat_template_kwargs: dict | None = None,
         use_audio_in_video: bool = False,
         buffer_size: int = 10000,
         prefetch_chunk_size: int = 32,
@@ -979,8 +1020,8 @@ class StreamingDataset(BaseDataset):
         prefetch_num_workers: int = 1,
         multimodal_config: MultimodalConfig = None,
         custom_prompt_func=None,
-        teacher_prompt_key: Optional[str] = None,
-        teacher_multimodal_keys: Optional[dict] = None,
+        teacher_prompt_key: str | None = None,
+        teacher_multimodal_keys: dict | None = None,
         record_source: bool = False,
         source_split: str = "train",
     ):
@@ -1048,7 +1089,7 @@ class StreamingDataset(BaseDataset):
 
         # Prefetch buffer for overlapping multimodal I/O with compute.
         # Only enabled when multimodal_keys are set and prefetch_max_cached > 0.
-        self._prefetch_buffer: Optional[PrefetchBuffer] = None
+        self._prefetch_buffer: PrefetchBuffer | None = None
         if multimodal_keys and prefetch_max_cached > 0:
             self._prefetch_buffer = PrefetchBuffer(
                 process_fn=lambda idx: self._prepare_sample(self.reader[idx]),
@@ -1091,14 +1132,14 @@ class StreamingDataset(BaseDataset):
                 f"position={self.index_manager.position}, remaining={len(remaining)}"
             )
 
-    def _record_consumed(self, sample: Optional[Sample]) -> Optional[Sample]:
+    def _record_consumed(self, sample: Sample | None) -> Sample | None:
         self._total_processed += 1
         if sample is _FILTERED_BY_LENGTH:
             self._filter_count += 1
             return None
         return sample
 
-    def _prepare_sample(self, data: dict) -> Optional[Sample]:
+    def _prepare_sample(self, data: dict) -> Sample | None:
         try:
             sample = self._process_data(data)
 
@@ -1212,7 +1253,7 @@ class StreamingDataset(BaseDataset):
 
         return samples, crossed_epoch
 
-    def __getitem__(self, idx: int) -> Optional[Sample]:
+    def __getitem__(self, idx: int) -> Sample | None:
         """Get a single sample by index.
 
         Args:
@@ -1282,11 +1323,7 @@ class StreamingDatasetSamplesProxy:
 
     def __getitem__(self, key):
         if isinstance(key, slice):
-            start = key.start or 0
-            stop = key.stop or len(self.dataset)
-            step = key.step or 1
-
-            indices = list(range(start, stop, step))
+            indices = range(len(self.dataset))[key]
             samples = []
 
             for idx in indices:

@@ -5,7 +5,7 @@ import logging
 import re
 from copy import deepcopy
 from math import ceil, floor
-from typing import Any, Optional
+from typing import Any
 
 from PIL import Image
 
@@ -104,7 +104,7 @@ class DeepeyesEnv(BaseInteractionEnv):
             logger.warning("BBox validation failed: %s", exc)
             return False
 
-    def _maybe_resize_bbox(self, bbox_2d: list[float]) -> Optional[list[float]]:
+    def _maybe_resize_bbox(self, bbox_2d: list[float]) -> list[float] | None:
         """
         # Clamp, validate, and resize the bounding box if needed.
         #

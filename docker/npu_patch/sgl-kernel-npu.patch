@@ -1,17 +1,3 @@
-From c06dbe22b2cb57cc2fbf1ce9d0d176bad5696eea Mon Sep 17 00:00:00 2001
-From: Relax <relax@example.com>
-Date: Tue, 24 Nov 2026 16:08:42 +0800
-Subject: [PATCH] fix(npu): forward graph arguments and support Ascend910_9392
- in DeepEP
-
-Pass extra graph capture arguments through TorchMemorySaver to
-torch.npu.graph. Accept Ascend910_9392 for full and DeepEP builds
-and pass the requested SoC to CMake.
----
- build.sh                                                 | 7 ++++---
- .../python/torch_memory_saver/entrypoint.py              | 9 ++++++++-
- 2 files changed, 12 insertions(+), 4 deletions(-)
-
 diff --git a/build.sh b/build.sh
 index b5e84e3..e4c4a21 100755
 --- a/build.sh
@@ -47,6 +33,63 @@ index b5e84e3..e4c4a21 100755
              ;;
          all )
              if [[ "$SOC_VERSION" == "Ascend950" ]]; then
+diff --git a/contrib/torch_memory_saver/csrc/core.cpp b/contrib/torch_memory_saver/csrc/core.cpp
+index 4551b8d..5db6786 100644
+--- a/contrib/torch_memory_saver/csrc/core.cpp
++++ b/contrib/torch_memory_saver/csrc/core.cpp
+@@ -46,10 +46,14 @@ aclError TorchMemorySaver::free(void *ptr) {
+   static constexpr int32_t kSyncTimeoutMs = 3000;
+   int ret = aclrtSynchronizeDeviceWithTimeout(kSyncTimeoutMs);
+   SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtSynchronizeDeviceWithTimeout failed.");
+-  ret = aclrtUnmapMem(ptr);
+-  SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtUnmapMem failed.");
+-  ret = aclrtFreePhysical(metadata.allocHandle);
+-  SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtFreePhysical failed.");
++  // A cached block may be evicted while paused. Its VA and CPU backup
++  // still belong to us, but pause() already released the physical memory.
++  if (metadata.allocHandle != nullptr) {
++    ret = aclrtUnmapMem(ptr);
++    SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtUnmapMem failed.");
++    ret = aclrtFreePhysical(metadata.allocHandle);
++    SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtFreePhysical failed.");
++  }
+   ret = aclrtReleaseMemAddress(ptr);
+   SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtReleaseMemAddress failed.");
+
+@@ -78,6 +82,9 @@ void TorchMemorySaver::pause(const std::string &tag) {
+       continue;
+     }
+
++    if (metadata.allocHandle == nullptr) {
++      continue;
++    }
+     if (metadata.enable_cpu_backup) {
+       if (nullptr == metadata.cpu_backup) {
+         aclrtMallocHost(&metadata.cpu_backup, metadata.size);
+@@ -92,6 +99,7 @@ void TorchMemorySaver::pause(const std::string &tag) {
+     SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtUnmapMem failed.");
+     ret = aclrtFreePhysical(metadata.allocHandle);
+     SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtFreePhysical failed.");
++    metadata.allocHandle = nullptr;
+
+ #ifdef TMS_DEBUG_LOG
+     std::cout << "[torch_memory_saver.cpp] TorchMemorySaver.pause"
+@@ -117,10 +125,14 @@ void TorchMemorySaver::resume(const std::string &tag) {
+       continue;
+     }
+
++    if (metadata.allocHandle != nullptr) {
++      continue;
++    }
+     aclrtDrvMemHandle newAllocHandle;
+     CANNUtils::cann_mem_create(&newAllocHandle, metadata.size, metadata.device);
+
+-    aclrtMapMem(ptr, metadata.size, 0, newAllocHandle, 0);
++    const aclError ret = aclrtMapMem(ptr, metadata.size, 0, newAllocHandle, 0);
++    SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtMapMem failed during resume.");
+
+     if (metadata.enable_cpu_backup) {
+       SIMPLE_CHECK(metadata.cpu_backup != nullptr,
 diff --git a/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py b/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py
 index b14c561..249d0bb 100644
 --- a/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py
@@ -86,3 +129,35 @@ index b14c561..249d0bb 100644
          ):
              with self._with_region_config(tag=tag, enable_cpu_backup=enable_cpu_backup):
                  yield
+diff --git a/python/sgl_kernel_npu/sgl_kernel_npu/__init__.py b/python/sgl_kernel_npu/sgl_kernel_npu/__init__.py
+index 01d497f..a13a822 100644
+--- a/python/sgl_kernel_npu/sgl_kernel_npu/__init__.py
++++ b/python/sgl_kernel_npu/sgl_kernel_npu/__init__.py
+@@ -22,8 +22,12 @@ if (pathlib.Path(__file__).parent / "_cann").is_dir():
+                 "The wheel is missing its CANN library: {}".format(_cann_library)
+             )
+         _vendors.append(str(_cann_vendor))
++    _standard_vendor = "vendor_sgl_ops_transformer_transformer"
++    _skip_standard_vendor = os.environ.get("SGL_KERNEL_NPU_SKIP_STANDARD_OPP") == "1"
+     for _dependency in _manifest.get("third_party", []):
+         _name = _dependency["vendor_directory"]
++        if _skip_standard_vendor and _name == _standard_vendor:
++            continue
+         if pathlib.Path(_name).name != _name or _name in (".", ".."):
+             raise RuntimeError("Invalid bundled vendor name: " + _name)
+         _vendor = _cann_vendor.parent / _name
+@@ -31,6 +35,14 @@ if (pathlib.Path(__file__).parent / "_cann").is_dir():
+             raise RuntimeError("Missing bundled third-party vendor: " + str(_vendor))
+         _vendors.append(str(_vendor))
+     _opp_paths = os.environ.get("ASCEND_CUSTOM_OPP_PATH", "").split(os.pathsep)
++    if _skip_standard_vendor:
++        _opp_paths = [path for path in _opp_paths if pathlib.Path(path).name != _standard_vendor]
++        if "LD_LIBRARY_PATH" in os.environ:
++            _standard_lib = (_standard_vendor, "op_api", "lib")
++            os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(
++                path for path in os.environ["LD_LIBRARY_PATH"].split(os.pathsep)
++                if pathlib.Path(path).parts[-3:] != _standard_lib
++            )
+     os.environ["ASCEND_CUSTOM_OPP_PATH"] = os.pathsep.join(
+         list(dict.fromkeys(_vendors + [path for path in _opp_paths if path]))
+     )

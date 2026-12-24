@@ -93,6 +93,8 @@ def _install_fake_megatron(monkeypatch, provider=None):
     arguments = types.ModuleType("megatron.training.arguments")
     tokenizer_package = types.ModuleType("megatron.training.tokenizer")
     tokenizer = types.ModuleType("megatron.training.tokenizer.tokenizer")
+    global_vars = types.ModuleType("megatron.training.global_vars")
+    global_vars.set_args = Mock()
     training_training = types.ModuleType("megatron.training.training")
     bridge = types.ModuleType("megatron.bridge")
     misc = types.ModuleType("relax.utils.misc")
@@ -162,6 +164,7 @@ def _install_fake_megatron(monkeypatch, provider=None):
         "megatron.core.transformer.spec_utils": spec_utils,
         "megatron.core.transformer.transformer_config": transformer_config,
         "megatron.training": training,
+        "megatron.training.global_vars": global_vars,
         "megatron.training.arguments": arguments,
         "megatron.training.tokenizer": tokenizer_package,
         "megatron.training.tokenizer.tokenizer": tokenizer,
@@ -241,6 +244,9 @@ def _bridge_args(**overrides):
         "save": None,
         "use_distributed_optimizer": True,
         "use_megatron_fsdp": False,
+        "data_parallel_sharding_strategy": "optim_grads_params",
+        "overlap_param_gather": False,
+        "overlap_grad_reduce": False,
         "only_train_params_name_list": None,
         "freeze_params_name_list": None,
         "custom_model_provider_path": None,
@@ -1111,6 +1117,7 @@ def test_bridge_fsdp_rejects_reentrant_chunked_overlap_before_wrap(
     monkeypatch.setattr(sys.modules["megatron.training.training"], "get_megatron_ddp_config", lambda args: ddp_config)
     args = _bridge_args(
         use_megatron_fsdp=True,
+        data_parallel_sharding_strategy=strategy,
         loss_type="sft",
         sft_chunked_logits=True,
         recompute_loss_function=recompute,

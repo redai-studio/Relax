@@ -8,6 +8,7 @@ import uuid
 from argparse import Namespace
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager, ExitStack, contextmanager
+from enum import Enum
 from itertools import groupby
 from time import monotonic
 from typing import Any
@@ -385,6 +386,16 @@ def _decode_rollout_indexer_topk(meta_info: dict[str, Any], num_rows: int) -> np
     return values.reshape(num_rows, values.size // num_rows)
 
 
+class _RetryableNetworkError(Enum):
+    """Response failures that require aborting the old RID before resampling."""
+
+    READ = httpx.ReadError
+    REMOTE_PROTOCOL = httpx.RemoteProtocolError
+
+
+_RETRYABLE_NETWORK_ERRORS = tuple(error.value for error in _RetryableNetworkError)
+
+
 async def _abort_for_resample(args: Namespace, url: str, rid: str) -> None:
     # Use a separate control connection even when all generation slots are busy.
     async with httpx.AsyncClient(trust_env=False) as client:
@@ -442,10 +453,10 @@ async def _post_generation(
                 headers=headers,
                 fail_fast_no_workers=router_recovery_enabled,
             )
-        except httpx.HTTPStatusError as error:
-            if not evaluation and is_expected_sglang_499(error):
+        except (httpx.HTTPStatusError, *_RETRYABLE_NETWORK_ERRORS) as error:
+            if isinstance(error, httpx.HTTPStatusError) and not evaluation and is_expected_sglang_499(error):
                 raise GenerationAborted from error
-            if is_router_upstream_failure(error):
+            if isinstance(error, _RETRYABLE_NETWORK_ERRORS) or is_router_upstream_failure(error):
                 rid = payload["rid"]
                 if (
                     resamples >= max_resamples
@@ -466,7 +477,8 @@ async def _post_generation(
                 payload = generation_retry_payload(payload, after_no_workers=False)
                 resamples += 1
                 logger.warning(
-                    "SGLang upstream send failed, resampling %d/%d after abort: %s -> %s",
+                    "SGLang generation failed (%s), resampling %d/%d after abort: %s -> %s",
+                    type(error).__name__,
                     resamples,
                     max_resamples,
                     rid,
@@ -776,14 +788,7 @@ async def _generate(
     )
 
     if args.use_rollout_indexer_replay and not evaluation:
-        setattr(
-            sample,
-            "rollout_indexer_topk",
-            _decode_rollout_indexer_topk(
-                output["meta_info"],
-                len(sample.tokens) - 1,
-            ),
-        )
+        sample.rollout_indexer_topk = _decode_rollout_indexer_topk(output["meta_info"], len(sample.tokens) - 1)
 
     sample.update_from_meta_info(args, output["meta_info"])
     _t_post_generate = monotonic() - _t_post_generate_start
@@ -1720,7 +1725,7 @@ async def eval_rollout_single_dataset(
     global EVAL_PROMPT_DATASET
 
     prepare_model_maybe_update_args(args, completeness="metadata")
-    cache_key = dataset_cfg.cache_key + (args.hf_checkpoint, args.apply_chat_template)
+    cache_key = (*dataset_cfg.cache_key, args.hf_checkpoint, args.apply_chat_template)
     if cache_key not in EVAL_PROMPT_DATASET:
         tokenizer = load_tokenizer(args.hf_checkpoint, trust_remote_code=True)
         processor = load_processor(args.hf_checkpoint, trust_remote_code=True)

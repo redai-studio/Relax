@@ -23,10 +23,7 @@ import pytest
 
 pytest.importorskip("sglang.srt.server_args")
 
-try:
-    import relax.backends.sglang.sglang_engine as m
-except (ImportError, AssertionError) as _exc:
-    pytest.skip(f"relax.backends.sglang.sglang_engine unavailable: {_exc}", allow_module_level=True)
+import relax.backends.sglang.sglang_engine as m
 
 
 class _FakeResp:
@@ -53,6 +50,7 @@ class _FakeRequests:
 
         self.exceptions = _real_requests.exceptions
         self.calls: list[str] = []
+        self.release_timeouts: list[float | None] = []
         # Queue of status codes to return from successive /flush_cache GETs;
         # the last value is repeated once exhausted.
         self._flush_statuses = list(flush_statuses or [200])
@@ -75,6 +73,8 @@ class _FakeRequests:
     def post(self, url, json=None, timeout=None):  # noqa: A002 — mirror requests signature
         ep = self._endpoint(url)
         self.calls.append(ep)
+        if ep == "release_memory_occupation":
+            self.release_timeouts.append(timeout)
         if ep in self._post_raises:
             raise self._post_raises[ep]
         return _FakeResp(200)
@@ -125,6 +125,17 @@ def test_release_retries_flush_until_ready_then_releases(patched):
 
     assert fake_requests.calls.count("flush_cache") == 3
     assert fake_requests.calls.count("release_memory_occupation") == 1
+
+
+def test_release_reads_timeout_at_request_time(monkeypatch, patched):
+    fake_requests, _ = patched()
+    engine = _make_engine()
+    monkeypatch.delenv("GENRM_OFFLOAD_RELEASE_TIMEOUT_S", raising=False)
+    engine.release_memory_occupation()
+    monkeypatch.setenv("GENRM_OFFLOAD_RELEASE_TIMEOUT_S", "420")
+    engine.release_memory_occupation()
+
+    assert fake_requests.release_timeouts == [120.0, 420.0]
 
 
 def test_release_closes_admission_before_touching_engine(patched):

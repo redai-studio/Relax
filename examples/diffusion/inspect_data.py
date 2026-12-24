@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
-from typing import Any, Dict, Iterable, List, Set, Tuple
+from typing import Any, Iterable
 
 
 __all__ = ["check_record", "find_split_leakage", "TASKS"]
@@ -24,9 +24,9 @@ __all__ = ["check_record", "find_split_leakage", "TASKS"]
 TASKS = ("t2i",)
 
 
-def check_record(record: Dict[str, Any]) -> List[str]:
+def check_record(record: dict[str, Any]) -> list[str]:
     """Return a list of problems with one record (empty ⇒ valid)."""
-    errors: List[str] = []
+    errors: list[str] = []
     if "prompt" not in record or not isinstance(record["prompt"], str):
         errors.append("missing/invalid 'prompt'")
     meta = record.get("metadata", {})
@@ -45,13 +45,13 @@ def check_record(record: Dict[str, Any]) -> List[str]:
     return errors
 
 
-def find_split_leakage(train_ids: Iterable[str], eval_ids: Iterable[str]) -> Set[str]:
+def find_split_leakage(train_ids: Iterable[str], eval_ids: Iterable[str]) -> set[str]:
     """Return sample_ids present in both splits (must be empty)."""
     return set(train_ids) & set(eval_ids)
 
 
-def _sample_ids(path: str) -> List[str]:
-    ids: List[str] = []
+def _sample_ids(path: str) -> list[str]:
+    ids: list[str] = []
     for record in _read_jsonl(path):
         meta = record.get("metadata") or {}
         if isinstance(meta, dict):
@@ -61,7 +61,7 @@ def _sample_ids(path: str) -> List[str]:
     return ids
 
 
-def _read_jsonl(path: str) -> Iterable[Dict[str, Any]]:
+def _read_jsonl(path: str) -> Iterable[dict[str, Any]]:
     with open(path, encoding="utf-8") as f:
         for line in f:
             line = line.strip()
@@ -69,7 +69,7 @@ def _read_jsonl(path: str) -> Iterable[Dict[str, Any]]:
                 yield json.loads(line)
 
 
-def _inspect_file(path: str, decode_media: bool) -> Tuple[int, int]:
+def _inspect_file(path: str, decode_media: bool) -> tuple[int, int]:
     total = 0
     bad = 0
     for i, rec in enumerate(_read_jsonl(path)):
@@ -83,8 +83,8 @@ def _inspect_file(path: str, decode_media: bool) -> Tuple[int, int]:
     return total, bad
 
 
-def _decode_media_errors(record: Dict[str, Any]) -> List[str]:
-    errors: List[str] = []
+def _decode_media_errors(record: dict[str, Any]) -> list[str]:
+    errors: list[str] = []
     for img in record.get("images") or []:
         try:
             from PIL import Image

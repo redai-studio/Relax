@@ -8,7 +8,7 @@ from argparse import Namespace
 from concurrent.futures import CancelledError
 from functools import partial
 from threading import Event
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Tuple
 
 import torch
 import torch.distributed as dist
@@ -240,7 +240,6 @@ def create_stream_dataloader(
         pipeline stage) and the second element is a list with the number of
         microbatches for each step in the rollout.
     """
-
     data_fields = replay_data_manager.register_consumer().fields(data_fields)
 
     # Choose the appropriate fetch function based on fully_async mode
@@ -369,7 +368,6 @@ def split_dict(data_dict: Dict[str, Any], batch_meta, micro_batch_size: int) -> 
     Raises:
         ValueError: If `micro_batch_size` is not positive.
     """
-
     if micro_batch_size <= 0:
         raise ValueError("micro_batch_size must be positive")
 
@@ -1566,7 +1564,7 @@ class StreamingTQIterator:
         dp_rank: int,
         dp_size: int,
         task_name: str = "actor_train",
-        window_quota: Optional[int] = None,
+        window_quota: int | None = None,
         rollout_mini_index: int = 0,
         start_batch_index: int = 0,
         max_empty_sleep: float = 2.0,
@@ -1617,7 +1615,7 @@ class StreamingTQIterator:
         # get_buffer() can be used for end-of-rollout logging (mirrors MicroBatchListIterator).
         self._buffer: List[Tuple[Dict[str, Any], Any]] = []
         # Train-only dummy template: retain at most the latest device batch.
-        self._last_real_batch: Optional[Tuple[Dict[str, Any], Any]] = None
+        self._last_real_batch: Tuple[Dict[str, Any], Any] | None = None
 
         # ── cross-DP micro-batch alignment (dummy padding) ───────────────
         # With dynamic batch + DP>1, each DP packs a different number of
@@ -1626,7 +1624,7 @@ class StreamingTQIterator:
         # all-reduce stays in lockstep.  After real data is exhausted, the
         # iterator MAX-reduces its real mb count across DP and yields dummy
         # mbs (tagged __is_dummy__, zero gradient) up to that maximum.
-        self._dummies_remaining: Optional[int] = None  # computed at end-of-stream
+        self._dummies_remaining: int | None = None  # computed at end-of-stream
 
         # ── tail prefetch ────────────────────────────────────────────────
         # While the trainer computes mb N, warm the controller-side sampler

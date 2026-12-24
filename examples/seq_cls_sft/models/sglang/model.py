@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Iterable, Optional, Tuple, Type
+from typing import TYPE_CHECKING, Iterable, Optional
 
 import torch
 from sglang.srt.distributed.parallel_state import get_pp_group
@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 class _Qwen3_5ForSequenceClassificationBase(nn.Module):
     """Text-only Qwen3.5 backbone plus a replicated classification head."""
 
-    backbone_cls: Type[Qwen3_5ForCausalLM] = Qwen3_5ForCausalLM
+    backbone_cls: type[Qwen3_5ForCausalLM] = Qwen3_5ForCausalLM
     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
 
     def __init__(
@@ -87,7 +87,7 @@ class _Qwen3_5ForSequenceClassificationBase(nn.Module):
                 return name[len(prefix) :]
         return name
 
-    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         loaded = set()
 
         def iter_backbone_weights():
@@ -162,7 +162,7 @@ class Qwen3VLForSequenceClassification(Qwen3VLForConditionalGeneration):
             scores = self.score(embeddings)
         return EmbeddingPoolerOutput(embeddings=scores)
 
-    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         score_loaded = False
 
         def iter_backbone_weights():

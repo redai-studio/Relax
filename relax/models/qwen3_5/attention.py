@@ -54,7 +54,7 @@ def verify_runtime(reference_root: Path, require_runtime: bool = False) -> dict:
 def load_exact(reference_root: Path):
     assert not os.environ.get("CUTE_DSL_PTXAS_PATH")
     import cutlass
-    import cutlass.cute as cute
+    from cutlass import cute
 
     assert cutlass.__version__ == "4.6.2" and hasattr(cute, "FastDivmodDivisorV2")
     prefix = Path(sysconfig.get_paths()["purelib"])

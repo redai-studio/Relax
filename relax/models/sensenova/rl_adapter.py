@@ -26,7 +26,8 @@ from .adapter import LORA_TARGETS
 
 __all__ = ["SenseNovaU1ImageEditAdapter"]
 
-RL_LORA_TARGETS = LORA_TARGETS + (
+RL_LORA_TARGETS = (
+    *LORA_TARGETS,
     "fm_head.0",
     "fm_head.2",
     "fm_head.conv1",
