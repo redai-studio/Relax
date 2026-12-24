@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional, Union
 import numpy as np
 import ray
 import torch
-from tensordict import TensorDict, TensorDictBase
+from tensordict import TensorDict
 
 from relax.algorithms import get_algorithm
 from relax.algorithms.rewards import REWARD_NORMALIZERS
@@ -162,27 +162,6 @@ def record_batch_perf_metadata(
     timer.audio_seqlens = [length for shard in audio for length in shard]
 
 
-def _has_multimodal_payload(value: Any) -> bool:
-    if isinstance(value, torch.Tensor):
-        return value.numel() > 0
-    if isinstance(value, np.ndarray):
-        return value.size > 0
-    if isinstance(value, (dict, TensorDictBase)):
-        get_value = value.get_non_tensor if isinstance(value, TensorDictBase) else value.get
-        return any(_has_multimodal_payload(get_value(key)) for key in value.keys())
-    if isinstance(value, (list, tuple)):
-        return any(_has_multimodal_payload(item) for item in value)
-    return bool(value)
-
-
-def _validate_turbo_rollout_payload(args: Any, train_data: Any) -> None:
-    if args.train_backend != "fsdp_turbo" or getattr(args, "loss_type", None) == "sft":
-        return
-    get_field = train_data.get_non_tensor if isinstance(train_data, TensorDictBase) else train_data.get
-    if any(_has_multimodal_payload(get_field(key, None)) for key in ("multimodal_inputs", *MULTIMODAL_PAYLOAD_FIELDS)):
-        raise ValueError("fsdp_turbo supports text GRPO only; multimodal rollout payloads are unsupported")
-
-
 def _flat_sc_tensor(values: np.ndarray) -> torch.Tensor:
     row = values.ravel()
     # from_numpy requires a writable buffer; native rollout arrays already are.
@@ -191,13 +170,6 @@ def _flat_sc_tensor(values: np.ndarray) -> torch.Tensor:
 
 def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[Sample]]):
     """Convert inference generated samples to training data."""
-    if args.train_backend == "fsdp_turbo" and getattr(args, "loss_type", None) != "sft":
-        for item in samples:
-            for sample in item if isinstance(item, list) else [item]:
-                if _has_multimodal_payload(sample.multimodal_inputs) or _has_multimodal_payload(
-                    sample.multimodal_train_inputs
-                ):
-                    raise ValueError("fsdp_turbo supports text GRPO only; multimodal rollout payloads are unsupported")
     # Native generative RL emits a lightweight diffusion TQ row (numeric-only)
     # via a declared hook, so the default token converter below is bypassed
     # (design doc 8.3). When unset the standard token path runs unchanged.
@@ -206,7 +178,6 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
     if custom_convert_path is not None:
         custom_convert_func = load_function(custom_convert_path)
         train_data = custom_convert_func(args, samples)
-        _validate_turbo_rollout_payload(args, train_data)
         if args.advantage_estimator == "score_centering":
             from relax.utils.score_centering import SCORE_CENTERING_FIELDS
 
@@ -397,7 +368,6 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
 
     total_lengths = [len(t) for t in train_data["tokens"]]
     train_data["total_lengths"] = total_lengths
-    _validate_turbo_rollout_payload(args, train_data)
     if args.debug_train_only:
         return train_data
     rollout_batch = dict_to_tensordict(train_data, len(total_lengths))
@@ -724,7 +694,9 @@ def merge_dict_list(dict_list):
     return merged
 
 
-def get_debug_data(args, rollout_id: int, batch_size, dp_rank: int) -> Dict[str, Any]:
+def get_debug_data(
+    args, rollout_id: int, batch_size, dp_rank: int, *, rl_packing=None, dp_size=None
+) -> Dict[str, Any]:
     """Fetch debug data for a given rollout_id from the data system.
 
     Parameters:
@@ -760,6 +732,37 @@ def get_debug_data(args, rollout_id: int, batch_size, dp_rank: int) -> Dict[str,
     for sample in data:
         rows_by_sample_index.setdefault(sample.index, []).append(sample)
     sample_indices = list(rows_by_sample_index)
+    if rl_packing is not None:
+        from relax.utils.data.packed_length_rounds import PLAN_KEY, packed_assignments
+
+        # Preserve the original debug shards for reward conversion. Reorder complete
+        # rows only after rewards and per-identity weights have been computed.
+        shards = []
+        locations = []
+        lengths = {}
+        for rank in range(dp_size):
+            identities = sample_indices[rank * batch_size : (rank + 1) * batch_size]
+            rows = [row for identity in identities for row in rows_by_sample_index[identity]]
+            if rows:
+                shard = convert_samples_to_train_data(args, rows)
+                for j, length in enumerate(shard["total_lengths"]):
+                    lengths[len(locations)] = int(length)
+                    locations.append((len(shards), j))
+                shards.append(shard)
+        assignments, updates = packed_assignments(
+            lengths, dp_size=dp_size, identity_count=batch_size * dp_size, **rl_packing, greedy=True, sort_rounds=True
+        )
+        ids = assignments[dp_rank]
+        columns = set().union(*(shard.keys() for shard in shards))
+        result = {key: [] for key in columns}
+        for i in ids:
+            source, j = locations[i]
+            for key in columns:
+                column = shards[source].get(key)
+                result[key].append(None if column is None else column[j])
+        result[PLAN_KEY] = [{"ids": ids, "metadata": [updates[i] for i in ids]}]
+        return result
+
     selected_sample_indices = sample_indices[dp_rank * batch_size : (dp_rank + 1) * batch_size]
     selected_rows = [
         sample for sample_index in selected_sample_indices for sample in rows_by_sample_index[sample_index]
@@ -845,7 +848,7 @@ async def transfer_batch_to_data_system(
         )
         # Flatten nested groups of samples into a single list
         while isinstance(batch_samples[0], list):
-            batch_samples = sum(batch_samples, [])
+            batch_samples = [sample for group in batch_samples for sample in group]
         global CURRENT_ROLLOUT_BATCH
         CURRENT_ROLLOUT_BATCH.extend(batch_samples)
         handoff = PendingSampleWrite(replay_data_manager, batch_samples)
@@ -976,7 +979,7 @@ def compute_dp_size(config) -> int:
     return dp_size
 
 
-def get_ray_accelerator_kwargs(num_accelerator: int | float) -> Dict:
+def get_ray_accelerator_kwargs(num_accelerator: float) -> Dict:
     accelerator_kwargs = {}
     accelerator_name = get_ray_accelerator_name()
     if accelerator_name == "GPU":

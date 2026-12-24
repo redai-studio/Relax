@@ -1172,7 +1172,6 @@ class SGLangEngine(RayActor):
         Raises:
             requests.RequestException: If the request fails for any reason, including timeout.
         """
-
         if self.node_rank != 0:
             return True
 
@@ -1868,7 +1867,7 @@ class SGLangEngine(RayActor):
         self.flush_cache()
         return self._make_request("release_memory_occupation")
 
-    def resume_memory_occupation(self, tags: list[str] = None):
+    def resume_memory_occupation(self, tags: list[str] | None = None):
         """Available tags for multi-stage resume: weights, kv_cache."""
         return self._make_request(
             "resume_memory_occupation",
@@ -2231,7 +2230,6 @@ class SGLangEngine(RayActor):
         Note: The model should be on GPUs rather than CPU for this functionality to work properly.
         If you encounter issues, ensure your model is loaded on GPU devices rather than CPU.
         """
-
         return self._make_request(
             "post_process_weights",
             {
@@ -2530,7 +2528,7 @@ class GenRMEngine(SGLangEngine):
                 time.sleep(1)
         return self._make_request("release_memory_occupation", timeout=_GENRM_OFFLOAD_RELEASE_TIMEOUT_S)
 
-    def resume_memory_occupation(self, tags: list[str] = None):
+    def resume_memory_occupation(self, tags: list[str] | None = None):
         result = super().resume_memory_occupation(tags=tags)
         # Re-open admission that release_memory_occupation closed via
         # /pause_generation. Only after a full resume (weights + KV cache back):
@@ -2573,7 +2571,7 @@ def _enable_draft_weights_cpu_backup(args, sglang_overrides: dict | None = None)
     return speculative_algorithm is not None
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _sglang_has_weight_update_session() -> bool:
     """Probe lazily: this module is imported by every process that parses args,
     and importing ``io_struct`` there can pull torch_npu's torchair

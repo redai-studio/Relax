@@ -9,7 +9,9 @@ RELAX_ROOT="$(cd -- "${SCRIPT_DIR}/../../.." && pwd)"
 : "${MODEL_DIR:?Set the initial Hugging Face model directory}"
 : "${DATA_DIR:?Set the prepared ReTool data directory}"
 : "${SAVE_DIR:?Set a persistent checkpoint root}"
-[[ -z "${EVAL_CONFIG:-}" ]] || { echo "This Agentic recipe currently supports training only; omit EVAL_CONFIG" >&2; exit 1; }
+if [[ -n "${EVAL_CONFIG:-}" ]]; then
+    set -- --eval-config "${EVAL_CONFIG}" --eval-interval "${EVAL_INTERVAL:-2}" "$@"
+fi
 [[ -f "${MODEL_DIR}/config.json" ]] || { echo "Missing HF model config: ${MODEL_DIR}/config.json" >&2; exit 1; }
 [[ -f "${MODEL_DIR}/tokenizer.json" ]] || { echo "Missing fast tokenizer: ${MODEL_DIR}/tokenizer.json" >&2; exit 1; }
 [[ -f "${DATA_DIR}/train.jsonl" ]] || { echo "Missing prepared ReTool data: ${DATA_DIR}/train.jsonl" >&2; exit 1; }
@@ -74,7 +76,6 @@ SGLANG_ARGS=(
     --resource '{"actor":[1,4],"rollout":[1,4]}' --hybrid --max-staleness 2 --balance-data
     --rollout-num-gpus-per-engine 1 --sglang-server-concurrency 32
     --sglang-mem-fraction-static 0.7 --sglang-router-policy consistent_hashing --num-data-storage-units 1
-    --skip-eval-before-train
 )
 OPTIMIZER_ARGS=(
     --optimizer adam --lr 1e-6 --lr-decay-style constant

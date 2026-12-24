@@ -254,6 +254,8 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD = EnvProperty(
         "RELAX_SCORE_CENTERING_RESPONSE_ONLY_LM_HEAD", bool, False
     )
+    RELAX_GRPO_CHUNKED_MTP_LOSS = EnvProperty("RELAX_GRPO_CHUNKED_MTP_LOSS", bool, False)
+    RELAX_GRPO_CHUNKED_LM_HEAD = EnvProperty("RELAX_GRPO_CHUNKED_LM_HEAD", bool, False)
     RELAX_QWEN38_PLE_CP_FUSED_CONV = EnvProperty("RELAX_QWEN38_PLE_CP_FUSED_CONV", bool, False)
     RELAX_CP4_FLASH_QLA = EnvProperty("RELAX_CP4_FLASH_QLA", bool, False)
     RELAX_QWEN38_RECORD_FUNCTION_TAGS = EnvProperty("RELAX_QWEN38_RECORD_FUNCTION_TAGS", bool, False)
@@ -268,6 +270,13 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_KIMI_K31_DSA_FUSED_INDEXER = EnvProperty("RELAX_KIMI_K31_DSA_FUSED_INDEXER", bool, False)
     RELAX_KIMI_K31_DSA_QUERY_CHUNK_SIZE = EnvProperty("RELAX_KIMI_K31_DSA_QUERY_CHUNK_SIZE", int, 8192)
     RELAX_GLM53_DSA_SELECTION_REUSE = EnvProperty("RELAX_GLM53_DSA_SELECTION_REUSE", bool, False)
+    RELAX_GLM53_DSA_SELECTOR_BACKEND = EnvProperty("RELAX_GLM53_DSA_SELECTOR_BACKEND", str, "native")
+    RELAX_GLM53_TP_WEIGHT_GATHER = EnvProperty("RELAX_GLM53_TP_WEIGHT_GATHER", bool, False)
+    RELAX_GLM53_KDA_OVERLAP = EnvProperty("RELAX_GLM53_KDA_OVERLAP", bool, False)
+    RELAX_GLM53_RETAIN_ACTIVATIONS = EnvProperty("RELAX_GLM53_RETAIN_ACTIVATIONS", bool, False)
+    RELAX_GLM53_MOE_REUSE = EnvProperty("RELAX_GLM53_MOE_REUSE", bool, False)
+    RELAX_GLM53_P2P_SHAPES = EnvProperty("RELAX_GLM53_P2P_SHAPES", str, "")
+    RELAX_GLM53_PIPELINE_ADAM = EnvProperty("RELAX_GLM53_PIPELINE_ADAM", bool, False)
     NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN = EnvProperty("NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN", str, "")
     RELAX_QWEN38_RETAIN_QSA_ATTENTION = EnvProperty("RELAX_QWEN38_RETAIN_QSA_ATTENTION", bool, False)
     RELAX_QWEN38_QSA_RETENTION_POLICY = EnvProperty("RELAX_QWEN38_QSA_RETENTION_POLICY", str, None)
@@ -276,6 +285,7 @@ class Envs(metaclass=_EnvsMeta):
     AIO_TUNE_PP7_FULL_LAYER = EnvProperty("AIO_TUNE_PP7_FULL_LAYER", str, None)
     AIO_TUNE_PP7_FULL_SCOPE = EnvProperty("AIO_TUNE_PP7_FULL_SCOPE", str, None)
     RELAX_QWEN38_ROUTER_SORTED_REPLAY = EnvProperty("RELAX_QWEN38_ROUTER_SORTED_REPLAY", bool, False)
+    RELAX_QWEN38_GDN_STATE_REUSE = EnvProperty("RELAX_QWEN38_GDN_STATE_REUSE", bool, False)
     RELAX_QWEN38_GDN_OUTPUT_SAFE_CONFIG = EnvProperty("RELAX_QWEN38_GDN_OUTPUT_SAFE_CONFIG", bool, False)
     RELAX_QWEN38_QSA_FIXED_POOL = EnvProperty("RELAX_QWEN38_QSA_FIXED_POOL", bool, False)
     RELAX_QWEN38_FLA_CONV_CACHE_REUSE = EnvProperty("RELAX_QWEN38_FLA_CONV_CACHE_REUSE", bool, False)
@@ -397,6 +407,11 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_FSDPTURBO_CKPT_DCP = EnvProperty("RELAX_FSDPTURBO_CKPT_DCP", bool, True)
     # Optional HF export for external consumers; rank-0 gather is expensive and resume never reads it.
     RELAX_FSDPTURBO_CKPT_EXPORT_HF = EnvProperty("RELAX_FSDPTURBO_CKPT_EXPORT_HF", bool, False)
+
+    # ------------- FSDPTurbo colocated RL offload -------------
+    # Reuse pinned host backup buffers across offload/restore cycles; set to "0"
+    # on hosts without spare RAM for the unswappable pinned budget.
+    RELAX_FSDPTURBO_HOST_POOL = EnvProperty("RELAX_FSDPTURBO_HOST_POOL", bool, True, propagate=True)
 
     # ------------- Compiled kernel cache -------------
     # Carry the launcher session through detached Serve replicas to TrainGroup.

@@ -66,7 +66,7 @@ class RayTrainGroup:
         pg: tuple[PlacementGroup, list[int], list[int]],
         num_gpus_per_actor: float = 1,
         role: str = "actor",
-        runtime_env: dict = None,
+        runtime_env: dict | None = None,
     ) -> None:
         self.args = args
         self._num_gpus = num_gpus

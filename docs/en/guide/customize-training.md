@@ -368,7 +368,7 @@ VAL_ARGS=(
 --sglang-mem-fraction-static 0.8
 # Enables dynamic batching. When enabled, --micro-batch-size is ignored.
 --use-dynamic-batch-size
-# Maximum number of tokens processed per GPU. 
+# Maximum number of tokens processed per GPU.
 # When dynamic batching (use_dynamic_batch_size) is enabled, the system intelligently packs samples of varying lengths
 # so that each micro-batch's total token count approaches this limit, improving training efficiency.
 # If a single sample exceeds this value, it will form its own batch.
@@ -426,7 +426,7 @@ Suitable when the Ray cluster is already managed by an external platform (e.g., 
 - The script automatically obtains `MASTER_ADDR` from the Ray cluster
 
 ```bash
-bash scripts/entrypoint/ray-job.sh scripts/training/multimodal/run-qwen35-9B-8xgpu-async.sh
+bash scripts/entrypoint/ray-job.sh scripts/training/multimodal/run-qwen35-9B-8xgpu-openr1mm-async.sh
 ```
 
 #### Comparison of the Two Methods

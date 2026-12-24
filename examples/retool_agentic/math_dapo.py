@@ -49,10 +49,10 @@ def last_boxed_only_string(string: str) -> Optional[str]:
 
 
 def remove_boxed(s: str) -> str:
-    """Remove the LaTeX boxed command from a string.
+    r"""Remove the LaTeX boxed command from a string.
 
     Args:
-        s: String with format "\\boxed{content}"
+        s: String with format "\boxed{content}"
 
     Returns:
         The content inside the boxed command

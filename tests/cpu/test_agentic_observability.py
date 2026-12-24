@@ -1291,11 +1291,16 @@ async def test_session_abandoned_retry_closes_the_original_stage(tmp_path, monke
     assert end["export_ids"] == []
 
 
-def test_eval_rollout_records_dataset_and_eval_reward(tmp_path, rollout_module, monkeypatch):
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_eval_rollout_records_dataset_and_eval_reward(tmp_path, rollout_module, monkeypatch, hybrid):
     datasets = [SimpleNamespace(name=name, n_samples_per_eval_prompt=1) for name in ("dataset_a", "dataset_b")]
     args = _obs_args(
         tmp_path,
         eval_datasets=datasets,
+        use_agentic_rollout=True,
+        fully_async=True,
+        hybrid=hybrid,
+        eval_interval=2,
         reward_key="train",
         eval_reward_key="eval",
         group_rm=False,
@@ -1341,6 +1346,7 @@ def test_eval_rollout_records_dataset_and_eval_reward(tmp_path, rollout_module, 
     assert result.data["dataset_b"]["rewards"] == [1.5]
     assert result.metrics["eval/dataset_a/agentic/startup/first_ir_ready_count"] == 1.0
     assert result.metrics["eval/dataset_b/agentic/startup/first_ir_ready_count"] == 2.0
+    assert runtime.collect_agentic_kv_metrics.await_count == (0 if hybrid else 1)
     assert runtime.shutdown.await_count == 2
 
 

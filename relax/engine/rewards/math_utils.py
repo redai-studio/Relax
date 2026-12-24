@@ -417,7 +417,7 @@ def remove_boxed(s):
 
 
 def extract_boxed_answer(solution: str) -> str:
-    """Extract the answer from inside a LaTeX \\boxed{} command."""
+    r"""Extract the answer from inside a LaTeX \boxed{} command."""
     solution = last_boxed_only_string(solution)
     solution = remove_boxed(solution)
     return solution

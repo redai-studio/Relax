@@ -21,7 +21,7 @@ export RAY_NO_WAIT="${RAY_NO_WAIT-}"
 export RELAX_SKIP_CLUSTER_CLEANUP="${RELAX_SKIP_CLUSTER_CLEANUP:-1}"
 export PYTHONDONTWRITEBYTECODE=1
 export RELAX_FLA_CONV_NB_MODE="${RELAX_FLA_CONV_NB_MODE:-none}"
-export PYTHONPATH="$RELAX:/opt/relax/cublas13.3:${MEGATRON:-/root/Megatron-LM}${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$RELAX:${MEGATRON:-/root/Megatron-LM}${PYTHONPATH:+:$PYTHONPATH}"
 if [[ "${DRY_RUN:-0}" != 1 && -z "${RELAX_ENTRYPOINT_MODE:-}" ]]; then
     exec bash "$RELAX/scripts/entrypoint/ray-job.sh" "${BASH_SOURCE[0]}" "$@"
 fi
@@ -55,7 +55,6 @@ def build_environment() -> dict[str, str]:
 
     site = Path(sysconfig.get_paths()["purelib"])
     nccl = site / "nvidia/nccl"
-    cublas = Path("/opt/relax/cublas13.3/nvidia/cu13/lib")
     kept = [
         p
         for p in os.environ.get("LD_PRELOAD", "").replace(":", " ").split()
@@ -68,17 +67,9 @@ def build_environment() -> dict[str, str]:
         raise ValueError("EP_JIT_CACHE_DIR must be an absolute path that does not require shell quoting")
     env.update(
         {
-            "LD_PRELOAD": ":".join(
-                [
-                    str(cublas / "libcublasLt.so.13"),
-                    str(cublas / "libcublas.so.13"),
-                    str(nccl / "lib/libnccl.so.2"),
-                    *kept,
-                ]
-            ),
+            "LD_PRELOAD": ":".join([str(nccl / "lib/libnccl.so.2"), *kept]),
             "LD_LIBRARY_PATH": ":".join(
                 [
-                    str(cublas),
                     str(nccl / "lib"),
                     str(site / "nvidia/nvshmem/lib"),
                     os.environ.get("LD_LIBRARY_PATH", ""),

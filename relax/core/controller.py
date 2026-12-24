@@ -207,7 +207,7 @@ class Controller:
     _fault_rebuild_ready: Any = None
 
     def __init__(
-        self, config: Namespace, runtime_env: dict = None, fault_events: Any = None, fault_recovery: Any = None
+        self, config: Namespace, runtime_env: dict | None = None, fault_events: Any = None, fault_recovery: Any = None
     ) -> None:
         self._fault_events = fault_events
         self._fault_recovery = fault_recovery
@@ -435,7 +435,13 @@ class Controller:
         required_node_resources = with_control_plane_affinity(self.config).get("resources", {})
         required_node_resource = next(iter(required_node_resources), None)
         use_sft_prepack = algo_key == "sft" and getattr(self.config, "sft_async_prepack", False)
-        if (
+        from relax.backends.fsdp_turbo.turbo_config_utils import length_round_sampler
+
+        round_sampler = length_round_sampler(self.config, algo_key, dp_size)
+        if round_sampler is not None:
+            sampler = round_sampler
+            logger.info("Using LengthSortedRoundSampler with dp_size=%s", dp_size)
+        elif (
             getattr(self.config, "fully_async", False)
             and getattr(self.config, "use_dynamic_batch_size", False)
             and not (getattr(self.config, "hybrid", False) and getattr(self.config, "balance_data", False))
