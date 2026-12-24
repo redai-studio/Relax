@@ -36,6 +36,8 @@ def test_qdq_matches_native_bridge_and_preserves_master(device: str) -> None:
         pytest.skip("requires the training image PyTorch with E8M0 support")
     if device == "cuda":
         _require_cuda()
+    if importlib.util.find_spec("megatron") is None or importlib.util.find_spec("megatron.bridge") is None:
+        pytest.skip("requires megatron.bridge from the training image")
 
     from megatron.bridge.models.conversion import quantization_utils
 
