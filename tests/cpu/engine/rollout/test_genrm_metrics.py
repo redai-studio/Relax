@@ -180,3 +180,27 @@ async def test_genrm_reused_address_keeps_request_and_gauge_identity(monkeypatch
         assert result[f"{name}/rank"] == expected
         assert result[f"{name}/requests"] == count
         assert result.get(f"{name}/num_queue_reqs/mean") == queue
+
+
+@pytest.mark.parametrize("keys", [("one",), ("one", "two")])
+@pytest.mark.asyncio
+async def test_named_manager_snapshots_include_each_instance_once(monkeypatch, keys):
+    args = Namespace(_genrm_instances_resolved=dict.fromkeys(keys), genrm_elastic=True)
+    managers = {}
+    for name in keys:
+        row = {"url": f"http://{name}", "rank": 0, "inflight": 3}
+        snapshot = {"current_replicas": 1, "target_replicas": 2, "engines": [row]}
+        managers[f"relax_genrm_manager_{name}"] = SimpleNamespace(
+            describe_genrm=SimpleNamespace(remote=AsyncMock(return_value=snapshot))
+        )
+    monkeypatch.setattr("ray.get_actor", managers.__getitem__)
+    sampler = ReplicaMetrics(args)
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, text="sglang:num_queue_reqs 7\n"))
+    async with httpx.AsyncClient(transport=transport) as client:
+        await sampler._sample(client, "genrm")
+    data = sampler.metrics()
+    assert data["perf/genrm_replicas/last"] == len(keys)
+    assert data["perf/genrm_replicas/target"] == 2 * len(keys)
+    assert data["perf/genrm_replicas/coverage"] == 1
+    for i in range(len(keys)):
+        assert data[f"perf_detail/genrm/engine_{i}/inflight/mean"] == 3

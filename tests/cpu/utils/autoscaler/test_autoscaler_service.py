@@ -895,15 +895,17 @@ def test_update_config_validate_backstop_rejects_invariant_violation():
 
 
 @pytest.mark.parametrize("status", ["ACTIVE", "PARTIAL"])
-def test_genrm_scale_out_completion_restarts_cooldown(status):
+def test_genrm_scale_out_completion_restarts_cooldown(status, monkeypatch):
     svc = _service(_FakeSession(get_payload={"status": status, "engine_ids": ["engine_2"]}))
     svc.config.genrm_model = "judge"
     svc.decision_engine = ScalingDecisionEngine(svc.config)
     svc._state.last_scale_time = 1
     svc._state.last_scale_action = ScalingAction.SCALE_OUT
+    monkeypatch.setattr("relax.utils.autoscaler.autoscaler_service.time.time", lambda: 1234.0)
     svc._state.pending_requests = [{"request_id": "op", "action": "scale_out", "status": "PENDING"}]
     asyncio.run(svc._update_pending_requests())
-    assert svc._state.last_scale_time == svc._state.scale_history[0]["completed_at"]
+    assert svc._state.last_scale_time == 1234.0
+    assert svc._state.scale_history[0]["completed_at"] == 1234.0
 
 
 def test_genrm_pending_allocation_does_not_count_towards_idle_window():
@@ -966,11 +968,13 @@ def test_genrm_latency_only_counts_new_observations_from_the_same_engine():
     assert sample(4, 4, "http://replacement").max_ttft_p95 == 0
 
 
-def test_genrm_lost_operation_unblocks_scaling_only_after_confirmed_misses():
+def test_genrm_lost_operation_unblocks_scaling_only_after_confirmed_misses(monkeypatch):
     http = _FakePostSession(get_status=404, get_payload={"detail": "Not Found"})
     svc = _service(http)
     svc.config.genrm_model = "judge"
     svc.decision_engine = ScalingDecisionEngine(svc.config)
+    svc._state.last_scale_time = 1
+    monkeypatch.setattr("relax.utils.autoscaler.autoscaler_service.time.time", lambda: 1234.0)
     svc._state.pending_requests = [{"request_id": "op", "action": "scale_out", "status": "PENDING"}]
     for _ in range(3):
         asyncio.run(svc._update_pending_requests())
@@ -982,4 +986,5 @@ def test_genrm_lost_operation_unblocks_scaling_only_after_confirmed_misses():
     asyncio.run(svc._update_pending_requests())
     assert not svc._state.pending_requests
     assert svc._state.scale_history[0]["status"] == "UNKNOWN"
-    assert svc._state.last_scale_time == svc._state.scale_history[0]["completed_at"]
+    assert svc._state.last_scale_time == 1234.0
+    assert svc._state.scale_history[0]["completed_at"] == 1234.0

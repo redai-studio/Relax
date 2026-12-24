@@ -36,6 +36,13 @@ _genrm_client: Optional["GenRMClient"] = None
 GENRM_KEEPALIVE_EXPIRY = 2.0
 
 
+def genrm_manager_names(args) -> dict[str, str]:
+    instances = getattr(args, "_genrm_instances_resolved", None) or {"__default__": {}}
+    if list(instances) == ["__default__"]:
+        return {"__default__": "relax_genrm_manager"}
+    return {key: f"relax_genrm_manager_{key}" for key in instances}
+
+
 async def trace_genrm_request(request: httpx.Request) -> None:
     """Log only transport metadata on failure, never the judge input or
     headers."""

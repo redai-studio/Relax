@@ -25,6 +25,7 @@ from relax.core.node_group_affinity import (
 )
 from relax.distributed.ray.engine_env import finalize_engine_env
 from relax.distributed.ray.genrm_elastic import (
+    MAX_CONCURRENT_STARTUPS,
     ElasticReplica,
     GenRMElasticPool,
     allocate_replica,
@@ -57,6 +58,7 @@ class _GenRMEnginePool(MultiEngineManager):
         port_window_index: int = 0,
         *,
         elastic_replica: bool = False,
+        startup_slot: int = 0,
         wait_for_startup: Callable | None = None,
     ):
         if not elastic_replica:
@@ -71,6 +73,7 @@ class _GenRMEnginePool(MultiEngineManager):
         self.bundle_offset = bundle_offset
         self.port_window_index = port_window_index
         self._elastic_replica = elastic_replica
+        self._startup_slot = startup_slot
         self._ports_split = elastic_replica or genrm_elastic_enabled(args)
         if self._ports_split:
             args = copy.copy(args)
@@ -174,7 +177,7 @@ class _GenRMEnginePool(MultiEngineManager):
             new_engines=new_engines,
             port_window_index=self.port_window_index,
             port_partition=int(self._elastic_replica) if self._ports_split else None,
-            first_gpu=int(self.pg[2][0]) if self._elastic_replica else None,
+            startup_slot=self._startup_slot if self._elastic_replica else None,
             deadline=deadline,
             wait_for_startup=self._wait_for_startup,
         )
@@ -426,7 +429,12 @@ class GenRMManager(_GenRMEnginePool):
         config.colocate = False
         config._genrm_elastic_replica = True
         replica.pool = _GenRMEnginePool(
-            config, binding, port_window_index=self.port_window_index, elastic_replica=True, wait_for_startup=wait
+            config,
+            binding,
+            port_window_index=self.port_window_index,
+            elastic_replica=True,
+            startup_slot=replica.startup_slot,
+            wait_for_startup=wait,
         )
         replica.pool._placement_nodes = replica.nodes
         replica.pool.start_elastic(deadline)
@@ -458,7 +466,7 @@ def _allocate_genrm_engine_addr_and_ports(
     new_engines,
     port_window_index=0,
     port_partition=None,
-    first_gpu: int | None = None,
+    startup_slot: int | None = None,
     deadline=None,
     wait_for_startup: Callable | None = None,
 ):
@@ -489,15 +497,11 @@ def _allocate_genrm_engine_addr_and_ports(
             window_end = midpoint - 1
         else:
             window_start = midpoint
-            if first_gpu is not None:
-                # Parallel replicas can probe before either server binds.
-                # Non-overlapping contiguous GPU blocks occupy distinct slots.
-                width = min(args.genrm_num_gpus_per_engine, args.num_gpus_per_node)
-                slots = args.num_gpus_per_node // width
-                if first_gpu < 0 or first_gpu + width > args.num_gpus_per_node:
-                    raise ValueError(f"Invalid GenRM GPU block starting at {first_gpu}")
-                size = (window_end - midpoint + 1) // slots
-                window_start += (first_gpu // width) * size
+            if startup_slot is not None:
+                # Only simultaneous probes can race before the servers bind.
+                # Splitting by GPU count can leave fewer than 33 ports on 16-GPU nodes.
+                size = (window_end - midpoint + 1) // MAX_CONCURRENT_STARTUPS
+                window_start += startup_slot * size
                 window_end = window_start + size - 1
 
     def get(ref):

@@ -25,6 +25,7 @@ from relax.utils.logging_utils import get_logger
 
 
 logger = get_logger(__name__)
+MAX_CONCURRENT_STARTUPS = 2
 _HISTORY_SIZE = 128
 # Leave 15s of the normal 45s cleanup window for retirement if recovery fails.
 _RECOVERY_TIMEOUT_S = 30.0
@@ -62,6 +63,7 @@ class ElasticReplica:
     needs_fence: bool = False
     force: bool = False
     startup_timeout_secs: float | None = None
+    startup_slot: int = 0
 
 
 @dataclass
@@ -453,7 +455,7 @@ class GenRMElasticPool:
 
     def _start_candidates(
         self,
-        ranks: range,
+        ranks: Iterator[int],
         deadline: float,
         timeout: float,
         bring_up: Callable[[ElasticReplica, float], None],
@@ -462,31 +464,38 @@ class GenRMElasticPool:
         # satisfy the target. Otherwise allow two model loads to overlap.
         with self._condition:
             recovering = any(replica.uncertain_ids for replica in self._retiring.values())
-        workers = 1 if recovering else 2
+        workers = 1 if recovering else MAX_CONCURRENT_STARTUPS
 
         def start(replica: ElasticReplica) -> None:
             remaining(deadline)
             bring_up(replica, deadline)
 
         pending: dict[Future[None], ElasticReplica] = {}
-        remaining_ranks = iter(ranks)
+        slots = list(range(workers))
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="genrm-start") as executor:
             while True:
-                while len(pending) < workers and not self.stopping() and not self._target_reached():
-                    rank = next(remaining_ranks, None)
+                while slots and not self.stopping() and not self._target_reached() and time.monotonic() < deadline:
+                    rank = next(ranks, None)
                     if rank is None:
                         break
-                    replica = ElasticReplica(rank, startup_timeout_secs=timeout)
+                    replica = ElasticReplica(rank, startup_timeout_secs=timeout, startup_slot=slots.pop())
                     pending[executor.submit(start, replica)] = replica
                 if not pending:
                     return
                 done, _ = wait(pending, return_when=FIRST_COMPLETED)
                 for future in done:
-                    yield pending.pop(future), future
-                # Do not submit unplaced replicas after the shared deadline.
-                # Already placed replicas retain their own startup windows.
-                if time.monotonic() >= deadline:
-                    remaining_ranks = iter(())
+                    replica = pending.pop(future)
+                    slots.append(replica.startup_slot)
+                    yield replica, future
+
+    def _release_failed_candidate(self, replica: ElasticReplica) -> None:
+        # Unpublished candidates have no leases. Release their placement without
+        # blocking publication of a healthy sibling. Join before final accounting.
+        with self._cleanup_lock:
+            try:
+                self._retire(replica, time.monotonic() + _RECOVERY_TIMEOUT_S)
+            except Exception:
+                logger.warning("GenRM rank=%s needs a cleanup retry", replica.rank, exc_info=True)
 
     def _expand(
         self,
@@ -499,51 +508,48 @@ class GenRMElasticPool:
         with self._condition:
             count = max(0, operation.target - self._baseline_count - len(self._extra))
             request.num_replicas = count
-            ranks = range(self._next_rank, self._next_rank + count)
+            ranks = iter(range(self._next_rank, self._next_rank + count))
             self._next_rank += count
         ready, rejected, failures, surplus = [], [], [], []
-        for replica, future in self._start_candidates(ranks, deadline, request.timeout_secs, bring_up):
-            try:
-                future.result()
-            except _TargetReached:
-                # Recovery or a sibling's rollback superseded this placement.
-                surplus.append(replica)
-                continue
-            except Exception as exc:
-                if self.stopping():
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="genrm-release") as cleanup:
+            for replica, future in self._start_candidates(ranks, deadline, request.timeout_secs, bring_up):
+                try:
+                    future.result()
+                except _TargetReached:
+                    # Recovery or a sibling's rollback superseded this placement.
                     surplus.append(replica)
                     continue
-                category = scale_utils.ScaleOutFailureCategory.ENGINE_INIT_FAILED
-                if replica.pool is None and isinstance(exc, (TimeoutError, ray.exceptions.GetTimeoutError)):
-                    category = scale_utils.ScaleOutFailureCategory.PROVISION_TIMEOUT
-                logger.exception("GenRM scale-out %s failed to start engine %s", request.request_id, replica.rank)
-            else:
-                if not self._keep_partial:
+                except Exception as exc:
+                    if self.stopping():
+                        surplus.append(replica)
+                        continue
+                    category = scale_utils.ScaleOutFailureCategory.ENGINE_INIT_FAILED
+                    if replica.pool is None and isinstance(exc, (TimeoutError, ray.exceptions.GetTimeoutError)):
+                        category = scale_utils.ScaleOutFailureCategory.PROVISION_TIMEOUT
+                    logger.exception("GenRM scale-out %s failed to start engine %s", request.request_id, replica.rank)
+                else:
+                    if not self._keep_partial:
+                        with self._condition:
+                            ready.append(replica)
+                            operation.staged_count = len(ready)
+                        continue
+                    if not replica.pool.eviction_requested(require_response=True):
+                        with self._condition:
+                            if self.stopping() or self._target_reached():
+                                surplus.append(replica)
+                            else:
+                                operation.published.add(replica.rank)
+                                self._extra[replica.rank] = replica
+                                self._condition.notify_all()
+                        continue
+                    category = scale_utils.ScaleOutFailureCategory.HEALTH_CHECK_FAILED
+                rejected.append(replica)
+                failures.append(scale_utils.ScaleOutFailure(category))
+                if self._keep_partial:
+                    cleanup.submit(self._release_failed_candidate, replica)
+                else:
                     with self._condition:
-                        ready.append(replica)
-                        operation.staged_count = len(ready)
-                    continue
-                if not replica.pool.eviction_requested(require_response=True):
-                    with self._condition:
-                        if self.stopping() or self._target_reached():
-                            surplus.append(replica)
-                        else:
-                            operation.published.add(replica.rank)
-                            self._extra[replica.rank] = replica
-                            self._condition.notify_all()
-                    continue
-                category = scale_utils.ScaleOutFailureCategory.HEALTH_CHECK_FAILED
-            rejected.append(replica)
-            failures.append(scale_utils.ScaleOutFailure(category))
-            if self._keep_partial:
-                # This candidate never served traffic. A sibling may be waiting
-                # for its placement, so allow cleanup before the batch completes.
-                with self._condition:
-                    self._retiring[replica.rank] = replica
-                self._cleanup_during_expansion(deadline)
-            else:
-                with self._condition:
-                    operation.abort_startup = True
+                        operation.abort_startup = True
 
         # A sibling can wait for placement long after the first engine starts.
         # Recheck staged engines, but never republish an already fenced rank.
@@ -561,6 +567,17 @@ class GenRMElasticPool:
         rollback = False
         with self._condition:
             cancelling = request.status == ScaleOutStatus.REMOVING
+            # Placed candidates may finish after the placement deadline. Any
+            # ranks left over still count as timeouts unless recovery filled
+            # their slots, or the batch was explicitly stopped.
+            if not self.stopping() and not operation.abort_startup and time.monotonic() >= deadline:
+                gap = operation.target - self._baseline_count - len(self._extra) - operation.staged_count
+                for rank in ranks:
+                    if gap <= 0:
+                        break
+                    rejected.append(ElasticReplica(rank))
+                    failures.append(scale_utils.ScaleOutFailure(scale_utils.ScaleOutFailureCategory.PROVISION_TIMEOUT))
+                    gap -= 1
             request.failed_engines = [f"engine_{rank}" for rank in sorted(r.rank for r in rejected)]
             rejected.extend(surplus)
             if self._keep_partial:
@@ -582,7 +599,14 @@ class GenRMElasticPool:
             if cancelling:
                 operation.cancel_cleanup = operation.published | {replica.rank for replica in rejected}
             else:
-                if ready:
+                # A published replica with a sibling lease may still be draining.
+                # Preserve its recovery budget without listing it as routable.
+                recovering = any(
+                    replica.uncertain_ids and not replica.force
+                    for rank in operation.published
+                    if (replica := self._retiring.get(rank)) is not None
+                )
+                if ready or recovering:
                     self._recovery_limit = operation.target
                 request.engine_ids = [f"engine_{replica.rank}" for replica in ready]
                 request.failure_categories = scale_utils._scale_out_failure_categories(failures)
@@ -596,7 +620,7 @@ class GenRMElasticPool:
                     error = error or "A GenRM replica was evicted during the operation"
                 else:
                     status = ScaleOutStatus.FAILED
-                rollback = status == ScaleOutStatus.FAILED and bool(rejected)
+                rollback = status == ScaleOutStatus.FAILED and bool(rejected) and not recovering
                 if rollback:
                     request.update_status(ScaleOutStatus.REMOVING, error)
                 else:
