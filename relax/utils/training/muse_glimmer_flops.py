@@ -5,15 +5,27 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from math import prod
 from typing import Any
+
+
+def _window_attention_pairs_2d(h: int, w: int, win_h: int, win_w: int) -> int:
+    """Exact sum of squared 2D window token counts for an (h, w) patch grid."""
+    total = 0
+    for y in range(0, h, win_h):
+        bh = min(win_h, h - y)
+        for x in range(0, w, win_w):
+            bw = min(win_w, w - x)
+            area = bh * bw
+            total += area * area
+    return total
 
 
 def _muse_vision_flops(
     config: Any,
     hidden_size: int,
-    patch_counts: Sequence[int],
     *,
+    image_grid_thw: Sequence[Sequence[int]] | None,
+    images_seqlens: Sequence[int] | None,
     tower_backward: bool,
     projector_backward: bool,
 ) -> int:
@@ -30,8 +42,32 @@ def _muse_vision_flops(
     merge_area = merge_size * merge_size
     projector_width = int(getattr(config, "projector_hidden_size", hidden_size))
 
-    patches = sum(int(c) for c in patch_counts)
-    merged_patches = sum(int(c) // merge_area for c in patch_counts)
+    # MuseGlimmerVisionModel tiles each frame into 2D windows of (pos_emb_height, pos_emb_width)
+    # (default 32x32 = 1024 patches) and runs full/window attention independently per temporal frame.
+    win_h = int(getattr(vision, "pos_emb_height", None) or getattr(vision, "window_size", 32))
+    win_w = int(getattr(vision, "pos_emb_width", None) or getattr(vision, "window_size", 32))
+
+    if image_grid_thw:
+        patches = 0
+        merged_patches = 0
+        full_pairs = 0
+        win_pairs = 0
+        for grid in image_grid_thw:
+            t, h, w = int(grid[0]), int(grid[1]), int(grid[2])
+            frame_patches = h * w
+            patches += t * frame_patches
+            merged_patches += t * (frame_patches // merge_area)
+            full_pairs += t * (frame_patches * frame_patches)
+            win_pairs += t * _window_attention_pairs_2d(h, w, win_h, win_w)
+    else:
+        patch_counts = [int(c) for c in (images_seqlens or ())]
+        if not patch_counts:
+            return 0
+        win_tokens = win_h * win_w
+        patches = sum(patch_counts)
+        merged_patches = sum(c // merge_area for c in patch_counts)
+        full_pairs = sum(c * c for c in patch_counts)
+        win_pairs = sum(c * min(c, win_tokens) for c in patch_counts)
 
     # Patch embedding Conv/Linear + 2-linear GELU MLP + QKV/O projections.
     patch_embedding = 2 * patches * num_channels * patch_temporal * (patch_size**2) * width
@@ -44,9 +80,6 @@ def _muse_vision_flops(
     else:
         v_window_layers = 0
         v_full_layers = v_layers
-    window_tokens = int(getattr(vision, "window_size", 14)) ** 2
-    full_pairs = sum(int(c) * int(c) for c in patch_counts)
-    win_pairs = sum(int(c) * min(int(c), window_tokens) for c in patch_counts)
     tower_attention = 4 * width * (v_full_layers * full_pairs + v_window_layers * win_pairs)
 
     tower = (
@@ -84,9 +117,10 @@ def estimate_muse_glimmer_flops(
     """Estimate useful TFLOPS/s for Muse Glimmer 1.0/1.5.
 
     Accounts for 3:1 hybrid SWA + global NoPE gated attention, selective LM-head
-    token counts (lm_head_tokens), ViT + spatial-merge adapter FLOPs from
-    image_grid_thw / images_seqlens, and input-gradient backward passes
-    through a frozen decoder when vision or projector weights remain trainable.
+    token counts (``lm_head_tokens``), per-frame 2D-windowed ViT + spatial-merge
+    adapter FLOPs from ``image_grid_thw`` / ``images_seqlens``, and input-gradient
+    backward passes through a frozen decoder when vision or projector weights remain
+    trainable.
     """
     text_cfg = getattr(config, "text_config", config)
     hidden_size = int(text_cfg.hidden_size)
@@ -105,10 +139,8 @@ def estimate_muse_glimmer_flops(
         num_swa_layers = 0
         num_full_layers = num_layers
 
-    image_patch_counts = (
-        [prod(int(d) for d in grid) for grid in image_grid_thw] if image_grid_thw else (images_seqlens or ())
-    )
-    has_vision = bool(image_patch_counts) and (
+    has_grid = bool(image_grid_thw) or bool(images_seqlens)
+    has_vision = has_grid and (
         getattr(config, "vision_config", None) is not None or getattr(config, "vision", None) is not None
     )
     vision_training = has_vision and not forward_only
@@ -142,7 +174,8 @@ def estimate_muse_glimmer_flops(
         _muse_vision_flops(
             config,
             hidden_size,
-            image_patch_counts,
+            image_grid_thw=image_grid_thw,
+            images_seqlens=images_seqlens,
             tower_backward=tower_backward,
             projector_backward=projector_backward,
         )

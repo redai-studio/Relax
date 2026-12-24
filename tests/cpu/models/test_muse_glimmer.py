@@ -521,7 +521,7 @@ def test_shard_p2p_rejects_muse_offset_norms_and_maps_output_gate():
 
 
 def test_muse_glimmer_flops_accounts_for_vision_and_frozen_decoder_backward():
-    """FLOPs estimator includes ViT/adapter work and input-grad backward when decoder is frozen."""
+    """Exact hand-calculated FLOPs checks for 2D-windowed ViT, multi-frame video, and frozen-decoder backward."""
     from types import SimpleNamespace
 
     from relax.utils.training.muse_glimmer_flops import estimate_muse_glimmer_flops
@@ -546,24 +546,71 @@ def test_muse_glimmer_flops_accounts_for_vision_and_frozen_decoder_backward():
             patch_temporal=1,
             num_channels=3,
             merge_size=2,
+            pos_emb_height=32,
+            pos_emb_width=32,
             layer_types=["window_attention", "full_attention"],
         ),
         projector_hidden_size=64,
     )
-    text_only = estimate_muse_glimmer_flops(cfg, 128, [128], 1.0)
-    with_img_frozen_vit = estimate_muse_glimmer_flops(
-        cfg, 128, [128], 1.0, freeze_vision_model=True, image_grid_thw=[[1, 4, 4]]
-    )
-    with_img_trainable_vit = estimate_muse_glimmer_flops(
-        cfg, 128, [128], 1.0, freeze_vision_model=False, image_grid_thw=[[1, 4, 4]]
-    )
-    assert with_img_trainable_vit > with_img_frozen_vit > text_only
 
-    fwd_only = estimate_muse_glimmer_flops(cfg, 128, [128], 1.0, forward_only=True, image_grid_thw=[[1, 4, 4]])
-    frozen_llm_train_vit = estimate_muse_glimmer_flops(
-        cfg, 128, [128], 1.0, freeze_language_model=True, freeze_vision_model=False, image_grid_thw=[[1, 4, 4]]
+    def _expected_decoder_flops(linear_passes: int, attn_passes: int) -> int:
+        # q_dim=64, kv_dim=32 => attn_proj=64*(128+64+64)=16384; mlp=3*64*128=24576; per_layer=40960
+        backbone = linear_passes * 2 * 128 * 4 * 40960
+        lm_head = linear_passes * 2 * 128 * 64 * 256
+        # seq=128, swa=32 => full_pairs=16384, swa_pairs=32*32 + 96*64 = 7168
+        attn = attn_passes * 2 * 64 * (1 * 16384 + 3 * 7168)
+        return backbone + lm_head + attn
+
+    def _expected_vision_flops(patches: int, merged: int, full_pairs: int, win_pairs: int, tb: bool, pb: bool) -> int:
+        patch_emb = 2 * patches * 3 * 1 * (14**2) * 32
+        tower_lin = 2 * patches * 2 * (4 * 32 * 32 + 2 * 32 * 64)
+        tower_attn = 4 * 32 * (1 * full_pairs + 1 * win_pairs)
+        tower = (1 + int(tb)) * patch_emb + (1 + 2 * int(tb)) * tower_lin + (3 if tb else 1) * tower_attn
+        proj_in = 2 * merged * (32 * 4) * 64
+        proj_rest = 2 * merged * (64 * 64 + 64 * 64)
+        return tower + (1 + int(tb) + int(pb)) * proj_in + (1 + int(tb or pb) + int(pb)) * proj_rest
+
+    # 1. [1, 32, 32] image: single 32x32 window => win_pairs == full_pairs == 1024^2 = 1,048,576
+    img32 = estimate_muse_glimmer_flops(
+        cfg, 128, [128], 1.0, freeze_vision_model=True, freeze_vision_projection=True, image_grid_thw=[[1, 32, 32]]
     )
-    assert frozen_llm_train_vit > fwd_only
+    exp_img32 = (
+        _expected_decoder_flops(3, 3) + _expected_vision_flops(1024, 256, 1024**2, 1024**2, False, False)
+    ) / 1e12
+    assert img32 == pytest.approx(exp_img32, rel=1e-12)
+
+    # 2. [1, 40, 40] image: 2D tiling into (32x32, 32x8, 8x32, 8x8) => win_pairs = 1,183,744
+    img40 = estimate_muse_glimmer_flops(cfg, 128, [128], 1.0, forward_only=True, image_grid_thw=[[1, 40, 40]])
+    exp_win40 = 1024**2 + 256**2 + 256**2 + 64**2
+    assert exp_win40 == 1_183_744
+    exp_img40 = (
+        _expected_decoder_flops(1, 1) + _expected_vision_flops(1600, 400, 1600**2, exp_win40, False, False)
+    ) / 1e12
+    assert img40 == pytest.approx(exp_img40, rel=1e-12)
+
+    # 3. [2, 16, 16] multi-frame video: per-frame attention => 2 * 256^2 = 131,072 (NOT 512^2)
+    vid_fwd = estimate_muse_glimmer_flops(cfg, 128, [128], 1.0, forward_only=True, image_grid_thw=[[2, 16, 16]])
+    exp_vid_fwd = (
+        _expected_decoder_flops(1, 1) + _expected_vision_flops(512, 128, 2 * 256**2, 2 * 256**2, False, False)
+    ) / 1e12
+    assert vid_fwd == pytest.approx(exp_vid_fwd, rel=1e-12)
+
+    # 4. Frozen decoder + trainable ViT/projector: exact delta = decoder dX backward + vision/projector backward
+    frozen_llm_train_vit = estimate_muse_glimmer_flops(
+        cfg,
+        128,
+        [128],
+        1.0,
+        freeze_language_model=True,
+        freeze_vision_model=False,
+        freeze_vision_projection=False,
+        image_grid_thw=[[2, 16, 16]],
+    )
+    exp_frozen_llm = (
+        _expected_decoder_flops(2, 3) + _expected_vision_flops(512, 128, 2 * 256**2, 2 * 256**2, True, True)
+    ) / 1e12
+    assert frozen_llm_train_vit == pytest.approx(exp_frozen_llm, rel=1e-12)
+    assert (frozen_llm_train_vit - vid_fwd) == pytest.approx(exp_frozen_llm - exp_vid_fwd, rel=1e-12)
 
 
 def test_muse_glimmer_provider_finalize_runs_transformer_finalize():
@@ -658,22 +705,49 @@ def test_opensearch_extract_calls_rejects_malformed_atem_and_to_tool_call():
 
 
 def test_sglang_rollout_sanitizes_processor_media_tokens():
-    """Rollout sanitization replaces stray processor-only image/video tokens (Muse-Glimmer) with pad_token_id."""
+    """Rollout media sanitization handles Muse processor IDs, text-only models, empty responses, and multi-EOS lists."""
     from types import SimpleNamespace
 
-    from relax.engine.rollout.sglang_rollout import _sanitize_response_media_tokens
+    from relax.engine.rollout.sglang_rollout import (
+        _collect_media_token_ids,
+        _resolve_pad_token_id,
+        _sanitize_response_media_tokens,
+    )
 
-    tok = SimpleNamespace(pad_token_id=200018, eos_token_id=200001)
+    # 1. Muse-Glimmer processor-only media IDs
+    tok = SimpleNamespace(pad_token_id=200018, eos_token_id=200001, unk_token_id=0)
     proc = SimpleNamespace(image_token_id=200092, video_token_id=200091, tokenizer=tok)
     tokens = [10, 200092, 20, 200091, 30]
     _sanitize_response_media_tokens(tokens, tok, proc)
     assert tokens == [10, 200018, 20, 200018, 30]
+    collected = _collect_media_token_ids(proc, tok)
+    assert collected["image_token_id"] == {200092}
+    assert collected["video_token_id"] == {200091}
+
+    # 2. Pure text model (processor=None, no image_token_id) must NOT raise
+    text_tok = SimpleNamespace(pad_token_id=0, eos_token_id=2, unk_token_id=3)
+    text_tokens = [10, 20, 30]
+    _sanitize_response_media_tokens(text_tokens, text_tok, None)
+    assert text_tokens == [10, 20, 30]
+
+    # 3. Empty response is a safe no-op even on text-only tokenizer
+    empty_tokens: list[int] = []
+    _sanitize_response_media_tokens(empty_tokens, text_tok, None)
+    assert empty_tokens == []
+
+    # 4. Multi-EOS list fallback selects the first valid integer (never inserts a list)
+    multi_eos_tok = SimpleNamespace(pad_token_id=None, eos_token_id=[200001, 200007], unk_token_id=0)
+    assert _resolve_pad_token_id(multi_eos_tok) == 200001
+    tokens_multi = [10, 200092, 30]
+    _sanitize_response_media_tokens(tokens_multi, multi_eos_tok, proc)
+    assert tokens_multi == [10, 200001, 30]
 
 
 def test_openr1mm_reward_extracts_muse_user_channel():
-    """OpenR1-MM rule reward grades Muse-Glimmer's to=user channel, ignoring <answer> drafts in to=self."""
+    """OpenR1-MM rule reward parses Muse recipient channels strictly (direct to=user, single user, reject tool-only)."""
     from relax.engine.rewards.openr1mm import _extract_muse_user_response, get_openr1mm_rule_based_reward
 
+    # Standard self -> user transition ignores <answer> drafts in to=self
     muse_resp = (
         " to=self<|message|>Let's check: 12 - 8 = 4. Draft: <answer>4</answer>."
         "<|eom|><|start|>assistant to=user<|message|><answer>4</answer><|eot|>"
@@ -681,10 +755,30 @@ def test_openr1mm_reward_extracts_muse_user_channel():
     assert _extract_muse_user_response(muse_resp) == "<answer>4</answer>"
     assert get_openr1mm_rule_based_reward(muse_resp, "<think>12-8=4</think><answer>4</answer>") == 1.0
 
-    # Truncated private reasoning without to=user must score 0.0.
+    # Direct to=user without prior thinking is parsed cleanly
+    direct_user = " to=user<|message|>42<|eot|>"
+    assert _extract_muse_user_response(direct_user) == "42"
+    assert get_openr1mm_rule_based_reward(direct_user, "<answer>42</answer>") == 1.0
+
+    # Truncated to=self without to=user scores 0.0
     truncated = " to=self<|message|>Draft <answer>4</answer> still thinking..."
     assert _extract_muse_user_response(truncated) == ""
     assert get_openr1mm_rule_based_reward(truncated, "<answer>4</answer>") == 0.0
 
-    # Non-Muse responses are untouched.
-    assert _extract_muse_user_response("<think>ok</think><answer>4</answer>") is None
+    # Tool-call-only without to=user scores 0.0
+    tool_only = " to=tool_call<|message|><answer>blue</answer><|eom|>"
+    assert _extract_muse_user_response(tool_only) == ""
+    assert get_openr1mm_rule_based_reward(tool_only, "<answer>blue</answer>") == 0.0
+
+    # Multiple to=user channels are rejected (prevents bypassing duplicate-answer check)
+    dup_user = (
+        " to=user<|message|><answer>wrong</answer><|eom|>"
+        "<|start|>assistant to=user<|message|><answer>4</answer><|eot|>"
+    )
+    assert _extract_muse_user_response(dup_user) == ""
+    assert get_openr1mm_rule_based_reward(dup_user, "<answer>4</answer>") == 0.0
+
+    # Non-Muse responses are untouched even if they contain control-like substrings later
+    non_muse = "<think>ok</think><answer>wrong</answer><|start|>assistant to=user<|message|><answer>4</answer>"
+    assert _extract_muse_user_response(non_muse) is None
+    assert get_openr1mm_rule_based_reward(non_muse, "<answer>4</answer>") == 0.0

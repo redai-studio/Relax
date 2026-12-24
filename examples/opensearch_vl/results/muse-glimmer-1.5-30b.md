@@ -50,6 +50,12 @@ Trained 1 full epoch (**47 steps**, `GBS=32`, 32K packing, `LR=5e-6`, `FREEZE_VI
 | `invalid_option` Format Failures                    | 34                   | **0**                                                 | **-34 (100% eliminated)**      |
 | End-to-End Eval Latency (4xTP=2 SGLang)             | 327.6 s              | **166.3 s**                                           | **1.97x faster**               |
 
+> **Root-cause analysis of Video-MME domain drops**: Per-question inspection of all 180 Video-MME responses confirms this drop is caused by **reasoning-chain collapse from 0%-CoT SFT data**, not a video/vision implementation bug:
+>
+> - `LLaVA-Video-178K` (`train_mp4.jsonl`, 1,514 rows) contains **0.0% CoT / thinking traces**. Supervising empty thinking across 47 steps collapsed Muse-Glimmer-1.5's response length from **980.1 chars** (Base: 177/177 valid responses `>= 500` chars with frame-by-frame reasoning) down to **20.2 chars** (Video-SFT: 177/177 valid responses `<= 50` chars, e.g., `'<response>B</response>.'`).
+> - On the `143` questions where Base finished within the `2048`-token eval budget, Base scored **`135 / 143 (94.4%)`** vs Video-SFT's **`120 / 143 (83.9%)`** (`-10.5 pts`, concentrated in multi-step reasoning tasks: `Action Reasoning -14.3 pts`, `Knowledge -18.1 pts`). Meanwhile, `13 / 15` SFT gains came from eliminating Base's `34` thinking-truncation `invalid_option` failures (concentrated in Sports `+21.2 pts` and Multilingual `+13.3 pts`), and direct visual recognition (`Object Recognition`) actually **improved `+10.0 pts` (`73.3% -> 83.3%`, 0 regressions)**.
+> - Preserving CoT traces in video SFT data (or using multimodal GRPO RL) and raising eval `max_tokens` avoids this reasoning collapse.
+
 ## 5. Multimodal Colocate GRPO RL Baseline (OpenR1-MM, 8xH800)
 
 Validated full colocated GRPO RL (`scripts/training/multimodal/run-muse-glimmer-1.5-30B-8xgpu-openr1mm-colocate.sh`) on `multimodal-open-r1-8k-verified` (`15` rollouts x `16` prompts x `8` samples = `1,920` multimodal trajectories, `TP=2, PP=2 (26|26), DP=2`, `4xTP=2` SGLang, `LR=1e-6`, `max_response_len=3072`, Shard P2P online weight sync):

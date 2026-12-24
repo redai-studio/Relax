@@ -12,21 +12,43 @@ from relax.utils.logging_utils import get_logger
 logger = get_logger(__name__)
 
 _ANSWER = re.compile(r"<answer>(.*?)</answer>", re.DOTALL)
-_MUSE_USER_MARKER = "<|start|>assistant to=user<|message|>"
-_MUSE_SELF_PREFIX = " to=self<|message|>"
+_MUSE_CHANNEL_PREFIXES = (
+    " to=self<|message|>",
+    " to=user<|message|>",
+    " to=tool_call<|message|>",
+    " to=commentary<|message|>",
+    "<|start|>assistant to=",
+)
+_MUSE_CHANNEL_HEADER_RE = re.compile(r"(?:^|<\|start\|>assistant) to=([a-z_]+)<\|message\|>")
 
 
 def _extract_muse_user_response(response: str) -> str | None:
-    """Extract the user-facing message for Muse-Glimmer recipient-channel outputs."""
-    if _MUSE_USER_MARKER in response:
-        user_msg = response.rsplit(_MUSE_USER_MARKER, 1)[1]
-        for end_tok in ("<|eot|>", "<|eom|>", "<|end|>"):
-            if end_tok in user_msg:
-                user_msg = user_msg.split(end_tok, 1)[0]
-        return user_msg.strip()
-    if response.startswith(_MUSE_SELF_PREFIX) or "<|start|>assistant to=self<|message|>" in response:
+    """Extract the single user-facing channel for Muse-Glimmer recipient-channel outputs.
+
+    Returns ``None`` for non-Muse responses (leaving the standard verification path
+    untouched), or ``""`` when a Muse-formatted output is missing ``to=user`` or emits
+    multiple ``to=user`` channels (which must be rejected with reward 0.0).
+    """
+    if not response.startswith(_MUSE_CHANNEL_PREFIXES):
+        return None
+    matches = list(_MUSE_CHANNEL_HEADER_RE.finditer(response))
+    if not matches:
         return ""
-    return None
+    user_messages: list[str] = []
+    for idx, match in enumerate(matches):
+        recipient = match.group(1)
+        if recipient != "user":
+            continue
+        body_start = match.end()
+        body_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(response)
+        body = response[body_start:body_end]
+        for end_tok in ("<|eot|>", "<|eom|>", "<|end|>"):
+            if end_tok in body:
+                body = body.split(end_tok, 1)[0]
+        user_messages.append(body.strip())
+    if len(user_messages) != 1:
+        return ""
+    return user_messages[0]
 
 
 def get_openr1mm_rule_based_reward(response: str, label: str) -> float:
