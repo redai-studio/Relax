@@ -37,9 +37,10 @@ def _qwen38_ple_probes(layer: int, name: str, backend: str | None) -> tuple[str,
     """One backend's spellings of a PLE parameter for freeze auditing.
 
     Freeze regexes are written against the parameter names of the backend that
-    applies them: Megatron/bridge matches
-    ``decoder.layers.*.per_layer_embedding.*`` (raw and
-    ``language_model``-prefixed), HF/fsdp_turbo matches
+    applies them. Megatron uses ``decoder.layers.*.per_layer_embedding.*``,
+    while MindSpeed-Bridge uses ``decoder.layers.*.ple.*`` with the lookup
+    weight at ``ple.ple_embedding.weight``. Both allow a ``language_model``
+    prefix. HF/fsdp_turbo matches
     ``model.language_model.layers.*.ple.*`` with a nested ``ple_embedding`` for
     the n-gram lookup table. A regex from one backend never matches the other's
     names, so auditing both spellings at once would certify freezes that never
@@ -142,16 +143,16 @@ def _estimate_qwen38_flops(
         "conv1d.weight",
     )
     backend = kwargs.get("train_backend")
-    ple_backend = backend
+    is_mindspeed_bridge = False
     if (
         backend == "megatron"
         and kwargs.get("megatron_to_hf_mode") == "bridge"
-        and getattr(config, "model_type", None) in ("qwen4_moe", "qwen4_moe_text")
+        and config.model_type in ("qwen4_moe", "qwen4_moe_text")
     ):
         from relax.utils.device import is_npu_available
 
-        if is_npu_available:
-            ple_backend = "mindspeed_bridge"
+        is_mindspeed_bridge = is_npu_available
+    ple_backend = "mindspeed_bridge" if is_mindspeed_bridge else backend
     resolved_ple_freeze = kwargs.get("resolved_ple_freeze")
     resolved_vision_freeze = kwargs.get("resolved_vision_freeze")
     if patterns and backend is None and (resolved_ple_freeze is None or resolved_vision_freeze is None):
@@ -208,7 +209,7 @@ def _estimate_qwen38_flops(
     else:
         # MindSpeed-Bridge owns the merger under vision_model. Only these exact
         # whole-module selectors certify both scopes, never a partial regex.
-        if ple_backend == "mindspeed_bridge" and any(p in ("vision_model", r"(^|\.)vision_model\.") for p in patterns):
+        if is_mindspeed_bridge and any(p in ("vision_model", r"(^|\.)vision_model\.") for p in patterns):
             frozen_vision = frozen_vision_projection = True
         elif images and any(
             re.search(pattern, probe) for pattern in patterns for probe in tower_probes + projection_probes
