@@ -26,12 +26,13 @@ async function main() {
     count: integer('count', '1', 1),
     devices: input('devices', ''),
     timeout: integer('timeout', '1800', 0),
-    lock_dir: input('lock-dir', '/tmp/acquire-devices'),
+    lock_dir: input('lock-dir', ''),
     parent_pid: process.pid,
   }
   if (!['nvidia', 'ascend'].includes(config.backend))
     throw new Error(`Unsupported backend: ${config.backend}; supported: nvidia, ascend`)
-  if (!path.isAbsolute(config.lock_dir)) throw new Error('lock-dir must be an absolute host path')
+  if (config.lock_dir && !path.isAbsolute(config.lock_dir))
+    throw new Error('lock-dir must be an absolute host path')
   for (const name of ['GITHUB_STATE', 'GITHUB_OUTPUT', 'GITHUB_ENV']) {
     if (!process.env[name]) throw new Error(`Missing ${name}`)
   }

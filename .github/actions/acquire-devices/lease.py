@@ -18,6 +18,9 @@ from pathlib import Path
 from typing import IO
 
 
+LEGACY_LOCK_DIR = Path("/tmp/acquire-devices")
+
+
 def discover_nvidia(pool: str) -> tuple[dict[str, str], str]:
     """Resolve physical nvidia-smi indices to stable whole-GPU UUIDs."""
     if "CUDA_VISIBLE_DEVICES" in os.environ and not pool:
@@ -121,8 +124,13 @@ def cancelled(directory: Path, parent_pid: int) -> bool:
 def acquire(
     directory: Path, config: dict, devices: dict[str, str], deadline: float
 ) -> tuple[list[str], list[IO[str]]]:
-    lock_dir = Path(config["lock_dir"])
-    lock_dir.mkdir(parents=True, exist_ok=True)
+    if config["lock_dir"]:
+        lock_dirs = [Path(config["lock_dir"])]
+    else:
+        # Older checkouts still lock only the temporary path during rollout.
+        lock_dirs = [Path.home() / ".local" / "state" / "acquire-devices", LEGACY_LOCK_DIR]
+    for lock_dir in lock_dirs:
+        lock_dir.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
     next_report = started
     while not cancelled(directory, config["parent_pid"]):
@@ -130,16 +138,19 @@ def acquire(
         handles: list[IO[str]] = []
         try:
             for device in devices:
-                handle = lock_path(lock_dir, config["backend"], device).open("a+")
+                first_handle = len(handles)
                 try:
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    for lock_dir in lock_dirs:
+                        handle = lock_path(lock_dir, config["backend"], device).open("a+")
+                        handles.append(handle)
+                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        if lock_dir == LEGACY_LOCK_DIR:
+                            # flock alone does not refresh the age used by temporary file cleanup.
+                            os.utime(handle.fileno())
                 except BlockingIOError:
-                    handle.close()
+                    while len(handles) > first_handle:
+                        handles.pop().close()
                     continue
-                except BaseException:
-                    handle.close()
-                    raise
-                handles.append(handle)
                 selected.append(device)
                 if len(selected) == config["count"]:
                     return selected, handles
