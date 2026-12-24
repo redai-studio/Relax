@@ -977,7 +977,7 @@ def _sync_collective_peer_status(
             )
     if dec == "commit":
         return None
-    return f"replica collective aborted: {dec[6:] if dec.startswith('abort:') else dec}"
+    return f"replica collective aborted: {dec.removeprefix('abort:')}"
 
 
 def _handle_bind_schedule(model: torch.nn.Module, cmd: Mapping[str, Any], tp_rank: int) -> dict[str, Any]:
