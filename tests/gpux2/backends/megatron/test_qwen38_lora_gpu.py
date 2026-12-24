@@ -9,15 +9,16 @@ rounding. No communication or model kernels are replaced.
 """
 
 import copy
-import multiprocessing as mp
 import time
+import traceback
+from contextlib import suppress
 from datetime import timedelta
-from multiprocessing.connection import wait
 from pathlib import Path
 
 import pytest
 import torch
 import torch.distributed as dist
+import torch.multiprocessing as mp
 
 from tests.cpu.models.test_qwen38_lora import _adapters, _inject, _loss, _model, _runtime
 
@@ -190,7 +191,7 @@ def _run_dtype(rank: int, dtype_name: str) -> None:
         parallel_state.destroy_model_parallel()
 
 
-def _worker(rank: int, dtype_names: tuple[str, ...], rendezvous: str) -> None:
+def _worker(rank: int, dtype_names: tuple[str, ...], rendezvous: str, failure: Path) -> None:
     from relax.utils.distributed_utils import init_gloo_group
 
     torch.set_num_threads(1)
@@ -204,34 +205,31 @@ def _worker(rank: int, dtype_names: tuple[str, ...], rendezvous: str) -> None:
                 _run_dtype(rank, dtype_name)
                 # Both ranks must finish all local assertions and teardown before advancing.
                 dist.barrier(group=gloo)
-            except Exception as exc:
-                raise RuntimeError(f"LoRA parity failed on rank {rank} for {dtype_name}") from exc
+            except Exception:
+                # Teardown can make the peer exit first with a connection error.
+                with suppress(FileExistsError), failure.open("x") as report:
+                    report.write(f"LoRA parity failed on rank {rank} for {dtype_name}\n")
+                    traceback.print_exc(file=report)
+                raise
     finally:
         dist.destroy_process_group()
 
 
-def _run_workers(dtype_names: tuple[str, ...], rendezvous: str, timeout: float = 300) -> None:
-    # Wait for either rank, even if the other is stuck inside a collective.
-    ctx = mp.get_context("spawn")
-    workers = []
+def _run_workers(dtype_names: tuple[str, ...], tmp_path: Path, timeout: float = 300) -> None:
+    failure = tmp_path / "first-failure.txt"
+    args = (dtype_names, f"file://{tmp_path / 'rendezvous'}", failure)
     deadline = time.monotonic() + timeout
+    ctx = mp.spawn(_worker, args=args, nprocs=2, join=False)
+    workers = ctx.processes
     try:
-        for rank in range(2):
-            process = ctx.Process(target=_worker, args=(rank, dtype_names, rendezvous))
-            process.start()
-            workers.append(process)
-        pending = {process.sentinel: rank for rank, process in enumerate(workers)}
-        while pending:
-            ready = wait(pending, timeout=max(0.0, deadline - time.monotonic()))
-            if not ready:
-                ranks = list(pending.values())
+        while not ctx.join(timeout=max(0.0, deadline - time.monotonic()), grace_period=2):
+            if time.monotonic() >= deadline and not ctx.join(timeout=0, grace_period=2):
+                ranks = [rank for rank, process in enumerate(workers) if process.is_alive()]
                 raise TimeoutError(f"LoRA parity {dtype_names} timed out after {timeout}s on ranks {ranks}")
-            for sentinel in ready:
-                rank = pending.pop(sentinel)
-                process = workers[rank]
-                process.join(timeout=1)
-                if process.exitcode != 0:
-                    raise RuntimeError(f"LoRA parity {dtype_names} rank {rank} exited with code {process.exitcode}")
+    except (mp.ProcessRaisedException, mp.ProcessExitedException, TimeoutError) as exc:
+        if failure.is_file():
+            raise RuntimeError(failure.read_text()) from exc
+        raise
     finally:
         for process in workers:
             if process.is_alive():
@@ -252,7 +250,7 @@ def _run_parity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dtype_names: tu
     monkeypatch.setenv("RELAX_QWEN38_PLE_STREAMED", "0")
     monkeypatch.setenv("OMP_NUM_THREADS", "1")
     monkeypatch.setenv("MKL_NUM_THREADS", "1")
-    _run_workers(dtype_names, f"file://{tmp_path / 'rendezvous'}")
+    _run_workers(dtype_names, tmp_path)
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="HC/PLE TP2 LoRA requires two CUDA GPUs and NCCL")
