@@ -1732,7 +1732,7 @@ async def eval_rollout_single_dataset(
     global EVAL_PROMPT_DATASET
 
     prepare_model_maybe_update_args(args, completeness="metadata")
-    cache_key = dataset_cfg.cache_key + (args.hf_checkpoint, args.apply_chat_template)
+    cache_key = (*dataset_cfg.cache_key, args.hf_checkpoint, args.apply_chat_template)
     if cache_key not in EVAL_PROMPT_DATASET:
         tokenizer = load_tokenizer(args.hf_checkpoint, trust_remote_code=True)
         processor = load_processor(args.hf_checkpoint, trust_remote_code=True)
