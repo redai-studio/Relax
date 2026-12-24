@@ -15,7 +15,7 @@ import asyncio
 import time
 from argparse import Namespace
 from itertools import cycle
-from typing import Any, List, Optional, Union
+from typing import Any, Optional, Union
 
 import httpx
 import ray
@@ -87,7 +87,7 @@ class GenerateRequest(BaseModel):
     sampling_params.
     """
 
-    messages: Union[List[Message], List[dict]]
+    messages: Union[list[Message], list[dict]]
     sampling_params: Optional[dict] = None
     route_key: Optional[str] = None
 
