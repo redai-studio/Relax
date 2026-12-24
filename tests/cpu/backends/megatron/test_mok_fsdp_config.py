@@ -158,7 +158,7 @@ def test_fp8_mok_skips_dense_layers_and_requires_routed_bindings(monkeypatch: py
     from argparse import Namespace
     from types import ModuleType, SimpleNamespace
 
-    from megatron.core.transformer.moe.megakernel.mok.backend import MoKMegakernel
+    from megatron.core.transformer.moe.megakernel.mok import backend as mok_backend
     from torch import nn
 
     from relax.backends.megatron.fp8.mok_binding import configure_mok
@@ -182,10 +182,6 @@ def test_fp8_mok_skips_dense_layers_and_requires_routed_bindings(monkeypatch: py
     with pytest.raises(ValueError, match="at local layer 1"):
         configure_mok(model, args)
 
-    # Only the optional GPU package is stubbed. Use the native MoK backend and split weights.
-    functional = ModuleType("mok.functional")
-    functional.MoKConfig = SimpleNamespace
-    monkeypatch.setitem(sys.modules, "mok.functional", functional)
     experts = routed.mlp.experts = nn.Module()
     experts.linear_fc1, experts.linear_fc2 = nn.Module(), nn.Module()
     for index in range(config.num_moe_experts):
@@ -193,7 +189,28 @@ def test_fp8_mok_skips_dense_layers_and_requires_routed_bindings(monkeypatch: py
             weight = torch.empty(shape, device="meta", dtype=config.params_dtype)
             fc.register_parameter(f"weight{index}", nn.Parameter(weight))
     routed.mlp.megakernel_fuses_shared_expert = False
-    backend = routed.mlp.megakernel_experts = MoKMegakernel(config, None, experts, None, config.num_moe_experts)
+    if hasattr(mok_backend.MoKMegakernel, "fsdp_main_grad_views"):
+        functional = ModuleType("mok.functional")
+        functional.MoKConfig = SimpleNamespace
+        monkeypatch.setitem(sys.modules, "mok.functional", functional)
+        backend = mok_backend.MoKMegakernel(config, None, experts, None, config.num_moe_experts)
+    else:
+        # Hopper CI lacks the Blackwell MoK constructor. Expose only the metadata
+        # consumed by the binding code, with the same live split parameters.
+        class RoutedExperts(nn.Module):
+            fsdp_bf16 = True
+            ultra_ep = swiglu_limit = situ_beta = _relax_routed_forward = None
+            hidden_size = config.hidden_size
+            intermediate_size = config.moe_ffn_hidden_size
+            autograd_routed_parameters = tuple(experts.parameters())
+
+            def fsdp_main_grad_views(self) -> None:
+                raise AssertionError("Binding must not access gradient buffers")
+
+        monkeypatch.setattr(mok_backend, "MoKMegakernel", RoutedExperts)
+        backend = RoutedExperts()
+
+    routed.mlp.megakernel_experts = backend
     experts.linear_fc2.weight0.requires_grad_(False)
     with pytest.raises(ValueError, match="frozen routed expert weights"):
         configure_mok(model, args)
