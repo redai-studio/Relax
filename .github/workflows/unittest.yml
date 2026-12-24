@@ -15,22 +15,21 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  bypass:
-    name: Check CI bypass
+  runners:
+    name: Select runners
     permissions:
       contents: read
-      issues: read
-      pull-requests: read
-    uses: ./.github/workflows/check-bypass.yml
-    with:
-      target: gpu-unit
+      statuses: read
+    uses: ./.github/workflows/select-runners.yml
 
   unittest:
-    needs: bypass
-    # A failed gate must run the tests, never grant an exemption.
-    if: ${{ !cancelled() && (needs.bypass.result != 'success' || needs.bypass.outputs.can-skip != 'true') }}
+    needs: runners
+    if: ${{ !cancelled() }}
     name: ${{ matrix.name }}
-    runs-on: [self-hosted, linux, x64, h20, gpu]
+    runs-on: >-
+      ${{ fromJSON(needs.runners.outputs.use-all-runners == 'true'
+          && '["self-hosted", "linux", "x64", "h20", "gpu"]'
+          || '["self-hosted", "linux", "x64", "h20", "gpu", "external"]') }}
     timeout-minutes: 190
     strategy:
       fail-fast: false
@@ -39,15 +38,19 @@ jobs:
           - suite: cpu
             name: Unit Tests (CPU)
             gpus: 0
-            pytest-args: tests/cpu examples/chunkflow/test/cpu -n 6 --dist loadfile --max-worker-restart=0
+            pytest-args: tests/cpu examples/chunkflow/test/cpu -n 12 --dist loadfile --max-worker-restart=0
           - suite: gpux1
             name: Unit Tests (H20, 1 GPU)
             gpus: 1
-            pytest-args: tests/ examples/chunkflow/test/gpu --ignore=tests/cpu --ignore=tests/gpux4 --ignore=tests/npu -n 3 --dist loadfile --max-worker-restart=0
+            pytest-args: tests/ examples/chunkflow/test/gpu --ignore=tests/cpu --ignore=tests/gpux2 --ignore=tests/gpux4 --ignore=tests/npu -n 12 --dist loadfile --max-worker-restart=0
+          - suite: gpux2
+            name: Unit Tests (H20, 2 GPUs)
+            gpus: 2
+            pytest-args: tests/gpux2 -n 8 --dist loadfile --max-worker-restart=0
           - suite: gpux4
             name: Unit Tests (H20, 4 GPUs)
             gpus: 4
-            pytest-args: tests/gpux4
+            pytest-args: tests/gpux4 -n 8 --dist loadfile --max-worker-restart=0
     env:
       CI_CONTAINER_NAME: relax-unittest-${{ matrix.suite }}-${{ github.run_id }}-${{ github.run_attempt }}
       ARTIFACT_NAME: unittest-${{ matrix.suite }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -94,16 +97,14 @@ jobs:
           if (( GPU_COUNT > 0 )); then
             runtime_args=(--gpus "\"device=${CI_DEVICES:?Missing device allocation}\"")
           else
-            runtime_args=(
-              --env CUDA_VISIBLE_DEVICES= --env NVIDIA_VISIBLE_DEVICES=void
-              --env OMP_NUM_THREADS=1 --env MKL_NUM_THREADS=1 --env OPENBLAS_NUM_THREADS=1
-            )
+            runtime_args=(--env CUDA_VISIBLE_DEVICES= --env NVIDIA_VISIBLE_DEVICES=void)
           fi
 
           # Keep network, IPC and /tmp private for parallel Ray/NCCL tests.
           docker create --pull never --rm --init \
             --name "$CI_CONTAINER_NAME" \
             "${runtime_args[@]}" \
+            --env OMP_NUM_THREADS=1 --env MKL_NUM_THREADS=1 --env OPENBLAS_NUM_THREADS=1 \
             --shm-size=32g \
             -v "$GITHUB_WORKSPACE:/source:ro" \
             -v "$ARTIFACT_DIR:/artifacts" \
@@ -159,7 +160,7 @@ jobs:
         run: |
           if docker inspect "$CI_CONTAINER_NAME" >/dev/null 2>&1; then
             docker logs "$CI_CONTAINER_NAME" > "$ARTIFACT_DIR/container.log" 2>&1 || true
-            docker rm --force "$CI_CONTAINER_NAME"
+            flock -w 60 /tmp/relax-ci-container-cleanup.lock docker rm --force "$CI_CONTAINER_NAME"
           fi
 
       - name: Upload test results
@@ -172,10 +173,13 @@ jobs:
           retention-days: 14
 
   npu-unittest:
-    needs: bypass
-    if: ${{ !cancelled() && (needs.bypass.result != 'success' || needs.bypass.outputs.can-skip != 'true') }}
+    needs: runners
+    if: ${{ !cancelled() }}
     name: Unit Tests (910C, 2 NPUs)
-    runs-on: [self-hosted, linux, ARM64, 910c, npu]
+    runs-on: >-
+      ${{ fromJSON(needs.runners.outputs.use-all-runners == 'true'
+          && '["self-hosted", "linux", "ARM64", "910c", "npu"]'
+          || '["self-hosted", "linux", "ARM64", "910c", "npu", "external"]') }}
     timeout-minutes: 190
     env:
       CI_CONTAINER_NAME: relax-unittest-npu-${{ github.run_id }}-${{ github.run_attempt }}
