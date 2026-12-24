@@ -11,7 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 from copy import deepcopy
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Mapping, Optional
 
 
 PROTOCOL = "sensenova_i2i_flow_v1"
@@ -21,7 +21,7 @@ ART_PROTOCOL_VERSION = 5
 
 def build_sensenova_rollout_request(
     prompt: str,
-    image_paths: List[str],
+    image_paths: list[str],
     *,
     seed: int,
     candidate_id: str,
@@ -40,19 +40,19 @@ def build_sensenova_rollout_request(
     enable_timestep_shift: bool = True,
     t_eps: float = 0.02,
     noise_level: float = 0.8,
-    sde_step_indices: Optional[List[int]] = None,
-    return_step_indices: Optional[List[int]] = None,
+    sde_step_indices: Optional[list[int]] = None,
+    return_step_indices: Optional[list[int]] = None,
     initial_seed: Optional[int] = None,
-    denoise_seeds: Optional[List[int]] = None,
+    denoise_seeds: Optional[list[int]] = None,
     sde_num_steps: Optional[int] = None,
     sde_seed: Optional[int] = None,
-    sigmas: Optional[List[float]] = None,
-    timesteps: Optional[List[float]] = None,
+    sigmas: Optional[list[float]] = None,
+    timesteps: Optional[list[float]] = None,
     storage_dtype: str = "bfloat16",
     think_mode: bool = False,
-    think_token_ids: Optional[List[int]] = None,
+    think_token_ids: Optional[list[int]] = None,
     max_think_tokens: int = 1024,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Build one candidate; compatible candidates can be packed by the engine.
 
     Top-level group_id/member_id are Relax-local bookkeeping. Packing removes
@@ -131,7 +131,7 @@ def build_sensenova_rollout_request(
         or any(type(token) is not int or token < 0 for token in think_token_ids)
     ):
         raise ValueError("Think replay requires think_mode and a bounded list of token IDs")
-    options: Dict[str, Any] = {
+    options: dict[str, Any] = {
         "capture": {"grpo": "transitions", "art": "ode_states"}[algorithm],
         "candidate_id": str(candidate_id),
     }
@@ -184,7 +184,7 @@ def is_sensenova_rollout_request(request: Mapping[str, Any]) -> bool:
     return isinstance((request.get("extra_sampling_params") or {}).get("rollout_options"), dict)
 
 
-def validate_sensenova_rollout_response(response: Mapping[str, Any], request: Mapping[str, Any]) -> Dict[str, Any]:
+def validate_sensenova_rollout_response(response: Mapping[str, Any], request: Mapping[str, Any]) -> dict[str, Any]:
     """Validate an already-deserialized, per-candidate server result."""
     import torch
 
@@ -468,9 +468,9 @@ def _validate_art_ode_cache(
     old_velocities: Any,
     *,
     num_steps: int,
-    state_indices: List[int],
-    expected_indices: Optional[List[int]] = None,
-) -> List[int]:
+    state_indices: list[int],
+    expected_indices: Optional[list[int]] = None,
+) -> list[int]:
     """Validate CPU-owned ART capture without repairing missing or rounded
     data."""
     import torch
@@ -561,7 +561,7 @@ _CANDIDATE_OPTIONS = frozenset(
 )
 
 
-def _shared_request(request: Mapping[str, Any]) -> Dict[str, Any]:
+def _shared_request(request: Mapping[str, Any]) -> dict[str, Any]:
     shared = deepcopy(dict(request))
     shared.pop("seed", None)
     shared.pop("group_id", None)
@@ -582,7 +582,7 @@ def can_batch_sensenova_requests(left: Mapping[str, Any], right: Mapping[str, An
     )
 
 
-def pack_sensenova_rollout_requests(requests: List[Mapping[str, Any]]) -> Dict[str, Any]:
+def pack_sensenova_rollout_requests(requests: list[Mapping[str, Any]]) -> dict[str, Any]:
     if not requests or any(not can_batch_sensenova_requests(requests[0], req) for req in requests):
         raise ValueError("A native rollout batch requires compatible single-candidate requests")
     packed = _shared_request(requests[0])
