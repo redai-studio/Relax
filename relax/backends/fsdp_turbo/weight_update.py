@@ -149,7 +149,7 @@ def _wait_engine_memory_settle(timeout_s: float, poll_s: float = 0.5) -> float:
 
 
 def _strip_turbo_param_prefix(name: str) -> str:
-    return name[len(_TURBO_PARAM_PREFIX) :] if name.startswith(_TURBO_PARAM_PREFIX) else name
+    return name.removeprefix(_TURBO_PARAM_PREFIX)
 
 
 def _is_fused_expert_param(name: str) -> bool:
@@ -193,7 +193,7 @@ def _engine_retains_weights_across_offload(args: Namespace) -> bool:
 
 
 class _ExpertShardInfo(NamedTuple):
-    """This rank's slice of the expert dimension."""
+    """Local rank's slice of the expert dimension."""
 
     ep_dim: int  # mesh dimension holding the Shard(dim=0) placement
     num_local: int  # experts owned per EP group

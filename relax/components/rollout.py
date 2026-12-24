@@ -880,7 +880,7 @@ class Rollout(Base):
 
     @app.post("/scale_out_cancel", response_model=CancelAllScaleOutRequestsResponse)
     async def cancel_all_scale_out_requests(self, request: CancelAllScaleOutRequestsRequest):
-        """Cancel all scale-out requests matching criteria.
+        r"""Cancel all scale-out requests matching criteria.
 
         Status Codes:
             200: Success (some/all requests cancelled or previewed)
@@ -889,23 +889,23 @@ class Rollout(Base):
 
         Examples:
             # 1. Preview what would be cancelled (dry-run)
-            curl -X POST http://localhost:8000/rollout/scale_out_cancel \\
-              -H "Content-Type: application/json" \\
+            curl -X POST http://localhost:8000/rollout/scale_out_cancel \
+              -H "Content-Type: application/json" \
               -d '{"dry_run": true}'
 
             # 2. Cancel all PENDING requests
-            curl -X POST http://localhost:8000/rollout/scale_out_cancel \\
-              -H "Content-Type: application/json" \\
+            curl -X POST http://localhost:8000/rollout/scale_out_cancel \
+              -H "Content-Type: application/json" \
               -d '{"status_filter": "PENDING"}'
 
             # 3. Cancel all PENDING requests for 'actor' model
-            curl -X POST http://localhost:8000/rollout/scale_out_cancel \\
-              -H "Content-Type: application/json" \\
+            curl -X POST http://localhost:8000/rollout/scale_out_cancel \
+              -H "Content-Type: application/json" \
               -d '{"model_name": "actor", "status_filter": "PENDING"}'
 
             # 4. Cancel all requests for 'actor' model
-            curl -X POST http://localhost:8000/rollout/scale_out_cancel \\
-              -H "Content-Type: application/json" \\
+            curl -X POST http://localhost:8000/rollout/scale_out_cancel \
+              -H "Content-Type: application/json" \
               -d '{"model_name": "actor"}'
         """
         self._logger.info(

@@ -1,8 +1,8 @@
-"""Prepare MATH train + MATH-500 eval jsonl for the EOPD example.
+r"""Prepare MATH train + MATH-500 eval jsonl for the EOPD example.
 
 Output records: {"prompt": [{"role": "user", "content": ...}], "label": str}
 Prompt template follows EOPD (arXiv 2603.07079) / verl math_dataset.py: problem
-+ " Let's think step by step and output the final answer within \\boxed{}."
++ " Let's think step by step and output the final answer within \boxed{}."
 """
 
 import argparse

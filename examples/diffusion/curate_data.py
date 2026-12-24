@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""Deterministic dedup, media filtering and fixed train/eval split (design.
+r"""Deterministic dedup, media filtering and fixed train/eval split (design.
 
 §8.4).
 
@@ -11,10 +11,10 @@ a rerun yields the identical partition. The split helpers are unit-tested.
 
 The prompt set the shipped launch scripts default to is produced by::
 
-    python3 examples/diffusion/curate_data.py \\
-        --input ${DATA_DIR}/raw/t2i/pickapic.jsonl \\
-        --out-dir ${DATA_DIR}/processed/t2i \\
-        --prefix pickapic_ --min-prompt-words 6 --eval-size 2048 \\
+    python3 examples/diffusion/curate_data.py \
+        --input ${DATA_DIR}/raw/t2i/pickapic.jsonl \
+        --out-dir ${DATA_DIR}/processed/t2i \
+        --prefix pickapic_ --min-prompt-words 6 --eval-size 2048 \
         --eval-subset-sizes 64 256 --no-check-media
 
 which writes ``pickapic_train.jsonl`` / ``pickapic_eval.jsonl`` plus the

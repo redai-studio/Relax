@@ -239,7 +239,7 @@ def plan_batches(
     size = extra = 0
     for index, job in enumerate(jobs):
         incoming = {item.key for item in job.inputs}
-        read_bytes = read_buffer_bytes(batch + [index]) if callable(read_buffer_bytes) else read_buffer_bytes
+        read_bytes = read_buffer_bytes([*batch, index]) if callable(read_buffer_bytes) else read_buffer_bytes
         if batch and (
             keys & incoming
             or size + input_bytes[index] > batch_bytes
@@ -677,8 +677,9 @@ def export_checkpoint(
         batch_buffers, load_buffers, prefetch_batches if prefetch else 0, memory_budget
     )
     max_prefetched = max(end - i for i, end in enumerate(prefetch_ends))
+    batch_peak = max(size + read_bytes for size, read_bytes in zip(batch_buffers, batch_read_buffers))
     reservation = max(
-        max(size + read_bytes for size, read_bytes in zip(batch_buffers, batch_read_buffers)),
+        batch_peak,
         overlap_peak,
         copy_buffer_bytes,
     )

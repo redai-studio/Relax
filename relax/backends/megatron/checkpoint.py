@@ -1184,7 +1184,6 @@ def _save_lora_to_checkpoint(model, checkpoint_dir: str, args, bridge=None) -> N
         bridge: Optional pre-built ``AutoBridge`` (reused by ``save_hf_model``); built
             from ``args.hf_checkpoint`` when not supplied.
     """
-
     import torch.distributed as dist
 
     from relax.utils.megatron_peft_utils import convert_megatron_to_hf_target_modules, write_hf_peft_adapter
