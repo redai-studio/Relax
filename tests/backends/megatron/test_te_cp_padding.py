@@ -8,10 +8,10 @@ import pytest
 
 
 torch = pytest.importorskip("torch")
-cp = pytest.importorskip("transformer_engine.pytorch.attention.dot_product_attention.context_parallel")
 
 
 def _build_cp_backward_ctx(
+    cp,
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -87,6 +87,8 @@ def _build_cp_backward_ctx(
 @pytest.mark.parametrize("q_end,kv_end", [(0, 0), (7, 9), (3, 5), (7, 0)])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_te_cp_padding_zeros_tail_without_host_scalar_reads(monkeypatch, q_end, kv_end, dtype):
+    from transformer_engine.pytorch.attention.dot_product_attention import context_parallel as cp
+
     device = "cuda"
     q = torch.randn(7, 2, 3, device=device, dtype=dtype)
     k = torch.randn(9, 2, 3, device=device, dtype=dtype)
@@ -104,10 +106,25 @@ def test_te_cp_padding_zeros_tail_without_host_scalar_reads(monkeypatch, q_end, 
 
     cu_seqlens_q_padded = torch.tensor([0, q_end], dtype=torch.int32, device=device)
     cu_seqlens_kv_padded = torch.tensor([0, kv_end], dtype=torch.int32, device=device)
-    ctx = _build_cp_backward_ctx(q, k, v, out, cu_seqlens_q_padded, cu_seqlens_kv_padded)
+    ctx = _build_cp_backward_ctx(cp, q, k, v, out, cu_seqlens_q_padded, cu_seqlens_kv_padded)
 
     def reject_scalar_read(*args, **kwargs):
         raise AssertionError("Padding must not convert a tensor boundary to a host scalar")
+
+    after_nvtx_pop = False
+    pre_final_zero_fill_snapshots: list[torch.Tensor] = []
+    orig_nvtx_range_pop = cp.nvtx_range_pop
+    orig_setitem = torch.Tensor.__setitem__
+
+    def record_nvtx_pop(*args, **kwargs):
+        nonlocal after_nvtx_pop
+        after_nvtx_pop = True
+        return orig_nvtx_range_pop(*args, **kwargs)
+
+    def snapshot_before_final_zero_fill(self, key, value):
+        if after_nvtx_pop:
+            pre_final_zero_fill_snapshots.append(self.clone())
+        return orig_setitem(self, key, value)
 
     with monkeypatch.context() as patch:
         # Isolate multi-rank P2P collectives and the external FlashAttention kernel
@@ -116,9 +133,15 @@ def test_te_cp_padding_zeros_tail_without_host_scalar_reads(monkeypatch, q_end, 
         patch.setattr(cp, "get_distributed_rank", lambda _group: 0)
         patch.setattr(cp, "flash_attn_p2p_communicate", lambda *args, **kwargs: [])
         patch.setattr(cp, "cp_p2p_bwd_flash_attn", lambda *args, **kwargs: tuple(gradients))
+        patch.setattr(cp, "nvtx_range_pop", record_nvtx_pop)
+        patch.setattr(torch.Tensor, "__setitem__", snapshot_before_final_zero_fill)
         patch.setattr(torch.Tensor, "__index__", reject_scalar_read)
         patch.setattr(torch.Tensor, "item", reject_scalar_read)
         result = cp.AttnFuncWithCPAndKVP2P.backward(ctx, dout)
+
+    assert len(pre_final_zero_fill_snapshots) == 3
+    for snap, reference in zip(pre_final_zero_fill_snapshots, expected):
+        torch.testing.assert_close(snap, reference, rtol=0, atol=0)
 
     dq, dk, dv = result[1], result[2], result[3]
     for grad, reference in zip((dq, dk, dv), expected):
