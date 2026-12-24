@@ -9,6 +9,7 @@ through the Rollout service API.
 """
 
 import asyncio
+import copy
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -788,143 +789,124 @@ class AutoscalerService(Base):
         """
         warnings: List[str] = []
         updates_made: List[str] = []
+        candidate = copy.deepcopy(self.config)
 
         if request.min_engines is not None:
             if request.max_engines is not None and request.min_engines > request.max_engines:
                 raise ValueError(
                     f"min_engines ({request.min_engines}) cannot be greater than max_engines ({request.max_engines})"
                 )
-            if request.min_engines > self.config.max_engines:
+            if request.max_engines is None and request.min_engines > candidate.max_engines:
                 raise ValueError(
-                    f"min_engines ({request.min_engines}) cannot be greater than current max_engines ({self.config.max_engines})"
+                    f"min_engines ({request.min_engines}) cannot be greater than current max_engines ({candidate.max_engines})"
                 )
-            self.config.min_engines = request.min_engines
+            candidate.min_engines = request.min_engines
             updates_made.append(f"min_engines={request.min_engines}")
 
         if request.max_engines is not None:
-            if request.max_engines < self.config.min_engines:
+            if request.max_engines < candidate.min_engines:
                 raise ValueError(
-                    f"max_engines ({request.max_engines}) cannot be less than current min_engines ({self.config.min_engines})"
+                    f"max_engines ({request.max_engines}) cannot be less than current min_engines ({candidate.min_engines})"
                 )
-            self.config.max_engines = request.max_engines
+            candidate.max_engines = request.max_engines
             updates_made.append(f"max_engines={request.max_engines}")
 
         if request.scale_out_cooldown_secs is not None:
-            self.config.scale_out_cooldown_secs = request.scale_out_cooldown_secs
+            candidate.scale_out_cooldown_secs = request.scale_out_cooldown_secs
             updates_made.append(f"scale_out_cooldown_secs={request.scale_out_cooldown_secs}")
 
         if request.scale_in_cooldown_secs is not None:
-            self.config.scale_in_cooldown_secs = request.scale_in_cooldown_secs
+            candidate.scale_in_cooldown_secs = request.scale_in_cooldown_secs
             updates_made.append(f"scale_in_cooldown_secs={request.scale_in_cooldown_secs}")
 
         if request.metrics_interval_secs is not None:
-            if request.evaluation_interval_secs is not None:
-                if request.metrics_interval_secs > request.evaluation_interval_secs:
-                    warnings.append(
-                        f"metrics_interval_secs ({request.metrics_interval_secs}) should be <= "
-                        f"evaluation_interval_secs ({request.evaluation_interval_secs})"
-                    )
-            elif request.metrics_interval_secs > self.config.evaluation_interval_secs:
-                warnings.append(
-                    f"metrics_interval_secs ({request.metrics_interval_secs}) should be <= "
-                    f"evaluation_interval_secs ({self.config.evaluation_interval_secs})"
-                )
-            self.config.metrics_interval_secs = request.metrics_interval_secs
+            candidate.metrics_interval_secs = request.metrics_interval_secs
             updates_made.append(f"metrics_interval_secs={request.metrics_interval_secs}")
 
         if request.evaluation_interval_secs is not None:
-            self.config.evaluation_interval_secs = request.evaluation_interval_secs
+            candidate.evaluation_interval_secs = request.evaluation_interval_secs
             updates_made.append(f"evaluation_interval_secs={request.evaluation_interval_secs}")
 
         if request.condition_window_secs is not None:
-            self.config.condition_window_secs = request.condition_window_secs
+            candidate.condition_window_secs = request.condition_window_secs
             updates_made.append(f"condition_window_secs={request.condition_window_secs}")
 
         if request.min_coverage_scale_out is not None:
-            self.config.min_coverage_scale_out = request.min_coverage_scale_out
+            candidate.min_coverage_scale_out = request.min_coverage_scale_out
             updates_made.append(f"min_coverage_scale_out={request.min_coverage_scale_out}")
 
         if request.min_coverage_scale_in is not None:
-            self.config.min_coverage_scale_in = request.min_coverage_scale_in
+            candidate.min_coverage_scale_in = request.min_coverage_scale_in
             updates_made.append(f"min_coverage_scale_in={request.min_coverage_scale_in}")
 
         if request.scale_out_request_timeout_secs is not None:
-            self.config.scale_out_request_timeout_secs = request.scale_out_request_timeout_secs
+            candidate.scale_out_request_timeout_secs = request.scale_out_request_timeout_secs
             updates_made.append(f"scale_out_request_timeout_secs={request.scale_out_request_timeout_secs}")
 
         if request.rollout_service_url is not None:
-            self.config.rollout_service_url = request.rollout_service_url
+            candidate.rollout_service_url = request.rollout_service_url
             updates_made.append(f"rollout_service_url={request.rollout_service_url}")
 
         if request.scale_out_policy is not None:
             policy = request.scale_out_policy
             if policy.token_usage_threshold is not None:
-                if self.config.scale_in_policy.token_usage_threshold >= policy.token_usage_threshold:
-                    warnings.append(
-                        f"scale_out_policy.token_usage_threshold ({policy.token_usage_threshold}) should be > "
-                        f"scale_in_policy.token_usage_threshold ({self.config.scale_in_policy.token_usage_threshold}) "
-                        "to avoid thrashing"
-                    )
-                self.config.scale_out_policy.token_usage_threshold = policy.token_usage_threshold
+                candidate.scale_out_policy.token_usage_threshold = policy.token_usage_threshold
                 updates_made.append(f"scale_out_policy.token_usage_threshold={policy.token_usage_threshold}")
 
             if policy.queue_depth_per_engine is not None:
-                self.config.scale_out_policy.queue_depth_per_engine = policy.queue_depth_per_engine
+                candidate.scale_out_policy.queue_depth_per_engine = policy.queue_depth_per_engine
                 updates_made.append(f"scale_out_policy.queue_depth_per_engine={policy.queue_depth_per_engine}")
 
             if policy.queue_time_p95_threshold is not None:
-                self.config.scale_out_policy.queue_time_p95_threshold = policy.queue_time_p95_threshold
+                candidate.scale_out_policy.queue_time_p95_threshold = policy.queue_time_p95_threshold
                 updates_made.append(f"scale_out_policy.queue_time_p95_threshold={policy.queue_time_p95_threshold}")
 
             if policy.ttft_p95_threshold is not None:
-                self.config.scale_out_policy.ttft_p95_threshold = policy.ttft_p95_threshold
+                candidate.scale_out_policy.ttft_p95_threshold = policy.ttft_p95_threshold
                 updates_made.append(f"scale_out_policy.ttft_p95_threshold={policy.ttft_p95_threshold}")
 
             if policy.condition_duration_secs is not None:
-                self.config.scale_out_policy.condition_duration_secs = policy.condition_duration_secs
+                candidate.scale_out_policy.condition_duration_secs = policy.condition_duration_secs
                 updates_made.append(f"scale_out_policy.condition_duration_secs={policy.condition_duration_secs}")
 
             if policy.max_delta is not None:
-                self.config.scale_out_policy.max_delta = policy.max_delta
+                candidate.scale_out_policy.max_delta = policy.max_delta
                 updates_made.append(f"scale_out_policy.max_delta={policy.max_delta}")
 
         if request.scale_in_policy is not None:
             policy = request.scale_in_policy
             if policy.token_usage_threshold is not None:
-                if policy.token_usage_threshold >= self.config.scale_out_policy.token_usage_threshold:
-                    warnings.append(
-                        f"scale_in_policy.token_usage_threshold ({policy.token_usage_threshold}) should be < "
-                        f"scale_out_policy.token_usage_threshold ({self.config.scale_out_policy.token_usage_threshold}) "
-                        "to avoid thrashing"
-                    )
-                self.config.scale_in_policy.token_usage_threshold = policy.token_usage_threshold
+                candidate.scale_in_policy.token_usage_threshold = policy.token_usage_threshold
                 updates_made.append(f"scale_in_policy.token_usage_threshold={policy.token_usage_threshold}")
 
             if policy.queue_depth_threshold is not None:
-                self.config.scale_in_policy.queue_depth_threshold = policy.queue_depth_threshold
+                candidate.scale_in_policy.queue_depth_threshold = policy.queue_depth_threshold
                 updates_made.append(f"scale_in_policy.queue_depth_threshold={policy.queue_depth_threshold}")
 
             if policy.throughput_variance_threshold is not None:
-                self.config.scale_in_policy.throughput_variance_threshold = policy.throughput_variance_threshold
+                candidate.scale_in_policy.throughput_variance_threshold = policy.throughput_variance_threshold
                 updates_made.append(
                     f"scale_in_policy.throughput_variance_threshold={policy.throughput_variance_threshold}"
                 )
 
             if policy.condition_duration_secs is not None:
-                self.config.scale_in_policy.condition_duration_secs = policy.condition_duration_secs
+                candidate.scale_in_policy.condition_duration_secs = policy.condition_duration_secs
                 updates_made.append(f"scale_in_policy.condition_duration_secs={policy.condition_duration_secs}")
 
             if policy.max_delta is not None:
-                self.config.scale_in_policy.max_delta = policy.max_delta
+                candidate.scale_in_policy.max_delta = policy.max_delta
                 updates_made.append(f"scale_in_policy.max_delta={policy.max_delta}")
 
             if policy.projected_usage_max is not None:
-                self.config.scale_in_policy.projected_usage_max = policy.projected_usage_max
+                candidate.scale_in_policy.projected_usage_max = policy.projected_usage_max
                 updates_made.append(f"scale_in_policy.projected_usage_max={policy.projected_usage_max}")
 
-        # Validate cross-field constraints after applying the patch.
-        self.config.validate()
+        # Validate cross-field constraints before committing to live service state.
+        candidate.validate()
 
+        self.config = candidate
+        if getattr(self, "metrics_collector", None) is not None and hasattr(self.metrics_collector, "config"):
+            self.metrics_collector.config = self.config
         self.decision_engine = ScalingDecisionEngine(self.config)
 
         message = f"Configuration updated: {', '.join(updates_made)}" if updates_made else "No changes applied"
