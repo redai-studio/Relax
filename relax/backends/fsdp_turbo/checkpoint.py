@@ -57,10 +57,7 @@ def _write_atomic_latest(root: str, rollout_id: int) -> None:
 
 def _strip_turbo_prefix(state_dict: dict[str, Any]) -> dict[str, Any]:
     """``FSDPTurbo.model.<HF name>`` -> ``<HF name>``."""
-    return {
-        (name[len(_TURBO_PREFIX) :] if name.startswith(_TURBO_PREFIX) else name): tensor
-        for name, tensor in state_dict.items()
-    }
+    return {_strip_param_prefix(name): tensor for name, tensor in state_dict.items()}
 
 
 @contextmanager
@@ -172,7 +169,7 @@ def _to_valid_cpu_tensor(
 
 def _strip_param_prefix(name: str) -> str:
     """``model.language_model...`` -> ``language_model...`` (single key)."""
-    return name[len(_TURBO_PREFIX) :] if name.startswith(_TURBO_PREFIX) else name
+    return name.removeprefix(_TURBO_PREFIX)
 
 
 def _find_vp_table_params(model: torch.nn.Module) -> dict[str, torch.nn.Parameter]:
@@ -308,7 +305,7 @@ if _HAS_DCP:
                 logger.info(
                     f"[fsdp_turbo] save_checkpoint: excluded {len(dropped)} frozen n-gram table(s) from "
                     "the DCP save (e.g. "
-                    f"'{sorted(dropped)[0]}'); they are re-materialized from the HF dir on resume"
+                    f"'{min(dropped)}'); they are re-materialized from the HF dir on resume"
                 )
             state = {"model": model_sd, "rollout_id": self.rollout_id}
             if self.optimizer is not None:
@@ -916,7 +913,7 @@ def load_checkpoint(
     skeleton = get_model_state_dict(model)
     aligned = {}
     for name, tensor in skeleton.items():
-        stripped = name[len(_TURBO_PREFIX) :] if name.startswith(_TURBO_PREFIX) else name
+        stripped = _strip_param_prefix(name)
         if stripped in model_state:
             value = model_state[stripped]
             if tuple(value.shape) != tuple(tensor.shape):

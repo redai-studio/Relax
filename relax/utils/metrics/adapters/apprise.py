@@ -391,7 +391,7 @@ class _AppriseAdapter(metaclass=SingletonMeta):
         except Exception as e:
             logger.error(f"Failed to send alert: {e}")
 
-    def log_error(self, error_message: str, error_traceback: str = None):
+    def log_error(self, error_message: str, error_traceback: str | None = None):
         """Send error notification with traceback.
 
         This method is used to report runtime errors during training/inference.

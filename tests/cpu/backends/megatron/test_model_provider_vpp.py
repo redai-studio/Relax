@@ -303,7 +303,10 @@ def test_bridge_swiglu_fusion(monkeypatch, provider_overrides, fusion_flag, expe
     assert provider.bias_activation_fusion is expected
 
 
-def test_glm53_flash_sft_preserves_bridge_layout_and_omits_draft_block(monkeypatch):
+@pytest.mark.parametrize("selection_reuse", ["0", "1"])
+def test_glm53_flash_sft_preserves_bridge_layout_and_omits_draft_block(monkeypatch, selection_reuse):
+    monkeypatch.setenv("RELAX_GLM53_DSA_SELECTION_REUSE", selection_reuse)
+
     class GLM53FlashModelProvider(_FakeProvider):
         vision_dp_when_tp = False
 
@@ -334,6 +337,25 @@ def test_glm53_flash_sft_preserves_bridge_layout_and_omits_draft_block(monkeypat
     assert provider.mtp_num_layers is None
     assert provider.mtp_hybrid_override_pattern is None
     assert not provider.mtp_use_repeated_layer
+
+
+def test_glm53_flash_rejects_lora_weight_gather(monkeypatch):
+    monkeypatch.setenv("RELAX_GLM53_TP_WEIGHT_GATHER", "1")
+
+    class GLM53FlashModelProvider(_FakeProvider):
+        vision_dp_when_tp = False
+
+    module, _ = _load_model_provider(monkeypatch, GLM53FlashModelProvider())
+    args = _bridge_args(
+        loss_type="sft",
+        lora_rank=8,
+        qkv_format="thd",
+        hybrid_layer_pattern=None,
+        dynamic_context_parallel=False,
+        enable_mtp_training=False,
+    )
+    with pytest.raises(ValueError, match="LoRA"):
+        module.get_model_provider_func(args)
 
 
 @pytest.mark.parametrize("inherited_backend", ["none", "cudnn"])
@@ -971,6 +993,28 @@ def test_bridge_sets_layerwise_muon_fp8_param_before_construction(monkeypatch, t
             build(pre_process=True, post_process=True)
     else:
         assert build(pre_process=True, post_process=True) is provider.model
+
+
+def test_bridge_sets_distributed_optimizer_mok_mxfp8_fp8_param(monkeypatch):
+    provider = _FakeProvider()
+    provider.fp8_param = False
+    module, provider = _load_model_provider(monkeypatch, provider=provider)
+    args = _bridge_args(
+        moe_megakernel_backend="mok",
+        tensor_model_parallel_size=1,
+        bf16=True,
+        fp8="e4m3",
+        fp8_recipe="mxfp8",
+        fp8_param_gather=True,
+        overlap_param_gather=False,
+        optimizer="adam",
+        use_distributed_optimizer=True,
+        use_layer_wise_distributed_optimizer=False,
+        reuse_grad_buf_for_mxfp8_param_ag=True,
+    )
+    build = module.get_model_provider_func(args)
+    assert provider.finalized and provider.fp8_param
+    assert build(pre_process=True, post_process=True) is provider.model
 
 
 @pytest.mark.parametrize("distributed", [False, True], ids=["ddp", "mfsdp"])

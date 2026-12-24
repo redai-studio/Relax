@@ -67,7 +67,7 @@ from relax.agentic.runner import (
     load_agent_app_spec_from_args,
 )
 from relax.agentic.session.admission import compute_reservation_tokens
-from relax.agentic.session.admission_coordinator import AdmissionCoordinator, RayAdmissionClient
+from relax.agentic.session.admission_coordinator import AdmissionCoordinator, RankHint, RayAdmissionClient
 from relax.agentic.session.replay import ReplayHoldings, validate_reference_exports
 from relax.agentic.session.state import (
     InflightRequest,
@@ -273,7 +273,8 @@ def _decode_response_payload(
 ) -> tuple[list[dict[str, Any]], bool]:
     if not token_ids:
         raise RuntimeError("Generation backend returned a terminal response without output tokens")
-    message_ids = template_adapter.response_token_ids(tokenizer, token_ids) if template_adapter else token_ids
+    response_fn = getattr(template_adapter, "response_token_ids", None)
+    message_ids = response_fn(tokenizer, token_ids) if callable(response_fn) else token_ids
     text = str(tokenizer.decode(message_ids, skip_special_tokens=False))
     if not text:
         raise RuntimeError("Tokenizer decoded non-empty output tokens to empty text")
@@ -292,7 +293,17 @@ def _decode_response_payload(
                 tool_call_parser_active=bool(args.agentic_tool_call_parser and tools),
             )
         else:
-            parser = ReasoningParser(model_type=str(args.agentic_reasoning_parser), stream_reasoning=False)
+            parser_kwargs: dict[str, Any] = {
+                "model_type": str(args.agentic_reasoning_parser),
+                "stream_reasoning": False,
+            }
+            force_fn = getattr(template_adapter, "should_force_reasoning", None)
+            if callable(force_fn):
+                if force_fn(chat_template_kwargs=chat_template_kwargs, generation_prompt=generation_prompt):
+                    parser_kwargs["force_reasoning"] = True
+            elif getattr(template_adapter, "FORCE_REASONING", False):
+                parser_kwargs["force_reasoning"] = True
+            parser = ReasoningParser(**parser_kwargs)
         parsed_reasoning, parsed_text = parser.parse_non_stream(text)
         reasoning_text = parsed_reasoning if isinstance(parsed_reasoning, str) and parsed_reasoning else None
         text = parsed_text if isinstance(parsed_text, str) else ""
@@ -1602,6 +1613,7 @@ class _SessionRecord:
     result_cell: _SessionResultCell
     rollout_id: int = 0
     next_ir_sequence: int = 0
+    last_dp_rank: RankHint | None = None
     forest: Optional[SessionForest] = None
     phase: SessionPhase = SessionPhase.ACTIVE
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -3178,28 +3190,36 @@ class AgenticSessionShard:
                 )
 
     @asynccontextmanager
-    async def _sglang_request_permit(self):
+    async def _sglang_request_permit(self, hint: RankHint | None = None):
         """Hold one fleet request permit around backend execution."""
 
-        permit_id = uuid4().hex
-        acquire_ref = self._sglang_request_limiter.acquire_request_permit.remote(permit_id)
-        try:
-            acquired = await asyncio.shield(acquire_ref)
-        except asyncio.CancelledError:
-            cleanup_task = asyncio.create_task(
-                self._release_sglang_request_permit_after_cancel(acquire_ref, permit_id),
-                name="sglang-permit-cancel",
-            )
-            self._permit_cleanup_tasks.add(cleanup_task)
-            cleanup_task.add_done_callback(self._discard_successful_permit_cleanup)
-            raise
-        except Exception as error:
-            if _is_ray_task_cancelled(error):
-                raise asyncio.CancelledError() from error
-            await self._cancel_sglang_request_permit(permit_id)
-            raise RuntimeGroupError(f"SGLang permit acquire failed: {type(error).__name__}: {error}") from error
+        for attempt in range(2):
+            permit_id = uuid4().hex
+            acquire = self._sglang_request_limiter.acquire_request_permit.remote
+            acquire_ref = acquire(permit_id) if hint is None else acquire(permit_id, hint)
+            try:
+                acquired = await asyncio.shield(acquire_ref)
+                break
+            except asyncio.CancelledError:
+                cleanup_task = asyncio.create_task(
+                    self._release_sglang_request_permit_after_cancel(acquire_ref, permit_id),
+                    name="sglang-permit-cancel",
+                )
+                self._permit_cleanup_tasks.add(cleanup_task)
+                cleanup_task.add_done_callback(self._discard_successful_permit_cleanup)
+                raise
+            except Exception as error:
+                if _is_ray_task_cancelled(error):
+                    raise asyncio.CancelledError from error
+                await self._cancel_sglang_request_permit(permit_id)
+                # A lost RPC reply may hide an active permit. Only retry after
+                # confirmed cancellation, with a fresh ID for the new attempt.
+                if attempt == 0 and isinstance(error, ray.exceptions.ActorUnavailableError):
+                    logger.warning("Retrying SGLang permit after transient coordinator failure: %s", error)
+                    continue
+                raise RuntimeGroupError(f"SGLang permit acquire failed: {type(error).__name__}: {error}") from error
         if not acquired:
-            raise asyncio.CancelledError()
+            raise asyncio.CancelledError
         try:
             yield
         finally:
@@ -3265,7 +3285,7 @@ class AgenticSessionShard:
             for recovery_attempt in range(2):
                 router_unavailable = False
                 async with self._admission_lease(session, ir):
-                    async with self._sglang_request_permit():
+                    async with self._sglang_request_permit(session.last_dp_rank):
                         managed_kwargs = {}
                         if session.lora_key is not None:
                             async with session.lock:
@@ -3360,6 +3380,19 @@ class AgenticSessionShard:
                                 # the engine's own label is kept for diagnostics only.
                                 result.meta_info["engine_weight_version"] = result.meta_info.get("weight_version")
                                 result.meta_info["weight_version"] = None
+                            rank = result.meta_info.get("dp_rank")
+                            engine = result.meta_info.get("dp_engine_id")
+                            # Standard SGLang reports a local rank. It is unambiguous
+                            # without an engine identity only on a single engine.
+                            if (
+                                rank is not None
+                                and engine is None
+                                and self.args.rollout_num_gpus == self.args.rollout_num_gpus_per_engine
+                            ):
+                                engine = "single"
+                            session.last_dp_rank = (
+                                (engine, rank) if isinstance(engine, str) and isinstance(rank, int) else None
+                            )
                             if observation is not None:
                                 # Count each returned delta before cleanup or a
                                 # superseding generation gate can discard it.
@@ -3706,16 +3739,22 @@ class AgenticSessionShard:
             }
         )
         forest = cast(SessionForest, session.forest)
+        template_adapter = getattr(self._generation_backend, "template_adapter", None)
+        span_fn = getattr(template_adapter, "visible_content_token_spans", None)
+        chat_template_kwargs = (
+            forest.subtree_chat_template_kwargs(ir.parent_state_hash)
+            if self.args.agentic_reasoning_parser or callable(span_fn)
+            else {}
+        )
+        generation_prompt = forest.nodes_by_hash[ir.parent_state_hash].generation_prompt
         parser_diagnostics: dict[str, Any] = {}
         response_messages, has_tool_calls = _decode_response_payload(
             args=self.args,
             tokenizer=self._generation_backend.tokenizer,
-            template_adapter=getattr(self._generation_backend, "template_adapter", None),
+            template_adapter=template_adapter,
             tool_parser_adapter=getattr(self._generation_backend, "tool_parser_adapter", None),
-            generation_prompt=forest.nodes_by_hash[ir.parent_state_hash].generation_prompt,
-            chat_template_kwargs=(
-                forest.subtree_chat_template_kwargs(ir.parent_state_hash) if self.args.agentic_reasoning_parser else {}
-            ),
+            generation_prompt=generation_prompt,
+            chat_template_kwargs=chat_template_kwargs if self.args.agentic_reasoning_parser else {},
             token_ids=ir.pending_token_delta,
             tools=forest.subtree_tools(ir.parent_state_hash),
             parent_state_hash=ir.parent_state_hash,
@@ -3723,6 +3762,17 @@ class AgenticSessionShard:
         )
         if parser_diagnostics:
             ir.pending_export_metadata_patch["response_parser"] = parser_diagnostics
+        if callable(span_fn):
+            spans = span_fn(
+                self._generation_backend.tokenizer,
+                ir.pending_token_delta,
+                chat_template_kwargs=chat_template_kwargs,
+                generation_prompt=generation_prompt,
+            )
+            if spans is not None:
+                ir.pending_export_metadata_patch["visible_content_token_spans"] = [
+                    [int(start), int(end)] for start, end in spans
+                ]
         response_node = forest.append_resp(
             parent_state_hash=ir.parent_state_hash,
             rollout_id=ir.rollout_id,
@@ -4150,6 +4200,9 @@ class AgenticSessionShard:
             _merge_export_metadata(node.export_metadata_patch, metadata)
             agentic_trace_events(node.export_metadata_patch).update(finalize_events)
         sample = forest.build_sample(leaf_state_hash=state_hash, tokenizer=self._generation_backend.tokenizer)
+        order_fn = getattr(getattr(self._generation_backend, "template_adapter", None), "order_messages", None)
+        if sample.multimodal_inputs is not None and callable(order_fn):
+            sample.multimodal_inputs = _multimodal_inputs_from_messages(order_fn(forest.full_messages(state_hash)))
         prepare_replay_export(sample, self.args)
         if reward is not None:
             sample.reward = copy.deepcopy(reward)

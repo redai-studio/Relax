@@ -6,7 +6,8 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from typing import Any
+
+from typing_extensions import Self
 
 from examples.specforge.config import GenerationServerError as GenerationServerError
 from examples.specforge.config import ServerConfig
@@ -26,7 +27,7 @@ class ManagedGeneration:
         self.cancel = threading.Event()
         self.manager = None
 
-    async def __aenter__(self) -> ManagedGeneration:
+    async def __aenter__(self) -> Self:
         # Delay heavy optional imports and Ray initialization until the ledger
         # has been validated and there is actual generation work.
         from examples.specforge.relax_adapter.target_pool import TargetEnginePool
@@ -64,7 +65,7 @@ class ManagedGeneration:
                 logger.exception("Target cleanup failed after startup failure or cancellation")
             raise
 
-    async def __aexit__(self, exc_type: Any, _exc: Any, _tb: Any) -> None:
+    async def __aexit__(self, exc_type: type[BaseException] | None, _exc: object, _tb: object) -> None:
         self.cancel.set()
         try:
             await finish_operation(asyncio.create_task(asyncio.to_thread(self.manager.close)))

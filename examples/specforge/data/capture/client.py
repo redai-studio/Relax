@@ -408,7 +408,7 @@ def capture_records(
                 ]
                 retained_tokens += sum(retained_lengths)
                 if retained_lengths:
-                    max_retained_length = max(max_retained_length, max(retained_lengths))
+                    max_retained_length = max(max_retained_length, *retained_lengths)
                 # The tokenizer batch is independent of the request
                 # batch so CPU parallelism need not enlarge SGLang's
                 # in-flight hidden-state working set.

@@ -356,7 +356,7 @@ asyncio.run(main())
 Helper function:
 
 ```python
-from relax.distributed.checkpoint_service.client import create_client
+from relax.distributed.checkpoint_service.client.engine import create_client
 
 # Create and start a client
 client = await create_client(

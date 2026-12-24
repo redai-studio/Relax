@@ -202,7 +202,7 @@ class Controller:
     _fault_rebuild_ready: Any = None
 
     def __init__(
-        self, config: Namespace, runtime_env: dict = None, fault_events: Any = None, fault_recovery: Any = None
+        self, config: Namespace, runtime_env: dict | None = None, fault_events: Any = None, fault_recovery: Any = None
     ) -> None:
         self._fault_events = fault_events
         self._fault_recovery = fault_recovery

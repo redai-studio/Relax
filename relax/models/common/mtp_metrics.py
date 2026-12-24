@@ -5,10 +5,10 @@
 import inspect
 from argparse import Namespace
 from collections.abc import Callable
-from functools import lru_cache
+from functools import cache
 
 
-@lru_cache(maxsize=None)
+@cache
 def mtp_tracker_parameters(save_loss: Callable | None) -> frozenset[str]:
     """Inspect the writer once across recording and reporting."""
     if save_loss is None:

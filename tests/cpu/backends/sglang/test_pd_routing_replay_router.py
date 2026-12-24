@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -134,6 +135,16 @@ class Handler(BaseHTTPRequestHandler):
         self.server.response_finished.set()
 
 
+def _stop_worker(worker: ThreadingHTTPServer, thread: threading.Thread) -> None:
+    # The connection-refused case closes its listener before teardown.
+    if worker.fileno() != -1:
+        if thread.is_alive():
+            worker.shutdown()
+        worker.server_close()
+    if thread.ident is not None:
+        thread.join(timeout=2)
+
+
 @pytest.fixture
 def router(tmp_path, request):
     regular = getattr(request, "param", None) == "regular"
@@ -158,9 +169,10 @@ def router(tmp_path, request):
         )
     )
     workers = []
-    threads = []
     for role in ("null", "null") if regular else ("prefill", "decode"):
         worker = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=worker.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        request.addfinalizer(partial(_stop_worker, worker, thread))
         worker.daemon_threads = True
         worker.num_ranks = 2 if pd_retry else 1
         # Exercise both server_info contracts in the existing DP routing tests.
@@ -175,10 +187,8 @@ def router(tmp_path, request):
         worker.controls = []
         worker.result = response(3, 1, [1] * 12)
         worker.url = f"http://127.0.0.1:{worker.server_port}"
-        thread = threading.Thread(target=worker.serve_forever, daemon=True)
         thread.start()
         workers.append(worker)
-        threads.append(thread)
     with socket.socket() as reservation, socket.socket() as metrics_reservation:
         reservation.bind(("127.0.0.1", 0))
         metrics_reservation.bind(("127.0.0.1", 0))
@@ -265,11 +275,6 @@ def router(tmp_path, request):
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=3)
-            for worker in workers:
-                worker.shutdown()
-                worker.server_close()
-            for thread in threads:
-                thread.join(timeout=2)
 
 
 def generate(router, *, start=0, stream=False, batch=False, rid=None, session=None):

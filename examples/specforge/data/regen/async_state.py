@@ -11,6 +11,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, TypeVar
 
+from typing_extensions import Self
+
 from examples.specforge.data.regen.config import GenerationConfig
 from examples.specforge.data.regen.state import RunState
 from relax.utils.logging_utils import get_logger
@@ -99,7 +101,7 @@ class AsyncRunState:
             input_path=self._input_path,
         )
 
-    async def open(self) -> AsyncRunState:
+    async def open(self) -> Self:
         if self._closed or self._close_future is not None:
             raise RuntimeError("Regeneration ledger is closing or closed")
         if self._open_future is None:
@@ -116,10 +118,10 @@ class AsyncRunState:
             raise
         return self
 
-    async def __aenter__(self) -> AsyncRunState:
+    async def __aenter__(self) -> Self:
         return await self.open()
 
-    async def __aexit__(self, exc_type: Any, _exc: Any, _tb: Any) -> None:
+    async def __aexit__(self, exc_type: type[BaseException] | None, _exc: object, _tb: object) -> None:
         await self.close()
 
     def _close(self) -> None:

@@ -1980,6 +1980,14 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
 
+            parser.add_argument(
+                "--eval-rollout-start-ratio",
+                type=float,
+                default=None,
+                help="Fraction of eval samples to finish before admitting training rollout. "
+                "0 starts immediately, 1 waits for eval. Defaults to 0 for supported Agentic runs and 1 otherwise.",
+            )
+
             # change the default value of eval_interval from Megatron to None
             _add_step_or_epoch_interval(parser, "--eval-interval")
 
@@ -5171,6 +5179,13 @@ def relax_validate_args(args):
 
     if args.eval_function_path is None:
         args.eval_function_path = args.rollout_function_path
+
+    if getattr(args, "eval_rollout_start_ratio", None) is not None:
+        from relax.engine.rollout.eval_overlap import eval_rollout_start_ratio
+
+        if is_offline:
+            raise ValueError("--eval-rollout-start-ratio applies to online RL only")
+        eval_rollout_start_ratio(args)
 
     if not is_offline:
         validate_update_schedule(args)

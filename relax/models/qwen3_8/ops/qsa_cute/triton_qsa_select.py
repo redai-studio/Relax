@@ -257,7 +257,7 @@ def _row_chunk(s: int, nb: int, impl: str) -> int:
 _AUTO_CUDNN_MIN_BLOCKS = 4096  # Upstream crossover between Triton radix and optional cuDNN top-k.
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _has_cudnn_topk() -> bool:
     try:
         from cudnn import DSA  # noqa: F401

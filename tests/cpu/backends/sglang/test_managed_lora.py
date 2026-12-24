@@ -80,7 +80,7 @@ def runtime(monkeypatch):
             pybase64=base64,
             pickle=pickle,
             binascii=binascii,
-            SerializedTensorPayload=typing.Union[str, bytes, bytearray, memoryview],
+            SerializedTensorPayload=str | bytes | bytearray | memoryview,
         )
         definitions(
             "srt/utils/common.py",
@@ -936,7 +936,7 @@ async def test_request_failure_releases_only_after_scheduler_terminal(runtime, d
 
     def dispatch(_):
         state.dispatched = True
-        raise asyncio.CancelledError()
+        raise asyncio.CancelledError
 
     manager._tokenize_one_request = tokenize
     manager._send_one_request = AsyncMock(side_effect=dispatch) if manager._test_async_send else dispatch
@@ -1206,7 +1206,7 @@ def test_gpu_fixture_derives_identity_and_reproducible_adapters(tmp_path, monkey
     from tokenizers.pre_tokenizers import ByteLevel
     from transformers import PreTrainedTokenizerFast
 
-    from tests.gpux4.backends.sglang.test_managed_lora_gpu import lora_fixture
+    from tests.gpux2.backends.sglang.test_managed_lora_gpu import lora_fixture
 
     # Only fixture preparation runs here: no server, CUDA allocation or inference.
     config = {
@@ -1254,7 +1254,7 @@ def test_gpu_fixture_derives_identity_and_reproducible_adapters(tmp_path, monkey
 
 @pytest.mark.asyncio
 async def test_gpu_fault_injection_changes_wire_manifest():
-    from tests.gpux4.backends.sglang.test_managed_lora_gpu import corrupt_lora_manifest
+    from tests.gpux2.backends.sglang.test_managed_lora_gpu import corrupt_lora_manifest
 
     async def receiver(scope, receive, send):
         wire = b""

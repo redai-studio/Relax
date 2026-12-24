@@ -150,12 +150,12 @@ class _Session:
     async def chat(self, request: web.Request) -> web.Response:
         auth = request.headers.get("Authorization", "").encode()
         if not secrets.compare_digest(auth, f"Bearer {self.secret}".encode()):
-            raise web.HTTPUnauthorized()
+            raise web.HTTPUnauthorized
         if self.error is not None:
-            raise web.HTTPConflict()
+            raise web.HTTPConflict
         if self.active or len(self.rows) >= self.settings.max_turns:
             self.error = RuntimeError("Concurrent, failed or over-budget callback")
-            raise web.HTTPConflict()
+            raise web.HTTPConflict
         self.active = True
         try:
             body = await request.read()

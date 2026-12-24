@@ -19,7 +19,7 @@ import uuid
 from argparse import Namespace
 from collections import OrderedDict
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Any, AsyncIterator, Iterable, Literal, Mapping, Optional
+from typing import TYPE_CHECKING, Any, AsyncIterator, Iterable, Literal, Mapping
 
 from relax.agentic.observability import sample_reward_fields
 from relax.utils.agentic_obs import (
@@ -66,7 +66,7 @@ class StageRecorder:
     def __init__(self, args: Namespace, *, rollout_mode: Literal["train", "eval"] = "train") -> None:
         self._args = args
         self._rollout_mode = rollout_mode
-        self._config: Optional[AgenticObsConfig] = resolve_agentic_obs_config(args)
+        self._config: AgenticObsConfig | None = resolve_agentic_obs_config(args)
         self._appenders: "OrderedDict[int, JsonlAppender]" = OrderedDict()
         self._producer_id = uuid.uuid4().hex
         self._worker = BoundedWorker(on_close=self._close_files)
@@ -100,9 +100,9 @@ class StageRecorder:
         *,
         rollout_id: int,
         stage: str,
-        reason: Optional[str] = None,
+        reason: str | None = None,
         category: str = "selection",
-        reason_code: Optional[str] = None,
+        reason_code: str | None = None,
         status: str = STATUS_DROPPED,
     ) -> None:
         """Record one event per Sample of a dropped Group."""
@@ -127,9 +127,9 @@ class StageRecorder:
         *,
         rollout_id: int,
         stage: str,
-        reason: Optional[str] = None,
+        reason: str | None = None,
         category: str = "selection",
-        reason_code: Optional[str] = None,
+        reason_code: str | None = None,
         status: str = STATUS_DROPPED,
     ) -> None:
         if self._config is None:
@@ -152,9 +152,9 @@ class StageRecorder:
         *,
         rollout_id: int,
         stage: str,
-        reason: Optional[str] = None,
+        reason: str | None = None,
         category: str = "selection",
-        reason_code: Optional[str] = None,
+        reason_code: str | None = None,
         status: str = STATUS_DROPPED,
     ) -> None:
         """Record already exported Sessions after their Group task is
@@ -189,7 +189,7 @@ class StageRecorder:
         *,
         rollout_id: int,
         partition_id: int,
-        group_ids: Optional[Mapping[int, str]] = None,
+        group_ids: Mapping[int, str] | None = None,
     ) -> None:
         """Record a successful TransferQueue write.
 
@@ -219,11 +219,11 @@ class StageRecorder:
         group_ids: Mapping[int, str],
         stage: str,
         status: str,
-        reason: Optional[str],
-        partition_id: Optional[int],
-        is_terminal: Optional[bool] = None,
-        reason_code: Optional[str] = None,
-        category: Optional[str] = None,
+        reason: str | None,
+        partition_id: int | None,
+        is_terminal: bool | None = None,
+        reason_code: str | None = None,
+        category: str | None = None,
         operation: str | None = None,
         transfer_batch_id: str | None = None,
     ) -> None:
@@ -423,7 +423,7 @@ class StageRecorder:
         status: str = "start",
         stage_id: str | None = None,
         groups_finalized: bool = False,
-        reason: Optional[str] = None,
+        reason: str | None = None,
     ) -> None:
         if self._config is None:
             return

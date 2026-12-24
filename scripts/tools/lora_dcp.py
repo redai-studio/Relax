@@ -14,11 +14,14 @@ import json
 import math
 import re
 from functools import lru_cache
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from scripts.tools.convert_checkpoint_mapping import model_key, normalize_key
 from scripts.tools.convert_checkpoint_to_hf_cpu import check_chunks, resolve_checkpoint
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 _A = ".adapter.linear_in.weight"

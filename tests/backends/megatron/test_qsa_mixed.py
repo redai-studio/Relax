@@ -49,26 +49,36 @@ def _reference(inputs: list[torch.Tensor], indices: torch.Tensor, upstream: torc
     """Query chunks bound memory; no production attention/mask implementation
     used."""
     q, k, v = inputs
-    k = k.float().detach().requires_grad_()
-    v = v.float().detach().requires_grad_()
+    num_q_heads, num_kv_heads, head_dim = q.shape[1], k.shape[1], q.shape[2]
+    group_size = num_q_heads // num_kv_heads
+    k_fp32 = k.float().detach()
+    v_fp32 = v.float().detach()
     output = torch.empty_like(q, dtype=torch.float32)
     dq = torch.empty_like(q, dtype=torch.float32)
-    dk, dv = torch.zeros_like(k), torch.zeros_like(v)
-    for start in range(0, q.shape[0], 32):
-        end = min(start + 32, q.shape[0])
-        query = q[start:end].float().detach().requires_grad_()
-        selected = indices[start:end].long()
-        valid = selected >= 0
-        selected = selected.clamp_min(0)
-        keys = k[selected].repeat_interleave(q.shape[1] // k.shape[1], dim=2)
-        values = v[selected].repeat_interleave(q.shape[1] // v.shape[1], dim=2)
-        scores = torch.einsum("chd,cshd->chs", query, keys) * (256**-0.5)
-        weights = torch.softmax(scores.masked_fill(~valid[:, None], -torch.inf), dim=-1)
-        result = torch.einsum("chs,cshd->chd", weights, values)
-        gradients = torch.autograd.grad(result, (query, k, v), upstream[start:end].float())
-        output[start:end], dq[start:end] = result.detach(), gradients[0]
-        dk.add_(gradients[1])
-        dv.add_(gradients[2])
+    dk, dv = torch.zeros_like(k_fp32), torch.zeros_like(v_fp32)
+    previous_tf32 = torch.backends.cuda.matmul.allow_tf32
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = False
+        for start in range(0, q.shape[0], 64):
+            end = min(start + 64, q.shape[0])
+            query = q[start:end].float().detach().requires_grad_()
+            selected = indices[start:end].long()
+            valid = selected >= 0
+            selected = selected.clamp_min(0)
+            keys = k_fp32[selected].detach().requires_grad_()
+            values = v_fp32[selected].detach().requires_grad_()
+            scores = torch.einsum("ckgd,cskd->ckgs", query.unflatten(1, (num_kv_heads, group_size)), keys) * (
+                head_dim**-0.5
+            )
+            weights = torch.softmax(scores.masked_fill(~valid[:, None, None], -torch.inf), dim=-1)
+            result = torch.einsum("ckgs,cskd->ckgd", weights, values).flatten(1, 2)
+            grad_q, grad_k, grad_v = torch.autograd.grad(result, (query, keys, values), upstream[start:end].float())
+            output[start:end], dq[start:end] = result.detach(), grad_q
+            flat_selected = selected.reshape(-1)
+            dk.index_add_(0, flat_selected, grad_k.reshape(-1, num_kv_heads, head_dim))
+            dv.index_add_(0, flat_selected, grad_v.reshape(-1, num_kv_heads, head_dim))
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = previous_tf32
     return output, dq, dk, dv
 
 

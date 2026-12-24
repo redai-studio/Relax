@@ -18,56 +18,12 @@ accumulator. The expert stream's coverage partition has its own suite in
 
 from __future__ import annotations
 
-import importlib
-import sys
-from types import ModuleType, SimpleNamespace
-from unittest.mock import MagicMock
+from types import SimpleNamespace
 
 import pytest
+import torch
 
-
-torch = pytest.importorskip("torch")
-
-
-_SGLANG_STUBS = [
-    "sglang",
-    "sglang.srt",
-    "sglang.srt.utils",
-    "sglang.srt.utils.patch_torch",
-    "sglang.srt.weight_sync",
-    "sglang.srt.weight_sync.tensor_bucket",
-]
-
-
-def _load_module():
-    # The weight-sync module pulls its IPC bucket/serializer types from
-    # sglang through relax.backends.megatron.sglang; stub that chain so the
-    # module loads on CPU-only environments, then drop the loaded modules
-    # from sys.modules so later imports see the real sglang bindings.
-    saved = {name: sys.modules.get(name) for name in _SGLANG_STUBS}
-    for name in _SGLANG_STUBS:
-        sys.modules[name] = MagicMock()
-    loaded = [
-        "relax.backends.fsdp_turbo.weight_update",
-        "relax.backends.megatron.sglang",
-    ]
-    saved_loaded = {name: sys.modules.get(name) for name in loaded}
-    try:
-        return importlib.import_module("relax.backends.fsdp_turbo.weight_update")
-    finally:
-        for name, orig in saved.items():
-            if orig is None:
-                sys.modules.pop(name, None)
-            else:
-                sys.modules[name] = orig
-        for name, orig in saved_loaded.items():
-            if orig is None:
-                sys.modules.pop(name, None)
-            else:
-                sys.modules[name] = orig
-
-
-wu = _load_module()
+from relax.backends.fsdp_turbo import weight_update as wu
 
 
 def _param(name: str, tensor: torch.Tensor, requires_grad: bool = True):
@@ -182,10 +138,6 @@ def test_ple_stream_folds_pp_stage_into_tp_rank(monkeypatch):
     # A multi-stage engine group numbers its slots TP*PP, but the shard
     # mapping only depends on the TP position: without folding, every PP
     # stage >= 1 rank falls outside [0, tp_size) and never ships its shards.
-    vocab = ModuleType("sglang.srt.layers.vocab_parallel_embedding")
-    vocab.DEFAULT_VOCAB_PADDING_SIZE = 64
-    vocab.pad_vocab_size = lambda size, padding=64: -(-size // padding) * padding
-    monkeypatch.setitem(sys.modules, "sglang.srt.layers.vocab_parallel_embedding", vocab)
     monkeypatch.setattr(wu.dist, "all_reduce", lambda tensor, op=None, group=None: None)
     monkeypatch.setattr(wu, "get_gloo_group", lambda: None)
     table = torch.arange(128 * 4, dtype=torch.float32).reshape(128, 4)
@@ -217,10 +169,6 @@ def test_ple_stream_uncovered_rank_sentinel_stays_empty(monkeypatch):
     # no engine: it would stream every shard (pinned to device memory just
     # to discard it) and inflate the all-reduced round count for the whole
     # cluster.
-    vocab = ModuleType("sglang.srt.layers.vocab_parallel_embedding")
-    vocab.DEFAULT_VOCAB_PADDING_SIZE = 64
-    vocab.pad_vocab_size = lambda size, padding=64: -(-size // padding) * padding
-    monkeypatch.setitem(sys.modules, "sglang.srt.layers.vocab_parallel_embedding", vocab)
     monkeypatch.setattr(wu.dist, "all_reduce", lambda tensor, op=None, group=None: None)
     monkeypatch.setattr(wu, "get_gloo_group", lambda: None)
 

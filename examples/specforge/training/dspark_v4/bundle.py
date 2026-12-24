@@ -88,7 +88,7 @@ def quantize_state(state: Dict[str, torch.Tensor], headers: Dict[str, dict]) -> 
         if key.endswith(".scale"):
             continue
         dtype = meta["dtype"]
-        base = key[: -len(".weight")] if key.endswith(".weight") else key
+        base = key.removesuffix(".weight")
         tensor = state[key]
         if dtype == "F8_E4M3":
             q, s = quant_fp8_block(tensor)
@@ -167,7 +167,7 @@ def self_test(snapshot: str) -> None:
     for key, meta in headers.items():
         if key.endswith(".scale"):
             continue
-        base = key[: -len(".weight")] if key.endswith(".weight") else key
+        base = key.removesuffix(".weight")
         tensor = raw[key]
         if meta["dtype"] == "F8_E4M3":
             deq = dequant_fp8_block(tensor, raw[base + ".scale"])
