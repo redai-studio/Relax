@@ -515,6 +515,36 @@ def test_colocate_driver_npu_gates_and_retire() -> None:
     good_npu = {"device": "npu", "custom_weight_loader": [ldr.SHARD_P2P_LOADER]}
     assert cd.validate_shard_p2p_server_infos([good_cuda, good_npu]) is None
     assert "unsupported receiver device" in (cd.validate_shard_p2p_server_infos([{"device": "cpu"}]) or "")
+    assert (
+        cd._resolve_replica_collective(
+            enable_replica_collective=None,
+            can_parallel_bind=True,
+            num_replicas=2,
+            rollout_collective_supported=True,
+            device_type="cuda",
+        )
+        is False
+    )
+    assert (
+        cd._resolve_replica_collective(
+            enable_replica_collective=None,
+            can_parallel_bind=True,
+            num_replicas=2,
+            rollout_collective_supported=True,
+            device_type="npu",
+        )
+        is True
+    )
+    assert (
+        cd._resolve_replica_collective(
+            enable_replica_collective=True,
+            can_parallel_bind=True,
+            num_replicas=2,
+            rollout_collective_supported=True,
+            device_type="cuda",
+        )
+        is True
+    )
 
     src_regions = [
         sc.SourceRegionSpec(0, "w", "w", TensorRegion(MatrixShard((0, 0), (4, 4)), 4, 2, 0), "torch.bfloat16")

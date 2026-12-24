@@ -468,6 +468,7 @@ def _resolve_replica_collective(
     can_parallel_bind: bool,
     num_replicas: int,
     rollout_collective_supported: bool,
+    device_type: str = "npu",
 ) -> bool:
     if enable_replica_collective is False:
         return False
@@ -477,7 +478,7 @@ def _resolve_replica_collective(
                 "enable_replica_collective=True requires async_rpc_launcher + rpc_waiter and Rollout collective capability"
             )
         return num_replicas >= 2
-    return num_replicas >= 2 and can_parallel_bind and rollout_collective_supported
+    return device_type == "npu" and num_replicas >= 2 and can_parallel_bind and rollout_collective_supported
 
 
 def _resolve_collective_store_host_ip() -> str:
@@ -843,6 +844,7 @@ class ShardP2PDriver:
                     can_parallel_bind=async_rpc_launcher is not None and rpc_waiter is not None,
                     num_replicas=len(rollout_engines),
                     rollout_collective_supported=rollout_coll_ok,
+                    device_type=self.device.type,
                 )
                 use_host_relay = (
                     False
