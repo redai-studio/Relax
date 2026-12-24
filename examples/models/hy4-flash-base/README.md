@@ -98,7 +98,7 @@ RELAX_RUN_BLACKWELL_GPU_TESTS=1 python -m pytest -q tests/gpux4/models/test_hy4_
 
 ## OpenR1-MM 多模态 GRPO（实验）
 
-SFT 和 RL 共用 `scripts/models/hy4-flash-base.sh`。RL 使用原生 SGLang 图文采样和 Megatron Actor，四台机器各起一个 TP8 采样引擎。所有节点的 SGLang 都需要包含 [HY4 Flash 模型、图文处理器和注意力支持](https://github.com/sgl-project/sglang/commit/ccb8d9ccaa309f71dda42e37517a7b0ee6afae8d)，并兼容当前 Relax 的在线权重更新接口。带注意力 sink 的 HY4 需要 `flashmla_sparse` 解码。冻结的 ViT 和 Engram 大表从 HF 基座加载，切换训练与采样时通过 CPU 备份保留，请预留主机内存。
+SFT 和 RL 共用 `scripts/models/hy4-flash-base.sh`。RL 使用原生 SGLang 图文采样和 Megatron Actor，四台机器各起一个 TP8 采样引擎。使用本分支默认 Dockerfile 构建的 Relax 镜像已通过 [SGLang 补丁](../../../docker/patch/latest/sglang.patch) 集成 [上游 HY4 Flash 模型和图文处理器](https://github.com/sgl-project/sglang/commit/ccb8d9ccaa309f71dda42e37517a7b0ee6afae8d)，并保留 Relax 在线权重更新接口。所有节点请使用同一版本的镜像，直接使用镜像内的 SGLang。带注意力 sink 的 HY4 需要 `flashmla_sparse` 解码。冻结的 ViT 和 Engram 大表从 HF 基座加载，切换训练与采样时通过 CPU 备份保留，请预留主机内存。
 
 默认读取 `DATA_DIR` 下的 `multimodal-open-r1-8k-verified/data/train-00000-of-00001_converted_noextract.parquet`，使用 `prompt`、`image` 和 `label` 三列。复用前面的 Ray 和目录配置，清除 SFT 文件名和保存间隔。
 
