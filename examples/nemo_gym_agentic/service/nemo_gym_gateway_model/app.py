@@ -4,12 +4,17 @@
 
 from __future__ import annotations
 
-from fastapi import FastAPI
+from typing import TYPE_CHECKING
+
 from nemo_gym.base_responses_api_model import BaseResponsesAPIModel, BaseResponsesAPIModelConfig
 from nemo_gym.server_utils import SimpleServer, is_nemo_gym_fastapi_entrypoint
 
 from examples.nemo_gym_agentic.service.app import create_app
 from examples.nemo_gym_agentic.service.config import GatewaySettings, validate_nemo_gym_graph
+
+
+if TYPE_CHECKING:
+    from fastapi import FastAPI
 
 
 class RelaxGatewayModelConfig(BaseResponsesAPIModelConfig):
