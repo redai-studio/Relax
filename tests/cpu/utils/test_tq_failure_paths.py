@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -169,9 +170,29 @@ def test_attach_timeout_rejects_unusable_env(monkeypatch: pytest.MonkeyPatch, va
 def test_bounded_init_timeout_error_and_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("RELAX_TQ_ATTACH_TIMEOUT_SECONDS", "12.5")
     assert tq_lifecycle._resolve_attach_timeout() == 12.5
-    monkeypatch.setattr(tq_lifecycle.tq, "init", lambda **_kwargs: time.sleep(5))
-    with pytest.raises(tq_lifecycle.TqAttachTimeout, match="did not finish"):
-        tq_lifecycle._bounded_tq_init({}, time.monotonic() + 0.2, role="test")
+
+    started = threading.Event()
+    release = threading.Event()
+    worker: threading.Thread | None = None
+
+    def blocked_init(**_kwargs: Any) -> None:
+        nonlocal worker
+        worker = threading.current_thread()
+        started.set()
+        assert release.wait(timeout=5), "test did not release tq.init"
+
+    monkeypatch.setattr(tq_lifecycle.tq, "init", blocked_init)
+    try:
+        with pytest.raises(tq_lifecycle.TqAttachTimeout, match="did not finish"):
+            tq_lifecycle._bounded_tq_init({}, time.monotonic() + 0.2, role="test")
+        assert started.wait(timeout=2), "tq.init never started"
+        assert worker is not None and worker.is_alive()
+    finally:
+        release.set()
+        if worker is not None:
+            worker.join(timeout=2)
+            assert not worker.is_alive()
+
     monkeypatch.setattr(tq_lifecycle.tq, "init", lambda **_kwargs: _raise(ValueError("bad conf")))
     with pytest.raises(ValueError, match="bad conf"):
         tq_lifecycle._bounded_tq_init({}, time.monotonic() + 5, role="test")
