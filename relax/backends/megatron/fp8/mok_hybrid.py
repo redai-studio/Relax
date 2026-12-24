@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 import torch
@@ -20,9 +21,9 @@ logger = get_logger(__name__)
 
 def before_step(
     args: Any, rollout_id: int, step_id: int, model: Any, optimizer: Any, opt_param_scheduler: Any
-) -> None:
-    """Start a fresh cache window after each update, including resumed
-    training."""
+) -> Callable[[], None] | None:
+    """Share expert casts across microbatches until the full backward schedule
+    ends."""
     from megatron.core.transformer.moe.megakernel.mok.backend import MoKMegakernel
     from megatron.core.utils import get_attr_wrapped_model
 
@@ -34,7 +35,7 @@ def before_step(
             raise RuntimeError(f"Expected {expected} bound HYBRID MoK layers after MFSDP wrapping, found {len(bound)}")
         targets.extend(bound)
     if not targets:
-        return
+        return None
     if hasattr(targets[0], "_hybrid_stats"):
         if any(m._hybrid_stats[0] != 1 or not m._hybrid_stats[2] for m in targets):
             raise RuntimeError("Expected one weight conversion and at least one HYBRID backward per layer and update")
@@ -54,17 +55,25 @@ def before_step(
         module._routed_weight_view_cache = None
         module._hybrid_stats = [0, 0, 0]
 
+    def release_weights() -> None:
+        # Preserve update statistics for the next step, but drop the casts before Adam and checkpointing.
+        for module in targets:
+            module._routed_weight_view_cache = None
+
+    return release_weights
+
 
 @triton.jit
 def _cast_weight(Values, Amax, Out, Inverse, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
-    e = tl.program_id(1)
-    offset = e * WIDTH + tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    e = tl.program_id(1).to(tl.int64)
+    offset = e * WIDTH + tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     amax = tl.load(Amax + e).to(tl.float32)
     scale = tl.minimum(tl.div_rn(tl.full((), 448.0, tl.float32), amax), 3.4028234663852886e38)
     scale = tl.where(amax == 0.0, 1.0, scale)
     if tl.program_id(0) == 0:
         tl.store(Inverse + e, tl.div_rn(tl.full((), 1.0, tl.float32), scale))
-    tl.store(Out + offset, tl.load(Values + offset).to(tl.float32) * scale)
+    scaled = tl.load(Values + offset).to(tl.float32) * scale
+    tl.store(Out + offset, scaled.to(tl.float8e4nv))
 
 
 def _weight_group(params: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, torch.Tensor]:

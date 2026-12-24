@@ -485,20 +485,6 @@ def precision():
     return precision
 
 
-@pytest.mark.parametrize(
-    "options, message",
-    [
-        (dict(qwen38_fp8_mok=True), "qwen38_fp8_projections"),
-        (dict(qwen38_fp8_projections=True, qwen38_fp8_mok="false"), "boolean"),
-        (dict(qwen38_fp8_projections=True, qwen38_fp8_mok=True), "before_step"),
-        (dict(qwen38_fp8_mok_overlap_dx_dw="false"), "boolean"),
-    ],
-)
-def test_qwen38_fp8_rejects_ambiguous_precision_before_binding(precision, options, message):
-    with pytest.raises(ValueError, match=message):
-        precision.configure_fp8(torch.nn.Linear(2, 2), SimpleNamespace(**options))
-
-
 def test_mok_primary_weights_support_layer_wise_muon(precision):
     args = SimpleNamespace(
         fp8="e4m3",

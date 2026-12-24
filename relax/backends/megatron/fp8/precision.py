@@ -1,13 +1,13 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Tensorwise FP8 for Bridge attention projections with optional Qwen3.8
-packing."""
+"""Tensorwise FP8 for Megatron Bridge attention projections."""
 
 from __future__ import annotations
 
 import os
 from argparse import Namespace
 from collections import Counter
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
 from relax.utils.logging_utils import get_logger
@@ -25,15 +25,7 @@ logger = get_logger(__name__)
 _PROJECTIONS = ("in_proj", "out_proj", "linear_qkv", "linear_proj")
 
 
-def _validate(args: Namespace, *, packed: bool = True) -> None:
-    if packed and (
-        not args.sequence_parallel
-        or args.tensor_model_parallel_size != 2
-        or args.context_parallel_size != 1
-        or args.micro_batch_size != 1
-        or args.hidden_size != 2560
-    ):
-        raise ValueError("Qwen3.8 packed FP8 projections require BF16, TP2 with sequence parallelism, CP1 and MBS 1")
+def _validate(args: Namespace) -> None:
     conflicts = (
         "fp8",
         "fp4",
@@ -68,7 +60,7 @@ def _recipe(names: list[str]) -> RecipeConfig:
     from megatron.core.quantization.quant_config import GlobMatcher, RecipeConfig
 
     # Exact assembled paths let Bridge resolve the same policy when it finalizes the FSDP model.
-    key = "qwen38_fp8_projection"
+    key = "fp8_projection"
     return RecipeConfig(
         matchers=[GlobMatcher(name, key) for name in names],
         config_dict={
@@ -90,13 +82,13 @@ def configure_projections(
     model: Module,
     args: Namespace,
     *,
-    packed: bool = True,
+    install_packing: Callable[[Namespace, Sequence[Module], dict[str, Module], dict[str, Module]], None] | None = None,
     post_process: bool | None = None,
     projection_chunks: list[tuple[list[TransformerConfig], dict[str, Module]]] | None = None,
 ) -> dict[str, str]:
     """Select only decoder and optional MTP attention projections before
     wrapping."""
-    _validate(args, packed=packed)
+    _validate(args)
 
     import torch
     from megatron.core.quantization.utils import get_quant_config_or_none
@@ -113,7 +105,7 @@ def configure_projections(
     targets = _attention_projections(modules)
     counts = Counter(name.rsplit(".", 1)[-1] for name in targets)
     configs = [model.config, language.config]
-    linear_types = (te.Linear,) if packed else (te.Linear, te.LayerNormLinear)
+    linear_types = (te.Linear, te.LayerNormLinear)
     for name, layer in targets.items():
         if not isinstance(layer, linear_types) or not callable(getattr(layer, "finish_init", None)):
             raise TypeError(f"{name} requires a Megatron TE Linear with per-module precision support")
@@ -127,16 +119,13 @@ def configure_projections(
             raise ValueError(f"Expected an unused, 16-aligned BF16 projection at {name}")
         configs.append(layer.config)
 
-    if packed:
-        gdn = sum(layer.layer_number % 4 != 0 for layer in layers)
-    else:
-        gdn = 0
-        for layer in layers:
-            attention = getattr(layer, "self_attention", None)
-            if hasattr(attention, "in_proj") and hasattr(attention, "out_proj"):
-                gdn += 1
-            elif not (hasattr(attention, "linear_qkv") and hasattr(attention, "linear_proj")):
-                raise ValueError("Expected a complete GDN or QKV projection pair in each decoder layer")
+    gdn = 0
+    for layer in layers:
+        attention = getattr(layer, "self_attention", None)
+        if hasattr(attention, "in_proj") and hasattr(attention, "out_proj"):
+            gdn += 1
+        elif not (hasattr(attention, "linear_qkv") and hasattr(attention, "linear_proj")):
+            raise ValueError("Expected a complete GDN or QKV projection pair in each decoder layer")
     qkv = len(layers) - gdn + local_mtp_layer_count(args, language, post_process=post_process)
     expected = Counter(in_proj=gdn, out_proj=gdn, linear_qkv=qkv, linear_proj=qkv)
     if counts != expected:
@@ -144,14 +133,9 @@ def configure_projections(
     if any(getattr(config, "quant_recipe", None) is not None or getattr(config, "fp8", None) for config in configs):
         raise ValueError("Cannot override an existing quantization recipe")
 
-    if getattr(args, "qwen38_fp8_mok", False):
-        from .mok_binding import configure_mok
+    if install_packing is not None:
+        install_packing(args, layers, modules, targets)
 
-        configure_mok(model, args, post_process=post_process)
-    if packed and targets:
-        from .projection_join import install
-
-        install(modules, targets)
     # VPP chunks share the provider config. Publishing a recipe earlier would change
     # construction of the next chunk. Bridge also re-resolves every local path before FSDP.
     chunks = projection_chunks if projection_chunks is not None else []
@@ -169,5 +153,7 @@ def configure_projections(
             for name, layer in chunk.items():
                 layer.finish_init(get_quant_config_or_none(name, recipe))
         chunks.clear()
-    logger.info("FP8 HYBRID attention projections on this stage: %s, packed=%s", dict(counts), packed)
+    logger.info(
+        "FP8 HYBRID attention projections on this stage: %s, packed=%s", dict(counts), install_packing is not None
+    )
     return dict.fromkeys(targets, "fp8_tensorwise_hybrid")

@@ -10,7 +10,7 @@ import string
 import uuid
 from argparse import Namespace
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -1695,11 +1695,14 @@ def train_one_step(
 
     collect_manual_gc(args)
 
+    after_backward = None
     if args.custom_megatron_before_train_step_hook_path:
         from relax.utils.misc import load_function
 
         custom_before_train_step_hook = load_function(args.custom_megatron_before_train_step_hook_path)
-        custom_before_train_step_hook(args, rollout_id, step_id, model, optimizer, opt_param_scheduler)
+        after_backward = custom_before_train_step_hook(
+            args, rollout_id, step_id, model, optimizer, opt_param_scheduler
+        )
 
     # Fetch only after optimizer-state offload and gradient cleanup, before
     # the native schedule needs the fixed accumulation count.
@@ -1970,11 +1973,15 @@ def train_one_step(
         forward_step = RoutingReplay.forward_stage()(forward_step)
     # Restore the optional ATen settings before optimizer work, including on schedule failure.
     with (
+        ExitStack() as schedule_cleanup,
         packing_metrics.collect_head_rows(),
         microbatch_trace_ranges(args, model, forward_backward_func),
         span("forward_backward", "relax.train.forward_backward"),
         scoped_aten_no_fill(),
     ):
+        # A step hook may own temporary buffers shared by all microbatches.
+        if callable(after_backward):
+            schedule_cleanup.callback(after_backward)
         losses_reduced = forward_backward_func(
             forward_step_func=forward_step,
             data_iterator=data_iterator,

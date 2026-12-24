@@ -23,7 +23,7 @@ SFT 通过 `--loss-type sft` 启用。该模式下，Relax 会启动一个 SFT p
 | [`run-qwen3.5-35B-A3B-mtp-sft-16xgpu.sh`](../../../scripts/training/sft/run-qwen3.5-35B-A3B-mtp-sft-16xgpu.sh) | `OpenMathReasoning-mini` | `Qwen3.5-35B-A3B` | 16 GPU Actor，加 SFT producer | 进阶 MTP SFT。多个参数已暴露为环境变量。 |
 | [`run-qwen3.5-9B-classification-sft-8xgpu.sh`](../../../examples/seq_cls_sft/run-qwen3.5-9B-classification-sft-8xgpu.sh) | SST-2、AG News 或 GoEmotions | `Qwen3.5-9B` | 8 GPU Actor，加 SFT producer | 全参数二分类、多分类或多标签序列分类 SFT。 |
 | [`run-qwen3.5-35B-A3B-classification-lora-sft-8xgpu.sh`](../../../examples/seq_cls_sft/run-qwen3.5-35B-A3B-classification-lora-sft-8xgpu.sh) | SST-2、AG News 或 GoEmotions | `Qwen3.5-35B-A3B` | 8 GPU Actor，加 SFT producer | LoRA 序列分类 SFT，默认使用 GoEmotions。 |
-| [`run-qwen38-flash-next-fp8-32xgpu-blackwell.sh`](../../../examples/models/qwen3.8-flash-next/scripts/run-qwen38-flash-next-fp8-32xgpu-blackwell.sh) | 文本消息和可选的工具数据 | `Qwen3.8-Flash-Next` | 四节点 32 张 GPU | 128K 纯文本 SFT，使用 FP8 HYBRID、MoK、Megatron FSDP 和 MTP。 |
+| [`run-qwen38-flash-next-fp8-32xgpu-blackwell.sh`](../../../examples/models/qwen3.8-flash-next/scripts/run-qwen38-flash-next-fp8-32xgpu-blackwell.sh) | 消息和可选的图片、工具数据 | `Qwen3.8-Flash-Next` | 四节点 32 张 GPU | 128K SFT，使用 FP8 HYBRID、MoK、Megatron FSDP 和 MTP。 |
 
 ## MiMo-V2.6-Pro BF16 SFT
 
@@ -44,9 +44,9 @@ bash scripts/training/sft/run-mimo-v2.6-pro-sft-128k-160xgpu.sh \
 
 ## Qwen3.8 Flash Next 在 Blackwell 上的 FP8 微调
 
-该脚本用于 128K 纯文本 SFT，采用 TP2、PP2、CP1、EP8 和 Megatron FSDP。两级流水线分别放置 26 层和 22 层解码器，第二级另含 1 层 MTP。全局批量为 1024。GDN 和 QSA 投影以及 MoK 路由专家使用 FP8 HYBRID，共享专家使用 BF16。视觉编码器、视觉投影、PLE 嵌入表和 QSA 索引器均冻结。
+该脚本用于 128K SFT，采用 TP2、PP2、CP1、EP8 和 Megatron FSDP。两级流水线分别放置 26 层和 22 层解码器，第二级另含 1 层 MTP。全局批量为 1024。GDN 和 QSA 投影以及 MoK 路由专家使用 FP8 HYBRID，共享专家使用 BF16。视觉编码器、视觉投影、PLE 嵌入表和 QSA 索引器均冻结。
 
-四个节点均需使用包含 MoK、Transformer Engine 2.18 和配套 Megatron 补丁的 [CUDA 13 Blackwell 镜像](../../../docker/README.md)。在目标 Ray 集群的一个节点上进入仓库根目录，设置共享路径后先预览启动参数。模型使用 BF16 Hugging Face 权重，文本样本包含 `messages` 和可选的 `tools` 字段。
+四个节点均需使用包含 MoK、Transformer Engine 2.18 和配套 Megatron 补丁的 [CUDA 13 Blackwell 镜像](../../../docker/README.md)。在目标 Ray 集群的一个节点上进入仓库根目录，设置共享路径后先预览启动参数。模型使用 BF16 Hugging Face 权重，样本包含 `messages` 和可选的 `tools` 字段。默认使用纯文本。图文训练时设置 `QWEN38_SFT_MODALITY=multimodal`，在 `images` 字段提供图片，每张图最多使用 128 个视觉 token。
 
 ```bash
 export MODEL_DIR=/models/Qwen3.8-Flash-Next
@@ -58,7 +58,9 @@ export RAY_JOBS_ADDRESS='http://<ray-head>:8265'
 DRY_RUN=1 bash examples/models/qwen3.8-flash-next/scripts/run-qwen38-flash-next-fp8-32xgpu-blackwell.sh
 ```
 
-去掉 `DRY_RUN=1` 即可提交。默认训练 11 步，`TRAIN_STEPS` 指定总步数。将 `SAVE_INTERVAL` 设为正整数即可按间隔保存 checkpoint。续训同一实验时保持 `SAVE_DIR` 和 `EXP_NAME` 不变。从 MXFP8 配方切换过来时请使用新的 `EXP_NAME`。
+去掉 `DRY_RUN=1` 即可提交。默认训练 11 步，`TRAIN_STEPS` 指定总步数。将 `SAVE_INTERVAL` 设为正整数即可按间隔保存 checkpoint。续训同一实验时保持 `SAVE_DIR` 和 `EXP_NAME` 不变。
+
+[旧版 32 卡脚本](https://github.com/redai-studio/Relax/blob/ff013a4e33d39f9afaab1bd607ed8294d6f0ccf2/examples/models/qwen3.8-flash-next/scripts/run-qwen38-flash-next-fp8-32xgpu.sh) 会训练视觉模块和 PLE。需要 BF16 对照（`PRECISION=bf16`）或 MXFP8 专家参数（`PRECISION=mxfp8 PARAM_STORAGE=fp8`）时，请使用旧配方。移植旧配方时请去掉 `--sft-image-preprocess-on-rank`，当前版本由 Relax 自动选择图片预处理位置。Blackwell 脚本以 BF16 存储参数，检测到任一旧变量就会报错，即使变量值为空。迁移时请执行 `unset PRECISION PARAM_STORAGE` 并使用新的 `EXP_NAME`。
 
 默认关闭性能采集。设置 `PROFILE=1` 可采集最后一步，也可用 `PROFILE_UPDATE` 指定从 1 开始的全局步数。已完成 50 步时，设置 `TRAIN_STEPS=60 PROFILE=1 PROFILE_UPDATE=55` 会采集续训后的第 5 步。
 

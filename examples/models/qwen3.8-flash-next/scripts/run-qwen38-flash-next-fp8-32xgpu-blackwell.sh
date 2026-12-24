@@ -1,11 +1,18 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-# Qwen3.8 128K text SFT on 4 x 8 Blackwell GPUs (SM103). TP2, PP2, EP8, MFSDP and full layer-wise recompute.
+# Qwen3.8 128K text or image-text SFT on 4 x 8 Blackwell GPUs (SM103). TP2, PP2, EP8, MFSDP and full layer-wise recompute.
 # PP layout: 26 + 22 decoder layers and one MTP layer. FP8 HYBRID covers GDN, QSA and MoK routed experts.
 # Use the CUDA 13 Blackwell image with MoK and matching TE 2.18 and Megatron patches on all workers.
 # Set MODEL_DIR, DATA_DIR, SAVE_DIR and MEGATRON to shared paths. Set RAY_JOBS_ADDRESS for submission.
+# For image-text SFT, set QWEN38_SFT_MODALITY=multimodal and point DATA_DIR at the messages dataset.
 # DRY_RUN=1 previews the launch. Set PROFILE=1 to capture PROFILE_UPDATE (the last update by default).
 set -euo pipefail
+
+if [[ -v PRECISION || -v PARAM_STORAGE ]]; then
+    echo "This Blackwell recipe uses FP8 HYBRID compute with BF16 parameters." >&2
+    echo "Unset PRECISION and PARAM_STORAGE to continue. For BF16 or MXFP8, see docs/en/guide/sft-training.md." >&2
+    exit 2
+fi
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 export RELAX="$(cd -- "${SCRIPT_DIR}/../../../.." && pwd)"
@@ -217,7 +224,7 @@ PARALLEL_ARGS=(
     --sequence-parallel
     --moe-token-dispatcher-type alltoall
     --moe-megakernel-backend mok
-    --moe-megakernel-backend-config '{"fsdp_bf16":true,"shared_expert_mode":"native","fixed_num_local_tokens":65536,"fwd_num_comm_sms":48,"bwd_num_comm_sms":56,"minibatch_size":8192}'
+    --moe-megakernel-backend-config '{"fsdp_bf16":true,"shared_expert_mode":"native","fixed_num_local_tokens":65536}'
     --moe-grouped-gemm
     --colocate
     --no-rope-fusion
@@ -285,6 +292,17 @@ SFT_ARGS=(
     --sft-packing-strategy binpack
     --eval-interval 100
 )
+
+case "${QWEN38_SFT_MODALITY:-text}" in
+    text) ;;
+    multimodal)
+        SFT_ARGS+=(
+            --multimodal-keys '{"image":"images"}'
+            --image-max-token-num 128
+        )
+        ;;
+    *) echo "Expected QWEN38_SFT_MODALITY=text or multimodal." >&2; exit 2 ;;
+esac
 
 OPTIMIZER_ARGS=(
     --optimizer adam

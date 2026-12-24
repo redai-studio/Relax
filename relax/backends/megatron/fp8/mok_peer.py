@@ -46,7 +46,7 @@ def _decode(Data, Row, First, Valid, H: tl.constexpr, STRIDE: tl.constexpr, B: t
 
 @triton.jit
 def _combine(Data, Top, Prob, Out, H: tl.constexpr, STRIDE: tl.constexpr, K: tl.constexpr, B: tl.constexpr):
-    token = tl.program_id(0) // (H // B)
+    token = (tl.program_id(0) // (H // B)).to(tl.int64)
     first = tl.program_id(0) % (H // B) * B
     col = first + tl.arange(0, B)
     acc = tl.full((B,), 0.0, tl.float32)
@@ -57,13 +57,13 @@ def _combine(Data, Top, Prob, Out, H: tl.constexpr, STRIDE: tl.constexpr, K: tl.
         if Prob is not None:
             y *= tl.load(Prob + row, valid, 0.0)
         acc += y
-    tl.store(Out + token.to(tl.int64) * H + col, acc)
+    tl.store(Out + token * H + col, acc)
 
 
 @triton.jit
 def _dot(Data, Top, DY, DP, S0, S1, H: tl.constexpr, STRIDE: tl.constexpr, K: tl.constexpr, B: tl.constexpr):
     row = tl.program_id(0)
-    col = tl.arange(0, B)
+    col = tl.arange(0, B).to(tl.int64)
     valid = tl.load(Top + row) >= 0
     y = _decode(Data, row, 0, valid, H, STRIDE, B)
     dy = tl.load(DY + (row // K).to(tl.int64) * S0 + col * S1, valid & (col < H), 0.0)

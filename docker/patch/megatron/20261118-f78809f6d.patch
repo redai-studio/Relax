@@ -14012,53 +14012,114 @@ index ca6a720..7b697cf 100644
              if self.recompute_granularity == "full" and (
                  self.recompute_method != "uniform" or self.recompute_num_layers not in (1, 2)
              ):
+diff --git a/megatron/core/extensions/transformer_engine.py b/megatron/core/extensions/transformer_engine.py
+--- a/megatron/core/extensions/transformer_engine.py
++++ b/megatron/core/extensions/transformer_engine.py
+@@ -1527,13 +1527,22 @@
+             self.te_quant_params, self.training, is_context_quantized
+         )
+
+-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
++    _relax_fp8_projection = None
++
++    def forward(
++        self, x: torch.Tensor, *, all_gather_gemm: Optional[Callable] = None
++    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+         """Forward."""
+         _is_first_microbatch = _resolve_is_first_microbatch(self)
+         quant_context = _get_fp8_autocast_for_quant_params(self.te_quant_params, self.training)
+
+         with quant_context:
+-            out = super().forward(x, is_first_microbatch=_is_first_microbatch)
++            if all_gather_gemm is None:
++                out = super().forward(x, is_first_microbatch=_is_first_microbatch)
++            else:
++                out = super().forward(
++                    x, is_first_microbatch=_is_first_microbatch, all_gather_gemm=all_gather_gemm
++                )
+         self.is_first_microbatch = False
+
+         # TE only returns a tuple when return_bias is True, otherwise
 diff --git a/megatron/core/ssm/gated_delta_net/gdn.py b/megatron/core/ssm/gated_delta_net/gdn.py
 --- a/megatron/core/ssm/gated_delta_net/gdn.py
 +++ b/megatron/core/ssm/gated_delta_net/gdn.py
-@@ -79,6 +79,8 @@
- class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
-     """Gated DeltaNet with a head-wise scalar memory-decay gate."""
+@@ -355,7 +355,12 @@
 
-+    _q38_projection_split = None
+         # Input projection
+         nvtx_range_push(suffix="in_proj")
+-        qkvzba, _ = self.in_proj(hidden_states)
++        split = None
++        project = getattr(self.in_proj, "_relax_fp8_projection", None)
++        if project is not None and self.cp_size == 1:
++            qkvzba, split = project(self.in_proj, hidden_states)
++        else:
++            qkvzba, _ = self.in_proj(hidden_states)
+         nvtx_range_pop(suffix="in_proj")
+
+         qkvzba, thd_cp_a2a_inv = a2a_cp_to_hp(
+@@ -367,6 +372,9 @@
+             seq_len,
+             packed_seq_params,
+         )
 +
-     def _setup_variant_attrs(self):
-         """Set the GDN in_proj sizing, split tables, gate parameter dims, and kernel."""
-         from relax.utils.env import Envs
-@@ -999,6 +1001,8 @@
-                        cp_group_headwise, cu_seqlens_q, chunkwise_cp_context, packed_seq_params)
-         if isinstance(qkvzba, tuple):
-             qkv, gate, beta, alpha = qkvzba
-+        elif (split := getattr(self, "_q38_projection_split", None)) is not None:
-+            qkv, gate, beta, alpha = split(qkvzba, self._get_feat_dim_split(cp_size_headwise))
++        if split is not None:
++            qkvzba = split(qkvzba, self._get_feat_dim_split(self.cp_size))
+
+         if self.gdn_pre_gated_delta_rule_fusion:
+             nvtx_range_push(suffix="fused_streamed_pre_gated_delta_rule")
+@@ -787,7 +795,11 @@
+         """Core GDN computation (in_proj -> conv1d -> gated_delta_rule -> norm -> out_proj)."""
+         # Input projection
+         nvtx_range_push(suffix="in_proj")
+-        if getattr(self.config, "_relax_qwen35_optimized", False):
++        split = None
++        project = getattr(self.in_proj, "_relax_fp8_projection", None)
++        if project is not None and cp_size_headwise == cp_size_chunkwise == 1:
++            qkvzba, split = project(self.in_proj, hidden_states)
++        elif getattr(self.config, "_relax_qwen35_optimized", False):
+             from relax.models.qwen3_5.projection_hooks import run_projection
+             qkvzba, _ = run_projection(self.in_proj, hidden_states, self.in_proj)
          else:
-             qkvzba = qkvzba.transpose(0, 1)
-             qkv, gate, beta, alpha = torch.split(
+@@ -830,6 +842,9 @@
+                 seq_len_post_headwise,
+                 packed_seq_params,
+             )
++
++        if split is not None:
++            qkvzba = split(qkvzba, self._get_feat_dim_split(cp_size_headwise))
+
+         if self.gdn_pre_gated_delta_rule_fusion:
+             if cp_size_chunkwise > 1 and batch > 1:
 diff --git a/megatron/core/transformer/attention.py b/megatron/core/transformer/attention.py
 --- a/megatron/core/transformer/attention.py
 +++ b/megatron/core/transformer/attention.py
-@@ -2019,6 +2019,8 @@
-     and returns output of the same size.
-     """
-
-+    _q38_projection_split = None
-+
-     def __init__(
-         self,
-         config: TransformerConfig,
-@@ -2260,12 +2262,16 @@
+@@ -2227,7 +2227,11 @@
+             _qwen_extract = Extract.apply
+         if head_wise_gate:
+             assert split_qkv and self.config.head_wise_attn_gate
+-        if getattr(self.config, "_relax_qwen35_optimized", False):
++        split = None
++        project = getattr(self.linear_qkv, "_relax_fp8_projection", None)
++        if project is not None and output_gate and split_qkv and not head_wise_gate:
++            mixed_qkv, split = project(self.linear_qkv, hidden_states)
++        elif getattr(self.config, "_relax_qwen35_optimized", False):
+             from relax.models.qwen3_5.projection_hooks import run_projection
+             mixed_qkv, _ = run_projection(self.linear_qkv, hidden_states, apply_module(self.linear_qkv))
+         else:
+@@ -2260,12 +2264,15 @@
                  size = mixed_qkv.size()[-1] // self.config.num_query_groups
                  mixed_qkv = mixed_qkv[:, :, idx * size:(idx + 1) * size]
          new_tensor_shape = mixed_qkv.size()[:-1] + (self.num_query_groups_per_partition, num_qkv_heads_per_group * self.hidden_size_per_attention_head)
-+        before_view = mixed_qkv
-         mixed_qkv = mixed_qkv.view(*new_tensor_shape)
+-        mixed_qkv = mixed_qkv.view(*new_tensor_shape)
++        if split is None:
++            mixed_qkv = mixed_qkv.view(*new_tensor_shape)
          if output_gate:
              if not split_qkv:
                  raise ValueError('split_qkv not supported for gated attention yet.')
              split_arg_list = [num_query_heads_per_group * self.hidden_size_per_attention_head, num_query_heads_per_group * self.hidden_size_per_attention_head, self.hidden_size_per_attention_head, self.hidden_size_per_attention_head]
 -            if SplitAlongDim is not None:
-+            split = getattr(self, "_q38_projection_split", None)
 +            if split is not None:
-+                query, gate, key, value = split(before_view, split_arg_list)
++                query, gate, key, value = split(mixed_qkv, split_arg_list)
 +            elif SplitAlongDim is not None:
                  query, gate, key, value = SplitAlongDim(mixed_qkv, 3, split_arg_list)
              else:

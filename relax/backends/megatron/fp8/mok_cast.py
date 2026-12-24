@@ -8,6 +8,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .scaling import compute_scales
+
 
 @triton.jit
 def _expert(Ends, row, E: tl.constexpr, PAD: tl.constexpr):
@@ -35,7 +37,7 @@ def _encode_wire(
 ):
     # Direct dispatch uses one program per token. The staged path retains
     # full, unpadded programs that can span more than one token.
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK)
     offsets = row * WIDTH + cols
     vals = tl.load(Values + offsets, cols < WIDTH, other=0.0)
@@ -56,11 +58,11 @@ def _encode_wire(
 
 @triton.jit
 def _cache_wire_metadata(Pointers, Cache, OFFSET: tl.constexpr, SIZE: tl.constexpr, BLOCK: tl.constexpr):
-    peer = tl.program_id(0)
-    pos = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    peer = tl.program_id(0).to(tl.int64)
+    pos = tl.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     src = tl.load(Pointers + peer).to(tl.pointer_type(Cache.dtype.element_ty))
     src = tl.multiple_of(src, 8)
-    tl.store(Cache + peer * SIZE + pos, tl.load(src + OFFSET + pos, pos < SIZE, 0), pos < SIZE)
+    tl.store(Cache + peer * SIZE + pos, tl.load(src + (pos + OFFSET), pos < SIZE, 0), pos < SIZE)
 
 
 @triton.jit
@@ -86,7 +88,7 @@ def _wire_amax(
         first = job * 256
         rows = first + tl.arange(0, 256)
         rank = tl.load(Ranks + rows)
-        peer = tl.maximum(rank, 0)
+        peer = tl.maximum(rank, 0).to(tl.int64)
         slot = tl.where(rank >= 0, tl.load(Slots + rows), 0)
         base = peer * (TOKENS * (GROUPS + 1)) + TOKENS * GROUPS
         peak = tl.load(Scales + base + slot // TOP, rank >= 0, other=0.0).to(tl.float32)
@@ -128,9 +130,9 @@ def _dispatch(
         rows = first + tl.arange(0, BR)
         cols = job % (H // BC) * BC + tl.arange(0, BC)
         rank = tl.load(Ranks + rows)
-        peer = tl.maximum(rank, 0)
+        peer = tl.maximum(rank, 0).to(tl.int64)
         slot = tl.where(rank >= 0, tl.load(Slots + rows), 0)
-        token = slot // TOP
+        token = (slot // TOP).to(tl.int64)
         base = tl.load(Sources + peer)
         if GROUP:
             # Load a contiguous segment of the source token, then apply its
@@ -147,7 +149,7 @@ def _dispatch(
             x = tl.reshape(q * scale[:, :, None].to(tl.float32), (BR, BC)).to(tl.bfloat16).to(tl.float32)
         else:
             ptr = base.to(tl.pointer_type(tl.bfloat16))
-            src = ptr + token.to(tl.int64) * H
+            src = ptr + token * H
             x = tl.load(src[:, None] + cols[None, :], rank[:, None] >= 0, other=0.0).to(tl.float32)
         if BACKWARD:
             if GROUP:
@@ -205,17 +207,6 @@ def _swiglu(
 
 
 @triton.jit
-def _scales(Maxima, Scale, Inverse, BINS: tl.constexpr, LIMIT: tl.constexpr):
-    expert = tl.program_id(0)
-    peak = tl.max(tl.load(Maxima + expert * BINS + tl.arange(0, BINS)), 0)
-    one = tl.full((), 1.0, tl.float32)
-    limit = tl.full((), LIMIT, tl.float32)
-    factor = tl.minimum(tl.div_rn(limit, tl.where(peak == 0, limit, peak)), 3.4028234663852886e38)
-    tl.store(Scale + expert, factor)
-    tl.store(Inverse + expert, tl.div_rn(one, factor))
-
-
-@triton.jit
 def _pack(Values, Ends, Scale, Out, WIDTH: tl.constexpr, E: tl.constexpr, PAD: tl.constexpr, BLOCK: tl.constexpr):
     # A tile cannot straddle two experts. Only the scheduled prefix is initialized.
     tl.static_assert((256 * WIDTH) % BLOCK == 0)
@@ -246,7 +237,7 @@ def _factors(maxima: torch.Tensor, dtype: torch.dtype) -> tuple[torch.Tensor, to
     e = maxima.size(0)
     scale = torch.empty(e, dtype=torch.float32, device=maxima.device)
     inverse = torch.empty_like(scale)
-    _scales[(e,)](maxima, scale, inverse, _BINS, torch.finfo(dtype).max, num_warps=1)
+    compute_scales[(e,)](maxima, scale, inverse, _BINS, torch.finfo(dtype).max, num_warps=1)
     return scale, inverse
 
 
@@ -404,6 +395,9 @@ def _activation(gu: torch.Tensor, dh: torch.Tensor | None, ends: torch.Tensor) -
     ):
         raise ValueError("Expected one contiguous BF16 gradient per SwiGLU activation")
     values, maxima, grid = _stage(ends, rows, width if backward else f)
+    # Keep wide gate/up pairs and their gradients in registers. MoK pads each expert to 256 rows.
+    columns = triton.next_power_of_2(f)
+    tile_rows = max(1, min(4, 8192 // columns))
     _swiglu[grid](
         gu,
         dh,
@@ -415,9 +409,9 @@ def _activation(gu: torch.Tensor, dh: torch.Tensor | None, ends: torch.Tensor) -
         ends.numel(),
         triton.next_power_of_2(ends.numel()),
         _BINS,
-        4,
-        triton.next_power_of_2(f),
-        num_warps=4,
+        tile_rows,
+        columns,
+        num_warps=8 if columns > 8192 else 4,
     )
     return _quantize(values, ends, maxima, grid, backward)
 

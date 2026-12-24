@@ -100,7 +100,7 @@ def validate_qwen38_lora(models: Sequence[torch.nn.Module], args: Namespace) -> 
     the provider, whose invocation count can differ between pipeline stages.
     """
     projected = "attention" in (getattr(args, "fp8_target_modules", None) or ())
-    packed_fp8 = (projected or getattr(args, "qwen38_fp8_projections", False)) and getattr(args, "lora_rank", 0) > 0
+    packed_fp8 = projected and getattr(args, "lora_rank", 0) > 0
     if not packed_fp8 and not any(hasattr(model, "_relax_qwen38_lora_targets") for model in models):
         return
 
@@ -119,7 +119,7 @@ def validate_qwen38_lora(models: Sequence[torch.nn.Module], args: Namespace) -> 
         if packed_fp8:
             # Check actual wrappers after scope and freeze filtering. LoRA adds in ordinary row order.
             for name, wrapper in modules.items():
-                if getattr(getattr(wrapper, "to_wrap", None), "_q38_fp8_prefix", None) is not None:
+                if getattr(getattr(wrapper, "to_wrap", None), "_relax_fp8_projection", None) is not None:
                     errors.append(f"{name}: LoRA cannot add to a packed FP8 projection")
         targets = getattr(model, "_relax_qwen38_lora_targets", ())
         for owner_name in dict.fromkeys(name.rpartition(".")[0] for name in targets):

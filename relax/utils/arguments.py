@@ -200,7 +200,7 @@ def _add_fp16_optimizer_arguments(parser):
 
 _FP8_TARGETS = ("attention", "routed-experts")
 _MOK_TRANSPORT = ("bf16", "dispatch", "combine", "both")
-_MOK_STEP_HOOK = "relax.models.qwen3_8.fp8.mok_hybrid.before_step"
+_MOK_STEP_HOOK = "relax.backends.megatron.fp8.mok_hybrid.before_step"
 
 
 def _add_fp8_target_arguments(parser: argparse.ArgumentParser) -> None:
@@ -4510,6 +4510,8 @@ def _configure_rollout_only_gpus(args: argparse.Namespace) -> None:
 def _resolve_fp8_targets(args: argparse.Namespace) -> None:
     """Consume the FP8 format before Megatron can enable global autocast or FP8
     parameter storage."""
+    if any(key.startswith("qwen38_fp8_") for key in vars(args)):
+        raise ValueError("qwen38_fp8_* settings were removed. Use --fp8-target-modules and --mok-fp8-* instead.")
     targets = getattr(args, "fp8_target_modules", None)
     transport = getattr(args, "mok_fp8_transport", "bf16")
     switches = ("mok_fp8_direct", "mok_fp8_fuse_fc1", "mok_fp8_overlap_dx_dw")
@@ -4528,18 +4530,22 @@ def _resolve_fp8_targets(args: argparse.Namespace) -> None:
     routed = "routed-experts" in (targets or ())
     if not routed and (transport != "bf16" or any(getattr(args, key, False) for key in switches)):
         raise ValueError("--mok-fp8-* options require --fp8-target-modules routed-experts")
+    hook = getattr(args, "custom_megatron_before_train_step_hook_path", None)
+    if not routed and hook == _MOK_STEP_HOOK:
+        raise ValueError("The MoK FP8 hook requires the routed-experts target")
     if not targets:
         return
-    if any(key.startswith("qwen38_fp8_") for key in vars(args)):
-        raise ValueError("Cannot mix --fp8-target-modules with legacy qwen38_fp8_* settings")
     if args.train_backend != "megatron" or args.megatron_to_hf_mode != "bridge" or args.custom_model_provider_path:
         raise ValueError("--fp8-target-modules requires the built-in Megatron Bridge provider")
-    if not args.bf16 or args.fp8 != "hybrid" or args.fp8_recipe != "tensorwise":
+    # Megatron parses --fp8-format into fp8. Revalidation sees the scoped value instead.
+    fp8_format = args.fp8 if args.fp8 is not None else getattr(args, "fp8_target_format", None)
+    if not args.bf16 or fp8_format != "hybrid" or args.fp8_recipe != "tensorwise":
         raise ValueError("--fp8-target-modules requires --bf16 --fp8-format hybrid --fp8-recipe tensorwise")
     if args.fp4 or args.fp4_param_gather or args.fp8_param_gather or args.te_precision_config_file:
         raise ValueError("Module-level FP8 requires BF16 parameters without FP4 or a separate TE precision config")
-    hook = args.custom_megatron_before_train_step_hook_path
     if routed:
+        if args.mtp_only_training:
+            raise ValueError("--mtp-only-training freezes decoder experts, which FP8 MoK requires to be trainable")
         if args.moe_megakernel_backend != "mok" or not args.use_megatron_fsdp:
             raise ValueError("FP8 routed-experts requires --moe-megakernel-backend mok and --use-megatron-fsdp")
         if args.mok_fp8_direct and transport not in ("dispatch", "both"):
@@ -4547,11 +4553,9 @@ def _resolve_fp8_targets(args: argparse.Namespace) -> None:
         if hook not in (None, _MOK_STEP_HOOK):
             raise ValueError("FP8 routed-experts conflicts with the configured before-train-step hook")
         args.custom_megatron_before_train_step_hook_path = _MOK_STEP_HOOK
-    elif hook == _MOK_STEP_HOOK:
-        raise ValueError("The MoK FP8 hook requires the routed-experts target")
 
     # MoK MFSDP requires fp8=None. The requested format belongs only to the selected modules.
-    args.fp8_target_format, args.fp8 = args.fp8, None
+    args.fp8_target_format, args.fp8 = fp8_format, None
 
 
 def relax_validate_args(args):

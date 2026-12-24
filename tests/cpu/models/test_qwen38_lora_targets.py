@@ -134,10 +134,10 @@ def test_qwen38_lora_rejects_unsupported_modes(case, setting, value, message):
 
 def test_qwen38_lora_rejects_only_wrapped_packed_projections(case):
     model, args = case
-    args.qwen38_fp8_projections = True
+    args.fp8_target_modules = ["attention"]
     args.lora_target_modules = ["linear_proj"]
     packed = torch.nn.Linear(2, 2)
-    packed._q38_fp8_prefix = 1
+    packed._relax_fp8_projection = object()
     model.linear_qkv = packed
     model.linear_proj = torch.nn.Module()
     model.linear_proj.to_wrap = torch.nn.Linear(2, 2)

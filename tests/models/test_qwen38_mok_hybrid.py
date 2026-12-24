@@ -11,8 +11,8 @@ import torch
     reason="Requires one SM100 or SM103 GPU for mixed E5M2 and E4M3 Tensor Core operations",
 )
 def test_mok_hybrid_grouped_forward_and_gradients_with_empty_expert() -> None:
-    from relax.models.qwen3_8.fp8 import mok_cast, mok_fc1
-    from relax.models.qwen3_8.fp8.mok_gemm import project, wgrad
+    from relax.backends.megatron.fp8 import mok_cast, mok_fc1
+    from relax.backends.megatron.fp8.mok_gemm import project, wgrad
 
     # A zero-length middle segment must skip an expert without shifting scales
     # or writing to its gradient buffer. Powers of two keep the reference exact.
@@ -62,8 +62,8 @@ def test_mok_hybrid_grouped_forward_and_gradients_with_empty_expert() -> None:
 def test_mok_packed_routes_preserve_unweighted_output_for_router_gradients() -> None:
     """A zero router probability must still receive the original score
     gradient."""
-    from relax.models.qwen3_8.fp8 import mok_peer
-    from relax.models.qwen3_8.fp8.mok_gemm import project
+    from relax.backends.megatron.fp8 import mok_peer
+    from relax.backends.megatron.fp8.mok_gemm import project
 
     # One nonzero contraction lane makes each 128-column block exactly
     # representable. Different block magnitudes reveal scale or slot mixups.
@@ -114,7 +114,7 @@ def test_mok_direct_dispatch_scales_the_weighted_gradient_per_expert() -> None:
     """A token's unweighted peak cannot serve both of its expert routes."""
     from types import SimpleNamespace
 
-    from relax.models.qwen3_8.fp8 import mok_cast
+    from relax.backends.megatron.fp8 import mok_cast
 
     # Two independent allocations on one GPU exercise peer offsets. The FP8
     # payloads for both halves are exact with different power-of-two scales.

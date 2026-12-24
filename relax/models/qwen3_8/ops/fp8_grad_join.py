@@ -10,7 +10,7 @@ import torch
 import triton
 import triton.language as tl
 
-from . import mok_cast
+from relax.backends.megatron.fp8.scaling import compute_scales
 
 
 GDN = (5120, 3072, 24, 24)
@@ -61,7 +61,7 @@ def join_e5m2(parts: tuple[torch.Tensor, ...], quantizer: Any) -> torch.Tensor:
     scale = torch.empty(1, device=dev, dtype=torch.float32)
     for x in parts:
         _amax_part[(triton.cdiv(x.numel(), 16384),)](x, scratch, x.numel(), BLOCK=16384, num_warps=8)
-    mok_cast._scales[(1,)](scratch, scale, result._scale_inv, BINS=1024, LIMIT=57344.0, num_warps=4)
+    compute_scales[(1,)](scratch, scale, result._scale_inv, BINS=1024, LIMIT=57344.0, num_warps=4)
     offset = 0
     for x, width in zip(parts, sizes, strict=True):
         _join_part[(triton.cdiv(x.numel(), 4096),)](

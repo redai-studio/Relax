@@ -22,7 +22,7 @@ def test_qwen38_fp8_projections_preserve_logical_order(
     from transformer_engine.pytorch.quantization import get_fp8_te_dtype, is_fp8_available
     from transformer_engine.pytorch.tensor.float8_tensor import Float8CurrentScalingQuantizer, Float8Tensor
 
-    from relax.models.qwen3_8.fp8.projection_join import _ProjectionSplit
+    from relax.models.qwen3_8.ops.projection_join import _ProjectionSplit
 
     if not is_fp8_available():
         pytest.skip("Transformer Engine requires an FP8-capable GPU")
@@ -60,6 +60,13 @@ def test_qwen38_fp8_projections_preserve_logical_order(
     )
     torch.testing.assert_close(actual_grad.dequantize(), reference_grad.dequantize(), rtol=0, atol=0)
 
+    # Omit an interior branch so a misplaced or missing zero block changes the following columns.
+    partial = _ProjectionSplit.apply(mixed, sizes, quantizer, head2)
+    (partial_grad,) = torch.autograd.grad((partial[0], *partial[2:]), mixed, (gradients[0], *gradients[2:]))
+    expected_parts = (gradients[0], torch.zeros_like(gradients[1]), *gradients[2:])
+    expected_grad = quantizer(torch.cat(expected_parts, dim=-1).reshape_as(logical))
+    torch.testing.assert_close(partial_grad.dequantize(), expected_grad.dequantize(), rtol=0, atol=0)
+
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires one CUDA GPU for Transformer Engine linears")
 @pytest.mark.parametrize("last_chunk", ["tmL", "tm", "L"])
@@ -71,7 +78,7 @@ def test_fp8_attention_across_shared_virtual_pipeline_config(last_chunk: str) ->
     from megatron.core.transformer.transformer_config import TransformerConfig
     from torch import nn
 
-    from relax.models.qwen3_8.fp8.precision import configure_projections
+    from relax.backends.megatron.fp8.precision import configure_projections
 
     config = TransformerConfig(
         num_layers=4,
@@ -107,7 +114,7 @@ def test_fp8_attention_across_shared_virtual_pipeline_config(last_chunk: str) ->
     first.config = config
     first.decoder = nn.Module()
     first.decoder.layers = nn.ModuleList([attention_layer("in_proj", "out_proj")])
-    configure_projections(first, args, packed=False, post_process=False, projection_chunks=pending)
+    configure_projections(first, args, post_process=False, projection_chunks=pending)
     assert config.quant_recipe is None
 
     last = nn.Module()
@@ -122,7 +129,7 @@ def test_fp8_attention_across_shared_virtual_pipeline_config(last_chunk: str) ->
         last.mtp = nn.Module()
         last.mtp.layers = nn.ModuleList([nn.Module()])
         last.mtp.layers[0].mtp_model_layer = attention_layer("linear_qkv", "linear_proj")
-    configure_projections(last, args, packed=False, post_process="L" in last_chunk, projection_chunks=pending)
+    configure_projections(last, args, post_process="L" in last_chunk, projection_chunks=pending)
 
     # Bridge finalizes each chunk against its own local names before MFSDP wrapping.
     for chunk in (first, last):

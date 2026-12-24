@@ -5,6 +5,8 @@ Materialize the contiguous QKV or Q prefix for the next kernel. Combine dY and
 E5M2 packing on the way back.
 """
 
+from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 import torch
@@ -25,11 +27,12 @@ def _copy_prefix(X, Y, STRIDE: tl.constexpr, WIDTH: tl.constexpr, BLOCK: tl.cons
 
 class _ProjectionSplit(torch.autograd.Function):
     @staticmethod
-    def forward(ctx: Any, mixed: torch.Tensor, sizes: tuple, quantizer: Any, head2: bool) -> tuple:
+    def forward(ctx: Any, mixed: torch.Tensor, sizes: tuple, quantizer: Any, two_planes: bool) -> tuple:
         if mixed.ndim != 3 or mixed.size(1) != 1 or mixed.shape[-1] != sum(sizes):
             raise RuntimeError("Expected packed single-sample projection")
         if mixed.dtype != torch.bfloat16 or not mixed.is_contiguous() or not mixed.is_cuda:
             raise RuntimeError("Expected contiguous CUDA BF16 projection")
+        ctx.set_materialize_grads(False)
         ctx.numel = mixed.numel()
         ctx.sizes = sizes
         ctx.quantizer = quantizer
@@ -39,7 +42,7 @@ class _ProjectionSplit(torch.autograd.Function):
             packed = mixed.view(mixed.size(0), 1, 1, mixed.size(-1))
         else:
             raise RuntimeError("Incompatible packed split")
-        if head2:
+        if two_planes:
             # The paired TE GEMM wrote two contiguous BF16 matrices to this storage.
             rows = mixed.size(0)
             first, rest = mixed.view(-1).split((rows * sizes[0], rows * sum(sizes[1:])))
@@ -54,7 +57,16 @@ class _ProjectionSplit(torch.autograd.Function):
         return prefix, *tail
 
     @staticmethod
-    def backward(ctx: Any, *parts: torch.Tensor) -> tuple:
+    def backward(ctx: Any, *parts: torch.Tensor | None) -> tuple:
+        if any(t is None for t in parts):
+            # Unused branches still occupy their original columns in the input gradient.
+            ref = next((t for t in parts if t is not None), None)
+            if ref is None:
+                return None, None, None, None
+            parts = tuple(
+                t if t is not None else ref.new_zeros((*ref.shape[:-1], width))
+                for t, width in zip(parts, ctx.sizes, strict=True)
+            )
         # TE differentiates the original logical GEMM. It consumes dY in logical
         # column order, even when the forward epilogue stored two physical planes.
         if not 0 < ctx.numel < 2**31 or not all(
@@ -69,12 +81,15 @@ class _ProjectionSplit(torch.autograd.Function):
 
 
 def _validate_split(parent: Any, layer: Any, is_gdn: bool) -> None:
-    if not hasattr(parent, "_q38_projection_split") or not hasattr(layer, "_q38_fp8_prefix"):
+    from transformer_engine.pytorch.module.linear import LinearFwdArgs
+
+    if not hasattr(layer, "_relax_fp8_projection") or not hasattr(LinearFwdArgs, "all_gather_gemm"):
         raise RuntimeError("Install the matching Relax Blackwell Megatron and TE 2.18.0 projection patches")
-    if parent._q38_projection_split is not None or layer._q38_fp8_prefix is not None:
+    if layer._relax_fp8_projection is not None:
         raise RuntimeError("Projection split already installed")
     if (
         layer.parallel_mode != "column"
+        or layer.tp_size != 2
         or not layer.sequence_parallel
         or layer.use_bias
         or tuple(layer.weight.shape) != (sum(GDN if is_gdn else QSA), 2560)
@@ -94,16 +109,73 @@ def _validate_split(parent: Any, layer: Any, is_gdn: bool) -> None:
         raise ValueError("Fused preprocessing would bypass the FP8 projection split")
 
 
-def _bind(parent: Any, layer: Any, layout: tuple[int, ...], quantizer: Any) -> None:
+def _prefix_gemm(
+    prefix: int, args: Any, weight: Any, local: Any, gathered: Any, work: Any, split_acc: bool
+) -> torch.Tensor:
+    """Overlap TP2 input gathering with the local rows of the QKV or Q
+    prefix."""
+    from transformer_engine.pytorch.cpp_extensions import general_gemm
+    from transformer_engine.pytorch.tensor.float8_tensor import Float8CurrentScalingQuantizer
+
+    if args.activation_dtype != torch.bfloat16 or not all(
+        isinstance(q, Float8CurrentScalingQuantizer) and q.dtype.name == "kFloat8E4M3"
+        for q in (args.input_quantizer, args.weight_quantizer)
+    ):
+        raise RuntimeError("Qwen3.8 split projections require current-scaled E4M3 and BF16 output")
+
+    width, hidden = args.weight.shape
+    rank = torch.distributed.get_rank(group=args.tp_group)
+    x = local._data.view(-1, hidden)
+    rows = 2 * x.size(0)
+    result = torch.empty((rows, width), device=x.device, dtype=torch.bfloat16)
+    front, rest = result.view(-1).split((rows * prefix, rows * (width - prefix)))
+    front = front.view(rows, prefix).chunk(2)
+    rest = rest.view(rows, width - prefix)
+
+    def view(quantizer: Any, parent: Any, data: torch.Tensor) -> Any:
+        # A slice reuses the current scale of the entire parent tensor.
+        operand = quantizer.create_tensor_from_data(data, fake_dtype=torch.bfloat16, internal=True)
+        operand._scale_inv = parent._scale_inv
+        return operand
+
+    def matmul(w: Any, activation: Any, out: torch.Tensor) -> None:
+        general_gemm(w, activation, out_dtype=torch.bfloat16, out=out, use_split_accumulator=split_acc)
+
+    w_main = view(args.weight_quantizer, weight, weight._data[:prefix])
+    w_rest = view(args.weight_quantizer, weight, weight._data[prefix:])
+    matmul(w_main, view(args.input_quantizer, local, x), front[rank])
+    work.wait()
+    total = gathered._data.view(rows, hidden)
+    remote = view(args.input_quantizer, gathered, total.chunk(2)[1 - rank])
+    matmul(w_main, remote, front[1 - rank])
+    matmul(w_rest, view(args.input_quantizer, gathered, total), rest)
+    return result
+
+
+def _project(
+    layer: torch.nn.Module, x: torch.Tensor, *, layout: tuple[int, ...], quantizer: Any
+) -> tuple[torch.Tensor, Callable]:
+    """Keep the output layout local to this invocation, including during
+    recomputation."""
+    two_planes = False
+
+    def gemm(*args: Any) -> torch.Tensor:
+        nonlocal two_planes
+        result = _prefix_gemm(layout[0], *args)
+        two_planes = True
+        return result
+
     def split(mixed: torch.Tensor, sizes: tuple[int, ...]) -> tuple:
         if tuple(sizes) != layout:
             raise RuntimeError("Qwen3.8 projection layout changed")
-        # TE uses the two-plane layout only for a full training pack (65,536 rows per TP rank).
-        head2 = layer.training and mixed.size(0) == 131072
-        return _ProjectionSplit.apply(mixed, layout, quantizer, head2)
+        return _ProjectionSplit.apply(mixed, layout, quantizer, two_planes)
 
-    parent._q38_projection_split = split
-    layer._q38_fp8_prefix = layout[0]
+    # Limit the extra TP2 GEMM launches to the validated 128K training pack.
+    if layer.training and x.shape == (65536, 1, layer.in_features):
+        mixed, _ = layer(x, all_gather_gemm=gemm)
+    else:
+        mixed, _ = layer(x)
+    return mixed, split
 
 
 def install(modules: dict[str, torch.nn.Module], targets: dict[str, torch.nn.Module]) -> None:
@@ -124,13 +196,13 @@ def install(modules: dict[str, torch.nn.Module], targets: dict[str, torch.nn.Mod
         if key in ("in_proj", "linear_qkv"):
             is_gdn = key == "in_proj"
             _validate_split(modules[parent], layer, is_gdn)
-            splits.append((modules[parent], layer, GDN if is_gdn else QSA))
+            splits.append((layer, GDN if is_gdn else QSA))
         elif key == "linear_proj":
             if not hasattr(layer, "save_original_input"):
                 raise RuntimeError("QSA output projection requires TE quantized input reuse")
             reuse.append(layer)
-    for parent, layer, layout in splits:
-        _bind(parent, layer, layout, quantizer)
+    for layer, layout in splits:
+        layer._relax_fp8_projection = partial(_project, layout=layout, quantizer=quantizer)
     for layer in reuse:
         # Retain the E4M3 input from recompute until dW instead of quantizing BF16 again.
         layer.save_original_input = False

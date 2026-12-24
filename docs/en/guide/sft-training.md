@@ -23,7 +23,7 @@ The current launch scripts use `ray job submit` and auto-source [`scripts/entryp
 | [`run-qwen3.5-35B-A3B-mtp-sft-16xgpu.sh`](../../../scripts/training/sft/run-qwen3.5-35B-A3B-mtp-sft-16xgpu.sh) | `OpenMathReasoning-mini` | `Qwen3.5-35B-A3B` | 16 GPU actor plus SFT producer | Advanced MTP SFT. Many knobs are exposed as environment variables. |
 | [`run-qwen3.5-9B-classification-sft-8xgpu.sh`](../../../examples/seq_cls_sft/run-qwen3.5-9B-classification-sft-8xgpu.sh) | SST-2, AG News, or GoEmotions | `Qwen3.5-9B` | 8 GPU actor plus SFT producer | Full-parameter binary, multiclass, or multilabel sequence-classification SFT. |
 | [`run-qwen3.5-35B-A3B-classification-lora-sft-8xgpu.sh`](../../../examples/seq_cls_sft/run-qwen3.5-35B-A3B-classification-lora-sft-8xgpu.sh) | SST-2, AG News, or GoEmotions | `Qwen3.5-35B-A3B` | 8 GPU actor plus SFT producer | LoRA sequence-classification SFT; defaults to GoEmotions. |
-| [`run-qwen38-flash-next-fp8-32xgpu-blackwell.sh`](../../../examples/models/qwen3.8-flash-next/scripts/run-qwen38-flash-next-fp8-32xgpu-blackwell.sh) | Text messages and optional tools | `Qwen3.8-Flash-Next` | 32 GPUs across four nodes | 128K text SFT with FP8 HYBRID, MoK, Megatron FSDP and MTP. |
+| [`run-qwen38-flash-next-fp8-32xgpu-blackwell.sh`](../../../examples/models/qwen3.8-flash-next/scripts/run-qwen38-flash-next-fp8-32xgpu-blackwell.sh) | Messages with optional images and tools | `Qwen3.8-Flash-Next` | 32 GPUs across four nodes | 128K SFT with FP8 HYBRID, MoK, Megatron FSDP and MTP. |
 
 ## MiMo-V2.6-Pro BF16 SFT
 
@@ -44,9 +44,9 @@ The training log reports estimated TFLOP/s per GPU in `perf/actor_train_tflops` 
 
 ## Qwen3.8 Flash Next FP8 SFT on Blackwell
 
-This text recipe runs 128K SFT with TP2, PP2, CP1, EP8 and Megatron FSDP. The two pipeline stages hold 26 and 22 decoder layers, with one MTP layer on the second stage. The global batch size is 1,024. FP8 HYBRID covers GDN and QSA projections and MoK routed experts. Shared experts use BF16. The vision encoder, vision projection, PLE embedding table and QSA indexer are frozen.
+This recipe runs 128K SFT with TP2, PP2, CP1, EP8 and Megatron FSDP. The two pipeline stages hold 26 and 22 decoder layers, with one MTP layer on the second stage. The global batch size is 1,024. FP8 HYBRID covers GDN and QSA projections and MoK routed experts. Shared experts use BF16. The vision encoder, vision projection, PLE embedding table and QSA indexer are frozen.
 
-Use the [CUDA 13 Blackwell image](../../../docker/README.md) with MoK, Transformer Engine 2.18 and the matching Megatron patches on all four nodes. From the repository root on a node in the target Ray cluster, set the shared paths and preview the job. Use a BF16 Hugging Face checkpoint and text samples with `messages` and optional `tools`.
+Use the [CUDA 13 Blackwell image](../../../docker/README.md) with MoK, Transformer Engine 2.18 and the matching Megatron patches on all four nodes. From the repository root on a node in the target Ray cluster, set the shared paths and preview the job. Use a BF16 Hugging Face checkpoint and samples with `messages` and optional `tools`. Text is the default. For image-text SFT, set `QWEN38_SFT_MODALITY=multimodal` and provide images in `images`. Each image uses up to 128 visual tokens.
 
 ```bash
 export MODEL_DIR=/models/Qwen3.8-Flash-Next
@@ -58,7 +58,9 @@ export RAY_JOBS_ADDRESS='http://<ray-head>:8265'
 DRY_RUN=1 bash examples/models/qwen3.8-flash-next/scripts/run-qwen38-flash-next-fp8-32xgpu-blackwell.sh
 ```
 
-Remove `DRY_RUN=1` to submit. The script runs 11 updates by default. Set `TRAIN_STEPS` to the total number of updates and `SAVE_INTERVAL` to a positive interval to save checkpoints. Keep `SAVE_DIR` and `EXP_NAME` unchanged to resume the same run. Choose a new `EXP_NAME` when switching from the MXFP8 recipe.
+Remove `DRY_RUN=1` to submit. The script runs 11 updates by default. Set `TRAIN_STEPS` to the total number of updates and `SAVE_INTERVAL` to a positive interval to save checkpoints. Keep `SAVE_DIR` and `EXP_NAME` unchanged to resume the same run.
+
+The [previous 32-GPU script](https://github.com/redai-studio/Relax/blob/ff013a4e33d39f9afaab1bd607ed8294d6f0ccf2/examples/models/qwen3.8-flash-next/scripts/run-qwen38-flash-next-fp8-32xgpu.sh) trained the vision modules and PLE. Use that recipe for a BF16 reference (`PRECISION=bf16`) or MXFP8 expert parameters (`PRECISION=mxfp8 PARAM_STORAGE=fp8`). When porting the old recipe, omit `--sft-image-preprocess-on-rank`. Relax now chooses where to preprocess images automatically. The Blackwell script stores parameters in BF16 and rejects either legacy variable, even when empty. Run `unset PRECISION PARAM_STORAGE` and choose a new `EXP_NAME` when migrating.
 
 Profiling is off by default. Set `PROFILE=1` to capture the final update or add `PROFILE_UPDATE` to select a one-based global update. After 50 completed updates, `TRAIN_STEPS=60 PROFILE=1 PROFILE_UPDATE=55` captures the fifth update after resuming.
 

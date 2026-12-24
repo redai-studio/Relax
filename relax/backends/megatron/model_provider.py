@@ -554,21 +554,24 @@ def _configure_bridge_model(
     wrapping."""
     qwen38 = _is_qwen38_provider(provider)
     targets = getattr(args, "fp8_target_modules", None)
-    if targets:
-        if "attention" in targets:
-            from relax.models.qwen3_8.fp8.precision import configure_projections
+    if "attention" in (targets or ()):
+        from relax.backends.megatron.fp8.precision import configure_projections
 
-            configure_projections(
-                model, args, packed=qwen38, post_process=post_process, projection_chunks=projection_chunks
-            )
-        if "routed-experts" in targets:
-            from relax.models.qwen3_8.fp8.mok_binding import configure_mok
+        install_packing = None
+        if qwen38:
+            from relax.models.qwen3_8.precision import install_fp8_packing as install_packing
 
-            configure_mok(model, args, post_process=post_process)
+        configure_projections(
+            model,
+            args,
+            install_packing=install_packing,
+            post_process=post_process,
+            projection_chunks=projection_chunks,
+        )
     elif qwen38:
         from relax.models.qwen3_8.precision import configure_fp8
 
-        configure_fp8(model, args, post_process=post_process, projection_chunks=projection_chunks)
+        configure_fp8(model, args)
     if qwen38 and Envs.RELAX_QWEN38_PLE_COMPACT_GRAD and provider.ple_layer_ids:
         from relax.models.qwen3_8.ops.ple_row_grad import configure as configure_ple_row_grad
 
@@ -1168,6 +1171,11 @@ def get_bridge_distributed_model(
             sends_pipeline_output.append(not post_process)
             _configure_bridge_model(provider, model_chunk, args, role, post_process, projection_chunks)
             freeze_model_params(model_chunk, args)
+            # Bind after freezing so MoK can check the actual routed weights before MFSDP wrapping.
+            if "routed-experts" in (getattr(args, "fp8_target_modules", None) or ()):
+                from relax.backends.megatron.fp8.mok_binding import configure_mok
+
+                configure_mok(model_chunk, args, post_process=post_process)
             ensure_sequence_classification_head_trainable(model_chunk, args, role, post_process)
             install_conditional_branch_sync(args, model_chunk)
         if projection_chunks:

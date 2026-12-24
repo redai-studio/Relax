@@ -1,13 +1,10 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Qwen3.8 expert FP8 and the independent attention projection recipe.
-
-The default --fp8 path uses aligned expert GEMMs and keeps attention in BF16.
-The opt-in tensorwise projection recipe keeps the global context in BF16.
-"""
+"""Qwen3.8 packed FP8 projections, global FP8 expert compute and MXFP8
+parameter storage."""
 
 from argparse import Namespace
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import torch
@@ -98,36 +95,39 @@ def _store_mxfp8_weights(module: torch.nn.Module) -> None:
         module.register_parameter(name, quantized)
 
 
-def configure_fp8(
-    model: torch.nn.Module,
+def install_fp8_packing(
     args: Namespace,
-    *,
-    post_process: bool | None = None,
-    projection_chunks: list | None = None,
-) -> dict[str, str]:
-    """Configure TE layers before DDP; optionally replace expert weight
-    storage."""
-    # Custom YAML fields bypass argparse. Reject ambiguous precision before the BF16 early return.
-    projections = getattr(args, "qwen38_fp8_projections", False)
-    mok = getattr(args, "qwen38_fp8_mok", False)
-    switches = ("qwen38_fp8_mok_direct", "qwen38_fp8_mok_fuse_fc1", "qwen38_fp8_mok_overlap_dx_dw")
-    for key in ("qwen38_fp8_projections", "qwen38_fp8_mok", *switches):
-        if not isinstance(getattr(args, key, False), bool):
-            raise ValueError(f"{key} must be a boolean")
-    if mok and not projections:
-        raise ValueError("qwen38_fp8_mok requires qwen38_fp8_projections")
-    if not mok and (
-        any(getattr(args, key, False) for key in switches)
-        or getattr(args, "qwen38_fp8_mok_transport", "bf16") != "bf16"
+    layers: Sequence[torch.nn.Module],
+    modules: dict[str, torch.nn.Module],
+    targets: dict[str, torch.nn.Module],
+) -> None:
+    """Validate Qwen3.8's GDN/QSA layout before installing the packed
+    operators."""
+    if (
+        not args.sequence_parallel
+        or args.tensor_model_parallel_size != 2
+        or args.context_parallel_size != 1
+        or args.micro_batch_size != 1
+        or args.hidden_size != 2560
     ):
-        raise ValueError("FP8 MoK transport and optimizations require qwen38_fp8_mok")
-    hook = "relax.models.qwen3_8.fp8.mok_hybrid.before_step"
-    if mok != (getattr(args, "custom_megatron_before_train_step_hook_path", None) == hook):
-        raise ValueError(f"Use {hook} as the training step hook exactly when qwen38_fp8_mok is enabled")
-    if projections:
-        from .fp8.precision import configure_projections
+        raise ValueError("Qwen3.8 packed FP8 projections require BF16, TP2 with sequence parallelism, CP1 and MBS 1")
+    if any(hasattr(layer.self_attention, "in_proj") != (layer.layer_number % 4 != 0) for layer in layers):
+        raise ValueError("Qwen3.8 packed FP8 requires QSA every fourth decoder layer")
+    if not targets:
+        return
 
-        return configure_projections(model, args, post_process=post_process, projection_chunks=projection_chunks)
+    from transformer_engine import pytorch as te
+
+    from .ops.projection_join import install
+
+    if not all(isinstance(layer, te.Linear) for layer in targets.values()):
+        raise TypeError("Qwen3.8 packed FP8 projections require TE Linear")
+    install(modules, targets)
+
+
+def configure_fp8(model: torch.nn.Module, args: Namespace) -> dict[str, str]:
+    """Configure TE layers before DDP and optionally replace expert weight
+    storage."""
     if not getattr(args, "fp8", None):
         return {}
     if not getattr(args, "bf16", False):

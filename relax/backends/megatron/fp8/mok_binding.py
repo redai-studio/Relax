@@ -46,6 +46,7 @@ def configure_mok(model: Module, args: Namespace, *, post_process: bool | None =
         raise ValueError("FP8 MoK requires BF16 MFSDP with native shared experts and UltraEP disabled")
 
     import torch
+    from megatron.core.transformer.mlp import MLP
     from megatron.core.transformer.moe.megakernel.mok.backend import MoKMegakernel
 
     language = getattr(model, "language_model", model)
@@ -63,14 +64,12 @@ def configure_mok(model: Module, args: Namespace, *, post_process: bool | None =
         (layer,) = getattr(block, "layers", (block,))
         layers.append(layer)
 
-    # Existing YAML recipes use qwen38_fp8_mok_* for these same kernel options.
-    prefix = "qwen38_fp8_mok" if getattr(args, "qwen38_fp8_mok", False) else "mok_fp8"
-    transport = getattr(args, f"{prefix}_transport", "bf16")
+    transport = getattr(args, "mok_fp8_transport", "bf16")
     if transport not in ("bf16", "dispatch", "combine", "both"):
         raise ValueError("Expected bf16, dispatch, combine, or both for MoK FP8 transport")
-    direct = getattr(args, f"{prefix}_direct", False)
-    fuse_fc1 = getattr(args, f"{prefix}_fuse_fc1", False)
-    overlap = getattr(args, f"{prefix}_overlap_dx_dw", False)
+    direct = getattr(args, "mok_fp8_direct", False)
+    fuse_fc1 = getattr(args, "mok_fp8_fuse_fc1", False)
+    overlap = getattr(args, "mok_fp8_overlap_dx_dw", False)
     if direct and transport not in ("dispatch", "both"):
         raise ValueError("Direct expert packing requires FP8 dispatch")
     if overlap and (
@@ -81,6 +80,10 @@ def configure_mok(model: Module, args: Namespace, *, post_process: bool | None =
     targets = []
     for index, layer in enumerate(layers):
         mlp = getattr(layer, "mlp", None)
+        # An absent MoK backend alone does not identify a dense layer.
+        is_moe = getattr(layer, "is_moe_layer", None)
+        if is_moe is False or (is_moe is None and isinstance(mlp, MLP)):
+            continue
         module = getattr(mlp, "megakernel_experts", None)
         if not (
             isinstance(module, MoKMegakernel)
@@ -91,6 +94,8 @@ def configure_mok(model: Module, args: Namespace, *, post_process: bool | None =
             and all(p.dtype == torch.bfloat16 for p in module.autograd_routed_parameters)
         ):
             raise ValueError(f"Expected BF16 MFSDP MoK with native shared experts at local layer {index}")
+        if any(not p.requires_grad for p in module.autograd_routed_parameters):
+            raise ValueError(f"FP8 MoK does not support frozen routed expert weights at local layer {index}")
         if module.hidden_size % 128 or module.intermediate_size % 128:
             raise ValueError("FP8 MoK requires hidden and expert widths divisible by 128")
         if module.swiglu_limit is not None or module.situ_beta is not None:
@@ -102,8 +107,8 @@ def configure_mok(model: Module, args: Namespace, *, post_process: bool | None =
         targets.append(module)
 
     # The MTP stack can reuse decoder layer numbers. Each layer needs its own cache.
-    if len(set(targets)) != len(layers):
-        raise ValueError("FP8 MoK requires one distinct routed module per decoder and MTP layer")
+    if len(set(targets)) != len(targets):
+        raise ValueError("FP8 MoK requires one distinct routed module per MoE layer")
     for module in targets:
         module._hybrid_dispatch = transport in ("dispatch", "both")
         module._hybrid_combine = transport in ("combine", "both")
@@ -116,4 +121,4 @@ def configure_mok(model: Module, args: Namespace, *, post_process: bool | None =
     logger.info(
         "MoK HYBRID transport=%s direct=%s fuse_forward_fc1=%s overlap_dx_dw=%s", transport, direct, fuse_fc1, overlap
     )
-    logger.info("FP8 HYBRID MoK on %d local layers including %d MTP", len(targets), len(predictions))
+    logger.info("FP8 HYBRID MoK on %d local MoE layers", len(targets))

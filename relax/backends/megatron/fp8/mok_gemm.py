@@ -38,7 +38,7 @@ def _project(
         expert = tl.sum((start >= limits).to(tl.int32), axis=0)
         rows = start + tl.arange(0, BLOCK)
         cols = job % (N // BLOCK) * BLOCK + tl.arange(0, BLOCK)
-        base = W + expert * (N * K)
+        base = W + expert.to(tl.int64) * (N * K)
         scale = tl.load(XS + expert) * tl.load(WS + expert)
         acc = tl.full((BLOCK, BLOCK), 0.0, tl.float32)
         # Row offsets can exceed INT_MAX at the maximum EP schedule capacity.
@@ -46,9 +46,9 @@ def _project(
             ks = i * BLOCK + tl.arange(0, BLOCK)
             x = tl.load(X + rows.to(tl.int64)[:, None] * K + ks[None, :])
             if TRANSPOSED:
-                w = tl.load(base + ks[:, None] * N + cols[None, :])
+                w = tl.load(base + ks.to(tl.int64)[:, None] * N + cols[None, :])
             else:
-                w = tl.load(base + cols[None, :] * K + ks[:, None])
+                w = tl.load(base + cols.to(tl.int64)[None, :] * K + ks[:, None])
             acc = tl.dot(x, w, acc, max_num_imprecise_acc=0)
         result = (acc * scale).to(tl.bfloat16)
         if SCATTER:
@@ -97,7 +97,9 @@ def _wgrad(
         acc = tl.dot(dy, x, acc, max_num_imprecise_acc=0)
     # Each CTA owns one complete tile. Preserve earlier microbatch contributions.
     base = tl.load(GradPointers + expert).to(tl.pointer_type(GRAD_DTYPE))
-    dest = tl.multiple_of(base, 16) + rows[:, None] * N + cols[None, :]
+    # Each gradient pointer already addresses one expert. Widen only oversized matrices to limit spills.
+    dst_rows = rows.to(tl.int64) if M * N > 2**31 else rows
+    dest = tl.multiple_of(base, 16) + dst_rows[:, None] * N + cols[None, :]
     tl.store(dest, tl.load(dest).to(tl.float32) + acc * scale)
 
 

@@ -38,12 +38,12 @@ def _fc1(
         rows = (start + tl.arange(0, M)).to(tl.int64)
         first = job % (F // N) * N
         cols = first + tl.arange(0, N)
-        base = W + expert * (2 * F * K)
+        base = W + expert.to(tl.int64) * (2 * F * K)
         scale = tl.load(XS + expert) * tl.load(WS + expert)
         # Read a matching slice from each half of [gate, up]. One dot
         # computes both projections, reusing X and the native weight layout.
         pair = tl.arange(0, 2 * N)
-        gather = first + pair % N + pair // N * F
+        gather = (first + pair % N + pair // N * F).to(tl.int64)
         acc = tl.full((M, 2 * N), 0.0, tl.float32)
         for i in range(K // BK):
             ks = i * BK + tl.arange(0, BK)
