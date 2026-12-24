@@ -109,7 +109,7 @@ def test_typed_notifications_preserve_generation_and_reject_stale_acks(generatio
     assert frames[-2:] == [b"TOKENIZER_CANCEL_V1", b"abc"]
     assert AbortNotification.from_zmq(frames) == msg
     assert AbortNotification.from_zmq(frames[:-1]).tokenizer_rid is None
-    assert AbortNotification.from_zmq(frames + [b"extra"]).tokenizer_rid is None
+    assert AbortNotification.from_zmq([*frames, b"extra"]).tokenizer_rid is None
     assert AbortNotification.from_zmq(frames[:4]).tokenizer_rid is None
     mgr = _item(7, "abc").kv_receiver.kv_mgr
     mgr.enable_deferred_decode_kv_release = True

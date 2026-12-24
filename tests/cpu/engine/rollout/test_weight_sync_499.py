@@ -594,7 +594,7 @@ async def test_eval_excludes_aborted_scored_and_unscored_samples(monkeypatch, gr
     rewards = [{"eval_score": 99}, None, {"eval_score": 1}, {"eval_score": 2}, None]
     dataset = SimpleNamespace(samples=[Sample(prompt="x") for _ in states])
     monkeypatch.setattr(sglang_rollout, "prepare_model_maybe_update_args", lambda *_args, **_kwargs: None)
-    monkeypatch.setitem(sglang_rollout.EVAL_PROMPT_DATASET, cfg.cache_key + (args.hf_checkpoint, False), dataset)
+    monkeypatch.setitem(sglang_rollout.EVAL_PROMPT_DATASET, (*cfg.cache_key, args.hf_checkpoint, False), dataset)
 
     async def generate(args, sample, sampling_params, evaluation=False):
         sample.status = states[sample.index]
@@ -637,7 +637,7 @@ def native_eval(monkeypatch):
         args.eval_datasets.append(cfg)
         monkeypatch.setitem(
             sglang_rollout.EVAL_PROMPT_DATASET,
-            cfg.cache_key + (args.hf_checkpoint, False),
+            (*cfg.cache_key, args.hf_checkpoint, False),
             SimpleNamespace(samples=[Sample(prompt=prompt) for prompt in prompts]),
         )
         return cfg
@@ -889,7 +889,7 @@ async def test_eval_discards_whole_aborted_reward_group(monkeypatch):
     monkeypatch.setattr(sglang_rollout, "prepare_model_maybe_update_args", lambda *_args, **_kwargs: None)
     monkeypatch.setitem(
         sglang_rollout.EVAL_PROMPT_DATASET,
-        cfg.cache_key + (args.hf_checkpoint, False),
+        (*cfg.cache_key, args.hf_checkpoint, False),
         SimpleNamespace(samples=[Sample(prompt="x")]),
     )
 
@@ -943,7 +943,7 @@ async def test_eval_keeps_original_complete_prompt_groups(monkeypatch, group_rm,
     monkeypatch.setattr(sglang_rollout, "prepare_model_maybe_update_args", lambda *_args, **_kwargs: None)
     monkeypatch.setitem(
         sglang_rollout.EVAL_PROMPT_DATASET,
-        cfg.cache_key + (args.hf_checkpoint, False),
+        (*cfg.cache_key, args.hf_checkpoint, False),
         SimpleNamespace(samples=[Sample(prompt="A"), Sample(prompt="B")]),
     )
 
