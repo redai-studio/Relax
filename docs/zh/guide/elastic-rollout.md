@@ -233,7 +233,7 @@ curl -X POST http://<rollout-host>/rollout/scale_out_cancel \
 ### 幂等性保证
 
 - **ray_native 模式**：`num_replicas` 是绝对目标值。如果当前引擎数（含正在创建中的）已达到或超过目标值，返回 `NOOP`，不执行任何操作
-- **external 模式**：系统自动过滤掉已在活跃列表或进行中请求中的引擎地址，仅接入新地址
+- **external 模式**会按主机和端口去重，保留首次出现的顺序，并跳过已接入或正在接入的地址。例如，`http://host:30003` 和 `host:030003` 只接入一次。
 
 ### 权重同步机制
 
@@ -395,6 +395,8 @@ curl http://<rollout-host>/rollout/scale_in/660e8400-e29b-41d4-a716-446655441111
 2. **初始引擎保护**：由 `--rollout-num-gpus` 和 `--rollout-num-gpus-per-engine` 启动参数定义的初始引擎不可被缩容。如果 `num_replicas` 小于初始引擎数，请求返回 HTTP 400
 3. **优雅退出**：缩容前先在 Router 中隔离流量（标记为不健康），等待在途请求完成后再释放资源
 4. **部分成功语义**：已成功移除的引擎不会回滚，仅报告失败部分
+
+在全异步模式下，如果 Router 已移除外部引擎，但 DCS 未确认注销，该地址会保留供重试，按数量伸缩时不再计入可用引擎。请通过 `engine_urls` 指定原地址重新发起缩容，确认成功后再接入。
 
 ::: warning
 缩容操作会先检查权重同步状态。如果当前正在进行权重更新（`update_weights_fully_async`），缩容会等待同步完成后再执行，以避免 NCCL 通信组状态不一致。

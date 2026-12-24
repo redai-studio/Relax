@@ -240,17 +240,17 @@ class TestCreateScaleOutRequestExternal:
         assert result["status"] == "NOOP"
 
     def test_idempotency_partial_filter(self, patch_ray_get):
-        """Some URLs already known, only new ones proceed."""
+        """Keep only the first occurrence of each new address, in request order."""
         g = make_engine_group(engines=[make_mock_engine(url="http://a:1")])
         srv = make_rollout_server(engine_groups=[g])
         manager = create_test_manager(servers={"default": srv})
 
         result = manager.create_scale_out_request(
-            engine_urls=["http://a:1", "http://b:2"],
+            engine_urls=["http://a:01", "http://c:03", "b:2", "c:3", "b:2"],
         )
         assert result["status"] == "PENDING"
         req = manager._scale_out_requests[result["request_id"]]
-        assert req.engine_urls == ["b:2"]
+        assert req.engine_urls == ["c:3", "b:2"]
 
     def test_in_flight_urls_blocked(self, patch_ray_get):
         """A non-terminal in-flight request blocks new external creates."""
@@ -269,13 +269,19 @@ class TestCreateScaleOutRequestExternal:
         )
         assert result["status"] == "CONFLICT"
 
-    def test_scheme_normalization(self, patch_ray_get):
-        """http:// and bare host:port are treated identically."""
-        g = make_engine_group(engines=[make_mock_engine(url="http://x:1")])
+    @pytest.mark.parametrize(
+        "existing, requested",
+        [
+            ("http://x:1", "x:1"),
+            ("http://[2001:db8::1]:30003", "[2001:0db8:0:0:0:0:0:1]:030003"),
+        ],
+    )
+    def test_equivalent_addresses_are_already_active(self, patch_ray_get, existing, requested):
+        g = make_engine_group(engines=[make_mock_engine(url=existing)])
         srv = make_rollout_server(engine_groups=[g])
         manager = create_test_manager(servers={"default": srv})
 
-        result = manager.create_scale_out_request(engine_urls=["x:1"])
+        result = manager.create_scale_out_request(engine_urls=[requested])
         assert result["status"] == "NOOP"
 
 

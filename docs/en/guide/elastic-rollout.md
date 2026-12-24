@@ -234,7 +234,7 @@ curl -X POST http://<rollout-host>/rollout/scale_out_cancel \
 ### Idempotency Guarantees
 
 - **ray_native mode**: `num_replicas` is an absolute target. If the current engine count (including in-flight creations) already meets or exceeds the target, the response returns `NOOP` with no action taken
-- **external mode**: The system automatically filters out engine URLs that are already active or being processed by in-flight requests — only new addresses are connected
+- **External mode** deduplicates endpoints by host and port in first-seen order and skips active or in-flight addresses. For example, `http://host:30003` and `host:030003` connect only once.
 
 ### Weight Synchronization
 
@@ -417,6 +417,8 @@ Scale-in follows these principles:
 2. **Initial engine protection**: Engines defined by `--rollout-num-gpus` and `--rollout-num-gpus-per-engine` startup parameters cannot be scaled in. If `num_replicas` is less than the initial engine count, the request returns HTTP 400
 3. **Graceful drain**: Before removal, traffic to target engines is isolated in the Router (marked unhealthy), allowing in-flight requests to complete
 4. **Partial success semantics**: Successfully removed engines are not rolled back — only failures are reported
+
+In fully async mode, if the Router has removed an external engine and DCS has yet to confirm deregistration, the address stays reserved for retry. Replica counts exclude that engine. Retry scale-in with the original address in `engine_urls` and wait for success before reconnecting.
 
 ::: warning
 Scale-in checks the weight synchronization state first. If `update_weights_fully_async` is currently in progress, scale-in waits for it to complete before proceeding, to prevent NCCL communication group inconsistency.
