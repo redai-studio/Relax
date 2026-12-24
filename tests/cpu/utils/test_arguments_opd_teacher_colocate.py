@@ -275,6 +275,66 @@ def test_opd_sampled_token_loss_is_accepted(arguments_module):
     arguments_module.relax_validate_args(args)
 
 
+def _opd_advantage_args(selection: str, kl_type: str, *, eopd: bool) -> SimpleNamespace:
+    args = _opd_args()
+    args.opd_token_selection = selection
+    args.opd_log_prob_top_k = 2
+    args.opd_kl_type = kl_type
+    args.opd_loss_coef = 1.0 if eopd else 0.0
+    args.opd_fkl_entropy_gate = eopd
+    return args
+
+
+@pytest.mark.parametrize(
+    ("selection", "kl_type", "eopd"),
+    [("teacher_topk", "forward_kl", True), ("union", "jsd", True), ("student_sampled", "jsd", False)],
+)
+def test_opd_rejects_distribution_kl_for_sampled_advantages(arguments_module, selection, kl_type, eopd):
+    args = _opd_advantage_args(selection, kl_type, eopd=eopd)
+
+    with pytest.raises(ValueError, match="opd-kl-type"):
+        arguments_module.relax_validate_args(args)
+
+
+@pytest.mark.parametrize(
+    ("selection", "kl_type", "eopd"),
+    [
+        ("teacher_topk", "reverse_kl", True),
+        ("union", "low_var_kl", True),
+        ("teacher_topk", "forward_kl", False),
+        ("union", "jsd", False),
+    ],
+)
+def test_opd_accepts_kl_for_effective_advantage_path(arguments_module, selection, kl_type, eopd):
+    args = _opd_advantage_args(selection, kl_type, eopd=eopd)
+
+    arguments_module.relax_validate_args(args)
+
+
+def test_eopd_rejects_jsd_override_before_updating_advantages(arguments_module, tmp_path):
+    import torch
+
+    from relax.utils.opd.opd_utils import apply_opd_to_advantages
+
+    args = _opd_advantage_args("teacher_topk", "reverse_kl", eopd=True)
+    args.opd_jsd_alpha = 0.5
+    args.opd_norm_mode = "norm"
+    args.opd_log_prob_min_clamp = None
+    config = tmp_path / "override.yaml"
+    config.write_text("opd_kl_type: jsd\n")
+    args.custom_config_path = str(config)
+    data = {
+        "rollout_log_probs": [torch.tensor([-1.0, -2.0])],
+        "teacher_log_probs": [torch.tensor([-2.0, -1.0])],
+    }
+    advantages = [torch.zeros(2)]
+
+    with pytest.raises(ValueError, match="opd-kl-type"):
+        arguments_module.relax_validate_args(args)
+        apply_opd_to_advantages(args, data, advantages)
+    assert torch.equal(advantages[0], torch.zeros(2))
+
+
 def test_managed_opd_teacher_colocate_preserves_rollout_resource_split(arguments_module):
     args = _opd_args()
     args.colocate = True

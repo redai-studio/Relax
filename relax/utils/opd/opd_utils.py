@@ -762,7 +762,8 @@ def add_opd_arguments(parser: Any) -> Any:
             "top-k distribution (--opd-loss-coef). The forward-KL applies only at "
             "positions where the teacher top-k (renormalized) entropy >= "
             "--opd-fkl-entropy-threshold. Requires --opd-token-selection "
-            "teacher_topk/union and --opd-log-prob-top-k > 0."
+            "teacher_topk/union, --opd-log-prob-top-k > 0, and --opd-kl-type "
+            "reverse_kl or low_var_kl for the sampled-token advantages."
         ),
     )
     parser.add_argument(
@@ -872,6 +873,12 @@ def add_opd_arguments(parser: Any) -> Any:
     return parser
 
 
+def _validate_sampled_kl_type(kl_type: str, *, eopd: bool) -> None:
+    if kl_type not in ("reverse_kl", "low_var_kl"):
+        context = "EOPD sampled-token advantages" if eopd else "student_sampled tokens"
+        raise ValueError(f"--opd-kl-type={kl_type} is not valid for {context}. Choose reverse_kl or low_var_kl.")
+
+
 def validate_opd_args(args: Namespace, *, is_offline: bool, log: Any = logger) -> None:
     shared = args.opd_teacher_delta_dir
     if shared and (is_offline or not is_managed_opd_teacher_colocate(args) or not args.opd_teacher_routes):
@@ -910,18 +917,13 @@ def validate_opd_args(args: Namespace, *, is_offline: bool, log: Any = logger) -
         if args.opd_log_prob_top_k <= 0:
             raise ValueError(f"--opd-token-selection={token_selection} requires --opd-log-prob-top-k > 0 ")
 
-    kl_type = args.opd_kl_type
-    if token_selection == "student_sampled" and kl_type not in ("reverse_kl", "low_var_kl"):
-        raise ValueError(
-            f"--opd-kl-type={kl_type} is not valid for student_sampled tokens. "
-            "Student sampled token KL estimator should be a reverse-kl approximation "
-            "(choose reverse_kl or low_var_kl)."
-        )
+    is_eopd = bool(args.opd_fkl_entropy_gate)
+    if token_selection == "student_sampled" or is_eopd:
+        _validate_sampled_kl_type(args.opd_kl_type, eopd=is_eopd)
 
     opd_kl_coef = float(args.opd_kl_coef or 0.0)
     opd_loss_coef = float(args.opd_loss_coef or 0.0)
 
-    is_eopd = bool(args.opd_fkl_entropy_gate)
     is_adv_mode = opd_kl_coef != 0.0 and opd_loss_coef == 0.0
     is_loss_mode = opd_kl_coef == 0.0 and opd_loss_coef != 0.0
     if is_eopd:
@@ -1430,6 +1432,8 @@ def apply_opd_to_advantages(
     if bool(args.opd_fkl_entropy_gate):
         # EOPD: advantages always use the sampled-token reverse-KL signal; the
         # top-k tensors feed the entropy-gated forward-KL loss path instead.
+        # A custom YAML override can change the estimator after argument validation.
+        _validate_sampled_kl_type(kl_type, eopd=True)
         is_topk = False
     if is_topk:
         student_topk_lp_list = rollout_data.get("opd_topk_student_log_probs")
