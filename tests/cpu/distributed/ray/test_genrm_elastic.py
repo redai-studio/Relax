@@ -584,8 +584,10 @@ def test_parallel_expansion_exposes_first_ready_replica_only_for_partial_success
     pool = GenRMElasticPool(1, {0: BASELINE}, keep_partial=keep_partial)
     _, op = pool.reserve("out", 3, 10)
     blocked, second, release = Event(), Event(), Event()
+    slots = {}
 
     def allocate(replica, deadline):
+        slots[replica.rank] = replica.startup_slot
         if replica.rank == 1:
             blocked.set()
             assert release.wait(5)
@@ -599,6 +601,7 @@ def test_parallel_expansion_exposes_first_ready_replica_only_for_partial_success
         work = executor.submit(pool.execute, op, allocate)
         try:
             assert second.wait(2), "replica 2 should start before replica 1 finishes"
+            assert set(slots.values()) == {0, 1}
             if keep_partial:
                 with pool._condition:
                     assert pool._condition.wait_for(lambda: pool.describe()["current_replicas"] == 2, timeout=2)
@@ -691,13 +694,14 @@ def test_scale_out_bounds_placement_and_startup_separately(monkeypatch, placemen
         engine.retire_elastic.assert_called_once()
 
 
-def test_parallel_genrm_replicas_probe_disjoint_ports_on_one_node():
+@pytest.mark.parametrize(("devices", "width"), [(8, 4), (16, 1)])
+def test_parallel_genrm_replicas_probe_disjoint_ports_on_one_node(devices, width):
     from relax.distributed.ray import genrm as genrm_module
 
     args = SimpleNamespace(
-        num_gpus_per_node=8,
-        genrm_num_gpus=4,
-        genrm_num_gpus_per_engine=4,
+        num_gpus_per_node=devices,
+        genrm_num_gpus=width,
+        genrm_num_gpus_per_engine=width,
         genrm_engine_config={"dp_size": 1},
         sglang_dp_size=1,
     )
@@ -711,15 +715,99 @@ def test_parallel_genrm_replicas_probe_disjoint_ports_on_one_node():
 
     engine = SimpleNamespace(_get_current_node_ip_and_free_port=SimpleNamespace(remote=probe))
 
-    def allocate(first_gpu):
+    def allocate(slot):
+        first_gpu = slot * width
         windows.clear()
         pool = object.__new__(genrm_module._GenRMEnginePool)
         pool.args, pool.port_window_index = args, 0
         pool._elastic_replica = pool._ports_split = True
-        pool.pg = (object(), list(range(4)), list(range(first_gpu, first_gpu + 4)))
+        pool._startup_slot = slot
+        pool.pg = (object(), list(range(width)), list(range(first_gpu, first_gpu + width)))
         pool._wait_for_startup = lambda ref, timeout: ref
         pool._allocate_engine_addr_and_ports(new_engines=[(0, engine)])
         return min(start for start, _ in windows), max(stop for _, stop in windows)
 
-    low, high = allocate(0), allocate(4)
+    low, high = allocate(0), allocate(1)
     assert 16500 <= low[0] < low[1] < high[0] < high[1] < 17000
+
+
+@pytest.mark.parametrize("keep_partial", [False, True])
+def test_unplaced_ranks_timeout_after_both_startup_slots_run_late(monkeypatch, keep_partial):
+    from threading import Barrier
+
+    pool = GenRMElasticPool(1, {0: BASELINE}, keep_partial=keep_partial)
+    _, op = pool.reserve("out", 4, 20)
+    clock = pool._active.started_at
+    monkeypatch.setattr("relax.distributed.ray.genrm_elastic.time", SimpleNamespace(monotonic=lambda: clock))
+    placed = Barrier(2)
+    backends = {}
+
+    def load(replica, deadline):
+        nonlocal clock
+        start(replica, deadline)
+        backends[replica.rank] = replica.pool
+        placed.wait(timeout=3)
+        clock = deadline + 1
+
+    pool.execute(op, load)
+    result = pool.status("out", op)
+    assert set(backends) == {1, 2}
+    assert result["status"] == ("PARTIAL" if keep_partial else "FAILED")
+    assert result["failed_engines"] == ["engine_3"]
+    assert result["failure_categories"] == ["PROVISION_TIMEOUT"]
+    assert pool.describe()["current_replicas"] == (3 if keep_partial else 1)
+    assert all(b.retire_elastic.call_count == int(not keep_partial) for b in backends.values())
+
+
+def test_partial_failure_preserves_early_replica_until_last_lease_drains():
+    pool = GenRMElasticPool(1, {0: BASELINE}, keep_partial=True)
+    _, op = pool.reserve("out", 3, 10)
+
+    def load(replica, deadline):
+        if replica.rank == 1:
+            start(replica, deadline)
+            replica.pool.recover_elastic.return_value = True
+            return
+        with pool._condition:
+            if not pool._condition.wait_for(lambda: 1 in pool._extra, timeout=3):
+                raise TimeoutError
+        admit_extra(pool, "held")
+        admit_extra(pool, "lost")
+        pool.finish("lost", uncertain=True)
+        raise RuntimeError("sibling failed")
+
+    pool.execute(op, load)
+    assert pool.status("out", op)["failed_engines"] == ["engine_2"]
+    assert pool.describe()["draining_replicas"] == 1
+    pool.finish("held")
+    pool.retry_cleanup()
+    assert pool.describe()["current_replicas"] == 2
+    assert pool._extra[1].endpoint == EXTRA
+
+
+def test_partial_publication_does_not_wait_for_failed_sibling_cleanup():
+    pool = GenRMElasticPool(1, {0: BASELINE}, keep_partial=True)
+    _, op = pool.reserve("out", 3, 10)
+    cleaning, release = Event(), Event()
+
+    def retire(*args, **kwargs):
+        cleaning.set()
+        release.wait(6)
+
+    def load(replica, deadline):
+        start(replica, deadline)
+        if replica.rank == 1:
+            replica.pool.retire_elastic.side_effect = retire
+            raise RuntimeError("load failed")
+        assert cleaning.wait(3)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        work = executor.submit(pool.execute, op, load)
+        try:
+            with pool._condition:
+                assert pool._condition.wait_for(lambda: 2 in pool._extra, timeout=3)
+            assert cleaning.is_set() and not work.done()
+        finally:
+            release.set()
+        work.result(timeout=3)
+    assert pool.status("out", op)["status"] == "PARTIAL"

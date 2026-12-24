@@ -11,6 +11,7 @@ import httpx
 import ray
 
 from relax.core.node_group_affinity import genrm_elastic_enabled
+from relax.utils.genrm_client import genrm_manager_names
 from relax.utils.http_utils import router_worker_base_urls
 from relax.utils.logging_utils import get_logger
 
@@ -32,7 +33,7 @@ class ReplicaMetrics:
 
     def __init__(self, args: Any, manager: Any = None) -> None:
         self.args = args
-        self.manager = manager
+        self.managers = [manager] if manager is not None else []
         self.counts: dict[str, list[int]] = defaultdict(list)
         self.targets: list[int] = []
         self.slots: dict[str, dict[tuple[str, int | None], int]] = defaultdict(dict)
@@ -49,11 +50,12 @@ class ReplicaMetrics:
             response.raise_for_status()
             urls = router_worker_base_urls(w["url"] for w in response.json()["workers"] if w.get("is_healthy", True))
             return [{"url": url} for url in sorted(urls)]
-        if self.manager is None:
-            self.manager = await asyncio.to_thread(ray.get_actor, "relax_genrm_manager")
-        snapshot = await self.manager.describe_genrm.remote()
-        self.targets.append(snapshot.get("target_replicas", snapshot["current_replicas"]))
-        return sorted(snapshot["engines"], key=lambda engine: engine["rank"])
+        if not self.managers:
+            names = genrm_manager_names(self.args).values()
+            self.managers = await asyncio.gather(*(asyncio.to_thread(ray.get_actor, name) for name in names))
+        snapshots = await asyncio.gather(*(m.describe_genrm.remote() for m in self.managers))
+        self.targets.append(sum(s.get("target_replicas", s["current_replicas"]) for s in snapshots))
+        return [engine for s in snapshots for engine in sorted(s["engines"], key=lambda e: e["rank"])]
 
     async def _scrape(self, client: httpx.AsyncClient, role: str, engine: dict) -> None:
         url = engine["url"]

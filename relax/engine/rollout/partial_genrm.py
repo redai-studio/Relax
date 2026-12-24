@@ -21,6 +21,7 @@ from relax.utils.genrm_client import (
     GENRM_KEEPALIVE_EXPIRY,
     GenRMInterrupted,
     GenRMLease,
+    genrm_manager_names,
     genrm_request_lease,
     trace_genrm_request,
 )
@@ -158,9 +159,7 @@ class PartialGenRM:
 
     def _get_manager(self, key: str) -> Any:
         if key not in self.managers:
-            instances = getattr(self.args, "_genrm_instances_resolved", None) or {"__default__": {}}
-            name = "relax_genrm_manager" if list(instances) == ["__default__"] else f"relax_genrm_manager_{key}"
-            self.managers[key] = ray.get_actor(name)
+            self.managers[key] = ray.get_actor(genrm_manager_names(self.args)[key])
         return self.managers[key]
 
     async def _send(self, url: str, request_id: str, payload: dict, lease: GenRMLease | None = None) -> dict:
