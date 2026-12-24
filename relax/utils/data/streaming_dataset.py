@@ -32,7 +32,7 @@ import time
 from bisect import bisect_right
 from collections import OrderedDict
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from typing import Any, BinaryIO, Callable, Iterable, Iterator, Optional
+from typing import Any, BinaryIO, Callable, Iterable, Iterator
 from weakref import ref
 
 import numpy as np
@@ -113,10 +113,10 @@ class StreamingReader:
         if not os.path.exists(self.path):
             raise FileNotFoundError(f"Dataset path '{self.path}' does not exist.")
 
-        self._line_offsets: Optional[list[int]] = None
-        self._total_lines: Optional[int] = None
+        self._line_offsets: list[int] | None = None
+        self._total_lines: int | None = None
         self._is_parquet = self.path.endswith(".parquet")
-        self._parquet_data: Optional[list] = None  # For parquet, we cache in memory
+        self._parquet_data: list | None = None  # For parquet, we cache in memory
         self._parquet_row_start = 0
         self._parquet_group_ends: Optional[list[int]] = None
 
@@ -325,7 +325,7 @@ class CompositeStreamingReader:
     """Compose multiple single-file StreamingReader instances into one logical
     reader with optional slicing over the concatenated sample stream."""
 
-    def __init__(self, paths: list[str], row_slice: Optional[slice] = None, **reader_kwargs: Any):
+    def __init__(self, paths: list[str], row_slice: slice | None = None, **reader_kwargs: Any):
         if not paths:
             raise ValueError("paths must not be empty")
 
@@ -393,7 +393,7 @@ class CompositeStreamingReader:
             reader_idx, local_idx = self._locate_reader(global_idx)
             groups.setdefault(reader_idx, []).append((original_pos, idx, local_idx))
 
-        results: list[Optional[tuple[int, dict]]] = [None] * len(indices)
+        results: list[tuple[int, dict] | None] = [None] * len(indices)
         for reader_idx, entries in groups.items():
             local_indices = [local_idx for _, _, local_idx in entries]
             fetched = list(self.readers[reader_idx].iter_batch(local_indices))
@@ -422,7 +422,7 @@ class SampleBuffer:
         self._hits = 0
         self._misses = 0
 
-    def get(self, idx: int) -> Optional[Sample]:
+    def get(self, idx: int) -> Sample | None:
         """Get a cached sample.
 
         Args:
@@ -505,7 +505,7 @@ class IndexManager:
         if len(self.index_pool) != total_size:
             raise ValueError(f"index_pool length {len(self.index_pool)} does not match total_size {total_size}")
         self.current_epoch = -1
-        self.indices: Optional[list[int]] = None
+        self.indices: list[int] | None = None
         self.position = 0
 
     def shuffle(self, epoch_id: int) -> None:
@@ -659,7 +659,7 @@ class PrefetchBuffer:
         self._work_size = max(1, self._chunk_size // max(1, num_workers)) if process_batch_fn else 1
 
         # Thread-safe cache: idx -> Optional[Sample]
-        self._cache: dict[int, Optional[Sample]] = {}
+        self._cache: dict[int, Sample | None] = {}
         self._fallback_fetched_indices: set[int] = set()
         self._lock = threading.Lock()
         self._cache_updated = threading.Condition(self._lock)
@@ -679,7 +679,7 @@ class PrefetchBuffer:
 
         # Thread lifecycle
         self._stop = threading.Event()
-        self._thread: Optional[threading.Thread] = None
+        self._thread: threading.Thread | None = None
         self._finished = True
 
         logger.info(
@@ -722,7 +722,7 @@ class PrefetchBuffer:
         self._thread.start()
         logger.debug(f"PrefetchBuffer: started prefetching {len(indices)} samples")
 
-    def get(self, idx: int) -> Optional[Sample]:
+    def get(self, idx: int) -> Sample | None:
         """Return the sample for *idx*.
 
         Pops from the prefetch cache on hit.  On miss, performs a blocking
@@ -745,7 +745,7 @@ class PrefetchBuffer:
             logger.exception(f"Prefetch fallback failed for index {idx}")
             return None
 
-    def get_cached(self, idx: int, *, record_miss: bool = True) -> tuple[bool, Optional[Sample]]:
+    def get_cached(self, idx: int, *, record_miss: bool = True) -> tuple[bool, Sample | None]:
         """Pop a prefetched sample without synchronous fallback.
 
         Returns ``(available, sample)`` so callers can distinguish a missing
@@ -826,7 +826,7 @@ class PrefetchBuffer:
         pool: ThreadPoolExecutor | None = None
         retry_pool: ThreadPoolExecutor | None = None
 
-        def process(indices: tuple[int, ...]) -> list[Optional[Sample]]:
+        def process(indices: tuple[int, ...]) -> list[Sample | None]:
             with self._lock:
                 if stop_event is not self._stop or stop_event.is_set():
                     return [None] * len(indices)
@@ -835,7 +835,7 @@ class PrefetchBuffer:
                 return self._process_batch_fn(list(indices))
             return [self._process_fn(indices[0])]
 
-        def publish(idx: int, sample: Optional[Sample]) -> None:
+        def publish(idx: int, sample: Sample | None) -> None:
             # Called under the generation lock, including for skipped samples.
             if idx in self._fallback_fetched_indices:
                 self._fallback_fetched_indices.discard(idx)
@@ -1002,17 +1002,17 @@ class StreamingDataset(BaseDataset):
         path: str,
         tokenizer: Any,
         processor: Any,
-        max_length: Optional[int],
+        max_length: int | None,
         *,
         prompt_key: str = "text",
-        multimodal_keys: Optional[dict] = None,
-        label_key: Optional[str] = None,
-        tool_key: Optional[str] = None,
+        multimodal_keys: dict | None = None,
+        label_key: str | None = None,
+        tool_key: str | None = None,
         metadata_key: str = "metadata",
-        system_prompt: Optional[str] = None,
+        system_prompt: str | None = None,
         seed: int = 42,
         apply_chat_template: bool = False,
-        apply_chat_template_kwargs: Optional[dict] = None,
+        apply_chat_template_kwargs: dict | None = None,
         use_audio_in_video: bool = False,
         buffer_size: int = 10000,
         prefetch_chunk_size: int = 32,
@@ -1020,8 +1020,8 @@ class StreamingDataset(BaseDataset):
         prefetch_num_workers: int = 1,
         multimodal_config: MultimodalConfig = None,
         custom_prompt_func=None,
-        teacher_prompt_key: Optional[str] = None,
-        teacher_multimodal_keys: Optional[dict] = None,
+        teacher_prompt_key: str | None = None,
+        teacher_multimodal_keys: dict | None = None,
         record_source: bool = False,
         source_split: str = "train",
     ):
@@ -1089,7 +1089,7 @@ class StreamingDataset(BaseDataset):
 
         # Prefetch buffer for overlapping multimodal I/O with compute.
         # Only enabled when multimodal_keys are set and prefetch_max_cached > 0.
-        self._prefetch_buffer: Optional[PrefetchBuffer] = None
+        self._prefetch_buffer: PrefetchBuffer | None = None
         if multimodal_keys and prefetch_max_cached > 0:
             self._prefetch_buffer = PrefetchBuffer(
                 process_fn=lambda idx: self._prepare_sample(self.reader[idx]),
@@ -1132,14 +1132,14 @@ class StreamingDataset(BaseDataset):
                 f"position={self.index_manager.position}, remaining={len(remaining)}"
             )
 
-    def _record_consumed(self, sample: Optional[Sample]) -> Optional[Sample]:
+    def _record_consumed(self, sample: Sample | None) -> Sample | None:
         self._total_processed += 1
         if sample is _FILTERED_BY_LENGTH:
             self._filter_count += 1
             return None
         return sample
 
-    def _prepare_sample(self, data: dict) -> Optional[Sample]:
+    def _prepare_sample(self, data: dict) -> Sample | None:
         try:
             sample = self._process_data(data)
 
@@ -1253,7 +1253,7 @@ class StreamingDataset(BaseDataset):
 
         return samples, crossed_epoch
 
-    def __getitem__(self, idx: int) -> Optional[Sample]:
+    def __getitem__(self, idx: int) -> Sample | None:
         """Get a single sample by index.
 
         Args:
