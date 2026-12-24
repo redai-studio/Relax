@@ -28,7 +28,7 @@
 
 import os
 from contextlib import nullcontext
-from typing import Any, ContextManager, Iterator, List, Optional, Protocol, Tuple
+from typing import Any, ContextManager, Iterator, List, Protocol, Tuple
 
 import torch
 
@@ -142,7 +142,7 @@ class _SelectiveOffloadStrategy:
     """Selective, application-level CPU offload of the live Megatron train
     state."""
 
-    def __init__(self, model: Optional[List], optimizer, args) -> None:
+    def __init__(self, model: List | None, optimizer, args) -> None:
         self.model = model
         self.optimizer = optimizer
         self._actor_weights_pending_release = False
@@ -639,7 +639,7 @@ class MegatronTrainStateOffloader:
     is a no-op.
     """
 
-    def __init__(self, model: Optional[List], optimizer, args) -> None:
+    def __init__(self, model: List | None, optimizer, args) -> None:
         self.enabled: bool = bool(args.offload_train)
         self.uses_tms: bool = False
 
