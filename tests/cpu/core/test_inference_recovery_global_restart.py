@@ -10,9 +10,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 
 from relax.core import controller as controller_module
-
-
-Controller = controller_module.Controller
+from relax.core.controller import Controller
 
 
 def _controller_shell():
