@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from argparse import Namespace
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 from relax.utils.logging_utils import get_logger
@@ -50,6 +51,14 @@ def configure_mok(model: Module, args: Namespace, *, post_process: bool | None =
     from megatron.core.transformer.moe.megakernel.mok.backend import MoKMegakernel
 
     language = getattr(model, "language_model", model)
+    # Check the global layout. A pipeline stage may legitimately own no routed layers.
+    config = getattr(language, "config", None)
+    frequency = getattr(config, "moe_layer_freq", 1)
+    if (getattr(config, "num_moe_experts", None) or 0) <= 0 or (
+        isinstance(frequency, Sequence) and not any(frequency)
+    ):
+        raise ValueError("--fp8-target-modules routed-experts requires at least one MoE layer in the model")
+
     decoder_layers = getattr(getattr(language, "decoder", None), "layers", None)
     if decoder_layers is None:
         raise ValueError("FP8 routed experts require a Bridge language model with decoder.layers")
