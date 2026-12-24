@@ -1,0 +1,146 @@
+#!/bin/bash
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+#
+# GLM-5.4 BF16 multimodal SFT with a frozen vision tower and projection.
+# The 64-GPU layout targets the reduced, two-pass model. Run on an existing
+# Ray cluster with the GLM-5 Hybrid Megatron Bridge, TileLang and DeepEP.
+# MODEL_DIR=... DATA_DIR=... SAVE_DIR=... RAY_JOBS_ADDRESS=... NUM_ROLLOUT=3 SAVE_INTERVAL=3 \
+#   bash scripts/training/sft/run-glm5.4-bf16-64xgpu.sh
+# Keep EXP_NAME and SAVE_DIR to resume a native checkpoint.
+
+set -eo pipefail
+export RAY_NO_WAIT="${RAY_NO_WAIT-}"
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+: "${MODEL_DIR:?Set MODEL_DIR to the HF checkpoint directory or its parent when using MODEL_NAME}"
+: "${DATA_DIR:?Set DATA_DIR to the dataset root containing messages, tools and images}"
+: "${SAVE_DIR:?Set SAVE_DIR to a persistent checkpoint root}"
+: "${RAY_JOBS_ADDRESS:?Set RAY_JOBS_ADDRESS to the Ray Jobs HTTP URL}"
+HF_CHECKPOINT="${MODEL_DIR}${MODEL_NAME:+/${MODEL_NAME}}"
+TRAIN_FILE="${TRAIN_FILE:-train.jsonl}"
+EXP_NAME="${EXP_NAME:-glm5.4-bf16-sft}"
+
+if [[ ! -f "${DATA_DIR}/${TRAIN_FILE}" ]]; then
+    echo "Missing training data: ${DATA_DIR}/${TRAIN_FILE}" >&2
+    exit 1
+fi
+if [[ -z "${RELAX_ENTRYPOINT_MODE:-}" ]]; then
+    export RELAX_SKIP_CLUSTER_CLEANUP="${RELAX_SKIP_CLUSTER_CLEANUP:-1}"
+    export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
+    export MKL_NUM_THREADS="${MKL_NUM_THREADS:-8}"
+    export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-8}"
+    exec bash "${SCRIPT_DIR}/../../entrypoint/ray-job.sh" "${BASH_SOURCE[0]}" "$@"
+fi
+
+source "${SCRIPT_DIR}/../../models/glm5.4-754B-A40B.sh"
+
+TRAIN_ENV_VARS='{"PYTORCH_CUDA_ALLOC_CONF":"expandable_segments:True","TORCHINDUCTOR_COMPILE_THREADS":"1"}'
+
+CKPT_ARGS=(
+    --hf-checkpoint "${HF_CHECKPOINT}"
+    --megatron-to-hf-mode bridge
+    --ckpt-format torch_dist
+    --load "${SAVE_DIR}/${EXP_NAME}/native"
+    --save "${SAVE_DIR}/${EXP_NAME}/native"
+    --save-interval "${SAVE_INTERVAL:-100}"
+    --max-actor-ckpt-to-keep 2
+    --save-hf "${SAVE_DIR}/${EXP_NAME}/hf"
+    --save-hf-dtype bf16
+)
+
+SFT_ARGS=(
+    --loss-type sft
+    --num-rollout "${NUM_ROLLOUT:-100}"
+    --freeze-vision-model
+    --freeze-vision-projection
+    --vision-dp-when-tp
+    --prompt-data "${DATA_DIR}/${TRAIN_FILE}"
+    --input-key messages
+    --tool-key tools
+    --apply-chat-template-kwargs '{"reasoning_effort":"high"}'
+    --multimodal-keys '{"image":"images"}'
+    --image-max-token-num 1024
+    --sft-oversize-strategy skip
+    --rollout-batch-size 128
+    --global-batch-size 128
+    --seq-length 32768
+    --use-dynamic-batch-size
+    --max-tokens-per-gpu 32768
+    --qkv-format thd
+    --data-pad-size-multiplier 128
+    --balance-data
+    --sft-max-in-flight-steps 2
+    --sft-prefetch-num-workers 16
+    --sft-prefetch-buffer-size 256
+    --sft-tq-timeout-minutes 120
+    --sft-chunked-logits
+    --sft-logits-chunk-size 1024
+    --calculate-per-token-loss
+    --seed 42
+)
+
+PERF_ARGS=(
+    --train-env-vars "${TRAIN_ENV_VARS}"
+    --distributed-timeout-minutes 120
+    --bf16
+    --tensor-model-parallel-size 4
+    --sequence-parallel
+    # Both backward passes through the recurrent layers must add to main_grad.
+    --disable-parameter-transpose-cache
+    --pipeline-model-parallel-size 1
+    --context-parallel-size 1
+    --cp-comm-type allgather
+    --expert-model-parallel-size 32
+    --expert-tensor-parallel-size 1
+    --moe-router-fusion
+    --moe-token-dispatcher-type flex
+    --moe-flex-dispatcher-backend deepep
+    --moe-flex-dispatcher-num-sms 24
+    --moe-shared-expert-overlap
+    --recompute-granularity full
+    --recompute-method uniform
+    --recompute-num-layers 2
+    --disable-weights-backuper
+    --no-offload-train
+    --attention-backend flash
+    --attention-softmax-in-fp32
+    --attention-dropout 0
+    --hidden-dropout 0
+    --manual-gc
+    --manual-gc-interval 10
+)
+
+OPTIMIZER_ARGS=(
+    --optimizer adam
+    --lr 1e-5
+    --min-lr 0
+    --lr-decay-style constant
+    --lr-warmup-iters 0
+    --weight-decay 0.01
+    --adam-beta1 0.9
+    --adam-beta2 0.999
+    --adam-eps 1e-8
+    --clip-grad 1.0
+    --chunked-optimizer-state-offload
+    --optimizer-state-offload-fraction 0.66
+    --optimizer-state-offload-chunk-size-mb 192
+    --use-precision-aware-optimizer
+    --main-grads-dtype fp32
+    --accumulate-allreduce-grads-in-fp32
+)
+
+ray job submit ${RAY_NO_WAIT:+--no-wait} \
+    --address="${RAY_JOBS_ADDRESS}" \
+    ${RAY_SUBMISSION_ID:+--submission-id "${RAY_SUBMISSION_ID}"} \
+    ${WORKING_DIR:+--working-dir "${WORKING_DIR}"} \
+    --runtime-env-json="${RUNTIME_ENV_JSON}" \
+    -- python3 -m relax.entrypoints.train \
+    --resource '{"actor":[1,64],"sft":[1,0]}' \
+    --num-gpus-per-node 8 \
+    --num-data-storage-units 1 \
+    "${MODEL_ARGS[@]}" \
+    "${CKPT_ARGS[@]}" \
+    "${SFT_ARGS[@]}" \
+    "${PERF_ARGS[@]}" \
+    "${OPTIMIZER_ARGS[@]}" \
+    "$@"
