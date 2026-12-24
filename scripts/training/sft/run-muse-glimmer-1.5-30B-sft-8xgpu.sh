@@ -187,6 +187,7 @@ PERF_ARGS=(
 if [[ "${RECOMPUTE_LOSS_FUNCTION}" == 1 ]]; then PERF_ARGS+=(--recompute-loss-function); fi
 if [[ "${OVERLAP_DISTRIBUTED_OPTIMIZER}" == 1 ]]; then PERF_ARGS+=(--overlap-grad-reduce --overlap-param-gather); fi
 if [[ "${TP_SIZE}" -gt 1 ]]; then PERF_ARGS+=(--sequence-parallel); fi
+if [[ "${CP_SIZE}" -gt 1 ]]; then PERF_ARGS+=(--cp-comm-type "${CP_COMM_TYPE:-all_gather}"); fi
 if [[ "${PP_SIZE}" -gt 1 && -n "${PP_FIRST_LAYERS:-}" ]]; then
     PERF_ARGS+=(--decoder-first-pipeline-num-layers "${PP_FIRST_LAYERS}")
 fi

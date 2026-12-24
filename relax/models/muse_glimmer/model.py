@@ -467,17 +467,28 @@ class MuseGlimmerModel(_BaseMuseGlimmerModel):
         # Relax computes loss outside the model from returned logits (labels=None).
         effective_loss_mask = loss_mask if labels is not None else None
 
-        inputs_embeds, labels, effective_loss_mask, position_ids, attention_mask = slice_batch_for_context_parallel(
-            inputs_embeds=inputs_embeds,
-            labels=labels,
-            loss_mask=effective_loss_mask,
-            position_ids=position_ids,
-            attention_mask=attention_mask,
-            packed_seq_params=packed_seq_params,
-            pg_collection=self.pg_collection,
-        )
-        if self.config.sequence_parallel and inputs_embeds is not None:
-            inputs_embeds = scatter_to_sequence_parallel_region(inputs_embeds, group=self.pg_collection.tp)
+        # Later PP stages can have only a CP-local padding_mask and no global
+        # sequence tensors; skip THD CP slicing when nothing needs slicing.
+        if inputs_embeds is not None or labels is not None or position_ids is not None:
+            inputs_embeds, labels, effective_loss_mask, position_ids, attention_mask = (
+                slice_batch_for_context_parallel(
+                    inputs_embeds=inputs_embeds,
+                    labels=labels,
+                    loss_mask=effective_loss_mask,
+                    position_ids=position_ids,
+                    attention_mask=attention_mask,
+                    packed_seq_params=packed_seq_params,
+                    pg_collection=self.pg_collection,
+                )
+            )
+        if self.config.sequence_parallel:
+            if inputs_embeds is not None:
+                inputs_embeds = scatter_to_sequence_parallel_region(inputs_embeds, group=self.pg_collection.tp)
+            if padding_mask is not None:
+                # Relax already sliced padding_mask by CP; shard along TP for SP.
+                tp_size = self.pg_collection.tp.size()
+                tp_rank = self.pg_collection.tp.rank()
+                padding_mask = padding_mask.chunk(tp_size, dim=1)[tp_rank].contiguous()
 
         output = super(_BaseMuseGlimmerModel, self).forward(
             input_ids=None,

@@ -12,6 +12,7 @@ End-to-end validation of **Meta Muse-Glimmer-1.5-30B** (30B hybrid 3:1 SWA + glo
 | SGLang Online Weight Sync Parity (`--check-shard-p2p-weight-consistency`) | `8,640 / 8,640` tensor checksums matched (`0` mismatches, `direct_triton_verify = PASS`)                      | PASS   |
 | SGLang WeightChecker (`action="compare"`, HF vs Synced SGLang)            | `1,435 / 1,436` bit-exact; `model.norm.weight` `mean_abs_err = 0.00247` (BF16 `(x-1)+1` rounding)             | PASS   |
 | SFT Chat-Template Alignment Audit (Real Checkpoint, 7 Test Cases)         | `bos=1`, `mm_leaks=0`, `exact_prefix=True`, all `<\|eom\|>`/`<\|eot\|>` supervised                            | PASS   |
+| Context Parallelism Parity (`CP=1` vs `CP=2`, 8xH800 THD `all_gather`)    | Step 0 `train/loss` `0.6344764622175757` bit-exact (`0.0` diff); Step 1 diff `6.6e-8`                         | PASS   |
 
 ## 2. OpenSearch-VL 32K SFT & Official 191-Case V\*Bench (Controlled ViT Ablation)
 
@@ -19,12 +20,13 @@ To verify unfrozen vision-tower training (`FREEZE_VISION_MODEL=0`) has zero impl
 
 ![Muse-Glimmer-1.5-30B OpenSearch-VL SFT & Controlled ViT Ablation](assets/muse-glimmer-1.5-30b-opensearch-vl-curve.png)
 
-| Run (8xH800, 32K Packing, GBS=32)                               | Train Loss (Start -> End) | Official V\*Bench (191 Cases) | Delta vs Base  | Tool Successes     | `invalid_final_option` | Throughput / MFU             |
-| --------------------------------------------------------------- | ------------------------- | ----------------------------- | -------------- | ------------------ | ---------------------- | ---------------------------- |
-| Base (Zero-Shot)                                                | —                         | **59.69%** (114/191)          | —              | 145/164            | 57                     | —                            |
-| Full-Param (`LR=2e-5`, 50 steps — LR overfit)                   | 0.662 -> 0.443            | 29.84% (57/191)               | -29.84 pts     | —                  | 99                     | 10,842 tok/s                 |
-| **Unfrozen-ViT (`FREEZE_VISION_MODEL=0`, `LR=5e-6`, 40 steps)** | **0.6616 -> 0.4612**      | **82.20%** (157/191)          | **+22.51 pts** | **368/368 (100%)** | **1**                  | **11,847 tok/s (24.9% MFU)** |
-| **Freeze-ViT (`FREEZE_VISION_MODEL=1`, `LR=5e-6`, 40 steps)**   | **0.6616 -> 0.4574**      | **82.72%** (158/191)          | **+23.04 pts** | **374/374 (100%)** | **2**                  | **12,729 tok/s (26.4% MFU)** |
+| Run (8xH800, 32K Packing, GBS=32)                                        | Train Loss (Start -> End)           | Official V\*Bench (191 Cases) | Delta vs Base  | Tool Successes     | `invalid_final_option` | Throughput / MFU             |
+| ------------------------------------------------------------------------ | ----------------------------------- | ----------------------------- | -------------- | ------------------ | ---------------------- | ---------------------------- |
+| Base (Zero-Shot)                                                         | —                                   | **59.69%** (114/191)          | —              | 145/164            | 57                     | —                            |
+| Full-Param (`LR=2e-5`, 50 steps — LR overfit)                            | 0.662 -> 0.443                      | 29.84% (57/191)               | -29.84 pts     | —                  | 99                     | 10,842 tok/s                 |
+| **Unfrozen-ViT (`FREEZE_VISION_MODEL=0`, `LR=5e-6`, 40 steps)**          | **0.6616 -> 0.4612**                | **82.20%** (157/191)          | **+22.51 pts** | **368/368 (100%)** | **1**                  | **11,847 tok/s (24.9% MFU)** |
+| **Freeze-ViT (`FREEZE_VISION_MODEL=1`, `LR=5e-6`, 40 steps)**            | **0.6616 -> 0.4574**                | **82.72%** (158/191)          | **+23.04 pts** | **374/374 (100%)** | **2**                  | **12,729 tok/s (26.4% MFU)** |
+| **Freeze-ViT `CP=2` (`TP=2, PP=2, CP=2, DP=1`, `all_gather`, 40 steps)** | **0.6345 -> 0.4293** (val `0.3868`) | **80.10%** (153/191)          | **+20.42 pts** | **370/370 (100%)** | **8**                  | **12,896 tok/s (26.0% MFU)** |
 
 > **Key conclusion**: The earlier accuracy drop at `LR=2e-5` was pure learning-rate overfitting on the small OpenSearch-VL split (producing `99` format errors). At `LR=5e-6`, **Unfrozen-ViT achieves 82.20% (+22.51 pts, 100% tool success)** — within 1 question of Freeze-ViT (**82.72%**) — confirming end-to-end ViT backward and weight-export correctness.
 

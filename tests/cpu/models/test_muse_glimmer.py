@@ -783,3 +783,169 @@ def test_openr1mm_reward_extracts_muse_user_channel():
     non_muse = "<think>ok</think><answer>wrong</answer><|start|>assistant to=user<|message|><answer>4</answer>"
     assert extract_muse_user_response(non_muse) is None
     assert _score(non_muse, "<answer>4</answer>") == 0.0
+
+
+def test_muse_glimmer_cp_configure_runtime_validation_and_flags():
+    """CP>1 sets global_packed_thd_cp/uses_unsplit_forward and rejects incompatible TE SWA or packing configs."""
+    from relax.models.muse_glimmer.provider import MuseGlimmerModelProvider
+
+    def _make_provider(*, tp=2, cp=2, cp_comm_type="all_gather", window_size=(2047, 0)):
+        p = MuseGlimmerModelProvider.__new__(MuseGlimmerModelProvider)
+        p.num_query_groups = 2
+        p.tensor_model_parallel_size = tp
+        p.context_parallel_size = cp
+        p.cp_comm_type = cp_comm_type
+        p.window_size = window_size
+        p.linear_cp_mode = "chunkwise"
+        p.recompute_vision_layers = False
+        return p
+
+    def _make_args(**overrides):
+        base = dict(
+            dynamic_context_parallel=False,
+            qkv_format="thd",
+            allgather_cp=False,
+            cp_partition_mode="zigzag",
+            enable_mtp_training=False,
+            freeze_language_model=False,
+            freeze_vision_model=True,
+            freeze_vision_projection=False,
+            recompute_granularity="full",
+            linear_cp_mode="chunkwise",
+        )
+        base.update(overrides)
+        return SimpleNamespace(**base)
+
+    # Valid TP=2, CP=2, all_gather -> enables global_packed_thd_cp + uses_unsplit_forward
+    # and coerces chunkwise linear_cp_mode to headwise so zigzag CP passes MCore layout validation.
+    args = _make_args()
+    provider = _make_provider(tp=2, cp=2, cp_comm_type="all_gather")
+    provider.configure_runtime(args)
+    assert args.global_packed_thd_cp is True
+    assert args.uses_unsplit_forward is True
+    assert provider.linear_cp_mode == "headwise"
+
+    # SWA rejects default p2p in TransformerEngine
+    with pytest.raises(ValueError, match="cp_comm_type"):
+        _make_provider(tp=2, cp=2, cp_comm_type="p2p").configure_runtime(_make_args())
+
+    # a2a requires per-TP KV heads >= CP (TP=2 -> 1 KV head < CP=2 fails; TP=1, CP=2 -> 2 >= 2 passes)
+    with pytest.raises(ValueError, match="a2a"):
+        _make_provider(tp=2, cp=2, cp_comm_type="a2a").configure_runtime(_make_args())
+    args_a2a = _make_args()
+    _make_provider(tp=1, cp=2, cp_comm_type="a2a").configure_runtime(args_a2a)
+    assert args_a2a.global_packed_thd_cp is True
+
+    # Reject dynamic CP, --allgather-cp, non-zigzag, BSHD, and MTP
+    with pytest.raises(ValueError, match="dynamic"):
+        _make_provider(tp=2, cp=1).configure_runtime(_make_args(dynamic_context_parallel=True))
+    with pytest.raises(ValueError, match="allgather-cp"):
+        _make_provider(tp=2, cp=2).configure_runtime(_make_args(allgather_cp=True))
+    with pytest.raises(ValueError, match="zigzag"):
+        _make_provider(tp=2, cp=2).configure_runtime(_make_args(cp_partition_mode="contiguous"))
+    with pytest.raises(ValueError, match="thd"):
+        _make_provider(tp=2, cp=2).configure_runtime(_make_args(qkv_format="bshd"))
+    with pytest.raises(ValueError, match="MTP"):
+        _make_provider(tp=2, cp=2).configure_runtime(_make_args(enable_mtp_training=True))
+
+
+def test_muse_glimmer_forward_cp_non_first_pp_stage_and_sp_padding_mask(monkeypatch):
+    """Non-first PP stages skip THD CP slicing when no global tensors exist and shard padding_mask for SP."""
+    import relax.models.muse_glimmer.model as muse_mod
+    from relax.models.muse_glimmer.model import MuseGlimmerModel
+
+    slice_calls = []
+
+    def _forbid_slice(**kwargs):
+        slice_calls.append(kwargs)
+        raise AssertionError("slice_batch_for_context_parallel must not be called on pre_process=False with all None")
+
+    captured = {}
+
+    def _fake_base_forward(self, **kwargs):
+        captured.update(kwargs)
+        return torch.zeros(1)
+
+    monkeypatch.setattr(muse_mod, "slice_batch_for_context_parallel", _forbid_slice)
+    monkeypatch.setattr(muse_mod._BaseMuseGlimmerModel.__mro__[1], "forward", _fake_base_forward)
+
+    m = MuseGlimmerModel.__new__(MuseGlimmerModel)
+    m.pre_process = False
+    m.config = SimpleNamespace(sequence_parallel=True)
+    m.pg_collection = SimpleNamespace(
+        tp=SimpleNamespace(size=lambda: 2, rank=lambda: 1),
+        cp=SimpleNamespace(size=lambda: 2, rank=lambda: 0),
+    )
+
+    pad_mask = torch.tensor([[False, False, True, True]])
+    m.forward(input_ids=None, padding_mask=pad_mask, packed_seq_params=SimpleNamespace(qkv_format="thd"))
+    assert slice_calls == []
+    assert torch.equal(captured["padding_mask"], torch.tensor([[True, True]]))
+
+
+def test_opensearch_vl_benchmark_muse_atem_helpers():
+    """OpenSearch-VL benchmark helpers normalize Muse tools, ATEM history, and tool responses."""
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    tools_dir = Path(__file__).resolve().parents[3] / "examples" / "opensearch_vl" / "tools"
+    sys.path.insert(0, str(tools_dir))
+    try:
+        spec = importlib.util.spec_from_file_location("opensearch_vl_benchmark", tools_dir / "benchmark.py")
+        bench = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        spec.loader.exec_module(bench)
+    finally:
+        sys.path.remove(str(tools_dir))
+
+    MuseGlimmerProcessor = type("MuseGlimmerProcessor", (), {})
+    Qwen3VLProcessor = type("Qwen3VLProcessor", (), {})
+
+    sys_prompt = (
+        "Answer using images.\n"
+        "<tools>\n"
+        '{"type":"function","function":{"name":"crop","description":"Crop","parameters":{"type":"object"}}}\n'
+        "</tools>\n"
+        'Call it as <tool_call>{"name":"crop","arguments":{"image":"img_1"}}</tool_call>.\n'
+        "Finish with <response>A</response>."
+    )
+    cleaned, tools = bench._muse_extract_system_tools(MuseGlimmerProcessor(), sys_prompt)
+    assert tools is not None and len(tools) == 1 and tools[0]["function"]["name"] == "crop"
+    assert "<tools>" not in cleaned and "<tool_call>" not in cleaned
+
+    # Non-Muse processors are untouched
+    qwen_sys, qwen_tools = bench._muse_extract_system_tools(Qwen3VLProcessor(), sys_prompt)
+    assert qwen_sys == sys_prompt and qwen_tools is None
+
+    # Assistant turn with reasoning + commentary + ATEM tool call
+    raw_turn = (
+        "<think>Check the sign.</think>Zooming in."
+        "<|start|>assistant to=crop<|message|><atem:function_calls>\n"
+        '<atem:invoke name="crop">\n'
+        '<atem:parameter name="image">img_1</atem:parameter>\n'
+        '<atem:parameter name="x">10</atem:parameter>\n'
+        "</atem:invoke>\n</atem:function_calls>"
+    )
+    counter = [0]
+    hf_msg, api_msg, pending = bench._muse_parse_assistant_history(raw_turn, counter)
+    assert hf_msg["reasoning_content"] == "Check the sign."
+    assert hf_msg["content"] == "Zooming in."
+    assert hf_msg["tool_calls"][0]["function"]["arguments"] == {"image": "img_1", "x": 10}
+    assert isinstance(api_msg["tool_calls"][0]["function"]["arguments"], str)
+    assert pending == [("call_1", "crop")]
+
+    # Tool response tag stripping (multimodal + single error part)
+    stripped = bench._strip_tool_response_tags(
+        [
+            {"type": "text", "text": "<tool_response>Image cropped."},
+            {"type": "image", "image": "IMG"},
+            {"type": "text", "text": "</tool_response>"},
+        ]
+    )
+    assert stripped == [{"type": "text", "text": "Image cropped."}, {"type": "image", "image": "IMG"}]
+    err_stripped = bench._strip_tool_response_tags(
+        [{"type": "text", "text": "<tool_response>Tool error: out of bounds</tool_response>"}]
+    )
+    assert err_stripped == [{"type": "text", "text": "Tool error: out of bounds"}]
+    assert bench._strip_tool_response_tags([{"type": "text", "text": "Plain user reply"}]) is None

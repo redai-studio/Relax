@@ -5,10 +5,12 @@
 import base64
 import hashlib
 import io
+import json
+import re
 from functools import lru_cache
 from pathlib import Path
 
-from common import normalized_text
+from common import extract_calls, normalized_text
 
 
 def sha256(value: bytes) -> str:
@@ -27,9 +29,108 @@ def image_hash(payload: bytes) -> str:
         return sha256(str(image.size).encode() + image.tobytes())
 
 
+def _is_muse_processor(processor) -> bool:
+    return type(processor).__name__ == "MuseGlimmerProcessor"
+
+
+def _muse_extract_system_tools(processor, system_instruction: str | None) -> tuple[str | None, list[dict] | None]:
+    if not _is_muse_processor(processor) or not isinstance(system_instruction, str):
+        return system_instruction, None
+    match = re.search(r"<tools>\s*(.*?)\s*</tools>", system_instruction, re.DOTALL)
+    if not match:
+        return system_instruction, None
+    tools = []
+    for line in match.group(1).splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        obj = json.loads(line)
+        if isinstance(obj, list):
+            tools.extend(obj)
+        elif isinstance(obj, dict):
+            tools.append(obj)
+    if not tools:
+        return system_instruction, None
+    cleaned = re.sub(r"<tools>.*?</tools>\s*", "", system_instruction, flags=re.DOTALL)
+    cleaned = re.sub(r"Call it as <tool_call>.*?</tool_call>\.\s*", "", cleaned, flags=re.DOTALL)
+    return cleaned.strip(), tools
+
+
+_MUSE_ASSISTANT_TOOL_BLOCK_RE = re.compile(
+    r"(?:<\|start\|>assistant\s+to=[^<\n]+<\|message\|>)?\s*<atem:function_calls>.*?</atem:function_calls>",
+    re.DOTALL,
+)
+_MUSE_CHANNEL_TAG_RE = re.compile(r"<\|start\|>assistant\s+to=[^<\n]+<\|message\|>")
+
+
+def _muse_parse_assistant_history(text: str, call_counter: list[int]) -> tuple[dict, dict, list[tuple[str, str]]]:
+    """Convert flat ``<think>...</think>...<atem:function_calls>...`` assistant text
+    back into structured Muse HF + OpenAI chat messages."""
+    reasoning = None
+    body = text
+    stripped = text.lstrip()
+    if stripped.startswith("<think>"):
+        close_pos = stripped.find("</think>", len("<think>"))
+        if close_pos >= 0:
+            reasoning = stripped[len("<think>") : close_pos]
+            body = stripped[close_pos + len("</think>") :]
+
+    parsed_calls: list[dict] = []
+    if "<atem:function_calls>" in body or "<tool_call>" in body:
+        try:
+            parsed_calls = extract_calls(body)
+        except (ValueError, TypeError):
+            parsed_calls = []
+    if parsed_calls:
+        body = _MUSE_ASSISTANT_TOOL_BLOCK_RE.sub("", body)
+        body = re.sub(r"<tool_call>.*?</tool_call>", "", body, flags=re.DOTALL)
+    body = _MUSE_CHANNEL_TAG_RE.sub("", body).strip()
+
+    hf_msg: dict = {"role": "assistant", "content": body}
+    api_msg: dict = {"role": "assistant", "content": body}
+    if reasoning:
+        hf_msg["reasoning_content"] = reasoning
+        api_msg["reasoning_content"] = reasoning
+
+    pending: list[tuple[str, str]] = []
+    if parsed_calls:
+        hf_calls = []
+        api_calls = []
+        for call in parsed_calls:
+            call_counter[0] += 1
+            call_id = f"call_{call_counter[0]}"
+            name = call["name"]
+            args = call["arguments"]
+            hf_calls.append({"id": call_id, "type": "function", "function": {"name": name, "arguments": args}})
+            api_calls.append(
+                {"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+            )
+            pending.append((call_id, name))
+        hf_msg["tool_calls"] = hf_calls
+        api_msg["tool_calls"] = api_calls
+    return hf_msg, api_msg, pending
+
+
+def _strip_tool_response_tags(parts: list[dict]) -> list[dict] | None:
+    """If ``parts`` represent a ``<tool_response>...</tool_response>`` observation,
+    return a shallow copy with the outer wrapper tags removed; otherwise ``None``."""
+    text_indices = [idx for idx, part in enumerate(parts) if part.get("type") == "text"]
+    if not text_indices:
+        return None
+    first_idx, last_idx = text_indices[0], text_indices[-1]
+    first_text = parts[first_idx].get("text", "")
+    last_text = parts[last_idx].get("text", "")
+    if not first_text.lstrip().startswith("<tool_response>") or not last_text.rstrip().endswith("</tool_response>"):
+        return None
+    cleaned = [dict(part) for part in parts]
+    cleaned[first_idx]["text"] = re.sub(r"^\s*<tool_response>", "", cleaned[first_idx]["text"], count=1)
+    cleaned[last_idx]["text"] = re.sub(r"</tool_response>\s*$", "", cleaned[last_idx]["text"], count=1)
+    return [part for part in cleaned if part.get("type") != "text" or part.get("text")]
+
+
 def inference_chat_kwargs(processor) -> dict[str, bool]:
     template = processor.chat_template
-    if type(processor).__name__ == "MuseGlimmerProcessor":
+    if _is_muse_processor(processor):
         return {}
     if type(processor).__name__ == "Qwen3VLProcessor" and isinstance(template, str):
         if not any(marker in template for marker in ("<think>", "enable_thinking", "reasoning_content")):
@@ -70,9 +171,22 @@ class HTTPRunner:
     def infer(self, contents, system_instruction=None, cfg=None) -> dict:
         from PIL import Image
 
-        hf_messages = [{"role": "system", "content": system_instruction}]
-        messages = [{"role": "system", "content": system_instruction}]
+        is_muse = _is_muse_processor(self.processor)
+        eff_sys, muse_tools = _muse_extract_system_tools(self.processor, system_instruction)
+        hf_messages: list[dict] = [{"role": "system", "content": eff_sys}]
+        messages: list[dict] = [{"role": "system", "content": eff_sys}]
+        call_counter = [0]
+        pending_tools: list[tuple[str, str]] = []
+
         for item in contents:
+            role = "assistant" if item["role"] == "model" else "user"
+            if is_muse and role == "assistant":
+                raw_text = "".join(part.get("text", "") for part in item.get("parts", []) if "text" in part)
+                hf_msg, api_msg, pending_tools = _muse_parse_assistant_history(raw_text, call_counter)
+                hf_messages.append(hf_msg)
+                messages.append(api_msg)
+                continue
+
             parts, hf_parts = [], []
             for part in item.get("parts", []):
                 if "text" in part:
@@ -91,12 +205,29 @@ class HTTPRunner:
                         hf_parts.append({"type": "image", "image": image.convert("RGB")})
                     encoded = base64.b64encode(payload).decode()
                     parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}})
-            role = "assistant" if item["role"] == "model" else "user"
+
+            if is_muse and pending_tools:
+                stripped_api = _strip_tool_response_tags(parts)
+                stripped_hf = _strip_tool_response_tags(hf_parts)
+                if stripped_api is not None and stripped_hf is not None:
+                    call_id, tool_name = pending_tools.pop(0)
+                    hf_messages.append(
+                        {"role": "tool", "name": tool_name, "tool_call_id": call_id, "content": stripped_hf}
+                    )
+                    messages.append(
+                        {"role": "tool", "name": tool_name, "tool_call_id": call_id, "content": stripped_api}
+                    )
+                    continue
+                pending_tools.clear()
+
             hf_messages.append({"role": role, "content": hf_parts})
             messages.append({"role": role, "content": parts})
+
+        tpl_extra = {"tools": muse_tools} if muse_tools else {}
         inputs = self.processor.apply_chat_template(
             hf_messages,
             tokenize=True,
+            **tpl_extra,
             return_dict=True,
             return_tensors="pt",
             add_generation_prompt=True,
@@ -108,9 +239,11 @@ class HTTPRunner:
         if remaining <= 0:
             self.error = "context_limit"
             raise ValueError("Complete history exceeds the 32K context budget; no history was truncated")
+        req_extra = {"tools": muse_tools} if muse_tools else {}
         response = self.client.chat.completions.create(
             model=self.model,
             messages=messages,
+            **req_extra,
             temperature=0,
             max_tokens=remaining,
             extra_body={"chat_template_kwargs": self.chat_template_kwargs},

@@ -177,7 +177,7 @@ class MuseGlimmerModelProvider(ModelProviderMixin[MuseGlimmerModel], MuseGlimmer
             recompute_vision_layers=bool(model_config.recompute_vision_layers),
         )
         if kwargs.get("linear_cp_mode") is None:
-            kwargs["linear_cp_mode"] = "chunkwise"
+            kwargs["linear_cp_mode"] = "headwise"
         return cls(**kwargs)
 
     def to_model_config(self) -> MuseGlimmerModelConfig:
@@ -248,11 +248,10 @@ class MuseGlimmerModelProvider(ModelProviderMixin[MuseGlimmerModel], MuseGlimmer
         else:
             self.transformer_impl = "transformer_engine"
         self.scatter_embedding_sequence_parallel = False
-        if getattr(self, "linear_cp_mode", None) is None:
+        # Muse Glimmer has no linear-attention layers; avoid chunkwise+zigzag layout rejection in MCore.
+        if getattr(self, "linear_cp_mode", None) in (None, "chunkwise"):
             resolved_mode = getattr(args, "linear_cp_mode", None)
-            self.linear_cp_mode = (
-                resolved_mode if resolved_mode in ("headwise", "chunkwise", "all_gather") else "chunkwise"
-            )
+            self.linear_cp_mode = resolved_mode if resolved_mode in ("headwise", "all_gather") else "headwise"
         self.freeze_language_model = bool(getattr(args, "freeze_language_model", False))
         self.freeze_vision_model = bool(getattr(args, "freeze_vision_model", False))
         self.freeze_vision_projection = bool(getattr(args, "freeze_vision_projection", False))
@@ -264,6 +263,36 @@ class MuseGlimmerModelProvider(ModelProviderMixin[MuseGlimmerModel], MuseGlimmer
                 f"tensor_model_parallel_size={self.tensor_model_parallel_size} exceeds KV head count. "
                 f"Use TP <= {self.num_query_groups} (e.g. TP=2 with PP=2/4 or CP=2/4)."
             )
+        if getattr(args, "dynamic_context_parallel", False):
+            raise ValueError("Muse Glimmer requires static context parallelism (disable --dynamic-context-parallel).")
+        if self.context_parallel_size > 1:
+            if getattr(args, "qkv_format", "thd") != "thd":
+                raise ValueError("Muse Glimmer context parallelism requires --qkv-format thd.")
+            if getattr(args, "allgather_cp", False):
+                raise ValueError(
+                    "Muse Glimmer context parallelism requires zigzag THD packing (incompatible with --allgather-cp)."
+                )
+            if getattr(args, "cp_partition_mode", "zigzag") != "zigzag":
+                raise ValueError("Muse Glimmer context parallelism requires per-document zigzag context parallelism.")
+            if getattr(args, "enable_mtp_training", False):
+                raise ValueError("Muse Glimmer context parallelism requires training without MTP.")
+            if self.window_size is not None:
+                cp_comm = getattr(self, "cp_comm_type", None)
+                comm_types = list(cp_comm) if isinstance(cp_comm, (list, tuple)) else [cp_comm or "p2p"]
+                if any(ct not in ("all_gather", "a2a") for ct in comm_types):
+                    raise ValueError(
+                        f"Muse Glimmer sliding-window attention (window_size={self.window_size}) does not support "
+                        f"cp_comm_type={cp_comm!r} in TransformerEngine; pass --cp-comm-type all_gather."
+                    )
+                if any(ct == "a2a" for ct in comm_types):
+                    local_kv_groups = self.num_query_groups // self.tensor_model_parallel_size
+                    if local_kv_groups < self.context_parallel_size:
+                        raise ValueError(
+                            f"Muse Glimmer cp_comm_type='a2a' requires per-TP KV heads ({local_kv_groups}) >= "
+                            f"context_parallel_size ({self.context_parallel_size}); pass --cp-comm-type all_gather."
+                        )
+            args.global_packed_thd_cp = True
+            args.uses_unsplit_forward = True
 
     def finalize(self) -> None:
         """Re-validate TransformerConfig fields and populate init callables."""
