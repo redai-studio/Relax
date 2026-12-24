@@ -8,12 +8,21 @@ import argparse
 import ast
 import json
 import math
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
+SENSITIVE_ENV_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "PASSWD", "AUTH")
+
+
+def is_sensitive_env_key(key: str) -> bool:
+    upper = key.upper()
+    if upper == "TOKENIZERS_PARALLELISM":
+        return False
+    return upper.startswith("CLEARML_API_") or any(marker in upper for marker in SENSITIVE_ENV_MARKERS)
 
 
 def parse_moe_layer_freq(raw: str | None, layers: int) -> int:
@@ -90,8 +99,11 @@ def turbo_data_size(source: str | None, actor: int, sft: bool) -> int:
     if not is_inline and (not isinstance(config.get("optimizer"), dict) or "lr" not in config["optimizer"]):
         raise ValueError("Turbo YAML must define an optimizer section with lr (CLI --lr is ignored)")
     mesh = config.get("distributed", {})
-    perf = config.get("relax_performance") or {}
-    packing = bool(perf.get("use_packing", False)) if isinstance(perf, dict) else False
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    from relax.backends.fsdp_turbo.performance_config import PerformanceConfig
+
+    packing = PerformanceConfig.from_dict(config.get("relax_performance")).use_packing
 
     def axis(name: str) -> int:
         value = mesh.get(f"{name}_parallel_size", 1)
@@ -125,12 +137,42 @@ def validate_turbo_cli_args(
     sglang_pp: int,
     sglang_dp: int,
     turbo_config: str | None,
-) -> None:
+    runtime_env: dict | None = None,
+) -> int | None:
     """Reuse Relax's pure-Python validate_fsdp_turbo_args to stay in sync with
     backend validation."""
     if str(REPO_ROOT) not in sys.path:
         sys.path.insert(0, str(REPO_ROOT))
     from relax.backends.fsdp_turbo.turbo_config_utils import validate_fsdp_turbo_args
+
+    is_sft = option("--loss-type", "policy_loss") == "sft"
+    n_samples = size("--n-samples-per-prompt")
+    rollout_bs_raw = option("--rollout-batch-size")
+    gbs_raw = option("--global-batch-size")
+    num_steps_raw = option("--num-steps-per-rollout")
+    rollout_bs = int(rollout_bs_raw) if rollout_bs_raw is not None else None
+    gbs = int(gbs_raw) if gbs_raw is not None else None
+    num_steps = int(num_steps_raw) if num_steps_raw is not None else None
+
+    # Mirror relax_validate_args: derive rollout_batch_size when omitted, then fold --num-steps-per-rollout.
+    if rollout_bs is None and gbs is not None:
+        if not is_sft and gbs % n_samples != 0:
+            raise ValueError(
+                f"--global-batch-size ({gbs}) must be divisible by --n-samples-per-prompt ({n_samples}) "
+                "when --rollout-batch-size is omitted"
+            )
+        rollout_bs = gbs // n_samples
+    if num_steps is not None:
+        if num_steps < 1:
+            raise ValueError(f"--num-steps-per-rollout must be positive, got {num_steps}")
+        if rollout_bs is not None:
+            derived_gbs = rollout_bs * n_samples // num_steps
+            if gbs is not None and gbs != derived_gbs:
+                raise ValueError(
+                    f"global_batch_size {gbs} is not equal to rollout_batch_size {rollout_bs} * "
+                    f"n_samples_per_prompt {n_samples} // num_steps_per_rollout {num_steps}"
+                )
+            gbs = derived_gbs
 
     save_interval_raw = option("--save-interval")
     max_keep_raw = option("--max-actor-ckpt-to-keep")
@@ -146,9 +188,9 @@ def validate_turbo_cli_args(
         rollout_external="--rollout-external" in argv,
         sglang_pp_size=sglang_pp,
         sglang_dp_size=sglang_dp,
-        rollout_batch_size=int(option("--rollout-batch-size")) if option("--rollout-batch-size") is not None else None,
-        n_samples_per_prompt=size("--n-samples-per-prompt"),
-        global_batch_size=int(option("--global-batch-size")) if option("--global-batch-size") is not None else None,
+        rollout_batch_size=rollout_bs,
+        n_samples_per_prompt=n_samples,
+        global_batch_size=gbs,
         advantage_estimator=option("--advantage-estimator", "grpo"),
         normalize_advantages="--normalize-advantages" in argv,
         use_opd="--use-opd" in argv,
@@ -162,7 +204,24 @@ def validate_turbo_cli_args(
         use_routing_replay="--use-routing-replay" in argv,
         use_rollout_routing_replay="--use-rollout-routing-replay" in argv,
     )
-    validate_fsdp_turbo_args(ns)
+
+    env_vars = runtime_env.get("env_vars") if isinstance(runtime_env, dict) else None
+    if isinstance(env_vars, dict):
+        prev_router_fp32 = os.environ.get("RELAX_SFT_ROUTER_FP32")
+        try:
+            if "RELAX_SFT_ROUTER_FP32" in env_vars:
+                os.environ["RELAX_SFT_ROUTER_FP32"] = str(env_vars["RELAX_SFT_ROUTER_FP32"])
+            else:
+                os.environ.pop("RELAX_SFT_ROUTER_FP32", None)
+            validate_fsdp_turbo_args(ns)
+        finally:
+            if prev_router_fp32 is None:
+                os.environ.pop("RELAX_SFT_ROUTER_FP32", None)
+            else:
+                os.environ["RELAX_SFT_ROUTER_FP32"] = prev_router_fp32
+    else:
+        validate_fsdp_turbo_args(ns)
+    return gbs
 
 
 def check_sglang_args(argv: list[str]) -> None:
@@ -193,7 +252,7 @@ def check_runtime_env(runtime_env: object) -> None:
     ):
         raise ValueError("runtime_env.env_vars must map string keys to string values")
     for key, value in env_vars.items():
-        if (key == "SGLANG_ADMIN_API_KEY" or key.startswith("CLEARML_API_")) and value and value != "***":
+        if is_sensitive_env_key(key) and value and value != "***":
             raise ValueError(f"sensitive key {key} must be redacted in dry-run runtime_env")
     print(f"Runtime env JSON checks passed ({len(env_vars)} env vars).")
 
@@ -202,6 +261,7 @@ def estimate_megatron_hbm(
     argv: list[str],
     option,
     size,
+    alias_size,
     actor: int,
     rollout: int,
     tp: int,
@@ -209,6 +269,8 @@ def estimate_megatron_hbm(
     cp: int,
     ep: int,
     etp: int,
+    sglang_pp: int,
+    sglang_dp: int,
     device_hbm_gib: float,
 ) -> str | None:
     """Estimate per-die resident HBM lower bound directly from Megatron model
@@ -273,29 +335,36 @@ def estimate_megatron_hbm(
         )
         moe_layers = parse_moe_layer_freq(option("--moe-layer-freq"), layers)
         dense_ffn_layers = max(layers - moe_layers, 0)
-        dense_params = embed_params + layers * attn_per_layer + dense_ffn_layers * swiglu_mul * hidden * ffn
-        dense_params += moe_layers * swiglu_mul * hidden * shared_ffn
+        layer_dense_params = layers * attn_per_layer + dense_ffn_layers * swiglu_mul * hidden * ffn
+        layer_dense_params += moe_layers * swiglu_mul * hidden * shared_ffn
         moe_params = moe_layers * num_experts * swiglu_mul * hidden * moe_ffn
     else:
-        dense_params = embed_params + layers * (attn_per_layer + swiglu_mul * hidden * ffn)
+        layer_dense_params = layers * (attn_per_layer + swiglu_mul * hidden * ffn)
         moe_params = 0
 
     weight_bytes = 4 if "--fp32" in argv else 2
     grad_bytes = 4 if "--accumulate-allreduce-grads-in-fp32" in argv else weight_bytes
-    dp = max(actor // (tp * pp * cp), 1)
-    edp = max(actor // (etp * ep * pp), 1)
+    dp = actor // (tp * pp * cp)
+    edp = actor // (etp * ep * pp)
     # Mirror _set_default_megatron_args: Adam enables DistributedOptimizer by default.
     opt_name = (option("--optimizer", "adam") or "adam").lower()
     use_dist_opt = "--no-use-distributed-optimizer" not in argv and opt_name != "sgd"
-    if "--optimizer-cpu-offload" in argv:
-        dense_opt_bytes = 0.0
-        moe_opt_bytes = 0.0
-    elif use_dist_opt:
+    if use_dist_opt:
         dense_opt_bytes = 12.0 / (dp * cp)
         moe_opt_bytes = 12.0 / edp
     else:
         dense_opt_bytes = 12.0
         moe_opt_bytes = 12.0
+    offload_enabled = "--optimizer-cpu-offload" in argv
+    offload_frac = 1.0
+    if offload_enabled:
+        offload_raw = option("--optimizer-offload-fraction")
+        offload_frac = float(offload_raw) if offload_raw is not None else 1.0
+        if not (0.0 <= offload_frac <= 1.0):
+            raise ValueError(f"--optimizer-offload-fraction must be in [0.0, 1.0], got {offload_frac}")
+        device_opt_scale = 1.0 - offload_frac
+        dense_opt_bytes *= device_opt_scale
+        moe_opt_bytes *= device_opt_scale
 
     partial_freeze = (
         any(
@@ -314,10 +383,11 @@ def estimate_megatron_hbm(
 
     gib = float(1 << 30)
     usable_gib = max(device_hbm_gib - 3.0, 1.0)
-    total_params_b = (dense_params + moe_params) / 1e9
-    weights_only_gib = ((dense_params / (tp * pp)) + (moe_params / (etp * ep * pp) if moe_params else 0.0)) * (
-        weight_bytes / gib
-    )
+    total_params_b = (embed_params + layer_dense_params + moe_params) / 1e9
+    # Embeddings/LM head live on stage 0 (and stage PP-1 if untied) rather than across all PP stages.
+    dense_per_die = (layer_dense_params / (tp * pp)) + (embed_params / (tp * min(pp, embed_mul)))
+    moe_per_die = moe_params / (etp * ep * pp) if moe_params else 0.0
+    weights_only_gib = (dense_per_die + moe_per_die) * (weight_bytes / gib)
     if partial_freeze:
         train_resident_gib = weights_only_gib
         if train_resident_gib > usable_gib:
@@ -326,10 +396,8 @@ def estimate_megatron_hbm(
                 f"exceed usable {usable_gib:.1f} GiB on a {device_hbm_gib:.0f} GiB die; increase TP/PP/EP/dies"
             )
     else:
-        train_dense_gib = (dense_params / (tp * pp)) * (weight_bytes + grad_bytes + dense_opt_bytes) / gib
-        train_moe_gib = (
-            (moe_params / (etp * ep * pp)) * (weight_bytes + grad_bytes + moe_opt_bytes) / gib if moe_params else 0.0
-        )
+        train_dense_gib = dense_per_die * (weight_bytes + grad_bytes + dense_opt_bytes) / gib
+        train_moe_gib = moe_per_die * (weight_bytes + grad_bytes + moe_opt_bytes) / gib
         train_resident_gib = train_dense_gib + train_moe_gib
         if train_resident_gib > usable_gib:
             raise ValueError(
@@ -344,14 +412,36 @@ def estimate_megatron_hbm(
         engine_dies = size("--rollout-num-gpus-per-engine")
         static_frac = float(option("--sglang-mem-fraction-static") or "0.8")
         static_pool_gib = device_hbm_gib * static_frac
-        rollout_weight_gib = ((dense_params + moe_params) / engine_dies) * weight_bytes / gib
+        sglang_tp = engine_dies // sglang_pp
+        sglang_attn_dp = size("--sglang-attn-dp-size") if option("--sglang-attn-dp-size") is not None else 1
+        sglang_ep = alias_size("--sglang-ep-size", "--sglang-expert-parallel-size")
+        dense_tp = max(sglang_tp // max(sglang_dp * sglang_attn_dp, 1), 1)
+        rollout_dense_per_die = (layer_dense_params / (dense_tp * sglang_pp)) + (
+            embed_params / (dense_tp * min(sglang_pp, embed_mul))
+        )
+        moe_divisor = (sglang_tp // sglang_dp if sglang_ep == 1 and sglang_dp > 1 else sglang_tp) * sglang_pp
+        rollout_moe_per_die = moe_params / max(moe_divisor, 1) if moe_params else 0.0
+        rollout_weight_gib = (rollout_dense_per_die + rollout_moe_per_die) * weight_bytes / gib
+        quant = (option("--sglang-quantization") or "").strip().lower()
+        quantized_rollout = bool(quant) and quant not in ("none", "bf16", "bfloat16", "fp16", "float16")
         if rollout_weight_gib > static_pool_gib:
-            raise ValueError(
-                f"estimated rollout weights {rollout_weight_gib:.1f} GiB/die exceed SGLang static pool "
-                f"{static_pool_gib:.1f} GiB ({static_frac:.2f} × {device_hbm_gib:.0f} GiB); "
-                "increase --rollout-num-gpus-per-engine"
-            )
-        rollout_note = f", rollout_weights={rollout_weight_gib:.1f} GiB/die (static_pool={static_pool_gib:.1f} GiB)"
+            if quantized_rollout:
+                print(
+                    f"Warning: unquantized rollout weights estimate {rollout_weight_gib:.1f} GiB/die exceeds "
+                    f"SGLang static pool {static_pool_gib:.1f} GiB, but --sglang-quantization={quant} is set; "
+                    "verify quantized rollout HBM on target hardware.",
+                    file=sys.stderr,
+                )
+            else:
+                raise ValueError(
+                    f"estimated rollout weights {rollout_weight_gib:.1f} GiB/die exceed SGLang static pool "
+                    f"{static_pool_gib:.1f} GiB ({static_frac:.2f} × {device_hbm_gib:.0f} GiB); "
+                    "increase --rollout-num-gpus-per-engine"
+                )
+        quant_suffix = f", quant={quant}" if quantized_rollout else ""
+        rollout_note = (
+            f", rollout_weights={rollout_weight_gib:.1f} GiB/die (static_pool={static_pool_gib:.1f} GiB{quant_suffix})"
+        )
 
     if train_resident_gib > usable_gib * 0.75:
         print(
@@ -365,10 +455,11 @@ def estimate_megatron_hbm(
             f"weights_only={train_resident_gib:.1f} GiB/die (params={total_params_b:.1f}B; "
             f"parameter freezing/LoRA active, trainable grad/opt HBM unverified){rollout_note}."
         )
+    offload_label = "off" if not offload_enabled else ("on" if offload_frac == 1.0 else f"on({offload_frac:g})")
     return (
         f"Estimated resident HBM lower bound ({device_hbm_gib:.0f} GiB/die): "
         f"train={train_resident_gib:.1f} GiB/die (params={total_params_b:.1f}B, "
-        f"offload={'on' if '--optimizer-cpu-offload' in argv else 'off'}, "
+        f"offload={offload_label}, "
         f"dist_opt={'on' if use_dist_opt else 'off'}){rollout_note}."
     )
 
@@ -379,6 +470,7 @@ def check(
     expected_backend: str | None = None,
     check_sglang: bool = False,
     device_hbm_gib: float = 64.0,
+    runtime_env: dict | None = None,
 ) -> list[str]:
     """Validate a dry run and return the flags for the optional target image
     parser."""
@@ -461,7 +553,11 @@ def check(
     if option("--loss-type") == "sft" and "sft" not in cards:
         raise ValueError('SFT requires a producer in --resource, e.g. "sft": [1, 0]')
     if any(arg == "--use-shard-p2p-weight-sync" or arg.startswith("--shard-p2p-") for arg in argv):
-        raise ValueError("Ascend NPU does not support CUDA Shard P2P weight sync; remove Shard P2P flags")
+        print(
+            "Warning: Shard P2P weight sync on Ascend 910C requires a compatible Relax build/backend; "
+            "verify your target image supports NPU Shard P2P or remove Shard P2P flags to fall back to native sync.",
+            file=sys.stderr,
+        )
     if option("--moe-flex-dispatcher-backend") is not None:
         raise ValueError(
             "Ascend NPU does not support GPU DeepEP/flex dispatcher backends; remove --moe-flex-dispatcher-backend"
@@ -519,9 +615,11 @@ def check(
             raise ValueError("fsdp_turbo does not support LoRA or reference KL")
         if "--dynamic-context-parallel" in argv:
             raise ValueError("set Ulysses in the Turbo SFT config instead of Megatron dynamic CP")
-        validate_turbo_cli_args(argv, option, size, sglang_pp, sglang_dp, turbo_config)
+        effective_gbs = validate_turbo_cli_args(
+            argv, option, size, sglang_pp, sglang_dp, turbo_config, runtime_env=runtime_env
+        )
         data_size = turbo_data_size(turbo_config, actor, sft)
-        if option("--global-batch-size") is not None and size("--global-batch-size") % data_size:
+        if effective_gbs is not None and effective_gbs % data_size:
             raise ValueError(f"--global-batch-size must be divisible by Turbo data group size {data_size}")
         optimizer_flags = ("--lr", "--min-lr", "--weight-decay", "--adam-beta1", "--adam-beta2", "--clip-grad")
         ignored = [flag for flag in optimizer_flags if option(flag) is not None]
@@ -603,16 +701,54 @@ def check(
         pp = size("--pipeline-model-parallel-size")
         if actor % (tp * pp * cp):
             raise ValueError(f"actor={actor} not divisible by TP×PP×CP={tp * pp * cp}")
+        dp = actor // (tp * pp * cp)
         if not dynamic and "--use-dynamic-global-batch-size" not in argv and option("--global-batch-size"):
-            dp = actor // (tp * pp * cp)
             micro = size("--micro-batch-size")
             if size("--global-batch-size") % (dp * micro):
                 raise ValueError(f"static global batch must be divisible by DP × micro batch ({dp * micro})")
+        if "--fully-async" in argv and dynamic and "--hybrid" not in argv and option("--loss-type") != "sft":
+            # Mirror build_rollout_minibatch_plan in relax/backends/megatron/data.py.
+            n_samples = size("--n-samples-per-prompt")
+            gbs = size("--global-batch-size") if option("--global-batch-size") is not None else None
+            rollout_bs = (
+                size("--rollout-batch-size")
+                if option("--rollout-batch-size") is not None
+                else (gbs // n_samples if gbs is not None else None)
+            )
+            num_steps = size("--num-steps-per-rollout") if option("--num-steps-per-rollout") is not None else None
+            if rollout_bs is not None and (num_steps is not None or gbs is not None):
+                total_samples = rollout_bs * n_samples
+                if num_steps is None:
+                    if total_samples % gbs:
+                        raise ValueError(
+                            "fully-async dynamic batching requires rollout_batch_size * n_samples_per_prompt "
+                            f"({total_samples}) to be divisible by global_batch_size ({gbs})"
+                        )
+                    num_rollout_minis = total_samples // gbs
+                else:
+                    num_rollout_minis = num_steps
+                if rollout_bs % num_rollout_minis:
+                    raise ValueError(
+                        f"rollout_batch_size ({rollout_bs}) must be divisible by num_rollout_minis "
+                        f"({num_rollout_minis})"
+                    )
+                mini_global_samples = (rollout_bs // num_rollout_minis) * n_samples
+                if mini_global_samples % dp:
+                    raise ValueError(
+                        f"mini_rollout_batch_size * n_samples_per_prompt ({mini_global_samples}) "
+                        f"must be divisible by DP ({dp})"
+                    )
+                if gbs is not None and gbs != mini_global_samples:
+                    raise ValueError(
+                        f"global_batch_size ({gbs}) must match rollout mini size ({mini_global_samples})"
+                    )
         ep = size("--expert-model-parallel-size")
         etp = size("--expert-tensor-parallel-size", tp)
         if actor % (etp * ep * pp):
             raise ValueError("invalid expert parallel layout")
-        hbm_summary = estimate_megatron_hbm(argv, option, size, actor, rollout, tp, pp, cp, ep, etp, device_hbm_gib)
+        hbm_summary = estimate_megatron_hbm(
+            argv, option, size, alias_size, actor, rollout, tp, pp, cp, ep, etp, sglang_pp, sglang_dp, device_hbm_gib
+        )
         if hbm_summary:
             print(hbm_summary)
     if rollout and check_sglang:
@@ -644,6 +780,13 @@ if __name__ == "__main__":
             raise ValueError("expected a JSON object on stdin")
         if "runtime_env" in payload:
             check_runtime_env(payload["runtime_env"])
-        check(payload["argv"], args.total, args.expect_backend, args.check_sglang, args.device_hbm_gib)
+        check(
+            payload["argv"],
+            args.total,
+            args.expect_backend,
+            args.check_sglang,
+            args.device_hbm_gib,
+            runtime_env=payload.get("runtime_env"),
+        )
     except (ValueError, TypeError, KeyError, OSError, ImportError) as error:
         parser.error(str(error))

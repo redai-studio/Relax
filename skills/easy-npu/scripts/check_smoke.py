@@ -12,16 +12,23 @@ from collections import defaultdict
 from pathlib import Path
 
 
-def check_transfers(log: Path, last_step: int) -> None:
+ANSI_SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def strip_ansi(line: str) -> str:
+    return ANSI_SGR_RE.sub("", line)
+
+
+def check_transfers(log: Path, last_step: int, start_step: int = 0) -> None:
     """Training partitions and JSONL dump boundaries can differ with partial
     rollout."""
     counts = defaultdict(int)
     pattern = re.compile(r"Batch (\d+) transferred successfully for rollout_id: (\d+)")
     with log.open(encoding="utf-8", errors="replace") as lines:
         for line in lines:
-            if match := pattern.search(line):
+            if match := pattern.search(strip_ansi(line)):
                 counts[int(match[2])] += int(match[1])
-    if counts != dict.fromkeys(range(last_step + 1), 8):
+    if counts != dict.fromkeys(range(start_step, last_step + 1), 8):
         raise ValueError(f"expected 8 groups transferred to each training partition, got {dict(counts)}")
 
 
@@ -78,7 +85,8 @@ def check_step(log: Path, step: int, task: str) -> dict:
     record = None
     step_pattern = re.compile(rf"(?:^|\s|=>\s*)step {step}:\s")
     with log.open(encoding="utf-8", errors="replace") as lines:
-        for line in lines:
+        for raw_line in lines:
+            line = strip_ansi(raw_line)
             if step_pattern.search(line) and "'train/grad_norm'" in line:
                 record = line
     if not record:
@@ -116,7 +124,8 @@ def check_sft_resume(log: Path) -> None:
     loaded = restored = advanced = False
     step0_pattern = re.compile(r"(?:^|\s|=>\s*)step 0:\s")
     with log.open(encoding="utf-8", errors="replace") as lines:
-        for line in lines:
+        for raw_line in lines:
+            line = strip_ansi(raw_line)
             if "successfully loaded checkpoint" in line and re.search(r"at iteration\s+0\b", line):
                 loaded = True
             if "Restored SFT data boundary step=1 epoch=0 position=8" in line:
@@ -135,7 +144,13 @@ def main() -> None:
     cli.add_argument("log", type=Path, help="log of a successful blocking submission")
     cli.add_argument("checkpoint", type=Path, help="the experiment directory with the -smoke suffix")
     cli.add_argument("--step", type=int, default=0, help="zero-based rollout and checkpoint iteration")
-    cli.add_argument("--fully-async", action="store_true", help="verify GRPO transfers and all steps from zero")
+    cli.add_argument(
+        "--start-step",
+        type=int,
+        default=0,
+        help="first zero-based iteration expected in this log (use with --fully-async on separate resume logs)",
+    )
+    cli.add_argument("--fully-async", action="store_true", help="verify GRPO transfers and steps from --start-step")
     cli.add_argument("--response-limit", type=int, help="allow truncation only at this exact token limit")
     cli.add_argument("--sft-resume", action="store_true", help="verify a second SFT step restored from step 0")
     args = cli.parse_args()
@@ -147,16 +162,18 @@ def main() -> None:
                 raise ValueError("--sft-resume requires sft or mtp with --step 1")
             check_sft_resume(args.log)
             result["restored_iteration"] = 0
-        if step < 0:
-            raise ValueError("expected a nonnegative iteration")
+        if step < 0 or args.start_step < 0 or args.start_step > step:
+            raise ValueError("expected 0 <= --start-step <= --step")
         if args.fully_async:
             if args.task != "grpo":
                 raise ValueError("--fully-async requires grpo")
-            check_transfers(args.log, step)
+            check_transfers(args.log, step, args.start_step)
         if args.task == "grpo":
             result.update(check_rewards(root, step, args.response_limit, args.fully_async))
         if args.fully_async:
-            result["steps"] = [{"iteration": idx, **check_step(args.log, idx, args.task)} for idx in range(step + 1)]
+            result["steps"] = [
+                {"iteration": idx, **check_step(args.log, idx, args.task)} for idx in range(args.start_step, step + 1)
+            ]
         else:
             result.update(check_step(args.log, step, args.task))
         result["checkpoint_shards"] = check_files(root, step)

@@ -4,7 +4,6 @@
 # Qwen3.5-35B-A3B GRPO on DAPO math, 16 logical Ascend 910C devices, 8 for training and 8 for rollout.
 # From the head node, set MODEL_DIR, DATA_DIR and SAVE_DIR to absolute shared roots.
 # DRY_RUN=1 bash scripts/training/text/run-qwen35-35B-A3B-16xnpu-dapo-async.sh
-# Port of run-qwen35-35B-A3B-16xgpu-async.sh using the same-model 910C async template.
 # NPU_SMOKE_TEST=1 still reads real DAPO prompts, with a shorter context, separate checkpoint and no AIME.
 # To extend a smoke run with the saved schedule, keep EXP_NAME and set NPU_SMOKE_RESUME=1.
 # Omit DRY_RUN to submit. No Ray startup, job cancellation or process cleanup.

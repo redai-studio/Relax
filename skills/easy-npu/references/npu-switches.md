@@ -19,7 +19,7 @@
 | 能力项 | GPU 常见开关 | 昇腾 910C 处理规则 | 原因与限制 |
 | --- | --- | --- | --- |
 | MoE Token 分发 | `--moe-token-dispatcher-type flex` + `--moe-flex-dispatcher-backend deepep`（或 `deepepv2`/`hybridep`） | **必须移除**，改用 `--moe-token-dispatcher-type alltoall` | 910C 不支持 CUDA DeepEP；同时检查避免与模型脚本中的 `--moe-token-dispatcher-type` 重复 |
-| 权重同步 | `--use-shard-p2p-weight-sync`（CUDA 专用） | **必须移除**，回退 Relax 原生同步 | Ascend 当前不支持 CUDA Shard P2P |
+| 权重同步 | `--use-shard-p2p-weight-sync` | **按目标镜像与后端核对**；未适配时移除并回退原生同步 | 910C Shard P2P 依赖已适配的分支与后端（如 FSDP Turbo / NPU Shard P2P 支持），未适配环境会回退到原生同步；离线 dry run 对此输出警告而非硬拦截 |
 | 融合算子 | 默认开启 RoPE / Grad Accum 融合 | 显式添加 `--no-rope-fusion`、`--no-gradient-accumulation-fusion` | 910C Megatron 模板通用兜底；训练端 `--attention-backend flash` 与推理端独立 |
 | GDN 线性注意力（如 Qwen3.5） | CUDA FLA / Triton 核 | `MINDSPEED_BRIDGE_GDN_BACKEND=ascendc`、`MINDSPEED_BRIDGE_GDN_USE_TORCH_CONV=1`、`GDN_ATTN_BACKEND_TRITON=0` | 镜像内 Megatron 须支持 `mark_keep_in_fp32`，保证 `Float16Module` 下 `A_log` 保持 FP32 |
 | 分布式优化器 CPU 卸载 | `--optimizer-cpu-offload --overlap-cpu-optimizer-d2h-h2d --use-precision-aware-optimizer` | 保留同组参数（Adam 在 Relax 中默认启用分布式优化器），并核对镜像含 `docker/npu_patch/megatron.patch` | 旧镜像在混合 FP32/BF16 参数卸载时可能触发 `non-leaf Tensor` 或保存分片区间不匹配 |

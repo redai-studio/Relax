@@ -134,6 +134,6 @@ export PYTHONPATH="$sgl_root/python${PYTHONPATH:+:$PYTHONPATH}"
 默认短测会以 `$SAVE_DIR/$EXP_NAME-smoke` 同时作为保存和恢复目录。核对退出码、实际训练指标、保存迭代号和分片文件。若要测试续跑，固定上次打印的 `EXP_NAME`、`DATA_DIR` 和相同脚本，在相同的环境设置下使用 `NPU_SMOKE_TEST=1 NPU_SMOKE_RESUME=1 NUM_ROLLOUT=2 SAVE_INTERVAL=1` 再提交单步测试脚本，核对恢复的迭代和新的全局步数。不要再次生成数据或追加第二个 `-smoke`。使用独立实验目录，检查保存空间，完整模型和优化器状态可能占用数百 GiB。
 
 
-延长短测时，`NPU_SMOKE_RESUME=1` 会要求存在可读的迭代标记，并显式选择 `--use-checkpoint-opt-param-scheduler` 沿用已保存的计划。检查第二步用 `--step 1`。对 64 条算术样本的 SFT 单步续训，加 `--sft-resume` 检查恢复迭代 0、数据位置从 8 推进至 16，以及本轮没有重复执行第 0 步。使用单独的续训日志，核实恢复的 `next_step`、epoch、数据位置以及输入文件摘要。不要改写原始数据文件。若用全异步的四轮短测续跑，目标总轮数需大于 4，并按新迭代号检查结果。
+延长短测时，`NPU_SMOKE_RESUME=1` 会要求存在可读的迭代标记，并显式选择 `--use-checkpoint-opt-param-scheduler` 沿用已保存的计划。检查第二步用 `--step 1`。对 64 条算术样本的 SFT 单步续训，加 `--sft-resume` 检查恢复迭代 0、数据位置从 8 推进至 16，以及本轮没有重复执行第 0 步。使用单独的续训日志，核实恢复的 `next_step`、epoch、数据位置以及输入文件摘要。不要改写原始数据文件。若用全异步的四轮短测续跑，目标总轮数需大于 4，并按新迭代号检查结果；对独立续训日志运行 `check_smoke.py --fully-async` 时，补充 `--start-step <续训起始步>`（例如续跑第 4 步时传 `--start-step 4 --step 4`）。
 
 [调度器](../../../relax/backends/megatron/model.py)会按总轮数、每轮样本数和 GBS 计算训练计划。例如 SFT 每轮 8 条，直接把总轮数从 1 改到 2，会使衰减步数由 8 变成 16。若遇到 `OptimizerParamScheduler` 的迭代数冲突，先对照[恢复逻辑](../../../relax/backends/megatron/checkpoint.py)，确认应当沿用原计划还是换用新计划。正式任务默认保留原有严格检查；不自动覆盖调度器或丢弃优化器状态。
