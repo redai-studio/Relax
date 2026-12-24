@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Compare per-input-token log-probabilities between SGLang and Megatron for
+r"""Compare per-input-token log-probabilities between SGLang and Megatron for
 DotsOCR2 on the same multimodal input (text + image).
 
 Single-GPU debugging utility (tp=pp=cp=ep=1). The goal is to localize the
@@ -27,9 +27,9 @@ free the megatron model before launching SGLang's worker subprocess.
 
 Example::
 
-    python scripts/debug/compare_sglang_megatron_dotsocr.py \\
-        --hf-checkpoint /data/rednote-hilab/dots.mocr/ \\
-        --image /data/sample.png \\
+    python scripts/debug/compare_sglang_megatron_dotsocr.py \
+        --hf-checkpoint /data/rednote-hilab/dots.mocr/ \
+        --image /data/sample.png \
         --prompt "Describe this image."
 
 Use ``--side megatron`` / ``--side sglang`` for incremental debugging when

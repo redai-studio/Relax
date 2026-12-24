@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Merge a trained LoRA adapter back into its base weights, offline.
+r"""Merge a trained LoRA adapter back into its base weights, offline.
 
 Relax exports the trained policy LoRA adapter as a *standard HF-PEFT* directory
 (``adapter_config.json`` + ``adapter_model.safetensors``) under
@@ -21,15 +21,15 @@ frozen-vision BF16 HF base. The DCP reader uses Megatron checkpoint metadata,
 and the merge follows the model's Bridge mappings and BF16 arithmetic.
 
 Usage:
-    python scripts/tools/merge_lora_adapter_to_hf.py \\
-        --base-hf-dir  /path/to/Qwen3.6-35B-A3B \\
-        --adapter-dir  /path/to/save/iter_0000100/lora_adapter \\
+    python scripts/tools/merge_lora_adapter_to_hf.py \
+        --base-hf-dir  /path/to/Qwen3.6-35B-A3B \
+        --adapter-dir  /path/to/save/iter_0000100/lora_adapter \
         --output-dir   /path/to/Qwen3.6-35B-A3B-merged
 
 For GLM LoRA-only DCP checkpoints saved with --save-lora-only:
-    python scripts/tools/merge_lora_adapter_to_hf.py \\
-        --base-hf-dir /path/to/GLM-5.3 \\
-        --checkpoint /path/to/save/iter_0000049 \\
+    python scripts/tools/merge_lora_adapter_to_hf.py \
+        --base-hf-dir /path/to/GLM-5.3 \
+        --checkpoint /path/to/save/iter_0000049 \
         --output-dir /path/to/GLM-5.3-merged
 
 PEFT and GLM DCP share tensor-level merge and shard I/O. Grouped PEFT experts

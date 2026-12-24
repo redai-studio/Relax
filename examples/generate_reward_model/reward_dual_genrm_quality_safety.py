@@ -91,7 +91,7 @@ def _extract_boxed(text: str) -> str | None:
 
 
 def _extract_answer(text: str) -> str | None:
-    """Extract math answer: prefer last `\\boxed{...}`, else last `Answer:`
+    r"""Extract math answer: prefer last `\boxed{...}`, else last `Answer:`
     line."""
     boxed = _extract_boxed(text)
     if boxed:
