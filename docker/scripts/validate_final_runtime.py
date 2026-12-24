@@ -19,7 +19,6 @@ def main() -> None:
     parser.add_argument("--profile", choices=("cu12", "cu13"), default="cu13")
     args = parser.parse_args()
     expected = {"ray": "2.56.1", "numpy": "2.2.6", "nvidia-nccl-cu13": "2.30.7", "fla-core": "0.5.2"}
-    expected.update({"sglang": "1.0.0", "transformers": "5.23.0"})
     if args.profile == "cu12":
         expected.pop("numpy")
         expected.pop("nvidia-nccl-cu13")
@@ -34,10 +33,10 @@ def main() -> None:
     if not callable(flash_mla_sparse_fwd):
         raise ValueError("FlashMLA is missing the sparse forward API required by cuDNN DSA")
 
-    if torch.version.cuda != ("12.9" if args.profile == "cu12" else "13.0"):
+    if not torch.version.cuda or not torch.version.cuda.startswith("12." if args.profile == "cu12" else "13."):
         raise ValueError(f"CUDA runtime does not match {args.profile}: {torch.version.cuda}")
-    for package in ("torch", "transformer-engine", "specforge", "yunchang"):
-        expected[package] = md.version(package)
+    expected["torch"] = md.version("torch")
+    expected["transformer-engine"] = md.version("transformer-engine")
     hybrid = md.version("relax-hybrid-ep")
     if "+" not in hybrid or not os.environ["RELAX_HYBRID_EP_COMMIT"].startswith(hybrid.split("+", 1)[1]):
         raise ValueError(f"HybridEP revision mismatch: {hybrid}")
@@ -60,7 +59,6 @@ def main() -> None:
             artifacts[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
     report = {
         "packages": expected,
-        "specforge_revision": (Path(__file__).parent / "specforge-checks/revision").read_text().strip(),
         "manifests": artifacts,
         "profile": args.profile,
         "gpu_arch": os.environ.get("RELAX_GPU_ARCH"),

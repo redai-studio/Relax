@@ -56,11 +56,11 @@ DO_PUSH=0 make docker-dev-cu13-blackwell
 
 | 变体 | Dockerfile | Train 目标 | Dev 目标 |
 | --- | --- | --- | --- |
-| CUDA 12.9 Hopper | `docker/Dockerfile` | `docker-train-cu12` | `docker-dev-cu12` |
+| CUDA 12.9 | `docker/Dockerfile` | `docker-train-cu12` | `docker-dev-cu12` |
 | CUDA 13.0 Blackwell | `docker/Dockerfile.cu13` | `docker-train-cu13-blackwell` | `docker-dev-cu13-blackwell` |
 | CUDA 13.0 Hopper | `docker/Dockerfile.cu13` | `docker-train-cu13-hopper` | `docker-dev-cu13-hopper` |
 
-CUDA 13 通过 `GPU_ARCH=blackwell` 或 `GPU_ARCH=hopper` 选择架构。镜像标签的后缀分别为 `cu12`、`cu13-blackwell` 和 `cu13-hopper`。默认镜像名为 `<REGISTRY>/<IMAGE_REPOSITORY>:train-YYYYMMDD-<hash8>-<suffix>` 和 `<REGISTRY>/<IMAGE_REPOSITORY>:dev-YYYYMMDD-<hash8>-<suffix>`，其中日期为构建日期，`hash8` 为当前 Git commit 的前八位。
+Blackwell 使用 `GPU_ARCH=blackwell`，Hopper 使用 `GPU_ARCH=hopper`。镜像标签的后缀分别为 `cu12`、`cu13-blackwell` 和 `cu13-hopper`。默认镜像名为 `<REGISTRY>/<IMAGE_REPOSITORY>:train-YYYYMMDD-<hash8>-<suffix>` 和 `<REGISTRY>/<IMAGE_REPOSITORY>:dev-YYYYMMDD-<hash8>-<suffix>`，其中日期为构建日期，`hash8` 为当前 Git commit 的前八位。
 
 默认 `DO_PUSH=1`：远端已存在的镜像会跳过，新构建的镜像会推送。设置 `DO_PUSH=0` 时检查并跳过本地已存在的镜像，不执行推送。两种模式均需设置 `REGISTRY`。
 

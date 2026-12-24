@@ -48,25 +48,13 @@ DO_PUSH=0 make docker-dev-cu13-blackwell
 
 | Variant             | Dockerfile               | Train target                  | Dev target                  |
 | ------------------- | ------------------------ | ----------------------------- | --------------------------- |
-| CUDA 12.9 Hopper    | `docker/Dockerfile`      | `docker-train-cu12`           | `docker-dev-cu12`           |
+| CUDA 12.9           | `docker/Dockerfile`      | `docker-train-cu12`           | `docker-dev-cu12`           |
 | CUDA 13.0 Blackwell | `docker/Dockerfile.cu13` | `docker-train-cu13-blackwell` | `docker-dev-cu13-blackwell` |
 | CUDA 13.0 Hopper    | `docker/Dockerfile.cu13` | `docker-train-cu13-hopper`    | `docker-dev-cu13-hopper`    |
 
-CUDA 13 targets select `GPU_ARCH=blackwell` or `GPU_ARCH=hopper`. `docker/Dockerfile.cu13` replaces the former `docker/Dockerfile_Blackwell`.
+The Blackwell targets pass `GPU_ARCH=blackwell`; the Hopper targets pass `GPU_ARCH=hopper`. `docker/Dockerfile.cu13` replaces the former `docker/Dockerfile_Blackwell`.
 
 > CUDA 13 provides candidate compilation configurations for Hopper and Blackwell. Full image builds and GPU runtime validation, including forward/backward checks, require separate verification. These build targets alone do not establish Blackwell support in the published `latest` image.
-
-### SpecForge training
-
-All three CUDA dev images include [patched SpecForge](scripts/install_specforge.sh). Use the same dev image on Ray workers and for QS speculative training, and submit your Relax checkout as the working directory. The build runs upstream DSpark and DFlash2 model tests on CPU.
-
-On the target GPU, run the image checks and a small offline training job with the bundled test fixtures.
-
-```bash
-docker run --rm --gpus device=0 --shm-size=2g "$DEV_IMAGE" python /opt/relax/check_gpu_imports.py --specforge
-```
-
-Kimi K3.1 regeneration and capture require native SGLang support for `KimiK31ForConditionalGeneration`. Training from existing features does not start a target engine.
 
 ### Image Tags and Reuse
 

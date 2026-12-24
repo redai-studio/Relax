@@ -2,6 +2,20 @@
 
 支持 DeepSeek-V4 DSpark，以及 Qwen3.5-4B、Qwen3.5-9B、Qwen3.5-35B-A3B 和 Kimi K3 DFlash 的离线流程。标准化语料由 `prepare_data` 构建。独立的 SpecForge Ray Job 支持从标准化对话、已渲染数据或已有训练特征开始。
 
+## 训练镜像
+
+从仓库根目录构建 [SpecForge 镜像](docker/Dockerfile)。将 `RELAX_DEV_IMAGE` 设为与目标 GPU 匹配的 [Relax CUDA dev 镜像](../../docker/README.md)，将 `SPECFORGE_IMAGE` 设为新镜像的标签。构建会在父镜像上安装 [SpecForge 67fea1af](https://github.com/sgl-project/SpecForge/tree/67fea1af2e8b49fbb8b5a3884e1b4628d972df9c) 和 [Relax 补丁](docker/67fea1a.patch)，运行 DSpark、DFlash2 的 CPU 模型测试并检查依赖。升级父镜像时需核对补丁中的 SGLang、Transformers 和 Torch 版本约束。
+
+```bash
+docker build --build-arg RELAX_DEV_IMAGE="$RELAX_DEV_IMAGE" -t "$SPECFORGE_IMAGE" examples/specforge/docker
+```
+
+在目标 GPU 上执行下面的命令，检查 Relax 运行环境、RMSNorm、草稿模型前反向和两步 DSpark 离线训练。Ray 各节点和 QS 训练任务都使用同一份 SpecForge 镜像，提交作业时将 Relax 仓库设为工作目录。
+
+```bash
+docker run --rm --gpus device=0 --shm-size=2g "$SPECFORGE_IMAGE" python /opt/relax/specforge-checks/check_gpu_imports.py
+```
+
 ## 从标准化对话启动一个 Ray Job
 
 在现有 `specforge_workflow` YAML 中加入下面两个片段，保留模型、draft、训练等原有设置。 `data.hidden_states_path` 指定共享文件系统上的特征输出目录。首次使用时应指定新目录。下面以单副本 Qwen DFlash 为例。
@@ -66,7 +80,7 @@ data_preparation:
 
 ## Qwen DFlash
 
-Qwen 使用 [Relax CUDA dev 镜像](../../docker/README.md#specforge-training) 固定的 SpecForge 和 SGLang **1.0.0**。4B 和 35B-A3B 的 Draft JSON 来自原版 [官方配置](https://github.com/sgl-project/SpecForge/tree/e8b4ea768128ab7e992de44adeec1377318b4fed/configs)。 9B 基于官方 4B 配置，调整 `hidden_size=4096`、`intermediate_size=12288` 和 `tie_word_embeddings=false`，保留 5 层 full attention、block size 16 和相同采集层。这里只支持离线、纯文本数据；Qwen3.5 的 target 保留原有多模态外层，采集文本路径。不包含在线训练或 RL rollout 加速。
+Qwen 使用同一固定版 SpecForge 和 SGLang **1.0.0**。4B 和 35B-A3B 的 Draft JSON 来自原版 [官方配置](https://github.com/sgl-project/SpecForge/tree/e8b4ea768128ab7e992de44adeec1377318b4fed/configs)。 9B 基于官方 4B 配置，调整 `hidden_size=4096`、`intermediate_size=12288` 和 `tie_word_embeddings=false`，保留 5 层 full attention、block size 16 和相同采集层。这里只支持离线、纯文本数据；Qwen3.5 的 target 保留原有多模态外层，采集文本路径。不包含在线训练或 RL rollout 加速。
 
 | `DFLASH_MODEL`    | Target 目录名     | Draft 层数 | Target 采集层     | Mask token |
 | ----------------- | ----------------- | ---------- | ----------------- | ---------- |
@@ -105,7 +119,7 @@ bash examples/specforge/scripts/run-qwen3.5-4b-dflash-offline.sh
 
 ## DeepSeek-V4 DSpark 运行入口
 
-选择与训练节点匹配的 [Relax CUDA dev 镜像](../../docker/README.md#specforge-training)，按文档完成 GPU 验证。
+按[训练镜像](#训练镜像)中的步骤完成 GPU 验证。
 
 使用模型脚本提交 DSpark 训练。
 
@@ -167,8 +181,8 @@ QS raw 任务先执行 `prepare_data`，再把规范 JSONL 交给同一个示例
 | `training/`                            | 初始化 draft，生成各节点的训练配置，通过 torchrun 启动 SpecForge rank，导出 checkpoint |
 | `training/dspark_v4/`                  | DeepSeek-V4 官方权重初始化、格式转换和 bundle                                          |
 
-在 Relax CUDA dev 镜像中，从仓库根目录运行离线训练的 CPU 测试。
+在 SpecForge 训练镜像中，从仓库根目录运行 CPU 测试。修改示例或其测试的 PR 会通过 [SpecForge 工作流](../../.github/workflows/specforge.yml) 在 CUDA 13 Hopper 派生镜像中运行同一套测试。
 
 ```bash
-python -m pytest -q tests/cpu/examples/specforge
+CUDA_VISIBLE_DEVICES="" python -m pytest -q -ra tests/cpu/examples/specforge
 ```

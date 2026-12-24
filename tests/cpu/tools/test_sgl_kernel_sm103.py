@@ -40,9 +40,7 @@ def build(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("target", ["103", "103a", "103f", "100f"])
 def test_kernel_accepts_blackwell_compatible_cubin_without_sources(build, monkeypatch, target):
-    elf = "Fatbin elf code:\n====\narch = sm_{}\n"
-    cubins = elf.format(target) if target == "100f" else elf.format("100a") + elf.format(target)
-    inspect = Mock(return_value=cubins)
+    inspect = Mock(return_value=f"Fatbin elf code:\n================\narch = sm_{target}\n")
     monkeypatch.setattr(kernel.subprocess, "check_output", inspect)
     kernel.main()
     build.commands.assert_not_called()
@@ -51,13 +49,13 @@ def test_kernel_accepts_blackwell_compatible_cubin_without_sources(build, monkey
     assert (build.root / "constraints.txt").read_text() == "sglang-kernel==0.4.7\n"
 
 
-@pytest.mark.parametrize("target", ["90a", "100a", "103a", "120a", "1030", "100foo"])
+@pytest.mark.parametrize("target", ["90a", "100a", "120a", "1030", "100foo"])
 def test_kernel_rejects_noncompatible_targets(monkeypatch, target):
     monkeypatch.setattr(
         kernel.subprocess, "check_output", lambda *a, **kw: f"Fatbin elf code:\n====\narch = sm_{target}\n"
     )
-    assert not kernel.has_blackwell_cubins([Path("common_ops.so")])
-    assert not kernel.has_blackwell_cubins([])
+    assert not kernel.has_sm103([Path("common_ops.so")])
+    assert not kernel.has_sm103([])
 
 
 def test_kernel_does_not_accept_hopper_variant_as_blackwell(build, monkeypatch):
@@ -70,7 +68,7 @@ def test_kernel_does_not_accept_hopper_variant_as_blackwell(build, monkeypatch):
             else "Fatbin elf code:\n====\narch = sm_100a\n"
         ),
     )
-    assert not kernel.has_blackwell_cubins(kernel.common_ops())
+    assert not kernel.has_sm103(kernel.common_ops())
 
 
 def test_kernel_checks_all_selected_libraries(monkeypatch):
@@ -78,7 +76,7 @@ def test_kernel_checks_all_selected_libraries(monkeypatch):
         side_effect=["Fatbin elf code:\n====\narch = sm_103a\n", "Fatbin elf code:\n====\narch = sm_100a\n"]
     )
     monkeypatch.setattr(kernel.subprocess, "check_output", inspect)
-    assert not kernel.has_blackwell_cubins([Path("one.so"), Path("two.so")])
+    assert not kernel.has_sm103([Path("one.so"), Path("two.so")])
 
 
 @pytest.mark.parametrize("layout", ["python/sglang/kernels/aot", "sgl-kernel"])
@@ -87,7 +85,7 @@ def test_kernel_rebuild_uses_matching_source_and_keeps_dependencies(build, monke
     monkeypatch.setattr(
         kernel.subprocess,
         "check_output",
-        Mock(side_effect=["Fatbin elf code:\n====\narch = sm_100a\n", "Fatbin elf code:\n====\narch = sm_100f\n"]),
+        Mock(side_effect=["Fatbin elf code:\n====\narch = sm_100a\n", "Fatbin elf code:\n====\narch = sm_103a\n"]),
     )
     kernel.main()
     assert build.commands.call_count == 2
@@ -107,7 +105,7 @@ def test_kernel_rebuild_still_verifies_result(build, monkeypatch):
     monkeypatch.setattr(
         kernel.subprocess, "check_output", lambda *args, **kw: "Fatbin elf code:\n====\narch = sm_100a\n"
     )
-    with pytest.raises(AssertionError, match="lacks SM100/SM103"):
+    with pytest.raises(AssertionError, match="still lacks SM103"):
         kernel.main()
 
 
@@ -176,4 +174,4 @@ def test_kernel_missing_blackwell_library_is_not_hopper_success(build):
 def test_kernel_does_not_accept_ptx_only_family_target(monkeypatch):
     output = "Fatbin ptx code:\n====\narch = sm_100f\nFatbin elf code:\n====\narch = sm_100a\n"
     monkeypatch.setattr(kernel.subprocess, "check_output", lambda *args, **kw: output)
-    assert not kernel.has_blackwell_cubins([Path("common_ops.so")])
+    assert not kernel.has_sm103([Path("common_ops.so")])
