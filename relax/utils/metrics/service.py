@@ -6,7 +6,7 @@ import threading
 from argparse import Namespace
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Optional, Union
 
 import wandb
 from fastapi import FastAPI, Request
@@ -50,13 +50,13 @@ class LogMetricRequest(BaseModel):
     step: int
     metric_name: str
     metric_value: Union[float, int, str, dict, list[dict]]
-    tags: Optional[Dict[str, str]] = None
+    tags: Optional[dict[str, str]] = None
 
 
 class LogMetricsBatchRequest(BaseModel):
     step: int
-    metrics: Dict[str, Union[float, int, str, dict, List[dict]]]
-    tags: Optional[Dict[str, str]] = None
+    metrics: dict[str, Union[float, int, str, dict, list[dict]]]
+    tags: Optional[dict[str, str]] = None
 
 
 class ReportStepRequest(BaseModel):
@@ -79,11 +79,11 @@ class MetricsBuffer:
         self._buffer = defaultdict(list)
         self._lock = threading.Lock()
 
-    def add_metric(self, step: int, metric_name: str, metric_value: Any, tags: Optional[Dict[str, str]] = None):
+    def add_metric(self, step: int, metric_name: str, metric_value: Any, tags: Optional[dict[str, str]] = None):
         with self._lock:
             self._buffer[step].append({"name": metric_name, "value": metric_value, "tags": tags or {}})
 
-    def get_metrics_for_step(self, step: int) -> List[Dict[str, Any]]:
+    def get_metrics_for_step(self, step: int) -> list[dict[str, Any]]:
         with self._lock:
             return self._buffer.get(step, [])
 
@@ -218,7 +218,7 @@ class MetricsService:
         wandb.define_metric("perf/*", step_metric="rollout/step")
 
     @app.post("/log_metric")
-    async def log_metric(self, request: LogMetricRequest) -> Dict[str, Any]:
+    async def log_metric(self, request: LogMetricRequest) -> dict[str, Any]:
         try:
             # Check if this is a timeline event
             if is_timeline_event(request.metric_value):
@@ -236,7 +236,7 @@ class MetricsService:
             return {"status": "error", "message": str(e)}
 
     @app.post("/log_metrics_batch")
-    async def log_metrics_batch(self, request: LogMetricsBatchRequest) -> Dict[str, Any]:
+    async def log_metrics_batch(self, request: LogMetricsBatchRequest) -> dict[str, Any]:
         try:
             timeline_events = []
             regular_metrics = {}
@@ -269,7 +269,7 @@ class MetricsService:
             return {"status": "error", "message": str(e)}
 
     @app.post("/report_step")
-    async def report_step(self, request: ReportStepRequest) -> Dict[str, Any]:
+    async def report_step(self, request: ReportStepRequest) -> dict[str, Any]:
         try:
             step = request.step
             metrics = self.metrics_buffer.get_metrics_for_step(step)
@@ -359,7 +359,7 @@ class MetricsService:
             logger.error(f"Failed to report step {request.step}: {e}")
             return {"status": "error", "message": str(e)}
 
-    async def _discover_sglang_engines(self) -> Dict[str, Any]:
+    async def _discover_sglang_engines(self) -> dict[str, Any]:
         # MetricsService starts before Rollout. Resolve lazily and retry on
         # later scrapes if the application is not available yet.
         task = self._rollout_handle_task
@@ -381,7 +381,7 @@ class MetricsService:
         body = await self._sglang_exporter.scrape()
         return Response(content=body, headers={"Content-Type": CONTENT_TYPE_LATEST})
 
-    async def finish_tracking(self) -> Dict[str, Any]:
+    async def finish_tracking(self) -> dict[str, Any]:
         """Persist queued tracking events after successful training, before
         Serve exits.
 
@@ -391,7 +391,7 @@ class MetricsService:
         """
         if self._tracking_finish_task is None:
 
-            def close_backends() -> Dict[str, str]:
+            def close_backends() -> dict[str, str]:
                 results = {}
                 for name in ("tensorboard", "clearml"):
                     if name not in self._adapters:
@@ -422,7 +422,7 @@ class MetricsService:
         }
 
     @app.get("/health")
-    async def health(self) -> Dict[str, Any]:
+    async def health(self) -> dict[str, Any]:
         """Health check endpoint for the metrics service."""
         return {
             "status": "healthy",
@@ -432,15 +432,15 @@ class MetricsService:
         }
 
     @app.get("/query_metrics")
-    async def query_metrics(self, step: Optional[int] = None) -> Dict[str, Any]:
+    async def query_metrics(self, step: Optional[int] = None) -> dict[str, Any]:
         return {"status": "success", "message": "Metrics retrieval not fully implemented", "metrics": {}}
 
     @app.post("/clear_metrics")
-    async def clear_metrics(self, request: ClearMetricsRequest) -> Dict[str, Any]:
+    async def clear_metrics(self, request: ClearMetricsRequest) -> dict[str, Any]:
         return {"status": "success", "message": "Metrics cleared"}
 
     @app.post("/log_error")
-    async def log_error(self, request: LogErrorRequest) -> Dict[str, Any]:
+    async def log_error(self, request: LogErrorRequest) -> dict[str, Any]:
         """Log error with traceback to Apprise notification service.
 
         This endpoint is used to report runtime errors during training/inference.
@@ -467,7 +467,7 @@ class MetricsService:
             logger.error(f"Failed to send error notification: {e}")
             return {"status": "error", "message": str(e)}
 
-    def get_service_metrics(self) -> Dict[str, Any]:
+    def get_service_metrics(self) -> dict[str, Any]:
         return {
             "service": "metrics",
             "adapters_configured": list(self._adapters.keys()),

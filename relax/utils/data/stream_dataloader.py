@@ -5,10 +5,11 @@ import logging
 import pickle
 import time
 from argparse import Namespace
+from collections.abc import Callable
 from concurrent.futures import CancelledError
 from functools import partial
 from threading import Event
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Optional
 
 import torch
 import torch.distributed as dist
@@ -305,7 +306,7 @@ class MicroBatchListIterator:
 
     def __init__(
         self,
-        mbs: List[Tuple[Dict[str, Any], Any]],
+        mbs: list[tuple[dict[str, Any], Any]],
         dummy_after: int | None = None,
         loss_scale: float | None = None,
     ) -> None:
@@ -318,7 +319,7 @@ class MicroBatchListIterator:
         self.offset = 0
         return self
 
-    def __next__(self) -> Tuple[Dict[str, Any], Any]:
+    def __next__(self) -> tuple[dict[str, Any], Any]:
         if self.offset >= len(self.mbs):
             raise StopIteration
         batch, meta = self.mbs[self.offset]
@@ -333,7 +334,7 @@ class MicroBatchListIterator:
         self.offset += 1
         return out, meta
 
-    def get_buffer(self) -> List[Tuple[Dict[str, Any], Any]]:
+    def get_buffer(self) -> list[tuple[dict[str, Any], Any]]:
         """Return cached batches, including VPP alignment padding."""
         return self.mbs
 
@@ -343,7 +344,7 @@ class MicroBatchListIterator:
         return
 
 
-def split_dict(data_dict: Dict[str, Any], batch_meta, micro_batch_size: int) -> List[Tuple[Dict[str, Any], Any]]:
+def split_dict(data_dict: dict[str, Any], batch_meta, micro_batch_size: int) -> list[tuple[dict[str, Any], Any]]:
     """Split a batched dictionary into a list of smaller micro-batch
     dictionaries.
 
@@ -376,8 +377,8 @@ def split_dict(data_dict: Dict[str, Any], batch_meta, micro_batch_size: int) -> 
     total_size = batch_meta.size
     num_chunks = (total_size + micro_batch_size - 1) // micro_batch_size
 
-    result: List[Tuple[Dict[str, Any], Any]] = []
-    batch_meta_list: List = batch_meta.chunk(num_chunks)
+    result: list[tuple[dict[str, Any], Any]] = []
+    batch_meta_list: list = batch_meta.chunk(num_chunks)
     for i in range(num_chunks):
         start = i * micro_batch_size
         end = start + micro_batch_size
@@ -664,13 +665,13 @@ def _encode_multimodal_inputs(mm_list):
     are deliberately kept out of the pickle so ``broadcast_object_list`` only
     serialises kilobytes instead of gigabytes.
     """
-    spec: List[Any] = []
-    tensors: List[torch.Tensor] = []
+    spec: list[Any] = []
+    tensors: list[torch.Tensor] = []
     for sample in mm_list:
         if sample is None:
             spec.append(None)
             continue
-        entry: Dict[str, Any] = {}
+        entry: dict[str, Any] = {}
         for key, val in sample.items():
             if isinstance(val, torch.Tensor):
                 entry[key] = {"t": "tensor", "dtype": val.dtype, "shape": tuple(val.shape)}
@@ -692,13 +693,13 @@ def _broadcast_multimodal_inputs(spec, send_tensors, is_src, cuda_dev, broadcast
     if spec is None:
         return None
 
-    out: List[Any] = []
+    out: list[Any] = []
     idx = 0
     for entry in spec:
         if entry is None:
             out.append(None)
             continue
-        sample: Dict[str, Any] = {}
+        sample: dict[str, Any] = {}
         for key, enc in entry.items():
             if enc["t"] == "tensor":
                 src_t = send_tensors[idx] if is_src else None
@@ -707,7 +708,7 @@ def _broadcast_multimodal_inputs(spec, send_tensors, is_src, cuda_dev, broadcast
                     src_t, is_src, enc["dtype"], enc["shape"], cuda_dev, broadcast_pp
                 ).cpu()
             elif enc["t"] == "list":
-                items: List[Any] = []
+                items: list[Any] = []
                 for sub in enc["items"]:
                     src_t = send_tensors[idx] if is_src else None
                     idx += 1
@@ -1071,14 +1072,14 @@ def get_data_from_transfer_queue(
     # routed_experts handling).
     has_multimodal = "multimodal_train_inputs" in data_fields
     mm_spec = None
-    mm_send_tensors: List[torch.Tensor] = []
+    mm_send_tensors: list[torch.Tensor] = []
 
     if has_multimodal and not per_rank_fetch and should_fetch and rollout_data[0] is not None:
         td = rollout_data[0]
         if isinstance(td, TensorDict) and "multimodal_train_inputs" in td.keys():
             from tensordict.tensorclass import NonTensorData
 
-            mm_list: List[Any] = []
+            mm_list: list[Any] = []
             for item in list(td["multimodal_train_inputs"]):
                 raw = item.data if isinstance(item, NonTensorData) else item
                 if raw is None:
@@ -1213,7 +1214,7 @@ def get_data_from_transfer_queue(
     # If the received object is a Tensordict, convert it into a plain Python
     # dict so downstream code can mix tensors and Python lists freely.
     if isinstance(rollout_data, TensorDict):
-        new_rollout_data: Dict[str, Any] = {}
+        new_rollout_data: dict[str, Any] = {}
         for k, v in rollout_data.items():
             # Keep scalar metadata as Python values across the TensorDict boundary,
             # including NestedTensor values reconstructed by TransferQueue.
@@ -1558,7 +1559,7 @@ class StreamingTQIterator:
         self,
         args,
         tq_client,
-        data_fields: List[str],
+        data_fields: list[str],
         rollout_id: int,
         token_budget: int,
         loss_scale: float,
@@ -1612,12 +1613,12 @@ class StreamingTQIterator:
         self._batch_index: int = start_batch_index
         self._mb_count: int = 0
         # Per-mb timing: (tq_wait_s, compute_start_s) — compute time logged externally.
-        self._tq_wait_times: List[float] = []
+        self._tq_wait_times: list[float] = []
         # Buffer of (batch_dict, meta) tuples — populated by __next__ so that
         # get_buffer() can be used for end-of-rollout logging (mirrors MicroBatchListIterator).
-        self._buffer: List[Tuple[Dict[str, Any], Any]] = []
+        self._buffer: list[tuple[dict[str, Any], Any]] = []
         # Train-only dummy template: retain at most the latest device batch.
-        self._last_real_batch: Optional[Tuple[Dict[str, Any], Any]] = None
+        self._last_real_batch: Optional[tuple[dict[str, Any], Any]] = None
 
         # ── cross-DP micro-batch alignment (dummy padding) ───────────────
         # With dynamic batch + DP>1, each DP packs a different number of
@@ -1644,7 +1645,7 @@ class StreamingTQIterator:
 
             self._prefetch_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stream-tq-prefetch")
 
-    def _sampling_config(self, batch_index: int) -> Dict[str, Any]:
+    def _sampling_config(self, batch_index: int) -> dict[str, Any]:
         return {
             "dp_rank": self.dp_rank,
             "dp_size": self.dp_size,
@@ -1660,7 +1661,7 @@ class StreamingTQIterator:
         }
 
     @staticmethod
-    def _num_samples(data: Dict[str, Any]) -> int:
+    def _num_samples(data: dict[str, Any]) -> int:
         for key in ("tokens", "total_lengths", "response_lengths", "loss_masks"):
             value = data.get(key)
             if value is not None:
@@ -1717,7 +1718,7 @@ class StreamingTQIterator:
         dist.all_reduce(t, op=dist.ReduceOp.MAX, group=dp_cp_group)
         return int(t.item())
 
-    def _make_dummy_batch(self) -> Tuple[Dict[str, Any], Any]:
+    def _make_dummy_batch(self) -> tuple[dict[str, Any], Any]:
         """Build a dummy micro-batch from the last real one, tagged so the loss
         contributes zero gradient (keeps all DP ranks at the same micro-batch
         count)."""
@@ -1740,7 +1741,7 @@ class StreamingTQIterator:
         dummy["micro_batch_index"] = self._mb_count - 1
         return dummy, meta
 
-    def _emit_dummy_batch(self) -> Tuple[Dict[str, Any], Any]:
+    def _emit_dummy_batch(self) -> tuple[dict[str, Any], Any]:
         """Emit one zero-grad dummy micro-batch for a DUMMY round (this dp is
         short this round but another dp still has a real slice).
 
@@ -1760,7 +1761,7 @@ class StreamingTQIterator:
             )
         return self._make_dummy_batch()
 
-    def _finish_real_batches(self, reason: str) -> Tuple[Dict[str, Any], Any]:
+    def _finish_real_batches(self, reason: str) -> tuple[dict[str, Any], Any]:
         # Real data exhausted. Align mb count across DP ranks: MAX-reduce the
         # real count, then enter the dummy-padding phase so every DP yields the
         # same total number of micro-batches.
@@ -1793,10 +1794,10 @@ class StreamingTQIterator:
 
     def _emit_data_batch(
         self,
-        data: Dict[str, Any],
+        data: dict[str, Any],
         meta: Any,
         tq_wait: float,
-    ) -> Tuple[Dict[str, Any], Any]:
+    ) -> tuple[dict[str, Any], Any]:
         n_samples = self._num_samples(data)
         if n_samples <= 0:
             raise RuntimeError(
@@ -1867,7 +1868,7 @@ class StreamingTQIterator:
         # A shallow copy keeps the original rows intact for metrics and dummy padding.
         return {**data, "micro_batch_index": self._mb_count - 1}, meta
 
-    def __next__(self) -> Tuple[Dict[str, Any], Any]:
+    def __next__(self) -> tuple[dict[str, Any], Any]:
         # Dummy-padding phase: real data exhausted, emit dummies up to k_global.
         if self._dummies_remaining is not None:
             if self._dummies_remaining <= 0:
@@ -1967,7 +1968,7 @@ class StreamingTQIterator:
         except Exception:
             pass
 
-    def get_buffer(self) -> List[Tuple[Dict[str, Any], Any]]:
+    def get_buffer(self) -> list[tuple[dict[str, Any], Any]]:
         """Return all micro-batches emitted so far — used for end-of-rollout
         logging."""
         return self._buffer
@@ -1982,5 +1983,5 @@ class StreamingTQIterator:
         return self._mb_count
 
     @property
-    def tq_wait_times(self) -> List[float]:
+    def tq_wait_times(self) -> list[float]:
         return self._tq_wait_times

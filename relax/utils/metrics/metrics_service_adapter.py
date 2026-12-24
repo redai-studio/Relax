@@ -2,7 +2,7 @@
 
 from argparse import Namespace
 from copy import deepcopy
-from typing import Any, Dict, Optional
+from typing import Any, Optional
 
 from loguru import logger
 
@@ -39,7 +39,7 @@ class MetricsServiceAdapter:
         if self._timeline_enabled:
             logger.info(f"MetricsServiceAdapter: Timeline tracing enabled, dump dir: {args.timeline_dump_dir}")
 
-    def log(self, metrics: Dict[str, Any], step_key: str = "step") -> bool:
+    def log(self, metrics: dict[str, Any], step_key: str = "step") -> bool:
         """Queue a snapshot; True means accepted, not delivered.
 
         Flush waits for delivery.
@@ -73,7 +73,7 @@ class MetricsServiceAdapter:
             return self._reporter.submit(self._send_metrics, step, deepcopy(_sanitize_for_json(metrics_to_send)))
         return self._send_metrics(step, metrics_to_send)
 
-    def _send_metrics(self, step: int, metrics: Dict[str, Any]) -> bool:
+    def _send_metrics(self, step: int, metrics: dict[str, Any]) -> bool:
         result = self.client.log_metrics_batch(step, metrics, immediate=True)
         if not result:
             logger.error(f"MetricsServiceAdapter: Failed to log metrics for step {step}")
@@ -113,7 +113,7 @@ class MetricsServiceAdapter:
             return True
         return reporter.close()
 
-    def direct_log(self, step: int, metrics: Dict[str, Any]) -> Dict[str, Any]:
+    def direct_log(self, step: int, metrics: dict[str, Any]) -> dict[str, Any]:
         # This API returns the server response, so retain its blocking contract.
         if self._reporter is not None:
             self._reporter.drain()
