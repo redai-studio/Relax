@@ -1,0 +1,37 @@
+name: Scale external runners
+
+on:
+  schedule:
+    - cron: "3-59/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Preview label changes without applying them
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scale-external-runners
+  cancel-in-progress: false
+
+jobs:
+  scale:
+    if: >-
+      github.repository == 'redai-studio/Relax' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/ci
+      - uses: actions/github-script@v8
+        with:
+          github-token: ${{ secrets.CI_RUNNER_TOKEN }}
+          script: |
+            const { scaleRunners } = await import(`${process.env.GITHUB_WORKSPACE}/.github/ci/scale-runners.mjs`);
+            await scaleRunners({ github, context, core, dryRun: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run }} });

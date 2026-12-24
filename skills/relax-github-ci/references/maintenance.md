@@ -8,6 +8,8 @@
 | `.github/actions/ci-commands/` | Comment commands using workflow `GITHUB_TOKEN` |
 | `.github/workflows/pr-welcome.yml` | Resolve PRs, publish runner pool decisions and label new PRs |
 | `.github/workflows/select-runners.yml` | Choose the runner pool for unit and integration tests |
+| `.github/workflows/scale-runners.yml` | Adjust the `external` labels on repository runners every ten minutes |
+| `.github/ci/scale-runners.mjs` | Measure demand and plan label changes separately for H20 and 910C |
 | `.github/actions/pr-welcome/` | Welcome publisher, live merge requirements and bilingual Markdown template |
 | `.github/workflows/review-signal.yml` | Unprivileged review event relay; consumers subscribe to `Review Signal` via `workflow_run` |
 | Secret `WELCOME_BOT_TOKEN` | Credential belonging to the welcome bot, with permission to write PR comments and read team membership (`read:org`, or organization Members read for a fine-grained token) |
@@ -27,16 +29,22 @@ The comment shows the contribution guide first, CI commands second and merge req
 
 ## Contributor labels and shared runners
 
-1. In repository **Settings → Actions → Runners**, add the permanent `external` label to the six runners on H20 M01 and to 910C R01–R02. Verify that both hardware pools have online runners with this label after replacing or re-registering runners. The workflows need no runner administration credentials.
+1. Set the Actions secret `CI_RUNNER_TOKEN` to a fine-grained token limited to this repository with **Actions: read** and **Administration: write**. Only **Scale external runners** needs this token. If an online pool has no `external` label, the next scaling run adds it.
 2. Set the repository Actions variable `CI_CONTRIBUTORS` to JSON such as `{"members":["alice"],"partners":{"Ascend":["bob"],"AMD":[]},"agents":["example-bot"]}`. Login matching ignores case. Members and agents receive no contributor label. Use plain names as keys in `partners`. The welcome workflow adds the prefix automatically, producing labels such as `partner: Ascend` and `partner: AMD`. All three groups can use every compatible runner. Other PR authors receive `External Contributor`. An unset variable leaves routing disabled. Only include public GitHub logins and partner names, as the variable can appear in workflow logs.
 
 **Welcome Contributors** reads the variable from trusted default-branch code on `pull_request_target`. Its `resolve` job uses `GITHUB_TOKEN` to publish the author's runner pool as a commit status for the PR number and head SHA on `opened`, `reopened` and `synchronize`. Only `opened` adds a contributor label. Rerunning that event can restore a missing label. Review and CI completion events only refresh the welcome comment.
 
 After changing the roster, rerun **Welcome Contributors** for the current head's opening, reopening or push event before rerunning the whole test workflow. Update any existing PR labels manually.
 
-Each unit or integration test workflow selects its runner pool once in **Select runners** using Beijing time (UTC+8). From 08:00 until 23:00, the selector waits up to about a minute for the status. External PRs and PRs with a missing decision require the additional `external` runner label. From 23:00 until 08:00, the selector skips the status lookup and opens all compatible runners to every PR. Pushes and manual dispatches always use all compatible runners.
+Each unit or integration test workflow selects its runner pool once in **Select runners**. External PRs and PRs with a missing decision require `external` at all hours. Members, partners, agents, pushes and manual dispatches can use every compatible runner. Jobs that are already queued keep their requested labels and can run as soon as a matching runner becomes available.
 
-Queued jobs keep their original runner requirements across both time boundaries. A full workflow rerun reevaluates the time. Rerunning a single job can reuse the previous runner selection. Runner labels control scheduling only. The 910C runners share a device pool.
+## Scaling external runners
+
+**Scale external runners** runs on the default branch every ten minutes. For each hardware pool it counts queued and running jobs from the latest unit and integration test attempts, including CPU jobs on H20. Each internal job reserves one slot in the calculation. The remaining online runners can serve external demand, with at least one shared runner per online pool. For example, four internal H20 jobs and ten external jobs on twelve runners yield eight shared runners.
+
+The workflow prefers runners already serving external jobs, then idle runners. It adds labels before removing them and leaves running jobs alone. A shared runner can still pick up internal jobs. Accelerator locks can limit concurrency on the same host.
+
+Run **Scale external runners** manually on the default branch with `dry-run` enabled to inspect the counts and planned changes. Disable `dry-run` to apply immediately. Verify the labels under **Settings → Actions → Runners**. If the workflow is disabled or fails, the labels already applied remain in place.
 
 ## Validation
 
