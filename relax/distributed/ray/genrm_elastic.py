@@ -124,6 +124,7 @@ class GenRMElasticPool:
     ) -> None:
         self._condition = Condition()
         self._cleanup_lock = Lock()
+        self._has_local_baseline = baseline_count > 0
         self._baseline = baseline
         self._offloaded_baseline = False
         self._extra: dict[int, ElasticReplica] = {}
@@ -283,7 +284,7 @@ class GenRMElasticPool:
     ) -> tuple[dict, str | None]:
         urls = tuple(dict.fromkeys(normalize_engine_addr(url) for url in engine_urls)) if target == 0 else ()
         with self._condition:
-            if self._closed or self._baseline_count == 0:
+            if self._closed or not self._has_local_baseline:
                 return {"status": "INVALID", "error_message": "GenRM scaling requires a local baseline"}, None
             if (not target and not urls) or (target and target < self._baseline_count):
                 return {
@@ -684,7 +685,17 @@ class GenRMElasticPool:
             return
 
         removed, failed = [], []
+        graceful_target = request.num_replicas > 0 and not request.force
         for rank, replica in selected.items():
+            # A baseline can disappear during drain or while retiring an earlier sibling.
+            # Probe outside the routing lock, then recheck the target before restoring.
+            if graceful_target and not self._target_reached():
+                self._fence_evictions([replica], require_response=True)
+                with self._condition:
+                    if not self._closed and not replica.needs_fence and not self._target_reached():
+                        self._extra[rank] = self._retiring.pop(rank)
+                        request.selected_engines = [e for e in request.selected_engines if e != f"engine_{rank}"]
+                        continue
             try:
                 self._retire(replica, deadline)
             except Exception:
@@ -695,8 +706,12 @@ class GenRMElasticPool:
         with self._condition:
             request.removed_engines = removed
             request.failed_engines = failed
-            status = ScaleInStatus.FAILED if failed else ScaleInStatus.COMPLETED
-            self._complete(operation, status, f"{len(failed)} GenRM replicas could not be removed" if failed else "")
+            if failed:
+                self._complete(operation, ScaleInStatus.FAILED, f"{len(failed)} GenRM replicas could not be removed")
+            elif graceful_target and not self._target_reached():
+                self._complete(operation, ScaleInStatus.FAILED, "GenRM capacity fell below target during scale-in")
+            else:
+                self._complete(operation, ScaleInStatus.COMPLETED)
 
     def _force_retirement(self, replicas: dict[int, ElasticReplica]) -> None:
         for replica in replicas.values():

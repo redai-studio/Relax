@@ -47,16 +47,17 @@ def admit_extra(pool, rid):
     assert pool.admit(rid) == EXTRA
 
 
-def test_degraded_baseline_reserves_original_ranks():
+@pytest.mark.parametrize("count", [1, 2])
+def test_degraded_baseline_reserves_original_ranks(count):
     from relax.distributed.ray.genrm import GenRMManager
 
     manager = object.__new__(GenRMManager.__ray_metadata__.modified_class)
     manager._log_prefix = "judge"
     manager._onloaded = True
     manager.nodes_per_engine = 1
-    manager.all_engines = [Mock(), Mock()]
-    manager._engine_addr_and_ports = {i: {"host": "judge", "port": i + 1} for i in range(2)}
-    pool = manager._elastic = GenRMElasticPool(2, manager._baseline_endpoints())
+    manager.all_engines = [Mock() for _ in range(count)]
+    manager._engine_addr_and_ports = {i: {"host": "judge", "port": i + 1} for i in range(count)}
+    pool = manager._elastic = GenRMElasticPool(count, manager._baseline_endpoints())
     manager._fanout = Mock(side_effect=[[0], []])
 
     def retire(dead):
@@ -66,13 +67,14 @@ def test_degraded_baseline_reserves_original_ranks():
     manager._retire_engines = retire
     manager._init_engines = Mock()  # First recovery leaves rank 0 dead.
     manager.offload()
-    assert pool.describe()["offloaded_replicas"] == 1 and not pool.describe()["engines"]
-    manager.onload()
-    assert pool.describe()["min_replicas"] == 1
-    assert scale(pool, 2)["status"] == "ACTIVE"
+    assert pool.describe()["offloaded_replicas"] == count - 1 and not pool.describe()["engines"]
+    if count > 1:
+        manager.onload()  # Degraded reload.
+    assert pool.describe()["min_replicas"] == count - 1
+    assert scale(pool, count)["status"] == "ACTIVE"
     manager.all_engines[0] = Mock()
     manager.onload()
-    assert {row["rank"] for row in pool.describe()["engines"]} == {0, 1, 2}
+    assert {row["rank"] for row in pool.describe()["engines"]} == set(range(count + 1))
 
 
 def test_new_replica_absorbs_backlog(pool):
@@ -100,8 +102,8 @@ def test_force_shrink_includes_quarantined_replicas(pool, expanded, before_reser
     assert pool.describe()["draining_replicas"] == 0
 
 
-@pytest.mark.parametrize("stop", [False, True])
-def test_drain_wakes_on_finish_or_shutdown(pool, expanded, stop, monkeypatch):
+@pytest.mark.parametrize("outcome", ["finish", "shutdown", "degraded", "evicted"])
+def test_drain_wakes_on_finish_or_shutdown(pool, expanded, outcome, monkeypatch):
     admit_extra(pool, "busy")
     waiting, wait = Event(), pool._condition.wait_for
 
@@ -116,13 +118,20 @@ def test_drain_wakes_on_finish_or_shutdown(pool, expanded, stop, monkeypatch):
         assert waiting.wait(2) and pool.status("in", op)["status"] == "DRAINING"
         assert [pool.admit(rid) for rid in ("new", "new2")] == [BASELINE, BASELINE]
         expanded.retire_elastic.assert_not_called()
-        if stop:
+        if outcome in {"degraded", "evicted"}:
+            pool.publish_baseline({}, offloaded=True)
+            expanded.eviction_requested.return_value = outcome == "evicted"
+        if outcome == "shutdown":
             pool.stop_admission()
         else:
             pool.finish("busy")
         done.result(timeout=2)
-    assert pool.status("in", op)["status"] == ("FAILED" if stop else "COMPLETED")
-    assert expanded.retire_elastic.call_count == (0 if stop else 1)
+    result = pool.status("in", op)
+    assert result["status"] == ("FAILED" if outcome in {"shutdown", "evicted"} else "COMPLETED")
+    assert expanded.retire_elastic.call_count == int(outcome in {"finish", "evicted"})
+    if outcome == "degraded":
+        assert not result["selected_engines"] and pool.admit("next") == EXTRA
+        assert scale(pool, 0, direction="in", engine_urls=("judge-b:16500",), force=True)["status"] == "COMPLETED"
 
 
 @pytest.mark.parametrize("evicted", [False, True])
