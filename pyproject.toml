@@ -224,7 +224,7 @@ select = [
     # "RUF100",
 
     # Flake8-raise
-    # "RSE",
+    "RSE",
 
     # Refurb
     "FURB105",

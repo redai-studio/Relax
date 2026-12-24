@@ -20,7 +20,7 @@ the per-scorer modules (currently only pickscore).
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Mapping, Protocol, Sequence, Tuple, runtime_checkable
+from typing import Any, Mapping, Protocol, Sequence, runtime_checkable
 
 import torch
 
@@ -58,25 +58,25 @@ class RewardRequest(dict):
 class GenerativeRewardScorer(Protocol):
     """Media-tensor batch scorer (design doc 7.3)."""
 
-    required_tracks: Tuple[str, ...]
+    required_tracks: tuple[str, ...]
 
     def onload(self) -> None: ...
 
-    def score_batch(self, requests: List[RewardRequest]) -> Dict[str, List[float]]:
+    def score_batch(self, requests: list[RewardRequest]) -> dict[str, list[float]]:
         """Return ``{component_name: [score per request]}``."""
         ...
 
     def offload(self) -> None: ...
 
 
-def load_track_uris(request: Mapping[str, Any], track: str) -> List[str]:
+def load_track_uris(request: Mapping[str, Any], track: str) -> list[str]:
     """Return the artifact URIs of a given track in a reward request.
 
     Reads the candidate's ``outputs`` manifest entries (as attached by the
     native generation driver) and filters by ``ArtifactTrack.track``. The only
     task on this branch is t2i, so the only track emitted today is ``image``.
     """
-    uris: List[str] = []
+    uris: list[str] = []
     for out in request.get("outputs", []) or []:
         if out.get("track") == track and out.get("uri"):
             uris.append(out["uri"])
@@ -95,7 +95,7 @@ class BaseGenerativeScorer:
     worse failure.
     """
 
-    required_tracks: Tuple[str, ...] = ()
+    required_tracks: tuple[str, ...] = ()
 
     def __init__(self, args, *, allow_cuda: bool = True) -> None:
         self.args = args
@@ -124,7 +124,7 @@ class BaseGenerativeScorer:
         if self._allow_cuda and torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-    def score_batch(self, requests: List[RewardRequest]) -> Dict[str, List[float]]:  # pragma: no cover
+    def score_batch(self, requests: list[RewardRequest]) -> dict[str, list[float]]:  # pragma: no cover
         raise NotImplementedError
 
 
@@ -135,13 +135,13 @@ class BaseGenerativeScorer:
 
 def combine_group_advantages(
     component_rewards: Mapping[str, Sequence[float]],
-    group_indices: List[List[int]],
+    group_indices: list[list[int]],
     component_weights: Mapping[str, float],
     *,
     required_components: Sequence[str],
     std_normalization: bool = True,
     advantage_std_mode: str | None = None,
-) -> Tuple[List[float], bool]:
+) -> tuple[list[float], bool]:
     """Normalize + weight-combine reward components into per-sample advantages.
 
     ``advantage_std_mode`` is explicit when set:
@@ -160,7 +160,7 @@ def combine_group_advantages(
     for comp in required_components:
         if comp not in component_rewards:
             raise ValueError(f"generative reward: required component {comp!r} missing from scorer output.")
-    tensors: Dict[str, torch.Tensor] = {}
+    tensors: dict[str, torch.Tensor] = {}
     for name, values in component_rewards.items():
         t = torch.tensor(values, dtype=torch.float32)
         if not torch.isfinite(t).all():
@@ -187,7 +187,7 @@ def compute_reward_metrics(
     degenerate: bool,
     primary: str | None = None,
     valid_mask: Sequence[bool] | None = None,
-) -> Dict[str, float]:
+) -> dict[str, float]:
     """Pure reward/advantage statistics for observability (design doc 11.2).
 
     Emits per-component ``reward/<c>_{mean,std,min,max}``, the combined
@@ -196,7 +196,7 @@ def compute_reward_metrics(
     std of the primary component, i.e. the exact quantity whose collapse below
     ``_ADV_VARIANCE_FLOOR`` makes a round degenerate (``loss=0`` no-op step).
     """
-    metrics: Dict[str, float] = {}
+    metrics: dict[str, float] = {}
     valid = [True] * len(advantages) if valid_mask is None else [bool(value) for value in valid_mask]
     for comp, vals in component_rewards.items():
         t = torch.tensor([float(value) for value, keep in zip(vals, valid) if keep], dtype=torch.float32)
@@ -227,7 +227,7 @@ def compute_reward_metrics(
     return metrics
 
 
-def score_samples(args, samples) -> Dict[str, List[float]]:
+def score_samples(args, samples) -> dict[str, list[float]]:
     """Batch-score candidates and return raw per-component rewards.
 
     The training hook (:func:`post_process`) additionally group-normalizes and
@@ -235,7 +235,7 @@ def score_samples(args, samples) -> Dict[str, List[float]]:
     component scores, so this exposes the scoring half on its own. Reuses the
     same cached reward manager, so eval does not reload the scorer.
     """
-    flat: List[Sample] = _flatten(samples)
+    flat: list[Sample] = _flatten(samples)
     if not flat:
         return {}
     manager = _get_manager(args)
@@ -250,11 +250,11 @@ def score_samples(args, samples) -> Dict[str, List[float]]:
     return component_rewards
 
 
-def post_process(args, samples) -> List[float]:
+def post_process(args, samples) -> list[float]:
     """``custom_reward_post_process_path`` entry point (design doc 11.2)."""
     if (args.sampling_config or {}).get("algorithm") != "art":
         return _post_process_grpo(args, samples)
-    flat: List[Sample] = _flatten(samples)
+    flat: list[Sample] = _flatten(samples)
     manager = _get_manager(args)
     requests = [_build_reward_request(args, s) for s in flat]
     try:
@@ -317,7 +317,7 @@ def post_process(args, samples) -> List[float]:
         return [0.0] * len(flat)
 
 
-def _log_reward_metrics(args, flat: List[Sample], metrics: Dict[str, float]) -> None:
+def _log_reward_metrics(args, flat: list[Sample], metrics: dict[str, float]) -> None:
     """Emit reward metrics via the framework tracking sink.
 
     ``post_process`` has no ``rollout_id`` argument, but the native generation
@@ -383,7 +383,7 @@ def _advantage_std_mode(args) -> str:
     return "group" if bool(args.grpo_std_normalization) else "none"
 
 
-def _advantage_std_mode_metrics(mode: str) -> Dict[str, float]:
+def _advantage_std_mode_metrics(mode: str) -> dict[str, float]:
     return {
         f"reward/advantage_std_mode_{candidate}": 1.0 if mode == candidate else 0.0
         for candidate in flow_grpo.ADVANTAGE_STD_MODES
@@ -398,14 +398,14 @@ def _validate_reward_lengths(component_rewards: Mapping[str, Sequence[float]], e
             )
 
 
-def _flatten(samples) -> List[Sample]:
+def _flatten(samples) -> list[Sample]:
     if samples and isinstance(samples[0], list):
         return [s for group in samples for s in group]
     return list(samples)
 
 
-def _group_index_lists(flat: List[Sample]) -> List[List[int]]:
-    groups: Dict[int, List[int]] = {}
+def _group_index_lists(flat: list[Sample]) -> list[list[int]]:
+    groups: dict[int, list[int]] = {}
     for pos, s in enumerate(flat):
         tm = s.train_metadata or {}
         gi = int(tm.get("group_index", s.group_index if s.group_index is not None else 0))
@@ -437,7 +437,7 @@ def _build_reward_request(args, sample: Sample) -> RewardRequest:
     return request
 
 
-def _release_memory_images(requests: List[RewardRequest]) -> None:
+def _release_memory_images(requests: list[RewardRequest]) -> None:
     from relax.engine.rollout.native_generation import get_cached_candidate_image
 
     for request in requests:
@@ -448,10 +448,10 @@ def _release_memory_images(requests: List[RewardRequest]) -> None:
 # One manager per distinct scorer configuration. Keyed on the config itself, not
 # on ``id(args)``: CPython reuses the id of a collected object, so an args
 # namespace that went away could hand its scorer to an unrelated config.
-_MANAGER_CACHE: Dict[Tuple[Any, ...], Any] = {}
+_MANAGER_CACHE: dict[tuple[Any, ...], Any] = {}
 
 
-def _manager_cache_key(args) -> Tuple[Any, ...]:
+def _manager_cache_key(args) -> tuple[Any, ...]:
     return tuple(
         str(getattr(args, name, None))
         for name in ("reward_runtime", "reward_scorer_path", "reward_model_path", "reward_endpoint")
@@ -479,11 +479,11 @@ def _get_manager(args):
     return _MANAGER_CACHE[key]
 
 
-def _post_process_grpo(args, samples) -> List[float]:
+def _post_process_grpo(args, samples) -> list[float]:
     """``custom_reward_post_process_path`` entry point (design doc 11.2)."""
     import time
 
-    flat: List[Sample] = _flatten(samples)
+    flat: list[Sample] = _flatten(samples)
     manager = _get_manager(args)
 
     requests = [_build_reward_request(args, s) for s in flat]

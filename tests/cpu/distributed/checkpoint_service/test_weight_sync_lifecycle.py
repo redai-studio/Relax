@@ -578,9 +578,22 @@ def test_rollout_health_can_probe_without_generating(monkeypatch, generate):
     engine = cls.__new__(cls)
     engine.base_url = "http://engine"
     request = Mock()
+    request.return_value.json.return_value = {"internal_states": [{"ok": True}]}
     monkeypatch.setattr(device_direct.requests, "get", request)
     assert engine.health(timeout=7, generate=generate)
     request.assert_called_once_with(f"http://engine/{'health_generate' if generate else 'get_server_info'}", timeout=7)
+
+
+def test_rollout_health_rejects_empty_internal_states_from_server_info(monkeypatch):
+    cls = device_direct.RolloutEngine.__ray_metadata__.modified_class
+    engine = cls.__new__(cls)
+    engine.rank = 0
+    engine.base_url = "http://engine"
+    request = Mock()
+    request.return_value.json.return_value = {"internal_states": []}
+    monkeypatch.setattr(device_direct.requests, "get", request)
+    with pytest.raises(RuntimeError, match="empty internal_states"):
+        engine.health(timeout=5, generate=False)
 
 
 @pytest.mark.parametrize(
@@ -651,3 +664,61 @@ def test_dcs_namespace_failure_is_shared_before_weights_or_resume(rollout_backen
         backend.update_weights_for_rollout(rollout_only=True)
     assert "push" not in events
     assert ("/continue_generation", None) not in events
+
+
+def test_steady_reuse_uses_lightweight_healthcheck_and_avoids_duplicate_create(monkeypatch):
+    backend = object.__new__(device_direct.DeviceDirectBackend)
+    backend.args = SimpleNamespace(
+        rollout_num_gpus_per_engine=1,
+        hybrid=False,
+        offload_rollout=False,
+        train_backend="megatron",
+        qwen_ple_skip_frozen_sync=False,
+    )
+    backend._megatron = SimpleNamespace(
+        mpu=SimpleNamespace(
+            get_data_parallel_rank=lambda **_kw: 0,
+            get_tensor_model_parallel_rank=lambda: 0,
+            get_pipeline_model_parallel_rank=lambda: 0,
+        )
+    )
+    backend.param_filter = WeightSyncFilter(backend.args, [])
+    backend.role_info = object()
+    backend.rollout_topology = {}
+    backend.rollout_engines = {}
+    backend._model_update_groups = None
+    backend._rollout_topology_signature = None
+
+    calls = {"create": 0, "health_generate": [], "rebuild": 0}
+    killed = []
+    topo = {"nodes": {"rollout": {"0": {"ip": "127.0.0.1", "port": 8000, "metadata": {"num_gpus_per_engine": 1}}}}}
+    backend._create_rollout_engines = lambda t: (
+        calls.__setitem__("create", calls["create"] + 1),
+        backend.rollout_engines.update({int(k): Mock() for k in t}),
+    )
+    backend._healthcheck_rollout_engines = lambda timeout_seconds=5, *, generate=None: (
+        calls["health_generate"].append(generate) or set()
+    )
+
+    def fake_rebuild():
+        calls["rebuild"] += 1
+        backend._model_update_groups = object()
+        backend._rollout_topology_signature = backend._rollout_topology_signature_of(backend.rollout_topology)
+
+    backend._rebuild_rollout_process_group = fake_rebuild
+    monkeypatch.setattr(device_direct.ray, "kill", lambda actor, **_kw: killed.append(actor))
+    monkeypatch.setattr(device_direct, "get_gloo_group", lambda: object())
+    monkeypatch.setattr(device_direct.dist, "get_rank", lambda *a, **kw: 0)
+    monkeypatch.setattr(device_direct.dist, "get_world_size", lambda *a, **kw: 1)
+    monkeypatch.setattr(device_direct.dist, "all_gather_object", lambda out, val, **kw: out.__setitem__(0, val))
+    monkeypatch.setattr(device_direct.dist, "broadcast_object_list", lambda *a, **kw: None)
+
+    # First sync: cold connect probes generate=None and creates engines once (no duplicate rebuild teardown).
+    backend.init_process_group_for_rollout(topo)
+    assert calls == {"create": 1, "health_generate": [None], "rebuild": 1}
+    assert killed == []
+
+    # Second sync with unchanged topology: lightweight generate=False healthcheck and no rebuild.
+    backend.init_process_group_for_rollout(topo)
+    assert calls == {"create": 1, "health_generate": [None, False], "rebuild": 1}
+    assert killed == []

@@ -37,9 +37,10 @@ def _qwen38_ple_probes(layer: int, name: str, backend: str | None) -> tuple[str,
     """One backend's spellings of a PLE parameter for freeze auditing.
 
     Freeze regexes are written against the parameter names of the backend that
-    applies them: Megatron/bridge matches
-    ``decoder.layers.*.per_layer_embedding.*`` (raw and
-    ``language_model``-prefixed), HF/fsdp_turbo matches
+    applies them. Megatron uses ``decoder.layers.*.per_layer_embedding.*``,
+    while MindSpeed-Bridge uses ``decoder.layers.*.ple.*`` with the lookup
+    weight at ``ple.ple_embedding.weight``. Both allow a ``language_model``
+    prefix. HF/fsdp_turbo matches
     ``model.language_model.layers.*.ple.*`` with a nested ``ple_embedding`` for
     the n-gram lookup table. A regex from one backend never matches the other's
     names, so auditing both spellings at once would certify freezes that never
@@ -48,10 +49,15 @@ def _qwen38_ple_probes(layer: int, name: str, backend: str | None) -> tuple[str,
     """
     if backend in ("fsdp", "fsdp_turbo"):
         return (f"model.language_model.layers.{layer}.ple.{name}",)
-    if backend == "megatron":
+    if backend in ("megatron", "mindspeed_bridge"):
+        module = "per_layer_embedding"
+        if backend == "mindspeed_bridge":
+            # The Ascend bridge stores the lookup weight directly under ple_embedding.
+            module = "ple"
+            name = name.replace("ple_embedding.ngram_embedding.", "ple_embedding.")
         return (
-            f"decoder.layers.{layer}.per_layer_embedding.{name}",
-            f"language_model.decoder.layers.{layer}.per_layer_embedding.{name}",
+            f"decoder.layers.{layer}.{module}.{name}",
+            f"language_model.decoder.layers.{layer}.{module}.{name}",
         )
     return ()
 
@@ -137,6 +143,16 @@ def _estimate_qwen38_flops(
         "conv1d.weight",
     )
     backend = kwargs.get("train_backend")
+    is_mindspeed_bridge = False
+    if (
+        backend == "megatron"
+        and kwargs.get("megatron_to_hf_mode") == "bridge"
+        and config.model_type in ("qwen4_moe", "qwen4_moe_text")
+    ):
+        from relax.utils.device import is_npu_available
+
+        is_mindspeed_bridge = is_npu_available
+    ple_backend = "mindspeed_bridge" if is_mindspeed_bridge else backend
     resolved_ple_freeze = kwargs.get("resolved_ple_freeze")
     resolved_vision_freeze = kwargs.get("resolved_vision_freeze")
     if patterns and backend is None and (resolved_ple_freeze is None or resolved_vision_freeze is None):
@@ -166,7 +182,9 @@ def _estimate_qwen38_flops(
         frozen_ple = [bool(resolved_ple_freeze[0])] + [bool(resolved_ple_freeze[1])] * (len(ple_parameters) - 1)
     else:
         frozen_ple = [
-            any(re.search(pattern, probe) for pattern in patterns for probe in _qwen38_ple_probes(0, name, backend))
+            any(
+                re.search(pattern, probe) for pattern in patterns for probe in _qwen38_ple_probes(0, name, ple_backend)
+            )
             for name in ple_parameters
         ]
     train_ple_branch = not any(frozen_ple[1:])
@@ -189,11 +207,11 @@ def _estimate_qwen38_flops(
         frozen_vision = bool(resolved_vision_freeze[0])
         frozen_vision_projection = bool(resolved_vision_freeze[1])
     else:
-        # Without the resolved state, a regex that touches the vision tree
-        # cannot be certified as a whole-scope freeze: skip the estimate
-        # instead of guessing which parts stay trainable. Megatron keeps its
-        # split --freeze-vision-model/--freeze-vision-projection flags.
-        if images and any(
+        # MindSpeed-Bridge owns the merger under vision_model. Only these exact
+        # whole-module selectors certify both scopes, never a partial regex.
+        if is_mindspeed_bridge and any(p in ("vision_model", r"(^|\.)vision_model\.") for p in patterns):
+            frozen_vision = frozen_vision_projection = True
+        elif images and any(
             re.search(pattern, probe) for pattern in patterns for probe in tower_probes + projection_probes
         ):
             logger.warning(
@@ -202,8 +220,9 @@ def _estimate_qwen38_flops(
                 "--freeze-vision-model/--freeze-vision-projection flags."
             )
             return 0.0
-        frozen_vision = bool(kwargs.get("freeze_vision_model", False))
-        frozen_vision_projection = bool(kwargs.get("freeze_vision_projection", False))
+        else:
+            frozen_vision = bool(kwargs.get("freeze_vision_model", False))
+            frozen_vision_projection = bool(kwargs.get("freeze_vision_projection", False))
     text = getattr(config, "text_config", config)
     # Layer indices can be PP-local. Reject prefix/layer-specific exceptions to
     # the suffix policy across the backend's parameter spellings.
@@ -215,7 +234,9 @@ def _estimate_qwen38_flops(
     else:
         uniform_ple_policy = all(
             any(
-                re.search(pattern, probe) for pattern in patterns for probe in _qwen38_ple_probes(layer, name, backend)
+                re.search(pattern, probe)
+                for pattern in patterns
+                for probe in _qwen38_ple_probes(layer, name, ple_backend)
             )
             == frozen
             for layer in range(text.num_hidden_layers)

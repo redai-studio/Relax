@@ -78,7 +78,6 @@ _DATA_URI_RE = re.compile(r"^data:([^;,]*)(;base64)?,", re.IGNORECASE)
 
 def pack_sample_export_id(shard_ordinal: int, counter: int) -> int:
     """Pack a shard-local counter into a globally unique int64."""
-
     if shard_ordinal < 0:
         raise ValueError(f"shard_ordinal must be non-negative, got {shard_ordinal}")
     if counter < 0:
@@ -88,7 +87,6 @@ def pack_sample_export_id(shard_ordinal: int, counter: int) -> int:
 
 def unpack_sample_export_id(sample_export_id: int) -> tuple[int, int]:
     """Split a packed id back into ``(shard_ordinal, counter)``."""
-
     if sample_export_id < 0:
         raise ValueError(f"cannot unpack an unassigned id: {sample_export_id}")
     return sample_export_id >> SHARD_ORDINAL_SHIFT, sample_export_id & ((1 << SHARD_ORDINAL_SHIFT) - 1)

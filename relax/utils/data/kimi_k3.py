@@ -61,6 +61,153 @@ def encode_kimi_k3_rollout_prompt(tokenizer: Any, prompt: str, image_count: int)
     return ids
 
 
+def response_token_ids(tokenizer: Any, token_ids: list[int]) -> list[int]:
+    """Preserve generated token IDs for K3's native SGLang parsers."""
+    return token_ids
+
+
+def order_messages(
+    messages: list[dict[str, Any]],
+    previous_message: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Match K3 XTML's ``tool_call_id`` reordering before extracting media."""
+    from relax.utils.data.processing_utils import order_tool_result_messages
+
+    return order_tool_result_messages(messages, previous_message)
+
+
+def _assistant_tool_stub(previous_message: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(previous_message, dict) or previous_message.get("role") != "assistant":
+        return None
+    tool_calls = previous_message.get("tool_calls")
+    if not isinstance(tool_calls, list) or not tool_calls:
+        return None
+    stub_calls: list[dict[str, Any]] = []
+    for call in tool_calls:
+        if not isinstance(call, dict):
+            return None
+        function = call.get("function") if isinstance(call.get("function"), dict) else call
+        name = function.get("name") if isinstance(function, dict) else None
+        if not name:
+            return None
+        entry: dict[str, Any] = {
+            "type": call.get("type", "function"),
+            "function": {"name": name, "arguments": "{}"},
+        }
+        if call.get("id") is not None:
+            entry["id"] = call["id"]
+        stub_calls.append(entry)
+    return {"role": "assistant", "content": "", "tool_calls": stub_calls}
+
+
+def _has_leading_tool_message(messages: list[dict[str, Any]]) -> bool:
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        if role == "assistant":
+            return False
+        if role == "tool":
+            return True
+    return False
+
+
+def render_agentic_prompt(
+    render: Callable[[list[dict[str, Any]], list[dict[str, Any]]], tuple[str, str, str | None]],
+    tokenizer: Any,
+    messages: list[dict[str, Any]],
+    context: list[dict[str, Any]],
+    previous_message: dict[str, Any] | None,
+    previous_token: int | None,
+    *,
+    chat_template: str | None = None,
+) -> tuple[str, str, str | None]:
+    """Render tool deltas with the preceding assistant call stub for K3 XTML.
+
+    Stubs tool arguments to ``"{}"`` so malformed model JSON cannot break delta
+    rendering, and preserves ``<|end_of_msg|>`` when the prior turn stopped
+    before emitting it.
+    """
+    if not context or not _has_leading_tool_message(messages) or not is_kimi_k3_tokenizer(tokenizer):
+        return render(messages, context)
+    assistant_stub = _assistant_tool_stub(previous_message)
+    if assistant_stub is None:
+        return render(messages, context)
+    prompt, prefix, generation_prompt = render(messages, [*context, assistant_stub])
+    if not prompt.startswith(prefix):
+        raise ValueError("Kimi K3 tool results changed the rendered assistant prefix.")
+    end_of_msg_id = tokenizer.convert_tokens_to_ids(_END)
+    if previous_token is not None and end_of_msg_id is not None and previous_token != end_of_msg_id:
+        prefix = prefix.removesuffix(_END)
+    return prompt[len(prefix) :], "", generation_prompt
+
+
+def visible_content_token_spans(
+    tokenizer: Any,
+    token_ids: list[int],
+    *,
+    chat_template_kwargs: dict[str, Any] | None = None,
+    generation_prompt: str | None = None,
+) -> list[tuple[int, int]] | None:
+    """Return half-open visible ``response`` channel spans on sampled K3 IDs.
+
+    The generation prompt already opens either ``think`` or ``response``. An
+    unfinished thinking block has no visible reply, and any trailing ``tools``
+    channel is excluded. Returns ``None`` when ``thinking`` is not an explicit
+    boolean in ``chat_template_kwargs``.
+    """
+    del generation_prompt
+    thinking = (chat_template_kwargs or {}).get("thinking")
+    if type(thinking) is not bool:
+        return None
+    convert = getattr(tokenizer, "convert_tokens_to_ids", None)
+    if not callable(convert):
+        return None
+    names = (_OPEN, _CLOSE, _SEP, _END)
+    ids = [convert(name) for name in names]
+    unk_id = getattr(tokenizer, "unk_token_id", None)
+    convert_back = getattr(tokenizer, "convert_ids_to_tokens", None)
+    if (
+        any(type(value) is not int or value < 0 or (unk_id is not None and value == unk_id) for value in ids)
+        or len(set(ids)) != len(ids)
+        or (
+            callable(convert_back) and any(convert_back(value) != name for value, name in zip(ids, names, strict=True))
+        )
+    ):
+        raise ValueError("Kimi K3 structural token vocabulary is missing.")
+    opening, closing, separator, _ = ids
+    structural = set(ids)
+
+    def header(position: int, marker: int, expected: str) -> int | None:
+        if position >= len(token_ids) or token_ids[position] != marker:
+            return None
+        end = position + 1
+        while end < len(token_ids) and token_ids[end] not in structural:
+            end += 1
+        if end == len(token_ids) or token_ids[end] != separator:
+            return None
+        decoded = tokenizer.decode(token_ids[position + 1 : end], skip_special_tokens=False)
+        return end + 1 if decoded == expected else None
+
+    start = 0
+    if thinking:
+        while start < len(token_ids) and token_ids[start] not in structural:
+            start += 1
+        after_think = header(start, closing, "think")
+        if after_think is None:
+            if header(start, closing, "response") is not None:
+                return [(0, start)] if start > 0 else []
+            return []
+        after_open = header(after_think, opening, "response")
+        if after_open is None:
+            return []
+        start = after_open
+    end = start
+    while end < len(token_ids) and token_ids[end] not in structural:
+        end += 1
+    return [(start, end)] if start < end else []
+
+
 def make_kimi_k3_sft_request(
     sample: "CanonicalSample",
     apply_chat_template_kwargs: dict | None = None,

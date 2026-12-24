@@ -329,7 +329,7 @@ class ShardTrajectoryRecorder:
     def record(
         self,
         *,
-        forest: "SessionForest",
+        forest: SessionForest,
         state_hash: str,
         sample_export_id: int,
         metadata: dict[str, Any],
@@ -423,7 +423,7 @@ class ShardTrajectoryRecorder:
 
 def build_trajectory_record(
     *,
-    forest: "SessionForest",
+    forest: SessionForest,
     state_hash: str,
     sample_export_id: int,
     metadata: dict[str, Any],
@@ -488,7 +488,7 @@ def build_trajectory_record(
 
 
 def sample_reward_fields(
-    args: Namespace, sample: "Sample", *, rollout_mode: str = "train"
+    args: Namespace, sample: Sample, *, rollout_mode: str = "train"
 ) -> tuple[float | None, dict[str, Any] | None]:
     """Split ``Sample.reward`` into the trained scalar and the raw detail.
 

@@ -51,7 +51,6 @@ def _version_or_none(version: str | None) -> int | None:
     ``None`` means the engine did not report a version; a non-numeric string
     (or any non-string) is equally unknown — this audit never guesses.
     """
-
     if not isinstance(version, str):
         return None
     try:
@@ -68,7 +67,6 @@ def _effective_token_count(span: dict[str, Any], effective_ranges: list[tuple[in
     coordinates, so counting its span length would credit tokens training never
     used to the lag average.
     """
-
     start, end = span.get("token_start", 0), span.get("token_end", 0)
     total = 0
     for range_start, range_end in effective_ranges:
@@ -115,7 +113,6 @@ def compute_sample_stats(
     Span-level counts stay structural: a masked-out span is still reported by
     :func:`_span_rows`.
     """
-
     mask_known = effective_ranges is not None
     known: list[tuple[int, str, int]] = []  # (ordinal, original string, effective tokens)
     known_tokens = 0
@@ -196,13 +193,11 @@ def compute_sample_stats(
 
 def _mean(values: list[float]) -> float | None:
     """Arithmetic mean; ``None`` for an empty list so absence stays absence."""
-
     return sum(values) / len(values) if values else None
 
 
 def _median(values: list[float]) -> float | None:
     """Median via :mod:`statistics`; ``None`` for an empty list."""
-
     return statistics.median(values) if values else None
 
 
@@ -299,7 +294,6 @@ class CorruptStreamError(RuntimeError):
 
 def _non_blank_lines(handle: Any) -> Iterator[tuple[int, bytes]]:
     """Yield ``(1-based line number, raw bytes)`` for every non-blank line."""
-
     for line_number, raw in enumerate(handle, start=1):
         if raw.strip():
             yield line_number, raw
@@ -319,7 +313,6 @@ def _parse_line(path: Path, line_number: int, raw: bytes, *, is_last: bool) -> d
     ``json.loads(b"null")`` succeeds with ``None``, which would otherwise be
     indistinguishable from the skipped tail and silently drop a whole record.
     """
-
     try:
         row = json.loads(raw)
     except (json.JSONDecodeError, UnicodeDecodeError) as error:
@@ -343,7 +336,6 @@ def _iter_jsonl(path: Path) -> Iterator[dict[str, Any]]:
     Only the file's final line may be malformed; see :func:`_parse_line`. One
     line of lookahead establishes whether the current record is that tail.
     """
-
     with path.open("rb") as handle:
         pending: tuple[int, bytes] | None = None
         for line_number, raw in _non_blank_lines(handle):
@@ -366,7 +358,6 @@ def load_trajectories(run_dir: Path) -> dict[int, dict[str, Any]]:
     accepts both, so legacy rows join fine — they simply predate span capture
     and show up as empty spans.
     """
-
     trajectories: dict[int, dict[str, Any]] = {}
     for path in sorted((run_dir / "trajectories").glob("shard_*.jsonl")):
         for row in _iter_jsonl(path):
@@ -390,7 +381,6 @@ def _train_shard_order(path: Path) -> tuple[int, int, int]:
     and would let a stale stamp clobber a newer one — hence the numeric key
     parsed from the filename.
     """
-
     match = _TRAIN_SHARD_RE.match(path.name)
     assert match is not None, f"not a train shard name: {path.name}"
     return (int(match.group(1)), int(match.group(2)), 1 if path.name.startswith("overflow_") else 0)
@@ -423,7 +413,6 @@ def _mask_ranges(loss_mask: Any) -> list[tuple[int, int]] | None:
     interval set only matters for whether a token trains at all. A missing or
     malformed mask is unknown evidence, not an all-zero mask.
     """
-
     if not isinstance(loss_mask, dict):
         return None
     ranges = loss_mask.get("ranges")
@@ -447,7 +436,6 @@ def load_train_shards(run_dir: Path) -> list[dict[str, Any]]:
     records, so the CLI parses each train shard once and hands the same rows to
     both consumers (see :func:`load_committed_updates`).
     """
-
     shards = [path for path in (run_dir / "train").glob("*step_*_dp_*.jsonl") if _TRAIN_SHARD_RE.match(path.name)]
     return [row for path in sorted(shards, key=_train_shard_order) for row in _iter_jsonl(path)]
 
@@ -487,7 +475,6 @@ def load_committed_updates(
     cannot be judged either way. The caller must say so rather than silently
     reporting an empty training population.
     """
-
     stages_paths = sorted((run_dir / "stages").glob("actor_*.jsonl"))
     if not stages_paths:
         return None
@@ -548,7 +535,6 @@ def load_consumed_samples(
     ``(rollout_id, dp_rank, is_overflow)``, so a sample consumed by a later
     step always overwrites the earlier stamp.
     """
-
     consumed: dict[int, ConsumedSample] = {}
     rows = train_rows if train_rows is not None else load_train_shards(run_dir)
     for row in rows:
@@ -605,7 +591,6 @@ def _span_rows(trajectory: dict[str, Any]) -> list[dict[str, Any]]:
     ``resp`` nodes; the row keeps the node's ``state_hash`` for traceback and
     its node-relative interval for reading against the lineage.
     """
-
     spans: list[dict[str, Any]] = []
     turn = 0
     response_offset = 0
@@ -642,7 +627,6 @@ def _trace_event(trajectory: dict[str, Any], key: str) -> str | None:
     failed or bounded reads, and older exports — the post-generation wait then
     stays unknown.
     """
-
     trace = trajectory.get("agentic_trace")
     if not isinstance(trace, dict):
         return None
@@ -661,7 +645,6 @@ def _detail_row(trajectory: dict[str, Any], consumed: ConsumedSample) -> dict[st
     :func:`compute_sample_stats` so downstream aggregation needs no re-parse.
     Token metrics use only the tokens ``consumed.effective_ranges`` keeps.
     """
-
     spans = _span_rows(trajectory)
     stats = compute_sample_stats(
         spans,
@@ -690,7 +673,6 @@ def _unconfirmed_row(trajectory: dict[str, Any], kind: str) -> dict[str, Any]:
     counts still come from :func:`compute_sample_stats` so readers can see how
     much generation they carry.
     """
-
     spans = _span_rows(trajectory)
     stats = compute_sample_stats(spans, None)
     return {
@@ -714,7 +696,6 @@ def _orphan_train_row(export_id: int, consumed: ConsumedSample) -> dict[str, Any
     letting the sample silently vanish from ``sample_count`` and the missing
     rates.
     """
-
     mask_known = consumed.effective_ranges is not None
     trained_tokens = sum(end - start for start, end in (consumed.effective_ranges or [])) if mask_known else None
     return {
@@ -750,7 +731,6 @@ def _orphan_train_row(export_id: int, consumed: ConsumedSample) -> dict[str, Any
 
 def _age(span_version: str | None, consumed: str | None) -> int | None:
     """Version age at consumption; ``None`` when either side is unknown."""
-
     version = _version_or_none(span_version)
     current = _version_or_none(consumed)
     return current - version if version is not None and current is not None else None
@@ -758,7 +738,6 @@ def _age(span_version: str | None, consumed: str | None) -> int | None:
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entry: audit one run directory and print the staleness report."""
-
     parser = argparse.ArgumentParser(
         prog="version_audit", description="Audit weight version staleness for one agentic observation run."
     )
