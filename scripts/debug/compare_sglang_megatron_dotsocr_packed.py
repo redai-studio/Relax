@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Distributed (TP/PP/CP) + packed-sequence variant of
+r"""Distributed (TP/PP/CP) + packed-sequence variant of
 ``compare_sglang_megatron_dotsocr.py``, run as **three independent stages** so
 SGLang's child-process model doesn't fight with ``torchrun``'s env vars.
 
@@ -18,7 +18,7 @@ Stages (each one is a separate process invocation — see
                    D/sglang.sample{A,B}.json (skipped with --skip-sglang)
 
     # stage 2 — torchrun, 8 GPUs
-    torchrun --nproc-per-node=8 compare_sglang_megatron_dotsocr_packed.py \\
+    torchrun --nproc-per-node=8 compare_sglang_megatron_dotsocr_packed.py \
         --side megatron --dump-dir D --tp-size 2 --pp-size 2 --cp-size 2
         produces:  D/megatron.sample{A,B}.json
         path:      dist.init_process_group + mpu.initialize_model_parallel
@@ -56,7 +56,7 @@ import torch.distributed as dist
 
 # Reuse single-GPU helpers verbatim.
 sys.path.insert(0, str(Path(__file__).parent))
-from compare_sglang_megatron_dotsocr import (  # noqa: E402
+from compare_sglang_megatron_dotsocr import (
     DEFAULT_SYSTEM_PROMPT,
     DTYPE_MAP,
     DumpRecord,

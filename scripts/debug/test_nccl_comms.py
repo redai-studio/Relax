@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""NCCL collectives + P2P smoke test on an existing Ray cluster.
+r"""NCCL collectives + P2P smoke test on an existing Ray cluster.
 
 Spawns ``world_size`` GPU actors (1 GPU each), initializes ``torch.distributed``
 with the NCCL backend, builds TP / PP / DP subgroups following Megatron's rank
@@ -15,14 +15,14 @@ the model / dataloader in the way.
 
 Launch (via ray-job entrypoint)::
 
-    bash scripts/entrypoint/ray-job.sh \\
-        scripts/debug/run-test-nccl-comms.sh \\
+    bash scripts/entrypoint/ray-job.sh \
+        scripts/debug/run-test-nccl-comms.sh \
         --world-size 16 --tp 4 --pp 2
 
 Or direct (env already set up by ray-job.sh)::
 
-    ray job submit --address="http://127.0.0.1:8265" \\
-        --runtime-env-json="${RUNTIME_ENV_JSON}" \\
+    ray job submit --address="http://127.0.0.1:8265" \
+        --runtime-env-json="${RUNTIME_ENV_JSON}" \
         -- python3 scripts/debug/test_nccl_comms.py --world-size 16 --tp 4 --pp 2
 """
 
@@ -400,7 +400,7 @@ class NCCLTestActor:
     def teardown(self) -> bool:
         try:
             dist.destroy_process_group()
-        except Exception:  # noqa: BLE001 — best-effort cleanup
+        except Exception:
             pass
         return True
 

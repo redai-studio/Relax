@@ -376,7 +376,7 @@ class QwenImageAdapter:
         ]
 
     def weight_name_map(self, name: str) -> str:
-        return name[len("transformer.") :] if name.startswith("transformer.") else name
+        return name.removeprefix("transformer.")
 
 
 # ---------------------------------------------------------------------------

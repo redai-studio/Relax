@@ -1,7 +1,7 @@
 """Routing replay transfer through the streaming dataloader.
 
 Run the NCCL cases explicitly on two otherwise available GPUs with
-``RELAX_ROUTING_REPLAY_GPU_TEST=1 pytest -q tests/gpux4/utils/data/test_routing_replay_transfer.py``.
+``RELAX_ROUTING_REPLAY_GPU_TEST=1 pytest -q tests/gpux2/utils/data/test_routing_replay_transfer.py``.
 """
 
 import gc

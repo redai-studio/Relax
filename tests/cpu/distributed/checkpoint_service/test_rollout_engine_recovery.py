@@ -27,7 +27,7 @@ from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Set
+from typing import Any, Callable
 from unittest.mock import Mock
 
 import pytest
@@ -41,7 +41,7 @@ from relax.distributed.checkpoint_service.backends import device_direct
 from relax.distributed.checkpoint_service.backends.device_direct import DeviceDirectBackend
 
 
-def _make_backend(engines: dict, health_fn: Callable[..., Set[int]]) -> DeviceDirectBackend:
+def _make_backend(engines: dict, health_fn: Callable[..., set[int]]) -> DeviceDirectBackend:
     """Build a shell backend that only has the attributes the method
     touches."""
     backend = object.__new__(DeviceDirectBackend)
@@ -51,7 +51,7 @@ def _make_backend(engines: dict, health_fn: Callable[..., Set[int]]) -> DeviceDi
 
     backend._healthcheck_rollout_engines = health_fn  # type: ignore[method-assign]
 
-    def _remove(failed: Set[int]) -> None:
+    def _remove(failed: set[int]) -> None:
         for rank in set(failed):
             backend.rollout_engines.pop(rank, None)
             backend.rollout_topology.pop(str(rank), None)
@@ -66,7 +66,7 @@ def _no_sleep(monkeypatch):
     monkeypatch.setattr(device_direct.time, "sleep", lambda *_a, **_k: None)
 
 
-def _fixed(value: Set[int]) -> Callable[..., Set[int]]:
+def _fixed(value: set[int]) -> Callable[..., set[int]]:
     return lambda *_a, **_k: set(value)
 
 
