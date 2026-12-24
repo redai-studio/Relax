@@ -7,7 +7,7 @@ import contextlib
 import copy
 import os
 from dataclasses import replace
-from typing import Iterator, List, Optional
+from typing import Iterator, List
 
 import torch
 from megatron.core import parallel_state
@@ -62,14 +62,14 @@ def chunkflow_forward_backward_pipelining_without_interleaving(
     num_microbatches: int,
     seq_length: int,
     micro_batch_size: int,
-    decoder_seq_length: Optional[int] = None,
+    decoder_seq_length: int | None = None,
     forward_only: bool = False,
     collect_non_loss_data: bool = False,
-    first_val_step: Optional[bool] = None,
+    first_val_step: bool | None = None,
     adjust_tensor_shapes_fn=None,
-    p2p_communicator: Optional[P2PCommunicator] = None,
+    p2p_communicator: P2PCommunicator | None = None,
     pg_collection=None,
-    force_all_reduce: Optional[bool] = False,
+    force_all_reduce: bool | None = False,
     **kwargs,
 ):
     if forward_only:

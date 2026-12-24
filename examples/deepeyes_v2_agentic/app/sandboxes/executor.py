@@ -20,7 +20,7 @@ differences:
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import timedelta
-from typing import AsyncIterator, Optional
+from typing import AsyncIterator
 
 from relax.utils.logging_utils import get_logger
 
@@ -46,7 +46,7 @@ class SandboxExecutor:
         self._backend = backend
         self._max_concurrent_creates = max_concurrent_creates
         self._ensure_session_timeout_s = ensure_session_timeout_s
-        self._create_sem: Optional[asyncio.Semaphore] = None
+        self._create_sem: asyncio.Semaphore | None = None
 
     @classmethod
     def get_or_create(cls, backend: BaseSandbox, **kwargs) -> "SandboxExecutor":
@@ -82,7 +82,7 @@ class SandboxExecutor:
     async def acquire_session(
         self,
         *,
-        metadata: Optional[dict] = None,
+        metadata: dict | None = None,
         require: frozenset = frozenset(),
     ) -> AsyncIterator[BaseSandboxSession]:
         """Provision a session, yield it for the duration of the ``with``
