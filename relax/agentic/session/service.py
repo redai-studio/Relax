@@ -273,7 +273,8 @@ def _decode_response_payload(
 ) -> tuple[list[dict[str, Any]], bool]:
     if not token_ids:
         raise RuntimeError("Generation backend returned a terminal response without output tokens")
-    message_ids = template_adapter.response_token_ids(tokenizer, token_ids) if template_adapter else token_ids
+    response_fn = getattr(template_adapter, "response_token_ids", None)
+    message_ids = response_fn(tokenizer, token_ids) if callable(response_fn) else token_ids
     text = str(tokenizer.decode(message_ids, skip_special_tokens=False))
     if not text:
         raise RuntimeError("Tokenizer decoded non-empty output tokens to empty text")
@@ -292,7 +293,17 @@ def _decode_response_payload(
                 tool_call_parser_active=bool(args.agentic_tool_call_parser and tools),
             )
         else:
-            parser = ReasoningParser(model_type=str(args.agentic_reasoning_parser), stream_reasoning=False)
+            parser_kwargs: dict[str, Any] = {
+                "model_type": str(args.agentic_reasoning_parser),
+                "stream_reasoning": False,
+            }
+            force_fn = getattr(template_adapter, "should_force_reasoning", None)
+            if callable(force_fn):
+                if force_fn(chat_template_kwargs=chat_template_kwargs, generation_prompt=generation_prompt):
+                    parser_kwargs["force_reasoning"] = True
+            elif getattr(template_adapter, "FORCE_REASONING", False):
+                parser_kwargs["force_reasoning"] = True
+            parser = ReasoningParser(**parser_kwargs)
         parsed_reasoning, parsed_text = parser.parse_non_stream(text)
         reasoning_text = parsed_reasoning if isinstance(parsed_reasoning, str) and parsed_reasoning else None
         text = parsed_text if isinstance(parsed_text, str) else ""
@@ -3199,7 +3210,7 @@ class AgenticSessionShard:
                 raise
             except Exception as error:
                 if _is_ray_task_cancelled(error):
-                    raise asyncio.CancelledError() from error
+                    raise asyncio.CancelledError from error
                 await self._cancel_sglang_request_permit(permit_id)
                 # A lost RPC reply may hide an active permit. Only retry after
                 # confirmed cancellation, with a fresh ID for the new attempt.
@@ -3208,7 +3219,7 @@ class AgenticSessionShard:
                     continue
                 raise RuntimeGroupError(f"SGLang permit acquire failed: {type(error).__name__}: {error}") from error
         if not acquired:
-            raise asyncio.CancelledError()
+            raise asyncio.CancelledError
         try:
             yield
         finally:
@@ -3728,16 +3739,22 @@ class AgenticSessionShard:
             }
         )
         forest = cast(SessionForest, session.forest)
+        template_adapter = getattr(self._generation_backend, "template_adapter", None)
+        span_fn = getattr(template_adapter, "visible_content_token_spans", None)
+        chat_template_kwargs = (
+            forest.subtree_chat_template_kwargs(ir.parent_state_hash)
+            if self.args.agentic_reasoning_parser or callable(span_fn)
+            else {}
+        )
+        generation_prompt = forest.nodes_by_hash[ir.parent_state_hash].generation_prompt
         parser_diagnostics: dict[str, Any] = {}
         response_messages, has_tool_calls = _decode_response_payload(
             args=self.args,
             tokenizer=self._generation_backend.tokenizer,
-            template_adapter=getattr(self._generation_backend, "template_adapter", None),
+            template_adapter=template_adapter,
             tool_parser_adapter=getattr(self._generation_backend, "tool_parser_adapter", None),
-            generation_prompt=forest.nodes_by_hash[ir.parent_state_hash].generation_prompt,
-            chat_template_kwargs=(
-                forest.subtree_chat_template_kwargs(ir.parent_state_hash) if self.args.agentic_reasoning_parser else {}
-            ),
+            generation_prompt=generation_prompt,
+            chat_template_kwargs=chat_template_kwargs if self.args.agentic_reasoning_parser else {},
             token_ids=ir.pending_token_delta,
             tools=forest.subtree_tools(ir.parent_state_hash),
             parent_state_hash=ir.parent_state_hash,
@@ -3745,6 +3762,17 @@ class AgenticSessionShard:
         )
         if parser_diagnostics:
             ir.pending_export_metadata_patch["response_parser"] = parser_diagnostics
+        if callable(span_fn):
+            spans = span_fn(
+                self._generation_backend.tokenizer,
+                ir.pending_token_delta,
+                chat_template_kwargs=chat_template_kwargs,
+                generation_prompt=generation_prompt,
+            )
+            if spans is not None:
+                ir.pending_export_metadata_patch["visible_content_token_spans"] = [
+                    [int(start), int(end)] for start, end in spans
+                ]
         response_node = forest.append_resp(
             parent_state_hash=ir.parent_state_hash,
             rollout_id=ir.rollout_id,
@@ -4172,6 +4200,9 @@ class AgenticSessionShard:
             _merge_export_metadata(node.export_metadata_patch, metadata)
             agentic_trace_events(node.export_metadata_patch).update(finalize_events)
         sample = forest.build_sample(leaf_state_hash=state_hash, tokenizer=self._generation_backend.tokenizer)
+        order_fn = getattr(getattr(self._generation_backend, "template_adapter", None), "order_messages", None)
+        if sample.multimodal_inputs is not None and callable(order_fn):
+            sample.multimodal_inputs = _multimodal_inputs_from_messages(order_fn(forest.full_messages(state_hash)))
         prepare_replay_export(sample, self.args)
         if reward is not None:
             sample.reward = copy.deepcopy(reward)

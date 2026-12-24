@@ -19,7 +19,6 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
-from typing import Optional
 
 import torch
 from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.transformer_block import te_checkpoint
@@ -38,11 +37,11 @@ def qsa_bridge_checkpointed_forward(
     rotary_pos_emb: Tensor,
     attention_bias: Tensor,
     packed_seq_params: PackedSeqParams,
-    padding_mask: Optional[Tensor],
+    padding_mask: Tensor | None,
     use_inner_fp8_context: bool,
     # args for deepstack
-    visual_pos_masks: Optional[torch.Tensor] = None,
-    deepstack_visual_embeds: Optional[list[torch.Tensor]] = None,
+    visual_pos_masks: torch.Tensor | None = None,
+    deepstack_visual_embeds: list[torch.Tensor] | None = None,
 ):
     """Forward method with activation checkpointing."""
 

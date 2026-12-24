@@ -82,29 +82,29 @@ def get_current_node_ip():
     return address
 
 
+class PortRangeExhausted(RuntimeError):
+    """No consecutive port block fits in the requested window."""
+
+
 def get_free_port(start_port=10000, consecutive=1, max_port=None):
-    # find the port where port, port + 1, port + 2, ... port + consecutive - 1 are all available
-    #
-    # max_port (optional, additive): when set, the highest port in the returned
-    # block (port + consecutive - 1) must be <= max_port; otherwise a RuntimeError
-    # is raised instead of scanning unboundedly into the OS ephemeral range
-    # (typically 32768-60999). Default None preserves the original unbounded
-    # behaviour for all existing callers.
+    """Find a free block up to the inclusive caller limit or TCP port 65535."""
+    max_port = 65535 if max_port is None else min(max_port, 65535)
     port = start_port
-    if max_port is not None and port + consecutive - 1 > max_port:
-        raise RuntimeError(
-            f"start_port {start_port} + {consecutive} exceeds max_port {max_port}; "
-            "widen the window via the RELAX_WEIGHT_SYNC_PORT_BASE/MAX (weight sync) or "
-            "RELAX_SCALE_WEIGHT_SYNC_PRECHECK_PORT_BASE/MAX (scale precheck) env vars"
-        )
-    while not all(is_port_available(port + i) for i in range(consecutive)):
+    while port + consecutive - 1 <= max_port:
+        if all(is_port_available(port + i) for i in range(consecutive)):
+            return port
         port += 1
-        if max_port is not None and port + consecutive - 1 > max_port:
-            raise RuntimeError(
-                f"No free block of {consecutive} consecutive port(s) in "
-                f"[{start_port}, {max_port}] (exhausted the bounded window); widen the window via the RELAX_WEIGHT_SYNC_PORT_BASE/MAX (weight sync) or RELAX_SCALE_WEIGHT_SYNC_PRECHECK_PORT_BASE/MAX (scale precheck) env vars"
-            )
-    return port
+
+    if start_port + consecutive - 1 > max_port:
+        message = f"start_port {start_port} with {consecutive} port(s) exceeds max_port {max_port}"
+    else:
+        message = f"No free block of {consecutive} consecutive port(s) in [{start_port}, {max_port}]"
+    if max_port < 65535:
+        message += (
+            " (exhausted the bounded window). Widen the window via the RELAX_WEIGHT_SYNC_PORT_BASE/MAX (weight sync) "
+            "or RELAX_SCALE_WEIGHT_SYNC_PRECHECK_PORT_BASE/MAX (scale precheck) env vars"
+        )
+    raise PortRangeExhausted(message)
 
 
 def should_run_periodic_action(

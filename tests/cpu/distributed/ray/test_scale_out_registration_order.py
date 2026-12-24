@@ -350,7 +350,7 @@ async def test_engine_init_timeout_propagates_as_provision_timeout():
     info_actor_class.options.return_value.remote.return_value = info_actor
 
     async def _raise_timeout(*args, **kwargs):
-        raise asyncio.TimeoutError()
+        raise asyncio.TimeoutError
 
     with (
         patch("relax.distributed.ray.rollout.EngineGroup", return_value=group),

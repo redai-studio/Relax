@@ -122,9 +122,23 @@ def _build_vision_modules(config: Any) -> tuple[nn.Module, nn.Module]:
     return vision_tower, projector
 
 
+def _unsplit_token_alignment(config: Any) -> int:
+    """Return local-shard token alignment required by Kimi K3 FP8/MXFP8
+    kernels."""
+    if not getattr(config, "fp8", None):
+        return 1
+    tp_size = int(getattr(config, "tensor_model_parallel_size", 1) or 1)
+    fp8_recipe = getattr(config, "fp8_recipe", None)
+    fp8_recipe_value = getattr(fp8_recipe, "value", fp8_recipe)
+    local_rows = 32 if fp8_recipe_value == "mxfp8" else 16
+    return tp_size * local_rows
+
+
 class KimiK3VLModel(MegatronModule):
     """K3's Megatron language model with HF vision features inserted before
     SP."""
+
+    uses_unsplit_forward = True
 
     def __init__(
         self,
@@ -164,6 +178,7 @@ class KimiK3VLModel(MegatronModule):
         self.cp_group = getattr(self.pg_collection, "cp", None)
         self.share_embeddings_and_output_weights = self.language_model.share_embeddings_and_output_weights
         self.image_token_id = config.image_token_id
+        self.unsplit_token_alignment = _unsplit_token_alignment(config)
         self.vision_dp_when_tp = getattr(config, "vision_dp_when_tp", False)
         self.vision_tower = None
         self.mm_projector = None

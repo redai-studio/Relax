@@ -147,7 +147,7 @@ ARG MEGATRON_ADAPTOR_COMMIT=011b80f9a14c935d7a6d85b710f8b577f4704608
 ARG TRANSFORMER_ENGINE_NPU_COMMIT=e4139353c7f698c780d08f65077b6fa6c51a8a49
 ARG MINDSPEED_COMMIT=d0d5955ba445e8dc3ed8b6aa4a76c053364fba7a
 ARG MINDSPEED_OPS_COMMIT=b1ef3adcfc2f0a2932d6b2eb831f275fe1daacfb
-ARG MINDSPEED_BRIDGE_COMMIT=91a7a616d9609d7f01fec265133e2280e03b0ad4
+ARG MINDSPEED_BRIDGE_COMMIT=5db3c559beb3727271ff2fb8a33ff3ebfa5e3f79
 ARG HYPER_MULTICORE_REPO=https://github.com/mindspore-ai/hyper-multicore.git
 ARG HYPER_MULTICORE_COMMIT=1065f23ed66929b45baa8c2de3168cd825862b35
 
@@ -319,7 +319,7 @@ COPY requirements.txt /tmp/requirements.txt
 # pyvers caps packaging; profiler/FLA imports need their runtime deps.
 RUN pip install -r /tmp/requirements.txt --no-cache-dir --constraint /tmp/constraint.txt && \
     pip install ray==2.55.1 protobuf==6.33.6 grpcio-reflection==1.81.2 grpcio-health-checking==1.81.2 \
-        fastokens==0.3.1 transformers==5.16.1 tokenizers==0.23.3 \
+        fastokens==0.3.1 transformers==5.26.0 diffusers==0.43.0 tokenizers==0.23.3 \
         pyarrow==15.0.0 datasets==2.21.0 fsspec==2024.3.1 s3fs==2024.3.1 aiobotocore==2.26.0 \
         boto3==1.41.5 botocore==1.41.5 s3transfer==0.15.0 packaging==25.0 psutil==6.0.0 filelock==3.32.7 \
         virtualenv==20.35.4 ipython==8.39.0 \
@@ -327,7 +327,7 @@ RUN pip install -r /tmp/requirements.txt --no-cache-dir --constraint /tmp/constr
     python -m pip check && \
     python -c "from importlib.metadata import version; from importlib.util import find_spec; \
         assert find_spec('sglang').origin == '/root/sglang/python/sglang/__init__.py'; \
-        assert version('sglang') == '1.0.0.dev0+g9b4f4d02' and version('transformers') == '5.16.1'; \
+        assert version('sglang') == '1.0.0.dev0+g9b4f4d02' and version('transformers') == '5.26.0'; \
         assert version('xgrammar') == '0.2.9' and version('sgl-deepseek-recipe') == '0.2.1'; \
         assert find_spec('deep_ep_cpp') is not None"
 

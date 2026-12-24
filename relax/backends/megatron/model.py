@@ -10,7 +10,7 @@ import string
 import uuid
 from argparse import Namespace
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -1166,7 +1166,7 @@ def _sync_loaded_mxfp8_params(optimizer: MegatronOptimizer) -> None:
 
 def _restore_micro_batch_output_order(values: list, micro_batch_indices: list[list[int]]) -> list:
     """Restore per-sample outputs from packed micro-batch order."""
-    origin_indices = sum(micro_batch_indices, [])
+    origin_indices = [idx for indices in micro_batch_indices for idx in indices]
     if len(values) != len(origin_indices):
         return values
     if sorted(origin_indices) != list(range(len(origin_indices))):
@@ -1264,7 +1264,6 @@ def forward_only(
     Returns:
         dict[str, list[torch.Tensor]]: Aggregated outputs keyed by ``store_prefix + key``.
     """
-
     # reset data iterator
     for iterator in data_iterator:
         iterator.reset()
@@ -1288,7 +1287,6 @@ def forward_only(
             Output tensor(s) and a callable that computes and packages results
             to be collected by the engine.
         """
-
         assert not return_schedule_plan, "forward_only step should never return schedule plan"
 
         # Get the batch.
@@ -1622,6 +1620,23 @@ def _prepare_mtp_training_window(
     return [MicroBatchListIterator(microbatches, loss_scale=stream.loss_scale * num_microbatches)], num_microbatches
 
 
+def _maybe_offload_optimizer_state_for_forward(args: Namespace, optimizer: Any) -> None:
+    """Offload chunked optimizer state (and FP32 masters when safe) before
+    forward."""
+    optimizer_config = getattr(optimizer, "config", None)
+    if getattr(optimizer_config, "chunked_optimizer_state_offload", False) and (
+        getattr(optimizer_config, "optimizer_state_offload_fraction", 1.0) > 0.0
+    ):
+        # Adam creates master weights on the first update (or checkpoint load).
+        # Release them before forward; prepare_grads restores them for the
+        # update. Keep masters resident when FP8 parameter staging still
+        # consumes them.
+        needs_master_for_param_sync = optimizer.optimizer_state_offload_requires_pre_forward_param_sync() or (
+            getattr(args, "reuse_grad_buf_for_mxfp8_param_ag", False) and getattr(args, "overlap_param_gather", False)
+        )
+        optimizer.offload_optimizer_state_for_forward(offload_master=not needs_master_for_param_sync)
+
+
 def train_one_step(
     args: Namespace,
     rollout_id: int,
@@ -1680,16 +1695,7 @@ def train_one_step(
     capture_hooks.begin_step_for(args, rollout_id, step_id)
 
     optimizer_config = getattr(optimizer, "config", None)
-    if getattr(optimizer_config, "chunked_optimizer_state_offload", False) and (
-        getattr(optimizer_config, "optimizer_state_offload_fraction", 1.0) > 0.0
-    ):
-        # Adam creates master weights on the first update. Release them at every
-        # optimizer-to-forward boundary; prepare_grads restores them for the update.
-        # Keep masters resident when FP8 parameter staging still consumes them.
-        needs_master_for_param_sync = optimizer.optimizer_state_offload_requires_pre_forward_param_sync() or (
-            getattr(args, "reuse_grad_buf_for_mxfp8_param_ag", False) and getattr(args, "overlap_param_gather", False)
-        )
-        optimizer.offload_optimizer_state_for_forward(offload_master=not needs_master_for_param_sync)
+    _maybe_offload_optimizer_state_for_forward(args, optimizer)
 
     # Set grad to zero.
     for model_chunk in model:
@@ -1707,6 +1713,29 @@ def train_one_step(
     # Fetch only after optimizer-state offload and gradient cleanup, before
     # the native schedule needs the fixed accumulation count.
     data_iterator, num_microbatches = _prepare_mtp_training_window(args, data_iterator, num_microbatches, model)
+
+    config = getattr(model[0], "config", None)
+    use_streaming = (
+        args.use_dynamic_batch_size
+        and args.fully_async
+        and mpu.get_virtual_pipeline_model_parallel_world_size() is None
+        and isinstance(data_iterator[0], StreamingTQIterator)
+    )
+    pipeline_adam = None
+    if (
+        getattr(config, "_relax_pipeline_adam", False)
+        and config.pipeline_model_parallel_size > 1
+        and num_microbatches >= 2
+        and not use_streaming
+        and not config.overlap_moe_expert_parallel_comm
+        and args.use_precision_aware_optimizer
+        and callable(config.finalize_model_grads_func)
+        and getattr(optimizer_config, "chunked_optimizer_state_offload", False)
+        and 0 < optimizer_config.optimizer_state_offload_fraction < 1
+    ):
+        from relax.backends.megatron.pipeline_adam import PipelineAdamState
+
+        pipeline_adam = PipelineAdamState.create(model, optimizer, num_microbatches)
 
     main_loss_has_tokens = False
     packing_metrics = PackingMetrics()
@@ -1728,7 +1757,6 @@ def train_one_step(
             Output tensor(s) and the loss function, which returns
             (loss, num_elems, {"keys": list[str], "values": torch.Tensor}).
         """
-
         nonlocal main_loss_has_tokens
         is_vl_model = getattr(args, "is_vl_model", False)
         mtp_only = args.mtp_only_training
@@ -1901,6 +1929,8 @@ def train_one_step(
                 loss.register_hook(lambda _grad: model.module.pre_backward(skip_backward_hook=False))
             return loss, num_tokens, metrics
 
+        if pipeline_adam is not None and model is pipeline_adam.prefetch_chunk:
+            pipeline_adam.attach(output_tensor)
         return output_tensor, loss_callback_with_packing_metrics
 
     # Dynamic CP: forward_step overwrites pg_collection.cp per micro-batch (VL bridge);
@@ -1913,12 +1943,6 @@ def train_one_step(
         _dcp_orig_cp_group = inner.pg_collection.cp
 
     # Forward pass.
-    use_streaming = (
-        args.use_dynamic_batch_size
-        and args.fully_async
-        and mpu.get_virtual_pipeline_model_parallel_world_size() is None
-        and isinstance(data_iterator[0], StreamingTQIterator)
-    )
     if use_streaming:
         pp_size = mpu.get_pipeline_model_parallel_world_size()
         if pp_size <= 1:
@@ -1940,13 +1964,43 @@ def train_one_step(
         get_model_config(model[0]).timers = timers
     if Envs.ENABLE_ROUTING_REPLAY:
         forward_step = RoutingReplay.forward_stage()(forward_step)
+    pipeline_kwargs = {}
+    if (
+        getattr(config, "_relax_p2p_shapes", "")
+        and config.pipeline_model_parallel_size > 1
+        and args.use_dynamic_batch_size
+        and isinstance(data_iterator[0], DataIterator)
+    ):
+        from relax.backends.megatron.packed_p2p import packed_pipeline_kwargs
+
+        pipeline_kwargs = packed_pipeline_kwargs(args, config, data_iterator[0], num_microbatches)
     # Restore the optional ATen settings before optimizer work, including on schedule failure.
     with (
+        ExitStack() as hooks,
         packing_metrics.collect_head_rows(),
         microbatch_trace_ranges(args, model, forward_backward_func),
         span("forward_backward", "relax.train.forward_backward"),
         scoped_aten_no_fill(),
     ):
+        if pipeline_adam is not None:
+            # Start each transfer after the first local recompute group.
+            for chunk in model:
+                decoder = unwrap_model(chunk).language_model.decoder
+                layers = decoder.layers
+                trigger = layers[min(config.recompute_num_layers, len(layers)) - 1] if layers else decoder
+                hooks.enter_context(trigger.register_forward_hook(pipeline_adam.offload_part))
+            if pipeline_adam.prefetch_chunk is None:
+                # Drain one part while waiting for the first pipeline input.
+                pipeline_adam.offload_part()
+                # Downstream stages can use the wait for PP0 after sending their last input gradient.
+                finalize = config.finalize_model_grads_func
+
+                def prefetch_and_finalize(*args: Any, **kwargs: Any) -> None:
+                    pipeline_adam.prefetch()
+                    finalize(*args, **kwargs)
+
+                hooks.callback(setattr, config, "finalize_model_grads_func", finalize)
+                config.finalize_model_grads_func = prefetch_and_finalize
         losses_reduced = forward_backward_func(
             forward_step_func=forward_step,
             data_iterator=data_iterator,
@@ -1956,7 +2010,10 @@ def train_one_step(
             micro_batch_size=args.micro_batch_size,
             decoder_seq_length=args.decoder_seq_length,
             forward_only=False,
+            **pipeline_kwargs,
         )
+    if pipeline_adam is not None:
+        pipeline_adam.wait()
     if bind_routing_replay is not None:
         RoutingReplay.clear_all()
 
@@ -2609,6 +2666,8 @@ def save(
         args.head_type = "causal_lm_v1"
     if should_disable_forward_pre_hook(args):
         disable_forward_pre_hook(model)
+    if optimizer is not None and getattr(args, "no_save_optim", False):
+        _maybe_offload_optimizer_state_for_forward(args, optimizer)
     # Checkpoint planning can initialize NCCL communicators outside PyTorch's
     # allocator. Return unused training cache before those CUDA allocations.
     memory_before = available_memory()
@@ -2994,7 +3053,6 @@ def initialize_model_and_optimizer(
         tuple[list[DDP], MegatronOptimizer, OptimizerParamScheduler, int]:
             DDP-wrapped model chunks, optimizer, scheduler, and iteration index.
     """
-
     if torch.version.hip:
         import megatron.core.dist_checkpointing.strategies.filesystem_async as filesystem_async_module
 
@@ -3051,6 +3109,8 @@ def initialize_model_and_optimizer(
         assert loaded_classification_head_param_ids == classification_head_param_ids, (
             "sequence classification head parameter identities changed during checkpoint loading"
         )
+    if optimizer is not None:
+        _maybe_offload_optimizer_state_for_forward(args, optimizer)
     clear_memory()
 
     return model, optimizer, opt_param_scheduler, iteration

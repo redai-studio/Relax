@@ -2,13 +2,11 @@
 
 """K3 EP16 local adapter precision: 56 experts, ETP1, rank16, alpha32.
 
-Run GPU cases with RELAX_TEST_K3_OPS_GPU=1 pytest -q this_file.py. The local
-tests deliberately do not claim to validate distributed dispatch.
+These local tests do not validate distributed dispatch.
 """
 
 import copy
 import importlib.util
-import os
 from pathlib import Path
 from types import MethodType
 
@@ -18,7 +16,6 @@ from torch.utils.checkpoint import checkpoint
 
 
 ROOT = Path(__file__).resolve().parents[2]
-GPU = os.environ.get("RELAX_TEST_K3_OPS_GPU") == "1" and torch.cuda.is_available()
 
 
 def load_split():
@@ -76,7 +73,7 @@ def splits_for(kind):
     return [0 if i % 7 == 0 or i == 55 else (i * 13) % 31 + 1 for i in range(56)]
 
 
-@pytest.mark.skipif(not GPU, reason="Set RELAX_TEST_K3_OPS_GPU=1 on an idle CUDA GPU")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Expert split checks require CUDA")
 @pytest.mark.parametrize("input_is_parallel", [False, True])
 @pytest.mark.parametrize("backend", ["grouped", "per_expert"])
 @pytest.mark.parametrize(
@@ -167,7 +164,7 @@ def test_expert_split_gradients_and_optimizer(input_is_parallel, backend, case, 
             torch.testing.assert_close(opts[0].state[a][key], opts[1].state[b][key], rtol=0, atol=0)
 
 
-@pytest.mark.skipif(not GPU, reason="Set RELAX_TEST_K3_OPS_GPU=1 on an idle CUDA GPU")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Expert split checks require CUDA")
 @pytest.mark.parametrize("backend,expected_split_backward", [("grouped", 0), ("per_expert", 1)])
 def test_expert_split_removes_full_input_slice_backward(backend, expected_split_backward):
     original = make_adapter(True)

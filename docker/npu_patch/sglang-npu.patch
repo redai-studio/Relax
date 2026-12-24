@@ -1,5 +1,5 @@
 diff --git a/python/pyproject_npu.toml b/python/pyproject_npu.toml
-index ac71e71..5deca21 100644
+index ac71e71..9af504f 100644
 --- a/python/pyproject_npu.toml
 +++ b/python/pyproject_npu.toml
 @@ -68,7 +68,7 @@ dependencies = [
@@ -7,7 +7,7 @@ index ac71e71..5deca21 100644
    "timm==1.0.25",
    "tqdm",
 -  "transformers==5.19.0",
-+  "transformers==5.16.1",
++  "transformers==5.26.0",
    "urllib3>=2.3",
    "uvicorn",
    "uvloop",

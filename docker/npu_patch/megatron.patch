@@ -1021,26 +1021,14 @@ diff --git a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py b/megatr
                      offload_params_numel += param.numel()
                      cpu_copy = True
                  if self.param_update_in_fp32 and param.dtype != torch.float32:
-@@ -373,12 +375,18 @@
-             fp32_param = self.param_to_fp32_param[param]
-             fp32_param.data.copy_(v["master_param"])
- 
-+    @torch.no_grad()
-     def update_fp32_param_by_new_param(self):
+@@ -379,6 +381,10 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
          """
--        Update the fp32 parameters by the new parameters.
--        """
--        for param, fp32_param in self.param_to_fp32_param.items():
--            fp32_param.data.copy_(param)
-+        Refresh optimizer copies after loading new model parameters.
-+
-+        Already-FP32 parameters can also have a separate CPU copy, even though
-+        they are absent from param_to_fp32_param. Leaving that copy stale would
-+        overwrite the loaded model parameter on the first optimizer step.
-+        """
-+        for param, inner_param in self.param_to_inner_param.items():
-+            if inner_param is not param:
-+                inner_param.copy_(param)
- 
+         for param, fp32_param in self.param_to_fp32_param.items():
+             fp32_param.data.copy_(param)
++        # Native FP32 parameters also have independent CPU copies after offload.
++        for param, cpu_param in self.gpu_params_map_cpu_copy.items():
++            if param not in self.param_to_fp32_param:
++                cpu_param.data.copy_(param)
+
      def _register_load_state_dict_hooks(self):
          def pre_load_state_dict_hook(self, state_dict):

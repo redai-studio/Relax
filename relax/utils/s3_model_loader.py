@@ -526,8 +526,7 @@ def _download_one(cli, bucket, key, prefix, dest, buffer_size=8 * 1024 * 1024):
         body = resp["Body"]
         try:
             with open(tmp, "wb") as f:
-                for chunk in body.iter_chunks(chunk_size=buffer_size):
-                    f.write(chunk)
+                f.writelines(body.iter_chunks(chunk_size=buffer_size))
         finally:
             body.close()
         actual = os.path.getsize(tmp)

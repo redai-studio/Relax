@@ -77,7 +77,7 @@ def _endpoint(value: Any, name: str) -> str:
     try:
         parsed = urlsplit(value)
         valid = parsed.scheme in ("http", "https") and parsed.hostname and not parsed.username and not parsed.password
-        parsed.port
+        _ = parsed.port  # Accessing .port validates the port number.
     except ValueError:
         valid = False
     if not valid:

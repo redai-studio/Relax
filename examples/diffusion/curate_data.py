@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""Deterministic dedup, media filtering and fixed train/eval split (design.
+r"""Deterministic dedup, media filtering and fixed train/eval split (design.
 
 §8.4).
 
@@ -11,10 +11,10 @@ a rerun yields the identical partition. The split helpers are unit-tested.
 
 The prompt set the shipped launch scripts default to is produced by::
 
-    python3 examples/diffusion/curate_data.py \\
-        --input ${DATA_DIR}/raw/t2i/pickapic.jsonl \\
-        --out-dir ${DATA_DIR}/processed/t2i \\
-        --prefix pickapic_ --min-prompt-words 6 --eval-size 2048 \\
+    python3 examples/diffusion/curate_data.py \
+        --input ${DATA_DIR}/raw/t2i/pickapic.jsonl \
+        --out-dir ${DATA_DIR}/processed/t2i \
+        --prefix pickapic_ --min-prompt-words 6 --eval-size 2048 \
         --eval-subset-sizes 64 256 --no-check-media
 
 which writes ``pickapic_train.jsonl`` / ``pickapic_eval.jsonl`` plus the
@@ -131,8 +131,7 @@ def _read_jsonl(path: str) -> Iterable[Dict[str, Any]]:
 def _write_jsonl(records: List[Dict[str, Any]], path: str) -> None:
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
-        for rec in records:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        f.writelines(json.dumps(rec, ensure_ascii=False) + "\n" for rec in records)
 
 
 def main() -> None:

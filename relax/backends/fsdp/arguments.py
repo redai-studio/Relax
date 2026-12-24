@@ -747,7 +747,7 @@ def validate_generative_config(args: Namespace) -> None:
         warnings.append("async_save has no effect for train_backend=fsdp (the DCP save is synchronous).")
     if getattr(args, "lr_decay_style", None) and args.fsdp_lr_scheduler == "constant":
         warnings.append(
-            f"lr_decay_style={getattr(args, 'lr_decay_style')!r} is ignored; the generative backend uses "
+            f"lr_decay_style={args.lr_decay_style!r} is ignored; the generative backend uses "
             "--fsdp-lr-scheduler (currently 'constant'). Set --fsdp-lr-scheduler to enable decay."
         )
     if args.save_debug_train_data:

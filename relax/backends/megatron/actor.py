@@ -99,7 +99,10 @@ from relax.utils.tracing.train import trace_log_probs, trace_train_rank
 from relax.utils.tracking_utils import init_tracking
 from relax.utils.training import train_dump_utils
 from relax.utils.training.data_fields import base_rollout_fields, build_async_train_data_fields, build_data_fields
-from relax.utils.training.inline_log_probs import can_reuse_colocate_log_probs
+from relax.utils.training.inline_log_probs import (
+    can_reuse_colocate_log_probs,
+    colocate_custom_loss_inline_log_probs_blockers,
+)
 from relax.utils.training.intervals import should_save_checkpoint
 from relax.utils.types import RolloutBatch
 from relax.utils.utils import (
@@ -2196,6 +2199,23 @@ class MegatronTrainRayActor(TrainRayActor):
             backup_tags=self.weights_backuper.backup_tags,
             rollout_data_postprocess=self.rollout_data_postprocess,
         )
+        if not is_offline_mode(self.args) and not inline_old_log_probs and Envs.RELAX_INLINE_OLD_LOG_PROBS:
+            inline_blockers = (
+                colocate_custom_loss_inline_log_probs_blockers(
+                    self.args,
+                    num_microbatches,
+                    backup_tags=self.weights_backuper.backup_tags,
+                    rollout_data_postprocess=self.rollout_data_postprocess,
+                )
+                if hasattr(self, "weights_backuper")
+                else ["missing_weights_backuper"]
+            )
+            inline_old_log_probs = not inline_blockers
+            if rollout_id == 0 and is_megatron_main_rank():
+                logger.info(
+                    f"RELAX_INLINE_OLD_LOG_PROBS=1 -> inline_old_log_probs={inline_old_log_probs} "
+                    f"blockers={inline_blockers}"
+                )
         # Create a separate iterator with a larger token budget for ref/teacher log-probs
         if (
             not is_offline_mode(self.args)

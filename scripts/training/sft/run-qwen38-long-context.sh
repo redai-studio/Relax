@@ -93,6 +93,38 @@ DEFAULT_LAYOUT='Et*24|t*24mL'
 TOKEN_DISPATCHER=flex
 CKPT_FORMAT=torch_dist
 default_gbs=32; default_omp_threads=24; logits_chunk_size=2048
+prefetch_args=(--sft-prefetch-num-workers 16)
+max_in_flight_steps=4
+default_blas_threads=24
+if [[ "${QWEN_LONG_CONTEXT_MODEL}:${QWEN38_BACKEND_PROFILE}:${CONTEXT_LENGTH}" == qwen4:mok-bf16-ddp:256k ]]; then
+    prefetch_workers=64; prefetch_buffer=128; prefetch_chunk=64; max_in_flight_steps=8
+    if [[ "${RESUME:-0}" == 1 ]]; then
+        # Resume with the defaults recorded by the original recipe.
+        prefetch_defaults=$(python3 - "${LOAD_DIR:-${SAVE_DIR}/${EXP_NAME}}/recipe-config.json" "${RELAX_ROOT}" <<'PYPREFETCH'
+import json
+import sys
+
+sys.path.insert(0, sys.argv[2])
+from scripts.tools.qwen38_recipe_identity import build_profile_identity
+
+saved = json.load(open(sys.argv[1]))
+argv = saved["profile"]["argv"]
+extra = build_profile_identity({}, saved.get("extra_args", []))["argv"]
+if extra and argv[-len(extra):] == extra:
+    argv = argv[:-len(extra)]
+options = ("num-workers", "buffer-size", "chunk-size")
+values = [argv[argv.index(f"--sft-prefetch-{key}") + 1] if f"--sft-prefetch-{key}" in argv else "-" for key in options]
+values.append(argv[argv.index("--sft-max-in-flight-steps") + 1])
+print(" ".join(values))
+PYPREFETCH
+        )
+        read -r prefetch_workers prefetch_buffer prefetch_chunk max_in_flight_steps <<< "${prefetch_defaults}"
+    fi
+    prefetch_args=(--sft-prefetch-num-workers "${prefetch_workers}")
+    if [[ "${prefetch_buffer}" != - ]]; then prefetch_args+=(--sft-prefetch-buffer-size "${prefetch_buffer}"); fi
+    if [[ "${prefetch_chunk}" != - ]]; then prefetch_args+=(--sft-prefetch-chunk-size "${prefetch_chunk}"); fi
+    default_blas_threads=1
+fi
 if [[ "${QWEN38_BACKEND_PROFILE}" != native ]]; then
     PP_SIZE=1; CP_SIZE=8; budget=$((SEQ_LENGTH / CP_SIZE)); transport=halo
     DEFAULT_LAYOUT='Et*48mL'; TOKEN_DISPATCHER=alltoall
@@ -330,8 +362,8 @@ if [[ "${QWEN38_BACKEND_PROFILE}" != native ]]; then
     ENV_ARGS=("${filtered_env[@]}"
         PYTHONUNBUFFERED=1
         "OMP_NUM_THREADS=${OMP_NUM_THREADS:-${default_omp_threads}}"
-        "MKL_NUM_THREADS=${MKL_NUM_THREADS:-24}"
-        "OPENBLAS_NUM_THREADS=${OPENBLAS_NUM_THREADS:-24}"
+        "MKL_NUM_THREADS=${MKL_NUM_THREADS:-${default_blas_threads}}"
+        "OPENBLAS_NUM_THREADS=${OPENBLAS_NUM_THREADS:-${default_blas_threads}}"
         "CLEARML_OFFLINE_MODE=${CLEARML_OFFLINE_MODE:-0}"
         "NVSHMEM_DISABLE_NCCL=${NVSHMEM_DISABLE_NCCL:-1}"
         "NVTE_USE_CUTLASS_GROUPED_GEMM=${NVTE_USE_CUTLASS_GROUPED_GEMM:-0}"
@@ -546,7 +578,7 @@ SFT_ARGS=(
     --max-tokens-per-gpu "${MAX_TOKENS_PER_GPU}"
     --data-pad-size-multiplier "${pad_multiple}"
     --per-rank-fetch
-    --sft-prefetch-num-workers 16
+    "${prefetch_args[@]}"
     --sft-train-data-prefetch
     --freeze-vision-model
     --freeze-vision-projection
@@ -642,7 +674,7 @@ TRAIN_ARGS=(
     --resource '{"sft":[1,0],"actor":[1,32]}'
     --actor-num-nodes 4
     --actor-num-gpus-per-node 8
-    --sft-max-in-flight-steps 4
+    --sft-max-in-flight-steps "${max_in_flight_steps}"
     # The first 512k step can exceed the default 30-minute queue timeout.
     --sft-tq-timeout-minutes "${queue_timeout}"
     --num-data-storage-units 2

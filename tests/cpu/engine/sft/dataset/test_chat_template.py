@@ -352,14 +352,14 @@ def test_fallback_loss_mask_only_on_learn_messages():
 
 
 class _FakeQwenStyleTokenizer:
-    """Fake fast tokenizer that mimics Qwen3.5 chat-template behavior for tool
+    r"""Fake fast tokenizer that mimics Qwen3.5 chat-template behavior for tool
     data:
 
-    * ``tool`` messages are wrapped in ``<|im_start|>user\\n<tool_response>...</tool_response>``
-      and consecutive tools share one ``user`` wrapper (closed by ``<|im_end|>\\n`` after the
+    * ``tool`` messages are wrapped in ``<|im_start|>user\n<tool_response>...</tool_response>``
+      and consecutive tools share one ``user`` wrapper (closed by ``<|im_end|>\n`` after the
       last one).
     * ``assistant.tool_calls`` are rendered inline as
-      ``<tool_call>\\n<function=NAME>...</function>\\n</tool_call>`` between the assistant
+      ``<tool_call>\n<function=NAME>...</function>\n</tool_call>`` between the assistant
       content and ``<|im_end|>``.
     * Chat template lacks ``{% generation %}`` so the fallback path is exercised.
     * Tokenization is char-by-char with offset_mapping support.

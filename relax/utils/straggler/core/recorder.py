@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""This rank's brackets, from the timer call sites to the window statistics.
+"""Local rank's brackets, from the timer call sites to the window statistics.
 
 Hot path (the framework's timer call sites, through ``timers``):
 ``record_event`` / ``push`` record events on the current stream and append
