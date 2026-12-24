@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Tuple, Union
 
 import torch
 from PIL import Image
@@ -55,9 +55,9 @@ def process_multimodal_info(
     use_audio_in_video: bool = True,
     config: MultimodalConfig = None,
 ) -> Tuple[
-    Optional[List[Image.Image]],
-    Optional[List[Union[torch.Tensor, List[Image.Image]]]],
-    Optional[List[Any]],
+    List[Image.Image] | None,
+    List[Union[torch.Tensor, List[Image.Image]]] | None,
+    List[Any] | None,
 ]:
     """Load and preprocess all multimodal inputs from conversations.
 
