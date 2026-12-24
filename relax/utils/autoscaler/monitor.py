@@ -588,6 +588,9 @@ def _render_status_panel(snapshot: AutoscalerSnapshot, _prev: Union[AutoscalerSn
         f"  @ [dim]{last_scale_time}[/dim]",
         f"Refresh: [dim]{refresh_time}[/dim]",
     ]
+    model = _as_str(_as_dict(status.get("config")).get("genrm_model"), default="")
+    if model:
+        lines.insert(0, "GenRM " + model.replace("[", r"\["))
     return "\n".join(lines)
 
 

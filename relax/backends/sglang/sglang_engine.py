@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
+from multiprocessing.synchronize import Semaphore
 from typing import Any, Optional
 from urllib.parse import quote, urlsplit
 
@@ -486,7 +487,12 @@ def _run_scheduler_with_shard_p2p(
     return scheduler_entrypoint(*args, **kwargs)
 
 
-def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, reference_publication: bool = False):
+def _launch_server_with_patches(
+    server_args: ServerArgs,
+    parent_pid: int,
+    reference_publication: bool = False,
+    launch_gate: Semaphore | None = None,
+):
     """Launch the server with the capture hooks configured by its engine.
 
     Each hook is gated by its own env flag so any combination is valid:
@@ -504,7 +510,6 @@ def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, refere
     # SGLang's scheduler children rely on spawn semantics; pin the method in
     # this launcher process before SGLang starts them.
     multiprocessing.set_start_method("spawn", force=True)
-    from sglang.srt.entrypoints.http_server import launch_server
     from sglang.srt.utils import kill_itself_when_parent_died
 
     # A wedged actor cannot run shutdown(). Keep its server tied to its lifetime,
@@ -512,6 +517,21 @@ def _launch_server_with_patches(server_args: ServerArgs, parent_pid: int, refere
     kill_itself_when_parent_died()
     if os.getppid() != parent_pid:
         return
+    if launch_gate is not None:
+        os.setsid()
+        launch_gate.acquire()
+
+    # SGLang uses this address for its inter-node message queues. In containers,
+    # HOST_IP can refer to an interface in the host network namespace.
+    if server_args.nnodes > 1 and os.environ.get("HOST_IP") and not os.environ.get("SGLANG_HOST_IP"):
+        os.environ["SGLANG_HOST_IP"] = get_host_info()[1]
+
+    from sglang.srt.entrypoints.http_server import launch_server
+
+    if launch_gate is not None and getattr(server_args, "tokenizer_worker_num", 1) == 1:
+        from relax.backends.sglang.genrm_fence import install_genrm_fence
+
+        install_genrm_fence()
 
     if Envs.RELAX_SGLANG_RECORD_MEMORY_HISTORY:
         from relax.backends.sglang.memory_snapshot import install_dump_memory_snapshot_route
@@ -587,7 +607,12 @@ def _resolve_external_model_arch(package_name):
     return None
 
 
-def launch_server_process(server_args: ServerArgs, *, reference_publication: bool = False) -> multiprocessing.Process:
+def launch_server_process(
+    server_args: ServerArgs,
+    *,
+    reference_publication: bool = False,
+    launch_gate: Semaphore | None = None,
+) -> multiprocessing.Process:
     multiprocessing.set_start_method("spawn", force=True)
 
     # Each SGLang patch is controlled by its own env flag and applied
@@ -605,27 +630,27 @@ def launch_server_process(server_args: ServerArgs, *, reference_publication: boo
     )
 
     p = multiprocessing.Process(
-        target=_launch_server_with_patches, args=(server_args, os.getpid(), reference_publication)
+        target=_launch_server_with_patches,
+        args=(server_args, os.getpid(), reference_publication, launch_gate),
     )
     p.start()
-
-    if server_args.node_rank != 0:
-        return p
-
-    # ServerArgs leaves ``admin_api_key`` unresolved until ``resolve_once``;
-    # SGLang resolves a missing explicit key from ``SGLANG_ADMIN_API_KEY``.
-    # The health flush is an ADMIN_OPTIONAL endpoint, so use the same effective
-    # admin key here instead of sending a bare/invalid bearer token.
-    api_key = (
-        getattr(server_args, "admin_api_key", None) or os.environ.get("SGLANG_ADMIN_API_KEY") or server_args.api_key
-    )
-    _wait_server_healthy(
-        base_url=server_args.url(),
-        api_key=api_key,
-        is_process_alive=lambda: p.is_alive(),
-    )
-
+    if launch_gate is None:
+        _wait_local_server_healthy(server_args, p)
     return p
+
+
+def _wait_local_server_healthy(
+    server_args: ServerArgs, process: multiprocessing.Process, *, timeout: float | None = None
+) -> None:
+    if server_args.node_rank == 0:
+        _wait_server_healthy(
+            base_url=server_args.url(),
+            api_key=getattr(server_args, "admin_api_key", None)
+            or os.environ.get("SGLANG_ADMIN_API_KEY")
+            or server_args.api_key,
+            is_process_alive=process.is_alive,
+            timeout=timeout,
+        )
 
 
 def _wait_server_healthy(base_url, api_key, is_process_alive, timeout=None):
@@ -1017,8 +1042,13 @@ class SGLangEngine(RayActor):
         )
 
     def _init_normal(
-        self, server_args_dict, *, apply_policy_load_plan: bool = True, reference_publication: bool = False
-    ):
+        self,
+        server_args_dict,
+        *,
+        apply_policy_load_plan: bool = True,
+        reference_publication: bool = False,
+        launch_gate: Semaphore | None = None,
+    ) -> ServerArgs:
         if apply_policy_load_plan:
             if self._is_scaled_out:
                 server_args_dict = _materialize_scaled_out_s3_model(server_args_dict, self.args)
@@ -1091,7 +1121,9 @@ class SGLangEngine(RayActor):
             server_args.disaggregation_bootstrap_port if self.worker_type == "prefill" else None
         )
         self._router_dp_size = server_args.dp_size
-        self.process = launch_server_process(server_args, reference_publication=reference_publication)
+        self.process = launch_server_process(
+            server_args, reference_publication=reference_publication, launch_gate=launch_gate
+        )
 
         bootstrap_port = self._router_bootstrap_port
         # Only register to router if skip_router_registration=False
@@ -1099,6 +1131,7 @@ class SGLangEngine(RayActor):
             registered = self.register_to_router(bootstrap_port=bootstrap_port)
             if getattr(self, "_require_router_registration", False) and self.node_rank == 0 and not registered:
                 raise RuntimeError("Required PD router registration failed")
+        return server_args
 
     def _make_request(self, endpoint: str, payload: dict | None = None, timeout: float | None = None):
         """Make a POST request to the specified endpoint with the given
@@ -1452,15 +1485,18 @@ class SGLangEngine(RayActor):
         deadline = time.monotonic() + timeout_s
         connect_errors = 0
         # flush cache will not return status_code 200 when there are pending requests
-        while True:
+        while (budget := deadline - time.monotonic()) > 0:
             try:
                 response = requests.get(
                     f"http://{self.server_host}:{self.server_port}/flush_cache",
-                    timeout=_SGLANG_HTTP_ATTEMPT_TIMEOUT_S,
+                    timeout=min(_SGLANG_HTTP_ATTEMPT_TIMEOUT_S, budget),
                     **getattr(self, "_admin_request_kwargs", {}),
                 )
                 if response.status_code == 200:
-                    break
+                    # A transport timeout does not bound total wall time.
+                    if time.monotonic() >= deadline:
+                        break
+                    return
                 # 400 = running/waiting requests present; wait and retry below.
                 connect_errors = 0
             except requests.exceptions.ConnectionError as e:
@@ -1478,9 +1514,10 @@ class SGLangEngine(RayActor):
             except Exception as e:
                 connect_errors = 0
                 logger.info(f"Error flushing cache: {e}")
-            if time.monotonic() >= deadline:
-                raise TimeoutError("Timeout while flushing cache.")
-            time.sleep(1)
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(1.0, remaining))
+        raise TimeoutError("Timeout while flushing cache.")
 
     def shutdown(self):
         if self.args.rollout_external:
@@ -2282,7 +2319,133 @@ class GenRMEngine(SGLangEngine):
         if self.args.rollout_external:
             self._init_external(server_args_dict, external_engine_need_check_fields=external_engine_need_check_fields)
         else:
-            self._init_normal(server_args_dict, apply_policy_load_plan=False)
+            self._elastic_launch_gate = None
+            if getattr(self.args, "_genrm_elastic_replica", False):
+                self._elastic_launch_gate = multiprocessing.get_context("spawn").Semaphore(0)
+            self._genrm_server_args = self._init_normal(
+                server_args_dict, apply_policy_load_plan=False, launch_gate=self._elastic_launch_gate
+            )
+
+    def start_elastic_server(self, *, timeout: float) -> None:
+        if self.is_evicted():
+            raise RuntimeError("GenRM replica was evicted before model startup")
+        self._elastic_launch_gate.release()
+        _wait_local_server_healthy(self._genrm_server_args, self.process, timeout=timeout)
+
+    def elastic_server_alive(self) -> bool:
+        process = getattr(self, "process", None)
+        return process is not None and process.is_alive()
+
+    def requires_elastic_retirement(self) -> bool:
+        return self.is_evicted() or not self.elastic_server_alive()
+
+    def recover_elastic(self, request_ids: list[str], *, timeout: float) -> bool:
+        """Seal late arrivals, drain both HTTP and scheduler work, then
+        probe."""
+        deadline = time.monotonic() + timeout
+
+        def remaining() -> float:
+            budget = deadline - time.monotonic()
+            if budget <= 0:
+                raise TimeoutError("GenRM recovery deadline exceeded")
+            return budget
+
+        if self.requires_elastic_retirement():
+            return False
+        payload = {"rids": request_ids}
+        # An abort acknowledgement alone doesn't exclude a delayed POST. Seal
+        # those IDs for this process's lifetime before pausing the scheduler.
+        result = self._make_request("relax_genrm_fence", payload, timeout=remaining())
+        if result.get("sealed") is not True:
+            return False
+        self.drain_elastic(fence=True, timeout=remaining())
+        if self.requires_elastic_retirement():
+            return False
+        # An already admitted request may still be in the tokenizer waiting
+        # for resume, even though the scheduler reports an idle cache.
+        result = self._make_request("relax_genrm_fence", payload, timeout=remaining())
+        if result.get("sealed") is not True or result.get("idle") is not True:
+            return False
+        self.continue_generation(timeout=remaining())
+        return self.health_generate(timeout=remaining()) and not self.requires_elastic_retirement()
+
+    def drain_elastic(self, *, fence: bool, timeout: float) -> None:
+        deadline = time.monotonic() + timeout
+        if not self.elastic_server_alive():
+            return
+        if fence:
+            try:
+                self.pause_generation(timeout=timeout)
+            except requests.exceptions.ConnectionError:
+                if not self.elastic_server_alive():
+                    return
+                raise
+        self.flush_cache(timeout_s=max(0, deadline - time.monotonic()))
+
+    def get_elastic_server_info(self, *, timeout: float = 5.0) -> dict[str, int | str]:
+        process = self.process
+        deadline = time.monotonic() + timeout
+        while os.getsid(process.pid) != process.pid:
+            budget = deadline - time.monotonic()
+            if not process.is_alive() or budget <= 0:
+                raise RuntimeError("GenRM server session did not start")
+            time.sleep(min(0.05, budget))
+        return {
+            "node_id": ray.get_runtime_context().get_node_id(),
+            "session_id": process.pid,
+            "pid_namespace": os.stat("/proc/self/ns/pid").st_ino,
+        }
+
+    def shutdown_elastic(self, *, timeout: float) -> None:
+        import psutil
+
+        from relax.utils.process_utils import process_is_live, server_session_exited
+
+        deadline = time.monotonic() + timeout
+        process = getattr(self, "process", None)
+        if process is None or getattr(self, "_elastic_exit_confirmed", False):
+            return
+        processes = getattr(self, "_elastic_shutdown_processes", None)
+        if processes is None:
+            processes = self._elastic_shutdown_processes = []
+            if process.exitcode is None:
+                try:
+                    processes.append(psutil.Process(process.pid))
+                except psutil.NoSuchProcess:
+                    pass
+
+        # Freeze ancestors before discovering children, then keep the process
+        # identities across retries so a reassigned PID is never killed.
+        pending = list(processes)
+        seen = set()
+        while pending:
+            current = pending.pop()
+            if current in seen or not process_is_live(current):
+                continue
+            seen.add(current)
+            if current not in processes:
+                processes.append(current)
+            try:
+                current.suspend()
+                pending.extend(current.children())
+            except psutil.NoSuchProcess:
+                continue
+        for current in reversed(processes):
+            try:
+                current.kill()
+            except psutil.NoSuchProcess:
+                pass
+        # CUDA process teardown can take longer than the control-plane poll
+        # interval. Keep ownership until exit is verified or the operation expires.
+        while (remaining := deadline - time.monotonic()) > 0:
+            process.join(timeout=0)
+            if not any(process_is_live(child) for child in processes):
+                if server_session_exited(process.pid, timeout=remaining):
+                    self._elastic_exit_confirmed = True
+                    return
+                break
+            time.sleep(min(0.2, remaining))
+        raise TimeoutError("Cannot confirm the GenRM server session exited before the scale deadline")
 
     def _isolate_policy_config(self) -> None:
         """Keep policy launch hooks and model settings out of an independently
@@ -2462,6 +2625,31 @@ def _server_parallel_args(args, gpus_per_engine, overrides, *, genrm=False):
         raise ValueError("LoRA adapter tensor sync requires inference pp_size=1 and attn_dp_size=1.")
     parallel["attn_dp_size"] = attn_dp
     return parallel
+
+
+def validate_genrm_elastic_topology(args, name: str, config: dict) -> None:
+    """Check the resolved judge topology before acquiring elastic GPUs."""
+    width = config["num_gpus_per_engine"]
+    engine = config["engine_config"]
+    parallel = _server_parallel_args(args, width, engine, genrm=True)
+    # EP and attention DP belong to the judge. Only the remaining dimensions
+    # inherit rollout defaults in _compute_genrm_server_args.
+    inherit = genrm_inherits_rollout_config(engine)
+    attn_cp = engine.get("attn_cp_size", getattr(args, "sglang_attn_cp_size", 1) if inherit else 1)
+    moe_dp = engine.get("moe_dp_size", getattr(args, "sglang_moe_dp_size", 1) if inherit else 1)
+    ep = parallel["ep_size"]
+    for key, size in (("ep_size", ep), ("attn_cp_size", attn_cp), ("moe_dp_size", moe_dp)):
+        if type(size) is not int or size <= 0 or width % size:
+            raise ValueError(f"Elastic GenRM {name}: {key} must be a positive divisor of TP size {width}.")
+    if width % (parallel["attn_dp_size"] * attn_cp):
+        raise ValueError(f"Elastic GenRM {name}: attn_dp_size * attn_cp_size must divide TP size {width}.")
+    if moe_dp > 1:
+        if ep > 1 and ep * moe_dp != width:
+            raise ValueError(
+                f"Elastic GenRM {name}: ep_size * moe_dp_size must equal TP size {width} when both exceed 1."
+            )
+        if attn_cp != moe_dp:
+            raise ValueError(f"Elastic GenRM {name}: moe_dp_size must match attn_cp_size when moe_dp_size exceeds 1.")
 
 
 def _compute_genrm_server_args(

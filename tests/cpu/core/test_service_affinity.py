@@ -49,10 +49,10 @@ def _run_create_placement_group(num_gpus=2, node_group_affinity=True, cluster_re
         return MagicMock(name="pg")
 
     def _fake_ray_get(arg, **_kwargs):
-        # Second call passes a list of get_ip_and_gpu_id futures -> return one
-        # (ip, gpu_id) tuple per bundle. First call is pg.ready() (unused).
+        # Second call passes a list of get_gpu_placement futures -> return one
+        # (ip, gpu_id, node_id) tuple per bundle. First call is pg.ready() (unused).
         if isinstance(arg, list):
-            return [("10.0.0.1", i) for i in range(len(arg))]
+            return [("10.0.0.1", i, "node-1") for i in range(len(arg))]
         return None
 
     cr_mock = MagicMock(return_value=cluster_resources or {"GPU": 8.0, "CPU": 64.0})
@@ -280,7 +280,7 @@ def test_placement_sorts_nodes_numerically_then_gpu_and_releases_only_info_actor
     monkeypatch.delenv("RELAX_INITIAL_NODE_GROUP", raising=False)
     pg = MagicMock()
     info_actors = [MagicMock() for _ in range(4)]
-    coordinates = [("192.0.2.10", 0), ("192.0.2.2", 3), ("192.0.2.2", 1), ("192.0.2.10", 2)]
+    coordinates = [("192.0.2.10", 0, "a"), ("192.0.2.2", 3, "b"), ("192.0.2.2", 1, "b"), ("192.0.2.10", 2, "a")]
     with (
         patch.object(placement.device_utils, "get_ray_accelerator_name", return_value="GPU"),
         patch.object(placement, "get_ray_accelerator_kwargs", return_value={"num_gpus": 1}),
@@ -417,7 +417,7 @@ def test_create_pg_cold_start_without_accelerators_requests_gpu(monkeypatch, tim
     monkeypatch.setattr(module, "placement_group", _fake_pg)
     monkeypatch.setattr(module.device_utils, "get_ray_accelerator_name", lambda: "CPU")
     monkeypatch.setattr(module, "InfoActor", info_cls)
-    monkeypatch.setattr(module.ray, "get", MagicMock(side_effect=[None, [("192.0.2.2", 0)]]))
+    monkeypatch.setattr(module.ray, "get", MagicMock(side_effect=[None, [("192.0.2.2", 0, "b")]]))
     monkeypatch.setattr(module.ray, "kill", MagicMock())
 
     if timeout is None:

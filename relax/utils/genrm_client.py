@@ -7,13 +7,15 @@ generative reward model evaluations.
 """
 
 import asyncio
-from typing import Dict, List, Optional
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import Any, AsyncIterator, Dict, List, Optional
+from uuid import uuid4
 
 import httpx
 
 from relax.utils.genrm_metrics import observe_genrm_invocation
 from relax.utils.logging_utils import get_logger
-from relax.utils.utils import get_serve_url
 
 
 # Retry policy for transient network failures against the GenRM service.
@@ -28,6 +30,121 @@ logger = get_logger(__name__)
 
 # Module-level singleton to avoid creating a new client per request
 _genrm_client: Optional["GenRMClient"] = None
+
+
+# Expire idle judge connections before SGLang's default five-second timeout.
+GENRM_KEEPALIVE_EXPIRY = 2.0
+
+
+def genrm_manager_names(args) -> dict[str, str]:
+    instances = getattr(args, "_genrm_instances_resolved", None) or {"__default__": {}}
+    if list(instances) == ["__default__"]:
+        return {"__default__": "relax_genrm_manager"}
+    return {key: f"relax_genrm_manager_{key}" for key in instances}
+
+
+async def trace_genrm_request(request: httpx.Request) -> None:
+    """Log only transport metadata on failure, never the judge input or
+    headers."""
+    rid = request.headers.get("x-relax-genrm-rid")
+    if not rid:
+        return
+    reused = True
+
+    async def trace(event: str, info: dict) -> None:
+        nonlocal reused
+        if event == "connection.connect_tcp.started":
+            reused = False
+        if event.endswith(".failed"):
+            logger.warning(
+                "GenRM transport rid=%s host=%s port=%s phase=%s reused=%s error=%s",
+                rid,
+                request.url.host,
+                request.url.port,
+                event,
+                reused,
+                type(info.get("exception")).__name__,
+            )
+
+    request.extensions["trace"] = trace
+
+
+class GenRMUnavailable(RuntimeError):
+    """The model is temporarily unable to complete a request."""
+
+
+class GenRMInterrupted(GenRMUnavailable):
+    """Forced replica retirement interrupted an admitted request."""
+
+
+@dataclass
+class GenRMLease:
+    host: str
+    port: int
+    request_id: str
+    dispatched: bool = False
+    terminal: bool = False
+    interrupted: bool = False
+    rank: int | None = None
+
+    @property
+    def url(self) -> str:
+        return f"http://{self.host}:{self.port}"
+
+    def observe_response(self, output: dict) -> str | None:
+        reason = ((output.get("meta_info") or {}).get("finish_reason") or {}).get("type")
+        if reason is None and output.get("choices"):
+            # Multimodal requests use the OpenAI chat response format.
+            reason = output["choices"][0].get("finish_reason")
+        self.terminal = reason in {"stop", "length", "abort"}
+        return reason
+
+    def observe_error(self, error: httpx.HTTPStatusError) -> bool:
+        from relax.utils.http_utils import is_expected_sglang_499
+
+        aborted = is_expected_sglang_499(error)
+        self.terminal = aborted or error.response.status_code in {400, 404, 422}
+        return aborted
+
+
+@asynccontextmanager
+async def genrm_request_lease(manager: Any, *, with_rank: bool = False) -> AsyncIterator[GenRMLease]:
+    """Hold the selected replica until this request's HTTP operation ends."""
+    request_id = uuid4().hex
+    admit = manager.admit_genrm_request.remote
+    admission = asyncio.ensure_future(admit(request_id, with_rank=True) if with_rank else admit(request_id))
+    lease = None
+
+    async def release() -> None:
+        if await admission is not None:
+            uncertain = lease is not None and lease.dispatched and not lease.terminal
+            if uncertain:
+                logger.warning("GenRM unknown outcome rid=%s endpoint=%s", request_id, lease.url)
+            interrupted = await manager.finish_genrm_request.remote(request_id, uncertain)
+            if lease is not None:
+                lease.interrupted = bool(interrupted)
+
+    try:
+        try:
+            endpoint = await asyncio.shield(admission)
+            if endpoint is None:
+                raise GenRMUnavailable("GenRM has no ready replica")
+            lease = GenRMLease(*endpoint[:2], request_id, rank=endpoint[2] if len(endpoint) == 3 else None)
+            try:
+                yield lease
+            except (httpx.PoolTimeout, httpx.ConnectTimeout, httpx.ConnectError):
+                # HTTPX failed before it could send the POST. No drain is needed.
+                lease.dispatched = False
+                raise
+        finally:
+            # Even cancellation before the actor's response must undo a late admission.
+            await asyncio.shield(release())
+    except httpx.HTTPError as error:
+        if lease is not None and lease.interrupted and not lease.terminal:
+            raise GenRMInterrupted("GenRM replica was forcibly removed") from error
+        raise
+    if lease.interrupted and not lease.terminal:
+        raise GenRMInterrupted("GenRM replica was forcibly removed")
 
 
 class GenRMClient:
@@ -46,17 +163,19 @@ class GenRMClient:
             timeout: Request timeout in seconds
         """
         if service_url is None:
+            from relax.utils.utils import get_serve_url
+
             service_url = get_serve_url("genrm")
 
         self.service_url = service_url.rstrip("/")
         self.timeout = timeout
         # Raise pool limits above httpx's default 100 — a reward step can fire
-        # thousands of concurrent judge calls and a small pool serializes them;
-        # keepalive_expiry >> the default 5s so reused connections aren't reaped
-        # mid-burst.
+        # thousands of concurrent judge calls and a small pool serializes them.
         self._async_client = httpx.AsyncClient(
             timeout=timeout,
-            limits=httpx.Limits(max_connections=2048, max_keepalive_connections=2048, keepalive_expiry=600),
+            limits=httpx.Limits(
+                max_connections=2048, max_keepalive_connections=2048, keepalive_expiry=GENRM_KEEPALIVE_EXPIRY
+            ),
         )
         # Keep a sync client for health checks during init and non-async contexts
         self._sync_client = httpx.Client(timeout=timeout)

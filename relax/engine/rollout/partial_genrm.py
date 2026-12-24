@@ -9,13 +9,23 @@ import json
 from argparse import Namespace
 from collections.abc import Callable
 from typing import Any
+from uuid import uuid4
 
 import httpx
 import ray
 
 from relax.backends.sglang.admin_auth import get_engine_admin_headers
+from relax.core.node_group_affinity import genrm_elastic_enabled
 from relax.utils.chat_template import encode_generation_ids
-from relax.utils.genrm_metrics import observe_genrm_invocation
+from relax.utils.genrm_client import (
+    GENRM_KEEPALIVE_EXPIRY,
+    GenRMInterrupted,
+    GenRMLease,
+    genrm_manager_names,
+    genrm_request_lease,
+    trace_genrm_request,
+)
+from relax.utils.genrm_metrics import begin_request, observe_genrm_invocation
 from relax.utils.http_utils import _post, is_expected_sglang_499
 from relax.utils.logging_utils import get_logger
 from relax.utils.misc import load_function
@@ -24,6 +34,7 @@ from relax.utils.types import Sample
 
 logger = get_logger(__name__)
 _CHECKPOINT_KEY = "_partial_genrm"
+_SCORE_TIMEOUT = 1800.0
 
 
 class PartialGenRMAborted(asyncio.CancelledError):
@@ -37,8 +48,10 @@ class PartialGenRM:
         self.state = state
         self.tokenizers: dict[str, Any] = {}
         self.engine_urls: dict[str, list[str]] = {}
+        self.managers: dict[str, Any] = {}
         self.next_engine: dict[str, int] = {}
-        self.active: dict[str, int] = {}
+        self.active: dict[str, str] = {}
+        self._elastic = genrm_elastic_enabled(args)
         self._client: httpx.AsyncClient | None = None
 
     @classmethod
@@ -69,6 +82,7 @@ class PartialGenRM:
 
     def reset_step(self) -> None:
         self.engine_urls.clear()
+        self.managers.clear()
         self.next_engine.clear()
 
     async def aclose(self) -> None:
@@ -136,15 +150,80 @@ class PartialGenRM:
 
     async def _get_engine_urls(self, key: str) -> list[str]:
         if key not in self.engine_urls:
-            instances = getattr(self.args, "_genrm_instances_resolved", None) or {"__default__": {}}
-            name = "relax_genrm_manager" if list(instances) == ["__default__"] else f"relax_genrm_manager_{key}"
-            manager = ray.get_actor(name)
-            hosts_ports = await manager.get_engine_hosts_ports.remote()
+            hosts_ports = await self._get_manager(key).get_engine_hosts_ports.remote()
             urls = [f"http://{host}:{port}" for host, port in hosts_ports]
             if not urls:
                 raise RuntimeError(f"No GenRM engines available for route_key={key!r}")
             self.engine_urls[key] = urls
         return self.engine_urls[key]
+
+    def _get_manager(self, key: str) -> Any:
+        if key not in self.managers:
+            self.managers[key] = ray.get_actor(genrm_manager_names(self.args)[key])
+        return self.managers[key]
+
+    async def _send(self, url: str, request_id: str, payload: dict, lease: GenRMLease | None = None) -> dict:
+        self._check_abort()
+        if self._client is None:
+            concurrency = self.args.reward_max_concurrency or 64
+            self._client = httpx.AsyncClient(
+                limits=httpx.Limits(max_connections=concurrency, keepalive_expiry=GENRM_KEEPALIVE_EXPIRY),
+                timeout=None,
+                trust_env=False,
+                event_hooks={"request": [trace_genrm_request]},
+            )
+        self.active[request_id] = url
+        request = begin_request(url, lease.rank if lease else None)
+        result = None
+        try:
+            # Judge traffic has its own HTTP connection pool.
+            if lease is not None:
+                lease.dispatched = True
+            # Replayed checkpoints perform no request.
+            with observe_genrm_invocation() as invocation:
+                if invocation is not None:
+                    invocation.attempts += 1
+                post = _post(
+                    self._client,
+                    f"{url}/generate",
+                    {**payload, "rid": request_id},
+                    max_retries=1,
+                    headers={"x-relax-genrm-rid": request_id},
+                )
+                if lease is None:
+                    result = await post
+                    return result
+                try:
+                    result = await asyncio.wait_for(post, timeout=_SCORE_TIMEOUT)
+                except asyncio.TimeoutError as error:
+                    # Uncertain delivery still fences this lease. Preserve the last
+                    # completed prefix instead of forwarding a timeout as a score.
+                    logger.warning("Partial GenRM request timed out rid=%s", request_id)
+                    raise PartialGenRMAborted from error
+                lease.observe_response(result)
+            return result
+        except httpx.HTTPStatusError as error:
+            if lease is not None:
+                lease.observe_error(error)
+            if is_expected_sglang_499(error):
+                raise PartialGenRMAborted from error
+            raise
+        finally:
+            del self.active[request_id]
+            if request is not None:
+                request.finish(result)
+
+    async def _score(self, key: str, payload: dict) -> dict:
+        if self._elastic:
+            try:
+                async with genrm_request_lease(self._get_manager(key), with_rank=True) as lease:
+                    return await self._send(lease.url, lease.request_id, payload, lease)
+            except GenRMInterrupted as error:
+                raise PartialGenRMAborted from error
+        urls = await self._get_engine_urls(key)
+        engine_index = self.next_engine.get(key, 0) % len(urls)
+        self.next_engine[key] = engine_index + 1
+        return await self._send(urls[engine_index], uuid4().hex, payload)
 
     def _check_abort(self) -> None:
         if self.state.abort_event.is_set():
@@ -193,39 +272,12 @@ class PartialGenRM:
         if params["max_new_tokens"] == 0:
             call["terminal"] = True
             return call["response"].strip()
-        urls = await self._get_engine_urls(key)
-        engine_index = self.next_engine.get(key, 0) % len(urls)
-        self.next_engine[key] = engine_index + 1
-        url = urls[engine_index]
         payload = {
             "input_ids": call["prompt_ids"] + call["output_ids"],
             "sampling_params": params,
             "return_logprob": True,
         }
-        self._check_abort()
-        if self._client is None:
-            concurrency = self.args.reward_max_concurrency or 64
-            self._client = httpx.AsyncClient(
-                limits=httpx.Limits(max_connections=concurrency), timeout=None, trust_env=False
-            )
-        self.active[url] = self.active.get(url, 0) + 1
-        try:
-            try:
-                # Judge traffic must not consume the policy HTTP pool or the
-                # distributed poster actors' execution slots.
-                # Count each dispatched chunk; replayed checkpoints perform no request.
-                with observe_genrm_invocation() as invocation:
-                    if invocation is not None:
-                        invocation.attempts += 1
-                    output = await _post(self._client, f"{url}/generate", payload, max_retries=1)
-            except httpx.HTTPStatusError as error:
-                if is_expected_sglang_499(error):
-                    raise PartialGenRMAborted from error
-                raise
-        finally:
-            self.active[url] -= 1
-            if not self.active[url]:
-                del self.active[url]
+        output = await self._score(key, payload)
         meta = output.get("meta_info", {})
         token_ids = output.get("output_ids")
         if token_ids is None:
@@ -272,27 +324,27 @@ class PartialGenRM:
         raise RuntimeError(f"Unexpected GenRM finish_reason={reason!r}")
 
     async def abort_engines(self) -> None:
-        # Repeat until drained: abort_all may reach a worker before an in-flight
+        # Repeat until drained: abort may reach a worker before an in-flight
         # HTTP generate has reached its scheduler. No new training requests can
         # enter after the rollout abort event is set.
         abort_headers = get_engine_admin_headers(self.args)
         async with httpx.AsyncClient(timeout=10, trust_env=False) as control_client:
             while self.active:
-                urls = list(self.active)
+                requests = list(self.active.items())
                 results = await asyncio.gather(
                     *(
                         _post(
                             control_client,
                             f"{url}/abort_request",
-                            {"abort_all": True},
+                            {"rid": request_id},
                             max_retries=1,
                             headers=abort_headers,
                         )
-                        for url in urls
+                        for request_id, url in requests
                     ),
                     return_exceptions=True,
                 )
-                for url, result in zip(urls, results, strict=True):
+                for (_, url), result in zip(requests, results, strict=True):
                     if isinstance(result, BaseException):
                         logger.warning(f"Failed to abort GenRM worker at {url}: {result}")
                 if self.active:

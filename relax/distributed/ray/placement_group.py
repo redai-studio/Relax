@@ -3,6 +3,8 @@
 import os
 import socket
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 import ray
 from ray.util.placement_group import PlacementGroup, placement_group, remove_placement_group
@@ -64,9 +66,13 @@ class InfoActor:
     def get_ip_and_gpu_id(self):
         return ray.util.get_node_ip_address(), ray_get_device_ids()[0]
 
+    def get_gpu_placement(self) -> tuple[str, int, str]:
+        host, gpu = self.get_ip_and_gpu_id()
+        return host, gpu, ray.get_runtime_context().get_node_id()
 
-def sort_key(x):
-    index, node_identifier, gpu_id = x
+
+def sort_key(x: tuple[int, str, int]) -> tuple[list[int], int]:
+    _, node_identifier, gpu_id = x
     # Sort by node IP number and then by GPU ID
     try:
         # try to parse it as an IP address.
@@ -84,6 +90,48 @@ def sort_key(x):
             node_ip_parts = [ord(c) for c in node_identifier]
 
     return (node_ip_parts, int(gpu_id))
+
+
+def order_gpu_bundles(placements: list[tuple[str, int, str]]) -> list[tuple[int, str, int, str]]:
+    return sorted(
+        ((index, *placement) for index, placement in enumerate(placements)), key=lambda row: sort_key(row[:3])
+    )
+
+
+def gpu_bundle(node_group: str | None = None) -> dict[str, int]:
+    accelerator = device_utils.get_ray_accelerator_name()
+    bundle = {"GPU" if accelerator == "CPU" else accelerator: 1, "CPU": 1}
+    if node_group:
+        # Keep the marker in the demand even when the group has zero nodes.
+        bundle[f"{node_group}_gpu"] = 1
+    return bundle
+
+
+@contextmanager
+def probe_gpu_bundles(pg: PlacementGroup, num_bundles: int) -> Iterator[list[ray.ObjectRef]]:
+    """Hold one probe per GPU bundle until the caller reads its placement."""
+    accelerator_kwargs = (
+        {"num_gpus": 1} if device_utils.get_ray_accelerator_name() == "CPU" else get_ray_accelerator_kwargs(1)
+    )
+    refs = []
+    probes = []
+    try:
+        for index in range(num_bundles):
+            probe = InfoActor.options(
+                scheduling_strategy=PlacementGroupSchedulingStrategy(
+                    placement_group=pg, placement_group_bundle_index=index
+                ),
+                **accelerator_kwargs,
+            ).remote()
+            probes.append(probe)
+            refs.append(probe.get_gpu_placement.remote())
+        yield refs
+    finally:
+        for probe in probes:
+            try:
+                ray.kill(probe)
+            except Exception as exc:
+                logger.warning(f"Failed to kill InfoActor during cleanup: {exc}")
 
 
 def _require_node_group_markers(node_group: str, retries: int = 3, retry_delay: float = 2.0) -> None:
@@ -122,58 +170,27 @@ def create_placement_group(
     detected_accel = device_utils.get_ray_accelerator_name()
     if detected_accel == "CPU" and timeout is None:
         raise RuntimeError(f"Insufficient GPU resources: {num_gpus} GPUs required but no accelerator is available")
-    accel_resource = "GPU" if detected_accel == "CPU" else detected_accel
-    base_bundle = {accel_resource: 1, "CPU": 1}
-    node_group = os.environ.get("RELAX_INITIAL_NODE_GROUP", "").strip()
-    if node_group_affinity and node_group:
+    node_group = os.environ.get("RELAX_INITIAL_NODE_GROUP", "").strip() if node_group_affinity else None
+    base_bundle = gpu_bundle(node_group)
+    if node_group:
         _require_node_group_markers(node_group)
-        base_bundle = {**base_bundle, f"{node_group}_gpu": 1, f"{node_group}_cpu": 1}
-    bundles = [dict(base_bundle) for _ in range(num_gpus)]
-    pg = placement_group(bundles, strategy="PACK")
-    num_bundles = len(bundles)
-    info_actors = []
+        base_bundle[f"{node_group}_cpu"] = 1
+    pg = placement_group([dict(base_bundle) for _ in range(num_gpus)], strategy="PACK")
     try:
         # Submit the real resource demand before waiting for elastic workers.
         ray.get(pg.ready(), timeout=timeout)
-        accelerator_kwargs = {"num_gpus": 1} if detected_accel == "CPU" else get_ray_accelerator_kwargs(1)
-        for i in range(num_bundles):
-            info_actors.append(
-                InfoActor.options(
-                    scheduling_strategy=PlacementGroupSchedulingStrategy(
-                        placement_group=pg,
-                        placement_group_bundle_index=i,
-                    ),
-                    **accelerator_kwargs,
-                ).remote()
-            )
-        gpu_ids = ray.get([actor.get_ip_and_gpu_id.remote() for actor in info_actors], timeout=timeout)
+        with probe_gpu_bundles(pg, num_gpus) as refs:
+            placements = ray.get(refs, timeout=timeout)
+        ordered = order_gpu_bundles(placements)
     except BaseException:
         try:
             remove_placement_group(pg)
         except Exception as exc:
             logger.warning(f"Failed to remove placement group during cleanup: {exc}")
         raise
-    finally:
-        for actor in info_actors:
-            try:
-                ray.kill(actor)
-            except Exception as exc:
-                logger.warning(f"Failed to kill InfoActor during cleanup: {exc}")
-
-    bundle_infos = [(i, gpu_ids[i][0], gpu_ids[i][1]) for i in range(num_bundles)]
-    sorted_bundle_infos = sorted(bundle_infos, key=sort_key)
-    pg_reordered_bundle_indices = [info[0] for info in sorted_bundle_infos]
-    # Map from logical index -> physical GPU ID
-    pg_reordered_gpu_ids = [gpu_ids[info[0]][1] for info in sorted_bundle_infos]
-
-    for i in range(num_bundles):
-        actual_bundle_index = pg_reordered_bundle_indices[i]
-        logger.info(
-            f"  bundle {i:4}, actual_bundle_index: {actual_bundle_index:4}, "
-            f"node: {gpu_ids[actual_bundle_index][0]}, gpu: {gpu_ids[actual_bundle_index][1]}"
-        )
-
-    return pg, pg_reordered_bundle_indices, pg_reordered_gpu_ids
+    for i, (index, host, gpu, _) in enumerate(ordered):
+        logger.info(f"  bundle {i:4}, actual_bundle_index: {index:4}, node: {host}, gpu: {gpu}")
+    return pg, [row[0] for row in ordered], [row[2] for row in ordered]
 
 
 def allocate_train_group(args, num_gpus, pg, runtime_env=None, role="actor"):
@@ -329,8 +346,17 @@ def create_genrm_managers(args, pg, runtime_env=None):
     from .multi_instance_orchestrator import start_multi_instance_managers
 
     instance_specs = args._genrm_instances_resolved
+    # Check every route before starting any of the managers.
+    for name, spec in instance_specs.items():
+        if spec.get("elastic_config") is not None:
+            from relax.backends.sglang.sglang_engine import validate_genrm_elastic_topology
+
+            validate_genrm_elastic_topology(args, name, spec["elastic_config"])
+
     if list(instance_specs.keys()) == ["__default__"]:
-        return {"__default__": create_genrm_manager(args, pg, runtime_env=runtime_env)}
+        instance_args = copy.copy(args)
+        instance_args.genrm_elastic_config = instance_specs["__default__"].get("elastic_config")
+        return {"__default__": create_genrm_manager(instance_args, pg, runtime_env=runtime_env)}
     port_window_indices = {key: index for index, key in enumerate(instance_specs)}
 
     def _build_genrm_manager_args(base_args, key, spec):
@@ -340,6 +366,7 @@ def create_genrm_managers(args, pg, runtime_env=None):
         instance_args.genrm_num_gpus_per_engine = spec["num_gpus_per_engine"]
         instance_args.genrm_engine_config = spec["engine_config"]
         instance_args.genrm_sampling_config = spec["sampling_config"]
+        instance_args.genrm_elastic_config = spec.get("elastic_config")
         return instance_args
 
     def _spawn_genrm_manager(key, instance_args, bundle_offset, spec):

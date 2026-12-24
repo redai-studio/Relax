@@ -80,6 +80,7 @@ def test_restart_cycle_ack_is_published_after_old_state_is_cleared():
     assert controller._restart_mode == "global"
 
 
+@pytest.mark.parametrize("genrm_cleanup", [None, "success", "timeout"])
 @pytest.mark.parametrize(
     "driver_stopped, actor_fails, manager_pending, initial_router_ip, expected_router_ip",
     [
@@ -98,7 +99,7 @@ def test_restart_cycle_ack_is_published_after_old_state_is_cleared():
     ],
 )
 def test_global_restart_cleans_both_router_owners(
-    monkeypatch, driver_stopped, actor_fails, manager_pending, initial_router_ip, expected_router_ip
+    monkeypatch, driver_stopped, actor_fails, manager_pending, initial_router_ip, expected_router_ip, genrm_cleanup
 ):
     events = []
     dispose_ref = object()
@@ -135,8 +136,19 @@ def test_global_restart_cleans_both_router_owners(
     controller._cancel_pending_tasks = Mock()
     controller._close_data_system = Mock()
     controller.serve_dict = {controller_module.ROLES.rollout: service}
+    if genrm_cleanup:
+        config.genrm_elastic = True
+
+        async def dispose(*, force=False):
+            events.append(("dispose genrm", force))
+            if genrm_cleanup == "timeout":
+                raise TimeoutError("unconfirmed GPU release")
+
+        judge = Mock()
+        judge.handle.dispose_genrm.remote = dispose
+        controller.serve_dict[controller_module.GENRM_ROLE] = judge
     controller._metrics_service_enabled = False
-    controller._autoscaler_config = None
+    controller._autoscaler_apps = []
     controller._shutdown_agentic_rollout_services = Mock()
     controller._restart_error = None
     controller._restart_done_event = threading.Event()
@@ -153,6 +165,8 @@ def test_global_restart_cleans_both_router_owners(
         wait_for = asyncio.wait_for
 
         async def short_wait_for(awaitable, *, timeout):
+            if genrm_cleanup and timeout == 70:
+                return await wait_for(awaitable, timeout=timeout)
             assert timeout == 5.0
             return await wait_for(awaitable, timeout=0.01)
 
@@ -197,6 +211,15 @@ def test_global_restart_cleans_both_router_owners(
         dispose_remote.assert_called_once_with()
         assert events.index("dispose manager") < events.index(f"delete {controller_module.ROLES.rollout}")
     stop_driver.assert_called_once_with()
+    if genrm_cleanup:
+        disposed = events.index(("dispose genrm", True))
+        for role in (controller_module.ROLES.rollout, controller_module.GENRM_ROLE):
+            assert disposed < events.index(f"delete {role}") < events.index("ray shutdown")
+        if genrm_cleanup == "timeout":
+            assert isinstance(controller._restart_error.__cause__, TimeoutError)
+            controller_module.ray.init.assert_not_called()
+            assert "reinit" not in events
+            return
     assert events.index("stop driver router") < events.index("ray shutdown") < events.index("reinit")
     controller_module.ray.init.assert_called_once_with(runtime_env=controller.runtime_env)
     assert controller._restart_error is None
