@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import atexit
-from typing import Any, Dict
+from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from relax.utils.logging_utils import get_logger
@@ -60,7 +60,7 @@ class _AppriseAdapter(metaclass=SingletonMeta):
                 )
 
             # Track previous metrics for delta calculation
-            self.prev_metrics: Dict[str, float] = {}
+            self.prev_metrics: dict[str, float] = {}
 
             # Register exit handler for failure alerts
             atexit.register(self._on_exit)
@@ -173,7 +173,7 @@ class _AppriseAdapter(metaclass=SingletonMeta):
         except Exception as e:
             logger.error(f"Failed to send startup notification: {e}")
 
-    def log(self, data: Dict[str, Any], step: int):
+    def log(self, data: dict[str, Any], step: int):
         """Log metrics and send notification with markdown report.
 
         Frequency control is applied to log notifications only.
@@ -235,7 +235,7 @@ class _AppriseAdapter(metaclass=SingletonMeta):
         # Update previous metrics
         self.prev_metrics = metrics_data.copy()
 
-    def _update_metrics(self, data: Dict[str, Any]):
+    def _update_metrics(self, data: dict[str, Any]):
         """Update metrics without sending notification (for frequency control).
 
         Args:
@@ -262,7 +262,7 @@ class _AppriseAdapter(metaclass=SingletonMeta):
         if metrics_data:
             self.prev_metrics = metrics_data.copy()
 
-    def _build_markdown_report(self, step: int, metrics: Dict[str, float]) -> str:
+    def _build_markdown_report(self, step: int, metrics: dict[str, float]) -> str:
         """Build a markdown report with metrics and deltas."""
         lines = [f"# 📊 训练报告 - Step {step}", ""]
 
