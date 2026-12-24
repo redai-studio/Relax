@@ -90,6 +90,7 @@ def test_multimodal_recipe_configures_training_args_and_worker_env():
     runtime = output["runtime_env"]["env_vars"]
     train = json.loads(values["--train-env-vars"])
     for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+        assert 0 < int(runtime[key]) < int(train[key])
         assert key in runtime["RELAX_PROPAGATE_ENV_VARS"].split(",")
     assert train["RELAX_DISABLE_VISION_BRANCH_SYNC"] == "0"
     assert train["RELAX_LOGPROB_FAST_PATH"] == "0"
