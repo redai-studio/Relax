@@ -6,31 +6,69 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tests.backends.sglang.weight_loading_utils import empty_module
 
-def test_qwen4_preload_reads_host_table_once_before_online_updates(tmp_path, monkeypatch):
-    pytest.importorskip("sglang.srt.models.qwen4_exp", exc_type=ImportError)
+
+@pytest.mark.parametrize(
+    ("load_format", "enabled", "scale"),
+    [("dummy", True, 1), ("dummy", False, 1), ("safetensors", True, 3)],
+)
+def test_qwen4_preload_reads_host_table_once_before_online_updates(tmp_path, load_format, enabled, scale):
+    qwen4 = pytest.importorskip("sglang.srt.models.qwen4_exp", exc_type=ImportError)
     from safetensors.torch import save_file
+    from sglang.srt.model_loader.loader import post_load_weights
+    from sglang.srt.runtime_context import get_context
 
-    from relax.models.qwen4.preload import model
+    from relax.models.qwen4.verify_refit import model
 
     key = "model.layers.0.ple.ple_embedding.ngram_embedding.shard_0.weight"
     rows = torch.arange(6, dtype=torch.bfloat16).reshape(2, 3)
     save_file({key: rows}, tmp_path / "table.safetensors")
-    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {key: "table.safetensors"}}))
-    cfg = SimpleNamespace(quantization="fp8", load_format="dummy", model_path=tmp_path)
-    monkeypatch.setattr(model, "get_model", lambda: cfg)
-    received = []
-    monkeypatch.setattr(model.BaseQwen4, "post_load_weights", lambda _: None)
-    monkeypatch.setattr(model.BaseQwen4, "load_weights", lambda _, weights: received.extend(weights))
-    receiver = model.EntryClass.__new__(model.EntryClass)
-    torch.nn.Module.__init__(receiver)
+    index = tmp_path / "model.safetensors.index.json"
+    index.write_text(json.dumps({"weight_map": {key: "table.safetensors"}}))
+    receiver = empty_module(model.EntryClass)
+    receiver.config = SimpleNamespace(split_ngram_parts=1)
+    receiver.model = torch.nn.Module()
+    receiver.model.end_layer = 1
+    receiver.model.layers = torch.nn.ModuleList([torch.nn.Module()])
+    layer = receiver.model.layers[0]
+    layer.ple = torch.nn.Module()
+    layer.ple.ple_embedding = empty_module(qwen4.Qwen4ExpNGramEmbedding)
+    table = torch.nn.Embedding.from_pretrained(torch.zeros_like(rows))
+    table.org_vocab_size = 2
+    table.shard_indices = SimpleNamespace(org_vocab_start_index=0, org_vocab_end_index=2)
+    table.register_buffer("weight_scale", torch.tensor(3.0))
+    layer.ple.ple_embedding.ngram_embedding = table
 
-    receiver.post_load_weights()
-    receiver.post_load_weights()
-    receiver.load_weights([("lm_head.weight", rows + 1)])
-    assert [name for name, _ in received] == [key, "lm_head.weight"]
-    torch.testing.assert_close(received[0][1], rows)
-    torch.testing.assert_close(received[1][1], rows + 1)
+    preloaded = enabled and load_format == "dummy"
+    with get_context().override_server_args(
+        model_path=str(tmp_path), load_format=load_format, qwen4_preload_ple=enabled
+    ):
+        post_load_weights(receiver)
+        expected = rows if preloaded else torch.zeros_like(rows)
+        torch.testing.assert_close(table.weight, expected)
+        assert table.weight_scale.item() == scale
+        index.unlink()
+        table.weight_scale.fill_(2)
+        post_load_weights(receiver)
+        if preloaded:
+            assert table.weight_scale.item() == 2
+    with pytest.raises(ValueError, match="Unexpected frozen PLE"):
+        receiver.load_weights([(key, rows)])
+
+
+def test_refit_probe_restricts_fp8_only_for_routed_experts(monkeypatch):
+    pytest.importorskip("sglang.srt.models.qwen4_exp", exc_type=ImportError)
+    from relax.models.qwen4.verify_refit import model
+
+    def init(receiver, config):
+        torch.nn.Module.__init__(receiver)
+        receiver.proj = torch.nn.Linear(1, 1, bias=False).to(torch.float8_e4m3fn)
+
+    monkeypatch.setattr(model.BaseQwen4, "__init__", init)
+    model.EntryClass(SimpleNamespace(quantization_config={"quant_method": "fp8"}))
+    with pytest.raises(ValueError, match="outside routed experts: proj.weight"):
+        model.EntryClass(SimpleNamespace(quantization_config={"quant_method": "fp8", "routed_experts_only": True}))
 
 
 @pytest.mark.parametrize("corruption", ["weight", "scale", "invalid_scale", None])
@@ -43,8 +81,7 @@ def test_refit_compares_live_expert_and_scales_on_direct_forward(monkeypatch, co
     monkeypatch.setattr(model.BaseQwen4, "forward", lambda _: None)
     expert = SimpleNamespace(moe_ep_rank=1, num_local_experts=2)
     layer = SimpleNamespace(mlp=SimpleNamespace(experts=expert))
-    probe = model.EntryClass.__new__(model.EntryClass)
-    torch.nn.Module.__init__(probe)
+    probe = empty_module(model.EntryClass)
     probe.model = SimpleNamespace(layers=[layer])
     weights = []
     for kind, dtype in (("weight", torch.float8_e4m3fn), ("weight_scale_inv", torch.float32)):

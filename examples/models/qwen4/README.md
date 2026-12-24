@@ -117,4 +117,4 @@ bash examples/models/qwen4/scripts/run-qwen4-35B-A3B-openr1mm-fp8-16xh800.sh
 
 默认跑 2 步 GRPO，每步 128 题 × 8 条，global batch 1024，context 32768。训练使用 TP2 / PP2 / CP4 / EP8 / ETP1，rollout 使用 TP2 / EP2，开启 R3，保留 BF16 KV，关闭 MTP。只有路由专家使用 blockwise FP8，权重同步时在线量化。
 
-Rollout 从 HF 预加载冻结的 PLE 大表。默认 `VERIFY_REFIT=1`，前两次同步后抽查每层一个本地专家的权重和 scale。设为 `VERIFY_REFIT=0` 可关闭抽查。跑 3 步时设置 `NUM_ROLLOUT=3`。
+使用包含最新 `docker/patch/sglang/v1.0.0.patch` 的镜像。`--sglang-qwen4-preload-ple` 让 Rollout 在 dummy 初始化时从 HF 预加载冻结的 PLE 大表。默认 `VERIFY_REFIT=1`，前两次同步后抽查每层一个本地专家的权重和 scale。设为 `VERIFY_REFIT=0` 时不加载外部模型包，仍预加载 PLE。跑 3 步时设置 `NUM_ROLLOUT=3`。

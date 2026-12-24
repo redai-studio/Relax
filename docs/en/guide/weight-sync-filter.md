@@ -47,7 +47,7 @@ This uses the same `--qwen-ple-skip-frozen-sync` option, table-name matching, an
 
 CPU offload still uses `QWEN38_PLE_CPU_OFFLOAD`, not `QWEN4_PLE_CPU_OFFLOAD`. `--train-env-vars` configures training workers; merge existing JSON fields instead of overwriting them with repeated declarations. Keep the model and dataset paths, parallelism, and resource allocation from the existing Qwen4 training configuration. The existing Qwen4 SFT script has no Rollout receivers and cannot validate weight synchronization omission.
 
-The colocated Qwen4 OpenR1MM recipe also sets `--sglang-load-format dummy`, `--sglang-ple-offload-embedding` and `--sglang-external-model-package` (`relax.models.qwen4.preload` or `relax.models.qwen4.verify_refit`). Each Rollout receiver reads the PLE shards directly from the HF checkpoint at startup, including after a rebuild. This skips the table even on the first sync and after reconnection. Raw ActorFwd / Reference consumers still require an initial full sync.
+The colocated Qwen4 OpenR1MM recipe adds `--sglang-qwen4-preload-ple` to `--sglang-load-format dummy` and `--sglang-ple-offload-embedding`. With the updated SGLang patch, each Rollout receiver reads the frozen PLE shards from the HF checkpoint at startup and after a rebuild. This skips the table even on the first sync and after reconnection. Raw ActorFwd / Reference consumers still require an initial full sync.
 
 ## Rollout weight offload
 

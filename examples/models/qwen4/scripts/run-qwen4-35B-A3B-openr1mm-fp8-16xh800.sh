@@ -25,9 +25,9 @@ for name in "${!NVTE_@}" "${!RELAX_QWEN38_@}" QWEN38_PLE_CPU_OFFLOAD MCORE_QSA_S
 done
 export RELAX_PROPAGATE_ENV_VARS
 
-receiver=relax.models.qwen4.preload
+REFIT_ARGS=()
 if [[ ${VERIFY_REFIT:-1} == 1 ]]; then
-    receiver=relax.models.qwen4.verify_refit
+    REFIT_ARGS=(--sglang-external-model-package relax.models.qwen4.verify_refit)
 fi
 override='{"quantization_config":{
     "quant_method":"fp8","fmt":"e4m3","activation_scheme":"dynamic",
@@ -177,7 +177,8 @@ SGLANG_ARGS=(
     --sglang-load-format dummy
     --sglang-ple-offload-embedding
     --qwen-ple-skip-frozen-sync
-    --sglang-external-model-package "$receiver"
+    --sglang-qwen4-preload-ple
+    "${REFIT_ARGS[@]}"
 
     --sglang-quantization fp8
     --sglang-json-model-override-args "$override"

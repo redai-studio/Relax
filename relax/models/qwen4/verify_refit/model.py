@@ -7,9 +7,9 @@ from functools import wraps
 from typing import Any
 
 import torch
+from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration as BaseQwen4
 from sglang.srt.runtime_context import get_model
 
-from relax.models.qwen4.preload.model import Qwen4ExpForConditionalGeneration as BaseQwen4
 from relax.utils.logging_utils import get_logger
 from relax.utils.quant_cast.routed_fp8 import ROUTED_EXPERT_TENSOR
 
@@ -20,6 +20,14 @@ logger = get_logger(__name__)
 class Qwen4ExpForConditionalGeneration(BaseQwen4):
     _refit = 0
     _samples: dict[tuple[int, str, str], torch.Tensor] | None = None
+
+    def __init__(self, config, *args, **kwargs):
+        super().__init__(config, *args, **kwargs)
+        quantization = getattr(config, "quantization_config", None)
+        if quantization and quantization.get("routed_experts_only"):
+            for name, parameter in self.named_parameters():
+                if parameter.dtype == torch.float8_e4m3fn and ".mlp.experts." not in name:
+                    raise ValueError(f"Unexpected FP8 parameter outside routed experts: {name}")
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> Any:
         if self._refit >= 2:

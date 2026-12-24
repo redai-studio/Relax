@@ -4766,6 +4766,16 @@ index b0ba46a..154ebae 100644
 +            aliases=["--piecewise-cuda-graph-tokens"],
 +        ),
      ] = None
+diff --git a/python/sglang/srt/arg_groups/fields/model.py b/python/sglang/srt/arg_groups/fields/model.py
+index 16156a4..726f45a 100644
+--- a/python/sglang/srt/arg_groups/fields/model.py
++++ b/python/sglang/srt/arg_groups/fields/model.py
+@@ -96,2 +96,5 @@ class Model(msgspec.Struct):
+     ] = "auto"
++    qwen4_preload_ple: A[
++        bool, "Load frozen Qwen4 PLE shards from the HF checkpoint during dummy initialization."
++    ] = False
+     model_loader_extra_config: A[
 diff --git a/python/sglang/srt/configs/model_config.py b/python/sglang/srt/configs/model_config.py
 index 8327540..8c5e81e 100644
 --- a/python/sglang/srt/configs/model_config.py
@@ -11434,23 +11444,38 @@ index 409f932..c28991c 100644
 +        ).last_hidden_state
 
 diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
-index 2439a1d..d32d77e 100644
+index 2439a1d..572baad 100644
 --- a/python/sglang/srt/models/qwen4_exp.py
 +++ b/python/sglang/srt/models/qwen4_exp.py
-@@ -66,2 +66,3 @@ from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecision
+@@ -2,4 +2,6 @@
+
++import json
+ import math
+ import os
++from collections import defaultdict
+ from contextlib import contextmanager, nullcontext
+@@ -7,2 +9,3 @@ from dataclasses import dataclass
+ from functools import partial
++from pathlib import Path
+ from typing import Any, Iterable, Optional, Set, Tuple, Union
+@@ -15,2 +18,3 @@ import triton
+ import triton.language as tl
++from safetensors import safe_open
+ from torch import nn
+@@ -66,2 +70,3 @@ from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecision
  from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
 +from sglang.srt.layers.quantization.utils import is_layer_skipped
  from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
-@@ -107,2 +108,3 @@ from sglang.srt.runtime_context import (
+@@ -107,2 +112,3 @@ from sglang.srt.runtime_context import (
      get_forward,
 +    get_model,
      get_parallel,
-@@ -136,3 +138,3 @@ def _ple_table_is_fp8(
+@@ -136,3 +142,3 @@ def _ple_table_is_fp8(
      if quant_config.get_name() == "fp8":
 -        return True
 +        return not is_layer_skipped(prefix, quant_config.ignored_layers)
      if isinstance(quant_config, ModelOptMixedPrecisionConfig):
-@@ -1567,3 +1569,11 @@ class Qwen4ExpPLELayer(nn.Module):
+@@ -1567,3 +1573,11 @@ class Qwen4ExpPLELayer(nn.Module):
          )
 -        if fused_gate_reduce:
 +        if get_bool_env_var("RELAX_QWEN38_PLE_MCORE_GATE"):
@@ -11463,13 +11488,13 @@ index 2439a1d..d32d77e 100644
 +            ).to(hidden_states.dtype)
 +        elif fused_gate_reduce:
              gated_value = fused_qwen4_gate_reduce(key_normed, query_normed, value)
-@@ -1750,2 +1760,5 @@ def _prepare_decode_moe_comm(mlp):
+@@ -1750,2 +1764,5 @@ def _prepare_decode_moe_comm(mlp):
          return None
 +    if get_bool_env_var("RELAX_MOE_MATCH_TRAINING_SHARED_EXPERT"):
 +        # The decode-only fused gate bypasses the training rounding path.
 +        return None
      from sglang.srt.layers.moe.qwen4_decode import prepare_qwen4_decode_comm
-@@ -2221,3 +2234,6 @@ class Qwen4ExpAttentionDecoderLayer(
+@@ -2221,3 +2238,6 @@ class Qwen4ExpAttentionDecoderLayer(
                  # gate reshape copy disappears along with the sigmoid + mul.
 -                attn_output = fused_sigmoid_mul(attn_output, gate, inplace=True)
 +                attn_output = fused_sigmoid_mul(
@@ -11477,7 +11502,25 @@ index 2439a1d..d32d77e 100644
 +                    round_sigmoid=os.environ.get("RELAX_QSA_MATCH_TRAINING_OUTPUT_GATE") == "1",
 +                )
              else:
-@@ -2508,2 +2524,9 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+@@ -2505,5 +2525,27 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
+
++def _ple_shards(root: Path) -> Iterable[Tuple[str, torch.Tensor]]:
++    index = json.loads((root / "model.safetensors.index.json").read_text())
++    files = defaultdict(list)
++    for name, filename in index["weight_map"].items():
++        if ".ple.ple_embedding.ngram_embedding.shard_" in name:
++            files[filename].append(name)
++    if not files:
++        raise ValueError("Missing Qwen4 n-gram table")
++    for filename, names in files.items():
++        with safe_open(root / filename, framework="pt", device="cpu") as shard:
++            for name in names:
++                yield name, shard.get_tensor(name)
++
++
+ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
++    _ple_loaded = False
+     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
      hf_to_sglang_mapper = None
 +    supported_lora_modules = [*Qwen3_5ForCausalLM.supported_lora_modules, "in_proj_ba"]
 +
@@ -11487,7 +11530,7 @@ index 2439a1d..d32d77e 100644
 +            return config.hidden_size, 2 * config.linear_num_value_heads
 +        return self.model.get_hidden_dim(module_name, layer_idx)
 
-@@ -2681,7 +2704,9 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+@@ -2681,7 +2723,9 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                  n_rows = ov_end - ov_start
 -                emb.weight.data[local_start : local_start + n_rows].copy_(
 -                    loaded_weight[src_start : src_start + n_rows].to(
@@ -11502,7 +11545,7 @@ index 2439a1d..d32d77e 100644
 +                else:
 +                    target.copy_(source.to(device=target.device, dtype=target.dtype))
 
-@@ -2960,2 +2985,23 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+@@ -2960,2 +3004,33 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
 +        self._finalize_fused_in_proj()
 +        return loaded_params
@@ -11512,21 +11555,31 @@ index 2439a1d..d32d77e 100644
 +        # The BF16 PLE table exported by training is already dequantized and has
 +        # no scale to reload, so preserve the constructor's identity scale.
 +        # Other loaders may have loaded a genuine non-unit FP8 checkpoint scale.
-+        if get_model().load_format == "dummy":
++        model = get_model()
++        init_ple = model.load_format == "dummy" and not self._ple_loaded
++        if init_ple:
 +            for module in self.modules():
 +                if isinstance(module, Qwen4ExpNGramEmbedding):
 +                    module.ngram_embedding.weight_scale.fill_(1)
 +        for module in self.modules():
 +            if isinstance(module, GatedResidual):
 +                module.finalize_mix_weights()
-+        self._finalize_fused_in_proj()
++        if init_ple and model.qwen4_preload_ple:
++            # Startup shards must bypass any online refit hooks in subclasses.
++            Qwen4ExpForConditionalGeneration.load_weights(
++                self, _ple_shards(Path(model.model_path))
++            )
++            self._ple_loaded = True
++            logger.info("Loaded frozen Qwen4 PLE shards directly from HF")
++        else:
++            self._finalize_fused_in_proj()
 +
 +    def _finalize_fused_in_proj(self) -> None:
 +        # Dummy and other loaders that bypass load_weights invoke this hook too.
 +        # Establish the fused projection storage before CUDA graph capture and
 +        # memory-saver enrollment; later reloads must update the same storage.
          for module in self.modules():
-@@ -2964,4 +3010,2 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+@@ -2964,4 +3039,2 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
 -        return loaded_params
 -
