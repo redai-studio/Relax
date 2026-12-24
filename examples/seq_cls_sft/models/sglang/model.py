@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Iterable, Optional
+from typing import TYPE_CHECKING, Iterable
 
 import torch
 from sglang.srt.distributed.parallel_state import get_pp_group
@@ -31,7 +31,7 @@ class _Qwen3_5ForSequenceClassificationBase(nn.Module):
     def __init__(
         self,
         config,
-        quant_config: Optional[QuantizationConfig] = None,
+        quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ) -> None:
         super().__init__()
@@ -63,7 +63,7 @@ class _Qwen3_5ForSequenceClassificationBase(nn.Module):
         input_ids: torch.Tensor,
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
-        input_embeds: Optional[torch.Tensor] = None,
+        input_embeds: torch.Tensor | None = None,
         get_embedding: bool = True,
     ) -> EmbeddingPoolerOutput:
         if not get_embedding:
@@ -123,7 +123,7 @@ class Qwen3VLForSequenceClassification(Qwen3VLForConditionalGeneration):
     def __init__(
         self,
         config,
-        quant_config: Optional[QuantizationConfig] = None,
+        quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ) -> None:
         super().__init__(config, quant_config=quant_config, prefix=prefix)
