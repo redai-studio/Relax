@@ -25,49 +25,49 @@ def get_gpt4_score_ICE():
 [Standard Answer]: The countertop is tan.
 [Model_answer] : tan
 Judgment: 1
-"""  # noqa
+"""
 
     example_2 = """
 [Question]: On which side of the picture is the barrier?
 [Standard Answer]: The barrier is on the left side of the picture.
 [Model_answer] : left
 Judgment: 1
-"""  # noqa
+"""
 
     example_3 = """
 [Question]: Is the kite brown and large?
 [Standard Answer]: Yes, the kite is brown and large.
 [Model_answer] : Yes
 Judgment: 1
-"""  # noqa
+"""
 
     example_4 = """
 [Question]: Are the spots on a giraffe?
 [Standard Answer]: No, the spots are on a banana.
 [Model_answer] : no
 Judgment: 1
-"""  # noqa
+"""
 
     example_5 = """
 [Question]: Who is wearing pants?
 [Standard Answer]: The boy is wearing pants.
 [Model_answer] : The person in the picture is wearing pants.
 Judgment: 1
-"""  # noqa
+"""
 
     example_6 = """
 [Question]: Is the man phone both blue and closed?
 [Standard Answer]: Yes, the man phone is both blue and closed.
 [Model_answer] : No.
 Judgment: 0
-"""  # noqa
+"""
 
     example_7 = """
 [Question]: What color is the towel in the center of the picture?
 [Standard Answer]: The towel in the center of the picture is blue.
 [Model_answer] : The towel in the center of the picture is pink.
 Judgment: 0
-"""  # noqa
+"""
 
     return [example_1, example_2, example_3, example_4, example_5, example_6, example_7]
 
