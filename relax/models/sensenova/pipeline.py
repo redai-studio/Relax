@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Union
+from typing import Any
 
 import numpy as np
 import torch
@@ -240,7 +240,7 @@ class SenseNovaU1ImagePipeline(BasePipeline):
         # Reasoning
         think_mode: bool = False,
         # Image editing
-        edit_image: Union[Image.Image, list[Image.Image]] = None,
+        edit_image: Image.Image | list[Image.Image] = None,
         # Progress bar
         progress_bar_cmd: Any = tqdm,
     ) -> Any:

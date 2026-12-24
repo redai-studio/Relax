@@ -9,12 +9,16 @@ rounding. No communication or model kernels are replaced.
 """
 
 import copy
+import time
+import traceback
+from contextlib import suppress
 from datetime import timedelta
 from pathlib import Path
 
 import pytest
 import torch
 import torch.distributed as dist
+import torch.multiprocessing as mp
 
 from tests.cpu.models.test_qwen38_lora import _adapters, _inject, _loss, _model, _runtime
 
@@ -87,22 +91,18 @@ def _reference(hidden: torch.Tensor, weights: torch.Tensor) -> tuple[dict, list[
     return initial, steps
 
 
-def _worker(rank: int, dtype_name: str, rendezvous: str) -> None:
+def _run_dtype(rank: int, dtype_name: str) -> None:
     from megatron.core import parallel_state
     from megatron.core.distributed.distributed_data_parallel_config import DistributedDataParallelConfig
 
     from relax.models.common.chunked_grad_coalesce import _allreduce_non_tensor_model_parallel_grads
     from relax.models.qwen3_8.lora import validate_qwen38_lora
-    from relax.utils.distributed_utils import init_gloo_group
     from relax.utils.logging_utils import get_logger
 
-    torch.set_num_threads(1)
-    torch.cuda.set_device(rank)
-    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.manual_seed(514)
     dtype = getattr(torch, dtype_name)
     tolerance = 1e-4 if dtype == torch.float32 else 0.04
     logger = get_logger(__name__)
-    dist.init_process_group("nccl", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=120))
     try:
         generator = torch.Generator().manual_seed(514)
         hidden = torch.randn(32, 1, 16, generator=generator).to(device="cuda", dtype=dtype)
@@ -127,7 +127,6 @@ def _worker(rank: int, dtype_name: str, rendezvous: str) -> None:
                 parameter.copy_(expected)
                 if parameter.requires_grad and "linear_in" in name:
                     parameter.add_(rank)
-        init_gloo_group(distributed_timeout_minutes=2)
         validate_qwen38_lora([model], args)
         initial = _parameters(model)
         for name, parameter in initial.items():
@@ -190,15 +189,70 @@ def _worker(rank: int, dtype_name: str, rendezvous: str) -> None:
             assert not torch.equal(parameter, initial[name]), f"{name}: no update after two steps"
     finally:
         parallel_state.destroy_model_parallel()
+
+
+def _worker(rank: int, dtype_names: tuple[str, ...], rendezvous: str, failure: Path) -> None:
+    from relax.utils.distributed_utils import init_gloo_group
+
+    torch.set_num_threads(1)
+    torch.cuda.set_device(rank)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    dist.init_process_group("nccl", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=120))
+    try:
+        gloo = init_gloo_group(distributed_timeout_minutes=2)
+        for dtype_name in dtype_names:
+            try:
+                _run_dtype(rank, dtype_name)
+                # Both ranks must finish all local assertions and teardown before advancing.
+                dist.barrier(group=gloo)
+            except Exception:
+                # Teardown can make the peer exit first with a connection error.
+                with suppress(FileExistsError), failure.open("x") as report:
+                    report.write(f"LoRA parity failed on rank {rank} for {dtype_name}\n")
+                    traceback.print_exc(file=report)
+                raise
+    finally:
         dist.destroy_process_group()
 
 
-@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="HC/PLE TP2 LoRA requires two CUDA GPUs and NCCL")
-@pytest.mark.parametrize("dtype_name", ["float32", "bfloat16"])
-def test_qwen38_lora_tp2_sp_parity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dtype_name: str) -> None:
+def _run_workers(dtype_names: tuple[str, ...], tmp_path: Path, timeout: float = 300) -> None:
+    failure = tmp_path / "first-failure.txt"
+    args = (dtype_names, f"file://{tmp_path / 'rendezvous'}", failure)
+    deadline = time.monotonic() + timeout
+    ctx = mp.spawn(_worker, args=args, nprocs=2, join=False)
+    workers = ctx.processes
+    try:
+        while not ctx.join(timeout=max(0.0, deadline - time.monotonic()), grace_period=2):
+            if time.monotonic() >= deadline and not ctx.join(timeout=0, grace_period=2):
+                ranks = [rank for rank, process in enumerate(workers) if process.is_alive()]
+                raise TimeoutError(f"LoRA parity {dtype_names} timed out after {timeout}s on ranks {ranks}")
+    except (mp.ProcessRaisedException, mp.ProcessExitedException, TimeoutError) as exc:
+        if failure.is_file():
+            raise RuntimeError(failure.read_text()) from exc
+        raise
+    finally:
+        for process in workers:
+            if process.is_alive():
+                process.terminate()
+        for process in workers:
+            process.join(timeout=2)
+            if process.is_alive():
+                process.kill()
+                process.join(timeout=2)
+        stuck = [process.pid for process in workers if process.is_alive()]
+        if stuck:
+            raise RuntimeError(f"Failed to reap LoRA workers {stuck}")
+
+
+def _run_parity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dtype_names: tuple[str, ...]) -> None:
     _runtime()
     monkeypatch.setenv("QWEN38_PLE_CPU_OFFLOAD", "0")
     monkeypatch.setenv("RELAX_QWEN38_PLE_STREAMED", "0")
     monkeypatch.setenv("OMP_NUM_THREADS", "1")
     monkeypatch.setenv("MKL_NUM_THREADS", "1")
-    torch.multiprocessing.spawn(_worker, args=(dtype_name, f"file://{tmp_path / 'rendezvous'}"), nprocs=2, join=True)
+    _run_workers(dtype_names, tmp_path)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="HC/PLE TP2 LoRA requires two CUDA GPUs and NCCL")
+def test_qwen38_lora_tp2_sp_parity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _run_parity(tmp_path, monkeypatch, ("float32", "bfloat16"))
