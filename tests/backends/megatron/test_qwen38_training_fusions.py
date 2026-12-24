@@ -23,13 +23,15 @@ def _load(name):
     return module
 
 
-def test_combine_fusion_rejects_bias():
+@pytest.mark.parametrize("hip", [None, "6.0"])
+def test_combine_fusion_eligibility(monkeypatch, hip):
     patch = _load("hc_fused_combine")
     residual = torch.ones(3, 1, 20, device="cuda")
     gates = torch.ones(3, 1, 4, device="cuda")
     output = torch.ones(3, 1, 5, device="cuda")
     bias = torch.ones(5, device="cuda")
-    assert patch.supported(residual, gates, output, None, 4)
+    monkeypatch.setattr(torch.version, "hip", hip)
+    assert patch.supported(residual, gates, output, None, 4) is (hip is None)
     assert not patch.supported(residual, gates, output, bias, 4)
 
 
