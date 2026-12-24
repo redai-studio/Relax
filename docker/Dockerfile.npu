@@ -19,6 +19,9 @@
 ARG HTTP_PROXY
 ARG HTTPS_PROXY
 ARG NO_PROXY
+# Legacy Docker needs an ARG declaration in each stage that reads the value.
+ARG SOC_VERSION_FOR_SGL_BUILD="Ascend910_9392"
+ARG TRANSFORMERS_VERSION=5.26.0
 ARG BASE_IMAGE=quay.io/ascend/cann:9.2.0-a3-ubuntu22.04-py3.12
 FROM ${BASE_IMAGE} AS base
 
@@ -28,7 +31,7 @@ ARG NO_PROXY
 ARG http_proxy
 ARG https_proxy
 ARG no_proxy
-ARG SOC_VERSION_FOR_SGL_BUILD="Ascend910_9392"
+ARG SOC_VERSION_FOR_SGL_BUILD
 
 ENV http_proxy=${HTTP_PROXY} \
     https_proxy=${HTTPS_PROXY} \
@@ -122,6 +125,7 @@ RUN pip install --no-cache-dir build pybind11 decorator attrs psutil pyyaml prot
     python -c "import scipy.sparse"
 
 FROM op_build AS sgl_kernel_builder
+ARG SOC_VERSION_FOR_SGL_BUILD
 COPY docker/npu_patch/sgl-kernel-npu.patch /tmp/sgl-kernel-npu.patch
 RUN git clone https://github.com/sgl-project/sgl-kernel-npu /root/sgl-kernel-npu && \
     cd /root/sgl-kernel-npu && git checkout 2026.11.0.post4 && \
@@ -267,7 +271,7 @@ RUN pip_install() { pip install "$@" || pip install --index-url https://pypi.org
 
 # Both editable distributions declare exact Transformers requirements.
 # Align their metadata with the runtime before pip resolves dependencies.
-ARG TRANSFORMERS_VERSION=5.26.0
+ARG TRANSFORMERS_VERSION
 RUN cd /root/MindSpeed-Bridge && \
     sed -i -E "s/transformers==[0-9.]+/transformers==${TRANSFORMERS_VERSION}/" requirements.txt && \
     pip install -r requirements.txt \
@@ -278,6 +282,7 @@ RUN cd /root/MindSpeed-Bridge && \
     pip install -e . --no-deps
 
 FROM train AS relax
+ARG TRANSFORMERS_VERSION
 # Install SGLang from the pinned NPU checkout.
 RUN git clone https://github.com/sgl-project/sglang.git /root/sglang && \
     cd /root/sglang && git checkout eef42710c4507a506bba4a16d473e10c120e3f7c
