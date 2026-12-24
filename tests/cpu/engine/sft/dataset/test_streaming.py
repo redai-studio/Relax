@@ -1930,6 +1930,59 @@ def test_gemma4_real_processor_image_expansion_aligns_without_token_types():
     assert expanded["input_ids"][0][output.bool()].tolist() == [tokenizer.convert_tokens_to_ids("A")]
 
 
+def test_qwen4_mapped_null_supervision_preserves_explicit_flags(tmp_path, monkeypatch):
+    monkeypatch.setattr(streaming_module, "qwen4_chat_encoder", lambda tokenizer: _FakeTokenizer)
+    path = tmp_path / "mapped.jsonl"
+    row = {
+        "messages": [
+            {"role": "user", "content": "Q"},
+            {"role": "assistant", "content": "A", "supervise": None, "loss": None},
+            {"role": "assistant", "content": "B", "supervise": False, "loss": True},
+            {"role": "assistant", "content": "C", "supervise": None, "loss": 0},
+            {"role": "assistant", "content": "D", "supervise": True},
+        ],
+        "message_loss_mask": None,
+    }
+    _write_jsonl(path, [row])
+    dataset = SFTStreamingDataset(
+        str(path),
+        tokenizer=_FakeTokenizer(),
+        prompt_key="messages",
+        conversation_key_map={"supervise": "learn"},
+        prefetch_max_cached=0,
+    )
+    sample = dataset.get_canonical_sample(0)
+    assert [message.learn for message in sample.messages] == [False, True, False, False, True]
+
+
+@pytest.mark.parametrize(
+    ("strategy", "mask"),
+    [
+        ("truncate_right", [0, 0, 0, 0, 1, 1]),
+        ("truncate_left", [0, 0, 1, 0, 0, 0]),
+        ("skip", [0, 0, 0, 0, 0, 0]),
+    ],
+)
+def test_qwen4_checks_next_token_targets_after_oversize_policy(tmp_path, monkeypatch, strategy, mask):
+    path = tmp_path / "oversize.jsonl"
+    _write_jsonl(path, [{"input": [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "A"}]}])
+    # Supply the checkpoint tokenizer's output at the renderer boundary.
+    monkeypatch.setattr(streaming_module, "qwen4_chat_encoder", lambda tokenizer: _FakeTokenizer)
+    monkeypatch.setattr(
+        streaming_module,
+        "render_with_loss_mask",
+        lambda *args, **kwargs: (torch.arange(len(mask)), torch.tensor(mask)),
+    )
+    dataset = SFTStreamingDataset(
+        str(path), tokenizer=_FakeTokenizer(), capacity=4, oversize_strategy=strategy, prefetch_max_cached=0
+    )
+    if strategy == "skip":
+        assert dataset._process_one(0) is None
+    else:
+        with pytest.raises(ValueError, match="no supervised assistant tokens"):
+            dataset._process_one(0)
+
+
 def test_message_loss_mask_preserves_selected_assistant_round(tmp_path):
     path = tmp_path / "selected.jsonl"
     row = {

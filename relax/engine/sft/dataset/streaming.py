@@ -80,9 +80,10 @@ def _resolve_learn_flag(raw: dict, role: str) -> bool:
 
     Ignoring ``loss`` silently trains on turns the dataset explicitly excluded.
     """
-    if "learn" in raw:
+    # Arrow fills missing fields with nulls, including fields renamed by conversation_key_map.
+    if raw.get("learn") is not None:
         return bool(raw["learn"])
-    if "loss" in raw:
+    if raw.get("loss") is not None:
         global _LOSS_FIELD_SEEN
         if not _LOSS_FIELD_SEEN:
             _LOSS_FIELD_SEEN = True
@@ -404,7 +405,7 @@ def _build_canonical_sample_from_row(
             # mutate the reader's cache.
             prompt = _apply_conversation_key_map(prompt, conversation_key_map)
             row = {**row, prompt_key: prompt}
-        if "message_loss_mask" in row:
+        if row.get("message_loss_mask") is not None:
             message_mask = row["message_loss_mask"]
             if not isinstance(message_mask, list) or len(message_mask) != len(prompt):
                 raise ValueError("message_loss_mask must have exactly one entry per input message")
@@ -854,23 +855,9 @@ class SFTStreamingDataset:
         if self._prefetch is not None:
             self._prefetch.stop()
 
-    def _prepare_qwen4_sft_row(self, row: dict[str, Any]) -> dict[str, Any]:
-        """Normalize optional Arrow fields before checking the multimodal contract."""
+    def _prepare_qwen4_images(self, row: dict[str, Any]) -> dict[str, Any]:
+        """Normalize image columns before checking the multimodal contract."""
         prompt = row.get(self.prompt_key)
-        if isinstance(prompt, list):
-            # Arrow inserts nulls for absent fields in heterogeneous conversations.
-            # Explicit False/0 still suppresses supervision.
-            if "message_loss_mask" in row and row["message_loss_mask"] is None:
-                row = {k: v for k, v in row.items() if k != "message_loss_mask"}
-            if any(isinstance(m, dict) and (m.get("learn", 0) is None or m.get("loss", 0) is None) for m in prompt):
-                messages = [
-                    {k: v for k, v in m.items() if k not in ("learn", "loss") or v is not None}
-                    if isinstance(m, dict)
-                    else m
-                    for m in prompt
-                ]
-                row = {**row, self.prompt_key: messages}
-
         image_key = (self.multimodal_keys or {}).get("image")
         if image_key and row.get(image_key) is not None:
             images = _as_list(row[image_key])
@@ -887,7 +874,7 @@ class SFTStreamingDataset:
         if self.training_mode == "cpt" and self.cpt_template != "multimodal":
             return build_cpt_sample(row, prompt_key=self.prompt_key, source_name=self.source_name, row_index=idx)
         if self.training_mode == "sft" and self.task_type == "causal_lm" and qwen4_chat_encoder(self.tokenizer):
-            row = self._prepare_qwen4_sft_row(row)
+            row = self._prepare_qwen4_images(row)
         return _build_canonical_sample_from_row(
             row,
             row_index=idx,
@@ -1234,14 +1221,6 @@ class SFTStreamingDataset:
                 ignore_empty_think=self.loss_ignore_empty_think,
                 mask_reasoning=self.loss_mask_reasoning,
             )
-        if (
-            self.require_response
-            and self.task_type == "causal_lm"
-            and qwen4_chat_encoder(self.tokenizer) is not None
-            and not raw_text_concat_enabled()
-            and not short_mask.any()
-        ):
-            raise ValueError(f"Qwen4 SFT row {idx} has no supervised assistant tokens")
         n = int(short_ids.shape[0])
         effective_n = n + 1 if self.task_type == "seq_cls" else n
         if self.capacity is not None and effective_n > self.capacity and self._oversize_strategy == "skip":
@@ -1459,6 +1438,15 @@ class SFTStreamingDataset:
         if result is None:
             return None
         tokens, loss_mask = result
+        # Causal alignment drops position zero, even if truncation left a target there.
+        if (
+            self.require_response
+            and self.task_type == "causal_lm"
+            and qwen4_chat_encoder(self.tokenizer) is not None
+            and not raw_text_concat_enabled()
+            and not loss_mask[1:].any()
+        ):
+            raise ValueError(f"Qwen4 SFT row {rendered.idx} has no supervised assistant tokens")
         if self._sft_adapter is not None and tokens is not untruncated_tokens:
             self._sft_adapter.validate_truncation(untruncated_tokens, tokens, mm_inputs)
         if self.task_type == "seq_cls":
