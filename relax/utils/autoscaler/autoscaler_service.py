@@ -11,7 +11,7 @@ through the Rollout service API.
 import asyncio
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Deque, Dict, List, Optional
 from urllib.parse import urlencode
 
@@ -22,6 +22,7 @@ from ray import serve
 from relax.components.base import Base
 from relax.utils.autoscaler.config import AutoscalerConfig
 from relax.utils.autoscaler.metrics_collector import MetricsCollector
+from relax.utils.autoscaler.scale_out_arbitration import Demand, demand
 from relax.utils.autoscaler.scaling_decision import (
     ScalingAction,
     ScalingDecision,
@@ -209,10 +210,14 @@ class AutoscalerService(Base):
         pg: Optional[Any],
         autoscaler_config: "AutoscalerConfig",
         role: str = "autoscaler",
+        shared_scale_out: Any = None,
     ) -> None:
         super().__init__()
         self.role = role
         self.config = autoscaler_config
+        self._shared_scale_out = shared_scale_out
+        self._bid: Demand | None = None
+        self._bid_at = 0.0
 
         # Initialize components
         self.metrics_collector = MetricsCollector(self.config)
@@ -247,6 +252,7 @@ class AutoscalerService(Base):
         """Stop the autoscaler service."""
         self._state.running = False
         self._state.enabled = False
+        self._withdraw()
 
         if self._main_task is not None and not self._main_task.done():
             self._main_task.cancel()
@@ -354,7 +360,16 @@ class AutoscalerService(Base):
         )
         self._state.last_decision = decision
 
-        # 7. Execute scaling action if needed
+        # An intent is not an outstanding engine. Only an accepted PG starts cooldown.
+        if self.config.shared_genrm_policy:
+            if decision.action == ScalingAction.SCALE_OUT and self._state.enabled:
+                self._bid = demand(allocated_engines, aggregated, decision, self.config)
+                self._bid_at = time.monotonic()
+                self._shared_scale_out.update.remote(self._target_role(), self._bid)
+                return
+            self._withdraw()
+            if not self._state.enabled:
+                return
         if decision.action == ScalingAction.SCALE_OUT:
             logger.info(
                 f"[Autoscaler] SCALE-OUT triggered: {decision.reason}, "
@@ -368,6 +383,52 @@ class AutoscalerService(Base):
                 f"delta=-{decision.delta}, triggered_conditions={decision.triggered_conditions}"
             )
             await self._execute_scale_in(decision, allocated_engines)
+
+    def _target_role(self) -> str:
+        return "genrm" if self.config.genrm_model else "rollout"
+
+    def _withdraw(self) -> None:
+        if self.config.shared_genrm_policy and self._bid is not None:
+            self._bid = None
+            self._shared_scale_out.update.remote(self._target_role(), None)
+
+    async def refresh_scale_out(self) -> Demand | None:
+        """Recheck the last sustained triggers, without advancing timers or recording a second sample."""
+        bid = self._bid
+        if bid is None or not self._state.enabled or self._state.pending_requests:
+            return None
+        engines, observation = await self._fetch_engines()
+        if not observation["complete"] or not engines:
+            raise RuntimeError("Engine capacity unavailable during shared scale-out")
+        allocated = observation.get("allocated_replicas", len(engines))
+        if allocated != bid.allocated or allocated >= self.config.max_engines:
+            return None
+        snapshot = await self.metrics_collector.collect_all(engines)
+        metrics = self.metrics_collector.aggregate_snapshot(snapshot, len(engines))
+        if metrics.coverage < self.config.min_coverage_scale_out:
+            raise RuntimeError("Insufficient metrics coverage during shared scale-out")
+        if self._bid is not bid or time.monotonic() - self._bid_at > 2 * self.config.evaluation_interval_secs:
+            return None
+        triggers = [
+            key for key in bid.decision.triggered_conditions if self.decision_engine.scale_out_conditions[key](metrics)
+        ]
+        if not triggers:
+            return None
+        decision = replace(
+            bid.decision,
+            triggered_conditions=triggers,
+            metrics_snapshot=metrics.to_dict(),
+            reason=f"Shared PG: {', '.join(triggers)}",
+            delta=1,
+        )
+        fresh = demand(allocated, metrics, decision, self.config)
+        if fresh:
+            fresh.pressure = min(fresh.pressure, bid.pressure)
+        return fresh
+
+    async def record_shared_scale_out(self, bid: Demand, receipt: dict) -> None:
+        self._bid = None
+        self._record_scale_out(bid.decision, bid.allocated, receipt["request_id"], receipt["status"])
 
     async def _fetch_engines(self) -> tuple[List[Dict[str, str]], Dict[str, Any]]:
         """Fetch active candidates and this call's discovery completeness.
@@ -513,28 +574,31 @@ class AutoscalerService(Base):
 
                     logger.info(f"[Autoscaler] Scale-out request accepted: request_id={request_id}, status={status}")
 
-                    self._state.pending_requests.append(
-                        {
-                            "request_id": request_id,
-                            "action": "scale_out",
-                            "triggered_at": time.time(),
-                            "status": status,
-                            "from_engines": current_engines,
-                            "to_engines": target_count,
-                            "delta": decision.delta,
-                            "reason": decision.reason,
-                            "triggered_conditions": decision.triggered_conditions,
-                            "metrics_snapshot": decision.metrics_snapshot,
-                        }
-                    )
-                    self._state.last_scale_time = time.time()
-                    self._state.last_scale_action = ScalingAction.SCALE_OUT
+                    self._record_scale_out(decision, current_engines, request_id, status)
                 else:
                     text = await response.text()
                     logger.warning(f"[Autoscaler] Scale-out request failed: HTTP {response.status} - {text}")
 
         except Exception as e:
             logger.exception(f"[Autoscaler] Error executing scale-out: {e}")
+
+    def _record_scale_out(self, decision: ScalingDecision, current_engines: int, request_id: str, status: str) -> None:
+        self._state.pending_requests.append(
+            {
+                "request_id": request_id,
+                "action": "scale_out",
+                "triggered_at": time.time(),
+                "status": status,
+                "from_engines": current_engines,
+                "to_engines": current_engines + decision.delta,
+                "delta": decision.delta,
+                "reason": decision.reason,
+                "triggered_conditions": decision.triggered_conditions,
+                "metrics_snapshot": decision.metrics_snapshot,
+            }
+        )
+        self._state.last_scale_time = time.time()
+        self._state.last_scale_action = ScalingAction.SCALE_OUT
 
     async def _execute_scale_in(self, decision: ScalingDecision, current_engines: int) -> None:
         if self._http_session is None:
@@ -753,6 +817,7 @@ class AutoscalerService(Base):
         if self._state.enabled and not self._state.running:
             await self.start()
         elif not self._state.enabled:
+            self._withdraw()
             logger.info("Autoscaler disabled by request")
 
         return {

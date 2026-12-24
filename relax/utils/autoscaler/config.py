@@ -132,6 +132,7 @@ class AutoscalerConfig:
 
     genrm_model: Optional[str] = None
     genrm_service_url: Optional[str] = None
+    shared_genrm_policy: str | None = None
 
     @property
     def target_service_url(self) -> str:
@@ -259,6 +260,16 @@ class AutoscalerConfig:
                 raise ValueError(f"Multiple autoscalers target GenRM model {target.genrm_model!r}")
             models.add(target.genrm_model)
             deployments[f"autoscaler-genrm-{name}"] = target
+        if "shared_scale_out" in data:
+            shared = data["shared_scale_out"]
+            if not isinstance(shared, dict) or set(shared) != {"genrm_policy"}:
+                raise ValueError("shared_scale_out requires genrm_policy")
+            name = shared["genrm_policy"]
+            peer = deployments.get(f"autoscaler-genrm-{name}")
+            if primary.genrm_model is not None or peer is None or not isinstance(name, str):
+                raise ValueError("shared_scale_out requires a Rollout policy and a known GenRM policy")
+            if primary.enabled and peer.enabled:
+                primary.shared_genrm_policy = peer.shared_genrm_policy = name
         return deployments
 
     @staticmethod

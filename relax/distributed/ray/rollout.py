@@ -1132,6 +1132,7 @@ class RolloutManager(ReloadableMixin):
             **with_control_plane_affinity(self.args, {"num_cpus": 1, "num_gpus": 0})
         ).remote()
         self.rollout_id = -1
+        self._recent_rollout_metrics: dict[int, dict[str, float]] = {}
         self._metric_checker = MetricChecker.maybe_create(args)
         self._tokenizer = None  # Lazy-initialized tokenizer for debug data saving
         self._engine_lifecycle_lock = threading.RLock()
@@ -1832,11 +1833,23 @@ class RolloutManager(ReloadableMixin):
 
         self._recovery_generate_active = True
         output = await asyncio.to_thread(self._generate_batch, rollout_id)
+        if getattr(self.args, "_shared_scale_out", False):
+            recent = self._recent_rollout_metrics
+            recent[rollout_id] = {
+                key: value
+                for key, value in (output.metrics or {}).items()
+                if key.startswith(("perf/rollout_", "perf/genrm_")) and isinstance(value, (int, float))
+            }
+            if len(recent) > 2:
+                del recent[next(iter(recent))]
         if self.args.partial_rollout and self.args.use_dynamic_global_batch_size:
             self._dynamic_global_batch_size = len(
                 {sample.index for sample_group in output.samples for sample in sample_group}
             )
         return output.partition_complete
+
+    def get_recent_rollout_metrics(self) -> list[tuple[int, dict]]:
+        return list(self._recent_rollout_metrics.items())
 
     async def prepare_eval_progress(self) -> None:
         self._eval_progress = EvalProgress(self.args.eval_rollout_start_ratio, len(self.args.eval_datasets))
@@ -2468,6 +2481,7 @@ class RolloutManager(ReloadableMixin):
         num_replicas: int = 0,
         engine_urls: Optional[list[str]] = None,
         timeout_secs: Optional[float] = None,
+        preallocated_pg: Any = None,
     ) -> dict:
         """Create and validate a scale-out request with idempotency guarantees.
 
@@ -2486,10 +2500,18 @@ class RolloutManager(ReloadableMixin):
             num_replicas: Target absolute total engine count (ray_native mode, num_replicas > 0)
             engine_urls: External engine URLs to add (external mode, when num_replicas == 0)
             timeout_secs: Total timeout for the operation
+            preallocated_pg: Internally granted PG for one synchronous colocate replica.
 
         Returns:
             Dict with request_id and initial status (or NOOP if idempotent no-op)
         """
+        if preallocated_pg is not None:
+            request_id = preallocated_pg.id.hex()
+            existing = self.get_scale_out_status(request_id)
+            if existing is not None:
+                return existing
+            if not is_sync_colocate(self.args) or num_replicas <= 0:
+                return {"request_id": request_id, "status": "CONFLICT", "message": "Expected colocate scale-out"}
         self._require_unmanaged_engine_pool()
         # Auto-detect mode: if num_replicas > 0, use ray_native; otherwise use external
         if num_replicas > 0:
@@ -2586,7 +2608,7 @@ class RolloutManager(ReloadableMixin):
             )
 
             request = ScaleOutRequest(
-                request_id=str(uuid.uuid4()),
+                request_id=request_id if preallocated_pg is not None else str(uuid.uuid4()),
                 status=ScaleOutStatus.PENDING,
                 model_name=model_name,
                 num_replicas=effective_delta,
@@ -2647,12 +2669,26 @@ class RolloutManager(ReloadableMixin):
                         f"request_id={active['request_id']}, status={active['status']}"
                     ),
                 }
+            if preallocated_pg is not None:
+                current = sum(e is not None for group in srv.engine_groups for e in group.engines)
+                if self._colocate.disposing or request.num_replicas != 1 or current + 1 != num_replicas:
+                    return {"request_id": request_id, "status": "CONFLICT", "message": "No longer need one replica"}
+                # Own the PG even if cancellation or shutdown precedes the self-RPC.
+                self._colocate.pending_pgs[preallocated_pg.id] = preallocated_pg
+                self._colocate.active_requests.add(request_id)
+                try:
+                    ray.get_runtime_context().current_actor.execute_scale_out.remote(request_id, preallocated_pg)
+                except Exception:
+                    del self._colocate.pending_pgs[preallocated_pg.id]
+                    self._colocate.active_requests.remove(request_id)
+                    logger.exception("Failed to dispatch colocate scale-out %s", request_id)
+                    return {"request_id": request_id, "status": "CONFLICT", "message": "Scale-out dispatch failed"}
             self._scale_out_requests[request.request_id] = request
             self._gc_terminal_requests()
         return request.to_dict()
 
     @ray.method(concurrency_group="scale_out")
-    async def execute_scale_out(self, request_id: str) -> None:
+    async def execute_scale_out(self, request_id: str, preallocated_pg: Any = None) -> None:
         """Execute a previously created scale-out request. Meant to be called
         via .remote() (fire-and-forget).
 
@@ -2665,24 +2701,32 @@ class RolloutManager(ReloadableMixin):
         Args:
             request_id: The request ID returned by create_scale_out_request
         """
-        request = self._scale_out_requests.get(request_id)
+        # The self-RPC can start on a different concurrency group before admission returns.
+        with self._engine_lifecycle_lock:
+            request = self._scale_out_requests.get(request_id)
         if request is None:
             logger.error(f"Scale-out request {request_id} not found")
             return
-        if request.status != ScaleOutStatus.PENDING:
+        if preallocated_pg is None and request.status != ScaleOutStatus.PENDING:
             logger.warning(f"Scale-out request {request_id} is not in PENDING state: {request.status}")
             return
 
         # Auto-detect mode: if num_replicas > 0, it's ray_native; if engine_urls is provided, it's external
         if request.num_replicas > 0:
             if is_sync_colocate(self.args):
-                with self._engine_lifecycle_lock:
-                    if request.status is not ScaleOutStatus.PENDING or request_id in self._colocate.active_requests:
-                        return
-                    self._colocate.active_requests.add(request_id)
+                if preallocated_pg is None:
+                    with self._engine_lifecycle_lock:
+                        if (
+                            request.status is not ScaleOutStatus.PENDING
+                            or request_id in self._colocate.active_requests
+                        ):
+                            return
+                        self._colocate.active_requests.add(request_id)
                 try:
-                    await self._scale_out_ray_native(request)
+                    await self._scale_out_ray_native(request, preallocated_pg)
                 finally:
+                    if preallocated_pg is not None:
+                        await self._colocate.release_pending_pg(preallocated_pg)
                     with self._engine_lifecycle_lock:
                         self._colocate.active_requests.discard(request_id)
             else:
@@ -2697,7 +2741,7 @@ class RolloutManager(ReloadableMixin):
                 f"[ScaleOut] Invalid request {request.request_id}: neither num_replicas nor engine_urls provided"
             )
 
-    async def _scale_out_ray_native(self, request: ScaleOutRequest) -> None:
+    async def _scale_out_ray_native(self, request: ScaleOutRequest, preallocated_pg: Any = None) -> None:
         """Execute scale-out in ray_native mode with incremental resource
         acquisition.
 
@@ -2782,7 +2826,9 @@ class RolloutManager(ReloadableMixin):
             bundle = gpu_bundle(get_scale_out_node_group(self.args))
             for _ in range(request.num_replicas):
                 bundles = [dict(bundle) for _ in range(gpus_per_engine)]
-                if removal_submitted is None:
+                if preallocated_pg is not None:
+                    pg = preallocated_pg
+                elif removal_submitted is None:
                     pg = ray.util.placement_group(bundles, strategy="PACK")
                 else:
                     pg = self._colocate.create_pending_pg(bundles)

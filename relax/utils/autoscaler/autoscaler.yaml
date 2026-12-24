@@ -5,6 +5,11 @@
 # Whether autoscaler is enabled (set to true when using this config file)
 enabled: true
 
+# Optional for synchronous colocate with identical single-node elastic PGs.
+# Use the key of an enabled policy under genrm_autoscalers.
+# shared_scale_out:
+#   genrm_policy: reward
+
 # Engine bounds
 min_engines: 1
 max_engines: 32

@@ -45,6 +45,49 @@ async def start_candidate(manager, request, rank):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_before_start", [True, False])
+async def test_colocate_scale_out_consumes_granted_pg_once(pool, monkeypatch, cancel_before_start):
+    from relax.distributed.ray import placement_group, rollout
+
+    manager, _, _ = pool
+    pg = SimpleNamespace(id=b"grant", ready=lambda: AwaitableValue(None))
+    actor = Mock()
+    monkeypatch.setattr(rollout.ray, "get_runtime_context", lambda: SimpleNamespace(current_actor=actor))
+    allocate, remove = Mock(), Mock()
+    monkeypatch.setattr(rollout.ray.util, "placement_group", allocate)
+    monkeypatch.setattr(rollout.ray.util, "remove_placement_group", remove)
+    monkeypatch.setattr(rollout.ray.util, "placement_group_table", lambda pg: {"state": "REMOVED"})
+    probe = Mock(side_effect=RuntimeError("probe failed"))
+    monkeypatch.setattr(placement_group, "probe_gpu_bundles", probe)
+
+    def submit(target=2):
+        return manager.create_scale_out_request(num_replicas=target, preallocated_pg=pg)
+
+    assert submit(1)["status"] == "NOOP"
+    assert submit(3)["status"] == "CONFLICT"
+    receipt = submit()
+    assert receipt["request_id"] == pg.id.hex()
+    assert submit() == receipt
+    if cancel_before_start:
+        assert manager.cancel_scale_out(pg.id.hex())["status"] == "CANCELLED"
+        assert manager.create_scale_out_request(num_replicas=2)["status"] == "CONFLICT"
+
+    dispatch = actor.execute_scale_out.remote
+    await asyncio.wait_for(manager.execute_scale_out(*dispatch.call_args.args), timeout=2)
+    status = manager.get_scale_out_status(pg.id.hex())
+    assert status["status"] == ("CANCELLED" if cancel_before_start else "FAILED")
+    assert submit() == status
+    dispatch.assert_called_once()
+    allocate.assert_not_called()
+    if cancel_before_start:
+        probe.assert_not_called()
+    else:
+        probe.assert_called_once_with(pg, manager.args.rollout_num_gpus_per_engine)
+    remove.assert_called_once_with(pg)
+    assert manager.create_scale_out_request(num_replicas=2)["status"] == "PENDING"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("confirm_removal", [True, False])
 async def test_dispose_waits_for_initializing_replica_pg_cleanup(pool, monkeypatch, confirm_removal):
     from relax.distributed.ray import rollout

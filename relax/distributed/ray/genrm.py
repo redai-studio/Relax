@@ -15,6 +15,7 @@ from functools import partial
 from threading import Event, Thread
 
 import ray
+from ray.util.placement_group import PlacementGroup
 
 from relax.backends.sglang.genrm_config import genrm_engine_env_vars, genrm_inherits_rollout_config
 from relax.backends.sglang.sglang_engine import GenRMEngine
@@ -364,15 +365,28 @@ class GenRMManager(_GenRMEnginePool):
         engine_urls: tuple[str, ...] = (),
         force: bool = False,
         dry_run: bool = False,
+        preallocated_pg: PlacementGroup | None = None,
     ) -> dict:
         if self._elastic is None or self.args.rollout_external:
             return {"status": "INVALID", "error_message": "Use --genrm-elastic with local GenRM engines"}
         receipt, launch = self._elastic.reserve(
-            direction, target, timeout, engine_urls=engine_urls, force=force, dry_run=dry_run
+            direction,
+            target,
+            timeout,
+            engine_urls=engine_urls,
+            force=force,
+            dry_run=dry_run,
+            preallocated_pg=preallocated_pg,
         )
         if launch is not None:
             manager = ray.get_runtime_context().current_actor
-            manager.execute_genrm_scale.remote(launch)
+            try:
+                manager.execute_genrm_scale.remote(launch)
+            except Exception:
+                if preallocated_pg is None:
+                    raise
+                logger.exception("Failed to dispatch GenRM scale-out %s", launch)
+                receipt = self._elastic.cancel_scale_out(launch)
             if self._maintenance is None:
                 interval = getattr(self.args, "eviction_check_interval", 10.0)
                 self._maintenance = Thread(target=self._maintain, args=(manager, interval), daemon=True)

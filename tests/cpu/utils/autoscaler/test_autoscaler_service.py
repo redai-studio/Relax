@@ -933,3 +933,38 @@ def test_genrm_offloaded_capacity_must_account_for_missing_engines():
     assert obs["complete"] and len(engines) == 2 and obs["allocated_replicas"] == 3
     svc._http_session._get_payload["models"]["judge"]["offloaded_replicas"] = 0
     assert not asyncio.run(svc._fetch_engines())[1]["complete"]
+
+
+@pytest.mark.asyncio
+async def test_shared_scale_out_waits_for_acceptance_and_rechecks_live_load():
+    from relax.utils.autoscaler.metrics_collector import EngineMetrics
+
+    svc = _genrm_service(2)
+    svc.config.shared_genrm_policy = "reward"
+    svc.config.scale_out_policy.condition_duration_secs = 0
+    svc._state.enabled = True
+    svc._shared_scale_out = Mock()
+    svc.decision_engine = ScalingDecisionEngine(svc.config)
+    svc.metrics_collector = MetricsCollector(svc.config)
+    # Only HTTP I/O is replaced. Collection, coverage, decision and pending state are real.
+    depths = iter([40, 40, 0, 0, 21, 21])
+
+    async def sample(url, name):
+        return EngineMetrics(url, name, time.time(), num_queue_reqs=next(depths))
+
+    svc.metrics_collector.collect_from_engine = sample
+    await svc._evaluate_and_scale()
+    role, bid = svc._shared_scale_out.update.remote.call_args.args
+    assert role == "genrm" and bid.pressure == 4
+    assert not svc._http_session.post_calls
+    assert not svc._state.pending_requests and svc._state.last_scale_time is None
+    assert await svc.refresh_scale_out() is None
+
+    fresh = await svc.refresh_scale_out()
+    assert fresh.pressure == 2.1
+    assert len(svc.metrics_collector.get_history()) == 1
+    await svc.record_shared_scale_out(fresh, {"request_id": "grant", "status": "PENDING"})
+    (pending,) = svc._state.pending_requests
+    assert pending["request_id"] == "grant" and pending["to_engines"] == 3
+    assert svc._state.last_scale_action == ScalingAction.SCALE_OUT
+    assert await svc.refresh_scale_out() is None

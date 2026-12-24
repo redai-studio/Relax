@@ -85,6 +85,13 @@ class ColocateScaleOut:
             self.pending_pgs.pop(pg_id, None)
             return True
 
+    async def release_pending_pg(self, pg: Any) -> None:
+        # A granted PG can be cancelled before the normal replica cleanup starts.
+        with self.lock:
+            if pg.id not in self.pending_pgs:
+                return
+        await self._confirm_removals({pg.id: pg}, set())
+
     def dispose(self, dispose_deadline: float, servers: dict, shutdown_all_engines: Callable) -> None:
         release = {}
         with self.lock:

@@ -4,6 +4,7 @@ import asyncio
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from threading import Barrier, Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -12,7 +13,7 @@ import httpx
 import pytest
 from conftest import make_mock_args
 
-from relax.distributed.ray.genrm_elastic import GenRMElasticPool, remaining
+from relax.distributed.ray.genrm_elastic import GenRMElasticPool, allocate_replica, remaining
 from relax.utils.genrm_client import genrm_request_lease
 
 
@@ -146,6 +147,55 @@ def test_recovery_during_expansion_stops_redundant_allocation(pool, expanded, ph
     assert attempted == {"before": [], "last": [2, 3]}.get(phase, [2])
     assert result["status"] == "ACTIVE" and not result["failed_engines"]
     assert pool.describe()["current_replicas"] == target and not pool.needs_cleanup()
+
+
+def test_genrm_preallocated_pg_starts_once_even_if_gap_grows(pool, expanded, monkeypatch):
+    pg = Mock(**{"id.hex.return_value": "grant"})
+    assert pool.reserve("out", 4, 10, preallocated_pg=pg)[0]["status"] == "NOOP"
+    receipt, op = pool.reserve("out", 3, 10, preallocated_pg=pg)
+    assert op == receipt["request_id"] == "grant"
+    assert pool.reserve("out", 3, 10, preallocated_pg=pg) == (receipt, None)
+    other = Mock(**{"id.hex.return_value": "other"})
+    assert pool.reserve("out", 3, 10, preallocated_pg=other)[0]["status"] == "CONFLICT"
+
+    admit_extra(pool, "lost")
+    pool.finish("lost", uncertain=True)
+    probe = Mock(return_value=nullcontext([("127.0.0.1", 0, "node")]))
+    monkeypatch.setattr("relax.distributed.ray.placement_group.probe_gpu_bundles", probe)
+    monkeypatch.setattr("ray.util.placement_group", Mock(side_effect=AssertionError("extra placement")))
+
+    def load(replica, deadline):
+        allocate_replica(replica, 1, 8, None, deadline, lambda refs, timeout: refs)
+        start(replica, deadline)
+
+    pool.execute(op, load)
+    probe.assert_called_once_with(pg, 1)
+    result = pool.status("out", op)
+    assert result["status"] == "PARTIAL" and result["current_replicas"] == 2 and not result["failed_engines"]
+    assert pool.reserve("out", 3, 10, preallocated_pg=pg) == (result, None)
+
+
+@pytest.mark.parametrize("case", ["cancel", "shutdown", "recovered", "failed"])
+def test_genrm_releases_unused_preallocated_pg(pool, expanded, monkeypatch, case):
+    pg = Mock(**{"id.hex.return_value": "grant"})
+    remove = Mock()
+    monkeypatch.setattr("ray.util.remove_placement_group", remove)
+    monkeypatch.setattr("ray.util.placement_group_table", lambda pg: {"state": "REMOVED"})
+    if case == "recovered":
+        admit_extra(pool, "lost")
+        pool.finish("lost", uncertain=True)
+        expanded.recover_elastic.return_value = True
+    _, op = pool.reserve("out", 2 if case == "recovered" else 3, 10, preallocated_pg=pg)
+    if case == "cancel":
+        pool.cancel_scale_out(op)
+        pool.retry_cleanup()
+    elif case == "shutdown":
+        pool.close()
+    load = Mock(side_effect=RuntimeError("load failed"))
+    pool.execute(op, load)
+    assert load.call_count == int(case == "failed")
+    remove.assert_called_once_with(pg)
+    assert not pool.needs_cleanup()
 
 
 @pytest.mark.parametrize("cancel", [False, True])

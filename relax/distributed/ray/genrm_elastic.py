@@ -12,6 +12,7 @@ from typing import Any, Callable
 from uuid import uuid4
 
 import ray
+from ray.util.placement_group import PlacementGroup
 
 from relax.distributed.ray.rollout_scale_types import (
     ScaleInRequest,
@@ -76,6 +77,7 @@ class ScaleOperation:
     staged_count: int = 0
     published: set[int] = field(default_factory=set)
     abort_startup: bool = False
+    preallocated: ElasticReplica | None = None
 
     @property
     def direction(self) -> str:
@@ -92,12 +94,13 @@ def allocate_replica(
 ) -> tuple:
     from relax.distributed.ray.placement_group import gpu_bundle, order_gpu_bundles, probe_gpu_bundles
 
-    bundle = gpu_bundle(node_group)
     per_node = min(width, gpus_per_node)
-    replica.pg = ray.util.placement_group(
-        [dict(bundle) for _ in range(width)], strategy="STRICT_PACK" if per_node == width else "PACK"
-    )
-    wait_for_startup(replica.pg.ready(), timeout=remaining(deadline))
+    if replica.pg is None:
+        bundle = gpu_bundle(node_group)
+        replica.pg = ray.util.placement_group(
+            [dict(bundle) for _ in range(width)], strategy="STRICT_PACK" if per_node == width else "PACK"
+        )
+        wait_for_startup(replica.pg.ready(), timeout=remaining(deadline))
     with probe_gpu_bundles(replica.pg, width) as refs:
         records = wait_for_startup(refs, timeout=remaining(deadline))
     ordered = order_gpu_bundles(records)
@@ -275,9 +278,13 @@ class GenRMElasticPool:
         engine_urls: tuple[str, ...] = (),
         force: bool = False,
         dry_run: bool = False,
+        preallocated_pg: PlacementGroup | None = None,
     ) -> tuple[dict, str | None]:
         urls = tuple(dict.fromkeys(normalize_engine_addr(url) for url in engine_urls)) if target == 0 else ()
         with self._condition:
+            grant_id = preallocated_pg.id.hex() if preallocated_pg is not None else None
+            if grant_id is not None and grant_id in self._operations:
+                return self._receipt(self._operations[grant_id]), None
             if self._closed or self._baseline_count == 0:
                 return {"status": "INVALID", "error_message": "GenRM scaling requires a local baseline"}, None
             if (not target and not urls) or (target and target < self._baseline_count):
@@ -297,17 +304,18 @@ class GenRMElasticPool:
                         and pending.force == force
                         and not dry_run
                     )
-                if duplicate:
+                if duplicate and preallocated_pg is None:
                     return self._receipt(self._active), None
                 return {
                     "status": "CONFLICT",
                     "error_message": f"Scale request {pending.request_id} is in progress",
                 }, None
             count = self._baseline_count + len(self._extra)
+            stale_grant = preallocated_pg is not None and (direction != "out" or dry_run or target != count + 1)
             target_met = target > 0 and (count >= target if direction == "out" else count <= target)
             force_drain = direction == "in" and force and bool(self._retiring)
-            if target_met and not dry_run and not force_drain:
-                if direction == "in":
+            if stale_grant or (target_met and not dry_run and not force_drain):
+                if direction == "in" and not stale_grant:
                     # Quarantined replicas are invisible to the live count.
                     self._recovery_limit = min(self._recovery_limit, target)
                 return {
@@ -319,7 +327,7 @@ class GenRMElasticPool:
 
             selected = () if direction == "out" else self._select_scale_in(target, urls, force=force)
             target_total = target or count - sum(rank in self._extra for rank in selected)
-            request_id = uuid4().hex
+            request_id = grant_id or uuid4().hex
             if direction == "out":
                 request = ScaleOutRequest(
                     request_id, ScaleOutStatus.PENDING, num_replicas=target - count, timeout_secs=timeout
@@ -336,6 +344,9 @@ class GenRMElasticPool:
                     selected_engines=[f"engine_{rank}" for rank in selected],
                 )
             operation = ScaleOperation(request, target_total, selected)
+            if preallocated_pg is not None:
+                operation.preallocated = ElasticReplica(self._next_rank, pg=preallocated_pg)
+                self._next_rank += 1
             self._remember(operation)
             if isinstance(request, ScaleInRequest) and urls and not selected:
                 request.update_status(ScaleInStatus.FAILED, "No elastic GenRM replicas match engine_urls")
@@ -371,6 +382,9 @@ class GenRMElasticPool:
             }
         if not dry_run:
             if request.status == ScaleOutStatus.PENDING:
+                if operation.preallocated is not None:
+                    self._retiring[operation.preallocated.rank] = operation.preallocated
+                    operation.preallocated = None
                 self._complete(operation, ScaleOutStatus.CANCELLED)
             else:
                 request.update_status(ScaleOutStatus.REMOVING)
@@ -455,7 +469,7 @@ class GenRMElasticPool:
 
     def _start_candidates(
         self,
-        ranks: Iterator[int],
+        candidates: Iterator[ElasticReplica],
         deadline: float,
         timeout: float,
         bring_up: Callable[[ElasticReplica, float], None],
@@ -475,10 +489,11 @@ class GenRMElasticPool:
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="genrm-start") as executor:
             while True:
                 while slots and not self.stopping() and not self._target_reached() and time.monotonic() < deadline:
-                    rank = next(ranks, None)
-                    if rank is None:
+                    replica = next(candidates, None)
+                    if replica is None:
                         break
-                    replica = ElasticReplica(rank, startup_timeout_secs=timeout, startup_slot=slots.pop())
+                    replica.startup_timeout_secs = timeout
+                    replica.startup_slot = slots.pop()
                     pending[executor.submit(start, replica)] = replica
                 if not pending:
                     return
@@ -511,12 +526,17 @@ class GenRMElasticPool:
         self._cleanup_during_expansion(deadline)
         with self._condition:
             count = max(0, operation.target - self._baseline_count - len(self._extra))
-            request.num_replicas = count
-            ranks = iter(range(self._next_rank, self._next_rank + count))
-            self._next_rank += count
+            if operation.preallocated is not None:
+                request.num_replicas = min(count, 1)
+                candidates = iter((operation.preallocated,))
+                operation.preallocated = None
+            else:
+                request.num_replicas = count
+                candidates = (ElasticReplica(rank) for rank in range(self._next_rank, self._next_rank + count))
+                self._next_rank += count
         ready, rejected, failures, surplus = [], [], [], []
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="genrm-release") as cleanup:
-            for replica, future in self._start_candidates(ranks, deadline, request.timeout_secs, bring_up):
+            for replica, future in self._start_candidates(candidates, deadline, request.timeout_secs, bring_up):
                 try:
                     future.result()
                 except _TargetReached:
@@ -574,14 +594,18 @@ class GenRMElasticPool:
             # Placed candidates may finish after the placement deadline. Any
             # ranks left over still count as timeouts unless recovery filled
             # their slots, or the batch was explicitly stopped.
+            gap = 0
             if not self.stopping() and not operation.abort_startup and time.monotonic() >= deadline:
                 gap = operation.target - self._baseline_count - len(self._extra) - operation.staged_count
-                for rank in ranks:
-                    if gap <= 0:
-                        break
-                    rejected.append(ElasticReplica(rank))
-                    failures.append(scale_utils.ScaleOutFailure(scale_utils.ScaleOutFailureCategory.PROVISION_TIMEOUT))
-                    gap -= 1
+            for replica in candidates:
+                if gap <= 0:
+                    # A grant can own a placement even if startup never ran.
+                    if replica.pg is not None:
+                        surplus.append(replica)
+                    break
+                rejected.append(replica)
+                failures.append(scale_utils.ScaleOutFailure(scale_utils.ScaleOutFailureCategory.PROVISION_TIMEOUT))
+                gap -= 1
             request.failed_engines = [f"engine_{rank}" for rank in sorted(r.rank for r in rejected)]
             rejected.extend(surplus)
             if self._keep_partial:
@@ -802,6 +826,8 @@ class GenRMElasticPool:
         deadline = time.monotonic() + timeout
         with self._condition:
             self._closed = True
+            if self._active is not None and self._active.preallocated is not None:
+                self._cancel(self._active, dry_run=False)
             self._retiring.update(self._extra)
             self._extra.clear()
             if force:
