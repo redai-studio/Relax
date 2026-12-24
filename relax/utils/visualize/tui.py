@@ -130,7 +130,8 @@ def _build_app(step_num: int, data: dict, file_idx_map: dict):
     from textual.widgets import Footer, Header, Input, Select, SelectionList, Static
 
     class _Highlighter(ReprHighlighter):
-        highlights = ReprHighlighter.highlights + [
+        highlights = [
+            *ReprHighlighter.highlights,
             r"(?P<tag_name>[][\<\>{}()\|（）【】\[\]=`])",
             r"\<\|(?P<tag_name>[\w\W]*?)\|\>",
         ]
