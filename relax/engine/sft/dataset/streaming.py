@@ -723,6 +723,12 @@ class SFTStreamingDataset:
         self._error_lock = threading.Lock()
 
         self.reader = _build_reader(path, line_offsets_cache=line_offsets_cache)
+        self._raw_text_sources = getattr(self.reader, "raw_text_sources", frozenset())
+        if self._raw_text_sources:
+            if training_mode != "sft" or task_type != "causal_lm":
+                raise ValueError("Mixed raw_text sources require causal LM SFT mode")
+            if oversize_strategy == "custom" or (capacity is not None and capacity < 2):
+                raise ValueError("Mixed raw_text sources need capacity >= 2 and a built-in oversize strategy")
         self.index_manager = IndexManager(len(self.reader), seed=seed)
 
         self._prefetch: PrefetchBuffer | None = None
@@ -854,9 +860,14 @@ class SFTStreamingDataset:
         if self._prefetch is not None:
             self._prefetch.stop()
 
+    def _is_raw_text(self, idx: int) -> bool:
+        return bool(self._raw_text_sources) and self.reader.dataset_id(idx) in self._raw_text_sources
+
     def get_canonical_sample(self, idx: int, *, row: dict[str, Any] | None = None) -> CanonicalSample:
         if row is None:
             row = self.reader[idx]
+        if self._is_raw_text(idx):
+            return build_cpt_sample(row, prompt_key="text", source_name=self.source_name, row_index=idx)
         if self.training_mode == "cpt" and self.cpt_template != "multimodal":
             return build_cpt_sample(row, prompt_key=self.prompt_key, source_name=self.source_name, row_index=idx)
         return _build_canonical_sample_from_row(
@@ -1105,17 +1116,22 @@ class SFTStreamingDataset:
         """Leave batch errors to the prefetch scheduler and its scalar
         retries."""
         loaded = []
+        results = [None] * len(indices)
         for position, idx in enumerate(indices):
+            if self._is_raw_text(idx):
+                results[position] = self._process_one(idx)
+                continue
             row = self.reader[idx]
             sample = self._canonical_sample_or_skip(idx, row)
             if sample is not None:
                 loaded.append((position, idx, row, sample))
+        if not loaded:
+            return results
         encoded = render_text_chat_batch(
             [sample for _, _, _, sample in loaded],
             tokenizer=self.tokenizer,
             apply_chat_template_kwargs=self.apply_chat_template_kwargs,
         )
-        results = [None] * len(indices)
         for (position, idx, row, sample), encoding in zip(loaded, encoded, strict=True):
             results[position] = self._process_rendered(self._render_sample(idx, row, sample, encoding=encoding))
         return results
@@ -1167,7 +1183,10 @@ class SFTStreamingDataset:
     ) -> "_RenderedSample | None":
         cpt_rendered_text = None
         sft_processor_text = None
-        if encoding is not None:
+        raw_text = self._is_raw_text(idx)
+        if raw_text:
+            short_ids, short_mask = render_cpt(sample, tokenizer=self.tokenizer, template="raw")
+        elif encoding is not None:
             short_ids, short_mask = encoding
         elif self.training_mode == "cpt" and self.cpt_template == "multimodal":
             # Generation-only prefixes must never become CPT targets.
@@ -1207,7 +1226,7 @@ class SFTStreamingDataset:
             )
         n = int(short_ids.shape[0])
         effective_n = n + 1 if self.task_type == "seq_cls" else n
-        if (self.apply_chat_template_kwargs or {}).get("hy4_opensearch_vl"):
+        if not raw_text and (self.apply_chat_template_kwargs or {}).get("hy4_opensearch_vl"):
             # Temporary assistant separators are removed after media expansion.
             # The final length check in _build_processed still uses the exact IDs.
             effective_n -= sum(m.role == "assistant" for m in sample.messages)
@@ -1359,6 +1378,7 @@ class SFTStreamingDataset:
         prompt_ids: Any | None,
         mm_inputs: dict[str, Any] | None,
     ) -> ProcessedSample | None:
+        raw_text = self._is_raw_text(rendered.idx)
         precomputed_mask = None
         if mm_inputs is not None and KIMI_K3_SFT_LOSS_MASK in mm_inputs:
             mm_inputs = dict(mm_inputs)
@@ -1389,7 +1409,7 @@ class SFTStreamingDataset:
                 or _gemma4_media_token_wrappers(self.tokenizer, self._pad_token_ids),
                 require_media_wrappers=bool(self._minimax_image_wrappers),
             )
-        if self.require_response and self.task_type == "causal_lm" and not raw_text_concat_enabled():
+        if not raw_text and self.require_response and self.task_type == "causal_lm" and not raw_text_concat_enabled():
             template_kwargs = _merge_per_sample_kwargs(
                 rendered.sample, self.apply_chat_template_kwargs, self.tokenizer
             )
@@ -1403,7 +1423,7 @@ class SFTStreamingDataset:
                 tokens, loss_mask = self._glm_completion_stop.ensure_supervised(
                     rendered.sample, tokens, loss_mask, self.tokenizer
                 )
-        if (self.apply_chat_template_kwargs or {}).get("hy4_opensearch_vl"):
+        if not raw_text and (self.apply_chat_template_kwargs or {}).get("hy4_opensearch_vl"):
             # Remove only the temporary boundaries after media expansion.
             # Reject ambiguous control characters instead of deleting user text.
             marker = self.tokenizer.convert_tokens_to_ids("<｜hy_Assistant:opensource｜>")
@@ -1443,7 +1463,7 @@ class SFTStreamingDataset:
         if result is None:
             return None
         tokens, loss_mask = result
-        if self._sft_adapter is not None and tokens is not untruncated_tokens:
+        if not raw_text and self._sft_adapter is not None and tokens is not untruncated_tokens:
             self._sft_adapter.validate_truncation(untruncated_tokens, tokens, mm_inputs)
         if self.task_type == "seq_cls":
             sentinel = torch.tensor(
@@ -1464,7 +1484,7 @@ class SFTStreamingDataset:
                     "Increase capacity or use oversize_strategy='skip' to keep image tokens and features aligned."
                 )
         n = int(tokens.shape[0])
-        if self.training_mode == "cpt" and n < 2:
+        if (raw_text or self.training_mode == "cpt") and n < 2:
             raise ValueError(f"CPT row idx={rendered.idx} has fewer than two tokens after truncation")
         mm_inputs, image_refs_descriptor = self._image_transport.split(mm_inputs, rendered, self.source_name)
         return ProcessedSample(

@@ -96,6 +96,18 @@ RELAX_RUN_BLACKWELL_GPU_TESTS=1 python -m pytest -q tests/models/test_hy4_packed
 RELAX_RUN_BLACKWELL_GPU_TESTS=1 python -m pytest -q tests/gpux4/models/test_hy4_deepep.py
 ```
 
+## Midtrain 混合训练
+
+把以下内容保存为 `$DATA_DIR/mix.yaml`，设置 `TRAIN_FILE=mix.yaml`，继续使用上面的 SFT 入口。纯文本对话用 `text` 配方，图文对话可用 `packed` 配方。配置中的相对路径以 YAML 文件所在目录为准。
+
+```yaml
+datasets:
+  chat: {path: messages.jsonl, weight: 1}
+  documents: {path: documents.jsonl, weight: 1, format: raw_text}
+```
+
+对话保留 `messages` 和可选的 `images`。每篇原文一行，例如 `{"text":"第一段。\n第二段。"}`。原文直接分词，末尾缺少 EOS 时补齐，按文档做下一词预测。示例权重按一个逻辑 epoch 内的样本数分配，小数据源可能重复。用 `train/dataset/documents/token_fraction` 核对实际监督 token 占比，分开跟踪两个源的 loss。
+
 ## OpenR1-MM 多模态 GRPO（实验）
 
 SFT 和 RL 共用 `scripts/models/hy4-flash-base.sh`。RL 使用原生 SGLang 图文采样和 Megatron Actor，四台机器各起一个 TP8 采样引擎。使用本分支默认 Dockerfile 构建的 Relax 镜像已通过 [SGLang 补丁](../../../docker/patch/latest/sglang.patch) 集成 [上游 HY4 Flash 模型和图文处理器](https://github.com/sgl-project/sglang/commit/ccb8d9ccaa309f71dda42e37517a7b0ee6afae8d)，并保留 Relax 在线权重更新接口。所有节点请使用同一版本的镜像，直接使用镜像内的 SGLang。带注意力 sink 的 HY4 需要 `flashmla_sparse` 解码。冻结的 ViT 和 Engram 大表从 HF 基座加载，切换训练与采样时通过 CPU 备份保留，请预留主机内存。

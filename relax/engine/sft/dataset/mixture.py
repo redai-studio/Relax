@@ -64,6 +64,7 @@ class WeightedMixtureStreamingReader:
         weights: list[float],
         epoch_size: int | None,
         config_path: str,
+        raw_text_sources: frozenset[int] = frozenset(),
     ) -> None:
         if not names:
             raise ValueError(f"Prompt-data mixture {config_path!r} must contain at least one dataset")
@@ -74,6 +75,7 @@ class WeightedMixtureStreamingReader:
 
         total_weight = sum(weights)
         self.names = names
+        self.raw_text_sources = raw_text_sources
         self.readers = readers
         self.weights = [weight / total_weight for weight in weights]
         minimum_epoch_size = max(
@@ -116,6 +118,7 @@ class WeightedMixtureStreamingReader:
         names: list[str] = []
         readers: list[Any] = []
         weights: list[float | None] = []
+        raw_text_sources = set()
         for raw_name, raw_entry in datasets.items():
             name = str(raw_name)
             if name in names:
@@ -123,9 +126,13 @@ class WeightedMixtureStreamingReader:
             entry = {"path": raw_entry} if isinstance(raw_entry, (str, list)) else raw_entry
             if not isinstance(entry, dict):
                 raise ValueError(f"Prompt-data mixture dataset {name!r} must be a path or mapping")
-            unknown_fields = set(entry) - {"path", "weight"}
+            unknown_fields = set(entry) - {"path", "weight", "format"}
             if unknown_fields:
                 raise ValueError(f"Prompt-data mixture dataset {name!r} has unknown fields: {sorted(unknown_fields)}")
+            if "format" in entry:
+                if entry["format"] != "raw_text":
+                    raise ValueError(f"Unknown mixture format for {name!r}: {entry['format']!r}")
+                raw_text_sources.add(len(names))
             if "path" not in entry:
                 raise ValueError(f"Prompt-data mixture dataset {name!r} is missing 'path'")
             path = _resolve_source_path(entry["path"], config_dir=config_file.parent)
@@ -157,6 +164,7 @@ class WeightedMixtureStreamingReader:
             weights=normalized_weights,
             epoch_size=epoch_size,
             config_path=str(config_file),
+            raw_text_sources=frozenset(raw_text_sources),
         )
 
     def __len__(self) -> int:
