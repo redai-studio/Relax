@@ -121,6 +121,10 @@ export GLOBAL_BATCH_SIZE=256 NUM_ROLLOUT=200
 bash scripts/entrypoint/ray-job.sh scripts/training/multimodal/run-hy4-flash-base-32xgpu-openr1mm.sh
 ```
 
+默认使用 Relax Shard P2P 同步权重。Actor 将 EP8 的 BF16 专家按全局专家号拆成 gate、up 和 down 视图，由接收端映射到 TP8。首轮启用 `--check-shard-p2p-weight-consistency`，以原生 Bridge 结果为基准核对参数。校验时保留基座独有的视觉塔和 Engram 表。每轮发布完成后原址刷新投影缓存，以保留 CUDA Graph 地址。比较同步耗时请排除首轮建图和校验，并核对直接传输占比及回退字节数。
+
+TRT-LLM 将每张卡的专家宽度从 192 补到 256，TP0–5 接收有效切片，TP6–7 保留零填充。使用 EFA 时请确保各节点都安装了 NIXL LIBFABRIC 插件。检测到活动 EFA 端口且未指定 `UCX_NET_DEVICES` 或 `NCCL_IB_HCA` 时，Shard P2P 优先使用可用的 LIBFABRIC 插件。其他环境沿用 UCX。
+
 默认允许 SGLang 调度重叠、Radix Cache 和 FlashInfer 自动调优。Decode CUDA Graph 最大批大小为 64，Prefill 图由引擎按模型兼容性选择。确认实际回放时检查 Decode batch 日志中的 `cuda graph: True`。需要统计空回复和答案格式时，可追加 `--rollout-result-dir "$SAVE_DIR/$EXP_NAME/rollout_result"`，该目录会保存每条样本的提示、回答与标签。
 
 每轮抽取 32 个问题，每题生成 8 个回答。GBS 须为 16 的倍数。提示与回答各限 2,048 token，图像预算默认 1,024，可用 `--image-max-token-num` 调整。验收时核对两端图文输入 token、原始奖励、组内奖励方差、梯度和第二轮采样的权重版本。比较首尾窗口的 raw reward 时同时报告空回复率和截断率。

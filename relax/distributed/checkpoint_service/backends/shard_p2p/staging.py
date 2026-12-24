@@ -471,8 +471,22 @@ def build_ucx_engine_config(
     return ",".join(parts)
 
 
+def _has_active_efa(ib_root: str = "/sys/class/infiniband") -> bool:
+    """EFA is exposed under infiniband but requires the libfabric provider."""
+    from pathlib import Path
+
+    for port in Path(ib_root).glob("*/ports/*/state"):
+        try:
+            driver = (port.parents[2] / "device" / "driver").resolve().name
+            if driver == "efa" and port.read_text().strip().startswith("4:"):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def create_nixl_agent(name_prefix: str, *, device: torch.device | None = None) -> Any:
-    """Instantiate a NIXL UCX agent with scoped backend config (no `os.environ`
+    """Instantiate a NIXL agent with scoped backend config (no `os.environ`
     mutation).
 
     Passes scoped ``engine_config`` (disabling rcache/cuda-ipc-cache/rc_gda,
@@ -486,7 +500,18 @@ def create_nixl_agent(name_prefix: str, *, device: torch.device | None = None) -
         f"{name_prefix}-{uuid.uuid4().hex[:10]}",
         nixl_agent_config(backends=[], sync_mode=nixl_thread_sync_t.NIXL_THREAD_SYNC_STRICT),
     )
-    if "UCX" not in agent.get_plugin_list():
+    plugins = agent.get_plugin_list()
+    # UCX cannot connect to AWS EFA devices selected by PCIe affinity.
+    # Respect explicit device selection on mixed-fabric hosts.
+    if (
+        "LIBFABRIC" in plugins
+        and not os.environ.get("UCX_NET_DEVICES", "").strip()
+        and not os.environ.get("NCCL_IB_HCA", "").strip()
+        and _has_active_efa()
+    ):
+        agent.create_backend("LIBFABRIC", {})
+        return agent
+    if "UCX" not in plugins:
         raise RuntimeError("NIXL UCX backend is required for Shard P2P")
     agent.create_backend("UCX", {"engine_config": build_ucx_engine_config(device)})
     return agent

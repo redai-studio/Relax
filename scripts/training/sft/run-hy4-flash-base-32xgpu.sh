@@ -7,7 +7,7 @@ set -eo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 : "${MODEL_DIR:?Set MODEL_DIR to the parent of Hy4-flash-base}"
 : "${DATA_DIR:?Set DATA_DIR to the dataset root}"
-: "${TRAIN_FILE:?Set TRAIN_FILE to a messages JSONL relative to DATA_DIR}"
+: "${TRAIN_FILE:?Set TRAIN_FILE to a messages JSONL or mixture YAML relative to DATA_DIR}"
 : "${SAVE_DIR:?Set SAVE_DIR to the output root}"
 HF_CHECKPOINT="${MODEL_DIR}/${MODEL_NAME:-Hy4-flash-base}"
 

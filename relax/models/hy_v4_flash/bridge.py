@@ -58,13 +58,15 @@ class Hy4Model(MegatronModule):
                 fp32 = (
                     name.startswith("hc_")
                     or name in ("learnable_sink_param", "intra_group_ape")
-                    or path.endswith((".key_gate_projection", ".key_value_projection"))
+                    or path.endswith((".key_gate_projection", ".key_value_projection", ".compressed_indexer.key_norm"))
                 )
                 dtype = torch.float32 if fp32 else config.params_dtype
                 value = torch.nn.Parameter(torch.empty_like(param, device=device, dtype=dtype), param.requires_grad)
                 if dtype == torch.float32:
                     mark_keep_in_fp32(value)
                 value.allreduce = getattr(param, "allreduce", True)
+                if path.endswith(".mlp.experts"):
+                    value.stacked_expert_shards = self.ep.size()
                 setattr(module, name, value)
             for name, buf in list(module.named_buffers(recurse=False)):
                 if name == "e_score_correction_bias":
@@ -215,6 +217,9 @@ class _Hy4Mapping(ReplicatedMapping):
 
     Only experts are EP-sharded.
     """
+
+    # EP rank r owns a contiguous block of experts with gate rows before up rows.
+    stacked_experts_by_ep = True
 
     def megatron_to_hf(self, megatron_weights, megatron_module):
         name = str(self.hf_param)

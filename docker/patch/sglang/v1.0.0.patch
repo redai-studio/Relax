@@ -15919,10 +15919,10 @@ index 9e79915a..f5122067 100644
          Dots3Config,
 diff --git a/python/sglang/srt/models/hunyuan_v4_flash.py b/python/sglang/srt/models/hunyuan_v4_flash.py
 new file mode 100644
-index 00000000..3a51621c
+index 00000000..278dc63e
 --- /dev/null
 +++ b/python/sglang/srt/models/hunyuan_v4_flash.py
-@@ -0,0 +1,1643 @@
+@@ -0,0 +1,1678 @@
 +"""Hunyuan-4-Flash (text path).
 +
 +Hy4-Flash keeps Hy4's iHC residual streams, gated MLA and learnable sinks, and
@@ -16291,6 +16291,17 @@ index 00000000..3a51621c
 +                (slots, INDEX_DIM), dtype=torch.bfloat16, device=device
 +            )
 +        return self._raw_keys
++
++    def refresh_projection_cache(self):
++        # Decode graphs retain these addresses across online weight updates.
++        if self._weights_t is not None:
++            self._weights_t[0].copy_(self.key_value_projection.weight.t())
++            self._weights_t[1].copy_(self.key_gating.weight.t())
++        if self._key_head_weight is not None:
++            torch.cat(
++                [self.token_key_projection.weight, self.head_weight_projection.weight],
++                out=self._key_head_weight,
++            )
 +
 +    def _transposed_weights(self):
 +        if self._weights_t is None:
@@ -16821,6 +16832,12 @@ index 00000000..3a51621c
 +            projection.weight.weight_loader = self._load_projection
 +            projection.bias.weight_loader = self._load_bias
 +        self._fused_kv = None
++
++    def refresh_projection_cache(self):
++        if self._fused_kv is not None:
++            projections = [*self.key_projs, self.value_proj]
++            torch.cat([p.weight for p in projections], out=self._fused_kv[0])
++            torch.cat([p.bias for p in projections], out=self._fused_kv[1])
 +
 +    def _load_projection(self, param, value):
 +        if value.shape != (self.hidden_size, self.total_width):
@@ -17492,6 +17509,24 @@ index 00000000..3a51621c
 +
 +    def get_embed_and_head(self):
 +        return self.model.embed_tokens.weight, self.lm_head.weight
++
++    def begin_weight_update(self):
++        self._relax_defer_post_load = True
++
++    def end_weight_update(self):
++        self._relax_defer_post_load = False
++        self.post_load_weights()
++
++    @torch.inference_mode()
++    def post_load_weights(self, is_nextn=False, weight_names=None):
++        # Refresh once after all Bridge buckets and direct P2P writes, including
++        # MLA's absorbed projections. Initial loading leaves lazy caches absent.
++        if getattr(self, "_relax_defer_post_load", False):
++            return
++        super().post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
++        for module in self.model.modules():
++            if isinstance(module, (FlashIndexPool, FlashEngram)):
++                module.refresh_projection_cache()
 +
 +    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
 +        model = self.model
