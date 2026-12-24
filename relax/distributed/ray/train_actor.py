@@ -2,7 +2,6 @@
 
 import abc
 import os
-import random
 import threading
 from datetime import timedelta
 
@@ -20,6 +19,7 @@ from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 from relax.utils.memory_utils import clear_memory, print_memory
 from relax.utils.memory_utils import set_role as set_memory_role
+from relax.utils.misc import get_current_node_ip
 
 
 logger = get_logger(__name__)
@@ -39,12 +39,20 @@ class TrainRayActor(RayActor):
         self._world_size = world_size
         self._rank = rank
         self.lock = lock
-        if master_addr:
-            self.master_addr, self.master_port = master_addr, master_port
-        else:
-            self.master_addr, self.master_port = self._get_current_node_ip_and_free_port(
-                start_port=random.randint(20000, 21000)
+        self._master_store: dist.TCPStore | None = None
+        if rank == 0:
+            # RayTrainGroup needs the bound endpoint before it can launch the other ranks.
+            self.master_addr = master_addr or get_current_node_ip()
+            self._master_store = dist.TCPStore(
+                self.master_addr,
+                master_port if master_addr else 0,
+                is_master=True,
+                wait_for_workers=False,
+                use_libuv=Envs.USE_LIBUV == "1",
             )
+            self.master_port = self._master_store.port
+        else:
+            self.master_addr, self.master_port = master_addr, master_port
 
         os.environ["MASTER_ADDR"] = self.master_addr
         os.environ["MASTER_PORT"] = str(self.master_port)
@@ -68,11 +76,21 @@ class TrainRayActor(RayActor):
         local_rank = Envs.LOCAL_RANK
         device_module.set_device(f"{device_utils.get_device_name()}:{local_rank}")
 
-        backend = args.distributed_backend
-
+        timeout = timedelta(minutes=args.distributed_timeout_minutes)
+        # Transfer ownership to the process group so the actor cannot keep its listener alive after teardown.
+        store, self._master_store = self._master_store, None
+        if store is None:
+            store = dist.TCPStore(
+                self.master_addr, self.master_port, is_master=False, timeout=timeout, use_libuv=Envs.USE_LIBUV == "1"
+            )
+        else:
+            store.set_timeout(timeout)
         dist.init_process_group(
-            backend=backend,
-            timeout=timedelta(minutes=args.distributed_timeout_minutes),
+            backend=args.distributed_backend,
+            store=store,
+            rank=self._rank,
+            world_size=self._world_size,
+            timeout=timeout,
         )
         init_gloo_group(distributed_timeout_minutes=args.distributed_timeout_minutes)
 
