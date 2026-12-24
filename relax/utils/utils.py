@@ -979,7 +979,7 @@ def compute_dp_size(config) -> int:
     return dp_size
 
 
-def get_ray_accelerator_kwargs(num_accelerator: int | float) -> Dict:
+def get_ray_accelerator_kwargs(num_accelerator: float) -> Dict:
     accelerator_kwargs = {}
     accelerator_name = get_ray_accelerator_name()
     if accelerator_name == "GPU":
