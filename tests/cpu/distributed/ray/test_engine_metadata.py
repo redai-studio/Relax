@@ -693,6 +693,118 @@ def test_external_partial_success_publishes_matching_compressed_refs(monkeypatch
     engines[1].register_to_router.remote.assert_not_called()
 
 
+def test_external_scale_out_after_partial_success_keeps_ranks_unique(monkeypatch, zero_wait_get):
+    manager, first, _, engines, _ = prepare_external_manager(monkeypatch)
+    # Fail the first connection, keep the second, then add the third in a new request.
+    actor_class = configure_actor_creation(monkeypatch, [engines[1], engines[0], engines[2]])
+    second = rollout.ScaleOutRequest(
+        request_id="follow-up",
+        status=rollout.ScaleOutStatus.PENDING,
+        model_name="actor",
+        engine_urls=[first.engine_urls.pop()],
+    )
+
+    asyncio.run(manager._scale_out_external(first))
+    asyncio.run(manager._scale_out_external(second))
+
+    assert first.status == second.status == rollout.ScaleOutStatus.ACTIVE
+    _, kept, added = actor_class.options.return_value.remote.call_args_list
+    kept_rank = kept.kwargs["rank"]
+    added_rank = added.kwargs["rank"]
+    assert 0 < kept_rank < added_rank
+    observed = manager.get_engines_info()
+    assert engine_rows(observed, group_index=1)[0]["rank"] == kept_rank
+    assert engine_rows(observed, group_index=2)[0]["rank"] == added_rank
+    assert first.engine_ids == [f"engine_{kept_rank}"]
+    assert second.engine_ids == [f"engine_{added_rank}"]
+    assert manager._reserve_engine_ranks(1) > added_rank
+
+
+def test_external_scale_out_aligns_multi_node_engine_ranks(monkeypatch):
+    manager, request, _, engines, _ = prepare_external_manager(monkeypatch)
+    manager.args.rollout_num_gpus_per_engine = 2 * manager.args.num_gpus_per_node
+    request.engine_urls = request.engine_urls[:2]
+    actor_class = configure_actor_creation(monkeypatch, [engines[0], engines[2]])
+
+    asyncio.run(manager._scale_out_external(request))
+
+    assert request.status == rollout.ScaleOutStatus.ACTIVE
+    # The reserved block starts on a two-node boundary even when only rank 0 is taken.
+    assert [call.kwargs["rank"] for call in actor_class.options.return_value.remote.call_args_list] == [2, 3]
+
+
+@pytest.mark.parametrize("fail_middle", [False, True], ids=["all_connected", "keep_partial"])
+async def test_external_multi_node_endpoints_sync_and_scale_in_independently(monkeypatch, patch_ray_get, fail_middle):
+    from relax.backends.sglang import sglang_engine
+    from tests.cpu.distributed.ray.conftest import (
+        create_test_manager,
+        make_engine_group,
+        make_mock_args,
+        make_mock_engine,
+        make_rollout_server,
+    )
+
+    args = make_mock_args(
+        rollout_num_gpus_per_engine=16,
+        num_gpus_per_node=8,
+        scale_out_partial_success_policy="keep_partial",
+        seed=42,
+        enable_mtp_training=False,
+        use_shard_p2p_weight_sync=False,
+        sglang_ep_size=1,
+        use_rollout_indexer_replay=False,
+        qwen_ple_skip_frozen_sync=False,
+        fp16=False,
+        colocate=False,
+        lora_rank=0,
+    )
+    initial = make_engine_group(args=args, engines=[make_mock_engine(), make_mock_engine()], num_gpus_per_engine=16)
+    server = make_rollout_server(engine_groups=[initial])
+    manager = create_test_manager(args=args, servers={"default": server})
+    manager._allocate_weight_sync_ports = AsyncMock(return_value=["50000"])
+
+    def connect(engine, *args, **kwargs):
+        if engine.server_port == 30002:
+            raise ConnectionError("offline")
+
+    def create_proxy(*args, **kwargs):
+        engine = sglang_engine.SGLangEngine(*args, **kwargs)
+        proxy = make_mock_engine()
+        proxy.init.remote = AsyncMock(side_effect=engine.init)
+        proxy.init_weights_send_group_for_remote_instance.remote = AsyncMock(
+            side_effect=engine.init_weights_send_group_for_remote_instance
+        )
+        proxy.send_weights_to_remote_instance.remote = AsyncMock(side_effect=engine.send_weights_to_remote_instance)
+        return proxy
+
+    configure_actor_creation(monkeypatch, create_proxy)
+    monkeypatch.setattr(sglang_engine, "_to_local_gpu_id", lambda gpu: gpu)
+    monkeypatch.setattr(sglang_engine, "model_launch_adapters", lambda *args, **kwargs: [])
+    monkeypatch.setattr(sglang_engine.SGLangEngine, "_init_external", connect)
+    monkeypatch.setattr(sglang_engine.ray, "get_runtime_context", lambda: SimpleNamespace(get_node_id=lambda: "node"))
+    post = MagicMock()
+    post.return_value.json.return_value = {"success": True}
+    monkeypatch.setattr(sglang_engine.requests, "post", post)
+    urls = ["http://192.0.2.1:30001", "http://192.0.2.3:30003"]
+    targets = [urls[0], "http://192.0.2.2:30002", urls[1]] if fail_middle else urls
+    request = manager.create_scale_out_request(engine_urls=targets)
+    await manager.execute_scale_out(request["request_id"])
+
+    assert manager.get_scale_out_status(request["request_id"])["status"] == "ACTIVE"
+    for endpoint in ("init_weights_send_group_for_remote_instance", "send_weights_to_remote_instance"):
+        assert sorted(call.args[0] for call in post.call_args_list if call.args[0].endswith("/" + endpoint)) == [
+            f"{url}/{endpoint}" for url in urls
+        ]
+    group = server.engine_groups[-1]
+    assert len(group.engines) == 2
+    assert server.engine_gpu_counts == [16, 16, 16]
+    first, second = group.engines
+    await manager._remove_engine(group, 0, shutdown_timeout=1)
+    assert group.engines == [None, second]
+    first.shutdown.remote.assert_called_once()
+    second.shutdown.remote.assert_not_called()
+
+
 @pytest.mark.parametrize("failure", ["rollback_all", "finalize", "creation"])
 def test_external_failure_cleans_only_owned_success_and_failure_actors(monkeypatch, failure):
     manager, request, initial_group, engines, _ = prepare_external_manager(

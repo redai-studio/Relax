@@ -405,9 +405,13 @@ class EngineGroup:
     require_router_registration: bool = False  # Verify managed PD registration before publication
     engine_init_records: dict[int, _EngineInitRecord] = dataclasses.field(default_factory=dict)
     router_dp_aware: bool = False  # Per-model Router mode, including group-only YAML overrides.
+    external_proxies: bool = False
 
     @property
     def nodes_per_engine(self):
+        # External scale-out creates one proxy per URL, regardless of the remote TP layout.
+        if self.external_proxies:
+            return 1
         return max(1, self.num_gpus_per_engine // self.args.num_gpus_per_node)
 
     @property
@@ -2997,7 +3001,8 @@ class RolloutManager(ReloadableMixin):
 
             router_ip = srv.router_ip
             router_port = srv.router_port
-            total_engines = sum(len(g.all_engines) for g in srv.engine_groups)
+            nodes_per_engine = max(1, self.args.rollout_num_gpus_per_engine // self.args.num_gpus_per_node)
+            rank_offset = self._reserve_engine_ranks(len(request.engine_urls), alignment=nodes_per_engine)
 
             # Step 1: Connect to external engines
             for i, addr in enumerate(request.engine_urls):
@@ -3016,9 +3021,12 @@ class RolloutManager(ReloadableMixin):
                 accelerator_kwargs = get_ray_accelerator_kwargs(0.2)
                 engine_args = copy.copy(self.args)
                 engine_args._fsdp_turbo_policy_engine = srv is self.server
+                # Only successful connections occupy slots in the final EngineGroup.
                 engine = RolloutRayActor.options(num_cpus=0.2, **accelerator_kwargs).remote(
                     engine_args,
-                    rank=total_engines + i,
+                    rank=rank_offset + len(new_pairs),
+                    # Each URL addresses the HTTP leader of an independent engine.
+                    sglang_overrides={"node_rank": 0},
                     worker_type="regular",
                     base_gpu_id=0,
                     num_gpus_per_engine=self.args.rollout_num_gpus_per_engine,
@@ -3103,14 +3111,14 @@ class RolloutManager(ReloadableMixin):
                 request=request,
                 srv=srv,
                 engine_init_pairs=new_pairs,
-                rank_offset=total_engines,
+                rank_offset=rank_offset,
                 router_ip=router_ip,
                 router_port=router_port,
                 log_prefix="[ScaleOut] External:",
             )
 
             if result.success:
-                request.engine_ids = [f"engine_{total_engines + i}" for i in range(len(new_pairs))]
+                request.engine_ids = [f"engine_{rank_offset + i}" for i in range(len(new_pairs))]
                 self._update_scale_out_final_status(
                     request, srv, request.engine_ids, request.failed_engines, failure_reasons
                 )
@@ -3251,6 +3259,7 @@ class RolloutManager(ReloadableMixin):
             engine_group = EngineGroup(
                 args=self.args,
                 pg=None,  # External mode doesn't need placement group
+                external_proxies=True,
                 is_policy_engine=srv is self.server,
                 all_engines=engines,
                 engine_init_records={i: _EngineInitRecord(ref) for i, (_, ref) in enumerate(engine_init_pairs or [])},
