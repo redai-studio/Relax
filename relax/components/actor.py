@@ -65,6 +65,7 @@ class Actor(Base):
     """
 
     _sft_groups: SFTTrainingGroups | None = None
+    _sft_control: SFTControl | None = None
 
     def __init__(
         self,
@@ -267,6 +268,7 @@ class Actor(Base):
         thread-safe access to `self.step` and respects a stop event.
         """
 
+        outcome = "failed"
         try:
             while True:
                 if self._pending_sft_clear is not None and self._pending_sft_clear.done():
@@ -282,9 +284,15 @@ class Actor(Base):
                     break
 
                 if self._sft_groups:
+                    # after_step may have cleared an earlier notification while arming follow-up.
+                    if self._sft_control and self._sft_control.pause_requested:
+                        self._sft_groups.switch.notify_followup()
                     self._sft_groups.switch.wait_followup()
-                    if self._stop_event.is_set():
-                        break
+                if self._sft_control:
+                    self._sft_control.wait_before_step(local_step, self._stop_event)
+                if self._stop_event.is_set():
+                    break
+                if self._sft_groups:
                     self.config, self.actor_model = self._sft_groups.before_step(local_step, self._finish_sft_clear)
 
                 if not self.config.fully_async and self.config.colocate and not self.config.debug_train_only:
@@ -310,6 +318,7 @@ class Actor(Base):
                 finally:
                     self._recovery.leave()
             self._finish_sft_clear()
+            outcome = "completed" if self.step >= self.config.num_rollout else "stopped"
 
         except Exception as e:
             if self._sft_groups:
@@ -333,8 +342,15 @@ class Actor(Base):
                 self._stop_event.wait()
             raise
         finally:
-            if self._sft_groups:
-                self._sft_groups.close()
+            try:
+                if self._sft_groups:
+                    self._sft_groups.close()
+            except Exception:
+                outcome = "failed"
+                raise
+            finally:
+                if self._sft_control:
+                    self._sft_control.finish_training(outcome)
 
         # A requested stop is incomplete training, but not a health failure.
         if self.step < self.config.num_rollout and not self._recovery.drained:
@@ -582,6 +598,8 @@ class Actor(Base):
         stops.
         """
         self._stop_event.set()
+        if self._sft_control:
+            self._sft_control.request_stop()
         if self._sft_groups:
             self._sft_groups.switch.notify_followup()
         if await self._loop_runner.join(timeout=5) and self._sft_groups:

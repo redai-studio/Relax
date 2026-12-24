@@ -4,12 +4,14 @@
 
 import argparse
 from pathlib import Path
+from threading import Condition, Event
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse
 
 from relax.hot_tune.control import load_or_create_token as load_or_create_token
+from relax.hot_tune.control import require_benchmark
 from relax.hot_tune.megatron.control import MegatronControl
 from relax.hot_tune.megatron.state import TOPOLOGY_TARGET, artifact_inbox, control_directory
 from relax.hot_tune.mode import HotTuneMode
@@ -30,6 +32,52 @@ class SFTControl(MegatronControl):
         self, directory: Path, token: str | None = None, *, mode: HotTuneMode, inbox: Path | None = None
     ) -> None:
         super().__init__(directory, token, mode=mode, inbox=inbox, trial_validator=validate_trial)
+        self.training_condition = Condition()
+        self.pause_requested = False
+        self.paused_at: int | None = None
+        self.stopping = False
+        self.terminal_status: str | None = None
+
+    def request_stop(self) -> None:
+        with self.training_condition:
+            self.stopping = True
+            self.training_condition.notify_all()
+
+    def finish_training(self, status: str) -> None:
+        with self.training_condition:
+            self.terminal_status = status
+            self.pause_requested = False
+            self.training_condition.notify_all()
+
+    def training(self, *, pause: bool | None = None) -> dict:
+        with self.training_condition:
+            if self.terminal_status or self.stopping:
+                status = self.terminal_status or "stopping"
+                if pause is not None:
+                    raise HTTPException(409, {"status": status})
+                return {"status": status}
+            if pause is not None:
+                self.pause_requested = pause
+                if not pause:
+                    self.training_condition.notify_all()
+            if self.pause_requested and self.paused_at is not None:
+                return {"status": "paused", "next_step": self.paused_at}
+            return {"status": "pausing" if self.pause_requested else "running"}
+
+    def wait_before_step(self, step: int, stop: Event) -> None:
+        with self.training_condition:
+            if not self.pause_requested or stop.is_set():
+                return
+            # The producer shares the job directory, not the Actor's condition.
+            marker = self.directory / "training-paused"
+            marker.touch()
+            self.paused_at = step
+            self.training_condition.notify_all()
+            try:
+                self.training_condition.wait_for(lambda: not self.pause_requested or stop.is_set())
+            finally:
+                self.paused_at = None
+                marker.unlink(missing_ok=True)
 
 
 def create_app(directory: Path, token: str | None = None) -> FastAPI:
@@ -59,6 +107,26 @@ def install_sft_routes(app: FastAPI, standalone: SFTControl | None = None) -> No
     def notify_followup() -> None:
         if standalone is None and (groups := replica()._sft_groups):
             groups.switch.notify_followup()
+
+    def training_control(control: SFTControl = Depends(authorize)) -> SFTControl:
+        if standalone is not None:
+            raise HTTPException(409, "Training control requires the live Actor endpoint")
+        require_benchmark(control.mode)
+        return control
+
+    @app.get("/sft/training")
+    def http_sft_training(control: SFTControl = Depends(training_control)) -> dict:
+        return control.training()
+
+    @app.post("/sft/training/pause", status_code=202)
+    def http_sft_pause(control: SFTControl = Depends(training_control)) -> dict:
+        status = control.training(pause=True)
+        notify_followup()
+        return status
+
+    @app.post("/sft/training/resume")
+    def http_sft_resume(control: SFTControl = Depends(training_control)) -> dict:
+        return control.training(pause=False)
 
     @app.post("/sft/updates/plan", status_code=202)
     def http_sft_plan(

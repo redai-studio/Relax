@@ -94,6 +94,18 @@ flowchart TB
 
 对于 SFT 和 Rollout，提交成功都只表示请求已受理。客户端用请求 ID 查询回执，用 `expected_revision` 指定计划针对的作业版本，避免把过时的候选应用到已经变更的作业。SFT 进程内更新收到 `planned` 后还要检查 `plan.supported`。算子试验的 `verified` 表示通过本次设定的检查。Rollout 的 `applied` 表示变更已完成。两者都不能单独证明吞吐有所提升。
 
+## 暂停与恢复常驻 SFT
+
+在 benchmark 模式下，使用该作业的 Bearer 令牌访问 Actor。独立的 HTTP 桥没有训练线程，不能控制暂停。
+
+| 请求 | 行为 |
+| --- | --- |
+| `POST /actor/sft/training/pause` | 立即返回 202。Actor 完成当前训练步，在下一步派发前等待，保留模型、优化器和 Ray Job。 |
+| `GET /actor/sft/training` | `pausing` 表示仍在等待步边界。`paused` 同时返回 `next_step`。 |
+| `POST /actor/sft/training/resume` | 唤醒原训练线程，返回 `running`。尚未生效的暂停会取消。 |
+
+重复暂停或恢复不会多执行一步。暂停期间供数进程停止查询队列，超时计时随之暂停。收到停止请求后状态为 `stopping`。训练线程退出时发布最终状态，末步完成为 `completed`，提前停止为 `stopped`，训练异常为 `failed`。停止中或已结束时，暂停和恢复都返回 HTTP 409，响应中的 `detail.status` 给出当前状态。终止仍走原有作业停止流程。
+
 ## 在独占 SFT 作业中试用自定义 Python 候选
 
 对需要自行替换调用点的实验，可在作业 YAML 中显式启用以下工厂。候选以训练进程的权限执行 Python。仅使用经过审查的代码。目录和文件必须归训练用户所有，组和其他用户不可写。相对路径以 YAML 所在目录为准。

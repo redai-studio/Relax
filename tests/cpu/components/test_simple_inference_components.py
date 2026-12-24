@@ -6,6 +6,7 @@ dependencies."""
 import ast
 import asyncio
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from inspect import unwrap
 from pathlib import Path
 from types import SimpleNamespace
@@ -93,6 +94,144 @@ def test_actor_commits_next_step_and_clears_partition_before_leaving_operation(h
     actor._background_run()
 
     assert events == ["admit", "train", ("clear", "train_0"), ("leave", 1)]
+
+
+@pytest.fixture
+def controlled_actor(tmp_path, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from ray import serve
+
+    from relax.components.actor import Actor
+    from relax.hot_tune.sft.service import SFTControl, install_sft_routes
+
+    cls = Actor.func_or_class.__mro__[1]
+    actor = object.__new__(cls)
+    actor.config = SimpleNamespace(num_rollout=2, fully_async=True)
+    actor.step = 0
+    actor._pending_sft_clear = None
+    actor._lock = threading.RLock()
+    actor._stop_event = threading.Event()
+    actor._logger_instance = Mock()
+    actor._recovery = Gate([])
+    actor._recovery.state = None
+    actor._recovery.drained = False
+    actor.data_system_client = Mock()
+    actor.healthy = Mock()
+    actor._sft_control = SFTControl(tmp_path, "job", mode="benchmark")
+    monkeypatch.setattr(serve, "get_replica_context", lambda: SimpleNamespace(servable_object=actor))
+    monkeypatch.setattr("relax.utils.tq.lifecycle.detach_tq_client", Mock())
+    app = FastAPI()
+    install_sft_routes(app)
+    with TestClient(app) as client:
+        assert client.post("/sft/training/pause").status_code == 401
+        client.headers["Authorization"] = "Bearer job"
+        yield actor, client
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_actor_stop_during_final_step_publishes_actual_outcome(controlled_actor, monkeypatch, failure):
+    actor, client = controlled_actor
+    actor.config.num_rollout = 1
+    actor._loop_runner = SimpleNamespace(join=AsyncMock(return_value=False))
+    monkeypatch.setitem(actor._background_run.__globals__, "ray", SimpleNamespace(get=Mock()))
+    started, finish = threading.Event(), threading.Event()
+
+    def train():
+        started.set()
+        assert finish.wait(5)
+        if failure:
+            raise ValueError("last step failed")
+        return False
+
+    actor._execute_training = train
+    path = "/sft/training"
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        loop = pool.submit(actor._background_run)
+        try:
+            assert started.wait(5)
+            asyncio.run(actor.stop())
+            assert not loop.done()
+            assert client.get(path).json() == {"status": "stopping"}
+            assert client.post(path + "/resume").status_code == 409
+        finally:
+            finish.set()
+        if failure:
+            with pytest.raises(ValueError, match="last step failed"):
+                loop.result(timeout=5)
+        else:
+            loop.result(timeout=5)
+    asyncio.run(actor.stop())
+    assert client.get(path).json()["status"] == ("failed" if failure else "completed")
+
+
+@pytest.mark.parametrize("scenario", ["resume", "stop", "last_step", "topology"])
+def test_actor_pauses_between_steps_without_blocking_http(tmp_path, controlled_actor, scenario):
+    actor, client = controlled_actor
+    if scenario == "last_step":
+        actor.config.num_rollout = 1
+    if scenario == "topology":
+        from relax.hot_tune.sft.topology_switch import SFTTopologySwitch
+
+        switch = SFTTopologySwitch(tmp_path, 1, 1, followup_wait=60)
+        switch.result = dict(id="a" * 32, action="apply", seconds={}, ready_ns=0, submitted_ns=0)
+        metrics = {"train/loss": 1.0, "train/grad_norm": 1.0, "optimizer_updated": True}
+        actor._recovery.wait = Mock()
+        actor._sft_groups = SimpleNamespace(
+            switch=switch,
+            before_step=lambda *args: (actor.config, None),
+            after_step=lambda step, wait: switch.after_step(step, metrics),
+            close=Mock(),
+        )
+    started, finish = threading.Event(), threading.Event()
+    steps = []
+
+    def train():
+        steps.append(actor.step)
+        started.set()
+        assert finish.wait(5)
+        return False
+
+    actor._execute_training = train
+    path = "/sft/training"
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        loop = pool.submit(actor._background_run)
+        try:
+            assert started.wait(5)
+            assert client.post(path + "/pause").json()["status"] == "pausing"
+            assert client.post(path + "/resume").json()["status"] == "running"
+            assert client.post(path + "/pause").status_code == 202
+            finish.set()
+            if scenario == "last_step":
+                loop.result(timeout=5)
+                assert client.get(path).json()["status"] == "completed"
+                assert client.post(path + "/resume").status_code == 409
+                assert client.post(path + "/pause").status_code == 409
+                return
+            condition = actor._sft_control.training_condition
+            with condition:
+                assert condition.wait_for(lambda: actor._sft_control.paused_at is not None, timeout=5)
+            assert client.get(path).json() == {"status": "paused", "next_step": 1}
+            assert client.post(path + "/pause").json()["status"] == "paused"
+            assert steps == [0] and not loop.done()
+            assert (tmp_path / "training-paused").exists()
+            if scenario == "stop":
+                actor._loop_runner = SimpleNamespace(join=AsyncMock(return_value=True))
+                asyncio.run(actor.stop())
+                with pytest.raises(RuntimeError, match="stopped before all training steps"):
+                    loop.result(timeout=5)
+                assert steps == [0]
+                assert client.get(path).json()["status"] == "stopped"
+                return
+        finally:
+            finish.set()
+            if scenario == "topology":
+                switch.notify_followup()
+            client.post(path + "/resume")
+        loop.result(timeout=5)
+        assert not (tmp_path / "training-paused").exists()
+        assert steps == [0, 1]
+        assert client.get(path).json()["status"] == "completed"
 
 
 def test_actor_failure_pauses_before_leaving_and_is_not_swallowed_by_health_check(monkeypatch):
