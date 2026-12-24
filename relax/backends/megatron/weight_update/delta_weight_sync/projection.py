@@ -193,7 +193,9 @@ def _local_hf_ranges(
 
 
 def _is_ple_mapping(mapping: Any) -> bool:
-    return type(mapping).__name__ == "PLENGramEmbeddingMapping"
+    from ..bridge_converter import BridgeConverter
+
+    return type(mapping).__name__ == "PLENGramEmbeddingMapping" or BridgeConverter.is_ple_mapping(mapping)
 
 
 def build_export_index(
@@ -289,10 +291,7 @@ def build_export_index(
         if norm_name in frozen_rows or name in frozen_rows:
             continue
         if _is_ple_mapping(mapping):
-            probe_error = NativeFullFallback(
-                f"Trainable PLE table {name} is not enabled in core delta sync; falling back to native FULL"
-            )
-            break
+            continue
         if param is None:
             if pp_world == 1 and norm_name not in extra_names:
                 continue

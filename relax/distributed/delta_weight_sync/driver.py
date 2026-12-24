@@ -974,7 +974,7 @@ class ShardDeltaExporter:
         assert backup is not None
         backup_done = backup.done_event
 
-        frame_idx = wire_bytes = changed_elems = 0
+        frame_idx = wire_bytes = changed_elems = ple_full_elems = 0
         total_elems = sum(int(torch.Size(s).numel()) for s, _ in self.sharded.schema.values())
         bucket = WireBucket(
             cfg.staging_budget_bytes,
@@ -1002,11 +1002,15 @@ class ShardDeltaExporter:
             wire_bytes += int(raw.numel())
 
         def offer_weights(weights: list[DeltaWeight], *, is_verify: bool = False) -> None:
-            nonlocal changed_elems
+            nonlocal changed_elems, ple_full_elems
             if rank != 0 or not weights:
                 return
             if not seed and not is_verify:
-                changed_elems += sum(int(w.values.numel()) for w in weights)
+                for w in weights:
+                    if w.always_full:
+                        ple_full_elems += int(w.values.numel())
+                    else:
+                        changed_elems += int(w.values.numel())
             total_raw = sum(w.values.numel() * w.dtype.itemsize for w in weights)
             is_atomic = any(w.atomic for w in weights)
             required_bytes = (2 * total_raw) if is_atomic else total_raw
@@ -1042,6 +1046,21 @@ class ShardDeltaExporter:
                 del hf_chunk
             sync_call(lambda: emit_ready(bucket.finish()), rank0_only=True)
 
+        def stream_ple(*, is_verify: bool, record_schema: bool) -> None:
+            if not getattr(self.sharded, "ple_exports", None):
+                return
+            for ple_chunk in self.sharded.stream_trainable_ple(
+                live_shards,
+                metadata_group=group,
+                device=device,
+                max_bytes=min(cfg.bucket_bytes, cfg.staging_budget_bytes),
+                verify=is_verify,
+                record_schema=record_schema,
+            ):
+                sync_call(lambda c=ple_chunk: offer_weights(c, is_verify=is_verify), rank0_only=True)
+                del ple_chunk
+            sync_call(lambda: emit_ready(bucket.finish()), rank0_only=True)
+
         try:
             # 4. Begin publication on receivers.
             begin_payload: dict[str, Any] = {
@@ -1072,9 +1091,12 @@ class ShardDeltaExporter:
 
             # 5. Stream weights (seed FULL or steady sparse Delta).
             if seed:
+                if hasattr(self.sharded, "ensure_trainable_ple_exports"):
+                    self.sharded.ensure_trainable_ple_exports(group)
                 self.sharded.param_filter_override(active=False)
                 try:
                     stream_dense_chunks(self.sharded.seed(live_shards, backup_done=backup_done))
+                    stream_ple(is_verify=False, record_schema=True)
                 finally:
                     self.sharded.param_filter_override(active=None)
                 total_elems = changed_elems = sum(int(torch.Size(s).numel()) for s, _ in self.sharded.schema.values())
@@ -1109,6 +1131,7 @@ class ShardDeltaExporter:
                     stream_dense_chunks(
                         self.sharded.native_chunks(live_shards, backup_done=backup_done), is_verify=True
                     )
+                    stream_ple(is_verify=True, record_schema=False)
 
             # 6. Wait for D2H snapshot backup + final pipelined frame, then finalize.
             sync_call(backup.finish)
@@ -1144,7 +1167,7 @@ class ShardDeltaExporter:
                 if not seed
                 else 0
             )
-            tracked = max(0, total_elems - frozen_elems)
+            tracked = max(0, total_elems - frozen_elems - ple_full_elems) if not seed else total_elems
             change_pct = (100.0 * changed_elems / tracked) if tracked else 0.0
             summary = {
                 "version": version,
@@ -1153,6 +1176,7 @@ class ShardDeltaExporter:
                 "frames": frame_idx,
                 "wire_bytes": wire_bytes,
                 "changed_elems": changed_elems,
+                "ple_full_elems": ple_full_elems,
                 "total_elems": total_elems,
                 "change_pct": change_pct,
                 "sync_s": elapsed,
