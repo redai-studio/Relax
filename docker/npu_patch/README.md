@@ -19,6 +19,8 @@ The NPU image installs `megatron-energon==7.2.2` and `multi-storage-client==0.25
 
 The image applies one patch to [SGLang at 9b4f4d02](https://github.com/fishAndShrimp/sglang/tree/9b4f4d02a0b67e3ae2752395c1e9f55ee4f3f8c8) before selecting the NPU project file and one patch to [sgl-kernel-npu at 2415c348](https://github.com/sgl-project/sgl-kernel-npu/tree/2415c348f5b1dbbd603acc07a42e19c150e2175b) before initializing its submodules.
 
+The pinned SGLang fork adds 22 commits to [upstream `21ef22b4`](https://github.com/sgl-project/sglang/commit/21ef22b439ad573d7c0ead8cd38dc6b8bfdcb179). The NPU image assigns `1.0.0.dev0+g9b4f4d02` to this untagged snapshot. **Prefill/decode (PD) disaggregation is currently unsupported in this NPU image.**
+
 The SGLang patch includes the paged prefill mask fix and the optional GPT-OSS inference paths. To use the CANN Lightning Indexer, set `SGL_KERNEL_NPU_SKIP_STANDARD_OPP=1` in `--train-env-vars`. This keeps specialized vendors available to training and leaves inference workers on their default search paths.
 
 Keep `QWEN38_MEGA_MOE=0` for Qwen3.8 RL. Weight synchronization cannot export packed MegaMoE experts to rollout engines.
