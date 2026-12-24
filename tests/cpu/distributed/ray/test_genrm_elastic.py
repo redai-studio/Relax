@@ -47,6 +47,34 @@ def admit_extra(pool, rid):
     assert pool.admit(rid) == EXTRA
 
 
+def test_degraded_baseline_reserves_original_ranks():
+    from relax.distributed.ray.genrm import GenRMManager
+
+    manager = object.__new__(GenRMManager.__ray_metadata__.modified_class)
+    manager._log_prefix = "judge"
+    manager._onloaded = True
+    manager.nodes_per_engine = 1
+    manager.all_engines = [Mock(), Mock()]
+    manager._engine_addr_and_ports = {i: {"host": "judge", "port": i + 1} for i in range(2)}
+    pool = manager._elastic = GenRMElasticPool(2, manager._baseline_endpoints())
+    manager._fanout = Mock(side_effect=[[0], []])
+
+    def retire(dead):
+        assert not pool.describe()["engines"]
+        manager.all_engines[dead[0]] = None
+
+    manager._retire_engines = retire
+    manager._init_engines = Mock()  # First recovery leaves rank 0 dead.
+    manager.offload()
+    assert pool.describe()["offloaded_replicas"] == 1 and not pool.describe()["engines"]
+    manager.onload()
+    assert pool.describe()["min_replicas"] == 1
+    assert scale(pool, 2)["status"] == "ACTIVE"
+    manager.all_engines[0] = Mock()
+    manager.onload()
+    assert {row["rank"] for row in pool.describe()["engines"]} == {0, 1, 2}
+
+
 def test_new_replica_absorbs_backlog(pool):
     assert [pool.admit(str(i)) for i in range(3)] == [BASELINE] * 3
     scale(pool, 2)
@@ -506,8 +534,8 @@ async def test_dispose_waits_for_other_managers_and_closes_client():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["active", "blocked", "late", "admission"])
-async def test_scale_wait_with_short_deadline(outcome):
+@pytest.mark.parametrize("outcome", ["active", "blocked", "late", "admission", "shared"])
+async def test_scale_wait_with_short_deadline(outcome, monkeypatch):
     from fastapi import HTTPException
 
     from relax.components.genrm import GenRM, GenRMScaleRequest
@@ -517,8 +545,20 @@ async def test_scale_wait_with_short_deadline(outcome):
     judge.genrm_managers = {"judge": manager}
     manager.request_scale.remote.return_value = {"status": "PENDING", "request_id": "op"}
 
+    if outcome == "shared":
+        clock = Mock(return_value=0.0)
+        monkeypatch.setitem(judge._scale.__globals__, "time", SimpleNamespace(monotonic=clock))
+
+        async def admit(*args):
+            clock.return_value = 0.12
+            return manager.request_scale.remote.return_value
+
+        manager.request_scale.remote.side_effect = admit
+
     async def query(*args):
-        if outcome != "active":
+        if outcome == "shared":
+            clock.return_value = 0.24
+        elif outcome != "active":
             try:
                 await asyncio.Event().wait()
             except asyncio.CancelledError:

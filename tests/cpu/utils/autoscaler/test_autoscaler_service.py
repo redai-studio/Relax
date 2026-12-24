@@ -910,6 +910,15 @@ def test_genrm_latency_only_counts_new_observations_from_the_same_engine():
 @pytest.mark.parametrize("n,queue,minimum,target", [(2, 100, 1, 3), (2, 0, 1, None), (3, 0, 1, 2), (3, 0, 3, None)])
 async def test_genrm_floor_and_scale_targets(n, queue, minimum, target):
     svc = _genrm_service(n, minimum=minimum)
+    if n == 2:
+        # A partially rebuilt baseline must still produce a complete observation and scale back to three.
+        from relax.distributed.ray.genrm_elastic import GenRMElasticPool
+
+        pool = GenRMElasticPool(3, {i: ("host", i + 1) for i in range(3)})
+        pool.publish_baseline({0: ("host", 1), 2: ("host", 3)})
+        capacity = pool.describe()
+        capacity["engine_groups"] = [{"engines": capacity.pop("engines")}]
+        svc._http_session._get_payload["models"]["judge"] = capacity
     svc.config.scale_in_policy.condition_duration_secs = svc.config.scale_out_policy.condition_duration_secs = 0
     svc.decision_engine = ScalingDecisionEngine(svc.config)
     svc.metrics_collector = Mock(collect_all=AsyncMock(return_value={}))

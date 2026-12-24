@@ -47,7 +47,7 @@ GenRM 接收评分请求，并提供引擎发现和扩缩容接口。
 
 可以在 colocate、Full-async 和 Hybrid-async 任务上启用 `--genrm-elastic`。初始副本按训练配置放置，新增副本从相同的冻结 checkpoint 加载权重，每个副本占用独立的 Ray Placement Group。配置 QS 额外 Worker Group 时，`RELAX_ELASTIC_NODE_GROUP` 指定新增副本的资源组。在固定 Ray 节点上使用空闲 GPU 时可加 `--no-enable-affinity`。
 
-`POST /genrm/scale_out` 和 `POST /genrm/scale_in` 的 `num_replicas` 是该模型的目标总副本数，包含初始副本。多实例任务可用 `model_name` 选择实例。传入 `wait: false` 后，可用返回的 `request_id` 到对应方向的状态端点查询。重复操作复用在途请求，其它在途扩缩请求返回 HTTP 409。扩容时已有副本不少于目标，或缩容时已有副本不多于目标，会返回 `NOOP`。若仍有副本在排空，按目标副本数强制缩容会中断这些副本的在途请求并等待资源释放，即使可用副本数已经达到目标。缩容先停止向新增副本分配请求，待在途评分结束并确认引擎退出后归还 GPU。初始副本提供容量下限。
+`POST /genrm/scale_out` 和 `POST /genrm/scale_in` 的 `num_replicas` 是该模型的目标总副本数，包含初始副本。多实例任务可用 `model_name` 选择实例。传入 `wait: false` 后，可用返回的 `request_id` 到对应方向的状态端点查询。重复操作复用在途请求，其它在途扩缩请求返回 HTTP 409。扩容时已有副本不少于目标，或缩容时已有副本不多于目标，会返回 `NOOP`。若仍有副本在排空，按目标副本数强制缩容会中断这些副本的在途请求并等待资源释放，即使可用副本数已经达到目标。缩容先停止向新增副本分配请求，待在途评分结束并确认引擎退出后归还 GPU。引擎发现接口的 `min_replicas` 记录存活的初始副本数。临时卸载的副本仍计入容量，重建失败的副本在恢复前不计入。
 
 `GET /genrm/scale_out` 和 `GET /genrm/scale_in` 可用 `model_name`、`status` 筛选请求。用 `POST /genrm/scale_out/{request_id}/cancel` 取消单个扩容，或用 `POST /genrm/scale_out_cancel` 按 `model_name`、`status_filter` 批量取消。批量取消支持 `dry_run: true`。候选副本仍在清理时显示 `REMOVING`，确认资源归还后显示 `CANCELLED`。
 
@@ -68,7 +68,7 @@ genrm_autoscalers:
     max_engines: 2
 ```
 
-自动缩容的下限取 `min_engines` 和初始副本数中的较大值。即使初始副本数高于 `min_engines`，自动扩容仍会根据负载触发，最多扩至 `max_engines`。
+自动缩容的下限取 `min_engines` 和存活的初始副本数中的较大值。初始副本降级后，负载仍可触发自动扩容，最多扩至 `max_engines`。
 
 此配置的状态、触发条件和历史可通过 `/autoscaler-genrm-reward` 查询，也可使用 `python -m relax.utils.autoscaler.monitor --url http://localhost:8000/autoscaler-genrm-reward` 查看。
 

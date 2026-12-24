@@ -323,15 +323,19 @@ class GenRMManager(_GenRMEnginePool):
     def get_genrm_engines_and_lock(self):
         return self.engines, self.genrm_engine_lock, self.num_new_engines
 
+    def _publish_baseline(self, *, offloaded: bool) -> None:
+        if self._elastic is not None:
+            self._elastic.publish_baseline(self._baseline_endpoints(), offloaded=offloaded)
+
     def onload(self, tags: list[str] | None = None) -> None:
         super().onload(tags)
-        if self._elastic is not None:
-            self._elastic.publish_baseline(self._baseline_endpoints())
+        self._publish_baseline(offloaded=False)
 
     def offload(self) -> None:
-        if self._elastic is not None:
-            self._elastic.publish_baseline({}, offloaded=True)
+        # Stop routing first, then exclude any engines retired during release.
+        self._publish_baseline(offloaded=True)
         super().offload()
+        self._publish_baseline(offloaded=True)
 
     @ray.method(concurrency_group="genrm_routing")
     def admit_genrm_request(

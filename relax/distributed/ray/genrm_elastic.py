@@ -124,7 +124,6 @@ class GenRMElasticPool:
     ) -> None:
         self._condition = Condition()
         self._cleanup_lock = Lock()
-        self._baseline_count = baseline_count
         self._baseline = baseline
         self._offloaded_baseline = False
         self._extra: dict[int, ElasticReplica] = {}
@@ -133,6 +132,7 @@ class GenRMElasticPool:
         self._inflight: Counter[int] = Counter()
         self._interrupted: set[str] = set()
         self._cursor = 0
+        # Rebuilt baselines reclaim their original ranks even after a degraded onload.
         self._next_rank = baseline_count
         self._recovery_limit = baseline_count
         self._operations: dict[str, ScaleOperation] = {}
@@ -140,13 +140,18 @@ class GenRMElasticPool:
         self._closed = False
         self._keep_partial = keep_partial
 
+    @property
+    def _baseline_count(self) -> int:
+        return len(self._baseline)
+
     def publish_baseline(self, endpoints: dict[int, tuple[str, int]], *, offloaded: bool = False) -> None:
         with self._condition:
             self._baseline = endpoints
             self._offloaded_baseline = offloaded
 
     def _published(self) -> dict[int, tuple[str, int]]:
-        return self._baseline | {rank: replica.endpoint for rank, replica in self._extra.items()}
+        baseline = {} if self._offloaded_baseline else self._baseline
+        return baseline | {rank: replica.endpoint for rank, replica in self._extra.items()}
 
     def admit(self, request_id: str, *, with_rank: bool = False) -> tuple[str, int] | tuple[str, int, int] | None:
         with self._condition:

@@ -47,7 +47,7 @@ A single GenRM deployment can host several independent judge models at once (con
 
 Enable `--genrm-elastic` in colocate, full-async, or hybrid-async training. The training layout places the initial replicas. Each additional replica loads the same frozen checkpoint in a dedicated Ray placement group. Set `RELAX_ELASTIC_NODE_GROUP` to select the extra QS worker group. For spare GPUs on fixed Ray nodes, use `--no-enable-affinity`.
 
-`num_replicas` on `POST /genrm/scale_out` and `POST /genrm/scale_in` is the target total for the model, including the initial replicas. Use `model_name` to select an instance. Pass `wait: false` to get a request ID and poll the corresponding status endpoint. Duplicate requests reuse the in-flight operation. Scale-out returns `NOOP` at or above the target, and scale-in returns `NOOP` at or below it. Forced scale-in by replica count also interrupts work on any replicas already draining and waits for their resources to be released, even if the live count is already at the target. A conflicting operation returns HTTP 409. Scale-in stops routing new requests to the selected extra replicas, drains their in-flight work, and releases their GPU resources after confirming engine exit. The initial replicas set the capacity floor.
+`num_replicas` on `POST /genrm/scale_out` and `POST /genrm/scale_in` is the target total for the model, including the initial replicas. Use `model_name` to select an instance. Pass `wait: false` to get a request ID and poll the corresponding status endpoint. Duplicate requests reuse the in-flight operation. Scale-out returns `NOOP` at or above the target, and scale-in returns `NOOP` at or below it. Forced scale-in by replica count also interrupts work on any replicas already draining and waits for their resources to be released, even if the live count is already at the target. A conflicting operation returns HTTP 409. Scale-in stops routing new requests to the selected extra replicas, drains their in-flight work, and releases their GPU resources after confirming engine exit. Engine discovery reports the surviving initial replicas as `min_replicas`. Temporarily offloaded replicas still count toward capacity. Failed replicas count again once they recover.
 
 Use `GET /genrm/scale_out` or `GET /genrm/scale_in` to list requests with optional `model_name` and `status` filters. Cancel one scale-out request through `POST /genrm/scale_out/{request_id}/cancel` or cancel a batch through `POST /genrm/scale_out_cancel` with optional `model_name` and `status_filter`. Use `dry_run: true` to preview a batch cancellation. A request is `REMOVING` during cleanup and `CANCELLED` once its resources have been released.
 
@@ -68,7 +68,7 @@ genrm_autoscalers:
     max_engines: 2
 ```
 
-The autoscaler keeps at least the larger of `min_engines` and the initial replica count. If the initial count exceeds `min_engines`, load can still trigger scale-out up to `max_engines`.
+The autoscaler uses the larger of `min_engines` and the surviving initial replica count as the scale-in floor. If an initial replica fails, load can still trigger scale-out up to `max_engines`.
 
 The example publishes status, conditions, and scale history at `/autoscaler-genrm-reward`. Open the terminal monitor with `python -m relax.utils.autoscaler.monitor --url http://localhost:8000/autoscaler-genrm-reward`.
 
