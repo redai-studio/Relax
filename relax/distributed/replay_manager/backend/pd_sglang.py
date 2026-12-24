@@ -157,7 +157,7 @@ class PDPublication:
             raise errors[0]
 
     def advance(self, processor, req, target, capturer, manager, *, final, engine_publisher, prefill_slots=None):
-        from .sglang import _snapshot_layer
+        from .sglang import _first_live_row, _snapshot_layer
 
         prompt = self.prompt
         if prefill_slots is not None:
@@ -202,7 +202,7 @@ class PDPublication:
             flush = getattr(capturer, "_flush_pending_scatter", None)
             if flush is not None:
                 flush()
-            first = publication.rows
+            first = _first_live_row(req, start, publication.rows, end)
             kv = getattr(req, "kv", req)
             if self._cpu_slots is not None and self._cpu_slot_stop >= start + end:
                 slots = self._cpu_slots[start + first - self.start : start + end - self.start]
@@ -218,15 +218,15 @@ class PDPublication:
             while publication.rows < end:
                 offset = publication.rows
                 tail = min(offset + publication.chunk_rows, end)
-                chunk_slots = slots[offset - first : tail - first]
+                chunk_slots = slots[max(0, offset - first) : max(0, tail - first)]
                 # Encoded captures are indexed by absolute sequence position, including the P prefix.
-                absolute_stop = start + tail
+                chunk = range(start + offset, start + tail)
                 publication.append(
-                    tail - offset,
-                    (lambda layer: capturer.snapshot_layer(chunk_slots, layer, absolute_stop))
+                    len(chunk),
+                    (lambda layer: capturer.snapshot_layer(chunk_slots, layer, chunk.stop))
                     if codec is not None
-                    else (lambda layer: _snapshot_layer(cache, chunk_slots, layer)),
-                    encoded_width=capturer.encoded_width(absolute_stop) if codec is not None else None,
+                    else (lambda layer: _snapshot_layer(cache, chunk_slots, layer, req, chunk)),
+                    encoded_width=capturer.encoded_width(chunk.stop) if codec is not None else None,
                 )
         if not final:
             return None
