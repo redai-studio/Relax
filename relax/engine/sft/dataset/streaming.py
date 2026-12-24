@@ -300,6 +300,9 @@ def _apply_conversation_key_map(messages: list[Any], key_map: dict[str, str]) ->
                 new_v = key_map.get(v, v)
             else:
                 new_v = v
+            # Arrow can fill either the alias or the native field with null.
+            if new_v is None and new_k in ("learn", "loss", "step_loss_mask") and new_k in new:
+                continue
             new[new_k] = new_v
         out.append(new)
     return out

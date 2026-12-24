@@ -1955,6 +1955,31 @@ def test_qwen4_mapped_null_supervision_preserves_explicit_flags(tmp_path, monkey
     assert [message.learn for message in sample.messages] == [False, True, False, False, True]
 
 
+@pytest.mark.parametrize(("field", "excluded"), [("learn", False), ("loss", False), ("step_loss_mask", 0)])
+def test_streaming_parquet_preserves_native_and_aliased_supervision(tmp_path, monkeypatch, field, excluded):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    monkeypatch.setattr(streaming_module, "qwen4_chat_encoder", lambda tokenizer: _FakeTokenizer)
+    path = tmp_path / "mixed.parquet"
+    messages = [
+        {"role": "user", "content": "Q"},
+        {"role": "assistant", "content": "A", field: excluded},
+        {"role": "assistant", "content": "B", "supervise": excluded},
+        {"role": "assistant", "content": "C"},
+    ]
+    pq.write_table(pa.Table.from_pylist([{"messages": messages}]), path)
+    dataset = SFTStreamingDataset(
+        str(path),
+        tokenizer=_FakeTokenizer(),
+        prompt_key="messages",
+        conversation_key_map={"supervise": field},
+        prefetch_max_cached=0,
+    )
+    sample = dataset.get_canonical_sample(0)
+    assert [message.learn for message in sample.messages] == [False, False, False, True]
+
+
 @pytest.mark.parametrize(
     ("strategy", "mask"),
     [
