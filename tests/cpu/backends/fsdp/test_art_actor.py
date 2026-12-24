@@ -3,6 +3,7 @@
 
 import json
 import multiprocessing as mp
+import pickle
 from copy import deepcopy
 from dataclasses import replace
 from datetime import timedelta
@@ -439,14 +440,21 @@ def test_art_resume_rejects_bad_data_cursor_before_loading_training_state(monkey
     assert source.sample_index == 99
 
 
-@pytest.mark.parametrize("failure", ["missing", "incomplete", "corrupt"])
-def test_strict_rng_load_cannot_silently_continue(tmp_path, failure):
+@pytest.mark.parametrize(
+    ("failure", "expected_exception", "expected_match"),
+    [
+        ("missing", FileNotFoundError, "Required RNG state is missing"),
+        ("incomplete", ValueError, "Required RNG state is incomplete"),
+        ("corrupt", pickle.UnpicklingError, None),
+    ],
+)
+def test_strict_rng_load_cannot_silently_continue(tmp_path, failure, expected_exception, expected_match):
     path = tmp_path / "rng_rank0.pt"
     if failure == "incomplete":
         torch.save({"torch": torch.get_rng_state()}, path)
     elif failure == "corrupt":
         path.write_bytes(b"not a torch checkpoint")
-    with pytest.raises(Exception):
+    with pytest.raises(expected_exception, match=expected_match):
         ckpt._load_rng(str(tmp_path), strict=True)
 
 
