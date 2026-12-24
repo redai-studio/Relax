@@ -48,8 +48,6 @@ Pass GenRM engine overrides as comma-separated `KEY=VALUE` pairs through the job
 export RELAX_GENRM_EXTRA_ENV_VARS='SGLANG_NPU_DSV41_FASTPATH=1,SGLANG_NPU_DECODE_FASTPATH=1'
 ```
 
-`GENRM_ADMISSION_CONFIG` is a JSON string for the Serve replica. Only enable it for the text `/generate` path with matching attention DP lanes. For eight routable lanes, an example is `{"lanes":8,"limit":256,"refill":183}`. The limits apply per endpoint and replica. The scheduler estimates prefix reuse from 128-token page fingerprints and clears idle history on offload. An empty value keeps the existing routing.
-
 `GENRM_HTTP_MAX_KEEPALIVE_CONNECTIONS` limits idle HTTP connections independently of active requests. `GENRM_OFFLOAD_RELEASE_TIMEOUT_S` sets the memory release deadline. Defaults are 2048 idle sockets and 120 seconds.
 
 Set `RELAX_PARQUET_LAZY_READ=1` to index streaming Parquet input by metadata and load row groups on demand. This option defaults to off.

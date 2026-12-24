@@ -12,7 +12,6 @@ fall back to the sole "__default__" instance (the legacy single-model config).
 """
 
 import asyncio
-import json
 import time
 from argparse import Namespace
 from itertools import cycle
@@ -26,7 +25,6 @@ from ray import serve
 from ray.serve.schema import LoggingConfig
 
 from relax.components.base import Base
-from relax.components.genrm_admission import Admission
 from relax.components.rollout_judge_backend import JudgeGenerationError, RolloutJudgeBackend
 from relax.distributed.ray.placement_group import create_genrm_managers
 from relax.utils.chat_template import encode_generation_ids
@@ -187,19 +185,7 @@ class GenRM(Base):
         self.healthy = healthy
         self.role = role
 
-        self._admission_config: dict | None = None
-        self._admission_queues: dict[tuple[str, str, int], Admission] = {}
-        if raw_config := Envs.GENRM_ADMISSION_CONFIG:
-            config_args = json.loads(raw_config)
-            if not isinstance(config_args, dict) or not {"lanes", "limit", "refill"} <= config_args.keys():
-                raise ValueError("Invalid GENRM_ADMISSION_CONFIG")
-            # Validate the limits before allocating any remote engines.
-            Admission(**config_args)
-            self._admission_config = config_args
-            self._logger.info("GenRM admission enabled with %d lanes per engine", config_args["lanes"])
-
-        # Keep admission independent from idle socket retention. Large idle
-        # pools can stall the Serve loop during HTTP/1.1 connection assignment.
+        # Large idle pools can stall the Serve loop during HTTP/1.1 connection assignment.
         max_idle = Envs.GENRM_HTTP_MAX_KEEPALIVE_CONNECTIONS
         if not 0 <= max_idle <= _GENRM_HTTP_MAX_CONNECTIONS:
             raise ValueError(f"GENRM_HTTP_MAX_KEEPALIVE_CONNECTIONS must be in [0, {_GENRM_HTTP_MAX_CONNECTIONS}]")
@@ -358,21 +344,6 @@ class GenRM(Base):
         # Keep synchronous template rendering and tokenization off the replica's event loop.
         return await asyncio.to_thread(encode_generation_ids, self.tokenizers[key], messages, **chat_template_kwargs)
 
-    async def _post_generation(self, key: str, host: str, port: int, payload: dict) -> httpx.Response:
-        url = f"http://{host}:{port}/generate"
-        if not self._admission_config:
-            return await self._http_client.post(url, json=payload)
-
-        # A retry may select a different endpoint. Never carry a previous
-        # endpoint's lane or outstanding slot across attempts.
-        target = (key, host, port)
-        queue = self._admission_queues.get(target)
-        if queue is None:
-            queue = Admission(**self._admission_config)
-            self._admission_queues[target] = queue
-        async with queue.admit(payload["input_ids"]) as lane:
-            return await self._http_client.post(url, json={**payload, "routed_dp_rank": lane})
-
     async def _call_engine(
         self, route_key: Optional[str], messages: list[dict], sampling_params: Optional[dict] = None
     ) -> str:
@@ -418,10 +389,7 @@ class GenRM(Base):
         retry_attempts = Envs.GENRM_ENGINE_RETRY_ATTEMPTS
         for _attempt in range(1, retry_attempts + 1):
             try:
-                if path == "/generate":
-                    resp = await self._post_generation(key, host, port, payload)
-                else:
-                    resp = await self._http_client.post(f"http://{host}:{port}{path}", json=payload)
+                resp = await self._http_client.post(f"http://{host}:{port}{path}", json=payload)
                 resp.raise_for_status()
                 break
             except asyncio.CancelledError:
@@ -508,8 +476,6 @@ class GenRM(Base):
         """Offload genRM model weights from GPU, for every instance."""
         self._logger.info("GenRM offload requested")
         ray.get([m.offload.remote() for m in self.genrm_managers.values()])
-        # Releasing KV storage invalidates the prefix-placement estimates.
-        self._admission_queues = {k: q for k, q in self._admission_queues.items() if not q.idle}
 
 
 # ── Compatibility wrapper for old imports ─────────────────────────────────
