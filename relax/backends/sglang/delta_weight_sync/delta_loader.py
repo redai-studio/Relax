@@ -485,7 +485,7 @@ def install_reply_forwarder(manager_type: type | None = None) -> None:
                 model.__dict__.pop("_relax_delta_reply", None)
 
     wrapped._relax_delta_reply_forwarder = True
-    setattr(manager_type, "update_weights_from_tensor", wrapped)
+    manager_type.update_weights_from_tensor = wrapped
     _install_native_catalog_observer(manager_type)
 
 
@@ -564,7 +564,7 @@ def _install_native_catalog_observer(manager_type: type) -> None:
             return type(result)(success=False, message=combined_err)
 
         wrapped_dist._relax_delta_catalog_observer = True
-        setattr(manager_type, "update_weights_from_distributed", wrapped_dist)
+        manager_type.update_weights_from_distributed = wrapped_dist
 
     orig_ver = getattr(manager_type, "record_weight_version_after_update", None)
     if orig_ver is not None and not getattr(orig_ver, "_relax_delta_version_observer", False):
@@ -581,4 +581,4 @@ def _install_native_catalog_observer(manager_type: type) -> None:
             return result
 
         wrapped_ver._relax_delta_version_observer = True
-        setattr(manager_type, "record_weight_version_after_update", wrapped_ver)
+        manager_type.record_weight_version_after_update = wrapped_ver
