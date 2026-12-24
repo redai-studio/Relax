@@ -10,7 +10,7 @@ import pytest
 
 from relax.utils.autoscaler.autoscaler_service import AutoscalerService, AutoscalerState
 from relax.utils.autoscaler.config import AutoscalerConfig
-from relax.utils.autoscaler.metrics_collector import AggregatedMetrics
+from relax.utils.autoscaler.metrics_collector import AggregatedMetrics, MetricsCollector
 from relax.utils.autoscaler.scaling_decision import ScalingAction, ScalingDecision, ScalingDecisionEngine
 
 
@@ -54,6 +54,7 @@ def _service(session=None) -> "_ServiceCls":
     svc.config = AutoscalerConfig(rollout_service_url="http://rollout")
     svc._http_session = session
     svc._state = AutoscalerState()
+    svc.metrics_collector = MetricsCollector(svc.config)
     return svc
 
 
@@ -830,15 +831,17 @@ def test_update_config_validate_backstop_rejects_invariant_violation():
 def test_update_config_failed_validation_preserves_live_config_and_subsequent_patches():
     """A rejected PATCH must be atomic: live config, decision_engine, and
     metrics_collector stay unchanged and later valid PATCHes still succeed."""
-    from relax.utils.autoscaler.autoscaler_service import ConfigUpdateRequest
-    from relax.utils.autoscaler.metrics_collector import MetricsCollector
+    from relax.utils.autoscaler.autoscaler_service import ConfigUpdateRequest, ScaleOutPolicyUpdate
 
     svc = _service()
     svc.decision_engine = ScalingDecisionEngine(svc.config)
-    svc.metrics_collector = MetricsCollector(svc.config)
     before = svc.config.to_dict()
 
-    bad_req = ConfigUpdateRequest(scale_out_cooldown_secs=12.0, metrics_interval_secs=100.0)
+    bad_req = ConfigUpdateRequest(
+        scale_out_cooldown_secs=12.0,
+        metrics_interval_secs=100.0,
+        scale_out_policy=ScaleOutPolicyUpdate(token_usage_threshold=0.25),
+    )
     with pytest.raises(ValueError, match="evaluation_interval_secs"):
         asyncio.run(svc.update_config(bad_req))
 
