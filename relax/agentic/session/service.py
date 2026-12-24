@@ -1534,7 +1534,7 @@ class ResidentGroup:
     rollout_mode: str
     group_id: str
     result_cells: dict[str, _SessionResultCell]
-    sessions: list["_SessionRecord"]
+    sessions: list[_SessionRecord]
     resource_released_session_ids: set[str] = field(default_factory=set)
     requires_resource_release: bool = False
     resource_cleanup_tasks: set[asyncio.Task[None]] = field(default_factory=set)
@@ -1707,7 +1707,7 @@ class AgenticSessionShard:
         self._state_changed = asyncio.Event()
         self._sglang_request_limiter = admission_coordinator
         self._admission_client = RayAdmissionClient(admission_coordinator) if args.agentic_program_admission else None
-        self._permit_cleanup_tasks: set["asyncio.Task[None]"] = set()
+        self._permit_cleanup_tasks: set[asyncio.Task[None]] = set()
         self._trajectory_recorder = ShardTrajectoryRecorder(args)
         self._generation_backend = SGLangBackendAdapter(args)
         self._agent_launcher = ManagedAgentLauncher(
@@ -2138,7 +2138,7 @@ class AgenticSessionShard:
             group.closing = True
         self._notify_state_change(group)
 
-    async def _activate_eager_session(self, session: "_SessionRecord") -> None:
+    async def _activate_eager_session(self, session: _SessionRecord) -> None:
         """Only a leased member with a real first IR can start active time."""
         group = session.group
         async with self._eager_gate_lock, session.lock:
@@ -3147,7 +3147,7 @@ class AgenticSessionShard:
                 "sglang-permit-release-after-cancel",
             )
 
-    def _discard_successful_permit_cleanup(self, task: "asyncio.Task[None]") -> None:
+    def _discard_successful_permit_cleanup(self, task: asyncio.Task[None]) -> None:
         """Release successful compensation refs; retain failures."""
 
         if not task.cancelled() and task.exception() is None:
@@ -3828,7 +3828,7 @@ class AgenticSessionShard:
     async def _watch_agent_process(
         self,
         session: _SessionRecord,
-        process_wait: "asyncio.Task[BaseException | None]",
+        process_wait: asyncio.Task[BaseException | None],
     ) -> None:
         """Watch one process and finalize its Session result."""
 
