@@ -84,13 +84,13 @@ def _verify_diffusion_patch_contract(pipeline_config=None) -> None:
         return
 
     try:
-        import sglang.multimodal_gen.configs.pipeline_configs.qwen_image as qwen_image
-        import sglang.multimodal_gen.configs.post_training.rl_rollout as rl_rollout
         import sglang.multimodal_gen.configs.sample.sampling_params as sp_mod
         import sglang.multimodal_gen.runtime.entrypoints.utils as utils_mod
         import sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_match_euler_discrete as scheduler_mod
         import sglang.multimodal_gen.runtime.pipelines_core.stages.denoising as denoising_mod
         import sglang.multimodal_gen.runtime.pipelines_core.stages.latent_preparation as latent_mod
+        from sglang.multimodal_gen.configs.pipeline_configs import qwen_image
+        from sglang.multimodal_gen.configs.post_training import rl_rollout
 
         try:
             from sglang.multimodal_gen.runtime.post_training.flow_rollout_controller import FlowRolloutController
