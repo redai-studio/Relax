@@ -92,6 +92,16 @@ Use a distinct image tag for Turbo:
 docker build -f docker/Dockerfile.npu_turbo -t relax-turbo:cann92 .
 ```
 
+On an x86-64 host, select a Buildx builder that can run ARM64 binaries through QEMU. This example uses the Ascend 910C settings from the NPU unit tests and loads the image into local Docker. Reuse the same builder to keep compiled layers cached.
+
+```bash
+docker buildx build --platform linux/arm64 --load \
+  -f docker/Dockerfile.npu_turbo --target relax \
+  --build-arg SOC_VERSION=ascend910_9392 \
+  --build-arg SOC_VERSION_FOR_SGL_BUILD=Ascend910_9392 \
+  -t relax-turbo:cann92-arm64 .
+```
+
 If selecting this Dockerfile through Makefile, also specify a distinct `ASCEND_DEV_IMAGE` on the command line to avoid reusing the default NPU image tag.
 
 DCP and legacy resumes with `--load` require `lr_scheduler.pt`; older checkpoints without it fail explicitly. For fresh training, use a compatible HF model with `--hf-checkpoint`, not a DCP directory.

@@ -92,6 +92,16 @@ Turbo 使用独立的镜像标签：
 docker build -f docker/Dockerfile.npu_turbo -t relax-turbo:cann92 .
 ```
 
+在 x86-64 主机上，选择能通过 QEMU 执行 ARM64 程序的 Buildx 构建器。下面的命令使用 NPU 单测的昇腾 910C 参数，将镜像加载到本机 Docker。后续构建可使用同一个构建器复用编译缓存。
+
+```bash
+docker buildx build --platform linux/arm64 --load \
+  -f docker/Dockerfile.npu_turbo --target relax \
+  --build-arg SOC_VERSION=ascend910_9392 \
+  --build-arg SOC_VERSION_FOR_SGL_BUILD=Ascend910_9392 \
+  -t relax-turbo:cann92-arm64 .
+```
+
 若通过 Makefile 选择此 Dockerfile，也需在命令行指定独立的 `ASCEND_DEV_IMAGE`，避免复用默认 NPU 镜像标签。
 
 通过 `--load` 恢复 DCP 或 legacy checkpoint 均需 `lr_scheduler.pt`，缺少该文件的旧 checkpoint 会报错。新训练使用兼容的 HF 模型目录作为 `--hf-checkpoint`，不能直接使用 DCP 目录。

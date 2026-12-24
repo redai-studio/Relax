@@ -175,15 +175,20 @@ RUN git config --global --add url.https://gitcode.com/cann/.insteadOf git@atomgi
     ln -s deep_ep/deep_ep_cpp*.so . && \
     cd /root && rm -rf /root/sgl-kernel-npu
 
+# Under QEMU, the system CMake 3.22 can return an empty glob for FLA's
+# generated kernel scripts. Use the newer CMake only while building FLA.
 ARG FLA_NPU_COMMIT=56a21dc
 RUN apt-get update && apt-get install -y --no-install-recommends gawk && \
     git clone https://github.com/flashserve/flash-linear-attention-npu.git /root/flash-linear-attention-npu && \
     cd /root/flash-linear-attention-npu && git checkout ${FLA_NPU_COMMIT} && \
     source /usr/local/Ascend/cann/set_env.sh && \
     python -m pip install -r requirements.txt && \
+    python -m pip install --no-cache-dir --target=/tmp/fla-cmake cmake==4.5.1 && \
+    export PATH="/tmp/fla-cmake/cmake/data/bin:$PATH" && \
     python scripts/check_npu_env.py --build-only && \
     FLA_NPU_SOC=ascend910_93 python scripts/build_wheel.py && \
-    python -m pip install --force-reinstall --no-cache-dir --no-deps dist/flash_linear_attention_npu*.whl
+    python -m pip install --force-reinstall --no-cache-dir --no-deps dist/flash_linear_attention_npu*.whl && \
+    rm -rf /tmp/fla-cmake
 
 COPY docker/npu_patch/fsdp_turbo/fused_ops/hyper-multicore.patch /root/Relax/docker/npu_patch/fsdp_turbo/fused_ops/
 
