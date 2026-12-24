@@ -26,6 +26,8 @@ __all__ = [
     "upcast_trainable_params",
     "offload_module_to_cpu",
     "onload_module_to_device",
+    "offload_optimizer_to_cpu",
+    "onload_optimizer_to_device",
     "write_trajectory_sidecar",
     "hydrate_trajectory_sidecar",
 ]
@@ -209,6 +211,58 @@ def _storage_carrier(t: torch.Tensor) -> torch.Tensor:
     return t._local_tensor if isinstance(t, DTensor) else t
 
 
+def _wrap_like_dtensor(template: torch.Tensor, local: torch.Tensor) -> torch.Tensor:
+    """Wrap ``local`` with ``template``'s DTensor spec without moving devices.
+
+    ``DTensor.from_local`` moves ``local`` onto ``device_mesh.device_type``
+    (pulling a CPU buffer right back to CUDA). Constructing ``DTensor`` with
+    the original ``_spec`` keeps ``local`` on CPU so VRAM is genuinely freed
+    while preserving sharding metadata for ``get_state_dict`` / ``dcp.save``.
+    """
+    try:
+        from torch.distributed.tensor import DTensor
+    except ImportError:  # pragma: no cover - torch built without DTensor
+        return local
+    if isinstance(template, DTensor):
+        return DTensor(local, template._spec, requires_grad=False)
+    return local
+
+
+@torch.no_grad()
+def _stage_offload_storage(t: torch.Tensor, seen_storages: set[int]) -> Optional[torch.UntypedStorage]:
+    """Queue an async D2H copy of ``t``'s storage; return the storage to free.
+
+    Returns ``None`` when ``t`` is already on CPU, already offloaded, or shares
+    an underlying storage already staged in this pass. The caller must call
+    ``torch.cuda.synchronize()`` before calling ``storage.resize_(0)`` on the
+    returned storages so every queued D2H copy completes before its source
+    memory is reclaimed.
+    """
+    local = _storage_carrier(t)
+    if local.device.type == "cpu":
+        return None
+    storage = local.untyped_storage()
+    nbytes = storage.size()
+    if nbytes == 0:  # already offloaded
+        return None
+    ptr = storage.data_ptr()
+    if ptr in seen_storages:
+        return None
+    seen_storages.add(ptr)
+    cpu_data = getattr(local, "_relax_cpu_data", None)
+    if (
+        cpu_data is None
+        or cpu_data.shape != local.shape
+        or cpu_data.dtype != local.dtype
+        or cpu_data.stride() != local.stride()
+    ):
+        cpu_data = torch.empty_like(local, device=torch.device("cpu"), pin_memory=_PIN_MEMORY)
+        local._relax_cpu_data = cpu_data
+    cpu_data.copy_(local, non_blocking=True)
+    local._relax_offload_bytes = nbytes
+    return storage
+
+
 @torch.no_grad()
 def _offload_storage(t: torch.Tensor) -> None:
     """Free ``t``'s device storage, keeping a pinned CPU copy of the bytes.
@@ -233,20 +287,10 @@ def _offload_storage(t: torch.Tensor) -> None:
     cost plus the transient 2x host peak a reallocation would cause. Mirrors
     :class:`relax.backends.megatron.weight_update.train_offload._SelectiveOffloadStrategy`.
     """
-    local = _storage_carrier(t)
-    if local.device.type == "cpu":
-        return
-    storage = local.untyped_storage()
-    if storage.size() == 0:  # already offloaded
-        return
-    cpu_data = getattr(local, "_relax_cpu_data", None)
-    if cpu_data is None or cpu_data.shape != local.shape or cpu_data.dtype != local.dtype:
-        cpu_data = torch.empty_like(local, device=torch.device("cpu"), pin_memory=_PIN_MEMORY)
-        local._relax_cpu_data = cpu_data
-    # Synchronous D2H: the copy must land before resize_(0) frees the source.
-    cpu_data.copy_(local, non_blocking=False)
-    local._relax_offload_bytes = storage.size()
-    storage.resize_(0)
+    storage = _stage_offload_storage(t, set())
+    if storage is not None:
+        torch.cuda.synchronize()
+        storage.resize_(0)
 
 
 @torch.no_grad()
@@ -271,12 +315,27 @@ def offload_module_to_cpu(module: torch.nn.Module) -> None:
     Pairs with :func:`onload_module_to_device`. Between the two the module is
     unusable — every parameter has zero-sized storage — which is exactly the
     contract the colocate owner state machine wants.
+
+    Uses a two-phase batch (queue all async D2H copies into pinned host
+    buffers, synchronize once, then release every storage) so PCIe DMA
+    transfers pipeline instead of synchronizing per parameter.
     """
+    seen_storages: set[int] = set()
+    pending: list[torch.UntypedStorage] = []
     for p in module.parameters(recurse=True):
-        _offload_storage(p)
+        storage = _stage_offload_storage(p, seen_storages)
+        if storage is not None:
+            pending.append(storage)
     for b in module.buffers(recurse=True):
-        _offload_storage(b)
-    torch.cuda.empty_cache()
+        storage = _stage_offload_storage(b, seen_storages)
+        if storage is not None:
+            pending.append(storage)
+    if pending:
+        torch.cuda.synchronize()
+        for storage in pending:
+            storage.resize_(0)
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
 
 @torch.no_grad()
@@ -291,7 +350,91 @@ def onload_module_to_device(module: torch.nn.Module, device: torch.device) -> No
         _onload_storage(p)
     for b in module.buffers(recurse=True):
         _onload_storage(b)
-    torch.cuda.synchronize()
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+
+
+@torch.no_grad()
+def offload_optimizer_to_cpu(optimizer: torch.optim.Optimizer) -> None:
+    """Offload optimizer state tensors to reusable pinned CPU buffers.
+
+    Unlike :func:`offload_module_to_cpu`, this leaves each ``optimizer.state``
+    entry pointing at a live CPU tensor (or CPU-backed DTensor) instead of a
+    zero-sized GPU storage. ``_sync_save_and_release`` saves DCP checkpoints
+    while the optimizer is offloaded to CPU, so ``get_state_dict`` /
+    ``dcp.save`` must still read valid host tensors directly.
+
+    Reusing pinned host buffers across sleep/wake cycles avoids per-step
+    pageable host allocations and enables pipelined async D2H/H2D DMA.
+    """
+    cache: Optional[dict[torch.Tensor, dict[object, torch.Tensor]]] = getattr(
+        optimizer, "_relax_pinned_state_cache", None
+    )
+    if cache is None:
+        cache = {}
+        optimizer._relax_pinned_state_cache = cache
+
+    pending: list[tuple[dict, object, torch.Tensor, torch.Tensor]] = []
+    for param, state in optimizer.state.items():
+        param_cache = cache.get(param)
+        for key, val in state.items():
+            if not isinstance(val, torch.Tensor):
+                continue
+            local = _storage_carrier(val)
+            if local.device.type == "cpu":
+                continue
+            if param_cache is None:
+                param_cache = {}
+                cache[param] = param_cache
+            cpu_buf = param_cache.get(key)
+            if (
+                cpu_buf is None
+                or cpu_buf.shape != local.shape
+                or cpu_buf.dtype != local.dtype
+                or cpu_buf.stride() != local.stride()
+            ):
+                cpu_buf = torch.empty_like(local, device=torch.device("cpu"), pin_memory=_PIN_MEMORY)
+                param_cache[key] = cpu_buf
+            cpu_buf.copy_(local, non_blocking=True)
+            pending.append((state, key, val, cpu_buf))
+
+    if pending:
+        torch.cuda.synchronize()
+        for state, key, val, cpu_buf in pending:
+            state[key] = _wrap_like_dtensor(val, cpu_buf)
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+
+@torch.no_grad()
+def onload_optimizer_to_device(optimizer: torch.optim.Optimizer, device: torch.device) -> None:
+    """Restore optimizer state tensors from CPU onto ``device``.
+
+    Preserves 0-D CPU ``step`` counters created by non-capturable ``AdamW``
+    (moving them to CUDA adds needless host syncs) while copying sharded state
+    tensors back asynchronously from their pinned host buffers.
+    """
+    target = torch.device(device)
+    if target.type == "cuda" and target.index is None:
+        target = torch.device("cuda", torch.cuda.current_device())
+
+    moved = False
+    for state in optimizer.state.values():
+        for key, val in state.items():
+            if not isinstance(val, torch.Tensor):
+                continue
+            if key == "step" and val.ndim == 0 and val.device.type == "cpu":
+                continue
+            local = _storage_carrier(val)
+            if local.device == target:
+                continue
+            gpu_buf = torch.empty_like(local, device=target)
+            gpu_buf.copy_(local, non_blocking=True)
+            state[key] = _wrap_like_dtensor(val, gpu_buf)
+            moved = True
+
+    if moved and target.type == "cuda":
+        torch.cuda.synchronize()
 
 
 # ---------------------------------------------------------------------------

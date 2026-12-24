@@ -1880,10 +1880,13 @@ class FSDPTrainRayActor(TrainRayActor):
         must move with the model or the offload frees too little to fit the
         engine.
         """
-        for state in self.optimizer.state.values():
-            for key, val in state.items():
-                if isinstance(val, torch.Tensor) and val.device != device:
-                    state[key] = val.to(device, non_blocking=True)
+        from relax.backends.fsdp.runtime import offload_optimizer_to_cpu, onload_optimizer_to_device
+
+        target = torch.device(device)
+        if target.type == "cpu":
+            offload_optimizer_to_cpu(self.optimizer)
+        else:
+            onload_optimizer_to_device(self.optimizer, target)
 
     def update_weights_fully_async(self, rollout_id: int, rollout_only=False, actor_fwd_only=False) -> None:
         # First release only exercises the synchronous colocate path; the async
