@@ -635,6 +635,14 @@ reward 可能重新执行：同一样本的 Judge 调用须逐个 await，恢复
 
 当前支持由 Relax 管理的本地 GenRM，以及 inline、逐样本、异步 custom reward。不支持 group reward、自定义 generation、post-process 延迟评分或标记了 `supports_async_eval` 的 reward，配置冲突会直接报错。未声明此参数的 reward 保持原有行为。原有中断次数保护和 off-policy mask 规则继续生效：受保护的组会等到评分完成，仅 Judge 续跑的样本也可能全部 policy token 被 mask。实际吞吐和精度需用业务配置验证。
 
+### 如何判断生成和评分的瓶颈
+
+在上述逐样本评分模式下，先看交付给训练的样本。`perf/rollout_finish_time` 和 `perf/genrm_finish_time` 分别表示从本步开始到最后一次新生成结束和最后一次含 Judge 请求的评分结束的秒数。`perf/genrm_tail_time` 是后者超出前者的部分。生成和评分可以重叠，二者不能直接相加。仅续评的样本不会推迟生成结束时间。
+
+排查积压时，可以查看 `perf/genrm_client_wait/p95`（等待评分并发名额）和 `perf/genrm_queue_time/p95`（每个样本的服务端排队秒数，多个调用相加）。后者只统计所有调用都返回有效排队时间的样本，结合 `perf/genrm_queue_time/coverage` 和 `perf/genrm_no_response/sum` 判断数据是否完整。这些负载指标也包含最终被过滤的工作。
+
+开启 `--sglang-enable-metrics` 后，查看 `perf/genrm_replicas/{min,mean,max,last}`、`perf/genrm_replicas/target` 和对应的 `perf/rollout_replicas/mean`。采样在生成阶段进行，轮次之间等待 5 秒。`perf_detail/genrm/engine_<i>/` 下的 `rank`、`requests` 和 `inflight/mean` 可用于对比副本负载。槽位编号每步重置，跨步对照请查看 rank。
+
 ## 文件结构
 
 ```

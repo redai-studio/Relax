@@ -636,6 +636,14 @@ Reward execution can be replayed: await Judge calls sequentially and keep their 
 
 This opt-in supports inline per-sample async custom rewards with managed local GenRM instances. Group rewards, custom generation functions, deferred post-process rewards, and rewards marked `supports_async_eval` are rejected. Existing rewards without the explicit parameter keep their current behavior. The existing abort-count protection and off-policy masking also remain: protected groups finish naturally, and a Judge-only resumed response can have an entirely masked policy loss. GPU throughput and precision should be validated for your workload.
 
+### Identifying generation and scoring bottlenecks
+
+For the per-sample reward path above, start with the samples delivered to training. `perf/rollout_finish_time` and `perf/genrm_finish_time` measure seconds from the start of the step to the last fresh generation and the last completed reward involving a judge request, respectively. `perf/genrm_tail_time` measures how long scoring continued after generation. Generation and scoring overlap, so adding the two finish times would double-count work. Resuming a judge alone does not advance the generation finish time.
+
+Compare `perf/genrm_client_wait/p95` (waiting for a reward concurrency slot) with `perf/genrm_queue_time/p95` (server queue seconds per sample, summed across calls). The latter uses samples with valid queue times for every call. Check `perf/genrm_queue_time/coverage` and `perf/genrm_no_response/sum` for missing responses or timings. These load metrics include work on filtered samples.
+
+Enable `--sglang-enable-metrics` to see `perf/genrm_replicas/{min,mean,max,last}`, `perf/genrm_replicas/target`, and `perf/rollout_replicas/mean`. Sampling runs during generation with a five-second delay between polls. Compare `rank`, `requests`, and `inflight/mean` under `perf_detail/genrm/engine_<i>/` to check load distribution. Slot numbers reset each step, so check ranks when comparing steps.
+
 ## File Structure
 
 ```
