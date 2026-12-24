@@ -77,13 +77,14 @@ def _encode_observation_for_generation(
     trim_length = 0
 
     if apply_chat_template:
+        # The engine stops at the end-of-turn token, so keep the newline after it in the observation.
         dummy_prompt = tokenizer.apply_chat_template(
             DUMMY_MESSAGES,
             tools=tools,
             tokenize=False,
             add_generation_prompt=False,
             **apply_kwargs,
-        )
+        ).rstrip("\n")
         formatted_prompt = tokenizer.apply_chat_template(
             DUMMY_MESSAGES + [message],
             tools=tools,
