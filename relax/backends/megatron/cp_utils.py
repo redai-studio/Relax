@@ -16,6 +16,7 @@ except ModuleNotFoundError as exc:
     mpu = None
 
 from relax.utils.data import zigzag
+from relax.utils.data.packing import needs_unsplit_forward as needs_unsplit_forward
 from relax.utils.data.packing import padded_document_length, vl_cp_document_alignment
 from relax.utils.logging_utils import get_logger
 from relax.utils.reloadable_process_group import ReloadableProcessGroup
@@ -123,16 +124,6 @@ def warmup_static_cp_forward_neighbor_p2p() -> None:
     )
 
 
-def needs_unsplit_forward(args: Namespace, has_mm_inputs: bool = False) -> bool:
-    """Whether the model packs its own VL inputs and splits them across CP
-    ranks."""
-    if getattr(args, "mimo_local_image_cp", False):
-        return False
-    return not getattr(args, "multimodal_input_packer_path", None) and (
-        has_mm_inputs or getattr(args, "is_vl_model", False) or getattr(args, "uses_unsplit_forward", False)
-    )
-
-
 def maybe_padded_total_lengths(
     total_lengths: list[int],
     qkv_format: str,
@@ -155,6 +146,21 @@ def maybe_padded_total_lengths(
     tp_size = mpu.get_tensor_model_parallel_world_size()
     align = vl_cp_document_alignment(args, tp_size, cp_size)
     return [padded_document_length(t, align) for t in total_lengths]
+
+
+def contiguous_response_slices(
+    seq_end: int, response_length: int, cp_rank: int, shard_length: int
+) -> tuple[slice, slice]:
+    """Return matching slices of rank-local predictor rows and response
+    tokens."""
+    # The rank holding row t - 1 predicts token t, even across a CP boundary.
+    predictor_start = seq_end - response_length - 1
+    shard_start = cp_rank * shard_length
+    start = max(predictor_start, shard_start)
+    stop = min(seq_end - 1, shard_start + shard_length)
+    if stop <= start:
+        return slice(0, 0), slice(0, 0)
+    return slice(start - shard_start, stop - shard_start), slice(start - predictor_start, stop - predictor_start)
 
 
 def zigzag_cp_bounds(length: int, cp_size: int, cp_rank: int) -> tuple[int, tuple[int, int], tuple[int, int]]:
@@ -482,7 +488,7 @@ def all_gather_with_cp(
 
 def slice_bshd_contiguous_cp(
     tensor: torch.Tensor,
-    pad_value: int | float,
+    pad_value: float,
     max_seq_len: int,
     *,
     cp_size: int,

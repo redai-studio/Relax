@@ -80,11 +80,12 @@ def test_legacy_fla_rebuilds_complete_validated_closure(tmp_path):
 
 def test_final_dependency_check_rejects_ray_numpy_conflict():
     validate = load_script("record_qwen35_runtime").validate_pip_check
-    allowed = "torch 2.13.0 has requirement nvidia-nccl-cu13==2.29.7, but you have nvidia-nccl-cu13 2.30.7.\n"
-    validate(subprocess.CompletedProcess([], 1, allowed, ""))
+    nccl = "torch 2.13.0 has requirement nvidia-nccl-cu13==2.29.7, but you have nvidia-nccl-cu13 2.30.7.\n"
+    with pytest.raises(RuntimeError, match="nvidia-nccl-cu13"):
+        validate(subprocess.CompletedProcess([], 1, nccl, ""))
     conflict = "ray 2.56.1.2 has requirement numpy<2.0, but you have numpy 2.2.6.\n"
     with pytest.raises(RuntimeError, match="ray"):
-        validate(subprocess.CompletedProcess([], 1, allowed + conflict, ""))
+        validate(subprocess.CompletedProcess([], 1, nccl + conflict, ""))
 
 
 @pytest.mark.parametrize("backend", ["v2", "hybrid"])

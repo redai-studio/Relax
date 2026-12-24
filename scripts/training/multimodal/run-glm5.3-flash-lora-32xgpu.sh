@@ -185,7 +185,7 @@ SGLANG_ARGS=(
     --sglang-context-length "${SGLANG_CONTEXT_LEN}"
     --sglang-chunked-prefill-size 2048
     --sglang-max-running-requests 16
-    --sglang-disable-cuda-graph
+    --sglang-disable-decode-cuda-graph
     --sglang-disable-prefill-cuda-graph
     --sglang-dist-timeout 1800
     --sglang-watchdog-timeout 3600

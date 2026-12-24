@@ -94,15 +94,27 @@ python3 relax/entrypoints/train.py \
 ```
 
 ::: tip
-`--profile-step-start` 和 `--profile-step-end` 均为 **inclusive**，是从本次训练启动后的 **步数偏移**，不是绝对 rollout ID。断点续训时计数从 0 重新开始。例如 start=2, end=4 采集 step 2, 3, 4（共 3 步）。
+`--profile-step-start` 和 `--profile-step-end` 都包含在窗口内。当前 worker 从 0 开始计算 profiler 步数。断点续训重新计数。一个窗口可能包含多个 optimizer update，具体取决于 Actor 的训练路径。
 
-语义与 `--sglang-profile-step-start/end` 相同（两端均 inclusive）。
+用 `--profile-ranks 0` 只采 global rank 0。省略该参数时允许所有 rank。如设置了 `RELAX_PROFILE_RANKS`，只采两个筛选条件的交集。新 trace 顶层的 `relax` 元数据包含采集窗口、采集选项、进程组大小及可用的并行坐标，`dp` 包含 CP。
 :::
+
+Megatron 在新 trace 中用 `relax/update/rollout=<r>/step=<s>` 标出一次训练更新，`s` 从当前 rollout 的 0 开始。受支持的非交错调度会在更新内记录 `relax/microbatch/fwd/id=<i>`、`relax/microbatch/bwd/id=<i>`，实际优化器调用标为 `relax/optimizer/step`。开启 Qwen 专项标注的任务可沿用已有的 `[RCD]mb…`。VPP 或融合调度若无法可靠对应 microbatch，应只读取可用的上层区间。
+
+统计前后向时，在同一个 update、rank 和方向内计算主机标注区间的并集。GPU 执行时间应通过 CPU 发射事件关联到设备 kernel，再对同一设备上的执行区间取并集。裁剪过的 trace 只能统计保留窗口内的前后向。
+
+需要更小的分享文件时，可在采集完成后选取以连续前向调用为边界的一个窗口。下面选择该 rank 上从 0 起数的前两个 forward。PP 调度可能把对应的 backward 排到窗口外。
+
+```bash
+python scripts/profile/fix_trace_stacks.py rank0.pt.trace.json.gz --trim-merged \
+    --microbatch-start 0 --microbatch-count 2 --output first-two.trace.json.gz
+```
 
 **详细信息标志**：
 
 | 标志 | 作用 |
 |---|---|
+| `--profile-output-dir` | 训练 trace 的最终目录，`.pt.trace.json.gz` 直接写入其中。省略时使用 `traces/<实验名或时间戳>/train_trace/`。 |
 | `--profile-with-stack` | 在每个 trace 事件中记录 Python 调用栈。用于定位触发高开销操作的代码路径 |
 | `--profile-with-memory` | 在 trace 中跟踪 CUDA 显存分配/释放。用于发现显存尖峰 |
 | `--profile-with-flops` | 估算每个算子的 FLOPs。用于计算硬件利用率 (MFU) |
@@ -151,6 +163,17 @@ python3 relax/entrypoints/train.py \
 
 查看快照：访问 [PyTorch Memory Viz](https://pytorch.org/memory_viz)，拖入生成的 `.pickle` 文件。
 
+::: tip
+`--record-memory-history` 同时会开启 **SGLang 推理引擎侧** 的内存历史录制：每个引擎的 scheduler 子进程（模型、KV cache 所在进程）各自记录分配历史，引擎 HTTP 进程暴露 `POST /relax_dump_memory_snapshot`。`--memory-snapshot-num-steps N` 同样生效——第 N-1 个 rollout 生成结束后，通过 router 向所有引擎请求一次性 dump，之后停止录制；推理引擎 OOM 或调度进程崩溃时也会自动 dump（NPU 无 C 级 OOM observer，依赖崩溃路径兜底）。注意：`_record_memory_history` 是进程级 API 且带调用栈录制开销，会轻微增加 rollout 延迟，建议仅诊断时开启。
+:::
+
+::: tip
+dump 文件名带 rollout step 编号（如 `memory_snapshot_step2_...`），同一 step 的训练侧与推理侧（含 `sglang_<引擎标签>_pid<调度进程 pid>`、每 TP rank 一个）快照在磁盘上自然归组，便于对照分析。引擎侧同样遵循 `RELAX_PROFILE_RANKS`，按**物理卡号**过滤 scheduler：scheduler 的 `gpu_id`（起始卡 + pp/tp 偏移，是进程可见设备列表内的序号）在列表为纯数字时会被映射回宿主机卡号（如 `CUDA_VISIBLE_DEVICES=4,5` 下 scheduler 以 0/1 运行、按卡 4/5 记录；GPU-UUID 列表时保持局部序号）。空 = 全部录制；如 `0` = 只录落在卡 0 上的 scheduler，多引擎共节点时也精确。训练侧另有 MindSpeed `--profile-ranks` 参数（默认 `[-1]` = 全部 rank）参与过滤，两层为交集。
+:::
+
+::: warning
+引擎侧录制的已知限制：多节点策略引擎（`rollout_num_gpus_per_engine > num_gpus_per_node`）的按需 dump 只会到达 node 0 的 HTTP 服务，follower 节点的 scheduler 会持续录制直至任务结束（其 OOM/崩溃 dump 为进程本地，仍会落盘）；`--sglang-tokenizer-worker-num > 1` 时 dump 路由不可用（404），录制仅支持 `tokenizer_worker_num == 1`；未设置 `--memory-snapshot-dir` 或 `--tb-experiment-name` 时默认快照目录按进程各自解析，同一 step 的训练侧与推理侧快照可能落在不同的 `traces/<timestamp>/` 目录——传入任一参数即可归组。
+:::
 ### 三种 Profiling 联合使用
 
 实际诊断中，可同时开启三种 profiling 以获得全面视图。以下是一个完整的联合使用示例：
@@ -192,9 +215,9 @@ traces/my-profiling-run/
 │   ├── train_overall_rank0_dp0_tp0_pp0.....pt.trace.json.gz
 │   ├── train_overall_rank1_dp0_tp1_pp0.....pt.trace.json.gz
 │   └── ...
-└── memory_snapshot/                       # 内存快照
-    ├── memory_snapshot_time..._rank0_dp0_tp0_pp0_snapshot.pickle
-    ├── memory_snapshot_time..._rank1_dp0_tp1_pp0_snapshot.pickle
+└── memory_snapshot/                       # 内存快照（文件名带 step 编号，同一步的训练/推理 dump 归为一组）
+    ├── memory_snapshot_step2_time..._rank0_dp0_tp0_pp0_snapshot.pickle
+    ├── memory_snapshot_step2_time..._sglang_<引擎标签>_pid<调度进程 pid>_requested.pickle
     └── ...
 ```
 

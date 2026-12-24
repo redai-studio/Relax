@@ -9,7 +9,7 @@ here.
 from __future__ import annotations
 
 from functools import partial
-from typing import Any, Callable, Dict, List, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import torch
 
@@ -48,13 +48,13 @@ def hydrate_art_micro_batches(
     args: Any,
     rollout_id: int,
     rows: Any,
-    by_group: Dict[int, Dict[int, int]],
+    by_group: dict[int, dict[int, int]],
     dp_rank: int,
     dp_world: int,
     *,
-    load_group: Callable[[int, List[int]], Dict[str, torch.Tensor]],
-    shard_group: Callable[[Dict[str, torch.Tensor], int, List[int]], Dict[str, torch.Tensor]],
-) -> List[Dict[str, Any]]:
+    load_group: Callable[[int, list[int]], dict[str, torch.Tensor]],
+    shard_group: Callable[[dict[str, torch.Tensor], int, list[int]], dict[str, torch.Tensor]],
+) -> list[dict[str, Any]]:
     """Complete-group covariance, then globally balanced two-window routing.
 
     First profile replays one candidate at a time: every rank has exactly the
@@ -68,7 +68,7 @@ def hydrate_art_micro_batches(
     from relax.backends.fsdp.art import art_update_windows
     from relax.models.diffusion_art import art_scalar_covariance
 
-    if not 0 <= dp_rank < dp_world or int(getattr(args, "micro_batch_size", 1)) != 1:
+    if not 0 <= dp_rank < dp_world or int(args.micro_batch_size) != 1:
         raise ValueError("ART requires a valid DP rank and micro_batch_size=1.")
     if "art_rewards" not in rows or "valid_masks" not in rows:
         raise ValueError("ART requires dedicated raw art_rewards and valid_masks columns.")
@@ -104,7 +104,7 @@ def hydrate_art_micro_batches(
     plans = art_update_windows(
         [group for group, _slot in identities],
         world_size=dp_world,
-        seed=getattr(args, "seed", 42),
+        seed=args.seed,
         rollout_id=rollout_id,
     )
     destinations = {
@@ -225,7 +225,7 @@ def hydrate_art_micro_batches(
     return ordered
 
 
-def _take_art_candidate(candidate: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+def _take_art_candidate(candidate: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     """Transfer an already validated owned candidate to its sole replay use."""
     if not candidate:
         raise RuntimeError("ART owned candidate was already consumed; restore before retry.")
@@ -265,16 +265,16 @@ def _finite_cpu_tensor(value: torch.Tensor) -> bool:
 
 
 def _load_art_candidate(
-    load_group: Callable[[int, List[int]], Dict[str, torch.Tensor]],
-    shard_group: Callable[[Dict[str, torch.Tensor], int, List[int]], Dict[str, torch.Tensor]],
+    load_group: Callable[[int, list[int]], dict[str, torch.Tensor]],
+    shard_group: Callable[[dict[str, torch.Tensor], int, list[int]], dict[str, torch.Tensor]],
     group: int,
     rows: Any,
-    positions: List[int],
+    positions: list[int],
     slot: int,
     metadata: Mapping[str, torch.Tensor],
     direction: torch.Tensor,
     magnitude: torch.Tensor,
-) -> Dict[str, torch.Tensor]:
+) -> dict[str, torch.Tensor]:
     """Lease one B1 copy; immutable Ray ownership remains with the producer."""
 
     batch = load_group(group, positions)

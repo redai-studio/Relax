@@ -44,6 +44,8 @@ async def harness(*, mode="train", **overrides):
         opd_teacher_prompt_key=None,
         opd_teacher_image_key=None,
         use_opd=False,
+        agent_env=[],
+        train_backend="megatron",
         fully_async=False,
         partial_rollout=False,
         partial_rollout_max_aborted_count=None,
@@ -80,6 +82,7 @@ async def harness(*, mode="train", **overrides):
     shard._agent_cleanup_tasks, shard._permit_cleanup_tasks = set(), set()
     shard._pending_backend_cleanups = {}
     shard._admission_client = None
+    shard._lora_runtime = None
     shard._trajectory_recorder = ShardTrajectoryRecorder(args, shard_ordinal=0)
     processes, generated, held_permits = {}, [], set()
     generation_gate = asyncio.Event()
@@ -631,17 +634,63 @@ async def test_eval_runtimes_share_shards_without_sharing_late_startup_observati
 async def test_total_first_ir_deadline_also_bounds_a_pending_stage_waiter(monkeypatch):
     monkeypatch.setattr(service_module, "_FIRST_IR_TIMEOUT_S", 0.03)
     async with harness() as h:
-        stream = await h.prepare()
-        sessions = tuple(h.shard._groups[stream.group_id].sessions)
+        launcher = h.shard._agent_launcher
+        start_agent = launcher.start_agent
 
-        async def wait_for_first_ir(first_ir_ready, **_kwargs):
+        async def wait_for_first_ir(first_ir_ready, *, queue_timeout_s, startup_timeout_s):
             await first_ir_ready.wait()
 
-        for session in sessions:
-            h.processes[session.session_id].wait_for_first_ir = wait_for_first_ir
+        waiter = AsyncMock(side_effect=wait_for_first_ir)
+
+        def start_with_waiter(*args, **kwargs):
+            process = start_agent(*args, **kwargs)
+            process.wait_for_first_ir = waiter
+            return process
+
+        launcher.start_agent = start_with_waiter
+        stream = await h.prepare()
         await h.runtime.lease_group(stream, 0)
         assert await asyncio.wait_for(h.runtime.collect_group(stream), 2) is None
+        waiter.assert_awaited()
         assert not h.runtime.resident_group_count
+        await eventually(lambda: not h.shard._session_records)
         metrics = await h.runtime.collect_first_request_metrics()
         assert metrics["agentic/startup/first_ir_timeout_count"] >= 1
         assert metrics["agentic/startup/first_ir_waiting_count"] == 0
+
+
+@pytest.mark.parametrize(
+    "gpus,engine,expected",
+    [(2, None, ("single", 0)), (4, None, None), (4, "worker-a", ("worker-a", 0))],
+)
+async def test_session_reports_last_backend_rank_only_for_its_own_next_call(gpus, engine, expected):
+    async with harness(mode="train", rollout_num_gpus=gpus, rollout_num_gpus_per_engine=2) as h:
+        stream = await h.prepare()
+        first, second = h.shard._groups[stream.group_id].sessions
+        await h.runtime.resume_generation(7)
+        await h.runtime.lease_group(stream, 7)
+        hints = []
+        limiter = h.shard._sglang_request_limiter
+        acquire = limiter.acquire_request_permit.remote
+
+        def record(permit_id, hint=None):
+            hints.append(hint)
+            return acquire(permit_id)
+
+        limiter.acquire_request_permit.remote = record
+        backend = h.shard._generation_backend
+        generate = backend.generate
+
+        async def with_rank(**kwargs):
+            result = await generate(**kwargs)
+            result.meta_info["dp_rank"] = 0
+            if engine is not None:
+                result.meta_info["dp_engine_id"] = engine
+            return result
+
+        backend.generate = with_rank
+        await h.chat(first)
+        await h.chat(second)
+        await h.chat(first)
+        assert hints == [None, None, expected]
+        assert not h.held_permits

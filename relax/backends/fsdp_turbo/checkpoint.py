@@ -57,10 +57,7 @@ def _write_atomic_latest(root: str, rollout_id: int) -> None:
 
 def _strip_turbo_prefix(state_dict: dict[str, Any]) -> dict[str, Any]:
     """``FSDPTurbo.model.<HF name>`` -> ``<HF name>``."""
-    return {
-        (name[len(_TURBO_PREFIX) :] if name.startswith(_TURBO_PREFIX) else name): tensor
-        for name, tensor in state_dict.items()
-    }
+    return {_strip_param_prefix(name): tensor for name, tensor in state_dict.items()}
 
 
 @contextmanager
@@ -172,7 +169,7 @@ def _to_valid_cpu_tensor(
 
 def _strip_param_prefix(name: str) -> str:
     """``model.language_model...`` -> ``language_model...`` (single key)."""
-    return name[len(_TURBO_PREFIX) :] if name.startswith(_TURBO_PREFIX) else name
+    return name.removeprefix(_TURBO_PREFIX)
 
 
 def _find_vp_table_params(model: torch.nn.Module) -> dict[str, torch.nn.Parameter]:
@@ -250,6 +247,27 @@ def _restore_vp_tables_after_gather(model: torch.nn.Module, optimizer: torch.opt
         module._parameters[attr] = param
 
 
+def _load_empty_optimizer_state(model: torch.nn.Module, optimizer: torch.optim.Optimizer, saved: dict) -> None:
+    """Restore an empty AdamW group after filtering frozen parameters."""
+    groups = saved["param_groups"]
+    if not isinstance(optimizer, torch.optim.AdamW) or len(groups) != 1 or len(optimizer.param_groups) != 1:
+        return optimizer.load_state_dict(saved)
+
+    old, current = groups[0], optimizer.param_groups[0]
+    if "betas" not in old or len(old["params"]) <= len(current["params"]):
+        return optimizer.load_state_dict(saved)
+
+    params = list(model.parameters())
+    trainable = [id(p) for p in params if p.requires_grad]
+    if len(old["params"]) != len(params) or trainable != [id(p) for p in current["params"]]:
+        return optimizer.load_state_dict(saved)
+
+    # Keep AdamWSwap's preallocated buffers and execution flags intact.
+    for key in ("lr", "initial_lr", "betas", "eps", "weight_decay", "maximize"):
+        if key in old:
+            current[key] = old[key]
+
+
 # DCP sharded path (default).
 
 if _HAS_DCP:
@@ -287,7 +305,7 @@ if _HAS_DCP:
                 logger.info(
                     f"[fsdp_turbo] save_checkpoint: excluded {len(dropped)} frozen n-gram table(s) from "
                     "the DCP save (e.g. "
-                    f"'{sorted(dropped)[0]}'); they are re-materialized from the HF dir on resume"
+                    f"'{min(dropped)}'); they are re-materialized from the HF dir on resume"
                 )
             state = {"model": model_sd, "rollout_id": self.rollout_id}
             if self.optimizer is not None:
@@ -312,7 +330,7 @@ if _HAS_DCP:
             if not state_dict.get("optim", {}).get("state"):
                 set_model_state_dict(self.model, model_sd, options=StateDictOptions(strict=False))
                 if self.optimizer is not None:
-                    self.optimizer.load_state_dict(state_dict["optim"])
+                    _load_empty_optimizer_state(self.model, self.optimizer, state_dict["optim"])
                 self.rollout_id = int(state_dict.get("rollout_id", 0))
                 return
             # Re-inject skipped frozen tables so strict restore sees a complete mapping.
@@ -895,7 +913,7 @@ def load_checkpoint(
     skeleton = get_model_state_dict(model)
     aligned = {}
     for name, tensor in skeleton.items():
-        stripped = name[len(_TURBO_PREFIX) :] if name.startswith(_TURBO_PREFIX) else name
+        stripped = _strip_param_prefix(name)
         if stripped in model_state:
             value = model_state[stripped]
             if tuple(value.shape) != tuple(tensor.shape):
@@ -913,7 +931,7 @@ def load_checkpoint(
                         entry[key] = _localize_full_tensor(value, skeleton[name])
             set_optimizer_state_dict(model, optimizer, optimizer_state, options=options)
         else:
-            optimizer.load_state_dict(optimizer_state)
+            _load_empty_optimizer_state(model, optimizer, optimizer_state)
     # VP tables bypassed the gather and must be restored from per-rank shards.
     vp_params = _find_vp_table_params(model)
     if vp_params:

@@ -126,7 +126,8 @@ OPD_ARGS=(
    --teacher-sglang-chunked-prefill-size "${TEACHER_CHUNKED_PREFILL_SIZE:-32768}"
    --teacher-sglang-max-prefill-tokens "${TEACHER_MAX_PREFILL_TOKENS:-32768}"
    --teacher-sglang-max-running-requests "${TEACHER_MAX_RUNNING_REQUESTS:-16}"
-   --teacher-sglang-disable-cuda-graph
+   --teacher-sglang-disable-decode-cuda-graph
+   --teacher-sglang-disable-prefill-cuda-graph
    --opd-token-selection student_sampled
    --opd-log-prob-min-clamp -10.0
    # A multi-image teacher logprob re-prefills the whole multi-image context

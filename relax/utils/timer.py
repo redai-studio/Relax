@@ -56,10 +56,10 @@ class TimelineEvent:
         name: str,
         start_ts: float,
         end_ts: float,
-        pid: int = None,
-        tid: int = None,
-        step: int = None,
-        call_stack: str = None,
+        pid: int | None = None,
+        tid: int | None = None,
+        step: int | None = None,
+        call_stack: str | None = None,
     ):
         self.name = name
         self.start_ts = start_ts
@@ -100,7 +100,7 @@ class Timer(metaclass=SingletonMeta):
         # Store complete TimelineEvent records
         self.records: list[TimelineEvent] = []
 
-    def start(self, name, **kwargs):
+    def start(self, name: str, *, capture_stack: bool = True, **kwargs) -> None:
         assert name not in self.start_time, f"Timer {name} already started."
         self.start_time[name] = time()
         if _is_dist_rank0():
@@ -109,7 +109,7 @@ class Timer(metaclass=SingletonMeta):
         # Store call stack for trace context
         self.start_info[name] = {
             "timestamp": self.start_time[name],
-            "call_stack": get_call_stack(),
+            "call_stack": get_call_stack() if capture_stack else "",
         }
 
     def end(self, name, keep: bool = True, *, record_as: str | None = None, **kwargs):

@@ -1,65 +1,67 @@
 #!/usr/bin/env bash
-# Classify a Relax sglang.patch against a slime reference patch into:
-#   A) identical change content (covered by slime skeleton — no work)
-#   B) shared file, Relax modified beyond slime (port the delta)
-#   C) Relax-only file (port / may be an upstream-renamed file)
+# Compare the previous Relax SGLang patch with a candidate for the target release.
+# Ignore hunk offsets. Check upstream behavior before dropping any old changes.
 #
-# Comparison ignores patch @@ line-number offsets: only real +/- change lines
-# are compared, so files that differ only by hunk-header offsets count as identical.
-#
-# Usage:
-#   classify_patch.sh <relax_patch> <slime_patch>
-# Example:
-#   classify_patch.sh docker/patch/latest/sglang.patch /tmp/slime_skeleton.patch
+# Usage: classify_patch.sh <old.patch> <candidate.patch>
 
 set -euo pipefail
 
-RELAX="${1:?usage: classify_patch.sh <relax_patch> <slime_patch>}"
-SLIME="${2:?usage: classify_patch.sh <relax_patch> <slime_patch>}"
+OLD="${1:?usage: classify_patch.sh <old.patch> <candidate.patch>}"
+CANDIDATE="${2:?usage: classify_patch.sh <old.patch> <candidate.patch>}"
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-mkdir -p "$work/relax" "$work/slime"
+mkdir -p "$work/old" "$work/candidate"
 
-# Split a unified diff into one file per touched path (path -> __-joined key).
+# Escape the separator so paths containing double underscores survive the round trip.
 split_patch() {
   awk -v dir="$2" '
-    /^diff --git/ { f=$0; sub(/^diff --git a\//,"",f); sub(/ b\/.*$/,"",f);
-                    gsub("/","__",f); cur=dir"/"f; next }
+    # Some older patches mix Git and plain unified diff headers.
+    /^diff --git / || /^--- a\// || /^\+\+\+ b\// {
+        f=$0
+        sub(/^(diff --git|---|\+\+\+) [ab]\//,"",f)
+        sub(/ b\/.*/,"",f)
+        gsub("%","%25",f)
+        gsub("/","%2F",f)
+        cur=dir"/"f
+        next
+    }
     cur { print > cur }
   ' "$1"
 }
-split_patch "$RELAX" "$work/relax"
-split_patch "$SLIME" "$work/slime"
+decode_path() { sed 's|%2F|/|g; s|%25|%|g'; }
+
+split_patch "$OLD" "$work/old"
+split_patch "$CANDIDATE" "$work/candidate"
 
 # Keep only real change lines (drop +++/---/@@/diff/index headers).
 norm() { grep -E '^[+-]' "$1" | grep -vE '^(\+\+\+|---)' || true; }
 
 cd "$work"
-relax_files=$(ls relax 2>/dev/null | sort || true)
-slime_files=$(ls slime 2>/dev/null | sort || true)
+old_files=$(ls old 2>/dev/null | sort || true)
+candidate_files=$(ls candidate 2>/dev/null | sort || true)
 
-echo "Relax files: $(echo "$relax_files" | grep -c . || true) | slime files: $(echo "$slime_files" | grep -c . || true)"
+echo "Old patch files: $(echo "$old_files" | grep -c . || true) | candidate files: $(echo "$candidate_files" | grep -c . || true)"
 echo
 
-echo "### A. identical change content (slime skeleton already covers — no work) ###"
+echo "### A. shared files with identical change lines ###"
 a=0
-for f in $(comm -12 <(echo "$relax_files") <(echo "$slime_files")); do
-  if diff -q <(norm "relax/$f") <(norm "slime/$f") >/dev/null 2>&1; then
+for f in $(comm -12 <(echo "$old_files") <(echo "$candidate_files")); do
+  if diff -q <(norm "old/$f") <(norm "candidate/$f") >/dev/null 2>&1; then
     a=$((a+1))
   fi
 done
 echo "count: $a"
 echo
 
-echo "### B. shared file, Relax modified beyond slime (port the delta) ###"
-for f in $(comm -12 <(echo "$relax_files") <(echo "$slime_files")); do
-  if ! diff -q <(norm "relax/$f") <(norm "slime/$f") >/dev/null 2>&1; then
-    n=$(diff <(norm "relax/$f") <(norm "slime/$f") | grep -cE '^[<>]' || true)
-    printf '  %s  (~%s real diff lines)\n' "$(echo "$f" | sed 's/__/\//g')" "$n"
+echo "### B. shared files with different changes ###"
+for f in $(comm -12 <(echo "$old_files") <(echo "$candidate_files")); do
+  if ! diff -q <(norm "old/$f") <(norm "candidate/$f") >/dev/null 2>&1; then
+    n=$(diff <(norm "old/$f") <(norm "candidate/$f") | grep -cE '^[<>]' || true)
+    printf '  %s  (~%s real diff lines)\n' "$(echo "$f" | decode_path)" "$n"
   fi
 done | sort -t'~' -k2 -rn
 echo
 
-echo "### C. Relax-only files (port; may be upstream-renamed) ###"
-comm -23 <(echo "$relax_files") <(echo "$slime_files") | sed 's/__/\//g' | sed 's/^/  /'
+echo "### C. files only in the old patch (check for upstream changes or renames) ###"
+comm -23 <(echo "$old_files") <(echo "$candidate_files") | decode_path | sed 's/^/  /'

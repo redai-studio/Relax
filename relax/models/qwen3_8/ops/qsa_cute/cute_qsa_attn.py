@@ -18,8 +18,6 @@ Supported inputs (validated once when a QSA layer is built, see ``qsa.py``): an 
 bf16 / fp16, head dim 128 / 256, and a GQA group of at most 128 query heads per KV head.
 """
 
-from typing import Optional
-
 import torch
 import triton
 import triton.language as tl
@@ -30,8 +28,8 @@ from relax.models.qwen3_8.ops.qsa_cute.profiling import profile_range
 
 # Gathered KV rows per forward step (16 union entries of 4-token blocks).
 FWD_N_BLOCK = 128
-# KV-tile size of the dk/dv kernel (64 KV rows = 16 selection blocks).
-DKV_TILE_BLOCKS = 16
+# KV-tile size of the dk/dv kernel (32 KV rows = 8 selection blocks).
+DKV_TILE_BLOCKS = 8
 
 _COMPILED = {}
 
@@ -49,7 +47,7 @@ def cute_tile_queries(num_q_heads: int, num_kv_heads: int) -> int:
     return 8 if group <= 4 else max(1, 128 // group)
 
 
-def _fake(dtype, ndim: int, last: Optional[int] = None, div: int = 1, align: int = 4):
+def _fake(dtype, ndim: int, last: int | None = None, div: int = 1, align: int = 4):
     import cutlass.cute as cute
 
     shape = tuple((last if (i == ndim - 1 and last is not None) else cute.sym_int()) for i in range(ndim))
@@ -340,10 +338,10 @@ def qsa_sparse_attention(
     block_counts: torch.Tensor,
     block_bases: torch.Tensor,
     block_ends: torch.Tensor,
-    scale: Optional[float] = None,
-    q_positions: Optional[torch.Tensor] = None,
+    scale: float | None = None,
+    q_positions: torch.Tensor | None = None,
     static_shapes: bool = False,
-    precomputed_ss: Optional[tq.QSASupersets] = None,
+    precomputed_ss: tq.QSASupersets | None = None,
 ) -> torch.Tensor:
     """Sparse GQA attention over per-query selected 4-token blocks.
 

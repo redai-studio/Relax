@@ -143,7 +143,19 @@ SANDBOX_IMAGE=/path/to/sandboxfusion.sif \
 
 原生分片、optimizer、scheduler 和训练 RNG 的完整性由 Relax 续训入口检查。示例的 `checkpoint.py` 只负责实验目录启动条件及匹配的 Retool 抽样游标/RNG 快照；`data_source.py` 在初始化时校验数据摘要、seed、batch、每题轨迹数和抽样状态，再恢复 RNG 与下一抽样编号，不匹配时阻止数据源启动。
 
-Agentic 在某个 agent 进程失败时丢弃整组，并重新抽样补足 batch。同步配方的抽样编号和训练轮次分别计数，checkpoint 同时记录 RNG 与下一抽样编号；权重版本校验使用 Session 的实际生成轮次。兼容补样前格式的同协议 RNG checkpoint。同步脚本不支持额外 oversampling、prelaunch 或异步选项；异步脚本的保存边界见上节。两个变体均不支持动态过滤、单独的 partial rollout、纯 fully async 或 Eval。
+Agentic 在某个 agent 进程失败时丢弃整组，并重新抽样补足 batch。同步配方的抽样编号和训练轮次分别计数，checkpoint 同时记录 RNG 与下一抽样编号；权重版本校验使用 Session 的实际生成轮次。兼容补样前格式的同协议 RNG checkpoint。同步脚本不支持额外 oversampling、prelaunch 或异步选项；异步脚本的保存边界见上节。两个变体均不支持动态过滤、单独的 partial rollout、纯 fully async。
+
+## 训练中评测
+
+四个训练脚本默认只训练。设置 `EVAL_CONFIG` 后，首次训练前及每隔 `EVAL_INTERVAL` 轮（默认 2 轮）运行 Agentic Eval。可追加 `--skip-eval-before-train` 跳过首次评测。
+
+```bash
+python -m examples.retool.prepare_evaluation --model "$MODEL_DIR" --out "$DATA_DIR/benchmarks"
+EVAL_CONFIG="$PWD/examples/retool_agentic/eval.yaml" EVAL_INTERVAL=2 \
+  bash examples/retool_agentic/scripts/run-qwen25-7B-grpo-8xgpu.sh
+```
+
+示例评测 AIME 2025 和 AIME 2026，每题一条轨迹，使用训练时的 Python 沙箱，按 `acc` 统计正确率。已有同协议的评测 JSONL 可直接使用。添加 MATH500 时复用 YAML 中的 `metadata_overrides: *retool`，指定对应文件。评测的工具轮数和 token 预算由 `retool_agentic` 指定，调整时请同步核对 `max_response_len` 与 `--eval-max-context-len`。每条评测轨迹只能使用一个权重版本。
 
 ## 默认配置与行为
 

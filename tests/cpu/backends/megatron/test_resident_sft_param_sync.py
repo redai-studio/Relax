@@ -14,6 +14,7 @@ from unittest.mock import Mock
 import pytest
 
 from relax.backends.megatron.telemetry import observe_step
+from relax.backends.megatron.train_trace_ranges import train_range
 from relax.distributed.replay_manager import ReplayManager, rollout_kinds
 from relax.distributed.replay_manager.backend.megatron import reference_execution
 from relax.engine.sft.runtime import (
@@ -124,6 +125,7 @@ def test_resident_sft_preserves_hooks_across_single_step_calls(monkeypatch, enab
     monkeypatch.setitem(sys.modules, "megatron.training", SimpleNamespace(get_args=lambda: args))
     namespace = dict(
         trace_model_train=trace_model_train,
+        train_range=train_range,
         observe_step=observe_step,
         Envs=Envs,
         Timer=Timer,
@@ -298,6 +300,7 @@ def test_resident_sft_live_initialization_reaches_train_without_snapshots(monkey
     )
     from relax.backends.megatron.actor import MegatronTrainRayActor
 
+    actor._consumed_weight_version = MethodType(MegatronTrainRayActor._consumed_weight_version, actor)
     MegatronTrainRayActor._init_weight_management(
         actor,
         with_ref=False,
@@ -324,7 +327,13 @@ def test_resident_sft_live_initialization_reaches_train_without_snapshots(monkey
     with pytest.raises(ReachedAfterTrain):
         namespace["train_actor"](actor, rollout_id, rollout_data, **kwargs)
     train.assert_called_once_with(
-        rollout_id, actor.model, actor.optimizer, actor.opt_param_scheduler, data_iterator, num_microbatches
+        rollout_id,
+        actor.model,
+        actor.optimizer,
+        actor.opt_param_scheduler,
+        data_iterator,
+        num_microbatches,
+        consumed_weight_version=None,
     )
     assert args._relax_resident_sft_actor_verified
     assert actor._resident_sft_params_pending is (not final_rollout)

@@ -6,19 +6,20 @@ later."""
 from __future__ import annotations
 
 import os
+import socket
 import sys
-import time
 from pathlib import Path
 
 
-def _running(pid: int, created: float) -> bool:
+def _wait_for_exit(pid: int, created: float) -> None:
     import psutil
 
     try:
         process = psutil.Process(pid)
-        return abs(process.create_time() - created) < 1e-3 and process.status() != psutil.STATUS_ZOMBIE
+        if abs(process.create_time() - created) < 1e-3:
+            process.wait(timeout=10)
     except psutil.NoSuchProcess:
-        return False
+        pass
 
 
 def _write_tq_stub(directory: Path) -> None:
@@ -26,21 +27,22 @@ def _write_tq_stub(directory: Path) -> None:
     (directory / "transfer_queue.py").write_text(
         """\
 import os
-import time
+import socket
 from pathlib import Path
 import psutil
 
 MUTATED = False
 
 def init(conf=None):
-    process = psutil.Process()
-    Path(os.environ["RELAX_TEST_TQ_STARTED_MARKER"]).write_text(
-        f"{process.pid},{process.create_time()}", encoding="utf-8"
-    )
-    time.sleep(float(os.environ["RELAX_TEST_TQ_LATE_MUTATION_DELAY"]))
     global MUTATED
-    MUTATED = True
-    Path(os.environ["RELAX_TEST_TQ_LATE_MARKER"]).write_text("dirty", encoding="utf-8")
+    process = psutil.Process()
+    with socket.create_connection(conf["gate"], timeout=20) as gate:
+        gate.sendall(f"{process.pid},{process.create_time()}\\n".encode())
+        try:
+            gate.recv(1)
+        finally:
+            MUTATED = True
+            Path(os.environ["RELAX_TEST_TQ_LATE_MARKER"]).write_text("dirty", encoding="utf-8")
 """,
         encoding="utf-8",
     )
@@ -51,9 +53,7 @@ def main(probe_dir: Path) -> None:
     os.environ.pop("RAY_ADDRESS", None)
     probe_dir.mkdir(parents=True, exist_ok=True)
     stub_dir = probe_dir / "stub"
-    started = probe_dir / "started"
     mutated = probe_dir / "mutated"
-    delay = 2.0
     _write_tq_stub(stub_dir)
     pythonpath = os.pathsep.join(filter(None, (str(stub_dir), os.environ.get("PYTHONPATH", ""))))
 
@@ -67,10 +67,7 @@ def main(probe_dir: Path) -> None:
         runtime_env={
             "env_vars": {
                 "PYTHONPATH": pythonpath,
-                "RELAX_TQ_ATTACH_TIMEOUT_SECONDS": "0.3",
-                "RELAX_TEST_TQ_STARTED_MARKER": str(started),
                 "RELAX_TEST_TQ_LATE_MARKER": str(mutated),
-                "RELAX_TEST_TQ_LATE_MUTATION_DELAY": str(delay),
             }
         },
         _temp_dir=str(probe_dir / "ray"),
@@ -88,18 +85,24 @@ def main(probe_dir: Path) -> None:
         controller = Controller.options(
             name=lifecycle.CONTROLLER_NAME, namespace=lifecycle.CONTROLLER_NAMESPACE
         ).remote()
-        assert ray.get(controller.get_config.remote()) == conf
-        failures = lifecycle.verify_cluster_attach(conf, timeout=0.3)
-        assert len(failures) == 1 and failures[0].endswith("handshake task failed (RayTaskError)")
-        pid_text, created_text = started.read_text(encoding="utf-8").split(",")
-        identity = int(pid_text), float(created_text)
-
-        time.sleep(delay + 0.2)
+        assert ray.get(controller.get_config.remote(), timeout=10) == conf
+        # An outstanding child RPC can prevent a max_calls=1 worker from exiting.
+        with socket.create_server(("127.0.0.1", 0)) as gate:
+            gate.settimeout(5)
+            # The attach deadline also covers the worker's first controller RPC.
+            failures = lifecycle.verify_cluster_attach({**conf, "gate": gate.getsockname()}, timeout=3)
+            assert len(failures) == 1 and failures[0].endswith("handshake task failed (RayTaskError)"), failures
+            # Only tq.init sends its identity. Keep it blocked until the worker exits.
+            try:
+                connection, _ = gate.accept()
+            except TimeoutError as error:
+                raise AssertionError("handshake failed before entering tq.init") from error
+            with connection, connection.makefile("r") as started:
+                connection.settimeout(5)
+                pid, created = started.readline().split(",")
+                identity = int(pid), float(created)
+                _wait_for_exit(*identity)
         assert not mutated.exists(), "timed-out tq.init mutated state after task failure"
-        deadline = time.monotonic() + 10
-        while _running(*identity) and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert not _running(*identity), "one-shot handshake worker did not exit"
 
         @ray.remote(num_cpus=0, max_retries=0)
         def clean_successor() -> tuple[int, float, bool]:
@@ -109,7 +112,7 @@ def main(probe_dir: Path) -> None:
             process = psutil.Process()
             return process.pid, process.create_time(), transfer_queue.MUTATED
 
-        successor_pid, successor_created, successor_mutated = ray.get(clean_successor.remote())
+        successor_pid, successor_created, successor_mutated = ray.get(clean_successor.remote(), timeout=10)
         assert (successor_pid, successor_created) != identity
         assert successor_mutated is False and not mutated.exists()
     finally:

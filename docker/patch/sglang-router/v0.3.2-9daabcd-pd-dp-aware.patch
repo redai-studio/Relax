@@ -42,20 +42,49 @@ diff --git a/bindings/python/src/sglang_router/router_args.py b/bindings/python/
 diff --git a/src/app_context.rs b/src/app_context.rs
 --- a/src/app_context.rs
 +++ b/src/app_context.rs
-@@ -328,13 +328,22 @@ impl AppContextBuilder {
+@@ -290,8 +290,13 @@ impl AppContextBuilder {
+         router_config: RouterConfig,
+         request_timeout_secs: u64,
+     ) -> Result<Self, String> {
++        let client = Self::build_http_client(
++            &router_config,
++            request_timeout_secs,
++            reqwest::redirect::Policy::default(),
++        )?;
+         Ok(Self::new()
+-            .with_client(&router_config, request_timeout_secs)?
++            .client(client)
+             .maybe_rate_limiter(&router_config)
+             .with_tokenizer_registry(&router_config)?
+             .with_reasoning_parser_factory()
+@@ -309,7 +314,11 @@ impl AppContextBuilder {
+     }
+
+     /// Create HTTP client with TLS/mTLS configuration
+-    fn with_client(mut self, config: &RouterConfig, timeout_secs: u64) -> Result<Self, String> {
++    pub(crate) fn build_http_client(
++        config: &RouterConfig,
++        timeout_secs: u64,
++        redirect: reqwest::redirect::Policy,
++    ) -> Result<Client, String> {
+         // FIXME: Current implementation creates a single HTTP client for all workers.
+         // This works well for single security domain deployments where all workers share
+         // the same CA and can accept the same client certificate.
+@@ -328,14 +337,24 @@ impl AppContextBuilder {
          // backend to avoid unnecessary TLS initialization overhead.
          let has_tls_config = config.client_identity.is_some() || !config.ca_certificates.is_empty();
 
 +        // Retire upstream connections before SGLang's default five-second keep-alive.
          let mut client_builder = Client::builder()
 -            .pool_idle_timeout(Some(Duration::from_secs(50)))
++            .redirect(redirect)
 +            .pool_idle_timeout(Some(Duration::from_secs(4)))
              .pool_max_idle_per_host(500)
              .timeout(Duration::from_secs(timeout_secs))
              .connect_timeout(Duration::from_secs(10))
              .tcp_nodelay(true)
              .tcp_keepalive(Some(Duration::from_secs(30)));
-+
+
 +        // reqwest defaults TCP_USER_TIMEOUT to 30 seconds. Do not let that
 +        // implicit transport deadline abort long requests under backpressure.
 +        // Retain the system TCP liveness policy and the configured HTTP deadline.
@@ -63,9 +92,25 @@ diff --git a/src/app_context.rs b/src/app_context.rs
 +        {
 +            client_builder = client_builder.tcp_user_timeout(None);
 +        }
- 
++
          // Force rustls backend when TLS is configured
          if has_tls_config {
+             client_builder = client_builder.use_rustls_tls();
+@@ -363,12 +382,9 @@ impl AppContextBuilder {
+             );
+         }
+
+-        let client = client_builder
++        client_builder
+             .build()
+-            .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
+-
+-        self.client = Some(client);
+-        Ok(self)
++            .map_err(|e| format!("Failed to create HTTP client: {}", e))
+     }
+
+     /// Create rate limiter based on config
 diff --git a/src/config/types.rs b/src/config/types.rs
 --- a/src/config/types.rs
 +++ b/src/config/types.rs
@@ -959,7 +1004,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
              )
          } else {
              // Handle non-streaming error response
-@@ -557,6 +643,542 @@
+@@ -557,6 +643,543 @@
          }
      }
  
@@ -974,6 +1019,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
 +        let mut decode_request = request;
 +        if let (Some(rank), Some(object)) = (prefill.dp_rank(), prefill_request.as_object_mut()) {
 +            object.insert("routed_dp_rank".to_string(), Value::from(rank));
++            object.insert("disagg_prefill_dp_rank".to_string(), Value::from(rank));
 +        }
 +        if let Some(object) = decode_request.as_object_mut() {
 +            if let Some(rank) = decode.dp_rank() {
@@ -1502,7 +1548,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
      // Internal method that performs the actual dual dispatch (without retry logic)
      async fn execute_dual_dispatch_internal(
          &self,
-@@ -566,32 +1188,43 @@
+@@ -566,32 +1189,43 @@
          prefill: Arc<dyn Worker>,
          decode: Arc<dyn Worker>,
          _start_time: Instant,
@@ -1552,7 +1598,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
              headers,
              false,
          );
-@@ -604,10 +1237,110 @@
+@@ -604,10 +1238,110 @@
          }
          .emit();
  
@@ -1665,7 +1711,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
  
          // Process decode response
          match decode_result {
-@@ -628,23 +1361,13 @@
+@@ -628,23 +1362,13 @@
                          .await;
                  }
  
@@ -1690,7 +1736,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
                      } else {
                          None
                      };
-@@ -657,10 +1380,12 @@
+@@ -657,10 +1381,12 @@
                          prefill_meta,
                          context.return_logprob,
                          merge_prefill_meta,
@@ -1703,7 +1749,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
                      )
                  } else {
                      // Non-streaming response
-@@ -669,6 +1394,7 @@
+@@ -669,6 +1395,7 @@
                          status,
                          context.return_logprob,
                          merge_prefill_meta,
@@ -1711,7 +1757,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
                          prefill_body,
                      )
                      .await
-@@ -694,9 +1420,10 @@
+@@ -694,9 +1421,10 @@
      async fn select_pd_pair(
          &self,
          request_text: Option<&str>,
@@ -1723,7 +1769,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
          let effective_model_id = if !self.enable_igw { None } else { model_id };
  
          debug!(
-@@ -738,21 +1465,34 @@
+@@ -738,21 +1466,34 @@
              &prefill_workers,
              &*prefill_policy,
              request_text,
@@ -1758,7 +1804,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
  
          // Record worker selection metrics (Layer 3)
          let model = model_id.unwrap_or(UNKNOWN_MODEL_ID);
-@@ -769,13 +1509,14 @@
+@@ -769,13 +1510,14 @@
              decode_policy.name(),
          );
  
@@ -1774,7 +1820,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
          headers: Option<&HeaderMap>,
          hash_ring: Option<Arc<HashRing>>,
          worker_type: &str,
-@@ -805,7 +1546,7 @@
+@@ -805,7 +1547,7 @@
                  &available_workers,
                  &SelectWorkerInfo {
                      request_text,
@@ -1783,7 +1829,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
                      headers,
                      hash_ring,
                  },
-@@ -830,10 +1571,12 @@
+@@ -830,10 +1572,12 @@
          prefill_meta: Option<Value>,
          return_logprob: bool,
          merge_prefill_meta: bool,
@@ -1796,7 +1842,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
      ) -> Response {
          use crate::core::AttachedBody;
  
-@@ -841,49 +1584,56 @@
+@@ -841,49 +1585,56 @@
  
          tokio::spawn(async move {
              futures_util::pin_mut!(stream);
@@ -1882,7 +1928,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
  
          let mut response = Response::new(body);
          *response.status_mut() = status;
-@@ -914,6 +1664,7 @@
+@@ -914,6 +1665,7 @@
          status: StatusCode,
          return_logprob: bool,
          merge_prefill_meta: bool,
@@ -1890,7 +1936,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
          prefill_body: Option<bytes::Bytes>,
      ) -> Response {
          let response_headers = header_utils::preserve_response_headers(res.headers());
-@@ -934,6 +1685,9 @@
+@@ -934,6 +1686,9 @@
          }
  
          let Ok(mut decode_json) = serde_json::from_slice::<Value>(&decode_body) else {
@@ -1900,7 +1946,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
              warn!("Failed to parse decode response for PD meta normalization");
              let mut response = Response::new(Body::from(decode_body));
              *response.status_mut() = status;
-@@ -951,14 +1705,18 @@
+@@ -951,14 +1706,18 @@
                          None
                      }
                  });
@@ -1923,7 +1969,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
          if !changed {
              let mut response = Response::new(Body::from(decode_body));
              *response.status_mut() = status;
-@@ -991,24 +1749,24 @@
+@@ -991,24 +1750,24 @@
          prefill_result: Result<reqwest::Response, reqwest::Error>,
          prefill_url: &str,
          capture_body: bool,
@@ -1955,7 +2001,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
                  ));
              }
          };
-@@ -1018,11 +1776,33 @@
+@@ -1018,11 +1777,33 @@
  
          // Check if prefill succeeded
          if !prefill_status.is_success() {
@@ -1993,7 +2039,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
  
              error!(
                  "Prefill server returned error status prefill_url={} status={} body={}",
-@@ -1061,18 +1841,31 @@
+@@ -1061,18 +1842,31 @@
  
          let prefill_body = if capture_body {
              match prefill_response.bytes().await {
@@ -2030,7 +2076,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
              }
              None
          };
-@@ -1111,6 +1904,18 @@
+@@ -1111,6 +1905,18 @@
          return_logprob: bool,
          merge_prefill_meta: bool,
      ) -> bool {
@@ -2049,7 +2095,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
          let Some(decode_meta) = decode_json
              .get_mut("meta_info")
              .and_then(Value::as_object_mut)
-@@ -1140,27 +1945,6 @@
+@@ -1140,27 +1946,6 @@
              }
          }
  
@@ -2077,7 +2123,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
          if merge_prefill_meta {
              if let Some(prefill_meta) = prefill_meta.and_then(Value::as_object) {
                  for (key, value) in prefill_meta {
-@@ -1175,44 +1959,6 @@
+@@ -1175,44 +1960,6 @@
          changed
      }
  
@@ -2122,7 +2168,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
      fn should_merge_prefill_meta_key(key: &str) -> bool {
          key.starts_with("pd_prefill_") || key.starts_with("pd_transfer_")
      }
-@@ -1223,31 +1969,19 @@
+@@ -1223,31 +1970,19 @@
          merge_prefill_meta: bool,
          decode_chunk: &[u8],
      ) -> Result<bytes::Bytes, ()> {
@@ -2164,7 +2210,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
      }
  }
  
-@@ -1261,7 +1995,7 @@
+@@ -1261,7 +1996,7 @@
          // Note: This endpoint actually causes the model to generate tokens, so we only test one pair
  
          // Select a random worker pair using the policy
@@ -2173,7 +2219,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
              Ok(pair) => pair,
              Err(e) => {
                  return error::service_unavailable(
-@@ -1271,11 +2005,11 @@
+@@ -1271,11 +2006,11 @@
              }
          };
  
@@ -2187,7 +2233,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
                  .send()
          );
  
-@@ -1418,6 +2152,7 @@
+@@ -1418,6 +2153,7 @@
              is_stream,
              return_logprob,
              request_text,
@@ -2195,7 +2241,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
              model_id,
              headers: headers.cloned(),
          };
-@@ -1452,6 +2187,7 @@
+@@ -1452,6 +2188,7 @@
              is_stream,
              return_logprob,
              request_text,
@@ -2203,7 +2249,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
              model_id,
              headers: headers.cloned(),
          };
-@@ -1478,6 +2214,7 @@
+@@ -1478,6 +2215,7 @@
              is_stream: false,
              return_logprob: false,
              request_text: req_text,
@@ -2211,7 +2257,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
              model_id,
              headers: headers.cloned(),
          };
-@@ -1523,6 +2260,36 @@
+@@ -1523,6 +2261,36 @@
      use super::*;
      use crate::core::{BasicWorkerBuilder, WorkerType};
  
@@ -2228,7 +2274,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
 +        assert_eq!(p["routed_dp_rank"], 1);
 +        assert_eq!(d["routed_dp_rank"], 0);
 +        assert_eq!(d["disagg_prefill_dp_rank"], 1);
-+        assert!(p.get("disagg_prefill_dp_rank").is_none());
++        assert_eq!(p["disagg_prefill_dp_rank"], 1);
 +        assert_eq!(p["routed_experts"], "raw-r3");
 +        assert_eq!(d["routed_experts"], "raw-r3");
 +        assert_eq!(prefill.base_url(), "http://p:8000");
@@ -2248,7 +2294,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
      fn create_test_pd_router() -> PDRouter {
          let worker_registry = Arc::new(WorkerRegistry::new());
          let policy_registry =
-@@ -1534,8 +2301,196 @@
+@@ -1534,8 +2302,196 @@
              client: Client::new(),
              retry_config: RetryConfig::default(),
              api_key: Some("test_api_key".to_string()),
@@ -2445,7 +2491,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
      }
  
      fn create_test_worker(url: String, worker_type: WorkerType, healthy: bool) -> Box<dyn Worker> {
-@@ -1585,10 +2540,10 @@
+@@ -1585,10 +2541,10 @@
          router.worker_registry.register(Arc::from(healthy_worker));
          router.worker_registry.register(Arc::from(decode_worker));
  
@@ -2458,7 +2504,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
  
          assert_eq!(prefill.url(), "http://healthy");
          assert!(prefill.is_healthy());
-@@ -1598,10 +2553,10 @@
+@@ -1598,10 +2554,10 @@
      async fn test_empty_worker_lists() {
          let router = create_test_pd_router();
  
@@ -2471,7 +2517,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
      }
  
      #[test]
-@@ -1635,7 +2590,6 @@
+@@ -1635,7 +2591,6 @@
      #[test]
      fn test_merge_prefill_pd_meta_whitelist_and_logprobs() {
          let prefill_routed = b64_i32(&[1, 2, 3, 4]);
@@ -2479,7 +2525,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
          let prefill_meta = json!({
              "pd_prefill_bootstrap_queue_duration": 0.011,
              "pd_prefill_bootstrap_duration": 0.012,
-@@ -1649,6 +2603,8 @@
+@@ -1649,6 +2604,8 @@
              "queue_time": 99.0,
              "finish_reason": {"type": "length"},
              "input_token_logprobs": [[-0.3, 10]],
@@ -2488,7 +2534,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
              "routed_experts": prefill_routed,
          });
          let mut decode_json = json!({
-@@ -1659,7 +2615,9 @@
+@@ -1659,7 +2616,9 @@
                  "pd_decode_bootstrap_duration": 0.2,
                  "pd_decode_forward_duration": 0.75,
                  "input_token_logprobs": [[-0.2, 20]],
@@ -2499,7 +2545,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
              }
          });
  
-@@ -1670,6 +2628,7 @@
+@@ -1670,6 +2629,7 @@
              true,
          ));
  
@@ -2507,7 +2553,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
          let meta = &decode_json["meta_info"];
          assert_eq!(meta["pd_prefill_bootstrap_queue_duration"], 0.011);
          assert_eq!(meta["pd_prefill_bootstrap_duration"], 0.012);
-@@ -1708,21 +2667,24 @@
+@@ -1708,21 +2668,24 @@
      fn test_merge_prefill_routed_experts_when_decode_has_no_decode_rows() {
          let prefill_routed = b64_i32(&[1, 2, 3, 4]);
          let prefill_meta = json!({
@@ -2536,7 +2582,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
  
          let meta = &decode_json["meta_info"];
          assert_eq!(
-@@ -1785,7 +2747,7 @@
+@@ -1785,7 +2748,7 @@
          assert_eq!(meta["queue_time"], 0.1);
          assert_eq!(
              decode_b64_i32(meta["routed_experts"].as_str().unwrap()),
@@ -2545,7 +2591,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
          );
      }
  
-@@ -1817,9 +2779,11 @@
+@@ -1817,9 +2780,11 @@
              false,
              false,
              None,
@@ -2557,7 +2603,7 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
          );
  
          assert!(response.headers().get(CONTENT_LENGTH).is_none());
-@@ -1870,8 +2834,10 @@
+@@ -1870,8 +2835,10 @@
                  false,
                  None,
                  None,
@@ -2850,20 +2896,43 @@ index 0000000..a0d8f62
 diff --git a/src/routers/http/router.rs b/src/routers/http/router.rs
 --- a/src/routers/http/router.rs
 +++ b/src/routers/http/router.rs
-@@ -12,6 +12,12 @@
- use serde_json::Value;
+@@ -13,8 +13,14 @@
  use tokio_stream::wrappers::UnboundedReceiverStream;
  use tracing::{debug, error};
-+
+
 +#[derive(Clone)]
 +struct NativeRequestAbort;
 +
 +#[derive(Clone)]
 +struct WorkerDispatched;
- 
++
  use crate::{
-     app_context::AppContext,
-@@ -253,7 +259,13 @@
+-    app_context::AppContext,
++    app_context::{AppContext, AppContextBuilder},
+     config::types::RetryConfig,
+     core::{
+         is_retryable_status, AttachedBody, ConnectionMode, RetryExecutor, Worker, WorkerLoadGuard,
+@@ -49,6 +55,7 @@
+     worker_registry: Arc<WorkerRegistry>,
+     policy_registry: Arc<PolicyRegistry>,
+     client: Client,
++    generate_client: Client,
+     dp_aware: bool,
+     enable_igw: bool,
+     retry_config: RetryConfig,
+@@ -74,6 +81,11 @@
+             worker_registry: ctx.worker_registry.clone(),
+             policy_registry: ctx.policy_registry.clone(),
+             client: ctx.client.clone(),
++            generate_client: AppContextBuilder::build_http_client(
++                &ctx.router_config,
++                ctx.router_config.request_timeout_secs,
++                reqwest::redirect::Policy::none(),
++            )?,
+             dp_aware: ctx.router_config.dp_aware,
+             enable_igw: ctx.router_config.enable_igw,
+             retry_config: ctx.router_config.effective_retry_config(),
+@@ -253,7 +265,13 @@
                  res
              },
              // should_retry predicate
@@ -2878,24 +2947,51 @@ diff --git a/src/routers/http/router.rs b/src/routers/http/router.rs
              // on_backoff hook
              |delay, attempt| {
                  // Layer 3 worker metrics
-@@ -342,7 +354,10 @@
+@@ -342,7 +360,10 @@
          events::RequestReceivedEvent {}.emit();
- 
+
          let status = response.status();
 -        worker.record_outcome(status.is_success());
 +        // Confirmed request cancellation is neutral, not worker success/failure.
 +        if response.extensions().get::<NativeRequestAbort>().is_none() {
 +            worker.record_outcome(status.is_success());
 +        }
- 
+
          // Record worker errors for server errors (5xx)
          if status.is_server_error() {
-@@ -591,23 +606,35 @@
+@@ -520,6 +541,12 @@
+         // Static key string to avoid per-request allocations
+         const DP_RANK_KEY: &str = "data_parallel_rank";
+
++        // A worker redirect can replay the POST inside send(), before the router sees a response.
++        let client = if route == "/generate" {
++            &self.generate_client
++        } else {
++            &self.client
++        };
+         let mut request_builder = if self.dp_aware {
+             let (worker_url_prefix, dp_rank) = match Self::extract_dp_rank(worker_url) {
+                 Ok(tup) => tup,
+@@ -559,11 +586,11 @@
+                 );
+             }
+
+-            self.client
++            client
+                 .post(format!("{}{}", worker_url_prefix, route))
+                 .json(&json_val)
+         } else {
+-            self.client
++            client
+                 .post(format!("{}{}", worker_url, route))
+                 .json(typed_req) // Use json() directly with typed request
+         };
+@@ -591,23 +618,40 @@
 -                    "Failed to send typed request worker_url={} route={} error={}",
 +                    "Failed to send typed request worker_url={} route={} error={:?}",
                      worker_url, route, e
                  );
- 
+
 -                return convert_reqwest_error(e);
 +                let connect_failed = e.is_connect();
 +                let mut response = convert_reqwest_error(e);
@@ -2905,16 +3001,21 @@ diff --git a/src/routers/http/router.rs b/src/routers/http/router.rs
 +                return response;
              }
          };
- 
+
          let status = StatusCode::from_u16(res.status().as_u16())
              .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
- 
+
 -        if !is_stream {
 -            // For non-streaming requests, preserve headers
-+        let mut response = if !is_stream || status.as_u16() == 499 {
++        let mut response = if route == "/generate" && status.is_redirection() {
++            error::bad_gateway(
++                "worker_redirect",
++                format!("Worker returned a redirect ({status}) for {route}"),
++            )
++        } else if !is_stream || status.as_u16() == 499 {
 +            // Error bodies are finite even for a streaming request. Preserve headers
              let response_headers = header_utils::preserve_response_headers(res.headers());
- 
+
              let response = match res.bytes().await {
                  Ok(body) => {
 +                    let native_abort = status.as_u16() == 499
@@ -2930,7 +3031,7 @@ diff --git a/src/routers/http/router.rs b/src/routers/http/router.rs
                      response
                  }
                  Err(e) => {
-@@ -658,7 +685,9 @@
+@@ -658,7 +702,9 @@
                  response = AttachedBody::wrap_response(response, guard);
              }
              response
@@ -2939,8 +3040,19 @@ diff --git a/src/routers/http/router.rs b/src/routers/http/router.rs
 +        response.extensions_mut().insert(WorkerDispatched);
 +        response
      }
- 
+
      async fn build_rerank_response(
+@@ -908,6 +954,10 @@
+             policy_registry,
+             dp_aware: false,
+             client: Client::new(),
++            generate_client: Client::builder()
++                .redirect(reqwest::redirect::Policy::none())
++                .build()
++                .unwrap(),
+             retry_config: RetryConfig::default(),
+             enable_igw: false,
+         }
 diff --git a/src/server.rs b/src/server.rs
 --- a/src/server.rs
 +++ b/src/server.rs
@@ -3624,3 +3736,37 @@ diff --git a/src/routers/http/pd_router.rs b/src/routers/http/pd_router.rs
          let mut response = http::Response::new(body);
          *response.status_mut() = status;
          *response.headers_mut() = headers;
+diff --git a/src/core/steps/worker/local/discover_dp.rs b/src/core/steps/worker/local/discover_dp.rs
+index 58d1a85..cb84bb6 100644
+--- a/src/core/steps/worker/local/discover_dp.rs
++++ b/src/core/steps/worker/local/discover_dp.rs
+@@ -22,6 +22,17 @@ pub async fn get_dp_info(url: &str, api_key: Option<&str>) -> Result<DpInfo, Str
+         .dp_size
+         .ok_or_else(|| format!("No dp_size in response from {}", url))?;
+
++    // SGLang v1 separates independent replicas from attention-DP groups.
++    // Earlier versions report their full routing width in dp_size alone.
++    let dp_size = match (dp_size, info.attn_dp_size.unwrap_or(1)) {
++        (1, width) | (width, 1) if width > 0 => width,
++        (replicas, attention) => {
++            return Err(format!(
++                "Unsupported DP widths from {url}: dp_size={replicas}, attn_dp_size={attention}"
++            ));
++        }
++    };
++
+     let model_id = info
+         .model_id
+         .filter(|s| !s.is_empty())
+diff --git a/src/core/steps/worker/local/discover_metadata.rs b/src/core/steps/worker/local/discover_metadata.rs
+index 1e10506..71c8924 100644
+--- a/src/core/steps/worker/local/discover_metadata.rs
++++ b/src/core/steps/worker/local/discover_metadata.rs
+@@ -29,6 +29,7 @@ pub struct ServerInfo {
+     pub served_model_name: Option<String>,
+     pub tp_size: Option<usize>,
+     pub dp_size: Option<usize>,
++    pub attn_dp_size: Option<usize>,
+     pub load_balance_method: Option<String>,
+     pub disaggregation_mode: Option<String>,
+     pub version: Option<String>,

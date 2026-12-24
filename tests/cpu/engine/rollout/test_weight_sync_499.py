@@ -14,11 +14,9 @@ import numpy as np
 import pybase64
 import pytest
 
+from relax.engine.rollout import sglang_rollout
+from relax.engine.rollout.sglang_rollout import _post_generation
 from relax.utils.types import Sample
-
-
-sglang_rollout = pytest.importorskip("relax.engine.rollout.sglang_rollout", exc_type=ModuleNotFoundError)
-_post_generation = sglang_rollout._post_generation
 
 
 @pytest.mark.parametrize("finish_reason", ["abort", "stop"])
@@ -36,6 +34,7 @@ async def test_routing_replay_abort_does_not_cache_logprob_placeholder(monkeypat
         sglang_router_policy="round_robin",
         sglang_speculative_algorithm="NEXTN",
         advantage_estimator="grpo",
+        train_backend="megatron",
         custom_generate_function_path=None,
         num_layers=46,
         moe_router_topk=8,
@@ -159,14 +158,15 @@ def _status_error(status_code: int, *, body) -> httpx.HTTPStatusError:
     return httpx.HTTPStatusError("boom", request=request, response=response)
 
 
-_ABORT_499 = lambda: _status_error(499, body={"error": {"message": "Request abc was aborted"}})  # noqa: E731
+def _abort_499() -> httpx.HTTPStatusError:
+    return _status_error(499, body={"error": {"message": "Request abc was aborted"}})
 
 
 @pytest.mark.parametrize("fully_async", [True, False])
 @pytest.mark.asyncio
 async def test_standard_post_maps_strict_499_to_generation_abort(monkeypatch, fully_async):
     async def fake_post(*_args, **_kwargs):
-        raise _ABORT_499()
+        raise _abort_499()
 
     monkeypatch.setattr(sglang_rollout, "post", fake_post)
     with pytest.raises(sglang_rollout.GenerationAborted):
@@ -178,6 +178,20 @@ async def test_standard_post_maps_strict_499_to_generation_abort(monkeypatch, fu
             None,
             evaluation=False,
         )
+
+
+@pytest.mark.asyncio
+async def test_standard_generation_assigns_unique_rids_and_keeps_explicit_ids(monkeypatch):
+    post = AsyncMock(return_value={"meta_info": {}})
+    monkeypatch.setattr(sglang_rollout, "post", post)
+    state = SimpleNamespace(abort_event=asyncio.Event())
+    for payload in ({}, {}, {"rid": "caller-supplied"}):
+        await _post_generation(_router_args(), state, "http://test/generate", payload, None, evaluation=False)
+
+    first, second, explicit = (call.args[1]["rid"] for call in post.await_args_list)
+    assert isinstance(first, str) and first
+    assert isinstance(second, str) and second != first
+    assert explicit == "caller-supplied"
 
 
 @pytest.mark.asyncio
@@ -203,7 +217,7 @@ async def test_eval_delegate_skips_reference_capture_and_keeps_sglang_499_visibl
         semaphore=asyncio.Semaphore(1),
         dp_rank_context=nullcontext,
     )
-    error = _ABORT_499()
+    error = _abort_499()
 
     async def delegate(args, sample, params):
         return await sglang_rollout.generate(args, sample, params)
@@ -219,7 +233,7 @@ async def test_eval_delegate_skips_reference_capture_and_keeps_sglang_499_visibl
             state, args, Sample(prompt="x"), {"max_new_tokens": 1}, evaluation=True
         )
     payload = post.await_args.args[1]
-    assert "rid" not in payload and "return_routed_experts" not in payload
+    assert payload["rid"] and "return_routed_experts" not in payload
     assert exc_info.value is error
 
 
@@ -254,7 +268,8 @@ def _router_args(**overrides):
     return SimpleNamespace(**values)
 
 
-_NO_WORKERS_503 = lambda: _status_error(503, body={"error": {"code": "no_available_workers"}})  # noqa: E731
+def _no_workers_503() -> httpx.HTTPStatusError:
+    return _status_error(503, body={"error": {"code": "no_available_workers"}})
 
 
 @pytest.mark.asyncio
@@ -284,7 +299,7 @@ async def test_router_no_workers_waits_once_then_retries(monkeypatch, lost_repla
     async def fake_post(_url, request_payload, **_kwargs):
         calls.append(request_payload)
         if len(calls) == 1:
-            raise _NO_WORKERS_503()
+            raise _no_workers_503()
         return {"meta_info": {}}
 
     monkeypatch.setattr(sglang_rollout, "post", fake_post)
@@ -298,10 +313,11 @@ async def test_router_no_workers_waits_once_then_retries(monkeypatch, lost_repla
     )
 
     assert result == {"meta_info": {}}
+    assert len(calls) == 2
     if lost_replay_close:
-        assert len(calls) == 2 and calls[0]["rid"] != calls[1]["rid"]
+        assert calls[0]["rid"] == payload["rid"] != calls[1]["rid"]
     else:
-        assert calls == [payload, payload]
+        assert calls[0]["rid"] == calls[1]["rid"]
 
 
 @pytest.mark.asyncio
@@ -314,7 +330,7 @@ async def test_router_recovery_stops_if_rollout_was_aborted(monkeypatch):
         calls += 1
         state.aborted = True
         state.abort_event.set()
-        raise _NO_WORKERS_503()
+        raise _no_workers_503()
 
     monkeypatch.setattr(sglang_rollout, "post", fake_post)
     with pytest.raises(sglang_rollout.GenerationAborted):
@@ -330,7 +346,7 @@ async def test_router_recovery_does_not_retry_after_abort_during_wait(monkeypatc
     async def fake_post(*_args, **_kwargs):
         nonlocal calls
         calls += 1
-        raise _NO_WORKERS_503()
+        raise _no_workers_503()
 
     async def fake_wait_for(awaitable, timeout):
         del timeout
@@ -349,7 +365,7 @@ async def test_router_recovery_does_not_retry_after_abort_during_wait(monkeypatc
 @pytest.mark.asyncio
 async def test_router_recovery_reports_persistent_503(monkeypatch):
     async def fake_post(*_args, **_kwargs):
-        raise _NO_WORKERS_503()
+        raise _no_workers_503()
 
     monkeypatch.setattr(sglang_rollout, "post", fake_post)
     with pytest.raises(RuntimeError, match="still has no available workers"):

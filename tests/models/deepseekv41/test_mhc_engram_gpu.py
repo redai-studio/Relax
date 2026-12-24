@@ -1,9 +1,11 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""GPU numerical regressions; distributed cases require two torchrun workers.
+"""GPU numerical regressions for mHC and single-rank Engram THD execution.
 
 Run on the training image, with TF32 disabled and synthetic frozen FP8 tables.
 The references below use independent equations, never replacement kernels.
+Two-rank Engram CP and TP-SP cases live in
+tests/gpux2/models/deepseekv41/test_mhc_engram_parallel_gpu.py.
 """
 
 from __future__ import annotations
@@ -135,10 +137,59 @@ def test_mhc_gpu_previous_pre_sinkhorn_and_gradients(dtype: torch.dtype, scale: 
     _close(mixed, reference, "mhc/residual_orientation", atol=0, rtol=0)
     mix_inputs = (hidden, mixing, post, output)
     cotangent = torch.randn_like(mixed)
-    for result, reference in zip(
+    for result, reference_grad in zip(
         torch.autograd.grad(mixed, mix_inputs, cotangent), torch.autograd.grad(reference, mix_inputs, cotangent)
     ):
-        _close(result, reference, "mhc/residual_gradient", atol=2e-6, rtol=2e-5)
+        _close(result, reference_grad, "mhc/residual_gradient", atol=2e-6, rtol=2e-5)
+
+
+def test_four_stream_post_mix_matches_fp32_equation_and_gradients() -> None:
+    """The small module fixture uses the eager fallback.
+
+    Exercise the BF16 kernel with a strided gradient.
+    """
+    from relax.models.deepseekv41.ops.kernels.mhc import PostMix
+
+    width = 5120
+    matrix = torch.randn(7, 2, 4, 4, device="cuda").softmax(-1).requires_grad_()
+    weights = torch.rand(7, 2, 4, device="cuda", requires_grad=True)
+    residual = torch.randn(7, 2, 4 * width, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    branch = torch.randn(7, 2, width, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    inputs = matrix, residual, weights, branch
+    result = PostMix.apply(*inputs)
+    grad = torch.randn(7, 2, 4 * width + 32, device="cuda", dtype=torch.bfloat16)[..., : 4 * width]
+
+    def reference(values: tuple[torch.Tensor, ...], dy: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        # Keep the independent eager equation and its gradients in FP32 until comparison.
+        m, x, w, b = (value.detach().float().requires_grad_() for value in values)
+        mixed = torch.einsum("sbij,sbid->sbjd", m, x.unflatten(-1, (4, width)))
+        out = (mixed + w.unsqueeze(-1) * b.unsqueeze(2)).flatten(-2)
+        return (out.detach(), *torch.autograd.grad(out, (m, x, w, b), dy.float()))
+
+    actual = (result, *torch.autograd.grad(result, inputs, grad))
+    expected = reference(inputs, grad)
+    # With absolute inputs the same equation gives the sum of absolute products,
+    # even where cancellation makes the signed result close to zero.
+    scales = reference(tuple(value.detach().abs() for value in inputs), grad.abs())
+    names = ("output", "grad_matrix", "grad_residual", "grad_weights", "grad_branch")
+    for name, value, target, scale in zip(names, actual, expected, scales, strict=True):
+        if name in ("grad_matrix", "grad_weights"):
+            _close(value, target, name, atol=2e-6, rtol=2e-5)
+            continue
+        # Each path has at most five FP32 roundings per term. With unit roundoff
+        # u = eps/2, the combined error factor 2 * (5u / (1 - 5u)) is below 6 eps.
+        error = 6 * torch.finfo(torch.float32).eps * scale
+        lower, upper = (target - error).bfloat16(), (target + error).bfloat16()
+        assert value.dtype == torch.bfloat16 and value.shape == target.shape, name
+        outside = ~((value >= lower) & (value <= upper))
+        if outside.any():
+            indices = outside.nonzero()
+            index = tuple(indices[0].tolist())
+            raise AssertionError(
+                f"{name}: {indices.size(0)} values outside the BF16 rounding interval. "
+                f"First at {index}: actual={value[index].item()}, "
+                f"interval=[{lower[index].item()}, {upper[index].item()}], fp32_target={target[index].item()}"
+            )
 
 
 def _gate_reference(x: torch.Tensor, kv: torch.Tensor, q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
@@ -154,13 +205,10 @@ def _gate_reference(x: torch.Tensor, kv: torch.Tensor, q: torch.Tensor, k: torch
 
 @pytest.fixture(scope="module")
 def process_group(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
-    if int(os.environ.get("WORLD_SIZE", "1")) > 1:
-        torch.distributed.init_process_group("nccl", timeout=timedelta(seconds=90))
-    else:
-        rendezvous = tmp_path_factory.mktemp("engram_dist") / "rendezvous"
-        torch.distributed.init_process_group(
-            "nccl", init_method=f"file://{rendezvous}", rank=0, world_size=1, timeout=timedelta(seconds=90)
-        )
+    rendezvous = tmp_path_factory.mktemp("engram_dist") / "rendezvous"
+    torch.distributed.init_process_group(
+        "nccl", init_method=f"file://{rendezvous}", rank=0, world_size=1, timeout=timedelta(seconds=90)
+    )
     try:
         yield
     finally:
@@ -224,22 +272,20 @@ def _engram_config(path: Path, tp: int, cp: int) -> TransformerConfig:
     return config
 
 
-@pytest.mark.parametrize("mode", ["local", "cp", "tp_sp"])
-@pytest.mark.parametrize("segments", [(7, 1, 11), (3, 1, 5)], ids=["cross_cp_boundary", "padding_only_rank"])
-def test_engram_thd_gpu_forward_and_gradients(
-    process_group: None, tmp_path: Path, mode: str, segments: tuple[int, ...]
-) -> None:
+def _check_engram_thd(path: Path, mode: str, segments: tuple[int, ...]) -> None:
+    """Check one Engram THD case in an initialized local or two-rank group."""
     from relax.models.deepseekv41.thd.layout import ThdLayout
 
     world = torch.distributed.get_world_size()
-    if (mode == "local" and world != 1) or (mode != "local" and world != 2):
-        pytest.skip("local requires one worker; CP/TP-SP require two torchrun workers")
+    expected_world = 1 if mode == "local" else 2
+    if world != expected_world:
+        raise ValueError(f"Engram THD mode {mode!r} requires {expected_world} worker(s), got {world}")
     tp, cp = (2 if mode == "tp_sp" else 1), (2 if mode == "cp" else 1)
     parallel_state.initialize_model_parallel(tensor_model_parallel_size=tp, context_parallel_size=cp)
     try:
         model_parallel_cuda_manual_seed(41017)
-        values, scales = _checkpoint(tmp_path)
-        config = _engram_config(tmp_path, tp, cp)
+        values, scales = _checkpoint(path)
+        config = _engram_config(path, tp, cp)
         module = DeepSeekV41Engram(
             config, 0, parallel_state.get_tensor_model_parallel_group(), parallel_state.get_context_parallel_group()
         ).cuda()
@@ -307,3 +353,8 @@ def test_engram_thd_gpu_forward_and_gradients(
             )
     finally:
         parallel_state.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("segments", [(7, 1, 11), (3, 1, 5)], ids=["cross_cp_boundary", "padding_only_rank"])
+def test_engram_thd_gpu_forward_and_gradients(process_group: None, tmp_path: Path, segments: tuple[int, ...]) -> None:
+    _check_engram_thd(tmp_path, "local", segments)

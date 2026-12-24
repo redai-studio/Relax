@@ -176,6 +176,21 @@ def test_kimi_k3_reward_loads_custom_path(response: str, label: str, expected: f
 
 
 @pytest.mark.parametrize(
+    "benchmark,response,label,expected",
+    [
+        ("mathvista_testmini", native_final("1.20"), '{"answer": "1.2", "precision": 1}', 1.0),
+        ("mmmu_validation", native_final("B"), '{"answer": "B", "choices": ["5", "7"], "correct_index": 1}', 1.0),
+        ("mmmu_validation", "<|open|>response<|sep|>B", '{"answer": "B"}', 0.0),
+    ],
+)
+def test_kimi_k3_eval_scores_structured_labels(benchmark: str, response: str, label: str, expected: float) -> None:
+    from relax.utils.types import Sample
+
+    sample = Sample(response=response, label=label, metadata={"eval_benchmark": benchmark})
+    assert _reward_module.reward_func(SimpleNamespace(), sample) == expected
+
+
+@pytest.mark.parametrize(
     "response,label,expected",
     [
         (native_final("7"), "7", 1.0),

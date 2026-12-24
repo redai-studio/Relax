@@ -120,6 +120,9 @@ def quantization_args(tmp_path):
     return Namespace(
         hf_checkpoint=str(checkpoint),
         sglang_hf_checkpoint=None,
+        sglang_dtype="auto",
+        debug_train_only=False,
+        fp16=False,
         sglang_json_model_override_args=None,
         sglang_config=None,
         sglang_quantization=None,
@@ -188,7 +191,10 @@ def test_rollout_quantization_matches_receiver_text_config(
         [("receiver", str(path), json.dumps(overrides), requested_quantization)],
     )
     assert (actual["quant_method"] if actual else None) == receiver.quantization == ("fp8" if keeps_fp8 else None)
-    assert actual == (expected if keeps_fp8 else None)
+    if keeps_fp8:
+        assert {k: v for k, v in actual.items() if not k.startswith("_")} == expected
+    else:
+        assert actual is None
 
 
 def test_receiver_reuses_shard_headers_without_reusing_group_overrides(
@@ -257,4 +263,47 @@ def test_receiver_mode_names_preserve_dense_block_fp8_layout(quantization_args, 
     actual = resolve_receiver_quantization_config(
         quantization_args, SimpleNamespace(), [("receiver", str(path), None, method)]
     )
-    assert actual == expected
+    assert {k: v for k, v in actual.items() if not k.startswith("_")} == expected
+
+
+@pytest.mark.parametrize(
+    "config,fp16,group,packed",
+    [
+        ({"dtype": "bfloat16", "text_config": {"model_type": "qwen3_vl_text"}}, False, {}, True),
+        ({"thinker_config": {"torch_dtype": "bfloat16", "text_config": {"hidden_size": 512}}}, False, {}, True),
+        ({"dtype": "bfloat16", "text_config": {"torch_dtype": "float16"}}, False, {}, False),
+        ({"dtype": "bfloat16"}, True, {}, False),
+        ({"dtype": "bfloat16"}, True, {"dtype": "bfloat16"}, True),
+    ],
+)
+def test_fp8_receiver_dtype_selects_scale_layout(quantization_args, monkeypatch, config, fp16, group, packed):
+    import torch
+
+    pytest.importorskip("sglang.srt.configs.model_config")
+    from relax.backends.megatron.weight_conversion.processors import quantizer_fp8 as qf
+
+    args = quantization_args
+    args.fp16 = fp16
+    args.sglang_fp8_gemm_runner_backend = "deep_gemm"
+    quant = {"quant_method": "fp8", "activation_scheme": "dynamic", "weight_block_size": [128, 128]}
+    overrides = json.dumps({**config, "quantization_config": quant})
+    resolved = resolve_receiver_quantization_config(
+        args, None, [("policy", args.hf_checkpoint, overrides, None)], engine_overrides={"policy": group}
+    )
+
+    # Simulate Blackwell and the GPU kernels, keeping the actual sender dispatch.
+    weight = torch.ones(128, 512, dtype=torch.bfloat16)
+    blocks = torch.ones(1, 4)
+
+    def requires_packing(*, output_dtype, **_):
+        assert output_dtype == (torch.bfloat16 if packed else torch.float16)
+        return output_dtype == torch.bfloat16
+
+    monkeypatch.setattr(qf, "should_deepgemm_weight_requant_ue8m0", requires_packing)
+    monkeypatch.setattr(qf, "blockwise_cast_to_fp8_triton", lambda *_: (weight, blocks))
+    monkeypatch.setattr(qf, "quant_weight_ue8m0", lambda *_args, **_kw: (weight, blocks))
+    monkeypatch.setattr(qf, "transform_scale_ue8m0", lambda scale, mn: torch.ones(mn, 1, dtype=torch.int32))
+    name = "module.module.decoder.layers.0.self_attention.linear_proj.weight"
+    converted = [("model.layers.0.self_attn.o_proj.weight", weight)]
+    scale = qf.quantize_params_fp8(args, name, converted, resolved)[1][1]
+    assert (scale.dtype, scale.shape) == ((torch.int32, (128, 1)) if packed else (torch.float32, (1, 4)))

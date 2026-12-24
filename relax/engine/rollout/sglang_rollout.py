@@ -24,6 +24,7 @@ from relax.distributed.ray.rollout import _log_rollout_data
 from relax.distributed.replay_manager import references_enabled, replay_data_manager, rollout_kinds
 from relax.distributed.replay_manager.backend.sglang import (
     discard_failed_generation,
+    generation_retry_payload,
     post_generation_request,
     track_custom_replay_outputs,
 )
@@ -37,6 +38,7 @@ from relax.engine.rewards.async_eval import (
 )
 from relax.engine.rollout import on_policy_distillation as opd
 from relax.engine.rollout.base_types import RolloutFnEvalOutput, RolloutFnTrainOutput, request_slots
+from relax.engine.rollout.eval_overlap import eval_progress, overlaps_eval, wait_for_scheduled_eval
 from relax.engine.rollout.partial_genrm import PartialGenRM, PartialGenRMAborted
 from relax.engine.rollout.request_permit import GenerationAborted, InferencePermitManager
 from relax.engine.rollout.transfer_tasks import _await_with_transfers, _cancel_after_error, _settle_after_error
@@ -63,14 +65,21 @@ from relax.utils.data.processor_pool import ProcessorPool, prepare_mm_inputs_for
 from relax.utils.genrm_metrics import GenRMMetrics, collect_genrm_metrics
 from relax.utils.http_utils import (
     get_router_worker_urls,
+    is_abort_acknowledged,
     is_expected_sglang_499,
     is_router_no_available_workers,
+    is_router_upstream_failure,
     post,
     router_routing_policies,
+    router_uses_pd_disaggregation,
 )
 from relax.utils.logging_utils import get_logger
 from relax.utils.misc import SingletonMeta, load_function
-from relax.utils.profile_utils import start_sglang_profile, stop_sglang_profile
+from relax.utils.profile_utils import (
+    dump_sglang_memory_snapshots,
+    start_sglang_profile,
+    stop_sglang_profile,
+)
 from relax.utils.s3_model_loader import prepare_model_maybe_update_args
 from relax.utils.sampling_mask import RolloutSamplingMask
 from relax.utils.sampling_replay import (
@@ -156,6 +165,7 @@ class GenerateState(metaclass=SingletonMeta):
                     logger.warning(f"Failed to create ProcessorPool, falling back to ThreadPoolExecutor: {e}")
 
         capacity = args.sglang_server_concurrency * args.rollout_num_gpus // args.rollout_num_gpus_per_engine
+        self.eval_abort_lock = asyncio.Lock()
         self.permit_manager = InferencePermitManager(capacity)
         # Backward-compatible alias: same underlying semaphore, so the session-level
         # lock path behaves exactly as before. Custom multi-turn rollouts should use
@@ -205,7 +215,7 @@ class GenerateState(metaclass=SingletonMeta):
         docs/{zh,en}/guide/customize-training.md.
         """
         _ensure_not_holding_session_lock()
-        return self.permit_manager.permit(abort_check=lambda: self.aborted)
+        return self.permit_manager.permit(abort_check=lambda: self.aborted and not _dispatch_evaluation.get())
 
     async def post_generate(self, url: str, payload: dict, headers: dict | None = None) -> dict:
         """Acquire a per-request permit, honor abort, then POST to the engine.
@@ -378,39 +388,106 @@ def _decode_rollout_indexer_topk(meta_info: dict[str, Any], num_rows: int) -> np
     return values.reshape(num_rows, values.size // num_rows)
 
 
+async def _abort_for_resample(args: Namespace, url: str, rid: str) -> None:
+    # Use a separate control connection even when all generation slots are busy.
+    async with httpx.AsyncClient(trust_env=False) as client:
+        workers = await get_router_worker_urls(url.removesuffix("/generate"), client=client)
+        if not workers:
+            raise RuntimeError(f"No SGLang workers to confirm abort for {rid}")
+        # Resolving a shared admin key may block on ray.get or file I/O.
+        headers = await asyncio.to_thread(get_engine_admin_headers, args)
+        replies = await asyncio.gather(
+            *(
+                post(f"{worker}/abort_request", {"rid": rid}, headers=headers, client=client, max_retries=1)
+                for worker in workers
+            ),
+            return_exceptions=True,
+        )
+        for worker, reply in zip(workers, replies, strict=True):
+            if isinstance(reply, BaseException):
+                raise reply
+            if not is_abort_acknowledged(reply):
+                raise RuntimeError(f"SGLang worker {worker} did not acknowledge the abort for {rid}")
+
+
 async def _post_generation(
     args: Namespace, state: "GenerateState", url: str, payload: dict, headers: dict | None, evaluation: bool
 ) -> Any:
+    if "rid" not in payload:
+        payload = {**payload, "rid": uuid.uuid4().hex}
     headers = tracing.inject_context(headers)
     router_recovery_enabled = not evaluation and args.fully_async
-    for attempt in range(2):
-        if attempt and state.abort_event.is_set():
+    max_resamples = getattr(args, "rollout_max_resamples", 1)
+    resamples = 0
+    waited_for_workers = False
+    abort_event = getattr(state, "abort_event", None)
+    cancelling = getattr(asyncio.current_task(), "cancelling", None)
+
+    def check_cancelled() -> None:
+        if cancelling is not None and cancelling():
+            raise asyncio.CancelledError
+        if not evaluation and abort_event is not None and abort_event.is_set():
             raise GenerationAborted
+
+    async def send(url, payload, **kwargs):
+        # Opening a Replay attempt may have yielded to a weight sync.
+        if resamples or waited_for_workers:
+            check_cancelled()
+        return await post(url, payload, **kwargs)
+
+    while True:
         try:
             return await post_generation_request(
                 replay_data_manager,
-                post,
+                send,
                 url,
                 payload,
                 headers=headers,
                 fail_fast_no_workers=router_recovery_enabled,
-                retry_after_no_workers=bool(attempt),
             )
         except httpx.HTTPStatusError as error:
             if not evaluation and is_expected_sglang_499(error):
                 raise GenerationAborted from error
-            if not router_recovery_enabled or not is_router_no_available_workers(error):
+            if is_router_upstream_failure(error):
+                rid = payload["rid"]
+                if (
+                    resamples >= max_resamples
+                    or not rid
+                    or router_uses_pd_disaggregation(args)
+                    or getattr(error, "__notes__", ())
+                ):
+                    # A failed Replay close leaves a note on the original HTTP error.
+                    raise
+                check_cancelled()
+                try:
+                    await asyncio.wait_for(_abort_for_resample(args, url, rid), timeout=10.0)
+                except Exception as cleanup:
+                    if hasattr(error, "add_note"):
+                        error.add_note(f"Cannot confirm SGLang abort for {rid}: {cleanup!r}")
+                    raise error from cleanup
+                check_cancelled()
+                payload = generation_retry_payload(payload, after_no_workers=False)
+                resamples += 1
+                logger.warning(
+                    "SGLang upstream send failed, resampling %d/%d after abort: %s -> %s",
+                    resamples,
+                    max_resamples,
+                    rid,
+                    payload["rid"],
+                )
+                continue
+            if not router_recovery_enabled or abort_event is None or not is_router_no_available_workers(error):
                 raise
-            if state.abort_event.is_set():
-                raise GenerationAborted from error
-            if attempt:
+            check_cancelled()
+            if waited_for_workers:
                 raise RuntimeError("SGLang router still has no available workers after recovery wait") from error
             wait_s = float(getattr(args, "router_cb_timeout_duration_secs", 60)) + 2
             logger.warning("SGLang router has no available workers; retrying generation once after %.1fs", wait_s)
             try:
-                await asyncio.wait_for(state.abort_event.wait(), timeout=wait_s)
+                await asyncio.wait_for(abort_event.wait(), timeout=wait_s)
             except asyncio.TimeoutError:
-                pass
+                waited_for_workers = True
+                payload = generation_retry_payload(payload, after_no_workers=True)
             else:
                 raise GenerationAborted from error
 
@@ -749,7 +826,7 @@ async def _dispatch_generate(
     manages_permit = bool(getattr(custom_generate_func, "manages_inference_permit", False))
 
     async def _run() -> Sample | list[Sample]:
-        if state.aborted:
+        if state.aborted and not evaluation:
             sample.status = Sample.Status.ABORTED
             return sample
         with state.dp_rank_context() as _:
@@ -1181,7 +1258,8 @@ async def _generate_rollout_async(
     carry_across_steps = args.fully_async or args.partial_rollout
 
     is_final_backfill = args.fully_async and rollout_id >= args.num_rollout
-    strict_fill_current = args.fully_async and args.max_staleness == 0
+    # An eval boundary cannot borrow the next rollout to finish this batch.
+    strict_fill_current = args.fully_async and (args.max_staleness == 0 or wait_for_scheduled_eval(args, rollout_id))
 
     # target_data_size = how many groups this step COMMITS to the transfer queue:
     # current-partition target (rollout_batch_size) + previous-partition backfill
@@ -1464,6 +1542,10 @@ async def _generate_rollout_async(
     # Stop SGLang profiling if enabled (no-op if num_steps was set — SGLang auto-stops)
     await stop_sglang_profile(args, rollout_id)
 
+    # Dump the SGLang engines' memory snapshots once the requested number of
+    # rollout steps has finished (no-op when --record-memory-history is off).
+    await dump_sglang_memory_snapshots(args, rollout_id)
+
     sample = data[-1][0]
     logger.info(
         f"Finish rollout: {[str(sample.prompt) + sample.response]}, label: {str(sample.label)[:100]}, reward: {sample.reward}",
@@ -1477,7 +1559,12 @@ async def _generate_rollout_async(
 
     # there are still some unfinished requests, abort them
     # abort() returns (aborted_samples, completed_protected_samples)
-    new_aborted, completed_protected = await abort(args, rollout_id)
+    if overlaps_eval(args):
+        # abort_all affects every request on the worker, including eval.
+        async with state.eval_abort_lock:
+            new_aborted, completed_protected = await abort(args, rollout_id)
+    else:
+        new_aborted, completed_protected = await abort(args, rollout_id)
     for group in new_aborted + completed_protected:
         if not carry_across_steps:
             await replay_data_manager.discard_async(group)
@@ -1599,6 +1686,15 @@ EVAL_PROMPT_DATASET = {}
 
 async def eval_rollout(args: Namespace, rollout_id: int) -> tuple[RolloutFnEvalOutput, list[list[Sample]]]:
     state = GenerateState(args)
+    if overlaps_eval(args):
+        async with state.eval_abort_lock:
+            return await _eval_datasets(args, rollout_id, state)
+    return await _eval_datasets(args, rollout_id, state)
+
+
+async def _eval_datasets(
+    args: Namespace, rollout_id: int, state: GenerateState
+) -> tuple[RolloutFnEvalOutput, list[list[Sample]]]:
     # Increment evaluating counter so that abort() knows to wait for eval to finish.
     # This prevents abort_all from killing in-flight eval requests on SGLang workers.
     state.evaluating += 1
@@ -1649,6 +1745,9 @@ async def eval_rollout_single_dataset(
             system_prompt=args.system_prompt,
         )
     dataset = EVAL_PROMPT_DATASET[cache_key]
+    admission = eval_progress.get()
+    if admission is not None:
+        admission.register(len(dataset.samples) * dataset_cfg.n_samples_per_eval_prompt)
 
     base_sampling_params = dict(
         temperature=dataset_cfg.temperature,
@@ -1691,6 +1790,8 @@ async def eval_rollout_single_dataset(
         pbar = tqdm(total=len(tasks), desc=f"Eval {dataset_cfg.name}", disable=not do_print)
         for coro in asyncio.as_completed(tasks):
             group = await coro
+            if admission is not None:
+                admission.advance(dataset_cfg.n_samples_per_eval_prompt)
             pbar.update(1)
             if do_print and group:
                 sample = group[0]
@@ -1727,6 +1828,8 @@ async def eval_rollout_single_dataset(
         pbar = tqdm(total=len(tasks), desc=f"Eval {dataset_cfg.name}", disable=not do_print)
         for coro in asyncio.as_completed(tasks):
             sample = await coro
+            if admission is not None:
+                admission.advance()
             if do_print:
                 logger.info(
                     "eval_rollout_single_dataset example data: "

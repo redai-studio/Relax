@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from io import BytesIO
 from math import ceil
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from app.prompt import (
     INITIALIZATION_CODE_TEMPLATE,
@@ -32,9 +32,12 @@ from app.prompt import (
 )
 from app.sandboxes.base import BaseSandboxSession, SandboxCapability
 from app.sandboxes.exceptions import SandboxError
-from app.sandboxes.executor import SandboxExecutor
 from app.search_utils import image_search, search
 from PIL import Image, UnidentifiedImageError
+
+
+if TYPE_CHECKING:
+    from app.sandboxes.executor import SandboxExecutor
 
 
 logger = logging.getLogger(__name__)

@@ -4,7 +4,7 @@
 import importlib
 import inspect
 from contextlib import contextmanager
-from functools import wraps
+from dataclasses import replace
 from types import MethodType
 
 from relax.utils.logging_utils import get_logger
@@ -115,6 +115,18 @@ def configure_model(config, text_config):
     """Resolve explicit backends before constructing the model skeleton."""
     options = config.relax_performance
     distributed = config.distributed
+    if options.attention_implementation == "ascendc_grouped":
+        if distributed.tensor_parallel_size != 1:
+            raise ValueError("Grouped QSA currently requires TP=1")
+        if any(getattr(distributed, name, 1) != 1 for name in ("kv_allgather_parallel_size", "kcp_parallel_size")):
+            raise ValueError("Grouped QSA supports Ulysses only")
+        from .performance_ops.qsa_grouped_ascendc import binding
+
+        binding()
+    if options.qhc_implementation == "ascendc":
+        from .performance_ops.qhc_ascendc import load_qhc
+
+        load_qhc()
     if distributed.ulysses_parallel_size > 1 and (
         options.qsa_indexer_implementation == "ascendc" or options.attention_implementation == "npu"
     ):
@@ -134,8 +146,13 @@ def configure_model(config, text_config):
         if quantization_plan is not None and (quantization_plan.converters or quantization_plan.quant_recipe):
             raise ValueError("MegaMoE does not support the quantization plan")
         distributed.ep_plan.dispatcher = "custom_megamoe_forward"
+    cp_plan = getattr(distributed, "cp_plan", None)
+    for name in ("qsa_sparse_gather", "qsa_cp_query_chunk_size"):
+        value = getattr(cp_plan, name, None)
+        if value is not None:
+            setattr(text_config, name, value)
     text_config.skip_gdn_recompute = options.skip_gdn_recompute
-    if options.attention_implementation == "npu":
+    if options.attention_implementation in ("npu", "ascendc_grouped"):
         import torch_npu  # noqa: F401
         from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS
         from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
@@ -153,10 +170,14 @@ def configure_model(config, text_config):
             raise RuntimeError("AscendC causal_conv1d is not available in this runtime")
         text_config.causal_conv1d_implementation = "triton"
     if options.gdn_implementation != "auto":
-        from fsdp_turbo.ops.registry import register_op
+        from fsdp_turbo.ops.config import OpsConfig
+        from fsdp_turbo.ops.registry import get_ops_backend_config, set_ops_backend_config
 
         if options.gdn_implementation == "ascendc":
-            from fsdp_turbo.ops.npu.chunk_gdn_ascendc import chunk_gdn_ascendc as implementation
+            # Fail fast when the AscendC backend is unavailable in this runtime.
+            implementation = importlib.import_module(
+                "fsdp_turbo.ops.chunk_gated_delta_rule.chunk_gated_delta_rule_ascendc"
+            ).chunk_gated_delta_rule_ascendc
         else:
             from fsdp_turbo.ops.fla_compat import stock_chunk_gated_delta_rule
 
@@ -165,15 +186,10 @@ def configure_model(config, text_config):
         if "skip_recompute" not in parameters and options.skip_gdn_recompute:
             raise ValueError("Selected GDN does not explicitly support skip_recompute; disable skip_gdn_recompute")
 
-        @wraps(implementation)
-        def explicit_gdn(*args, **kwargs):
-            if "skip_recompute" not in parameters:
-                # A false option requests no special cache policy; do not pass
-                # it to a backend that has no such argument.
-                kwargs.pop("skip_recompute", None)
-            return implementation(*args, **kwargs)
-
-        register_op("chunk_gated_delta_rule", "npu")(explicit_gdn)
+        # Turbo replaces the process-wide configuration on each call. Keep
+        # any other operator selections when pinning the GDN backend.
+        ops = get_ops_backend_config() or OpsConfig()
+        set_ops_backend_config(replace(ops, chunk_gated_delta_rule=options.gdn_implementation))
     return options
 
 
@@ -265,10 +281,25 @@ def install_model_optimizations(model, config, options):
                 from .performance_ops.context_parallel import causal_conv1d
 
                 module.causal_conv1d_fn = MethodType(causal_conv1d, module)
+        if (
+            name == "Qwen4ExpTextAttention"
+            and config.distributed.ulysses_parallel_size == 1
+            and options.attention_implementation == "ascendc_grouped"
+        ):
+            from .performance_ops.qsa_grouped_local import qsa_grouped_local_forward
+
+            module.forward = MethodType(qsa_grouped_local_forward, module)
         if name == "Qwen4ExpTextAttention" and config.distributed.ulysses_parallel_size > 1:
-            if options.qsa_indexer_implementation == "ascendc" or options.attention_implementation == "npu":
+            if options.qsa_indexer_implementation == "ascendc" or options.attention_implementation in (
+                "npu",
+                "ascendc_grouped",
+            ):
                 from .performance_ops.context_parallel import qsa_forward
 
+                if options.attention_implementation == "ascendc_grouped":
+                    from .performance_ops.context_parallel import qsa_grouped_forward
+
+                    qsa_forward = qsa_grouped_forward
                 module.context_parallel_forward = MethodType(qsa_forward, module)
                 module._relax_cp_npu_attention = options.attention_implementation == "npu"
         if name == "Qwen4ExpTextExperts" and options.moe_implementation == "megamoe":
@@ -282,8 +313,13 @@ def install_model_optimizations(model, config, options):
         elif name == "Qwen4ExpTextRMSNormGated" and options.rmsnormgated_implementation == "triton":
             module.forward = MethodType(_gated_norm, module)
             counts["rmsnormgated"] += 1
-        elif name == "Qwen4ExpTextGatedResidual" and options.qhc_implementation == "triton":
-            module.forward = MethodType(_qhc, module)
+        elif name == "Qwen4ExpTextGatedResidual" and options.qhc_implementation in ("triton", "ascendc"):
+            forward = _qhc
+            if options.qhc_implementation == "ascendc":
+                from .performance_ops.qhc_ascendc import qhc_forward
+
+                forward = qhc_forward
+            module.forward = MethodType(forward, module)
             counts["qhc"] += 1
         elif (
             name == "Qwen4ExpTextRMSNorm"
@@ -311,7 +347,7 @@ def install_model_optimizations(model, config, options):
         ("megamoe", options.moe_implementation == "megamoe"),
         ("rmsnormgated", options.rmsnormgated_implementation == "triton"),
         ("grouped_rmsnorm", options.grouped_rmsnorm_implementation == "triton"),
-        ("qhc", options.qhc_implementation == "triton"),
+        ("qhc", options.qhc_implementation in ("triton", "ascendc")),
         ("qsa_indexer", options.qsa_indexer_implementation == "ascendc"),
     ):
         if selected and not counts[key]:

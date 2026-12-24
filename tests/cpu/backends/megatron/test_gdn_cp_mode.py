@@ -485,7 +485,7 @@ def test_headwise_config_requires_heads_divisible_by_tp_times_cp():
 
 
 def test_chunkwise_config_only_requires_heads_divisible_by_tp():
-    """This is what replaces Relax's temporary head-count rewrite hack."""
+    """Chunkwise mode only requires heads divisible by TP, replacing Relax's temporary head-count rewrite hack."""
     cfg = _gdn_config(tensor_model_parallel_size=2, context_parallel_size=16, linear_cp_mode="chunkwise")
     assert cfg.linear_num_key_heads == 16 and cfg.linear_num_value_heads == 32
     # ... but TP divisibility is still enforced: GDN weights stay TP-sharded.

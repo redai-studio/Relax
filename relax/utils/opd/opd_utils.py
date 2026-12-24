@@ -115,7 +115,16 @@ def _mirror_teacher_sglang_server_args(parser: Any) -> None:
                 final_kwargs["dest"] = f"{TEACHER_SGLANG_PREFIX}{original_dest}"
         final_kwargs["default"] = argparse.SUPPRESS
 
-        old_add_argument(*final_name_or_flags, **final_kwargs)
+        try:
+            old_add_argument(*final_name_or_flags, **final_kwargs)
+        except TypeError as exc:
+            # SGLang's deprecated-action classes set their own
+            # default=SUPPRESS inside __init__; forwarding another default
+            # raises "multiple values for keyword argument 'default'".
+            if "multiple values for keyword argument 'default'" not in str(exc):
+                raise
+            final_kwargs.pop("default", None)
+            old_add_argument(*final_name_or_flags, **final_kwargs)
 
     parser.add_argument = new_add_argument_wrapper
     try:
@@ -151,6 +160,7 @@ def build_teacher_overrides(args: Any, colocate_sync: bool = False) -> dict[str,
             dtype="bfloat16",
             load_format="auto",
             dp_size=1,
+            attn_dp_size=1,
             pp_size=1,
             ep_size=1,
             quantization=None,
@@ -170,6 +180,11 @@ def build_teacher_engine_args(args: Any, overrides: dict[str, object]) -> Any:
     teacher_args.use_rollout_routing_replay = False
     teacher_args.use_rollout_indexer_replay = False
     teacher_args.use_rollout_mm_embedding_replay = False
+    # Memory-history dumps fan out through the rollout router, which the
+    # standalone teacher never joins: recording would only carry the
+    # stacks="all" overhead to the end of the job. GenRM gets the same
+    # treatment in GenRMEngine.init().
+    teacher_args.record_memory_history = False
     for key, value in overrides.items():
         setattr(teacher_args, f"sglang_{key}", value)
     return teacher_args
@@ -319,7 +334,8 @@ def _start_shared_teacher(
 
     teacher_args = copy.copy(args)
     teacher_args.teacher_hf_checkpoint = routes[initial]
-    teacher_args.teacher_sglang_disable_cuda_graph = True
+    teacher_args.teacher_sglang_disable_decode_cuda_graph = True
+    teacher_args.teacher_sglang_disable_prefill_cuda_graph = True
     total_gpus = args.resource["teacher"][1]
     gpus_per_engine = args.teacher_num_gpus_per_engine or total_gpus
     replicas = total_gpus // gpus_per_engine

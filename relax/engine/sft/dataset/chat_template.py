@@ -842,12 +842,12 @@ def _prepare_chat_messages(
 
 
 def _empty_think_region_end(rendered_text: str, content_start: int, span_end: int) -> int:
-    """If the assistant content at ``content_start`` opens with a `<think>`
+    r"""If the assistant content at ``content_start`` opens with a `<think>`
     block whose inner text is empty/whitespace, return the char offset just
     past the closing `</think>` and any trailing whitespace (so the whole
     empty-think region can be kept out of the loss). Otherwise return -1.
 
-    Handles both `<think>\\n\\n</think>` (Qwen3.5 non-thinking default) and
+    Handles both `<think>\n\n</think>` (Qwen3.5 non-thinking default) and
     `<think></think>`. Only the region up to ``span_end`` is considered.
     """
     if rendered_text[content_start : content_start + len(_THINK_OPEN_TAG)] != _THINK_OPEN_TAG:

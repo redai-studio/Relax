@@ -17,7 +17,7 @@ from tests.cpu.core.controller_test_utils import load_controller_with_stubbed_de
 def _elastic_args(tmp_path, **kwargs):
     config_path = tmp_path / "autoscaler.yaml"
     config_path.write_text("enabled: true\n")
-    values = {"autoscaler_config": str(config_path), "enable_affinity": True}
+    values = {"autoscaler_config": str(config_path), "enable_affinity": True, "train_backend": "megatron"}
     values.update(kwargs)
     return Namespace(**values)
 
@@ -231,6 +231,8 @@ def test_rollout_manager_records_startup_after_resolving_epoch_cap(
         reward_key=None,
         autoscaler_config=None,
         enable_affinity=True,
+        advantage_estimator="grpo",
+        train_backend="megatron",
     )
 
     placement_group_module.create_rollout_manager(args, "pg")

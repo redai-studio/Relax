@@ -8,6 +8,7 @@ import math
 import os
 from argparse import Namespace
 from pathlib import Path
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -400,6 +401,47 @@ def compute_policy_loss(
     return pg_losses, clipfrac
 
 
+def vanilla_tis_function(
+    args,
+    *,
+    pg_loss: torch.Tensor,
+    train_log_probs: list[torch.Tensor],
+    rollout_log_probs: list[torch.Tensor],
+    loss_masks: list[torch.Tensor],
+    **kwargs: Any,
+) -> tuple[torch.Tensor, list[torch.Tensor], dict[str, torch.Tensor]]:
+    """Truncated Importance Sampling (TIS) reweighting shared by the training
+    backends.
+
+    Weights are ``clamp(exp(train_logp - rollout_logp), tis_clip_low, tis_clip)`` applied to the
+    per-token policy loss; masks are returned unchanged. Custom TIS/rejection-sampling functions
+    loaded via ``--custom-tis-function-path`` share this call signature and may return modified
+    masks (rejection sampling) and rewrite their inputs in place; the caller keeps aggregating
+    diagnostics over the original masks and hands the callback isolated tensor copies.
+    """
+    rollout_log_probs = torch.cat(rollout_log_probs, dim=0)
+    train_log_probs = torch.cat(train_log_probs, dim=0)
+
+    log_ratio = train_log_probs - rollout_log_probs
+    tis = torch.exp(log_ratio)
+    tis_abs = (tis - 1).abs()
+    tis_weights = torch.clamp(
+        tis, min=float(getattr(args, "tis_clip_low", 0.0)), max=float(getattr(args, "tis_clip", 2.0))
+    )
+    tis_clipfrac = (tis_weights != tis).float()
+    # K3 KL ≈ E[exp(log_ratio) - log_ratio - 1]; direct KL = E[log π_rollout - log π_train].
+    mismatch_k3_kl = tis - log_ratio - 1
+    mismatch_kl = -log_ratio
+    metrics = {
+        "tis": tis.clone().detach(),
+        "tis_clipfrac": tis_clipfrac.clone().detach(),
+        "tis_abs": tis_abs.clone().detach(),
+        "mismatch_kl": mismatch_kl.clone().detach(),
+        "mismatch_k3_kl": mismatch_k3_kl.clone().detach(),
+    }
+    return pg_loss * tis_weights, loss_masks, metrics
+
+
 # ── M2PO: Second-Moment Trust Policy Optimization ──────────────────────────
 # Adapted from https://github.com/Infini-AI-Lab/M2PO (Apache 2.0)
 # Paper: "Prosperity before Collapse" (NeurIPS 2025), https://arxiv.org/abs/2510.01161
@@ -558,7 +600,10 @@ class _VocabParallelLogProbEntropy(torch.autograd.Function):
         sum_softmax_times_logits = vocab_parallel_logits.new_empty((0,))
 
         def sum_softmax_logits(softmax: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
-            if softmax.is_cuda:
+            # Test the device type, not ``is_cuda``: transfer_to_npu (imported by
+            # megatron_adaptor) answers True for NPU tensors, which would send
+            # Ascend down the CUDA branch below and pay a [N, 1, vocab] bmm.
+            if softmax.device.type == "cuda":
                 # Avoid materializing the full [seq_len, vocab] product buffer.
                 return torch.einsum("ij,ij->i", softmax, logits).unsqueeze(-1)
             return (softmax * logits).sum(dim=-1, keepdim=True)
@@ -690,6 +735,23 @@ def _calculate_log_probs_and_entropy_chunk(
     with_entropy_grad: bool = True,
     log_prob_keep_mask: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    from relax.utils.env import Envs
+
+    if Envs.RELAX_FUSED_LOGPROB_ENTROPY and log_prob_keep_mask is None:
+        from relax.utils.training.fused_logprob_entropy import (
+            fused_vocab_parallel_logprob_entropy,
+            is_fused_logprob_entropy_supported,
+        )
+
+        if is_fused_logprob_entropy_supported(logits, log_prob_keep_mask):
+            return fused_vocab_parallel_logprob_entropy(
+                logits,
+                tokens,
+                tp_group,
+                with_entropy=with_entropy,
+                with_entropy_grad=with_entropy_grad,
+            )
+
     log_prob, entropy = _VocabParallelLogProbEntropy.apply(
         logits,
         tokens,

@@ -127,7 +127,9 @@ def should_run_periodic_action(
         return True
 
     step = rollout_id + 1
-    return (step % interval == 0) or (num_rollout_per_epoch is not None and step % num_rollout_per_epoch == 0)
+    return (step % interval == 0) or (
+        num_rollout_per_epoch is not None and num_rollout_per_epoch > 0 and step % num_rollout_per_epoch == 0
+    )
 
 
 class Box:
@@ -176,7 +178,7 @@ def _chunk_by_size(objects: Iterable[Any], compute_size: Callable[[Any], int], c
         yield bucket
 
 
-@lru_cache()
+@lru_cache
 def get_hf_config(hf_checkpoint: str):
     from transformers import AutoConfig
 

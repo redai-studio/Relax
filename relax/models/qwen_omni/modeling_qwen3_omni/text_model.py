@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 
-from typing import Literal, Optional
+from typing import Literal
 
 from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.text_model import Qwen3VLGPTModel
 from megatron.bridge.models.transformer_config import TransformerConfig
@@ -31,9 +31,9 @@ class Qwen3OmniGPTModel(Qwen3VLGPTModel):
         rope_scaling: bool = False,
         rope_scaling_factor: float = 8.0,
         scatter_embedding_sequence_parallel: bool = True,
-        seq_len_interpolation_factor: Optional[float] = None,
-        mtp_block_spec: Optional[ModuleSpec] = None,
-        vp_stage: Optional[int] = None,
+        seq_len_interpolation_factor: float | None = None,
+        mtp_block_spec: ModuleSpec | None = None,
+        vp_stage: int | None = None,
         pg_collection=None,
     ) -> None:
         super().__init__(

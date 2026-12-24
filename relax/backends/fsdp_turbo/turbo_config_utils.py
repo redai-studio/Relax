@@ -71,7 +71,92 @@ def load_turbo_config(source: str | None) -> "FSDPTurboConfig":
         # FSDPTurbo's ModelConfig drops unknown keys; preserve this Relax-side
         # qwen4_exp override so the actor can apply it before model construction.
         config.model.ple_layer_ids = model_payload["ple_layer_ids"]
+    for _flag in (
+        "mtp_detach_embedding",
+        "mtp_detach_backbone",
+        "mtp_detach_lm_head",
+        "npu_fused_attention",
+        "use_fused_clipped_swiglu",
+    ):
+        # The inline-JSON path (and ModelConfig versions without these fields)
+        # drops unknown keys; preserve these Relax-side switches on both paths.
+        if _flag in model_payload and model_payload[_flag] is not None:
+            setattr(config.model, _flag, bool(model_payload[_flag]))
+    for _key in ("dsa_implementation", "indexer_implementation"):
+        if _key in model_payload and model_payload[_key] is not None:
+            setattr(config.model, _key, str(model_payload[_key]))
     return config
+
+
+def read_turbo_payload(source: str) -> dict:
+    """Read Relax scheduling options without importing the training backend."""
+    if source.endswith(_YAML_SUFFIXES) or os.path.exists(source):
+        import yaml
+
+        with open(source, encoding="utf-8") as file:
+            payload = yaml.safe_load(file)
+    else:
+        payload = json.loads(source)
+    if not isinstance(payload, dict):
+        raise ValueError("Turbo config must be a mapping")
+    return payload
+
+
+def length_round_sampler(args, algo_key: str, dp_size: int):
+    """Return an opt-in sampler, rejecting paths that would bypass its
+    ordering."""
+    if getattr(args, "train_backend", "megatron") != "fsdp_turbo":
+        return None
+    from .performance_config import PerformanceConfig
+
+    payload = read_turbo_payload(args.turbo_config)
+    options = PerformanceConfig.from_dict(payload.get("relax_performance"))
+    # RL train fetches supply their packing geometry to the identity-aware sampler.
+    if algo_key != "sft" and options.use_packing:
+        return None
+    if not options.uses_global_sft_plan:
+        return None
+    mbs = getattr(args, "micro_batch_size", None)
+    if algo_key != "sft" or type(mbs) is not int or mbs <= 0:
+        raise ValueError("sft_length_sorted_rounds requires SFT with a positive integer micro_batch_size")
+    if getattr(args, "n_samples_per_prompt", 1) != 1:
+        raise ValueError("sft_length_sorted_rounds requires n_samples_per_prompt=1")
+    for flag in ("sft_async_prepack", "sft_wholepack", "debug_train_only"):
+        if getattr(args, flag, False):
+            raise ValueError(f"sft_length_sorted_rounds is incompatible with {flag}")
+    from relax.engine.sft.runtime import is_i2i_sft
+
+    if is_i2i_sft(args):
+        raise ValueError("sft_length_sorted_rounds does not support i2i SFT")
+    distributed = payload.get("distributed") or {}
+    unit = int(distributed.get("ulysses_parallel_size") or 1) * int(distributed.get("tensor_parallel_size") or 1)
+    ep = int(distributed.get("expert_parallel_size") or 1)
+    if ep <= 0 or (ep % unit and unit % ep):
+        raise ValueError("Length rounds require nested EP and CP*TP domains")
+    from relax.utils.data.length_sorted_rounds import LengthSortedRoundSampler
+
+    packing = {}
+    if options.use_packing:
+        limit = getattr(args, "max_tokens_per_gpu", None)
+        if type(limit) is not int or limit <= 0:
+            raise ValueError("use_packing with a global SFT plan requires positive max_tokens_per_gpu")
+        if int(distributed.get("tensor_parallel_size") or 1) != 1:
+            raise ValueError("Document packing currently requires TP1")
+        if not getattr(args, "calculate_per_token_loss", False) or not (payload.get("memory") or {}).get("chunk_loss"):
+            raise ValueError("Packed length rounds require per-token loss and chunk loss")
+        with open(os.path.join(args.hf_checkpoint, "config.json"), encoding="utf-8") as file:
+            hf = json.load(file)
+        text_config = hf.get("text_config", hf)
+        # Use the same model-specific padding as the actor, never guess a default.
+        ratio = int(text_config["indexer_compress_ratio"])
+        packing = dict(
+            greedy=options.sft_greedy_packing,
+            sort_rounds=options.sft_length_sorted_rounds,
+            packing_limit=limit,
+            cp_size=int(distributed.get("ulysses_parallel_size") or 1),
+            compress_ratio=ratio,
+        )
+    return LengthSortedRoundSampler(dp_size, args.global_batch_size, max(ep // unit, 1), mbs, **packing)
 
 
 def get_turbo_dp_size(args) -> int:
@@ -175,18 +260,16 @@ def get_turbo_sglang_model_override(source: str, model_path: str, existing: str 
 def validate_turbo_config(config: "FSDPTurboConfig", allow_cp: bool = False, native_cp: bool = False) -> None:
     """Reject unsupported FSDPTurbo plans.
 
-    Ulysses CP is SFT-only: Relax feeds whole batches and the model forward
-    must shard internally, either natively (``native_cp``) or via
-    ``module_patches``. Qwen4 SFT chunked projection also supports Ulysses,
-    with TP=1 and MTP disabled. GRPO, KCP and KV-allgather CP remain
-    unsupported.
+    Qwen4 chunk loss requires TP=1. SFT and packed GRPO also support MTP and
+    Ulysses CP with internal sequence sharding.
     """
     distributed = config.distributed
+    packing = getattr(getattr(config, "relax_performance", None), "use_packing", False)
     if int(getattr(distributed, "kda_p2p_parallel_size", 1) or 1) > 1:
         raise ValueError("fsdp_turbo does not support KDA P2P; keep distributed.kda_p2p_parallel_size=1.")
     if getattr(config.memory, "chunk_loss", False):
-        if not allow_cp or not native_cp:
-            raise ValueError("Relax chunk loss currently requires Qwen4 Exp SFT.")
+        if not native_cp:
+            raise ValueError("Relax chunk loss currently requires Qwen4 Exp.")
         if any(
             int(getattr(distributed, field, 1) or 1) != 1
             for field in (
@@ -196,8 +279,8 @@ def validate_turbo_config(config: "FSDPTurboConfig", allow_cp: bool = False, nat
             )
         ):
             raise ValueError("Relax chunk loss requires TP=1 and supports only Ulysses CP.")
-        if int(getattr(config.model, "mtp_num_layers", 0) or 0):
-            raise ValueError("Relax chunk loss requires MTP disabled.")
+        if not allow_cp and not packing and int(getattr(config.model, "mtp_num_layers", 0) or 0):
+            raise ValueError("GRPO chunk loss does not support MTP without packing.")
     if not allow_cp:
         for field in ("data_parallel_size", "tensor_parallel_size"):
             if int(getattr(distributed, field, 1) or 1) != 1:
@@ -210,11 +293,10 @@ def validate_turbo_config(config: "FSDPTurboConfig", allow_cp: bool = False, nat
         raise ValueError("fsdp_turbo backend does not yet support KV-allgather CP; keep it at 1.")
     ulysses_size = int(getattr(distributed, "ulysses_parallel_size", 1) or 1)
     if ulysses_size > 1:
-        if not allow_cp:
+        if not (allow_cp or packing):
             raise ValueError(
-                "Ulysses context parallel is supported for SFT only (CP-aware loss aggregation in "
-                "backends/fsdp_turbo/model_utils.py); the GRPO logprob/advantage path is not "
-                "CP-aware. Set distributed.ulysses_parallel_size=1 for RL runs."
+                "Ulysses context parallel requires SFT or packed GRPO. "
+                "Set distributed.ulysses_parallel_size=1 for unpacked RL runs."
             )
         if not config.module_patches and not native_cp:
             raise ValueError(
@@ -228,9 +310,8 @@ def validate_turbo_config(config: "FSDPTurboConfig", allow_cp: bool = False, nat
 def validate_fsdp_turbo_args(args) -> None:
     """Validate Relax args without importing ``fsdp_turbo`` during parsing.
 
-    Only colocated, critic-free/KL-free GRPO and SFT are supported. Actor
-    offload is a no-op because sharded weights stay resident; static memory
-    must be budgeted with ``--sglang-mem-fraction-static``.
+    Only colocated, critic-free/KL-free GRPO and SFT are supported. GRPO can
+    offload training shards between phases when FSDP CPU offload is disabled.
     """
     from relax.algorithms import algorithm_needs_critic
 
@@ -281,8 +362,8 @@ def validate_fsdp_turbo_args(args) -> None:
             problems.append("fsdp_turbo weight synchronization requires --sglang-pp-size 1")
         if int(getattr(args, "sglang_dp_size", 1) or 1) != 1:
             problems.append("fsdp_turbo weight synchronization requires --sglang-dp-size 1")
-        if int(getattr(args, "sglang_attn_dp_size", 1) or 1) != 1:
-            problems.append("fsdp_turbo weight synchronization requires --sglang-attn-dp-size 1")
+        # Engine-level DP/PP stay rejected; attention-DP (--sglang-attn-dp-size)
+        # is supported by the sync paths.
         rows = int(args.rollout_batch_size or 0) * int(args.n_samples_per_prompt or 1)
         if rows != int(args.global_batch_size or rows):
             problems.append(
@@ -291,7 +372,10 @@ def validate_fsdp_turbo_args(args) -> None:
             )
         if args.advantage_estimator != "grpo":
             problems.append("only --advantage-estimator grpo is implemented for fsdp_turbo RL")
-        for name in ("normalize_advantages", "use_tis", "use_opd", "use_opsm", "custom_pg_loss_reducer_function_path"):
+        # use_tis is implemented in grpo_microbatch_loss (vanilla TIS plus
+        # --custom-tis-function-path); use_rollout_logprobs + use_tis is
+        # rejected globally in relax_validate_args.
+        for name in ("normalize_advantages", "use_opd", "use_opsm", "custom_pg_loss_reducer_function_path"):
             if getattr(args, name):
                 problems.append(f"--{name.replace('_', '-')} is not implemented for fsdp_turbo RL")
         if args.entropy_coef != 0:
