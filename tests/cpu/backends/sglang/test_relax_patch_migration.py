@@ -4,7 +4,6 @@
 release."""
 
 import ast
-import os
 from importlib import metadata
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -425,13 +424,6 @@ def test_skip_server_warmup_never_freezes_gc_before_http_bind(elastic):
 @pytest.fixture
 def legacy_load_service():
     fastapi = pytest.importorskip("fastapi")
-    if "SGLANG_TEST_SOURCE_ROOT" not in os.environ:
-        try:
-            version = metadata.version("sglang")
-        except metadata.PackageNotFoundError:
-            pytest.skip("Requires installed SGLang or SGLANG_TEST_SOURCE_ROOT")
-        if Version(version) < Version("0.5.21"):
-            pytest.skip("SGLang 0.5.21 migration")
     source = sglang_source_path("srt/entrypoints/http_server.py")
     tree = ast.parse(source.read_text())
     node = next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "get_load")

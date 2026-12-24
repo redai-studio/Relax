@@ -4,7 +4,7 @@
 
 Existing backend tests do not cover NaNs in physical V padding outside varlen
 metadata. These small attention calls require one GPU, without a model load or
-process group. SGLANG_TEST_SOURCE_ROOT can select a patched SGLang source tree.
+process group.
 """
 
 import importlib.util
