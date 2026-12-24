@@ -20,9 +20,17 @@ from relax.utils.opd.opd_utils import build_teacher_engine_args, build_teacher_o
 from tests.cpu.backends.sglang.test_router_registration import sglang_engine_module as sglang_engine_module
 
 
-@pytest.mark.parametrize(("policy", "load_format"), [(True, "dummy"), (False, "dummy"), (True, "auto")])
+@pytest.mark.parametrize(
+    ("policy", "overrides", "error"),
+    [
+        (True, {}, None),
+        (False, {}, None),
+        (True, {"load_format": "auto"}, "dummy initialization"),
+        (True, {"model_path": "other"}, "model_path"),
+    ],
+)
 def test_qwen4_ple_preload_is_scoped_to_policy_engines(
-    monkeypatch, sglang_engine_module, tmp_path, policy, load_format
+    monkeypatch, sglang_engine_module, tmp_path, policy, overrides, error
 ):
     module = sglang_engine_module
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}))
@@ -49,16 +57,17 @@ def test_qwen4_ple_preload_is_scoped_to_policy_engines(
         host="localhost",
         port=8001,
         node_rank=0,
-        model_path=args.hf_checkpoint,
-        load_format=load_format,
+        model_path=f"{tmp_path}/.",
+        load_format="dummy",
         dp_size=1,
         qwen4_preload_ple=True,
     )
+    server.update(overrides)
     monkeypatch.setattr(module, "_compute_server_args", lambda *a, **kw: (server, []))
     monkeypatch.setattr(engine, "get_pid_and_node_id", lambda: {}, raising=False)
     options = dict(skip_router_registration=True, skip_dcs_registration=True)
-    if load_format != "dummy":
-        with pytest.raises(ValueError, match="dummy initialization"):
+    if error:
+        with pytest.raises(ValueError, match=error):
             engine.init("localhost:8000", 8001, 8002, **options)
         launch.assert_not_called()
         return

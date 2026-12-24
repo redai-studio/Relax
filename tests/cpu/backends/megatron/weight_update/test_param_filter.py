@@ -10,6 +10,8 @@ import torch
 from relax.backends.megatron.weight_update.hf_weight_iterator_base import HfWeightIteratorBase
 from relax.backends.megatron.weight_update.param_filter import WeightSyncFilter
 from relax.backends.megatron.weight_update.qwen_ple_filter import frozen_qwen_ple_skip_pattern
+from relax.backends.sglang import should_preload_qwen4_ple
+from relax.utils.model_source import ModelSource
 from tests.cpu.utils.test_arguments_opd_teacher_colocate import arguments_module as _arguments_module_fixture
 
 
@@ -141,6 +143,24 @@ def test_iterator_skips_first_ple_sync_only_for_preloaded_qwen4(
     policy = Iterator(args, [_table_model(buffer=True)], model_type, None).param_filter
     policy.begin(("rollout",), object())
     assert policy.should_skip("decoder.layers.3.per_layer_embedding.ple_embedding.ngram_embedding.weight") is expected
+
+
+@pytest.mark.parametrize(
+    ("source", "receiver", "expected"),
+    [(ModelSource("s3://bucket/qwen4"), None, False), (None, "other", False), (None, ".", True)],
+)
+def test_qwen4_ple_preload_requires_same_local_checkpoint(tmp_path, source, receiver, expected):
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}))
+    args = Namespace(
+        hf_checkpoint=str(tmp_path),
+        model_source=source,
+        sglang_hf_checkpoint=f"{tmp_path}/{receiver}" if receiver else None,
+        sglang_qwen4_preload_ple=True,
+        qwen_ple_skip_frozen_sync=True,
+        sglang_load_format="dummy",
+        rollout_external=False,
+    )
+    assert should_preload_qwen4_ple(args) is expected
 
 
 def test_preloaded_ple_skips_first_rollout_and_replacement_but_not_raw_consumers(monkeypatch):

@@ -11444,7 +11444,7 @@ index 409f932..c28991c 100644
 +        ).last_hidden_state
 
 diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
-index 2439a1d..572baad 100644
+index 2439a1d..e955d88 100644
 --- a/python/sglang/srt/models/qwen4_exp.py
 +++ b/python/sglang/srt/models/qwen4_exp.py
 @@ -2,4 +2,6 @@
@@ -11502,15 +11502,19 @@ index 2439a1d..572baad 100644
 +                    round_sigmoid=os.environ.get("RELAX_QSA_MATCH_TRAINING_OUTPUT_GATE") == "1",
 +                )
              else:
-@@ -2505,5 +2525,27 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
+@@ -2505,5 +2525,31 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
 
 +def _ple_shards(root: Path) -> Iterable[Tuple[str, torch.Tensor]]:
 +    index = json.loads((root / "model.safetensors.index.json").read_text())
 +    files = defaultdict(list)
++    has_shard = False
 +    for name, filename in index["weight_map"].items():
 +        if ".ple.ple_embedding.ngram_embedding.shard_" in name:
-+            files[filename].append(name)
-+    if not files:
++            has_shard = True
++        elif not name.endswith(".ple.ple_embedding.ngram_embedding.weight_scale"):
++            continue
++        files[filename].append(name)
++    if not has_shard:
 +        raise ValueError("Missing Qwen4 n-gram table")
 +    for filename, names in files.items():
 +        with safe_open(root / filename, framework="pt", device="cpu") as shard:
@@ -11530,7 +11534,7 @@ index 2439a1d..572baad 100644
 +            return config.hidden_size, 2 * config.linear_num_value_heads
 +        return self.model.get_hidden_dim(module_name, layer_idx)
 
-@@ -2681,7 +2723,9 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+@@ -2681,7 +2727,9 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                  n_rows = ov_end - ov_start
 -                emb.weight.data[local_start : local_start + n_rows].copy_(
 -                    loaded_weight[src_start : src_start + n_rows].to(
@@ -11545,7 +11549,7 @@ index 2439a1d..572baad 100644
 +                else:
 +                    target.copy_(source.to(device=target.device, dtype=target.dtype))
 
-@@ -2960,2 +3004,33 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+@@ -2960,2 +3008,33 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
 +        self._finalize_fused_in_proj()
 +        return loaded_params
@@ -11579,7 +11583,7 @@ index 2439a1d..572baad 100644
 +        # Establish the fused projection storage before CUDA graph capture and
 +        # memory-saver enrollment; later reloads must update the same storage.
          for module in self.modules():
-@@ -2964,4 +3039,2 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+@@ -2964,4 +3043,2 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
 -        return loaded_params
 -

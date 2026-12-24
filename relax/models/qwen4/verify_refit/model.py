@@ -37,7 +37,7 @@ class Qwen4ExpForConditionalGeneration(BaseQwen4):
 
         def capture() -> Iterator[tuple[str, torch.Tensor]]:
             for name, tensor in weights:
-                if ".ngram_embedding." in name:
+                if self._ple_loaded and ".ngram_embedding." in name:
                     raise ValueError(f"Unexpected frozen PLE synchronization: {name}")
                 if match := ROUTED_EXPERT_TENSOR.fullmatch(name):
                     layer, expert, projection, kind = match.groups()

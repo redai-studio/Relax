@@ -10,10 +10,15 @@ from tests.backends.sglang.weight_loading_utils import empty_module
 
 
 @pytest.mark.parametrize(
-    ("load_format", "enabled", "scale"),
-    [("dummy", True, 1), ("dummy", False, 1), ("safetensors", True, 3)],
+    ("load_format", "enabled", "fp8", "scale"),
+    [
+        ("dummy", True, True, 0.25),
+        ("dummy", True, False, 1),
+        ("dummy", False, False, 1),
+        ("safetensors", True, False, 3),
+    ],
 )
-def test_qwen4_preload_reads_host_table_once_before_online_updates(tmp_path, load_format, enabled, scale):
+def test_qwen4_preload_reads_host_table_once_before_online_updates(tmp_path, load_format, enabled, fp8, scale):
     qwen4 = pytest.importorskip("sglang.srt.models.qwen4_exp", exc_type=ImportError)
     from safetensors.torch import save_file
     from sglang.srt.model_loader.loader import post_load_weights
@@ -21,11 +26,15 @@ def test_qwen4_preload_reads_host_table_once_before_online_updates(tmp_path, loa
 
     from relax.models.qwen4.verify_refit import model
 
-    key = "model.layers.0.ple.ple_embedding.ngram_embedding.shard_0.weight"
-    rows = torch.arange(6, dtype=torch.bfloat16).reshape(2, 3)
-    save_file({key: rows}, tmp_path / "table.safetensors")
+    prefix = "model.language_model.layers.0.ple.ple_embedding.ngram_embedding"
+    key = f"{prefix}.shard_0.weight"
+    rows = torch.arange(6).reshape(2, 3).to(torch.float8_e4m3fn if fp8 else torch.bfloat16)
+    tensors = {key: rows}
+    if fp8:
+        tensors[f"{prefix}.weight_scale"] = torch.tensor([0.25], dtype=torch.bfloat16)
+    save_file(tensors, tmp_path / "table.safetensors")
     index = tmp_path / "model.safetensors.index.json"
-    index.write_text(json.dumps({"weight_map": {key: "table.safetensors"}}))
+    index.write_text(json.dumps({"weight_map": {name: "table.safetensors" for name in tensors}}))
     receiver = empty_module(model.EntryClass)
     receiver.config = SimpleNamespace(split_ngram_parts=1)
     receiver.model = torch.nn.Module()
@@ -37,7 +46,7 @@ def test_qwen4_preload_reads_host_table_once_before_online_updates(tmp_path, loa
     table = torch.nn.Embedding.from_pretrained(torch.zeros_like(rows))
     table.org_vocab_size = 2
     table.shard_indices = SimpleNamespace(org_vocab_start_index=0, org_vocab_end_index=2)
-    table.register_buffer("weight_scale", torch.tensor(3.0))
+    table.register_buffer("weight_scale", torch.tensor([3.0], dtype=torch.bfloat16))
     layer.ple.ple_embedding.ngram_embedding = table
 
     preloaded = enabled and load_format == "dummy"
@@ -46,15 +55,27 @@ def test_qwen4_preload_reads_host_table_once_before_online_updates(tmp_path, loa
     ):
         post_load_weights(receiver)
         expected = rows if preloaded else torch.zeros_like(rows)
-        torch.testing.assert_close(table.weight, expected)
+        torch.testing.assert_close(table.weight.view(torch.uint8), expected.view(torch.uint8))
         assert table.weight_scale.item() == scale
         index.unlink()
         table.weight_scale.fill_(2)
         post_load_weights(receiver)
         if preloaded:
             assert table.weight_scale.item() == 2
-    with pytest.raises(ValueError, match="Unexpected frozen PLE"):
+    if preloaded:
+        with pytest.raises(ValueError, match="Unexpected frozen PLE"):
+            receiver.load_weights([(key, rows)])
+    else:
         receiver.load_weights([(key, rows)])
+        torch.testing.assert_close(table.weight, rows)
+
+
+def test_qwen4_ple_scale_alone_is_not_a_table(tmp_path):
+    qwen4 = pytest.importorskip("sglang.srt.models.qwen4_exp", exc_type=ImportError)
+    scale = "model.layers.0.ple.ple_embedding.ngram_embedding.weight_scale"
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {scale: "table.safetensors"}}))
+    with pytest.raises(ValueError, match="Missing Qwen4 n-gram table"):
+        list(qwen4._ple_shards(tmp_path))
 
 
 def test_refit_probe_restricts_fp8_only_for_routed_experts(monkeypatch):
