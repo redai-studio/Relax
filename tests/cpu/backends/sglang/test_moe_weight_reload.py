@@ -4,15 +4,11 @@
 
 from __future__ import annotations
 
-from importlib.util import find_spec
 from types import SimpleNamespace
 
 import pytest
-
-
-torch = pytest.importorskip("torch")
-if find_spec("sglang") is None:
-    pytest.skip("SGLang is not installed", allow_module_level=True)
+import torch
+from sglang.srt.runtime_context import get_flags, get_parallel
 
 
 @pytest.mark.parametrize(
@@ -23,7 +19,6 @@ def test_bf16_moe_hot_copy_preserves_storage(backend: str, weight_name: str, is_
     from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
     from sglang.srt.layers.moe.utils import MoeRunnerBackend
     from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
-    from sglang.srt.runtime_context import get_flags
 
     from tests.backends.sglang.weight_loading_utils import empty_module
 
@@ -71,7 +66,6 @@ def test_bf16_moe_hot_copy_preserves_storage(backend: str, weight_name: str, is_
 
 def _manager(target, draft):
     from sglang.srt.managers.scheduler_components.weight_updater import SchedulerWeightUpdaterManager
-    from sglang.srt.runtime_context import get_parallel
 
     with get_parallel().override(tp_group=SimpleNamespace(cpu_group=object())):
         return SchedulerWeightUpdaterManager(
@@ -127,7 +121,6 @@ def _scheme():
     from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w4a4_mxint4_moe import (
         CompressedTensorsMxInt4MoE,
     )
-    from sglang.srt.runtime_context import get_flags
 
     config = SimpleNamespace(quant_format=CompressionFormat.pack_quantized.value)
     weights = QuantizationArgs(num_bits=4, strategy="group", group_size=32, symmetric=True)

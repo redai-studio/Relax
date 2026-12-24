@@ -4,22 +4,16 @@
 
 from __future__ import annotations
 
-from importlib.util import find_spec
 from types import SimpleNamespace
 
 import pytest
-
-
-torch = pytest.importorskip("torch")
-if find_spec("sglang") is None:
-    pytest.skip("SGLang is not installed", allow_module_level=True)
+import torch
+from sglang.srt.models.kimi_k3 import KimiK3DeltaAttention, KimiK3LinearForCausalLM, _merge_weights_as_views
 
 
 @torch.no_grad()
 @pytest.mark.parametrize("padding", [1, 8])
 def test_k3_merged_reload_keeps_captured_storage(padding: int) -> None:
-    from sglang.srt.models.kimi_k3 import _merge_weights_as_views
-
     mods = [torch.nn.Linear(4, n, bias=False) for n in (3, 2)]
     merged, _ = _merge_weights_as_views(mods, pad_rows_to=padding)
     captured = merged
@@ -36,8 +30,6 @@ def test_k3_merged_reload_keeps_captured_storage(padding: int) -> None:
 
 @torch.no_grad()
 def test_k3_post_load_refreshes_mla_and_attn_residual_in_place() -> None:
-    from sglang.srt.models.kimi_k3 import KimiK3LinearForCausalLM
-
     attn = SimpleNamespace(
         kv_b_proj=torch.nn.Linear(4, 12, bias=False),
         qk_nope_head_dim=2,
@@ -80,8 +72,6 @@ def test_k3_post_load_refreshes_mla_and_attn_residual_in_place() -> None:
 
 @torch.no_grad()
 def test_k3_fused_decode_reload_refreshes_captured_inputs() -> None:
-    from sglang.srt.models.kimi_k3 import KimiK3DeltaAttention
-
     attn = SimpleNamespace(
         _k3_fused_decode_args=None,
         conv_weights=torch.ones(3 * 1536, 4),
@@ -105,8 +95,6 @@ def test_k3_fused_decode_reload_refreshes_captured_inputs() -> None:
 
 @torch.no_grad()
 def test_k3_gate_weight_keeps_checkpoint_name_after_fusion() -> None:
-    from sglang.srt.models.kimi_k3 import KimiK3DeltaAttention, KimiK3LinearForCausalLM
-
     from tests.backends.sglang.weight_loading_utils import empty_module
 
     attn = empty_module(KimiK3DeltaAttention)
@@ -135,8 +123,6 @@ def test_k3_gate_weight_keeps_checkpoint_name_after_fusion() -> None:
 
 
 def test_k3_weight_update_defers_post_load_until_successful_end() -> None:
-    from sglang.srt.models.kimi_k3 import KimiK3LinearForCausalLM
-
     from tests.backends.sglang.weight_loading_utils import empty_module
 
     calls = []
@@ -167,7 +153,6 @@ def test_k3_weight_update_defers_post_load_until_successful_end() -> None:
 
 def test_k3_post_load_warms_kda_once_per_kernel_signature(monkeypatch: pytest.MonkeyPatch) -> None:
     from sglang.kernels.ops.attention.fla import kda
-    from sglang.srt.models.kimi_k3 import KimiK3DeltaAttention, KimiK3LinearForCausalLM
 
     from tests.backends.sglang.weight_loading_utils import empty_module
 
