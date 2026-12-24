@@ -1005,11 +1005,11 @@ class ShardDeltaExporter:
             nonlocal changed_elems, ple_full_elems
             if rank != 0 or not weights:
                 return
-            if not seed and not is_verify:
+            if not is_verify:
                 for w in weights:
                     if w.always_full:
                         ple_full_elems += int(w.values.numel())
-                    else:
+                    elif not seed:
                         changed_elems += int(w.values.numel())
             total_raw = sum(w.values.numel() * w.dtype.itemsize for w in weights)
             is_atomic = any(w.atomic for w in weights)
@@ -1049,16 +1049,19 @@ class ShardDeltaExporter:
         def stream_ple(*, is_verify: bool, record_schema: bool) -> None:
             if not getattr(self.sharded, "ple_exports", None):
                 return
-            for ple_chunk in self.sharded.stream_trainable_ple(
-                live_shards,
-                metadata_group=group,
-                device=device,
-                max_bytes=min(cfg.bucket_bytes, cfg.staging_budget_bytes),
-                verify=is_verify,
-                record_schema=record_schema,
-            ):
-                sync_call(lambda c=ple_chunk: offer_weights(c, is_verify=is_verify), rank0_only=True)
-                del ple_chunk
+            with closing(
+                self.sharded.stream_trainable_ple(
+                    live_shards,
+                    metadata_group=group,
+                    device=device,
+                    max_bytes=min(cfg.bucket_bytes, cfg.staging_budget_bytes),
+                    verify=is_verify,
+                    record_schema=record_schema,
+                )
+            ) as ple_stream:
+                for ple_chunk in ple_stream:
+                    sync_call(lambda c=ple_chunk: offer_weights(c, is_verify=is_verify), rank0_only=True)
+                    del ple_chunk
             sync_call(lambda: emit_ready(bucket.finish()), rank0_only=True)
 
         try:
@@ -1099,7 +1102,8 @@ class ShardDeltaExporter:
                     stream_ple(is_verify=False, record_schema=True)
                 finally:
                     self.sharded.param_filter_override(active=None)
-                total_elems = changed_elems = sum(int(torch.Size(s).numel()) for s, _ in self.sharded.schema.values())
+                total_elems = sum(int(torch.Size(s).numel()) for s, _ in self.sharded.schema.values())
+                changed_elems = max(0, total_elems - ple_full_elems)
                 self.sharded.prepare(group)
             else:
                 self.sharded.prepare(group)
@@ -1111,17 +1115,20 @@ class ShardDeltaExporter:
                     bank=self._acknowledged_bank,
                 )
                 try:
-                    for delta_chunk in self.sharded.chunks(
-                        live_shards,
-                        prev_inputs,
-                        metadata_group=group,
-                        device=device,
-                        max_round_bytes=min(cfg.bucket_bytes, cfg.staging_budget_bytes),
-                        staging_budget_bytes=cfg.staging_budget_bytes,
-                        dense_budget_bytes=cfg.receiver_gpu_budget_bytes,
-                    ):
-                        sync_call(lambda c=delta_chunk: offer_weights(c), rank0_only=True)
-                        del delta_chunk
+                    with closing(
+                        self.sharded.chunks(
+                            live_shards,
+                            prev_inputs,
+                            metadata_group=group,
+                            device=device,
+                            max_round_bytes=min(cfg.bucket_bytes, cfg.staging_budget_bytes),
+                            staging_budget_bytes=cfg.staging_budget_bytes,
+                            dense_budget_bytes=cfg.receiver_gpu_budget_bytes,
+                        )
+                    ) as delta_stream:
+                        for delta_chunk in delta_stream:
+                            sync_call(lambda c=delta_chunk: offer_weights(c), rank0_only=True)
+                            del delta_chunk
                     sync_call(lambda: emit_ready(bucket.finish()), rank0_only=True)
                 finally:
                     if device.type == "cuda":
@@ -1167,7 +1174,7 @@ class ShardDeltaExporter:
                 if not seed
                 else 0
             )
-            tracked = max(0, total_elems - frozen_elems - ple_full_elems) if not seed else total_elems
+            tracked = max(0, total_elems - frozen_elems - ple_full_elems)
             change_pct = (100.0 * changed_elems / tracked) if tracked else 0.0
             summary = {
                 "version": version,
@@ -1199,7 +1206,12 @@ class ShardDeltaExporter:
                 self._inflight_frame = None
                 if not isinstance(exc, NativeFullFallback):
                     self._abort_or_close_group(abort=True)
-                    self._endpoints = self._retire_receivers_best_effort(endpoints, timeout_s=5.0)
+                    failed_retire = self._retire_receivers_best_effort(endpoints, timeout_s=5.0)
+                    self._endpoints = failed_retire
+                    retired_sigs = {ep.signature for ep in endpoints} - {ep.signature for ep in failed_retire}
+                    self._observed_endpoints = tuple(
+                        ep for ep in self._observed_endpoints if ep.signature not in retired_sigs
+                    )
             self._abort_pending()
             raise exc
         finally:

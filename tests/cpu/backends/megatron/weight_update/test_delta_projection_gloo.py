@@ -566,7 +566,15 @@ def _pp2_tied_output_layer_worker(rank: int, port: int, result_q) -> None:
                     mapping=_OutputLayerMapping("lm_head.weight", fail_if_used=True),
                     megatron_module=SimpleNamespace(config=SimpleNamespace()),
                     param_weight=out_mod.weight,
-                )
+                ),
+                # F20 regression: trainable PLE only present in extra_local_tasks on PP1 must not
+                # append a mismatched placeholder row on PP0.
+                "decoder.layers.1.per_layer_embedding.ple_embedding.ngram_embedding.weight": SimpleNamespace(
+                    global_param_name="decoder.layers.1.per_layer_embedding.ple_embedding.ngram_embedding.weight",
+                    mapping=SimpleNamespace(num_shards=2, pp_group=None, megatron_to_hf=lambda *_a: {}),
+                    megatron_module=SimpleNamespace(config=SimpleNamespace()),
+                    param_weight=torch.zeros((4, 4), dtype=torch.bfloat16),
+                ),
             }
             if rank == 1
             else {}

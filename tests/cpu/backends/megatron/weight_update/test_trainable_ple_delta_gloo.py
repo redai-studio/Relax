@@ -341,6 +341,8 @@ def _gloo_ple_oom_worker(rank: int, port: int, fail_mode: str, result_q: Any) ->
 
         chunk = _Chunk(has_ple=(rank == 1))
 
+        it_closed = [False]
+
         class _FakeConverter:
             def __init__(self) -> None:
                 self._bridge_task_map = (
@@ -357,10 +359,15 @@ def _gloo_ple_oom_worker(rank: int, port: int, fail_mode: str, result_q: Any) ->
                 return None
 
             def ple_shard_count(self, _name: str) -> int:
+                if rank == 1 and fail_mode == "rep_count":
+                    raise torch.OutOfMemoryError("injected ple_shard_count OOM")
                 return 1
 
             def iter_ple_shards(self, _name: str, local_rows: torch.Tensor, *, all_pp_stages: bool = False):
-                yield ("model.ple.shard_0.weight", local_rows.clone())
+                try:
+                    yield ("model.ple.shard_0.weight", local_rows.clone())
+                finally:
+                    it_closed[0] = True
 
         class _FakeIterator:
             def __init__(self) -> None:
@@ -398,17 +405,21 @@ def _gloo_ple_oom_worker(rank: int, port: int, fail_mode: str, result_q: Any) ->
                     return orig_to(self_t, *args, **kwargs)
 
                 stack.enter_context(patch.object(torch.Tensor, "to", fail_device_to))
+            elif rank == 1 and fail_mode == "rep_isfinite":
+                stack.enter_context(
+                    patch.object(torch, "isfinite", side_effect=torch.OutOfMemoryError("injected isfinite OOM"))
+                )
 
             try:
                 list(src.stream_trainable_ple(current, metadata_group=gloo, device=torch.device("cpu"), max_bytes=32))
-                result_q.put((rank, "ok", ""))
+                result_q.put((rank, "ok", "", it_closed[0]))
             except Exception as exc:
-                result_q.put((rank, type(exc).__name__, str(exc)))
+                result_q.put((rank, type(exc).__name__, str(exc), it_closed[0]))
     finally:
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("fail_mode", ["recv_alloc", "device_copy"])
+@pytest.mark.parametrize("fail_mode", ["recv_alloc", "device_copy", "rep_count", "rep_isfinite"])
 def test_trainable_ple_stream_oom_aborts_both_ranks_without_hang(fail_mode):
     port = _free_port()
     ctx = mp.get_context("spawn")
@@ -425,9 +436,15 @@ def test_trainable_ple_stream_oom_aborts_both_ranks_without_hang(fail_mode):
             if p.is_alive():
                 p.terminate()
                 p.join(timeout=5)
-    res = {r: (ename, msg) for r, ename, msg in (q.get(timeout=5) for _ in range(2))}
-    assert res[0][0] == "OutOfMemoryError"
-    assert res[1][0] == "RuntimeError" and "OutOfMemoryError" in res[1][1]
+    res = {r: (ename, msg, closed) for r, ename, msg, closed in (q.get(timeout=5) for _ in range(2))}
+    if fail_mode in ("recv_alloc", "device_copy"):
+        assert res[0][0] == "OutOfMemoryError"
+        assert res[1][0] == "RuntimeError" and "OutOfMemoryError" in res[1][1]
+    else:
+        assert res[1][0] == "OutOfMemoryError"
+        assert res[0][0] == "RuntimeError" and "OutOfMemoryError" in res[0][1]
+        if fail_mode == "rep_isfinite":
+            assert res[1][2] is True
 
 
 def _gloo_tp2_steady_ple_worker(rank: int, port: int, result_q: Any) -> None:
@@ -578,3 +595,115 @@ def test_trainable_ple_tp2_non_rep_rank_steady_chunks_gloo():
                 p.join(timeout=5)
     res = sorted(q.get(timeout=5) for _ in range(2))
     assert res == [(0, True), (1, True)]
+
+
+def test_delta_seed_summary_tracks_trainable_ple_full_elems(monkeypatch):
+    from relax.distributed.delta_weight_sync.config import DeltaSyncConfig
+    from relax.distributed.delta_weight_sync.driver import EngineEndpoint, ShardDeltaExporter
+
+    ord_w = torch.ones((2, 2), dtype=torch.bfloat16)
+    ple_w = torch.ones((4, 4), dtype=torch.bfloat16)
+
+    class _SeedPleSource:
+        ple_exports = [("ple_table", "ple", True, True, 0)]
+        schema: dict[str, tuple[tuple[int, ...], torch.dtype]] = {}
+
+        def frozen_shards(self) -> frozenset[str]:
+            return frozenset()
+
+        def param_filter_override(self, *, active: bool | None) -> None:
+            return None
+
+        def seed(self, _current, *, backup_done=None):
+            self.schema = {"model.linear.weight": ((2, 2), torch.bfloat16)}
+            yield [("model.linear.weight", ord_w)]
+
+        def dense_chunks(self, hf_chunk, *, verify: bool = False, max_bytes: int = 1 << 20):
+            yield [
+                DeltaWeight(name, tuple(t.shape), t.dtype, None, t.reshape(-1), verify=verify) for name, t in hf_chunk
+            ]
+
+        def stream_trainable_ple(self, _current, *, record_schema: bool = False, **_kw):
+            if record_schema:
+                self.schema["model.ple.shard_0.weight"] = ((4, 4), torch.bfloat16)
+            yield [
+                DeltaWeight(
+                    "model.ple.shard_0.weight", (4, 4), torch.bfloat16, None, ple_w.reshape(-1), always_full=True
+                )
+            ]
+
+        def prepare(self, _group) -> None:
+            return None
+
+        def preserved_native_names(self) -> set[str]:
+            return set()
+
+    class _FakeGroup:
+        def broadcast_async(self, _buf):
+            return None
+
+    exp = ShardDeltaExporter(
+        _SeedPleSource(),
+        snapshot_budget_bytes=8 << 20,
+        config=DeltaSyncConfig(transport="gloo", auto_select=False, full_only=True),
+    )
+    ep = EngineEndpoint("e0", "http://127.0.0.1:9300", 1)
+    monkeypatch.setattr(exp, "_connect_if_needed", lambda *_a, **_kw: (False, None))
+    monkeypatch.setattr(exp, "_submit_rpc", lambda *_a, **_kw: [])
+    monkeypatch.setattr(exp, "_await_rpc", lambda *_a, **_kw: [[{"verified_bytes": 0}]])
+    exp.sync_group = _FakeGroup()
+
+    dist.init_process_group(backend="gloo", store=dist.HashStore(), rank=0, world_size=1)
+    try:
+        summary = exp.synchronize(
+            lambda: {"linear": ord_w, "ple": ple_w},
+            endpoints=[ep],
+            version="1",
+            group=dist.group.WORLD,
+        )
+        assert summary["full"] is True
+        assert summary["ple_full_elems"] == 16
+        assert summary["changed_elems"] == 4
+        assert summary["total_elems"] == 20
+        assert summary["change_pct"] == 100.0
+    finally:
+        dist.destroy_process_group()
+
+
+def test_iter_ple_shards_releases_previous_shard_before_next_allocation(monkeypatch):
+    import weakref
+
+    from relax.backends.megatron.weight_update import bridge_converter
+    from relax.backends.megatron.weight_update.bridge_converter import BridgeConverter
+
+    monkeypatch.setattr(bridge_converter.device_utils, "make_current_torch_device", lambda: torch.device("cpu"))
+    prev_refs: list[weakref.ReferenceType[torch.Tensor]] = []
+    prev_alive_on_next: list[bool] = []
+
+    class _LazyShards:
+        def items(self):
+            for idx in range(2):
+                if prev_refs:
+                    prev_alive_on_next.append(prev_refs[-1]() is not None)
+                tensor = torch.full((2, 2), float(idx), dtype=torch.bfloat16)
+                prev_refs.append(weakref.ref(tensor))
+                yield f"model.ple.shard_{idx}.weight", tensor
+                del tensor
+
+    class _LazyMapping:
+        num_shards = 2
+        pp_group = None
+
+        def megatron_to_hf(self, _local_rows, _mod):
+            return _LazyShards()
+
+    ple_name = "decoder.layers.0.per_layer_embedding.ple_embedding.ngram_embedding.weight"
+    conv = BridgeConverter(SimpleNamespace(), [], quantization_config=None)
+    conv._bridge_task_map = {ple_name: SimpleNamespace(mapping=_LazyMapping(), megatron_module=None)}
+    conv._hf_alias_checkpoint_keys = frozenset()
+
+    it = conv.iter_ple_shards(ple_name, torch.zeros((2, 2), dtype=torch.bfloat16))
+    for _ in range(2):
+        _name, tensor = next(it)
+        del tensor
+    assert prev_alive_on_next == [False]

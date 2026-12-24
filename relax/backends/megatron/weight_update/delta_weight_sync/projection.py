@@ -232,7 +232,9 @@ def build_export_index(
         local_by_norm = {
             _normalize_global_name(getattr(task, "global_param_name", None) or str(key)): task
             for key, task in extra_local_tasks.items()
-            if task is not None and getattr(task, "param_weight", None) is not None
+            if task is not None
+            and getattr(task, "param_weight", None) is not None
+            and not _is_ple_mapping(getattr(task, "mapping", None))
         }
         local_extra = sorted(name for name in local_by_norm if name not in seen)
         gathered_extra: list[Any] = [None] * torch.distributed.get_world_size(metadata_group)

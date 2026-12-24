@@ -853,3 +853,25 @@ def test_retire_stops_native_catalog_observation_and_budget_fallback_sends_retir
         be.update_weights_for_rollout(rollout_only=True, actor_fwd_only=False)
     assert seen_ops == [("server_info", 9205), ("rpc", 9205), ("rpc", 9205)]
     assert be.delta_exporter is None and exp.auto_select.phase == AutoSelectPhase.DECIDED_FULL
+
+
+def test_hard_error_retire_invalidates_observed_endpoints_for_retry(monkeypatch):
+    ep = EngineEndpoint("e0", "http://127.0.0.1:9206", 1)
+    exp = ShardDeltaExporter(
+        _ToySource(), snapshot_budget_bytes=8 << 20, config=DeltaSyncConfig(transport="gloo", auto_select=True)
+    )
+    exp._observed_endpoints = (ep,)
+    retired_calls: list[EngineEndpoint] = []
+
+    monkeypatch.setattr(exp, "_connect_if_needed", lambda *_a, **_kw: (False, None))
+    monkeypatch.setattr(exp, "_submit_rpc", lambda *_a, **_kw: [])
+    monkeypatch.setattr(exp, "_await_rpc", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("begin boom")))
+    monkeypatch.setattr(exp, "_retire_receivers_best_effort", lambda eps, **_kw: retired_calls.extend(eps) or ())
+
+    with _single_rank_gloo() as gloo:
+        with pytest.raises(RuntimeError, match="begin boom"):
+            exp.synchronize(
+                lambda: {"w": torch.ones((2, 2), dtype=torch.bfloat16)}, endpoints=[ep], version="1", group=gloo
+            )
+    assert retired_calls == [ep]
+    assert exp._observed_endpoints == ()

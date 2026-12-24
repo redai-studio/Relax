@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from copy import copy
 from dataclasses import replace
 from math import prod
@@ -309,7 +309,7 @@ class BridgeShardSource:
                 postprocess=self._postprocess,
                 postprocess_preserves_bits=self.iterator._bridge_converter.local_hf_postprocess_preserves_bits,
                 native_schema=self.schema,
-                frozen_rows=self.frozen_rows,
+                frozen_rows=self.frozen_rows | self._trainable_ple_global_names,
                 extra_local_tasks=getattr(self.iterator._bridge_converter, "_bridge_task_map", None) or {},
             )
 
@@ -793,127 +793,154 @@ class BridgeShardSource:
         """Stream trainable PLE tables via TP-coordinated ``iter_ple_shards``
         and bounded dense slices."""
         ranks = dist.get_process_group_ranks(metadata_group)
-        root_global, is_root = ranks[0], dist.get_rank(metadata_group) == 0
+        rank = dist.get_rank(metadata_group)
+        root_global, is_root = ranks[0], rank == 0
         converter = self.iterator._bridge_converter
 
         for ple_name, local_key, in_tp_group, is_rep, rep_rank in self.ple_exports:
-            cnt_box: list[Any] = [int(converter.ple_shard_count(ple_name))] if is_rep else [0]
+            cnt_err: BaseException | None = None
+            cnt_box: list[Any] = [0]
+            if is_rep:
+                try:
+                    cnt_box = [int(converter.ple_shard_count(ple_name))]
+                except Exception as exc:
+                    cnt_err = exc
+            ShardDeltaExporter._sync_group_error(metadata_group, rank, cnt_err)
             dist.broadcast_object_list(cnt_box, src=rep_rank, group=metadata_group)
             n_shards = int(cnt_box[0])
 
+            it_err: BaseException | None = None
             it: Iterator[tuple[str, torch.Tensor]] | None = None
             if in_tp_group:
-                assert local_key is not None
-                it = iter(converter.iter_ple_shards(ple_name, current[local_key].detach(), all_pp_stages=False))
+                try:
+                    assert local_key is not None
+                    it = iter(converter.iter_ple_shards(ple_name, current[local_key].detach(), all_pp_stages=False))
+                except Exception as exc:
+                    it_err = exc
 
-            for _ in range(n_shards):
-                flat: torch.Tensor | None = None
-                meta_box: list[Any] = [None]
-                if in_tp_group:
-                    assert it is not None
-                    hf_name, shard = next(it)
-                    if is_rep:
-                        flat = shard.detach().contiguous().reshape(-1)
-                        dtype = shard.dtype
-                        max_elems = max(1, (max_bytes - 2 * WIRE_ALIGNMENT) // dtype.itemsize)
-                        nonfinite = False
-                        if flat.is_floating_point():
-                            nf = torch.zeros((), dtype=torch.bool, device=flat.device)
-                            for lo in range(0, flat.numel(), max_elems):
-                                nf.logical_or_(~torch.isfinite(flat[lo : lo + max_elems]).all())
-                            nonfinite = bool(nf.item())
-                        if nonfinite:
-                            flat = None
-                            meta_box = [("__error__", f"Nonfinite trainable PLE shard: {hf_name}")]
-                        else:
-                            n_chunks = max(1, (flat.numel() + max_elems - 1) // max_elems)
-                            meta_box = [
-                                (hf_name, tuple(shard.shape), str(dtype).removeprefix("torch."), n_chunks, max_elems)
-                            ]
-                    del shard
-                dist.broadcast_object_list(meta_box, src=rep_rank, group=metadata_group)
-                if meta_box[0][0] == "__error__":
-                    raise ValueError(meta_box[0][1])
-                b_name, b_shape, b_dtype_str, n_chunks, max_elems = meta_box[0]
-                b_dtype = getattr(torch, b_dtype_str)
-                if record_schema:
-                    sig = (tuple(b_shape), b_dtype)
-                    if b_name in self.schema:
-                        raise ValueError(
-                            f"Duplicate native FULL slot {b_name}: {self.schema[b_name]} followed by {sig}"
-                        )
-                    self.schema[b_name] = sig
-
-                total = prod(b_shape)
-                rank = dist.get_rank(metadata_group)
-                cross_rank = rep_rank != root_global
-                buf_elems = min(total, max_elems)
-                prep_err: BaseException | None = None
-                send_buf: torch.Tensor | None = None
-                recv_buf: torch.Tensor | None = None
-                if cross_rank:
-                    try:
-                        if is_rep:
-                            send_buf = torch.empty(buf_elems, dtype=b_dtype, device="cpu")
-                        elif is_root:
-                            recv_buf = torch.empty(buf_elems, dtype=b_dtype, device="cpu")
-                    except Exception as exc:
-                        prep_err = exc
-                    ShardDeltaExporter._sync_group_error(metadata_group, rank, prep_err)
-
-                for c_idx in range(n_chunks):
-                    lo, hi = c_idx * max_elems, min(total, (c_idx + 1) * max_elems)
-                    n_elems = hi - lo
-                    if cross_rank:
-                        copy_err: BaseException | None = None
-                        send_view: torch.Tensor | None = None
-                        if is_rep:
-                            assert flat is not None and send_buf is not None
+            with closing(it) if it is not None else nullcontext():
+                ShardDeltaExporter._sync_group_error(metadata_group, rank, it_err)
+                for _ in range(n_shards):
+                    flat: torch.Tensor | None = None
+                    meta_box: list[Any] = [None]
+                    shard_err: BaseException | None = None
+                    if in_tp_group:
+                        try:
+                            assert it is not None
+                            hf_name, shard = next(it)
                             try:
-                                send_view = send_buf[:n_elems]
-                                send_view.copy_(flat[lo:hi])
-                            except Exception as exc:
-                                copy_err = exc
-                        ShardDeltaExporter._sync_group_error(metadata_group, rank, copy_err)
-                        if is_rep:
-                            assert send_view is not None
-                            dist.send(send_view, dst=root_global, group=metadata_group)
-                            send_view = None
-                        elif is_root:
-                            assert recv_buf is not None
-                            dist.recv(recv_buf[:n_elems], src=rep_rank, group=metadata_group)
+                                if is_rep:
+                                    flat = shard.detach().contiguous().reshape(-1)
+                                    dtype = shard.dtype
+                                    max_elems = max(1, (max_bytes - 2 * WIRE_ALIGNMENT) // dtype.itemsize)
+                                    nonfinite = False
+                                    if flat.is_floating_point():
+                                        nf = torch.zeros((), dtype=torch.bool, device=flat.device)
+                                        for lo in range(0, flat.numel(), max_elems):
+                                            nf.logical_or_(~torch.isfinite(flat[lo : lo + max_elems]).all())
+                                        nonfinite = bool(nf.item())
+                                    if nonfinite:
+                                        flat = None
+                                        meta_box = [("__error__", f"Nonfinite trainable PLE shard: {hf_name}")]
+                                    else:
+                                        n_chunks = max(1, (flat.numel() + max_elems - 1) // max_elems)
+                                        meta_box = [
+                                            (
+                                                hf_name,
+                                                tuple(shard.shape),
+                                                str(dtype).removeprefix("torch."),
+                                                n_chunks,
+                                                max_elems,
+                                            )
+                                        ]
+                            finally:
+                                del shard
+                        except Exception as exc:
+                            flat = None
+                            shard_err = exc
+                    ShardDeltaExporter._sync_group_error(metadata_group, rank, shard_err)
+                    dist.broadcast_object_list(meta_box, src=rep_rank, group=metadata_group)
+                    if meta_box[0][0] == "__error__":
+                        raise ValueError(meta_box[0][1])
+                    b_name, b_shape, b_dtype_str, n_chunks, max_elems = meta_box[0]
+                    b_dtype = getattr(torch, b_dtype_str)
+                    if record_schema:
+                        sig = (tuple(b_shape), b_dtype)
+                        if b_name in self.schema:
+                            raise ValueError(
+                                f"Duplicate native FULL slot {b_name}: {self.schema[b_name]} followed by {sig}"
+                            )
+                        self.schema[b_name] = sig
 
-                    chunk_t: torch.Tensor | None = None
-                    device_err: BaseException | None = None
-                    if is_root:
+                    total = prod(b_shape)
+                    cross_rank = rep_rank != root_global
+                    buf_elems = min(total, max_elems)
+                    prep_err: BaseException | None = None
+                    send_buf: torch.Tensor | None = None
+                    recv_buf: torch.Tensor | None = None
+                    if cross_rank:
                         try:
                             if is_rep:
-                                assert flat is not None
-                                chunk_t = flat[lo:hi].to(device=device, copy=True)
-                            else:
-                                assert recv_buf is not None
-                                chunk_t = recv_buf[:n_elems].to(device=device, copy=True)
+                                send_buf = torch.empty(buf_elems, dtype=b_dtype, device="cpu")
+                            elif is_root:
+                                recv_buf = torch.empty(buf_elems, dtype=b_dtype, device="cpu")
                         except Exception as exc:
-                            device_err = exc
-                    ShardDeltaExporter._sync_group_error(metadata_group, rank, device_err)
+                            prep_err = exc
+                        ShardDeltaExporter._sync_group_error(metadata_group, rank, prep_err)
 
-                    if is_root:
-                        assert chunk_t is not None
-                        yield [
-                            DeltaWeight(
-                                b_name,
-                                b_shape,
-                                b_dtype,
-                                None,
-                                chunk_t,
-                                verify=verify,
-                                slice_start=lo if n_chunks > 1 else None,
-                                always_full=True,
-                            )
-                        ]
-                    else:
-                        yield []
-                flat = None
+                    for c_idx in range(n_chunks):
+                        lo, hi = c_idx * max_elems, min(total, (c_idx + 1) * max_elems)
+                        n_elems = hi - lo
+                        if cross_rank:
+                            copy_err: BaseException | None = None
+                            send_view: torch.Tensor | None = None
+                            if is_rep:
+                                assert flat is not None and send_buf is not None
+                                try:
+                                    send_view = send_buf[:n_elems]
+                                    send_view.copy_(flat[lo:hi])
+                                except Exception as exc:
+                                    copy_err = exc
+                            ShardDeltaExporter._sync_group_error(metadata_group, rank, copy_err)
+                            if is_rep:
+                                assert send_view is not None
+                                dist.send(send_view, dst=root_global, group=metadata_group)
+                                send_view = None
+                            elif is_root:
+                                assert recv_buf is not None
+                                dist.recv(recv_buf[:n_elems], src=rep_rank, group=metadata_group)
+
+                        chunk_t: torch.Tensor | None = None
+                        device_err: BaseException | None = None
+                        if is_root:
+                            try:
+                                if is_rep:
+                                    assert flat is not None
+                                    chunk_t = flat[lo:hi].to(device=device, copy=True)
+                                else:
+                                    assert recv_buf is not None
+                                    chunk_t = recv_buf[:n_elems].to(device=device, copy=True)
+                            except Exception as exc:
+                                device_err = exc
+                        ShardDeltaExporter._sync_group_error(metadata_group, rank, device_err)
+
+                        if is_root:
+                            assert chunk_t is not None
+                            yield [
+                                DeltaWeight(
+                                    b_name,
+                                    b_shape,
+                                    b_dtype,
+                                    None,
+                                    chunk_t,
+                                    verify=verify,
+                                    slice_start=lo if n_chunks > 1 else None,
+                                    always_full=True,
+                                )
+                            ]
+                        else:
+                            yield []
+                    flat = None
 
         if record_schema and self._pre_seed_schema is not None:
             if self._pre_seed_schema != self.schema:

@@ -753,6 +753,7 @@ class BridgeConverter:
                     hf_name = _resolve_hf_name_against_checkpoint(hf_name, self._hf_alias_checkpoint_keys)
                 shard = shard.to(device_utils.make_current_torch_device())
                 yield from quantize_params(self._args, name, [(hf_name, shard)], self._quantization_config)
+                del shard
         finally:
             mapping.pp_group = pp_group
 
