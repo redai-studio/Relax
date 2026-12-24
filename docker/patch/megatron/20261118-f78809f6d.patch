@@ -897,6 +897,16 @@ index 4b15202..04bc5a8 100644
      def _forward_mla(
          self,
          hidden_states: torch.Tensor,
+@@ -434,7 +622,8 @@ class KimiK3MoELayer(MoELayer):
+         shared_expert_output: torch.Tensor | None,
+     ) -> torch.Tensor:
+         """Normalize the combined routed-expert output before projecting up."""
+-        output = self.token_dispatcher.combine_postprocess(output)
++        if self.token_dispatcher is not None:
++            output = self.token_dispatcher.combine_postprocess(output)
+         output = self.routed_expert_norm(output)
+         output, _ = self.fc2_latent_proj(output)
+ 
 diff --git a/megatron/bridge/models/kimi/kimi_k3_ops.py b/megatron/bridge/models/kimi/kimi_k3_ops.py
 index 9ba0116..80d510d 100644
 --- a/megatron/bridge/models/kimi/kimi_k3_ops.py
@@ -2913,7 +2923,7 @@ new file mode 100644
 index 0000000..6c4c610
 --- /dev/null
 +++ b/megatron/core/dist_checkpointing/strategies/bounded_staging.py
-@@ -0,0 +1,211 @@
+@@ -0,0 +1,228 @@
 +# Copyright (c) 2026 Relax Authors. All Rights Reserved.
 +
 +"""Bounded host staging for synchronous distributed checkpoint writes."""
@@ -2951,6 +2961,7 @@ index 0000000..6c4c610
 +        self._window = collections.deque()
 +        self._staged_bytes = 0
 +        self._inflight_bytes = 0
++        self._cuda_device = None
 +        self._ready_events = []
 +        self._error = None
 +        self._closed = False
@@ -2970,13 +2981,18 @@ index 0000000..6c4c610
 +            return staged, event
 +        return _stage_sync_tensor(tensor), None
 +
-+    def _produce(self, tensors: list[torch.Tensor]) -> None:
++    def _produce(self, items, resolve=None) -> None:
 +        try:
++            if self._cuda_device is not None:
++                torch.cuda.set_device(self._cuda_device)
 +            # The producer has its own thread-local CUDA current streams. Wait for
 +            # work submitted on the caller's streams before reading checkpoint data.
 +            for event in self._ready_events:
 +                event.synchronize()
-+            for tensor in tensors:
++            for entry in items:
++                if self._closed:
++                    return
++                tensor = resolve(entry) if resolve is not None else entry
 +                if tensor.device.type == "cuda" and "dequantize" in type(tensor).__dict__:
 +                    with torch.cuda.device(tensor.device):
 +                        tensor = tensor.dequantize()
@@ -2994,6 +3010,9 @@ index 0000000..6c4c610
 +                    self._staged_bytes += nbytes
 +                    self.peak_staged_bytes = max(self.peak_staged_bytes, self._staged_bytes)
 +                staged, event = self._stage(tensor)
++                # Release any per-item dequantized GPU tensor immediately on the
++                # same CUDA stream after queuing the D2H copy.
++                del tensor
 +                with self._cond:
 +                    if self._closed:
 +                        if event is not None:
@@ -3009,14 +3028,21 @@ index 0000000..6c4c610
 +                self._error = exc if isinstance(exc, Exception) else RuntimeError(str(exc))
 +                self._cond.notify_all()
 +
-+    def start(self, tensors: list[torch.Tensor]) -> None:
-+        for device in {tensor.device for tensor in tensors if tensor.is_cuda}:
++    def start(self, items, resolve=None) -> None:
++        if resolve is None:
++            devices = {tensor.device for tensor in items if tensor.is_cuda}
++        elif torch.cuda.is_available() and torch.cuda.is_initialized():
++            self._cuda_device = torch.cuda.current_device()
++            devices = {torch.device("cuda", self._cuda_device)}
++        else:
++            devices = set()
++        for device in devices:
 +            with torch.cuda.device(device):
 +                event = torch.cuda.Event()
 +                event.record(torch.cuda.current_stream(device))
 +                self._ready_events.append(event)
 +        self._thread = threading.Thread(
-+            target=self._produce, args=(tensors,), name="sync-save-stager", daemon=True
++            target=self._produce, args=(items, resolve), name="sync-save-stager", daemon=True
 +        )
 +        self._thread.start()
 +
@@ -3073,9 +3099,10 @@ index 0000000..6c4c610
 +
 +    stager = _BoundedSyncStager(stage_bytes)
 +    try:
-+        # The planner resolves views of model and optimizer state. Copies happen
-+        # only in the producer after reserving bytes in the staging window.
-+        stager.start([planner.resolve_data(item) for item in items])
++        # Resolve one item at a time inside the producer so planners that
++        # dequantize quantized GPU tensors (e.g. MXFP8) do not materialize the
++        # entire checkpoint on device simultaneously.
++        stager.start(items, planner.resolve_data)
 +        yield stager
 +    except BaseException:
 +        try:
@@ -15055,6 +15082,38 @@ index d72d31f..45c1457 100644
 
      return layer_configs
 
+diff --git a/megatron/bridge/models/deepseek/deepseek_v4_bridge.py b/megatron/bridge/models/deepseek/deepseek_v4_bridge.py
+--- a/megatron/bridge/models/deepseek/deepseek_v4_bridge.py
++++ b/megatron/bridge/models/deepseek/deepseek_v4_bridge.py
+@@ -865,6 +865,28 @@
+     # Export: restore HF quantized weight/scale pairs
+     # ------------------------------------------------------------------
+
++    def hf_export_preserves_tensor_bits(
++        self,
++        task: WeightConversionTask,
++        hf_names: tuple[str, ...],
++        hf_state_dict: Mapping[str, torch.Tensor],
++    ) -> bool:
++        """Declare identity for outputs that the export hook will not requantize.
++
++        This describes tensor values only; callers must still validate the final
++        names and shapes after omitted biases and legacy scorer-key rewrites.
++        """
++        if task.weight_dtype is not None:
++            return True
++        for name in hf_names:
++            if ".indexer.scorer.weights_proj." in name and name not in hf_state_dict:
++                legacy_name = name.replace(".indexer.scorer.weights_proj.", ".indexer.weights_proj.")
++                if legacy_name in hf_state_dict:
++                    name = legacy_name
++            if name.endswith(".weight") and name[: -len(".weight")] + ".scale" in hf_state_dict:
++                return False
++        return True
++
+     def maybe_modify_converted_hf_weight(
+         self,
+         task: WeightConversionTask,
 # END common
 # BEGIN cu13
 diff --git a/megatron/core/optimizer/distrib_optimizer.py b/megatron/core/optimizer/distrib_optimizer.py

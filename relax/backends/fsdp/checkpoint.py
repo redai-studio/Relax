@@ -27,7 +27,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
-from typing import Any, Dict, List, Optional
+from typing import Any, Optional
 
 import torch
 import torch.distributed.checkpoint as dcp
@@ -62,7 +62,7 @@ def iter_dir_name(iteration: int) -> str:
     return f"iter_{int(iteration):07d}"
 
 
-def load_art_dataset_state(load_dir: str, iteration: int, n_samples_per_prompt: int) -> Dict[str, Any]:
+def load_art_dataset_state(load_dir: str, iteration: int, n_samples_per_prompt: int) -> dict[str, Any]:
     """Read the eager data cursor paired with a completed ART acquisition."""
     path = os.path.join(load_dir, "dataset", f"global_dataset_state_dict_{iteration}.pt")
     try:
@@ -125,7 +125,7 @@ def _save_rng(ckpt_dir: str, *, strict: bool = False) -> None:
     checkpoint when any rank fails to persist its state.
     """
     try:
-        state: Dict[str, Any] = {
+        state: dict[str, Any] = {
             "torch": torch.get_rng_state(),
             "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
         }
@@ -146,7 +146,7 @@ def _save_rng(ckpt_dir: str, *, strict: bool = False) -> None:
         logger.warning(f"RNG state save skipped: {e}")
 
 
-def _rng_paths(ckpt_dir: str) -> List[str]:
+def _rng_paths(ckpt_dir: str) -> list[str]:
     import torch.distributed as dist
 
     world = dist.get_world_size(dist.group.WORLD) if dist.is_initialized() else 1
@@ -218,9 +218,9 @@ def save_checkpoint(
     model: torch.nn.Module,
     optimizer: Optional[torch.optim.Optimizer],
     *,
-    trainer_state: Dict[str, Any],
-    weight_sync_manifest: Dict[str, Any],
-    adapter_contract: Dict[str, Any],
+    trainer_state: dict[str, Any],
+    weight_sync_manifest: dict[str, Any],
+    adapter_contract: dict[str, Any],
     adapter_only: bool = False,
     is_rank0: bool = True,
     require_rng_state: bool = False,
@@ -248,7 +248,7 @@ def save_checkpoint(
     ckpt_dir = os.path.join(task_root, iter_dir_name(iteration))
     staging_dir = os.path.join(task_root, f".{iter_dir_name(iteration)}.inprogress")
     fsdp_dir = os.path.join(staging_dir, "fsdp")
-    decision: Dict[str, Any] = {"action": "save"}
+    decision: dict[str, Any] = {"action": "save"}
     if is_rank0 and _is_committed(ckpt_dir):
         try:
             expected = {
@@ -311,8 +311,8 @@ def save_checkpoint(
         raise RuntimeError(f"Checkpoint directory creation failed on rank 0: {fsdp_dir}.")
 
     state_error: Exception | None = None
-    model_sd: Dict[str, Any] = {}
-    optim_sd: Dict[str, Any] = {}
+    model_sd: dict[str, Any] = {}
+    optim_sd: dict[str, Any] = {}
     try:
         model_sd, optim_sd = get_state_dict(
             model,
@@ -325,7 +325,7 @@ def save_checkpoint(
         if state_error is not None:
             raise state_error
         raise RuntimeError(f"Checkpoint state-dict preparation failed on another rank: {staging_dir}.")
-    state_dict: Dict[str, Any] = {"model": model_sd}
+    state_dict: dict[str, Any] = {"model": model_sd}
     if optimizer is not None:
         state_dict["optim"] = optim_sd
 
@@ -470,7 +470,7 @@ def load_checkpoint(
     *,
     adapter_only: bool = False,
     require_rng_state: bool = False,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Restore model/optimizer from a committed checkpoint; return
     trainer_state.
 
@@ -509,7 +509,7 @@ def load_checkpoint(
         optimizers=optimizer if optimizer is not None else [],
         options=options,
     )
-    state_dict: Dict[str, Any] = {"model": model_sd}
+    state_dict: dict[str, Any] = {"model": model_sd}
     uninitialized_optimizer_params: list[str] = []
     if optimizer is not None:
         # get_state_dict initializes a fresh Adam optimizer for every parameter.
@@ -554,7 +554,7 @@ def load_checkpoint(
         return json.load(f)
 
 
-def read_adapter_contract(save_dir: str, task: str, iteration: int) -> Dict[str, Any]:
+def read_adapter_contract(save_dir: str, task: str, iteration: int) -> dict[str, Any]:
     """Read ``adapter_contract.json`` for a checkpoint; ``{}`` when absent."""
     path = os.path.join(_task_root(save_dir, task), iter_dir_name(iteration), "adapter_contract.json")
     if not os.path.exists(path):
@@ -563,7 +563,7 @@ def read_adapter_contract(save_dir: str, task: str, iteration: int) -> Dict[str,
         return json.load(f)
 
 
-def _read_safetensors_dir(directory: str) -> Dict[str, torch.Tensor]:
+def _read_safetensors_dir(directory: str) -> dict[str, torch.Tensor]:
     """Load every ``*.safetensors`` shard in ``directory`` into one CPU
     dict."""
     from safetensors.torch import load_file
@@ -571,17 +571,17 @@ def _read_safetensors_dir(directory: str) -> Dict[str, torch.Tensor]:
     shards = sorted(f for f in os.listdir(directory) if f.endswith(".safetensors"))
     if not shards:
         raise FileNotFoundError(f"No .safetensors found under {directory}.")
-    out: Dict[str, torch.Tensor] = {}
+    out: dict[str, torch.Tensor] = {}
     for shard in shards:
         out.update(load_file(os.path.join(directory, shard)))
     return out
 
 
 def _fold_adapter_into_base(
-    base: Dict[str, torch.Tensor],
-    adapter: Dict[str, torch.Tensor],
-    lora_meta: Dict[str, Any],
-) -> Dict[str, torch.Tensor]:
+    base: dict[str, torch.Tensor],
+    adapter: dict[str, torch.Tensor],
+    lora_meta: dict[str, Any],
+) -> dict[str, torch.Tensor]:
     """Return ``base`` with every LoRA pair in ``adapter`` folded in.
 
     Raises on an orphan ``lora_A``/``lora_B`` or a missing base weight rather
@@ -597,7 +597,7 @@ def _fold_adapter_into_base(
             raise ValueError(f"Cannot fold LoRA: contract has no usable rank/alpha ({lora_meta!r}).")
         scaling = alpha / rank
 
-    pairs: Dict[str, Dict[str, torch.Tensor]] = {}
+    pairs: dict[str, dict[str, torch.Tensor]] = {}
     for name, tensor in adapter.items():
         for segment, kind in ((".lora_A.", "lora_A"), (".lora_B.", "lora_B")):
             if segment in name:
@@ -616,7 +616,7 @@ def _fold_adapter_into_base(
     return merged
 
 
-def _load_dcp_model_state(fsdp_dir: str) -> Dict[str, torch.Tensor]:
+def _load_dcp_model_state(fsdp_dir: str) -> dict[str, torch.Tensor]:
     """Read the ``model`` half of a DCP checkpoint into a flat CPU dict.
 
     ``dcp.load({"model": {}})`` is a silent no-op: DCP fills the tensors a
@@ -629,7 +629,7 @@ def _load_dcp_model_state(fsdp_dir: str) -> Dict[str, torch.Tensor]:
 
     metadata = FileSystemReader(fsdp_dir).read_metadata()
     prefix = "model."
-    destination: Dict[str, torch.Tensor] = {}
+    destination: dict[str, torch.Tensor] = {}
     for key, entry in metadata.state_dict_metadata.items():
         if not key.startswith(prefix) or not isinstance(entry, TensorStorageMetadata):
             continue
@@ -673,7 +673,6 @@ def export_hf(
 
     Returns ``output_dir``.
     """
-
     ckpt_dir = os.path.join(_task_root(save_dir, task), iter_dir_name(iteration))
     if not _is_committed(ckpt_dir):
         raise FileNotFoundError(f"Refusing to export uncommitted checkpoint: {ckpt_dir}")
@@ -749,7 +748,7 @@ def export_peft_adapter(save_dir: str, task: str, iteration: int, output_dir: st
     return output_dir
 
 
-def _write_sharded_safetensors(tensors: Dict[str, torch.Tensor], out_dir: str, max_shard_size_bytes: int) -> None:
+def _write_sharded_safetensors(tensors: dict[str, torch.Tensor], out_dir: str, max_shard_size_bytes: int) -> None:
     """Write ``tensors`` as sharded safetensors + an index the loader can read.
 
     A single flat ``model.safetensors`` is not loadable for multi-shard-sized
@@ -758,7 +757,7 @@ def _write_sharded_safetensors(tensors: Dict[str, torch.Tensor], out_dir: str, m
     """
     from safetensors.torch import save_file
 
-    shards: List[Dict[str, torch.Tensor]] = [{}]
+    shards: list[dict[str, torch.Tensor]] = [{}]
     shard_bytes = [0]
     for name in sorted(tensors):
         tensor = tensors[name]
@@ -774,7 +773,7 @@ def _write_sharded_safetensors(tensors: Dict[str, torch.Tensor], out_dir: str, m
         save_file(shards[0], os.path.join(out_dir, "diffusion_pytorch_model.safetensors"), metadata={"format": "pt"})
         return
 
-    weight_map: Dict[str, str] = {}
+    weight_map: dict[str, str] = {}
     total = len(shards)
     for i, shard in enumerate(shards, start=1):
         filename = f"diffusion_pytorch_model-{i:05d}-of-{total:05d}.safetensors"

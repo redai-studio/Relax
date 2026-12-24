@@ -35,7 +35,7 @@ select = [
     # "D202",
     # "D212",
     "D214",
-    # "D301",
+    "D301",
     "D402",
     "D404",
     "D405",
@@ -128,7 +128,7 @@ select = [
     "PYI034",
     "PYI035",
     "PYI036",
-    # "PYI041",
+    "PYI041",
     "PYI042",
     "PYI043",
     "PYI044",
@@ -188,7 +188,7 @@ select = [
     # "PLR0402",
     # "PLR1711",
     "PLR1722",
-    # "PLW3301",
+    "PLW3301",
 
     # Flake8-simplify
     "SIM101",
@@ -224,7 +224,7 @@ select = [
     # "RUF100",
 
     # Flake8-raise
-    # "RSE",
+    "RSE",
 
     # Refurb
     "FURB105",
@@ -245,7 +245,7 @@ select = [
     "FURB177",
     "FURB181",
     "FURB187",
-    # "FURB188",
+    "FURB188",
     "FURB192",
 
     # Flake8-future-annotations

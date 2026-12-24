@@ -20,32 +20,40 @@ import torch.multiprocessing as mp
 from relax.backends.megatron import async_checkpoint as checkpoint
 
 
-def _pool_rank(rank, rendezvous, invalid):
-    os.environ["RELAX_CHECKPOINT_PINNED_POOL_GIB"] = "bad" if invalid and rank else str(rank)
-    os.environ["RELAX_CHECKPOINT_PINNED_WARM_GIB"] = "0"
-    os.environ["RELAX_CHECKPOINT_PINNED_PACK"] = "1"
+def _pool_rank(rank, rendezvous):
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=15))
     try:
-        if invalid:
-            with pytest.raises(ValueError):
-                checkpoint._create_pinned_pool(dist.group.WORLD)
-        else:
-            pool = checkpoint._create_pinned_pool(dist.group.WORLD)
-            if rank == 0:
-                assert pool is None
-            else:
-                # A lazy pool accepts a lease without reserving pinned memory.
-                pool.acquire()
-                pool.release()
-        # Detect a rank returning before its peer's configuration collective.
-        dist.barrier(group=dist.group.WORLD)
+        for invalid in (False, True):
+            os.environ["RELAX_CHECKPOINT_PINNED_POOL_GIB"] = "bad" if invalid and rank else str(rank)
+            os.environ["RELAX_CHECKPOINT_PINNED_WARM_GIB"] = "0"
+            os.environ["RELAX_CHECKPOINT_PINNED_PACK"] = "1"
+            group = dist.new_group(ranks=[0, 1], backend="gloo", timeout=timedelta(seconds=15))
+            barrier_completed = False
+            try:
+                if invalid:
+                    with pytest.raises(ValueError):
+                        checkpoint._create_pinned_pool(group)
+                else:
+                    pool = checkpoint._create_pinned_pool(group)
+                    if rank == 0:
+                        assert pool is None
+                    else:
+                        # A lazy pool accepts a lease without reserving pinned memory.
+                        pool.acquire()
+                        pool.release()
+                        del pool
+                # Detect a rank returning before its peer's configuration collective.
+                dist.barrier(group=group)
+                barrier_completed = True
+            finally:
+                if barrier_completed:
+                    dist.destroy_process_group(group)
     finally:
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("invalid", [False, True], ids=["different-budgets", "invalid-peer"])
-def test_checkpoint_pool_initialization_keeps_ranks_in_sync(tmp_path, invalid):
-    mp.spawn(_pool_rank, args=(f"file://{tmp_path / 'rendezvous'}", invalid), nprocs=2, join=True)
+def test_checkpoint_pool_initialization_keeps_ranks_in_sync(tmp_path):
+    mp.spawn(_pool_rank, args=(f"file://{tmp_path / 'rendezvous'}",), nprocs=2, join=True)
 
 
 def _modelopt_rank(rank, rendezvous):
