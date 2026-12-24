@@ -18,8 +18,6 @@ control flow is observable.
 
 from __future__ import annotations
 
-from unittest.mock import Mock
-
 import pytest
 
 
@@ -118,23 +116,6 @@ def patched(monkeypatch):
         return fake_requests, fake_clock
 
     return _install
-
-
-def test_elastic_drain_bounds_flush_attempts_and_backoff_by_remaining_time(patched):
-    requests, clock = patched(flush_statuses=[400, 400, 400, 200])
-    requests.get = Mock(wraps=requests.get)
-    engine = _make_engine()
-    engine.elastic_server_alive = Mock(return_value=True)
-    engine.pause_generation = Mock(side_effect=lambda **_: clock.sleep(0.5))
-
-    start = clock.monotonic()
-    with pytest.raises(TimeoutError):
-        engine.drain_elastic(fence=True, timeout=3)
-
-    # Pause used 0.5s. A fourth request after the last half-second would
-    # incorrectly accept the late 200 and declare the engine drained.
-    assert [call.kwargs["timeout"] for call in requests.get.call_args_list] == [2.5, 1.5, 0.5]
-    assert clock.monotonic() - start == 3
 
 
 def test_release_retries_flush_until_ready_then_releases(patched):

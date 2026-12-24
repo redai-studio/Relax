@@ -6,7 +6,7 @@ import asyncio
 import sys
 from argparse import Namespace
 from types import ModuleType, SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -15,7 +15,8 @@ from aiohttp import web
 from relax.engine.rewards import RewardExecutor
 from relax.engine.rollout import partial_genrm, sglang_rollout
 from relax.engine.rollout.partial_genrm import PartialGenRM
-from relax.utils import http_utils
+from relax.engine.rollout.replica_metrics import ReplicaMetrics
+from relax.utils import genrm_metrics, http_utils
 from relax.utils.genrm_metrics import collect_step
 from relax.utils.types import Sample
 
@@ -266,3 +267,52 @@ async def test_partial_genrm_abort_does_not_wait_for_generation_transport(monkey
             if getattr(helper, "_client", None) is not None:
                 await helper.aclose()
             await runner.cleanup()
+
+
+def test_genrm_tail_only_counts_delivered_samples(monkeypatch):
+    first, second, dropped = [Sample(index=i) for i in range(3)]
+    clock = Mock(return_value=0)
+    monkeypatch.setattr(genrm_metrics, "monotonic", clock)
+    with collect_step() as step:
+        for sample, start, end, queue in [(first, 1, 8, 1), (second, 3, 9, 5), (dropped, 11, 15, None)]:
+            clock.return_value = start
+            with genrm_metrics.observe_reward(sample, resumed=False):
+                request = genrm_metrics.begin_request("http://judge")
+                clock.return_value = end
+                request.finish({"meta_info": {"queue_time": queue}})
+        data = step.metrics([first, second])
+    assert data["perf/rollout_finish_time"] == 3
+    assert data["perf/genrm_finish_time"] == 9
+    assert data["perf/genrm_tail_time"] == 6
+    assert data["perf/genrm_pending_samples/max"] == 2
+    assert data["perf/genrm_calls/sum"] == 3
+    assert data["perf/genrm_queue_time/coverage"] == pytest.approx(2 / 3)
+    assert data["perf/genrm_queue_time/p95"] == pytest.approx(4.8)
+
+
+@pytest.mark.asyncio
+async def test_named_genrm_managers_and_reused_address(monkeypatch):
+    names = ["one", "two"]
+    args = Namespace(_genrm_instances_resolved=dict.fromkeys(names), genrm_elastic=True)
+    managers = {f"relax_genrm_manager_{name}": Mock() for name in names}
+    monkeypatch.setattr("ray.get_actor", managers.__getitem__)
+    sampler = ReplicaMetrics(args)
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, text="sglang:num_queue_reqs 7"))
+    with collect_step() as step, genrm_metrics.observe_reward(Sample(index=1), resumed=False):
+        async with httpx.AsyncClient(transport=transport) as client:
+            for rank in (3, 4):
+                for name, manager in zip(names, managers.values(), strict=True):
+                    row = {"url": f"http://{name}", "rank": rank, "inflight": 3}
+                    snapshot = {"current_replicas": 1, "target_replicas": 2, "engines": [row]}
+                    manager.describe_genrm.remote = AsyncMock(return_value=snapshot)
+                await sampler._sample(client, "genrm")
+                genrm_metrics.begin_request("http://one", rank).finish({})
+        data = sampler.metrics(step.request_counts())
+    assert data["perf/genrm_replicas/last"] == 2
+    assert data["perf/genrm_replicas/target"] == 4
+    assert data["perf/genrm_replicas/coverage"] == 1
+    for i, rank in enumerate([3, 3, 4, 4]):
+        prefix = f"perf_detail/genrm/engine_{i}"
+        assert data[f"{prefix}/rank"] == rank
+        assert data[f"{prefix}/requests"] == int(i % 2 == 0)
+        assert data[f"{prefix}/inflight/mean"] == 3

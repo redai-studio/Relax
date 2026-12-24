@@ -85,16 +85,15 @@ def test_restart_cycle_ack_is_published_after_old_state_is_cleared():
     assert controller._restart_mode == "global"
 
 
+@pytest.mark.parametrize("genrm_cleanup", [None, "success", "timeout"])
 @pytest.mark.parametrize(
-    "driver_stopped, actor_fails, manager_pending, initial_router_ip, expected_router_ip, genrm_cleanup",
+    "driver_stopped, actor_fails, manager_pending, initial_router_ip, expected_router_ip",
     [
-        (1, False, False, "127.0.0.1", None, None),
-        (0, False, False, None, None, None),
-        (1, True, False, "127.0.0.1", None, None),
-        (1, False, True, "127.0.0.1", None, None),
-        (0, False, False, "external-router.example", "external-router.example", None),
-        (0, False, False, None, None, "success"),
-        (0, False, False, None, None, "timeout"),
+        (1, False, False, "127.0.0.1", None),
+        (0, False, False, None, None),
+        (1, True, False, "127.0.0.1", None),
+        (1, False, True, "127.0.0.1", None),
+        (0, False, False, "external-router.example", "external-router.example"),
     ],
     ids=[
         "agentic-driver",
@@ -102,8 +101,6 @@ def test_restart_cycle_ack_is_published_after_old_state_is_cleared():
         "manager-unavailable",
         "manager-query-pending",
         "external-primary-local-auxiliary",
-        "genrm-released",
-        "genrm-unverified",
     ],
 )
 def test_global_restart_cleans_both_router_owners(
@@ -173,6 +170,8 @@ def test_global_restart_cleans_both_router_owners(
         wait_for = asyncio.wait_for
 
         async def short_wait_for(awaitable, *, timeout):
+            if genrm_cleanup and timeout == 70:
+                return await wait_for(awaitable, timeout=timeout)
             assert timeout == 5.0
             return await wait_for(awaitable, timeout=0.01)
 
