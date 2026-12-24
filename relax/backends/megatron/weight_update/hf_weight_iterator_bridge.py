@@ -5,6 +5,7 @@ import re
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from functools import cached_property
 from itertools import chain
 
 import torch
@@ -21,6 +22,7 @@ except ImportError:  # bridge <= 0.5.x
 
 
 from relax.backends.megatron.misc_utils import strip_param_name_prefix
+from relax.backends.megatron.weight_update.fusion import match_fused_group
 from relax.utils import device as device_utils
 from relax.utils.device import device_module
 from relax.utils.distributed_utils import get_gloo_group
@@ -34,13 +36,14 @@ from relax.utils.megatron_peft_utils import (
 from relax.utils.misc import get_hf_config
 from relax.utils.types import ParamInfo
 
-from .bridge_converter import BridgeConverter
+from .bridge_converter import BridgeConverter, _normalize_global_name
 from .common import (
     all_gather_param,
     all_gather_params_async,
     fsdp_gather_local_param,
     fsdp_tp_local_shape,
     gdn_component_sizes,
+    is_host_ple_table,
     named_params_and_buffers,
 )
 from .expert_gather import Bf16ExpertGather, PackedExpertGather, bucket_expert_projections, bucket_experts_by_owner
@@ -54,42 +57,10 @@ logger = get_logger(__name__)
 
 _NON_BLOCKING = device_utils.use_non_blocking_copy()
 
-# Name fragments that SGLang fuses pairwise inside a single load_weights() call,
-# so both halves must land in the same sync chunk:
-#   - MLA HF-style : q_a_proj + kv_a_proj_with_mqa -> fused_qkv_a_proj_with_mqa
-#   - MLA DSv4-native: wq_a + wkv -> wqkv_a (deepseek_v4.py `fuse_wqa_wkv`)
-#   - DSv4 compressor: wkv + wgate (deepseek_v4.py COMPRESSOR_PART)
-# Each of those asserts its pending-pair cache is empty when the call ends.
-#
-# Matching replaces the fragment with a sentinel, so the REST of the name -- the
-# `.weight` vs `.weight_scale_inv` tail included -- becomes the pairing key. That
-# matters: quantize_params_fp8 emits weight and scale adjacently, so keying on a
-# stripped suffix alone would pair wq_a.weight with wq_a.weight_scale_inv instead
-# of with its wkv counterpart.
-#
-# Native checkpoints spell the attention module "attn"; SGLang also accepts
-# its HF spelling "self_attn". Other WKV projections can be standalone.
-_FUSED_PAIR_FRAGMENTS = (
-    (".q_a_proj.", ".kv_a_proj_with_mqa."),
-    (".attn.wq_a.", ".attn.wkv."),
-    (".self_attn.wq_a.", ".self_attn.wkv."),
-    (".compressor.wkv.", ".compressor.wgate."),
-)
-_PAIR_SENTINEL = "\x00"
-
 
 def _is_lm_head(name: str) -> bool:
     name = strip_param_name_prefix(name).replace(".to_wrap.", ".")
     return name in ("output_layer.weight", "language_model.output_layer.weight")
-
-
-def _fused_pair_key(name: str) -> str | None:
-    """Key both halves by their module, projection family and tensor suffix."""
-    for index, pair in enumerate(_FUSED_PAIR_FRAGMENTS):
-        for fragment in pair:
-            if fragment in name:
-                return name.replace(fragment, f"{_PAIR_SENTINEL}{index}{_PAIR_SENTINEL}", 1)
-    return None
 
 
 class HfWeightIteratorBridge(HfWeightIteratorBase):
@@ -469,6 +440,45 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
             yield gathered
             del gathered
 
+    @cached_property
+    def host_ple_sources(self) -> dict[str, str]:
+        return {
+            info.name: _normalize_global_name(info.name)
+            for bucket in self._non_expert_buckets
+            for info in bucket
+            if is_host_ple_table(info.name)
+        }
+
+    def _load_non_expert_bucket(self, infos, weights, rank, *, load_bucket, use_fsdp=False):
+        ordinary = (
+            [info for info in infos if info.name not in self.host_ple_sources] if self.host_ple_sources else infos
+        )
+        loaded = []
+        if ordinary:
+            loaded = load_bucket(ordinary)
+            if use_fsdp:
+                loaded = [
+                    fsdp_gather_local_param(param, info.name) if rank == info.src_rank else param
+                    for info, param in zip(ordinary, loaded, strict=True)
+                ]
+            _pp_broadcast(ordinary, loaded)
+            _ep_broadcast(ordinary, loaded)
+        if len(ordinary) == len(infos):
+            return loaded
+
+        # The host PLE mapping broadcasts bounded row windows from its PP owner.
+        ordinary_params = iter(loaded)
+        params = []
+        for info in infos:
+            if info.name not in self.host_ple_sources:
+                params.append(next(ordinary_params))
+            elif rank == info.src_rank:
+                rows = weights[self._vanilla_key_map[info.name]]
+                params.append(fsdp_gather_local_param(rows, info.name) if use_fsdp else rows)
+            else:
+                params.append(None)
+        return params
+
     def _iter_hf_params(
         self,
         megatron_local_weights,
@@ -553,15 +563,13 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
                     torch.cuda.empty_cache()
                 trim_event = None
             t_b0 = time.monotonic()
-            params = load_bucket(bucket_infos)
-            if getattr(self.args, "use_megatron_fsdp", False):
-                # PP receivers hold full TP-local buffers. Gather the owning stage's DP shards first.
-                params = [
-                    fsdp_gather_local_param(param, info.name) if rank == info.src_rank else param
-                    for info, param in zip(bucket_infos, params, strict=True)
-                ]
-            _pp_broadcast(bucket_infos, params)
-            _ep_broadcast(bucket_infos, params)
+            params = self._load_non_expert_bucket(
+                bucket_infos,
+                megatron_local_weights,
+                rank,
+                load_bucket=load_bucket,
+                use_fsdp=getattr(self.args, "use_megatron_fsdp", False),
+            )
             t_b1 = time.monotonic()
             t_bcast_total += t_b1 - t_b0
 
@@ -584,7 +592,11 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
                     # Bridge's PLE mapping assembles one HF shard per TP collective.
                     # A full TP gather here would materialize the entire n-gram
                     # table (and convert() would retain all its shard views).
-                    shards = self._bridge_converter.iter_ple_shards(info.name, param)
+                    shards = (
+                        self._bridge_converter.iter_ple_shards(info.name, param, all_pp_stages=True)
+                        if info.name in self.host_ple_sources
+                        else self._bridge_converter.iter_ple_shards(info.name, param)
+                    )
                     while True:
                         t_g0 = time.monotonic()
                         try:
@@ -1212,18 +1224,8 @@ def _chunk_with_mla_pairing(
     pending_members: dict[str, set[str]] = {}
 
     for name, tensor in named_params:
-        pair_key = _fused_pair_key(name)
-        required_parts = 2
-        matches = [
-            (len(fragment), index, fragment)
-            for index, group in enumerate(extra_fused_groups)
-            for fragment in group
-            if fragment in name
-        ]
-        if matches:
-            _, index, fragment = max(matches)
-            pair_key = name.replace(fragment, f"{_PAIR_SENTINEL}declared:{index}{_PAIR_SENTINEL}", 1)
-            required_parts = len(extra_fused_groups[index])
+        pair_key, required_parts, fragment = match_fused_group(name, extra_fused_groups)
+        if fragment is not None and pair_key is not None:
             members = pending_members.setdefault(pair_key, set())
             if fragment in members:
                 raise ValueError(f"Duplicate member of a declared fused weight group: {name}")
@@ -1241,8 +1243,9 @@ def _chunk_with_mla_pairing(
         else:
             items = [(name, tensor)]
 
+        is_ple_shard = ".ngram_embedding.shard_" in name
         item_bytes = sum(weight.nbytes for _, weight in items)
-        if bucket and bucket_size + item_bytes >= chunk_size:
+        if bucket and (bucket_size + item_bytes >= chunk_size or is_ple_shard):
             yield bucket
             bucket = []
             bucket_size = 0
@@ -1259,7 +1262,7 @@ def _chunk_with_mla_pairing(
             and 2 * bucket_size >= chunk_size
         )
         del tensor
-        if bucket_size >= chunk_size or large_singleton:
+        if bucket_size >= chunk_size or large_singleton or is_ple_shard:
             yield bucket
             bucket = []
             bucket_size = 0

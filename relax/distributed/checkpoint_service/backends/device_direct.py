@@ -19,7 +19,8 @@ import re
 import socket
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import wait as wait_futures
 from contextlib import closing
 from datetime import timedelta
 from functools import lru_cache
@@ -251,6 +252,24 @@ class DeviceDirectBackend(CommBackend):
         self._lora_moe_etp_checked = False  # guard the (actor-side) MoE ETP=1 assertion to run once
         self._managed_lora_publisher = None
 
+        self.delta_exporter = None
+        if role_info is not None and role_info.role_name == "actor" and bool(model):
+            from relax.backends.megatron.weight_update.delta_weight_sync.factory import (
+                create_delta_exporter,
+                validate_fully_async_inference_topology,
+            )
+
+            if self._lora_enabled:
+                validate_fully_async_inference_topology(self.args)
+            else:
+                self.delta_exporter = create_delta_exporter(
+                    self.args,
+                    self.model,
+                    model_name=self.model_name,
+                    quantization_config=self.quantization_config,
+                    param_filter=self.param_filter,
+                )
+
         # Snapshot names are rank-local; bridge conversion needs global PP/VP names.
         # Track live Parameter names because snapshots are plain Tensors.
         self._vanilla_to_global_name: Optional[Dict[str, str]] = None
@@ -428,6 +447,17 @@ class DeviceDirectBackend(CommBackend):
 
     def close(self) -> None:
         """Release backend resources cleanly."""
+        delta = getattr(self, "delta_exporter", None)
+        if delta is not None:
+            delta.disconnect(retire_receivers=False)
+        for rank, engine in list(getattr(self, "rollout_engines", {}).items()):
+            if isinstance(engine, _LocalRolloutEngine):
+                engine.close()
+                del self.rollout_engines[rank]
+        pool = getattr(self, "_local_rollout_pool", None)
+        if pool is not None:
+            pool.shutdown(wait=False)
+            self._local_rollout_pool = None
         self._close_shard_p2p()
 
     async def close_async(self) -> None:
@@ -458,14 +488,21 @@ class DeviceDirectBackend(CommBackend):
 
         if self._lora_adapter_mode:
             raise NotImplementedError("Rollout transport recovery does not support LoRA adapter mode")
+        delta = getattr(self, "delta_exporter", None)
+        if delta is not None:
+            delta.disconnect(retire_receivers=False, raise_on_close_error=True)
         if self._model_update_groups is not None:
             dist.destroy_process_group(self._model_update_groups)
             self._model_update_groups = None
-        # These are HTTP proxy actors, not the inference engines themselves.
+        # These are HTTP proxy actors (or local HTTP clients), not the inference engines themselves.
         # Do not use _cleanup_rollout_engines: it suppresses cleanup failures.
         for rank, engine in list(self.rollout_engines.items()):
-            ray.kill(engine, no_restart=True)
+            _close_rollout_engine(engine, no_restart=True)
             del self.rollout_engines[rank]
+        pool = getattr(self, "_local_rollout_pool", None)
+        if pool is not None:
+            pool.shutdown(wait=False)
+            self._local_rollout_pool = None
         self.rollout_topology = {}
         self._rollout_topology_signature = None
         self._close_shard_p2p()
@@ -494,17 +531,31 @@ class DeviceDirectBackend(CommBackend):
         return frozenset(sig)
 
     def _create_rollout_engines(self, rollout_topology: Dict[int, Dict[str, Any]]) -> None:
-        """Create Ray actors for each rollout node.
-
-        Args:
-            rollout_topology: Mapping of rank -> node_info (contains 'ip' and 'port').
-        """
+        """Create rollout HTTP clients (in-process pooled HTTP when delta sync
+        is active to skip ~36s Ray actor cold start, otherwise Ray actors)."""
         from relax.backends.sglang.admin_auth import get_engine_admin_headers
 
-        logger.info(f"Creating {len(rollout_topology)} RolloutEngine actors...")
         # Hybrid DCS clients receive the job reference directly from the driver.
         headers = getattr(self, "rollout_admin_headers", None) or get_engine_admin_headers(self.args)
         api_key = getattr(self.args, "sglang_api_key", None)
+        if getattr(self, "delta_exporter", None) is not None:
+            needed = max(4, len(rollout_topology))
+            pool = getattr(self, "_local_rollout_pool", None)
+            pool_workers = getattr(self, "_local_rollout_pool_workers", 0)
+            if pool is None or needed > pool_workers:
+                old_pool = pool
+                pool = ThreadPoolExecutor(max_workers=needed, thread_name_prefix="relax-rollout-http")
+                self._local_rollout_pool = pool
+                self._local_rollout_pool_workers = needed
+                if old_pool is not None:
+                    old_pool.shutdown(wait=True)
+            logger.info(f"Creating {len(rollout_topology)} local HTTP rollout clients...")
+            for rank, node_info in rollout_topology.items():
+                self.rollout_engines[int(rank)] = _LocalRolloutEngine(
+                    int(rank), node_info, pool, headers, api_key=api_key
+                )
+            return
+        logger.info(f"Creating {len(rollout_topology)} RolloutEngine actors...")
         for rank, node_info in rollout_topology.items():
             actor = RolloutEngine.options(**with_control_plane_affinity(self.args)).remote(
                 int(rank), node_info, headers, api_key=api_key
@@ -577,13 +628,11 @@ class DeviceDirectBackend(CommBackend):
                     failed.add(rank)
             if not futures_to_rank:
                 return failed
-            ready_futures, _ = ray.wait(
-                list(futures_to_rank.keys()), timeout=timeout_seconds, num_returns=len(futures_to_rank)
-            )
+            ready_futures, _ = _wait_rollout_futures(list(futures_to_rank.keys()), timeout=timeout_seconds)
             for future in ready_futures:
                 rank = futures_to_rank[future]
                 try:
-                    ray.get(future)
+                    _await_rollout_futures(future)
                 except Exception as e:
                     logger.warning(f"RolloutEngine #{rank} healthcheck failed: {e}")
                     failed.add(rank)
@@ -607,7 +656,7 @@ class DeviceDirectBackend(CommBackend):
         for rank in failed_ranks:
             if rank in self.rollout_engines:
                 try:
-                    ray.kill(self.rollout_engines[rank])
+                    _close_rollout_engine(self.rollout_engines[rank])
                 except Exception as e:
                     logger.warning(f"Error killing failed RolloutEngine #{rank}: {e}")
                 del self.rollout_engines[rank]
@@ -620,14 +669,18 @@ class DeviceDirectBackend(CommBackend):
             logger.info(f"Removed {len(failed_ranks)} failed engines: {failed_ranks}")
 
     def _cleanup_rollout_engines(self) -> None:
-        """Cleanup Ray actors for rollout communication."""
+        """Cleanup rollout HTTP clients or Ray actors."""
         for rank, actor in self.rollout_engines.items():
             try:
-                ray.kill(actor)
-                logger.debug(f"Killed RolloutEngine actor for rank {rank}")
+                _close_rollout_engine(actor)
+                logger.debug(f"Closed RolloutEngine for rank {rank}")
             except Exception as e:
                 logger.warning(f"Error killing RolloutEngine #{rank}: {e}")
         self.rollout_engines.clear()
+        if getattr(self, "delta_exporter", None) is None and getattr(self, "_local_rollout_pool", None) is not None:
+            self._local_rollout_pool.shutdown(wait=False)
+            self._local_rollout_pool = None
+            self._local_rollout_pool_workers = 0
 
     def _update_rollout_engines(self, max_retries: int = 30, retry_interval: float = 10.0) -> None:
         """Wait for rollout engines to be ready with retries.
@@ -714,7 +767,15 @@ class DeviceDirectBackend(CommBackend):
         # This Gloo group spans the training world in global-rank order, so
         # its rank IDs are also valid global ``src`` IDs for broadcasts below.
         training_rank = dist.get_rank(group)
-        state = {"rank": training_rank, "source": False, "pp_rank": None, "reuse": False, "error": None}
+        state = {
+            "rank": training_rank,
+            "source": False,
+            "pp_rank": None,
+            "sig_ok": False,
+            "has_native_group": False,
+            "has_engines": False,
+            "error": None,
+        }
         try:
             if self.role_info is None:
                 raise RuntimeError("Role info not set. Cannot initialize process group.")
@@ -729,11 +790,12 @@ class DeviceDirectBackend(CommBackend):
                 state["pp_rank"] = self._megatron.mpu.get_pipeline_model_parallel_rank()
                 self._group_name = f"slime-pp_{state['pp_rank']}"
                 self.rollout_topology = dict(topology_data.get("nodes", {}).get("rollout", {}))
-                state["reuse"] = bool(
-                    self._model_update_groups is not None
+                state["sig_ok"] = bool(
+                    self._rollout_topology_signature is not None
                     and self._rollout_topology_signature_of(self.rollout_topology) == self._rollout_topology_signature
-                    and self.rollout_engines
                 )
+                state["has_native_group"] = self._model_update_groups is not None
+                state["has_engines"] = bool(self.rollout_engines)
         except Exception as error:
             state["error"] = f"{type(error).__name__}: {error}"
 
@@ -749,16 +811,26 @@ class DeviceDirectBackend(CommBackend):
         # Only one source probes shared servers. Every training rank waits for
         # this decision, so no other PP can block health checks with NCCL init.
         health_source = sources[0]["rank"]
+        has_delta = getattr(self, "delta_exporter", None) is not None
+
+        def _source_reusable(item: dict[str, Any]) -> bool:
+            if not item["sig_ok"]:
+                return False
+            if has_delta:
+                return item["rank"] != health_source or item["has_engines"]
+            return item["has_native_group"] and item["has_engines"]
+
         decision = [None]
         if training_rank == health_source:
             try:
-                if not state["reuse"]:
+                health_reuse = _source_reusable(sources[0])
+                if not health_reuse:
                     self._cleanup_rollout_engines()
                     self._create_rollout_engines(self.rollout_topology)
                 # On unchanged steady-state topology reuse, probe liveness with
                 # lightweight /get_server_info instead of running /health_generate
                 # right before /pause_generation.
-                if state["reuse"]:
+                if health_reuse:
                     initial_failed = self._healthcheck_rollout_engines(generate=False)
                 else:
                     initial_failed = self._healthcheck_rollout_engines()
@@ -768,7 +840,7 @@ class DeviceDirectBackend(CommBackend):
                     raise RuntimeError("No healthy rollout engines available")
                 decision[0] = {
                     "error": None,
-                    "rebuild": bool(initial_failed) or not all(item["reuse"] for item in sources),
+                    "rebuild": bool(initial_failed) or not all(_source_reusable(item) for item in sources),
                     "topology": self.rollout_topology,
                 }
             except Exception as error:
@@ -784,26 +856,14 @@ class DeviceDirectBackend(CommBackend):
         self.param_filter.reset()
         self._shard_p2p_active_topology_signature = self._rollout_topology_signature_of(decision[0]["topology"])
         self._shard_p2p_bound_signature = None
-        # SGLang schedulers see each PP's destroy/init in the same order. The
-        # completion/error broadcast also keeps non-source training ranks aligned.
-        for source in sources:
-            outcome = [None]
-            if training_rank == source["rank"]:
-                try:
-                    self.rollout_topology = dict(decision[0]["topology"])
-                    reuse_engines = training_rank == health_source and set(self.rollout_engines) == {
-                        int(r) for r in self.rollout_topology
-                    }
-                    if not reuse_engines:
-                        self._cleanup_rollout_engines()
-                        self._create_rollout_engines(self.rollout_topology)
-                    self._rollout_topology_signature = None
-                    self._rebuild_rollout_process_group()
-                except Exception as error:
-                    outcome[0] = f"{type(error).__name__}: {error}"
-            dist.broadcast_object_list(outcome, src=source["rank"], group=group)
-            if outcome[0] is not None:
-                raise RuntimeError(f"Rollout weight group PP{source['pp_rank']} rebuild failed: {outcome[0]}")
+        self._rebuild_sources_rollout_groups(
+            group,
+            sources,
+            training_rank=training_rank,
+            topology=decision[0]["topology"],
+            health_source=health_source,
+            label="Rollout weight group",
+        )
 
         sp2p_flags = [None] * dist.get_world_size(group)
         dist.all_gather_object(sp2p_flags, bool(getattr(self, "_use_shard_p2p", False)), group=group)
@@ -812,6 +872,98 @@ class DeviceDirectBackend(CommBackend):
             self._close_shard_p2p()
         if getattr(self, "_use_shard_p2p", False):
             self._validate_shard_p2p_receivers(group, health_source)
+
+    def _rebuild_sources_rollout_groups(
+        self,
+        group: Any,
+        sources: Sequence[Mapping[str, Any]],
+        *,
+        training_rank: int,
+        topology: Mapping[Any, Any] | None = None,
+        health_source: int | None = None,
+        label: str,
+    ) -> None:
+        # SGLang schedulers see each PP's destroy/init in the same order. The
+        # completion/error broadcast also keeps non-source training ranks aligned.
+        for source in sources:
+            outcome = [None]
+            if training_rank == source["rank"]:
+                try:
+                    if topology is not None:
+                        self.rollout_topology = dict(topology)
+                    has_delta = getattr(self, "delta_exporter", None) is not None
+                    if topology is not None:
+                        reuse_engines = training_rank == health_source and set(self.rollout_engines) == {
+                            int(r) for r in self.rollout_topology
+                        }
+                        if not reuse_engines:
+                            self._cleanup_rollout_engines()
+                            if not has_delta or training_rank == health_source:
+                                self._create_rollout_engines(self.rollout_topology)
+                    elif not self.rollout_engines and self.rollout_topology:
+                        self._create_rollout_engines(self.rollout_topology)
+                    self._rollout_topology_signature = None
+                    if has_delta:
+                        self._rollout_topology_signature = self._rollout_topology_signature_of(self.rollout_topology)
+                    else:
+                        self._rebuild_rollout_process_group()
+                except Exception as error:
+                    outcome[0] = f"{type(error).__name__}: {error}"
+            dist.broadcast_object_list(outcome, src=source["rank"], group=group)
+            if outcome[0] is not None:
+                raise RuntimeError(f"{label} PP{source['pp_rank']} rebuild failed: {outcome[0]}")
+
+    def _build_delta_endpoints(self) -> list[Any]:
+        from relax.backends.sglang.admin_auth import get_engine_admin_headers
+        from relax.distributed.delta_weight_sync.driver import EngineEndpoint
+
+        default_gpus = self.args.rollout_num_gpus_per_engine
+        admin_map = getattr(self, "rollout_admin_headers", None) or get_engine_admin_headers(self.args)
+        default_admin_headers = tuple(sorted(admin_map.items())) if admin_map else ()
+        api_key = getattr(self.args, "sglang_api_key", None)
+        api_headers = (("Authorization", f"Bearer {api_key}"),) if api_key else ()
+        existing = getattr(self, "rollout_engines", None) or {}
+        endpoints: list[EngineEndpoint] = []
+        for rank, info in sorted(self.rollout_topology.items(), key=lambda kv: int(kv[0])):
+            meta = (info.get("metadata") or {}) if isinstance(info, dict) else {}
+            headers = default_admin_headers
+            if meta.get("weight_versioned_hicache"):
+                engine = existing.get(int(rank))
+                cached = (
+                    (getattr(engine, "_admin_request_kwargs", None) or {}).get("headers")
+                    if engine is not None
+                    else None
+                )
+                if cached:
+                    headers = tuple(sorted(cached.items()))
+                else:
+                    from relax.backends.sglang.hicache_weight_namespace import load_hicache_admin_key
+
+                    headers = (("Authorization", f"Bearer {load_hicache_admin_key()}"),)
+            endpoints.append(
+                EngineEndpoint(
+                    actor_id=str(meta.get("actor_id") or f"rollout-{rank}"),
+                    base_url=f"http://{_wrap_ipv6(info['ip'])}:{info['port']}",
+                    tp_size=int(meta.get("num_gpus_per_engine") or default_gpus),
+                    headers=headers,
+                    api_headers=api_headers,
+                )
+            )
+        return endpoints
+
+    def _rebuild_native_rollout_groups_for_fallback(self) -> None:
+        """Build native DCS rollout NCCL groups across all PP sources after a
+        delta runtime fallback."""
+        group = get_gloo_group()
+        training_rank = dist.get_rank(group)
+        is_src = bool(getattr(self, "_is_pp_src_rank", False))
+        pp_rank = self._megatron.mpu.get_pipeline_model_parallel_rank() if is_src else None
+        states = [None] * dist.get_world_size(group)
+        dist.all_gather_object(states, {"rank": training_rank, "source": is_src, "pp_rank": pp_rank}, group=group)
+        sources = sorted((item for item in states if item["source"]), key=lambda item: item["pp_rank"])
+        self._rebuild_sources_rollout_groups(
+            group, sources, training_rank=training_rank, label="Fallback native rollout group"
+        )
 
     def _validate_shard_p2p_receivers(self, group: Any, health_source: int) -> None:
         """Verify every healthy rollout engine supports Shard P2P (no
@@ -926,7 +1078,7 @@ class DeviceDirectBackend(CommBackend):
                 destroy_payload = {"group_name": self._group_name}
                 futures = self._batch_request("/destroy_weights_update_group", destroy_payload)
                 dist.destroy_process_group(self._model_update_groups)
-                ray.get(futures)
+                _await_rollout_futures(futures)
                 self._model_update_groups = None
                 # Wait for NCCL socket ports to be released by the OS
                 time.sleep(2.0)
@@ -975,7 +1127,7 @@ class DeviceDirectBackend(CommBackend):
                     group_name=self._group_name,
                     timeout=timedelta(seconds=180),
                 )
-                ray.get(futures)
+                _await_rollout_futures(futures)
                 last_error = None
                 break
             except Exception as e:
@@ -987,7 +1139,7 @@ class DeviceDirectBackend(CommBackend):
                 )
                 self._model_update_groups = None
                 try:
-                    ray.get(futures, timeout=5)
+                    _await_rollout_futures(futures, timeout=5)
                 except Exception:
                     pass
                 if attempt < max_retries:
@@ -1215,7 +1367,7 @@ class DeviceDirectBackend(CommBackend):
             def pause_and_flush() -> None:
                 # Pause generation on all rollout nodes
                 logger.info("Pausing generation on all rollout nodes...")
-                ray.get(self._batch_request("/pause_generation"))
+                _await_rollout_futures(self._batch_request("/pause_generation"))
 
                 # Flush cache concurrently on all rollout nodes
                 logger.info("Flushing cache on all rollout nodes...")
@@ -1228,7 +1380,7 @@ class DeviceDirectBackend(CommBackend):
                         kwargs["weight_version"] = str(flush_version)
                     flush_refs.append(engine.flush_cache.remote(**kwargs))
                 if flush_refs:
-                    ray.get(flush_refs)
+                    _await_rollout_futures(flush_refs)
 
             if managed:
                 run_on_training_rank_zero(pause_and_flush, phase="initial LoRA base pause")
@@ -1249,18 +1401,66 @@ class DeviceDirectBackend(CommBackend):
                     {"restore_weights_before_load": True, "post_process_quantization": False},
                 )
 
-        # non expert params
-        pbar = tqdm(desc=f"[{self._group_name}] Update weights") if self._is_pp_src_rank else None
+        delta_synced = False
+        delta = getattr(self, "delta_exporter", None)
+        if not actor_fwd_only and not managed and delta is not None:
+            from relax.distributed.delta_weight_sync.driver import NativeFullFallback
+
+            gloo_group = get_gloo_group()
+            delta_endpoints: list[Any] = []
+            ep_error: list[str | None] = [None]
+            if dist.get_rank(group=gloo_group) == 0:
+                try:
+                    delta_endpoints = self._build_delta_endpoints()
+                except Exception as exc:
+                    ep_error[0] = f"{type(exc).__name__}: {exc}"
+            dist.broadcast_object_list(ep_error, src=dist.get_process_group_ranks(gloo_group)[0], group=gloo_group)
+            if ep_error[0] is not None:
+                raise RuntimeError(f"Delta endpoint setup failed: {ep_error[0]}")
+
+            def _delta_weights_getter() -> Mapping[str, torch.Tensor]:
+                if self._weights_getter is not None:
+                    return self._weights_getter()
+                return dict(
+                    self._megatron.named_params_and_buffers(
+                        self.args, self.model, convert_to_global_name=False, include_persistent_buffers=True
+                    )
+                )
+
+            try:
+                delta.synchronize(
+                    _delta_weights_getter,
+                    endpoints=delta_endpoints,
+                    version=str(self.weight_version),
+                    group=gloo_group,
+                )
+                delta_synced = True
+            except NativeFullFallback as exc:
+                if dist.get_rank(group=gloo_group) == 0:
+                    logger.warning("Delta weight sync falling back permanently to native FULL: %s", exc)
+                delta.disconnect(group=gloo_group, active_endpoints=delta_endpoints)
+                self.delta_exporter = None
+                self._rebuild_native_rollout_groups_for_fallback()
+
         use_shard_p2p_step = (
-            getattr(self, "_use_shard_p2p", False) and not actor_fwd_only and not self._lora_enabled and not managed
+            getattr(self, "_use_shard_p2p", False)
+            and not delta_synced
+            and not actor_fwd_only
+            and not self._lora_enabled
+            and not managed
         )
-        if use_shard_p2p_step:
-            self._rollout_version_updated_by_bucket = False
-            self._update_weights_via_shard_p2p(rollout_only=rollout_only, pbar=pbar)
-        else:
-            self._run_distributed_weight_passes(rollout_only=rollout_only, actor_fwd_only=actor_fwd_only, pbar=pbar)
-        if not rollout_only and not self._skip_empty_actor_fwd_ref_sync:
-            self._finish_actor_fwd_ref_sync(managed=managed)
+        if not (delta_synced and rollout_only):
+            pbar = tqdm(desc=f"[{self._group_name}] Update weights") if self._is_pp_src_rank else None
+            native_actor_fwd_only = actor_fwd_only or delta_synced
+            if use_shard_p2p_step:
+                self._rollout_version_updated_by_bucket = False
+                self._update_weights_via_shard_p2p(rollout_only=rollout_only, pbar=pbar)
+            else:
+                self._run_distributed_weight_passes(
+                    rollout_only=rollout_only, actor_fwd_only=native_actor_fwd_only, pbar=pbar
+                )
+            if not rollout_only and not self._skip_empty_actor_fwd_ref_sync:
+                self._finish_actor_fwd_ref_sync(managed=managed)
 
         # Adapter mode: (re)register the trained LoRA adapter on every rollout engine. The base
         # was already broadcast above on the first sync; the adapter itself is broadcast over the
@@ -1283,7 +1483,7 @@ class DeviceDirectBackend(CommBackend):
                 # Publication probes use /generate, so admission must reopen
                 # after base synchronization, before the first publication.
                 run_on_training_rank_zero(
-                    lambda: ray.get(self._batch_request("/continue_generation")),
+                    lambda: _await_rollout_futures(self._batch_request("/continue_generation")),
                     phase="initial LoRA base resume",
                 )
                 self._lora_sync.base_sync_done = True
@@ -1321,9 +1521,9 @@ class DeviceDirectBackend(CommBackend):
                     {"restore_weights_before_load": False, "post_process_quantization": True},
                 )
             # Adapter mode stamps the served ordinal inside _broadcast_adapter
-            # (one confirmed stamp per publish, and none on a delta-skip), so
-            # the generic explicit stamp below must not re-send it here.
-            needs_explicit_version = self.param_filter.active and not self._lora_adapter_mode
+            # (one confirmed stamp per publish, and none on a delta-skip), and
+            # delta sync stamps the version inside its own apply path.
+            needs_explicit_version = self.param_filter.active and not self._lora_adapter_mode and not delta_synced
             if use_shard_p2p_step and not needs_explicit_version:
                 updated_local = int(getattr(self, "_rollout_version_updated_by_bucket", False))
                 if dist.is_initialized():
@@ -1337,7 +1537,13 @@ class DeviceDirectBackend(CommBackend):
                 self._rollout_control_request(
                     "/update_weight_version", {"new_version": str(self.weight_version), "abort_all_requests": False}
                 )
-            self._rollout_control_request("/continue_generation")
+            self._rollout_control_request(
+                "/continue_generation",
+                {"wait_for_completion": True} if delta_synced else None,
+            )
+            delta_after = getattr(self, "delta_exporter", None)
+            if delta_synced and delta_after is not None:
+                delta_after.finish_delivery()
             # NOTE: _rollout_control_request already completes a full Gloo broadcast across
             # all ranks; rollout proxy actors are intentionally kept alive across weight
             # updates so init_process_group_for_rollout can reuse them (and the NCCL
@@ -1385,7 +1591,7 @@ class DeviceDirectBackend(CommBackend):
         status = [None]
         if dist.get_rank(group=group) == 0:
             try:
-                ray.get(self._batch_request(endpoint, payload))
+                _await_rollout_futures(self._batch_request(endpoint, payload))
             except Exception as exc:
                 status[0] = str(exc)
         dist.broadcast_object_list(status, src=0, group=group)
@@ -2143,7 +2349,7 @@ class DeviceDirectBackend(CommBackend):
                 handles.append(dist.broadcast(param.data, 0, group=self._model_update_groups, async_op=True))
             for handle in handles:
                 handle.wait()
-            ray.get(futures)  # Ensure remote update completes
+            _await_rollout_futures(futures)  # Ensure remote update completes
             self._rollout_version_updated_by_bucket = True
             completed = True
         finally:
@@ -2515,12 +2721,9 @@ class DeviceDirectBackend(CommBackend):
         self._lora_sync.prev_state = new_state
 
 
-@ray.remote
-class RolloutEngine:
-    """Ray Actor for handling HTTP requests to rollout nodes.
-
-    Encapsulates HTTP communication with a specific rollout endpoint.
-    """
+class _RolloutHTTPClient:
+    """Shared HTTP client logic for Ray ``RolloutEngine`` and in-process
+    ``_LocalRolloutEngine``."""
 
     def __init__(
         self,
@@ -2529,36 +2732,34 @@ class RolloutEngine:
         admin_headers: dict[str, str] | None = None,
         *,
         api_key: str | None = None,
+        session: requests.Session | None = None,
+        default_request_timeout: float | None = None,
     ):
-        """Initialize RolloutEngine actor.
-
-        Args:
-            rank: Rank/index of this rollout node
-            node_info: Dict with 'ip' and 'port' keys
-            admin_headers: Headers for direct engine control, kept out of public node metadata.
-            api_key: Client credential for non-admin server information.
-        """
         self.rank = rank
         self.node_info = node_info
-        self.base_url = f"http://{node_info['ip']}:{node_info['port']}"
+        self.base_url = f"http://{_wrap_ipv6(node_info['ip'])}:{node_info['port']}"
+        self._session = session
+        self._default_request_timeout = default_request_timeout
         self._hicache_weight_namespace = None
         self._api_request_kwargs = {"headers": {"Authorization": f"Bearer {api_key}"}} if api_key else {}
-        self._admin_request_kwargs = {"headers": admin_headers} if admin_headers else {}
+        self._admin_request_kwargs: dict[str, Any] = {"headers": admin_headers} if admin_headers else {}
         if (node_info.get("metadata") or {}).get("weight_versioned_hicache"):
             from relax.backends.sglang.hicache_weight_namespace import HiCacheWeightNamespace, load_hicache_admin_key
 
             admin_key = load_hicache_admin_key()
             self._admin_request_kwargs = {"headers": {"Authorization": f"Bearer {admin_key}"}}
             self._hicache_weight_namespace = HiCacheWeightNamespace(self.base_url, admin_api_key=admin_key)
-        logger.info(f"RolloutEngine #{self.rank} initialized for {self.base_url}")
+
+    def _http(self) -> Any:
+        return self._session if getattr(self, "_session", None) is not None else requests
 
     def health(self, timeout: float = 5.0, generate: bool = True, *, check_ready: bool = False) -> bool:
         request_kwargs = getattr(self, "_api_request_kwargs", {})
         if not generate and check_ready:
-            ready_response = requests.get(f"{self.base_url}/ready", timeout=timeout, **request_kwargs)
+            ready_response = self._http().get(f"{self.base_url}/ready", timeout=timeout, **request_kwargs)
             ready_response.raise_for_status()
         endpoint = "health_generate" if generate else "get_server_info"
-        response = requests.get(f"{self.base_url}/{endpoint}", timeout=timeout, **request_kwargs)
+        response = self._http().get(f"{self.base_url}/{endpoint}", timeout=timeout, **request_kwargs)
         response.raise_for_status()
         if not generate:
             payload = response.json()
@@ -2570,7 +2771,7 @@ class RolloutEngine:
 
     def get_server_info(self, timeout: float = 10.0) -> Dict[str, Any]:
         """Fetch live SGLang server configuration for admission checks."""
-        response = requests.get(
+        response = self._http().get(
             f"{self.base_url}/get_server_info",
             timeout=timeout,
             **getattr(self, "_api_request_kwargs", {}),
@@ -2579,22 +2780,13 @@ class RolloutEngine:
         return response.json()
 
     def make_request(self, endpoint: str, payload: Optional[Dict] = None, timeout: float | None = None) -> Any:
-        """Send a synchronous HTTP POST to the rollout node and return JSON.
-
-        Args:
-            endpoint: Path on the node (e.g. '/init_weights_update_group').
-            payload: Optional JSON payload.
-            timeout: Optional HTTP request timeout in seconds (defaults to None).
-
-        Returns:
-            Parsed JSON response from the remote node.
-        """
-        endpoint = endpoint.lstrip("/")
-        url = f"{self.base_url}/{endpoint}"
+        """Send a synchronous HTTP POST to the rollout node and return JSON."""
+        url = f"{self.base_url}/{endpoint.lstrip('/')}"
         kwargs = dict(getattr(self, "_admin_request_kwargs", {}))
-        if timeout is not None:
-            kwargs["timeout"] = timeout
-        response = requests.post(url, json=payload or {}, **kwargs)
+        effective_timeout = getattr(self, "_default_request_timeout", None) if timeout is None else timeout
+        if effective_timeout is not None:
+            kwargs["timeout"] = effective_timeout
+        response = self._http().post(url, json=payload or {}, **kwargs)
         try:
             response.raise_for_status()
         except requests.exceptions.HTTPError as e:
@@ -2603,17 +2795,13 @@ class RolloutEngine:
         return response.json()
 
     def flush_cache(self, weight_version: str | None = None) -> None:
-        """Poll the remote server until its cache is flushed or timeout.
-
-        Retries for a short period and raises on timeout.
-        """
-        # flush_cache may return non-200 while there are pending requests
+        """Poll the remote server until its cache is flushed or timeout."""
         url = f"{self.base_url}/flush_cache"
         for _ in range(60):
             try:
                 kwargs = dict(getattr(self, "_admin_request_kwargs", {}))
                 kwargs.setdefault("timeout", 5.0)
-                response = requests.get(url, **kwargs)
+                response = self._http().get(url, **kwargs)
                 if response.status_code == 200:
                     break
             except NewConnectionError:
@@ -2628,3 +2816,87 @@ class RolloutEngine:
         namespace = getattr(self, "_hicache_weight_namespace", None)
         if namespace is not None:
             namespace.prepare(weight_version)
+
+
+@ray.remote
+class RolloutEngine(_RolloutHTTPClient):
+    """Ray Actor for handling HTTP requests to rollout nodes."""
+
+    def __init__(
+        self,
+        rank: int,
+        node_info: Dict[str, Any],
+        admin_headers: dict[str, str] | None = None,
+        *,
+        api_key: str | None = None,
+    ):
+        super().__init__(rank, node_info, admin_headers, api_key=api_key)
+        logger.info(f"RolloutEngine #{self.rank} initialized for {self.base_url}")
+
+
+def _await_rollout_futures(refs: Any, *, timeout: float | None = None) -> Any:
+    """Resolve either Ray ObjectRefs or local ThreadPoolExecutor Futures."""
+    if isinstance(refs, Future):
+        return refs.result(timeout=timeout)
+    if isinstance(refs, list) and any(isinstance(r, Future) for r in refs):
+        deadline = None if timeout is None else time.monotonic() + timeout
+        out = []
+        for r in refs:
+            rem = None if deadline is None else max(0.0, deadline - time.monotonic())
+            out.append(r.result(timeout=rem) if isinstance(r, Future) else ray.get(r, timeout=rem))
+        return out
+    return ray.get(refs) if timeout is None else ray.get(refs, timeout=timeout)
+
+
+def _wait_rollout_futures(refs: list[Any], *, timeout: float) -> tuple[list[Any], list[Any]]:
+    if any(isinstance(r, Future) for r in refs):
+        done, pending = wait_futures(refs, timeout=timeout)
+        return list(done), list(pending)
+    return ray.wait(refs, timeout=timeout, num_returns=len(refs))
+
+
+def _close_rollout_engine(engine: Any, *, no_restart: bool = False) -> None:
+    if isinstance(engine, _LocalRolloutEngine):
+        engine.close()
+    elif no_restart:
+        ray.kill(engine, no_restart=True)
+    else:
+        ray.kill(engine)
+
+
+class _LocalRolloutEngine(_RolloutHTTPClient):
+    """In-process pooled HTTP rollout client compatible with RolloutEngine's
+    ``.remote`` interface, avoiding Ray actor cold-start latency (~36s) and
+    extra RPC hops on delta weight sync."""
+
+    def __init__(
+        self,
+        rank: int,
+        node_info: Dict[str, Any],
+        pool: ThreadPoolExecutor,
+        admin_headers: dict[str, str] | None = None,
+        *,
+        api_key: str | None = None,
+    ):
+        session = requests.Session()
+        session.trust_env = False
+        super().__init__(
+            rank,
+            node_info,
+            admin_headers,
+            api_key=api_key,
+            session=session,
+            default_request_timeout=300.0,
+        )
+        self._pool = pool
+        base = super()
+        self.health = SimpleNamespace(remote=lambda *a, **kw: self._pool.submit(base.health, *a, **kw))
+        self.get_server_info = SimpleNamespace(
+            remote=lambda *a, **kw: self._pool.submit(base.get_server_info, *a, **kw)
+        )
+        self.make_request = SimpleNamespace(remote=lambda *a, **kw: self._pool.submit(base.make_request, *a, **kw))
+        self.flush_cache = SimpleNamespace(remote=lambda *a, **kw: self._pool.submit(base.flush_cache, *a, **kw))
+
+    def close(self) -> None:
+        if self._session is not None:
+            self._session.close()
