@@ -3,7 +3,6 @@
 """One job-owned placement group at a time, assigned only after it is ready."""
 
 import asyncio
-import time
 from argparse import Namespace
 from typing import Any
 
@@ -16,7 +15,7 @@ from relax.core.node_group_affinity import (
     with_control_plane_affinity,
 )
 from relax.utils.autoscaler.config import AutoscalerConfig
-from relax.utils.autoscaler.scale_out_arbitration import Demand, choose
+from relax.utils.autoscaler.scale_out_arbitration import Demand, choose, comparable_queues
 from relax.utils.logging_utils import get_logger
 from relax.utils.scale_utils import is_sync_colocate
 
@@ -65,7 +64,7 @@ class SharedScaleOut:
         self.bundles = bundles
         self.timeout = timeout
         self.bids: dict[str, Demand] = {}
-        self.since: dict[str, float] = {}
+        self.accepted_at: dict[str, float] = {}
         self.last: str | None = None
         self.task: asyncio.Task | None = None
         self.waiting = False
@@ -77,12 +76,13 @@ class SharedScaleOut:
             return
         if bid is None:
             self.bids.pop(role, None)
-            self.since.pop(role, None)
             if not self.bids and self.waiting:
                 self.task.cancel()
             return
+        # Both timestamps come from the same policy. A delayed pre-grant bid is already satisfied.
+        if bid.since <= self.accepted_at.get(role, 0):
+            return
         self.bids[role] = bid
-        self.since.setdefault(role, time.monotonic())
         if self.task is None or self.task.done():
             self.task = asyncio.create_task(self._allocate())
 
@@ -124,7 +124,7 @@ class SharedScaleOut:
     async def _allocate(self) -> None:
         if not self.bids or self.stopped.is_set():
             return
-        preferred, reason = choose(self.bids, self.since, self.last, [])
+        preferred, reason = choose(self.bids, self.last, [])
         pg = None
         try:
             pg = ray.util.placement_group(self.bundles, strategy="STRICT_PACK")
@@ -134,17 +134,18 @@ class SharedScaleOut:
             fresh, policies = await self._candidates()
             self.waiting = False
             steps = []
-            if len(fresh) == 2 and all(bid.pressure for bid in fresh.values()):
+            if comparable_queues(fresh):
                 try:
                     manager = await self._manager("rollout")
-                    steps = await manager.get_recent_rollout_metrics.remote()
+                    since = max(bid.capacity_changed_at for bid in fresh.values())
+                    steps = await manager.get_recent_rollout_metrics.remote(since, 2 * self.interval)
                 except Exception:
                     logger.warning("Step metrics unavailable, using live queues only", exc_info=True)
             while fresh and not self.stopped.is_set():
                 bids = {role: bid for role, bid in fresh.items() if role in self.bids}
                 if not bids:
                     break
-                role, reason = choose(bids, self.since, self.last, steps)
+                role, reason = choose(bids, self.last, steps)
                 bid = fresh.pop(role)
                 manager = await self._manager(role)
                 if role not in self.bids or self.stopped.is_set():
@@ -163,9 +164,8 @@ class SharedScaleOut:
                     pg = offered
                     continue
                 self.last = role
+                self.accepted_at[role] = await policies[role].record_shared_scale_out.remote(bid, receipt)
                 self.bids.pop(role, None)
-                self.since.pop(role, None)
-                await policies[role].record_shared_scale_out.remote(bid, receipt)
                 return
         except Exception:
             logger.exception("Shared scale-out failed")

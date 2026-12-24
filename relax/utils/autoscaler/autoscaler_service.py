@@ -173,6 +173,8 @@ class AutoscalerState:
     scale_history: Deque[Dict[str, Any]] = field(default_factory=lambda: deque(maxlen=1000))
     total_scale_operations: int = 0
     last_error: Optional[str] = None
+    observed_capacity: int | None = None
+    capacity_changed_at: float = 0.0
 
 
 # ===================== Autoscaler Service =====================
@@ -312,6 +314,9 @@ class AutoscalerService(Base):
 
         # 1. Fetch current engine list
         engines, observation = await self._fetch_engines()
+        if self.config.shared_genrm_policy and (not observation["complete"] or not engines):
+            # Keep the pending PG during offload, but restart the wait on recovery.
+            self._bid_at = 0.0
         if not observation["complete"]:
             reason = f"engine observation incomplete: {observation['issues']}"
             logger.warning(f"[Autoscaler] {reason}; skipping evaluation")
@@ -365,9 +370,10 @@ class AutoscalerService(Base):
             if decision.action == ScalingAction.SCALE_OUT and self._state.enabled:
                 previous = self._bid
                 self._bid = bid = demand(allocated_engines, aggregated, decision, self.config)
-                self._bid_at = time.monotonic()
-                if previous and bid and previous.allocated == allocated_engines:
+                if previous and bid and self._bid_at and previous.allocated == allocated_engines:
+                    bid.since = previous.since
                     bid = replace(bid, pressure=min(previous.pressure, bid.pressure))
+                self._bid_at = time.monotonic()
                 self._shared_scale_out.update.remote(self._target_role(), bid)
                 return
             self._withdraw()
@@ -434,11 +440,14 @@ class AutoscalerService(Base):
         fresh = demand(allocated, metrics, decision, self.config)
         if fresh:
             fresh.pressure = min(fresh.pressure, bid.pressure)
+            fresh.since = bid.since
+            fresh.capacity_changed_at = self._state.capacity_changed_at
         return fresh
 
-    async def record_shared_scale_out(self, bid: Demand, receipt: dict) -> None:
+    async def record_shared_scale_out(self, bid: Demand, receipt: dict) -> float:
         self._bid = None
         self._record_scale_out(bid.decision, bid.allocated, receipt["request_id"], receipt["status"])
+        return time.time()
 
     async def _fetch_engines(self) -> tuple[List[Dict[str, str]], Dict[str, Any]]:
         """Fetch active candidates and this call's discovery completeness.
@@ -535,6 +544,11 @@ class AutoscalerService(Base):
                     "allocated_replicas": info["current_replicas"],
                     "min_replicas": baseline,
                 }
+            if self.config.shared_genrm_policy and observation["complete"]:
+                capacity = observation.get("allocated_replicas", len(engines))
+                if capacity != self._state.observed_capacity:
+                    self._state.observed_capacity = capacity
+                    self._state.capacity_changed_at = time.time()
             return engines, observation
         except (ValueError, TypeError, KeyError) as e:
             logger.warning(f"Invalid engine observation: {e}")

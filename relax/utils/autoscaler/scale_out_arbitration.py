@@ -2,7 +2,8 @@
 
 """Choose the next recipient of one interchangeable rollout/GenRM replica."""
 
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 
 from relax.utils.autoscaler.config import AutoscalerConfig
 from relax.utils.autoscaler.metrics_collector import AggregatedMetrics
@@ -16,6 +17,8 @@ class Demand:
     latency_threshold: float
     decision: ScalingDecision
     timeout: float | None = None
+    since: float = field(default_factory=time.time)
+    capacity_changed_at: float = 0.0
 
 
 def demand(
@@ -59,18 +62,23 @@ def _step_hint(metrics: dict, bids: dict[str, Demand]) -> str | None:
     return None
 
 
-def choose(
-    bids: dict[str, Demand], since: dict[str, float], last: str | None, steps: list[tuple[int, dict]]
-) -> tuple[str, str]:
+def comparable_queues(bids: dict[str, Demand]) -> bool:
+    if len(bids) != 2:
+        return False
+    a, b = (bid.pressure for bid in bids.values())
+    return min(a, b) > 0 and abs(a - b) <= 0.2 * max(a, b)
+
+
+def choose(bids: dict[str, Demand], last: str | None, steps: list[tuple[int, dict]]) -> tuple[str, str]:
     if len(bids) == 1:
         return next(iter(bids)), "only applicant"
-    rollout, genrm = bids["rollout"].pressure, bids["genrm"].pressure
-    if abs(rollout - genrm) > 0.2 * max(rollout, genrm):
-        return ("rollout" if rollout > genrm else "genrm"), "live queue"
-    if rollout and genrm and len(steps) == 2 and steps[0][0] + 1 == steps[1][0]:
+    rollout, genrm = bids["rollout"], bids["genrm"]
+    if rollout.pressure != genrm.pressure and not comparable_queues(bids):
+        return ("rollout" if rollout.pressure > genrm.pressure else "genrm"), "live queue"
+    if rollout.pressure and len(steps) == 2 and steps[0][0] + 1 == steps[1][0]:
         first = _step_hint(steps[0][1], bids)
         if first and first == _step_hint(steps[1][1], bids):
             return first, "two consecutive steps"
-    if since["rollout"] != since["genrm"]:
-        return min(bids, key=since.__getitem__), "longest wait"
+    if rollout.since != genrm.since:
+        return ("rollout" if rollout.since < genrm.since else "genrm"), "longest wait"
     return ("rollout" if last == "genrm" else "genrm"), "round robin"

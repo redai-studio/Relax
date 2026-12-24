@@ -51,14 +51,14 @@ def test_shared_scale_out_uses_step_tail_only_for_comparable_queues_and_stable_c
             }
         )
     bids = {"rollout": _bid(3), "genrm": _bid(2.8)}
-    since = {"rollout": 1, "genrm": 2}
+    bids["rollout"].since, bids["genrm"].since = 1, 2
     steps = [(8, metrics), (9, metrics.copy())]
-    assert choose(bids, since, None, steps)[0] == "genrm"
+    assert choose(bids, None, steps)[0] == "genrm"
     bids["rollout"].pressure = 6
-    assert choose(bids, since, None, steps)[0] == "rollout"
+    assert choose(bids, None, steps)[0] == "rollout"
     bids["rollout"].pressure = 3
     steps[1][1]["perf/genrm_replicas/max"] = 2
-    assert choose(bids, since, None, steps)[0] == "rollout"
+    assert choose(bids, None, steps)[0] == "rollout"
 
 
 @pytest.mark.asyncio
@@ -81,7 +81,7 @@ async def test_shared_scale_out_late_applicant_gets_same_pg_after_pressure_rever
     fresh.timeout = 45
     winner.refresh_scale_out.remote = AsyncMock(return_value=fresh)
     apps["autoscaler"].refresh_scale_out.remote = AsyncMock(return_value=_bid(1.2))
-    winner.record_shared_scale_out.remote = AsyncMock()
+    winner.record_shared_scale_out.remote = AsyncMock(return_value=10.0)
     receipt = {"request_id": pg.id.hex(), "status": "PENDING"}
     # Lose the reply and make the manager's first lookup race registration.
     judge.request_scale.remote = AsyncMock(side_effect=ray.exceptions.RayError())
@@ -89,11 +89,18 @@ async def test_shared_scale_out_late_applicant_gets_same_pg_after_pressure_rever
     await pool.update("rollout", _bid(6))
     await asyncio.sleep(0)
     await pool.update("genrm", _bid(2))
-    await pool.update("genrm", _bid(2))
+    delayed = _bid(2)
+    delayed.since = 9.0
+    await pool.update("genrm", delayed)
     assert not judge.request_scale.remote.called
     ready.set_result(pg)
     await asyncio.wait_for(pool.task, timeout=3)
+    # A pre-acceptance evaluation can arrive after the manager and policy have acknowledged the PG.
+    await pool.update("rollout", None)
+    await pool.update("genrm", delayed)
+    await asyncio.wait_for(pool.task, timeout=3)
     create.assert_called_once()
+    rollout.get_recent_rollout_metrics.remote.assert_not_called()
     judge.request_scale.remote.assert_awaited_once_with("out", 2, 45, preallocated_pg=pg)
     assert winner.record_shared_scale_out.remote.await_args.args[1] == receipt
     rollout.create_scale_out_request.remote.assert_not_called()
