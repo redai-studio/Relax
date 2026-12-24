@@ -23,7 +23,7 @@ The iterator is the object injected into the existing
 
 from __future__ import annotations
 
-from typing import Callable, Iterator, List, Optional, Tuple
+from typing import Callable, Iterator, Optional
 
 import torch
 
@@ -119,13 +119,13 @@ def _default_tensor_source(
 
 
 def iter_full_named_tensors(
-    named_params: List[Tuple[str, torch.Tensor]],
+    named_params: list[tuple[str, torch.Tensor]],
     *,
     wire_dtype: torch.dtype,
     name_map: Optional[Callable[[str], str]] = None,
     gather_device: Optional[torch.device] = None,
     tensor_source: Optional[TensorSource] = None,
-) -> Iterator[Tuple[str, torch.Tensor]]:
+) -> Iterator[tuple[str, torch.Tensor]]:
     """Yield ``(mapped_name, full_tensor)`` in deterministic name-sorted order.
 
     ``name_map`` (the adapter's ``weight_name_map``) renames FSDP parameter
@@ -145,10 +145,10 @@ def iter_full_named_tensors(
 
 
 def _ordered_named_shapes(
-    named_params: List[Tuple[str, torch.Tensor]],
+    named_params: list[tuple[str, torch.Tensor]],
     name_map: Optional[Callable[[str], str]],
-) -> List[Tuple[str, Tuple[int, ...]]]:
-    ordered: List[Tuple[str, Tuple[int, ...]]] = []
+) -> list[tuple[str, tuple[int, ...]]]:
+    ordered: list[tuple[str, tuple[int, ...]]] = []
     for name, param in sorted(named_params, key=lambda kv: kv[0]):
         # DTensor exposes the logical (global) shape via ``.shape`` already.
         ordered.append((_wire_name(name, name_map), tuple(int(s) for s in param.shape)))
@@ -156,7 +156,7 @@ def _ordered_named_shapes(
 
 
 def build_full_weight_manifest(
-    named_params: List[Tuple[str, torch.Tensor]],
+    named_params: list[tuple[str, torch.Tensor]],
     *,
     model_family: str,
     task: str,
@@ -209,7 +209,7 @@ class FullWeightChunkIterator:
 
     def __init__(
         self,
-        named_params: List[Tuple[str, torch.Tensor]],
+        named_params: list[tuple[str, torch.Tensor]],
         *,
         wire_dtype: str = "bf16",
         bucket_size_bytes: int = 512 * 1024 * 1024,
@@ -226,8 +226,8 @@ class FullWeightChunkIterator:
         self._gather_device = gather_device
         self._tensor_source = tensor_source
 
-    def __iter__(self) -> Iterator[List[Tuple[str, torch.Tensor]]]:
-        bucket: List[Tuple[str, torch.Tensor]] = []
+    def __iter__(self) -> Iterator[list[tuple[str, torch.Tensor]]]:
+        bucket: list[tuple[str, torch.Tensor]] = []
         bucket_bytes = 0
         for name, full in iter_full_named_tensors(
             self._named_params,
