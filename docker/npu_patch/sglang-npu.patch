@@ -22,7 +22,7 @@ Allow 1800 seconds for unbalanced model loading.
  11 files changed, 174 insertions(+), 22 deletions(-)
 
 diff --git a/python/pyproject_npu.toml b/python/pyproject_npu.toml
-index 47284904e5..726f365cb4 100644
+index 47284904e5..aa08fec422 100644
 --- a/python/pyproject_npu.toml
 +++ b/python/pyproject_npu.toml
 @@ -68,7 +68,7 @@ dependencies = [
@@ -30,7 +30,7 @@ index 47284904e5..726f365cb4 100644
    "timm==1.0.25",
    "tqdm",
 -  "transformers==5.19.0",
-+  "transformers==5.16.1",
++  "transformers==5.26.0",
    "uvicorn",
    "uvloop",
    "xxhash",
