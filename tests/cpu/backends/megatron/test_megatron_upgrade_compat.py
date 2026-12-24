@@ -2,15 +2,13 @@
 
 """CPU regressions for native GDN and the upgraded GPT MTP boundary.
 
-Set RELAX_MEGATRON_PATCHED_SOURCE to an isolated patched Megatron source root
-or its gpt_model.py file to enable GPT cases. No Megatron packages are
-imported.
+GPT cases exercise the installed Megatron Core ``GPTModel`` implementation.
 """
 
 from __future__ import annotations
 
 import ast
-import os
+import importlib.util
 import sys
 import types
 from pathlib import Path
@@ -21,12 +19,9 @@ import pytest
 _MODEL_SOURCE = Path(__file__).resolve().parents[4] / "relax/backends/megatron/model.py"
 
 
-def _load_functions(source: Path, names: set[str], namespace: dict, class_name: str | None = None) -> dict:
+def _load_functions(source: Path, names: set[str], namespace: dict) -> dict:
     tree = ast.parse(source.read_text())
-    body = tree.body
-    if class_name is not None:
-        body = next(node.body for node in body if isinstance(node, ast.ClassDef) and node.name == class_name)
-    functions = [node for node in body if isinstance(node, ast.FunctionDef) and node.name in names]
+    functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
     assert {node.name for node in functions} == names
     exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"), namespace)
     return namespace
@@ -92,17 +87,26 @@ def test_megatron_upgrade_native_gdn_preserves_config_and_forward(gdn_types, mod
     assert not getattr(config, "_gdn_cp_relaxed", False)
 
 
+def _require_megatron_core_gpt() -> type:
+    if importlib.util.find_spec("megatron") is None:
+        pytest.skip("Megatron Core is not installed")
+    try:
+        core_spec = importlib.util.find_spec("megatron.core")
+    except ModuleNotFoundError:
+        core_spec = None
+    if core_spec is None:
+        pytest.skip("Megatron Core is not installed")
+    from megatron.core.models.gpt.gpt_model import GPTModel
+
+    return GPTModel
+
+
 @pytest.fixture
-def gpt_postprocess():
-    source_root = os.environ.get("RELAX_MEGATRON_PATCHED_SOURCE")
-    if not source_root:
-        pytest.skip("RELAX_MEGATRON_PATCHED_SOURCE must point to isolated patched Megatron source")
-    source = Path(source_root)
-    if source.is_dir():
-        source = source / "megatron/core/models/gpt/gpt_model.py"
-    assert source.is_file(), f"Patched GPT source does not exist: {source}"
+def gpt_postprocess(monkeypatch):
+    GPTModel = _require_megatron_core_gpt()
     import torch
 
+    gpt_model_module = sys.modules[GPTModel.__module__]
     calls = {"roll": [], "prepare": [], "prefetch": [], "mtp": [], "loss": [], "output": []}
     state = {"inference": False}
     cp_group, prefetched_context = object(), object()
@@ -134,23 +138,16 @@ def gpt_postprocess():
         calls["output"].append(kwargs)
         return kwargs["hidden_states"]
 
-    namespace = _load_functions(
-        source,
-        {"_postprocess"},
-        {
-            "InferenceMode": types.SimpleNamespace(is_active=lambda: state["inference"]),
-            "roll_tensor": roll,
-            "resolve_cp_group": lambda static_group, packed: cp_group,
-            "prepare_mtp_sequence_roll_context": prepare,
-            "process_mtp_loss": loss,
-        },
-        class_name="GPTModel",
-    )
+    monkeypatch.setattr(gpt_model_module, "InferenceMode", types.SimpleNamespace(is_active=lambda: state["inference"]))
+    monkeypatch.setattr(gpt_model_module, "roll_tensor", roll)
+    monkeypatch.setattr(gpt_model_module, "resolve_cp_group", lambda static_group, packed: cp_group)
+    monkeypatch.setattr(gpt_model_module, "prepare_mtp_sequence_roll_context", prepare)
+    monkeypatch.setattr(gpt_model_module, "process_mtp_loss", loss)
     model = types.SimpleNamespace(
-        config=types.SimpleNamespace(mtp_num_layers=2, use_mup=False),
+        config=types.SimpleNamespace(mtp_num_layers=2, use_mup=False, inference_cuda_graph_scope=None),
         post_process=True,
         share_embeddings_and_output_weights=False,
-        pg_collection=types.SimpleNamespace(cp=object()),
+        pg_collection=types.SimpleNamespace(cp=object(), dp_cp=object()),
         tp_group=object(),
         training=True,
         output_layer=object(),
@@ -174,7 +171,7 @@ def gpt_postprocess():
         "output_processor_context": object(),
     }
     return types.SimpleNamespace(
-        fn=namespace["_postprocess"],
+        fn=GPTModel._postprocess,
         model=model,
         kwargs=kwargs,
         calls=calls,
@@ -208,7 +205,8 @@ def test_megatron_upgrade_gpt_mtp_targets_and_mask_stay_aligned(gpt_postprocess,
     processed = fixture.calls["loss"][0]
     output = fixture.calls["output"][0]
     assert fixture.torch.equal(processed["labels"], expected_labels)
-    assert prepared["tensor"] is processed["labels"]
+    # GPTModel builds the roll context from input_ids and prefetches the shifted MTP labels separately.
+    assert prepared["tensor"] is fixture.kwargs["input_ids"]
     assert prefetch["labels"] is processed["labels"]
     assert prefetch["loss_mask"] is processed["loss_mask"] is output["loss_mask"] is mask
     assert prefetch["width"] == fixture.model.config.mtp_num_layers + 1
@@ -229,13 +227,20 @@ def test_megatron_upgrade_gpt_without_mtp_targets_skips_auxiliary_work(gpt_postp
     fixture.state["inference"] = inference
     fixture.kwargs["runtime_gather_output"] = inference
     fixture.model.training = not inference
+    inference_context = None
+    if inference:
+        # Spec decode caches decoder hidden states on the inference context, not on GPTModel.
+        inference_context = types.SimpleNamespace(
+            is_dynamic_batching=lambda: True,
+            num_speculative_tokens=1,
+        )
+        fixture.kwargs["inference_context"] = inference_context
     result = fixture.fn(fixture.model, **fixture.kwargs)
 
     for operation in ("roll", "prepare", "prefetch", "mtp", "loss"):
         assert fixture.calls[operation] == []
     assert len(fixture.calls["output"]) == 1
     assert result is fixture.kwargs["hidden_states"]
+    assert not hasattr(fixture.model, "_decoder_hidden_states_cache")
     if inference:
-        assert fixture.model._decoder_hidden_states_cache is fixture.kwargs["hidden_states"]
-    else:
-        assert not hasattr(fixture.model, "_decoder_hidden_states_cache")
+        assert inference_context.mtp_decoder_hidden_states is fixture.kwargs["hidden_states"]
