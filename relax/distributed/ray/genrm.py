@@ -9,6 +9,7 @@ onload/offload) with GenRM-specific placement and engine wiring.
 
 import copy
 import logging
+import time
 from collections.abc import Callable
 from functools import partial
 from threading import Event, Thread
@@ -173,6 +174,7 @@ class _GenRMEnginePool(MultiEngineManager):
             new_engines=new_engines,
             port_window_index=self.port_window_index,
             port_partition=int(self._elastic_replica) if self._ports_split else None,
+            first_gpu=int(self.pg[2][0]) if self._elastic_replica else None,
             deadline=deadline,
             wait_for_startup=self._wait_for_startup,
         )
@@ -306,8 +308,10 @@ class GenRMManager(_GenRMEnginePool):
         super().offload()
 
     @ray.method(concurrency_group="genrm_routing")
-    def admit_genrm_request(self, request_id: str) -> tuple[str, int] | None:
-        return self._elastic.admit(request_id) if self._elastic is not None else None
+    def admit_genrm_request(
+        self, request_id: str, *, with_rank: bool = False
+    ) -> tuple[str, int] | tuple[str, int, int] | None:
+        return self._elastic.admit(request_id, with_rank=with_rank) if self._elastic is not None else None
 
     @ray.method(concurrency_group="genrm_routing")
     def finish_genrm_request(self, request_id: str, uncertain: bool = False) -> bool:
@@ -398,7 +402,7 @@ class GenRMManager(_GenRMEnginePool):
         self._elastic.execute(request_id, self._bring_up_elastic)
 
     def _bring_up_elastic(self, replica: ElasticReplica, deadline: float) -> None:
-        wait = partial(wait_for_replica, poll=partial(self._elastic.poll_scale_out, deadline))
+        wait = partial(wait_for_replica, poll=lambda: self._elastic.poll_scale_out(deadline))
         elastic_config = self.args.genrm_elastic_config
         width = elastic_config["num_gpus_per_engine"]
         binding = allocate_replica(
@@ -409,6 +413,11 @@ class GenRMManager(_GenRMEnginePool):
             deadline,
             wait,
         )
+        if replica.startup_timeout_secs is not None:
+            remaining(deadline)  # Reject a late placement before starting actors.
+            # The polling closure above follows this deadline through initialization and health checks.
+            deadline = time.monotonic() + replica.startup_timeout_secs
+            logger.info("GenRM rank=%s placed, startup timeout=%.1fs", replica.rank, replica.startup_timeout_secs)
         config = copy.copy(self.args)
         config.genrm_num_gpus = width
         config.genrm_num_gpus_per_engine = width
@@ -449,6 +458,7 @@ def _allocate_genrm_engine_addr_and_ports(
     new_engines,
     port_window_index=0,
     port_partition=None,
+    first_gpu: int | None = None,
     deadline=None,
     wait_for_startup: Callable | None = None,
 ):
@@ -479,6 +489,16 @@ def _allocate_genrm_engine_addr_and_ports(
             window_end = midpoint - 1
         else:
             window_start = midpoint
+            if first_gpu is not None:
+                # Parallel replicas can probe before either server binds.
+                # Non-overlapping contiguous GPU blocks occupy distinct slots.
+                width = min(args.genrm_num_gpus_per_engine, args.num_gpus_per_node)
+                slots = args.num_gpus_per_node // width
+                if first_gpu < 0 or first_gpu + width > args.num_gpus_per_node:
+                    raise ValueError(f"Invalid GenRM GPU block starting at {first_gpu}")
+                size = (window_end - midpoint + 1) // slots
+                window_start += (first_gpu // width) * size
+                window_end = window_start + size - 1
 
     def get(ref):
         return (wait_for_startup or ray.get)(ref, timeout=None if deadline is None else remaining(deadline))

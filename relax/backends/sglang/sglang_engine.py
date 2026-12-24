@@ -1485,15 +1485,18 @@ class SGLangEngine(RayActor):
         deadline = time.monotonic() + timeout_s
         connect_errors = 0
         # flush cache will not return status_code 200 when there are pending requests
-        while True:
+        while (budget := deadline - time.monotonic()) > 0:
             try:
                 response = requests.get(
                     f"http://{self.server_host}:{self.server_port}/flush_cache",
-                    timeout=_SGLANG_HTTP_ATTEMPT_TIMEOUT_S,
+                    timeout=min(_SGLANG_HTTP_ATTEMPT_TIMEOUT_S, budget),
                     **getattr(self, "_admin_request_kwargs", {}),
                 )
                 if response.status_code == 200:
-                    break
+                    # A transport timeout does not bound total wall time.
+                    if time.monotonic() >= deadline:
+                        break
+                    return
                 # 400 = running/waiting requests present; wait and retry below.
                 connect_errors = 0
             except requests.exceptions.ConnectionError as e:
@@ -1511,9 +1514,10 @@ class SGLangEngine(RayActor):
             except Exception as e:
                 connect_errors = 0
                 logger.info(f"Error flushing cache: {e}")
-            if time.monotonic() >= deadline:
-                raise TimeoutError("Timeout while flushing cache.")
-            time.sleep(1)
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(1.0, remaining))
+        raise TimeoutError("Timeout while flushing cache.")
 
     def shutdown(self):
         if self.args.rollout_external:

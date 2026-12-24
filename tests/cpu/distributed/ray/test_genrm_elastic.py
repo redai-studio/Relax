@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from types import SimpleNamespace
@@ -40,8 +41,8 @@ def expanded(pool):
 
 
 def admit_extra(pool, rid):
-    assert pool.admit("fixed") == BASELINE
-    pool.finish("fixed")
+    # Balance each outstanding request on the extra replica with one on the baseline.
+    assert pool.admit("fixed-" + rid) == BASELINE
     assert pool.admit(rid) == EXTRA
 
 
@@ -103,11 +104,15 @@ def test_shrink_timeout_only_restores_healthy_routes(pool, expanded, evicted):
 def test_scale_out_partial_success_policy(keep_partial, failed_rank):
     pool = GenRMElasticPool(1, {0: BASELINE}, keep_partial=keep_partial)
     backends = {}
+    first_ready = Event()
 
     def allocate(replica, deadline):
         start(replica, deadline)
         backends[replica.rank] = replica.pool
+        if replica.rank == 1:
+            first_ready.set()
         if replica.rank == 2:
+            assert first_ready.wait(3)
             if failed_rank == 2:
                 raise TimeoutError("startup")
             backends[1].eviction_requested.return_value = True
@@ -172,6 +177,7 @@ def test_force_shrink_targets_only_the_selected_replica(pool, expanded):
     assert expanded.retire_elastic.call_args.kwargs["force"]
     assert pool.finish(admitted[EXTRA], uncertain=True)
     assert not pool.finish(admitted[("judge-c", 16510)])
+    pool.finish(admitted[BASELINE])
     assert {pool.admit("after-one"), pool.admit("after-two")} == {BASELINE, ("judge-c", 16510)}
 
 
@@ -326,7 +332,7 @@ def test_recovery_seals_all_failed_requests_after_last_lease(pool, expanded):
     pool.retry_cleanup()
     assert set(expanded.recover_elastic.call_args.args[0]) == {"first", "second"}
     expanded.retire_elastic.assert_not_called()
-    admit_extra(pool, "back")
+    assert pool.admit("back") == EXTRA
 
 
 def test_shutdown_during_probe_prevents_reopening(pool, expanded):
@@ -527,3 +533,193 @@ def test_recovery_requires_http_drain_and_healthy_generation(idle, healthy):
     assert engine.recover_elastic(["lost"], timeout=10) == (idle and healthy)
     assert engine.pause_generation.called and engine.flush_cache.called
     assert engine.continue_generation.called == engine.health_generate.called == idle
+
+
+def test_new_replica_absorbs_backlog_then_balances_outstanding_requests():
+    pool = GenRMElasticPool(1, {0: BASELINE})
+    for rid in ("b0", "b1", "b2"):
+        assert pool.admit(rid) == BASELINE
+
+    _, expand_id = pool.reserve("out", 2, 10)
+    pool.execute(expand_id, start)
+    for rid in ("e0", "e1", "e2"):
+        assert pool.admit(rid) == EXTRA
+
+    # Finishing a request twice must free exactly one slot.
+    pool.finish("b0")
+    pool.finish("b0")
+    assert pool.admit("b3") == BASELINE
+    assert pool.admit("e3") == EXTRA
+    pool.finish("e0")
+    pool.finish("e1")
+    assert pool.admit("e4") == EXTRA
+    assert pool.admit("b4", with_rank=True) == (*BASELINE, 0)
+
+
+def test_failed_start_releases_placement_while_sibling_waits(monkeypatch):
+    pool = GenRMElasticPool(1, {0: BASELINE}, keep_partial=True)
+    _, op = pool.reserve("out", 3, 10)
+    released = Event()
+    monkeypatch.setattr("ray.util.remove_placement_group", lambda pg: released.set())
+    monkeypatch.setattr("ray.util.placement_group_table", lambda pg: {"state": "REMOVED"})
+
+    def allocate(replica, deadline):
+        if replica.rank == 1:
+            replica.pg = object()
+            raise RuntimeError("Model load failed after placement")
+        if not released.wait(3):
+            raise TimeoutError("The first placement still owns the only GPU block")
+        start(replica, deadline)
+
+    pool.execute(op, allocate)
+    result = pool.status("out", op)
+    assert result["status"] == "PARTIAL"
+    assert result["failed_engines"] == ["engine_1"]
+    assert result["engine_ids"] == ["engine_2"]
+    assert pool.describe()["draining_replicas"] == 0
+
+
+@pytest.mark.parametrize("keep_partial", [False, True])
+def test_parallel_expansion_exposes_first_ready_replica_only_for_partial_success(keep_partial):
+    pool = GenRMElasticPool(1, {0: BASELINE}, keep_partial=keep_partial)
+    _, op = pool.reserve("out", 3, 10)
+    blocked, second, release = Event(), Event(), Event()
+
+    def allocate(replica, deadline):
+        if replica.rank == 1:
+            blocked.set()
+            assert release.wait(5)
+        else:
+            assert blocked.wait(3)
+            second.set()
+        start(replica, deadline)
+        replica.endpoint = ("judge-b", 16500 + replica.rank)
+
+    with ThreadPoolExecutor(1) as executor:
+        work = executor.submit(pool.execute, op, allocate)
+        try:
+            assert second.wait(2), "replica 2 should start before replica 1 finishes"
+            if keep_partial:
+                with pool._condition:
+                    assert pool._condition.wait_for(lambda: pool.describe()["current_replicas"] == 2, timeout=2)
+            assert pool.admit("one") == BASELINE
+            assert pool.admit("two") == (("judge-b", 16502) if keep_partial else BASELINE)
+        finally:
+            release.set()
+        work.result(timeout=4)
+    assert pool.status("out", op)["status"] == "ACTIVE"
+    assert pool.describe()["current_replicas"] == 3
+
+
+def test_cancel_with_early_publication_drains_only_after_last_lease():
+    pool = GenRMElasticPool(1, {0: BASELINE}, keep_partial=True)
+    _, op = pool.reserve("out", 3, 10)
+    early = Mock()
+    early.eviction_requested.return_value = False
+    release = Event()
+
+    def allocate(replica, deadline):
+        if replica.rank == 2:
+            assert release.wait(5)
+        start(replica, deadline)
+        if replica.rank == 1:
+            replica.pool = early
+        replica.endpoint = ("judge-b", 16500 + replica.rank)
+
+    with ThreadPoolExecutor(1) as executor:
+        work = executor.submit(pool.execute, op, allocate)
+        try:
+            with pool._condition:
+                assert pool._condition.wait_for(lambda: pool.describe()["current_replicas"] == 2, timeout=2)
+            assert pool.admit("baseline") == BASELINE
+            assert pool.admit("busy", with_rank=True) == ("judge-b", 16501, 1)
+            pool.cancel_scale_out(op)
+            assert pool.describe()["current_replicas"] == 1
+        finally:
+            release.set()
+        work.result(timeout=4)
+    assert pool.status("out", op)["status"] == "REMOVING"
+    early.retire_elastic.assert_not_called()
+    pool.finish("busy", uncertain=True)
+    pool.retry_cleanup()
+    assert early.retire_elastic.call_args.kwargs["fence"]
+    assert pool.status("out", op)["status"] == "CANCELLED"
+    assert pool.describe()["current_replicas"] == 1
+
+
+@pytest.mark.parametrize(
+    ("placement_s", "startup_s", "expected"),
+    [(921, 400, "ACTIVE"), (1201, 0, "FAILED"), (921, 1201, "FAILED")],
+)
+def test_scale_out_bounds_placement_and_startup_separately(monkeypatch, placement_s, startup_s, expected):
+    from relax.distributed.ray import genrm as genrm_module
+    from relax.distributed.ray.genrm_elastic import remaining
+
+    manager = object.__new__(genrm_module.GenRMManager.__ray_metadata__.modified_class)
+    manager.args = SimpleNamespace(
+        genrm_elastic_config={"num_gpus_per_engine": 4, "engine_config": {}}, num_gpus_per_node=8
+    )
+    manager.port_window_index = 0
+    pool = manager._elastic = GenRMElasticPool(1, {0: ("baseline", 16000)})
+    _, request_id = pool.reserve("out", 2, 1200)
+    now = time.monotonic()
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+
+    def allocate(*args):
+        nonlocal now
+        now += placement_s
+        return object()
+
+    def start(deadline):
+        nonlocal now
+        now += startup_s
+        remaining(deadline)
+
+    engine = Mock()
+    engine.start_elastic.side_effect = start
+    engine.eviction_requested.return_value = False
+    engine.get_engine_hosts_ports.return_value = [("extra", 16500)]
+    monkeypatch.setattr(genrm_module, "allocate_replica", allocate)
+    monkeypatch.setattr(genrm_module, "_GenRMEnginePool", Mock(return_value=engine))
+    pool.execute(request_id, manager._bring_up_elastic)
+    result = pool.status("out", request_id)
+    assert result["status"] == expected
+    assert result["current_replicas"] == (2 if expected == "ACTIVE" else 1)
+    if placement_s > 1200:
+        engine.start_elastic.assert_not_called()
+    elif expected == "FAILED":
+        engine.retire_elastic.assert_called_once()
+
+
+def test_parallel_genrm_replicas_probe_disjoint_ports_on_one_node():
+    from relax.distributed.ray import genrm as genrm_module
+
+    args = SimpleNamespace(
+        num_gpus_per_node=8,
+        genrm_num_gpus=4,
+        genrm_num_gpus_per_engine=4,
+        genrm_engine_config={"dp_size": 1},
+        sglang_dp_size=1,
+    )
+    windows = []
+
+    def probe(start_port=None, consecutive=1, max_port=None):
+        if start_port is not None:
+            assert start_port + consecutive - 1 <= max_port
+            windows.append((start_port, max_port))
+        return "host", start_port
+
+    engine = SimpleNamespace(_get_current_node_ip_and_free_port=SimpleNamespace(remote=probe))
+
+    def allocate(first_gpu):
+        windows.clear()
+        pool = object.__new__(genrm_module._GenRMEnginePool)
+        pool.args, pool.port_window_index = args, 0
+        pool._elastic_replica = pool._ports_split = True
+        pool.pg = (object(), list(range(4)), list(range(first_gpu, first_gpu + 4)))
+        pool._wait_for_startup = lambda ref, timeout: ref
+        pool._allocate_engine_addr_and_ports(new_engines=[(0, engine)])
+        return min(start for start, _ in windows), max(stop for _, stop in windows)
+
+    low, high = allocate(0), allocate(4)
+    assert 16500 <= low[0] < low[1] < high[0] < high[1] < 17000

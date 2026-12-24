@@ -3,9 +3,11 @@
 """Placement, admission and lifecycle for the extra replicas of one GenRM."""
 
 import time
-from collections.abc import Iterable
+from collections import Counter
+from collections.abc import Iterable, Iterator
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
-from threading import Condition
+from threading import Condition, Lock
 from typing import Any, Callable
 from uuid import uuid4
 
@@ -24,6 +26,8 @@ from relax.utils.logging_utils import get_logger
 
 logger = get_logger(__name__)
 _HISTORY_SIZE = 128
+# Leave 15s of the normal 45s cleanup window for retirement if recovery fails.
+_RECOVERY_TIMEOUT_S = 30.0
 
 
 class _TargetReached(Exception):
@@ -57,6 +61,7 @@ class ElasticReplica:
     uncertain_ids: set[str] = field(default_factory=set)
     needs_fence: bool = False
     force: bool = False
+    startup_timeout_secs: float | None = None
 
 
 @dataclass
@@ -67,6 +72,8 @@ class ScaleOperation:
     started_at: float = field(default_factory=time.monotonic)
     cancel_cleanup: set[int] | None = None
     staged_count: int = 0
+    published: set[int] = field(default_factory=set)
+    abort_startup: bool = False
 
     @property
     def direction(self) -> str:
@@ -114,12 +121,14 @@ class GenRMElasticPool:
         self, baseline_count: int, baseline: dict[int, tuple[str, int]], *, keep_partial: bool = False
     ) -> None:
         self._condition = Condition()
+        self._cleanup_lock = Lock()
         self._baseline_count = baseline_count
         self._baseline = baseline
         self._offloaded_baseline = False
         self._extra: dict[int, ElasticReplica] = {}
         self._retiring: dict[int, ElasticReplica] = {}
         self._leases: dict[str, int] = {}
+        self._inflight: Counter[int] = Counter()
         self._interrupted: set[str] = set()
         self._cursor = 0
         self._next_rank = baseline_count
@@ -137,23 +146,29 @@ class GenRMElasticPool:
     def _published(self) -> dict[int, tuple[str, int]]:
         return self._baseline | {rank: replica.endpoint for rank, replica in self._extra.items()}
 
-    def admit(self, request_id: str) -> tuple[str, int] | None:
+    def admit(self, request_id: str, *, with_rank: bool = False) -> tuple[str, int] | tuple[str, int, int] | None:
         with self._condition:
             endpoints = self._published()
             if self._closed or not endpoints:
                 return None
             if request_id in self._leases:
                 raise ValueError("GenRM request id is already in use")
-            ranks = sorted(endpoints)
-            rank = ranks[self._cursor % len(ranks)]
-            self._cursor += 1
+            # Count admitted requests, including those queued at the backend.
+            # Break ties in rank order, wrapping past the last selected rank.
+            rank = min(endpoints, key=lambda r: (self._inflight[r], r < self._cursor, r))
+            self._cursor = rank + 1
             self._leases[request_id] = rank
+            self._inflight[rank] += 1
             logger.debug("GenRM admitted rid=%s rank=%s endpoint=%s", request_id, rank, endpoints[rank])
-            return endpoints[rank]
+            return (*endpoints[rank], rank) if with_rank else endpoints[rank]
 
     def finish(self, request_id: str, *, uncertain: bool = False) -> bool:
         with self._condition:
             rank = self._leases.pop(request_id, None)
+            if rank is not None:
+                self._inflight[rank] -= 1
+                if not self._inflight[rank]:
+                    del self._inflight[rank]
             interrupted = request_id in self._interrupted
             self._interrupted.discard(request_id)
             if uncertain and not interrupted and rank is not None:
@@ -194,6 +209,7 @@ class GenRMElasticPool:
     def describe(self) -> dict:
         with self._condition:
             endpoints = self._published()
+            current = self._baseline_count + len(self._extra)
             return {
                 "engines": [
                     {
@@ -202,10 +218,12 @@ class GenRMElasticPool:
                         "url": f"http://{host}:{port}",
                         "status": "active",
                         "elastic": rank in self._extra,
+                        "inflight": self._inflight[rank],
                     }
                     for rank, (host, port) in endpoints.items()
                 ],
-                "current_replicas": self._baseline_count + len(self._extra),
+                "current_replicas": current,
+                "target_replicas": self._active.target if self._active else current,
                 "min_replicas": self._baseline_count,
                 "offloaded_replicas": self._baseline_count if self._offloaded_baseline else 0,
                 "active_requests": len(self._leases),
@@ -354,6 +372,7 @@ class GenRMElasticPool:
                 self._complete(operation, ScaleOutStatus.CANCELLED)
             else:
                 request.update_status(ScaleOutStatus.REMOVING)
+                self._withdraw_published(operation)
         return self._receipt(operation)
 
     def cancel_scale_out(self, request_id: str) -> dict | None:
@@ -401,14 +420,20 @@ class GenRMElasticPool:
             self._shrink(operation, request, deadline)
 
     def _cleanup_during_expansion(self, deadline: float) -> None:
-        if self.needs_cleanup():
-            self.retry_cleanup(deadline=min(deadline, time.monotonic() + 15))
+        # Startup threads poll independently. Only one may recover or retire
+        # a given backend, and the other must keep polling its own deadline.
+        if self.needs_cleanup() and self._cleanup_lock.acquire(blocking=False):
+            try:
+                self.retry_cleanup(deadline=min(deadline, time.monotonic() + _RECOVERY_TIMEOUT_S))
+            finally:
+                self._cleanup_lock.release()
 
     def _target_reached(self) -> bool:
         with self._condition:
             operation = self._active
             return operation is not None and (
-                self._baseline_count + len(self._extra) + operation.staged_count >= operation.target
+                operation.abort_startup
+                or self._baseline_count + len(self._extra) + operation.staged_count >= operation.target
             )
 
     def poll_scale_out(self, deadline: float) -> None:
@@ -417,6 +442,51 @@ class GenRMElasticPool:
         self._cleanup_during_expansion(deadline)
         if self._target_reached():
             raise _TargetReached
+
+    def _withdraw_published(self, operation: ScaleOperation) -> None:
+        # Called under the routing lock. Existing leases still protect the GPU.
+        for rank in operation.published:
+            if rank in self._extra:
+                self._retiring[rank] = self._extra.pop(rank)
+            if rank in self._retiring:
+                self._retiring[rank].uncertain_ids.clear()
+
+    def _start_candidates(
+        self,
+        ranks: range,
+        deadline: float,
+        timeout: float,
+        bring_up: Callable[[ElasticReplica, float], None],
+    ) -> Iterator[tuple[ElasticReplica, Future[None]]]:
+        # Avoid speculative placements while a quarantined backend can still
+        # satisfy the target. Otherwise allow two model loads to overlap.
+        with self._condition:
+            recovering = any(replica.uncertain_ids for replica in self._retiring.values())
+        workers = 1 if recovering else 2
+
+        def start(replica: ElasticReplica) -> None:
+            remaining(deadline)
+            bring_up(replica, deadline)
+
+        pending: dict[Future[None], ElasticReplica] = {}
+        remaining_ranks = iter(ranks)
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="genrm-start") as executor:
+            while True:
+                while len(pending) < workers and not self.stopping() and not self._target_reached():
+                    rank = next(remaining_ranks, None)
+                    if rank is None:
+                        break
+                    replica = ElasticReplica(rank, startup_timeout_secs=timeout)
+                    pending[executor.submit(start, replica)] = replica
+                if not pending:
+                    return
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    yield pending.pop(future), future
+                # Do not submit unplaced replicas after the shared deadline.
+                # Already placed replicas retain their own startup windows.
+                if time.monotonic() >= deadline:
+                    remaining_ranks = iter(())
 
     def _expand(
         self,
@@ -431,69 +501,89 @@ class GenRMElasticPool:
             request.num_replicas = count
             ranks = range(self._next_rank, self._next_rank + count)
             self._next_rank += count
-        ready, rejected, failures = [], [], []
-        surplus = None
-        for rank in ranks:
-            if self.stopping() or self._target_reached():
-                break
-            replica = ElasticReplica(rank)
+        ready, rejected, failures, surplus = [], [], [], []
+        for replica, future in self._start_candidates(ranks, deadline, request.timeout_secs, bring_up):
             try:
-                remaining(deadline)
-                bring_up(replica, deadline)
+                future.result()
             except _TargetReached:
-                # The candidate may already own a placement group. Dispose of it
-                # without treating recovery as a startup failure under rollback_all.
-                surplus = replica
-                break
+                # Recovery or a sibling's rollback superseded this placement.
+                surplus.append(replica)
+                continue
             except Exception as exc:
-                rejected.append(replica)
                 if self.stopping():
-                    break
+                    surplus.append(replica)
+                    continue
                 category = scale_utils.ScaleOutFailureCategory.ENGINE_INIT_FAILED
                 if replica.pool is None and isinstance(exc, (TimeoutError, ray.exceptions.GetTimeoutError)):
                     category = scale_utils.ScaleOutFailureCategory.PROVISION_TIMEOUT
-                failures.append(scale_utils.ScaleOutFailure(category))
-                logger.exception("GenRM scale-out %s failed to start engine %s", request.request_id, rank)
-                if not self._keep_partial or time.monotonic() >= deadline:
-                    break
+                logger.exception("GenRM scale-out %s failed to start engine %s", request.request_id, replica.rank)
             else:
-                ready.append(replica)
-                operation.staged_count = len(ready)
-
-        # Earlier replicas can be reclaimed while a later one waits for GPUs.
-        # Recheck privately staged replicas before any of them enter routing.
-        if not self.stopping():
-            verified = []
-            for replica in ready:
-                if not replica.pool.eviction_requested(require_response=True):
-                    verified.append(replica)
+                if not self._keep_partial:
+                    with self._condition:
+                        ready.append(replica)
+                        operation.staged_count = len(ready)
                     continue
+                if not replica.pool.eviction_requested(require_response=True):
+                    with self._condition:
+                        if self.stopping() or self._target_reached():
+                            surplus.append(replica)
+                        else:
+                            operation.published.add(replica.rank)
+                            self._extra[replica.rank] = replica
+                            self._condition.notify_all()
+                    continue
+                category = scale_utils.ScaleOutFailureCategory.HEALTH_CHECK_FAILED
+            rejected.append(replica)
+            failures.append(scale_utils.ScaleOutFailure(category))
+            if self._keep_partial:
+                # This candidate never served traffic. A sibling may be waiting
+                # for its placement, so allow cleanup before the batch completes.
+                with self._condition:
+                    self._retiring[replica.rank] = replica
+                self._cleanup_during_expansion(deadline)
+            else:
+                with self._condition:
+                    operation.abort_startup = True
+
+        # A sibling can wait for placement long after the first engine starts.
+        # Recheck staged engines, but never republish an already fenced rank.
+        if self._keep_partial:
+            with self._condition:
+                ready = [self._extra[r] for r in operation.published if r in self._extra]
+        verified = []
+        for replica in sorted(ready, key=lambda r: r.rank):
+            if self.stopping() or not replica.pool.eviction_requested(require_response=True):
+                verified.append(replica)
+            else:
                 rejected.append(replica)
                 failures.append(scale_utils.ScaleOutFailure(scale_utils.ScaleOutFailureCategory.HEALTH_CHECK_FAILED))
-            ready = verified
 
         rollback = False
         with self._condition:
             cancelling = request.status == ScaleOutStatus.REMOVING
-            request.failed_engines = [f"engine_{replica.rank}" for replica in rejected]
-            if cancelling or self._closed or (rejected and not self._keep_partial):
-                rejected.extend(ready)
-                ready.clear()
-            # A recovery can finish while allocation polls for free GPUs.
-            # Prefer the restored replica to a redundant new one.
-            capacity = max(0, operation.target - self._baseline_count - len(self._extra))
-            if surplus is not None:
-                rejected.append(surplus)
-            rejected.extend(ready[capacity:])
-            ready = ready[:capacity]
-            self._retiring.update((replica.rank, replica) for replica in rejected)
-            if cancelling:
-                operation.cancel_cleanup = {replica.rank for replica in rejected}
+            request.failed_engines = [f"engine_{rank}" for rank in sorted(r.rank for r in rejected)]
+            rejected.extend(surplus)
+            if self._keep_partial:
+                for replica in rejected:
+                    self._extra.pop(replica.rank, None)
+                    replica.uncertain_ids.clear()
+                if cancelling or self._closed:
+                    self._withdraw_published(operation)
+                ready = [r for r in verified if r.rank in self._extra]
             else:
-                # Publish and mark terminal while holding the same lock as cancel.
+                capacity = max(0, operation.target - self._baseline_count - len(self._extra))
+                if cancelling or self._closed or failures:
+                    capacity = 0
+                rejected.extend(verified[capacity:])
+                ready = verified[:capacity]
+                self._extra.update((replica.rank, replica) for replica in ready)
+            # Keep early failures in the receipt without retiring them twice.
+            self._retiring.update((r.rank, r) for r in rejected if r.pool is not None or r.pg is not None)
+            if cancelling:
+                operation.cancel_cleanup = operation.published | {replica.rank for replica in rejected}
+            else:
                 if ready:
                     self._recovery_limit = operation.target
-                self._extra.update((replica.rank, replica) for replica in ready)
                 request.engine_ids = [f"engine_{replica.rank}" for replica in ready]
                 request.failure_categories = scale_utils._scale_out_failure_categories(failures)
                 error = scale_utils._aggregate_scale_out_reasons(failures)
@@ -605,7 +695,12 @@ class GenRMElasticPool:
             return False
         if self._active is not None and self._active.direction == "in" and replica.rank in self._active.selected:
             return False
-        return self._baseline_count + len(self._extra) < self._recovery_limit
+        limit = self._recovery_limit
+        if self._active is not None and replica.rank in self._active.published:
+            if self.stopping():
+                return False
+            limit = self._active.target
+        return self._baseline_count + len(self._extra) < limit
 
     def _recover(self, replica: ElasticReplica, deadline: float) -> bool:
         # The scale lane serializes lifecycle work. Routing and shutdown may
@@ -615,13 +710,14 @@ class GenRMElasticPool:
                 return False
             request_ids = sorted(replica.uncertain_ids)
             replica.uncertain_ids.clear()
+        recovery_deadline = min(deadline, time.monotonic() + _RECOVERY_TIMEOUT_S)
         recovered = False
         try:
-            recovered = replica.pool.recover_elastic(request_ids, min(deadline, time.monotonic() + 15))
+            recovered = replica.pool.recover_elastic(request_ids, recovery_deadline)
         except Exception:
             logger.warning("GenRM recovery failed rank=%s", replica.rank, exc_info=True)
         with self._condition:
-            if recovered is True and self._can_restore(replica):
+            if recovered is True and time.monotonic() < recovery_deadline and self._can_restore(replica):
                 replica.needs_fence = False
                 self._extra[replica.rank] = self._retiring.pop(replica.rank)
                 logger.info(

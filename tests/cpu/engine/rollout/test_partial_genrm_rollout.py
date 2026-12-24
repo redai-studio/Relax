@@ -16,6 +16,7 @@ from relax.engine.rewards import RewardExecutor
 from relax.engine.rollout import partial_genrm, sglang_rollout
 from relax.engine.rollout.partial_genrm import PartialGenRM
 from relax.utils import http_utils
+from relax.utils.genrm_metrics import collect_step
 from relax.utils.types import Sample
 
 
@@ -84,17 +85,31 @@ async def test_partial_genrm_rollout_resumes_reward_without_regenerating_policy(
         side_effect=[
             {"text": "pre", "output_ids": [1], "meta_info": {"finish_reason": {"type": "abort"}}},
             *([httpx.ReadError("forced removal")] if disconnect else []),
-            {"text": "fix", "output_ids": [2], "meta_info": {"finish_reason": {"type": "stop"}}},
+            {"text": "fix", "output_ids": [2], "meta_info": {"finish_reason": {"type": "stop"}, "queue_time": 0.7}},
         ]
     )
     monkeypatch.setattr(partial_genrm, "_post", post)
     sample = Sample()
     attempts = 3 if disconnect else 2
     for _ in range(attempts - 1):
-        assert await sglang_rollout.generate_and_rm(args, sample, {}) is sample
+        with collect_step() as step:
+            assert await sglang_rollout.generate_and_rm(args, sample, {}) is sample
+            assert step.metrics([])["perf/genrm_aborted_samples"] == 1
         assert sample.status == Sample.Status.ABORTED
         assert sample.reward is None
-    assert await sglang_rollout.generate_and_rm(args, sample, {}) is sample
+    with collect_step() as step:
+        assert await sglang_rollout.generate_and_rm(args, sample, {}) is sample
+        result = step.metrics([sample])
+        assert result["perf/rollout_finish_time"] == 0
+        assert result["perf/genrm_finish_time"] == result["perf/genrm_tail_time"] > 0
+        assert result["perf/genrm_queue_time/p95"] == 0.7
+        assert result["perf/genrm_client_wait/p95"] >= 0
+        assert result["perf/genrm_calls/sum"] == result["rollout/samples_judge_resumed"] == 1
+    with collect_step() as step:
+        assert await sglang_rollout.generate_and_rm(args, sample, {}) is sample
+        result = step.metrics([sample])
+        assert result["rollout/samples_reused"] == 1
+        assert result["perf/genrm_calls/sum"] == result["perf/genrm_tail_time"] == 0
     assert sample.status == Sample.Status.COMPLETED
     assert sample.reward == 6
     assert sample.tokens == [7, 8] and sample.rollout_log_probs == [-0.1, -0.2]

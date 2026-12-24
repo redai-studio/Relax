@@ -6011,8 +6011,7 @@ def _log_rollout_data(rollout_id, args, samples, rollout_extra_metrics, rollout_
     timing = {
         key: round(value, 2)
         for key, value in perf_log_dict.items()
-        if isinstance(value, (int, float))
-        and (key == "perf/rollout_time" or key.startswith(("perf/reward_time", "perf/genrm")))
+        if isinstance(value, (int, float)) and key.startswith(("perf/rollout_", "perf/reward_time", "perf/genrm"))
     }
     if timing:
         logger.info(f"rollout timing {rollout_id}: {timing}")

@@ -24,7 +24,7 @@ from relax.utils.genrm_client import (
     genrm_request_lease,
     trace_genrm_request,
 )
-from relax.utils.genrm_metrics import observe_genrm_invocation
+from relax.utils.genrm_metrics import begin_request, observe_genrm_invocation
 from relax.utils.http_utils import _post, is_expected_sglang_499
 from relax.utils.logging_utils import get_logger
 from relax.utils.misc import load_function
@@ -33,6 +33,7 @@ from relax.utils.types import Sample
 
 logger = get_logger(__name__)
 _CHECKPOINT_KEY = "_partial_genrm"
+_SCORE_TIMEOUT = 1800.0
 
 
 class PartialGenRMAborted(asyncio.CancelledError):
@@ -173,6 +174,8 @@ class PartialGenRM:
                 event_hooks={"request": [trace_genrm_request]},
             )
         self.active[request_id] = url
+        request = begin_request(url, lease.rank if lease else None)
+        result = None
         try:
             # Judge traffic has its own HTTP connection pool.
             if lease is not None:
@@ -181,14 +184,23 @@ class PartialGenRM:
             with observe_genrm_invocation() as invocation:
                 if invocation is not None:
                     invocation.attempts += 1
-                result = await _post(
+                post = _post(
                     self._client,
                     f"{url}/generate",
                     {**payload, "rid": request_id},
                     max_retries=1,
                     headers={"x-relax-genrm-rid": request_id},
                 )
-            if lease is not None:
+                if lease is None:
+                    result = await post
+                    return result
+                try:
+                    result = await asyncio.wait_for(post, timeout=_SCORE_TIMEOUT)
+                except asyncio.TimeoutError as error:
+                    # Uncertain delivery still fences this lease. Preserve the last
+                    # completed prefix instead of forwarding a timeout as a score.
+                    logger.warning("Partial GenRM request timed out rid=%s", request_id)
+                    raise PartialGenRMAborted from error
                 lease.observe_response(result)
             return result
         except httpx.HTTPStatusError as error:
@@ -199,11 +211,13 @@ class PartialGenRM:
             raise
         finally:
             del self.active[request_id]
+            if request is not None:
+                request.finish(result)
 
     async def _score(self, key: str, payload: dict) -> dict:
         if self._elastic:
             try:
-                async with genrm_request_lease(self._get_manager(key)) as lease:
+                async with genrm_request_lease(self._get_manager(key), with_rank=True) as lease:
                     return await self._send(lease.url, lease.request_id, payload, lease)
             except GenRMInterrupted as error:
                 raise PartialGenRMAborted from error

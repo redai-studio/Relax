@@ -964,3 +964,22 @@ def test_genrm_latency_only_counts_new_observations_from_the_same_engine():
     assert not sample(103, 101).max_ttft_p95_overflow
     assert sample(2, 2).max_ttft_p95 == 0
     assert sample(4, 4, "http://replacement").max_ttft_p95 == 0
+
+
+def test_genrm_lost_operation_unblocks_scaling_only_after_confirmed_misses():
+    http = _FakePostSession(get_status=404, get_payload={"detail": "Not Found"})
+    svc = _service(http)
+    svc.config.genrm_model = "judge"
+    svc.decision_engine = ScalingDecisionEngine(svc.config)
+    svc._state.pending_requests = [{"request_id": "op", "action": "scale_out", "status": "PENDING"}]
+    for _ in range(3):
+        asyncio.run(svc._update_pending_requests())
+    assert svc._state.pending_requests
+    http._get_payload = {"detail": "Unknown GenRM operation op"}
+    for _ in range(2):
+        asyncio.run(svc._update_pending_requests())
+    assert svc._state.pending_requests
+    asyncio.run(svc._update_pending_requests())
+    assert not svc._state.pending_requests
+    assert svc._state.scale_history[0]["status"] == "UNKNOWN"
+    assert svc._state.last_scale_time == svc._state.scale_history[0]["completed_at"]
