@@ -5,6 +5,7 @@
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
 import torch
 
 from relax.engine.sft.dataset.streaming import (
@@ -173,4 +174,51 @@ def test_image_refs_stamps_hf_kind_for_generic_processor_path(tmp_path: Path):
     assert descriptor["kind"] == HF_PROCESSOR_IMAGE_DESCRIPTOR_KIND
     assert descriptor["image_refs"] == ["/data/from-disk.jpg"]
     assert "pixel_values" not in samples[0].multimodal_train_inputs
+    ds.stop()
+
+
+@pytest.mark.parametrize("hf_rebuild_supported", [True, False])
+def test_image_refs_for_native_input_ids(tmp_path: Path, hf_rebuild_supported: bool):
+    from relax.utils.data.image_refs import HF_PROCESSOR_IMAGE_DESCRIPTOR_KIND, SFT_HF_IMAGE_REBUILD_SUPPORTED
+
+    path = tmp_path / "rows.jsonl"
+    _write_image_rows(path)
+    ds = _make_image_ref_dataset(path)
+    short = (torch.tensor([1, 2, 3]), torch.tensor([0, 0, 1]))
+    pixels = torch.zeros(4, 3)
+    grid = torch.tensor([[1, 2, 4]])
+    with (
+        patch("relax.engine.sft.dataset.streaming.render_with_loss_mask", return_value=short),
+        patch("relax.engine.sft.dataset.streaming.qwen4_chat_encoder", return_value=MagicMock()),
+        patch("relax.engine.sft.dataset.streaming.render_to_text") as render_text,
+        patch(
+            "relax.engine.sft.dataset.streaming.preprocess_multimodal",
+            side_effect=lambda *args, **kwargs: (
+                [1, 2, 3],
+                {
+                    "pixel_values": pixels,
+                    "image_grid_thw": grid,
+                    SFT_HF_IMAGE_REBUILD_SUPPORTED: hf_rebuild_supported,
+                },
+            ),
+        ) as preprocess,
+    ):
+        samples = ds.get_batch_in_order(0, 2)
+    render_text.assert_not_called()
+    for call in preprocess.call_args_list:
+        assert call.kwargs["processor_kwargs"]["input_ids"] == [1, 2, 3]
+    for index, sample in enumerate(samples):
+        assert sample.tokens.tolist() == [1, 2, 3]
+        assert sample.loss_mask.tolist() == [0, 0, 1]
+        assert torch.equal(sample.multimodal_train_inputs["image_grid_thw"], grid)
+        assert SFT_HF_IMAGE_REBUILD_SUPPORTED not in sample.multimodal_train_inputs
+        if hf_rebuild_supported and index == 0:
+            assert "pixel_values" not in sample.multimodal_train_inputs
+            descriptor = sample.image_refs_descriptor
+            assert descriptor["kind"] == HF_PROCESSOR_IMAGE_DESCRIPTOR_KIND
+            assert descriptor["image_refs"] == ["/data/from-disk.jpg"]
+            assert descriptor["pixel_shape"] == [4, 3]
+        else:
+            assert sample.image_refs_descriptor is None
+            assert torch.equal(sample.multimodal_train_inputs["pixel_values"], pixels)
     ds.stop()
