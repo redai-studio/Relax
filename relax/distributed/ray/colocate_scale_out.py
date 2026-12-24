@@ -85,6 +85,26 @@ class ColocateScaleOut:
             self.pending_pgs.pop(pg_id, None)
             return True
 
+    def accept_grant(self, request_id: str, pg: Any) -> bool:
+        # The caller holds the lifecycle lock until both the request and the PG are registered.
+        try:
+            ray.get_runtime_context().current_actor.execute_scale_out.remote(request_id, pg)
+        except Exception:
+            logger.exception("Failed to dispatch colocate scale-out %s", request_id)
+            return False
+        self.pending_pgs[pg.id] = pg
+        self.active_requests.add(request_id)
+        return True
+
+    async def finish_grant(self, request_id: str, pg: Any) -> None:
+        # Cancellation can precede the self-RPC and normal replica cleanup.
+        with self.lock:
+            pending = pg.id in self.pending_pgs
+        if pending:
+            await self._confirm_removals({pg.id: pg}, set())
+        with self.lock:
+            self.active_requests.discard(request_id)
+
     def dispose(self, dispose_deadline: float, servers: dict, shutdown_all_engines: Callable) -> None:
         release = {}
         with self.lock:

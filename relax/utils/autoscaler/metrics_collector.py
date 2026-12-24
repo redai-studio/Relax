@@ -581,6 +581,10 @@ class MetricsCollector:
         # Coverage denominator: number of active engines we tried to collect from.
         num_candidates = latest_entry.get("num_candidates", len(latest))
 
+        return self.aggregate_snapshot(latest, num_candidates)
+
+    def aggregate_snapshot(self, latest: dict[str, EngineMetrics], num_candidates: int) -> AggregatedMetrics:
+        """Aggregate a fresh observation without advancing the latency counter baseline."""
         if not latest:
             return AggregatedMetrics(is_empty=True, coverage=0.0)
 

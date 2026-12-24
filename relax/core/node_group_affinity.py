@@ -63,6 +63,7 @@ def maybe_pin_baseline_to_stable(args) -> None:
     policies = _configured_autoscalers(config_path) if config_path else {}
     autoscaler_enabled = any(policy.enabled and policy.genrm_model is None for policy in policies.values())
     genrm_enabled = genrm_elastic_enabled(args, policies=policies)
+    args._shared_scale_out = bool(policies and policies["autoscaler"].shared_genrm_policy)
     # Resolve the job's setting before passing args to remote actors.
     setattr(args, _ELASTIC_ROLLOUT_ENABLED_ATTR, autoscaler_enabled)
     setattr(args, _ELASTIC_GENRM_ENABLED_ATTR, genrm_enabled)

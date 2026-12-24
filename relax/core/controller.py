@@ -199,6 +199,7 @@ class GlobalRestartRequired(RuntimeError):
 
 class Controller:
     _driver_owns_shutdown: bool = False
+    _shared_scale_out: Any = None
 
     # Fault observation is optional; class defaults also cover controllers
     # built with ``__new__``.
@@ -323,10 +324,12 @@ class Controller:
             autoscaler_config_path = getattr(config, "autoscaler_config", None)
             if autoscaler_config_path:
                 from relax.utils.autoscaler.config import AutoscalerConfig
+                from relax.utils.autoscaler.shared_scale_out import start_shared_scale_out
                 from relax.utils.utils import get_serve_url
 
                 rollout_service_url = get_serve_url("/rollout")
                 policies = AutoscalerConfig.deployments_from_yaml(autoscaler_config_path, rollout_service_url)
+                self._shared_scale_out = start_shared_scale_out(config, policies)
                 for name, policy in policies.items():
                     if policy.enabled and policy.genrm_model is not None:
                         models = config._genrm_instances_resolved
@@ -760,6 +763,7 @@ class Controller:
             healthy=self._health_manager.status,
             pg=None,
             autoscaler_config=policy,
+            shared_scale_out=self._shared_scale_out if policy.shared_genrm_policy else None,
             role="autoscaler",
         )
         handle = serve.run(deployment, name=name, route_prefix=f"/{name}")
@@ -1895,6 +1899,13 @@ class Controller:
             return error
         return None
 
+    def _stop_shared_scale_out(self) -> None:
+        if self._shared_scale_out is not None:
+            try:
+                ray.get(self._shared_scale_out.stop.remote(), timeout=5)
+            except Exception:
+                logger.warning("Shared PG shutdown unconfirmed", exc_info=True)
+
     def _delete_autoscaler_apps(self) -> None:
         for name in self._autoscaler_apps:
             try:
@@ -1924,6 +1935,7 @@ class Controller:
             except Exception as exc:
                 logger.warning(f"Image SFT producer shutdown failed: {exc}")
 
+        self._stop_shared_scale_out()
         self._dispose_rollout_manager()
         if getattr(self, "_autoscaler_apps", ()):
             self._delete_autoscaler_apps()
@@ -2212,6 +2224,7 @@ class Controller:
         self._cancel_pending_tasks()
 
         # The rollout actor owns router subprocesses; dispose before deleting its handle.
+        self._stop_shared_scale_out()
         self._dispose_rollout_manager()
         if self._autoscaler_apps:
             self._delete_autoscaler_apps()
