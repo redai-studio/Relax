@@ -18,7 +18,7 @@ from argparse import Namespace
 from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any, Deque, List, Optional, Tuple, cast
+from typing import Any, Deque, List, Tuple, cast
 
 from tqdm import tqdm
 
@@ -68,7 +68,7 @@ from relax.utils.types import Sample
 from relax.utils.utils import compute_dp_size
 
 
-_RESIDENT_PIPELINE: Optional["AgenticResidentPipeline"] = None
+_RESIDENT_PIPELINE: "AgenticResidentPipeline" | None = None
 _RESIDENT_ENTRY_LOCK = threading.Lock()
 _EVAL_ENTRY_LOCK = threading.Lock()
 _RESIDENT_ASYNC_LOCK = threading.Lock()
@@ -111,10 +111,10 @@ async def _run_group(
     reward_domain: RewardDomain,
     stream: RuntimeGroupStream,
     opd_manager: opd.OpdManager | None = None,
-    stage_recorder: Optional[StageRecorder] = None,
+    stage_recorder: StageRecorder | None = None,
     rollout_id: int = -1,
-    observation: Optional[_GroupObservation] = None,
-) -> Optional[GroupExport]:
+    observation: _GroupObservation | None = None,
+) -> GroupExport | None:
     """Run one Group through Runtime and the configured Reward barrier.
 
     ``stage_recorder`` is the only place the two reward-side drops are visible
@@ -300,10 +300,10 @@ class AgenticResidentPipeline:
         self.prepare_domain.set_progress_callback(self._changed.set)
         self.runtime_domain.set_progress_callback(self._changed.set)
         self.reward_domain.set_progress_callback(self._changed.set)
-        self._active_group_tasks: List[asyncio.Task[Optional[GroupExport]]] = []
-        self._group_observations: dict[asyncio.Task[Optional[GroupExport]], _GroupObservation] = {}
+        self._active_group_tasks: List[asyncio.Task[GroupExport | None]] = []
+        self._group_observations: dict[asyncio.Task[GroupExport | None], _GroupObservation] = {}
         self._finalized_groups: Deque[GroupExport] = deque()
-        self._active_step: Optional[_StepContext] = None
+        self._active_step: _StepContext | None = None
         self._boundary_pause_reason: str | None = None
         self._refill_block_reason = "none"
         self._stage_recorder = StageRecorder(args)
@@ -469,7 +469,7 @@ class AgenticResidentPipeline:
         *,
         status: str = "start",
         groups_finalized: bool = False,
-        reason: Optional[str] = None,
+        reason: str | None = None,
     ) -> None:
         if status == "start" and context.event_seq > 0:
             return
@@ -1027,7 +1027,7 @@ class AgenticResidentPipeline:
         # Preserve accepted but not yet detached groups until their producers
         # have stopped; the cancellation helper records all successful results.
         self._finalized_groups.extend(self.transfer_domain.pending_groups())
-        first_error: Optional[BaseException] = None
+        first_error: BaseException | None = None
         tq_put_tasks = self._active_step.tq_put_tasks if self._active_step is not None else {}
         tasks = tuple(tq_put_tasks)
         for task in tasks:
@@ -1059,7 +1059,7 @@ class AgenticResidentPipeline:
     async def _cancel_active_group_tasks(
         self,
         *,
-        rollout_id: Optional[int] = None,
+        rollout_id: int | None = None,
         stage: str = STAGE_SHUTDOWN,
         reason: str = "pipeline shut down before the samples were written",
     ) -> None:
@@ -1166,7 +1166,7 @@ async def _eval_groups(
     runtime_domain: RuntimeDomain,
     reward_domain: RewardDomain,
     progress: Any,
-    stage_recorder: Optional[StageRecorder] = None,
+    stage_recorder: StageRecorder | None = None,
     observed_group_ids: set[str] | None = None,
 ) -> Tuple[GroupExport, ...]:
     """Evaluate finite source Groups through the shared Runtime/Reward core."""
@@ -1174,7 +1174,7 @@ async def _eval_groups(
     if not groups:
         return ()
 
-    async def run_eval_group(group_input: GroupInput) -> Optional[GroupExport]:
+    async def run_eval_group(group_input: GroupInput) -> GroupExport | None:
         stream = await runtime_domain.prepare_group(group_input)
         if stream is None:
             return None
@@ -1222,7 +1222,7 @@ async def _eval_groups(
             task.cancel()
         await asyncio.gather(*group_tasks, return_exceptions=True)
 
-    def note_completed(task: asyncio.Task[Optional[GroupExport]], sample_count: int) -> None:
+    def note_completed(task: asyncio.Task[GroupExport | None], sample_count: int) -> None:
         nonlocal first_sample_logged
         if task.cancelled() or task.exception() is not None:
             return
