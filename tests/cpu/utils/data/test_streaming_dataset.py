@@ -1205,6 +1205,26 @@ class TestStreamingDataset:
                 if os.path.exists(path):
                     os.unlink(path)
 
+    def test_dataset_empty_zero_stop_slice_get_batch_raises(self, tmp_path, mock_tokenizer):
+        """Test that sampling from an empty zero-stop sliced dataset fails fast."""
+        from relax.utils.data.streaming_dataset import StreamingDataset
+
+        source = tmp_path / "sample.jsonl"
+        source.write_text('{"text": "a"}\n{"text": "b"}\n', encoding="utf-8")
+
+        dataset = StreamingDataset(
+            path=f"[{source}@[:0]]",
+            tokenizer=mock_tokenizer,
+            processor=None,
+            max_length=None,
+            prompt_key="text",
+        )
+
+        assert len(dataset) == 0
+        assert dataset.get_batch(0) == ([], False)
+        with pytest.raises(ValueError, match="empty dataset"):
+            dataset.get_batch(1)
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
