@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Tuple
+from typing import Any, Mapping
 
 import torch
 
@@ -43,14 +43,14 @@ class SenseNovaU1ImageEditAdapter:
     """SenseNova-U1.5 I2I adapter for the common FSDP generative actor."""
 
     family = "sensenova_u1_5"
-    supported_tasks: Tuple[str, ...] = ("i2i",)
+    supported_tasks: tuple[str, ...] = ("i2i",)
     # Matches Flow-Factory's SenseNova default target surface. U1.0/U1.5 only
     # adapt entries that exist in the loaded checkpoint.
-    lora_target_modules: Tuple[str, ...] = RL_LORA_TARGETS
+    lora_target_modules: tuple[str, ...] = RL_LORA_TARGETS
     lora_task_type = "FEATURE_EXTRACTION"
     full_trainable_targets = RL_LORA_TARGETS
 
-    def configure_full_training(self, model: torch.nn.Module) -> List[str]:
+    def configure_full_training(self, model: torch.nn.Module) -> list[str]:
         """Match Flow-Factory's full-mode substring selection, not whole-model
         FT."""
         model.requires_grad_(False)
@@ -76,7 +76,7 @@ class SenseNovaU1ImageEditAdapter:
         if not trainable:
             raise ValueError("SenseNova full training requires generation parameters.")
 
-    def resolve_lora_target_modules(self, model: torch.nn.Module) -> List[str]:
+    def resolve_lora_target_modules(self, model: torch.nn.Module) -> list[str]:
         """Select the U1.0/U1.5 target aliases that exist in this checkpoint.
 
         The two released heads use either sequential ``fm_head.0/.2`` names or
@@ -113,7 +113,7 @@ class SenseNovaU1ImageEditAdapter:
         model._no_split_modules = ("SenseNovaU1DecoderLayer",)
         return model
 
-    def build_rollout_request(self, sample: Any, sampling: Mapping[str, Any], seed: int) -> Dict[str, Any]:
+    def build_rollout_request(self, sample: Any, sampling: Mapping[str, Any], seed: int) -> dict[str, Any]:
         from .rollout import build_sensenova_rollout_request
 
         guidance_scale = float(sampling.get("guidance_scale", 1.0))
@@ -181,7 +181,7 @@ class SenseNovaU1ImageEditAdapter:
         return request
 
     @staticmethod
-    def _condition_image_paths(sample: Any) -> List[str]:
+    def _condition_image_paths(sample: Any) -> list[str]:
         for container in (getattr(sample, "multimodal_inputs", None), getattr(sample, "metadata", None)):
             if not container:
                 continue
@@ -243,7 +243,7 @@ class SenseNovaU1ImageEditAdapter:
         if isinstance(valid_mask, torch.Tensor) and valid_mask.numel() != 1:
             raise ValueError("A per-candidate SenseNova rollout response must carry a scalar valid_mask.")
 
-    def pack_trajectory(self, response: Mapping[str, Any]) -> Dict[str, torch.Tensor]:
+    def pack_trajectory(self, response: Mapping[str, Any]) -> dict[str, torch.Tensor]:
         art_capture = (response.get("rollout_metadata") or {}).get("capture") == "ode_states"
         if art_capture and any(
             not isinstance(response.get(key), torch.Tensor)
@@ -278,7 +278,7 @@ class SenseNovaU1ImageEditAdapter:
         condition = env.get("pos_cond_kwargs") or env
         if art_capture and condition.get("t_eps") is None:
             raise ValueError("ART requires actual replay t_eps")
-        packed: Dict[str, torch.Tensor] = {
+        packed: dict[str, torch.Tensor] = {
             "sigmas": sigmas,
             "sde_indices": sde_indices,
             "cond_prefix_inputs_embeds": _candidate_tensor(condition["prefix_inputs_embeds"], expected_ndim=2),
@@ -406,7 +406,7 @@ class SenseNovaU1ImageEditAdapter:
             use_gradient_checkpointing_offload=False,
         )
 
-    def artifact_tracks(self, response: Mapping[str, Any]) -> List[ArtifactTrack]:
+    def artifact_tracks(self, response: Mapping[str, Any]) -> list[ArtifactTrack]:
         output = response.get("output") or {}
         return [
             ArtifactTrack(

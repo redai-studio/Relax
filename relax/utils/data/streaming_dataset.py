@@ -118,7 +118,7 @@ class StreamingReader:
         self._is_parquet = self.path.endswith(".parquet")
         self._parquet_data: list | None = None  # For parquet, we cache in memory
         self._parquet_row_start = 0
-        self._parquet_group_ends: Optional[list[int]] = None
+        self._parquet_group_ends: list[int] | None = None
 
         # Validate file format
         if not self.path.endswith((".jsonl", ".parquet")):
