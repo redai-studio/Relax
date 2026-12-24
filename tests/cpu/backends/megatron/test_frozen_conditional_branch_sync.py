@@ -152,7 +152,7 @@ def test_frozen_fsdp_skips_dummy_only_during_embedding_replay(monkeypatch):
         torch.testing.assert_close(model(tokens), tokens)
         assert calls == []
         with mm.native_vision_forward():
-            model(tokens)
+            assert model(tokens) is tokens
             assert calls == ["vision"]
             model(tokens, **image)
             assert calls == ["vision", "vision"]
@@ -160,5 +160,5 @@ def test_frozen_fsdp_skips_dummy_only_during_embedding_replay(monkeypatch):
         assert len(calls) == 2
     finally:
         mm._active_reader.reset(token)
-    model(tokens)
+    assert model(tokens) is tokens
     assert len(calls) == 3

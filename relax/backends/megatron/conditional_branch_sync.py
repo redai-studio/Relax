@@ -236,7 +236,7 @@ def install_conditional_branch_sync(args: argparse.Namespace, model: torch.nn.Mo
         dependency = _run_dummy_vision(self, device) if needs_vision and not local_active else None
 
         output = original_forward(*forward_args, **forward_kwargs)
-        if dependency is not None:
+        if dependency is not None and dependency.requires_grad:
             output = _attach_zero_dependency(output, dependency)
         return output
 
