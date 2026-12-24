@@ -251,7 +251,8 @@ class OutputHead(nn.Linear):
         self, input_: Tensor, weight: Tensor | None = None, runtime_gather_output: bool | None = None
     ) -> tuple[Tensor, None]:
         w = self.weight if weight is None else weight
-        if self.packed and input_.is_cuda and input_.dtype == w.dtype == torch.bfloat16 and input_.numel():
+        # A single-row tail can exceed the gradient tolerance with BF16 reduction.
+        if self.packed and input_.is_cuda and input_.dtype == w.dtype == torch.bfloat16 and input_.numel() > w.size(1):
             logits = _PackedProjection.apply(input_.reshape(-1, w.size(1)), w)
             return logits.view(*input_.shape[:-1], w.size(0)), None
         return F.linear(input_.float(), w.float()), None

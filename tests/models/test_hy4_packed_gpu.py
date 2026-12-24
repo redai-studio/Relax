@@ -20,12 +20,13 @@ def _check_relative(actual, reference, limit):
     assert (actual.float() - reference.float()).norm() <= limit * reference.float().norm()
 
 
-def test_packed_head_preserves_fp32_scores_and_gradients():
+@pytest.mark.parametrize("rows", [1, 137])
+def test_packed_head_preserves_fp32_scores_and_gradients(rows):
     from relax.models.hy_v4_flash.model import OutputHead
 
     torch.manual_seed(419)
     head = OutputHead(3072, 8192, bias=False, device="cuda", dtype=torch.bfloat16)
-    x = torch.randn(137, 1, 3072, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    x = torch.randn(rows, 1, 3072, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     labels = torch.randint(8192, (len(x),), device="cuda")
     head.packed = True
     logits, _ = head(x)
@@ -37,7 +38,7 @@ def test_packed_head_preserves_fp32_scores_and_gradients():
         return torch.autograd.grad(torch.nn.functional.cross_entropy(z.squeeze(1), labels), (x, head.weight))
 
     for got, ref in zip(grads(logits), grads(expected), strict=True):
-        _check_relative(got, ref, 0.001)
+        _check_relative(got, ref, 0.0 if rows == 1 else 0.001)
 
 
 @pytest.mark.parametrize("post", [False, True])
