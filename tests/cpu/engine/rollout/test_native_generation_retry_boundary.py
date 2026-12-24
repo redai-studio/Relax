@@ -98,10 +98,16 @@ def _replay_request(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "failure,replay,evaluation",
-    [("upstream", False, False), ("upstream", True, False), ("upstream", False, True), ("read", False, False)],
+    "network_error,replay,evaluation",
+    [
+        (None, False, False),
+        (None, True, False),
+        (None, False, True),
+        (httpx.ReadError, False, False),
+        (httpx.RemoteProtocolError, False, False),
+    ],
 )
-async def test_resample_cancels_wire_rid_before_opening_new_attempt(monkeypatch, failure, replay, evaluation):
+async def test_resample_cancels_wire_rid_before_opening_new_attempt(monkeypatch, network_error, replay, evaluation):
     from relax.engine.rollout import sglang_rollout as rollout
 
     state = SimpleNamespace(abort_event=asyncio.Event())
@@ -138,8 +144,8 @@ async def test_resample_cancels_wire_rid_before_opening_new_attempt(monkeypatch,
         if replay and len(sent) == 1:
             return httpx.Response(503, json={"error": {"code": "no_available_workers"}})
         if len(sent) == 1 + int(replay):
-            if failure == "read":
-                raise httpx.ReadError("response lost after dispatch", request=request)
+            if network_error is not None:
+                raise network_error("response lost after dispatch", request=request)
             return httpx.Response(500, json=_UPSTREAM_ERROR)
         assert sorted(aborted) == ["a", "b"]
         return httpx.Response(200, json={"meta_info": {}, "text": "success"})
