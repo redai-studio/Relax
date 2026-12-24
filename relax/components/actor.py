@@ -68,7 +68,7 @@ class Actor(Base):
         num_gpus: int,
         config: Namespace,
         role: str,
-        runtime_env: dict = None,
+        runtime_env: dict | None = None,
     ) -> None:
         super().__init__()
 

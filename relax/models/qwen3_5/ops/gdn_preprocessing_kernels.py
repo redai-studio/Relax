@@ -414,11 +414,11 @@ def _triton_pre_gated_delta_rule_forward(
     num_value_heads: int,
     key_head_dim: int,
     value_head_dim: int,
-    cu_seqlens: Optional[Tensor] = None,
+    cu_seqlens: Tensor | None = None,
     cp_group=None,
     cp_size: int = 1,
     compute_g_beta: bool = True,
-) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Optional[Tensor], int, int]:
+) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor | None, int, int]:
     """Packed THD/CP1 projection; G/Beta activation is handled by GDN."""
     assert cu_seqlens is not None and cp_group is None and (cp_size == 1) and (not compute_g_beta)
     seq_len, batch, total_channels = qkvzba.shape

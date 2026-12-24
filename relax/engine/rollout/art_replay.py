@@ -9,7 +9,7 @@ here.
 from __future__ import annotations
 
 from functools import partial
-from typing import Any, Callable, Dict, List, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import torch
 
@@ -48,13 +48,13 @@ def hydrate_art_micro_batches(
     args: Any,
     rollout_id: int,
     rows: Any,
-    by_group: Dict[int, Dict[int, int]],
+    by_group: dict[int, dict[int, int]],
     dp_rank: int,
     dp_world: int,
     *,
-    load_group: Callable[[int, List[int]], Dict[str, torch.Tensor]],
-    shard_group: Callable[[Dict[str, torch.Tensor], int, List[int]], Dict[str, torch.Tensor]],
-) -> List[Dict[str, Any]]:
+    load_group: Callable[[int, list[int]], dict[str, torch.Tensor]],
+    shard_group: Callable[[dict[str, torch.Tensor], int, list[int]], dict[str, torch.Tensor]],
+) -> list[dict[str, Any]]:
     """Complete-group covariance, then globally balanced two-window routing.
 
     First profile replays one candidate at a time: every rank has exactly the
@@ -225,7 +225,7 @@ def hydrate_art_micro_batches(
     return ordered
 
 
-def _take_art_candidate(candidate: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+def _take_art_candidate(candidate: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     """Transfer an already validated owned candidate to its sole replay use."""
     if not candidate:
         raise RuntimeError("ART owned candidate was already consumed; restore before retry.")
@@ -265,16 +265,16 @@ def _finite_cpu_tensor(value: torch.Tensor) -> bool:
 
 
 def _load_art_candidate(
-    load_group: Callable[[int, List[int]], Dict[str, torch.Tensor]],
-    shard_group: Callable[[Dict[str, torch.Tensor], int, List[int]], Dict[str, torch.Tensor]],
+    load_group: Callable[[int, list[int]], dict[str, torch.Tensor]],
+    shard_group: Callable[[dict[str, torch.Tensor], int, list[int]], dict[str, torch.Tensor]],
     group: int,
     rows: Any,
-    positions: List[int],
+    positions: list[int],
     slot: int,
     metadata: Mapping[str, torch.Tensor],
     direction: torch.Tensor,
     magnitude: torch.Tensor,
-) -> Dict[str, torch.Tensor]:
+) -> dict[str, torch.Tensor]:
     """Lease one B1 copy; immutable Ray ownership remains with the producer."""
 
     batch = load_group(group, positions)

@@ -401,7 +401,7 @@ class ReloadableMixin:
             "message": message,
         }
 
-    def reload_module(self, module_name: str, module_path: str = None) -> Dict[str, Any]:
+    def reload_module(self, module_name: str, module_path: str | None = None) -> Dict[str, Any]:
         """Hot-reload the specified module and update function references.
 
         This is the public interface for reload_function_by_name, supporting:

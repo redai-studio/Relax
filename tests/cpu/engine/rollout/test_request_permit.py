@@ -301,7 +301,7 @@ async def test_uncaught_abort_contained_in_dispatch(monkeypatch) -> None:
     state = _StubState(capacity=1)
 
     async def optin_func(args, sample, sampling_params):
-        raise GenerationAborted()  # simulates post_generate detecting abort, uncaught
+        raise GenerationAborted  # simulates post_generate detecting abort, uncaught
 
     optin_func.manages_inference_permit = True
     monkeypatch.setattr(sglang_rollout, "load_function", lambda path: optin_func)
