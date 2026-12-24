@@ -46,12 +46,8 @@ function plan(runners, jobs) {
   const external = jobs.filter((job) => job.labels.includes('external'))
   // Keep capacity for running internal jobs even when their queue has just drained.
   const target = Math.max(1, Math.min(external.length, runners.length - internal.length))
-  const serving = new Set(external.map((job) => job.runner_id))
-  // Keep external jobs on shared slots and lend idle runners before busy internal ones.
-  const priority = (runner) => (serving.has(runner.id) ? 0 : runner.busy ? 2 : 1)
-  runners.sort(
-    (a, b) => priority(a) - priority(b) || Number(b.shared) - Number(a.shared) || a.id - b.id
-  )
+  // Runner names order hosts first (M01, M02), then slots within each host (R01, R02, ...).
+  runners.sort((a, b) => a.name.localeCompare(b.name, 'en', { numeric: true }))
   const add = runners.slice(0, target).filter((runner) => !runner.shared)
   const remove = runners.slice(target).filter((runner) => runner.shared)
   return { internal, external, target, add, remove }

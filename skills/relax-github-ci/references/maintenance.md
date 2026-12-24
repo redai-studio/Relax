@@ -42,7 +42,7 @@ Each unit or integration test workflow selects its runner pool once in **Select 
 
 **Scale external runners** runs on the default branch every ten minutes. For each hardware pool it counts queued and running jobs from the latest unit and integration test attempts, including CPU jobs on H20. Each internal job reserves one slot in the calculation. The remaining online runners can serve external demand, with at least one shared runner per online pool. For example, four internal H20 jobs and ten external jobs on twelve runners yield eight shared runners.
 
-The workflow prefers runners already serving external jobs, then idle runners. It adds labels before removing them and leaves running jobs alone. A shared runner can still pick up internal jobs. Accelerator locks can limit concurrency on the same host.
+The workflow sorts online runners in each pool by name in numeric order and shares the first N, regardless of whether they are busy. With all H20 runners online, three shared slots use M01 R01–R03. A seventh slot uses M02 R01. The workflow adds labels before removing them and leaves running jobs alone. A shared runner can still pick up internal jobs. Accelerator locks can limit concurrency on the same host.
 
 Run **Scale external runners** manually on the default branch with `dry-run` enabled to inspect the counts and planned changes. Disable `dry-run` to apply immediately. Verify the labels under **Settings → Actions → Runners**. If the workflow is disabled or fails, the labels already applied remain in place.
 
