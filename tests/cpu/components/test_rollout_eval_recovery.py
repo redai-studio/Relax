@@ -612,6 +612,7 @@ async def test_agentic_eval_shares_training_reward_permits_and_preserves_deferre
     import threading
 
     from relax.agentic import rollout as agentic
+    from relax.distributed.ray.colocate_scale_out import ColocateScaleOut
     from relax.engine import rewards
     from relax.engine.rewards.async_eval import call_eval_with_deferred_rewards, defer_eval_reward
     from relax.utils.types import Sample
@@ -683,7 +684,8 @@ async def test_agentic_eval_shares_training_reward_permits_and_preserves_deferre
         manager._stop_eviction_monitor = Mock()
         manager._health_monitors = []
         manager._eval_judge = None
-        manager._shutdown_all_engines = Mock()
+        manager.servers = {}
+        manager._colocate = ColocateScaleOut(args, threading.RLock(), lambda: False, manager.set_weight_updating)
         monkeypatch.setattr("relax.distributed.ray.rollout.stop_launched_routers", Mock())
         await asyncio.to_thread(manager.dispose)
     assert loops[0].is_closed()
