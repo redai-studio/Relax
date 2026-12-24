@@ -460,12 +460,24 @@ async def test_genrm_fence_rejects_a_delayed_post_even_after_reopening():
 
 
 def test_close_retires_healthy_sibling_after_failure(pool):
-    assert scale(pool, 3)["status"] == "ACTIVE"
-    broken, healthy = pool._extra.values()
-    broken.pool.retire_elastic.side_effect = RuntimeError("retirement failed")
+    retiring = Barrier(2, timeout=2)
+    backends = []
+
+    def load(replica, deadline):
+        def retire(*args, **kwargs):
+            retiring.wait()  # Neither shutdown can finish until both have started.
+            if replica.rank == 1:
+                raise RuntimeError("retirement failed")
+
+        start(replica, deadline)
+        replica.pool.retire_elastic.side_effect = retire
+        backends.append(replica.pool)
+
+    assert scale(pool, 3, load)["status"] == "ACTIVE"
     with pytest.raises(RuntimeError, match="retirement failed"):
         pool.close(force=True)
-    assert set(pool._retiring) == {broken.rank} and healthy.pool is None
+    assert all(backend.retire_elastic.call_count == 1 for backend in backends)
+    assert pool.describe()["draining_replicas"] == 1 and pool.needs_cleanup()
 
 
 @pytest.mark.asyncio
@@ -474,41 +486,61 @@ async def test_dispose_waits_for_other_managers_and_closes_client():
 
     judge = object.__new__(GenRM.func_or_class.__mro__[1])
     failed, healthy = AsyncMock(), AsyncMock()
-    failed.stop_genrm_admission.remote.side_effect = RuntimeError("lost manager")
+    cleaned = asyncio.Event()
+
+    async def stalled():
+        await asyncio.wait_for(cleaned.wait(), 2)
+        raise RuntimeError("lost manager")
+
+    failed.stop_genrm_admission.remote.side_effect = stalled
     failed.shutdown.remote.side_effect = RuntimeError("shutdown failed")
+    healthy.shutdown.remote.side_effect = lambda **kwargs: cleaned.set()
     judge.genrm_managers = {"broken": failed, "healthy": healthy}
     judge._http_client = AsyncMock()
     with pytest.raises(RuntimeError, match="lost manager"):
         await judge.dispose_genrm(force=True)
     healthy.stop_genrm_admission.remote.assert_awaited_once_with()
     healthy.shutdown.remote.assert_awaited_once_with(force=True)
+    failed.shutdown.remote.assert_awaited_once_with(force=True)
     judge._http_client.aclose.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("late_result", [False, True])
-async def test_scale_wait_expires_during_status_query(monkeypatch, late_result):
+@pytest.mark.parametrize("outcome", ["active", "blocked", "late", "admission"])
+async def test_scale_wait_with_short_deadline(outcome):
     from fastapi import HTTPException
 
-    from relax.components import genrm
+    from relax.components.genrm import GenRM, GenRMScaleRequest
 
-    judge = object.__new__(genrm.GenRM.func_or_class.__mro__[1])
+    judge = object.__new__(GenRM.func_or_class.__mro__[1])
     manager = AsyncMock()
     judge.genrm_managers = {"judge": manager}
     manager.request_scale.remote.return_value = {"status": "PENDING", "request_id": "op"}
 
     async def query(*args):
-        try:
-            await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            if late_result:
-                return {"status": "ACTIVE"}  # A terminal reply racing the timeout.
-            raise
+        if outcome != "active":
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if outcome != "late":
+                    raise
+        return {"status": "ACTIVE"}
 
+    if outcome == "admission":
+        manager.request_scale.remote.side_effect = query
     manager.get_scale_status.remote.side_effect = query
-    monkeypatch.setattr(genrm.asyncio, "sleep", AsyncMock())
-    with pytest.raises(HTTPException) as error:
-        await asyncio.wait_for(judge.scale_out(genrm.GenRMScaleRequest(num_replicas=2, timeout_secs=0.05)), 2)
-    assert error.value.status_code == 504 and error.value.detail == {"request_id": "op", "model_name": "judge"}
-    manager.get_scale_status.remote.assert_awaited_once_with("out", "op")
-    assert 0 < genrm.asyncio.sleep.call_args.args[0] <= 0.05
+    call = judge.scale_out(GenRMScaleRequest(num_replicas=2, timeout_secs=0.2))
+    if outcome == "active":
+        assert (await call)["status"] == "ACTIVE"
+    else:
+        with pytest.raises(HTTPException) as error:
+            await asyncio.wait_for(call, 2)
+        request_id = None if outcome == "admission" else "op"
+        assert error.value.status_code == 504 and error.value.detail == {
+            "request_id": request_id,
+            "model_name": "judge",
+        }
+    if outcome == "admission":
+        manager.get_scale_status.remote.assert_not_called()
+    else:
+        manager.get_scale_status.remote.assert_awaited_once_with("out", "op")

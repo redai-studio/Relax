@@ -53,7 +53,7 @@ GenRM 接收评分请求，并提供引擎发现和扩缩容接口。
 
 缩容也可以把 `/genrm/engines` 返回的 `url` 填入 `engine_urls` 来选择新增副本。若同时传入正数 `num_replicas`，以目标副本数为准。`dry_run: true` 会返回选中的 `selected_engines`。`force: true` 会摘流并中断这些副本的在途评分，确认引擎退出后归还 GPU。普通评分中断会返回 HTTP 503 和 `Retry-After`，partial 评分可从上次收到的 checkpoint 续跑。训练换相或没有就绪副本时，普通评分同样可重试。
 
-同一模型一次最多并行启动两个新增副本。所有候选共用从请求受理开始计算的资源申请时限。每个候选拿到 GPU 后，再单独获得最多 `timeout_secs` 秒用于启动和健康检查。`wait: true` 的 HTTP 等待时限仍为 `timeout_secs` 秒。如果收到 HTTP 504，可使用响应中的请求 ID 查询进度。
+同一模型一次最多并行启动两个新增副本。所有候选共用从请求受理开始计算的资源申请时限。每个候选拿到 GPU 后，再单独获得最多 `timeout_secs` 秒用于启动和健康检查。`wait: true` 时，等待受理回执和轮询进度共用 `timeout_secs` 秒。HTTP 504 表示等待超时，后台操作仍可能执行。若响应中有 `request_id`，用该 ID 查询进度。若受理回执尚未到达，`request_id` 为 `null`，请先按模型查询对应方向的请求列表和当前副本数。
 
 GenRM 和 Rollout 共用 `--scale-out-partial-success-policy`。默认 `rollback_all` 在整批就绪后统一接流量，启动失败时回收整批候选。`keep_partial` 允许健康副本先接单，并及时释放启动失败的候选所占用的 GPU。部分成功时返回 `PARTIAL`、实际副本数和失败信息。新请求优先分配给在途请求最少的可用副本，负载相同时轮询。
 

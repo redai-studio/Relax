@@ -806,21 +806,21 @@ class GenRMElasticPool:
             self._extra.clear()
             if force:
                 self._force_retirement(self._retiring)
-            elif not self._condition.wait_for(
-                lambda: all(
-                    replica.force or rank not in self._leases.values() for rank, replica in self._retiring.items()
-                ),
-                timeout=max(0, deadline - time.monotonic()),
-            ):
-                raise TimeoutError("GenRM still has requests in flight during shutdown")
             replicas = list(self._retiring.values())
-        first_error = None
-        for replica in replicas:
-            try:
-                self._retire(replica, deadline)
-            except Exception as exc:
-                logger.exception("GenRM shutdown failed to retire rank=%s", replica.rank)
-                if first_error is None:
-                    first_error = exc
-        if first_error is not None:
-            raise first_error
+        if not replicas:
+            return
+
+        def retire(replica):
+            with self._condition:
+                if not self._condition.wait_for(
+                    lambda: replica.force or replica.rank not in self._leases.values(),
+                    timeout=max(0, deadline - time.monotonic()),
+                ):
+                    raise TimeoutError(f"GenRM rank={replica.rank} still has requests in flight during shutdown")
+            self._retire(replica, deadline)
+
+        # Submit all drains before waiting. A stalled engine must not consume a sibling's deadline.
+        with ThreadPoolExecutor(max_workers=len(replicas), thread_name_prefix="genrm-close") as executor:
+            futures = [executor.submit(retire, replica) for replica in replicas]
+        for future in futures:
+            future.result()
