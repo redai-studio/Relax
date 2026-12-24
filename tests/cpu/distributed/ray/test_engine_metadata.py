@@ -728,11 +728,12 @@ async def remove_external_engine(manager, url):
 
 
 def external_proxy(url, actor_id):
-    from tests.cpu.distributed.ray.conftest import make_mock_engine
+    from tests.cpu.distributed.ray.conftest import AwaitableValue, make_mock_engine
 
     engine = make_mock_engine(url=url)
     engine._actor_id.hex.return_value = actor_id
-    engine.init.remote.return_value = InitResult(engine_metadata(url))
+    engine._get_local_state.return_value = ActorState.ALIVE
+    engine.init.remote.return_value = AwaitableValue(engine_metadata(url))
     return engine
 
 
@@ -741,7 +742,6 @@ def external_manager(monkeypatch, engines):
 
     configure_actor_creation(monkeypatch, engines)
     manager = create_test_manager(servers={"default": make_rollout_server()})
-    manager.args.coordinator_url = "http://coordinator"
     manager._sync_weights_from_seed_engine = AsyncMock(return_value=True)
     return manager
 
@@ -784,6 +784,9 @@ async def test_pending_external_removal_does_not_count_towards_replica_target(mo
 
     monkeypatch.setattr(rollout.requests, "delete", MagicMock(side_effect=rollout.requests.Timeout()))
     assert await remove_external_engine(manager, url) == "FAILED"
+    pending, active = engine_rows(manager.get_engines_info(), "default", group_index=1)
+    assert (pending["status"], pending["rank"], pending["url"]) == ("draining", 1, url)
+    assert (active["status"], active["url"]) == ("active", peer_url)
     # The seed and peer still serve requests. Only an explicit URL retry owns the removed proxy.
     assert manager.create_scale_in_request(num_replicas=2)["status"] == "NOOP"
     assert manager.create_scale_out_request(num_replicas=3)["num_replicas"] == 1
@@ -791,32 +794,187 @@ async def test_pending_external_removal_does_not_count_towards_replica_target(mo
     peer.unregister_from_router.remote.assert_not_called()
 
 
-@pytest.mark.parametrize("failure", ["recovery", "rollback"])
-async def test_external_reconnect_waits_for_old_dcs_owner(monkeypatch, patch_ray_get, failure):
+@pytest.mark.parametrize("with_peer", [False, True])
+async def test_external_scale_in_retry_after_recovery(monkeypatch, patch_ray_get, with_peer):
+    url = "http://192.0.2.1:30001"
+    peer_url = "http://192.0.2.2:30002"
+    old = external_proxy(url, "old")
+    peer = external_proxy(peer_url, "peer")
+    manager = external_manager(monkeypatch, [old, peer])
+    urls = [url, peer_url] if with_peer else [url]
+    assert await add_external_engines(manager, *urls) == "ACTIVE"
+    server = manager.servers["default"]
+    monitor = MagicMock(_engine_group=server.engine_groups[-1])
+    manager._health_monitors.append(monitor)
+    delete = MagicMock(side_effect=rollout.requests.Timeout())
+    monkeypatch.setattr(rollout.requests, "delete", delete)
+    assert await remove_external_engine(manager, url) == "FAILED"
+
+    old.health_generate.remote.side_effect = TimeoutError
+    monkeypatch.setattr(rollout.ray, "kill", MagicMock())
+    server.recover()
+    assert old not in server.all_engines
+
+    def confirm_removal(*args, **kwargs):
+        assert manager.set_weight_updating(True) is False
+        return MagicMock(status_code=200)
+
+    delete.reset_mock()
+    delete.side_effect = confirm_removal
+    assert await remove_external_engine(manager, "192.0.2.1:030001") == "COMPLETED"
+    delete.assert_called_once()
+    assert delete.call_args.kwargs["params"] == {"role": "rollout", "rank": 1, "actor_id": "old"}
+    if with_peer:
+        peer.shutdown.remote.assert_not_called()
+        assert await remove_external_engine(manager, peer_url) == "COMPLETED"
+    assert len(server.engine_groups) == 1
+    monitor.stop.assert_called_once()
+    manager.servers["other"] = rollout.RolloutServer(engine_groups=[], model_name="other")
+    assert manager.create_scale_out_request(model_name="other", engine_urls=[url])["status"] == "PENDING"
+
+
+@pytest.mark.parametrize("bad_url, policy", [("http://:30002", "keep_partial"), ("[]:30003", "rollback_all")])
+async def test_external_empty_host_follows_partial_success_policy(monkeypatch, patch_ray_get, bad_url, policy):
+    url = "http://192.0.2.1:30001"
+    engine = external_proxy(url, "valid")
+    invalid = external_proxy(bad_url, "invalid")
+    manager = external_manager(monkeypatch, [engine, invalid])
+    manager.args.scale_out_partial_success_policy = policy
+    request = manager.create_scale_out_request(engine_urls=[url, bad_url])
+    await manager.execute_scale_out(request["request_id"])
+    result = manager.get_scale_out_status(request["request_id"])
+    invalid.init.remote.assert_not_called()
+    assert result["failure_categories"] == ["INVALID_ENGINE_ADDRESS"]
+    if policy == "keep_partial":
+        assert result["status"] == "ACTIVE"
+        engine.register_dcs.remote.assert_called_once()
+    else:
+        assert result["status"] == "FAILED"
+        engine.register_dcs.remote.assert_not_called()
+        engine.shutdown.remote.assert_called_once()
+
+
+@pytest.mark.parametrize("failure", ["recovery", "rollback", "lost_reply"])
+@pytest.mark.parametrize("confirmed", [True, False])
+async def test_external_address_reuse_requires_dcs_confirmation(monkeypatch, patch_ray_get, failure, confirmed):
     url = "http://192.0.2.1:30001"
     old = external_proxy(url, "old")
     new = external_proxy(url, "new")
     manager = external_manager(monkeypatch, [old, new])
-    old.unregister_dcs.remote.side_effect = TimeoutError
-    delete = MagicMock(side_effect=rollout.requests.Timeout())
+    delete = MagicMock(return_value=MagicMock(status_code=200))
+    if not confirmed:
+        delete.side_effect = rollout.requests.Timeout()
     monkeypatch.setattr(rollout.requests, "delete", delete)
 
-    if failure == "rollback":
-        old.register_to_router.remote = AsyncMock(return_value=False)
-        assert await add_external_engines(manager, url) == "FAILED"
-    else:
+    if failure == "recovery":
         assert await add_external_engines(manager, url) == "ACTIVE"
         old.health_generate.remote.side_effect = TimeoutError
         monkeypatch.setattr(rollout.ray, "kill", MagicMock())
         manager.servers["default"].recover()
+    else:
+        if failure == "lost_reply":
+            old.register_dcs.remote = AsyncMock(side_effect=TimeoutError)
+        else:
+            old.register_to_router.remote = AsyncMock(return_value=False)
+        assert await add_external_engines(manager, url) == "FAILED"
 
+    delete.assert_called_once()
+    assert delete.call_args.kwargs["params"] == {"role": "rollout", "rank": 1, "actor_id": "old"}
+    old.unregister_dcs.remote.assert_not_called()
+    delete.reset_mock()
+    manager.servers["other"] = rollout.RolloutServer(engine_groups=[], model_name="other")
+    result = manager.create_scale_out_request(model_name="other", engine_urls=["192.0.2.1:030001"])
+    delete.assert_not_called()
+    if confirmed:
+        assert result["status"] == "PENDING"
+        return
+
+    assert result["status"] == "CONFLICT"
     assert await add_external_engines(manager, url) == "FAILED"
     new.register_dcs.remote.assert_not_called()
     delete.side_effect = None
-    delete.return_value.status_code = 200
     assert await add_external_engines(manager, url) == "ACTIVE"
     assert delete.call_args.kwargs["params"] == {"role": "rollout", "rank": 1, "actor_id": "old"}
     new.register_dcs.remote.assert_called_once()
+
+
+async def test_late_dcs_confirmation_preserves_replacement(monkeypatch, patch_ray_get):
+    url = "http://192.0.2.1:30001"
+    old = external_proxy(url, "old")
+    manager = external_manager(monkeypatch, [old])
+    assert await add_external_engines(manager, url) == "ACTIVE"
+    owners = manager.servers["default"].external_dcs_owners
+
+    def replace_owner(*args, **kwargs):
+        owners[url] = (2, "replacement")
+        return MagicMock(status_code=200)
+
+    delete = MagicMock(side_effect=replace_owner)
+    monkeypatch.setattr(rollout.requests, "delete", delete)
+    assert await remove_external_engine(manager, url) == "FAILED"
+    assert owners[url] == (2, "replacement")
+    assert await remove_external_engine(manager, url) == "FAILED"
+    delete.assert_called_once()
+    assert delete.call_args.kwargs["params"]["actor_id"] == "old"
+
+
+async def test_rollback_keeps_registration_during_weight_update(monkeypatch, patch_ray_get):
+    url = "http://192.0.2.1:30001"
+    engine = external_proxy(url, "old")
+    manager = external_manager(monkeypatch, [engine])
+
+    async def reject():
+        assert manager.set_weight_updating(True)
+        return False
+
+    engine.register_to_router.remote = reject
+    delete = MagicMock(return_value=MagicMock(status_code=200))
+    monkeypatch.setattr(rollout.requests, "delete", delete)
+    request = manager.create_scale_out_request(engine_urls=[url], timeout_secs=0.01)
+    await manager.execute_scale_out(request["request_id"])
+    assert manager.get_scale_out_status(request["request_id"])["status"] == "FAILED"
+    delete.assert_not_called()
+    engine.unregister_dcs.remote.assert_not_called()
+    assert manager.training_weight_updating
+    assert manager.set_weight_updating(False)
+    assert await remove_external_engine(manager, url) == "COMPLETED"
+    delete.assert_called_once()
+
+
+async def test_reconnect_fences_dcs_removal_during_weight_update(monkeypatch, patch_ray_get):
+    url = "http://192.0.2.1:30001"
+    new = external_proxy(url, "new")
+    manager = external_manager(monkeypatch, [new])
+    owners = manager.servers["default"].external_dcs_owners
+    owners[url] = (1, "old")
+    manager._next_engine_rank = 2
+    delete = MagicMock()
+    monkeypatch.setattr(rollout.requests, "delete", delete)
+
+    assert manager.set_weight_updating(True)
+    request = manager.create_scale_out_request(engine_urls=[url], timeout_secs=0.01)
+    await manager.execute_scale_out(request["request_id"])
+    assert manager.get_scale_out_status(request["request_id"])["status"] == "FAILED"
+    assert owners[url] == (1, "old")
+    delete.assert_not_called()
+    new.init.remote.assert_not_called()
+
+    async def release_update(delay):
+        delete.assert_not_called()
+        assert manager.training_weight_updating
+        assert manager.set_weight_updating(False)
+
+    def confirm_removal(*args, **kwargs):
+        assert not manager.training_weight_updating
+        assert not manager.set_weight_updating(True)
+        return MagicMock(status_code=200)
+
+    monkeypatch.setattr(rollout.asyncio, "sleep", release_update)
+    delete.side_effect = confirm_removal
+    assert await add_external_engines(manager, url) == "ACTIVE"
+    delete.assert_called_once()
+    assert owners[url] == (3, "new")
+    assert manager.set_weight_updating(True)
 
 
 @pytest.mark.parametrize("fail_middle", [False, True], ids=["all_connected", "keep_partial"])
@@ -833,7 +991,6 @@ async def test_external_multi_node_endpoints_sync_and_scale_in_independently(mon
     args = make_mock_args(
         rollout_num_gpus_per_engine=16,
         num_gpus_per_node=8,
-        coordinator_url="http://coordinator",
         scale_out_partial_success_policy="keep_partial",
         seed=42,
         enable_mtp_training=False,

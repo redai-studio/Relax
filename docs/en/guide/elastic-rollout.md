@@ -81,6 +81,7 @@ ______________________________________________________________________
 │    │Create    │         │Select    │        │Query engine  │        │
 │    │EngineGrp │         │targets   │        │status        │        │
 │    │Health chk│         │Drain     │        └──────────────┘        │
+│    │Sync wts  │         │          │                                │
 │    │DCS reg   │         │Remove    │                                │
 │    │Router reg│         │Cleanup   │                                │
 │    └──────────┘         └──────────┘                                │
@@ -91,7 +92,7 @@ ______________________________________________________________________
         ┌────────────┐  ┌────────────┐  ┌─────────────────┐
         │ SGLang     │  │ SGLang     │  │  DCS            │
         │ Router     │  │ Engine(s)  │  │  Coordinator    │
-        │ (routing)  │  │ (inference)│  │  (initial eng)  │
+        │ (routing)  │  │ (inference)│  │  (all members)  │
         └────────────┘  └────────────┘  └─────────────────┘
 ```
 
@@ -103,7 +104,7 @@ ______________________________________________________________________
 | **RolloutManager**  | Core execution layer — manages engine lifecycle, weight sync, and state machine               |
 | **SGLang Router**   | Request routing layer — distributes inference requests to engines (cache-aware policy)        |
 | **SGLang Engine**   | Inference engine — executes LLM generation tasks                                              |
-| **DCS Coordinator** | Weight distribution service — manages topology and weight broadcasts for initial engines only |
+| **DCS Coordinator** | Tracks registered engines and coordinates weight broadcasts for initial and scaled-out engines |
 
 ______________________________________________________________________
 
@@ -126,8 +127,8 @@ PENDING → CREATING/CONNECTING → HEALTH_CHECKING → WEIGHT_SYNCING → READY
 | `CONNECTING`      | (external) Connecting to external engines                    |
 | `HEALTH_CHECKING` | Engine started/connected, running health checks              |
 | `WEIGHT_SYNCING`  | Health check passed, syncing latest model weights            |
-| `READY`           | Weight sync complete, registered with Router                 |
-| `ACTIVE`          | Receiving and processing inference requests                  |
+| `READY`           | Initial weight sync complete                                 |
+| `ACTIVE`          | Registered with the Router and ready to serve requests        |
 | `FAILED`          | Scale-out failed (error at any stage)                        |
 | `CANCELLED`       | Cancelled by user                                            |
 
@@ -234,66 +235,17 @@ curl -X POST http://<rollout-host>/rollout/scale_out_cancel \
 ### Idempotency Guarantees
 
 - **ray_native mode**: `num_replicas` is an absolute target. If the current engine count (including in-flight creations) already meets or exceeds the target, the response returns `NOOP` with no action taken
-- **External mode** deduplicates endpoints by host and port in first-seen order and skips active or in-flight addresses. For example, `http://host:30003` and `host:030003` connect only once.
+- **External mode** deduplicates endpoints by host and port in first-seen order and skips active or in-flight addresses. For example, `http://host:30003` and `host:030003` connect only once. Each address must include a hostname or IP. In fully async mode, the request returns `CONFLICT` if another model uses the address or is waiting for DCS to confirm its removal. Relax checks saved addresses first. If it cannot verify a live engine's address, retry the request after the engine responds.
 
 ### Weight Synchronization
 
-New engines must sync the latest model weights before they can receive inference requests. The system uses **remote instance weight sync** for scaled-out engines:
+Ray-native and external engines follow the same startup sequence.
 
-#### Weight Sync Flow
+1. Start or connect to the engine with DCS and Router registration deferred. Check the engine's health.
+2. Copy weights from a healthy seed engine of the same model using remote instance weight sync. Relax prefers initial engines. If no suitable seed is available or the transfer fails, the new engine does not join the Router.
+3. Register the engine with DCS for subsequent weight updates, then register it with the Router. Once the Router accepts it, add the engine group to the model's rollout server.
 
-```
-┌─────────────┐                    ┌─────────────┐
-│ Seed Engine │                    │ New Engine  │
-│   (initial) │                    │ (scaled-out)│
-└──────┬──────┘                    └──────┬──────┘
-       │                                  │
-       │  Actor training complete, DCS sync done
-       │                                  │
-       │  sync_weights_for_scaled_out_engines()
-       │                                  │
-       │  init_weights_send_group()       │
-       │─────────────────────────────────►│
-       │                                  │
-       │  send_weights_to_remote()        │
-       │══════════════════════════════════│  NCCL Broadcast
-       │         (GPU-to-GPU)             │
-       │                                  │
-       ▼                                  ▼
-    Send complete                    Receive complete
-```
-
-**Workflow**:
-
-1. **Skip DCS registration on startup**: Scaled-out engines set `skip_dcs_registration=True` and do not register with the DCS Coordinator
-2. **Immediate Router registration**: After health check passes, engines immediately register with the SGLang Router and can start receiving requests (with old weights)
-3. **Actor triggers weight sync**: After Actor's `update_weights_fully_async()` completes, it calls `RolloutManager.sync_weights_for_scaled_out_engines()`
-4. **Weight sync**: Weights are transferred directly from a seed engine (initial engine) via NCCL Broadcast
-
-**Prerequisites**:
-
-Weight sync depends on a healthy seed engine. The following conditions must be met:
-
-| Condition                                | Behavior on Failure                                    |
-| ---------------------------------------- | ------------------------------------------------------ |
-| Healthy seed engine exists               | Weight sync fails, engine serves requests with old weights |
-| Seed engine has valid weight_version     | Weight sync fails, engine serves requests with old weights |
-| Can retrieve seed engine URL             | Weight sync fails, engine serves requests with old weights |
-
-**Characteristics**:
-
-- **Simpler code**: Avoids DCS topology management complexity
-- **No DCS impact**: Scaled-out engines don't participate in DCS topology, so dynamic scaling doesn't affect weight sync for existing engines
-- **Automatic triggering**: Weight sync is automatically triggered after Actor's DCS sync completes — no additional configuration needed
-- **Fast failure**: When weight sync fails, it returns immediately; the engine remains running and can serve requests (with old weights)
-
-**Concurrency Protection**:
-
-During Direct Sync, `_is_weight_updating = True` is set to prevent concurrent weight update operations.
-
-::: warning
-When weight sync fails, scaled-out engines will serve requests with stale weights. If strict weight consistency is required, you can mark them as unhealthy in the Router first, then mark them healthy after sync completes.
-:::
+If registration fails, Relax rolls back the new group. In fully async mode, Relax identifies each external registration by rank and actor ID. Once DCS confirms the old registration is gone, another model can reuse the address without a separate scale-in request.
 
 ### Weight Sync Precheck
 
@@ -418,10 +370,10 @@ Scale-in follows these principles:
 3. **Graceful drain**: Before removal, traffic to target engines is isolated in the Router (marked unhealthy), allowing in-flight requests to complete
 4. **Partial success semantics**: Successfully removed engines are not rolled back — only failures are reported
 
-In fully async mode, if the Router has removed an external engine and DCS has yet to confirm deregistration, the address stays reserved for retry. Replica counts exclude that engine. Retry scale-in with the original address in `engine_urls` and wait for success before reconnecting.
+In fully async mode, after the Router removes an external engine, `GET /rollout/engines` reports the retained proxy as `draining` until DCS confirms deregistration. Replica counts exclude that engine. Retry scale-in on the original model with the address in `engine_urls`, even if recovery has already discarded the proxy. Wait for confirmation before using the address for another model.
 
 ::: warning
-Scale-in checks the weight synchronization state first. If `update_weights_fully_async` is currently in progress, scale-in waits for it to complete before proceeding, to prevent NCCL communication group inconsistency.
+Scale-in, rollback and reconnection wait for an ongoing weight update to finish before removing an external registration from DCS. A new training update cannot start during removal. If the wait times out or DCS cannot confirm removal, the address stays reserved. Retry on the original model.
 :::
 
 ______________________________________________________________________
@@ -583,7 +535,7 @@ ______________________________________________________________________
 | **Scale operation mutex**         | Only one scale-out or scale-in operation can execute at a time; concurrent requests return HTTP 409             |
 | **Weight sync mutex**             | Scale-in checks weight sync state before draining; waits for in-progress weight updates to complete             |
 | **Health monitoring integration** | Scaled-in engines are marked as "intentionally removed" and won't be auto-recovered by the health check system  |
-| **Weight sync**                   | Scaled-out engines use Remote Instance Sync for weight synchronization, not participating in DCS topology management |
+| **Weight sync**                   | A seed engine supplies the initial weights. DCS coordinates subsequent updates for registered engines. |
 
 ______________________________________________________________________
 

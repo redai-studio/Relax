@@ -11,6 +11,7 @@ try:
         ScaleInStatus,
         ScaleOutRequest,
         ScaleOutStatus,
+        _EngineInitRecord,
     )
 
     HAS_DEPS = True
@@ -238,6 +239,46 @@ class TestCreateScaleOutRequestExternal:
 
         result = manager.create_scale_out_request(engine_urls=["http://a:1"])
         assert result["status"] == "NOOP"
+
+    def test_external_address_in_use_by_another_model(self, patch_ray_get):
+        other = make_engine_group(engines=[make_mock_engine(url="http://host:30001")])
+        manager = create_test_manager(
+            servers={"default": make_rollout_server(), "other": make_rollout_server([other], model_name="other")}
+        )
+        assert manager.create_scale_out_request(engine_urls=["HOST:030001"])["status"] == "CONFLICT"
+        assert manager.create_scale_out_request(engine_urls=["host:30002"])["status"] == "PENDING"
+
+    @pytest.mark.parametrize("resolved", [False, True])
+    def test_busy_engine_reserves_only_the_http_leader(self, patch_ray_get, resolved):
+        leader, follower = make_mock_engine(), make_mock_engine()
+        leader.get_url.remote.side_effect = TimeoutError
+        group = make_engine_group(
+            args=make_mock_args(num_gpus_per_node=8), engines=[leader, follower], num_gpus_per_engine=16
+        )
+        url = "http://host:30001"
+        group.engine_init_records[0] = (
+            _EngineInitRecord({"url": url}) if resolved else _EngineInitRecord(object(), router_url=url)
+        )
+        group.engine_init_records[1] = _EngineInitRecord(object(), router_url="http://host:30002")
+        manager = create_test_manager(
+            servers={"default": make_rollout_server(), "other": make_rollout_server([group], model_name="other")}
+        )
+        assert manager.create_scale_out_request(engine_urls=["HOST:030001"])["status"] == "CONFLICT"
+        assert manager.create_scale_out_request(model_name="other", engine_urls=[url])["status"] == "NOOP"
+        assert not manager._scale_out_requests
+        assert manager.create_scale_out_request(engine_urls=["host:30002"])["status"] == "PENDING"
+        leader.get_url.remote.assert_not_called()
+        follower.get_url.remote.assert_not_called()
+
+    def test_unverified_address_can_be_retried(self, patch_ray_get):
+        engine = make_mock_engine(url="http://host:30001")
+        engine.get_url.remote.side_effect = TimeoutError
+        group = make_engine_group(engines=[engine])
+        manager = create_test_manager(servers={"default": make_rollout_server([group])})
+        assert manager.create_scale_out_request(engine_urls=["host:30002"])["status"] == "CONFLICT"
+        assert not manager._scale_out_requests
+        engine.get_url.remote.side_effect = None
+        assert manager.create_scale_out_request(engine_urls=["host:30002"])["status"] == "PENDING"
 
     def test_idempotency_partial_filter(self, patch_ray_get):
         """Keep only the first occurrence of each new address, in request order."""

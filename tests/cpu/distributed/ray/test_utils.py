@@ -172,15 +172,15 @@ class TestCollectExistingEngineAddrs:
         addrs = manager._collect_existing_engine_addrs(srv)
         assert addrs == set()
 
-    def test_engine_get_url_raises(self, patch_ray_get):
+    @pytest.mark.parametrize("fully_async, expected", [(True, None), (False, set())])
+    def test_engine_get_url_raises(self, patch_ray_get, fully_async, expected):
         e1 = make_mock_engine()
         e1.get_url.remote.side_effect = Exception("dead actor")
         group = make_engine_group(engines=[e1])
         srv = make_rollout_server(engine_groups=[group])
-        manager = create_test_manager(servers={"default": srv})
+        manager = create_test_manager(args=make_mock_args(fully_async=fully_async), servers={"default": srv})
 
-        addrs = manager._collect_existing_engine_addrs(srv)
-        assert addrs == set()
+        assert manager._collect_existing_engine_addrs(srv) == expected
 
     def test_multiple_groups(self, patch_ray_get):
         e1 = make_mock_engine(url="http://a:1")

@@ -151,6 +151,7 @@ def make_mock_args(**overrides):
         scale_in_drain_timeout=30.0,
         scale_in_shutdown_timeout=30.0,
         fully_async=True,
+        coordinator_url="http://coordinator",
         debug_train_only=False,
         use_agentic_rollout=False,
         offload_rollout=False,
@@ -263,6 +264,7 @@ def create_test_manager(args=None, servers=None):
     manager._engine_lifecycle_lock = threading.RLock()
     manager._training_weight_updating = False
     manager._scale_out_weight_updating = False
+    manager._external_dcs_removing = False
     manager._next_engine_rank = max(
         (
             group.rank_offset + len(group.all_engines)
