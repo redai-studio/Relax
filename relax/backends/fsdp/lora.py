@@ -32,7 +32,7 @@ stays importable -- and the pure-tensor helpers stay testable -- without it.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Mapping, Optional, Sequence
 
 import torch
 
@@ -173,7 +173,7 @@ def strip_base_layer(name: str) -> str:
     return name.replace(_BASE_LAYER_SEGMENT, ".") if _BASE_LAYER_SEGMENT in name else name
 
 
-def _split_lora_param(name: str, adapter_name: str) -> Optional[Tuple[str, str]]:
+def _split_lora_param(name: str, adapter_name: str) -> Optional[tuple[str, str]]:
     """Return ``(module_stem, "lora_A"|"lora_B")`` for an adapter parameter.
 
     PEFT names them ``<stem>.lora_A.<adapter>.weight``. Returns ``None`` for a
@@ -195,7 +195,7 @@ def named_lora_params(
     model: torch.nn.Module,
     *,
     adapter_name: str = LORA_ADAPTER_NAME,
-) -> List[Tuple[str, torch.Tensor]]:
+) -> list[tuple[str, torch.Tensor]]:
     """``[(name, param)]`` for ``adapter_name``'s tensors, name-sorted."""
     out = [(name, p) for name, p in model.named_parameters() if _split_lora_param(name, adapter_name) is not None]
     return sorted(out, key=lambda kv: kv[0])
@@ -271,8 +271,8 @@ class LoraSyncPlan:
     FT.
     """
 
-    named_base_params: List[Tuple[str, torch.Tensor]]
-    folds: Dict[str, Tuple[torch.Tensor, torch.Tensor]] = field(default_factory=dict)
+    named_base_params: list[tuple[str, torch.Tensor]]
+    folds: dict[str, tuple[torch.Tensor, torch.Tensor]] = field(default_factory=dict)
     scaling: float = 1.0
 
     def materialize(
@@ -319,8 +319,8 @@ def build_lora_sync_plan(
     if scaling is None:
         scaling = lora_scaling(model, adapter_name=adapter_name)
 
-    base_params: List[Tuple[str, torch.Tensor]] = []
-    adapters: Dict[str, Dict[str, torch.Tensor]] = {}
+    base_params: list[tuple[str, torch.Tensor]] = []
+    adapters: dict[str, dict[str, torch.Tensor]] = {}
     for name, param in model.named_parameters():
         split = _split_lora_param(name, adapter_name)
         if split is not None:
@@ -334,7 +334,7 @@ def build_lora_sync_plan(
             )
         base_params.append((strip_base_layer(name), param))
 
-    folds: Dict[str, Tuple[torch.Tensor, torch.Tensor]] = {}
+    folds: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
     base_names = {name for name, _ in base_params}
     for stem, pair in adapters.items():
         if "lora_A" not in pair or "lora_B" not in pair:
@@ -357,11 +357,11 @@ def build_lora_sync_plan(
 
 
 def engine_adapter_state_dict(
-    named_params: Sequence[Tuple[str, torch.Tensor]],
+    named_params: Sequence[tuple[str, torch.Tensor]],
     *,
     adapter_name: str = LORA_ADAPTER_NAME,
     alpha: Optional[int] = None,
-) -> Dict[str, torch.Tensor]:
+) -> dict[str, torch.Tensor]:
     """Rename adapter tensors for SGLang's diffusion LoRA loader.
 
     SGLang strips a ``diffusion_model.`` prefix and a trailing ``.weight``, then
@@ -376,8 +376,8 @@ def engine_adapter_state_dict(
     tensor (it never opens ``adapter_config.json``), defaulting it to the rank
     -- i.e. silently applying scale 1.0 whenever ``alpha != rank``.
     """
-    out: Dict[str, torch.Tensor] = {}
-    stems: List[str] = []
+    out: dict[str, torch.Tensor] = {}
+    stems: list[str] = []
     for name, param in named_params:
         split = _split_lora_param(name, adapter_name)
         if split is None:
@@ -397,10 +397,10 @@ def engine_adapter_state_dict(
 
 
 def peft_adapter_state_dict(
-    named_params: Sequence[Tuple[str, torch.Tensor]],
+    named_params: Sequence[tuple[str, torch.Tensor]],
     *,
     adapter_name: str = LORA_ADAPTER_NAME,
-) -> Dict[str, torch.Tensor]:
+) -> dict[str, torch.Tensor]:
     """Rename adapter tensors to the on-disk HF-PEFT layout.
 
     ``<stem>.lora_A.<adapter>.weight`` ->
@@ -408,7 +408,7 @@ def peft_adapter_state_dict(
     ``peft.PeftModel.from_pretrained`` expects to find in
     ``adapter_model.safetensors``.
     """
-    out: Dict[str, torch.Tensor] = {}
+    out: dict[str, torch.Tensor] = {}
     for name, param in named_params:
         split = _split_lora_param(name, adapter_name)
         if split is None:
@@ -428,7 +428,7 @@ def lora_metadata_dict(
     bias: str = "none",
     task_type: str = "FEATURE_EXTRACTION",
     adapter_name: str = LORA_ADAPTER_NAME,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """The LoRA block recorded in ``adapter_contract.json``.
 
     ``alpha`` in particular cannot be recovered from the weights, so a resume
@@ -448,7 +448,7 @@ def lora_metadata_dict(
     }
 
 
-def contract_mismatches(recorded: Mapping[str, Any], live: Mapping[str, Any]) -> List[str]:
+def contract_mismatches(recorded: Mapping[str, Any], live: Mapping[str, Any]) -> list[str]:
     """Fields where a checkpoint's LoRA config disagrees with the live one.
 
     A rank mismatch would surface as an opaque shape error deep inside DCP; an
@@ -457,7 +457,7 @@ def contract_mismatches(recorded: Mapping[str, Any], live: Mapping[str, Any]) ->
     before the load.
     """
     keys = ("rank", "alpha", "dropout", "target_modules", "bias", "task_type", "adapter_name")
-    out: List[str] = []
+    out: list[str] = []
     for key in keys:
         want, got = recorded.get(key), live.get(key)
         if key == "target_modules":
