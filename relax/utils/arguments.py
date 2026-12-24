@@ -604,6 +604,18 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 "Each TP rank processes a chunk of images, then all-reduce gathers the full embedding.",
             )
             parser.add_argument(
+                "--v41-freeze-router",
+                action="store_true",
+                help="Freeze DeepSeek V4.1 MoE router weights while preserving input gradients. "
+                "Use this when resuming a run that trained with frozen routers.",
+            )
+            parser.add_argument(
+                "--v41-reuse-deepep-combine",
+                action="store_true",
+                help="Cache routed BF16 outputs for DeepSeek V4.1 THD full recomputation with DeepEP and UltraEP. "
+                "Costs one hidden tensor per layer and in-flight microbatch.",
+            )
+            parser.add_argument(
                 "--recompute-loss-function",
                 action="store_true",
                 help="Whether to recompute the loss function to save memory during training.",

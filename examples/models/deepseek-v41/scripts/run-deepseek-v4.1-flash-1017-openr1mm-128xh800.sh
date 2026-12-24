@@ -76,8 +76,9 @@ PERF_ARGS=(
     --allgather-cp
     --moe-token-dispatcher-type flex
     --moe-flex-dispatcher-backend deepep
+    --moe-enable-ultraep
+    --moe-num-redundant-experts-per-rank 2
     --moe-shared-expert-overlap
-    --overlap-dispatch-backward-with-experts-wgrad
     --moe-permute-fusion
     --overlap-grad-reduce
     --overlap-param-gather
@@ -99,6 +100,8 @@ PERF_ARGS=(
     --offload-train
     --offload-rollout
     --selective-offload
+    # UltraEP needs the same EP group after the colocated actor wakes up.
+    --keep-train-process-groups
     --train-memory-margin-bytes 1073741824
 )
 
@@ -121,11 +124,10 @@ OPTIMIZER_ARGS=(
     --adam-beta2 0.98
     --adam-eps 1e-8
     --clip-grad 1
-    --optimizer-cpu-offload
-    --overlap-cpu-optimizer-d2h-h2d
+    --chunked-optimizer-state-offload
+    --optimizer-state-offload-chunk-size-mb 512
+    --optimizer-state-offload-fraction 1.0
     --use-precision-aware-optimizer
-    --no-pin-cpu-grads
-    --no-pin-cpu-params
 )
 SGL_ARGS=(
     --rollout-num-gpus-per-engine 32

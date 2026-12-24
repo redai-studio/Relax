@@ -273,6 +273,39 @@ def test_quantized_export_restores_source_geometry_and_round_trips(
     assert torch.equal(bridge.maybe_modify_loaded_hf_weight(name, exported), weight)
 
 
+@pytest.mark.parametrize("freeze_router", [False, True])
+def test_provider_router_freeze_preserves_input_gradients(
+    checkpoint_config: dict[str, Any], monkeypatch: pytest.MonkeyPatch, freeze_router: bool
+) -> None:
+    from relax.models.deepseekv41 import model
+
+    config = DeepSeekV41Config(**checkpoint_config)
+    provider = AutoBridge.from_hf_config(config).to_megatron_provider(load_weights=False)
+    provider.configure_runtime(Namespace(mtp_num_layers=None, v41_freeze_router=freeze_router))
+
+    # Substitute only the distributed decoder construction. The real V4.1 constructor applies the policy.
+    router = torch.nn.Linear(2, 1, bias=False)
+    torch.nn.init.ones_(router.weight)
+
+    def init_decoder(self: torch.nn.Module, **kwargs: Any) -> None:
+        torch.nn.Module.__init__(self)
+        self.decoder = SimpleNamespace(layers=[SimpleNamespace(mlp=SimpleNamespace(router=router))])
+
+    monkeypatch.setattr(model, "get_v41_spec", lambda *args, **kwargs: None)
+    monkeypatch.setattr(model.GPTModel, "__init__", init_decoder)
+    model.DeepSeekV41GPTModel(
+        provider, vocab_size=128, max_sequence_length=8, pre_process=False, pg_collection=SimpleNamespace()
+    )
+
+    x = torch.tensor([[2.0, 3.0]], requires_grad=True)
+    router(x).sum().backward()
+    torch.testing.assert_close(x.grad, torch.ones_like(x))
+    if freeze_router:
+        assert router.weight.grad is None
+    else:
+        torch.testing.assert_close(router.weight.grad, x.detach())
+
+
 def test_provider_rejects_expert_parallel_overlap_at_pp1(checkpoint_config: dict[str, Any]) -> None:
     config = DeepSeekV41Config(**checkpoint_config)
     provider = AutoBridge.from_hf_config(config).to_megatron_provider(load_weights=False)

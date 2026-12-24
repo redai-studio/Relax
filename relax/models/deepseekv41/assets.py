@@ -17,6 +17,7 @@ DATA_ADAPTER_MODULE = "relax.models.deepseekv41.sft"
 TRAINING_CONFIG_MODULE = "relax.models.deepseekv41.configuration"
 SGLANG_LAUNCH_ADAPTER = "relax.backends.sglang.deepseekv41.launch"
 FLOPS_ESTIMATOR = ("deepseekv41", "flops")
+FLOPS_ESTIMATOR_ARGS = ("v41_freeze_router",)
 CHECKPOINT_EXPORTER = ("deepseekv41", "checkpoint_export")
 CHECKPOINT_FALLBACK_GROUPS = ("engram",)
 NATIVE_VISION_FILES = ("encoding/encoding.py", "inference/image_processor.py", "inference/vision.py")

@@ -158,9 +158,26 @@ class ThdLayout:
     def compressed_count(self, ratio: int) -> int:
         return sum(self.compressed_lengths(ratio))
 
+    def latent_range(self, ratio: int, spans: tuple[ThdSpan, ...] | None = None) -> tuple[int, int]:
+        """Canonical compressed rows visible to this CP rank's causal
+        queries."""
+        spans = self.spans() if spans is None else spans
+        if not spans:
+            return 0, 0
+        offsets = self.compressed_offsets(ratio)
+        # Include the first sample's prefix on earlier ranks, but only complete
+        # groups through the last local query of the last sample.
+        tail = spans[-1]
+        stop = offsets[tail.seq_index] + (tail.position_start + tail.local_end - tail.local_start) // ratio
+        return offsets[spans[0].seq_index], stop
+
     def candidate_width(self, ratio: int) -> int:
-        lengths = self.compressed_lengths(ratio)
-        return max((lengths[span.seq_index] for span in self.spans()), default=0)
+        if ratio < 1:
+            raise ValueError("V4.1 THD compression ratio must be positive.")
+        return max(
+            ((span.position_start + span.local_end - span.local_start) // ratio for span in self.spans()),
+            default=0,
+        )
 
     def _token_metadata(self, device: Any, *, global_stream: bool) -> tuple[Any, Any]:
         import torch

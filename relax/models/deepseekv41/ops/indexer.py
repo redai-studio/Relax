@@ -18,7 +18,11 @@ def select_candidate_blocks(
     logits: torch.Tensor, lengths: torch.Tensor, topk_blocks: int, block_size: int, *, block_mask: bool = False
 ) -> torch.Tensor:
     width = logits.shape[-1]
-    scores = F.pad(logits, (0, -width % block_size), value=-torch.inf).unflatten(-1, (-1, block_size)).amax(-1)
+    # Reduce the ragged tail separately instead of padding a full [queries, keys] copy.
+    full = width - width % block_size
+    scores = logits[..., :full].unflatten(-1, (full // block_size, block_size)).amax(-1)
+    if full < width:
+        scores = torch.cat((scores, logits[..., full:].amax(-1, keepdim=True)), dim=-1)
     last = (lengths - 1) // block_size
     scores = scores.masked_fill(torch.arange(scores.shape[-1], device=logits.device) == last, torch.inf)
     top = scores.topk(min(topk_blocks, scores.shape[-1]), dim=-1)
@@ -34,12 +38,12 @@ def indexer_logits(q: torch.Tensor, keys: torch.Tensor, weights: torch.Tensor, l
     batch, seqlen = q.shape[:2]
     starts = torch.zeros(seqlen, dtype=torch.int32, device=q.device)
     ends = lengths.to(torch.int32)
-    return torch.stack(
-        [
-            indexer_fwd(q[b].contiguous(), keys[b].contiguous(), weights[b].float().contiguous(), starts, ends)
-            for b in range(batch)
-        ]
-    )
+    logits = [
+        indexer_fwd(q[b].contiguous(), keys[b].contiguous(), weights[b].float().contiguous(), starts, ends)
+        for b in range(batch)
+    ]
+    # THD has a single batch. Each kernel owns a fresh contiguous score matrix.
+    return logits[0].unsqueeze(0) if batch == 1 else torch.stack(logits)
 
 
 class DeepSeekV41Indexer(MegatronModule):

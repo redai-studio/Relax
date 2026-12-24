@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 from relax.utils import tracking_utils
 from relax.utils.logging_utils import get_logger
 from relax.utils.metrics.metric_utils import compute_rollout_step
+from relax.utils.model_assets import get_model_assets
 from relax.utils.timer import Timer
 
 
@@ -79,7 +80,11 @@ def log_perf_data_raw(
                 only_train_params_name_list=args.only_train_params_name_list,
                 qsa_indexer_loss_coeff=getattr(args, "qsa_indexer_loss_coeff", 0.0),
             )
-            for name in ("enable_mtp_training", "mtp_num_layers", "mtp_detach_paths", "mtp_only_training"):
+            config = getattr(flops_counter, "config", None)
+            assets = get_model_assets(getattr(config, "model_type", None))
+            model_args = getattr(assets, "FLOPS_ESTIMATOR_ARGS", ())
+            mtp_args = ("enable_mtp_training", "mtp_num_layers", "mtp_detach_paths", "mtp_only_training")
+            for name in (*mtp_args, *model_args):
                 if hasattr(args, name):
                     estimate_kwargs[name] = getattr(args, name)
             resolved_vision_freeze = getattr(flops_counter, "vision_freeze_state", None)

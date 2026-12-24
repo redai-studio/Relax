@@ -10,7 +10,7 @@ import math
 from collections import defaultdict
 from collections.abc import Collection, Sequence
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -18,6 +18,8 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 from torch import nn
+
+from .thd.images import HostImagePatches, pack_image_inputs
 
 
 @lru_cache(maxsize=4)
@@ -58,12 +60,28 @@ class VisionConfig:
         return cls(**{key: config[key] for key in cls.__dataclass_fields__})
 
 
+def _can_fuse_vision(x: torch.Tensor) -> bool:
+    return (
+        not torch.is_grad_enabled()
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and x.ndim == 2
+        and 16 <= len(x) <= 65536
+        and x.is_contiguous()
+        and torch.cuda.get_device_capability(x.device) == (9, 0)
+    )
+
+
 class VisionRMSNorm(nn.Module):
     def __init__(self, width: int) -> None:
         super().__init__()
         self.weight = nn.Parameter(torch.ones(width))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.size(-1) == 1024 and self.weight.is_contiguous() and _can_fuse_vision(x):
+            from .ops.kernels.vision import rms_norm
+
+            return rms_norm(x, self.weight)
         x32 = x.float()
         return (self.weight.float() * (x32 * torch.rsqrt(x32.square().mean(-1, keepdim=True) + 1e-6))).to(x.dtype)
 
@@ -90,22 +108,38 @@ class VisionAttention(nn.Module):
         return torch.cat((first * cos - second * sin, second * cos + first * sin), dim=-1).to(x.dtype)
 
     def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-        q, k, v = (t.reshape(len(x), self.heads, -1) for t in self.wqkv(x).chunk(3, dim=-1))
-        q = self._rotary(q, cos, sin).transpose(0, 1)
-        k = self._rotary(k, cos, sin).transpose(0, 1)
-        v = v.transpose(0, 1)
+        qkv = self.wqkv(x)
+        fused = (
+            self.heads == 16
+            and len(x) > 512
+            and qkv.shape == (len(x), 3072)
+            and cos.shape == sin.shape == (len(x), 1, 32)
+            and cos.dtype == sin.dtype == torch.float32
+            and cos.is_contiguous()
+            and sin.is_contiguous()
+            and _can_fuse_vision(qkv)
+        )
+        if fused:
+            from .ops.kernels.vision import scaled_qkv
+
+            q, k, v = scaled_qkv(qkv, cos, sin)
+        else:
+            q, k, v = (t.reshape(len(x), self.heads, -1) for t in qkv.chunk(3, dim=-1))
+            q = self._rotary(q, cos, sin).transpose(0, 1)
+            k = self._rotary(k, cos, sin).transpose(0, 1)
+            v = v.transpose(0, 1)
         if len(x) <= 512:
             output = F.scaled_dot_product_attention(q, k, v)
-        elif q.is_cuda and q.dtype == torch.bfloat16:
+        elif qkv.is_cuda and qkv.dtype == torch.bfloat16:
             # Match 3D math SDPA's split scaling and FP32 accumulation. All
             # patches are visible, so reuse K/V and tile only the query axis.
             with torch.autocast("cuda", enabled=False):
-                scale = math.sqrt(1.0 / math.sqrt(q.size(-1)))
-                keys = (k.float() * scale).transpose(1, 2)
-                values = v.float()
-                queries = (q.float() * scale).split(1024, dim=1)
-                blocks = [torch.bmm(torch.bmm(rows, keys).softmax(-1), values) for rows in queries]
-                output = torch.cat(blocks, dim=1).to(q.dtype)
+                if not fused:
+                    scale = math.sqrt(1.0 / math.sqrt(q.size(-1)))
+                    q, k, v = q.float() * scale, k.float() * scale, v.float()
+                keys = k.transpose(1, 2)
+                blocks = [torch.bmm(torch.bmm(rows, keys).softmax(-1), v) for rows in q.split(1024, dim=1)]
+                output = torch.cat(blocks, dim=1).to(qkv.dtype)
         else:
             output = torch.cat([F.scaled_dot_product_attention(rows, k, v) for rows in q.split(512, dim=1)], dim=1)
         return self.wo(output.transpose(0, 1).reshape_as(x))
@@ -188,6 +222,79 @@ class VisionInput(nn.Module):
         rows = rows.reshape(-(-height // ratio), -(-width // ratio), -1)
         rows = torch.cat((rows, self.image_newline.expand(len(rows), 1, -1)), dim=1)
         return torch.cat((self.image_start[None], rows.flatten(0, 1), self.image_end[None]), dim=0)
+
+
+@dataclass
+class VisionBatch:
+    """One microbatch's owners, with features produced by the first nonempty
+    batch in its window."""
+
+    grids: list[tuple[int, int]]
+    workers: list[int]
+    local: dict[int, torch.Tensor] = field(default_factory=dict)
+    pending: list[tuple[torch.Tensor, int, int, dict[int, torch.Tensor], int]] = field(default_factory=list)
+
+
+def plan_vision_batches(
+    data: Any, count: int, group: torch.distributed.ProcessGroup, pp_size: int, patch_size: int
+) -> dict[int, VisionBatch]:
+    """Move independent frozen image work into PP0's first 1F1B forward.
+
+    PP0 posts its first receive for gradients after PP-1 warmup forwards. Bound
+    the lookahead by that round trip. Each MB still exchanges and inserts its
+    own projected rows when consumed, in the original order.
+    """
+    batches = data.micro_batch_indices
+    samples = data.rollout_data.get("multimodal_train_inputs")
+    if pp_size < 2 or count <= pp_size or not samples or batches is None or data.dummy_micro_batch_offsets:
+        return {}
+    start = data.offset + pp_size - 1
+    stop = min(start + 2 * (pp_size - 1), data.offset + count)
+    rank, size = group.rank(), group.size()
+    window = {}
+    images = []
+    lengths = data.rollout_data["total_lengths"]
+    budget = data.max_tokens_per_gpu
+    if not budget:
+        return {}
+    for mb in range(start, stop):
+        indices = batches[mb]
+        items = [samples[idx] for idx in indices]
+        if any(item and item["pixel_values"].device.type != "cpu" for item in items):
+            return {}
+        # Validate every grid, span and patch count on every rank before assigning work.
+        packed = pack_image_inputs(
+            items, [lengths[idx] for idx in indices], qkv_format="thd", is_pipeline_first_stage=True
+        )
+        if not packed:
+            if mb == start:
+                return {}
+            continue
+        grids = list(packed["image_grid_hws"])
+        pixels = packed["pixel_values"]
+        tensors = pixels.images if isinstance(pixels, HostImagePatches) else (pixels,)
+        plan = window[mb] = VisionBatch(grids, [-1] * len(grids))
+        for idx, (patches, (_, rows)) in enumerate(zip(tensors, packed["image_spans"], strict=True)):
+            if patches.shape[1:] != (3, patch_size, patch_size):
+                raise ValueError("DeepSeek V4.1 host patches must match the vision patch size.")
+            images.append((len(patches), plan, idx, patches, rows))
+    if len(window) < 2:
+        return {}
+    loads = [0] * size
+    cached = [0] * size
+    for n, plan, idx, patches, rows in sorted(images, key=lambda t: -t[0]):
+        worker = loads.index(min(loads))
+        loads[worker] += n * (n + 1024)
+        if plan is not window[start]:
+            # Bound future features by one local token budget. Every rank makes the same decision.
+            cached[worker] += rows
+            if cached[worker] > budget:
+                return {}
+        plan.workers[idx] = worker
+        if worker == rank:
+            h, w = plan.grids[idx]
+            window[start].pending.append((patches, h, w, plan.local, idx))
+    return window
 
 
 def _vision_workers(
@@ -280,19 +387,36 @@ class FrozenVisionInput:
             self.module = module.requires_grad_(False).eval()
         return self.module
 
+    def _encode(self, patches: torch.Tensor, h: int, w: int, embeddings: torch.Tensor) -> torch.Tensor:
+        module = self._on_device(embeddings.device)
+        scope = (
+            torch.profiler.record_function(f"relax/vision/patches={h * w}")
+            if torch.autograd._profiler_enabled()
+            else nullcontext()
+        )
+        with scope:
+            features = module(patches.to(embeddings.device, non_blocking=True), h, w)
+        return features[:, None].to(embeddings.dtype)
+
     def merge(
         self,
         embeddings: torch.Tensor,
-        pixel_values: torch.Tensor,
+        pixel_values: torch.Tensor | HostImagePatches,
         grids: Sequence[tuple[int, int]],
         spans: Sequence[tuple[int, int]],
         global_start: int,
         group: torch.distributed.ProcessGroup | None = None,
+        plan: VisionBatch | None = None,
     ) -> torch.Tensor:
         if embeddings.ndim != 3 or embeddings.shape[1] != 1 or len(spans) != len(grids):
             raise ValueError("DeepSeek V4.1 image spans require packed singleton-batch embeddings and one grid each.")
         expected_shape = (sum(h * w for h, w in grids), 3, self.config.patch_size, self.config.patch_size)
-        if tuple(pixel_values.shape) != expected_shape:
+        if isinstance(pixel_values, HostImagePatches):
+            if len(pixel_values.images) != len(grids) or any(
+                x.shape != (h * w, *expected_shape[1:]) for x, (h, w) in zip(pixel_values.images, grids, strict=True)
+            ):
+                raise ValueError("DeepSeek V4.1 host patches must match each image grid.")
+        elif tuple(pixel_values.shape) != expected_shape:
             raise ValueError(f"DeepSeek V4.1 image grids require patches of shape {expected_shape}.")
         previous_end = 0
         for (start, length), (height, width) in zip(spans, grids, strict=True):
@@ -307,25 +431,31 @@ class FrozenVisionInput:
             rank = group.rank()
             if global_start != rank * len(embeddings) or previous_end > group.size() * len(embeddings):
                 raise ValueError("DeepSeek V4.1 vision DP needs contiguous TP x CP embedding shards in rank order.")
-            workers = _vision_workers(grids, spans, len(embeddings), group.size())
+            workers = (
+                plan.workers if plan is not None else _vision_workers(grids, spans, len(embeddings), group.size())
+            )
 
-        images = {}
-        patch_start = 0
         global_end = global_start + len(embeddings)
-        for i, ((start, length), (height, width)) in enumerate(zip(spans, grids, strict=True)):
-            overlaps = start < global_end and start + length > global_start
-            encode = workers[i] == rank if workers is not None else overlaps
-            if encode:
-                module = self._on_device(embeddings.device)
-                scope = (
-                    torch.profiler.record_function(f"relax/vision/patches={height * width}")
-                    if torch.autograd._profiler_enabled()
-                    else nullcontext()
-                )
-                with scope:
-                    features = module(pixel_values[patch_start : patch_start + height * width], height, width)
-                images[i] = features[:, None].to(embeddings.dtype)
-            patch_start += height * width
+        if plan is not None:
+            if workers is None or list(grids) != plan.grids:
+                raise ValueError("Vision batch no longer matches the packed grids.")
+            for patches, height, width, dst, i in plan.pending:
+                dst[i] = self._encode(patches, height, width, embeddings)
+            plan.pending.clear()
+            images = plan.local
+        else:
+            images = {}
+            patch_start = 0
+            for i, ((start, length), (height, width)) in enumerate(zip(spans, grids, strict=True)):
+                overlaps = start < global_end and start + length > global_start
+                encode = workers[i] == rank if workers is not None else overlaps
+                if encode:
+                    if isinstance(pixel_values, HostImagePatches):
+                        patches = pixel_values.images[i]
+                    else:
+                        patches = pixel_values[patch_start : patch_start + height * width]
+                    images[i] = self._encode(patches, height, width, embeddings)
+                patch_start += height * width
 
         if workers is not None:
             images = _exchange_image_rows(group, embeddings, spans, workers, images)
