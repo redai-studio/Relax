@@ -495,6 +495,10 @@ class GenRMElasticPool:
             try:
                 self._retire(replica, time.monotonic() + _RECOVERY_TIMEOUT_S)
             except Exception:
+                # A sibling waiting for the same GPUs can retry on its next poll.
+                with self._condition:
+                    if replica.pool is not None or replica.pg is not None:
+                        self._retiring[replica.rank] = replica
                 logger.warning("GenRM rank=%s needs a cleanup retry", replica.rank, exc_info=True)
 
     def _expand(
