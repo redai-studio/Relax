@@ -1,0 +1,580 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
+"""CPU / Gloo tests for trainable PLE shard streaming & reassembly."""
+
+from __future__ import annotations
+
+import socket
+from contextlib import ExitStack, closing
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+
+from relax.backends.megatron.weight_update.delta_weight_sync.source import BridgeShardSource
+from relax.backends.sglang.delta_weight_sync.delta_loader import _get_state, control, encode_command
+from relax.backends.sglang.delta_weight_sync.nan_mask import apply_flush
+from relax.distributed.delta_weight_sync.codec import DeltaWeight, encode, frame_flushes
+
+
+def _free_port() -> int:
+    with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+class _RecordingPLEModel(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.register_buffer("anchor", torch.zeros(1, dtype=torch.bfloat16))
+        self.calls: list[list[tuple[str, torch.Tensor]]] = []
+
+    def load_weights(self, weights):
+        self.calls.append([(name, t.clone()) for name, t in weights])
+
+
+def test_chunked_dense_encode_and_receiver_reassembly():
+    model = _RecordingPLEModel()
+    full_shard = torch.arange(24, dtype=torch.bfloat16).view(4, 6)
+    flat = full_shard.reshape(-1)
+    reassembly: dict[str, tuple[torch.Tensor, int]] = {}
+
+    for lo in (0, 8, 16):
+        w = DeltaWeight("model.ple.0.weight", (4, 6), torch.bfloat16, None, flat[lo : lo + 8], slice_start=lo)
+        directory, raw = encode([w], max_bytes=256)
+        spec, pos, vals = next(frame_flushes(directory, raw))
+        apply_flush(model, spec, pos, vals, reassembly=reassembly)
+        if lo < 16:
+            assert not model.calls and "model.ple.0.weight" in reassembly
+
+    assert reassembly == {} and len(model.calls) == 1
+    got_name, got_tensor = model.calls[0][0]
+    assert got_name == "model.ple.0.weight" and tuple(got_tensor.shape) == (4, 6)
+    assert torch.equal(got_tensor, full_shard)
+
+    bad = DeltaWeight("model.ple.1.weight", (4, 6), torch.bfloat16, None, flat[8:16], slice_start=8)
+    bad_dir, bad_raw = encode([bad], max_bytes=256)
+    bad_spec, bad_pos, bad_vals = next(frame_flushes(bad_dir, bad_raw))
+    with pytest.raises(RuntimeError, match="Out-of-order dense slice"):
+        apply_flush(model, bad_spec, bad_pos, bad_vals, reassembly={})
+
+    control(model, encode_command("begin", {"version": "2", "seed": False, "base": None, "verify": False}))
+    state = _get_state(model)
+    assert state.active is not None
+    state.active.reassembly["model.ple.2.weight"] = (torch.zeros((4, 6), dtype=torch.bfloat16), 8)
+    with pytest.raises(RuntimeError, match="Incomplete reassembled tensors at finalize"):
+        control(
+            model, encode_command("finalize", {"version": "2", "frames": 0, "schema_digest": "", "schema_count": 0})
+        )
+
+
+def test_frozen_shards_excludes_trainable_ple_and_large_dense_stays_unsliced():
+    class PLENGramEmbeddingMapping:
+        pass
+
+    class _Chunk(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.ple = torch.nn.Parameter(torch.zeros((4, 4), dtype=torch.bfloat16))
+            self.linear = torch.nn.Parameter(torch.zeros((4, 4), dtype=torch.bfloat16))
+
+    chunk = _Chunk()
+    converter = SimpleNamespace(
+        _bridge_task_map={
+            "ple": SimpleNamespace(mapping=PLENGramEmbeddingMapping(), param_weight=chunk.ple),
+            "linear": SimpleNamespace(mapping=object(), param_weight=chunk.linear),
+        }
+    )
+    src = BridgeShardSource(
+        iterator=SimpleNamespace(
+            model=[chunk],
+            host_ple_sources={},
+            _vanilla_key_map={},
+            _bridge_converter=converter,
+            _hf_weight_fusion_groups=(),
+        )
+    )
+    assert src.frozen_shards() == {"vp_stages.0.ple"}
+
+    medium = torch.ones((16, 32), dtype=torch.bfloat16)
+    huge = torch.ones((64, 32), dtype=torch.bfloat16)
+    chunks = list(src.dense_chunks([("embed.weight", medium), ("huge.weight", huge)], max_bytes=512))
+    assert [(len(b), b[0].name, b[0].slice_start) for b in chunks] == [
+        (1, "embed.weight", None),
+        (1, "huge.weight", None),
+    ]
+
+
+def _gloo_trainable_ple_e2e_worker(rank: int, port: int, result_q: Any) -> None:
+    from megatron.core import parallel_state as mpu
+
+    from relax.backends.sglang.delta_weight_sync.verify import InstalledWeightVerifier
+
+    dist.init_process_group(backend="gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2)
+    try:
+        gloo = dist.new_group(backend="gloo")
+        ple_name = "decoder.layers.1.per_layer_embedding.ple_embedding.ngram_embedding.weight"
+        local_ple = torch.arange(32, dtype=torch.bfloat16).view(4, 8) + 2.0
+        ordinary_w = torch.ones((2, 2), dtype=torch.bfloat16)
+
+        class PLENGramEmbeddingMapping:
+            pass
+
+        class _Chunk(torch.nn.Module):
+            def __init__(self, has_ple: bool) -> None:
+                super().__init__()
+                self.linear = torch.nn.Parameter(ordinary_w.clone())
+                if has_ple:
+                    self.ple = torch.nn.Parameter(local_ple.clone())
+
+        chunk = _Chunk(has_ple=(rank == 1))
+
+        class _FakeConverter:
+            def __init__(self) -> None:
+                self._bridge_task_map = (
+                    {
+                        ple_name: SimpleNamespace(
+                            global_param_name=ple_name, mapping=PLENGramEmbeddingMapping(), param_weight=chunk.ple
+                        )
+                    }
+                    if rank == 1
+                    else {}
+                )
+
+            def init_tasks(self) -> None:
+                return None
+
+            def ple_shard_count(self, name: str) -> int:
+                assert name == ple_name
+                return 2
+
+            def iter_ple_shards(self, name: str, local_rows: torch.Tensor, *, all_pp_stages: bool = False):
+                assert name == ple_name and all_pp_stages is False
+                yield ("model.ple.shard_0.weight", local_rows[:2].clone())
+                yield ("model.ple.shard_1.weight", local_rows[2:].clone())
+
+        class _FakeFilter:
+            active = True
+            patterns = ()
+
+            def should_skip(self, _name: str) -> bool:
+                return False
+
+        seen_native: list[str] = []
+
+        class _FakeIterator:
+            def __init__(self) -> None:
+                self.model, self.args = [chunk], SimpleNamespace()
+                self.param_filter = _FakeFilter()
+                self.host_ple_sources, self._vanilla_key_map = {}, {}
+                self._bridge_converter = _FakeConverter()
+
+            def get_hf_weight_chunks(self, _shards, *, backup_done=None):
+                assert self.param_filter.should_skip(f"module.module.{ple_name}") is True
+                assert self.param_filter.should_skip("module.module.decoder.linear.weight") is False
+                seen_native.append("linear")
+                yield [("model.linear.weight", ordinary_w)]
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(mpu, "get_pipeline_model_parallel_rank", lambda: rank))
+            stack.enter_context(patch.object(mpu, "get_data_parallel_rank", lambda **_kw: 0))
+            stack.enter_context(patch.object(mpu, "get_tensor_model_parallel_rank", lambda: 0))
+
+            src = BridgeShardSource(_FakeIterator(), param_filter=_FakeFilter())
+            src.ensure_trainable_ple_exports(gloo)
+            assert src.ple_exports == [(ple_name, "vp_stages.0.ple" if rank == 1 else None, rank == 1, rank == 1, 1)]
+            current = {"vp_stages.0.ple": chunk.ple} if rank == 1 else {}
+
+            # Seed + cross-PP bounded stream (2 shards x 2 slices = 4 non-empty batches)
+            src.param_filter_override(active=False)
+            assert len(list(src.seed(current))) == 1
+            ple_seed = list(
+                src.stream_trainable_ple(
+                    current, metadata_group=gloo, device=torch.device("cpu"), max_bytes=32, record_schema=True
+                )
+            )
+            src.param_filter_override(active=None)
+            assert len([b for b in ple_seed if b]) == (4 if rank == 0 else 0)
+
+            # Verify phase skips native PLE broadcast and replays bounded slices with verify=True
+            _ = list(src.native_chunks(current))
+            ple_verify = list(
+                src.stream_trainable_ple(
+                    current, metadata_group=gloo, device=torch.device("cpu"), max_bytes=32, verify=True
+                )
+            )
+            if rank == 0:
+
+                class _InstallModel(torch.nn.Module):
+                    def __init__(self) -> None:
+                        super().__init__()
+                        self.register_buffer("s0", torch.zeros((2, 8), dtype=torch.bfloat16))
+                        self.register_buffer("s1", torch.zeros((2, 8), dtype=torch.bfloat16))
+                        self.load_calls = 0
+
+                    def load_weights(self, weights):
+                        self.load_calls += 1
+                        for name, t in weights:
+                            (self.s0 if name == "model.ple.shard_0.weight" else self.s1).copy_(t)
+
+                model, reassembly = _InstallModel(), {}
+                for batch in (b for b in ple_seed if b):
+                    d, r = encode(batch, max_bytes=128)
+                    assert not d.get("verify", False)
+                    apply_flush(model, *next(frame_flushes(d, r)), reassembly=reassembly)
+                assert reassembly == {} and model.load_calls == 2
+                assert torch.equal(model.s0, local_ple[:2]) and torch.equal(model.s1, local_ple[2:])
+
+                verifier = InstalledWeightVerifier(model)
+                for batch in (b for b in ple_verify if b):
+                    d, r = encode(batch, max_bytes=128)
+                    assert d.get("verify") is True
+                    apply_flush(model, *next(frame_flushes(d, r)), reassembly=reassembly)
+                assert reassembly == {} and verifier.finish(model) == 64
+
+            # Nonfinite shard and missing local key raise ValueError uniformly on both ranks
+            bad_current = {"vp_stages.0.ple": torch.full_like(local_ple, float("nan"))} if rank == 1 else {}
+            with pytest.raises(ValueError, match="Nonfinite trainable PLE shard"):
+                list(
+                    src.stream_trainable_ple(
+                        bad_current, metadata_group=gloo, device=torch.device("cpu"), max_bytes=32
+                    )
+                )
+
+            p = torch.zeros((2, 4), dtype=torch.bfloat16)
+            with pytest.raises(ValueError, match="No Actor-local weight"):
+                src._prepare_trainable_ple(
+                    [SimpleNamespace(megatron_name=ple_name, param=p)],
+                    {id(p): "vp_stages.0.ple"} if rank == 0 else {},
+                    {},
+                    lambda _t: (0, 0, 0),
+                    gloo,
+                )
+
+            result_q.put((rank, len(seen_native), sorted(src.schema.keys())))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_trainable_ple_seed_delta_verify_and_cross_pp_stream_gloo():
+    port = _free_port()
+    ctx = mp.get_context("spawn")
+    q = ctx.Queue()
+    mp.spawn(_gloo_trainable_ple_e2e_worker, args=(port, q), nprocs=2, join=True)
+    res = sorted(q.get(timeout=20) for _ in range(2))
+    expected = ["model.linear.weight", "model.ple.shard_0.weight", "model.ple.shard_1.weight"]
+    assert res == [(0, 2, expected), (1, 2, expected)]
+
+
+def test_frozen_cpu_ple_not_classified_as_trainable_ple_export(monkeypatch):
+    from relax.backends.megatron.weight_update.common import is_host_ple_table
+
+    ple_name = "decoder.layers.0.per_layer_embedding.ple_embedding.ngram_embedding.weight"
+    monkeypatch.setenv("QWEN38_PLE_CPU_OFFLOAD", "1")
+    assert is_host_ple_table(ple_name) is True
+
+    ple_buf = torch.zeros((4, 2), dtype=torch.bfloat16)
+
+    class _FakeModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_buffer("ple_buf", ple_buf)
+
+    class PLENGramEmbeddingMapping:
+        num_shards = 2
+
+    m = _FakeModel()
+    mapping = PLENGramEmbeddingMapping()
+    task = SimpleNamespace(global_param_name=ple_name, mapping=mapping, param_weight=ple_buf)
+    conv = SimpleNamespace(
+        init_tasks=lambda: None,
+        _bridge_task_map={ple_name: task},
+        _lookup_task=lambda _n: (ple_name, task),
+    )
+    it = SimpleNamespace(
+        args=SimpleNamespace(),
+        model=[m],
+        _bridge_converter=conv,
+        _vanilla_key_map={f"module.module.{ple_name}": "vp_stages.0.ple_buf"},
+        host_ple_sources={f"module.module.{ple_name}": ple_name},
+    )
+    src = BridgeShardSource(it)
+    dist.init_process_group(backend="gloo", store=dist.HashStore(), rank=0, world_size=1)
+    try:
+        from megatron.core import parallel_state as mpu
+
+        monkeypatch.setattr(mpu, "get_pipeline_model_parallel_rank", lambda: 0)
+        monkeypatch.setattr(mpu, "get_data_parallel_rank", lambda **_kw: 0)
+        monkeypatch.setattr(mpu, "get_tensor_model_parallel_rank", lambda: 0)
+        src.ensure_trainable_ple_exports(dist.group.WORLD)
+        assert ple_name in src.frozen_rows
+        assert src.ple_exports == []
+    finally:
+        dist.destroy_process_group()
+
+
+def _gloo_ple_oom_worker(rank: int, port: int, fail_mode: str, result_q: Any) -> None:
+    from megatron.core import parallel_state as mpu
+
+    dist.init_process_group(backend="gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2)
+    try:
+        gloo = dist.new_group(backend="gloo")
+        ple_name = "decoder.layers.1.per_layer_embedding.ple_embedding.ngram_embedding.weight"
+        local_ple = torch.arange(16, dtype=torch.bfloat16).view(4, 4) + 1.0
+
+        class _DuckPleMapping:
+            num_shards = 1
+            pp_group = None
+
+            def megatron_to_hf(self, weight, _mod):
+                return {"model.ple.shard_0.weight": weight}
+
+        class _Chunk(torch.nn.Module):
+            def __init__(self, has_ple: bool) -> None:
+                super().__init__()
+                if has_ple:
+                    self.ple = torch.nn.Parameter(local_ple.clone())
+
+        chunk = _Chunk(has_ple=(rank == 1))
+
+        class _FakeConverter:
+            def __init__(self) -> None:
+                self._bridge_task_map = (
+                    {
+                        ple_name: SimpleNamespace(
+                            global_param_name=ple_name, mapping=_DuckPleMapping(), param_weight=chunk.ple
+                        )
+                    }
+                    if rank == 1
+                    else {}
+                )
+
+            def init_tasks(self) -> None:
+                return None
+
+            def ple_shard_count(self, _name: str) -> int:
+                return 1
+
+            def iter_ple_shards(self, _name: str, local_rows: torch.Tensor, *, all_pp_stages: bool = False):
+                yield ("model.ple.shard_0.weight", local_rows.clone())
+
+        class _FakeIterator:
+            def __init__(self) -> None:
+                self.model, self.args = [chunk], SimpleNamespace()
+                self.param_filter = SimpleNamespace(active=False, patterns=(), should_skip=lambda _n: False)
+                self.host_ple_sources, self._vanilla_key_map = {}, {}
+                self._bridge_converter = _FakeConverter()
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(mpu, "get_pipeline_model_parallel_rank", lambda: rank))
+            stack.enter_context(patch.object(mpu, "get_data_parallel_rank", lambda **_kw: 0))
+            stack.enter_context(patch.object(mpu, "get_tensor_model_parallel_rank", lambda: 0))
+            src = BridgeShardSource(_FakeIterator())
+            src.ensure_trainable_ple_exports(gloo)
+            current = {"vp_stages.0.ple": chunk.ple} if rank == 1 else {}
+
+            if rank == 0 and fail_mode == "recv_alloc":
+                orig_empty = torch.empty
+
+                def fail_recv_empty(*args, **kwargs):
+                    if args and args[0] == 8 and kwargs.get("dtype") == torch.bfloat16:
+                        raise torch.OutOfMemoryError("injected recv_buf OOM")
+                    return orig_empty(*args, **kwargs)
+
+                stack.enter_context(patch.object(torch, "empty", side_effect=fail_recv_empty))
+            elif rank == 0 and fail_mode == "device_copy":
+                orig_to = torch.Tensor.to
+                calls = [0]
+
+                def fail_device_to(self_t, *args, **kwargs):
+                    if kwargs.get("copy") is True and self_t.dtype == torch.bfloat16 and self_t.numel() == 8:
+                        calls[0] += 1
+                        if calls[0] == 1:
+                            raise torch.OutOfMemoryError("injected device copy OOM")
+                    return orig_to(self_t, *args, **kwargs)
+
+                stack.enter_context(patch.object(torch.Tensor, "to", fail_device_to))
+
+            try:
+                list(src.stream_trainable_ple(current, metadata_group=gloo, device=torch.device("cpu"), max_bytes=32))
+                result_q.put((rank, "ok", ""))
+            except Exception as exc:
+                result_q.put((rank, type(exc).__name__, str(exc)))
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("fail_mode", ["recv_alloc", "device_copy"])
+def test_trainable_ple_stream_oom_aborts_both_ranks_without_hang(fail_mode):
+    port = _free_port()
+    ctx = mp.get_context("spawn")
+    q = ctx.Queue()
+    procs = [ctx.Process(target=_gloo_ple_oom_worker, args=(r, port, fail_mode, q)) for r in range(2)]
+    for p in procs:
+        p.start()
+    try:
+        for p in procs:
+            p.join(timeout=60)
+            assert p.exitcode == 0, f"rank timed out or crashed under {fail_mode}: exitcode={p.exitcode}"
+    finally:
+        for p in procs:
+            if p.is_alive():
+                p.terminate()
+                p.join(timeout=5)
+    res = {r: (ename, msg) for r, ename, msg in (q.get(timeout=5) for _ in range(2))}
+    assert res[0][0] == "OutOfMemoryError"
+    assert res[1][0] == "RuntimeError" and "OutOfMemoryError" in res[1][1]
+
+
+def _gloo_tp2_steady_ple_worker(rank: int, port: int, result_q: Any) -> None:
+    from megatron.core import parallel_state as mpu
+
+    from relax.backends.megatron.weight_update.bridge_converter import BridgeConverter
+
+    dist.init_process_group(backend="gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2)
+    try:
+        gloo = dist.new_group(ranks=[0, 1], backend="gloo")
+        tp_group = dist.new_group(ranks=[0, 1], backend="gloo")
+        ple_name = "decoder.layers.0.per_layer_embedding.ple_embedding.ngram_embedding.weight"
+        # Full table is (6, 4); TP rank 0 holds rows 0..2, TP rank 1 holds rows 3..5.
+        # 3 HF shards of 2 rows each so shard_1 spans BOTH TP ranks (row 2 from rank 0, row 3 from rank 1).
+        full_r1 = torch.arange(24, dtype=torch.bfloat16).view(6, 4) + 1.0
+        full_r2 = full_r1.clone()
+        full_r2[3] += 100.0  # non-representative TP rank 1, crosses middle shard_1
+        full_r2[5] += 200.0  # non-representative TP rank 1, shard_2
+
+        class _Tp2PleMapping:
+            allow_hf_name_mismatch = False
+            is_expert = False
+            num_shards = 3
+            pp_group = None
+            hf_param = {f"s{i}": f"model.ple.shard_{i}.weight" for i in range(3)}
+
+            def megatron_to_hf(self, local_rows: torch.Tensor, _mod: Any) -> dict[str, torch.Tensor]:
+                row_start = rank * 3
+                row_end = row_start + 3
+                out: dict[str, torch.Tensor] = {}
+                for s_idx in range(3):
+                    s_lo, s_hi = s_idx * 2, (s_idx + 1) * 2
+                    buf = torch.zeros((2, 4), dtype=local_rows.dtype)
+                    ov_lo, ov_hi = max(row_start, s_lo), min(row_end, s_hi)
+                    if ov_lo < ov_hi:
+                        buf[ov_lo - s_lo : ov_hi - s_lo].copy_(local_rows[ov_lo - row_start : ov_hi - row_start])
+                    dist.all_reduce(buf, op=dist.ReduceOp.SUM, group=tp_group)
+                    out[f"model.ple.shard_{s_idx}.weight"] = buf
+                return out
+
+        class _Chunk(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.config = SimpleNamespace(share_embeddings_and_output_weights=False)
+                self.linear = torch.nn.Parameter(torch.ones((2, 2), dtype=torch.bfloat16))
+                self.ple = torch.nn.Parameter(full_r1[rank * 3 : (rank + 1) * 3].clone())
+
+        chunk = _Chunk()
+        mapping = _Tp2PleMapping()
+        conv = BridgeConverter(SimpleNamespace(vocab_size=8), [chunk], quantization_config=None)
+        conv._bridge_task_map = {
+            ple_name: SimpleNamespace(
+                global_param_name=ple_name, mapping=mapping, megatron_module=chunk, param_weight=chunk.ple
+            )
+        }
+        conv._hf_alias_checkpoint_keys = frozenset()
+
+        class _FakeBridge:
+            def get_conversion_tasks(self, _m):
+                return [conv._bridge_task_map[ple_name]]
+
+        conv._bridge = _FakeBridge()
+
+        class _FakeIterator:
+            def __init__(self) -> None:
+                self.model, self.args = [chunk], SimpleNamespace(vocab_size=8)
+                self.param_filter = SimpleNamespace(active=False, patterns=(), should_skip=lambda _n: False)
+                self.host_ple_sources, self._vanilla_key_map = {}, {}
+                self._bridge_converter = conv
+                self._hf_weight_fusion_groups = ()
+
+            def get_hf_weight_chunks(self, _shards, *, backup_done=None):
+                yield []
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(mpu, "get_pipeline_model_parallel_world_size", lambda: 1))
+            stack.enter_context(patch.object(mpu, "get_pipeline_model_parallel_rank", lambda: 0))
+            stack.enter_context(patch.object(mpu, "get_tensor_model_parallel_group", lambda: tp_group))
+            stack.enter_context(patch.object(mpu, "get_tensor_model_parallel_rank", lambda: rank))
+            stack.enter_context(patch.object(mpu, "get_data_parallel_rank", lambda **_kw: 0))
+            stack.enter_context(patch.object(mpu, "get_expert_model_parallel_world_size", lambda: 1))
+            stack.enter_context(patch.object(mpu, "get_expert_tensor_parallel_world_size", lambda: 1))
+
+            src = BridgeShardSource(_FakeIterator())
+            src.ensure_trainable_ple_exports(gloo)
+            # Both TP ranks participate (in_tp_group=True); only rank 0 is representative (is_rep=(rank == 0)).
+            assert src.ple_exports == [(ple_name, "vp_stages.0.ple", True, rank == 0, 0)]
+
+            # Round 1: establish baseline schema & prepare export index.
+            cur_r1 = {"vp_stages.0.ple": chunk.ple}
+            list(src.seed(cur_r1))
+            list(
+                src.stream_trainable_ple(
+                    cur_r1, metadata_group=gloo, device=torch.device("cpu"), max_bytes=32, record_schema=True
+                )
+            )
+            src.prepare(gloo)
+            assert src.index == []
+
+            # Round 2: mutate ONLY non-representative TP rank 1 and export through steady-state chunks().
+            if rank == 1:
+                with torch.no_grad():
+                    chunk.ple.copy_(full_r2[3:6])
+            cur_r2 = {"vp_stages.0.ple": chunk.ple}
+            batches = list(
+                src.chunks(
+                    cur_r2,
+                    {},
+                    metadata_group=gloo,
+                    device=torch.device("cpu"),
+                    max_round_bytes=1 << 20,
+                    staging_budget_bytes=32,
+                )
+            )
+            if rank == 0:
+                model, reassembly = _RecordingPLEModel(), {}
+                for batch in (b for b in batches if b):
+                    d, r = encode(batch, max_bytes=128)
+                    apply_flush(model, *next(frame_flushes(d, r)), reassembly=reassembly)
+                assert reassembly == {}
+                got = [(name, t.clone()) for call in model.calls for name, t in call]
+                assert [n for n, _ in got] == [f"model.ple.shard_{i}.weight" for i in range(3)]
+                for i, (_, tensor) in enumerate(got):
+                    assert torch.equal(tensor, full_r2[i * 2 : (i + 1) * 2])
+                result_q.put((rank, True))
+            else:
+                assert all(b == [] for b in batches)
+                result_q.put((rank, True))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_trainable_ple_tp2_non_rep_rank_steady_chunks_gloo():
+    port = _free_port()
+    ctx = mp.get_context("spawn")
+    q = ctx.Queue()
+    procs = [ctx.Process(target=_gloo_tp2_steady_ple_worker, args=(r, port, q)) for r in range(2)]
+    for p in procs:
+        p.start()
+    try:
+        for p in procs:
+            p.join(timeout=60)
+            assert p.exitcode == 0
+    finally:
+        for p in procs:
+            if p.is_alive():
+                p.terminate()
+                p.join(timeout=5)
+    res = sorted(q.get(timeout=5) for _ in range(2))
+    assert res == [(0, True), (1, True)]
