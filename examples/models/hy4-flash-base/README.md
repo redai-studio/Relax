@@ -109,6 +109,8 @@ export GLOBAL_BATCH_SIZE=256 NUM_ROLLOUT=200
 bash scripts/entrypoint/ray-job.sh scripts/training/multimodal/run-hy4-flash-base-32xgpu-openr1mm.sh
 ```
 
+默认允许 SGLang 调度重叠、Radix Cache 和 FlashInfer 自动调优。Decode CUDA Graph 最大批大小为 64，Prefill 图由引擎按模型兼容性选择。确认实际回放时检查 Decode batch 日志中的 `cuda graph: True`。需要统计空回复和答案格式时，可追加 `--rollout-result-dir "$SAVE_DIR/$EXP_NAME/rollout_result"`，该目录会保存每条样本的提示、回答与标签。
+
 每轮抽取 32 个问题，每题生成 8 个回答。GBS 须为 16 的倍数。提示与回答各限 2,048 token，图像预算默认 1,024，可用 `--image-max-token-num` 调整。验收时核对两端图文输入 token、原始奖励、组内奖励方差、梯度和第二轮采样的权重版本。比较首尾窗口的 raw reward 时同时报告空回复率和截断率。
 
 ## 断点与导出

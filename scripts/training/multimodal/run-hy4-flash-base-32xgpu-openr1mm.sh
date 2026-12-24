@@ -58,11 +58,7 @@ SGLANG_ARGS=(
     --sglang-context-length 4096
     --sglang-chunked-prefill-size 4096
     --sglang-max-running-requests 64
-    --sglang-disable-decode-cuda-graph
-    --sglang-disable-prefill-cuda-graph
-    --sglang-disable-overlap-schedule
-    --sglang-disable-radix-cache
-    --sglang-disable-flashinfer-autotune
+    --sglang-cuda-graph-max-bs-decode 64
 )
 
 GRPO_ARGS=(
