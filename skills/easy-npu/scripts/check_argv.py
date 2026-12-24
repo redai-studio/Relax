@@ -739,9 +739,7 @@ def check(
                         f"must be divisible by DP ({dp})"
                     )
                 if gbs is not None and gbs != mini_global_samples:
-                    raise ValueError(
-                        f"global_batch_size ({gbs}) must match rollout mini size ({mini_global_samples})"
-                    )
+                    raise ValueError(f"global_batch_size ({gbs}) must match rollout mini size ({mini_global_samples})")
         ep = size("--expert-model-parallel-size")
         etp = size("--expert-tensor-parallel-size", tp)
         if actor % (etp * ep * pp):
