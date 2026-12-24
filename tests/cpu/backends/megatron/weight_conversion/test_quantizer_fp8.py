@@ -668,7 +668,6 @@ def test_qwen_routed_fp8_matches_native_and_shard_exports(monkeypatch):
         weight_block_size=[128, 128],
         routed_experts_only=True,
         modules_to_not_convert=[
-            "layers.0.mlp.experts_foo",
             "re:.*experts",
             "layers.*.mlp.experts",
             "*",
@@ -728,7 +727,9 @@ def test_qwen_routed_fp8_matches_native_and_shard_exports(monkeypatch):
     [
         "",
         "layers.0.mlp.experts",
+        "layers.0.mlp.experts_foo",
         "model.language_model.layers.0.mlp.experts",
+        "model.language_model.layers.0.mlp.experts_foo",
         "model.layers.0.mlp.experts",
         "model.layers.19.mlp.experts.7.up_proj",
         "mlp.experts",

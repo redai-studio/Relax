@@ -33,7 +33,7 @@ def _ignores_routed_expert(name: str) -> bool:
     path = name.rstrip(".").removeprefix("model.").removesuffix(".weight")
     path = ".".join("0" if part.isdecimal() else part for part in path.split("."))
     for prefix in ("model.layers.0.mlp.experts", "model.language_model.layers.0.mlp.experts"):
-        if f".{path}." in f".{prefix}." or f".{prefix}." in f".model.{path}.":
+        if f".{path}." in f".{prefix}." or prefix in f"model.{path}":
             return True
         for proj in ("gate_proj", "up_proj", "down_proj", "gate_up_proj", "w13", "w2"):
             if f".{path}." in f".{prefix}.0.{proj}." or f".{path}." in f".{prefix}.{proj}.":
