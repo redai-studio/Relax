@@ -1323,11 +1323,7 @@ class StreamingDatasetSamplesProxy:
 
     def __getitem__(self, key):
         if isinstance(key, slice):
-            start = key.start or 0
-            stop = key.stop or len(self.dataset)
-            step = key.step or 1
-
-            indices = list(range(start, stop, step))
+            indices = range(len(self.dataset))[key]
             samples = []
 
             for idx in indices:

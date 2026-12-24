@@ -1107,6 +1107,12 @@ class TestStreamingDataset:
 
         assert len(samples) == 3
         assert all(s is not None for s in samples)
+        assert dataset.samples[:0] == []
+        assert dataset.samples[2:0] == []
+        assert [s.prompt for s in dataset.samples[-3:100]] == [row["text"] for row in data[-3:]]
+        assert [s.prompt for s in dataset.samples[::-2]] == [row["text"] for row in data[::-2]]
+        with pytest.raises(ValueError):
+            dataset.samples[::0]
 
     def test_dataset_multi_file_global_slice(self, mock_tokenizer):
         """Test StreamingDataset with multi-file path and outer slice
