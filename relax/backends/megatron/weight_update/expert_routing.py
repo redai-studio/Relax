@@ -16,7 +16,7 @@ from collections.abc import Callable, Sequence
 import torch
 import torch.distributed as dist
 
-from relax.utils.quant_cast.routed_fp8 import is_routed_blockwise_fp8
+from relax.utils.quant_cast.routed_fp8 import is_routed_blockwise_fp8, validate_routed_blockwise_fp8_ignore_list
 
 
 _EXPERT = re.compile(
@@ -106,6 +106,7 @@ def validate_native_server_layout(
             or config.get("quantization_config") != expected
         ):
             raise ValueError("Expert routing requires matching blockwise FP8 metadata and Triton without MoE A2A")
+        validate_routed_blockwise_fp8_ignore_list(expected)
     elif config.get("quantization") or config.get("quantization_config"):
         raise ValueError("BF16 routing requires an unquantized receiver")
     if set(overrides) - {"language_only", "language_model_only"} or any(

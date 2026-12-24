@@ -48,6 +48,19 @@ def receiver(backend="triton", **overrides):
     )
 
 
+@pytest.mark.parametrize("ignored", ["layers.0.mlp.experts", "mlp.experts", "layers.0", "up_proj.weight"])
+def test_routed_fp8_rejects_ignored_experts_on_receiver(ignored):
+    config = _routed_fp8_config() | {"modules_to_not_convert": ["mlp.gate", "mtp", ignored]}
+    server = receiver(
+        ep_size=2,
+        quantization="fp8",
+        quantization_config=config,
+        json_model_override_args=json.dumps({"quantization_config": config}),
+    )
+    with pytest.raises(ValueError, match="modules_to_not_convert"):
+        sync.validate_native_server_layout(server, 2, 2, 4, config)
+
+
 @pytest.mark.parametrize(
     ("fp8", "failure"),
     [(False, kind) for kind in ("none", "layout", "query", "source", "peer", "fsdp", "retained")]

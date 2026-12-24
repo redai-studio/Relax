@@ -1228,6 +1228,53 @@ def _use_grpo_response_head(args: Namespace) -> bool:
     return True
 
 
+# Selective recompute decisions are cached when Megatron builds each layer.
+_RECOMPUTE_FLAGS = {
+    "checkpoint_core_attention",
+    "mhc_recompute_enabled",
+    "moe_layer_recompute",
+    "shared_experts_recompute",
+    "recompute_input_layernorm",
+    "recompute_pre_mlp_layernorm",
+    "recompute_mlp",
+    "recompute_up_proj",
+    "recompute_gdn",
+    "recompute_norm_out",
+    "recompute_in_proj",
+    "recompute_qkv",
+}
+
+
+@contextmanager
+def _forward_only_mode(model, config, keep_training):
+    # TE checkpoint queues FP8 state that only a backward pass can consume.
+    restore = []
+    try:
+        if keep_training:
+            configs = {id(config): config}
+            for chunk in model:
+                for module in chunk.modules():
+                    if (cfg := getattr(module, "config", None)) is not None:
+                        configs[id(cfg)] = cfg
+                    for flag in _RECOMPUTE_FLAGS.intersection(vars(module)):
+                        if enabled := getattr(module, flag):
+                            restore.append((module, flag, enabled))
+                            setattr(module, flag, False)
+            for cfg in configs.values():
+                if granularity := getattr(cfg, "recompute_granularity", None):
+                    restore.append((cfg, "recompute_granularity", granularity))
+                    cfg.recompute_granularity = None
+        else:
+            for chunk in model:
+                chunk.eval()
+        yield
+    finally:
+        for obj, name, value in restore:
+            setattr(obj, name, value)
+        for chunk in model:
+            chunk.train()
+
+
 @torch.no_grad()
 def forward_only(
     f: Callable[..., dict[str, list[torch.Tensor]]],
@@ -1439,36 +1486,29 @@ def forward_only(
         and config.fp8_recipe == "blockwise"
         and not (config.hidden_dropout or config.attention_dropout or args.lora_dropout)
     )
-    if not keep_training:
-        for model_module in model:
-            model_module.eval()
+    with _forward_only_mode(model, config, keep_training):
+        if args.custom_megatron_before_log_prob_hook_path:
+            from relax.utils.misc import load_function
 
-    if args.custom_megatron_before_log_prob_hook_path:
-        from relax.utils.misc import load_function
+            custom_before_log_prob_hook = load_function(args.custom_megatron_before_log_prob_hook_path)
+            custom_before_log_prob_hook(args, model, store_prefix)
 
-        custom_before_log_prob_hook = load_function(args.custom_megatron_before_log_prob_hook_path)
-        custom_before_log_prob_hook(args, model, store_prefix)
-
-    forward_backward_func = get_forward_backward_func()
-    config.timers = straggler_timers("forward_only", model, num_microbatches)
-    forward_data_store = []
-    num_steps_per_rollout = len(num_microbatches)
-    for step_id in range(num_steps_per_rollout):
-        forward_data_store += forward_backward_func(
-            forward_step_func=forward_step,
-            data_iterator=data_iterator,
-            model=model,
-            num_microbatches=num_microbatches[step_id],
-            seq_length=args.seq_length,
-            micro_batch_size=args.micro_batch_size,
-            forward_only=True,
-        )
-        if getattr(args, "empty_unused_memory_level", 0) >= 1:
-            device_module.empty_cache()
-
-    # Move model back to the train mode.
-    for model_module in model:
-        model_module.train()
+        forward_backward_func = get_forward_backward_func()
+        config.timers = straggler_timers("forward_only", model, num_microbatches)
+        forward_data_store = []
+        num_steps_per_rollout = len(num_microbatches)
+        for step_id in range(num_steps_per_rollout):
+            forward_data_store += forward_backward_func(
+                forward_step_func=forward_step,
+                data_iterator=data_iterator,
+                model=model,
+                num_microbatches=num_microbatches[step_id],
+                seq_length=args.seq_length,
+                micro_batch_size=args.micro_batch_size,
+                forward_only=True,
+            )
+            if getattr(args, "empty_unused_memory_level", 0) >= 1:
+                device_module.empty_cache()
 
     rollout_data = {}
     # Store the results on the last stage

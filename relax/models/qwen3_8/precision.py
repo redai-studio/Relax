@@ -17,7 +17,12 @@ import torch
 
 from relax.utils.logging_utils import get_logger
 from relax.utils.quant_cast import get_hf_quantization_config, resolve_push_quantization_config
-from relax.utils.quant_cast.routed_fp8 import is_decoder_layer, is_routed_blockwise_fp8, is_routed_expert_projection
+from relax.utils.quant_cast.routed_fp8 import (
+    is_decoder_layer,
+    is_routed_blockwise_fp8,
+    is_routed_expert_projection,
+    validate_routed_blockwise_fp8_ignore_list,
+)
 
 
 logger = get_logger(__name__)
@@ -160,8 +165,10 @@ def configure_fp8(model: torch.nn.Module, args: Namespace) -> dict[str, str]:
     from megatron.core.quantization.quant_config import MatchContext, QuantizationConfig
     from transformer_engine import pytorch as te
 
-    routed_only = recipe == "blockwise" and is_routed_blockwise_fp8(resolve_push_quantization_config(args) or {})
+    quantization = resolve_push_quantization_config(args) if recipe == "blockwise" else None
+    routed_only = is_routed_blockwise_fp8(quantization or {})
     if routed_only:
+        validate_routed_blockwise_fp8_ignore_list(quantization)
         _validate_blockwise_recipe(model.config)
 
     plan: dict[str, str] = {}

@@ -62,6 +62,8 @@ def test_qwen4_preload_reads_host_table_once_before_online_updates(tmp_path, loa
         post_load_weights(receiver)
         if preloaded:
             assert table.weight_scale.item() == 2
+    if load_format == "dummy":
+        receiver.begin_weight_update()
     if preloaded:
         with pytest.raises(ValueError, match="Unexpected frozen PLE"):
             receiver.load_weights([(key, rows)])
@@ -92,14 +94,15 @@ def test_refit_probe_restricts_fp8_only_for_routed_experts(monkeypatch):
         model.EntryClass(SimpleNamespace(quantization_config={"quant_method": "fp8", "routed_experts_only": True}))
 
 
-@pytest.mark.parametrize("corruption", ["weight", "scale", "invalid_scale", None])
-def test_refit_compares_live_expert_and_scales_on_direct_forward(monkeypatch, corruption):
+@pytest.mark.parametrize("corruption", ["weight", "scale", "invalid_scale", "missing_scale", None])
+def test_refit_checks_each_update_without_forward(monkeypatch, corruption):
     pytest.importorskip("sglang.srt.models.qwen4_exp", exc_type=ImportError)
+    from sglang.srt.model_executor.model_runner_components.weight_updater import WeightUpdater
+
     from relax.models.qwen4.verify_refit import model
 
     monkeypatch.setattr(model, "get_model", lambda: SimpleNamespace(quantization="fp8"))
     monkeypatch.setattr(model.BaseQwen4, "load_weights", lambda _, weights: list(weights))
-    monkeypatch.setattr(model.BaseQwen4, "forward", lambda _: None)
     expert = SimpleNamespace(moe_ep_rank=1, num_local_experts=2)
     layer = SimpleNamespace(mlp=SimpleNamespace(experts=expert))
     probe = empty_module(model.EntryClass)
@@ -112,22 +115,31 @@ def test_refit_compares_live_expert_and_scales_on_direct_forward(monkeypatch, co
         for projection, matrix in zip(("gate", "up", "down"), matrices, strict=True):
             weights.append((f"model.language_model.layers.0.mlp.experts.2.{projection}_proj.{kind}", matrix))
 
+    updater = SimpleNamespace(get_model=lambda: probe, device="cpu")
+    assert probe.load_weights(iter(weights)) == weights
+    WeightUpdater.begin_weight_update(updater)
     probe.load_weights(weights[:3])
     probe.load_weights(weights[3:])
-    probe.forward()
-    probe.forward()
+    WeightUpdater.end_weight_update(updater, run_post_load=False)
+
+    WeightUpdater.begin_weight_update(updater)
     if corruption == "invalid_scale":
         expert.w2_weight_scale_inv.zero_()
-    probe.load_weights(weights)
+    probe.load_weights(weights[:-1] if corruption == "missing_scale" else weights)
     if corruption == "weight":
         expert.w13_weight.zero_()
     elif corruption == "scale":
         expert.w2_weight_scale_inv.fill_(0.5)
     if corruption is not None:
-        with pytest.raises(ValueError, match="refit mismatch at step 1"):
-            probe.forward()
+        reason = "down_proj.weight_scale_inv" if corruption == "missing_scale" else "refit mismatch at step 1"
+        with pytest.raises(ValueError, match=reason):
+            WeightUpdater.end_weight_update(updater, run_post_load=False)
+        # WeightUpdater reopens the failed round with no samples.
+        with pytest.raises(ValueError, match="gate_proj.weight"):
+            WeightUpdater.end_weight_update(updater, run_post_load=False)
     else:
-        probe.forward()
+        WeightUpdater.end_weight_update(updater, run_post_load=False)
+        WeightUpdater.begin_weight_update(updater)
         probe.load_weights(weights)
         expert.w13_weight.zero_()
-        probe.forward()
+        WeightUpdater.end_weight_update(updater, run_post_load=False)

@@ -146,14 +146,23 @@ def test_iterator_skips_first_ple_sync_only_for_preloaded_qwen4(
 
 
 @pytest.mark.parametrize(
-    ("source", "receiver", "expected"),
-    [(ModelSource("s3://bucket/qwen4"), None, False), (None, "other", False), (None, ".", True)],
+    ("source", "receiver", "load", "ref_load", "expected"),
+    [
+        (ModelSource("s3://bucket/qwen4"), None, None, None, False),
+        (None, "other", None, None, False),
+        (None, ".", None, None, True),
+        (None, None, "other", None, False),
+        (None, None, None, "ref", False),
+        (None, None, ".", "ref", True),
+    ],
 )
-def test_qwen4_ple_preload_requires_same_local_checkpoint(tmp_path, source, receiver, expected):
+def test_qwen4_ple_preload_requires_same_local_checkpoint(tmp_path, source, receiver, load, ref_load, expected):
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}))
     args = Namespace(
         hf_checkpoint=str(tmp_path),
         model_source=source,
+        load=f"{tmp_path}/{load}" if load else None,
+        ref_load=f"{tmp_path}/{ref_load}" if ref_load else None,
         sglang_hf_checkpoint=f"{tmp_path}/{receiver}" if receiver else None,
         sglang_qwen4_preload_ple=True,
         qwen_ple_skip_frozen_sync=True,
@@ -161,6 +170,18 @@ def test_qwen4_ple_preload_requires_same_local_checkpoint(tmp_path, source, rece
         rollout_external=False,
     )
     assert should_preload_qwen4_ple(args) is expected
+
+
+@pytest.mark.parametrize("hf_checkpoint", [None, ""])
+def test_qwen4_ple_preload_requires_hf_checkpoint(hf_checkpoint):
+    args = Namespace(
+        hf_checkpoint=hf_checkpoint,
+        sglang_qwen4_preload_ple=True,
+        qwen_ple_skip_frozen_sync=True,
+        sglang_load_format="dummy",
+        rollout_external=False,
+    )
+    assert not should_preload_qwen4_ple(args)
 
 
 def test_preloaded_ple_skips_first_rollout_and_replacement_but_not_raw_consumers(monkeypatch):

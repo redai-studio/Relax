@@ -10,6 +10,7 @@ from relax.utils.quant_cast.routed_fp8 import (
     ROUTED_EXPERT_TENSOR,
     is_routed_blockwise_fp8,
     is_routed_expert_projection,
+    validate_routed_blockwise_fp8_ignore_list,
 )
 
 
@@ -146,8 +147,10 @@ def resolve_fp8_block_quant_policy(
     blockwise FP8 direct sync is supported on this runtime, else ``None``."""
     if not quantization_config or quantization_config.get("quant_method") != "fp8":
         return None
-    if quantization_config.get("routed_experts_only") and not is_routed_blockwise_fp8(quantization_config):
-        return None
+    if quantization_config.get("routed_experts_only"):
+        validate_routed_blockwise_fp8_ignore_list(quantization_config)
+        if not is_routed_blockwise_fp8(quantization_config):
+            return None
     if quantization_config.get("fmt", "e4m3") != "e4m3":
         return None
     if quantization_config.get("activation_scheme") != "dynamic":
@@ -240,6 +243,7 @@ def should_fp8_quantize_param(
         match = ROUTED_EXPERT_TENSOR.fullmatch(hf_name)
         if match is None or match[4] != "weight" or ndim != 2 or dtype not in (torch.bfloat16, torch.float32):
             raise ValueError(f"Expected an unquantized routed expert matrix, got {hf_name} {ndim=} {dtype=}")
+        validate_routed_blockwise_fp8_ignore_list(quantization_config, hf_name)
         return True
     if not hf_name.endswith(".weight") or hf_name.endswith("_scale"):
         return False

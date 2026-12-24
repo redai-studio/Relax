@@ -817,6 +817,17 @@ def test_qwen_routed_blockwise_stage_without_decoder(precision, blockwise, names
     assert precision.configure_fp8(model, args) == dict.fromkeys(names, "bf16")
 
 
+@pytest.mark.parametrize("ignored", ["layers.0.mlp.experts", "mlp.experts", "layers.0", "up_proj.weight"])
+def test_qwen_routed_blockwise_rejects_ignored_experts(precision, blockwise, ignored):
+    _, _, args = blockwise
+    override = json.loads(args.sglang_json_model_override_args)
+    override["quantization_config"]["modules_to_not_convert"] = ["mlp.gate", "mtp", ignored]
+    args.sglang_json_model_override_args = json.dumps(override)
+    model = SimpleNamespace(config=object(), named_modules=lambda: ())
+    with pytest.raises(ValueError, match="modules_to_not_convert"):
+        precision.configure_fp8(model, args)
+
+
 def test_qwen_routed_blockwise_requires_fp32_scales(precision, blockwise):
     from transformer_engine.common.recipe import QParams
 

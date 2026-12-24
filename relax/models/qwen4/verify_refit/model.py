@@ -3,7 +3,6 @@
 """Check a local expert in every layer after the first two refits."""
 
 from collections.abc import Iterable, Iterator
-from functools import wraps
 from typing import Any
 
 import torch
@@ -29,11 +28,12 @@ class Qwen4ExpForConditionalGeneration(BaseQwen4):
                 if parameter.dtype == torch.float8_e4m3fn and ".mlp.experts." not in name:
                     raise ValueError(f"Unexpected FP8 parameter outside routed experts: {name}")
 
+    def begin_weight_update(self) -> None:
+        self._samples = {} if self._refit < 2 else None
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> Any:
-        if self._refit >= 2:
-            return super().load_weights(weights)
         if self._samples is None:
-            self._samples = {}
+            return super().load_weights(weights)
 
         def capture() -> Iterator[tuple[str, torch.Tensor]]:
             for name, tensor in weights:
@@ -48,13 +48,14 @@ class Qwen4ExpForConditionalGeneration(BaseQwen4):
 
         return super().load_weights(capture())
 
-    # SGLang eager runners call model.forward directly, bypassing nn.Module hooks.
-    @wraps(BaseQwen4.forward)
-    def forward(self, *args: Any, **kwargs: Any) -> Any:
-        if self._samples is not None:
+    def end_weight_update(self) -> None:
+        if self._samples is None:
+            return
+        try:
             self._verify_refit()
+            self._refit += 1
+        finally:
             self._samples = None
-        return super().forward(*args, **kwargs)
 
     @torch.no_grad()
     def _verify_refit(self) -> None:
@@ -70,7 +71,9 @@ class Qwen4ExpForConditionalGeneration(BaseQwen4):
                 gate, up = w13[0].chunk(2, dim=0)
                 down = w2[0]
                 for proj, actual in (("gate", gate), ("up", up), ("down", down)):
-                    expected = self._samples[i, proj, kind]
+                    expected = self._samples.get((i, proj, kind))
+                    if expected is None:
+                        raise ValueError(f"Missing Qwen4 refit tensor for layer {i}: {proj}_proj.{kind}")
                     if expected.dtype != target or actual.dtype != target or actual.shape != expected.shape:
                         raise ValueError(f"Invalid Qwen4 refit layout for layer {i} {proj} {kind}")
                     checks.append((actual.view(torch.uint8) == expected.view(torch.uint8)).all())
@@ -79,7 +82,6 @@ class Qwen4ExpForConditionalGeneration(BaseQwen4):
         if not torch.stack(checks).all():
             raise ValueError(f"Qwen4 refit mismatch at step {self._refit}")
         logger.info("Qwen4 refit verified step=%d tensors=%d dtype=%s", self._refit, len(self._samples), dtype)
-        self._refit += 1
 
 
 EntryClass = Qwen4ExpForConditionalGeneration

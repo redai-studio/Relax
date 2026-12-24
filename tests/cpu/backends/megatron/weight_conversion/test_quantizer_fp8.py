@@ -667,7 +667,28 @@ def test_qwen_routed_fp8_matches_native_and_shard_exports(monkeypatch):
         activation_scheme="dynamic",
         weight_block_size=[128, 128],
         routed_experts_only=True,
-        modules_to_not_convert=["mlp.shared_expert", "mtp"],
+        modules_to_not_convert=[
+            "layers.0.mlp.experts_foo",
+            "re:.*experts",
+            "layers.*.mlp.experts",
+            "*",
+            "visual",
+            "vision_model",
+            "lm_head",
+            "embed_tokens",
+            "self_attn",
+            "linear_attn",
+            "indexer",
+            "ple",
+            "mlp.gate",
+            "mlp.shared_expert",
+            "mlp.shared_expert_gate",
+            "attn_hyper_connection",
+            "mlp_hyper_connection",
+            "hyper_connection_mixer",
+            "mtp",
+            "mtp.layers.0.mlp.experts",
+        ],
     )
     weight = torch.ones(128, 128, dtype=torch.bfloat16)
     scale = torch.full((1, 1), 0.375)
@@ -702,6 +723,69 @@ def test_qwen_routed_fp8_matches_native_and_shard_exports(monkeypatch):
         assert dict(qf.quantize_params_fp8(None, source, [(target, weight)], config))[target] is weight
 
 
+@pytest.mark.parametrize(
+    "ignored",
+    [
+        "",
+        "layers.0.mlp.experts",
+        "model.language_model.layers.0.mlp.experts",
+        "model.layers.0.mlp.experts",
+        "model.layers.19.mlp.experts.7.up_proj",
+        "mlp.experts",
+        "experts",
+        "layers.0.mlp",
+        "layers.0",
+        "mlp",
+        "model",
+        "language_model",
+        "gate_proj",
+        "up_proj",
+        "up_proj.weight",
+        "down_proj",
+        "gate_up_proj",
+        "w13",
+        "w2",
+    ],
+)
+def test_routed_fp8_rejects_ignored_experts(ignored):
+    config = dict(
+        quant_method="fp8",
+        activation_scheme="dynamic",
+        weight_block_size=[128, 128],
+        routed_experts_only=True,
+        modules_to_not_convert=["mlp.gate", "mtp", ignored],
+    )
+    with pytest.raises(ValueError, match="modules_to_not_convert"):
+        qf.resolve_fp8_block_quant_policy(None, config)
+    with pytest.raises(ValueError, match="modules_to_not_convert"):
+        qf.should_fp8_quantize_param(
+            "decoder.layers.0.mlp.experts.linear_fc1.weight7",
+            "model.language_model.layers.0.mlp.experts.7.gate_proj.weight",
+            config,
+        )
+
+
+@pytest.mark.parametrize(
+    ("ignored_layers", "modules", "conflict"),
+    [
+        (None, ["mlp.experts"], "modules_to_not_convert"),
+        (["mtp"], ["mlp.experts"], "modules_to_not_convert"),
+        (["mlp.experts"], ["mtp"], "ignored_layers"),
+    ],
+)
+def test_routed_fp8_checks_both_ignore_lists(ignored_layers, modules, conflict):
+    config = dict(
+        quant_method="fp8",
+        activation_scheme="dynamic",
+        weight_block_size=[128, 128],
+        routed_experts_only=True,
+        ignored_layers=ignored_layers,
+        modules_to_not_convert=modules,
+    )
+    with pytest.raises(ValueError, match=conflict):
+        qf.resolve_fp8_block_quant_policy(None, config)
+
+
 def test_qwen_routed_fp8_rejects_requantization_and_packed_scales(monkeypatch):
     config = dict(
         quant_method="fp8", activation_scheme="dynamic", weight_block_size=[128, 128], routed_experts_only=True
@@ -709,6 +793,8 @@ def test_qwen_routed_fp8_rejects_requantization_and_packed_scales(monkeypatch):
     source = "module.module.decoder.layers.0.mlp.experts.linear_fc1.to_wrap.weight0"
     target = "model.layers.0.mlp.experts.0.up_proj.weight"
     weight = torch.ones(128, 128, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="modules_to_not_convert"):
+        qf.should_fp8_quantize_param(source, target, config | {"modules_to_not_convert": ["up_proj.weight"]})
     with pytest.raises(ValueError, match="unquantized"):
         qf.quantize_params_fp8(None, source, [(target, weight.to(torch.float8_e4m3fn))], config)
     for override in ({"scale_fmt": "ue8m0"}, {"weight_block_size": [64, 128]}):
