@@ -53,7 +53,9 @@ Use `GET /genrm/scale_out` or `GET /genrm/scale_in` to list requests with option
 
 To remove specific extra replicas, pass the `url` values from `/genrm/engines` as `engine_urls`. A positive `num_replicas` takes precedence. Use `dry_run: true` to see `selected_engines` before scaling in. `force: true` stops admitting new work on the selected replicas and interrupts in-flight scoring before shutdown. Then GenRM releases their GPUs after confirming engine exit. Interrupted ordinary requests receive HTTP 503 and `Retry-After`. Partial scoring can resume from the last received checkpoint. Ordinary requests can also retry after a phase transition or when all replicas are unavailable.
 
-GenRM shares Rollout's `--scale-out-partial-success-policy`. The default `rollback_all` cleans up the entire candidate batch if an engine fails to start. With `keep_partial`, healthy new replicas can accept requests. If only part of the batch succeeds, the operation reports `PARTIAL`, the actual replica count, and the failure details.
+GenRM starts up to two extra replicas of the same model in parallel. Candidates share a placement deadline measured from request acceptance. Each candidate gets up to another `timeout_secs` seconds for startup and health checks once it has GPUs. The HTTP wait for `wait: true` still expires after `timeout_secs` seconds. If you receive HTTP 504, poll the request ID in the response.
+
+GenRM shares Rollout's `--scale-out-partial-success-policy`. The default `rollback_all` admits the entire batch together and releases all candidates if startup fails. With `keep_partial`, each healthy replica can accept requests as soon as it is ready, and failed candidates can release their GPUs while other replicas are still starting. Partial success returns `PARTIAL`, the current replica count, and failure details. Each new request goes to an available replica with the fewest in-flight requests. Ties rotate in rank order.
 
 Set independent GenRM policies in the YAML passed to `--autoscaler-config`. The top-level `enabled` setting controls the Rollout policy in this example.
 
