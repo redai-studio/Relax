@@ -208,8 +208,7 @@ def load_image_from_path(image: str, **kwargs: Any) -> Image.Image:
             raise last_exc
     else:
         is_bundle = image.startswith("wdm-bundle://")
-        if image.startswith("file://"):
-            image = image[7:]
+        image = image.removeprefix("file://")
         # Open directly so a failing filesystem stat cannot hide its errno.
         for attempt in range(_LOCAL_IMAGE_READ_ATTEMPTS):
             image_obj = None
