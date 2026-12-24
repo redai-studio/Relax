@@ -5,7 +5,8 @@ import os
 import threading
 import time
 from argparse import Namespace
-from typing import Any, Callable, Optional
+from collections.abc import Callable
+from typing import Any, Optional
 
 import ray
 import requests
