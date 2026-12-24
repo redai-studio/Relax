@@ -225,6 +225,7 @@ class DeviceDirectBackend(CommBackend):
         # proxy actors are reused across weight updates instead of being torn down
         # and rebuilt every step. None forces a (re)build on the next update.
         self._rollout_topology_signature: Optional[frozenset] = None
+        self._native_group_topology_signature: Optional[frozenset] = None
         device_module.set_device(self.device)
 
         # Bridge-based HF weight converter (lazy-initialized on first use)
@@ -490,7 +491,16 @@ class DeviceDirectBackend(CommBackend):
             raise NotImplementedError("Rollout transport recovery does not support LoRA adapter mode")
         delta = getattr(self, "delta_exporter", None)
         if delta is not None:
-            delta.disconnect(retire_receivers=False, raise_on_close_error=True)
+            is_decided_full = delta.auto_select.is_decided_full
+            delta.disconnect(
+                retire_receivers=False,
+                raise_on_close_error=True,
+                permanent_fallback=is_decided_full,
+            )
+            if is_decided_full:
+                self.delta_exporter = None
+            else:
+                delta.on_topology_changed()
         if self._model_update_groups is not None:
             dist.destroy_process_group(self._model_update_groups)
             self._model_update_groups = None
@@ -790,11 +800,12 @@ class DeviceDirectBackend(CommBackend):
                 state["pp_rank"] = self._megatron.mpu.get_pipeline_model_parallel_rank()
                 self._group_name = f"slime-pp_{state['pp_rank']}"
                 self.rollout_topology = dict(topology_data.get("nodes", {}).get("rollout", {}))
+                current_sig = self._rollout_topology_signature_of(self.rollout_topology)
                 state["sig_ok"] = bool(
-                    self._rollout_topology_signature is not None
-                    and self._rollout_topology_signature_of(self.rollout_topology) == self._rollout_topology_signature
+                    self._rollout_topology_signature is not None and current_sig == self._rollout_topology_signature
                 )
-                state["has_native_group"] = self._model_update_groups is not None
+                native_sig = getattr(self, "_native_group_topology_signature", self._rollout_topology_signature)
+                state["has_native_group"] = bool(self._model_update_groups is not None and native_sig == current_sig)
                 state["has_engines"] = bool(self.rollout_engines)
         except Exception as error:
             state["error"] = f"{type(error).__name__}: {error}"
@@ -811,12 +822,15 @@ class DeviceDirectBackend(CommBackend):
         # Only one source probes shared servers. Every training rank waits for
         # this decision, so no other PP can block health checks with NCCL init.
         health_source = sources[0]["rank"]
-        has_delta = getattr(self, "delta_exporter", None) is not None
+        delta_cur = getattr(self, "delta_exporter", None)
+        skip_native_cur = delta_cur is not None and not getattr(
+            getattr(delta_cur, "auto_select", None), "needs_native_rollout_group", False
+        )
 
         def _source_reusable(item: dict[str, Any]) -> bool:
             if not item["sig_ok"]:
                 return False
-            if has_delta:
+            if skip_native_cur:
                 return item["rank"] != health_source or item["has_engines"]
             return item["has_native_group"] and item["has_engines"]
 
@@ -856,6 +870,8 @@ class DeviceDirectBackend(CommBackend):
         self.param_filter.reset()
         self._shard_p2p_active_topology_signature = self._rollout_topology_signature_of(decision[0]["topology"])
         self._shard_p2p_bound_signature = None
+        if delta_cur is not None and hasattr(delta_cur, "on_topology_changed"):
+            delta_cur.on_topology_changed()
         self._rebuild_sources_rollout_groups(
             group,
             sources,
@@ -891,22 +907,45 @@ class DeviceDirectBackend(CommBackend):
                 try:
                     if topology is not None:
                         self.rollout_topology = dict(topology)
-                    has_delta = getattr(self, "delta_exporter", None) is not None
+                    delta = getattr(self, "delta_exporter", None)
+                    skip_native = delta is not None and not getattr(
+                        getattr(delta, "auto_select", None), "needs_native_rollout_group", False
+                    )
+                    expected_ranks = {int(r) for r in self.rollout_topology}
                     if topology is not None:
-                        reuse_engines = training_rank == health_source and set(self.rollout_engines) == {
-                            int(r) for r in self.rollout_topology
-                        }
+                        reuse_engines = training_rank == health_source and set(self.rollout_engines) == expected_ranks
                         if not reuse_engines:
                             self._cleanup_rollout_engines()
-                            if not has_delta or training_rank == health_source:
+                            if not skip_native or training_rank == health_source:
                                 self._create_rollout_engines(self.rollout_topology)
-                    elif not self.rollout_engines and self.rollout_topology:
-                        self._create_rollout_engines(self.rollout_topology)
-                    self._rollout_topology_signature = None
-                    if has_delta:
-                        self._rollout_topology_signature = self._rollout_topology_signature_of(self.rollout_topology)
+                        self._rollout_topology_signature = None
+                        if skip_native:
+                            new_sig = self._rollout_topology_signature_of(self.rollout_topology)
+                            self._rollout_topology_signature = new_sig
+                            if getattr(self, "_native_group_topology_signature", None) != new_sig:
+                                self._native_group_topology_signature = None
+                        else:
+                            self._rebuild_rollout_process_group()
                     else:
-                        self._rebuild_rollout_process_group()
+                        current_sig = (
+                            self._rollout_topology_signature_of(self.rollout_topology)
+                            if self.rollout_topology
+                            else None
+                        )
+                        native_sig = getattr(self, "_native_group_topology_signature", None)
+                        if not (
+                            self._model_update_groups is not None
+                            and current_sig is not None
+                            and native_sig == current_sig
+                            and set(self.rollout_engines) == expected_ranks
+                        ):
+                            if set(self.rollout_engines) != expected_ranks:
+                                self._cleanup_rollout_engines()
+                                if self.rollout_topology:
+                                    self._create_rollout_engines(self.rollout_topology)
+                            self._rollout_topology_signature = None
+                            self._native_group_topology_signature = None
+                            self._rebuild_rollout_process_group()
                 except Exception as error:
                     outcome[0] = f"{type(error).__name__}: {error}"
             dist.broadcast_object_list(outcome, src=source["rank"], group=group)
@@ -1071,6 +1110,7 @@ class DeviceDirectBackend(CommBackend):
 
     def _rebuild_rollout_process_group(self) -> None:
         """Rebuild one PP source's transport after shared health agreement."""
+        self._native_group_topology_signature = None
         master_address = ray._private.services.get_node_ip_address()
         if self._model_update_groups is not None:
             try:
@@ -1151,6 +1191,7 @@ class DeviceDirectBackend(CommBackend):
             ) from last_error
 
         self._rollout_topology_signature = self._rollout_topology_signature_of(self.rollout_topology)
+        self._native_group_topology_signature = self._rollout_topology_signature
 
     def init_process_groups_for_actor_fwd_ref(self, topology_data) -> None:
         """Initialize process groups used for actor -> actor_fwd weight sync.
@@ -1402,9 +1443,24 @@ class DeviceDirectBackend(CommBackend):
                 )
 
         delta_synced = False
+        delta_captured_native = False
+        delta_native_probe = False
+        delta_endpoints: list[Any] = []
         delta = getattr(self, "delta_exporter", None)
+
+        def _delta_weights_getter() -> Mapping[str, torch.Tensor]:
+            if self._weights_getter is not None:
+                return self._weights_getter()
+            return dict(
+                self._megatron.named_params_and_buffers(
+                    self.args, self.model, convert_to_global_name=False, include_persistent_buffers=True
+                )
+            )
+
         if not actor_fwd_only and not managed and delta is not None:
             from relax.distributed.delta_weight_sync.driver import NativeFullFallback
+
+            delta_native_probe = delta.auto_select.should_record_native_catalog()
 
             gloo_group = get_gloo_group()
             delta_endpoints: list[Any] = []
@@ -1418,29 +1474,40 @@ class DeviceDirectBackend(CommBackend):
             if ep_error[0] is not None:
                 raise RuntimeError(f"Delta endpoint setup failed: {ep_error[0]}")
 
-            def _delta_weights_getter() -> Mapping[str, torch.Tensor]:
-                if self._weights_getter is not None:
-                    return self._weights_getter()
-                return dict(
-                    self._megatron.named_params_and_buffers(
-                        self.args, self.model, convert_to_global_name=False, include_persistent_buffers=True
-                    )
-                )
+            def _retire_and_fallback_delta(stage: str, exc: NativeFullFallback, group) -> None:
+                nonlocal delta
+                assert delta is not None
+                if dist.get_rank(group=group) == 0:
+                    logger.warning("%s falling back permanently to native FULL: %s", stage, exc)
+                delta.retire_in_pause_window(delta_endpoints, group=group)
+                delta.mark_permanent_fallback()
+                if not delta.auto_select.pending_retire:
+                    self.delta_exporter = None
+                delta = None
 
-            try:
-                delta.synchronize(
-                    _delta_weights_getter,
-                    endpoints=delta_endpoints,
-                    version=str(self.weight_version),
-                    group=gloo_group,
-                )
-                delta_synced = True
-            except NativeFullFallback as exc:
-                if dist.get_rank(group=gloo_group) == 0:
-                    logger.warning("Delta weight sync falling back permanently to native FULL: %s", exc)
-                delta.disconnect(group=gloo_group, active_endpoints=delta_endpoints)
-                self.delta_exporter = None
-                self._rebuild_native_rollout_groups_for_fallback()
+            if delta.auto_select.pending_retire:
+                delta.retire_in_pause_window(delta_endpoints, group=gloo_group)
+                if not delta.auto_select.pending_retire:
+                    self.delta_exporter = None
+                delta = None
+            elif not delta.auto_select.should_run_native_full():
+                try:
+                    delta.synchronize(
+                        _delta_weights_getter,
+                        endpoints=delta_endpoints,
+                        version=str(self.weight_version),
+                        group=gloo_group,
+                    )
+                    delta_synced = True
+                except NativeFullFallback as exc:
+                    _retire_and_fallback_delta("Delta weight sync", exc, gloo_group)
+                    self._rebuild_native_rollout_groups_for_fallback()
+            elif delta_native_probe:
+                try:
+                    delta.enable_native_observation(delta_endpoints, group=gloo_group)
+                except NativeFullFallback as exc:
+                    _retire_and_fallback_delta("Delta native observation", exc, gloo_group)
+                    delta_native_probe = False
 
         use_shard_p2p_step = (
             getattr(self, "_use_shard_p2p", False)
@@ -1520,6 +1587,18 @@ class DeviceDirectBackend(CommBackend):
                     "/post_process_weights",
                     {"restore_weights_before_load": False, "post_process_quantization": True},
                 )
+            if not delta_synced and delta is not None and delta.auto_select.should_capture_baseline():
+                from relax.distributed.delta_weight_sync.driver import NativeFullFallback
+
+                try:
+                    delta.capture_native_baseline(
+                        _delta_weights_getter,
+                        version=str(self.weight_version),
+                        group=get_gloo_group(),
+                    )
+                    delta_captured_native = True
+                except NativeFullFallback as exc:
+                    _retire_and_fallback_delta("Delta baseline capture", exc, get_gloo_group())
             # Adapter mode stamps the served ordinal inside _broadcast_adapter
             # (one confirmed stamp per publish, and none on a delta-skip), and
             # delta sync stamps the version inside its own apply path.
@@ -1539,10 +1618,12 @@ class DeviceDirectBackend(CommBackend):
                 )
             self._rollout_control_request(
                 "/continue_generation",
-                {"wait_for_completion": True} if delta_synced else None,
+                {"wait_for_completion": True}
+                if (delta_synced or delta_captured_native or delta_native_probe)
+                else None,
             )
             delta_after = getattr(self, "delta_exporter", None)
-            if delta_synced and delta_after is not None:
+            if (delta_synced or delta_captured_native) and delta_after is not None:
                 delta_after.finish_delivery()
             # NOTE: _rollout_control_request already completes a full Gloo broadcast across
             # all ranks; rollout proxy actors are intentionally kept alive across weight
@@ -2322,10 +2403,12 @@ class DeviceDirectBackend(CommBackend):
         updates complete.
         """
 
-        while not ray.get(self.lock.acquire.remote()):
-            time.sleep(0.1)
+        lock_acquired = False
         completed = False
         try:
+            while not ray.get(self.lock.acquire.remote()):
+                time.sleep(0.1)
+            lock_acquired = True
             # Prepare payload for weight update
             weight_payload = {
                 "names": [name for name, _ in converted_named_tensors],
@@ -2342,6 +2425,9 @@ class DeviceDirectBackend(CommBackend):
                 for rank, info in self.rollout_topology.items()
             }
             futures = self._batch_request("/update_weights_from_distributed", weight_payloads, get_rank=True)
+            delta_rec = getattr(self, "delta_exporter", None)
+            if delta_rec is not None and delta_rec.auto_select.should_record_native_catalog():
+                delta_rec.record_native_catalog(converted_named_tensors)
 
             # Broadcast weights via PyTorch distributed
             handles = []
@@ -2353,14 +2439,15 @@ class DeviceDirectBackend(CommBackend):
             self._rollout_version_updated_by_bucket = True
             completed = True
         finally:
-            try:
-                ray.get(self.lock.release.remote())
-            except Exception:
-                if completed:
-                    raise
-                # Preserve the original sync error if cluster teardown also
-                # makes releasing the lock fail.
-                logger.exception("Failed to release the DCS weight-update lock after a sync error")
+            if lock_acquired:
+                try:
+                    ray.get(self.lock.release.remote())
+                except Exception:
+                    if completed:
+                        raise
+                    # Preserve the original sync error if cluster teardown also
+                    # makes releasing the lock fail.
+                    logger.exception("Failed to release the DCS weight-update lock after a sync error")
         if pbar is not None:
             pbar.update(1)
 

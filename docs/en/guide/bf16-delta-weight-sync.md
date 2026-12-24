@@ -37,6 +37,7 @@ memory_weight_sync_config:
   sender_pipeline: true
   coalesce_delta_frames: true
   verify_every: 0
+  auto_select: true
 ```
 
 | Field | Default | Description |
@@ -53,6 +54,7 @@ memory_weight_sync_config:
 | `sender_pipeline` | `true` | Overlap next-frame diff/pack with previous frame install and HTTP ACK. |
 | `coalesce_delta_frames` | `true` | Coalesce small shard deltas into packed `WireBucket` frames. |
 | `verify_every` | `0` | When `> 0`, every N-th delta step compares all installed SGLang weights byte-for-byte against a native full reload. |
+| `auto_select` | `true` | Automatically benchmark outer latency over 4 steps (native SEED → PROBE_FULL → Delta PROBE_DELTA → lock faster; ties pick native FULL and retire safely in the next pause window). Disabled when `full_only: true`, `verify_every > 0`, or `anchor_interval == 1`. |
 
 ## Scope & Verification
 
