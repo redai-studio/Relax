@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import asdict, dataclass, field
-from typing import Any, Dict, List, Mapping, Optional, Protocol, Tuple, runtime_checkable
+from typing import Any, Mapping, Optional, Protocol, runtime_checkable
 
 import torch
 
@@ -56,7 +56,7 @@ def _require_sha256(value: str, field_name: str) -> str:
     return digest.lower()
 
 
-def resolve_sde_indices(sampling: Mapping[str, Any], rollout_id: Optional[int] = None) -> List[int]:
+def resolve_sde_indices(sampling: Mapping[str, Any], rollout_id: Optional[int] = None) -> list[int]:
     """Resolve the trained SDE step indices from a sampling config.
 
     FlowGRPO trains a subset of the denoising trajectory's steps (the stochastic
@@ -109,7 +109,7 @@ def resolve_sde_indices(sampling: Mapping[str, Any], rollout_id: Optional[int] =
     return sorted({window[(k * len(window)) // num_sde] for k in range(num_sde)})
 
 
-def _sde_window(sampling: Mapping[str, Any]) -> List[int]:
+def _sde_window(sampling: Mapping[str, Any]) -> list[int]:
     """The ``sde_timestep_fraction`` slice of the denoising schedule."""
     n = int(sampling.get("num_inference_steps", 0) or 0)
     if n <= 0:
@@ -122,7 +122,7 @@ def _sde_window(sampling: Mapping[str, Any]) -> List[int]:
     return list(range(lo, hi))
 
 
-def _sde_pool(sampling: Mapping[str, Any], explicit) -> List[int]:
+def _sde_pool(sampling: Mapping[str, Any], explicit) -> list[int]:
     """Candidate steps for a per-rollout draw: ``sde_pool``, else the
     window."""
     pool = sampling.get("sde_pool")
@@ -158,7 +158,7 @@ class ArtifactTrack:
     #: Manifest keys owned by the track itself; ``meta`` may not shadow them.
     _RESERVED_KEYS = ("track", "uri", "mime", "sha256")
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Flatten to one manifest entry (``meta`` merged at the top level).
 
         Readers index the entry directly (``out["track"]`` / ``out["uri"]`` in
@@ -167,7 +167,7 @@ class ArtifactTrack:
         artifact's identity — e.g. a scorer would open the wrong ``uri`` — so
         it is a hard error instead.
         """
-        d: Dict[str, Any] = {
+        d: dict[str, Any] = {
             "track": self.track,
             "uri": self.uri,
             "mime": self.mime,
@@ -186,12 +186,12 @@ def artifact_manifest_dict(
     sample_index: int,
     group_index: int,
     policy_version: int,
-    outputs: List[ArtifactTrack],
+    outputs: list[ArtifactTrack],
     trajectory_uri: str,
     sampling_fingerprint: str,
     weight_manifest_sha256: str,
-    conditions: List[Mapping[str, Any]] | None = None,
-) -> Dict[str, Any]:
+    conditions: list[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Build the lightweight per-candidate artifact manifest (design doc 5.2).
 
     Only URIs, digests and numeric descriptors go here — never pixel/latent
@@ -237,7 +237,7 @@ class FullWeightManifest:
     bucket_size_bytes: int
     ordered_name_shape_hash: str
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
     def sha256(self) -> str:
@@ -248,7 +248,7 @@ class FullWeightManifest:
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def ordered_name_shape_hash(named_shapes: List[Tuple[str, Tuple[int, ...]]]) -> str:
+def ordered_name_shape_hash(named_shapes: list[tuple[str, tuple[int, ...]]]) -> str:
     """Deterministic hash of an ordered ``[(name, shape), ...]`` sequence.
 
     The order is significant: it is the exact sequence the DTensor full-gather
@@ -298,7 +298,7 @@ class GenerativeModelAdapter(Protocol):
     """
 
     family: str
-    supported_tasks: Tuple[str, ...]
+    supported_tasks: tuple[str, ...]
 
     def load_train_model(self, config: Any) -> torch.nn.Module:
         """Instantiate the trainable transformer, already correctly frozen.
@@ -310,7 +310,7 @@ class GenerativeModelAdapter(Protocol):
         """
         ...
 
-    def build_rollout_request(self, sample: Any, sampling: Mapping[str, Any], seed: Any) -> Dict[str, Any]:
+    def build_rollout_request(self, sample: Any, sampling: Mapping[str, Any], seed: Any) -> dict[str, Any]:
         """Translate a Relax ``Sample`` into a DiffGenerator request dict.
 
         ``seed`` is an int for a single candidate, or a sequence of ints to ask
@@ -324,7 +324,7 @@ class GenerativeModelAdapter(Protocol):
         tracks/fields."""
         ...
 
-    def pack_trajectory(self, response: Mapping[str, Any]) -> Dict[str, torch.Tensor]:
+    def pack_trajectory(self, response: Mapping[str, Any]) -> dict[str, torch.Tensor]:
         """Pack a response into the sidecar tensor dict (``x_t`` / ``x_next`` /
         schedule / frozen conditions)."""
         ...
@@ -333,7 +333,7 @@ class GenerativeModelAdapter(Protocol):
         """Recompute the velocity prediction for one stored transition."""
         ...
 
-    def artifact_tracks(self, response: Mapping[str, Any]) -> List[ArtifactTrack]:
+    def artifact_tracks(self, response: Mapping[str, Any]) -> list[ArtifactTrack]:
         """List the media artifacts a response produced."""
         ...
 

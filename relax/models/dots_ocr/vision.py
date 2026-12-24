@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-from typing import List, Optional
+from typing import Optional
 
 import torch
 import torch.nn as nn
@@ -247,7 +247,7 @@ class DotsVisionTransformer(PreTrainedModel):
     def device(self) -> torch.device:
         return self.blocks[0].mlp.fc2.weight.device
 
-    def get_pos_ids_by_grid(self, grid_thw: torch.Tensor) -> List[torch.Tensor]:
+    def get_pos_ids_by_grid(self, grid_thw: torch.Tensor) -> list[torch.Tensor]:
         pos_ids = []
         for _, h, w in grid_thw:
             hpos_ids = torch.arange(h, device=grid_thw.device).unsqueeze(1).expand(-1, w)

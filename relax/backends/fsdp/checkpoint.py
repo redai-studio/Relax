@@ -27,7 +27,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
-from typing import Any, Optional
+from typing import Any
 
 import torch
 import torch.distributed.checkpoint as dcp
@@ -216,7 +216,7 @@ def save_checkpoint(
     task: str,
     iteration: int,
     model: torch.nn.Module,
-    optimizer: Optional[torch.optim.Optimizer],
+    optimizer: torch.optim.Optimizer | None,
     *,
     trainer_state: dict[str, Any],
     weight_sync_manifest: dict[str, Any],
@@ -446,7 +446,7 @@ def _write_atomic_latest(root: str, iteration: int) -> None:
     os.replace(tmp, os.path.join(root, _LATEST))
 
 
-def find_latest_committed(save_dir: str, task: str) -> Optional[int]:
+def find_latest_committed(save_dir: str, task: str) -> int | None:
     """Return the highest iteration with a COMMITTED marker, or None."""
     task_root = _task_root(save_dir, task)
     if not os.path.isdir(task_root):
@@ -466,7 +466,7 @@ def load_checkpoint(
     task: str,
     iteration: int,
     model: torch.nn.Module,
-    optimizer: Optional[torch.optim.Optimizer],
+    optimizer: torch.optim.Optimizer | None,
     *,
     adapter_only: bool = False,
     require_rng_state: bool = False,
@@ -645,8 +645,8 @@ def export_hf(
     iteration: int,
     output_dir: str,
     *,
-    name_map: Optional[Any] = None,
-    base_model_path: Optional[str] = None,
+    name_map: Any | None = None,
+    base_model_path: str | None = None,
     subfolder: str = "transformer",
     max_shard_size_bytes: int = 5 * 1024**3,
 ) -> str:

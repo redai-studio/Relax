@@ -23,7 +23,7 @@ stored trajectory use bf16.
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Mapping, Optional, Tuple
+from typing import Mapping, Optional
 
 import torch
 
@@ -113,7 +113,7 @@ def flow_sde_transition_moments(
     eta: float = 1.0,
     sigma_max: float = 0.99,
     sde_type: str = "sde",
-) -> Tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Mean and std of one Flow-SDE denoising transition ``x_t -> x_next``.
 
     Returns ``(prev_sample_mean, std)`` of the Gaussian the sampler would have
@@ -207,7 +207,7 @@ def grpo_clip_loss(
     advantages: torch.Tensor,
     clip_eps: float,
     clip_eps_high: Optional[float] = None,
-) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """PPO-style clipped objective (per-sample); reduction is the caller's job.
 
     ``ratio = exp(new_logp - old_logp)``,
@@ -245,7 +245,7 @@ def grpo_clip_loss(
 
 def normalize_grouped(
     rewards: torch.Tensor,
-    group_indices: List[List[int]],
+    group_indices: list[list[int]],
     epsilon: float = 1e-6,
     std_mode: str = "group",
 ) -> torch.Tensor:
@@ -295,7 +295,7 @@ def normalize_grouped(
 def combine_component_advantages(
     component_rewards: Mapping[str, torch.Tensor],
     component_weights: Mapping[str, float],
-    group_indices: List[List[int]],
+    group_indices: list[list[int]],
     epsilon: float = 1e-6,
     std_mode: str = "group",
 ) -> torch.Tensor:
