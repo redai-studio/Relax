@@ -23,10 +23,7 @@ import pytest
 
 pytest.importorskip("sglang.srt.server_args")
 
-try:
-    import relax.backends.sglang.sglang_engine as m
-except (ImportError, AssertionError) as _exc:
-    pytest.skip(f"relax.backends.sglang.sglang_engine unavailable: {_exc}", allow_module_level=True)
+import relax.backends.sglang.sglang_engine as m
 
 
 class _FakeResp:
