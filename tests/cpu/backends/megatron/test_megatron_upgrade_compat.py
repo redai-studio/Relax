@@ -7,31 +7,15 @@ GPT cases exercise the installed Megatron Core ``GPTModel`` implementation.
 
 from __future__ import annotations
 
-import ast
-import importlib.util
 import sys
 import types
-from pathlib import Path
 
 import pytest
+from megatron.core.models.gpt.gpt_model import GPTModel
+from megatron.core.ssm import gated_delta_net as gated_delta_net_module
+from megatron.core.transformer import transformer_config as transformer_config_module
 
-
-_MODEL_SOURCE = Path(__file__).resolve().parents[4] / "relax/backends/megatron/model.py"
-
-
-def _load_functions(source: Path, names: set[str], namespace: dict) -> dict:
-    tree = ast.parse(source.read_text())
-    functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
-    assert {node.name for node in functions} == names
-    exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"), namespace)
-    return namespace
-
-
-def _install_module(monkeypatch, name: str, **attributes) -> types.ModuleType:
-    module = types.ModuleType(name)
-    module.__dict__.update(attributes)
-    monkeypatch.setitem(sys.modules, name, module)
-    return module
+from relax.backends.megatron.model import _patch_gdn_for_dynamic_cp
 
 
 @pytest.fixture
@@ -54,32 +38,18 @@ def gdn_types(monkeypatch):
             if getattr(self, "fail", False):
                 raise RuntimeError("validation failure")
 
-    _install_module(
-        monkeypatch,
-        "megatron.core.ssm.gated_delta_net",
-        GatedDeltaNet=GatedDeltaNet,
-        causal_conv1d=None,
-    )
-    _install_module(
-        monkeypatch,
-        "megatron.core.transformer.transformer_config",
-        TransformerConfig=TransformerConfig,
-    )
-    namespace = _load_functions(
-        _MODEL_SOURCE,
-        {"_patch_gdn_for_dynamic_cp", "_resolve_gdn_cp"},
-        {"__package__": "_relax_upgrade_test"},
-    )
-    return GatedDeltaNet, TransformerConfig, calls, namespace
+    monkeypatch.setattr(gated_delta_net_module, "GatedDeltaNet", GatedDeltaNet)
+    monkeypatch.setattr(transformer_config_module, "TransformerConfig", TransformerConfig)
+    return GatedDeltaNet, TransformerConfig, calls, _patch_gdn_for_dynamic_cp
 
 
 @pytest.mark.parametrize("mode", ["headwise", "chunkwise"])
 def test_megatron_upgrade_native_gdn_preserves_config_and_forward(gdn_types, mode):
-    gdn, config, _, namespace = gdn_types
+    gdn, config, _, patch_gdn = gdn_types
     gdn._prepare_input_for_gated_delta_rule = lambda self: None
     original_forward, original_post_init = gdn.forward, config.__post_init__
 
-    namespace["_patch_gdn_for_dynamic_cp"](mode)
+    patch_gdn(mode)
 
     assert gdn.forward is original_forward
     assert config.__post_init__ is original_post_init
@@ -87,23 +57,8 @@ def test_megatron_upgrade_native_gdn_preserves_config_and_forward(gdn_types, mod
     assert not getattr(config, "_gdn_cp_relaxed", False)
 
 
-def _require_megatron_core_gpt() -> type:
-    if importlib.util.find_spec("megatron") is None:
-        pytest.skip("Megatron Core is not installed")
-    try:
-        core_spec = importlib.util.find_spec("megatron.core")
-    except ModuleNotFoundError:
-        core_spec = None
-    if core_spec is None:
-        pytest.skip("Megatron Core is not installed")
-    from megatron.core.models.gpt.gpt_model import GPTModel
-
-    return GPTModel
-
-
 @pytest.fixture
 def gpt_postprocess(monkeypatch):
-    GPTModel = _require_megatron_core_gpt()
     import torch
 
     gpt_model_module = sys.modules[GPTModel.__module__]
