@@ -18,9 +18,9 @@ differences:
 """
 
 import asyncio
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import timedelta
-from typing import AsyncIterator
 
 from relax.utils.logging_utils import get_logger
 
