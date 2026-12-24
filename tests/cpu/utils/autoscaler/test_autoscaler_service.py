@@ -825,3 +825,76 @@ def test_update_config_validate_backstop_rejects_invariant_violation():
     req = ConfigUpdateRequest(metrics_interval_secs=100.0)  # > evaluation_interval_secs
     with pytest.raises(ValueError):
         asyncio.run(svc.update_config(req))
+
+
+def test_update_config_failed_validation_preserves_live_config_and_subsequent_patches():
+    """A rejected PATCH must be atomic: live config, decision_engine, and
+    metrics_collector stay unchanged and later valid PATCHes still succeed."""
+    from relax.utils.autoscaler.autoscaler_service import ConfigUpdateRequest
+    from relax.utils.autoscaler.metrics_collector import MetricsCollector
+
+    svc = _service()
+    svc.decision_engine = ScalingDecisionEngine(svc.config)
+    svc.metrics_collector = MetricsCollector(svc.config)
+    before = svc.config.to_dict()
+
+    bad_req = ConfigUpdateRequest(scale_out_cooldown_secs=12.0, metrics_interval_secs=100.0)
+    with pytest.raises(ValueError, match="evaluation_interval_secs"):
+        asyncio.run(svc.update_config(bad_req))
+
+    assert svc.config.to_dict() == before
+    assert svc.decision_engine.config.to_dict() == before
+    assert svc.metrics_collector.config.to_dict() == before
+
+    good_req = ConfigUpdateRequest(scale_out_cooldown_secs=30.0)
+    resp = asyncio.run(svc.update_config(good_req))
+    assert resp.status == "ok"
+    assert svc.config.scale_out_cooldown_secs == 30.0
+    assert svc.decision_engine.config.scale_out_cooldown_secs == 30.0
+    assert svc.metrics_collector.config.scale_out_cooldown_secs == 30.0
+
+
+def test_update_config_updates_min_and_max_engines_simultaneously():
+    """Raising or lowering both bounds together in one PATCH must validate
+    against the incoming pair, not the stale current max_engines."""
+    from relax.utils.autoscaler.autoscaler_service import ConfigUpdateRequest
+
+    svc = _service()
+    svc.config.min_engines = 1
+    svc.config.max_engines = 4
+
+    resp = asyncio.run(svc.update_config(ConfigUpdateRequest(min_engines=8, max_engines=16)))
+    assert resp.status == "ok"
+    assert (svc.config.min_engines, svc.config.max_engines) == (8, 16)
+
+    resp = asyncio.run(svc.update_config(ConfigUpdateRequest(min_engines=2, max_engines=4)))
+    assert resp.status == "ok"
+    assert (svc.config.min_engines, svc.config.max_engines) == (2, 4)
+
+    with pytest.raises(ValueError, match="min_engines"):
+        asyncio.run(svc.update_config(ConfigUpdateRequest(min_engines=10, max_engines=5)))
+    assert (svc.config.min_engines, svc.config.max_engines) == (2, 4)
+
+
+def test_update_config_simultaneous_threshold_lowering_has_no_spurious_warning():
+    """Lowering both scale_out and scale_in token_usage_threshold together must
+    compare against the updated candidate, not the stale scale_in threshold."""
+    from relax.utils.autoscaler.autoscaler_service import (
+        ConfigUpdateRequest,
+        ScaleInPolicyUpdate,
+        ScaleOutPolicyUpdate,
+    )
+
+    svc = _service()
+    req = ConfigUpdateRequest(
+        scale_out_policy=ScaleOutPolicyUpdate(token_usage_threshold=0.25),
+        scale_in_policy=ScaleInPolicyUpdate(token_usage_threshold=0.10),
+    )
+    resp = asyncio.run(svc.update_config(req))
+
+    assert resp.status == "ok"
+    assert resp.warnings == []
+    assert svc.config.scale_out_policy.token_usage_threshold == 0.25
+    assert svc.config.scale_in_policy.token_usage_threshold == 0.10
+    assert svc.decision_engine.config.scale_out_policy.token_usage_threshold == 0.25
+    assert svc.decision_engine.config.scale_in_policy.token_usage_threshold == 0.10
