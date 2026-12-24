@@ -2,7 +2,7 @@
 # Based on the pinned MCore recompute implementation; original notice follows.
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 from contextlib import nullcontext
-from typing import List, Set, Tuple, Union
+from typing import List, Set, Tuple
 
 from megatron.core import tensor_parallel
 from megatron.core.extensions.transformer_engine import HAVE_TE
@@ -34,7 +34,7 @@ def qsa_split_checkpointed_forward(
     extract_layer_indices: Set[int] | None = None,
     layer_offset: int = 0,
     input_ids: Tensor | None = None,
-) -> Union[Tensor, Tuple[Tensor, Tensor]]:
+) -> Tensor | Tuple[Tensor, Tensor]:
     """Forward method with activation checkpointing.
 
     Args:

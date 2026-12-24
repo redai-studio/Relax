@@ -24,7 +24,7 @@ import math
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Union
+from typing import TYPE_CHECKING
 
 
 try:
@@ -92,7 +92,7 @@ def _as_float(v: object, default: float = 0.0) -> float:
     return default
 
 
-def _fmt_ts(ts: Union[float, None]) -> str:
+def _fmt_ts(ts: float | None) -> str:
     if ts is None or ts == 0:
         return "-"
     try:
@@ -101,7 +101,7 @@ def _fmt_ts(ts: Union[float, None]) -> str:
         return "-"
 
 
-def _fmt_ts_short(ts: Union[float, None]) -> str:
+def _fmt_ts_short(ts: float | None) -> str:
     if ts is None or ts == 0:
         return "-"
     try:
@@ -124,7 +124,7 @@ def _norm_base_url(url: str) -> str:
     return url
 
 
-def _fmt_delta_int(current: int, previous: Union[int, None]) -> str:
+def _fmt_delta_int(current: int, previous: int | None) -> str:
     if previous is None:
         return "-"
     delta = current - previous
@@ -135,7 +135,7 @@ def _fmt_delta_int(current: int, previous: Union[int, None]) -> str:
     return "[dim]0[/dim]"
 
 
-def _fmt_delta_float(current: float, previous: Union[float, None], precision: int = 1) -> str:
+def _fmt_delta_float(current: float, previous: float | None, precision: int = 1) -> str:
     if previous is None or previous == 0:
         return "-"
     delta = current - previous
@@ -146,7 +146,7 @@ def _fmt_delta_float(current: float, previous: Union[float, None], precision: in
     return f"[red]{delta:.{precision}f}[/red]"
 
 
-def _fmt_delta_percent(current: float, previous: Union[float, None], precision: int = 1) -> str:
+def _fmt_delta_percent(current: float, previous: float | None, precision: int = 1) -> str:
     if previous is None or previous == 0:
         return "-"
     if current == 0 and previous == 0:
@@ -161,11 +161,11 @@ def _fmt_delta_percent(current: float, previous: Union[float, None], precision: 
 
 @dataclass
 class AutoscalerSnapshot:
-    status: Union[JsonDict, None] = None
-    conditions: Union[JsonDict, None] = None
-    history: Union[JsonDict, None] = None
-    last_refresh_ts: Union[float, None] = None
-    last_error: Union[str, None] = None
+    status: JsonDict | None = None
+    conditions: JsonDict | None = None
+    history: JsonDict | None = None
+    last_refresh_ts: float | None = None
+    last_error: str | None = None
 
     def copy(self) -> "AutoscalerSnapshot":
         import copy
@@ -391,7 +391,7 @@ class AutoscalerApiClient:
 
     def __init__(self, base_url: str) -> None:
         self.base_url = _norm_base_url(base_url)
-        self._session: Union["ClientSession", None] = None
+        self._session: ClientSession | None = None
 
     async def start(self) -> None:
         if self._session is not None:
@@ -429,14 +429,14 @@ class AutoscalerApiClient:
         return await asyncio.gather(status_task, conditions_task, history_task)
 
 
-def _get_prev_val(prev_metrics: JsonDict, key: str, default: float = 0.0) -> Union[float, None]:
+def _get_prev_val(prev_metrics: JsonDict, key: str, default: float = 0.0) -> float | None:
     if not prev_metrics:
         return None
     val = prev_metrics.get(key)
     return _as_float(val, default) if val is not None else None
 
 
-def _get_prev_int(prev_metrics: JsonDict, key: str, default: int = 0) -> Union[int, None]:
+def _get_prev_int(prev_metrics: JsonDict, key: str, default: int = 0) -> int | None:
     if not prev_metrics:
         return None
     val = prev_metrics.get(key)
@@ -445,7 +445,7 @@ def _get_prev_int(prev_metrics: JsonDict, key: str, default: int = 0) -> Union[i
 
 def _build_metrics_rows(
     snapshot: AutoscalerSnapshot,
-    prev: Union[AutoscalerSnapshot, None],
+    prev: AutoscalerSnapshot | None,
 ) -> list[MetricRow]:
     rows: list[MetricRow] = []
     status = _as_dict(snapshot.status)
@@ -554,7 +554,7 @@ def _build_metrics_rows(
     return rows
 
 
-def _render_status_panel(snapshot: AutoscalerSnapshot, _prev: Union[AutoscalerSnapshot, None]) -> str:
+def _render_status_panel(snapshot: AutoscalerSnapshot, _prev: AutoscalerSnapshot | None) -> str:
     if snapshot.last_error:
         return (
             f"[bold red]Connection error[/bold red]\n[red]{snapshot.last_error}[/red]\n\n[dim]Press r to retry[/dim]"
@@ -889,9 +889,9 @@ class AutoscalerMonitorApp:
             def __init__(self) -> None:
                 super().__init__()
                 self.snapshot: AutoscalerSnapshot = AutoscalerSnapshot()
-                self.previous_snapshot: Union[AutoscalerSnapshot, None] = None
+                self.previous_snapshot: AutoscalerSnapshot | None = None
                 self._client: AutoscalerApiClient = AutoscalerApiClient(base_url)
-                self._poll_task: Union[asyncio.Task[None], None] = None
+                self._poll_task: asyncio.Task[None] | None = None
                 self._history: MetricsHistory = MetricsHistory()
                 self._refresh_interval: float = 5.0
                 self._countdown_seconds: float = self._refresh_interval
@@ -1107,7 +1107,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Union[list[str], None] = None) -> None:
+def main(argv: list[str] | None = None) -> None:
     args = build_arg_parser().parse_args(argv)
     AutoscalerMonitorApp(base_url=str(args.url)).run()
 
