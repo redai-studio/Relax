@@ -265,7 +265,6 @@ def _encode(record: _Record | dict[str, Any]) -> str:
     part of the same string. A process crash can still leave a partial final
     line; consumers must ignore that incomplete tail until the next scan.
     """
-
     payload = record if isinstance(record, dict) else record.to_dict()
 
     def normalize(value: Any, key: str = "") -> Any:
@@ -320,7 +319,6 @@ class JsonlAppender:
 
         Never raises.
         """
-
         try:
             self._used = True
             handle = self._ensure_open()
@@ -335,7 +333,6 @@ class JsonlAppender:
 
     def append_many(self, records: list[_Record | dict[str, Any]]) -> None:
         """Write a batch with one syscall."""
-
         if not records:
             return
         try:
@@ -459,7 +456,6 @@ def write_media(media_dir: Path, digest_to_uri: dict[str, str]) -> None:
     Best-effort and content-addressed: an existing file is left alone, so the
     same image shared by many samples is stored once.
     """
-
     if not digest_to_uri:
         return
     try:
