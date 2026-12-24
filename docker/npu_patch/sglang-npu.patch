@@ -8,7 +8,6 @@ compatibility changes for Relax. Clear and synchronize KV caches
 before offloading them and skip redundant flushes while offloaded.
 Allow 1800 seconds for unbalanced model loading.
 ---
- python/pyproject_npu.toml                     |  2 +-
  python/sglang/srt/arg_groups/fields/exec_.py  |  5 +-
  python/sglang/srt/entrypoints/http_server.py  |  2 +-
  .../npu/quantization/moe_methods.py           |  5 +-
@@ -19,21 +18,8 @@ Allow 1800 seconds for unbalanced model loading.
  .../srt/managers/tokenizer_control_mixin.py   | 14 +++-
  .../load_model_utils.py                       |  2 +-
  .../srt/utils/torch_memory_saver_adapter.py   |  8 +-
- 11 files changed, 174 insertions(+), 22 deletions(-)
+ 10 files changed, 173 insertions(+), 21 deletions(-)
 
-diff --git a/python/pyproject_npu.toml b/python/pyproject_npu.toml
-index 47284904e5..aa08fec422 100644
---- a/python/pyproject_npu.toml
-+++ b/python/pyproject_npu.toml
-@@ -68,7 +68,7 @@ dependencies = [
-   "tiktoken",
-   "timm==1.0.25",
-   "tqdm",
--  "transformers==5.19.0",
-+  "transformers==5.26.0",
-   "uvicorn",
-   "uvloop",
-   "xxhash",
 diff --git a/python/sglang/srt/arg_groups/fields/exec_.py b/python/sglang/srt/arg_groups/fields/exec_.py
 index dcdc59f60a..2ad250a1bd 100644
 --- a/python/sglang/srt/arg_groups/fields/exec_.py
