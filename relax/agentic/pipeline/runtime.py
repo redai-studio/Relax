@@ -40,7 +40,7 @@ from relax.agentic.pipeline import (
 from relax.agentic.pipeline.chat_template import render_prompt
 from relax.agentic.pipeline.session_capacity import SessionCapacity, SessionReservation
 from relax.agentic.profile import mark_sample_agentic_event
-from relax.agentic.session.state import check_messages
+from relax.agentic.session.state import _multimodal_inputs_from_messages, check_messages
 from relax.agentic.startup_metrics import aggregate_first_request_metrics
 from relax.backends.sglang.admin_auth import admin_request_headers, get_engine_admin_headers
 from relax.distributed.replay_manager import replay_data_manager, rollout_kinds
@@ -254,8 +254,10 @@ class SGLangMessageCompiler:
         self.use_audio_in_video = use_audio_in_video
         self.multimodal_config = multimodal_config
         self.cpu_executor = cpu_executor
-        self._capture_generation_prompt = False
-        if reasoning_parser:
+        self._capture_generation_prompt = callable(
+            getattr(self.template_adapter, "visible_content_token_spans", None)
+        ) or callable(getattr(self.template_adapter, "should_force_reasoning", None))
+        if not self._capture_generation_prompt and reasoning_parser:
             from sglang.srt.parser.reasoning_parser import ReasoningParser
 
             self._capture_generation_prompt = hasattr(ReasoningParser, "for_generation")
@@ -268,7 +270,10 @@ class SGLangMessageCompiler:
         observation: bool = False,
         previous_message: dict[str, Any] | None = None,
         previous_token: int | None = None,
+        image_count: int = 0,
     ) -> tuple[str, list[int], int, dict[str, float], str | None]:
+        from relax.utils.data.processing_utils import encode_rollout_prompt
+
         template_started_at = time.monotonic()
         prompt_text, prefix, generation_prompt = render_prompt(
             self.tokenizer,
@@ -284,8 +289,8 @@ class SGLangMessageCompiler:
         template_elapsed_s = time.monotonic() - template_started_at
 
         tokenize_started_at = time.monotonic()
-        trim_length = len(self.tokenizer.encode(prefix, add_special_tokens=False)) if prefix else 0
-        backend_prompt_ids = list(self.tokenizer.encode(prompt_text, add_special_tokens=False))
+        trim_length = len(encode_rollout_prompt(self.tokenizer, prefix, 0)) if prefix else 0
+        backend_prompt_ids = encode_rollout_prompt(self.tokenizer, prompt_text, image_count)
         if trim_length:
             backend_prompt_ids = backend_prompt_ids[trim_length:]
         if observation and generation_prompt:
@@ -335,6 +340,7 @@ class SGLangMessageCompiler:
                 from relax.utils.data.processing_utils import (
                     adapt_processor_kwargs,
                     expand_kimi_k25_placeholders,
+                    extract_processor_input_ids,
                     remap_mm_train_inputs,
                 )
 
@@ -347,7 +353,7 @@ class SGLangMessageCompiler:
                     },
                 )
                 processor_output = self.processor(text=prompt_text, **processor_kwargs)
-                prompt_ids = list(processor_output["input_ids"][0])
+                prompt_ids = extract_processor_input_ids(processor_output)
                 train_inputs = {
                     key: (torch.from_numpy(value) if isinstance(value, np.ndarray) else value)
                     for key, value in processor_output.items()
@@ -433,6 +439,16 @@ class SGLangMessageCompiler:
         previous_token: int | None = None,
     ) -> EncodedMessages:
         total_started_at = time.monotonic()
+        order_fn = getattr(self.template_adapter, "order_messages", None)
+        if callable(order_fn):
+            ordered_messages = order_fn(messages, previous_message if observation else None)
+            if ordered_messages != messages:
+                messages = ordered_messages
+                if multimodal_inputs is not None:
+                    rebuilt = _multimodal_inputs_from_messages(ordered_messages)
+                    if rebuilt is not None:
+                        multimodal_inputs = rebuilt
+        image_count = sum(1 for value in ((multimodal_inputs or {}).get("images") or ()) if value is not None)
         loop = asyncio.get_running_loop()
         prompt_future = loop.run_in_executor(
             self.cpu_executor,
@@ -443,6 +459,7 @@ class SGLangMessageCompiler:
             observation,
             previous_message,
             previous_token,
+            image_count,
         )
         if multimodal_inputs is not None:
             multimodal_future = loop.run_in_executor(
@@ -483,6 +500,15 @@ class SGLangMessageCompiler:
             )
             train_prompt_ids, multimodal_train_inputs, processor_timing = processor_result
             image_data, audio_data, video_data, media_timing = media_result
+
+        trim_fn = getattr(self.template_adapter, "trim_observation_boundary", None)
+        if observation and previous_token is not None and callable(trim_fn):
+            train_prompt_ids, backend_prompt_ids = trim_fn(
+                self.tokenizer,
+                previous_token,
+                train_prompt_ids,
+                backend_prompt_ids,
+            )
 
         timing = {
             key: value

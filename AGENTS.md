@@ -68,6 +68,7 @@ configs/env.yaml         运行时环境配置
 - **Engine**（`relax/engine/`）：Rollout 生成、可插拔奖励函数（`engine/rewards/`）、数据过滤与请求路由。
 - **Distributed**（`relax/distributed/`）：Ray 集群管理与 DCS（基于 NCCL broadcast 的权重同步）。
 - **Algorithm Registry**（`relax/core/registry.py`）：算法名称到组件角色的映射。
+- **Model Assets**（`relax/utils/model_assets.py`、`relax/models/<model>/assets.py`）：按 HF `config.json` 的 `model_type` 分发模型专属的 Agentic 模板/解析、SGLang 启动与后端钩子，保持 `relax/agentic/` 与外部 agent 工具链与模型解耦（规范见 [model-dispatch.md](skills/agentic-rollout/references/model-dispatch.md)）。
 
 ## Code Standards
 
@@ -99,6 +100,7 @@ configs/env.yaml         运行时环境配置
 CRITICAL: 以下规则不可违反。
 
 - 禁止通配导入、硬编码密钥/路径/端点
+- 禁止在 `relax/agentic/**` 或接入的外部 agent 工具链中硬编码模型分支或 monkey-patch `relax/agentic/**`；模型专属的模板渲染、消息排序、边界裁剪、可见内容 token span、SGLang 启动/多模态 processor 及后端钩子必须留在 Relax，并通过 `relax/utils/model_assets.py`（`relax/models/<model>/assets.py`、`relax/utils/data/<model>.py`、`relax/backends/sglang/<model>/`、`relax/backends/megatron/`）注册分发，详见 [model-dispatch.md](skills/agentic-rollout/references/model-dispatch.md)
 - 禁止跳过 pre-commit hooks。Gitleaks、Ruff 等静态检查报错时，优先修复触发问题的代码或文档。
 - 默认禁止添加行内忽略、扩大白名单或放宽检查规则。如果修复涉及兼容性、正确性等取舍，先向用户说明影响并询问，再按确认的方案处理。
 - 禁止猜测集群配置或重建 CUDA/驱动栈
