@@ -172,7 +172,22 @@ def test_four_stream_post_mix_matches_fp32_equation_and_gradients() -> None:
     names = ("output", "grad_matrix", "grad_residual", "grad_weights", "grad_branch")
     for name, value, target, scale in zip(names, actual, expected, scales, strict=True):
         if name in ("grad_matrix", "grad_weights"):
-            _close(value, target, name, atol=2e-6, rtol=2e-5)
+            # These FP32 coefficient gradients are reduced by the fused kernel in a
+            # different order than the reference bmm/sum(-1), so elements whose signed
+            # sum cancels need a bound tied to the absolute product sum instead of a
+            # fixed rtol on a near-zero target.
+            assert value.dtype == torch.float32 and value.shape == target.shape, name
+            error = 4 * torch.finfo(torch.float32).eps * scale
+            lower, upper = target - error, target + error
+            outside = ~((value >= lower) & (value <= upper))
+            if outside.any():
+                indices = outside.nonzero()
+                index = tuple(indices[0].tolist())
+                raise AssertionError(
+                    f"{name}: {indices.size(0)} values outside the FP32 reduction interval. "
+                    f"First at {index}: actual={value[index].item()}, "
+                    f"interval=[{lower[index].item()}, {upper[index].item()}], fp32_target={target[index].item()}"
+                )
             continue
         # Each path has at most five FP32 roundings per term. With unit roundoff
         # u = eps/2, the combined error factor 2 * (5u / (1 - 5u)) is below 6 eps.
