@@ -8,9 +8,6 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-
-
-pytest.importorskip("megatron.core")
 from megatron.core.packed_seq_params import PackedSeqParams
 
 from examples.chunkflow import rope as cf_rope

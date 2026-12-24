@@ -17,10 +17,6 @@ here.
 
 from argparse import Namespace
 
-import pytest
-
-
-pytest.importorskip("megatron.core")
 from relax.backends.megatron.model import _attach_mtp_forward_kwargs
 
 

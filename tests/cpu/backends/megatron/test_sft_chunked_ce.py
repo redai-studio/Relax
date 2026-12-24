@@ -14,8 +14,6 @@ from argparse import Namespace
 import pytest
 import torch
 
-
-pytest.importorskip("megatron.core")
 from relax.backends.megatron import loss as _loss_mod
 from relax.backends.megatron.loss import sft_loss_function_chunked
 from relax.backends.megatron.model import _bypass_output_layer, _find_lm_output_layer

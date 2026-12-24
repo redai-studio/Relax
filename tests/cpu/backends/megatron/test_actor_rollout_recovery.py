@@ -5,8 +5,6 @@ from unittest.mock import Mock
 
 import pytest
 
-
-pytest.importorskip("megatron.core")
 from relax.backends.megatron import actor as actor_module
 
 

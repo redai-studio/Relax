@@ -7,8 +7,6 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 import torch
 
-
-pytest.importorskip("megatron.core")
 from relax.backends.megatron import actor as actor_module
 
 
