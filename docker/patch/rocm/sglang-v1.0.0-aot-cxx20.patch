@@ -1,0 +1,15 @@
+SGLang v1.0.0: build the ROCm AOT kernels as C++20.
+torch 2.15 headers need C++20 (std::bit_width, std::strong_ordering, requires); hipcc -std=c++17 fails.
+Same one-line change as the open upstream PR sgl-project/sglang#52978.
+
+--- a/python/sglang/kernels/aot/setup_rocm.py	2026-12-17 03:57:44.666181102 +0000
++++ b/python/sglang/kernels/aot/setup_rocm.py	2026-12-17 03:57:44.718181954 +0000
+@@ -97,7 +97,7 @@
+     "-O3",
+     "-Xcompiler",
+     "-fPIC",
+-    "-std=c++17",
++    "-std=c++20",
+     f"--amdgpu-target={amdgpu_target}",
+     "-DENABLE_BF16",
+     "-DENABLE_FP8",

@@ -1,0 +1,55 @@
+SGLang v1.0.0, ROCm: grant HIP peer access to the engine GPU before the TP worker allocates.
+HIP enables peer access lazily. The first IPC open from a new peer re-grants every existing allocation,
+and VMM (expandable_segments / memory-saver) ranges are migrated from VRAM to GTT. A TP=1 engine meets
+its first peer at the first weight sync, after its KV cache exists: on MI308X the migrated KV caches
+filled GTT and the sync hung; on MI350X the first sync was 11-22x slower. Granting access before any
+allocation keeps the pool in VRAM. Root cause is in HIP (CLR MemObjMap::UpdateAccess); drop this patch
+once ROCm ships ROCm/rocm-systems#18694. Applies on top of Relax's docker/patch/sglang/v1.0.0.patch.
+
+--- a/python/sglang/srt/managers/tp_worker.py
++++ b/python/sglang/srt/managers/tp_worker.py
+@@ -82,6 +82,35 @@
+ logger = logging.getLogger(__name__)
+ 
+ 
++def _rocm_enable_peer_access_to(gpu_id: int) -> None:
++    # HIP grants peer access lazily, on the first IPC open from a new peer device, and then re-maps
++    # every existing allocation for it; expandable_segments (VMM) ranges are migrated VRAM -> GTT.
++    # A TP=1 engine meets its first peer at the first weight sync, after the KV cache exists, so the
++    # whole pool lands in host memory and several engines exhaust the TTM limit (ttm_global_swapout).
++    # Granting access before this worker allocates keeps every later allocation in VRAM.
++    import ctypes
++
++    try:
++        hip = ctypes.CDLL("libamdhip64.so")
++        count, current = ctypes.c_int(), ctypes.c_int()
++        if hip.hipGetDeviceCount(ctypes.byref(count)) != 0 or count.value < 2:
++            return
++        hip.hipGetDevice(ctypes.byref(current))
++        failed = []
++        for dev in range(count.value):
++            if dev == gpu_id:
++                continue
++            hip.hipSetDevice(dev)
++            rc = hip.hipDeviceEnablePeerAccess(gpu_id, 0)
++            if rc not in (0, 704):  # 704 = hipErrorPeerAccessAlreadyEnabled
++                failed.append((dev, rc))
++        hip.hipSetDevice(current.value)
++        if failed:
++            logger.warning(f"hipDeviceEnablePeerAccess to GPU {gpu_id} failed for {failed}")
++    except OSError as e:
++        logger.warning(f"Skip pre-enabling peer access to GPU {gpu_id}: {e}")
++
++
+ class BaseTpWorker(ABC):
+     @abstractmethod
+     def forward_batch_generation(self, forward_batch: ForwardBatch):
+@@ -348,6 +377,8 @@
+         self.load_group = load_group
+         self.gpu_id = gpu_id
+         self.nccl_port = nccl_port
++        if torch.version.hip:
++            _rocm_enable_peer_access_to(gpu_id)
+         self.is_draft_worker = is_draft_worker
+         self.is_multi_layer_eagle = is_multi_layer_eagle
+         self.req_to_token_pool = req_to_token_pool

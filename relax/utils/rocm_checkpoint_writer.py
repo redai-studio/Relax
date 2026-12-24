@@ -1,5 +1,10 @@
 import torch
-from megatron.core.dist_checkpointing.strategies.filesystem_async import FileSystemWriterAsync
+
+
+try:
+    from megatron.core.dist_checkpointing.strategies.filesystem_async import FileSystemWriterAsync
+except ModuleNotFoundError:
+    from nvidia_resiliency_ext.checkpointing.async_ckpt.filesystem_async import FileSystemWriterAsync
 
 
 class ROCmFileSystemWriterAsync(FileSystemWriterAsync):
