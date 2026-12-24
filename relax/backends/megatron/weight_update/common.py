@@ -414,6 +414,18 @@ def _named_params_and_buffers_vanilla(
             yield _compute_fqn(name), buffer
 
 
+def _offset_expert_suffix(rest: str, expert_offset: int, *, prefix_pattern: str) -> str:
+    match = re.fullmatch(rf"({prefix_pattern}mlp\.experts\..+)\.(weight|bias)(\d+)", rest)
+    if match:
+        prefix, suffix, expert_idx = match.groups()
+        return f"{prefix}.{suffix}{int(expert_idx) + expert_offset}"
+    local_match = re.fullmatch(rf"({prefix_pattern}mlp\.experts\.local_experts\.)(\d+)(\..+)", rest)
+    if local_match:
+        prefix, expert_idx, suffix = local_match.groups()
+        return f"{prefix}{int(expert_idx) + expert_offset}{suffix}"
+    return rest
+
+
 def _named_params_and_buffers_global(
     args: Namespace, model: Sequence[torch.nn.Module], include_persistent_buffers: bool = False
 ) -> Iterator[tuple[str, torch.Tensor]]:
@@ -424,8 +436,7 @@ def _named_params_and_buffers_global(
     """
     ep_size = mpu.get_expert_model_parallel_world_size()
     ep_rank = mpu.get_expert_model_parallel_rank()
-    if args.num_experts:
-        expert_offset = ep_rank * args.num_experts // ep_size
+    expert_offset = ep_rank * args.num_experts // ep_size if args.num_experts else 0
 
     sig = inspect.signature(get_transformer_layer_offset)
     need_vp_stage = "vp_stage" in sig.parameters
@@ -465,45 +476,25 @@ def _named_params_and_buffers_global(
                     yield name, param
                     continue
 
-                # MTP layer indices start from 0
-                middle_path, layer_idx, rest = match.groups()
+                # MTP layer indices start from 0.
                 # GPT MTP uses transformer_layer; GLM-5 uses mtp_model_layer;
                 # hybrid MTP (e.g. Qwen3.8 / DeepSeek-V4) nests layers inside
                 # mtp_model_layer.layers.<idx>[.inner_layer].
-                expert_pattern = (
-                    r"((?:transformer_layer|mtp_model_layer(?:\.layers\.\d+)?)(?:\.inner_layer)?"
-                    r"\.mlp\.experts\..+)\.weight(\d+)$"
+                middle_path, layer_idx, rest = match.groups()
+                rest = _offset_expert_suffix(
+                    rest,
+                    expert_offset,
+                    prefix_pattern=r"(?:transformer_layer|mtp_model_layer(?:\.layers\.\d+)?)(?:\.inner_layer)?\.",
                 )
-                match = re.match(expert_pattern, rest)
-                if not match:
-                    yield name, param
-                    continue
-
-                rest, expert_idx = match.groups()
-                expert_idx = int(expert_idx) + expert_offset
-                if middle_path is None:
-                    middle_path = ""
-                else:
-                    middle_path += "."
-                yield (
-                    f"module.module.{middle_path}mtp.layers.{layer_idx}.{rest}.weight{expert_idx}",
-                    param,
-                )
+                middle_prefix = "" if middle_path is None else f"{middle_path}."
+                yield f"module.module.{middle_prefix}mtp.layers.{layer_idx}.{rest}", param
                 continue
 
             middle_path, layer_idx, rest = match.groups()
             global_layer_idx = hybrid_layer_indices.get((middle_path, layer_idx), int(layer_idx) + layer_offset)
-            if middle_path is None:
-                middle_path = ""
-            else:
-                middle_path += "."
-
-            match = re.fullmatch(r"((?:inner_layer\.)?mlp\.experts\..+)\.weight(\d+)", rest)
-            if match:
-                rest, expert_idx = match.groups()
-                expert_idx = int(expert_idx) + expert_offset
-                rest = f"{rest}.weight{expert_idx}"
-            yield f"module.module.{middle_path}decoder.layers.{global_layer_idx}.{rest}", param
+            middle_prefix = "" if middle_path is None else f"{middle_path}."
+            rest = _offset_expert_suffix(rest, expert_offset, prefix_pattern=r"(?:inner_layer\.)?")
+            yield f"module.module.{middle_prefix}decoder.layers.{global_layer_idx}.{rest}", param
 
         # Treat selected model-state buffers needed by rollout as normal parameters.
         for name, buffer in _named_buffers_for_weight_update(model_module, include_persistent_buffers):
