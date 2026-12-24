@@ -161,6 +161,34 @@ class TestStreamingReader:
         assert reader[0] == data[1]
         assert reader[1] == data[2]
 
+    @pytest.mark.parametrize("slice_spec", ["@[0:0]", "@[:0]"])
+    def test_reader_empty_zero_stop_slice_jsonl(self, tmp_path, slice_spec):
+        """Test that slices ending at 0 return an empty reader for JSONL."""
+        from relax.utils.data.streaming_dataset import StreamingReader
+
+        source = tmp_path / "sample.jsonl"
+        source.write_text('{"text": "a"}\n{"text": "b"}\n', encoding="utf-8")
+
+        reader = StreamingReader(f"{source}{slice_spec}", with_source=True)
+        assert len(reader) == 0
+        with pytest.raises(IndexError):
+            _ = reader[0]
+
+    @pytest.mark.parametrize("slice_spec", ["@[0:0]", "@[:0]"])
+    def test_reader_empty_zero_stop_slice_parquet(self, tmp_path, slice_spec):
+        """Test that slices ending at 0 return an empty reader for Parquet."""
+        pa = pytest.importorskip("pyarrow")
+        pq = pytest.importorskip("pyarrow.parquet")
+        from relax.utils.data.streaming_dataset import StreamingReader
+
+        source = tmp_path / "sample.parquet"
+        pq.write_table(pa.Table.from_pylist([{"text": "a"}, {"text": "b"}]), source)
+
+        reader = StreamingReader(f"{source}{slice_spec}", with_source=True)
+        assert len(reader) == 0
+        with pytest.raises(IndexError):
+            _ = reader[0]
+
     @pytest.fixture
     def multi_jsonl_files(self):
         data1 = [
