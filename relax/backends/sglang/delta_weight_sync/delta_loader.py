@@ -12,7 +12,7 @@ import os
 import time
 import zlib
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import wraps
 from typing import Any
 
@@ -51,6 +51,11 @@ class _DeltaReceiverState:
     active: _ActivePublication | None = None
     committed_version: str | None = None
     triton_warmed: bool = False
+    native_catalog: dict[str, tuple[list[int], str]] = field(default_factory=dict)
+    native_version: str | None = None
+    native_active_version: str | None = None
+    native_tainted: bool = False
+    observe_native: bool = False
 
 
 def encode_command(op: str, payload: Mapping[str, Any] | None = None) -> list[tuple[str, torch.Tensor]]:
@@ -343,7 +348,27 @@ def control(model: torch.nn.Module, weights: Sequence[tuple[str, torch.Tensor]])
         elif op == "begin":
             _release_active(state)
             seed, base = bool(cmd["seed"]), cmd.get("base")
-            if not seed and base != state.committed_version:
+            if seed:
+                state.native_tainted = False
+            elif bool(cmd.get("adopt_native_base", False)):
+                exp_digest = cmd.get("expected_schema_digest")
+                exp_count = int(cmd.get("expected_schema_count", -1))
+                if (
+                    state.native_tainted
+                    or not state.native_catalog
+                    or state.native_version != base
+                    or len(state.native_catalog) != exp_count
+                    or schema_digest(state.native_catalog) != exp_digest
+                ):
+                    raise RuntimeError(
+                        "Cannot adopt native FULL base: "
+                        f"expected version={base!r} count={exp_count} digest={exp_digest!r}, "
+                        f"receiver has version={state.native_version!r} count={len(state.native_catalog)} "
+                        f"tainted={state.native_tainted}"
+                    )
+                _maybe_warmup_triton(model, state, device)
+                state.committed_version = str(base) if base is not None else None
+            elif not seed and base != state.committed_version:
                 raise RuntimeError(
                     f"Delta base version mismatch: sender expects {base!r}, receiver has {state.committed_version!r}"
                 )
@@ -382,10 +407,22 @@ def control(model: torch.nn.Module, weights: Sequence[tuple[str, torch.Tensor]])
             _release_active(state)
             state.committed_version = version
             reply = {"tp_rank": tp_rank, "version": version, "verified_bytes": verified_bytes}
+        elif op == "observe_native":
+            enabled = bool(cmd.get("enabled", True))
+            if not enabled:
+                state.native_catalog.clear()
+                state.native_version = None
+                state.native_active_version = None
+                state.native_tainted = False
+            reply = {"tp_rank": tp_rank, "observe_native": enabled}
         elif op == "retire":
             _release_active(state)
             _close_group(state, abort=False, raise_on_error=True)
             state.committed_version = None
+            state.native_catalog.clear()
+            state.native_version = None
+            state.native_active_version = None
+            state.native_tainted = False
             reply = {"tp_rank": tp_rank, "retired": True}
         else:
             raise ValueError(f"Unsupported delta weight sync control op: {op!r}")
@@ -395,6 +432,10 @@ def control(model: torch.nn.Module, weights: Sequence[tuple[str, torch.Tensor]])
             _release_active(state)
         entry = {"ok": False, "tp_rank": tp_rank, "error": f"{type(exc).__name__}: {exc}"}
     _finish_tp_reply(model, op, entry, cpu_group)
+    if op == "retire":
+        state.observe_native = False
+    elif op == "observe_native":
+        state.observe_native = bool(cmd.get("enabled", True))
 
 
 def _resolve_manager_models(manager: Any) -> tuple[Any, ...]:
@@ -433,3 +474,99 @@ def install_reply_forwarder(manager_type: type | None = None) -> None:
 
     wrapped._relax_delta_reply_forwarder = True
     setattr(manager_type, "update_weights_from_tensor", wrapped)
+    _install_native_catalog_observer(manager_type)
+
+
+def _install_native_catalog_observer(manager_type: type) -> None:
+    """Record native distributed FULL parameter metadata so auto_select can
+    adopt the native baseline without touching SGLang patches."""
+    orig_dist = getattr(manager_type, "update_weights_from_distributed", None)
+    if orig_dist is not None and not getattr(orig_dist, "_relax_delta_catalog_observer", False):
+
+        @wraps(orig_dist)
+        def wrapped_dist(self: Any, recv_req: Any, *args: Any, **kwargs: Any) -> Any:
+            models = _resolve_manager_models(self)
+            if models and all(not _get_state(model).observe_native for model in models):
+                return orig_dist(self, recv_req, *args, **kwargs)
+            version = None if recv_req.weight_version is None else str(recv_req.weight_version)
+            for model in models:
+                st = _get_state(model)
+                new_pub = (version is not None and version != st.native_active_version) or (
+                    version is None and st.native_version is not None and not st.native_tainted
+                )
+                if new_pub:
+                    if st.native_tainted:
+                        st.native_catalog.clear()
+                    st.native_active_version = version
+                    st.native_version = None
+                    st.native_tainted = False
+            result: Any = None
+            local_exc: Exception | None = None
+            local_ok = False
+            local_err: str | None = None
+            try:
+                result = orig_dist(self, recv_req, *args, **kwargs)
+                local_ok = bool(result.success)
+                if not local_ok:
+                    local_err = str(getattr(result, "message", "") or "update_weights_from_distributed failed")
+            except Exception as exc:
+                local_exc = exc
+                local_err = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+            except BaseException:
+                for model in models:
+                    st = _get_state(model)
+                    st.native_tainted = True
+                    st.native_catalog.clear()
+                    st.native_version = None
+                raise
+
+            cpu_group = _parallel_context(models[0])[4] if models else None
+            if cpu_group is None:
+                cpu_group = getattr(self, "tp_cpu_group", None) or getattr(
+                    getattr(self, "scheduler", None), "tp_cpu_group", None
+                )
+            gathered = _all_gather_tp({"ok": local_ok, "err": local_err}, cpu_group)
+            failed = [
+                str(g.get("err") or "update_weights_from_distributed failed") for g in gathered if not g.get("ok")
+            ]
+            if not failed:
+                names, shapes, dtypes = recv_req.names or (), recv_req.shapes or (), recv_req.dtypes or ()
+                for model in models:
+                    st = _get_state(model)
+                    if st.native_tainted:
+                        continue
+                    for name, shape, dtype in zip(names, shapes, dtypes, strict=False):
+                        st.native_catalog[str(name)] = ([int(x) for x in shape], str(dtype).removeprefix("torch."))
+                    if version is not None:
+                        st.native_version = version
+                return result
+
+            combined_err = "; ".join(dict.fromkeys(failed))
+            for model in models:
+                st = _get_state(model)
+                st.native_tainted = True
+                st.native_catalog.clear()
+                st.native_version = None
+            if local_exc is not None:
+                raise local_exc
+            return type(result)(success=False, message=combined_err)
+
+        wrapped_dist._relax_delta_catalog_observer = True
+        setattr(manager_type, "update_weights_from_distributed", wrapped_dist)
+
+    orig_ver = getattr(manager_type, "record_weight_version_after_update", None)
+    if orig_ver is not None and not getattr(orig_ver, "_relax_delta_version_observer", False):
+
+        @wraps(orig_ver)
+        def wrapped_ver(self: Any, weight_version: Any, *args: Any, **kwargs: Any) -> Any:
+            result = orig_ver(self, weight_version, *args, **kwargs)
+            if weight_version is not None:
+                for model in _resolve_manager_models(self):
+                    st = _get_state(model)
+                    if st.observe_native and not st.native_tainted:
+                        st.native_version = str(weight_version)
+                        st.native_active_version = str(weight_version)
+            return result
+
+        wrapped_ver._relax_delta_version_observer = True
+        setattr(manager_type, "record_weight_version_after_update", wrapped_ver)
