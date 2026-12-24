@@ -445,10 +445,10 @@ async def _post_generation(
                 headers=headers,
                 fail_fast_no_workers=router_recovery_enabled,
             )
-        except httpx.HTTPStatusError as error:
-            if not evaluation and is_expected_sglang_499(error):
+        except (httpx.HTTPStatusError, httpx.ReadError) as error:
+            if isinstance(error, httpx.HTTPStatusError) and not evaluation and is_expected_sglang_499(error):
                 raise GenerationAborted from error
-            if is_router_upstream_failure(error):
+            if isinstance(error, httpx.ReadError) or is_router_upstream_failure(error):
                 rid = payload["rid"]
                 if (
                     resamples >= max_resamples
@@ -469,7 +469,8 @@ async def _post_generation(
                 payload = generation_retry_payload(payload, after_no_workers=False)
                 resamples += 1
                 logger.warning(
-                    "SGLang upstream send failed, resampling %d/%d after abort: %s -> %s",
+                    "SGLang generation failed (%s), resampling %d/%d after abort: %s -> %s",
+                    type(error).__name__,
                     resamples,
                     max_resamples,
                     rid,
