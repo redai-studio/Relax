@@ -979,7 +979,7 @@ python -m relax.utils.agentic_obs.version_audit <run_dir> [--session S] [--group
 
 ## 示例与下一步
 
-- [Wordle](../../../examples/wordle_agentic/README.md) 演示如何用本地猜词工具和 0/1 奖励训练多轮 Agent。
+- [Wordle](../../../examples/wordle_agentic/README.md) 用本地 TextArena 环境进行多轮猜词，按 OpenEnv 的 GRPO 配方计分，并记录环境原始得分。
 - `examples/search_r1/`：text-agent 与 multi-agent training。
 - `examples/deepeyes_agentic/`：multimodal tool-use training。
 - `examples/mini_swe_agent/`：external agent server 与 sandboxed coding task。

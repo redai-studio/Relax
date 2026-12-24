@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 # Qwen4-35B-A3B Agentic GRPO on an existing two-node Ray cluster.
-# Optional WORDLE_WORDS_FILE points to a local file with one target per line.
+# See README.md for the TextArena environment and offline NLTK data.
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -45,6 +45,12 @@ propagate=(
 export RELAX_PROPAGATE_ENV_VARS="$(IFS=,; echo "${propagate[*]}")"
 
 BUDGET=4096
+WORDLE_PYTHON=${WORDLE_PYTHON:-python3}
+printf -v AGENT_COMMAND '%q agent.py' "$WORDLE_PYTHON"
+AGENT_ENV=("WORDLE_TOKEN_BUDGET=$BUDGET")
+if [[ -n "${NLTK_DATA:-}" ]]; then
+    AGENT_ENV+=("NLTK_DATA=$NLTK_DATA")
+fi
 
 ROLLOUT_ARGS=(
     --prompt-data "$SAVE_DIR/wordle.jsonl"
@@ -67,9 +73,9 @@ ROLLOUT_ARGS=(
 
 AGENTIC_ARGS=(
     --use-agentic-rollout
-    --agent-command "python3 agent.py"
+    --agent-command "$AGENT_COMMAND"
     --agent-cwd "$SCRIPT_DIR"
-    --agent-env "WORDLE_TOKEN_BUDGET=$BUDGET"
+    --agent-env "${AGENT_ENV[@]}"
     --agentic-reasoning-parser qwen3
     --agentic-tool-call-parser qwen3_coder
     --agentic-session-shard-count 2
@@ -192,5 +198,5 @@ if [[ "${DRY_RUN:-0}" == 1 ]]; then
 fi
 
 mkdir -p "$SAVE_DIR"
-python3 "$SCRIPT_DIR/agent.py" --prepare > "$SAVE_DIR/wordle.jsonl"
+"$WORDLE_PYTHON" "$SCRIPT_DIR/agent.py" --prepare > "$SAVE_DIR/wordle.jsonl"
 exec python3 -m relax.entrypoints.train "${args[@]}"
