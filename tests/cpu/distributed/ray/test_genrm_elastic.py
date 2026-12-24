@@ -556,19 +556,32 @@ def test_new_replica_absorbs_backlog_then_balances_outstanding_requests():
     assert pool.admit("b4", with_rank=True) == (*BASELINE, 0)
 
 
-def test_failed_start_releases_placement_while_sibling_waits(monkeypatch):
+@pytest.mark.parametrize("fail_once", [False, True])
+def test_failed_start_releases_placement_while_sibling_waits(monkeypatch, fail_once):
     pool = GenRMElasticPool(1, {0: BASELINE}, keep_partial=True)
     _, op = pool.reserve("out", 3, 10)
     released = Event()
-    monkeypatch.setattr("ray.util.remove_placement_group", lambda pg: released.set())
+    attempts = 0
+
+    def remove(pg):
+        nonlocal attempts
+        attempts += 1
+        if fail_once and attempts == 1:
+            raise TimeoutError("Placement removal timed out")
+        released.set()
+
+    monkeypatch.setattr("ray.util.remove_placement_group", remove)
     monkeypatch.setattr("ray.util.placement_group_table", lambda pg: {"state": "REMOVED"})
 
     def allocate(replica, deadline):
         if replica.rank == 1:
             replica.pg = object()
             raise RuntimeError("Model load failed after placement")
-        if not released.wait(3):
-            raise TimeoutError("The first placement still owns the only GPU block")
+        until = time.monotonic() + 3
+        while not released.wait(0.01):
+            pool.poll_scale_out(deadline)
+            if time.monotonic() >= until:
+                raise TimeoutError("The first placement still owns the only GPU block")
         start(replica, deadline)
 
     pool.execute(op, allocate)
@@ -576,6 +589,7 @@ def test_failed_start_releases_placement_while_sibling_waits(monkeypatch):
     assert result["status"] == "PARTIAL"
     assert result["failed_engines"] == ["engine_1"]
     assert result["engine_ids"] == ["engine_2"]
+    assert attempts == 1 + int(fail_once)
     assert pool.describe()["draining_replicas"] == 0
 
 
