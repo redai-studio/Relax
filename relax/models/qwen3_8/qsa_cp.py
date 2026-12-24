@@ -3,8 +3,8 @@
 """Opt-in local-query QSA and invocation-local MCore checkpoint replay.
 
 The replay tape belongs to a CheckpointFunction invocation, never to a layer.
-Only frozen indexer metadata and BlockMasks are retained; K/V stays
-differentiable.
+It can retain frozen routing and optional sparse operator outputs. Q/K/V are
+regenerated on the differentiable replay.
 """
 
 from __future__ import annotations
@@ -57,7 +57,10 @@ def _cached(kind: str, owner: object, build: Callable[[], Any]) -> Any:
 
 
 def _with_replay(function: Callable) -> Callable:
+    from torch._C import _autograd
+
     tape = _ReplayTape()
+    keep_graph = getattr(_autograd, "_get_current_graph_task_keep_graph", None)
 
     @wraps(function)
     def run(*args: Any, **kwargs: Any) -> Any:
@@ -65,8 +68,14 @@ def _with_replay(function: Callable) -> Callable:
         token = _active_tape.set(tape)
         try:
             result = function(*args, **kwargs)
-            if tape.replay and tape.cursor != len(tape.entries):
-                raise RuntimeError("QSA checkpoint replay did not consume all forward entries")
+            if tape.replay:
+                if tape.cursor != len(tape.entries):
+                    raise RuntimeError("QSA checkpoint replay did not consume all forward entries")
+                # The rebuilt graph now owns its inputs. The checkpoint closure
+                # can outlive backward in a Python cycle. Keep its cache only
+                # for retained graphs or engines without a lifetime query.
+                if keep_graph is not None and not keep_graph():
+                    tape.entries.clear()
             tape.replay = True
             return result
         finally:

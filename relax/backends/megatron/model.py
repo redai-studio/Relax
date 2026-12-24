@@ -745,6 +745,11 @@ def setup_model_and_optimizer(
         )
         for hook in get_post_model_hooks():
             hook(model)
+    if role == "actor" and getattr(args, "activation_offload_modules", None):
+        from .activation_offload import install
+
+        for chunk in model:
+            install(_unwrap_module(chunk), args.actor_num_gpus_per_node, modules=args.activation_offload_modules)
     synchronize_unsplit_forward(args)
     finalize_lora_models([_unwrap_module(chunk) for chunk in model], args)
     _validate_chunked_mtp_lora_head(args, model)

@@ -154,11 +154,21 @@ class _Attention(torch.autograd.Function):
         scale: float,
         config: Config,
         save_residual: bool,
+        replay: Any,
     ) -> torch.Tensor:
-        out = torch.empty_like(q)
-        lse = torch.empty((q.shape[1], q.shape[0]), device=q.device, dtype=torch.float32)
-        residual = torch.empty_like(q) if save_residual else None
-        launch("fwd", q, k, v, selection, plan, query_ids, scale, config, out=out, lse=lse, out_residual=residual)
+        if replay is not None and replay.recorded:
+            out, residual, lse = replay.load()
+            if out.shape != q.shape or out.dtype != q.dtype or out.device != q.device:
+                raise RuntimeError("QSA checkpoint replay has a different query layout")
+        else:
+            out = torch.empty_like(q)
+            lse = torch.empty((q.shape[1], q.shape[0]), device=q.device, dtype=torch.float32)
+            residual = torch.empty_like(q) if save_residual or replay is not None else None
+            launch("fwd", q, k, v, selection, plan, query_ids, scale, config, out=out, lse=lse, out_residual=residual)
+            if replay is not None:
+                replay.save(out, residual, lse)
+        # Re-enter this Function on replay so autograd sees the regenerated
+        # Q/K/V, including the residual needed for the original delta kernel.
         ctx.save_for_backward(q, k, v, out, residual, lse)
         ctx.args = selection, plan, query_ids, scale, config
         return out
@@ -174,7 +184,7 @@ class _Attention(torch.autograd.Function):
         args = (q, k, v, *ctx.args)
         launch("dq", *args, lse=lse, do=do, delta=delta, dq=dq)
         launch("dkv", *args, lse=lse, do=do, delta=delta, dk=dk, dv=dv)
-        return dq, dk, dv, None, None, None, None, None, None
+        return dq, dk, dv, None, None, None, None, None, None, None
 
 
 def qsa_fused_attention(
@@ -186,6 +196,8 @@ def qsa_fused_attention(
     query_ids: torch.Tensor | None,
     scale: float,
     config: Config | None = None,
+    *,
+    replay: Any = None,
 ) -> torch.Tensor:
     if query.shape[0] != plan.q_len:
         raise ValueError("Plan/query length mismatch")
@@ -205,4 +217,5 @@ def qsa_fused_attention(
         scale,
         config,
         torch.is_grad_enabled() and any(t.requires_grad for t in (query, key, value)),
+        replay,
     )
