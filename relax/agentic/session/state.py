@@ -833,6 +833,8 @@ class SessionForest:
         }
         if patch.get("response_parser"):
             turn["response_parser"] = patch["response_parser"]
+        if "visible_content_token_spans" in patch:
+            turn["visible_content_token_spans"] = copy.deepcopy(patch["visible_content_token_spans"])
         return turn
 
     def build_sample(

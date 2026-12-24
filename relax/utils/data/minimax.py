@@ -72,3 +72,78 @@ def render_agentic_prompt(
     if previous_token != tokenizer.eos_token_id:
         prefix = prefix.removesuffix(tokenizer.eos_token)
     return prompt[len(prefix) :], "", generation_prompt
+
+
+_RESPONSE_MARKERS = ("<mm:think>", "</mm:think>", "]<]minimax[>[", "<tool_call>", "</tool_call>", "[e~[")
+
+
+def visible_content_token_spans(
+    tokenizer: Any,
+    token_ids: list[int],
+    *,
+    chat_template_kwargs: dict[str, Any] | None = None,
+    generation_prompt: str | None = None,
+) -> list[tuple[int, int]] | None:
+    """Return half-open visible prose intervals on sampled MiniMax IDs."""
+    if not token_ids:
+        return []
+    get_vocab = getattr(tokenizer, "get_added_vocab", None)
+    if not callable(get_vocab):
+        return None
+    vocab = get_vocab()
+    markers = [vocab.get(text) for text in _RESPONSE_MARKERS]
+    if None in markers or len(set(markers)) != len(markers):
+        raise ValueError("The MiniMax tokenizer is missing a reasoning, tool-call, or end-of-turn boundary.")
+    think_open, think_close, namespace, tool_open, tool_close, eos = markers
+    end = token_ids.index(eos) if eos in token_ids else len(token_ids)
+    start = 0
+
+    def decode(ids: list[int]) -> str:
+        return tokenizer.decode(ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+
+    if generation_prompt is not None:
+        last_open = generation_prompt.rfind("<mm:think>")
+        last_close = generation_prompt.rfind("</mm:think>")
+        prefilled_think_open = last_open > last_close
+    else:
+        prefilled_think_open = (chat_template_kwargs or {}).get("thinking_mode") == "enabled"
+
+    if prefilled_think_open:
+        if think_close not in token_ids[:end]:
+            return []
+        start = token_ids.index(think_close, 0, end) + 1
+    else:
+        if think_close in token_ids[:end]:
+            close = token_ids.index(think_close, 0, end)
+            if think_open not in token_ids[:close] and not decode(token_ids[:close]).strip():
+                start = close + 1
+        if think_open in token_ids[start:end]:
+            if think_close not in token_ids[start:end]:
+                return []
+            start = token_ids.index(think_close, start, end) + 1
+
+    spans: list[tuple[int, int]] = []
+    in_tool = False
+    pos = start
+    while pos < end:
+        if token_ids[pos] != namespace:
+            pos += 1
+            continue
+        tag = pos + 1
+        while tag < end and token_ids[tag] not in (tool_open, tool_close):
+            text = decode([token_ids[tag]])
+            if not text or text.strip(" \t\r\n"):
+                break
+            tag += 1
+        if not in_tool and (tag == end or token_ids[tag] == tool_open):
+            if start < pos:
+                spans.append((start, pos))
+            in_tool = True
+        elif in_tool and tag < end and token_ids[tag] == tool_close:
+            start = tag + 1
+            in_tool = False
+        pos = tag + 1 if tag < end and token_ids[tag] in (tool_open, tool_close) else pos + 1
+
+    if not in_tool and start < end:
+        spans.append((start, end))
+    return spans
