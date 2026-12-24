@@ -337,8 +337,7 @@ def _matches_nccl_ib_hca(hca_name: str, nccl_ib_hca: str, port: str | None = Non
 
     def _hit(tok: str) -> bool:
         exact = list_exact or tok.startswith("=")
-        if tok.startswith("="):
-            tok = tok[1:]
+        tok = tok.removeprefix("=")
         if ":" in tok:
             base, req_port = tok.split(":", 1)
         else:

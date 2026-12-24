@@ -3,7 +3,7 @@
 import math
 import os
 from io import BytesIO
-from typing import Any, ByteString, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import av
 import librosa
@@ -48,7 +48,8 @@ VideoInput = Union[
     List["Image.Image"],
     Dict[str, "np.ndarray"],
     List[bytes],
-    ByteString,
+    bytes,
+    bytearray,
     str,
 ]
 
@@ -75,7 +76,7 @@ def video_smart_resize(
     - video_min_pixels, video_max_pixels: Optional pixel bounds.
     - max_ratio: Optional maximum allowed aspect ratio.
 
-    Returns
+    Returns:
     - Resized video as a `torch.Tensor` (float dtype).
     """
     video_max_pixels = (
@@ -113,7 +114,7 @@ def smart_video_nframes(
     total_frames = video_meta["total_num_frames"]
 
     nframes = info.get("nframes", total_frames / video_fps * fps)
-    nframes = min(min(max(nframes, min_frames), max_frames), total_frames)
+    nframes = min(max(nframes, min_frames), max_frames, total_frames)
     nframes = round(nframes / frame_factor) * frame_factor
 
     if not (frame_factor <= nframes and nframes <= total_frames):
@@ -141,7 +142,7 @@ def smart_audio_nframes(
     - audio: 1-D numpy array or None.
     - audio_meta: Metadata mapping with at least `fps` and `total_num_frames` keys.
 
-    Returns
+    Returns:
     - Tuple `(audio, meta)` where `audio` is the resampled numpy array (or None)
       and `meta` contains fps/sample counts or None if input audio is None.
     """
@@ -409,7 +410,7 @@ def fetch_video(
     - image_patch_size: Base patch size used to compute alignment and pixel limits.
     - use_audio_in_video: Whether to extract audio from the video track.
 
-    Returns
+    Returns:
     - Tuple `(processed_video, processed_video_meta, processed_audio, processed_audio_meta)`.
     """
     video_info = info["video"]
