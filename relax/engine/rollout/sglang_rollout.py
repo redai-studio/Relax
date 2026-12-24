@@ -8,6 +8,7 @@ import uuid
 from argparse import Namespace
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager, ExitStack, contextmanager
+from enum import Enum
 from itertools import groupby
 from time import monotonic
 from typing import Any
@@ -385,6 +386,16 @@ def _decode_rollout_indexer_topk(meta_info: dict[str, Any], num_rows: int) -> np
     return values.reshape(num_rows, values.size // num_rows)
 
 
+class _RetryableNetworkError(Enum):
+    """Response failures that require aborting the old RID before resampling."""
+
+    READ = httpx.ReadError
+    REMOTE_PROTOCOL = httpx.RemoteProtocolError
+
+
+_RETRYABLE_NETWORK_ERRORS = tuple(error.value for error in _RetryableNetworkError)
+
+
 async def _abort_for_resample(args: Namespace, url: str, rid: str) -> None:
     # Use a separate control connection even when all generation slots are busy.
     async with httpx.AsyncClient(trust_env=False) as client:
@@ -442,10 +453,10 @@ async def _post_generation(
                 headers=headers,
                 fail_fast_no_workers=router_recovery_enabled,
             )
-        except httpx.HTTPStatusError as error:
-            if not evaluation and is_expected_sglang_499(error):
+        except (httpx.HTTPStatusError, *_RETRYABLE_NETWORK_ERRORS) as error:
+            if isinstance(error, httpx.HTTPStatusError) and not evaluation and is_expected_sglang_499(error):
                 raise GenerationAborted from error
-            if is_router_upstream_failure(error):
+            if isinstance(error, _RETRYABLE_NETWORK_ERRORS) or is_router_upstream_failure(error):
                 rid = payload["rid"]
                 if (
                     resamples >= max_resamples
@@ -466,7 +477,8 @@ async def _post_generation(
                 payload = generation_retry_payload(payload, after_no_workers=False)
                 resamples += 1
                 logger.warning(
-                    "SGLang upstream send failed, resampling %d/%d after abort: %s -> %s",
+                    "SGLang generation failed (%s), resampling %d/%d after abort: %s -> %s",
+                    type(error).__name__,
                     resamples,
                     max_resamples,
                     rid,
