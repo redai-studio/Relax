@@ -1,0 +1,66 @@
+name: SpecForge
+
+on:
+  pull_request:
+    paths:
+      - "examples/specforge/**"
+      - "tests/cpu/examples/specforge/**"
+      - ".github/workflows/specforge.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  statuses: read
+
+concurrency:
+  group: specforge-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  runners:
+    uses: ./.github/workflows/select-runners.yml
+
+  specforge:
+    needs: runners
+    runs-on: >-
+      ${{ fromJSON(needs.runners.outputs.use-all-runners == 'true'
+          && '["self-hosted", "linux", "x64", "h20", "gpu"]'
+          || '["self-hosted", "linux", "x64", "h20", "gpu", "external"]') }}
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Reuse the Relax unit test image
+        id: dev
+        uses: ./.github/actions/prepare-image
+        with:
+          dockerfile: docker/Dockerfile.cu13
+          build-args: GPU_ARCH=hopper
+          hash-key: ${{ hashFiles('docker/Dockerfile.cu13', '.dockerignore', 'requirements.txt', 'docker/patch/**', 'docker/scripts/**', 'relax/backends/megatron/kernels/int4_qat/**', '.github/actions/prepare-image/action.yml') }}
+
+      - name: Build the example image and run CPU tests
+        env:
+          DEV_IMAGE_ID: ${{ steps.dev.outputs.image-id }}
+        run: |
+          set -euo pipefail
+          base="relaxrl:specforge-base-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          image="relaxrl:specforge-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          trap 'docker image rm "$image" "$base" || true' EXIT
+          docker tag "$DEV_IMAGE_ID" "$base"
+          export HTTP_PROXY="${HTTP_PROXY:-${http_proxy:-}}"
+          export HTTPS_PROXY="${HTTPS_PROXY:-${https_proxy:-}}"
+          export NO_PROXY="${NO_PROXY:-${no_proxy:-}}"
+          DOCKER_BUILDKIT=1 docker build --builder default --load --tag "$image" \
+            --build-arg HTTP_PROXY --build-arg HTTPS_PROXY --build-arg NO_PROXY \
+            --build-arg RELAX_DEV_IMAGE="$base" examples/specforge/docker
+          docker run --pull never --rm --init \
+            -e CUDA_VISIBLE_DEVICES= -e NVIDIA_VISIBLE_DEVICES=void \
+            -e OMP_NUM_THREADS=1 -e MKL_NUM_THREADS=1 -e OPENBLAS_NUM_THREADS=1 \
+            -v "$GITHUB_WORKSPACE:/workspace/Relax:ro" -w /workspace/Relax \
+            --entrypoint bash "$image" -euc '
+              export LD_LIBRARY_PATH="${CUDA_HOME}/compat${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+              python -c "import specforge.application, specforge.distributed, specforge.modeling.target.target_utils, specforge.training.schedule"
+              python -m pytest -p no:cacheprovider -q -ra tests/cpu/examples/specforge
+            '
