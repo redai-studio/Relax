@@ -554,9 +554,12 @@ async def test_scale_wait_with_short_deadline(outcome, monkeypatch):
     judge.genrm_managers = {"judge": manager}
     manager.request_scale.remote.return_value = {"status": "PENDING", "request_id": "op"}
 
-    if outcome == "shared":
+    if outcome in {"late", "shared"}:
+        # A loop timer can fire before the monotonic deadline check (e.g. uvloop rounds to ms).
         clock = Mock(return_value=0.0)
         monkeypatch.setitem(judge._scale.__globals__, "time", SimpleNamespace(monotonic=clock))
+
+    if outcome == "shared":
 
         async def admit(*args):
             clock.return_value = 0.12

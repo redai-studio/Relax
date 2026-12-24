@@ -54,6 +54,23 @@ GENRM_SERVE_MAX_ONGOING_REQUESTS = Envs.GENRM_SERVE_MAX_ONGOING_REQUESTS
 _GENRM_HTTP_MAX_CONNECTIONS = 2048
 
 
+async def _wait_for_scale_rpc(ref, timeout: float | None) -> dict | None:
+    if timeout is None:
+        return await ref
+    # wait_for can return a value from an RPC that suppressed cancellation.
+    # Decide the timeout before cancelling, even if the event loop timer fired early.
+    task = asyncio.ensure_future(ref)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+        if not done:
+            raise asyncio.TimeoutError
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        task.cancel()
+        task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+        raise
+    return task.result()
+
+
 def _validate_genrm_concurrency(max_ongoing_requests: int) -> None:
     """Reject pool oversubscription before allocating GenRM engines."""
     if not 0 < max_ongoing_requests <= _GENRM_HTTP_MAX_CONNECTIONS:
@@ -523,7 +540,7 @@ class GenRM(Base):
         try:
             timeout = remaining() if request.wait else None
             receipt = manager.request_scale.remote(direction, request.num_replicas, request.timeout_secs, **options)
-            result = await asyncio.wait_for(receipt, timeout)
+            result = await _wait_for_scale_rpc(receipt, timeout)
             request_id = result.get("request_id")
             if request.wait:
                 remaining()
@@ -536,7 +553,7 @@ class GenRM(Base):
                 while not is_scale_request_terminal(f"scale_{direction}", result["status"]):
                     await asyncio.sleep(min(interval, remaining()))
                     timeout = remaining()
-                    result = await asyncio.wait_for(manager.get_scale_status.remote(direction, request_id), timeout)
+                    result = await _wait_for_scale_rpc(manager.get_scale_status.remote(direction, request_id), timeout)
                     remaining()  # A late terminal result must not beat the timeout callback.
                     if result is None:
                         raise HTTPException(status_code=404, detail=f"Unknown GenRM operation {request_id}")
