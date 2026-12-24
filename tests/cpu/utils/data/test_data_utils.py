@@ -343,3 +343,24 @@ def test_length_filters_use_native_ids_instead_of_rendered_text():
     assert not data_utils.check_sample_length(native, tokenize_characters, None, 30)
     assert data_utils.check_sample_length(native, tokenize_characters, None, 31)
     assert data_utils.filter_long_prompts([native, plain], tokenize_characters, None, 30) == [plain]
+
+
+def test_resolve_path_plan_and_read_file_expand_directories_in_unquoted_lists(tmp_path):
+    data_dir = tmp_path / "dir_a"
+    data_dir.mkdir()
+    file_a = data_dir / "a.jsonl"
+    file_b = data_dir / "b.jsonl"
+    extra = tmp_path / "extra.jsonl"
+    file_a.write_text('{"text": "a0"}\n', encoding="utf-8")
+    file_b.write_text('{"text": "b0"}\n', encoding="utf-8")
+    extra.write_text('{"text": "extra0"}\n{"text": "extra1"}\n', encoding="utf-8")
+
+    spec = f"[{data_dir}, {extra}]@[1:3]"
+    paths, row_slice = data_utils.resolve_path_plan(spec)
+    assert paths == [str(file_a), str(file_b), str(extra)]
+    assert row_slice == slice(1, 3)
+    assert list(data_utils.read_file(spec)) == [{"text": "b0"}, {"text": "extra0"}]
+
+    tuple_paths, tuple_slice = data_utils.resolve_path_plan(f"({data_dir}, {extra})")
+    assert tuple_paths == [str(file_a), str(file_b), str(extra)]
+    assert tuple_slice is None
