@@ -8,7 +8,7 @@
 | `.github/actions/ci-commands/` | Comment commands using workflow `GITHUB_TOKEN` |
 | `.github/workflows/pr-welcome.yml` | Resolve PRs, publish runner pool decisions and label new PRs |
 | `.github/workflows/select-runners.yml` | Choose the runner pool for unit and integration tests |
-| `.github/workflows/scale-runners.yml` | Adjust the `external` labels on repository runners every ten minutes |
+| `.github/workflows/scale-runners.yml` | Adjust the `external` labels on repository runners every 20 minutes |
 | `.github/ci/scale-runners.mjs` | Measure demand and plan label changes separately for H20 and 910C |
 | `.github/actions/pr-welcome/` | Welcome publisher, live merge requirements and bilingual Markdown template |
 | `.github/workflows/review-signal.yml` | Unprivileged review event relay; consumers subscribe to `Review Signal` via `workflow_run` |
@@ -41,14 +41,16 @@ Each unit or integration test workflow selects its runner pool once in **Select 
 
 ## Scaling external runners
 
-**Scale external runners** runs on the default branch every ten minutes. For each hardware pool it counts queued and running jobs from the latest unit and integration test attempts, including CPU jobs on H20. Each internal job reserves one slot in the calculation. The remaining online runners can serve external demand, with at least one shared runner per online pool. For example, four internal H20 jobs and ten external jobs on twelve runners yield eight shared runners.
+**Scale external runners** is scheduled on the default branch every 20 minutes at :03, :23 and :43. It calculates `max(1, online runners - queued internal jobs - running internal jobs)` separately for H20 and 910C, skipping pools with no online runners. Counts come from the latest unit and integration test attempts, including CPU jobs on H20. External job counts are logged for visibility only. With 12 online H20 runners and three internal jobs, nine runners stay shared even when the external queue is empty.
 
-The workflow sorts online runners in each pool by name in numeric order and shares the first N, regardless of whether they are busy. With all H20 runners online, three shared slots use M01 R01–R03. A seventh slot uses M02 R01. The workflow adds labels before removing them and leaves running jobs alone. A shared runner can still pick up internal jobs. Accelerator locks can limit concurrency on the same host.
+The workflow sorts online runners in each pool by name in numeric order and shares the first N, regardless of whether they are busy. With all H20 runners online, three shared slots use M01 R01–R03. A seventh slot uses M02 R01. This keeps labels stable as jobs start and finish. An internal job can occupy a shared runner while an unshared runner sits idle. Accelerator locks can also limit concurrency on the same host.
+
+An external burst can fill every shared runner before the next check. New internal jobs can use any compatible runner but may have to wait for a job to finish. The workflow adds labels before removing them. Label changes affect future assignments and never interrupt running jobs. GitHub can [delay or drop scheduled runs](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule), so the wait can exceed 20 minutes.
 
 Run **Scale external runners** manually on the default branch with `dry-run` enabled to inspect the counts and planned changes. Disable `dry-run` to apply immediately. Verify the labels under **Settings → Actions → Runners**. A label write failure stops changes to that pool for the current run. The workflow finishes the other pool and reports all failed pools. The next run reads the current labels and retries outstanding changes.
 
 ## Validation
 
-Use Node.js 24 for ESM checks and run `pre-commit run --all-files`. Validate changed workflows and render the welcome template after editing it. The oxfmt hook uses `ShigureLab/oxfmt-pre-commit-mirror`; its version and file scope are configured in `.pre-commit-config.yaml`.
+Use Node.js 24 for ESM checks, run `node --test .github/ci/scale-runners.test.mjs` for runner scaling and run `pre-commit run --all-files`. Validate changed workflows and render the welcome template after editing it. The oxfmt hook uses `ShigureLab/oxfmt-pre-commit-mirror`; its version and file scope are configured in `.pre-commit-config.yaml`.
 
 After deploying to the default branch, verify welcome publishing, command permissions, rerun/cancel, contributor labels and runner selection on a disposable draft PR. Local checks do not establish live token permissions or GPU/NPU execution.
