@@ -15,7 +15,6 @@ from typing import Any, Callable, Iterable, Optional
 import torch
 
 from relax.engine.sft.dataset.chat_template import (
-    _is_muse_glimmer_chat_template,
     _merge_per_sample_kwargs,
     align_glm_sft_media,
     qwen4_chat_messages,
@@ -50,6 +49,7 @@ from relax.utils.data.kimi_k3 import (
     make_kimi_k3_sft_request,
 )
 from relax.utils.data.minimax import minimax_image_token_wrappers
+from relax.utils.data.muse_glimmer import muse_glimmer_media_token_wrappers
 from relax.utils.data.qwen4 import qwen4_chat_encoder
 from relax.utils.data.streaming_dataset import CompositeStreamingReader, IndexManager, PrefetchBuffer, StreamingReader
 from relax.utils.env import Envs
@@ -1268,7 +1268,7 @@ class SFTStreamingDataset:
                         "return_tensors": "pt",
                         "add_special_tokens": False,
                     }
-                elif _muse_glimmer_media_token_wrappers(self.tokenizer, self._pad_token_ids):
+                elif muse_glimmer_media_token_wrappers(self.tokenizer, self._pad_token_ids):
                     # Muse Glimmer's chat template already emits BOS; suppress duplicate
                     # special tokens when expanding <|patch|> inside the processor.
                     processor_kwargs = {
@@ -1391,7 +1391,7 @@ class SFTStreamingDataset:
                 pad_token_ids=self._pad_token_ids,
                 media_token_wrappers=self._minimax_image_wrappers
                 or _gemma4_media_token_wrappers(self.tokenizer, self._pad_token_ids)
-                or _muse_glimmer_media_token_wrappers(self.tokenizer, self._pad_token_ids),
+                or muse_glimmer_media_token_wrappers(self.tokenizer, self._pad_token_ids),
                 require_media_wrappers=bool(self._minimax_image_wrappers),
             )
         if self.require_response and self.task_type == "causal_lm" and not raw_text_concat_enabled():
@@ -1539,34 +1539,6 @@ def _to_long_tensor(ids: Any) -> torch.Tensor:
     if t.dim() != 1:
         raise ValueError(f"Expected 1D ids tensor, got shape {tuple(t.shape)}")
     return t.long()
-
-
-def _muse_glimmer_media_token_wrappers(
-    tokenizer: Any, pad_token_ids: frozenset[int]
-) -> dict[int, tuple[int, int] | tuple[int, int, bool]]:
-    template = getattr(tokenizer, "chat_template", None)
-    if not _is_muse_glimmer_chat_template(template) or not hasattr(tokenizer, "convert_tokens_to_ids"):
-        return {}
-    unk_id = getattr(tokenizer, "unk_token_id", None)
-
-    def _valid(tid: Any) -> bool:
-        return tid is not None and (unk_id is None or tid != unk_id)
-
-    wrappers: dict[int, tuple[int, int] | tuple[int, int, bool]] = {}
-    image_id = tokenizer.convert_tokens_to_ids("<|patch|>")
-    img_start = tokenizer.convert_tokens_to_ids("<|image_start|>")
-    img_end = tokenizer.convert_tokens_to_ids("<|image_end|>")
-    if image_id in pad_token_ids and all(_valid(t) for t in (image_id, img_start, img_end)):
-        wrappers[image_id] = (img_start, img_end)
-
-    video_id = tokenizer.convert_tokens_to_ids("<|video|>")
-    vid_start = tokenizer.convert_tokens_to_ids("<|vid_start|>")
-    vid_end = tokenizer.convert_tokens_to_ids("<|vid_end|>")
-    if video_id in pad_token_ids and all(_valid(t) for t in (video_id, vid_start, vid_end)):
-        # Muse Glimmer interleaves frame timestamp text between <|vid_start|> and <|vid_end|>.
-        wrappers[video_id] = (vid_start, vid_end, True)
-
-    return wrappers
 
 
 def _gemma4_media_token_wrappers(tokenizer: Any, pad_token_ids: frozenset[int]) -> dict[int, tuple[int, int]]:

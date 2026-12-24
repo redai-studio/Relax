@@ -12,52 +12,10 @@ from relax.utils.logging_utils import get_logger
 logger = get_logger(__name__)
 
 _ANSWER = re.compile(r"<answer>(.*?)</answer>", re.DOTALL)
-_MUSE_CHANNEL_PREFIXES = (
-    " to=self<|message|>",
-    " to=user<|message|>",
-    " to=tool_call<|message|>",
-    " to=commentary<|message|>",
-    "<|start|>assistant to=",
-)
-_MUSE_CHANNEL_HEADER_RE = re.compile(r"(?:^|<\|start\|>assistant) to=([a-z_]+)<\|message\|>")
-
-
-def _extract_muse_user_response(response: str) -> str | None:
-    """Extract the single user-facing channel for Muse-Glimmer recipient-channel outputs.
-
-    Returns ``None`` for non-Muse responses (leaving the standard verification path
-    untouched), or ``""`` when a Muse-formatted output is missing ``to=user`` or emits
-    multiple ``to=user`` channels (which must be rejected with reward 0.0).
-    """
-    if not response.startswith(_MUSE_CHANNEL_PREFIXES):
-        return None
-    matches = list(_MUSE_CHANNEL_HEADER_RE.finditer(response))
-    if not matches:
-        return ""
-    user_messages: list[str] = []
-    for idx, match in enumerate(matches):
-        recipient = match.group(1)
-        if recipient != "user":
-            continue
-        body_start = match.end()
-        body_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(response)
-        body = response[body_start:body_end]
-        for end_tok in ("<|eot|>", "<|eom|>", "<|end|>"):
-            if end_tok in body:
-                body = body.split(end_tok, 1)[0]
-        user_messages.append(body.strip())
-    if len(user_messages) != 1:
-        return ""
-    return user_messages[0]
 
 
 def get_openr1mm_rule_based_reward(response: str, label: str) -> float:
     """Preserve the original symbolic verification and XML string fallback."""
-    muse_user = _extract_muse_user_response(response)
-    if muse_user is not None:
-        if not muse_user:
-            return 0.0
-        response = muse_user
     if response.count("</think>") > 1 or response.count("<answer>") > 1 or response.count("</answer>") > 1:
         return 0.0
 

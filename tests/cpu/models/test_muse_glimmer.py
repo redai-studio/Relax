@@ -10,19 +10,19 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from relax.engine.sft.dataset.chat_template import (
-    _is_muse_glimmer_chat_template,
-    _normalize_muse_glimmer_messages,
-)
-from relax.engine.sft.dataset.streaming import (
-    _expand_loss_mask_via_alignment,
-    _muse_glimmer_media_token_wrappers,
-)
+from relax.engine.sft.dataset.streaming import _expand_loss_mask_via_alignment
 from relax.models.muse_glimmer.config import MuseGlimmerVisionConfig
 from relax.models.muse_glimmer.flops import estimate_muse_glimmer_flops
 from relax.models.muse_glimmer.model import (
     MuseGlimmerVisionRotaryEmbedding,
     bilinear_indices_and_weights,
+)
+from relax.utils.data.muse_glimmer import (
+    extract_muse_user_response,
+    is_muse_glimmer_chat_template,
+    muse_glimmer_media_token_wrappers,
+    muse_openr1mm_reward_func,
+    normalize_muse_glimmer_messages,
 )
 
 
@@ -160,9 +160,9 @@ def test_bilinear_pos_encoding_ij_vs_xy():
 
 
 def test_atem_chat_template_normalization():
-    assert _is_muse_glimmer_chat_template("<|start|>assistant to=self<|message|>")
-    assert _is_muse_glimmer_chat_template("<atem:function_calls>")
-    assert not _is_muse_glimmer_chat_template("<|im_start|>assistant\n")
+    assert is_muse_glimmer_chat_template("<|start|>assistant to=self<|message|>")
+    assert is_muse_glimmer_chat_template("<atem:function_calls>")
+    assert not is_muse_glimmer_chat_template("<|im_start|>assistant\n")
 
     msgs = [
         {"role": "user", "content": "Find the text"},
@@ -173,7 +173,7 @@ def test_atem_chat_template_normalization():
         {"role": "tool", "content": "<observation>Cropped ok</observation>"},
         {"role": "assistant", "content": "<think>Now I see it.</think><response>A</response>"},
     ]
-    norm = _normalize_muse_glimmer_messages(msgs)
+    norm = normalize_muse_glimmer_messages(msgs)
     assert norm[1]["reasoning_content"] == "Need to zoom in."
     assert norm[1]["content"] == ""
     assert norm[1]["tool_calls"] == [
@@ -198,7 +198,7 @@ def test_muse_glimmer_media_token_wrapper_alignment():
 
     tok = DummyTok()
     pad_ids = frozenset({200092})
-    wrappers = _muse_glimmer_media_token_wrappers(tok, pad_ids)
+    wrappers = muse_glimmer_media_token_wrappers(tok, pad_ids)
     assert wrappers == {200092: (200093, 200094)}
 
     short_ids = torch.tensor([1, 200092, 2, 3, 4], dtype=torch.long)
@@ -297,10 +297,8 @@ def test_provider_uneven_pp_layout_and_pipeline_dtype():
 
 
 def test_muse_glimmer_video_alignment_with_timestamps():
-    from relax.engine.sft.dataset.streaming import (
-        _expand_loss_mask_via_alignment,
-        _muse_glimmer_media_token_wrappers,
-    )
+    from relax.engine.sft.dataset.streaming import _expand_loss_mask_via_alignment
+    from relax.utils.data.muse_glimmer import muse_glimmer_media_token_wrappers
 
     class _DummyTok:
         chat_template = "<|start|>assistant to=self<|message|>"
@@ -318,7 +316,7 @@ def test_muse_glimmer_video_alignment_with_timestamps():
             return self._map.get(tok, 0)
 
     pad_ids = frozenset({200080, 200091})
-    wrappers = _muse_glimmer_media_token_wrappers(_DummyTok(), pad_ids)
+    wrappers = muse_glimmer_media_token_wrappers(_DummyTok(), pad_ids)
 
     # short: [10, <|video|>, 20, 30, 40]  (mask: [0, 0, 0, 1, 1])
     short_ids = torch.tensor([10, 200091, 20, 30, 40])
@@ -648,7 +646,7 @@ def test_atem_chat_template_normalization_multimodal_list_content():
         {"role": "tool", "content": [{"type": "image"}, {"type": "text", "text": "ok"}]},
         {"role": "assistant", "content": [{"type": "text", "text": "<think>Done.</think><response>B</response>"}]},
     ]
-    norm = _normalize_muse_glimmer_messages(msgs)
+    norm = normalize_muse_glimmer_messages(msgs)
     assert norm[1]["reasoning_content"] == "Zoom in."
     assert norm[1]["tool_calls"] == [{"type": "function", "function": {"name": "crop", "arguments": {"x": 1}}}]
     assert norm[2]["name"] == "crop"
@@ -664,7 +662,7 @@ def test_muse_glimmer_media_wrappers_gated_by_chat_template():
         def convert_tokens_to_ids(self, tok: str):
             return {"<|patch|>": 10, "<|image_start|>": 11, "<|image_end|>": 12}.get(tok)
 
-    assert _muse_glimmer_media_token_wrappers(_NonMuseTok(), frozenset({10})) == {}
+    assert muse_glimmer_media_token_wrappers(_NonMuseTok(), frozenset({10})) == {}
 
 
 def test_opensearch_extract_calls_rejects_malformed_atem_and_to_tool_call():
@@ -744,41 +742,44 @@ def test_sglang_rollout_sanitizes_processor_media_tokens():
 
 
 def test_openr1mm_reward_extracts_muse_user_channel():
-    """OpenR1-MM rule reward parses Muse recipient channels strictly (direct to=user, single user, reject tool-only)."""
-    from relax.engine.rewards.openr1mm import _extract_muse_user_response, get_openr1mm_rule_based_reward
+    """Muse custom-rm OpenR1-MM adapter parses recipient channels strictly without modifying core openr1mm."""
+    args = SimpleNamespace()
+
+    def _score(response: str, label: str) -> float:
+        return muse_openr1mm_reward_func(args, SimpleNamespace(response=response, label=label))
 
     # Standard self -> user transition ignores <answer> drafts in to=self
     muse_resp = (
         " to=self<|message|>Let's check: 12 - 8 = 4. Draft: <answer>4</answer>."
         "<|eom|><|start|>assistant to=user<|message|><answer>4</answer><|eot|>"
     )
-    assert _extract_muse_user_response(muse_resp) == "<answer>4</answer>"
-    assert get_openr1mm_rule_based_reward(muse_resp, "<think>12-8=4</think><answer>4</answer>") == 1.0
+    assert extract_muse_user_response(muse_resp) == "<answer>4</answer>"
+    assert _score(muse_resp, "<think>12-8=4</think><answer>4</answer>") == 1.0
 
     # Direct to=user without prior thinking is parsed cleanly
     direct_user = " to=user<|message|>42<|eot|>"
-    assert _extract_muse_user_response(direct_user) == "42"
-    assert get_openr1mm_rule_based_reward(direct_user, "<answer>42</answer>") == 1.0
+    assert extract_muse_user_response(direct_user) == "42"
+    assert _score(direct_user, "<answer>42</answer>") == 1.0
 
     # Truncated to=self without to=user scores 0.0
     truncated = " to=self<|message|>Draft <answer>4</answer> still thinking..."
-    assert _extract_muse_user_response(truncated) == ""
-    assert get_openr1mm_rule_based_reward(truncated, "<answer>4</answer>") == 0.0
+    assert extract_muse_user_response(truncated) == ""
+    assert _score(truncated, "<answer>4</answer>") == 0.0
 
     # Tool-call-only without to=user scores 0.0
     tool_only = " to=tool_call<|message|><answer>blue</answer><|eom|>"
-    assert _extract_muse_user_response(tool_only) == ""
-    assert get_openr1mm_rule_based_reward(tool_only, "<answer>blue</answer>") == 0.0
+    assert extract_muse_user_response(tool_only) == ""
+    assert _score(tool_only, "<answer>blue</answer>") == 0.0
 
     # Multiple to=user channels are rejected (prevents bypassing duplicate-answer check)
     dup_user = (
         " to=user<|message|><answer>wrong</answer><|eom|>"
         "<|start|>assistant to=user<|message|><answer>4</answer><|eot|>"
     )
-    assert _extract_muse_user_response(dup_user) == ""
-    assert get_openr1mm_rule_based_reward(dup_user, "<answer>4</answer>") == 0.0
+    assert extract_muse_user_response(dup_user) == ""
+    assert _score(dup_user, "<answer>4</answer>") == 0.0
 
     # Non-Muse responses are untouched even if they contain control-like substrings later
     non_muse = "<think>ok</think><answer>wrong</answer><|start|>assistant to=user<|message|><answer>4</answer>"
-    assert _extract_muse_user_response(non_muse) is None
-    assert get_openr1mm_rule_based_reward(non_muse, "<answer>4</answer>") == 0.0
+    assert extract_muse_user_response(non_muse) is None
+    assert _score(non_muse, "<answer>4</answer>") == 0.0
