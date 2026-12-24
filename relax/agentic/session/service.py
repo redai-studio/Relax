@@ -1612,8 +1612,8 @@ class _SessionRecord:
     resources: SessionResources | None = None
     process_launch_attempted: bool = False
     eager_timeout_active: bool = False
-    finish_task: "asyncio.Task[None]" | None = None
-    cleanup_task: "asyncio.Task[None]" | None = None
+    finish_task: asyncio.Task[None] | None = None
+    cleanup_task: asyncio.Task[None] | None = None
     cleanup_retry: asyncio.TimerHandle | None = None
     cleanup_retry_delay_s: float = 0.0
     cleanup_initialized: bool = False
