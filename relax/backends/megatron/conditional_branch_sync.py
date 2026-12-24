@@ -49,7 +49,7 @@ def _rank0_log_info(message: str) -> None:
 
 
 def _uses_fsdp_param_gather(args: argparse.Namespace) -> bool:
-    return getattr(args, "use_megatron_fsdp", False) and getattr(args, "data_parallel_sharding_strategy", None) in (
+    return args.use_megatron_fsdp and args.data_parallel_sharding_strategy in (
         "optim",
         "optim_grads",
         "optim_grads_params",
@@ -205,9 +205,7 @@ def install_conditional_branch_sync(args: argparse.Namespace, model: torch.nn.Mo
     if getattr(model, "_relax_conditional_branch_sync_installed", False):
         return
     fsdp_gather = _uses_fsdp_param_gather(args)
-    if not (
-        fsdp_gather or getattr(args, "overlap_param_gather", False) or getattr(args, "overlap_grad_reduce", False)
-    ):
+    if not (fsdp_gather or args.overlap_param_gather or args.overlap_grad_reduce):
         return
     if not _is_qwen3vl_with_conditional_vision(model):
         return
@@ -234,11 +232,7 @@ def install_conditional_branch_sync(args: argparse.Namespace, model: torch.nn.Mo
         local_active = _has_local_vision_input(forward_args, forward_kwargs)
         # Overlapped gradient reduction learns hook counts in the first batch,
         # so every rank must run vision even when the whole batch is text.
-        needs_vision = (
-            fsdp_gather
-            or getattr(args, "overlap_grad_reduce", False)
-            or _dp_any(local_active, self.pg_collection.dp, device)
-        )
+        needs_vision = fsdp_gather or args.overlap_grad_reduce or _dp_any(local_active, self.pg_collection.dp, device)
         dependency = _run_dummy_vision(self, device) if needs_vision and not local_active else None
 
         output = original_forward(*forward_args, **forward_kwargs)

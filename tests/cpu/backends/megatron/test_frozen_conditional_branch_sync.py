@@ -33,7 +33,9 @@ def test_frozen_vision_sync_checks_projection_and_preserves_forward(monkeypatch,
     model = _Model()
     monkeypatch.setattr(_MODULE, "_is_qwen3vl_with_conditional_vision", lambda _: True)
     monkeypatch.setattr(_MODULE, "_rank0_log_info", lambda _: None)
-    _MODULE.install_conditional_branch_sync(SimpleNamespace(overlap_param_gather=True), model)
+    _MODULE.install_conditional_branch_sync(
+        SimpleNamespace(use_megatron_fsdp=False, overlap_param_gather=True, overlap_grad_reduce=False), model
+    )
     wrapper = model.forward
     # Freeze after installation, matching the provider/name-based freeze order.
     for parameter in model.vision_model.parameters():
@@ -128,7 +130,12 @@ def test_frozen_fsdp_skips_dummy_only_during_embedding_replay(monkeypatch):
     monkeypatch.setattr(sys.modules[__name__], "reorganize_inputs", lambda *_: None, raising=False)
     monkeypatch.setattr(_MODULE, "_is_qwen3vl_with_conditional_vision", lambda _: True)
     monkeypatch.delenv("RELAX_DISABLE_VISION_BRANCH_SYNC", raising=False)
-    args = SimpleNamespace(use_megatron_fsdp=True, data_parallel_sharding_strategy="optim_grads_params")
+    args = SimpleNamespace(
+        use_megatron_fsdp=True,
+        data_parallel_sharding_strategy="optim_grads_params",
+        overlap_grad_reduce=False,
+        overlap_param_gather=False,
+    )
     model = Model()
     _MODULE.install_conditional_branch_sync(args, model)
     model.vision_model.requires_grad_(False)
