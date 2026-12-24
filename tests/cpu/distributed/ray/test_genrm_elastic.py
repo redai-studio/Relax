@@ -86,13 +86,15 @@ def test_drain_wakes_on_finish_or_shutdown(pool, expanded, stop, monkeypatch):
     with ThreadPoolExecutor(1) as worker:
         done = worker.submit(pool.execute, op, start)
         assert waiting.wait(2) and pool.status("in", op)["status"] == "DRAINING"
-        assert pool.admit("new") == BASELINE
+        assert [pool.admit(rid) for rid in ("new", "new2")] == [BASELINE, BASELINE]
+        expanded.retire_elastic.assert_not_called()
         if stop:
             pool.stop_admission()
         else:
             pool.finish("busy")
         done.result(timeout=2)
     assert pool.status("in", op)["status"] == ("FAILED" if stop else "COMPLETED")
+    assert expanded.retire_elastic.call_count == (0 if stop else 1)
 
 
 @pytest.mark.parametrize("evicted", [False, True])
@@ -202,6 +204,7 @@ def test_parallel_rollback_with_eviction_or_late_placement(monkeypatch, keep, ev
     assert set(slots) == {0, 1}
     assert result["status"] == ("PARTIAL" if keep else "FAILED")
     assert result["failed_engines"] == ["engine_3"]
+    assert result["current_replicas"] == (3 if keep else 1)
     assert all(b.retire_elastic.call_count == int(not keep) for b in slots.values())
     if evicted:
         assert routes[0] == BASELINE and (routes[1] != BASELINE) == keep
@@ -413,6 +416,9 @@ async def test_lease_returns_late_admission_and_fences_only_uncertain_delivery(e
     rid = manager.admit_genrm_request.remote.call_args.args[0]
     if error is asyncio.CancelledError:
         task.cancel()
+        await asyncio.sleep(0)  # Deliver cancellation to the lease holder.
+        await asyncio.sleep(0)  # Let its shielded release start before admission completes.
+        manager.finish_genrm_request.remote.assert_not_awaited()
     pending.set_result(EXTRA)
     with pytest.raises(error):
         await asyncio.wait_for(task, 2)

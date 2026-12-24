@@ -144,7 +144,7 @@ def test_genrm_shutdown_requires_session_exit_within_deadline(patched, monkeypat
 
 @pytest.mark.parametrize("idle,healthy", [(True, True), (True, False), (False, True)])
 def test_recovery_requires_http_drain_and_healthy_generation(patched, idle, healthy):
-    patched(flush_statuses=[200])
+    requests, _ = patched()
     engine = _make_engine()
     engine.requires_elastic_retirement = Mock(return_value=False)
     engine.elastic_server_alive = Mock(return_value=True)
@@ -153,6 +153,7 @@ def test_recovery_requires_http_drain_and_healthy_generation(patched, idle, heal
     engine.continue_generation = Mock()
     engine.health_generate = Mock(return_value=healthy)
     assert engine.recover_elastic(["lost"], timeout=10) == (idle and healthy)
+    assert engine.pause_generation.called and requests.calls == ["flush_cache"]
     assert engine.continue_generation.called == engine.health_generate.called == idle
 
 
