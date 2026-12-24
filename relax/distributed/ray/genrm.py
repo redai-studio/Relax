@@ -20,6 +20,7 @@ from relax.distributed.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST, Loc
 from relax.utils.env import Envs
 from relax.utils.http_utils import init_http_client
 from relax.utils.logging_utils import get_logger
+from relax.utils.utils import get_ray_accelerator_kwargs
 
 
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -117,7 +118,7 @@ class GenRMManager(MultiEngineManager):
         shared_with_rollout = getattr(self.args, "_genrm_colocate_with_rollout", False)
         default_ray_num_gpus = 0.1 if shared_with_rollout else 0.2
         num_gpus = getattr(self.args, "genrm_ray_num_gpus", default_ray_num_gpus)
-        return {"num_cpus": num_gpus, "num_gpus": num_gpus}
+        return {"num_cpus": num_gpus, **get_ray_accelerator_kwargs(num_gpus)}
 
     def _build_engine_env_vars(self) -> dict[str, str]:
         env_vars = {name: "1" for name in NOSET_VISIBLE_DEVICES_ENV_VARS_LIST} | {
