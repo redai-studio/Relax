@@ -643,7 +643,20 @@ class AutoscalerService(Base):
                     url += "?" + urlencode({"model_name": self.config.genrm_model})
 
                 async with self._http_session.get(url) as response:
-                    if response.status == 200:
+                    if response.status == 404 and self.config.genrm_model is not None:
+                        # Only a model-specific "unknown operation" confirms
+                        # a lost history entry, not a transient gateway 404.
+                        data = await response.json()
+                        if data.get("detail") == f"Unknown GenRM operation {req['request_id']}":
+                            req["missing_polls"] = req.get("missing_polls", 0) + 1
+                            if req["missing_polls"] >= 3:
+                                req.update(status="UNKNOWN", error_message=data["detail"], completed_at=time.time())
+                                completed.append(req)
+                                logger.warning(
+                                    "Rechecking GenRM capacity after losing operation %s", req["request_id"]
+                                )
+                    elif response.status == 200:
+                        req.pop("missing_polls", None)
                         data = await response.json()
                         new_status = data.get("status")
                         req["status"] = new_status
@@ -666,10 +679,10 @@ class AutoscalerService(Base):
             if (
                 self.config.genrm_model is not None
                 and req.get("action", "scale_out") == "scale_out"
-                and req.get("status") in {"ACTIVE", "PARTIAL"}
+                and req.get("status") in {"ACTIVE", "PARTIAL", "UNKNOWN"}
             ):
-                # Loading can outlast the entire cooldown. PARTIAL also
-                # publishes new engines even when older ones have disappeared.
+                # Loading can outlast cooldown. Partial or lost operations
+                # may also have published new engines.
                 self._state.last_scale_time = req.setdefault("completed_at", time.time())
                 self._state.last_scale_action = ScalingAction.SCALE_OUT
                 self.decision_engine.reset_condition_trackers()

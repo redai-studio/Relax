@@ -78,6 +78,7 @@ class GenRMLease:
     dispatched: bool = False
     terminal: bool = False
     interrupted: bool = False
+    rank: int | None = None
 
     @property
     def url(self) -> str:
@@ -100,10 +101,11 @@ class GenRMLease:
 
 
 @asynccontextmanager
-async def genrm_request_lease(manager: Any) -> AsyncIterator[GenRMLease]:
+async def genrm_request_lease(manager: Any, *, with_rank: bool = False) -> AsyncIterator[GenRMLease]:
     """Hold the selected replica until this request's HTTP operation ends."""
     request_id = uuid4().hex
-    admission = asyncio.ensure_future(manager.admit_genrm_request.remote(request_id))
+    admit = manager.admit_genrm_request.remote
+    admission = asyncio.ensure_future(admit(request_id, with_rank=True) if with_rank else admit(request_id))
     lease = None
 
     async def release() -> None:
@@ -120,7 +122,7 @@ async def genrm_request_lease(manager: Any) -> AsyncIterator[GenRMLease]:
             endpoint = await asyncio.shield(admission)
             if endpoint is None:
                 raise GenRMUnavailable("GenRM has no ready replica")
-            lease = GenRMLease(*endpoint, request_id)
+            lease = GenRMLease(*endpoint[:2], request_id, rank=endpoint[2] if len(endpoint) == 3 else None)
             try:
                 yield lease
             except (httpx.PoolTimeout, httpx.ConnectTimeout, httpx.ConnectError):

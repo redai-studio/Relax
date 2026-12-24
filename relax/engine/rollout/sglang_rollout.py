@@ -41,6 +41,7 @@ from relax.engine.rollout import on_policy_distillation as opd
 from relax.engine.rollout.base_types import RolloutFnEvalOutput, RolloutFnTrainOutput, request_slots
 from relax.engine.rollout.eval_overlap import eval_progress, overlaps_eval, wait_for_scheduled_eval
 from relax.engine.rollout.partial_genrm import PartialGenRM, PartialGenRMAborted
+from relax.engine.rollout.replica_metrics import ReplicaMetrics
 from relax.engine.rollout.request_permit import GenerationAborted, InferencePermitManager
 from relax.engine.rollout.transfer_tasks import _await_with_transfers, _cancel_after_error, _settle_after_error
 from relax.utils import tracing
@@ -63,7 +64,7 @@ from relax.utils.data.processing_utils import (
     load_tokenizer,
 )
 from relax.utils.data.processor_pool import ProcessorPool, prepare_mm_inputs_for_ipc, process_sample_in_worker
-from relax.utils.genrm_metrics import GenRMMetrics, collect_genrm_metrics
+from relax.utils.genrm_metrics import GenRMMetrics, collect_genrm_metrics, collect_step, current_step, observe_reward
 from relax.utils.http_utils import (
     get_router_worker_urls,
     is_abort_acknowledged,
@@ -658,6 +659,8 @@ async def _generate(
     _t_generate = monotonic() - _t_generate_start
 
     meta_info = output["meta_info"]
+    if not evaluation and (step := current_step.get()) is not None:
+        step.record_policy(meta_info)
     # An interrupted request can lack replay data and complete logprobs.
     # Reuse the 499 path so the current prompt can be generated again.
     if not evaluation and replay_producer.kinds and meta_info.get("finish_reason", {}).get("type") == "abort":
@@ -849,7 +852,10 @@ async def _dispatch_generate(
     try:
         if manages_permit:
             return await _run()
+        waiting = monotonic()
         async with state.semaphore:
+            if not evaluation and (step := current_step.get()) is not None:
+                step.policy_waits.append(monotonic() - waiting)
             token = _holding_session_lock.set(True)
             try:
                 return await _run()
@@ -878,6 +884,8 @@ async def generate_and_rm(
     partial_genrm = getattr(state, "partial_genrm", None)
     resume_judge_only = partial_genrm is not None and not evaluation and partial_genrm.restore(sample)
     if sample.status in (Sample.Status.COMPLETED, Sample.Status.TRUNCATED) and not resume_judge_only:
+        if not evaluation and (step := current_step.get()) is not None:
+            step.reused += 1
         assert sample.response is not None
         if not args.group_rm:
             assert sample.reward is not None
@@ -916,7 +924,8 @@ async def generate_and_rm(
         if partial_genrm is not None and not evaluation:
             reward_kwargs["genrm_generate"] = partial_genrm.bind(generated)
         try:
-            generated.reward = await async_rm(args, generated, **reward_kwargs)
+            with observe_reward(generated, resume_judge_only):
+                generated.reward = await async_rm(args, generated, **reward_kwargs)
         except PartialGenRMAborted:
             generated.status = Sample.Status.ABORTED
             if teacher_routing_enabled:
@@ -945,6 +954,9 @@ def _collect_timing_from_samples(samples: list[Sample]) -> dict[str, list[float]
 
 
 def _aggregate_rollout_timing(all_samples: list[Sample], get_samples_times: list[float]) -> dict[str, float]:
+    if (step := current_step.get()) is not None:
+        # Previous steps' generation timings survive on carried samples.
+        all_samples = [s for s in all_samples if step.generated_here(s)]
     timing_data = _collect_timing_from_samples(all_samples)
     metrics: dict[str, float] = {}
 
@@ -954,6 +966,8 @@ def _aggregate_rollout_timing(all_samples: list[Sample], get_samples_times: list
             continue
         metrics[f"perf_detail/rollout/{phase}_time/mean"] = sum(values) / len(values)
         metrics[f"perf_detail/rollout/{phase}_time/max"] = max(values)
+        if phase == "generate" and step is not None:
+            metrics["perf_detail/rollout/generate_time/p95"] = float(np.percentile(values, 95))
 
     if get_samples_times:
         metrics["perf_detail/rollout/get_samples_time/total"] = sum(get_samples_times)
@@ -1198,7 +1212,21 @@ async def generate_rollout_async(
     state.recovery_transfers = []
     try:
         with collect_genrm_metrics() as genrm_metrics:
-            return await _generate_rollout_async(args, rollout_id, data_source, data_system_client, genrm_metrics)
+            if getattr(state, "partial_genrm", None) is None:
+                return await _generate_rollout_async(args, rollout_id, data_source, data_system_client, genrm_metrics)
+            with collect_step():
+                replicas = ReplicaMetrics(args)
+                sampler = (
+                    asyncio.create_task(replicas.run()) if getattr(args, "sglang_enable_metrics", False) else None
+                )
+                try:
+                    return await _generate_rollout_async(
+                        args, rollout_id, data_source, data_system_client, genrm_metrics, replicas
+                    )
+                finally:
+                    if sampler is not None:
+                        sampler.cancel()
+                        await asyncio.gather(sampler, return_exceptions=True)
     except BaseException as error:
         state.aborted = True
         state.abort_event.set()
@@ -1221,6 +1249,7 @@ async def _generate_rollout_async(
     data_source: Callable[[int], list[list[Sample]]],
     data_system_client: Any,
     genrm_metrics: GenRMMetrics,
+    replicas: ReplicaMetrics | None = None,
 ) -> tuple[RolloutFnTrainOutput, list[list[Sample]]]:
     """An example to implement the generate_rollout function for an rule based
     rm rollout generation.
@@ -1238,6 +1267,7 @@ async def _generate_rollout_async(
     """
     timer = Timer()
     timer.start("rollout")
+    step = current_step.get()
     assert args.rollout_global_dataset
 
     state = GenerateState(args)
@@ -1346,6 +1376,9 @@ async def _generate_rollout_async(
             replay_data_manager.receive_buffered_routes(samples)
 
             get_samples_times.append(monotonic() - _t_get_samples)
+            if step is not None:
+                step.groups += len(samples)
+                step.submitted += sum(len(g) for g in samples)
             state.submit_generate_tasks(samples)
         # wait for the generation to finish (from both normal and protected pending sets)
         all_pendings = state.pendings | state.protected_pendings
@@ -1559,6 +1592,9 @@ async def _generate_rollout_async(
     )
 
     rollout_time = timer.end("rollout")
+    if replicas is not None and step is not None:
+        step.cutoff = monotonic()
+        replicas.stopped = True
 
     all_samples = [sample for group in data for sample in (group if isinstance(group, list) else [group])]
     timing_metrics = _aggregate_rollout_timing(all_samples, get_samples_times)
@@ -1659,6 +1695,10 @@ async def _generate_rollout_async(
     global CURRENT_ROLLOUT_BATCH
     filter_metrics = metric_gatherer.collect()
     filter_metrics["rollout/groups_delivered"] = delivered_groups
+    if step is not None and replicas is not None:
+        step.aborted = sum(s.status == Sample.Status.ABORTED for group in aborted_samples for s in group)
+        filter_metrics.update(step.metrics(CURRENT_ROLLOUT_BATCH))
+        filter_metrics.update(replicas.metrics(step.request_counts()))
     filter_metrics.update(genrm_metrics.metrics())
     if teacher_routing_enabled:
         filter_metrics.update(state.opd_manager.response_stats.metrics())
