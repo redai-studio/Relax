@@ -136,10 +136,12 @@ class Attention(nn.Module):
         kind = cfg.layer_types[layer]
         windowed = kind == "sliding_attention"
         self.window = cfg.sliding_window if windowed else None
+        # SGLang exposes a flat sparse default and keeps the per-layer settings separately.
+        rope = getattr(cfg, "layer_rope_parameters", None) or cfg.rope_parameters
         # Transformers may normalize layer_types without renaming the checkpoint's RoPE keys.
-        if kind == "indexed_attention" and kind not in cfg.rope_parameters:
+        if kind == "indexed_attention" and kind not in rope:
             kind = "deepseek_sparse_attention"
-        self.theta = cfg.rope_parameters[kind]["rope_theta"]
+        self.theta = rope[kind]["rope_theta"]
         self.heads = cfg.swa_num_attention_heads if windowed else cfg.num_attention_heads
         self.nope = cfg.swa_qk_nope_head_dim if windowed else cfg.qk_nope_head_dim
         self.rope = cfg.swa_qk_rope_head_dim if windowed else cfg.qk_rope_head_dim

@@ -311,6 +311,17 @@ def test_legacy_indexed_rope():
     assert Attention(cfg, 1).theta == cfg.rope_parameters["deepseek_sparse_attention"]["rope_theta"]
 
 
+def test_sglang_rope_preserves_sliding_and_sparse_frequencies():
+    from relax.models.hy_v4_flash.attention import Attention
+
+    cfg = config()
+    cfg.layer_rope_parameters = cfg.rope_parameters
+    cfg.layer_rope_parameters["deepseek_sparse_attention"]["rope_theta"] = 10_000_000
+    cfg.rope_parameters = dict(cfg.layer_rope_parameters["deepseek_sparse_attention"])
+    assert Attention(cfg, 0).theta == 10_000
+    assert Attention(cfg, 1).theta == 10_000_000
+
+
 def test_image_pack_pipeline_and_document_positions():
     from relax.models.hy_v4_flash.images import image_positions, pack_images
 

@@ -98,16 +98,18 @@ RELAX_RUN_BLACKWELL_GPU_TESTS=1 python -m pytest -q tests/gpux4/models/test_hy4_
 
 ## OpenR1-MM 多模态 GRPO（实验）
 
-SFT 和 RL 使用独立的训练脚本，共用 `scripts/models/hy4-flash-base.sh` 中的模型与并行配置。RL 使用原生 HF 模板，要求推理引擎支持 HY4 图像输入、冻结的视觉与 Engram 权重、在线权重更新。首次训练前核对这些能力。默认从 `DATA_DIR` 下的 `multimodal-open-r1-8k-verified/data/train-00000-of-00001_converted_noextract.parquet` 读取 `prompt`、`image`、`label`。切换场景时清除 SFT 的数据文件和实验名设置。
+SFT 和 RL 共用 `scripts/models/hy4-flash-base.sh`。RL 使用原生 SGLang 图文采样和 Megatron Actor，四台机器各起一个 TP8 采样引擎。所有节点的 SGLang 都需要包含 [HY4 Flash 模型、图文处理器和注意力支持](https://github.com/sgl-project/sglang/commit/ccb8d9ccaa309f71dda42e37517a7b0ee6afae8d)，并兼容当前 Relax 的在线权重更新接口。带注意力 sink 的 HY4 需要 `flashmla_sparse` 解码。冻结的 ViT 和 Engram 大表从 HF 基座加载，切换训练与采样时通过 CPU 备份保留，请预留主机内存。
+
+默认读取 `DATA_DIR` 下的 `multimodal-open-r1-8k-verified/data/train-00000-of-00001_converted_noextract.parquet`，使用 `prompt`、`image` 和 `label` 三列。复用前面的 Ray 和目录配置，清除 SFT 文件名和保存间隔。
 
 ```bash
 unset TRAIN_FILE SAVE_INTERVAL
 export EXP_NAME=hy4-openr1mm
-export GLOBAL_BATCH_SIZE=32 NUM_ROLLOUT=2
+export GLOBAL_BATCH_SIZE=256 NUM_ROLLOUT=200
 bash scripts/entrypoint/ray-job.sh scripts/training/multimodal/run-hy4-flash-base-32xgpu-openr1mm.sh
 ```
 
-每个提示采样八个回答，GBS 须为 16 的倍数。检查非空图文回复、奖励分布、有效优势、有限梯度与优化器更新，以及第二轮采样是否成功加载更新后的权重。
+每轮抽取 32 个问题，每题生成 8 个回答。GBS 须为 16 的倍数。提示与回答各限 2,048 token，图像预算默认 1,024，可用 `--image-max-token-num` 调整。验收时核对两端图文输入 token、原始奖励、组内奖励方差、梯度和第二轮采样的权重版本。比较首尾窗口的 raw reward 时同时报告空回复率和截断率。
 
 ## 断点与导出
 
