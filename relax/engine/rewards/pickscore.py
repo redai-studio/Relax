@@ -10,8 +10,6 @@ function.
 
 from __future__ import annotations
 
-from typing import Dict, List, Tuple
-
 import torch
 
 from relax.engine.rewards.generative import BaseGenerativeScorer, RewardRequest, load_track_uris
@@ -50,7 +48,7 @@ def pickscore_from_embeds(
 class PickScoreScorer(BaseGenerativeScorer):
     """CLIP PickScore over (prompt, generated image) pairs."""
 
-    required_tracks: Tuple[str, ...] = ("image",)
+    required_tracks: tuple[str, ...] = ("image",)
     component_name = "pickscore"
     track = "image"
 
@@ -81,13 +79,13 @@ class PickScoreScorer(BaseGenerativeScorer):
         return model
 
     @torch.no_grad()
-    def score_batch(self, requests: List[RewardRequest]) -> Dict[str, List[float]]:
-        scores: List[float] = []
+    def score_batch(self, requests: list[RewardRequest]) -> dict[str, list[float]]:
+        scores: list[float] = []
         for start in range(0, len(requests), _SCORE_BATCH_SIZE):
             scores.extend(self._score_chunk(requests[start : start + _SCORE_BATCH_SIZE]))
         return {self.component_name: scores}
 
-    def _score_chunk(self, requests: List[RewardRequest]) -> List[float]:
+    def _score_chunk(self, requests: list[RewardRequest]) -> list[float]:
         images = []
         prompts = []
         for pos, request in enumerate(requests):
