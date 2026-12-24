@@ -18,6 +18,8 @@ control flow is observable.
 
 from __future__ import annotations
 
+from unittest.mock import Mock
+
 import pytest
 
 
@@ -116,6 +118,58 @@ def patched(monkeypatch):
         return fake_requests, fake_clock
 
     return _install
+
+
+def test_genrm_shutdown_requires_session_exit_within_deadline(patched, monkeypatch):
+    _, clock = patched()
+    engine = _make_engine()
+    engine.process = Mock(pid=123, exitcode=None)
+    start = clock.monotonic()
+    process = Mock()
+    process.children.return_value = []
+    process.is_running.side_effect = lambda: clock.monotonic() - start < 35
+    monkeypatch.setattr("psutil.Process", lambda pid: process)
+    confirm = Mock(side_effect=[False, True])
+    monkeypatch.setattr("relax.utils.process_utils.server_session_exited", confirm)
+    with pytest.raises(TimeoutError):
+        engine.shutdown_elastic(timeout=5)
+    assert clock.monotonic() - start == pytest.approx(5)
+    confirm.assert_not_called()
+    with pytest.raises(TimeoutError):
+        engine.shutdown_elastic(timeout=60)
+    confirm.assert_called_once_with(123, timeout=pytest.approx(30, abs=0.2))
+    engine.shutdown_elastic(timeout=5)
+    assert engine._elastic_exit_confirmed and process.kill.called
+
+
+@pytest.mark.parametrize("idle,healthy", [(True, True), (True, False), (False, True)])
+def test_recovery_requires_http_drain_and_healthy_generation(patched, idle, healthy):
+    patched(flush_statuses=[200])
+    engine = _make_engine()
+    engine.requires_elastic_retirement = Mock(return_value=False)
+    engine.elastic_server_alive = Mock(return_value=True)
+    engine._make_request = Mock(side_effect=[{"sealed": True}, {"sealed": True, "idle": idle}])
+    engine.pause_generation = Mock()
+    engine.continue_generation = Mock()
+    engine.health_generate = Mock(return_value=healthy)
+    assert engine.recover_elastic(["lost"], timeout=10) == (idle and healthy)
+    assert engine.continue_generation.called == engine.health_generate.called == idle
+
+
+def test_elastic_drain_bounds_flush_attempts_by_remaining_time(patched):
+    requests, clock = patched(flush_statuses=[400, 400, 400, 200])
+    requests.get = Mock(wraps=requests.get)
+    engine = _make_engine()
+    engine.elastic_server_alive = Mock(return_value=True)
+    engine.pause_generation = Mock(side_effect=lambda **_: clock.sleep(0.5))
+    start = clock.monotonic()
+    with pytest.raises(TimeoutError):
+        engine.drain_elastic(fence=True, timeout=3)
+    assert [call.kwargs["timeout"] for call in requests.get.call_args_list] == [2.5, 1.5, 0.5]
+    assert clock.monotonic() - start == 3
+    requests.get.side_effect = lambda *a, **kw: clock.sleep(kw["timeout"]) or _FakeResp(200)
+    with pytest.raises(TimeoutError):
+        engine.drain_elastic(fence=True, timeout=3)
 
 
 def test_release_retries_flush_until_ready_then_releases(patched):

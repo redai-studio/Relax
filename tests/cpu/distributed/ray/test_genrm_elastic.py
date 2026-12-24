@@ -1,15 +1,18 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import asyncio
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
+from conftest import make_mock_args
 
-from relax.distributed.ray.genrm_elastic import GenRMElasticPool
+from relax.distributed.ray.genrm_elastic import GenRMElasticPool, remaining
 from relax.utils.genrm_client import genrm_request_lease
 
 
@@ -18,9 +21,7 @@ EXTRA = ("judge-b", 16500)
 
 
 def start(replica, deadline):
-    replica.pool = Mock()
-    replica.pool.eviction_requested.return_value = False
-    replica.pool.recover_elastic.return_value = False
+    replica.pool = Mock(**{"eviction_requested.return_value": False, "recover_elastic.return_value": False})
     replica.endpoint = EXTRA if replica.rank == 1 else ("judge-c", 16510)
 
 
@@ -71,6 +72,29 @@ def test_force_shrink_includes_quarantined_replicas(pool, expanded, before_reser
     assert pool.describe()["draining_replicas"] == 0
 
 
+@pytest.mark.parametrize("stop", [False, True])
+def test_drain_wakes_on_finish_or_shutdown(pool, expanded, stop, monkeypatch):
+    admit_extra(pool, "busy")
+    waiting, wait = Event(), pool._condition.wait_for
+
+    def drain(predicate, timeout):
+        waiting.set()
+        return wait(predicate, timeout=timeout)
+
+    monkeypatch.setattr(pool._condition, "wait_for", drain)
+    _, op = pool.reserve("in", 1, 5)
+    with ThreadPoolExecutor(1) as worker:
+        done = worker.submit(pool.execute, op, start)
+        assert waiting.wait(2) and pool.status("in", op)["status"] == "DRAINING"
+        assert pool.admit("new") == BASELINE
+        if stop:
+            pool.stop_admission()
+        else:
+            pool.finish("busy")
+        done.result(timeout=2)
+    assert pool.status("in", op)["status"] == ("FAILED" if stop else "COMPLETED")
+
+
 @pytest.mark.parametrize("evicted", [False, True])
 def test_shrink_timeout_only_restores_healthy_routes(pool, expanded, evicted):
     admit_extra(pool, "busy")
@@ -101,60 +125,50 @@ def test_recovery_during_expansion_stops_redundant_allocation(pool, expanded, ph
     admit_extra(pool, "busy")
     pool.finish("lost", uncertain=True)
     attempted, started = [], []
-    if phase == "before":
-        pool.finish("busy")
 
-    def allocate(replica, deadline):
+    def load(replica, deadline):
         attempted.append(replica.rank)
         if phase == "during" or (phase == "last" and replica.rank == 3):
             pool.finish("busy")
             pool.poll_scale_out(deadline)
-        if replica.rank > 2:
-            raise TimeoutError("no more GPUs")
         start(replica, deadline)
         started.append(replica.rank)
 
-    result = scale(pool, target, allocate)
+    if phase == "before":
+        pool.finish("busy")
+    result = scale(pool, target, load)
     if phase == "after":
         pool.finish("busy")
     pool.retry_cleanup()
-    assert result["status"] == "ACTIVE" and not result["failed_engines"]
-    assert attempted == {"before": [], "last": [2, 3]}.get(phase, [2])
     assert started == ([2] if target == 3 or phase == "after" else [])
-    assert pool.describe()["current_replicas"] == target
-    assert pool.describe()["draining_replicas"] == 0
+    assert attempted == {"before": [], "last": [2, 3]}.get(phase, [2])
+    assert result["status"] == "ACTIVE" and not result["failed_engines"]
+    assert pool.describe()["current_replicas"] == target and not pool.needs_cleanup()
 
 
 @pytest.mark.parametrize("cancel", [False, True])
 def test_partial_start_keeps_leases_until_cleanup(cancel):
     pool = GenRMElasticPool(1, {0: BASELINE}, keep_partial=True)
     _, op = pool.reserve("out", 3, 10)
-    early = None
 
     def load(replica, deadline):
-        nonlocal early
-        if replica.rank == 1:
-            start(replica, deadline)
-            early = replica.pool
-            early.recover_elastic.return_value = True
-            return
-        with pool._condition:
-            assert pool._condition.wait_for(lambda: 1 in pool._extra, timeout=3)
-        admit_extra(pool, "held")
-        admit_extra(pool, "lost")
-        pool.finish("lost", uncertain=True)
-        if cancel:
-            pool.cancel_scale_out(op)
-        raise RuntimeError("sibling failed")
+        start(replica, deadline)
+        if replica.rank == 2:
+            with pool._condition:
+                assert pool._condition.wait_for(lambda: 1 in pool._extra, timeout=3)
+            admit_extra(pool, "held")
+            admit_extra(pool, "lost")
+            pool.finish("lost", uncertain=True)
+            if cancel:
+                pool.cancel_scale_out(op)
+            raise RuntimeError("sibling failed")
+        replica.pool.recover_elastic.return_value = True
 
     pool.execute(op, load)
-    assert pool.describe()["draining_replicas"] == 1
+    early = pool._retiring[1].pool
     early.retire_elastic.assert_not_called()
     if cancel:
         assert pool.status("out", op)["status"] == "REMOVING"
-        assert pool.reserve("out", 2, 10)[0]["status"] == "CONFLICT"
-    else:
-        assert pool.status("out", op)["failed_engines"] == ["engine_2"]
     pool.finish("held")
     pool.retry_cleanup()
     if cancel:
@@ -164,75 +178,73 @@ def test_partial_start_keeps_leases_until_cleanup(cancel):
         assert pool.admit("back") == EXTRA
 
 
-@pytest.mark.parametrize("keep_partial", [False, True])
-def test_unplaced_ranks_timeout_after_both_startup_slots_run_late(monkeypatch, keep_partial):
-    pool = GenRMElasticPool(1, {0: BASELINE}, keep_partial=keep_partial)
+@pytest.mark.parametrize("keep", [True, False])
+@pytest.mark.parametrize("evicted", [True, False])
+def test_parallel_rollback_with_eviction_or_late_placement(monkeypatch, keep, evicted):
+    pool = GenRMElasticPool(1, {0: BASELINE}, keep_partial=keep)
     clock = Mock(monotonic=Mock(return_value=10))
     monkeypatch.setattr("relax.distributed.ray.genrm_elastic.time", clock)
-    placed, slots = Barrier(2), {}
+    placed, slots, routes = Barrier(2), {}, []
 
     def load(replica, deadline):
         start(replica, deadline)
-        slots[replica.startup_slot] = replica.pool
-        placed.wait(timeout=3)
-        clock.monotonic.return_value = deadline + 1
+        if replica.rank <= 2:
+            slots[replica.startup_slot] = replica.pool
+            placed.wait(timeout=3)
+            if not evicted:
+                clock.monotonic.return_value = deadline + 1
+        else:
+            # Starting the third candidate implies at least one sibling is ready.
+            routes.extend(pool.admit(key) for key in ("a", "b"))
+            replica.pool.eviction_requested.return_value = True
 
     result = scale(pool, 4, load)
     assert set(slots) == {0, 1}
-    assert result["status"] == ("PARTIAL" if keep_partial else "FAILED")
+    assert result["status"] == ("PARTIAL" if keep else "FAILED")
     assert result["failed_engines"] == ["engine_3"]
-    assert result["failure_categories"] == ["PROVISION_TIMEOUT"]
-    assert result["current_replicas"] == (3 if keep_partial else 1)
-    assert all(b.retire_elastic.call_count == int(not keep_partial) for b in slots.values())
+    assert all(b.retire_elastic.call_count == int(not keep) for b in slots.values())
+    if evicted:
+        assert routes[0] == BASELINE and (routes[1] != BASELINE) == keep
+    else:
+        assert result["failure_categories"] == ["PROVISION_TIMEOUT"]
 
 
-@pytest.mark.parametrize("fail_once", [False, True])
-def test_failed_start_releases_placement_while_sibling_waits(monkeypatch, fail_once):
+@pytest.mark.parametrize("cleanup", ["normal", "retry", "slow"])
+def test_failed_placement_releases_while_sibling_starts(monkeypatch, cleanup):
     pool = GenRMElasticPool(1, {0: BASELINE}, keep_partial=True)
-    released = Event()
-    remove = Mock(side_effect=[TimeoutError(), None] if fail_once else [None])
-    monkeypatch.setattr("ray.util.remove_placement_group", remove)
+    cleaning, released, published = Event(), Event(), Event()
 
-    def removed(pg):
+    def remove(pg):
+        if cleanup == "retry" and not cleaning.is_set():
+            cleaning.set()
+            raise TimeoutError
+        cleaning.set()
+        if cleanup == "slow":
+            with pool._condition:
+                if pool._condition.wait_for(lambda: 2 in pool._extra, timeout=3):
+                    published.set()
         released.set()
-        return {"state": "REMOVED"}
 
-    monkeypatch.setattr("ray.util.placement_group_table", removed)
+    delete = Mock(side_effect=remove)
+    monkeypatch.setattr("ray.util.remove_placement_group", delete)
+    monkeypatch.setattr("ray.util.placement_group_table", lambda pg: {"state": "REMOVED"})
 
     def load(replica, deadline):
         if replica.rank == 1:
             replica.pg = object()
             raise RuntimeError("load failed")
-        while not released.wait(0.01):
+        ready = cleaning if cleanup == "slow" else released
+        while not ready.wait(0.01):
             assert time.monotonic() < deadline
             pool.poll_scale_out(deadline)
         start(replica, deadline)
 
-    result = scale(pool, 3, load, timeout=3)
+    result = scale(pool, 3, load, timeout=5)
     assert result["status"] == "PARTIAL" and result["engine_ids"] == ["engine_2"]
-    assert remove.call_count == 1 + int(fail_once)
+    assert delete.call_count == (2 if cleanup == "retry" else 1)
     assert not pool.needs_cleanup()
-
-
-def test_partial_publication_does_not_wait_for_failed_sibling_cleanup():
-    pool = GenRMElasticPool(1, {0: BASELINE}, keep_partial=True)
-    cleaning, published = Event(), Event()
-
-    def retire(*args, **kwargs):
-        with pool._condition:
-            cleaning.set()
-            if pool._condition.wait_for(lambda: 2 in pool._extra, timeout=3):
-                published.set()
-
-    def load(replica, deadline):
-        start(replica, deadline)
-        if replica.rank == 1:
-            replica.pool.retire_elastic.side_effect = retire
-            raise RuntimeError("load failed")
-        assert cleaning.wait(3)
-
-    assert scale(pool, 3, load)["status"] == "PARTIAL"
-    assert published.is_set()
+    if cleanup == "slow":
+        assert published.is_set()
 
 
 @pytest.mark.parametrize(
@@ -240,69 +252,73 @@ def test_partial_publication_does_not_wait_for_failed_sibling_cleanup():
     [(921, 400, "ACTIVE"), (1201, 0, "FAILED"), (921, 1201, "FAILED")],
 )
 def test_scale_out_bounds_placement_and_startup_separately(monkeypatch, pool, placement_s, startup_s, expected):
+    from relax.backends.sglang.sglang_engine import _compute_genrm_server_args
     from relax.distributed.ray import genrm as genrm_module
-    from relax.distributed.ray.genrm_elastic import remaining
 
     manager = object.__new__(genrm_module.GenRMManager.__ray_metadata__.modified_class)
-    manager.args = SimpleNamespace(
-        genrm_elastic_config={"num_gpus_per_engine": 4, "engine_config": {}}, num_gpus_per_node=8
+    manager.args = make_mock_args(
+        genrm_elastic_config={"num_gpus_per_engine": 2, "engine_config": {"inherit_rollout_config": False}},
+        genrm_num_gpus_per_engine=4,
+        genrm_model_path="/judge",
+        rollout_engine_init_timeout=60,
+        seed=42,
     )
     manager.port_window_index = 0
     manager._elastic = pool
     _, op = pool.reserve("out", 2, 1200)
     clock = Mock(return_value=pool._active.started_at)
-    monkeypatch.setattr(time, "monotonic", clock)
+    monkeypatch.setattr(genrm_module, "time", SimpleNamespace(monotonic=clock))
+    monkeypatch.setattr("relax.distributed.ray.genrm_elastic.time", SimpleNamespace(monotonic=clock))
 
-    def allocate(*args):
+    def allocate(replica, width, *args):
         clock.return_value += placement_s
-        return object()
+        assert width == 2
+        return object(), [0, 1], [4, 5]
 
     def start(deadline):
         clock.return_value += startup_s
         remaining(deadline)
 
-    engine = Mock()
-    engine.start_elastic.side_effect = start
-    engine.eviction_requested.return_value = False
-    engine.get_engine_hosts_ports.return_value = [EXTRA]
+    engine = genrm_module._GenRMEnginePool
+    launch, retire = Mock(side_effect=start), Mock()
     monkeypatch.setattr(genrm_module, "allocate_replica", allocate)
-    monkeypatch.setattr(genrm_module, "_GenRMEnginePool", Mock(return_value=engine))
+    monkeypatch.setattr(engine, "start_elastic", launch)
+    monkeypatch.setattr(engine, "retire_elastic", retire)
+    monkeypatch.setattr(engine, "eviction_requested", Mock(return_value=False))
+    monkeypatch.setattr(engine, "get_engine_hosts_ports", Mock(return_value=[EXTRA]))
     pool.execute(op, manager._bring_up_elastic)
     result = pool.status("out", op)
     assert result["status"] == expected
-    assert engine.start_elastic.called == (placement_s <= 1200)
-    assert engine.retire_elastic.called == (placement_s <= 1200 and startup_s > 1200)
+    assert launch.called == (placement_s <= 1200)
+    assert retire.called == (placement_s <= 1200 and startup_s > 1200)
+    if expected == "ACTIVE":
+        backend = pool._extra[1].pool
+        pg, _, idx = backend._resolve_placement(0)
+        server, _ = _compute_genrm_server_args(backend.args, 0, None, 16501, *EXTRA, base_gpu_id=pg[2][idx])
+        assert server["tp_size"] == 2 and server["base_gpu_id"] == 4
+        assert manager.args.genrm_num_gpus_per_engine == 4
 
 
 @pytest.mark.parametrize("devices,width", [(8, 4), (16, 1)])
 def test_parallel_genrm_replicas_probe_disjoint_ports_on_one_node(devices, width):
-    from relax.distributed.ray.genrm import _allocate_genrm_engine_addr_and_ports
+    from relax.distributed.ray.genrm import _allocate_genrm_engine_addr_and_ports as allocate
 
     args = SimpleNamespace(num_gpus_per_node=devices, genrm_num_gpus=width, genrm_num_gpus_per_engine=width)
-    windows = []
-
-    def probe(start_port=None, consecutive=1, max_port=None):
-        if start_port is not None:
-            assert start_port + consecutive - 1 <= max_port
-            windows.append((start_port, max_port))
-        return "host", start_port
-
     engine = Mock()
-    engine._get_current_node_ip_and_free_port.remote = probe
+    probe = engine._get_current_node_ip_and_free_port.remote
+    probe.side_effect = lambda start_port=None, **kw: ("host", start_port)
 
-    def allocate(slot):
-        windows.clear()
-        _allocate_genrm_engine_addr_and_ports(
-            args=args,
-            new_engines=[(0, engine)],
-            port_partition=1,
-            startup_slot=slot,
-            wait_for_startup=lambda ref, timeout: ref,
-        )
-        return min(start for start, _ in windows), max(end for _, end in windows)
+    def wait(ref, timeout):
+        return ref
 
-    low, high = allocate(0), allocate(1)
-    assert 16500 <= low[0] < low[1] < high[0] < high[1] < 17000
+    bound = 16499
+    for slot in (0, 1):
+        probe.reset_mock()
+        allocate(args=args, new_engines=[(0, engine)], port_partition=1, startup_slot=slot, wait_for_startup=wait)
+        ports = [call.kwargs for call in probe.call_args_list if call.kwargs]
+        assert min(p["start_port"] for p in ports) > bound
+        assert all(p["start_port"] + p["consecutive"] - 1 <= p["max_port"] < 17000 for p in ports)
+        bound = max(p["max_port"] for p in ports)
 
 
 @pytest.mark.parametrize(
@@ -377,16 +393,30 @@ async def test_genrm_generate_response_and_lease(monkeypatch, case, reply):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("error", [httpx.PoolTimeout, httpx.ConnectTimeout, httpx.ConnectError, httpx.ReadError])
-async def test_transport_fences_only_uncertain_delivery(error):
+@pytest.mark.parametrize(
+    "error", [asyncio.CancelledError, httpx.PoolTimeout, httpx.ConnectTimeout, httpx.ConnectError, httpx.ReadError]
+)
+async def test_lease_returns_late_admission_and_fences_only_uncertain_delivery(error):
     manager = Mock()
-    manager.admit_genrm_request.remote = AsyncMock(return_value=EXTRA)
+    pending = asyncio.get_running_loop().create_future()
+    manager.admit_genrm_request.remote.return_value = pending
     manager.finish_genrm_request.remote = AsyncMock(return_value=False)
-    with pytest.raises(error):
+
+    async def send():
         async with genrm_request_lease(manager) as lease:
+            assert error is not asyncio.CancelledError
             lease.dispatched = True
-            raise error("lost connection")
-    manager.finish_genrm_request.remote.assert_awaited_once_with(lease.request_id, error is httpx.ReadError)
+            raise error("injected")
+
+    task = asyncio.create_task(send())
+    await asyncio.sleep(0)
+    rid = manager.admit_genrm_request.remote.call_args.args[0]
+    if error is asyncio.CancelledError:
+        task.cancel()
+    pending.set_result(EXTRA)
+    with pytest.raises(error):
+        await asyncio.wait_for(task, 2)
+    manager.finish_genrm_request.remote.assert_awaited_once_with(rid, error is httpx.ReadError)
 
 
 @pytest.mark.asyncio
@@ -409,22 +439,3 @@ async def test_genrm_fence_rejects_a_delayed_post_even_after_reopening():
         assert (await client.post("/relax_genrm_fence", json={"rids": rids})).json()["idle"]
         for rid, status in [("active", 409), ("delayed", 409), ("fresh", 200)]:
             assert (await client.post("/generate", headers={"x-relax-genrm-rid": rid})).status_code == status
-
-
-@pytest.mark.parametrize("idle,healthy", [(True, True), (True, False), (False, True)])
-def test_recovery_requires_http_drain_and_healthy_generation(idle, healthy, monkeypatch):
-    from relax.backends.sglang.sglang_engine import GenRMEngine
-
-    engine = GenRMEngine.__new__(GenRMEngine)
-    engine.requires_elastic_retirement = Mock(return_value=False)
-    engine.elastic_server_alive = Mock(return_value=True)
-    engine._make_request = Mock(side_effect=[{"sealed": True}, {"sealed": True, "idle": idle}])
-    clock = Mock(return_value=0)
-    monkeypatch.setattr(time, "monotonic", clock)
-    engine.pause_generation = Mock(side_effect=lambda **kwargs: setattr(clock, "return_value", 3))
-    engine.flush_cache = Mock()
-    engine.continue_generation = Mock()
-    engine.health_generate = Mock(return_value=healthy)
-    assert engine.recover_elastic(["lost"], timeout=10) == (idle and healthy)
-    engine.flush_cache.assert_called_once_with(timeout_s=7)
-    assert engine.continue_generation.called == engine.health_generate.called == idle

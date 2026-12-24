@@ -5,13 +5,13 @@
 import asyncio
 import json
 import time
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 
 from relax.utils.autoscaler.autoscaler_service import AutoscalerService, AutoscalerState
 from relax.utils.autoscaler.config import AutoscalerConfig
-from relax.utils.autoscaler.metrics_collector import AggregatedMetrics, EngineMetrics, MetricsCollector
+from relax.utils.autoscaler.metrics_collector import AggregatedMetrics, MetricsCollector
 from relax.utils.autoscaler.scaling_decision import ScalingAction, ScalingDecision, ScalingDecisionEngine
 
 
@@ -828,19 +828,15 @@ def test_update_config_validate_backstop_rejects_invariant_violation():
         asyncio.run(svc.update_config(req))
 
 
-@pytest.mark.parametrize("offloaded", [0, 1])
-def test_genrm_offloaded_capacity_must_account_for_missing_engines(offloaded):
-    payload = _engines_payload([{"rank": 1, "url": "http://judge", "status": "active"}])
+def _genrm_service(replicas, *, offloaded=0, minimum=1):
+    engines = [{"rank": i, "url": f"http://{i}", "status": "active"} for i in range(replicas - offloaded)]
+    payload = _engines_payload(engines)
     capacity = payload["models"].pop("default")
-    capacity.update(min_replicas=1, current_replicas=2, draining_replicas=0, offloaded_replicas=offloaded)
+    capacity.update(min_replicas=2, current_replicas=replicas, draining_replicas=0, offloaded_replicas=offloaded)
     payload.update(role="genrm", models={"judge": capacity})
-    svc = _service(_FakeSession(get_payload=payload))
-    svc.config = AutoscalerConfig(rollout_service_url="http://serve/rollout", genrm_model="judge")
-    engines, observation = asyncio.run(svc._fetch_engines())
-    assert svc._http_session.get_urls == ["http://serve/genrm/engines?model_name=judge"]
-    assert observation["complete"] == bool(engines) == bool(offloaded)
-    if offloaded:
-        assert observation["allocated_replicas"] == 2
+    svc = _service(_FakePostSession(get_payload=payload, post_payload={"request_id": "scale", "status": "PENDING"}))
+    svc.config = AutoscalerConfig(genrm_model="judge", min_engines=minimum, max_engines=3)
+    return svc
 
 
 @pytest.mark.parametrize("status", ["ACTIVE", "PARTIAL", "UNKNOWN"])
@@ -865,43 +861,75 @@ def test_genrm_completion_restarts_cooldown_only_after_confirmation(status, monk
     assert svc._state.last_scale_time == svc._state.scale_history[0]["completed_at"] == 1234.0
 
 
-def test_genrm_pending_allocation_does_not_count_towards_idle_window():
-    cfg = AutoscalerConfig(genrm_model="judge", evaluation_interval_secs=30)
+def test_genrm_idle_window_starts_after_placement_and_backlog_can_reverse_scale_in():
+    cfg = AutoscalerConfig(genrm_model="judge", max_engines=4)
     cfg.scale_in_policy.condition_duration_secs = 120
-    clock = Mock(return_value=0)
+    cfg.scale_out_policy.condition_duration_secs = 30
+    clock = Mock()
     engine = ScalingDecisionEngine(cfg, clock=clock)
-    idle = AggregatedMetrics(num_engines=2)
-    for t in range(0, 150, 30):
+    idle = AggregatedMetrics(num_engines=3)
+    pending = [{"action": "scale_out", "status": "PENDING"}]
+    for t in range(0, 270, 30):
         clock.return_value = t
-        engine.evaluate(idle, 3, None, None, [{"action": "scale_out", "status": "PENDING"}])
-    idle.num_engines = 3
-    for t in range(150, 270, 30):
-        clock.return_value = t
-        assert engine.evaluate(idle, 3, None, None, []).action == ScalingAction.NONE
+        assert engine.evaluate(idle, 3, None, None, pending if t < 150 else []).action == ScalingAction.NONE
     clock.return_value = 270
     assert engine.evaluate(idle, 3, None, None, []).action == ScalingAction.SCALE_IN
 
-
-def test_genrm_only_sustained_queue_can_reverse_recent_scale_in():
-    cfg = AutoscalerConfig(genrm_model="judge", max_engines=4, evaluation_interval_secs=30)
-    cfg.scale_out_policy.condition_duration_secs = 30
-    clock = Mock(return_value=0)
-    engine = ScalingDecisionEngine(cfg, clock=clock)
     busy = AggregatedMetrics(num_engines=2, total_queue_reqs=200)
     now = time.time()
     assert engine.evaluate(busy, 2, now, ScalingAction.SCALE_IN, []).action == ScalingAction.NONE
-    clock.return_value = 30
+    clock.return_value += 30
     assert engine.evaluate(busy, 2, now, ScalingAction.SCALE_OUT, []).action == ScalingAction.NONE
-    assert engine.evaluate(busy, 2, now, ScalingAction.SCALE_IN, [{"status": "PENDING"}]).action == ScalingAction.NONE
+    assert engine.evaluate(busy, 2, now, ScalingAction.SCALE_IN, pending).action == ScalingAction.NONE
     assert engine.evaluate(busy, 2, now, ScalingAction.SCALE_IN, []).action == ScalingAction.SCALE_OUT
 
 
 def test_genrm_latency_only_counts_new_observations_from_the_same_engine():
-    collector = MetricsCollector(AutoscalerConfig(genrm_model="judge"))
-    previous = EngineMetrics("http://first", "one", time.time(), latency_counters={"count": 100})
-    collector.add_snapshot({"one": previous})
-    delta = collector._genrm_latency_delta
-    assert delta("one", "http://first", {"count": 100}) == {"count": 0}
-    assert delta("one", "http://first", {"count": 102}) == {"count": 2}
-    assert delta("one", "http://first", {"count": 2}) == {}
-    assert delta("one", "http://replacement", {"count": 102}) == {}
+    c = MetricsCollector(AutoscalerConfig(genrm_model="judge"))
+    c._session = MagicMock()
+    resp = c._session.get.return_value.__aenter__.return_value
+    resp.status = 200
+
+    def sample(n, slow, url="http://first"):
+        key = "sglang:time_to_first_token_seconds"
+        resp.text = AsyncMock(
+            return_value=f'{key}_bucket{{le="1"}} {n - slow}\n{key}_bucket{{le="+Inf"}} {n}\n{key}_count {n}\n'
+        )
+        c.add_snapshot(asyncio.run(c.collect_all([{"id": "one", "url": url}])))
+        return c.get_aggregated_metrics()
+
+    assert sample(100, 100).max_ttft_p95 == 0
+    assert sample(100, 100).max_ttft_p95 == 0
+    assert sample(102, 101).max_ttft_p95_overflow
+    assert not sample(103, 101).max_ttft_p95_overflow
+    assert sample(2, 2).max_ttft_p95 == 0
+    assert sample(4, 4, "http://replacement").max_ttft_p95 == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("n,queue,minimum,target", [(2, 100, 1, 3), (2, 0, 1, None), (3, 0, 1, 2), (3, 0, 3, None)])
+async def test_genrm_floor_and_scale_targets(n, queue, minimum, target):
+    svc = _genrm_service(n, minimum=minimum)
+    svc.config.scale_in_policy.condition_duration_secs = svc.config.scale_out_policy.condition_duration_secs = 0
+    svc.decision_engine = ScalingDecisionEngine(svc.config)
+    svc.metrics_collector = Mock(collect_all=AsyncMock(return_value={}))
+    svc.metrics_collector.get_aggregated_metrics.return_value = AggregatedMetrics(
+        num_engines=n, total_queue_reqs=queue
+    )
+    await svc._evaluate_and_scale()
+    assert (await svc.get_autoscaler_status()).min_engines == max(2, minimum)
+    if target is None:
+        assert not svc._http_session.post_calls
+    else:
+        ((url, body),) = svc._http_session.post_calls
+        action = "scale_out" if queue else "scale_in"
+        assert url == f"http://localhost:8000/genrm/{action}"
+        assert body["num_replicas"] == target
+
+
+def test_genrm_offloaded_capacity_must_account_for_missing_engines():
+    svc = _genrm_service(3, offloaded=1)
+    engines, obs = asyncio.run(svc._fetch_engines())
+    assert obs["complete"] and len(engines) == 2 and obs["allocated_replicas"] == 3
+    svc._http_session._get_payload["models"]["judge"]["offloaded_replicas"] = 0
+    assert not asyncio.run(svc._fetch_engines())[1]["complete"]
