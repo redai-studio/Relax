@@ -6,7 +6,7 @@ import socket
 from argparse import Namespace
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import ray
@@ -429,7 +429,7 @@ def post_process_rewards(args: Any, samples: list[Sample] | list[list[Sample]]):
 
 def dict_to_tensordict(
     data: Dict[str, List],
-    batch_size: Union[int, torch.Size, None] = None,
+    batch_size: int | torch.Size | None = None,
     device: Optional[torch.device] = None,
 ) -> TensorDict:
     """Convert a nested-list / tensor-list dictionary to a TensorDict.
