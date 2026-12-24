@@ -29,8 +29,9 @@ The comment shows the contribution guide first, CI commands second and merge req
 
 ## Contributor labels and shared runners
 
-1. Set the Actions secret `CI_RUNNER_TOKEN` to a fine-grained token limited to this repository with **Actions: read** and **Administration: write**. Only **Scale external runners** needs this token. If an online pool has no `external` label, the next scaling run adds it.
-2. Set the repository Actions variable `CI_CONTRIBUTORS` to JSON such as `{"members":["alice"],"partners":{"Ascend":["bob"],"AMD":[]},"agents":["example-bot"]}`. Login matching ignores case. Members and agents receive no contributor label. Use plain names as keys in `partners`. The welcome workflow adds the prefix automatically, producing labels such as `partner: Ascend` and `partner: AMD`. All three groups can use every compatible runner. Other PR authors receive `External Contributor`. An unset variable leaves routing disabled. Only include public GitHub logins and partner names, as the variable can appear in workflow logs.
+1. In **Settings → Environments**, create `scale-runners`. Under **Deployment branches and tags**, choose **Selected branches and tags** and add only the exact branch `main`. Leave tags disallowed. Save this restriction before adding any secrets.
+2. Add `CI_RUNNER_TOKEN` only to **Environment secrets** for `scale-runners`. Use a fine-grained token limited to this repository with **Actions: read** and **Administration: write**. Remove any repository or organization secret exposing the same token to other workflows. The workflow's branch check alone cannot protect a repository secret.
+3. Set the repository Actions variable `CI_CONTRIBUTORS` to JSON such as `{"members":["alice"],"partners":{"Ascend":["bob"],"AMD":[]},"agents":["example-bot"]}`. Login matching ignores case. Members and agents receive no contributor label. Use plain names as keys in `partners`. The welcome workflow adds the prefix automatically, producing labels such as `partner: Ascend` and `partner: AMD`. All three groups can use every compatible runner. Other PR authors receive `External Contributor`. An unset variable leaves routing disabled. Only include public GitHub logins and partner names, as the variable can appear in workflow logs.
 
 **Welcome Contributors** reads the variable from trusted default-branch code on `pull_request_target`. Its `resolve` job uses `GITHUB_TOKEN` to publish the author's runner pool as a commit status for the PR number and head SHA on `opened`, `reopened` and `synchronize`. Only `opened` adds a contributor label. Rerunning that event can restore a missing label. Review and CI completion events only refresh the welcome comment.
 
@@ -44,7 +45,7 @@ Each unit or integration test workflow selects its runner pool once in **Select 
 
 The workflow sorts online runners in each pool by name in numeric order and shares the first N, regardless of whether they are busy. With all H20 runners online, three shared slots use M01 R01–R03. A seventh slot uses M02 R01. The workflow adds labels before removing them and leaves running jobs alone. A shared runner can still pick up internal jobs. Accelerator locks can limit concurrency on the same host.
 
-Run **Scale external runners** manually on the default branch with `dry-run` enabled to inspect the counts and planned changes. Disable `dry-run` to apply immediately. Verify the labels under **Settings → Actions → Runners**. If the workflow is disabled or fails, the labels already applied remain in place.
+Run **Scale external runners** manually on the default branch with `dry-run` enabled to inspect the counts and planned changes. Disable `dry-run` to apply immediately. Verify the labels under **Settings → Actions → Runners**. A label write failure stops changes to that pool for the current run. The workflow finishes the other pool and reports all failed pools. The next run reads the current labels and retries outstanding changes.
 
 ## Validation
 

@@ -68,6 +68,7 @@ export async function scaleRunners({ github, context, core, dryRun = true }) {
       return { ...runner, labels, shared: labels.includes('external') }
     })
 
+  const failures = []
   for (const [name, labels] of Object.entries(pools)) {
     const matches = (item) => labels.every((label) => item.labels.includes(label))
     const runners = online.filter(matches)
@@ -81,29 +82,34 @@ export async function scaleRunners({ github, context, core, dryRun = true }) {
       `${name} (${runners.length} online) internal ${demand(internal)}, external ${demand(external)}, shared ${shared} -> ${target}`
     )
 
-    // Add first so a failed request cannot remove the last shared runner.
-    for (const runner of add) {
-      core.info(`Add external to ${runner.name}`)
-      if (!dryRun) {
-        await github.request('POST /repos/{owner}/{repo}/actions/runners/{runner_id}/labels', {
-          ...repo,
-          runner_id: runner.id,
-          labels: ['external'],
-        })
-      }
-    }
-    for (const runner of remove) {
-      core.info(`Remove external from ${runner.name}`)
-      if (!dryRun) {
-        await github.request(
-          'DELETE /repos/{owner}/{repo}/actions/runners/{runner_id}/labels/{name}',
-          {
+    try {
+      // Add first so a failed request cannot remove the last shared runner.
+      for (const runner of add) {
+        core.info(`Add external to ${runner.name}`)
+        if (!dryRun) {
+          await github.request('POST /repos/{owner}/{repo}/actions/runners/{runner_id}/labels', {
             ...repo,
             runner_id: runner.id,
-            name: 'external',
-          }
-        )
+            labels: ['external'],
+          })
+        }
       }
+      for (const runner of remove) {
+        core.info(`Remove external from ${runner.name}`)
+        if (!dryRun) {
+          await github.request(
+            'DELETE /repos/{owner}/{repo}/actions/runners/{runner_id}/labels/{name}',
+            {
+              ...repo,
+              runner_id: runner.id,
+              name: 'external',
+            }
+          )
+        }
+      }
+    } catch (error) {
+      failures.push(`${name}: ${error.message}`)
     }
   }
+  if (failures.length) throw new Error(failures.join('\n'))
 }
