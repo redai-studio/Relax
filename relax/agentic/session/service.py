@@ -3199,7 +3199,7 @@ class AgenticSessionShard:
                 raise
             except Exception as error:
                 if _is_ray_task_cancelled(error):
-                    raise asyncio.CancelledError() from error
+                    raise asyncio.CancelledError from error
                 await self._cancel_sglang_request_permit(permit_id)
                 # A lost RPC reply may hide an active permit. Only retry after
                 # confirmed cancellation, with a fresh ID for the new attempt.
@@ -3208,7 +3208,7 @@ class AgenticSessionShard:
                     continue
                 raise RuntimeGroupError(f"SGLang permit acquire failed: {type(error).__name__}: {error}") from error
         if not acquired:
-            raise asyncio.CancelledError()
+            raise asyncio.CancelledError
         try:
             yield
         finally:

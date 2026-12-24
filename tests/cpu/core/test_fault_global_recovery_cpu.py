@@ -42,7 +42,7 @@ def test_cancelled_startup_stage_keeps_classification_and_resets_on_retry(runtim
     startup = GlobalStartup(runtime, recovery, initialized=True)
     with pytest.raises(asyncio.CancelledError):
         with getattr(startup, stage)():
-            raise asyncio.CancelledError()
+            raise asyncio.CancelledError
     startup.fail(False, recovery)
     assert recovery.outcome == ("recovery_failed" if reason else None)
     if reason:
