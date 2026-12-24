@@ -1694,6 +1694,7 @@ def train_one_step(
     # capture is enabled and this step is selected).
     capture_hooks.begin_step_for(args, rollout_id, step_id)
 
+    optimizer_config = getattr(optimizer, "config", None)
     _maybe_offload_optimizer_state_for_forward(args, optimizer)
 
     # Set grad to zero.

@@ -676,7 +676,7 @@ class EngineGroup:
                 else _DEFAULT_SINGLE_NODE_ROLLOUT_BASE_PORT
             )
             base_port = (
-                max(max(port_cursors.values()), default_base_port)
+                max(*port_cursors.values(), default_base_port)
                 if port_cursors
                 else find_available_port(default_base_port)
             )
