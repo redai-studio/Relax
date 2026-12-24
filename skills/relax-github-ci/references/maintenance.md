@@ -41,11 +41,9 @@ Each unit or integration test workflow selects its runner pool once in **Select 
 
 ## Scaling external runners
 
-**Scale external runners** is scheduled on the default branch every 20 minutes at :17, :37 and :57. It calculates `max(1, online runners - queued internal jobs - running internal jobs)` separately for H20 and 910C, skipping pools with no online runners. Counts come from the latest unit and integration test attempts, including CPU jobs on H20. External job counts are logged for visibility only. With 12 online H20 runners and three internal jobs, nine runners stay shared even when the external queue is empty.
+**Scale external runners** is scheduled every 20 minutes on the default branch. Each online pool shares `max(1, online runners - queued internal jobs - running internal jobs)` runners. Counts come from the latest unit and integration test attempts, including CPU jobs on H20. External job counts are logged only.
 
-The workflow sorts online runners in each pool by name in numeric order and shares the first N, regardless of whether they are busy. With all H20 runners online, three shared slots use M01 R01–R03. A seventh slot uses M02 R01. This keeps labels stable as jobs start and finish. An internal job can occupy a shared runner while an unshared runner sits idle. Accelerator locks can also limit concurrency on the same host.
-
-An external burst can fill every shared runner before the next check. New internal jobs can use any compatible runner but may have to wait for a job to finish. The workflow adds labels before removing them. Label changes affect future assignments and never interrupt running jobs. GitHub can [delay or drop scheduled runs](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule), so the wait can exceed 20 minutes.
+The workflow sorts online runners in each pool by name in numeric order and shares the first N, regardless of whether they are busy. With all H20 runners online, three shared slots use M01 R01–R03. A seventh slot uses M02 R01. The workflow adds labels before removing them and leaves running jobs alone. A shared runner can still pick up internal jobs. Accelerator locks can limit concurrency on the same host.
 
 Run **Scale external runners** manually on the default branch with `dry-run` enabled to inspect the counts and planned changes. Disable `dry-run` to apply immediately. Verify the labels under **Settings → Actions → Runners**. A label write failure stops changes to that pool for the current run. The workflow finishes the other pool and reports all failed pools. The next run reads the current labels and retries outstanding changes.
 
