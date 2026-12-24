@@ -10,10 +10,8 @@ spies for dispatch; real layout communication is covered in
 from __future__ import annotations
 
 import argparse
-import ast
 import inspect
-from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -21,33 +19,13 @@ import torch
 
 
 pytest.importorskip("megatron.core.context_parallel_layout", reason="requires the patched Megatron-LM")
+pytest.importorskip("megatron.training.arguments")
 
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group  # noqa: E402
 from megatron.core.ssm.gated_delta_net import GatedDeltaNet  # noqa: E402
 
-
-def _load_relax_functions(filename, names):
-    """Execute the real functions without importing the Ray/optimizer stack."""
-    path = Path(__file__).resolve().parents[4] / "relax/backends/megatron" / filename
-    tree = ast.parse(path.read_text())
-    selected = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
-    assert {node.name for node in selected} == set(names)
-    module = ModuleType("_gdn_cp_test_" + path.stem)
-    module.__package__ = "relax.backends.megatron"
-    module.torch = torch
-    tree = ast.Module(
-        body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), *selected],
-        type_ignores=[],
-    )
-    exec(compile(ast.fix_missing_locations(tree), str(path), "exec"), vars(module))
-    return module
-
-
-megatron_arguments = _load_relax_functions("arguments.py", ["_validate_linear_cp_mode"])
-gdn_model = _load_relax_functions(
-    "model.py", ["_patch_gdn_for_dynamic_cp", "_resolve_gdn_cp", "_assert_gdn_full_recompute"]
-)
-_validate_linear_cp_mode = megatron_arguments._validate_linear_cp_mode
+from relax.backends.megatron import model as gdn_model  # noqa: E402
+from relax.backends.megatron.arguments import _validate_linear_cp_mode  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
