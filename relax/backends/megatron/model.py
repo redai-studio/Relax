@@ -1264,7 +1264,6 @@ def forward_only(
     Returns:
         dict[str, list[torch.Tensor]]: Aggregated outputs keyed by ``store_prefix + key``.
     """
-
     # reset data iterator
     for iterator in data_iterator:
         iterator.reset()
@@ -1288,7 +1287,6 @@ def forward_only(
             Output tensor(s) and a callable that computes and packages results
             to be collected by the engine.
         """
-
         assert not return_schedule_plan, "forward_only step should never return schedule plan"
 
         # Get the batch.
@@ -1751,7 +1749,6 @@ def train_one_step(
             Output tensor(s) and the loss function, which returns
             (loss, num_elems, {"keys": list[str], "values": torch.Tensor}).
         """
-
         nonlocal main_loss_has_tokens
         is_vl_model = getattr(args, "is_vl_model", False)
         mtp_only = args.mtp_only_training
@@ -3046,7 +3043,6 @@ def initialize_model_and_optimizer(
         tuple[list[DDP], MegatronOptimizer, OptimizerParamScheduler, int]:
             DDP-wrapped model chunks, optimizer, scheduler, and iteration index.
     """
-
     if torch.version.hip:
         import megatron.core.dist_checkpointing.strategies.filesystem_async as filesystem_async_module
 
