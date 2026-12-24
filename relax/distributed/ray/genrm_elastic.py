@@ -814,5 +814,13 @@ class GenRMElasticPool:
             ):
                 raise TimeoutError("GenRM still has requests in flight during shutdown")
             replicas = list(self._retiring.values())
+        first_error = None
         for replica in replicas:
-            self._retire(replica, deadline)
+            try:
+                self._retire(replica, deadline)
+            except Exception as exc:
+                logger.exception("GenRM shutdown failed to retire rank=%s", replica.rank)
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error

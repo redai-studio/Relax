@@ -90,12 +90,7 @@ class ScaleOutRequest:
 
     def is_terminal(self) -> bool:
         """Check if the request is in a terminal state."""
-        return self.status in (
-            ScaleOutStatus.FAILED,
-            ScaleOutStatus.ACTIVE,
-            ScaleOutStatus.PARTIAL,
-            ScaleOutStatus.CANCELLED,
-        )
+        return is_scale_request_terminal("scale_out", self.status)
 
     def can_cancel(self) -> bool:
         """Check if the request can be cancelled.
@@ -185,7 +180,7 @@ class ScaleInRequest:
             self.error_message = error_message
 
     def is_terminal(self) -> bool:
-        return self.status in (ScaleInStatus.COMPLETED, ScaleInStatus.FAILED)
+        return is_scale_request_terminal("scale_in", self.status)
 
     def to_dict(self) -> dict:
         return {

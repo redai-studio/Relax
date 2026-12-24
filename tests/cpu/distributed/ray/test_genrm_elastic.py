@@ -267,6 +267,7 @@ def test_scale_out_bounds_placement_and_startup_separately(monkeypatch, pool, pl
         seed=42,
     )
     manager.port_window_index = 0
+    manager._baseline_ports = 500
     manager._elastic = pool
     _, op = pool.reserve("out", 2, 1200)
     clock = Mock(return_value=pool._active.started_at)
@@ -305,8 +306,15 @@ def test_scale_out_bounds_placement_and_startup_separately(monkeypatch, pool, pl
 @pytest.mark.parametrize("devices,width", [(8, 4), (16, 1)])
 def test_parallel_genrm_replicas_probe_disjoint_ports_on_one_node(devices, width):
     from relax.distributed.ray.genrm import _allocate_genrm_engine_addr_and_ports as allocate
+    from relax.distributed.ray.genrm import _baseline_port_budget
 
-    args = SimpleNamespace(num_gpus_per_node=devices, genrm_num_gpus=width, genrm_num_gpus_per_engine=width)
+    args = SimpleNamespace(
+        num_gpus_per_node=devices,
+        genrm_num_gpus=devices,
+        genrm_num_gpus_per_engine=width,
+        genrm_engine_config={},
+        genrm_elastic_config={"engine_config": {}},
+    )
     engine = Mock()
     probe = engine._get_current_node_ip_and_free_port.remote
     probe.side_effect = lambda start_port=None, **kw: ("host", start_port)
@@ -314,11 +322,15 @@ def test_parallel_genrm_replicas_probe_disjoint_ports_on_one_node(devices, width
     def wait(ref, timeout):
         return ref
 
-    bound = 16499
-    for slot in (0, 1):
+    budget = _baseline_port_budget(args)
+    bound = 15999
+    for slot in (None, 0, 1):
+        args.genrm_num_gpus = devices if slot is None else width
+        engines = [(rank, engine) for rank in range(args.genrm_num_gpus // width)]
         probe.reset_mock()
-        allocate(args=args, new_engines=[(0, engine)], port_partition=1, startup_slot=slot, wait_for_startup=wait)
+        allocate(args=args, new_engines=engines, baseline_ports=budget, startup_slot=slot, wait_for_startup=wait)
         ports = [call.kwargs for call in probe.call_args_list if call.kwargs]
+        assert len(ports) == 3 * len(engines)
         assert min(p["start_port"] for p in ports) > bound
         assert all(p["start_port"] + p["consecutive"] - 1 <= p["max_port"] < 17000 for p in ports)
         bound = max(p["max_port"] for p in ports)
@@ -445,3 +457,58 @@ async def test_genrm_fence_rejects_a_delayed_post_even_after_reopening():
         assert (await client.post("/relax_genrm_fence", json={"rids": rids})).json()["idle"]
         for rid, status in [("active", 409), ("delayed", 409), ("fresh", 200)]:
             assert (await client.post("/generate", headers={"x-relax-genrm-rid": rid})).status_code == status
+
+
+def test_close_retires_healthy_sibling_after_failure(pool):
+    assert scale(pool, 3)["status"] == "ACTIVE"
+    broken, healthy = pool._extra.values()
+    broken.pool.retire_elastic.side_effect = RuntimeError("retirement failed")
+    with pytest.raises(RuntimeError, match="retirement failed"):
+        pool.close(force=True)
+    assert set(pool._retiring) == {broken.rank} and healthy.pool is None
+
+
+@pytest.mark.asyncio
+async def test_dispose_waits_for_other_managers_and_closes_client():
+    from relax.components.genrm import GenRM
+
+    judge = object.__new__(GenRM.func_or_class.__mro__[1])
+    failed, healthy = AsyncMock(), AsyncMock()
+    failed.stop_genrm_admission.remote.side_effect = RuntimeError("lost manager")
+    failed.shutdown.remote.side_effect = RuntimeError("shutdown failed")
+    judge.genrm_managers = {"broken": failed, "healthy": healthy}
+    judge._http_client = AsyncMock()
+    with pytest.raises(RuntimeError, match="lost manager"):
+        await judge.dispose_genrm(force=True)
+    healthy.stop_genrm_admission.remote.assert_awaited_once_with()
+    healthy.shutdown.remote.assert_awaited_once_with(force=True)
+    judge._http_client.aclose.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late_result", [False, True])
+async def test_scale_wait_expires_during_status_query(monkeypatch, late_result):
+    from fastapi import HTTPException
+
+    from relax.components import genrm
+
+    judge = object.__new__(genrm.GenRM.func_or_class.__mro__[1])
+    manager = AsyncMock()
+    judge.genrm_managers = {"judge": manager}
+    manager.request_scale.remote.return_value = {"status": "PENDING", "request_id": "op"}
+
+    async def query(*args):
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            if late_result:
+                return {"status": "ACTIVE"}  # A terminal reply racing the timeout.
+            raise
+
+    manager.get_scale_status.remote.side_effect = query
+    monkeypatch.setattr(genrm.asyncio, "sleep", AsyncMock())
+    with pytest.raises(HTTPException) as error:
+        await asyncio.wait_for(judge.scale_out(genrm.GenRMScaleRequest(num_replicas=2, timeout_secs=0.05)), 2)
+    assert error.value.status_code == 504 and error.value.detail == {"request_id": "op", "model_name": "judge"}
+    manager.get_scale_status.remote.assert_awaited_once_with("out", "op")
+    assert 0 < genrm.asyncio.sleep.call_args.args[0] <= 0.05

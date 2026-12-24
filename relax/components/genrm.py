@@ -519,13 +519,23 @@ class GenRM(Base):
         if request.wait and result["status"] != "NOOP":
             request_id = result["request_id"]
             deadline = time.monotonic() + request.timeout_secs
-            while not is_scale_request_terminal(f"scale_{direction}", result["status"]):
-                if time.monotonic() >= deadline:
-                    raise HTTPException(status_code=504, detail={"request_id": request_id, "model_name": key})
-                await asyncio.sleep(0.25)
-                result = await manager.get_scale_status.remote(direction, request_id)
-                if result is None:
-                    raise HTTPException(status_code=404, detail=f"Unknown GenRM operation {request_id}")
+
+            def remaining() -> float:
+                budget = deadline - time.monotonic()
+                if budget <= 0:
+                    raise asyncio.TimeoutError
+                return budget
+
+            try:
+                while not is_scale_request_terminal(f"scale_{direction}", result["status"]):
+                    await asyncio.sleep(min(0.25, remaining()))
+                    timeout = remaining()
+                    result = await asyncio.wait_for(manager.get_scale_status.remote(direction, request_id), timeout)
+                    remaining()  # A stalled event loop can deliver a late result before the timeout callback.
+                    if result is None:
+                        raise HTTPException(status_code=404, detail=f"Unknown GenRM operation {request_id}")
+            except asyncio.TimeoutError as exc:
+                raise HTTPException(status_code=504, detail={"request_id": request_id, "model_name": key}) from exc
         result["model_name"] = key
         if result["status"] == "FAILED":
             return JSONResponse(result, status_code=503)
@@ -679,9 +689,26 @@ class GenRM(Base):
         ray.get([m.offload.remote() for m in self.genrm_managers.values()])
 
     async def dispose_genrm(self, *, force: bool = False) -> None:
-        await asyncio.gather(*(m.stop_genrm_admission.remote() for m in self.genrm_managers.values()))
-        await asyncio.gather(*(m.shutdown.remote(force=force) for m in self.genrm_managers.values()))
-        await self._http_client.aclose()
+        async def stop(manager):
+            await manager.stop_genrm_admission.remote()
+
+        async def shutdown(manager):
+            await manager.shutdown.remote(force=force)
+
+        # Defer failures until every manager has had a chance to release its resources.
+        results = []
+        try:
+            for phase in (stop, shutdown):
+                calls = (phase(manager) for manager in self.genrm_managers.values())
+                results.extend(await asyncio.gather(*calls, return_exceptions=True))
+        finally:
+            try:
+                await self._http_client.aclose()
+            except Exception as exc:
+                results.append(exc)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
 
 
 # ── Compatibility wrapper for old imports ─────────────────────────────────

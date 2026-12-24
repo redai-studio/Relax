@@ -50,6 +50,26 @@ _GENRM_PORT_WINDOW_SIZE = 1000
 _MAX_PORT = 65535
 
 
+def _genrm_dist_ports(config):
+    config = config or {}
+    return 30 + config.get("dp_size", 1) * config.get("attn_dp_size", 1)
+
+
+def _engines_per_node(args):
+    return max(1, min(args.num_gpus_per_node, args.genrm_num_gpus) // args.genrm_num_gpus_per_engine)
+
+
+def _baseline_port_budget(args):
+    # Compute once, before the elastic pool substitutes its own engine topology.
+    fixed = _engines_per_node(args) * (2 + _genrm_dist_ports(args.genrm_engine_config))
+    per_slot = 2 + _genrm_dist_ports(args.genrm_elastic_config["engine_config"])
+    spare = _GENRM_PORT_WINDOW_SIZE - fixed - MAX_CONCURRENT_STARTUPS * per_slot
+    if spare < 0:
+        raise ValueError("GenRM baseline and concurrent elastic startups exceed the per-instance port window")
+    # Leave both sides room to skip occupied ports.
+    return fixed + spare // 2
+
+
 class _GenRMEnginePool(MultiEngineManager):
     def __init__(
         self,
@@ -60,6 +80,7 @@ class _GenRMEnginePool(MultiEngineManager):
         *,
         elastic_replica: bool = False,
         startup_slot: int = 0,
+        baseline_ports: int | None = None,
         wait_for_startup: Callable | None = None,
     ):
         if not elastic_replica:
@@ -75,8 +96,8 @@ class _GenRMEnginePool(MultiEngineManager):
         self.port_window_index = port_window_index
         self._elastic_replica = elastic_replica
         self._startup_slot = startup_slot
-        self._ports_split = elastic_replica or genrm_elastic_enabled(args)
-        if self._ports_split:
+        self._baseline_ports = baseline_ports
+        if baseline_ports is not None:
             args = copy.copy(args)
             args.genrm_engine_config = {"enable_metrics": True, **(args.genrm_engine_config or {})}
         self._placement_hosts = None
@@ -177,7 +198,7 @@ class _GenRMEnginePool(MultiEngineManager):
             args=self.args,
             new_engines=new_engines,
             port_window_index=self.port_window_index,
-            port_partition=int(self._elastic_replica) if self._ports_split else None,
+            baseline_ports=self._baseline_ports,
             startup_slot=self._startup_slot if self._elastic_replica else None,
             deadline=deadline,
             wait_for_startup=self._wait_for_startup,
@@ -281,7 +302,8 @@ class GenRMManager(_GenRMEnginePool):
     """Run baseline phase changes and elastic operations independently."""
 
     def __init__(self, args, pg, bundle_offset: int = 0, port_window_index: int = 0):
-        super().__init__(args, pg, bundle_offset, port_window_index)
+        baseline_ports = _baseline_port_budget(args) if genrm_elastic_enabled(args) else None
+        super().__init__(args, pg, bundle_offset, port_window_index, baseline_ports=baseline_ports)
         self.num_new_engines = len(self.engines)
         self.genrm_engine_lock = Lock.options(
             **with_control_plane_affinity(self.args, {"num_cpus": 1, "num_gpus": 0})
@@ -435,6 +457,7 @@ class GenRMManager(_GenRMEnginePool):
             port_window_index=self.port_window_index,
             elastic_replica=True,
             startup_slot=replica.startup_slot,
+            baseline_ports=self._baseline_ports,
             wait_for_startup=wait,
         )
         replica.pool._placement_nodes = replica.nodes
@@ -466,7 +489,7 @@ def _allocate_genrm_engine_addr_and_ports(
     args,
     new_engines,
     port_window_index=0,
-    port_partition=None,
+    baseline_ports: int | None = None,
     startup_slot: int | None = None,
     deadline=None,
     wait_for_startup: Callable | None = None,
@@ -483,8 +506,7 @@ def _allocate_genrm_engine_addr_and_ports(
     their SGLang servers actually bind it.
     """
     # The judge has its own topology, independent of the rollout policy.
-    config = getattr(args, "genrm_engine_config", None) or {}
-    dist_ports = 30 + config.get("dp_size", 1) * config.get("attn_dp_size", 1)
+    dist_ports = _genrm_dist_ports(getattr(args, "genrm_engine_config", None))
     window_start = _GENRM_PORT_BASE + port_window_index * _GENRM_PORT_WINDOW_SIZE
     window_end = window_start + _GENRM_PORT_WINDOW_SIZE - 1
     if port_window_index < 0 or window_end > _MAX_PORT:
@@ -492,23 +514,18 @@ def _allocate_genrm_engine_addr_and_ports(
             f"GenRM port window index {port_window_index} is out of range; "
             f"at most {(_MAX_PORT - _GENRM_PORT_BASE + 1) // _GENRM_PORT_WINDOW_SIZE} instances are supported."
         )
-    if port_partition is not None:
-        midpoint = window_start + _GENRM_PORT_WINDOW_SIZE // 2
-        if port_partition == 0:
-            window_end = midpoint - 1
+    if baseline_ports is not None:
+        if startup_slot is None:
+            window_end = window_start + baseline_ports - 1
         else:
-            window_start = midpoint
-            if startup_slot is not None:
-                # Only simultaneous probes can race before the servers bind.
-                # Splitting by GPU count can leave fewer than 33 ports on 16-GPU nodes.
-                size = (window_end - midpoint + 1) // MAX_CONCURRENT_STARTUPS
-                window_start += startup_slot * size
-                window_end = window_start + size - 1
+            size = (_GENRM_PORT_WINDOW_SIZE - baseline_ports) // MAX_CONCURRENT_STARTUPS
+            window_start += baseline_ports + startup_slot * size
+            window_end = window_start + size - 1
 
     def get(ref):
         return (wait_for_startup or ray.get)(ref, timeout=None if deadline is None else remaining(deadline))
 
-    num_engines_per_node = max(1, min(args.num_gpus_per_node, args.genrm_num_gpus) // args.genrm_num_gpus_per_engine)
+    num_engines_per_node = _engines_per_node(args)
     addr_and_ports = {}
 
     visited_nodes = set()
