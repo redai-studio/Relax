@@ -18,7 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List
 
 
 __all__ = ["normalize_record", "write_jsonl", "CONVERTERS", "TASKS"]
@@ -33,9 +33,9 @@ def normalize_record(
     task: str,
     sample_id: str,
     *,
-    images: Optional[List[str]] = None,
-    videos: Optional[List[str]] = None,
-    extra_metadata: Optional[Dict[str, Any]] = None,
+    images: List[str] | None = None,
+    videos: List[str] | None = None,
+    extra_metadata: Dict[str, Any] | None = None,
 ) -> Dict[str, Any]:
     """Build one unified JSONL record; rejects unsupported tasks."""
     if task not in TASKS:

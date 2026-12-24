@@ -27,7 +27,7 @@ import argparse
 import hashlib
 import json
 import os
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable
 
 
 __all__ = [
@@ -81,7 +81,7 @@ def curate(
     *,
     check_media: bool = True,
     min_prompt_words: int = 0,
-    eval_size: Optional[int] = None,
+    eval_size: int | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Return ``(train, eval)`` after dedup + optional filters + a fixed split.
 
