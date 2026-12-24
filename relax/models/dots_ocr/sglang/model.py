@@ -2,7 +2,7 @@
 
 """SGLang external model for dotsocr2."""
 
-from typing import Iterable, List, Optional, Tuple
+from typing import Iterable, Optional
 
 import torch
 import torch.nn as nn
@@ -66,11 +66,11 @@ class DotsOCRForCausalLM(nn.Module):
         self.logits_processor = LogitsProcessor(config)
         self.pooler = Pooler(pooling_type=PoolingType.LAST, normalize=True)
 
-    def pad_input_ids(self, input_ids: List[int], mm_inputs: MultimodalInputs):
+    def pad_input_ids(self, input_ids: list[int], mm_inputs: MultimodalInputs):
         pattern = MultiModalityDataPaddingPatternMultimodalTokens()
         return pattern.pad_input_tokens(input_ids, mm_inputs)
 
-    def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+    def get_image_feature(self, items: list[MultimodalDataItem]) -> torch.Tensor:
         target_device = self.vision_tower.device
         pixel_values = torch.cat([item.feature for item in items], dim=0).to(
             device=target_device, dtype=self.vision_tower.dtype
@@ -80,7 +80,7 @@ class DotsOCRForCausalLM(nn.Module):
         assert image_grid_thw.dim() == 2, image_grid_thw.dim()
         return self.vision_tower(pixel_values, grid_thw=image_grid_thw)
 
-    def get_video_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+    def get_video_feature(self, items: list[MultimodalDataItem]) -> torch.Tensor:
         target_device = self.vision_tower.device
         pixel_values = torch.cat([item.feature for item in items], dim=0).to(
             device=target_device, dtype=self.vision_tower.dtype
@@ -115,7 +115,7 @@ class DotsOCRForCausalLM(nn.Module):
             out = self.pooler(hidden_states, forward_batch)
         return out
 
-    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         stacked_params_mapping = [
             (".qkv_proj", ".q_proj", "q"),
             (".qkv_proj", ".k_proj", "k"),
