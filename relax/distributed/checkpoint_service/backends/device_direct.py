@@ -512,13 +512,21 @@ class DeviceDirectBackend(CommBackend):
             self.rollout_engines[int(rank)] = actor
             logger.info(f"Created RolloutEngine actor for rank {rank}")
 
-    def _batch_request(self, endpoint: str, payload: Optional[Dict] = None, get_rank: bool = False) -> List[Any]:
+    def _batch_request(
+        self,
+        endpoint: str,
+        payload: Optional[Dict] = None,
+        get_rank: bool = False,
+        *,
+        timeout: float | None = None,
+    ) -> List[Any]:
         """Send HTTP requests to all rollout engines and collect futures.
 
         Args:
             endpoint: Endpoint path (e.g. '/init_weights_update_group').
             payload: Optional JSON payload to send.
             get_rank: If True, payload is expected to be a dict keyed by rank.
+            timeout: Optional per-request HTTP timeout in seconds.
 
         Returns:
             List of Ray futures for the remote calls.
@@ -527,55 +535,72 @@ class DeviceDirectBackend(CommBackend):
             logger.warning("No rollout engines available for batch request")
             return []
 
+        req_timeout = timeout
+        if req_timeout is None and endpoint == "/continue_generation":
+            req_timeout = float(getattr(self, "timeout_seconds", 300))
+
         futures = []
         for rank, engine in self.rollout_engines.items():
             if get_rank:
                 payload_cur = payload.get(int(rank), {}) if payload else None
             else:
                 payload_cur = payload
-            future = engine.make_request.remote(endpoint, payload_cur)
+            future = (
+                engine.make_request.remote(endpoint, payload_cur, timeout=req_timeout)
+                if req_timeout is not None
+                else engine.make_request.remote(endpoint, payload_cur)
+            )
             futures.append(future)
         return futures
 
-    def _healthcheck_rollout_engines(self, timeout_seconds: int = 5) -> set[int]:
+    def _healthcheck_rollout_engines(self, timeout_seconds: int = 5, *, generate: bool | None = None) -> set[int]:
         # Allow raising the cold-start healthcheck timeout via env for slow starts.
         env_timeout = Envs.RELAX_ROLLOUT_HEALTHCHECK_TIMEOUT
         if env_timeout is not None:
             timeout_seconds = env_timeout
-        failed_ranks = set()
-        futures_to_rank = {}
+        default_generate = not (self.args.hybrid and self.args.offload_rollout)
+        run_generate = default_generate if generate is None else generate
 
-        for rank, engine in list(self.rollout_engines.items()):
-            try:
-                future = engine.health.remote(
-                    timeout=float(timeout_seconds),
-                    generate=not (self.args.hybrid and self.args.offload_rollout),
-                )
-                futures_to_rank[future] = rank
-            except Exception as e:
-                logger.warning(f"RolloutEngine #{rank} failed to schedule healthcheck: {e}")
-                failed_ranks.add(rank)
+        def _probe(targets: dict[int, Any], probe_generate: bool, *, check_ready: bool = False) -> set[int]:
+            failed: set[int] = set()
+            futures_to_rank: dict[Any, int] = {}
+            for rank, engine in targets.items():
+                try:
+                    future = (
+                        engine.health.remote(timeout=float(timeout_seconds), generate=probe_generate, check_ready=True)
+                        if check_ready
+                        else engine.health.remote(timeout=float(timeout_seconds), generate=probe_generate)
+                    )
+                    futures_to_rank[future] = rank
+                except Exception as e:
+                    logger.warning(f"RolloutEngine #{rank} failed to schedule healthcheck: {e}")
+                    failed.add(rank)
+            if not futures_to_rank:
+                return failed
+            ready_futures, _ = ray.wait(
+                list(futures_to_rank.keys()), timeout=timeout_seconds, num_returns=len(futures_to_rank)
+            )
+            for future in ready_futures:
+                rank = futures_to_rank[future]
+                try:
+                    ray.get(future)
+                except Exception as e:
+                    logger.warning(f"RolloutEngine #{rank} healthcheck failed: {e}")
+                    failed.add(rank)
+            for future in futures_to_rank:
+                if future not in ready_futures:
+                    logger.warning(f"RolloutEngine #{futures_to_rank[future]} healthcheck timed out")
+                    failed.add(futures_to_rank[future])
+            return failed
 
-        if not futures_to_rank:
-            return failed_ranks
-
-        ready_futures, _ = ray.wait(
-            list(futures_to_rank.keys()), timeout=timeout_seconds, num_returns=len(futures_to_rank)
-        )
-
-        for future in ready_futures:
-            rank = futures_to_rank[future]
-            try:
-                ray.get(future)
-            except Exception as e:
-                logger.warning(f"RolloutEngine #{rank} healthcheck failed: {e}")
-                failed_ranks.add(rank)
-
-        for future in futures_to_rank:
-            if future not in ready_futures:
-                logger.warning(f"RolloutEngine #{futures_to_rank[future]} healthcheck timed out")
-                failed_ranks.add(futures_to_rank[future])
-
+        engines = dict(self.rollout_engines)
+        failed_ranks = _probe(engines, run_generate, check_ready=(not run_generate and default_generate))
+        # /get_server_info has a 2s internal state timeout under heavy prefill, and
+        # /ready catches SIGTERM graceful-exit draining; confirm failures with /health_generate.
+        if failed_ranks and generate is False and default_generate:
+            retry_targets = {r: engines[r] for r in failed_ranks if r in engines}
+            if retry_targets:
+                failed_ranks = _probe(retry_targets, True)
         return failed_ranks
 
     def _remove_failed_engines(self, failed_ranks: set[int]) -> None:
@@ -730,7 +755,13 @@ class DeviceDirectBackend(CommBackend):
                 if not state["reuse"]:
                     self._cleanup_rollout_engines()
                     self._create_rollout_engines(self.rollout_topology)
-                initial_failed = self._healthcheck_rollout_engines()
+                # On unchanged steady-state topology reuse, probe liveness with
+                # lightweight /get_server_info instead of running /health_generate
+                # right before /pause_generation.
+                if state["reuse"]:
+                    initial_failed = self._healthcheck_rollout_engines(generate=False)
+                else:
+                    initial_failed = self._healthcheck_rollout_engines()
                 if initial_failed:
                     self._update_rollout_engines()
                 if not self.rollout_engines:
@@ -760,9 +791,13 @@ class DeviceDirectBackend(CommBackend):
             if training_rank == source["rank"]:
                 try:
                     self.rollout_topology = dict(decision[0]["topology"])
-                    self._cleanup_rollout_engines()
+                    reuse_engines = training_rank == health_source and set(self.rollout_engines) == {
+                        int(r) for r in self.rollout_topology
+                    }
+                    if not reuse_engines:
+                        self._cleanup_rollout_engines()
+                        self._create_rollout_engines(self.rollout_topology)
                     self._rollout_topology_signature = None
-                    self._create_rollout_engines(self.rollout_topology)
                     self._rebuild_rollout_process_group()
                 except Exception as error:
                     outcome[0] = f"{type(error).__name__}: {error}"
@@ -1225,28 +1260,7 @@ class DeviceDirectBackend(CommBackend):
         else:
             self._run_distributed_weight_passes(rollout_only=rollout_only, actor_fwd_only=actor_fwd_only, pbar=pbar)
         if not rollout_only and not self._skip_empty_actor_fwd_ref_sync:
-
-            def finish_actor_fwd_sync() -> None:
-                payload = {
-                    "names": [
-                        "weight_updated_stop",
-                    ],
-                    "dtypes": [],
-                    "shapes": [],
-                    "group_name": "end",
-                }
-                logger.info("start post end send_weight_meta to actor fwd nodes...")
-                response = self.http_client.post(
-                    f"{self.coordinator_url}/send_weight_meta",
-                    json=payload,
-                )
-                response.raise_for_status()
-
-            if managed:
-                run_on_training_rank_zero(finish_actor_fwd_sync, phase="actor_fwd weight completion")
-            elif dist.get_rank() == 0:
-                finish_actor_fwd_sync()
-            dist.barrier(group=get_gloo_group())
+            self._finish_actor_fwd_ref_sync(managed=managed)
 
         # Adapter mode: (re)register the trained LoRA adapter on every rollout engine. The base
         # was already broadcast above on the first sync; the adapter itself is broadcast over the
@@ -1343,6 +1357,26 @@ class DeviceDirectBackend(CommBackend):
         self.param_filter.complete(consumers)
         if not rollout_only:
             self._raw_sync_world_size = max(self._raw_sync_world_size, self._raw_target_world_size)
+
+    def _finish_actor_fwd_ref_sync(self, *, managed: bool = True) -> None:
+        def finish_actor_fwd_sync() -> None:
+            payload = {
+                "names": ["weight_updated_stop"],
+                "dtypes": [],
+                "shapes": [],
+                "group_name": "end",
+            }
+            logger.info("start post end send_weight_meta to actor fwd nodes...")
+            response = self.http_client.post(f"{self.coordinator_url}/send_weight_meta", json=payload)
+            response.raise_for_status()
+
+        if managed:
+            from relax.engine.lora_versions.training import run_on_training_rank_zero
+
+            run_on_training_rank_zero(finish_actor_fwd_sync, phase="actor_fwd weight completion")
+        elif dist.get_rank() == 0:
+            finish_actor_fwd_sync()
+        dist.barrier(group=get_gloo_group())
 
     def _rollout_control_request(self, endpoint: str, payload: Optional[Dict] = None) -> None:
         """Await receiver lifecycle operations and share failures with every
@@ -1893,7 +1927,7 @@ class DeviceDirectBackend(CommBackend):
             # Bridge streams local rows. Undo only DP sharding, once for both consumers.
             local_rows = self._megatron.fsdp_gather_local_param(local_rows, name)
 
-        if not rollout_only:
+        if not rollout_only and not self.param_filter.should_skip(name):
             # actor_fwd/ref still consume full Megatron weights. Do not retain
             # that separate payload while streaming the HF shards to rollout.
             gathered = self._megatron.all_gather_param(self.args, name, local_rows)
@@ -2518,12 +2552,20 @@ class RolloutEngine:
             self._hicache_weight_namespace = HiCacheWeightNamespace(self.base_url, admin_api_key=admin_key)
         logger.info(f"RolloutEngine #{self.rank} initialized for {self.base_url}")
 
-    def health(self, timeout: float = 5.0, generate: bool = True) -> bool:
+    def health(self, timeout: float = 5.0, generate: bool = True, *, check_ready: bool = False) -> bool:
+        request_kwargs = getattr(self, "_api_request_kwargs", {})
+        if not generate and check_ready:
+            ready_response = requests.get(f"{self.base_url}/ready", timeout=timeout, **request_kwargs)
+            ready_response.raise_for_status()
         endpoint = "health_generate" if generate else "get_server_info"
-        response = requests.get(
-            f"{self.base_url}/{endpoint}", timeout=timeout, **getattr(self, "_api_request_kwargs", {})
-        )
+        response = requests.get(f"{self.base_url}/{endpoint}", timeout=timeout, **request_kwargs)
         response.raise_for_status()
+        if not generate:
+            payload = response.json()
+            if not isinstance(payload, dict) or not payload.get("internal_states"):
+                raise RuntimeError(
+                    f"RolloutEngine #{getattr(self, 'rank', '?')} /get_server_info returned empty internal_states"
+                )
         return True
 
     def get_server_info(self, timeout: float = 10.0) -> Dict[str, Any]:
@@ -2570,8 +2612,7 @@ class RolloutEngine:
         for _ in range(60):
             try:
                 kwargs = dict(getattr(self, "_admin_request_kwargs", {}))
-                if getattr(self, "_hicache_weight_namespace", None) is not None:
-                    kwargs["timeout"] = 5.0
+                kwargs.setdefault("timeout", 5.0)
                 response = requests.get(url, **kwargs)
                 if response.status_code == 200:
                     break
