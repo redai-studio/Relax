@@ -123,9 +123,13 @@ def test_sglang_delta_sync_requested_matches_static_eligibility(monkeypatch):
         {"megatron_to_hf_mode": "raw"},
     ):
         assert _delta_sync_requested(_base_args(**overrides), True) is False
-    monkeypatch.setitem(sys.modules, "relax.utils.device", ModuleType("relax.utils.device"))
+    stub_device = ModuleType("relax.utils.device")
+    monkeypatch.setitem(sys.modules, "relax.utils.device", stub_device)
+    monkeypatch.setattr("relax.utils.device", stub_device)
     assert _delta_sync_requested(_base_args(memory_weight_sync_config=None), True) is False
     assert _delta_sync_requested(_base_args(), True) is True
+    stub_device.is_npu_available = True
+    assert _delta_sync_requested(_base_args(), True) is False
 
 
 @pytest.mark.parametrize(
@@ -506,11 +510,14 @@ class _OutputLayerMapping:
     allow_hf_name_mismatch = is_expert = False
     tp_group = etp_group = ep_group = pp_group = None
 
-    def __init__(self, hf_name: str, *, require_real_module: bool = False):
+    def __init__(self, hf_name: str, *, require_real_module: bool = False, fail_if_used: bool = False):
         self.hf_param = hf_name
         self._require_real_module = require_real_module
+        self._fail_if_used = fail_if_used
 
     def megatron_to_hf(self, weight, module):
+        if self._fail_if_used:
+            raise AssertionError("stale fallback mapping must not be used when registry lookup succeeds")
         if self._require_real_module:
             assert isinstance(module, torch.nn.Linear), f"expected real owning module, got {type(module)}"
         return {self.hf_param: weight}
@@ -556,7 +563,7 @@ def _pp2_tied_output_layer_worker(rank: int, port: int, result_q) -> None:
             {
                 "output_layer.weight": SimpleNamespace(
                     global_param_name="output_layer.weight",
-                    mapping=_OutputLayerMapping("lm_head.weight"),
+                    mapping=_OutputLayerMapping("lm_head.weight", fail_if_used=True),
                     megatron_module=SimpleNamespace(config=SimpleNamespace()),
                     param_weight=out_mod.weight,
                 )
