@@ -117,6 +117,7 @@ class StreamingReader:
         self._is_parquet = self.path.endswith(".parquet")
         self._parquet_data: Optional[list] = None  # For parquet, we cache in memory
         self._parquet_row_start = 0
+        self._parquet_row_step = 1
 
         # Validate file format
         if not self.path.endswith((".jsonl", ".parquet")):
@@ -158,10 +159,8 @@ class StreamingReader:
 
         # Apply row slice if specified
         if self.row_slice is not None:
-            start = self.row_slice.start or 0
-            stop = self.row_slice.stop or len(self._line_offsets)
-            self._line_offsets = self._line_offsets[start:stop]
-            self._source_row_ids = self._source_row_ids[start:stop]
+            self._line_offsets = self._line_offsets[self.row_slice]
+            self._source_row_ids = self._source_row_ids[self.row_slice]
 
         self._total_lines = len(self._line_offsets)
         logger.info(f"Index built: {self._total_lines} lines")
@@ -189,10 +188,8 @@ class StreamingReader:
 
         # Apply row slice if specified
         if self.row_slice is not None:
-            self._parquet_row_start = self.row_slice.indices(len(self._parquet_data))[0]
-            start = self.row_slice.start or 0
-            stop = self.row_slice.stop or len(self._parquet_data)
-            self._parquet_data = self._parquet_data[start:stop]
+            self._parquet_row_start, _, self._parquet_row_step = self.row_slice.indices(len(self._parquet_data))
+            self._parquet_data = self._parquet_data[self.row_slice]
 
         self._total_lines = len(self._parquet_data)
         logger.info(f"Parquet loaded: {self._total_lines} rows")
@@ -241,7 +238,7 @@ class StreamingReader:
         from relax.utils.agentic_obs.source import SourceRow
 
         if self._is_parquet:
-            row_id = self._parquet_row_start + idx
+            row_id = self._parquet_row_start + idx * self._parquet_row_step
         else:
             row_id = self._source_row_ids[idx]
         return SourceRow(data, self.path, row_id)
