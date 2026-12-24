@@ -1344,7 +1344,7 @@ try:
         hidden: torch.Tensor,
         weight: torch.Tensor,
         labels: torch.Tensor,
-        tp_group: typing.Optional[torch.distributed.ProcessGroup] = None,
+        tp_group: torch.distributed.ProcessGroup | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
         ignore_index = -100
         tp_rank = 0 if tp_group is None else torch.distributed.get_rank(tp_group)
@@ -1509,7 +1509,7 @@ try:
         labels: torch.Tensor,
         maximum: torch.Tensor,
         accu: torch.Tensor,
-        tp_group: typing.Optional[dist.ProcessGroup] = None,
+        tp_group: dist.ProcessGroup | None = None,
         tp_rank: int = 0,
         tp_world_size: int = 1,
     ) -> typing.Tuple[torch.Tensor, torch.Tensor]:

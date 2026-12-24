@@ -10,7 +10,7 @@ sidecar write order (5.3).
 from __future__ import annotations
 
 import os
-from typing import Dict, Iterable, List, Optional, Tuple, Type
+from typing import Dict, Iterable, List, Tuple, Type
 
 import torch
 
@@ -107,7 +107,7 @@ def fsdp2_wrap(
     reshard_after_forward: bool = True,
     cpu_offload: bool = False,
     activation_checkpointing: bool = False,
-    master_dtype: Optional[str] = None,
+    master_dtype: str | None = None,
     cast_root_forward_inputs: bool = True,
 ) -> torch.nn.Module:
     """Apply FSDP2 ``fully_shard`` per transformer block, then to the root.
@@ -302,7 +302,7 @@ def onload_module_to_device(module: torch.nn.Module, device: torch.device) -> No
 def write_trajectory_sidecar(
     path: str,
     tensors: Dict[str, torch.Tensor],
-    metadata: Optional[Dict[str, str]] = None,
+    metadata: Dict[str, str] | None = None,
 ) -> str:
     """Write a group trajectory sidecar with the fixed atomic order.
 
@@ -327,7 +327,7 @@ def write_trajectory_sidecar(
 
 def hydrate_trajectory_sidecar(
     path: str,
-    keys: Optional[Iterable[str]] = None,
+    keys: Iterable[str] | None = None,
     device: str = "cpu",
 ) -> Tuple[Dict[str, torch.Tensor], Dict[str, str]]:
     """Load a trajectory sidecar; optionally only the requested ``keys``.
