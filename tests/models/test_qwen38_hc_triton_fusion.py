@@ -86,7 +86,15 @@ def test_hc_triton_fused_autograd_cuda_parity(monkeypatch, with_inject: bool):
 
     # Exercise the default-off unfused Triton dispatch when the env var is unset.
     monkeypatch.delenv("RELAX_QWEN38_HC_TRITON_FUSED_AUTOGRAD", raising=False)
-    bi1, inj1 = hc_triton_mix.triton_mix(x1, nw1, dw1, uw1, iw1, n, 1e-6)
+
+    class _ForbidFused:
+        @staticmethod
+        def apply(*_args, **_kwargs):
+            pytest.fail("default-off triton_mix unexpectedly dispatched to _FusedTritonMix")
+
+    with monkeypatch.context() as ctx_patch:
+        ctx_patch.setattr(hc_triton_mix, "_FusedTritonMix", _ForbidFused)
+        bi1, inj1 = hc_triton_mix.triton_mix(x1, nw1, dw1, uw1, iw1, n, 1e-6)
     if with_inject:
         torch.autograd.backward((bi1, inj1), (g_bi, g_inj))
     else:
@@ -98,8 +106,21 @@ def test_hc_triton_fused_autograd_cuda_parity(monkeypatch, with_inject: bool):
     uw2 = uw_base.clone().requires_grad_()
     iw2 = iw_base.clone().requires_grad_() if iw_base is not None else None
 
+    orig_fused = hc_triton_mix._FusedTritonMix
+    fused_calls = 0
+
+    class _TrackFused:
+        @staticmethod
+        def apply(*args, **kwargs):
+            nonlocal fused_calls
+            fused_calls += 1
+            return orig_fused.apply(*args, **kwargs)
+
     monkeypatch.setenv("RELAX_QWEN38_HC_TRITON_FUSED_AUTOGRAD", "1")
-    bi2, inj2 = hc_triton_mix.triton_mix(x2, nw2, dw2, uw2, iw2, n, 1e-6)
+    with monkeypatch.context() as ctx_patch:
+        ctx_patch.setattr(hc_triton_mix, "_FusedTritonMix", _TrackFused)
+        bi2, inj2 = hc_triton_mix.triton_mix(x2, nw2, dw2, uw2, iw2, n, 1e-6)
+    assert fused_calls == 1
     if with_inject:
         torch.autograd.backward((bi2, inj2), (g_bi, g_inj))
     else:
