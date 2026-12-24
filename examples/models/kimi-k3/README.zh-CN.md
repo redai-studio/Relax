@@ -4,7 +4,7 @@
 
 ## Kimi K3.1 训练入口
 
-K3.1 提供 `scripts/run-kimi-k3.1-pro-sft.sh`（全参 BF16）、`scripts/run-kimi-k3.1-pro-sft-mxfp8.sh`（128 卡 Blackwell 全参 MXFP8 + MoK + cuDNN DSA）和 `scripts/run-kimi-k3.1-pro-lora.sh`（LoRA）三个 SFT 入口，均支持文本和多模态数据。通过 `scripts/entrypoint/ray-job.sh` 提交，默认阻塞等待；`DRY_RUN=1` 仅输出参数。
+K3.1 提供 `scripts/run-kimi-k3.1-pro-sft.sh`（全参 BF16）、`scripts/run-kimi-k3.1-pro-sft-mxfp8.sh`（128 卡 Blackwell 实验性参考配方：MXFP8 + MoK + cuDNN DSA）和 `scripts/run-kimi-k3.1-pro-lora.sh`（LoRA）三个 SFT 入口，均支持文本和多模态数据。通过 `scripts/entrypoint/ray-job.sh` 提交，默认阻塞等待；`DRY_RUN=1` 仅输出参数。
 
 必填 `MODEL_DIR`（原始 HF 基座）、`DATA_DIR`、`SAVE_DIR`（持久化 checkpoint 根）。`EXP_NAME` 是稳定实验名，保存/恢复共用 `${SAVE_DIR}/${EXP_NAME}`；`LOAD_DIR` 可显式指定其他恢复目录。新实验更换保存目录或实验名。
 
@@ -144,7 +144,7 @@ K3.1 保留 93 层主干、KDA、latent MoE、AttnRes 和图像处理流程，�
 
 - **Blackwell 上将 DSA 切换至 `--dsa-kernel-backend cudnn`**：核级 Profiler 定位到 TileLang `sparse_mla_bwd` 在 24 层 DSA 上占 `~19 s/step`。将 K3.1 的 96 头对齐至 128 头后，原生 FlashMLA 前向 + cuDNN 稀疏反向在 `8192` 本地 token 下单 token 提速约 `8×`，DSA 总耗时从 `~19 s` 降至 `~2–3 s`。
 - **`PP16×EP8` + MoK + cuDNN 下优先选用 `8192` 而非 `4096` 本地 token/卡**：尽管 `PP16×CP4×DP2`（`8192 tok/GPU`）的流水气泡高于 `PP16×CP8×DP1`（`4096 tok/GPU`），但翻倍本地微批大幅提升 cuDNN 稀疏反向与 MoK GEMM 利用率，端到端反胜约 `10%`。
-- **原生 MXFP8 稳定性与显存约束**：配合 `--use-distributed-optimizer --fp8-param-gather --reuse-grad-buf-for-mxfp8-param-ag` 使用零拷贝 FP32 `main_grad` 与 BF16 Adam 状态（`--exp-avg-dtype bf16 --exp-avg-sq-dtype bf16`），将 VL packing 本地对齐至 32 行，并在加载 checkpoint 后、Step 0 前向之前立即卸载分块优化器 master；务必关闭 `--overlap-param-gather`（避免 FP32 master 滞留显存），并在 MXFP8 下关闭 `--moe-router-fusion`（实测叠加 MXFP8 易出现梯度尖峰与 loss 漂移）。
+- **原生 MXFP8 稳定性与显存约束（实验性参考配方）**：配合 `--use-distributed-optimizer --fp8-param-gather --reuse-grad-buf-for-mxfp8-param-ag` 使用零拷贝 FP32 `main_grad` 与 BF16 Adam 状态（`--exp-avg-dtype bf16 --exp-avg-sq-dtype bf16`），将 VL packing 本地对齐至 32 行，并在加载 checkpoint 后、Step 0 前向之前立即卸载分块优化器 master；务必关闭 `--overlap-param-gather`（避免 FP32 master 滞留显存），并在 MXFP8 下关闭 `--moe-router-fusion`（实测叠加 MXFP8 易出现梯度尖峰与 loss 漂移）。注意相比纯 BF16 基线的主要端到端提速来自 `EP8 + MoK + cuDNN DSA`（均适用于纯 BF16）：在 `full uniform 1` 重计算与 `offload=1.0` 约束下，MXFP8 本身当前无单层显存收益（双布局 FP8 缓冲加 FP32 `main_grad` 需使用 `PP16`，高于 BF16 的 `PP8`），纯算力增量有限，且 loss 偏差略大于纯 BF16。
 - **流并发与 TF32**：`TP=1` 时建议将 `CUDA_DEVICE_MAX_CONNECTIONS` 设为 `8`（默认 `1` 会串行化多流），并开启 `NVIDIA_TF32_OVERRIDE=1` 消除 FP32 router 的 SIMT GEMM 开销。
 - **架构边界**：Block AttnRes（`wide_residual`）当前不支持 VPP 与 `--overlap-moe-expert-parallel-comm`。`PP16` 下存在 15 个在途微批，建议保持 `--recompute-granularity full --recompute-method uniform --recompute-num-layers 1` 与 `offload=1.0` 以留足 `~31 GiB` 长跑安全余量；`selective` 重计算因 AttnRes 快照与非 MoE 投影跨 15 微批常驻，在前半段 PP 容易触发 268 GiB OOM。
 
