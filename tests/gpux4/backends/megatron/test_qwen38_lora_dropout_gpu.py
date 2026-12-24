@@ -21,7 +21,7 @@ import torch
 import torch.distributed as dist
 
 from tests.cpu.models.test_qwen38_lora import _adapters, _inject, _loss, _model, _runtime
-from tests.gpux4.backends.megatron.test_qwen38_lora_gpu import _check_error, _check_frozen, _parameters
+from tests.gpux2.backends.megatron.test_qwen38_lora_gpu import _check_error, _check_frozen, _parameters
 
 
 def _rng() -> tuple:

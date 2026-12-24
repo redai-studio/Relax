@@ -146,7 +146,7 @@ def module_timers(model_chunks: Iterable[Any], sink: EventSink) -> ModuleTimers:
 
 
 def parallel_ranks() -> dict[str, int]:
-    """This rank's position in Megatron's parallel groups (DP with CP)."""
+    """Current rank's position in Megatron's parallel groups (DP with CP)."""
     from megatron.core import mpu
 
     return {
