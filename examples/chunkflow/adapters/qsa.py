@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import inspect
-import os
 from contextvars import ContextVar
 from functools import wraps
 from typing import TYPE_CHECKING, Any
@@ -36,8 +35,6 @@ def validate(module: Any) -> None:
         "megatron.core.transformer.experimental_attention_variant.qsa.QSAIndexer"
     ):
         raise NotImplementedError("Native QSA prefix replay requires the exact Megatron QSAIndexer")
-    if Envs.RELAX_QWEN38_QSA_RECOMPUTE_REPLAY:
-        raise NotImplementedError("Native QSA prefix replay requires RELAX_QWEN38_QSA_RECOMPUTE_REPLAY=0")
     for name in (
         "RELAX_QWEN38_QSA_FUSED_SELECTOR",
         "RELAX_QWEN38_QSA_FUSED_ATTENTION",
@@ -46,9 +43,10 @@ def validate(module: Any) -> None:
         "RELAX_QWEN38_RETAIN_QSA_ATTENTION",
         "RELAX_QWEN38_QSA_CPU_LAYOUT",
         "RELAX_QWEN38_QSA_LOCAL_QUERY",
+        "RELAX_QWEN38_QSA_RECOMPUTE_REPLAY",
         "RELAX_QWEN38_QSA_SPARSE_BLOCKMASK",
     ):
-        if os.environ.get(name, "0") not in ("", "0"):
+        if getattr(Envs, name):
             raise NotImplementedError(f"Native QSA prefix replay requires {name}=0")
     if (
         "forward" in module.__dict__

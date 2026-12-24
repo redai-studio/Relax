@@ -6809,8 +6809,8 @@ index 000000000..282b065bc
 +        output_format: str = "bits",
 +    ) -> QSASelection:
 +        from relax.utils.env import Envs
-+        import os
-+        if Envs.RELAX_QWEN38_QSA_CPU_LAYOUT or Envs.RELAX_QWEN38_QSA_RECOMPUTE_REPLAY or Envs.RELAX_QWEN38_QSA_FUSED_SELECTOR or Envs.RELAX_QWEN38_QSA_COMMUNITY_BACKEND == "mixed" or os.environ.get("RELAX_QWEN38_QSA_TP_SELECTOR", "0") == "1":
++        if (Envs.RELAX_QWEN38_QSA_CPU_LAYOUT or Envs.RELAX_QWEN38_QSA_RECOMPUTE_REPLAY or Envs.RELAX_QWEN38_QSA_FUSED_SELECTOR
++                or Envs.RELAX_QWEN38_QSA_COMMUNITY_BACKEND == "mixed" or Envs.RELAX_QWEN38_QSA_TP_SELECTOR):
 +            from relax.models.qwen3_8.qsa_dispatch import indexer_forward
 +
 +            return indexer_forward(self, hidden_states, rotary_pos_emb, packed_seq_params, output_format)

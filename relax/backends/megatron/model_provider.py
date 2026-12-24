@@ -202,6 +202,12 @@ def _configure_dsv4_pipeline_layout(provider: Any, *, split_decoder: bool) -> No
     ]
 
 
+def _resolve_linear_cp_mode(args: argparse.Namespace, config: Any) -> None:
+    _validate_linear_cp_mode(args, config)
+    if getattr(args, "linear_cp_mode", None) is None and getattr(config, "linear_cp_mode", None) is not None:
+        args.linear_cp_mode = config.linear_cp_mode
+
+
 def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -> Any:
     """Configure a Bridge provider shared by ordinary DDP and Megatron-FSDP."""
     if provider is None:
@@ -506,9 +512,7 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
         provider.ple_layer_ids = []
 
     provider.finalize()
-    _validate_linear_cp_mode(args, provider)
-    if getattr(args, "linear_cp_mode", None) is None and getattr(provider, "linear_cp_mode", None) is not None:
-        args.linear_cp_mode = provider.linear_cp_mode
+    _resolve_linear_cp_mode(args, provider)
     if is_glm53_flash:
         # MCore records the source architecture in checkpoint args. Bridge
         # owns the physical layout, so the CLI never sees this pattern.
@@ -828,12 +832,7 @@ def get_model_provider_func(
             )
             for module in model.modules():
                 if getattr(module, "config", None) is not None:
-                    _validate_linear_cp_mode(args, module.config)
-                    if (
-                        getattr(args, "linear_cp_mode", None) is None
-                        and getattr(module.config, "linear_cp_mode", None) is not None
-                    ):
-                        args.linear_cp_mode = module.config.linear_cp_mode
+                    _resolve_linear_cp_mode(args, module.config)
             configure_gdn_a_log_fp32(model)
             configure_mtp_detach_paths(args, model)
             # Apply critic output layer if needed
@@ -919,9 +918,7 @@ def get_model_provider_func(
         # Experimental loading arguments from yaml
         if config is None:
             config = core_transformer_config_from_args(args)
-        _validate_linear_cp_mode(args, config)
-        if getattr(args, "linear_cp_mode", None) is None and getattr(config, "linear_cp_mode", None) is not None:
-            args.linear_cp_mode = config.linear_cp_mode
+        _resolve_linear_cp_mode(args, config)
 
         if args.spec is not None:
             transformer_layer_spec = import_module(args.spec)

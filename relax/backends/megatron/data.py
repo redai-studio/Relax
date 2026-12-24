@@ -2090,11 +2090,7 @@ def sync_actor_critic_data(
 
 
 def _should_prebuild_cp_route(args: Any) -> bool:
-    """Return True when the effective linear CP mode uses chunkwise routes.
-
-    Omitting ``--linear-cp-mode`` leaves ``args.linear_cp_mode`` as ``None``,
-    which Megatron/Bridge resolves to ``"chunkwise"``.
-    """
+    """Use the resolved model mode, falling back to the GDN default if still unset."""
     mode = getattr(args, "linear_cp_mode", None)
     return mode is None or mode == "chunkwise"
 
@@ -2109,6 +2105,7 @@ def _prebuild_cp_route(
     try:
         from megatron.core.context_parallel_layout.routes import build_thd_cp_partition_route
     except ImportError:
+        # Remove this fallback once all supported Megatron builds provide the route builder.
         return
 
     packed.cp_partition_route = build_thd_cp_partition_route(

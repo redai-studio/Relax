@@ -101,7 +101,7 @@ diff --git a/fla/modules/conv/triton/conv_policy.py b/fla/modules/conv/triton/co
 +
 +
 +def _bool_env(name, default):
-+    value = os.environ.get(name, default).strip().lower()
++    value = os.environ.get(name, "").strip().lower() or default
 +    if value in {"1", "t", "true", "y", "yes", "on"}:
 +        return True
 +    if value in {"0", "f", "false", "n", "no", "off"}:

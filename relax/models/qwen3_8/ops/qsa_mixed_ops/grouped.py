@@ -6,13 +6,11 @@
 
 """Grouped sparse GQA with BF16 products and FP32 KV atomics."""
 
-import os
-
 import torch
 import triton
 import triton.language as tl
 
-from relax.utils.env import Envs
+from relax.utils.env import Envs, is_env_set
 
 
 @triton.jit
@@ -149,14 +147,18 @@ class _Grouped(torch.autograd.Function):
         _forward[(t, hk)](q, k, v, indices, out, lse, **params, **launch)
         ctx.save_for_backward(q, k, v, indices, out, lse)
         ctx.gradient_group = gradient_group
-        backward_block_k = int(os.environ.get("RELAX_QWEN38_QSA_GROUPED_BACKWARD_BLOCK_K", str(block_k)))
+        backward_block_k = (
+            Envs.RELAX_QWEN38_QSA_GROUPED_BACKWARD_BLOCK_K
+            if is_env_set("RELAX_QWEN38_QSA_GROUPED_BACKWARD_BLOCK_K")
+            else block_k
+        )
         if backward_block_k not in (16, 32, 64, 128):
             raise ValueError("Unsupported Grouped QSA backward block size")
         ctx.params = dict(params, BK=backward_block_k) if bf16_products else params
         ctx.launch = launch
         backward_warps = Envs.RELAX_QWEN38_QSA_GROUPED_BACKWARD_WARPS
         assert backward_warps in (4, 8, 16)
-        backward_stages = int(os.environ.get("RELAX_QWEN38_QSA_GROUPED_BACKWARD_STAGES", "1"))
+        backward_stages = Envs.RELAX_QWEN38_QSA_GROUPED_BACKWARD_STAGES
         if backward_stages not in (1, 2, 3):
             raise ValueError("Grouped QSA backward stages must be 1, 2 or 3")
         ctx.backward_launch = dict(launch, num_warps=backward_warps)
