@@ -201,15 +201,6 @@ def validate_shard_p2p_server_infos(
 ) -> str | None:
     """Validate live SGLang receiver server_info dicts uniformly across
     Colocate and Fully Async / Hybrid admission checks."""
-    spec_algos = sorted(
-        {
-            str(cfg.get("speculative_algorithm") or cfg.get("speculative_draft_model_path"))
-            for cfg in infos
-            if cfg.get("speculative_algorithm") is not None or cfg.get("speculative_draft_model_path") is not None
-        }
-    )
-    if spec_algos:
-        return f"speculative decoding active on receiver ({', '.join(spec_algos)})"
     non_cuda = sorted({str(cfg.get("device")) for cfg in infos if cfg.get("device") not in (None, "cuda")})
     if non_cuda:
         return f"non-CUDA receiver device ({', '.join(non_cuda)})"
@@ -339,9 +330,10 @@ class ConsistencyAuditSession:
         run_native_sync: Callable[[], None],
         post_baseline: Callable[[], None] | None = None,
         baseline_log_suffix: str = "",
+        zero_draft: bool = False,
     ) -> ConsistencyAuditSession:
         t_audit0 = time.monotonic()
-        zero_cmd = encode_command("zero_params")
+        zero_cmd = encode_command("zero_params", {"zero_draft": True}) if zero_draft else encode_command("zero_params")
         dispatch_control_all(
             engines,
             zero_cmd,

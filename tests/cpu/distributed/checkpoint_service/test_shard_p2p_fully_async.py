@@ -403,12 +403,15 @@ def test_device_direct_fully_async_e2e_fallback_and_reset(monkeypatch) -> None:
     assert ag == ["o.w", "n.w"]
     assert not any(e == "/update_weights_from_tensor" for e, _ in fb_reqs)
     assert [p["names"] for e, p in fb_reqs if e == "/update_weights_from_distributed"] == [["hf.o.w", "hf.n.w"]]
-    # Plain PP > 1 without DP Attention remains admitted; speculative decoding still rejects.
+    # Plain PP > 1 without DP Attention and speculative decoding remain admitted; non-CUDA rejects.
     be._use_shard_p2p = True
     be.rollout_engines = {0: _make_engine({**info, "pp_size": 2, "enable_dp_attention": False})}
     be._validate_shard_p2p_receivers(group=None, health_source=0)
     assert be._use_shard_p2p is True
     be.rollout_engines = {0: _make_engine({**info, "speculative_algorithm": "EAGLE"})}
+    be._validate_shard_p2p_receivers(group=None, health_source=0)
+    assert be._use_shard_p2p is True
+    be.rollout_engines = {0: _make_engine({**info, "device": "npu"})}
     be._validate_shard_p2p_receivers(group=None, health_source=0)
     assert be._use_shard_p2p is False and be._shard_p2p_driver is None
 

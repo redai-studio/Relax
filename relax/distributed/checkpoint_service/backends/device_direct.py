@@ -966,9 +966,9 @@ class DeviceDirectBackend(CommBackend):
         )
 
     def _validate_shard_p2p_receivers(self, group: Any, health_source: int) -> None:
-        """Verify every healthy rollout engine supports Shard P2P (no
-        speculative decoding, CUDA device, loader registered); otherwise
-        disable Shard P2P collectively."""
+        """Verify every healthy rollout engine supports Shard P2P (CUDA device,
+        supported parallelism, loader registered); otherwise disable Shard P2P
+        collectively."""
         from relax.distributed.checkpoint_service.backends.shard_p2p.colocate_driver import (
             retire_rollout_engines,
             validate_shard_p2p_server_infos,
@@ -1023,6 +1023,7 @@ class DeviceDirectBackend(CommBackend):
                 "serialized_named_tensors": [serialized] * count_by_engine[id(engine)],
                 "load_format": SHARD_P2P_LOADER,
                 "flush_cache": False,
+                "disable_draft_model": True,
             }
             if timeout_s is not None:
                 return engine.make_request.remote("/update_weights_from_tensor", req_payload, timeout=timeout_s)
@@ -1792,6 +1793,12 @@ class DeviceDirectBackend(CommBackend):
 
         audit: ConsistencyAuditSession | None = None
         if getattr(self.args, "check_shard_p2p_weight_consistency", False) and self.weight_version == 1:
+            topo = getattr(self, "rollout_topology", {}) or {}
+            all_sync_draft = bool(topo) and all(
+                bool((info.get("metadata") or {}).get("sync_nextn_draft"))
+                for info in topo.values()
+                if isinstance(info, Mapping)
+            )
             audit = ConsistencyAuditSession.capture_native_baseline(
                 engines=ordered_engines,
                 rank=rank,
@@ -1803,6 +1810,7 @@ class DeviceDirectBackend(CommBackend):
                     rollout_only=True, actor_fwd_only=False, pbar=pbar
                 ),
                 post_baseline=device_module.empty_cache,
+                zero_draft=bool(getattr(self.args, "enable_mtp_training", False)) and all_sync_draft,
             )
 
         need_bind = (

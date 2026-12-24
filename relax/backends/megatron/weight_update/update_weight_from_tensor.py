@@ -383,9 +383,9 @@ class UpdateWeightFromTensor:
                 validate_shard_p2p_server_infos,
             )
 
-            # Query live receiver layouts so YAML --sglang-config overrides enabling
-            # speculative decoding / draft runners (which do not write back to Actor args)
-            # cleanly disable Shard P2P and fall back to native sync.
+            # Query live receiver layouts so YAML --sglang-config overrides (e.g.
+            # non-CUDA device, plain DP, DP-attention + PP > 1) cleanly disable
+            # Shard P2P and fall back to native sync.
             sp2p_layouts, sp2p_err = _query_receiver_layouts(self.rollout_engines, group)
             sp2p_reject = (
                 f"receiver layout query failed ({sp2p_err})"
@@ -1025,6 +1025,7 @@ class UpdateWeightFromTensor:
                 serialized_named_tensors=[serialized] * count_by_engine[id(engine)],
                 load_format=SHARD_P2P_LOADER,
                 flush_cache=False,
+                disable_draft_model=True,
             )
 
         return _launch
@@ -1100,6 +1101,9 @@ class UpdateWeightFromTensor:
                 if cur_device.type == "cuda":
                     clear_memory()
 
+            draft_path = getattr(self.args, "sglang_speculative_draft_model_path", None)
+            hf_ckpt = getattr(self.args, "hf_checkpoint", None)
+            same_draft_ckpt = draft_path is None or (hf_ckpt is not None and draft_path == hf_ckpt)
             audit = ConsistencyAuditSession.capture_native_baseline(
                 engines=all_engines,
                 rank=rank,
@@ -1110,6 +1114,7 @@ class UpdateWeightFromTensor:
                 run_native_sync=_run_native_colocate,
                 post_baseline=_release_non_fallback_pgs,
                 baseline_log_suffix="; released non-fallback NCCL PGs",
+                zero_draft=bool(getattr(self.args, "enable_mtp_training", False)) and same_draft_ckpt,
             )
 
         need_bind = self._shard_p2p_driver is None or self._shard_p2p_bound_engines != tuple(all_engines)
