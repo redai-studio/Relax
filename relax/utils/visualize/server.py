@@ -155,7 +155,6 @@ def create_app(
     base_path: str = "",
 ) -> FastAPI:
     """Create the FastAPI application for the rollout result viewer."""
-
     data_path = Path(data_dir).resolve()
     if not data_path.exists():
         raise ValueError(f"Data directory does not exist: {data_path}")
