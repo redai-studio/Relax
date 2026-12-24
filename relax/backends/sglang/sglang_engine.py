@@ -17,7 +17,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
-from typing import Any, Optional
+from typing import Any
 from urllib.parse import quote, urlsplit
 
 import ray
@@ -791,7 +791,7 @@ class SGLangEngine(RayActor):
         disaggregation_bootstrap_port=None,
         router_ip=None,
         router_port=None,
-        init_external_kwargs: Optional[dict] = None,
+        init_external_kwargs: dict | None = None,
         skip_dcs_registration: bool = False,
         skip_router_registration: bool = False,
         require_router_registration: bool = False,
@@ -1855,7 +1855,7 @@ class SGLangEngine(RayActor):
         """Return the engine rank assigned during __init__."""
         return self.rank
 
-    def get_weight_version(self) -> Optional[str]:
+    def get_weight_version(self) -> str | None:
         if self.node_rank != 0:
             return
         return self._get_engine_info("model_info")["weight_version"]
