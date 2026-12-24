@@ -187,6 +187,7 @@ def _recovery_http_handler(state: _RecoveryHTTPState, engine_rank: int) -> type[
 
         def do_GET(self) -> None:
             source = int(self.path.split("/")[1])
+            endpoint = self.path.rsplit("/", 1)[-1]
             # Reproduce the old slow PP: its health request completes only
             # after another PP has begun mutating the same serving schedulers.
             if state.case == "one_dead_slow_pp" and source == 2:
@@ -194,9 +195,20 @@ def _recovery_http_handler(state: _RecoveryHTTPState, engine_rank: int) -> type[
                     return self.reply(503, {"error": "slow-PP test gate timed out"})
             with state.lock:
                 late = state.mutating.is_set()
-                state.records.append({"op": "health", "source": source, "engine": engine_rank, "late": late})
+                state.records.append(
+                    {"op": "health", "path": endpoint, "source": source, "engine": engine_rank, "late": late}
+                )
+            if state.case == "info_timeout_generate_ok" and engine_rank == 1 and endpoint == "get_server_info":
+                self.reply(200, {"healthy": True, "internal_states": []})
+                return
+            if state.case == "sigterm_draining" and engine_rank == 1:
+                if endpoint == "get_server_info":
+                    self.reply(200, {"healthy": True, "internal_states": [{}]})
+                else:
+                    self.reply(503, {"healthy": False})
+                return
             failed = late or state.case == "all_unhealthy" or (state.case == "one_dead_slow_pp" and engine_rank == 2)
-            self.reply(503 if failed else 200, {"healthy": not failed})
+            self.reply(503 if failed else 200, {"healthy": not failed, "internal_states": [] if failed else [{}]})
 
         def do_POST(self) -> None:
             source = int(self.path.split("/")[1])
@@ -354,7 +366,18 @@ def _gloo_recovery_worker(rank: int, world_size: int, rendezvous: str, topology:
             real_destroy()
 
 
-@pytest.mark.parametrize("case", ["reuse", "one_dead_slow_pp", "asym_reuse", "rebuild_error", "all_unhealthy"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "reuse",
+        "info_timeout_generate_ok",
+        "sigterm_draining",
+        "one_dead_slow_pp",
+        "asym_reuse",
+        "rebuild_error",
+        "all_unhealthy",
+    ],
+)
 def test_rollout_recovery_agrees_across_gloo_ranks(case: str, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     monkeypatch.setenv("OMP_NUM_THREADS", "1")
@@ -400,7 +423,7 @@ def test_rollout_recovery_agrees_across_gloo_ranks(case: str, monkeypatch: pytes
             assert "worker_error" not in result, result
             outcomes = result["outcomes"]
             errors = [item["error"] for item in outcomes]
-            expected_skip = {"raw": True, "rollout": case in ("reuse", "all_unhealthy")}
+            expected_skip = {"raw": True, "rollout": case in ("reuse", "info_timeout_generate_ok", "all_unhealthy")}
             assert all(item["skip_by_role"] == expected_skip for item in outcomes), outcomes
             records = list(state.records)
             assert not any(item.get("late") for item in records), "health overlapped serving mutation"
@@ -415,12 +438,17 @@ def test_rollout_recovery_agrees_across_gloo_ranks(case: str, monkeypatch: pytes
                 assert not any(item["source"] == 2 and item["op"] != "health" for item in records)
             else:
                 assert not any(errors), outcomes
-                expected = [0, 1] if case == "one_dead_slow_pp" else [0, 1, 2]
+                expected = (
+                    [0, 1] if case == "one_dead_slow_pp" else ([0, 2] if case == "sigterm_draining" else [0, 1, 2])
+                )
                 assert all(item["recipients"] == expected for item in outcomes if item["rank"] % 2 == 0)
                 assert all(item["signature_matches"] for item in outcomes if item["rank"] % 2 == 0)
                 mutations = [item for item in records if item["op"] != "health"]
-                if case == "reuse":
+                if case in ("reuse", "info_timeout_generate_ok"):
                     assert not mutations, mutations
+                    if case == "info_timeout_generate_ok":
+                        gen_engines = [item["engine"] for item in records if item.get("path") == "health_generate"]
+                        assert gen_engines == [1], records
                 else:
                     sequence = []
                     for item in mutations:

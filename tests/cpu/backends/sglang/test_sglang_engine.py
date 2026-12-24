@@ -1981,3 +1981,21 @@ def test_normal_engine_reuses_server_admin_key_for_control_requests(
     monkeypatch.setattr(module.requests, "post", post)
     engine._make_request("begin_weight_update", {})
     assert post.call_args.kwargs.get("headers") == expected_headers
+
+
+@pytest.mark.parametrize(
+    ("override", "error"),
+    [
+        ({"load_format": "dummy"}, "auto loading"),
+        ({"enable_weights_cpu_backup": False}, "CPU backup"),
+        ({"model_path": "other"}, "policy engine"),
+    ],
+)
+def test_frozen_ple_rejects_incompatible_policy_before_launch(sglang_engine_module, tmp_path, override, error):
+    engine = object.__new__(sglang_engine_module.SGLangEngine)
+    engine._is_scaled_out = False
+    engine.is_policy_engine = True
+    engine.args = SimpleNamespace(rollout_load_frozen_ple_from_hf=True, hf_checkpoint=str(tmp_path))
+    server_args = {"load_format": "auto", "enable_weights_cpu_backup": True, "model_path": str(tmp_path)}
+    with pytest.raises(ValueError, match=error):
+        engine._init_normal(server_args | override)

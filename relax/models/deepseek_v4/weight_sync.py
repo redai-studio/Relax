@@ -24,7 +24,7 @@ def get_dcs_bucket_splitter(
     ):
         return None
 
-    from relax.backends.megatron.weight_update.hf_weight_iterator_bridge import _fused_pair_key
+    from relax.backends.megatron.weight_update.fusion import _fused_pair_key
 
     return partial(split_fused_weight_pairs, pair_key=_fused_pair_key)
 

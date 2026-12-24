@@ -3,7 +3,7 @@ import math
 import re
 
 import torch
-import torch.nn as nn
+from torch import nn
 
 from relax.utils import device as device_utils
 

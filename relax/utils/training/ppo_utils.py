@@ -1041,7 +1041,6 @@ def get_advantages_and_returns_batch(
         advantages_list:   list[Tensor], each shape = [resp_len_i]
         returns_list:      list[Tensor], same shape
     """
-
     from megatron.core import mpu
 
     with torch.no_grad():
@@ -1187,7 +1186,6 @@ def chunked_gae(
         advantages (Tensor): [B, T] computed advantages.
         returns (Tensor):    [B, T] advantages + values.
     """
-
     # -------------------------------------------------------------------------
     # Validate inputs
     # -------------------------------------------------------------------------

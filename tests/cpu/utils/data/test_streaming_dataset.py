@@ -161,18 +161,10 @@ class TestStreamingReader:
         assert reader[0] == data[1]
         assert reader[1] == data[2]
 
-    @pytest.mark.parametrize("slice_spec", ["@[0:0]", "@[:0]"])
-    def test_reader_empty_zero_stop_slice_jsonl(self, tmp_path, slice_spec):
-        """Test that slices ending at 0 return an empty reader for JSONL."""
-        from relax.utils.data.streaming_dataset import StreamingReader
-
-        source = tmp_path / "sample.jsonl"
-        source.write_text('{"text": "a"}\n{"text": "b"}\n', encoding="utf-8")
-
-        reader = StreamingReader(f"{source}{slice_spec}", with_source=True)
-        assert len(reader) == 0
+        empty = StreamingReader(f"{filepath}@[:0]", with_source=True)
+        assert len(empty) == 0
         with pytest.raises(IndexError):
-            _ = reader[0]
+            empty[0]
 
     @pytest.mark.parametrize("slice_spec", ["@[0:0]", "@[:0]"])
     def test_reader_empty_zero_stop_slice_parquet(self, tmp_path, slice_spec):
@@ -1130,6 +1122,12 @@ class TestStreamingDataset:
 
         assert len(samples) == 3
         assert all(s is not None for s in samples)
+        assert dataset.samples[:0] == []
+        assert dataset.samples[2:0] == []
+        assert [s.prompt for s in dataset.samples[-3:100]] == [row["text"] for row in data[-3:]]
+        assert [s.prompt for s in dataset.samples[::-2]] == [row["text"] for row in data[::-2]]
+        with pytest.raises(ValueError):
+            dataset.samples[::0]
 
     def test_dataset_multi_file_global_slice(self, mock_tokenizer):
         """Test StreamingDataset with multi-file path and outer slice

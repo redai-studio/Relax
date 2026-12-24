@@ -67,7 +67,7 @@ class StageRecorder:
         self._args = args
         self._rollout_mode = rollout_mode
         self._config: AgenticObsConfig | None = resolve_agentic_obs_config(args)
-        self._appenders: "OrderedDict[int, JsonlAppender]" = OrderedDict()
+        self._appenders: OrderedDict[int, JsonlAppender] = OrderedDict()
         self._producer_id = uuid.uuid4().hex
         self._worker = BoundedWorker(on_close=self._close_files)
         self._active: dict[tuple[int, str], tuple[str, dict[str, Any]]] = {}
@@ -96,7 +96,7 @@ class StageRecorder:
 
     async def record_group_dropped(
         self,
-        group: "GroupExport",
+        group: GroupExport,
         *,
         rollout_id: int,
         stage: str,
@@ -123,7 +123,7 @@ class StageRecorder:
 
     async def record_groups_dropped(
         self,
-        groups: Iterable["GroupExport"],
+        groups: Iterable[GroupExport],
         *,
         rollout_id: int,
         stage: str,
@@ -148,7 +148,7 @@ class StageRecorder:
     @best_effort
     async def record_stream_dropped(
         self,
-        stream: "RuntimeGroupStream",
+        stream: RuntimeGroupStream,
         *,
         rollout_id: int,
         stage: str,
@@ -185,7 +185,7 @@ class StageRecorder:
     @best_effort
     async def record_queued(
         self,
-        samples: list["Sample"],
+        samples: list[Sample],
         *,
         rollout_id: int,
         partition_id: int,
@@ -213,7 +213,7 @@ class StageRecorder:
     @best_effort
     async def _record_samples(
         self,
-        samples: Iterable["Sample"],
+        samples: Iterable[Sample],
         *,
         rollout_id: int,
         group_ids: Mapping[int, str],
@@ -313,7 +313,7 @@ class StageRecorder:
     @best_effort
     async def begin_samples(
         self,
-        samples: Iterable["Sample"],
+        samples: Iterable[Sample],
         *,
         rollout_id: int,
         group_ids: Mapping[int, str],
@@ -337,7 +337,7 @@ class StageRecorder:
     @asynccontextmanager
     async def observe(
         self,
-        samples: Iterable["Sample"],
+        samples: Iterable[Sample],
         *,
         rollout_id: int,
         group_id: str,
@@ -372,7 +372,7 @@ class StageRecorder:
             await self._record_samples(samples, **fields, **result)
 
     @best_effort
-    async def record_reward(self, sample: "Sample", *, rollout_id: int, group_id: str) -> None:
+    async def record_reward(self, sample: Sample, *, rollout_id: int, group_id: str) -> None:
         if self._config is None:
             return
         await self._record_samples(
@@ -388,7 +388,7 @@ class StageRecorder:
     @best_effort
     async def record_transfer_unknown(
         self,
-        groups: Iterable["GroupExport"],
+        groups: Iterable[GroupExport],
         *,
         rollout_id: int,
         partition_id: int,
@@ -448,7 +448,7 @@ class StageRecorder:
         await self._append_records(rollout_id, [record])
 
     @best_effort
-    async def record_evaluated(self, group: "GroupExport", *, rollout_id: int) -> None:
+    async def record_evaluated(self, group: GroupExport, *, rollout_id: int) -> None:
         """Record the final Eval reward, retaining its dataset-scoped group
         id."""
 

@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from enum import Enum, auto
 from pathlib import Path
 from types import ModuleType
-from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Optional, Tuple, cast
+from typing import Any, AsyncIterator, Awaitable, Callable, cast
 from uuid import uuid4
 
 import httpx
@@ -158,8 +158,8 @@ _TAKEN = object()
 # OpenAI ingress contract.
 app = FastAPI()
 logger = get_logger(__name__)
-_DEPLOYED_ADMISSION_COORDINATOR: Optional[Any] = None
-_DEPLOYED_SESSION_SHARDS: Optional[Tuple[Any, ...]] = None
+_DEPLOYED_ADMISSION_COORDINATOR: Any | None = None
+_DEPLOYED_SESSION_SHARDS: tuple[Any, ...] | None = None
 
 
 def agentic_session_shard_name(index: int) -> str:
@@ -182,7 +182,7 @@ def _resolve_fastapi_request_endpoint(func: Callable[..., Any]) -> Callable[...,
     return func
 
 
-async def _wait_process(process: ManagedAgentProcess) -> Optional[BaseException]:
+async def _wait_process(process: ManagedAgentProcess) -> BaseException | None:
     """Return process failure as data so watcher cancellation stays
     unambiguous."""
 
@@ -273,11 +273,12 @@ def _decode_response_payload(
 ) -> tuple[list[dict[str, Any]], bool]:
     if not token_ids:
         raise RuntimeError("Generation backend returned a terminal response without output tokens")
-    message_ids = template_adapter.response_token_ids(tokenizer, token_ids) if template_adapter else token_ids
+    response_fn = getattr(template_adapter, "response_token_ids", None)
+    message_ids = response_fn(tokenizer, token_ids) if callable(response_fn) else token_ids
     text = str(tokenizer.decode(message_ids, skip_special_tokens=False))
     if not text:
         raise RuntimeError("Tokenizer decoded non-empty output tokens to empty text")
-    reasoning_text: Optional[str] = None
+    reasoning_text: str | None = None
     if args.agentic_reasoning_parser:
         from sglang.srt.parser.reasoning_parser import ReasoningParser
 
@@ -292,7 +293,17 @@ def _decode_response_payload(
                 tool_call_parser_active=bool(args.agentic_tool_call_parser and tools),
             )
         else:
-            parser = ReasoningParser(model_type=str(args.agentic_reasoning_parser), stream_reasoning=False)
+            parser_kwargs: dict[str, Any] = {
+                "model_type": str(args.agentic_reasoning_parser),
+                "stream_reasoning": False,
+            }
+            force_fn = getattr(template_adapter, "should_force_reasoning", None)
+            if callable(force_fn):
+                if force_fn(chat_template_kwargs=chat_template_kwargs, generation_prompt=generation_prompt):
+                    parser_kwargs["force_reasoning"] = True
+            elif getattr(template_adapter, "FORCE_REASONING", False):
+                parser_kwargs["force_reasoning"] = True
+            parser = ReasoningParser(**parser_kwargs)
         parsed_reasoning, parsed_text = parser.parse_non_stream(text)
         reasoning_text = parsed_reasoning if isinstance(parsed_reasoning, str) and parsed_reasoning else None
         text = parsed_text if isinstance(parsed_text, str) else ""
@@ -399,7 +410,7 @@ class AgenticChatRequestError(HTTPException):
         message: str,
         *,
         code: str = "invalid_request_error",
-        param: Optional[str] = None,
+        param: str | None = None,
         status_code: int = 400,
         error_type: str = "invalid_request_error",
     ) -> None:
@@ -424,7 +435,7 @@ def _error_result(
     message: str,
     *,
     code: str = "invalid_request_error",
-    param: Optional[str] = None,
+    param: str | None = None,
     status_code: int = 400,
     error_type: str = "invalid_request_error",
 ) -> dict[str, Any]:
@@ -460,9 +471,9 @@ def _error_from_exception(error: AgenticChatRequestError) -> dict[str, Any]:
 
 def _context_length_error_result(
     *,
-    max_context_len: Optional[int],
-    prompt_tokens: Optional[int],
-    requested_completion_tokens: Optional[int] = None,
+    max_context_len: int | None,
+    prompt_tokens: int | None,
+    requested_completion_tokens: int | None = None,
 ) -> dict[str, Any]:
     if max_context_len is None:
         message = "This model's maximum context length was exceeded. Please reduce the length of the messages."
@@ -517,7 +528,7 @@ def _openai_error_response(result: dict[str, Any]) -> JSONResponse:
     return JSONResponse(payload, status_code=status_code, headers=headers)
 
 
-def _positive_integer(value: Any, *, field: str, required: bool = False) -> Optional[int]:
+def _positive_integer(value: Any, *, field: str, required: bool = False) -> int | None:
     if value is None:
         if required:
             raise AgenticChatRequestError(f"{field} is required", param=field)
@@ -533,7 +544,7 @@ def _required_nonempty_string(value: Any, *, field: str, param: str) -> str:
     return value
 
 
-_FUNCTION_TOOL_FIELDS: dict[str, tuple[str, frozenset[Optional[str]]]] = {
+_FUNCTION_TOOL_FIELDS: dict[str, tuple[str, frozenset[str | None]]] = {
     "responses": ("parameters", frozenset({"function"})),
     "anthropic": ("input_schema", frozenset({None, "custom"})),
 }
@@ -577,9 +588,9 @@ def _normalized_generation_request(
     tools: list[dict[str, Any]] | None,
     chat_template_kwargs: dict[str, Any] | None,
     messages_param: str,
-    max_completion_tokens: Optional[int],
-    stop: Optional[list[str] | str],
-    seed: Optional[int],
+    max_completion_tokens: int | None,
+    stop: list[str] | str | None,
+    seed: int | None,
     logprobs: bool,
     reasoning: tuple[bool, str | None] | None = None,
 ) -> dict[str, Any]:
@@ -617,7 +628,7 @@ def _text_block_content(
     field: str,
     param: str,
     allow_empty_string: bool = False,
-) -> Optional[str]:
+) -> str | None:
     if isinstance(content, str):
         if not content and not allow_empty_string:
             raise AgenticChatRequestError(f"{field} must not be empty", param=param)
@@ -723,7 +734,7 @@ def _responses_input_messages(request_input: Any, instructions: Any) -> list[dic
     pending_reasoning: list[str] = []
     pending_text: list[str] = []
     pending_tool_calls: list[dict[str, Any]] = []
-    pending_assistant_field: Optional[str] = None
+    pending_assistant_field: str | None = None
 
     def flush_assistant() -> None:
         nonlocal pending_assistant_field
@@ -1512,7 +1523,7 @@ class SessionResources:
     """Agent process capabilities owned by one Session cleanup task."""
 
     process: ManagedAgentProcess
-    process_wait: asyncio.Task[Optional[BaseException]]
+    process_wait: asyncio.Task[BaseException | None]
     watcher_task: asyncio.Task[None]
 
 
@@ -1522,18 +1533,18 @@ class ResidentGroup:
 
     rollout_mode: str
     group_id: str
-    result_cells: Dict[str, _SessionResultCell]
+    result_cells: dict[str, _SessionResultCell]
     sessions: list["_SessionRecord"]
     resource_released_session_ids: set[str] = field(default_factory=set)
     requires_resource_release: bool = False
     resource_cleanup_tasks: set[asyncio.Task[None]] = field(default_factory=set)
     ownership: GroupOwnership = GroupOwnership.PREPARE
     change_revision: int = 0
-    drop_task: Optional[asyncio.Task[None]] = None
+    drop_task: asyncio.Task[None] | None = None
     stop_reason: tuple[str, str, str] | None = None
     drop_committed: bool = False
     replay: ReplayHoldings = field(default_factory=ReplayHoldings)
-    pending_session_specs: Dict[str, SessionSpec] = field(default_factory=dict)
+    pending_session_specs: dict[str, SessionSpec] = field(default_factory=dict)
     eager_session_generation: bool = False
     leased_rollout_id: int | None = None
     first_ir_seen_session_ids: set[str] = field(default_factory=set)
@@ -1579,7 +1590,7 @@ class ResidentGroup:
     def terminal(self) -> bool:
         return all(cell.terminal for cell in self.result_cells.values())
 
-    def first_error(self) -> Optional[RuntimeGroupError]:
+    def first_error(self) -> RuntimeGroupError | None:
         if self.eager_failure is not None:
             return self.eager_failure
         for cell in self.result_cells.values():
@@ -1598,23 +1609,23 @@ class _SessionRecord:
 
     group: ResidentGroup
     session_id: str
-    session_sampling_params: Dict[str, Any]
+    session_sampling_params: dict[str, Any]
     result_cell: _SessionResultCell
     rollout_id: int = 0
     next_ir_sequence: int = 0
     last_dp_rank: RankHint | None = None
-    forest: Optional[SessionForest] = None
+    forest: SessionForest | None = None
     phase: SessionPhase = SessionPhase.ACTIVE
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     live_irs: set[InflightRequest] = field(default_factory=set)
     queued_irs: deque[InflightRequest] = field(default_factory=deque)
-    resp_state_hash_by_request_id: Dict[str, str] = field(default_factory=dict)
-    resources: Optional[SessionResources] = None
+    resp_state_hash_by_request_id: dict[str, str] = field(default_factory=dict)
+    resources: SessionResources | None = None
     process_launch_attempted: bool = False
     eager_timeout_active: bool = False
-    finish_task: Optional["asyncio.Task[None]"] = None
-    cleanup_task: Optional["asyncio.Task[None]"] = None
-    cleanup_retry: Optional[asyncio.TimerHandle] = None
+    finish_task: asyncio.Task[None] | None = None
+    cleanup_task: asyncio.Task[None] | None = None
+    cleanup_retry: asyncio.TimerHandle | None = None
     cleanup_retry_delay_s: float = 0.0
     cleanup_initialized: bool = False
     cleanup_observed: bool = False
@@ -1623,9 +1634,9 @@ class _SessionRecord:
     cleanup_native_outcome: dict[str, Any] | None = None
     protection_pending_until_resume: bool = False
     protected_until_finalize: bool = False
-    lora_key: Optional[SessionKey] = None
-    lora_binding: Optional[VersionIdentity] = None
-    lora_bind_task: Optional[asyncio.Task] = None
+    lora_key: SessionKey | None = None
+    lora_binding: VersionIdentity | None = None
+    lora_bind_task: asyncio.Task | None = None
     observation: SessionObservation | None = None
     previous_observation_cleanup: asyncio.Task[None] | None = None
     first_ir_ready: asyncio.Event = field(default_factory=asyncio.Event)
@@ -1670,11 +1681,11 @@ class AgenticSessionShard:
     ) -> None:
         tracing.set_process_role("agentic_session_shard", group="rollout")
         self.args = args
-        self._groups: Dict[str, ResidentGroup] = {}
-        self._resource_release_receipts: Dict[str, Tuple[str, ...]] = {}
+        self._groups: dict[str, ResidentGroup] = {}
+        self._resource_release_receipts: dict[str, tuple[str, ...]] = {}
         # OpenAI ingress index. ResidentGroup.sessions owns each Session's
         # lifecycle; this table resolves a route token to that direct ref.
-        self._session_records: Dict[str, _SessionRecord] = {}
+        self._session_records: dict[str, _SessionRecord] = {}
         self._closed = False
         self._lora_runtime: Any = None
         self._lora_configuring = False
@@ -1799,7 +1810,7 @@ class AgenticSessionShard:
                     self._lora_shard_id, self._lora_instance_id, watermark
                 )
 
-    async def _release_lora_session(self, session: _SessionRecord) -> Optional[BaseException]:
+    async def _release_lora_session(self, session: _SessionRecord) -> BaseException | None:
         if session.lora_key is None:
             return None
         # Keep the heartbeat retry owner even if cleanup times out while binding.
@@ -1812,7 +1823,7 @@ class AgenticSessionShard:
             return error
         return None
 
-    def _notify_state_change(self, group: Optional[ResidentGroup] = None) -> None:
+    def _notify_state_change(self, group: ResidentGroup | None = None) -> None:
         """Advance the Shard event cursor after owned refs change."""
 
         self._state_revision += 1
@@ -1882,9 +1893,9 @@ class AgenticSessionShard:
         self,
         rollout_mode: str,
         group_id: str,
-        session_specs: Tuple[SessionSpec, ...],
+        session_specs: tuple[SessionSpec, ...],
         *,
-        start_session_ids: Optional[Tuple[str, ...]] = None,
+        start_session_ids: tuple[str, ...] | None = None,
         standalone_eager_session_generation: bool = False,
         startup_metrics_scope: str | None = None,
     ) -> None:
@@ -1964,7 +1975,7 @@ class AgenticSessionShard:
 
         await self.start_group_sessions(group_id, all_ids if start_session_ids is None else start_session_ids)
 
-    async def start_group_sessions(self, group_id: str, session_ids: Tuple[str, ...]) -> bool | None:
+    async def start_group_sessions(self, group_id: str, session_ids: tuple[str, ...]) -> bool | None:
         """Idempotently start granted members of an already registered
         Group."""
         group = self._groups.get(group_id)
@@ -2031,7 +2042,7 @@ class AgenticSessionShard:
         self,
         session_spec: SessionSpec,
         sample_position: int,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Apply sampling precedence before the first OpenAI request."""
 
         return session_sampling_config(self.args, session_spec.sampling_params, sample_position)
@@ -2150,7 +2161,7 @@ class AgenticSessionShard:
                 if self._group_generation_open(group) and session.phase is SessionPhase.ACTIVE:
                     self._dispatch_queued_irs_locked(session)
 
-    def _max_context_len(self, group: ResidentGroup) -> Optional[int]:
+    def _max_context_len(self, group: ResidentGroup) -> int | None:
         return self.args.eval_max_context_len if group.rollout_mode == "eval" else self.args.rollout_max_context_len
 
     async def _open_group(self, group: ResidentGroup) -> None:
@@ -2337,8 +2348,8 @@ class AgenticSessionShard:
     async def take_session_results(
         self,
         group_id: str,
-        session_ids: Tuple[str, ...],
-    ) -> Tuple[_SessionResultPayload, ...]:
+        session_ids: tuple[str, ...],
+    ) -> tuple[_SessionResultPayload, ...]:
         """Move announced Session payloads out in one group RPC.
 
         The event stream carries lightweight Session tokens. Batching their
@@ -2351,7 +2362,7 @@ class AgenticSessionShard:
             raise RuntimeGroupError(f"cannot take results from a group being discarded: {group_id}")
         return tuple(group.result_cells[session_id].take() for session_id in session_ids)
 
-    async def release_group(self, group_id: str) -> Tuple[str, ...]:
+    async def release_group(self, group_id: str) -> tuple[str, ...]:
         """Retire a terminal Group, confirming optional external credits
         independently of its already-published exports."""
 
@@ -2368,7 +2379,7 @@ class AgenticSessionShard:
         self._notify_state_change()
         return receipt
 
-    async def _collect_resource_release(self, group: ResidentGroup) -> Tuple[str, ...]:
+    async def _collect_resource_release(self, group: ResidentGroup) -> tuple[str, ...]:
         """Keep unconfirmed physical owners visible even after logical Sessions
         have retired."""
 
@@ -2398,7 +2409,7 @@ class AgenticSessionShard:
         self._resource_release_receipts[group.group_id] = receipt
         return receipt
 
-    async def drop_group(self, group_id: str, *, reason: tuple[str, str, str] | None = None) -> Tuple[str, ...]:
+    async def drop_group(self, group_id: str, *, reason: tuple[str, str, str] | None = None) -> tuple[str, ...]:
         """Discard one group through an idempotent cleanup path."""
 
         group = self._groups.get(group_id)
@@ -2433,9 +2444,9 @@ class AgenticSessionShard:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
         chat_template_kwargs: dict[str, Any],
-        max_completion_tokens: Optional[int],
-        stop: Optional[list[str] | str],
-        seed: Optional[int],
+        max_completion_tokens: int | None,
+        stop: list[str] | str | None,
+        seed: int | None,
         logprobs: bool = False,
         reasoning: tuple[bool, str | None] | None = None,
         trace_headers: dict[str, str] | None = None,
@@ -2532,7 +2543,7 @@ class AgenticSessionShard:
 
         await finish_before_cancellation(self._shutdown(), "session-shard-shutdown")
 
-    async def trim_memory(self) -> Dict[str, Any]:
+    async def trim_memory(self) -> dict[str, Any]:
         """Run allocator maintenance outside Session control flow."""
 
         active_sessions = sum(len(group.sessions) for group in self._groups.values())
@@ -2750,9 +2761,9 @@ class AgenticSessionShard:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
         chat_template_kwargs: dict[str, Any],
-        max_completion_tokens: Optional[int],
-        stop: Optional[list[str] | str],
-        seed: Optional[int],
+        max_completion_tokens: int | None,
+        stop: list[str] | str | None,
+        seed: int | None,
         logprobs: bool,
         request_id: str | None = None,
         reasoning: tuple[bool, str | None] | None = None,
@@ -3199,7 +3210,7 @@ class AgenticSessionShard:
                 raise
             except Exception as error:
                 if _is_ray_task_cancelled(error):
-                    raise asyncio.CancelledError() from error
+                    raise asyncio.CancelledError from error
                 await self._cancel_sglang_request_permit(permit_id)
                 # A lost RPC reply may hide an active permit. Only retry after
                 # confirmed cancellation, with a fresh ID for the new attempt.
@@ -3208,7 +3219,7 @@ class AgenticSessionShard:
                     continue
                 raise RuntimeGroupError(f"SGLang permit acquire failed: {type(error).__name__}: {error}") from error
         if not acquired:
-            raise asyncio.CancelledError()
+            raise asyncio.CancelledError
         try:
             yield
         finally:
@@ -3682,7 +3693,7 @@ class AgenticSessionShard:
         self,
         session: _SessionRecord,
         ir: InflightRequest,
-        requested_tokens: Optional[int] = None,
+        requested_tokens: int | None = None,
     ) -> dict[str, Any]:
         """Keep partial generation when a resumed request exhausts capacity."""
         if ir.pending_token_delta or ir.pending_logprob_delta:
@@ -3728,16 +3739,22 @@ class AgenticSessionShard:
             }
         )
         forest = cast(SessionForest, session.forest)
+        template_adapter = getattr(self._generation_backend, "template_adapter", None)
+        span_fn = getattr(template_adapter, "visible_content_token_spans", None)
+        chat_template_kwargs = (
+            forest.subtree_chat_template_kwargs(ir.parent_state_hash)
+            if self.args.agentic_reasoning_parser or callable(span_fn)
+            else {}
+        )
+        generation_prompt = forest.nodes_by_hash[ir.parent_state_hash].generation_prompt
         parser_diagnostics: dict[str, Any] = {}
         response_messages, has_tool_calls = _decode_response_payload(
             args=self.args,
             tokenizer=self._generation_backend.tokenizer,
-            template_adapter=getattr(self._generation_backend, "template_adapter", None),
+            template_adapter=template_adapter,
             tool_parser_adapter=getattr(self._generation_backend, "tool_parser_adapter", None),
-            generation_prompt=forest.nodes_by_hash[ir.parent_state_hash].generation_prompt,
-            chat_template_kwargs=(
-                forest.subtree_chat_template_kwargs(ir.parent_state_hash) if self.args.agentic_reasoning_parser else {}
-            ),
+            generation_prompt=generation_prompt,
+            chat_template_kwargs=chat_template_kwargs if self.args.agentic_reasoning_parser else {},
             token_ids=ir.pending_token_delta,
             tools=forest.subtree_tools(ir.parent_state_hash),
             parent_state_hash=ir.parent_state_hash,
@@ -3745,6 +3762,17 @@ class AgenticSessionShard:
         )
         if parser_diagnostics:
             ir.pending_export_metadata_patch["response_parser"] = parser_diagnostics
+        if callable(span_fn):
+            spans = span_fn(
+                self._generation_backend.tokenizer,
+                ir.pending_token_delta,
+                chat_template_kwargs=chat_template_kwargs,
+                generation_prompt=generation_prompt,
+            )
+            if spans is not None:
+                ir.pending_export_metadata_patch["visible_content_token_spans"] = [
+                    [int(start), int(end)] for start, end in spans
+                ]
         response_node = forest.append_resp(
             parent_state_hash=ir.parent_state_hash,
             rollout_id=ir.rollout_id,
@@ -3807,7 +3835,7 @@ class AgenticSessionShard:
     async def _watch_agent_process(
         self,
         session: _SessionRecord,
-        process_wait: "asyncio.Task[Optional[BaseException]]",
+        process_wait: "asyncio.Task[BaseException | None]",
     ) -> None:
         """Watch one process and finalize its Session result."""
 
@@ -4172,6 +4200,9 @@ class AgenticSessionShard:
             _merge_export_metadata(node.export_metadata_patch, metadata)
             agentic_trace_events(node.export_metadata_patch).update(finalize_events)
         sample = forest.build_sample(leaf_state_hash=state_hash, tokenizer=self._generation_backend.tokenizer)
+        order_fn = getattr(getattr(self._generation_backend, "template_adapter", None), "order_messages", None)
+        if sample.multimodal_inputs is not None and callable(order_fn):
+            sample.multimodal_inputs = _multimodal_inputs_from_messages(order_fn(forest.full_messages(state_hash)))
         prepare_replay_export(sample, self.args)
         if reward is not None:
             sample.reward = copy.deepcopy(reward)
@@ -4193,7 +4224,7 @@ class AgenticSessionShard:
         return exportable[0]
 
     @staticmethod
-    def _export_payload(*, name: Optional[str], sample: Any) -> dict[str, Any]:
+    def _export_payload(*, name: str | None, sample: Any) -> dict[str, Any]:
         mark_sample_agentic_event(sample, "sample_export_ready_at")
         return {
             "name": name,
@@ -4625,7 +4656,7 @@ def _session_shard_count(config: Namespace) -> int:
     return count
 
 
-def _session_shard_worker_node_ids(shard_count: int) -> Tuple[str, ...]:
+def _session_shard_worker_node_ids(shard_count: int) -> tuple[str, ...]:
     # Use total resources: training placement groups may already own the GPUs.
     # A GPU-bearing head is also a compute worker and must not be omitted.
     workers = [node for node in ray.nodes() if node.get("Alive") and node.get("Resources", {}).get("GPU", 0) > 0]
@@ -4646,7 +4677,7 @@ def _session_shard_worker_node_ids(shard_count: int) -> Tuple[str, ...]:
 def create_agentic_session_shards(
     config: Namespace,
     admission_coordinator: Any,
-) -> Tuple[Tuple[str, Any], ...]:
+) -> tuple[tuple[str, Any], ...]:
     """Create the named Shard fleet for one Serve deployment.
 
     Every Shard is the resource-visible actor that directly owns its short-
@@ -4709,8 +4740,8 @@ class AgenticChatAPIService:
     def __init__(
         self,
         args: Namespace,
-        session_shards: Tuple[Tuple[str, Any], ...],
-        admission_coordinator: Optional[Any],
+        session_shards: tuple[tuple[str, Any], ...],
+        admission_coordinator: Any | None,
     ) -> None:
         self.args = args
         self._session_shards = dict(session_shards)
@@ -4937,7 +4968,7 @@ class AgenticChatAPIService:
             heartbeat_frame=ping_frame,
         )
 
-    async def runtime_resources(self) -> tuple[Tuple[Tuple[str, Any], ...], Optional[Any]]:
+    async def runtime_resources(self) -> tuple[tuple[tuple[str, Any], ...], Any | None]:
         """Lend Shards and their shared admission Coordinator to Runtime."""
 
         return tuple(self._session_shards.items()), self._admission_coordinator
@@ -4967,7 +4998,7 @@ def deploy_agentic_chat_api_services(
 
     global _DEPLOYED_ADMISSION_COORDINATOR, _DEPLOYED_SESSION_SHARDS
 
-    shard_entries: Tuple[Tuple[str, Any], ...] = ()
+    shard_entries: tuple[tuple[str, Any], ...] = ()
     admission_coordinator = None
     try:
         admission_coordinator = AdmissionCoordinator.options(num_cpus=0, max_restarts=0).remote(config)
@@ -5019,7 +5050,7 @@ def shutdown_agentic_chat_api_services() -> None:
         _shutdown_admission_coordinator(admission_coordinator)
 
 
-def _shutdown_admission_coordinator(coordinator: Optional[Any]) -> None:
+def _shutdown_admission_coordinator(coordinator: Any | None) -> None:
     if coordinator is None:
         return
     try:
@@ -5033,7 +5064,7 @@ def _shutdown_admission_coordinator(coordinator: Optional[Any]) -> None:
             logger.warning("Failed to kill Agentic admission coordinator: %s", error)
 
 
-def _shutdown_agentic_session_shards(shards: Tuple[Any, ...]) -> None:
+def _shutdown_agentic_session_shards(shards: tuple[Any, ...]) -> None:
     """Join every Shard within one deadline before killing remaining owners."""
 
     if not shards:

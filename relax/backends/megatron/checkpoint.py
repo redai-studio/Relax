@@ -264,7 +264,7 @@ def _patch_lora_checkpoint_state_dict(*, metadata: dict | None = None):
     owns trainable parameters, so its state remains resumable while frozen
     base-model tensors are removed afterwards.
     """
-    import megatron.training.checkpointing as checkpointing
+    from megatron.training import checkpointing
 
     original_generate_state_dict = checkpointing.generate_state_dict
 

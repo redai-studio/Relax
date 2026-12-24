@@ -167,7 +167,7 @@ class AutoscalerSnapshot:
     last_refresh_ts: Union[float, None] = None
     last_error: Union[str, None] = None
 
-    def copy(self) -> "AutoscalerSnapshot":
+    def copy(self) -> AutoscalerSnapshot:
         import copy
 
         return AutoscalerSnapshot(
@@ -391,7 +391,7 @@ class AutoscalerApiClient:
 
     def __init__(self, base_url: str) -> None:
         self.base_url = _norm_base_url(base_url)
-        self._session: Union["ClientSession", None] = None
+        self._session: Union[ClientSession, None] = None
 
     async def start(self) -> None:
         if self._session is not None:
