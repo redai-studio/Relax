@@ -2,7 +2,7 @@ name: Scale external runners
 
 on:
   schedule:
-    - cron: "3-59/10 * * * *"
+    - cron: "17,37,57 * * * *"
   workflow_dispatch:
     inputs:
       dry-run:

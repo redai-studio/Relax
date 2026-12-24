@@ -44,8 +44,8 @@ function demand(jobs) {
 function plan(runners, jobs) {
   const internal = jobs.filter((job) => !job.labels.includes('external'))
   const external = jobs.filter((job) => job.labels.includes('external'))
-  // Keep capacity for running internal jobs even when their queue has just drained.
-  const target = Math.max(1, Math.min(external.length, runners.length - internal.length))
+  // Keep spare capacity open for the next burst even when the external queue is empty.
+  const target = Math.max(1, runners.length - internal.length)
   // Runner names order hosts first (M01, M02), then slots within each host (R01, R02, ...).
   runners.sort((a, b) => a.name.localeCompare(b.name, 'en', { numeric: true }))
   const add = runners.slice(0, target).filter((runner) => !runner.shared)
