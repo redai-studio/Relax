@@ -117,7 +117,14 @@ async def test_native_scale_out_publishes_the_copied_seed_version(patch_async_he
     group = make_engine_group(args=args, engines=[engine], is_scaled_out=True)
     request = ScaleOutRequest(request_id="test", status=ScaleOutStatus.CREATING)
 
-    engine.update_weight_version.remote.return_value = AwaitableValue({"success": version_accepted})
+    def publish(version):
+        engine.pause_generation.remote.assert_called_once()
+        engine.send_weights_to_remote_instance.remote.assert_called_once()
+        engine.continue_generation.remote.assert_not_called()
+        engine.register_to_router.remote.assert_not_called()
+        return AwaitableValue({"success": version_accepted})
+
+    engine.update_weight_version.remote.side_effect = publish
     result = await manager._finalize_engine_group_registration(
         request, server, engines=group.engines, engine_group=group
     )
@@ -126,6 +133,8 @@ async def test_native_scale_out_publishes_the_copied_seed_version(patch_async_he
     assert engine.continue_generation.remote.called == version_accepted
     assert engine.register_to_router.remote.called == version_accepted
     assert (group in server.engine_groups) == version_accepted
+    if not version_accepted:
+        engine.register_dcs.remote.assert_not_called()
 
 
 @pytest.mark.asyncio

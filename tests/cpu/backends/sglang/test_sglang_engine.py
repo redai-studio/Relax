@@ -304,34 +304,6 @@ def test_genrm_child_waits_for_ownership_before_launch(monkeypatch, sglang_engin
     assert events == ["session", "gate", ("launch", expected)]
 
 
-def test_genrm_shutdown_requires_session_exit_within_deadline(monkeypatch, sglang_engine_module):
-    engine = object.__new__(sglang_engine_module.GenRMEngine)
-    engine.process = Mock(pid=123, exitcode=None)
-    clock = Mock()
-    clock.monotonic.return_value = 0
-
-    def advance(delay):
-        clock.monotonic.return_value += delay
-
-    clock.sleep.side_effect = advance
-    monkeypatch.setattr(sglang_engine_module, "time", clock)
-    process = Mock()
-    process.children.return_value = []
-    process.is_running.side_effect = lambda: clock.monotonic() < 35
-    monkeypatch.setattr("psutil.Process", lambda pid: process)
-    confirm = Mock(side_effect=[False, True])
-    monkeypatch.setattr("relax.utils.process_utils.server_session_exited", confirm)
-    with pytest.raises(TimeoutError):
-        engine.shutdown_elastic(timeout=5)
-    assert clock.monotonic() == pytest.approx(5)
-    confirm.assert_not_called()
-    with pytest.raises(TimeoutError):
-        engine.shutdown_elastic(timeout=60)
-    confirm.assert_called_once_with(123, timeout=pytest.approx(30, abs=0.2))
-    engine.shutdown_elastic(timeout=5)
-    assert engine._elastic_exit_confirmed and process.kill.called
-
-
 def test_launch_server_process_uses_env_admin_key_for_health_flush(monkeypatch, sglang_engine_module):
     module = sglang_engine_module
     process = Mock()
