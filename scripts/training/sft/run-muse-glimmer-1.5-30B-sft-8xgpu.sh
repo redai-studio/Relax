@@ -13,9 +13,18 @@
 #     MULTIMODAL_KEYS='{"video":"videos"}' \
 #     bash scripts/training/sft/run-muse-glimmer-1.5-30B-sft-8xgpu.sh
 #
-#   # Unfrozen ViT or 2-node 16 GPUs
-#   FREEZE_VISION_MODEL=0 NUM_NODES=2 MODEL_DIR=/models PROMPT_DATA=/data/train.jsonl SAVE_DIR=/outputs \
+#   # Unfrozen ViT (single node, 8 GPUs)
+#   FREEZE_VISION_MODEL=0 MODEL_DIR=/models PROMPT_DATA=/data/train.jsonl SAVE_DIR=/outputs \
 #     bash scripts/training/sft/run-muse-glimmer-1.5-30B-sft-8xgpu.sh
+#
+#   # Multi-node (e.g. 2 nodes = 16 GPUs) via spmd-multinode.sh or an existing Ray cluster:
+#   NUM_NODES=2 MODEL_DIR=/models PROMPT_DATA=/data/train.jsonl SAVE_DIR=/outputs \
+#     bash scripts/entrypoint/spmd-multinode.sh \
+#     scripts/training/sft/run-muse-glimmer-1.5-30B-sft-8xgpu.sh
+#   NUM_NODES=2 RAY_ADDRESS=127.0.0.1:6379 RAY_JOBS_ADDRESS=http://127.0.0.1:8265 \
+#     MODEL_DIR=/models PROMPT_DATA=/data/train.jsonl SAVE_DIR=/outputs \
+#     bash scripts/entrypoint/ray-job.sh \
+#     scripts/training/sft/run-muse-glimmer-1.5-30B-sft-8xgpu.sh
 
 set -eo pipefail
 
@@ -75,6 +84,18 @@ LOG_DIR="${LOG_DIR:-${SCRIPT_DIR}/log}"
 mkdir -p "${LOG_DIR}" "${SAVE_DIR}/${EXP_NAME}"
 cd "${RELAX_ROOT}"
 
+if (( NUM_NODES > 1 || ACTOR_GPUS > 8 )) && [[ -z "${RELAX_ENTRYPOINT_MODE:-}" ]]; then
+    if [[ -z "${RAY_ADDRESS:-}" ]] || ! timeout 5 ray status --address="${RAY_ADDRESS}" >/dev/null 2>&1; then
+        echo "ERROR: Multi-node Muse-Glimmer SFT (NUM_NODES=${NUM_NODES}, ACTOR_GPUS=${ACTOR_GPUS}) requires a running Ray cluster. Set RAY_ADDRESS to its GCS address or launch via scripts/entrypoint/spmd-multinode.sh / scripts/entrypoint/ray-job.sh." >&2
+        exit 1
+    fi
+    export RELAX_SKIP_CLUSTER_CLEANUP="${RELAX_SKIP_CLUSTER_CLEANUP:-1}"
+    exec bash "${RELAX_ROOT}/scripts/entrypoint/ray-job.sh" "${BASH_SOURCE[0]}" "$@"
+fi
+if (( NUM_NODES > 1 || ACTOR_GPUS > 8 )) && [[ "${RELAX_ENTRYPOINT_MODE:-}" == local ]]; then
+    echo "ERROR: Multi-node Muse-Glimmer SFT (NUM_NODES=${NUM_NODES}, ACTOR_GPUS=${ACTOR_GPUS}) cannot run under RELAX_ENTRYPOINT_MODE=local." >&2
+    exit 1
+fi
 if [ -z "${RELAX_ENTRYPOINT_MODE:-}" ]; then
     source "${RELAX_ROOT}/scripts/entrypoint/local.sh"
 fi
@@ -246,7 +267,7 @@ if [[ "${FREEZE_VISION_MODEL:-1}" == 1 ]]; then
     MISC_ARGS+=(--freeze-vision-model)
 fi
 
-ray job submit ${RAY_NO_WAIT:+--no-wait} --address="${RAY_JOBS_ADDRESS:-${RAY_ADDRESS:-http://127.0.0.1:8265}}" \
+ray job submit ${RAY_NO_WAIT:+--no-wait} --address="${RAY_JOBS_ADDRESS:-${RAY_DASHBOARD_ADDRESS:-http://127.0.0.1:8265}}" \
     --submission-id "${SUBMISSION_ID:-${EXP_NAME}-relax-${now}}" \
     ${WORKING_DIR:+--working-dir "${WORKING_DIR}"} \
     --runtime-env-json="${RUNTIME_ENV_JSON}" \

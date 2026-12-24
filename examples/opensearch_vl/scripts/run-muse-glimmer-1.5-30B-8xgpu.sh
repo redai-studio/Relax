@@ -49,7 +49,7 @@ case "${MODE}" in
 esac
 
 if [[ "${SKIP_AUDIT:-0}" != 1 ]]; then
-    python3 "${SCRIPT_DIR}/../tools/audit_data.py" \
+    PYTHONPATH="${RELAX_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" python3 "${SCRIPT_DIR}/../tools/audit_data.py" \
         --model "${HF_CHECKPOINT}" --data-dir "${DATA_DIR}/opensearch_vl/32k" \
         --max-samples-per-split 8 \
         --output "${SAVE_DIR}/${EXP_NAME}/relax-audit.json"
@@ -72,11 +72,14 @@ if [[ "${BENCHMARK_ONLY:-0}" != 1 ]]; then
     export EVAL_NAME="${EVAL_NAME:-opensearch_val}"
     export EVAL_PROMPT_DATA="${EVAL_PROMPT_DATA:-${DATA_DIR}/opensearch_vl/32k/val.jsonl}"
     export SAVE_CHECKPOINT=1
-    export SAVE_HF_DIR="${SAVE_HF_DIR:-${SAVE_DIR}/${EXP_NAME}/final-hf-{rollout_id}}"
+    if [[ -z "${SAVE_HF_DIR:-}" ]]; then
+        SAVE_HF_DIR="${SAVE_DIR}/${EXP_NAME}/final-hf-{rollout_id}"
+    fi
+    export SAVE_HF_DIR
     export SAVE_HF_POST_HOOK="${SAVE_HF_POST_HOOK:-examples.opensearch_vl.tools.checkpoint_retention.keep_latest_hf}"
-    checkpoint_load="${RESUME_CHECKPOINT:-${SAVE_DIR}/${EXP_NAME}/relax}"
+    checkpoint_load="${CHECKPOINT_LOAD_DIR:-${RESUME_CHECKPOINT:-${SAVE_DIR}/${EXP_NAME}/relax}}"
     if [[ -n "${RESUME_CHECKPOINT:-}" || -f "${checkpoint_load}/latest_checkpointed_iteration.txt" ]]; then
-        resume_step=$(python3 - "${checkpoint_load}" <<'PY'
+        resume_step=$(PYTHONPATH="${RELAX_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" python3 - "${checkpoint_load}" <<'PY'
 import sys
 from relax.utils.utils import checkpoint_resume_step
 print(checkpoint_resume_step(sys.argv[1]))
