@@ -179,8 +179,8 @@ def test_sigterm_forwards_and_reaps_native_cli(tmp_path):
     import time
 
     pidfile = tmp_path / "child.pid"
-    child = "import os,time;from pathlib import Path;Path(%r).write_text(str(os.getpid()));time.sleep(60)" % str(
-        pidfile
+    child = (
+        f"import os,time;from pathlib import Path;Path({str(pidfile)!r}).write_text(str(os.getpid()));time.sleep(60)"
     )
     launcher = (
         "import runpy,sys;ns=runpy.run_path(sys.argv[1]);sys.exit(ns['run_native']([sys.executable,'-c',sys.argv[2]]))"

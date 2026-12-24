@@ -50,8 +50,7 @@ def test_k3_rollout_rejects_ambiguous_or_missing_image_slots(prompt, count):
     "is_k3,has_image,native", [(True, True, False), (True, False, False), (False, True, False), (False, True, True)]
 )
 def test_generate_keeps_training_ids_separate_and_resumes_rollout_ids(monkeypatch, is_k3, has_image, native):
-    pytest.importorskip("sglang_router")
-    rollout = pytest.importorskip("relax.engine.rollout.sglang_rollout", exc_type=ModuleNotFoundError)
+    from relax.engine.rollout import sglang_rollout as rollout
 
     tokenizer = Tokenizer()
     monkeypatch.setattr(kimi_k3, "is_kimi_k3_tokenizer", lambda tok: is_k3)

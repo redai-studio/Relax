@@ -404,8 +404,13 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
     if (
         getattr(args, "moe_megakernel_backend", None) == "mok"
         and getattr(args, "fp8_recipe", None) == "mxfp8"
-        and getattr(args, "optimizer", None) == "muon"
-        and getattr(args, "use_layer_wise_distributed_optimizer", False)
+        and (
+            (
+                getattr(args, "optimizer", None) == "muon"
+                and getattr(args, "use_layer_wise_distributed_optimizer", False)
+            )
+            or getattr(args, "use_distributed_optimizer", False)
+        )
     ):
         provider.fp8_param = bool(args.fp8_param_gather)
 
@@ -494,8 +499,8 @@ def _configure_bridge_provider(args: argparse.Namespace, provider: Any = None) -
         from relax.models.glm53_flash import configure_runtime as configure_flash_runtime
 
         configure_flash_runtime(provider, args)
-        if Envs.RELAX_GLM53_DSA_SELECTION_REUSE and (args.loss_type != "sft" or not is_lora_enabled(args)):
-            raise ValueError("GLM Flash DSA selection reuse requires LoRA SFT")
+        if Envs.RELAX_GLM53_DSA_SELECTION_REUSE and args.loss_type != "sft":
+            raise ValueError("GLM Flash DSA selection reuse requires SFT")
 
     if getattr(args, "disable_qwen_ple", False) and _is_qwen38_provider(provider):
         provider.ple_layer_ids = []
@@ -862,17 +867,24 @@ def get_model_provider_func(
         if is_lora_enabled(args):
             provide_with_cp_probe = wrap_model_provider_with_lora(provide_with_cp_probe, args)
 
-        if is_glm53_flash and Envs.RELAX_GLM53_DSA_SELECTION_REUSE:
-            from relax.models.glm53_flash import configure_dsa_selection_reuse
+        if is_glm53_flash:
+            from relax.models.glm53_flash import (
+                configure_dsa_selection_reuse,
+                enable_vision_gradient_checkpointing,
+                limit_indexer_workspace,
+            )
 
             provide_with_lora = provide_with_cp_probe
 
-            def provide_with_selection_reuse(*p_args, **p_kwargs):
+            def provide_glm53_flash(*p_args, **p_kwargs):
+                limit_indexer_workspace()
                 model = provide_with_lora(*p_args, **p_kwargs)
-                configure_dsa_selection_reuse(model)
+                enable_vision_gradient_checkpointing(model)
+                if Envs.RELAX_GLM53_DSA_SELECTION_REUSE:
+                    configure_dsa_selection_reuse(model)
                 return model
 
-            return provide_with_selection_reuse
+            return provide_glm53_flash
 
         return provide_with_cp_probe
 

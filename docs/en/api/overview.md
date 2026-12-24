@@ -21,6 +21,7 @@ controller.training_loop()
 The Service class wraps Ray Serve deployments for each RL component.
 
 ```python
+from relax.components.actor import Actor
 from relax.core.service import Service
 
 service = Service(cls=Actor, role="actor", healthy=health_handle, config=config, num_gpus=2)
@@ -51,7 +52,12 @@ Distributed checkpoint management.
 ```python
 from relax.distributed.checkpoint_service.client.engine import CheckpointEngineClient
 
-engine = CheckpointEngineClient(config)
+client = CheckpointEngineClient(
+    args=args,
+    coordinator_url="http://localhost:8000/dcs_coordinator",
+    role="actor",
+    rank=0,
+)
 ```
 
 ### Metrics Service
@@ -92,18 +98,6 @@ sample = Sample(
 )
 ```
 
-### Episode
-
-```python
-from relax.utils.types import Episode
-
-episode = Episode(
-    samples=[sample1, sample2, sample3],
-    total_reward=2.5,
-    length=3
-)
-```
-
 ## Configuration
 
 ### Configuration
@@ -120,49 +114,32 @@ args = parse_args()
 
 ## Quick Reference
 
-| Module                    | Description             | Documentation                                           |
-| ------------------------- | ----------------------- | ------------------------------------------------------- |
-| `relax.core`                           | Experiment coordination | [Controller API](/en/api/controller)                    |
-| `relax.components.actor`               | Policy training         | [Actor API](/en/api/actor)                              |
-| `relax.components.rollout`             | Sample generation       | [Rollout API](/en/api/rollout)                          |
-| `relax.components.genrm`              | Generative reward model | [GenRM API](/en/api/genrm)                              |
-| `relax.components.actor_fwd`          | Log-prob computation    | [ActorFwd API](/en/api/actor-fwd)                       |
-| `relax.distributed.checkpoint_service` | Checkpoint management   | [Checkpoint API](/en/api/checkpoint)                    |
-| `relax.utils.metrics`                 | Metrics collection      | [Metrics API](/en/api/metrics)                          |
-| `relax.utils`                          | Utilities               | [Utils API](/en/api/utils)                              |
+| Module                                 | Description             | Documentation                                                                                                |
+| -------------------------------------- | ----------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `relax.core`                           | Experiment coordination | [Architecture Guide](/en/guide/architecture)                                                                 |
+| `relax.components.actor`               | Policy training         | [Actor API](/en/api/actor)                                                                                   |
+| `relax.components.rollout`             | Sample generation       | [Rollout API](/en/api/rollout)                                                                               |
+| `relax.components.genrm`               | Generative reward model | [GenRM API](/en/api/genrm)                                                                                   |
+| `relax.components.actor_fwd`           | Log-prob computation    | [ActorFwd API](/en/api/actor-fwd)                                                                            |
+| `relax.distributed.checkpoint_service` | Checkpoint management   | [Distributed Checkpoint Guide](/en/guide/distributed-checkpoint)                                             |
+| `relax.utils.metrics`                  | Metrics collection      | [Metrics Service Guide](/en/guide/metrics-service-detailed)                                                  |
+| `relax.utils`                          | Utilities               | [Configuration Guide](/en/guide/configuration), [Health Check Manager](/en/guide/health-check-manager)       |
 
 ## Type Hints
 
 Relax uses type hints throughout the codebase:
 
 ```python
-from typing import Dict, List, Optional
-from relax.components import Actor
+from relax.core.service import Service
+from relax.utils.types import Sample
 
 def train_actor(
-    actor: Actor,
-    episodes: List[Episode],
-    learning_rate: float = 1e-5
-) -> Dict[str, float]:
-    """Train actor on episodes."""
+    actor: Service,
+    samples: list[Sample],
+    learning_rate: float = 1e-5,
+) -> dict[str, float]:
+    """Train actor on samples."""
     ...
-```
-
-## Error Handling
-
-Common exceptions:
-
-```python
-from relax.exceptions import (
-    ConfigurationError,
-    ServiceDeploymentError,
-    CheckpointError
-)
-
-try:
-    controller.deploy_services()
-except ServiceDeploymentError as e:
-    logger.error(f"Failed to deploy services: {e}")
 ```
 
 ## Next Steps

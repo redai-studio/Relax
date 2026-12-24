@@ -8,13 +8,9 @@ import pytest
 
 
 def test_register_sft_rollout_adds_rollout_when_enabled():
+    from relax.components.rollout import Rollout
     from relax.core.optional_roles import register_sft_rollout
-
-    try:
-        from relax.components.rollout import Rollout
-        from relax.core.registry import ROLES
-    except (ImportError, AssertionError) as exc:
-        pytest.skip(f"relax.components.rollout unavailable: {exc}")
+    from relax.core.registry import ROLES
 
     config = Namespace(loss_type="sft", sft_predict_interval=10)
     algo: dict = {}

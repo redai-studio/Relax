@@ -1,9 +1,11 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""GPU numerical regressions; distributed cases require two torchrun workers.
+"""GPU numerical regressions for mHC and single-rank Engram THD execution.
 
 Run on the training image, with TF32 disabled and synthetic frozen FP8 tables.
 The references below use independent equations, never replacement kernels.
+Two-rank Engram CP and TP-SP cases live in
+tests/gpux2/models/deepseekv41/test_mhc_engram_parallel_gpu.py.
 """
 
 from __future__ import annotations
@@ -203,13 +205,10 @@ def _gate_reference(x: torch.Tensor, kv: torch.Tensor, q: torch.Tensor, k: torch
 
 @pytest.fixture(scope="module")
 def process_group(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
-    if int(os.environ.get("WORLD_SIZE", "1")) > 1:
-        torch.distributed.init_process_group("nccl", timeout=timedelta(seconds=90))
-    else:
-        rendezvous = tmp_path_factory.mktemp("engram_dist") / "rendezvous"
-        torch.distributed.init_process_group(
-            "nccl", init_method=f"file://{rendezvous}", rank=0, world_size=1, timeout=timedelta(seconds=90)
-        )
+    rendezvous = tmp_path_factory.mktemp("engram_dist") / "rendezvous"
+    torch.distributed.init_process_group(
+        "nccl", init_method=f"file://{rendezvous}", rank=0, world_size=1, timeout=timedelta(seconds=90)
+    )
     try:
         yield
     finally:
@@ -273,22 +272,20 @@ def _engram_config(path: Path, tp: int, cp: int) -> TransformerConfig:
     return config
 
 
-@pytest.mark.parametrize("mode", ["local", "cp", "tp_sp"])
-@pytest.mark.parametrize("segments", [(7, 1, 11), (3, 1, 5)], ids=["cross_cp_boundary", "padding_only_rank"])
-def test_engram_thd_gpu_forward_and_gradients(
-    process_group: None, tmp_path: Path, mode: str, segments: tuple[int, ...]
-) -> None:
+def _check_engram_thd(path: Path, mode: str, segments: tuple[int, ...]) -> None:
+    """Check one Engram THD case in an initialized local or two-rank group."""
     from relax.models.deepseekv41.thd.layout import ThdLayout
 
     world = torch.distributed.get_world_size()
-    if (mode == "local" and world != 1) or (mode != "local" and world != 2):
-        pytest.skip("local requires one worker; CP/TP-SP require two torchrun workers")
+    expected_world = 1 if mode == "local" else 2
+    if world != expected_world:
+        raise ValueError(f"Engram THD mode {mode!r} requires {expected_world} worker(s), got {world}")
     tp, cp = (2 if mode == "tp_sp" else 1), (2 if mode == "cp" else 1)
     parallel_state.initialize_model_parallel(tensor_model_parallel_size=tp, context_parallel_size=cp)
     try:
         model_parallel_cuda_manual_seed(41017)
-        values, scales = _checkpoint(tmp_path)
-        config = _engram_config(tmp_path, tp, cp)
+        values, scales = _checkpoint(path)
+        config = _engram_config(path, tp, cp)
         module = DeepSeekV41Engram(
             config, 0, parallel_state.get_tensor_model_parallel_group(), parallel_state.get_context_parallel_group()
         ).cuda()
@@ -356,3 +353,8 @@ def test_engram_thd_gpu_forward_and_gradients(
             )
     finally:
         parallel_state.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("segments", [(7, 1, 11), (3, 1, 5)], ids=["cross_cp_boundary", "padding_only_rank"])
+def test_engram_thd_gpu_forward_and_gradients(process_group: None, tmp_path: Path, segments: tuple[int, ...]) -> None:
+    _check_engram_thd(tmp_path, "local", segments)

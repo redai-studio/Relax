@@ -190,6 +190,10 @@ class _EnvsMeta(type):
 class Envs(metaclass=_EnvsMeta):
     # ------------- GenRM -------------
     GENRM_SERVE_MAX_ONGOING_REQUESTS = EnvProperty("GENRM_SERVE_MAX_ONGOING_REQUESTS", int, 256)
+    GENRM_HTTP_MAX_KEEPALIVE_CONNECTIONS = EnvProperty(
+        "GENRM_HTTP_MAX_KEEPALIVE_CONNECTIONS", int, 2048, propagate=True
+    )
+    GENRM_OFFLOAD_RELEASE_TIMEOUT_S = EnvProperty("GENRM_OFFLOAD_RELEASE_TIMEOUT_S", float, 120.0, propagate=True)
     GENRM_ENGINE_RETRY_ATTEMPTS = EnvProperty("GENRM_ENGINE_RETRY_ATTEMPTS", int, 3)
     GENRM_ENGINE_CACHE_REFRESH_COOLDOWN_S = EnvProperty("GENRM_ENGINE_CACHE_REFRESH_COOLDOWN_S", float, 5.0)
 
@@ -229,6 +233,7 @@ class Envs(metaclass=_EnvsMeta):
 
     # Megatron execution settings; recipes must explicitly opt in.
     RELAX_MEGATRON_SCOPED_ATEN_NO_FILL = EnvProperty("RELAX_MEGATRON_SCOPED_ATEN_NO_FILL", bool, False)
+    RELAX_INLINE_OLD_LOG_PROBS = EnvProperty("RELAX_INLINE_OLD_LOG_PROBS", bool, False, propagate=True)
 
     # Qwen model compatibility and optional training kernels.
     RELAX_LOGPROB_FAST_PATH = EnvProperty("RELAX_LOGPROB_FAST_PATH", bool, False)
@@ -270,6 +275,13 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_KIMI_K31_DSA_FUSED_INDEXER = EnvProperty("RELAX_KIMI_K31_DSA_FUSED_INDEXER", bool, False)
     RELAX_KIMI_K31_DSA_QUERY_CHUNK_SIZE = EnvProperty("RELAX_KIMI_K31_DSA_QUERY_CHUNK_SIZE", int, 8192)
     RELAX_GLM53_DSA_SELECTION_REUSE = EnvProperty("RELAX_GLM53_DSA_SELECTION_REUSE", bool, False)
+    RELAX_GLM53_DSA_SELECTOR_BACKEND = EnvProperty("RELAX_GLM53_DSA_SELECTOR_BACKEND", str, "native")
+    RELAX_GLM53_TP_WEIGHT_GATHER = EnvProperty("RELAX_GLM53_TP_WEIGHT_GATHER", bool, False)
+    RELAX_GLM53_KDA_OVERLAP = EnvProperty("RELAX_GLM53_KDA_OVERLAP", bool, False)
+    RELAX_GLM53_RETAIN_ACTIVATIONS = EnvProperty("RELAX_GLM53_RETAIN_ACTIVATIONS", bool, False)
+    RELAX_GLM53_MOE_REUSE = EnvProperty("RELAX_GLM53_MOE_REUSE", bool, False)
+    RELAX_GLM53_P2P_SHAPES = EnvProperty("RELAX_GLM53_P2P_SHAPES", str, "")
+    RELAX_GLM53_PIPELINE_ADAM = EnvProperty("RELAX_GLM53_PIPELINE_ADAM", bool, False)
     NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN = EnvProperty("NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN", str, "")
     RELAX_QWEN38_RETAIN_QSA_ATTENTION = EnvProperty("RELAX_QWEN38_RETAIN_QSA_ATTENTION", bool, False)
     RELAX_QWEN38_QSA_RETENTION_POLICY = EnvProperty("RELAX_QWEN38_QSA_RETENTION_POLICY", str, None)
@@ -278,6 +290,7 @@ class Envs(metaclass=_EnvsMeta):
     AIO_TUNE_PP7_FULL_LAYER = EnvProperty("AIO_TUNE_PP7_FULL_LAYER", str, None)
     AIO_TUNE_PP7_FULL_SCOPE = EnvProperty("AIO_TUNE_PP7_FULL_SCOPE", str, None)
     RELAX_QWEN38_ROUTER_SORTED_REPLAY = EnvProperty("RELAX_QWEN38_ROUTER_SORTED_REPLAY", bool, False)
+    RELAX_QWEN38_GDN_STATE_REUSE = EnvProperty("RELAX_QWEN38_GDN_STATE_REUSE", bool, False)
     RELAX_QWEN38_GDN_OUTPUT_SAFE_CONFIG = EnvProperty("RELAX_QWEN38_GDN_OUTPUT_SAFE_CONFIG", bool, False)
     RELAX_QWEN38_QSA_FIXED_POOL = EnvProperty("RELAX_QWEN38_QSA_FIXED_POOL", bool, False)
     RELAX_QWEN38_FLA_CONV_CACHE_REUSE = EnvProperty("RELAX_QWEN38_FLA_CONV_CACHE_REUSE", bool, False)
@@ -344,6 +357,7 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_SFT_ROPE_FP32 = EnvProperty("RELAX_SFT_ROPE_FP32", bool, True, propagate=True)
     # Match Megatron's FP32 router projection/scores; 0 restores the legacy path.
     RELAX_SFT_ROUTER_FP32 = EnvProperty("RELAX_SFT_ROUTER_FP32", bool, True, propagate=True)
+    RELAX_PARQUET_LAZY_READ = EnvProperty("RELAX_PARQUET_LAZY_READ", bool, False, propagate=True)
     RELAX_JSONL_INDEX_WORKERS = EnvProperty("RELAX_JSONL_INDEX_WORKERS", int, 16, propagate=True)
     RELAX_PROCESSOR_POOL_SIZE = EnvProperty("RELAX_PROCESSOR_POOL_SIZE", int, None)
     TOKENIZERS_PARALLELISM = EnvProperty("TOKENIZERS_PARALLELISM", str, "true", propagate=True)

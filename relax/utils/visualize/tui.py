@@ -427,7 +427,7 @@ def _build_app(step_num: int, data: dict, file_idx_map: dict):
             self.current_match_index = 0
 
         @on(Input.Submitted, "#search-box")
-        async def _on_search(self, event: "Input.Submitted") -> None:
+        async def _on_search(self, event: Input.Submitted) -> None:
             self.matches = []
             self.current_match_index = 0
             if not event.value:
