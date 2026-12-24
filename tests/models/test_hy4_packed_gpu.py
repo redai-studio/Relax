@@ -235,8 +235,8 @@ def test_expert_swiglu_large_offsets():
 def test_sequence_index_preserves_causal_topk_and_exact_ties():
     """Compare fused selection with stable FP32 scoring, including signed zero
     ties."""
-    from relax.models.hy_v4_flash.index_score import corrected_scores
-    from relax.models.hy_v4_flash.sequence_cp import select_closed
+    from relax.models.hy_v4_flash.index_score import select_refined
+    from relax.models.hy_v4_flash.sequence_cp import _order_closed, select_closed
 
     select = pytest.importorskip("flashinfer.topk").top_k_ragged_transform
     torch.manual_seed(2026)
@@ -246,8 +246,9 @@ def test_sequence_index_preserves_causal_topk_and_exact_ties():
     w[0].zero_()
     visible = len(k) - torch.arange(len(q), device="cuda", dtype=torch.int32)
     cols = torch.arange(len(k), device="cuda")
-    scores = corrected_scores(q, k, w, visible, k.float().norm(dim=-1).amax(), 511, select)
-    got = select_closed(scores, cols, visible, 511)
+    scores, selected = select_refined(q, k, w, visible, k.float().norm(dim=-1).amax(), select)
+    got = _order_closed(scores, selected, cols, visible, 511)
+    torch.testing.assert_close(got, select_closed(scores, cols, visible, 511))
     expected = torch.bmm(w[:, None], (q.float() @ k.float().T).relu_()).squeeze(1)
     expected.masked_fill_(cols[None] >= visible[:, None], -torch.inf)
     ids = expected.argsort(dim=-1, descending=True, stable=True)[:, :511]
@@ -277,3 +278,26 @@ def test_stream_offsets_beyond_signed_int32():
     torch.testing.assert_close(actual, expected, atol=2e-3, rtol=1e-4)
     dx = torch.autograd.grad(actual.sum(), x)[0]
     torch.testing.assert_close(dx[-1:], torch.autograd.grad(expected.sum(), last)[0])
+
+
+def test_staged_checkpoint_preserves_overlapping_microbatch_gradients():
+    from relax.models.hy_v4_flash.offload import StagedTensor
+
+    torch.manual_seed(137)
+    batches = []
+    for n in (53, 97):
+        x = torch.randn(n, 1, 64, device="cuda", requires_grad=True)
+        h = x.expand(-1, 4, -1)
+        copies = torch.cuda.Stream()
+        previous = None
+        for _ in range(3):
+            previous = StagedTensor(h, copies, previous)
+            with previous.hooks(h):
+                h = checkpoint(torch.sin, h, use_reentrant=True)
+        batches.append((x, h))
+    for x, h in reversed(batches):
+        grad = torch.randn_like(h)
+        h.backward(grad)
+        ref = x.detach().requires_grad_()
+        ref.sin().sin().sin().expand_as(h).backward(grad)
+        torch.testing.assert_close(x.grad, ref.grad)

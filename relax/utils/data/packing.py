@@ -41,7 +41,9 @@ def padded_document_length(length: int, alignment: int) -> int:
     return (length + alignment - 1) // alignment * alignment
 
 
-def get_binpack_partitions(total_lengths: list[int], max_tokens_per_gpu: int) -> list[list[int]]:
+def get_binpack_partitions(
+    total_lengths: list[int], max_tokens_per_gpu: int, *, best_fit: bool = False
+) -> list[list[int]]:
     """Worst-fit-decreasing bin packing, matching ms-swift's
     ``packing_strategy="binpack"``.
 
@@ -59,6 +61,9 @@ def get_binpack_partitions(total_lengths: list[int], max_tokens_per_gpu: int) ->
     carries at most ``global_batch_size // dp_size`` samples, so that window never
     closes and is not replicated here.
 
+    For offline best-fit decreasing, pass best_fit=True to fill the tightest
+    available bin first. Ties preserve bin creation order.
+
     Returns a list of bins, each a sorted list of indices into ``total_lengths``.
     """
     bin_sums: list[int] = []
@@ -68,8 +73,7 @@ def get_binpack_partitions(total_lengths: list[int], max_tokens_per_gpu: int) ->
         length = total_lengths[index]
         candidates = [b for b in range(len(bin_sums)) if bin_sums[b] + length <= max_tokens_per_gpu]
         if candidates:
-            # Least-loaded fit. min() keeps the lowest index on ties, like argmin.
-            target = min(candidates, key=lambda b: bin_sums[b])
+            target = (max if best_fit else min)(candidates, key=bin_sums.__getitem__)
         else:
             bin_sums.append(0)
             bins.append([])

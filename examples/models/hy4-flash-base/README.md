@@ -52,7 +52,7 @@ bash scripts/entrypoint/ray-job.sh "$SCRIPT" relax
 
 使用 4 台 8 卡 SM10x 机器，每台机器的 8 张卡在同一个 NVLink 域内。镜像需要 [FA4](../../../docker/blackwell-runtime.md) 和 DeepEP v2。长轨迹还需要 TileLang，支持 FlashMLA 和 FlashInfer 加速。沿用上面的模型、数据和输出目录变量，所有节点须能以相同路径访问这些目录。训练文件须包含图片和对应的对话。
 
-同一脚本提供三档性能配置。每次选择一档，切换时同步更换训练数据和实验名。三档都从原始 HF 基座启动，不保存断点。
+同一脚本提供三档性能配置。每次选择一档，切换时同步更换训练数据和实验名。三档默认从原始 HF 基座启动，不保存断点。长轨迹需要断点时设置 `SAVE_INTERVAL` 并使用独立的 `EXP_NAME`，恢复时保持数据、图像预算和并行配置一致。
 
 | 参数   | 输入           |  上下文 | GBS | 每卡 token 上限 | 正式步数 | 专家均衡 |
 | ------ | -------------- | ------: | --: | --------------: | -------: | -------- |
@@ -67,13 +67,23 @@ SCRIPT=scripts/training/sft/run-hy4-flash-base-32xgpu.sh
 bash scripts/entrypoint/ray-job.sh "$SCRIPT" peak
 ```
 
-长轨迹将最后一个参数换成 `256k` 或 `1m`。三档均使用 TP1、PP2、CP16、EP8。可以用 `GLOBAL_BATCH_SIZE` 和 `NUM_ROLLOUT` 覆盖批量和步数。自定义上下文仍用 `packed` 配合 `SEQ_LENGTH`。256K 对图像展开后超长的样本整条跳过，1M 沿用长轨迹测试的 `keep` 策略，超长样本可能导致显存不足，启动前先核对长度分布。
+长轨迹将最后一个参数换成 `256k` 或 `1m`。三档默认使用 TP1、PP2、CP16、EP8。可以用 `GLOBAL_BATCH_SIZE` 和 `NUM_ROLLOUT` 覆盖批量和步数。自定义上下文仍用 `packed` 配合 `SEQ_LENGTH`。256K 对图像展开后超长的样本整条跳过，1M 沿用长轨迹测试的 `keep` 策略，超长样本可能导致显存不足，启动前先核对长度分布。
 
 `peak` 默认开启梯度归约重叠，可用 `--no-overlap-grad-reduce` 关闭。脚本先校准 1 步，按层汇总各专家的路由次数。校准成功后从原始基座重新开始，按 LPT 分配专家，同时重排门控权重、校正偏置和两组专家权重。统计文件保存在 `$SAVE_DIR/$EXP_NAME-calibration/loads.json`。同一基座和相近数据分布可在 `peak` 后加 `--expert-loads /path/to/loads.json` 跳过校准。专家重排可能改变并列分数的选取和浮点归约顺序。
 
-每张图最多 256 个合并网格 token，另计行末标记。CP16 下，如果一个包少于 16 篇文档，或有文档对齐后超过 17408 个位置，各卡按前后对称的片段切分每篇文档，保留文档内的位置、图像边界和 Engram 历史。其他包继续按整篇文档做长度均衡。任一卡的本地总长度超过 17408，或 EP 组跨越多个 CP 组时，同一 EP 组的专家通信统一回退到 NCCL。
+默认每张图最多 256 个合并网格 token，另计行末标记。用 `--image-max-token-num 4096` 放宽到基座的像素上限，仍需按图像网格对齐。切换预算后重新核对样本长度和覆盖率。
 
-整篇分配时首段各卡只编码分到的图片。镜像切分时首段各 CP 卡会先编码整包图片，再取对应片段。视觉塔和图像投影保持冻结。
+当文档数少于 CP 大小，或单篇对齐后超过 17,408 个位置时，各卡按镜像片段切分每篇文档。其余包按整篇文档做长度均衡，首段各卡只编码本地文档里的图片。镜像切分使用已有的 `--vision-dp-when-tp`，TP1 下按 CP 组分摊冻结的 ViT。按 patch 数分配图片，同网格图片分批编码，然后汇集投影特征并恢复图像顺序。没有分到图片的卡也参与汇集。
+
+EP 组位于同一 CP 组内且所有分片不超过 17,408 个位置时可使用 DeepEP。CP16、EP8 等长镜像切分时，每卡 17,409～65,536 个位置的全层重算配方可以先汇集未展开的专家输入，再按路由选行。超过 40,960 个位置时异步卸载残差，需预留宿主机锁页内存。跨 CP 组或不等长的长分片保留普通交换路径。
+
+以下示例分别测试机内 CP8、共享专家双流和选择性重算。用独立实验名分开比较。CP8 对应 DP2，每卡上限 32,768，要求偶数 GBS。选择性重算只重算注意力，可能提高显存峰值。
+
+```bash
+EXP_NAME=hy4-cp8 bash scripts/entrypoint/ray-job.sh "$SCRIPT" 256k --context-parallel-size 8
+EXP_NAME=hy4-overlap bash scripts/entrypoint/ray-job.sh "$SCRIPT" 256k --moe-shared-expert-overlap
+EXP_NAME=hy4-selective bash scripts/entrypoint/ray-job.sh "$SCRIPT" 256k --recompute-granularity selective
+```
 
 整步 MFU 用 `perf/mfu/step` 按步时加权，包含取数等待，训练阶段另看 `perf/mfu/actor_train`。两者均排除重算、通信和填充，冻结视觉塔和压缩索引只计前向。比较时固定数据顺序、全局批量、学习率与精度。
 
@@ -85,6 +95,19 @@ bash scripts/entrypoint/ray-job.sh "$SCRIPT" peak
 RELAX_RUN_BLACKWELL_GPU_TESTS=1 python -m pytest -q tests/models/test_hy4_packed_gpu.py
 RELAX_RUN_BLACKWELL_GPU_TESTS=1 python -m pytest -q tests/gpux4/models/test_hy4_deepep.py
 ```
+
+## OpenR1-MM 多模态 GRPO（实验）
+
+SFT 和 RL 使用独立的训练脚本，共用 `scripts/models/hy4-flash-base.sh` 中的模型与并行配置。RL 使用原生 HF 模板，要求推理引擎支持 HY4 图像输入、冻结的视觉与 Engram 权重、在线权重更新。首次训练前核对这些能力。默认从 `DATA_DIR` 下的 `multimodal-open-r1-8k-verified/data/train-00000-of-00001_converted_noextract.parquet` 读取 `prompt`、`image`、`label`。切换场景时清除 SFT 的数据文件和实验名设置。
+
+```bash
+unset TRAIN_FILE SAVE_INTERVAL
+export EXP_NAME=hy4-openr1mm
+export GLOBAL_BATCH_SIZE=32 NUM_ROLLOUT=2
+bash scripts/entrypoint/ray-job.sh scripts/training/multimodal/run-hy4-flash-base-32xgpu-openr1mm.sh
+```
+
+每个提示采样八个回答，GBS 须为 16 的倍数。检查非空图文回复、奖励分布、有效优势、有限梯度与优化器更新，以及第二轮采样是否成功加载更新后的权重。
 
 ## 断点与导出
 

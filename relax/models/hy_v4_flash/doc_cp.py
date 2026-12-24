@@ -7,6 +7,8 @@ from typing import NamedTuple
 import torch
 import torch.distributed as dist
 
+from relax.utils.data.seqlen_balancing import lpt_partitions
+
 from .attention import PACKED_TOKEN_LIMIT
 from .routing import _Exchange
 
@@ -40,13 +42,7 @@ class ContextPlan(NamedTuple):
 def assign(lengths, size):
     if len(lengths) < size or not size or min(lengths) < 1:
         raise ValueError("A HY4 pack needs at least one complete document per context rank")
-    bins = [[] for _ in range(size)]
-    totals = [0] * size
-    for j in sorted(range(len(lengths)), key=lambda j: -lengths[j]):
-        k = min(range(size), key=totals.__getitem__)
-        bins[k].append(j)
-        totals[k] += lengths[j]
-    return [sorted(indices) for indices in bins]
+    return lpt_partitions(list(lengths), size)
 
 
 def zigzag(x, lengths, bins, cp):

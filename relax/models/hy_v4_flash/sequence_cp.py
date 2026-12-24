@@ -126,7 +126,7 @@ def select_groups(
         and _ragged_topk() is not None
     )
     if fused:
-        from .index_score import corrected_scores
+        from .index_score import select_refined
 
         norm = keys.float().norm(dim=-1).amax()
     else:
@@ -153,13 +153,14 @@ def select_groups(
                 top = cols[None, : limit - 1]
             else:
                 if fused and width >= 1024:
-                    score = corrected_scores(
-                        query[s], keys[:width], weights[s], own[s].int(), norm, limit - 1, _ragged_topk()
+                    score, selected = select_refined(
+                        query[s], keys[:width], weights[s], own[s].int(), norm, _ragged_topk()
                     )
+                    top = _order_closed(score, selected, cols[:width], own[s].int(), limit - 1)
                 else:
                     score = (query[s].float() @ keys[:width].float().T).relu_()
                     score = torch.bmm(weights[s, None], score).squeeze(1)
-                top = select_closed(score, cols[:width], own[s], limit - 1)
+                    top = select_closed(score, cols[:width], own[s], limit - 1)
             out[s, :-1] = torch.where(top < own[s, None], top, -1)
     out[:, -1] = own
     return out
@@ -174,6 +175,18 @@ def _ragged_topk() -> Callable | None:
     return top_k_ragged_transform
 
 
+def _order_closed(score, indices, cols, visible, k):
+    # Match CUDA radix topk(sorted=False): all keys above the boundary
+    # in original column order, then the last key. BF16 attention is
+    # sensitive to the order in which the same selected rows are summed.
+    values = score.gather(1, indices.long())
+    boundary = torch.where(values == values.amin(1, keepdim=True), indices, -1).amax(1, keepdim=True)
+    ordered = indices.masked_fill(indices == boundary, score.size(1)).sort(1).values
+    ordered[:, -1:] = boundary
+    # Rows shorter than k see all earlier groups. The caller drops padding.
+    return torch.where(visible[:, None] < k, cols[:k].int()[None], ordered)
+
+
 def select_closed(score: Tensor, cols: Tensor, lengths: Tensor, k: int) -> Tensor:
     if score.is_cuda and k == 511 and score.size(1) >= 1024 and _ragged_topk() is not None:
         # Radix selection otherwise orders -0 below +0. Canonicalize signed
@@ -182,15 +195,7 @@ def select_closed(score: Tensor, cols: Tensor, lengths: Tensor, k: int) -> Tenso
         indices = _ragged_topk()(
             score + 0.0, torch.zeros_like(visible), visible.clamp_min(k), k, deterministic=True, tie_break=1
         )
-        # Match CUDA radix topk(sorted=False): all keys above the boundary
-        # in original column order, then the last key. BF16 attention is
-        # sensitive to the order in which the same selected rows are summed.
-        values = score.gather(1, indices.long())
-        boundary = torch.where(values == values.amin(1, keepdim=True), indices, -1).amax(1, keepdim=True)
-        ordered = indices.masked_fill(indices == boundary, score.size(1)).sort(1).values
-        ordered[:, -1:] = boundary
-        # Rows shorter than k see all earlier groups. The caller drops padding.
-        return torch.where(visible[:, None] < k, cols[:k].int()[None], ordered)
+        return _order_closed(score, indices, cols, visible, k)
     score.masked_fill_(cols[None] >= lengths[:, None], -torch.inf)
     return stable_topk(score, cols, k)
 
@@ -367,7 +372,12 @@ def absorbed_attention(
     wk, wv = layer.kv_b_proj.weight.view(layer.heads, layer.nope + layer.v, -1).split((layer.nope, layer.v), 1)
     qn, qr = query.split((layer.nope, layer.rope), -1)
     plain = torch.bmm(qn.transpose(0, 1), wk).transpose(0, 1)
-    q = torch.cat((plain, rotate(qr, angles[:, None])), -1)
+    if query.is_cuda and plain.shape[1:] == (32, 512) and qr.size(-1) == 64 and not angles.requires_grad:
+        from .qkv import AbsorbedQuery
+
+        q = AbsorbedQuery.apply(plain, qr, angles)
+    else:
+        q = torch.cat((plain, rotate(qr, angles[:, None])), -1)
     kv = torch.cat((latent, rope), -1)
     sink = layer.learnable_sink_param.float()
     # Score scaling is defined before absorption (D=256), never from D=576.
@@ -416,8 +426,33 @@ def sequence_attention(
         return absorbed_attention(layer, x, lengths, coords, positions, cp, replay)
     if layer.heads % c:
         raise ValueError("HY4 sequence CP must divide attention heads")
-    q, k, v, _, _ = layer._project(x, positions, coords, packed=x.is_cuda)
     cache = replay if len(x) <= PACKED_TOKEN_LIMIT else None
+    # All peers share document lengths in mirrored CP. A single short
+    # half requires the regular per-document path on every rank.
+    if (
+        x.is_cuda
+        and (layer.window, layer.heads, layer.nope, layer.rope, layer.v) == (512, 64, 192, 64, 256)
+        and all(n % 2 == 0 and n >= 1022 for n in lengths)
+    ):
+        from .fa4 import Flash4
+        from .qkv import WindowQKV
+
+        query, latent, rope, _, angles = layer._latent(x, positions, coords)
+        projected = layer.kv_b_proj(latent).view(len(x), layer.heads, 448)
+        packed = WindowQKV.apply(query, projected, rope, angles, lengths, cp)
+        del query, projected, rope, latent, _
+        chunks = []
+        for j, n in enumerate(lengths):
+            q, k, v = packed[3 * j : 3 * j + 3]
+            half = n // 2
+            halo = layer.window - 1
+            first = half + (halo if cp.rank() else 0)
+            cu = _cu(x.device, 0, half, n), _cu(x.device, 0, first, len(k))
+            chunks.append(
+                Flash4.apply(q, k, v, layer.learnable_sink_param, cu, half + halo, layer.window, None, cache, j)
+            )
+        return layer._gated_output(x, join_rows(chunks).flatten(1), None)
+    q, k, v, _, _ = layer._project(x, positions, coords, packed=x.is_cuda)
     sink = layer.learnable_sink_param.chunk(c)[cp.rank()]
     chunks = []
     spans = zip(q.split(lengths), k.split(lengths), v.split(lengths), strict=True)

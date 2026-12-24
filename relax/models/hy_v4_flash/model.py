@@ -15,6 +15,7 @@ from torch.utils.checkpoint import checkpoint
 
 from .attention import PACKED_TOKEN_LIMIT, Attention, Norm, SequencePacking
 from .images import image_positions
+from .offload import StagedTensor
 from .routing import Engram, Experts
 
 
@@ -89,12 +90,27 @@ class LatentMoE(nn.Module):
         self.gate = nn.Linear(h, cfg.n_routed_experts, bias=False)
         self.gate.register_buffer("e_score_correction_bias", torch.zeros(cfg.n_routed_experts, dtype=torch.float32))
         self.shared_experts = Dense(cfg, shared=True)
+        self.shared_stream: torch.cuda.Stream | None = None
         self.routed_expert_down_proj = nn.Linear(h, d, bias=False)
         self.routed_expert_up_proj = nn.Linear(d, h, bias=False)
         self.experts = Experts(cfg, group)
         self.combine_output_norm = Norm(h, cfg.rms_norm_eps, packed)
 
     def forward(self, x: Tensor, replay: dict | None = None) -> Tensor:
+        stream = self.shared_stream
+        if stream is None:
+            return self.combine_output_norm(self._routed(x, replay) + self.shared_experts(x))
+        main = torch.cuda.current_stream(x.device)
+        stream.wait_stream(main)
+        with torch.cuda.stream(stream):
+            x.record_stream(stream)
+            shared = self.shared_experts(x)
+        routed = self._routed(x, replay)
+        main.wait_stream(stream)
+        shared.record_stream(main)
+        return self.combine_output_norm(routed + shared)
+
+    def _routed(self, x: Tensor, replay: dict | None) -> Tensor:
         weight = self.gate.weight
         if (
             replay is not None
@@ -122,7 +138,7 @@ class LatentMoE(nn.Module):
         weights = scores.gather(1, chosen)
         weights = weights / (weights.sum(-1, keepdim=True) + 1e-20) * self.cfg.routed_scaling_factor
         out = self.experts(self.routed_expert_down_proj(x), chosen, weights, replay)
-        return self.combine_output_norm(self.routed_expert_up_proj(out) + self.shared_experts(x))
+        return self.routed_expert_up_proj(out)
 
 
 class Block(nn.Module):
@@ -132,6 +148,7 @@ class Block(nn.Module):
         super().__init__()
         if index + 1 in cfg.engram_layer_ids:
             self.engram_layer = Engram(cfg, index + 1, dp)
+        self.recompute_attention = False
         self.hc_attn_layer = HyperConnection(cfg, packed=packed)
         self.hc_mlp_layer = HyperConnection(cfg, packed=packed)
         self.input_layernorm = Norm(cfg.hidden_size, cfg.rms_norm_eps, packed)
@@ -155,7 +172,21 @@ class Block(nn.Module):
             history = packing.history if isinstance(packing, SequencePacking) else ids
             x = x + self.engram_layer(x, history, pos, replay)
         a, post = self.hc_attn_layer(x)
-        a = self.self_attn(self.input_layernorm(a), lengths, coordinates, packing, replay)
+        a = self.input_layernorm(a)
+        if self.recompute_attention and self.training and torch.is_grad_enabled():
+            # Only the attention path is replayed. Never issue MoE collectives twice.
+            a = checkpoint(
+                self.self_attn,
+                a,
+                lengths,
+                coordinates,
+                packing,
+                {} if packing is not None else None,
+                use_reentrant=a.requires_grad,
+                preserve_rng_state=False,
+            )
+        else:
+            a = self.self_attn(a, lengths, coordinates, packing, replay)
         x = self.hc_attn_layer.residual(x, a, post)
         b, post = self.hc_mlp_layer(x)
         b = self.post_attention_layernorm(b)
@@ -243,6 +274,7 @@ class Stage(nn.Module):
         self.model = nn.Module()
         self.ep = ep
         self.dispatch_sms = dispatch_sms
+        self._copy_stream = None
         self.record_routes = record_routes
         packed = dispatch_sms is not None
         if start == 0:
@@ -332,21 +364,43 @@ class Stage(nn.Module):
                 buffer = get_elastic_buffer(self.ep, PACKED_TOKEN_LIMIT, 1536, 16)
         profile = self.record_routes if self.training else None
         routes = {}
+        # Equal-length mirrored spans within one CP group are the only
+        # shards for which input all-gather has a uniform row layout.
+        gather_ep = (
+            split
+            and owner_tokens is not None
+            and len(owner_tokens) == 8
+            and cp.size() == 16
+            and PACKED_TOKEN_LIMIT < len(ids) <= 65536
+        )
+        spill = restore is not None and x.requires_grad and recompute and self.training and len(ids) > 40960
+        copies = None
+        if x.is_cuda and (gather_ep or spill):
+            # Reuse the CUDA allocator's stream-local blocks across microbatches.
+            if self._copy_stream is None or self._copy_stream.device != x.device:
+                self._copy_stream = torch.cuda.Stream(device=x.device)
+            copies = self._copy_stream
+        previous = None
         for key, layer in self.model.layers.items():
             if recompute and self.training:
                 # Reentrant checkpointing keeps the first pass free of autograd
                 # hooks. It requires a differentiable input and backward().
-                replay = {} if packing is not None and x.requires_grad else None
+                # EP and Engram groups may span CP packs with different layouts.
+                # All peers must replay the same collectives during backward.
+                replay = {} if restore is not None and x.requires_grad else None
                 if owner_tokens is not None and replay is not None and hasattr(layer, "engram_layer"):
                     replay["owner_tokens"] = owner_tokens
                 if buffer is not None and replay is not None:
                     replay["ep_buffer"] = buffer
                     replay["cache_dispatch"] = not profile
                     replay["ep_sms"] = sms
-                # Offload only long shards. Reentrant
-                # checkpoint recomputes inside backward, outside this context.
-                spill = restore is not None and replay is not None and len(ids) > 40960
-                with torch.autograd.graph.save_on_cpu(pin_memory=True) if spill else nullcontext():
+                if gather_ep and replay is not None:
+                    replay.update(gather_ep=True, copies=copies)
+                hooks = nullcontext()
+                if spill and copies is not None:
+                    previous = StagedTensor(x, copies, previous)
+                    hooks = previous.hooks(x)
+                with hooks:
                     x = checkpoint(
                         layer,
                         x,
@@ -359,6 +413,8 @@ class Stage(nn.Module):
                         use_reentrant=replay is not None,
                         preserve_rng_state=replay is None,
                     )
+                if previous is not None:
+                    torch.cuda.current_stream(x.device).wait_event(previous.written)
                 if profile and replay is not None and "ids" in replay:
                     routes[key] = replay["ids"]
             else:

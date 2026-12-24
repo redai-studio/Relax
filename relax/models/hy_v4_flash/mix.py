@@ -73,12 +73,6 @@ class Permute(torch.autograd.Function):
         return g.index_select(0, inv), None, None
 
 
-def inverse(order):
-    return torch.empty_like(order).scatter_(
-        0, order, torch.arange(order.numel(), device=order.device, dtype=order.dtype)
-    )
-
-
 @triton.jit
 def _swi(X, Y, DY, DX, C: tl.constexpr, B: tl.constexpr, W: tl.constexpr, BACK: tl.constexpr):
     # The concatenated gate/up matrix crosses 2**31 elements when an
@@ -116,3 +110,31 @@ class Swi(torch.autograd.Function):
         out = torch.empty_like(x)
         _swi[(dy.numel() // 512,)](x, None, dy.contiguous(), out, ctx.c, 512, 1536, True)
         return out, None
+
+
+@triton.jit
+def _combine_grad(Out, Prob, Rows, Grad, DOut, DProb, N, D: tl.constexpr, K: tl.constexpr, BLOCK: tl.constexpr):
+    # Match mix._mix's 16 x 256 tile and FP32 reduction tree. Rows here are
+    # in expert order, so each one loads its own source token and weight.
+    r = tl.program_id(0) * K + tl.arange(0, K)
+    valid = r < N
+    slot = tl.load(Rows + r, mask=valid, other=0)
+    weights = tl.load(Prob + slot)
+    dp = tl.zeros((K, BLOCK), tl.float32)
+    for j in tl.static_range(0, D, BLOCK):
+        d = j + tl.arange(0, BLOCK)
+        # A skewed owner can receive over 2**31 BF16 elements.
+        off = r[:, None].to(tl.int64) * D + d[None, :]
+        v = tl.load(Out + off, mask=valid[:, None], other=0).to(tl.float32)
+        dy = tl.load(Grad + (slot[:, None] // K) * D + d[None, :]).to(tl.float32)
+        dp += v * dy
+        tl.store(DOut + off, weights[:, None] * dy, mask=valid[:, None])
+    tl.store(DProb + r, tl.sum(dp, axis=1), mask=valid)
+
+
+def combine_grads(out, weights, rows, gathered):
+    dout = torch.empty_like(out)
+    dp = weights.new_empty(len(rows))
+    if len(rows):
+        _combine_grad[(triton.cdiv(len(rows), 16),)](out, weights, rows, gathered, dout, dp, len(rows), 1536, 16, 256)
+    return dout, dp

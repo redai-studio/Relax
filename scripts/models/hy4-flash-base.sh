@@ -22,3 +22,51 @@ MODEL_ARGS=(
     --moe-router-load-balancing-type none
     --moe-aux-loss-coeff 0
 )
+
+# Consume options that also determine token budgets and recomputation policy.
+hy4_training_args() {
+    default_cp="$1"
+    shift
+    cp_size="$default_cp"
+    image_budget=256
+    local granularity=full
+    EXTRA_ARGS=()
+    while (( $# )); do
+        case "$1" in
+            --context-parallel-size|--image-max-token-num|--recompute-granularity)
+                set -- "$1=${2:?Missing option value}" "${@:3}"
+                ;;
+        esac
+        case "$1" in
+            --context-parallel-size=*) cp_size="${1#*=}" ;;
+            --image-max-token-num=*) image_budget="${1#*=}" ;;
+            --recompute-granularity=*) granularity="${1#*=}" ;;
+            *) EXTRA_ARGS+=("$1") ;;
+        esac
+        shift
+    done
+    [[ "$image_budget" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid image token budget" >&2; return 2; }
+    PERF_ARGS=(
+        --megatron-to-hf-mode bridge
+        --tensor-model-parallel-size 1
+        --pipeline-model-parallel-size 2
+        --context-parallel-size "$cp_size"
+        --expert-model-parallel-size 8
+        --expert-tensor-parallel-size 1
+        --use-distributed-optimizer
+        --accumulate-allreduce-grads-in-fp32
+        --attention-softmax-in-fp32
+        --attention-dropout 0
+        --hidden-dropout 0
+        --use-dynamic-batch-size
+        --calculate-per-token-loss
+        --balance-data
+        --colocate
+        --recompute-granularity "$granularity"
+    )
+    case "$granularity" in
+        full) PERF_ARGS+=(--recompute-method uniform --recompute-num-layers 1) ;;
+        selective) PERF_ARGS+=(--recompute-modules core_attn) ;;
+        *) echo "Expected full or selective recomputation" >&2; return 2 ;;
+    esac
+}

@@ -6,6 +6,7 @@ All ranks participate, including empty owners.
 """
 
 from bisect import bisect_left, bisect_right
+from functools import lru_cache
 from itertools import accumulate
 from typing import Any
 
@@ -35,15 +36,22 @@ class Dispatch:
 
     def __init__(self, ids: Tensor, per_rank: int, group: dist.ProcessGroup | None) -> None:
         self.group = group
-        self.order = ids.argsort()
-        local = ids[self.order] % per_rank
-        if group is not None and group.size() > 1:
+        distributed = group is not None and group.size() > 1
+        if distributed:
             counts = torch.zeros(group.size(), device=ids.device, dtype=torch.long)
             counts.scatter_add_(0, ids // per_rank, torch.ones_like(ids))
             incoming = torch.empty_like(counts)
             dist.all_to_all_single(incoming, counts, group=group)
-            # The variable-split c10d API requires host sizes. Transfer both vectors together.
-            self.send, self.recv = torch.stack((counts, incoming)).cpu().tolist()
+            # c10d needs host split sizes. Submit the small copy before sorting
+            # and wait only for that copy, never for the subsequent GPU work.
+            splits = torch.stack((counts, incoming)).to("cpu", non_blocking=True)
+            ready = torch.cuda.current_stream(ids.device).record_event() if ids.is_cuda else None
+        self.order = ids.argsort()
+        local = ids[self.order] % per_rank
+        if distributed:
+            if ready is not None:
+                ready.synchronize()
+            self.send, self.recv = splits.tolist()
             local = _Exchange.apply(local, self.send, self.recv, group)
         self.local = local
 
@@ -55,6 +63,77 @@ class Dispatch:
         if hasattr(self, "send"):
             x = _Exchange.apply(x, self.recv, self.send, self.group)
         return torch.empty_like(x).index_copy_(0, self.order, x)
+
+
+def inverse(order):
+    return torch.empty_like(order).scatter_(
+        0, order, torch.arange(order.numel(), device=order.device, dtype=order.dtype)
+    )
+
+
+def _gather(x, group):
+    result = x.new_empty(group.size() * len(x), *x.shape[1:])
+    dist.all_gather_into_tensor(result, x.contiguous(), group=group)
+    return result
+
+
+class _GatherInput(torch.autograd.Function):
+    """Exchange unexpanded inputs and reduce in the original top-k order."""
+
+    @staticmethod
+    def forward(ctx, x, rows, route, inv, inv2, k):
+        ctx.route, ctx.k = route, k
+        ctx.save_for_backward(inv, inv2)
+        return _gather(x, route.group).index_select(0, rows // k)
+
+    @staticmethod
+    def backward(ctx, grad):
+        inv, inv2 = ctx.saved_tensors
+        route = ctx.route
+        sent = _Exchange.apply(grad.index_select(0, inv2), route.recv, route.send, route.group)
+        dx = sent.index_select(0, inv).view(-1, ctx.k, grad.size(1)).sum(1)
+        return dx, None, None, None, None, None
+
+
+class _ReplayMix(torch.autograd.Function):
+    """Reuse the combined forward value, recompute expert and score
+    gradients."""
+
+    @staticmethod
+    def forward(ctx, out, scores, value, route, inv, inv2, rows):
+        ctx.route = route
+        ctx.save_for_backward(out, scores, inv, inv2, rows)
+        return value
+
+    @staticmethod
+    def backward(ctx, grad):
+        out, scores, inv, inv2, rows = ctx.saved_tensors
+        route = ctx.route
+        gathered = _gather(grad, route.group)
+        weights = _gather(scores, route.group)
+        if out.is_cuda:
+            from .mix import combine_grads
+
+            dout, dp = combine_grads(out, weights, rows, gathered)
+        else:
+            dy = gathered.index_select(0, rows // scores.size(1))
+            dout = (weights.flatten()[rows, None] * dy).to(out.dtype)
+            dp = (out.float() * dy.float()).sum(-1)
+        # Empty owners must also return one scalar per incoming assignment.
+        sent = _Exchange.apply(dp.index_select(0, inv2), route.recv, route.send, route.group)
+        ds = sent.index_select(0, inv).view_as(scores)
+        return dout, ds, None, None, None, None, None
+
+
+def _engram_update(key, query, value, scales):
+    dot = (key.float() * query.float()).sum(-1) * key.size(-1) ** -0.5
+    gate = (dot.sign() * dot.abs().clamp_min(1e-6).sqrt()).sigmoid().unsqueeze(-1)
+    return (gate + scales.float()) * value[:, None].float()
+
+
+@lru_cache(maxsize=1)
+def _compiled_engram():
+    return torch.compile(_engram_update, dynamic=True, fullgraph=True)
 
 
 class Engram(nn.Module):
@@ -172,10 +251,14 @@ class Engram(nn.Module):
         x = self.norm(emb, self.lookup_per_head_norms).flatten(-2)
         key = self.norm(torch.stack([p(x) for p in self.key_projs], 1), self.norm_key)
         query = self.norm(streams, self.norm_query)
-        dot = (key.float() * query.float()).sum(-1) * streams.size(-1) ** -0.5
-        gate = (dot.sign() * dot.abs().clamp_min(1e-6).sqrt()).sigmoid().unsqueeze(-1)
         value = F.rms_norm(self.value_proj(x), (streams.size(-1),)) * self.unified_pre_gamma
-        update = (gate + torch.stack(list(self.unified_per_hc_scales)).float()) * value[:, None].float()
+        scales = torch.stack(list(self.unified_per_hc_scales))
+        fuse = (
+            _compiled_engram()
+            if streams.is_cuda and streams.dtype == torch.bfloat16 and replay is not None
+            else _engram_update
+        )
+        update = fuse(key, query, value, scales)
         ids = ids[0] if ids.ndim == 2 else ids
         masked = ids == self.cfg.engram_pad_id
         if hasattr(self.cfg, "image_token_id"):
@@ -234,8 +317,10 @@ class Experts(nn.Module):
 
                 if replay is not None:
                     replay["expert"] = route, order, ends, counts
-        if fast and buffer is None:
-            from .mix import Expand, Mix, Permute, Swi, inverse
+        gather = replay is not None and replay.get("gather_ep", False)
+        if (fast or gather) and buffer is None:
+            if fast:
+                from .mix import Expand, Mix, Permute, Swi
 
             if replay is not None and "permutations" in replay:
                 inv, inv2 = replay["permutations"]
@@ -243,10 +328,20 @@ class Experts(nn.Module):
                 inv, inv2 = inverse(route.order), inverse(order)
                 if replay is not None:
                     replay["permutations"] = inv, inv2
-            routed = Expand.apply(x, route.order, inv, ids.size(-1))
-            if hasattr(route, "send"):
-                routed = _Exchange.apply(routed, route.send, route.recv, route.group)
-            tokens = Permute.apply(routed, order, inv2)
+            if gather:
+                if "source_rows" not in replay:
+                    rows = route.order.int() + self.group.rank() * ids.numel()
+                    received = _Exchange.apply(rows, route.send, route.recv, route.group)
+                    replay["source_rows"] = received.index_select(0, order)
+                rows = replay["source_rows"]
+                if torch.is_grad_enabled() and x.is_cuda:
+                    replay["mix"].prefetch()
+                tokens = _GatherInput.apply(x, rows, route, inv, inv2, ids.size(-1))
+            else:
+                routed = Expand.apply(x, route.order, inv, ids.size(-1))
+                if hasattr(route, "send"):
+                    routed = _Exchange.apply(routed, route.send, route.recv, route.group)
+                tokens = Permute.apply(routed, order, inv2)
         elif buffer is None:
             tokens = route.dispatch(x.repeat_interleave(ids.size(-1), 0))[order]
 
@@ -268,10 +363,20 @@ class Experts(nn.Module):
             out = project(F.silu(gate.clamp(max=self.limit)) * up.clamp(-self.limit, self.limit), self.down_proj)
         if buffer is not None:
             return Combine.apply(out, prob, buffer, handle, replay)
+        if gather and torch.is_grad_enabled():
+            saved = replay.pop("mix")
+            value = saved.restore() if x.is_cuda else saved
+            return _ReplayMix.apply(out, scores.contiguous(), value, route, inv, inv2, rows)
         if fast:
             values = Permute.apply(out, inv2, order)
             if hasattr(route, "send"):
                 values = _Exchange.apply(values, route.recv, route.send, route.group)
-            return Mix.apply(values, scores.contiguous(), inv)
-        out = route.combine(torch.empty_like(out).index_copy_(0, order, out)).view(*ids.shape, x.size(-1))
-        return (out.float() * scores[..., None]).sum(1).to(x.dtype)
+            result = Mix.apply(values, scores.contiguous(), inv)
+        else:
+            values = route.combine(torch.empty_like(out).index_copy_(0, order, out)).view(*ids.shape, x.size(-1))
+            result = (values.float() * scores[..., None]).sum(1).to(x.dtype)
+        if gather:
+            from .offload import StagedTensor
+
+            replay["mix"] = StagedTensor(result, replay["copies"]) if x.is_cuda else result
+        return result

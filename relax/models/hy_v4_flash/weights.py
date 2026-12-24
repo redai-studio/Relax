@@ -9,11 +9,22 @@ import json
 from pathlib import Path
 
 import torch
+import torch.distributed as dist
 from safetensors import safe_open
 from torch import Tensor
 
 from .model import Stage
 from .routing import Engram
+
+
+def gather_hf_weight(name: str, weight: torch.Tensor, ep: dist.ProcessGroup | None) -> torch.Tensor:
+    """Restore contiguous expert rows when exporting actor weights to
+    rollout."""
+    if ".mlp.experts." not in name or ep is None or ep.size() == 1:
+        return weight
+    merged = weight.new_empty(ep.size() * weight.size(0), *weight.shape[1:])
+    dist.all_gather_into_tensor(merged, weight.contiguous(), group=ep)
+    return merged
 
 
 def expert_order(loads: list[int], size: int) -> list[int]:

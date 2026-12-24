@@ -11,6 +11,7 @@ from typing import Any
 import torch
 from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
 from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
+from megatron.bridge.models.conversion.param_mapping import ReplicatedMapping
 from megatron.bridge.models.gpt_provider import GPTModelProvider
 from megatron.core import parallel_state as ps
 from megatron.core.dist_checkpointing.mapping import ShardedTensor
@@ -19,9 +20,9 @@ from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from torch import Tensor
 
 from .assets import check_base
-from .model import Stage
+from .model import LatentMoE, Stage
 from .vision import VisionTower
-from .weights import Weights
+from .weights import Weights, gather_hf_weight
 
 
 class Hy4Model(MegatronModule):
@@ -68,6 +69,16 @@ class Hy4Model(MegatronModule):
             for name, buf in list(module.named_buffers(recurse=False)):
                 if name == "e_score_correction_bias":
                     setattr(module, name, mark_keep_in_fp32(torch.zeros_like(buf, device=device)))
+        if config.recompute_granularity == "selective":
+            if set(config.recompute_modules or ["core_attn"]) != {"core_attn"}:
+                raise ValueError("HY4 selective recomputation supports core_attn only")
+            for layer in stage.model.layers.values():
+                layer.recompute_attention = True
+        if config.moe_shared_expert_overlap:
+            stream = torch.cuda.Stream(device=device)
+            for layer in stage.model.layers.values():
+                if isinstance(layer.mlp, LatentMoE):
+                    layer.mlp.shared_stream = stream
         self.stage = stage
         weights = Weights(Path(config.hy4_path))
         weights.bind_tables(stage)
@@ -106,7 +117,10 @@ class Hy4Model(MegatronModule):
         if self.pre_process and layout:
             if not self.frozen_vision or pixels is None:
                 raise ValueError("HY4 vision tower and pixels are required for image prompts")
-            features = self.frozen_vision[0](pixels, layout)
+            # Whole documents (and their pixels) are already local to one CP rank.
+            split = restore is not None and restore.bins is None
+            group = self.cp if split and self.config.vision_dp_when_tp else None
+            features = self.frozen_vision[0](pixels, layout, group)
         return self.stage(
             input_ids,
             lengths,
@@ -134,6 +148,7 @@ class Hy4Provider(GPTModelProvider):
     hy4_path: str = ""
     hy4_text: Any = None
     hy4_vision: Any = None
+    vision_dp_when_tp: bool = False
     relax_is_multimodal: bool = False
     # None selects the reference recipe. Zero lets DeepEP choose its SM count.
     dispatch_sms: int | None = None
@@ -195,6 +210,20 @@ class Hy4Provider(GPTModelProvider):
         return Hy4Model(self, start, start + step)
 
 
+class _Hy4Mapping(ReplicatedMapping):
+    """Training already uses global HF names and TP1.
+
+    Only experts are EP-sharded.
+    """
+
+    def megatron_to_hf(self, megatron_weights, megatron_module):
+        name = str(self.hf_param)
+        weight = self.broadcast_from_pp_rank(megatron_weights, cache_key=name)
+        if weight is None:
+            return {}
+        return {name: gather_hf_weight(name, weight, self.ep_group)}
+
+
 @MegatronModelBridge.register_bridge(
     source="HYV4FlashForConditionalGeneration", target=Hy4Model, provider=Hy4Provider, model_type="hy_v4_flash"
 )
@@ -231,7 +260,7 @@ class Hy4Bridge(MegatronModelBridge):
         )
 
     def mapping_registry(self) -> MegatronMappingRegistry:
-        raise NotImplementedError("Use Hy4 stage-local safetensor import and offline DCP export")
+        return MegatronMappingRegistry(_Hy4Mapping("stage.**", "**"))
 
     def load_weights_hf_to_megatron(
         self, hf_pretrained: Any, megatron_model: Any, allowed_mismatched_params: list[str] | None = None

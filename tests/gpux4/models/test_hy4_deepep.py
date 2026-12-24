@@ -83,6 +83,17 @@ def _worker(rank: int, path: str) -> None:
                     assert not a.count_nonzero()
                 else:
                     assert (a.float() - ref.float()).norm() <= 0.006 * ref.float().norm()
+
+        # Input gather requires equal source lengths, even when a destination
+        # has no assignments. Exercise both directions with a nonuniform VJP.
+        x = x[:1024].detach().requires_grad_()
+        scores = scores[:1024].detach().requires_grad_()
+        grad = grad[:1024]
+        ids = ids[:1024]
+        expected = run({})
+        gathered = run({"gather_ep": True, "copies": torch.cuda.Stream()})
+        for actual, ref in zip(gathered, expected, strict=True):
+            torch.testing.assert_close(actual, ref, atol=0, rtol=0)
     finally:
         dist.destroy_process_group()
 

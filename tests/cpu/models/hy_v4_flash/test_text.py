@@ -11,7 +11,7 @@ from safetensors.torch import save_file
 
 from relax.models.hy_v4_flash.model import Stage
 from relax.models.hy_v4_flash.routing import Engram, Experts
-from relax.models.hy_v4_flash.weights import Weights
+from relax.models.hy_v4_flash.weights import Weights, gather_hf_weight
 
 
 def config() -> SimpleNamespace:
@@ -68,6 +68,23 @@ def make_model() -> Stage:
             p.uniform_(-0.4, 0.4)
     model.model.layers["1"].engram_layer.bind(torch.arange(21), torch.randn(36, 2))
     return model
+
+
+def test_selective_attention_matches_full_layer_gradients():
+    model = make_model()
+    ids = torch.tensor([[1, 5, 2, 3, 7, 4, 6, 1, 8]])
+    dy = torch.randn(1, ids.numel(), model.cfg.vocab_size)
+
+    def run(full):
+        model.zero_grad(set_to_none=True)
+        y = model(ids, (4, 5), recompute=full)
+        y.backward(dy)
+        return y.detach(), {k: p.grad for k, p in model.named_parameters()}
+
+    expected = run(True)
+    for layer in model.model.layers.values():
+        layer.recompute_attention = True
+    torch.testing.assert_close(run(False), expected)
 
 
 def test_packed_pipeline_matches_single_documents_and_recompute() -> None:
@@ -151,6 +168,10 @@ def _distributed(rank: int, init: str) -> None:
             torch.nn.init.normal_(p)
         shard = Experts(config(), dist.group.WORLD)
         shard.load_state_dict({k: v.chunk(2)[rank] for k, v in ref.state_dict().items()})
+        with torch.no_grad():
+            for name, param in shard.named_parameters():
+                exported = gather_hf_weight("model.layers.1.mlp.experts." + name, param, dist.group.WORLD)
+                torch.testing.assert_close(exported, ref.state_dict()[name])
         # Deliberately route no tokens to rank 1, and unequal local token counts.
         x = torch.randn(rank + 2, 4, requires_grad=True)
         ids = torch.tensor([[0, 1]] * (rank + 2))
@@ -162,6 +183,23 @@ def _distributed(rank: int, init: str) -> None:
         torch.testing.assert_close(dx, torch.autograd.grad(expected.sum(), x)[0])
         if rank == 1:
             assert torch.count_nonzero(gate) == torch.count_nonzero(down) == 0
+        # Equal source lengths permit gather before expansion. Exercise a
+        # round trip with skew and another with a completely empty owner.
+        for routes in ([[3, 1], [0, 3], [1, 2]], [[1, 0]] * 3):
+            chosen = torch.tensor(routes).roll(rank, dims=0)
+            inputs = torch.randn(3, 4, requires_grad=True)
+            probs = torch.rand(3, 2, requires_grad=True)
+            upstream = torch.randn_like(inputs)
+            targets = (inputs, probs, shard.gate_up_proj, shard.down_proj)
+            regular = shard(inputs, chosen, probs)
+            expected_grad = torch.autograd.grad(regular, targets, upstream)
+            replay = {"gather_ep": True}
+            with torch.no_grad():
+                first = shard(inputs, chosen, probs, replay)
+            recomputed = shard(inputs, chosen, probs, replay)
+            torch.testing.assert_close(first, regular)
+            torch.testing.assert_close(recomputed, regular)
+            torch.testing.assert_close(torch.autograd.grad(recomputed, targets, upstream), expected_grad)
         full, owner = Engram(config(), 2, None), Engram(config(), 2, dist.group.WORLD)
         owner.load_state_dict(full.state_dict())
         table = torch.randn(36, 2)
@@ -320,6 +358,82 @@ def test_image_pack_pipeline_and_document_positions():
     assert torch.count_nonzero(m.model.embed_tokens.weight.grad[10]) == 0
 
 
+def _vision_config():
+    return SimpleNamespace(
+        patch_size=16,
+        hidden_size=8,
+        num_attention_heads=2,
+        intermediate_size=16,
+        num_hidden_layers=1,
+        out_hidden_size=8,
+        max_image_size=64,
+        rms_norm_eps=1e-5,
+        interpolate_mode="bilinear",
+    )
+
+
+def _check_sharded_vision(rank):
+    from relax.models.hy_v4_flash.vision import VisionTower
+
+    torch.manual_seed(42)
+    tower = VisionTower(_vision_config())
+    tower.perceive.image_newline.fill_(1)
+    for grids in ([(2, 4), (4, 4), (2, 4)], [(2, 2)] * 13 + [(4, 2)]):
+        pixels = [torch.randn(h * w, 768) for h, w in grids]
+        serial = torch.cat([tower(x, (((1, h, w),),)) for x, (h, w) in zip(pixels, grids, strict=True)])
+        layout = ((),) + tuple(((1, h, w),) for h, w in grids)
+        torch.testing.assert_close(tower(torch.cat(pixels), layout), serial)
+        batches = []
+        hook = tower.layers[0].register_forward_pre_hook(lambda _, args: batches.append(len(args[0])))
+        actual = tower(torch.cat(pixels), layout, dist.group.WORLD)
+        hook.remove()
+        torch.testing.assert_close(actual, serial)
+        encoded = torch.tensor(sum(batches))
+        dist.all_reduce(encoded)
+        assert encoded == len(grids)
+        if len(grids) < 4 and rank == 3:
+            assert not batches
+        if len(grids) > 4:
+            assert max(batches) > 1
+
+
+def _mixed_cp_recompute(rank: int, url: str) -> None:
+    from datetime import timedelta
+
+    from relax.models.hy_v4_flash.doc_cp import local_inputs
+
+    timeout = timedelta(seconds=30)
+    dist.init_process_group("gloo", init_method=url, rank=rank, world_size=4, timeout=timeout)
+    try:
+        _check_sharded_vision(rank)
+        groups = [dist.new_group(ranks=ranks, timeout=timeout) for ranks in ([0, 1], [2, 3])]
+        torch.manual_seed(11)
+        model = Stage(config(), 0, 2, ep=dist.group.WORLD, dp=dist.group.WORLD)
+        with torch.no_grad():
+            for param in model.parameters():
+                param.uniform_(-0.4, 0.4)
+        model.model.layers["1"].engram_layer.bind(torch.arange(21), torch.randn(36, 2).chunk(4)[rank])
+        cu = (0, 16) if rank < 2 else (0, 8, 16)
+        params = SimpleNamespace(cu_seqlens_q_cpu=cu, valid_seqlens_q_cpu=(16,) if rank < 2 else (8, 8))
+        rows, lengths, _, _, plan = local_inputs(torch.arange(1, 17)[None], params, (), None, groups[rank // 2], True)
+        assert (plan.bins is None) == (rank < 2)
+
+        def run(recompute):
+            model.zero_grad(set_to_none=True)
+            y = model(rows, lengths, restore=plan, recompute=recompute)
+            y.square().sum().backward()
+            return y.detach(), {k: v.grad for k, v in model.named_parameters()}
+
+        expected = run(False)
+        torch.testing.assert_close(run(True), expected)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_sharded_vision_and_mixed_cp_recompute(tmp_path):
+    mp.spawn(_mixed_cp_recompute, args=((tmp_path / "mixed").as_uri(),), nprocs=4)
+
+
 def test_frozen_vision_projector_and_processor():
     from PIL import Image
 
@@ -348,18 +462,7 @@ def test_frozen_vision_projector_and_processor():
     assert data["image_grid_hws"].tolist() == [[2, 4]]
     assert data["pixel_values"].shape == (8, 768)
     assert data["pixel_values"][0].view(3, 16, 16)[:, 0, 0].tolist() == [1, -1, -1]
-    cfg = SimpleNamespace(
-        patch_size=16,
-        hidden_size=8,
-        num_attention_heads=2,
-        intermediate_size=16,
-        num_hidden_layers=1,
-        out_hidden_size=8,
-        max_image_size=64,
-        rms_norm_eps=1e-5,
-        interpolate_mode="bilinear",
-    )
-    tower = VisionTower(cfg)
+    tower = VisionTower(_vision_config())
     tower.perceive.image_newline.fill_(1)
     y = tower(data["pixel_values"], (((1, 2, 4),),))
     assert y.shape == (3, 8) and not y.requires_grad

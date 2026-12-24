@@ -88,6 +88,7 @@ case "$recipe" in
             --actor-num-nodes 4
             --actor-num-gpus-per-node 8
             --bf16
+            --vision-dp-when-tp
             --micro-batch-size 1
             --sft-packing-strategy balanced
             --sft-invalid-multimodal-strategy error
@@ -105,8 +106,16 @@ case "$recipe" in
         ;;
 esac
 
-if (( GLOBAL_BATCH_SIZE < 1 || (cp_size == 1 && GLOBAL_BATCH_SIZE % 16 != 0) )); then
-    echo "GBS must be positive and divisible by 16 for CP1" >&2
+hy4_training_args "$cp_size" "$@"
+set -- "${EXTRA_ARGS[@]}"
+if [[ "$recipe" == 256k ]]; then
+    [[ "$cp_size" == 16 || "$cp_size" == 8 ]] || { echo "256k requires CP8 or CP16" >&2; exit 2; }
+elif [[ "$cp_size" != "$default_cp" ]]; then
+    echo "$recipe requires CP$default_cp" >&2
+    exit 2
+fi
+if (( GLOBAL_BATCH_SIZE < 1 || GLOBAL_BATCH_SIZE % (16 / cp_size) != 0 )); then
+    echo "GBS must be positive and divisible by the data parallel size" >&2
     exit 1
 fi
 
@@ -117,7 +126,6 @@ RESOURCE_ARGS=(
 
 CKPT_ARGS=(
     --hf-checkpoint "$HF_CHECKPOINT"
-    --megatron-to-hf-mode bridge
 )
 
 SFT_ARGS=(
@@ -129,29 +137,10 @@ SFT_ARGS=(
     --seq-length "$SEQ_LENGTH"
     --max-tokens-per-gpu "$((SEQ_LENGTH / cp_size))"
     --sft-oversize-strategy "$oversize"
-    --use-dynamic-batch-size
-    --calculate-per-token-loss
-    --balance-data
     --per-rank-fetch
 )
 
-PERF_ARGS=(
-    --tensor-model-parallel-size 1
-    --pipeline-model-parallel-size 2
-    --context-parallel-size "$cp_size"
-    --expert-model-parallel-size 8
-    --expert-tensor-parallel-size 1
-    --recompute-granularity full
-    --recompute-method uniform
-    --recompute-num-layers 1
-    --use-distributed-optimizer
-    --accumulate-allreduce-grads-in-fp32
-    --attention-softmax-in-fp32
-    --attention-dropout 0
-    --hidden-dropout 0
-    --colocate
-    --no-offload-train
-)
+PERF_ARGS+=(--no-offload-train)
 
 OPTIMIZER_ARGS=(
     --optimizer adam
@@ -179,14 +168,16 @@ else
 fi
 
 SAVE_ARGS=()
-if (( cp_size == 1 )); then
+if (( cp_size == 1 )) || [[ "$recipe" != peak && -n "${SAVE_INTERVAL:-}" ]]; then
     SAVE_ARGS=(
         --load "$SAVE_DIR/$EXP_NAME"
-        --rollout-shuffle
         --save "$SAVE_DIR/$EXP_NAME"
         --save-interval "${SAVE_INTERVAL:-50}"
         --max-actor-ckpt-to-keep "$keep"
     )
+fi
+if (( cp_size == 1 )); then
+    SAVE_ARGS+=(--rollout-shuffle)
 fi
 
 MULTIMODAL_ARGS=()
@@ -208,7 +199,7 @@ PY
         --apply-chat-template-kwargs '{"preserve_thinking":true,"hy4_opensearch_vl":true}'
         --seed 42
         --multimodal-keys '{"image":"images"}'
-        --image-max-token-num 256
+        --image-max-token-num "$image_budget"
         --image-min-token-num 1
         --sft-prefetch-num-workers "$workers"
         --sft-prefetch-buffer-size "$prefetch"
