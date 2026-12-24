@@ -488,7 +488,7 @@ def all_gather_with_cp(
 
 def slice_bshd_contiguous_cp(
     tensor: torch.Tensor,
-    pad_value: int | float,
+    pad_value: float,
     max_seq_len: int,
     *,
     cp_size: int,

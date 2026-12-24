@@ -66,7 +66,7 @@ class MetricsClient:
         self,
         step: int,
         metric_name: str,
-        metric_value: Union[float, int, str, dict],
+        metric_value: Union[float, str, dict],
         tags: Optional[Dict[str, str]] = None,
         immediate: bool = False,
     ) -> bool:
@@ -185,7 +185,7 @@ class MetricsClient:
         self,
         step: int,
         metric_name: str,
-        metric_value: Union[float, int, str, dict],
+        metric_value: Union[float, str, dict],
         tags: Optional[Dict[str, str]] = None,
     ) -> bool:
         """Send a single metric to the service.

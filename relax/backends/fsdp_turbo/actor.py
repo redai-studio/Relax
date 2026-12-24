@@ -1324,7 +1324,6 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         All-reduce sufficient statistics over Gloo, then divide out TP/CP
         duplicate fetches so supervised tokens are counted once.
         """
-
         from relax.engine.sft.eval.ppl import compute_ppl_metrics
 
         args = self.args

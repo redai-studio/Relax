@@ -8,14 +8,47 @@ index 10c2d89..89cec9e 100755
 +  "transformers==5.23.0",
    "uvicorn>=0.51",
 diff --git a/python/sglang/kernels/ops/attention/fla/chunk.py b/python/sglang/kernels/ops/attention/fla/chunk.py
-index eebaf7c..093bb3e 100644
+index eebaf7c..228cdea 100644
 --- a/python/sglang/kernels/ops/attention/fla/chunk.py
 +++ b/python/sglang/kernels/ops/attention/fla/chunk.py
 @@ -4,2 +4,3 @@
 
 +import os
  from typing import Optional
-@@ -248,2 +249,46 @@ def chunk_gated_delta_rule(
+@@ -51,2 +52,4 @@ def chunk_gated_delta_rule_fwd(
+     output_indices: Optional[torch.Tensor] = None,
++    track_state: Optional[torch.Tensor] = None,
++    track_chunk_idx: Optional[torch.Tensor] = None,
+ ):
+@@ -77,2 +80,4 @@ def chunk_gated_delta_rule_fwd(
+         chunk_offsets=chunk_offsets,
++        track_state=track_state,
++        track_chunk_idx=track_chunk_idx,
+     )
+@@ -127,2 +132,4 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
+         output_indices: Optional[torch.Tensor] = None,
++        track_state: Optional[torch.Tensor] = None,
++        track_chunk_idx: Optional[torch.Tensor] = None,
+     ):
+@@ -156,2 +163,4 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
+             output_indices=output_indices,
++            track_state=track_state,
++            track_chunk_idx=track_chunk_idx,
+         )
+@@ -178,2 +187,4 @@ def chunk_gated_delta_rule(
+     output_indices: Optional[torch.Tensor] = None,
++    track_state: Optional[torch.Tensor] = None,
++    track_chunk_idx: Optional[torch.Tensor] = None,
+ ):
+@@ -212,2 +223,7 @@ def chunk_gated_delta_rule(
+             positions. Mapped output is only supported for flattened variable lengths.
++        track_state (Optional[torch.Tensor]):
++            fp32 buffer of shape `[N, H, V, K]` that receives, for each sequence, the state at the
++            chunk boundary given by `track_chunk_idx` (a prefix-cache checkpoint). Default: `None`.
++        track_chunk_idx (Optional[torch.Tensor]):
++            Per-sequence chunk index of that boundary; passed together with `track_state`.
+
+@@ -248,2 +264,46 @@ def chunk_gated_delta_rule(
      """
 +    fullcore = os.environ.get("RELAX_GDN_PREFILL_FULLCORE", "0")
 +    beta_bf16 = os.environ.get("RELAX_GDN_PREFILL_BETA_BF16", "0")
@@ -41,7 +74,7 @@ index eebaf7c..093bb3e 100644
 +        and cu_seqlens is not None
 +        and all(
 +            value is None
-+            for value in (chunk_indices, chunk_offsets, out, output_indices)
++            for value in (chunk_indices, chunk_offsets, out, output_indices, track_state, track_chunk_idx)
 +        )
 +    ):
 +        from .relax_fullcore.chunk import chunk_gated_delta_rule as fullcore_prefill
@@ -62,6 +95,11 @@ index eebaf7c..093bb3e 100644
 +        )
 +
      assert q.dtype == k.dtype == v.dtype
+@@ -328,2 +388,4 @@ def chunk_gated_delta_rule(
+         output_indices,
++        track_state,
++        track_chunk_idx,
+     )
 diff --git a/python/sglang/kernels/ops/attention/fla/chunk_fwd.py b/python/sglang/kernels/ops/attention/fla/chunk_fwd.py
 index 3ea3acb..1c08c35 100644
 --- a/python/sglang/kernels/ops/attention/fla/chunk_fwd.py
@@ -5808,7 +5846,7 @@ index db0c452..916668d 100644
 +                output.copy_(reduce_output)
              return output
 diff --git a/python/sglang/srt/entrypoints/engine.py b/python/sglang/srt/entrypoints/engine.py
-index 3d2360e..4dab53d 100644
+index 3d2360e..59598fe 100644
 --- a/python/sglang/srt/entrypoints/engine.py
 +++ b/python/sglang/srt/entrypoints/engine.py
 @@ -91,2 +91,3 @@ from sglang.srt.managers.io_struct import (
@@ -5819,8 +5857,17 @@ index 3d2360e..4dab53d 100644
      UnloadLoRAAdapterReqInput,
 +    UpdateLoRAFromDistributedReqInput,
      UpdateWeightFromDiskReqInput,
-@@ -1816,2 +1818,16 @@ class Engine(EngineScoreMixin, EngineBase):
-
+@@ -1206,2 +1208,3 @@ class Engine(EngineScoreMixin, EngineBase):
+         placement_group=None,
++        enable_rpc: bool = True,
+     ) -> Tuple[
+@@ -1254,3 +1257,3 @@ class Engine(EngineScoreMixin, EngineBase):
+             if port_args is None:
+-                port_args = PortArgs.init_new(server_args)
++                port_args = PortArgs.init_new(server_args, enable_rpc=enable_rpc)
+             logger.info(f"server_args={_server_args_for_logging(server_args)}")
+@@ -1816,2 +1819,16 @@ class Engine(EngineScoreMixin, EngineBase):
+ 
 +    def post_process_weights(
 +        self,
 +        restore_weights_before_load: bool = False,
@@ -5836,8 +5883,8 @@ index 3d2360e..4dab53d 100644
 +        )
 +
      def get_weights_by_name(self, name: str, truncate_size: int = 100):
-@@ -1861,2 +1877,32 @@ class Engine(EngineScoreMixin, EngineBase):
-
+@@ -1861,2 +1878,32 @@ class Engine(EngineScoreMixin, EngineBase):
+ 
 +    def update_lora_from_distributed(
 +        self,
 +        lora_name: str,
@@ -5870,7 +5917,7 @@ index 3d2360e..4dab53d 100644
 +
      def load_lora_adapter(self, lora_name: str, lora_path: str, pinned: bool = False):
 diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
-index a60657f..ddc46f3 100644
+index a60657f..954c6ec 100644
 --- a/python/sglang/srt/entrypoints/http_server.py
 +++ b/python/sglang/srt/entrypoints/http_server.py
 @@ -162,2 +162,3 @@ from sglang.srt.managers.io_struct import (
@@ -5903,9 +5950,9 @@ index a60657f..ddc46f3 100644
 +            server_info_timeout,
 +        )
 +        internal_states = []
-
+ 
 @@ -931,2 +942,24 @@ async def server_info(request: Request):
-
+ 
 +@app.get("/get_load")
 +async def get_load():
 +    """Keep the legacy load contract for Relax's pinned DP-aware router.
@@ -5930,7 +5977,7 @@ index a60657f..ddc46f3 100644
 +
  # example usage:
 @@ -1543,2 +1576,17 @@ async def update_weights_from_ipc(
-
+ 
 +@app.post("/post_process_weights")
 +async def post_process_weights(
 +    req: Annotated[PostProcessWeightsReqInput, Body()], request: Request
@@ -5948,7 +5995,7 @@ index a60657f..ddc46f3 100644
 +
  @app.post("/update_weight_version")
 @@ -1661,2 +1709,23 @@ async def pd_role_switch(
-
+ 
 +@app.get("/relax/lora/inventory")
 +async def relax_lora_inventory():
 +    return _global_state.tokenizer_manager.relax_lora.inventory()
@@ -5972,7 +6019,7 @@ index a60657f..ddc46f3 100644
 +
  @app.api_route("/load_lora_adapter", methods=["POST"])
 @@ -1683,2 +1752,14 @@ async def load_lora_adapter_from_tensors(
-
+ 
 +@app.api_route("/update_lora_from_distributed", methods=["POST"])
 +async def update_lora_from_distributed(
 +    obj: Annotated[UpdateLoRAFromDistributedReqInput, Body()], request: Request
@@ -5991,7 +6038,11 @@ index a60657f..ddc46f3 100644
 -    _freeze_gc_after_server_warmup(server_args)
 +    if not get_serving().skip_server_warmup:
 +        _freeze_gc_after_server_warmup(server_args)
-
+ 
+@@ -3268,2 +3350,3 @@ def launch_server(
+             run_detokenizer_process_func=run_detokenizer_process_func,
++            enable_rpc=False,
+         )
 diff --git a/python/sglang/srt/entrypoints/openai/serving_chat.py b/python/sglang/srt/entrypoints/openai/serving_chat.py
 index 13e7efb..4261f16 100644
 --- a/python/sglang/srt/entrypoints/openai/serving_chat.py
@@ -6266,18 +6317,121 @@ index 152a104..f72f8ae 100644
 +
          # Use FA3 for SM90 (Hopper/H200)
 diff --git a/python/sglang/srt/layers/attention/linear/gdn_backend.py b/python/sglang/srt/layers/attention/linear/gdn_backend.py
-index 24fd722..7214e69 100644
+index 24fd722..a4e131d 100644
 --- a/python/sglang/srt/layers/attention/linear/gdn_backend.py
 +++ b/python/sglang/srt/layers/attention/linear/gdn_backend.py
 @@ -1 +1,2 @@
 +import os
  import time
-@@ -300,2 +301,5 @@ def flashinfer_gdn_prefill_default(model_runner: ModelRunner) -> Optional[str]:
+@@ -21,2 +22,3 @@ from sglang.kernels.ops.mamba.gdn_prefill_track import (
+ )
++from sglang.kernels.ops.mamba.kda_prefill_track import kda_track_ssm_state
+ from sglang.srt.configs.hybrid_arch import hybrid_gdn_config
+@@ -300,2 +302,5 @@ def flashinfer_gdn_prefill_default(model_runner: ModelRunner) -> Optional[str]:
          or get_exec().mamba.linear_attn_backend != "triton"
 +        # Do not auto-select a backend that skips the requested Triton prefill.
 +        or os.environ.get("RELAX_GDN_PREFILL_FULLCORE") == "1"
 +        or os.environ.get("RELAX_GDN_PREFILL_BETA_BF16") == "1"
          or get_exec().deterministic.enable_deterministic_inference
+@@ -1350,2 +1355,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
+
++    def _use_fp32_snapshots(self, ssm_states: torch.Tensor) -> bool:
++        return (
++            ssm_states.dtype == torch.float32
++            and self.kernel_dispatcher.extend_kernel.supports_track_state_snapshot
++        )
++
+     def _forward_extend_in_graph(
+@@ -1391,2 +1402,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
+         g, beta = self._prefill_gates(layer, a, b)
++        # As in eager forward_extend: a snapshot-capable kernel writes each tracked
++        # row's FP32 chunk-boundary state, not the per-chunk states h.
++        h_track = None
++        if meta.track and self._use_fp32_snapshots(ssm_states):
++            h_track = torch.empty(
++                (meta.max_seqs, *ssm_states.shape[1:]),
++                dtype=torch.float32,
++                device=ssm_states.device,
++            )
+         core_attn_out, _, h = self.kernel_dispatcher.extend(
+@@ -1402,4 +1422,14 @@ class GDNAttnBackend(MambaAttnBackendBase):
+             chunk_offsets=meta.chunk_offsets,
++            track_state=h_track,
++            track_chunk_idx=meta.track_chunk_idx if h_track is not None else None,
+         )
+-        if meta.track:
++        if h_track is not None:
++            kda_track_ssm_state(
++                ssm_pool=ssm_states,
++                h_track=h_track,
++                track_mode=meta.track_mode,
++                track_dst=meta.track_dst,
++                cache_indices=meta.cache_indices,
++            )
++        elif meta.track:
+             gdn_track_ssm_state(
+@@ -1634,3 +1664,5 @@ class GDNAttnBackend(MambaAttnBackendBase):
+                 and forward_metadata.track_ssm_h_src.numel() > 0
+-                and self.kernel_dispatcher.extend_kernel.supports_track_state_snapshot
++                and self._use_fp32_snapshots(ssm_states)
++                # Fullcore eager prefill returns h and cannot write a snapshot buffer.
++                and os.environ.get("RELAX_GDN_PREFILL_FULLCORE") != "1"
+             ):
+diff --git a/python/sglang/srt/layers/attention/linear/gdn_prefill_graph.py b/python/sglang/srt/layers/attention/linear/gdn_prefill_graph.py
+index 17bd633..5be2efd 100644
+--- a/python/sglang/srt/layers/attention/linear/gdn_prefill_graph.py
++++ b/python/sglang/srt/layers/attention/linear/gdn_prefill_graph.py
+@@ -80,2 +80,3 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
+     track_h_row: torch.Tensor  # [max_seqs] row of the per-chunk states h
++    track_chunk_idx: torch.Tensor  # [max_seqs] the row's own chunk, -1 if none
+     track_conv_start: torch.Tensor  # [max_seqs]
+@@ -109,2 +110,3 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
+             max_seqs,  # track_h_row
++            max_seqs,  # track_chunk_idx
+             max_seqs,  # track_conv_start
+@@ -127,4 +129,5 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
+             track_h_row=views[5],
+-            track_conv_start=views[6],
+-            num_logical_tokens=views[7],
++            track_chunk_idx=views[6],
++            track_conv_start=views[7],
++            num_logical_tokens=views[8],
+             host=np.zeros(sum(sizes), dtype=np.int32),
+@@ -206,2 +209,3 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
+         track_h_row = np.zeros(self.max_seqs, dtype=np.int64)
++        track_chunk_idx = np.full(self.max_seqs, -1, dtype=np.int64)
+         track_conv_start = np.zeros(self.max_seqs, dtype=np.int64)
+@@ -211,2 +215,3 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
+                 track_h_row[row] = offsets[row] + chunk
++                track_chunk_idx[row] = chunk
+                 track_mode[row] = TRACK_CHUNK_STATE
+@@ -218,2 +223,3 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
+         o = self._write(o=o, values=track_h_row)
++        o = self._write(o=o, values=track_chunk_idx)
+         o = self._write(o=o, values=track_conv_start)
+diff --git a/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py b/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py
+index 90709c9..c521989 100644
+--- a/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py
++++ b/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py
+@@ -46,2 +46,5 @@ class TritonGDNKernel(LinearAttnKernelBase):
+     supports_strided_target_verify_qkv: bool = True
++    # The shared chunk kernel writes the fp32 track snapshot; without it, prefix-cache
++    # checkpoints fall back to the per-chunk states, rounded to the activation dtype.
++    supports_track_state_snapshot: bool = not is_cpu() and not is_npu() and not is_xpu()
+     # The chunk kernel steps slots by the pool's stride(0) in int64.
+@@ -201,2 +204,8 @@ class TritonGDNKernel(LinearAttnKernelBase):
+             output_args = {"out": out, "output_indices": output_indices}
++        track_args = {}
++        if self.supports_track_state_snapshot:
++            track_args = {
++                "track_state": kwargs.get("track_state"),
++                "track_chunk_idx": kwargs.get("track_chunk_idx"),
++            }
+         # Static tables of a CUDA-graph captured prefill (gdn_prefill_graph.py).
+@@ -237,2 +246,3 @@ class TritonGDNKernel(LinearAttnKernelBase):
+             **inplace_update_args,
++            **track_args,
+             **graph_table_args,
 diff --git a/python/sglang/srt/layers/attention/qsa/graph_metadata.py b/python/sglang/srt/layers/attention/qsa/graph_metadata.py
 index 3ac793f..96c3ce4 100644
 --- a/python/sglang/srt/layers/attention/qsa/graph_metadata.py
@@ -8275,6 +8429,25 @@ index e56ed66..f03af5c 100644
 +                return
 +            self._result_ranks.add(rank)
          self._result_values.append(recv_obj)
+diff --git a/python/sglang/srt/managers/data_parallel_controller.py b/python/sglang/srt/managers/data_parallel_controller.py
+index 3173d11..3e84eb3 100644
+--- a/python/sglang/srt/managers/data_parallel_controller.py
++++ b/python/sglang/srt/managers/data_parallel_controller.py
+@@ -418,3 +418,5 @@ class DataParallelController:
+         for dp_rank in range(get_parallel().num_dp_ranks):
+-            tmp_port_args = PortArgs.init_new(server_args)
++            tmp_port_args = PortArgs.init_new(
++                server_args, enable_rpc=port_args.rpc_ipc_name is not None
++            )
+             tmp_port_args.tokenizer_ipc_name = port_args.tokenizer_ipc_name
+@@ -719,3 +721,6 @@ class DataParallelController:
+                     rank_port_args = PortArgs.init_new(
+-                        server_args, dp_rank, worker_ports
++                        server_args,
++                        dp_rank,
++                        worker_ports,
++                        enable_rpc=port_args.rpc_ipc_name is not None,
+                     )
 diff --git a/python/sglang/srt/managers/io_struct.py b/python/sglang/srt/managers/io_struct.py
 index 5f74aed..bcc53c3 100644
 --- a/python/sglang/srt/managers/io_struct.py
@@ -8480,7 +8653,7 @@ index 0a285fd..8697fb7 100644
 +        if len(sorted_indices) <= num_minimum_reqs and not self.check_decode_mem(
              selected_indices=sorted_indices
 diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
-index 7239a84..0b9a89a 100644
+index 7239a84..437637d 100644
 --- a/python/sglang/srt/managers/scheduler.py
 +++ b/python/sglang/srt/managers/scheduler.py
 @@ -92,2 +92,3 @@ from sglang.srt.configs.model_config import (
@@ -8496,28 +8669,39 @@ index 7239a84..0b9a89a 100644
 +    UpdateLoRAFromDistributedReqInput,
 +    UpdateLoRAFromDistributedReqOutput,
      UpdateWeightFromDiskReqInput,
-@@ -2032,2 +2036,6 @@ class Scheduler(
+@@ -934,4 +938,8 @@ class Scheduler(
+                 sockets=[
+-                    self.ipc_channels.recv_from_tokenizer,
+-                    self.ipc_channels.recv_from_rpc,
++                    s
++                    for s in (
++                        self.ipc_channels.recv_from_tokenizer,
++                        self.ipc_channels.recv_from_rpc,
++                    )
++                    if s is not None
+                 ],
+@@ -2032,2 +2040,6 @@ class Scheduler(
                  ),
 +                (
 +                    PostProcessWeightsReqInput,
 +                    self.weight_updater.post_process_weights,
 +                ),
                  (
-@@ -2066,2 +2074,6 @@ class Scheduler(
+@@ -2066,2 +2078,6 @@ class Scheduler(
                  ),
 +                (
 +                    UpdateLoRAFromDistributedReqInput,
 +                    self.update_lora_from_distributed,
 +                ),
                  (UnloadLoRAAdapterReqInput, self.unload_lora_adapter),
-@@ -2327,3 +2339,5 @@ class Scheduler(
-
+@@ -2327,3 +2343,5 @@ class Scheduler(
+ 
 -    def ingest_requests(self, stop_at_pause: bool = False) -> List:
 +    def ingest_requests(
 +        self, stop_at_pause: bool = False, *, defer_pp_controls: Optional[List] = None
 +    ) -> List:
          """Receive and broadcast input, then dispatch queued requests in order.
-@@ -2361,7 +2375,43 @@ class Scheduler(
+@@ -2361,7 +2379,43 @@ class Scheduler(
              self.metrics_reporter.record_scheduler_active(recv_start_ns)
 -        self.process_input_requests(recv_reqs)
 +        # Relay newly received inputs, but dispatch only what PauseState released.
@@ -8526,7 +8710,7 @@ index 7239a84..0b9a89a 100644
 +        else:
 +            self.process_input_requests(recv_reqs)
          return received_reqs
-
+ 
 +    @staticmethod
 +    def _is_pp_weight_control(req) -> bool:
 +        return isinstance(
@@ -8563,7 +8747,7 @@ index 7239a84..0b9a89a 100644
 -    def process_input_requests(self, recv_reqs: List):
 +    def process_input_requests(self, recv_reqs: List, *, sync_pp_controls: bool = False):
          now = time.monotonic()
-@@ -2401,2 +2451,10 @@ class Scheduler(
+@@ -2401,2 +2455,10 @@ class Scheduler(
                          sock_send(self.ipc_channels.recv_from_rpc, output)
 +                elif sync_pp_controls and (
 +                    self._is_pp_weight_control(recv_req)
@@ -8574,12 +8758,12 @@ index 7239a84..0b9a89a 100644
 +                    self._sync_pp_weight_control(output)
 +                    self.send_control_output(output, recv_req)
                  elif get_parallel().pp_size > 1 and isinstance(
-@@ -6104,2 +6162,4 @@ class Scheduler(
+@@ -6104,2 +6166,4 @@ class Scheduler(
      def _record_scheduler_state_for_paused_engine(self) -> None:
 +        if self.enable_hierarchical_cache:
 +            self.tree_cache.check_hicache_events()
          if self.deferred_responses.has_pending():
-@@ -6301,3 +6361,7 @@ class Scheduler(
+@@ -6301,3 +6365,7 @@ class Scheduler(
      def flush_cache(self, empty_cache: bool = True):
 -        """Flush memory pools (e.g., KV cache, Mamba cache) and optionally empty device allocator cache."""
 +        """Flush memory pools and optionally empty the device allocator cache."""
@@ -8588,21 +8772,21 @@ index 7239a84..0b9a89a 100644
 +            logger.info("Cache flush skipped: KV memory is already released.")
 +            return True
          if self.is_fully_idle(ignore_waiting=self.pause_state.paused):
-@@ -6720,2 +6784,4 @@ class Scheduler(
+@@ -6720,2 +6788,4 @@ class Scheduler(
      def continue_generation(self, recv_req: ContinueGenerationReqInput):
 +        self.weight_updater.finalize_pending_bf16_weights()
 +        self.weight_updater.clear_mm_embedding_cache_after_update()
          if recv_req.torch_empty_cache:
-@@ -6851,3 +6917,6 @@ class Scheduler(
-
+@@ -6851,3 +6921,6 @@ class Scheduler(
+ 
 -        result = self.tp_worker.load_lora_adapter_from_tensors(recv_req)
 +        if recv_req.relax_attempt_id is not None:
 +            result = self._managed_lora_update(self.tp_worker.load_lora_adapter_from_tensors, recv_req)
 +        else:
 +            result = self.tp_worker.load_lora_adapter_from_tensors(recv_req)
          if result.success:
-@@ -6858,2 +6927,10 @@ class Scheduler(
-
+@@ -6858,2 +6931,10 @@ class Scheduler(
+ 
 +    def update_lora_from_distributed(
 +        self, recv_req: UpdateLoRAFromDistributedReqInput
 +    ) -> UpdateLoRAFromDistributedReqOutput:
@@ -8612,7 +8796,7 @@ index 7239a84..0b9a89a 100644
 +        return result
 +
      def unload_lora_adapter(
-@@ -6867,4 +6944,21 @@ class Scheduler(
+@@ -6867,4 +6948,21 @@ class Scheduler(
              self.schedule_stream.wait_stream(self.forward_stream)
 -        result = self.tp_worker.unload_lora_adapter(recv_req)
 -        return result
@@ -8635,7 +8819,7 @@ index 7239a84..0b9a89a 100644
 +        if any(r.fingerprints != results[0].fingerprints for r in results):
 +            return LoRAUpdateOutput(success=False, error_message="TP fingerprint mismatch")
 +        return results[0]
-
+ 
 diff --git a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
 index 6e1330e..c335b48 100644
 --- a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
@@ -8660,6 +8844,19 @@ index a9f6b74..4054536 100644
 +            rid=recv_req.rid, internal_state=msgspec_to_builtins(state)
 +        )
 
+diff --git a/python/sglang/srt/managers/scheduler_components/ipc_channels.py b/python/sglang/srt/managers/scheduler_components/ipc_channels.py
+index fdddc34..a1025ca 100644
+--- a/python/sglang/srt/managers/scheduler_components/ipc_channels.py
++++ b/python/sglang/srt/managers/scheduler_components/ipc_channels.py
+@@ -47,4 +47,6 @@ class SchedulerIpcChannels:
+                 )
+-            recv_from_rpc = get_zmq_socket(
+-                context, zmq.DEALER, port_args.rpc_ipc_name, False
++            recv_from_rpc = (
++                get_zmq_socket(context, zmq.DEALER, port_args.rpc_ipc_name, False)
++                if port_args.rpc_ipc_name is not None
++                else None
+             )
 diff --git a/python/sglang/srt/managers/scheduler_components/profiler_manager.py b/python/sglang/srt/managers/scheduler_components/profiler_manager.py
 index dcad49d..37f7ac1 100644
 --- a/python/sglang/srt/managers/scheduler_components/profiler_manager.py
@@ -8669,6 +8866,29 @@ index dcad49d..37f7ac1 100644
 -            elif batch.forward_mode.is_decode():
 +            elif batch.forward_mode.is_decode() or batch.forward_mode.is_prebuilt():
                  if self.profiler_decode_ct == 0:
+diff --git a/python/sglang/srt/managers/scheduler_components/request_receiver.py b/python/sglang/srt/managers/scheduler_components/request_receiver.py
+index 2530c6e..90a6075 100644
+--- a/python/sglang/srt/managers/scheduler_components/request_receiver.py
++++ b/python/sglang/srt/managers/scheduler_components/request_receiver.py
+@@ -157,10 +157,11 @@ class SchedulerRequestReceiver:
+ 
+-                while True:
+-                    try:
+-                        if self.recv_limit_reached(len(recv_reqs)):
++                if self.recv_from_rpc is not None:
++                    while True:
++                        try:
++                            if self.recv_limit_reached(len(recv_reqs)):
++                                break
++                            recv_rpc = sock_recv(self.recv_from_rpc, zmq.NOBLOCK)
++                        except zmq.ZMQError:
+                             break
+-                        recv_rpc = sock_recv(self.recv_from_rpc, zmq.NOBLOCK)
+-                    except zmq.ZMQError:
+-                        break
+-                    recv_reqs.append(recv_rpc)
++                        recv_reqs.append(recv_rpc)
+             else:
 diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b/python/sglang/srt/managers/scheduler_components/weight_updater.py
 index 5338ede..a74ba1e 100644
 --- a/python/sglang/srt/managers/scheduler_components/weight_updater.py
@@ -11776,7 +11996,7 @@ diff --git a/python/sglang/srt/multimodal/processors/glm4v.py b/python/sglang/sr
 index d4545e2..116db23 100644
 --- a/python/sglang/srt/multimodal/processors/glm4v.py
 +++ b/python/sglang/srt/multimodal/processors/glm4v.py
-@@ -586,2 +586,23 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
+@@ -586,2 +586,52 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
 
 +    def get_mm_data(self, prompt, embeddings, img_grid_thw=None, **kwargs):
 +        if isinstance(embeddings, torch.Tensor):
@@ -11798,6 +12018,35 @@ index d4545e2..116db23 100644
 +        output.mrope_positions = positions.squeeze(1)
 +        output.mrope_position_delta = delta
 +        return output
++
++    async def process_and_combine_mm_data_async(self, base_output, mm_tokens, **kwargs):
++        items, ids, features = await super().process_and_combine_mm_data_async(
++            base_output, mm_tokens, **kwargs
++        )
++        if getattr(self.hf_config, "model_type", None) != "glm5_next":
++            return items, ids, features
++        from sglang.srt.environ import envs
++
++        mask = getattr(features, "attention_mask", None)
++        if (
++            envs.SGLANG_MM_AVOID_RETOKENIZE.get()
++            and not self.preserve_processor_input_ids
++            and isinstance(base_output.input_ids, list)
++            and base_output.images
++            and not base_output.videos
++            and not base_output.audios
++            and mask is not None
++            and mask.ndim == 2
++            and mask.shape[0] == 1
++            and ids.ndim == 1
++            and mask.shape[1] != ids.numel()
++        ):
++            # SGLang expanded the original token IDs but kept the HF
++            # retokenization mask. This serving path handles one unpadded prompt.
++            if not bool((mask == 1).all()):
++                raise ValueError("GLM image prompt has a misaligned padded attention mask")
++            features["attention_mask"] = mask.new_ones((1, ids.numel()))
++        return items, ids, features
 +
      def compute_mrope_positions(self, input_ids, mm_items):
 diff --git a/python/sglang/srt/multimodal/processors/qwen_vl.py b/python/sglang/srt/multimodal/processors/qwen_vl.py
@@ -12093,6 +12342,80 @@ index f8958c4..84aae46 100644
 +            force_reasoning = generation_boundary
 +
          # Only pass force_reasoning if explicitly set, let detectors use their defaults
+diff --git a/python/sglang/srt/ray/data_parallel_controller.py b/python/sglang/srt/ray/data_parallel_controller.py
+index 0634d34..ae12d90 100644
+--- a/python/sglang/srt/ray/data_parallel_controller.py
++++ b/python/sglang/srt/ray/data_parallel_controller.py
+@@ -79,3 +79,5 @@ class RayDataParallelController(DataParallelController):
+         for dp_rank in range(get_parallel().num_dp_ranks):
+-            tmp_port_args = PortArgs.init_new(server_args)
++            tmp_port_args = PortArgs.init_new(
++                server_args, enable_rpc=port_args.rpc_ipc_name is not None
++            )
+             tmp_port_args.tokenizer_ipc_name = port_args.tokenizer_ipc_name
+@@ -167,3 +169,6 @@ class RayDataParallelController(DataParallelController):
+                             rank_port_args = PortArgs.init_new(
+-                                server_args, actual_dp_rank, worker_ports
++                                server_args,
++                                actual_dp_rank,
++                                worker_ports,
++                                enable_rpc=port_args.rpc_ipc_name is not None,
+                             )
+@@ -238,3 +243,6 @@ class RayDataParallelController(DataParallelController):
+                     rank_port_args = PortArgs.init_new(
+-                        server_args, actual_dp_rank, worker_ports
++                        server_args,
++                        actual_dp_rank,
++                        worker_ports,
++                        enable_rpc=port_args.rpc_ipc_name is not None,
+                     )
+diff --git a/python/sglang/srt/ray/http_server.py b/python/sglang/srt/ray/http_server.py
+index cb39603..0456b4d 100644
+--- a/python/sglang/srt/ray/http_server.py
++++ b/python/sglang/srt/ray/http_server.py
+@@ -59,2 +59,3 @@ def launch_server(
+             run_detokenizer_process_func=run_detokenizer_process_func,
++            enable_rpc=False,
+         )
+diff --git a/python/sglang/srt/server_args.py b/python/sglang/srt/server_args.py
+index 0683990..dc161f8 100644
+--- a/python/sglang/srt/server_args.py
++++ b/python/sglang/srt/server_args.py
+@@ -841,4 +841,4 @@ class PortArgs:
+ 
+-    # The ipc filename for rpc call between Engine and Scheduler
+-    rpc_ipc_name: str
++    # The ipc filename for rpc call between Engine and Scheduler (None when RPC is disabled, e.g. http_server)
++    rpc_ipc_name: str | None
+ 
+@@ -866,2 +866,3 @@ class PortArgs:
+         worker_ports: list[int] | None = None,
++        enable_rpc: bool = True,
+     ) -> PortArgs:
+@@ -908,3 +909,7 @@ class PortArgs:
+                 nccl_port=nccl_port,
+-                rpc_ipc_name=f"ipc://{tempfile.NamedTemporaryFile(delete=False).name}",
++                rpc_ipc_name=(
++                    f"ipc://{tempfile.NamedTemporaryFile(delete=False).name}"
++                    if enable_rpc
++                    else None
++                ),
+                 metrics_ipc_name=f"ipc://{tempfile.NamedTemporaryFile(delete=False).name}",
+@@ -973,3 +978,4 @@ class PortArgs:
+                         wait_port_available(nccl_port, "nccl_port")
+-                    wait_port_available(rpc_port, "rpc_port")
++                    if enable_rpc:
++                        wait_port_available(rpc_port, "rpc_port")
+                     wait_port_available(metrics_port, "metrics_port")
+@@ -996,3 +1002,7 @@ class PortArgs:
+                 nccl_port=nccl_port,
+-                rpc_ipc_name=NetworkAddress(dist_init_host, rpc_port).to_tcp(),
++                rpc_ipc_name=(
++                    NetworkAddress(dist_init_host, rpc_port).to_tcp()
++                    if enable_rpc
++                    else None
++                ),
+                 metrics_ipc_name=NetworkAddress(dist_init_host, metrics_port).to_tcp(),
 diff --git a/python/sglang/srt/state_capturer/base.py b/python/sglang/srt/state_capturer/base.py
 index 4487156..41fa349 100644
 --- a/python/sglang/srt/state_capturer/base.py

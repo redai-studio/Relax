@@ -19,7 +19,8 @@ relax/                   核心框架
 └── utils/               基础设施 — 工具函数、指标监控、多模态处理
 tests/                   模块测试与集成回归测试
 ├── cpu/                 无 GPU 环境执行的测试，内部保留模块层级
-├── gpux4/               需要 2-4 张 GPU 的测试
+├── gpux2/               需要 2 张 GPU 的测试
+├── gpux4/               需要 4 张 GPU 的测试
 ├── npu/                 需要 Ascend NPU 或 Turbo 镜像依赖的测试
 ├── backends/megatron/   Megatron 后端测试（权重转换等）
 ├── backends/sglang/     SGLang 后端测试
@@ -67,6 +68,7 @@ configs/env.yaml         运行时环境配置
 - **Engine**（`relax/engine/`）：Rollout 生成、可插拔奖励函数（`engine/rewards/`）、数据过滤与请求路由。
 - **Distributed**（`relax/distributed/`）：Ray 集群管理与 DCS（基于 NCCL broadcast 的权重同步）。
 - **Algorithm Registry**（`relax/core/registry.py`）：算法名称到组件角色的映射。
+- **Model Assets**（`relax/utils/model_assets.py`、`relax/models/<model>/assets.py`）：按 HF `config.json` 的 `model_type` 分发模型专属的 Agentic 模板/解析、SGLang 启动与后端钩子，保持 `relax/agentic/` 与外部 agent 工具链与模型解耦（规范见 [model-dispatch.md](skills/agentic-rollout/references/model-dispatch.md)）。
 
 ## Code Standards
 
@@ -98,6 +100,7 @@ configs/env.yaml         运行时环境配置
 CRITICAL: 以下规则不可违反。
 
 - 禁止通配导入、硬编码密钥/路径/端点
+- 禁止在 `relax/agentic/**` 或接入的外部 agent 工具链中硬编码模型分支或 monkey-patch `relax/agentic/**`；模型专属的模板渲染、消息排序、边界裁剪、可见内容 token span、SGLang 启动/多模态 processor 及后端钩子必须留在 Relax，并通过 `relax/utils/model_assets.py`（`relax/models/<model>/assets.py`、`relax/utils/data/<model>.py`、`relax/backends/sglang/<model>/`、`relax/backends/megatron/`）注册分发，详见 [model-dispatch.md](skills/agentic-rollout/references/model-dispatch.md)
 - 禁止跳过 pre-commit hooks。Gitleaks、Ruff 等静态检查报错时，优先修复触发问题的代码或文档。
 - 默认禁止添加行内忽略、扩大白名单或放宽检查规则。如果修复涉及兼容性、正确性等取舍，先向用户说明影响并询问，再按确认的方案处理。
 - 禁止猜测集群配置或重建 CUDA/驱动栈
@@ -155,16 +158,17 @@ make docs-dev                       # 启动 VitePress 文档开发服务器
 ### 分类与运行
 
 - 测试命名为 `test_<module>_<behavior>()`。真实 GPU、多卡或多节点测试须声明所需资源，并在资源不足时用 `@pytest.mark.skipif` 等方式说明跳过原因；集成测试按实际依赖判断，不一概视为多节点 GPU 测试。
-- 测试按实际运行需求归类：纯 CPU 测试放入 `tests/cpu/<module>/`，需要真实 GPU 的测试保留在对应的 `tests/<module>/`，需要 2–4 张 GPU 的测试放入 `tests/gpux4/`，依赖 Ascend NPU 或 FSDPTurbo 运行时的测试放入 `tests/npu/<module>/`。混合文件应按运行需求拆开，不在 workflow 维护文件清单或逐用例排除。
+- 测试按实际运行需求归类：纯 CPU 测试放入 `tests/cpu/<module>/`，需要真实 GPU 的测试保留在对应的 `tests/<module>/`，需要 2 张和 4 张 GPU 的测试分别放入 `tests/gpux2/` 和 `tests/gpux4/`，依赖 Ascend NPU 或 FSDPTurbo 运行时的测试放入 `tests/npu/<module>/`。混合文件应按运行需求拆开，不在 workflow 维护文件清单或逐用例排除。
 - CPU 分类检查真实调用及间接 fixture 的设备依赖，包括 CUDA tensor 搬运、设备探测和可见设备环境变量；不以名称或 mock 判断，也不为迁入 CPU 新增 skip/mock 掩盖真实 GPU 依赖。
-- CPU 套件须支持隐藏 GPU 后执行 `pytest tests/cpu`。单卡 CI 运行 `pytest tests/ --ignore=tests/cpu --ignore=tests/gpux4 --ignore=tests/npu`，多卡 GPU CI 运行 `pytest tests/gpux4`，910C CI 使用 `docker/Dockerfile.npu_turbo` 镜像和两个芯片运行 `pytest tests/npu`；CI 另外执行的示例测试也纳入审查。依赖不全导致的 skip 不算回归通过。
+- CPU 套件须支持隐藏 GPU 后执行 `pytest tests/cpu`。单卡 CI 运行 `pytest tests/ --ignore=tests/cpu --ignore=tests/gpux2 --ignore=tests/gpux4 --ignore=tests/npu`，两卡和四卡 GPU CI 分别运行 `pytest tests/gpux2` 和 `pytest tests/gpux4`，910C CI 使用 `docker/Dockerfile.npu_turbo` 镜像和两个芯片运行 `pytest tests/npu`；CI 另外执行的示例测试也纳入审查。依赖不全导致的 skip 不算回归通过。
 
 按改动涉及的行为选择检查，不默认执行整个 GPU 套件：
 
 ```bash
 pytest tests/<path>/test_<module>.py::test_<behavior>  # 定向验证
 CUDA_VISIBLE_DEVICES="" pytest tests/cpu examples/chunkflow/test/cpu
-pytest tests/ examples/chunkflow/test/gpu --ignore=tests/cpu --ignore=tests/gpux4 --ignore=tests/npu
+pytest tests/ examples/chunkflow/test/gpu --ignore=tests/cpu --ignore=tests/gpux2 --ignore=tests/gpux4 --ignore=tests/npu
+pytest tests/gpux2
 pytest tests/gpux4
 pytest tests/npu
 ```

@@ -298,6 +298,7 @@ async def _run_image_processor(
         from relax.utils.data.processing_utils import (
             adapt_processor_kwargs,
             expand_kimi_k25_placeholders,
+            extract_processor_input_ids,
             remap_mm_train_inputs,
         )
 
@@ -311,11 +312,7 @@ async def _run_image_processor(
                 },
             )
             processor_output = state.processor(text=prompt, **adapted)
-            prompt_ids = processor_output["input_ids"][0]
-            # K2.x adapt_processor_kwargs forces return_tensors="pt", so
-            # input_ids is a 1D Tensor; downstream sample.tokens contract is list[int].
-            if isinstance(prompt_ids, torch.Tensor):
-                prompt_ids = prompt_ids.tolist()
+            prompt_ids = extract_processor_input_ids(processor_output)
             train_inputs = {
                 k: (torch.from_numpy(v) if isinstance(v, np.ndarray) else v)
                 for k, v in processor_output.items()
@@ -534,18 +531,16 @@ async def _generate(
     verify_image_prefix = (opd_enabled and _has_media) or image_policy
     if verify_image_prefix:
         image_inputs(sample.multimodal_inputs)
-    from relax.utils.data.kimi_k3 import encode_kimi_k3_rollout_prompt, is_kimi_k3_tokenizer
+    from relax.utils.data.processing_utils import encode_rollout_prompt
 
     if sample.prompt_token_ids is not None:
         tokenizer_prompt_ids = sample.prompt_token_ids.copy()
     elif preencoded_prompt_ids is not None:
         tokenizer_prompt_ids = preencoded_prompt_ids
-    elif is_kimi_k3_tokenizer(state.tokenizer):
-        tokenizer_prompt_ids = encode_kimi_k3_rollout_prompt(
+    else:
+        tokenizer_prompt_ids = encode_rollout_prompt(
             state.tokenizer, sample.prompt, len((sample.multimodal_inputs or {}).get("images") or [])
         )
-    else:
-        tokenizer_prompt_ids = state.tokenizer.encode(sample.prompt, add_special_tokens=False)
     if state.processor and _has_media:
         text, inputs = sample.prompt, sample.multimodal_inputs
         if sample.prompt_token_ids is not None:
