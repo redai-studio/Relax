@@ -121,6 +121,8 @@ export GLOBAL_BATCH_SIZE=256 NUM_ROLLOUT=200
 bash scripts/entrypoint/ray-job.sh scripts/training/multimodal/run-hy4-flash-base-32xgpu-openr1mm.sh
 ```
 
+当基座配置启用 `engram_fp8_embedding` 且词表权重为 BF16 时，SGLang 在加载冻结分片时按行模拟一次 FP8 量化。Engram 门控与 Actor 一样使用 FP32 RMSNorm 的 epsilon 和点积累加。可在镜像内运行 `python -m pytest -q tests/models/test_hy4_engram_gpu.py` 核对词表与门控。在线验收时同时检查首次更新前、更新后的 `train/train_rollout_logprob_abs_diff` 和 `train/mismatch_kl`。
+
 默认使用 Relax Shard P2P 同步权重。Actor 将 EP8 的 BF16 专家按全局专家号拆成 gate、up 和 down 视图，由接收端映射到 TP8。首轮启用 `--check-shard-p2p-weight-consistency`，以原生 Bridge 结果为基准核对参数。校验时保留基座独有的视觉塔和 Engram 表。每轮发布完成后原址刷新投影缓存，以保留 CUDA Graph 地址。比较同步耗时请排除首轮建图和校验，并核对直接传输占比及回退字节数。
 
 TRT-LLM 将每张卡的专家宽度从 192 补到 256，TP0–5 接收有效切片，TP6–7 保留零填充。使用 EFA 时请确保各节点都安装了 NIXL LIBFABRIC 插件。检测到活动 EFA 端口且未指定 `UCX_NET_DEVICES` 或 `NCCL_IB_HCA` 时，Shard P2P 优先使用可用的 LIBFABRIC 插件。其他环境沿用 UCX。

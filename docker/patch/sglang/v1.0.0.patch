@@ -13777,10 +13777,10 @@ index ea776fa6..1a68d5b7 100644
 +    return triton_sparse_mla_decode_splitk(q_nope, q_rope, kv, indices, sm_scale, d_v)
 diff --git a/python/sglang/kernels/ops/embeddings/hy4_flash_engram.py b/python/sglang/kernels/ops/embeddings/hy4_flash_engram.py
 new file mode 100644
-index 00000000..f7dd4c98
+index 00000000..2cf5b32b
 --- /dev/null
 +++ b/python/sglang/kernels/ops/embeddings/hy4_flash_engram.py
-@@ -0,0 +1,189 @@
+@@ -0,0 +1,182 @@
 +"""Triton kernels for the Hunyuan-4-Flash Engram block.
 +
 +The block per token: look up one table row per local hash head, RMSNorm each
@@ -13788,9 +13788,8 @@ index 00000000..f7dd4c98
 +and all-reduce, outside these kernels), then gate each iHC stream by the
 +RMSNorm'd key/query dot product and add the normalized value to it.
 +
-+Both kernels follow the reference's rounding points (bf16 results of
-+``F.rms_norm`` and of the bf16 elementwise ops), so they differ from the eager
-+module only in reduction order.
++Match the actor's FP32 RMSNorm epsilon and gate reduction. Normalized
++keys and queries round to BF16 before the dot product.
 +"""
 +
 +import torch
@@ -13798,7 +13797,6 @@ index 00000000..f7dd4c98
 +import triton.language as tl
 +
 +_FP32_EPS = torch.finfo(torch.float32).eps
-+_BF16_EPS = torch.finfo(torch.bfloat16).eps
 +
 +
 +@triton.jit
@@ -13888,7 +13886,6 @@ index 00000000..f7dd4c98
 +    BLOCK_H: tl.constexpr,
 +    BLOCK_HASH: tl.constexpr,
 +    eps32: tl.constexpr,
-+    eps_bf16: tl.constexpr,
 +):
 +    t = tl.program_id(0).to(tl.int64)
 +    d = tl.arange(0, BLOCK_H)
@@ -13906,21 +13903,18 @@ index 00000000..f7dd4c98
 +    for c in tl.static_range(HC):
 +        key = tl.load(kv_row + c * H + d, mask=mask, other=0.0).to(tl.float32)
 +        wk = tl.load(norm_key_ptr + c * H + d, mask=mask, other=0.0).to(tl.float32)
-+        key_n = key * tl.rsqrt(tl.sum(key * key, axis=0) / H + eps_bf16) * wk
++        key_n = key * tl.rsqrt(tl.sum(key * key, axis=0) / H + eps32) * wk
 +        key_n = key_n.to(tl.bfloat16).to(tl.float32)
 +        h = tl.load(hidden_ptr + (t * HC + c) * H + d, mask=mask, other=0.0).to(
 +            tl.float32
 +        )
 +        wq = tl.load(norm_query_ptr + c * H + d, mask=mask, other=0.0).to(tl.float32)
-+        q_n = h * tl.rsqrt(tl.sum(h * h, axis=0) / H + eps_bf16) * wq
++        q_n = h * tl.rsqrt(tl.sum(h * h, axis=0) / H + eps32) * wq
 +        q_n = q_n.to(tl.bfloat16).to(tl.float32)
-+        prod = (key_n * q_n).to(tl.bfloat16).to(tl.float32)
-+        s = tl.sum(prod, axis=0).to(tl.bfloat16).to(tl.float32)
-+        s = (s * (H**-0.5)).to(tl.bfloat16).to(tl.float32)
-+        mag = tl.maximum(tl.abs(s), 1e-6).to(tl.bfloat16).to(tl.float32)
-+        root = tl.sqrt(mag).to(tl.bfloat16).to(tl.float32)
++        s = tl.sum(key_n * q_n, axis=0) * (H**-0.5)
++        root = tl.sqrt(tl.maximum(tl.abs(s), 1e-6))
 +        g = tl.where(s > 0, root, tl.where(s < 0, -root, 0.0))
-+        gate = tl.sigmoid(g).to(tl.bfloat16).to(tl.float32)
++        gate = tl.sigmoid(g)
 +        scale = tl.load(hc_scale_ptr + c * H + d, mask=mask, other=0.0).to(tl.float32)
 +        result = ((gate + scale) * signal).to(tl.bfloat16).to(tl.float32)
 +        result = tl.where(live, result, 0.0)
@@ -13966,7 +13960,6 @@ index 00000000..f7dd4c98
 +        BLOCK_H=triton.next_power_of_2(hidden_size),
 +        BLOCK_HASH=triton.next_power_of_2(max(hashes.shape[1], 2)),
 +        eps32=_FP32_EPS,
-+        eps_bf16=_BF16_EPS,
 +        num_warps=8,
 +    )
 +    return out
@@ -15919,10 +15912,10 @@ index 9e79915a..f5122067 100644
          Dots3Config,
 diff --git a/python/sglang/srt/models/hunyuan_v4_flash.py b/python/sglang/srt/models/hunyuan_v4_flash.py
 new file mode 100644
-index 00000000..278dc63e
+index 00000000..56981720
 --- /dev/null
 +++ b/python/sglang/srt/models/hunyuan_v4_flash.py
-@@ -0,0 +1,1678 @@
+@@ -0,0 +1,1689 @@
 +"""Hunyuan-4-Flash (text path).
 +
 +Hy4-Flash keeps Hy4's iHC residual streams, gated MLA and learnable sinks, and
@@ -16753,6 +16746,7 @@ index 00000000..278dc63e
 +        self.head_start, self.head_end = _engram_head_range(sizes, tp, rank)
 +        self.vocab_start = sum(sizes[: self.head_start])
 +        self.vocab_end = sum(sizes[: self.head_end])
++        self.fp8 = fp8
 +        self.num_embeddings = sum(sizes)
 +        self.dim = dim
 +        self.rows = self.vocab_end - self.vocab_start
@@ -16773,6 +16767,14 @@ index 00000000..278dc63e
 +            (self.rows, *value.shape[1:]), dtype=value.dtype, device=param.device
 +        )
 +        param.data.copy_(value[self.vocab_start : self.vocab_end])
++        # The frozen BF16 checkpoint table is fake-quantized per row by
++        # the actor. Do it once per shard, keeping the same BF16 storage.
++        if self.fp8 and leaf == "weight" and value.dtype == torch.bfloat16:
++            limit = torch.finfo(torch.float8_e4m3fn).max
++            for rows in param.data.split(65536):
++                scale = rows.abs().amax(-1, keepdim=True).clamp_min(1e-12) / limit
++                codes = (rows / scale).clamp(-limit, limit).to(torch.float8_e4m3fn)
++                rows.copy_(codes.to(rows.dtype) * scale)
 +
 +    def forward(self, hashes: torch.Tensor) -> torch.Tensor:
 +        local = hashes[:, self.head_start : self.head_end].to(torch.int64)
@@ -16920,19 +16922,21 @@ index 00000000..278dc63e
 +
 +    def _combine_eager(self, kv, hidden, hashes):
 +        eps = torch.finfo(torch.float32).eps
-+        bf16_eps = torch.finfo(torch.bfloat16).eps
 +        keys = kv.view(-1, self.hc_mult + 1, self.hidden_size)
 +        gates = []
 +        for channel in range(self.hc_mult):
 +            key = keys[:, channel]
++            key_n = F.rms_norm(
++                key.float(), (self.hidden_size,), self.norm_key[channel].float(), eps
++            )
++            query_n = F.rms_norm(
++                hidden[:, channel].float(),
++                (self.hidden_size,),
++                self.norm_query[channel].float(),
++                eps,
++            )
 +            gate = (
-+                F.rms_norm(key, (self.hidden_size,), self.norm_key[channel], bf16_eps)
-+                * F.rms_norm(
-+                    hidden[:, channel],
-+                    (self.hidden_size,),
-+                    self.norm_query[channel],
-+                    bf16_eps,
-+                )
++                key_n.to(hidden.dtype).float() * query_n.to(hidden.dtype).float()
 +            ).sum(-1)
 +            gate = gate * self.hidden_size**-0.5
 +            gates.append((gate.abs().clamp_min(1e-6).sqrt() * gate.sign()).sigmoid())
