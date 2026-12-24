@@ -62,6 +62,7 @@ from relax.utils.data.processing_utils import (
     load_tokenizer,
 )
 from relax.utils.data.processor_pool import ProcessorPool, prepare_mm_inputs_for_ipc, process_sample_in_worker
+from relax.utils.env import Envs
 from relax.utils.genrm_metrics import GenRMMetrics, collect_genrm_metrics
 from relax.utils.http_utils import (
     get_router_worker_urls,
@@ -330,6 +331,100 @@ async def _run_image_processor(
     return processor_prompt_ids, mm_train_inputs, monotonic() - t_start
 
 
+class _GroupImageInputs:
+    """Coordinate independent samples of one image prompt in the standard
+    rollout path."""
+
+    def __init__(self, group: list[Sample]) -> None:
+        self.first = group[0]
+        self.first_generated = asyncio.Event() if Envs.RELAX_ROLLOUT_MM_PREFIX else None
+        self.remaining = len(group)
+        self.lock = asyncio.Lock()
+        self.result: tuple[list[int], dict | None] | None = None
+
+    async def process(
+        self, state: GenerateState, args: Namespace, text: str, inputs: dict
+    ) -> tuple[list[int], dict | None, float]:
+        start = monotonic()
+        async with self.lock:
+            if self.result is None:
+                ids, features, _ = await _run_image_processor(state, args, text, inputs)
+                self.result = (ids, features)
+            ids, features = self.result
+
+        # A reward hook may change the first sample before its siblings start.
+        # Keep the template private until all other copies have finished.
+        if self.remaining > 1:
+            ids = ids.copy()
+            features = await asyncio.get_running_loop().run_in_executor(state.encode_executor, copy.deepcopy, features)
+        self.remaining -= 1
+        if not self.remaining:
+            self.result = None
+        return ids, features, monotonic() - start
+
+
+def _prepare_group_images(args: Namespace, group: list[Sample], processor: Any) -> _GroupImageInputs | None:
+    """Reuse preprocessing only for fresh samples with identical image inputs
+    and prompts."""
+    if processor is None or len(group) < 2:
+        return None
+    first = group[0]
+    media = first.multimodal_inputs
+    if (
+        not media
+        or not media.get("images")
+        or media.get("videos")
+        or media.get("audio")
+        or not isinstance(first.prompt, str)
+        or args.custom_generate_function_path
+        or args.partial_rollout
+    ):
+        return None
+    if any(
+        sample.multimodal_inputs is not media
+        or sample.prompt != first.prompt
+        or sample.prompt_token_ids is not None
+        or sample.generate_function_path
+        or sample.status != Sample.Status.PENDING
+        or sample.response_length
+        for sample in group
+    ):
+        return None
+    # Only standard inference preprocessing can be shared. Per-sample transforms
+    # and random augmentation must produce independent training features.
+    image_processor = getattr(processor, "image_processor", None)
+    if image_processor is None:
+        return None
+    for component in (processor, image_processor):
+        if getattr(component, "training", False) or getattr(component, "is_training", False):
+            return None
+        for name, value in getattr(component, "__dict__", {}).items():
+            if name.startswith(("do_random_", "do_augment")) and value is True:
+                return None
+            if name in ("transform", "transforms", "augmentation") and callable(value):
+                return None
+    return _GroupImageInputs(group)
+
+
+_group_image_inputs: contextvars.ContextVar[_GroupImageInputs | None] = contextvars.ContextVar(
+    "group_image_inputs", default=None
+)
+
+
+@contextmanager
+def _group_image_scope(args: Namespace, group: list[Sample], processor: Any):
+    """Child tasks inherit the group's images.
+
+    Restore the caller before scoring or cleanup.
+    """
+    images = _prepare_group_images(args, group, processor)
+    token = _group_image_inputs.set(images)
+    try:
+        yield
+    finally:
+        _group_image_inputs.reset(token)
+
+
 async def _encode_multimodal_inputs(multimodal_inputs: dict) -> tuple[dict[str, list], float]:
     """Base64-encode multimodal data and return (encoded_data,
     elapsed_seconds)."""
@@ -550,7 +645,9 @@ async def _generate(
         text, inputs = sample.prompt, sample.multimodal_inputs
         if sample.prompt_token_ids is not None:
             text, inputs = None, {**inputs, "input_ids": sample.prompt_token_ids}
-        processor_prompt_ids, sample.multimodal_train_inputs, _t_image_processor = await _run_image_processor(
+        shared = _group_image_inputs.get()
+        process = shared.process if shared is not None else _run_image_processor
+        processor_prompt_ids, sample.multimodal_train_inputs, _t_image_processor = await process(
             state, args, text, inputs
         )
     else:
@@ -883,11 +980,21 @@ async def generate_and_rm(
     if teacher_routing_enabled and not args.group_rm:
         state.opd_manager.response_stats.admit(sample.response_key, sample.metadata["teacher_id"])
 
+    # Wait outside the inference permit. The first request only needs to finish
+    # generation to populate the prefix cache, even if its reward is still pending.
+    images = _group_image_inputs.get()
+    if images is not None and images.first_generated is not None and sample is not images.first:
+        await images.first_generated.wait()
     generated = (
         sample
         if resume_judge_only
         else await _dispatch_generate(state, args, sample, sampling_params, evaluation=evaluation)
     )
+    if images is not None:
+        if images.first_generated is not None and sample is images.first:
+            images.first_generated.set()
+        _group_image_inputs.set(None)  # Reward callbacks must not reuse the policy prompt.
+
     # Group reward and Teacher scoring run in generate_and_rm_group.
     if args.group_rm:
         return generated
@@ -1019,16 +1126,16 @@ async def generate_and_rm_group(
 
     tasks = []
     generate_sample = observe_eval_task(generate_and_rm) if evaluation else generate_and_rm
-    for slot, sample in zip(request_slots(group), group, strict=True):
-        current_sampling_params = sampling_params.copy()
-        if args.sglang_enable_deterministic_inference:
-            seed = state.group_sampling_seeds[slot]
-            current_sampling_params["sampling_seed"] = seed
-        tasks.append(
-            asyncio.create_task(generate_sample(args, sample, current_sampling_params, evaluation=evaluation))
-        )
-
     try:
+        processor = None if evaluation or teacher_routing_enabled else getattr(state, "processor", None)
+        with _group_image_scope(args, group, processor):
+            for slot, sample in zip(request_slots(group), group, strict=True):
+                params = sampling_params.copy()
+                if args.sglang_enable_deterministic_inference:
+                    params["sampling_seed"] = state.group_sampling_seeds[slot]
+                request = generate_sample(args, sample, params, evaluation=evaluation)
+                tasks.append(asyncio.create_task(request))
+
         results = await asyncio.gather(*tasks)
         rows = []
         for source, result in zip(group, results, strict=True):

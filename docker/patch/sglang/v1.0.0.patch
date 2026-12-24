@@ -6098,14 +6098,22 @@ index 6283bcb..b0f0adb 100644
 +            return self.create_error_response(str(e), str(e.status_code), e.status_code)
          except ValueError as e:
 diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
-index 11f058b..46d8054 100644
+index 11f058b6..2eb8aaef 100644
 --- a/python/sglang/srt/environ.py
 +++ b/python/sglang/srt/environ.py
-@@ -2308,2 +2308,3 @@ class Envs:
+@@ -741,2 +741,7 @@ class Envs:
+     SGLANG_SCHEDULER_MAX_RECV_PER_POLL = EnvInt(-1)
++    # Multi-host TP only. "pickle" preserves the existing request protocol.
++    SGLANG_MM_TP_TRANSPORT = EnvStr("pickle")
++    # Per-rank CPU memory budget in MiB. Zero limits reuse to one poll.
++    SGLANG_MM_TP_CACHE_MB = EnvInt(0)
++    SGLANG_MM_INLINE_IPC = EnvBool(False)
+     SGLANG_SCHEDULER_SKIP_ALL_GATHER = EnvBool(False)
+@@ -2308,2 +2313,3 @@ class Envs:
      SGLANG_INKLING_DEFAULT_REASONING_EFFORT = EnvStr("0.9")
 +    SGLANG_QSA_DETERMINISTIC_TOPK = EnvBool(False)
      SGLANG_INKLING_RS_MM_PREPROCESS = EnvBool(True)
-@@ -2476,2 +2477,3 @@ class Envs:
+@@ -2476,2 +2482,3 @@ class Envs:
      # set_*_buffer copies; falls back when main/index dtypes differ or non-CUDA.
 +    SGLANG_OPT_FUSE_MINIMAX_QKV_INDEX = EnvBool(True)
      SGLANG_OPT_USE_MINIMAX_FUSED_KV_INDEX_STORE = EnvBool(True)
@@ -8417,7 +8425,7 @@ index e56ed66..f03af5c 100644
 +            self._result_ranks.add(rank)
          self._result_values.append(recv_obj)
 diff --git a/python/sglang/srt/managers/io_struct.py b/python/sglang/srt/managers/io_struct.py
-index 5f74aed..bcc53c3 100644
+index 5f74aed..1a543af 100644
 --- a/python/sglang/srt/managers/io_struct.py
 +++ b/python/sglang/srt/managers/io_struct.py
 @@ -24,2 +24,3 @@ from __future__ import annotations
@@ -8572,6 +8580,35 @@ index 5f74aed..bcc53c3 100644
 -) = LoRAUpdateOutput
 +) = UpdateLoRAFromDistributedReqOutput = LoRAUpdateOutput
 
+@@ -3000,5 +3087,20 @@ def msgpack_decode(data: bytes) -> Any:
+
++def _pickle_ipc_payload(obj: Any) -> Any:
++    if isinstance(
++        obj, (TokenizedGenerateReqInput, BatchTokenizedGenerateReqInput)
++    ) and envs.SGLANG_MM_INLINE_IPC.get():
++        # Import lazily because the helper uses the request classes above.
++        from sglang.srt.managers.scheduler_components.mm_broadcast import (
++            prepare_mm_ipc,
++        )
++
++        return prepare_mm_ipc(obj)
++    return obj
++
++
+ def sock_send(socket: zmq.Socket, obj: Any, flags: int = 0) -> None:
+     if _USE_PICKLE_IPC:
+-        socket.send_pyobj(obj, flags=flags, protocol=pickle.HIGHEST_PROTOCOL)
++        socket.send_pyobj(
++            _pickle_ipc_payload(obj), flags=flags, protocol=pickle.HIGHEST_PROTOCOL
++        )
+         return
+@@ -3018,3 +3120,5 @@ async def async_sock_send(socket: zmq.asyncio.Socket, obj: Any, flags: int = 0)
+     if _USE_PICKLE_IPC:
+-        await socket.send_pyobj(obj, flags=flags, protocol=pickle.HIGHEST_PROTOCOL)
++        await socket.send_pyobj(
++            _pickle_ipc_payload(obj), flags=flags, protocol=pickle.HIGHEST_PROTOCOL
++        )
+         return
 diff --git a/python/sglang/srt/managers/schedule_batch.py b/python/sglang/srt/managers/schedule_batch.py
 index 0a285fd..8697fb7 100644
 --- a/python/sglang/srt/managers/schedule_batch.py
@@ -8801,6 +8838,231 @@ index a9f6b74..4054536 100644
 +            rid=recv_req.rid, internal_state=msgspec_to_builtins(state)
 +        )
 
+diff --git a/python/sglang/srt/managers/scheduler_components/mm_broadcast.py b/python/sglang/srt/managers/scheduler_components/mm_broadcast.py
+new file mode 100644
+index 00000000..d2547b05
+--- /dev/null
++++ b/python/sglang/srt/managers/scheduler_components/mm_broadcast.py
+@@ -0,0 +1,219 @@
++# Copyright (c) 2026 Relax Authors. All Rights Reserved.
++"""Opt-in out-of-band image feature transport for multi-host TP prefill."""
++
++from __future__ import annotations
++
++import pickle
++from dataclasses import dataclass
++from typing import Any, Callable, Optional
++
++import msgspec
++import numpy as np
++import torch
++import torch.distributed as dist
++
++from sglang.srt.managers.io_struct import (
++    BatchTokenizedGenerateReqInput,
++    TokenizedGenerateReqInput,
++)
++from sglang.srt.multimodal.transport.shared_image import (
++    is_cpu_feature as _is_cpu_feature,
++    reduce_cached_feature,
++)
++from sglang.srt.utils.process_group import broadcast_pyobj
++
++
++@dataclass(frozen=True)
++class _Feature:
++    index: int
++    from_history: bool = False
++
++
++@dataclass(frozen=True)
++class _Plan:
++    specs: list[tuple[tuple[int, ...], torch.dtype]]
++    history_limit: int
++
++
++def _map_features(requests: list, transform: Callable[[Any, int], Any]) -> list:
++    # Never edit a request or its (potentially shared) processor output in place.
++    def visit(req: Any) -> Any:
++        if isinstance(req, BatchTokenizedGenerateReqInput):
++            return msgspec.structs.replace(req, batch=[visit(r) for r in req.batch])
++        if not isinstance(req, TokenizedGenerateReqInput) or not getattr(
++            req.mm_inputs, "mm_items", None
++        ):
++            return req
++        mm = req.mm_inputs
++        items = []
++        for pos, item in enumerate(mm.mm_items):
++            value = transform(item.feature, pos)
++            if value is not item.feature:
++                item = msgspec.structs.replace(item, feature=value)
++            items.append(item)
++        return msgspec.structs.replace(
++            req, mm_inputs=msgspec.structs.replace(mm, mm_items=items)
++        )
++
++    return [visit(r) for r in requests]
++
++
++def _cpu_tensor(
++    data: bytearray, dtype: torch.dtype, shape: tuple[int, ...]
++) -> torch.Tensor:
++    # In-band protocol 5 creates a new writable bytearray at the receiver.
++    # torch.frombuffer keeps its owner alive, independent of the ZMQ frame.
++    return torch.frombuffer(data, dtype=dtype).view(shape)
++
++
++@dataclass(frozen=True)
++class _InlineTensor:
++    tensor: torch.Tensor
++
++    def __reduce_ex__(self, protocol: int) -> tuple:
++        t = self.tensor
++        if protocol < 5:
++            return t.__reduce_ex__(protocol)
++        descriptor = reduce_cached_feature(t)
++        if descriptor is not None:
++            return descriptor
++        raw = pickle.PickleBuffer(t.view(-1).view(torch.uint8).numpy())
++        return _cpu_tensor, (raw, t.dtype, tuple(t.shape))
++
++
++def prepare_mm_ipc(request: Any) -> Any:
++    """Avoid torch storage archives on the existing tokenizer pickle channel."""
++    if isinstance(request, TokenizedGenerateReqInput) and request.mm_inputs is None:
++        return request
++
++    def wrap(value: Any, _pos: int) -> Any:
++        return _InlineTensor(value) if _is_cpu_feature(value) else value
++
++    return _map_features([request], wrap)[0]
++
++
++def _same_bytes(a: torch.Tensor, b: torch.Tensor) -> bool:
++    # Compare eight bytes per element when possible. Chunk the temporary
++    # comparison mask so large images do not create another full-size copy.
++    dtype = np.uint64 if a.nbytes % 8 == 0 else np.uint8
++    x = a.view(-1).view(torch.uint8).numpy().view(dtype)
++    y = b.view(-1).view(torch.uint8).numpy().view(dtype)
++    step = 1 << 20
++    return all(
++        np.array_equal(x[i : i + step], y[i : i + step])
++        for i in range(0, x.size, step)
++    )
++
++
++def _lookup_key(t: torch.Tensor) -> tuple:
++    # Only narrow down candidates here. _same_bytes verifies every hit.
++    raw = t.view(-1).view(torch.uint8).numpy()
++    return t.shape, t.dtype, raw[:: max(1, raw.size // 64)].tobytes()
++
++
++def _remember(history: list[torch.Tensor], tensors: list[torch.Tensor], limit: int) -> None:
++    # Deterministic FIFO on every TP rank. Store independent copies before
++    # returning the requests, whose features the scheduler may release or edit.
++    if not limit:
++        history.clear()
++        return
++    used = sum(t.nbytes for t in history)
++    for t in tensors:
++        if t.nbytes > limit:
++            continue
++        while used + t.nbytes > limit:
++            used -= history.pop(0).nbytes
++        history.append(t.clone())
++        used += t.nbytes
++
++
++def _pack(
++    requests: list, dedup: bool, history: list[torch.Tensor], limit: int
++) -> tuple[list, list[torch.Tensor]]:
++    tensors = []
++    candidates = {}
++    has_features = False
++    # Never resolve references across a control boundary, including flush
++    # and memory-release requests batched with generation.
++    if not dedup or not all(
++        isinstance(r, (TokenizedGenerateReqInput, BatchTokenizedGenerateReqInput))
++        for r in requests
++    ):
++        limit = 0
++    previous = {_lookup_key(t): i for i, t in enumerate(history)} if limit else {}
++
++    def pack(value: Any, pos: int) -> Any:
++        nonlocal has_features
++        if not _is_cpu_feature(value):
++            return value
++        has_features = True
++        if dedup:
++            # A bounded candidate per page position and shape. Compare bytes, including NaN payloads
++            # and signed zero, without relying on a hash or a user-supplied ID.
++            key = _lookup_key(value) if limit else (pos, value.shape, value.dtype)
++            cached = previous.get(key)
++            if cached is not None and _same_bytes(history[cached], value):
++                return _Feature(cached, from_history=True)
++            prev = candidates.get(key)
++            if prev is not None and _same_bytes(tensors[prev], value):
++                return _Feature(prev)
++            candidates[key] = len(tensors)
++        tensors.append(value)
++        return _Feature(len(tensors) - 1)
++
++    header = _map_features(requests, pack)
++    if not has_features:
++        return requests, []
++    specs = [(tuple(t.shape), t.dtype) for t in tensors]
++    return [_Plan(specs, limit), *header], tensors
++
++
++def broadcast_mm_requests(
++    requests: Optional[list],
++    rank: int,
++    group: dist.ProcessGroup,
++    src: int,
++    mode: str,
++    history: Optional[list[torch.Tensor]] = None,
++    history_limit: int = 0,
++) -> list:
++    """Send the common header first. Only its contents drive tensor collectives."""
++    if history is None:
++        history = []
++    header, tensors = requests, []
++    if rank == src and requests and mode in ("tensor", "dedup"):
++        header, tensors = _pack(requests, mode == "dedup", history, max(0, history_limit))
++    header = broadcast_pyobj(header, rank, group, src=src)
++    if not header:
++        return header
++    if not isinstance(header[0], _Plan):
++        # A text-only or control poll is a cache boundary. An empty poll is not.
++        history.clear()
++        return header
++    plan = header[0]
++    if rank != src:
++        tensors = [
++            torch.empty(shape, dtype=dtype, device="cpu")
++            for shape, dtype in plan.specs
++        ]
++    for t in tensors:
++        dist.broadcast(t.view(-1).view(torch.uint8), src=src, group=group)
++    if rank != src:
++        seen = set()
++
++        def restore(value: Any, _pos: int) -> Any:
++            if not isinstance(value, _Feature):
++                return value
++            i = value.index
++            if value.from_history:
++                return history[i].clone()
++            if i in seen:
++                # Independent media items can be updated by the downstream model.
++                return tensors[i].clone()
++            seen.add(i)
++            return tensors[i]
++
++        requests = _map_features(header[1:], restore)
++    if plan.history_limit or history:
++        _remember(history, tensors, plan.history_limit)
++    return requests
 diff --git a/python/sglang/srt/managers/scheduler_components/profiler_manager.py b/python/sglang/srt/managers/scheduler_components/profiler_manager.py
 index dcad49d..37f7ac1 100644
 --- a/python/sglang/srt/managers/scheduler_components/profiler_manager.py
@@ -8810,6 +9072,40 @@ index dcad49d..37f7ac1 100644
 -            elif batch.forward_mode.is_decode():
 +            elif batch.forward_mode.is_decode() or batch.forward_mode.is_prebuilt():
                  if self.profiler_decode_ct == 0:
+diff --git a/python/sglang/srt/managers/scheduler_components/request_receiver.py b/python/sglang/srt/managers/scheduler_components/request_receiver.py
+index 2530c6e4..c2c43493 100644
+--- a/python/sglang/srt/managers/scheduler_components/request_receiver.py
++++ b/python/sglang/srt/managers/scheduler_components/request_receiver.py
+@@ -4,3 +4,3 @@ import logging
+ import pickle
+-from dataclasses import dataclass
++from dataclasses import dataclass, field
+ from http import HTTPStatus
+@@ -83,2 +83,5 @@ class SchedulerRequestReceiver:
+     scheduler_stage_metrics: Optional[SchedulerStageMetricsRecorder] = None
++    _mm_tp_history: list[torch.Tensor] = field(
++        default_factory=list, init=False, repr=False, compare=False
++    )
+
+@@ -237,2 +240,18 @@ class SchedulerRequestReceiver:
+                     )
++                elif (
++                    envs.SGLANG_MM_TP_TRANSPORT.get() in ("tensor", "dedup")
++                    and get_parallel().nnodes > 1
++                    and get_parallel().pp_size == 1
++                ):
++                    from .mm_broadcast import broadcast_mm_requests
++
++                    recv_reqs = broadcast_mm_requests(
++                        recv_reqs,
++                        tp_group.rank,
++                        tp_group.cpu_group,
++                        tp_group.ranks[0],
++                        envs.SGLANG_MM_TP_TRANSPORT.get(),
++                        history=self._mm_tp_history,
++                        history_limit=envs.SGLANG_MM_TP_CACHE_MB.get() * 1024**2,
++                    )
+                 else:
 diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b/python/sglang/srt/managers/scheduler_components/weight_updater.py
 index 5338ede..a74ba1e 100644
 --- a/python/sglang/srt/managers/scheduler_components/weight_updater.py
@@ -11690,6 +11986,114 @@ index 42af14c..e0d7ff2 100644
 +                module.finalize_mix_weights()
 +
      def _init_pre_fc_norms(self, config: PretrainedConfig) -> None:
+diff --git a/python/sglang/srt/multimodal/media_artifacts/base.py b/python/sglang/srt/multimodal/media_artifacts/base.py
+index f209d0f..577ac12 100644
+--- a/python/sglang/srt/multimodal/media_artifacts/base.py
++++ b/python/sglang/srt/multimodal/media_artifacts/base.py
+@@ -523,2 +523,8 @@ class MediaArtifactCacheMixin:
+                 )
++            # Publish the same backing storage to the cache and all waiters.
++            transport = getattr(self, "_feature_transport", None)
++            if modality == Modality.IMAGE and transport is not None:
++                missed_artifacts = await transport.prepare_image_artifacts_for_cache(
++                    missed_artifacts, self.mm_preprocess_cache.max_size_bytes
++                )
+             for missed, entry, artifact in zip(
+diff --git a/python/sglang/srt/multimodal/media_artifacts/image_patches.py b/python/sglang/srt/multimodal/media_artifacts/image_patches.py
+new file mode 100644
+index 0000000..87cd6ed
+--- /dev/null
++++ b/python/sglang/srt/multimodal/media_artifacts/image_patches.py
+@@ -0,0 +1,89 @@
++# Copyright (c) 2026 Relax Authors. All Rights Reserved.
++"""Prompt-independent, eagerly processed image patches and grid metadata."""
++
++from __future__ import annotations
++
++from dataclasses import dataclass
++from typing import Any
++
++import torch
++from PIL import Image
++
++from sglang.srt.multimodal.cache import resolve_multimodal_item_hash
++from sglang.srt.multimodal.media_artifacts.base import (
++    MediaArtifactCacheMixin,
++    MediaArtifactInput,
++)
++from sglang.srt.multimodal.media_io import ImageData
++from sglang.srt.multimodal.modality import Modality
++
++
++@dataclass(frozen=True)
++class ImagePatchArtifact:
++    content_digest: str
++    artifact_key: str
++    feature_hash: int
++    feature: torch.Tensor
++    token_count: int
++    metadata: dict[str, Any]
++
++    @classmethod
++    def from_patches(
++        cls,
++        entry: MediaArtifactInput,
++        feature: torch.Tensor,
++        tokens: int,
++        metadata: dict,
++    ):
++        feature = feature.detach().cpu().contiguous()
++        # A contiguous split can still pin the whole batch in each cache entry.
++        if feature.untyped_storage().nbytes() > feature.nbytes:
++            feature = feature.clone()
++        return cls(
++            entry.content_digest,
++            entry.artifact_key,
++            resolve_multimodal_item_hash(feature=feature, namespace=entry.artifact_key),
++            feature,
++            tokens,
++            metadata,
++        )
++
++    @property
++    def has_feature(self) -> bool:
++        return True
++
++    def cache_value(self) -> ImagePatchArtifact:
++        return self
++
++    def cache_size_items(self) -> tuple:
++        return (
++            self.content_digest,
++            self.artifact_key,
++            self.feature_hash,
++            self.feature,
++            self.token_count,
++            self.metadata,
++        )
++
++
++class ImagePatchCacheMixin(MediaArtifactCacheMixin):
++    artifact_modality = Modality.IMAGE
++
++    def can_cache_image_patches(self, images, request, audio_data) -> bool:
++        return bool(
++            images
++            and self.mm_preprocess_cache.enabled
++            and not self.keep_mm_features_on_device
++            and not audio_data
++            and not getattr(request, "audio_data", None)
++            and not getattr(request, "video_data", None)
++            and not getattr(request, "mm_processor_kwargs", None)
++            and not getattr(request, "images_config", None)
++            and all(isinstance(x, (str, bytes, ImageData, Image.Image)) for x in images)
++        )
++
++    def decode_media_snapshot(self, snapshot, modality):
++        # Match load_mm_data's RGB/alpha and device handling on every cache miss.
++        return self._load_single_item(
++            snapshot.data, modality, gpu_image_decode=self.gpu_image_decode
++        )
 diff --git a/python/sglang/srt/multimodal/media_io.py b/python/sglang/srt/multimodal/media_io.py
 index 7d426be..485dc1a 100644
 --- a/python/sglang/srt/multimodal/media_io.py
@@ -11860,6 +12264,117 @@ index d5e8846..c1abcee 100644
 +                logger.exception("Failed to return a cancelled preprocessing IPC slice")
 +            else:
 +                proxy._tokenizer_ipc_lease_closed = True
+diff --git a/python/sglang/srt/multimodal/processors/deepseek_v41.py b/python/sglang/srt/multimodal/processors/deepseek_v41.py
+index 4d6c411..f2b8aa7 100644
+--- a/python/sglang/srt/multimodal/processors/deepseek_v41.py
++++ b/python/sglang/srt/multimodal/processors/deepseek_v41.py
+@@ -18,2 +18,6 @@ from sglang.srt.multimodal.deepseek_v41_image_processing import (
+ )
++from sglang.srt.multimodal.media_artifacts.image_patches import (
++    ImagePatchArtifact,
++    ImagePatchCacheMixin,
++)
+ from sglang.srt.multimodal.modality import Modality
+@@ -29,3 +33,3 @@ logger = logging.getLogger(__name__)
+
+-class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
++class DeepseekV41ImageProcessor(ImagePatchCacheMixin, BaseMultimodalProcessor):
+     models = [DeepseekV4ForCausalLM]
+@@ -72,2 +76,33 @@ class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
+
++    def _cpu_patches(self, image):
++        patches, h, w, lh, lw = self.cpu_patchify(image, self.hf_config)
++        return patches, len(image_token_types(lh, lw)), {"n_vit_h": h, "n_vit_w": w}
++
++    def prepare_artifact_batch(self, entries, *, processor=None):
++        return [
++            ImagePatchArtifact.from_patches(entry, *self._cpu_patches(entry.media))
++            for entry in entries
++        ]
++
++    async def _run_preprocess_and_build_artifact_batch(self, entries):
++        # CPU patchification does not depend on the tokenizer worker's clone.
++        return await asyncio.to_thread(self.prepare_artifact_batch, entries)
++
++    async def _uncached_patches(self, image):
++        if self.preprocess_backend == "gpu":
++            patches, plan, lh, lw = await asyncio.to_thread(
++                prepare_image_gpu, image, self.hf_config
++            )
++            count = len(image_token_types(lh, lw))
++            metadata = {
++                "n_vit_h": plan["height"] // plan["patch_size"],
++                "n_vit_w": plan["width"] // plan["patch_size"],
++                GPU_PLAN_KEY: plan,
++            }
++        else:
++            patches, count, metadata = await asyncio.to_thread(self._cpu_patches, image)
++        if self.keep_mm_features_on_device:
++            patches = patches.to(torch.device("cuda", self.server_args.base_gpu_id))
++        return patches, count, metadata
++
+     async def process_mm_data_async(
+@@ -75,6 +110,17 @@ class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
+     ):
+-        if isinstance(input_text, list):
+-            # Decoded text spells image-token text like a placeholder; the IDs
+-            # tell them apart, so the count below is the alignment check.
+-            ids = input_text
++        # Preserve the original token IDs for Engram. Decoding may turn
++        # ordinary text into an apparent image placeholder.
++        tokenized = isinstance(input_text, list)
++        ids = input_text if tokenized else self._processor.encode(input_text)
++        use_cache = self.preprocess_backend != "gpu" and self.can_cache_image_patches(
++            image_data, request_obj, kwargs.get("audio_data")
++        )
++        if use_cache:
++            if ids.count(self.image_token_id) != len(image_data):
++                raise ValueError("Image placeholders and images must match")
++            images = await self.prepare_media_artifacts(
++                image_data,
++                content_hashes=getattr(request_obj, "mm_content_hashes", None),
++            )
++        elif tokenized:
+             self.validate_mm_data(image_data)
+@@ -86,4 +132,4 @@ class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
+             )
++            images = base.images
+         else:
+-            ids = self._processor.encode(input_text)
+             base = await self.load_mm_data(
+@@ -91,5 +137,6 @@ class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
+             )
+-        if ids.count(self.image_token_id) != len(base.images):
++            images = base.images
++        if not use_cache and ids.count(self.image_token_id) != len(images):
+             raise ValueError("Image placeholders and images must match")
+-        images = iter(base.images)
++        images = iter(images)
+         tokens, items = [], []
+@@ -100,19 +147,7 @@ class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
+             image = next(images)
+-            plan = None
+-            if self.preprocess_backend == "gpu":
+-                patches, plan, lh, lw = await asyncio.to_thread(
+-                    prepare_image_gpu, image, self.hf_config
+-                )
+-                h = plan["height"] // plan["patch_size"]
+-                w = plan["width"] // plan["patch_size"]
++            if use_cache:
++                patches, count = image.feature, image.token_count
++                metadata = dict(image.metadata)
+             else:
+-                patches, h, w, lh, lw = await asyncio.to_thread(
+-                    self.cpu_patchify, image, self.hf_config
+-                )
+-            if self.keep_mm_features_on_device:
+-                patches = patches.to(torch.device("cuda", self.server_args.base_gpu_id))
+-            metadata = {"n_vit_h": h, "n_vit_w": w}
+-            if plan is not None:
+-                metadata[GPU_PLAN_KEY] = plan
+-            count = len(image_token_types(lh, lw))
++                patches, count, metadata = await self._uncached_patches(image)
+             start = len(tokens)
 diff --git a/python/sglang/srt/multimodal/processors/executor.py b/python/sglang/srt/multimodal/processors/executor.py
 index 40ee01b..6f01005 100644
 --- a/python/sglang/srt/multimodal/processors/executor.py
@@ -11914,10 +12429,28 @@ index 40ee01b..6f01005 100644
 +            raise ValueError("Multimodal processor exhausted an input iterator") from exc
 
 diff --git a/python/sglang/srt/multimodal/processors/glm4v.py b/python/sglang/srt/multimodal/processors/glm4v.py
-index d4545e2..116db23 100644
+index d4545e2..187233c 100644
 --- a/python/sglang/srt/multimodal/processors/glm4v.py
 +++ b/python/sglang/srt/multimodal/processors/glm4v.py
-@@ -586,2 +586,23 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
+@@ -8,6 +8,11 @@ import torch
+
++from sglang.srt.environ import envs
+ from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
+-from sglang.srt.managers.req_types import MultimodalProcessorOutput
++from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
+ from sglang.srt.models.glm4v import Glm4vForConditionalGeneration
+ from sglang.srt.models.glm4v_moe import Glm4vMoeForConditionalGeneration
++from sglang.srt.multimodal.media_artifacts.image_patches import (
++    ImagePatchArtifact,
++    ImagePatchCacheMixin,
++)
+ from sglang.srt.multimodal.media_io import GLM_MEDIA_CONFIG_KEYS
+@@ -507,3 +512,3 @@ def _passthrough_video_metadata(video, video_config):
+
+-class Glm4vImageProcessor(SGLangBaseProcessor):
++class Glm4vImageProcessor(ImagePatchCacheMixin, SGLangBaseProcessor):
+     smart_rgb_conversion = True
+@@ -586,2 +591,23 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
 
 +    def get_mm_data(self, prompt, embeddings, img_grid_thw=None, **kwargs):
 +        if isinstance(embeddings, torch.Tensor):
@@ -11941,6 +12474,130 @@ index d4545e2..116db23 100644
 +        return output
 +
      def compute_mrope_positions(self, input_ids, mm_items):
+@@ -608,2 +634,76 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
+
++    def prepare_artifact_batch(self, entries, *, processor=None):
++        processor, _ = self._resolve_processor(processor)
++        # Reuse the configured HF image backend, device selection and defaults.
++        # A separate image-only prompt keeps user text out of the cache.
++        placeholder = self.IMAGE_START_TOKEN + self.IMAGE_TOKEN + self.IMAGE_END_TOKEN
++        result = self.process_mm_data(
++            input_text=placeholder * len(entries),
++            images=[entry.media for entry in entries],
++            processor=processor,
++        )
++        grids = result["image_grid_thw"].reshape(-1, 3).cpu()
++        features = result["pixel_values"]
++        lengths = grids.prod(dim=1).tolist()
++        if len(lengths) != len(entries) or sum(lengths) != len(features):
++            raise ValueError("GLM image grids do not match the patch batch")
++        # Use the processor's own expansion, including model-specific merge rules.
++        spans = self.get_mm_item_offsets(
++            result["input_ids"].flatten(), self.mm_tokens, Modality.IMAGE
++        )
++        if len(spans) != len(entries):
++            raise ValueError("GLM image placeholders do not match the patch batch")
++        return [
++            ImagePatchArtifact.from_patches(
++                entry,
++                feature,
++                end - start + 1,
++                {"image_grid_thw": grid.reshape(1, 3).clone()},
++            )
++            for entry, feature, grid, (start, end) in zip(
++                entries, features.split(lengths), grids, spans, strict=True
++            )
++        ]
++
++    def _compose_image_artifacts(self, prompt, artifacts):
++        counts = [a.token_count for a in artifacts]
++        if isinstance(prompt, list) and envs.SGLANG_MM_AVOID_RETOKENIZE.get():
++            ids = self._expand_input_ids(prompt, counts, self.IM_TOKEN_ID)
++        else:
++            text = (
++                self._tokenizer.decode(prompt) if isinstance(prompt, list) else prompt
++            )
++            parts = text.split(self.IMAGE_TOKEN)
++            if len(parts) != len(artifacts) + 1:
++                return None
++            text = parts[0] + "".join(
++                self.IMAGE_TOKEN * count + part
++                for count, part in zip(counts, parts[1:], strict=True)
++            )
++            kwargs = {}
++            bos = getattr(self._tokenizer, "bos_token", None)
++            if self._tokenizer_auto_adds_specials and bos and text.startswith(bos):
++                kwargs["add_special_tokens"] = False
++            ids = self._tokenizer.encode(text, **kwargs)
++
++        input_ids = torch.tensor(ids, dtype=torch.long)
++        offsets = self.get_mm_item_offsets(input_ids, self.mm_tokens, Modality.IMAGE)
++        if len(offsets) != len(artifacts) or any(
++            end - start + 1 != count
++            for (start, end), count in zip(offsets, counts, strict=True)
++        ):
++            return None
++        grids = [a.metadata["image_grid_thw"].clone() for a in artifacts]
++        items = [
++            MultimodalDataItem(
++                modality=Modality.IMAGE,
++                feature=a.feature,
++                offsets=[offset],
++                model_specific_data={"image_grid_thw": grid},
++            )
++            for a, offset, grid in zip(artifacts, offsets, grids, strict=True)
++        ]
++        items = self._finalize_mm_items(items, images=None)
++        return self._build_output(input_ids, items, torch.cat(grids), None, None)
++
+     async def process_mm_data_async(
+@@ -616,2 +716,22 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
+     ):
++        if self.can_cache_image_patches(
++            image_data, request_obj, kwargs.get("audio_data")
++        ) and (
++            (
++                isinstance(input_text, list)
++                and input_text.count(self.IM_TOKEN_ID) == len(image_data)
++            )
++            or (
++                isinstance(input_text, str)
++                and input_text.count(self.IMAGE_TOKEN) == len(image_data)
++            )
++        ):
++            artifacts = await self.prepare_media_artifacts(
++                image_data,
++                content_hashes=getattr(request_obj, "mm_content_hashes", None),
++            )
++            output = self._compose_image_artifacts(input_text, artifacts)
++            if output is not None:
++                return output
++
+         # Bare base64 video must use SGLang's decoder because HF treats it as a path-like string.
+@@ -705,3 +825,13 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
+
+-        input_ids = input_ids.flatten()
++        return self._build_output(
++            input_ids.flatten(),
++            mm_items,
++            getattr(ret, "image_grid_thw", None),
++            getattr(ret, "video_grid_thw", None),
++            getattr(ret, "attention_mask", None),
++        )
++
++    def _build_output(
++        self, input_ids, mm_items, image_grid, video_grid, attention_mask
++    ):
+         mrope_positions, mrope_position_delta = MRotaryEmbedding.get_rope_index_glm4v(
+@@ -709,5 +839,5 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
+             hf_config=self.hf_config,
+-            image_grid_thw=getattr(ret, "image_grid_thw", None),
+-            video_grid_thw=getattr(ret, "video_grid_thw", None),
+-            attention_mask=getattr(ret, "attention_mask", None),
++            image_grid_thw=image_grid,
++            video_grid_thw=video_grid,
++            attention_mask=attention_mask,
+         )
 diff --git a/python/sglang/srt/multimodal/processors/qwen_vl.py b/python/sglang/srt/multimodal/processors/qwen_vl.py
 index 7225ac6..27bab08 100644
 --- a/python/sglang/srt/multimodal/processors/qwen_vl.py
@@ -12016,6 +12673,206 @@ index 7225ac6..27bab08 100644
          if composed is not None:
 +            _release_preprocess_cache(self._fast_image_processor_device(self._processor))
              return composed
+diff --git a/python/sglang/srt/multimodal/transport/feature_transport.py b/python/sglang/srt/multimodal/transport/feature_transport.py
+index 546af98..d0c2f48 100644
+--- a/python/sglang/srt/multimodal/transport/feature_transport.py
++++ b/python/sglang/srt/multimodal/transport/feature_transport.py
+@@ -2,2 +2,3 @@
+
++import asyncio
+ from typing import List
+@@ -15,3 +16,3 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
+ from sglang.srt.multimodal.transport.memory_pool import get_mm_feature_consumer_count
+-from sglang.srt.runtime_context import get_serving
++from sglang.srt.runtime_context import get_device, get_disagg, get_serving
+ from sglang.srt.utils import envs, logger
+@@ -63,2 +64,19 @@ class MultimodalFeatureTransport:
+
++    async def prepare_image_artifacts_for_cache(self, artifacts, budget: int):
++        """Promote eligible CPU features before publishing a cache miss."""
++        if (
++            budget <= 0
++            or self.mm_feature_transport != "cpu"
++            or not envs.SGLANG_MM_INLINE_IPC.get()
++            or not envs.SGLANG_USE_PICKLE_IPC.get()
++            # Native Ray schedulers do not inherit the tokenizer's DupFd authkey.
++            or get_device().use_ray
++            or get_serving().tokenizer_worker_num != 1
++            or get_disagg().language_only
++        ):
++            return artifacts
++        from sglang.srt.multimodal.transport.shared_image import share_artifacts
++
++        return await asyncio.to_thread(share_artifacts, artifacts, budget)
++
+     def prepare_mm_items_for_transport(
+@@ -66,3 +84,8 @@ class MultimodalFeatureTransport:
+     ) -> List[MultimodalDataItem]:
+-        """Wrap final GPU features, rolling back every lease if one wrap fails."""
++        """Give consumers independent CPU mappings or acquire GPU leases."""
++        if self.mm_feature_transport == "cpu" and envs.SGLANG_MM_INLINE_IPC.get():
++            from sglang.srt.multimodal.transport.shared_image import request_view
++
++            for item in mm_items:
++                item.feature = request_view(item.feature)
+         if not self.use_cuda_ipc:
+diff --git a/python/sglang/srt/multimodal/transport/shared_image.py b/python/sglang/srt/multimodal/transport/shared_image.py
+new file mode 100644
+index 0000000..e71466a
+--- /dev/null
++++ b/python/sglang/srt/multimodal/transport/shared_image.py
+@@ -0,0 +1,151 @@
++# Copyright (c) 2026 Relax Authors. All Rights Reserved.
++"""Own one shared CPU storage per cached image. No request or cache keys live here."""
++
++from __future__ import annotations
++
++import logging
++import mmap
++import os
++import weakref
++from dataclasses import dataclass, is_dataclass, replace
++from functools import lru_cache
++from multiprocessing.connection import Listener
++from multiprocessing.reduction import DupFd
++from typing import Any, BinaryIO
++
++import torch
++
++logger = logging.getLogger(__name__)
++
++# Per-request mappings keep their file alive even after LRU eviction. Never
++# attach the owner to the tensor itself: generic torch picklers serialize attrs.
++_views: dict[int, tuple[_Image, int]] = {}
++
++
++def _map(fd: int, dtype: torch.dtype, shape: tuple[int, ...]) -> torch.Tensor:
++    # The buffer outlives the fd. Each receiver gets its own COW pages, including
++    # the tokenizer, so a consumer cannot modify the shared template.
++    data = mmap.mmap(fd, 0, access=mmap.ACCESS_COPY)
++    return torch.frombuffer(data, dtype=dtype).view(shape)
++
++
++def _receive(handle, dtype, shape):
++    fd = handle.detach()
++    try:
++        return _map(fd, dtype, shape)
++    finally:
++        os.close(fd)
++
++
++def reduce_cached_feature(tensor: torch.Tensor):
++    source = _views.get(id(tensor))
++    if source is None:
++        return None
++    image, version = source
++    if tensor._version != version or tensor.storage_offset() != 0:
++        return None
++    try:
++        # A separate descriptor per dispatch also pins an in-flight cache miss
++        # if the tokenizer evicts it before the scheduler reads the message.
++        handle = DupFd(image.file.fileno())
++    except (OSError, ValueError):
++        return None
++    return _receive, (handle, tensor.dtype, tuple(tensor.shape))
++
++
++@dataclass
++class _Image:
++    file: BinaryIO
++    dtype: torch.dtype
++    shape: tuple[int, ...]
++
++    @classmethod
++    def save(cls, tensor: torch.Tensor):
++        file = os.fdopen(os.memfd_create("sglang-image"), "wb", buffering=0)
++        raw = memoryview(tensor.view(-1).view(torch.uint8).numpy())
++        try:
++            while raw:
++                n = file.write(raw)
++                if not n:
++                    raise OSError("Incomplete image feature write")
++                raw = raw[n:]
++        except BaseException:
++            file.close()
++            raise
++        return cls(file, tensor.dtype, tuple(tensor.shape))
++
++    def view(self):
++        with torch.inference_mode(False):
++            tensor = _map(self.file.fileno(), self.dtype, self.shape)
++        key = id(tensor)
++        _views[key] = (self, tensor._version)
++        weakref.finalize(tensor, _views.pop, key, None)
++        return tensor
++
++
++@lru_cache(maxsize=1)
++def _can_share_fds() -> bool:
++    if not hasattr(os, "memfd_create"):
++        return False
++    # DupFd duplicates a descriptor before opening the resource sharer's
++    # listener. Probe the same Unix socket directory once, before duplicating
++    # any descriptors, so a long TMPDIR cannot leak a descriptor per image.
++    try:
++        with Listener(family="AF_UNIX"):
++            return True
++    except OSError as error:
++        logger.warning("Shared image IPC unavailable, using inline IPC: %s", error)
++        return False
++
++
++def is_cpu_feature(value: Any) -> bool:
++    return (
++        type(value) is torch.Tensor
++        and value.is_cpu
++        and value.layout == torch.strided
++        and value.dtype in (torch.float32, torch.float16, torch.bfloat16)
++        and not value.requires_grad
++        and not value.is_neg()
++        and value.is_contiguous()
++        and value.nbytes >= 65536
++    )
++
++
++def _share(artifact, budget: int):
++    feature = getattr(artifact, "feature", None)
++    if (
++        id(feature) in _views
++        or not is_cpu_feature(feature)
++        or feature.nbytes > budget
++        or not is_dataclass(artifact)
++        or getattr(artifact, "deferred", None) is not None
++        or not _can_share_fds()
++    ):
++        return artifact
++    try:
++        # Detach the page from the processor batch. Both the initial request
++        # and the LRU will use this replacement, never two retained tensors.
++        return replace(artifact, feature=_Image.save(feature).view())
++    except (OSError, BufferError, ValueError, TypeError, RuntimeError):
++        logger.warning(
++            "Could not share CPU image, using normal transport", exc_info=True
++        )
++        return artifact
++
++
++def share_artifacts(artifacts, budget: int):
++    return [_share(a, budget) for a in artifacts]
++
++
++def request_view(feature):
++    """Keep request writes private. Unknown and CUDA features pass through."""
++    source = _views.get(id(feature))
++    if source is None:
++        return feature
++    image, version = source
++    if feature._version != version or feature.storage_offset() != 0:
++        return feature.clone()
++    try:
++        return image.view()
++    except (OSError, BufferError, ValueError, RuntimeError):
++        return feature.clone()
 diff --git a/python/sglang/srt/observability/req_time_stats.py b/python/sglang/srt/observability/req_time_stats.py
 index 49ce6a5..74040be 100644
 --- a/python/sglang/srt/observability/req_time_stats.py
