@@ -411,9 +411,8 @@ def _iter_weight_chunks(
     """
     from relax.distributed.checkpoint_service.backends.shard_p2p.fsdp_turbo_source import _mla_a_proj_pair_key
 
-    chunk: list[tuple[str, torch.Tensor]] = []
-    chunk_bytes = 0
-    pending_mla: dict[str, tuple[str, torch.Tensor, int]] = {}
+    candidates: list[tuple[str, torch.Tensor, str | None]] = []
+    pair_counts: dict[str, int] = {}
     for raw_name, param in named_params_getter():
         if skip_raw_params and raw_name in skip_raw_params:
             continue
@@ -424,6 +423,15 @@ def _iter_weight_chunks(
             continue
         if skip_frozen and not param.requires_grad:
             continue
+        pair_key = _mla_a_proj_pair_key(name)
+        if pair_key is not None:
+            pair_counts[pair_key] = pair_counts.get(pair_key, 0) + 1
+        candidates.append((name, param, pair_key))
+
+    chunk: list[tuple[str, torch.Tensor]] = []
+    chunk_bytes = 0
+    pending_mla: dict[str, tuple[str, torch.Tensor, int]] = {}
+    for name, param, pair_key in candidates:
         tensor = param.detach()
         cast = target_dtype is not None and tensor.is_floating_point() and tensor.dtype != target_dtype
         if isinstance(tensor, DTensor):
@@ -443,8 +451,7 @@ def _iter_weight_chunks(
             tensor = tensor.to(device=device, dtype=(target_dtype if cast else tensor.dtype))
         tensor = tensor.contiguous()
         item_bytes = tensor.numel() * tensor.element_size()
-        pair_key = _mla_a_proj_pair_key(name)
-        if pair_key is not None:
+        if pair_key is not None and pair_counts.get(pair_key, 0) >= 2:
             partner = pending_mla.pop(pair_key, None)
             if partner is None:
                 pending_mla[pair_key] = (name, tensor, item_bytes)
@@ -461,7 +468,8 @@ def _iter_weight_chunks(
             chunk_bytes = 0
         chunk.extend(items)
         chunk_bytes += group_bytes
-    for p_name, p_tensor, p_bytes in pending_mla.values():
+    while pending_mla:
+        _, (p_name, p_tensor, p_bytes) = pending_mla.popitem()
         if chunk and chunk_bytes + p_bytes > buffer_size_bytes:
             yield chunk
             chunk = []

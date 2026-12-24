@@ -588,6 +588,21 @@ def test_weight_update_mode_skip_and_param_caps(monkeypatch: pytest.MonkeyPatch)
             "model.layers.0.self_attn.kv_a_proj_with_mqa.weight",
         ],
     ]
+    # Unpaired MLA projection (e.g. no q_lora_rank or frozen partner) streams immediately in order
+    unpaired_params = [
+        (
+            "model.model.layers.0.self_attn.kv_a_proj_with_mqa.weight",
+            torch.nn.Parameter(torch.ones(4, 4, dtype=torch.bfloat16)),
+        ),
+        ("model.model.layers.0.mlp.tail", torch.nn.Parameter(torch.ones(4, 4, dtype=torch.bfloat16))),
+    ]
+    unpaired_chunks = list(
+        wu._iter_weight_chunks(lambda: iter(unpaired_params), buffer_size_bytes=32, device=torch.device("cpu"))
+    )
+    assert [[n for n, _ in c] for c in unpaired_chunks] == [
+        ["model.layers.0.self_attn.kv_a_proj_with_mqa.weight"],
+        ["model.layers.0.mlp.tail"],
+    ]
 
     args = SimpleNamespace(
         use_shard_p2p_weight_sync=True,

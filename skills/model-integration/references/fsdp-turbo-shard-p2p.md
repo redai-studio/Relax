@@ -20,7 +20,7 @@
 | 训练侧存在私有融合或改名（如合并 `qkv_proj` / `gate_up_proj`、自定义子模块名、非标准 3D 专家），或有参数必须保持 FP32 同步 | **是（约 20–40 行）** | 提供 `export_descriptor`（及可选 `preserve_fp32_predicate`）接入 `UnifiedFSDPTurboSource` |
 
 > [!NOTE]
-> 不满足直传条件的单个参数（如 0D 标量、融合 `conv1d`、非连续局部片或被 SGLang 接收端拒绝的参数）会自动且安全地回退到原生权重同步流，不会静默写错权重。适配的目标是让占权重体积 >95% 的大矩阵和 MoE 专家全部命中直传。
+> 不满足直传条件的单个参数（如 0D 标量、融合 `conv1d`、非连续局部片或被 SGLang 接收端拒绝的参数）会交由原生权重同步流发送。需注意当前原生 `_iter_weight_chunks` 不消费 `export_descriptor` 或 `preserve_fp32_predicate`，只会剥去外层 `model.` 前缀并将浮点张量统一 cast 到 `target_dtype` 后按原名发送；因此私有融合拆分、改名与保 FP32 必须先在原生同步路径完成兼容，否则回退参数会以未拆分原名或目标精度送达接收端。适配的目标是在原生路径正确的基础上，让占权重体积 >95% 的大矩阵和 MoE 专家全部命中直传。
 
 ## 2. 核心接口与不变量
 
@@ -112,7 +112,8 @@ def describe_my_model_export(
         hf_name = name.replace(".self_attn.forget_gate.", ".self_attn.", 1)
         return FSDPTurboExportSpec(name, (FSDPTurboExportPart(hf_name, shape, full),))
 
-    # 4. Fused parameter explicitly routed to native fallback (e.g., conv1d)
+    # 4. Fused parameter explicitly routed to native fallback (e.g., conv1d);
+    # native weight sync must handle splitting/renaming this parameter before fallback
     if name.endswith(".self_attn.conv1d.weight"):
         prefix = name[: -len("conv1d.weight")]
         keys = (prefix + "q_conv1d.weight", prefix + "k_conv1d.weight", prefix + "v_conv1d.weight")
@@ -122,11 +123,11 @@ def describe_my_model_export(
     return default_fsdp_turbo_export_spec(name, shape)
 ```
 
-建议让原生权重同步路径的 `export_<model>_weight(name, tensor)` 也直接复用 `describe_<model>_export`，避免原生路径与 Shard P2P 路径维护两份独立映射而产生漂移。若 SGLang 端存在必须保持 FP32 的参数（如线性注意力衰减系数 `A_log`、router gate 或门控参数），同时提供纯函数 `is_<model>_fp32_sync_param(hf_name: str) -> bool`。
+对于存在私有融合、改名或需保留 FP32 的模型，须先确保原生权重同步路径已对这些回退参数完成拆分/改名与精度保留（建议原生路径的 `export_<model>_weight(name, tensor)` 与 `describe_<model>_export` 共享同一份映射规则，避免漂移）。若 SGLang 端存在必须保持 FP32 的参数（如线性注意力衰减系数 `A_log`、router gate 或门控参数），同时提供纯函数 `is_<model>_fp32_sync_param(hf_name: str) -> bool`。
 
 ### Step 2: 在 `weight_update.py` 注入回调
 
-在 [`relax/backends/fsdp_turbo/weight_update.py`](../../../relax/backends/fsdp_turbo/weight_update.py) 中解析 `hf_config.model_type`，构造 `export_descriptor` 与 `preserve_fp32_predicate` 并透传给 `_run_unified_shard_p2p_direct(...)`：
+`_run_unified_shard_p2p_direct(...)` 已提供 `export_descriptor` 与 `preserve_fp32_predicate` 关键字参数并透传给 `UnifiedFSDPTurboSource`。接入新模型时，在 [`relax/backends/fsdp_turbo/weight_update.py`](../../../relax/backends/fsdp_turbo/weight_update.py) 的 `update_weights()` 调用处按 `hf_config.model_type` 构造回调并传入 `_run_unified_shard_p2p_direct(...)`（同时确保原生回退流已对该模型完成兼容）：
 
 ```python
 export_descriptor = None
@@ -137,9 +138,15 @@ if getattr(hf_config, "model_type", None) == "<my_model_type>":
     model_splits = resolve_my_model_split_sizes(self.model)
     export_descriptor = lambda name, shape: describe_my_model_export(name, shape, model_splits)
     preserve_fp32_predicate = is_my_model_fp32_sync_param
-```
 
-完整实操可参考 GLM-5.3-Flash 的实现（`describe_glm5_next_export`、`resolve_glm5_split_sizes`、`is_glm5_next_fp32_sync_param`）。
+direct_raw_params = self._run_unified_shard_p2p_direct(
+    device=device,
+    audit=audit,
+    timings=timings,
+    export_descriptor=export_descriptor,
+    preserve_fp32_predicate=preserve_fp32_predicate,
+)
+```
 
 ## 4. SGLang 接收端检查
 
@@ -158,7 +165,7 @@ SGLang 接收端 [`tp_shard_adapters.py`](../../../relax/backends/sglang/tp_shar
 ## 5. 启动参数与 910C 关键配置
 
 - **CLI 开关**：在训练启动命令中添加 `--use-shard-p2p-weight-sync` 即可，无需设置额外的 Shard P2P 专属环境变量（910C 上自动启用 `transport=hixl` 与 `scatter=triton`）。`--shard-p2p-staging-buffer-size` 默认 `128`（MiB，双缓冲单槽大小）即开箱可用；大规模集群（高 sender 扇入）且单卡显存充裕时可调至 `256`，以摊大每条 RX lane 并减少 slot 轮数。
-- **910C 必须设置 `SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=1`**：SGLang-Ascend 默认可能将 Linear / MoE 权重转为昇腾私有 `FRACTAL_NZ` 格式（`ACL_FORMAT_ND != 2`），导致 Shard P2P fail-closed 拦截这些参数退回原生同步（且在线热更 NZ 格式的 MoE 权重存在损坏风险）；将该变量透传给所有 Rollout 引擎即可保持 `ACL_FORMAT_ND`。
+- **910C 强烈建议设置 `SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=1`**：SGLang-Ascend 默认可能将 Linear / MoE 权重转为昇腾私有 `FRACTAL_NZ` 格式（`format_id != 2`）。在 Shard P2P 中，直传路径只写入 `ACL_FORMAT_ND`；对于 `FRACTAL_NZ` 的 `FusedMoE` 权重，未适配安全原生 NZ 热更的布局会在 `plan_and_bind` 阶段直接抛出 `RuntimeError` fail-closed 中断绑定（防止热更损坏权重），仅满足 `_supports_native_nz_reload` 的已验证布局（例如 `docker/npu_patch/fsdp_turbo/sglang.patch` 支持的 BF16 gated、`moe_tp_size=1`、非 padded 专家，或显式声明 `supports_nz_weight_reload=True`）才会安全回退原生 NZ 热更。将 `SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=1` 透传给所有 Rollout 引擎以保持 `ACL_FORMAT_ND`，既可避免未适配 NZ 布局绑定报错，又能让线性层和专家权重走 Shard P2P 直传。
 - **910C 建议保留 `FSDPTURBO_SYNC_CPU_SHM=1`**：98%+ 权重走 HIXL 直传后，剩余 `<2%` 的小张量/回退参数仍走原生通道；在 910C 上保留 `1` 可避免回退通道触发动态 NPU IPC 故障，且传输量极小（约 1 秒级）。其余 Colocate / TMS 环境变量保持原样即可。
 
 ## 6. 提高直传覆盖率与压缩 Fallback 长尾
@@ -190,7 +197,7 @@ SGLang 接收端 [`tp_shard_adapters.py`](../../../relax/backends/sglang/tp_shar
 | --- | --- | --- |
 | 直传覆盖率与后端 | `Shard P2P bound schedule` | `transport=hixl`（910C）或 `nixl/ipc`（GPU），`direct_pct` ≥ 95%（例如 GLM-5.3-Flash 为 98.2%） |
 | 稳态传输与缓存命中 | `[Shard P2P] rank0_sender v=2` | `meta_hit` 为 `N/N`（100%），稳态 `perf/weight_sync_time` 降至数秒级 |
-| 同步显存峰值 | `[turbo-wsync-peak]` | 连续步次 `peak_allocated_GB` / `peak_reserved_GB` 恒定无增长，低于原生同步峰值 |
+| 同步显存峰值（需 `RELAX_FSDPTURBO_WEIGHT_SWITCH_MEMORY=1`） | `[turbo-wsync-peak]` | 连续步次 `peak_allocated_GB` / `peak_reserved_GB` 恒定无增长，低于原生同步峰值（耗时拆解 `[turbo-wsync-timing]` 对应 `RELAX_FSDPTURBO_WEIGHT_SWITCH_TIMING=1`） |
 | 训推一致性无损 | `train/train_rollout_logprob_pearson`、`lp_diff_64p` | 与关闭 `--use-shard-p2p-weight-sync` 的同配置基线持平，无 NaN / reward 跳变 |
 
 ### 3. 常见绑定与运行期报错
