@@ -233,7 +233,7 @@ def test_ultraep_skips_restore_only_for_a_single_matching_replay_slot() -> None:
     record = (balance, 3, object())
     for replay, slots in ((True, [record]), (True, [record, record]), (False, [record]), (True, [(balance, 4, None)])):
         state = ultra_ep._checkpoint_placement
-        token = state.set(SimpleNamespace(replay=replay, slots=slots))
+        token = state.set(SimpleNamespace(replay=replay, slots=slots, replicas=None))
         try:
             x = torch.tensor(1.0, requires_grad=True)
             _finish_ultraep(finish, 3, x).backward()
