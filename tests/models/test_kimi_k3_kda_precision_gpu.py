@@ -12,6 +12,7 @@ from torch import Tensor
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="KDA precision tests require CUDA.")
 
+
 def _inputs(length: int) -> tuple[list[Tensor], Tensor]:
     generator = torch.Generator(device="cuda").manual_seed(317)
 
