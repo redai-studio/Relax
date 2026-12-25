@@ -39,11 +39,12 @@ def test_shutdown_cleans_pool_created_by_finishing_fetch(helper):
         _sft_image_prefetch=helper,
     )
     shutdown(actor)
-    shutdown(actor)
 
     pool.shutdown.assert_called_once_with(wait=True)
     assert helper.pool is None
     assert helper.features == {}
+    shutdown(actor)
+    pool.shutdown.assert_called_once_with(wait=True)
     assert actor._sft_train_prefetch is None
     assert actor._sft_train_prefetch_rollout_id is None
     assert actor._sft_train_prefetch_executor is None
