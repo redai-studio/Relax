@@ -48,7 +48,6 @@ import os
 import sys
 from dataclasses import asdict
 from pathlib import Path
-from typing import Optional
 
 import torch
 import torch.distributed as dist
@@ -178,7 +177,7 @@ def _save_per_sample(rec: DumpRecord, dump_dir: Path, sample: str) -> None:
     print(f"[rank0] dumped {rec.side} sample {sample}: {len(rec.input_ids)} tokens -> {path}")
 
 
-def _load_per_sample(dump_dir: Path, side: str, sample: str) -> Optional[DumpRecord]:
+def _load_per_sample(dump_dir: Path, side: str, sample: str) -> DumpRecord | None:
     path = _front_dump_path(dump_dir, side, sample)
     if not path.exists():
         return None
@@ -738,7 +737,7 @@ def run_megatron_packed(args: argparse.Namespace, dump_dir: Path) -> None:
             # logit at position t-1 predicts token at position t
             # padded_logprob is computed with target = sample[t+1] at logit
             # position t, so padded_logprob[t-1] = log P(ids[t] | ids[:t]).
-            per_token: list[Optional[float]] = [None]
+            per_token: list[float | None] = [None]
             for t in range(1, len(ids_list)):
                 per_token.append(float(padded_logprob[t - 1].item()))
             rec = DumpRecord(

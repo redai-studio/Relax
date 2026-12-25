@@ -22,10 +22,11 @@ import tarfile
 import threading
 import time
 import uuid
+from collections.abc import Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterable
+from typing import Any
 
 from relax.utils.logging_utils import get_logger
 
@@ -70,7 +71,7 @@ class KernelCacheConfig:
         }
 
     @classmethod
-    def from_dict(cls, value: dict[str, Any]) -> "KernelCacheConfig":
+    def from_dict(cls, value: dict[str, Any]) -> KernelCacheConfig:
         return cls(
             shared_dir=str(value["shared_dir"]),
             local_dir=str(value["local_dir"]),
