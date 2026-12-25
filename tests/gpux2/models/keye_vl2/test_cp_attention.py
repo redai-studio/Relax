@@ -13,7 +13,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 
-_DEFAULT_SCENARIOS = ("cp2_cross_rank", "text_cp_padding")
+_DEFAULT_SCENARIOS = ("text_cp_padding", "cp2_cross_rank")
 _PG_TIMEOUT = timedelta(seconds=120)
 _WORKER_TIMEOUT_S = 180.0
 
