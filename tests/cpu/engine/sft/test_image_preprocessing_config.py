@@ -1,15 +1,27 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-import ast
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import torch
 
+from relax.engine.sft.dataset.image_transport import ImageReferenceTransport
 from relax.engine.sft.image_preprocessing_config import configure_image_preprocessing
+from relax.utils.data.image_refs import (
+    HF_PROCESSOR_IMAGE_DESCRIPTOR_KIND,
+    SFT_HF_IMAGE_REBUILD_SUPPORTED,
+    SFT_IMAGE_REF_DESCRIPTOR_VERSION,
+)
 
 
-_ROOT = Path(__file__).resolve().parents[4]
+def _rendered_sample() -> SimpleNamespace:
+    return SimpleNamespace(
+        idx=0,
+        image_fallback=False,
+        image_refs=["/data/a.jpg"],
+        processor_kwargs=None,
+        rendered_text="rendered",
+    )
 
 
 @pytest.mark.parametrize(
@@ -43,20 +55,50 @@ def test_image_preprocessing_is_derived_without_changing_other_options(overrides
 @pytest.mark.parametrize(
     "inputs",
     [
-        {"pixel_values": object()},
-        {"pixel_values_videos": object()},
-        {"pixel_values": None, "image_grid_thw": object()},
-        {"pixel_values": object(), "image_grid_thw": None},
+        {"pixel_values": torch.zeros(4, 3), SFT_HF_IMAGE_REBUILD_SUPPORTED: True},
+        {"pixel_values_videos": torch.zeros(4, 3), SFT_HF_IMAGE_REBUILD_SUPPORTED: True},
+        {"pixel_values": None, "image_grid_thw": torch.tensor([[1, 2, 4]]), SFT_HF_IMAGE_REBUILD_SUPPORTED: True},
+        {"pixel_values": torch.zeros(4, 3), "image_grid_thw": None, SFT_HF_IMAGE_REBUILD_SUPPORTED: True},
+        {"pixel_values": torch.zeros(4, 3), "image_grid_thw": torch.tensor([[1, 2, 4]])},
+    ],
+    ids=[
+        "missing_grid",
+        "video_payload",
+        "none_pixel_values",
+        "none_image_grid_thw",
+        "missing_rebuild_marker",
     ],
 )
 def test_unsupported_image_payload_keeps_original_pixels(inputs):
-    source = _ROOT / "relax/engine/sft/dataset/image_transport.py"
-    cls = next(node for node in ast.parse(source.read_text()).body if isinstance(node, ast.ClassDef))
-    module = ast.Module(body=[ast.parse("from __future__ import annotations").body[0], cls], type_ignores=[])
-    namespace = {"SFT_HF_IMAGE_REBUILD_SUPPORTED": "_sft_hf_image_rebuild_supported"}
-    exec(compile(module, str(source), "exec"), namespace)
-    transport = namespace["ImageReferenceTransport"](True)
-    rendered = SimpleNamespace(image_fallback=False, image_refs=["/data/a.jpg"])
-    retained, descriptor = transport.split(inputs, rendered, "test")
-    assert retained is inputs
+    transport = ImageReferenceTransport(True)
+    mm_inputs = dict(inputs)
+    expected = {k: v for k, v in inputs.items() if k != SFT_HF_IMAGE_REBUILD_SUPPORTED}
+    retained, descriptor = transport.split(mm_inputs, _rendered_sample(), "test")
+    assert retained is mm_inputs
+    assert SFT_HF_IMAGE_REBUILD_SUPPORTED not in retained
+    assert retained.keys() == expected.keys()
+    for key, value in expected.items():
+        assert retained[key] is value
     assert descriptor is None
+
+
+def test_complete_image_payload_with_rebuild_marker_builds_descriptor():
+    transport = ImageReferenceTransport(True)
+    pixels = torch.zeros(4, 3)
+    grid = torch.tensor([[1, 2, 4]])
+    mm_inputs = {
+        "pixel_values": pixels,
+        "image_grid_thw": grid,
+        SFT_HF_IMAGE_REBUILD_SUPPORTED: True,
+    }
+    retained, descriptor = transport.split(mm_inputs, _rendered_sample(), "test")
+    assert "pixel_values" not in retained
+    assert SFT_HF_IMAGE_REBUILD_SUPPORTED not in retained
+    assert torch.equal(retained["image_grid_thw"], grid)
+    assert descriptor == {
+        "version": SFT_IMAGE_REF_DESCRIPTOR_VERSION,
+        "kind": HF_PROCESSOR_IMAGE_DESCRIPTOR_KIND,
+        "image_refs": ["/data/a.jpg"],
+        "pixel_shape": [4, 3],
+        "image_grid_thw": [[1, 2, 4]],
+    }
