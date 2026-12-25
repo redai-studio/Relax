@@ -94,10 +94,16 @@ RECOMPUTE_LOSS_FUNCTION="${RECOMPUTE_LOSS_FUNCTION:-1}"
 OVERLAP_DISTRIBUTED_OPTIMIZER="${OVERLAP_DISTRIBUTED_OPTIMIZER:-0}"
 SAVE_CHECKPOINT="${SAVE_CHECKPOINT:-1}"
 
-# The 50-layer ViT runs on PP0; use 10|14|14|14 for the 52 decoder layers by default.
+# The 50-layer ViT runs on PP0 and lm_head (202K vocab) runs on PP3; default
+# 52-layer PP=4 splits leave headroom for 32K packing + offline SFT eval:
+# 10|15|15|12 (frozen ViT) and 8|16|16|12 (unfrozen ViT).
 if [[ ${PP} -eq 4 ]]; then
-    PP_FIRST_LAYERS="${PP_FIRST_LAYERS-10}"
-    PP_LAST_LAYERS="${PP_LAST_LAYERS-14}"
+    if [[ ${FREEZE_VISION_MODEL} == 0 ]]; then
+        PP_FIRST_LAYERS="${PP_FIRST_LAYERS-8}"
+    else
+        PP_FIRST_LAYERS="${PP_FIRST_LAYERS-10}"
+    fi
+    PP_LAST_LAYERS="${PP_LAST_LAYERS-12}"
 else
     PP_FIRST_LAYERS="${PP_FIRST_LAYERS-}"
     PP_LAST_LAYERS="${PP_LAST_LAYERS-}"
