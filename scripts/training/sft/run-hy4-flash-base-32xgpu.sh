@@ -266,6 +266,10 @@ while (( $# )); do
     esac
 done
 
+if [[ -z "$loads" && "$hy4_granularity" != full ]]; then
+    echo "Peak calibration requires full recomputation. Supply --expert-loads for selective recomputation." >&2
+    exit 2
+fi
 if [[ -n "$loads" && ! -s "$loads" ]]; then
     echo "Missing routing profile: $loads" >&2
     exit 1

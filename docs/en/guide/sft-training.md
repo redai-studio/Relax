@@ -123,7 +123,7 @@ datasets:
     weight: 0.3
 ```
 
-For midtraining with generative SFT, set `format: raw_text` on document sources. Relax reads one document per `text` field and applies raw CPT tokenization, EOS handling and full-text supervision. Other sources keep the SFT fields, template and masks, including image processing. Use a built-in oversize strategy and keep `--sft-training-mode sft`.
+For midtraining with generative SFT, set `format: raw_text` on document sources. Relax reads one document per `text` field and applies raw CPT tokenization, EOS handling and full-text supervision. Other sources keep the SFT fields, template and masks, including image processing. Use a built-in oversize strategy and keep `--sft-training-mode sft`. With `--eval-size`, raw documents contribute to validation loss and are skipped during chat generation evaluation. Preference training rejects `raw_text` sources.
 
 ```yaml
 datasets:

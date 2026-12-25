@@ -61,3 +61,25 @@ def test_glm_sparse_mla_short_packed_forward_and_gradients() -> None:
         assert torch.isfinite(value).all()
         error = (value.float() - reference).norm() / reference.norm().clamp_min(1e-10)
         assert error < 0.02, f"Relative L2 error: {error.item()}"
+
+
+@pytest.mark.parametrize("backend", ["relax", "megatron"])
+@pytest.mark.parametrize(("topk", "num_stages"), [(128, 1), (128, 2), (192, 2)])
+def test_glm_sparse_mla_short_pipeline_uniform_attention(backend: str, topk: int, num_stages: int) -> None:
+    if backend == "relax":
+        from relax.models.glm_moe_dsa.ops.tilelang_sparse_mla_fwd import sparse_mla_fwd_interface
+    else:
+        from megatron.core.transformer.experimental_attention_variant.ops.tilelang_sparse_mla_fwd import (
+            sparse_mla_fwd_interface,
+        )
+
+    # Zero queries give the values 0..topk-1 equal weight, with no padding.
+    q = torch.zeros(256, 16, 576, dtype=torch.bfloat16, device="cuda")
+    kv = torch.arange(256, dtype=torch.bfloat16, device="cuda")[:, None, None].expand(-1, 1, 576).contiguous()
+    indices = torch.arange(topk, dtype=torch.int32, device="cuda").expand(256, 1, -1).contiguous()
+    expected_mean = (topk - 1) / 2
+
+    # The shared-memory race is intermittent on Hopper.
+    for _ in range(8):
+        out, _ = sparse_mla_fwd_interface(q, kv, indices, sm_scale=0.04, num_stages=num_stages)
+        torch.testing.assert_close(out, torch.full_like(out, expected_mean), rtol=0, atol=0)

@@ -1407,7 +1407,13 @@ def test_create_nixl_agent_uses_scoped_ucx_engine_config(monkeypatch: pytest.Mon
 
     available_plugins[:] = ["UCX", "LIBFABRIC"]
     monkeypatch.setattr(staging, "_has_active_efa", lambda: True)
-    assert create_nixl_agent("efa").backends == [("LIBFABRIC", {})]
+    assert create_nixl_agent("efa").backends == [
+        ("LIBFABRIC", {}),
+        ("UCX", {"engine_config": _UCX_ENGINE_CONFIG}),
+    ]
+    available_plugins[:] = ["LIBFABRIC"]
+    assert create_nixl_agent("efa-only").backends == [("LIBFABRIC", {})]
+    available_plugins[:] = ["UCX", "LIBFABRIC"]
     for key in ("UCX_NET_DEVICES", "NCCL_IB_HCA"):
         monkeypatch.setenv(key, "mlx5_0:1")
         assert create_nixl_agent("explicit").backends[0][0] == "UCX"
@@ -2966,3 +2972,84 @@ def test_stacked_expert_export_and_fallback_keep_all_ep_shards(monkeypatch):
     monkeypatch.setattr(source, "_gloo_gather_named_tensors", gather_named)
     chunks = list(src.iter_fallback_hf_chunks({"v": shards[0]}, gloo_group=None, chunk_bytes=1024))
     assert torch.equal(chunks[0][0][1], full)
+
+
+def test_async_bridge_experts_merge_only_stacked_ep_shards(monkeypatch):
+    from types import SimpleNamespace
+
+    from relax.distributed.checkpoint_service.backends.shard_p2p import unified_source as src
+
+    monkeypatch.setattr(src, "_normalize_global_name", lambda name: name)
+    converter = SimpleNamespace(
+        _lookup_task=lambda name: (
+            name,
+            SimpleNamespace(mapping=SimpleNamespace(stacked_experts_by_ep=name == "stack")),
+        )
+    )
+    buckets = [[("stack", torch.full((64, 2, 3), rank)), (f"expert{rank}", torch.tensor(rank))] for rank in range(8)]
+    merged = list(src.iter_bridge_experts(buckets, converter, frozenset()))
+    assert [key for key, _ in merged] == ["stack"] + [f"expert{i}" for i in range(8)]
+    assert torch.equal(merged[0][1][:, 0, 0], torch.arange(8).repeat_interleave(64))
+    assert len(list(src.iter_bridge_experts(buckets, converter, frozenset({"stack"})))) == 8
+    buckets[1][0] = ("wrong", buckets[1][0][1])
+    with pytest.raises(ValueError, match="Inconsistent stacked EP"):
+        list(src.iter_bridge_experts(buckets, converter, frozenset()))
+
+
+def test_shard_control_retire_does_not_block_explicit_reconnect(monkeypatch):
+    from unittest.mock import Mock
+
+    from sglang.srt.managers.scheduler_components.weight_updater import SchedulerWeightUpdaterManager
+
+    from relax.distributed.checkpoint_service.backends.shard_p2p.common import SHARD_P2P_LOADER
+    from relax.distributed.checkpoint_service.backends.shard_p2p.protocol import encode_command
+
+    monkeypatch.setattr("sglang.srt.managers.scheduler_components.weight_updater.get_parallel", Mock())
+    manager = SchedulerWeightUpdaterManager(
+        tp_worker=Mock(),
+        draft_worker=None,
+        memory_saver_adapter=None,
+        flush_cache=Mock(),
+        is_fully_idle=Mock(),
+        scheduler=Mock(),
+    )
+    manager.tp_worker.deserialize_own_rank.side_effect = lambda value: value
+    model = torch.nn.Module()
+    model.begin_weight_update = Mock()
+    runner = SimpleNamespace(model=model, weight_updater=Mock())
+    runner.weight_updater.get_model.return_value = model
+    runner.weight_updater.update_weights_from_tensor.return_value = (True, "ok")
+    manager.tp_worker.weight_update_runners.return_value = [("target", runner)]
+    monkeypatch.setattr(torch.distributed, "barrier", lambda **_: None)
+
+    def control(op):
+        req = SimpleNamespace(
+            selector="target",
+            load_format=SHARD_P2P_LOADER,
+            weight_version=None,
+            serialized_named_tensors=encode_command(op),
+            flush_cache=False,
+        )
+        assert manager.update_weights_from_tensor(req).success
+
+    control("execute_sync")
+    runner.weight_updater.begin_weight_update.assert_called_once()
+    manager.finalize_pending_bf16_weights()
+    runner.weight_updater.end_weight_update.assert_called_once()
+    control("retire")
+    assert not manager._legacy_weight_update_runners
+    assert manager.begin_weight_update(SimpleNamespace(selector="target")).success
+
+
+def test_hy4_prefill_refresh_retains_graph_address(monkeypatch):
+    from sglang.kernels.ops.layernorm import hy4_ihc
+
+    monkeypatch.setattr(hy4_ihc, "_fn3_cache", {})
+    weight = torch.randn(8, 64)
+    hy4_ihc.refresh_hc_fn(weight)
+    assert not hy4_ihc._fn3_cache
+    split = hy4_ihc._split_hc_fn(weight)
+    weight.copy_(torch.randn_like(weight))
+    hy4_ihc.refresh_hc_fn(weight)
+    assert split is hy4_ihc._split_hc_fn(weight)
+    torch.testing.assert_close(split.float().sum(0)[:, :8].t(), weight)

@@ -4,6 +4,7 @@
 
 from typing import Any
 
+from relax.engine.rollout.eval_overlap import overlaps_eval
 from relax.utils.log_style import format_badge
 
 
@@ -28,3 +29,14 @@ def format_agentic_event(component: str, event: str, **fields: Any) -> str:
 
 def format_agentic_status(message: str) -> str:
     return f"{format_badge('AGENTIC')} {_ANSI_EVENT}{message}{_ANSI_RESET}"
+
+
+def has_agentic_eval(args: Any) -> bool:
+    """Keep the reward loop alive through the final Agentic evaluation."""
+    return bool(getattr(args, "use_agentic_rollout", False) and getattr(args, "eval_interval", None) is not None)
+
+
+def overlaps_agentic_eval(args: Any) -> bool:
+    """Share one policy version between Agentic evaluation and rollout
+    generation."""
+    return bool(getattr(args, "use_agentic_rollout", False) and overlaps_eval(args))

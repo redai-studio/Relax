@@ -8,14 +8,47 @@ index 10c2d89..89cec9e 100755
 +  "transformers==5.23.0",
    "uvicorn>=0.51",
 diff --git a/python/sglang/kernels/ops/attention/fla/chunk.py b/python/sglang/kernels/ops/attention/fla/chunk.py
-index eebaf7c..093bb3e 100644
+index eebaf7c..228cdea 100644
 --- a/python/sglang/kernels/ops/attention/fla/chunk.py
 +++ b/python/sglang/kernels/ops/attention/fla/chunk.py
 @@ -4,2 +4,3 @@
 
 +import os
  from typing import Optional
-@@ -248,2 +249,46 @@ def chunk_gated_delta_rule(
+@@ -51,2 +52,4 @@ def chunk_gated_delta_rule_fwd(
+     output_indices: Optional[torch.Tensor] = None,
++    track_state: Optional[torch.Tensor] = None,
++    track_chunk_idx: Optional[torch.Tensor] = None,
+ ):
+@@ -77,2 +80,4 @@ def chunk_gated_delta_rule_fwd(
+         chunk_offsets=chunk_offsets,
++        track_state=track_state,
++        track_chunk_idx=track_chunk_idx,
+     )
+@@ -127,2 +132,4 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
+         output_indices: Optional[torch.Tensor] = None,
++        track_state: Optional[torch.Tensor] = None,
++        track_chunk_idx: Optional[torch.Tensor] = None,
+     ):
+@@ -156,2 +163,4 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
+             output_indices=output_indices,
++            track_state=track_state,
++            track_chunk_idx=track_chunk_idx,
+         )
+@@ -178,2 +187,4 @@ def chunk_gated_delta_rule(
+     output_indices: Optional[torch.Tensor] = None,
++    track_state: Optional[torch.Tensor] = None,
++    track_chunk_idx: Optional[torch.Tensor] = None,
+ ):
+@@ -212,2 +223,7 @@ def chunk_gated_delta_rule(
+             positions. Mapped output is only supported for flattened variable lengths.
++        track_state (Optional[torch.Tensor]):
++            fp32 buffer of shape `[N, H, V, K]` that receives, for each sequence, the state at the
++            chunk boundary given by `track_chunk_idx` (a prefix-cache checkpoint). Default: `None`.
++        track_chunk_idx (Optional[torch.Tensor]):
++            Per-sequence chunk index of that boundary; passed together with `track_state`.
+
+@@ -248,2 +264,46 @@ def chunk_gated_delta_rule(
      """
 +    fullcore = os.environ.get("RELAX_GDN_PREFILL_FULLCORE", "0")
 +    beta_bf16 = os.environ.get("RELAX_GDN_PREFILL_BETA_BF16", "0")
@@ -41,7 +74,7 @@ index eebaf7c..093bb3e 100644
 +        and cu_seqlens is not None
 +        and all(
 +            value is None
-+            for value in (chunk_indices, chunk_offsets, out, output_indices)
++            for value in (chunk_indices, chunk_offsets, out, output_indices, track_state, track_chunk_idx)
 +        )
 +    ):
 +        from .relax_fullcore.chunk import chunk_gated_delta_rule as fullcore_prefill
@@ -62,6 +95,11 @@ index eebaf7c..093bb3e 100644
 +        )
 +
      assert q.dtype == k.dtype == v.dtype
+@@ -328,2 +388,4 @@ def chunk_gated_delta_rule(
+         output_indices,
++        track_state,
++        track_chunk_idx,
+     )
 diff --git a/python/sglang/kernels/ops/attention/fla/chunk_fwd.py b/python/sglang/kernels/ops/attention/fla/chunk_fwd.py
 index 3ea3acb..1c08c35 100644
 --- a/python/sglang/kernels/ops/attention/fla/chunk_fwd.py
@@ -4767,20 +4805,14 @@ index b0ba46a..154ebae 100644
 +        ),
      ] = None
 diff --git a/python/sglang/srt/configs/model_config.py b/python/sglang/srt/configs/model_config.py
-index 8327540a..922694e5 100644
+index 8327540..922694e 100644
 --- a/python/sglang/srt/configs/model_config.py
 +++ b/python/sglang/srt/configs/model_config.py
-@@ -216,6 +216,7 @@ def is_deepseek_dsa(config) -> bool:
-             "Dots3NoteForCausalLMNextN",
-             "HYV4ForCausalLM",
+@@ -218,2 +218,3 @@ def is_deepseek_dsa(config) -> bool:
              "HYV4ForCausalLMNextN",
 +            "HYV4FlashForConditionalGeneration",
              "Ernie5_5_MoeForCausalLM",
-             "Ernie5_5_MoeForCausalLMNextN",
-         )
-@@ -668,7 +669,10 @@ def get_num_indexer_layers(config) -> int:
-         return config.num_hidden_layers
-     if is_deepseek_v4(config):
+@@ -670,3 +671,6 @@ def get_num_indexer_layers(config) -> int:
          compress_ratios = getattr(config, "compress_ratios", None) or []
 -        return sum(1 for r in compress_ratios if r == 4)
 +        # Reduced checkpoints can retain trailing ratios from the full model.
@@ -4788,24 +4820,14 @@ index 8327540a..922694e5 100644
 +            1 for r in compress_ratios[: config.num_hidden_layers] if r == 4
 +        )
      return getattr(config, "num_indexer_layers", 0)
-
-
-@@ -1549,6 +1553,7 @@ class ModelConfig:
-             or "LongcatFlashForCausalLMNextN" in self.hf_config.architectures
-             or "HYV4ForCausalLM" in self.hf_config.architectures
+@@ -1551,2 +1555,3 @@ class ModelConfig:
              or "HYV4ForCausalLMNextN" in self.hf_config.architectures
 +            or "HYV4FlashForConditionalGeneration" in self.hf_config.architectures
              or "DotsVLMForCausalLM" in self.hf_config.architectures
-             or "Dots3NoteForCausalLM" in self.hf_config.architectures
-             or "Dots3NoteForCausalLMNextN" in self.hf_config.architectures
-@@ -2602,6 +2607,7 @@ multimodal_model_archs = [
-     "GlmOcrForConditionalGeneration",
-     "GlmAsrForConditionalGeneration",
+@@ -2604,2 +2609,3 @@ multimodal_model_archs = [
      "GlmImageForConditionalGeneration",
 +    "HYV4FlashForConditionalGeneration",
      "Grok1VForCausalLM",
-     "Grok1AForCausalLM",
-     "LlavaLlamaForCausalLM",
 diff --git a/python/sglang/srt/configs/qwen4_exp.py b/python/sglang/srt/configs/qwen4_exp.py
 index fc956fc..5486275 100644
 --- a/python/sglang/srt/configs/qwen4_exp.py
@@ -5836,7 +5858,7 @@ index db0c452..916668d 100644
 +                output.copy_(reduce_output)
              return output
 diff --git a/python/sglang/srt/entrypoints/engine.py b/python/sglang/srt/entrypoints/engine.py
-index 3d2360e..4dab53d 100644
+index 3d2360e..59598fe 100644
 --- a/python/sglang/srt/entrypoints/engine.py
 +++ b/python/sglang/srt/entrypoints/engine.py
 @@ -91,2 +91,3 @@ from sglang.srt.managers.io_struct import (
@@ -5847,8 +5869,17 @@ index 3d2360e..4dab53d 100644
      UnloadLoRAAdapterReqInput,
 +    UpdateLoRAFromDistributedReqInput,
      UpdateWeightFromDiskReqInput,
-@@ -1816,2 +1818,16 @@ class Engine(EngineScoreMixin, EngineBase):
-
+@@ -1206,2 +1208,3 @@ class Engine(EngineScoreMixin, EngineBase):
+         placement_group=None,
++        enable_rpc: bool = True,
+     ) -> Tuple[
+@@ -1254,3 +1257,3 @@ class Engine(EngineScoreMixin, EngineBase):
+             if port_args is None:
+-                port_args = PortArgs.init_new(server_args)
++                port_args = PortArgs.init_new(server_args, enable_rpc=enable_rpc)
+             logger.info(f"server_args={_server_args_for_logging(server_args)}")
+@@ -1816,2 +1819,16 @@ class Engine(EngineScoreMixin, EngineBase):
+ 
 +    def post_process_weights(
 +        self,
 +        restore_weights_before_load: bool = False,
@@ -5864,8 +5895,8 @@ index 3d2360e..4dab53d 100644
 +        )
 +
      def get_weights_by_name(self, name: str, truncate_size: int = 100):
-@@ -1861,2 +1877,32 @@ class Engine(EngineScoreMixin, EngineBase):
-
+@@ -1861,2 +1878,32 @@ class Engine(EngineScoreMixin, EngineBase):
+ 
 +    def update_lora_from_distributed(
 +        self,
 +        lora_name: str,
@@ -5898,7 +5929,7 @@ index 3d2360e..4dab53d 100644
 +
      def load_lora_adapter(self, lora_name: str, lora_path: str, pinned: bool = False):
 diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
-index a60657f..ddc46f3 100644
+index a60657f..954c6ec 100644
 --- a/python/sglang/srt/entrypoints/http_server.py
 +++ b/python/sglang/srt/entrypoints/http_server.py
 @@ -162,2 +162,3 @@ from sglang.srt.managers.io_struct import (
@@ -5931,9 +5962,9 @@ index a60657f..ddc46f3 100644
 +            server_info_timeout,
 +        )
 +        internal_states = []
-
+ 
 @@ -931,2 +942,24 @@ async def server_info(request: Request):
-
+ 
 +@app.get("/get_load")
 +async def get_load():
 +    """Keep the legacy load contract for Relax's pinned DP-aware router.
@@ -5958,7 +5989,7 @@ index a60657f..ddc46f3 100644
 +
  # example usage:
 @@ -1543,2 +1576,17 @@ async def update_weights_from_ipc(
-
+ 
 +@app.post("/post_process_weights")
 +async def post_process_weights(
 +    req: Annotated[PostProcessWeightsReqInput, Body()], request: Request
@@ -5976,7 +6007,7 @@ index a60657f..ddc46f3 100644
 +
  @app.post("/update_weight_version")
 @@ -1661,2 +1709,23 @@ async def pd_role_switch(
-
+ 
 +@app.get("/relax/lora/inventory")
 +async def relax_lora_inventory():
 +    return _global_state.tokenizer_manager.relax_lora.inventory()
@@ -6000,7 +6031,7 @@ index a60657f..ddc46f3 100644
 +
  @app.api_route("/load_lora_adapter", methods=["POST"])
 @@ -1683,2 +1752,14 @@ async def load_lora_adapter_from_tensors(
-
+ 
 +@app.api_route("/update_lora_from_distributed", methods=["POST"])
 +async def update_lora_from_distributed(
 +    obj: Annotated[UpdateLoRAFromDistributedReqInput, Body()], request: Request
@@ -6014,12 +6045,24 @@ index a60657f..ddc46f3 100644
 +
 +
  @app.api_route("/unload_lora_adapter", methods=["POST"])
+@@ -1852,3 +1933,6 @@ async def continue_generation(
+     """Continue generation."""
+-    await _global_state.tokenizer_manager.continue_generation(obj)
++    try:
++        await _global_state.tokenizer_manager.continue_generation(obj)
++    except Exception as e:
++        return _create_error_response(e)
+     return ORJSONResponse(
 @@ -2617,3 +2698,4 @@ def _wait_and_warmup(
          post_warmup_callback()
 -    _freeze_gc_after_server_warmup(server_args)
 +    if not get_serving().skip_server_warmup:
 +        _freeze_gc_after_server_warmup(server_args)
-
+ 
+@@ -3268,2 +3350,3 @@ def launch_server(
+             run_detokenizer_process_func=run_detokenizer_process_func,
++            enable_rpc=False,
+         )
 diff --git a/python/sglang/srt/entrypoints/openai/serving_chat.py b/python/sglang/srt/entrypoints/openai/serving_chat.py
 index 13e7efb..4261f16 100644
 --- a/python/sglang/srt/entrypoints/openai/serving_chat.py
@@ -6282,12 +6325,10 @@ index b3706b1..9bfa961 100644
 +        weights = weights.repeat_interleave(q_scale.shape[1] // weights.shape[1], dim=1)
 +    return weights
 diff --git a/python/sglang/srt/layers/attention/dsa_backend.py b/python/sglang/srt/layers/attention/dsa_backend.py
-index 152a1047..63fff1ab 100644
+index 152a104..63fff1a 100644
 --- a/python/sglang/srt/layers/attention/dsa_backend.py
 +++ b/python/sglang/srt/layers/attention/dsa_backend.py
-@@ -2998,9 +2998,9 @@ class DeepseekSparseAttnBackend(
-                 else:
-                     kv_cache = _cat([k, k_rope], dim=-1)
+@@ -3000,5 +3000,5 @@ class DeepseekSparseAttnBackend(
 
 -            if q_rope is not None:
 -                q_all = concat_mla_absorb_q_general(q_nope, q_rope)
@@ -6295,19 +6336,11 @@ index 152a1047..63fff1ab 100644
 +                if q_rope is not None:
 +                    q_all = concat_mla_absorb_q_general(q_nope, q_rope)
                  return self._forward_triton_sparse_mla(
-                     q_all=q_all,
-                     kv_cache=kv_cache,
-@@ -3018,6 +3018,7 @@ class DeepseekSparseAttnBackend(
-                 topk_length=metadata.dsa_cache_seqlens_int32,
-                 attn_sink=attn_sink,
+@@ -3020,2 +3020,3 @@ class DeepseekSparseAttnBackend(
                  allow_small_heads=True,
 +                q_parts=(q_nope, q_rope) if q_rope is not None else None,
              )
-         elif dsa_impl == "flashinfer_sparse_mla":
-             if q_rope is not None:
-@@ -3215,8 +3216,17 @@ class DeepseekSparseAttnBackend(
-             )
-
+@@ -3217,4 +3218,13 @@ class DeepseekSparseAttnBackend(
          if dsa_impl == "flashmla_sparse":
 -            if q_rope is not None:
 -                q_all = concat_mla_absorb_q_general(q_nope, q_rope)
@@ -6323,26 +6356,18 @@ index 152a1047..63fff1ab 100644
 +                    attn_sink=attn_sink,
 +                )
              return self._forward_flashmla_sparse(
-                 q_all=q_all,
-                 kv_cache=kv_cache,
-@@ -3225,6 +3235,7 @@ class DeepseekSparseAttnBackend(
-                 v_head_dim=layer.v_head_dim,
-                 topk_length=metadata.dsa_cache_seqlens_int32,
+@@ -3227,2 +3237,3 @@ class DeepseekSparseAttnBackend(
                  attn_sink=attn_sink,
 +                q_parts=(q_nope, q_rope) if q_rope is not None else None,
              )
-         elif dsa_impl == "flashinfer_sparse_mla":
-             if q_all is None:
-@@ -3409,23 +3420,34 @@ class DeepseekSparseAttnBackend(
-         topk_length: Optional[torch.Tensor] = None,
-         attn_sink: Optional[torch.Tensor] = None,
+@@ -3411,3 +3422,6 @@ class DeepseekSparseAttnBackend(
          allow_small_heads: bool = False,
 +        q_parts: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
      ) -> torch.Tensor:
 +        """`q_parts` (q_nope, q_rope) replaces `q_all`: the concatenation is then
 +        written straight into the head-padded query when padding is needed."""
          # FlashMLA sparse kernels are instantiated at 64 heads (Hopper and
-         # Blackwell) and 128 heads (Blackwell); with TP the local head count may
+@@ -3415,3 +3429,9 @@ class DeepseekSparseAttnBackend(
          # be smaller (e.g., 64 // 4 = 16) and is padded up.
 -        num_tokens, num_heads, head_dim = q_all.shape
 +        if q_parts is not None:
@@ -6353,26 +6378,17 @@ index 152a1047..63fff1ab 100644
 +            num_tokens, num_heads, head_dim = q_all.shape
 +            q_dtype = q_all.dtype
          use_small_heads = (
-             allow_small_heads
-             and self.sparse_prefill_small_heads
-             and 0 < num_heads <= 32
-             and head_dim in (512, 576)
+@@ -3422,3 +3442,3 @@ class DeepseekSparseAttnBackend(
              and kv_cache.dtype == torch.bfloat16
 -            and q_all.dtype == torch.bfloat16
 +            and q_dtype == torch.bfloat16
              and v_head_dim == 512
-             and page_table_1.shape[-1] >= 128
-             and page_table_1.shape[-1] % 64 == 0
-         )
+@@ -3428,2 +3448,4 @@ class DeepseekSparseAttnBackend(
 
 +        # The compact kernel computes 8 or 32 heads out of a Q64 tile.
 +        active_heads = 8 if num_heads <= 8 else 32
          # Compact calls use Q64; native calls retain their existing padding.
-         required_padding = (
-             64 if use_small_heads else (128 if self.device_sm_major >= 10 else 64)
-@@ -3439,11 +3461,31 @@ class DeepseekSparseAttnBackend(
-                 f"TP size may be too large for this model."
-             )
+@@ -3441,7 +3463,27 @@ class DeepseekSparseAttnBackend(
 
 -            # Pad q to required size
 -            q_padded = q_all.new_zeros((num_tokens, required_padding, head_dim))
@@ -6403,11 +6419,7 @@ index 152a1047..63fff1ab 100644
 +            if q_parts is not None:
 +                q_all = concat_mla_absorb_q_general(*q_parts)
              q_input = q_all
-
-         sink_input = attn_sink
-@@ -3469,6 +3511,14 @@ class DeepseekSparseAttnBackend(
-             # helpers keep them aligned); fall back to full-width compute if
-             # they ever diverge.
+@@ -3471,2 +3513,10 @@ class DeepseekSparseAttnBackend(
              topk_length = None
 +        if (
 +            topk_length is not None
@@ -6418,20 +6430,12 @@ index 152a1047..63fff1ab 100644
 +            # width of valid indices; don't scan past it.
 +            topk_length = topk_length.clamp(max=page_table_1.shape[-1])
 
-         if use_small_heads:
-             o, _, _ = self._call_flash_mla_sparse_fwd_small_heads(
-@@ -3476,7 +3526,7 @@ class DeepseekSparseAttnBackend(
-                 kv_cache,
-                 indices_input,
+@@ -3478,3 +3528,3 @@ class DeepseekSparseAttnBackend(
                  sm_scale,
 -                8 if num_heads <= 8 else 32,
 +                active_heads,
                  sink_input,
-                 topk_length,
-             )
-@@ -4161,6 +4211,11 @@ class DeepseekSparseAttnBackend(
-                 out[real:].zero_()
-             return out
+@@ -4163,2 +4213,7 @@ class DeepseekSparseAttnBackend(
 
 +        # FA3 reads physical V padding on SM90. Zero padded rows to avoid 0 * NaN.
 +        if _is_cuda and self.device_sm_major == 9 and v.dtype == torch.bfloat16:
@@ -6439,11 +6443,7 @@ index 152a1047..63fff1ab 100644
 +            v.masked_fill_(invalid_v[:, None, None], 0)
 +
          # Use FA3 for SM90 (Hopper/H200)
-         return flash_attn_varlen_func(
-             q=q,
-@@ -4207,6 +4262,57 @@ class DeepseekSparseAttnBackend(
-             d_v=v_head_dim,
-         ).squeeze(0)
+@@ -4209,2 +4264,53 @@ class DeepseekSparseAttnBackend(
 
 +    # Decode rows x selection width up to which the Triton split-K kernel beats
 +    # FlashMLA's head-padded sparse kernel for sink models with few local heads
@@ -6497,21 +6497,137 @@ index 152a1047..63fff1ab 100644
 +        ).squeeze(0)
 +
      def _forward_triton_decode(
-         self,
-         q_nope: torch.Tensor,
+diff --git a/python/sglang/srt/layers/attention/dsv4/compressor.py b/python/sglang/srt/layers/attention/dsv4/compressor.py
+index 5a36598..233b88f 100644
+--- a/python/sglang/srt/layers/attention/dsv4/compressor.py
++++ b/python/sglang/srt/layers/attention/dsv4/compressor.py
+@@ -135,4 +135,9 @@ class Compressor(BaseFusedOp):
+         assert loaded_weight.shape == param.shape
++        # Transform checkpoint coordinates before the resident write so partial
++        # or repeated weight reloads preserve untouched words in the installed layout.
++        if self.overlap and not _is_npu:
++            halves = torch.chunk(loaded_weight, 2, dim=-1)
++            loaded_weight = torch.cat(halves, dim=0).view(self.ratio, -1)
+         param.data.copy_(loaded_weight)
+-        self._apply_ape_hotfix()
++        self.ape_converted = True
+
 diff --git a/python/sglang/srt/layers/attention/linear/gdn_backend.py b/python/sglang/srt/layers/attention/linear/gdn_backend.py
-index 24fd722..7214e69 100644
+index 24fd722..a4e131d 100644
 --- a/python/sglang/srt/layers/attention/linear/gdn_backend.py
 +++ b/python/sglang/srt/layers/attention/linear/gdn_backend.py
 @@ -1 +1,2 @@
 +import os
  import time
-@@ -300,2 +301,5 @@ def flashinfer_gdn_prefill_default(model_runner: ModelRunner) -> Optional[str]:
+@@ -21,2 +22,3 @@ from sglang.kernels.ops.mamba.gdn_prefill_track import (
+ )
++from sglang.kernels.ops.mamba.kda_prefill_track import kda_track_ssm_state
+ from sglang.srt.configs.hybrid_arch import hybrid_gdn_config
+@@ -300,2 +302,5 @@ def flashinfer_gdn_prefill_default(model_runner: ModelRunner) -> Optional[str]:
          or get_exec().mamba.linear_attn_backend != "triton"
 +        # Do not auto-select a backend that skips the requested Triton prefill.
 +        or os.environ.get("RELAX_GDN_PREFILL_FULLCORE") == "1"
 +        or os.environ.get("RELAX_GDN_PREFILL_BETA_BF16") == "1"
          or get_exec().deterministic.enable_deterministic_inference
+@@ -1350,2 +1355,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
+
++    def _use_fp32_snapshots(self, ssm_states: torch.Tensor) -> bool:
++        return (
++            ssm_states.dtype == torch.float32
++            and self.kernel_dispatcher.extend_kernel.supports_track_state_snapshot
++        )
++
+     def _forward_extend_in_graph(
+@@ -1391,2 +1402,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
+         g, beta = self._prefill_gates(layer, a, b)
++        # As in eager forward_extend: a snapshot-capable kernel writes each tracked
++        # row's FP32 chunk-boundary state, not the per-chunk states h.
++        h_track = None
++        if meta.track and self._use_fp32_snapshots(ssm_states):
++            h_track = torch.empty(
++                (meta.max_seqs, *ssm_states.shape[1:]),
++                dtype=torch.float32,
++                device=ssm_states.device,
++            )
+         core_attn_out, _, h = self.kernel_dispatcher.extend(
+@@ -1402,4 +1422,14 @@ class GDNAttnBackend(MambaAttnBackendBase):
+             chunk_offsets=meta.chunk_offsets,
++            track_state=h_track,
++            track_chunk_idx=meta.track_chunk_idx if h_track is not None else None,
+         )
+-        if meta.track:
++        if h_track is not None:
++            kda_track_ssm_state(
++                ssm_pool=ssm_states,
++                h_track=h_track,
++                track_mode=meta.track_mode,
++                track_dst=meta.track_dst,
++                cache_indices=meta.cache_indices,
++            )
++        elif meta.track:
+             gdn_track_ssm_state(
+@@ -1634,3 +1664,5 @@ class GDNAttnBackend(MambaAttnBackendBase):
+                 and forward_metadata.track_ssm_h_src.numel() > 0
+-                and self.kernel_dispatcher.extend_kernel.supports_track_state_snapshot
++                and self._use_fp32_snapshots(ssm_states)
++                # Fullcore eager prefill returns h and cannot write a snapshot buffer.
++                and os.environ.get("RELAX_GDN_PREFILL_FULLCORE") != "1"
+             ):
+diff --git a/python/sglang/srt/layers/attention/linear/gdn_prefill_graph.py b/python/sglang/srt/layers/attention/linear/gdn_prefill_graph.py
+index 17bd633..5be2efd 100644
+--- a/python/sglang/srt/layers/attention/linear/gdn_prefill_graph.py
++++ b/python/sglang/srt/layers/attention/linear/gdn_prefill_graph.py
+@@ -80,2 +80,3 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
+     track_h_row: torch.Tensor  # [max_seqs] row of the per-chunk states h
++    track_chunk_idx: torch.Tensor  # [max_seqs] the row's own chunk, -1 if none
+     track_conv_start: torch.Tensor  # [max_seqs]
+@@ -109,2 +110,3 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
+             max_seqs,  # track_h_row
++            max_seqs,  # track_chunk_idx
+             max_seqs,  # track_conv_start
+@@ -127,4 +129,5 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
+             track_h_row=views[5],
+-            track_conv_start=views[6],
+-            num_logical_tokens=views[7],
++            track_chunk_idx=views[6],
++            track_conv_start=views[7],
++            num_logical_tokens=views[8],
+             host=np.zeros(sum(sizes), dtype=np.int32),
+@@ -206,2 +209,3 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
+         track_h_row = np.zeros(self.max_seqs, dtype=np.int64)
++        track_chunk_idx = np.full(self.max_seqs, -1, dtype=np.int64)
+         track_conv_start = np.zeros(self.max_seqs, dtype=np.int64)
+@@ -211,2 +215,3 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
+                 track_h_row[row] = offsets[row] + chunk
++                track_chunk_idx[row] = chunk
+                 track_mode[row] = TRACK_CHUNK_STATE
+@@ -218,2 +223,3 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
+         o = self._write(o=o, values=track_h_row)
++        o = self._write(o=o, values=track_chunk_idx)
+         o = self._write(o=o, values=track_conv_start)
+diff --git a/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py b/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py
+index 90709c9..c521989 100644
+--- a/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py
++++ b/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py
+@@ -46,2 +46,5 @@ class TritonGDNKernel(LinearAttnKernelBase):
+     supports_strided_target_verify_qkv: bool = True
++    # The shared chunk kernel writes the fp32 track snapshot; without it, prefix-cache
++    # checkpoints fall back to the per-chunk states, rounded to the activation dtype.
++    supports_track_state_snapshot: bool = not is_cpu() and not is_npu() and not is_xpu()
+     # The chunk kernel steps slots by the pool's stride(0) in int64.
+@@ -201,2 +204,8 @@ class TritonGDNKernel(LinearAttnKernelBase):
+             output_args = {"out": out, "output_indices": output_indices}
++        track_args = {}
++        if self.supports_track_state_snapshot:
++            track_args = {
++                "track_state": kwargs.get("track_state"),
++                "track_chunk_idx": kwargs.get("track_chunk_idx"),
++            }
+         # Static tables of a CUDA-graph captured prefill (gdn_prefill_graph.py).
+@@ -237,2 +246,3 @@ class TritonGDNKernel(LinearAttnKernelBase):
+             **inplace_update_args,
++            **track_args,
+             **graph_table_args,
 diff --git a/python/sglang/srt/layers/attention/qsa/graph_metadata.py b/python/sglang/srt/layers/attention/qsa/graph_metadata.py
 index 3ac793f..96c3ce4 100644
 --- a/python/sglang/srt/layers/attention/qsa/graph_metadata.py
@@ -8509,6 +8625,25 @@ index e56ed66..f03af5c 100644
 +                return
 +            self._result_ranks.add(rank)
          self._result_values.append(recv_obj)
+diff --git a/python/sglang/srt/managers/data_parallel_controller.py b/python/sglang/srt/managers/data_parallel_controller.py
+index 3173d11..3e84eb3 100644
+--- a/python/sglang/srt/managers/data_parallel_controller.py
++++ b/python/sglang/srt/managers/data_parallel_controller.py
+@@ -418,3 +418,5 @@ class DataParallelController:
+         for dp_rank in range(get_parallel().num_dp_ranks):
+-            tmp_port_args = PortArgs.init_new(server_args)
++            tmp_port_args = PortArgs.init_new(
++                server_args, enable_rpc=port_args.rpc_ipc_name is not None
++            )
+             tmp_port_args.tokenizer_ipc_name = port_args.tokenizer_ipc_name
+@@ -719,3 +721,6 @@ class DataParallelController:
+                     rank_port_args = PortArgs.init_new(
+-                        server_args, dp_rank, worker_ports
++                        server_args,
++                        dp_rank,
++                        worker_ports,
++                        enable_rpc=port_args.rpc_ipc_name is not None,
+                     )
 diff --git a/python/sglang/srt/managers/io_struct.py b/python/sglang/srt/managers/io_struct.py
 index 5f74aed..bcc53c3 100644
 --- a/python/sglang/srt/managers/io_struct.py
@@ -8559,6 +8694,23 @@ index 5f74aed..bcc53c3 100644
              video_data=self.video_data[i],
 +            video_config=self.video_config,
              audio_data=self.audio_data[i],
+@@ -2155,2 +2174,11 @@ class ContinueGenerationReqInput(BaseReq, kw_only=True):
+     torch_empty_cache: bool = True
++    # Opt-in synchronous TP completion ACK (pp_size == 1, dp_size == 1, attn_dp_size == 1).
++    wait_for_completion: bool = False
++    pause_seq: Optional[int] = None
++
++
++class ContinueGenerationReqOutput(BaseReq, kw_only=True):
++    success: bool
++    message: str = ""
++    pause_seq: Optional[int] = None
+
+@@ -2167,2 +2195,4 @@ class PauseContinueBroadcastReq(BaseReq, kw_only=True):
+     is_pause: bool
++    pause_seq: Optional[int] = None
++    resolve_future: bool = True
+
 @@ -2216,3 +2235,3 @@ class UpdateWeightsFromDistributedReqInput(BaseReq, kw_only=True):
      # which runners the op applies to
 -    selector: Literal["target", "draft", "all"] = "all"
@@ -8665,6 +8817,46 @@ index 5f74aed..bcc53c3 100644
 -) = LoRAUpdateOutput
 +) = UpdateLoRAFromDistributedReqOutput = LoRAUpdateOutput
 
+diff --git a/python/sglang/srt/managers/multi_tokenizer_mixin.py b/python/sglang/srt/managers/multi_tokenizer_mixin.py
+index 2140f3b..772c611 100644
+--- a/python/sglang/srt/managers/multi_tokenizer_mixin.py
++++ b/python/sglang/srt/managers/multi_tokenizer_mixin.py
+@@ -51,2 +51,3 @@ from sglang.srt.managers.io_struct import (
+     ContinueGenerationReqInput,
++    ContinueGenerationReqOutput,
+     FreezeGCReq,
+@@ -493,5 +494,14 @@ class MultiTokenizerRouter:
+             ):
+-                # Broadcast to ALL workers so every worker's is_pause is set
++                if isinstance(recv_obj, ContinueGenerationReqInput) and getattr(
++                    recv_obj, "wait_for_completion", False
++                ):
++                    recv_obj.pause_seq = getattr(self, "_pause_seq", 0)
++                    await async_sock_send(self.send_to_scheduler, recv_obj)
++                    continue
+                 is_pause = isinstance(recv_obj, PauseGenerationReqInput)
+-                broadcast = PauseContinueBroadcastReq(is_pause=is_pause)
++                if is_pause:
++                    self._pause_seq = getattr(self, "_pause_seq", 0) + 1
++                broadcast = PauseContinueBroadcastReq(
++                    is_pause=is_pause, pause_seq=getattr(self, "_pause_seq", 0)
++                )
+                 for ipc_name in self.all_worker_ipcs:
+@@ -516,2 +526,14 @@ class MultiTokenizerRouter:
+     async def _distribute_result_to_workers(self, recv_obj):
++        if isinstance(recv_obj, ContinueGenerationReqOutput):
++            if (
++                recv_obj.success
++                and recv_obj.pause_seq == getattr(self, "_pause_seq", 0)
++            ):
++                broadcast = PauseContinueBroadcastReq(
++                    is_pause=False,
++                    pause_seq=recv_obj.pause_seq,
++                    resolve_future=False,
++                )
++                for ipc_name in self.all_worker_ipcs:
++                    self.socket_mapping.send_output(ipc_name, broadcast)
+         if isinstance(recv_obj, BaseReq):
 diff --git a/python/sglang/srt/managers/schedule_batch.py b/python/sglang/srt/managers/schedule_batch.py
 index 0a285fd..8697fb7 100644
 --- a/python/sglang/srt/managers/schedule_batch.py
@@ -8714,13 +8906,17 @@ index 0a285fd..8697fb7 100644
 +        if len(sorted_indices) <= num_minimum_reqs and not self.check_decode_mem(
              selected_indices=sorted_indices
 diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
-index 7239a84..0b9a89a 100644
+index 7239a84..437637d 100644
 --- a/python/sglang/srt/managers/scheduler.py
 +++ b/python/sglang/srt/managers/scheduler.py
 @@ -92,2 +92,3 @@ from sglang.srt.configs.model_config import (
  )
 +from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
  from sglang.srt.constrained.grammar_manager import GrammarManager
+@@ -162,2 +163,3 @@ from sglang.srt.managers.io_struct import (
+     ContinueGenerationReqInput,
++    ContinueGenerationReqOutput,
+     ControlAckOutput,
 @@ -193,2 +194,3 @@ from sglang.srt.managers.io_struct import (
      PdRoleSwitchReqInput,
 +    PostProcessWeightsReqInput,
@@ -8730,28 +8926,39 @@ index 7239a84..0b9a89a 100644
 +    UpdateLoRAFromDistributedReqInput,
 +    UpdateLoRAFromDistributedReqOutput,
      UpdateWeightFromDiskReqInput,
-@@ -2032,2 +2036,6 @@ class Scheduler(
+@@ -934,4 +938,8 @@ class Scheduler(
+                 sockets=[
+-                    self.ipc_channels.recv_from_tokenizer,
+-                    self.ipc_channels.recv_from_rpc,
++                    s
++                    for s in (
++                        self.ipc_channels.recv_from_tokenizer,
++                        self.ipc_channels.recv_from_rpc,
++                    )
++                    if s is not None
+                 ],
+@@ -2032,2 +2040,6 @@ class Scheduler(
                  ),
 +                (
 +                    PostProcessWeightsReqInput,
 +                    self.weight_updater.post_process_weights,
 +                ),
                  (
-@@ -2066,2 +2074,6 @@ class Scheduler(
+@@ -2066,2 +2078,6 @@ class Scheduler(
                  ),
 +                (
 +                    UpdateLoRAFromDistributedReqInput,
 +                    self.update_lora_from_distributed,
 +                ),
                  (UnloadLoRAAdapterReqInput, self.unload_lora_adapter),
-@@ -2327,3 +2339,5 @@ class Scheduler(
-
+@@ -2327,3 +2343,5 @@ class Scheduler(
+ 
 -    def ingest_requests(self, stop_at_pause: bool = False) -> List:
 +    def ingest_requests(
 +        self, stop_at_pause: bool = False, *, defer_pp_controls: Optional[List] = None
 +    ) -> List:
          """Receive and broadcast input, then dispatch queued requests in order.
-@@ -2361,7 +2375,43 @@ class Scheduler(
+@@ -2361,7 +2379,43 @@ class Scheduler(
              self.metrics_reporter.record_scheduler_active(recv_start_ns)
 -        self.process_input_requests(recv_reqs)
 +        # Relay newly received inputs, but dispatch only what PauseState released.
@@ -8760,7 +8967,7 @@ index 7239a84..0b9a89a 100644
 +        else:
 +            self.process_input_requests(recv_reqs)
          return received_reqs
-
+ 
 +    @staticmethod
 +    def _is_pp_weight_control(req) -> bool:
 +        return isinstance(
@@ -8797,7 +9004,7 @@ index 7239a84..0b9a89a 100644
 -    def process_input_requests(self, recv_reqs: List):
 +    def process_input_requests(self, recv_reqs: List, *, sync_pp_controls: bool = False):
          now = time.monotonic()
-@@ -2401,2 +2451,10 @@ class Scheduler(
+@@ -2401,2 +2455,10 @@ class Scheduler(
                          sock_send(self.ipc_channels.recv_from_rpc, output)
 +                elif sync_pp_controls and (
 +                    self._is_pp_weight_control(recv_req)
@@ -8808,12 +9015,12 @@ index 7239a84..0b9a89a 100644
 +                    self._sync_pp_weight_control(output)
 +                    self.send_control_output(output, recv_req)
                  elif get_parallel().pp_size > 1 and isinstance(
-@@ -6104,2 +6162,4 @@ class Scheduler(
+@@ -6104,2 +6166,4 @@ class Scheduler(
      def _record_scheduler_state_for_paused_engine(self) -> None:
 +        if self.enable_hierarchical_cache:
 +            self.tree_cache.check_hicache_events()
          if self.deferred_responses.has_pending():
-@@ -6301,3 +6361,7 @@ class Scheduler(
+@@ -6301,3 +6365,7 @@ class Scheduler(
      def flush_cache(self, empty_cache: bool = True):
 -        """Flush memory pools (e.g., KV cache, Mamba cache) and optionally empty device allocator cache."""
 +        """Flush memory pools and optionally empty the device allocator cache."""
@@ -8822,21 +9029,106 @@ index 7239a84..0b9a89a 100644
 +            logger.info("Cache flush skipped: KV memory is already released.")
 +            return True
          if self.is_fully_idle(ignore_waiting=self.pause_state.paused):
-@@ -6720,2 +6784,4 @@ class Scheduler(
+@@ -6720,22 +6788,69 @@ class Scheduler(
      def continue_generation(self, recv_req: ContinueGenerationReqInput):
-+        self.weight_updater.finalize_pending_bf16_weights()
-+        self.weight_updater.clear_mm_embedding_cache_after_update()
-         if recv_req.torch_empty_cache:
-@@ -6851,3 +6917,6 @@ class Scheduler(
+-        if recv_req.torch_empty_cache:
+-            before_mb = torch.cuda.memory_reserved() / (1024 * 1024)
+-            torch.cuda.empty_cache()
+-            after_mb = torch.cuda.memory_reserved() / (1024 * 1024)
+-            logger.info(
+-                f"[continue_generation] torch.cuda.empty_cache() called: "
+-                f"reserved {before_mb:.1f} MB -> {after_mb:.1f} MB "
+-                f"(freed {before_mb - after_mb:.1f} MB)"
+-            )
+-        # Enqueue any rebootstrap requests that were staged during a
+-        # retract-mode pause. Deferring until resume keeps the preallocation
+-        # queue empty during the pause window (so an intervening weight update
+-        # can flush the cache) and recomputes the prefix KV under the updated
+-        # weights.
+-        if (
+-            self.disaggregation_mode == DisaggregationMode.DECODE
+-            and self.disagg_decode_prealloc_queue is not None
+-        ):
+-            self.disagg_decode_prealloc_queue.enqueue_held_rebootstrap()
+-        self.pause_state.resume()
++        def _run_continue_body():
++            self.weight_updater.finalize_pending_bf16_weights()
++            self.weight_updater.clear_mm_embedding_cache_after_update()
++            if recv_req.torch_empty_cache:
++                before_mb = torch.cuda.memory_reserved() / (1024 * 1024)
++                torch.cuda.empty_cache()
++                after_mb = torch.cuda.memory_reserved() / (1024 * 1024)
++                logger.info(
++                    f"[continue_generation] torch.cuda.empty_cache() called: "
++                    f"reserved {before_mb:.1f} MB -> {after_mb:.1f} MB "
++                    f"(freed {before_mb - after_mb:.1f} MB)"
++                )
++        def _resume_generation():
++            # Enqueue any rebootstrap requests that were staged during a
++            # retract-mode pause. Deferring until resume keeps the preallocation
++            # queue empty during the pause window (so an intervening weight update
++            # can flush the cache) and recomputes the prefix KV under the updated
++            # weights.
++            if (
++                self.disaggregation_mode == DisaggregationMode.DECODE
++                and self.disagg_decode_prealloc_queue is not None
++            ):
++                self.disagg_decode_prealloc_queue.enqueue_held_rebootstrap()
++            self.pause_state.resume()
++
++        if not getattr(recv_req, "wait_for_completion", False):
++            _run_continue_body()
++            _resume_generation()
++            return None
++
++        pause_seq = getattr(recv_req, "pause_seq", None)
++        if getattr(getattr(self, "pp_group", None), "world_size", 1) > 1:
++            return ContinueGenerationReqOutput(
++                success=False,
++                message="continue_generation(wait_for_completion=True) requires pp_size == 1",
++                pause_seq=pause_seq,
++            )
++
++        err: Optional[str] = None
++        try:
++            _run_continue_body()
++        except Exception as exc:
++            err = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
++
++        coord_group = getattr(self, "tp_cpu_group", None) or getattr(
++            self, "dp_tp_cpu_group", None
++        )
++        if coord_group is not None and torch.distributed.is_initialized():
++            world_size = torch.distributed.get_world_size(group=coord_group)
++            if world_size > 1:
++                errors = [None] * world_size
++                torch.distributed.all_gather_object(errors, err, group=coord_group)
++                failed = [e for e in errors if e is not None]
++            else:
++                failed = [err] if err is not None else []
++        else:
++            failed = [err] if err is not None else []
++
++        if failed:
++            msg = " | ".join(failed)
++            logger.error(f"[continue_generation] failed, keeping paused: {msg}")
++            return ContinueGenerationReqOutput(
++                success=False, message=msg, pause_seq=pause_seq
++            )
++
++        _resume_generation()
++        return ContinueGenerationReqOutput(success=True, pause_seq=pause_seq)
 
+@@ -6851,3 +6921,6 @@ class Scheduler(
+ 
 -        result = self.tp_worker.load_lora_adapter_from_tensors(recv_req)
 +        if recv_req.relax_attempt_id is not None:
 +            result = self._managed_lora_update(self.tp_worker.load_lora_adapter_from_tensors, recv_req)
 +        else:
 +            result = self.tp_worker.load_lora_adapter_from_tensors(recv_req)
          if result.success:
-@@ -6858,2 +6927,10 @@ class Scheduler(
-
+@@ -6858,2 +6931,10 @@ class Scheduler(
+ 
 +    def update_lora_from_distributed(
 +        self, recv_req: UpdateLoRAFromDistributedReqInput
 +    ) -> UpdateLoRAFromDistributedReqOutput:
@@ -8846,7 +9138,7 @@ index 7239a84..0b9a89a 100644
 +        return result
 +
      def unload_lora_adapter(
-@@ -6867,4 +6944,21 @@ class Scheduler(
+@@ -6867,4 +6948,21 @@ class Scheduler(
              self.schedule_stream.wait_stream(self.forward_stream)
 -        result = self.tp_worker.unload_lora_adapter(recv_req)
 -        return result
@@ -8869,7 +9161,7 @@ index 7239a84..0b9a89a 100644
 +        if any(r.fingerprints != results[0].fingerprints for r in results):
 +            return LoRAUpdateOutput(success=False, error_message="TP fingerprint mismatch")
 +        return results[0]
-
+ 
 diff --git a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
 index 6e1330e..c335b48 100644
 --- a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
@@ -8894,6 +9186,19 @@ index a9f6b74..4054536 100644
 +            rid=recv_req.rid, internal_state=msgspec_to_builtins(state)
 +        )
 
+diff --git a/python/sglang/srt/managers/scheduler_components/ipc_channels.py b/python/sglang/srt/managers/scheduler_components/ipc_channels.py
+index fdddc34..a1025ca 100644
+--- a/python/sglang/srt/managers/scheduler_components/ipc_channels.py
++++ b/python/sglang/srt/managers/scheduler_components/ipc_channels.py
+@@ -47,4 +47,6 @@ class SchedulerIpcChannels:
+                 )
+-            recv_from_rpc = get_zmq_socket(
+-                context, zmq.DEALER, port_args.rpc_ipc_name, False
++            recv_from_rpc = (
++                get_zmq_socket(context, zmq.DEALER, port_args.rpc_ipc_name, False)
++                if port_args.rpc_ipc_name is not None
++                else None
+             )
 diff --git a/python/sglang/srt/managers/scheduler_components/profiler_manager.py b/python/sglang/srt/managers/scheduler_components/profiler_manager.py
 index dcad49d..37f7ac1 100644
 --- a/python/sglang/srt/managers/scheduler_components/profiler_manager.py
@@ -8903,8 +9208,31 @@ index dcad49d..37f7ac1 100644
 -            elif batch.forward_mode.is_decode():
 +            elif batch.forward_mode.is_decode() or batch.forward_mode.is_prebuilt():
                  if self.profiler_decode_ct == 0:
+diff --git a/python/sglang/srt/managers/scheduler_components/request_receiver.py b/python/sglang/srt/managers/scheduler_components/request_receiver.py
+index 2530c6e..90a6075 100644
+--- a/python/sglang/srt/managers/scheduler_components/request_receiver.py
++++ b/python/sglang/srt/managers/scheduler_components/request_receiver.py
+@@ -157,10 +157,11 @@ class SchedulerRequestReceiver:
+ 
+-                while True:
+-                    try:
+-                        if self.recv_limit_reached(len(recv_reqs)):
++                if self.recv_from_rpc is not None:
++                    while True:
++                        try:
++                            if self.recv_limit_reached(len(recv_reqs)):
++                                break
++                            recv_rpc = sock_recv(self.recv_from_rpc, zmq.NOBLOCK)
++                        except zmq.ZMQError:
+                             break
+-                        recv_rpc = sock_recv(self.recv_from_rpc, zmq.NOBLOCK)
+-                    except zmq.ZMQError:
+-                        break
+-                    recv_reqs.append(recv_rpc)
++                        recv_reqs.append(recv_rpc)
+             else:
 diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b/python/sglang/srt/managers/scheduler_components/weight_updater.py
-index 5338ede..a74ba1e 100644
+index 5338ede..1290dc8 100644
 --- a/python/sglang/srt/managers/scheduler_components/weight_updater.py
 +++ b/python/sglang/srt/managers/scheduler_components/weight_updater.py
 @@ -43,2 +43,4 @@ from sglang.srt.managers.io_struct import (
@@ -9013,7 +9341,7 @@ index 5338ede..a74ba1e 100644
 +        # Legacy clients stream buckets while paused and run post_process_weights
 +        # themselves. New clients can still use an explicit begin/end session.
          with self._observe_weight_load("tensor"):
-@@ -290,3 +327,13 @@ class SchedulerWeightUpdaterManager:
+@@ -290,3 +327,21 @@ class SchedulerWeightUpdaterManager:
              success, message = True, "Success"
 -            for _, runner in self._select_runners(recv_req.selector):
 +            selector = recv_req.selector
@@ -9023,12 +9351,20 @@ index 5338ede..a74ba1e 100644
 +                else:
 +                    selector = self._session.selector if self._session else "all"
 +            runners = self._select_runners(selector)
-+            success, message = self._begin_legacy_weight_update(runners)
-+            if not success:
-+                return UpdateWeightsFromTensorReqOutput(success=False, message=message)
++            # Endpoint management (especially retire on reconnect) must not
++            # leave a pending legacy bucket ahead of the next explicit begin.
++            writes_weights = True
++            if self._session is None and recv_req.load_format == "relax.backends.sglang.shard_p2p_loader.control":
++                from relax.distributed.checkpoint_service.backends.shard_p2p.protocol import decode_command
++
++                writes_weights = decode_command(named_tensors)["op"] in ("execute_sync", "zero_params")
++            if writes_weights:
++                success, message = self._begin_legacy_weight_update(runners)
++                if not success:
++                    return UpdateWeightsFromTensorReqOutput(success=False, message=message)
 +            for _, runner in runners:
                  success, message = runner.weight_updater.update_weights_from_tensor(
-@@ -298,5 +345,6 @@ class SchedulerWeightUpdaterManager:
+@@ -298,5 +353,6 @@ class SchedulerWeightUpdaterManager:
              if success:
 -                self._session = msgspec.structs.replace(
 -                    self._session, loaded_weights=True
@@ -9038,7 +9374,7 @@ index 5338ede..a74ba1e 100644
 +                        self._session, loaded_weights=True, post_processed=False
 +                    )
                  self.record_weight_version_after_update(recv_req.weight_version)
-@@ -357,2 +405,7 @@ class SchedulerWeightUpdaterManager:
+@@ -357,2 +413,7 @@ class SchedulerWeightUpdaterManager:
          """Open the session: restore in-place-packed weights on the selected runners."""
 +        if self._legacy_weight_update_runners:
 +            return BeginWeightUpdateReqOutput(
@@ -9046,7 +9382,7 @@ index 5338ede..a74ba1e 100644
 +                message="a legacy bucket update is pending; post-process or resume it first",
 +            )
          if self._session is not None:
-@@ -393,5 +446,9 @@ class SchedulerWeightUpdaterManager:
+@@ -393,5 +454,9 @@ class SchedulerWeightUpdaterManager:
          self.scheduler.wait_for_launched_forward()
 -        for _, runner in self._select_runners(self._session.selector):
 -            runner.weight_updater.end_weight_update(run_post_load=run_post_load)
@@ -9058,7 +9394,7 @@ index 5338ede..a74ba1e 100644
 +        self._mm_embedding_cache_dirty = True
 +        self.clear_mm_embedding_cache_after_update()
          torch.distributed.barrier(group=self.tp_cpu_group)
-@@ -399,2 +456,73 @@ class SchedulerWeightUpdaterManager:
+@@ -399,2 +464,73 @@ class SchedulerWeightUpdaterManager:
 
 +    def post_process_weights(self, recv_req: PostProcessWeightsReqInput):
 +        from sglang.srt.model_loader.loader import post_load_weights
@@ -9132,14 +9468,14 @@ index 5338ede..a74ba1e 100644
 +                    module.quant_method.process_weights_after_loading(module)
 +
      def plugin_weight_update(self, recv_req: PluginWeightUpdateReqInput):
-@@ -502,2 +630,6 @@ class SchedulerWeightUpdaterManager:
+@@ -502,2 +638,6 @@ class SchedulerWeightUpdaterManager:
          tags = set(tags) - self.offload_tags
 +        if GPU_MEMORY_TYPE_KV_CACHE in tags:
 +            # Hybrid pools may write GPU metadata while flushing.
 +            flush_cache_success = self.flush_cache()
 +            assert flush_cache_success, "Cache flush failed before releasing KV memory"
 
-@@ -515,5 +647,5 @@ class SchedulerWeightUpdaterManager:
+@@ -515,5 +655,5 @@ class SchedulerWeightUpdaterManager:
                          queue.release_memory_occupation()
 +            # Pool clears must finish before their backing storage is unmapped.
 +            torch.get_device_module().synchronize()
@@ -9312,6 +9648,10 @@ diff --git a/python/sglang/srt/managers/tokenizer_control_mixin.py b/python/sgla
 index c9f1e07..6cb8c9e 100644
 --- a/python/sglang/srt/managers/tokenizer_control_mixin.py
 +++ b/python/sglang/srt/managers/tokenizer_control_mixin.py
+@@ -28,2 +28,3 @@ from sglang.srt.managers.io_struct import (
+     CloseSessionReqInput,
++    ContinueGenerationReqOutput,
+     DestroyWeightsUpdateGroupReqInput,
 @@ -61,2 +61,4 @@ from sglang.srt.managers.io_struct import (
      PdRoleSwitchReqOutput,
 +    PostProcessWeightsReqInput,
@@ -9326,6 +9666,10 @@ index c9f1e07..6cb8c9e 100644
      ("update_weight_version", UpdateWeightVersionReqOutput),
 +    ("post_process_weights", PostProcessWeightsReqOutput),
      ("get_weights_by_name", GetWeightsByNameReqOutput),
+@@ -134,2 +140,3 @@ _COMMUNICATOR_SPECS = [
+     ("flush_cache", FlushCacheReqOutput),
++    ("continue_generation", ContinueGenerationReqOutput),
+     ("add_external_corpus", AddExternalCorpusReqOutput),
 @@ -195,2 +200,3 @@ class TokenizerControlMixin:
              mode = spec[2] if len(spec) > 2 else "queueing"
 +            correlated = name == "get_internal_state"
@@ -10094,7 +10438,11 @@ index 4ac9f30..64aa284 100644
 +            sent = True
 +        if sent and self.enable_metrics:
              # TODO: also use custom_labels from the request
-@@ -2596,10 +2691,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -2589,2 +2684,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+         async with self.is_pause_cond:
++            self._pause_seq = getattr(self, "_pause_seq", 0) + 1
+             self.is_pause = True
+@@ -2596,14 +2692,59 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
      async def _abort_all_until_unlocked(self):
 -        # we are using the model_update_lock to check if there is still on-going requests.
 -        while True:
@@ -10113,6 +10461,87 @@ index 4ac9f30..64aa284 100644
 +                next_abort = now + 1.0
 +            await asyncio.sleep(0.01)
 
+     async def continue_generation(self, obj: ContinueGenerationReqInput):
++        if not getattr(obj, "wait_for_completion", False):
++            if self.tokenizer_ipc_name is not None:
++                await self._pause_continue_through_router(obj)
++                return
++
++            async with self.is_pause_cond:
++                self.is_pause = False
++                await self._async_dispatch_to_scheduler(obj)
++                self.is_pause_cond.notify_all()
++            return
++
++        try:
++            parallel = get_parallel()
++            pp_size = int(parallel.pp_size)
++            dp_size = int(parallel.dp_size)
++            attn_dp_size = int(parallel.attn_dp_size)
++        except (ValueError, RuntimeError, AttributeError):
++            server_args = getattr(self, "server_args", None)
++            pp_size = int(getattr(server_args, "pp_size", 1)) if server_args is not None else 1
++            dp_size = int(getattr(server_args, "dp_size", 1)) if server_args is not None else 1
++            attn_dp_size = int(getattr(server_args, "attn_dp_size", 1)) if server_args is not None else 1
++        if pp_size > 1 or dp_size > 1 or attn_dp_size > 1:
++            raise ValueError(
++                "continue_generation(wait_for_completion=True) requires "
++                "pp_size == 1, dp_size == 1, and attn_dp_size == 1"
++            )
++
++        from sglang.srt.managers.communicator import FanOutCommunicator
++
++        seq = getattr(self, "_pause_seq", 0)
++        lock = getattr(self, "_continue_generation_lock", None)
++        if lock is None:
++            lock = asyncio.Lock()
++            self._continue_generation_lock = lock
++        async with lock:
++            if self.tokenizer_ipc_name is None:
++                async with self.is_pause_cond:
++                    if getattr(self, "_pause_seq", 0) != seq:
++                        return
++            elif getattr(self, "_pause_seq", 0) != seq:
++                return
++            self.auto_create_handle_loop()
++            results = await self.continue_generation_communicator(obj)
++        success, message = FanOutCommunicator.merge_results(results)
++        if not success:
++            raise RuntimeError(message or "Scheduler failed to continue generation.")
+         if self.tokenizer_ipc_name is not None:
+-            await self._pause_continue_through_router(obj)
+             return
+@@ -2611,5 +2752,5 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+         async with self.is_pause_cond:
+-            self.is_pause = False
+-            await self._async_dispatch_to_scheduler(obj)
+-            self.is_pause_cond.notify_all()
++            if getattr(self, "_pause_seq", 0) == seq:
++                self.is_pause = False
++                self.is_pause_cond.notify_all()
+
+@@ -2632,4 +2773,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+             if obj.is_pause:
++                if getattr(obj, "pause_seq", None) is not None:
++                    self._pause_seq = max(
++                        getattr(self, "_pause_seq", 0), obj.pause_seq
++                    )
+                 self.is_pause = True
+-            else:
++            elif (
++                getattr(obj, "pause_seq", None) is None
++                or obj.pause_seq >= getattr(self, "_pause_seq", 0)
++            ):
+                 self.is_pause = False
+@@ -2638,3 +2786,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+         # Resolve the pending future if this worker initiated the pause/continue
+-        if self._pause_continue_future and not self._pause_continue_future.done():
++        if (
++            getattr(obj, "resolve_future", True)
++            and self._pause_continue_future
++            and not self._pause_continue_future.done()
++        ):
+             self._pause_continue_future.set_result(True)
 @@ -2793,3 +2888,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                  if rid in self.rid_to_state:
 -                    self.abort_request(rid)
@@ -11730,8 +12159,8 @@ index 2439a1d..d32d77e 100644
 -                )
 +                target = emb.weight.data[local_start : local_start + n_rows]
 +                source = loaded_weight[src_start : src_start + n_rows]
-+                if target.device.type == "cpu" and source.dtype == target.dtype:
-+                    # Blocking copy keeps the sender's IPC-buffer lifetime safe.
++                if source.dtype == target.dtype:
++                    # Blocking copy directly into CPU or GPU target without an extra full-shard temporary.
 +                    target.copy_(source)
 +                else:
 +                    target.copy_(source.to(device=target.device, dtype=target.dtype))
@@ -12010,7 +12439,7 @@ diff --git a/python/sglang/srt/multimodal/processors/glm4v.py b/python/sglang/sr
 index d4545e2..116db23 100644
 --- a/python/sglang/srt/multimodal/processors/glm4v.py
 +++ b/python/sglang/srt/multimodal/processors/glm4v.py
-@@ -586,2 +586,23 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
+@@ -586,2 +586,52 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
 
 +    def get_mm_data(self, prompt, embeddings, img_grid_thw=None, **kwargs):
 +        if isinstance(embeddings, torch.Tensor):
@@ -12032,6 +12461,35 @@ index d4545e2..116db23 100644
 +        output.mrope_positions = positions.squeeze(1)
 +        output.mrope_position_delta = delta
 +        return output
++
++    async def process_and_combine_mm_data_async(self, base_output, mm_tokens, **kwargs):
++        items, ids, features = await super().process_and_combine_mm_data_async(
++            base_output, mm_tokens, **kwargs
++        )
++        if getattr(self.hf_config, "model_type", None) != "glm5_next":
++            return items, ids, features
++        from sglang.srt.environ import envs
++
++        mask = getattr(features, "attention_mask", None)
++        if (
++            envs.SGLANG_MM_AVOID_RETOKENIZE.get()
++            and not self.preserve_processor_input_ids
++            and isinstance(base_output.input_ids, list)
++            and base_output.images
++            and not base_output.videos
++            and not base_output.audios
++            and mask is not None
++            and mask.ndim == 2
++            and mask.shape[0] == 1
++            and ids.ndim == 1
++            and mask.shape[1] != ids.numel()
++        ):
++            # SGLang expanded the original token IDs but kept the HF
++            # retokenization mask. This serving path handles one unpadded prompt.
++            if not bool((mask == 1).all()):
++                raise ValueError("GLM image prompt has a misaligned padded attention mask")
++            features["attention_mask"] = mask.new_ones((1, ids.numel()))
++        return items, ids, features
 +
      def compute_mrope_positions(self, input_ids, mm_items):
 diff --git a/python/sglang/srt/multimodal/processors/qwen_vl.py b/python/sglang/srt/multimodal/processors/qwen_vl.py
@@ -12327,6 +12785,84 @@ index f8958c4..84aae46 100644
 +            force_reasoning = generation_boundary
 +
          # Only pass force_reasoning if explicitly set, let detectors use their defaults
+diff --git a/python/sglang/srt/ray/data_parallel_controller.py b/python/sglang/srt/ray/data_parallel_controller.py
+index 0634d34..ae12d90 100644
+--- a/python/sglang/srt/ray/data_parallel_controller.py
++++ b/python/sglang/srt/ray/data_parallel_controller.py
+@@ -79,3 +79,5 @@ class RayDataParallelController(DataParallelController):
+         for dp_rank in range(get_parallel().num_dp_ranks):
+-            tmp_port_args = PortArgs.init_new(server_args)
++            tmp_port_args = PortArgs.init_new(
++                server_args, enable_rpc=port_args.rpc_ipc_name is not None
++            )
+             tmp_port_args.tokenizer_ipc_name = port_args.tokenizer_ipc_name
+@@ -167,3 +169,6 @@ class RayDataParallelController(DataParallelController):
+                             rank_port_args = PortArgs.init_new(
+-                                server_args, actual_dp_rank, worker_ports
++                                server_args,
++                                actual_dp_rank,
++                                worker_ports,
++                                enable_rpc=port_args.rpc_ipc_name is not None,
+                             )
+@@ -238,3 +243,6 @@ class RayDataParallelController(DataParallelController):
+                     rank_port_args = PortArgs.init_new(
+-                        server_args, actual_dp_rank, worker_ports
++                        server_args,
++                        actual_dp_rank,
++                        worker_ports,
++                        enable_rpc=port_args.rpc_ipc_name is not None,
+                     )
+diff --git a/python/sglang/srt/ray/http_server.py b/python/sglang/srt/ray/http_server.py
+index cb39603..0456b4d 100644
+--- a/python/sglang/srt/ray/http_server.py
++++ b/python/sglang/srt/ray/http_server.py
+@@ -59,2 +59,3 @@ def launch_server(
+             run_detokenizer_process_func=run_detokenizer_process_func,
++            enable_rpc=False,
+         )
+diff --git a/python/sglang/srt/server_args.py b/python/sglang/srt/server_args.py
+index 0683990..1af5a78 100644
+--- a/python/sglang/srt/server_args.py
++++ b/python/sglang/srt/server_args.py
+@@ -363,2 +363,3 @@ class ServerArgs:
+         "Gemma4ForConditionalGeneration",
++        "HYV4FlashForConditionalGeneration",
+     )
+@@ -841,4 +842,4 @@ class PortArgs:
+
+-    # The ipc filename for rpc call between Engine and Scheduler
+-    rpc_ipc_name: str
++    # The ipc filename for rpc call between Engine and Scheduler (None when RPC is disabled, e.g. http_server)
++    rpc_ipc_name: str | None
+
+@@ -866,2 +867,3 @@ class PortArgs:
+         worker_ports: list[int] | None = None,
++        enable_rpc: bool = True,
+     ) -> PortArgs:
+@@ -908,3 +910,7 @@ class PortArgs:
+                 nccl_port=nccl_port,
+-                rpc_ipc_name=f"ipc://{tempfile.NamedTemporaryFile(delete=False).name}",
++                rpc_ipc_name=(
++                    f"ipc://{tempfile.NamedTemporaryFile(delete=False).name}"
++                    if enable_rpc
++                    else None
++                ),
+                 metrics_ipc_name=f"ipc://{tempfile.NamedTemporaryFile(delete=False).name}",
+@@ -973,3 +979,4 @@ class PortArgs:
+                         wait_port_available(nccl_port, "nccl_port")
+-                    wait_port_available(rpc_port, "rpc_port")
++                    if enable_rpc:
++                        wait_port_available(rpc_port, "rpc_port")
+                     wait_port_available(metrics_port, "metrics_port")
+@@ -996,3 +1003,7 @@ class PortArgs:
+                 nccl_port=nccl_port,
+-                rpc_ipc_name=NetworkAddress(dist_init_host, rpc_port).to_tcp(),
++                rpc_ipc_name=(
++                    NetworkAddress(dist_init_host, rpc_port).to_tcp()
++                    if enable_rpc
++                    else None
++                ),
+                 metrics_ipc_name=NetworkAddress(dist_init_host, metrics_port).to_tcp(),
 diff --git a/python/sglang/srt/state_capturer/base.py b/python/sglang/srt/state_capturer/base.py
 index 4487156..41fa349 100644
 --- a/python/sglang/srt/state_capturer/base.py
@@ -12474,7 +13010,7 @@ index 3e67cc9..136183b 100644
    "/update_weight_version": "admin_force",
 diff --git a/python/sglang/kernels/ops/attention/dsa/hy4_flash_indexpool.py b/python/sglang/kernels/ops/attention/dsa/hy4_flash_indexpool.py
 new file mode 100644
-index 00000000..ecd1f7a6
+index 0000000..ecd1f7a
 --- /dev/null
 +++ b/python/sglang/kernels/ops/attention/dsa/hy4_flash_indexpool.py
 @@ -0,0 +1,837 @@
@@ -13316,468 +13852,63 @@ index 00000000..ecd1f7a6
 +    )
 +    return out
 diff --git a/python/sglang/kernels/ops/attention/dsa/triton_sparse_mla.py b/python/sglang/kernels/ops/attention/dsa/triton_sparse_mla.py
-index 436a91b3..555fd4da 100644
+index 436a91b..6ac3041 100644
 --- a/python/sglang/kernels/ops/attention/dsa/triton_sparse_mla.py
 +++ b/python/sglang/kernels/ops/attention/dsa/triton_sparse_mla.py
-@@ -20,13 +20,12 @@ from sglang.kernels.arch import current_arch
- from sglang.kernels.ops.attention.metadata import q8kv8_topk_length_from_indices
- from sglang.kernels.ops.quantization.dsa_quant_k_cache import fp8_ds_mla_row_width
- from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
--from sglang.srt.utils import get_device_core_count, is_gfx95_supported, print_info_once
-+from sglang.srt.utils import get_device_core_count, is_gfx95_supported
-
- _ASYNC_COPY_OFF_ARCHES = frozenset({"gfx950"})
- _IS_FNUZ = is_fp8_fnuz()
- _FP8_MAX = 240.0 if _IS_FNUZ else 448.0
- _LOG2E = 1.4426950408889634
--_LN2 = tl.constexpr(0.6931471805599453)
- _G = tl.constexpr(128)
- _PREFERRED_BLOCK_K = 64
- _MIN_BLOCK_K = 16
-@@ -398,8 +397,6 @@ def _sparse_mla_fwd_split_dim_kernel(
-     KV_SCALED: tl.constexpr,
-     SEQ_BUCKET: tl.constexpr,
-     BLOCK_N: tl.constexpr,
--    lse_out_ptr=None,
--    STORE_LSE: tl.constexpr = False,
- ):
-     s_i = tl.program_id(0).to(tl.int64)
-
-@@ -492,10 +489,6 @@ def _sparse_mla_fwd_split_dim_kernel(
-
-     l_safe = tl.where(l_i == 0.0, 1.0, l_i)
-     inv_l = 1.0 / l_safe
--    if STORE_LSE:
--        # A row whose keys are all masked keeps m_i at the -3.4e38 sentinel.
--        lse = tl.where(m_i > -1.0e38, (m_i + tl.log2(l_safe)) * _LN2, float("-inf"))
--        tl.store(lse_out_ptr + s_i * H + h, lse)
-     acc0 = acc0 * inv_l[:, None]
-     if NUM_GROUPS >= 2:
-         acc1 = acc1 * inv_l[:, None]
-@@ -531,13 +524,11 @@ def _triton_sparse_mla_fwd_single(
-     indices: torch.Tensor,
-     sm_scale: float,
-     d_v: int = 512,
--    return_lse: bool = False,
--    bf16_dot: bool = False,
--) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-+) -> torch.Tensor:
-     """Single-pass prefill: grid=(seq,), loops over all topk per CTA."""
-     kv, kv_scaled = _as_scaled_fp8_kv(kv, d_v, q_rope.shape[-1])
-     is_fp8 = _validate_input_dtypes(q_nope, q_rope, kv)
--    use_fp8_dot = is_fp8 and not kv_scaled and not bf16_dot
-+    use_fp8_dot = is_fp8 and not kv_scaled
-     seq, H, d_v_in = q_nope.shape
-     assert d_v_in == d_v
-     assert d_v % 128 == 0, f"Triton sparse MLA requires d_v divisible by 128, got {d_v}"
-@@ -582,11 +573,6 @@ def _triton_sparse_mla_fwd_single(
-         out_pad = torch.empty(
-             seq, H_pad, d_v, device=q_nope.device, dtype=torch.bfloat16
-         )
--        lse = (
--            torch.empty(seq, H_pad, device=q_nope.device, dtype=torch.float32)
--            if return_lse
--            else None
--        )
-         _sparse_mla_fwd_split_dim_kernel[(seq,)](
-             q_nope_pad,
-             q_rope_pad,
-@@ -608,18 +594,9 @@ def _triton_sparse_mla_fwd_single(
-             USE_FP8_DOT=use_fp8_dot,
-             KV_SCALED=kv_scaled,
-             SEQ_BUCKET=seq_bucket,
--            lse_out_ptr=lse,
--            STORE_LSE=return_lse,
-         )
-         out = out_pad[:, :H, :].contiguous()
--        if return_lse:
--            lse = lse[:, :H].contiguous()
-     else:
--        lse = (
--            torch.empty(seq, H, device=q_nope.device, dtype=torch.float32)
--            if return_lse
--            else None
--        )
-         _sparse_mla_fwd_split_dim_kernel[(seq,)](
-             q_nope,
-             q_rope,
-@@ -641,10 +618,8 @@ def _triton_sparse_mla_fwd_single(
-             USE_FP8_DOT=use_fp8_dot,
-             KV_SCALED=kv_scaled,
-             SEQ_BUCKET=seq_bucket,
--            lse_out_ptr=lse,
--            STORE_LSE=return_lse,
-         )
--    return (out.unsqueeze(0), lse) if return_lse else out.unsqueeze(0)
-+    return out.unsqueeze(0)
-
-
- def _prev_pow2(n: int) -> int:
-@@ -699,15 +674,19 @@ def _sparse_mla_fused_kernel(
-     PIPE_STAGES: tl.constexpr = 3,
-     lse_out_ptr=None,
-     STORE_LSE: tl.constexpr = False,
--    NATURAL_LSE: tl.constexpr = False,
-     # Set only when 0 <= topk_length <= topk and every index past it is -1,
-     # as transform_index_page_table_dcp writes the DCP-localized table: the
-     # tile count skips the clamp and the index load masks on the constexpr
-     # topk, leaving the -1 tail to slot >= 0.
-     TOPK_TAIL_INVALID: tl.constexpr = False,
+@@ -708,2 +708,4 @@ def _sparse_mla_fused_kernel(
      KV_SCALED: tl.constexpr = False,
 +    sink_ptr=None,
 +    HAS_SINK: tl.constexpr = False,
  ):
--    """Single-pass with head-block splitting. grid=(seq, head_blocks)."""
-+    """Single-pass with head-block splitting. grid=(seq, head_blocks).
-+
-+    HAS_SINK adds a per-head learnable sink logit (natural-log units, like the
-+    scaled scores) to the softmax denominator."""
-     t = tl.program_id(0).to(tl.int64)
-     pid_h = tl.program_id(1)
-
-@@ -829,6 +808,9 @@ def _sparse_mla_fused_kernel(
-
-     denom = tl.maximum(l_i, 1.0e-30)
+@@ -831,2 +833,5 @@ def _sparse_mla_fused_kernel(
      inv_denom = 1.0 / denom
 +    if HAS_SINK:
 +        sink2 = tl.load(sink_ptr + h_offs, mask=h_mask, other=0.0) * 1.4426950408889634
 +        inv_denom = 1.0 / (denom + tl.exp2(sink2 - m_i))
      acc0 = tl.where(l_i[:, None] > 0.0, acc0 * inv_denom[:, None], 0.0)
-     if NUM_GROUPS >= 2:
-         acc1 = tl.where(l_i[:, None] > 0.0, acc1 * inv_denom[:, None], 0.0)
-@@ -838,13 +820,9 @@ def _sparse_mla_fused_kernel(
-         acc3 = tl.where(l_i[:, None] > 0.0, acc3 * inv_denom[:, None], 0.0)
-
-     if STORE_LSE:
--        if NATURAL_LSE:
--            # A row whose keys are all masked keeps m_i at the -3.4e38 sentinel.
--            lse = tl.where(m_i > -1.0e38, (m_i + tl.log2(denom)) * _LN2, float("-inf"))
--        else:
--            # Finite floor: the DCP merge weights an empty rank by exp2(lse - max),
--            # so an all-masked row must not come back as -inf.
--            lse = tl.where(l_i > 0.0, tl.log2(denom) + m_i, -1073741824.0)
-+        # Finite floor: the DCP merge weights an empty rank by exp2(lse - max),
-+        # so an all-masked row must not come back as -inf.
-+        lse = tl.where(l_i > 0.0, tl.log2(denom) + m_i, -1073741824.0)
-         tl.store(lse_out_ptr + t * H + h_offs, lse, mask=h_mask)
-
-     o_base = out_ptr + t * H * D_V
-@@ -1087,9 +1065,12 @@ def _sparse_mla_reduce_kernel(
-     BLOCK_K: tl.constexpr,
-     lse_out_ptr=None,
-     STORE_LSE: tl.constexpr = False,
--    NATURAL_LSE: tl.constexpr = False,
+@@ -1090,2 +1095,4 @@ def _sparse_mla_reduce_kernel(
+     NATURAL_LSE: tl.constexpr = False,
 +    sink_ptr=None,
 +    HAS_SINK: tl.constexpr = False,
  ):
--    """Reduce split-K partials via log-space combine. grid=(seq, H, d_v_chunks)."""
-+    """Reduce split-K partials via log-space combine. grid=(seq, H, d_v_chunks).
-+
-+    HAS_SINK adds a per-head sink logit to the softmax denominator."""
-     t = tl.program_id(0).to(tl.int64)
-     h = tl.program_id(1)
-     dc = tl.program_id(2)
-@@ -1127,6 +1108,10 @@ def _sparse_mla_reduce_kernel(
-     w_sum = tl.sum(weights, axis=0)
-     scale = tl.exp2(lse_p - lse_max - tl.log2(tl.maximum(w_sum, 1.0e-30)))
+@@ -1129,2 +1136,6 @@ def _sparse_mla_reduce_kernel(
      out = tl.sum(a_p * scale[:, None], axis=0)
 +    if HAS_SINK:
 +        lse_all = lse_max + tl.log2(tl.maximum(w_sum, 1.0e-30))
 +        sink2 = tl.load(sink_ptr + h) * 1.4426950408889634
 +        out = out / (1.0 + tl.exp2(sink2 - lse_all))
 
-     tl.store(
-         out_ptr + t * H * D_V + h * D_V + d_offs,
-@@ -1135,11 +1120,10 @@ def _sparse_mla_reduce_kernel(
-     )
-     if STORE_LSE:
-         if dc == 0:
--            lse = lse_max + tl.log2(tl.maximum(w_sum, 1.0e-30))
--            if NATURAL_LSE:
--                # Every split empty leaves lse_max at the -3.4e38 sentinel.
--                lse = tl.where(lse_max > -1.0e38, lse * _LN2, float("-inf"))
--            tl.store(lse_out_ptr + t * H + h, lse)
-+            tl.store(
-+                lse_out_ptr + t * H + h,
-+                lse_max + tl.log2(tl.maximum(w_sum, 1.0e-30)),
-+            )
-
-
- def _triton_sparse_mla_fwd_splitk(
-@@ -1152,13 +1136,11 @@ def _triton_sparse_mla_fwd_splitk(
-     kv_splits: int,
-     topk_length: torch.Tensor | None = None,
-     use_topk_length: bool = False,
--    return_lse: bool = False,
--    bf16_dot: bool = False,
--) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-+) -> torch.Tensor:
-     """Split-K path for short sequences."""
-     kv, kv_scaled = _as_scaled_fp8_kv(kv, d_v, q_rope.shape[-1])
-     is_fp8 = _validate_input_dtypes(q_nope, q_rope, kv)
--    use_fp8_dot = is_fp8 and not kv_scaled and not bf16_dot
-+    use_fp8_dot = is_fp8 and not kv_scaled
-     seq, H, d_v_in = q_nope.shape
-     assert d_v_in == d_v
-     d_tail = q_rope.shape[-1]
-@@ -1200,11 +1182,6 @@ def _triton_sparse_mla_fwd_splitk(
-         kv_splits = 1
-
-     out = torch.empty(seq, H, d_v, device=q_nope.device, dtype=torch.bfloat16)
--    lse = (
--        torch.empty(seq, H, device=q_nope.device, dtype=torch.float32)
--        if return_lse
--        else None
--    )
-
-     if kv_splits == 1:
-         fused_num_warps = 4
-@@ -1240,13 +1217,10 @@ def _triton_sparse_mla_fwd_splitk(
-             USE_I64_PAGE=not (i32_page_safe and i32_page_tuned),
-             PIPE_STAGES=1 if use_topk_length else 3,
-             KV_SCALED=kv_scaled,
--            lse_out_ptr=lse,
--            STORE_LSE=return_lse,
--            NATURAL_LSE=True,
-             num_warps=fused_num_warps,
-             num_stages=2,
-         )
--        return (out.unsqueeze(0), lse) if return_lse else out.unsqueeze(0)
-+        return out.unsqueeze(0)
-
-     tiles_per_split = (topk + kv_splits * BLOCK_K - 1) // (kv_splits * BLOCK_K)
-     active_splits = (topk + tiles_per_split * BLOCK_K - 1) // (
-@@ -1305,12 +1279,9 @@ def _triton_sparse_mla_fwd_splitk(
-             ACTIVE_SPLITS_POW2=_next_pow2(active_splits),
-             D_CHUNK=D_CHUNK,
-             BLOCK_K=BLOCK_K,
--            lse_out_ptr=lse,
--            STORE_LSE=return_lse,
--            NATURAL_LSE=True,
-             num_warps=4,
-         )
--    return (out.unsqueeze(0), lse) if return_lse else out.unsqueeze(0)
-+    return out.unsqueeze(0)
-
-
- # ---------------------------------------------------------------------------
-@@ -1318,11 +1289,6 @@ def _triton_sparse_mla_fwd_splitk(
- # ---------------------------------------------------------------------------
-
-
--# 16..512 verify rows take the gfx950 HIP split-K (faster on MI355X); fewer stay on Triton split-K
--_HIP_SPLIT_MIN_ROWS = 16
--_HIP_SPLIT_MAX_ROWS = 512
--
--
- def triton_sparse_mla_fwd(
-     q_nope: torch.Tensor,
-     q_rope: torch.Tensor,
-@@ -1332,20 +1298,15 @@ def triton_sparse_mla_fwd(
-     d_v: int = 512,
-     topk_length: torch.Tensor | None = None,
-     max_topk_length: int | None = None,
--    return_lse: bool = False,
--    bf16_dot: bool = False,
--) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-+) -> torch.Tensor:
-     """Unified sparse MLA forward. Auto-selects single-pass vs split-K.
-
-     q_nope: [seq, H, d_v] fp8/bf16, q_rope: [seq, H, dim-d_v] fp8/bf16,
-     kv: [num_pages, 1, dim] fp8/bf16, indices: [seq, 1, topk].
-     topk_length optionally gives a per-row upper bound on the last valid index;
-     max_topk_length is its host-known batch maximum.
--    bf16_dot: with a raw (unscaled) FP8 KV and BF16 q, upcast the KV and run the
--    dots in BF16 instead of casting q and the probabilities to FP8.
-
--    Returns [1, seq, H, d_v] bf16 to match tilelang_sparse_fwd, and with
--    return_lse also its [seq, H] fp32 natural-log LSE (-inf for rows with no key).
-+    Returns [1, seq, H, d_v] bf16 to match tilelang_sparse_fwd.
-     """
-     seq = q_nope.shape[0]
-     H = q_nope.shape[1]
-@@ -1383,67 +1344,14 @@ def triton_sparse_mla_fwd(
-                 kv_splits=1,
-                 topk_length=topk_length,
-                 use_topk_length=True,
--                return_lse=return_lse,
--                bf16_dot=bf16_dot,
-             )
--    if _HIP_SPLIT_MIN_ROWS <= seq <= _HIP_SPLIT_MAX_ROWS and is_gfx95_supported():
--        from sglang.kernels.ops.attention.dsa.sparse_mla_prefill_gfx950 import (
--            sparse_mla_decode_splits,
--            sparse_mla_split_gfx950,
--            supports_sparse_mla_prefill_gfx950,
--        )
--
--        if supports_sparse_mla_prefill_gfx950(q_nope, q_rope, kv, d_v):
--            return sparse_mla_split_gfx950(
--                q_nope,
--                q_rope,
--                kv,
--                indices,
--                sm_scale,
--                sparse_mla_decode_splits(seq),
--                d_v=d_v,
--                return_lse=return_lse,
--            )
--    if base_ctas > num_cu and is_gfx95_supported():
--        from sglang.kernels.ops.attention.dsa.sparse_mla_prefill_gfx950 import (
--            sparse_mla_prefill_gfx950,
--            supports_sparse_mla_prefill_gfx950,
--        )
--
--        if supports_sparse_mla_prefill_gfx950(q_nope, q_rope, kv, d_v):
--            return sparse_mla_prefill_gfx950(
--                q_nope, q_rope, kv, indices, sm_scale, d_v, return_lse=return_lse
--            )
--        print_info_once(
--            "gfx950 sparse MLA prefill takes only 656-byte fp8_ds_mla rows, at most 16 "
--            "heads and a KV pool within 31-bit offsets; long prefill stays on Triton"
--        )
-     if base_ctas > num_cu:
--        # The single-pass kernel needs H <= 16 or a power of two (DCP decode
--        # gathers q from the group, e.g. 96 heads); the fused kernel masks heads.
--        if optimize_gfx950_fp8 or (H > 16 and H & (H - 1)):
-+        if optimize_gfx950_fp8:
-             with _no_async_copy():
-                 return _triton_sparse_mla_fwd_splitk(
--                    q_nope,
--                    q_rope,
--                    kv,
--                    indices,
--                    sm_scale,
--                    d_v,
--                    kv_splits=1,
--                    return_lse=return_lse,
--                    bf16_dot=bf16_dot,
-+                    q_nope, q_rope, kv, indices, sm_scale, d_v, kv_splits=1
-                 )
--        return _triton_sparse_mla_fwd_single(
--            q_nope,
--            q_rope,
--            kv,
--            indices,
--            sm_scale,
--            d_v,
--            return_lse=return_lse,
--            bf16_dot=bf16_dot,
--        )
-+        return _triton_sparse_mla_fwd_single(q_nope, q_rope, kv, indices, sm_scale, d_v)
-     kv_splits = min(
-         _kv_splits_heuristic(
-             seq, H, BLOCK_H, target_wg_per_cu=1.0, max_kv_splits=max_kv_splits
-@@ -1460,13 +1368,5 @@ def triton_sparse_mla_fwd(
-             max_kv_splits,
-         )
-     return _triton_sparse_mla_fwd_splitk(
--        q_nope,
--        q_rope,
--        kv,
--        indices,
--        sm_scale,
--        d_v,
--        kv_splits,
--        return_lse=return_lse,
--        bf16_dot=bf16_dot,
-+        q_nope, q_rope, kv, indices, sm_scale, d_v, kv_splits
-     )
 diff --git a/python/sglang/kernels/ops/attention/dsa/triton_sparse_mla_decode.py b/python/sglang/kernels/ops/attention/dsa/triton_sparse_mla_decode.py
-index ea776fa6..1a68d5b7 100644
+index ea776fa..dc58e0c 100644
 --- a/python/sglang/kernels/ops/attention/dsa/triton_sparse_mla_decode.py
 +++ b/python/sglang/kernels/ops/attention/dsa/triton_sparse_mla_decode.py
-@@ -88,8 +88,7 @@ def triton_sparse_mla_decode_splitk(
-     workspace: _SplitKWorkspace | None = None,
-     return_lse: bool = False,
-     lengths: torch.Tensor | None = None,
--    expected_topk: int | None = None,
--    natural_lse: bool = False,
+@@ -92,2 +92,3 @@ def triton_sparse_mla_decode_splitk(
+     natural_lse: bool = False,
 +    attn_sink: torch.Tensor | None = None,
  ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-     """Split-K Triton sparse MLA decode (DSv4 pattern).
-
-@@ -98,14 +97,17 @@ def triton_sparse_mla_decode_splitk(
-     kv:      [num_pages, 1, DIM] fp8/bf16
-     indices: [bs, 1, topk] int32
-     workspace: backend-owned grow-only split-K buffers for graph-safe reuse
--    lengths: optional [>= bs] int32 in [0, topk]; only the first lengths[i]
-+    lengths: optional [bs] int32 in [0, topk]; only the first lengths[i]
-              indices of row i are scanned, and the rest of the row must be -1.
-              Under DCP these are the owned counts and the -1 tail written by
--             transform_index_page_table_dcp (transform_index.py) or dcp_local_topk.
--    expected_topk: typical lengths value, which sizes the split count instead of topk
--    natural_lse: return the LSE in natural log, -inf for a row with no key
-+             transform_index_page_table_dcp (transform_index.py).
-+    attn_sink: optional [H] fp32 per-head sink logits added to the softmax
-+               denominator (the returned LSE excludes them)
-     returns: [1, bs, H, d_v] bf16, plus a [bs, H] fp32 base-2 LSE if return_lse
-     """
+@@ -105,2 +106,3 @@ def triton_sparse_mla_decode_splitk(
+     expected_topk: typical lengths value, which sizes the split count instead of topk
++    attn_sink: optional per-head sink logits in natural log units
+     natural_lse: return the LSE in natural log, -inf for a row with no key
+@@ -113,2 +115,5 @@ def triton_sparse_mla_decode_splitk(
+     assert d_v_in == d_v
 +    if attn_sink is not None:
-+        assert attn_sink.shape == (q_nope.shape[1],)
-+        assert attn_sink.dtype == torch.float32
-     kv, kv_scaled = _as_scaled_fp8_kv(kv, d_v, q_rope.shape[-1])
-     is_fp8 = _validate_input_dtypes(q_nope, q_rope, kv)
-     use_fp8_dot = is_fp8 and not kv_scaled
-@@ -115,8 +117,8 @@ def triton_sparse_mla_decode_splitk(
-     kv_dim = kv.shape[-1]
-     topk = indices.shape[-1]
-     if lengths is not None:
--        assert lengths.numel() >= bs and lengths.dtype == torch.int32, (
--            f"lengths must be [>= bs={bs}] int32, got {tuple(lengths.shape)} "
-+        assert lengths.shape == (bs,) and lengths.dtype == torch.int32, (
-+            f"lengths must be [bs={bs}] int32, got {tuple(lengths.shape)} "
-             f"{lengths.dtype}"
-         )
-         assert indices.dtype == torch.int32
-@@ -139,8 +141,7 @@ def triton_sparse_mla_decode_splitk(
-
-     # Keep the number of split partials independent of a smaller LDS-safe
-     # BLOCK_K. This retains the existing reduction cost on 64 KiB devices.
--    split_topk = topk if lengths is None else min(expected_topk or topk, topk)
--    max_kv_splits = max(1, split_topk // _PREFERRED_BLOCK_K)
-+    max_kv_splits = max(1, topk // _PREFERRED_BLOCK_K)
-     num_cu = _cu_count(q_nope.device)
-     base_ctas = max(1, bs * n_head_blocks)
-     optimize_gfx950_fp8 = H == 16 and _is_gfx950_sparse_mla_fp8(
-@@ -227,7 +228,8 @@ def triton_sparse_mla_decode_splitk(
-                 ),
-                 lse_out_ptr=lse,
-                 STORE_LSE=return_lse,
--                NATURAL_LSE=natural_lse,
++        assert attn_sink.shape == (H,) and attn_sink.dtype == torch.float32
++        attn_sink = attn_sink.contiguous()
+     d_tail = q_rope.shape[-1]
+@@ -230,2 +235,4 @@ def triton_sparse_mla_decode_splitk(
+                 NATURAL_LSE=natural_lse,
 +                sink_ptr=attn_sink,
 +                HAS_SINK=attn_sink is not None,
                  num_warps=fused_num_warps,
-                 num_stages=2,
-             )
-@@ -300,7 +302,24 @@ def triton_sparse_mla_decode_splitk(
-         BLOCK_K=BLOCK_K,
-         lse_out_ptr=lse,
-         STORE_LSE=return_lse,
--        NATURAL_LSE=natural_lse,
+@@ -303,2 +310,4 @@ def triton_sparse_mla_decode_splitk(
+         NATURAL_LSE=natural_lse,
 +        sink_ptr=attn_sink,
 +        HAS_SINK=attn_sink is not None,
          num_warps=4,
-     )
-     return (out.unsqueeze(0), lse) if return_lse else out.unsqueeze(0)
-+
-+
-+# ---------------------------------------------------------------------------
-+# Convenience: auto-select best variant
-+# ---------------------------------------------------------------------------
-+
-+
-+def triton_sparse_mla_decode(
-+    q_nope: torch.Tensor,
-+    q_rope: torch.Tensor,
-+    kv: torch.Tensor,
-+    indices: torch.Tensor,
-+    sm_scale: float,
-+    d_v: int = 512,
-+) -> torch.Tensor:
-+    return triton_sparse_mla_decode_splitk(q_nope, q_rope, kv, indices, sm_scale, d_v)
 diff --git a/python/sglang/kernels/ops/embeddings/hy4_flash_engram.py b/python/sglang/kernels/ops/embeddings/hy4_flash_engram.py
 new file mode 100644
-index 00000000..2cf5b32b
+index 0000000..2cf5b32
 --- /dev/null
 +++ b/python/sglang/kernels/ops/embeddings/hy4_flash_engram.py
 @@ -0,0 +1,182 @@
@@ -13964,12 +14095,10 @@ index 00000000..2cf5b32b
 +    )
 +    return out
 diff --git a/python/sglang/kernels/ops/layernorm/hy4_ihc.py b/python/sglang/kernels/ops/layernorm/hy4_ihc.py
-index b1cea255..4a31d3d9 100644
+index b1cea25..3aeeb08 100644
 --- a/python/sglang/kernels/ops/layernorm/hy4_ihc.py
 +++ b/python/sglang/kernels/ops/layernorm/hy4_ihc.py
-@@ -100,6 +100,84 @@ def _hy4_ihc_pre_stage1(
-     tl.store(base + 1 + HC_POW2 + m_idx, mix_post, mask=m_mask)
-
+@@ -102,2 +102,80 @@ def _hy4_ihc_pre_stage1(
 
 +@triton.jit
 +def _ihc_dot_partials(
@@ -14050,11 +14179,7 @@ index b1cea255..4a31d3d9 100644
 +
 +
  @triton.jit
- def _hy4_ihc_pre_stage2(
-     x_ptr,
-@@ -201,6 +279,13 @@ def _hy4_ihc_post_kernel(
-         )
-
+@@ -203,2 +281,9 @@ def _hy4_ihc_post_kernel(
 
 +# Below this many tokens the per-token stage 1 (one CTA per token tile) wins.
 +_IHC_TOKEN_BLOCKED_MIN_T = 64
@@ -14064,21 +14189,13 @@ index b1cea255..4a31d3d9 100644
 +
 +
  def fused_hy4_ihc_pre(
-     x: torch.Tensor,
-     hc_fn: torch.Tensor,
-@@ -247,7 +332,8 @@ def fused_hy4_ihc_pre(
-
-     y = torch.empty((T, hidden_size), dtype=x.dtype, device=x.device)
+@@ -249,3 +334,4 @@ def fused_hy4_ihc_pre(
      post = torch.empty((T, hc_mult), dtype=torch.float32, device=x.device)
 -    BLOCK_K = 1024
 +    token_blocked = T >= _IHC_TOKEN_BLOCKED_MIN_T
 +    BLOCK_K = _IHC_TOKEN_BLOCK_K if token_blocked else 1024
      BLOCK_D = 1024
-     hc_pow2 = triton.next_power_of_2(hc_mult)
-     # One BLOCK_K tile per CTA: the partials then replay the old kernel's
-@@ -256,20 +342,39 @@ def fused_hy4_ihc_pre(
-     part_stride = 1 + 2 * hc_pow2
-     part = torch.empty((T, nsplit, part_stride), dtype=torch.float32, device=x.device)
+@@ -258,16 +344,35 @@ def fused_hy4_ihc_pre(
 
 -    _hy4_ihc_pre_stage1[(T, nsplit)](
 -        x,
@@ -14128,11 +14245,7 @@ index b1cea255..4a31d3d9 100644
 +            enable_fp_fusion=False,
 +        )
      _hy4_ihc_pre_stage2[(T, triton.cdiv(hidden_size, BLOCK_D))](
-         x,
-         part,
-@@ -441,3 +546,326 @@ def fused_hy4_ihc_head(
-             * rms_weight.float()
-         ).to(output.dtype)
+@@ -443 +548,335 @@ def fused_hy4_ihc_head(
      return output
 +
 +
@@ -14312,13 +14425,24 @@ index b1cea255..4a31d3d9 100644
 +    if fn3 is None:
 +        rows, k = hc_fn.shape
 +        fn3 = torch.zeros((3, k, 16), dtype=torch.bfloat16, device=hc_fn.device)
-+        rest = hc_fn.float()
-+        for i in range(3):
-+            term = rest.to(torch.bfloat16)
-+            fn3[i, :, :rows] = term.t()
-+            rest = rest - term.float()
++        _write_hc_fn(hc_fn, fn3)
 +        _fn3_cache[key] = fn3
 +    return fn3
++
++
++def _write_hc_fn(hc_fn: torch.Tensor, fn3: torch.Tensor) -> None:
++    rest = hc_fn.float()
++    for i in range(3):
++        term = rest.to(torch.bfloat16)
++        fn3[i, :, : hc_fn.shape[0]] = term.t()
++        rest = rest - term.float()
++
++
++def refresh_hc_fn(hc_fn: torch.Tensor) -> None:
++    """Update an existing prefill projection in place after online writes."""
++    fn3 = _fn3_cache.get((hc_fn.data_ptr(), hc_fn.shape, hc_fn.device))
++    if fn3 is not None:
++        _write_hc_fn(hc_fn, fn3)
 +
 +
 +def ihc_fuses_out_norm(num_tokens: int) -> bool:
@@ -14458,32 +14582,22 @@ index b1cea255..4a31d3d9 100644
 +    )
 +    return new_residual, y, next_post
 diff --git a/python/sglang/srt/arg_groups/model_hook.py b/python/sglang/srt/arg_groups/model_hook.py
-index bc296b56..44e09eb9 100644
+index bc296b5..44e09eb 100644
 --- a/python/sglang/srt/arg_groups/model_hook.py
 +++ b/python/sglang/srt/arg_groups/model_hook.py
-@@ -285,6 +285,7 @@ def handle_model_specific_adjustments(server_args: Any):
-         "Glm5NextForConditionalGeneration",
-         "HYV4ForCausalLM",
+@@ -287,2 +287,3 @@ def handle_model_specific_adjustments(server_args: Any):
          "HYV4ForCausalLMNextN",
 +        "HYV4FlashForConditionalGeneration",
          "LongcatFlashForCausalLM",
-         "Dots3NoteForCausalLM",
-         "Xing4_0ForCausalLM",
 diff --git a/python/sglang/srt/arg_groups/model_overrides/deepseek_v2.py b/python/sglang/srt/arg_groups/model_overrides/deepseek_v2.py
-index cef601aa..755d68b9 100644
+index cef601a..755d68b 100644
 --- a/python/sglang/srt/arg_groups/model_overrides/deepseek_v2.py
 +++ b/python/sglang/srt/arg_groups/model_overrides/deepseek_v2.py
-@@ -53,6 +53,7 @@ def _dsa_dcp_overrides(cfg: Any) -> dict:
-     "Glm5NextForConditionalGeneration",
-     "HYV4ForCausalLM",
+@@ -55,2 +55,3 @@ def _dsa_dcp_overrides(cfg: Any) -> dict:
      "HYV4ForCausalLMNextN",
 +    "HYV4FlashForConditionalGeneration",
      "LongcatFlashForCausalLM",
-     "LongcatFlashForCausalLMNextN",
-     "Dots3NoteForCausalLM",
-@@ -70,7 +71,11 @@ def _deepseek_family_overrides(server_args: Any, hf_config: Any) -> dict:
-     )
-
+@@ -72,3 +73,7 @@ def _deepseek_family_overrides(server_args: Any, hf_config: Any) -> dict:
      model_arch = (getattr(hf_config, "architectures", None) or [None])[0]
 -    if model_arch in ("HYV4ForCausalLM", "HYV4ForCausalLMNextN"):
 +    if model_arch in (
@@ -14492,48 +14606,32 @@ index cef601aa..755d68b9 100644
 +        "HYV4FlashForConditionalGeneration",
 +    ):
          if cfg.enable_prefill_cp:
-             raise ValueError(
-                 "--enable-prefill-cp is not supported for HYV4 because its "
 diff --git a/python/sglang/srt/arg_groups/overrides.py b/python/sglang/srt/arg_groups/overrides.py
-index 4916828c..bf7f96d9 100644
+index 4916828..bf7f96d 100644
 --- a/python/sglang/srt/arg_groups/overrides.py
 +++ b/python/sglang/srt/arg_groups/overrides.py
-@@ -887,6 +887,7 @@ _DEEPSEEK_FAMILY_ARCHS = frozenset(
-         "Glm5NextForConditionalGeneration",
-         "HYV4ForCausalLM",
+@@ -889,2 +889,3 @@ _DEEPSEEK_FAMILY_ARCHS = frozenset(
          "HYV4ForCausalLMNextN",
 +        "HYV4FlashForConditionalGeneration",
          "LongcatFlashForCausalLM",
-         "LongcatFlashForCausalLMNextN",
-         "Dots3NoteForCausalLM",
 diff --git a/python/sglang/srt/configs/all_configs.py b/python/sglang/srt/configs/all_configs.py
-index 8255718c..d1e8e8b1 100644
+index 8255718..d1e8e8b 100644
 --- a/python/sglang/srt/configs/all_configs.py
 +++ b/python/sglang/srt/configs/all_configs.py
-@@ -24,6 +24,7 @@ from sglang.srt.configs.gigachat35 import GigaChat35Config
- from sglang.srt.configs.glm5_next import Glm5NextConfig, Glm5NextTextConfig
- from sglang.srt.configs.granitemoehybrid import GraniteMoeHybridConfig
+@@ -26,2 +26,3 @@ from sglang.srt.configs.granitemoehybrid import GraniteMoeHybridConfig
  from sglang.srt.configs.hy_v4 import HYV4Config
 +from sglang.srt.configs.hy_v4_flash import HYV4FlashConfig, HYV4FlashTextConfig
  from sglang.srt.configs.inkling import (
-     InklingAudioConfig,
-     InklingMMConfig,
-@@ -158,6 +159,8 @@ __all__ = [
-     "GigaChat35Config",
-     "GraniteMoeHybridConfig",
+@@ -160,2 +161,4 @@ __all__ = [
      "HYV4Config",
 +    "HYV4FlashConfig",
 +    "HYV4FlashTextConfig",
      "MambaConfig",
-     "Mamba2Config",
-     "Lfm2Config",
 diff --git a/python/sglang/srt/configs/hy_v4.py b/python/sglang/srt/configs/hy_v4.py
-index 11aa95d1..47e2f153 100644
+index 11aa95d..47e2f15 100644
 --- a/python/sglang/srt/configs/hy_v4.py
 +++ b/python/sglang/srt/configs/hy_v4.py
-@@ -154,4 +154,84 @@ class HYV4Config(PreTrainedConfig):
-             raise ValueError("HYV4 sparse attention requires q_lora_rank")
-
+@@ -156,2 +156,82 @@ class HYV4Config(PreTrainedConfig):
 
 -__all__ = ["HYV4Config"]
 +class HYV4VLVisionConfig(PreTrainedConfig):
@@ -14619,10 +14717,10 @@ index 11aa95d1..47e2f153 100644
 +__all__ = ["HYV4Config", "HYV4VLVisionConfig"]
 diff --git a/python/sglang/srt/configs/hy_v4_flash.py b/python/sglang/srt/configs/hy_v4_flash.py
 new file mode 100644
-index 00000000..92650e26
+index 0000000..3692c48
 --- /dev/null
 +++ b/python/sglang/srt/configs/hy_v4_flash.py
-@@ -0,0 +1,515 @@
+@@ -0,0 +1,445 @@
 +"""Configuration for Hunyuan-4-Flash (``model_type = "hy_v4_flash"``).
 +
 +The checkpoint is a VL wrapper: the language model fields and the FP8
@@ -14634,7 +14732,6 @@ index 00000000..92650e26
 +from copy import deepcopy
 +from typing import Any, Optional
 +
-+import msgspec
 +from transformers.configuration_utils import PretrainedConfig
 +
 +from sglang.srt.configs.hy_v4 import HYV4VLVisionConfig
@@ -14995,72 +15092,6 @@ index 00000000..92650e26
 +                raise ValueError("engram_layer_ids are 1-based decoder layer numbers")
 +
 +
-+class HYV4FlashDFlyConfig(msgspec.Struct, frozen=True, kw_only=True):
-+    num_layers: int
-+    mask_token_id: int
-+    target_kv_layers: tuple[int, ...]
-+    target_index_layers: tuple[int, ...]
-+    target_index_topk: int
-+    draft_index_topk: int
-+    block_size: int
-+
-+
-+def parse_dfly_config(
-+    text_config: HYV4FlashTextConfig, block_size: int
-+) -> HYV4FlashDFlyConfig:
-+    def get(name, default=None):
-+        return getattr(text_config, f"dfly_{name}", default)
-+
-+    num_layers = get("num_hidden_layers")
-+    if type(num_layers) is not int or num_layers < 1:
-+        raise ValueError("DFly requires a positive dfly_num_hidden_layers")
-+    if get("mtp_fusion", "slot0") != "slot0":
-+        raise ValueError("DFly requires slot0 fusion")
-+    if get("enable_hidden_correction", True) is not True:
-+        raise ValueError("DFly requires the hidden correction")
-+    if get("enable_ihc", False) or get("mlp_type", "dense") != "dense":
-+        raise ValueError("DFly requires dense FFNs without iHC")
-+    if get("attn_causal", True) is not True:
-+        raise ValueError("DFly requires causal attention")
-+    if get("context_local_window") not in (None, 0):
-+        raise ValueError("DFly context_local_window is not supported")
-+    mask_token_id = get("mask_token_id")
-+    if (
-+        type(mask_token_id) is not int
-+        or not 0 <= mask_token_id < text_config.vocab_size
-+    ):
-+        raise ValueError("DFly dfly_mask_token_id is outside the vocabulary")
-+    topk = get("target_index_topk", text_config.index_topk)
-+    if topk != text_config.index_topk:
-+        raise ValueError("DFly target_index_topk disagrees with the target")
-+    kv_layers = tuple(get("target_kv_layers") or ())
-+    index_layers = get("target_index_layer")
-+    if type(index_layers) is int:
-+        index_layers = [index_layers] * num_layers
-+    index_layers = tuple(index_layers or ())
-+    n = text_config.num_hidden_layers
-+    for name, layers in (("kv", kv_layers), ("index", index_layers)):
-+        if len(layers) != num_layers or any(
-+            type(i) is not int or not 1 <= i < n for i in layers
-+        ):
-+            raise ValueError(f"DFly needs one target {name} layer per draft layer")
-+        if any(text_config.layer_types[i] != SPARSE_ATTENTION for i in layers):
-+            raise ValueError("DFly target layers must be sparse attention layers")
-+    if len(set(kv_layers)) != num_layers or len(set(index_layers)) != num_layers:
-+        raise ValueError("DFly requires distinct target KV and index layers")
-+    if not 2 <= block_size <= 17:
-+        raise ValueError("DFly requires a draft block of 2..17 tokens")
-+    return HYV4FlashDFlyConfig(
-+        num_layers=num_layers,
-+        mask_token_id=mask_token_id,
-+        target_kv_layers=kv_layers,
-+        target_index_layers=index_layers,
-+        target_index_topk=topk,
-+        draft_index_topk=-(-(topk + block_size) // 128) * 128,
-+        block_size=block_size,
-+    )
-+
-+
 +@register_customized_processor(HYV4VLProcessor)
 +class HYV4FlashConfig(PretrainedConfig):
 +    model_type = "hy_v4_flash"
@@ -15114,9 +15145,6 @@ index 00000000..92650e26
 +                setattr(self, key, getattr(self.text_config, key))
 +        if self.architectures:
 +            self.text_config.architectures = list(self.architectures)
-+        for key, value in kwargs.items():
-+            if key.startswith("dfly_"):
-+                setattr(self.text_config, key, deepcopy(value))
 +
 +    def _build_vision_config(self, vision_config) -> Optional[HYV4VLVisionConfig]:
 +        if vision_config is None:
@@ -15137,10 +15165,10 @@ index 00000000..92650e26
 +        return self.text_config
 +
 +
-+__all__ = ["HYV4FlashConfig", "HYV4FlashDFlyConfig", "HYV4FlashTextConfig"]
++__all__ = ["HYV4FlashConfig", "HYV4FlashTextConfig"]
 diff --git a/python/sglang/srt/configs/hy_v4_vl_processing.py b/python/sglang/srt/configs/hy_v4_vl_processing.py
 new file mode 100644
-index 00000000..7b821216
+index 0000000..7b82121
 --- /dev/null
 +++ b/python/sglang/srt/configs/hy_v4_vl_processing.py
 @@ -0,0 +1,744 @@
@@ -15889,33 +15917,25 @@ index 00000000..7b821216
 +    "vision_token_grid",
 +]
 diff --git a/python/sglang/srt/hf_transformers/common.py b/python/sglang/srt/hf_transformers/common.py
-index 9e79915a..f5122067 100644
+index 9e79915..f512206 100644
 --- a/python/sglang/srt/hf_transformers/common.py
 +++ b/python/sglang/srt/hf_transformers/common.py
-@@ -47,6 +47,8 @@ from sglang.srt.configs.all_configs import (
-     Glm5NextTextConfig,
-     GraniteMoeHybridConfig,
+@@ -49,2 +49,4 @@ from sglang.srt.configs.all_configs import (
      HYV4Config,
 +    HYV4FlashConfig,
 +    HYV4FlashTextConfig,
      InklingAudioConfig,
-     InklingMMConfig,
-     InklingModelConfig,
-@@ -156,6 +158,8 @@ _CONFIG_REGISTRY: Dict[str, Type[PretrainedConfig]] = {
-         GigaChat35Config,
-         GraniteMoeHybridConfig,
+@@ -158,2 +160,4 @@ _CONFIG_REGISTRY: Dict[str, Type[PretrainedConfig]] = {
          HYV4Config,
 +        HYV4FlashConfig,
 +        HYV4FlashTextConfig,
          DotsVLMConfig,
-         DotsOCRConfig,
-         Dots3Config,
 diff --git a/python/sglang/srt/models/hunyuan_v4_flash.py b/python/sglang/srt/models/hunyuan_v4_flash.py
 new file mode 100644
-index 00000000..56981720
+index 0000000..8215b82
 --- /dev/null
 +++ b/python/sglang/srt/models/hunyuan_v4_flash.py
-@@ -0,0 +1,1689 @@
+@@ -0,0 +1,1625 @@
 +"""Hunyuan-4-Flash (text path).
 +
 +Hy4-Flash keeps Hy4's iHC residual streams, gated MLA and learnable sinks, and
@@ -15930,7 +15950,6 @@ index 00000000..56981720
 +"""
 +
 +import logging
-+import os
 +from copy import copy
 +from typing import Iterable, Optional, Tuple
 +
@@ -15949,12 +15968,12 @@ index 00000000..56981720
 +    fused_hy4_ihc_post,
 +    hy4_ihc_post_pre_norm,
 +    ihc_fuses_out_norm,
++    refresh_hc_fn,
 +)
 +from sglang.srt.configs.hy_v4_flash import (
 +    SLIDING_ATTENTION,
 +    HYV4FlashConfig,
 +    HYV4FlashTextConfig,
-+    parse_dfly_config,
 +)
 +from sglang.srt.distributed import tensor_model_parallel_all_reduce
 +from sglang.srt.distributed.parallel_state import (
@@ -16003,21 +16022,13 @@ index 00000000..56981720
 +)
 +from sglang.srt.models.hunyuan_v4_vl import HYV4VisionTransformer
 +from sglang.srt.multimodal.modality import Modality
-+from sglang.srt.runtime_context import get_parallel, get_spec
++from sglang.srt.runtime_context import get_parallel
 +from sglang.srt.utils import BumpAllocator
 +
 +logger = logging.getLogger(__name__)
 +
 +INDEX_DIM = 128
 +FP8_MAX = 448.0
-+# Debug: dump per-layer residual streams of extend batches on TP rank 0.
-+_DUMP_DIR = os.environ.get("SGLANG_HY4F_DUMP_DIR")
-+_dump_state = {"step": 0, "tensors": None}
-+
-+
-+def _dump(name: str, tensor: torch.Tensor) -> None:
-+    if _dump_state["tensors"] is not None:
-+        _dump_state["tensors"][name] = tensor.detach().float().cpu()
 +
 +
 +def _maybe_all_reduce(x: torch.Tensor) -> torch.Tensor:
@@ -16270,7 +16281,6 @@ index 00000000..56981720
 +        self._raw_keys: Optional[torch.Tensor] = None
 +        self._weights_t = None
 +        self._key_head_weight = None
-+        self.dfly_topk_capture: Optional[torch.Tensor] = None
 +
 +    @staticmethod
 +    def _copy_loader(param, loaded_weight):
@@ -16424,17 +16434,6 @@ index 00000000..56981720
 +            first_positions = self.rope_store.buffer[member_slots[:, 0]]
 +        self._pool_groups(member_slots, first_positions, write_slots)
 +
-+    def _capture_dfly_topk(self, indices, forward_batch):
-+        mode = forward_batch.forward_mode
-+        capture = self.dfly_topk_capture
-+        if mode.is_target_verify():
-+            capture[: indices.shape[0]].copy_(indices)
-+        elif mode.is_extend():
-+            lens = forward_batch.extend_seq_lens.to(torch.int64)
-+            last = torch.cumsum(lens, 0) - 1
-+            seeds = get_attn_backend().prepare_mtp_seed_indices(indices[last], mode)
-+            capture[: last.shape[0]].copy_(seeds)
-+
 +    def _select(self, layout: "_RowLayout", q_fp8, weights, decode: bool):
 +        """Top groups strictly before each query's group, expanded to tokens, plus
 +        the query's own group up to the query, packed at the front."""
@@ -16528,8 +16527,6 @@ index 00000000..56981720
 +            weights,
 +            decode=mode.is_decode() or mode.is_target_verify(),
 +        )
-+        if self.dfly_topk_capture is not None:
-+            self._capture_dfly_topk(indices, forward_batch)
 +        return indices
 +
 +
@@ -17247,7 +17244,6 @@ index 00000000..56981720
 +            residual, x, post = self._ihc_pre(
 +                self.hc_attn_layer, self.input_layernorm, hidden_states, *pending
 +            )
-+        _dump(f"{self.layer_id}.attn_in", x)
 +        context = get_attn_tp_context()
 +        context.set_attn_inputs(
 +            AttentionInputs(x, forward_batch, self.self_attn.prepare_qkv_latent)
@@ -17262,7 +17258,6 @@ index 00000000..56981720
 +            )
 +        finally:
 +            context.clear_attn_inputs()
-+        _dump(f"{self.layer_id}.attn_out", x)
 +        residual, x, post = self._ihc_pre(
 +            self.hc_mlp_layer,
 +            self.post_attention_layernorm,
@@ -17271,10 +17266,7 @@ index 00000000..56981720
 +            post,
 +            self.self_attn.out_norm if defer_norm else None,
 +        )
-+        _dump(f"{self.layer_id}.after_attn", residual)
-+        _dump(f"{self.layer_id}.mlp_in", x)
 +        x = self.mlp(x, forward_batch, apply_out_norm=not defer_norm)
-+        _dump(f"{self.layer_id}.mlp_out", x)
 +        return residual, (x, post, self.mlp.out_norm if defer_norm else None)
 +
 +
@@ -17340,18 +17332,9 @@ index 00000000..56981720
 +        )
 +        if self.rope_store is not None and not forward_batch.forward_mode.is_idle():
 +            self.rope_store.write(positions, forward_batch.out_cache_loc)
-+        dumping = (
-+            _DUMP_DIR is not None
-+            and forward_batch.forward_mode.is_extend()
-+            and get_tensor_model_parallel_rank() == 0
-+        )
-+        if dumping:
-+            _dump_state["tensors"] = {"input_ids": input_ids.cpu()}
 +        hashes = None
 +        if self.engram_hasher is not None:
 +            hashes = self.engram_hasher(input_ids, forward_batch, mm_pad_ids)
-+            if dumping:
-+                _dump_state["tensors"]["hashes"] = hashes.cpu()
 +        forward_batch.hy4f_layouts = {}
 +        zero_allocator = BumpAllocator(
 +            buffer_size=2 * len(self.layers),
@@ -17373,14 +17356,6 @@ index 00000000..56981720
 +            )
 +        hidden_states = HYV4FlashDecoderLayer._finish_post(hidden_states, pending)
 +        out = self.hc_head(hidden_states, self.norm)
-+        if dumping:
-+            _dump("final", out)
-+            torch.save(
-+                _dump_state["tensors"],
-+                os.path.join(_DUMP_DIR, f"extend_{_dump_state['step']}.pt"),
-+            )
-+            _dump_state["step"] += 1
-+            _dump_state["tensors"] = None
 +        return out
 +
 +
@@ -17433,16 +17408,6 @@ index 00000000..56981720
 +            use_attn_tp_group=get_parallel().enable_dp_lm_head,
 +        )
 +        self.logits_processor = LogitsProcessor(text_config)
-+        self.dfly = None
-+        if get_spec().speculative_algorithm == "DFLY":
-+            from sglang.srt.models.hunyuan_v4_flash_dfly import HYV4FlashDFly
-+
-+            self.dfly = HYV4FlashDFly(
-+                text_config,
-+                parse_dfly_config(text_config, get_spec().speculative_num_draft_tokens),
-+                quant_config,
-+            )
-+            self.dfly.bind_target(self.model.embed_tokens, self.lm_head)
 +
 +    @torch.no_grad()
 +    def forward(self, input_ids, positions, forward_batch, input_embeds=None, **kwargs):
@@ -17451,8 +17416,6 @@ index 00000000..56981720
 +            positions = forward_batch.mrope_positions
 +            if _mrope_rows_are_equal(forward_batch.forward_mode):
 +                positions = positions[0]
-+        if self.dfly is not None and forward_batch.forward_mode.is_target_verify():
-+            self.dfly.draft_into_verify(input_ids, positions, forward_batch)
 +        if self.is_mrope_enabled and input_embeds is None:
 +            mm_pad_ids = self._mm_pad_ids(forward_batch, input_ids.device)
 +            input_embeds = prepare_mm_inputs(
@@ -17531,10 +17494,11 @@ index 00000000..56981720
 +        for module in self.model.modules():
 +            if isinstance(module, (FlashIndexPool, FlashEngram)):
 +                module.refresh_projection_cache()
++            elif isinstance(module, HYV4HCLayer):
++                refresh_hc_fn(module.hc_pre.hc_fn.weight)
 +
 +    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
 +        model = self.model
-+        dfly_weights = []
 +
 +        vision_weights = []
 +
@@ -17546,13 +17510,7 @@ index 00000000..56981720
 +                            (name.removeprefix("vit."), loaded_weight)
 +                        )
 +                    continue
-+                if name.startswith("model.dfly_layers."):
-+                    if self.dfly is not None:
-+                        dfly_weights.append(
-+                            (name.removeprefix("model.dfly_layers."), loaded_weight)
-+                        )
-+                    continue
-+                if name.startswith("model.mtp_layers."):
++                if name.startswith(("model.dfly_layers.", "model.mtp_layers.")):
 +                    continue
 +                if ".engram_layer." in name:
 +                    self._load_engram(name, loaded_weight)
@@ -17577,8 +17535,6 @@ index 00000000..56981720
 +        self.do_load_weights(mapped_weights())
 +        if self.visual is not None:
 +            self.visual.load_weights(vision_weights)
-+        if self.dfly is not None and dfly_weights:
-+            self.dfly.load_weights(dfly_weights)
 +        if model.engram_hasher is not None and not model.engram_hasher._loaded:
 +            raise ValueError("Hy4-Flash checkpoint is missing the Engram lookup_table")
 +
@@ -17607,7 +17563,7 @@ index 00000000..56981720
 +EntryClass = [HYV4FlashForConditionalGeneration]
 diff --git a/python/sglang/srt/models/hunyuan_v4_vl.py b/python/sglang/srt/models/hunyuan_v4_vl.py
 new file mode 100644
-index 00000000..2047e449
+index 0000000..2047e44
 --- /dev/null
 +++ b/python/sglang/srt/models/hunyuan_v4_vl.py
 @@ -0,0 +1,376 @@
@@ -17989,7 +17945,7 @@ index 00000000..2047e449
 +        return loaded
 diff --git a/python/sglang/srt/multimodal/processors/hy_v4_vl.py b/python/sglang/srt/multimodal/processors/hy_v4_vl.py
 new file mode 100644
-index 00000000..5bc09659
+index 0000000..5bc0965
 --- /dev/null
 +++ b/python/sglang/srt/multimodal/processors/hy_v4_vl.py
 @@ -0,0 +1,385 @@
@@ -18378,15 +18334,3 @@ index 00000000..5bc09659
 +            mrope_positions=mrope_positions,
 +            mrope_position_delta=mrope_position_delta,
 +        )
-diff --git a/python/sglang/srt/server_args.py b/python/sglang/srt/server_args.py
-index 0683990c..d13772f1 100644
---- a/python/sglang/srt/server_args.py
-+++ b/python/sglang/srt/server_args.py
-@@ -361,6 +361,7 @@ class ServerArgs:
-         "Cosmos3ForConditionalGeneration",
-         "Cosmos3EdgeForConditionalGeneration",
-         "Gemma4ForConditionalGeneration",
-+        "HYV4FlashForConditionalGeneration",
-     )
-
-     # The attention-backend allow-list is enforced via

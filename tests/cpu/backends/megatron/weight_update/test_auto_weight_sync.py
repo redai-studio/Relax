@@ -458,7 +458,7 @@ def test_expert_eligibility_uses_full_buffer_instead_of_per_owner_quota(monkeypa
     from relax.backends.megatron.weight_update import hf_weight_iterator_bridge as bridge
 
     converter = SimpleNamespace(init_tasks=Mock(), can_convert=Mock())
-    info = SimpleNamespace(name="expert", src_rank=0, size=size, dtype=torch.bfloat16)
+    info = SimpleNamespace(name="expert", src_rank=0, size=size, dtype=torch.bfloat16, attrs={})
     monkeypatch.setattr(bridge, "BridgeConverter", lambda **kwargs: converter)
     monkeypatch.setattr(bridge, "_build_param_info_buckets", lambda *args, **kwargs: ([[info]], [], {}, {}))
     monkeypatch.setattr(bridge.torch.cuda, "is_available", lambda: True)

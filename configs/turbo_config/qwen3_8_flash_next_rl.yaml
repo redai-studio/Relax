@@ -1,0 +1,160 @@
+model:
+  # FP32 master weights (Megatron parity): the optimizer steps on FP32 sharded
+  # params while fsdp_plan.param_dtype=bf16 keeps compute in BF16. A bf16 master
+  # rounds most lr=1e-6-scale AdamW updates to zero.
+  torch_dtype: fp32
+  num_hidden_layers: null
+  ple_layer_ids:
+  - 2
+  mtp_num_layers: 1
+  mtp_loss_scaling_factor: 0.2
+
+optimizer:
+  optimizer_type: AdamWSwap
+  clip_grad_keep_on_device: true
+  state_keys: ["exp_avg", "exp_avg_sq"]
+  prefetch_states_at_backward: null
+  backend: local
+  weight_decay: 0.1
+  adam_beta1: 0.9
+  adam_beta2: 0.98
+  adam_epsilon: 1e-8
+  lr: 1.0e-6
+  warmup_ratio: 0.0
+  lr_scheduler_type: "CosineAnnealingLR"
+  min_lr: 1.0e-6
+  clip_grad: 1.0
+  clip_grad_norm_type: 2.0
+
+# --- Run Configuration ---
+run:
+  manual_gc_interval: 20
+  seed: 1234
+  # Relax drives the step count; max_steps <= 0 spans one optimizer step
+  # per rollout (T_max = --num-rollout for SFT).
+  max_steps: -1
+  logging_steps: 1
+
+# --- Distributed Configuration ---
+distributed:
+  data_parallel_size: 1
+  fully_shard_parallel_size: 256
+  tensor_parallel_size: 1
+  ulysses_parallel_size: 4
+  expert_parallel_size: 16
+  expert_fully_shard_parallel_size: 16
+  expert_data_parallel_size: 1
+
+  # --- FSDP Plan ---
+  fsdp_plan:
+    ignored_modules:
+      # Parent PLE module stays FSDP-ignored under VP too: the ngram_embedding
+      # child is VP-sharded on device and managed by vp_plan (mjy reference
+      # config keeps this entry with VP enabled).
+      - model.language_model.layers.1.ple.ple_embedding
+    apply_modules:
+      model.visual:
+        {}
+      model.visual.blocks.{*}:
+        {}
+      model.language_model.embed_tokens:
+        {}
+      model.language_model:
+        {}
+      model.language_model.layers.{*}:
+        {}
+      mtp:
+        {}
+      mtp.hyper_connection_mixer:
+        {}
+      mtp.layers.{*}:
+        {}
+      mtp.layers.{*}.self_attn:
+        {}
+      lm_head:
+        {}
+    param_dtype: "bf16"
+    reduce_dtype: "fp32"
+    output_dtype: "bf16"
+    cast_forward_inputs: true
+    # SFT mode has no weight sync (no colocate engines), so CPU offload of
+    # params/optimizer/gradients is safe and frees NPU memory for the
+    # [positions, vocab] logits. GRPO colocate MUST keep this false — weight
+    # sync requires training weights resident on NPU.
+    cpu_offload: false
+    pin_memory: false
+    num_to_forward_prefetch: 1
+    num_to_backward_prefetch: 1
+    hook_modules:
+      - model.language_model.layers.{*}
+      - mtp.layers.{*}
+    fsdp_implementation: "native"
+
+  cp_plan:
+    ulysses_function_patches:
+      - target_functions:
+          - transformers.models.qwen4_exp.modeling_qwen4_exp.Qwen4ExpTextAttention.forward
+        type: qsa
+      - target_functions:
+          - transformers.models.qwen4_exp.modeling_qwen4_exp.Qwen4ExpTextGatedDeltaNet.forward
+        type: gated_delta_net
+    loss_function_patches:
+      - target_functions:
+          - transformers.loss.loss_utils.ForCausalLMLoss
+        type: causal_lm_loss
+    qsa_cp_query_chunk_size: null # QSA query rows per CP attention chunk; null uses the model default.
+    qsa_sparse_gather: false # Whether to gather only QSA-selected K/V tokens across the CP group.
+
+  # --- Expert Parallel Plan ---
+  ep_plan:
+    apply_modules:
+      - model.language_model.layers.{*}.mlp.experts
+      - mtp.layers.{*}.mlp.experts
+    dispatcher: "chunkmoe"
+    moe_num_chunks: 8
+    reuse_dispatch_splits: true
+    use_fused_ops: true
+    apply_efsdp_modules:
+      - model.language_model.layers.{*}.mlp.experts
+      - mtp.layers.{*}.mlp.experts
+
+# --- Memory Configuration ---
+memory:
+  recompute: true
+  recompute_plan:
+    - model.visual.blocks.{*}
+    - model.language_model.layers.{*}
+    - mtp.layers.{*}
+  chunk_batch: false
+  chunk_loss: true
+  chunk_loss_size: 512
+  swap_activation: false
+  swap_activation_plan:
+    apply_modules:
+      - model.language_model.layers.{*}
+
+# --- Quantization Configuration ---
+quantization:
+  quantization_plan: null
+relax_performance:
+  qhc_implementation: ascendc
+  rmsnormgated_implementation: triton
+  gdn_implementation: ascendc
+  causal_conv1d_implementation: ascendc
+  qsa_indexer_implementation: ascendc
+  qsa_id2mask_implementation: triton
+  attention_implementation: ascendc_grouped
+  qsa_triton_validate_prefix_mask: false
+  skip_flash_attn_recompute: false
+  adamw_fused: false
+  rmsnorm_implementation: triton
+  # moe_implementation: megamoe
+  token_chunk_size: 0
+  vision_frame_chunk_size: 4096
+  vision_load_balance: true
+  gdn_grouped_qk: true
+  use_packing: true
+  grouped_rmsnorm_implementation: native # Included in fused QHC.
+  skip_gdn_recompute: false
+  adamw_foreach: null # Mutually exclusive with fused AdamW when true.
+  qsa_triton_query_chunk_size: 0 # Only used by the Triton indexer.

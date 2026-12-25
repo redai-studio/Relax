@@ -70,7 +70,7 @@ class KernelCacheConfig:
         }
 
     @classmethod
-    def from_dict(cls, value: dict[str, Any]) -> "KernelCacheConfig":
+    def from_dict(cls, value: dict[str, Any]) -> KernelCacheConfig:
         return cls(
             shared_dir=str(value["shared_dir"]),
             local_dir=str(value["local_dir"]),

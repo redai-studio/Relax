@@ -123,7 +123,7 @@ datasets:
     weight: 0.3
 ```
 
-在生成式 SFT 中混入纯文本文档时，给对应源添加 `format: raw_text`。该源每行读取一篇 `text` 文档，沿用 raw CPT 的分词、EOS 和全文监督规则。其他源继续使用 SFT 的字段、模板和监督设置，可包含图片。使用内置超长处理策略，保持 `--sft-training-mode sft`。
+在生成式 SFT 中混入纯文本文档时，给对应源添加 `format: raw_text`。该源每行读取一篇 `text` 文档，沿用 raw CPT 的分词、EOS 和全文监督规则。其他源继续使用 SFT 的字段、模板和监督设置，可包含图片。使用内置超长处理策略，保持 `--sft-training-mode sft`。使用 `--eval-size` 切分时，纯文本参与验证损失计算，对话生成评测会跳过这些文档。偏好训练不支持 `raw_text` 源。
 
 ```yaml
 datasets:

@@ -337,8 +337,7 @@ def _matches_nccl_ib_hca(hca_name: str, nccl_ib_hca: str, port: str | None = Non
 
     def _hit(tok: str) -> bool:
         exact = list_exact or tok.startswith("=")
-        if tok.startswith("="):
-            tok = tok[1:]
+        tok = tok.removeprefix("=")
         if ":" in tok:
             base, req_port = tok.split(":", 1)
         else:
@@ -503,14 +502,19 @@ def create_nixl_agent(name_prefix: str, *, device: torch.device | None = None) -
     plugins = agent.get_plugin_list()
     # UCX cannot connect to AWS EFA devices selected by PCIe affinity.
     # Respect explicit device selection on mixed-fabric hosts.
-    if (
+    use_efa = (
         "LIBFABRIC" in plugins
         and not os.environ.get("UCX_NET_DEVICES", "").strip()
         and not os.environ.get("NCCL_IB_HCA", "").strip()
         and _has_active_efa()
-    ):
+    )
+    if use_efa:
         agent.create_backend("LIBFABRIC", {})
-        return agent
+        if "UCX" not in plugins:
+            return agent
+        # Keep a common transport with UCX-only peers. Do not pin UCX to
+        # an EFA device picked by the RDMA affinity heuristic.
+        device = None
     if "UCX" not in plugins:
         raise RuntimeError("NIXL UCX backend is required for Shard P2P")
     agent.create_backend("UCX", {"engine_config": build_ucx_engine_config(device)})

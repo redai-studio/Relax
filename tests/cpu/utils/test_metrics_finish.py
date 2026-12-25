@@ -7,7 +7,7 @@ import asyncio
 import threading
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict
+from typing import Any
 from unittest.mock import Mock
 
 
@@ -21,7 +21,7 @@ def _finish_method():
     method = next(
         node for node in service.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "finish_tracking"
     )
-    namespace = {"Any": Any, "Dict": Dict, "asyncio": asyncio, "logger": Mock(), "wandb": Mock()}
+    namespace = {"Any": Any, "Dict": dict, "asyncio": asyncio, "logger": Mock(), "wandb": Mock()}
     exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), namespace)
     return namespace
 

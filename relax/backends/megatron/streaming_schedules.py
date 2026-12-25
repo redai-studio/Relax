@@ -23,7 +23,7 @@ PP > 1 correctness:
 """
 
 import contextlib
-from typing import Iterator, List, Optional, Union
+from typing import Iterator, List, Optional
 
 import torch
 from megatron.core import parallel_state
@@ -53,8 +53,8 @@ logger = get_logger(__name__)
 def streaming_forward_backward_no_pipelining(
     *,
     forward_step_func,
-    data_iterator: Union[Iterator, List[Iterator]],
-    model: Union[torch.nn.Module, List[torch.nn.Module]],
+    data_iterator: Iterator | List[Iterator],
+    model: torch.nn.Module | List[torch.nn.Module],
     num_microbatches: int,  # ignored — iterator drives the count
     seq_length: int,  # unused
     micro_batch_size: int,  # unused
@@ -190,8 +190,8 @@ def streaming_forward_backward_no_pipelining(
 def streaming_forward_backward_pipelining_without_interleaving(
     *,
     forward_step_func,
-    data_iterator: Union[Iterator, List[Iterator]],
-    model: Union[torch.nn.Module, List[torch.nn.Module]],
+    data_iterator: Iterator | List[Iterator],
+    model: torch.nn.Module | List[torch.nn.Module],
     num_microbatches: int,  # ignored — iterator drives the count
     seq_length: int,
     micro_batch_size: int,

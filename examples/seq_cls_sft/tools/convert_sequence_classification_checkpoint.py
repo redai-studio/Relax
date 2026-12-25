@@ -18,13 +18,17 @@ import json
 import os
 import shutil
 import sys
+from collections.abc import Iterable
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterable
+from typing import TYPE_CHECKING, Any
 
 import safetensors.torch as safetensors_torch
-import torch
 from safetensors import safe_open
+
+
+if TYPE_CHECKING:
+    import torch
 
 
 RELAX_ROOT = str(Path(__file__).resolve().parents[3])

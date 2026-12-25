@@ -1930,6 +1930,84 @@ def test_gemma4_real_processor_image_expansion_aligns_without_token_types():
     assert expanded["input_ids"][0][output.bool()].tolist() == [tokenizer.convert_tokens_to_ids("A")]
 
 
+def test_qwen4_mapped_null_supervision_preserves_explicit_flags(tmp_path, monkeypatch):
+    monkeypatch.setattr(streaming_module, "qwen4_chat_encoder", lambda tokenizer: _FakeTokenizer)
+    path = tmp_path / "mapped.jsonl"
+    row = {
+        "messages": [
+            {"role": "user", "content": "Q"},
+            {"role": "assistant", "content": "A", "supervise": None, "loss": None},
+            {"role": "assistant", "content": "B", "supervise": False, "loss": True},
+            {"role": "assistant", "content": "C", "supervise": None, "loss": 0},
+            {"role": "assistant", "content": "D", "supervise": True},
+        ],
+        "message_loss_mask": None,
+    }
+    _write_jsonl(path, [row])
+    dataset = SFTStreamingDataset(
+        str(path),
+        tokenizer=_FakeTokenizer(),
+        prompt_key="messages",
+        conversation_key_map={"supervise": "learn"},
+        prefetch_max_cached=0,
+    )
+    sample = dataset.get_canonical_sample(0)
+    assert [message.learn for message in sample.messages] == [False, True, False, False, True]
+
+
+@pytest.mark.parametrize(("field", "excluded"), [("learn", False), ("loss", False), ("step_loss_mask", 0)])
+def test_streaming_parquet_preserves_native_and_aliased_supervision(tmp_path, monkeypatch, field, excluded):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    monkeypatch.setattr(streaming_module, "qwen4_chat_encoder", lambda tokenizer: _FakeTokenizer)
+    path = tmp_path / "mixed.parquet"
+    messages = [
+        {"role": "user", "content": "Q"},
+        {"role": "assistant", "content": "A", field: excluded},
+        {"role": "assistant", "content": "B", "supervise": excluded},
+        {"role": "assistant", "content": "C"},
+    ]
+    pq.write_table(pa.Table.from_pylist([{"messages": messages}]), path)
+    dataset = SFTStreamingDataset(
+        str(path),
+        tokenizer=_FakeTokenizer(),
+        prompt_key="messages",
+        conversation_key_map={"supervise": field},
+        prefetch_max_cached=0,
+    )
+    sample = dataset.get_canonical_sample(0)
+    assert [message.learn for message in sample.messages] == [False, False, False, True]
+
+
+@pytest.mark.parametrize(
+    ("strategy", "mask"),
+    [
+        ("truncate_right", [0, 0, 0, 0, 1, 1]),
+        ("truncate_left", [0, 0, 1, 0, 0, 0]),
+        ("skip", [0, 0, 0, 0, 0, 0]),
+    ],
+)
+def test_qwen4_checks_next_token_targets_after_oversize_policy(tmp_path, monkeypatch, strategy, mask):
+    path = tmp_path / "oversize.jsonl"
+    _write_jsonl(path, [{"input": [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "A"}]}])
+    # Supply the checkpoint tokenizer's output at the renderer boundary.
+    monkeypatch.setattr(streaming_module, "qwen4_chat_encoder", lambda tokenizer: _FakeTokenizer)
+    monkeypatch.setattr(
+        streaming_module,
+        "render_with_loss_mask",
+        lambda *args, **kwargs: (torch.arange(len(mask)), torch.tensor(mask)),
+    )
+    dataset = SFTStreamingDataset(
+        str(path), tokenizer=_FakeTokenizer(), capacity=4, oversize_strategy=strategy, prefetch_max_cached=0
+    )
+    if strategy == "skip":
+        assert dataset._process_one(0) is None
+    else:
+        with pytest.raises(ValueError, match="no supervised assistant tokens"):
+            dataset._process_one(0)
+
+
 def test_message_loss_mask_preserves_selected_assistant_round(tmp_path):
     path = tmp_path / "selected.jsonl"
     row = {
@@ -2472,9 +2550,7 @@ def test_mix_chat_and_raw_text_without_template_leakage(tmp_path, prefetch):
     _write_jsonl(tmp_path / "docs.jsonl", [{"text": " x\n"}, {"text": "Z\0"}])
     config = tmp_path / "mix.yaml"
     config.write_text(
-        "datasets:\n"
-        "  chat: {path: chat.jsonl, weight: 1}\n"
-        "  docs: {path: docs.jsonl, weight: 2, format: raw_text}\n"
+        "datasets:\n  chat: {path: chat.jsonl, weight: 1}\n  docs: {path: docs.jsonl, weight: 2, format: raw_text}\n"
     )
     ds = SFTStreamingDataset(str(config), tokenizer=Tokenizer(), prompt_key="messages", prefetch_max_cached=prefetch)
     try:
@@ -2493,6 +2569,8 @@ def test_mix_chat_and_raw_text_without_template_leakage(tmp_path, prefetch):
 
 
 def test_raw_text_mixture_obeys_cpt_capacity_and_rejects_images(tmp_path):
+    from relax.engine.sft.dataset.preference import PreferenceStreamingDataset
+
     from .test_cpt import TextTokenizer
 
     _write_jsonl(tmp_path / "docs.jsonl", [{"text": "ab"}, {"text": "x", "images": ["x.png"]}])
@@ -2511,5 +2589,7 @@ def test_raw_text_mixture_obeys_cpt_capacity_and_rejects_images(tmp_path):
     assert ds.get_batch_in_order(0, 1)[0].tokens.tolist() == [97, 98, 0]
     with pytest.raises(ValueError, match="text-only CPT"):
         ds.get_batch_in_order(1, 1)
+    with pytest.raises(ValueError, match="Preference training"):
+        PreferenceStreamingDataset(path=str(config), prefetch_max_cached=0)
     with pytest.raises(ValueError, match="causal LM SFT"):
         SFTStreamingDataset(str(config), training_mode="cpt", prefetch_max_cached=0)

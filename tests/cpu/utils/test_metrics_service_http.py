@@ -1,14 +1,14 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Opt-in CPU Serve smoke test, isolated from any existing Ray cluster.
+"""CPU tests for metrics service discovery and its HTTP scrape surface.
 
-Run with RUN_METRICS_SERVE_SMOKE=1 pytest
-tests/cpu/utils/test_metrics_service_http.py.
+The HTTP smoke test runs in a subprocess with its own local Ray runtime.
 """
 
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -43,7 +43,6 @@ async def test_metrics_service_discovery_cancels_timed_out_serve_request(monkeyp
     response.cancel.assert_called_once()
 
 
-@pytest.mark.skipif(os.environ.get("RUN_METRICS_SERVE_SMOKE") != "1", reason="Opt-in local CPU Ray Serve smoke test")
 def test_metrics_service_http_scrapes_sglang_without_redirects():
     root = Path(__file__).resolve().parents[3]
     result = subprocess.run(
@@ -57,9 +56,10 @@ def test_metrics_service_http_scrapes_sglang_without_redirects():
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def _run_serve_smoke() -> None:
+def _run_serve_smoke(ray_temp_dir: str) -> None:
     import socket
     import threading
+    import uuid
     from argparse import Namespace
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -67,6 +67,7 @@ def _run_serve_smoke() -> None:
     import ray
     from prometheus_client import CONTENT_TYPE_LATEST
     from prometheus_client.parser import text_string_to_metric_families
+    from prometheus_client.samples import Sample
     from ray import serve
 
     from relax.utils.metrics.service import MetricsService
@@ -103,20 +104,32 @@ def _run_serve_smoke() -> None:
                 "observation": {"complete": True, "issues": []},
             }
 
-    def metric_value(response: httpx.Response, name: str) -> float:
+    def metric_sample(response: httpx.Response, name: str) -> Sample:
         return next(
-            sample.value
+            sample
             for family in text_string_to_metric_families(response.text)
             for sample in family.samples
             if sample.name == name
         )
 
-    # Select an unused local port; never connect to or shut down an existing cluster.
-    with socket.socket() as port_socket:
-        port_socket.bind(("127.0.0.1", 0))
-        port = port_socket.getsockname()[1]
+    def metric_value(response: httpx.Response, name: str) -> float:
+        return metric_sample(response, name).value
+
     try:
-        ray.init(address="local", num_cpus=2, num_gpus=0, include_dashboard=False)
+        # Own an isolated local cluster with a unique namespace; never touch an existing one.
+        ray.init(
+            address="local",
+            namespace=f"metrics-serve-smoke-{uuid.uuid4().hex}",
+            _temp_dir=ray_temp_dir,
+            num_cpus=2,
+            num_gpus=0,
+            object_store_memory=256 * 1024 * 1024,
+            include_dashboard=False,
+        )
+        # Select an unused local port immediately before Serve binds it.
+        with socket.socket() as port_socket:
+            port_socket.bind(("127.0.0.1", 0))
+            port = port_socket.getsockname()[1]
         serve.start(http_options={"host": "127.0.0.1", "port": port})
         serve.run(
             MetricsService.options(ray_actor_options={"num_cpus": 0.1}).bind(None, None, Namespace()),
@@ -137,9 +150,11 @@ def _run_serve_smoke() -> None:
                 assert response.status_code == 200, response.text
                 assert "location" not in response.headers
                 assert response.headers["content-type"] == CONTENT_TYPE_LATEST
-                assert metric_value(response, "sglang:num_running_reqs") == 7
+                running_reqs = metric_sample(response, "sglang:num_running_reqs")
+                assert running_reqs.value == 7
+                assert running_reqs.labels["relax_engine"] == engine_url
+                assert running_reqs.labels["tp_rank"] == "0"
                 assert metric_value(response, "relax_sglang_scrape_success") == 1
-                assert f'relax_engine="{engine_url}"' in response.text
 
             assert client.get("/metrics/health").json()["status"] == "healthy"
             response = client.post("/metrics/log_metric", json={"step": 1, "metric_name": "loss", "metric_value": 0.5})
@@ -155,4 +170,6 @@ def _run_serve_smoke() -> None:
 
 
 if __name__ == "__main__" and "--serve-smoke" in sys.argv:
-    _run_serve_smoke()
+    # A short, unique runtime path also isolates Ray's sockets and discovery files.
+    with tempfile.TemporaryDirectory(prefix="metrics-serve-ray-", dir="/tmp") as ray_temp_dir:
+        _run_serve_smoke(ray_temp_dir)

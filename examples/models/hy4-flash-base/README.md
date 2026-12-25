@@ -69,7 +69,7 @@ bash scripts/entrypoint/ray-job.sh "$SCRIPT" peak
 
 长轨迹将最后一个参数换成 `256k` 或 `1m`。三档默认使用 TP1、PP2、CP16、EP8。可以用 `GLOBAL_BATCH_SIZE` 和 `NUM_ROLLOUT` 覆盖批量和步数。自定义上下文仍用 `packed` 配合 `SEQ_LENGTH`。256K 对图像展开后超长的样本整条跳过，1M 沿用长轨迹测试的 `keep` 策略，超长样本可能导致显存不足，启动前先核对长度分布。
 
-`peak` 默认开启梯度归约重叠，可用 `--no-overlap-grad-reduce` 关闭。脚本先校准 1 步，按层汇总各专家的路由次数。校准成功后从原始基座重新开始，按 LPT 分配专家，同时重排门控权重、校正偏置和两组专家权重。统计文件保存在 `$SAVE_DIR/$EXP_NAME-calibration/loads.json`。同一基座和相近数据分布可在 `peak` 后加 `--expert-loads /path/to/loads.json` 跳过校准。专家重排可能改变并列分数的选取和浮点归约顺序。
+`peak` 默认开启梯度归约重叠，可用 `--no-overlap-grad-reduce` 关闭。自动校准要求全层重算，使用 selective 重算时请传入已有的 `--expert-loads`。脚本先校准 1 步，按层汇总各专家的路由次数。校准成功后从原始基座重新开始，按 LPT 分配专家，同时重排门控权重、校正偏置和两组专家权重。统计文件保存在 `$SAVE_DIR/$EXP_NAME-calibration/loads.json`。同一基座和相近数据分布可在 `peak` 后加 `--expert-loads /path/to/loads.json` 跳过校准。专家重排可能改变并列分数的选取和浮点归约顺序。
 
 默认每张图最多 256 个合并网格 token，另计行末标记。用 `--image-max-token-num 4096` 放宽到基座的像素上限，仍需按图像网格对齐。切换预算后重新核对样本长度和覆盖率。
 

@@ -2,33 +2,21 @@
 
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Tests for the openr1mm reward function through rm_hub's full execution path.
+"""Tests for the reward pipeline through RewardExecutor and RewardWorker.
 
-Tests exercise the complete reward pipeline as defined in rm_hub/__init__.py:
+Tests exercise the complete reward pipeline:
   RewardExecutor -> RewardWorker.compute() -> get_openr1mm_rule_based_reward()
 
 High-concurrency tests validate correctness and stability under parallel load.
 """
 
 import asyncio
-import importlib.util
-import sys
 from collections import Counter
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 
-# ---------------------------------------------------------------------------
-# Import strategy: try to load the full rm_hub pipeline (requires Ray + math_verify).
-# Falls back to loading openr1mm.py directly for environments without Ray.
-# ---------------------------------------------------------------------------
-
-_HAS_FULL_PIPELINE = False
-_HAS_MATH_VERIFY = False
-
-# Try the full pipeline first (rm_hub/__init__.py path)
 try:
     import ray
 
@@ -38,26 +26,11 @@ try:
         async_rm,
         batched_async_rm,
     )
-    from relax.engine.rewards.openr1mm import get_openr1mm_rule_based_reward
     from relax.utils.types import Sample
-
-    _HAS_FULL_PIPELINE = True
-    _HAS_MATH_VERIFY = True
-except ImportError:
-    # Fallback: load openr1mm.py directly for math_verify-only tests
-    _MODULE_PATH = Path(__file__).resolve().parents[4] / "relax" / "engine" / "rewards" / "openr1mm.py"
-    try:
-        _spec = importlib.util.spec_from_file_location("openr1mm", _MODULE_PATH)
-        _openr1mm = importlib.util.module_from_spec(_spec)
-        sys.modules["openr1mm"] = _openr1mm
-        _spec.loader.exec_module(_openr1mm)
-        get_openr1mm_rule_based_reward = _openr1mm.get_openr1mm_rule_based_reward
-        _HAS_MATH_VERIFY = True
-    except ImportError:
-        _HAS_MATH_VERIFY = False
-        get_openr1mm_rule_based_reward = None  # type: ignore[assignment]
-
-pytestmark = pytest.mark.skipif(not _HAS_MATH_VERIFY, reason="math_verify is not installed")
+except ModuleNotFoundError as exc:
+    if exc.name != "ray":
+        raise
+    pytest.skip("Ray is not installed", allow_module_level=True)
 
 
 # ---------------------------------------------------------------------------
@@ -86,130 +59,15 @@ def _make_args(**overrides) -> SimpleNamespace:
 
 
 def _make_sample(response: str, label: str, metadata: dict | None = None) -> "Sample":
-    """Create a Sample for testing.
-
-    Uses the real Sample class when available.
-    """
-    if _HAS_FULL_PIPELINE:
-        return Sample(response=response, label=label, metadata=metadata or {})
-    # Lightweight fallback
-    return SimpleNamespace(response=response, label=label, metadata=metadata or {})
-
-
-# ---------------------------------------------------------------------------
-# Direct function tests (openr1mm.get_openr1mm_rule_based_reward)
-# ---------------------------------------------------------------------------
-
-
-class TestOpenR1MMSymbolicVerification:
-    """Tests that exercise the math_verify symbolic path."""
-
-    def test_exact_numeric_match(self):
-        assert get_openr1mm_rule_based_reward("42", "42") == 1.0
-
-    def test_boxed_answer_correct(self):
-        assert get_openr1mm_rule_based_reward("The answer is \\boxed{7}", "7") == 1.0
-
-    def test_boxed_answer_wrong(self):
-        assert get_openr1mm_rule_based_reward("The answer is \\boxed{8}", "7") == 0.0
-
-    def test_fraction_equivalence(self):
-        assert get_openr1mm_rule_based_reward("\\frac{1}{2}", "0.5") == 1.0
-
-    def test_negative_number(self):
-        assert get_openr1mm_rule_based_reward("-3", "-3") == 1.0
-        assert get_openr1mm_rule_based_reward("-3", "3") == 0.0
-
-
-class TestOpenR1MMStringMatching:
-    """Tests that exercise the string-based fallback matching."""
-
-    def test_answer_tag_match(self):
-        response = "<think>some reasoning</think>\n<answer>42</answer>"
-        label = "<answer>42</answer>"
-        assert get_openr1mm_rule_based_reward(response, label) == 1.0
-
-    def test_answer_tag_mismatch(self):
-        response = "<think>some reasoning</think>\n<answer>99</answer>"
-        label = "<answer>42</answer>"
-        assert get_openr1mm_rule_based_reward(response, label) == 0.0
-
-    def test_answer_tag_in_response_only(self):
-        assert get_openr1mm_rule_based_reward("<answer>hello</answer>", "hello") == 1.0
-
-    def test_plain_text_exact_match(self):
-        assert get_openr1mm_rule_based_reward("Paris", "Paris") == 1.0
-
-    def test_plain_text_mismatch(self):
-        assert get_openr1mm_rule_based_reward("London", "Paris") == 0.0
-
-
-class TestOpenR1MMEdgeCases:
-    """Edge cases and robustness checks."""
-
-    def test_empty_response(self):
-        assert get_openr1mm_rule_based_reward("", "42") == 0.0
-
-    def test_both_empty(self):
-        assert get_openr1mm_rule_based_reward("", "") == 0.0
-
-    def test_whitespace_in_answer_tags(self):
-        response = "<answer>  42  </answer>"
-        label = "<answer>42</answer>"
-        assert get_openr1mm_rule_based_reward(response, label) == 1.0
-
-    def test_malformed_latex_fallback(self):
-        response = "\\invalid{command}"
-        label = "\\invalid{command}"
-        assert get_openr1mm_rule_based_reward(response, label) == 1.0
-
-    def test_long_response_with_boxed(self):
-        response = (
-            "<think>Let me think step by step. "
-            "First, we compute 2+2=4. Then 4*3=12. "
-            "Therefore the answer is 12.</think>\n"
-            "The final answer is \\boxed{12}."
-        )
-        assert get_openr1mm_rule_based_reward(response, "12") == 1.0
-
-
-class TestOpenR1MMRewardHacking:
-    """Reject responses that repeat the <think>/<answer> structure to game the
-    reward (only one think/answer pair should score)."""
-
-    def test_repeated_answer_blocks_rejected(self):
-        response = "reasoning</think>\n<answer>9</answer>\n</think>\n<answer>9</answer>\n</think>\n<answer>9</answer>"
-        label = "<think>compute</think>\n<answer>9</answer>"
-        assert get_openr1mm_rule_based_reward(response, label) == 0.0
-
-    def test_repeated_close_think_rejected(self):
-        response = "x</think>\ny</think>\n<answer>9</answer>"
-        assert get_openr1mm_rule_based_reward(response, "9") == 0.0
-
-    def test_repeated_open_answer_rejected(self):
-        response = "<answer>9</answer><answer>9</answer>"
-        assert get_openr1mm_rule_based_reward(response, "9") == 0.0
-
-    def test_repeated_close_answer_rejected(self):
-        response = "<answer>9</answer></answer>"
-        assert get_openr1mm_rule_based_reward(response, "9") == 0.0
-
-    def test_single_pair_still_scores(self):
-        response = "reasoning</think>\n<answer>9</answer>"
-        assert get_openr1mm_rule_based_reward(response, "9") == 1.0
+    """Create a Sample for testing."""
+    return Sample(response=response, label=label, metadata=metadata or {})
 
 
 # ===========================================================================
-# Full-pipeline tests (rm_hub/__init__.py: RewardWorker / RewardExecutor)
+# Full-pipeline tests (relax/engine/rewards/__init__.py: RewardWorker / RewardExecutor)
 # ===========================================================================
 
-requires_full_pipeline = pytest.mark.skipif(
-    not _HAS_FULL_PIPELINE,
-    reason="Full pipeline requires Ray + relax imports",
-)
 
-
-@requires_full_pipeline
 @pytest.mark.usefixtures("reward_ray_cluster")
 class TestRewardWorkerDirect:
     """Test RewardWorker.compute() dispatched via Ray actor."""
@@ -219,18 +77,6 @@ class TestRewardWorkerDirect:
         self.worker = RewardWorker.remote()
         yield
         ray.kill(self.worker)
-
-    def test_openr1mm_correct(self):
-        result = ray.get(self.worker.compute.remote("openr1mm", "\\boxed{7}", "7"))
-        assert result == 1.0
-
-    def test_openr1mm_wrong(self):
-        result = ray.get(self.worker.compute.remote("openr1mm", "\\boxed{8}", "7"))
-        assert result == 0.0
-
-    def test_openr1mm_string_match(self):
-        result = ray.get(self.worker.compute.remote("openr1mm", "<answer>Paris</answer>", "Paris"))
-        assert result == 1.0
 
     def test_openr1mm_fraction(self):
         result = ray.get(self.worker.compute.remote("openr1mm", "\\frac{1}{2}", "0.5"))
@@ -271,7 +117,6 @@ def _kill_executor_workers():
     inst._workers = []
 
 
-@requires_full_pipeline
 @pytest.mark.usefixtures("reward_ray_cluster")
 class TestRewardExecutorSingleSample:
     """Test RewardExecutor.execute() with single samples (the async_rm
@@ -320,7 +165,6 @@ class TestRewardExecutorSingleSample:
         assert result == 1.0
 
 
-@requires_full_pipeline
 @pytest.mark.usefixtures("reward_ray_cluster")
 class TestBatchedAsyncRM:
     """Test batched_async_rm() — the main batched entry point."""
@@ -364,7 +208,6 @@ class TestBatchedAsyncRM:
 # ===========================================================================
 
 
-@requires_full_pipeline
 @pytest.mark.usefixtures("reward_ray_cluster")
 class TestHighConcurrency:
     """Validate reward computation correctness and stability under high

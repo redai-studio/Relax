@@ -132,7 +132,7 @@ def test_parse_gauge_same_name_still_summed():
 
 
 def test_parse_bucket_inf_label_preserved():
-    """The le=\"+Inf\" bucket must be retained (the [^\"]+ pattern matches.
+    """The le="+Inf" bucket must be retained (the [^"]+ pattern matches.
 
     +Inf).
     """

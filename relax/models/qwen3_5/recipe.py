@@ -88,18 +88,20 @@ def before_step(args: Any, rollout_id: int, step_id: int, model: list, optimizer
     from megatron.core import mpu, tensor_parallel
     from megatron.core.transformer.attention import SelfAttention
 
-    import relax.models.qwen3_5.expert_recompute as expert_recompute
-    import relax.models.qwen3_5.gdn_preprocessing as gdn_preprocessing
-    import relax.models.qwen3_5.gdn_recompute as gdn_recompute
-    import relax.models.qwen3_5.grouped_mlp as grouped_mlp
-    import relax.models.qwen3_5.kv_parallel as kv_parallel
-    import relax.models.qwen3_5.linear_cross_entropy as linear_cross_entropy
-    import relax.models.qwen3_5.projection_overlap as projection_overlap
-    import relax.models.qwen3_5.qkv_projection as qkv_projection
-    import relax.models.qwen3_5.rotary_embedding as rotary_embedding
     from relax.models.qwen3_5 import attention as attention
     from relax.models.qwen3_5 import attention_gate as attention_gate
     from relax.models.qwen3_5 import attention_value as attention_value
+    from relax.models.qwen3_5 import (
+        expert_recompute,
+        gdn_preprocessing,
+        gdn_recompute,
+        grouped_mlp,
+        kv_parallel,
+        linear_cross_entropy,
+        projection_overlap,
+        qkv_projection,
+        rotary_embedding,
+    )
     from relax.models.qwen3_5 import shared_expert as shared_expert
     from relax.models.qwen3_5.gdn_backend import install_gdn
     from relax.models.qwen3_5.grad_norm import install_norm_guard
@@ -114,7 +116,7 @@ def before_step(args: Any, rollout_id: int, step_id: int, model: list, optimizer
     dp_size = mpu.get_data_parallel_world_size(with_context_parallel=False)
     assert dp_size > 0 and dp_size % (args.expert_model_parallel_size // args.tensor_model_parallel_size) == 0
     assert args.global_batch_size > 0 and args.global_batch_size % dp_size == 0
-    assert tex.get_cublasLt_version() == 130300
+    assert tex.get_cublasLt_version() == grouped_mlp.CUBLASLT_VERSION
     assert args.qkv_format == "thd" and not getattr(args, "dynamic_context_parallel", False)
     assert not getattr(args, "overlap_moe_expert_parallel_comm", False)
     assert args.mtp_num_layers == 1 and args.cross_entropy_fusion_impl == "linear"

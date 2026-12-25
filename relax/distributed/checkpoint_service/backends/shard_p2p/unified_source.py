@@ -131,6 +131,33 @@ def clip_vocab_region(info_name: str, item: dict[str, Any], vocab_size: int | No
     return clipped
 
 
+def _expert_mapping(bridge_converter, name: str):
+    global_name = _normalize_global_name(name)
+    _, task = bridge_converter._lookup_task(global_name)
+    return task.mapping if task is not None else bridge_converter._lookup_mapping(global_name)[1]
+
+
+def iter_bridge_experts(
+    rank_buckets: list[list[tuple[str, torch.Tensor]]],
+    bridge_converter,
+    skip_names: frozenset[str],
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """Rebuild stacked expert tensors once, preserving rank order for ordinary per-expert mappings."""
+    for rank, bucket in enumerate(rank_buckets):
+        for index, (name, param) in enumerate(bucket):
+            if name in skip_names:
+                continue
+            if len(rank_buckets) == 1 or not getattr(
+                _expert_mapping(bridge_converter, name), "stacked_experts_by_ep", False
+            ):
+                yield name, param
+            elif rank == 0:
+                shards = [part[index] for part in rank_buckets]
+                if any(key != name or shard.shape != param.shape for key, shard in shards):
+                    raise ValueError(f"Inconsistent stacked EP shards for {name}")
+                yield name, torch.cat([shard for _, shard in shards], dim=0)
+
+
 def _stacked_expert_regions(
     name: str, value: torch.Tensor, hf: str, ep_rank: int, ep_size: int, num_experts: int
 ) -> list[dict[str, Any]]:
@@ -622,12 +649,7 @@ def _collect_direct_sources_core(
         if ".experts." in info_name:
             if value.dtype != torch.bfloat16:
                 continue
-            _, task = bridge_converter._lookup_task(_normalize_global_name(info_name))
-            mapping = (
-                task.mapping
-                if task is not None
-                else bridge_converter._lookup_mapping(_normalize_global_name(info_name))[1]
-            )
+            mapping = _expert_mapping(bridge_converter, info_name)
             if mapping is None:
                 continue
             if getattr(mapping, "stacked_experts_by_ep", False):

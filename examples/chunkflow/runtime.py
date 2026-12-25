@@ -3,9 +3,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Hashable
+from typing import TYPE_CHECKING
 
 from examples.chunkflow.state_store import ChunkState, StateStore, StateStoreError
+
+
+if TYPE_CHECKING:
+    from collections.abc import Hashable
 
 
 RUNTIME_ATTR = "chunkflow_runtime"

@@ -62,7 +62,6 @@ RewardValue = float | dict[str, Any] | None
 
 def stable_request_id(session_id: str, attempt: int = 1, *, invocation_id: str | None = None) -> str:
     """Derive a stable invocation-scoped id without exposing bearer values."""
-
     normalized = _non_empty_string(session_id, field_name="session_id")
     if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1:
         raise ProtocolValidationError("attempt must be an integer greater than or equal to 1")

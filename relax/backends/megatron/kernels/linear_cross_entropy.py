@@ -54,12 +54,11 @@ _KERNEL_IMPORT_ERROR: ImportError | None = None
 try:
     import cuda.bindings.driver as cuda
     import cutlass
-    import cutlass.cute as cute
-    import cutlass.pipeline as pipeline
     import cutlass.utils as cutlass_utils
     import cutlass.utils.blackwell_helpers as sm100_utils
     import triton
     import triton.language as tl
+    from cutlass import cute, pipeline
     from cutlass.cute.nvgpu import cpasync, tcgen05
     from cutlass.cute.runtime import from_dlpack
 
@@ -1139,7 +1138,8 @@ try:
                 block_vocab_left_idx: cutlass.Int64 = split_idx * self.vocab_per_split + pidn * self.epi_tile[1]
                 block_vocab_right_idx: cutlass.Int64 = min(
                     split_idx * self.vocab_per_split + (pidn + 1) * self.epi_tile[1],
-                    min((split_idx + 1) * self.vocab_per_split, problem_mnk[1]),
+                    (split_idx + 1) * self.vocab_per_split,
+                    problem_mnk[1],
                 )
                 num_n_subtiles: cutlass.Int64 = cute.ceil_div(
                     (block_vocab_right_idx - block_vocab_left_idx),

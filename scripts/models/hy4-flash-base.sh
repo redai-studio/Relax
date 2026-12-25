@@ -29,7 +29,7 @@ hy4_training_args() {
     shift
     cp_size="$default_cp"
     image_budget=256
-    local granularity=full
+    hy4_granularity=full
     EXTRA_ARGS=()
     while (( $# )); do
         case "$1" in
@@ -40,7 +40,7 @@ hy4_training_args() {
         case "$1" in
             --context-parallel-size=*) cp_size="${1#*=}" ;;
             --image-max-token-num=*) image_budget="${1#*=}" ;;
-            --recompute-granularity=*) granularity="${1#*=}" ;;
+            --recompute-granularity=*) hy4_granularity="${1#*=}" ;;
             *) EXTRA_ARGS+=("$1") ;;
         esac
         shift
@@ -62,9 +62,9 @@ hy4_training_args() {
         --calculate-per-token-loss
         --balance-data
         --colocate
-        --recompute-granularity "$granularity"
+        --recompute-granularity "$hy4_granularity"
     )
-    case "$granularity" in
+    case "$hy4_granularity" in
         full) PERF_ARGS+=(--recompute-method uniform --recompute-num-layers 1) ;;
         selective) PERF_ARGS+=(--recompute-modules core_attn) ;;
         *) echo "Expected full or selective recomputation" >&2; return 2 ;;
