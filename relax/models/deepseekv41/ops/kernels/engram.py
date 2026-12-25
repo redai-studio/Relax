@@ -213,22 +213,18 @@ def _load_kernels() -> tuple[Any, Any, Any]:
         col = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
         m_d = col < D
 
-        w0 = (
-            tl.load(qw_ptr + 0 * D + col, mask=m_d, other=0.0).to(tl.float32)
-            * tl.load(kw_ptr + 0 * D + col, mask=m_d, other=0.0).to(tl.float32)
-        )
-        w1 = (
-            tl.load(qw_ptr + 1 * D + col, mask=m_d, other=0.0).to(tl.float32)
-            * tl.load(kw_ptr + 1 * D + col, mask=m_d, other=0.0).to(tl.float32)
-        )
-        w2 = (
-            tl.load(qw_ptr + 2 * D + col, mask=m_d, other=0.0).to(tl.float32)
-            * tl.load(kw_ptr + 2 * D + col, mask=m_d, other=0.0).to(tl.float32)
-        )
-        w3 = (
-            tl.load(qw_ptr + 3 * D + col, mask=m_d, other=0.0).to(tl.float32)
-            * tl.load(kw_ptr + 3 * D + col, mask=m_d, other=0.0).to(tl.float32)
-        )
+        w0 = tl.load(qw_ptr + 0 * D + col, mask=m_d, other=0.0).to(tl.float32) * tl.load(
+            kw_ptr + 0 * D + col, mask=m_d, other=0.0
+        ).to(tl.float32)
+        w1 = tl.load(qw_ptr + 1 * D + col, mask=m_d, other=0.0).to(tl.float32) * tl.load(
+            kw_ptr + 1 * D + col, mask=m_d, other=0.0
+        ).to(tl.float32)
+        w2 = tl.load(qw_ptr + 2 * D + col, mask=m_d, other=0.0).to(tl.float32) * tl.load(
+            kw_ptr + 2 * D + col, mask=m_d, other=0.0
+        ).to(tl.float32)
+        w3 = tl.load(qw_ptr + 3 * D + col, mask=m_d, other=0.0).to(tl.float32) * tl.load(
+            kw_ptr + 3 * D + col, mask=m_d, other=0.0
+        ).to(tl.float32)
 
         dw0 = tl.zeros((BLOCK_D,), dtype=tl.float32)
         dw1 = tl.zeros((BLOCK_D,), dtype=tl.float32)

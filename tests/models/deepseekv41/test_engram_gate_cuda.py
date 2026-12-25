@@ -32,9 +32,7 @@ def _eager_gate(
 
 @pytest.mark.parametrize("shape", [(37, 2, 32), (17, 2, 128), (13, 1, 1536), (11, 1, 5120)])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_fused_engram_gate_matches_eager_forward_and_backward(
-    shape: tuple[int, int, int], dtype: torch.dtype
-) -> None:
+def test_fused_engram_gate_matches_eager_forward_and_backward(shape: tuple[int, int, int], dtype: torch.dtype) -> None:
     pytest.importorskip("triton")
     from relax.models.deepseekv41.ops.kernels.engram import fused_engram_gate
 
@@ -91,4 +89,6 @@ def test_fused_engram_gate_edge_cases() -> None:
     dx, dkv = torch.autograd.grad(y, (x_noncontig, kv), torch.randn_like(y))
     assert dx.shape == x_noncontig.shape and dkv.shape == kv.shape
 
-    assert not is_fused_engram_gate_supported(torch.randn((2, 1, 2, 64), device=device), kv[:, :1, :192], qw[:2], kw[:2])
+    assert not is_fused_engram_gate_supported(
+        torch.randn((2, 1, 2, 64), device=device), kv[:, :1, :192], qw[:2], kw[:2]
+    )
