@@ -22,10 +22,11 @@ import tarfile
 import threading
 import time
 import uuid
+from collections.abc import Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterable
+from typing import Any
 
 from relax.utils.logging_utils import get_logger
 
@@ -811,7 +812,7 @@ class KernelCacheAgent:
                         result.changed_files,
                         result.archive_bytes,
                     )
-                except Exception as exc:  # noqa: BLE001 - cache publishing is best effort
+                except Exception as exc:  # cache publishing is best effort
                     logger.warning("Kernel cache periodic snapshot failed on %s: %s", self.node_id, exc)
                 self._last_snapshot = time.monotonic()
 
@@ -827,7 +828,7 @@ class KernelCacheAgent:
                     result.archive_bytes,
                 )
                 return result
-            except Exception as exc:  # noqa: BLE001 - do not change the training exit status
+            except Exception as exc:  # do not change the training exit status
                 logger.warning("Kernel cache final snapshot failed on %s: %s", self.node_id, exc)
                 return SnapshotResult(False, 0, 0)
             finally:
@@ -931,7 +932,7 @@ def prepare_kernel_cache_agents(config: KernelCacheConfig, *, attach_only: bool 
         for handle in handles:
             try:
                 ray.kill(handle, no_restart=True)
-            except Exception:  # noqa: BLE001 - cleanup after a failed prepare
+            except Exception:  # cleanup after a failed prepare
                 pass
         raise
 
@@ -990,7 +991,7 @@ class KernelCacheHeartbeat:
             return []
         try:
             return ray.get(refs, timeout=max(1, timeout_sec))
-        except Exception as exc:  # noqa: BLE001 - do not change the training exit status
+        except Exception as exc:  # do not change the training exit status
             logger.warning("Timed out finalizing kernel cache agents: %s", exc)
             return []
 
@@ -999,7 +1000,7 @@ class KernelCacheHeartbeat:
             try:
                 for actor in _session_agents(self.session_id):
                     actor.heartbeat.remote()
-            except Exception as exc:  # noqa: BLE001 - heartbeat is best effort
+            except Exception as exc:  # heartbeat is best effort
                 logger.warning("Kernel cache heartbeat failed: %s", exc)
 
 

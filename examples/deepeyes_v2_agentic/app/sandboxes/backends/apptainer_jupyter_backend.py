@@ -39,10 +39,8 @@ import signal
 import tempfile
 import threading
 import uuid
-from collections.abc import Mapping
-from datetime import timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from relax.utils.logging_utils import get_logger
 
@@ -56,6 +54,11 @@ from ..base import (
 )
 from ..exceptions import SandboxCreateFailed, SandboxError
 from . import register_backend
+
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+    from datetime import timedelta
 
 
 logger = get_logger(__name__)

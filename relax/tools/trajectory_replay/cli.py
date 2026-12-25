@@ -248,7 +248,7 @@ def _replay(
             batch_ids=batch or None,
             requested_stages=requested_stages,
         )
-    except Exception as exc:  # noqa: BLE001 — surface any replay failure to the user
+    except Exception as exc:  # surface any replay failure to the user
         logger.error("replay failed: %s", exc)
         return 1
 

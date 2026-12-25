@@ -12,12 +12,15 @@ and the actors all agree on one directory without coordinating.
 
 from __future__ import annotations
 
-from argparse import Namespace
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from relax.utils.agentic_obs.records import OBSERVATION_DATA_FIELDS
+
+
+if TYPE_CHECKING:
+    from argparse import Namespace
 
 
 @dataclass(frozen=True)

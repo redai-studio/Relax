@@ -112,7 +112,7 @@ class ActorFwd(Base):
                     break
 
         except Exception as e:
-            error_msg = f"{self.role} failed at step {self.step}: {type(e).__name__}: {str(e)}"
+            error_msg = f"{self.role} failed at step {self.step}: {type(e).__name__}: {e!s}"
             self._logger.exception(error_msg)
             self.healthy.report_error.remote(self.role, error_msg)
             if self._recovery.state is not None or not getattr(self.config, "use_health_check", False):

@@ -18,12 +18,16 @@ from __future__ import annotations
 
 import inspect
 import types
-from collections.abc import Iterator
+from typing import TYPE_CHECKING
 
 import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 
 try:

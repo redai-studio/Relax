@@ -23,12 +23,15 @@ import threading
 import time
 import weakref
 from collections import deque
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional, Protocol
+from typing import TYPE_CHECKING, Any, Optional, Protocol
 
 from relax.utils.logging_utils import get_logger
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 logger = get_logger(__name__)
@@ -325,7 +328,7 @@ class JsonlAppender:
             handle.write(_encode(record))
             handle.flush()
             self._written_count += 1
-        except Exception as error:  # noqa: BLE001 — observability must not break training
+        except Exception as error:  # observability must not break training
             self._error_count += 1
             if not self._write_error_logged:
                 self._write_error_logged = True
@@ -341,7 +344,7 @@ class JsonlAppender:
             handle.write("".join(_encode(record) for record in records))
             handle.flush()
             self._written_count += len(records)
-        except Exception as error:  # noqa: BLE001
+        except Exception as error:
             self._error_count += 1
             if not self._write_error_logged:
                 self._write_error_logged = True
@@ -351,7 +354,7 @@ class JsonlAppender:
         if self._handle is not None:
             try:
                 self._handle.close()
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
             self._handle = None
         if self._used:
@@ -440,7 +443,7 @@ def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
             temporary = Path(handle.name)
             json.dump(payload, handle, allow_nan=False)
         os.replace(temporary, path)
-    except Exception as error:  # noqa: BLE001
+    except Exception as error:
         logger.warning("agentic_obs: status write failed for %s: %s", path, error)
     finally:
         if temporary is not None:
@@ -460,7 +463,7 @@ def write_media(media_dir: Path, digest_to_uri: dict[str, str]) -> None:
         return
     try:
         media_dir.mkdir(parents=True, exist_ok=True)
-    except Exception as error:  # noqa: BLE001
+    except Exception as error:
         logger.warning("agentic_obs: cannot create media dir %s: %s", media_dir, error)
         return
 
@@ -481,7 +484,7 @@ def write_media(media_dir: Path, digest_to_uri: dict[str, str]) -> None:
                 tmp = Path(handle.name)
                 handle.write(data)
             os.replace(tmp, target)
-        except Exception as error:  # noqa: BLE001
+        except Exception as error:
             logger.warning("agentic_obs: failed to write media %s: %s", digest, error)
         finally:
             if tmp is not None:

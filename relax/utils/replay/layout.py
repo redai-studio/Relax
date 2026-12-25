@@ -9,13 +9,16 @@ stays unsupported in the frozen V2 matrix until parity evidence exists.
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
 from relax.utils.replay.schema import StageCapability, StageId
+
+
+if TYPE_CHECKING:
+    from collections.abc import Collection, Iterable, Mapping, Sequence
 
 
 class LayoutError(ValueError):

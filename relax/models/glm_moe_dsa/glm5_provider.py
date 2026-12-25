@@ -3,7 +3,7 @@
 This module is kept for import compatibility.
 """
 
-from megatron.bridge.models.mla_provider import MLAModelProvider as GLM5ModelProvider  # noqa: F401
+from megatron.bridge.models.mla_provider import MLAModelProvider as GLM5ModelProvider
 
 
 __all__ = ["GLM5ModelProvider"]
