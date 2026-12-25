@@ -11,34 +11,28 @@ SGLang provides ``make_sleep_comm_backend``.
 from types import SimpleNamespace
 
 import pytest
+from sglang.srt.managers import scheduler as scheduler_module
+from sglang.srt.managers.io_struct import ResumeMemoryOccupationReqInput
+from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components import weight_updater
 
 
 @pytest.fixture
-def _manager_module():
-    from sglang.srt.managers.scheduler_components import weight_updater as module
-
-    return module
-
-
-@pytest.fixture
-def npu_comm_backend(_manager_module):
-    if not hasattr(_manager_module, "make_sleep_comm_backend"):
+def npu_comm_backend():
+    if not hasattr(weight_updater, "make_sleep_comm_backend"):
         pytest.skip("Requires the SGLang FSDP Turbo NPU communication sleep backend")
-    return _manager_module
 
 
 @pytest.fixture
-def lifecycle(monkeypatch, _manager_module):
-    from sglang.srt.managers import scheduler as scheduler_module
-    from sglang.srt.managers.scheduler import Scheduler
-
-    module = _manager_module
-    npu_comm = hasattr(module, "make_sleep_comm_backend")
-    tp_consensus = not npu_comm and not module.SchedulerWeightUpdaterManager.__dataclass_fields__["tp_cpu_group"].init
+def lifecycle(monkeypatch):
+    npu_comm = hasattr(weight_updater, "make_sleep_comm_backend")
+    tp_consensus = (
+        not npu_comm and not weight_updater.SchedulerWeightUpdaterManager.__dataclass_fields__["tp_cpu_group"].init
+    )
     events = []
     ranks = SimpleNamespace(local_busy=False, peer_busy=False, votes=[])
 
-    class Manager(module.SchedulerWeightUpdaterManager):
+    class Manager(weight_updater.SchedulerWeightUpdaterManager):
         def _sleep_comm_backend(self):
             return None
 
@@ -75,17 +69,17 @@ def lifecycle(monkeypatch, _manager_module):
     scheduler.grammar_manager = SimpleNamespace(clear=clear_pool)
     scheduler.metrics_reporter = SimpleNamespace(reset_metrics=clear_pool, is_stats_logging_rank=False)
     monkeypatch.setattr(scheduler_module.current_platform, "empty_cache", lambda: events.append("empty_cache"))
-    monkeypatch.setattr(module, "_export_static_state", lambda _: events.append("export_static_state"))
+    monkeypatch.setattr(weight_updater, "_export_static_state", lambda _: events.append("export_static_state"))
     if npu_comm:
-        monkeypatch.setattr(module, "control_request_all_gather_object", lambda value: [value])
-        monkeypatch.setattr(module, "control_request_barrier", lambda: events.append("barrier"))
+        monkeypatch.setattr(weight_updater, "control_request_all_gather_object", lambda value: [value])
+        monkeypatch.setattr(weight_updater, "control_request_barrier", lambda: events.append("barrier"))
         monkeypatch.setattr(
-            module, "resolve_release_tags", lambda tags: list(tags or ["kv_cache", "weights", "cuda_graph"])
+            weight_updater, "resolve_release_tags", lambda tags: list(tags or ["kv_cache", "weights", "cuda_graph"])
         )
     else:
 
         def all_reduce(busy, *, op, group):
-            assert op == module.torch.distributed.ReduceOp.MAX and group is updater.tp_cpu_group
+            assert op == weight_updater.torch.distributed.ReduceOp.MAX and group is updater.tp_cpu_group
             assert busy.tolist() == [int(ranks.local_busy)]
             ranks.votes.append(busy.item())
             if ranks.peer_busy:
@@ -95,10 +89,12 @@ def lifecycle(monkeypatch, _manager_module):
             assert group is updater.tp_cpu_group
             events.append("barrier")
 
-        monkeypatch.setattr(module.torch.distributed, "barrier", barrier)
-        monkeypatch.setattr(module.torch.distributed, "all_reduce", all_reduce)
+        monkeypatch.setattr(weight_updater.torch.distributed, "barrier", barrier)
+        monkeypatch.setattr(weight_updater.torch.distributed, "all_reduce", all_reduce)
     monkeypatch.setattr(
-        module.torch, "get_device_module", lambda: SimpleNamespace(synchronize=lambda: events.append("synchronize"))
+        weight_updater.torch,
+        "get_device_module",
+        lambda: SimpleNamespace(synchronize=lambda: events.append("synchronize")),
     )
     updater.flush_cache = scheduler.flush_cache
     updater.is_fully_idle = lambda **_: not ranks.local_busy
@@ -243,15 +239,11 @@ class _FakeCommBackend:
 
 @pytest.fixture
 def resume_lifecycle(monkeypatch, npu_comm_backend):
-    from sglang.srt.managers.io_struct import ResumeMemoryOccupationReqInput
-
-    updater_module = npu_comm_backend
-    SchedulerWeightUpdaterManager = updater_module.SchedulerWeightUpdaterManager
-    monkeypatch.setattr(updater_module, "control_request_all_gather_object", lambda value: [value])
+    monkeypatch.setattr(weight_updater, "control_request_all_gather_object", lambda value: [value])
     events = []
     backend = _FakeCommBackend()
 
-    class _Manager(SchedulerWeightUpdaterManager):
+    class _Manager(weight_updater.SchedulerWeightUpdaterManager):
         def _sleep_comm_backend(self):
             return backend
 
@@ -329,11 +321,11 @@ def test_partial_comm_release_retry_runs_backend_again(npu_comm_backend, lifecyc
                 raise RuntimeError("group B destroy failed after group A")
 
     backend = Backend()
-    from sglang.srt.managers.scheduler_components import weight_updater as module
-
-    monkeypatch.setattr(module, "get_parallel", lambda: SimpleNamespace(tp_group=SimpleNamespace(cpu_group=None)))
-    monkeypatch.setattr(module, "make_sleep_comm_backend", lambda **kwargs: backend)
-    lifecycle.updater = module.SchedulerWeightUpdaterManager(
+    monkeypatch.setattr(
+        weight_updater, "get_parallel", lambda: SimpleNamespace(tp_group=SimpleNamespace(cpu_group=None))
+    )
+    monkeypatch.setattr(weight_updater, "make_sleep_comm_backend", lambda **kwargs: backend)
+    lifecycle.updater = weight_updater.SchedulerWeightUpdaterManager(
         tp_worker=SimpleNamespace(),
         draft_worker=None,
         memory_saver_adapter=SimpleNamespace(),
@@ -355,8 +347,6 @@ def _weights_failure_worker(rank, rendezvous, full):
     from unittest.mock import patch
 
     import torch.distributed as dist
-    from sglang.srt.managers.io_struct import ResumeMemoryOccupationReqInput
-    from sglang.srt.managers.scheduler_components import weight_updater as module
 
     dist.init_process_group(
         "gloo", init_method="file://" + rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30)
@@ -382,7 +372,7 @@ def _weights_failure_worker(rank, rendezvous, full):
             def resume(self):
                 raise AssertionError("must not rebuild after failed weights restore")
 
-        class Manager(module.SchedulerWeightUpdaterManager):
+        class Manager(weight_updater.SchedulerWeightUpdaterManager):
             def _sleep_comm_backend(self):
                 return Backend() if full else None
 
@@ -399,9 +389,9 @@ def _weights_failure_worker(rank, rendezvous, full):
 
         updater.memory_saver_adapter = SimpleNamespace(resume=resume)
         with (
-            patch.object(module, "control_request_all_gather_object", gather),
-            patch.object(module, "control_request_barrier", lambda: dist.barrier(group=dist.group.WORLD)),
-            patch.object(module, "_import_static_state", lambda *args: None),
+            patch.object(weight_updater, "control_request_all_gather_object", gather),
+            patch.object(weight_updater, "control_request_barrier", lambda: dist.barrier(group=dist.group.WORLD)),
+            patch.object(weight_updater, "_import_static_state", lambda *args: None),
         ):
             tags = ["weights", "kv_cache", "comm"] if full else ["weights"]
             result = updater.resume_memory_occupation(ResumeMemoryOccupationReqInput(tags=tags))
@@ -425,8 +415,6 @@ def _kv_retry_worker(rank, rendezvous, explicit):
     from unittest.mock import patch
 
     import torch.distributed as dist
-    from sglang.srt.managers.io_struct import ResumeMemoryOccupationReqInput
-    from sglang.srt.managers.scheduler_components import weight_updater as module
 
     dist.init_process_group(
         "gloo", init_method="file://" + rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=25)
@@ -463,12 +451,14 @@ def _kv_retry_worker(rank, rendezvous, explicit):
 
         with (
             patch.object(
-                module, "get_parallel", lambda: SimpleNamespace(tp_group=SimpleNamespace(cpu_group=dist.group.WORLD))
+                weight_updater,
+                "get_parallel",
+                lambda: SimpleNamespace(tp_group=SimpleNamespace(cpu_group=dist.group.WORLD)),
             ),
-            patch.object(module, "make_sleep_comm_backend", lambda **kwargs: backend),
-            patch.object(module, "control_request_all_gather_object", gather),
+            patch.object(weight_updater, "make_sleep_comm_backend", lambda **kwargs: backend),
+            patch.object(weight_updater, "control_request_all_gather_object", gather),
         ):
-            updater = module.SchedulerWeightUpdaterManager(
+            updater = weight_updater.SchedulerWeightUpdaterManager(
                 tp_worker=SimpleNamespace(),
                 draft_worker=None,
                 memory_saver_adapter=SimpleNamespace(resume=resume),
