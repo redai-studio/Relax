@@ -35,12 +35,13 @@ from __future__ import annotations
 import json
 import os
 import struct
-from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import torch
 
 from relax.utils.logging_utils import get_logger
