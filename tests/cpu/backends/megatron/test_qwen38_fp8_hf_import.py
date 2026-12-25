@@ -210,10 +210,10 @@ def test_fp32_products_survive_tp_mapping_and_master_capture(api, monkeypatch, t
     )
     source = api.state.StateDict(api.state.SafeTensorsStateSource(tmp_path))
     sent = []
-    # The fake TP group is not a torch.distributed process group; let the
-    # Bridge mapping helpers read its rank and size.
-    monkeypatch.setattr(api.mapping, "get_pg_rank", lambda group: 0 if group is None else group.rank())
-    monkeypatch.setattr(api.mapping, "get_pg_size", lambda group: 1 if group is None else group.size())
+    # The fake TP group is not a torch.distributed process group; mark
+    # distributed initialized so the real Bridge mapping helpers read its rank
+    # and size.
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
 
     def load_rank(rank, expected):
         module = torch.nn.Module()
