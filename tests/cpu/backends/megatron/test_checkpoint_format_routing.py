@@ -1,101 +1,38 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 """Filesystem routing tests; placeholder weights are not loadable models.
 
-Exercise the checkpoint module with isolated dependencies and, when available,
-the installed Megatron backend. Both modes use placeholder checkpoint shards.
+Exercise the installed checkpoint module with placeholder checkpoint shards.
 """
 
-import ast
-import importlib
-import inspect
-import os
-import re
-import string
-import sys
 from argparse import Namespace
 from contextlib import nullcontext
-from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
 
-def _load_functions(filename, names):
-    path = Path(__file__).resolve().parents[4] / "relax/backends/megatron" / filename
-    tree = ast.parse(path.read_text())
-    selected = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
-    assert {node.name for node in selected} == set(names)
-    module = ModuleType("_checkpoint_routing_" + path.stem)
-    module.__dict__.update(
-        Path=Path, os=os, re=re, string=string, Namespace=Namespace, nullcontext=nullcontext, inspect=inspect
-    )
-    exec(compile(ast.Module(body=selected, type_ignores=[]), str(path), "exec"), vars(module))
-    return module
+pytest.importorskip("megatron.training.checkpointing", exc_type=ImportError)
+
+from relax.backends.megatron import checkpoint as checkpoint_module
+from relax.backends.megatron.model import _resolve_save_hf_path
 
 
-def _load_isolated_checkpoint(monkeypatch):
-    """Import checkpoint.py through the normal importer without Megatron installed."""
-    from torch.distributed._shard.sharded_tensor import ShardedTensor
-    from torch.distributed._shard.sharding_spec.api import EnumerableShardingSpec
-
-    from relax.utils.model_assets import checkpoint_base_requirements
-
-    root = Path(__file__).resolve().parents[4]
-    prefix = "relax.backends.megatron"
-    cached = [name for name in sys.modules if name == prefix or name.startswith(prefix + ".")]
-
-    def stub(name, path=None, **attributes):
-        module = ModuleType(name)
-        module.__path__ = [] if path is None else [str(path)]
-        module.__dict__.update(attributes)
-        monkeypatch.setitem(sys.modules, name, module)
-        return module
-
-    stub("megatron")
-    stub("megatron.training")
-    stub("megatron.training.checkpointing", load_checkpoint=lambda: None, save_checkpoint=lambda: None)
-    stub("megatron.training.global_vars", get_args=lambda: None)
-    stub("relax.backends.megatron", root / "relax/backends/megatron")
-    for name in cached:
-        if name != prefix:
-            monkeypatch.delitem(sys.modules, name)
-    stub(
-        "relax.models",
-        root / "relax/models",
-        CHECKPOINT_BASE_REQUIREMENTS=checkpoint_base_requirements(),
-    )
-
-    # Undo the module's existing global PyTorch patches when the test finishes.
-    monkeypatch.setattr(EnumerableShardingSpec, "__post_init__", EnumerableShardingSpec.__dict__["__post_init__"])
-    name = "_init_from_local_shards_and_global_metadata"
-    monkeypatch.setattr(ShardedTensor, name, ShardedTensor.__dict__[name])
-    try:
-        return importlib.import_module(f"{prefix}.checkpoint")
-    finally:
-        for name in list(sys.modules):
-            if name.startswith(prefix + "."):
-                del sys.modules[name]
-
-
-@pytest.fixture(params=["isolated", "module"])
-def checkpoint(request, monkeypatch):
-    if request.param == "module":
-        pytest.importorskip("megatron.training.checkpointing", exc_type=ImportError)
-        from relax.backends.megatron import checkpoint as module
-    else:
-        module = _load_isolated_checkpoint(monkeypatch)
-    monkeypatch.setattr(module, "_collective_checkpoint_probe", lambda probe: probe(), raising=False)
+@pytest.fixture
+def checkpoint(monkeypatch):
+    monkeypatch.setattr(checkpoint_module, "_collective_checkpoint_probe", lambda probe: probe(), raising=False)
     # These format-routing fixtures have placeholder metadata, not loadable
     # shards; actual storage validation is covered in test_checkpoint_preflight.
-    monkeypatch.setattr(module, "_checkpoint_has_optimizer_state", lambda *args: True, raising=False)
-    monkeypatch.setattr(module, "validate_native_checkpoint", lambda *args, **kwargs: {}, raising=False)
-    monkeypatch.setattr(module, "is_rm_mode", lambda args: False, raising=False)
-    monkeypatch.setattr(module, "_LORA_CHECKPOINT_METADATA_ATTR", "relax_lora_checkpoint_metadata", raising=False)
-    monkeypatch.setattr(module, "logger", Mock(), raising=False)
-    monkeypatch.setattr(module, "_alias_renamed_transfer_queue_enum", lambda: None, raising=False)
-    monkeypatch.setattr(module, "_refill_frozen_ple_tables", lambda model: None, raising=False)
-    return module
+    monkeypatch.setattr(checkpoint_module, "_checkpoint_has_optimizer_state", lambda *args: True, raising=False)
+    monkeypatch.setattr(checkpoint_module, "validate_native_checkpoint", lambda *args, **kwargs: {}, raising=False)
+    monkeypatch.setattr(checkpoint_module, "is_rm_mode", lambda args: False, raising=False)
+    monkeypatch.setattr(
+        checkpoint_module, "_LORA_CHECKPOINT_METADATA_ATTR", "relax_lora_checkpoint_metadata", raising=False
+    )
+    monkeypatch.setattr(checkpoint_module, "logger", Mock(), raising=False)
+    monkeypatch.setattr(checkpoint_module, "_alias_renamed_transfer_queue_enum", lambda: None, raising=False)
+    monkeypatch.setattr(checkpoint_module, "_refill_frozen_ple_tables", lambda model: None, raising=False)
+    return checkpoint_module
 
 
 def _files(path, names):
@@ -131,8 +68,7 @@ def test_checkpoint_hf_directory_preserves_source(checkpoint, monkeypatch, tmp_p
 
 @pytest.mark.parametrize("template", ["exports", "exports/iter_{rollout_id:07d}"])
 def test_checkpoint_hf_export_path_round_trip(checkpoint, monkeypatch, tmp_path, template):
-    model = _load_functions("model.py", ["_resolve_save_hf_path"])
-    path = model._resolve_save_hf_path(str(tmp_path / template), 82)
+    path = _resolve_save_hf_path(str(tmp_path / template), 82)
     _files(path, ["config.json", "model.safetensors"])
     _route(checkpoint, monkeypatch, path, str(path))
 
