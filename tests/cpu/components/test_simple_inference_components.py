@@ -54,7 +54,6 @@ def test_actor_commits_next_step_and_clears_partition_before_leaving_operation(h
     from relax.components.actor import Actor
 
     monkeypatch.setenv("RELAX_REPLAY_REFERENCES", "0")
-    monkeypatch.setattr("relax.utils.tq.lifecycle.detach_tq_client", Mock())
     events = []
     cls = Actor.func_or_class.__mro__[1]
     monkeypatch.setitem(
@@ -77,8 +76,13 @@ def test_actor_commits_next_step_and_clears_partition_before_leaving_operation(h
 
     actor._recovery.admit = check_fields
     actor._execute_training = lambda: events.append("train") or True
-    actor.data_system_client = SimpleNamespace(
-        async_clear_partition=AsyncMock(side_effect=lambda **kw: events.append(("clear", kw["partition_id"])))
+    monkeypatch.setattr(
+        actor,
+        "data_system_client",
+        SimpleNamespace(
+            async_clear_partition=AsyncMock(side_effect=lambda **kw: events.append(("clear", kw["partition_id"])))
+        ),
+        raising=False,
     )
     actor.healthy = Mock()
     actor._recovery.leave = lambda: events.append(("leave", actor.step))
@@ -92,7 +96,6 @@ def test_actor_failure_pauses_before_leaving_and_is_not_swallowed_by_health_chec
     from relax.components.actor import Actor
 
     events = []
-    monkeypatch.setattr("relax.utils.tq.lifecycle.detach_tq_client", Mock())
     report_ack = Mock()
     cls = Actor.func_or_class.__mro__[1]
     monkeypatch.setitem(cls._background_run.__globals__, "ray", SimpleNamespace(get=report_ack))
@@ -109,7 +112,7 @@ def test_actor_failure_pauses_before_leaving_and_is_not_swallowed_by_health_chec
     actor._logger_instance = Mock()
     actor._recovery = Gate(events)
     actor._execute_training = Mock(side_effect=ValueError("training-failed"))
-    actor.data_system_client = Mock()
+    monkeypatch.setattr(actor, "data_system_client", Mock(), raising=False)
     actor.healthy = Mock()
 
     with pytest.raises(ValueError, match="training-failed"):
@@ -184,7 +187,6 @@ def test_actor_fwd_recovery_unregisters_before_returning_only_owned_children(mon
 
 def test_advantages_keeps_complete_partition_write_and_step_inside_operation(monkeypatch):
     events = []
-    monkeypatch.setattr("relax.utils.tq.lifecycle.detach_tq_client", Mock())
     service = _new_advantages()
     service.config = SimpleNamespace(num_rollout=1)
     service.step = 0
@@ -192,7 +194,7 @@ def test_advantages_keeps_complete_partition_write_and_step_inside_operation(mon
     service._recovery = Gate(events)
     service._recovery.leave = lambda: events.append(("leave", service.step))
     service._advantage_fields = lambda: ["log_probs"]
-    service.data_system_client = Mock()
+    monkeypatch.setattr(service, "data_system_client", Mock(), raising=False)
     service._compute_partition = lambda step, fields: events.append(("all-partition-writes-returned", step))
 
     service._run_blocking()
