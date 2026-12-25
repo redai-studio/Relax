@@ -4,12 +4,14 @@
 services."""
 
 import enum
-import importlib
+import importlib.util
+import sys
 from argparse import Namespace
 from unittest.mock import Mock
 
 import pytest
 
+import relax.core as core_pkg
 from relax.core import controller as controller_mod
 from relax.core import registry as registry_mod
 
@@ -17,20 +19,23 @@ from relax.core import registry as registry_mod
 @pytest.fixture(params=[False, True], ids=["stdlib-strenum", "fallback-strenum"])
 def registry_roles(request, monkeypatch):
     if not request.param:
-        yield registry_mod.ROLES, registry_mod.ROLES_SFT_ONLY
-        return
+        return registry_mod.ROLES, registry_mod.ROLES_SFT_ONLY
 
+    stdlib_strenum = getattr(enum, "StrEnum", None)
+    spec = importlib.util.spec_from_file_location("_test_registry_roles_fallback", registry_mod.__file__)
+    assert spec is not None and spec.loader is not None
+    fallback_registry = importlib.util.module_from_spec(spec)
     with monkeypatch.context() as mp:
         mp.delattr(enum, "StrEnum", raising=False)
-        importlib.reload(registry_mod)
-    assert not issubclass(registry_mod.ROLES, enum.StrEnum)
-    monkeypatch.setattr(controller_mod, "ALGOS", registry_mod.ALGOS)
-    monkeypatch.setattr(controller_mod, "ROLES", registry_mod.ROLES)
-    monkeypatch.setattr(controller_mod, "process_role", registry_mod.process_role)
-    try:
-        yield registry_mod.ROLES, registry_mod.ROLES_SFT_ONLY
-    finally:
-        importlib.reload(registry_mod)
+        spec.loader.exec_module(fallback_registry)
+    if stdlib_strenum is not None:
+        assert not issubclass(fallback_registry.ROLES, stdlib_strenum)
+    monkeypatch.setitem(sys.modules, "relax.core.registry", fallback_registry)
+    monkeypatch.setattr(core_pkg, "registry", fallback_registry)
+    monkeypatch.setattr(controller_mod, "ALGOS", fallback_registry.ALGOS)
+    monkeypatch.setattr(controller_mod, "ROLES", fallback_registry.ROLES)
+    monkeypatch.setattr(controller_mod, "process_role", fallback_registry.process_role)
+    return fallback_registry.ROLES, fallback_registry.ROLES_SFT_ONLY
 
 
 @pytest.mark.parametrize("with_rollout, expected_colocate", [(True, True), (False, False)])
@@ -68,7 +73,7 @@ def test_register_all_serve_sft_colocate_uses_optional_roles(
         controller.register_all_serve()
 
     roles, colocate, pg_roles = controller._validate_gpu_resources.call_args.args
-    assert pg_roles == list(controller_mod.ACTOR_ROLLOUT_PG_ROLES)
+    assert pg_roles == ["actor", "rollout", "genrm"]
     assert colocate is expected_colocate
     assert all(isinstance(role, (ROLES, ROLES_SFT_ONLY)) for role, *_ in roles)
     assert {str(role) for role, *_ in roles} == ({"sft", "actor", "rollout"} if with_rollout else {"sft", "actor"})
