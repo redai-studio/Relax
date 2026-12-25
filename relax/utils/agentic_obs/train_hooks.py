@@ -14,13 +14,11 @@ import copy
 import threading
 import time
 import uuid
-from argparse import Namespace
-from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from itertools import groupby
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from relax.utils.agentic_obs.config import AgenticObsConfig, resolve_agentic_obs_config, write_manifest
 from relax.utils.agentic_obs.records import TRAIN_SCHEMA_VERSION, ExportStageRecord, TrainRecord, decode_group_ids
@@ -33,6 +31,11 @@ from relax.utils.agentic_obs.writers import (
     snapshot_size,
 )
 from relax.utils.logging_utils import get_logger
+
+
+if TYPE_CHECKING:
+    from argparse import Namespace
+    from collections.abc import Iterator
 
 
 logger = get_logger(__name__)

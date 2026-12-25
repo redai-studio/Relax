@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-from argparse import Namespace
 from copy import deepcopy
 from typing import TYPE_CHECKING
 
@@ -14,6 +13,8 @@ from relax.utils.timer import Timer
 
 
 if TYPE_CHECKING:
+    from argparse import Namespace
+
     from relax.utils.training.flops_counter import FlopsCounter
 
 
