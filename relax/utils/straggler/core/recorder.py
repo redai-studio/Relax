@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""This rank's brackets, from the timer call sites to the window statistics.
+"""Local rank's brackets, from the timer call sites to the window statistics.
 
 Hot path (the framework's timer call sites, through ``timers``):
 ``record_event`` / ``push`` record events on the current stream and append
@@ -25,10 +25,8 @@ from array import array
 from collections import deque
 from dataclasses import dataclass, field
 from time import perf_counter, time
-from typing import Any, Callable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 
-from relax.utils.straggler.core.health import ProfilerHealth
-from relax.utils.straggler.core.modules import ModuleTimers
 from relax.utils.straggler.core.stats import (
     FIELD_INDEX,
     NUM_FIELDS,
@@ -39,6 +37,11 @@ from relax.utils.straggler.core.stats import (
     WindowStats,
 )
 from relax.utils.straggler.core.timers import EventPool
+
+
+if TYPE_CHECKING:
+    from relax.utils.straggler.core.health import ProfilerHealth
+    from relax.utils.straggler.core.modules import ModuleTimers
 
 
 _FWD_INDEX = FIELD_INDEX["fwd"]

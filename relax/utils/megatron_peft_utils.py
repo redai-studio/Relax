@@ -5,7 +5,7 @@ Relax."""
 
 import re
 from fnmatch import fnmatchcase
-from typing import Iterable, Tuple
+from typing import Iterable
 
 import torch
 
@@ -21,7 +21,7 @@ VISION_REGION_TOKENS = ("vision_model", "visual", "vit", "image_encoder", "proje
 _LORA_NO_MATCH_SENTINEL = "__relax_lora_no_match__"
 
 
-def count_adapter_parameters(model) -> Tuple[int, int, float]:
+def count_adapter_parameters(model) -> tuple[int, int, float]:
     """Count the number of trainable adapter parameters.
 
     Args:
@@ -174,7 +174,7 @@ _LORA_TENSOR_SUFFIXES = (
 )
 
 
-def _split_lora_tensor_name(name: str) -> Tuple[str, str] | None:
+def _split_lora_tensor_name(name: str) -> tuple[str, str] | None:
     """Split ``<module path>.lora_A|B[.default].weight`` into ``(module_path,
     suffix)``.
 
@@ -586,7 +586,7 @@ def extract_lora_delta(
     new_lora_state: dict[str, torch.Tensor],
     old_lora_state: dict[str, torch.Tensor] | None = None,
     threshold: float = 1e-6,
-) -> Tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
     """Compute the change (delta) of LoRA parameters between two syncs.
 
     Used by adapter mode's incremental sync: the first sync returns the full state,

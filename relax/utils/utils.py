@@ -6,7 +6,7 @@ import socket
 from argparse import Namespace
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Optional
 
 import numpy as np
 import ray
@@ -428,8 +428,8 @@ def post_process_rewards(args: Any, samples: list[Sample] | list[list[Sample]]):
 
 
 def dict_to_tensordict(
-    data: Dict[str, List],
-    batch_size: Union[int, torch.Size, None] = None,
+    data: dict[str, list],
+    batch_size: int | torch.Size | None = None,
     device: Optional[torch.device] = None,
 ) -> TensorDict:
     """Convert a nested-list / tensor-list dictionary to a TensorDict.
@@ -680,7 +680,7 @@ def merge_dict_list(dict_list):
     Returns:
         A dict mapping keys to lists of aggregated values.
     """
-    merged: Dict[str, List[Any]] = {}
+    merged: dict[str, list[Any]] = {}
     for d, _ in dict_list:
         for key, value in d.items():
             # ensure target key maps to a list
@@ -696,11 +696,12 @@ def merge_dict_list(dict_list):
 
 def get_debug_data(
     args, rollout_id: int, batch_size, dp_rank: int, *, rl_packing=None, dp_size=None
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Fetch debug data for a given rollout_id from the data system.
 
     Parameters:
         rollout_id: The rollout ID for which to fetch debug data.
+
     Returns:
         A dictionary containing the debug data for the specified rollout ID.
     """
@@ -818,7 +819,7 @@ async def put_rollout_batch(
 @trace_transfer(samples_arg="batch_samples", partition_arg="rollout_id")
 async def transfer_batch_to_data_system(
     args: Namespace,
-    batch_samples: List,
+    batch_samples: list,
     batch_count: int,
     rollout_id: int,
     data_system_client: Any,
@@ -848,7 +849,7 @@ async def transfer_batch_to_data_system(
         )
         # Flatten nested groups of samples into a single list
         while isinstance(batch_samples[0], list):
-            batch_samples = sum(batch_samples, [])
+            batch_samples = [sample for group in batch_samples for sample in group]
         global CURRENT_ROLLOUT_BATCH
         CURRENT_ROLLOUT_BATCH.extend(batch_samples)
         handoff = PendingSampleWrite(replay_data_manager, batch_samples)
@@ -979,7 +980,7 @@ def compute_dp_size(config) -> int:
     return dp_size
 
 
-def get_ray_accelerator_kwargs(num_accelerator: int | float) -> Dict:
+def get_ray_accelerator_kwargs(num_accelerator: float) -> dict:
     accelerator_kwargs = {}
     accelerator_name = get_ray_accelerator_name()
     if accelerator_name == "GPU":

@@ -48,7 +48,7 @@ def test_force_fetch_preserves_readiness_across_vectorization_chunks():
     status[1, 0] = 0
     status[65536, 1] = 0
     controller, _ = _controller(status)
-    indexes = [65536, 1, count, 0] + list(reversed(range(count)))
+    indexes = [65536, 1, count, 0, *reversed(range(count))]
     meta = controller.generate_batch_meta("replay", indexes, ["a", "b"], mode="force_fetch")
     expected = [int(i not in (1, 65536, count)) for i in indexes]
     assert meta.global_indexes == indexes

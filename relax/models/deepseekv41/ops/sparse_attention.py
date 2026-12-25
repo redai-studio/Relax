@@ -33,7 +33,7 @@ def _load_flash_mla() -> Callable[..., Any] | None:
         except ImportError:
             forward = None
         flash_mla_sparse_fwd = forward
-    return cast(Callable[..., Any] | None, flash_mla_sparse_fwd)
+    return cast("Callable[..., Any] | None", flash_mla_sparse_fwd)
 
 
 _LOG2_E = 1.4426950408889634

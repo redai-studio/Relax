@@ -16,7 +16,7 @@ import os
 import socket
 from dataclasses import replace
 from functools import partial
-from typing import Any, Callable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 import torch
 import torch.distributed as dist
@@ -45,8 +45,11 @@ from relax.utils.straggler.collectives import (
 )
 from relax.utils.straggler.core.collector import StragglerCollector
 from relax.utils.straggler.core.stats import LEVELS, RankMeta
-from relax.utils.straggler.core.timers import StragglerTimers
 from relax.utils.timer import TimelineEvent, Timer
+
+
+if TYPE_CHECKING:
+    from relax.utils.straggler.core.timers import StragglerTimers
 
 
 logger = get_logger(__name__)
@@ -104,7 +107,7 @@ def local_rank_meta() -> RankMeta:
 
 
 def _cpu_events(start: float, end: float) -> list[dict[str, Any]]:
-    """This process's finished ``Timer`` events that overlap the wall-clock
+    """Current process's finished ``Timer`` events that overlap the wall-clock
     span ``[start, end]``, without their call stacks; timers still running when
     the step ended are not among them."""
     events = []

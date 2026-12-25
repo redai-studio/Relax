@@ -87,7 +87,7 @@ async def _finish_despite_cancellation(task: asyncio.Task[Any]) -> tuple[Any, bo
             return await asyncio.shield(task), cancelled
         except asyncio.CancelledError:
             if task.cancelled():
-                raise ProcessCleanupError() from None
+                raise ProcessCleanupError from None
             cancelled = True
 
 
@@ -137,7 +137,7 @@ class ProcessSupervisor:
         if sys.platform == "linux" and process.returncode is not None:
             return
         if process.pid <= 1 or process.pid == os.getpgrp():
-            raise ProcessCleanupError()
+            raise ProcessCleanupError
         try:
             os.killpg(process.pid, signum)
         except ProcessLookupError:
@@ -175,16 +175,16 @@ class ProcessSupervisor:
                 except asyncio.TimeoutError as error:
                     run.reap_timeout = binding
                     self._cleanup_diagnostic(run, stage, error)
-                    raise ProcessCleanupError() from None
+                    raise ProcessCleanupError from None
                 except asyncio.CancelledError as error:
                     self._cleanup_diagnostic(run, stage, error)
-                    raise ProcessCleanupError() from None
+                    raise ProcessCleanupError from None
                 if not self._exit_confirmed(run, binding):
                     self._cleanup_diagnostic(run, "reap_exit_unconfirmed", ProcessCleanupError())
-                    raise ProcessCleanupError()
+                    raise ProcessCleanupError
             except asyncio.CancelledError as error:
                 self._cleanup_diagnostic(run, stage, error)
-                raise ProcessCleanupError() from None
+                raise ProcessCleanupError from None
         except BaseException as error:
             # Diagnostic failures must never replace the actual cleanup error.
             if not isinstance(error, ProcessCleanupError) or stage not in {"reap_wait", "reap_wait_extension"}:
@@ -228,7 +228,7 @@ class ProcessSupervisor:
 
     async def _confirm_late_exit(self, run: _Run) -> None:
         if run.reap_timeout is None or not self._exit_confirmed(run, run.reap_timeout):
-            raise ProcessCleanupError()
+            raise ProcessCleanupError
         self._runs.discard(run)
 
     def _start_cleanup(self, run: _Run) -> asyncio.Task[Any]:
@@ -248,9 +248,9 @@ class ProcessSupervisor:
 
     def _result(self, run: _Run) -> ProcessResult:
         if run.process is None or run.process.returncode is None:
-            raise ProcessCleanupError()
+            raise ProcessCleanupError
         if run.process.returncode == -signal.SIGKILL and run.cleanup_failure.exists():
-            raise ProcessCleanupError()
+            raise ProcessCleanupError
         return ProcessResult(
             run.process.returncode, run.process.pid, time.monotonic() - run.started, run.stdout_path, run.stderr_path
         )
@@ -324,7 +324,7 @@ class ProcessSupervisor:
                 _, cancelled = await _finish_despite_cancellation(self._start_cleanup(run))
                 cleanup_complete = True
                 if cancelled:
-                    raise asyncio.CancelledError()
+                    raise asyncio.CancelledError
                 raise ProcessTimeoutError(self._result(run)) from None
             except asyncio.CancelledError:
                 await _finish_despite_cancellation(self._start_cleanup(run))
@@ -334,13 +334,13 @@ class ProcessSupervisor:
                 _, cancelled = await _finish_despite_cancellation(self._start_cleanup(run))
                 cleanup_complete = True
                 if cancelled:
-                    raise asyncio.CancelledError() from None
+                    raise asyncio.CancelledError from None
                 raise ProcessLaunchError(run.stdout_path, run.stderr_path, type(error).__name__) from None
             if run.cleanup is not None:
                 _, cancelled = await _finish_despite_cancellation(run.cleanup)
                 cleanup_complete = True
                 if cancelled:
-                    raise asyncio.CancelledError()
+                    raise asyncio.CancelledError
             return self._result(run)
         finally:
             clean = (
@@ -363,11 +363,11 @@ class ProcessSupervisor:
         async def finish() -> None:
             results = await asyncio.gather(*pending, return_exceptions=True)
             if any(isinstance(result, BaseException) for result in results):
-                raise ProcessCleanupError()
+                raise ProcessCleanupError
 
         _, cancelled = await _finish_despite_cancellation(asyncio.create_task(finish()))
         if cancelled:
-            raise asyncio.CancelledError()
+            raise asyncio.CancelledError
 
     async def close(self) -> None:
         """Permanently reject new launches and finish cleanup despite

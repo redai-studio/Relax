@@ -3,14 +3,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
 import torch
 
 from examples.chunkflow import rope as cf_rope
 from examples.chunkflow.metadata import int32_metadata
-from examples.chunkflow.scheduler import Segment
-from examples.chunkflow.units import Unit
+
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from examples.chunkflow.scheduler import Segment
+    from examples.chunkflow.units import Unit
 
 
 def _rows_for_unit(parent_cu: Sequence[int], unit: Unit) -> list[tuple[int, int]]:

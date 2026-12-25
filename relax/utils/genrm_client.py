@@ -7,7 +7,7 @@ generative reward model evaluations.
 """
 
 import asyncio
-from typing import Dict, List, Optional
+from typing import Optional
 
 import httpx
 
@@ -65,8 +65,8 @@ class GenRMClient:
 
     async def generate(
         self,
-        messages: List[dict],
-        sampling_params: Optional[Dict] = None,
+        messages: list[dict],
+        sampling_params: Optional[dict] = None,
         route_key: Optional[str] = None,
     ) -> str:
         """Async generate response for given chat messages.
@@ -89,7 +89,7 @@ class GenRMClient:
         Returns:
             Raw response string from the GenRM model
         """
-        payload: Dict = {
+        payload: dict = {
             "messages": messages,
         }
         if sampling_params is not None:
@@ -148,7 +148,7 @@ class GenRMClient:
                 await asyncio.sleep(backoff)
                 backoff *= 2
 
-    def health_check(self) -> Dict:
+    def health_check(self) -> dict:
         """Check health status of GenRM service (sync, safe to call at init).
 
         Returns:
@@ -166,7 +166,7 @@ class GenRMClient:
                 "error": str(e),
             }
 
-    def get_metrics(self) -> Dict:
+    def get_metrics(self) -> dict:
         """Get metrics from GenRM service.
 
         Returns:

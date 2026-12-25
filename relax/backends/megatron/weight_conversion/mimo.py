@@ -10,7 +10,6 @@ def convert_mimo_to_hf(args, name, param):
 
     MiMo extends Qwen2 with MTP (Multi-Token Prediction) layers.
     """
-
     if "mtp" in name:
         return convert_mimo_mtp_param(args, name, param)
 
