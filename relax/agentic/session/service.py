@@ -1533,6 +1533,7 @@ class ResidentGroup:
     result_cells: dict[str, _SessionResultCell]
     sessions: list[_SessionRecord]
     resource_released_session_ids: set[str] = field(default_factory=set)
+    resource_release_failed_session_ids: set[str] = field(default_factory=set)
     requires_resource_release: bool = False
     resource_cleanup_tasks: set[asyncio.Task[None]] = field(default_factory=set)
     ownership: GroupOwnership = GroupOwnership.PREPARE
@@ -1644,6 +1645,7 @@ class _SessionRecord:
     retry_count: int = 0
     retrying: bool = False
     process_released: asyncio.Event = field(default_factory=asyncio.Event)
+    process_cleanup_done: asyncio.Event = field(default_factory=asyncio.Event)
 
     @property
     def result_session_id(self) -> str:
@@ -1855,6 +1857,7 @@ class AgenticSessionShard:
                     interrupted=group.interrupted,
                     protected=group.protected,
                     resource_released_session_ids=tuple(sorted(group.resource_released_session_ids)),
+                    resource_release_failed_session_ids=tuple(sorted(group.resource_release_failed_session_ids)),
                     all_first_ir_arrived=group.all_first_ir_arrived,
                 )
                 for group in groups
@@ -2017,6 +2020,7 @@ class AgenticSessionShard:
                         group_id=group_id,
                         rollout_mode=group.rollout_mode,
                         input_payload=session_spec.input_payload,
+                        task_cpu_pool=session_spec.task_cpu_pool,
                     ),
                     require_resource_release=session_spec.require_resource_release,
                 )
@@ -2366,22 +2370,25 @@ class AgenticSessionShard:
         missing = group.result_cells.keys() - group.resource_released_session_ids
         # A join may outlive the cleanup task that started it. Recheck all
         # owners after waiting, giving an independent hard failure priority.
+        receipt = tuple(sorted(group.resource_released_session_ids))
         pending = 0
         for task in group.resource_cleanup_tasks:
             if not task.done():
                 pending += 1
             elif not task.cancelled() and (error := task.exception()) is not None:
+                # Propagate the original hard error together with the proven releases.
+                error.released_session_ids = receipt
                 raise error
         if pending:
             raise UnconfirmedSessionResources(
                 f"Unconfirmed task resources for {group.group_id}: {len(missing)} Session(s), "
-                f"{pending} cleanup task(s) pending"
+                f"{pending} cleanup task(s) pending",
+                receipt,
             )
         if missing:
             raise MissingSessionResourceReceipt(
-                f"Cleanup ended without release receipts for {group.group_id}: {sorted(missing)}"
+                f"Cleanup ended without release receipts for {group.group_id}: {sorted(missing)}", receipt
             )
-        receipt = tuple(sorted(group.resource_released_session_ids))
         self._resource_release_receipts[group.group_id] = receipt
         return receipt
 
@@ -4263,7 +4270,7 @@ class AgenticSessionShard:
         self._schedule_agent_cleanup(session, error)
         self._notify_state_change(group)
         try:
-            await asyncio.wait_for(session.process_released.wait(), timeout=_RESOURCE_CLEANUP_TIMEOUT_S)
+            await asyncio.wait_for(session.process_cleanup_done.wait(), timeout=_RESOURCE_CLEANUP_TIMEOUT_S)
         except asyncio.TimeoutError:
             logger.warning("Session retry could not reclaim agent resources session_id=%s", session.session_id)
         except BaseException:
@@ -4327,6 +4334,7 @@ class AgenticSessionShard:
                         group_id=group.group_id,
                         rollout_mode=group.rollout_mode,
                         input_payload=spec.input_payload,
+                        task_cpu_pool=spec.task_cpu_pool,
                     ),
                     require_resource_release=spec.require_resource_release,
                 )
@@ -4432,6 +4440,7 @@ class AgenticSessionShard:
             resources.watcher_task.cancel()
         elif not session.process_launch_attempted:
             session.process_released.set()
+            session.process_cleanup_done.set()
 
         async def cleanup_backend() -> None:
             abort_outcomes = await asyncio.gather(
@@ -4454,7 +4463,7 @@ class AgenticSessionShard:
                     await self._generation_backend.release_routing_key(
                         session.session_id, timeout_s=_BACKEND_CONTROL_TIMEOUT_S
                     )
-                except Exception:
+                except Exception as error:
                     self._observe_session(
                         session,
                         "cleanup",
@@ -4463,7 +4472,11 @@ class AgenticSessionShard:
                         category="infra",
                         reason="router binding release was not confirmed",
                     )
-                    raise
+                    # HTTPStatusError cannot be reconstructed by Ray. Preserve
+                    # the routing failure and the group's confirmed CPU releases.
+                    raise RuntimeGroupError(
+                        f"Router binding release failed for {session.session_id}: {error}"
+                    ) from error
             release_error = await self._release_lora_session(session)
             if release_error is not None:
                 raise RuntimeGroupError(f"LoRA session release failed for {session.session_id}: {release_error}")
@@ -4472,20 +4485,24 @@ class AgenticSessionShard:
         async def cleanup_process() -> None:
             try:
                 await resources.process.terminate_and_join()
-                if (
-                    not group.requires_resource_release
-                    or getattr(resources.process, "resource_released", False) is True
-                ):
+                if not group.requires_resource_release:
                     session.process_released.set()
             finally:
                 if session.observation is not None:
                     session.observation.finish_process(resources.process)
-                # A retry keeps this member's credit until its replacement exits.
-                if group.requires_resource_release and getattr(resources.process, "resource_released", False) is True:
-                    session.process_released.set()
-                    if not session.retrying:
+                if group.requires_resource_release:
+                    released = getattr(resources.process, "resource_released", False) is True
+                    if released:
+                        session.process_released.set()
+                    # Only a confirmed release allows a retry to inherit this credit.
+                    if not released:
+                        group.resource_release_failed_session_ids.add(session.result_session_id)
+                        self._notify_state_change(group)
+                    elif not session.retrying:
+                        group.resource_release_failed_session_ids.discard(session.result_session_id)
                         group.resource_released_session_ids.add(session.result_session_id)
                         self._notify_state_change(group)
+                session.process_cleanup_done.set()
 
         operations = [asyncio.create_task(cleanup_backend(), name=f"backend-cleanup:{session.session_id}")]
         if resources is not None:

@@ -630,6 +630,22 @@ Prelaunch retains its existing Group budget. Unleased members wait for lease; or
 Sessions keep their active timer during a partial-rollout pause. The model client's wall-clock timeout continues while
 requests wait. Partial rollout, fully async, and dynamic global batch size retain their existing mode constraints.
 
+### External task CPU budget
+
+Use the existing `--custom-config-path` YAML file to set a shared budget for train and Eval. Omit `task_cpu_budget` or set it to zero to disable reservations. Named pools are optional.
+
+```yaml
+agentic:
+  task_cpu_budget: 32
+  task_cpu_pools:
+    a: 16
+    b: 16
+```
+
+Pool capacities must be positive integers and add up to the budget. Set a positive integer `metadata.task_cpus` for each training and evaluation sample. Each Group must fit in a single pool. The coordinator admits the earliest queued Group that fits. If cleanup retries exhaust without a receipt, the affected CPUs remain reserved. Training and Eval share the cleanup failure signal so pending Groups fail without waiting for paused training tasks to release their CPUs. The executor reads `RELAX_TASK_CPU_POOL` and enforces physical allocation. Leave enough space in a single pool for Eval. If prelaunched training Groups awaiting a lease alone prevent the Eval Group from fitting in any pool, serial Eval fails with the maximum remaining capacity of each pool. Account for paused training Groups as well when sizing pools.
+
+With the budget enabled, the agent must write a JSON receipt to `RELAX_RESOURCE_RELEASE_PATH` after cleanup. Set `schema` to 1 and `status` to `released`. Copy `RELAX_SESSION_ID` into `session_id` and `RELAX_RESOURCE_RELEASE_NONCE` into `nonce`. The runtime returns each reservation after confirming process exit and the receipt.
+
 ### External executors and Eval
 
 Each Session has 1800 seconds from scheduling its agent process task to issue its first valid inference request,
