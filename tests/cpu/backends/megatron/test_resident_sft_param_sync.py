@@ -3,16 +3,17 @@
 """Exercise actual train-loop hook lifecycle without importing CUDA
 Megatron."""
 
-import ast
 import sys
 from argparse import Namespace
 from contextlib import nullcontext
-from pathlib import Path
 from types import MethodType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
+from relax.backends.megatron import actor as actor_module
+from relax.backends.megatron import model as model_module
+from relax.backends.megatron.actor import MegatronTrainRayActor
 from relax.backends.megatron.telemetry import observe_step
 from relax.backends.megatron.train_trace_ranges import train_range
 from relax.distributed.replay_manager import ReplayManager, rollout_kinds
@@ -28,22 +29,6 @@ from relax.engine.sft.runtime import (
 from relax.utils.env import Envs
 from relax.utils.timer import Timer
 from relax.utils.tracing.train import trace_model_train
-
-
-_ROOT = Path(__file__).resolve().parents[4]
-
-
-def _functions(path, names, namespace, *, class_method=False):
-    tree = ast.parse((_ROOT / path).read_text())
-    nodes = list(ast.walk(tree)) if class_method else tree.body
-    functions = [node for node in nodes if isinstance(node, ast.FunctionDef) and node.name in names]
-    assert {node.name for node in functions} == set(names)
-    module = ast.Module(
-        body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), *functions],
-        type_ignores=[],
-    )
-    exec(compile(ast.fix_missing_locations(module), str(path), "exec"), namespace)
-    return namespace
 
 
 def _args():
@@ -152,29 +137,20 @@ def test_resident_sft_preserves_hooks_across_single_step_calls(monkeypatch, enab
             get_context_parallel_rank=lambda: 0,
         ),
     )
-    _functions(
-        Path("relax/backends/megatron/model.py"),
-        {
-            "train",
-            "should_disable_forward_pre_hook",
-            "enable_forward_pre_hook",
-            "disable_forward_pre_hook",
-            "flush_resident_sft_param_sync",
-        },
-        namespace,
-    )
+    for name, value in namespace.items():
+        monkeypatch.setattr(model_module, name, value, raising=False)
     optimizer = SimpleNamespace(scale_loss=lambda value: value)
     for rollout in range(3):
-        namespace["train"](rollout, [chunk], optimizer, None, [Iterator()], [20])
+        model_module.train(rollout, [chunk], optimizer, None, [Iterator()], [20])
         assert chunk.current_parameters is (not enabled or rollout == 2)
         if enabled and intermediate_reader and rollout == 0:
-            namespace["flush_resident_sft_param_sync"]([chunk])
+            model_module.flush_resident_sft_param_sync([chunk])
             assert chunk.current_parameters
     expected_hooks = [False, not intermediate_reader, True] if enabled else [False, False, False]
     assert forward_hooks == expected_hooks
     assert trace.count(("disable", False)) == (1 + int(intermediate_reader) if enabled else 3)
     assert trace.count(("disable", True)) == (1 + int(intermediate_reader) if enabled else 3)
-    namespace["flush_resident_sft_param_sync"]([chunk])
+    model_module.flush_resident_sft_param_sync([chunk])
     assert not config._relax_resident_sft_hooks_ready
 
 
@@ -202,7 +178,7 @@ def test_resident_sft_rejects_incompatible_readers(monkeypatch, field, value):
 
 
 @pytest.mark.parametrize("with_backup", [False, True])
-def test_resident_sft_reader_flushes_before_backup_and_clears_pending(with_backup):
+def test_resident_sft_reader_flushes_before_backup_and_clears_pending(monkeypatch, with_backup):
     events = []
 
     def flush(model):
@@ -215,12 +191,9 @@ def test_resident_sft_reader_flushes_before_backup_and_clears_pending(with_backu
     actor = SimpleNamespace(model=[], _resident_sft_params_pending=True)
     if with_backup:
         actor.weights_backuper = SimpleNamespace(backup=backup)
-    namespace = {"flush_resident_sft_param_sync": flush}
-    _functions(
-        Path("relax/backends/megatron/actor.py"), {"_flush_resident_sft_parameters"}, namespace, class_method=True
-    )
-    namespace["_flush_resident_sft_parameters"](actor)
-    namespace["_flush_resident_sft_parameters"](actor)
+    monkeypatch.setattr(actor_module, "flush_resident_sft_param_sync", flush)
+    MegatronTrainRayActor._flush_resident_sft_parameters(actor)
+    MegatronTrainRayActor._flush_resident_sft_parameters(actor)
     assert events == (["sync", "backup"] if with_backup else ["sync"])
     assert not actor._resident_sft_params_pending
 
@@ -238,16 +211,12 @@ def test_resident_sft_actor_checks_actual_backup_tags(monkeypatch, tags, active_
         _active_model_tag=active_tag,
         weights_backuper=SimpleNamespace(backup_tags=tags),
     )
-    namespace = {"resident_sft_param_overlap_enabled": resident_sft_param_overlap_enabled}
-    _functions(
-        Path("relax/backends/megatron/actor.py"), {"_resident_sft_overlap_enabled"}, namespace, class_method=True
-    )
     if tags == ["actor"] and active_tag == "actor":
-        assert namespace["_resident_sft_overlap_enabled"](actor)
+        assert MegatronTrainRayActor._resident_sft_overlap_enabled(actor)
         assert args._relax_resident_sft_actor_verified
     else:
         with pytest.raises(RuntimeError):
-            namespace["_resident_sft_overlap_enabled"](actor)
+            MegatronTrainRayActor._resident_sft_overlap_enabled(actor)
         assert not args._relax_resident_sft_actor_verified
 
 
@@ -298,8 +267,6 @@ def test_resident_sft_live_initialization_reaches_train_without_snapshots(monkey
         log_rollout_data=Mock(),
         train=train,
     )
-    from relax.backends.megatron.actor import MegatronTrainRayActor
-
     actor._consumed_weight_version = MethodType(MegatronTrainRayActor._consumed_weight_version, actor)
     MegatronTrainRayActor._init_weight_management(
         actor,
@@ -311,21 +278,17 @@ def test_resident_sft_live_initialization_reaches_train_without_snapshots(monkey
     for name in ("weights_backuper", "_active_model_tag", "weight_updater", "checkpoint_engine_client"):
         assert not hasattr(actor, name)
 
-    _functions(
-        Path("relax/backends/megatron/actor.py"),
-        {"_resident_sft_overlap_enabled", "_is_standard_dpo", "train_actor"},
-        namespace,
-        class_method=True,
-    )
-    actor._resident_sft_overlap_enabled = MethodType(namespace["_resident_sft_overlap_enabled"], actor)
-    actor._is_standard_dpo = MethodType(namespace["_is_standard_dpo"], actor)
+    for name, value in namespace.items():
+        monkeypatch.setattr(actor_module, name, value, raising=False)
+    actor._resident_sft_overlap_enabled = MethodType(MegatronTrainRayActor._resident_sft_overlap_enabled, actor)
+    actor._is_standard_dpo = MethodType(MegatronTrainRayActor._is_standard_dpo, actor)
     rollout_id = args.num_rollout - 1 if final_rollout else 0
     rollout_data = {}
     kwargs = (
         {"prepared_data_iterator": data_iterator, "prepared_num_microbatches": num_microbatches} if prepacked else {}
     )
     with pytest.raises(ReachedAfterTrain):
-        namespace["train_actor"](actor, rollout_id, rollout_data, **kwargs)
+        MegatronTrainRayActor.train_actor(actor, rollout_id, rollout_data, **kwargs)
     train.assert_called_once_with(
         rollout_id,
         actor.model,
@@ -368,15 +331,8 @@ def test_resident_sft_actor_rejects_consumers_and_model_swapping(monkeypatch, fi
         actor.weights_backuper = SimpleNamespace(backup_tags=["actor"])
         actor._active_model_tag = "actor"
     setattr(actor, field, value)
-    namespace = dict(
-        resident_sft_param_overlap_enabled=resident_sft_param_overlap_enabled,
-        should_skip_sft_weight_management=should_skip_sft_weight_management,
-    )
-    _functions(
-        Path("relax/backends/megatron/actor.py"), {"_resident_sft_overlap_enabled"}, namespace, class_method=True
-    )
     with pytest.raises(RuntimeError, match="Resident SFT overlap"):
-        namespace["_resident_sft_overlap_enabled"](actor)
+        MegatronTrainRayActor._resident_sft_overlap_enabled(actor)
     assert not args._relax_resident_sft_actor_verified
 
 
@@ -386,13 +342,6 @@ def test_resident_sft_live_actor_rejects_offload(monkeypatch):
     args._relax_resident_sft_actor_verified = False
     args.offload_train = True
     actor = SimpleNamespace(args=args, role="actor", _per_step_rollout=False)
-    namespace = dict(
-        resident_sft_param_overlap_enabled=resident_sft_param_overlap_enabled,
-        should_skip_sft_weight_management=should_skip_sft_weight_management,
-    )
-    _functions(
-        Path("relax/backends/megatron/actor.py"), {"_resident_sft_overlap_enabled"}, namespace, class_method=True
-    )
     with pytest.raises(RuntimeError, match="Resident SFT overlap"):
-        namespace["_resident_sft_overlap_enabled"](actor)
+        MegatronTrainRayActor._resident_sft_overlap_enabled(actor)
     assert not args._relax_resident_sft_actor_verified
