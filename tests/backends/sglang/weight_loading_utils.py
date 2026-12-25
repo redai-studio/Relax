@@ -17,6 +17,25 @@ def empty_module(cls: type[torch.nn.Module]) -> Any:
     return module
 
 
+@contextmanager
+def cpu_weight_runner(model: torch.nn.Module) -> Iterator[Any]:
+    """Initialize the installed weight updater without launching a distributed model."""
+    from sglang.srt.model_executor.model_runner import ModelRunner
+    from sglang.srt.runtime_context import get_context, get_parallel
+
+    runner = ModelRunner.__new__(ModelRunner)
+    runner.device = "cpu"
+    runner.gpu_id = 0
+    runner.model_config = None
+    runner.model = model
+    with (
+        get_context().override_server_args(weight_cache_mode="off", custom_weight_loader=[]),
+        get_parallel().override(tp_rank=0),
+    ):
+        runner.init_weight_updater()
+        yield runner
+
+
 def qwen38_model(device: str) -> Any:
     from sglang.srt.layers.hyperconnection import GatedResidual
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod

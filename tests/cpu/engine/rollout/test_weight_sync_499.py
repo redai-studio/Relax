@@ -158,14 +158,15 @@ def _status_error(status_code: int, *, body) -> httpx.HTTPStatusError:
     return httpx.HTTPStatusError("boom", request=request, response=response)
 
 
-_ABORT_499 = lambda: _status_error(499, body={"error": {"message": "Request abc was aborted"}})  # noqa: E731
+def _abort_499() -> httpx.HTTPStatusError:
+    return _status_error(499, body={"error": {"message": "Request abc was aborted"}})
 
 
 @pytest.mark.parametrize("fully_async", [True, False])
 @pytest.mark.asyncio
 async def test_standard_post_maps_strict_499_to_generation_abort(monkeypatch, fully_async):
     async def fake_post(*_args, **_kwargs):
-        raise _ABORT_499()
+        raise _abort_499()
 
     monkeypatch.setattr(sglang_rollout, "post", fake_post)
     with pytest.raises(sglang_rollout.GenerationAborted):
@@ -216,7 +217,7 @@ async def test_eval_delegate_skips_reference_capture_and_keeps_sglang_499_visibl
         semaphore=asyncio.Semaphore(1),
         dp_rank_context=nullcontext,
     )
-    error = _ABORT_499()
+    error = _abort_499()
 
     async def delegate(args, sample, params):
         return await sglang_rollout.generate(args, sample, params)
@@ -267,7 +268,8 @@ def _router_args(**overrides):
     return SimpleNamespace(**values)
 
 
-_NO_WORKERS_503 = lambda: _status_error(503, body={"error": {"code": "no_available_workers"}})  # noqa: E731
+def _no_workers_503() -> httpx.HTTPStatusError:
+    return _status_error(503, body={"error": {"code": "no_available_workers"}})
 
 
 @pytest.mark.asyncio
@@ -297,7 +299,7 @@ async def test_router_no_workers_waits_once_then_retries(monkeypatch, lost_repla
     async def fake_post(_url, request_payload, **_kwargs):
         calls.append(request_payload)
         if len(calls) == 1:
-            raise _NO_WORKERS_503()
+            raise _no_workers_503()
         return {"meta_info": {}}
 
     monkeypatch.setattr(sglang_rollout, "post", fake_post)
@@ -328,7 +330,7 @@ async def test_router_recovery_stops_if_rollout_was_aborted(monkeypatch):
         calls += 1
         state.aborted = True
         state.abort_event.set()
-        raise _NO_WORKERS_503()
+        raise _no_workers_503()
 
     monkeypatch.setattr(sglang_rollout, "post", fake_post)
     with pytest.raises(sglang_rollout.GenerationAborted):
@@ -344,7 +346,7 @@ async def test_router_recovery_does_not_retry_after_abort_during_wait(monkeypatc
     async def fake_post(*_args, **_kwargs):
         nonlocal calls
         calls += 1
-        raise _NO_WORKERS_503()
+        raise _no_workers_503()
 
     async def fake_wait_for(awaitable, timeout):
         del timeout
@@ -363,7 +365,7 @@ async def test_router_recovery_does_not_retry_after_abort_during_wait(monkeypatc
 @pytest.mark.asyncio
 async def test_router_recovery_reports_persistent_503(monkeypatch):
     async def fake_post(*_args, **_kwargs):
-        raise _NO_WORKERS_503()
+        raise _no_workers_503()
 
     monkeypatch.setattr(sglang_rollout, "post", fake_post)
     with pytest.raises(RuntimeError, match="still has no available workers"):
@@ -594,7 +596,7 @@ async def test_eval_excludes_aborted_scored_and_unscored_samples(monkeypatch, gr
     rewards = [{"eval_score": 99}, None, {"eval_score": 1}, {"eval_score": 2}, None]
     dataset = SimpleNamespace(samples=[Sample(prompt="x") for _ in states])
     monkeypatch.setattr(sglang_rollout, "prepare_model_maybe_update_args", lambda *_args, **_kwargs: None)
-    monkeypatch.setitem(sglang_rollout.EVAL_PROMPT_DATASET, cfg.cache_key + (args.hf_checkpoint, False), dataset)
+    monkeypatch.setitem(sglang_rollout.EVAL_PROMPT_DATASET, (*cfg.cache_key, args.hf_checkpoint, False), dataset)
 
     async def generate(args, sample, sampling_params, evaluation=False):
         sample.status = states[sample.index]
@@ -637,7 +639,7 @@ def native_eval(monkeypatch):
         args.eval_datasets.append(cfg)
         monkeypatch.setitem(
             sglang_rollout.EVAL_PROMPT_DATASET,
-            cfg.cache_key + (args.hf_checkpoint, False),
+            (*cfg.cache_key, args.hf_checkpoint, False),
             SimpleNamespace(samples=[Sample(prompt=prompt) for prompt in prompts]),
         )
         return cfg
@@ -889,7 +891,7 @@ async def test_eval_discards_whole_aborted_reward_group(monkeypatch):
     monkeypatch.setattr(sglang_rollout, "prepare_model_maybe_update_args", lambda *_args, **_kwargs: None)
     monkeypatch.setitem(
         sglang_rollout.EVAL_PROMPT_DATASET,
-        cfg.cache_key + (args.hf_checkpoint, False),
+        (*cfg.cache_key, args.hf_checkpoint, False),
         SimpleNamespace(samples=[Sample(prompt="x")]),
     )
 
@@ -943,7 +945,7 @@ async def test_eval_keeps_original_complete_prompt_groups(monkeypatch, group_rm,
     monkeypatch.setattr(sglang_rollout, "prepare_model_maybe_update_args", lambda *_args, **_kwargs: None)
     monkeypatch.setitem(
         sglang_rollout.EVAL_PROMPT_DATASET,
-        cfg.cache_key + (args.hf_checkpoint, False),
+        (*cfg.cache_key, args.hf_checkpoint, False),
         SimpleNamespace(samples=[Sample(prompt="A"), Sample(prompt="B")]),
     )
 

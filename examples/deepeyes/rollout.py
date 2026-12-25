@@ -85,7 +85,7 @@ def _encode_observation_for_generation(
             **apply_kwargs,
         )
         formatted_prompt = tokenizer.apply_chat_template(
-            DUMMY_MESSAGES + [message],
+            [*DUMMY_MESSAGES, message],
             tools=tools,
             tokenize=False,
             add_generation_prompt=True,

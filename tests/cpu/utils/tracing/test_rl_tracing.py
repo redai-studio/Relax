@@ -381,7 +381,7 @@ def test_batched_reward_records_call_failure_without_waiting_for_siblings(run, f
 
 @pytest.mark.parametrize("mode", ["generate", "resume_generate", "reuse", "resume_reward", "skipped"])
 def test_sglang_sample_paths_record_mode_and_generation_steps(run, monkeypatch, mode):
-    rollout = pytest.importorskip("relax.engine.rollout.sglang_rollout", exc_type=ModuleNotFoundError)
+    from relax.engine.rollout import sglang_rollout as rollout
     from relax.utils.types import Sample
 
     args, root = run
