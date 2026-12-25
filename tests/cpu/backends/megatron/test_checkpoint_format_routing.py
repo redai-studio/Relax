@@ -1,7 +1,8 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""Filesystem routing tests; placeholder weights are not loadable models.
+"""Filesystem routing tests with minimal placeholder checkpoints.
 
-Exercise the installed checkpoint module with placeholder checkpoint shards.
+Exercise the installed checkpoint module with placeholder checkpoint shards;
+``.metadata`` routing uses a minimal real DCP save so storage validation runs.
 """
 
 from argparse import Namespace
@@ -10,18 +11,11 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import torch
+from torch.distributed.checkpoint import save
 
-from relax.backends.megatron import checkpoint as checkpoint_module
+from relax.backends.megatron import checkpoint
 from relax.backends.megatron.model import _resolve_save_hf_path
-
-
-@pytest.fixture
-def checkpoint(monkeypatch):
-    # Placeholder `.metadata` markers are not loadable DCP shards; stub storage
-    # validation while keeping checkpoint format routing real.
-    monkeypatch.setattr(checkpoint_module, "_checkpoint_has_optimizer_state", lambda *args: True)
-    monkeypatch.setattr(checkpoint_module, "validate_native_checkpoint", lambda *args, **kwargs: {})
-    return checkpoint_module
 
 
 def _files(path, names):
@@ -33,7 +27,13 @@ def _files(path, names):
     return path
 
 
-def _route(checkpoint, monkeypatch, path, expected_path):
+def _dcp(path):
+    path.mkdir(parents=True, exist_ok=True)
+    save({"model": torch.zeros(1)}, checkpoint_id=path)
+    return path
+
+
+def _route(monkeypatch, path, expected_path):
     args = SimpleNamespace(load=str(path), hf_checkpoint="base-model")
     monkeypatch.setattr(checkpoint, "get_args", lambda: args, raising=False)
     hf = Mock(return_value=(0, 123))
@@ -50,16 +50,16 @@ def _route(checkpoint, monkeypatch, path, expected_path):
 
 
 @pytest.mark.parametrize("name", ["hf_model", "iter_0000082"])
-def test_checkpoint_hf_directory_preserves_source(checkpoint, monkeypatch, tmp_path, name):
+def test_checkpoint_hf_directory_preserves_source(monkeypatch, tmp_path, name):
     path = _files(tmp_path / name, ["config.json", "model.safetensors"])
-    _route(checkpoint, monkeypatch, path, str(path))
+    _route(monkeypatch, path, str(path))
 
 
 @pytest.mark.parametrize("template", ["exports", "exports/iter_{rollout_id:07d}"])
-def test_checkpoint_hf_export_path_round_trip(checkpoint, monkeypatch, tmp_path, template):
+def test_checkpoint_hf_export_path_round_trip(monkeypatch, tmp_path, template):
     path = _resolve_save_hf_path(str(tmp_path / template), 82)
     _files(path, ["config.json", "model.safetensors"])
-    _route(checkpoint, monkeypatch, path, str(path))
+    _route(monkeypatch, path, str(path))
 
 
 @pytest.mark.parametrize(
@@ -74,9 +74,13 @@ def test_checkpoint_hf_export_path_round_trip(checkpoint, monkeypatch, tmp_path,
     ],
 )
 @pytest.mark.parametrize("with_hf", [False, True])
-def test_checkpoint_native_markers_take_priority(checkpoint, monkeypatch, tmp_path, marker, with_hf):
+def test_checkpoint_native_markers_take_priority(monkeypatch, tmp_path, marker, with_hf):
     name = "native_root" if marker == "latest_checkpointed_iteration.txt" else "iter_0000082"
-    path = _files(tmp_path / name, [marker])
+    path = tmp_path / name
+    if marker == ".metadata":
+        _dcp(path)
+    else:
+        _files(path, [marker])
     if marker == "latest_checkpointed_iteration.txt":
         (path / marker).write_text("82")
         (path / "iter_0000082").mkdir()
@@ -85,7 +89,7 @@ def test_checkpoint_native_markers_take_priority(checkpoint, monkeypatch, tmp_pa
     if with_hf:
         _files(path, ["config.json", "model.safetensors"])
     monkeypatch.setattr(checkpoint, "get_args", lambda: SimpleNamespace(load=str(path)), raising=False)
-    metadata = Mock(return_value={})
+    metadata = Mock(return_value={"iteration": 82})
     native = Mock(return_value=(82, 456))
     monkeypatch.setattr(checkpoint, "_load_checkpoint_metadata", metadata, raising=False)
     monkeypatch.setattr(checkpoint, "_load_checkpoint_megatron", native, raising=False)
@@ -97,16 +101,20 @@ def test_checkpoint_native_markers_take_priority(checkpoint, monkeypatch, tmp_pa
 
 
 @pytest.mark.parametrize("name,files", [("empty", []), ("iter_0000082", []), ("unknown", ["unrelated.txt"])])
-def test_checkpoint_fallback_unchanged(checkpoint, monkeypatch, tmp_path, name, files):
+def test_checkpoint_fallback_unchanged(monkeypatch, tmp_path, name, files):
     path = _files(tmp_path / name, files)
-    _route(checkpoint, monkeypatch, path, None)
+    _route(monkeypatch, path, None)
 
 
 @pytest.mark.parametrize("marker", ["unrelated.txt", "metadata.json", ".metadata"])
-def test_checkpoint_incomplete_iteration_propagates_error(checkpoint, monkeypatch, tmp_path, marker):
-    path = _files(tmp_path / "iter_0000082", [marker])
+def test_checkpoint_incomplete_iteration_propagates_error(monkeypatch, tmp_path, marker):
+    path = tmp_path / "iter_0000082"
+    if marker == ".metadata":
+        _dcp(path)
+    else:
+        _files(path, [marker])
     monkeypatch.setattr(checkpoint, "get_args", lambda: SimpleNamespace(load=str(path)), raising=False)
-    monkeypatch.setattr(checkpoint, "_load_checkpoint_metadata", lambda *_: {}, raising=False)
+    monkeypatch.setattr(checkpoint, "_load_checkpoint_metadata", lambda *_: {"iteration": 82}, raising=False)
     monkeypatch.setattr(
         checkpoint, "_load_checkpoint_megatron", Mock(side_effect=RuntimeError("incomplete checkpoint")), raising=False
     )
@@ -116,7 +124,7 @@ def test_checkpoint_incomplete_iteration_propagates_error(checkpoint, monkeypatc
 
 
 @pytest.mark.parametrize("skip_load", [False, True])
-def test_checkpoint_lora_iteration_resume_order(checkpoint, monkeypatch, tmp_path, skip_load):
+def test_checkpoint_lora_iteration_resume_order(monkeypatch, tmp_path, skip_load):
     path = _files(tmp_path / "iter_0000082", ["metadata.json", "config.json"])
     args = SimpleNamespace(load=str(path), hf_checkpoint="base-model")
     calls = []
@@ -146,7 +154,7 @@ def test_checkpoint_lora_iteration_resume_order(checkpoint, monkeypatch, tmp_pat
 
 
 @pytest.mark.parametrize("step", [0, 82])
-def test_checkpoint_explicit_step_preserves_native_selection(checkpoint, tmp_path, step):
+def test_checkpoint_explicit_step_preserves_native_selection(tmp_path, step):
     path = _files(tmp_path / "hf_model", ["config.json", "model.safetensors"])
     (path / "iter_0000082").mkdir()
     state = checkpoint._checkpoint_load_state(str(path), Namespace(ckpt_step=step), False)
