@@ -143,6 +143,7 @@ _SCHEMA_TOKENS = (
     "invalid actor step coordinate",
     "invalid rollout id",
     "has no group_index",
+    "has invalid lengths",
     "loss_mask length",
     "reward length",
     "duplicate sample_id",
@@ -178,12 +179,18 @@ def _validation_payload(error: str) -> str:
     return error.removeprefix("bundle read failed: ")
 
 
+_MISSING_EXPECTED_PATTERNS = (
+    re.compile(r"^missing expected\.json in "),
+    re.compile(r"no such file or directory: .*expected\.json['\"]?$"),
+)
+
+
 def _classify_validation_errors(errors: list[str]) -> list[str]:
     categories: set[str] = set()
     for error in errors:
         payload = _validation_payload(error.strip())
         lower = payload.lower()
-        if "contains nan or inf" in lower:
+        if lower.startswith("payload ") and "contains nan or inf" in lower:
             categories.add(_failure_name(FailureCategory.NON_FINITE))
         elif any(pattern.search(lower) for pattern in _INCOMPLETE_COHORT_PATTERNS):
             categories.add(_failure_name(FailureCategory.INCOMPLETE_COHORT))
@@ -193,18 +200,18 @@ def _classify_validation_errors(errors: list[str]) -> list[str]:
             categories.add(_failure_name(FailureCategory.UNSUPPORTED_TOPOLOGY))
         elif any(token in lower for token in _SCHEMA_TOKENS):
             categories.add(_failure_name(FailureCategory.SCHEMA))
-        elif "expected.json" in lower and any(token in lower for token in ("missing", "no such file", "not found")):
+        elif any(pattern.search(lower) for pattern in _MISSING_EXPECTED_PATTERNS):
             categories.add(_failure_name(FailureCategory.MISSING_EXPECTED))
         elif any(token in lower for token in ("no expected", "expected output", "expected payload")):
             categories.add(_failure_name(FailureCategory.MISSING_EXPECTED))
-        elif any(token in lower for token in _INTEGRITY_TOKENS):
-            categories.add(_failure_name(FailureCategory.INTEGRITY))
         elif lower.startswith("'") and lower.endswith("'") and " " not in lower:
             # KeyError from a missing schema field in manifest/index JSON.
             categories.add(_failure_name(FailureCategory.SCHEMA))
+        elif any(token in lower for token in _INTEGRITY_TOKENS):
+            categories.add(_failure_name(FailureCategory.INTEGRITY))
         else:
             categories.add(_failure_name(FailureCategory.INTEGRITY))
-    return sorted(categories) or [_failure_name(FailureCategory.INTEGRITY)]
+    return sorted(categories)
 
 
 def _validation_status(categories: list[str]) -> str:
@@ -275,18 +282,20 @@ def _aggregate_stage_metrics(result: StageResult) -> tuple[float | None, int]:
             or (divergence.expected is not None and not math.isfinite(divergence.expected))
         )
     max_abs_error = result.max_abs_error
-    if max_abs_error is None or not math.isfinite(max_abs_error):
-        finite_errors = [
-            divergence.abs_error
-            for divergence in divergences
-            if divergence.abs_error is not None and math.isfinite(divergence.abs_error)
-        ]
-        if finite_errors:
-            max_abs_error = max(finite_errors)
-        elif non_finite or any(
+    if max_abs_error is None:
+        non_finite_abs_error = any(
             divergence.abs_error is not None and not math.isfinite(divergence.abs_error) for divergence in divergences
-        ):
+        )
+        if non_finite or non_finite_abs_error:
             max_abs_error = math.inf
+        else:
+            finite_errors = [
+                divergence.abs_error
+                for divergence in divergences
+                if divergence.abs_error is not None and math.isfinite(divergence.abs_error)
+            ]
+            if finite_errors:
+                max_abs_error = max(finite_errors)
     return max_abs_error, non_finite
 
 
@@ -359,25 +368,48 @@ def _only_keys(mapping: Any, keys: tuple[str, ...]) -> dict[str, Any]:
 
 def _project_identity(raw: Any) -> dict[str, Any]:
     identity = _only_keys(raw, _IDENTITY_KEYS)
-    if isinstance(identity.get("actor_step_id"), dict):
-        actor = _only_keys(identity["actor_step_id"], ("rollout_id", "step_id"))
-        identity["actor_step_id"] = {
-            key: value for key, value in actor.items() if isinstance(value, int) and not isinstance(value, bool)
-        }
-    if isinstance(identity.get("weight_lineage"), dict):
-        lineage = _only_keys(identity["weight_lineage"], ("rollout_weight", "actor_weight"))
-        identity["weight_lineage"] = {
-            key: value for key, value in lineage.items() if value is None or isinstance(value, str)
-        }
-    if isinstance(identity.get("rank"), dict):
-        identity["rank"] = {
-            key: value
-            for key, value in _only_keys(identity["rank"], _RANK_KEYS).items()
-            if isinstance(value, int) and not isinstance(value, bool)
-        }
+    if "actor_step_id" in identity:
+        actor = identity["actor_step_id"]
+        if isinstance(actor, dict):
+            items = _only_keys(actor, ("rollout_id", "step_id"))
+            identity["actor_step_id"] = {
+                key: value for key, value in items.items() if isinstance(value, int) and not isinstance(value, bool)
+            }
+            if not identity["actor_step_id"]:
+                identity.pop("actor_step_id")
+        elif actor is not None:
+            identity.pop("actor_step_id")
+    if "rollout_id" in identity:
+        rollout_id = identity["rollout_id"]
+        if rollout_id is not None and not (isinstance(rollout_id, int) and not isinstance(rollout_id, bool)):
+            identity.pop("rollout_id")
+    if "weight_lineage" in identity:
+        lineage = identity["weight_lineage"]
+        if isinstance(lineage, dict):
+            items = _only_keys(lineage, ("rollout_weight", "actor_weight"))
+            identity["weight_lineage"] = {
+                key: value for key, value in items.items() if value is None or isinstance(value, str)
+            }
+        else:
+            identity.pop("weight_lineage")
+    if "rank" in identity:
+        rank = identity["rank"]
+        if isinstance(rank, dict):
+            identity["rank"] = {
+                key: value
+                for key, value in _only_keys(rank, _RANK_KEYS).items()
+                if isinstance(value, int) and not isinstance(value, bool)
+            }
+        else:
+            identity.pop("rank")
     for key in ("rollout_partition_ids", "consumer_batch_ids", "micro_batch_ids", "semantic_group_ids"):
-        if isinstance(identity.get(key), list):
-            identity[key] = [item for item in identity[key] if isinstance(item, str)]
+        if key not in identity:
+            continue
+        value = identity[key]
+        if isinstance(value, list):
+            identity[key] = [item for item in value if isinstance(item, str)]
+        else:
+            identity.pop(key)
     return identity
 
 
@@ -484,9 +516,8 @@ def diagnose_bundle(path: str | Path, *, key: str | None = None) -> Diagnosis:
             message="; ".join(validation.errors),
         )
 
+    assert loaded is not None
     try:
-        if loaded is None:
-            raise RuntimeError("validated bundle could not be loaded")
         replay_report = replay_bundle(loaded, record_stage_errors=True)
     except Exception as exc:  # noqa: BLE001 — diagnosis must report replay failures as data
         message = str(exc)
@@ -554,6 +585,11 @@ def _read_json_value(path: Path) -> tuple[Any | None, bool]:
 def _cohort_anchor(actor_step_id: Any, rollout_id: Any) -> tuple[str, Any] | None:
     if actor_step_id is None and rollout_id is None:
         return None
+    if isinstance(actor_step_id, dict):
+        actor = _only_keys(actor_step_id, ("rollout_id", "step_id"))
+        actor_step_id = {
+            key: value for key, value in actor.items() if isinstance(value, int) and not isinstance(value, bool)
+        }
     try:
         actor_key = json.dumps(actor_step_id, sort_keys=True)
         rollout_key = (
@@ -601,13 +637,15 @@ def _rank_bundle_info(rank_dir: Path, rank: int) -> tuple[list[int] | None, tupl
     if not ok or not isinstance(complete_raw, dict):
         malformed = True
     else:
+        if _parse_rank_list(complete_raw.get("ranks")) != [rank]:
+            malformed = True
         if "expected_ranks" in complete_raw:
             expected = _parse_rank_list(complete_raw.get("expected_ranks"))
             if expected is None:
                 malformed = True
 
     shard_raw, shard_ok = _read_json_value(rank_dir / f"COMPLETE.{rank}")
-    if shard_ok and not isinstance(shard_raw, dict):
+    if not shard_ok or not isinstance(shard_raw, dict):
         malformed = True
         shard_raw = None
     if expected is None and isinstance(shard_raw, dict) and "expected_ranks" in shard_raw:
@@ -661,18 +699,37 @@ def _cohort_info(cohort_dir: Path, root: Path) -> tuple[CohortInfo | None, list[
         (path for path in cohort_dir.iterdir() if path.is_dir() and _rank_from_dir_name(path.name) is not None),
         key=lambda path: _rank_from_dir_name(path.name) or 0,
     )
-    if not rank_dirs:
-        return None, []
-    present = [rank for rank in (_rank_from_dir_name(path.name) for path in rank_dirs) if rank is not None]
+    raw_present = [rank for rank in (_rank_from_dir_name(path.name) for path in rank_dirs) if rank is not None]
+    present = sorted(set(raw_present))
+    duplicate_ranks = len(raw_present) != len(present)
     parent_exists, parent_ranks, parent_malformed, parent_shard_anchors, shards_declared = _parent_complete_info(
         cohort_dir
     )
     parent_shards, parent_expected_sets, parent_shards_malformed = _scan_parent_shards(cohort_dir)
-    malformed = parent_malformed or parent_shards_malformed
+    has_shard_sentinel = any(path.is_file() and path.name.startswith("COMPLETE.") for path in cohort_dir.iterdir())
+    path = cohort_dir.name if cohort_dir == root else _relative_key(cohort_dir, root)
+    if not rank_dirs:
+        if not parent_exists and not has_shard_sentinel:
+            return None, []
+        if parent_ranks is not None:
+            expected = list(parent_ranks)
+        elif len(parent_expected_sets) == 1:
+            expected = list(next(iter(parent_expected_sets)))
+        else:
+            expected = []
+        info = CohortInfo(
+            path=path,
+            expected_ranks=expected,
+            present_ranks=[],
+            missing_ranks=sorted(set(expected)),
+            complete=False,
+        )
+        return info, []
 
+    malformed = parent_malformed or parent_shards_malformed or duplicate_ranks
     anchors: dict[int, tuple[str, Any] | None] = {}
     rank_expected_sets: set[tuple[int, ...]] = set()
-    for rank_dir, rank in zip(rank_dirs, present, strict=False):
+    for rank_dir, rank in zip(rank_dirs, raw_present, strict=False):
         expected_ranks, anchor, bad = _rank_bundle_info(rank_dir, rank)
         malformed = malformed or bad
         anchors[rank] = anchor
@@ -684,7 +741,6 @@ def _cohort_info(cohort_dir: Path, root: Path) -> tuple[CohortInfo | None, list[
         candidates.add(tuple(parent_ranks))
     if len(candidates) > 1:
         malformed = True
-    expected: list[int]
     if len(parent_expected_sets) == 1:
         expected = list(next(iter(parent_expected_sets)))
     elif len(rank_expected_sets) == 1:
@@ -714,7 +770,6 @@ def _cohort_info(cohort_dir: Path, root: Path) -> tuple[CohortInfo | None, list[
             and parent_ranks == expected
             and (not shards_declared or set(parent_shard_anchors) == set(expected))
         )
-    path = cohort_dir.name if cohort_dir == root else _relative_key(cohort_dir, root)
     info = CohortInfo(
         path=path,
         expected_ranks=list(expected),
@@ -755,7 +810,7 @@ def _report_status(bundles: list[Diagnosis], cohorts: list[CohortInfo]) -> str:
         summary[diagnosis.status] = summary.get(diagnosis.status, 0) + 1
     if summary.get(DiagnosisStatus.FAIL.value):
         return DiagnosisStatus.FAIL.value
-    if summary.get(DiagnosisStatus.INVALID.value) or not bundles:
+    if summary.get(DiagnosisStatus.INVALID.value):
         return DiagnosisStatus.INVALID.value
     if summary.get(DiagnosisStatus.UNSUPPORTED.value):
         return DiagnosisStatus.UNSUPPORTED.value
@@ -763,6 +818,8 @@ def _report_status(bundles: list[Diagnosis], cohorts: list[CohortInfo]) -> str:
         return DiagnosisStatus.PARTIAL.value
     if summary.get(DiagnosisStatus.PARTIAL.value):
         return DiagnosisStatus.PARTIAL.value
+    if not bundles:
+        return DiagnosisStatus.INVALID.value
     return DiagnosisStatus.PASS.value
 
 

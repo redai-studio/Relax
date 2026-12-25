@@ -330,6 +330,7 @@ def test_render_markdown_escapes_metadata_and_projects_schema_fields(tmp_path):
     index["identity"]["extension"] = {"nested": "bad"}
     index["identity"]["actor_step_id"]["extension"] = "bad"
     index["identity"]["rank"]["extra"] = "bad"
+    index["identity"]["micro_batch_ids"] = {"bad": "container"}
     index_path.write_text(json.dumps(index), encoding="utf-8")
     resign_metadata_checksums(bundle)
 
@@ -337,6 +338,7 @@ def test_render_markdown_escapes_metadata_and_projects_schema_fields(tmp_path):
     assert "extension" not in diagnosis.identity
     assert "extension" not in diagnosis.identity["actor_step_id"]
     assert "extra" not in diagnosis.identity["rank"]
+    assert "micro_batch_ids" not in diagnosis.identity
     assert "extension" not in diagnosis.producer
 
     markdown = render_markdown(diagnose_path(tmp_path))

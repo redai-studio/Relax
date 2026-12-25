@@ -16,10 +16,12 @@ from relax.utils.replay.bundle import BundleReader, sha256_file
 from relax.utils.replay.capture import build_bundle_from_record
 from relax.utils.replay.diagnose import (
     DiagnosisStatus,
+    _stage_diagnosis,
     diagnose_bundle,
     diagnose_path,
     diff_diagnoses,
 )
+from relax.utils.replay.report import FieldDivergence, StageResult, StageStatus
 from relax.utils.replay.report_render import render_json
 from relax.utils.replay.validate import validate_bundle
 from tests.utils.replay.helpers import build_grpo_bundle, make_capture_record, resign_metadata_checksums
@@ -466,3 +468,147 @@ def test_diagnose_bundle_loads_valid_bundle_once(tmp_path, monkeypatch):
 
     assert diagnosis.status == DiagnosisStatus.PASS.value
     assert calls == 1
+
+
+def test_diagnose_cohort_rejects_copied_rank_directory_and_duplicate_rank_names(tmp_path):
+    def build_complete_cohort(directory: Path) -> Path:
+        for rank in (0, 1):
+            record = make_capture_record("b-cohort")
+            record.capture_rank = rank
+            record.expected_ranks = [0, 1]
+            build_bundle_from_record(record, directory)
+        return directory / "b-cohort"
+
+    copied_root = tmp_path / "copied"
+    copied_cohort = build_complete_cohort(copied_root)
+    shutil.rmtree(copied_cohort / "rank-1")
+    shutil.copytree(copied_cohort / "rank-0", copied_cohort / "rank-1")
+    copied = diagnose_path(copied_root)
+    assert copied.status == DiagnosisStatus.PARTIAL.value
+    assert copied.cohorts[0].complete is False
+
+    duplicate_root = tmp_path / "duplicate"
+    duplicate_cohort = build_complete_cohort(duplicate_root)
+    shutil.copytree(duplicate_cohort / "rank-0", duplicate_cohort / "rank-00")
+    duplicate = diagnose_path(duplicate_root)
+    assert duplicate.status == DiagnosisStatus.PARTIAL.value
+    assert duplicate.cohorts[0].complete is False
+
+
+def test_diagnose_cohort_with_only_sentinel_is_partial(tmp_path):
+    record = make_capture_record("b-cohort")
+    record.capture_rank = 0
+    record.expected_ranks = [0, 1]
+    build_bundle_from_record(record, tmp_path)
+    cohort = tmp_path / "b-cohort"
+    shutil.rmtree(cohort / "rank-0")
+
+    report = diagnose_path(tmp_path)
+
+    assert report.status == DiagnosisStatus.PARTIAL.value
+    assert report.bundles == []
+    assert len(report.cohorts) == 1
+    assert report.cohorts[0].expected_ranks == [0, 1]
+    assert report.cohorts[0].present_ranks == []
+    assert report.cohorts[0].missing_ranks == [0, 1]
+    assert report.cohorts[0].complete is False
+
+    direct = diagnose_path(cohort)
+    assert direct.status == DiagnosisStatus.PARTIAL.value
+    assert direct.cohorts[0].missing_ranks == [0, 1]
+
+    sibling_root = tmp_path / "sibling"
+    sibling_record = make_capture_record("b-cohort")
+    sibling_record.capture_rank = 0
+    sibling_record.expected_ranks = [0, 1]
+    build_bundle_from_record(sibling_record, sibling_root)
+    shutil.rmtree(sibling_root / "b-cohort" / "rank-0")
+    build_grpo_bundle(sibling_root / "healthy")
+    sibling = diagnose_path(sibling_root)
+    assert sibling.status == DiagnosisStatus.PARTIAL.value
+    assert sibling.summary["pass"] == 1
+    assert sibling.cohorts[0].missing_ranks == [0, 1]
+
+
+def test_diagnose_cohort_anchor_ignores_actor_step_extension_keys(tmp_path):
+    for rank in (0, 1):
+        record = make_capture_record("b-cohort")
+        record.capture_rank = rank
+        record.expected_ranks = [0, 1]
+        build_bundle_from_record(record, tmp_path)
+    rank0 = tmp_path / "b-cohort" / "rank-0"
+    index_path = rank0 / "index.json"
+    index = json.loads(index_path.read_text(encoding="utf-8"))
+    index["identity"]["actor_step_id"]["future_extension"] = "ignored"
+    index_path.write_text(json.dumps(index), encoding="utf-8")
+    resign_metadata_checksums(rank0)
+
+    report = diagnose_path(tmp_path)
+
+    assert report.status == DiagnosisStatus.PASS.value
+    assert report.cohorts[0].complete is True
+
+
+def test_diagnose_validation_categories_handle_key_errors_and_path_names(tmp_path):
+    missing_dtype = build_grpo_bundle(tmp_path / "missing-dtype")[0]
+    manifest_path = missing_dtype / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    del manifest["payloads"]["kl"]["dtype"]
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    resign_metadata_checksums(missing_dtype)
+    dtype_error = diagnose_bundle(missing_dtype)
+    assert dtype_error.status == DiagnosisStatus.INVALID.value
+    assert dtype_error.failure_categories == ["schema"]
+
+    invalid_lengths = build_grpo_bundle(tmp_path / "invalid-lengths")[0]
+    index_path = invalid_lengths / "index.json"
+    index = json.loads(index_path.read_text(encoding="utf-8"))
+    index["samples"][0]["total_length"] = 1
+    index_path.write_text(json.dumps(index), encoding="utf-8")
+    resign_metadata_checksums(invalid_lengths)
+    length_error = diagnose_bundle(invalid_lengths)
+    assert length_error.status == DiagnosisStatus.INVALID.value
+    assert length_error.failure_categories == ["schema"]
+
+    expected_path_bundle = build_grpo_bundle(tmp_path / "expected.json" / "bundle")[0]
+    (expected_path_bundle / "COMPLETE").unlink()
+    path_error = diagnose_bundle(expected_path_bundle)
+    assert path_error.status == DiagnosisStatus.INVALID.value
+    assert path_error.failure_categories == ["integrity"]
+
+
+def test_stage_diagnosis_preserves_non_finite_tensor_max_error():
+    result = StageResult(
+        stage="advantage.kl",
+        status=StageStatus.FAIL,
+        max_abs_error=math.inf,
+        non_finite_count=1,
+        divergences=[
+            FieldDivergence(field="kl", sample_id="s-0", token_offset=0, expected=0.0, actual=0.5, abs_error=0.5),
+            FieldDivergence(
+                field="kl", sample_id="s-0", token_offset=1, expected=0.0, actual=math.inf, abs_error=math.inf
+            ),
+        ],
+    )
+
+    stage = _stage_diagnosis(result, {})
+
+    assert math.isinf(stage.max_abs_error)
+    assert stage.non_finite_count == 1
+    assert "non_finite" in stage.failure_categories
+
+
+def test_diagnose_scalar_mixed_finite_and_non_finite_metrics(tmp_path):
+    bundle = build_grpo_bundle(tmp_path / "bundle")[0]
+    expected_path = bundle / "expected.json"
+    expected = json.loads(expected_path.read_text(encoding="utf-8"))
+    expected["loss.policy"]["pg_loss"] = 0.001
+    expected["loss.policy"]["loss"] = float("nan")
+    expected_path.write_text(json.dumps(expected, allow_nan=True), encoding="utf-8")
+    resign_metadata_checksums(bundle)
+
+    stage = next(item for item in diagnose_bundle(bundle).stages if item.stage == "loss.policy")
+
+    assert math.isinf(stage.max_abs_error)
+    assert stage.non_finite_count == 1
+    assert "non_finite" in stage.failure_categories
