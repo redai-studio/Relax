@@ -11,28 +11,23 @@ keeps the INT4 packer away from mxfp4 releases, and the nested
 from __future__ import annotations
 
 import contextlib
+import importlib
 import json
 import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+import torch
+from megatron.bridge.models.conversion.param_mapping import MegatronParamMapping as _MegatronParamMapping
 
-
-torch = pytest.importorskip("torch")
-
-pytest.importorskip("megatron.core")
-
-from relax.backends.megatron.weight_conversion.processors import quantize_params  # noqa: E402
-from relax.backends.megatron.weight_update.bridge_converter import (  # noqa: E402
+from relax.backends.megatron.weight_conversion.processors import quantize_params
+from relax.backends.megatron.weight_update.bridge_converter import (
     BridgeConverter,
     _is_mxfp4_routed_expert,
     _Mxfp4OnlineQuantizer,
 )
-from relax.utils.quant_cast import augment_compressed_tensors_ignore, read_quantization_config  # noqa: E402
-
-
-_MegatronParamMapping = pytest.importorskip("megatron.bridge.models.conversion.param_mapping").MegatronParamMapping
+from relax.utils.quant_cast import augment_compressed_tensors_ignore, read_quantization_config
 
 
 @contextlib.contextmanager
@@ -72,7 +67,7 @@ def test_quantize_params_mxfp4_format_passthrough():
 def test_quantize_params_int4_still_packs():
     """Guard the guard: without the mxfp4 format the compressed-tensors path
     still packs (K2.6 behavior unchanged)."""
-    pytest.importorskip("fake_int4_quant_cuda")
+    importlib.import_module("fake_int4_quant_cuda")
     if not torch.cuda.is_available():
         pytest.skip("fake_int4_quant_cuda is a CUDA kernel")
     config = {
