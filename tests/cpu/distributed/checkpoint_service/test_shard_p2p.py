@@ -435,7 +435,7 @@ def test_tensor_backuper_packs_cpu_snapshots_contiguously(monkeypatch) -> None:
         monkeypatch.setitem(sys.modules, "megatron.core", meg_core)
         monkeypatch.setitem(sys.modules, "megatron.core.tensor_parallel", meg_tp)
 
-    src_fn = lambda: [("a", t1), ("b", t2)]  # noqa: E731
+    src_fn = lambda: [("a", t1), ("b", t2)]
     unpacked_bk = tensor_backuper.TensorBackuper.create(src_fn, single_tag=None)
     unpacked_bk.backup("actor")
     assert unpacked_bk.get("actor")["a"].untyped_storage().data_ptr() != (
