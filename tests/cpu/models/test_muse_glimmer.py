@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 import math
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -368,6 +370,179 @@ def test_weight_update_recognizes_muse_vision_modules(monkeypatch):
         assert torch.equal(out_t, src_p)
 
 
+class _FakeNPUTensor(torch.Tensor):
+    @property
+    def device(self):
+        return SimpleNamespace(type="npu")
+
+    @property
+    def is_cuda(self):
+        return True
+
+
+class _CuSeqlensSpy(torch.Tensor):
+    conversions = []
+
+    def to(self, *args, **kwargs):
+        result = super().to(*args, **kwargs)
+        if kwargs.get("dtype") is torch.int32:
+            self.conversions.append((result.device.type, result.dtype))
+        return result
+
+
+def _make_packed_vision_attention():
+    from relax.models.muse_glimmer.model import MuseGlimmerVisionAttention
+
+    config = MuseGlimmerVisionConfig(
+        hidden_size=8,
+        intermediate_size=16,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        patch_size=2,
+        patch_temporal=1,
+        merge_size=2,
+        pos_emb_height=2,
+        pos_emb_width=2,
+        max_position_embeddings=4,
+        layer_types=["full_attention"],
+    )
+    attention = MuseGlimmerVisionAttention(config)
+    attention.q_proj = torch.nn.Identity()
+    attention.k_proj = torch.nn.Identity()
+    attention.v_proj = torch.nn.Identity()
+    attention.proj = torch.nn.Identity()
+    return attention
+
+
+def test_muse_glimmer_vision_attention_npu_dispatch(monkeypatch):
+    """NPU dispatch uses device.type even when transfer_to_npu aliases is_cuda."""
+    attention = _make_packed_vision_attention()
+    hidden_states = torch.tensor(
+        [[float(index + channel) for channel in range(8)] for index in range(3)],
+        dtype=torch.bfloat16,
+    ).as_subclass(_FakeNPUTensor)
+    cu_seqlens = torch.tensor([0, 2, 3], dtype=torch.int64).as_subclass(_CuSeqlensSpy)
+    _CuSeqlensSpy.conversions.clear()
+    position_embeddings = (torch.ones(3, 4), torch.zeros(3, 4))
+
+    def _attention(*args, **kwargs):
+        assert all(tensor.device.type == "npu" for tensor in args[:3])
+        return (args[2],)
+
+    npu_attention = Mock(side_effect=_attention)
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu_fusion_attention=npu_attention))
+    output = attention(hidden_states, cu_seqlens, position_embeddings)
+
+    npu_attention.assert_called_once()
+    args, kwargs = npu_attention.call_args
+    assert args[3:] == (attention.num_heads, "TND")
+    assert kwargs["actual_seq_qlen"] == [2, 3]
+    assert kwargs["actual_seq_kvlen"] == [2, 3]
+    assert kwargs["scale"] == attention.head_dim**-0.5
+    assert kwargs["keep_prob"] == 1.0
+    assert kwargs["pre_tockens"] == 2147483647
+    assert kwargs["next_tockens"] == 2147483647
+    assert kwargs["sparse_mode"] == 0
+    assert _CuSeqlensSpy.conversions == [("cpu", torch.int32)]
+    assert torch.equal(output, hidden_states)
+
+
+def test_muse_glimmer_vision_attention_fp32_fallback(monkeypatch):
+    attention = _make_packed_vision_attention()
+    hidden_states = torch.tensor(
+        [[float(index * 2 + channel) / 8 for channel in range(8)] for index in range(3)],
+        dtype=torch.float32,
+    ).as_subclass(_FakeNPUTensor)
+    cu_seqlens = torch.tensor([0, 2, 3], dtype=torch.int32)
+    position_embeddings = (torch.ones(3, 4), torch.zeros(3, 4))
+    npu_attention = Mock()
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu_fusion_attention=npu_attention))
+
+    output = attention(hidden_states, cu_seqlens, position_embeddings)
+
+    npu_attention.assert_not_called()
+    reference = hidden_states.as_subclass(torch.Tensor)
+    expected = []
+    for start, end in ((0, 2), (2, 3)):
+        values = reference[start:end].reshape(end - start, 2, 4).transpose(0, 1).unsqueeze(0)
+        weights = torch.matmul(values, values.transpose(-2, -1)) * 0.5
+        probabilities = torch.softmax(weights, dim=-1)
+        expected.append(torch.matmul(probabilities, values).squeeze(0).transpose(0, 1).reshape(end - start, 8))
+    torch.testing.assert_close(output.as_subclass(torch.Tensor), torch.cat(expected))
+
+
+def _transformer_engine_npu_modules():
+    backends = pytest.importorskip(
+        "transformer_engine.pytorch.attention.dot_product_attention.backends",
+        reason="TransformerEngineNPU is not importable in this CPU environment",
+    )
+    attention = pytest.importorskip(
+        "transformer_engine.pytorch.attention.dot_product_attention.dot_product_attention",
+        reason="TransformerEngineNPU is not importable in this CPU environment",
+    )
+    return backends, attention
+
+
+def test_transformer_engine_npu_swa_config():
+    backends, _ = _transformer_engine_npu_modules()
+
+    assert backends.get_fa_config("causal", (2047, 0)) == {
+        "pre_tokens": 2047,
+        "next_tokens": 0,
+        "sparse_mode": 4,
+    }
+    assert backends.get_fa_config("causal", (15, -1))["next_tokens"] == 0
+    for window_size in (None, (-1, -1), (-1, 0)):
+        assert backends.get_fa_config("causal", window_size)["sparse_mode"] == 2
+    with pytest.raises(ValueError, match="non-negative"):
+        backends.get_fa_config("causal", (-1, 1))
+    with pytest.raises(ValueError, match="non-negative"):
+        backends.get_fa_config("no_mask", (15, -1))
+
+
+def test_transformer_engine_npu_window_override_and_compressed_mask(monkeypatch):
+    backends, attention_module = _transformer_engine_npu_modules()
+    attention = attention_module.DotProductAttention(num_attention_heads=1, kv_channels=4, window_size=(15, 0))
+    compressed_mask = torch.tensor([[False]])
+    monkeypatch.setattr(backends, "get_compressed_causal_mask", lambda: compressed_mask)
+
+    class _Recorder(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.calls = []
+
+        def forward(self, *args, **kwargs):
+            self.calls.append((args, kwargs))
+            return args[0]
+
+    recorder = _Recorder()
+    attention.core_attention = recorder
+    query = torch.randn(3, 1, 1, 4)
+    attention(query, query, query)
+    attention(query, query, query, window_size=(7, 0))
+
+    assert [kwargs["window_size"] for _, kwargs in recorder.calls] == [(15, 0), (7, 0)]
+    assert all(args[3] is compressed_mask for args, _ in recorder.calls)
+
+
+def test_transformer_engine_npu_swa_rejects_context_parallel(monkeypatch):
+    _, attention_module = _transformer_engine_npu_modules()
+    monkeypatch.setattr(
+        attention_module,
+        "get_distributed_world_size",
+        lambda group=None: 1 if group is None else 2,
+    )
+    monkeypatch.setattr(attention_module.torch.distributed, "get_rank", lambda group=None: 0)
+
+    with pytest.raises(NotImplementedError, match=r"Context Parallelism \(cp_size > 1\)"):
+        attention_module.DotProductAttention(
+            num_attention_heads=1,
+            kv_channels=4,
+            window_size=(15, 0),
+            cp_group=[object()],
+        )
+
+
 def test_muse_glimmer_vision_attention_precomputed_max_seqlen():
     """MuseGlimmerVisionModel._forward_chunk passes precomputed integer max_seqlen to each layer."""
     from types import SimpleNamespace
@@ -702,10 +877,16 @@ def test_opensearch_extract_calls_rejects_malformed_atem_and_to_tool_call():
         mod.extract_calls("<|start|>assistant to=tool_call<|message|>not-json<response>A</response>")
 
 
-def test_sglang_rollout_sanitizes_processor_media_tokens():
+def test_sglang_rollout_sanitizes_processor_media_tokens(monkeypatch):
     """Rollout media sanitization handles Muse processor IDs, text-only models, empty responses, and multi-EOS lists."""
     from types import SimpleNamespace
 
+    rollout_module = ModuleType("relax.distributed.ray.rollout")
+    rollout_module._log_rollout_data = Mock()
+    monkeypatch.setitem(sys.modules, "relax.distributed.ray.rollout", rollout_module)
+    lifecycle_module = ModuleType("relax.utils.tq.lifecycle")
+    lifecycle_module.clear_training_partition = Mock()
+    monkeypatch.setitem(sys.modules, "relax.utils.tq.lifecycle", lifecycle_module)
     from relax.engine.rollout.sglang_rollout import (
         _collect_media_token_ids,
         _resolve_pad_token_id,

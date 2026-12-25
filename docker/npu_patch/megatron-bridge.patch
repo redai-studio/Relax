@@ -1,5 +1,291 @@
+diff --git a/src/megatron/bridge/models/__init__.py b/src/megatron/bridge/models/__init__.py
+index 8bbea1c..0e90145 100644
+--- a/src/megatron/bridge/models/__init__.py
++++ b/src/megatron/bridge/models/__init__.py
+@@ -104,6 +104,14 @@ from megatron.bridge.models.ministral3 import (
+ from megatron.bridge.models.mistral import (
+     MistralModelProvider,
+ )
++from megatron.bridge.models.muse_glimmer import (
++    MuseGlimmerBridge,
++    MuseGlimmerModel,
++    MuseGlimmerModelBuilder,
++    MuseGlimmerModelConfig,
++    MuseGlimmerTransformerConfig,
++    MuseGlimmerVisionModelConfig,
++)
+ from megatron.bridge.models.nemotron import (
+     NemotronBridge,
+ )
+@@ -212,6 +220,12 @@ __all__ = [
+     "LlamaNemotronHeterogeneousProvider",
+     "LlamaNemotronBridge",
+     "MistralModelProvider",
++    "MuseGlimmerBridge",
++    "MuseGlimmerModel",
++    "MuseGlimmerModelBuilder",
++    "MuseGlimmerModelConfig",
++    "MuseGlimmerTransformerConfig",
++    "MuseGlimmerVisionModelConfig",
+     # Ministral 3 Models
+     "Ministral3Bridge",
+     "Ministral3Model",
+diff --git a/src/megatron/bridge/models/common/__init__.py b/src/megatron/bridge/models/common/__init__.py
+index 03e7396..5aae6b4 100644
+--- a/src/megatron/bridge/models/common/__init__.py
++++ b/src/megatron/bridge/models/common/__init__.py
+@@ -14,22 +14,28 @@
+ 
+ from megatron.bridge.models.common.base import (
+     BuildConfigT,
++    MLAModelConfigMixin,
+     ModelBuilder,
+     ModelConfig,
++    ModelConfigOverrideMixin,
+     ModelT,
+     Serializable,
+     compose_hooks,
++    deserialize_model_config,
+ )
+ from megatron.bridge.models.common.unimodal import build_virtual_pipeline_stages, unimodal_build_distributed_models
+ 
+ 
+ __all__ = [
+     "BuildConfigT",
++    "MLAModelConfigMixin",
+     "ModelBuilder",
+     "ModelConfig",
++    "ModelConfigOverrideMixin",
+     "ModelT",
+     "Serializable",
+     "compose_hooks",
++    "deserialize_model_config",
+     "build_virtual_pipeline_stages",
+     "unimodal_build_distributed_models",
+ ]
+diff --git a/src/megatron/bridge/models/common/base.py b/src/megatron/bridge/models/common/base.py
+index 8342dab..5c6ca16 100644
+--- a/src/megatron/bridge/models/common/base.py
++++ b/src/megatron/bridge/models/common/base.py
+@@ -12,11 +12,215 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ 
++import copy
++from dataclasses import InitVar, dataclass, is_dataclass
++from dataclasses import fields as dataclass_fields
++from typing import Any, ClassVar
++
+ from megatron.training.models.base import (
+     BuildConfigT,  # noqa: F401
+     ModelBuilder,  # noqa: F401
+-    ModelConfig,  # noqa: F401
+     ModelT,  # noqa: F401
+     Serializable,  # noqa: F401
+     compose_hooks,  # noqa: F401
+ )
++from megatron.training.models.base import (
++    ModelConfig as _MegatronModelConfig,
++)
++
++from megatron.bridge.models.transformer_config import MLATransformerConfig, TransformerConfig
++from megatron.bridge.utils.instantiate_utils import _resolve_target, _validate_target_prefix, instantiate
++
++
++def _init_var_names(config_cls: type) -> list[str]:
++    """Return the names of a dataclass's ``InitVar`` arguments in the order its constructor passes them."""
++    return [name for name, f in getattr(config_cls, "__dataclass_fields__", {}).items() if isinstance(f.type, InitVar)]
++
++
++def deserialize_model_config(data: dict[str, Any]) -> _MegatronModelConfig:
++    """Deserialize a builder config, including persisted enum and dtype values."""
++
++    def _restore_value(value: Any, full_key: str) -> Any:
++        if isinstance(value, list):
++            return [_restore_value(item, f"{full_key}.{index}") for index, item in enumerate(value)]
++        if not isinstance(value, dict):
++            return value
++        if "_target_" not in value:
++            return {key: _restore_value(item, f"{full_key}.{key}") for key, item in value.items()}
++        return _from_dict(value, full_key)
++
++    def _from_dict(subdata: dict[str, Any], full_key: str) -> Any:
++        target = subdata.get("_target_")
++        if target is None:
++            raise ValueError("Cannot deserialize: missing '_target_' field")
++        if not isinstance(target, str):
++            raise ValueError(f"Cannot deserialize: '_target_' must be a string, got {type(target).__name__}")
++
++        config_cls = _resolve_target(target, full_key=full_key, check_callable=False)
++        if not isinstance(config_cls, type) or not is_dataclass(config_cls):
++            return instantiate(subdata)
++
++        # Constructor-only (InitVar) arguments are accepted too, so the constructor can check them.
++        valid_fields = {f.name for f in dataclass_fields(config_cls) if f.init} | set(_init_var_names(config_cls))
++        filtered_data = {
++            key: _restore_value(value, f"{full_key}.{key}")
++            for key, value in subdata.items()
++            if key in valid_fields and not key.startswith("_")
++        }
++        return config_cls(**filtered_data)
++
++    builder = data.get("_builder_")
++    if not isinstance(builder, str):
++        raise ValueError("Cannot deserialize: missing '_builder_' field")
++    _validate_target_prefix(target=builder, full_key="_builder_")
++
++    result = _from_dict(data, full_key="_target_")
++    if not isinstance(result, _MegatronModelConfig):
++        raise ValueError(f"Cannot deserialize: outer target produced {type(result).__name__}, not ModelConfig")
++    result.builder = builder
++    return result
++
++
++class ModelConfigOverrideMixin:
++    """Route flat overrides to their declared owner and reject unknown fields.
++
++    Builder-backed model configs store Megatron-Core transformer settings in a
++    nested ``transformer`` dataclass while exposing flat assignment for recipe
++    compatibility. This mixin keeps that convenience without allowing typos to
++    create phantom configuration attributes. Subclasses declare the nested
++    config type through ``transformer_config_class``.
++    """
++
++    transformer_config_class: ClassVar[type[TransformerConfig]]
++    _mirrored_transformer_fields: ClassVar[frozenset[str]] = frozenset()
++
++    def __setattr__(self, name: str, value: Any, /) -> None:
++        """Assign a declared outer or nested field and reject phantom fields."""
++        try:
++            transformer = object.__getattribute__(self, "transformer")
++        except AttributeError:
++            object.__setattr__(self, name, value)
++            return
++
++        model_fields = getattr(type(self), "__dataclass_fields__", {})
++        transformer_fields = getattr(type(transformer), "__dataclass_fields__", {})
++        descriptor = getattr(type(self), name, None)
++
++        if name == "transformer" or name in model_fields:
++            object.__setattr__(self, name, value)
++            if name in self._mirrored_transformer_fields and name in transformer_fields:
++                setattr(transformer, name, value)
++        elif name in transformer_fields:
++            setattr(transformer, name, value)
++        elif name == "builder" or name.startswith("_") or hasattr(descriptor, "__set__"):
++            object.__setattr__(self, name, value)
++        else:
++            raise AttributeError(
++                f"Neither {type(self).__name__} nor {type(transformer).__name__} declares a field named {name!r}."
++            )
++
++    def __deepcopy__(self, memo: dict[int, Any]) -> Any:
++        """Deep-copy the outer config together with its nested transformer config.
++
++        Megatron Core's builder configs forward attribute lookups they cannot resolve to the nested
++        transformer config, and ``copy.deepcopy`` looks ``__deepcopy__`` up on the instance. Without this
++        method it would find the transformer config's own and return a copy of the nested config alone,
++        dropping the outer fields (``seq_length``, ``vocab_size``, hooks and builder settings).
++        """
++        result = type(self).__new__(type(self))
++        memo[id(self)] = result
++        for name, value in vars(self).items():
++            object.__setattr__(result, name, copy.deepcopy(value, memo))
++        return result
++
++
++class _TransformerOwnedField:
++    """Outer name of a setting that the nested transformer config stores.
++
++    As the default of an ``InitVar``, it keeps the setting out of the outer
++    config's fields, so the outer config neither stores nor serializes it. A
++    value given to the constructor reaches ``__post_init__``; reads and later
++    assignments use the transformer config.
++    """
++
++    def __set_name__(self, owner: type, name: str) -> None:
++        self._name = name
++
++    def __get__(self, instance: Any, owner: type | None = None) -> Any:
++        if instance is None:
++            # Class access supplies the InitVar default: the constructor was not given a value.
++            return None
++        return getattr(instance.transformer, self._name)
++
++    def __set__(self, instance: Any, value: Any) -> None:
++        setattr(instance.transformer, self._name, value)
++
++
++@dataclass(kw_only=True)
++class MLAModelConfigMixin:
++    """Nest an MLA transformer config, which owns the rotary settings that MLA attention applies.
++
++    Megatron Core's MLA transformer config declares ``rotary_base`` and
++    ``rotary_percent``, as do the GPT and Hybrid model configs. MLA attention
++    reads the nested values, so only the transformer config stores and
++    serializes them. On this config they are constructor arguments and views of
++    the nested values. ``__post_init__`` checks a constructor value against the
++    transformer config's own value before copying it there: they must match
++    unless the transformer config kept its default. List this mixin before the
++    model config class it extends.
++    """
++
++    transformer_config_class: ClassVar[type[TransformerConfig]] = MLATransformerConfig
++
++    rotary_base: InitVar[float | None] = _TransformerOwnedField()
++    rotary_percent: InitVar[float | None] = _TransformerOwnedField()
++
++    def __post_init__(self, *constructor_values: Any) -> None:
++        # Dataclasses pass InitVars in field order, which the extended model config sets.
++        supplied = {
++            name: value
++            for name, value in zip(_init_var_names(type(self)), constructor_values, strict=True)
++            if value is not None
++        }
++        defaults = {f.name: f.default for f in dataclass_fields(self.transformer)}
++        for name, value in supplied.items():
++            nested = getattr(self.transformer, name)
++            if nested != value and nested != defaults[name]:
++                raise ValueError(
++                    f"{name}={value!r} conflicts with transformer.{name}={nested!r}. "
++                    f"{type(self.transformer).__name__} stores {name}; give it one value."
++                )
++        for name, value in supplied.items():
++            setattr(self.transformer, name, value)
++
++
++class ModelConfig(_MegatronModelConfig):
++    """Bridge compatibility wrapper for Megatron-LM model configs."""
++
++    def as_dict(self) -> dict[str, Any]:
++        """Serialize nested configs without turning inferred CP defaults into overrides."""
++        data = super().as_dict()
++
++        def restore_cp_inputs(config: Any, serialized: Any) -> None:
++            if not is_dataclass(config) or not isinstance(serialized, dict):
++                return
++            if isinstance(config, TransformerConfig):
++                serialized.update(config._inferred_cp_inputs())
++            for f in dataclass_fields(config):
++                if f.name in serialized:
++                    restore_cp_inputs(getattr(config, f.name), serialized[f.name])
++
++        restore_cp_inputs(self, data)
++        return data
++
++    def get_builder_cls(self) -> type:
++        """Get the appropriate builder type for this config."""
++        builder_cls = _resolve_target(self.builder, full_key="_builder_")
++        if not isinstance(builder_cls, type):
++            raise TypeError(f"Builder target '{self.builder}' did not resolve to a class.")
++        return builder_cls
++
++    @classmethod
++    def from_dict(cls, data: dict[str, Any]) -> _MegatronModelConfig:
++        """Deserialize config from dictionary with Bridge target validation."""
++        return deserialize_model_config(data)
 diff --git a/src/megatron/bridge/models/conversion/utils.py b/src/megatron/bridge/models/conversion/utils.py
-index 3e3e1a4f6..9bada80c7 100644
+index 3e3e1a4..9bada80 100644
 --- a/src/megatron/bridge/models/conversion/utils.py
 +++ b/src/megatron/bridge/models/conversion/utils.py
 @@ -231,6 +231,18 @@ def remove_non_pickleables(obj, max_depth: int = 3, current_depth: int = 0):
@@ -37,8 +323,1550 @@ index 3e3e1a4f6..9bada80c7 100644
  
          return cleaned_obj
  
+diff --git a/src/megatron/bridge/models/hf_pretrained/state.py b/src/megatron/bridge/models/hf_pretrained/state.py
+index 58ff80c..5f8d9e1 100644
+--- a/src/megatron/bridge/models/hf_pretrained/state.py
++++ b/src/megatron/bridge/models/hf_pretrained/state.py
+@@ -623,7 +623,8 @@ class SafeTensorsStateSource(StateSource):
+                             file_keys = set(f.keys())
+                             for key in keys_in_file:
+                                 if key in file_keys and key not in loaded_tensors:
+-                                    loaded_tensors[key] = f.get_tensor(key)
++                                    # Materialize writable host RAM; Ascend devmm stalls on read-only mmap H2D.
++                                    loaded_tensors[key] = f.get_tensor(key).clone()
+                                     remaining_keys.discard(key)
+                         still_missing = [k for k in keys_in_file if k in remaining_keys]
+                         if not still_missing:
+@@ -648,7 +649,8 @@ class SafeTensorsStateSource(StateSource):
+                     current_file_keys = f.keys()
+                     for key in list(remaining_keys):
+                         if key in current_file_keys:
+-                            loaded_tensors[key] = f.get_tensor(key)
++                            # Materialize writable host RAM; Ascend devmm stalls on read-only mmap H2D.
++                            loaded_tensors[key] = f.get_tensor(key).clone()
+                             remaining_keys.remove(key)
+ 
+         if remaining_keys:
+diff --git a/src/megatron/bridge/models/muse_glimmer/__init__.py b/src/megatron/bridge/models/muse_glimmer/__init__.py
+new file mode 100644
+index 0000000..e2e8b84
+--- /dev/null
++++ b/src/megatron/bridge/models/muse_glimmer/__init__.py
+@@ -0,0 +1,62 @@
++# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Muse Glimmer model, builder, configuration, and bridge exports."""
++
++import logging
++
++import transformers
++
++from megatron.bridge.models.muse_glimmer.modeling_muse_glimmer import MuseGlimmerModel
++from megatron.bridge.models.muse_glimmer.muse_glimmer_bridge import MuseGlimmerBridge
++from megatron.bridge.models.muse_glimmer.muse_glimmer_builder import MuseGlimmerModelBuilder
++from megatron.bridge.models.muse_glimmer.muse_glimmer_config import (
++    MuseGlimmerModelConfig,
++    MuseGlimmerTransformerConfig,
++    MuseGlimmerVisionModelConfig,
++)
++
++
++logger = logging.getLogger(__name__)
++
++
++__all__ = [
++    "MuseGlimmerBridge",
++    "MuseGlimmerModel",
++    "MuseGlimmerModelBuilder",
++    "MuseGlimmerModelConfig",
++    "MuseGlimmerTransformerConfig",
++    "MuseGlimmerVisionModelConfig",
++]
++
++try:
++    from transformers import (
++        MuseGlimmerConfig,
++        MuseGlimmerTextConfig,
++        MuseGlimmerVisionConfig,
++    )
++except ImportError:
++    logger.warning(
++        "Muse Glimmer Hugging Face classes are unavailable with transformers %s. "
++        "Upgrade transformers to a version that supports Muse Glimmer.",
++        transformers.__version__,
++    )
++else:
++    __all__.extend(
++        [
++            "MuseGlimmerConfig",
++            "MuseGlimmerTextConfig",
++            "MuseGlimmerVisionConfig",
++        ]
++    )
+diff --git a/src/megatron/bridge/models/muse_glimmer/modeling_muse_glimmer.py b/src/megatron/bridge/models/muse_glimmer/modeling_muse_glimmer.py
+new file mode 100644
+index 0000000..9b9f2fc
+--- /dev/null
++++ b/src/megatron/bridge/models/muse_glimmer/modeling_muse_glimmer.py
+@@ -0,0 +1,776 @@
++# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Megatron modeling components for Muse Glimmer."""
++
++from __future__ import annotations
++
++import functools
++from typing import TYPE_CHECKING, Any
++
++import torch
++import torch.nn as nn
++import torch.nn.functional as F
++from megatron.core.extensions.transformer_engine import TENorm
++from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
++from megatron.core.models.backends import LocalSpecProvider
++from megatron.core.models.gpt.gpt_layer_specs import TESpecProvider
++from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
++from megatron.core.models.hybrid.hybrid_model import HybridModel
++from megatron.core.process_groups_config import ProcessGroupCollection
++from megatron.core.tensor_parallel.mappings import scatter_to_sequence_parallel_region
++from megatron.core.transformer.attention import SelfAttention, SelfAttentionSubmodules
++from megatron.core.transformer.enums import AttnMaskType
++from megatron.core.transformer.mlp import MLP, MLPSubmodules
++from megatron.core.transformer.spec_utils import ModuleSpec
++from megatron.core.transformer.transformer_config import TransformerConfig
++from megatron.core.transformer.transformer_layer import TransformerLayer, TransformerLayerSubmodules
++from megatron.core.transformer.utils import ensure_metadata_has_dp_cp_group
++from megatron.core.utils import get_pg_rank
++from torch import Tensor
++from torch.utils.checkpoint import checkpoint as torch_checkpoint
++from transformer_engine.pytorch import LayerNorm as TELayerNorm
++
++from megatron.bridge.models.gemma.modules import extend_instance
++from megatron.bridge.models.muse_glimmer.muse_glimmer_config import (
++    MuseGlimmerModelConfig,
++    MuseGlimmerVisionModelConfig,
++)
++from megatron.bridge.utils.common_utils import (
++    hook_hf_module_setattr_for_tp_grad_sync,
++    slice_batch_for_context_parallel,
++)
++
++
++if TYPE_CHECKING:
++    from megatron.core.inference.contexts import BaseInferenceContext
++    from megatron.core.packed_seq_params import PackedSeqParams
++
++
++class MuseSelfAttention(SelfAttention):
++    """MCore self-attention with Muse's parameter-free Q/K normalization."""
++
++    def __init__(self, config: TransformerConfig, *args: Any, **kwargs: Any) -> None:
++        super().__init__(config, *args, **kwargs)
++        # TE RMSNorm always registers an affine weight, while Muse Q/K norms are
++        # parameter-free; use native RMSNorm to preserve the HF checkpoint contract.
++        self.q_layernorm = nn.RMSNorm(
++            self.hidden_size_per_attention_head,
++            eps=config.layernorm_epsilon,
++            elementwise_affine=False,
++        )
++        self.k_layernorm = nn.RMSNorm(
++            self.hidden_size_per_attention_head,
++            eps=config.layernorm_epsilon,
++            elementwise_affine=False,
++        )
++
++    def _apply_output_gate(self, x: Tensor, gate: Tensor) -> Tensor:
++        if x.device.type != "npu":
++            return super()._apply_output_gate(x, gate)
++        x_dtype = x.dtype
++        gate = gate.contiguous().view(*x.shape)
++        return (x * torch.sigmoid(gate.float())).to(x_dtype)
++
++
++class MuseGlimmerSelfAttention(MuseSelfAttention):
++    """Muse self-attention with Glimmer's residual-branch post norm."""
++
++    def __init__(self, config: TransformerConfig, *args: Any, **kwargs: Any) -> None:
++        super().__init__(config, *args, **kwargs)
++        self.post_layernorm = TENorm(
++            config,
++            config.hidden_size,
++            eps=float(getattr(config, "post_norm_epsilon", 1e-8)),
++        )
++
++    def forward(self, *args: Any, **kwargs: Any) -> tuple[Tensor, Tensor | None]:
++        output, bias = super().forward(*args, **kwargs)
++        return self.post_layernorm(output), bias
++
++
++class MuseGlimmerMLP(MLP):
++    """MCore gated MLP with Muse's residual-branch post norm."""
++
++    def __init__(
++        self,
++        config: TransformerConfig,
++        submodules: MLPSubmodules,
++        ffn_hidden_size: int | None = None,
++        **kwargs: Any,
++    ) -> None:
++        ffn_hidden_size = config.ffn_hidden_size if ffn_hidden_size is None else ffn_hidden_size
++        super().__init__(
++            config=config,
++            submodules=submodules,
++            ffn_hidden_size=ffn_hidden_size,
++            **kwargs,
++        )
++        self.post_layernorm = TENorm(
++            config,
++            config.hidden_size,
++            eps=float(getattr(config, "post_norm_epsilon", 1e-8)),
++        )
++
++    def forward(self, *args: Any, **kwargs: Any) -> tuple[Tensor, Tensor | None]:
++        output, bias = super().forward(*args, **kwargs)
++        return self.post_layernorm(output), bias
++
++
++def get_muse_glimmer_hybrid_stack_spec(config: TransformerConfig) -> ModuleSpec:
++    """Build the native Hybrid stack spec used by the Muse decoder."""
++    if config.transformer_impl == "transformer_engine":
++        backend = TESpecProvider()
++    elif config.transformer_impl == "local":
++        backend = LocalSpecProvider()
++    else:
++        raise ValueError(f"Unsupported transformer_impl={config.transformer_impl!r}")
++    return ModuleSpec(
++        module=HybridStack,
++        submodules=HybridStackSubmodules(
++            attention_layer=ModuleSpec(
++                module=TransformerLayer,
++                submodules=TransformerLayerSubmodules(
++                    input_layernorm=TENorm,
++                    self_attention=ModuleSpec(
++                        module=MuseGlimmerSelfAttention,
++                        params={"attn_mask_type": AttnMaskType.causal},
++                        submodules=SelfAttentionSubmodules(
++                            linear_qkv=backend.column_parallel_linear(),
++                            core_attention=backend.core_attention(),
++                            linear_proj=backend.row_parallel_linear(),
++                        ),
++                    ),
++                    self_attn_bda=get_bias_dropout_add,
++                    pre_mlp_layernorm=TENorm,
++                    mlp=functools.partial(
++                        MuseGlimmerMLP.as_mlp_submodule,
++                        submodules=MLPSubmodules(
++                            linear_fc1=backend.column_parallel_linear(),
++                            linear_fc2=backend.row_parallel_linear(),
++                        ),
++                    ),
++                    mlp_bda=get_bias_dropout_add,
++                ),
++            ),
++        ),
++    )
++
++
++class MuseGlimmerOutputLayerMixin(nn.Module):
++    """Apply the Muse logit multiplier followed by tanh soft-capping."""
++
++    def forward(self, *args: Any, **kwargs: Any) -> tuple[Tensor, Tensor | None]:
++        output, bias = super().forward(*args, **kwargs)
++        output = output * self.config.output_multiplier
++        softcap = self.config.final_logit_softcapping
++        if softcap:
++            output = softcap * torch.tanh(output / softcap)
++        return output, bias
++
++
++def _vision_cu_seqlens(grid_thw: Tensor) -> Tensor:
++    lengths = torch.repeat_interleave(grid_thw[:, 1] * grid_thw[:, 2], grid_thw[:, 0])
++    return F.pad(lengths.cumsum(dim=0, dtype=torch.int32), (1, 0), value=0)
++
++
++def _vision_position_ids(grid_thw: Tensor) -> Tensor:
++    positions = []
++    for temporal, height, width in grid_thw.tolist():
++        rows, columns = torch.meshgrid(
++            torch.arange(int(height), device=grid_thw.device),
++            torch.arange(int(width), device=grid_thw.device),
++            indexing="ij",
++        )
++        positions.append(torch.stack((columns.flatten(), rows.flatten()), dim=-1).repeat(int(temporal), 1) + 1)
++    return torch.cat(positions, dim=0)
++
++
++def _vision_window_index(
++    grid_thw: Tensor,
++    *,
++    window_size: int,
++) -> tuple[Tensor, Tensor]:
++    indices = []
++    cumulative_lengths = [0]
++    offset = 0
++    for temporal, height, width in grid_thw.tolist():
++        temporal, height, width = int(temporal), int(height), int(width)
++        index = torch.arange(temporal * height * width).reshape(temporal, height, width)
++        pad_height = (-height) % window_size
++        pad_width = (-width) % window_size
++        padded = F.pad(index, (0, pad_width, 0, pad_height), value=-1)
++        num_windows_height = (height + pad_height) // window_size
++        num_windows_width = (width + pad_width) // window_size
++        padded = padded.reshape(
++            temporal,
++            num_windows_height,
++            window_size,
++            num_windows_width,
++            window_size,
++        )
++        padded = padded.permute(0, 1, 3, 2, 4).reshape(-1, window_size, window_size)
++        lengths = (padded != -1).sum(dim=(1, 2))
++        flattened = padded.flatten()
++        indices.append(flattened[flattened != -1] + offset)
++        cumulative_lengths.extend((lengths.cumsum(0) + cumulative_lengths[-1]).tolist())
++        offset += temporal * height * width
++    return (
++        torch.cat(indices).to(device=grid_thw.device),
++        torch.unique_consecutive(torch.tensor(cumulative_lengths, device=grid_thw.device, dtype=torch.int32)),
++    )
++
++
++def _bilinear_indices_and_weights(grid_thw: Tensor, side: int) -> tuple[Tensor, Tensor]:
++    index_parts: list[list[Tensor]] = [[] for _ in range(4)]
++    weight_parts: list[list[Tensor]] = [[] for _ in range(4)]
++    for temporal, height, width in grid_thw.tolist():
++        temporal, height, width = int(temporal), int(height), int(width)
++        height_grid = (torch.arange(height, device=grid_thw.device).float() + 0.5) * (side / height) - 0.5
++        width_grid = (torch.arange(width, device=grid_thw.device).float() + 0.5) * (side / width) - 0.5
++        height_floor = torch.floor(height_grid).long()
++        width_floor = torch.floor(width_grid).long()
++        height_ceil = height_floor + 1
++        width_ceil = width_floor + 1
++        height_fraction = height_grid - height_floor.float()
++        width_fraction = width_grid - width_floor.float()
++        height_floor_valid = (height_floor >= 0) & (height_floor < side)
++        height_ceil_valid = (height_ceil >= 0) & (height_ceil < side)
++        width_floor_valid = (width_floor >= 0) & (width_floor < side)
++        width_ceil_valid = (width_ceil >= 0) & (width_ceil < side)
++        height_floor = height_floor.clamp(0, side - 1)
++        height_ceil = height_ceil.clamp(0, side - 1)
++        width_floor = width_floor.clamp(0, side - 1)
++        width_ceil = width_ceil.clamp(0, side - 1)
++        corner_indices = [
++            (height_floor[:, None] * side + width_floor[None, :]).flatten(),
++            (height_floor[:, None] * side + width_ceil[None, :]).flatten(),
++            (height_ceil[:, None] * side + width_floor[None, :]).flatten(),
++            (height_ceil[:, None] * side + width_ceil[None, :]).flatten(),
++        ]
++        corner_weights = [
++            (
++                (1 - height_fraction)[:, None]
++                * (1 - width_fraction)[None, :]
++                * (height_floor_valid[:, None] & width_floor_valid[None, :])
++            ).flatten(),
++            (
++                (1 - height_fraction)[:, None]
++                * width_fraction[None, :]
++                * (height_floor_valid[:, None] & width_ceil_valid[None, :])
++            ).flatten(),
++            (
++                height_fraction[:, None]
++                * (1 - width_fraction)[None, :]
++                * (height_ceil_valid[:, None] & width_floor_valid[None, :])
++            ).flatten(),
++            (
++                height_fraction[:, None]
++                * width_fraction[None, :]
++                * (height_ceil_valid[:, None] & width_ceil_valid[None, :])
++            ).flatten(),
++        ]
++        for corner in range(4):
++            index_parts[corner].append(corner_indices[corner].repeat(temporal))
++            weight_parts[corner].append(corner_weights[corner].repeat(temporal))
++    return (
++        torch.stack([torch.cat(part) for part in index_parts]),
++        torch.stack([torch.cat(part) for part in weight_parts]),
++    )
++
++
++class MuseGlimmerVisionPatchEmbedder(nn.Module):
++    """Linear patch embedding plus exact half-pixel bilinear position lookup."""
++
++    def __init__(self, config: MuseGlimmerVisionModelConfig) -> None:
++        super().__init__()
++        if config.pos_emb_height != config.pos_emb_width:
++            raise ValueError("Muse Glimmer currently requires a square learned vision position table.")
++        patch_dimension = config.patch_temporal * 3 * config.patch_size**2
++        self.patch_embedding = nn.Linear(patch_dimension, config.hidden_size, bias=False)
++        self.position_embedding_table = nn.Embedding(
++            config.pos_emb_height * config.pos_emb_width,
++            config.hidden_size,
++        )
++        self.num_grid_per_side = config.pos_emb_height
++
++    def forward(self, pixel_values: Tensor, grid_thw: Tensor) -> Tensor:
++        embeddings = self.patch_embedding(pixel_values.to(self.patch_embedding.weight.dtype)).reshape(
++            pixel_values.shape[0], -1
++        )
++        indices, weights = _bilinear_indices_and_weights(grid_thw, self.num_grid_per_side)
++        position_embeddings = (self.position_embedding_table(indices) * weights[:, :, None]).sum(dim=0)
++        return embeddings + position_embeddings.to(embeddings.dtype)
++
++
++def _rotate_half(hidden_states: Tensor) -> Tensor:
++    first, second = hidden_states.chunk(2, dim=-1)
++    return torch.cat((-second, first), dim=-1)
++
++
++class MuseGlimmerVisionRotaryEmbedding(nn.Module):
++    """Muse 2-D RoPE with [W, H, W, H] frequency interleaving."""
++
++    def __init__(self, config: MuseGlimmerVisionModelConfig) -> None:
++        super().__init__()
++        head_dim = config.hidden_size // config.num_attention_heads
++        spatial_dim = head_dim // 2
++        inverse_frequency = 1.0 / (
++            config.rotary_base ** (torch.arange(0, spatial_dim, 2, dtype=torch.float32) / spatial_dim)
++        )
++        self.register_buffer("inv_freq", inverse_frequency, persistent=False)
++
++    def forward(self, hidden_states: Tensor, position_ids: Tensor) -> tuple[Tensor, Tensor]:
++        del hidden_states
++        width_frequency = torch.outer(position_ids[:, 0].float(), self.inv_freq.float())
++        height_frequency = torch.outer(position_ids[:, 1].float(), self.inv_freq.float())
++        frequency = torch.cat(
++            [width_frequency, height_frequency, width_frequency, height_frequency],
++            dim=-1,
++        )
++        return frequency.cos(), frequency.sin()
++
++
++class MuseGlimmerVisionAttention(nn.Module):
++    """Bidirectional packed vision attention matching the HF parameter layout."""
++
++    def __init__(self, config: MuseGlimmerVisionModelConfig) -> None:
++        super().__init__()
++        self.num_heads = config.num_attention_heads
++        self.head_dim = config.hidden_size // config.num_attention_heads
++        self.scaling = self.head_dim**-0.5
++        self.q_proj = nn.Linear(config.hidden_size, config.hidden_size, bias=True)
++        self.k_proj = nn.Linear(config.hidden_size, config.hidden_size, bias=True)
++        self.v_proj = nn.Linear(config.hidden_size, config.hidden_size, bias=True)
++        self.proj = nn.Linear(config.hidden_size, config.hidden_size, bias=True)
++
++    def forward(
++        self,
++        hidden_states: Tensor,
++        cu_seqlens: Tensor,
++        position_embeddings: tuple[Tensor, Tensor],
++    ) -> Tensor:
++        sequence_length = hidden_states.shape[0]
++        query = self.q_proj(hidden_states).reshape(sequence_length, self.num_heads, self.head_dim)
++        key = self.k_proj(hidden_states).reshape(sequence_length, self.num_heads, self.head_dim)
++        value = self.v_proj(hidden_states).reshape(sequence_length, self.num_heads, self.head_dim)
++        cosine, sine = position_embeddings
++        query_dtype, key_dtype = query.dtype, key.dtype
++        cosine = cosine[:, None, :].float()
++        sine = sine[:, None, :].float()
++        query = ((query.float() * cosine) + (_rotate_half(query.float()) * sine)).to(query_dtype)
++        key = ((key.float() * cosine) + (_rotate_half(key.float()) * sine)).to(key_dtype)
++
++        outputs = []
++        boundaries = cu_seqlens.tolist()
++        for start, end in zip(boundaries[:-1], boundaries[1:]):
++            q = query[start:end].transpose(0, 1).unsqueeze(0)
++            k = key[start:end].transpose(0, 1).unsqueeze(0)
++            v = value[start:end].transpose(0, 1).unsqueeze(0)
++            attention_weights = torch.matmul(q, k.transpose(-2, -1)) * self.scaling
++            attention_weights = F.softmax(attention_weights, dim=-1, dtype=torch.float32).to(q.dtype)
++            output = torch.matmul(attention_weights, v)
++            outputs.append(output.squeeze(0).transpose(0, 1))
++        return self.proj(torch.cat(outputs, dim=0).reshape(sequence_length, -1))
++
++
++class MuseGlimmerVisionMLP(nn.Module):
++    """Muse vision feed-forward network."""
++
++    def __init__(self, config: MuseGlimmerVisionModelConfig) -> None:
++        super().__init__()
++        self.fc1 = nn.Linear(config.hidden_size, config.intermediate_size, bias=True)
++        self.fc2 = nn.Linear(config.intermediate_size, config.hidden_size, bias=True)
++
++    def forward(self, hidden_states: Tensor) -> Tensor:
++        return self.fc2(F.gelu(self.fc1(hidden_states)))
++
++
++class MuseGlimmerVisionEncoderLayer(nn.Module):
++    """Pre-normalized Muse vision transformer layer."""
++
++    def __init__(self, config: MuseGlimmerVisionModelConfig, transformer_config: TransformerConfig) -> None:
++        super().__init__()
++        norm_device = (
++            "cpu"
++            if transformer_config.use_cpu_initialization
++            else "meta"
++            if transformer_config.init_model_with_meta_device
++            else torch.cuda.current_device()
++        )
++        norm_kwargs = {
++            "normalized_shape": config.hidden_size,
++            "eps": config.layer_norm_epsilon,
++            "sequence_parallel": False,
++            "zero_centered_gamma": False,
++            "device": norm_device,
++            "dtype": transformer_config.params_dtype,
++        }
++        self.norm1 = TELayerNorm(**norm_kwargs)
++        self.attn = MuseGlimmerVisionAttention(config)
++        self.norm2 = TELayerNorm(**norm_kwargs)
++        self.mlp = MuseGlimmerVisionMLP(config)
++
++    def forward(
++        self,
++        hidden_states: Tensor,
++        cu_seqlens: Tensor,
++        position_embeddings: tuple[Tensor, Tensor],
++    ) -> Tensor:
++        hidden_states = hidden_states + self.attn(self.norm1(hidden_states), cu_seqlens, position_embeddings)
++        return hidden_states + self.mlp(self.norm2(hidden_states))
++
++
++class MuseGlimmerVisionModel(nn.Module):
++    """Muse vision tower with 3:1 window/full attention and 2x2 pixel shuffle."""
++
++    def __init__(
++        self,
++        config: MuseGlimmerVisionModelConfig,
++        transformer_config: TransformerConfig,
++        *,
++        recompute_layers: bool = False,
++    ) -> None:
++        super().__init__()
++        self.config = config
++        self.recompute_layers = recompute_layers
++        self.patch_embedder = MuseGlimmerVisionPatchEmbedder(config)
++        self.rotary_emb = MuseGlimmerVisionRotaryEmbedding(config)
++        norm_device = (
++            "cpu"
++            if transformer_config.use_cpu_initialization
++            else "meta"
++            if transformer_config.init_model_with_meta_device
++            else torch.cuda.current_device()
++        )
++        norm_kwargs = {
++            "normalized_shape": config.hidden_size,
++            "eps": config.layer_norm_epsilon,
++            "sequence_parallel": False,
++            "zero_centered_gamma": False,
++            "device": norm_device,
++            "dtype": transformer_config.params_dtype,
++        }
++        self.ln_pre = TELayerNorm(**norm_kwargs)
++        self.layers = nn.ModuleList(
++            [MuseGlimmerVisionEncoderLayer(config, transformer_config) for _ in range(config.num_hidden_layers)]
++        )
++        self.ln_post = TELayerNorm(**norm_kwargs)
++
++    def _pixel_shuffle(self, hidden_states: Tensor, grid_thw: Tensor) -> Tensor:
++        outputs = []
++        offset = 0
++        merge_size = self.config.merge_size
++        hidden_size = hidden_states.shape[-1]
++        for temporal, height, width in grid_thw.tolist():
++            temporal, height, width = int(temporal), int(height), int(width)
++            if height % merge_size or width % merge_size:
++                raise ValueError(
++                    f"Vision grid {(temporal, height, width)} must be divisible by merge_size={merge_size}."
++                )
++            token_count = temporal * height * width
++            chunk = hidden_states[offset : offset + token_count]
++            permutation = torch.arange(height * width, device=hidden_states.device)
++            permutation = (
++                permutation.reshape(height // merge_size, merge_size, width // merge_size, merge_size)
++                .permute(0, 2, 1, 3)
++                .reshape(-1)
++            )
++            frame_offsets = torch.arange(temporal, device=hidden_states.device)[:, None] * height * width
++            permutation = (permutation[None, :] + frame_offsets).reshape(-1)
++            merged_tokens = temporal * (height // merge_size) * (width // merge_size)
++            chunk = chunk[permutation].reshape(merged_tokens, merge_size * merge_size, hidden_size)
++            outputs.append(chunk.permute(0, 2, 1).contiguous().reshape(merged_tokens, -1))
++            offset += token_count
++        return torch.cat(outputs, dim=0)
++
++    def forward(self, pixel_values: Tensor, grid_thw: Tensor) -> Tensor:
++        full_cu_seqlens = _vision_cu_seqlens(grid_thw)
++        window_index, window_cu_seqlens = _vision_window_index(
++            grid_thw,
++            window_size=self.config.pos_emb_height,
++        )
++        hidden_states = self.ln_pre(self.patch_embedder(pixel_values, grid_thw))
++        hidden_states = hidden_states[window_index]
++        position_ids = _vision_position_ids(grid_thw)[window_index]
++        position_embeddings = self.rotary_emb(hidden_states, position_ids)
++        for layer_type, layer in zip(self.config.layer_types, self.layers):
++            cu_seqlens = full_cu_seqlens if layer_type == "full_attention" else window_cu_seqlens
++            if self.recompute_layers and self.training:
++                hidden_states = torch_checkpoint(
++                    layer,
++                    hidden_states,
++                    cu_seqlens,
++                    position_embeddings,
++                    use_reentrant=False,
++                )
++            else:
++                hidden_states = layer(hidden_states, cu_seqlens, position_embeddings)
++        hidden_states = hidden_states[torch.argsort(window_index)]
++        return self._pixel_shuffle(self.ln_post(hidden_states), grid_thw)
++
++
++class MuseGlimmerVisionAdapter(nn.Module):
++    """Two-layer GELU adapter used before projection into the text width."""
++
++    def __init__(self, config: MuseGlimmerModelConfig) -> None:
++        super().__init__()
++        self.fc1 = nn.Linear(config.vision_output_size, config.projector_hidden_size, bias=False)
++        self.fc2 = nn.Linear(config.projector_hidden_size, config.projector_hidden_size, bias=False)
++
++    def forward(self, hidden_states: Tensor) -> Tensor:
++        return F.gelu(self.fc2(F.gelu(self.fc1(hidden_states))))
++
++
++class MuseGlimmerModel(HybridModel):
++    """Native MCore Hybrid model with the Muse vision modules attached."""
++
++    _EMPTY_NORM_EXTRA_STATE_SUFFIXES = (
++        "input_layernorm._extra_state",
++        "self_attention.post_layernorm._extra_state",
++        "pre_mlp_layernorm._extra_state",
++        "mlp.post_layernorm._extra_state",
++        "decoder.final_norm._extra_state",
++        "vision_tower.ln_pre._extra_state",
++        "vision_tower.ln_post._extra_state",
++        "norm1._extra_state",
++        "norm2._extra_state",
++    )
++    _CENTERED_NORM_WEIGHT_SUFFIXES = (
++        "input_layernorm.weight",
++        "self_attention.post_layernorm.weight",
++        "pre_mlp_layernorm.weight",
++        "mlp.post_layernorm.weight",
++    )
++
++    def __init__(
++        self,
++        config: MuseGlimmerModelConfig,
++        hybrid_stack_spec: ModuleSpec,
++        vocab_size: int,
++        pg_collection: ProcessGroupCollection,
++        *,
++        pre_process: bool,
++        post_process: bool,
++        vp_stage: int | None,
++    ) -> None:
++        super().__init__(
++            config=config.transformer,
++            hybrid_stack_spec=hybrid_stack_spec,
++            vocab_size=vocab_size,
++            max_sequence_length=config.seq_length,
++            hybrid_layer_pattern=config.hybrid_layer_pattern,
++            fp16_lm_cross_entropy=config.fp16_lm_cross_entropy,
++            parallel_output=config.parallel_output,
++            share_embeddings_and_output_weights=config.share_embeddings_and_output_weights,
++            position_embedding_type=config.position_embedding_type,
++            rotary_percent=config.rotary_percent,
++            rotary_base=config.rotary_base,
++            scatter_embedding_sequence_parallel=False,
++            seq_len_interpolation_factor=config.seq_len_interpolation_factor,
++            pre_process=pre_process,
++            post_process=post_process,
++            pg_collection=pg_collection,
++            vp_stage=vp_stage,
++        )
++        self.model_config = config
++        self.config.share_embeddings_and_output_weights = config.share_embeddings_and_output_weights
++        if hasattr(self, "output_layer"):
++            extend_instance(self.output_layer, MuseGlimmerOutputLayerMixin)
++        if pre_process:
++            self.vision_tower = MuseGlimmerVisionModel(
++                config.vision,
++                config.transformer,
++                recompute_layers=config.recompute_vision_layers,
++            )
++            self.vision_adapter = MuseGlimmerVisionAdapter(config)
++            self.vision_projection = nn.Linear(
++                config.projector_hidden_size,
++                config.transformer.hidden_size,
++                bias=False,
++            )
++            for module in (self.vision_tower, self.vision_adapter, self.vision_projection):
++                module.to(dtype=config.transformer.params_dtype)
++                hook_hf_module_setattr_for_tp_grad_sync(module)
++        self.freeze(
++            freeze_language_model=config.freeze_language_model,
++            freeze_vision_model=config.freeze_vision_model,
++            freeze_vision_projection=config.freeze_vision_projection,
++        )
++
++    def sharded_state_dict(
++        self,
++        prefix: str = "",
++        sharded_offsets: tuple[tuple[int, int, int], ...] = (),
++        metadata: dict[str, Any] | None = None,
++    ) -> dict[str, Any]:
++        """Return a backend-stable Muse checkpoint schema.
++
++        Transformer Engine affine norms add empty ``_extra_state`` objects that
++        the explicit local fallback does not expose. Omitting only those empty
++        objects keeps checkpoints backend-interchangeable without relaxing
++        strict loading for parameters or stateful Transformer Engine modules.
++        """
++        metadata = ensure_metadata_has_dp_cp_group(metadata)
++        sharded_state_dict = super().sharded_state_dict(prefix, sharded_offsets, metadata)
++        replica_id = (0, get_pg_rank(self.tp_group), get_pg_rank(metadata["dp_cp_group"]))
++        for key in list(sharded_state_dict):
++            if key.endswith(self._CENTERED_NORM_WEIGHT_SUFFIXES):
++                sharded_state_dict[key].replica_id = replica_id
++            elif key.endswith(self._EMPTY_NORM_EXTRA_STATE_SUFFIXES):
++                extra_state = sharded_state_dict.pop(key)
++                extra_state_data = getattr(extra_state, "data", None)
++                has_extra_state = (
++                    extra_state_data.numel() > 0
++                    if isinstance(extra_state_data, Tensor)
++                    else extra_state_data is not None and bool(extra_state_data)
++                )
++                if has_extra_state:
++                    raise ValueError(f"Muse Transformer Engine norm extra state must be empty: {key}.")
++        return sharded_state_dict
++
++    def freeze(
++        self,
++        *,
++        freeze_language_model: bool,
++        freeze_vision_model: bool,
++        freeze_vision_projection: bool,
++    ) -> None:
++        modules: list[nn.Module] = []
++        if freeze_language_model:
++            modules.extend(
++                module
++                for module in (
++                    getattr(self, "embedding", None),
++                    self.decoder,
++                    getattr(self, "output_layer", None),
++                )
++                if module is not None
++            )
++        if freeze_vision_model and hasattr(self, "vision_tower"):
++            modules.append(self.vision_tower)
++        if freeze_vision_projection and hasattr(self, "vision_adapter"):
++            modules.extend([self.vision_adapter, self.vision_projection])
++        for module in modules:
++            for parameter in module.parameters():
++                parameter.requires_grad = False
++
++    def _vision_features(self, pixel_values: Tensor, grid_thw: Tensor) -> Tensor:
++        features = self.vision_tower(pixel_values, grid_thw)
++        features = self.vision_projection(self.vision_adapter(features))
++        return F.rms_norm(
++            features,
++            (features.shape[-1],),
++            eps=self.config.layernorm_epsilon,
++        )
++
++    @staticmethod
++    def _scatter_features(inputs_embeds: Tensor, input_ids: Tensor, features: Tensor, token_id: int) -> Tensor:
++        mask = (input_ids == token_id).unsqueeze(-1).expand_as(inputs_embeds)
++        if inputs_embeds[mask].numel() != features.numel():
++            raise ValueError(
++                f"Muse media token count mismatch for token {token_id}: "
++                f"{mask[..., 0].sum().item()} text slots vs {features.shape[0]} vision features."
++            )
++        return inputs_embeds.masked_scatter(mask, features.to(inputs_embeds.device, inputs_embeds.dtype))
++
++    def forward(
++        self,
++        input_ids: Tensor | None = None,
++        position_ids: Tensor | None = None,
++        attention_mask: Tensor | None = None,
++        inputs_embeds: Tensor | None = None,
++        pixel_values: Tensor | None = None,
++        image_grid_thw: Tensor | None = None,
++        pixel_values_videos: Tensor | None = None,
++        video_grid_thw: Tensor | None = None,
++        labels: Tensor | None = None,
++        inference_context: BaseInferenceContext | None = None,
++        runtime_gather_output: bool | None = None,
++        packed_seq_params: PackedSeqParams | None = None,
++        *,
++        inference_params: BaseInferenceContext | None = None,
++        loss_mask: Tensor | None = None,
++        padding_mask: Tensor | None = None,
++    ) -> Tensor | tuple[Tensor, Tensor]:
++        if self.pre_process:
++            if inputs_embeds is None:
++                if input_ids is None:
++                    raise ValueError("input_ids is required when inputs_embeds is not supplied.")
++                multimodal_mask = (input_ids == self.model_config.image_token_id) | (
++                    input_ids == self.model_config.video_token_id
++                )
++                llm_input_ids = input_ids.masked_fill(multimodal_mask, 0)
++                inputs_embeds = self.embedding(input_ids=llm_input_ids, position_ids=None)
++                inputs_embeds = F.rms_norm(
++                    inputs_embeds,
++                    (inputs_embeds.shape[-1],),
++                    eps=self.config.layernorm_epsilon,
++                )
++                inputs_embeds = inputs_embeds.transpose(0, 1).contiguous()
++            if pixel_values is not None:
++                if image_grid_thw is None or input_ids is None:
++                    raise ValueError("image_grid_thw and input_ids are required with pixel_values.")
++                inputs_embeds = self._scatter_features(
++                    inputs_embeds,
++                    input_ids,
++                    self._vision_features(pixel_values, image_grid_thw),
++                    self.model_config.image_token_id,
++                )
++            if pixel_values_videos is not None:
++                if video_grid_thw is None or input_ids is None:
++                    raise ValueError("video_grid_thw and input_ids are required with pixel_values_videos.")
++                inputs_embeds = self._scatter_features(
++                    inputs_embeds,
++                    input_ids,
++                    self._vision_features(pixel_values_videos, video_grid_thw),
++                    self.model_config.video_token_id,
++                )
++            inputs_embeds = inputs_embeds.transpose(0, 1).contiguous()
++
++        inputs_embeds, labels, loss_mask, position_ids, attention_mask = slice_batch_for_context_parallel(
++            inputs_embeds=inputs_embeds,
++            labels=labels,
++            loss_mask=loss_mask,
++            position_ids=position_ids,
++            attention_mask=attention_mask,
++            packed_seq_params=packed_seq_params,
++            pg_collection=self.pg_collection,
++        )
++        if self.config.sequence_parallel and inputs_embeds is not None:
++            inputs_embeds = scatter_to_sequence_parallel_region(inputs_embeds, group=self.pg_collection.tp)
++
++        output = super().forward(
++            input_ids=None,
++            position_ids=position_ids,
++            attention_mask=attention_mask,
++            decoder_input=inputs_embeds,
++            labels=labels,
++            inference_context=inference_context,
++            runtime_gather_output=runtime_gather_output,
++            packed_seq_params=packed_seq_params,
++            inference_params=inference_params,
++            loss_mask=loss_mask,
++            padding_mask=padding_mask,
++        )
++        if loss_mask is not None:
++            return output, loss_mask
++        return output
++
++
++__all__ = [
++    "MuseGlimmerModel",
++    "MuseGlimmerVisionModel",
++    "get_muse_glimmer_hybrid_stack_spec",
++]
+diff --git a/src/megatron/bridge/models/muse_glimmer/muse_glimmer_bridge.py b/src/megatron/bridge/models/muse_glimmer/muse_glimmer_bridge.py
+new file mode 100644
+index 0000000..61097b3
+--- /dev/null
++++ b/src/megatron/bridge/models/muse_glimmer/muse_glimmer_bridge.py
+@@ -0,0 +1,404 @@
++# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Hugging Face ↔ Megatron conversion bridge for Muse Glimmer."""
++
++from __future__ import annotations
++
++import math
++from typing import Any, cast
++
++import torch
++import torch.nn as nn
++import torch.nn.functional as F
++from transformers import PretrainedConfig
++
++from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
++from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
++from megatron.bridge.models.conversion.param_mapping import (
++    AutoMapping,
++    GatedMLPMapping,
++    MegatronParamMapping,
++    ReplicatedMapping,
++    RMSNorm2ZeroCenteredRMSNormMapping,
++    merge_qkv_weights,
++    split_qkv_weights,
++)
++from megatron.bridge.models.conversion.utils import remove_non_pickleables
++from megatron.bridge.models.muse_glimmer.modeling_muse_glimmer import MuseGlimmerModel
++from megatron.bridge.models.muse_glimmer.muse_glimmer_config import (
++    MuseGlimmerModelConfig,
++    MuseGlimmerTransformerConfig,
++    MuseGlimmerVisionModelConfig,
++)
++
++
++class MuseGlimmerQKVGMapping(MegatronParamMapping[dict[str, torch.Tensor]]):
++    """Fuse Muse's full-head Q/K/V/gate projections into MCore gated QKV."""
++
++    def __init__(self, megatron_param: str, *, q: str, k: str, v: str, gate: str) -> None:
++        super().__init__(megatron_param, {"q": q, "k": k, "v": v, "gate": gate})
++        self._tp_mapping = AutoMapping(megatron_param, megatron_param)
++
++    @staticmethod
++    def _combine_query_and_gate(
++        config: MuseGlimmerTransformerConfig,
++        query: torch.Tensor,
++        gate: torch.Tensor,
++    ) -> torch.Tensor:
++        if query.ndim != 2 or gate.ndim != 2:
++            raise ValueError("Muse Glimmer QKV/gate mapping supports weight matrices only.")
++        if query.shape != gate.shape:
++            raise ValueError(f"Muse query and gate shapes must match, got {query.shape} and {gate.shape}.")
++        head_dim = config.kv_channels or config.hidden_size // config.num_attention_heads
++        expected_rows = config.num_attention_heads * head_dim
++        if query.shape != (expected_rows, config.hidden_size):
++            raise ValueError(
++                "Unexpected Muse query/gate shape: "
++                f"expected {(expected_rows, config.hidden_size)}, got {tuple(query.shape)}."
++            )
++        query = query.view(config.num_attention_heads, head_dim, config.hidden_size)
++        gate = gate.view(config.num_attention_heads, head_dim, config.hidden_size)
++        return torch.cat((query, gate), dim=1).reshape(-1, config.hidden_size)
++
++    def hf_to_megatron(
++        self,
++        hf_weights: dict[str, torch.Tensor],
++        megatron_module: nn.Module,
++    ) -> torch.Tensor:
++        if self.tp_rank == 0:
++            config = self._get_config(megatron_module)
++            query_with_gate = self._combine_query_and_gate(config, hf_weights["q"], hf_weights["gate"])
++            merged = merge_qkv_weights(config, query_with_gate, hf_weights["k"], hf_weights["v"])
++        else:
++            merged = None
++        return self._tp_mapping.hf_to_megatron(merged, megatron_module)
++
++    def megatron_to_hf(
++        self,
++        megatron_weights: torch.Tensor | None,
++        megatron_module: nn.Module | None,
++    ) -> dict[str, torch.Tensor]:
++        if megatron_weights is not None:
++            megatron_weights = self.maybe_dequantize(megatron_weights)
++
++        if megatron_module is None:
++            config = self.broadcast_obj_from_pp_rank(None, "muse_qkvg_config")
++        else:
++            config = remove_non_pickleables(self._get_config(megatron_module), max_depth=3)
++            config = self.broadcast_obj_from_pp_rank(config, "muse_qkvg_config")
++
++        packed = self._tp_mapping.megatron_to_hf(megatron_weights, megatron_module)
++        if not packed:
++            return {}
++
++        query_with_gate, key, value = split_qkv_weights(config, next(iter(packed.values())))
++        head_dim = config.kv_channels or config.hidden_size // config.num_attention_heads
++        query_with_gate = query_with_gate.view(
++            config.num_attention_heads,
++            2 * head_dim,
++            config.hidden_size,
++        )
++        query, gate = query_with_gate.split(head_dim, dim=1)
++        hf_param = cast(dict[str, str], self.hf_param)
++        return {
++            hf_param["q"]: query.reshape(-1, config.hidden_size),
++            hf_param["k"]: key,
++            hf_param["v"]: value,
++            hf_param["gate"]: gate.reshape(-1, config.hidden_size),
++        }
++
++    def resolve(self, captures: tuple[str, ...]) -> "MuseGlimmerQKVGMapping":
++        megatron_param, hf_param = self._resolve_names(captures)
++        return type(self)(
++            megatron_param,
++            q=hf_param["q"],
++            k=hf_param["k"],
++            v=hf_param["v"],
++            gate=hf_param["gate"],
++        )
++
++
++@MegatronModelBridge.register_bridge(
++    source="MuseGlimmerForConditionalGeneration",
++    target=MuseGlimmerModel,
++    model_type="muse_glimmer",
++)
++class MuseGlimmerBridge(MegatronModelBridge):
++    """Builder-backed bridge for the complete Muse Glimmer multimodal model."""
++
++    MODEL_CONFIG_CLASS = MuseGlimmerModelConfig
++    USE_MODEL_CONFIG_FOR_CONVERSION = True
++
++    @staticmethod
++    def _validate_architecture(hf_config: PretrainedConfig) -> tuple[Any, Any]:
++        text_config = getattr(hf_config, "text_config", None)
++        vision_config = getattr(hf_config, "vision_config", None)
++        if text_config is None or vision_config is None:
++            raise ValueError("Muse Glimmer requires both text_config and vision_config.")
++
++        if getattr(text_config, "hidden_activation", "silu") != "silu":
++            raise ValueError("Muse Glimmer currently supports only the released SiLU text MLP.")
++        if bool(getattr(text_config, "attention_bias", False)):
++            raise ValueError("Muse Glimmer currently supports only the released bias-free text attention.")
++        if getattr(vision_config, "hidden_act", "gelu") != "gelu":
++            raise ValueError("Muse Glimmer currently supports only the released GELU vision MLP.")
++        if getattr(hf_config, "projector_hidden_act", "gelu") != "gelu":
++            raise ValueError("Muse Glimmer currently supports only the released GELU projector.")
++
++        text_layers = list(text_config.layer_types)
++        rope_theta = list(text_config.layer_rope_theta)
++        vision_layers = list(vision_config.layer_types)
++        if len(text_layers) != text_config.num_hidden_layers or len(rope_theta) != text_config.num_hidden_layers:
++            raise ValueError("Muse text layer_types and layer_rope_theta must match num_hidden_layers.")
++        if len(vision_layers) != vision_config.num_hidden_layers:
++            raise ValueError("Muse vision layer_types must match num_hidden_layers.")
++        if any(layer not in {"sliding_attention", "full_attention"} for layer in text_layers):
++            raise ValueError(f"Unsupported Muse text layer pattern: {text_layers}.")
++        if any(layer not in {"window_attention", "full_attention"} for layer in vision_layers):
++            raise ValueError(f"Unsupported Muse vision layer pattern: {vision_layers}.")
++
++        expected_vision_output = vision_config.hidden_size * int(vision_config.merge_size) ** 2
++        if int(hf_config.out_hidden_size) != expected_vision_output:
++            raise ValueError(
++                f"out_hidden_size={hf_config.out_hidden_size} does not match pixel-shuffled vision width "
++                f"{expected_vision_output}."
++            )
++        return text_config, vision_config
++
++    def hf_config_to_model_config(self, hf_config: PretrainedConfig) -> MuseGlimmerModelConfig:
++        """Translate the nested HF config into a native HybridModel config."""
++        text_config, vision_config = self._validate_architecture(hf_config)
++        params_dtype = self.dtype_from_hf(hf_config, default=torch.bfloat16)
++        head_dim = int(text_config.head_dim)
++        rope_parameters = getattr(text_config, "rope_parameters", {})
++        rotary_base = float(rope_parameters.get("rope_theta", 500_000.0))
++        layer_types = list(text_config.layer_types)
++        layer_rope_theta = list(text_config.layer_rope_theta)
++        sliding_window = getattr(text_config, "sliding_window", None)
++        if not isinstance(sliding_window, int) or sliding_window <= 0:
++            raise ValueError("Muse Glimmer requires a positive integer sliding_window.")
++
++        transformer = MuseGlimmerTransformerConfig(
++            num_layers=int(text_config.num_hidden_layers),
++            hidden_size=int(text_config.hidden_size),
++            ffn_hidden_size=int(text_config.intermediate_size),
++            num_attention_heads=int(text_config.num_attention_heads),
++            num_query_groups=int(text_config.num_key_value_heads),
++            kv_channels=head_dim,
++            normalization="RMSNorm",
++            layernorm_epsilon=float(text_config.rms_norm_eps),
++            post_norm_epsilon=float(text_config.post_norm_eps),
++            layernorm_zero_centered_gamma=True,
++            gated_linear_unit=True,
++            activation_func=F.silu,
++            add_bias_linear=False,
++            add_qkv_bias=bool(text_config.attention_bias),
++            hidden_dropout=0.0,
++            attention_dropout=float(text_config.attention_dropout),
++            qk_layernorm=True,
++            attention_output_gate=True,
++            softmax_scale=float(text_config.qk_scale_factor) / math.sqrt(head_dim),
++            attention_softmax_in_fp32=True,
++            window_size=(sliding_window - 1, 0),
++            window_attn_skip_freq=[layer == "sliding_attention" for layer in layer_types],
++            no_rope_freq=[float(theta) == 0.0 for theta in layer_rope_theta],
++            init_method_std=float(text_config.initializer_range),
++            params_dtype=params_dtype,
++            fp16=params_dtype == torch.float16,
++            bf16=params_dtype == torch.bfloat16,
++            transformer_impl="local",
++            output_multiplier=float(text_config.output_multiplier),
++            final_logit_softcapping=float(text_config.final_logit_softcapping),
++        )
++        vision_rope = getattr(vision_config, "rope_parameters", {})
++        vision = MuseGlimmerVisionModelConfig(
++            hidden_size=int(vision_config.hidden_size),
++            intermediate_size=int(vision_config.intermediate_size),
++            num_hidden_layers=int(vision_config.num_hidden_layers),
++            num_attention_heads=int(vision_config.num_attention_heads),
++            patch_size=int(vision_config.patch_size),
++            patch_temporal=int(vision_config.patch_temporal),
++            merge_size=int(vision_config.merge_size),
++            pos_emb_height=int(vision_config.pos_emb_height),
++            pos_emb_width=int(vision_config.pos_emb_width),
++            max_position_embeddings=int(vision_config.max_position_embeddings),
++            layer_norm_epsilon=float(vision_config.layer_norm_eps),
++            hidden_activation=str(vision_config.hidden_act),
++            rotary_base=float(vision_rope.get("rope_theta", 10_000.0)),
++            layer_types=list(vision_config.layer_types),
++        )
++        return MuseGlimmerModelConfig(
++            transformer=transformer,
++            vocab_size=int(text_config.vocab_size),
++            make_vocab_size_divisible_by=self.make_vocab_size_divisible_by(int(text_config.vocab_size)),
++            should_pad_vocab=False,
++            seq_length=int(text_config.max_position_embeddings),
++            parallel_output=True,
++            share_embeddings_and_output_weights=bool(
++                getattr(hf_config, "tie_word_embeddings", text_config.tie_word_embeddings)
++            ),
++            hybrid_layer_pattern="*" * int(text_config.num_hidden_layers),
++            position_embedding_type="rope",
++            rotary_percent=1.0,
++            rotary_base=rotary_base,
++            vision=vision,
++            image_token_id=int(hf_config.image_token_id),
++            video_token_id=int(hf_config.video_token_id),
++            bos_token_id=text_config.bos_token_id,
++            eos_token_id=text_config.eos_token_id,
++            pad_token_id=text_config.pad_token_id,
++            vision_output_size=int(hf_config.out_hidden_size),
++            projector_hidden_size=int(hf_config.projector_hidden_size),
++            projector_hidden_activation=str(hf_config.projector_hidden_act),
++        )
++
++    @classmethod
++    def megatron_to_hf_config(cls, model_config: MuseGlimmerModelConfig) -> dict[str, Any]:
++        """Translate the serializable model config back to HF's nested layout."""
++        if not isinstance(model_config, MuseGlimmerModelConfig):
++            raise TypeError(f"Expected MuseGlimmerModelConfig, got {type(model_config).__name__}.")
++        transformer = model_config.transformer
++        vision = model_config.vision
++        window_pattern = transformer.window_attn_skip_freq
++        if not isinstance(window_pattern, list):
++            raise ValueError("Muse Glimmer export requires an explicit per-layer window_attn_skip_freq list.")
++        no_rope_pattern = transformer.no_rope_freq
++        if not isinstance(no_rope_pattern, list):
++            raise ValueError("Muse Glimmer export requires an explicit per-layer no_rope_freq list.")
++        if transformer.window_size is None or transformer.kv_channels is None:
++            raise ValueError("Muse Glimmer export requires explicit window_size and kv_channels.")
++
++        dtype = str(transformer.params_dtype).removeprefix("torch.")
++        layer_types = ["sliding_attention" if enabled else "full_attention" for enabled in window_pattern]
++        layer_rope_theta = [0 if disabled else float(model_config.rotary_base) for disabled in no_rope_pattern]
++        text_config = {
++            "model_type": "muse_glimmer_text",
++            "vocab_size": model_config.vocab_size,
++            "hidden_size": transformer.hidden_size,
++            "intermediate_size": transformer.ffn_hidden_size,
++            "num_hidden_layers": transformer.num_layers,
++            "num_attention_heads": transformer.num_attention_heads,
++            "num_key_value_heads": transformer.num_query_groups,
++            "head_dim": transformer.kv_channels,
++            "hidden_activation": cls.megatron_to_hf_activation(transformer.activation_func),
++            "max_position_embeddings": model_config.seq_length,
++            "rms_norm_eps": transformer.layernorm_epsilon,
++            "post_norm_eps": transformer.post_norm_epsilon,
++            "attention_bias": transformer.add_qkv_bias,
++            "attention_dropout": transformer.attention_dropout,
++            "initializer_range": transformer.init_method_std,
++            "sliding_window": transformer.window_size[0] + 1,
++            "layer_types": layer_types,
++            "layer_rope_theta": layer_rope_theta,
++            "rope_parameters": {"rope_theta": model_config.rotary_base, "rope_type": "default"},
++            "qk_scale_factor": transformer.softmax_scale * math.sqrt(transformer.kv_channels),
++            "output_multiplier": transformer.output_multiplier,
++            "final_logit_softcapping": transformer.final_logit_softcapping,
++            "tie_word_embeddings": model_config.share_embeddings_and_output_weights,
++            "bos_token_id": model_config.bos_token_id,
++            "eos_token_id": model_config.eos_token_id,
++            "pad_token_id": model_config.pad_token_id,
++        }
++        vision_config = {
++            "model_type": "muse_glimmer_vision",
++            "hidden_size": vision.hidden_size,
++            "intermediate_size": vision.intermediate_size,
++            "num_hidden_layers": vision.num_hidden_layers,
++            "num_attention_heads": vision.num_attention_heads,
++            "patch_size": vision.patch_size,
++            "patch_temporal": vision.patch_temporal,
++            "merge_size": vision.merge_size,
++            "pos_emb_height": vision.pos_emb_height,
++            "pos_emb_width": vision.pos_emb_width,
++            "max_position_embeddings": vision.max_position_embeddings,
++            "layer_norm_eps": vision.layer_norm_epsilon,
++            "hidden_act": vision.hidden_activation,
++            "layer_types": list(vision.layer_types),
++            "rope_parameters": {"rope_theta": vision.rotary_base, "rope_type": "default"},
++        }
++        return {
++            "architectures": ["MuseGlimmerForConditionalGeneration"],
++            "model_type": "muse_glimmer",
++            "dtype": dtype,
++            "text_config": text_config,
++            "vision_config": vision_config,
++            "image_token_id": model_config.image_token_id,
++            "video_token_id": model_config.video_token_id,
++            "out_hidden_size": model_config.vision_output_size,
++            "projector_hidden_size": model_config.projector_hidden_size,
++            "projector_hidden_act": model_config.projector_hidden_activation,
++            "tie_word_embeddings": model_config.share_embeddings_and_output_weights,
++        }
++
++    def mapping_registry(self) -> MegatronMappingRegistry:
++        """Return complete text, vision, adapter, and projection mappings."""
++        text_prefix = "model.language_model"
++        mappings: list[MegatronParamMapping[Any]] = [
++            AutoMapping(
++                megatron_param="embedding.word_embeddings.weight",
++                hf_param=f"{text_prefix}.embed_tokens.weight",
++            ),
++            AutoMapping(
++                megatron_param="output_layer.weight",
++                hf_param="lm_head.weight",
++            ),
++            RMSNorm2ZeroCenteredRMSNormMapping(
++                megatron_param="decoder.final_norm.weight",
++                hf_param=f"{text_prefix}.norm.weight",
++            ),
++            ReplicatedMapping(
++                megatron_param="decoder.layers.*.input_layernorm.weight",
++                hf_param=f"{text_prefix}.layers.*.input_layernorm.weight",
++            ),
++            ReplicatedMapping(
++                megatron_param="decoder.layers.*.self_attention.post_layernorm.weight",
++                hf_param=f"{text_prefix}.layers.*.post_attention_layernorm.weight",
++            ),
++            ReplicatedMapping(
++                megatron_param="decoder.layers.*.pre_mlp_layernorm.weight",
++                hf_param=f"{text_prefix}.layers.*.pre_feedforward_layernorm.weight",
++            ),
++            ReplicatedMapping(
++                megatron_param="decoder.layers.*.mlp.post_layernorm.weight",
++                hf_param=f"{text_prefix}.layers.*.post_feedforward_layernorm.weight",
++            ),
++            AutoMapping(
++                megatron_param="decoder.layers.*.self_attention.linear_proj.weight",
++                hf_param=f"{text_prefix}.layers.*.self_attn.o_proj.weight",
++            ),
++            AutoMapping(
++                megatron_param="decoder.layers.*.mlp.linear_fc2.weight",
++                hf_param=f"{text_prefix}.layers.*.mlp.down_proj.weight",
++            ),
++            MuseGlimmerQKVGMapping(
++                "decoder.layers.*.self_attention.linear_qkv.weight",
++                q=f"{text_prefix}.layers.*.self_attn.q_proj.weight",
++                k=f"{text_prefix}.layers.*.self_attn.k_proj.weight",
++                v=f"{text_prefix}.layers.*.self_attn.v_proj.weight",
++                gate=f"{text_prefix}.layers.*.self_attn.gate_proj.weight",
++            ),
++            GatedMLPMapping(
++                megatron_param="decoder.layers.*.mlp.linear_fc1.weight",
++                gate=f"{text_prefix}.layers.*.mlp.gate_proj.weight",
++                up=f"{text_prefix}.layers.*.mlp.up_proj.weight",
++            ),
++            ReplicatedMapping(megatron_param="vision_tower.**", hf_param="model.vision_tower.**"),
++            ReplicatedMapping(megatron_param="vision_adapter.**", hf_param="model.vision_adapter.**"),
++            ReplicatedMapping(megatron_param="vision_projection.**", hf_param="model.vision_projection.**"),
++        ]
++        return MegatronMappingRegistry(*mappings)
++
++
++__all__ = ["MuseGlimmerBridge", "MuseGlimmerQKVGMapping"]
+diff --git a/src/megatron/bridge/models/muse_glimmer/muse_glimmer_builder.py b/src/megatron/bridge/models/muse_glimmer/muse_glimmer_builder.py
+new file mode 100644
+index 0000000..787d6be
+--- /dev/null
++++ b/src/megatron/bridge/models/muse_glimmer/muse_glimmer_builder.py
+@@ -0,0 +1,83 @@
++# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Model builder for Muse Glimmer."""
++
++from __future__ import annotations
++
++from megatron.core.pipeline_parallel.utils import is_pp_first_stage, is_pp_last_stage
++from megatron.core.process_groups_config import ProcessGroupCollection
++from megatron.training.models.hybrid import HybridModelBuilder
++from megatron.training.vocab_utils import calculate_padded_vocab_size
++
++from megatron.bridge.models.muse_glimmer.modeling_muse_glimmer import (
++    MuseGlimmerModel,
++    get_muse_glimmer_hybrid_stack_spec,
++)
++from megatron.bridge.models.muse_glimmer.muse_glimmer_config import MuseGlimmerModelConfig
++
++
++class MuseGlimmerModelBuilder(HybridModelBuilder):
++    """Construct the complete Muse Glimmer model on MCore HybridModel."""
++
++    def __init__(self, model_config: MuseGlimmerModelConfig) -> None:
++        super().__init__(model_config)
++
++    def build_model(
++        self,
++        pg_collection: ProcessGroupCollection,
++        pre_process: bool | None = None,
++        post_process: bool | None = None,
++        vp_stage: int | None = None,
++    ) -> MuseGlimmerModel:
++        """Build one Muse Glimmer pipeline stage.
++
++        Args:
++            pg_collection: Process groups used for distributed construction.
++            pre_process: Whether this stage owns embeddings and the vision stack.
++            post_process: Whether this stage owns the language-model output head.
++            vp_stage: Optional virtual pipeline stage index.
++
++        Returns:
++            A combined Muse Glimmer model stage.
++        """
++        model_config = self._model_config
++        if not isinstance(model_config, MuseGlimmerModelConfig):
++            raise TypeError(f"Expected MuseGlimmerModelConfig, got {type(model_config).__name__}.")
++
++        if model_config.vocab_size is None:
++            raise ValueError("Muse Glimmer vocab_size must be configured before model construction.")
++        if model_config.should_pad_vocab:
++            padded_vocab_size = calculate_padded_vocab_size(
++                model_config.vocab_size,
++                model_config.make_vocab_size_divisible_by,
++                model_config.transformer.tensor_model_parallel_size,
++            )
++        else:
++            padded_vocab_size = model_config.vocab_size
++
++        pre_process = pre_process if pre_process is not None else is_pp_first_stage(pg_collection.pp)
++        post_process = post_process if post_process is not None else is_pp_last_stage(pg_collection.pp)
++        return MuseGlimmerModel(
++            model_config,
++            get_muse_glimmer_hybrid_stack_spec(model_config.transformer),
++            padded_vocab_size,
++            pg_collection,
++            pre_process=pre_process,
++            post_process=post_process,
++            vp_stage=vp_stage,
++        )
++
++
++__all__ = ["MuseGlimmerModelBuilder"]
+diff --git a/src/megatron/bridge/models/muse_glimmer/muse_glimmer_config.py b/src/megatron/bridge/models/muse_glimmer/muse_glimmer_config.py
+new file mode 100644
+index 0000000..5fb60fa
+--- /dev/null
++++ b/src/megatron/bridge/models/muse_glimmer/muse_glimmer_config.py
+@@ -0,0 +1,163 @@
++# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Native HybridModel configuration objects for Muse Glimmer."""
++
++from __future__ import annotations
++
++import copy
++from dataclasses import dataclass, field
++from typing import Any, ClassVar
++
++from megatron.training.models.hybrid import HybridModelConfig
++
++from megatron.bridge.models.common import ModelConfigOverrideMixin, deserialize_model_config
++from megatron.bridge.models.transformer_config import TransformerConfig
++from megatron.bridge.utils.activation_map import callable_to_str, str_to_callable
++from megatron.bridge.utils.instantiate_utils import _resolve_target
++
++
++@dataclass
++class MuseGlimmerTransformerConfig(TransformerConfig):
++    """Muse-specific decoder fields not represented by MCore's base config."""
++
++    post_norm_epsilon: float = 1e-8
++    output_multiplier: float = 0.19611613513818404
++    final_logit_softcapping: float = 20.0
++    linear_cp_mode: str | None = None
++
++    def finalize(self) -> None:
++        try:
++            from megatron_adaptor.utils.args_utils import get_full_args
++        except ImportError:
++            pass
++        else:
++            for name, value in vars(get_full_args()).items():
++                if not hasattr(self, name):
++                    setattr(self, name, copy.deepcopy(value))
++        super().finalize()
++
++
++@dataclass
++class MuseGlimmerVisionModelConfig:
++    """Serializable configuration for the replicated Muse vision encoder."""
++
++    hidden_size: int = 1_536
++    intermediate_size: int = 8_960
++    num_hidden_layers: int = 50
++    num_attention_heads: int = 16
++    patch_size: int = 14
++    patch_temporal: int = 2
++    merge_size: int = 2
++    pos_emb_height: int = 32
++    pos_emb_width: int = 32
++    max_position_embeddings: int = 1_024
++    layer_norm_epsilon: float = 1e-5
++    hidden_activation: str = "gelu"
++    rotary_base: float = 10_000.0
++    layer_types: list[str] = field(default_factory=list)
++
++    @property
++    def depth(self) -> int:
++        """Expose the vision depth expected by Bridge's VLM FLOPs estimator."""
++        return self.num_hidden_layers
++
++    @property
++    def spatial_merge_size(self) -> int:
++        """Expose the spatial merge factor expected by VLM data utilities."""
++        return self.merge_size
++
++
++@dataclass(kw_only=True)
++class MuseGlimmerModelConfig(ModelConfigOverrideMixin, HybridModelConfig):
++    """Complete builder configuration for Muse Glimmer."""
++
++    builder: ClassVar[str] = "megatron.bridge.models.muse_glimmer.MuseGlimmerModelBuilder"
++    transformer_config_class: ClassVar[type[TransformerConfig]] = MuseGlimmerTransformerConfig
++    hybrid_attention_layers_include_mlp: ClassVar[bool] = True
++    _mirrored_transformer_fields: ClassVar[frozenset[str]] = frozenset({"hybrid_layer_pattern"})
++
++    vision: MuseGlimmerVisionModelConfig = field(default_factory=MuseGlimmerVisionModelConfig)
++    image_token_id: int = 200_092
++    video_token_id: int = 200_091
++    bos_token_id: int | None = 200_000
++    eos_token_id: int | list[int] | None = 200_001
++    pad_token_id: int | None = None
++    vision_output_size: int = 6_144
++    projector_hidden_size: int = 4_096
++    projector_hidden_activation: str = "gelu"
++    freeze_language_model: bool = False
++    freeze_vision_model: bool = False
++    freeze_vision_projection: bool = False
++    recompute_vision_layers: bool = False
++
++    @property
++    def vision_config(self) -> MuseGlimmerVisionModelConfig:
++        """Expose the vision config to shared VLM training utilities."""
++        return self.vision
++
++    @property
++    def special_token_ids(self) -> dict[str, int]:
++        """Return media token IDs used by multimodal data pipelines."""
++        return {"images": self.image_token_id, "videos": self.video_token_id}
++
++    def get_builder_cls(self) -> type:
++        """Resolve the Muse builder through Bridge's target allowlist."""
++        builder_cls = _resolve_target(self.builder, full_key="_builder_")
++        if not isinstance(builder_cls, type):
++            raise TypeError(f"Builder target '{self.builder}' did not resolve to a class.")
++        return builder_cls
++
++    def as_dict(self) -> dict[str, Any]:
++        """Serialize the Hybrid config with a symbolic activation function."""
++        data = super().as_dict()
++        transformer_data = data.get("transformer")
++        if not isinstance(transformer_data, dict):
++            raise TypeError("Serialized Muse Glimmer config must contain a transformer mapping.")
++
++        activation_func = self.transformer.activation_func
++        if isinstance(activation_func, str):
++            str_to_callable(activation_func)
++            activation_name = activation_func
++        else:
++            activation_name = callable_to_str(activation_func)
++        if activation_name is None:
++            raise ValueError(f"Cannot serialize unregistered activation callable: {activation_func!r}.")
++
++        transformer_data["activation_func"] = activation_name
++        return data
++
++    @classmethod
++    def from_dict(cls, data: dict[str, Any]) -> "MuseGlimmerModelConfig":
++        """Deserialize a Muse Hybrid config and restore its activation callable."""
++        restored_data = dict(data)
++        transformer_data = restored_data.get("transformer")
++        if isinstance(transformer_data, dict):
++            restored_transformer = dict(transformer_data)
++            activation_name = restored_transformer.get("activation_func")
++            if isinstance(activation_name, str):
++                restored_transformer["activation_func"] = str_to_callable(activation_name)
++            restored_data["transformer"] = restored_transformer
++
++        result = deserialize_model_config(restored_data)
++        if not isinstance(result, cls):
++            raise TypeError(f"Expected {cls.__name__}, got {type(result).__name__}.")
++        return result
++
++
++__all__ = [
++    "MuseGlimmerModelConfig",
++    "MuseGlimmerTransformerConfig",
++    "MuseGlimmerVisionModelConfig",
++]
 diff --git a/src/megatron/bridge/models/qwen3_asr/hf_qwen3_asr/__init__.py b/src/megatron/bridge/models/qwen3_asr/hf_qwen3_asr/__init__.py
-index 811d0b605..c9cefa195 100644
+index 811d0b6..c9cefa1 100644
 --- a/src/megatron/bridge/models/qwen3_asr/hf_qwen3_asr/__init__.py
 +++ b/src/megatron/bridge/models/qwen3_asr/hf_qwen3_asr/__init__.py
 @@ -35,6 +35,6 @@ from .modeling_qwen3_asr import Qwen3ASRAudioEncoder, Qwen3ASRForConditionalGene
@@ -52,7 +1880,7 @@ index 811d0b605..c9cefa195 100644
 +AutoModel.register(Qwen3ASRConfig, Qwen3ASRForConditionalGeneration, exist_ok=True)
 +AutoProcessor.register(Qwen3ASRConfig, Qwen3ASRProcessor, exist_ok=True)
 diff --git a/src/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py b/src/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py
-index 70839bafc..14497209a 100644
+index 70839ba..1449720 100644
 --- a/src/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py
 +++ b/src/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py
 @@ -120,6 +120,7 @@ class Qwen3VLGPTModel(GPTModel):
@@ -69,5 +1897,5 @@ index 70839bafc..14497209a 100644
              inference_context=inference_context,
 +            mtp_kwargs=mtp_kwargs,
          )
-
+ 
          if _shadow_embedding:
