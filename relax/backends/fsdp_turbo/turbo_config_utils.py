@@ -27,7 +27,7 @@ logger = get_logger(__name__)
 _YAML_SUFFIXES = (".yaml", ".yml")
 
 
-def load_turbo_config(source: str | None) -> "FSDPTurboConfig":
+def load_turbo_config(source: str | None) -> FSDPTurboConfig:
     """Load a YAML path or inline JSON object into ``FSDPTurboConfig``."""
     if not source:
         raise ValueError(
@@ -71,11 +71,20 @@ def load_turbo_config(source: str | None) -> "FSDPTurboConfig":
     for key in ("ple_layer_ids", "long_sequence_chunking_plan"):
         if key in model_payload:
             setattr(config.model, key, model_payload[key])
-    for _flag in ("mtp_detach_embedding", "mtp_detach_backbone", "mtp_detach_lm_head"):
-        # The inline-JSON path drops unknown ModelConfig keys, unlike the YAML
-        # loader; keep the MTP detach switches settable on both paths.
-        if _flag in model_payload:
+    for _flag in (
+        "mtp_detach_embedding",
+        "mtp_detach_backbone",
+        "mtp_detach_lm_head",
+        "npu_fused_attention",
+        "use_fused_clipped_swiglu",
+    ):
+        # The inline-JSON path (and ModelConfig versions without these fields)
+        # drops unknown keys; preserve these Relax-side switches on both paths.
+        if _flag in model_payload and model_payload[_flag] is not None:
             setattr(config.model, _flag, bool(model_payload[_flag]))
+    for _key in ("dsa_implementation", "indexer_implementation"):
+        if _key in model_payload and model_payload[_key] is not None:
+            setattr(config.model, _key, str(model_payload[_key]))
     return config
 
 
@@ -251,7 +260,7 @@ def get_turbo_sglang_model_override(source: str, model_path: str, existing: str 
 
 
 def validate_turbo_config(
-    config: "FSDPTurboConfig", allow_cp: bool = False, native_cp: bool = False, *, native_kv_cp: bool = False
+    config: FSDPTurboConfig, allow_cp: bool = False, native_cp: bool = False, *, native_kv_cp: bool = False
 ) -> None:
     """Reject unsupported FSDPTurbo plans.
 
@@ -383,7 +392,10 @@ def validate_fsdp_turbo_args(args) -> None:
             )
         if args.advantage_estimator != "grpo":
             problems.append("only --advantage-estimator grpo is implemented for fsdp_turbo RL")
-        for name in ("normalize_advantages", "use_tis", "use_opd", "use_opsm", "custom_pg_loss_reducer_function_path"):
+        # use_tis is implemented in grpo_microbatch_loss (vanilla TIS plus
+        # --custom-tis-function-path); use_rollout_logprobs + use_tis is
+        # rejected globally in relax_validate_args.
+        for name in ("normalize_advantages", "use_opd", "use_opsm", "custom_pg_loss_reducer_function_path"):
             if getattr(args, name):
                 problems.append(f"--{name.replace('_', '-')} is not implemented for fsdp_turbo RL")
         if args.entropy_coef != 0:

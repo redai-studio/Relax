@@ -623,9 +623,11 @@ Train 与 Eval 分开采集，Eval 路径为 `eval/<dataset>/agentic/startup/`�
 Eval 成员在 lease 后也独立生成。Ordinary RM 内部使用 singleton Runtime Group，Group RM 保留采样组大小；
 两者都保留原有完整导出与 reward 语义。
 
-共用 executor 时，如果训练资源在 Eval 前已经退出，应至少预留 `max(L, max(E_d))` 个可用任务槽位；如果 prelaunch、
-partial rollout 或 fully async 让训练资源留存到 Eval，应按 `L + max(E_d)` 预算。独立资源池分别计算训练和 Eval
-预算。这些是逻辑需求估算，后台清理和其他作业可能继续占用额外的外部资源，物理配额由外部服务约束。
+使用 Megatron 后端时，同步 Colocate 和 Hybrid 模式下的首次和定期 Eval 可以与训练采样共用同一版本的推理引擎。Colocate 在卸载引擎前等待 Eval，Hybrid 在发布下一版权重前等待 Eval。评测失败会阻止切换。并行期间，训练侧负责读取会重置的全局 KV 指标。共用 executor 时，按 `L + max(E_d)` 估算并发任务槽位。只有训练资源在 Eval 开始前已释放时，才可按 `max(L, max(E_d))` 估算。
+
+用 `--eval-rollout-start-ratio 0.5` 可等本轮 Eval 完成一半样本后再启动训练采样。若两个评测集分别有 8 和 24 个样本，累计完成 16 个时放行。组内样本一起计数。默认值 `0` 立即并行，`1` 等本轮 Eval 结束。中间值会预先准备所有评测集，以确定过滤后的样本总数。
+
+手动路由启用 DP 感知且配置了每个引擎的最大并发请求数时，调度器可根据上一次请求返回的 `dp_engine_id` 和 `dp_rank` 优先放行有空位的请求。单引擎只需返回 `dp_rank`。多引擎缺少引擎标识时，调度器沿用先到先服务的顺序。全局并发上限和实际路由仍由原有配置决定。
 
 成员独立生成能让已就绪成员在兄弟成员排队时推进，但应用层若依赖同一饱和资源池中尚未启动的工作，仍可能等待。
 KV 控制管理另一类资源，参见 [Agentic KV Scheduling](./agentic-kv-scheduling.md)。

@@ -11,7 +11,7 @@ from __future__ import annotations
 import time
 from argparse import Namespace
 from dataclasses import dataclass, field
-from typing import Any, Callable, List, Optional, Tuple, cast
+from typing import Any, Callable, List, Tuple, cast
 
 from relax.agentic.pipeline import GroupExport
 from relax.agentic.profile import mark_sample_agentic_event, mark_sample_agentic_event_once
@@ -30,7 +30,7 @@ async def _transfer_batch_to_data_system(
     partition_id: int,
     data_system_client: Any,
     is_last: bool = False,
-    on_put_started: Optional[Callable[[], None]] = None,
+    on_put_started: Callable[[], None] | None = None,
 ) -> None:
     """Convert complete Samples and cross the TQ boundary.
 
@@ -109,8 +109,8 @@ class TransferDomain:
                 else args.rollout_batch_size
             )
         self._fully_async = args.fully_async
-        self._previous_partition: Optional[_Partition] = None
-        self._current_partition: Optional[_Partition] = None
+        self._previous_partition: _Partition | None = None
+        self._current_partition: _Partition | None = None
 
     @property
     def total_debt(self) -> int:
@@ -188,7 +188,7 @@ class TransferDomain:
         """Append DP-aligned completed refs, then finalize a dynamic
         partition."""
 
-        partition = cast(_Partition, self._current_partition)
+        partition = cast("_Partition", self._current_partition)
         partition.target_groups += len(surplus)
         for group in surplus:
             self.accept(group)

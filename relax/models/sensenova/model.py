@@ -12,8 +12,8 @@ from contextlib import nullcontext
 from typing import Any
 
 import torch
-import torch.nn as nn
 from einops import repeat
+from torch import nn
 from torch.utils.checkpoint import checkpoint
 from transformers.cache_utils import DynamicCache
 

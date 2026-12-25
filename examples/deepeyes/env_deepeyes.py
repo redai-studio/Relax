@@ -5,12 +5,15 @@ import logging
 import re
 from copy import deepcopy
 from math import ceil, floor
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any
 
 from PIL import Image
 
 from examples.deepeyes.base_env import BaseInteractionEnv
-from relax.utils.types import Sample
+
+
+if TYPE_CHECKING:
+    from relax.utils.types import Sample
 
 
 logger = logging.getLogger(__name__)
@@ -104,7 +107,7 @@ class DeepeyesEnv(BaseInteractionEnv):
             logger.warning("BBox validation failed: %s", exc)
             return False
 
-    def _maybe_resize_bbox(self, bbox_2d: list[float]) -> Optional[list[float]]:
+    def _maybe_resize_bbox(self, bbox_2d: list[float]) -> list[float] | None:
         """
         # Clamp, validate, and resize the bounding box if needed.
         #
@@ -244,7 +247,7 @@ class DeepeyesEnv(BaseInteractionEnv):
             obs = self._build_obs_text(text="<image>", image=self.current_image)
             return obs, False, info
         except Exception as exc:
-            obs = self._build_obs_text(text=f"Error: {str(exc)}")
+            obs = self._build_obs_text(text=f"Error: {exc!s}")
             info["tool_executed"] = False
             info["error"] = str(exc)
             info["status"] = "failed"

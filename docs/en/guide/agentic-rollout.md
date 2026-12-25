@@ -658,10 +658,11 @@ Logical train demand is `L = agentic_concurrency * n_samples_per_prompt`. For ea
 Eval members also generate independently after lease. Ordinary RM uses singleton Runtime Groups; Group RM keeps the
 sampled Group size. Both preserve their existing complete export and reward semantics.
 
-For a shared executor, budget at least `max(L, max(E_d))` available task slots when training resources are gone before
-Eval. When prelaunch, partial rollout, or fully async retains training resources during Eval, budget `L + max(E_d)`.
-Dedicated pools need separate train and Eval budgets. These are logical demand estimates: background cleanup and other
-jobs can keep additional external resources alive. The external service enforces its physical quotas.
+In synchronous Colocate and Hybrid runs with Megatron, initial and periodic Eval can share a policy version with training generation. Colocate waits for Eval before offloading the engines. Hybrid waits before publishing new weights. Evaluation failures block the transition. Training owns the reset-on-read fleet KV counters during overlap. Budget `L + max(E_d)` task slots on a shared executor. Use `max(L, max(E_d))` only when training resources have already been released before Eval.
+
+Set `--eval-rollout-start-ratio 0.5` to start training generation halfway through Eval. For datasets of 8 and 24 samples, generation starts after 16 completed samples. Groups count together. The default `0` starts immediately and `1` waits for Eval to finish. Intermediate values prepare all evaluation datasets up front to count samples after filtering.
+
+For manual DP-aware routing with a configured maximum number of running requests per engine, the scheduler uses the last reported `dp_engine_id` and `dp_rank` to prioritize requests with available slots. A single engine only needs to return `dp_rank`. Multiple engines without identities retain FIFO order. Routing and the global concurrency limit remain unchanged.
 
 Independent member generation allows ready members to make progress when an executor queues their siblings. It does
 not resolve application dependencies on work waiting in the same saturated pool. KV controls address another resource;

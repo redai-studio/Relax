@@ -5,9 +5,9 @@ import inspect
 import random
 import threading
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
-from typing import Any, Callable
+from typing import Any
 
 import aiohttp
 import ray
@@ -83,7 +83,7 @@ def _is_async_callable(function: Callable[..., Any]) -> bool:
     if inspect.iscoroutinefunction(unwrapped):
         return True
 
-    call = getattr(unwrapped, "__call__", None)
+    call = getattr(unwrapped, "__call__", None)  # noqa: B004
     if call is None:
         return False
     try:

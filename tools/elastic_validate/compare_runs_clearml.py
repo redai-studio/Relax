@@ -66,7 +66,8 @@ def main():
             print(f"{m:45s} no common steps")
             continue
         diffs = [abs(ya_by_x[x] - yb_by_x[x]) for x in common]
-        scale = max(1e-12, max(abs(ya_by_x[x]) for x in common))
+        peak = max(abs(ya_by_x[x]) for x in common)
+        scale = max(1e-12, peak)
         max_d, mean_d = max(diffs), sum(diffs) / len(diffs)
         report[m] = {"n": len(common), "max_abs_diff": max_d, "mean_abs_diff": mean_d, "rel_max": max_d / scale}
         print(f"{m:45s} {len(common):4d} {max_d:12.6g} {mean_d:12.6g} {max_d / scale:10.3g}")

@@ -7,7 +7,6 @@ set -eo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 RELAX_ROOT="$(cd -- "$SCRIPT_DIR/../../.." && pwd)"
 TURBO_CONFIG="${TURBO_CONFIG:-$RELAX_ROOT/configs/turbo_config/deepseek_v41_flash.yaml}"
-FSDP_TURBO_ROOT="${FSDP_TURBO_ROOT:-$HOME/FSDPTurbo}"
 HF_CHECKPOINT="${HF_CHECKPOINT:-${MODEL_DIR:?Set MODEL_DIR to the composite BF16 checkpoint directory}}"
 DATA_PATH="${DATA_PATH:-${DATA_DIR:?Set DATA_DIR to the directory containing train.jsonl}/train.jsonl}"
 EXP_NAME="${EXP_NAME:-deepseek-v4.1-flash-sft-fsdp-turbo-256xnpu}"
@@ -121,6 +120,8 @@ if [[ "${DRY_RUN:-0}" == 1 ]]; then
     exit 0
 fi
 
+: "${FSDP_TURBO_ROOT:?Set FSDP_TURBO_ROOT to the shared FSDPTurbo checkout}"
+FSDP_TURBO_ROOT="$(cd -- "$FSDP_TURBO_ROOT" && pwd -P)"
 : "${GLOO_SOCKET_IFNAME:?Set GLOO_SOCKET_IFNAME to the inter-host interface shared by all hosts}"
 export RAY_JOBS_ADDRESS="${RAY_JOBS_ADDRESS:-${RAY_JOB_ADDRESS:?Set RAY_JOB_ADDRESS to the Ray dashboard URL}}"
 export RAY_NO_WAIT="${RAY_NO_WAIT-}"
@@ -175,6 +176,9 @@ paths = [
     custom_env.pop("PYTHONPATH", ""), env.get("PYTHONPATH", os.getenv("PYTHONPATH", "")),
 ]
 env.update(custom_env)
+env["FSDP_TURBO_ROOT"] = os.environ["FSDP_TURBO_ROOT"]
+if os.environ.get("FSDPTURBO_ADMIN_KEY_FILE"):
+    env.setdefault("FSDPTURBO_ADMIN_KEY_FILE", os.environ["FSDPTURBO_ADMIN_KEY_FILE"])
 env["PYTHONPATH"] = os.pathsep.join(filter(None, paths))
 env["RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES"] = "1"
 env["RAY_OVERRIDE_JOB_RUNTIME_ENV"] = "1"

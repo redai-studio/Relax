@@ -5,7 +5,7 @@ import json
 import time
 import uuid
 from argparse import Namespace
-from typing import Any, Dict, List, Optional, Union
+from typing import Any
 
 import httpx
 import ray
@@ -19,9 +19,16 @@ from relax.components.recovery import RecoveryGate
 from relax.distributed.coordination import PeerStepBarrier
 from relax.distributed.ray.placement_group import create_rollout_manager
 from relax.engine.rollout.base_types import DatasetStateMismatchError, EvalJudgeError
+from relax.engine.rollout.eval_overlap import (
+    eval_rollout_start_ratio,
+    overlaps_eval,
+    requires_eval_barrier,
+    wait_for_scheduled_eval,
+)
 from relax.utils import tracing
 from relax.utils.env import Envs
 from relax.utils.http_utils import _wrap_ipv6
+from relax.utils.misc import should_run_periodic_action
 from relax.utils.tq.lifecycle import attach_tq_client, training_partition_steps
 
 
@@ -52,14 +59,14 @@ class ScaleOutAPIRequest(BaseModel):
             "Target absolute total engine count for ray_native mode (num_replicas > 0). If current engines >= target, no-op."
         ),
     )
-    engine_urls: List[str] = Field(
+    engine_urls: list[str] = Field(
         default_factory=list,
         description=(
             "External engine URLs to add (external mode, when num_replicas == 0). "
             "URLs already active or in-flight are automatically filtered out (idempotent)."
         ),
     )
-    timeout_secs: Optional[float] = Field(default=None, gt=0, description="Total timeout for the operation")
+    timeout_secs: float | None = Field(default=None, gt=0, description="Total timeout for the operation")
 
 
 class ScaleOutResponse(BaseModel):
@@ -77,16 +84,16 @@ class ScaleOutStatusResponse(BaseModel):
     status: str
     model_name: str
     num_replicas: int
-    engine_urls: List[str]
-    engine_ids: List[str]
-    failed_engines: List[str]
+    engine_urls: list[str]
+    engine_ids: list[str]
+    failed_engines: list[str]
     created_at: float
     updated_at: float
-    error_message: Optional[str]
-    weight_version: Optional[str]
+    error_message: str | None
+    weight_version: str | None
     # Must be declared or FastAPI's response_model strips it from every scale-out
     # HTTP surface (and the autoscaler poll-back that reads it).
-    failure_categories: List[str] = Field(default_factory=list)
+    failure_categories: list[str] = Field(default_factory=list)
 
 
 class EnginesInfoResponse(BaseModel):
@@ -107,25 +114,25 @@ class CancelResponse(BaseModel):
 class ListScaleOutRequestsResponse(BaseModel):
     """Response model for list scale-out requests endpoint."""
 
-    requests: List[ScaleOutStatusResponse]
+    requests: list[ScaleOutStatusResponse]
     total_count: int = Field(..., description="Total number of requests returned")
-    model_name: Optional[str] = Field(None, description="Filter used: model_name")
-    status_filter: Optional[str] = Field(None, description="Filter used: status")
+    model_name: str | None = Field(None, description="Filter used: model_name")
+    status_filter: str | None = Field(None, description="Filter used: status")
 
 
 class CancelAllScaleOutRequestsRequest(BaseModel):
     """Request model for cancel all scale-out requests."""
 
-    model_name: Optional[str] = Field(None, description="Filter: only cancel requests for this model")
-    status_filter: Optional[str] = Field(None, description="Filter: only cancel requests with this status")
+    model_name: str | None = Field(None, description="Filter: only cancel requests for this model")
+    status_filter: str | None = Field(None, description="Filter: only cancel requests with this status")
     dry_run: bool = Field(False, description="If true, preview what would be cancelled without actually cancelling")
 
 
 class CancelAllScaleOutRequestsResponse(BaseModel):
     """Response model for cancel all scale-out requests."""
 
-    succeeded: List[str] = Field(..., description="List of cancelled request IDs")
-    skipped: List[dict] = Field(  # pyright: ignore[reportMissingTypeArgument]
+    succeeded: list[str] = Field(..., description="List of cancelled request IDs")
+    skipped: list[dict] = Field(  # pyright: ignore[reportMissingTypeArgument]
         ..., description="List of requests that couldn't be cancelled, with reasons"
     )
     total_count: int = Field(..., description="Total requests matching filters")
@@ -145,12 +152,12 @@ class ScaleInAPIRequest(BaseModel):
         ge=0,
         description="Target number of remaining replicas after scale-in. If > 0, takes priority over engine_urls.",
     )
-    engine_urls: List[str] = Field(
+    engine_urls: list[str] = Field(
         default_factory=list,
         description="Engine URLs to remove (e.g., ['http://localhost:30000', 'http://localhost:30001'])",
     )
     force: bool = Field(default=False, description="Force removal without waiting for drain")
-    timeout_secs: Optional[float] = Field(default=None, gt=0, description="Total timeout for the operation")
+    timeout_secs: float | None = Field(default=None, gt=0, description="Total timeout for the operation")
     dry_run: bool = Field(default=False, description="Preview which engines would be removed without removing them")
 
 
@@ -169,25 +176,25 @@ class ScaleInStatusResponse(BaseModel):
     status: str
     model_name: str
     num_replicas: int
-    engine_urls: List[str] = Field(default_factory=list, description="Engine URLs to remove")
+    engine_urls: list[str] = Field(default_factory=list, description="Engine URLs to remove")
     timeout_secs: float
     force: bool
     dry_run: bool
     created_at: float
     updated_at: float
-    selected_engines: List[str]
-    removed_engines: List[str]
-    failed_engines: List[str]
-    error_message: Optional[str]
+    selected_engines: list[str]
+    removed_engines: list[str]
+    failed_engines: list[str]
+    error_message: str | None
 
 
 class ListScaleInRequestsResponse(BaseModel):
     """Response model for list scale-in requests endpoint."""
 
-    requests: List[ScaleInStatusResponse]
+    requests: list[ScaleInStatusResponse]
     total_count: int = Field(..., description="Total number of requests returned")
-    model_name: Optional[str] = Field(None, description="Filter used: model_name")
-    status_filter: Optional[str] = Field(None, description="Filter used: status")
+    model_name: str | None = Field(None, description="Filter used: model_name")
+    status_filter: str | None = Field(None, description="Filter used: status")
 
 
 # ===================== OpenAI Chat Completion API Models =====================
@@ -197,34 +204,34 @@ class ChatMessage(BaseModel):
     """A single message in the conversation."""
 
     role: str = Field(..., description="The role of the message author (system, user, assistant, tool)")
-    content: Optional[Union[str, List[Dict[str, Any]]]] = Field(None, description="The content of the message")
-    name: Optional[str] = Field(None, description="An optional name for the participant")
-    tool_calls: Optional[List[Dict[str, Any]]] = Field(None, description="Tool calls generated by the model")
-    tool_call_id: Optional[str] = Field(None, description="Tool call that this message is responding to")
+    content: str | list[dict[str, Any]] | None = Field(None, description="The content of the message")
+    name: str | None = Field(None, description="An optional name for the participant")
+    tool_calls: list[dict[str, Any]] | None = Field(None, description="Tool calls generated by the model")
+    tool_call_id: str | None = Field(None, description="Tool call that this message is responding to")
 
 
 class ChatCompletionRequest(BaseModel):
     """OpenAI-compatible chat completion request."""
 
     model: str = Field(default="default", description="Model to use for completion")
-    messages: List[ChatMessage] = Field(..., description="A list of messages comprising the conversation")
-    temperature: Optional[float] = Field(default=None, ge=0, le=2, description="Sampling temperature")
-    top_p: Optional[float] = Field(default=None, ge=0, le=1, description="Nucleus sampling parameter")
-    top_k: Optional[int] = Field(default=None, description="Top-k sampling parameter")
-    n: Optional[int] = Field(default=1, ge=1, description="Number of completions to generate")
-    max_tokens: Optional[int] = Field(default=None, description="Maximum number of tokens to generate")
-    max_completion_tokens: Optional[int] = Field(default=None, description="Maximum number of completion tokens")
-    stream: Optional[bool] = Field(default=False, description="Whether to stream partial results")
-    stop: Optional[Union[str, List[str]]] = Field(default=None, description="Stop sequences")
-    presence_penalty: Optional[float] = Field(default=None, description="Presence penalty")
-    frequency_penalty: Optional[float] = Field(default=None, description="Frequency penalty")
-    logprobs: Optional[bool] = Field(default=None, description="Whether to return log probabilities")
-    top_logprobs: Optional[int] = Field(default=None, description="Number of top log probabilities to return")
-    user: Optional[str] = Field(default=None, description="A unique identifier representing the end-user")
-    seed: Optional[int] = Field(default=None, description="Random seed for deterministic generation")
-    tools: Optional[List[Dict[str, Any]]] = Field(default=None, description="A list of tools the model may call")
-    tool_choice: Optional[Union[str, Dict[str, Any]]] = Field(default=None, description="Controls tool usage")
-    response_format: Optional[Dict[str, Any]] = Field(default=None, description="Response format specification")
+    messages: list[ChatMessage] = Field(..., description="A list of messages comprising the conversation")
+    temperature: float | None = Field(default=None, ge=0, le=2, description="Sampling temperature")
+    top_p: float | None = Field(default=None, ge=0, le=1, description="Nucleus sampling parameter")
+    top_k: int | None = Field(default=None, description="Top-k sampling parameter")
+    n: int | None = Field(default=1, ge=1, description="Number of completions to generate")
+    max_tokens: int | None = Field(default=None, description="Maximum number of tokens to generate")
+    max_completion_tokens: int | None = Field(default=None, description="Maximum number of completion tokens")
+    stream: bool | None = Field(default=False, description="Whether to stream partial results")
+    stop: str | list[str] | None = Field(default=None, description="Stop sequences")
+    presence_penalty: float | None = Field(default=None, description="Presence penalty")
+    frequency_penalty: float | None = Field(default=None, description="Frequency penalty")
+    logprobs: bool | None = Field(default=None, description="Whether to return log probabilities")
+    top_logprobs: int | None = Field(default=None, description="Number of top log probabilities to return")
+    user: str | None = Field(default=None, description="A unique identifier representing the end-user")
+    seed: int | None = Field(default=None, description="Random seed for deterministic generation")
+    tools: list[dict[str, Any]] | None = Field(default=None, description="A list of tools the model may call")
+    tool_choice: str | dict[str, Any] | None = Field(default=None, description="Controls tool usage")
+    response_format: dict[str, Any] | None = Field(default=None, description="Response format specification")
 
     model_config = {"extra": "allow"}
 
@@ -234,8 +241,8 @@ class ChatCompletionChoice(BaseModel):
 
     index: int
     message: ChatMessage
-    finish_reason: Optional[str] = None
-    logprobs: Optional[Dict[str, Any]] = None
+    finish_reason: str | None = None
+    logprobs: dict[str, Any] | None = None
 
 
 class UsageInfo(BaseModel):
@@ -253,18 +260,18 @@ class ChatCompletionResponse(BaseModel):
     object: str = "chat.completion"
     created: int
     model: str
-    choices: List[ChatCompletionChoice]
-    usage: Optional[UsageInfo] = None
-    system_fingerprint: Optional[str] = None
+    choices: list[ChatCompletionChoice]
+    usage: UsageInfo | None = None
+    system_fingerprint: str | None = None
 
 
 class ChatCompletionStreamChoice(BaseModel):
     """A single streaming completion choice (delta)."""
 
     index: int
-    delta: Dict[str, Any]
-    finish_reason: Optional[str] = None
-    logprobs: Optional[Dict[str, Any]] = None
+    delta: dict[str, Any]
+    finish_reason: str | None = None
+    logprobs: dict[str, Any] | None = None
 
 
 class ChatCompletionStreamResponse(BaseModel):
@@ -274,9 +281,9 @@ class ChatCompletionStreamResponse(BaseModel):
     object: str = "chat.completion.chunk"
     created: int
     model: str
-    choices: List[ChatCompletionStreamChoice]
-    system_fingerprint: Optional[str] = None
-    usage: Optional[UsageInfo] = None
+    choices: list[ChatCompletionStreamChoice]
+    system_fingerprint: str | None = None
+    usage: UsageInfo | None = None
 
 
 class ModelObject(BaseModel):
@@ -292,13 +299,13 @@ class ModelListResponse(BaseModel):
     """OpenAI-compatible model list response."""
 
     object: str = "list"
-    data: List[ModelObject]
+    data: list[ModelObject]
 
 
 # ===================== Helper Functions =====================
 
 
-def satisfy_staleness(partition_list: Optional[List[str]], current_rollout_id: int, max_staleness: int) -> bool:
+def satisfy_staleness(partition_list: list[str] | None, current_rollout_id: int, max_staleness: int) -> bool:
     """Check if the current rollout remains within the allowed staleness.
 
     Args:
@@ -325,10 +332,10 @@ class Rollout(Base):
     def __init__(
         self,
         healthy: Any,
-        pg: Optional[Any],
+        pg: Any | None,
         config: Namespace,
-        data_source: Optional[Any] = None,
-        runtime_env: Optional[dict] = None,  # pyright: ignore[reportMissingTypeArgument]
+        data_source: Any | None = None,
+        runtime_env: dict | None = None,  # pyright: ignore[reportMissingTypeArgument]
     ) -> None:
         super().__init__()
         self.config = config
@@ -353,7 +360,7 @@ class Rollout(Base):
         self.data_source = data_source
 
         self._stop_event = asyncio.Event()
-        self._run_task: Optional[asyncio.Task] = None  # pyright: ignore[reportMissingTypeArgument]
+        self._run_task: asyncio.Task | None = None  # pyright: ignore[reportMissingTypeArgument]
         # Set by can_do_update_weight_for_async when it finishes; end_update_weight waits on it.
         self._weight_update_ready = asyncio.Event()
         self._weight_update_ready.set()
@@ -363,12 +370,12 @@ class Rollout(Base):
         self.status = "running"
 
         self._sglang_base_urls: dict[str | None, str] = {}
-        self._proxy_client: Optional[httpx.AsyncClient] = None
+        self._proxy_client: httpx.AsyncClient | None = None
 
         # Wired by controller in colocate: rollout must wait for all sharing
         # peers (actor, critic, ...) to finish round N (sleep GPU) before
         # waking SGLang for round N+1. Stays ``None`` in fully_async.
-        self._peer_barrier: Optional[PeerStepBarrier] = None
+        self._peer_barrier: PeerStepBarrier | None = None
 
     def _should_eval(self, local_step):
         if self.config.eval_interval is None or self.config.eval_prompt_data is None:
@@ -376,9 +383,7 @@ class Rollout(Base):
 
         step = local_step + 1
 
-        should_eval = (step % self.config.eval_interval == 0) or (
-            self.num_rollout_per_epoch is not None and step % self.num_rollout_per_epoch == 0
-        )
+        should_eval = should_run_periodic_action(local_step, self.config.eval_interval, self.num_rollout_per_epoch)
         self._logger.info(f"Checking whether to evaluate rollout {step}, should_eval: {should_eval}")
         return should_eval
 
@@ -436,12 +441,16 @@ class Rollout(Base):
         self,
         *,
         rollout: Any = None,  # accepted for interface parity; rollout doesn't gate on itself
-        peers: Optional[PeerStepBarrier] = None,
+        peers: PeerStepBarrier | None = None,
     ) -> None:
         del rollout
         self._peer_barrier = peers
 
-    def _start_eval(self, rollout_id: int) -> asyncio.Future:
+    async def _start_eval(self, rollout_id: int, *, initial: bool = False) -> asyncio.Future:
+        if 0 < eval_rollout_start_ratio(self.config) < 1 and (initial or rollout_id + 1 < self.config.num_rollout):
+            # Install the gate before submitting either actor call. Async Ray
+            # actors need not start eval() before a subsequent generate().
+            await self.rollout_manager.prepare_eval_progress.remote()
         ref = self.rollout_manager.eval.remote(rollout_id=rollout_id)
         task = asyncio.ensure_future(ref)
         self._eval_handlers[task] = ref
@@ -455,6 +464,13 @@ class Rollout(Base):
             if self._eval_error is None or isinstance(error, EvalJudgeError):
                 self._eval_error = error
 
+    async def _wait_for_evaluations(self) -> None:
+        if self._eval_handlers:
+            await asyncio.gather(*(asyncio.shield(task) for task in self._eval_handlers))
+        # The completion callback may already have retired a failed task.
+        if self._eval_error is not None:
+            raise self._eval_error
+
     async def _async_run(self) -> None:
         from relax.engine.sft.runtime import is_offline_mode
 
@@ -464,15 +480,17 @@ class Rollout(Base):
             return
         try:
             if self.config.eval_interval is not None and self.step == 0 and not self.config.skip_eval_before_train:
-                await asyncio.shield(self._start_eval(rollout_id=0))
+                await self._start_eval(rollout_id=0, initial=True)
+            overlap_eval = overlaps_eval(self.config)
+            self._scheduled_eval = asyncio.Event()
             partition_complete = None
             while True:
                 local_step = self.step
 
-                if self._eval_error is not None:
+                if not overlap_eval:
+                    await self._wait_for_evaluations()
+                elif self._eval_error is not None:
                     raise self._eval_error
-                if self._eval_handlers:
-                    await asyncio.gather(*(asyncio.shield(task) for task in self._eval_handlers))
 
                 if self._stop_event.is_set():
                     self._logger.info("Rollout loop stopping by request")
@@ -509,10 +527,14 @@ class Rollout(Base):
                         partition_complete = await self.rollout_manager.generate.remote(
                             rollout_id=local_step, trace_headers=tracing.current_headers()
                         )
+                        if overlap_eval and (self.config.offload_rollout or not getattr(self.config, "hybrid", False)):
+                            await self._wait_for_evaluations()
                         if self.config.offload_rollout:
                             await self.rollout_manager.offload.remote(trace_headers=tracing.current_headers())
                     except Exception as e:
                         span.mark_error(e)
+                        if isinstance(e, EvalJudgeError) and getattr(self.config, "inference_recovery", False):
+                            raise
                         error_msg = f"Rollout generation failed at step {local_step}: {type(e).__name__}: {str(e)}"
                         self._logger.exception(error_msg)
                         self._recovery_gate.fail(e)
@@ -586,6 +608,11 @@ class Rollout(Base):
 
                     if restart_window:
                         continue
+                    if wait_for_scheduled_eval(self.config, local_step):
+                        # Hybrid can finish production ahead of the Actor. Wait for
+                        # /evaluate to install the gate for the newly published policy.
+                        await self._scheduled_eval.wait()
+                        self._scheduled_eval.clear()
                     await self._maybe_save_data(local_step)
                     self.step += 1
                     if is_final_backfill_step:
@@ -661,12 +688,19 @@ class Rollout(Base):
         try:
             if self._should_eval(train_step):
                 self._logger.info(f"Evaluating train_step {train_step}")
-                self._start_eval(rollout_id=train_step)
+                await self._start_eval(rollout_id=train_step)
+                if wait_for_scheduled_eval(self.config, train_step):
+                    self._scheduled_eval.set()
             return {"status": "ok", "rollout_id": train_step}
         except Exception as e:
             error_msg = f"Evaluation failed for train_step {train_step}: {type(e).__name__}: {str(e)}"
             self._logger.exception(error_msg)
             self.healthy.report_error.remote("rollout", error_msg)
+            if requires_eval_barrier(self.config):
+                self._eval_error = e
+                if wait_for_scheduled_eval(self.config, train_step):
+                    self._scheduled_eval.set()
+                raise HTTPException(status_code=500, detail="Failed to schedule evaluation") from e
             return {"status": "error", "message": error_msg}
 
     @app.get("/predict")
@@ -748,10 +782,16 @@ class Rollout(Base):
         return await self.data_system_client.async_check_production_status(["tokens"], partition_id)
 
     @app.get("/is_eval_done")
-    async def is_eval_done(self):
-        """Check whether the previous evaluation has finished (success or
-        failure)."""
-        return {"done": all(task.done() for task in self._eval_handlers)}
+    async def is_eval_done(self, wait_seconds: float = 0) -> dict[str, bool]:
+        """Optionally wait for an evaluation before checking all handlers."""
+        if wait_seconds > 0 and self._eval_handlers and self._eval_error is None:
+            # A timed-out or disconnected observer must not cancel the underlying evaluations.
+            await asyncio.wait(
+                tuple(self._eval_handlers), timeout=min(wait_seconds, 5.0), return_when=asyncio.FIRST_COMPLETED
+            )
+        if self._eval_error is not None and requires_eval_barrier(self.config):
+            raise HTTPException(status_code=500, detail="Evaluation failed")
+        return {"done": not self._eval_handlers}
 
     @app.get("/end_update_weight")
     async def end_update_weight(self):
@@ -806,7 +846,7 @@ class Rollout(Base):
         )
 
     @app.get("/scale_out", response_model=ListScaleOutRequestsResponse)
-    async def list_scale_out_requests(self, model_name: Optional[str] = None, status: Optional[str] = None):
+    async def list_scale_out_requests(self, model_name: str | None = None, status: str | None = None):
         """List all scale-out requests with optional filtering.
 
         Examples:
@@ -840,7 +880,7 @@ class Rollout(Base):
 
     @app.post("/scale_out_cancel", response_model=CancelAllScaleOutRequestsResponse)
     async def cancel_all_scale_out_requests(self, request: CancelAllScaleOutRequestsRequest):
-        """Cancel all scale-out requests matching criteria.
+        r"""Cancel all scale-out requests matching criteria.
 
         Status Codes:
             200: Success (some/all requests cancelled or previewed)
@@ -849,23 +889,23 @@ class Rollout(Base):
 
         Examples:
             # 1. Preview what would be cancelled (dry-run)
-            curl -X POST http://localhost:8000/rollout/scale_out_cancel \\
-              -H "Content-Type: application/json" \\
+            curl -X POST http://localhost:8000/rollout/scale_out_cancel \
+              -H "Content-Type: application/json" \
               -d '{"dry_run": true}'
 
             # 2. Cancel all PENDING requests
-            curl -X POST http://localhost:8000/rollout/scale_out_cancel \\
-              -H "Content-Type: application/json" \\
+            curl -X POST http://localhost:8000/rollout/scale_out_cancel \
+              -H "Content-Type: application/json" \
               -d '{"status_filter": "PENDING"}'
 
             # 3. Cancel all PENDING requests for 'actor' model
-            curl -X POST http://localhost:8000/rollout/scale_out_cancel \\
-              -H "Content-Type: application/json" \\
+            curl -X POST http://localhost:8000/rollout/scale_out_cancel \
+              -H "Content-Type: application/json" \
               -d '{"model_name": "actor", "status_filter": "PENDING"}'
 
             # 4. Cancel all requests for 'actor' model
-            curl -X POST http://localhost:8000/rollout/scale_out_cancel \\
-              -H "Content-Type: application/json" \\
+            curl -X POST http://localhost:8000/rollout/scale_out_cancel \
+              -H "Content-Type: application/json" \
               -d '{"model_name": "actor"}'
         """
         self._logger.info(
@@ -913,7 +953,7 @@ class Rollout(Base):
         )
 
     @app.get("/engines")
-    async def get_engines(self, model_name: Optional[str] = None):
+    async def get_engines(self, model_name: str | None = None):
         result = await self.rollout_manager.get_engines_info.remote(model_name)
         return result
 
@@ -949,7 +989,7 @@ class Rollout(Base):
         )
 
     @app.get("/scale_in", response_model=ListScaleInRequestsResponse)
-    async def list_scale_in_requests(self, model_name: Optional[str] = None, status: Optional[str] = None):
+    async def list_scale_in_requests(self, model_name: str | None = None, status: str | None = None):
         """List all scale-in requests with optional filtering."""
         self._logger.info(f"Listing scale-in requests: model_name={model_name}, status={status}")
 
@@ -1024,7 +1064,7 @@ class Rollout(Base):
         client: httpx.AsyncClient,
         url: str,
         body: bytes,
-        headers: Dict[str, str],
+        headers: dict[str, str],
     ) -> ChatCompletionResponse:
         forward_headers = self._build_forward_headers(headers)
         try:
@@ -1043,7 +1083,7 @@ class Rollout(Base):
         client: httpx.AsyncClient,
         url: str,
         body: bytes,
-        headers: Dict[str, str],
+        headers: dict[str, str],
     ) -> StreamingResponse:
         forward_headers = self._build_forward_headers(headers)
 
@@ -1073,7 +1113,7 @@ class Rollout(Base):
         return StreamingResponse(_event_generator(), media_type="text/event-stream")
 
     @staticmethod
-    def _build_forward_headers(original_headers: Dict[str, str]) -> Dict[str, str]:
+    def _build_forward_headers(original_headers: dict[str, str]) -> dict[str, str]:
         hop_by_hop = {"host", "transfer-encoding", "connection", "keep-alive", "upgrade"}
         return {k: v for k, v in original_headers.items() if k.lower() not in hop_by_hop}
 

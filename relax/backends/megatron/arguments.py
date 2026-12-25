@@ -4,7 +4,6 @@ import ast
 import math
 import os
 from argparse import Namespace
-from typing import Optional
 
 from megatron.core.optimizer import OptimizerConfig
 from megatron.training.arguments import parse_args as _megatron_parse_args
@@ -130,7 +129,7 @@ def _validate_dynamic_context_parallel(args):
     args.max_seqlen_per_dp_cp_rank = args.max_tokens_per_gpu
 
 
-def _validate_linear_cp_mode(args: Namespace, config: Optional[object] = None) -> None:
+def _validate_linear_cp_mode(args: Namespace, config: object | None = None) -> None:
     """Validate the mode name, then GDN-specific flags once the model is known.
 
     Geometry-dependent rejections (e.g. explicit `headwise` on heads not
@@ -212,7 +211,6 @@ def _validate_qwen38_sft_mok_packing(args: Namespace) -> None:
 def validate_args(args):
     """Run megatron's own validate_args plus slime-specific megatron
     validations."""
-
     if getattr(args, "use_megatron_fsdp", False):
         # Generic launchers use 1 for DDP. MCore checks the driver before Ray starts training actors.
         key = "CUDA_DEVICE_MAX_CONNECTIONS"
@@ -340,8 +338,8 @@ def _hf_validate_args(args, hf_config):
             ("shared_expert_intermediate_size", "moe_shared_expert_intermediate_size", equal),
             ("tie_word_embeddings", "untie_embeddings_and_output_weights", lambda x, y: not x == y),
             ("rope_theta", "rotary_base", equal),
+            ("rms_norm_eps", "norm_epsilon", equal),
         ]
-        + [("rms_norm_eps", "norm_epsilon", equal)]
         if hasattr(args, "norm_epsilon")
         else [("rms_norm_eps", "layernorm_epsilon", equal)]
     ):
@@ -450,7 +448,7 @@ def _derive_cluster_args_from_resource(args):
 def megatron_parse_args(
     extra_args_provider,
     skip_hf_validate: bool = False,
-    model_source: Optional[ModelSource] = None,
+    model_source: ModelSource | None = None,
 ):
     """Parse megatron args, validate HF config, and set defaults."""
     args = _megatron_parse_args(extra_args_provider=extra_args_provider, ignore_unknown_args=True)

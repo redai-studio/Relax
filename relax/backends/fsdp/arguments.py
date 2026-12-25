@@ -18,7 +18,7 @@ from __future__ import annotations
 import json
 import math
 from argparse import ArgumentParser, Namespace
-from typing import Any, List
+from typing import Any
 
 from relax.utils.logging_utils import get_logger
 
@@ -214,12 +214,12 @@ def add_generative_arguments(parser: ArgumentParser) -> ArgumentParser:
     return parser
 
 
-def _fail(errors: List[str], cond: bool, msg: str) -> None:
+def _fail(errors: list[str], cond: bool, msg: str) -> None:
     if cond:
         errors.append(msg)
 
 
-def _parse_sampling_int(value: Any, field: str, errors: List[str]) -> int | None:
+def _parse_sampling_int(value: Any, field: str, errors: list[str]) -> int | None:
     if isinstance(value, bool):
         errors.append(f"sampling_config {field} must be an integer, got {value!r}.")
         return None
@@ -239,7 +239,7 @@ def _parse_sampling_int(value: Any, field: str, errors: List[str]) -> int | None
     return parsed
 
 
-def _validate_sde_schedule(sampling: dict, errors: List[str]) -> None:
+def _validate_sde_schedule(sampling: dict, errors: list[str]) -> None:
     """Reject a trained SDE step 0 under ``sde_type='sde'``.
 
     At step 0 the schedule has ``sigma == 1``, so the flow-SDE diffusion
@@ -290,7 +290,7 @@ def _validate_sde_schedule(sampling: dict, errors: List[str]) -> None:
     )
 
 
-def _validate_art_config(args: Namespace, sampling: dict, errors: List[str]) -> None:
+def _validate_art_config(args: Namespace, sampling: dict, errors: list[str]) -> None:
     """Only the synchronous raw scalar SenseNova image profile is enabled."""
     from relax.engine.rollout.art_replay import art_cache_limits
 
@@ -417,8 +417,8 @@ def validate_generative_config(args: Namespace) -> None:
         validate_i2i_sft_config(args)
         return
 
-    errors: List[str] = []
-    warnings: List[str] = []
+    errors: list[str] = []
+    warnings: list[str] = []
 
     # Keep this check with the rest of generative validation so operators get a
     # single aggregated error report instead of one argparse enum failure at a time.
@@ -747,7 +747,7 @@ def validate_generative_config(args: Namespace) -> None:
         warnings.append("async_save has no effect for train_backend=fsdp (the DCP save is synchronous).")
     if getattr(args, "lr_decay_style", None) and args.fsdp_lr_scheduler == "constant":
         warnings.append(
-            f"lr_decay_style={getattr(args, 'lr_decay_style')!r} is ignored; the generative backend uses "
+            f"lr_decay_style={args.lr_decay_style!r} is ignored; the generative backend uses "
             "--fsdp-lr-scheduler (currently 'constant'). Set --fsdp-lr-scheduler to enable decay."
         )
     if args.save_debug_train_data:

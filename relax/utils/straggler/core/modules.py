@@ -22,10 +22,13 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
-from typing import Any, Callable, Iterable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Sequence
 
 from relax.utils.straggler.core.stats import NUM_FIELDS
-from relax.utils.straggler.core.timers import EventSink
+
+
+if TYPE_CHECKING:
+    from relax.utils.straggler.core.timers import EventSink
 
 
 @dataclass(frozen=True)

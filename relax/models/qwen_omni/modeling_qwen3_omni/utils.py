@@ -1,6 +1,5 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-from typing import Optional
 
 import torch
 from megatron.core.packed_seq_params import PackedSeqParams
@@ -61,15 +60,15 @@ def get_rope_index(
     audio_token_id: int,
     vision_start_token_id: int,
     audio_start_token_id: int,
-    input_ids: Optional[torch.LongTensor] = None,
-    image_grid_thw: Optional[torch.LongTensor] = None,
-    video_grid_thw: Optional[torch.LongTensor] = None,
-    audio_seqlens: Optional[torch.LongTensor] = None,
-    attention_mask: Optional[torch.Tensor] = None,
+    input_ids: torch.LongTensor | None = None,
+    image_grid_thw: torch.LongTensor | None = None,
+    video_grid_thw: torch.LongTensor | None = None,
+    audio_seqlens: torch.LongTensor | None = None,
+    attention_mask: torch.Tensor | None = None,
     use_audio_in_video: bool = False,
-    second_per_grids: Optional[torch.Tensor] = None,
+    second_per_grids: torch.Tensor | None = None,
     position_id_per_seconds: int = 1,
-    packed_seq_params: Optional[PackedSeqParams] = None,
+    packed_seq_params: PackedSeqParams | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Generate RoPE position indices for multimodal inputs.
 

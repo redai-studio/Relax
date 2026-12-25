@@ -16,6 +16,7 @@ from relax.backends.fsdp_turbo.deepseek_v41 import PAD_MULTIPLE, forward_nll
 from relax.backends.fsdp_turbo.deepseek_v41_weights import Checkpoint
 from relax.backends.fsdp_turbo.model_utils import build_turbo_model, sft_microbatch_loss, sft_microbatch_nll_stats
 from relax.backends.fsdp_turbo.performance_config import PerformanceConfig
+from relax.backends.fsdp_turbo.sft_options import SFTModelOptions, get_sft_model_options, set_sft_model_options
 from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_dp_size, validate_turbo_config
 
 
@@ -101,12 +102,12 @@ class _NativeHead(torch.nn.Module):
     """Stand in for the external scalar-loss head at the unshifted-label
     boundary."""
 
-    forward_sft_nll = forward_nll
     model = SimpleNamespace(model_args=SimpleNamespace(engram_pad_id=2))
 
     def __init__(self) -> None:
         super().__init__()
         self.mean = torch.nn.Parameter(torch.tensor(3.0))
+        set_sft_model_options(self, SFTModelOptions(native_nll=forward_nll, pad_multiple=PAD_MULTIPLE))
 
     def forward(self, *, input_ids, labels, attention_mask, images, token_types) -> SimpleNamespace:
         assert input_ids[0, :4].tolist() == [7, 8, 9, 10]
@@ -143,7 +144,7 @@ def test_deepseek_v41_splits_only_sample_mean_training_before_forward(monkeypatc
         data=SimpleNamespace(max_seq_length=6401),
         relax_performance=PerformanceConfig(),
     )
-    trainer.turbo.sft_pad_multiple = PAD_MULTIPLE
+    trainer._sft_options = get_sft_model_options(trainer.turbo)
     lengths = [4864, 5376, 6400]
     dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
     try:

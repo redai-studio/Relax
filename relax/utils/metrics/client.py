@@ -3,7 +3,7 @@
 import math
 import threading
 from collections import defaultdict
-from typing import Any, Dict, List, Optional, Union
+from typing import Any
 
 import requests
 
@@ -66,8 +66,8 @@ class MetricsClient:
         self,
         step: int,
         metric_name: str,
-        metric_value: Union[float, int, str, dict],
-        tags: Optional[Dict[str, str]] = None,
+        metric_value: float | str | dict,
+        tags: dict[str, str] | None = None,
         immediate: bool = False,
     ) -> bool:
         """Log a single metric.
@@ -94,8 +94,8 @@ class MetricsClient:
     def log_metrics_batch(
         self,
         step: int,
-        metrics: Dict[str, Union[float, int, str, dict, List[dict]]],
-        tags: Optional[Dict[str, str]] = None,
+        metrics: dict[str, float | int | str | dict | list[dict]],
+        tags: dict[str, str] | None = None,
         immediate: bool = False,
     ) -> bool:
         """Log multiple metrics at once.
@@ -119,7 +119,7 @@ class MetricsClient:
                     self._buffer[step].append({"name": metric_name, "value": metric_value, "tags": tags or {}})
             return True
 
-    def report_step(self, step: int) -> Dict[str, Any]:
+    def report_step(self, step: int) -> dict[str, Any]:
         """Report all buffered metrics for a specific step.
 
         This is the main entry point for step-end reporting.
@@ -154,7 +154,7 @@ class MetricsClient:
         # Send to service
         return self._send_report_step(step)
 
-    def clear_buffer(self, step: Optional[int] = None):
+    def clear_buffer(self, step: int | None = None):
         """Clear the metrics buffer.
 
         Args:
@@ -166,7 +166,7 @@ class MetricsClient:
             elif step in self._buffer:
                 del self._buffer[step]
 
-    def get_buffered_metrics_count(self, step: Optional[int] = None) -> int:
+    def get_buffered_metrics_count(self, step: int | None = None) -> int:
         """Get the number of buffered metrics.
 
         Args:
@@ -185,8 +185,8 @@ class MetricsClient:
         self,
         step: int,
         metric_name: str,
-        metric_value: Union[float, int, str, dict],
-        tags: Optional[Dict[str, str]] = None,
+        metric_value: float | str | dict,
+        tags: dict[str, str] | None = None,
     ) -> bool:
         """Send a single metric to the service.
 
@@ -225,8 +225,8 @@ class MetricsClient:
     def _send_metrics_batch(
         self,
         step: int,
-        metrics: Dict[str, Union[float, int, str, dict, List[dict]]],
-        tags: Optional[Dict[str, str]] = None,
+        metrics: dict[str, float | int | str | dict | list[dict]],
+        tags: dict[str, str] | None = None,
     ) -> bool:
         """Send multiple metrics as a batch to the service.
 
@@ -261,7 +261,7 @@ class MetricsClient:
             print(f"[MetricsClient] log_metrics_batch exception: {e}")
             return False
 
-    def _send_report_step(self, step: int) -> Dict[str, Any]:
+    def _send_report_step(self, step: int) -> dict[str, Any]:
         """Send a report step request to the service.
 
         Args:
@@ -286,7 +286,7 @@ class MetricsClient:
             print(f"[MetricsClient] report_step exception: {e}")
             return {"status": "error", "message": str(e)}
 
-    def health_check(self) -> Dict[str, Any]:
+    def health_check(self) -> dict[str, Any]:
         """Check the health of the metrics service.
 
         Returns:
@@ -304,7 +304,7 @@ class MetricsClient:
 
 
 # Global metrics client instance (optional)
-_global_metrics_client: Optional[MetricsClient] = None
+_global_metrics_client: MetricsClient | None = None
 
 
 def get_metrics_client(service_url: str = "http://localhost:8000/metrics") -> MetricsClient:

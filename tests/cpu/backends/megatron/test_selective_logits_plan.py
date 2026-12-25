@@ -45,8 +45,8 @@ def test_mtp_plan_respects_document_and_physical_padding():
 @pytest.mark.parametrize("quad", [False, True])
 @pytest.mark.parametrize("rank", range(4))
 @pytest.mark.parametrize("bridge", [False, True])
-@pytest.mark.parametrize("masks_aligned", [False, True])
-def test_zigzag_selection_keeps_supervision_across_rank_boundaries(rank, bridge, masks_aligned, quad, monkeypatch):
+@pytest.mark.parametrize("packed_on_cpu", [False, True])
+def test_zigzag_selection_keeps_supervision_across_rank_boundaries(rank, bridge, packed_on_cpu, quad, monkeypatch):
     monkeypatch.setenv("RELAX_QWEN38_CP_QUAD_ZIGZAG", str(int(quad)))
     from megatron.core.packed_seq_params import PackedSeqParams
     from megatron.core.transformer.multi_token_prediction import roll_tensor
@@ -84,7 +84,7 @@ def test_zigzag_selection_keeps_supervision_across_rank_boundaries(rank, bridge,
         allgather_cp=False,
         advantage_estimator=None,
     )
-    prepare_selective_logits_zigzag(batch, args, cp_size, rank, masks_aligned=masks_aligned)
+    prepare_selective_logits_zigzag(batch, args, cp_size, rank, packed_on_cpu=packed_on_cpu)
 
     # Dense reference: roll packed masks before taking the mirrored chunks,
     # including a native padding-only segment when present.
@@ -184,7 +184,6 @@ def test_ordinary_pp_iterator_preserves_selection_plans(monkeypatch, allgather_c
     from megatron.core.transformer.multi_token_prediction import roll_tensor
 
     from relax.backends.megatron import data
-    from relax.backends.megatron.selective_logits import prepare_selective_logits_from_cpu_masks
     from relax.utils.data import stream_dataloader
 
     monkeypatch.setenv("RELAX_SFT_SELECTIVE_LOGITS", "1")
@@ -279,13 +278,12 @@ def test_ordinary_pp_iterator_preserves_selection_plans(monkeypatch, allgather_c
         [full_mask] = roll_tensor([full_mask], cp_group=None, packed_seq_params=packed)
         expected_mtp.append(full_mask[0].nonzero().flatten())
 
-    # CPU get_batch provided one reference plan. Normal PP4 training uses this
-    # separate helper because its tokens/full_loss_masks already reside on CUDA.
+    # Rebuild the same plan from the CPU masks retained during device packing.
     rebuilt = dict(batch, selective_loss_masks_cpu=seen)
     rebuilt["packed_seq_params"] = copy(packed)
     rebuilt.pop("selective_logit_rows")
     del rebuilt["packed_seq_params"].relax_sft_selective_mtp_rows
-    prepare_selective_logits_from_cpu_masks(rebuilt, args)
+    prepare_selective_logits(rebuilt, args, packed_on_cpu=False)
     for planned_batch in (batch, rebuilt):
         for (actual_length, actual_rows), (length, rows) in zip(
             planned_batch["selective_logit_rows"], expected_main, strict=True
@@ -344,11 +342,10 @@ def test_contiguous_selection_tracks_predictors_across_cp_and_document_boundarie
         batch = data.get_batch(
             data.DataIterator(rollout, micro_batch_size=3), tuple(rollout), pad_multiplier=4, allgather_cp=True
         )
-        # Ordinary PP retains unshifted CPU masks while the prepacked path
-        # above already aligns them. Both must match the actual loss slices.
-        rebuilt = dict(batch, selective_loss_masks_cpu=rollout["loss_masks"])
+        # Device packing retains the original response masks on the CPU.
+        rebuilt = dict(batch)
         rebuilt.pop("selective_logit_rows")
-        prepare_selective_logits_contiguous(rebuilt, 4, rank, masks_aligned=False)
+        prepare_selective_logits_contiguous(rebuilt, rank, rollout["loss_masks"])
         hidden = torch.arange(16, dtype=torch.float32).chunk(4)[rank][None, :, None]
         responses = list(
             get_responses(
@@ -361,7 +358,6 @@ def test_contiguous_selection_tracks_predictors_across_cp_and_document_boundarie
             )
         )
         for plan in (batch, rebuilt):
-            assert plan["selective_logit_rows_cp_size"] == 4
             selected = []
             for (rows, targets), (size, indices) in zip(responses, plan["selective_logit_rows"], strict=True):
                 assert size == targets.numel()

@@ -11,8 +11,11 @@ import struct
 import sys
 import zipfile
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Any, BinaryIO
+from typing import TYPE_CHECKING, Any, BinaryIO
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 RANGE_READ_THRESHOLD = 1024**3

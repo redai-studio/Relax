@@ -20,39 +20,37 @@ def load(name):
     return module
 
 
-@pytest.mark.parametrize("tampered", [False, True])
-def test_cublas_verification_uses_image_manifest(tmp_path, monkeypatch, tampered):
-    import hashlib
+@pytest.mark.parametrize("wrong_library", ["libcublas.so.13", "libcublasLt.so.13"])
+def test_cublas_verification_checks_paths_and_version(tmp_path, monkeypatch, wrong_library):
     import sys
     from types import SimpleNamespace
 
-    library = tmp_path / "libcublasLt.so.13"
-    library.write_bytes(b"image-built-library")
-    manifest = {
-        "cublas_library_root": str(tmp_path),
-        "cublas_library_sha256": {library.name: hashlib.sha256(library.read_bytes()).hexdigest()},
-    }
+    manifest = {"cublas_library_root": str(tmp_path)}
+    libraries = {name: tmp_path / name for name in ("libcublas.so.13", "libcublasLt.so.13")}
     monkeypatch.setitem(
         sys.modules,
         "relax.models.qwen3_5.dependency_checks",
         SimpleNamespace(runtime_manifest=lambda: manifest),
     )
-    monkeypatch.setitem(sys.modules, "transformer_engine_torch", SimpleNamespace(get_cublasLt_version=lambda: 130300))
+    tex = SimpleNamespace(get_cublasLt_version=lambda: 130403)
+    monkeypatch.setitem(sys.modules, "transformer_engine_torch", tex)
     original_read = Path.read_text
 
     def read_text(path, *args, **kwargs):
         if str(path) == "/proc/self/maps":
-            return f"0000-1000 r-xp 00000000 00:00 0 {library}\n"
+            return "".join(f"0000-1000 r-xp 00000000 00:00 0 {lib}\n" for lib in libraries.values())
         return original_read(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", read_text)
     module = load("grouped_mlp")
-    if tampered:
-        library.write_bytes(b"unexpected-library")
+    assert module.verify_runtime()["mapped"] == sorted(str(lib.resolve()) for lib in libraries.values())
+    with monkeypatch.context() as patch:
+        patch.setitem(libraries, wrong_library, tmp_path / "other" / wrong_library)
         with pytest.raises(AssertionError):
             module.verify_runtime()
-    else:
-        assert module.verify_runtime()["mapped"] == [str(library)]
+    tex.get_cublasLt_version = lambda: 130300
+    with pytest.raises(AssertionError):
+        module.verify_runtime()
 
 
 @pytest.mark.parametrize("mask", [[1, 0, 1, 0], [0, 0, 0, 0], [1, 1, 1, 1]])

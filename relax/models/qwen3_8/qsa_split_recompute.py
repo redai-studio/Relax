@@ -2,7 +2,6 @@
 # Based on the pinned MCore recompute implementation; original notice follows.
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 from contextlib import nullcontext
-from typing import List, Optional, Set, Tuple, Union
 
 from megatron.core import tensor_parallel
 from megatron.core.extensions.transformer_engine import HAVE_TE
@@ -24,17 +23,17 @@ def qsa_split_checkpointed_forward(
     self: MegatronModule,
     hidden_states: Tensor,
     attention_mask: Tensor,
-    context: Optional[Tensor],
-    context_mask: Optional[Tensor],
+    context: Tensor | None,
+    context_mask: Tensor | None,
     rotary_pos_emb: Tensor,
-    attention_bias: Optional[Tensor],
+    attention_bias: Tensor | None,
     packed_seq_params: PackedSeqParams,
     use_inner_quantization_context: bool,
-    padding_mask: Optional[Tensor] = None,
-    extract_layer_indices: Optional[Set[int]] = None,
+    padding_mask: Tensor | None = None,
+    extract_layer_indices: set[int] | None = None,
     layer_offset: int = 0,
-    input_ids: Optional[Tensor] = None,
-) -> Union[Tensor, Tuple[Tensor, Tensor]]:
+    input_ids: Tensor | None = None,
+) -> Tensor | tuple[Tensor, Tensor]:
     """Forward method with activation checkpointing.
 
     Args:
@@ -51,7 +50,7 @@ def qsa_split_checkpointed_forward(
     """
     if extract_layer_indices is None:
         extract_layer_indices = set()
-    intermediate_hidden_states: List[Tensor] = []
+    intermediate_hidden_states: list[Tensor] = []
 
     # Wrap non-dual RoPE to tuple to unify custom_forward interface.
     is_dual_rope = isinstance(rotary_pos_emb, (tuple, list))

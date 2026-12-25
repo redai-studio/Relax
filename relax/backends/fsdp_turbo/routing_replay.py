@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import os
 import re
-from typing import Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 import torch
 
@@ -32,11 +32,11 @@ from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 
 
+if TYPE_CHECKING:
+    from .packed_sft import DocumentLayout
+
 logger = get_logger(__name__)
 
-# TODO(agent): verify SGLang's Ascend routed-experts capturer on the target
-# image (enable_return_routed_experts) and implement Ulysses CP sharding;
-# CP>1 currently raises instead of risking silently misaligned replay rows.
 _ROUTER_LAYER_PATTERN = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
 
 
@@ -238,6 +238,7 @@ class RouterReplayController:
         mode: str,
         rollout_id: int | None,
         max_len: int | None,
+        layout: DocumentLayout | None = None,
     ) -> None:
         if not per_sample:
             return
@@ -300,6 +301,13 @@ class RouterReplayController:
                 active.pop(layer_idx, None)
                 continue
 
+        if layout is not None and layout.cp_size > 1:
+            for layer_idx, tensor in active.items():
+                local = layout.shard(tensor, dim=0, fill=-1)
+                padding = local[:, 0].eq(-1)
+                local[padding] = _spread_expert_ids(int(padding.sum()), self.topk, self._num_experts(layer_idx))
+                active[layer_idx] = local
+
         self._active = {layer: tensor.to(dtype=torch.long) for layer, tensor in active.items()}
         self._log(mode, lengths, num_layers, rollout_id)
         self._maybe_dump(mode, rollout_id)
@@ -356,14 +364,14 @@ class RouterReplayController:
         *,
         rollout_id: int | None = None,
         cp_size: int = 1,
+        layout: DocumentLayout | None = None,
     ) -> bool:
-        """Prepare replay for ``packed_response_log_probs`` microbatches."""
+        """Prepare replay in the model's local packed document order."""
         self.clear()
-        if cp_size != 1:
-            raise NotImplementedError(
-                "routing replay with Ulysses CP is not implemented for fsdp_turbo; "
-                "run RL with ulysses_parallel_size == 1 or disable routing replay"
-            )
+        if layout is None and cp_size != 1:
+            raise ValueError("Packed routing replay with Ulysses CP requires a document layout")
+        if layout is not None and (layout.cp_size != cp_size or layout.lengths != tuple(lengths)):
+            raise ValueError("Packed routing replay geometry must match the model document layout")
         replay = self._replay_list(rollout_data)
         if replay is None:
             return False
@@ -382,6 +390,7 @@ class RouterReplayController:
             mode="packed",
             rollout_id=rollout_id,
             max_len=None,
+            layout=layout,
         )
         if self._active is not None:
             self._active = {layer: tensor.to(device=device) for layer, tensor in self._active.items()}
@@ -517,8 +526,14 @@ def install_router_replay(model: torch.nn.Module, args: Any) -> RouterReplayCont
     controller and the replay would silently do nothing.
     """
     distributed = getattr(getattr(model, "config", None), "distributed", None)
-    if int(getattr(distributed, "ulysses_parallel_size", 1) or 1) > 1:
-        raise ValueError("--use-rollout-routing-replay requires distributed.ulysses_parallel_size=1")
+    performance = getattr(getattr(model, "config", None), "relax_performance", None)
+    if int(getattr(distributed, "ulysses_parallel_size", 1) or 1) > 1 and not getattr(
+        performance, "use_packing", False
+    ):
+        raise ValueError(
+            "--use-rollout-routing-replay with distributed.ulysses_parallel_size>1 requires use_packing: "
+            "only the packed path shards replay rows through the document layout"
+        )
     if not Envs.RELAX_SFT_ROUTER_FP32:
         raise RuntimeError(
             "fsdp_turbo routing replay requires RELAX_SFT_ROUTER_FP32=1 "

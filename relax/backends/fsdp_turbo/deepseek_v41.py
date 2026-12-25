@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import math
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -105,15 +106,7 @@ def build_model(checkpoint: str, tokenizer: Any, config: Any, dtype: torch.dtype
         ),
         tokenizer=tokenizer,
         engram_storage_backend=config.model.engram_storage_backend,
-        ops=config.ops,
-        use_sparse_flash_attn=config.model.use_sparse_flash_attn,
-        use_fused_lightning_indexer=config.model.use_fused_lightning_indexer,
-        use_fused_compressor=config.model.use_fused_compressor,
-        use_fused_clipped_swiglu=config.model.use_fused_clipped_swiglu,
-        use_triton_inplace_rope=config.model.use_triton_inplace_rope,
-        use_fused_vision_flash_attn=config.model.use_fused_vision_flash_attn,
-        use_fused_partial_rotary=config.model.use_fused_partial_rotary,
-        engram_gate_impl=config.model.engram_gate_impl,
+        ops={name: value for name, value in asdict(config.ops).items() if value is not None},
         head_compute_dtype=config.model.head_compute_dtype,
         chunk_loss=config.memory.chunk_loss,
         chunk_loss_size=config.memory.chunk_loss_size,
