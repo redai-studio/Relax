@@ -394,7 +394,7 @@ class AsyncJsonlAppender:
     def start(self) -> None:
         """Kept for callers; the daemon starts lazily on first submission."""
 
-    def submit(self, record: _Record | dict[str, Any], *, media:  = None) -> bool:
+    def submit(self, record: _Record | dict[str, Any], *, media: dict[str, str] | None = None) -> bool:
         try:
             payload = copy.deepcopy(record if isinstance(record, dict) else record.to_dict())
             media = dict(media or {})
