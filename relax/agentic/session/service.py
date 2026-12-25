@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from enum import Enum, auto
 from pathlib import Path
 from types import ModuleType
-from typing import Any, AsyncIterator, Awaitable, Callable, cast
+from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, cast
 from uuid import uuid4
 
 import httpx
@@ -86,7 +86,6 @@ from relax.agentic.session.state import (
 from relax.agentic.startup_metrics import FirstRequestMetrics
 from relax.distributed import replay_manager
 from relax.distributed.replay_manager.producer import prepare_replay_export
-from relax.engine.lora_versions.identity import VersionIdentity
 from relax.engine.lora_versions.manager import SessionKey
 from relax.utils import tracing
 from relax.utils.agentic_obs import collect_agentic_observations
@@ -98,6 +97,10 @@ from relax.utils.logging_utils import get_logger
 from relax.utils.megatron_peft_utils import is_lora_adapter_mode
 from relax.utils.tracing.agentic import SessionTrace
 from relax.utils.types import WeightVersionSpan
+
+
+if TYPE_CHECKING:
+    from relax.engine.lora_versions.identity import VersionIdentity
 
 
 # Stable actor-name prefix embedded in opaque Session route tokens. Renaming it
