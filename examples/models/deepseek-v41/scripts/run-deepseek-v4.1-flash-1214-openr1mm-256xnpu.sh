@@ -121,7 +121,7 @@ SGL_ARGS=(
     --sglang-cuda-graph-bs-decode 8 16
     --sglang-cuda-graph-backend-prefill disabled
     --sglang-attn-dp-size 4
-    --sglang-router-policy cache_aware
+    --sglang-router-policy round_robin
     --sglang-server-concurrency 64
     --sglang-max-running-requests 64
     --sglang-chunked-prefill-size 16384
@@ -235,9 +235,6 @@ workers = {
     "SGLANG_DSV4_FP4_EXPERTS": "0",
     "SGLANG_OPT_FUSE_WQA_WKV": "0",
     "SGLANG_OPT_DEEPGEMM_HC_PRENORM": "0",
-    "SGLANG_NPU_DSV41_FUSE_SINKHORN": env.get(
-        "SGLANG_NPU_DSV41_FUSE_SINKHORN", os.getenv("SGLANG_NPU_DSV41_FUSE_SINKHORN", "0")
-    ),
     "SGLANG_HEALTH_CHECK_TIMEOUT": "1200",
     # Keep decode graphs resident. The image can pause weights and KV with
     # the torch allocator hook, but graph pause requires the preload hook.
@@ -253,6 +250,9 @@ workers = {
     "FSDPTURBO_SYNC_CPU_SHM": "1",
     "FSDPTURBO_SYNC_DENSE_BUCKET_MB": "256",
 }
+# Only this recipe opts into the 910C BF16 graph kernels.
+for key in ("SGLANG_NPU_DSV41_FUSE_SINKHORN", "SGLANG_NPU_DSV41_FUSE_DECODE"):
+    workers[key] = env.get(key, os.getenv(key, "1"))
 for key in (
     "GLOO_SOCKET_IFNAME", "HCCL_SOCKET_IFNAME", "TP_SOCKET_IFNAME", "HCCL_NPU_SOCKET_PORT_RANGE",
     "HCCL_CONNECT_TIMEOUT", "HCCL_EXEC_TIMEOUT", "PYTORCH_NPU_ALLOC_CONF",

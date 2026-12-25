@@ -31,6 +31,7 @@ export RAY_JOB_ADDRESS="http://${MASTER_ADDR:?Set MASTER_ADDR to the Ray head ad
 export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 unset FSDP_TURBO_ROOT TURBO_CONFIG LOAD_PATH SAVE_DIR RAY_NO_WAIT NUM_STEPS
+unset SGLANG_NPU_DSV41_FUSE_SINKHORN SGLANG_NPU_DSV41_FUSE_DECODE
 script=examples/models/deepseek-v41/scripts/run-deepseek-v4.1-flash-1214-openr1mm-256xnpu.sh
 DRY_RUN=1 bash "$script"
 ```
@@ -43,7 +44,21 @@ Run `NUM_STEPS=2 bash "$script"` to exercise a complete update and the next roll
 | Rollout     | Eight colocated SGLang engines with 32 ranks each, EP 32 and attention DP 4. Decode graphs cover batch sizes 8 and 16. Prefill runs eagerly.                                                             |
 | Weight sync | One dense copy per host for each engine. Each EP rank sends complete local BF16 expert projections through shared memory. Keep the engine CPU backup enabled so frozen weights survive offload.          |
 
-To try fused mHC Sinkhorn on 910C, run `SGLANG_NPU_DSV41_FUSE_SINKHORN=1 NUM_STEPS=2 bash "$script"`. Set the flag before starting the rollout workers so SGLang captures the fused kernel in the BF16 decode graphs. The optimization is off by default and leaves prefill, actor training and weight sync unchanged.
+This recipe uses round-robin routing to distribute 512 requests across eight engines. For batches with shared prefixes, compare `--sglang-router-policy cache_aware` on your workload. Routing changes request placement and can change sampled replies.
+
+The recipe enables two SGLang switches before capturing the BF16 decode graphs on 910C. Both default to off outside this recipe. `SGLANG_NPU_DSV41_FUSE_SINKHORN=1` fuses the 4×4 mHC normalization. With Sinkhorn enabled, `SGLANG_NPU_DSV41_FUSE_DECODE=1` overlaps residual and shared expert computation, fuses partial RoPE, reuses attention metadata, skips padded expert rows and gathers all 40 layers of expert IDs together for routing replay. Prefill, actor training and weight synchronization use the same paths in both runs.
+
+Run each command separately on an idle cluster. Restart the engines when changing the switches so the graphs capture the selected implementation.
+
+```bash
+# Sinkhorn alone, with cache-aware routing
+SGLANG_NPU_DSV41_FUSE_DECODE=0 NUM_STEPS=4 bash "$script" --skip-eval-before-train --sglang-router-policy cache_aware
+
+# Full decode optimizations and round-robin routing
+NUM_STEPS=4 bash "$script" --skip-eval-before-train
+```
+
+To disable both kernel switches, set `SGLANG_NPU_DSV41_FUSE_SINKHORN=0`. Explicit worker settings in `RUNTIME_ENV_JSON` take precedence over shell settings.
 
 Check that each optimizer step completes and the next rollout uses the updated weights. Compare training reward and holdout accuracy separately. `train_rollout_logprob_abs_diff` averages the absolute difference between the actor and rollout log probabilities over valid response tokens. It compares the two paths on the same generated replies.
 
