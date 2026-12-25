@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-import fcntl
+import asyncio
 import functools
 import os
 import threading
 import time
 from typing import Any
+
+import ray
 
 
 _sync_load_attribute_count = 0
@@ -104,25 +106,41 @@ def sync_conditional_reward(args: Any, sample: Any, **kwargs: Any) -> int:
     return sample.index
 
 
-def _update_concurrency_counter(counter_path: str, delta: int) -> None:
-    with open(counter_path, "r+", encoding="utf-8") as counter_file:
-        fcntl.flock(counter_file.fileno(), fcntl.LOCK_EX)
-        current, maximum = (int(value) for value in counter_file.read().split(","))
-        counter_file.seek(0)
-        counter_file.truncate()
-        current += delta
-        counter_file.write(f"{current},{max(maximum, current)}")
-        counter_file.flush()
-        fcntl.flock(counter_file.fileno(), fcntl.LOCK_UN)
+@ray.remote(num_cpus=0)
+class RewardGate:
+    """Observe every arrival without imposing a concurrency limit."""
+
+    def __init__(self, target: int, timeout: float) -> None:
+        self.target = target
+        self.timeout = timeout
+        self.ready = asyncio.Event()
+        self.released = asyncio.Event()
+        self.current = self.maximum = self.calls = 0
+
+    async def hold(self) -> None:
+        self.calls += 1
+        self.current += 1
+        self.maximum = max(self.maximum, self.current)
+        if self.current == self.target:
+            self.ready.set()
+        try:
+            await asyncio.wait_for(self.released.wait(), timeout=self.timeout)
+        finally:
+            self.current -= 1
+
+    async def wait_ready(self) -> None:
+        await asyncio.wait_for(self.ready.wait(), timeout=self.timeout)
+
+    def release(self) -> None:
+        self.released.set()
+
+    def counts(self) -> tuple[int, int, int]:
+        return self.current, self.maximum, self.calls
 
 
 def sync_concurrency_reward(args: Any, sample: Any, **kwargs: Any) -> float:
     del sample, kwargs
-    _update_concurrency_counter(args.counter_path, 1)
-    try:
-        time.sleep(args.reward_delay)
-    finally:
-        _update_concurrency_counter(args.counter_path, -1)
+    ray.get(args.reward_gate.hold.remote(), timeout=args.judge_timeout)
     return 1.0
 
 
@@ -135,13 +153,8 @@ def sync_batch_conditional_reward(args: Any, samples: list[Any], **kwargs: Any) 
 
 
 def sync_batch_concurrency_reward(args: Any, samples: list[Any], **kwargs: Any) -> list[float]:
-    del kwargs
-    _update_concurrency_counter(args.counter_path, 1)
-    try:
-        time.sleep(args.reward_delay)
-    finally:
-        _update_concurrency_counter(args.counter_path, -1)
-    return [1.0] * len(samples)
+    score = sync_concurrency_reward(args, samples, **kwargs)
+    return [score] * len(samples)
 
 
 def sync_reload_count_reward(args: Any, sample: Any, **kwargs: Any) -> dict[str, int]:
