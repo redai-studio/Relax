@@ -1,11 +1,9 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 """Exercise the production CPU prefetch functions without a Ray/GPU runtime."""
 
-import ast
 import time
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import nullcontext
-from pathlib import Path
 from threading import Event, current_thread
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -13,27 +11,14 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from relax.backends.megatron import actor as actor_module
+from relax.backends.megatron.actor import MegatronTrainRayActor, _agree_sft_train_prefetch_result
+from relax.utils.data.stream_dataloader import _prefetch_data_from_transfer_queue
 from relax.utils.training.intervals import should_save_checkpoint
 
 
-def _load_functions(path, names, namespace):
-    tree = ast.parse(Path(path).read_text())
-    nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
-    actor = next(
-        (node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "MegatronTrainRayActor"), None
-    )
-    if actor is not None:
-        methods = [node for node in actor.body if isinstance(node, ast.FunctionDef) and node.name in names]
-        nodes.append(ast.ClassDef(name="Actor", bases=[], keywords=[], body=methods, decorator_list=[]))
-    module = ast.Module(
-        body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), *nodes],
-        type_ignores=[],
-    )
-    exec(compile(ast.fix_missing_locations(module), path, "exec"), namespace)
-
-
 @pytest.fixture
-def runtime():
+def runtime(monkeypatch):
     main_thread = current_thread()
     groups = []
 
@@ -71,23 +56,24 @@ def runtime():
         ),
         dist=SimpleNamespace(all_reduce=all_reduce, ReduceOp=torch.distributed.ReduceOp),
     )
-    _load_functions(
-        "relax/utils/data/stream_dataloader.py",
-        {"fetch_data_from_transfer_queue", "_prefetch_data_from_transfer_queue"},
-        namespace,
-    )
-    _load_functions(
-        "relax/backends/megatron/actor.py",
-        {
-            "_should_pause_sft_lookahead",
-            "_agree_sft_train_prefetch_result",
-            "_start_sft_train_prefetch",
-            "_take_sft_train_prefetch",
-            "_shutdown_sft_train_prefetch",
-        },
-        namespace,
-    )
-    actor = namespace["Actor"]()
+    namespace["_prefetch_data_from_transfer_queue"] = _prefetch_data_from_transfer_queue
+    namespace["_agree_sft_train_prefetch_result"] = _agree_sft_train_prefetch_result
+    for name in (
+        "logger",
+        "timer",
+        "Envs",
+        "is_megatron_main_rank",
+        "sft_partition_id",
+        "evaluation_step_for_rollout",
+        "should_run_sft_eval",
+        "should_run_sft_predict",
+        "should_save_checkpoint",
+        "device_utils",
+        "mpu",
+        "dist",
+    ):
+        monkeypatch.setattr(actor_module, name, namespace[name])
+    actor = MegatronTrainRayActor.__new__(MegatronTrainRayActor)
     actor.args = SimpleNamespace(num_rollout=100, save=None, rotate_ckpt=False, save_interval=None)
     actor._sft_train_prefetch = None
     actor._sft_train_prefetch_rollout_id = None
