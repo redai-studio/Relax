@@ -2,8 +2,9 @@
 
 """Process-local compatibility for the pinned TQ CPU thread context."""
 
+from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Any, Iterator
+from typing import Any
 
 
 def install_tq_topology_cache() -> None:
