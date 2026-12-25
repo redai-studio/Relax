@@ -2,12 +2,8 @@
 
 """Reuse JSONL offsets while preserving independent SFT sampling state."""
 
-import ast
-import copy
 import json
-import threading
 from argparse import Namespace
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -15,6 +11,8 @@ import pytest
 import ray
 import yaml
 
+from relax.core import controller as controller_module
+from relax.core.controller import Controller
 from relax.engine.sft.bootstrap import resolve_sft_num_rollout
 from relax.engine.sft.dataset.streaming import SFTStreamingDataset, _build_reader
 from relax.utils.data.streaming_dataset import StreamingReader
@@ -147,27 +145,16 @@ def test_parquet_sizing_does_not_publish_rows(tmp_path, published):
 
 
 @pytest.mark.parametrize("role", ["sft", "actor"])
-def test_controller_limits_offsets_references_to_sft_config(role):
-    path = Path(__file__).resolve().parents[4] / "relax/core/controller.py"
-    tree = ast.parse(path.read_text())
-    controller = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Controller")
-    method = next(
-        node for node in controller.body if isinstance(node, ast.FunctionDef) and node.name == "_create_service_task"
-    )
+def test_controller_limits_offsets_references_to_sft_config(monkeypatch, role):
     seen = []
 
     def service(cls, **kwargs):
         seen.append(kwargs["config"])
         return SimpleNamespace(generation_task=None)
 
-    ns = {
-        "threading": threading,
-        "copy": copy,
-        "Service": service,
-        "ACTOR_ROLLOUT_PG_ROLES": ["actor"],
-        "logger": Mock(),
-    }
-    exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), ns)
+    monkeypatch.setattr(controller_module, "Service", service)
+    monkeypatch.setattr(controller_module, "ACTOR_ROLLOUT_PG_ROLES", ["actor"])
+    monkeypatch.setattr(controller_module, "logger", Mock())
     config = Namespace(prompt_data="train.jsonl", generation_task=None)
     cache = {"train.jsonl": object()}
     owner = SimpleNamespace(
@@ -177,7 +164,7 @@ def test_controller_limits_offsets_references_to_sft_config(role):
         runtime_env=None,
         generation_task=None,
     )
-    result = ns["_create_service_task"](owner, role, object, 0, None, None, defer_deploy=True)
+    result = Controller._create_service_task(owner, role, object, 0, None, None, defer_deploy=True)
     assert result[2] is None
     assert not hasattr(config, "_sft_line_offsets_cache")
     if role == "sft":
