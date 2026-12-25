@@ -102,7 +102,7 @@ def log_perf_data_raw(
                 estimate_kwargs.update(dict(resolved_mtp_state))
             estimate_kwargs.update(head_projection_tokens or {})
             estimated_tflops, peak_tflops = flops_counter.estimate(**estimate_kwargs)
-        except Exception as e:  # noqa: BLE001 - perf metrics are advisory
+        except Exception as e:  # perf metrics are advisory
             logger.warning(
                 f"perf {rollout_id}: FLOPS/MFU estimation failed ({type(e).__name__}: {e}); skipping tflops/mfu"
             )
