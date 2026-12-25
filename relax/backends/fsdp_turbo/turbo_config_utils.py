@@ -257,14 +257,16 @@ def get_turbo_sglang_model_override(source: str, model_path: str, existing: str 
     return json.dumps(overrides)
 
 
-def validate_turbo_config(config: FSDPTurboConfig, allow_cp: bool = False, native_cp: bool = False) -> None:
+def validate_turbo_config(config: FSDPTurboConfig, single_replica_only: bool = False, native_cp: bool = False) -> None:
     """Reject unsupported FSDPTurbo plans.
 
-    Qwen4 chunk loss requires TP=1. SFT and packed GRPO also support MTP and
-    Ulysses CP with internal sequence sharding.
+    Ulysses CP is supported for both SFT and RL: the model forward must shard
+    internally, either natively (``native_cp``) or via ``module_patches``, and
+    Relax keeps loss aggregation and per-sample response gathering CP-aware
+    (``backends/fsdp_turbo/model_utils.py``). RL additionally requires
+    single-replica plans (DP=TP=1). KCP and KV-allgather CP remain unsupported.
     """
     distributed = config.distributed
-    packing = getattr(getattr(config, "relax_performance", None), "use_packing", False)
     if int(getattr(distributed, "kda_p2p_parallel_size", 1) or 1) > 1:
         raise ValueError("fsdp_turbo does not support KDA P2P; keep distributed.kda_p2p_parallel_size=1.")
     if getattr(config.memory, "chunk_loss", False):
@@ -279,9 +281,7 @@ def validate_turbo_config(config: FSDPTurboConfig, allow_cp: bool = False, nativ
             )
         ):
             raise ValueError("Relax chunk loss requires TP=1 and supports only Ulysses CP.")
-        if not allow_cp and not packing and int(getattr(config.model, "mtp_num_layers", 0) or 0):
-            raise ValueError("GRPO chunk loss does not support MTP without packing.")
-    if not allow_cp:
+    if single_replica_only:
         for field in ("data_parallel_size", "tensor_parallel_size"):
             if int(getattr(distributed, field, 1) or 1) != 1:
                 raise ValueError(f"fsdp_turbo RL currently requires distributed.{field}=1.")
@@ -293,11 +293,6 @@ def validate_turbo_config(config: FSDPTurboConfig, allow_cp: bool = False, nativ
         raise ValueError("fsdp_turbo backend does not yet support KV-allgather CP; keep it at 1.")
     ulysses_size = int(getattr(distributed, "ulysses_parallel_size", 1) or 1)
     if ulysses_size > 1:
-        if not (allow_cp or packing):
-            raise ValueError(
-                "Ulysses context parallel requires SFT or packed GRPO. "
-                "Set distributed.ulysses_parallel_size=1 for unpacked RL runs."
-            )
         if not config.module_patches and not native_cp:
             raise ValueError(
                 "Ulysses context parallel requires module_patches that shard the fused sequence "

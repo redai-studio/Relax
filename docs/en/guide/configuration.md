@@ -72,7 +72,7 @@ Grouped QSA requires `token_budget` to be a positive multiple of 4 no greater th
 
 Without document packing, grouped QSA accepts one unpadded causal sequence even when prefix validation is disabled. CP1 requires a full causal mask of shape [1, 1, S, S]. Ulysses requires all tokens before cp_sequence_length to be valid and discards only the extra CP alignment tail.
 
-Qwen4 Exp SFT supports MTP with chunked loss. GRPO supports chunked loss at CP=1 and additionally supports Ulysses CP and MTP with `relax_performance.use_packing: true`. Set TP=1, `memory.chunk_loss: true`, `memory.chunk_batch: false` and a positive `memory.chunk_loss_size`.
+Qwen4 Exp SFT supports MTP with chunked loss. GRPO supports chunked loss at CP=1 and additionally supports Ulysses CP and MTP with or without `relax_performance.use_packing: true`; unpacked GRPO under Ulysses CP shards one sample per microbatch. Set TP=1, `memory.chunk_loss: true`, `memory.chunk_batch: false` and a positive `memory.chunk_loss_size`.
 
 Local SFT packing requires MBS=1, a positive token budget and per-token loss. Length rounds support multiple packs per microbatch. Each document keeps its own attention and supervision boundaries.
 

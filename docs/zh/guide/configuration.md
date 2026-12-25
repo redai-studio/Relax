@@ -72,7 +72,7 @@ SFT 使用可训练视觉塔时，各 rank 每个 microbatch 必须进入相同�
 
 未装包时，分组 QSA 仅支持单条无填充的因果序列，即使关闭前缀校验也会检查掩码。CP1 要求形状为 [1, 1, S, S] 的完整因果掩码。Ulysses 要求 cp_sequence_length 范围内的所有 token 有效，只裁掉 CP 对齐产生的尾部填充。
 
-Qwen4 Exp SFT 支持同时启用 MTP 和分块损失。GRPO 在 CP=1 时支持分块损失，开启 `relax_performance.use_packing: true` 后还支持 Ulysses CP 和 MTP。设置 TP=1、`memory.chunk_loss: true`、`memory.chunk_batch: false`，并将 `memory.chunk_loss_size` 设为正整数。
+Qwen4 Exp SFT 支持同时启用 MTP 和分块损失。GRPO 在 CP=1 时支持分块损失，无论是否开启 `relax_performance.use_packing: true` 都支持 Ulysses CP 和 MTP；未装包的 GRPO 在 Ulysses CP 下按分片单样本微批执行。设置 TP=1、`memory.chunk_loss: true`、`memory.chunk_batch: false`，并将 `memory.chunk_loss_size` 设为正整数。
 
 本地 SFT 装包要求 MBS=1、正数 token 预算和逐 token loss。长度分轮允许每个微批包含多个包。每篇文档保留独立的注意力和监督边界。
 

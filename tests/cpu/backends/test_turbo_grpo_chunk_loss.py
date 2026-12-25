@@ -8,16 +8,17 @@ from relax.backends.fsdp_turbo.model_utils import _forward_token_log_probs
 from relax.backends.fsdp_turbo.turbo_config_utils import validate_turbo_config
 
 
-def test_grpo_chunk_loss_rejects_mtp():
+def test_grpo_chunk_loss_accepts_mtp_with_ulysses_without_packing():
     config = SimpleNamespace(
-        distributed=SimpleNamespace(),
+        distributed=SimpleNamespace(ulysses_parallel_size=4),
+        module_patches=None,
         memory=SimpleNamespace(chunk_loss=True),
-        model=SimpleNamespace(mtp_num_layers=0),
+        model=SimpleNamespace(mtp_num_layers=1),
     )
-    validate_turbo_config(config, allow_cp=False, native_cp=True)
-    config.model.mtp_num_layers = 1
-    with pytest.raises(ValueError, match="MTP"):
-        validate_turbo_config(config, allow_cp=False, native_cp=True)
+    validate_turbo_config(config, single_replica_only=True, native_cp=True)
+    config.distributed.data_parallel_size = 2
+    with pytest.raises(ValueError, match="data_parallel_size=1"):
+        validate_turbo_config(config, single_replica_only=True, native_cp=True)
 
 
 @pytest.mark.parametrize("temperature", [1.0, 0.61])

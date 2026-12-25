@@ -107,7 +107,7 @@ def test_resolved_mtp_estimation_state_reads_built_detach_config():
     # fsdp_turbo forwards turbo_config.model.mtp_detach_* onto the built text
     # config; the estimator recipe must report the detach the model applies.
     model = _MtpModel({"mtp_num_layers": 1, "mtp_detach_embedding": True, "mtp_detach_lm_head": True})
-    assert _resolved_mtp_estimation_state(model, sft_mode=True, mtp_loss_scaling=0.2) == {
+    assert _resolved_mtp_estimation_state(model, mtp_loss_scaling=0.2) == {
         "enable_mtp_training": True,
         "mtp_num_layers": 1,
         "mtp_detach_paths": ("embedding", "lm-head"),
@@ -116,21 +116,21 @@ def test_resolved_mtp_estimation_state_reads_built_detach_config():
 
 def test_resolved_mtp_estimation_state_defaults_without_detach_flags():
     model = _MtpModel({"mtp_num_layers": 1})
-    assert _resolved_mtp_estimation_state(model, sft_mode=True, mtp_loss_scaling=0.2) == {
+    assert _resolved_mtp_estimation_state(model, mtp_loss_scaling=0.2) == {
         "enable_mtp_training": True,
         "mtp_num_layers": 1,
         "mtp_detach_paths": (),
     }
 
 
-def test_resolved_mtp_estimation_state_counts_only_packed_rl_with_labels():
+def test_resolved_mtp_estimation_state_requires_loss_scaling():
     model = _MtpModel({"mtp_num_layers": 1, "mtp_detach_lm_head": True})
-    assert _resolved_mtp_estimation_state(model, sft_mode=False, mtp_loss_scaling=0.2, packed_rl=True) == {
+    assert _resolved_mtp_estimation_state(model, mtp_loss_scaling=0.2) == {
         "enable_mtp_training": True,
         "mtp_num_layers": 1,
         "mtp_detach_paths": ("lm-head",),
     }
-    assert _resolved_mtp_estimation_state(model, sft_mode=False, mtp_loss_scaling=0.2) == {
+    assert _resolved_mtp_estimation_state(model, mtp_loss_scaling=None) == {
         "enable_mtp_training": False,
         "mtp_num_layers": 0,
         "mtp_detach_paths": ("lm-head",),
