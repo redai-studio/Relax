@@ -259,7 +259,7 @@ class SessionOutput:
     records: tuple[dict[str, Any], ...] = ()
 
     @classmethod
-    def from_payload(cls, payload: dict[str, Any]) -> "SessionOutput":
+    def from_payload(cls, payload: dict[str, Any]) -> SessionOutput:
         if not isinstance(payload, dict):
             raise TypeError(f"SessionOutput payload must be a JSON object, got {type(payload)}")
         if "messages" in payload:
@@ -280,7 +280,7 @@ class SessionOutput:
         return cls(metadata=metadata, reward=reward)
 
     @classmethod
-    def from_records(cls, records: list[dict[str, Any]]) -> "SessionOutput":
+    def from_records(cls, records: list[dict[str, Any]]) -> SessionOutput:
         normalized_records = tuple(_normalize_session_output_record(record) for record in records)
         names: set[str] = set()
         for record in normalized_records:
@@ -957,7 +957,7 @@ class _SessionSupervisor:
         self.exit_task = asyncio.create_task(self._read_exit(), name=f"agent-root:{process.pid}")
 
     @classmethod
-    async def start(cls, request: Mapping[str, Any]) -> "_SessionSupervisor":
+    async def start(cls, request: Mapping[str, Any]) -> _SessionSupervisor:
         spawn = asyncio.create_task(
             asyncio.create_subprocess_exec(
                 sys.executable,
