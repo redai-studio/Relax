@@ -1084,6 +1084,18 @@ class SGLangEngine(RayActor):
 
             warm_hf_checkpoint_page_cache(server_args_dict.get("model_path"))
 
+        if device_utils.is_npu_available and "ASCEND_USE_FIA" not in os.environ:
+            model_path = server_args_dict.get("model_path")
+            if model_path:
+                try:
+                    config_path = resolve_s3_model_metadata_to_shm(model_path, self.args)
+                    model_type = PretrainedConfig.get_config_dict(config_path)[0].get("model_type")
+                except Exception:
+                    model_type = None
+                if model_type == "muse_glimmer":
+                    os.environ["ASCEND_USE_FIA"] = "1"
+                    logger.info("Set ASCEND_USE_FIA=1 for muse_glimmer hybrid SWA rollout on Ascend NPU")
+
         server_args_dict = {**server_args_dict, "host": server_args_dict["host"].strip("[]")}
 
         server_args = ServerArgs(**server_args_dict)

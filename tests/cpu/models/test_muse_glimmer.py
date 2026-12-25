@@ -26,6 +26,7 @@ from relax.utils.data.muse_glimmer import (
     muse_openr1mm_reward_func,
     normalize_muse_glimmer_messages,
 )
+from tests.cpu.backends.sglang.test_router_registration import sglang_engine_module as sglang_engine_module
 
 
 def _make_muse_15_hf_config():
@@ -1130,3 +1131,114 @@ def test_opensearch_vl_benchmark_muse_atem_helpers():
     )
     assert err_stripped == [{"type": "text", "text": "Tool error: out of bounds"}]
     assert bench._strip_tool_response_tags([{"type": "text", "text": "Plain user reply"}]) is None
+
+
+@pytest.mark.parametrize(
+    ("model_type", "megatron_to_hf_mode", "use_tensor_update"),
+    [
+        pytest.param("muse_glimmer", "bridge", True, id="muse-bridge-non-colocate-uses-tensor"),
+        pytest.param("qwen3_vl", "bridge", False, id="non-muse-bridge-non-colocate-uses-distributed"),
+        pytest.param("muse_glimmer", "raw", False, id="muse-raw-non-colocate-uses-distributed"),
+    ],
+)
+def test_actor_bridge_mode_selects_weight_updater_from_model_assets(
+    monkeypatch, model_type, megatron_to_hf_mode, use_tensor_update
+):
+    """actor._init_weight_management selects tensor sync for Muse bridge mode without changing non-Muse routing."""
+    from relax.backends.megatron import actor as actor_module
+
+    backuper = SimpleNamespace(backup=Mock(), get=Mock(return_value={}))
+    monkeypatch.setattr(actor_module.TensorBackuper, "create", lambda **kwargs: backuper)
+    tensor_updater = SimpleNamespace(actor_weight_retention_requested=False)
+    distributed_updater = SimpleNamespace(actor_weight_retention_requested=False)
+    tensor_cls = Mock(return_value=tensor_updater)
+    distributed_cls = Mock(return_value=distributed_updater)
+    monkeypatch.setattr(actor_module, "UpdateWeightFromTensor", tensor_cls)
+    monkeypatch.setattr(actor_module, "UpdateWeightFromDistributed", distributed_cls)
+
+    actor = object.__new__(actor_module.MegatronTrainRayActor)
+    actor.role = "actor"
+    actor.model = []
+    actor.hf_config = SimpleNamespace(model_type=model_type)
+    actor.args = SimpleNamespace(
+        colocate=False,
+        megatron_to_hf_mode=megatron_to_hf_mode,
+        fully_async=False,
+        hybrid=False,
+        hybrid_weights_backuper_on_gpu=False,
+        enable_weights_backuper=False,
+        use_shard_p2p_weight_sync=False,
+        keep_old_actor=False,
+        model_name="test-model",
+    )
+    actor._switch_model = Mock()
+    actor._resolve_push_quantization_config = Mock(return_value=None)
+
+    actor._init_weight_management(
+        with_ref=False, with_opd_teacher=False, resumed_from_megatron=False, loaded_rollout_id=0
+    )
+
+    if use_tensor_update:
+        assert actor.weight_updater is tensor_updater
+        tensor_cls.assert_called_once()
+        distributed_cls.assert_not_called()
+    else:
+        assert actor.weight_updater is distributed_updater
+        distributed_cls.assert_called_once()
+        tensor_cls.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("model_type", "is_npu", "initial_fia", "expected_fia"),
+    [
+        pytest.param("muse_glimmer", True, None, "1", id="muse-on-npu-sets-fia"),
+        pytest.param("qwen3_vl", True, None, None, id="non-muse-on-npu-leaves-unset"),
+        pytest.param("muse_glimmer", True, "0", "0", id="preexisting-fia-not-overwritten"),
+        pytest.param("muse_glimmer", False, None, None, id="non-npu-leaves-unset"),
+    ],
+)
+def test_sglang_engine_sets_ascend_use_fia_for_muse_glimmer_on_npu(
+    monkeypatch, sglang_engine_module, tmp_path, model_type, is_npu, initial_fia, expected_fia
+):
+    """SGLangEngine._init_normal sets ASCEND_USE_FIA=1 only for muse_glimmer on NPU when unset."""
+    import json
+    import os
+
+    engine_mod = sglang_engine_module
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": model_type}))
+    if initial_fia is None:
+        monkeypatch.delenv("ASCEND_USE_FIA", raising=False)
+    else:
+        monkeypatch.setenv("ASCEND_USE_FIA", initial_fia)
+    monkeypatch.setattr(engine_mod.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
+    monkeypatch.setattr(engine_mod.device_utils, "is_npu_available", is_npu)
+    launch = Mock(return_value=SimpleNamespace(is_alive=lambda: False))
+    monkeypatch.setattr(engine_mod, "launch_server_process", launch)
+    monkeypatch.setattr(
+        engine_mod, "ServerArgs", lambda **kw: SimpleNamespace(dp_size=1, disaggregation_bootstrap_port=None)
+    )
+
+    engine = engine_mod.SGLangEngine.__new__(engine_mod.SGLangEngine)
+    engine.server_host = "127.0.0.1"
+    engine.server_port = 30000
+    engine._is_scaled_out = False
+    engine.is_policy_engine = True
+    engine._skip_router_registration = True
+    engine.worker_type = "regular"
+    engine.args = SimpleNamespace(
+        train_backend="megatron",
+        debug_rollout_only=False,
+        optimize_routing_replay=False,
+        sglang_external_model_package=None,
+        warm_hf_checkpoint_page_cache=False,
+        record_memory_history=False,
+    )
+
+    engine._init_normal(
+        {"host": "127.0.0.1", "port": 30000, "model_path": str(tmp_path), "load_format": "auto"},
+        apply_policy_load_plan=False,
+    )
+
+    launch.assert_called_once()
+    assert engine.process is launch.return_value
+    assert os.environ.get("ASCEND_USE_FIA") == expected_fia
