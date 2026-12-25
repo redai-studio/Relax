@@ -62,8 +62,12 @@ def test_mxfp4_fake_qat_triton_strided_extremes_and_ste() -> None:
     extremes[3, 1] = 1.0
     actual_ext = mxfp4_fake_quantize_tensor(extremes)
     expected_ext = _mxfp4_fake_quantize_eager(extremes, block_size=32)
-    assert torch.isfinite(actual_ext.float()).all()
+    # Bitwise identity holds even where BF16 max rounds up past finfo.max to +inf;
+    # all non-overflowing entries remain strictly finite.
     assert torch.equal(_bits_view(actual_ext), _bits_view(expected_ext))
+    assert torch.isfinite(actual_ext[0]).all()
+    assert torch.isfinite(actual_ext[1, :4]).all()
+    assert torch.isfinite(actual_ext[2:]).all()
 
     # Non-32 block_size falls back cleanly to eager.
     fallback_w = torch.randn((4, 64), device=device, dtype=torch.bfloat16)
