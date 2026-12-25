@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from functools import partial
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -258,12 +259,13 @@ def router(tmp_path, request):
                     if attempt < 2 and "Address already in use" in output:
                         break
                     pytest.fail(output)
+                # A competing listener (e.g. Prometheus) may answer before the child reports a bind failure.
                 try:
                     with urlopen(url + "/workers", timeout=0.2) as reply:
-                        registered = json.load(reply).get("workers", [])
-                except (URLError, TimeoutError, ConnectionResetError):
+                        payload = json.load(reply)
+                    registered = payload.get("workers", []) if isinstance(payload, dict) else []
+                except (URLError, HTTPException, TimeoutError, ConnectionResetError, ValueError):
                     registered = []
-                # A competing router may answer /workers before our child reports the bind failure.
                 if len(registered) == expected_workers and all(
                     w["is_healthy"] and w["url"].startswith(worker_urls) for w in registered
                 ):
