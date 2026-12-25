@@ -1,9 +1,8 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Exercise actual train-loop hook lifecycle without importing CUDA
-Megatron."""
+"""Exercise the resident SFT hook lifecycle directly against the production
+model and actor implementations."""
 
-import sys
 from argparse import Namespace
 from contextlib import nullcontext
 from types import MethodType, SimpleNamespace
@@ -107,7 +106,6 @@ def test_resident_sft_preserves_hooks_across_single_step_calls(monkeypatch, enab
         chunk.current_parameters = False
         return {}, 0.0
 
-    monkeypatch.setitem(sys.modules, "megatron.training", SimpleNamespace(get_args=lambda: args))
     namespace = dict(
         trace_model_train=trace_model_train,
         train_range=train_range,
@@ -137,8 +135,18 @@ def test_resident_sft_preserves_hooks_across_single_step_calls(monkeypatch, enab
             get_context_parallel_rank=lambda: 0,
         ),
     )
-    for name, value in namespace.items():
-        monkeypatch.setattr(model_module, name, value, raising=False)
+    for name in (
+        "get_args",
+        "get_model_config",
+        "DDP",
+        "DataIterator",
+        "timer",
+        "train_one_step",
+        "log_step_peak_memory",
+        "torch",
+        "mpu",
+    ):
+        monkeypatch.setattr(model_module, name, namespace[name])
     optimizer = SimpleNamespace(scale_loss=lambda value: value)
     for rollout in range(3):
         model_module.train(rollout, [chunk], optimizer, None, [Iterator()], [20])
@@ -278,8 +286,8 @@ def test_resident_sft_live_initialization_reaches_train_without_snapshots(monkey
     for name in ("weights_backuper", "_active_model_tag", "weight_updater", "checkpoint_engine_client"):
         assert not hasattr(actor, name)
 
-    for name, value in namespace.items():
-        monkeypatch.setattr(actor_module, name, value, raising=False)
+    for name in ("get_data_iterator", "timer", "inverse_timer", "log_rollout_data", "train"):
+        monkeypatch.setattr(actor_module, name, namespace[name])
     actor._resident_sft_overlap_enabled = MethodType(MegatronTrainRayActor._resident_sft_overlap_enabled, actor)
     actor._is_standard_dpo = MethodType(MegatronTrainRayActor._is_standard_dpo, actor)
     rollout_id = args.num_rollout - 1 if final_rollout else 0
