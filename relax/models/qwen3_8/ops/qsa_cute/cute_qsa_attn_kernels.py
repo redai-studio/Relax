@@ -48,10 +48,8 @@ write fp32 split partials that the host sums in a fixed order (deterministic, no
 import math
 
 import cutlass
-import cutlass.cute as cute
-import cutlass.pipeline as pipeline
 import cutlass.utils.blackwell_helpers as sm100_utils
-from cutlass import Boolean, Float32, Int32, Int64, Uint32, const_expr
+from cutlass import Boolean, Float32, Int32, Int64, Uint32, const_expr, cute, pipeline
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
 

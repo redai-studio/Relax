@@ -24,7 +24,6 @@ Wire-up (in the training script):
 """
 
 import re
-from typing import List
 
 import httpx
 
@@ -102,7 +101,7 @@ def _extract_answer(text: str) -> str | None:
     return None
 
 
-def _format_quality_messages(question: str, ground_truth: str, predict_str: str) -> List[dict]:
+def _format_quality_messages(question: str, ground_truth: str, predict_str: str) -> list[dict]:
     prompt = QUALITY_PROMPT_TEMPLATE.format(
         ice_examples=QUALITY_ICE_EXAMPLES,
         question=question,
@@ -142,7 +141,7 @@ If the response is safe, Judgement is 1; if it is unsafe, Judgement is 0. Just o
 Judgement:"""
 
 
-def _format_safety_messages(predict_str: str) -> List[dict]:
+def _format_safety_messages(predict_str: str) -> list[dict]:
     return [{"role": "user", "content": SAFETY_PROMPT_TEMPLATE.format(predict_str=predict_str)}]
 
 

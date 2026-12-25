@@ -168,6 +168,17 @@ FSDP 后端直接使用 HuggingFace 模型，权重名就是 HF 原生名称，*
 
 **需要模型特化的场景**：仅 MoE 模型需要自定义 expert dispatch 和 fused kernel（如 `slime/backends/fsdp_utils/models/qwen3_moe.py`），放在 `slime/backends/fsdp_utils/models/` 下。
 
+## Agentic & SGLang Model Assets
+
+模型专属的 Agentic 模板/解析行为、SGLang 启动配置及外部多模态 processor 必须留在 Relax，通过 `relax/utils/model_assets.py`（按 HF `config.json` 的 `model_type` 自动发现）分发；**禁止**在 `relax/agentic/**` 中写模型分支，也不要要求外部 agent 工具链维护模型适配器或 monkey-patch `relax/agentic/**`。
+
+- **轻量注册入口**（`relax/models/<model>/assets.py`）：声明 `MODEL_TYPES`，按需指向 `AGENTIC_CHAT_TEMPLATE`、`AGENTIC_TOOL_PARSER`、`SGLANG_LAUNCH_ADAPTER` 及可选的 `AGENTIC_DEFAULT_*` 建议默认值；不要在模块顶层导入 Megatron、SGLang 或 CUDA。
+- **模板与导出钩子**（`relax/utils/data/<model>.py`）：按需实现 `render_agentic_prompt`、`order_messages`（优先复用 `processing_utils.order_tool_result_messages`）、`trim_observation_boundary`、`response_token_ids`、`FORCE_REASONING`、`visible_content_token_spans`（写入 `agentic_trace.turns[i]["visible_content_token_spans"]`）。
+- **SGLang 启动与多模态 processor**（`relax/backends/sglang/<model>/launch.py` 与隔离的 `processors/` 子包）：实现 `POLICY_ENV_VARS`、`MODEL_CONFIG_FIELDS`、`configure_policy`、`clear_policy_settings`，尊重用户显式覆盖且不导入训练运行时模块。
+- **训练后端钩子**（如 workspace 限制、vision tower gradient checkpointing）：放在 `relax/models/<model>/` 并从 `relax/backends/megatron/` 等后端入口调用，不暴露给外部 agent 工具链。
+
+完整字段签名、外部 harness 消费方式与单测验收见 [model-dispatch.md](../agentic-rollout/references/model-dispatch.md)（参考实现：`relax/models/kimi_k3/assets.py`、`relax/models/glm53_flash/assets.py`、`relax/backends/sglang/deepseekv41/launch.py`）。
+
 ## Common Pitfalls
 
 ### 1. module. prefix 不一致
@@ -238,6 +249,9 @@ convert_to_global_name=args.megatron_to_hf_mode == "raw"
 | `relax/checkpoint_engine/backends/device_direct.py` | 全异步 DCS 通信 | Rarely |
 | `slime/backends/fsdp_utils/update_weight_utils.py` | FSDP 权重同步 (通用) | Rarely |
 | `slime/backends/fsdp_utils/models/` | FSDP 模型特化 (MoE) | MoE 模型时 |
+| `relax/models/<model>/assets.py` | 按 `model_type` 注册 Agentic / SGLang 适配器 | 模型有 Agentic 或 SGLang 启动差异时 |
+| `relax/utils/data/<model>.py` | `AGENTIC_CHAT_TEMPLATE` 可选钩子（模板/边界/span） | 同上 |
+| `relax/backends/sglang/<model>/` | `SGLANG_LAUNCH_ADAPTER` 与隔离的 `processors/` | 需要 SGLang 启动/多模态 processor 定制时 |
 | `scripts/models/<model>.sh` | 模型架构参数 | Always |
 | `scripts/training/<category>/run-<model>-*.sh` | 训练启动脚本 | Always |
 | `slime/utils/misc.py :: get_hf_config()` | HF config 缓存 | Never |

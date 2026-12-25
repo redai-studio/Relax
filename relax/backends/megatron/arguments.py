@@ -338,8 +338,8 @@ def _hf_validate_args(args, hf_config):
             ("shared_expert_intermediate_size", "moe_shared_expert_intermediate_size", equal),
             ("tie_word_embeddings", "untie_embeddings_and_output_weights", lambda x, y: not x == y),
             ("rope_theta", "rotary_base", equal),
+            ("rms_norm_eps", "norm_epsilon", equal),
         ]
-        + [("rms_norm_eps", "norm_epsilon", equal)]
         if hasattr(args, "norm_epsilon")
         else [("rms_norm_eps", "layernorm_epsilon", equal)]
     ):
