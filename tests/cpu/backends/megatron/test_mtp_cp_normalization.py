@@ -147,6 +147,8 @@ def _exercise(cp_group, *, chunked, mode, mask, teacher_mask, drop_native_normal
     if drop_native_normalization and native_helper is not None:
         delattr(native, "get_mtp_normalization_counts")
     call_kwargs = {"cp_group": cp_group}
+    if "mtp_loss_stats" in inspect.signature(function).parameters:
+        call_kwargs["mtp_loss_stats"] = {}
     if "mtp_input_mask" in inspect.signature(function).parameters:
         call_kwargs["mtp_input_mask"] = None if teacher_mask is None else teacher_mask[:, local].contiguous()
     else:
@@ -167,6 +169,12 @@ def _exercise(cp_group, *, chunked, mode, mask, teacher_mask, drop_native_normal
     finally:
         if drop_native_normalization and native_helper is not None:
             native.get_mtp_normalization_counts = native_helper
+    if "mtp_loss_stats" in call_kwargs:
+        # In each four-token document only predictors 1, 2 and 3 have a
+        # preceding draft row. Exclude any masked conditioning tokens.
+        eligible = mask if teacher_mask is None else mask * teacher_mask
+        expected = eligible[:, local].reshape(-1, 4)[:, 1:].sum()
+        assert call_kwargs["mtp_loss_stats"]["num_tokens"] == expected
     # Backward through the genuine MTP auxiliary-loss autograd injection.
     result.sum().backward()
     gradient = head.weight.grad.clone()

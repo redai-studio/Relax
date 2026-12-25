@@ -1813,7 +1813,7 @@ def train_one_step(
         if bind_routing_replay is not None:
             bind_routing_replay(model, batch)
         note_microbatch_tokens(batch.get("total_lengths"))
-        if args.ci_test and args.enable_mtp_training:
+        if args.ci_test and args.enable_mtp_training and not mtp_only:
             main_loss_has_tokens = main_loss_has_tokens or _main_loss_has_tokens(batch)
 
         lm_head_forward = None
@@ -1872,6 +1872,11 @@ def train_one_step(
                 forward_kwargs["fp32_output"] = False
 
             _attach_mtp_forward_kwargs(args, batch, forward_kwargs)
+            if mtp_only:
+                # Bridge may copy mtp_kwargs before adding its conditioning mask.
+                # Share only this microbatch's counts with the loss callback.
+                batch["mtp_loss_stats"] = {}
+                forward_kwargs["mtp_kwargs"]["mtp_loss_stats"] = batch["mtp_loss_stats"]
 
             # Dynamic CP: point pg_collection.cp at this mb's dynamic CP sub-group for
             # the VL bridge forward. Set every mb (incl. size 1) to avoid a stale group
@@ -2037,13 +2042,13 @@ def train_one_step(
     if args.ci_test and args.enable_mtp_training:
         from relax.backends.megatron.ci_utils import check_mtp_only_grad
 
-        # A next-token mask can be nonempty even when no draft target survives.
-        # Still reject non-MTP gradients before skipping the optimizer.
+        # The backbone stays frozen on every MTP-only step. Only an empty
+        # step may have no MTP gradient.
         empty_mtp_only = args.mtp_only_training and zero_token_step
         check_mtp_only_grad(
             model,
             step_id,
-            require_non_mtp_zero=empty_mtp_only or not main_loss_has_tokens,
+            require_non_mtp_zero=args.mtp_only_training or not main_loss_has_tokens,
             require_mtp_nonzero=not empty_mtp_only,
         )
 

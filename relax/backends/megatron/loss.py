@@ -2000,7 +2000,11 @@ def mtp_only_loss_function(
 
 
 def _has_mtp_targets(batch: RolloutBatch) -> torch.Tensor:
-    """Check first-depth target availability on the unsliced per-document masks."""
+    """Fallback for backends that only expose the unsliced per-document loss masks.
+
+    A model's internal mtp_input_mask can further exclude targets, e.g. those
+    immediately following media placeholders in custom VL data.
+    """
     # Full SFT masks already index next-token predictors. Response-only masks
     # start at prompt_length - 1. Predictor zero has no preceding MTP row,
     # and deeper predictions can only drop more targets at the document start.
@@ -2213,5 +2217,9 @@ def loss_function(
     # count. Only the optimizer skip signal should depend on draft targets.
     step_tokens = effective_num_tokens
     if args.mtp_only_training and not is_dummy:
-        step_tokens = effective_num_tokens * _has_mtp_targets(batch)
+        # The draft and its next-token label can live on different CP ranks.
+        # Reduce the model's local count directly, including any input masking.
+        step_tokens = batch.get("mtp_loss_stats", {}).get("num_tokens")
+        if step_tokens is None:
+            step_tokens = effective_num_tokens * _has_mtp_targets(batch)
     return loss, normalizer, {"keys": list(log.keys()), "values": log_values, "num_tokens": step_tokens}

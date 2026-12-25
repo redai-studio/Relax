@@ -322,7 +322,7 @@ def test_mtp_only_step_skips_empty_draft_targets_without_changing_normalization(
         broadcast_impl=None,
     )
 
-    def microbatch(targets, prompt=0, dummy=False):
+    def microbatch(targets, prompt=0, dummy=False, *, cp_size=1, cp_rank=0, local_tokens=None, draft_tokens=None):
         # Each row is a separate document. Positions are zero-based.
         masks = [
             align_sample_mask(torch.arange(prompt, 4).eq(target).int(), 4, 4 - prompt, False) for target in targets
@@ -331,14 +331,17 @@ def test_mtp_only_step_skips_empty_draft_targets_without_changing_normalization(
             "total_lengths": [4] * len(masks),
             "response_lengths": [4 - prompt] * len(masks),
             "loss_masks": masks,
-            "dynamic_cp_size": 1,
-            "dynamic_cp_rank": 0,
+            "dynamic_cp_size": cp_size,
+            "dynamic_cp_rank": cp_rank,
             "__is_dummy__": dummy,
         }
+        if draft_tokens is not None:
+            batch["mtp_loss_stats"] = {"num_tokens": torch.tensor(draft_tokens)}
         _, normalizer, metrics = loss_function(args, batch, 1, torch.ones(1, requires_grad=True))
-        main_tokens = 0 if dummy else len(masks)
-        assert normalizer == (main_tokens if per_token else 1)
-        assert metrics["values"][0] == (main_tokens if per_token else 0)
+        if local_tokens is None:
+            local_tokens = 0 if dummy else len(masks)
+        assert normalizer == (local_tokens if per_token else 1)
+        assert metrics["values"][0] == (local_tokens if per_token else 0)
         return metrics
 
     def skipped(*microbatches):
@@ -352,8 +355,22 @@ def test_mtp_only_step_skips_empty_draft_targets_without_changing_normalization(
     assert not skipped(microbatch([2]), microbatch([1]))
     assert not skipped(microbatch([2], prompt=2))
 
+    # For length four, CP rank 0 owns predictors [0, 3] and rank 1 owns [1, 2].
+    # Only the document start loses a target, not the start of rank 1's shard.
+    for target, counts in ((1, (1, 0)), (2, (0, 1))):
+        shards = [
+            microbatch([target], cp_size=2, cp_rank=rank, local_tokens=count) for rank, count in enumerate(counts)
+        ]
+        assert skipped(*shards) is (target == 1)
 
-def test_train_one_step_mtp_only_ci_checks_gradients_on_empty_step(model_module, monkeypatch):
+    # A draft on rank 0 can predict a label whose main predictor is on rank 1.
+    assert not skipped(
+        microbatch([2], cp_size=2, cp_rank=0, local_tokens=0, draft_tokens=1),
+        microbatch([2], cp_size=2, cp_rank=1, local_tokens=1, draft_tokens=0),
+    )
+
+
+def test_train_one_step_mtp_only_ci_checks_gradients_on_empty_and_valid_steps(model_module, monkeypatch):
     args = _make_args()
     args.loss_type = "sft"
     args.ci_test = args.enable_mtp_training = args.mtp_only_training = True
@@ -376,6 +393,8 @@ def test_train_one_step_mtp_only_ci_checks_gradients_on_empty_step(model_module,
     }
 
     class Chunk(torch.nn.Module):
+        masked = False
+
         def __init__(self):
             super().__init__()
             self.decoder = torch.nn.Linear(1, 1, bias=False)
@@ -385,6 +404,10 @@ def test_train_one_step_mtp_only_ci_checks_gradients_on_empty_step(model_module,
             self.zero_grad()
 
         def forward(self, **kwargs):
+            if self.masked:
+                # The VL bridge copies the options and filters the sole draft target.
+                options = dict(kwargs["mtp_kwargs"])
+                options["mtp_loss_stats"]["num_tokens"] = torch.tensor(0)
             return self.decoder.mtp.weight
 
     chunk = Chunk()
@@ -424,6 +447,17 @@ def test_train_one_step_mtp_only_ci_checks_gradients_on_empty_step(model_module,
     chunk.decoder.weight.main_grad.zero_()
     mask.copy_(torch.tensor([0, 1, 0]))
     with pytest.raises(AssertionError, match="Expected MTP parameters to have non-zero gradients"):
+        run_step()
+
+    # Model-side filtering overrides the same nonempty document mask for this step only.
+    chunk.masked = True
+    run_step()
+    chunk.masked = False
+
+    # A valid draft gradient must not hide a gradient on the frozen backbone.
+    chunk.decoder.mtp.weight.main_grad = torch.ones_like(chunk.decoder.mtp.weight)
+    chunk.decoder.weight.main_grad.fill_(1)
+    with pytest.raises(AssertionError, match="Expected all non-MTP parameters to have zero gradients"):
         run_step()
 
 
