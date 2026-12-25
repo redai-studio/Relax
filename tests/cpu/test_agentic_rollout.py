@@ -9,10 +9,9 @@ from argparse import Namespace
 from collections import deque
 from contextlib import asynccontextmanager
 from functools import partial
-from pathlib import Path
 from threading import Event
 from types import ModuleType, SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -62,6 +61,10 @@ from relax.engine.lora_versions.manager import SessionKey
 from relax.utils.types import Sample
 from tests.cpu.engine.lora_versions.test_manager import publish
 from tests.cpu.engine.lora_versions.test_runtime import host_with_version, remote
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 # ``relax.agentic.rollout`` only needs this logging helper at import time. Keep
