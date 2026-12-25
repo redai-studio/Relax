@@ -23,9 +23,9 @@ from safetensors.torch import save_file
 def api():
     import megatron.bridge.models.conversion.model_bridge as bridge
     import megatron.bridge.models.conversion.param_mapping as mapping
-    import megatron.bridge.models.hf_pretrained.state as state
     import megatron.bridge.models.qwen.qwen4_exp_bridge as qwen
     import megatron.bridge.models.qwen.qwen4_exp_vl_bridge as qwen_vl
+    from megatron.bridge.models.hf_pretrained import state
     from megatron.core import parallel_state
 
     return SimpleNamespace(

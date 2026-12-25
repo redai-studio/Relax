@@ -177,9 +177,11 @@ def test_tokenizer_manager_opt_in_continue_waits_for_ack_and_guards_stale_pause(
 
     from sglang.srt.runtime_context import get_parallel
 
-    with get_parallel().override(pp_size=1, dp_size=1, attn_dp_size=2):
-        with pytest.raises(ValueError, match="pp_size == 1"):
-            asyncio.run(tm.continue_generation(sync_req))
+    with (
+        get_parallel().override(pp_size=1, dp_size=1, attn_dp_size=2),
+        pytest.raises(ValueError, match="pp_size == 1"),
+    ):
+        asyncio.run(tm.continue_generation(sync_req))
 
     # Concurrent pause arriving while continue_generation awaits ACK must keep tokenizer paused,
     # and a second queued wait_for_completion continue must be dropped rather than dispatched to Scheduler.

@@ -149,14 +149,18 @@ def test_delta_sync_config_yaml_overrides_and_effective_tp(tmp_path, monkeypatch
     bad_pp = SimpleNamespace(worker_type="regular", overrides={"pp_size": 2}, num_gpus_per_engine=4)
     dp_grp = SimpleNamespace(worker_type="regular", overrides={"dp_size": 2}, num_gpus_per_engine=4)
     for groups in ([bad_pp], [dp_grp, bad_pp], [bad_pp, dp_grp]):
-        with patch.object(rollout_mod, "_resolve_sglang_config", return_value=_resolved_cfg(groups)):
-            with pytest.raises(ValueError, match="pipeline parallelism"):
-                delta_sync_config(_base_args(sglang_config="dummy.yaml"), None)
+        with (
+            patch.object(rollout_mod, "_resolve_sglang_config", return_value=_resolved_cfg(groups)),
+            pytest.raises(ValueError, match="pipeline parallelism"),
+        ):
+            delta_sync_config(_base_args(sglang_config="dummy.yaml"), None)
 
     tp_mismatch = SimpleNamespace(worker_type="regular", overrides={"tp_size": 1}, num_gpus_per_engine=2)
-    with patch.object(rollout_mod, "_resolve_sglang_config", return_value=_resolved_cfg([tp_mismatch])):
-        with pytest.raises(ValueError, match="tp_size"):
-            delta_sync_config(_base_args(sglang_config="dummy.yaml"), None)
+    with (
+        patch.object(rollout_mod, "_resolve_sglang_config", return_value=_resolved_cfg([tp_mismatch])),
+        pytest.raises(ValueError, match="tp_size"),
+    ):
+        delta_sync_config(_base_args(sglang_config="dummy.yaml"), None)
 
     # CLI PP2 overridden to YAML pp_size=1 without explicit tp_size computes effective tp=gpus//1=2 (admitted).
     args = _base_args(
