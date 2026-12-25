@@ -30,7 +30,7 @@ def _check_layout_round_trip(cp_group):
 
     # Packed THD: short, unequal samples exercise the original route checks.
     lengths = [2 * world_size * f for f in (5, 1, 3)]
-    cu = torch.tensor([0] + torch.tensor(lengths).cumsum(0).tolist(), device=device, dtype=torch.int32)
+    cu = torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()], device=device, dtype=torch.int32)
     total = int(cu[-1])
     # Row t is (t, t+1e6, t+2e6): a permuted token is impossible to miss.
     full = (

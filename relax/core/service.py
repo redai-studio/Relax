@@ -6,7 +6,7 @@ import threading
 import time
 from argparse import Namespace
 from collections.abc import Callable
-from typing import Any, Optional
+from typing import Any
 
 import ray
 import requests
@@ -43,8 +43,8 @@ class Service:
         healthy: Any,
         config: Namespace,
         num_gpus: int = 0,
-        data_source: Optional[Any] = None,
-        actor_rollout_pgs: Optional[Any] = None,
+        data_source: Any | None = None,
+        actor_rollout_pgs: Any | None = None,
         runtime_env=None,
         *,
         defer_deploy: bool = False,
@@ -74,8 +74,8 @@ class Service:
         self.runtime_env = runtime_env
         self._is_shared_pgs = actor_rollout_pgs is not None
         self._deployed = False
-        self._task_ref: Optional[Any] = None
-        self._heartbeat_thread: Optional[threading.Thread] = None
+        self._task_ref: Any | None = None
+        self._heartbeat_thread: threading.Thread | None = None
         self._stop_heartbeat = threading.Event()
         if actor_rollout_pgs is not None:
             pgs = actor_rollout_pgs
@@ -123,7 +123,7 @@ class Service:
         else:
             self.pgs = None
 
-    def _deploy(self, pgs: Optional[Any] = None) -> None:
+    def _deploy(self, pgs: Any | None = None) -> None:
         """Bind and deploy the Ray Serve deployment with the given placement
         group.
 
@@ -187,7 +187,7 @@ class Service:
             logger.info(f"[{self.role}] Heartbeat thread stopped")
 
     def _http_call(
-        self, role: str, path: str, method: str = "GET", params: Optional[dict] = None, timeout: float = 30
+        self, role: str, path: str, method: str = "GET", params: dict | None = None, timeout: float = 30
     ) -> Any:
         """Make an HTTP request to a Ray Serve deployment endpoint.
 
@@ -241,7 +241,7 @@ class Service:
     async def set_genrm_manager(self, genrm_manager: Any) -> None:
         await self.handle.set_genrm_manager.remote(genrm_manager)
 
-    async def get_genrm_manager(self, route_key: Optional[str] = None) -> Any:
+    async def get_genrm_manager(self, route_key: str | None = None) -> Any:
         """Get the GenRM manager selected by ``route_key``."""
         return await self.handle.get_genrm_manager.remote(route_key)
 
@@ -369,7 +369,7 @@ class Service:
             observe_recovery(fault_observer, observed=RecoveryEvidence.TASK_SUBMITTED)
         logger.info(f"[{self.role}] Service task re-launched after restart, task_ref={task_ref}")
 
-    def _ensure_placement_group(self) -> Optional[Any]:
+    def _ensure_placement_group(self) -> Any | None:
         """Validate existing placement group or rebuild it if broken.
 
         For shared PGs (colocate scenario), always reuse without rebuilding.

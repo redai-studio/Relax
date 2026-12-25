@@ -13,7 +13,7 @@ import abc
 from dataclasses import dataclass, field
 from datetime import timedelta
 from enum import Enum
-from typing import Any, Optional
+from typing import Any
 
 from .exceptions import SandboxCapabilityError
 
@@ -33,7 +33,7 @@ class SandboxCapability(str, Enum):
 @dataclass(frozen=True)
 class FileEntry:
     path: str
-    size: Optional[int] = None
+    size: int | None = None
     is_dir: bool = False
 
 
@@ -55,7 +55,7 @@ class ExecutionResult:
     status: str
     stdout: str = ""
     stderr: str = ""
-    error: Optional[ExecutionError] = None
+    error: ExecutionError | None = None
     raw: Any = None
 
 
@@ -91,7 +91,7 @@ class BaseSandboxSession(abc.ABC):
         cmd: list,
         *,
         timeout: float,
-        cwd: Optional[str] = None,
+        cwd: str | None = None,
     ) -> ExecutionResult:
         raise SandboxCapabilityError("shell_exec")
 
@@ -126,7 +126,7 @@ class BaseSandbox(abc.ABC):
     async def create_session(
         self,
         *,
-        metadata: Optional[dict] = None,
+        metadata: dict | None = None,
         request_timeout: timedelta,
     ) -> BaseSandboxSession:
         """Provision a fresh session.

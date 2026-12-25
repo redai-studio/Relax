@@ -2,7 +2,7 @@
 
 import os
 import re
-from typing import Any, Optional, Sequence
+from typing import Any, Sequence
 
 import torch
 
@@ -25,11 +25,11 @@ _BF16_SENDER_PRESERVE_UE8M0_GRID_ENV = "RELAX_FP8_BF16_SENDER_PRESERVE_UE8M0_GRI
 
 def _resolve_online_weight_scale_fmt(
     args: Any,
-    configured_scale_fmt: Optional[str],
-    weight_block_size: Optional[Sequence[int]],
+    configured_scale_fmt: str | None,
+    weight_block_size: Sequence[int] | None,
     *,
     pack_ue8m0: bool,
-) -> Optional[str]:
+) -> str | None:
     """Resolve the online sender's weight scale grid from the trainer
     policy."""
     if configured_scale_fmt != "ue8m0":
@@ -134,8 +134,8 @@ def _requires_packed_ue8m0(name, weight, block, args, receiver) -> bool:
 
 
 def resolve_fp8_block_quant_policy(
-    args: Any, quantization_config: Optional[dict[str, Any]]
-) -> Optional[tuple[tuple[int, int], Optional[str]]]:
+    args: Any, quantization_config: dict[str, Any] | None
+) -> tuple[tuple[int, int], str | None] | None:
     """Return ``((block_m, block_n), resolved_scale_fmt)`` when online
     blockwise FP8 direct sync is supported on this runtime, else ``None``."""
     if not quantization_config or quantization_config.get("quant_method") != "fp8":
@@ -208,7 +208,7 @@ def _is_quantizable_by_ignore_list(
 def should_fp8_quantize_param(
     megatron_name: str,
     hf_name: str,
-    quantization_config: Optional[dict[str, Any]],
+    quantization_config: dict[str, Any] | None,
     *,
     ndim: int = 2,
     dtype: torch.dtype = torch.bfloat16,
