@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Isolated Controller loader for tests that do not require backend
-components."""
+"""Isolated Controller and train.py loaders for tests that do not require
+backend components."""
 
 import importlib.util
 import sys
@@ -10,6 +10,7 @@ from types import ModuleType
 
 
 _MISSING = object()
+_ROOT = Path(__file__).resolve().parents[3]
 _REGISTRY_COMPONENTS = {
     "relax.components.actor": "Actor",
     "relax.components.actor_fwd": "ActorFwd",
@@ -25,31 +26,59 @@ _DCS_SERVICE_MODULES = (
 )
 
 
-def load_controller_with_stubbed_dependencies(module_name: str):
+def _ensure_tq_sampler_names(monkeypatch=None) -> None:
+    """Compat shim for older host TransferQueue builds missing sampler names."""
+    try:
+        import transfer_queue
+    except ImportError:
+        return
+    for name in ("SeqlenBalancedSampler", "StreamingTokenBudgetSampler"):
+        if not hasattr(transfer_queue, name):
+            if monkeypatch is not None:
+                monkeypatch.setattr(transfer_queue, name, type(name, (), {}), raising=False)
+            else:
+                setattr(transfer_queue, name, type(name, (), {}))
+
+
+def _restore_parent_attr(parent_name: str, attr_name: str, parent_existed: bool, had_attr: bool, orig_attr) -> None:
+    parent = sys.modules.get(parent_name)
+    if parent is None:
+        return
+    if parent_existed and had_attr:
+        setattr(parent, attr_name, orig_attr)
+    elif hasattr(parent, attr_name):
+        delattr(parent, attr_name)
+
+
+def load_controller_with_stubbed_dependencies(module_name: str, monkeypatch=None):
     """Load Controller without optional backend component imports."""
+    _ensure_tq_sampler_names(monkeypatch)
     saved_modules = {
         name: sys.modules.get(name, _MISSING)
         for name in [*_REGISTRY_COMPONENTS, *_DCS_SERVICE_MODULES, "relax.core.registry"]
     }
     core_module = sys.modules.get("relax.core")
-    registry_attr_was_set = core_module is not None and hasattr(core_module, "registry")
+    core_existed = core_module is not None
+    registry_attr_was_set = core_existed and hasattr(core_module, "registry")
     original_registry_attr = getattr(core_module, "registry", None) if registry_attr_was_set else None
+
     distributed_module = sys.modules.get("relax.distributed")
-    checkpoint_service_attr_was_set = distributed_module is not None and hasattr(
-        distributed_module, "checkpoint_service"
-    )
+    distributed_existed = distributed_module is not None
+    checkpoint_service_attr_was_set = distributed_existed and hasattr(distributed_module, "checkpoint_service")
     original_checkpoint_service_attr = (
         getattr(distributed_module, "checkpoint_service", None) if checkpoint_service_attr_was_set else None
     )
+
     components_module = sys.modules.get("relax.components")
+    components_existed = components_module is not None
     saved_component_attrs = {}
-    if components_module is not None:
-        for component_module_name in _REGISTRY_COMPONENTS:
-            attr_name = component_module_name.rsplit(".", 1)[1]
-            saved_component_attrs[attr_name] = (
-                hasattr(components_module, attr_name),
-                getattr(components_module, attr_name, None),
-            )
+    for component_module_name in _REGISTRY_COMPONENTS:
+        attr_name = component_module_name.rsplit(".", 1)[1]
+        had_attr = components_existed and hasattr(components_module, attr_name)
+        saved_component_attrs[attr_name] = (
+            had_attr,
+            getattr(components_module, attr_name, None) if had_attr else None,
+        )
 
     try:
         for component_module_name, class_name in _REGISTRY_COMPONENTS.items():
@@ -73,7 +102,7 @@ def load_controller_with_stubbed_dependencies(module_name: str):
         if core_module is not None and registry_attr_was_set:
             delattr(core_module, "registry")
 
-        controller_path = Path(__file__).resolve().parents[3] / "relax" / "core" / "controller.py"
+        controller_path = _ROOT / "relax" / "core" / "controller.py"
         spec = importlib.util.spec_from_file_location(module_name, controller_path)
         assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)
@@ -87,19 +116,60 @@ def load_controller_with_stubbed_dependencies(module_name: str):
                 sys.modules.pop(name, None)
             else:
                 sys.modules[name] = original_module
+        _restore_parent_attr("relax.core", "registry", core_existed, registry_attr_was_set, original_registry_attr)
+        _restore_parent_attr(
+            "relax.distributed",
+            "checkpoint_service",
+            distributed_existed,
+            checkpoint_service_attr_was_set,
+            original_checkpoint_service_attr,
+        )
+        for attr_name, (had_attr, original_attr) in saved_component_attrs.items():
+            _restore_parent_attr("relax.components", attr_name, components_existed, had_attr, original_attr)
+
+
+def load_train_with_stubbed_dependencies(module_name: str, monkeypatch=None):
+    """Load relax/entrypoints/train.py with isolated Controller and optional CLI deps."""
+    controller_mod = load_controller_with_stubbed_dependencies(f"{module_name}_controller", monkeypatch=monkeypatch)
+    saved_ctrl = sys.modules.get("relax.core.controller", _MISSING)
+    saved_args = sys.modules.get("relax.utils.arguments", _MISSING)
+
+    core_module = sys.modules.get("relax.core")
+    core_existed = core_module is not None
+    had_ctrl_attr = core_existed and hasattr(core_module, "controller")
+    orig_ctrl_attr = getattr(core_module, "controller", None) if had_ctrl_attr else None
+
+    utils_module = sys.modules.get("relax.utils")
+    utils_existed = utils_module is not None
+    had_args_attr = utils_existed and hasattr(utils_module, "arguments")
+    orig_args_attr = getattr(utils_module, "arguments", None) if had_args_attr else None
+
+    try:
+        sys.modules["relax.core.controller"] = controller_mod
         if core_module is not None:
-            if registry_attr_was_set:
-                core_module.registry = original_registry_attr
-            elif hasattr(core_module, "registry"):
-                delattr(core_module, "registry")
-        if distributed_module is not None:
-            if checkpoint_service_attr_was_set:
-                distributed_module.checkpoint_service = original_checkpoint_service_attr
-            elif hasattr(distributed_module, "checkpoint_service"):
-                delattr(distributed_module, "checkpoint_service")
-        if components_module is not None:
-            for attr_name, (attr_was_set, original_attr) in saved_component_attrs.items():
-                if attr_was_set:
-                    setattr(components_module, attr_name, original_attr)
-                elif hasattr(components_module, attr_name):
-                    delattr(components_module, attr_name)
+            core_module.controller = controller_mod
+        if saved_args is _MISSING:
+            args_stub = ModuleType("relax.utils.arguments")
+            args_stub.parse_args = lambda: None
+            sys.modules["relax.utils.arguments"] = args_stub
+            if utils_module is not None:
+                utils_module.arguments = args_stub
+        train_path = _ROOT / "relax" / "entrypoints" / "train.py"
+        spec = importlib.util.spec_from_file_location(module_name, train_path)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        spec.loader.exec_module(module)
+        return module
+    finally:
+        sys.modules.pop(module_name, None)
+        if saved_ctrl is _MISSING:
+            sys.modules.pop("relax.core.controller", None)
+        else:
+            sys.modules["relax.core.controller"] = saved_ctrl
+        if saved_args is _MISSING:
+            sys.modules.pop("relax.utils.arguments", None)
+        else:
+            sys.modules["relax.utils.arguments"] = saved_args
+        _restore_parent_attr("relax.core", "controller", core_existed, had_ctrl_attr, orig_ctrl_attr)
+        _restore_parent_attr("relax.utils", "arguments", utils_existed, had_args_attr, orig_args_attr)

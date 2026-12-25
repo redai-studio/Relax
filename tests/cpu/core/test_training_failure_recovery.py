@@ -2,11 +2,9 @@
 """Exercise production control flow without a Ray cluster or GPU workers."""
 
 import asyncio
-import importlib.util
 import logging
 import sys
 import threading
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -14,73 +12,19 @@ import pytest
 
 from relax.components.background_loop import BackgroundLoopRunner
 from relax.components.recovery import RecoveryGate
-from tests.cpu.core.controller_test_utils import load_controller_with_stubbed_dependencies
-
-
-ROOT = Path(__file__).resolve().parents[3]
-_MISSING = object()
+from relax.distributed.replay_manager import ReplayConfig, ReplayManager
+from tests.cpu.core.controller_test_utils import (
+    load_controller_with_stubbed_dependencies,
+    load_train_with_stubbed_dependencies,
+)
 
 
 def _load_controller_module(monkeypatch, module_name: str = "_test_recovery_controller"):
-    import transfer_queue
-
-    # Data-system initialization is a cluster boundary in this contract. Older
-    # host TQ builds need only these import names; no sampler behavior is faked.
-    for name in ("SeqlenBalancedSampler", "StreamingTokenBudgetSampler"):
-        if not hasattr(transfer_queue, name):
-            monkeypatch.setattr(transfer_queue, name, type(name, (), {}), raising=False)
-    return load_controller_with_stubbed_dependencies(module_name)
+    return load_controller_with_stubbed_dependencies(module_name, monkeypatch=monkeypatch)
 
 
 def _load_train_module(monkeypatch, module_name: str = "_test_recovery_train"):
-    from types import ModuleType
-
-    controller_mod = _load_controller_module(monkeypatch, f"{module_name}_controller")
-    saved_ctrl = sys.modules.get("relax.core.controller", _MISSING)
-    saved_args = sys.modules.get("relax.utils.arguments", _MISSING)
-    core_module = sys.modules.get("relax.core")
-    had_ctrl_attr = core_module is not None and hasattr(core_module, "controller")
-    orig_ctrl_attr = getattr(core_module, "controller", None) if had_ctrl_attr else None
-    utils_module = sys.modules.get("relax.utils")
-    had_args_attr = utils_module is not None and hasattr(utils_module, "arguments")
-    orig_args_attr = getattr(utils_module, "arguments", None) if had_args_attr else None
-    try:
-        sys.modules["relax.core.controller"] = controller_mod
-        if core_module is not None:
-            core_module.controller = controller_mod
-        if saved_args is _MISSING:
-            args_stub = ModuleType("relax.utils.arguments")
-            args_stub.parse_args = lambda: None
-            sys.modules["relax.utils.arguments"] = args_stub
-            if utils_module is not None:
-                utils_module.arguments = args_stub
-        train_path = ROOT / "relax" / "entrypoints" / "train.py"
-        spec = importlib.util.spec_from_file_location(module_name, train_path)
-        assert spec is not None and spec.loader is not None
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[module_name] = module
-        spec.loader.exec_module(module)
-        return module
-    finally:
-        sys.modules.pop(module_name, None)
-        if saved_ctrl is _MISSING:
-            sys.modules.pop("relax.core.controller", None)
-        else:
-            sys.modules["relax.core.controller"] = saved_ctrl
-        if saved_args is _MISSING:
-            sys.modules.pop("relax.utils.arguments", None)
-        else:
-            sys.modules["relax.utils.arguments"] = saved_args
-        if core_module is not None:
-            if had_ctrl_attr:
-                core_module.controller = orig_ctrl_attr
-            elif hasattr(core_module, "controller"):
-                delattr(core_module, "controller")
-        if utils_module is not None:
-            if had_args_attr:
-                utils_module.arguments = orig_args_attr
-            elif hasattr(utils_module, "arguments"):
-                delattr(utils_module, "arguments")
+    return load_train_with_stubbed_dependencies(module_name, monkeypatch=monkeypatch)
 
 
 def actor_fixture(monkeypatch, health=True, fail=True, report_fail=False):
@@ -358,6 +302,10 @@ def test_successful_recovery_allows_later_independent_recovery(monkeypatch):
 
 def test_reinitialization_preserves_recovery_synchronization(monkeypatch):
     module = _load_controller_module(monkeypatch, "_test_recovery_reinit_controller")
+    isolated_replay = ReplayManager(config=ReplayConfig())
+    monkeypatch.setattr("relax.distributed.replay_manager.replay_data_manager", isolated_replay)
+    if hasattr(module, "replay_data_manager"):
+        monkeypatch.setattr(module, "replay_data_manager", isolated_replay)
     health = Mock()
     monkeypatch.setattr(module, "HealthManager", Mock(return_value=health))
     monkeypatch.setattr(module, "require_control_plane_resource", Mock())
@@ -542,6 +490,10 @@ def test_recovery_dispatch_signals_only_after_work_finishes(role, global_restart
 
 def test_real_controller_initialization_wires_health_callback_and_preserves_restart_events(monkeypatch):
     module = _load_controller_module(monkeypatch, "_test_recovery_controller_contract")
+    isolated_replay = ReplayManager(config=ReplayConfig())
+    monkeypatch.setattr("relax.distributed.replay_manager.replay_data_manager", isolated_replay)
+    if hasattr(module, "replay_data_manager"):
+        monkeypatch.setattr(module, "replay_data_manager", isolated_replay)
     health = Mock()
     monkeypatch.setattr(module, "HealthManager", Mock(return_value=health))
     monkeypatch.setattr(module, "require_control_plane_resource", Mock())

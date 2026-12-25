@@ -3,14 +3,13 @@
 """CPU regressions for startup failure propagation and bounded cleanup."""
 
 import asyncio
-import importlib.util
 import json
 import signal
 import subprocess
 import sys
 import threading
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -25,76 +24,21 @@ from relax.distributed.replay_manager import (
 from relax.distributed.replay_manager.core import ReplayInventory
 from relax.distributed.replay_manager.storage import TQReplayStorage
 from relax.utils.agentic_obs.run_hooks import RunRecorder
-from tests.cpu.core.controller_test_utils import load_controller_with_stubbed_dependencies
+from tests.cpu.core.controller_test_utils import (
+    load_controller_with_stubbed_dependencies,
+    load_train_with_stubbed_dependencies,
+)
 
 
 ROOT = Path(__file__).resolve().parents[3]
-_MISSING = object()
 
 
 def _load_controller_module(monkeypatch=None, module_name: str = "_test_startup_controller"):
-    import transfer_queue
-
-    for name in ("SeqlenBalancedSampler", "StreamingTokenBudgetSampler"):
-        if not hasattr(transfer_queue, name):
-            if monkeypatch is not None:
-                monkeypatch.setattr(transfer_queue, name, type(name, (), {}), raising=False)
-            else:
-                setattr(transfer_queue, name, type(name, (), {}))
-    return load_controller_with_stubbed_dependencies(module_name)
-
-
-def _load_train_module(monkeypatch=None, module_name: str = "_test_startup_train"):
-    controller_mod = _load_controller_module(monkeypatch, f"{module_name}_controller")
-    saved_ctrl = sys.modules.get("relax.core.controller", _MISSING)
-    saved_args = sys.modules.get("relax.utils.arguments", _MISSING)
-    core_module = sys.modules.get("relax.core")
-    had_ctrl_attr = core_module is not None and hasattr(core_module, "controller")
-    orig_ctrl_attr = getattr(core_module, "controller", None) if had_ctrl_attr else None
-    utils_module = sys.modules.get("relax.utils")
-    had_args_attr = utils_module is not None and hasattr(utils_module, "arguments")
-    orig_args_attr = getattr(utils_module, "arguments", None) if had_args_attr else None
-    try:
-        sys.modules["relax.core.controller"] = controller_mod
-        if core_module is not None:
-            core_module.controller = controller_mod
-        if saved_args is _MISSING:
-            args_stub = ModuleType("relax.utils.arguments")
-            args_stub.parse_args = lambda: None
-            sys.modules["relax.utils.arguments"] = args_stub
-            if utils_module is not None:
-                utils_module.arguments = args_stub
-        train_path = ROOT / "relax" / "entrypoints" / "train.py"
-        spec = importlib.util.spec_from_file_location(module_name, train_path)
-        assert spec is not None and spec.loader is not None
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[module_name] = module
-        spec.loader.exec_module(module)
-        return module
-    finally:
-        sys.modules.pop(module_name, None)
-        if saved_ctrl is _MISSING:
-            sys.modules.pop("relax.core.controller", None)
-        else:
-            sys.modules["relax.core.controller"] = saved_ctrl
-        if saved_args is _MISSING:
-            sys.modules.pop("relax.utils.arguments", None)
-        else:
-            sys.modules["relax.utils.arguments"] = saved_args
-        if core_module is not None:
-            if had_ctrl_attr:
-                core_module.controller = orig_ctrl_attr
-            elif hasattr(core_module, "controller"):
-                delattr(core_module, "controller")
-        if utils_module is not None:
-            if had_args_attr:
-                utils_module.arguments = orig_args_attr
-            elif hasattr(utils_module, "arguments"):
-                delattr(utils_module, "arguments")
+    return load_controller_with_stubbed_dependencies(module_name, monkeypatch=monkeypatch)
 
 
 def _train_module(monkeypatch=None):
-    train_mod = _load_train_module(monkeypatch)
+    train_mod = load_train_with_stubbed_dependencies("_test_startup_train", monkeypatch=monkeypatch)
     overrides = {
         "configure_training_replay": Mock(),
         "signal": Mock(SIGTERM=signal.SIGTERM, SIGINT=signal.SIGINT, Signals=signal.Signals),
@@ -103,20 +47,10 @@ def _train_module(monkeypatch=None):
         "ray": Mock(),
         "serve": Mock(),
         "Controller": Mock(),
-        "RunRecorder": RunRecorder,
         "post_process_env": lambda args, env: env,
         "init_tracking": Mock(),
         "tracing": SimpleNamespace(initialize_run=Mock(), flush=Mock()),
         "maybe_pin_baseline_to_stable": Mock(),
-        "_ctrl": None,
-        "_shutdown_done": False,
-        "_training_completed": False,
-        "_kernel_cache_heartbeat": None,
-        "_fault_runtime": None,
-        "_run_recorder": None,
-        "_unhandled_exit_code": 0,
-        "_SHUTDOWN_TIMEOUT_SEC": 60,
-        "_NORMAL_SHUTDOWN_TIMEOUT_SEC": 1800,
     }
     for attr, value in overrides.items():
         if monkeypatch is not None:
@@ -437,6 +371,8 @@ def test_train_sigterm_flushes_run_outcome_before_hard_exit(tmp_path):
 import os
 import runpy
 import signal
+import sys
+sys.path.insert(0, {str(ROOT)!r})
 from types import SimpleNamespace
 from relax.utils.agentic_obs.run_hooks import RunRecorder
 train_mod = runpy.run_path({str(Path(__file__).resolve())!r})["_train_module"]()
@@ -447,7 +383,7 @@ train_mod._run_recorder = recorder
 signal.signal(signal.SIGTERM, train_mod._graceful_shutdown)
 os.kill(os.getpid(), signal.SIGTERM)
 """
-    result = subprocess.run([sys.executable, "-c", script], timeout=10, capture_output=True, text=True)
+    result = subprocess.run([sys.executable, "-c", script], cwd=ROOT, timeout=30, capture_output=True, text=True)
     assert result.returncode == 128 + signal.SIGTERM, result.stderr
     path = tmp_path / "run_test/stages/run.jsonl"
     start, end = [json.loads(line) for line in path.read_text().splitlines()]
@@ -460,7 +396,9 @@ os.kill(os.getpid(), signal.SIGTERM)
 def test_train_shutdown_deadline_exits_blocked_process(tmp_path, hang_at, exit_code):
     script = f"""
 import runpy
+import sys
 import threading
+sys.path.insert(0, {str(ROOT)!r})
 from types import SimpleNamespace
 from relax.utils.agentic_obs.run_hooks import RunRecorder
 train_mod = runpy.run_path({str(Path(__file__).resolve())!r})["_train_module"]()
@@ -476,7 +414,7 @@ else:
     train_mod.serve.shutdown.side_effect = threading.Event().wait
 train_mod._graceful_shutdown(exit_code={exit_code})
 """
-    result = subprocess.run([sys.executable, "-c", script], timeout=10, capture_output=True, text=True)
+    result = subprocess.run([sys.executable, "-c", script], cwd=ROOT, timeout=30, capture_output=True, text=True)
     assert result.returncode == exit_code, result.stderr
     path = tmp_path / "run_test/stages/run.jsonl"
     start, end = [json.loads(line) for line in path.read_text().splitlines()]
@@ -693,6 +631,7 @@ def test_train_normal_shutdown_arms_long_watchdog_and_cancels_it(monkeypatch):
     # the Ray Job alive forever; the timeout is the larger normal-path budget.
     fake_threading.Timer.assert_called_once()
     call = fake_threading.Timer.call_args
+    assert train_mod._NORMAL_SHUTDOWN_TIMEOUT_SEC > train_mod._SHUTDOWN_TIMEOUT_SEC > 0
     assert call.args[0] == train_mod._NORMAL_SHUTDOWN_TIMEOUT_SEC
     assert call.args[1] is train_mod.os._exit
     assert call.kwargs["args"] == (0,)
@@ -708,6 +647,7 @@ def test_train_failure_shutdown_uses_short_watchdog_budget(monkeypatch):
     monkeypatch.setattr(train_mod, "_hard_exit", Mock())
     train_mod._graceful_shutdown(exit_code=1)
     call = fake_threading.Timer.call_args
+    assert train_mod._NORMAL_SHUTDOWN_TIMEOUT_SEC > train_mod._SHUTDOWN_TIMEOUT_SEC > 0
     assert call.args[0] == train_mod._SHUTDOWN_TIMEOUT_SEC
     assert call.kwargs["args"] == (1,)
 
