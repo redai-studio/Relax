@@ -71,7 +71,9 @@ def parse_moe_layer_freq(raw: str | None, layers: int) -> int:
     raise ValueError(f"unsupported --moe-layer-freq expression: {raw!r}")
 
 
-def turbo_data_size(source: str | None, actor: int, sft: bool, option, model_type: str | None) -> int:
+def turbo_data_size(
+    source: str | None, actor: int, sft: bool, option, model_type: str | None, replay: bool = False
+) -> int:
     """Check the sampler layout from get_turbo_dp_size without importing the
     training stack."""
     if not source:
@@ -131,7 +133,7 @@ def turbo_data_size(source: str | None, actor: int, sft: bool, option, model_typ
             model=SimpleNamespace(**{"engram_storage_backend": None, **model}),
             relax_performance=performance,
         )
-        validate_turbo_config(turbo, allow_cp=sft, native_kv_cp=True)
+        validate_turbo_config(turbo, single_replica_only=not sft, native_kv_cp=True)
         validate_sft_kv_cp(
             kv_cp,
             int(option("--context-parallel-size", "1")),
@@ -142,10 +144,10 @@ def turbo_data_size(source: str | None, actor: int, sft: bool, option, model_typ
         raise ValueError("KV-allgather CP requires a DeepSeek V4.1 checkpoint or dry-run model_type=deepseek_v41")
     if not sft and (replicas, tp) != (1, 1):
         raise ValueError("fsdp_turbo RL requires data and tensor parallel sizes of 1")
-    if not sft and not performance.use_packing and cp != 1:
+    if not sft and not performance.use_packing and replay and cp != 1:
         raise ValueError(
-            "fsdp_turbo unpacked RL requires distributed.ulysses_parallel_size=1; "
-            "set relax_performance.use_packing=true for packed GRPO"
+            "--use-rollout-routing-replay with distributed.ulysses_parallel_size>1 requires use_packing: "
+            "only the packed path shards replay rows through the document layout"
         )
     if actor % (shards * tp) or actor % (cp * tp):
         raise ValueError(f"actor={actor} must be divisible by Turbo FSDP×TP={shards * tp} and CP×TP={cp * tp}")
@@ -645,7 +647,9 @@ def check(
             raise ValueError("fsdp_turbo does not support LoRA or reference KL")
         if "--dynamic-context-parallel" in argv:
             raise ValueError("set Ulysses in the Turbo SFT config instead of Megatron dynamic CP")
-        data_size = turbo_data_size(turbo_config, actor, sft, option, model_type)
+        data_size = turbo_data_size(
+            turbo_config, actor, sft, option, model_type, replay="--use-rollout-routing-replay" in argv
+        )
         effective_gbs = validate_turbo_cli_args(
             argv, option, size, sglang_pp, sglang_dp, turbo_config, runtime_env=runtime_env
         )

@@ -5,7 +5,8 @@ ulimit -l unlimited
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi="${ATB_CXX_ABI:-1}"
 source "$(command -v hyper_multicore_set_env.bash)"
-source /opt/fused-ops/env.sh
+# /opt/fused-ops/env.sh no longer needs sourcing here: the unified image
+# (#1583) bakes the fused-ops runtime environment in.
 unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 export RELAX="${RELAX:-$(cd "${SCRIPT_DIR}/../../../.." && pwd)}"
@@ -135,7 +136,12 @@ ROLLOUT_EXTRA_ENV=(
     "ASCEND_USE_FIA=1"
     "TORCHDYNAMO_DISABLE=1"
     "SGLANG_TORCH_COMPILE=0"
-    "SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=${SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT:-0}"
+    # Shard-p2p direct writes require ND weights: NZ params would demote the
+    # experts to native fallback (or fail closed). The previous default (=0)
+    # kept the NZ kernel fast path on patched images; that trade is accepted
+    # here because direct p2p transfer is the point of ENABLE_SHARD_P2P. PR
+    # #1238's 128-die validation also ran with =1.
+    "SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=${SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT:-1}"
     "SGLANG_SET_CPU_AFFINITY=1"
     "SGLANG_NPU_USE_SCATTER_PA_KV_CACHE=1"
 )
@@ -155,6 +161,19 @@ FREEZE_PARITY_ARGS=()
     '[.]ple[.]'
     '[.]ngram_embedding[.]'
 )
+# Shard P2P weight sync (needs Relax main >= 9597822, i.e. PR #1238 + #1382):
+# direct NPU IPC transfer; MTP/NextN params and unshared draft embed/lm_head
+# auto-fall back to native sync (#1382), so ENABLE_MTP=1 no longer blocks
+# admission. Consistency audit runs on the first sync only (weight_version==1
+# baseline contract). ENABLE_SHARD_P2P=0 restores the plain native path for
+# A/B timing comparison.
+SHARD_P2P_ARGS=()
+if [ "${ENABLE_SHARD_P2P:-1}" = 1 ]; then
+    SHARD_P2P_ARGS=(
+        --use-shard-p2p-weight-sync
+        --check-shard-p2p-weight-consistency
+    )
+fi
 BACKEND_ARGS=(
     --train-backend fsdp_turbo --turbo-config "${TURBO_CONFIG}"
     --micro-batch-size 1 --use-dynamic-batch-size --max-tokens-per-gpu 16384
@@ -164,6 +183,7 @@ BACKEND_ARGS=(
     # in training actors only (rollout keeps its default vendors).
     --train-env-vars '{"SGL_KERNEL_NPU_SKIP_STANDARD_OPP":"1"}'
     "${FREEZE_PARITY_ARGS[@]}"
+    "${SHARD_P2P_ARGS[@]}"
 )
 # ---- Memory snapshot (OOM diagnosis): training process + SGLang engines ----
 export RELAX_PROFILE_RANKS="${RELAX_PROFILE_RANKS:-0}"

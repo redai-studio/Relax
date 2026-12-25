@@ -412,8 +412,8 @@ def test_reject_gpu_only_flags_multinode_sglang_pp_and_runtime_env(tmp_path):
 
 
 def test_turbo_packed_rl_and_backend_validation_parity(tmp_path):
-    # Packed GRPO with Ulysses=4 is valid while unpacked is rejected; the
-    # sample is inlined so tuning a shipped recipe cannot flip this parity.
+    # Packed GRPO with Ulysses=4 is valid while unpacked is accepted below;
+    # the sample is inlined so tuning a shipped recipe cannot flip this parity.
     packed_cfg = json.dumps(
         {
             "distributed": {"fully_shard_parallel_size": 256, "ulysses_parallel_size": 4},
@@ -447,7 +447,7 @@ def test_turbo_packed_rl_and_backend_validation_parity(tmp_path):
     # Shared backend validate_fsdp_turbo_args catches --entropy-coef != 0.
     assert "entropy-coef" in check([*packed_rl, "--entropy-coef", "0.01"], 256, "fsdp_turbo").stderr
 
-    # Unpacked RL with Ulysses=4 is rejected.
+    # Unpacked RL with Ulysses=4 is accepted; the data group size is 16 / 4.
     unpacked_cfg = json.dumps({"distributed": {"fully_shard_parallel_size": 16, "ulysses_parallel_size": 4}})
     unpacked_rl = [
         "--train-backend",
@@ -470,7 +470,17 @@ def test_turbo_packed_rl_and_backend_validation_parity(tmp_path):
         "--turbo-config",
         unpacked_cfg,
     ]
-    assert "unpacked RL" in check(unpacked_rl, 16, "fsdp_turbo").stderr
+    ok = check(unpacked_rl, 16, "fsdp_turbo")
+    assert ok.returncode == 0, ok.stderr
+    assert "data group size: 4" in ok.stdout
+    # Routing replay keeps the packed-only restriction (install_router_replay).
+    replayed = check(
+        [*unpacked_rl, "--use-rollout-routing-replay"],
+        16,
+        "fsdp_turbo",
+        runtime_env={"env_vars": {"RELAX_SFT_ROUTER_FP32": "1"}},
+    )
+    assert "requires use_packing" in replayed.stderr
 
     # String "false" for use_packing is rejected via PerformanceConfig.from_dict.
     str_bool_cfg = json.dumps(

@@ -1,14 +1,22 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""Tests for the driver-side FSDPTurbo validator."""
+"""Tests for the driver-side FSDPTurbo validator.
+
+The args validator must accept attention-DP engines (``--sglang-attn-dp-size > 1``)
+and still reject engine-level data and pipeline parallelism; RL runs also keep
+the training plan at data/tensor parallel 1, checked at parse time from the raw
+config payload. The plan validator no longer gates DP/TP: that contract lives
+here, so a multi-rank plan is not rejected by ``validate_turbo_config``.
+"""
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
 
-from relax.backends.fsdp_turbo.turbo_config_utils import validate_fsdp_turbo_args
+from relax.backends.fsdp_turbo.turbo_config_utils import validate_fsdp_turbo_args, validate_turbo_config
 from tests.cpu.utils.test_arguments_opd_teacher_colocate import arguments_module as _arguments_module_fixture
 
 
@@ -107,3 +115,43 @@ def test_turbo_v41_resume_protects_published_steps(tmp_path: Path, arguments_mod
         arguments_module.apply_custom_config_overrides(args)
         with pytest.raises(ValueError, match="--save"):
             validate_fsdp_turbo_args(args)
+
+
+def test_validate_fsdp_turbo_args_rejects_multi_rank_train_plan_for_rl():
+    args = _args(turbo_config=json.dumps({"distributed": {"tensor_parallel_size": 2}}))
+    with pytest.raises(ValueError, match="RL currently requires distributed.tensor_parallel_size=1"):
+        validate_fsdp_turbo_args(args)
+
+
+def test_validate_fsdp_turbo_args_allows_multi_rank_train_plan_for_sft():
+    args = _args(
+        loss_type="sft",
+        turbo_config=json.dumps({"distributed": {"data_parallel_size": 2}}),
+    )
+    validate_fsdp_turbo_args(args)
+
+
+def _turbo_plan(**distributed):
+    base = dict(
+        kda_p2p_parallel_size=1,
+        data_parallel_size=1,
+        tensor_parallel_size=1,
+        kcp_parallel_size=1,
+        kv_allgather_parallel_size=1,
+        ulysses_parallel_size=1,
+    )
+    base.update(distributed)
+    return SimpleNamespace(
+        distributed=SimpleNamespace(**base),
+        memory=SimpleNamespace(chunk_loss=False),
+        model=SimpleNamespace(mtp_num_layers=0),
+        module_patches=None,
+    )
+
+
+def test_validate_turbo_config_no_longer_gates_dp_tp_on_the_loss_path():
+    # The DP=TP=1 restriction lives in validate_fsdp_turbo_args (the RL args
+    # contract at parse time); the plan validator judges module capabilities,
+    # so a multi-rank plan is not rejected here.
+    config = _turbo_plan(data_parallel_size=4, tensor_parallel_size=2)
+    validate_turbo_config(config, single_replica_only=True, native_cp=False)

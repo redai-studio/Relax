@@ -16,10 +16,10 @@ def test_sft_chunk_loss_allows_mtp_with_ulysses(cp_size):
         model=SimpleNamespace(mtp_num_layers=1),
         module_patches=[],
     )
-    validate_turbo_config(config, allow_cp=True, native_cp=True)
+    validate_turbo_config(config, single_replica_only=False, native_cp=True)
     config.distributed.tensor_parallel_size = 2
     with pytest.raises(ValueError, match="TP=1"):
-        validate_turbo_config(config, allow_cp=True, native_cp=True)
+        validate_turbo_config(config, single_replica_only=False, native_cp=True)
 
 
 @pytest.mark.parametrize("with_labels", [False, True])
