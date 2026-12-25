@@ -4409,6 +4409,29 @@ def _configure_rollout_only_gpus(args: argparse.Namespace) -> None:
     args.colocate = False
 
 
+def validate_adaptive_offload(args: argparse.Namespace) -> None:
+    if not math.isfinite(args.activation_gpu_pool_gib) or args.activation_gpu_pool_gib < 2:
+        raise ValueError("--activation-gpu-pool-gib must be finite and at least 2 GiB")
+    mok = getattr(args, "moe_megakernel_backend", None) == "mok"
+    if mok:
+        env = args.train_env_vars
+        if (
+            args.tensor_model_parallel_size != 1
+            or args.context_parallel_size != 1
+            or args.micro_batch_size != 1
+            or env.get("RELAX_QWEN38_QSA_COMMUNITY_BACKEND", Envs.RELAX_QWEN38_QSA_COMMUNITY_BACKEND) != "mixed"
+            or env.get("RELAX_QWEN38_QSA_MIXED_LONG_BACKEND", Envs.RELAX_QWEN38_QSA_MIXED_LONG_BACKEND) != "cute"
+        ):
+            raise ValueError("Adaptive offload with MoK requires TP1, CP1, micro batch size 1 and mixed CuTe QSA")
+    widths = (1, 2) if mok else (1,)
+    if (
+        args.pipeline_model_parallel_size != 1
+        or args.recompute_method != "uniform"
+        or args.recompute_num_layers not in widths
+    ):
+        raise ValueError(f"Adaptive offload requires PP1 and uniform checkpoint group size in {widths}")
+
+
 def relax_validate_args(args):
     if args.qwen38_sft_mok_packing and (
         args.train_backend != "megatron" or args.megatron_to_hf_mode != "bridge" or args.custom_model_provider_path
@@ -5193,14 +5216,7 @@ def relax_validate_args(args):
     # validate these modes only after those overrides settle.
     validate_save_lora_only_args(args)
     if getattr(args, "adaptive_activation_offload", False):
-        if not math.isfinite(args.activation_gpu_pool_gib) or args.activation_gpu_pool_gib < 2:
-            raise ValueError("--activation-gpu-pool-gib must be finite and at least 2 GiB")
-        if (
-            args.pipeline_model_parallel_size != 1
-            or args.recompute_method != "uniform"
-            or args.recompute_num_layers != 1
-        ):
-            raise ValueError("Adaptive offload requires PP1 and uniform one-layer checkpoints")
+        validate_adaptive_offload(args)
         args.checkpoint_offload_mib = args.checkpoint_offload_mib or 65536
     if getattr(args, "checkpoint_offload_mib", 0):
         if args.checkpoint_offload_mib < 0:

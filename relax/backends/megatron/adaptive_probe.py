@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""PP1, single-layer checkpoint scheduling for the 32K pilot."""
+"""Runtime probes for PP1 activation offload."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ def _prepare_gdn(layer, args, kwargs, output):
     cu = getattr(packed, "cu_seqlens_q_padded", None)
     if cu is None:
         cu = packed.cu_seqlens_q
-    if cu is None or getattr(packed, "_pilot_gdn_warmed", None) is cu:
+    if cu is None or getattr(packed, "_offload_gdn_warmed", None) is cu:
         return
     from flash_qla.ops.gated_delta_rule.chunk import CHUNK_SIZE, build_cp_context
 
@@ -41,7 +41,7 @@ def _prepare_gdn(layer, args, kwargs, output):
 
         # FlashQLA's first prepare_h otherwise reads chunk_offsets[-1] during the next slab D2H.
         prepare_chunk_offsets(ctx.intra_cp_cu_seqlens, CHUNK_SIZE)
-    packed._pilot_gdn_warmed = cu
+    packed._offload_gdn_warmed = cu
     from relax.backends.megatron.sm_metadata import reads
 
     reads["gdn_warm"] = reads.get("gdn_warm", 0) + 1
@@ -72,7 +72,9 @@ def record_gc(step):
     if _measure_gc not in gc.callbacks:
         gc.callbacks.append(_measure_gc)
     elif _long_gc:
-        logger.info("GC_PAUSE rank=%s after_step=%s records=%s", dist.get_rank(), step, list(_long_gc))
+        logger.info(
+            "GC_PAUSE rank=%s after_step=%s records=%s", dist.get_rank(group=dist.group.WORLD), step, list(_long_gc)
+        )
         _long_gc.clear()
 
 
