@@ -871,6 +871,37 @@ class TestStreamingDataset:
 
         assert len(dataset) == len(data)
 
+    @pytest.mark.parametrize("cached", [0, 4])
+    def test_empty_slice_rejects_nonempty_batch_without_spinning(self, tmp_path, mock_tokenizer, monkeypatch, cached):
+        from relax.utils.data.streaming_dataset import StreamingDataset
+
+        path = tmp_path / "one.jsonl"
+        path.write_text('{"text":"A"}\n')
+        dataset = StreamingDataset(
+            f"{path}@[:0]",
+            mock_tokenizer,
+            processor=None,
+            max_length=None,
+            multimodal_keys={"image": "images"},
+            prefetch_max_cached=cached,
+        )
+        try:
+            # Bound the regression so a missing guard cannot hang the test suite.
+            shuffle = dataset.index_manager.shuffle
+
+            def bounded_shuffle(epoch_id):
+                assert epoch_id <= 1, "cycling through empty epochs"
+                shuffle(epoch_id)
+
+            monkeypatch.setattr(dataset.index_manager, "shuffle", bounded_shuffle)
+            assert len(dataset) == 0
+            assert dataset.get_batch(0) == ([], False)
+            with pytest.raises(ValueError, match="empty dataset"):
+                dataset.get_batch(1)
+        finally:
+            if dataset._prefetch_buffer is not None:
+                dataset._prefetch_buffer.stop()
+
     def test_get_batch(self, jsonl_file, mock_tokenizer):
         """Test getting a batch of samples."""
         from relax.utils.data.streaming_dataset import StreamingDataset

@@ -554,6 +554,8 @@ class IndexManager:
             (indices, crossed_epoch): List of indices and whether at least one
             sample was drawn from the next epoch.
         """
+        if n > 0 and self.total_size == 0:
+            raise ValueError("Cannot sample from an empty dataset")
         if self.indices is None:
             self.shuffle(0)
 
