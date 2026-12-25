@@ -297,39 +297,20 @@ def mock_args():
 
 
 @pytest.fixture
-def patch_ray_get():
-    """Replace ``ray.get`` directly on the module to unwrap
-    :class:`AwaitableValue`.
-
-    Using ``patch("ray.get", ...)`` is unreliable when Ray is initialised
-    because Ray may wrap the function internally.  Directly replacing the
-    attribute on the module object is the safest approach.
-    """
-    _original = ray.get
-    ray.get = mock_ray_get
-    try:
-        yield
-    finally:
-        ray.get = _original
+def patch_ray_get(monkeypatch):
+    """Share the test's monkeypatch so nested ray.get overrides unwind in reverse order."""
+    monkeypatch.setattr(ray, "get", mock_ray_get)
 
 
 @pytest.fixture
-def patch_async_helpers():
+def patch_async_helpers(patch_ray_get):
     """Replace ``ray.get`` and patch ``asyncio.to_thread`` for async tests."""
 
     async def _mock_to_thread(func, *args):
         return func(*args)
 
-    _original = ray.get
-    ray.get = mock_ray_get
-    try:
-        with (
-            patch("asyncio.to_thread", side_effect=_mock_to_thread),
-            patch(
-                "relax.distributed.ray.rollout.find_available_port",
-                return_value=30000,
-            ),
-        ):
-            yield
-    finally:
-        ray.get = _original
+    with (
+        patch("asyncio.to_thread", side_effect=_mock_to_thread),
+        patch("relax.distributed.ray.rollout.find_available_port", return_value=30000),
+    ):
+        yield

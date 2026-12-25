@@ -26,6 +26,14 @@ from relax.distributed.ray import rollout
 ActorState = ActorTableData.ActorState
 
 
+@pytest.fixture(autouse=True)
+def check_ray_get_restored():
+    """Later tests in the same pytest worker may need the real Ray runtime."""
+    original = rollout.ray.get
+    yield
+    assert rollout.ray.get is original
+
+
 class InitResult:
     def __init__(self, value=None, *, pending=False, error=None, on_read=None):
         self.value = value
