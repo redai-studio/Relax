@@ -33,12 +33,8 @@ from tests.cpu.core.controller_test_utils import (
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def _load_controller_module(monkeypatch=None, module_name: str = "_test_startup_controller"):
-    return load_controller_with_stubbed_dependencies(module_name, monkeypatch=monkeypatch)
-
-
 def _train_module(monkeypatch=None):
-    train_mod = load_train_with_stubbed_dependencies("_test_startup_train", monkeypatch=monkeypatch)
+    train_mod = load_train_with_stubbed_dependencies("_test_startup_train")
     overrides = {
         "configure_training_replay": Mock(),
         "signal": Mock(SIGTERM=signal.SIGTERM, SIGINT=signal.SIGINT, Signals=signal.Signals),
@@ -430,7 +426,7 @@ class _RecordingRemovePG:
 
 
 def _service_phase(monkeypatch, fully_async, *, phase_name="DEPLOY", serve_dict=None, remove_pg=None):
-    controller_mod = _load_controller_module(monkeypatch)
+    controller_mod = load_controller_with_stubbed_dependencies("_test_startup_controller")
     fake_serve = Mock()
     monkeypatch.setattr(controller_mod, "serve", fake_serve)
     monkeypatch.setattr(controller_mod, "logger", Mock())
@@ -654,7 +650,7 @@ def test_train_failure_shutdown_uses_short_watchdog_budget(monkeypatch):
 
 @pytest.mark.parametrize("mode", ["missing_config", "text_sft", "i2i", "i2i_stop_failure"])
 def test_controller_partial_startup_cleans_teacher_and_routers(monkeypatch, mode):
-    controller_mod = _load_controller_module(monkeypatch)
+    controller_mod = load_controller_with_stubbed_dependencies("_test_startup_controller")
     stop_routers = Mock(return_value=1)
     monkeypatch.setitem(
         sys.modules, "relax.distributed.ray.rollout", SimpleNamespace(stop_launched_routers=stop_routers)
@@ -721,7 +717,7 @@ def test_tracking_finishes_only_after_confirmed_training_completion(monkeypatch,
 
 @pytest.mark.parametrize("manager_fails", [False, True])
 def test_controller_shutdown_cleans_routers_in_both_processes(monkeypatch, manager_fails):
-    controller_mod = _load_controller_module(monkeypatch)
+    controller_mod = load_controller_with_stubbed_dependencies("_test_startup_controller")
     stop_routers = Mock(return_value=1)
     monkeypatch.setitem(
         sys.modules, "relax.distributed.ray.rollout", SimpleNamespace(stop_launched_routers=stop_routers)

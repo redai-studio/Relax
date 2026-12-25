@@ -11,6 +11,7 @@ from types import ModuleType
 
 _MISSING = object()
 _ROOT = Path(__file__).resolve().parents[3]
+_IDENTITY_SAMPLER_MODULE = "relax.utils.data.identity_window_sampler"
 _REGISTRY_COMPONENTS = {
     "relax.components.actor": "Actor",
     "relax.components.actor_fwd": "ActorFwd",
@@ -26,18 +27,14 @@ _DCS_SERVICE_MODULES = (
 )
 
 
-def _ensure_tq_sampler_names(monkeypatch=None) -> None:
-    """Compat shim for older host TransferQueue builds missing sampler names."""
+def _needs_identity_sampler_stub() -> bool:
+    if _IDENTITY_SAMPLER_MODULE in sys.modules:
+        return False
     try:
         import transfer_queue
     except ImportError:
-        return
-    for name in ("SeqlenBalancedSampler", "StreamingTokenBudgetSampler"):
-        if not hasattr(transfer_queue, name):
-            if monkeypatch is not None:
-                monkeypatch.setattr(transfer_queue, name, type(name, (), {}), raising=False)
-            else:
-                setattr(transfer_queue, name, type(name, (), {}))
+        return False
+    return not hasattr(transfer_queue, "StreamingTokenBudgetSampler")
 
 
 def _restore_parent_attr(parent_name: str, attr_name: str, parent_existed: bool, had_attr: bool, orig_attr) -> None:
@@ -50,13 +47,16 @@ def _restore_parent_attr(parent_name: str, attr_name: str, parent_existed: bool,
         delattr(parent, attr_name)
 
 
-def load_controller_with_stubbed_dependencies(module_name: str, monkeypatch=None):
+def load_controller_with_stubbed_dependencies(module_name: str):
     """Load Controller without optional backend component imports."""
-    _ensure_tq_sampler_names(monkeypatch)
+    stub_identity_sampler = _needs_identity_sampler_stub()
     saved_modules = {
         name: sys.modules.get(name, _MISSING)
         for name in [*_REGISTRY_COMPONENTS, *_DCS_SERVICE_MODULES, "relax.core.registry"]
     }
+    if stub_identity_sampler:
+        saved_modules[_IDENTITY_SAMPLER_MODULE] = sys.modules.get(_IDENTITY_SAMPLER_MODULE, _MISSING)
+
     core_module = sys.modules.get("relax.core")
     core_existed = core_module is not None
     registry_attr_was_set = core_existed and hasattr(core_module, "registry")
@@ -80,6 +80,13 @@ def load_controller_with_stubbed_dependencies(module_name: str, monkeypatch=None
             getattr(components_module, attr_name, None) if had_attr else None,
         )
 
+    data_module = sys.modules.get("relax.utils.data")
+    data_existed = data_module is not None
+    identity_sampler_attr_was_set = data_existed and hasattr(data_module, "identity_window_sampler")
+    original_identity_sampler_attr = (
+        getattr(data_module, "identity_window_sampler", None) if identity_sampler_attr_was_set else None
+    )
+
     try:
         for component_module_name, class_name in _REGISTRY_COMPONENTS.items():
             module = ModuleType(component_module_name)
@@ -98,6 +105,12 @@ def load_controller_with_stubbed_dependencies(module_name: str, monkeypatch=None
         sys.modules["relax.distributed.checkpoint_service.coordinator.service"] = dcs_service_module
         if distributed_module is not None:
             distributed_module.checkpoint_service = checkpoint_service_module
+        if stub_identity_sampler:
+            identity_sampler_module = ModuleType(_IDENTITY_SAMPLER_MODULE)
+            identity_sampler_module.IdentityWindowSampler = type("IdentityWindowSampler", (), {})
+            sys.modules[_IDENTITY_SAMPLER_MODULE] = identity_sampler_module
+            if data_module is not None:
+                data_module.identity_window_sampler = identity_sampler_module
         sys.modules.pop("relax.core.registry", None)
         if core_module is not None and registry_attr_was_set:
             delattr(core_module, "registry")
@@ -126,11 +139,19 @@ def load_controller_with_stubbed_dependencies(module_name: str, monkeypatch=None
         )
         for attr_name, (had_attr, original_attr) in saved_component_attrs.items():
             _restore_parent_attr("relax.components", attr_name, components_existed, had_attr, original_attr)
+        if stub_identity_sampler:
+            _restore_parent_attr(
+                "relax.utils.data",
+                "identity_window_sampler",
+                data_existed,
+                identity_sampler_attr_was_set,
+                original_identity_sampler_attr,
+            )
 
 
-def load_train_with_stubbed_dependencies(module_name: str, monkeypatch=None):
+def load_train_with_stubbed_dependencies(module_name: str):
     """Load relax/entrypoints/train.py with isolated Controller and optional CLI deps."""
-    controller_mod = load_controller_with_stubbed_dependencies(f"{module_name}_controller", monkeypatch=monkeypatch)
+    controller_mod = load_controller_with_stubbed_dependencies(f"{module_name}_controller")
     saved_ctrl = sys.modules.get("relax.core.controller", _MISSING)
     saved_args = sys.modules.get("relax.utils.arguments", _MISSING)
 

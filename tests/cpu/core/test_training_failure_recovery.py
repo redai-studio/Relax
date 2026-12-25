@@ -19,14 +19,6 @@ from tests.cpu.core.controller_test_utils import (
 )
 
 
-def _load_controller_module(monkeypatch, module_name: str = "_test_recovery_controller"):
-    return load_controller_with_stubbed_dependencies(module_name, monkeypatch=monkeypatch)
-
-
-def _load_train_module(monkeypatch, module_name: str = "_test_recovery_train"):
-    return load_train_with_stubbed_dependencies(module_name, monkeypatch=monkeypatch)
-
-
 def actor_fixture(monkeypatch, health=True, fail=True, report_fail=False):
     from relax.components.actor import Actor
 
@@ -167,7 +159,7 @@ async def test_advantages_reports_worker_failure_before_recovery(monkeypatch, fa
 
 
 def controller_fixture(monkeypatch):
-    controller_mod = _load_controller_module(monkeypatch)
+    controller_mod = load_controller_with_stubbed_dependencies("_test_recovery_controller")
     monkeypatch.setattr(controller_mod, "run", asyncio.run)
     ctrl = object.__new__(controller_mod.Controller)
     ctrl._fault_events = None
@@ -302,7 +294,7 @@ def test_successful_recovery_allows_later_independent_recovery(monkeypatch):
 
 
 def test_reinitialization_preserves_recovery_synchronization(monkeypatch):
-    module = _load_controller_module(monkeypatch, "_test_recovery_reinit_controller")
+    module = load_controller_with_stubbed_dependencies("_test_recovery_reinit_controller")
     isolated_replay = ReplayManager(config=ReplayConfig())
     monkeypatch.setattr("relax.distributed.replay_manager.replay_data_manager", isolated_replay)
     if hasattr(module, "replay_data_manager"):
@@ -337,7 +329,7 @@ def test_reinitialization_preserves_recovery_synchronization(monkeypatch):
 @pytest.mark.parametrize("fails,expected", [(False, 0), (True, 1)])
 def test_entrypoint_exits_nonzero_for_training_failure(monkeypatch, fails, expected):
     monkeypatch.delenv("RELAX_KERNEL_CACHE_DIR", raising=False)
-    train_mod = _load_train_module(monkeypatch)
+    train_mod = load_train_with_stubbed_dependencies("_test_recovery_train")
 
     def shutdown(*, exit_code):
         raise SystemExit(exit_code)
@@ -370,7 +362,7 @@ def test_entrypoint_exits_nonzero_for_training_failure(monkeypatch, fails, expec
 
 @pytest.mark.parametrize("native_ref", [False, True])
 def test_cancel_uses_the_matching_ray_api(monkeypatch, native_ref):
-    controller_mod = _load_controller_module(monkeypatch)
+    controller_mod = load_controller_with_stubbed_dependencies("_test_recovery_controller")
     fake_ray = SimpleNamespace(cancel=Mock(), ObjectRef=type("ObjectRef", (), {}))
     monkeypatch.setattr(controller_mod, "ray", fake_ray)
     ctrl = object.__new__(controller_mod.Controller)
@@ -490,7 +482,7 @@ def test_recovery_dispatch_signals_only_after_work_finishes(role, global_restart
 
 
 def test_real_controller_initialization_wires_health_callback_and_preserves_restart_events(monkeypatch):
-    module = _load_controller_module(monkeypatch, "_test_recovery_controller_contract")
+    module = load_controller_with_stubbed_dependencies("_test_recovery_controller_contract")
     isolated_replay = ReplayManager(config=ReplayConfig())
     monkeypatch.setattr("relax.distributed.replay_manager.replay_data_manager", isolated_replay)
     if hasattr(module, "replay_data_manager"):
