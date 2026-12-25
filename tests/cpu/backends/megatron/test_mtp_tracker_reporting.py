@@ -21,7 +21,6 @@ def test_current_tracker_is_reduced_once_and_loss_keeps_microbatch_average(
 
     class Helper:
         tracker = {
-            "loss_values": torch.tensor([1.6]),
             "correct_values": torch.tensor([total * 0.75]),
             "total_values": torch.tensor([total]),
         }
@@ -29,6 +28,7 @@ def test_current_tracker_is_reduced_once_and_loss_keeps_microbatch_average(
         @staticmethod
         def reduce_loss_in_tracker():
             calls.append("loss")
+            Helper.tracker["values"] = torch.tensor([1.6])
 
         @staticmethod
         def reduce_metrics_in_tracker():
@@ -59,6 +59,26 @@ def test_current_tracker_is_reduced_once_and_loss_keeps_microbatch_average(
     else:
         assert metrics["train/mtp_acceptance"] == pytest.approx(expected)
     assert "relax_mtp_microbatch_raw_ce" not in Helper.tracker
+
+
+def test_acceptance_is_reduced_without_a_loss_reducer(monkeypatch):
+    calls = []
+    helper = SimpleNamespace(
+        tracker={
+            "loss_values": torch.tensor([1.6]),
+            "correct_values": torch.tensor([6.0]),
+            "total_values": torch.tensor([8.0]),
+        },
+        reduce_metrics_in_tracker=lambda: calls.append("acceptance"),
+        clean_loss_in_tracker=lambda: calls.append("clean"),
+    )
+
+    (metrics,) = run_mtp_train(monkeypatch, lambda *args: ({}, 0.0), [iter(())], [2], helper, per_token=True)
+
+    assert calls == ["acceptance", "clean"]
+    assert metrics["train/mtp_acceptance"] == pytest.approx(0.75)
+    assert metrics["train/mtp_objective"] == pytest.approx(0.8)
+    assert metrics["train/mtp_loss"] == pytest.approx(0.8)
 
 
 @pytest.fixture
