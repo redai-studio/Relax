@@ -35,13 +35,13 @@ def _dcp(path):
 
 def _route(monkeypatch, path, expected_path):
     args = SimpleNamespace(load=str(path), hf_checkpoint="base-model")
-    monkeypatch.setattr(checkpoint, "get_args", lambda: args, raising=False)
+    monkeypatch.setattr(checkpoint, "get_args", lambda: args)
     hf = Mock(return_value=(0, 123))
     native = Mock(side_effect=AssertionError("unexpected Megatron load"))
     metadata = Mock(side_effect=AssertionError("unexpected LoRA metadata read"))
-    monkeypatch.setattr(checkpoint, "_load_checkpoint_hf", hf, raising=False)
-    monkeypatch.setattr(checkpoint, "_load_checkpoint_megatron", native, raising=False)
-    monkeypatch.setattr(checkpoint, "_load_checkpoint_metadata", metadata, raising=False)
+    monkeypatch.setattr(checkpoint, "_load_checkpoint_hf", hf)
+    monkeypatch.setattr(checkpoint, "_load_checkpoint_megatron", native)
+    monkeypatch.setattr(checkpoint, "_load_checkpoint_metadata", metadata)
     assert checkpoint.load_checkpoint([], None, None, {}, False) == (0, 123)
     assert hf.call_args.kwargs["load_path"] == expected_path
     assert hf.call_args.kwargs["args"] is args
@@ -88,12 +88,12 @@ def test_checkpoint_native_markers_take_priority(monkeypatch, tmp_path, marker, 
         (path / marker).write_text('{"sharded_backend": "torch_dist", "sharded_backend_version": 1}')
     if with_hf:
         _files(path, ["config.json", "model.safetensors"])
-    monkeypatch.setattr(checkpoint, "get_args", lambda: SimpleNamespace(load=str(path)), raising=False)
+    monkeypatch.setattr(checkpoint, "get_args", lambda: SimpleNamespace(load=str(path)))
     metadata = Mock(return_value={"iteration": 82})
     native = Mock(return_value=(82, 456))
-    monkeypatch.setattr(checkpoint, "_load_checkpoint_metadata", metadata, raising=False)
-    monkeypatch.setattr(checkpoint, "_load_checkpoint_megatron", native, raising=False)
-    monkeypatch.setattr(checkpoint, "_load_checkpoint_hf", Mock(side_effect=AssertionError("HF load")), raising=False)
+    monkeypatch.setattr(checkpoint, "_load_checkpoint_metadata", metadata)
+    monkeypatch.setattr(checkpoint, "_load_checkpoint_megatron", native)
+    monkeypatch.setattr(checkpoint, "_load_checkpoint_hf", Mock(side_effect=AssertionError("HF load")))
     assert checkpoint.load_checkpoint([], None, None, {}, False) == (82, 456)
     expected_dir = path / "iter_0000082" if marker == "latest_checkpointed_iteration.txt" else path
     metadata.assert_called_once_with(checkpoint.get_args(), [], expected_dir)
@@ -113,12 +113,12 @@ def test_checkpoint_incomplete_iteration_propagates_error(monkeypatch, tmp_path,
         _dcp(path)
     else:
         _files(path, [marker])
-    monkeypatch.setattr(checkpoint, "get_args", lambda: SimpleNamespace(load=str(path)), raising=False)
-    monkeypatch.setattr(checkpoint, "_load_checkpoint_metadata", lambda *_: {"iteration": 82}, raising=False)
+    monkeypatch.setattr(checkpoint, "get_args", lambda: SimpleNamespace(load=str(path)))
+    monkeypatch.setattr(checkpoint, "_load_checkpoint_metadata", lambda *_: {"iteration": 82})
     monkeypatch.setattr(
-        checkpoint, "_load_checkpoint_megatron", Mock(side_effect=RuntimeError("incomplete checkpoint")), raising=False
+        checkpoint, "_load_checkpoint_megatron", Mock(side_effect=RuntimeError("incomplete checkpoint"))
     )
-    monkeypatch.setattr(checkpoint, "_load_checkpoint_hf", Mock(side_effect=AssertionError("HF load")), raising=False)
+    monkeypatch.setattr(checkpoint, "_load_checkpoint_hf", Mock(side_effect=AssertionError("HF load")))
     with pytest.raises(RuntimeError, match="incomplete checkpoint"):
         checkpoint.load_checkpoint([], None, None, {}, False)
 
@@ -128,26 +128,23 @@ def test_checkpoint_lora_iteration_resume_order(monkeypatch, tmp_path, skip_load
     path = _files(tmp_path / "iter_0000082", ["metadata.json", "config.json"])
     args = SimpleNamespace(load=str(path), hf_checkpoint="base-model")
     calls = []
-    monkeypatch.setattr(checkpoint, "get_args", lambda: args, raising=False)
+    monkeypatch.setattr(checkpoint, "get_args", lambda: args)
     monkeypatch.setattr(
         checkpoint,
         "_load_checkpoint_metadata",
         lambda *_: {"args": {"relax_lora_checkpoint_metadata": {"format_version": 1}}},
-        raising=False,
     )
-    monkeypatch.setattr(
-        checkpoint, "_validate_lora_checkpoint_metadata", lambda *_: calls.append("validate"), raising=False
-    )
-    monkeypatch.setattr(checkpoint, "_load_checkpoint_hf", lambda **kw: calls.append(kw["load_path"]), raising=False)
+    monkeypatch.setattr(checkpoint, "_validate_lora_checkpoint_metadata", lambda *_: calls.append("validate"))
+    monkeypatch.setattr(checkpoint, "_load_checkpoint_hf", lambda **kw: calls.append(kw["load_path"]))
     for name in (
         "_patch_lora_checkpoint_state_dict",
         "_strict_lora_checkpoint_dcp_load",
         "_preserve_hybrid_optimizer_steps_on_load",
         "_validate_lora_model_state_load",
     ):
-        monkeypatch.setattr(checkpoint, name, lambda *_: nullcontext(), raising=False)
+        monkeypatch.setattr(checkpoint, name, lambda *_: nullcontext())
     native = Mock(return_value=(82, 0), side_effect=lambda **kw: calls.append("native") or (82, 0))
-    monkeypatch.setattr(checkpoint, "_load_checkpoint_megatron", native, raising=False)
+    monkeypatch.setattr(checkpoint, "_load_checkpoint_megatron", native)
     assert checkpoint.load_checkpoint([], None, None, {}, skip_load) == (82, 0)
     assert calls == (["validate", "native"] if skip_load else ["validate", "base-model", "native"])
     assert native.call_args.kwargs["strict"] is True
