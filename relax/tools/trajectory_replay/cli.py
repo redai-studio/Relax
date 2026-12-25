@@ -8,6 +8,9 @@ Usage:
     python -m relax.tools.trajectory_replay validate <bundle>
     python -m relax.tools.trajectory_replay replay   <bundle> [--stage all]
         [--sample s-0 --group g-1 --batch mb-0007 --step 120:0 --rollout 120]
+    python -m relax.tools.trajectory_replay report   <bundle-or-dir>
+        [--format json|markdown|html] [--output PATH]
+        [--baseline <bundle-or-dir>] [--fail-on-regression]
 
 inspect works on incomplete bundles (no COMPLETE required); validate
 and replay require a complete, checksum-validated bundle. replay
@@ -16,7 +19,8 @@ semantic-group closure); cohort-level stages (loss) are skipped for a partial
 selection. --step ROLLOUT_ID:STEP_ID selects that actor step by exact
 actor_step_id match. --rollout ROLLOUT_ID selects a rollout-level bundle.
 On a capture directory, the matching bundle is picked; the two flags are
-mutually exclusive.
+mutually exclusive. report aggregates a bundle, capture directory or cohort
+directory into a deterministic diagnosis and can gate CI on baseline diffs.
 """
 
 from __future__ import annotations
@@ -29,6 +33,14 @@ from typing import TYPE_CHECKING
 
 from relax.utils.logging_utils import get_logger
 from relax.utils.replay.bundle import cohort_expected_ranks
+from relax.utils.replay.diagnose import (
+    BaselineDiff,
+    DiagnosisReport,
+    DiagnosisStatus,
+    diagnose_path,
+    diff_diagnoses,
+)
+from relax.utils.replay.report_render import render_report
 from relax.utils.replay.runner import replay as run_replay
 from relax.utils.replay.schema import index_from_dict, manifest_from_dict
 from relax.utils.replay.validate import validate_bundle
@@ -264,6 +276,73 @@ def _replay(
     return 0 if report.passed else 1
 
 
+_GATE_BLOCKED_STATUSES = frozenset(
+    {
+        DiagnosisStatus.INVALID.value,
+        DiagnosisStatus.PARTIAL.value,
+        DiagnosisStatus.UNSUPPORTED.value,
+    }
+)
+
+
+def _regression_gate_failures(
+    report: DiagnosisReport,
+    baseline_report: DiagnosisReport | None,
+    diff: BaselineDiff | None,
+) -> list[str]:
+    failures: list[str] = []
+    if baseline_report is None:
+        failures.append("--fail-on-regression requires --baseline")
+    elif baseline_report.status in _GATE_BLOCKED_STATUSES:
+        failures.append(f"baseline unavailable (status {baseline_report.status})")
+    if report.status in _GATE_BLOCKED_STATUSES:
+        failures.append(f"candidate unavailable (status {report.status})")
+    if diff is not None and diff.has_regressions:
+        regressions = [
+            f"{change.key} ({change.change})" for change in diff.changes if change.change in ("regression", "removed")
+        ]
+        failures.append(f"{len(regressions)} regression(s): {', '.join(regressions)}")
+    return failures
+
+
+def _report(
+    path: Path,
+    fmt: str,
+    output: Path | None,
+    baseline: Path | None,
+    fail_on_regression: bool,
+) -> int:
+    report = diagnose_path(path)
+    baseline_report: DiagnosisReport | None = None
+    diff: BaselineDiff | None = None
+    if baseline is not None:
+        baseline_report = diagnose_path(baseline)
+        diff = diff_diagnoses(baseline_report, report)
+        report.baseline = diff
+    try:
+        rendered = render_report(report, fmt, diff)
+    except ValueError as exc:
+        logger.error("%s", exc)
+        return 1
+    if output is not None:
+        try:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(rendered, encoding="utf-8")
+        except OSError as exc:
+            logger.error("failed to write report to %s: %s", output, exc)
+            return 1
+        logger.info("report written to %s (verdict=%s)", output, report.status)
+    else:
+        sys.stdout.write(rendered)
+    if fail_on_regression:
+        failures = _regression_gate_failures(report, baseline_report, diff)
+        for failure in failures:
+            logger.error("regression gate failed: %s", failure)
+        if failures:
+            return 1
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="relax.tools.trajectory_replay", description="Offline trajectory replay")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -291,6 +370,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="select a rollout-level bundle by rollout_id",
     )
 
+    report_parser = subparsers.add_parser(
+        "report", help="diagnose a bundle, capture directory or cohort and render a report"
+    )
+    report_parser.add_argument("path", type=Path)
+    report_parser.add_argument(
+        "--format",
+        choices=("json", "markdown", "html"),
+        default="markdown",
+        help="report format (default: markdown)",
+    )
+    report_parser.add_argument(
+        "--output", type=Path, default=None, help="write the report to a file instead of stdout"
+    )
+    report_parser.add_argument(
+        "--baseline", type=Path, default=None, help="baseline bundle or directory to compare against"
+    )
+    report_parser.add_argument(
+        "--fail-on-regression",
+        action="store_true",
+        help="exit non-zero when the baseline diff has regressions or candidate/baseline is unavailable",
+    )
+
     return parser
 
 
@@ -302,6 +403,8 @@ def main(argv: list[str] | None = None) -> int:
         return _validate(args.bundle)
     if args.command == "replay":
         return _replay(args.bundle, args.stage, args.sample, args.group, args.batch, args.step, args.rollout)
+    if args.command == "report":
+        return _report(args.path, args.format, args.output, args.baseline, args.fail_on_regression)
     return 1
 
 

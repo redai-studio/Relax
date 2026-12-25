@@ -102,6 +102,23 @@ bundle b-00001 — first divergent stage: advantage.estimate
           ...
 ```
 
+### 诊断报告与回归门禁
+
+`report` 将 `validate` 与 `replay` 组合为确定性诊断，接受单个 bundle、capture 目录或包含 `rank-*` 的 cohort 目录：
+
+```bash
+# 输出 Markdown 摘要（默认），适用于单个 bundle、capture 目录或 cohort 目录。
+python -m relax.tools.trajectory_replay report <bundle-or-dir> --format markdown
+
+# 输出单文件离线 HTML 报告，支持按 stage / failure category / sample 筛选。
+python -m relax.tools.trajectory_replay report <bundle-or-dir> --format html --output report.html
+
+# 与 baseline 对比，并在出现新回归或缺失 bundle 时让 CI 失败。
+python -m relax.tools.trajectory_replay report <candidate> --baseline <baseline> --format json --fail-on-regression
+```
+
+每份诊断包含 verdict（`pass` / `fail` / `invalid` / `partial` / `unsupported`）、失败类别、首个分歧 stage、各 stage 的 mismatch / non-finite / 最大误差汇总，以及受影响的 sample、semantic group、micro-batch 与字段计数。目录报告会输出 cohort 完整性表（expected / present / missing ranks）；不完整 cohort 以及缺少父目录 `COMPLETE` 的多 rank bundle 会被判定为 `partial`，而不是抛错退出。`--baseline` 按相对路径匹配 bundle，并分类为 `added`、`removed`、`regression`、`fixed`、`changed` 或 `unchanged`；pass 变为非 pass、分歧 stage 前移或候选缺失 bundle 都视为回归，会使 `--fail-on-regression` 返回非零退出码。JSON 输出排序稳定，便于 CI 消费；报告只包含 bundle id、hash 与数值摘要，HTML 会转义所有元数据且不加载外部资源。未指定 `--fail-on-regression` 时，`report` 即使 verdict 为 `fail` 或 `invalid` 也在渲染完成后返回 0。
+
 ## 启用生产捕获
 
 捕获默认关闭，不改变训练数值。通过环境变量打开（不改 CLI 参数解析）；Actor 在
