@@ -58,19 +58,38 @@ class InitialWeightSyncTests(unittest.TestCase):
             await asyncio.wait_for(receivers_started.wait(), timeout=0.5)
             await finish(role)
 
+        controller_config = SimpleNamespace(
+            debug_train_only=False,
+            debug_rollout_only=False,
+            fully_async=True,
+            hybrid=False,
+        )
+        for key, value in config.items():
+            setattr(controller_config, key, value)
+
         services = {}
         for role in ["actor", "rollout", *sorted(required_receivers)]:
-            service = Service.__new__(Service)
-            service.role = role
+            service = Service(
+                cls=object,
+                role=role,
+                healthy=None,
+                config=controller_config,
+                num_gpus=0,
+                defer_deploy=True,
+            )
             service.run = MagicMock(return_value=None)
             service.set_step = AsyncMock()
             if role == "actor":
                 response = FakeDeploymentResponse(sender)
                 service.handle = SimpleNamespace(
-                    update_weights_fully_async=SimpleNamespace(remote=MagicMock(return_value=response))
+                    update_weights_fully_async=SimpleNamespace(remote=MagicMock(return_value=response)),
+                    set_barriers=SimpleNamespace(remote=AsyncMock()),
                 )
+                service.set_rollout_manager = AsyncMock()
                 service.get_step = AsyncMock(return_value=0)
                 responses[role] = response
+            elif role == "rollout":
+                service.get_rollout_manager = AsyncMock(return_value=None)
             elif role in required_receivers:
                 response = FakeDeploymentResponse(lambda role=role: receiver(role))
                 service.handle = SimpleNamespace(
@@ -88,32 +107,19 @@ class InitialWeightSyncTests(unittest.TestCase):
                     self.assertEqual(set(cancelled), {"actor", *required_receivers} - {fail_role})
 
         controller = Controller.__new__(Controller)
-        controller.config = SimpleNamespace(
-            debug_train_only=False, debug_rollout_only=False, fully_async=True, hybrid=False
-        )
+        controller.config = controller_config
         controller.serve_dict = services
         controller._teacher_manager = None
-        controller._fault_events = None
-        controller._fault_recovery = None
         controller._restarting = False
         controller._inference_recovery = None
-        controller._terminal_eval_error = None
         controller._restart_lock = threading.RLock()
         controller._training_wait_done = threading.Event()
         controller._cleanup_s3_model_weights_after_init = MagicMock()
         controller._report_error_to_metrics_service = MagicMock()
         controller._pending_task_refs_lock = threading.Lock()
         controller._pending_task_refs = []
-        for key, value in config.items():
-            setattr(controller.config, key, value)
         error = None
-        with patch.multiple(
-            controller_mod,
-            logger=MagicMock(),
-            run=lambda coro: asyncio.run(run_bounded(coro)),
-            set_managed_opd_teacher_on_actor_service=AsyncMock(),
-            _needs_rollout_manager_setup=lambda _: False,
-        ):
+        with patch.object(controller_mod, "run", lambda coro: asyncio.run(run_bounded(coro))):
             try:
                 controller.training_loop()
             except RuntimeError as exc:
