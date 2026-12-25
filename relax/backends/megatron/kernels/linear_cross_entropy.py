@@ -54,12 +54,11 @@ _KERNEL_IMPORT_ERROR: ImportError | None = None
 try:
     import cuda.bindings.driver as cuda
     import cutlass
-    import cutlass.cute as cute
-    import cutlass.pipeline as pipeline
     import cutlass.utils as cutlass_utils
     import cutlass.utils.blackwell_helpers as sm100_utils
     import triton
     import triton.language as tl
+    from cutlass import cute, pipeline
     from cutlass.cute.nvgpu import cpasync, tcgen05
     from cutlass.cute.runtime import from_dlpack
 

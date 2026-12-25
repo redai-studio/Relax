@@ -63,7 +63,7 @@ def sft_module(monkeypatch, processor_pool_module):
             sys.modules[module_name] = original_module
         if components_module is not None:
             if sft_attr_was_set:
-                setattr(components_module, "sft", original_sft_attr)
+                components_module.sft = original_sft_attr
             elif hasattr(components_module, "sft"):
                 delattr(components_module, "sft")
 

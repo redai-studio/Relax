@@ -2187,7 +2187,7 @@ def loss_function(
         value.to(logits.device) if isinstance(value, torch.Tensor) else torch.tensor(value, device=logits.device)
         for value in log.values()
     ]
-    log_values = torch.stack([denominator] + metric_values)
+    log_values = torch.stack([denominator, *metric_values])
     if is_dummy:
         # Drop this mb's contribution from logged metric averages.
         log_values = torch.zeros_like(log_values)

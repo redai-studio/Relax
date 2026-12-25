@@ -6033,6 +6033,14 @@ index a60657f..954c6ec 100644
 +
 +
  @app.api_route("/unload_lora_adapter", methods=["POST"])
+@@ -1852,3 +1933,6 @@ async def continue_generation(
+     """Continue generation."""
+-    await _global_state.tokenizer_manager.continue_generation(obj)
++    try:
++        await _global_state.tokenizer_manager.continue_generation(obj)
++    except Exception as e:
++        return _create_error_response(e)
+     return ORJSONResponse(
 @@ -2617,3 +2698,4 @@ def _wait_and_warmup(
          post_warmup_callback()
 -    _freeze_gc_after_server_warmup(server_args)
@@ -6316,6 +6324,21 @@ index 152a104..f72f8ae 100644
 +            v.masked_fill_(invalid_v[:, None, None], 0)
 +
          # Use FA3 for SM90 (Hopper/H200)
+diff --git a/python/sglang/srt/layers/attention/dsv4/compressor.py b/python/sglang/srt/layers/attention/dsv4/compressor.py
+index 5a36598..233b88f 100644
+--- a/python/sglang/srt/layers/attention/dsv4/compressor.py
++++ b/python/sglang/srt/layers/attention/dsv4/compressor.py
+@@ -135,4 +135,9 @@ class Compressor(BaseFusedOp):
+         assert loaded_weight.shape == param.shape
++        # Transform checkpoint coordinates before the resident write so partial
++        # or repeated weight reloads preserve untouched words in the installed layout.
++        if self.overlap and not _is_npu:
++            halves = torch.chunk(loaded_weight, 2, dim=-1)
++            loaded_weight = torch.cat(halves, dim=0).view(self.ratio, -1)
+         param.data.copy_(loaded_weight)
+-        self._apply_ape_hotfix()
++        self.ape_converted = True
+
 diff --git a/python/sglang/srt/layers/attention/linear/gdn_backend.py b/python/sglang/srt/layers/attention/linear/gdn_backend.py
 index 24fd722..a4e131d 100644
 --- a/python/sglang/srt/layers/attention/linear/gdn_backend.py
@@ -8498,6 +8521,23 @@ index 5f74aed..bcc53c3 100644
              video_data=self.video_data[i],
 +            video_config=self.video_config,
              audio_data=self.audio_data[i],
+@@ -2155,2 +2174,11 @@ class ContinueGenerationReqInput(BaseReq, kw_only=True):
+     torch_empty_cache: bool = True
++    # Opt-in synchronous TP completion ACK (pp_size == 1, dp_size == 1, attn_dp_size == 1).
++    wait_for_completion: bool = False
++    pause_seq: Optional[int] = None
++
++
++class ContinueGenerationReqOutput(BaseReq, kw_only=True):
++    success: bool
++    message: str = ""
++    pause_seq: Optional[int] = None
+
+@@ -2167,2 +2195,4 @@ class PauseContinueBroadcastReq(BaseReq, kw_only=True):
+     is_pause: bool
++    pause_seq: Optional[int] = None
++    resolve_future: bool = True
+
 @@ -2216,3 +2235,3 @@ class UpdateWeightsFromDistributedReqInput(BaseReq, kw_only=True):
      # which runners the op applies to
 -    selector: Literal["target", "draft", "all"] = "all"
@@ -8604,6 +8644,46 @@ index 5f74aed..bcc53c3 100644
 -) = LoRAUpdateOutput
 +) = UpdateLoRAFromDistributedReqOutput = LoRAUpdateOutput
 
+diff --git a/python/sglang/srt/managers/multi_tokenizer_mixin.py b/python/sglang/srt/managers/multi_tokenizer_mixin.py
+index 2140f3b..772c611 100644
+--- a/python/sglang/srt/managers/multi_tokenizer_mixin.py
++++ b/python/sglang/srt/managers/multi_tokenizer_mixin.py
+@@ -51,2 +51,3 @@ from sglang.srt.managers.io_struct import (
+     ContinueGenerationReqInput,
++    ContinueGenerationReqOutput,
+     FreezeGCReq,
+@@ -493,5 +494,14 @@ class MultiTokenizerRouter:
+             ):
+-                # Broadcast to ALL workers so every worker's is_pause is set
++                if isinstance(recv_obj, ContinueGenerationReqInput) and getattr(
++                    recv_obj, "wait_for_completion", False
++                ):
++                    recv_obj.pause_seq = getattr(self, "_pause_seq", 0)
++                    await async_sock_send(self.send_to_scheduler, recv_obj)
++                    continue
+                 is_pause = isinstance(recv_obj, PauseGenerationReqInput)
+-                broadcast = PauseContinueBroadcastReq(is_pause=is_pause)
++                if is_pause:
++                    self._pause_seq = getattr(self, "_pause_seq", 0) + 1
++                broadcast = PauseContinueBroadcastReq(
++                    is_pause=is_pause, pause_seq=getattr(self, "_pause_seq", 0)
++                )
+                 for ipc_name in self.all_worker_ipcs:
+@@ -516,2 +526,14 @@ class MultiTokenizerRouter:
+     async def _distribute_result_to_workers(self, recv_obj):
++        if isinstance(recv_obj, ContinueGenerationReqOutput):
++            if (
++                recv_obj.success
++                and recv_obj.pause_seq == getattr(self, "_pause_seq", 0)
++            ):
++                broadcast = PauseContinueBroadcastReq(
++                    is_pause=False,
++                    pause_seq=recv_obj.pause_seq,
++                    resolve_future=False,
++                )
++                for ipc_name in self.all_worker_ipcs:
++                    self.socket_mapping.send_output(ipc_name, broadcast)
+         if isinstance(recv_obj, BaseReq):
 diff --git a/python/sglang/srt/managers/schedule_batch.py b/python/sglang/srt/managers/schedule_batch.py
 index 0a285fd..8697fb7 100644
 --- a/python/sglang/srt/managers/schedule_batch.py
@@ -8660,6 +8740,10 @@ index 7239a84..437637d 100644
  )
 +from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
  from sglang.srt.constrained.grammar_manager import GrammarManager
+@@ -162,2 +163,3 @@ from sglang.srt.managers.io_struct import (
+     ContinueGenerationReqInput,
++    ContinueGenerationReqOutput,
+     ControlAckOutput,
 @@ -193,2 +194,3 @@ from sglang.srt.managers.io_struct import (
      PdRoleSwitchReqInput,
 +    PostProcessWeightsReqInput,
@@ -8772,11 +8856,96 @@ index 7239a84..437637d 100644
 +            logger.info("Cache flush skipped: KV memory is already released.")
 +            return True
          if self.is_fully_idle(ignore_waiting=self.pause_state.paused):
-@@ -6720,2 +6788,4 @@ class Scheduler(
+@@ -6720,22 +6788,69 @@ class Scheduler(
      def continue_generation(self, recv_req: ContinueGenerationReqInput):
-+        self.weight_updater.finalize_pending_bf16_weights()
-+        self.weight_updater.clear_mm_embedding_cache_after_update()
-         if recv_req.torch_empty_cache:
+-        if recv_req.torch_empty_cache:
+-            before_mb = torch.cuda.memory_reserved() / (1024 * 1024)
+-            torch.cuda.empty_cache()
+-            after_mb = torch.cuda.memory_reserved() / (1024 * 1024)
+-            logger.info(
+-                f"[continue_generation] torch.cuda.empty_cache() called: "
+-                f"reserved {before_mb:.1f} MB -> {after_mb:.1f} MB "
+-                f"(freed {before_mb - after_mb:.1f} MB)"
+-            )
+-        # Enqueue any rebootstrap requests that were staged during a
+-        # retract-mode pause. Deferring until resume keeps the preallocation
+-        # queue empty during the pause window (so an intervening weight update
+-        # can flush the cache) and recomputes the prefix KV under the updated
+-        # weights.
+-        if (
+-            self.disaggregation_mode == DisaggregationMode.DECODE
+-            and self.disagg_decode_prealloc_queue is not None
+-        ):
+-            self.disagg_decode_prealloc_queue.enqueue_held_rebootstrap()
+-        self.pause_state.resume()
++        def _run_continue_body():
++            self.weight_updater.finalize_pending_bf16_weights()
++            self.weight_updater.clear_mm_embedding_cache_after_update()
++            if recv_req.torch_empty_cache:
++                before_mb = torch.cuda.memory_reserved() / (1024 * 1024)
++                torch.cuda.empty_cache()
++                after_mb = torch.cuda.memory_reserved() / (1024 * 1024)
++                logger.info(
++                    f"[continue_generation] torch.cuda.empty_cache() called: "
++                    f"reserved {before_mb:.1f} MB -> {after_mb:.1f} MB "
++                    f"(freed {before_mb - after_mb:.1f} MB)"
++                )
++        def _resume_generation():
++            # Enqueue any rebootstrap requests that were staged during a
++            # retract-mode pause. Deferring until resume keeps the preallocation
++            # queue empty during the pause window (so an intervening weight update
++            # can flush the cache) and recomputes the prefix KV under the updated
++            # weights.
++            if (
++                self.disaggregation_mode == DisaggregationMode.DECODE
++                and self.disagg_decode_prealloc_queue is not None
++            ):
++                self.disagg_decode_prealloc_queue.enqueue_held_rebootstrap()
++            self.pause_state.resume()
++
++        if not getattr(recv_req, "wait_for_completion", False):
++            _run_continue_body()
++            _resume_generation()
++            return None
++
++        pause_seq = getattr(recv_req, "pause_seq", None)
++        if getattr(getattr(self, "pp_group", None), "world_size", 1) > 1:
++            return ContinueGenerationReqOutput(
++                success=False,
++                message="continue_generation(wait_for_completion=True) requires pp_size == 1",
++                pause_seq=pause_seq,
++            )
++
++        err: Optional[str] = None
++        try:
++            _run_continue_body()
++        except Exception as exc:
++            err = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
++
++        coord_group = getattr(self, "tp_cpu_group", None) or getattr(
++            self, "dp_tp_cpu_group", None
++        )
++        if coord_group is not None and torch.distributed.is_initialized():
++            world_size = torch.distributed.get_world_size(group=coord_group)
++            if world_size > 1:
++                errors = [None] * world_size
++                torch.distributed.all_gather_object(errors, err, group=coord_group)
++                failed = [e for e in errors if e is not None]
++            else:
++                failed = [err] if err is not None else []
++        else:
++            failed = [err] if err is not None else []
++
++        if failed:
++            msg = " | ".join(failed)
++            logger.error(f"[continue_generation] failed, keeping paused: {msg}")
++            return ContinueGenerationReqOutput(
++                success=False, message=msg, pause_seq=pause_seq
++            )
++
++        _resume_generation()
++        return ContinueGenerationReqOutput(success=True, pause_seq=pause_seq)
+
 @@ -6851,3 +6921,6 @@ class Scheduler(
  
 -        result = self.tp_worker.load_lora_adapter_from_tensors(recv_req)
@@ -9298,6 +9467,10 @@ diff --git a/python/sglang/srt/managers/tokenizer_control_mixin.py b/python/sgla
 index c9f1e07..6cb8c9e 100644
 --- a/python/sglang/srt/managers/tokenizer_control_mixin.py
 +++ b/python/sglang/srt/managers/tokenizer_control_mixin.py
+@@ -28,2 +28,3 @@ from sglang.srt.managers.io_struct import (
+     CloseSessionReqInput,
++    ContinueGenerationReqOutput,
+     DestroyWeightsUpdateGroupReqInput,
 @@ -61,2 +61,4 @@ from sglang.srt.managers.io_struct import (
      PdRoleSwitchReqOutput,
 +    PostProcessWeightsReqInput,
@@ -9312,6 +9485,10 @@ index c9f1e07..6cb8c9e 100644
      ("update_weight_version", UpdateWeightVersionReqOutput),
 +    ("post_process_weights", PostProcessWeightsReqOutput),
      ("get_weights_by_name", GetWeightsByNameReqOutput),
+@@ -134,2 +140,3 @@ _COMMUNICATOR_SPECS = [
+     ("flush_cache", FlushCacheReqOutput),
++    ("continue_generation", ContinueGenerationReqOutput),
+     ("add_external_corpus", AddExternalCorpusReqOutput),
 @@ -195,2 +200,3 @@ class TokenizerControlMixin:
              mode = spec[2] if len(spec) > 2 else "queueing"
 +            correlated = name == "get_internal_state"
@@ -10080,7 +10257,11 @@ index 4ac9f30..64aa284 100644
 +            sent = True
 +        if sent and self.enable_metrics:
              # TODO: also use custom_labels from the request
-@@ -2596,10 +2691,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -2589,2 +2684,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+         async with self.is_pause_cond:
++            self._pause_seq = getattr(self, "_pause_seq", 0) + 1
+             self.is_pause = True
+@@ -2596,14 +2692,59 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
      async def _abort_all_until_unlocked(self):
 -        # we are using the model_update_lock to check if there is still on-going requests.
 -        while True:
@@ -10099,6 +10280,87 @@ index 4ac9f30..64aa284 100644
 +                next_abort = now + 1.0
 +            await asyncio.sleep(0.01)
 
+     async def continue_generation(self, obj: ContinueGenerationReqInput):
++        if not getattr(obj, "wait_for_completion", False):
++            if self.tokenizer_ipc_name is not None:
++                await self._pause_continue_through_router(obj)
++                return
++
++            async with self.is_pause_cond:
++                self.is_pause = False
++                await self._async_dispatch_to_scheduler(obj)
++                self.is_pause_cond.notify_all()
++            return
++
++        try:
++            parallel = get_parallel()
++            pp_size = int(parallel.pp_size)
++            dp_size = int(parallel.dp_size)
++            attn_dp_size = int(parallel.attn_dp_size)
++        except (ValueError, RuntimeError, AttributeError):
++            server_args = getattr(self, "server_args", None)
++            pp_size = int(getattr(server_args, "pp_size", 1)) if server_args is not None else 1
++            dp_size = int(getattr(server_args, "dp_size", 1)) if server_args is not None else 1
++            attn_dp_size = int(getattr(server_args, "attn_dp_size", 1)) if server_args is not None else 1
++        if pp_size > 1 or dp_size > 1 or attn_dp_size > 1:
++            raise ValueError(
++                "continue_generation(wait_for_completion=True) requires "
++                "pp_size == 1, dp_size == 1, and attn_dp_size == 1"
++            )
++
++        from sglang.srt.managers.communicator import FanOutCommunicator
++
++        seq = getattr(self, "_pause_seq", 0)
++        lock = getattr(self, "_continue_generation_lock", None)
++        if lock is None:
++            lock = asyncio.Lock()
++            self._continue_generation_lock = lock
++        async with lock:
++            if self.tokenizer_ipc_name is None:
++                async with self.is_pause_cond:
++                    if getattr(self, "_pause_seq", 0) != seq:
++                        return
++            elif getattr(self, "_pause_seq", 0) != seq:
++                return
++            self.auto_create_handle_loop()
++            results = await self.continue_generation_communicator(obj)
++        success, message = FanOutCommunicator.merge_results(results)
++        if not success:
++            raise RuntimeError(message or "Scheduler failed to continue generation.")
+         if self.tokenizer_ipc_name is not None:
+-            await self._pause_continue_through_router(obj)
+             return
+@@ -2611,5 +2752,5 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+         async with self.is_pause_cond:
+-            self.is_pause = False
+-            await self._async_dispatch_to_scheduler(obj)
+-            self.is_pause_cond.notify_all()
++            if getattr(self, "_pause_seq", 0) == seq:
++                self.is_pause = False
++                self.is_pause_cond.notify_all()
+
+@@ -2632,4 +2773,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+             if obj.is_pause:
++                if getattr(obj, "pause_seq", None) is not None:
++                    self._pause_seq = max(
++                        getattr(self, "_pause_seq", 0), obj.pause_seq
++                    )
+                 self.is_pause = True
+-            else:
++            elif (
++                getattr(obj, "pause_seq", None) is None
++                or obj.pause_seq >= getattr(self, "_pause_seq", 0)
++            ):
+                 self.is_pause = False
+@@ -2638,3 +2786,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+         # Resolve the pending future if this worker initiated the pause/continue
+-        if self._pause_continue_future and not self._pause_continue_future.done():
++        if (
++            getattr(obj, "resolve_future", True)
++            and self._pause_continue_future
++            and not self._pause_continue_future.done()
++        ):
+             self._pause_continue_future.set_result(True)
 @@ -2793,3 +2888,3 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                  if rid in self.rid_to_state:
 -                    self.abort_request(rid)
@@ -11716,8 +11978,8 @@ index 2439a1d..d32d77e 100644
 -                )
 +                target = emb.weight.data[local_start : local_start + n_rows]
 +                source = loaded_weight[src_start : src_start + n_rows]
-+                if target.device.type == "cpu" and source.dtype == target.dtype:
-+                    # Blocking copy keeps the sender's IPC-buffer lifetime safe.
++                if source.dtype == target.dtype:
++                    # Blocking copy directly into CPU or GPU target without an extra full-shard temporary.
 +                    target.copy_(source)
 +                else:
 +                    target.copy_(source.to(device=target.device, dtype=target.dtype))

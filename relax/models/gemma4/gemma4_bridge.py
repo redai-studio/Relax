@@ -39,6 +39,9 @@ class Gemma4DenseBridge(Gemma4VLBridge):
     ``GEMMA4_CONVERSION_MODE=text`` loads the VL checkpoint as text-only.
     """
 
+    # The inherited HF export callback only drops synthetic names; tensors stay unchanged.
+    hf_export_preserves_tensors = True
+
     def provider_bridge(self, hf_pretrained: PreTrainedCausalLM):
         """Return upstream's provider, re-pointed at its Relax subclass."""
         provider = super().provider_bridge(hf_pretrained)

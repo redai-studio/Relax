@@ -117,7 +117,7 @@ def build_data_fields(args: Namespace, *, consumer: str = "actor") -> list[str]:
 
 def build_async_train_data_fields(args: Namespace) -> list[str]:
     """Fields consumed by the pure fully-async Megatron training RPC."""
-    data_fields = base_rollout_fields(args) + ["advantages", "returns"]
+    data_fields = [*base_rollout_fields(args), "advantages", "returns"]
     # In true on-policy mode, actor_fwd is absent and old_log_probs is
     # recomputed inline from the train forward (see policy_loss_function).
     if args.advantage_estimator == "score_centering":
