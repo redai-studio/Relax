@@ -10,14 +10,17 @@ import os
 import sys
 import tempfile
 import time
-from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Any, TextIO
+from typing import TYPE_CHECKING, Any, TextIO
 
 import pytest
 import torch
 
 from relax.utils.tq.correctness import diff_digests, leaf_digests, payload_rows
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 
 def _has_real_submodule(dotted: str) -> bool:

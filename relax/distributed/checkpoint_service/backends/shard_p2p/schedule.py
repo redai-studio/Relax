@@ -24,11 +24,9 @@ import sys
 import zlib
 from array import array
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from .layout import TensorRegion
 from .plan import fingerprint, region_write, validate_coverage
 from .topology import (
     EndpointIdentity,
@@ -36,6 +34,12 @@ from .topology import (
     HostKey,
     build_host_allgather_groups,
 )
+
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
+    from .layout import TensorRegion
 
 
 DEFAULT_SLOT_BYTES = 128 * 1024 * 1024  # Locked in by Phase 0 16xH20 microbench

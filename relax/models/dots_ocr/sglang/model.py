@@ -2,7 +2,7 @@
 
 """SGLang external model for dotsocr2."""
 
-from typing import Iterable
+from collections.abc import Iterable
 
 import torch
 from sglang.srt.layers.logits_processor import LogitsProcessor

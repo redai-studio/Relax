@@ -18,7 +18,7 @@ from relax.engine.sft.dataset.sample import CanonicalSample
 _GENERATION_MARKER_RE = re.compile(r"{%-?\s*generation\s*-?%}")
 
 
-def HAS_GENERATION_MARKER(template_str: str | None) -> bool:  # noqa: N802
+def HAS_GENERATION_MARKER(template_str: str | None) -> bool:
     if not template_str:
         return False
     return bool(_GENERATION_MARKER_RE.search(template_str))

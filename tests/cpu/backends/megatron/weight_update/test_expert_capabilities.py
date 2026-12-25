@@ -9,8 +9,8 @@ import torch
 
 pytest.importorskip("megatron.core", reason="Bridge capability tests require Megatron Core", exc_type=ImportError)
 
-from relax.backends.megatron.weight_update.bridge_converter import BridgeConverter  # noqa: E402
-from relax.backends.megatron.weight_update.expert_routing import ExpertLayout, bf16_expert_projection  # noqa: E402
+from relax.backends.megatron.weight_update.bridge_converter import BridgeConverter
+from relax.backends.megatron.weight_update.expert_routing import ExpertLayout, bf16_expert_projection
 
 
 @pytest.mark.parametrize("prefix", ["model.layers.2", "model.language_model.layers.2"])

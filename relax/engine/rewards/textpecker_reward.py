@@ -100,9 +100,9 @@ def parse_json_from_answer(answer_raw: str):
     except json.JSONDecodeError as second_e:
         error_msg = [
             f"JSON解析失败（原始内容前50字符: {json_str[:50]}...）",
-            f"第一次错误: {str(first_e)}" if first_e else "",
+            f"第一次错误: {first_e!s}" if first_e else "",
             f"清理后内容前50字符: {cleaned_str[:50]}...",
-            f"第二次错误: {str(second_e)}",
+            f"第二次错误: {second_e!s}",
         ]
         assert False, "\n".join(filter(None, error_msg))
 
