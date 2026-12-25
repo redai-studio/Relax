@@ -1703,7 +1703,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 window = self._sft_window_prefetcher.get(rollout_id)
             except _SFTPrefetchMiss:
                 window = None
-            except BaseException as exc:  # noqa: BLE001
+            except BaseException as exc:
                 local_error = exc
 
         # TP=1 has no intra-TP agreement to perform. Fold shape and readiness
@@ -1797,7 +1797,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     first_ready_event = device_module.Event()
                     first_ready_event.record(self._sft_copy_stream)
                 first_device_micro_batch = (first_device_batch, first_meta)
-            except BaseException as exc:  # noqa: BLE001
+            except BaseException as exc:
                 repack_error = exc
         if not (fast_ready and same_microbatch_count):
             _raise_if_sft_peer_error(
@@ -2079,7 +2079,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 time.sleep(retry_sleep_s)
                 try:
                     window = self._fetch_sft_prepack_window_once(task_name, rollout_id, data_fields)
-                except BaseException as exc:  # noqa: BLE001
+                except BaseException as exc:
                     recovery_error = exc
 
         recovery_error_flag = torch.tensor([1 if recovery_error is not None else 0], dtype=torch.int, device=device)
@@ -3768,7 +3768,7 @@ class MegatronTrainRayActor(TrainRayActor):
             if future.done():
                 try:
                     future.result()
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     logger.warning("Discarded SFT train-data prefetch also failed: %s", exc)
                 if getattr(self, "_sft_image_prefetch", None) is not None:
                     self._sft_image_prefetch.discard(prefetched_rollout_id)
@@ -3782,7 +3782,7 @@ class MegatronTrainRayActor(TrainRayActor):
             with timer("sft_train_prefetch_wait"):
                 try:
                     prefetched_fetch = future.result()
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     local_error = exc
 
         agreed_fetch = _agree_sft_train_prefetch_result(prefetched_fetch, local_error, fatal=fatal)
