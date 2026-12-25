@@ -5,8 +5,6 @@ projection."""
 
 from __future__ import annotations
 
-import socket
-from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -29,12 +27,6 @@ from relax.backends.megatron.weight_update.delta_weight_sync.projection import (
 )
 from relax.backends.megatron.weight_update.delta_weight_sync.source import BridgeShardSource
 from relax.backends.megatron.weight_update.fusion import fusion_groups
-
-
-def _free_port() -> int:
-    with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
 
 
 def _base_args(**overrides) -> SimpleNamespace:
@@ -228,7 +220,7 @@ class PLENGramEmbeddingMapping:
 def test_build_export_index_skips_frozen_ple_and_tags_trainable_ple(monkeypatch):
     from megatron.core import parallel_state as mpu
 
-    dist.init_process_group(backend="gloo", init_method=f"tcp://127.0.0.1:{_free_port()}", rank=0, world_size=1)
+    dist.init_process_group(backend="gloo", store=dist.HashStore(), rank=0, world_size=1)
     try:
         gloo_group = dist.new_group(ranks=[0], backend="gloo")
         monkeypatch.setattr(mpu, "get_pipeline_model_parallel_world_size", lambda: 1)
@@ -379,8 +371,8 @@ def test_frozen_hf_names_cache_filter_override_and_gemma4_export_hook():
     assert bc_plain._model_export_hook is None
 
 
-def _aux_module_source_nan_worker(rank: int, port: int, result_q) -> None:
-    dist.init_process_group(backend="gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2)
+def _aux_module_source_nan_worker(rank: int, init_method: str, result_q) -> None:
+    dist.init_process_group(backend="gloo", init_method=init_method, rank=rank, world_size=2)
     try:
         gloo = dist.new_group(backend="gloo")
         aux_mod = torch.nn.Module()
@@ -492,11 +484,11 @@ def _aux_module_source_nan_worker(rank: int, port: int, result_q) -> None:
         dist.destroy_process_group()
 
 
-def test_atomic_group_auxiliary_module_source_single_rank_nan_rejects_all_ranks():
+def test_atomic_group_auxiliary_module_source_single_rank_nan_rejects_all_ranks(tmp_path):
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
-    port = _free_port()
-    procs = [ctx.Process(target=_aux_module_source_nan_worker, args=(r, port, q)) for r in range(2)]
+    init_method = (tmp_path / "gloo").as_uri()
+    procs = [ctx.Process(target=_aux_module_source_nan_worker, args=(r, init_method, q)) for r in range(2)]
     for p in procs:
         p.start()
     for p in procs:
@@ -523,10 +515,10 @@ class _OutputLayerMapping:
         return {self.hf_param: weight}
 
 
-def _pp2_tied_output_layer_worker(rank: int, port: int, result_q) -> None:
+def _pp2_tied_output_layer_worker(rank: int, init_method: str, result_q) -> None:
     from megatron.core import parallel_state as mpu
 
-    dist.init_process_group(backend="gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2)
+    dist.init_process_group(backend="gloo", init_method=init_method, rank=rank, world_size=2)
     try:
         gloo = dist.new_group(ranks=[0, 1], backend="gloo")
         tp_groups = [dist.new_group(ranks=[r], backend="gloo") for r in range(2)]
@@ -616,11 +608,11 @@ def _pp2_tied_output_layer_worker(rank: int, port: int, result_q) -> None:
         dist.destroy_process_group()
 
 
-def test_pp2_tied_embeddings_extra_output_layer_task_projects_lm_head():
+def test_pp2_tied_embeddings_extra_output_layer_task_projects_lm_head(tmp_path):
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
-    port = _free_port()
-    procs = [ctx.Process(target=_pp2_tied_output_layer_worker, args=(r, port, q)) for r in range(2)]
+    init_method = (tmp_path / "gloo").as_uri()
+    procs = [ctx.Process(target=_pp2_tied_output_layer_worker, args=(r, init_method, q)) for r in range(2)]
     for p in procs:
         p.start()
     for p in procs:

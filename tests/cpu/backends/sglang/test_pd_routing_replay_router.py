@@ -189,12 +189,6 @@ def router(tmp_path, request):
         worker.url = f"http://127.0.0.1:{worker.server_port}"
         thread.start()
         workers.append(worker)
-    with socket.socket() as reservation, socket.socket() as metrics_reservation:
-        reservation.bind(("127.0.0.1", 0))
-        metrics_reservation.bind(("127.0.0.1", 0))
-        port = reservation.getsockname()[1]
-        metrics_port = metrics_reservation.getsockname()[1]
-    url = f"http://127.0.0.1:{port}"
     log_path = tmp_path / "router.log"
     for worker in workers:
         worker.router_log_path = log_path
@@ -224,8 +218,6 @@ def router(tmp_path, request):
         "sglang_router.launch_router",
         "--host",
         "127.0.0.1",
-        "--port",
-        str(port),
         *worker_args,
         "--policy",
         "consistent_hashing" if pd_retry else "round_robin",
@@ -240,33 +232,46 @@ def router(tmp_path, request):
         "debug",
         "--prometheus-host",
         "127.0.0.1",
-        "--prometheus-port",
-        str(metrics_port),
     ]
-    with log_path.open("wb") as log:
-        process = subprocess.Popen(
-            command,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "HF_HUB_OFFLINE": "1", "HF_ENDPOINT": workers[0].url},
-            stdin=subprocess.DEVNULL,
-        )
+    expected_workers = 4 if pd_retry and not empty_prefill else 2
+    worker_urls = tuple(worker.url for worker in workers)
+    # The router CLI rejects port 0. Another worker can take either port before the child binds.
+    for attempt in range(3):
+        with socket.socket() as reservation, socket.socket() as metrics_reservation:
+            reservation.bind(("127.0.0.1", 0))
+            metrics_reservation.bind(("127.0.0.1", 0))
+            port = reservation.getsockname()[1]
+            metrics_port = metrics_reservation.getsockname()[1]
+        url = f"http://127.0.0.1:{port}"
+        with log_path.open("wb") as log:
+            process = subprocess.Popen(
+                [*command, "--port", str(port), "--prometheus-port", str(metrics_port)],
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "HF_HUB_OFFLINE": "1", "HF_ENDPOINT": workers[0].url},
+                stdin=subprocess.DEVNULL,
+            )
         try:
             for _ in range(100):
-                assert process.poll() is None, log_path.read_text()
-                try:
-                    with urlopen(url + "/workers", timeout=0.2) as request:
-                        state = json.load(request)
-                    if len(state.get("workers", [])) == (2 if empty_prefill else 4 if pd_retry else 2) and all(
-                        w["is_healthy"] for w in state["workers"]
-                    ):
+                if process.poll() is not None:
+                    output = log_path.read_text()
+                    if attempt < 2 and "Address already in use" in output:
                         break
-                except (URLError, TimeoutError):
-                    pass
+                    pytest.fail(output)
+                try:
+                    with urlopen(url + "/workers", timeout=0.2) as reply:
+                        registered = json.load(reply).get("workers", [])
+                except (URLError, TimeoutError, ConnectionResetError):
+                    registered = []
+                # A competing router may answer /workers before our child reports the bind failure.
+                if len(registered) == expected_workers and all(
+                    w["is_healthy"] and w["url"].startswith(worker_urls) for w in registered
+                ):
+                    yield url, workers
+                    return
                 time.sleep(0.1)
             else:
                 pytest.fail(log_path.read_text())
-            yield url, workers
         finally:
             if process.poll() is None:
                 process.terminate()
