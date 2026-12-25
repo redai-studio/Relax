@@ -1291,7 +1291,7 @@ class SFT(Base):
             while self.step < self.config.num_rollout and not self._stop_event.is_set():
                 await self._produce_one_step()
         except Exception as exc:
-            error_msg = f"SFT producer crashed at step {self.step}: {type(exc).__name__}: {str(exc)}"
+            error_msg = f"SFT producer crashed at step {self.step}: {type(exc).__name__}: {exc!s}"
             self._logger.exception(error_msg)
             # SFT producer failures are deterministic by nature — data schema
             # mismatches, malformed rows, alignment errors. Restarting the

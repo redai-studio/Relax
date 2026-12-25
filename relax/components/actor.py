@@ -265,7 +265,7 @@ class Actor(Base):
                 self._finish_sft_clear()
             except Exception:
                 self._logger.exception("SFT partition cleanup also failed during shutdown")
-            error_msg = f"Actor training failed at step {self.step}: {type(e).__name__}: {str(e)}"
+            error_msg = f"Actor training failed at step {self.step}: {type(e).__name__}: {e!s}"
             self._logger.exception(error_msg)
             try:
                 # Acknowledge the report before waiting for the supervisor. A failed
