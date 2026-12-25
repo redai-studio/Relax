@@ -7,7 +7,6 @@ DAPO-style math question answering tasks.
 """
 
 import re
-from typing import List
 
 import httpx
 
@@ -95,7 +94,7 @@ def _extract_answer(text: str) -> str | None:
     return None
 
 
-def _format_messages(question: str, ground_truth: str, predict_str: str) -> List[dict]:
+def _format_messages(question: str, ground_truth: str, predict_str: str) -> list[dict]:
     prompt = DAPO_GENRM_PROMPT_TEMPLATE.format(
         ice_examples=DAPO_GENRM_ICE_EXAMPLES,
         question=question,
