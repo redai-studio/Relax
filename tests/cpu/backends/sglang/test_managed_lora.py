@@ -3,25 +3,10 @@
 """CPU regressions executing the actual SGLang patch, with GPU RPCs
 replaced."""
 
-import ast
 import asyncio
-import base64
-import binascii
-import copy
-import dataclasses
-import io
 import json
-import pickle
-import runpy
-import sys
-import typing
-import uuid
-from collections import Counter, OrderedDict
-from enum import IntEnum
-from functools import total_ordering
-from multiprocessing.reduction import ForkingPickler
-from types import ModuleType, SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from types import SimpleNamespace
+from unittest.mock import Mock, create_autospec
 
 import httpx
 import msgspec
@@ -33,84 +18,17 @@ from relax.engine.lora_versions.artifact import AdapterArtifact, write_adapter_a
 from relax.engine.lora_versions.identity import snapshot_adapter, tensor_fingerprint
 from relax.engine.lora_versions.manager import PublicationError, SessionKey, VersionState
 from relax.engine.lora_versions.publisher import LoRAPublisher
-from tests.backends.sglang.source_utils import sglang_source_path
-
-
-def definitions(relative, names, namespace):
-    path = sglang_source_path(relative)
-    tree = ast.parse(path.read_text())
-    nodes = [node for node in tree.body if getattr(node, "name", None) in names]
-    assert len(nodes) == len(names), f"missing definitions in {path}: {names}"
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
 
 
 @pytest.fixture
-def runtime(monkeypatch):
-    # Load real registry/counter/locks without importing CUDA kernels or server bootstrap.
-    sglang_source_path("srt/lora/relax_control.py")
-    ns = {name: getattr(typing, name) for name in ("Dict", "List", "Optional", "Union", "Callable")}
-    ns.update(
-        asyncio=asyncio,
-        OrderedDict=OrderedDict,
-        msgspec=msgspec,
-        fields=msgspec.structs.fields,
-        uuid4=uuid.uuid4,
-        uuid5=uuid.uuid5,
-        NAMESPACE_URL=uuid.NAMESPACE_URL,
-        dataclass=dataclasses.dataclass,
+def runtime():
+    control = pytest.importorskip("sglang.srt.lora.relax_control")
+    from sglang.srt import utils
+    from sglang.srt.lora.lora_registry import LoRARef, LoRARegistry, LoRARequestLease
+
+    return SimpleNamespace(
+        control=control, utils=utils, LoRARef=LoRARef, LoRARegistry=LoRARegistry, LoRARequestLease=LoRARequestLease
     )
-    definitions("srt/utils/aio_rwlock.py", ["RWLock", "_ReaderLock", "_WriterLock"], ns)
-    # v1 keeps the counter in the registry and splits serialization out of common.
-    serialization = sglang_source_path("srt/utils/common.py").with_name("serialization.py")
-    counter = "srt/lora/lora_registry.py" if serialization.is_file() else "srt/utils/common.py"
-    definitions(counter, ["ConcurrentCounter"], ns)
-    definitions("srt/lora/lora_registry.py", ["LoRARef", "LoRARegistry", "LoRARequestLease"], ns)
-    registry = ModuleType("sglang.srt.lora.lora_registry")
-    registry.__dict__.update(ns)
-    monkeypatch.setitem(sys.modules, registry.__name__, registry)
-
-    utils = ModuleType("sglang.srt.utils")
-    if serialization.is_file():
-        helpers = runpy.run_path(str(serialization))
-        ns.update({name: helpers[name] for name in helpers["__all__"]})
-    else:
-        ns.update(
-            io=io,
-            ForkingPickler=ForkingPickler,
-            pybase64=base64,
-            pickle=pickle,
-            binascii=binascii,
-            SerializedTensorPayload=str | bytes | bytearray | memoryview,
-        )
-        definitions(
-            "srt/utils/common.py",
-            [
-                "MultiprocessingSerializer",
-                "SafeUnpickler",
-                "_looks_like_pickle_payload",
-                "normalize_serialized_named_tensor_payload",
-                "normalize_serialized_named_tensor_payloads",
-            ],
-            ns,
-        )
-    utils.MultiprocessingSerializer = ns["MultiprocessingSerializer"]
-    utils.normalize_serialized_named_tensor_payloads = ns["normalize_serialized_named_tensor_payloads"]
-    monkeypatch.setitem(sys.modules, utils.__name__, utils)
-
-    control_mixin = ModuleType("sglang.srt.managers.tokenizer_control_mixin")
-    control_mixin.__dict__.update(List=list, LoRAUpdateOutput=SimpleNamespace)
-    definitions("srt/managers/tokenizer_control_mixin.py", ["_merge_lora_update_results"], control_mixin.__dict__)
-    monkeypatch.setitem(sys.modules, control_mixin.__name__, control_mixin)
-    io_struct = ModuleType("sglang.srt.managers.io_struct")
-    io_struct.UnloadLoRAAdapterReqInput = SimpleNamespace
-    io_struct.LoRAUpdateOutput = SimpleNamespace
-    monkeypatch.setitem(sys.modules, io_struct.__name__, io_struct)
-
-    control = ModuleType("sglang.srt.lora.relax_control")
-    monkeypatch.setitem(sys.modules, control.__name__, control)
-    path = sglang_source_path("srt/lora/relax_control.py")
-    exec(compile(path.read_text(), str(path), "exec"), control.__dict__)
-    return SimpleNamespace(**ns, control=control, utils=utils)
 
 
 @pytest.fixture
@@ -196,6 +114,7 @@ async def test_file_missing_on_one_receiver_aborts_without_changing_default(runt
 @pytest.mark.parametrize("damage", [None, "bytes", "identity", "missing", "two_sources"])
 def test_file_worker_validates_received_bytes_before_model_mutation(runtime, tmp_path, damage):
     from safetensors.torch import save_file
+    from sglang.srt.managers.tp_worker import BaseTpWorker
 
     frozen = snapshot()
     artifact = write_adapter_artifact(frozen, tmp_path)
@@ -222,11 +141,6 @@ def test_file_worker_validates_received_bytes_before_model_mutation(runtime, tmp
         (artifact.path / "manifest.json").unlink()
     elif damage == "two_sources":
         req.serialized_named_tensors = [b"unexpected"]
-    path = sglang_source_path("srt/managers/tp_worker.py")
-    cls = next(n for n in ast.parse(path.read_text()).body if getattr(n, "name", None) == "BaseTpWorker")
-    method = next(n for n in cls.body if getattr(n, "name", None) == "load_lora_adapter_from_tensors")
-    ns = {"LoadLoRAAdapterFromTensorsReqInput": object}
-    exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), ns)
     install = Mock(return_value=SimpleNamespace(success=True))
     worker = SimpleNamespace(
         model_runner=SimpleNamespace(load_lora_adapter_from_tensors=install),
@@ -234,10 +148,10 @@ def test_file_worker_validates_received_bytes_before_model_mutation(runtime, tmp
     )
     if damage is not None:
         with pytest.raises((ValueError, FileNotFoundError)):
-            ns[method.name](worker, req)
+            BaseTpWorker.load_lora_adapter_from_tensors(worker, req)
         install.assert_not_called()
     else:
-        result = ns[method.name](worker, req)
+        result = BaseTpWorker.load_lora_adapter_from_tensors(worker, req)
         assert result.fingerprints == frozen.fingerprints
         received = install.call_args.args[1]
         for name, tensor in frozen.copy_tensors().items():
@@ -252,19 +166,8 @@ def test_file_worker_validates_received_bytes_before_model_mutation(runtime, tmp
 
 def test_file_source_survives_http_validation_and_scheduler_ipc(runtime, tmp_path):
     from pydantic import TypeAdapter
+    from sglang.srt.managers.io_struct import LoadLoRAAdapterFromTensorsReqInput
 
-    helper = {"__name__": "snapshot_schema_helpers"}
-    path = sglang_source_path("srt/utils/msgspec_utils.py")
-    exec(compile(path.read_text(), str(path), "exec"), helper)
-    ns = {
-        **vars(runtime),
-        "Any": typing.Any,
-        "Annotated": typing.Annotated,
-        "Base64Bytes": helper["Base64Bytes"],
-        "msgspec_struct_pydantic_core_schema": helper["msgspec_struct_pydantic_core_schema"],
-    }
-    definitions("srt/managers/io_struct.py", ["BaseReq", "LoadLoRAAdapterFromTensorsReqInput"], ns)
-    request_type = ns["LoadLoRAAdapterFromTensorsReqInput"]
     artifact = write_adapter_artifact(snapshot(), tmp_path)
     payload = {
         "lora_name": artifact.identity.lora_name,
@@ -277,10 +180,10 @@ def test_file_source_survives_http_validation_and_scheduler_ipc(runtime, tmp_pat
         "relax_digest": artifact.identity.digest,
         "pinned": True,
     }
-    parsed = TypeAdapter(request_type).validate_json(json.dumps(payload))
+    parsed = TypeAdapter(LoadLoRAAdapterFromTensorsReqInput).validate_json(json.dumps(payload))
     # The control layer assigns this ID before sending the request to workers.
     parsed.lora_id = runtime.LoRARef(lora_name=parsed.lora_name, lora_path="__tensor__", pinned=True).lora_id
-    decoded = msgspec.msgpack.decode(msgspec.msgpack.encode(parsed), type=request_type)
+    decoded = msgspec.msgpack.decode(msgspec.msgpack.encode(parsed), type=LoadLoRAAdapterFromTensorsReqInput)
     assert decoded.relax_artifact_path == str(artifact.path)
     assert decoded.serialized_named_tensors == []
     assert decoded.relax_manifest == artifact.manifest_json
@@ -743,84 +646,41 @@ async def test_registry_acquire_linearizes_before_stop_and_cancellation_rolls_ba
     registry._counters[ref2.lora_id]._condition.release()
 
 
-def tokenizer_methods(runtime):
-    path = sglang_source_path("srt/managers/tokenizer_manager.py")
-    tree = ast.parse(path.read_text())
-    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "TokenizerManager")
-    async_send = any(isinstance(n, ast.AsyncFunctionDef) and n.name == "_send_one_request" for n in cls.body)
-    names = {
-        "_remove_req_state",
-        "_release_lora_lease",
-        "_handle_abort_req",
-        "_handle_batch_output",
-        "_init_child_req_state",
-        "_resolve_lora_path",
-        "_logical_rids",
-        "generate_request",
-        "_validate_and_resolve_lora",
-        "_discard_pending_req_states",
-        "_release_req_states_on_failure",
-        "_finish_ipc_dispatch",
-        "_wait_for_request_unpaused",
-        "_raise_if_request_aborted",
-        "_handle_batch_request",
-        "_dispatch_batch_requests",
-        "_collect_batch_responses",
-        "_init_req_state",
-        "_register_child_rid",
-        "_raise_if_logical_rid_aborted",
-        "_raise_if_logical_request_aborted",
-    }
-    cls.body = [n for n in cls.body if getattr(n, "name", None) in names]
-    cls.bases = []
-    ns = {
-        **vars(runtime),
-        "copy": copy,
-        "ReqState": object,
-        "Optional": typing.Optional,
-        "Union": typing.Union,
-        "List": list,
-        "Dict": dict,
-        "GenerateReqInput": object,
-        "EmbeddingReqInput": object,
-        "fastapi": SimpleNamespace(Request=object, HTTPException=RuntimeError),
-        "AbortReq": object,
-        "BatchStrOutput": type("BatchStrOutput", (), {}),
-        "BatchTokenIDOutput": type("BatchTokenIDOutput", (), {}),
-        "BatchEmbeddingOutput": type("BatchEmbeddingOutput", (), {}),
-        "unwrap_from_pickle": lambda x: x,
-        "is_health_check_generate_req": lambda _: False,
-        "logger": Mock(),
-        "HEALTH_CHECK_RID_PREFIX": "health-",
-    }
-    # Future annotations keep unrelated response type annotations out of this CPU fixture.
-    module = ast.Module(
-        body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), cls],
-        type_ignores=[],
-    )
-    exec(compile(ast.fix_missing_locations(module), str(path), "exec"), ns)
-    manager = ns["TokenizerManager"]()
-    manager._test_async_send = async_send
+@pytest.fixture
+def manager(runtime):
+    from sglang.srt.managers.tokenizer_manager import TokenizerManager
+    from sglang.srt.runtime_context import get_context
+    from sglang.srt.utils.aio_rwlock import RWLock
+
+    # Bypass model and socket startup while keeping the real request lifecycle.
+    manager = object.__new__(TokenizerManager)
     manager.rid_to_state = {}
     manager._lora_draining_requests = {}
     manager._lora_release_tasks = set()
     manager.child_rid_to_logical_rid = {}
     manager.logical_rid_to_child_rids = {}
-    manager.server_args = SimpleNamespace(batch_notify_size=8)
-    # SGLang 0.5.20 reads request configuration through runtime-context accessors.
-    ns.update(
-        get_lora=lambda: manager.server_args,
-        get_serving=lambda: manager.server_args,
-        get_disagg=lambda: manager.server_args,
-    )
     manager.lora_registry = runtime.LoRARegistry()
-    return manager
+    manager.enable_lora = True
+    manager.enable_trace = False
+    manager.disaggregation_mode = "null"
+    manager.encoder_dispatch_ready = {}
+    manager.auto_create_handle_loop = Mock()
+    manager._set_default_priority = Mock()
+    manager.request_logger = Mock()
+    manager.tokenizer = None
+    manager.is_pause = False
+    manager.is_pause_cond = asyncio.Condition()
+    manager.model_update_lock = RWLock()
+    manager.abort_request = Mock()
+    with get_context().override_server_args(
+        batch_notify_size=8, max_loaded_loras=None, language_only=False, enable_strict_thinking=False
+    ):
+        yield manager
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("dispatched,terminal", [(False, "none"), (True, "abort"), (True, "batch")])
-async def test_request_lease_waits_for_scheduler_terminal_and_releases_once(runtime, dispatched, terminal):
-    manager = tokenizer_methods(runtime)
+async def test_request_lease_waits_for_scheduler_terminal_and_releases_once(runtime, manager, dispatched, terminal):
     ref = runtime.LoRARef(lora_name="a", lora_path="__tensor__")
     await manager.lora_registry.register(ref)
     await manager.lora_registry.acquire("a")
@@ -847,8 +707,7 @@ async def test_request_lease_waits_for_scheduler_terminal_and_releases_once(runt
 
 
 @pytest.mark.asyncio
-async def test_parallel_children_share_one_reference_until_last_completion(runtime):
-    manager = tokenizer_methods(runtime)
+async def test_parallel_children_share_one_reference_until_last_completion(runtime, manager):
     ref = runtime.LoRARef(lora_name="a", lora_path="__tensor__")
     await manager.lora_registry.register(ref)
     await manager.lora_registry.acquire("a")
@@ -881,8 +740,7 @@ async def test_parallel_children_share_one_reference_until_last_completion(runti
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("dispatched", [False, True])
-async def test_request_failure_releases_only_after_scheduler_terminal(runtime, dispatched):
-    manager = tokenizer_methods(runtime)
+async def test_request_failure_releases_only_after_scheduler_terminal(runtime, manager, dispatched):
     ref = runtime.LoRARef(lora_name="a", lora_path="__tensor__")
     await manager.lora_registry.register(ref)
     obj = SimpleNamespace(
@@ -911,21 +769,7 @@ async def test_request_failure_releases_only_after_scheduler_terminal(runtime, d
         out_list=[],
         event=asyncio.Event(),
     )
-    manager.auto_create_handle_loop = lambda: None
-    manager._set_default_priority = lambda _: None
     manager._init_req_state = lambda *_: manager.rid_to_state.update({obj.rid: state}) or {obj.rid: state.lifecycle_id}
-    manager.server_args.language_only = False
-    manager.server_args.max_loaded_loras = None
-    manager.enable_lora = True
-    manager.request_logger = Mock()
-    manager.tokenizer = None
-    manager.is_pause_cond = asyncio.Condition()
-    manager.is_pause = False
-    manager.model_update_lock = runtime.RWLock()
-    manager._raise_if_logical_request_aborted = lambda _: None
-    manager._raise_if_logical_rid_aborted = lambda _: None
-    manager.encoder_dispatch_ready = {}
-    manager.abort_request = Mock()
     manager.config_value = lambda _: "0"
 
     async def tokenize(_):
@@ -939,7 +783,7 @@ async def test_request_failure_releases_only_after_scheduler_terminal(runtime, d
         raise asyncio.CancelledError
 
     manager._tokenize_one_request = tokenize
-    manager._send_one_request = AsyncMock(side_effect=dispatch) if manager._test_async_send else dispatch
+    manager._send_one_request = create_autospec(manager._send_one_request, side_effect=dispatch)
     with pytest.raises(asyncio.CancelledError if dispatched else ValueError):
         await manager.generate_request(obj).__anext__()
     if dispatched:
@@ -959,78 +803,13 @@ async def test_request_failure_releases_only_after_scheduler_terminal(runtime, d
 @pytest.mark.parametrize(
     "rid,lora_paths", [(None, ["a", "b"]), ("batch", ["a", "b"]), (["p0", "p1"], ["a", "b"]), (None, ["a", None])]
 )
-async def test_parallel_batch_keeps_lease_through_prefix_and_all_children(runtime, monkeypatch, rid, lora_paths):
-    manager = tokenizer_methods(runtime)
+async def test_parallel_batch_keeps_lease_through_prefix_and_all_children(runtime, manager, rid, lora_paths):
+    from sglang.srt.managers.io_struct import GenerateReqInput
+
     refs = {name: runtime.LoRARef(lora_name=name, lora_path="__tensor__") for name in ("a", "b")}
     for ref in refs.values():
         await manager.lora_registry.register(ref)
-    # Execute the real request normalizer and __getitem__; autogenerated RIDs
-    # differ between SGLang versions and must not create unused parent leases.
-    path = sglang_source_path("srt/managers/io_struct.py")
-    cls = next(node for node in ast.parse(path.read_text()).body if getattr(node, "name", None) == "GenerateReqInput")
-    module = ModuleType("managed_request_fixture")
-    module.__dict__.update(
-        dataclass=dataclasses.dataclass,
-        field=dataclasses.field,
-        uuid=uuid,
-        Counter=Counter,
-        IntEnum=IntEnum,
-        total_ordering=total_ordering,
-        envs=SimpleNamespace(SGLANG_MAX_BATCH_REQS_PER_HTTP_REQ=SimpleNamespace(get=lambda: 32)),
-    )
-    monkeypatch.setitem(sys.modules, module.__name__, module)
-    helpers = []
-    if path.with_name("req_types.py").is_file():
-        sources = (
-            ("srt/sampling/sampling_params.py", "validate_n"),
-            ("srt/model_executor/forward_mode.py", "CaptureHiddenMode"),
-            ("srt/managers/req_types.py", "get_return_hidden_states_mode"),
-        )
-    else:
-        sources = (
-            ("srt/model_executor/forward_batch_info.py", "CaptureHiddenMode"),
-            ("srt/managers/schedule_batch.py", "get_return_hidden_states_mode"),
-        )
-    for source, name in sources:
-        helpers.extend(
-            node
-            for node in ast.parse(sglang_source_path(source).read_text()).body
-            if getattr(node, "name", None) == name
-        )
-    code = ast.Module(
-        body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), *helpers, cls],
-        type_ignores=[],
-    )
-    exec(compile(ast.fix_missing_locations(code), str(path), "exec"), module.__dict__)
-    obj = module.GenerateReqInput(input_ids=[[1, 2], [3, 4]], sampling_params={"n": 3}, lora_path=lora_paths, rid=rid)
-    namespace = manager._init_req_state.__func__.__globals__
-    namespace["APIServerReqTimeStats"] = lambda **_: Mock()
-    namespace["ReqState"] = lambda out, finished, event, request, stats, **kwargs: SimpleNamespace(
-        out_list=out,
-        finished=finished,
-        event=event,
-        obj=request,
-        time_stats=stats,
-        lora_lease=None,
-        dispatched=False,
-        abort_requested=False,
-        lifecycle_id=kwargs.get("lifecycle_id"),
-    )
-    manager.enable_trace = False
-    manager.disaggregation_mode = "null"
-    manager.enable_lora = True
-    manager.server_args.language_only = False
-    manager.server_args.max_loaded_loras = None
-    manager.server_args.enable_strict_thinking = False
-    manager.auto_create_handle_loop = lambda: None
-    manager._set_default_priority = lambda _: None
-    manager.request_logger = Mock()
-    manager.tokenizer = None
-    manager.is_pause = False
-    manager.is_pause_cond = asyncio.Condition()
-    manager.model_update_lock = runtime.RWLock()
-    manager.encoder_dispatch_ready = {}
-    manager.abort_request = Mock()
+    obj = GenerateReqInput(input_ids=[[1, 2], [3, 4]], sampling_params={"n": 3}, lora_path=lora_paths, rid=rid)
     expected = {name: int(name in lora_paths) for name in refs}
 
     async def tokenize(prompt):
@@ -1048,7 +827,7 @@ async def test_parallel_batch_keeps_lease_through_prefix_and_all_children(runtim
         manager.rid_to_state[request.rid].dispatched = True
         dispatched.append(request.rid)
 
-    manager._send_one_request = AsyncMock(side_effect=dispatch) if manager._test_async_send else dispatch
+    manager._send_one_request = create_autospec(manager._send_one_request, side_effect=dispatch)
 
     async def response(request, http_request):
         manager.rid_to_state[request.rid].finished = True
@@ -1091,12 +870,9 @@ async def test_stop_compares_id_and_does_not_hold_update_lock_while_draining(run
 
 
 @pytest.mark.asyncio
-async def test_managed_name_never_implicitly_reloads(runtime):
+async def test_managed_name_never_implicitly_reloads(runtime, manager):
     import fastapi
 
-    manager = tokenizer_methods(runtime)
-    manager._resolve_lora_path.__func__.__globals__["fastapi"] = fastapi
-    manager.server_args.max_loaded_loras = None
     manager.lora_ref_cache = {snapshot().identity.lora_name: runtime.LoRARef(lora_path="__tensor__")}
     manager.load_lora_adapter = Mock(side_effect=AssertionError("implicit load must not run"))
     with pytest.raises(fastapi.HTTPException) as error:
@@ -1110,11 +886,10 @@ async def test_managed_name_never_implicitly_reloads(runtime):
     ("failure", "tp_size"),
     [(None, 1), (None, 2), ("other_rank", 2), ("fingerprint", 2), ("local_exception", 2)],
 )
-def test_tp_collective_uses_parallel_state_and_checks_all_ranks(runtime, failure, tp_size):
-    path = sglang_source_path("srt/managers/scheduler.py")
-    tree = ast.parse(path.read_text())
-    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Scheduler")
-    method = next(node for node in cls.body if getattr(node, "name", None) == "_managed_lora_update")
+def test_tp_collective_uses_parallel_state_and_checks_all_ranks(runtime, monkeypatch, failure, tp_size):
+    from sglang.srt.managers.scheduler import Scheduler
+    from sglang.srt.runtime_context import get_parallel
+
     group = object()
     local = SimpleNamespace(success=True, error_message=None, fingerprints={"w": 1})
     remote = SimpleNamespace(success=failure != "other_rank", error_message="rank 1 failed", fingerprints={"w": 1})
@@ -1129,26 +904,19 @@ def test_tp_collective_uses_parallel_state_and_checks_all_ranks(runtime, failure
     operation = Mock(return_value=local)
     if failure == "local_exception":
         operation.side_effect = ValueError("receiver validation failed")
-    parallel = SimpleNamespace(tp_size=tp_size)
-    ns = {
-        "torch": SimpleNamespace(distributed=SimpleNamespace(all_gather_object=Mock(side_effect=gather))),
-        "get_parallel": lambda: parallel,
-    }
-    exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), ns)
-    scheduler = SimpleNamespace(ps=parallel, tp_cpu_group=group)
-    result = ns["_managed_lora_update"](scheduler, operation, object())
+    collect = Mock(side_effect=gather)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", collect)
+    scheduler = SimpleNamespace(tp_cpu_group=group)
+    with get_parallel().override(tp_size=tp_size):
+        result = Scheduler._managed_lora_update(scheduler, operation, object())
     assert result.success is (failure is None)
-    ns["torch"].distributed.all_gather_object.assert_called_once()
+    collect.assert_called_once()
 
 
 @pytest.mark.parametrize("partial", [False, True])
 def test_worker_unload_cleans_partial_state_and_retries_without_double_decrement(runtime, partial):
-    path = sglang_source_path("srt/lora/lora_manager.py")
-    tree = ast.parse(path.read_text())
-    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "LoRAManager")
-    method = next(node for node in cls.body if getattr(node, "name", None) == "_unload_lora_adapter")
-    ns = {"LoRARef": runtime.LoRARef, "LoRAUpdateOutput": SimpleNamespace}
-    exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), ns)
+    from sglang.srt.lora.lora_manager import LoRAManager
+
     ref = runtime.LoRARef(lora_name=snapshot().identity.lora_name, lora_path="__tensor__", pinned=True)
     slots = {ref.lora_id: 0}
     backend = SimpleNamespace(
@@ -1161,30 +929,24 @@ def test_worker_unload_cleans_partial_state_and_retries_without_double_decrement
         _notify_lora_slots_updated=Mock(),
         create_lora_update_result=lambda **kw: SimpleNamespace(**kw),
     )
-    unload = ns["_unload_lora_adapter"]
-    assert unload(backend, ref).success
-    assert unload(backend, ref).success
+    assert LoRAManager._unload_lora_adapter(backend, ref).success
+    assert LoRAManager._unload_lora_adapter(backend, ref).success
     assert backend.num_pinned_loras == 0
     assert not backend.configs and not backend.loras and not backend.lora_refs and not slots
     backend._notify_lora_slots_updated.assert_called_once_with({0})
 
 
 @pytest.mark.asyncio
-async def test_parallel_sampling_acquires_once_per_logical_prompt(runtime):
-    manager = tokenizer_methods(runtime)
-    manager.server_args.max_loaded_loras = None
+async def test_parallel_sampling_acquires_once_per_logical_prompt(runtime, manager):
+    from sglang.srt.managers.io_struct import GenerateReqInput
+
     refs = [runtime.LoRARef(lora_name=name, lora_path="__tensor__") for name in ("a", "b")]
     for ref in refs:
         await manager.lora_registry.register(ref)
-    path = sglang_source_path("srt/managers/io_struct.py")
-    cls = next(node for node in ast.parse(path.read_text()).body if getattr(node, "name", None) == "GenerateReqInput")
-    normalizer = next(node for node in cls.body if getattr(node, "name", None) == "_normalize_lora_paths")
-    ns = {}
-    exec(compile(ast.Module(body=[normalizer], type_ignores=[]), str(path), "exec"), ns)
     obj = SimpleNamespace(
         is_single=False, batch_size=2, rid=["prompt1", "prompt2"], lora_path=["a", "b"], parallel_sample_num=3
     )
-    ns["_normalize_lora_paths"](obj, 6)
+    GenerateReqInput._normalize_lora_paths(obj, 6)
     assert len(obj.lora_path) == 6
     for rid in obj.rid:
         manager.rid_to_state[rid] = SimpleNamespace(
