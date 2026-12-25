@@ -5,10 +5,11 @@ import logging
 import pickle
 import time
 from argparse import Namespace
+from collections.abc import Callable
 from concurrent.futures import CancelledError
 from functools import partial
 from threading import Event
-from typing import Any, Callable
+from typing import Any
 
 import torch
 import torch.distributed as dist
