@@ -21,7 +21,7 @@ from relax.utils.types import Sample
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("disconnect", [False, True])
+@pytest.mark.parametrize("disconnect", [None, "force", "eviction"])
 async def test_partial_genrm_rollout_resumes_reward_without_regenerating_policy(monkeypatch, disconnect):
     reward_calls = []
     module = ModuleType("partial_genrm_test_reward")
@@ -46,7 +46,7 @@ async def test_partial_genrm_rollout_resumes_reward_without_regenerating_policy(
         group_rm=False,
         custom_rm_path=f"{module.__name__}.reward",
         genrm_model_path="judge",
-        genrm_elastic=disconnect,
+        genrm_elastic=bool(disconnect),
         genrm_sampling_config={"max_response_len": 5},
         defer_reward_to_post_process=False,
         reward_max_concurrency=64,
@@ -76,8 +76,27 @@ async def test_partial_genrm_rollout_resumes_reward_without_regenerating_policy(
 
     if disconnect:
         manager = state.partial_genrm.managers["__default__"] = Mock()
-        manager.admit_genrm_request.remote = AsyncMock(return_value=("judge", 8000))
-        manager.finish_genrm_request.remote = AsyncMock(side_effect=[False, True, False])
+        from relax.distributed.ray.genrm_elastic import GenRMElasticPool
+
+        pool = GenRMElasticPool(1, {0: ("judge", 8000)})
+        backend = Mock(**{"eviction_requested.return_value": False})
+
+        def load(replica, deadline):
+            replica.pool, replica.endpoint = backend, ("extra", 8001)
+
+        pool.execute(pool.reserve("out", 2, 10)[1], load)
+
+        def finish(rid, uncertain):
+            if uncertain:
+                if disconnect == "eviction":
+                    backend.eviction_requested.return_value = True
+                    pool.fence_evicted_replicas()
+                else:
+                    pool.execute(pool.reserve("in", 1, 10, force=True)[1], load)
+            return pool.finish(rid, uncertain=uncertain)
+
+        manager.admit_genrm_request.remote = AsyncMock(side_effect=pool.admit)
+        manager.finish_genrm_request.remote = AsyncMock(side_effect=finish)
     dispatch = AsyncMock(side_effect=policy)
     monkeypatch.setattr(sglang_rollout, "_dispatch_generate", dispatch)
     post = AsyncMock(

@@ -58,6 +58,8 @@ def test_degraded_baseline_reserves_original_ranks(count):
     manager.all_engines = [Mock() for _ in range(count)]
     manager._engine_addr_and_ports = {i: {"host": "judge", "port": i + 1} for i in range(count)}
     pool = manager._elastic = GenRMElasticPool(count, manager._baseline_endpoints())
+    manager._publish_baseline(offloaded=False)
+    original = manager.describe_genrm()["engines"][0]
     manager._fanout = Mock(side_effect=[[0], []])
 
     def retire(dead):
@@ -74,6 +76,9 @@ def test_degraded_baseline_reserves_original_ranks(count):
     assert scale(pool, count)["status"] == "ACTIVE"
     manager.all_engines[0] = Mock()
     manager.onload()
+    rebuilt = manager.describe_genrm()["engines"][0]
+    assert original["url"] == rebuilt["url"] and original["instance_id"] != rebuilt["instance_id"]
+    assert manager.describe_genrm()["engines"][0]["instance_id"] == rebuilt["instance_id"]
     assert {row["rank"] for row in pool.describe()["engines"]} == set(range(count + 1))
 
 
@@ -398,6 +403,9 @@ def test_invalid_elastic_topology_fails_before_manager_creation(engine, rollout,
     [
         ("abort", httpx.Response(200, json={"meta_info": {"finish_reason": {"type": "abort"}}})),
         ("499", httpx.Response(499, json={"error": {"message": "Request abc was aborted"}})),
+        ("image-abort", httpx.Response(499, json={"message": "Request abc was aborted"})),
+        ("image-gateway", httpx.Response(499, json={"message": "client closed request"})),
+        ("image-invalid", httpx.Response(400, json={"message": "Request abc was aborted"})),
         ("forced", httpx.ReadError("forced removal")),
         ("malformed", httpx.Response(200, content=b"{")),
         ("fixed-malformed", httpx.Response(200, content=b"{")),
@@ -421,7 +429,7 @@ async def test_genrm_generate_response_and_lease(monkeypatch, case, reply):
     manager.admit_genrm_request.remote = AsyncMock(return_value=EXTRA)
     manager.finish_genrm_request.remote = AsyncMock(return_value=case == "forced")
     judge.genrm_managers = {"judge": manager}
-    content = [{"type": "image_url", "image_url": {}}] if case == "image" else "score"
+    content = [{"type": "image_url", "image_url": {}}] if case.startswith("image") else "score"
     request = GenerateRequest(messages=[{"role": "user", "content": content}], route_key="judge")
     engine = Mock(side_effect=[reply])
     async with httpx.AsyncClient(transport=httpx.MockTransport(engine)) as judge._http_client:
@@ -434,14 +442,19 @@ async def test_genrm_generate_response_and_lease(monkeypatch, case, reply):
         else:
             with pytest.raises(HTTPException) as error:
                 await judge.generate(request)
-            assert error.value.status_code == 503 and error.value.headers["Retry-After"] == "1"
+            if case in {"image-gateway", "image-invalid"}:
+                assert error.value.status_code == reply.status_code and not error.value.headers
+            else:
+                assert error.value.status_code == 503 and error.value.headers["Retry-After"] == "1"
     assert engine.call_count == 1
     if judge._elastic:
         sent = engine.call_args.args[0]
         rid = sent.headers["x-relax-genrm-rid"]
         assert json.loads(sent.content)["rid"] == rid
         manager.admit_genrm_request.remote.assert_awaited_once_with(rid)
-        manager.finish_genrm_request.remote.assert_awaited_once_with(rid, case in {"malformed", "forced"})
+        manager.finish_genrm_request.remote.assert_awaited_once_with(
+            rid, case in {"malformed", "forced", "image-gateway"}
+        )
 
 
 @pytest.mark.asyncio
@@ -496,7 +509,9 @@ async def test_genrm_fence_rejects_a_delayed_post_even_after_reopening():
             assert (await client.post("/generate", headers={"x-relax-genrm-rid": rid})).status_code == status
 
 
-def test_close_retires_healthy_sibling_after_failure(pool):
+@pytest.mark.parametrize("loading", [False, True])
+def test_close_retires_healthy_sibling_after_failure(pool, loading):
+    started = Barrier(2, action=pool.stop_admission, timeout=3)
     retiring = Barrier(2, timeout=2)
     backends = []
 
@@ -509,8 +524,14 @@ def test_close_retires_healthy_sibling_after_failure(pool):
         start(replica, deadline)
         replica.pool.retire_elastic.side_effect = retire
         backends.append(replica.pool)
+        if loading:
+            replica.endpoint = None
+            started.wait()
+            pool.poll_scale_out(deadline)
 
-    assert scale(pool, 3, load)["status"] == "ACTIVE"
+    assert scale(pool, 3, load)["status"] == ("FAILED" if loading else "ACTIVE")
+    pool.retry_cleanup()  # A queued maintenance call must also yield to close.
+    assert not any(backend.retire_elastic.called for backend in backends)
     with pytest.raises(RuntimeError, match="retirement failed"):
         pool.close(force=True)
     assert all(backend.retire_elastic.call_count == 1 for backend in backends)

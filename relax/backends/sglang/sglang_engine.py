@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import copy
 import dataclasses
 import functools
@@ -2369,7 +2370,19 @@ class GenRMEngine(SGLangEngine):
         if self.is_evicted():
             raise RuntimeError("GenRM replica was evicted before model startup")
         self._elastic_launch_gate.release()
-        _wait_local_server_healthy(self._genrm_server_args, self.process, timeout=timeout)
+        if self.node_rank == 0:
+            # Keep the single-threaded actor available for shutdown during model load.
+            executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="genrm-health")
+            self._elastic_ready = executor.submit(
+                _wait_local_server_healthy, self._genrm_server_args, self.process, timeout=timeout
+            )
+            executor.shutdown(wait=False)
+
+    def wait_elastic_server(self) -> bool:
+        if not concurrent.futures.wait([self._elastic_ready], timeout=1).done:
+            return False
+        self._elastic_ready.result()  # Propagate initialization failures to the scale operation.
+        return True
 
     def elastic_server_alive(self) -> bool:
         process = getattr(self, "process", None)

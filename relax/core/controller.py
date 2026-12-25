@@ -1323,12 +1323,12 @@ class Controller:
         if teacher_pg is not None:
             shared_pg = teacher_pg
         elif actor_rollout_colocate and not self.config.hybrid:
-            from relax.distributed.ray.placement_group import ELASTIC_PLACEMENT_TIMEOUT_S
+            from relax.distributed.ray.placement_group import baseline_placement_timeout
 
             shared_pg = create_placement_group(
                 num_gpus=self.config.resource[ROLES.actor][1],
                 node_group_affinity=self.config.enable_affinity,
-                timeout=ELASTIC_PLACEMENT_TIMEOUT_S if elastic_rollout_enabled(self.config) else None,
+                timeout=baseline_placement_timeout(self.config),
             )
         else:
             shared_pg = None

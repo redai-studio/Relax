@@ -103,7 +103,7 @@ class GenRMLease:
     def observe_error(self, error: httpx.HTTPStatusError) -> bool:
         from relax.utils.http_utils import is_expected_sglang_499
 
-        aborted = is_expected_sglang_499(error)
+        aborted = is_expected_sglang_499(error, openai_format=error.request.url.path == "/v1/chat/completions")
         self.terminal = aborted or error.response.status_code in {400, 404, 422}
         return aborted
 

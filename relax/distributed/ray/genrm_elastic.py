@@ -64,6 +64,7 @@ class ElasticReplica:
     force: bool = False
     startup_timeout_secs: float | None = None
     startup_slot: int = 0
+    instance_id: str = field(default_factory=lambda: uuid4().hex)
 
 
 @dataclass
@@ -126,6 +127,7 @@ class GenRMElasticPool:
         self._cleanup_lock = Lock()
         self._has_local_baseline = baseline_count > 0
         self._baseline = baseline
+        self._baseline_ids: dict[int, str] = {}
         self._offloaded_baseline = False
         self._extra: dict[int, ElasticReplica] = {}
         self._retiring: dict[int, ElasticReplica] = {}
@@ -145,9 +147,16 @@ class GenRMElasticPool:
     def _baseline_count(self) -> int:
         return len(self._baseline)
 
-    def publish_baseline(self, endpoints: dict[int, tuple[str, int]], *, offloaded: bool = False) -> None:
+    def publish_baseline(
+        self,
+        endpoints: dict[int, tuple[str, int]],
+        *,
+        offloaded: bool = False,
+        instance_ids: dict[int, str] | None = None,
+    ) -> None:
         with self._condition:
             self._baseline = endpoints
+            self._baseline_ids = instance_ids or {}
             self._offloaded_baseline = offloaded
 
     def _published(self) -> dict[int, tuple[str, int]]:
@@ -223,6 +232,9 @@ class GenRMElasticPool:
                     {
                         "rank": rank,
                         "engine_id": f"engine_{rank}",
+                        "instance_id": self._extra[rank].instance_id
+                        if rank in self._extra
+                        else self._baseline_ids.get(rank),
                         "url": f"http://{host}:{port}",
                         "status": "active",
                         "elastic": rank in self._extra,
@@ -498,6 +510,8 @@ class GenRMElasticPool:
         # Unpublished candidates have no leases. Release their placement without
         # blocking publication of a healthy sibling. Join before final accounting.
         with self._cleanup_lock:
+            if self._closed:
+                return  # _expand hands all outstanding candidates to close().
             try:
                 self._retire(replica, time.monotonic() + _RECOVERY_TIMEOUT_S)
             except Exception:
@@ -592,7 +606,9 @@ class GenRMElasticPool:
             rejected.extend(surplus)
             if self._keep_partial:
                 for replica in rejected:
-                    self._extra.pop(replica.rank, None)
+                    if self._extra.pop(replica.rank, None) is not None:
+                        # An already published sibling failed the final health check.
+                        self._interrupt_leases({replica.rank})
                     replica.uncertain_ids.clear()
                 if cancelling or self._closed:
                     self._withdraw_published(operation)
@@ -716,7 +732,11 @@ class GenRMElasticPool:
     def _force_retirement(self, replicas: dict[int, ElasticReplica]) -> None:
         for replica in replicas.values():
             replica.force = True
-        self._interrupted.update(rid for rid, rank in self._leases.items() if rank in replicas)
+        self._interrupt_leases(set(replicas))
+
+    def _interrupt_leases(self, ranks: set[int]) -> None:
+        # Preserve the lease until the caller observes the interrupt and finishes.
+        self._interrupted.update(rid for rid, rank in self._leases.items() if rank in ranks)
 
     def _retire(self, replica: ElasticReplica, deadline: float) -> None:
         if replica.pool is not None:
@@ -781,10 +801,12 @@ class GenRMElasticPool:
             replicas = [replica for rank, replica in self._retiring.items() if replica.force or rank not in occupied]
         for replica in replicas:
             cleanup_deadline = time.monotonic() + 45 if deadline is None else deadline
-            if cleanup_deadline <= time.monotonic():
+            if self._closed or cleanup_deadline <= time.monotonic():
                 break
             if self._recover(replica, cleanup_deadline):
                 continue
+            if self._closed:
+                break  # The shutdown lane owns the remaining parallel drains.
             try:
                 self._retire(replica, cleanup_deadline)
             except Exception:
@@ -807,7 +829,7 @@ class GenRMElasticPool:
     def _fence_evictions(self, replicas: Iterable[ElasticReplica], *, require_response: bool = False) -> None:
         for replica in replicas:
             pool = replica.pool
-            if replica.endpoint is None or replica.needs_fence or pool is None:
+            if replica.endpoint is None or (replica.needs_fence and not replica.uncertain_ids) or pool is None:
                 continue
             if not pool.eviction_requested(require_response=require_response):
                 continue
@@ -817,6 +839,8 @@ class GenRMElasticPool:
                     self._retiring[replica.rank] = replica
                 if self._retiring.get(replica.rank) is replica:
                     replica.needs_fence = True
+                    replica.uncertain_ids.clear()
+                    self._interrupt_leases({replica.rank})
 
     def close(self, timeout: float = 60, *, force: bool = False) -> None:
         deadline = time.monotonic() + timeout

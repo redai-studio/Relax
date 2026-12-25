@@ -11,6 +11,8 @@ from ray.util.placement_group import PlacementGroup, placement_group, remove_pla
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy, PlacementGroupSchedulingStrategy
 
 from relax.core.node_group_affinity import (
+    elastic_rollout_enabled,
+    genrm_elastic_enabled,
     require_control_plane_resource_on_node,
     with_control_plane_affinity,
 )
@@ -28,6 +30,13 @@ from .actor_group import RayTrainGroup
 
 logger = get_logger(__name__)
 ELASTIC_PLACEMENT_TIMEOUT_S = 1800
+
+
+def baseline_placement_timeout(args) -> float | None:
+    """Bound the wait when the baseline competes for stable GPUs."""
+    if elastic_rollout_enabled(args) or (args.enable_affinity and genrm_elastic_enabled(args)):
+        return ELASTIC_PLACEMENT_TIMEOUT_S
+    return None
 
 
 def _get_head_node_id():
@@ -182,11 +191,15 @@ def create_placement_group(
         with probe_gpu_bundles(pg, num_gpus) as refs:
             placements = ray.get(refs, timeout=timeout)
         ordered = order_gpu_bundles(placements)
-    except BaseException:
+    except BaseException as error:
         try:
             remove_placement_group(pg)
         except Exception as exc:
             logger.warning(f"Failed to remove placement group during cleanup: {exc}")
+        if isinstance(error, ray.exceptions.GetTimeoutError):
+            raise ray.exceptions.GetTimeoutError(
+                f"Timed out after {timeout}s waiting for {num_gpus} GPUs in node group {node_group or 'any'}: {error}"
+            ) from error
         raise
     for i, (index, host, gpu, _) in enumerate(ordered):
         logger.info(f"  bundle {i:4}, actual_bundle_index: {index:4}, node: {host}, gpu: {gpu}")

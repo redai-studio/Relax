@@ -368,8 +368,10 @@ def test_create_pg_releases_owned_resources_on_failure(monkeypatch, failure_stag
     monkeypatch.setattr(module, "remove_placement_group", remove)
     monkeypatch.setattr(module.ray, "kill", kill)
 
-    with pytest.raises(expected_exc):
-        module.create_placement_group(1, node_group_affinity=False, timeout=3)
+    monkeypatch.setenv("RELAX_INITIAL_NODE_GROUP", "stable")
+    monkeypatch.setattr(module, "_require_node_group_markers", MagicMock())
+    with pytest.raises(expected_exc, match=None if failure_stage == "cancelled" else "1 GPU.*stable"):
+        module.create_placement_group(1, timeout=3)
 
     remove.assert_called_once_with(pg)
     assert get.call_args_list[0].kwargs["timeout"] == 3
@@ -379,11 +381,13 @@ def test_create_pg_releases_owned_resources_on_failure(monkeypatch, failure_stag
         kill.assert_not_called()
 
 
-@pytest.mark.parametrize("elastic", [False, True])
+@pytest.mark.parametrize("elastic", [None, "rollout", "genrm"])
 def test_service_forwards_elastic_timeout_on_init_and_rebuild(elastic):
     old_pg = (MagicMock(), [0], [0])
     new_pg = (MagicMock(), [0], [0])
-    config = Namespace(enable_affinity=True, _relax_elastic_rollout_enabled=elastic)
+    config = Namespace(
+        enable_affinity=True, _relax_elastic_rollout_enabled=elastic == "rollout", genrm_elastic=elastic == "genrm"
+    )
     expected_timeout = 1800 if elastic else None
     with (
         patch("relax.core.service.create_placement_group", side_effect=[old_pg, new_pg]) as mock_cpg,

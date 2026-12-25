@@ -429,6 +429,7 @@ class AutoscalerService(Base):
                                 {
                                     "id": f"engine_{engine.get('rank', 'unknown')}",
                                     "url": engine_url,
+                                    **({"instance_id": engine["instance_id"]} if "instance_id" in engine else {}),
                                     "model_name": model_name,
                                     "status": "active",
                                 }

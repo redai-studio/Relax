@@ -219,6 +219,8 @@ class _GenRMEnginePool(MultiEngineManager):
         )
         timeout = remaining(deadline)
         wait([engine.start_elastic_server.remote(timeout=timeout) for engine in self.all_engines], timeout=timeout)
+        while not wait(self.engines[0].wait_elastic_server.remote(), timeout=remaining(deadline)):
+            remaining(deadline)
         if not wait(self.engines[0].health_generate.remote(), timeout=remaining(deadline)):
             raise RuntimeError("New GenRM replica failed its health check")
 
@@ -246,7 +248,7 @@ class _GenRMEnginePool(MultiEngineManager):
         return recovered is True and not self.eviction_requested(require_response=True)
 
     def retire_elastic(self, deadline: float, *, drain: bool, fence: bool, force: bool = False) -> None:
-        if (force or drain) and not self._elastic_drained:
+        if drain and not self._elastic_drained:
             head = self.engines[0]
             if head is not None and force:
                 # Let SGLang report an abort/prefix when possible, then stop even
@@ -311,12 +313,13 @@ class GenRMManager(_GenRMEnginePool):
         self._elastic = (
             GenRMElasticPool(
                 len(self.engines),
-                self._baseline_endpoints(),
+                {},
                 keep_partial=args.scale_out_partial_success_policy == "keep_partial",
             )
             if genrm_elastic_enabled(args)
             else None
         )
+        self._publish_baseline(offloaded=False)
         self._maintenance_stop = Event()
         self._maintenance: Thread | None = None
 
@@ -325,7 +328,10 @@ class GenRMManager(_GenRMEnginePool):
 
     def _publish_baseline(self, *, offloaded: bool) -> None:
         if self._elastic is not None:
-            self._elastic.publish_baseline(self._baseline_endpoints(), offloaded=offloaded)
+            endpoints = self._baseline_endpoints()
+            # A rebuilt head can reuse both the rank and the listening port.
+            ids = {rank: self.all_engines[rank * self.nodes_per_engine]._actor_id.hex() for rank in endpoints}
+            self._elastic.publish_baseline(endpoints, offloaded=offloaded, instance_ids=ids)
 
     def onload(self, tags: list[str] | None = None) -> None:
         super().onload(tags)
@@ -475,17 +481,20 @@ class GenRMManager(_GenRMEnginePool):
             self._elastic.stop_admission()
 
     @ray.method(concurrency_group="genrm_scale")
-    def shutdown_elastic_replicas(self, *, force: bool = False) -> None:
-        self._elastic.close(force=force)
+    def shutdown_elastic_replicas(self, deadline: float, *, force: bool = False) -> None:
+        self._elastic.close(timeout=remaining(deadline), force=force)
 
     def shutdown(self, *, force: bool = False) -> None:
         self.stop_genrm_admission()
+        closing = None
         try:
             if self._elastic is not None:
                 manager = ray.get_runtime_context().current_actor
-                ray.get(manager.shutdown_elastic_replicas.remote(force=force))
+                closing = manager.shutdown_elastic_replicas.remote(time.monotonic() + 60, force=force)
         finally:
             super().shutdown()
+        if closing is not None:
+            ray.get(closing)
 
 
 def _allocate_genrm_engine_addr_and_ports(

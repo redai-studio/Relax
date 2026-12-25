@@ -92,6 +92,7 @@ class EngineMetrics:
 
     # Retained only for the next GenRM scrape. Never exported in service responses.
     latency_counters: dict[str, float] = field(default_factory=dict, repr=False)
+    instance_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for serialization."""
@@ -193,6 +194,7 @@ def parse_prometheus_metrics(text: str) -> dict[str, float]:
     metric values into a flat dictionary. For most metrics with the same name
     but different labels (e.g., from different tp_rank/pp_rank), values are
     aggregated by summing (appropriate for gauges like num_running_reqs).
+    KV pressure is the busiest rank's ratio, independent of rank count.
 
     Histogram bucket boundaries are preserved while equal boundaries across
     ranks are summed.
@@ -235,7 +237,7 @@ def parse_prometheus_metrics(text: str) -> dict[str, float]:
             key = name
 
         if key in metrics:
-            metrics[key] += value
+            metrics[key] = max(metrics[key], value) if key == "sglang:token_usage" else metrics[key] + value
             metric_counts[key] += 1
         else:
             metrics[key] = value
@@ -392,12 +394,14 @@ class MetricsCollector:
             self._session = None
         logger.info("MetricsCollector stopped")
 
-    def _genrm_latency_delta(self, engine_id: str, engine_url: str, counters: dict[str, float]) -> dict[str, float]:
+    def _genrm_latency_delta(
+        self, engine_id: str, engine_url: str, instance_id: str | None, counters: dict[str, float]
+    ) -> dict[str, float]:
         """Treat a new engine, a missed scrape or a reset as a new baseline."""
         if not self._history:
             return {}
         previous = self._history[-1]["metrics"].get(engine_id)
-        if previous is None or previous.engine_url != engine_url:
+        if previous is None or previous.engine_url != engine_url or previous.instance_id != instance_id:
             return {}
         if time.time() - previous.timestamp > 2 * self.config.evaluation_interval_secs:
             return {}
@@ -410,12 +414,14 @@ class MetricsCollector:
         self,
         engine_url: str,
         engine_id: str,
+        instance_id: str | None = None,
     ) -> Optional[EngineMetrics]:
         """Fetch and parse metrics from a single engine.
 
         Args:
             engine_url: Base URL of the engine.
             engine_id: Unique identifier for the engine.
+            instance_id: Identity of the process serving this endpoint, if known.
 
         Returns:
             EngineMetrics snapshot, or None if collection failed.
@@ -456,7 +462,7 @@ class MetricsCollector:
                         if k.startswith(("sglang:queue_time_seconds_", "sglang:time_to_first_token_seconds_"))
                         and ("_bucket{" in k or k.endswith("_count"))
                     }
-                    latency_metrics = self._genrm_latency_delta(engine_id, engine_url, counters)
+                    latency_metrics = self._genrm_latency_delta(engine_id, engine_url, instance_id, counters)
 
                 # Extract histogram quantiles (structured: value + overflow flag)
                 queue_time_q = extract_histogram_quantile(
@@ -487,6 +493,7 @@ class MetricsCollector:
                 return EngineMetrics(
                     engine_url=engine_url,
                     engine_id=engine_id,
+                    instance_id=instance_id,
                     timestamp=time.time(),
                     token_usage=raw_metrics.get("sglang:token_usage", 0.0),
                     num_queue_reqs=int(raw_metrics.get("sglang:num_queue_reqs", 0)),
@@ -535,7 +542,9 @@ class MetricsCollector:
         # coverage denominator reflects active candidates (not reporting count).
         self._last_num_candidates = len(engines)
 
-        tasks = [self.collect_from_engine(engine["url"], engine["id"]) for engine in engines]
+        tasks = [
+            self.collect_from_engine(engine["url"], engine["id"], engine.get("instance_id")) for engine in engines
+        ]
 
         results = await asyncio.gather(*tasks, return_exceptions=True)
 

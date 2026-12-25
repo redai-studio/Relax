@@ -884,18 +884,36 @@ def test_genrm_idle_window_starts_after_placement_and_backlog_can_reverse_scale_
     assert engine.evaluate(busy, 2, now, ScalingAction.SCALE_IN, []).action == ScalingAction.SCALE_OUT
 
 
+@pytest.mark.parametrize("usage", [[0.15], [0.15] * 8, [0.15, 0.9]])
+def test_kv_pressure_tracks_busiest_rank_and_queues_add_up(usage):
+    from relax.utils.autoscaler.metrics_collector import parse_prometheus_metrics
+
+    data = parse_prometheus_metrics(
+        "\n".join(
+            f'sglang:token_usage{{rank="{i}"}} {ratio}\nsglang:num_queue_reqs{{rank="{i}"}} 2'
+            for i, ratio in enumerate(usage)
+        )
+    )
+    assert data["sglang:token_usage"] == max(usage)
+    assert data["sglang:num_queue_reqs"] == 2 * len(usage)
+
+
 def test_genrm_latency_only_counts_new_observations_from_the_same_engine():
+    svc = _genrm_service(2, offloaded=1)
+    row = svc._http_session._get_payload["models"]["judge"]["engine_groups"][0]["engines"][0]
     c = MetricsCollector(AutoscalerConfig(genrm_model="judge"))
     c._session = MagicMock()
     resp = c._session.get.return_value.__aenter__.return_value
     resp.status = 200
 
-    def sample(n, slow, url="http://first"):
+    def sample(n, slow, url="http://first", instance="a"):
         key = "sglang:time_to_first_token_seconds"
         resp.text = AsyncMock(
             return_value=f'{key}_bucket{{le="1"}} {n - slow}\n{key}_bucket{{le="+Inf"}} {n}\n{key}_count {n}\n'
         )
-        c.add_snapshot(asyncio.run(c.collect_all([{"id": "one", "url": url}])))
+        row.update(url=url, instance_id=instance)
+        engines, _ = asyncio.run(svc._fetch_engines())
+        c.add_snapshot(asyncio.run(c.collect_all(engines)))
         return c.get_aggregated_metrics()
 
     assert sample(100, 100).max_ttft_p95 == 0
@@ -904,6 +922,8 @@ def test_genrm_latency_only_counts_new_observations_from_the_same_engine():
     assert not sample(103, 101).max_ttft_p95_overflow
     assert sample(2, 2).max_ttft_p95 == 0
     assert sample(4, 4, "http://replacement").max_ttft_p95 == 0
+    assert not sample(5, 5, "http://replacement", "b").max_ttft_p95_overflow
+    assert sample(6, 6, "http://replacement", "b").max_ttft_p95_overflow
 
 
 @pytest.mark.asyncio
