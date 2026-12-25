@@ -701,6 +701,7 @@ def get_debug_data(
 
     Parameters:
         rollout_id: The rollout ID for which to fetch debug data.
+
     Returns:
         A dictionary containing the debug data for the specified rollout ID.
     """
