@@ -11,7 +11,8 @@ types.
 
 import asyncio
 import random
-from typing import Awaitable, Callable, Sequence, TypeVar
+from collections.abc import Awaitable, Callable, Sequence
+from typing import TypeVar
 
 from relax.utils.logging_utils import get_logger
 

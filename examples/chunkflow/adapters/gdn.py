@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import copy
 import inspect
+from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import wraps
-from typing import Any, Callable
+from typing import Any
 
 import torch
 from torch.nn import functional as F

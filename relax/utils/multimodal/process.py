@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-from typing import Any, Optional, Union
+from typing import Any, Optional
 
 import torch
 from PIL import Image
@@ -26,7 +26,7 @@ def is_multimodal_element(ele: dict[str, Any]) -> bool:
 
 
 def extract_vision_info(
-    conversations: Union[list[dict[str, Any]], list[list[dict[str, Any]]]],
+    conversations: list[dict[str, Any]] | list[list[dict[str, Any]]],
 ) -> list[dict[str, Any]]:
     """Extract all multimodal content elements from conversations.
 
@@ -50,13 +50,13 @@ def extract_vision_info(
 
 
 def process_multimodal_info(
-    conversations: Union[list[dict[str, Any]], list[list[dict[str, Any]]]],
+    conversations: list[dict[str, Any]] | list[list[dict[str, Any]]],
     image_patch_size: int = 14,
     use_audio_in_video: bool = True,
     config: MultimodalConfig = None,
 ) -> tuple[
     Optional[list[Image.Image]],
-    Optional[list[Union[torch.Tensor, list[Image.Image]]]],
+    Optional[list[torch.Tensor | list[Image.Image]]],
     Optional[list[Any]],
 ]:
     """Load and preprocess all multimodal inputs from conversations.
@@ -69,7 +69,7 @@ def process_multimodal_info(
     vision_infos = extract_vision_info(conversations)
 
     image_inputs: list[Image.Image] = []
-    video_inputs: list[Union[torch.Tensor, list[Image.Image]]] = []
+    video_inputs: list[torch.Tensor | list[Image.Image]] = []
     audio_inputs: list[Any] = []
 
     for vision_info in vision_infos:

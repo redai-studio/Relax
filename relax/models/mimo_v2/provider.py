@@ -9,13 +9,17 @@ import copy
 from argparse import Namespace
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from megatron.bridge.models.gpt_provider import GPTModelProvider
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_block_spec
-from megatron.core.models.gpt.gpt_model import GPTModel
-from megatron.core.transformer import ModuleSpec
 
 from .attention import MiMoV2SelfAttention, MiMoV2TEDotProductAttention
+
+
+if TYPE_CHECKING:
+    from megatron.core.models.gpt.gpt_model import GPTModel
+    from megatron.core.transformer import ModuleSpec
 
 
 def mimo_v2_layer_spec(config, vp_stage: int | None = None) -> ModuleSpec:

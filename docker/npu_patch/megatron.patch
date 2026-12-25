@@ -260,10 +260,23 @@ index 2e9164824..6cab13c79 100644
  
  # works as a drop-in replacement for amp_C.multi_tensor_scale
 diff --git a/megatron/training/training.py b/megatron/training/training.py
-index 3930cc46a..7f1bbf9d3 100644
+index 3930cc46a2..109dcbbb9a 100644
 --- a/megatron/training/training.py
 +++ b/megatron/training/training.py
-@@ -1622,11 +1622,27 @@ def wrap_model_chunks_with_ddp(
+@@ -228,7 +228,11 @@
+ 
+ try:
+     from torch_memory_saver import torch_memory_saver
+-    torch_memory_saver.hook_mode = "torch"
++    # Keep pause/resume and disable() on the same hook that intercepts allocations.
++    # Using the torch hook alongside the preloaded hook leaves its tracking enabled.
++    torch_memory_saver.hook_mode = (
++        "preload" if "torch_memory_saver_hook_mode_preload." in os.environ.get("LD_PRELOAD", "") else "torch"
++    )
+     HAVE_TORCH_MEMORY_SAVER = True
+ except ImportError:
+     HAVE_TORCH_MEMORY_SAVER = False
+@@ -1622,11 +1626,27 @@
  def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap_with_ddp=True, config=None, pg_collection=None):
      """Build the model."""
      args = get_args()
@@ -960,11 +973,55 @@ index 18cb5ef..0e15d79 100644
 +            args.async_strategy = "mcore"
 
      # Inference args
+diff --git a/megatron/core/transformer/moe/moe_utils.py b/megatron/core/transformer/moe/moe_utils.py
+index ca004bd..0b565c4 100644
+--- a/megatron/core/transformer/moe/moe_utils.py
++++ b/megatron/core/transformer/moe/moe_utils.py
+@@ -786,6 +786,12 @@ def topk_routing_with_score_function(
+                 scores, topk, num_groups, group_topk, _compute_topk
+             )
+
++    import os
++    if os.environ.get("ENABLE_ROUTING_REPLAY") == "1":
++        from relax.distributed.replay_manager.backend.megatron import get_routing_replay_compute_topk
++
++        compute_topk = get_routing_replay_compute_topk(compute_topk)
++
+     # Precision notes:
+     # - Logits are converted to fp32 for score functions.
+     # - All the intermediate calculations are in fp32.
+diff --git a/megatron/core/transformer/moe/router.py b/megatron/core/transformer/moe/router.py
+index 235a616..49585f0 100644
+--- a/megatron/core/transformer/moe/router.py
++++ b/megatron/core/transformer/moe/router.py
+@@ -217,6 +217,12 @@ class TopKRouter(Router):
+         if self.config.moe_enable_routing_replay:
+             self.router_replay = RouterReplay()
+
++        import os
++        if os.environ.get("ENABLE_ROUTING_REPLAY") == "1":
++            from relax.distributed.replay_manager.backend.megatron import register_routing_replay
++
++            register_routing_replay(self)
++
+     def _maintain_float32_expert_bias(self):
+         """
+         Maintain the expert bias in float32.
 diff --git a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py b/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
-index c87ccd5ff..4a0203033 100644
 --- a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
 +++ b/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
-@@ -379,6 +379,10 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
+@@ -271,7 +271,9 @@
+                 orig_param = param
+                 cpu_copy = False
+                 if offload_params_numel < offload_threshold and param.is_cuda:
+-                    param = param.detach().clone().cpu().pin_memory()
++                    param = param.detach().clone().cpu()
++                    if self.pin_cpu_params:
++                        param = param.pin_memory()
+                     offload_params_numel += param.numel()
+                     cpu_copy = True
+                 if self.param_update_in_fp32 and param.dtype != torch.float32:
+@@ -379,6 +381,10 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
          """
          for param, fp32_param in self.param_to_fp32_param.items():
              fp32_param.data.copy_(param)

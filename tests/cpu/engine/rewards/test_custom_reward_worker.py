@@ -73,7 +73,7 @@ def _make_sample(
     *,
     group_index: int | None = None,
     session_id: str | None = None,
-) -> "Sample":
+) -> Sample:
     return Sample(
         response=response,
         label=label,
