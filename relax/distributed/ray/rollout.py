@@ -280,11 +280,25 @@ class _EngineInitRecord:
     # Internal cleanup target, not readiness metadata exposed by /engines.
     router_url: str | None = None
     router_cleanup: RouterWorkerCleanup | None = None
+    router_registration_ref: ray.ObjectRef | None = None
     router_removed: bool = False
     dcs_unregistered: bool = False
     # Only the manager owns this lock. It is never sent to the engine actor.
     cleanup_lock: threading.Lock = dataclasses.field(default_factory=threading.Lock, repr=False, compare=False)
     retry_coordinator_url: str | None = None
+
+    def finish_router_registration(self, result: RouterWorkerCleanup | bool | None) -> bool:
+        """Keep the same cleanup evidence whether the reply arrived on time or during rollback."""
+        self.router_registration_ref = None
+        if isinstance(result, RouterWorkerCleanup):
+            if result.actor_id != self.router_cleanup.actor_id:
+                return False
+            self.router_cleanup = result
+            return not result.registration_uncertain
+        self.router_cleanup.registration_uncertain = result is None
+        if result is False:
+            self.router_removed = True  # Definitive rejection, nothing was queued.
+        return result is True
 
     @property
     def actor_confirmed_dead(self) -> bool:
@@ -884,12 +898,24 @@ class RolloutServer:
             owner = self.external_dcs_owners.get(record.router_url)
             if owner is None or owner[1] is not record:
                 return False
-            cleanup = record.router_cleanup
             if record.pending_router_registration:
                 record.router_removed = True  # No Router RPC was submitted.
                 return True
-            if engine is not None and engine._actor_id.hex() != cleanup.actor_id:
+            if engine is not None and engine._actor_id.hex() != record.router_cleanup.actor_id:
                 return False
+            if record.router_registration_ref is not None:
+                # Cancelling an await does not cancel the Ray task. Its reply can be
+                # the only source of the physical worker ID on a DP-aware Router.
+                try:
+                    result = ray.get(record.router_registration_ref, timeout=max(0.0, deadline - time.monotonic()))
+                except ray.exceptions.GetTimeoutError:
+                    return False  # Still in flight. Keep the ref even on a forced retry.
+                except ray.exceptions.RayError:
+                    result = None  # Fall back to checking the actor label in the Router.
+                record.finish_router_registration(result)
+                if record.router_removed:
+                    return True
+            cleanup = record.router_cleanup
             # Engines returning only a boolean manage their own registration while alive.
             if engine is not None and not cleanup.worker_id and not cleanup.registration_uncertain:
                 try:
@@ -3446,18 +3472,9 @@ class RolloutManager(ReloadableMixin):
                 if srv.closing:
                     return False
                 record.pending_router_registration = False
-                cleanup = record.router_cleanup
-                cleanup.registration_uncertain = True
-                result = await engine.register_to_router.remote()
-                if isinstance(result, RouterWorkerCleanup):
-                    if result.actor_id != cleanup.actor_id:
-                        return False
-                    record.router_cleanup = result
-                    return not result.registration_uncertain
-                cleanup.registration_uncertain = result is None
-                if result is False:
-                    record.router_removed = True  # Definitive rejection, nothing was queued.
-                return result
+                record.router_cleanup.registration_uncertain = True
+                record.router_registration_ref = engine.register_to_router.remote()
+                return record.finish_router_registration(await record.router_registration_ref)
             finally:
                 record.cleanup_lock.release()
 

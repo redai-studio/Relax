@@ -1153,6 +1153,108 @@ async def test_rollback_keeps_registration_during_weight_update(monkeypatch, pat
     assert manager.create_scale_out_request(engine_urls=[url])["status"] == "PENDING"
 
 
+async def rollback_after_router_timeout(monkeypatch, url, reply):
+    engine = external_proxy(url, "old")
+    manager = external_manager(monkeypatch, [engine])
+    started = asyncio.Event()
+    ref = asyncio.get_running_loop().create_future()
+    wait_for = asyncio.wait_for
+    ray_get = rollout.ray.get
+
+    def register():
+        started.set()
+        return ref
+
+    async def expire_registration(batch, timeout):
+        # Expire only the Router batch, after the actor call has been submitted.
+        if timeout == 30 and isinstance(batch, asyncio.Future) and not started.is_set():
+            await wait_for(started.wait(), timeout=3)
+            timeout = 0
+        return await wait_for(batch, timeout=timeout)
+
+    def get_result(handle, timeout=None):
+        # Ray still serves the task result after cancellation of the asyncio wait.
+        if handle is ref:
+            return reply()
+        return ray_get(handle, timeout=timeout)
+
+    engine.register_to_router.remote.side_effect = register
+    monkeypatch.setattr(asyncio, "wait_for", expire_registration)
+    monkeypatch.setattr(rollout.ray, "get", get_result)
+    assert await add_external_engines(manager, url) == "FAILED"
+    assert ref.cancelled()
+    engine.register_to_router.remote.assert_called_once()
+    return manager
+
+
+@pytest.mark.parametrize("actor_id", ["old", "other"])
+async def test_dp_registration_after_manager_timeout(monkeypatch, patch_ray_get, actor_id):
+    url = "http://192.0.2.1:30001"
+    workers = [{"id": str(i), "url": f"{url}@{i}", "metadata": {"relax_actor_id": actor_id}} for i in range(2)]
+    events = router_http(monkeypatch, workers)
+    delete = rollout.requests.delete
+
+    def delete_worker(endpoint, **kwargs):
+        if endpoint.endswith("/unregister"):
+            return delete(endpoint, **kwargs)
+        events.append(("router", endpoint.rsplit("/", 1)[-1]))
+        if len(events) == 1:
+            raise rollout.requests.ConnectTimeout
+        workers.clear()
+        return MagicMock(status_code=202)
+
+    monkeypatch.setattr(rollout.requests, "delete", delete_worker)
+    result = rollout.RouterWorkerCleanup(actor_id, worker_id="physical", external_proxy=True)
+    manager = await rollback_after_router_timeout(monkeypatch, url, lambda: result)
+    server = manager.servers["default"]
+    cleanup = server.external_dcs_owners[url][1].router_cleanup
+    assert cleanup.actor_id == "old"
+    if actor_id == "other":
+        assert cleanup.worker_id is None
+        assert events == []
+        return
+    assert cleanup.worker_id == "physical"
+    assert events == [("router", "physical")]
+    server.recover()  # No proxy handle survives rollback.
+    assert events == [("router", "physical"), ("router", "physical"), ("dcs", "old")]
+    assert url not in server.external_dcs_owners
+
+
+async def test_pending_registration_after_manager_timeout(monkeypatch, patch_ray_get):
+    url = "http://192.0.2.1:30001"
+    events = router_http(monkeypatch, [])
+    reply = MagicMock(side_effect=GetTimeoutError("still registering"))
+    manager = await rollback_after_router_timeout(monkeypatch, url, reply)
+    assert await remove_external_engine(manager, url) == "FAILED"  # Even with force=True.
+    assert events == []
+    reply.side_effect = None
+    reply.return_value = False  # The original registration was definitively rejected.
+    server = manager.servers["default"]
+    server.recover()
+    assert events == [("dcs", "old")]
+    assert url not in server.external_dcs_owners
+
+
+@pytest.mark.parametrize("outcome", ["rejected", "unknown", "actor_exit"])
+async def test_registration_result_after_manager_timeout(monkeypatch, patch_ray_get, outcome):
+    url = "http://192.0.2.1:30001"
+    workers = []
+    reply = MagicMock(return_value=False if outcome == "rejected" else None)
+    if outcome == "actor_exit":
+        reply.side_effect = rollout.ray.exceptions.RayActorError()
+        workers.append({"id": "worker", "url": url, "metadata": {"relax_actor_id": "old"}})
+    events = router_http(monkeypatch, workers)
+    manager = await rollback_after_router_timeout(monkeypatch, url, reply)
+    owners = manager.servers["default"].external_dcs_owners
+    if outcome == "unknown":
+        assert events == []
+        assert url in owners
+        return
+    expected = [("router", "worker")] if outcome == "actor_exit" else []
+    assert events == [*expected, ("dcs", "old")]
+    assert url not in owners
+
+
 @pytest.mark.parametrize("path", ["detached_exit", "live_exit", "recover", "scale_in"])
 async def test_external_cleanup_without_proxy_rpc(monkeypatch, patch_ray_get, path):
     url = "http://192.0.2.1:30001"
