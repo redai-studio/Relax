@@ -612,3 +612,57 @@ def test_diagnose_scalar_mixed_finite_and_non_finite_metrics(tmp_path):
     assert math.isinf(stage.max_abs_error)
     assert stage.non_finite_count == 1
     assert "non_finite" in stage.failure_categories
+
+
+def test_diagnose_capture_root_ignores_non_shard_sentinel_files(tmp_path):
+    root = tmp_path / "capture"
+    build_grpo_bundle(root / "healthy")
+    (root / "COMPLETE.md").write_text("report", encoding="utf-8")
+
+    report = diagnose_path(root)
+
+    assert report.status == DiagnosisStatus.PASS.value
+    assert [bundle.key for bundle in report.bundles] == ["healthy"]
+    assert report.cohorts == []
+
+    root_with_parent = tmp_path / "capture-parent"
+    build_grpo_bundle(root_with_parent / "healthy")
+    (root_with_parent / "COMPLETE").write_text("null", encoding="utf-8")
+    parent_report = diagnose_path(root_with_parent)
+    assert parent_report.status == DiagnosisStatus.PASS.value
+    assert [bundle.key for bundle in parent_report.bundles] == ["healthy"]
+    assert parent_report.cohorts == []
+
+
+def test_diagnose_cohort_rejects_non_integer_actor_step_coordinates(tmp_path):
+    for rank in (0, 1):
+        record = make_capture_record("b-cohort")
+        record.capture_rank = rank
+        record.expected_ranks = [0, 1]
+        build_bundle_from_record(record, tmp_path)
+    cohort = tmp_path / "b-cohort"
+    for rank in (0, 1):
+        rank_dir = cohort / f"rank-{rank}"
+        index_path = rank_dir / "index.json"
+        index = json.loads(index_path.read_text(encoding="utf-8"))
+        index["identity"]["actor_step_id"]["step_id"] = float(rank)
+        index_path.write_text(json.dumps(index), encoding="utf-8")
+        shard_path = rank_dir / f"COMPLETE.{rank}"
+        shard = json.loads(shard_path.read_text(encoding="utf-8"))
+        shard["actor_step_id"]["step_id"] = float(rank)
+        shard_path.write_text(json.dumps(shard), encoding="utf-8")
+        resign_metadata_checksums(rank_dir)
+        parent_shard_path = cohort / f"COMPLETE.{rank}"
+        parent_shard = json.loads(parent_shard_path.read_text(encoding="utf-8"))
+        parent_shard["actor_step_id"]["step_id"] = float(rank)
+        parent_shard_path.write_text(json.dumps(parent_shard), encoding="utf-8")
+    complete_path = cohort / "COMPLETE"
+    complete = json.loads(complete_path.read_text(encoding="utf-8"))
+    for rank in (0, 1):
+        complete["shards"][str(rank)]["actor_step_id"]["step_id"] = float(rank)
+    complete_path.write_text(json.dumps(complete), encoding="utf-8")
+
+    report = diagnose_path(tmp_path)
+
+    assert report.status == DiagnosisStatus.PARTIAL.value
+    assert report.cohorts[0].complete is False

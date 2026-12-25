@@ -417,3 +417,28 @@ def test_cli_report_gate_blocks_incomplete_cohort_next_to_fail_bundle(tmp_path, 
     assert payload["summary"]["partial"] == 1
     assert payload["cohorts"][0]["complete"] is False
     assert payload["baseline"]["has_regressions"] is False
+
+
+def test_cli_report_capture_root_with_non_shard_sentinel_passes_gate(tmp_path, capsys):
+    capture = tmp_path / "capture"
+    build_grpo_bundle(capture / "healthy")
+    (capture / "COMPLETE.md").write_text("report", encoding="utf-8")
+
+    exit_code = main(
+        [
+            "report",
+            str(capture),
+            "--baseline",
+            str(capture),
+            "--format",
+            "json",
+            "--fail-on-regression",
+        ]
+    )
+
+    assert exit_code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "pass"
+    assert [bundle["key"] for bundle in payload["bundles"]] == ["healthy"]
+    assert payload["cohorts"] == []
+    assert payload["baseline"]["has_regressions"] is False

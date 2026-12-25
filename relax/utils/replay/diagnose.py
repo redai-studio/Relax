@@ -155,25 +155,6 @@ _SCHEMA_TOKENS = (
     "sample record",
 )
 
-_INTEGRITY_TOKENS = (
-    "checksum",
-    "byte size",
-    "missing complete",
-    "missing payload",
-    "missing rank shard",
-    "payload file",
-    "payload ",
-    "bundle directory not found",
-    "no such file",
-    "not found",
-    "could not be loaded",
-    "dtype",
-    "shape ",
-    "incomplete",
-    "rank shards do not match",
-    "payloads",
-)
-
 
 def _validation_payload(error: str) -> str:
     return error.removeprefix("bundle read failed: ")
@@ -207,8 +188,6 @@ def _classify_validation_errors(errors: list[str]) -> list[str]:
         elif lower.startswith("'") and lower.endswith("'") and " " not in lower:
             # KeyError from a missing schema field in manifest/index JSON.
             categories.add(_failure_name(FailureCategory.SCHEMA))
-        elif any(token in lower for token in _INTEGRITY_TOKENS):
-            categories.add(_failure_name(FailureCategory.INTEGRITY))
         else:
             categories.add(_failure_name(FailureCategory.INTEGRITY))
     return sorted(categories)
@@ -583,23 +562,31 @@ def _read_json_value(path: Path) -> tuple[Any | None, bool]:
 
 
 def _cohort_anchor(actor_step_id: Any, rollout_id: Any) -> tuple[str, Any] | None:
-    if actor_step_id is None and rollout_id is None:
-        return None
-    if isinstance(actor_step_id, dict):
+    if actor_step_id is None:
+        if rollout_id is None:
+            return None
+        if not isinstance(rollout_id, int) or isinstance(rollout_id, bool):
+            return None
+        actor_key = "null"
+        rollout_key: Any = rollout_id
+    else:
+        if not isinstance(actor_step_id, dict):
+            return None
         actor = _only_keys(actor_step_id, ("rollout_id", "step_id"))
-        actor_step_id = {
-            key: value for key, value in actor.items() if isinstance(value, int) and not isinstance(value, bool)
-        }
-    try:
-        actor_key = json.dumps(actor_step_id, sort_keys=True)
-        rollout_key = (
-            rollout_id
-            if rollout_id is None or (isinstance(rollout_id, int) and not isinstance(rollout_id, bool))
-            else json.dumps(rollout_id, sort_keys=True)
-        )
-        return actor_key, rollout_key
-    except (TypeError, ValueError):
-        return None
+        if set(actor) != {"rollout_id", "step_id"}:
+            return None
+        if any(not isinstance(value, int) or isinstance(value, bool) for value in actor.values()):
+            return None
+        try:
+            actor_key = json.dumps(actor, sort_keys=True)
+            rollout_key = (
+                rollout_id
+                if rollout_id is None or (isinstance(rollout_id, int) and not isinstance(rollout_id, bool))
+                else json.dumps(rollout_id, sort_keys=True)
+            )
+        except (TypeError, ValueError):
+            return None
+    return actor_key, rollout_key
 
 
 def _scan_parent_shards(
@@ -706,7 +693,10 @@ def _cohort_info(cohort_dir: Path, root: Path) -> tuple[CohortInfo | None, list[
         cohort_dir
     )
     parent_shards, parent_expected_sets, parent_shards_malformed = _scan_parent_shards(cohort_dir)
-    has_shard_sentinel = any(path.is_file() and path.name.startswith("COMPLETE.") for path in cohort_dir.iterdir())
+    has_shard_sentinel = any(
+        path.is_file() and path.name.startswith("COMPLETE.") and path.name[len("COMPLETE.") :].isdigit()
+        for path in cohort_dir.iterdir()
+    )
     path = cohort_dir.name if cohort_dir == root else _relative_key(cohort_dir, root)
     if not rank_dirs:
         if not parent_exists and not has_shard_sentinel:
@@ -786,7 +776,7 @@ def _discover_bundles_and_cohorts(root: Path) -> tuple[list[Path], list[CohortIn
     if not root.is_dir():
         return [], []
     root_cohort, root_rank_dirs = _cohort_info(root, root)
-    if root_cohort is not None:
+    if root_cohort is not None and root_rank_dirs:
         return root_rank_dirs, [root_cohort]
     bundles: list[Path] = []
     cohorts: list[CohortInfo] = []
@@ -801,6 +791,8 @@ def _discover_bundles_and_cohorts(root: Path) -> tuple[list[Path], list[CohortIn
             continue
         cohorts.append(info)
         bundles.extend(rank_dirs)
+    if root_cohort is not None and not bundles and not cohorts:
+        return [], [root_cohort]
     return bundles, cohorts
 
 
