@@ -64,7 +64,6 @@ def _sender_buckets(entries, limit, pairing):
     backend._megatron = SimpleNamespace(all_gather_param=lambda args, name, param: param)
     entry_map = dict(entries)
     backend._bridge_converter = SimpleNamespace(convert=lambda name, param: entry_map[name][1])
-    backend._sync_pp_src_action = lambda fn, **_kw: fn()
     backend._update_bucket_weights_from_distributed = lambda tensors, **kwargs: sent.append(list(tensors))
 
     buffer_size = 0
