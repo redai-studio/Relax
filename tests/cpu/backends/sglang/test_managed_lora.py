@@ -5,6 +5,7 @@ replaced."""
 
 import asyncio
 import json
+from importlib.util import find_spec
 from types import SimpleNamespace
 from unittest.mock import Mock, create_autospec
 
@@ -22,8 +23,11 @@ from relax.engine.lora_versions.publisher import LoRAPublisher
 
 @pytest.fixture
 def runtime():
-    control = pytest.importorskip("sglang.srt.lora.relax_control")
+    if find_spec("sglang") is None or find_spec("sglang.srt.lora.relax_control") is None:
+        pytest.skip("Requires SGLang with the Relax LoRA patch")
+
     from sglang.srt import utils
+    from sglang.srt.lora import relax_control as control
     from sglang.srt.lora.lora_registry import LoRARef, LoRARegistry, LoRARequestLease
 
     return SimpleNamespace(

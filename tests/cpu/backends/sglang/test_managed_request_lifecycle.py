@@ -5,6 +5,7 @@
 import asyncio
 import copy
 from importlib import metadata
+from importlib.util import find_spec
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -14,10 +15,11 @@ from packaging.version import Version
 
 @pytest.fixture
 async def tokenizer():
-    pytest.importorskip("sglang")
-    if Version(metadata.version("sglang")) < Version("0.5.21"):
-        pytest.skip("Requires SGLang 0.5.21")
-    pytest.importorskip("sglang.srt.lora.relax_control")
+    if find_spec("sglang") is None or Version(metadata.version("sglang")) < Version("0.5.21"):
+        pytest.skip("Requires SGLang 0.5.21 or later")
+    if find_spec("sglang.srt.lora.relax_control") is None:
+        pytest.skip("Requires SGLang with the Relax LoRA patch")
+
     from sglang.srt.lora.lora_registry import LoRARef, LoRARegistry
     from sglang.srt.managers.io_struct import AbortReq, GenerateReqInput
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
