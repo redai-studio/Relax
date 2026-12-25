@@ -62,7 +62,9 @@ def test_v41_aggregate_edge_cases() -> None:
     y_nc = v41_aggregate(h_nc, p_fr, 4)
     (dh_nc,) = torch.autograd.grad(y_nc, (h_nc,), dy_s)
     assert dh_nc.shape == h_nc.shape
-    torch.testing.assert_close(dh_nc, torch.autograd.grad(_eager_aggregate(h_nc, p_fr), (h_nc,), dy_s)[0], atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(
+        dh_nc, torch.autograd.grad(_eager_aggregate(h_nc, p_fr), (h_nc,), dy_s)[0], atol=1e-4, rtol=1e-4
+    )
 
     # Non-4 stream count falls back to eager cleanly
     h_n2 = torch.randn((3, 1, 64), device=device, dtype=torch.bfloat16)
