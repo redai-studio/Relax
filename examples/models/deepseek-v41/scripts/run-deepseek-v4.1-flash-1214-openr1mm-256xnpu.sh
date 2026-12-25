@@ -235,6 +235,9 @@ workers = {
     "SGLANG_DSV4_FP4_EXPERTS": "0",
     "SGLANG_OPT_FUSE_WQA_WKV": "0",
     "SGLANG_OPT_DEEPGEMM_HC_PRENORM": "0",
+    "SGLANG_NPU_DSV41_FUSE_SINKHORN": env.get(
+        "SGLANG_NPU_DSV41_FUSE_SINKHORN", os.getenv("SGLANG_NPU_DSV41_FUSE_SINKHORN", "0")
+    ),
     "SGLANG_HEALTH_CHECK_TIMEOUT": "1200",
     # Keep decode graphs resident. The image can pause weights and KV with
     # the torch allocator hook, but graph pause requires the preload hook.

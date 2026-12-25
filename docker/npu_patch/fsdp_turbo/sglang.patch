@@ -117,6 +117,8 @@
 # static engines. Explicit routed_dp_rank values take precedence.
 # DeepSeek V4.1 on Ascend 910C uses AscendOps for vision routing, byte
 # lookups for FP8 Engram rows and graph-compatible RoPE and mHC kernels.
+# SGLANG_NPU_DSV41_FUSE_SINKHORN=1 fuses the 4x4 mHC normalization
+# in BF16 V4.1 decode graphs on 910C.
 # Online updates reload EP-local BF16 experts from host buckets and drain
 # outstanding NPU work before the memory saver unmaps KV or weights.
 # Apply from the repository root with git apply -p1.
@@ -168,7 +170,7 @@ diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/en
      freeze_headers = {}
      if freeze_key:
 diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
-index 26906fe..e0ecd3a 100644
+index 26906fe..2e457c8 100644
 --- a/python/sglang/srt/environ.py
 +++ b/python/sglang/srt/environ.py
 @@ -399,6 +399,8 @@ class Envs:
@@ -180,6 +182,14 @@ index 26906fe..e0ecd3a 100644
      # Name prefix of the usage accounting response headers on the kimi_k3 chat
      # surface (<prefix>-Prompt-Tokens, <prefix>-Cached-Tokens). Empty: not sent.
      SGLANG_USAGE_HEADER_PREFIX = EnvStr("")
+@@ -1373,6 +1375,7 @@ class Envs:
+     # explicitly for performance after validating workload accuracy.
+     SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8 = EnvBool(False)
+     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
++    SGLANG_NPU_DSV41_FUSE_SINKHORN = EnvBool(False)
+     SGLANG_NPU_QWEN_MOE_STAGED = EnvBool(False)
+     # Kimi-K3 attention-TP shared experts: overlap AG / MLP / RS with the
+     # routed front / DeepEP dispatch / routed GEMMs, respectively.
 diff --git a/python/sglang/srt/hardware_backend/npu/attention/ascend_hybrid_linear_attn_backend.py b/python/sglang/srt/hardware_backend/npu/attention/ascend_hybrid_linear_attn_backend.py
 index bcb3d6cf..b0b305df 100644
 --- a/python/sglang/srt/hardware_backend/npu/attention/ascend_hybrid_linear_attn_backend.py
@@ -2112,6 +2122,77 @@ index f94fce7..22fd07e 100644
 
      def _build_dsv4_graph_replay_ctx(self, forward_batch: ForwardBatch):
          graph_mode = forward_batch.forward_mode
+diff --git a/python/sglang/srt/hardware_backend/npu/dsv4/dsv41_sinkhorn.py b/python/sglang/srt/hardware_backend/npu/dsv4/dsv41_sinkhorn.py
+new file mode 100644
+index 0000000..f1c01e5
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/npu/dsv4/dsv41_sinkhorn.py
+@@ -0,0 +1,65 @@
++"""Match torch_npu's short-axis summation order on 910C in a single kernel."""
++
++import torch
++import torch.nn.functional as F
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _normalize4(
++    src, out, rows: tl.constexpr, eps: tl.constexpr, iterations: tl.constexpr
++):
++    # Each vector lane corresponds to a column. Do not reorder the four
++    # row adds. torch_npu uses a left fold along the non-contiguous axis.
++    i = tl.arange(0, 16)
++    j = tl.arange(0, 8)
++    ptr = i[:, None] * 16 + j[None, :]
++    live = (i[:, None] < rows) & (j[None, :] < 4)
++    a = tl.load(src + ptr, mask=live, other=0.0)
++    b = tl.load(src + ptr + 4, mask=live, other=0.0)
++    c = tl.load(src + ptr + 8, mask=live, other=0.0)
++    d = tl.load(src + ptr + 12, mask=live, other=0.0)
++    den = (((a + b) + c) + d) + eps
++    a = a / den
++    b = b / den
++    c = c / den
++    d = d / den
++    for _ in range(iterations - 1):
++        a = a / (tl.sum(a, axis=1)[:, None] + eps)
++        b = b / (tl.sum(b, axis=1)[:, None] + eps)
++        c = c / (tl.sum(c, axis=1)[:, None] + eps)
++        d = d / (tl.sum(d, axis=1)[:, None] + eps)
++        den = (((a + b) + c) + d) + eps
++        a = a / den
++        b = b / den
++        c = c / den
++        d = d / den
++    tl.store(out + ptr, a, mask=live)
++    tl.store(out + ptr + 4, b, mask=live)
++    tl.store(out + ptr + 8, c, mask=live)
++    tl.store(out + ptr + 12, d, mask=live)
++
++
++def premix(
++    x: torch.Tensor,
++    fn: torch.Tensor,
++    scale: torch.Tensor,
++    base: torch.Tensor,
++    eps: float,
++    rms_eps: float,
++    pre_mix: torch.Tensor,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++    """V4.1 BF16 decode. Use the previous sublayer's pre-mix for the activation."""
++    flat = x.flatten(1).float()
++    scores = F.linear(flat, fn.float()) * torch.rsqrt(
++        flat.square().mean(-1, keepdim=True) + rms_eps
++    )
++    pre = torch.sigmoid(scores[:, :4] * scale[0] + base[:4]) + eps
++    post = 2 * torch.sigmoid(scores[:, 4:8] * scale[1] + base[4:8])
++    logits = (scores[:, 8:] * scale[2] + base[8:]).view(-1, 4, 4)
++    initial = logits.softmax(-1) + eps
++    coupling = torch.empty_like(initial)
++    _normalize4[(1,)](initial, coupling, rows=x.shape[0], eps=eps, iterations=20)
++    activation = (x.float() * pre_mix.unsqueeze(-1)).sum(1).to(x.dtype)
++    return activation, post.float(), coupling, pre.float()
 diff --git a/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_rope.py b/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_rope.py
 index 15bf0c7..103705e 100644
 --- a/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_rope.py
@@ -2475,10 +2556,37 @@ index 1f665d6..58ad780 100644
                  f"Some weights are not initialized from checkpoints: {unloaded_params}"
              )
 diff --git a/python/sglang/srt/models/deepseek_v4_mhc.py b/python/sglang/srt/models/deepseek_v4_mhc.py
-index 65d945a..a647a29 100644
+index 65d945a..bd983c0 100644
 --- a/python/sglang/srt/models/deepseek_v4_mhc.py
 +++ b/python/sglang/srt/models/deepseek_v4_mhc.py
-@@ -578,6 +578,8 @@ def _npu_combine_premix(
+@@ -567,4 +567,26 @@ def _npu_combine_premix(
+         # one-hot (stream 0 on its own).
+         apply_pre = x.new_zeros((x.shape[0], cfg.mult), dtype=torch.float32)
+         apply_pre[:, 0] = 1.0
++
++    if (
++        envs.SGLANG_NPU_DSV41_FUSE_SINKHORN.get()
++        and not is_npu_arch35()
++        and cfg.mult == 4
++        and cfg.hidden == 5120
++        and cfg.sinkhorn_iters == 20
++        and x.shape[0] in (4, 8, 16)
++        and x.dtype == torch.bfloat16
++        and not is_in_prefill_graph_scope()
++    ):
++        from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
++
++        if get_is_capture_mode():
++            from sglang.srt.hardware_backend.npu.dsv4.dsv41_sinkhorn import premix
++
++            y, post_mix, comb, pre = premix(
++                x, hc.fn, hc.scale, hc.base, cfg.eps, cfg.rms_eps, apply_pre
++            )
++            state.stats = (pre, post_mix, comb)
++            return hc.norm(y)
++
+     from sgl_kernel_npu.operators.hyper_conn import mhc_pre_dpskv4
+@@ -578,6 +600,8 @@ def _npu_combine_premix(
          cfg.sinkhorn_iters,
          cfg.eps,
          cfg.rms_eps,

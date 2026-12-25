@@ -43,6 +43,8 @@ Run `NUM_STEPS=2 bash "$script"` to exercise a complete update and the next roll
 | Rollout     | Eight colocated SGLang engines with 32 ranks each, EP 32 and attention DP 4. Decode graphs cover batch sizes 8 and 16. Prefill runs eagerly.                                                             |
 | Weight sync | One dense copy per host for each engine. Each EP rank sends complete local BF16 expert projections through shared memory. Keep the engine CPU backup enabled so frozen weights survive offload.          |
 
+To try fused mHC Sinkhorn on 910C, run `SGLANG_NPU_DSV41_FUSE_SINKHORN=1 NUM_STEPS=2 bash "$script"`. Set the flag before starting the rollout workers so SGLang captures the fused kernel in the BF16 decode graphs. The optimization is off by default and leaves prefill, actor training and weight sync unchanged.
+
 Check that each optimizer step completes and the next rollout uses the updated weights. Compare training reward and holdout accuracy separately. `train_rollout_logprob_abs_diff` averages the absolute difference between the actor and rollout log probabilities over valid response tokens. It compares the two paths on the same generated replies.
 
 Checkpoint writes are disabled by default. To save, set `SAVE_DIR` to a shared path and choose a fresh `EXP_NAME`. The script writes to `$SAVE_DIR/$EXP_NAME` with a default interval of 200 updates and retains one actor checkpoint. Allow space for a complete new checkpoint before the previous one is removed.
