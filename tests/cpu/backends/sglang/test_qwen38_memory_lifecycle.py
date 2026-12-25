@@ -1,10 +1,12 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""GPU-free execution of lifecycle methods from a patched SGLang checkout.
+"""GPU-free execution of SGLang scheduler/weight-updater memory lifecycle methods.
 
-Set SGLANG_SOURCE_DIR to the checkout root used to validate/build the image.
-Imports the real scheduler and manager; only hardware and collective boundaries
-are substituted in the single-process cases.
+Generic lifecycle cases import the installed SGLang package directly (or the
+checkout pointed to by ``SGLANG_SOURCE_DIR`` when set). Turbo NPU
+communication sleep-backend cases require ``SGLANG_SOURCE_DIR`` pointing at a
+patched Turbo checkout. Only hardware and collective boundaries are substituted
+in the single-process cases.
 """
 
 import os
@@ -15,33 +17,42 @@ from types import SimpleNamespace
 import pytest
 
 
-@pytest.fixture
-def _manager_module(monkeypatch):
-    source = os.environ.get("SGLANG_SOURCE_DIR")
-    if not source:
-        pytest.skip("Set SGLANG_SOURCE_DIR to the patched SGLang checkout")
-    monkeypatch.syspath_prepend(str(Path(source) / "python"))
+def _import_sglang_weight_updater(monkeypatch, source: str | None):
+    if source:
+        monkeypatch.syspath_prepend(str(Path(source) / "python"))
     from sglang.srt.managers import scheduler as scheduler_module
     from sglang.srt.managers.scheduler_components import weight_updater as module
 
-    for imported in (module, scheduler_module):
-        assert (Path(source) / "python").resolve() in Path(imported.__file__).resolve().parents
+    if source:
+        for imported in (module, scheduler_module):
+            assert (Path(source) / "python").resolve() in Path(imported.__file__).resolve().parents
     return module
 
 
 @pytest.fixture
-def npu_comm_backend(_manager_module):
-    if not hasattr(_manager_module, "make_sleep_comm_backend"):
-        pytest.skip("Requires the SGLang FSDP Turbo NPU communication sleep backend")
-    return _manager_module
+def _manager_module(monkeypatch):
+    return _import_sglang_weight_updater(monkeypatch, os.environ.get("SGLANG_SOURCE_DIR"))
 
 
 @pytest.fixture
-def lifecycle(monkeypatch, _manager_module):
+def _turbo_manager_module(monkeypatch):
+    source = os.environ.get("SGLANG_SOURCE_DIR")
+    if not source:
+        pytest.skip("Set SGLANG_SOURCE_DIR to the patched SGLang checkout")
+    return _import_sglang_weight_updater(monkeypatch, source)
+
+
+@pytest.fixture
+def npu_comm_backend(_turbo_manager_module):
+    if not hasattr(_turbo_manager_module, "make_sleep_comm_backend"):
+        pytest.skip("Requires the SGLang FSDP Turbo NPU communication sleep backend")
+    return _turbo_manager_module
+
+
+def _build_lifecycle(monkeypatch, module):
     from sglang.srt.managers import scheduler as scheduler_module
     from sglang.srt.managers.scheduler import Scheduler
 
-    module = _manager_module
     npu_comm = hasattr(module, "make_sleep_comm_backend")
     tp_consensus = not npu_comm and not module.SchedulerWeightUpdaterManager.__dataclass_fields__["tp_cpu_group"].init
     events = []
@@ -117,6 +128,16 @@ def lifecycle(monkeypatch, _manager_module):
     return SimpleNamespace(
         scheduler=scheduler, updater=updater, events=events, tp_consensus=tp_consensus, npu_comm=npu_comm, ranks=ranks
     )
+
+
+@pytest.fixture
+def lifecycle(monkeypatch, _manager_module):
+    return _build_lifecycle(monkeypatch, _manager_module)
+
+
+@pytest.fixture
+def turbo_lifecycle(monkeypatch, npu_comm_backend):
+    return _build_lifecycle(monkeypatch, npu_comm_backend)
 
 
 def test_qwen38_flush_skips_unmapped_kv_pools(lifecycle):
@@ -318,7 +339,9 @@ def test_qwen38_restore_failure_blocks_collective_rebuild(resume_lifecycle, loca
     assert "comm" in state.updater.offload_tags
 
 
-def test_partial_comm_release_retry_runs_backend_again(npu_comm_backend, lifecycle, monkeypatch):
+def test_partial_comm_release_retry_runs_backend_again(npu_comm_backend, turbo_lifecycle, monkeypatch):
+    lifecycle = turbo_lifecycle
+
     class Backend:
         tag = "comm"
         handles_cuda_graph = False
