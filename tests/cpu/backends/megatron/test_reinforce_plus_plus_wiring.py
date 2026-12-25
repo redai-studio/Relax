@@ -11,7 +11,7 @@ import torch.distributed as dist
 
 def test_compute_advantages_and_returns_wires_baseline_contract(monkeypatch, tmp_path):
     try:
-        import megatron  # noqa: F401
+        import megatron
     except ModuleNotFoundError:
         megatron = ModuleType("megatron")
         megatron_core = ModuleType("megatron.core")

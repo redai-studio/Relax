@@ -82,7 +82,7 @@ def test_nonfinite_masked_tokens_are_scoped_to_reinforce_plus_plus(monkeypatch):
     assert torch.isnan(token_sum(values))
 
     try:
-        import megatron  # noqa: F401
+        import megatron
     except ModuleNotFoundError:
         megatron = ModuleType("megatron")
         megatron_core = ModuleType("megatron.core")
