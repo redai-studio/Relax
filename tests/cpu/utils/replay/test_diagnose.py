@@ -5,10 +5,14 @@
 from __future__ import annotations
 
 import json
+import math
+import shutil
+from pathlib import Path
 
 import pytest
 import torch
 
+from relax.utils.replay.bundle import BundleReader, sha256_file
 from relax.utils.replay.capture import build_bundle_from_record
 from relax.utils.replay.diagnose import (
     DiagnosisStatus,
@@ -16,6 +20,8 @@ from relax.utils.replay.diagnose import (
     diagnose_path,
     diff_diagnoses,
 )
+from relax.utils.replay.report_render import render_json
+from relax.utils.replay.validate import validate_bundle
 from tests.utils.replay.helpers import build_grpo_bundle, make_capture_record, resign_metadata_checksums
 
 
@@ -240,3 +246,223 @@ def test_diff_diagnoses_stage_move_direction(tmp_path):
     later = diff_diagnoses(candidate, baseline).changes[0]
     assert later.change == "changed"
     assert diff_diagnoses(candidate, baseline).has_regressions is False
+
+
+def _edit_expected_scalar(bundle: Path, stage: str, field: str, value: float) -> None:
+    expected_path = bundle / "expected.json"
+    expected = json.loads(expected_path.read_text(encoding="utf-8"))
+    expected[stage][field] = value
+    expected_path.write_text(json.dumps(expected, allow_nan=True), encoding="utf-8")
+    resign_metadata_checksums(bundle)
+
+
+def _replace_payload_shape(bundle: Path, name: str, tensor: torch.Tensor) -> None:
+    payload_path = bundle / "payloads" / f"{name}.pt"
+    torch.save(tensor, payload_path)
+    checksum = sha256_file(payload_path)
+    manifest_path = bundle / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["payloads"][name].update(
+        shape=list(tensor.shape),
+        bytes=payload_path.stat().st_size,
+        sha256=checksum,
+    )
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    for shard_path in sorted(bundle.glob("COMPLETE.*")):
+        shard = json.loads(shard_path.read_text(encoding="utf-8"))
+        if name in shard.get("payloads", {}):
+            shard["payloads"][name] = checksum
+            shard_path.write_text(json.dumps(shard), encoding="utf-8")
+    resign_metadata_checksums(bundle)
+
+
+def test_diagnose_cohort_handles_malformed_shard_and_missing_parent_shards(tmp_path):
+    record0 = make_capture_record("b-cohort")
+    record0.capture_rank = 0
+    record0.expected_ranks = [0, 1]
+    build_bundle_from_record(record0, tmp_path)
+
+    shard = tmp_path / "b-cohort" / "COMPLETE.0"
+    shard.write_text("null", encoding="utf-8")
+    malformed = diagnose_path(tmp_path)
+    assert malformed.status == DiagnosisStatus.PARTIAL.value
+    assert malformed.cohorts[0].expected_ranks == [0, 1]
+    assert malformed.cohorts[0].missing_ranks == [1]
+    assert malformed.cohorts[0].complete is False
+
+    shard.unlink()
+    missing_shard = diagnose_path(tmp_path / "b-cohort")
+    assert missing_shard.status == DiagnosisStatus.PARTIAL.value
+    assert missing_shard.cohorts[0].expected_ranks == [0, 1]
+    assert missing_shard.cohorts[0].missing_ranks == [1]
+    assert missing_shard.cohorts[0].complete is False
+
+
+def test_diagnose_cohort_single_rank_without_parent_complete_is_complete(tmp_path):
+    cohort = tmp_path / "cohort"
+    build_grpo_bundle(cohort / "rank-0")
+
+    report = diagnose_path(cohort)
+
+    assert report.status == DiagnosisStatus.PASS.value
+    assert report.cohorts[0].expected_ranks == [0]
+    assert report.cohorts[0].present_ranks == [0]
+    assert report.cohorts[0].missing_ranks == []
+    assert report.cohorts[0].complete is True
+    assert report.bundles[0].key == "rank-0"
+
+
+def test_diagnose_cohort_detects_order_anchor_and_extra_rank(tmp_path):
+    def build_complete_cohort(directory: Path) -> Path:
+        for rank in (0, 1):
+            record = make_capture_record("b-cohort")
+            record.capture_rank = rank
+            record.expected_ranks = [0, 1]
+            build_bundle_from_record(record, directory)
+        return directory / "b-cohort"
+
+    cohort = build_complete_cohort(tmp_path / "order")
+    complete_path = cohort / "COMPLETE"
+    complete = json.loads(complete_path.read_text(encoding="utf-8"))
+    complete["ranks"] = [1, 0]
+    complete_path.write_text(json.dumps(complete), encoding="utf-8")
+    order = diagnose_path(tmp_path / "order")
+    assert order.status == DiagnosisStatus.PARTIAL.value
+    assert order.cohorts[0].complete is False
+
+    complete["ranks"] = [0, 1]
+    complete["shards"]["1"]["actor_step_id"] = {"rollout_id": 121, "step_id": 0}
+    complete_path.write_text(json.dumps(complete), encoding="utf-8")
+    anchor = diagnose_path(tmp_path / "order")
+    assert anchor.status == DiagnosisStatus.PARTIAL.value
+    assert anchor.cohorts[0].complete is False
+
+    extra_root = tmp_path / "extra"
+    extra_cohort = build_complete_cohort(extra_root)
+    shutil.copytree(extra_cohort / "rank-0", extra_cohort / "rank-2")
+    extra = diagnose_path(extra_root)
+    assert extra.status == DiagnosisStatus.PARTIAL.value
+    assert extra.cohorts[0].present_ranks == [0, 1, 2]
+    assert extra.cohorts[0].complete is False
+
+
+def test_diagnose_validation_categories_ignore_path_words_and_classify_schema(tmp_path):
+    path_named_cohort = tmp_path / "cohort_debug" / "incomplete_bundle"
+    bundle, _, _ = build_grpo_bundle(path_named_cohort)
+    (bundle / "COMPLETE").unlink()
+    missing_complete = diagnose_bundle(bundle)
+    assert missing_complete.status == DiagnosisStatus.INVALID.value
+    assert missing_complete.failure_categories == ["integrity"]
+
+    manifest_bundle = build_grpo_bundle(tmp_path / "schema")[0]
+    manifest_path = manifest_bundle / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["format_version"] = "1.0.0"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    resign_metadata_checksums(manifest_bundle)
+    schema_version = diagnose_bundle(manifest_bundle)
+    assert schema_version.status == DiagnosisStatus.INVALID.value
+    assert schema_version.failure_categories == ["schema"]
+
+    missing_field_bundle = build_grpo_bundle(tmp_path / "missing-field")[0]
+    index_path = missing_field_bundle / "index.json"
+    index = json.loads(index_path.read_text(encoding="utf-8"))
+    del index["samples"]
+    index_path.write_text(json.dumps(index), encoding="utf-8")
+    resign_metadata_checksums(missing_field_bundle)
+    missing_field = diagnose_bundle(missing_field_bundle)
+    assert missing_field.status == DiagnosisStatus.INVALID.value
+    assert missing_field.failure_categories == ["schema"]
+
+
+def test_diagnose_early_stage_shape_mismatch_is_regression(tmp_path):
+    old_log_probs = torch.tensor([0.0, 0.5, 0.0, 0.5, 0.0, 0.5, 0.0, 0.5])
+    baseline = diagnose_path(
+        build_grpo_bundle(tmp_path / "baseline", corrupt="mask_token", old_log_probs=old_log_probs)[0]
+    )
+    candidate_bundle = build_grpo_bundle(tmp_path / "candidate")[0]
+    _replace_payload_shape(candidate_bundle, "kl", torch.zeros(4))
+    assert validate_bundle(candidate_bundle).valid is True
+
+    candidate = diagnose_path(candidate_bundle)
+    assert candidate.status == DiagnosisStatus.FAIL.value
+    assert candidate.bundles[0].first_divergent_stage == "advantage.kl"
+    kl_stage = next(stage for stage in candidate.bundles[0].stages if stage.stage == "advantage.kl")
+    assert kl_stage.status == "fail"
+    assert kl_stage.failure_categories == ["shape_mismatch"]
+
+    diff = diff_diagnoses(baseline, candidate)
+    assert diff.changes[0].baseline_first_divergent_stage == "loss.policy"
+    assert diff.changes[0].candidate_first_divergent_stage == "advantage.kl"
+    assert diff.changes[0].change == "regression"
+
+
+def test_diagnose_scalar_metrics_and_non_finite_serialization(tmp_path):
+    baseline_bundle = build_grpo_bundle(tmp_path / "baseline")[0]
+    _edit_expected_scalar(baseline_bundle, "loss.policy", "pg_loss", 0.001)
+    candidate_bundle = build_grpo_bundle(tmp_path / "candidate")[0]
+    _edit_expected_scalar(candidate_bundle, "loss.policy", "pg_loss", 0.1)
+
+    baseline = diagnose_bundle(baseline_bundle)
+    candidate = diagnose_bundle(candidate_bundle)
+    baseline_stage = next(stage for stage in baseline.stages if stage.stage == "loss.policy")
+    candidate_stage = next(stage for stage in candidate.stages if stage.stage == "loss.policy")
+    assert baseline_stage.max_abs_error == pytest.approx(0.001)
+    assert candidate_stage.max_abs_error == pytest.approx(0.1)
+    diff = diff_diagnoses(diagnose_path(baseline_bundle), diagnose_path(candidate_bundle))
+    assert diff.changes[0].change == "changed"
+    assert diff.changes[0].details == ["stage metrics or failure categories changed"]
+
+    nan_bundle = build_grpo_bundle(tmp_path / "nan")[0]
+    _edit_expected_scalar(nan_bundle, "loss.policy", "pg_loss", float("nan"))
+    nan_diag = diagnose_bundle(nan_bundle)
+    nan_stage = next(stage for stage in nan_diag.stages if stage.stage == "loss.policy")
+    assert nan_stage.non_finite_count == 1
+    assert math.isinf(nan_stage.max_abs_error)
+    assert nan_stage.failure_categories == ["non_finite"]
+
+    rendered = render_json(diagnose_path(nan_bundle))
+    parsed = json.loads(
+        rendered,
+        parse_constant=lambda value: (_ for _ in ()).throw(ValueError(f"non-finite literal {value}")),
+    )
+    json_stage = next(stage for stage in parsed["bundles"][0]["stages"] if stage["stage"] == "loss.policy")
+    assert json_stage["max_abs_error"] == "Infinity"
+    assert json_stage["divergences"][0]["expected"] == "NaN"
+
+    nan_candidate_bundle = build_grpo_bundle(tmp_path / "nan-candidate")[0]
+    _edit_expected_scalar(nan_candidate_bundle, "loss.policy", "pg_loss", float("nan"))
+    self_diff = diff_diagnoses(diagnose_path(nan_bundle), diagnose_path(nan_candidate_bundle))
+    assert self_diff.changes[0].change == "unchanged"
+
+
+def test_diagnose_group_labels_follow_replay_group_ids(tmp_path):
+    bundle, _, _ = build_grpo_bundle(tmp_path / "bundle", corrupt="reward")
+    index_path = bundle / "index.json"
+    index = json.loads(index_path.read_text(encoding="utf-8"))
+    index["identity"]["semantic_group_ids"] = []
+    index_path.write_text(json.dumps(index), encoding="utf-8")
+    resign_metadata_checksums(bundle)
+
+    diagnosis = diagnose_bundle(bundle)
+
+    stage = next(stage for stage in diagnosis.stages if stage.stage == "advantage.estimate")
+    assert stage.affected_groups == {"g-0": stage.mismatch_count}
+
+
+def test_diagnose_bundle_loads_valid_bundle_once(tmp_path, monkeypatch):
+    calls = 0
+    original_load = BundleReader.load
+
+    def counting_load(self, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original_load(self, *args, **kwargs)
+
+    monkeypatch.setattr(BundleReader, "load", counting_load)
+    bundle, _, _ = build_grpo_bundle(tmp_path / "bundle")
+
+    diagnosis = diagnose_bundle(bundle)
+
+    assert diagnosis.status == DiagnosisStatus.PASS.value
+    assert calls == 1

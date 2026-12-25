@@ -285,6 +285,22 @@ _GATE_BLOCKED_STATUSES = frozenset(
 )
 
 
+def _unavailable_failures(label: str, report: DiagnosisReport) -> list[str]:
+    failures: list[str] = []
+    blocked = [bundle for bundle in report.bundles if bundle.status in _GATE_BLOCKED_STATUSES]
+    if blocked:
+        statuses = ", ".join(sorted({bundle.status for bundle in blocked}))
+        keys = ", ".join(bundle.key for bundle in blocked)
+        failures.append(f"{label} has unavailable bundle(s) ({statuses}): {keys}")
+    incomplete = [cohort for cohort in report.cohorts if not cohort.complete or cohort.missing_ranks]
+    if incomplete:
+        paths = ", ".join(cohort.path for cohort in incomplete)
+        failures.append(f"{label} has incomplete cohort(s): {paths}")
+    if report.status in _GATE_BLOCKED_STATUSES and not blocked and not incomplete:
+        failures.append(f"{label} unavailable (status {report.status})")
+    return failures
+
+
 def _regression_gate_failures(
     report: DiagnosisReport,
     baseline_report: DiagnosisReport | None,
@@ -293,10 +309,9 @@ def _regression_gate_failures(
     failures: list[str] = []
     if baseline_report is None:
         failures.append("--fail-on-regression requires --baseline")
-    elif baseline_report.status in _GATE_BLOCKED_STATUSES:
-        failures.append(f"baseline unavailable (status {baseline_report.status})")
-    if report.status in _GATE_BLOCKED_STATUSES:
-        failures.append(f"candidate unavailable (status {report.status})")
+    else:
+        failures.extend(_unavailable_failures("baseline", baseline_report))
+    failures.extend(_unavailable_failures("candidate", report))
     if diff is not None and diff.has_regressions:
         regressions = [
             f"{change.key} ({change.change})" for change in diff.changes if change.change in ("regression", "removed")

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import html
 import json
+import math
 from typing import Any
 
 from relax.utils.replay.diagnose import (
@@ -30,15 +31,31 @@ def _effective_diff(report: DiagnosisReport, diff: BaselineDiff | None) -> Basel
     return diff if diff is not None else report.baseline
 
 
+def _json_safe(value: Any) -> Any:
+    """Convert non-finite floats to RFC 8259-safe strings recursively."""
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "NaN"
+        if math.isinf(value):
+            return "Infinity" if value > 0 else "-Infinity"
+        return value
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
+
+
 def render_json(report: DiagnosisReport, diff: BaselineDiff | None = None) -> str:
     payload = report_to_dict(report)
     effective = _effective_diff(report, diff)
     payload["baseline"] = baseline_to_dict(effective)
-    return json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    return json.dumps(_json_safe(payload), indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n"
 
 
 def _md(value: Any) -> str:
-    return str(value).replace("|", "\\|").replace("\n", " ")
+    text = str(value).replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    return text.replace("|", "\\|").replace("<", "&lt;").replace(">", "&gt;")
 
 
 def _md_table(headers: list[str], rows: list[list[Any]]) -> list[str]:
@@ -156,20 +173,19 @@ def render_markdown(report: DiagnosisReport, diff: BaselineDiff | None = None) -
             rollout = bundle.identity.get("rollout_id")
             if isinstance(actor_step, dict):
                 lines.append(
-                    f"- Actor step: rollout_id={actor_step.get('rollout_id')} step_id={actor_step.get('step_id')}"
+                    _md(f"- Actor step: rollout_id={actor_step.get('rollout_id')} step_id={actor_step.get('step_id')}")
                 )
             elif rollout is not None:
-                lines.append(f"- Rollout: rollout_id={rollout}")
+                lines.append(_md(f"- Rollout: rollout_id={rollout}"))
             rank = bundle.identity.get("rank")
             if isinstance(rank, dict) and rank:
-                lines.append("- Rank: " + ", ".join(f"{key}={value}" for key, value in sorted(rank.items())))
+                lines.append(_md("- Rank: " + ", ".join(f"{key}={value}" for key, value in sorted(rank.items()))))
         if bundle.format_version:
             lines.append(f"- Format: `{_md(bundle.format_version)}`")
         lines.append(f"- Samples: {bundle.sample_count}")
         if bundle.producer:
-            lines.append(
-                "- Producer: " + ", ".join(f"{key}={value}" for key, value in sorted(bundle.producer.items())) or "-"
-            )
+            producer = ", ".join(f"{key}={value}" for key, value in sorted(bundle.producer.items()))
+            lines.append("- Producer: " + (_md(producer) or "-"))
         for error in bundle.validation.get("errors", []):
             lines.append(f"- Validation error: {_md(error)}")
         for warning in bundle.validation.get("warnings", []):
@@ -230,8 +246,12 @@ def _html_options(values: list[str]) -> str:
     return "".join(f'<option value="{_e(value)}">{_e(value)}</option>' for value in sorted(set(values)))
 
 
+def _attr_json(values: list[str]) -> str:
+    return _e(json.dumps(values, ensure_ascii=False, separators=(",", ":")))
+
+
 def _bundle_html(bundle: Diagnosis) -> str:
-    stages = sorted({stage.stage for stage in bundle.stages})
+    stages = sorted({stage.stage for stage in bundle.stages if stage.status == "fail"})
     categories = bundle.failure_categories
     samples = sorted({sample for stage in bundle.stages for sample in stage.affected_samples})
     search = " ".join(
@@ -239,8 +259,8 @@ def _bundle_html(bundle: Diagnosis) -> str:
     ).lower()
     parts = [
         f'<section class="bundle" data-status="{_e(bundle.status)}" '
-        f'data-stages="{_e(" ".join(stages))}" data-categories="{_e(" ".join(categories))}" '
-        f'data-samples="{_e(" ".join(samples))}" data-search="{_e(search)}">',
+        f'data-stages="{_attr_json(stages)}" data-categories="{_attr_json(categories)}" '
+        f'data-samples="{_attr_json(samples)}" data-search="{_e(search)}">',
         f'<h2>{_e(bundle.key)} <span class="badge status-{_e(bundle.status)}">{_e(bundle.status)}</span></h2>',
         '<dl class="meta">',
     ]
@@ -305,7 +325,9 @@ def _bundle_html(bundle: Diagnosis) -> str:
 
 def render_html(report: DiagnosisReport, diff: BaselineDiff | None = None) -> str:
     effective = _effective_diff(report, diff)
-    all_stages = sorted({stage.stage for bundle in report.bundles for stage in bundle.stages})
+    all_stages = sorted(
+        {stage.stage for bundle in report.bundles for stage in bundle.stages if stage.status == "fail"}
+    )
     all_categories = sorted({category for bundle in report.bundles for category in bundle.failure_categories})
     all_samples = sorted(
         {sample for bundle in report.bundles for stage in bundle.stages for sample in stage.affected_samples}
@@ -403,18 +425,26 @@ select, input {{ padding: 0.35rem; }}
   var category = document.getElementById("categoryFilter");
   var sample = document.getElementById("sampleFilter");
   var search = document.getElementById("searchFilter");
+  function parseList(el, key) {{
+    try {{ return JSON.parse(el.dataset[key] || "[]"); }} catch (error) {{ return []; }}
+  }}
   function apply() {{
     var s = status.value, st = stage.value, c = category.value, sm = sample.value, q = search.value.toLowerCase();
     document.querySelectorAll("section.bundle").forEach(function (el) {{
+      var stages = parseList(el, "stages");
+      var categories = parseList(el, "categories");
+      var samples = parseList(el, "samples");
       var ok = (!s || el.dataset.status === s)
-        && (!st || (el.dataset.stages || "").split(" ").indexOf(st) >= 0)
-        && (!c || (el.dataset.categories || "").split(" ").indexOf(c) >= 0)
-        && (!sm || (el.dataset.samples || "").split(" ").indexOf(sm) >= 0)
+        && (!st || stages.indexOf(st) >= 0)
+        && (!c || categories.indexOf(c) >= 0)
+        && (!sm || samples.indexOf(sm) >= 0)
         && (!q || (el.dataset.search || "").indexOf(q) >= 0);
       el.hidden = !ok;
     }});
   }}
-  [status, stage, category, sample, search].forEach(function (el) {{ el.addEventListener("input", apply); }});
+  ["input", "change"].forEach(function (type) {{
+    [status, stage, category, sample, search].forEach(function (el) {{ el.addEventListener(type, apply); }});
+  }});
 }})();
 </script>
 </body>

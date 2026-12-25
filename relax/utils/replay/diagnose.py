@@ -11,16 +11,17 @@ It does not change replay math or bundle schema semantics.
 from __future__ import annotations
 
 import json
+import math
+import re
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from relax.utils.replay.bundle import cohort_expected_ranks
 from relax.utils.replay.report import StageResult, StageStatus
-from relax.utils.replay.runner import replay
+from relax.utils.replay.runner import replay_bundle
 from relax.utils.replay.schema import STAGE_ORDER
-from relax.utils.replay.validate import ValidationResult, validate_bundle
+from relax.utils.replay.validate import ValidationResult, validate_bundle_with_loaded
 
 
 class DiagnosisStatus(str, Enum):
@@ -131,25 +132,75 @@ def _failure_name(category: FailureCategory) -> str:
     return category.value
 
 
+_INCOMPLETE_COHORT_PATTERNS = (
+    re.compile(r"cohort .+ is incomplete \(missing complete\) for multi-rank bundle "),
+    re.compile(r"cohort .+ ranks .+ != expected_ranks "),
+)
+
+_SCHEMA_TOKENS = (
+    "unsupported bundle format version",
+    "identity must set exactly one of",
+    "invalid actor step coordinate",
+    "invalid rollout id",
+    "has no group_index",
+    "loss_mask length",
+    "reward length",
+    "duplicate sample_id",
+    "bundle index has no samples",
+    "dependency closure",
+    "closure does not cover",
+    "malformed complete",
+    "manifest bundle_id",
+    "sample record",
+)
+
+_INTEGRITY_TOKENS = (
+    "checksum",
+    "byte size",
+    "missing complete",
+    "missing payload",
+    "missing rank shard",
+    "payload file",
+    "payload ",
+    "bundle directory not found",
+    "no such file",
+    "not found",
+    "could not be loaded",
+    "dtype",
+    "shape ",
+    "incomplete",
+    "rank shards do not match",
+    "payloads",
+)
+
+
+def _validation_payload(error: str) -> str:
+    return error.removeprefix("bundle read failed: ")
+
+
 def _classify_validation_errors(errors: list[str]) -> list[str]:
     categories: set[str] = set()
     for error in errors:
-        lower = error.lower()
-        if "cohort" in lower and any(token in lower for token in ("incomplete", "missing complete", "expected_ranks")):
-            categories.add(_failure_name(FailureCategory.INCOMPLETE_COHORT))
-        elif "contains nan or inf" in lower:
+        payload = _validation_payload(error.strip())
+        lower = payload.lower()
+        if "contains nan or inf" in lower:
             categories.add(_failure_name(FailureCategory.NON_FINITE))
-        elif "unsupported" in lower and any(
-            token in lower for token in ("advantage_estimator", "context parallel", "topology")
+        elif any(pattern.search(lower) for pattern in _INCOMPLETE_COHORT_PATTERNS):
+            categories.add(_failure_name(FailureCategory.INCOMPLETE_COHORT))
+        elif lower.startswith("unsupported advantage_estimator") or lower.startswith(
+            "unsupported context parallel cp="
         ):
             categories.add(_failure_name(FailureCategory.UNSUPPORTED_TOPOLOGY))
+        elif any(token in lower for token in _SCHEMA_TOKENS):
+            categories.add(_failure_name(FailureCategory.SCHEMA))
+        elif "expected.json" in lower and any(token in lower for token in ("missing", "no such file", "not found")):
+            categories.add(_failure_name(FailureCategory.MISSING_EXPECTED))
         elif any(token in lower for token in ("no expected", "expected output", "expected payload")):
             categories.add(_failure_name(FailureCategory.MISSING_EXPECTED))
-        elif any(
-            token in lower for token in ("checksum", "byte size", "missing", "not found", "read failed", "payload")
-        ):
+        elif any(token in lower for token in _INTEGRITY_TOKENS):
             categories.add(_failure_name(FailureCategory.INTEGRITY))
-        elif any(token in lower for token in ("duplicate", "no samples", "invalid", "unsupported", "closure")):
+        elif lower.startswith("'") and lower.endswith("'") and " " not in lower:
+            # KeyError from a missing schema field in manifest/index JSON.
             categories.add(_failure_name(FailureCategory.SCHEMA))
         else:
             categories.add(_failure_name(FailureCategory.INTEGRITY))
@@ -164,12 +215,12 @@ def _validation_status(categories: list[str]) -> str:
     return DiagnosisStatus.INVALID.value
 
 
-def _classify_stage(result: StageResult) -> list[str]:
+def _classify_stage(result: StageResult, *, non_finite_count: int = 0) -> list[str]:
     if result.status != StageStatus.FAIL:
         return []
     categories: set[str] = set()
     message = result.message.lower()
-    if result.non_finite_count:
+    if non_finite_count or result.non_finite_count:
         categories.add(_failure_name(FailureCategory.NON_FINITE))
     if "shape mismatch" in message:
         categories.add(_failure_name(FailureCategory.SHAPE_MISMATCH))
@@ -178,19 +229,25 @@ def _classify_stage(result: StageResult) -> list[str]:
     if "no expected" in message or ("missing" in message and "expected" in message) or "upstream" in message:
         categories.add(_failure_name(FailureCategory.MISSING_EXPECTED))
     for divergence in result.divergences:
+        if (divergence.actual is not None and not math.isfinite(divergence.actual)) or (
+            divergence.expected is not None and not math.isfinite(divergence.expected)
+        ):
+            categories.add(_failure_name(FailureCategory.NON_FINITE))
         if divergence.abs_error is None:
             categories.add(_failure_name(FailureCategory.EXACT_FIELD))
-        else:
+        elif math.isfinite(divergence.abs_error):
             categories.add(_failure_name(FailureCategory.TOLERANCE))
     if not categories:
         categories.add(_failure_name(FailureCategory.REPLAY_ERROR))
     return sorted(categories)
 
 
-def _sample_scope(index: dict[str, Any], identity: dict[str, Any]) -> dict[str, dict[str, str | None]]:
-    """Map sample ids to human-readable semantic group and micro-batch labels."""
-    raw_groups = identity.get("semantic_group_ids")
-    group_ids = raw_groups if isinstance(raw_groups, list) else []
+def _sample_scope(index: dict[str, Any]) -> dict[str, dict[str, str | None]]:
+    """Map sample ids to semantic group and micro-batch labels.
+
+    Group labels follow identity._sample_to_group (``g-{group_index}``) so a
+    reported group id can be passed back to ``replay --group``.
+    """
     scope: dict[str, dict[str, str | None]] = {}
     samples = index.get("samples", [])
     if not isinstance(samples, list):
@@ -200,15 +257,37 @@ def _sample_scope(index: dict[str, Any], identity: dict[str, Any]) -> dict[str, 
             continue
         sample_id = record["sample_id"]
         group_index = record.get("group_index")
-        group: str | None = None
-        if isinstance(group_index, int):
-            if 0 <= group_index < len(group_ids):
-                group = str(group_ids[group_index])
-            else:
-                group = f"group-{group_index}"
+        group = f"g-{group_index}" if isinstance(group_index, int) and not isinstance(group_index, bool) else None
         batch = record.get("micro_batch_id")
         scope[sample_id] = {"group": group, "batch": batch if isinstance(batch, str) else None}
     return scope
+
+
+def _aggregate_stage_metrics(result: StageResult) -> tuple[float | None, int]:
+    """Derive scalar-stage error and non-finite summaries without changing replay."""
+    divergences = result.divergences
+    non_finite = result.non_finite_count
+    if not non_finite:
+        non_finite = sum(
+            1
+            for divergence in divergences
+            if (divergence.actual is not None and not math.isfinite(divergence.actual))
+            or (divergence.expected is not None and not math.isfinite(divergence.expected))
+        )
+    max_abs_error = result.max_abs_error
+    if max_abs_error is None or not math.isfinite(max_abs_error):
+        finite_errors = [
+            divergence.abs_error
+            for divergence in divergences
+            if divergence.abs_error is not None and math.isfinite(divergence.abs_error)
+        ]
+        if finite_errors:
+            max_abs_error = max(finite_errors)
+        elif non_finite or any(
+            divergence.abs_error is not None and not math.isfinite(divergence.abs_error) for divergence in divergences
+        ):
+            max_abs_error = math.inf
+    return max_abs_error, non_finite
 
 
 def _stage_diagnosis(result: StageResult, scope: dict[str, dict[str, str | None]]) -> StageDiagnosis:
@@ -233,14 +312,15 @@ def _stage_diagnosis(result: StageResult, scope: dict[str, dict[str, str | None]
             groups[group] = groups.get(group, 0) + count
         if batch:
             batches[batch] = batches.get(batch, 0) + count
+    max_abs_error, non_finite_count = _aggregate_stage_metrics(result)
     return StageDiagnosis(
         stage=result.stage,
         status=result.status.value,
         message=result.message,
-        failure_categories=_classify_stage(result),
+        failure_categories=_classify_stage(result, non_finite_count=non_finite_count),
         mismatch_count=result.mismatch_count or len(result.divergences),
-        non_finite_count=result.non_finite_count,
-        max_abs_error=result.max_abs_error,
+        non_finite_count=non_finite_count,
+        max_abs_error=max_abs_error,
         affected_samples=affected,
         affected_groups=dict(sorted(groups.items())),
         affected_batches=dict(sorted(batches.items())),
@@ -257,6 +337,87 @@ def _read_json_dict(path: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+_IDENTITY_KEYS = (
+    "actor_step_id",
+    "rollout_id",
+    "rollout_partition_ids",
+    "consumer_batch_ids",
+    "micro_batch_ids",
+    "semantic_group_ids",
+    "weight_lineage",
+    "rank",
+)
+_PRODUCER_KEYS = ("commit", "dirty_patch_digest", "torch_version")
+_RANK_KEYS = ("dp", "tp", "pp", "cp")
+
+
+def _only_keys(mapping: Any, keys: tuple[str, ...]) -> dict[str, Any]:
+    if not isinstance(mapping, dict):
+        return {}
+    return {key: mapping[key] for key in keys if key in mapping}
+
+
+def _project_identity(raw: Any) -> dict[str, Any]:
+    identity = _only_keys(raw, _IDENTITY_KEYS)
+    if isinstance(identity.get("actor_step_id"), dict):
+        actor = _only_keys(identity["actor_step_id"], ("rollout_id", "step_id"))
+        identity["actor_step_id"] = {
+            key: value for key, value in actor.items() if isinstance(value, int) and not isinstance(value, bool)
+        }
+    if isinstance(identity.get("weight_lineage"), dict):
+        lineage = _only_keys(identity["weight_lineage"], ("rollout_weight", "actor_weight"))
+        identity["weight_lineage"] = {
+            key: value for key, value in lineage.items() if value is None or isinstance(value, str)
+        }
+    if isinstance(identity.get("rank"), dict):
+        identity["rank"] = {
+            key: value
+            for key, value in _only_keys(identity["rank"], _RANK_KEYS).items()
+            if isinstance(value, int) and not isinstance(value, bool)
+        }
+    for key in ("rollout_partition_ids", "consumer_batch_ids", "micro_batch_ids", "semantic_group_ids"):
+        if isinstance(identity.get(key), list):
+            identity[key] = [item for item in identity[key] if isinstance(item, str)]
+    return identity
+
+
+def _project_producer(raw: Any) -> dict[str, Any]:
+    producer = _only_keys(raw, _PRODUCER_KEYS)
+    return {
+        key: value for key, value in producer.items() if value is None or isinstance(value, (str, int, float, bool))
+    }
+
+
+def _sample_scope_from_loaded(index: Any) -> dict[str, dict[str, str | None]]:
+    samples = [
+        {
+            "sample_id": record.sample_id,
+            "group_index": record.group_index,
+            "micro_batch_id": record.micro_batch_id,
+        }
+        for record in index.samples
+    ]
+    return _sample_scope({"samples": samples})
+
+
+def _metadata_from_loaded(loaded: Any) -> dict[str, Any]:
+    manifest = loaded.manifest
+    index = loaded.index
+    return {
+        "bundle_id": index.bundle_id,
+        "identity": _project_identity(asdict(index.identity)),
+        "sample_scope": _sample_scope_from_loaded(index),
+        "producer": _project_producer(asdict(manifest.producer)),
+        "format_version": manifest.format_version,
+        "sample_count": len(index.samples),
+        "stage_contracts": {
+            stage.value: contract.capability.value
+            for stage, contract in sorted(manifest.stage_contracts.items(), key=lambda item: item[0].value)
+        },
+        "payload_count": len(manifest.payloads),
+    }
+
+
 def _read_bundle_metadata(path: Path) -> dict[str, Any]:
     manifest = _read_json_dict(path / "manifest.json")
     index = _read_json_dict(path / "index.json")
@@ -264,12 +425,12 @@ def _read_bundle_metadata(path: Path) -> dict[str, Any]:
     payloads = manifest.get("payloads", {})
     samples = index.get("samples", [])
     bundle_id = index.get("bundle_id") if isinstance(index.get("bundle_id"), str) else manifest.get("bundle_id")
-    identity = index.get("identity", {}) if isinstance(index.get("identity"), dict) else {}
+    identity = _project_identity(index.get("identity", {}))
     return {
         "bundle_id": bundle_id if isinstance(bundle_id, str) else None,
         "identity": identity,
-        "sample_scope": _sample_scope(index, identity),
-        "producer": manifest.get("producer", {}) if isinstance(manifest.get("producer"), dict) else {},
+        "sample_scope": _sample_scope(index),
+        "producer": _project_producer(manifest.get("producer", {})),
         "format_version": manifest.get("format_version") if isinstance(manifest.get("format_version"), str) else None,
         "sample_count": len(samples) if isinstance(samples, list) else 0,
         "stage_contracts": {
@@ -286,11 +447,12 @@ def _read_bundle_metadata(path: Path) -> dict[str, Any]:
 def diagnose_bundle(path: str | Path, *, key: str | None = None) -> Diagnosis:
     """Validate and replay one bundle, returning a serializable diagnosis."""
     bundle_path = Path(path)
-    metadata = _read_bundle_metadata(bundle_path)
     try:
-        validation = validate_bundle(bundle_path)
+        validation, loaded = validate_bundle_with_loaded(bundle_path)
     except Exception as exc:  # noqa: BLE001 — diagnosis must surface read failures as data
         validation = ValidationResult(valid=False, errors=[f"bundle read failed: {exc}"])
+        loaded = None
+    metadata = _metadata_from_loaded(loaded) if loaded is not None else _read_bundle_metadata(bundle_path)
     validation_dict = {
         "valid": validation.valid,
         "errors": list(validation.errors),
@@ -323,7 +485,9 @@ def diagnose_bundle(path: str | Path, *, key: str | None = None) -> Diagnosis:
         )
 
     try:
-        replay_report = replay(bundle_path)
+        if loaded is None:
+            raise RuntimeError("validated bundle could not be loaded")
+        replay_report = replay_bundle(loaded, record_stage_errors=True)
     except Exception as exc:  # noqa: BLE001 — diagnosis must report replay failures as data
         message = str(exc)
         lower = message.lower()
@@ -369,15 +533,125 @@ def _rank_from_dir_name(name: str) -> int | None:
         return None
 
 
-def _complete_ranks(cohort_dir: Path) -> list[int] | None:
-    ranks = _read_json_dict(cohort_dir / "COMPLETE").get("ranks")
-    if (
-        isinstance(ranks, list)
-        and ranks
-        and all(isinstance(rank, int) and not isinstance(rank, bool) for rank in ranks)
-    ):
-        return [int(rank) for rank in ranks]
-    return None
+def _parse_rank_list(value: Any) -> list[int] | None:
+    if not isinstance(value, list) or not value:
+        return None
+    if not all(isinstance(rank, int) and not isinstance(rank, bool) for rank in value):
+        return None
+    ranks = [int(rank) for rank in value]
+    if len(set(ranks)) != len(ranks):
+        return None
+    return ranks
+
+
+def _read_json_value(path: Path) -> tuple[Any | None, bool]:
+    try:
+        return json.loads(path.read_text(encoding="utf-8")), True
+    except (FileNotFoundError, json.JSONDecodeError, OSError, UnicodeDecodeError):
+        return None, False
+
+
+def _cohort_anchor(actor_step_id: Any, rollout_id: Any) -> tuple[str, Any] | None:
+    if actor_step_id is None and rollout_id is None:
+        return None
+    try:
+        actor_key = json.dumps(actor_step_id, sort_keys=True)
+        rollout_key = (
+            rollout_id
+            if rollout_id is None or (isinstance(rollout_id, int) and not isinstance(rollout_id, bool))
+            else json.dumps(rollout_id, sort_keys=True)
+        )
+        return actor_key, rollout_key
+    except (TypeError, ValueError):
+        return None
+
+
+def _scan_parent_shards(
+    cohort_dir: Path,
+) -> tuple[dict[int, tuple[str, Any] | None], set[tuple[int, ...]], bool]:
+    anchors: dict[int, tuple[str, Any] | None] = {}
+    expected_sets: set[tuple[int, ...]] = set()
+    malformed = False
+    for path in sorted(cohort_dir.iterdir()):
+        if not path.is_file() or not path.name.startswith("COMPLETE."):
+            continue
+        suffix = path.name[len("COMPLETE.") :]
+        if not suffix.isdigit():
+            continue
+        rank = int(suffix)
+        data, ok = _read_json_value(path)
+        if not ok or not isinstance(data, dict):
+            malformed = True
+            continue
+        if "expected_ranks" in data:
+            ranks = _parse_rank_list(data.get("expected_ranks"))
+            if ranks is None:
+                malformed = True
+            else:
+                expected_sets.add(tuple(ranks))
+        anchors[rank] = _cohort_anchor(data.get("actor_step_id"), data.get("rollout_id"))
+    return anchors, expected_sets, malformed
+
+
+def _rank_bundle_info(rank_dir: Path, rank: int) -> tuple[list[int] | None, tuple[str, Any] | None, bool]:
+    malformed = False
+    expected: list[int] | None = None
+    complete_path = rank_dir / "COMPLETE"
+    complete_raw, ok = _read_json_value(complete_path)
+    if not ok or not isinstance(complete_raw, dict):
+        malformed = True
+    else:
+        if "expected_ranks" in complete_raw:
+            expected = _parse_rank_list(complete_raw.get("expected_ranks"))
+            if expected is None:
+                malformed = True
+
+    shard_raw, shard_ok = _read_json_value(rank_dir / f"COMPLETE.{rank}")
+    if shard_ok and not isinstance(shard_raw, dict):
+        malformed = True
+        shard_raw = None
+    if expected is None and isinstance(shard_raw, dict) and "expected_ranks" in shard_raw:
+        expected = _parse_rank_list(shard_raw.get("expected_ranks"))
+        if expected is None:
+            malformed = True
+
+    index_raw, index_ok = _read_json_value(rank_dir / "index.json")
+    anchor: tuple[str, Any] | None = None
+    if index_ok and isinstance(index_raw, dict) and isinstance(index_raw.get("identity"), dict):
+        identity = index_raw["identity"]
+        anchor = _cohort_anchor(identity.get("actor_step_id"), identity.get("rollout_id"))
+    if anchor is None and isinstance(shard_raw, dict):
+        anchor = _cohort_anchor(shard_raw.get("actor_step_id"), shard_raw.get("rollout_id"))
+    if anchor is None:
+        malformed = True
+    return expected, anchor, malformed
+
+
+def _parent_complete_info(
+    cohort_dir: Path,
+) -> tuple[bool, list[int] | None, bool, dict[int, tuple[str, Any] | None], bool]:
+    path = cohort_dir / "COMPLETE"
+    if not path.is_file():
+        return False, None, False, {}, False
+    data, ok = _read_json_value(path)
+    if not ok or not isinstance(data, dict):
+        return True, None, True, {}, False
+    ranks = _parse_rank_list(data.get("ranks")) if "ranks" in data else None
+    malformed = ranks is None
+    shards_declared = False
+    anchors: dict[int, tuple[str, Any] | None] = {}
+    shards_raw = data.get("shards")
+    if "shards" in data:
+        if not isinstance(shards_raw, dict):
+            malformed = True
+        elif shards_raw:
+            shards_declared = True
+            for key, shard in shards_raw.items():
+                if not isinstance(key, str) or not key.isdigit() or not isinstance(shard, dict):
+                    malformed = True
+                    continue
+                anchors[int(key)] = _cohort_anchor(shard.get("actor_step_id"), shard.get("rollout_id"))
+    return True, ranks, malformed, anchors, shards_declared
 
 
 def _cohort_info(cohort_dir: Path, root: Path) -> tuple[CohortInfo | None, list[Path]]:
@@ -390,12 +664,56 @@ def _cohort_info(cohort_dir: Path, root: Path) -> tuple[CohortInfo | None, list[
     if not rank_dirs:
         return None, []
     present = [rank for rank in (_rank_from_dir_name(path.name) for path in rank_dirs) if rank is not None]
-    expected = cohort_expected_ranks(cohort_dir) or _complete_ranks(cohort_dir)
-    if expected is None:
+    parent_exists, parent_ranks, parent_malformed, parent_shard_anchors, shards_declared = _parent_complete_info(
+        cohort_dir
+    )
+    parent_shards, parent_expected_sets, parent_shards_malformed = _scan_parent_shards(cohort_dir)
+    malformed = parent_malformed or parent_shards_malformed
+
+    anchors: dict[int, tuple[str, Any] | None] = {}
+    rank_expected_sets: set[tuple[int, ...]] = set()
+    for rank_dir, rank in zip(rank_dirs, present, strict=False):
+        expected_ranks, anchor, bad = _rank_bundle_info(rank_dir, rank)
+        malformed = malformed or bad
+        anchors[rank] = anchor
+        if expected_ranks is not None:
+            rank_expected_sets.add(tuple(expected_ranks))
+
+    candidates = parent_expected_sets | rank_expected_sets
+    if parent_ranks is not None:
+        candidates.add(tuple(parent_ranks))
+    if len(candidates) > 1:
+        malformed = True
+    expected: list[int]
+    if len(parent_expected_sets) == 1:
+        expected = list(next(iter(parent_expected_sets)))
+    elif len(rank_expected_sets) == 1:
+        expected = list(next(iter(rank_expected_sets)))
+    elif parent_ranks is not None:
+        expected = list(parent_ranks)
+    else:
         expected = list(present)
+
     missing = sorted(set(expected) - set(present))
-    complete_ranks = _complete_ranks(cohort_dir)
-    complete = complete_ranks is not None and not missing and sorted(complete_ranks) == sorted(expected)
+    extra = set(present) - set(expected)
+    rank_anchors = [anchors[rank] for rank in present]
+    anchors_consistent = bool(rank_anchors) and all(anchor is not None for anchor in rank_anchors)
+    anchors_consistent = anchors_consistent and len(set(rank_anchors)) == 1
+    for rank, anchor in parent_shard_anchors.items():
+        if anchor is None or rank not in anchors or anchors[rank] != anchor:
+            anchors_consistent = False
+    for rank, anchor in parent_shards.items():
+        if anchor is None or rank not in expected or anchors.get(rank) != anchor:
+            anchors_consistent = False
+
+    complete = not malformed and not missing and not extra and anchors_consistent
+    if len(expected) > 1:
+        complete = (
+            complete
+            and parent_exists
+            and parent_ranks == expected
+            and (not shards_declared or set(parent_shard_anchors) == set(expected))
+        )
     path = cohort_dir.name if cohort_dir == root else _relative_key(cohort_dir, root)
     info = CohortInfo(
         path=path,
@@ -481,14 +799,24 @@ def _stage_rank(stage: str | None) -> int | None:
     return _STAGE_INDEX.get(stage)
 
 
-def _metrics_signature(diagnosis: Diagnosis) -> list[tuple[str, str, int, int, float | None, list[str]]]:
+def _normalized_metric(value: float | None) -> float | str | None:
+    if value is None:
+        return None
+    if math.isnan(value):
+        return "nan"
+    if math.isinf(value):
+        return "inf" if value > 0 else "-inf"
+    return value
+
+
+def _metrics_signature(diagnosis: Diagnosis) -> list[tuple[str, str, int, int, float | str | None, list[str]]]:
     return [
         (
             stage.stage,
             stage.status,
             stage.mismatch_count,
             stage.non_finite_count,
-            stage.max_abs_error,
+            _normalized_metric(stage.max_abs_error),
             stage.failure_categories,
         )
         for stage in diagnosis.stages

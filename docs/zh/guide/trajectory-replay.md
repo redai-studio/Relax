@@ -117,7 +117,7 @@ python -m relax.tools.trajectory_replay report <bundle-or-dir> --format html --o
 python -m relax.tools.trajectory_replay report <candidate> --baseline <baseline> --format json --fail-on-regression
 ```
 
-每份诊断包含 verdict（`pass` / `fail` / `invalid` / `partial` / `unsupported`）、失败类别、首个分歧 stage、各 stage 的 mismatch / non-finite / 最大误差汇总，以及受影响的 sample、semantic group、micro-batch 与字段计数。目录报告会输出 cohort 完整性表（expected / present / missing ranks）；不完整 cohort 以及缺少父目录 `COMPLETE` 的多 rank bundle 会被判定为 `partial`，而不是抛错退出。`--baseline` 按相对路径匹配 bundle，并分类为 `added`、`removed`、`regression`、`fixed`、`changed` 或 `unchanged`；pass 变为非 pass、分歧 stage 前移或候选缺失 bundle 都视为回归，会使 `--fail-on-regression` 返回非零退出码。JSON 输出排序稳定，便于 CI 消费；报告只包含 bundle id、hash 与数值摘要，HTML 会转义所有元数据且不加载外部资源。未指定 `--fail-on-regression` 时，`report` 即使 verdict 为 `fail` 或 `invalid` 也在渲染完成后返回 0。
+每份诊断包含 verdict（`pass` / `fail` / `invalid` / `partial` / `unsupported`）、失败类别、首个分歧 stage、各 stage 的 mismatch / non-finite / 最大误差汇总，以及受影响的 sample、semantic group、micro-batch 与字段计数。目录报告会输出 cohort 完整性表（expected / present / missing ranks）；不完整 cohort 以及缺少父目录 `COMPLETE` 的多 rank bundle 会被判定为 `partial`，而不是抛错退出。`--baseline` 按相对路径匹配 bundle，并分类为 `added`、`removed`、`regression`、`fixed`、`changed` 或 `unchanged`；pass 变为非 pass、分歧 stage 前移或候选缺失 bundle 都视为回归，会使 `--fail-on-regression` 返回非零退出码。JSON 输出排序稳定，便于 CI 消费；非有限数值会序列化为字符串 `"NaN"`、`"Infinity"` 和 `"-Infinity"`，避免严格 JSON 解析器遇到裸字面量。只要 baseline 或 candidate 中存在不可用 bundle（`invalid` / `partial` / `unsupported`）或不完整 cohort，即使聚合 verdict 因其他失败 bundle 显示为 `fail`，`--fail-on-regression` 也会阻断。报告只包含 bundle id、hash 与数值摘要；HTML 会转义所有元数据，支持按失败 stage / failure category / sample 筛选且不加载外部资源。未指定 `--fail-on-regression` 时，`report` 即使 verdict 为 `fail` 或 `invalid` 也在渲染完成后返回 0。
 
 ## 启用生产捕获
 
