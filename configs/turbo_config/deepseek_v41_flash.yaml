@@ -61,7 +61,7 @@ distributed:
     param_dtype: bf16
     reduce_dtype: fp32
     cast_forward_inputs: false
-    num_to_forward_prefetch: 1
+    num_to_forward_prefetch: 2
     prefetch_modules:
     - model.embed
     - model.vision.patch_embed
@@ -75,10 +75,15 @@ distributed:
   ep_plan:
     apply_modules:
     - model.layers.{*}.ffn.experts
-    dispatcher: custom_native_eager_forward
+    dispatcher: chunkmoe
     fixed_router: false
     apply_efsdp_modules:
     - model.layers.{*}.ffn.experts
+    moe_num_chunks: 2
+    reuse_dispatch_splits: true
+    dispatch_split_cache_cap: 8
+    use_fused_ops: true
+    chunk_moe_recompute: false
   vocab_data_parallel_size: 2
   vocab_fully_shard_parallel_size: 1
 memory:
@@ -95,4 +100,4 @@ memory:
   swap_plan:
     capacity_mb: 1024
     keep_rate: 0.5
-    enable_prefetch: false
+    enable_prefetch: true

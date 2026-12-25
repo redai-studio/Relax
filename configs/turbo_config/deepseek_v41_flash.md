@@ -6,16 +6,21 @@ The [training script](../../scripts/training/sft/run-deepseek-v4.1-flash-sft-fsd
 
 Use the [910C Turbo image built from Relax `d395405e`](https://github.com/redai-studio/Relax/blob/d395405ee94612360ecfa6dc8959856fe8abd4bc/docker/Dockerfile.npu_turbo) with CANN 9.2.0, PyTorch 2.13.0 and torch-npu 2.13.0. Start an idle Ray cluster with 16 NPU resources per host. Provide the same private admin key file on all hosts as described in the Dockerfile. Set `FSDPTURBO_ADMIN_KEY_FILE` if its location differs from the image default.
 
-Run the following commands on the Ray head from the Relax checkout. Mount Relax, the external FSDPTurbo checkout, the data and the weights at the same absolute paths on every host. Set `SHARED_DIR` to a shared directory outside Relax and clone once.
+Run these commands from the Relax checkout on the Ray head. Mount Relax, the external FSDPTurbo checkout, the data and the weights at the same absolute paths on every host. Set `SHARED_DIR` to the absolute path of a shared directory outside Relax. Clone [FSDPTurbo `feb40c84`](https://gitcode.com/Ascend/FSDPTurbo/commit/feb40c8448e351e56e257ec02396b27cba01ec21) and apply the [V4.1 patch](../../docker/npu_patch/fsdp_turbo/deepseek_v41.patch) once.
 
 ```bash
 set -eo pipefail
-export FSDP_TURBO_ROOT="$(realpath "${SHARED_DIR:?Set SHARED_DIR}")/FSDPTurbo-961d259a"
+export FSDP_TURBO_ROOT="$(realpath "${SHARED_DIR:?Set SHARED_DIR}")/FSDPTurbo-feb40c84"
 git clone --single-branch --branch main https://gitcode.com/Ascend/FSDPTurbo.git "$FSDP_TURBO_ROOT"
-git -C "$FSDP_TURBO_ROOT" checkout --detach 961d259a25f3feec92aafada22e09d43a98ec603
+git -C "$FSDP_TURBO_ROOT" checkout --detach feb40c8448e351e56e257ec02396b27cba01ec21
+patch_file="$PWD/docker/npu_patch/fsdp_turbo/deepseek_v41.patch"
+git -C "$FSDP_TURBO_ROOT" apply --check "$patch_file"
+git -C "$FSDP_TURBO_ROOT" apply "$patch_file"
 ```
 
-The script puts this checkout first on the Ray driver's and workers' `PYTHONPATH`. Keep the image's installed packages unchanged. The [V4.1 patch](../../docker/npu_patch/fsdp_turbo/deepseek_v41.patch) applies only to this revision. It bounds the Indexer score temporary, reuses frozen selections during recomputation, gathers sparse KV rows with `index_select`, avoids repeated CP sorting, rotates interleaved RoPE channels and returns expert outputs in BF16 before FP32 accumulation.
+For an unpatched baseline, stop after checkout and use the launch command below with `NUM_STEPS=3`. Large samples can exhaust memory in the eager Indexer. Wait for all actors to exit before applying the patch or switching checkouts.
+
+The script puts this checkout first on the Ray driver's and workers' `PYTHONPATH`. The patch bounds the eager Indexer score buffer, reuses frozen selections during recomputation, avoids duplicate CP sorts and splits interleaved RoPE channels in pairs. It also reads sparse KV rows with `index_select` for eager MLA and waits for asynchronous KV gathers before calling fused MLA.
 
 ## Run SFT
 
@@ -32,17 +37,45 @@ export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 unset SAVE_DIR LOAD_PATH TURBO_CONFIG RAY_NO_WAIT USE_CLEARML MICRO_BATCH_SIZE RUNTIME_ENV_JSON
 script=scripts/training/sft/run-deepseek-v4.1-flash-sft-fsdp-turbo-256xnpu.sh
 NUM_STEPS=8 DRY_RUN=1 bash "$script"
-```
-
-For a baseline, run `NUM_STEPS=3 bash "$script"` on the clean checkout. Wait for the job to finish and the actors to exit before changing the shared source. For the optimized run, apply the patch once and start from the same checkpoint.
-
-```bash
-patch_file="$PWD/docker/npu_patch/fsdp_turbo/deepseek_v41.patch"
-git -C "$FSDP_TURBO_ROOT" apply --check "$patch_file"
-git -C "$FSDP_TURBO_ROOT" apply "$patch_file"
 NUM_STEPS=8 bash "$script"
 ```
 
-The [training configuration](deepseek_v41_flash.yaml) uses TP 1, KV CP 4, FSDP 64, EP 32 and expert FSDP 8. The 64 data groups each process eight examples per update at GBS 512. The recipe uses 32,768-token sequences, fused `torch.optim.AdamW`, zero weight decay and full-layer recomputation. It freezes the vision tower, aligner, image markers, router, Indexer and host Engram embedding table. MTP and checkpoint writes are off. KV CP supports training only in this recipe.
+The [training configuration](deepseek_v41_flash.yaml) uses TP 1, KV CP 4, FSDP 64, EP 32 and expert FSDP 8. Each of the 64 data groups processes eight examples per update at GBS 512. The recipe uses up to 32,768 tokens per sequence, two ChunkMoE chunks, fused `torch.optim.AdamW`, zero weight decay and full-layer recomputation. It freezes the vision tower, aligner, image markers, router, Indexer and host Engram embedding table. MTP and checkpoint writes are off. This KV CP recipe supports training only.
 
 For throughput, exclude the first update and divide total `perf/actor_train_tokens` by total `perf/actor_train_time` and 128 physical cards. For accuracy, include the first update and compare loss and pre-clipping gradient norm on the same completed batches.
+
+## Optional CANN 9.3 preview
+
+Use the same patched checkout and run settings. Install matching toolkit, A3 ops and NNAL packages (`9.3.0~weekly.20261216.01`) in a separate directory at the same local path on every host. Set `CANN_ROOT` to that directory in a clean shell with the cluster settings above. Keep CANN 9.2 directories out of the search paths. The preview enables AscendC compression, sparse MLA and mHC premix. Keep the two Indexers, `inplace_rope` and `partial_rope` on the eager backend with KV CP.
+
+```bash
+source "${CANN_ROOT:?Set CANN_ROOT to the preview installation}/cann/set_env.sh"
+source "$CANN_ROOT/nnal/atb/set_env.sh" --cxx_abi=1
+export TURBO_CONFIG="$(mktemp "${SHARED_DIR:?Set SHARED_DIR}/v41-XXXXXXXX.yaml")"
+export TORCH_EXTENSIONS_DIR="$(mktemp -d)"
+export SGL_KERNEL_NPU_SKIP_STANDARD_OPP=1
+RUNTIME_ENV_JSON=$(python3 - <<'PY'
+import json
+import os
+from importlib.util import find_spec
+from pathlib import Path
+
+import yaml
+
+config = yaml.safe_load(Path("configs/turbo_config/deepseek_v41_flash.yaml").read_text())
+config["ops"].update(compressor="ascendc", sparse_flash_mla="ascendc", mhc_pre_sinkhorn_premix="ascendc")
+Path(os.environ["TURBO_CONFIG"]).write_text(yaml.safe_dump(config, sort_keys=False))
+
+keys = ("PATH", "PYTHONPATH", "LD_LIBRARY_PATH", "ASCEND_HOME_PATH", "ASCEND_TOOLKIT_HOME",
+        "ASCEND_OPP_PATH", "ASCEND_AICPU_PATH", "ATB_HOME_PATH", "TORCH_EXTENSIONS_DIR",
+        "SGL_KERNEL_NPU_SKIP_STANDARD_OPP")
+env = {key: os.environ[key] for key in keys}
+env["LD_LIBRARY_PATH"] += os.pathsep + str(Path(find_spec("torch").origin).parent / "lib")
+print(json.dumps({"env_vars": env}))
+PY
+)
+export RUNTIME_ENV_JSON
+NUM_STEPS=8 bash "$script"
+```
+
+The Ray job uses the preview libraries and a fresh extension cache. The SGLang flag prevents its bundled standard operators from overriding CANN's implementations. Two upstream sparse MLA cases with partially filled index lists fail on this preview even on the unpatched checkout. Validate against the 9.2 run on your data before using it for longer training.

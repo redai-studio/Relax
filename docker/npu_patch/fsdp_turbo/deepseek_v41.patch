@@ -1,5 +1,5 @@
 diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py b/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py
-index 1a35922..7891dd1 100644
+index 1a35922..9c75cc5 100644
 --- a/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py
 +++ b/fsdp_turbo/models/deepseek/deepseek_v41/context_parallel.py
 @@ -19,10 +19,13 @@ global sequence coordinates. Window-only BSND attention crops raw KV after gathe
@@ -11,7 +11,7 @@ index 1a35922..7891dd1 100644
 
  import torch
  import torch.distributed as dist
-+from torch.distributed._functional_collectives import AsyncCollectiveTensor
++from torch.distributed._functional_collectives import AsyncCollectiveTensor, wait_tensor
 +from torch.utils._python_dispatch import is_in_torch_dispatch_mode
  from torch.utils.checkpoint import checkpoint
 
@@ -65,24 +65,28 @@ index 1a35922..7891dd1 100644
 -    selection_key = (
 -        index_k[:, : (start + length) // ratio] if indexer.native_indexer or indexer.quantized_indexer else index_k
 -    )
-+    native_or_quantized = indexer.native_indexer or indexer.quantized_indexer
-+    selection_key = index_k[:, : (start + length) // ratio] if native_or_quantized else index_k
++    trim_key = indexer.native_indexer or indexer.quantized_indexer
++    selection_key = index_k[:, : (start + length) // ratio] if trim_key else index_k
      indices, block_ids, block_lengths = indexer.select(
          q,
          selection_key,
-@@ -225,7 +252,10 @@ def _indexer_forward(
+@@ -225,16 +252,24 @@ def _indexer_forward(
      )
      if indexer.is_candidate_source:
          candidates = (block_ids, block_lengths)
 -    return canonical_index_order(indices).int(), index_k, candidates, (q, index_k, weights)
-+    # Both eager selectors already return ascending positions with padding at the end.
-+    if native_or_quantized:
++    # Eager selectors, including QLI and QSLI, already return ascending positions with padding last.
++    if indexer.native_indexer:
 +        indices = canonical_index_order(indices)
 +    return indices.int(), index_k, candidates, (q, index_k, weights)
 
 
  def _bsnd_kv_slice(kv, start, end):
-@@ -234,7 +264,9 @@ def _bsnd_kv_slice(kv, start, end):
++    # A batch-one gather can stay asynchronous through views. Preserve its autograd edge at the kernel boundary.
++    if isinstance(kv, AsyncCollectiveTensor):
++        kv = wait_tensor(kv)
+     rows = kv.narrow(1, start, end - start).contiguous()
+     # At B=1 contiguous() can keep the full sequence batch stride; CANN reads the literal stride.
      return rows.view(rows.shape)
 
 
@@ -93,7 +97,7 @@ index 1a35922..7891dd1 100644
      """Right-align Q and raw KV at global prefix_end; kv starts at global kv_start."""
      ratio = attention.compress_ratio or 1
      compressed_length = prefix_end // ratio if compress_kv is not None else 0
-@@ -247,7 +279,9 @@ def _bsnd_cp_flash_attention(attention, query, kv, window_indices, compress_kv,
+@@ -247,7 +282,9 @@ def _bsnd_cp_flash_attention(attention, query, kv, window_indices, compress_kv,
      relative_indices = None
      if compressed_length:
          # CP top-k addresses [original KV | compressed KV]; the kernel indexes compressed KV alone.
@@ -104,7 +108,7 @@ index 1a35922..7891dd1 100644
      return indexed_sparse_attention(
          query.contiguous(),
          _bsnd_kv_slice(kv, window_start - kv_start, prefix_end - kv_start),
-@@ -262,7 +296,16 @@ def _bsnd_cp_flash_attention(attention, query, kv, window_indices, compress_kv,
+@@ -262,7 +299,16 @@ def _bsnd_cp_flash_attention(attention, query, kv, window_indices, compress_kv,
 
 
  def _tiled_indexed_attention(
@@ -122,7 +126,7 @@ index 1a35922..7891dd1 100644
  ):
      """Recompute Q, attention and output projection per tile from the compact query latent."""
      batch, length = query_latent.shape[:2]
-@@ -285,6 +328,7 @@ def _tiled_indexed_attention(
+@@ -285,6 +331,7 @@ def _tiled_indexed_attention(
              compressed_indices,
              prefix_end,
              kv_start=kv_start,
@@ -130,7 +134,7 @@ index 1a35922..7891dd1 100644
          )
          tile = tile.clone()
          tile = apply_rotary_emb(tile, local_freqs, True)
-@@ -324,15 +368,19 @@ def compute_context_parallel_attention(
+@@ -324,15 +371,19 @@ def compute_context_parallel_attention(
      state: ContextParallelAttentionState | None = None,
      attention_mask: torch.Tensor | None = None,
  ) -> tuple[torch.Tensor, ContextParallelAttentionState]:
@@ -154,7 +158,7 @@ index 1a35922..7891dd1 100644
      rotary_freqs = attention.freqs_cis[start : start + length]
      query_latent = attention.q_norm(attention.wq_a(hidden_states))
      kv = attention.kv_norm(attention.wkv(hidden_states))
-@@ -347,19 +395,24 @@ def compute_context_parallel_attention(
+@@ -347,19 +398,24 @@ def compute_context_parallel_attention(
      if attention.compress_ratio:
          latent = attention.compressor(hidden_states, 0) if attention.is_kv_source else None
          if attention.is_index_source:
@@ -192,94 +196,13 @@ index 1a35922..7891dd1 100644
          if latent is not None:
              # Index K was computed from the unrotated latent above. Clone before
              # RoPE so autograd's saved indexer input is never modified in place.
-@@ -397,5 +450,6 @@ def compute_context_parallel_attention(
+@@ -397,5 +453,6 @@ def compute_context_parallel_attention(
          shard_start=start,
          compress_kv=compress_kv if attention.compress_ratio else None,
          topk_idxs=topk_idxs if attention.compress_ratio else None,
 +        topk_is_ordered=True,
      )
      return output, ContextParallelAttentionState(compress_kv, index_k, topk_idxs, candidates, indexer_inputs)
-diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/experts.py b/fsdp_turbo/models/deepseek/deepseek_v41/experts.py
-index 5caf074..bb5284c 100644
---- a/fsdp_turbo/models/deepseek/deepseek_v41/experts.py
-+++ b/fsdp_turbo/models/deepseek/deepseek_v41/experts.py
-@@ -107,15 +107,20 @@ def _unpermute_preweighted(hidden_states, inverse_map, routing_shape):
-
-
- def alltoall_combine(
--    ep_group,
--    hidden_states,
--    top_k_weights,
--    unpermute_indices,
--    split_sizes,
--    fused,
-+    ep_group: torch.distributed.ProcessGroup,
-+    hidden_states: torch.Tensor,
-+    top_k_weights: torch.Tensor,
-+    unpermute_indices: tuple[torch.Tensor, torch.Tensor],
-+    split_sizes: tuple[list[int], list[int]],
-+    fused: bool,
-     *,
--    weights_applied=False,
--):
-+    weights_applied: bool = False,
-+) -> torch.Tensor:
-+    """Return expert rows to their source ranks and sum each token's contributions in FP32.
-+
-+    All ranks participate, including ranks with empty splits. BF16 rows can travel
-+    in their original dtype because the first unpermute only reorders them.
-+    """
-     from torch.distributed._functional_collectives import all_to_all_single_autograd
-     from fsdp_turbo.ops.moe import unpermute
-
-@@ -123,8 +128,11 @@ def alltoall_combine(
-         raise ValueError("Preweighted combine currently supports only the eager permutation path.")
-     unpermute_indices1, unpermute_indices2 = unpermute_indices
-     input_split, output_splits = split_sizes
-+    if hidden_states.dtype != torch.bfloat16:
-+        hidden_states = hidden_states.float()
-     hidden_states = unpermute(hidden_states, unpermute_indices2, use_eager=not fused)
-     hidden_states = all_to_all_single_autograd(hidden_states, input_split, output_splits, ep_group)
-+    hidden_states = hidden_states.float()
-     if weights_applied:
-         hidden_states = _unpermute_preweighted(hidden_states, unpermute_indices1, top_k_weights.shape)
-     else:
-@@ -296,16 +304,17 @@ class DeepSeekV41Experts(nn.Module):
-         topk_indices: torch.Tensor,
-         topk_weights: torch.Tensor,
-         *,
--        ep_group,
-+        ep_group: torch.distributed.ProcessGroup,
-         fixed_router: bool = False,
-     ) -> torch.Tensor:
-         """Run EP with the released DeepSeek expert arithmetic order.
-
-         This is selected through FSDPTurbo's existing ``custom_*`` dispatcher
--        extension point. NPU token routing uses paired fused permutations,
--        while probability application and FP32 combination retain the native
--        arithmetic order. The two expert projections use the accelerator's
--        grouped GEMM. CPU/CUDA and empty routing buffers retain eager routing.
-+        extension point. All ranks in the expert parallel group must participate,
-+        including ranks with empty routing buffers. The result is FP32 with
-+        the original input shape.
-+        NPU routing uses paired fused permutations for nonempty buffers.
-+        CPU/CUDA and empty routing buffers retain eager routing.
-         """
-         from torch.distributed._functional_collectives import (
-             all_to_all_single_autograd,
-@@ -373,11 +382,10 @@ class DeepSeekV41Experts(nn.Module):
-
-         # Probabilities are already applied. Fused routing needs its paired
-         # inverse map and unit weights; eager routing can skip that multiply.
--        # Keep return AllToAll and summation FP32 in both paths.
-         combine_weights = torch.ones_like(topk_weights, dtype=torch.float32) if fused_permute else topk_weights
-         output = alltoall_combine(
-             ep_group,
--            expert_output.float(),
-+            expert_output,
-             combine_weights,
-             unpermute_indices,
-             split_sizes,
 diff --git a/fsdp_turbo/models/deepseek/deepseek_v41/model.py b/fsdp_turbo/models/deepseek/deepseek_v41/model.py
 index bf038e2..f307473 100644
 --- a/fsdp_turbo/models/deepseek/deepseek_v41/model.py
@@ -477,10 +400,10 @@ index f7e7996..4b06849 100644
          left, right = value.chunk(2, -1)
      real = left * cos - right * sin
 diff --git a/fsdp_turbo/ops/sparse_flash_mla/sparse_flash_mla_eager.py b/fsdp_turbo/ops/sparse_flash_mla/sparse_flash_mla_eager.py
-index 738db77..69e5908 100644
+index 738db77..7e9a3ea 100644
 --- a/fsdp_turbo/ops/sparse_flash_mla/sparse_flash_mla_eager.py
 +++ b/fsdp_turbo/ops/sparse_flash_mla/sparse_flash_mla_eager.py
-@@ -14,13 +14,20 @@
+@@ -14,13 +14,22 @@
 
  """Portable sparse Flash MLA forward and explicit derivatives."""
 
@@ -498,29 +421,30 @@ index 738db77..69e5908 100644
 +if TYPE_CHECKING:
 +    from collections.abc import Callable
 +
++    _GatherKV = Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
++
 
  def _tnd_segments(query, key_value, compressed, ratio, cu_seqlens, cu_seqlens_ori_kv, cu_seqlens_cmp_kv):
      """Validate host offsets once, including prefixes crossing CP shard boundaries."""
-@@ -54,6 +61,26 @@ def _tnd_segments(query, key_value, compressed, ratio, cu_seqlens, cu_seqlens_or
+@@ -54,6 +63,25 @@ def _tnd_segments(query, key_value, compressed, ratio, cu_seqlens, cu_seqlens_or
      return bounds, kv_bounds, counts
 
 
-+def _gather_kv_rows(key_value: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
++def _gather_kv_rows(key_value: torch.Tensor, columns: torch.Tensor, _padding: torch.Tensor) -> torch.Tensor:
 +    batch = torch.arange(key_value.size(0), device=key_value.device).view(-1, 1, 1)
-+    return key_value[batch, indices.clamp_min(0).long()]
++    return key_value[batch, columns]
 +
 +
-+def _index_select_kv_rows(key_value: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
++def _index_select_kv_rows(key_value: torch.Tensor, columns: torch.Tensor, is_padding: torch.Tensor) -> torch.Tensor:
 +    """Gather [B, S, K] batch-local indices without reading a real row for padding."""
 +    batch, length = key_value.shape[:2]
-+    width = indices.size(-1)
++    width = columns.size(-1)
 +    # Resolve local IDs before flattening so a bad column cannot address the next sample.
 +    row_ids = torch.arange(batch * length, device=key_value.device).view(batch, length)
-+    columns = indices.clamp_min(0).long()
 +    rows = row_ids.gather(1, columns.flatten(1)).view_as(columns)
 +    # Spread padding across zero rows to avoid one hot row in backward.
 +    padding = batch * length + torch.arange(width, device=key_value.device)
-+    rows = torch.where(indices < 0, padding, rows)
++    rows = torch.where(is_padding, padding, rows)
 +    padded_kv = torch.nn.functional.pad(key_value.flatten(0, 1), (0, 0, 0, width))
 +    return padded_kv.index_select(0, rows.flatten()).unflatten(0, rows.shape)
 +
@@ -528,15 +452,15 @@ index 738db77..69e5908 100644
  def _indexed_sparse_attention(
      query: torch.Tensor,
      key_value: torch.Tensor,
-@@ -69,6 +96,7 @@ def _indexed_sparse_attention(
+@@ -69,6 +97,7 @@ def _indexed_sparse_attention(
      cu_seqlens: torch.Tensor | None = None,
      cu_seqlens_ori_kv: torch.Tensor | None = None,
      cu_seqlens_cmp_kv: torch.Tensor | None = None,
-+    gather_kv: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] = _gather_kv_rows,
++    gather_kv: _GatherKV = _gather_kv_rows,
  ) -> torch.Tensor:
      """Gather KV rows directly, accumulating repeated selections into the same row."""
      if layout.upper() not in ("BSND", "TND"):
-@@ -101,15 +129,18 @@ def _indexed_sparse_attention(
+@@ -101,15 +130,18 @@ def _indexed_sparse_attention(
                      if compressed_topk_indices is None
                      else compressed_topk_indices[start:end].unsqueeze(0),
                      compress_ratio=compress_ratio,
@@ -556,7 +480,7 @@ index 738db77..69e5908 100644
              # Queries are the suffix of the document-local KV prefix under CP.
              query_offset = key_value.size(1) - query.size(1)
              causal_threshold = (torch.arange(query.size(1), device=query.device) + query_offset + 1) // compress_ratio
-@@ -122,20 +153,16 @@ def _indexed_sparse_attention(
+@@ -122,20 +154,17 @@ def _indexed_sparse_attention(
              compressed_topk_indices + key_value.size(1),
              compressed_topk_indices,
          )
@@ -569,27 +493,29 @@ index 738db77..69e5908 100644
 -    safe_indices = topk_indices.clamp_min(0).long()
 -    batch_indices = torch.arange(batch_size, device=key_value.device).view(batch_size, 1, 1)
 -    selected_key_value = key_value[batch_indices, safe_indices]
-+    selected_key_value = gather_kv(key_value, topk_indices)
++    is_padding = topk_indices < 0
++    columns = topk_indices.clamp_min(0).long()
++    selected_key_value = gather_kv(key_value, columns, is_padding)
      attention_scores = torch.einsum("bshd,bskd->bshk", query, selected_key_value).float() * softmax_scale
-     attention_scores = attention_scores.masked_fill(topk_indices.unsqueeze(2) < 0, -torch.inf)
+-    attention_scores = attention_scores.masked_fill(topk_indices.unsqueeze(2) < 0, -torch.inf)
++    attention_scores = attention_scores.masked_fill(is_padding.unsqueeze(2), -torch.inf)
      if attention_mask is not None and key_value.size(1) == attention_mask.size(1):
 -        selected_key_mask = torch.gather(attention_mask.bool(), 1, safe_indices.flatten(1)).view(
 -            batch_size, sequence_length, topk_size
 -        )
-+        safe_indices = topk_indices.clamp_min(0).long()
-+        selected_key_mask = attention_mask.bool().gather(1, safe_indices.flatten(1)).view_as(safe_indices)
++        selected_key_mask = attention_mask.bool().gather(1, columns.flatten(1)).view_as(columns)
          attention_scores = attention_scores.masked_fill(~selected_key_mask.unsqueeze(2), -torch.inf)
 
      # Materialize expanded views to avoid invalid NPU addresses on long sequences.
-@@ -193,6 +220,7 @@ def sparse_flash_mla_eager(
+@@ -193,6 +222,7 @@ def sparse_flash_mla_eager(
      cu_seqlens_ori_kv: torch.Tensor | None = None,
      cu_seqlens_cmp_kv: torch.Tensor | None = None,
      tnd: PackedAttentionMetadata | None = None,
-+    gather_kv: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] = _gather_kv_rows,
++    gather_kv: _GatherKV = _gather_kv_rows,
  ) -> torch.Tensor | tuple[torch.Tensor, ...]:
      """Dispatch portable attention or explicit derivatives using one backend."""
      if operation == "attention":
-@@ -211,6 +239,7 @@ def sparse_flash_mla_eager(
+@@ -211,6 +241,7 @@ def sparse_flash_mla_eager(
              cu_seqlens=cu_seqlens,
              cu_seqlens_ori_kv=cu_seqlens_ori_kv,
              cu_seqlens_cmp_kv=cu_seqlens_cmp_kv,
@@ -597,7 +523,7 @@ index 738db77..69e5908 100644
          )
      if operation == "backward":
          return sparse_flash_mla_backward_eager(
-@@ -260,6 +289,12 @@ def sparse_flash_mla_eager(
+@@ -260,6 +291,12 @@ def sparse_flash_mla_eager(
      return output, torch.cat((logits, sinks), dim=-1).logsumexp(-1)
 
 
