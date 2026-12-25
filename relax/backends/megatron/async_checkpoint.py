@@ -6,6 +6,7 @@ import io
 import os
 from argparse import Namespace
 from collections import defaultdict
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
@@ -14,7 +15,7 @@ from itertools import groupby
 from pathlib import Path
 from queue import Queue
 from threading import Event
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Sequence
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
