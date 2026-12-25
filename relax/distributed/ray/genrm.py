@@ -277,8 +277,12 @@ class _GenRMEnginePool(MultiEngineManager):
             if engine is None:
                 continue
             try:
-                timeout = remaining(deadline)
-                ray.get(engine.shutdown_elastic.remote(timeout=timeout), timeout=timeout)
+                # Before every session is recorded, no launch gate can open.
+                # A gated child dies with its actor, so don't queue shutdown
+                # behind a blocked cache warmup or session handshake.
+                if not self._elastic_replica or self._placement_hosts is not None:
+                    timeout = remaining(deadline)
+                    ray.get(engine.shutdown_elastic.remote(timeout=timeout), timeout=timeout)
             except ray.exceptions.RayActorError:
                 if not self._confirmed_gone(rank, deadline):
                     raise

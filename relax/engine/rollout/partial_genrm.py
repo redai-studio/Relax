@@ -218,7 +218,9 @@ class PartialGenRM:
             try:
                 async with genrm_request_lease(self._get_manager(key), with_rank=True) as lease:
                     return await self._send(lease.url, lease.request_id, payload, lease)
-            except GenRMInterrupted as error:
+            except (GenRMInterrupted, httpx.NetworkError, httpx.RemoteProtocolError, httpx.TimeoutException) as error:
+                # An eviction can break the connection before the manager's next
+                # poll. The lease has already fenced any uncertain delivery.
                 raise PartialGenRMAborted from error
         urls = await self._get_engine_urls(key)
         engine_index = self.next_engine.get(key, 0) % len(urls)

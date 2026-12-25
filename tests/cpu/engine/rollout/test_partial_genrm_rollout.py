@@ -21,7 +21,7 @@ from relax.utils.types import Sample
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("disconnect", [None, "force", "eviction"])
+@pytest.mark.parametrize("disconnect", [None, "force", "eviction", "read-first", "protocol-first"])
 async def test_partial_genrm_rollout_resumes_reward_without_regenerating_policy(monkeypatch, disconnect):
     reward_calls = []
     module = ModuleType("partial_genrm_test_reward")
@@ -88,21 +88,27 @@ async def test_partial_genrm_rollout_resumes_reward_without_regenerating_policy(
 
         def finish(rid, uncertain):
             if uncertain:
-                if disconnect == "eviction":
+                if disconnect == "force":
+                    pool.execute(pool.reserve("in", 1, 10, force=True)[1], load)
+                else:
+                    early = disconnect != "eviction"
+                    if early:
+                        assert not pool.finish(rid, uncertain=True)
                     backend.eviction_requested.return_value = True
                     pool.fence_evicted_replicas()
-                else:
-                    pool.execute(pool.reserve("in", 1, 10, force=True)[1], load)
+                    if early:
+                        return False
             return pool.finish(rid, uncertain=uncertain)
 
         manager.admit_genrm_request.remote = AsyncMock(side_effect=pool.admit)
         manager.finish_genrm_request.remote = AsyncMock(side_effect=finish)
     dispatch = AsyncMock(side_effect=policy)
     monkeypatch.setattr(sglang_rollout, "_dispatch_generate", dispatch)
+    error = httpx.RemoteProtocolError if disconnect == "protocol-first" else httpx.ReadError
     post = AsyncMock(
         side_effect=[
             {"text": "pre", "output_ids": [1], "meta_info": {"finish_reason": {"type": "abort"}}},
-            *([httpx.ReadError("forced removal")] if disconnect else []),
+            *([error("connection lost")] if disconnect else []),
             {"text": "fix", "output_ids": [2], "meta_info": {"finish_reason": {"type": "stop"}, "queue_time": 0.7}},
         ]
     )

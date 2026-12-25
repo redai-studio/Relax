@@ -345,6 +345,33 @@ def test_scale_out_bounds_placement_and_startup_separately(monkeypatch, pool, pl
         assert manager.args.genrm_num_gpus_per_engine == 4
 
 
+@pytest.mark.parametrize("stage", ["init", "session", "loading"])
+def test_retire_during_blocked_startup(monkeypatch, stage):
+    from relax.distributed.ray import genrm
+
+    backend = object.__new__(genrm._GenRMEnginePool)
+    actor = Mock()
+    backend.all_engines, backend._placement_hosts, backend._elastic_replica = [actor], None, True
+    backend._init_engines = Mock(side_effect=TimeoutError if stage == "init" else None)
+    backend._wait_for_startup = Mock(side_effect=[TimeoutError] if stage == "session" else [[{}], TimeoutError])
+    kill, get = Mock(), Mock()
+    monkeypatch.setattr(genrm.ray, "kill", kill)
+    monkeypatch.setattr(genrm.ray, "get", get)
+    with pytest.raises(TimeoutError):
+        backend.start_elastic(time.monotonic() + 60)
+    if stage == "loading":
+        get.side_effect = [TimeoutError, None]
+        with pytest.raises(TimeoutError):
+            backend.retire_elastic(time.monotonic() + 60, drain=False, fence=False)
+        kill.assert_not_called()
+        assert backend.all_engines == [actor]
+    backend.retire_elastic(time.monotonic() + 60, drain=False, fence=False)
+    assert actor.start_elastic_server.remote.called == (stage == "loading")
+    assert actor.shutdown_elastic.remote.call_count == (2 if stage == "loading" else 0)
+    kill.assert_called_once_with(actor)
+    assert backend.all_engines == [None]
+
+
 @pytest.mark.parametrize("devices,width", [(8, 4), (16, 1)])
 def test_parallel_genrm_replicas_probe_disjoint_ports_on_one_node(devices, width):
     from relax.distributed.ray.genrm import _allocate_genrm_engine_addr_and_ports as allocate
