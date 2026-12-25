@@ -6,7 +6,7 @@ import math
 import time
 import urllib.parse
 from io import BytesIO
-from typing import Any, Dict, Tuple
+from typing import Any
 
 import numpy as np
 import requests
@@ -66,7 +66,7 @@ def get_resize_height_width(
     scale_factor: int | None,
     max_pixels: int,
     min_pixels: int,
-) -> Tuple[int, int]:
+) -> tuple[int, int]:
     """Compute a resized height and width that respects pixel and aspect
     constraints.
 
@@ -305,7 +305,7 @@ def load_image(image: ImageInput, **kwargs: Any) -> Image.Image:
 
 
 def fetch_image(
-    info: Dict[str, str | Image.Image], image_patch_size: int = 14, config: MultimodalConfig = None
+    info: dict[str, str | Image.Image], image_patch_size: int = 14, config: MultimodalConfig = None
 ) -> Image.Image:
     """Extract, load and resize an image according to `info` metadata.
 
