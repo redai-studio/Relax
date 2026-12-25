@@ -3,7 +3,7 @@
 import sys
 from types import ModuleType
 
-import pytest
+import torch
 
 
 def _install_fake_megatron(monkeypatch):
@@ -19,7 +19,6 @@ def _install_fake_megatron(monkeypatch):
 
 
 def test_chunked_gae_matches_vanilla_gae(monkeypatch):
-    torch = pytest.importorskip("torch")
     _install_fake_megatron(monkeypatch)
 
     from relax.utils.training.ppo_utils import chunked_gae, vanilla_gae
@@ -36,7 +35,6 @@ def test_chunked_gae_matches_vanilla_gae(monkeypatch):
 
 
 def test_get_advantages_and_returns_batch_shapes(monkeypatch):
-    torch = pytest.importorskip("torch")
     _install_fake_megatron(monkeypatch)
 
     from relax.utils.training.ppo_utils import get_advantages_and_returns_batch

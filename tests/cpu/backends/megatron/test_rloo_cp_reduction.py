@@ -7,9 +7,7 @@ from __future__ import annotations
 from datetime import timedelta
 
 import pytest
-
-
-torch = pytest.importorskip("torch")
+import torch
 
 
 def _response_slices(total_length: int, response_length: int, rank: int, world_size: int) -> list[slice]:

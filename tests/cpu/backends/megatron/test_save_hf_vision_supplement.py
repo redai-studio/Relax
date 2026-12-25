@@ -8,14 +8,15 @@ never completes and Bridge writes it short.
 
 from __future__ import annotations
 
+from importlib import import_module
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 
-torch = pytest.importorskip("torch")
 pytest.importorskip("safetensors")
-pytest.importorskip("megatron.bridge")
+import_module("megatron.bridge")
 
 import safetensors  # noqa: E402
 import safetensors.torch  # noqa: E402

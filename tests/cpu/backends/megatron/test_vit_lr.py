@@ -1,13 +1,14 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import argparse
+from importlib import import_module
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 
-torch = pytest.importorskip("torch")
-pytest.importorskip("megatron.training.arguments")
+import_module("megatron.training.arguments")
 
 from megatron.core.optimizer import OptimizerConfig  # noqa: E402
 from megatron.core.optimizer.optimizer import param_group_identifier_keys  # noqa: E402

@@ -7,9 +7,7 @@ import sys
 from types import ModuleType, SimpleNamespace
 
 import pytest
-
-
-torch = pytest.importorskip("torch")
+import torch
 
 
 def _load_loss_module():
