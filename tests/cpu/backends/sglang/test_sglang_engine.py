@@ -247,8 +247,8 @@ def test_sglang_engine_shutdown_for_recovery_counts_only_running_processes(sglan
         process.close()
 
 
-@pytest.mark.parametrize("node_rank", [0, 1])
-def test_launch_server_process_returns_owned_process_and_only_head_waits(monkeypatch, sglang_engine_module, node_rank):
+@pytest.mark.parametrize("node_rank,gated", [(0, False), (1, False), (0, True)])
+def test_launch_server_process_only_waits_for_ungated_head(monkeypatch, sglang_engine_module, node_rank, gated):
     module = sglang_engine_module
     events = []
 
@@ -265,14 +265,15 @@ def test_launch_server_process_returns_owned_process_and_only_head_waits(monkeyp
     monkeypatch.setattr(module.Envs, "RELAX_OPD_PER_POS_TOKEN_IDS", False, raising=False)
     server_args = SimpleNamespace(node_rank=node_rank, url=lambda: "http://worker:8000", api_key="api_key")
 
-    assert module.launch_server_process(server_args) is process
+    gate = Mock() if gated else None
+    assert module.launch_server_process(server_args, launch_gate=gate) is process
 
     multiprocessing.set_start_method.assert_called_once_with("spawn", force=True)
     multiprocessing.Process.assert_called_once_with(
-        target=module._launch_server_with_patches, args=(server_args, 123, False)
+        target=module._launch_server_with_patches, args=(server_args, 123, False, gate)
     )
     process.start.assert_called_once_with()
-    if node_rank == 0:
+    if node_rank == 0 and not gated:
         assert events == ["start", "wait"]
         wait.assert_called_once()
         assert wait.call_args.kwargs["base_url"] == "http://worker:8000"
@@ -282,6 +283,25 @@ def test_launch_server_process_returns_owned_process_and_only_head_waits(monkeyp
     else:
         assert events == ["start"]
         wait.assert_not_called()
+
+
+@pytest.mark.parametrize("nodes,ip,expected", [(1, "", ""), (2, "", "192.0.2.2"), (2, "192.0.2.3", "192.0.2.3")])
+def test_genrm_child_waits_for_ownership_before_launch(monkeypatch, sglang_engine_module, nodes, ip, expected):
+    module = sglang_engine_module
+    events = []
+    monkeypatch.setenv("HOST_IP", "192.0.2.1")
+    monkeypatch.setenv("SGLANG_HOST_IP", ip)
+    monkeypatch.setattr(module, "get_host_info", lambda: ("worker", "192.0.2.2"))
+    monkeypatch.setattr(module, "multiprocessing", Mock())
+    monkeypatch.setattr(module.os, "setsid", lambda: events.append("session"))
+    monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", False, raising=False)
+    monkeypatch.setattr(sys.modules["sglang.srt.utils"], "kill_itself_when_parent_died", lambda: None, raising=False)
+    server = ModuleType("sglang.srt.entrypoints.http_server")
+    server.launch_server = lambda *args, **kwargs: events.append(("launch", os.environ["SGLANG_HOST_IP"]))
+    monkeypatch.setitem(sys.modules, server.__name__, server)
+    gate = SimpleNamespace(acquire=lambda: events.append("gate"))
+    module._launch_server_with_patches(SimpleNamespace(nnodes=nodes), os.getppid(), launch_gate=gate)
+    assert events == ["session", "gate", ("launch", expected)]
 
 
 def test_launch_server_process_uses_env_admin_key_for_health_flush(monkeypatch, sglang_engine_module):
@@ -366,7 +386,7 @@ def test_server_child_installs_parent_guard_before_check_and_preserves_patches(
     monkeypatch.setattr(module.Envs, "RELAX_OPTIMIZE_ROUTING_REPLAY", routing_replay, raising=False)
     monkeypatch.setattr(module.Envs, "RELAX_SGLANG_RECORD_MEMORY_HISTORY", memory_history, raising=False)
     monkeypatch.setattr(module.Envs, "RELAX_REPLAY_REFERENCES", references)
-    server_args = SimpleNamespace(disaggregation_mode=disaggregation_mode)
+    server_args = SimpleNamespace(disaggregation_mode=disaggregation_mode, nnodes=1)
     module._launch_server_with_patches(server_args, 123, reference_publication)
 
     if parent_alive:
@@ -928,7 +948,9 @@ def test_local_genrm_does_not_start_reference_scheduler(monkeypatch, sglang_engi
     monkeypatch.setattr(sys.modules["sglang.srt.utils"], "kill_itself_when_parent_died", lambda: None, raising=False)
     process = SimpleNamespace(pid=123, is_alive=lambda: False)
 
-    def launch(server_args, *, reference_publication=False):
+    def launch(server_args, *, reference_publication=False, launch_gate=None):
+        assert launch_gate is None
+        server_args.nnodes = 1
         module._launch_server_with_patches(server_args, module.os.getppid(), reference_publication)
         return process
 

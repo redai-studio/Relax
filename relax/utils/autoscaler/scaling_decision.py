@@ -14,32 +14,21 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
+from relax.distributed.ray.rollout_scale_types import (
+    SCALE_IN_TERMINAL_STATUSES as SCALE_IN_TERMINAL_STATUSES,
+)
+from relax.distributed.ray.rollout_scale_types import (
+    SCALE_OUT_TERMINAL_STATUSES as SCALE_OUT_TERMINAL_STATUSES,
+)
+from relax.distributed.ray.rollout_scale_types import (
+    is_scale_request_terminal as is_scale_request_terminal,
+)
 from relax.utils.autoscaler.config import AutoscalerConfig
 from relax.utils.autoscaler.metrics_collector import AggregatedMetrics
 from relax.utils.logging_utils import get_logger
 
 
 logger = get_logger(__name__)
-
-
-SCALE_OUT_TERMINAL_STATUSES = frozenset({"ACTIVE", "PARTIAL", "FAILED", "CANCELLED"})
-SCALE_IN_TERMINAL_STATUSES = frozenset({"COMPLETED", "FAILED"})
-
-
-def is_scale_request_terminal(action: Optional[str], status: Optional[str]) -> bool:
-    """Return True if a scale request has reached a terminal status.
-
-    Args:
-        action: "scale_out" or "scale_in". Anything other than "scale_in" is
-            treated as scale-out (matching the existing default in the service).
-        status: The request status string (may be None).
-
-    Returns:
-        True if the status is terminal for the given action.
-    """
-    if action == "scale_in":
-        return status in SCALE_IN_TERMINAL_STATUSES
-    return status in SCALE_OUT_TERMINAL_STATUSES
 
 
 class ScalingAction(Enum):
@@ -141,8 +130,17 @@ class ScalingDecisionEngine:
         self.scale_in_conditions: Dict[str, Callable[[AggregatedMetrics], bool]] = {
             "token_usage_low": lambda m: m.avg_token_usage < config.scale_in_policy.token_usage_threshold,
             "no_queue": lambda m: m.total_queue_reqs <= config.scale_in_policy.queue_depth_threshold,
+            # Health probes can leave a sub-token/s rate after scoring stops.
+            # Treat that background rate as stable in empty GenRM snapshots.
             "throughput_stable": lambda m: (
-                m.throughput_variance < config.scale_in_policy.throughput_variance_threshold
+                (
+                    0.0
+                    if config.genrm_model is not None
+                    and m.total_queue_reqs == m.total_running_reqs == 0
+                    and 0.0 <= m.total_throughput < 1.0
+                    else m.throughput_variance
+                )
+                < config.scale_in_policy.throughput_variance_threshold
             ),
         }
 
@@ -153,6 +151,8 @@ class ScalingDecisionEngine:
         last_scale_time: Optional[float],
         last_scale_action: Optional[ScalingAction],
         pending_requests: List[Dict[str, Any]],
+        *,
+        min_replicas: int = 0,
     ) -> ScalingDecision:
         """Evaluate current state and return a scaling decision.
 
@@ -168,14 +168,22 @@ class ScalingDecisionEngine:
             last_scale_time: Timestamp of the last scaling operation.
             last_scale_action: Action of the last scaling operation.
             pending_requests: List of pending scaling requests.
+            min_replicas: Fixed replicas which cannot be removed by scale-in.
 
         Returns:
             ScalingDecision with the recommended action.
         """
         now = time.time()
 
-        # Update debounce state before gates so invalid observations reset streaks.
-        self._update_condition_trackers(aggregated_metrics, self._clock())
+        active_pending = [
+            r for r in pending_requests if not is_scale_request_terminal(r.get("action", "scale_out"), r.get("status"))
+        ]
+        # Offloaded fixed replicas and pending allocations are included in
+        # current_engines, but cannot contribute a valid low-load observation.
+        allow_scale_in = self.config.genrm_model is None or (
+            not active_pending and aggregated_metrics.num_engines == current_engines
+        )
+        self._update_condition_trackers(aggregated_metrics, self._clock(), allow_scale_in=allow_scale_in)
 
         # Missing metrics are not equivalent to an idle engine.
         if aggregated_metrics.is_empty:
@@ -196,7 +204,14 @@ class ScalingDecisionEngine:
             )
             time_since_scale = now - last_scale_time
 
-            if time_since_scale < cooldown_secs:
+            # A sustained live queue can undo a premature GenRM scale-in.
+            # Never bypass the other direction's cooldown or the pending gate.
+            urgent_backlog = (
+                self.config.genrm_model is not None
+                and last_scale_action == ScalingAction.SCALE_IN
+                and self._sustained("scale_out", "queue_backlog", self.config.scale_out_policy.condition_duration_secs)
+            )
+            if time_since_scale < cooldown_secs and not urgent_backlog:
                 logger.debug(
                     f"[Autoscaler] In cooldown: {time_since_scale:.1f}s < {cooldown_secs}s "
                     f"(last action: {last_scale_action.value if last_scale_action else 'none'})"
@@ -210,9 +225,6 @@ class ScalingDecisionEngine:
                 )
 
         # 2. Check for pending scale operations
-        active_pending = [
-            r for r in pending_requests if not is_scale_request_terminal(r.get("action", "scale_out"), r.get("status"))
-        ]
         if active_pending:
             return ScalingDecision(
                 action=ScalingAction.NONE,
@@ -251,7 +263,7 @@ class ScalingDecisionEngine:
 
         # 4. Evaluate scale-in conditions (all conditions must be met)
         # Scale-in requires stricter coverage before removing capacity.
-        if current_engines > self.config.min_engines:
+        if allow_scale_in and current_engines > max(self.config.min_engines, min_replicas):
             if aggregated_metrics.coverage < self.config.min_coverage_scale_in:
                 logger.debug(
                     f"[Autoscaler] Scale-in suppressed: coverage {aggregated_metrics.coverage:.2f} "
@@ -285,10 +297,12 @@ class ScalingDecisionEngine:
             metrics_snapshot=aggregated_metrics.to_dict(),
         )
 
-    def _update_condition_trackers(self, metrics: AggregatedMetrics, now: float) -> None:
+    def _update_condition_trackers(
+        self, metrics: AggregatedMetrics, now: float, *, allow_scale_in: bool = True
+    ) -> None:
         """Advance debounce trackers for one observation."""
         valid_out = (not metrics.is_empty) and metrics.coverage >= self.config.min_coverage_scale_out
-        valid_in = (not metrics.is_empty) and metrics.coverage >= self.config.min_coverage_scale_in
+        valid_in = allow_scale_in and (not metrics.is_empty) and metrics.coverage >= self.config.min_coverage_scale_in
         self._advance_direction("scale_out", self.scale_out_conditions, metrics, valid_out, now)
         self._advance_direction("scale_in", self.scale_in_conditions, metrics, valid_in, now)
 
@@ -479,7 +493,8 @@ class ScalingDecisionEngine:
         # Each engine can handle ~queue_depth_per_engine requests efficiently
         expected_queue = current * policy.queue_depth_per_engine
         if queue_depth > expected_queue:
-            queue_delta = max(1, (queue_depth - expected_queue) // (policy.queue_depth_per_engine * 2))
+            requests_per_increment = max(1, policy.queue_depth_per_engine * 2)
+            queue_delta = max(1, (queue_depth - expected_queue) // requests_per_increment)
         else:
             queue_delta = 0
 

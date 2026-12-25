@@ -208,6 +208,18 @@ Expected response:
 | `--genrm-engine-config`       | `JSON` | `None`  | JSON dict for engine initialization (e.g., `max_context_len`, `dp_size`, `pp_size`) |
 | `--genrm-sampling-config`     | `JSON` | `None`  | JSON dict for sampling parameters                                                   |
 
+### Elastic Replica Overrides
+
+With `--genrm-elastic` enabled, use `--genrm-elastic-config` to override individual fields for elastic replicas.
+
+```bash
+--genrm-elastic-config '{"num_gpus_per_engine":4,"engine_config":{"mem_fraction_static":0.8}}'
+```
+
+This allocates four GPUs per elastic replica and starts it with TP4. Omit the GPU count to inherit it from the fixed replicas. The `engine_config` entries override individual fixed-engine settings. Elastic replicas use the same model and sampling parameters as the fixed replicas. Each elastic replica gets its GPUs and addresses from its own Ray placement group, even without overrides. The GPU count sets the TP size. The resolved config requires `pp_size=1` and `dp_size=1`. Both `ep_size` and `attn_dp_size × attn_cp_size` must divide TP. When `moe_dp_size > 1`, it must equal `attn_cp_size`, and using expert parallelism also requires `ep_size × moe_dp_size` to equal TP. Elastic engines inherit `attn_cp_size` and `moe_dp_size` from rollout by default. Override them in the elastic config if needed. Elastic replicas must load real weights and reject `load_format=dummy`.
+
+With `--genrm-instances`, each instance can specify an `elastic_config` object of the same shape to override individual fields from the global elastic config.
+
 ### Engine Config Keys
 
 | Key                   | Type    | Default          | Description                                                                                  |
@@ -623,6 +635,14 @@ For stopping, use EOS or `stop_token_ids`. Non-empty `stop` and `stop_regex` req
 Reward execution can be replayed: await Judge calls sequentially and keep their order, routes, messages and sampling parameters identical on resume. Completed calls are cached separately; unfinished calls resume. Business prompts and score parsing remain in your reward function. Evaluation and non-partial rollout use the `None` fallback and run the regular GenRM client to completion.
 
 This opt-in supports inline per-sample async custom rewards with managed local GenRM instances. Group rewards, custom generation functions, deferred post-process rewards, and rewards marked `supports_async_eval` are rejected. Existing rewards without the explicit parameter keep their current behavior. The existing abort-count protection and off-policy masking also remain: protected groups finish naturally, and a Judge-only resumed response can have an entirely masked policy loss. GPU throughput and precision should be validated for your workload.
+
+### Identifying generation and scoring bottlenecks
+
+For the per-sample reward path above, start with the samples delivered to training. `perf/rollout_finish_time` and `perf/genrm_finish_time` measure seconds from the start of the step to the last fresh generation and the last completed reward involving a judge request, respectively. `perf/genrm_tail_time` measures how long scoring continued after generation. Generation and scoring overlap, so adding the two finish times would double-count work. Resuming a judge alone does not advance the generation finish time.
+
+Compare `perf/genrm_client_wait/p95` (waiting for a reward concurrency slot) with `perf/genrm_queue_time/p95` (server queue seconds per sample, summed across calls). The latter uses samples with valid queue times for every call. Check `perf/genrm_queue_time/coverage` and `perf/genrm_no_response/sum` for missing responses or timings. These load metrics include work on filtered samples.
+
+Enable `--sglang-enable-metrics` to see `perf/genrm_replicas/{min,mean,max,last}`, `perf/genrm_replicas/target`, and `perf/rollout_replicas/mean`. Sampling runs during generation with a five-second delay between polls. Compare `rank`, `requests`, and `inflight/mean` under `perf_detail/genrm/engine_<i>/` to check load distribution. Slot numbers reset each step, so check ranks when comparing steps.
 
 ## File Structure
 

@@ -57,6 +57,7 @@ def _args(**overrides):
         genrm_model_path=None,
         genrm_num_gpus=1,
         genrm_num_gpus_per_engine=1,
+        num_gpus_per_node=8,
         genrm_engine_config=None,
         genrm_sampling_config=None,
     )
@@ -81,6 +82,7 @@ def test_legacy_single_model_path_normalizes_to_default_key(_resolve_genrm_insta
         "num_gpus_per_engine": 2,
         "engine_config": {},
         "sampling_config": {},
+        "elastic_config": None,
     }
 
 
@@ -174,3 +176,26 @@ def test_genrm_resource_must_match_instance_gpu_sum(_arguments_module):
 
     with pytest.raises(ValueError, match="must equal the sum"):
         _arguments_module._validate_genrm_resource_config(args, resolved)
+
+
+def test_elastic_yaml_and_instance_override_do_not_mutate_fixed_placement(_resolve_genrm_instances, tmp_path):
+    path = tmp_path / "autoscaler.yaml"
+    path.write_text("enabled: false\ngenrm_autoscalers:\n  reward:\n    genrm_model: judge\n")
+    fixed = {"port": 1234, "base_gpu_id": 0, "mem_fraction_static": 0.3}
+    judge = {"model_path": "/model", "num_gpus": 4, "engine_config": fixed}
+    args = _args(autoscaler_config=str(path), genrm_instances={"judge": judge}, genrm_num_gpus_per_engine=4)
+    assert _resolve_genrm_instances(args)["judge"]["elastic_config"]["engine_config"] == {"mem_fraction_static": 0.3}
+    args.genrm_elastic_config = {"engine_config": {"mem_fraction_static": 0.8}}
+    judge["elastic_config"] = {"num_gpus_per_engine": 2}
+    spec = _resolve_genrm_instances(args)["judge"]
+    assert spec["engine_config"] == {"port": 1234, "base_gpu_id": 0, "mem_fraction_static": 0.3}
+    assert spec["elastic_config"] == {"num_gpus_per_engine": 2, "engine_config": {"mem_fraction_static": 0.8}}
+
+
+@pytest.mark.parametrize(
+    "field,value", [("tp_size", 2), ("model_path", "/other"), ("load_format", "dummy"), ("pp_size", 2)]
+)
+def test_genrm_rejects_invalid_overrides(_resolve_genrm_instances, field, value):
+    args = _args(genrm_model_path="/judge", genrm_elastic_config={"engine_config": {field: value}})
+    with pytest.raises(ValueError, match=field):
+        _resolve_genrm_instances(args)

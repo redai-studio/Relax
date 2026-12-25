@@ -69,7 +69,7 @@ def router_routing_policies(args: Namespace) -> tuple[str | None, ...]:
     return (policy,)
 
 
-def is_expected_sglang_499(error: httpx.HTTPStatusError) -> bool:
+def is_expected_sglang_499(error: httpx.HTTPStatusError, *, openai_format: bool = False) -> bool:
     """Return whether an HTTP error is SGLang's pre-dispatch abort.
 
     In SGLang v0.5.17 a ``/generate`` request that is aborted before it reaches
@@ -88,12 +88,13 @@ def is_expected_sglang_499(error: httpx.HTTPStatusError) -> bool:
         return False
     if not isinstance(body, dict):
         return False
-    error = body.get("error")
-    if not isinstance(error, dict):
+    # The OpenAI-compatible endpoint returns ErrorResponse at the top level.
+    detail = body if openai_format else body.get("error")
+    if not isinstance(detail, dict):
         # A gateway 499 whose "error" is a string/list/number is not the SGLang
         # abort contract — keep it visible rather than crashing on ``.get``.
         return False
-    message = error.get("message", "")
+    message = detail.get("message", "")
     # Anchored full match on SGLang's RequestAbortedError text; <rid> is a single
     # non-space token. Fail-safe: anything else surfaces as a real error.
     return isinstance(message, str) and re.fullmatch(r"Request \S+ was aborted", message) is not None

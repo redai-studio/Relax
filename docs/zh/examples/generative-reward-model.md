@@ -207,6 +207,18 @@ curl http://localhost:8000/genrm/health
 | `--genrm-engine-config`       | `JSON` | `None` | 引擎初始化 JSON 配置（如 `max_context_len`、`dp_size`、`pp_size`）  |
 | `--genrm-sampling-config`     | `JSON` | `None` | 采样参数 JSON 配置                                                  |
 
+### 外挂副本配置
+
+启用 `--genrm-elastic` 后，可用 `--genrm-elastic-config` 只覆盖外挂副本需要调整的字段。
+
+```bash
+--genrm-elastic-config '{"num_gpus_per_engine":4,"engine_config":{"mem_fraction_static":0.8}}'
+```
+
+此例为每个外挂副本分配 4 张 GPU，并用 TP4 启动。省略卡数时继承固定副本的规格。`engine_config` 按键覆盖固定副本的引擎配置，模型和采样参数沿用固定副本。即使没有配置覆盖项，每个外挂副本也会按自己的 Ray Placement Group 确定 GPU 和地址。外挂卡数决定 TP 大小。合并后的配置要求 `pp_size=1` 和 `dp_size=1`。`ep_size` 和 `attn_dp_size × attn_cp_size` 都必须整除 TP。若 `moe_dp_size > 1`，它必须等于 `attn_cp_size`，此时启用专家并行还要求 `ep_size × moe_dp_size` 等于 TP。默认会从 Rollout 继承 `attn_cp_size` 和 `moe_dp_size`，可在外挂配置中覆盖。外挂副本必须加载真实权重，不能使用 `load_format=dummy`。
+
+使用 `--genrm-instances` 时，可以为每个实例填写同结构的 `elastic_config`，按字段覆盖全局的外挂配置。
+
 ### 引擎配置键
 
 | 键                    | 类型    | 默认值          | 描述                                                                  |
@@ -622,6 +634,14 @@ async def reward(args, sample, *, genrm_generate=None):
 reward 可能重新执行：同一样本的 Judge 调用须逐个 await，恢复时保持调用顺序、路由、消息和采样参数一致。多次调用会分别保存结果，已完成的直接复用，未完成的继续生成。业务保留自己的提示词和分数解析。评估和未启用 partial rollout 时，走 `None` 回退，通过原有 GenRM client 完整评分。
 
 当前支持由 Relax 管理的本地 GenRM，以及 inline、逐样本、异步 custom reward。不支持 group reward、自定义 generation、post-process 延迟评分或标记了 `supports_async_eval` 的 reward，配置冲突会直接报错。未声明此参数的 reward 保持原有行为。原有中断次数保护和 off-policy mask 规则继续生效：受保护的组会等到评分完成，仅 Judge 续跑的样本也可能全部 policy token 被 mask。实际吞吐和精度需用业务配置验证。
+
+### 如何判断生成和评分的瓶颈
+
+在上述逐样本评分模式下，先看交付给训练的样本。`perf/rollout_finish_time` 和 `perf/genrm_finish_time` 分别表示从本步开始到最后一次新生成结束和最后一次含 Judge 请求的评分结束的秒数。`perf/genrm_tail_time` 是后者超出前者的部分。生成和评分可以重叠，二者不能直接相加。仅续评的样本不会推迟生成结束时间。
+
+排查积压时，可以查看 `perf/genrm_client_wait/p95`（等待评分并发名额）和 `perf/genrm_queue_time/p95`（每个样本的服务端排队秒数，多个调用相加）。后者只统计所有调用都返回有效排队时间的样本，结合 `perf/genrm_queue_time/coverage` 和 `perf/genrm_no_response/sum` 判断数据是否完整。这些负载指标也包含最终被过滤的工作。
+
+开启 `--sglang-enable-metrics` 后，查看 `perf/genrm_replicas/{min,mean,max,last}`、`perf/genrm_replicas/target` 和对应的 `perf/rollout_replicas/mean`。采样在生成阶段进行，轮次之间等待 5 秒。`perf_detail/genrm/engine_<i>/` 下的 `rank`、`requests` 和 `inflight/mean` 可用于对比副本负载。槽位编号每步重置，跨步对照请查看 rank。
 
 ## 文件结构
 

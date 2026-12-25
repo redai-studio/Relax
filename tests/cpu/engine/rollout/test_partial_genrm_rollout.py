@@ -6,7 +6,7 @@ import asyncio
 import sys
 from argparse import Namespace
 from types import ModuleType, SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -15,12 +15,14 @@ from aiohttp import web
 from relax.engine.rewards import RewardExecutor
 from relax.engine.rollout import partial_genrm, sglang_rollout
 from relax.engine.rollout.partial_genrm import PartialGenRM
-from relax.utils import http_utils
+from relax.engine.rollout.replica_metrics import ReplicaMetrics
+from relax.utils import genrm_metrics, http_utils
 from relax.utils.types import Sample
 
 
 @pytest.mark.asyncio
-async def test_partial_genrm_rollout_resumes_reward_without_regenerating_policy(monkeypatch):
+@pytest.mark.parametrize("disconnect", [None, "force", "eviction", "read-first", "protocol-first"])
+async def test_partial_genrm_rollout_resumes_reward_without_regenerating_policy(monkeypatch, disconnect):
     reward_calls = []
     module = ModuleType("partial_genrm_test_reward")
 
@@ -44,6 +46,7 @@ async def test_partial_genrm_rollout_resumes_reward_without_regenerating_policy(
         group_rm=False,
         custom_rm_path=f"{module.__name__}.reward",
         genrm_model_path="judge",
+        genrm_elastic=bool(disconnect),
         genrm_sampling_config={"max_response_len": 5},
         defer_reward_to_post_process=False,
         reward_max_concurrency=64,
@@ -71,34 +74,84 @@ async def test_partial_genrm_rollout_resumes_reward_without_regenerating_policy(
         sample.status = Sample.Status.COMPLETED
         return sample
 
+    if disconnect:
+        manager = state.partial_genrm.managers["__default__"] = Mock()
+        from relax.distributed.ray.genrm_elastic import GenRMElasticPool
+
+        pool = GenRMElasticPool(1, {0: ("judge", 8000)})
+        backend = Mock(**{"eviction_requested.return_value": False})
+
+        def load(replica, deadline):
+            replica.pool, replica.endpoint = backend, ("extra", 8001)
+
+        pool.execute(pool.reserve("out", 2, 10)[1], load)
+
+        def finish(rid, uncertain):
+            if uncertain:
+                if disconnect == "force":
+                    pool.execute(pool.reserve("in", 1, 10, force=True)[1], load)
+                else:
+                    early = disconnect != "eviction"
+                    if early:
+                        assert not pool.finish(rid, uncertain=True)
+                    backend.eviction_requested.return_value = True
+                    pool.fence_evicted_replicas()
+                    if early:
+                        return False
+            return pool.finish(rid, uncertain=uncertain)
+
+        manager.admit_genrm_request.remote = AsyncMock(side_effect=pool.admit)
+        manager.finish_genrm_request.remote = AsyncMock(side_effect=finish)
     dispatch = AsyncMock(side_effect=policy)
     monkeypatch.setattr(sglang_rollout, "_dispatch_generate", dispatch)
+    error = httpx.RemoteProtocolError if disconnect == "protocol-first" else httpx.ReadError
     post = AsyncMock(
         side_effect=[
             {"text": "pre", "output_ids": [1], "meta_info": {"finish_reason": {"type": "abort"}}},
-            {"text": "fix", "output_ids": [2], "meta_info": {"finish_reason": {"type": "stop"}}},
+            *([error("connection lost")] if disconnect else []),
+            {"text": "fix", "output_ids": [2], "meta_info": {"finish_reason": {"type": "stop"}, "queue_time": 0.7}},
         ]
     )
     monkeypatch.setattr(partial_genrm, "_post", post)
     sample = Sample()
-    assert await sglang_rollout.generate_and_rm(args, sample, {}) is sample
-    assert sample.status == Sample.Status.ABORTED
-    assert sample.reward is None
-    assert await sglang_rollout.generate_and_rm(args, sample, {}) is sample
+    attempts = 3 if disconnect else 2
+    for _ in range(attempts - 1):
+        with genrm_metrics.collect_step() as step:
+            assert await sglang_rollout.generate_and_rm(args, sample, {}) is sample
+            assert step.metrics([])["perf/genrm_aborted_samples"] == 1
+        assert sample.status == Sample.Status.ABORTED
+        assert sample.reward is None
+    with genrm_metrics.collect_step() as step:
+        assert await sglang_rollout.generate_and_rm(args, sample, {}) is sample
+        result = step.metrics([sample])
+        assert result["perf/rollout_finish_time"] == 0
+        assert result["perf/genrm_finish_time"] == result["perf/genrm_tail_time"] > 0
+        assert result["perf/genrm_queue_time/p95"] == 0.7
+        assert result["perf/genrm_client_wait/p95"] >= 0
+        assert result["perf/genrm_calls/sum"] == result["rollout/samples_judge_resumed"] == 1
+    with genrm_metrics.collect_step() as step:
+        assert await sglang_rollout.generate_and_rm(args, sample, {}) is sample
+        result = step.metrics([sample])
+        assert result["rollout/samples_reused"] == 1
+        assert result["perf/genrm_calls/sum"] == result["perf/genrm_tail_time"] == 0
     assert sample.status == Sample.Status.COMPLETED
     assert sample.reward == 6
     assert sample.tokens == [7, 8] and sample.rollout_log_probs == [-0.1, -0.2]
     assert sample.loss_mask == [0, 0]
     assert not state.partial_genrm.restore(sample)
     assert dispatch.await_count == 1
-    assert reward_calls == [True, True]
+    assert reward_calls == [True] * attempts
+    if disconnect:
+        finish = manager.finish_genrm_request.remote
+        assert [call.args[1] for call in finish.await_args_list] == [False, True, False]
+    assert [call.args[2]["input_ids"] for call in post.await_args_list] == [[10]] + [[10, 1]] * (attempts - 1)
 
     # Eval uses the business fallback even if the training abort flag is set.
     state.abort_event.set()
     evaluated = await sglang_rollout.generate_and_rm(args, Sample(), {}, evaluation=True)
     assert evaluated.reward == 2
-    assert reward_calls == [True, True, False]
-    assert post.await_count == 2
+    assert reward_calls == [True] * attempts + [False]
+    assert post.await_count == attempts
     await state.partial_genrm.aclose()
 
 
@@ -128,26 +181,34 @@ async def test_partial_genrm_closes_transport_without_hiding_rollout_failure(mon
 @pytest.mark.parametrize("distributed", [False, True])
 async def test_partial_genrm_abort_does_not_wait_for_generation_transport(monkeypatch, distributed):
     entered = asyncio.Event()
-    requests = set()
+    requests = {}
+    submitted_ids, aborted_ids = set(), set()
     control_requests = []
 
     async def generate(request):
+        rid = (await request.json())["rid"]
         released = asyncio.Event()
-        requests.add(released)
-        entered.set()
+        requests[rid] = released
+        submitted_ids.add(rid)
+        if len(requests) == 2:
+            entered.set()
         try:
             await released.wait()
             return web.json_response(
                 {"text": "pre", "output_ids": [1], "meta_info": {"finish_reason": {"type": "abort"}}}
             )
         finally:
-            requests.discard(released)
+            del requests[rid]
 
     async def abort_request(request):
         control_requests.append(request.path)
         if request.path == "/abort_request":
-            for released in requests:
-                released.set()
+            payload = await request.json()
+            assert set(payload) == {"rid"}
+            rid = payload["rid"]
+            aborted_ids.add(rid)
+            if rid in requests:
+                requests[rid].set()
         return web.json_response({})
 
     async def workers(request):
@@ -168,7 +229,7 @@ async def test_partial_genrm_abort_does_not_wait_for_generation_transport(monkey
     args = Namespace(
         genrm_model_path="judge",
         genrm_sampling_config={},
-        reward_max_concurrency=1,
+        reward_max_concurrency=2,
         reward_num_workers=4,
         partial_rollout=True,
         train_backend="megatron",
@@ -217,13 +278,13 @@ async def test_partial_genrm_abort_does_not_wait_for_generation_transport(monkey
         state.pendings.update(tasks)
         try:
             await asyncio.wait_for(entered.wait(), timeout=3)
-            assert helper.active[base] == 2
             carried, protected = await asyncio.wait_for(sglang_rollout.abort(args, 1), timeout=3)
             assert len(carried) == 2 and not protected
             assert all(sample.status == Sample.Status.ABORTED and sample.abort_count == 1 for sample in samples)
             assert "/abort_request" in control_requests and "/policy/abort_request" in control_requests
+            assert len(submitted_ids) == 2 and submitted_ids == aborted_ids
         finally:
-            for released in requests:
+            for released in requests.values():
                 released.set()
             for task in tasks:
                 task.cancel()
@@ -231,3 +292,66 @@ async def test_partial_genrm_abort_does_not_wait_for_generation_transport(monkey
             if getattr(helper, "_client", None) is not None:
                 await helper.aclose()
             await runner.cleanup()
+
+
+def test_genrm_tail_only_counts_delivered_samples(monkeypatch):
+    first, second, dropped = [Sample(index=i) for i in range(3)]
+    clock = Mock(return_value=0)
+    monkeypatch.setattr(genrm_metrics, "monotonic", clock)
+    with genrm_metrics.collect_step() as step:
+        for sample, start, end, queue in [(first, 1, 8, 1), (second, 3, 9, 5), (dropped, 11, 15, None)]:
+            clock.return_value = start
+            with genrm_metrics.observe_reward(sample, resumed=False):
+                request = genrm_metrics.begin_request("http://judge")
+                clock.return_value = end
+                request.finish({"meta_info": {"queue_time": queue}})
+        data = step.metrics([first, second])
+    assert data["perf/rollout_finish_time"] == 3
+    assert data["perf/genrm_finish_time"] == 9
+    assert data["perf/genrm_tail_time"] == 6
+    assert data["perf/genrm_pending_samples/max"] == 2
+    assert data["perf/genrm_calls/sum"] == 3
+    assert data["perf/genrm_queue_time/coverage"] == pytest.approx(2 / 3)
+    assert data["perf/genrm_queue_time/p95"] == pytest.approx(4.8)
+
+
+@pytest.mark.asyncio
+async def test_named_genrm_managers_and_reused_address(monkeypatch):
+    names = ["one", "two"]
+    args = Namespace(genrm_elastic=True, reward_max_concurrency=4, sglang_router_ip="router", sglang_router_port=80)
+    args._genrm_instances_resolved = dict.fromkeys(names)
+    managers = {name: Mock() for name in names}
+    actors = {f"relax_genrm_manager_{name}": manager for name, manager in managers.items()}
+    monkeypatch.setattr("ray.get_actor", actors.__getitem__)
+    sampler = ReplicaMetrics(args)
+
+    def scrape(request):
+        if request.url.host == "router":
+            return httpx.Response(200, json={"workers": []})
+        return httpx.Response(503 if request.url.host == "two" else 200, text="sglang:num_queue_reqs 7")
+
+    judge = PartialGenRM(args, SimpleNamespace(abort_event=asyncio.Event()))
+    primary = managers["one"]
+    primary.finish_genrm_request.remote = AsyncMock(return_value=False)
+    monkeypatch.setattr(partial_genrm, "_post", AsyncMock(return_value={"choices": [{"finish_reason": "stop"}]}))
+    with genrm_metrics.collect_step() as step, genrm_metrics.observe_reward(Sample(index=1), resumed=False):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(scrape)) as client:
+            for rank in (3, 4):
+                for name, manager in managers.items():
+                    row = {"url": f"http://{name}:8000", "rank": rank, "inflight": 3}
+                    snapshot = {"current_replicas": 1, "target_replicas": 2, "engines": [row]}
+                    manager.describe_genrm.remote = AsyncMock(return_value=snapshot)
+                await sampler.poll(client)
+                admit = primary.admit_genrm_request.remote = AsyncMock(return_value=("one", 8000, rank))
+                await judge._score("one", {})
+                assert admit.await_args.kwargs == {"with_rank": True}
+        await judge.aclose()
+        data = sampler.metrics(step.request_counts())
+    assert data["perf/genrm_replicas/last"] == 2
+    assert data["perf/genrm_replicas/target"] == 4
+    assert data["perf/genrm_replicas/coverage"] == 0.5
+    for i, rank in enumerate([3, 3, 4, 4]):
+        prefix = f"perf_detail/genrm/engine_{i}"
+        assert data[f"{prefix}/rank"] == rank
+        assert data[f"{prefix}/requests"] == int(i % 2 == 0)
+        assert data[f"{prefix}/inflight/mean"] == 3
