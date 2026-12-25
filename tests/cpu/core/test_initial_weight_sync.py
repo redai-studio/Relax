@@ -112,6 +112,7 @@ class InitialWeightSyncTests(unittest.TestCase):
         controller._teacher_manager = None
         controller._restarting = False
         controller._inference_recovery = None
+        controller._terminal_eval_error = None
         controller._restart_lock = threading.RLock()
         controller._training_wait_done = threading.Event()
         controller._cleanup_s3_model_weights_after_init = MagicMock()
