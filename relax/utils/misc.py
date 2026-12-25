@@ -7,14 +7,14 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any
 
 import torch
 
 from relax.utils.http_utils import is_port_available
 
 
-def create_namespace(args_dict: Dict[str, Any]) -> Namespace:
+def create_namespace(args_dict: dict[str, Any]) -> Namespace:
     """Create an argparse.Namespace object from a dictionary.
 
     Args:
