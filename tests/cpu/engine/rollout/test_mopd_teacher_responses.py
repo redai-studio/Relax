@@ -85,7 +85,7 @@ async def test_out_of_order_generation_keeps_bound_teacher(monkeypatch, rollout)
                 both_a_started.set_result(None)
             await finish_a.wait()
             if sample is a2:
-                raise sglang_rollout.GenerationAborted()
+                raise sglang_rollout.GenerationAborted
         if retry:
             assert sample is a2
             assert _counts(manager, "A") == (2, 1)
@@ -147,7 +147,7 @@ async def test_group_retry_scores_both_responses_but_only_regenerates_aborted_me
     async def generate(args, sample, sampling_params, evaluation):
         generated.append(sample.index)
         if sample.index == 1 and sample.status == Sample.Status.PENDING:
-            raise sglang_rollout.GenerationAborted()
+            raise sglang_rollout.GenerationAborted
         sample.response = "answer"
         sample.tokens = [10, 20]
         sample.response_length = 1

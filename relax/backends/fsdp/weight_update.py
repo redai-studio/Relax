@@ -23,7 +23,7 @@ The iterator is the object injected into the existing
 
 from __future__ import annotations
 
-from typing import Callable, Iterator, List, Optional, Tuple
+from collections.abc import Callable, Iterator
 
 import torch
 
@@ -69,7 +69,7 @@ def strip_transport_wrappers(name: str) -> str:
     return name.replace(_CHECKPOINT_WRAPPER_SEGMENT, ".") if _CHECKPOINT_WRAPPER_SEGMENT in name else name
 
 
-def _wire_name(name: str, name_map: Optional[Callable[[str], str]]) -> str:
+def _wire_name(name: str, name_map: Callable[[str], str] | None) -> str:
     """The engine-side name for a train-side parameter name.
 
     Single choke point shared by the manifest and the chunk iterator so the two
@@ -86,10 +86,10 @@ def _wire_name(name: str, name_map: Optional[Callable[[str], str]]) -> str:
 # :meth:`relax.backends.fsdp.lora.LoraSyncPlan.materialize`). Whatever it
 # returns must keep the parameter's logical shape and stay at master width --
 # the wire cast happens after it, in :func:`iter_full_named_tensors`.
-TensorSource = Callable[[str, torch.Tensor, Optional[torch.device]], torch.Tensor]
+TensorSource = Callable[[str, torch.Tensor, torch.device | None], torch.Tensor]
 
 
-def materialize_full_tensor(param: torch.Tensor, gather_device: Optional[torch.device] = None) -> torch.Tensor:
+def materialize_full_tensor(param: torch.Tensor, gather_device: torch.device | None = None) -> torch.Tensor:
     """Return the unsharded tensor for a (possibly DTensor) parameter.
 
     ``full_tensor()`` is a collective — every rank must call it on the same
@@ -113,19 +113,19 @@ def materialize_full_tensor(param: torch.Tensor, gather_device: Optional[torch.d
 def _default_tensor_source(
     _name: str,
     param: torch.Tensor,
-    gather_device: Optional[torch.device] = None,
+    gather_device: torch.device | None = None,
 ) -> torch.Tensor:
     return materialize_full_tensor(param, gather_device)
 
 
 def iter_full_named_tensors(
-    named_params: List[Tuple[str, torch.Tensor]],
+    named_params: list[tuple[str, torch.Tensor]],
     *,
     wire_dtype: torch.dtype,
-    name_map: Optional[Callable[[str], str]] = None,
-    gather_device: Optional[torch.device] = None,
-    tensor_source: Optional[TensorSource] = None,
-) -> Iterator[Tuple[str, torch.Tensor]]:
+    name_map: Callable[[str], str] | None = None,
+    gather_device: torch.device | None = None,
+    tensor_source: TensorSource | None = None,
+) -> Iterator[tuple[str, torch.Tensor]]:
     """Yield ``(mapped_name, full_tensor)`` in deterministic name-sorted order.
 
     ``name_map`` (the adapter's ``weight_name_map``) renames FSDP parameter
@@ -145,10 +145,10 @@ def iter_full_named_tensors(
 
 
 def _ordered_named_shapes(
-    named_params: List[Tuple[str, torch.Tensor]],
-    name_map: Optional[Callable[[str], str]],
-) -> List[Tuple[str, Tuple[int, ...]]]:
-    ordered: List[Tuple[str, Tuple[int, ...]]] = []
+    named_params: list[tuple[str, torch.Tensor]],
+    name_map: Callable[[str], str] | None,
+) -> list[tuple[str, tuple[int, ...]]]:
+    ordered: list[tuple[str, tuple[int, ...]]] = []
     for name, param in sorted(named_params, key=lambda kv: kv[0]):
         # DTensor exposes the logical (global) shape via ``.shape`` already.
         ordered.append((_wire_name(name, name_map), tuple(int(s) for s in param.shape)))
@@ -156,7 +156,7 @@ def _ordered_named_shapes(
 
 
 def build_full_weight_manifest(
-    named_params: List[Tuple[str, torch.Tensor]],
+    named_params: list[tuple[str, torch.Tensor]],
     *,
     model_family: str,
     task: str,
@@ -164,7 +164,7 @@ def build_full_weight_manifest(
     base_model_sha256: str,
     wire_dtype: str,
     bucket_size_bytes: int,
-    name_map: Optional[Callable[[str], str]] = None,
+    name_map: Callable[[str], str] | None = None,
 ) -> FullWeightManifest:
     """Build the deterministic full-weight manifest (design doc 10.2).
 
@@ -209,13 +209,13 @@ class FullWeightChunkIterator:
 
     def __init__(
         self,
-        named_params: List[Tuple[str, torch.Tensor]],
+        named_params: list[tuple[str, torch.Tensor]],
         *,
         wire_dtype: str = "bf16",
         bucket_size_bytes: int = 512 * 1024 * 1024,
-        name_map: Optional[Callable[[str], str]] = None,
-        gather_device: Optional[torch.device] = None,
-        tensor_source: Optional[TensorSource] = None,
+        name_map: Callable[[str], str] | None = None,
+        gather_device: torch.device | None = None,
+        tensor_source: TensorSource | None = None,
     ) -> None:
         if wire_dtype not in _WIRE_DTYPES:
             raise ValueError(f"Unsupported wire_dtype {wire_dtype!r}.")
@@ -226,8 +226,8 @@ class FullWeightChunkIterator:
         self._gather_device = gather_device
         self._tensor_source = tensor_source
 
-    def __iter__(self) -> Iterator[List[Tuple[str, torch.Tensor]]]:
-        bucket: List[Tuple[str, torch.Tensor]] = []
+    def __iter__(self) -> Iterator[list[tuple[str, torch.Tensor]]]:
+        bucket: list[tuple[str, torch.Tensor]] = []
         bucket_bytes = 0
         for name, full in iter_full_named_tensors(
             self._named_params,

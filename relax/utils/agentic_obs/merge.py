@@ -7,7 +7,8 @@ from __future__ import annotations
 
 import copy
 from collections import defaultdict
-from typing import Any, Iterable
+from collections.abc import Iterable
+from typing import Any
 
 
 def merge_train_updates(stages: Iterable[dict[str, Any]], inputs: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:

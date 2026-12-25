@@ -7,10 +7,8 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
+from relax.engine.rollout import sglang_rollout
 from relax.utils.types import Sample
-
-
-sglang_rollout = pytest.importorskip("relax.engine.rollout.sglang_rollout", exc_type=ModuleNotFoundError)
 
 
 async def test_generate_resumes_preencoded_prompt_after_tokens_decode_to_empty_text(monkeypatch: pytest.MonkeyPatch):

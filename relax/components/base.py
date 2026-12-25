@@ -21,7 +21,7 @@ except ImportError:
         pass
 
 
-from typing import Any, Dict, Optional
+from typing import Any, Optional
 
 from pydantic import BaseModel
 
@@ -65,7 +65,7 @@ class ServiceStatus(BaseModel):
     step: int
     healthy: bool
     error_message: Optional[str] = None
-    metrics: Dict[str, Any] = {}
+    metrics: dict[str, Any] = {}
 
 
 class Base:
@@ -82,7 +82,7 @@ class Base:
     """
 
     # Class-level cache for loggers to avoid repeated creation
-    _logger_cache: Dict[str, Any] = {}
+    _logger_cache: dict[str, Any] = {}
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -179,7 +179,7 @@ class Base:
             metrics={},
         )
 
-    def get_metrics(self) -> Dict[str, Any]:
+    def get_metrics(self) -> dict[str, Any]:
         """Get runtime metrics.
 
         Returns:

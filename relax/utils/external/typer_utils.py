@@ -8,7 +8,6 @@ import typer
 def dataclass_cli(func, env_var_prefix: str = "SLIME_SCRIPT_"):
     """Modified from
     https://github.com/fastapi/typer/issues/154#issuecomment-1544876144."""
-
     # The dataclass type is the first argument of the function.
     sig = inspect.signature(func)
     if not sig.parameters:

@@ -4,18 +4,14 @@
 
 Existing backend tests do not cover NaNs in physical V padding outside varlen
 metadata. These small attention calls require one GPU, without a model load or
-process group. SGLANG_TEST_SOURCE_ROOT can select a patched SGLang source tree.
+process group.
 """
 
-import importlib.util
-import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from types import SimpleNamespace
 
 import pytest
 import torch
-
-from tests.backends.sglang.source_utils import sglang_source_path
 
 
 pytestmark = pytest.mark.skipif(
@@ -24,19 +20,12 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.fixture
-def dense_mha() -> Iterator[Callable]:
+def dense_mha() -> Callable:
     if torch.cuda.get_device_capability()[0] != 9:
         pytest.skip("Regression targets the Hopper FA3 dense MHA path")
-    path = sglang_source_path("srt/layers/attention/dsa_backend.py")
-    name = "_relax_test_dsa_padding_backend"
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    try:
-        spec.loader.exec_module(module)
-        yield module.DeepseekSparseAttnBackend._forward_standard_mha
-    finally:
-        sys.modules.pop(name, None)
+    from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
+
+    return DeepseekSparseAttnBackend._forward_standard_mha
 
 
 @pytest.mark.parametrize("q_lengths,k_lengths,q_rows,kv_rows", [([1], [1], 4, 4), ([2, 3], [5, 7], 8, 16)])

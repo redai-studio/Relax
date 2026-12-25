@@ -136,7 +136,7 @@ def test_explicit_text_column_and_existing_eos(tmp_path):
 def test_tokenizer_bos_is_preserved(tmp_path):
     class BosTokenizer(TextTokenizer):
         def encode(self, text, *, add_special_tokens=True):
-            return [9] + super().encode(text, add_special_tokens=add_special_tokens)
+            return [9, *super().encode(text, add_special_tokens=add_special_tokens)]
 
     ds = make_dataset(tmp_path, [{"text": "abc"}], tokenizer=BosTokenizer())
     assert ds.get_batch_in_order(0, 1)[0].tokens.tolist() == [9, 97, 98, 99, 0]
