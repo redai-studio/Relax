@@ -828,6 +828,7 @@ async def transfer_batch_to_data_system(
     client.
 
     Args:
+        args: Runtime settings for converting samples to training data and handling rollout replay
         batch_samples: List of sample groups
         batch_count: Batch sequence number
         rollout_id: Rollout identifier

@@ -926,6 +926,9 @@ def get_data_from_transfer_queue(
             dominates ``tgd_bcast_tp_time``.  Caller must ensure
             ``rollout_routed_experts`` is not in ``data_fields`` (its bcast
             path is incompatible) — actor.py guards this.
+        token_budget: Target token count to request instead of a fixed batch size.
+        allow_underfill: Whether the sampler may return fewer tokens than requested
+            when ``token_budget`` is set.
         post_process: Move and reshape rollout fields for Megatron. Set to
             False only for CPU-only background prefetch; the training thread
             must materialize each micro-batch before use.
