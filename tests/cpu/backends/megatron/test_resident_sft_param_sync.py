@@ -13,21 +13,9 @@ import pytest
 from relax.backends.megatron import actor as actor_module
 from relax.backends.megatron import model as model_module
 from relax.backends.megatron.actor import MegatronTrainRayActor
-from relax.backends.megatron.telemetry import observe_step
-from relax.backends.megatron.train_trace_ranges import train_range
-from relax.distributed.replay_manager import ReplayManager, rollout_kinds
-from relax.distributed.replay_manager.backend.megatron import reference_execution
 from relax.engine.sft.runtime import (
-    is_dpo_mode,
-    is_offline_mode,
-    is_preference_mode,
     resident_sft_param_overlap_enabled,
-    sft_partition_id,
-    should_skip_sft_weight_management,
 )
-from relax.utils.env import Envs
-from relax.utils.timer import Timer
-from relax.utils.tracing.train import trace_model_train
 
 
 def _args():
@@ -107,20 +95,10 @@ def test_resident_sft_preserves_hooks_across_single_step_calls(monkeypatch, enab
         return {}, 0.0
 
     namespace = dict(
-        trace_model_train=trace_model_train,
-        train_range=train_range,
-        observe_step=observe_step,
-        Envs=Envs,
-        Timer=Timer,
         get_args=lambda: args,
         get_model_config=lambda _: config,
         DDP=DDP,
         DataIterator=Iterator,
-        StreamingTQIterator=type("Streaming", (), {}),
-        ROLLOUT_MINI_GLOBAL_SAMPLE_COUNTS_KEY="counts",
-        resident_sft_param_overlap_enabled=resident_sft_param_overlap_enabled,
-        has_conditional_branch_sync=lambda _: False,
-        finalize_model_grads=lambda *_: None,
         timer=lambda *_args, **_kwargs: nullcontext(),
         train_one_step=train_step,
         log_step_peak_memory=lambda *_args: nullcontext(),
@@ -258,17 +236,6 @@ def test_resident_sft_live_initialization_reaches_train_without_snapshots(monkey
 
     actor.prof = SimpleNamespace(step=Mock(side_effect=ReachedAfterTrain))
     namespace = dict(
-        logger=Mock(),
-        should_skip_sft_weight_management=should_skip_sft_weight_management,
-        resident_sft_param_overlap_enabled=resident_sft_param_overlap_enabled,
-        reference_execution=reference_execution,
-        replay_data_manager=ReplayManager(),
-        rollout_kinds=rollout_kinds,
-        sft_partition_id=sft_partition_id,
-        is_preference_mode=is_preference_mode,
-        is_offline_mode=is_offline_mode,
-        is_dpo_mode=is_dpo_mode,
-        algorithm_needs_critic=lambda _: False,
         get_data_iterator=make_iterator,
         timer=lambda *_: nullcontext(),
         inverse_timer=lambda *_: nullcontext(),
