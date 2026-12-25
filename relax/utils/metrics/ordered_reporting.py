@@ -3,9 +3,10 @@
 """Bounded, ordered reporting from concurrent producers."""
 
 from collections import deque
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from threading import RLock
-from typing import Any, Callable
+from typing import Any
 
 
 class OrderedMetricsReporter:

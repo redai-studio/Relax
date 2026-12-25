@@ -448,9 +448,8 @@ def test_train_local_facts_survive_blocked_inputs_and_cleanup_deadline(args, mpu
 def test_train_observer_failure_preserves_business_exception_and_next_update(args, mpu, monkeypatch):
     error = RuntimeError("optimizer failed")
     monkeypatch.setattr(ExportStageRecord, "to_dict", lambda self: (_ for _ in ()).throw(ValueError("bad event")))
-    with pytest.raises(RuntimeError) as caught:
-        with hooks.observe_train_step(args, 1, 0):
-            raise error
+    with pytest.raises(RuntimeError) as caught, hooks.observe_train_step(args, 1, 0):
+        raise error
     assert caught.value is error and hooks._CURRENT.get() is None
     with hooks.observe_train_step(args, 1, 1):
         hooks.record_optimizer_result(True)

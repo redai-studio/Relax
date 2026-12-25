@@ -12,9 +12,9 @@ import torch
 
 
 pytest.importorskip("megatron.core")
-from megatron.core.process_groups_config import ProcessGroupCollection  # noqa: E402
+from megatron.core.process_groups_config import ProcessGroupCollection
 
-from relax.backends.megatron.weight_update import bridge_converter  # noqa: E402
+from relax.backends.megatron.weight_update import bridge_converter
 
 
 class _RuntimeState:

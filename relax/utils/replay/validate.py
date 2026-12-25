@@ -42,7 +42,7 @@ def validate_bundle(path: str | Path) -> ValidationResult:
     _validate_unknown_fields(Path(path), result)
     try:
         bundle = BundleReader(path).load()
-    except Exception as exc:  # noqa: BLE001 — surface every read failure as a validation error
+    except Exception as exc:  # surface every read failure as a validation error
         result.add_error(f"bundle read failed: {exc}")
         return result
 

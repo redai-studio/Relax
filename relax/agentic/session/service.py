@@ -164,7 +164,6 @@ _DEPLOYED_SESSION_SHARDS: tuple[Any, ...] | None = None
 
 def agentic_session_shard_name(index: int) -> str:
     """Return the stable actor name for one SessionShard."""
-
     return f"{AGENTIC_SESSION_SHARD_NAME_PREFIX}_{index}"
 
 
@@ -176,7 +175,6 @@ def resolve_chat_api_base_url() -> str:
 
 def _resolve_fastapi_request_endpoint(func: Callable[..., Any]) -> Callable[..., Any]:
     """Let FastAPI inspect the class-bound Request endpoint correctly."""
-
     func.__annotations__["request"] = Request
     func.__annotations__["return"] = Response
     return func
@@ -185,7 +183,6 @@ def _resolve_fastapi_request_endpoint(func: Callable[..., Any]) -> Callable[...,
 async def _wait_process(process: ManagedAgentProcess) -> BaseException | None:
     """Return process failure as data so watcher cancellation stays
     unambiguous."""
-
     try:
         await process.wait()
     except asyncio.CancelledError as error:
@@ -1655,7 +1652,6 @@ class _SessionRecord:
     @property
     def interrupted(self) -> bool:
         """Report a Session that can be retained across an async boundary."""
-
         return (
             self.phase is SessionPhase.ACTIVE
             and not self.protected_until_finalize
@@ -1717,7 +1713,6 @@ class AgenticSessionShard:
 
     async def runtime_node_id(self) -> str:
         """Expose this owner's node once when Runtime borrows its handle."""
-
         return ray.get_runtime_context().get_node_id()
 
     @best_effort
@@ -1825,7 +1820,6 @@ class AgenticSessionShard:
 
     def _notify_state_change(self, group: ResidentGroup | None = None) -> None:
         """Advance the Shard event cursor after owned refs change."""
-
         self._state_revision += 1
         if group is not None:
             group.change_revision = self._state_revision
@@ -1846,7 +1840,6 @@ class AgenticSessionShard:
 
     def _current_progress(self, known_revision: int) -> SessionShardProgress:
         """Project progress from Groups changed after one cursor."""
-
         groups = tuple(group for group in self._groups.values() if group.change_revision > known_revision)
         return SessionShardProgress(
             revision=self._state_revision,
@@ -1875,7 +1868,6 @@ class AgenticSessionShard:
         Groups, Sessions, and IRs therefore does not create more waiting actor
         methods.
         """
-
         while self._state_revision == known_revision:
             self._state_changed.clear()
             if self._state_revision != known_revision:
@@ -1886,7 +1878,6 @@ class AgenticSessionShard:
     async def wake_state_change_waiters(self) -> None:
         """Release Runtime observers that are ending their borrowed
         lifecycle."""
-
         self._notify_state_change()
 
     async def start_group(
@@ -1901,7 +1892,6 @@ class AgenticSessionShard:
     ) -> None:
         """Register every logical member; start only identities with granted
         credits."""
-
         if getattr(self, "_closed", False) or getattr(self, "_lora_configuring", False):
             raise RuntimeGroupError("SessionShard is not accepting new groups")
         if type(standalone_eager_session_generation) is not bool:
@@ -2044,7 +2034,6 @@ class AgenticSessionShard:
         sample_position: int,
     ) -> dict[str, Any]:
         """Apply sampling precedence before the first OpenAI request."""
-
         return session_sampling_config(self.args, session_spec.sampling_params, sample_position)
 
     def _observe_session(self, session: _SessionRecord, stage: str, status: str, **fields: Any) -> None:
@@ -2080,7 +2069,6 @@ class AgenticSessionShard:
 
     async def lease_group(self, group_id: str, rollout_id: int) -> None:
         """Move one prepared group ref into Runtime and release its IR gate."""
-
         group = self._groups[group_id]
         if group.eager_session_generation:
             async with self._eager_gate_lock:
@@ -2121,7 +2109,6 @@ class AgenticSessionShard:
 
     def _group_generation_open(self, group: ResidentGroup) -> bool:
         """Derive gate state from the Runtime-owned rollout mode."""
-
         if group.eager_session_generation and (group.closing or self._eager_shutdown):
             return False
         return group.rollout_mode != "train" or self._train_generation_open
@@ -2165,7 +2152,6 @@ class AgenticSessionShard:
 
     async def _open_group(self, group: ResidentGroup) -> None:
         """Release a prepared group when the resident rollout step is open."""
-
         self._raise_group_error(group)
         if group.ownership is not GroupOwnership.RUNTIME or group.dropped or group.terminal:
             return
@@ -2186,7 +2172,6 @@ class AgenticSessionShard:
     async def _activate_session(self, session: _SessionRecord) -> None:
         """Activate one leased member after its first IR, under the step
         gate."""
-
         async with self._generation_gate_lock, session.lock:
             group = session.group
             if (
@@ -2204,7 +2189,6 @@ class AgenticSessionShard:
 
     async def pause_generation(self) -> int:
         """Gate train generation and park requests actually aborted."""
-
         if getattr(self, "_standalone_eager_scope", False):
             raise RuntimeGroupError("Standalone eager generation requires permanent drop/shutdown, not pause")
         async with self._generation_gate_lock:
@@ -2280,7 +2264,6 @@ class AgenticSessionShard:
 
     async def resume_generation(self, rollout_id: int) -> int:
         """Open the step and release prepared or interrupted Runtime groups."""
-
         if getattr(self, "_standalone_eager_scope", False):
             if rollout_id != 0 or self._eager_shutdown or not self._train_generation_open:
                 raise RuntimeGroupError("Standalone eager generation cannot change step or reopen")
@@ -2318,7 +2301,6 @@ class AgenticSessionShard:
 
     async def _set_runtime_timeouts_active(self, active: bool) -> None:
         """Set timeout activity for every Runtime-owned group."""
-
         await asyncio.gather(
             *(
                 self._set_group_timeout_active(group, active)
@@ -2330,7 +2312,6 @@ class AgenticSessionShard:
     @staticmethod
     async def _set_group_timeout_active(group: ResidentGroup, active: bool) -> None:
         """Set timeout activity through direct process capabilities."""
-
         await asyncio.gather(
             *(
                 session.resources.process.set_timeout_active(active)
@@ -2354,7 +2335,6 @@ class AgenticSessionShard:
         direct returns avoids both per-Session Ray calls and nested ``ray.put``
         ObjectRefs while each actor-local cell releases its heavy payload.
         """
-
         group = self._groups[group_id]
         if group.drop_task is not None and group.replay:
             raise RuntimeGroupError(f"cannot take results from a group being discarded: {group_id}")
@@ -2363,7 +2343,6 @@ class AgenticSessionShard:
     async def release_group(self, group_id: str) -> tuple[str, ...]:
         """Retire a terminal Group, confirming optional external credits
         independently of its already-published exports."""
-
         group = self._groups.get(group_id)
         if group is None:
             return self._resource_release_receipts.get(group_id, ())
@@ -2380,7 +2359,6 @@ class AgenticSessionShard:
     async def _collect_resource_release(self, group: ResidentGroup) -> tuple[str, ...]:
         """Keep unconfirmed physical owners visible even after logical Sessions
         have retired."""
-
         if not group.requires_resource_release:
             return ()
         if group.resource_cleanup_tasks:
@@ -2409,7 +2387,6 @@ class AgenticSessionShard:
 
     async def drop_group(self, group_id: str, *, reason: tuple[str, str, str] | None = None) -> tuple[str, ...]:
         """Discard one group through an idempotent cleanup path."""
-
         group = self._groups.get(group_id)
         if group is None:
             # Replay a committed cleanup receipt after a lost RPC response.
@@ -2450,7 +2427,6 @@ class AgenticSessionShard:
         trace_headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Resolve one HTTP route token to the actor-local Session ref."""
-
         request_id = None
         try:
             session = self._session_records.get(session_id)
@@ -2518,7 +2494,6 @@ class AgenticSessionShard:
         http_return_at: float,
     ) -> bool:
         """Complete the HTTP-return trace on its response node."""
-
         session = self._session_records.get(session_id)
         if session is None:
             return False
@@ -2538,12 +2513,10 @@ class AgenticSessionShard:
 
     async def shutdown(self) -> None:
         """Shut down the Shard through normal group cleanup."""
-
         await finish_before_cancellation(self._shutdown(), "session-shard-shutdown")
 
     async def trim_memory(self) -> dict[str, Any]:
         """Run allocator maintenance outside Session control flow."""
-
         active_sessions = sum(len(group.sessions) for group in self._groups.values())
         active_requests = sum(len(session.live_irs) for group in self._groups.values() for session in group.sessions)
         try:
@@ -2564,7 +2537,6 @@ class AgenticSessionShard:
 
     async def health(self) -> dict[str, Any]:
         """Project liveness from the Shard's current Session refs."""
-
         sessions = tuple(self._session_records.values())
         return {
             "ok": True,
@@ -2578,7 +2550,6 @@ class AgenticSessionShard:
 
     async def debug_state(self) -> dict[str, Any]:
         """Project actor-local refs into a debug dictionary."""
-
         groups = tuple(self._group_debug_state(group) for group in self._groups.values())
         session_ids = tuple(self._session_records)
         return {
@@ -2597,7 +2568,6 @@ class AgenticSessionShard:
 
     def _group_debug_state(self, group: ResidentGroup) -> dict[str, Any]:
         """Project one group from owned refs."""
-
         sessions = tuple(group.sessions)
         return {
             "rollout_mode": group.rollout_mode,
@@ -2619,7 +2589,6 @@ class AgenticSessionShard:
 
     async def _shutdown(self) -> None:
         """Drop resident groups, then release the Shard-owned backend."""
-
         task = getattr(self, "_shutdown_task", None)
         if task is None or (task.done() and (task.cancelled() or task.exception() is not None)):
             task = asyncio.create_task(self._shutdown_once())
@@ -2769,7 +2738,6 @@ class AgenticSessionShard:
     ) -> dict[str, Any]:
         """Commit one full OpenAI request to the Forest before scheduling
         it."""
-
         chat_request_arrive_at = time.time()
         wall_started_at = time.monotonic()
         group = session.group
@@ -2995,7 +2963,6 @@ class AgenticSessionShard:
         self, session: _SessionRecord, session_input: SessionInput, *, require_resource_release: bool = False
     ) -> None:
         """Attach a record-owned process to one Session."""
-
         session.trace.start()
         session.trace.record_config(
             input_payload=session_input.input_payload,
@@ -3031,7 +2998,6 @@ class AgenticSessionShard:
     @staticmethod
     def _raise_group_error(group: ResidentGroup) -> None:
         """Surface Session export errors at each group control edge."""
-
         error = group.first_error()
         if error is not None:
             raise error
@@ -3043,7 +3009,6 @@ class AgenticSessionShard:
         records dispatch; backend execution begins later at the generation
         boundary.
         """
-
         if session.phase is not SessionPhase.ACTIVE:
             return
         group = session.group
@@ -3091,7 +3056,6 @@ class AgenticSessionShard:
         error: Exception,
     ) -> None:
         """Release one failed IR, wake its caller, and continue sibling IRs."""
-
         logger.error(
             "Agentic request failed session_id=%s request_id=%s", session.session_id, ir.request_id, exc_info=error
         )
@@ -3133,7 +3097,6 @@ class AgenticSessionShard:
 
     async def _release_sglang_request_permit_after_cancel(self, acquire_ref: Any, permit_id: str) -> None:
         """Release a remote permit acquired after runner cancellation."""
-
         try:
             acquired = await acquire_ref
         except Exception as error:
@@ -3149,14 +3112,12 @@ class AgenticSessionShard:
 
     def _discard_successful_permit_cleanup(self, task: asyncio.Task[None]) -> None:
         """Release successful compensation refs; retain failures."""
-
         if not task.cancelled() and task.exception() is None:
             self._permit_cleanup_tasks.discard(task)
 
     @asynccontextmanager
     async def _admission_lease(self, session: _SessionRecord, ir: InflightRequest):
         """Hold one execution-token lease for the current backend attempt."""
-
         lease_id = None
         admission_client = self._admission_client
         scope_allowed = self.args.agentic_admission_scope == "all" or session.group.rollout_mode == "train"
@@ -3190,7 +3151,6 @@ class AgenticSessionShard:
     @asynccontextmanager
     async def _sglang_request_permit(self, hint: RankHint | None = None):
         """Hold one fleet request permit around backend execution."""
-
         for attempt in range(2):
             permit_id = uuid4().hex
             acquire = self._sglang_request_limiter.acquire_request_permit.remote
@@ -3229,7 +3189,6 @@ class AgenticSessionShard:
     async def _abort_backend_ir(self, ir: InflightRequest) -> None:
         """Keep one abort owner until the original backend attempt
         acknowledges."""
-
         if not ir.backend_started:
             return
         request_id = _backend_request_id(ir)
@@ -3254,7 +3213,6 @@ class AgenticSessionShard:
         ir: InflightRequest,
     ) -> None:
         """Run one IR while keeping all partial deltas on that ref."""
-
         # Import in the worker so Ray does not capture the unpicklable ContextVar.
         from relax.utils.http_utils import PostObservation, post_observation
 
@@ -3635,7 +3593,6 @@ class AgenticSessionShard:
         after a router 503 retry. ``None`` (direct callers and older tests)
         allocates one here for compatibility.
         """
-
         if attempt_seq is None:
             attempt_seq = ir.weight_version_attempt_count
             ir.weight_version_attempt_count += 1
@@ -3707,7 +3664,6 @@ class AgenticSessionShard:
     ) -> dict[str, Any]:
         """Commit one terminal IR to its Forest and build its OpenAI
         response."""
-
         finish_reason = ir.latest_backend_meta.get("finish_reason") or {}
         if (
             finish_type == "length"
@@ -3831,7 +3787,6 @@ class AgenticSessionShard:
         process_wait: asyncio.Task[BaseException | None],
     ) -> None:
         """Watch one process and finalize its Session result."""
-
         process = getattr(session.resources, "process", None)
         wait_for_first_ir = getattr(process, "wait_for_first_ir", None)
         first_ir = asyncio.create_task(
@@ -3904,7 +3859,6 @@ class AgenticSessionShard:
         error: AgentExecutionError | None = None,
     ) -> None:
         """Map a controlled agent failure to whole-group drop."""
-
         await finish_before_cancellation(
             self._finish_session(
                 session,
@@ -3950,7 +3904,6 @@ class AgenticSessionShard:
 
     async def _finalize_terminal_session(self, session: _SessionRecord) -> None:
         """Build the compact export and publish before physical cleanup."""
-
         finalize_arrive_at = time.time()
         outcome: _SessionResultPayload
         failure = None
@@ -4040,7 +3993,6 @@ class AgenticSessionShard:
         by ``_COMPLETION_VERSION_TIMEOUT_S`` so a queued or slow reply cannot
         delay the normal export.
         """
-
         if not self._trajectory_recorder.enabled:
             return None
         # ``getattr`` with a default: the query is observability metadata and
@@ -4232,7 +4184,6 @@ class AgenticSessionShard:
         failure: tuple[str, str, str] | None = None,
     ) -> None:
         """Publish once and detach before best-effort physical cleanup."""
-
         if session.group.eager_session_generation and (outcome is None or isinstance(outcome, BaseException)):
             await self._close_eager_group(
                 session.group, outcome if isinstance(outcome, RuntimeGroupError) else None, controlled=outcome is None
@@ -4296,7 +4247,6 @@ class AgenticSessionShard:
     async def _restart_failed_session(self, session: _SessionRecord, error: RecoverableSessionFailure) -> bool:
         """Replace one failed attempt while retaining its logical result and
         host credit."""
-
         group = session.group
         spec = cast("SessionSpec", session.restart_spec)
         session.restart_spec = None
@@ -4474,7 +4424,6 @@ class AgenticSessionShard:
 
     async def _cleanup_session_once(self, session: _SessionRecord) -> None:
         """Clean retired resources without changing their published result."""
-
         group = session.group
         irs = tuple(session.live_irs)
         resources = session.resources
@@ -4598,7 +4547,6 @@ class AgenticSessionShard:
 
     async def _drop_group(self, group: ResidentGroup) -> None:
         """Discard a group and release every Session owner."""
-
         group_id = group.group_id
         if self._groups.get(group_id) is not group:
             return
@@ -4676,7 +4624,6 @@ def create_agentic_session_shards(
     Every Shard is the resource-visible actor that directly owns its short-
     lived Session records and agent processes.
     """
-
     shard_count = _session_shard_count(config)
     worker_node_ids = (
         _session_shard_worker_node_ids(shard_count)
@@ -4917,7 +4864,6 @@ class AgenticChatAPIService:
     @_resolve_fastapi_request_endpoint
     async def chat_completions(self, request: Request) -> Response:
         """Normalize and forward one Chat Completions request."""
-
         return await self._handle_generation_request(
             request,
             normalizer=_normalized_chat_request,
@@ -4933,7 +4879,6 @@ class AgenticChatAPIService:
     @_resolve_fastapi_request_endpoint
     async def responses(self, request: Request) -> Response:
         """Normalize and forward one OpenAI Responses request."""
-
         return await self._handle_generation_request(
             request,
             normalizer=_normalized_responses_request,
@@ -4949,7 +4894,6 @@ class AgenticChatAPIService:
     @_resolve_fastapi_request_endpoint
     async def messages(self, request: Request) -> Response:
         """Normalize and forward one Anthropic Messages request."""
-
         ping_frame = _sse_event("ping", {"type": "ping"})
         return await self._handle_generation_request(
             request,
@@ -4963,7 +4907,6 @@ class AgenticChatAPIService:
 
     async def runtime_resources(self) -> tuple[tuple[tuple[str, Any], ...], Any | None]:
         """Lend Shards and their shared admission Coordinator to Runtime."""
-
         return tuple(self._session_shards.items()), self._admission_coordinator
 
 
@@ -4976,7 +4919,6 @@ def deploy_agentic_chat_api_services(
 
     Request and Serve capacities are derived from the Agentic configuration.
     """
-
     from relax.distributed.ray.rollout import _resolve_sglang_config, _start_router
 
     resolved_config = _resolve_sglang_config(config)
@@ -5020,7 +4962,6 @@ def deploy_agentic_chat_api_services(
 
 def shutdown_agentic_chat_api_services() -> None:
     """Delete Serve ingress and join Shards after Runtime borrowers stop."""
-
     global _DEPLOYED_ADMISSION_COORDINATOR, _DEPLOYED_SESSION_SHARDS
 
     admission_coordinator = _DEPLOYED_ADMISSION_COORDINATOR
@@ -5059,7 +5000,6 @@ def _shutdown_admission_coordinator(coordinator: Any | None) -> None:
 
 def _shutdown_agentic_session_shards(shards: tuple[Any, ...]) -> None:
     """Join every Shard within one deadline before killing remaining owners."""
-
     if not shards:
         return
     deadline = time.monotonic() + _RESOURCE_CLEANUP_TIMEOUT_S + 3 * _SHUTDOWN_CLEANUP_GRACE_S

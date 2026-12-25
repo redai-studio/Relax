@@ -11,7 +11,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from functools import partial
 from threading import Event
-from typing import Any, List
+from typing import Any
 
 import ray
 import torch
@@ -1703,7 +1703,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 window = self._sft_window_prefetcher.get(rollout_id)
             except _SFTPrefetchMiss:
                 window = None
-            except BaseException as exc:  # noqa: BLE001
+            except BaseException as exc:
                 local_error = exc
 
         # TP=1 has no intra-TP agreement to perform. Fold shape and readiness
@@ -1797,7 +1797,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     first_ready_event = device_module.Event()
                     first_ready_event.record(self._sft_copy_stream)
                 first_device_micro_batch = (first_device_batch, first_meta)
-            except BaseException as exc:  # noqa: BLE001
+            except BaseException as exc:
                 repack_error = exc
         if not (fast_ready and same_microbatch_count):
             _raise_if_sft_peer_error(
@@ -2079,7 +2079,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 time.sleep(retry_sleep_s)
                 try:
                     window = self._fetch_sft_prepack_window_once(task_name, rollout_id, data_fields)
-                except BaseException as exc:  # noqa: BLE001
+                except BaseException as exc:
                     recovery_error = exc
 
         recovery_error_flag = torch.tensor([1 if recovery_error is not None else 0], dtype=torch.int, device=device)
@@ -2536,7 +2536,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 sub_batch.update(self.compute_log_prob(data_iterator, num_microbatches, store_prefix=""))
 
     @staticmethod
-    def _split_rollout_batch(rollout_data: RolloutBatch, sample_counts: list[int]) -> List[RolloutBatch]:
+    def _split_rollout_batch(rollout_data: RolloutBatch, sample_counts: list[int]) -> list[RolloutBatch]:
         """Split a merged rollout batch along explicit sample boundaries.
 
         Keys whose value is not a per-sample list are copied into every chunk
@@ -2544,7 +2544,7 @@ class MegatronTrainRayActor(TrainRayActor):
         sub-batch forward loop (one global batch per chunk).
         """
         num_samples = len(rollout_data["tokens"])
-        chunks: List[RolloutBatch] = []
+        chunks: list[RolloutBatch] = []
         start = 0
         for sample_count in sample_counts:
             end = start + sample_count
@@ -3617,7 +3617,7 @@ class MegatronTrainRayActor(TrainRayActor):
             "task_name": task_name,
         }
 
-        mbs: List[tuple] = []
+        mbs: list[tuple] = []
         batch_index = 0
         empty_streak = 0
         while not self.all_consumed(task_name, rollout_id, partition_id=partition_id, streaming=True):
@@ -3768,7 +3768,7 @@ class MegatronTrainRayActor(TrainRayActor):
             if future.done():
                 try:
                     future.result()
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     logger.warning("Discarded SFT train-data prefetch also failed: %s", exc)
                 if getattr(self, "_sft_image_prefetch", None) is not None:
                     self._sft_image_prefetch.discard(prefetched_rollout_id)
@@ -3782,7 +3782,7 @@ class MegatronTrainRayActor(TrainRayActor):
             with timer("sft_train_prefetch_wait"):
                 try:
                     prefetched_fetch = future.result()
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     local_error = exc
 
         agreed_fetch = _agree_sft_train_prefetch_result(prefetched_fetch, local_error, fatal=fatal)
@@ -3928,7 +3928,7 @@ class MegatronTrainRayActor(TrainRayActor):
             # forward_only already restored these responses in their original sample order.
             token_fields -= {"log_probs", "ref_log_probs"}
         fields_to_gather = [
-            key for key, value in output_dict.items() if key in token_fields and isinstance(value, List)
+            key for key, value in output_dict.items() if key in token_fields and isinstance(value, list)
         ]
         if mpu.get_context_parallel_world_size() == 1 or not fields_to_gather:
             return output_dict
@@ -3984,7 +3984,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 return
             output_dict = {
                 key: value.cpu()
-                if not isinstance(value, List)
+                if not isinstance(value, list)
                 else torch.nested.as_nested_tensor([item.cpu() for item in value], layout=torch.jagged)
                 for key, value in output_dict.items()
             }
