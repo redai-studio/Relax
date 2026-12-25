@@ -128,20 +128,26 @@ async def _blocked_rewards(
     gate = RewardGate.remote(expected_peak, RAY_TEST_TIMEOUT)
     args.reward_gate = gate
     args.judge_timeout = RAY_TEST_TIMEOUT
-    tasks = []
     try:
         await _ready_workers(args)
         await _wait(gate.__ray_ready__.remote(), RAY_WORKER_STARTUP_TIMEOUT)
+        ready = asyncio.create_task(_wait(gate.wait_ready.remote()))
         tasks = [asyncio.create_task(call(args, payload)) for payload in payloads]
-        await _wait(gate.wait_ready.remote())
-        yield tasks
-    finally:
-        for task in tasks:
-            task.cancel()
+        pending = [ready, *tasks]
         try:
-            await _wait(asyncio.gather(gate.release.remote(), *tasks, return_exceptions=True))
+            done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            # Surface scorer failures before a missing arrival turns into a gate timeout.
+            for task in done - {ready}:
+                task.result()
+            assert done == {ready}, "A reward call completed before the gate was released."
+            await ready
+            yield tasks
         finally:
-            ray.kill(gate)
+            for task in pending:
+                task.cancel()
+            await _wait(asyncio.gather(gate.release.remote(), *pending, return_exceptions=True))
+    finally:
+        ray.kill(gate)
 
 
 async def _check_concurrency(
@@ -155,6 +161,8 @@ async def _check_concurrency(
             await _wait(args.reward_gate.release.remote())
             results = await _wait(asyncio.gather(*tasks))
             assert await _wait(args.reward_gate.counts.remote()) == (0, expected_peak, len(payloads))
+            # A second worker might only start scoring after the gate has opened.
+            assert await _wait(args.reward_gate.worker_count.remote()) == args.reward_num_workers
             return results
 
 

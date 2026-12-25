@@ -116,8 +116,10 @@ class RewardGate:
         self.ready = asyncio.Event()
         self.released = asyncio.Event()
         self.current = self.maximum = self.calls = 0
+        self.worker_pids: set[int] = set()
 
-    async def hold(self) -> None:
+    async def hold(self, worker_pid: int) -> None:
+        self.worker_pids.add(worker_pid)
         self.calls += 1
         self.current += 1
         self.maximum = max(self.maximum, self.current)
@@ -137,10 +139,16 @@ class RewardGate:
     def counts(self) -> tuple[int, int, int]:
         return self.current, self.maximum, self.calls
 
+    def worker_count(self) -> int:
+        return len(self.worker_pids)
+
 
 def sync_concurrency_reward(args: Any, sample: Any, **kwargs: Any) -> float:
     del sample, kwargs
-    ray.get(args.reward_gate.hold.remote(), timeout=args.judge_timeout)
+    assert threading.current_thread() is threading.main_thread(), (
+        "Default sync rewards require the worker main thread."
+    )
+    ray.get(args.reward_gate.hold.remote(os.getpid()), timeout=args.judge_timeout)
     return 1.0
 
 
