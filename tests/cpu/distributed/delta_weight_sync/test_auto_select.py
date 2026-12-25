@@ -862,10 +862,9 @@ def test_hard_error_retire_invalidates_observed_endpoints_for_retry(monkeypatch)
     monkeypatch.setattr(exp, "_await_rpc", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("begin boom")))
     monkeypatch.setattr(exp, "_retire_receivers_best_effort", lambda eps, **_kw: retired_calls.extend(eps) or ())
 
-    with _single_rank_gloo() as gloo:
-        with pytest.raises(RuntimeError, match="begin boom"):
-            exp.synchronize(
-                lambda: {"w": torch.ones((2, 2), dtype=torch.bfloat16)}, endpoints=[ep], version="1", group=gloo
-            )
+    with _single_rank_gloo() as gloo, pytest.raises(RuntimeError, match="begin boom"):
+        exp.synchronize(
+            lambda: {"w": torch.ones((2, 2), dtype=torch.bfloat16)}, endpoints=[ep], version="1", group=gloo
+        )
     assert retired_calls == [ep]
     assert exp._observed_endpoints == ()
