@@ -108,7 +108,7 @@ def select_checkpoint(roots, mode, target, views, validator=validate_native):
         assert 0 <= committed < target, "Checkpoint exceeds frozen total target"
         # Producer's exact latest pointer includes short debug runs (e.g. CP2).
         # Only the fixed historical save boundaries are attempted as fallbacks.
-        points = [committed] + list(range(24, committed, 25))[::-1]
+        points = [committed, *reversed(range(24, committed, 25))]
         candidates.extend((step, root, root / f"iter_{step:07d}") for step in points)
     for step, root, path in sorted(candidates, key=lambda x: x[0], reverse=True):
         view = views / (mode + "_" + str(len(rejected)))

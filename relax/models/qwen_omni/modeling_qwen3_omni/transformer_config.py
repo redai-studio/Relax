@@ -2,7 +2,7 @@
 
 
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import List
 
 from megatron.core.transformer.transformer_config import TransformerConfig
 from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import Qwen3OmniMoeTextConfig
@@ -37,4 +37,4 @@ class Qwen3OmniTransformerConfig(TransformerConfig):
     image_token_id: int = 151655
     video_token_id: int = 151656
     vision_start_token_id: int = 151652
-    hf_text_config: Optional[Qwen3OmniMoeTextConfig] = None
+    hf_text_config: Qwen3OmniMoeTextConfig | None = None

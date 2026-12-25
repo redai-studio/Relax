@@ -18,8 +18,6 @@ Supported inputs (validated once when a QSA layer is built, see ``qsa.py``): an 
 bf16 / fp16, head dim 128 / 256, and a GQA group of at most 128 query heads per KV head.
 """
 
-from typing import Optional
-
 import torch
 import triton
 import triton.language as tl
@@ -49,8 +47,8 @@ def cute_tile_queries(num_q_heads: int, num_kv_heads: int) -> int:
     return 8 if group <= 4 else max(1, 128 // group)
 
 
-def _fake(dtype, ndim: int, last: Optional[int] = None, div: int = 1, align: int = 4):
-    import cutlass.cute as cute
+def _fake(dtype, ndim: int, last: int | None = None, div: int = 1, align: int = 4):
+    from cutlass import cute
 
     shape = tuple((last if (i == ndim - 1 and last is not None) else cute.sym_int()) for i in range(ndim))
     stride = tuple(cute.sym_int64(divisibility=div) if i != ndim - 1 else 1 for i in range(ndim))
@@ -62,7 +60,7 @@ def _compiled_fwd(dtype: torch.dtype, D: int, G: int, BQ: int):
     fn = _COMPILED.get(key)
     if fn is None:
         import cutlass
-        import cutlass.cute as cute
+        from cutlass import cute
 
         from relax.models.qwen3_8.ops.qsa_cute.cute_qsa_attn_kernels import (  # pylint: disable=line-too-long
             QSAFwdSm100,
@@ -122,7 +120,7 @@ def _compiled_dq(dtype: torch.dtype, D: int, G: int, BQ: int):
     fn = _COMPILED.get(key)
     if fn is None:
         import cutlass
-        import cutlass.cute as cute
+        from cutlass import cute
 
         from relax.models.qwen3_8.ops.qsa_cute.cute_qsa_attn_kernels import (  # pylint: disable=line-too-long
             QSADqSm100,
@@ -189,7 +187,7 @@ def _compiled_dkv(dtype: torch.dtype, D: int, G: int):
     fn = _COMPILED.get(key)
     if fn is None:
         import cutlass
-        import cutlass.cute as cute
+        from cutlass import cute
 
         from relax.models.qwen3_8.ops.qsa_cute.cute_qsa_attn_kernels import (  # pylint: disable=line-too-long
             QSADkvSm100,
@@ -340,10 +338,10 @@ def qsa_sparse_attention(
     block_counts: torch.Tensor,
     block_bases: torch.Tensor,
     block_ends: torch.Tensor,
-    scale: Optional[float] = None,
-    q_positions: Optional[torch.Tensor] = None,
+    scale: float | None = None,
+    q_positions: torch.Tensor | None = None,
     static_shapes: bool = False,
-    precomputed_ss: Optional[tq.QSASupersets] = None,
+    precomputed_ss: tq.QSASupersets | None = None,
 ) -> torch.Tensor:
     """Sparse GQA attention over per-query selected 4-token blocks.
 

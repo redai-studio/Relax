@@ -70,10 +70,6 @@ export async function classifyPullRequest({ github, context, roster }) {
 }
 
 export async function useAllRunners({ github, context, core }) {
-  // Decide once per test workflow, before any jobs queue. Beijing time is UTC+8.
-  const hour = (new Date().getUTCHours() + 8) % 24
-  if (hour >= 23 || hour < 8) return true
-
   const pr = context.payload.pull_request
   // pull_request and pull_request_target start independently. A missing decision
   // must not give an external PR access to the full pool.

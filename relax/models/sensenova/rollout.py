@@ -501,7 +501,7 @@ def _validate_art_ode_cache(
         or (expected_indices is not None and selected != expected_indices)
     ):
         raise ValueError("ART selected input step indices are missing, invalid or changed")
-    if state_indices != selected + [num_steps] or metadata.get("state_indices") != state_indices:
+    if state_indices != [*selected, num_steps] or metadata.get("state_indices") != state_indices:
         raise ValueError("ART must return selected input states and the raw terminal state exactly once")
     if (
         not isinstance(states, torch.Tensor)

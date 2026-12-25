@@ -10,7 +10,7 @@ sidecar write order (5.3).
 from __future__ import annotations
 
 import os
-from typing import Dict, Iterable, List, Optional, Tuple, Type
+from typing import Iterable, Optional
 
 import torch
 
@@ -33,7 +33,7 @@ __all__ = [
 _DTYPES = {"bf16": torch.bfloat16, "fp32": torch.float32}
 
 
-def resolve_block_classes(model: torch.nn.Module) -> List[Type[torch.nn.Module]]:
+def resolve_block_classes(model: torch.nn.Module) -> list[type[torch.nn.Module]]:
     """Discover transformer block classes to shard, via ``_no_split_modules``.
 
     HF-style transformers declare ``_no_split_modules`` (e.g.
@@ -42,7 +42,7 @@ def resolve_block_classes(model: torch.nn.Module) -> List[Type[torch.nn.Module]]
     ``ModuleList`` children when the attribute is absent.
     """
     names = set(getattr(model, "_no_split_modules", None) or [])
-    classes: List[Type[torch.nn.Module]] = []
+    classes: list[type[torch.nn.Module]] = []
     seen = set()
     for module in model.modules():
         cls = type(module)
@@ -59,7 +59,7 @@ def resolve_block_classes(model: torch.nn.Module) -> List[Type[torch.nn.Module]]
     return classes
 
 
-def resolve_fine_grained_modules(model: torch.nn.Module) -> List[torch.nn.Module]:
+def resolve_fine_grained_modules(model: torch.nn.Module) -> list[torch.nn.Module]:
     """Resolve explicitly marked inner FSDP boundaries.
 
     Model policies may set ``_fsdp_fine_grained`` on selected submodules. These
@@ -301,8 +301,8 @@ def onload_module_to_device(module: torch.nn.Module, device: torch.device) -> No
 
 def write_trajectory_sidecar(
     path: str,
-    tensors: Dict[str, torch.Tensor],
-    metadata: Optional[Dict[str, str]] = None,
+    tensors: dict[str, torch.Tensor],
+    metadata: Optional[dict[str, str]] = None,
 ) -> str:
     """Write a group trajectory sidecar with the fixed atomic order.
 
@@ -329,7 +329,7 @@ def hydrate_trajectory_sidecar(
     path: str,
     keys: Optional[Iterable[str]] = None,
     device: str = "cpu",
-) -> Tuple[Dict[str, torch.Tensor], Dict[str, str]]:
+) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
     """Load a trajectory sidecar; optionally only the requested ``keys``.
 
     Returns ``(tensors, metadata)``. Uses safetensors lazy loading so a replay
@@ -337,7 +337,7 @@ def hydrate_trajectory_sidecar(
     """
     from safetensors import safe_open
 
-    tensors: Dict[str, torch.Tensor] = {}
+    tensors: dict[str, torch.Tensor] = {}
     with safe_open(path, framework="pt", device=device) as f:
         metadata = dict(f.metadata() or {})
         wanted = list(keys) if keys is not None else list(f.keys())
