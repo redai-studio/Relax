@@ -13,7 +13,6 @@ Features:
 - Async operations with CUDA streams
 """
 
-import asyncio
 import logging
 import re
 import socket
@@ -25,7 +24,7 @@ from contextlib import closing
 from datetime import timedelta
 from functools import lru_cache
 from types import SimpleNamespace
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import httpx
 import ray
@@ -51,6 +50,10 @@ from relax.utils.megatron_peft_utils import (
     is_lora_enabled,
     is_lora_merge_mode,
 )
+
+
+if TYPE_CHECKING:
+    import asyncio
 
 
 logging.getLogger("httpx").setLevel(logging.WARNING)

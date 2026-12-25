@@ -25,16 +25,19 @@ import struct
 import time
 import uuid
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from multiprocessing import shared_memory
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.multiprocessing.reductions as _torch_reductions
 
 from .common import IPC_DTYPES
 from .schedule import DEFAULT_SLOT_BYTES, RectOp, TransferSlot
+
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
 
 
 _NOTIF_STRUCT = struct.Struct("<II")  # (version: uint32, slot_id: uint32)

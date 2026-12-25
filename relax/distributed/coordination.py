@@ -18,11 +18,14 @@ fully asynchronous or hybrid deployments.
 from __future__ import annotations
 
 import asyncio
-import logging
 import time
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import ray
+
+
+if TYPE_CHECKING:
+    import logging
 
 
 class RolloutOffloadBarrier:

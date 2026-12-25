@@ -8,16 +8,19 @@ import inspect
 import json
 import os
 import sys
-from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import wraps
 from threading import Condition
 from time import perf_counter
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .sglang import AGENTIC_R3_MM_PREFIX
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
 
 
 REQUEST_PREFIX = "relax-mm-"

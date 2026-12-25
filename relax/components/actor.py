@@ -4,9 +4,8 @@ import asyncio
 import threading
 import time
 from argparse import Namespace
-from concurrent.futures import Future
 from contextlib import suppress
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import ray
 from fastapi import FastAPI
@@ -32,6 +31,10 @@ from relax.utils.opd.opd_utils import set_managed_opd_teacher_on_train_group
 from relax.utils.tq.lifecycle import attach_tq_client, clear_training_partition
 from relax.utils.training.data_fields import build_async_train_data_fields, build_data_fields
 from relax.utils.training.intervals import should_save_checkpoint
+
+
+if TYPE_CHECKING:
+    from concurrent.futures import Future
 
 
 app = FastAPI()
