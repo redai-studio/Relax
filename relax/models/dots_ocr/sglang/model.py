@@ -5,7 +5,6 @@
 from typing import Iterable, Optional
 
 import torch
-import torch.nn as nn
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.pooler import Pooler, PoolingType
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -16,6 +15,7 @@ from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.qwen2 import Qwen2Model
+from torch import nn
 
 from relax.models.dots_ocr.configuration import DotsVisionConfig
 from relax.models.dots_ocr.vision import DotsVisionTransformer

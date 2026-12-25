@@ -6,8 +6,9 @@ from __future__ import annotations
 
 import threading
 from argparse import Namespace
+from collections.abc import Callable
 from functools import wraps
-from typing import Any, Callable, Literal
+from typing import Any, Literal
 
 from relax.utils.agentic_obs.config import agentic_obs_enabled, resolve_agentic_obs_config, write_manifest
 from relax.utils.agentic_obs.records import ExportStageRecord

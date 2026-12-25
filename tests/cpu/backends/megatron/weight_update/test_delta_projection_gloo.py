@@ -29,7 +29,6 @@ from relax.backends.megatron.weight_update.delta_weight_sync.projection import (
 )
 from relax.backends.megatron.weight_update.delta_weight_sync.source import BridgeShardSource
 from relax.backends.megatron.weight_update.fusion import fusion_groups
-from relax.distributed.delta_weight_sync.driver import NativeFullFallback
 
 
 def _free_port() -> int:
@@ -124,9 +123,13 @@ def test_sglang_delta_sync_requested_matches_static_eligibility(monkeypatch):
         {"megatron_to_hf_mode": "raw"},
     ):
         assert _delta_sync_requested(_base_args(**overrides), True) is False
-    monkeypatch.setitem(sys.modules, "relax.utils.device", ModuleType("relax.utils.device"))
+    stub_device = ModuleType("relax.utils.device")
+    monkeypatch.setitem(sys.modules, "relax.utils.device", stub_device)
+    monkeypatch.setattr("relax.utils.device", stub_device)
     assert _delta_sync_requested(_base_args(memory_weight_sync_config=None), True) is False
     assert _delta_sync_requested(_base_args(), True) is True
+    stub_device.is_npu_available = True
+    assert _delta_sync_requested(_base_args(), True) is False
 
 
 @pytest.mark.parametrize(
@@ -222,7 +225,7 @@ class PLENGramEmbeddingMapping:
     tp_group = etp_group = ep_group = pp_group = None
 
 
-def test_build_export_index_skips_frozen_ple_and_falls_back_on_trainable_ple(monkeypatch):
+def test_build_export_index_skips_frozen_ple_and_tags_trainable_ple(monkeypatch):
     from megatron.core import parallel_state as mpu
 
     dist.init_process_group(backend="gloo", init_method=f"tcp://127.0.0.1:{_free_port()}", rank=0, world_size=1)
@@ -251,16 +254,17 @@ def test_build_export_index_skips_frozen_ple_and_falls_back_on_trainable_ple(mon
             "model.ple.shard_0.weight": ((4, 4), torch.bfloat16),
         }
 
-        with pytest.raises(NativeFullFallback, match="Trainable PLE table"):
-            build_export_index(
-                bridge,
-                [],
-                {},
-                metadata_group=gloo_group,
-                postprocess=lambda _n, out: out,
-                postprocess_preserves_bits=lambda _n, _hf: True,
-                native_schema=schema,
-            )
+        index_trainable = build_export_index(
+            bridge,
+            [],
+            {},
+            metadata_group=gloo_group,
+            postprocess=lambda _n, out: out,
+            postprocess_preserves_bits=lambda _n, _hf: True,
+            native_schema=schema,
+        )
+        assert [r.megatron_name for r in index_trainable] == [linear_task.global_param_name]
+        assert index_trainable[0].slots == [("model.layers.0.linear.weight", (4, 4))]
 
         index = build_export_index(
             bridge,
@@ -506,11 +510,14 @@ class _OutputLayerMapping:
     allow_hf_name_mismatch = is_expert = False
     tp_group = etp_group = ep_group = pp_group = None
 
-    def __init__(self, hf_name: str, *, require_real_module: bool = False):
+    def __init__(self, hf_name: str, *, require_real_module: bool = False, fail_if_used: bool = False):
         self.hf_param = hf_name
         self._require_real_module = require_real_module
+        self._fail_if_used = fail_if_used
 
     def megatron_to_hf(self, weight, module):
+        if self._fail_if_used:
+            raise AssertionError("stale fallback mapping must not be used when registry lookup succeeds")
         if self._require_real_module:
             assert isinstance(module, torch.nn.Linear), f"expected real owning module, got {type(module)}"
         return {self.hf_param: weight}
@@ -556,10 +563,18 @@ def _pp2_tied_output_layer_worker(rank: int, port: int, result_q) -> None:
             {
                 "output_layer.weight": SimpleNamespace(
                     global_param_name="output_layer.weight",
-                    mapping=_OutputLayerMapping("lm_head.weight"),
+                    mapping=_OutputLayerMapping("lm_head.weight", fail_if_used=True),
                     megatron_module=SimpleNamespace(config=SimpleNamespace()),
                     param_weight=out_mod.weight,
-                )
+                ),
+                # F20 regression: trainable PLE only present in extra_local_tasks on PP1 must not
+                # append a mismatched placeholder row on PP0.
+                "decoder.layers.1.per_layer_embedding.ple_embedding.ngram_embedding.weight": SimpleNamespace(
+                    global_param_name="decoder.layers.1.per_layer_embedding.ple_embedding.ngram_embedding.weight",
+                    mapping=SimpleNamespace(num_shards=2, pp_group=None, megatron_to_hf=lambda *_a: {}),
+                    megatron_module=SimpleNamespace(config=SimpleNamespace()),
+                    param_weight=torch.zeros((4, 4), dtype=torch.bfloat16),
+                ),
             }
             if rank == 1
             else {}

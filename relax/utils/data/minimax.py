@@ -65,7 +65,7 @@ def render_agentic_prompt(
         return render(turns, context)
     if not previous_message or previous_message["role"] != "assistant" or not previous_message.get("tool_calls"):
         raise ValueError("MiniMax tool results must follow an assistant tool call.")
-    prompt, prefix, generation_prompt = render(turns, context + [previous_message])
+    prompt, prefix, generation_prompt = render(turns, [*context, previous_message])
     if not prompt.startswith(prefix):
         raise ValueError("MiniMax tool results changed the rendered assistant prefix.")
     # A truncated call needs its missing EOS in the masked observation, never in the sampled tokens.
