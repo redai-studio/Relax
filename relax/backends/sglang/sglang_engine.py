@@ -186,7 +186,6 @@ def remove_dead_router_worker(
 # TimeoutError instead of blocking rank-0 in ray.get() (and every other rank at
 # the downstream offload barrier) indefinitely.
 _GENRM_OFFLOAD_DRAIN_TIMEOUT_S = 120.0
-_GENRM_OFFLOAD_RELEASE_TIMEOUT_S = 120.0
 _SGLANG_HTTP_ATTEMPT_TIMEOUT_S = 30.0
 _MIN_HTTP_TIMEOUT_S = 1.0
 
@@ -251,6 +250,14 @@ def build_sglang_load_plan(server_args: dict, args) -> SGLangLoadPlan:
 
     model_path = maybe_resolve_s3_model_to_shm(model_source.uri, args)
     return SGLangLoadPlan(model_path=model_path, load_format=load_format, source=model_source)
+
+
+def _validate_frozen_ple_load(server_args: dict, hf_checkpoint: str) -> None:
+    option = "--rollout-load-frozen-ple-from-hf"
+    if server_args["load_format"] != "auto" or not server_args.get("enable_weights_cpu_backup"):
+        raise ValueError(f"{option} requires auto loading and SGLang weights CPU backup")
+    if os.path.realpath(server_args["model_path"]) != os.path.realpath(hf_checkpoint):
+        raise ValueError(f"{option} requires the policy engine to load --hf-checkpoint")
 
 
 def _apply_sglang_policy_load_plan(server_args: dict, args) -> dict:
@@ -1044,6 +1051,8 @@ class SGLangEngine(RayActor):
             if self._is_scaled_out:
                 server_args_dict = _materialize_scaled_out_s3_model(server_args_dict, self.args)
             server_args_dict = _apply_sglang_policy_load_plan(server_args_dict, self.args)
+            if self.is_policy_engine and getattr(self.args, "rollout_load_frozen_ple_from_hf", False):
+                _validate_frozen_ple_load(server_args_dict, self.args.hf_checkpoint)
             if self.args.train_backend == "fsdp_turbo" and not self.args.debug_rollout_only and self.is_policy_engine:
                 from relax.backends.fsdp_turbo.turbo_config_utils import get_turbo_sglang_model_override
 
@@ -2397,7 +2406,7 @@ class GenRMEngine(SGLangEngine):
                     connect_errors = 0
                     logger.info(f"Error flushing GenRM cache: {e}")
                 time.sleep(1)
-        return self._make_request("release_memory_occupation", timeout=_GENRM_OFFLOAD_RELEASE_TIMEOUT_S)
+        return self._make_request("release_memory_occupation", timeout=Envs.GENRM_OFFLOAD_RELEASE_TIMEOUT_S)
 
     def resume_memory_occupation(self, tags: list[str] | None = None):
         result = super().resume_memory_occupation(tags=tags)
@@ -2732,7 +2741,9 @@ def _compute_server_args(
         kwargs["enable_return_indexer_topk"] = True
     if args.fp16:
         kwargs["dtype"] = "float16"
-    skip_weight_sync = args.qwen_ple_skip_frozen_sync
+    skip_weight_sync = args.qwen_ple_skip_frozen_sync or (
+        is_policy_engine and getattr(args, "rollout_load_frozen_ple_from_hf", False)
+    )
     if args.offload_rollout and skip_weight_sync:
         # Training-only env overrides are not visible here. Preserve weights
         # whenever skipping is requested so they survive release/resume.

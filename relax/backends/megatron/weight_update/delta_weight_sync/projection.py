@@ -193,7 +193,9 @@ def _local_hf_ranges(
 
 
 def _is_ple_mapping(mapping: Any) -> bool:
-    return type(mapping).__name__ == "PLENGramEmbeddingMapping"
+    from ..bridge_converter import BridgeConverter
+
+    return type(mapping).__name__ == "PLENGramEmbeddingMapping" or BridgeConverter.is_ple_mapping(mapping)
 
 
 def build_export_index(
@@ -230,7 +232,9 @@ def build_export_index(
         local_by_norm = {
             _normalize_global_name(getattr(task, "global_param_name", None) or str(key)): task
             for key, task in extra_local_tasks.items()
-            if task is not None and getattr(task, "param_weight", None) is not None
+            if task is not None
+            and getattr(task, "param_weight", None) is not None
+            and not _is_ple_mapping(getattr(task, "mapping", None))
         }
         local_extra = sorted(name for name in local_by_norm if name not in seen)
         gathered_extra: list[Any] = [None] * torch.distributed.get_world_size(metadata_group)
@@ -289,10 +293,7 @@ def build_export_index(
         if norm_name in frozen_rows or name in frozen_rows:
             continue
         if _is_ple_mapping(mapping):
-            probe_error = NativeFullFallback(
-                f"Trainable PLE table {name} is not enabled in core delta sync; falling back to native FULL"
-            )
-            break
+            continue
         if param is None:
             if pp_world == 1 and norm_name not in extra_names:
                 continue

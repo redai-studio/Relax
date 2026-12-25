@@ -50,7 +50,7 @@ def arguments_module(monkeypatch):
             sys.modules[module_name] = original_module
         if utils_module is not None:
             if arguments_attr_was_set:
-                setattr(utils_module, "arguments", original_arguments_attr)
+                utils_module.arguments = original_arguments_attr
             elif hasattr(utils_module, "arguments"):
                 delattr(utils_module, "arguments")
 

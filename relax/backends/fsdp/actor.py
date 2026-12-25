@@ -19,7 +19,8 @@ from __future__ import annotations
 import hashlib
 import os
 import time
-from typing import Any, Callable, Mapping, Optional
+from collections.abc import Callable, Mapping
+from typing import Any, Optional
 
 import torch
 

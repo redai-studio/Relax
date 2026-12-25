@@ -3,9 +3,9 @@
 from typing import List, Optional
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 import torch.utils.checkpoint
+from torch import nn
 from torch.nn import LayerNorm
 from transformers.modeling_utils import PreTrainedModel
 

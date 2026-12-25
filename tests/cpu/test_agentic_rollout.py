@@ -519,7 +519,7 @@ class _RecordingTransferQueue:
 def _submit_batches(
     sink: _RecordingTransferQueue,
     *batches: TransferBatch,
-) -> list["asyncio.Task[None]"]:
+) -> list[asyncio.Task[None]]:
     return [
         asyncio.create_task(sink.async_put(data=groups, partition_id=partition_id, is_last=is_last))
         for partition_id, groups, is_last in batches
@@ -3710,7 +3710,7 @@ async def test_agentic_router_503_waits_once_without_losing_prefix(monkeypatch, 
     await task
 
     assert len(calls) == 2 and calls[0]["request_id"] == calls[1]["request_id"]
-    assert calls[0]["input_ids"] == calls[1]["input_ids"] == history + [300]
+    assert calls[0]["input_ids"] == calls[1]["input_ids"] == [*history, 300]
     assert calls[0]["sampling_params"] == calls[1]["sampling_params"] == {"max_new_tokens": 7}
     assert sleeps == [2.0]
     assert ir.pending_token_delta == [300, 7]
