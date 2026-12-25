@@ -25,7 +25,7 @@ except ImportError:
 legacy_repatch = load_megatron_adaptor()
 
 try:
-    import relax.models  # noqa
+    import relax.models  # noqa: F401
 except BaseException as e:
     print(f"failed to import relax.models, error={e}")
 
@@ -40,7 +40,7 @@ for _mod in filter(None, (m.strip() for m in Envs.RELAX_EXTRA_MODULES.split(",")
     except BaseException as e:
         print(f"failed to import RELAX_EXTRA_MODULES entry {_mod!r}, error={e}")
 
-from relax.utils.device import device_module  # noqa
+from relax.utils.device import device_module  # noqa: E402
 
 
 try:
