@@ -229,14 +229,38 @@ def _wrap_like_dtensor(template: torch.Tensor, local: torch.Tensor) -> torch.Ten
 
 
 @torch.no_grad()
-def _stage_offload_storage(t: torch.Tensor, seen_storages: set[int]) -> Optional[torch.UntypedStorage]:
-    """Queue an async D2H copy of ``t``'s storage; return the storage to free.
+def _stage_offload_storage(
+    t: torch.Tensor,
+    seen_storages: set[int],
+) -> tuple[torch.Tensor, torch.UntypedStorage, int] | None:
+    """Queue an async D2H copy of ``t``'s storage; return ``(local, storage, nbytes)``.
+
+    The tensor object, its device and its metadata are left untouched — only
+    the underlying allocation will be released after synchronization. That
+    distinction is the whole point: FSDP2's ``FSDPParam._sharded_param_data``
+    (the buffer ``all_gather_inputs`` reads) ALIASES the same storage as the
+    parameter's ``_local_tensor``, so resizing that one storage moves both
+    views together. Rebinding ``_local_tensor`` to a CPU tensor instead would
+    desynchronize them and the forward would silently keep reading the stale
+    pre-offload weights forever.
+
+    Reassigning ``param.data`` does not work either: ``.data`` on a DTensor
+    parameter returns a fresh alias whose ``_local_tensor`` is a different
+    object, so the write never reaches the parameter and the offload is a
+    no-op (the previous implementation freed exactly zero bytes under
+    ``fully_shard``).
+
+    The host copy is pinned and reused across sleep/wake cycles: pinned memory
+    lets the driver DMA straight from the device instead of staging through a
+    bounce buffer, and reusing the buffer avoids re-paying the page-locking
+    cost plus the transient 2x host peak a reallocation would cause. Mirrors
+    :class:`relax.backends.megatron.weight_update.train_offload._SelectiveOffloadStrategy`.
 
     Returns ``None`` when ``t`` is already on CPU, already offloaded, or shares
-    an underlying storage already staged in this pass. The caller must call
-    ``torch.cuda.synchronize()`` before calling ``storage.resize_(0)`` on the
-    returned storages so every queued D2H copy completes before its source
-    memory is reclaimed.
+    an underlying storage already staged in this pass. The caller must
+    synchronize every staged CUDA device before recording
+    ``local._relax_offload_bytes`` and calling ``storage.resize_(0)`` so every
+    queued D2H copy completes before its source memory is reclaimed.
     """
     local = _storage_carrier(t)
     if local.device.type == "cpu":
@@ -259,52 +283,26 @@ def _stage_offload_storage(t: torch.Tensor, seen_storages: set[int]) -> Optional
         cpu_data = torch.empty_like(local, device=torch.device("cpu"), pin_memory=_PIN_MEMORY)
         local._relax_cpu_data = cpu_data
     cpu_data.copy_(local, non_blocking=True)
-    local._relax_offload_bytes = nbytes
-    return storage
+    return local, storage, nbytes
 
 
 @torch.no_grad()
-def _offload_storage(t: torch.Tensor) -> None:
-    """Free ``t``'s device storage, keeping a pinned CPU copy of the bytes.
+def _onload_storage(t: torch.Tensor) -> torch.device | None:
+    """Reallocate ``t``'s device storage and restore it from the CPU copy.
 
-    The tensor object, its device and its metadata are left untouched — only
-    the underlying allocation is released. That distinction is the whole point:
-    FSDP2's ``FSDPParam._sharded_param_data`` (the buffer ``all_gather_inputs``
-    reads) ALIASES the same storage as the parameter's ``_local_tensor``, so
-    resizing that one storage moves both views together. Rebinding
-    ``_local_tensor`` to a CPU tensor instead would desynchronize them and the
-    forward would silently keep reading the stale pre-offload weights forever.
-
-    Reassigning ``param.data`` does not work either: ``.data`` on a DTensor
-    parameter returns a fresh alias whose ``_local_tensor`` is a different
-    object, so the write never reaches the parameter and the offload is a
-    no-op (the previous implementation freed exactly zero bytes under
-    ``fully_shard``).
-
-    The host copy is pinned and reused across sleep/wake cycles: pinned memory
-    lets the driver DMA straight from the device instead of staging through a
-    bounce buffer, and reusing the buffer avoids re-paying the page-locking
-    cost plus the transient 2x host peak a reallocation would cause. Mirrors
-    :class:`relax.backends.megatron.weight_update.train_offload._SelectiveOffloadStrategy`.
+    Returns the destination device when an async H2D copy was queued, or
+    ``None`` when ``t`` was not offloaded.
     """
-    storage = _stage_offload_storage(t, set())
-    if storage is not None:
-        torch.cuda.synchronize()
-        storage.resize_(0)
-
-
-@torch.no_grad()
-def _onload_storage(t: torch.Tensor) -> None:
-    """Reallocate ``t``'s device storage and restore it from the CPU copy."""
     local = _storage_carrier(t)
     nbytes = getattr(local, "_relax_offload_bytes", None)
     if nbytes is None:  # never offloaded by us
-        return
+        return None
     storage = local.untyped_storage()
     if storage.size() == 0:
         storage.resize_(nbytes)
     local.copy_(local._relax_cpu_data, non_blocking=True)
     del local._relax_offload_bytes
+    return local.device
 
 
 @torch.no_grad()
@@ -317,23 +315,32 @@ def offload_module_to_cpu(module: torch.nn.Module) -> None:
     contract the colocate owner state machine wants.
 
     Uses a two-phase batch (queue all async D2H copies into pinned host
-    buffers, synchronize once, then release every storage) so PCIe DMA
-    transfers pipeline instead of synchronizing per parameter.
+    buffers, synchronize each involved CUDA device once, then release every
+    storage) so PCIe DMA transfers pipeline instead of synchronizing per
+    parameter.
     """
     seen_storages: set[int] = set()
-    pending: list[torch.UntypedStorage] = []
+    pending: list[tuple[torch.Tensor, torch.UntypedStorage, int]] = []
+    devices: set[torch.device] = set()
     for p in module.parameters(recurse=True):
-        storage = _stage_offload_storage(p, seen_storages)
-        if storage is not None:
-            pending.append(storage)
+        staged = _stage_offload_storage(p, seen_storages)
+        if staged is not None:
+            pending.append(staged)
+            if staged[0].device.type == "cuda":
+                devices.add(staged[0].device)
     for b in module.buffers(recurse=True):
-        storage = _stage_offload_storage(b, seen_storages)
-        if storage is not None:
-            pending.append(storage)
+        staged = _stage_offload_storage(b, seen_storages)
+        if staged is not None:
+            pending.append(staged)
+            if staged[0].device.type == "cuda":
+                devices.add(staged[0].device)
     if pending:
-        torch.cuda.synchronize()
-        for storage in pending:
+        for dev in devices:
+            torch.cuda.synchronize(dev)
+        for local, storage, nbytes in pending:
+            local._relax_offload_bytes = nbytes
             storage.resize_(0)
+        pending.clear()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
@@ -346,12 +353,17 @@ def onload_module_to_device(module: torch.nn.Module, device: torch.device) -> No
     storages actually live: offload never moved the tensors, so they come back
     exactly where they were.
     """
+    devices: set[torch.device] = set()
     for p in module.parameters(recurse=True):
-        _onload_storage(p)
+        dev = _onload_storage(p)
+        if dev is not None and dev.type == "cuda":
+            devices.add(dev)
     for b in module.buffers(recurse=True):
-        _onload_storage(b)
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
+        dev = _onload_storage(b)
+        if dev is not None and dev.type == "cuda":
+            devices.add(dev)
+    for dev in devices:
+        torch.cuda.synchronize(dev)
 
 
 @torch.no_grad()
@@ -367,7 +379,7 @@ def offload_optimizer_to_cpu(optimizer: torch.optim.Optimizer) -> None:
     Reusing pinned host buffers across sleep/wake cycles avoids per-step
     pageable host allocations and enables pipelined async D2H/H2D DMA.
     """
-    cache: Optional[dict[torch.Tensor, dict[object, torch.Tensor]]] = getattr(
+    cache: dict[torch.Tensor, dict[object, torch.Tensor]] | None = getattr(
         optimizer, "_relax_pinned_state_cache", None
     )
     if cache is None:
@@ -375,6 +387,7 @@ def offload_optimizer_to_cpu(optimizer: torch.optim.Optimizer) -> None:
         optimizer._relax_pinned_state_cache = cache
 
     pending: list[tuple[dict, object, torch.Tensor, torch.Tensor]] = []
+    devices: set[torch.device] = set()
     for param, state in optimizer.state.items():
         param_cache = cache.get(param)
         for key, val in state.items():
@@ -397,12 +410,17 @@ def offload_optimizer_to_cpu(optimizer: torch.optim.Optimizer) -> None:
                 param_cache[key] = cpu_buf
             cpu_buf.copy_(local, non_blocking=True)
             pending.append((state, key, val, cpu_buf))
+            if local.device.type == "cuda":
+                devices.add(local.device)
 
     if pending:
-        torch.cuda.synchronize()
+        for dev in devices:
+            torch.cuda.synchronize(dev)
         for state, key, val, cpu_buf in pending:
             state[key] = _wrap_like_dtensor(val, cpu_buf)
-        if torch.cuda.is_available():
+        pending.clear()
+        del val, local
+        if devices:
             torch.cuda.empty_cache()
 
 
@@ -410,31 +428,53 @@ def offload_optimizer_to_cpu(optimizer: torch.optim.Optimizer) -> None:
 def onload_optimizer_to_device(optimizer: torch.optim.Optimizer, device: torch.device) -> None:
     """Restore optimizer state tensors from CPU onto ``device``.
 
-    Preserves 0-D CPU ``step`` counters created by non-capturable ``AdamW``
-    (moving them to CUDA adds needless host syncs) while copying sharded state
-    tensors back asynchronously from their pinned host buffers.
+    Preserves 0-D CPU ``step`` counters created by non-capturable/non-fused
+    ``AdamW`` (moving them to CUDA adds needless host syncs), while restoring
+    ``step`` onto ``device`` for ``capturable`` / ``fused`` parameter groups
+    (or any ``step`` previously offloaded from a device) alongside all sharded
+    state tensors.
     """
     target = torch.device(device)
     if target.type == "cuda" and target.index is None:
         target = torch.device("cuda", torch.cuda.current_device())
 
-    moved = False
-    for state in optimizer.state.values():
+    cuda_step_param_ids = {
+        id(param)
+        for group in optimizer.param_groups
+        if group.get("capturable") or group.get("fused")
+        for param in group["params"]
+    }
+    cache: dict[torch.Tensor, dict[object, torch.Tensor]] | None = getattr(
+        optimizer, "_relax_pinned_state_cache", None
+    )
+
+    sync_devices: set[torch.device] = set()
+    for param, state in optimizer.state.items():
+        cached_param_state = cache.get(param) if cache is not None else None
         for key, val in state.items():
             if not isinstance(val, torch.Tensor):
                 continue
-            if key == "step" and val.ndim == 0 and val.device.type == "cpu":
-                continue
             local = _storage_carrier(val)
+            if (
+                key == "step"
+                and local.ndim == 0
+                and local.device.type == "cpu"
+                and id(param) not in cuda_step_param_ids
+                and (cached_param_state is None or key not in cached_param_state)
+            ):
+                continue
             if local.device == target:
                 continue
             gpu_buf = torch.empty_like(local, device=target)
             gpu_buf.copy_(local, non_blocking=True)
             state[key] = _wrap_like_dtensor(val, gpu_buf)
-            moved = True
+            if target.type == "cuda":
+                sync_devices.add(target)
+            if local.device.type == "cuda":
+                sync_devices.add(local.device)
 
-    if moved and target.type == "cuda":
-        torch.cuda.synchronize()
+    for dev in sync_devices:
+        torch.cuda.synchronize(dev)
 
 
 # ---------------------------------------------------------------------------
