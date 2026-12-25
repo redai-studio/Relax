@@ -14,7 +14,7 @@ import random
 import threading
 import time
 import uuid
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
 from typing import Any
 
@@ -282,6 +282,9 @@ class _EngineInitRecord:
     router_cleanup: RouterWorkerCleanup | None = None
     router_removed: bool = False
     dcs_unregistered: bool = False
+    # Only the manager owns this lock. It is never sent to the engine actor.
+    cleanup_lock: threading.Lock = dataclasses.field(default_factory=threading.Lock, repr=False, compare=False)
+    retry_coordinator_url: str | None = None
 
     @property
     def actor_confirmed_dead(self) -> bool:
@@ -798,7 +801,7 @@ class EngineGroup:
             if engine is not None:
                 external = self.external_proxies and self.args.fully_async
                 if external and server is not None:
-                    server.unregister_external_engine(self.args.coordinator_url, self.engine_init_records[i], engine)
+                    server.retire_external_proxy(self.args.coordinator_url, self.engine_init_records[i], engine)
                 try:
                     ray.get(engine.shutdown.remote(), timeout=10)
                 except Exception as e:
@@ -857,48 +860,91 @@ class RolloutServer:
     model_name: str = "default"
     # Keep the same record after the proxy or group disappears so retries see both confirmations.
     external_dcs_owners: dict[str, tuple[int, _EngineInitRecord]] = dataclasses.field(default_factory=dict)
+    closing: bool = False
 
     def reserve_external_dcs(self, rank: int, record: _EngineInitRecord) -> None:
         """Reserve before the RPC because DCS may register an engine even if its reply is lost."""
         self.external_dcs_owners[record.router_url] = (rank, record)
 
-    def _remove_external_router_worker(self, record: _EngineInitRecord, engine: ActorHandle | None) -> bool:
-        if record.pending_router_registration:
-            # Registration failed before the first Router RPC.
-            return True
-        cleanup = record.router_cleanup
-        if engine is None:
-            return remove_dead_router_worker(f"http://{self.router_ip}:{self.router_port}", record.router_url, cleanup)
-        if engine._actor_id.hex() != cleanup.actor_id:
+    def remove_external_router_worker(
+        self,
+        record: _EngineInitRecord,
+        engine: ActorHandle | None = None,
+        *,
+        timeout: float = 10.0,
+        force: bool = False,
+    ) -> bool:
+        """Stop routing this generation without changing the training topology."""
+        deadline = time.monotonic() + timeout
+        if not record.cleanup_lock.acquire(timeout=timeout):
             return False
         try:
-            removal = engine.unregister_from_router.remote(wait_for_removal=True, timeout=10)
-            return ray.get(removal, timeout=15) is True
-        except Exception as error:
-            logger.warning("External Router removal deferred for %s (%s)", record.router_url, type(error).__name__)
-            return False
+            if record.router_removed:
+                return True
+            owner = self.external_dcs_owners.get(record.router_url)
+            if owner is None or owner[1] is not record:
+                return False
+            cleanup = record.router_cleanup
+            if record.pending_router_registration:
+                record.router_removed = True  # No Router RPC was submitted.
+                return True
+            if engine is not None and engine._actor_id.hex() != cleanup.actor_id:
+                return False
+            # Engines returning only a boolean manage their own registration while alive.
+            if engine is not None and not cleanup.worker_id and not cleanup.registration_uncertain:
+                try:
+                    remaining = max(0.0, deadline - time.monotonic())
+                    removal = engine.unregister_from_router.remote(wait_for_removal=True, timeout=remaining)
+                    record.router_removed = ray.get(removal, timeout=remaining) is True
+                    return record.router_removed
+                except ray.exceptions.RayActorError:
+                    pass  # The external HTTP worker can outlive its Ray actor.
+                except Exception as error:
+                    logger.warning(
+                        "External Router removal deferred for %s (%s)", record.router_url, type(error).__name__
+                    )
+                    return False
+            record.router_removed = remove_dead_router_worker(
+                f"http://{self.router_ip}:{self.router_port}",
+                record.router_url,
+                cleanup,
+                timeout=deadline - time.monotonic(),
+                force=force,
+            )
+            return record.router_removed
+        finally:
+            record.cleanup_lock.release()
 
     def unregister_external_engine(
-        self, coordinator_url: str, record: _EngineInitRecord, engine: ActorHandle | None = None
+        self,
+        coordinator_url: str,
+        record: _EngineInitRecord,
+        engine: ActorHandle | None = None,
+        *,
+        force: bool = False,
     ) -> bool:
-        """Release this generation only after Router removal and DCS deregistration."""
-        if record.dcs_unregistered:
-            return True
-        url = record.router_url
-        owner = self.external_dcs_owners.get(url)
-        if owner is None or owner[1] is not record:
+        """Share both confirmations across concurrent recovery and scale-in."""
+        if not record.router_removed and not self.remove_external_router_worker(record, engine, force=force):
             return False
-        if not record.router_removed:
-            if not self._remove_external_router_worker(record, engine):
+        with record.cleanup_lock:
+            if record.dcs_unregistered:
+                return True
+            url = record.router_url
+            owner = self.external_dcs_owners.get(url)
+            if owner is None or owner[1] is not record:
                 return False
-            record.router_removed = True
-        if not _unregister_rollout_dcs(coordinator_url, owner[0], record.router_cleanup.actor_id):
-            return False
-        if self.external_dcs_owners.get(url) is not owner:
-            return False
-        record.dcs_unregistered = True
-        del self.external_dcs_owners[url]
-        return True
+            if not _unregister_rollout_dcs(coordinator_url, owner[0], record.router_cleanup.actor_id):
+                return False
+            if self.external_dcs_owners.get(url) is not owner:
+                return False
+            record.dcs_unregistered = True
+            del self.external_dcs_owners[url]
+            return True
+
+    def retire_external_proxy(self, coordinator_url: str, record: _EngineInitRecord, engine=None) -> None:
+        """Keep failed cleanup retryable after recovery drops the group."""
+        if not self.unregister_external_engine(coordinator_url, record, engine):
+            record.retry_coordinator_url = coordinator_url
 
     @property
     def engines(self):
@@ -953,6 +999,10 @@ class RolloutServer:
 
     def recover(self):
         """Recover dead engines across all active groups, overlapping init."""
+        # A new registration also has no group until publication. Retry only retired proxies.
+        for _, record in list(self.external_dcs_owners.values()):
+            if record.retry_coordinator_url is not None:
+                self.unregister_external_engine(record.retry_coordinator_url, record)
         groups = list(self.engine_groups)
         dead_per_group = [[i for i, engine in enumerate(g.all_engines) if engine is None] for g in groups]
 
@@ -1014,8 +1064,8 @@ class RolloutServer:
                     # A health monitor may already have dropped the proxy handle.
                     for slot in dead_per_group[g_idx]:
                         record = g.engine_init_records.get(slot)
-                        if record is not None and not record.dcs_unregistered:
-                            self.unregister_external_engine(g.args.coordinator_url, record)
+                        if record is not None and not record.dcs_unregistered and record.retry_coordinator_url is None:
+                            self.retire_external_proxy(g.args.coordinator_url, record)
                 failed_indices = g.healthcheck_engines()
                 if failed_indices:
                     logger.warning(
@@ -1685,15 +1735,17 @@ class RolloutManager(ReloadableMixin):
         if not self.servers:
             return
 
+        deadline = time.monotonic() + timeout
         all_engines = []
+        registrations = []
         for srv in self.servers.values():
+            srv.closing = True
+            owners = list(getattr(srv, "external_dcs_owners", {}).values())
+            registrations.extend((srv, record) for _, record in owners)
             for group in srv.engine_groups:
                 for engine in group.all_engines:
                     if engine is not None:
                         all_engines.append(engine)
-
-        if not all_engines:
-            return
 
         logger.info(f"[Shutdown] Shutting down {len(all_engines)} SGLang engine(s)...")
 
@@ -1707,9 +1759,18 @@ class RolloutManager(ReloadableMixin):
             except Exception as e:
                 logger.warning(f"[Shutdown] Failed to call shutdown on engine: {e}")
 
-        # Bound the whole batch so router cleanup can finish before the driver's
-        # signal-exit watchdog, even when every engine is unresponsive.
-        deadline = time.monotonic() + timeout
+        # External workers outlive their actors. Clean up even detached registrations
+        # while native shutdown RPCs run, sharing one deadline across the batch.
+        def remove_route(pair):
+            srv, record = pair
+            remaining = max(0.0, deadline - time.monotonic())
+            if not srv.remove_external_router_worker(record, timeout=remaining):
+                logger.warning("Could not confirm external Router removal during shutdown: %s", record.router_url)
+
+        if registrations:
+            with ThreadPoolExecutor() as pool:
+                list(pool.map(remove_route, registrations))
+
         for engine, ref in shutdown_refs:
             try:
                 ray.get(ref, timeout=max(0.0, deadline - time.monotonic()))
@@ -2191,6 +2252,7 @@ class RolloutManager(ReloadableMixin):
             return engines, self.rollout_engine_lock, (srv.num_new_engines if srv else 0), gpu_counts, gpu_offsets
 
         srv.recover()
+        self._stop_removed_monitors()
         return (
             srv.engines,
             self.rollout_engine_lock,
@@ -3102,9 +3164,11 @@ class RolloutManager(ReloadableMixin):
         async def rollback():
             # External shutdown waits for queued RPCs without stopping the remote HTTP worker.
             await self._rollback_engines([engine for engine, _ in new_pairs] + failed_engine_actors)
-            for engine, record in new_pairs:
-                if record.router_url in srv.external_dcs_owners:
-                    await self._clear_external_owner(srv, record, request, engine)
+            registered = [
+                (engine, record) for engine, record in new_pairs if record.router_url in srv.external_dcs_owners
+            ]
+            if registered:
+                await self._clear_external_owners(srv, registered, request)
 
         try:
             request.update_status(ScaleOutStatus.CONNECTING)
@@ -3125,7 +3189,7 @@ class RolloutManager(ReloadableMixin):
 
                 url = f"http://{_wrap_ipv6(host)}:{port}"
                 previous = srv.external_dcs_owners.get(url)
-                if previous and not await self._clear_external_owner(srv, previous[1], request):
+                if previous and not await self._clear_external_owners(srv, [(None, previous[1])], request):
                     request.failed_engines.append(f"input_{i}")
                     category = ScaleOutFailureCategory.DCS_REGISTRATION_FAILED
                     failure_reasons.append(ScaleOutFailure(category, "Previous Router or DCS removal not confirmed"))
@@ -3371,19 +3435,31 @@ class RolloutManager(ReloadableMixin):
         async def register_router(slot, engine):
             record = engine_init_pairs[slot][1] if engine_init_pairs else None
             if record is None or record.router_cleanup is None:
+                if srv.closing:
+                    return False
                 return await engine.register_to_router.remote()
-            # Even a failed RPC can leave an accepted Router registration.
-            record.pending_router_registration = False
-            cleanup = record.router_cleanup
-            cleanup.registration_uncertain = True
-            result = await engine.register_to_router.remote()
-            if not isinstance(result, RouterWorkerCleanup):
-                cleanup.registration_uncertain = result is not True
-                return result
-            if result.actor_id != cleanup.actor_id:
+            # Shutdown waits for this RPC's worker ID within its existing deadline.
+            # Never block the event loop if shutdown has already claimed this record.
+            if not record.cleanup_lock.acquire(blocking=False):
                 return False
-            record.router_cleanup = result
-            return True
+            try:
+                if srv.closing:
+                    return False
+                record.pending_router_registration = False
+                cleanup = record.router_cleanup
+                cleanup.registration_uncertain = True
+                result = await engine.register_to_router.remote()
+                if isinstance(result, RouterWorkerCleanup):
+                    if result.actor_id != cleanup.actor_id:
+                        return False
+                    record.router_cleanup = result
+                    return not result.registration_uncertain
+                cleanup.registration_uncertain = result is None
+                if result is False:
+                    record.router_removed = True  # Definitive rejection, nothing was queued.
+                return result
+            finally:
+                record.cleanup_lock.release()
 
         try:
             register_router_handles = [register_router(i, e) for i, e in enumerate(engines) if e is not None]
@@ -3392,6 +3468,8 @@ class RolloutManager(ReloadableMixin):
                 if not all(result is True for result in register_results):
                     rejected_count = sum(result is not True for result in register_results)
                     raise RuntimeError(f"Router rejected {rejected_count} engine(s)")
+            if srv.closing:
+                raise RuntimeError("Rollout server is shutting down")
             logger.info(f"{log_prefix} {replica_str}: router registration completed")
         except Exception as e:
             logger.error(f"{log_prefix} {replica_str}: router registration failed: {e}")
@@ -3424,11 +3502,7 @@ class RolloutManager(ReloadableMixin):
         for record in engine_group.engine_init_records.values():
             record.pending_router_registration = False
 
-        # Step 6: Add to server
-        srv.engine_groups.append(engine_group)
-        engine_group.num_new_engines = 0
-
-        # Step 7: Register health monitor
+        # Start the monitor before publishing the group so a startup failure can roll back cleanly.
         if self.args.use_fault_tolerance and not getattr(self.args, "inference_recovery", False):
             on_actor_dead = (
                 engine_group.cleanup_confirmed_dead_engine if engine_group.uses_elastic_registry_cleanup() else None
@@ -3437,6 +3511,8 @@ class RolloutManager(ReloadableMixin):
             monitor.start()
             self._health_monitors.append(monitor)
 
+        engine_group.num_new_engines = 0
+        srv.engine_groups.append(engine_group)
         logger.info(
             f"{log_prefix} {replica_str}: fully registered. "
             f"Total engine_groups: {len(srv.engine_groups)}, "
@@ -4777,22 +4853,29 @@ class RolloutManager(ReloadableMixin):
             await asyncio.sleep(min(1.0, remaining))
         return True
 
-    async def _clear_external_owner(
+    async def _clear_external_owners(
         self,
         srv: RolloutServer,
-        record: _EngineInitRecord,
+        pairs: list[tuple[ActorHandle | None, _EngineInitRecord]],
         request: ScaleOutRequest,
-        engine: ActorHandle | None = None,
     ) -> bool:
-        """Fence serialized scale-out cleanup just like scale-in, even without a live group."""
+        """Stop routing the entire batch before waiting. Only DCS changes need the training fence."""
+        await asyncio.gather(
+            *(asyncio.to_thread(srv.remove_external_router_worker, record, engine) for engine, record in pairs)
+        )
         with self._engine_lifecycle_lock:
             self._external_dcs_removing = True
         try:
             remaining = request.timeout_secs - (time.time() - request.created_at)
-            if not await self._wait_for_weight_update(remaining):
-                return False
-            return await asyncio.to_thread(srv.unregister_external_engine, self.args.coordinator_url, record, engine)
+            ready = [record for _, record in pairs if record.router_removed]
+            if ready and await self._wait_for_weight_update(remaining):
+                for record in ready:
+                    await asyncio.to_thread(srv.unregister_external_engine, self.args.coordinator_url, record)
+            return all(record.dcs_unregistered for _, record in pairs)
         finally:
+            for _, record in pairs:
+                if not record.dcs_unregistered:
+                    record.retry_coordinator_url = self.args.coordinator_url
             with self._engine_lifecycle_lock:
                 self._external_dcs_removing = False
 
@@ -4894,7 +4977,9 @@ class RolloutManager(ReloadableMixin):
 
             request.update_status(ScaleInStatus.REMOVING)
             for rank, record in detached.values():
-                if await asyncio.to_thread(srv.unregister_external_engine, self.args.coordinator_url, record):
+                if await asyncio.to_thread(
+                    srv.unregister_external_engine, self.args.coordinator_url, record, force=request.force
+                ):
                     removed.append(f"engine_{rank}")
                 else:
                     failed.append(f"engine_{rank}")
@@ -5024,6 +5109,7 @@ class RolloutManager(ReloadableMixin):
             engine_infos,
             timeout=drain_timeout,
             force=force,
+            srv=srv,
         )
 
         removal_targets = [
@@ -5086,7 +5172,9 @@ class RolloutManager(ReloadableMixin):
         self._cleanup_engine_groups(srv)
         return removed, failed
 
-    async def _drain_engines(self, engine_infos: list, timeout: float, force: bool) -> tuple[list, list[str]]:
+    async def _drain_engines(
+        self, engine_infos: list, timeout: float, force: bool, srv: RolloutServer | None = None
+    ) -> tuple[list, list[str]]:
         """Remove all engines from the router, then wait once for the drain
         period.
 
@@ -5106,34 +5194,31 @@ class RolloutManager(ReloadableMixin):
             slot = node0_idx * group.nodes_per_engine
             record = group.engine_init_records.get(slot)
             tracked = group.requires_dcs_confirmation()
-            if engine is None:
-                if tracked and (record is None or record.router_cleanup is None):
+            if tracked:
+                if record is None or record.router_cleanup is None:
                     raise RuntimeError(f"Missing registration for {engine_id}")
+                if engine is not None and record.router_cleanup.actor_id != engine._actor_id.hex():
+                    raise RuntimeError(f"Actor identity changed for {engine_id}")
+                if record.router_removed:
+                    return
+
+            router_removal_timeout = max(5.0, min(timeout, 30.0))
+            if tracked and group.external_proxies:
+                removed = await asyncio.to_thread(
+                    srv.remove_external_router_worker, record, engine, timeout=router_removal_timeout
+                )
+            elif engine is None:
                 if record is not None and (tracked or record.cleanup_pending) and not record.router_removed:
                     router_removed, _ = await asyncio.to_thread(group.cleanup_dead_elastic_registrations, slot)
                     if not router_removed:
                         raise RuntimeError(f"Dead engine Router cleanup is incomplete for {engine_id}")
                     record.router_removed = True
                 return
-
-            if tracked:
-                if (
-                    record is None
-                    or record.router_cleanup is None
-                    or record.router_cleanup.actor_id != engine._actor_id.hex()
-                ):
-                    raise RuntimeError(f"Missing registration for {engine_id}")
-                if record.router_removed:
-                    return
-
-            router_removal_timeout = max(5.0, min(timeout, 30.0))
-            removed = await asyncio.wait_for(
-                engine.unregister_from_router.remote(
-                    wait_for_removal=True,
-                    timeout=router_removal_timeout,
-                ),
-                timeout=router_removal_timeout + 5.0,
-            )
+            else:
+                removed = await asyncio.wait_for(
+                    engine.unregister_from_router.remote(wait_for_removal=True, timeout=router_removal_timeout),
+                    timeout=router_removal_timeout + 5.0,
+                )
             if not removed:
                 raise RuntimeError(f"Router did not remove engine {engine_id}")
             if tracked:
@@ -5236,6 +5321,21 @@ class RolloutManager(ReloadableMixin):
             logger.warning(f"[ScaleIn] Failed to unregister DCS for engine {engine_id}: {e}")
         await self._shutdown_engine_actors(group, engine_id, live_actors, shutdown_timeout)
 
+    def _stop_removed_monitors(self, removed_groups=()) -> None:
+        """Recovery can drop an external group without going through scale-in."""
+        with self._engine_lifecycle_lock:
+            stopped = []
+            for monitor in self._health_monitors:
+                group = monitor._engine_group
+                if any(group is removed for removed in removed_groups) or (
+                    group.external_proxies and all(engine is None for engine in group.all_engines)
+                ):
+                    stopped.append(monitor)
+            for monitor in stopped:
+                self._health_monitors.remove(monitor)
+        for monitor in stopped:
+            monitor.stop()
+
     def _cleanup_engine_groups(self, srv) -> None:
         with self._engine_lifecycle_lock:
             groups_to_remove = [
@@ -5249,23 +5349,11 @@ class RolloutManager(ReloadableMixin):
                     or not any(record.cleanup_pending for record in group.engine_init_records.values())
                 )
             ]
-            monitors_to_remove = [
-                monitor
-                for monitor in self._health_monitors
-                if any(monitor._engine_group is group for group in groups_to_remove)
-                or (
-                    monitor._engine_group.external_proxies
-                    and all(engine is None for engine in monitor._engine_group.all_engines)
-                )
-            ]
             for group in groups_to_remove:
                 group.lifecycle_status = EngineGroupLifecycle.REMOVING
                 srv.engine_groups.remove(group)
-            for monitor in monitors_to_remove:
-                self._health_monitors.remove(monitor)
 
-        for monitor in monitors_to_remove:
-            monitor.stop()
+        self._stop_removed_monitors(groups_to_remove)
 
         for group in groups_to_remove:
             if group.pg is not None:

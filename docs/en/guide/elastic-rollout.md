@@ -248,7 +248,7 @@ Ray-native and external engines follow the same startup sequence.
 2. Copy weights from a healthy seed engine of the same model using remote instance weight sync. Relax prefers initial engines. If no suitable seed is available or the transfer fails, the new engine does not join the Router.
 3. Register the engine with DCS while still holding the weight update lock from the seed copy. This ensures that the next training update includes the new engine. Release the lock before registering with the Router. Once the Router accepts the engine, add its group to the model's rollout server.
 
-If registration fails, Relax rolls back the new group. In fully async mode, this includes any engines the Router already accepted. Relax confirms that the old Router no longer routes requests to an address, then deregisters the corresponding rank and actor ID from DCS. Another model can reuse the address only after both steps succeed. With Router 0.3 or later, Relax checks the actor ID before removing a worker and waits for a pending registration when the Router has returned a worker ID.
+If registration fails in fully async mode, Relax stops routing to the whole batch before waiting for any ongoing weight update. It then removes each confirmed rank and actor ID from DCS. Another model can reuse the address only after both steps succeed. Relax checks the actor label on the Router worker. Router 0.2.x uses the URL as the worker ID. Router 0.3+ returns a separate ID.
 
 ### Weight Sync Precheck
 
@@ -376,7 +376,9 @@ Scale-in follows these principles:
 In fully async mode, an external engine can keep serving requests after its Ray proxy exits. If scale-in, recovery or rollback cannot confirm removal from the Router or DCS, Relax reserves the address for the original model. Retry scale-in on that model with the original address in `engine_urls`. Once the Router confirms removal, `GET /rollout/engines` reports any retained proxy as `draining` and excludes it from the active replica count.
 
 ::: warning
-Scale-in, rollback and reconnection wait for ongoing weight updates before changing DCS membership. If recovery completes deregistration while scale-in waits, the pending request reuses that confirmation. If the wait times out, the address stays reserved. A lost Router registration response also keeps the address reserved while the registration outcome is unknown. Retry on the original model.
+Scale-in, rollback and reconnection wait for ongoing weight updates before changing DCS membership. Recovery retries unfinished cleanup, and concurrent requests share the result. Shutdown also removes routes for external workers without stopping their HTTP processes.
+
+If the Router registration reply is lost and there is no worker ID, a temporarily empty worker list cannot rule out a queued registration. Retry on the original model. If you have verified that no registration is pending, use `scale_in` with the original `engine_urls` and `force=true`. This releases an uncertain registration only after a successful lookup finds no matching worker. It never overrides a known pending job, an ownership mismatch or a failed lookup. DCS must still confirm removal.
 :::
 
 ______________________________________________________________________

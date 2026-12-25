@@ -399,6 +399,52 @@ def test_external_rollback_waits_for_pending_router_add(monkeypatch, sglang_engi
     assert requests.deletes == (["http://router:30000/workers/w"] if finishes else [])
 
 
+def test_force_cannot_remove_a_delayed_add_or_an_unverified_worker(monkeypatch, sglang_engine_module):
+    url = "http://worker:8000"
+    worker = {"id": "pending", "url": url, "metadata": {"relax_actor_id": "owner"}}
+    requests = _RouterRequests(worker_lists=[[{}], [worker]])
+    monkeypatch.setattr(sglang_engine_module, "requests", requests)
+    monkeypatch.setattr(sglang_engine_module, "time", _Clock())
+    get = requests.get
+
+    def registering(endpoint, timeout):
+        if endpoint.endswith("/workers"):
+            return get(endpoint)
+        return _Response(200, {"job_status": {"job_type": "AddWorker", "status": "processing"}})
+
+    monkeypatch.setattr(requests, "get", registering)
+    state = sglang_engine_module.RouterWorkerCleanup("owner", external_proxy=True, registration_uncertain=True)
+    remove = sglang_engine_module.remove_dead_router_worker
+    assert not remove("http://router:30000", url, state, force=True)
+    assert not remove("http://router:30000", url, state, force=True)
+    assert state.worker_id == "pending"
+    assert not remove("http://router:30000", url, state, timeout=1, force=True)
+    assert not requests.deletes
+
+
+@pytest.mark.parametrize("version", ["0.2.3", "0.2.4"])
+def test_external_legacy_router_uses_tagged_url_and_confirms_removal(monkeypatch, sglang_engine_module, version):
+    url = "http://worker:8000"
+    requests = _RouterRequests(worker_id=None)
+    monkeypatch.setattr(sglang_engine_module.sglang_router, "__version__", version)
+    monkeypatch.setattr(sglang_engine_module, "requests", requests)
+    monkeypatch.setattr(sglang_engine_module, "time", _Clock())
+
+    def accept(endpoint, json, timeout):
+        worker = {"id": url, "url": url, "metadata": json.get("labels", {})}
+        requests.worker_lists = [[worker], [worker], []]
+        return _Response(202)
+
+    monkeypatch.setattr(requests, "post", accept)
+    engine = _make_engine(sglang_engine_module)
+    engine._external_proxy = True
+    registration = engine.register_to_router()
+    assert registration.worker_id == url
+    assert sglang_engine_module.remove_dead_router_worker("http://router:30000", url, registration)
+    assert requests.deletes == ["http://router:30000/workers/http%3A%2F%2Fworker%3A8000"]
+    assert requests.worker_lists == [[]]
+
+
 @pytest.mark.parametrize("actor_id", ["replacement-actor", "other"])
 def test_external_cleanup_uses_physical_id_only_for_owned_dp_ranks(monkeypatch, sglang_engine_module, actor_id):
     ranks = [
@@ -406,6 +452,9 @@ def test_external_cleanup_uses_physical_id_only_for_owned_dp_ranks(monkeypatch, 
         {"url": "http://worker:8000@1", "metadata": {"relax_actor_id": actor_id}},
     ]
     requests = _RouterRequests(worker_lists=[ranks, ranks[1:], []])
+    get = requests.get
+    # The physical ID still accepts DELETE after the Router has discarded the completed job.
+    monkeypatch.setattr(requests, "get", lambda url, timeout: get(url) if url.endswith("/workers") else _Response(404))
     monkeypatch.setattr(sglang_engine_module, "requests", requests)
     monkeypatch.setattr(sglang_engine_module, "time", _Clock())
     engine = _make_engine(sglang_engine_module)
