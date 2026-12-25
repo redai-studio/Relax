@@ -2038,6 +2038,91 @@ async def test_admission_coordinator_grants_waiters_in_global_fifo_order() -> No
     assert third["action"] == AdmissionAction.ADMIT.value
 
 
+@pytest.mark.parametrize("cancel_before_grant", [True, False])
+async def test_admission_cancelled_rpc_does_not_strand_capacity(cancel_before_grant: bool) -> None:
+    _, coordinator = _admission_coordinator()
+    owner = await coordinator.acquire({"ticket_id": "owner", "reservation_tokens": 100})
+    abandoned = asyncio.create_task(coordinator.acquire({"ticket_id": "lost", "reservation_tokens": 100}))
+    successor = asyncio.create_task(coordinator.acquire({"ticket_id": "next", "reservation_tokens": 100}))
+    await _wait_until(lambda: len(coordinator._waiters) == 2)
+    try:
+        # Both operations run before the waiting coroutine can resume.
+        if cancel_before_grant:
+            abandoned.cancel()
+        await coordinator.release(owner["lease_id"])
+        if not cancel_before_grant:
+            abandoned.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await abandoned
+        decision = await asyncio.wait_for(successor, 1)
+        assert decision["action"] == AdmissionAction.ADMIT.value
+        await coordinator.release(decision["lease_id"])
+        assert coordinator._state.reserved == 0
+    finally:
+        for task in (abandoned, successor):
+            task.cancel()
+        await asyncio.gather(abandoned, successor, return_exceptions=True)
+
+
+async def test_admission_cancelled_rpc_preserves_live_retry() -> None:
+    _, coordinator = _admission_coordinator()
+    owner = await coordinator.acquire({"ticket_id": "owner", "reservation_tokens": 100})
+    request = {"ticket_id": "retry", "reservation_tokens": 100}
+    original = asyncio.create_task(coordinator.acquire(request))
+    retry = asyncio.create_task(coordinator.acquire(request))
+    await asyncio.sleep(0)
+    original.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await original
+    await coordinator.release(owner["lease_id"])
+    decision = await asyncio.wait_for(retry, 1)
+    assert decision["action"] == AdmissionAction.ADMIT.value
+    assert coordinator._state.reserved == 100
+    await coordinator.release(decision["lease_id"])
+    assert coordinator._state.reserved == 0
+
+
+async def test_admission_retry_collects_grant_before_cancelled_rpc_resumes() -> None:
+    _, coordinator = _admission_coordinator()
+    owner = await coordinator.acquire({"ticket_id": "owner", "reservation_tokens": 100})
+    request = {"ticket_id": "retry", "reservation_tokens": 100}
+    original = asyncio.create_task(coordinator.acquire(request))
+    await _wait_until(lambda: "retry" in coordinator._waiters)
+    await coordinator.release(owner["lease_id"])
+    decision = await coordinator.acquire(request)
+    original.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await original
+    assert coordinator._state.reserved == 100
+    await coordinator.release(decision["lease_id"])
+    assert coordinator._state.reserved == 0
+
+
+async def test_admission_cancelled_ticket_rejoins_at_tail_on_retry() -> None:
+    _, coordinator = _admission_coordinator()
+    owner = await coordinator.acquire({"ticket_id": "owner", "reservation_tokens": 100})
+
+    def queue(ticket_id):
+        return asyncio.create_task(coordinator.acquire({"ticket_id": ticket_id, "reservation_tokens": 100}))
+
+    head, lost, other = queue("head"), queue("lost"), queue("other")
+    await _wait_until(lambda: len(coordinator._waiters) == 3)
+    await coordinator.cancel("lost")
+    assert (await lost)["reason"] == AdmissionReason.CANCELLED.value
+    retry = queue("lost")
+    await _wait_until(lambda: "lost" in coordinator._waiters)
+    try:
+        await coordinator.release(owner["lease_id"])
+        for task in (head, other, retry):
+            decision = await asyncio.wait_for(task, timeout=1)
+            await coordinator.release(decision["lease_id"])
+        assert coordinator._state.reserved == 0
+    finally:
+        for task in (head, other, retry):
+            task.cancel()
+        await asyncio.gather(head, other, retry, return_exceptions=True)
+
+
 async def test_admission_coordinator_cancellation_removes_waiter_or_granted_lease() -> None:
     coordinator_cls, coordinator = _admission_coordinator(capacity=100)
     owner = await coordinator_cls.acquire(coordinator, {"ticket_id": "owner", "reservation_tokens": 100})
