@@ -14,7 +14,7 @@ from concurrent.futures import Executor
 from dataclasses import dataclass, field
 from functools import partial
 from io import BytesIO
-from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional, Sequence, Tuple, cast
+from typing import Any, Awaitable, Callable, Dict, List, Literal, Sequence, Tuple, cast
 
 import httpx
 import numpy as np
@@ -1193,8 +1193,8 @@ class _SessionShardBinding:
     group_streams: Dict[str, RuntimeGroupStream] = field(default_factory=dict)
     observed_revision: int = 0
     revision_changed: asyncio.Event = field(default_factory=asyncio.Event)
-    observer_task: Optional[asyncio.Task[None]] = None
-    state_change_ref: Optional[Any] = None
+    observer_task: asyncio.Task[None] | None = None
+    state_change_ref: Any | None = None
     first_request_cursor: dict[str, Any] | None = None
 
 
@@ -1204,7 +1204,7 @@ class _SessionResultRef:
 
     session_id: str
     completion: asyncio.Future[SessionExport | None]
-    take_task: Optional[asyncio.Task[None]] = None
+    take_task: asyncio.Task[None] | None = None
 
 
 @dataclass(eq=False)
@@ -1213,7 +1213,7 @@ class _GroupShardReservation:
     handoff."""
 
     shard: _SessionShardBinding
-    launch_decision: Optional[asyncio.Future[bool]]
+    launch_decision: asyncio.Future[bool] | None
     released: asyncio.Event = field(default_factory=asyncio.Event)
     session_capacity: SessionReservation | None = None
     missing_release_receipt: bool = False
@@ -1236,7 +1236,7 @@ class RuntimeGroupStream:
     dropping: bool = False
     stop_reason: tuple[str, str, str] | None = None
     eager_session_generation: bool = False
-    preparation_task: Optional[asyncio.Task[None]] = None
+    preparation_task: asyncio.Task[None] | None = None
     closing: bool = False
     runtime_admitted: bool = False
     recoverable_infra_failed: bool = False
@@ -1414,8 +1414,8 @@ class RuntimeDomain:
     async def prepare_group(
         self,
         group_input: GroupInput,
-        launch_decision: Optional[asyncio.Future[bool]] = None,
-    ) -> Optional[RuntimeGroupStream]:
+        launch_decision: asyncio.Future[bool] | None = None,
+    ) -> RuntimeGroupStream | None:
         """Register every member and return a leaseable Group capability.
 
         Members may reach their first IR independently after registration.
@@ -1599,7 +1599,7 @@ class RuntimeDomain:
                 await self._state_changed.wait()
 
     async def _reserve_group_shard(
-        self, group_id: str, launch_decision: Optional[asyncio.Future[bool]], session_count: int = 0
+        self, group_id: str, launch_decision: asyncio.Future[bool] | None, session_count: int = 0
     ) -> _GroupShardReservation:
         """Keep one Group owner while balancing pending and resident Groups by
         node."""
@@ -1870,7 +1870,7 @@ class RuntimeDomain:
             if isinstance(outcome, BaseException) and not isinstance(outcome, asyncio.CancelledError):
                 raise outcome
 
-    async def collect_group(self, stream: RuntimeGroupStream) -> Optional[GroupExport]:
+    async def collect_group(self, stream: RuntimeGroupStream) -> GroupExport | None:
         """Gather original Session exports into one complete Group export.
 
         A controlled drop can complete the group early.
@@ -1891,7 +1891,7 @@ class RuntimeDomain:
             group = GroupExport(
                 group_id=stream.group_id,
                 sessions=tuple(
-                    cast(SessionExport, session_export_ref.result()) for session_export_ref in session_export_refs
+                    cast("SessionExport", session_export_ref.result()) for session_export_ref in session_export_refs
                 ),
             )
             try:

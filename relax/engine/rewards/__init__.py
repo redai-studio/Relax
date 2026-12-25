@@ -5,10 +5,10 @@ import inspect
 import random
 import threading
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from time import monotonic
-from typing import Any, Callable
+from typing import Any
 
 import aiohttp
 import ray

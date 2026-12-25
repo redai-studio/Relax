@@ -526,7 +526,7 @@ def test_actual_actor_setter_sync_matches_plan_condition(fully_async, hybrid, lo
     tree = ast.parse((ROOT / "relax/components/actor.py").read_text())
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Actor")
     fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "set_rollout_manager")
-    module = ast.Module(body=ast.parse("from __future__ import annotations").body + [fn], type_ignores=[])
+    module = ast.Module(body=[*ast.parse("from __future__ import annotations").body, fn], type_ignores=[])
     namespace = {"is_offline_mode": is_offline_mode, "ray": SimpleNamespace(get=lambda value: value)}
     exec(compile(ast.fix_missing_locations(module), str(ROOT / "relax/components/actor.py"), "exec"), namespace)
     calls = []

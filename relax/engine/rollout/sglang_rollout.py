@@ -791,14 +791,7 @@ async def _generate(
     )
 
     if args.use_rollout_indexer_replay and not evaluation:
-        setattr(
-            sample,
-            "rollout_indexer_topk",
-            _decode_rollout_indexer_topk(
-                output["meta_info"],
-                len(sample.tokens) - 1,
-            ),
-        )
+        sample.rollout_indexer_topk = _decode_rollout_indexer_topk(output["meta_info"], len(sample.tokens) - 1)
 
     sample.update_from_meta_info(args, output["meta_info"])
     _t_post_generate = monotonic() - _t_post_generate_start
@@ -1772,7 +1765,7 @@ async def eval_rollout_single_dataset(
     global EVAL_PROMPT_DATASET
 
     prepare_model_maybe_update_args(args, completeness="metadata")
-    cache_key = dataset_cfg.cache_key + (args.hf_checkpoint, args.apply_chat_template)
+    cache_key = (*dataset_cfg.cache_key, args.hf_checkpoint, args.apply_chat_template)
     if cache_key not in EVAL_PROMPT_DATASET:
         tokenizer = load_tokenizer(args.hf_checkpoint, trust_remote_code=True)
         processor = load_processor(args.hf_checkpoint, trust_remote_code=True)

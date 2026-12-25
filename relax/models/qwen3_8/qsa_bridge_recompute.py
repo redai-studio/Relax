@@ -19,13 +19,17 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from typing import TYPE_CHECKING
 
-import torch
 from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.transformer_block import te_checkpoint
 from megatron.core import tensor_parallel
 from megatron.core.fp8_utils import get_fp8_context
-from megatron.core.packed_seq_params import PackedSeqParams
-from torch import Tensor
+
+
+if TYPE_CHECKING:
+    import torch
+    from megatron.core.packed_seq_params import PackedSeqParams
+    from torch import Tensor
 
 
 def qsa_bridge_checkpointed_forward(

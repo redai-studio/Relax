@@ -9,7 +9,7 @@ import traceback
 from argparse import Namespace
 from enum import Enum, IntEnum
 from functools import partial
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any
 
 import ray
 import transfer_queue as tq
@@ -816,7 +816,7 @@ class Controller:
                 logger.warning(f"[Global Restart] Failed to cancel {type(ref).__name__} (may already be done): {e!r}")
         logger.info(f"[Global Restart] Cancelled {cancelled}/{len(refs_to_cancel)} pending task ref(s)")
 
-    def _consume_restart_cycle(self) -> tuple[str, Optional[BaseException]]:
+    def _consume_restart_cycle(self) -> tuple[str, BaseException | None]:
         """Snapshot one completed restart before acknowledging its
         generation."""
         with self._restart_lock:
@@ -997,7 +997,7 @@ class Controller:
         self,
         phase: ServiceStartupPhase,
         services: dict[Any, Service],
-        failed_services: Optional[dict[Any, Service]] = None,
+        failed_services: dict[Any, Service] | None = None,
     ) -> None:
         """Roll back partially-successful services when a phase peer failed.
 

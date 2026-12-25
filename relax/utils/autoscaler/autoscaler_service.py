@@ -12,7 +12,7 @@ import asyncio
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Deque, Dict, List, Optional
+from typing import Any, Optional
 from urllib.parse import urlencode
 
 from fastapi import FastAPI
@@ -51,17 +51,17 @@ class ScaleHistoryItem(BaseModel):
     to_engines: Optional[int] = None
     delta: int = 0
     reason: str = ""
-    triggered_conditions: List[str] = Field(default_factory=list)
-    metrics_snapshot: Optional[Dict[str, Any]] = None
+    triggered_conditions: list[str] = Field(default_factory=list)
+    metrics_snapshot: Optional[dict[str, Any]] = None
     error_message: Optional[str] = None
     # Carried through so the monitor buckets without re-parsing error_message.
-    failure_categories: List[str] = Field(default_factory=list)
+    failure_categories: list[str] = Field(default_factory=list)
 
 
 class ScaleHistoryResponse(BaseModel):
     """Response model for scale history endpoint."""
 
-    history: List[ScaleHistoryItem]
+    history: list[ScaleHistoryItem]
     total_count: int
     action_filter: Optional[str] = None
     limit: int = 100
@@ -73,24 +73,24 @@ class AutoscalerStatusResponse(BaseModel):
     enabled: bool
     running: bool
     current_engines: int
-    engine_observation: Dict[str, Any]
+    engine_observation: dict[str, Any]
     min_engines: int
     max_engines: int
     last_scale_time: Optional[float] = None
     last_scale_action: Optional[str] = None
-    last_decision: Optional[Dict[str, Any]] = None
-    pending_requests: List[Dict[str, Any]] = Field(default_factory=list)
-    recent_metrics: Optional[Dict[str, Any]] = None
-    config: Dict[str, Any] = Field(default_factory=dict)
+    last_decision: Optional[dict[str, Any]] = None
+    pending_requests: list[dict[str, Any]] = Field(default_factory=list)
+    recent_metrics: Optional[dict[str, Any]] = None
+    config: dict[str, Any] = Field(default_factory=dict)
     total_scale_operations: int = 0
 
 
 class ConditionStatusResponse(BaseModel):
     """Response model for condition status endpoint."""
 
-    conditions: Dict[str, Dict[str, Any]]
-    metrics: Dict[str, Any]
-    observations: Dict[str, Any] = Field(default_factory=dict)
+    conditions: dict[str, dict[str, Any]]
+    metrics: dict[str, Any]
+    observations: dict[str, Any] = Field(default_factory=dict)
 
 
 class EnableRequest(BaseModel):
@@ -152,8 +152,8 @@ class ConfigUpdateResponse(BaseModel):
 
     status: str
     message: str
-    config: Dict[str, Any]
-    warnings: List[str] = Field(default_factory=list)
+    config: dict[str, Any]
+    warnings: list[str] = Field(default_factory=list)
 
 
 # ===================== Autoscaler State =====================
@@ -168,8 +168,8 @@ class AutoscalerState:
     last_scale_time: Optional[float] = None
     last_scale_action: Optional[ScalingAction] = None
     last_decision: Optional[ScalingDecision] = None
-    pending_requests: List[Dict[str, Any]] = field(default_factory=list)
-    scale_history: Deque[Dict[str, Any]] = field(default_factory=lambda: deque(maxlen=1000))
+    pending_requests: list[dict[str, Any]] = field(default_factory=list)
+    scale_history: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=1000))
     total_scale_operations: int = 0
     last_error: Optional[str] = None
 
@@ -369,7 +369,7 @@ class AutoscalerService(Base):
             )
             await self._execute_scale_in(decision, allocated_engines)
 
-    async def _fetch_engines(self) -> tuple[List[Dict[str, str]], Dict[str, Any]]:
+    async def _fetch_engines(self) -> tuple[list[dict[str, str]], dict[str, Any]]:
         """Fetch active candidates and this call's discovery completeness.
 
         Only engines with ``status == "active"`` and a usable URL are returned.
@@ -377,7 +377,7 @@ class AutoscalerService(Base):
         from an older Rollout producer. Upgrade the consumer first or together.
         """
 
-        def incomplete(reason: str) -> Dict[str, Any]:
+        def incomplete(reason: str) -> dict[str, Any]:
             return {"complete": False, "issues": [{"scope": "response", "reason": reason}]}
 
         if self._http_session is None:
@@ -600,7 +600,7 @@ class AutoscalerService(Base):
         self,
         action: str,
         decision: ScalingDecision,
-        data: Dict[str, Any],
+        data: dict[str, Any],
         from_engines: int,
         to_engines: int,
     ) -> None:
@@ -747,7 +747,7 @@ class AutoscalerService(Base):
         )
 
     @app.post("/enable")
-    async def set_enabled(self, request: EnableRequest) -> Dict[str, Any]:
+    async def set_enabled(self, request: EnableRequest) -> dict[str, Any]:
         self._state.enabled = request.enabled
 
         if self._state.enabled and not self._state.running:
@@ -774,7 +774,7 @@ class AutoscalerService(Base):
         )
 
     @app.get("/health")
-    async def health(self) -> Dict[str, Any]:
+    async def health(self) -> dict[str, Any]:
         return {
             "status": "healthy" if self._state.running else "stopped",
             "enabled": self._state.enabled,
@@ -782,7 +782,7 @@ class AutoscalerService(Base):
         }
 
     @app.get("/metrics_history")
-    async def get_metrics_history(self, limit: int = 10) -> Dict[str, Any]:
+    async def get_metrics_history(self, limit: int = 10) -> dict[str, Any]:
         """Get metrics history for debugging.
 
         Args:
@@ -805,7 +805,7 @@ class AutoscalerService(Base):
         }
 
     @app.post("/clear_history")
-    async def clear_history(self) -> Dict[str, Any]:
+    async def clear_history(self) -> dict[str, Any]:
         """Clear metrics history.
 
         Returns:
@@ -815,7 +815,7 @@ class AutoscalerService(Base):
         return {"status": "ok", "message": "Metrics history cleared"}
 
     @app.get("/config")
-    async def get_config(self) -> Dict[str, Any]:
+    async def get_config(self) -> dict[str, Any]:
         """Get current autoscaler configuration.
 
         Returns:
@@ -839,8 +839,8 @@ class AutoscalerService(Base):
         Returns:
             Updated configuration and any warnings.
         """
-        warnings: List[str] = []
-        updates_made: List[str] = []
+        warnings: list[str] = []
+        updates_made: list[str] = []
 
         if request.min_engines is not None:
             if request.max_engines is not None and request.min_engines > request.max_engines:

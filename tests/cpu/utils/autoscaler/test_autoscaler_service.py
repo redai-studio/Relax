@@ -223,7 +223,7 @@ def test_evaluate_dead_slot_pauses_and_recovery_restarts_debounce():
     # Initial + [DEAD, A, B, C]: visible=4 but backend counts 5 non-None handles.
     rows = [{"rank": i, "url": f"http://e{i}", "status": "active"} for i in (0, 2, 3, 4)]
     dead = {"rank": 1, "status": "dead", "actor_state": "ABSENT"}
-    payload = _engines_payload(rows + [dead])
+    payload = _engines_payload([*rows, dead])
     payload["observation"] = {"complete": True, "issues": []}
     session = _FakeSession(get_payload=payload)
     svc = _service(session)

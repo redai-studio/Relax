@@ -3,9 +3,7 @@
 
 from __future__ import annotations
 
-from typing import Any
-
-import torch
+from typing import TYPE_CHECKING, Any
 
 from relax.models.qwen3_8.ops.qsa_pool import (
     _pool_r4 as _pool_r4,
@@ -14,6 +12,10 @@ from relax.models.qwen3_8.ops.qsa_pool import (
     fixed_pool as fixed_pool,
 )
 from relax.utils.env import Envs
+
+
+if TYPE_CHECKING:
+    import torch
 
 
 def pool_keys(

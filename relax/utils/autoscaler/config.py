@@ -11,7 +11,7 @@ import re
 from argparse import Namespace
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Optional
 
 import yaml
 
@@ -37,7 +37,7 @@ class ScaleOutPolicy:
     max_delta: int = 4
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "ScaleOutPolicy":
+    def from_dict(cls, data: dict[str, Any]) -> "ScaleOutPolicy":
         """Create ScaleOutPolicy from dictionary."""
         return cls(
             token_usage_threshold=data.get("token_usage_threshold", 0.85),
@@ -70,7 +70,7 @@ class ScaleInPolicy:
     projected_usage_max: float = 0.5
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "ScaleInPolicy":
+    def from_dict(cls, data: dict[str, Any]) -> "ScaleInPolicy":
         """Create ScaleInPolicy from dictionary."""
         return cls(
             token_usage_threshold=data.get("token_usage_threshold", 0.3),

@@ -6,7 +6,7 @@ import math
 import time
 import urllib.parse
 from io import BytesIO
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Optional
 
 import numpy as np
 import requests
@@ -32,13 +32,7 @@ _LOCAL_IMAGE_RETRY_ERRNOS = {errno.EAGAIN, errno.EIO, errno.ESTALE, errno.ETIMED
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 
 
-ImageInput = Union[
-    Image.Image,
-    np.ndarray,
-    bytes,
-    bytearray,
-    str,
-]
+ImageInput = Image.Image | np.ndarray | bytes | bytearray | str
 
 
 def resize_qwen_vl_extreme_aspect_ratio(image: Image.Image) -> Image.Image:
@@ -72,7 +66,7 @@ def get_resize_height_width(
     scale_factor: Optional[int],
     max_pixels: int,
     min_pixels: int,
-) -> Tuple[int, int]:
+) -> tuple[int, int]:
     """Compute a resized height and width that respects pixel and aspect
     constraints.
 
@@ -311,7 +305,7 @@ def load_image(image: ImageInput, **kwargs: Any) -> Image.Image:
 
 
 def fetch_image(
-    info: Dict[str, Union[str, Image.Image]], image_patch_size: int = 14, config: MultimodalConfig = None
+    info: dict[str, str | Image.Image], image_patch_size: int = 14, config: MultimodalConfig = None
 ) -> Image.Image:
     """Extract, load and resize an image according to `info` metadata.
 

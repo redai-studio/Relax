@@ -9,9 +9,10 @@ conservative scaling behavior.
 """
 
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from relax.distributed.ray.rollout_scale_types import (
     SCALE_IN_TERMINAL_STATUSES as SCALE_IN_TERMINAL_STATUSES,

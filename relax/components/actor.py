@@ -6,7 +6,7 @@ import time
 from argparse import Namespace
 from concurrent.futures import Future
 from contextlib import suppress
-from typing import Any, Dict, Optional
+from typing import Any, Optional
 
 import ray
 from fastapi import FastAPI
@@ -441,7 +441,7 @@ class Actor(Base):
             self.actor_model.save_model(self.step, force_sync=self.step + 1 == self.config.num_rollout)
 
     @tracing.traced(tracing.stages.actor_step, step="step")
-    def train(self, step: int, clear_data: bool = True) -> Dict[str, Any]:
+    def train(self, step: int, clear_data: bool = True) -> dict[str, Any]:
         """Execute a single training step (for external control).
 
         This method is called by ServiceController/RLSP for fine-grained control.

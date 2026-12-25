@@ -54,12 +54,11 @@ _KERNEL_IMPORT_ERROR: ImportError | None = None
 try:
     import cuda.bindings.driver as cuda
     import cutlass
-    import cutlass.cute as cute
-    import cutlass.pipeline as pipeline
     import cutlass.utils as cutlass_utils
     import cutlass.utils.blackwell_helpers as sm100_utils
     import triton
     import triton.language as tl
+    from cutlass import cute, pipeline
     from cutlass.cute.nvgpu import cpasync, tcgen05
     from cutlass.cute.runtime import from_dlpack
 
@@ -1344,7 +1343,7 @@ try:
         hidden: torch.Tensor,
         weight: torch.Tensor,
         labels: torch.Tensor,
-        tp_group: typing.Optional[torch.distributed.ProcessGroup] = None,
+        tp_group: torch.distributed.ProcessGroup | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
         ignore_index = -100
         tp_rank = 0 if tp_group is None else torch.distributed.get_rank(tp_group)
@@ -1509,7 +1508,7 @@ try:
         labels: torch.Tensor,
         maximum: torch.Tensor,
         accu: torch.Tensor,
-        tp_group: typing.Optional[dist.ProcessGroup] = None,
+        tp_group: dist.ProcessGroup | None = None,
         tp_rank: int = 0,
         tp_world_size: int = 1,
     ) -> typing.Tuple[torch.Tensor, torch.Tensor]:
