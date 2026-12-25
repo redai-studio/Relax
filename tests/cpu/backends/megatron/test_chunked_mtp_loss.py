@@ -22,8 +22,8 @@ from collections.abc import Iterator
 
 import pytest
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
 
 try:
