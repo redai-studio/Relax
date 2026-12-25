@@ -9,9 +9,8 @@ import tarfile
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from io import BytesIO
-from pathlib import Path
 from threading import Event
-from typing import BinaryIO
+from typing import TYPE_CHECKING, BinaryIO
 from unittest.mock import Mock
 from urllib.parse import urlencode
 
@@ -27,6 +26,10 @@ from relax.utils.multimodal.image_utils import (
     resize_qwen_vl_extreme_aspect_ratio,
     to_rgb,
 )
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def _png_bytes(image: Image.Image) -> bytes:

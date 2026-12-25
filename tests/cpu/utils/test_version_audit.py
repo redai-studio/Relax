@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import json
 import logging
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -15,6 +15,10 @@ from relax.utils.agentic_obs.version_audit import (
     compute_sample_stats,
     main,
 )
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def _span(version, start, end, attempt=0):
