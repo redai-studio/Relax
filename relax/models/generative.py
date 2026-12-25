@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import asdict, dataclass, field
-from typing import TYPE_CHECKING, Any, Mapping, Optional, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Mapping, Protocol, runtime_checkable
 
 
 if TYPE_CHECKING:
@@ -58,7 +58,7 @@ def _require_sha256(value: str, field_name: str) -> str:
     return digest.lower()
 
 
-def resolve_sde_indices(sampling: Mapping[str, Any], rollout_id: Optional[int] = None) -> list[int]:
+def resolve_sde_indices(sampling: Mapping[str, Any], rollout_id: int | None = None) -> list[int]:
     """Resolve the trained SDE step indices from a sampling config.
 
     FlowGRPO trains a subset of the denoising trajectory's steps (the stochastic
