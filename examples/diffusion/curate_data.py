@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""Deterministic dedup, media filtering and fixed train/eval split (design.
+r"""Deterministic dedup, media filtering and fixed train/eval split (design.
 
 §8.4).
 
@@ -11,10 +11,10 @@ a rerun yields the identical partition. The split helpers are unit-tested.
 
 The prompt set the shipped launch scripts default to is produced by::
 
-    python3 examples/diffusion/curate_data.py \\
-        --input ${DATA_DIR}/raw/t2i/pickapic.jsonl \\
-        --out-dir ${DATA_DIR}/processed/t2i \\
-        --prefix pickapic_ --min-prompt-words 6 --eval-size 2048 \\
+    python3 examples/diffusion/curate_data.py \
+        --input ${DATA_DIR}/raw/t2i/pickapic.jsonl \
+        --out-dir ${DATA_DIR}/processed/t2i \
+        --prefix pickapic_ --min-prompt-words 6 --eval-size 2048 \
         --eval-subset-sizes 64 256 --no-check-media
 
 which writes ``pickapic_train.jsonl`` / ``pickapic_eval.jsonl`` plus the
@@ -27,7 +27,7 @@ import argparse
 import hashlib
 import json
 import os
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Iterable, Optional
 
 
 __all__ = [
@@ -40,19 +40,19 @@ __all__ = [
 ]
 
 
-def dedup_key(record: Dict[str, Any]) -> str:
+def dedup_key(record: dict[str, Any]) -> str:
     """Stable content hash over prompt + sorted media paths."""
     media = sorted((record.get("images") or []) + (record.get("videos") or []))
     payload = json.dumps({"prompt": record.get("prompt", ""), "media": media}, sort_keys=True)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def sample_id_of(record: Dict[str, Any]) -> str:
+def sample_id_of(record: dict[str, Any]) -> str:
     """The record's sample_id, falling back to its content hash."""
     return str(record.get("metadata", {}).get("sample_id", dedup_key(record)))
 
 
-def prompt_word_count(record: Dict[str, Any]) -> int:
+def prompt_word_count(record: dict[str, Any]) -> int:
     """Whitespace-separated word count of the record's prompt."""
     return len(str(record.get("prompt", "")).split())
 
@@ -68,7 +68,7 @@ def split_bucket(sample_id: str, eval_fraction: float) -> str:
     return "eval" if h < eval_fraction_to_threshold(eval_fraction) else "train"
 
 
-def _media_exists(record: Dict[str, Any]) -> bool:
+def _media_exists(record: dict[str, Any]) -> bool:
     for m in (record.get("images") or []) + (record.get("videos") or []):
         if not os.path.exists(m):
             return False
@@ -76,13 +76,13 @@ def _media_exists(record: Dict[str, Any]) -> bool:
 
 
 def curate(
-    records: Iterable[Dict[str, Any]],
+    records: Iterable[dict[str, Any]],
     eval_fraction: float,
     *,
     check_media: bool = True,
     min_prompt_words: int = 0,
     eval_size: Optional[int] = None,
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Return ``(train, eval)`` after dedup + optional filters + a fixed split.
 
     ``min_prompt_words`` drops short captions. Under PickScore they score with
@@ -95,7 +95,7 @@ def curate(
     preserved within each split either way.
     """
     seen = set()
-    kept: List[Dict[str, Any]] = []
+    kept: list[dict[str, Any]] = []
     for rec in records:
         key = dedup_key(rec)
         if key in seen:
@@ -120,7 +120,7 @@ def curate(
     return train, evalset
 
 
-def _read_jsonl(path: str) -> Iterable[Dict[str, Any]]:
+def _read_jsonl(path: str) -> Iterable[dict[str, Any]]:
     with open(path, encoding="utf-8") as f:
         for line in f:
             line = line.strip()
@@ -128,7 +128,7 @@ def _read_jsonl(path: str) -> Iterable[Dict[str, Any]]:
                 yield json.loads(line)
 
 
-def _write_jsonl(records: List[Dict[str, Any]], path: str) -> None:
+def _write_jsonl(records: list[dict[str, Any]], path: str) -> None:
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         f.writelines(json.dumps(rec, ensure_ascii=False) + "\n" for rec in records)

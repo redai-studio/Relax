@@ -4,18 +4,20 @@
 
 ## Kimi K3.1 训练入口
 
-K3.1 只保留 `scripts/run-kimi-k3.1-pro-sft.sh`（全参）和 `scripts/run-kimi-k3.1-pro-lora.sh`（LoRA）两个入口，支持文本和多模态数据。两者通过 `scripts/entrypoint/ray-job.sh` 提交，默认阻塞等待；`DRY_RUN=1` 仅输出参数。
+K3.1 提供 `scripts/run-kimi-k3.1-pro-sft.sh`（全参 BF16）、`scripts/run-kimi-k3.1-pro-sft-mxfp8.sh`（128 卡 Blackwell 实验性参考配方：MXFP8 + MoK + cuDNN DSA）和 `scripts/run-kimi-k3.1-pro-lora.sh`（LoRA）三个 SFT 入口，均支持文本和多模态数据。通过 `scripts/entrypoint/ray-job.sh` 提交，默认阻塞等待；`DRY_RUN=1` 仅输出参数。
 
 必填 `MODEL_DIR`（原始 HF 基座）、`DATA_DIR`、`SAVE_DIR`（持久化 checkpoint 根）。`EXP_NAME` 是稳定实验名，保存/恢复共用 `${SAVE_DIR}/${EXP_NAME}`；`LOAD_DIR` 可显式指定其他恢复目录。新实验更换保存目录或实验名。
 
-| Variable                                                   | Full SFT             | LoRA                |
-| ---------------------------------------------------------- | -------------------- | ------------------- |
-| `NUM_GPUS` / `TP_SIZE` / `PP_SIZE` / `CP_SIZE` / `EP_SIZE` | 128 / 4 / 4 / 8 / 32 | 64 / 4 / 4 / 4 / 16 |
-| `NUM_ROLLOUT`                                              | 1000                 | 200                 |
-| `GLOBAL_BATCH_SIZE`                                        | 512                  | 128                 |
-| `TRAIN_FILE` / `RAW_TEXT`                                  | train.parquet / 0    | train.parquet / 0   |
-| `SAVE_INTERVAL` / `SAVE_OPTIMIZER`                         | 100 / 1              | 10 / 1              |
-| `EVAL_INTERVAL`                                            | 0                    | 0                   |
+| Variable                                                   | Full SFT (BF16)      | Full SFT (MXFP8)     | LoRA                |
+| ---------------------------------------------------------- | -------------------- | -------------------- | ------------------- |
+| `NUM_GPUS` / `TP_SIZE` / `PP_SIZE` / `CP_SIZE` / `EP_SIZE` | 128 / 2 / 4 / 4 / 32 | 128 / 1 / 16 / 4 / 8 | 64 / 4 / 4 / 4 / 16 |
+| `PP_FIRST_LAYERS` / `PP_LAST_LAYERS`                       | 23 / 22              | 5 / 4                | 23 / 22             |
+| `MAX_TOKENS_PER_GPU`                                       | 8192                 | 8192                 | 1024                |
+| `NUM_ROLLOUT`                                              | 1000                 | 1000                 | 200                 |
+| `GLOBAL_BATCH_SIZE`                                        | 512                  | 256                  | 128                 |
+| `TRAIN_FILE` / `RAW_TEXT`                                  | train.parquet / 0    | train.parquet / 0    | train.parquet / 0   |
+| `SAVE_INTERVAL` / `SAVE_OPTIMIZER`                         | 100 / 1              | 100 / 0              | 10 / 1              |
+| `EVAL_INTERVAL`                                            | 0                    | 0                    | 0                   |
 
 `PROMPT_DATA` 可覆盖训练文件路径；启用评测时指定 `EVAL_INTERVAL` 和 `EVAL_FILE`（相对 `DATA_DIR`）。`NUM_ROLLOUT` 对应训练参数 `--num-rollout`；学习率、调度长度、序列长度、LoRA rank/alpha 及 PP 首末层数分别由 `LR`、`LR_DECAY_STEPS`、`MAX_TOKENS_PER_GPU`、`LORA_RANK`/`LORA_ALPHA`、`PP_FIRST_LAYERS`/`PP_LAST_LAYERS` 覆盖。后续 CLI 参数也会原样传入训练入口。
 
@@ -23,11 +25,12 @@ K3.1 只保留 `scripts/run-kimi-k3.1-pro-sft.sh`（全参）和 `scripts/run-ki
 # Set MODEL_DIR, DATA_DIR, SAVE_DIR and Ray addresses before submitting.
 TRAIN_FILE=train.jsonl RAW_TEXT=1 GLOBAL_BATCH_SIZE=256 NUM_ROLLOUT=100 EXP_NAME=k31-text bash scripts/entrypoint/ray-job.sh examples/models/kimi-k3/scripts/run-kimi-k3.1-pro-sft.sh
 TRAIN_FILE=train.parquet NUM_ROLLOUT=336 EXP_NAME=k31-multimodal bash scripts/entrypoint/ray-job.sh examples/models/kimi-k3/scripts/run-kimi-k3.1-pro-sft.sh
+TRAIN_FILE=train.jsonl GLOBAL_BATCH_SIZE=256 NUM_ROLLOUT=100 EXP_NAME=k31-mxfp8 bash scripts/entrypoint/ray-job.sh examples/models/kimi-k3/scripts/run-kimi-k3.1-pro-sft-mxfp8.sh
 TRAIN_FILE=train.parquet NUM_ROLLOUT=1000 LR_DECAY_STEPS=1000 EXP_NAME=k31-lora bash scripts/entrypoint/ray-job.sh examples/models/kimi-k3/scripts/run-kimi-k3.1-pro-lora.sh
 TRAIN_FILE=train.absolute-images.jsonl GLOBAL_BATCH_SIZE=128 MAX_TOKENS_PER_GPU=16384 NUM_ROLLOUT=241 LR_DECAY_STEPS=241 EXP_NAME=k31-aim bash scripts/entrypoint/ray-job.sh examples/models/kimi-k3/scripts/run-kimi-k3.1-pro-sft.sh
 ```
 
-DSA 复用及融合为显式实验开关：`RELAX_KIMI_K31_DSA_SELECTION_REUSE=1`、`RELAX_KIMI_K31_DSA_FUSED_INDEXER=1`，默认关闭。完整训练严格数值一致性尚未验收。模型权重单独保存（`SAVE_OPTIMIZER=0`）不能精确恢复 Adam 状态。
+全参 BF16 SFT 默认采用 `TP2/PP4[23,24,24,22]/CP4/EP32`（`TP*CP=8` 保持机内 NVLink）、`MAX_TOKENS_PER_GPU=8192`、`--balance-data` 与 `binpack`（`SFT_PACKING_STRATEGY=binpack`）、分块 GPU-AdamW 优化器卸载（`OPTIMIZER_OFFLOAD_MODE=chunked`、比例 `0.65`、`--store-param-remainders`、`--empty-unused-memory-level 0`）、梯度归约/参数聚合/专家 wgrad 通信重叠、`--sft-chunked-logits` 配合 `RELAX_SFT_SELECTIVE_LOGITS=1`、`FLA_CACHE_RESULTS=1`、`NVIDIA_TF32_OVERRIDE=1`，并支持通过 `DSA_KERNEL_BACKEND` 切换 DSA 后端（默认 `tilelang` 并置 `RELAX_KIMI_K31_DSA_SELECTION_REUSE=1`、`RELAX_KIMI_K31_DSA_FUSED_INDEXER=0`；通过 `exec` 复用本脚本的 `run-kimi-k3.1-pro-lora.sh` 同样继承这两个 DSA 开关）。在 Blackwell（SM10）上可在 TileLang 下显式开启 `RELAX_KIMI_K31_DSA_FUSED_INDEXER=1` 或切换 `DSA_KERNEL_BACKEND=cudnn` 启用原生 FlashMLA/cuDNN DSA；透传量化或非默认重计算参数时需设 `RELAX_KIMI_K31_DSA_SELECTION_REUSE=0`，如需完全回到原 TileLang DSA 基线需**同时**将两个开关置为 `0`。仅限 BF16 全参 SFT / LoRA：当设置 `RELAX_SKIP_NONFINITE_GRAD=1` 且未显式指定 `OPTIMIZER_OFFLOAD_MODE` 时脚本自动回退到 `OPTIMIZER_OFFLOAD_MODE=cpu`（开启 `--async-save` 或使用旧版 CPU 卸载时也请显式设置 `OPTIMIZER_OFFLOAD_MODE=cpu`，LoRA 默认即为 `cpu`）。全参 MXFP8 SFT（`run-kimi-k3.1-pro-sft-mxfp8.sh`）默认采用 `PP16[5,6×14,4]/TP1/CP4/DP2/EP8` + MoK（`fixed_num_local_tokens=8192`）+ `--dsa-kernel-backend cudnn` + 原生 MXFP8（`--fp8-format e4m3 --fp8-recipe mxfp8 --fp8-param-gather --reuse-grad-buf-for-mxfp8-param-ag`）+ `chunked` 卸载 `1.0`（`chunk=1024 MB`；`--fp8-param-gather` 不支持 `OPTIMIZER_OFFLOAD_MODE=cpu`，传入非 `chunked` 会显式报错）+ `KIMI_CUDA_DEVICE_MAX_CONNECTIONS=8`（两份 SFT 脚本均支持通过该变量覆盖，避免被 `ray-job.sh` 强制重置为 `1`）。MXFP8 SFT 默认 `SAVE_OPTIMIZER=0`（`--no-save-optim`），未显式指定 `LOAD_DIR` 且同 `EXP_NAME` 重跑时会自动追加 `--no-load-optim` 仅恢复模型权重；如需保存并精确恢复 Adam 状态，请设置 `SAVE_OPTIMIZER=1`。
 
 ## 概述
 
@@ -127,7 +130,23 @@ Relax 支持 Kimi K3 的全参和 LoRA SFT，包括图片输入、packing、固�
 
 K3.1 保留 93 层主干、KDA、latent MoE、AttnRes 和图像处理流程，在 24 个 MLA 层中增加 NoPE DSA 索引器：32 个头、每头 128 维，每个 query 选择 top-2048 keys。Bridge 为每个 MLA 层映射五个新增索引器张量。SFT/RL 中索引器保持冻结，因为硬 top-k 选择没有语言模型损失梯度；本次接入没有新增索引器蒸馏目标。K3.1 的 HF 仓库省略了 K3 动态加载所需的 modeling 文件，因此使用本地可训练的 MoonViT 和 projector。现有 FLOPs 估算尚未计入稀疏注意力及冻结索引器，K3.1 暂不报告 FLOPs/MFU，仍报告吞吐和耗时。
 
-训练路径使用 Core 的 TileLang 稀疏注意力，必要时对 K3 的 96 个注意力头进行计算块补齐。如果 LoRA 包装了 `kv_b_proj`，则使用展开注意力路径以保留 adapter 梯度和 dropout，但长上下文的内存开销更大。KDA 的固定 CP 依赖两个训练 Dockerfile 都会应用的 Relax Megatron patch：它移除了上游 Bridge 的 CP 拒绝检查，并加入 headwise/chunkwise CP 实现。请使用包含该 patch 的训练镜像；未打 patch 的固定版本 Bridge 不支持 KDA CP。K3.1 DSA 的 CP key gather 和 packed zigzag 重排由 Core 负责。完整脚本保留 CP8，但 K3.1 端到端 CP 数值和多节点训练仍需验证。下文 K3 的其他并行限制仍然适用。
+训练路径同时支持 Core 的 TileLang（`--dsa-kernel-backend tilelang`）与原生 FlashMLA/cuDNN（`--dsa-kernel-backend cudnn`）稀疏注意力后端，并对 K3 的 96 个注意力头按 2 的幂（`96 → 128`）补齐计算块，避免任一后端静默回退到二次方注意力。如果 LoRA 包装了 `kv_b_proj`，则使用展开注意力路径以保留 adapter 梯度和 dropout，但长上下文的内存开销更大。KDA 的固定 CP 依赖两个训练 Dockerfile 都会应用的 Relax Megatron patch：它移除了上游 Bridge 的 CP 拒绝检查，并加入 headwise/chunkwise CP 实现。请使用包含该 patch 的训练镜像；未打 patch 的固定版本 Bridge 不支持 KDA CP。K3.1 DSA 的 CP key gather 和 packed zigzag 重排由 Core 负责。下文 K3 的其他并行限制仍然适用。
+
+### 128 卡 Blackwell SFT 调优经验
+
+在 128×280G Blackwell 上开展的受控多模态 SFT 调优（`GBS=256`、`seq_length=32768`、冻结视觉塔）沉淀出以下已验证的演进路径与工程边界：
+
+| 配方 / 并行配置                                                                                                                      | 精度模式   |              稳态步耗               | 单卡吞吐 (`tok/s/GPU`) | 峰值 MFU (`2250 TF` 口径) |           峰值显存            | 核心收益与要点                                                                                                                                      |
+| ------------------------------------------------------------------------------------------------------------------------------------ | ---------- | :---------------------------------: | :--------------------: | :-----------------------: | :---------------------------: | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `TP2×PP4[23,24,24,22]×CP4×EP32` + `binpack` + 分块卸载 `0.65`（`run-kimi-k3.1-pro-sft.sh`）                                          | 纯 BF16    |             `~80–84 s`              |       `218–238`        |          `6.8%`           |         `193–211 GiB`         | 结合卸载余量与 `--empty-unused-memory-level 0` 消除 `expandable_segments` 分配器重试风暴；已跑满 100 步精度对齐基线。                               |
+| `PP8[11,12×6,10]×TP1×CP8×DP2×EP8` + MoK（`4096`）+ `offload=0.80`                                                                    | 纯 BF16    |             `~65–68 s`              |       `276–293`        |          `8.6%`           |         `209–238 GiB`         | 将原占步耗 `~40–50%` 的跨机 `EP32` all-to-all 收归 8 卡机内 NVLink 岛；依赖 `KimiK3MoELayer.postprocess` 中的 `token_dispatcher is not None` 保护。 |
+| `PP16[5,6×14,4]×TP1×CP4×DP2×EP8` + MoK（`8192`）+ `cuDNN` DSA + `full uniform 1` + `offload=1.0`（`run-kimi-k3.1-pro-sft-mxfp8.sh`） | 原生 MXFP8 | `~43–45 s`（纯训练 `~40.6–42.4 s`） |       `430–468`        |          `13.2%`          | `167–237 GiB`（余 `~31 GiB`） | 吞吐较纯 BF16 接近翻倍，长跑稳定保留 `~31 GiB` 显存安全余量，且 loss 曲线紧密贴合 BF16 基线。                                                       |
+
+- **Blackwell 上将 DSA 切换至 `--dsa-kernel-backend cudnn`**：核级 Profiler 定位到 TileLang `sparse_mla_bwd` 在 24 层 DSA 上占 `~19 s/step`。将 K3.1 的 96 头对齐至 128 头后，原生 FlashMLA 前向 + cuDNN 稀疏反向在 `8192` 本地 token 下单 token 提速约 `8×`，DSA 总耗时从 `~19 s` 降至 `~2–3 s`。
+- **`PP16×EP8` + MoK + cuDNN 下优先选用 `8192` 而非 `4096` 本地 token/卡**：尽管 `PP16×CP4×DP2`（`8192 tok/GPU`）的流水气泡高于 `PP16×CP8×DP1`（`4096 tok/GPU`），但翻倍本地微批大幅提升 cuDNN 稀疏反向与 MoK GEMM 利用率，端到端反胜约 `10%`。
+- **原生 MXFP8 稳定性与显存约束（实验性参考配方）**：配合 `--use-distributed-optimizer --fp8-param-gather --reuse-grad-buf-for-mxfp8-param-ag` 使用零拷贝 FP32 `main_grad` 与 BF16 Adam 状态（`--exp-avg-dtype bf16 --exp-avg-sq-dtype bf16`），将 VL packing 本地对齐至 32 行，并在加载 checkpoint 后、Step 0 前向之前立即卸载分块优化器 master；务必关闭 `--overlap-param-gather`（避免 FP32 master 滞留显存），并在 MXFP8 下关闭 `--moe-router-fusion`（实测叠加 MXFP8 易出现梯度尖峰与 loss 漂移）。注意相比纯 BF16 基线的主要端到端提速来自 `EP8 + MoK + cuDNN DSA`（均适用于纯 BF16）：在 `full uniform 1` 重计算与 `offload=1.0` 约束下，MXFP8 本身当前无单层显存收益（双布局 FP8 缓冲加 FP32 `main_grad` 需使用 `PP16`，高于 BF16 的 `PP8`），纯算力增量有限，且 loss 偏差略大于纯 BF16。
+- **流并发与 TF32**：`TP=1` 时建议将 `CUDA_DEVICE_MAX_CONNECTIONS` 设为 `8`（默认 `1` 会串行化多流），并开启 `NVIDIA_TF32_OVERRIDE=1` 消除 FP32 router 的 SIMT GEMM 开销。
+- **架构边界**：Block AttnRes（`wide_residual`）当前不支持 VPP 与 `--overlap-moe-expert-parallel-comm`。`PP16` 下存在 15 个在途微批，建议保持 `--recompute-granularity full --recompute-method uniform --recompute-num-layers 1` 与 `offload=1.0` 以留足 `~31 GiB` 长跑安全余量；`selective` 重计算因 AttnRes 快照与非 MoE 投影跨 15 微批常驻，在前半段 PP 容易触发 268 GiB OOM。
 
 当前固定的 Megatron-Bridge 已提供可复用的 K3 主干。Bridge `v0.7.0` 和 main 的 `20874c8db` 均未实现 K3.1，单独升级 Bridge 无法获得支持，因此本次保留依赖版本。可参考[官方模型配置](https://huggingface.co/moonshotai/Kimi-K3.1-Pro/blob/main/config.json)和 [Bridge 版本差异](https://github.com/NVIDIA-NeMo/Megatron-Bridge/compare/6862ee170a2569607e8ebc5dde91f119779093ca...20874c8dbf87af6eafa8c93c0f44586ddc47fe5a)。
 
@@ -223,23 +242,32 @@ Kimi K3 支持共卡 GRPO，rollout 使用原生 MXFP4 权重。训练保留 BF1
 
 **所有 rollout 节点**都必须安装仓库提供的 SGLang v1.0.0 patch。重载钩子在更新 MXFP4 重打包、融合 decode buffer、MLA 投影和 AttnRes 缓存时保持已捕获的运行时存储地址。Router 支持注销和重新注册 worker，旧请求和健康检查不会影响同 URL 的新 worker。PP 权重转换广播清理后的配置副本，避免权重已收集后再次执行 TP/EP 集合通信。
 
-| 脚本                                                                         | 布局                                           | 用途                                                    |
-| ---------------------------------------------------------------------------- | ---------------------------------------------- | ------------------------------------------------------- |
-| `scripts/training/text/run-kimi-k3-5l-8xgpu-grpo.sh`                         | 训练 TP2/EP4/ETP1，rollout TP8；8 卡           | 5 层/128 专家减配 checkpoint，纯文本 DAPO math 冒烟验证 |
-| `examples/models/kimi-k3/scripts/run-kimi-k3-openr1mm-128xblackwell-grpo.sh` | 训练 TP4/PP4/CP2/EP32/ETP1；128×280G Blackwell | 包含视觉联合训练的全参多模 OpenR1-MM GRPO               |
+| 脚本                                                                               | 布局                                                               | 用途                                                        |
+| ---------------------------------------------------------------------------------- | ------------------------------------------------------------------ | ----------------------------------------------------------- |
+| `scripts/training/text/run-kimi-k3-5l-8xgpu-grpo.sh`                               | 训练 TP2/EP4/ETP1，rollout TP8；8 卡                               | 5 层/128 专家减配 checkpoint，纯文本 DAPO math 冒烟验证     |
+| `examples/models/kimi-k3/scripts/run-kimi-k3-openr1mm-128xblackwell-grpo.sh`       | 训练 TP4/PP4/CP2/EP32/ETP1；128×280G Blackwell                     | 包含视觉联合训练的全参多模 OpenR1-MM GRPO                   |
+| `examples/models/kimi-k3/scripts/run-kimi-k3.1-pro-openr1mm-128xblackwell-grpo.sh` | 训练 TP2/PP4\[23,24,24,22\]/CP4/EP32(128 卡) 或 EP64(256 卡)；ETP1 | 全参 Kimi K3.1 Pro GRPO（含 TileLang DSA 复用与融合索引器） |
 
-全参脚本使用 PP 层数 21/24/24/24、8 个各占 16 卡的 rollout engine（attention TP8/DP2、MoE EP16）、CPU optimizer offload（默认比例 0.9），通过 dummy 初始化 rollout 后完整推送权重，不加载参考模型。它清空继承的 allocator 设置、限制编译线程，并在权重同步时保持 Ray Serve 探针可响应。默认训练 200 个 rollout，每 200 个 rollout 保存一次 model-only checkpoint，只保留一份。未设置 `LOAD_DIR` 时从 HF 初始化；仅模型 checkpoint **不能恢复 optimizer 状态**。
+Kimi K3 全参脚本使用 PP 层数 21/24/24/24、8 个各占 16 卡的 rollout engine（attention TP8/DP2、MoE EP16）、CPU optimizer offload（默认比例 0.9），通过 dummy 初始化 rollout 后完整推送权重，不加载参考模型。它清空继承的 allocator 设置、限制编译线程，并在权重同步时保持 Ray Serve 探针可响应。默认训练 200 个 rollout，每 200 个 rollout 保存一次 model-only checkpoint，只保留一份。未设置 `LOAD_DIR` 时从 HF 初始化；仅模型 checkpoint **不能恢复 optimizer 状态**。
+
+独立的 Kimi K3.1 Pro GRPO 脚本（`run-kimi-k3.1-pro-openr1mm-128xblackwell-grpo.sh`）支持 128 卡（`EP32`，8 引擎）与 256 卡（`NUM_GPUS=256`，自动 `EP64`，16 引擎）弹性扩展，采用均衡 PP 分层 `23/24/24/22`、`TP2/CP4`（`TP*CP=8` 保持机内 NVLink）、CPU 优化器卸载（默认 `OPTIMIZER_OFFLOAD_MODE=cpu` 以兼容共卡 `--selective-offload`；`OPTIMIZER_OFFLOAD_MODE=chunked` 需显式启用）、梯度归约/参数聚合/专家 wgrad 重叠与 `--moe-router-fusion`、`--keep-train-process-groups`、快速 logprob 归一化（`RELAX_LOGPROB_FAST_PATH=1`）以及 Blackwell TileLang DSA 复用与融合索引器。`RELAX_INLINE_OLD_LOG_PROBS=1` 仅在配合 `--loss-type custom_loss --custom-loss-function-path ...` 时生效；设置 `USE_KL_LOSS=1` 可加载参考模型做 KL 约束（自动保留权重备份器不传 `--disable-weights-backuper`）；设置 `ROLLOUT_MAX_CONTEXT_LEN=131072` 并配合目标 `MAX_RESPONSE_LEN` 与 `MAX_TOKENS_PER_GPU=32768` 可跑 128K 长上下文 RL（未显式传 `MAX_PROMPT_LEN` 或为空串时自动按 `ROLLOUT_MAX_CONTEXT_LEN - MAX_RESPONSE_LEN` 推导 `--rollout-max-prompt-len`，并要求剩余预算大于 0）。
 
 ```bash
-export MODEL_DIR=/shared/models/Kimi-K3
+export MODEL_DIR=/shared/models/Kimi-K3.1-Pro
 export DATA_DIR=/shared/data/openr1mm
 export SAVE_DIR=/shared/checkpoints
-export EXP_NAME=kimi-k3-openr1mm-grpo
 export HF_CHECKPOINT="${MODEL_DIR}"
 export PROMPT_SET="${DATA_DIR}/train.parquet"
-DRY_RUN=1 bash examples/models/kimi-k3/scripts/run-kimi-k3-openr1mm-128xblackwell-grpo.sh
+
+# Kimi K3.1 Pro 128 卡（EP32，8 个 rollout 引擎）：
+DRY_RUN=1 bash examples/models/kimi-k3/scripts/run-kimi-k3.1-pro-openr1mm-128xblackwell-grpo.sh
 bash scripts/entrypoint/ray-job.sh \
-  examples/models/kimi-k3/scripts/run-kimi-k3-openr1mm-128xblackwell-grpo.sh
+  examples/models/kimi-k3/scripts/run-kimi-k3.1-pro-openr1mm-128xblackwell-grpo.sh
+
+# Kimi K3.1 Pro 256 卡长上下文 KL 约束 RL（EP64，16 个 rollout 引擎）：
+NUM_GPUS=256 USE_KL_LOSS=1 ROLLOUT_MAX_CONTEXT_LEN=131072 MAX_RESPONSE_LEN=32768 MAX_TOKENS_PER_GPU=32768 \
+  bash scripts/entrypoint/ray-job.sh \
+  examples/models/kimi-k3/scripts/run-kimi-k3.1-pro-openr1mm-128xblackwell-grpo.sh
 ```
 
 全参脚本默认从 `${MODEL_DIR}/Kimi-K3` 读取模型，从 `${DATA_DIR}/multimodal-open-r1-8k-verified/data/train-00000-of-00001_converted_noextract.parquet` 读取数据，字段为 `prompt`、`label` 和 `image`。上例显式设置 `HF_CHECKPOINT` 和 `PROMPT_SET`，以复用 SFT 的目录布局。减配脚本读取 `DATA_DIR` 下的 `dapo-math-17k.jsonl`，`MODEL_DIR` 直接指向减配 checkpoint。其 entropy 系数 0.01 用于在未经重训的冒烟模型 reward 为零时保持梯度，并不构成效果基线。减配脚本可选设置 `SAVE_DIR` 启用完整状态保存和恢复。实验名与 checkpoint 路径固定，时间戳仅用于日志和任务名。ClearML 沿用现有运行环境配置。

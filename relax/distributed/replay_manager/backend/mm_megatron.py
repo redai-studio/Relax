@@ -28,6 +28,12 @@ def uses_native_vision() -> bool:
     return _native_vision.get()
 
 
+def is_consuming_vision_replay() -> bool:
+    """Include text-only ranks with no local replay payload."""
+    reader = _active_reader.get()
+    return reader is not None and reader.enabled and not uses_native_vision()
+
+
 @contextmanager
 def native_vision_forward() -> Iterator[None]:
     """Use the current model's visual weights for the reference policy."""

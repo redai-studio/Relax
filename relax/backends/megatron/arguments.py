@@ -212,7 +212,6 @@ def _validate_qwen38_sft_mok_packing(args: Namespace) -> None:
 def validate_args(args):
     """Run megatron's own validate_args plus slime-specific megatron
     validations."""
-
     if getattr(args, "use_megatron_fsdp", False):
         # Generic launchers use 1 for DDP. MCore checks the driver before Ray starts training actors.
         key = "CUDA_DEVICE_MAX_CONNECTIONS"
@@ -340,8 +339,8 @@ def _hf_validate_args(args, hf_config):
             ("shared_expert_intermediate_size", "moe_shared_expert_intermediate_size", equal),
             ("tie_word_embeddings", "untie_embeddings_and_output_weights", lambda x, y: not x == y),
             ("rope_theta", "rotary_base", equal),
+            ("rms_norm_eps", "norm_epsilon", equal),
         ]
-        + [("rms_norm_eps", "norm_epsilon", equal)]
         if hasattr(args, "norm_epsilon")
         else [("rms_norm_eps", "layernorm_epsilon", equal)]
     ):

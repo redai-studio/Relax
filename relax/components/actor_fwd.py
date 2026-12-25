@@ -23,7 +23,13 @@ app = FastAPI()
 @serve.ingress(app)
 class ActorFwd(Base):
     def __init__(
-        self, healthy: Any, pgs: Optional[Any], num_gpus: int, config: Namespace, role: str, runtime_env: dict = None
+        self,
+        healthy: Any,
+        pgs: Optional[Any],
+        num_gpus: int,
+        config: Namespace,
+        role: str,
+        runtime_env: dict | None = None,
     ) -> None:
         super().__init__()
 

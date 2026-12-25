@@ -28,7 +28,7 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Mapping
 
 from relax.agentic.profile import agentic_trace_events, mark_agentic_event
 from relax.utils.agentic_obs.writers import best_effort, submit_background
@@ -405,24 +405,24 @@ class ManagedAgentProcess:
     ) -> None:
         self._require_resource_release = require_resource_release
         self.resource_released = False
-        self._cleanup_task: Optional["asyncio.Task[None]"] = None
+        self._cleanup_task: asyncio.Task[None] | None = None
         self._launcher = launcher
         self._spec = spec
         self._session_id = session_input.session_id
         self._group_id = session_input.group_id
         self._rollout_mode = session_input.rollout_mode
         self._remaining_timeout = spec.timeout_s
-        self._process: Optional[_LauncherProcess] = None
+        self._process: _LauncherProcess | None = None
         self._launch_finished = asyncio.Event()
         self._startup_ready_path: Path | None = None
         self._startup_nonce = secrets.token_hex(24)
-        self._timeout_started: Optional[float] = None
-        self._timeout_task: Optional["asyncio.Task[None]"] = None
+        self._timeout_started: float | None = None
+        self._timeout_task: asyncio.Task[None] | None = None
         self._timed_out = False
         self._terminated = False
         self._output = SessionOutput()
-        self._observation_log_path: Optional[Path] = None
-        self.observation_log_ref: Optional[str] = None
+        self._observation_log_path: Path | None = None
+        self.observation_log_ref: str | None = None
         self._task = asyncio.create_task(
             self._run(session_input.to_agent_payload()),
             name=f"managed-agent:{session_input.session_id}",
@@ -1207,7 +1207,7 @@ def _enable_child_subreaper() -> None:
 def _supervise_attempt_process(process: subprocess.Popen, control: Any, report_exit: Callable[[int], None]) -> None:
     """Report root exit before reaping this attempt's adopted descendants."""
 
-    root_code: Optional[int] = None
+    root_code: int | None = None
 
     def reap() -> bool:
         nonlocal root_code

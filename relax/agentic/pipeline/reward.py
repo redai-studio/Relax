@@ -223,7 +223,7 @@ class RewardDomain:
     async def _score_session(
         self,
         session_id: str,
-        completion: "asyncio.Future[SessionExport | None]",
+        completion: asyncio.Future[SessionExport | None],
         observe_reward: Callable[[list[Sample]], AsyncContextManager] | None = None,
     ) -> SessionExport | None:
         """Score every JSONL Sample exported by one completed Session."""

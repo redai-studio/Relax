@@ -6,7 +6,7 @@ import math
 import time
 import urllib.parse
 from io import BytesIO
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
 import requests
@@ -32,13 +32,7 @@ _LOCAL_IMAGE_RETRY_ERRNOS = {errno.EAGAIN, errno.EIO, errno.ESTALE, errno.ETIMED
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 
 
-ImageInput = Union[
-    Image.Image,
-    np.ndarray,
-    bytes,
-    bytearray,
-    str,
-]
+ImageInput = Image.Image | np.ndarray | bytes | bytearray | str
 
 
 def resize_qwen_vl_extreme_aspect_ratio(image: Image.Image) -> Image.Image:
@@ -208,8 +202,7 @@ def load_image_from_path(image: str, **kwargs: Any) -> Image.Image:
             raise last_exc
     else:
         is_bundle = image.startswith("wdm-bundle://")
-        if image.startswith("file://"):
-            image = image[7:]
+        image = image.removeprefix("file://")
         # Open directly so a failing filesystem stat cannot hide its errno.
         for attempt in range(_LOCAL_IMAGE_READ_ATTEMPTS):
             image_obj = None
@@ -312,7 +305,7 @@ def load_image(image: ImageInput, **kwargs: Any) -> Image.Image:
 
 
 def fetch_image(
-    info: Dict[str, Union[str, Image.Image]], image_patch_size: int = 14, config: MultimodalConfig = None
+    info: Dict[str, str | Image.Image], image_patch_size: int = 14, config: MultimodalConfig = None
 ) -> Image.Image:
     """Extract, load and resize an image according to `info` metadata.
 

@@ -56,10 +56,10 @@ class TimelineEvent:
         name: str,
         start_ts: float,
         end_ts: float,
-        pid: int = None,
-        tid: int = None,
-        step: int = None,
-        call_stack: str = None,
+        pid: int | None = None,
+        tid: int | None = None,
+        step: int | None = None,
+        call_stack: str | None = None,
     ):
         self.name = name
         self.start_ts = start_ts
