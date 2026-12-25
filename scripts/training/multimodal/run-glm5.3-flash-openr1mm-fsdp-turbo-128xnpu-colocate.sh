@@ -269,6 +269,8 @@ for p in (
         merged_parts.append(p)
 env["PYTHONPATH"] = ":".join(merged_parts)
 env["RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES"] = "1"
+# Allow relax.entrypoints.train's ray.init(runtime_env=...) under Ray 2.55+ when launched via ray job submit.
+env["RAY_OVERRIDE_JOB_RUNTIME_ENV"] = "1"
 for key in (
     "HCCL_NPU_SOCKET_PORT_RANGE",
     "HCCL_CONNECT_TIMEOUT",
