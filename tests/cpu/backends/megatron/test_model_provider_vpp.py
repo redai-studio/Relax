@@ -93,6 +93,8 @@ def _install_fake_megatron(monkeypatch, provider=None):
     arguments = types.ModuleType("megatron.training.arguments")
     tokenizer_package = types.ModuleType("megatron.training.tokenizer")
     tokenizer = types.ModuleType("megatron.training.tokenizer.tokenizer")
+    global_vars = types.ModuleType("megatron.training.global_vars")
+    global_vars.set_args = Mock()
     training_training = types.ModuleType("megatron.training.training")
     bridge = types.ModuleType("megatron.bridge")
     misc = types.ModuleType("relax.utils.misc")
@@ -162,6 +164,7 @@ def _install_fake_megatron(monkeypatch, provider=None):
         "megatron.core.transformer.spec_utils": spec_utils,
         "megatron.core.transformer.transformer_config": transformer_config,
         "megatron.training": training,
+        "megatron.training.global_vars": global_vars,
         "megatron.training.arguments": arguments,
         "megatron.training.tokenizer": tokenizer_package,
         "megatron.training.tokenizer.tokenizer": tokenizer,
@@ -241,6 +244,9 @@ def _bridge_args(**overrides):
         "save": None,
         "use_distributed_optimizer": True,
         "use_megatron_fsdp": False,
+        "data_parallel_sharding_strategy": "optim_grads_params",
+        "overlap_param_gather": False,
+        "overlap_grad_reduce": False,
         "only_train_params_name_list": None,
         "freeze_params_name_list": None,
         "custom_model_provider_path": None,
@@ -995,6 +1001,28 @@ def test_bridge_sets_layerwise_muon_fp8_param_before_construction(monkeypatch, t
         assert build(pre_process=True, post_process=True) is provider.model
 
 
+def test_bridge_sets_distributed_optimizer_mok_mxfp8_fp8_param(monkeypatch):
+    provider = _FakeProvider()
+    provider.fp8_param = False
+    module, provider = _load_model_provider(monkeypatch, provider=provider)
+    args = _bridge_args(
+        moe_megakernel_backend="mok",
+        tensor_model_parallel_size=1,
+        bf16=True,
+        fp8="e4m3",
+        fp8_recipe="mxfp8",
+        fp8_param_gather=True,
+        overlap_param_gather=False,
+        optimizer="adam",
+        use_distributed_optimizer=True,
+        use_layer_wise_distributed_optimizer=False,
+        reuse_grad_buf_for_mxfp8_param_ag=True,
+    )
+    build = module.get_model_provider_func(args)
+    assert provider.finalized and provider.fp8_param
+    assert build(pre_process=True, post_process=True) is provider.model
+
+
 @pytest.mark.parametrize("distributed", [False, True], ids=["ddp", "mfsdp"])
 def test_bridge_provider_preserves_native_offload_policy(monkeypatch, distributed):
     policy = {
@@ -1089,6 +1117,7 @@ def test_bridge_fsdp_rejects_reentrant_chunked_overlap_before_wrap(
     monkeypatch.setattr(sys.modules["megatron.training.training"], "get_megatron_ddp_config", lambda args: ddp_config)
     args = _bridge_args(
         use_megatron_fsdp=True,
+        data_parallel_sharding_strategy=strategy,
         loss_type="sft",
         sft_chunked_logits=True,
         recompute_loss_function=recompute,

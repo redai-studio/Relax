@@ -126,7 +126,7 @@ class TrainingFieldArtifact:
     sample_payload: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
-    def from_sample(cls, sample: Sample) -> "TrainingFieldArtifact":
+    def from_sample(cls, sample: Sample) -> TrainingFieldArtifact:
         return cls(sample_payload=_compact_sample_payload(sample.to_dict()))
 
     def to_sample(self) -> Sample:

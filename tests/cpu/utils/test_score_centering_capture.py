@@ -125,7 +125,7 @@ def _sample():
     tokens, sampled, ids, logprobs = parse_score_centering_response(_metadata(), 2, vocab_size=8)
     return Sample(
         index=7,
-        tokens=[0] + tokens,
+        tokens=[0, *tokens],
         response_length=2,
         rollout_log_probs=sampled,
         rollout_topk_token_ids=ids,

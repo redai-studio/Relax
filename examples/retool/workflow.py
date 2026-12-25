@@ -96,9 +96,9 @@ def main():
 
     def container(command, gpu=False):
         if command[0] == "python3":
-            return [sys.executable] + command[1:]
+            return [sys.executable, *command[1:]]
         if command[0] == "ray":
-            return [sys.executable, "-m", "ray.scripts.scripts"] + command[1:]
+            return [sys.executable, "-m", "ray.scripts.scripts", *command[1:]]
         return command
 
     def run(name, command, env):
@@ -353,8 +353,8 @@ def main():
                     "--no-use-metrics-service",
                     "--no-use-clearml",
                     "--no-use-wandb",
-                ]
-                + resume_args,
+                    *resume_args,
+                ],
                 True,
             )
             train = start_child("train", cmd, g)

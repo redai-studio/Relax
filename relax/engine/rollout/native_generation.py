@@ -28,7 +28,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Mapping, Optional
 
 import torch
 
@@ -71,12 +71,12 @@ def group_sidecar_path(artifact_root: str, task: str, rollout_id: int, group_ind
 # on disk while rollout N generates, so an actor still replaying the previous
 # step's sidecars (fully-async mode) never has a file pulled out from under it.
 _DEFAULT_ARTIFACT_RETENTION_ROLLOUTS = 2
-_TRAJECTORY_REF_CACHE: Dict[Tuple[int, int], Any] = {}
-_CANDIDATE_IMAGE_CACHE: Dict[str, Any] = {}
-_CANDIDATE_IMAGE_ROLLOUT_IDS: Dict[str, int] = {}
+_TRAJECTORY_REF_CACHE: dict[tuple[int, int], Any] = {}
+_CANDIDATE_IMAGE_CACHE: dict[str, Any] = {}
+_CANDIDATE_IMAGE_ROLLOUT_IDS: dict[str, int] = {}
 
 
-def _discard_unpublished_art_refs(rollout_id: int, initial_keys: set[Tuple[int, int]]) -> None:
+def _discard_unpublished_art_refs(rollout_id: int, initial_keys: set[tuple[int, int]]) -> None:
     """Release only this failed acquisition, after writers join and before TQ.
 
     Serialized ObjectRefs remain owner-pinned after a dict pop. Never use this
@@ -178,7 +178,7 @@ def write_group_sidecar(
     """
     from relax.backends.fsdp.runtime import write_trajectory_sidecar
 
-    flat: Dict[str, torch.Tensor] = {}
+    flat: dict[str, torch.Tensor] = {}
     for k, v in common.items():
         flat[f"common.{k}"] = v
     for k, v in conditions.items():
@@ -221,7 +221,7 @@ def _publish_group_trajectory(
     common: Mapping[str, torch.Tensor],
     conditions: Mapping[str, torch.Tensor],
     tracks: Mapping[str, torch.Tensor],
-) -> Tuple[Optional[bytes], str]:
+) -> tuple[Optional[bytes], str]:
     """Opt-in durable transport for memory-constrained rollout heads."""
     storage = sampling.get("trajectory_storage", "ray")
     if storage == "sidecar":
@@ -301,7 +301,7 @@ def _candidate_image_array(image: Any):
 
 def cache_candidate_image(
     image: Any, task: str, rollout_id: int, group_index: int, slot: int
-) -> Tuple[str, Optional[int], Optional[int], str]:
+) -> tuple[str, Optional[int], Optional[int], str]:
     """Keep a training image in the rollout process until reward scoring."""
     arr = _candidate_image_array(image)
     if arr is None:
@@ -325,7 +325,7 @@ def get_cached_candidate_image(uri: str, *, remove: bool = False):
 
 def save_candidate_image(
     image: Any, artifact_root: str, task: str, rollout_id: int, group_index: int, slot: int
-) -> Tuple[str, Optional[int], Optional[int], str]:
+) -> tuple[str, Optional[int], Optional[int], str]:
     """Persist an eval/debug image to PNG; training uses
     :func:`cache_candidate_image`."""
     arr = _candidate_image_array(image)
@@ -371,11 +371,11 @@ def build_candidate_manifest(
     sample_index: int,
     group_index: int,
     policy_version: int,
-    artifact_tracks: List[ArtifactTrack],
+    artifact_tracks: list[ArtifactTrack],
     trajectory_uri: str,
     sampling_fingerprint: str,
     weight_manifest_sha256: str,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     return artifact_manifest_dict(
         task=task,
         sample_index=sample_index,
@@ -400,8 +400,8 @@ def _sha256_tensor(value: str, field_name: str) -> torch.Tensor:
 
 
 def pack_trajectory_provenance(
-    responses: List[Mapping[str, Any]], sampling_fingerprint: str
-) -> Dict[str, torch.Tensor]:
+    responses: list[Mapping[str, Any]], sampling_fingerprint: str
+) -> dict[str, torch.Tensor]:
     """Pack behavior-policy identity beside a group's trajectory tensors.
 
     These fields travel with the Ray object/sidecar, not only in the artifact
@@ -459,10 +459,10 @@ def _prepare_generated_group(
     adapter: Any,
     rollout_id: int,
     fp: str,
-    group: List[Sample],
-    responses: List[Dict[str, Any]],
-    art_budget: Optional[Dict[str, List[int]]] = None,
-) -> List[Sample]:
+    group: list[Sample],
+    responses: list[dict[str, Any]],
+    art_budget: Optional[dict[str, list[int]]] = None,
+) -> list[Sample]:
     group_index = group[0].group_index
     if sampling.get("algorithm") == "art" and (int(rollout_id), int(group_index)) in _TRAJECTORY_REF_CACHE:
         raise RuntimeError("ART rollout refuses to overwrite an existing group trajectory")
@@ -585,7 +585,7 @@ def generate_rollout(args, rollout_id, data_source, data_system_client=None, eva
             )
         if minimum_bytes > cache_limit:
             raise ValueError("ART dense trajectory lower bound exceeds max_cache_bytes before dispatch.")
-    out_groups: List[List[Sample]] = []
+    out_groups: list[list[Sample]] = []
     base_seed = int(args.generation_seed)
     request_sampling_base = {**sampling, "_rollout_id": int(rollout_id), "_base_seed": base_seed, "_evaluation": False}
     driver_xt = bool(sampling.get("driver_xt", True))
@@ -626,7 +626,7 @@ def generate_rollout(args, rollout_id, data_source, data_system_client=None, eva
     # generation (num_outputs_per_prompt = n). It is the bigger win and the
     # plumbing exists, but Qwen-Image's denoising path does not repeat the text
     # conditioning to the expanded batch -- see build_rollout_request.
-    def build_wave_requests(wave: List[List[Sample]]) -> List[List[Dict[str, Any]]]:
+    def build_wave_requests(wave: list[list[Sample]]) -> list[list[dict[str, Any]]]:
         requests = []
         for group in wave:
             group_index = group[0].group_index
@@ -730,7 +730,7 @@ def evaluate_rollout(args, rollout_id: int):
     from relax.models.sensenova.rollout import is_sensenova_rollout_request
 
     eval_t0 = time.time()
-    eval_metrics: Dict[str, float] = {}
+    eval_metrics: dict[str, float] = {}
     datasets = getattr(args, "eval_datasets", None) or []
     if not datasets:
         logger.warning("native evaluate_rollout: no eval_datasets configured; nothing to evaluate.")
@@ -748,7 +748,7 @@ def evaluate_rollout(args, rollout_id: int):
     }
     artifact_root = os.path.join(args.artifact_root, "eval")
 
-    results: Dict[str, Dict[str, Any]] = {}
+    results: dict[str, dict[str, Any]] = {}
     for cfg in datasets:
         prompts = _read_eval_prompts(args, cfg)
         if not prompts:
@@ -756,7 +756,7 @@ def evaluate_rollout(args, rollout_id: int):
             continue
         n = int(getattr(cfg, "n_samples_per_eval_prompt", None) or args.n_samples_per_eval_prompt or 1)
 
-        scored: List[Sample] = []
+        scored: list[Sample] = []
         # n single-candidate requests per prompt, with every candidate of a wave
         # of len(engines) prompts spread across ALL engines by _dispatch_groups.
         # The previous shape dispatched one prompt's n requests at a time — with
@@ -826,7 +826,7 @@ def evaluate_rollout(args, rollout_id: int):
             continue
         weights = args.reward_component_weights or {}
         primary = max(weights, key=weights.get) if weights else next(iter(component_rewards))
-        entry: Dict[str, Any] = {"rewards": [float(v) for v in component_rewards[primary]]}
+        entry: dict[str, Any] = {"rewards": [float(v) for v in component_rewards[primary]]}
         # Surface every component so a multi-component reward is fully visible.
         for comp, vals in component_rewards.items():
             if comp != primary:
@@ -850,7 +850,7 @@ def evaluate_rollout(args, rollout_id: int):
     return RolloutFnEvalOutput(data=results)
 
 
-def _log_eval_perf(args, rollout_id: int, eval_time: float, eval_metrics: Dict[str, float]) -> None:
+def _log_eval_perf(args, rollout_id: int, eval_time: float, eval_metrics: dict[str, float]) -> None:
     """Emit eval duration + shape/component metrics.
 
     Eval generation runs a full denoising pass per candidate and can take
@@ -915,7 +915,7 @@ def _native_generation_sample_id(
     return f"prompt:{prompt_id}:sample:{int(slot)}"
 
 
-def _read_eval_prompts(args, cfg) -> List[Sample]:
+def _read_eval_prompts(args, cfg) -> list[Sample]:
     """Read an eval prompt jsonl into ``Sample`` prototypes (one per prompt).
 
     Diffusion prompts are plain strings, so this deliberately bypasses the text
@@ -927,7 +927,7 @@ def _read_eval_prompts(args, cfg) -> List[Sample]:
         logger.warning(f"native evaluate_rollout: eval dataset path {path!r} does not exist.")
         return []
     prompt_key = getattr(cfg, "input_key", None) or args.input_key or "prompt"
-    samples: List[Sample] = []
+    samples: list[Sample] = []
     with open(path, encoding="utf-8") as handle:
         for line in handle:
             line = line.strip()
@@ -954,7 +954,7 @@ def _read_eval_prompts(args, cfg) -> List[Sample]:
     return samples
 
 
-def _log_raw_reward(args, rollout_id: int, sample_groups: List[List[Sample]]) -> None:
+def _log_raw_reward(args, rollout_id: int, sample_groups: list[list[Sample]]) -> None:
     """Log the rollout's raw reward distribution from the produced Samples."""
     rewards = [
         sample.get_reward_value(args) for group in sample_groups for sample in group if sample.reward is not None
@@ -994,7 +994,7 @@ def _log_rollout_perf(args, rollout_id: int, gen_time: float, reward_time: float
     _emit_tracking_metrics(args, metrics, int(metrics["rollout/step"]), "native generate_rollout")
 
 
-def _emit_tracking_metrics(args, metrics: Dict[str, float], step: int, context: str) -> None:
+def _emit_tracking_metrics(args, metrics: dict[str, float], step: int, context: str) -> None:
     """Push a metric dict to the tracking backends; never fail the caller.
 
     Only the SINK is guarded, and deliberately so: the backends are wandb /
@@ -1015,7 +1015,7 @@ def _emit_tracking_metrics(args, metrics: Dict[str, float], step: int, context: 
         logger.warning(f"{context}: metric sink failed ({type(e).__name__}: {e}); metrics dropped.", exc_info=True)
 
 
-def adapter_pack_group(adapter, responses: List[Mapping[str, Any]]):
+def adapter_pack_group(adapter, responses: list[Mapping[str, Any]]):
     """Stack per-candidate packed trajectories into group
     ``common/cond/tracks`` dicts.
 
@@ -1032,9 +1032,9 @@ def adapter_pack_group(adapter, responses: List[Mapping[str, Any]]):
     packed = [adapter.pack_trajectory(r) for r in responses]
     if not packed:
         return {}, {}, {}
-    common: Dict[str, torch.Tensor] = {}
-    conditions: Dict[str, torch.Tensor] = {}
-    tracks: Dict[str, torch.Tensor] = {}
+    common: dict[str, torch.Tensor] = {}
+    conditions: dict[str, torch.Tensor] = {}
+    tracks: dict[str, torch.Tensor] = {}
     keys = packed[0].keys()
     for key in keys:
         if key.startswith("cond_"):
@@ -1081,7 +1081,7 @@ def convert_samples_to_train_data(args, samples):
     """
     from relax.utils.utils import dict_to_tensordict, post_process_rewards
 
-    flat: List[Sample] = _flatten(samples)
+    flat: list[Sample] = _flatten(samples)
     rewards = post_process_rewards(args, flat)
 
     group_indices, trajectory_slots = [], []
@@ -1192,7 +1192,7 @@ def hydrate_micro_batches(args, adapter, rollout_id, rollout_data_ref, *, dp_ran
         )
 
     # group_index -> {trajectory_slot: row position}. Keyed, not positional.
-    by_group: Dict[int, Dict[int, int]] = {}
+    by_group: dict[int, dict[int, int]] = {}
     group_ids = rows["group_indices"].tolist()
     slots = rows["trajectory_slots"].tolist()
     for i, (g, slot) in enumerate(zip(group_ids, slots)):
@@ -1207,7 +1207,7 @@ def hydrate_micro_batches(args, adapter, rollout_id, rollout_data_ref, *, dp_ran
     if (args.sampling_config or {}).get("algorithm") == "art":
         return _hydrate_art_micro_batches(args, adapter, rollout_id, rows, by_group, dp_rank, dp_world)
 
-    micro_batches: List[Dict[str, Any]] = []
+    micro_batches: list[dict[str, Any]] = []
     group_order = sorted(by_group)
     for group_index in group_order:
         group_slots = by_group[group_index]
@@ -1278,10 +1278,10 @@ def _hydrate_art_micro_batches(
     adapter: Any,
     rollout_id: int,
     rows: Any,
-    by_group: Dict[int, Dict[int, int]],
+    by_group: dict[int, dict[int, int]],
     dp_rank: int,
     dp_world: int,
-) -> List[Dict[str, Any]]:
+) -> list[dict[str, Any]]:
     from relax.engine.rollout.art_replay import hydrate_art_micro_batches
 
     return hydrate_art_micro_batches(
@@ -1298,7 +1298,7 @@ def _hydrate_art_micro_batches(
     )
 
 
-def _expand_shared_conditions(batch: Dict[str, torch.Tensor], num_candidates: int) -> Dict[str, torch.Tensor]:
+def _expand_shared_conditions(batch: dict[str, torch.Tensor], num_candidates: int) -> dict[str, torch.Tensor]:
     """Broadcast deduplicated group conditions back to the candidate count.
 
     :func:`adapter_pack_group` stores a group's identical condition tensors once
@@ -1309,7 +1309,7 @@ def _expand_shared_conditions(batch: Dict[str, torch.Tensor], num_candidates: in
     """
     if num_candidates <= 1:
         return batch
-    out: Dict[str, torch.Tensor] = {}
+    out: dict[str, torch.Tensor] = {}
     for key, val in batch.items():
         if key.startswith("cond_") and isinstance(val, torch.Tensor) and val.shape[:1] == (1,):
             out[key] = val.expand(num_candidates, *val.shape[1:])
@@ -1318,7 +1318,7 @@ def _expand_shared_conditions(batch: Dict[str, torch.Tensor], num_candidates: in
     return out
 
 
-def _candidate_chunks(local_size: int, micro_batch_size: int) -> List[List[int]]:
+def _candidate_chunks(local_size: int, micro_batch_size: int) -> list[list[int]]:
     """Split ``range(local_size)`` into equal chunks of ``micro_batch_size``.
 
     Returns a single full-slice chunk when the split is disabled (``<= 0``), a
@@ -1348,8 +1348,8 @@ _GROUP_SHARED_KEYS = frozenset(
 
 
 def _shard_group_batch(
-    batch: Dict[str, torch.Tensor], group_size: int, local_idx: List[int]
-) -> Dict[str, torch.Tensor]:
+    batch: dict[str, torch.Tensor], group_size: int, local_idx: list[int]
+) -> dict[str, torch.Tensor]:
     """Select this rank's candidate subset from a group batch (design doc 3.1).
 
     Per-candidate tensors are stacked with the candidate as dim 0 (see
@@ -1363,7 +1363,7 @@ def _shard_group_batch(
     if len(local_idx) == group_size:
         return batch
     index = torch.as_tensor(local_idx, dtype=torch.long)
-    sharded: Dict[str, torch.Tensor] = {}
+    sharded: dict[str, torch.Tensor] = {}
     for key, val in batch.items():
         if key not in _GROUP_SHARED_KEYS and isinstance(val, torch.Tensor) and val.shape[:1] == (group_size,):
             sharded[key] = val.index_select(0, index)
@@ -1372,7 +1372,7 @@ def _shard_group_batch(
     return sharded
 
 
-def _load_group_batch(sidecar_path: str, adapter) -> Dict[str, torch.Tensor]:
+def _load_group_batch(sidecar_path: str, adapter) -> dict[str, torch.Tensor]:
     """Load one group's trajectory sidecar into a flat tensor batch.
 
     ``--artifact-root`` must be on storage that every trainer rank can read:
@@ -1395,14 +1395,14 @@ def _load_group_batch(sidecar_path: str, adapter) -> Dict[str, torch.Tensor]:
             "--artifact-retention-rollouts."
         )
     tensors, _meta = hydrate_trajectory_sidecar(sidecar_path)
-    batch: Dict[str, torch.Tensor] = {}
+    batch: dict[str, torch.Tensor] = {}
     for key, val in tensors.items():
         _ns, _, name = key.partition(".")
         batch[name] = val
     return batch
 
 
-def _load_group_batch_for_rows(args, adapter, rollout_id: int, group_index: int, rows, positions: List[int]):
+def _load_group_batch_for_rows(args, adapter, rollout_id: int, group_index: int, rows, positions: list[int]):
     """Load a group from Ray shared memory, with sidecars as a legacy
     fallback."""
     if "trajectory_refs" in rows:
@@ -1439,7 +1439,7 @@ def _load_group_batch_for_rows(args, adapter, rollout_id: int, group_index: int,
 # ---------------------------------------------------------------------------
 
 
-def _flatten(samples) -> List[Sample]:
+def _flatten(samples) -> list[Sample]:
     if samples and isinstance(samples[0], list):
         return [s for group in samples for s in group]
     return list(samples)
@@ -1502,10 +1502,10 @@ def _get_engines(args, data_system_client):
 
 def _dispatch_groups(
     engines,
-    group_requests: List[List[Dict[str, Any]]],
+    group_requests: list[list[dict[str, Any]]],
     *,
     use_art_transport: bool = False,
-) -> List[List[Dict[str, Any]]]:
+) -> list[list[dict[str, Any]]]:
     """Spread every candidate of every group across all engines; regroup on
     return.
 
@@ -1524,13 +1524,13 @@ def _dispatch_groups(
         raise RuntimeError("native generate_rollout: no generation engines available.")
     import ray
 
-    flat: List[Dict[str, Any]] = []
-    spans: List[Tuple[int, int]] = []
+    flat: list[dict[str, Any]] = []
+    spans: list[tuple[int, int]] = []
     for reqs in group_requests:
         spans.append((len(flat), len(flat) + len(reqs)))
         flat.extend(reqs)
 
-    shards: List[List[int]] = [[] for _ in engines]
+    shards: list[list[int]] = [[] for _ in engines]
     for i in range(len(flat)):
         shards[i % len(engines)].append(i)
     refs, order = [], []
@@ -1541,7 +1541,7 @@ def _dispatch_groups(
         refs.append(generate.remote([flat[i] for i in idxs]))
         order.append(idxs)
 
-    out: List[Optional[Dict[str, Any]]] = [None] * len(flat)
+    out: list[Optional[dict[str, Any]]] = [None] * len(flat)
     shard_results = ray.get(refs)
     if use_art_transport:
         from relax.utils.art_tensor_transport import unpack_shards

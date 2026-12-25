@@ -6,7 +6,7 @@ import threading
 from argparse import Namespace
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
-from typing import Any, Union
+from typing import Any
 
 import wandb
 from fastapi import FastAPI, Request
@@ -49,13 +49,13 @@ TIMELINE_EVENTS_KEY = "__timeline_events__"
 class LogMetricRequest(BaseModel):
     step: int
     metric_name: str
-    metric_value: Union[float, int, str, dict, list[dict]]
+    metric_value: float | int | str | dict | list[dict]
     tags: dict[str, str] | None = None
 
 
 class LogMetricsBatchRequest(BaseModel):
     step: int
-    metrics: dict[str, Union[float, int, str, dict, list[dict]]]
+    metrics: dict[str, float | int | str | dict | list[dict]]
     tags: dict[str, str] | None = None
 
 
@@ -181,7 +181,6 @@ class MetricsService:
         rank/group), MetricsService is a single Ray Serve replica that only
         needs basic project and run name configuration.
         """
-
         if config.wandb_mode:
             os.environ["WANDB_MODE"] = config.wandb_mode
 

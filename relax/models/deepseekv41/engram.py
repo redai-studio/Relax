@@ -14,7 +14,6 @@ from typing import Any
 
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.utils.checkpoint
 from megatron.core.extensions.transformer_engine import TELinear
 from megatron.core.tensor_parallel.layers import set_tensor_model_parallel_attributes
@@ -24,6 +23,7 @@ from megatron.core.tensor_parallel.mappings import (
 )
 from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from megatron.core.transformer.transformer_config import TransformerConfig
+from torch import nn
 
 from relax.utils.env import Envs, validate_engram_table_mode
 

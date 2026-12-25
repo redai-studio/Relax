@@ -35,7 +35,7 @@ class _RemoteCall:
     ``ray.get`` resolves to whatever the engine was configured to return (or
     raises, for a dead engine)."""
 
-    def __init__(self, engine: "_FakeEngine", method: str):
+    def __init__(self, engine: _FakeEngine, method: str):
         self._engine = engine
         self._method = method
 
