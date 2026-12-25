@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Compare per-input-token log-probabilities between SGLang and Megatron for
+r"""Compare per-input-token log-probabilities between SGLang and Megatron for
 DotsOCR2 on the same multimodal input (text + image).
 
 Single-GPU debugging utility (tp=pp=cp=ep=1). The goal is to localize the
@@ -27,9 +27,9 @@ free the megatron model before launching SGLang's worker subprocess.
 
 Example::
 
-    python scripts/debug/compare_sglang_megatron_dotsocr.py \\
-        --hf-checkpoint /data/rednote-hilab/dots.mocr/ \\
-        --image /data/sample.png \\
+    python scripts/debug/compare_sglang_megatron_dotsocr.py \
+        --hf-checkpoint /data/rednote-hilab/dots.mocr/ \
+        --image /data/sample.png \
         --prompt "Describe this image."
 
 Use ``--side megatron`` / ``--side sglang`` for incremental debugging when
@@ -45,7 +45,6 @@ import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
 
 import torch
 
@@ -65,7 +64,7 @@ class DumpRecord:
     input_ids: list[int]  # post-image-expansion token sequence (length T)
     # logprobs[i] = log P(input_ids[i] | input_ids[:i]), length T;
     # entry 0 is None (no conditioning available).
-    logprobs: list[Optional[float]]
+    logprobs: list[float | None]
     meta: dict
 
 
@@ -645,7 +644,7 @@ def _print_provider_vs_hf_config(provider, hf_config) -> None:
         hf_n, pv_n = _norm(hf_v), _norm(pv_v)
         annot = isinstance(hf_n, str) and (hf_n.startswith("N/A") or "(" in hf_n)
         ok = "✓" if annot else ("✓" if hf_n == pv_n else "✗ MISMATCH")
-        print(f"  {name:<28} {str(hf_n):<35} {str(pv_n):<35} {ok}")
+        print(f"  {name:<28} {hf_n!s:<35} {pv_n!s:<35} {ok}")
     print()
 
 
@@ -703,13 +702,13 @@ def _check_megatron_weights_vs_hf(args: argparse.Namespace, bridge, model) -> No
     print(f"\n  --- layer 0 weights ({len(layer0)} tensors) ---")
     print(f"  {'name':<55} {'shape_mg':<20} {'shape_hf':<20} {'cos':>10} {'|Δ|mean':>10} {'|Δ|max':>10}")
     for name, smg, shf, cos, dm, dx in sorted(layer0, key=lambda r: r[0]):
-        print(f"  {name:<55} {str(smg):<20} {str(shf):<20} {cos:>10.6f} {dm:>10.6f} {dx:>10.6f}")
+        print(f"  {name:<55} {smg!s:<20} {shf!s:<20} {cos:>10.6f} {dm:>10.6f} {dx:>10.6f}")
 
     bad = [r for r in rows if (not (r[3] != r[3])) and (r[3] < 0.999 or r[5] > 0.01)]
     bad.sort(key=lambda r: (r[3], -r[5]))
     print(f"\n  --- worst {min(30, len(bad))} weights across full model (cos<0.999 or |Δ|max>0.01) ---")
     for name, smg, shf, cos, dm, dx in bad[:30]:
-        print(f"  {name:<55} {str(smg):<20} {str(shf):<20} {cos:>10.6f} {dm:>10.6f} {dx:>10.6f}")
+        print(f"  {name:<55} {smg!s:<20} {shf!s:<20} {cos:>10.6f} {dm:>10.6f} {dx:>10.6f}")
     if not bad:
         print("  (none — all loaded weights round-trip cleanly to HF format)")
     print()
@@ -863,7 +862,7 @@ def run_megatron(args: argparse.Namespace) -> DumpRecord:
 
     logprobs_all = F.log_softmax(logits.float(), dim=-1)  # (1, T, V)
     ids = input_ids[0].tolist()
-    per_token: list[Optional[float]] = [None]
+    per_token: list[float | None] = [None]
     for t in range(1, len(ids)):
         per_token.append(float(logprobs_all[0, t - 1, ids[t]].item()))
 
@@ -981,7 +980,7 @@ def run_hf(args: argparse.Namespace) -> DumpRecord:
 
     logprobs_all = F.log_softmax(logits.float(), dim=-1)
     ids = input_ids[0].tolist()
-    per_token: list[Optional[float]] = [None]
+    per_token: list[float | None] = [None]
     for t in range(1, len(ids)):
         per_token.append(float(logprobs_all[0, t - 1, ids[t]].item()))
 
@@ -1067,7 +1066,7 @@ def run_sglang(args: argparse.Namespace) -> DumpRecord:
     meta = out["meta_info"]
     raw = meta["input_token_logprobs"]
     sglang_ids = [int(item[1]) for item in raw]
-    per_token: list[Optional[float]] = [(None if item[0] is None else float(item[0])) for item in raw]
+    per_token: list[float | None] = [(None if item[0] is None else float(item[0])) for item in raw]
 
     if sglang_ids != expected_ids:
         # Not fatal — image-token expansion can differ depending on processor
@@ -1398,7 +1397,7 @@ def _compare_megatron_qkv_split_vs_hf(mg_dict: dict, hf_dict: dict, aligned_n: i
         a, b = _trim_to_aligned_prefix(mg_t, hf_t, aligned_n)
         s = _stats_one_tensor(a, b)
         print(
-            f"  {label:<10} {str(tuple(mg_t.shape)):<20} {str(tuple(hf_t.shape)):<20} "
+            f"  {label:<10} {tuple(mg_t.shape)!s:<20} {tuple(hf_t.shape)!s:<20} "
             f"{s['cos']:>10.6f} {s['abs_mean']:>10.4f} {s['abs_max']:>10.4f}"
         )
     print()
@@ -1435,7 +1434,7 @@ def compare_intermediates(dump_dir: Path, aligned_n: int) -> None:
             return (1, idx, sub)
         return order.get(name, (4, 0, 0))
 
-    first_bad: Optional[str] = None
+    first_bad: str | None = None
     for name in sorted(common, key=sort_key):
         a, b = mg[name], hf[name]
         a, b = _trim_to_aligned_prefix(a, b, aligned_n)
@@ -1444,7 +1443,7 @@ def compare_intermediates(dump_dir: Path, aligned_n: int) -> None:
         if s["cos"] <= 0.999 and first_bad is None:
             first_bad = name
         print(
-            f"{name:<14} {str(s['shape_a']):<22} {str(s['shape_b']):<22} "
+            f"{name:<14} {s['shape_a']!s:<22} {s['shape_b']!s:<22} "
             f"{s['cos']:>10.6f} {s['abs_mean']:>10.4f} {s['abs_max']:>10.4f} {s['rel_mean']:>10.4f}{marker}"
         )
     if first_bad:

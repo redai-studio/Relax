@@ -5,7 +5,7 @@ import os
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Optional
 
 import ray
 
@@ -46,7 +46,7 @@ class HealthStatus:
 
     def __init__(self, fault_generation: int | None = None, fault_seed: dict | None = None) -> None:
         """Initialize with empty health state."""
-        self.state: Dict[str, ServiceHealthState] = {}
+        self.state: dict[str, ServiceHealthState] = {}
         self._fault_generation = None
         self._fault_source = None
         self._fault_observation_error = False
@@ -123,6 +123,10 @@ class HealthStatus:
         Args:
             role: Service role name (e.g., 'actor', 'rollout')
             error: Optional error message describing the failure
+            return_fault: Whether to return the recorded fault after marking the service unhealthy
+            reason_code: Reason recorded for the service failure
+            include_trace_context: When both this flag and ``return_fault`` are true, wrap the fault
+                in a dict under ``"fault"`` and include ``"trace_contexts"`` when available
         """
         if role not in self.state:
             self.state[role] = ServiceHealthState()
@@ -185,11 +189,12 @@ class HealthStatus:
             self.state[role].fatal = True
         self._observe("error", role, "reported_error", self.state[role].fatal)
 
-    def get_service_health(self, role: str, include_fault: bool = False) -> Dict:
+    def get_service_health(self, role: str, include_fault: bool = False) -> dict:
         """Get detailed health info for a service.
 
         Args:
             role: Service role name
+            include_fault: Whether to include fault details in the health report
 
         Returns:
             Dict with healthy, error, last_heartbeat, current_step, task_running
@@ -215,7 +220,7 @@ class HealthStatus:
             **(self._fault_details(role) if include_fault else {}),
         }
 
-    def get_all_health(self) -> Dict[str, Dict]:
+    def get_all_health(self) -> dict[str, dict]:
         """Get health info for all services.
 
         Returns:
@@ -226,7 +231,7 @@ class HealthStatus:
             result[role] = self.get_service_health(role)
         return result
 
-    def get_unhealthy_services(self, include_faults: bool = False) -> List[str] | dict:
+    def get_unhealthy_services(self, include_faults: bool = False) -> list[str] | dict:
         """Get list of currently unhealthy services.
 
         Returns:
@@ -243,7 +248,7 @@ class HealthStatus:
             **snapshot_details(observed, self._fault_generation, self._fault_observation_error, self._fault_receipts),
         }
 
-    def get_stale_services(self) -> List[str]:
+    def get_stale_services(self) -> list[str]:
         """Get services that have stale heartbeat (timeout).
 
         Returns:
@@ -471,6 +476,9 @@ class HealthManager:
 
         Args:
             check_interval: Interval for periodic health checks.
+            config: Job configuration used to set node affinity for the health status actor.
+            fault_events: Optional runtime that binds the fault source and receives health checker events.
+            fault_recovery: Recovery state passed to the fault runtime when binding the source.
         """
         self._fault_events = fault_events
         generation, seed = fault_events.bind_source(fault_recovery) if fault_events is not None else (None, None)
@@ -565,7 +573,7 @@ class HealthManager:
         """
         self.status.report_error.remote(role, error, fatal=fatal)
 
-    def get_service_health(self, role: str) -> Dict:
+    def get_service_health(self, role: str) -> dict:
         """Get detailed health info for a service.
 
         Args:
@@ -576,7 +584,7 @@ class HealthManager:
         """
         return ray.get(self.status.get_service_health.remote(role))
 
-    def get_all_health(self) -> Dict[str, Dict]:
+    def get_all_health(self) -> dict[str, dict]:
         """Get health info for all services.
 
         Returns:

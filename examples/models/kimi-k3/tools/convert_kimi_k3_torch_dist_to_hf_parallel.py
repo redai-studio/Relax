@@ -14,7 +14,6 @@ CPU Gloo; gathered values stay bit-identical.
 
 from __future__ import annotations
 
-import argparse
 import json
 import re
 import sys
@@ -22,10 +21,13 @@ import time
 import uuid
 from datetime import timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any
 
 
 if TYPE_CHECKING:
+    import argparse
+    from collections.abc import Callable
+
     import torch
 
 
@@ -118,7 +120,7 @@ def convert_expert(
                 # Older Bridge EP gather uses squeeze().unsqueeze(-1),
                 # dropping singleton block axes and adding a trailing axis.
                 # Restore only that known layout, never arbitrary equal-numel shapes.
-                legacy_shape = tuple(dim for dim in shape if dim != 1) + (1,)
+                legacy_shape = (*(dim for dim in shape if dim != 1), 1)
                 if len(shape) != 2 or tuple(tensor.shape) != legacy_shape:
                     raise ValueError(f"HF scale shape mismatch for {key}: {tuple(tensor.shape)} != {shape}")
                 tensor = tensor.reshape(shape)

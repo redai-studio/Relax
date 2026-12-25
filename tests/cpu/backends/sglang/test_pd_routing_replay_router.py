@@ -10,6 +10,8 @@ import subprocess
 import sys
 import threading
 import time
+from functools import partial
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -134,6 +136,16 @@ class Handler(BaseHTTPRequestHandler):
         self.server.response_finished.set()
 
 
+def _stop_worker(worker: ThreadingHTTPServer, thread: threading.Thread) -> None:
+    # The connection-refused case closes its listener before teardown.
+    if worker.fileno() != -1:
+        if thread.is_alive():
+            worker.shutdown()
+        worker.server_close()
+    if thread.ident is not None:
+        thread.join(timeout=2)
+
+
 @pytest.fixture
 def router(tmp_path, request):
     regular = getattr(request, "param", None) == "regular"
@@ -158,9 +170,10 @@ def router(tmp_path, request):
         )
     )
     workers = []
-    threads = []
     for role in ("null", "null") if regular else ("prefill", "decode"):
         worker = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=worker.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        request.addfinalizer(partial(_stop_worker, worker, thread))
         worker.daemon_threads = True
         worker.num_ranks = 2 if pd_retry else 1
         # Exercise both server_info contracts in the existing DP routing tests.
@@ -175,16 +188,8 @@ def router(tmp_path, request):
         worker.controls = []
         worker.result = response(3, 1, [1] * 12)
         worker.url = f"http://127.0.0.1:{worker.server_port}"
-        thread = threading.Thread(target=worker.serve_forever, daemon=True)
         thread.start()
         workers.append(worker)
-        threads.append(thread)
-    with socket.socket() as reservation, socket.socket() as metrics_reservation:
-        reservation.bind(("127.0.0.1", 0))
-        metrics_reservation.bind(("127.0.0.1", 0))
-        port = reservation.getsockname()[1]
-        metrics_port = metrics_reservation.getsockname()[1]
-    url = f"http://127.0.0.1:{port}"
     log_path = tmp_path / "router.log"
     for worker in workers:
         worker.router_log_path = log_path
@@ -214,8 +219,6 @@ def router(tmp_path, request):
         "sglang_router.launch_router",
         "--host",
         "127.0.0.1",
-        "--port",
-        str(port),
         *worker_args,
         "--policy",
         "consistent_hashing" if pd_retry else "round_robin",
@@ -230,33 +233,47 @@ def router(tmp_path, request):
         "debug",
         "--prometheus-host",
         "127.0.0.1",
-        "--prometheus-port",
-        str(metrics_port),
     ]
-    with log_path.open("wb") as log:
-        process = subprocess.Popen(
-            command,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "HF_HUB_OFFLINE": "1", "HF_ENDPOINT": workers[0].url},
-            stdin=subprocess.DEVNULL,
-        )
+    expected_workers = 4 if pd_retry and not empty_prefill else 2
+    worker_urls = tuple(worker.url for worker in workers)
+    # The router CLI rejects port 0. Another worker can take either port before the child binds.
+    for attempt in range(3):
+        with socket.socket() as reservation, socket.socket() as metrics_reservation:
+            reservation.bind(("127.0.0.1", 0))
+            metrics_reservation.bind(("127.0.0.1", 0))
+            port = reservation.getsockname()[1]
+            metrics_port = metrics_reservation.getsockname()[1]
+        url = f"http://127.0.0.1:{port}"
+        with log_path.open("wb") as log:
+            process = subprocess.Popen(
+                [*command, "--port", str(port), "--prometheus-port", str(metrics_port)],
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "HF_HUB_OFFLINE": "1", "HF_ENDPOINT": workers[0].url},
+                stdin=subprocess.DEVNULL,
+            )
         try:
             for _ in range(100):
-                assert process.poll() is None, log_path.read_text()
-                try:
-                    with urlopen(url + "/workers", timeout=0.2) as request:
-                        state = json.load(request)
-                    if len(state.get("workers", [])) == (2 if empty_prefill else 4 if pd_retry else 2) and all(
-                        w["is_healthy"] for w in state["workers"]
-                    ):
+                if process.poll() is not None:
+                    output = log_path.read_text()
+                    if attempt < 2 and "Address already in use" in output:
                         break
-                except (URLError, TimeoutError):
-                    pass
+                    pytest.fail(output)
+                # A competing listener (e.g. Prometheus) may answer before the child reports a bind failure.
+                try:
+                    with urlopen(url + "/workers", timeout=0.2) as reply:
+                        payload = json.load(reply)
+                    registered = payload.get("workers", []) if isinstance(payload, dict) else []
+                except (URLError, HTTPException, TimeoutError, ConnectionResetError, ValueError):
+                    registered = []
+                if len(registered) == expected_workers and all(
+                    w["is_healthy"] and w["url"].startswith(worker_urls) for w in registered
+                ):
+                    yield url, workers
+                    return
                 time.sleep(0.1)
             else:
                 pytest.fail(log_path.read_text())
-            yield url, workers
         finally:
             if process.poll() is None:
                 process.terminate()
@@ -265,11 +282,6 @@ def router(tmp_path, request):
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=3)
-            for worker in workers:
-                worker.shutdown()
-                worker.server_close()
-            for thread in threads:
-                thread.join(timeout=2)
 
 
 def generate(router, *, start=0, stream=False, batch=False, rid=None, session=None):

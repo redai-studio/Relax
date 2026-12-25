@@ -3,43 +3,25 @@
 """DCS bucket failures release the update lock without hiding the original
 error."""
 
-import ast
-import logging
-from pathlib import Path
+from concurrent.futures import Future
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-
-@pytest.fixture()
-def dcs_update_bucket():
-    path = Path(__file__).resolve().parents[4] / "relax/distributed/checkpoint_service/backends/device_direct.py"
-    tree = ast.parse(path.read_text())
-    backend = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "DeviceDirectBackend")
-    method = next(
-        node
-        for node in backend.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_update_bucket_weights_from_distributed"
-    )
-    module = ast.Module(
-        body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), method],
-        type_ignores=[],
-    )
-    namespace = {}
-    exec(compile(ast.fix_missing_locations(module), str(path), "exec"), namespace)
-    return namespace
+from relax.distributed.checkpoint_service.backends import device_direct
 
 
+@pytest.mark.parametrize("transport", ["ray", "local_future"])
 @pytest.mark.parametrize("release_fails", [False, True])
 def test_http_failure_releases_dcs_lock_preserves_error_and_does_not_advance_progress(
-    dcs_update_bucket, release_fails
+    monkeypatch, transport, release_fails
 ):
     calls = []
     original_error = RuntimeError("HTTP 400: partial weights")
 
-    def get(value):
-        if value == "http":
+    def fake_ray_get(value):
+        if value == ["http"]:
             raise original_error
         if value == "release":
             calls.append("release")
@@ -47,24 +29,27 @@ def test_http_failure_releases_dcs_lock_preserves_error_and_does_not_advance_pro
                 raise RuntimeError("lock actor stopped")
         return value
 
-    namespace = dcs_update_bucket
-    namespace.update(
-        ray=SimpleNamespace(get=get),
-        dist=SimpleNamespace(broadcast=lambda *args, **kwargs: SimpleNamespace(wait=lambda: None)),
-        logger=logging.getLogger(__name__),
+    monkeypatch.setattr(device_direct.ray, "get", fake_ray_get)
+    monkeypatch.setattr(device_direct.dist, "broadcast", lambda *args, **kwargs: SimpleNamespace(wait=lambda: None))
+
+    backend = object.__new__(device_direct.DeviceDirectBackend)
+    backend._group_name = "slime-pp_7"
+    backend._model_update_groups = object()
+    backend.weight_version = 1
+    backend.lock = SimpleNamespace(
+        acquire=SimpleNamespace(remote=lambda: True), release=SimpleNamespace(remote=lambda: "release")
     )
-    state = SimpleNamespace(
-        _group_name="slime-pp_7",
-        _model_update_groups=object(),
-        weight_version=1,
-        lock=SimpleNamespace(
-            acquire=SimpleNamespace(remote=lambda: True), release=SimpleNamespace(remote=lambda: "release")
-        ),
-        rollout_topology={"0": {}},
-        _batch_request=lambda *args, **kwargs: "http",
-    )
+    backend.rollout_topology = {"0": {}}
+
+    if transport == "ray":
+        backend._batch_request = lambda *args, **kwargs: ["http"]
+    else:
+        failed_fut: Future = Future()
+        failed_fut.set_exception(original_error)
+        backend._batch_request = lambda *args, **kwargs: [failed_fut]
+
     progress = SimpleNamespace(update=lambda count: calls.append("progress"))
     with pytest.raises(RuntimeError) as error:
-        namespace["_update_bucket_weights_from_distributed"](state, [("weight", torch.ones(1))], progress)
+        backend._update_bucket_weights_from_distributed([("weight", torch.ones(1))], progress)
     assert error.value is original_error
     assert calls == ["release"]

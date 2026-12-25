@@ -34,7 +34,7 @@ import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Optional
 
 import torch
 
@@ -100,9 +100,9 @@ def parse_json_from_answer(answer_raw: str):
     except json.JSONDecodeError as second_e:
         error_msg = [
             f"JSON解析失败（原始内容前50字符: {json_str[:50]}...）",
-            f"第一次错误: {str(first_e)}" if first_e else "",
+            f"第一次错误: {first_e!s}" if first_e else "",
             f"清理后内容前50字符: {cleaned_str[:50]}...",
-            f"第二次错误: {str(second_e)}",
+            f"第二次错误: {second_e!s}",
         ]
         assert False, "\n".join(filter(None, error_msg))
 
@@ -155,7 +155,7 @@ def process_raw_text(raw_text) -> str:
     if not raw_text:
         return ""
 
-    if isinstance(raw_text, List):
+    if isinstance(raw_text, list):
         pro_text = " ".join(raw_text)
     elif isinstance(raw_text, str):
         pro_text = raw_text
@@ -213,7 +213,7 @@ Output in the following JSON format:
 """
 
 
-def tokenize_text(text: str) -> List[str]:
+def tokenize_text(text: str) -> list[str]:
     """
     分词函数 - 为图像模型输出设计
 
@@ -320,13 +320,13 @@ def _best_substring_match(pattern: str, text: str):
 
 
 def match_substring(
-    targets: List[str],
-    pred_lines: List[str],
+    targets: list[str],
+    pred_lines: list[str],
     *,
     case_sensitive: bool = True,
     collapse_ws: bool = True,
     strip_punct: bool = True,
-) -> List[Dict]:
+) -> list[dict]:
     """每个 target 句子在「整段 OCR 文本(所有行拼接)」里找最相似子串（推荐，默认）。
 
     彻底忽略 OCR 断行：无论 OCR 把一句拆成多行、还是把多句并成一行，都不影响
@@ -338,7 +338,7 @@ def match_substring(
         {"target": 原句, "pred": 命中的子串, "sim": 子串NED相似度, "exact": 1.0 / 0.0}
     """
     pred_full = normalize_sentence(" ".join(pred_lines), case_sensitive, collapse_ws, strip_punct)
-    results: List[Dict] = []
+    results: list[dict] = []
     for t in targets:
         nt = normalize_sentence(t, case_sensitive, collapse_ws, strip_punct)
         if not nt:

@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Distributed (TP/PP/CP) + packed-sequence variant of
+r"""Distributed (TP/PP/CP) + packed-sequence variant of
 ``compare_sglang_megatron_dotsocr.py``, run as **three independent stages** so
 SGLang's child-process model doesn't fight with ``torchrun``'s env vars.
 
@@ -18,7 +18,7 @@ Stages (each one is a separate process invocation — see
                    D/sglang.sample{A,B}.json (skipped with --skip-sglang)
 
     # stage 2 — torchrun, 8 GPUs
-    torchrun --nproc-per-node=8 compare_sglang_megatron_dotsocr_packed.py \\
+    torchrun --nproc-per-node=8 compare_sglang_megatron_dotsocr_packed.py \
         --side megatron --dump-dir D --tp-size 2 --pp-size 2 --cp-size 2
         produces:  D/megatron.sample{A,B}.json
         path:      dist.init_process_group + mpu.initialize_model_parallel
@@ -48,7 +48,6 @@ import os
 import sys
 from dataclasses import asdict
 from pathlib import Path
-from typing import Optional
 
 import torch
 import torch.distributed as dist
@@ -56,7 +55,7 @@ import torch.distributed as dist
 
 # Reuse single-GPU helpers verbatim.
 sys.path.insert(0, str(Path(__file__).parent))
-from compare_sglang_megatron_dotsocr import (  # noqa: E402
+from compare_sglang_megatron_dotsocr import (
     DEFAULT_SYSTEM_PROMPT,
     DTYPE_MAP,
     DumpRecord,
@@ -178,7 +177,7 @@ def _save_per_sample(rec: DumpRecord, dump_dir: Path, sample: str) -> None:
     print(f"[rank0] dumped {rec.side} sample {sample}: {len(rec.input_ids)} tokens -> {path}")
 
 
-def _load_per_sample(dump_dir: Path, side: str, sample: str) -> Optional[DumpRecord]:
+def _load_per_sample(dump_dir: Path, side: str, sample: str) -> DumpRecord | None:
     path = _front_dump_path(dump_dir, side, sample)
     if not path.exists():
         return None
@@ -738,7 +737,7 @@ def run_megatron_packed(args: argparse.Namespace, dump_dir: Path) -> None:
             # logit at position t-1 predicts token at position t
             # padded_logprob is computed with target = sample[t+1] at logit
             # position t, so padded_logprob[t-1] = log P(ids[t] | ids[:t]).
-            per_token: list[Optional[float]] = [None]
+            per_token: list[float | None] = [None]
             for t in range(1, len(ids_list)):
                 per_token.append(float(padded_logprob[t - 1].item()))
             rec = DumpRecord(

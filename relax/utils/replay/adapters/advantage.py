@@ -8,16 +8,19 @@ Reuses compute_approx_kl / get_grpo_returns from relax.utils.training.ppo_utils
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
-from relax.utils.replay.bundle import LoadedBundle
 from relax.utils.replay.compare import report_tensor, tolerance_for
 from relax.utils.replay.report import StageResult, StageStatus
 from relax.utils.replay.schema import StageId
 from relax.utils.replay.stages import register_adapter
 from relax.utils.training.ppo_utils import compute_approx_kl, get_grpo_returns
+
+
+if TYPE_CHECKING:
+    from relax.utils.replay.bundle import LoadedBundle
 
 
 @register_adapter(StageId.ADVANTAGE_KL)

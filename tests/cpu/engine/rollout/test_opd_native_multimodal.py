@@ -149,7 +149,7 @@ async def test_plain_image_opd_uses_collapsed_ids_raw_images_and_expanded_offset
 @pytest.mark.asyncio
 async def test_image_teacher_prefix_uses_collapsed_prompt_boundary(processor_state):
     sample = _sample()
-    session = _Session(_response(sample.tokens[:-2] + [20, 21] + sample.tokens[-2:]))
+    session = _Session(_response([*sample.tokens[:-2], 20, 21, *sample.tokens[-2:]]))
     await _manager(opd_teacher_response_prefix_token_ids=[20, 21])._teacher_prefill(sample, session)
     payload = session.requests[0][1]
     assert payload["input_ids"] == [1, 99, 2, 20, 21, 10, 11]
@@ -160,7 +160,7 @@ async def test_image_teacher_prefix_uses_collapsed_prompt_boundary(processor_sta
 @pytest.mark.parametrize("shared", [False, True])
 async def test_image_teacher_rejects_same_length_retokenization_before_assigning_logprobs(processor_state, shared):
     sample = _sample()
-    result = _response(sample.tokens[:-2] + [12, 13])
+    result = _response([*sample.tokens[:-2], 12, 13])
     handle = SimpleNamespace(score=SimpleNamespace(remote=AsyncMock(return_value=result)))
     manager = _manager(opd_teacher_delta_dir="bank" if shared else None, _opd_shared_teacher_manager=handle)
     sample.metadata = {"teacher_id": "A"}
@@ -377,7 +377,8 @@ def test_image_contract_rejects_expanded_payload_missing_prompt_ids_and_unsuppor
 
 @pytest.fixture
 def native_generate(monkeypatch):
-    sglang_rollout = pytest.importorskip("relax.engine.rollout.sglang_rollout", exc_type=ModuleNotFoundError)
+    from relax.engine.rollout import sglang_rollout
+
     args = SimpleNamespace(
         ci_test=False,
         use_opd=True,
@@ -564,7 +565,7 @@ async def test_image_encoding_keeps_shared_samples_serializable_while_pending(mo
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_pool", [False, True])
 async def test_image_processor_excludes_transport_cache_from_local_and_worker_inputs(monkeypatch, use_pool):
-    sglang_rollout = pytest.importorskip("relax.engine.rollout.sglang_rollout", exc_type=ModuleNotFoundError)
+    from relax.engine.rollout import sglang_rollout
 
     media = {"images": ["raw-image"], "_opd_image_b64_cache": ["encoded-image"]}
     received = []

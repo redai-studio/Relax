@@ -5,14 +5,18 @@
 from __future__ import annotations
 
 import threading
-from argparse import Namespace
 from functools import wraps
-from typing import Any, Callable, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from relax.utils.agentic_obs.config import agentic_obs_enabled, resolve_agentic_obs_config, write_manifest
 from relax.utils.agentic_obs.records import ExportStageRecord
 from relax.utils.agentic_obs.writers import BoundedWorker, JsonlAppender
 from relax.utils.logging_utils import get_logger
+
+
+if TYPE_CHECKING:
+    from argparse import Namespace
+    from collections.abc import Callable
 
 
 logger = get_logger(__name__)

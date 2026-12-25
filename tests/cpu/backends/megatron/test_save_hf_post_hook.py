@@ -19,7 +19,6 @@ import pytest
 
 @pytest.fixture(scope="module")
 def model_mod():
-    pytest.importorskip("torch")
     from relax.backends.megatron import model
     from relax.utils.logging_utils import configure_logger
 

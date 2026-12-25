@@ -148,7 +148,7 @@ class SFTImagePrefetch:
                 module = getattr(module, "module", None)
         return False
 
-    def _ensure_pool(self) -> "ProcessorPool":
+    def _ensure_pool(self) -> ProcessorPool:
         """Pool of rebuild workers for the vision ranks; each loads the
         processor once."""
         if self.pool is None:
@@ -230,7 +230,7 @@ class SFTImagePrefetch:
         local_error: Exception | None = None
         try:
             self.resolve(rollout_data, rollout_id, model=model, log=log)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             local_error = exc
         _raise_if_sft_image_resolution_error(local_error, rollout_id=rollout_id)
         return True
