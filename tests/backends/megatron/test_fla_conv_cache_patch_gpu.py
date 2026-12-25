@@ -4,6 +4,7 @@ gradients across NB values."""
 
 from __future__ import annotations
 
+import importlib
 import os
 
 import pytest
@@ -39,7 +40,8 @@ def test_installed_fla_cuda_nb_preserves_forward_and_gradients(length: int) -> N
     """Run the real compiled CUDA Triton kernels rather than CPU
     TRITON_INTERPRET."""
     assert os.environ.get("TRITON_INTERPRET") != "1", "Expected compiled CUDA Triton execution, not TRITON_INTERPRET"
-    kernels = pytest.importorskip("fla.modules.conv.triton.kernels")
+    pytest.importorskip("fla")
+    kernels = importlib.import_module("fla.modules.conv.triton.kernels")
     fwd = kernels.causal_conv1d_fwd_kernel.fn.fn
     bwd = kernels.causal_conv1d_bwd_kernel.fn.fn
     device = torch.device("cuda")
