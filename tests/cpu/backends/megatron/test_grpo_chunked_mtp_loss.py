@@ -19,7 +19,8 @@ import torch.nn.functional as F
     ],
 )
 def test_chunked_mtp_head_matches_full_projection(monkeypatch, recompute, dtype, sp_size, empty_mask):
-    mtp = pytest.importorskip("relax.models.common.chunked_mtp_loss", exc_type=ImportError)
+    from relax.models.common import chunked_mtp_loss as mtp
+
     group = SimpleNamespace(size=lambda: sp_size)
 
     class Head(torch.nn.Module):
@@ -101,8 +102,10 @@ def test_chunked_mtp_head_matches_full_projection(monkeypatch, recompute, dtype,
 
 @pytest.mark.parametrize("loss_type", ["sft", "policy_loss"])
 def test_chunked_mtp_process_uses_rolled_supervision_and_head_gradient_policy(monkeypatch, loss_type):
-    mtp = pytest.importorskip("relax.models.common.chunked_mtp_loss", exc_type=ImportError)
-    global_vars = pytest.importorskip("megatron.training.global_vars", exc_type=ImportError)
+    from megatron.training import global_vars
+
+    from relax.models.common import chunked_mtp_loss as mtp
+
     is_grpo = loss_type == "policy_loss"
     args = SimpleNamespace(
         loss_type=loss_type,
@@ -154,8 +157,10 @@ def test_chunked_mtp_process_uses_rolled_supervision_and_head_gradient_policy(mo
 
 
 def test_grpo_chunked_gate_requires_opt_in_and_detached_native_head(monkeypatch):
-    mtp = pytest.importorskip("relax.models.common.chunked_mtp_loss", exc_type=ImportError)
-    global_vars = pytest.importorskip("megatron.training.global_vars", exc_type=ImportError)
+    from megatron.training import global_vars
+
+    from relax.models.common import chunked_mtp_loss as mtp
+
     args = SimpleNamespace(
         enable_mtp_training=True,
         loss_type="policy_loss",
@@ -201,8 +206,10 @@ def test_grpo_chunked_gate_requires_opt_in_and_detached_native_head(monkeypatch)
 
 @pytest.mark.parametrize("loss_type", ["sft", "policy_loss"])
 def test_process_mtp_loss_records_multi_depth_gated_residual_ce_in_order(monkeypatch, loss_type):
-    mtp = pytest.importorskip("relax.models.common.chunked_mtp_loss", exc_type=ImportError)
-    global_vars = pytest.importorskip("megatron.training.global_vars", exc_type=ImportError)
+    from megatron.training import global_vars
+
+    from relax.models.common import chunked_mtp_loss as mtp
+
     is_grpo = loss_type == "policy_loss"
     args = SimpleNamespace(
         loss_type=loss_type,
